@@ -18,7 +18,8 @@ PhD theses of
 [Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) and
 [Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)—bridges
 that gap with one guiding idea: **keep array programs in algebraic operator
-form (data-parallel adverbs over explicit index spaces) all the way through
+form (data-parallel "adverbs"—high-level parallel array operators such as map,
+reduce, and scan over explicit index spaces) all the way through
 optimization.** That single choice unifies five design principles:
 
 1. **Specialize on types, values, and shape buckets at call time.** Python
@@ -38,10 +39,11 @@ optimization.** That single choice unifies five design principles:
    alias, single-use cost, and associativity guards
    ([Rewrite rules catalog](rewrites.md)).
 4. **Tile for cache and GPU shared memory from one IR.** Following Hielscher's
-   locality framework, target-aware reduction interchange, `IndexTile`
-   cache/register blocking, GPU SRAM staging, hardware matrix units (Metal
-   `simdgroup_matrix`, CUDA TF32 WMMA), and [Laws 1–6](algebra.md) all run on
-   the same operator IR before codegen.
+   locality framework, target-aware reduction interchange,
+   [`IndexTile`](primitives.md#tile) cache/register blocking, GPU SRAM staging,
+   hardware matrix units (Metal `simdgroup_matrix`, CUDA TF32 WMMA), and
+   Parakeet's [algebraic rewrites](algebra.md) all run on the same operator IR
+   before codegen.
 5. **Inspectable, fail-loud compilation.** Unsupported constructs raise a
    source-located `CompileError` instead of silently falling back; every pass
    is verified by `par.verify` and inspectable via `par.show_rewrite`,
@@ -91,7 +93,7 @@ Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that preserves
 that exact HotPar '12 / NYU thesis architecture—combining `@jit` NumPy with
 explicit data-parallel operators—while closing soundness gaps (alias and
 multi-use guards, bounds checks) and adding Apple Metal, NVIDIA CUDA,
-composable AD, and tiled monoidal reductions (Laws 1–6).
+composable AD, and [algebraic monoidal tiling](algebra.md).
 
 ---
 
@@ -121,8 +123,8 @@ or SciPy.
   radix-2 FFT), `np.lexsort`/`np.isin`, and `scipy.*`.
 * **Automatic differentiation:** covers reverse mode (`grad`, `vjp`, `jacrev`),
   forward mode (`jvp`, `linearize`, `jacfwd`), `linear_transpose`, higher-order
-  AD (`hvp`, `hessian`), checkpointed `for`/`while` loops, and Law 2
-  rematerialization. Refused loudly: `break`/`continue` over differentiated
+  AD (`hvp`, `hessian`), checkpointed `for`/`while` loops, and
+  [algebraic rematerialization](algebra.md#algebraic-rematerialization). Refused loudly: `break`/`continue` over differentiated
   state, runtime `if` branches with array stores or control exits, `cumprod`,
   `convolve`, arbitrary indexed overwrites (`out[idx] = v`), overwriting a
   buffer needed by an earlier VJP, and reverse-over-reverse through non-scalar
@@ -131,9 +133,10 @@ or SciPy.
   with a warning); parallel bodies that dynamically allocate arrays per thread
   run on CPU; standalone GPU GEMMs use Parakeet's tiled kernels (fusing
   prologues/epilogues, though trailing cuBLAS on large standalone matmuls);
-  tile sizes are chosen analytically from `TargetProfile` rather than online
-  search; chunkwise `TileScan` covers affine and bilinear recurrences rather
-  than arbitrary scans.
+  tile sizes are chosen analytically from `TargetProfile` (Parakeet's
+  description of each target's L1/L2 cache size, GPU shared memory, and warp
+  width) rather than online search; chunkwise `TileScan` covers affine and
+  bilinear recurrences rather than arbitrary scans.
 
 ### Library wrapping (`numpy`, `scipy`, and Arrow / pandas 3+ roadmap)
 
@@ -148,10 +151,11 @@ or SciPy.
   alongside planned `parakeet.numpy` and `parakeet.scipy` submodules in
   [Issue #117](https://github.com/iskandr/parakeet/issues/117).
 * **Apache Arrow & pandas 3+ roadmap:** Parakeet's `RaggedArray(values, offsets)`
-  (with 64-bit offsets) and compile-time record types (`@dataclass` / SoA) map
-  directly onto Apache Arrow's columnar format (`LargeListArray` / `ListArray`,
+  (a flat values buffer plus 64-bit CSR row offsets for variable-length rows)
+  and compile-time record types (`@dataclass` / SoA) map directly onto Apache
+  Arrow's columnar format (`LargeListArray` / `ListArray`,
   `LargeStringArray` / `StringArray`, `StructArray`, plus optional validity
   bitmaps). Planned support for the zero-copy Arrow C Data Interface
-  Interface (`__arrow_c_array__` / `__arrow_c_stream__`)—tracked in
+  (`__arrow_c_array__` / `__arrow_c_stream__`)—tracked in
   [Issue #115](https://github.com/iskandr/parakeet/issues/115)—is designed to
   unlock zero-copy interop with **pandas 3+**, Polars, PyArrow, and DuckDB.

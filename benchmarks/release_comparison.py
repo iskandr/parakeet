@@ -145,6 +145,9 @@ def broadcast(xp, task: str, args):
   return (probs / probs.sum(-1, keepdims=True)) @ rest[0]
 
 
+_NUMBA_CPU_KERNELS: dict[str, object] = {}
+
+
 def _numba_cpu_adapter(task: str, args, num_threads: int):
   """Optional Numba ``@njit(parallel=True)`` baseline for CPU comparisons."""
   import numba
@@ -152,61 +155,69 @@ def _numba_cpu_adapter(task: str, args, num_threads: int):
   numba.set_num_threads(num_threads)
 
   if task == "nn":
+    nb_1nn = _NUMBA_CPU_KERNELS.get("nn")
+    if nb_1nn is None:
 
-    @numba.njit(parallel=True, fastmath=False)
-    def nb_1nn(x, y):
-      n, d = x.shape
-      m = y.shape[0]
-      out = np.empty(n, dtype=np.int64)
-      for i in numba.prange(n):
-        best_d = np.float32(np.inf)
-        best_j = 0
-        for j in range(m):
-          acc = np.float32(0.0)
-          for k in range(d):
-            diff = x[i, k] - y[j, k]
-            acc += diff * diff
-          if acc < best_d:
-            best_d = acc
-            best_j = j
-        out[i] = best_j
-      return out
+      @numba.njit(parallel=True, fastmath=False)
+      def nb_1nn(x, y):
+        n, d = x.shape
+        m = y.shape[0]
+        out = np.empty(n, dtype=np.int64)
+        for i in numba.prange(n):
+          best_d = np.float32(np.inf)
+          best_j = 0
+          for j in range(m):
+            acc = np.float32(0.0)
+            for k in range(d):
+              diff = x[i, k] - y[j, k]
+              acc += diff * diff
+            if acc < best_d:
+              best_d = acc
+              best_j = j
+          out[i] = best_j
+        return out
+
+      _NUMBA_CPU_KERNELS["nn"] = nb_1nn
 
     x, y = args
     return "numba-parallel", lambda: nb_1nn(x, y)
 
   if task == "rbf":
+    nb_rbf = _NUMBA_CPU_KERNELS.get("rbf")
+    if nb_rbf is None:
 
-    @numba.njit(parallel=True, fastmath=False)
-    def nb_rbf(x, y, v):
-      n, d = x.shape
-      m = y.shape[0]
-      c = v.shape[1]
-      out = np.empty((n, c), dtype=np.float32)
-      for i in numba.prange(n):
-        max_s = np.float32(-np.inf)
-        denom = np.float32(0.0)
-        acc = np.zeros(c, dtype=np.float32)
-        for j in range(m):
-          dist = np.float32(0.0)
-          for k in range(d):
-            diff = x[i, k] - y[j, k]
-            dist += diff * diff
-          s = -dist
-          if s > max_s:
-            scale = np.float32(np.exp(max_s - s)) if max_s > -np.inf else np.float32(0.0)
-            denom = denom * scale + np.float32(1.0)
-            for col in range(c):
-              acc[col] = acc[col] * scale + v[j, col]
-            max_s = s
-          else:
-            w = np.float32(np.exp(s - max_s))
-            denom += w
-            for col in range(c):
-              acc[col] += w * v[j, col]
-        for col in range(c):
-          out[i, col] = acc[col] / denom
-      return out
+      @numba.njit(parallel=True, fastmath=False)
+      def nb_rbf(x, y, v):
+        n, d = x.shape
+        m = y.shape[0]
+        c = v.shape[1]
+        out = np.empty((n, c), dtype=np.float32)
+        for i in numba.prange(n):
+          max_s = np.float32(-np.inf)
+          denom = np.float32(0.0)
+          acc = np.zeros(c, dtype=np.float32)
+          for j in range(m):
+            dist = np.float32(0.0)
+            for k in range(d):
+              diff = x[i, k] - y[j, k]
+              dist += diff * diff
+            s = -dist
+            if s > max_s:
+              scale = np.float32(np.exp(max_s - s)) if max_s > -np.inf else np.float32(0.0)
+              denom = denom * scale + np.float32(1.0)
+              for col in range(c):
+                acc[col] = acc[col] * scale + v[j, col]
+              max_s = s
+            else:
+              w = np.float32(np.exp(s - max_s))
+              denom += w
+              for col in range(c):
+                acc[col] += w * v[j, col]
+          for col in range(c):
+            out[i, col] = acc[col] / denom
+        return out
+
+      _NUMBA_CPU_KERNELS["rbf"] = nb_rbf
 
     x, y, v = args
     return "numba-parallel", lambda: nb_rbf(x, y, v)

@@ -91,13 +91,16 @@ def f(x):
 * **Local scratch lists** (`outs = []; outs.append(...)`) stay unboxed at
   compile time in straight-line or unrolled code (so `np.stack(outs)` and
   `RaggedArray.from_sequences(outs)` allocate zero Python objects and compose
-  with `par.grad`), and automatically promote to a growable CPU buffer when
-  mutated inside a runtime loop or dynamic branch.
-* **Parallel & GPU scratch:** inside `par.parfor` / `par.map` bodies and GPU
-  kernels, use `par.fixed_list(capacity, dtype)` for a stack-allocated,
-  zero-`malloc` buffer.
-* **Shape rebinding:** variables holding arrays or `RaggedArray`s can be rebound
-  to new shapes across `for` / `while` iterations (for example `active = active[mask]`).
+  with [`par.grad`](autodiff.md)), and automatically promote to a growable CPU
+  buffer when mutated inside a runtime loop or dynamic branch.
+* **Parallel & GPU scratch:** inside [`par.parfor`](operators.md#parfor) /
+  [`par.map`](operators.md#map) bodies and GPU kernels, use
+  [`par.fixed_list(capacity, dtype)`](operators.md#specialized-data-scratch-helpers)
+  for a stack-allocated, zero-`malloc` buffer.
+* **Shape rebinding & ragged arrays:** variables holding arrays or
+  [`RaggedArray`](primitives.md#expand)s (flat values paired with CSR row
+  offsets for variable-length rows) can be rebound to new shapes across `for` /
+  `while` iterations (for example `active = active[mask]`).
 
 ## Objects, `par.nn.Module`, and records
 

@@ -81,7 +81,7 @@ def test_polymorphic_dsl_min_max_and_pure_dsl_attention():
   v = rng.normal(size=(32, 16)).astype(np.float32) * 0.2
   rep = dsl.show_rewrite(causal_attention_dsl, q, k, v, backend="multicore")
   assert "flash_monoid" in rep.monoidal_plans
-  assert any("Law 5" in law for law in rep.laws_triggered)
+  assert any("Affine Tile-Interval Mask Pruning" in law for law in rep.laws_triggered)
 
   mask = np.tril(np.ones((32, 32), dtype=bool))
   s_ref = np.where(mask, (q @ k.T) * np.float32(0.125), np.float32(-1e9))

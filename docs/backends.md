@@ -28,10 +28,11 @@ later with a linker error.
 
 ## Multi-core CPU
 
-* **Outermost parallelism:** `map`, `allpairs`, `imap`, `parfor`, array
-  expressions, comprehensions, and associative reductions split across
-  `config.num_threads` threads (default: all cores). Nested parallel ops run
-  sequentially inside each worker.
+* **Outermost parallelism:** [`par.map`](operators.md#map),
+  [`par.allpairs`](operators.md#allpairs), [`par.imap`](operators.md#imap),
+  [`par.parfor`](operators.md#parfor), array expressions, comprehensions, and
+  associative reductions split across `config.num_threads` threads (default:
+  all cores). Nested parallel ops run sequentially inside each worker.
 * **Grain threshold:** Cheap loops run on the calling thread unless they have at
   least `2 * config.parallel_grain` iterations (default `8,192` per chunk).
   Loops containing inner loops always split.
@@ -78,9 +79,10 @@ Kernels are zero-header CUDA C++ (TF32 Tensor Cores use inline PTX
 
 * **`"nvrtc"` (default):** compiles via NVRTC with LLVM IR optimizations and
   caches CUBINs on disk. Requires only an NVIDIA driver and matching CuPy wheel.
-* **`"ptx"`:** emits PTX 7.8 directly from Parakeet's flat `ParLoop` IR for
-  elementwise, loop, atomic, and warp-reduce kernels (loaded through the CUDA
-  driver JIT), falling back to NVRTC for tiled GEMMs and libm ops.
+* **`"ptx"`:** emits PTX 7.8 directly from Parakeet's lowered parallel loop IR
+  ([`ParLoop`](internals.md#lowered-ir)) for elementwise, loop, atomic, and
+  warp-reduce kernels (loaded through the CUDA driver JIT), falling back to
+  NVRTC for tiled GEMMs and libm ops.
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
 

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 316" width="680" height="316" role="img" aria-label="Parakeet index-space operator basis: six irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="315" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">The Index-Space Operator Basis</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Six irreducible patterns, one 0/1 shortcut (IndexFilter), and one optimizer schedule (IndexTile).</text>
+<text x="20.0" y="74.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#245744">REGULAR &amp; ASSOCIATIVE BASIS  (IRREDUCIBLE)</text>
+<rect x="20.0" y="82.0" width="204.0" height="74.0" rx="7" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.2"/>
+<text x="32.0" y="100.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#245744">IndexMap</text>
+<text x="32.0" y="116.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#0f172a">0 deps · N-D 1-to-1</text>
+<text x="32.0" y="131.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="500" fill="#475569">Independent parallel grid</text>
+<text x="32.0" y="146.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="500" fill="#245744">Any rank · pure body</text>
+<rect x="238.0" y="82.0" width="204.0" height="74.0" rx="7" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.2"/>
+<text x="250.0" y="100.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#245744">IndexReduce</text>
+<text x="250.0" y="116.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#0f172a">N-to-1 · N-D + Carry</text>
+<text x="250.0" y="131.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="500" fill="#475569">Tree / ordered fold + where</text>
+<text x="250.0" y="146.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="500" fill="#245744">Multi-fold · multi-carry</text>
+<rect x="456.0" y="82.0" width="204.0" height="74.0" rx="7" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.2"/>
+<text x="468.0" y="100.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#245744">IndexScan</text>
+<text x="468.0" y="116.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#0f172a">1D causal prefix chain</text>
+<text x="468.0" y="131.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="500" fill="#475569">3-stage / chunked GEMM</text>
+<text x="468.0" y="146.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="500" fill="#245744">Nests in Map for N-D</text>
+<text x="20.0" y="174.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#176083">IRREGULAR &amp; MULTI-AXIS BASIS  (IRREDUCIBLE + 0/1 SHORTCUT)</text>
+<rect x="20.0" y="182.0" width="204.0" height="74.0" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+<text x="32.0" y="200.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#176083">IndexExpand</text>
+<text x="32.0" y="216.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#0f172a">1-to-K ragged CSR</text>
+<text x="32.0" y="231.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="500" fill="#475569">Count → scan → parallel emit</text>
+<text x="32.0" y="246.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="500" fill="#176083">IndexFilter = 0/1 shortcut</text>
+<rect x="238.0" y="182.0" width="204.0" height="74.0" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+<text x="250.0" y="200.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#176083">IndexScatter</text>
+<text x="250.0" y="216.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#0f172a">N-D colliding writes</text>
+<text x="250.0" y="231.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="500" fill="#475569">Privatized CPU / GPU atomic</text>
+<text x="250.0" y="246.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="500" fill="#176083">Multi-channel · gather adj.</text>
+<rect x="456.0" y="182.0" width="204.0" height="74.0" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+<text x="468.0" y="200.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#176083">IndexWavefront</text>
+<text x="468.0" y="216.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#0f172a">Multi-axis causal cone</text>
+<text x="468.0" y="231.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="500" fill="#475569">Parallel anti-diag ring buffer</text>
+<text x="468.0" y="246.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="500" fill="#176083">2D today · N-D (#116)</text>
+<rect x="20.0" y="268.0" width="640.0" height="36.0" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+<text x="34.0" y="290.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#92400e">IndexTile</text>
+<text x="112.0" y="290.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#0f172a">Derived from Map + Reduce · N-D composable cache / SRAM / matrix-unit blocking (TileStage)</text>
+</svg>

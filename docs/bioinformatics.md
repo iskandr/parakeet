@@ -41,17 +41,19 @@ enum members, Parakeet provides two lightweight categorical encoders:
 | FASTQ k-mers & read QC | Multi-output [`par.map`](operators.md#map) + `par.Alphabet` LUT | Manual `parfor`, scratch buffers, and ASCII bit-twiddling |
 | Multi-channel BAM pileup | Keyed [`IndexScatter`](primitives.md#scatter) fusion | Redundant passes over alignment positions (`6 → 1`) |
 | 2048-bit Tanimoto screening | `par.popcount` + [`par.allpairs`](operators.md#allpairs) + ordered [`par.fold`](operators.md#fold) | `O(N · M)` similarity matrix allocation |
-| 3D protein RBF message passing | [Law 1 monoidal tiling](algebra.md#law-1-rescaled-semiring-monoids) + `par.grad` | `O(N²)` pairwise distance & weight matrices |
-| Banded Smith-Waterman & DNA SSM | Two-row banded DP + [Law 4 chunkwise scan](algebra.md#law-4-chunkwise-state-space-duality) | Python DP interpreter overhead & serial scan bottlenecks |
+| 3D protein RBF message passing | [Rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling) + [`par.grad`](autodiff.md) | `O(N²)` pairwise distance & weight matrices |
+| Banded Smith-Waterman & DNA SSM | Two-row banded DP + [chunkwise state-space scan](algebra.md#chunkwise-state-space-duality) | Python DP interpreter overhead & serial scan bottlenecks |
 
 ---
 
 ## 1. FASTQ 2-bit canonical k-mers and read QC
 
 Parakeet accepts `list[str]` directly (packing fixed-length strings into 2D
-`uint8` or variable-length strings into `RaggedArray[uint8]`), compiles
-`DNA[seq]` and `GC[seq]` to 256-byte LUT gathers, and unboxes multi-output
-`par.map` tuples into one parallel pass:
+`uint8` or variable-length strings into a [`RaggedArray`](primitives.md#expand)
+of flat `uint8` bytes plus CSR row offsets), compiles
+[`DNA[seq]` and `GC[seq]`](language.md#strings-alphabets-and-tokenization) to
+256-byte LUT gathers, and unboxes multi-output [`par.map`](operators.md#map)
+tuples into one parallel pass:
 
 ```python
 --8<-- "examples/bio_gallery.py:fastq_kmer_gc"
@@ -90,9 +92,9 @@ most naive broadcasting expression to packed 64-bit POPCNT:
 ## 4. 3D protein coordinate RBF message passing
 
 Pairwise radial-basis-function smoothing over 3D residue coordinates `(N, 3)`
-uses the same [rescaled-monoid tiling](algebra.md#law-1-rescaled-semiring-monoids)
+uses the same [rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling)
 as softmax attention—zero `O(N²)` buffers and directly differentiable through
-`par.grad`:
+[`par.grad`](autodiff.md):
 
 ```python
 --8<-- "examples/bio_gallery.py:protein_rbf"
@@ -102,7 +104,7 @@ as softmax attention—zero `O(N²)` buffers and directly differentiable through
 
 Two-row banded Smith-Waterman stays in `O(M)` L1 scratch, while 1D DNA
 exponential recurrences rewrite automatically into
-[Law 4 chunkwise parallel scans](algebra.md#law-4-chunkwise-state-space-duality):
+[chunkwise parallel scans](algebra.md#chunkwise-state-space-duality):
 
 ```python
 --8<-- "examples/bio_gallery.py:banded_sw_and_ssm"
@@ -138,7 +140,8 @@ compiled Python/NumPy:
 
 1. **Unitig collapse + SSHash minimizer index (`build_unitig_sshash_index`):**
    collapses isoforms into maximal shared unitigs in CSR arrays with a
-   `FrozenHashTable` mapping sparse minimizers to unitig buckets.
+   `FrozenHashTable` (Parakeet's immutable, compiled open-addressing hash table)
+   mapping sparse minimizers to unitig buckets.
 2. **Streaming unitig contiguity + Spearfish delta-mapping (`stream_map_long_reads`):**
    extends Maximal Exact Matches along unitigs in `O(1)`/base (skipping hash
    lookups), projects anchors to isoforms via CSR postings, chains co-linear

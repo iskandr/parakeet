@@ -8,10 +8,10 @@ follows one three-stage progression:
 1. **Eliminate temporaries (Fusion):** merge producer-consumer chains, boolean
    filters, and sibling traversals into single-pass loops.
 2. **Stay in fast memory (Tiling):** block map-of-reduction nests into L1/L2
-   cache, registers, and GPU shared memory.
-3. **Break three algebraic walls (Laws 1–6):** overcome row-wide normalizations,
-   chained contractions/recurrences, and masked or differentiated intermediates
-   that defeat classical fusion alone.
+   cache, registers, and GPU shared memory via [`IndexTile`](primitives.md#tile).
+3. **Break three algebraic walls (six named rewrite families):** overcome
+   row-wide normalizations, chained contractions/recurrences, and masked or
+   differentiated intermediates that defeat classical fusion alone.
 
 Because these rewrites match mathematical structure rather than library APIs,
 the exact same passes accelerate Gaussian kernel regression, exact 1-NN, GBDT
@@ -44,9 +44,9 @@ register state `S`, and merge those tile summaries with `⊕`:
 |---|---|---|---|---|
 | `np.sum(x)` | `s` | `s₁ + s₂` | `0` | Yes |
 | `np.max(x)` | `m` | `max(m₁, m₂)` | `-∞` | Yes |
-| **Law 1:** Softmax attention / RBF | `(m, l, o)` | Rescaled merge: `m = max(m₁, m₂)`, rescale `l, o` by `exp(mᵢ − m)` | `(-∞, 0, 0)` | Yes |
-| **Law 4:** Linear recurrence (`s = a·s + b`) | `(a, b)` | Affine composition: `(a₂·a₁, a₂·b₁ + b₂)` | `(1, 0)` | **No** (left-to-right chunks) |
-| **Law 6:** Exact `argmin` / `par.fold` | `(best, idx)` | Keep left on `≤` tie (or first NaN) | Empty sentinel `⊥` (or user `init=`; semigroup seeded per chunk) | **No** (left-to-right chunks) |
+| **[Rescaled-monoid tiling](#rescaled-monoid-tiling):** Softmax attention / RBF | `(m, l, o)` | Rescaled merge: `m = max(m₁, m₂)`, rescale `l, o` by `exp(mᵢ − m)` | `(-∞, 0, 0)` | Yes |
+| **[Chunkwise state-space duality](#chunkwise-state-space-duality):** Linear recurrence (`s = a·s + b`) | `(a, b)` | Affine composition: `(a₂·a₁, a₂·b₁ + b₂)` | `(1, 0)` | **No** (left-to-right chunks) |
+| **[Ordered pairwise folds](#ordered-pairwise-folds-and-privatized-scatter):** Exact `argmin` / [`par.fold`](operators.md#fold) | `(best, idx)` | Keep left on `≤` tie (or first NaN) | Empty sentinel `⊥` (or user `init=`; semigroup seeded per chunk) | **No** (left-to-right chunks) |
 
 Notice the last two rows: **associativity does not require commutativity!**
 Affine composition `(a₂, b₂) ∘ (a₁, b₁)` and first-index `argmin` are *not*
@@ -65,12 +65,15 @@ left-to-right CPython execution:
 
 * **Floating-point reassociation (last-ULP differences):** IEEE 754 floating
   point is not strictly associative (`(a + b) + c` can differ from
-  `a + (b + c)` in the last ULP). Parallel reductions, Law 1 monoidal tiling,
-  Law 3 contraction reassociation, Law 4 chunkwise scans, and privatized
-  `IndexScatter` assume real-arithmetic associativity—the same trade-off made
-  by NumPy's pairwise summation and cuBLAS. On CUDA, opting into
-  `par.config.tensor_cores = True` additionally uses TF32 (10-bit mantissa) for
-  FP32 matrix multiplies, matching PyTorch's `allow_tf32=True`.
+  `a + (b + c)` in the last ULP). Parallel reductions,
+  [rescaled-monoid tiling](#rescaled-monoid-tiling),
+  [contraction reassociation](#bilinear-contraction-reassociation),
+  [chunkwise scans](#chunkwise-state-space-duality), and privatized
+  [`IndexScatter`](primitives.md#scatter) assume real-arithmetic
+  associativity—the same trade-off made by NumPy's pairwise summation and
+  cuBLAS. On CUDA, opting into `par.config.tensor_cores = True` additionally
+  uses TF32 (10-bit mantissa) for FP32 matrix multiplies, matching PyTorch's
+  `allow_tf32=True`.
 * **Pure, race-free parallel bodies:** Functions passed to `par.map`,
   `par.imap`, `par.reduce`, `par.fold`, `par.scan`, `par.wavefront`, and
   parallel comprehensions must not mutate shared external arrays (or rely on
@@ -145,8 +148,10 @@ Fusion alone does not fix nested contractions like `C = A @ B` or min-plus
 matrix products: computing `C[i, j]` reads an entire row of `A` and column of
 `B`, sweeping DRAM over and over.
 
-When an `IndexMap` wraps an `IndexReduce`, Parakeet blocks the iteration space
-into an `IndexTile` with explicit `TileStage` buffers:
+When an [`IndexMap`](primitives.md#map) wraps an
+[`IndexReduce`](primitives.md#reduce-and-fold), Parakeet blocks the iteration
+space into an [`IndexTile`](primitives.md#tile) with explicit `TileStage`
+buffers (cooperative tiles loaded once into L1 cache or GPU shared memory):
 
 * **CPU:** L1/L2 cache blocking + `2×4` register jamming + target-aware
   reduction interchange (`np.sum(X, axis=0)` hoists strided inner reductions
@@ -158,54 +163,64 @@ into an `IndexTile` with explicit `TileStage` buffers:
 
 ---
 
-## Stage 3: Breaking three walls (the six algebraic laws)
+## Stage 3: Breaking three algebraic walls {#three-algebraic-walls}
 
-Classical fusion and tiling hit **three hard walls** on modern workloads:
+Classical fusion and tiling hit **three hard walls** on modern workloads.
+Parakeet organizes its higher-level algebraic rewrites into three matching
+categories:
 
 <div class="pk-prim-grid" markdown>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Wall 1: Row-wide nonlinear bottlenecks</strong></div>
+<div class="pk-prim-head"><strong>Associative Accumulator &amp; Tiling Rewrites</strong></div>
 
 Softmax (`max` + `sum(exp)`), `argmin`, and shared-bin histograms depend on a
-whole row before producing outputs. **Laws 1 &amp; 6** lift the accumulator into
-an associative carry state (rescaled `(m, l, o)` monoids or ordered
-`(best, idx)` carries) so tiles stream in `O(1)` scratch memory.
+whole row before producing outputs.
+[Rescaled-monoid tiling](#rescaled-monoid-tiling) and
+[ordered pairwise folds &amp; privatized scatter](#ordered-pairwise-folds-and-privatized-scatter)
+lift the accumulator into an associative carry state so tiles stream in `O(1)`
+scratch memory.
 </div>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Wall 2: Chained contractions &amp; serial recurrences</strong></div>
+<div class="pk-prim-head"><strong>Contraction &amp; Recurrence Restructuring</strong></div>
 
 Matrix chains `(U @ Vᵀ) @ Wᵀ` blow up FLOPs in the wrong order, and `for t:`
-recurrences have `O(T)` serial depth. **Laws 3 &amp; 4** reassociate bilinear
+recurrences have `O(T)` serial depth.
+[Bilinear contraction reassociation](#bilinear-contraction-reassociation) and
+[chunkwise state-space duality](#chunkwise-state-space-duality) reassociate
 contractions and fold recurrences into parallel `C = 64` chunkwise GEMMs.
 </div>
 
 <div class="pk-prim-card pk-prim-card--wide" markdown>
-<div class="pk-prim-head"><strong>Wall 3: Giant backward tapes &amp; masked-out tiles</strong></div>
+<div class="pk-prim-head"><strong>Structure-Preserving Shortcuts</strong></div>
 
 Reverse-mode AD naively saves `O(T²)` attention scores, and causal/window masks
-waste half (or 99%) of the tiles. **Laws 2 &amp; 5** save only compact `O(T·D)`
-sufficient statistics for on-chip recomputation and prune dead tiles statically
-via coordinate intervals.
+waste half (or 99%) of the tiles.
+[Algebraic rematerialization](#algebraic-rematerialization) saves only compact
+`O(T·D)` sufficient statistics for on-chip recomputation, while
+[affine tile-interval mask pruning](#affine-tile-interval-mask-pruning) skips
+dead tiles statically via coordinate boxes.
 </div>
 
 </div>
 
-Below is each law paired with the exact code transformation it performs.
+Below is each named rewrite paired with the exact transformation it performs.
 
 ---
 
-## Wall 1: Associative carry monoids (Laws 1 & 6)
+## Associative accumulator & tiling rewrites {#associative-accumulator-rewrites}
 
-### Law 1: Rescaled semiring monoids {#law-1-rescaled-semiring-monoids}
+### Rescaled-monoid tiling {#rescaled-monoid-tiling}
+
+<a id="law-1-rescaled-semiring-monoids"></a>
 
 Softmax attention, linear cross-entropy, and Gaussian/RBF kernel regression all
 normalize by a row-wide `max` and `sum(exp(...))` before taking a weighted
 sum—naively allocating `O(N · M)` or `O(M · V)` intermediates.
 
 Tracking the running maximum `m`, normalizing denominator `l`, and unnormalized
-output `o` forms an associative monoid `(S, ⊕, e)`:
+output `o` forms an associative [monoid](#what-is-a-monoid) `(S, ⊕, e)`:
 
 <div class="pk-eq">
 m = max(m₁, m₂)<br>
@@ -221,10 +236,10 @@ merge in any grouping with zero score-matrix allocation:
 
 <figure markdown="span">
   ![Causal attention compiled from naive O(T^2) buffers to tiled monoid with block skipping](assets/diag-attention-tiling.svg)
-  <figcaption><strong>Figure 2.</strong> Law 1 + Law 5: naive causal attention allocates three O(T²) buffers, while Parakeet streams (m, l, o) tiles on-chip and skips upper-triangular blocks before loading K or V.</figcaption>
+  <figcaption><strong>Figure 2.</strong> Rescaled-monoid tiling + affine mask pruning: naive causal attention allocates three O(T²) buffers, while Parakeet streams (m, l, o) tiles on-chip and skips upper-triangular blocks before loading K or V.</figcaption>
 </figure>
 
-**Triggered automatically by `monoidal tiling` on:**
+**Triggered automatically by the `monoidal tiling` pass on:**
 
 * **Softmax attention (`flash_monoid`):** streams `K, V` tiles against `Q` with
   zero `S`/`P` allocation (and splits `T_kv` across threadblocks for short-query
@@ -234,31 +249,37 @@ merge in any grouping with zero score-matrix allocation:
 * **Gaussian / RBF kernel regression (`score_op="sqdist"`):** fuses
   `-γ · ‖xᵢ − yⱼ‖²` into the exact same streaming kernel.
 
-### Law 6: Privatized scatter & ordered multi-state carries {#law-6-privatized-scatter-ordered-multi-state-carries}
+### Ordered pairwise folds & privatized scatter {#ordered-pairwise-folds-and-privatized-scatter}
+
+<a id="law-6-privatized-scatter-ordered-multi-state-carries"></a>
 
 Two core patterns sit outside standard dense linear algebra:
 
-* **Ordered pairwise tile folds (`pairwise fold tiling`):** `Fold.carries`
-  tracks multiple scalar fields `(min_dist, idx)` or `(weight_sum, value_sum)`
+* **Ordered pairwise tile folds (`pairwise fold tiling`):**
+  [`IndexReduce`](primitives.md#reduce-and-fold) carries multiple scalar fields
+  (`Fold.carries`, such as `(min_dist, idx)` or `(weight_sum, value_sum)`)
   across L1/SRAM score tiles merged strictly left-to-right—eliminating
   `O(Q · R)` distance matrices in exact 1-NN and inverse-distance smoothing
   while preserving NumPy's exact first-index rule on ties and NaNs.
-* **Keyed histogram fusion (`IndexScatter`):** sibling `par.scatter_add`,
-  `np.add.at`, inverted `[np.sum(v[idx == b]) for b in range(n)]`, or
-  `for i: h[idx[i]] += v[i]` loops sharing an index array merge into one
-  thread-privatized CPU pass or atomic GPU pass (e.g. GBDT grad/Hessian
-  histograms and 6-channel BAM pileups).
+* **Keyed histogram fusion ([`IndexScatter`](primitives.md#scatter)):** sibling
+  [`par.scatter_add`](operators.md#scatter_add), `np.add.at`, inverted
+  `[np.sum(v[idx == b]) for b in range(n)]`, or `for i: h[idx[i]] += v[i]`
+  loops sharing an index array merge into one thread-privatized CPU pass or
+  atomic CUDA pass (e.g. GBDT grad/Hessian histograms and 6-channel BAM
+  pileups).
 
 <figure markdown="span">
   ![Exact 1-NN tiled pairwise fold preserves first-index tie semantics in 8 KiB L1 / 16 KiB SRAM](assets/diag-pairwise-1nn.svg)
-  <figcaption><strong>Figure 3.</strong> Law 6: exact 1-NN streams 16×128 score tiles in 8 KiB L1 / 16 KiB SRAM and merges (min_dist, idx) carries in strict left-to-right order.</figcaption>
+  <figcaption><strong>Figure 3.</strong> Ordered pairwise fold tiling: exact 1-NN streams 16×128 score tiles in 8 KiB L1 / 16 KiB SRAM and merges (min_dist, idx) carries in strict left-to-right order.</figcaption>
 </figure>
 
 ---
 
-## Wall 2: Reassociation & chunkwise duality (Laws 3 & 4)
+## Contraction & recurrence restructuring {#contraction-and-recurrence-restructuring}
 
-### Law 3: Bilinear contraction reassociation & shared-KV tiling {#law-3-bilinear-contraction-reassociation-shared-kv-tiling}
+### Bilinear contraction reassociation & shared-KV tiling {#bilinear-contraction-reassociation}
+
+<a id="law-3-bilinear-contraction-reassociation-shared-kv-tiling"></a>
 
 Chaining two bilinear contractions (`(U @ Vᵀ) @ Wᵀ`, such as latent attention
 `K = C_kv @ W_uk`, `V = C_kv @ W_uv`) can cost orders of magnitude more FLOPs
@@ -288,24 +309,27 @@ O = (softmax(Q_abs @ C_kv.T) @ C_kv) @ W_uv
 </div>
 </div>
 
-`contraction reassociation` emits a runtime shape-guarded branch so short-query
-decode runs tiled Law 1 attention directly over compressed `C_kv`, while
-long-query prefill takes the lower-FLOP expanded branch. For grouped-query
-attention (GQA), the head-group axis `G` folds into the query tile so all `G`
-query heads share one SRAM load of `K` and `V`.
+The `contraction reassociation` pass emits a runtime shape-guarded branch so
+short-query decode runs [rescaled-monoid attention](#rescaled-monoid-tiling)
+directly over compressed `C_kv`, while long-query prefill takes the lower-FLOP
+expanded branch. For grouped-query attention (GQA), the head-group axis `G`
+folds into the query tile so all `G` query heads share one SRAM load of `K` and
+`V`.
 
-### Law 4: Chunkwise state-space duality {#law-4-chunkwise-state-space-duality}
+### Chunkwise state-space duality {#chunkwise-state-space-duality}
+
+<a id="law-4-chunkwise-state-space-duality"></a>
 
 Plain Python recurrences (`for t in range(T): s = a[t] * s + b[t]`) have `O(T)`
 serial depth. Because affine maps compose associatively,
-`(a₂, b₂) ∘ (a₁, b₁) = (a₂ · a₁, a₂ · b₁ + b₂)`, `chunkwise scan` partitions
-time into chunks of `C = 64` and turns both scalar affine loops (EMA, IIR,
-Kalman) and bilinear matrix-state loops (Mamba-2) into division-free parallel
-scans and GEMMs:
+`(a₂, b₂) ∘ (a₁, b₁) = (a₂ · a₁, a₂ · b₁ + b₂)`, the `chunkwise scan` pass
+partitions time into chunks of `C = 64` and turns both scalar affine loops
+(EMA, IIR, Kalman) and bilinear matrix-state loops (Mamba-2) into division-free
+parallel [`IndexScan`](primitives.md#scan)s and GEMMs:
 
 <figure markdown="span">
-  ![Law 4 rewrites an O(T) serial recurrence into 4 parallel chunked steps](assets/diag-chunkwise-scan.svg)
-  <figcaption><strong>Figure 4.</strong> Law 4: chunkwise state-space duality splits an O(T) serial recurrence into parallel intra-chunk matmuls, a 64× shorter inter-chunk scan, and parallel state readout.</figcaption>
+  ![Chunkwise state-space duality rewrites an O(T) serial recurrence into 4 parallel chunked steps](assets/diag-chunkwise-scan.svg)
+  <figcaption><strong>Figure 4.</strong> Chunkwise state-space duality splits an O(T) serial recurrence into parallel intra-chunk matmuls, a 64× shorter inter-chunk scan, and parallel state readout.</figcaption>
 </figure>
 
 <div class="pk-xform" markdown>
@@ -337,19 +361,21 @@ Tensor Cores.
 
 ---
 
-## Wall 3: Structure-preserving shortcuts (Laws 2 & 5)
+## Structure-preserving shortcuts {#structure-preserving-shortcuts}
 
-### Law 2: Algebraic rematerialization in reverse-mode AD {#law-2-algebraic-rematerialization-in-reverse-mode-ad}
+### Algebraic rematerialization in reverse-mode AD {#algebraic-rematerialization}
+
+<a id="law-2-algebraic-rematerialization-in-reverse-mode-ad"></a>
 
 A naive reverse-mode tape saves every forward intermediate, bringing back
 `O(T²)` memory for attention and `O(M · V)` memory for cross-entropy. Before
-loop lowering, `algebraic_vjp` substitutes sufficient-statistic adjoints that
-save only `O(T · D)` tensors and recompute score tiles on-chip during
-backpropagation:
+loop lowering, Parakeet's [`algebraic_vjp`](autodiff.md) rules substitute
+sufficient-statistic adjoints that save only `O(T · D)` tensors and recompute
+score tiles on-chip during backpropagation:
 
 <figure markdown="span">
   ![Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip](assets/diag-rematerialization.svg)
-  <figcaption><strong>Figure 5.</strong> Law 2: algebraic rematerialization replaces O(T²) attention tapes and O(M·V) logit tapes with O(T·D) sufficient statistics, recomputing score tiles on-chip during backpropagation.</figcaption>
+  <figcaption><strong>Figure 5.</strong> Algebraic rematerialization replaces O(T²) attention tapes and O(M·V) logit tapes with O(T·D) sufficient statistics, recomputing score tiles on-chip during backpropagation.</figcaption>
 </figure>
 
 * **Attention backward (`flash_monoid_bwd`):** saves `(Q, K, V, O, lse)`,
@@ -360,12 +386,15 @@ backpropagation:
 * **LayerNorm / RMSNorm & softmax VJPs:** collapse multi-pass backward graphs
   into one pass (`dS = P · (dP − ∑ P · dP)`, dropping the `max` adjoint).
 
-### Law 5: Affine tile-interval mask pruning {#law-5-affine-tile-interval-mask-pruning}
+### Affine tile-interval mask pruning {#affine-tile-interval-mask-pruning}
+
+<a id="law-5-affine-tile-interval-mask-pruning"></a>
 
 Causal masks (`j <= i`), sliding windows (`i - j <= W`), and banded matrices
-evaluate millions of entries that are immediately discarded. `TileInterval`
-propagates each tile's coordinate box `[i₀, i₀ + Bₘ − 1] × [j₀, j₀ + Bₙ − 1]`
-through affine index predicates to classify every tile before loading data:
+evaluate millions of entries that are immediately discarded. Parakeet's
+`TileInterval` analyzer propagates each tile's coordinate box
+`[i₀, i₀ + Bₘ − 1] × [j₀, j₀ + Bₙ − 1]` through affine index predicates to
+classify every tile before loading data:
 
 <div class="pk-xform" markdown>
 <div class="pk-xform-col pk-xform-col--before" markdown>

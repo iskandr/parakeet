@@ -107,7 +107,7 @@ single tiled pass without materializing the `Q × R` weight matrix:
 ### Gaussian kernel regression
 
 Nadaraya-Watson smoothing weights references by `exp(-gamma * ‖q[i] − x[j]‖²)`.
-[Law 1 rescaled-monoid tiling](algebra.md#law-1-rescaled-semiring-monoids)
+[Rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling)
 streams tiles without allocating an `N × M` weight matrix:
 
 === "NumPy (`_numpy`)"
@@ -148,8 +148,9 @@ streams tiles without allocating an `N × M` weight matrix:
 
 Gradient-boosted trees accumulate gradients and Hessians into feature bins and
 pick the split with maximum gain. All four styles below share the same gain
-helper and lower to `O(N)` `IndexScatter`, fusing both histograms into one
-[thread-privatized pass](algebra.md#law-6-privatized-scatter-ordered-multi-state-carries):
+helper and lower to `O(N)` [`IndexScatter`](primitives.md#scatter), fusing both
+histograms into one
+[thread-privatized pass](algebra.md#ordered-pairwise-folds-and-privatized-scatter):
 
 ```python
 --8<-- "examples/algebraic_gallery.py:best_split_helper"
@@ -228,13 +229,13 @@ broadcast tensor and triggers cache and register tiling:
 A plain `for t in range(T):` affine recurrence `s = a[t] * s + b[t]` works for
 arbitrary `a` (including zero or negative coefficients) without numerical
 underflow and rewrites via
-[Law 4 chunkwise duality](algebra.md#law-4-chunkwise-state-space-duality) into
+[chunkwise state-space duality](algebra.md#chunkwise-state-space-duality) into
 a division-free parallel prefix scan. For short sequences with strictly positive
 decays (`a > 0`), the closed-form prefix product can also be written directly
 in NumPy or `par.scan` (note that `b / np.cumprod(a)` underflows in `float32`
 for long sequences, and `_comp` does `O(T²)` work):
 
-=== "Loop (`_loop` — arbitrary `a`, Law 4 `TileScan`)"
+=== "Loop (`_loop` — arbitrary `a`, chunkwise `TileScan`)"
 
     ```python
     --8<-- "examples/algebraic_gallery.py:iir_filter_loop"
@@ -260,9 +261,10 @@ for long sequences, and `_comp` does `O(T²)` work):
 
 ### Mamba-2 state-space recurrence
 
-The same Law 4 pass turns a 6-line bilinear matrix-state loop into
-division-free chunkwise GEMMs that lower directly to CPU register tiles, Metal
-`simdgroup_matrix`, and CUDA TF32 WMMA:
+The same [chunkwise duality](algebra.md#chunkwise-state-space-duality) pass
+turns a 6-line bilinear matrix-state loop into division-free chunkwise GEMMs
+that lower directly to CPU register tiles, Metal `simdgroup_matrix`, and CUDA
+TF32 WMMA:
 
 ```python
 --8<-- "examples/algebraic_gallery.py:mamba2_ssd"
@@ -275,12 +277,13 @@ division-free chunkwise GEMMs that lower directly to CPU register tiles, Metal
 ### Causal attention
 
 The `_numpy` and `_helpers` (`par.nn.scaled_dot_product_attention`) forms
-automatically compose [online monoidal tiling](algebra.md#law-1-rescaled-semiring-monoids)
-(no `T × T` matrices), [tile-interval block skipping](algebra.md#law-5-affine-tile-interval-mask-pruning)
+automatically compose [rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling)
+(no `T × T` matrices), [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning)
 (upper triangle never loaded), and
-[rematerialized AD](algebra.md#law-2-algebraic-rematerialization-in-reverse-mode-ad)
-under `par.grad`, `par.jvp`, and `par.hvp`. The `_comp`, `_loop`, and `_par`
-forms compute the exact same result without triggering `flash_monoid`:
+[algebraic rematerialization](algebra.md#algebraic-rematerialization)
+under [`par.grad`](autodiff.md), `par.jvp`, and `par.hvp`. The `_comp`, `_loop`,
+and `_par` forms compute the exact same result without triggering
+`flash_monoid`:
 
 === "NumPy (`_numpy`)"
 
@@ -354,7 +357,7 @@ equivalent row-wise spellings:
 
 ### Multi-head latent attention
 
-[Law 3 contraction reassociation](algebra.md#law-3-bilinear-contraction-reassociation-shared-kv-tiling)
+[Bilinear contraction reassociation](algebra.md#bilinear-contraction-reassociation)
 absorbs `w_uk` into `q` and defers `w_uv` during short-query decode so tiled
 attention runs directly over the compressed latent `c_kv`:
 
@@ -377,9 +380,10 @@ so all `G` query heads reuse one shared-memory load of `k` and `v`:
 
 ### Dataclasses, methods, and polymorphic dispatch
 
-`@dataclass` types and `par.nn.Module` subclasses inline pure methods,
-`@property`, `__call__`, and structural `match`/`case` completely during
-elaboration with zero `PyObject` overhead:
+`@dataclass` types and [`par.nn.Module`](language.md#objects-parnnmodule-and-records)
+subclasses inline pure methods, `@property`, `__call__`, and structural
+`match`/`case` completely during [elaboration](internals.md#2-elaboration)
+(Parakeet's compile-time staging pass) with zero `PyObject` overhead:
 
 ```python
 --8<-- "examples/protein_and_layers.py:protein_and_layers"

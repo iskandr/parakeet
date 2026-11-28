@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -62,8 +63,11 @@ def run_cpu32(threads: int = 32, stages: str = "release_cpu,bio,trees,scientific
   )
 
   def _run(cmd, label):
+    stage_cache = f"/tmp/pk_cache_{label}"
+    shutil.rmtree(stage_cache, ignore_errors=True)
+    stage_env = dict(env, PARAKEET_CACHE_DIR=stage_cache)
     print(f"\n===== {label}: {' '.join(cmd)}", flush=True)
-    p = subprocess.run(cmd, cwd=repo, env=env, check=False)
+    p = subprocess.run(cmd, cwd=repo, env=stage_env, check=False)
     if p.returncode != 0:
       print(f"WARNING: {label} exited with code {p.returncode}", flush=True)
 

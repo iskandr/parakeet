@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 400" width="680" height="400" role="img" aria-label="Cold Compile Time — 32-Core CPU Scientific Suite (Parakeet vs. Numba)">
+<rect x="0.5" y="0.5" width="679" height="399" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Cold Compile Time — 32-Core CPU Scientific Suite (Parakeet vs. Numba)</text>
+<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Isolated cold cache per stage; fastest Parakeet style vs. parallel Numba (1T on EMA).</text>
+<rect x="20.0" y="59" width="12" height="12" rx="2.5" fill="#0d9488"/>
+<text x="37.0" y="69.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f766e">Parakeet (fastest style)</text>
+<rect x="219.6" y="59" width="12" height="12" rx="2.5" fill="#2563eb"/>
+<text x="236.6" y="69.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">Numba (@njit)</text>
+<rect x="195.6" y="84.0" width="464.4" height="252.0" rx="5" fill="#fafbfc" stroke="#e2e8f0"/>
+<line x1="195.6" y1="84.0" x2="195.6" y2="336.0" stroke="#e2e8f0"/>
+<text x="195.6" y="354.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">0</text>
+<line x1="303.6" y1="84.0" x2="303.6" y2="336.0" stroke="#e2e8f0"/>
+<text x="303.6" y="354.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">1</text>
+<line x1="411.6" y1="84.0" x2="411.6" y2="336.0" stroke="#e2e8f0"/>
+<text x="411.6" y="354.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">2</text>
+<line x1="519.6" y1="84.0" x2="519.6" y2="336.0" stroke="#e2e8f0"/>
+<text x="519.6" y="354.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">3</text>
+<line x1="627.6" y1="84.0" x2="627.6" y2="336.0" stroke="#e2e8f0"/>
+<text x="627.6" y="354.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">4</text>
+<text x="427.8" y="372.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Cold first-call compile time (seconds, lower is better)</text>
+<text x="185.6" y="109.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Black-Scholes (2M)</text>
+<rect x="195.6" y="90.0" width="59.0" height="13.0" rx="3" fill="#0d9488" fill-opacity="0.92"/>
+<text x="260.6" y="100.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">0.55 s</text>
+<rect x="195.6" y="107.0" width="163.7" height="13.0" rx="3" fill="#2563eb" fill-opacity="0.82"/>
+<text x="365.3" y="117.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="500" fill="#475569">1.52 s</text>
+<line x1="195.6" y1="126.0" x2="660.0" y2="126.0" stroke="#e2e8f0"/>
+<text x="185.6" y="151.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Mandelbrot (1024²)</text>
+<rect x="195.6" y="132.0" width="24.5" height="13.0" rx="3" fill="#0d9488" fill-opacity="0.92"/>
+<text x="226.1" y="142.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">0.23 s</text>
+<rect x="195.6" y="149.0" width="84.3" height="13.0" rx="3" fill="#2563eb" fill-opacity="0.82"/>
+<text x="285.9" y="159.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="500" fill="#475569">0.78 s</text>
+<line x1="195.6" y1="168.0" x2="660.0" y2="168.0" stroke="#e2e8f0"/>
+<text x="185.6" y="193.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Direct N-body (4,096)</text>
+<rect x="195.6" y="174.0" width="32.8" height="13.0" rx="3" fill="#0d9488" fill-opacity="0.92"/>
+<text x="234.4" y="184.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">0.30 s</text>
+<rect x="195.6" y="191.0" width="69.0" height="13.0" rx="3" fill="#2563eb" fill-opacity="0.82"/>
+<text x="270.6" y="201.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="500" fill="#475569">0.64 s</text>
+<line x1="195.6" y1="210.0" x2="660.0" y2="210.0" stroke="#e2e8f0"/>
+<text x="185.6" y="235.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">2D Jacobi (1024²)</text>
+<rect x="195.6" y="216.0" width="32.7" height="13.0" rx="3" fill="#0d9488" fill-opacity="0.92"/>
+<text x="234.3" y="226.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">0.30 s</text>
+<rect x="195.6" y="233.0" width="63.9" height="13.0" rx="3" fill="#2563eb" fill-opacity="0.82"/>
+<text x="265.5" y="243.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="500" fill="#475569">0.59 s</text>
+<line x1="195.6" y1="252.0" x2="660.0" y2="252.0" stroke="#e2e8f0"/>
+<text x="185.6" y="277.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">EMA scan (10M)</text>
+<rect x="195.6" y="258.0" width="30.8" height="13.0" rx="3" fill="#0d9488" fill-opacity="0.92"/>
+<text x="232.4" y="268.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">0.29 s</text>
+<rect x="195.6" y="275.0" width="48.2" height="13.0" rx="3" fill="#2563eb" fill-opacity="0.82"/>
+<text x="249.8" y="285.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="500" fill="#475569">0.45 s</text>
+<line x1="195.6" y1="294.0" x2="660.0" y2="294.0" stroke="#e2e8f0"/>
+<text x="185.6" y="319.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">K-means (200K × 32)</text>
+<rect x="195.6" y="300.0" width="63.3" height="13.0" rx="3" fill="#0d9488" fill-opacity="0.92"/>
+<text x="264.9" y="310.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">0.59 s</text>
+<rect x="195.6" y="317.0" width="382.2" height="13.0" rx="3" fill="#2563eb" fill-opacity="0.82"/>
+<text x="583.8" y="327.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="500" fill="#475569">3.54 s</text>
+<text x="20" y="390" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: docs/assets/modal-cpu32-scientific.json · 32-core x86_64 Linux, fresh PARAKEET_CACHE_DIR</text>
+</svg>
