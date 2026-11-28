@@ -1918,18 +1918,41 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
 
 
 def _scatter_siblings(block, k, s, facts, allocs, out):
-  """Cross only pure scalar defs, shape checks, and fresh destinations. On a shape error,
-  reproduce earlier per-index checks before raising the later error."""
+  """Cross only pure scalar defs, shape checks, fresh destinations, and pure
+  constant-fill maps initializing those fresh destinations (e.g. identity fills
+  for ``mul``/``min``/``max`` scatter-reduces). On a shape error, reproduce
+  earlier per-index checks before raising the later error."""
   step_facts = facts.fork()
   while k < len(block):
     j = k
-    while j < len(block) and (
-      isinstance(block[j], (ir.Check, ir.Alloc))
-      or (isinstance(block[j], Assign) and not isinstance(block[j].var.type, ir.BufType) and pure(block[j].value))
-    ):
-      if any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(block[j]) for x in ir.walk_expr(e)):
-        break
-      j += 1
+    fresh_seen: set[int] = set()
+    while j < len(block):
+      st = block[j]
+      if isinstance(st, ir.Alloc):
+        if any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e)):
+          break
+        fresh_seen.add(st.var.uid)
+        j += 1
+        continue
+      if isinstance(st, ir.Check) or (
+        isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and pure(st.value)
+      ):
+        if any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e)):
+          break
+        j += 1
+        continue
+      if isinstance(st, IndexMap) and not st.scope.owned:
+        rm, wm = buffer_accesses([st])
+        if (
+          not rm
+          and wm
+          and wm <= fresh_seen
+          and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e))
+          and all(isinstance(t, ir.ReleaseScope) or (isinstance(t, ir.Store) and pure(t.value)) for t in st.body)
+        ):
+          j += 1
+          continue
+      break
     if j == len(block) or not isinstance(block[j], IndexScatter):
       break
     nxt = block[j]

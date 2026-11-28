@@ -123,6 +123,18 @@ class RaggedArray:
       base = int(sub_off[0])
       end = int(sub_off[-1])
       return RaggedArray(_slice_leading(self.values, base, end), sub_off - base)
+    if isinstance(idx, np.ndarray) and idx.dtype == np.bool_:
+      if idx.ndim != 1 or len(idx) != n:
+        raise IndexError(f"boolean mask shape {idx.shape} does not match RaggedArray length {n}")
+      kept = [self[i] for i in range(n) if idx[i]]
+      if not kept:
+        vals = (
+          self.values.numpy()
+          if getattr(type(self.values), "__parakeet_device_array__", False)
+          else np.asarray(self.values)
+        )
+        return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
+      return RaggedArray.from_sequences(kept)
     i = int(idx)
     if i < 0:
       i += n
@@ -156,3 +168,27 @@ class RaggedArray:
         out[i, :L] = vals[s:e]
         mask[i, :L] = True
     return (out, mask) if return_mask else out
+
+  def __arrow_c_array__(self, requested_schema=None):
+    """Export this :class:`RaggedArray` zero-copy via the Arrow PyCapsule Interface.
+
+    ``uint8`` payloads export as ``LargeBinary`` (``Z``) / ``Binary`` (``z``);
+    numeric payloads export as ``LargeList`` (``+L``) / ``List`` (``+l``).
+    """
+    from .arrow import to_arrow
+
+    return to_arrow(self, requested_schema=requested_schema)
+
+  @classmethod
+  def from_arrow(cls, obj) -> RaggedArray:
+    """Import a non-null Arrow Binary/Utf8/List array zero-copy as a :class:`RaggedArray`."""
+    from .arrow import MaskedArray, from_arrow
+
+    res = from_arrow(obj)
+    if isinstance(res, MaskedArray):
+      raise ValueError(
+        "Arrow array contains nulls; use parakeet.from_arrow() to import as MaskedArray(RaggedArray, valid)"
+      )
+    if isinstance(res, RaggedArray):
+      return res
+    raise TypeError(f"Arrow array did not produce a RaggedArray (got {type(res).__name__})")

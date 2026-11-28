@@ -1299,20 +1299,41 @@ def flatnonzero(el, a):
   return el.nonzero1d(el.cast_array(el.flat_view(a) if a.rank != 1 else a, Bool))
 
 
-def _emit_scatter_add(
+def _scatter_reduce(
   el,
   n: Expr,
   idx: ArrayVal,
   values: ArrayVal | None,
   out_elt,
-  check_bounds: bool,
   *,
+  op: str = "add",
+  check_bounds: bool = True,
   where: ArrayVal | None = None,
   ignore_oob: bool = False,
 ) -> ArrayVal:
-  """Allocate a zeroed 1-d array of length ``n`` and emit an :class:`IndexScatter`
-  summing ``values`` (or ``1``) into ``out[idx[i]]``, optionally guarded by
-  ``where`` and/or ignoring out-of-range indices (``ignore_oob=True``)."""
+  """Allocate a 1-d array of length ``n`` seeded with ``identity(op, out_elt)``
+  and emit an :class:`IndexScatter` folding ``values`` (or ``1``) into
+  ``out[idx[i]]`` via associative ``op`` (``"add"``, ``"mul"``, ``"min"``,
+  ``"max"``), optionally guarded by ``where``."""
+  from ..transforms.lowering import identity as _scatter_identity
+
+  if op not in ("add", "mul", "min", "max"):
+    raise el.error(StaticValueError, f"scatter_reduce() op must be one of add/mul/min/max, got {op!r}")
+  if out_elt.kind == "b":
+    raise el.error(
+      TypeInferenceError,
+      f"scatter_reduce({op!r}) does not support boolean values; cast to an integer dtype first",
+    )
+  tape = el.tape
+  if (
+    op != "add"
+    and tape is not None
+    and not tape.muted
+    and out_elt.kind == "f"
+    and values is not None
+    and tape.is_active(el, values)
+  ):
+    raise el.no_derivative(f"differentiation through scatter_reduce(op={op!r}) is only implemented for op='add'")
   idx = el.as_concrete(idx) if idx.buf is None and idx.cost > CHEAP_COST else idx
   if values is not None and values.buf is None and values.cost > CHEAP_COST:
     values = el.as_concrete(values)
@@ -1323,10 +1344,19 @@ def _emit_scatter_add(
     el.consume(values)
   if where is not None:
     el.consume(where)
-  out = el.alloc_array(out_elt, (n,), zero=True, label="scatter")
+  out = el.alloc_array(out_elt, (n,), zero=(op == "add"), label="scatter")
+  if op != "add":
+    ident = _scatter_identity(op, out_elt)
+    if ident is None:
+      raise el.error(TypeInferenceError, f"scatter_reduce({op!r}) has no identity for dtype {out_elt}")
+    el.store_array(out, ident)
   jvp = el.jvp
   d_out = None
   if jvp is not None and not jvp.muted and out_elt.kind == "f" and values is not None and jvp.has_tangent(el, values):
+    if op != "add":
+      raise el.no_derivative(
+        f"forward-mode differentiation through scatter_reduce(op={op!r}) is only implemented for op='add'"
+      )
     d_out = jvp.ensure_zero_buf_tangent(el, out, label="d_scatter")
   iv = Var("i", I)
   sc = Scope("scatter")
@@ -1373,7 +1403,7 @@ def _emit_scatter_add(
       pos = raw
       where_expr = cond
     val = cast(el.tmp(el.elem(values, (iv,)), "val"), out_elt) if values is not None else Const(1, out_elt)
-    updates.append(ScatterUpdate(out.buf, val, "add"))
+    updates.append(ScatterUpdate(out.buf, val, op))
     if d_out is not None:
       dval = jvp.tangent_expr(el, val)
       if dval is not None:
@@ -1386,22 +1416,63 @@ def _emit_scatter_add(
   return out
 
 
+def _emit_scatter_add(
+  el,
+  n: Expr,
+  idx: ArrayVal,
+  values: ArrayVal | None,
+  out_elt,
+  check_bounds: bool,
+  *,
+  where: ArrayVal | None = None,
+  ignore_oob: bool = False,
+) -> ArrayVal:
+  """Allocate a zeroed 1-d array of length ``n`` and emit an :class:`IndexScatter`
+  summing ``values`` (or ``1``) into ``out[idx[i]]``, optionally guarded by
+  ``where`` and/or ignoring out-of-range indices (``ignore_oob=True``)."""
+  return _scatter_reduce(
+    el,
+    n,
+    idx,
+    values,
+    out_elt,
+    op="add",
+    check_bounds=check_bounds,
+    where=where,
+    ignore_oob=ignore_oob,
+  )
+
+
 def ufunc_at(el, op: str, a, indices, b=None):
-  """In-place unbuffered scatter (``np.add.at(a, idx, b)``) lowered to ``IndexScatter``."""
-  if op != "add":
-    raise el.error(UnsupportedError, f"np.{op}.at() is not supported; currently np.add.at() is supported")
+  """In-place unbuffered scatter (``np.{add,multiply,minimum,maximum}.at(a, idx, b)``)
+  lowered to :class:`IndexScatter`."""
+  scatter_op = {
+    "add": "add",
+    "multiply": "mul",
+    "mul": "mul",
+    "minimum": "min",
+    "min": "min",
+    "maximum": "max",
+    "max": "max",
+  }.get(op)
+  if scatter_op is None:
+    raise el.error(
+      UnsupportedError, f"np.{op}.at() is not supported; add, multiply, minimum, and maximum are supported"
+    )
   if b is None:
-    raise el.error(TypeInferenceError, "add.at() requires a third argument 'b'")
+    raise el.error(TypeInferenceError, f"{op}.at() requires a third argument 'b'")
   out = _arr(el, a)
   if out.rank != 1 or out.buf is None:
-    raise el.error(UnsupportedError, "np.add.at() requires a concrete 1-d destination array")
+    raise el.error(UnsupportedError, f"np.{op}.at() requires a concrete 1-d destination array")
+  if out.elt.kind == "b":
+    raise el.error(TypeInferenceError, f"np.{op}.at() does not support boolean destination arrays")
   idx = _arr(el, indices)
   if idx.rank != 1 or idx.elt.kind not in "iu":
-    raise el.error(TypeInferenceError, f"np.add.at() expects 1-d integer indices, got {describe(idx)}")
+    raise el.error(TypeInferenceError, f"np.{op}.at() expects 1-d integer indices, got {describe(idx)}")
   if isinstance(b, ArrayVal) and b.rank > 0:
     val_arr = _arr(el, b)
     if val_arr.rank != 1:
-      raise el.error(TypeInferenceError, f"np.add.at() expects scalar or 1-d values, got {describe(val_arr)}")
+      raise el.error(TypeInferenceError, f"np.{op}.at() expects scalar or 1-d values, got {describe(val_arr)}")
     if not (
       (isinstance(idx.shape[0], Var) and isinstance(val_arr.shape[0], Var) and idx.shape[0].uid == val_arr.shape[0].uid)
       or (
@@ -1410,7 +1481,9 @@ def ufunc_at(el, op: str, a, indices, b=None):
         and idx.shape[0].value == val_arr.shape[0].value
       )
     ):
-      el.check(cmp("eq", idx.shape[0], val_arr.shape[0]), "ValueError", "np.add.at() indices and values lengths differ")
+      el.check(
+        cmp("eq", idx.shape[0], val_arr.shape[0]), "ValueError", f"np.{op}.at() indices and values lengths differ"
+      )
   else:
     val_s = el.as_scalar(b, "b")
     val_arr = el.delayed(val_s.type.strong, idx.shape, lambda _: val_s, cost=0)
@@ -1422,6 +1495,8 @@ def ufunc_at(el, op: str, a, indices, b=None):
     and out.elt.kind == "f"
     and (tape.is_active(el, out) or tape.is_active(el, val_arr))
   ):
+    if scatter_op != "add":
+      raise el.no_derivative(f"differentiation through np.{op}.at() is only implemented for np.add.at()")
     from .adverbs import scatter_add as _scatter_add_fn
 
     delta = _scatter_add_fn.impl(el, out.shape[0], idx, el.cast_array(val_arr, out.elt))
@@ -1436,10 +1511,13 @@ def ufunc_at(el, op: str, a, indices, b=None):
   jvp = el.jvp
   d_out_buf = None
   if jvp is not None and not jvp.muted and out.elt.kind == "f":
-    if out.buf.uid in jvp.buf_t:
-      d_out_buf = jvp.buf_t[out.buf.uid]
-    elif jvp.has_tangent(el, val_c):
-      d_out_buf = jvp.ensure_zero_buf_tangent(el, out, label="d_scatter").buf
+    if out.buf.uid in jvp.buf_t or jvp.has_tangent(el, val_c):
+      if scatter_op != "add":
+        raise el.no_derivative(f"forward-mode differentiation through np.{op}.at() is only implemented for np.add.at()")
+      if out.buf.uid in jvp.buf_t:
+        d_out_buf = jvp.buf_t[out.buf.uid]
+      else:
+        d_out_buf = jvp.ensure_zero_buf_tangent(el, out, label="d_scatter").buf
   iv = Var("i", I)
   sc = Scope("scatter")
   body: list = []
@@ -1457,8 +1535,8 @@ def ufunc_at(el, op: str, a, indices, b=None):
       )
     dest_pos = el.tmp(el.index_expr(out, (pos,)), "dpos")
     val = cast(el.tmp(el.elem(val_c, (iv,)), "val"), out.elt)
-    updates.append(ScatterUpdate(out.buf, val, "add"))
-    if d_out_buf is not None:
+    updates.append(ScatterUpdate(out.buf, val, scatter_op))
+    if scatter_op == "add" and d_out_buf is not None:
       dval = jvp.tangent_expr(el, val)
       if dval is not None:
         with jvp.computing(el):

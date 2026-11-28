@@ -1067,6 +1067,76 @@ def _scatter_add_entry(el, n, idx, values, where=None):
 scatter_add = _ScatterAddFunction("scatter_add", _scatter_add_entry)
 
 
+_SCATTER_OP_ALIASES = {
+  "add": "add",
+  "sum": "add",
+  "mul": "mul",
+  "prod": "mul",
+  "min": "min",
+  "max": "max",
+}
+
+
+def _norm_scatter_op(el, op) -> str:
+  if isinstance(op, str):
+    key = _SCATTER_OP_ALIASES.get(op)
+    if key is not None:
+      return key
+  uf = op if isinstance(op, prims.UFunc) else prims.BY_NUMPY.get(op)
+  if uf is not None and uf.name in ("add", "mul", "min", "max"):
+    return uf.name
+  raise el.error(
+    StaticValueError,
+    f"scatter_reduce() op must be one of 'add', 'mul', 'min', 'max' (or np.add/multiply/minimum/maximum), got {op!r}",
+  )
+
+
+def _scatter_reduce_entry(el, n, idx, values, op="add", where=None):
+  """Generalized ``ReduceByIndex`` scatter-reduce: return a 1-d array of length
+  ``n`` initialized to ``identity(op)`` where ``out[idx[i]] = op(out[idx[i]], values[i])``
+  for every ``i`` (optionally guarded by ``where``).
+
+  Supports ``op`` in ``"add"``/``"sum"``, ``"mul"``/``"prod"``, ``"min"``, ``"max"``
+  (or the matching NumPy ufuncs). Lowers to :class:`~parakeet.syntax.ir.IndexScatter`
+  and fuses sibling scatters sharing the same ``idx`` and ``where`` into one pass."""
+  from .numpy_lib import _arr
+  from .numpy_lib import _scatter_reduce as _emit_scatter_reduce
+
+  op_name = _norm_scatter_op(el, op)
+  if op_name == "add":
+    return _scatter_add_impl(el, n, idx, values, where=where)
+
+  size = cast(el.as_scalar(n, "n"), I)
+  el.check(cmp("ge", size, ZERO), "ValueError", "scatter_reduce() length must not be negative")
+  idx_arr = _arr(el, idx)
+  if idx_arr.rank != 1:
+    raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx array")
+  if idx_arr.elt.kind not in "iu":
+    raise el.error(TypeInferenceError, f"scatter_reduce() idx must be integer, got {idx_arr.elt}")
+  val_arr = _arr(el, values)
+  if val_arr.rank != 1:
+    raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx and values arrays")
+  el.check(
+    cmp("eq", idx_arr.shape[0], val_arr.shape[0]), "ValueError", "scatter_reduce() idx and values lengths differ"
+  )
+  where_arr = _arr(el, where) if where is not None else None
+  if where_arr is not None:
+    if where_arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() where mask must be 1-d")
+    el.check(
+      cmp("eq", idx_arr.shape[0], where_arr.shape[0]), "ValueError", "scatter_reduce() idx and where lengths differ"
+    )
+  return _emit_scatter_reduce(el, size, idx_arr, val_arr, val_arr.elt.strong, op=op_name, where=where_arr)
+
+
+class _ScatterReduceFunction(LibFunction):
+  def __call__(self, n, idx, values, op="add", where=None):
+    return super().__call__(n, idx, values, op=op, where=where)
+
+
+scatter_reduce = _ScatterReduceFunction("scatter_reduce", _scatter_reduce_entry)
+
+
 class FixedList:
   """Python fallback for ``par.fixed_list(capacity, dtype)`` when executed outside ``@par.jit``."""
 
@@ -1956,7 +2026,7 @@ def _builtin_filter(el, pred, x):
 
 __all__ = [
     "LibFunction", "map", "each", "allpairs", "outer_map", "reduce", "scan", "imap", "ireduce",
-    "parfor", "filter", "filter_reduce", "scatter_add", "scan_axis", "grad", "value_and_grad", "Gradient",
+    "parfor", "filter", "filter_reduce", "scatter_add", "scatter_reduce", "scan_axis", "grad", "value_and_grad", "Gradient",
     "topk_fold", "topk", "tanimoto_topk", "ipa_attention", "stop_gradient", "custom_vjp", "CustomVJP",
     "checkpoint", "Checkpointed", "jvp", "custom_jvp", "CustomJVP", "jvp_for", "vjp_for",
     "register_custom_jvp", "register_custom_vjp", "CUSTOM_JVP_RULES", "CUSTOM_VJP_RULES",

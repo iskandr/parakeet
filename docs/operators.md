@@ -19,7 +19,7 @@ import parakeet as par
 | Reduce an array or index grid | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold) |
 | Running prefix sum or recurrence | [`par.scan`](#scan) |
 | Boolean compaction or 1-to-K ragged expansion | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce), [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs) |
-| Histograms and indexed accumulation | [`par.scatter_add`](#scatter_add) |
+| Histograms and indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce) |
 | 2D / banded dynamic programming | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) |
 | Side-effecting parallel loops | [`par.parfor`](#parfor) |
 
@@ -196,6 +196,20 @@ loops.
 
 ```python
 grad_hist = par.scatter_add(256, bin_ids, grads)
+```
+
+### `par.scatter_reduce(n, idx, vals, op="add", where=None)` {#scatter_reduce}
+
+Generalized associative scatter-reduce over `op` in `"add"`/`"sum"`,
+`"mul"`/`"prod"`, `"min"`, or `"max"` (or the corresponding NumPy ufunc),
+optionally guarded by `where`. Outputs are seeded with the operator's identity
+(`0`, `1`, `+∞`, `-∞`) and multiple `scatter_reduce` calls sharing `(idx, where)`
+automatically fuse into a single-pass multi-channel [`IndexScatter`](primitives.md#scatter)
+(driving fused `groupby` aggregations in [`parakeet.pandas`](wrappers.md)).
+Also triggered by `np.{add,multiply,minimum,maximum}.at`.
+
+```python
+group_max = par.scatter_reduce(n_groups, keys, vals, op="max", where=valid)
 ```
 
 ---

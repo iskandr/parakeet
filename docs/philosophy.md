@@ -138,24 +138,29 @@ or SciPy.
   width) rather than online search; chunkwise `TileScan` covers affine and
   bilinear recurrences rather than arbitrary scans.
 
-### Library wrapping (`numpy`, `scipy`, and Arrow / pandas 3+ roadmap)
+### Library wrapping (`parakeet.numpy`, `parakeet.scipy`, `parakeet.arrow`, `parakeet.pandas`)
 
-* **How NumPy is wrapped today:** Inside `@par.jit`, Parakeet intercepts calls
-  to real `import numpy as np` functions via internal staged handlers
-  (`parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib,index_lib}.py`),
-  and re-exports common NumPy functions on the top-level `parakeet` namespace.
-  There is not yet a dedicated `parakeet.numpy` or `parakeet.scipy` submodule.
-  Core NumPy 2 arguments (`axis`, `keepdims`, `dtype`, `initial`, `ddof`,
-  `rtol`, `atol`, `equal_nan`) match NumPy faithfully, while a few optional
-  kwargs (`out=`, `order=`, `where=` on ufuncs) are not yet implemented—tracked
-  alongside planned `parakeet.numpy` and `parakeet.scipy` submodules in
+Rather than building monolithic per-library compiler sidecars, Parakeet wraps
+external libraries through four explicit, thin modules—all lowering onto the
+same [core `Index*` primitives](primitives.md#why-this-set) and compile-time
+records (see [Library wrappers & Arrow / pandas](wrappers.md) and
+[Supported functions](supported.md) for complete supported vs. unsupported
+tables):
+
+* **`parakeet.numpy`:** explicit NumPy wrapper (`linalg`, `random`, ufuncs,
+  dtypes) mirroring the exact handlers also intercepted automatically on
+  `import numpy as np`. Unsupported kwargs (`out=`, `order=`, `where=` on
+  ufuncs) and remaining parity items are tracked in
   [Issue #117](https://github.com/iskandr/parakeet/issues/117).
-* **Apache Arrow & pandas 3+ roadmap:** Parakeet's `RaggedArray(values, offsets)`
-  (a flat values buffer plus 64-bit CSR row offsets for variable-length rows)
-  and compile-time record types (`@dataclass` / SoA) map directly onto Apache
-  Arrow's columnar format (`LargeListArray` / `ListArray`,
-  `LargeStringArray` / `StringArray`, `StructArray`, plus optional validity
-  bitmaps). Planned support for the zero-copy Arrow C Data Interface
-  (`__arrow_c_array__` / `__arrow_c_stream__`)—tracked in
-  [Issue #115](https://github.com/iskandr/parakeet/issues/115)—is designed to
-  unlock zero-copy interop with **pandas 3+**, Polars, PyArrow, and DuckDB.
+* **`parakeet.scipy`:** zero-dependency compiled subset covering `special`,
+  `linalg`, `spatial.distance` (`cdist`/`pdist`), and `signal` (`lfilter`),
+  also auto-registered on real `scipy.*` callables when SciPy is installed.
+* **`parakeet.arrow`:** zero-dependency `ctypes` + PyCapsule implementation of
+  the Apache Arrow C Data Interface (`__arrow_c_array__` /
+  `__arrow_c_stream__`) mapping primitive arrays, validity bitmaps
+  (`MaskedArray`), Binary/Utf8/List (`RaggedArray`), and Struct/RecordBatch/
+  Stream (`Table`) zero-copy into `@par.jit` ([Issue #115](https://github.com/iskandr/parakeet/issues/115)).
+* **`parakeet.pandas`:** thin columnar `Series` / `DataFrame` / `GroupBy` layer
+  over `parakeet.arrow`, `par.scatter_reduce`, and `FrozenHashTable`—compiling
+  masked reductions, row filters, hash joins, and multi-op groupby into fused
+  `Index*` passes with zero pandas-specific IR.

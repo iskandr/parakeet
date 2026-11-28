@@ -38,6 +38,7 @@ nav:
       - Using Parakeet:
           - The compiled language: language.md
           - Data-parallel operators: operators.md
+          - Library wrappers & Arrow / pandas: wrappers.md
           - Automatic differentiation: autodiff.md
           - Backends and GPUs: backends.md
           - Performance and tuning: performance.md

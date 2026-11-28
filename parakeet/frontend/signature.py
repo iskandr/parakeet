@@ -325,6 +325,15 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     )
   if callable(value) or isinstance(value, pytypes.ModuleType):
     return ("o", Ref(value))
+  # Apache Arrow C Data / PyCapsule Interface (PyArrow, pandas 3+, Polars, DuckDB, nanoarrow)
+  if hasattr(value, "__arrow_c_array__") or hasattr(value, "__arrow_c_stream__"):
+    from ..arrow import from_arrow
+
+    try:
+      converted = from_arrow(value)
+    except Exception as e:  # noqa: BLE001 - foreign Arrow exporters can raise anything
+      raise Unsupported(f"could not import Arrow object {type(value).__module__}.{type(value).__name__}: {e}") from None
+    return classify(converted, leaves, fixups)
   # last resort: anything that can present itself as a numeric array
   if hasattr(value, "__array__") or hasattr(value, "__array_interface__"):
     try:

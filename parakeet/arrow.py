@@ -1,0 +1,1182 @@
+"""Zero-dependency Apache Arrow C Data / PyCapsule Interface and columnar primitives.
+
+Implements the official Apache Arrow C Data Interface (``ArrowSchema``,
+``ArrowArray``, ``ArrowArrayStream``) and PyCapsule Interface
+(``__arrow_c_array__``, ``__arrow_c_stream__``) using Python's standard
+:mod:`ctypes` and :mod:`numpy`, with **zero** required dependency on ``pyarrow``
+or ``pandas``.
+
+Every Arrow column maps directly onto Parakeet's existing compile-time data
+structures with zero copy whenever layouts match:
+
+* Fixed-width primitives (``bool``, ``int8..64``, ``uint8..64``, ``float32``,
+  ``float64``) -> :class:`numpy.ndarray` view (or :class:`MaskedArray` when
+  nulls are present).
+* Variable-length binary / UTF-8 / list arrays (``z``, ``Z``, ``u``, ``U``,
+  ``+l``, ``+L``) -> :class:`~parakeet.RaggedArray` (or :class:`MaskedArray`
+  wrapping a ``RaggedArray``).
+* ``StructArray`` (``+s``) / ``RecordBatch`` / ``Table`` / ``ArrowArrayStream``
+  -> :class:`Table`, a compile-time record of named columns that dissolves into
+  flat array leaves during elaboration with zero sidecar IR.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from .ragged import RaggedArray
+
+# ---------------------------------------------------------------------------
+# Arrow C Data Interface ABI structs (arrow.apache.org/docs/format/CDataInterface.html)
+# ---------------------------------------------------------------------------
+
+
+class ArrowSchema(ctypes.Structure):
+  pass
+
+
+_SCHEMA_RELEASE = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowSchema))
+ArrowSchema._fields_ = [
+  ("format", ctypes.c_char_p),
+  ("name", ctypes.c_char_p),
+  ("metadata", ctypes.c_char_p),
+  ("flags", ctypes.c_int64),
+  ("n_children", ctypes.c_int64),
+  ("children", ctypes.POINTER(ctypes.POINTER(ArrowSchema))),
+  ("dictionary", ctypes.POINTER(ArrowSchema)),
+  ("release", _SCHEMA_RELEASE),
+  ("private_data", ctypes.c_void_p),
+]
+
+
+class ArrowArray(ctypes.Structure):
+  pass
+
+
+_ARRAY_RELEASE = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))
+ArrowArray._fields_ = [
+  ("length", ctypes.c_int64),
+  ("null_count", ctypes.c_int64),
+  ("offset", ctypes.c_int64),
+  ("n_buffers", ctypes.c_int64),
+  ("n_children", ctypes.c_int64),
+  ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+  ("children", ctypes.POINTER(ctypes.POINTER(ArrowArray))),
+  ("dictionary", ctypes.POINTER(ArrowArray)),
+  ("release", _ARRAY_RELEASE),
+  ("private_data", ctypes.c_void_p),
+]
+
+
+class ArrowArrayStream(ctypes.Structure):
+  pass
+
+
+_STREAM_GET_SCHEMA = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ArrowArrayStream), ctypes.POINTER(ArrowSchema))
+_STREAM_GET_NEXT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ArrowArrayStream), ctypes.POINTER(ArrowArray))
+_STREAM_GET_LAST_ERROR = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(ArrowArrayStream))
+_STREAM_RELEASE = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArrayStream))
+ArrowArrayStream._fields_ = [
+  ("get_schema", _STREAM_GET_SCHEMA),
+  ("get_next", _STREAM_GET_NEXT),
+  ("get_last_error", _STREAM_GET_LAST_ERROR),
+  ("release", _STREAM_RELEASE),
+  ("private_data", ctypes.c_void_p),
+]
+
+# ---------------------------------------------------------------------------
+# CPython PyCapsule C API bindings via PYFUNCTYPE (keeps GIL held, never
+# mutates global ctypes.pythonapi attributes process-wide)
+# ---------------------------------------------------------------------------
+
+
+def _pyapi_addr(name: str) -> int:
+  return int(ctypes.cast(getattr(ctypes.pythonapi, name), ctypes.c_void_p).value or 0)
+
+
+_CAPSULE_DESTRUCTOR = ctypes.PYFUNCTYPE(None, ctypes.c_void_p)
+
+_PyCapsule_New = ctypes.PYFUNCTYPE(ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p)(
+  _pyapi_addr("PyCapsule_New")
+)
+_PyCapsule_GetPointer = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p)(
+  _pyapi_addr("PyCapsule_GetPointer")
+)
+_PyCapsule_IsValid = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object, ctypes.c_char_p)(
+  _pyapi_addr("PyCapsule_IsValid")
+)
+# Raw-pointer variants safe inside capsule destructors when refcnt == 0 (GIL held via PYFUNCTYPE).
+_PyCapsule_IsValid_raw = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(
+  _pyapi_addr("PyCapsule_IsValid")
+)
+_PyCapsule_GetPointer_raw = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
+  _pyapi_addr("PyCapsule_GetPointer")
+)
+
+_SCHEMA_NAME = b"arrow_schema"
+_ARRAY_NAME = b"arrow_array"
+_STREAM_NAME = b"arrow_array_stream"
+
+# Two separate, lock-protected lifetime tables:
+# 1. _EXPORT_REGISTRY[token]: backing buffers & child structs kept alive until release() runs.
+#    Keyed by integer token stored in private_data so value-moves (memmove) work per Arrow spec.
+# 2. _CAPSULE_STRUCTS[addr]: the top-level ctypes struct whose address is stored in a PyCapsule.
+#    Freed ONLY when the PyCapsule destructor runs, so consumers calling release() in-place
+#    before dropping the capsule never cause a use-after-free in _destroy_*_capsule.
+_EXPORT_LOCK = threading.Lock()
+_EXPORT_REGISTRY: dict[int, Any] = {}
+_CAPSULE_STRUCTS: dict[int, Any] = {}
+_NEXT_EXPORT_ID = 1
+
+
+def _alloc_export_token(state: dict[str, Any]) -> int:
+  global _NEXT_EXPORT_ID
+  with _EXPORT_LOCK:
+    tok = _NEXT_EXPORT_ID
+    _NEXT_EXPORT_ID += 1
+    _EXPORT_REGISTRY[tok] = state
+    return tok
+
+
+@_SCHEMA_RELEASE
+def _release_exported_schema(ptr) -> None:
+  tok = int(ptr.contents.private_data or 0)
+  with _EXPORT_LOCK:
+    state = _EXPORT_REGISTRY.pop(tok, None) if tok else None
+  if state is not None:
+    for child in state.get("children", ()):
+      if child.release:
+        child.release(ctypes.byref(child))
+  ptr.contents.release = ctypes.cast(0, _SCHEMA_RELEASE)
+
+
+@_ARRAY_RELEASE
+def _release_exported_array(ptr) -> None:
+  tok = int(ptr.contents.private_data or 0)
+  with _EXPORT_LOCK:
+    state = _EXPORT_REGISTRY.pop(tok, None) if tok else None
+  if state is not None:
+    for child in state.get("children", ()):
+      if child.release:
+        child.release(ctypes.byref(child))
+  ptr.contents.release = ctypes.cast(0, _ARRAY_RELEASE)
+
+
+@_STREAM_RELEASE
+def _release_exported_stream(ptr) -> None:
+  tok = int(ptr.contents.private_data or 0)
+  if tok:
+    with _EXPORT_LOCK:
+      _EXPORT_REGISTRY.pop(tok, None)
+  ptr.contents.release = ctypes.cast(0, _STREAM_RELEASE)
+
+
+@_CAPSULE_DESTRUCTOR
+def _destroy_schema_capsule(cap_ptr: int) -> None:
+  if _PyCapsule_IsValid_raw(cap_ptr, _SCHEMA_NAME):
+    raw = _PyCapsule_GetPointer_raw(cap_ptr, _SCHEMA_NAME)
+    if raw:
+      s = ctypes.cast(raw, ctypes.POINTER(ArrowSchema))
+      if s.contents.release:
+        s.contents.release(s)
+      with _EXPORT_LOCK:
+        _CAPSULE_STRUCTS.pop(int(raw), None)
+
+
+@_CAPSULE_DESTRUCTOR
+def _destroy_array_capsule(cap_ptr: int) -> None:
+  if _PyCapsule_IsValid_raw(cap_ptr, _ARRAY_NAME):
+    raw = _PyCapsule_GetPointer_raw(cap_ptr, _ARRAY_NAME)
+    if raw:
+      a = ctypes.cast(raw, ctypes.POINTER(ArrowArray))
+      if a.contents.release:
+        a.contents.release(a)
+      with _EXPORT_LOCK:
+        _CAPSULE_STRUCTS.pop(int(raw), None)
+
+
+@_CAPSULE_DESTRUCTOR
+def _destroy_stream_capsule(cap_ptr: int) -> None:
+  if _PyCapsule_IsValid_raw(cap_ptr, _STREAM_NAME):
+    raw = _PyCapsule_GetPointer_raw(cap_ptr, _STREAM_NAME)
+    if raw:
+      st = ctypes.cast(raw, ctypes.POINTER(ArrowArrayStream))
+      if st.contents.release:
+        st.contents.release(st)
+      with _EXPORT_LOCK:
+        _CAPSULE_STRUCTS.pop(int(raw), None)
+
+
+# ---------------------------------------------------------------------------
+# Arrow format string <-> NumPy dtype mapping
+# ---------------------------------------------------------------------------
+
+ARROW_TO_DTYPE: dict[bytes, np.dtype] = {
+  b"b": np.dtype(np.bool_),
+  b"c": np.dtype(np.int8),
+  b"C": np.dtype(np.uint8),
+  b"s": np.dtype(np.int16),
+  b"S": np.dtype(np.uint16),
+  b"i": np.dtype(np.int32),
+  b"I": np.dtype(np.uint32),
+  b"l": np.dtype(np.int64),
+  b"L": np.dtype(np.uint64),
+  b"e": np.dtype(np.float16),
+  b"f": np.dtype(np.float32),
+  b"g": np.dtype(np.float64),
+}
+
+DTYPE_TO_ARROW: dict[np.dtype, bytes] = {
+  np.dtype(np.bool_): b"b",
+  np.dtype(np.int8): b"c",
+  np.dtype(np.uint8): b"C",
+  np.dtype(np.int16): b"s",
+  np.dtype(np.uint16): b"S",
+  np.dtype(np.int32): b"i",
+  np.dtype(np.uint32): b"I",
+  np.dtype(np.int64): b"l",
+  np.dtype(np.uint64): b"L",
+  np.dtype(np.float32): b"f",
+  np.dtype(np.float64): b"g",
+}
+
+SUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
+  "b (bool)",
+  "c/C (int8/uint8)",
+  "s/S (int16/uint16)",
+  "i/I (int32/uint32)",
+  "l/L (int64/uint64)",
+  "e (float16 -> float32)",
+  "f (float32)",
+  "g (float64)",
+  "z/Z (Binary / LargeBinary -> RaggedArray[uint8])",
+  "u/U (Utf8 / LargeUtf8 -> RaggedArray[uint8])",
+  "+l/+L (List / LargeList -> RaggedArray)",
+  "+s (Struct / RecordBatch / Table -> Table)",
+)
+
+UNSUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
+  "d:p,s[,w] (Decimal128 / Decimal256)",
+  "tdD/tdm/tt*/ts*/ti* (Date / Time / Timestamp / Interval with calendar/timezone metadata)",
+  "vu/vz (Utf8View / BinaryView)",
+  "+w:n (FixedSizeList)",
+  "+m (Map)",
+  "+ud:/+us: (Dense / Sparse Unions)",
+  "+r (Run-End Encoded)",
+  "nullable +s (Struct with top-level null bitmap)",
+  "dictionary-encoded arrays",
+)
+
+
+# ---------------------------------------------------------------------------
+# Bit-packed Arrow LSB validity / boolean bitmap helpers
+# ---------------------------------------------------------------------------
+
+
+def pack_validity_bitmap(valid: np.ndarray) -> np.ndarray:
+  """Pack a 1D boolean validity array (``True`` = valid) into an Arrow LSB bitmap."""
+  v = np.ascontiguousarray(valid, dtype=np.bool_)
+  if v.ndim != 1:
+    raise ValueError(f"validity mask must be 1D, got shape {v.shape}")
+  return np.ascontiguousarray(np.packbits(v, bitorder="little"))
+
+
+def unpack_validity_bitmap(bitmap_bytes: np.ndarray, length: int, offset: int = 0) -> np.ndarray:
+  """Unpack an Arrow LSB-packed ``uint8`` bitmap slice ``[offset : offset + length]`` to ``bool``."""
+  if length == 0:
+    return np.empty(0, dtype=np.bool_)
+  byte_off = offset // 8
+  bit_off = offset % 8
+  nbytes = (bit_off + length + 7) // 8
+  bits = np.unpackbits(bitmap_bytes[byte_off : byte_off + nbytes], bitorder="little")
+  return np.ascontiguousarray(bits[bit_off : bit_off + length], dtype=np.bool_)
+
+
+# ---------------------------------------------------------------------------
+# Compile-time columnar types: MaskedArray & Table (zero sidecar IR!)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MaskedArray:
+  """Immutable nullable array (``data`` + boolean ``valid`` mask, ``True`` = valid).
+
+  Generalizes Arrow validity bitmaps, NumPy masked arrays, and pandas nullable
+  columns into one 2-field compile-time record. Inside ``@par.jit``, every
+  operation lowers directly onto Parakeet's core primitives:
+
+  * Elementwise arithmetic & comparisons -> ``IndexMap`` (propagating ``valid``)
+  * ``sum`` / ``mean`` / ``min`` / ``max`` / ``count`` -> ``IndexReduce(where=valid)``
+  * ``dropna`` / boolean indexing -> ``IndexFilter``
+  * ``fillna`` -> ``np.where(valid, data, fill)`` (``IndexMap``)
+  """
+
+  __parakeet_record__ = True
+  __array_ufunc__ = None
+
+  data: Any
+  valid: Any
+
+  @classmethod
+  def from_array(cls, data, valid=None) -> MaskedArray:
+    arr = data if isinstance(data, RaggedArray) else np.asarray(data)
+    if valid is None:
+      n = len(arr)
+      mask = np.ones(n, dtype=np.bool_)
+    else:
+      mask = np.ascontiguousarray(valid, dtype=np.bool_)
+      if mask.ndim != 1 or len(mask) != len(arr):
+        raise ValueError(f"valid mask length {mask.shape} does not match data length {len(arr)}")
+    return cls(arr, mask)
+
+  def __len__(self):
+    return len(self.valid)
+
+  def __bool__(self):
+    raise ValueError("The truth value of a MaskedArray is ambiguous; use .any() or .all()")
+
+  def isna(self):
+    return np.logical_not(self.valid)
+
+  def notna(self):
+    return self.valid
+
+  def fillna(self, value):
+    return np.where(self.valid, self.data, value)
+
+  def dropna(self):
+    return self.data[self.valid]
+
+  def count(self):
+    return np.sum(self.valid.astype(np.int64))
+
+  def sum(self):
+    return np.sum(self.data[self.valid])
+
+  def mean(self):
+    n = np.sum(self.valid.astype(np.float64))
+    s = np.sum(self.data[self.valid].astype(np.float64))
+    return s / n
+
+  def min(self):
+    return np.min(self.data[self.valid])
+
+  def max(self):
+    return np.max(self.data[self.valid])
+
+  def __getitem__(self, idx):
+    if isinstance(idx, MaskedArray):
+      keep = idx.data & idx.valid
+      return MaskedArray(self.data[keep], self.valid[keep])
+    return MaskedArray(self.data[idx], self.valid[idx])
+
+  def __neg__(self):
+    return MaskedArray(-self.data, self.valid)
+
+  def __pos__(self):
+    return MaskedArray(+self.data, self.valid)
+
+  def __abs__(self):
+    return MaskedArray(abs(self.data), self.valid)
+
+  def __invert__(self):
+    return MaskedArray(~self.data, self.valid)
+
+  def __add__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data + other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data + other, self.valid)
+
+  def __radd__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other + self.data, self.valid)
+
+  def __sub__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data - other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data - other, self.valid)
+
+  def __rsub__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other - self.data, self.valid)
+
+  def __mul__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data * other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data * other, self.valid)
+
+  def __rmul__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other * self.data, self.valid)
+
+  def __truediv__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data / other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data / other, self.valid)
+
+  def __rtruediv__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other / self.data, self.valid)
+
+  def __and__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data & other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data & other, self.valid)
+
+  def __rand__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other & self.data, self.valid)
+
+  def __or__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data | other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data | other, self.valid)
+
+  def __ror__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other | self.data, self.valid)
+
+  def __lt__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data < other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data < other, self.valid)
+
+  def __le__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data <= other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data <= other, self.valid)
+
+  def __gt__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data > other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data > other, self.valid)
+
+  def __ge__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data >= other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data >= other, self.valid)
+
+  def __eq__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data == other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data == other, self.valid)
+
+  def __ne__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data != other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data != other, self.valid)
+
+  def __arrow_c_array__(self, requested_schema=None):
+    return to_arrow(self, requested_schema=requested_schema)
+
+
+@dataclass(frozen=True)
+class Table:
+  """Immutable columnar table represented as a compile-time record of named columns.
+
+  Columns may be dense :class:`numpy.ndarray`s, :class:`MaskedArray`s, or
+  :class:`~parakeet.RaggedArray`s sharing the same leading row count. Inside
+  ``@par.jit``, ``Table`` dissolves completely into its column leaves with zero
+  Python object overhead.
+  """
+
+  __parakeet_record__ = True
+
+  columns: dict[str, Any]
+
+  @property
+  def column_names(self) -> tuple[str, ...]:
+    return tuple(self.columns.keys())
+
+  @property
+  def num_columns(self) -> int:
+    return len(self.columns)
+
+  def __len__(self):
+    vals = tuple(self.columns.values())
+    return len(vals[0]) if len(vals) > 0 else 0
+
+  def __getitem__(self, key):
+    if isinstance(key, str):
+      return self.columns[key]
+    return self.filter(key)
+
+  def filter(self, mask):
+    m = mask.data & mask.valid if isinstance(mask, MaskedArray) else mask
+    return Table({k: v[m] for k, v in self.columns.items()})
+
+  def select(self, *names: str):
+    return Table({k: self.columns[k] for k in names})
+
+  def with_column(self, name: str, col):
+    return Table({**self.columns, name: col})
+
+  def __arrow_c_array__(self, requested_schema=None):
+    return to_arrow(self, requested_schema=requested_schema)
+
+  def __arrow_c_stream__(self, requested_schema=None):
+    return to_arrow_stream(self, requested_schema=requested_schema)
+
+
+# ---------------------------------------------------------------------------
+# Zero-copy Arrow C Data Interface importer
+# ---------------------------------------------------------------------------
+
+
+class _ArrowOwner:
+  """Owns an imported ``ArrowArray`` (and ``ArrowSchema``) until all views die."""
+
+  __slots__ = ("_array", "_schema")
+
+  def __init__(self, array: ArrowArray, schema: ArrowSchema | None = None):
+    self._array = array
+    self._schema = schema
+
+  def __del__(self) -> None:
+    arr = getattr(self, "_array", None)
+    if arr is not None and arr.release:
+      arr.release(ctypes.byref(arr))
+    sch = getattr(self, "_schema", None)
+    if sch is not None and sch.release:
+      sch.release(ctypes.byref(sch))
+
+
+class _RawBufferView:
+  """Zero-copy NumPy ``__array_interface__`` view backed by an Arrow buffer."""
+
+  __slots__ = ("__array_interface__", "_owner")
+
+  def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str, owner: object):
+    self.__array_interface__ = {
+      "shape": shape,
+      "typestr": typestr,
+      "data": (ptr, True),
+      "version": 3,
+    }
+    self._owner = owner
+
+
+def _zero_copy_1d(ptr: int, length: int, dtype: np.dtype, owner: object, offset_elems: int = 0) -> np.ndarray:
+  if length == 0:
+    return np.empty(0, dtype=dtype)
+  if not ptr:
+    raise ValueError(f"Arrow buffer pointer is NULL for non-empty array of length {length}")
+  byte_ptr = int(ptr) + offset_elems * dtype.itemsize
+  return np.asarray(_RawBufferView(byte_ptr, (length,), dtype.str, owner))
+
+
+def _move_capsule_schema(cap) -> ArrowSchema:
+  if not _PyCapsule_IsValid(cap, _SCHEMA_NAME):
+    raise TypeError("expected a valid 'arrow_schema' PyCapsule")
+  raw = _PyCapsule_GetPointer(cap, _SCHEMA_NAME)
+  src = ctypes.cast(raw, ctypes.POINTER(ArrowSchema)).contents
+  if not src.release:
+    raise ValueError("cannot import already-consumed 'arrow_schema' PyCapsule")
+  dst = ArrowSchema()
+  ctypes.memmove(ctypes.byref(dst), ctypes.byref(src), ctypes.sizeof(ArrowSchema))
+  # Per Arrow PyCapsule spec: mark consumed by clearing release (do NOT rename capsule).
+  src.release = ctypes.cast(0, _SCHEMA_RELEASE)
+  return dst
+
+
+def _move_capsule_array(cap) -> ArrowArray:
+  if not _PyCapsule_IsValid(cap, _ARRAY_NAME):
+    raise TypeError("expected a valid 'arrow_array' PyCapsule")
+  raw = _PyCapsule_GetPointer(cap, _ARRAY_NAME)
+  src = ctypes.cast(raw, ctypes.POINTER(ArrowArray)).contents
+  if not src.release:
+    raise ValueError("cannot import already-consumed 'arrow_array' PyCapsule")
+  dst = ArrowArray()
+  ctypes.memmove(ctypes.byref(dst), ctypes.byref(src), ctypes.sizeof(ArrowArray))
+  src.release = ctypes.cast(0, _ARRAY_RELEASE)
+  return dst
+
+
+def _extract_validity(arr: ArrowArray, owner: object) -> np.ndarray | None:
+  if arr.n_buffers < 1:
+    return None
+  vptr = arr.buffers[0]
+  if not vptr or arr.null_count == 0 or arr.length == 0:
+    return None
+  byte_off = int(arr.offset) // 8
+  bit_off = int(arr.offset) % 8
+  nbytes = (bit_off + int(arr.length) + 7) // 8
+  raw_bytes = _zero_copy_1d(vptr, nbytes, np.dtype(np.uint8), owner, offset_elems=byte_off)
+  valid = unpack_validity_bitmap(raw_bytes, int(arr.length), bit_off)
+  if arr.null_count == -1 and bool(np.all(valid)):
+    return None
+  return valid
+
+
+def _empty_from_schema(sch: ArrowSchema) -> Any:
+  """Construct an empty Parakeet value matching an ``ArrowSchema`` (e.g. for 0-batch streams)."""
+  fmt = sch.format or b""
+  if sch.dictionary:
+    raise NotImplementedError("Arrow dictionary-encoded arrays are not yet supported; decode to dense values first")
+  if fmt in ARROW_TO_DTYPE:
+    dt = ARROW_TO_DTYPE[fmt]
+    return np.empty(0, dtype=np.float32 if dt == np.dtype(np.float16) else dt)
+  if fmt in (b"z", b"Z", b"u", b"U"):
+    off_dt = np.int64 if fmt in (b"Z", b"U") else np.int32
+    return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt))
+  if fmt in (b"+l", b"+L"):
+    if sch.n_children != 1:
+      raise ValueError(f"Arrow list schema ({fmt.decode()}) requires 1 child")
+    off_dt = np.int64 if fmt == b"+L" else np.int32
+    child_empty = _empty_from_schema(sch.children[0].contents)
+    return RaggedArray(child_empty, np.zeros(1, dtype=off_dt))
+  if fmt == b"+s":
+    cols: dict[str, Any] = {}
+    for idx in range(int(sch.n_children)):
+      csch = sch.children[idx].contents
+      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      cols[cname] = _empty_from_schema(csch)
+    return Table(cols)
+  raise NotImplementedError(
+    f"Arrow format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
+    f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
+  )
+
+
+def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
+  fmt = sch.format or b""
+  if sch.dictionary:
+    raise NotImplementedError("Arrow dictionary-encoded arrays are not yet supported; decode to dense values first")
+  length = int(arr.length)
+  offset = int(arr.offset)
+
+  # 1. Fixed-width primitives
+  if fmt in ARROW_TO_DTYPE:
+    dt = ARROW_TO_DTYPE[fmt]
+    if fmt == b"b":
+      if arr.n_buffers < 2:
+        raise ValueError("Arrow boolean array requires 2 buffers")
+      if length == 0:
+        data = np.empty(0, dtype=np.bool_)
+      else:
+        byte_off = offset // 8
+        bit_off = offset % 8
+        nbytes = (bit_off + length + 7) // 8
+        raw_bytes = _zero_copy_1d(arr.buffers[1], nbytes, np.dtype(np.uint8), owner, offset_elems=byte_off)
+        data = unpack_validity_bitmap(raw_bytes, length, bit_off)
+    else:
+      if arr.n_buffers < 2:
+        raise ValueError(f"Arrow primitive array ({fmt.decode()}) requires 2 buffers")
+      data = _zero_copy_1d(arr.buffers[1], length, dt, owner, offset_elems=offset)
+      if dt == np.dtype(np.float16):
+        data = data.astype(np.float32)
+    valid = _extract_validity(arr, owner)
+    return MaskedArray(data, valid) if valid is not None else data
+
+  # 2. Variable-length Binary / Utf8 (32-bit or 64-bit offsets) -> RaggedArray[uint8]
+  if fmt in (b"z", b"Z", b"u", b"U"):
+    if arr.n_buffers < 3:
+      raise ValueError(f"Arrow variable-length array ({fmt.decode()}) requires 3 buffers")
+    off_dt = np.dtype(np.int64) if fmt in (b"Z", b"U") else np.dtype(np.int32)
+    if length == 0:
+      return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt))
+    offs = _zero_copy_1d(arr.buffers[1], length + 1, off_dt, owner, offset_elems=offset)
+    base = int(offs[0])
+    end = int(offs[-1])
+    vals = _zero_copy_1d(arr.buffers[2], end - base, np.dtype(np.uint8), owner, offset_elems=base)
+    if base != 0:
+      offs = np.ascontiguousarray(offs - off_dt.type(base))
+    rag = RaggedArray(vals, offs)
+    valid = _extract_validity(arr, owner)
+    return MaskedArray(rag, valid) if valid is not None else rag
+
+  # 3. Variable-length List / LargeList -> RaggedArray
+  if fmt in (b"+l", b"+L"):
+    if arr.n_buffers < 2 or arr.n_children != 1 or sch.n_children != 1:
+      raise ValueError(f"Arrow list array ({fmt.decode()}) requires 2 buffers and 1 child")
+    off_dt = np.dtype(np.int64) if fmt == b"+L" else np.dtype(np.int32)
+    if length == 0:
+      child_empty = _empty_from_schema(sch.children[0].contents)
+      return RaggedArray(child_empty, np.zeros(1, dtype=off_dt))
+    offs = _zero_copy_1d(arr.buffers[1], length + 1, off_dt, owner, offset_elems=offset)
+    child_val = _import_array_node(sch.children[0].contents, arr.children[0].contents, owner)
+    base = int(offs[0])
+    end = int(offs[-1])
+    if base != 0 or end != len(child_val):
+      child_val = child_val[base:end]
+      offs = np.ascontiguousarray(offs - off_dt.type(base))
+    rag = RaggedArray(child_val, offs)
+    valid = _extract_validity(arr, owner)
+    return MaskedArray(rag, valid) if valid is not None else rag
+
+  # 4. Struct / RecordBatch -> Table
+  if fmt == b"+s":
+    if sch.n_children != arr.n_children:
+      raise ValueError("Arrow struct schema/array child count mismatch")
+    if int(arr.null_count) > 0 or _extract_validity(arr, owner) is not None:
+      raise NotImplementedError(
+        "nullable Arrow Struct arrays (with top-level nulls) are not yet supported; "
+        "flatten or fill struct-level nulls first"
+      )
+    cols: dict[str, Any] = {}
+    for idx in range(int(sch.n_children)):
+      csch = sch.children[idx].contents
+      carr = arr.children[idx].contents
+      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      col = _import_array_node(csch, carr, owner)
+      if offset != 0 or len(col) != length:
+        col = col[offset : offset + length]
+      cols[cname] = col
+    return Table(cols)
+
+  raise NotImplementedError(
+    f"Arrow format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
+    f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
+  )
+
+
+def _concat_columns(cols: list[Any]) -> Any:
+  if len(cols) == 1:
+    return cols[0]
+  first = cols[0]
+  if isinstance(first, MaskedArray) or any(isinstance(c, MaskedArray) for c in cols):
+    norm = [c if isinstance(c, MaskedArray) else MaskedArray.from_array(c) for c in cols]
+    return MaskedArray(_concat_columns([c.data for c in norm]), np.concatenate([c.valid for c in norm], axis=0))
+  if isinstance(first, RaggedArray):
+    vals = _concat_columns([c.values for c in cols])
+    off_parts = [np.zeros(1, dtype=np.int64)]
+    acc = 0
+    for c in cols:
+      o = np.asarray(c.offsets, dtype=np.int64)
+      off_parts.append(o[1:] + acc)
+      acc += int(o[-1])
+    return RaggedArray(vals, np.concatenate(off_parts, axis=0))
+  if isinstance(first, Table):
+    return Table({k: _concat_columns([c.columns[k] for c in cols]) for k in first.columns})
+  return np.concatenate(cols, axis=0)
+
+
+def is_arrow_c_array(obj: Any) -> bool:
+  """Return True if ``obj`` implements the Arrow PyCapsule array protocol."""
+  return hasattr(obj, "__arrow_c_array__")
+
+
+def is_arrow_c_stream(obj: Any) -> bool:
+  """Return True if ``obj`` implements the Arrow PyCapsule stream protocol."""
+  return hasattr(obj, "__arrow_c_stream__")
+
+
+def _import_capsule_pair(sch_cap, arr_cap) -> Any:
+  sch = _move_capsule_schema(sch_cap)
+  try:
+    arr = _move_capsule_array(arr_cap)
+  except Exception:
+    if sch.release:
+      sch.release(ctypes.byref(sch))
+    raise
+  owner = _ArrowOwner(arr, sch)
+  return _import_array_node(sch, arr, owner)
+
+
+def _import_stream_capsule(stream_cap: Any) -> np.ndarray | RaggedArray | MaskedArray | Table:
+  if not _PyCapsule_IsValid(stream_cap, _STREAM_NAME):
+    raise TypeError("expected a valid 'arrow_array_stream' PyCapsule")
+  raw = _PyCapsule_GetPointer(stream_cap, _STREAM_NAME)
+  src = ctypes.cast(raw, ctypes.POINTER(ArrowArrayStream)).contents
+  if not src.release:
+    raise ValueError("cannot import already-consumed 'arrow_array_stream' PyCapsule")
+  stream = ArrowArrayStream()
+  ctypes.memmove(ctypes.byref(stream), ctypes.byref(src), ctypes.sizeof(ArrowArrayStream))
+  src.release = ctypes.cast(0, _STREAM_RELEASE)
+  sch = ArrowSchema()
+  try:
+    rc = stream.get_schema(ctypes.byref(stream), ctypes.byref(sch))
+    if rc != 0:
+      err_ptr = stream.get_last_error(ctypes.byref(stream)) if stream.get_last_error else 0
+      err = ctypes.c_char_p(err_ptr).value if err_ptr else None
+      raise RuntimeError(f"ArrowArrayStream.get_schema failed (code {rc}): {err}")
+    batches: list[Any] = []
+    while True:
+      batch = ArrowArray()
+      rc = stream.get_next(ctypes.byref(stream), ctypes.byref(batch))
+      if rc != 0:
+        err_ptr = stream.get_last_error(ctypes.byref(stream)) if stream.get_last_error else 0
+        err = ctypes.c_char_p(err_ptr).value if err_ptr else None
+        raise RuntimeError(f"ArrowArrayStream.get_next failed (code {rc}): {err}")
+      if not batch.release:
+        break
+      owner = _ArrowOwner(batch, None)
+      batches.append(_import_array_node(sch, batch, owner))
+    if not batches:
+      return _empty_from_schema(sch)
+    return _concat_columns(batches)
+  finally:
+    if sch.release:
+      sch.release(ctypes.byref(sch))
+    if stream.release:
+      stream.release(ctypes.byref(stream))
+
+
+def from_arrow(obj: Any) -> np.ndarray | RaggedArray | MaskedArray | Table:
+  """Import any Arrow C Data / PyCapsule object zero-copy into Parakeet.
+
+  Accepts any object implementing ``__arrow_c_array__`` or
+  ``__arrow_c_stream__`` (PyArrow ``Array``/``RecordBatch``/``Table``,
+  pandas 3+ ``Series``/``DataFrame``, Polars, DuckDB, nanoarrow, a raw
+  ``(schema_capsule, array_capsule)`` pair, or a raw ``arrow_array_stream``
+  capsule).
+  """
+  if isinstance(obj, (np.ndarray, RaggedArray, MaskedArray, Table)):
+    return obj
+
+  if isinstance(obj, tuple) and len(obj) == 2 and _PyCapsule_IsValid(obj[0], _SCHEMA_NAME):
+    return _import_capsule_pair(obj[0], obj[1])
+
+  if _PyCapsule_IsValid(obj, _STREAM_NAME):
+    return _import_stream_capsule(obj)
+
+  if hasattr(obj, "__arrow_c_array__"):
+    sch_cap, arr_cap = obj.__arrow_c_array__()
+    return _import_capsule_pair(sch_cap, arr_cap)
+
+  if hasattr(obj, "__arrow_c_stream__"):
+    return _import_stream_capsule(obj.__arrow_c_stream__())
+
+  raise TypeError(
+    f"object of type {type(obj).__module__}.{type(obj).__name__} does not implement "
+    "__arrow_c_array__ or __arrow_c_stream__"
+  )
+
+
+# ---------------------------------------------------------------------------
+# Zero-copy Arrow C Data Interface exporter
+# ---------------------------------------------------------------------------
+
+
+def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False) -> ArrowSchema:
+  """Populate an ``ArrowSchema`` alone (zero buffer work, e.g. for stream ``get_schema``)."""
+  sch = ArrowSchema()
+
+  if isinstance(obj, MaskedArray):
+    return _build_export_schema(obj.data, name=name, nullable=True)
+
+  if isinstance(obj, RaggedArray):
+    vals = obj.values
+    offs = np.asarray(obj.offsets)
+    is_i32 = offs.dtype == np.dtype(np.int32)
+    if isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.dtype(np.uint8):
+      fmt = b"z" if is_i32 else b"Z"
+      sch.format = fmt
+      sch.name = name
+      sch.flags = 2 if nullable else 0
+      sch.release = _release_exported_schema
+      sch.private_data = _alloc_export_token({"keep": [fmt, name]})
+      return sch
+    csch = _build_export_schema(vals, name=b"item", nullable=False)
+    fmt = b"+l" if is_i32 else b"+L"
+    sch_children = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(csch))
+    sch.format = fmt
+    sch.name = name
+    sch.flags = 2 if nullable else 0
+    sch.n_children = 1
+    sch.children = sch_children
+    sch.release = _release_exported_schema
+    sch.private_data = _alloc_export_token({"keep": [fmt, name, sch_children], "children": (csch,)})
+    return sch
+
+  if isinstance(obj, Table):
+    names = list(obj.columns.keys())
+    n_cols = len(names)
+    cschs = [_build_export_schema(obj.columns[cname], name=cname.encode("utf-8"), nullable=False) for cname in names]
+    sch_children = (ctypes.POINTER(ArrowSchema) * n_cols)(*(ctypes.pointer(c) for c in cschs))
+    fmt = b"+s"
+    sch.format = fmt
+    sch.name = name
+    sch.flags = 2 if nullable else 0
+    sch.n_children = n_cols
+    sch.children = sch_children
+    sch.release = _release_exported_schema
+    sch.private_data = _alloc_export_token({"keep": [fmt, name, sch_children], "children": tuple(cschs)})
+    return sch
+
+  np_arr = np.asarray(obj)
+  if np_arr.ndim != 1:
+    raise ValueError(f"Arrow primitive export expects a 1D array, got shape {np_arr.shape}")
+  if np_arr.dtype not in DTYPE_TO_ARROW:
+    raise TypeError(f"dtype {np_arr.dtype} cannot be exported to Arrow")
+  fmt = DTYPE_TO_ARROW[np_arr.dtype]
+  sch.format = fmt
+  sch.name = name
+  sch.flags = 2 if nullable else 0
+  sch.release = _release_exported_schema
+  sch.private_data = _alloc_export_token({"keep": [fmt, name]})
+  return sch
+
+
+def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -> tuple[ArrowSchema, ArrowArray]:
+  """Populate an ``(ArrowSchema, ArrowArray)`` pair with token-managed lifetime."""
+  sch = ArrowSchema()
+  arr = ArrowArray()
+
+  if isinstance(obj, MaskedArray):
+    valid = np.ascontiguousarray(obj.valid, dtype=np.bool_)
+    if valid.ndim != 1 or len(valid) != len(obj.data):
+      raise ValueError(f"MaskedArray valid mask shape {valid.shape} does not match data length {len(obj.data)}")
+    bitmap = pack_validity_bitmap(valid)
+    null_count = int(len(valid) - int(np.sum(valid)))
+    inner_sch, inner_arr = _build_export_pair(obj.data, name=name, nullable=True)
+    inner_tok = int(inner_arr.private_data)
+    with _EXPORT_LOCK:
+      inner_state = _EXPORT_REGISTRY[inner_tok]
+      bufs = inner_state["buffers"]
+      bufs[0] = bitmap.ctypes.data if bitmap.nbytes > 0 else 0
+      inner_state["keep"].append(bitmap)
+    inner_arr.null_count = null_count
+    inner_sch.flags |= 2  # ARROW_FLAG_NULLABLE
+    return inner_sch, inner_arr
+
+  if isinstance(obj, RaggedArray):
+    vals = obj.values
+    offs = np.ascontiguousarray(obj.offsets)
+    if offs.dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
+      offs = offs.astype(np.int64)
+    n_seg = max(0, len(offs) - 1)
+    if isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.dtype(np.uint8):
+      vals = np.ascontiguousarray(vals)
+      fmt = b"Z" if offs.dtype == np.dtype(np.int64) else b"z"
+      sch.format = fmt
+      sch.name = name
+      sch.flags = 2 if nullable else 0
+      sch.release = _release_exported_schema
+      sch.private_data = _alloc_export_token({"keep": [fmt, name]})
+
+      bufs = (ctypes.c_void_p * 3)(
+        0,
+        offs.ctypes.data if offs.nbytes > 0 else 0,
+        vals.ctypes.data if vals.nbytes > 0 else 0,
+      )
+      arr.length = n_seg
+      arr.null_count = 0
+      arr.offset = 0
+      arr.n_buffers = 3
+      arr.n_children = 0
+      arr.buffers = bufs
+      arr.release = _release_exported_array
+      arr.private_data = _alloc_export_token({"buffers": bufs, "keep": [offs, vals, bufs]})
+      return sch, arr
+
+    # Generic List / LargeList
+    csch, carr = _build_export_pair(vals, name=b"item", nullable=False)
+    fmt = b"+L" if offs.dtype == np.dtype(np.int64) else b"+l"
+    sch_children = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(csch))
+    sch.format = fmt
+    sch.name = name
+    sch.flags = 2 if nullable else 0
+    sch.n_children = 1
+    sch.children = sch_children
+    sch.release = _release_exported_schema
+    sch.private_data = _alloc_export_token({"keep": [fmt, name, sch_children], "children": (csch,)})
+
+    bufs = (ctypes.c_void_p * 2)(0, offs.ctypes.data if offs.nbytes > 0 else 0)
+    arr_children = (ctypes.POINTER(ArrowArray) * 1)(ctypes.pointer(carr))
+    arr.length = n_seg
+    arr.null_count = 0
+    arr.offset = 0
+    arr.n_buffers = 2
+    arr.n_children = 1
+    arr.buffers = bufs
+    arr.children = arr_children
+    arr.release = _release_exported_array
+    arr.private_data = _alloc_export_token({"buffers": bufs, "keep": [offs, bufs, arr_children], "children": (carr,)})
+    return sch, arr
+
+  if isinstance(obj, Table):
+    names = list(obj.columns.keys())
+    n_cols = len(names)
+    nrows = len(obj)
+    cschs = []
+    carrs = []
+    for cname in names:
+      cs, ca = _build_export_pair(obj.columns[cname], name=cname.encode("utf-8"), nullable=False)
+      cschs.append(cs)
+      carrs.append(ca)
+    sch_children = (ctypes.POINTER(ArrowSchema) * n_cols)(*(ctypes.pointer(c) for c in cschs))
+    arr_children = (ctypes.POINTER(ArrowArray) * n_cols)(*(ctypes.pointer(c) for c in carrs))
+    fmt = b"+s"
+    sch.format = fmt
+    sch.name = name
+    sch.flags = 2 if nullable else 0
+    sch.n_children = n_cols
+    sch.children = sch_children
+    sch.release = _release_exported_schema
+    sch.private_data = _alloc_export_token({"keep": [fmt, name, sch_children], "children": tuple(cschs)})
+
+    bufs = (ctypes.c_void_p * 1)(0)
+    arr.length = nrows
+    arr.null_count = 0
+    arr.offset = 0
+    arr.n_buffers = 1
+    arr.n_children = n_cols
+    arr.buffers = bufs
+    arr.children = arr_children
+    arr.release = _release_exported_array
+    arr.private_data = _alloc_export_token({"buffers": bufs, "keep": [bufs, arr_children], "children": tuple(carrs)})
+    return sch, arr
+
+  # Dense 1D NumPy array
+  np_arr = np.ascontiguousarray(obj)
+  if np_arr.ndim != 1:
+    raise ValueError(f"Arrow primitive export expects a 1D array, got shape {np_arr.shape}")
+  if np_arr.dtype not in DTYPE_TO_ARROW:
+    raise TypeError(f"dtype {np_arr.dtype} cannot be exported to Arrow")
+  fmt = DTYPE_TO_ARROW[np_arr.dtype]
+  data_buf = pack_validity_bitmap(np_arr) if np_arr.dtype == np.dtype(np.bool_) else np_arr
+  sch.format = fmt
+  sch.name = name
+  sch.flags = 2 if nullable else 0
+  sch.release = _release_exported_schema
+  sch.private_data = _alloc_export_token({"keep": [fmt, name]})
+
+  bufs = (ctypes.c_void_p * 2)(0, data_buf.ctypes.data if data_buf.nbytes > 0 else 0)
+  arr.length = int(np_arr.shape[0])
+  arr.null_count = 0
+  arr.offset = 0
+  arr.n_buffers = 2
+  arr.n_children = 0
+  arr.buffers = bufs
+  arr.release = _release_exported_array
+  arr.private_data = _alloc_export_token({"buffers": bufs, "keep": [data_buf, bufs]})
+  return sch, arr
+
+
+def to_arrow(obj: Any, *, requested_schema=None) -> tuple[Any, Any]:
+  """Export a NumPy array, :class:`RaggedArray`, :class:`MaskedArray`, or
+  :class:`Table` as an ``(arrow_schema, arrow_array)`` PyCapsule pair."""
+  if requested_schema is not None:
+    raise NotImplementedError("requested_schema conversion is not yet supported")
+  sch, arr = _build_export_pair(obj)
+  sch_addr = ctypes.addressof(sch)
+  arr_addr = ctypes.addressof(arr)
+  with _EXPORT_LOCK:
+    _CAPSULE_STRUCTS[sch_addr] = sch
+    _CAPSULE_STRUCTS[arr_addr] = arr
+  sch_cap = _PyCapsule_New(sch_addr, _SCHEMA_NAME, ctypes.cast(_destroy_schema_capsule, ctypes.c_void_p))
+  arr_cap = _PyCapsule_New(arr_addr, _ARRAY_NAME, ctypes.cast(_destroy_array_capsule, ctypes.c_void_p))
+  return sch_cap, arr_cap
+
+
+def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
+  """Export a :class:`Table` as a single-batch ``arrow_array_stream`` PyCapsule."""
+  if requested_schema is not None:
+    raise NotImplementedError("requested_schema conversion is not yet supported")
+  if not isinstance(table, Table):
+    raise TypeError(f"to_arrow_stream() expects a Table, got {type(table).__name__}")
+
+  state: dict[str, Any] = {"table": table, "emitted": False, "last_error": b""}
+
+  @_STREAM_GET_SCHEMA
+  def _get_schema(stream_ptr, out_ptr) -> int:
+    try:
+      sch = _build_export_schema(state["table"])
+      ctypes.memmove(out_ptr, ctypes.byref(sch), ctypes.sizeof(ArrowSchema))
+      return 0
+    except Exception as e:  # noqa: BLE001
+      state["last_error"] = str(e).encode("utf-8")
+      return 22  # EINVAL
+
+  @_STREAM_GET_NEXT
+  def _get_next(stream_ptr, out_ptr) -> int:
+    if state["emitted"]:
+      out_ptr.contents.release = ctypes.cast(0, _ARRAY_RELEASE)
+      return 0
+    try:
+      state["emitted"] = True
+      sch, arr = _build_export_pair(state["table"])
+      if sch.release:
+        sch.release(ctypes.byref(sch))
+      ctypes.memmove(out_ptr, ctypes.byref(arr), ctypes.sizeof(ArrowArray))
+      return 0
+    except Exception as e:  # noqa: BLE001
+      state["last_error"] = str(e).encode("utf-8")
+      return 22
+
+  @_STREAM_GET_LAST_ERROR
+  def _get_last_error(stream_ptr):
+    if not state["last_error"]:
+      return 0
+    buf = ctypes.create_string_buffer(state["last_error"])
+    state["last_error_buf"] = buf
+    return ctypes.addressof(buf)
+
+  stream = ArrowArrayStream()
+  stream.get_schema = _get_schema
+  stream.get_next = _get_next
+  stream.get_last_error = _get_last_error
+  stream.release = _release_exported_stream
+  stream.private_data = _alloc_export_token({"keep": [state, _get_schema, _get_next, _get_last_error]})
+  stream_addr = ctypes.addressof(stream)
+  with _EXPORT_LOCK:
+    _CAPSULE_STRUCTS[stream_addr] = stream
+  return _PyCapsule_New(stream_addr, _STREAM_NAME, ctypes.cast(_destroy_stream_capsule, ctypes.c_void_p))
+
+
+def supported() -> tuple[str, ...]:
+  """Return the Arrow C Data Interface formats supported by Parakeet."""
+  return SUPPORTED_ARROW_FORMATS
+
+
+def unsupported() -> tuple[str, ...]:
+  """Return Arrow formats not yet supported by Parakeet."""
+  return UNSUPPORTED_ARROW_FORMATS
+
+
+__all__ = [
+  "ARROW_TO_DTYPE",
+  "DTYPE_TO_ARROW",
+  "SUPPORTED_ARROW_FORMATS",
+  "UNSUPPORTED_ARROW_FORMATS",
+  "ArrowArray",
+  "ArrowArrayStream",
+  "ArrowSchema",
+  "MaskedArray",
+  "Table",
+  "from_arrow",
+  "is_arrow_c_array",
+  "is_arrow_c_stream",
+  "pack_validity_bitmap",
+  "supported",
+  "to_arrow",
+  "to_arrow_stream",
+  "unpack_validity_bitmap",
+  "unsupported",
+]
