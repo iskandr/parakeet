@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 334" width="680" height="334" role="img" aria-label="GPU Causal Self-Attention on NVIDIA L4 (4 × 512 × 64)">
 <rect x="0.5" y="0.5" width="679" height="333" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
 <text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">GPU Causal Self-Attention on NVIDIA L4 (4 × 512 × 64)</text>
-<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Single tiled monoidal kernel with Law 5 causal pruning (n=21).</text>
+<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Single tiled monoidal kernel with affine causal pruning (n=21).</text>
 <circle cx="25.0" cy="66" r="4.5" fill="#0d9488"/>
 <text x="34.0" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f766e">Parakeet</text>
 <circle cx="109.4" cy="66" r="4.5" fill="#2563eb"/>

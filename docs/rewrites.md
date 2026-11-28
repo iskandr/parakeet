@@ -23,13 +23,15 @@ PhD theses:
 
 ## Where rewrites run
 
-1. **During elaboration:** array expressions stay *delayed* (index-to-value
-   functions), so simple producer-consumer chains fuse on construction.
+1. **During [elaboration](internals.md#2-elaboration):** array expressions stay
+   *delayed* (lazy index-to-value expressions without a materialized buffer),
+   so simple producer-consumer chains fuse on construction.
 2. **In the middle end:** 12 passes in `parakeet.transforms.pipeline.PASSES`
-   rewrite the emitted operator IR (`IndexMap`, `IndexReduce`, `IndexScan`,
-   `IndexFilter`, `IndexExpand`, `IndexScatter`, `IndexWavefront`) before loop
-   lowering. Inspect what fired on any function with
-   `par.show_rewrite(fn, *args).summary()`.
+   rewrite the emitted [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
+   (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexExpand`,
+   `IndexScatter`, `IndexWavefront`) before loop lowering. Inspect what fired
+   on any function with
+   [`par.show_rewrite(fn, *args).summary()`](primitives.md#inspecting-your-own-functions).
 
 ---
 
@@ -133,21 +135,23 @@ into one disjoint-union kernel to cut launch overhead.
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Generalized <code>IndexTile</code> + <code>TileStage</code></strong></div>
 
-Extends `[H]`'s `TiledMap` to any rank `≥ 2` `IndexMap` wrapping one
-`IndexReduce` (arbitrary folds, `Carry` states, and prologues/epilogues) —
-driving CPU L1/L2 cache tiles, `2×4` register jamming, GPU `__shared__` /
-`threadgroup` staging, Metal `simdgroup_matrix`, and CUDA TF32 `mma.sync` from
-one IR.
+Extends `[H]`'s `TiledMap` to any rank `≥ 2` [`IndexMap`](primitives.md#map)
+wrapping one [`IndexReduce`](primitives.md#reduce-and-fold) (arbitrary folds,
+structured multi-field `Carry` states, and prologues/epilogues), with explicit
+`TileStage` on-chip tile buffers—driving CPU L1/L2 cache tiles, `2×4` register
+jamming, GPU `__shared__` / `threadgroup` staging, Metal `simdgroup_matrix`,
+and CUDA TF32 `mma.sync` from one IR ([`IndexTile`](primitives.md#tile)).
 </div>
 
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Target-aware reduction interchange</strong></div>
 
-Implements `[H]`'s `PermuteReductions` selectively via `TargetProfile`: on CPU,
-hoists strided associative inner reductions (`np.sum(X, axis=0)`) outside
-L1-sized output strips; skipped on GPU so warps stay coalesced across columns.
-Stencils are never tiled (matching `[H]`'s finding that tiling slows blur
-stencils).
+Implements `[H]`'s `PermuteReductions` selectively via `TargetProfile`
+(Parakeet's hardware description of L1/L2 cache size, GPU shared memory, and
+warp width): on CPU, hoists strided associative inner reductions
+(`np.sum(X, axis=0)`) outside L1-sized output strips; skipped on GPU so warps
+stay coalesced across columns. Stencils are never tiled (matching `[H]`'s
+finding that tiling slows blur stencils).
 </div>
 
 <div class="pk-prim-card" markdown>
@@ -183,7 +187,7 @@ SIMD codegen to `clang`/`gcc`/NVRTC/Metal.
 
 `par.grad` attaches one reverse rule per algebraic operator (rather than
 differentiating flattened loops). See [Automatic differentiation](autodiff.md)
-and [Law 2: Algebraic rematerialization](algebra.md#law-2-algebraic-rematerialization-in-reverse-mode-ad).
+and [Algebraic rematerialization](algebra.md#algebraic-rematerialization).
 
 <div class="pk-xform" markdown>
 <div class="pk-xform-col pk-xform-col--before" markdown>
@@ -231,13 +235,13 @@ selects values and adjoints by `c`.
 <div class="pk-xform-col pk-xform-col--after" markdown>
 <div class="pk-xform-title">Added in Parakeet 1.x <span class="pk-xform-badge">new capabilities</span></div>
 
-* **Composable AD + Law 2 rematerialization:** forward (`jvp`), reverse
-  (`grad`/`vjp`), higher-order (`hvp`/`hessian`), and zero-tape attention/CCE
-  adjoints.
-* **Algebraic Laws 1–6:** rescaled-monoid tiling (attention, CCE, RBF),
-  contraction reassociation (MLA/GQA), chunkwise state-space scans (IIR,
-  Mamba-2), `TileInterval` mask pruning, and ordered pairwise folds / fused
-  histograms.
+* **Composable AD &amp; [algebraic rematerialization](algebra.md#algebraic-rematerialization):**
+  forward (`jvp`), reverse (`grad`/`vjp`), higher-order (`hvp`/`hessian`), and
+  zero-tape attention/CCE adjoints.
+* **Three categories of [algebraic rewrites](algebra.md#three-algebraic-walls):**
+  rescaled-monoid tiling (attention, CCE, RBF), ordered pairwise folds &amp;
+  fused histograms, bilinear contraction reassociation (MLA/GQA), chunkwise
+  state-space scans (IIR, Mamba-2), and `TileInterval` mask pruning.
 * **Soundness &amp; specialization:** alias and multi-use duplication guards on
   fusion, static size-1 broadcasts, `DimInfo` shape-bucket specialization, and
   checked runtime `IndexError`/`ValueError` exceptions.

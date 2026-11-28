@@ -158,11 +158,11 @@ def test_bio_gallery_tanimoto_protein_sw_and_ssm(backend):
       curr[j] = 0.0
   assert abs(got_sw - exp_sw) < 1e-4
 
-  # 5b. DNA SSM scan (Law 4 TileScan)
+  # 5b. DNA SSM scan (chunkwise TileScan)
   decay = np.full((4096,), 0.98, dtype=np.float32)
   track = rng.normal(size=(4096,)).astype(np.float32)
   rep_s = dsl.show_rewrite(dna_ssm_scan, decay, track, backend="multicore")
-  assert any("Law 4" in law for law in rep_s.laws_triggered)
+  assert any("Chunkwise Parallel Affine Prefix Scan" in law for law in rep_s.laws_triggered)
   got_ssm = dna_ssm_scan(decay, track, _backend=backend)
   ref_ssm = np.zeros_like(track)
   st = np.float32(0.0)

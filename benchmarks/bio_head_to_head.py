@@ -97,8 +97,13 @@ def _batched_gotoh_naive(seqs_a, seqs_b, match_s=2, mismatch_s=-1, gap_open=-4, 
   return out
 
 
-def _bench(fn, repeats: int = 11, warmup: int = 2) -> dict:
-  for _ in range(warmup):
+def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
+  t0 = time.perf_counter()
+  first_out = fn()
+  first_call_s = time.perf_counter() - t0
+  if check is not None:
+    check(first_out)
+  for _ in range(max(0, warmup - 1)):
     fn()
   samples = []
   for _ in range(repeats):
@@ -108,6 +113,7 @@ def _bench(fn, repeats: int = 11, warmup: int = 2) -> dict:
   arr = np.asarray(samples, dtype=np.float64)
   q25, med, q75 = np.percentile(arr, [25, 50, 75])
   return {
+    "first_call_s": round(float(first_call_s), 4),
     "median_ms": round(float(med), 4),
     "iqr_ms": round(float(q75 - q25), 4),
     "samples_ms": [round(float(x), 4) for x in samples],
@@ -129,30 +135,39 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   pat_strs = [bytes(p).decode("ascii") for p in pats]
   txt_strs = [bytes(t).decode("ascii") for t in txts]
 
-  ref_ed = _batched_myers(pats, txts, _backend="c")
-  np.testing.assert_array_equal(ref_ed, _batched_edit_dp(pats, txts, _backend="multicore"))
-  ed_arms: dict[str, dict] = {
-    "Parakeet (Myers, multicore)": _bench(lambda: _batched_myers(pats, txts, _backend="multicore"), repeats),
-    "Parakeet (Myers, 1T)": _bench(lambda: _batched_myers(pats, txts, _backend="c"), repeats),
-    "Parakeet (naive DP, multicore)": _bench(lambda: _batched_edit_dp(pats, txts, _backend="multicore"), repeats),
-  }
+  ref_ed_box: list[np.ndarray] = []
+  ed_arms: dict[str, dict] = {}
+  ed_arms["Parakeet (Myers, multicore)"] = _bench(
+    lambda: _batched_myers(pats, txts, _backend="multicore"), repeats, check=lambda out: ref_ed_box.append(out)
+  )
+  ref_ed = ref_ed_box[0]
+  ed_arms["Parakeet (Myers, 1T)"] = _bench(
+    lambda: _batched_myers(pats, txts, _backend="c"),
+    repeats,
+    check=lambda out: np.testing.assert_array_equal(ref_ed, out),
+  )
+  ed_arms["Parakeet (naive DP, multicore)"] = _bench(
+    lambda: _batched_edit_dp(pats, txts, _backend="multicore"),
+    repeats,
+    check=lambda out: np.testing.assert_array_equal(ref_ed, out),
+  )
   try:
     import edlib
 
-    got_edlib = np.array([edlib.align(p, t)["editDistance"] for p, t in zip(pat_strs, txt_strs)], dtype=np.int64)
-    np.testing.assert_array_equal(ref_ed, got_edlib)
     ed_arms["edlib (C++ Myers)"] = _bench(
-      lambda: [edlib.align(p, t)["editDistance"] for p, t in zip(pat_strs, txt_strs)], repeats
+      lambda: [edlib.align(p, t)["editDistance"] for p, t in zip(pat_strs, txt_strs)],
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(ref_ed, np.array(out, dtype=np.int64)),
     )
   except ImportError:
     pass
   try:
     from rapidfuzz.distance import Levenshtein
 
-    got_rf = np.array([Levenshtein.distance(p, t) for p, t in zip(pat_strs, txt_strs)], dtype=np.int64)
-    np.testing.assert_array_equal(ref_ed, got_rf)
     ed_arms["rapidfuzz (C++ SIMD)"] = _bench(
-      lambda: [Levenshtein.distance(p, t) for p, t in zip(pat_strs, txt_strs)], repeats
+      lambda: [Levenshtein.distance(p, t) for p, t in zip(pat_strs, txt_strs)],
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(ref_ed, np.array(out, dtype=np.int64)),
     )
   except ImportError:
     pass
@@ -209,9 +224,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
         out[idx] = score
       return out
 
-    got_nb_ed = _nb_myers_batch(pats, txts)
-    np.testing.assert_array_equal(ref_ed, got_nb_ed)
-    ed_arms["Numba (parallel)"] = _bench(lambda: _nb_myers_batch(pats, txts), repeats)
+    ed_arms["Numba (parallel)"] = _bench(
+      lambda: _nb_myers_batch(pats, txts), repeats, check=lambda out: np.testing.assert_array_equal(ref_ed, out)
+    )
   except ImportError:
     pass
   results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
@@ -225,13 +240,22 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   sa_strs = [bytes(s).decode("ascii") for s in sa]
   sb_strs = [bytes(s).decode("ascii") for s in sb]
 
-  ref_gotoh = _batched_gotoh_scores(sa, sb, _backend="c")
-  np.testing.assert_array_equal(ref_gotoh, _batched_gotoh_naive(sa, sb, _backend="multicore"))
-  gotoh_arms: dict[str, dict] = {
-    "Parakeet (score-only, multicore)": _bench(lambda: _batched_gotoh_naive(sa, sb, _backend="multicore"), repeats),
-    "Parakeet (traceback, multicore)": _bench(lambda: _batched_gotoh_scores(sa, sb, _backend="multicore"), repeats),
-    "Parakeet (traceback, 1T)": _bench(lambda: _batched_gotoh_scores(sa, sb, _backend="c"), repeats),
-  }
+  ref_gotoh_box: list[np.ndarray] = []
+  gotoh_arms: dict[str, dict] = {}
+  gotoh_arms["Parakeet (score-only, multicore)"] = _bench(
+    lambda: _batched_gotoh_naive(sa, sb, _backend="multicore"), repeats, check=lambda out: ref_gotoh_box.append(out)
+  )
+  ref_gotoh = ref_gotoh_box[0]
+  gotoh_arms["Parakeet (traceback, multicore)"] = _bench(
+    lambda: _batched_gotoh_scores(sa, sb, _backend="multicore"),
+    repeats,
+    check=lambda out: np.testing.assert_array_equal(ref_gotoh, out),
+  )
+  gotoh_arms["Parakeet (traceback, 1T)"] = _bench(
+    lambda: _batched_gotoh_scores(sa, sb, _backend="c"),
+    repeats,
+    check=lambda out: np.testing.assert_array_equal(ref_gotoh, out),
+  )
   try:
     from Bio.Align import PairwiseAligner
 
@@ -241,10 +265,12 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     aligner.mismatch_score = -1.0
     aligner.open_gap_score = -5.0  # Biopython open_gap includes the first gap char (open + extend = -4 + -1)
     aligner.extend_gap_score = -1.0
-    bio_scores = np.array([int(round(aligner.score(x, y))) for x, y in zip(sa_strs, sb_strs)], dtype=np.int32)
-    np.testing.assert_array_equal(ref_gotoh, bio_scores)
     gotoh_arms["Biopython (C PairwiseAligner)"] = _bench(
-      lambda: [aligner.score(x, y) for x, y in zip(sa_strs, sb_strs)], repeats
+      lambda: [aligner.score(x, y) for x, y in zip(sa_strs, sb_strs)],
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(
+        ref_gotoh, np.array([int(round(v)) for v in out], dtype=np.int32)
+      ),
     )
   except ImportError:
     pass
@@ -259,15 +285,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     smat = balign.SubstitutionMatrix(alph_nuc, alph_nuc, score_m)
     b_sa = [bseq.NucleotideSequence(s) for s in sa_strs]
     b_sb = [bseq.NucleotideSequence(s) for s in sb_strs]
-    b_scores = np.array(
-      [balign.align_optimal(x, y, smat, gap_penalty=(-5, -1), max_number=1)[0].score for x, y in zip(b_sa, b_sb)],
-      dtype=np.int32,
-    )
-    np.testing.assert_array_equal(ref_gotoh, b_scores)
     gotoh_arms["Biotite (Cython align_optimal)"] = _bench(
       lambda: [balign.align_optimal(x, y, smat, gap_penalty=(-5, -1), max_number=1) for x, y in zip(b_sa, b_sb)],
       max(5, repeats // 2),
       warmup=1,
+      check=lambda out: np.testing.assert_array_equal(ref_gotoh, np.array([r[0].score for r in out], dtype=np.int32)),
     )
   except ImportError:
     pass
@@ -276,12 +298,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
     pmat = parasail.matrix_create("ACGT", 2, -1)
     # parasail uses positive gap_open=5 (first gap char = open + extend = 4 + 1) and gap_extend=1
-    ps_scores = np.array(
-      [parasail.nw_trace_striped_16(x, y, 5, 1, pmat).score for x, y in zip(sa_strs, sb_strs)], dtype=np.int32
-    )
-    np.testing.assert_array_equal(ref_gotoh, ps_scores)
     gotoh_arms["parasail (C SIMD)"] = _bench(
-      lambda: [parasail.nw_trace_striped_16(x, y, 5, 1, pmat).score for x, y in zip(sa_strs, sb_strs)], repeats
+      lambda: [parasail.nw_trace_striped_16(x, y, 5, 1, pmat).score for x, y in zip(sa_strs, sb_strs)],
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(ref_gotoh, np.array(out, dtype=np.int32)),
     )
   except ImportError:
     pass
@@ -334,9 +354,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
         out[idx] = best
       return out
 
-    got_nb_g = _nb_gotoh_batch(sa, sb)
-    np.testing.assert_array_equal(ref_gotoh, got_nb_g)
-    gotoh_arms["Numba (parallel)"] = _bench(lambda: _nb_gotoh_batch(sa, sb), repeats)
+    gotoh_arms["Numba (parallel)"] = _bench(
+      lambda: _nb_gotoh_batch(sa, sb), repeats, check=lambda out: np.testing.assert_array_equal(ref_gotoh, out)
+    )
   except ImportError:
     pass
   results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh + traceback (200 × 128 bp)", "arms": gotoh_arms}
@@ -345,15 +365,23 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   nq, nl, nwords = 256, 8192, 32
   q_fp = rng.integers(0, 1 << 63, size=(nq, nwords), dtype=np.uint64)
   l_fp = rng.integers(0, 1 << 63, size=(nl, nwords), dtype=np.uint64)
-  ref_tan = tanimoto_nearest_hit(q_fp, l_fp, _backend="multicore")
-  np.testing.assert_array_equal(ref_tan, tanimoto_nearest_hit_loop(q_fp, l_fp, _backend="c"))
-  tan_arms: dict[str, dict] = {
-    "Parakeet (tiled, multicore)": _bench(lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="multicore"), repeats),
-    "Parakeet (tiled, 1T)": _bench(lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="c"), repeats),
-    "Parakeet (naive loop, 1T)": _bench(
-      lambda: tanimoto_nearest_hit_loop(q_fp, l_fp, _backend="c"), max(5, repeats // 2), warmup=1
-    ),
-  }
+  ref_tan_box: list[np.ndarray] = []
+  tan_arms: dict[str, dict] = {}
+  tan_arms["Parakeet (tiled, multicore)"] = _bench(
+    lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="multicore"), repeats, check=lambda out: ref_tan_box.append(out)
+  )
+  ref_tan = ref_tan_box[0]
+  tan_arms["Parakeet (tiled, 1T)"] = _bench(
+    lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="c"),
+    repeats,
+    check=lambda out: np.testing.assert_array_equal(ref_tan, out),
+  )
+  tan_arms["Parakeet (naive loop, 1T)"] = _bench(
+    lambda: tanimoto_nearest_hit_loop(q_fp, l_fp, _backend="c"),
+    max(5, repeats // 2),
+    warmup=1,
+    check=lambda out: np.testing.assert_array_equal(ref_tan, out),
+  )
   try:
     from rdkit import DataStructs
     from rdkit.DataStructs import ExplicitBitVect
@@ -370,10 +398,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
     q_bvs = [_to_ebv(r) for r in q_fp]
     l_bvs = [_to_ebv(r) for r in l_fp]
-    rd_best = np.array([int(np.argmax(DataStructs.BulkTanimotoSimilarity(qb, l_bvs))) for qb in q_bvs], dtype=np.int64)
-    np.testing.assert_array_equal(ref_tan, rd_best)
     tan_arms["RDKit (C++ BulkTanimoto)"] = _bench(
-      lambda: [int(np.argmax(DataStructs.BulkTanimotoSimilarity(qb, l_bvs))) for qb in q_bvs], repeats
+      lambda: [int(np.argmax(DataStructs.BulkTanimotoSimilarity(qb, l_bvs))) for qb in q_bvs],
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(ref_tan, np.array(out, dtype=np.int64)),
     )
   except ImportError:
     pass
@@ -408,9 +436,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
         out[i] = best_j
       return out
 
-    got_nb_t = _nb_tanimoto(q_fp, l_fp)
-    np.testing.assert_array_equal(ref_tan, got_nb_t)
-    tan_arms["Numba (parallel)"] = _bench(lambda: _nb_tanimoto(q_fp, l_fp), repeats)
+    tan_arms["Numba (parallel)"] = _bench(
+      lambda: _nb_tanimoto(q_fp, l_fp), repeats, check=lambda out: np.testing.assert_array_equal(ref_tan, out)
+    )
   except ImportError:
     pass
   try:
@@ -418,10 +446,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
     q_bits = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(bool)
     l_bits = np.unpackbits(l_fp.view(np.uint8), axis=1).astype(bool)
-    sc_best = np.argmin(cdist(q_bits, l_bits, metric="jaccard"), axis=1)
-    np.testing.assert_array_equal(ref_tan, sc_best)
     tan_arms["SciPy (cdist jaccard)"] = _bench(
-      lambda: np.argmin(cdist(q_bits, l_bits, metric="jaccard"), axis=1), max(3, repeats // 3), warmup=1
+      lambda: np.argmin(cdist(q_bits, l_bits, metric="jaccard"), axis=1),
+      max(3, repeats // 3),
+      warmup=1,
+      check=lambda out: np.testing.assert_array_equal(ref_tan, out),
     )
   except ImportError:
     pass
@@ -431,7 +460,6 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   nb_k, nr_k = 2000, 128
   Q_ref = rng.standard_normal((nr_k, 3))
   P_batch = Q_ref[None, :, :] + 0.4 * rng.standard_normal((nb_k, nr_k, 3))
-  ref_rmsd = batched_kabsch_rmsd(P_batch, Q_ref, _backend="multicore")
 
   def _np_kabsch_batch():
     mu_q = Q_ref.mean(axis=0)
@@ -448,15 +476,18 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     diff = Pc @ R.swapaxes(1, 2) - Qc[None, :, :]
     return np.sqrt(np.mean(np.sum(diff * diff, axis=2), axis=1))
 
-  np.testing.assert_allclose(ref_rmsd, _np_kabsch_batch(), rtol=1e-10, atol=1e-10)
-  np.testing.assert_allclose(ref_rmsd, batched_kabsch_rmsd_comp(P_batch, Q_ref, _backend="multicore"), rtol=1e-10)
-  np.testing.assert_allclose(ref_rmsd, batched_kabsch_rmsd_loop(P_batch, Q_ref, _backend="c"), rtol=1e-10)
+  ref_rmsd = _np_kabsch_batch()
+  _chk_rmsd = lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-10, atol=1e-10)  # noqa: E731
   kabsch_arms: dict[str, dict] = {
-    "Parakeet (par.map, multicore)": _bench(lambda: batched_kabsch_rmsd(P_batch, Q_ref, _backend="multicore"), repeats),
-    "Parakeet (comprehension, multicore)": _bench(
-      lambda: batched_kabsch_rmsd_comp(P_batch, Q_ref, _backend="multicore"), repeats
+    "Parakeet (par.map, multicore)": _bench(
+      lambda: batched_kabsch_rmsd(P_batch, Q_ref, _backend="multicore"), repeats, check=_chk_rmsd
     ),
-    "Parakeet (naive loop, 1T)": _bench(lambda: batched_kabsch_rmsd_loop(P_batch, Q_ref, _backend="c"), repeats),
+    "Parakeet (comprehension, multicore)": _bench(
+      lambda: batched_kabsch_rmsd_comp(P_batch, Q_ref, _backend="multicore"), repeats, check=_chk_rmsd
+    ),
+    "Parakeet (naive loop, 1T)": _bench(
+      lambda: batched_kabsch_rmsd_loop(P_batch, Q_ref, _backend="c"), repeats, check=_chk_rmsd
+    ),
     "NumPy (batched SVD)": _bench(_np_kabsch_batch, repeats),
   }
   try:
@@ -467,8 +498,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       fitted = tr.apply(P_batch)
       return bstruct.rmsd(Q_ref, fitted)
 
-    np.testing.assert_allclose(ref_rmsd, _biotite_kabsch(), rtol=1e-5, atol=1e-5)
-    kabsch_arms["Biotite (batched f32)"] = _bench(_biotite_kabsch, repeats)
+    kabsch_arms["Biotite (batched f32)"] = _bench(
+      _biotite_kabsch, repeats, check=lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-5, atol=1e-5)
+    )
   except ImportError:
     pass
   try:
@@ -491,8 +523,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       diff = Pc @ R.transpose(1, 2) - Qc.unsqueeze(0)
       return torch.sqrt((diff * diff).sum(dim=2).mean(dim=1)).numpy()
 
-    np.testing.assert_allclose(ref_rmsd, _torch_kabsch(), rtol=1e-10, atol=1e-10)
-    kabsch_arms["PyTorch (batched SVD)"] = _bench(_torch_kabsch, repeats)
+    kabsch_arms["PyTorch (batched SVD)"] = _bench(_torch_kabsch, repeats, check=_chk_rmsd)
   except ImportError:
     pass
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
@@ -515,24 +546,19 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
 
   ref_pile_check = np.stack(_np_pileup(), axis=0).astype(np.int64)
-  np.testing.assert_array_equal(
-    ref_pile_check, np.stack(single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="multicore"), axis=0)
-  )
-  np.testing.assert_array_equal(
-    ref_pile_check, np.stack(single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="c"), axis=0)
-  )
-  np.testing.assert_array_equal(
-    ref_pile_check, np.stack(pileup_loop(pos, bases, phred, is_rev, contig_len, _backend="c"), axis=0)
-  )
+  _chk_pile_tup = lambda out: np.testing.assert_array_equal(ref_pile_check, np.stack(out, axis=0))  # noqa: E731
+  _chk_pile_arr = lambda out: np.testing.assert_array_equal(ref_pile_check, out)  # noqa: E731
   pile_arms = {
     "Parakeet (scatter, multicore)": _bench(
-      lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="multicore"), repeats
+      lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="multicore"),
+      repeats,
+      check=_chk_pile_tup,
     ),
     "Parakeet (scatter, 1T)": _bench(
-      lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="c"), repeats
+      lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="c"), repeats, check=_chk_pile_tup
     ),
     "Parakeet (naive loop, 1T)": _bench(
-      lambda: pileup_loop(pos, bases, phred, is_rev, contig_len, _backend="c"), repeats
+      lambda: pileup_loop(pos, bases, phred, is_rev, contig_len, _backend="c"), repeats, check=_chk_pile_tup
     ),
     "NumPy (6× bincount)": _bench(_np_pileup, repeats),
   }
@@ -572,12 +598,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       return out
 
     nchunks = min(16, max(2, os.cpu_count() or 4))
-    ref_pile = np.stack(_np_pileup(), axis=0).astype(np.int64)
-    np.testing.assert_array_equal(ref_pile, _nb_pileup_1t(pos, bases, phred, is_rev, contig_len))
-    np.testing.assert_array_equal(ref_pile, _nb_pileup_par(pos, bases, phred, is_rev, contig_len, nchunks))
-    pile_arms["Numba (1T)"] = _bench(lambda: _nb_pileup_1t(pos, bases, phred, is_rev, contig_len), repeats)
+    pile_arms["Numba (1T)"] = _bench(
+      lambda: _nb_pileup_1t(pos, bases, phred, is_rev, contig_len), repeats, check=_chk_pile_arr
+    )
     pile_arms["Numba (parallel)"] = _bench(
-      lambda: _nb_pileup_par(pos, bases, phred, is_rev, contig_len, nchunks), repeats
+      lambda: _nb_pileup_par(pos, bases, phred, is_rev, contig_len, nchunks), repeats, check=_chk_pile_arr
     )
   except ImportError:
     pass
@@ -597,9 +622,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       out[5].scatter_add_(0, pos_t, rv_t)
       return out.numpy()
 
-    ref_pile = np.stack(_np_pileup(), axis=0).astype(np.int64)
-    np.testing.assert_array_equal(ref_pile, _torch_pileup())
-    pile_arms["PyTorch (scatter)"] = _bench(_torch_pileup, repeats)
+    pile_arms["PyTorch (scatter)"] = _bench(_torch_pileup, repeats, check=_chk_pile_arr)
   except ImportError:
     pass
   results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}

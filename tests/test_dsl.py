@@ -49,16 +49,16 @@ def test_dsl_show_rewrite_reports_all_algebraic_laws():
 
   r_flash = dsl.show_rewrite(_dsl_flash, q, k, v)
   assert "flash_monoid" in r_flash.monoidal_plans
-  assert any("Law 1" in x for x in r_flash.laws_triggered)
-  assert any("Law 5" in x for x in r_flash.laws_triggered)
+  assert any("Rescaled Semiring Monoid" in x for x in r_flash.laws_triggered)
+  assert any("Affine Tile-Interval Mask Pruning" in x for x in r_flash.laws_triggered)
   assert "Parakeet Algebraic Rewrite Report" in r_flash.summary()
 
   c_kv = rng.standard_normal((128, 16)).astype(np.float32)
   wuk = rng.standard_normal((16, 32)).astype(np.float32)
   wuv = rng.standard_normal((16, 32)).astype(np.float32)
   r_mla = dsl.show_rewrite(_dsl_mla, q[:2], c_kv, wuk, wuv)
-  assert any("Law 3" in x for x in r_mla.laws_triggered)
-  assert any("Law 1" in x for x in r_mla.laws_triggered)
+  assert any("Bilinear Contraction Reassociation" in x for x in r_mla.laws_triggered)
+  assert any("Rescaled Semiring Monoid" in x for x in r_mla.laws_triggered)
 
   a = rng.uniform(0.8, 0.99, size=(128,)).astype(np.float32)
   r_ssd = dsl.show_rewrite(
@@ -68,7 +68,7 @@ def test_dsl_show_rewrite_reports_all_algebraic_laws():
     rng.standard_normal((128, 16)).astype(np.float32),
     a,
   )
-  assert any("Law 4" in x for x in r_ssd.laws_triggered)
+  assert any("Chunkwise State-Space Duality" in x for x in r_ssd.laws_triggered)
 
   bins = rng.integers(0, 16, size=(1000,), dtype=np.int64)
   grads = rng.standard_normal((1000,)).astype(np.float32)

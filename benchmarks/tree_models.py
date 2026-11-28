@@ -26,7 +26,10 @@ from examples.cudatree_gbdt import fit_cudatree_gbdt, fit_gbdt_bfs, predict_cuda
 
 
 def _time_reps(fn, *, reps: int = 7, warmup: int = 2) -> dict:
-  for _ in range(warmup):
+  t0 = time.perf_counter()
+  fn()
+  first_call_s = time.perf_counter() - t0
+  for _ in range(max(0, warmup - 1)):
     fn()
   times = []
   for _ in range(reps):
@@ -36,6 +39,7 @@ def _time_reps(fn, *, reps: int = 7, warmup: int = 2) -> dict:
   arr = np.asarray(times, dtype=np.float64)
   q25, med, q75 = np.percentile(arr, [25, 50, 75])
   return {
+    "first_call_s": round(float(first_call_s), 4),
     "median_ms": round(float(med), 4),
     "iqr_ms": round(float(q75 - q25), 4),
     "samples_ms": [round(float(x), 4) for x in times],

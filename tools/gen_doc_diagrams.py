@@ -185,7 +185,7 @@ def gen_pipeline() -> str:
       GREEN_BD,
       GREEN_DARK,
       "3. Operator Algebra",
-      ["7 index primitives", "12 rewrite passes", "Fusion & Laws 1–6"],
+      ["7 index primitives", "12 rewrite passes", "Fusion & monoidal tiling"],
     ),
     (
       522,
@@ -343,8 +343,8 @@ def gen_indexification() -> str:
     _text(
       338,
       y1 + 95,
-      "No input arrays on the node — broadcasts & views are just index math",
-      size=9.8,
+      "No array operands — broadcasts & views become index math",
+      size=9.5,
       weight="500",
       fill=GREEN_DARK,
     )
@@ -379,8 +379,8 @@ def gen_indexification() -> str:
     _text(
       338,
       y2 + 86,
-      "One fusion & tiling pass now handles sum, argmin, @, einsum & fold",
-      size=9.8,
+      "One fusion & tiling pass handles sum, argmin, @, einsum & fold",
+      size=9.5,
       weight="500",
       fill=BLUE_DARK,
     )
@@ -496,7 +496,7 @@ def gen_fusion() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. Causal attention: Naive O(T^2) vs Monoidal Tiling + Law 5 Mask Pruning
+# 3. Causal attention: Naive O(T^2) vs Rescaled-Monoid Tiling + Mask Pruning
 # ---------------------------------------------------------------------------
 
 
@@ -508,7 +508,7 @@ def gen_attention_tiling() -> str:
   out.append(
     _title(
       "Causal Attention: O(T²) Buffers → Single Tiled Kernel",
-      "Law 1 (rescaled monoid) eliminates 3 quadratic buffers; Law 5 (tile intervals) skips upper-triangle blocks.",
+      "Rescaled-monoid tiling drops 3 quadratic buffers; mask pruning skips upper-triangle blocks.",
     )
   )
 
@@ -540,9 +540,9 @@ def gen_attention_tiling() -> str:
   # Transition arrow
   out.append(_arrow(258, 190, 286, 190, color=GREEN_DARK, marker="arr-green", width=2.2))
 
-  # Right panel: Parakeet Tiled + Law 5
+  # Right panel: Parakeet Tiled + Affine Tile-Interval Mask Pruning
   out.append(_box(294, 62, 366, 258, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(_text(310, 83, "Parakeet Tiled Kernel (Law 1 + Law 5)", size=12.5, weight="700", fill=GREEN_DARK))
+  out.append(_text(310, 83, "Parakeet Tiled Kernel (Monoid + Mask Pruning)", size=12.2, weight="700", fill=GREEN_DARK))
   out.append(_text(310, 99, "1 pass · 0 quadratic buffers · only O(T · D) output", size=10.8, fill=GREEN_DARK))
 
   # 4x4 tile grid showing causal block structure
@@ -558,7 +558,7 @@ def gen_attention_tiling() -> str:
       cx = gx + c * (cell + gap)
       cy = gy + r * (cell + gap)
       if c > r:
-        # Upper triangle: skipped by Law 5
+        # Upper triangle: skipped by affine tile-interval mask pruning
         out.append(_box(cx, cy, cell, cell, fill="url(#hatch)", stroke="#cbd5e1", rx=4, stroke_width=1))
         out.append(_text(cx + cell / 2, cy + cell / 2 + 3.5, "skip", size=9, weight="600", fill=MUTED, anchor="middle"))
       elif c == r:
@@ -611,8 +611,8 @@ def gen_pairwise_1nn() -> str:
   out = [_svg_open(w, h, "Exact 1-NN tiled pairwise fold avoids O(Q*R) distance matrix while keeping tie order")]
   out.append(
     _title(
-      "Exact 1-NN: Tiled Ordered Pairwise Fold (Law 6)",
-      "Streams 16×128 score tiles in L1/SRAM left-to-right across references, preserving NumPy tie order.",
+      "Exact 1-NN: Tiled Ordered Pairwise Fold",
+      "Streams 16×128 score tiles in L1/SRAM left-to-right, preserving exact NumPy tie order.",
     )
   )
 
@@ -676,18 +676,16 @@ def gen_pairwise_1nn() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. Law 4: Chunkwise state-space duality (docs/algebra.md)
+# 5. Chunkwise state-space duality (docs/algebra.md)
 # ---------------------------------------------------------------------------
 
 
 def gen_chunkwise_scan() -> str:
   w, h = 680, 290
-  out = [
-    _svg_open(w, h, "Law 4 chunkwise state-space duality turns an O(T) serial recurrence into parallel 4-step chunks")
-  ]
+  out = [_svg_open(w, h, "Chunkwise state-space duality turns an O(T) serial recurrence into parallel 4-step chunks")]
   out.append(
     _title(
-      "Law 4: Chunkwise State-Space Duality",
+      "Chunkwise State-Space Duality",
       "Rewrites a serial O(T) recurrence into 64× shorter inter-chunk scan + parallel matmuls (C = 64).",
     )
   )
@@ -791,7 +789,7 @@ def gen_chunkwise_scan() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 6. Automatic differentiation: Forward vs Reverse & Law 2 Rematerialization
+# 6. Automatic differentiation: Forward vs Reverse & Algebraic Rematerialization
 # ---------------------------------------------------------------------------
 
 
@@ -837,13 +835,11 @@ def gen_autodiff_modes() -> str:
 
 def gen_rematerialization() -> str:
   w, h = 680, 204
-  out = [
-    _svg_open(w, h, "Law 2 algebraic rematerialization replaces O(T^2) backward tapes with on-chip tile recomputation")
-  ]
+  out = [_svg_open(w, h, "Algebraic rematerialization replaces O(T^2) backward tapes with on-chip tile recomputation")]
   out.append(
     _title(
-      "Law 2: Algebraic Rematerialization in Reverse-Mode AD",
-      "Substitutes sufficient-statistic adjoints before lowering so backward never allocates O(T²) or O(M·V) tapes.",
+      "Algebraic Rematerialization in Reverse-Mode AD",
+      "Substitutes sufficient-statistic adjoints so backward never allocates O(T²) or O(M·V) tapes.",
     )
   )
 
@@ -1085,7 +1081,7 @@ def gen_op_index_scan() -> str:
     _text(
       340,
       218,
-      "OUTPUT  y[i] = x₀ ⊕ … ⊕ xᵢ  (Stage 3 adds C₀ in parallel · Law 4 chunks affine scans)",
+      "OUTPUT  y[i] = x₀ ⊕ … ⊕ xᵢ  (Stage 3 adds C₀ in parallel · chunkwise scan for affine loops)",
       size=9.3,
       weight="600",
       fill=BLUE_DARK,
@@ -1431,11 +1427,79 @@ def gen_op_index_tile() -> str:
   return "".join(out)
 
 
+def gen_operator_basis() -> str:
+  w, h = 680, 316
+  out = [
+    _svg_open(
+      w,
+      h,
+      "Parakeet index-space operator basis: six irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule",
+    )
+  ]
+  out.append(
+    _title(
+      "The Index-Space Operator Basis",
+      "Six irreducible patterns, one 0/1 shortcut (IndexFilter), and one optimizer schedule (IndexTile).",
+    )
+  )
+
+  # Band 1: Regular & Associative Basis (Green)
+  out.append(_text(20, 74, "REGULAR & ASSOCIATIVE BASIS  (IRREDUCIBLE)", size=9.4, weight="700", fill=GREEN_DARK))
+  row1 = [
+    ("IndexMap", "0 deps · N-D 1-to-1", "Independent parallel grid", "Any rank · pure body"),
+    ("IndexReduce", "N-to-1 · N-D + Carry", "Tree / ordered fold + where", "Multi-fold · multi-carry"),
+    ("IndexScan", "1D causal prefix chain", "3-stage / chunked GEMM", "Nests in Map for N-D"),
+  ]
+  cw, ch, gap = 204, 74, 14
+  for i, (name, topo, desc, gen) in enumerate(row1):
+    x = 20 + i * (cw + gap)
+    out.append(_box(x, 82, cw, ch, fill=GREEN_BG, stroke=GREEN_BD, rx=7))
+    out.append(_text(x + 12, 100, name, size=11.5, weight="700", fill=GREEN_DARK, mono=True))
+    out.append(_text(x + 12, 116, topo, size=9.6, weight="600", fill=INK))
+    out.append(_text(x + 12, 131, desc, size=9.4, fill=SUB))
+    out.append(_text(x + 12, 146, gen, size=9.0, fill=GREEN_DARK, mono=True))
+
+  # Band 2: Irregular & Multi-Axis Basis (Blue)
+  out.append(
+    _text(20, 174, "IRREGULAR & MULTI-AXIS BASIS  (IRREDUCIBLE + 0/1 SHORTCUT)", size=9.4, weight="700", fill=BLUE_DARK)
+  )
+  row2 = [
+    ("IndexExpand", "1-to-K ragged CSR", "Count → scan → parallel emit", "IndexFilter = 0/1 shortcut"),
+    ("IndexScatter", "N-D colliding writes", "Privatized CPU / GPU atomic", "Multi-channel · gather adj."),
+    ("IndexWavefront", "Multi-axis causal cone", "Parallel anti-diag ring buffer", "2D today · N-D (#116)"),
+  ]
+  for i, (name, topo, desc, gen) in enumerate(row2):
+    x = 20 + i * (cw + gap)
+    out.append(_box(x, 182, cw, ch, fill=BLUE_BG, stroke=BLUE_BD, rx=7))
+    out.append(_text(x + 12, 200, name, size=11.5, weight="700", fill=BLUE_DARK, mono=True))
+    out.append(_text(x + 12, 216, topo, size=9.6, weight="600", fill=INK))
+    out.append(_text(x + 12, 231, desc, size=9.4, fill=SUB))
+    out.append(_text(x + 12, 246, gen, size=9.0, fill=BLUE_DARK, mono=True))
+
+  # Band 3: Optimizer-derived schedule (Amber)
+  out.append(_box(20, 268, 640, 36, fill=AMBER_BG, stroke=AMBER_BD, rx=7))
+  out.append(_text(34, 290, "IndexTile", size=11.5, weight="700", fill=AMBER_DARK, mono=True))
+  out.append(
+    _text(
+      112,
+      290,
+      "Derived from Map + Reduce · N-D composable cache / SRAM / matrix-unit blocking (TileStage)",
+      size=9.5,
+      weight="600",
+      fill=INK,
+    )
+  )
+
+  out.append("</svg>\n")
+  return "".join(out)
+
+
 def main() -> None:
   ASSETS.mkdir(parents=True, exist_ok=True)
   diagrams = {
     "diag-pipeline.svg": gen_pipeline(),
     "diag-indexification.svg": gen_indexification(),
+    "diag-operator-basis.svg": gen_operator_basis(),
     "diag-fusion.svg": gen_fusion(),
     "diag-attention-tiling.svg": gen_attention_tiling(),
     "diag-pairwise-1nn.svg": gen_pairwise_1nn(),

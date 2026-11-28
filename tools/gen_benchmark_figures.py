@@ -995,7 +995,7 @@ def _make_cpu_suite_svgs(
         f"bench-sci-ema-{suffix}.svg",
         "ema_scan_10m",
         f"Exponential Moving Average Scan on {host_label} (10,000,000 float32)",
-        "Law 4 parallel affine prefix scan (TileScan) vs. Numba 1T and SciPy lfilter.",
+        "Chunkwise parallel affine prefix scan (TileScan) vs. Numba 1T and SciPy lfilter.",
       ),
       (
         f"bench-sci-kmeans-{suffix}.svg",
@@ -1268,7 +1268,7 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           "bench-attn-large-a100.svg",
           _make_single_dot_svg(
             title="Large-Scale Causal Attention on NVIDIA A100 (4 × 16 × 4,096 × 64)",
-            subtitle="Online monoidal tiling + Law 5 causal block skipping vs. SDPA, JAX, and CuPy.",
+            subtitle="Online monoidal tiling + affine causal block skipping vs. SDPA, JAX, and CuPy.",
             footer=footer,
             arms=attn_lg,
             vmin=4.0,
@@ -1521,6 +1521,385 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   return outputs
 
 
+def _fmt_s(v: float) -> str:
+  if v >= 10.0:
+    return f"{v:.1f} s"
+  if v >= 0.05:
+    return f"{v:.2f} s"
+  return f"{v:.3f} s"
+
+
+def _make_compile_bar_svg(
+  *,
+  title: str,
+  subtitle: str,
+  rows: list[tuple[str, float, str, bool]],
+  vmax: float,
+  ticks: tuple[int | float, ...],
+  footer: str,
+) -> str:
+  """Render one 680px single-panel horizontal bar chart for cold compile times (seconds)."""
+  rows = sorted(rows, key=lambda r: r[1])
+  w = CARD_W
+  row_h = 36.0
+  header_h = 64.0
+  footer_h = 64.0
+  plot_h = len(rows) * row_h
+  h = int(header_h + plot_h + footer_h)
+
+  max_lbl = max((len(r[0]) for r in rows), default=20)
+  lbl_w = max(190.0, min(230.0, max_lbl * 7.8 + 18.0))
+  val_w = 78.0
+  px0 = 18.0 + lbl_w
+  pw = w - 36.0 - lbl_w - val_w
+  py0 = header_h
+
+  out = [
+    f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+    f'aria-label="{_esc(title)}">',
+    f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="{BG}" stroke="{CARD_BORDER}"/>',
+    f'<text x="20" y="28" font-family="{FONT}" font-size="16" font-weight="700" fill="{TEXT}">{_esc(title)}</text>',
+    f'<text x="20" y="48" font-family="{FONT}" font-size="12.5" fill="{MUTED}">{_esc(subtitle)}</text>',
+    f'<rect x="{px0:.1f}" y="{py0:.1f}" width="{pw:.1f}" height="{plot_h:.1f}" rx="5" fill="#fafbfc" stroke="{GRID}"/>',
+  ]
+
+  for t in ticks:
+    tx = px0 + (t / vmax) * pw
+    out.append(f'<line x1="{tx:.1f}" y1="{py0:.1f}" x2="{tx:.1f}" y2="{py0 + plot_h:.1f}" stroke="{GRID}"/>')
+    out.append(
+      f'<text x="{tx:.1f}" y="{py0 + plot_h + 18:.1f}" text-anchor="middle" font-family="{MONO}" '
+      f'font-size="12" fill="{SUBTLE}">{t:g}</text>'
+    )
+  out.append(
+    f'<text x="{px0 + pw / 2:.1f}" y="{py0 + plot_h + 36:.1f}" text-anchor="middle" font-family="{FONT}" '
+    f'font-size="12" fill="{SUBTLE}">Cold first-call compile time (seconds, lower is better)</text>'
+  )
+
+  for i, (label, val, color, is_pk) in enumerate(rows):
+    cy = py0 + (i + 0.5) * row_h
+    if is_pk:
+      bg_fill = "#fffbeb" if color == PK_LEGACY else "#f0fdfa"
+      out.append(
+        f'<rect x="{px0 + 1:.1f}" y="{cy - row_h * 0.44:.1f}" width="{pw - 2:.1f}" '
+        f'height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
+      )
+    if i > 0:
+      out.append(
+        f'<line x1="{px0:.1f}" y1="{py0 + i * row_h:.1f}" x2="{px0 + pw:.1f}" y2="{py0 + i * row_h:.1f}" stroke="{GRID_SUB}"/>'
+      )
+    weight = "700" if is_pk else "500"
+    lfill = PK_LEGACY if color == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+    out.append(
+      f'<text x="{px0 - 10:.1f}" y="{cy + 4.8:.1f}" text-anchor="end" font-family="{FONT}" '
+      f'font-size="13" font-weight="{weight}" fill="{lfill}">{_esc(label)}</text>'
+    )
+    bw = max(3.5, min(pw, (val / vmax) * pw))
+    bh = 20.0
+    out.append(
+      f'<rect x="{px0:.1f}" y="{cy - bh / 2:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+      f'rx="3.5" fill="{color}" fill-opacity="0.88"/>'
+    )
+    out.append(
+      f'<text x="{px0 + pw + 10:.1f}" y="{cy + 4.8:.1f}" font-family="{MONO}" '
+      f'font-size="12.5" font-weight="{weight}" fill="{lfill}">{_esc(_fmt_s(val))}</text>'
+    )
+
+  out.append(f'<text x="20" y="{h - 10}" font-family="{FONT}" font-size="11" fill="{SUBTLE}">{_esc(footer)}</text>')
+  out.append("</svg>")
+  return "\n".join(out) + "\n"
+
+
+def _make_grouped_compile_svg(
+  *,
+  title: str,
+  subtitle: str,
+  legend: list[tuple[str, str]],
+  groups: list[tuple[str, list[tuple[str, float, str, bool, str]]]],
+  vmax: float,
+  ticks: tuple[int | float, ...],
+  footer: str,
+) -> str:
+  """Render one 680px single-panel grouped horizontal bar chart of cold compile times (seconds).
+
+  Each group is ``(workload_label, [(series_name, seconds, color, is_pk, suffix_note), ...])``.
+  """
+  w = CARD_W
+  bar_h = 13.0
+  bar_gap = 4.0
+  group_pad = 12.0
+  header_h = 84.0
+  footer_h = 64.0
+
+  group_heights = [len(bars) * bar_h + max(0, len(bars) - 1) * bar_gap + group_pad for _, bars in groups]
+  plot_h = sum(group_heights)
+  h = int(header_h + plot_h + footer_h)
+
+  max_lbl = max((len(g[0]) for g in groups), default=18)
+  lbl_w = max(168.0, min(204.0, max_lbl * 7.6 + 18.0))
+  px0 = 18.0 + lbl_w
+  pw = w - 20.0 - px0
+  py0 = header_h
+
+  out = [
+    f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+    f'aria-label="{_esc(title)}">',
+    f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="{BG}" stroke="{CARD_BORDER}"/>',
+    f'<text x="20" y="28" font-family="{FONT}" font-size="16" font-weight="700" fill="{TEXT}">{_esc(title)}</text>',
+    f'<text x="20" y="48" font-family="{FONT}" font-size="12.5" fill="{MUTED}">{_esc(subtitle)}</text>',
+  ]
+
+  lx = 20.0
+  for color, lbl in legend:
+    out.append(f'<rect x="{lx:.1f}" y="59" width="12" height="12" rx="2.5" fill="{color}"/>')
+    out.append(
+      f'<text x="{lx + 17:.1f}" y="69.5" font-family="{FONT}" font-size="12" '
+      f'font-weight="{"600" if color == PK_MAIN else "500"}" fill="{PK_ALT if color == PK_MAIN else TEXT}">{_esc(lbl)}</text>'
+    )
+    lx += len(lbl) * 6.9 + 34.0
+
+  out.append(
+    f'<rect x="{px0:.1f}" y="{py0:.1f}" width="{pw:.1f}" height="{plot_h:.1f}" rx="5" fill="#fafbfc" stroke="{GRID}"/>'
+  )
+
+  for t in ticks:
+    tx = px0 + (t / vmax) * pw
+    out.append(f'<line x1="{tx:.1f}" y1="{py0:.1f}" x2="{tx:.1f}" y2="{py0 + plot_h:.1f}" stroke="{GRID}"/>')
+    out.append(
+      f'<text x="{tx:.1f}" y="{py0 + plot_h + 18:.1f}" text-anchor="middle" font-family="{MONO}" '
+      f'font-size="12" fill="{SUBTLE}">{t:g}</text>'
+    )
+  out.append(
+    f'<text x="{px0 + pw / 2:.1f}" y="{py0 + plot_h + 36:.1f}" text-anchor="middle" font-family="{FONT}" '
+    f'font-size="12" fill="{SUBTLE}">Cold first-call compile time (seconds, lower is better)</text>'
+  )
+
+  y_cur = py0
+  for gi, (g_label, bars) in enumerate(groups):
+    gh = group_heights[gi]
+    if gi > 0:
+      out.append(f'<line x1="{px0:.1f}" y1="{y_cur:.1f}" x2="{px0 + pw:.1f}" y2="{y_cur:.1f}" stroke="{GRID}"/>')
+    g_cy = y_cur + gh / 2.0
+    out.append(
+      f'<text x="{px0 - 10:.1f}" y="{g_cy + 4.5:.1f}" text-anchor="end" font-family="{FONT}" '
+      f'font-size="13" font-weight="600" fill="{TEXT}">{_esc(g_label)}</text>'
+    )
+    by = y_cur + group_pad / 2.0
+    for _sname, val, color, is_pk, note in bars:
+      bw = max(3.0, min(pw - 64.0, (val / vmax) * pw))
+      out.append(
+        f'<rect x="{px0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
+        f'rx="3" fill="{color}" fill-opacity="{"0.92" if is_pk else "0.82"}"/>'
+      )
+      vtxt = _fmt_s(val) + (f" {note}" if note else "")
+      out.append(
+        f'<text x="{px0 + bw + 6:.1f}" y="{by + bar_h - 2.2:.1f}" font-family="{MONO}" '
+        f'font-size="11.2" font-weight="{"700" if is_pk else "500"}" fill="{PK_ALT if is_pk else MUTED}">{_esc(vtxt)}</text>'
+      )
+      by += bar_h + bar_gap
+    y_cur += gh
+
+  out.append(f'<text x="20" y="{h - 10}" font-family="{FONT}" font-size="11" fill="{SUBTLE}">{_esc(footer)}</text>')
+  out.append("</svg>")
+  return "\n".join(out) + "\n"
+
+
+def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
+  """Generate standalone single-panel cold compile-time comparison figures."""
+  outputs: list[tuple[str, str]] = []
+
+  # 1 & 2. A100 nanoGPT small & medium cold compile times
+  ng_path = assets_dir / "colab-a100-nanogpt.json"
+  if ng_path.exists():
+    cfgs = json.loads(ng_path.read_text())["configs"]
+    ng_footer = "Source: docs/assets/colab-a100-nanogpt.json · NVIDIA A100-SXM4-40GB, cold cache"
+    ng_spec = [
+      ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PK_MAIN, True),
+      ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PK_ALT, True),
+      ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PK_ALT, True),
+      ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
+      ("torch_compile_tf32", "torch.compile (TF32)", BASE_BLUE, False),
+      ("torch_sdpa_compile_tf32", "torch.compile (SDPA, TF32)", BASE_BLUE, False),
+      ("torch_compile_fp32", "torch.compile (FP32)", BASE_BLUE, False),
+      ("jax_jit_tf32", "JAX (jit, TF32)", BASE_PURPLE, False),
+      ("jax_jit_fp32", "JAX (jit, FP32)", BASE_PURPLE, False),
+    ]
+    if "small_B16_T64_C128_L2" in cfgs:
+      cd = cfgs["small_B16_T64_C128_L2"]
+      rows = [
+        (lbl, float(cd[k]["compile_s"]), col, pk)
+        for k, lbl, col, pk in ng_spec
+        if k in cd and cd[k].get("compile_s") is not None
+      ]
+      outputs.append(
+        (
+          "bench-compile-nanogpt-small-a100.svg",
+          _make_compile_bar_svg(
+            title="Cold Compile Time on A100 — Small nanoGPT (16 × 64 × 128 × 2L)",
+            subtitle="First-call compilation (forward + backward + Adam): Parakeet vs. torch.compile & JAX jit.",
+            rows=rows,
+            vmax=68.0,
+            ticks=(0, 10, 20, 30, 40, 50, 60),
+            footer=ng_footer,
+          ),
+        )
+      )
+    if "med_B32_T128_C256_L4" in cfgs:
+      cd = cfgs["med_B32_T128_C256_L4"]
+      rows = [
+        (lbl, float(cd[k]["compile_s"]), col, pk)
+        for k, lbl, col, pk in ng_spec
+        if k in cd and cd[k].get("compile_s") is not None
+      ]
+      outputs.append(
+        (
+          "bench-compile-nanogpt-med-a100.svg",
+          _make_compile_bar_svg(
+            title="Cold Compile Time on A100 — Medium nanoGPT (32 × 128 × 256 × 4L)",
+            subtitle="XLA Triton autotuning takes 31–80 s vs. 14–19 s (torch.compile) and 20–27 s (Parakeet).",
+            rows=rows,
+            vmax=85.0,
+            ticks=(0, 20, 40, 60, 80),
+            footer=ng_footer,
+          ),
+        )
+      )
+
+  # 3. 32-core CPU scientific suite cold compile times (Parakeet vs. Numba)
+  sci_path = assets_dir / "modal-cpu32-scientific.json"
+  if sci_path.exists():
+    sd = json.loads(sci_path.read_text())
+    ws = sd.get("workloads", {})
+    sci_map = [
+      ("Black-Scholes (2M)", "black_scholes_2m", "Parakeet (NumPy)", "Numba (parallel)"),
+      ("Mandelbrot (1024²)", "mandelbrot_1024", "Parakeet (comprehension)", "Numba (parallel)"),
+      ("Direct N-body (4,096)", "nbody_4096", "Parakeet (par operators)", "Numba (parallel)"),
+      ("2D Jacobi (1024²)", "jacobi_2d_1024", "Parakeet (par operators)", "Numba (parallel)"),
+      ("EMA scan (10M)", "ema_scan_10m", "Parakeet (parallel scan)", "Numba (1T)"),
+      ("K-means (200K × 32)", "kmeans_200k", "Parakeet (NumPy)", "Numba (parallel)"),
+    ]
+    groups = []
+    for label, wkey, pk_arm, nb_arm in sci_map:
+      arms = ws.get(wkey, {}).get("arms", {})
+      pk_s = arms.get(pk_arm, {}).get("first_call_s")
+      nb_s = arms.get(nb_arm, {}).get("first_call_s")
+      if pk_s is not None and nb_s is not None:
+        groups.append(
+          (
+            label,
+            [
+              ("Parakeet", float(pk_s), PK_MAIN, True, ""),
+              ("Numba", float(nb_s), BASE_BLUE, False, ""),
+            ],
+          )
+        )
+    if groups:
+      outputs.append(
+        (
+          "bench-compile-cpu32-scientific.svg",
+          _make_grouped_compile_svg(
+            title="Cold Compile Time — 32-Core CPU Scientific Suite (Parakeet vs. Numba)",
+            subtitle="Isolated cold cache per stage; fastest Parakeet style vs. parallel Numba (1T on EMA).",
+            legend=[(PK_MAIN, "Parakeet (fastest style)"), (BASE_BLUE, "Numba (@njit)")],
+            groups=groups,
+            vmax=4.3,
+            ticks=(0, 1, 2, 3, 4),
+            footer="Source: docs/assets/modal-cpu32-scientific.json · 32-core x86_64 Linux, fresh PARAKEET_CACHE_DIR",
+          ),
+        )
+      )
+
+  # 4. 32-core CPU bioinformatics suite cold compile times (Parakeet vs. Numba)
+  bio_path = assets_dir / "modal-cpu32-bio.json"
+  if bio_path.exists():
+    bd = json.loads(bio_path.read_text())
+    ws = bd.get("workloads", {})
+    bio_map = [
+      ("Myers edit distance", "edit_distance_1000x256", "Parakeet (Myers, multicore)", "Numba (parallel)"),
+      ("Gotoh alignment", "gotoh_align_200x128", "Parakeet (traceback, multicore)", "Numba (parallel)"),
+      ("Tanimoto 1-NN", "tanimoto_256x8192", "Parakeet (tiled, multicore)", "Numba (parallel)"),
+      ("BAM pileup (2M)", "bam_pileup_2m", "Parakeet (scatter, multicore)", "Numba (parallel)"),
+    ]
+    groups = []
+    for label, wkey, pk_arm, nb_arm in bio_map:
+      arms = ws.get(wkey, {}).get("arms", {})
+      pk_s = arms.get(pk_arm, {}).get("first_call_s")
+      nb_s = arms.get(nb_arm, {}).get("first_call_s")
+      if pk_s is not None and nb_s is not None:
+        groups.append(
+          (
+            label,
+            [
+              ("Parakeet", float(pk_s), PK_MAIN, True, ""),
+              ("Numba", float(nb_s), BASE_BLUE, False, ""),
+            ],
+          )
+        )
+    if groups:
+      outputs.append(
+        (
+          "bench-compile-cpu32-bio.svg",
+          _make_grouped_compile_svg(
+            title="Cold Compile Time — 32-Core CPU Bioinformatics (Parakeet vs. Numba)",
+            subtitle="Parakeet compiles 2.3–11.4× faster than parallel Numba across bio kernels (cold cache).",
+            legend=[(PK_MAIN, "Parakeet (multicore)"), (BASE_BLUE, "Numba (parallel)")],
+            groups=groups,
+            vmax=5.4,
+            ticks=(0, 1, 2, 3, 4, 5),
+            footer="Source: docs/assets/modal-cpu32-bio.json · 32-core x86_64 Linux (Kabsch 3×3 SVD: 4.62 s, no Numba arm)",
+          ),
+        )
+      )
+
+  # 5. 32-core CPU array kernels cold compile + shape polymorphism (Parakeet vs. Numba vs. PyKeOps)
+  rel_path = assets_dir / "modal-cpu32-release.json"
+  if rel_path.exists():
+    rd = json.loads(rel_path.read_text())
+    rm = _index_flat_rows(rd["rows"])
+    arr_specs = [
+      ("1-NN (256×1024×3)", "nn", "small", True),
+      ("1-NN (1024×4096×32)", "nn", "large", True),
+      ("RBF (256×1024×3)", "rbf", "small", True),
+      ("RBF (1024×4096×32)", "rbf", "large", True),
+      ("GBDT split (262K×256)", "split", "default", False),
+    ]
+    groups = []
+    for label, task, size, has_keops in arr_specs:
+      bars = []
+      pk_r = rm.get((task, size, "pk-numpy"))
+      nb_r = rm.get((task, size, "numba-parallel"))
+      ko_r = rm.get((task, size, "keops")) if has_keops else None
+      if pk_r and pk_r.get("first_call_s") is not None:
+        v = float(pk_r["first_call_s"])
+        bars.append(("Parakeet", v, PK_MAIN, True, "(cache hit)" if v < 0.02 else ""))
+      if nb_r and nb_r.get("first_call_s") is not None:
+        bars.append(("Numba", float(nb_r["first_call_s"]), BASE_BLUE, False, ""))
+      if ko_r and ko_r.get("first_call_s") is not None:
+        bars.append(("PyKeOps", float(ko_r["first_call_s"]), BASE_PURPLE, False, ""))
+      if bars:
+        groups.append((label, bars))
+    if groups:
+      outputs.append(
+        (
+          "bench-compile-cpu32-array.svg",
+          _make_grouped_compile_svg(
+            title="Cold Compile & Shape Reuse — 32-Core CPU Array Kernels",
+            subtitle="Parakeet compiles once per (rank, dtype) (2–5 ms on resize) vs. per-shape PyKeOps.",
+            legend=[
+              (PK_MAIN, "Parakeet (NumPy)"),
+              (BASE_BLUE, "Numba (fresh closure)"),
+              (BASE_PURPLE, "PyKeOps (C++ per shape)"),
+            ],
+            groups=groups,
+            vmax=6.9,
+            ticks=(0, 1, 2, 3, 4, 5, 6),
+            footer="Source: docs/assets/modal-cpu32-release.json · 32-core x86_64 Linux, first_call_s",
+          ),
+        )
+      )
+
+  return outputs
+
+
 def generate_all(
   data_path: Path = DEFAULT_DATA,
   nanogpt_path: Path = DEFAULT_NANOGPT_DATA,
@@ -1671,7 +2050,7 @@ def generate_all(
       out_dir / "bench-attn-l4.svg",
       _make_single_dot_svg(
         title="GPU Causal Self-Attention on NVIDIA L4 (4 × 512 × 64)",
-        subtitle="Single tiled monoidal kernel with Law 5 causal pruning (n=21).",
+        subtitle="Single tiled monoidal kernel with affine causal pruning (n=21).",
         footer=src_footer,
         arms=attn,
         vmin=0.07,
@@ -1745,6 +2124,8 @@ def generate_all(
   for fname, content in _make_a100_compiler_svgs(out_dir):
     outputs.append((out_dir / fname, content))
   for fname, content in _make_a100_suite_svgs(out_dir):
+    outputs.append((out_dir / fname, content))
+  for fname, content in _make_compile_time_svgs(out_dir):
     outputs.append((out_dir / fname, content))
 
   written: list[Path] = []

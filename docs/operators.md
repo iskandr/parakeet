@@ -135,9 +135,9 @@ allocating the `Q × R` score matrix.
 ### `par.scan(f, *args, init=None, axis=0, map=None, emit=None)` {#scan}
 
 Running prefix fold along `axis` (a generalization of `np.cumsum` and
-`np.cumprod`). Associative combiners compile to a 3-stage parallel prefix scan,
-and affine/bilinear recurrences trigger
-[Law 4 chunkwise duality](algebra.md#law-4-chunkwise-state-space-duality).
+`np.cumprod`). Associative combiners compile to a 3-stage parallel prefix scan
+([`IndexScan`](primitives.md#scan)), and affine/bilinear recurrences trigger
+[chunkwise state-space duality](algebra.md#chunkwise-state-space-duality).
 
 ```python
 par.scan(np.add, x, y, map=lambda a, b: a - b)  # running sum of differences
@@ -231,8 +231,9 @@ index `b` alongside the three causal neighbors and cell coordinates.
 
 Differentiable log-semiring soft-maximum alignment (Soft-Smith-Waterman when
 `local=True`, Soft-Needleman-Wunsch when `local=False`) with `O(N)` forward
-memory and a Law 2 `O(√M · N)` checkpointed reverse-mode VJP under `par.grad` /
-`par.value_and_grad`.
+memory and an `O(√M · N)` checkpointed reverse-mode VJP
+([algebraic rematerialization](algebra.md#algebraic-rematerialization)) under
+[`par.grad`](autodiff.md) / `par.value_and_grad`.
 
 ---
 

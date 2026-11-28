@@ -8,7 +8,7 @@ SciPy, PyTorch, and scikit-learn / PyKeOps:
 2. Mandelbrot set (data-dependent per-pixel while loop, 1,024 x 1,024)
 3. Direct N-body gravitational force (pairwise O(N^2) without N x N matrix, N = 4,096)
 4. 2D 5-point Jacobi heat stencil (1,024 x 1,024, 20 iterations)
-5. Exponential moving average / 1D IIR filter (Law 4 parallel affine scan, N = 10,000,000)
+5. Exponential moving average / 1D IIR filter (chunkwise parallel affine scan, N = 10,000,000)
 6. K-means Lloyd iteration (pairwise argmin + centroid scatter, 200,000 x 32, K = 64)
 
 Run::
@@ -183,7 +183,7 @@ def jacobi_par(grid, steps):
 
 
 # ---------------------------------------------------------------------------
-# 5. Exponential moving average / 1D IIR filter (Law 4 parallel affine scan)
+# 5. Exponential moving average / 1D IIR filter (chunkwise parallel affine scan)
 # ---------------------------------------------------------------------------
 
 
@@ -222,8 +222,13 @@ def kmeans_step_numpy(points, centroids):
 # ---------------------------------------------------------------------------
 
 
-def _bench(fn, repeats: int = 11, warmup: int = 2) -> dict:
-  for _ in range(warmup):
+def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
+  t0 = time.perf_counter()
+  first_out = fn()
+  first_call_s = time.perf_counter() - t0
+  if check is not None:
+    check(first_out)
+  for _ in range(max(0, warmup - 1)):
     fn()
   samples = []
   for _ in range(repeats):
@@ -233,6 +238,7 @@ def _bench(fn, repeats: int = 11, warmup: int = 2) -> dict:
   arr = np.asarray(samples, dtype=np.float64)
   q25, med, q75 = np.percentile(arr, [25, 50, 75])
   return {
+    "first_call_s": round(float(first_call_s), 4),
     "median_ms": round(float(med), 4),
     "iqr_ms": round(float(q75 - q25), 4),
     "samples_ms": [round(float(x), 4) for x in samples],
@@ -273,12 +279,13 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
     return price * _cnd(d1) - strike * np.exp(-rate * t_exp) * _cnd(d2)
 
   ref_bs = _np_bs()
+  _chk_bs = lambda out: np.testing.assert_allclose(out, ref_bs, rtol=1e-10, atol=1e-12)  # noqa: E731
   with par.options(backend="threads", num_threads=threads):
-    np.testing.assert_allclose(black_scholes_numpy(price, strike, t_exp, rate, vol), ref_bs, rtol=1e-10, atol=1e-12)
-    np.testing.assert_allclose(black_scholes_comp(price, strike, t_exp, rate, vol), ref_bs, rtol=1e-10, atol=1e-12)
     bs_arms = {
-      "Parakeet (NumPy)": _bench(lambda: black_scholes_numpy(price, strike, t_exp, rate, vol), repeats),
-      "Parakeet (comprehension)": _bench(lambda: black_scholes_comp(price, strike, t_exp, rate, vol), repeats),
+      "Parakeet (NumPy)": _bench(lambda: black_scholes_numpy(price, strike, t_exp, rate, vol), repeats, check=_chk_bs),
+      "Parakeet (comprehension)": _bench(
+        lambda: black_scholes_comp(price, strike, t_exp, rate, vol), repeats, check=_chk_bs
+      ),
       "NumPy (broadcast)": _bench(_np_bs, repeats),
     }
   if has_numba:
@@ -313,10 +320,8 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
         out[i] = p[i] * _nb_cnd(d1) - k[i] * math.exp(-r * t_[i]) * _nb_cnd(d2)
       return out
 
-    np.testing.assert_allclose(_nb_bs_par(price, strike, t_exp, rate, vol), ref_bs, rtol=1e-10, atol=1e-12)
-    np.testing.assert_allclose(_nb_bs_1t(price, strike, t_exp, rate, vol), ref_bs, rtol=1e-10, atol=1e-12)
-    bs_arms["Numba (parallel)"] = _bench(lambda: _nb_bs_par(price, strike, t_exp, rate, vol), repeats)
-    bs_arms["Numba (1T)"] = _bench(lambda: _nb_bs_1t(price, strike, t_exp, rate, vol), repeats)
+    bs_arms["Numba (parallel)"] = _bench(lambda: _nb_bs_par(price, strike, t_exp, rate, vol), repeats, check=_chk_bs)
+    bs_arms["Numba (1T)"] = _bench(lambda: _nb_bs_1t(price, strike, t_exp, rate, vol), repeats, check=_chk_bs)
   if has_torch:
     pt, kt, tt, vt = (torch.from_numpy(a) for a in (price, strike, t_exp, vol))
 
@@ -329,8 +334,9 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
       c2 = 0.5 * (1.0 + torch.erf(d2 * 0.7071067811865475))
       return (pt * c1 - kt * torch.exp(-rate * tt) * c2).numpy()
 
-    np.testing.assert_allclose(_torch_bs(), ref_bs, rtol=1e-5, atol=1e-5)
-    bs_arms["PyTorch (CPU)"] = _bench(_torch_bs, repeats)
+    bs_arms["PyTorch (CPU)"] = _bench(
+      _torch_bs, repeats, check=lambda out: np.testing.assert_allclose(out, ref_bs, rtol=1e-5, atol=1e-5)
+    )
   workloads["black_scholes_2m"] = {"label": "Black-Scholes Option Pricing (2,000,000 float64)", "arms": bs_arms}
 
   # 2. Mandelbrot (1,024 x 1,024, max_iter = 100)
@@ -349,14 +355,14 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
     return out
 
   ref_mb = _np_mandel()
+  _chk_mb = lambda out: np.testing.assert_array_equal(out, ref_mb)  # noqa: E731
   with par.options(backend="threads", num_threads=threads):
-    np.testing.assert_array_equal(mandelbrot_par(xs, ys, max_iter), ref_mb)
-    np.testing.assert_array_equal(mandelbrot_comp(xs, ys, max_iter), ref_mb)
-    np.testing.assert_array_equal(mandelbrot_loop(xs, ys, max_iter), ref_mb)
     mb_arms = {
-      "Parakeet (par operators)": _bench(lambda: mandelbrot_par(xs, ys, max_iter), repeats),
-      "Parakeet (comprehension)": _bench(lambda: mandelbrot_comp(xs, ys, max_iter), repeats),
-      "Parakeet (loop, 1T)": _bench(lambda: mandelbrot_loop(xs, ys, max_iter), max(5, repeats // 2), warmup=1),
+      "Parakeet (par operators)": _bench(lambda: mandelbrot_par(xs, ys, max_iter), repeats, check=_chk_mb),
+      "Parakeet (comprehension)": _bench(lambda: mandelbrot_comp(xs, ys, max_iter), repeats, check=_chk_mb),
+      "Parakeet (loop, 1T)": _bench(
+        lambda: mandelbrot_loop(xs, ys, max_iter), max(5, repeats // 2), warmup=1, check=_chk_mb
+      ),
       "NumPy (vectorized)": _bench(_np_mandel, max(3, repeats // 3), warmup=1),
     }
   if has_numba:
@@ -399,10 +405,10 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
           out[i, j] = it
       return out
 
-    np.testing.assert_array_equal(_nb_mandel_par(xs, ys, max_iter), ref_mb)
-    np.testing.assert_array_equal(_nb_mandel_1t(xs, ys, max_iter), ref_mb)
-    mb_arms["Numba (parallel)"] = _bench(lambda: _nb_mandel_par(xs, ys, max_iter), repeats)
-    mb_arms["Numba (1T)"] = _bench(lambda: _nb_mandel_1t(xs, ys, max_iter), max(5, repeats // 2), warmup=1)
+    mb_arms["Numba (parallel)"] = _bench(lambda: _nb_mandel_par(xs, ys, max_iter), repeats, check=_chk_mb)
+    mb_arms["Numba (1T)"] = _bench(
+      lambda: _nb_mandel_1t(xs, ys, max_iter), max(5, repeats // 2), warmup=1, check=_chk_mb
+    )
   workloads["mandelbrot_1024"] = {"label": "Mandelbrot Set (1,024 × 1,024, 100 iters)", "arms": mb_arms}
 
   # 3. Direct N-body gravitational force (N = 4,096 bodies, 3D float32)
@@ -418,12 +424,11 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
     return np.sum(d * inv_r3[:, :, None], axis=1)
 
   ref_nb = _np_nbody()
+  _chk_nb = lambda out: np.testing.assert_allclose(out, ref_nb, rtol=1e-3, atol=1e-3)  # noqa: E731
   with par.options(backend="threads", num_threads=threads):
-    np.testing.assert_allclose(nbody_numpy(pos, mass, eps2), ref_nb, rtol=1e-3, atol=1e-3)
-    np.testing.assert_allclose(nbody_par(pos, mass, eps2), ref_nb, rtol=1e-3, atol=1e-3)
     nb_arms = {
-      "Parakeet (par operators)": _bench(lambda: nbody_par(pos, mass, eps2), repeats),
-      "Parakeet (NumPy)": _bench(lambda: nbody_numpy(pos, mass, eps2), repeats),
+      "Parakeet (par operators)": _bench(lambda: nbody_par(pos, mass, eps2), repeats, check=_chk_nb),
+      "Parakeet (NumPy)": _bench(lambda: nbody_numpy(pos, mass, eps2), repeats, check=_chk_nb),
       "NumPy (broadcast)": _bench(_np_nbody, max(3, repeats // 3), warmup=1),
     }
   if has_numba:
@@ -451,8 +456,7 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
         out[i, 2] = fz
       return out
 
-    np.testing.assert_allclose(_nb_nbody(pos, mass, eps2), ref_nb, rtol=1e-3, atol=1e-3)
-    nb_arms["Numba (parallel)"] = _bench(lambda: _nb_nbody(pos, mass, eps2), repeats)
+    nb_arms["Numba (parallel)"] = _bench(lambda: _nb_nbody(pos, mass, eps2), repeats, check=_chk_nb)
   if has_torch:
     pt_nb, mt_nb = torch.from_numpy(pos), torch.from_numpy(mass)
 
@@ -462,8 +466,7 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
       inv_r3 = mt_nb.unsqueeze(0) / (r2 * torch.sqrt(r2))
       return (d * inv_r3.unsqueeze(2)).sum(dim=1).numpy()
 
-    np.testing.assert_allclose(_torch_nbody(), ref_nb, rtol=1e-3, atol=1e-3)
-    nb_arms["PyTorch (broadcast)"] = _bench(_torch_nbody, max(5, repeats // 2), warmup=1)
+    nb_arms["PyTorch (broadcast)"] = _bench(_torch_nbody, max(5, repeats // 2), warmup=1, check=_chk_nb)
   workloads["nbody_4096"] = {"label": "Direct N-Body Force (4,096 Bodies, 16.8M Pairs)", "arms": nb_arms}
 
   # 4. 2D 5-point Jacobi stencil (1,024 x 1,024, 20 steps)
@@ -479,12 +482,11 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
     return u
 
   ref_jac = _np_jacobi()
+  _chk_jac = lambda out: np.testing.assert_allclose(out, ref_jac, rtol=1e-5, atol=1e-5)  # noqa: E731
   with par.options(backend="threads", num_threads=threads):
-    np.testing.assert_allclose(jacobi_numpy(grid, j_steps), ref_jac, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(jacobi_par(grid, j_steps), ref_jac, rtol=1e-5, atol=1e-5)
     jac_arms = {
-      "Parakeet (NumPy)": _bench(lambda: jacobi_numpy(grid, j_steps), repeats),
-      "Parakeet (par operators)": _bench(lambda: jacobi_par(grid, j_steps), repeats),
+      "Parakeet (NumPy)": _bench(lambda: jacobi_numpy(grid, j_steps), repeats, check=_chk_jac),
+      "Parakeet (par operators)": _bench(lambda: jacobi_par(grid, j_steps), repeats, check=_chk_jac),
       "NumPy (slicing)": _bench(_np_jacobi, repeats),
     }
   if has_numba:
@@ -502,8 +504,7 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
         u, nxt = nxt, u
       return u
 
-    np.testing.assert_allclose(_nb_jacobi(grid, j_steps), ref_jac, rtol=1e-5, atol=1e-5)
-    jac_arms["Numba (parallel)"] = _bench(lambda: _nb_jacobi(grid, j_steps), repeats)
+    jac_arms["Numba (parallel)"] = _bench(lambda: _nb_jacobi(grid, j_steps), repeats, check=_chk_jac)
   if has_torch:
     g_t = torch.from_numpy(grid).unsqueeze(0).unsqueeze(0)
     k_t = torch.tensor([[[[0.0, 0.25, 0.0], [0.25, 0.0, 0.25], [0.0, 0.25, 0.0]]]], dtype=torch.float32)
@@ -516,28 +517,28 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
         u, nxt = nxt, u
       return u[0, 0].numpy()
 
-    np.testing.assert_allclose(_torch_jacobi(), ref_jac, rtol=1e-5, atol=1e-5)
-    jac_arms["PyTorch (conv2d)"] = _bench(_torch_jacobi, repeats)
+    jac_arms["PyTorch (conv2d)"] = _bench(_torch_jacobi, repeats, check=_chk_jac)
   workloads["jacobi_2d_1024"] = {"label": "2D 5-Point Jacobi Stencil (1,024 × 1,024, 20 steps)", "arms": jac_arms}
 
-  # 5. Exponential moving average / 1D IIR filter (10,000,000 float32, Law 4 parallel scan)
+  # 5. Exponential moving average / 1D IIR filter (10,000,000 float32, chunkwise parallel scan)
   x_ema = rng.standard_normal(10_000_000).astype(np.float32)
   alpha = np.float32(0.05)
   ema_arms: dict[str, dict] = {}
+  ref_ema_box: list[np.ndarray] = []
   with par.options(backend="threads", num_threads=threads):
-    ref_ema = ema_scan(x_ema, alpha)
-    ema_arms["Parakeet (parallel scan)"] = _bench(lambda: ema_scan(x_ema, alpha), repeats)
+    ema_arms["Parakeet (parallel scan)"] = _bench(
+      lambda: ema_scan(x_ema, alpha), repeats, check=lambda out: ref_ema_box.append(out)
+    )
+  ref_ema = ref_ema_box[0]
+  _chk_ema = lambda out: np.testing.assert_allclose(out, ref_ema, rtol=1e-4, atol=1e-4)  # noqa: E731
   with par.options(backend="c"):
-    np.testing.assert_allclose(ema_scan(x_ema, alpha), ref_ema, rtol=1e-4, atol=1e-4)
-    ema_arms["Parakeet (1T)"] = _bench(lambda: ema_scan(x_ema, alpha), repeats)
+    ema_arms["Parakeet (1T)"] = _bench(lambda: ema_scan(x_ema, alpha), repeats, check=_chk_ema)
   try:
     from scipy.signal import lfilter
 
     b_f32 = np.array([alpha], dtype=np.float32)
     a_f32 = np.array([np.float32(1.0), -(np.float32(1.0) - alpha)], dtype=np.float32)
-    got_sc = lfilter(b_f32, a_f32, x_ema)
-    np.testing.assert_allclose(got_sc, ref_ema, rtol=1e-4, atol=1e-4)
-    ema_arms["SciPy (lfilter)"] = _bench(lambda: lfilter(b_f32, a_f32, x_ema), repeats)
+    ema_arms["SciPy (lfilter)"] = _bench(lambda: lfilter(b_f32, a_f32, x_ema), repeats, check=_chk_ema)
   except ImportError:
     pass
   if has_numba:
@@ -553,8 +554,7 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
         out[t] = s
       return out
 
-    np.testing.assert_allclose(_nb_ema(x_ema, alpha), ref_ema, rtol=1e-4, atol=1e-4)
-    ema_arms["Numba (1T)"] = _bench(lambda: _nb_ema(x_ema, alpha), repeats)
+    ema_arms["Numba (1T)"] = _bench(lambda: _nb_ema(x_ema, alpha), repeats, check=_chk_ema)
   workloads["ema_scan_10m"] = {"label": "Exponential Moving Average Scan (10,000,000 float32)", "arms": ema_arms}
 
   # 6. K-means Lloyd iteration (200,000 x 32, K = 64)
@@ -570,10 +570,10 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
     return out / np.maximum(cnt[:, None], np.float32(1.0))
 
   ref_km = _np_kmeans()
+  _chk_km = lambda out: np.testing.assert_allclose(out, ref_km, rtol=1e-3, atol=1e-3)  # noqa: E731
   with par.options(backend="threads", num_threads=threads):
-    np.testing.assert_allclose(kmeans_step_numpy(pts, cents), ref_km, rtol=1e-3, atol=1e-3)
     km_arms = {
-      "Parakeet (NumPy)": _bench(lambda: kmeans_step_numpy(pts, cents), repeats),
+      "Parakeet (NumPy)": _bench(lambda: kmeans_step_numpy(pts, cents), repeats, check=_chk_km),
       "NumPy (matmul + add.at)": _bench(_np_kmeans, max(5, repeats // 2), warmup=1),
     }
   if has_numba:
@@ -616,8 +616,7 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
       return out
 
     nch = threads
-    np.testing.assert_allclose(_nb_kmeans(pts, cents, nch), ref_km, rtol=1e-3, atol=1e-3)
-    km_arms["Numba (parallel)"] = _bench(lambda: _nb_kmeans(pts, cents, nch), repeats)
+    km_arms["Numba (parallel)"] = _bench(lambda: _nb_kmeans(pts, cents, nch), repeats, check=_chk_km)
   if has_torch:
     pt_km, ct_km = torch.from_numpy(pts), torch.from_numpy(cents)
 
@@ -628,8 +627,7 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
       cnt = torch.bincount(lbl, minlength=64).to(torch.float32).clamp(min=1.0)
       return (sums / cnt.unsqueeze(1)).numpy()
 
-    np.testing.assert_allclose(_torch_kmeans(), ref_km, rtol=1e-3, atol=1e-3)
-    km_arms["PyTorch (cdist + scatter)"] = _bench(_torch_kmeans, repeats)
+    km_arms["PyTorch (cdist + scatter)"] = _bench(_torch_kmeans, repeats, check=_chk_km)
   try:
     from sklearn.cluster import KMeans
 
@@ -638,8 +636,12 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
       km.fit(pts)
       return km.cluster_centers_
 
-    np.testing.assert_allclose(_sk_kmeans(), ref_km, rtol=1e-2, atol=1e-2)
-    km_arms["scikit-learn (KMeans, 1 iter)"] = _bench(_sk_kmeans, max(5, repeats // 2), warmup=1)
+    km_arms["scikit-learn (KMeans, 1 iter)"] = _bench(
+      _sk_kmeans,
+      max(5, repeats // 2),
+      warmup=1,
+      check=lambda out: np.testing.assert_allclose(out, ref_km, rtol=1e-2, atol=1e-2),
+    )
   except ImportError:
     pass
   workloads["kmeans_200k"] = {"label": "K-Means Lloyd Step (200,000 × 32, K = 64)", "arms": km_arms}

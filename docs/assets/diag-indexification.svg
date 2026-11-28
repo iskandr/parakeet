@@ -42,7 +42,7 @@
 <rect x="338.0" y="116.0" width="308.0" height="42.0" rx="5" fill="#ffffff" stroke="#86c5a8" stroke-width="1.0"/>
 <text x="348.0" y="133.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600" fill="#0f172a">for (i, j) in (0..M-1, 0..N-1):</text>
 <text x="348.0" y="149.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="500" fill="#475569">  out[i, j] = body(x[i], y[j])</text>
-<text x="338.0" y="177.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="500" fill="#245744">No input arrays on the node — broadcasts &amp; views are just index math</text>
+<text x="338.0" y="177.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="500" fill="#245744">No array operands — broadcasts &amp; views become index math</text>
 <rect x="20.0" y="202.0" width="260.0" height="96.0" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
 <rect x="28.0" y="209.0" width="244.0" height="18.0" rx="4" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
 <text x="35.0" y="221.5" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#0f172a">np.sum(x * x, axis=1)</text>
@@ -64,5 +64,5 @@
 <rect x="338.0" y="234.0" width="308.0" height="38.0" rx="5" fill="#ffffff" stroke="#93c5fd" stroke-width="1.0"/>
 <text x="348.0" y="250.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600" fill="#0f172a">fold (⊕, carries) over k in 0..K-1:</text>
 <text x="348.0" y="265.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="500" fill="#475569">  acc = combine(acc, body(k))</text>
-<text x="338.0" y="288.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="500" fill="#176083">One fusion &amp; tiling pass now handles sum, argmin, @, einsum &amp; fold</text>
+<text x="338.0" y="288.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="500" fill="#176083">One fusion &amp; tiling pass handles sum, argmin, @, einsum &amp; fold</text>
 </svg>

@@ -62,8 +62,11 @@ value, g = par.value_and_grad(loss, wrt="w")(w, b, x, y)  # by parameter name
 gw, gb = par.grad(loss, wrt=("w", "b"))(x=x, y=y, w=w, b=b)  # keyword args work too
 ```
 
-Differentiated arguments may be floats, float/complex arrays, `RaggedArray`s, or
-nested tuples, `NamedTuple`s, fixed-key dicts, and `@dataclass` records
+Differentiated arguments may be floats, float/complex arrays,
+[`RaggedArray`](primitives.md#expand)s (variable-length sequences packed as
+flat values + CSR offsets), or nested tuples, `NamedTuple`s, fixed-key dicts,
+`@dataclass` records, and
+[`par.nn.Module`](language.md#objects-parnnmodule-and-records) instances
 (discrete fields like `int`, `bool`, or `str` pass through as zero-tangent
 leaves):
 
@@ -181,7 +184,7 @@ compile time.
   `RaggedArray` from both forward and reverse AD with zero copy.
 * **`@par.checkpoint`** discards forward intermediates for a block and
   rematerializes them during backprop, composing automatically with
-  [Law 2 algebraic rematerialization](algebra.md#law-2-algebraic-rematerialization-in-reverse-mode-ad)
+  [algebraic rematerialization](algebra.md#algebraic-rematerialization)
   for attention, linear cross-entropy, softmax, and LayerNorm / RMSNorm.
 
 ## In-place stores and fail-loud guarantees

@@ -16,9 +16,10 @@ hide:
 Write ordinary NumPy, Python comprehensions, loops, or explicit data-parallel
 operators ([`par.map`](operators.md#map), [`par.reduce`](operators.md#reduce),
 [`par.fold`](operators.md#fold), [`par.scan`](operators.md#scan),
-[`par.allpairs`](operators.md#allpairs)). Parakeet specializes your function
-for its input types, fuses and tiles the array math, and compiles native code
-for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
+[`par.allpairs`](operators.md#allpairs)). On the first call, Parakeet
+[specializes](internals.md#1-specialization) your function for its input types
+and ranks, [fuses and tiles](algebra.md) the array math algebraically, and
+compiles native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
 
 [Get started](quickstart.md){ .md-button .md-button--primary }
 [Explore the gallery](gallery.md){ .md-button }
@@ -67,9 +68,12 @@ GPU.
 <div class="pk-prim-head"><strong>Idiomatic Python &amp; NumPy</strong></div>
 
 Write NumPy expressions, comprehensions, explicit loops, Pythonic
-`par.nn.Module` / `@dataclass` objects, or explicit operators (`par.map`,
-`par.fold`, `par.scan`, `par.scatter_add`, `par.wavefront`). Unsupported
-constructs fail loudly with your exact source line.
+[`par.nn.Module`](language.md#objects-parnnmodule-and-records) / `@dataclass`
+objects, or explicit operators ([`par.map`](operators.md#map),
+[`par.fold`](operators.md#fold), [`par.scan`](operators.md#scan),
+[`par.scatter_add`](operators.md#scatter_add),
+[`par.wavefront`](operators.md#wavefront)). Unsupported constructs fail loudly
+with your exact source line.
 
 [Compiled language](language.md) · [Operators](operators.md)
 </div>
@@ -99,7 +103,8 @@ forward pass, backward pass, and optimizer compile into one native step.
 
 One Python function compiles to sequential C, multi-core threads, OpenMP, GCD,
 Apple Metal, or NVIDIA CUDA (with TF32 Tensor Cores). Keep arrays resident on
-device across calls with `par.to_device`.
+device across calls with
+[`par.to_device`](backends.md#device-residency-and-data-movement).
 
 [Backends and GPUs](backends.md) · [Benchmarks](release-benchmarks.md)
 </div>

@@ -216,11 +216,11 @@ def _detect_laws(
       for s in ir.walk_stmts(after_reassoc.body)
     )
     if guarded:
-      add_law("Law 3: Bilinear Contraction Reassociation / MLA Absorption (cost-guarded in IR)")
+      add_law("Bilinear Contraction Reassociation / MLA Absorption (cost-guarded in IR)")
     elif _builtins.any(
       isinstance(s, ir.Alloc) and s.var.name.startswith("reassoc_m") for s in ir.walk_stmts(after_reassoc.body)
     ):
-      add_law("Law 3: Bilinear Contraction Reassociation / MLA Absorption")
+      add_law("Bilinear Contraction Reassociation / MLA Absorption")
 
   if after_monoid is not None:
     for s in ir.walk_stmts(after_monoid.body):
@@ -228,27 +228,27 @@ def _detect_laws(
         p = s.monoidal_tile
         plans.append(p.kind)
         if p.kind in ("flash_monoid", "monoid_lse"):
-          add_law("Law 1: Rescaled Semiring Monoid Tile Fusion")
+          add_law("Rescaled Semiring Monoid Tile Fusion")
         if p.kind in ("flash_monoid_bwd", "cce_bwd"):
-          add_law("Law 2: Algebraic AD Rematerialization")
+          add_law("Algebraic AD Rematerialization")
         if p.tile_false_guard is not None or p.tile_true_guard is not None:
-          add_law("Law 5: Affine Tile-Interval Mask Pruning")
+          add_law("Affine Tile-Interval Mask Pruning")
         elif p.mask_buf is not None:
-          add_law("Law 5: Boolean-Mask Tile Ballot Skipping")
+          add_law("Boolean-Mask Tile Ballot Skipping")
         if p.split_k and "unnormalized" in p.aux_exprs:
-          add_law("Law 1: FlashDecoding Split-K Monoid Associativity (shape-guarded in IR)")
+          add_law("FlashDecoding Split-K Monoid Associativity (shape-guarded in IR)")
       if isinstance(s, ir.Assign) and s.var.name.startswith("gqa_meff"):
-        add_law("Law 3: GQA Shared-KV Head-Group Tiling")
+        add_law("GQA Shared-KV Head-Group Tiling")
 
   if after_scan is not None:
     if _builtins.any(
       isinstance(s, ir.Alloc) and s.var.name.startswith("ts_chA") for s in ir.walk_stmts(after_scan.body)
     ):
-      add_law("Law 4: Chunkwise Parallel Affine Prefix Scan (TileScan, length-guarded in IR)")
+      add_law("Chunkwise Parallel Affine Prefix Scan (TileScan, length-guarded in IR)")
     if _builtins.any(
       isinstance(s, ir.Alloc) and s.var.name.startswith("ssd_Yi") for s in ir.walk_stmts(after_scan.body)
     ):
-      add_law("Law 4: Chunkwise State-Space Duality (Mamba-2 SSD, length-guarded in IR)")
+      add_law("Chunkwise State-Space Duality (Mamba-2 SSD, length-guarded in IR)")
 
   if after_tiling is not None:
     for s in ir.walk_stmts(after_tiling.body):

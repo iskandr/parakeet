@@ -57,23 +57,23 @@ PyTorch eager on small and medium nanoGPT (`5.03 ms` and `13.93 ms`). NVRTC and
 <div class="pk-prim-head"><strong>32-Core CPU Arrays, Trees &amp; Scientific Suite</strong></div>
 
 On 32 CPU cores, Parakeet leads Gaussian RBF (`2.93 ms`), Mandelbrot
-(`3.58 ms`, **1.69×** faster than Numba parallel), and parallel EMA prefix scan
-(`14.56 ms`, **1.87×** faster than Numba 1T and **4.0×** faster than SciPy
-`lfilter`), beats LightGBM on skewed GBDT trees (`4.62 ms`), and is **3.0×**
-faster than scikit-learn on K-means.
+(`4.33 ms`, **1.60×** faster than Numba parallel), and parallel EMA prefix scan
+(`17.66 ms`, **1.79×** faster than Numba 1T and **4.31×** faster than SciPy
+`lfilter`), and is **3.8×** faster than scikit-learn on K-means and **5.1–7.6×**
+faster on GBDT trees.
 
 [Jump to CPU &amp; scientific suites](#multi-core-cpu-workloads-32-core-cpu)
 </div>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Bioinformatics &amp; Structural Biology</strong></div>
+<div class="pk-prim-head"><strong>Bioinformatics &amp; Cold Compile Times</strong></div>
 
-Compared against C/C++ libraries, Numba, and naive Python/DP formulations,
-Parakeet runs **6.3×** faster than `rapidfuzz` and **8.2×** faster than `edlib`
-on edit distance, **6.0×** faster than `parasail` on Gotoh, **9.7×** faster
-than PyTorch batched SVD on Kabsch RMSD, and **1,126 Mbp/s** on long-read RNA.
+Parakeet runs **6.3×** faster than `rapidfuzz`, **8.8×** faster than `edlib`,
+**7.3×** faster than `parasail`, **6.6×** faster than PyTorch SVD on Kabsch
+RMSD, and **955 Mbp/s** on long-read RNA—while compiling **2–11× faster** than
+parallel Numba on CPU and **1.6–4.8× faster** than JAX `jit` on A100 nanoGPT.
 
-[Jump to bioinformatics](#bioinformatics-and-structural-biology-32-core-cpu)
+[Bioinformatics](#bioinformatics-and-structural-biology-32-core-cpu) · [Cold compile times](#cold-compile-times-first-call-vs-warmed-runtime)
 </div>
 
 </div>
@@ -91,8 +91,9 @@ than PyTorch batched SVD on Kabsch RMSD, and **1,126 Mbp/s** on long-read RNA.
     * [GBDT decision-tree training](#gbdt-decision-tree-training)
 5. [Scientific computing (Numba benchmark suite, 32-core CPU)](#scientific-computing-numba-benchmark-suite-32-core-cpu)
 6. [Bioinformatics and structural biology (32-core CPU)](#bioinformatics-and-structural-biology-32-core-cpu)
-7. [Hardware, methodology, and raw data](#hardware-methodology-and-raw-data)
-8. [Earlier hardware baselines](#earlier-hardware-baselines)
+7. [Cold compile times (first call vs. warmed runtime)](#cold-compile-times-first-call-vs-warmed-runtime)
+8. [Hardware, methodology, and raw data](#hardware-methodology-and-raw-data)
+9. [Earlier hardware baselines](#earlier-hardware-baselines)
 
 ---
 
@@ -116,7 +117,7 @@ memory and registers instead of HBM.
 
 <figure markdown="span">
   ![Large-scale causal self-attention latency on NVIDIA A100](assets/bench-attn-large-a100.svg)
-  <figcaption><strong>Figure 3.</strong> Large-scale causal self-attention (4 × 16 × 4,096 × 64, float32) on NVIDIA A100. Parakeet online monoidal tiling with Law 5 causal block skipping runs 2.68× faster than CuPy, trailing cuDNN SDPA and JAX jit.</figcaption>
+  <figcaption><strong>Figure 3.</strong> Large-scale causal self-attention (4 × 16 × 4,096 × 64, float32) on NVIDIA A100. Parakeet online monoidal tiling with affine causal block skipping runs 2.68× faster than CuPy, trailing cuDNN SDPA and JAX jit.</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -297,23 +298,23 @@ scikit-learn's Cython `HistGradientBoosting` (`50,000 × 16`, 32 bins, depth 6).
 
 <figure markdown="span">
   ![CPU GBDT tree training on balanced dataset, 32-core CPU](assets/bench-trees-balanced-cpu32.svg)
-  <figcaption><strong>Figure 17.</strong> Single depth-6 GBDT tree on a balanced 50,000 × 16 dataset (32 cores): Parakeet pure BFS (8.41 ms) and BFS→DFS (8.90 ms) run 5.4–5.7× faster than scikit-learn HistGB (48.01 ms), behind C++ XGBoost (3.03 ms) and LightGBM (3.73 ms).</figcaption>
+  <figcaption><strong>Figure 17.</strong> Single depth-6 GBDT tree on a balanced 50,000 × 16 dataset (32 cores): Parakeet BFS→DFS (16.55 ms) and pure BFS (18.27 ms) run 4.6–5.1× faster than scikit-learn HistGB (84.93 ms), behind C++ XGBoost (4.76 ms) and LightGBM (5.42 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![CPU GBDT tree training on skewed dataset, 32-core CPU](assets/bench-trees-skewed-cpu32.svg)
-  <figcaption><strong>Figure 18.</strong> Single depth-6 GBDT tree on a skewed 50,000 × 16 dataset (32 cores): Parakeet BFS→DFS (4.62 ms) beats both pure BFS (4.85 ms) and LightGBM (6.12 ms), and runs 8.6× faster than scikit-learn HistGB (39.70 ms).</figcaption>
+  <figcaption><strong>Figure 18.</strong> Single depth-6 GBDT tree on a skewed 50,000 × 16 dataset (32 cores): Parakeet pure BFS (8.80 ms) and BFS→DFS (9.03 ms) run 7.4–7.6× faster than scikit-learn HistGB (67.02 ms), just behind LightGBM (8.33 ms) and XGBoost (4.74 ms).</figcaption>
 </figure>
 
-| Implementation (`50,000 × 16`, 32 bins, depth 6) | Balanced dataset | Skewed dataset |
-|---|---:|---:|
-| [XGBoost](https://xgboost.readthedocs.io/) (`hist`, 1 tree) | **3.03 ms** | **3.10 ms** |
-| [LightGBM](https://lightgbm.readthedocs.io/) (1 tree) | **3.73 ms** | 6.12 ms |
-| **Parakeet (BFS→DFS, 32T)** | **8.90 ms** | **4.62 ms** |
-| **Parakeet (pure BFS, 32T)** | **8.41 ms** | **4.85 ms** |
-| Parakeet (pure BFS, 1T) | 12.90 ms | 5.49 ms |
-| Parakeet (BFS→DFS, 1T) | 13.06 ms | 5.68 ms |
-| [scikit-learn](https://scikit-learn.org/) (`HistGB`) | 48.01 ms | 39.70 ms |
+| Implementation (`50,000 × 16`, 32 bins, depth 6) | Balanced dataset | Skewed dataset | Cold compile (`first_call_s`) |
+|---|---:|---:|---:|
+| [XGBoost](https://xgboost.readthedocs.io/) (`hist`, 1 tree) | **4.76 ms** | **4.74 ms** | 0.02 s |
+| [LightGBM](https://lightgbm.readthedocs.io/) (1 tree) | **5.42 ms** | 8.33 ms | 0.05 s |
+| **Parakeet (BFS→DFS, 32T)** | **16.55 ms** | **9.03 ms** | 1.12 s (`0.009 s` on skewed) |
+| **Parakeet (pure BFS, 32T)** | **18.27 ms** | **8.80 ms** | 1.14 s (`0.009 s` on skewed) |
+| Parakeet (BFS→DFS, 1T) | 28.69 ms | 12.89 ms | 1.12 s (`0.013 s` on skewed) |
+| Parakeet (pure BFS, 1T) | 31.74 ms | 12.41 ms | 0.99 s (`0.012 s` on skewed) |
+| [scikit-learn](https://scikit-learn.org/) (`HistGB`) | 84.93 ms | 67.02 ms | 0.15 s |
 
 ---
 
@@ -329,42 +330,42 @@ SciPy, PyTorch, and scikit-learn.
 
 <figure markdown="span">
   ![Black-Scholes option pricing on 32-core CPU](assets/bench-sci-blackscholes-cpu32.svg)
-  <figcaption><strong>Figure 19.</strong> Black-Scholes European call pricing (2,000,000 float64 options, 32 cores). Parakeet NumPy (4.49 ms) and comprehension (4.83 ms) run 42–46× faster than NumPy (205.0 ms) and 22–24× faster than single-threaded Numba (105.6 ms), trailing parallel Numba (2.33 ms).</figcaption>
+  <figcaption><strong>Figure 19.</strong> Black-Scholes European call pricing (2,000,000 float64 options, 32 cores). Parakeet NumPy (5.04 ms) and comprehension (5.66 ms) run 24–27× faster than NumPy (138.1 ms) and 18–20× faster than single-threaded Numba (102.8 ms), trailing parallel Numba (3.50 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Mandelbrot set on 32-core CPU](assets/bench-sci-mandelbrot-cpu32.svg)
-  <figcaption><strong>Figure 20.</strong> Mandelbrot escape-time grid (1,024 × 1,024, 100 max iterations, 32 cores). Parakeet comprehension (3.58 ms) and <code>par</code> operators (3.75 ms) beat parallel Numba (6.04 ms, 1.69× faster) and vectorized NumPy (1,495 ms, 418× faster).</figcaption>
+  <figcaption><strong>Figure 20.</strong> Mandelbrot escape-time grid (1,024 × 1,024, 100 max iterations, 32 cores). Parakeet comprehension (4.33 ms) and <code>par</code> operators (4.37 ms) beat parallel Numba (6.94 ms, 1.60× faster) and vectorized NumPy (719.9 ms, 166× faster).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Direct N-body gravitational force on 32-core CPU](assets/bench-sci-nbody-cpu32.svg)
-  <figcaption><strong>Figure 21.</strong> Direct N-body gravitational acceleration (4,096 bodies, 16.8M pairs, 32 cores). Parakeet <code>par</code> operators (2.99 ms) runs 121× faster than PyTorch (361.6 ms) and 317× faster than NumPy (947.4 ms), behind parallel Numba (1.90 ms).</figcaption>
+  <figcaption><strong>Figure 21.</strong> Direct N-body gravitational acceleration (4,096 bodies, 16.8M pairs, 32 cores). Parakeet <code>par</code> operators (3.36 ms) runs 111× faster than PyTorch (373.5 ms) and 350× faster than NumPy (1,175 ms), behind parallel Numba (2.18 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![2D 5-point Jacobi stencil on 32-core CPU](assets/bench-sci-jacobi-cpu32.svg)
-  <figcaption><strong>Figure 22.</strong> 2D 5-point Jacobi PDE stencil (1,024 × 1,024 grid, 20 time steps, 32 cores). Parakeet <code>par</code> operators (13.31 ms) and NumPy slicing (19.52 ms) beat NumPy (36.65 ms) and PyTorch <code>conv2d</code> (64.68 ms), while parallel Numba leads (2.92 ms).</figcaption>
+  <figcaption><strong>Figure 22.</strong> 2D 5-point Jacobi PDE stencil (1,024 × 1,024 grid, 20 time steps, 32 cores). Parakeet <code>par</code> operators (9.48 ms) and NumPy slicing (17.34 ms) beat NumPy (30.45 ms) and PyTorch <code>conv2d</code> (40.72 ms), while parallel Numba leads (2.14 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Exponential moving average parallel scan on 32-core CPU](assets/bench-sci-ema-cpu32.svg)
-  <figcaption><strong>Figure 23.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's Law 4 parallel affine scan (14.56 ms) parallelizes a first-order IIR recurrence across all 32 cores—1.87× faster than Numba 1T (27.27 ms) and 4.01× faster than native float32 SciPy <code>lfilter</code> (58.42 ms).</figcaption>
+  <figcaption><strong>Figure 23.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's chunkwise parallel affine scan (17.66 ms) parallelizes a first-order IIR recurrence across all 32 cores—1.79× faster than Numba 1T (31.64 ms) and 4.31× faster than native float32 SciPy <code>lfilter</code> (76.06 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![K-means Lloyd iteration on 32-core CPU](assets/bench-sci-kmeans-cpu32.svg)
-  <figcaption><strong>Figure 24.</strong> K-means Lloyd step (200,000 × 32 points, K = 64 centroids, 32 cores). Parakeet NumPy (19.15 ms) runs 3.03× faster than scikit-learn KMeans (57.98 ms), 8.29× faster than NumPy (158.8 ms), and 12.8× faster than PyTorch (245.0 ms), behind parallel Numba (9.49 ms).</figcaption>
+  <figcaption><strong>Figure 24.</strong> K-means Lloyd step (200,000 × 32 points, K = 64 centroids, 32 cores). Parakeet NumPy (16.62 ms) runs 3.80× faster than scikit-learn KMeans (63.19 ms), 10.8× faster than NumPy (180.3 ms), and 17.4× faster than PyTorch (289.1 ms), behind parallel Numba (10.69 ms).</figcaption>
 </figure>
 
 | Workload (32-core CPU) | Parakeet (best) | Parakeet (secondary style) | Numba (parallel / 1T) | Other baselines |
 |---|---:|---:|---:|---:|
-| Black-Scholes (`2M` float64) | **4.49 ms** (NumPy) | 4.83 ms (comprehension) | **2.33 ms** (parallel) / 105.6 ms (1T) | NumPy `205.0 ms`; PyTorch `1,460 ms` |
-| Mandelbrot (`1,024²`, 100 iters) | **3.58 ms** (comprehension) | 3.75 ms (par operators) / 95.24 ms (loop, 1T) | 6.04 ms (parallel) / 82.46 ms (1T) | NumPy `1,495 ms` |
-| Direct N-body (`4,096` bodies) | **2.99 ms** (par operators) | 25.33 ms (NumPy) | **1.90 ms** (parallel) | PyTorch `361.6 ms`; NumPy `947.4 ms` |
-| 2D Jacobi stencil (`1,024²`, 20 steps) | **13.31 ms** (par operators) | 19.52 ms (NumPy) | **2.92 ms** (parallel) | NumPy `36.65 ms`; PyTorch `64.68 ms` |
-| EMA scan (`10M` float32) | **14.56 ms** (parallel scan) | 37.00 ms (1T) | 27.27 ms (1T) | SciPy `lfilter` `58.42 ms` |
-| K-means Lloyd (`200K × 32`, `K=64`) | **19.15 ms** (NumPy) | - | **9.49 ms** (parallel) | scikit-learn `57.98 ms`; NumPy `158.8 ms`; PyTorch `245.0 ms` |
+| Black-Scholes (`2M` float64) | **5.04 ms** (NumPy) | 5.66 ms (comprehension) | **3.50 ms** (parallel) / 102.8 ms (1T) | NumPy `138.1 ms`; PyTorch `1,464 ms` |
+| Mandelbrot (`1,024²`, 100 iters) | **4.33 ms** (comprehension) | 4.37 ms (par operators) / 97.91 ms (loop, 1T) | 6.94 ms (parallel) / 93.93 ms (1T) | NumPy `719.9 ms` |
+| Direct N-body (`4,096` bodies) | **3.36 ms** (par operators) | 23.99 ms (NumPy) | **2.18 ms** (parallel) | PyTorch `373.5 ms`; NumPy `1,175 ms` |
+| 2D Jacobi stencil (`1,024²`, 20 steps) | **9.48 ms** (par operators) | 17.34 ms (NumPy) | **2.14 ms** (parallel) | NumPy `30.45 ms`; PyTorch `40.72 ms` |
+| EMA scan (`10M` float32) | **17.66 ms** (parallel scan) | 38.63 ms (1T) | 31.64 ms (1T) | SciPy `lfilter` `76.06 ms` |
+| K-means Lloyd (`200K × 32`, `K=64`) | **16.62 ms** (NumPy) | - | **10.69 ms** (parallel) | scikit-learn `63.19 ms`; NumPy `180.3 ms`; PyTorch `289.1 ms` |
 
 ---
 
@@ -380,42 +381,107 @@ See [Bioinformatics](bioinformatics.md) for side-by-side source code.
 
 <figure markdown="span">
   ![Myers 64-bit edit distance latency on 32-core CPU](assets/bench-bio-myers-cpu32.svg)
-  <figcaption><strong>Figure 25.</strong> Exact Levenshtein edit distance (1,000 × 256 bp, 32 cores, log scale). Parakeet Myers (0.927 ms) runs 6.3× faster than C++ <code>rapidfuzz</code> SIMD (5.81 ms) and 8.2× faster than <code>edlib</code> (7.64 ms), behind parallel Numba Myers (0.174 ms); naive 2-row DP in Parakeet lands at 8.52 ms.</figcaption>
+  <figcaption><strong>Figure 25.</strong> Exact Levenshtein edit distance (1,000 × 256 bp, 32 cores, log scale). Parakeet Myers (0.921 ms) runs 6.3× faster than C++ <code>rapidfuzz</code> SIMD (5.80 ms) and 8.8× faster than <code>edlib</code> (8.12 ms), behind parallel Numba Myers (0.273 ms); naive 2-row DP in Parakeet lands at 6.14 ms.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Affine-gap Gotoh alignment latency on 32-core CPU](assets/bench-bio-gotoh-cpu32.svg)
-  <figcaption><strong>Figure 26.</strong> Affine-gap Gotoh global alignment (200 × 128 bp, 32 cores, log scale). Parakeet score-only (1.14 ms) and full traceback + RLE CIGAR (1.74 ms) run 6.0× faster than C SIMD <code>parasail</code> (10.47 ms), 7.7× faster than Biopython C (13.45 ms), and 16.1× faster than Biotite (28.03 ms), behind parallel score-only Numba (0.483 ms).</figcaption>
+  <figcaption><strong>Figure 26.</strong> Affine-gap Gotoh global alignment (200 × 128 bp, 32 cores, log scale). Parakeet full traceback + RLE CIGAR (1.91 ms) runs 7.3× faster than C SIMD <code>parasail</code> (13.86 ms), 8.9× faster than Biopython C (16.93 ms), and 13.4× faster than Biotite (25.69 ms); score-only Parakeet reaches 1.31 ms, behind parallel score-only Numba (0.762 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![SSHash long-read RNA mapping latency on 32-core CPU](assets/bench-bio-rna-cpu32.svg)
-  <figcaption><strong>Figure 27.</strong> Long-read RNA mapping (1.57 Mbp across 30 isoforms, 32 cores, log scale). Parakeet SSHash + delta-map reaches 1,126 Mbp/s (1.39 ms) on 32 cores and 154 Mbp/s (10.17 ms) on 1 core vs. <code>minimap2</code> (<code>mappy</code>) at 16.1 Mbp/s multithreaded (97.7 ms) and 1.0 Mbp/s single-threaded (1,506 ms).</figcaption>
+  <figcaption><strong>Figure 27.</strong> Long-read RNA mapping (1.57 Mbp across 30 isoforms, 32 cores, log scale). Parakeet SSHash + delta-map reaches 955 Mbp/s (1.64 ms) on 32 cores and 151 Mbp/s (10.39 ms) on 1 core vs. <code>minimap2</code> (<code>mappy</code>) at 13.2 Mbp/s multithreaded (119.1 ms) and 1.1 Mbp/s single-threaded (1,438 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![2048-bit Tanimoto 1-NN search latency on 32-core CPU](assets/bench-bio-tanimoto-cpu32.svg)
-  <figcaption><strong>Figure 28.</strong> 2048-bit Morgan fingerprint Tanimoto 1-NN search (256 × 8,192 compounds, 32 cores, log scale). Parakeet tiled (53.34 ms) and even a naive 1T loop (69.82 ms) beat C++ RDKit (329.6 ms) and SciPy <code>cdist jaccard</code> (7,379 ms), while parallel Numba leads (1.83 ms).</figcaption>
+  <figcaption><strong>Figure 28.</strong> 2048-bit Morgan fingerprint Tanimoto 1-NN search (256 × 8,192 compounds, 32 cores, log scale). Parakeet tiled (34.49 ms) and even a naive 1T loop (74.37 ms) beat C++ RDKit (332.2 ms) and SciPy <code>cdist jaccard</code> (8,614 ms), while parallel Numba leads (2.37 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Batched Kabsch 3D protein RMSD latency on 32-core CPU](assets/bench-bio-kabsch-cpu32.svg)
-  <figcaption><strong>Figure 29.</strong> Batched Kabsch 3D protein superposition and RMSD (2,000 × 128 CA atoms, 32 cores, log scale). Parakeet comprehension (0.967 ms) and <code>par.map</code> (1.22 ms) beat PyTorch batched SVD (9.35 ms, 9.7× faster), Biotite (29.64 ms, 30.6×), and NumPy (29.89 ms, 30.9×).</figcaption>
+  <figcaption><strong>Figure 29.</strong> Batched Kabsch 3D protein superposition and RMSD (2,000 × 128 CA atoms, 32 cores, log scale). Parakeet comprehension (1.33 ms) and <code>par.map</code> (1.54 ms) beat PyTorch batched SVD (8.80 ms, 6.6× faster), NumPy (33.16 ms, 25.0×), and Biotite (33.22 ms, 25.0×).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![6-channel BAM pileup latency on 32-core CPU](assets/bench-bio-pileup-cpu32.svg)
-  <figcaption><strong>Figure 30.</strong> Single-pass 6-channel BAM alignment pileup (2,000,000 alignments, 32 cores). Parakeet naive 1T loop (22.73 ms) and fused scatter (23.58–24.03 ms) beat PyTorch scatter (27.27 ms), NumPy 6× <code>bincount</code> (82.38 ms), and parallel Numba (95.04 ms), behind Numba 1T (10.12 ms).</figcaption>
+  <figcaption><strong>Figure 30.</strong> Single-pass 6-channel BAM alignment pileup (2,000,000 alignments, 32 cores). Parakeet fused scatter 1T (25.61 ms), naive 1T loop (26.87 ms), and 32T scatter (31.06 ms) beat PyTorch scatter (42.46 ms), NumPy 6× <code>bincount</code> (49.41 ms), and parallel Numba (116.3 ms), behind Numba 1T (9.53 ms).</figcaption>
 </figure>
 
 | Workload (32-core CPU) | Parakeet (optimized) | Parakeet (idiomatic / naive) | Specialist &amp; compiler baselines | Implementation |
 |---|---:|---:|---:|---|
-| Edit distance (`1,000 × 256 bp`) | **0.927 ms** (Myers, 32T) / 5.13 ms (1T) | 8.52 ms (naive DP, 32T) | Numba parallel `0.174 ms`; `rapidfuzz` `5.81 ms`; `edlib` `7.64 ms` | [`bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py) |
-| Affine-gap Gotoh (`200 × 128 bp`) | **1.74 ms** (traceback, 32T) / 22.90 ms (1T) | **1.14 ms** (score-only, 32T) | Numba parallel `0.483 ms` (score-only); `parasail` `10.47 ms`; Biopython `13.45 ms`; Biotite `28.03 ms` | [`bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py) |
-| Long-read RNA (`1.57 Mbp`, 30 isoforms) | **1.39 ms** (`1,126 Mbp/s`, 32T) | 10.17 ms (`154 Mbp/s`, 1T) | `minimap2` (`mappy`) `97.66 ms` (`16.1 Mbp/s`, MT) / `1,506 ms` (1T) | [`patro_longread_rna.py`](https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py) |
-| 2048-bit Tanimoto 1-NN (`256 × 8,192`) | **53.34 ms** (tiled, 32T) / 64.74 ms (1T) | 69.82 ms (naive loop, 1T) | Numba parallel `1.83 ms`; RDKit C++ `329.6 ms`; SciPy `cdist` `7,379 ms` | [`bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py) |
-| Batched Kabsch 3D RMSD (`2,000 × 128` CA) | **0.967 ms** (comprehension) / **1.22 ms** (`par.map`) | 14.05 ms (naive loop, 1T) | PyTorch SVD `9.35 ms`; Biotite `29.64 ms`; NumPy `29.89 ms` | [`bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py) |
-| 6-channel BAM pileup (`2M` alignments) | **23.58 ms** (scatter, 1T) / 24.03 ms (32T) | **22.73 ms** (naive loop, 1T) | Numba 1T `10.12 ms`; PyTorch scatter `27.27 ms`; NumPy `82.38 ms`; Numba parallel `95.04 ms` | [`bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py) |
+| Edit distance (`1,000 × 256 bp`) | **0.921 ms** (Myers, 32T) / 4.72 ms (1T) | 6.14 ms (naive DP, 32T) | Numba parallel `0.273 ms`; `rapidfuzz` `5.80 ms`; `edlib` `8.12 ms` | [`bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py) |
+| Affine-gap Gotoh (`200 × 128 bp`) | **1.91 ms** (traceback, 32T) / 18.23 ms (1T) | **1.31 ms** (score-only, 32T) | Numba parallel `0.762 ms` (score-only); `parasail` `13.86 ms`; Biopython `16.93 ms`; Biotite `25.69 ms` | [`bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py) |
+| Long-read RNA (`1.57 Mbp`, 30 isoforms) | **1.64 ms** (`955 Mbp/s`, 32T) | 10.39 ms (`151 Mbp/s`, 1T) | `minimap2` (`mappy`) `119.1 ms` (`13.2 Mbp/s`, MT) / `1,438 ms` (1T) | [`patro_longread_rna.py`](https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py) |
+| 2048-bit Tanimoto 1-NN (`256 × 8,192`) | **34.49 ms** (tiled, 32T) / 66.46 ms (1T) | 74.37 ms (naive loop, 1T) | Numba parallel `2.37 ms`; RDKit C++ `332.2 ms`; SciPy `cdist` `8,614 ms` | [`bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py) |
+| Batched Kabsch 3D RMSD (`2,000 × 128` CA) | **1.33 ms** (comprehension) / **1.54 ms** (`par.map`) | 14.66 ms (naive loop, 1T) | PyTorch SVD `8.80 ms`; NumPy `33.16 ms`; Biotite `33.22 ms` | [`bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py) |
+| 6-channel BAM pileup (`2M` alignments) | **25.61 ms** (scatter, 1T) / 31.06 ms (32T) | **26.87 ms** (naive loop, 1T) | Numba 1T `9.53 ms`; PyTorch scatter `42.46 ms`; NumPy `49.41 ms`; Numba parallel `116.3 ms` | [`bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py) |
+
+---
+
+## Cold compile times (first call vs. warmed runtime) {#cold-compile-times-first-call-vs-warmed-runtime}
+
+Every steady-state timing above excludes compilation (warmed medians after a
+cold first call). To show the upfront compilation cost separately, every suite
+logs cold first-call time (`compile_s` / `first_call_s`) starting from an
+isolated empty cache (`PARAKEET_CACHE_DIR` cleared per stage on CPU, cleared
+disk cache on GPU).
+
+Three architectural properties dominate cold compile latency:
+
+1. **Shape polymorphism on CPU:** Parakeet specializes per `(rank, dtype, layout)`
+   ([Specialization](internals.md#1-specialization)) rather than baking static
+   array lengths into the binary, so a typical CPU kernel compiles once in
+   **0.2–0.7 s** and reuses that binary in **2–10 ms** when input shapes change
+   (`256 × 3 → 1,024 × 32` or balanced → skewed GBDT). By contrast, PyKeOps
+   invokes a C++ compiler for each distinct feature dimension (`4.7–5.7 s` per
+   shape).
+2. **System C compiler vs. LLVM JIT on CPU:** Parakeet emits compact C and
+   invokes `clang`/`gcc`, compiling **1.6–11.4× faster** than Numba's parallel
+   LLVM pipeline across the scientific and bioinformatics suites (with the
+   notable exception of Kabsch 3×3 SVD at `4.62 s`, where Parakeet compiles a
+   full unrolled Jacobi SVD from Python instead of calling precompiled LAPACK).
+3. **Analytic tiling vs. XLA autotuning on GPU:** On A100 nanoGPT, Parakeet's
+   analytic schedules compile the entire forward + backward + Adam step in
+   **8.4–27.1 s**—close to `torch.compile` (`5.4–18.7 s`) and **1.6–4.8× faster**
+   than JAX `jit` (`20.7–79.9 s`), where XLA spends tens of seconds autotuning
+   Triton GEMM tiles to reach its faster warmed step time.
+
+<figure markdown="span">
+  ![Cold compile time on NVIDIA A100 for small nanoGPT](assets/bench-compile-nanogpt-small-a100.svg)
+  <figcaption><strong>Figure 31.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Cold compile time on NVIDIA A100 for medium nanoGPT](assets/bench-compile-nanogpt-med-a100.svg)
+  <figcaption><strong>Figure 32.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Cold compile time and shape reuse on 32-core CPU array kernels](assets/bench-compile-cpu32-array.svg)
+  <figcaption><strong>Figure 33.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Cold compile time on 32-core CPU scientific suite](assets/bench-compile-cpu32-scientific.svg)
+  <figcaption><strong>Figure 34.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads—1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Cold compile time on 32-core CPU bioinformatics suite](assets/bench-compile-cpu32-bio.svg)
+  <figcaption><strong>Figure 35.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
+</figure>
+
+| Suite &amp; Workload | Parakeet cold compile | Comparator cold compile | Warmed speedup / tradeoff |
+|---|---:|---:|---|
+| A100 nanoGPT Small (`L=2`, TF32 / FP32) | **8.4 s** / **13.3 s** | `torch.compile` `5.4 s` / `15.2 s`; JAX `20.7 s` / `63.4 s` | JAX `2.7–2.9×` faster warmed step, `2.5–4.8×` slower compile |
+| A100 nanoGPT Medium (`L=4`, TF32 / FP32) | **19.8 s** / **24.7 s** | `torch.compile` `15.4 s` / `18.7 s`; JAX `31.4 s` / `79.9 s` | JAX `2.2–2.3×` faster warmed step, `1.6–3.2×` slower compile |
+| 32-core CPU 1-NN (`256×3 → 1024×32`) | **0.54 s → 0.002 s** (hit) | PyKeOps `4.75 s → 5.59 s`; Numba `1.00 s` (fresh closure `0.55 s`) | Shape-polymorphic reuse vs. PyKeOps; faster warmed than both |
+| 32-core CPU RBF (`256×3 → 1024×32`) | **0.25 s → 0.005 s** (hit) | PyKeOps `4.76 s → 5.69 s`; Numba `1.48 s` (fresh closure `0.96 s`) | Shape-polymorphic reuse vs. PyKeOps; Parakeet leads warmed (`2.93 ms`) |
+| 32-core CPU Scientific (6 kernels) | **0.23–0.59 s** | Numba `0.45–3.54 s` | `1.6–6.0×` faster compile; faster warmed on Mandelbrot &amp; EMA |
+| 32-core CPU Bio (4 Numba-compared kernels) | **0.40–0.69 s** | Numba parallel `1.14–4.55 s` (1T pileup `0.41 s`) | `2.3–11.4×` faster compile; Numba faster warmed on Myers/Gotoh/Tanimoto |
+| 32-core CPU Kabsch 3D SVD (`2,000 × 128`) | 4.62 s (`comp`) / 5.48 s (`map`) | NumPy / Biotite / PyTorch `0.04–0.05 s` (precompiled LAPACK) | Compiles full 3×3 SVD; `6.6–25×` faster once warmed |
 
 ---
 
@@ -450,7 +516,7 @@ See [Bioinformatics](bioinformatics.md) for side-by-side source code.
   seed-chain-align over transcriptome references, whereas Parakeet's
   `patro_longread_rna` implements lightweight SSHash k-mer pseudoalignment and
   delta-map coverage—an intentionally apples-to-oranges throughput contrast
-  showing why pseudoalignment is 67× faster than full alignment.
+  showing why pseudoalignment is 72× faster than full alignment.
 * On Kabsch 3D RMSD, Biotite converts coordinates to `float32`, while Parakeet,
   PyTorch, and NumPy compute in `float64`.
 * On `edlib`, `rapidfuzz`, `parasail`, and `RDKit`, part of Parakeet's speedup
@@ -507,99 +573,99 @@ release are preserved below for longitudinal continuity.
 
 <figure markdown="span">
   ![CPU exact 1-NN search latency on 24-core AMD EPYC](assets/bench-1nn-cpu-epyc24.svg)
-  <figcaption><strong>Figure 31.</strong> CPU exact 1-NN search (1,024 × 4,096 × 32, float32) on 24-core AMD EPYC 7B13.</figcaption>
+  <figcaption><strong>Figure 36.</strong> CPU exact 1-NN search (1,024 × 4,096 × 32, float32) on 24-core AMD EPYC 7B13.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![CPU Gaussian RBF regression latency on 24-core AMD EPYC](assets/bench-rbf-cpu-epyc24.svg)
-  <figcaption><strong>Figure 32.</strong> CPU Gaussian / RBF kernel regression (1,024 × 4,096 × 32, float32) on 24-core AMD EPYC 7B13.</figcaption>
+  <figcaption><strong>Figure 37.</strong> CPU Gaussian / RBF kernel regression (1,024 × 4,096 × 32, float32) on 24-core AMD EPYC 7B13.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![CPU GBDT histogram split latency on 24-core AMD EPYC](assets/bench-split-cpu-epyc24.svg)
-  <figcaption><strong>Figure 33.</strong> CPU GBDT histogram split (262,144 × 256 bins) on 24-core AMD EPYC 7B13.</figcaption>
+  <figcaption><strong>Figure 38.</strong> CPU GBDT histogram split (262,144 × 256 bins) on 24-core AMD EPYC 7B13.</figcaption>
 </figure>
 
 ### NVIDIA L4 &amp; 4-thread CPU
 
 <figure markdown="span">
   ![GPU exact 1-NN search latency on NVIDIA L4](assets/bench-1nn-gpu-l4.svg)
-  <figcaption><strong>Figure 34.</strong> GPU exact 1-NN search latency (1,024 × 4,096 × 32, float32) on NVIDIA L4 across 21 warmed replicates.</figcaption>
+  <figcaption><strong>Figure 39.</strong> GPU exact 1-NN search latency (1,024 × 4,096 × 32, float32) on NVIDIA L4 across 21 warmed replicates.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![CPU exact 1-NN search latency on 4 threads](assets/bench-1nn-cpu.svg)
-  <figcaption><strong>Figure 35.</strong> CPU exact 1-NN search latency (1,024 × 4,096 × 32, float32) on 4 threads across 11 warmed replicates.</figcaption>
+  <figcaption><strong>Figure 40.</strong> CPU exact 1-NN search latency (1,024 × 4,096 × 32, float32) on 4 threads across 11 warmed replicates.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![GPU Gaussian kernel regression latency on NVIDIA L4](assets/bench-rbf-gpu-l4.svg)
-  <figcaption><strong>Figure 36.</strong> GPU Gaussian / RBF kernel regression latency (1,024 × 4,096 × 32, float32) on NVIDIA L4 across 21 warmed replicates.</figcaption>
+  <figcaption><strong>Figure 41.</strong> GPU Gaussian / RBF kernel regression latency (1,024 × 4,096 × 32, float32) on NVIDIA L4 across 21 warmed replicates.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![CPU Gaussian kernel regression latency on 4 threads](assets/bench-rbf-cpu.svg)
-  <figcaption><strong>Figure 37.</strong> CPU Gaussian / RBF kernel regression latency (1,024 × 4,096 × 32, float32) on 4 threads across 11 warmed replicates.</figcaption>
+  <figcaption><strong>Figure 42.</strong> CPU Gaussian / RBF kernel regression latency (1,024 × 4,096 × 32, float32) on 4 threads across 11 warmed replicates.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![GPU exact 1-NN latency scaling from 1,024 to 16,384 references on NVIDIA L4](assets/bench-scaling-1nn-latency.svg)
-  <figcaption><strong>Figure 38.</strong> Exact 1-NN GPU latency scaling from 1,024 to 16,384 references (Q = 1,024, D = 32) on NVIDIA L4: tiled pairwise fold vs. 1.0.0 materialized baseline.</figcaption>
+  <figcaption><strong>Figure 43.</strong> Exact 1-NN GPU latency scaling from 1,024 to 16,384 references (Q = 1,024, D = 32) on NVIDIA L4: tiled pairwise fold vs. 1.0.0 materialized baseline.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![GBDT histogram and best-split latency on NVIDIA L4](assets/bench-gbdt-l4.svg)
-  <figcaption><strong>Figure 39.</strong> GBDT gradient/Hessian histogram accumulation and best-split latency (262,144 × 256 bins) on NVIDIA L4.</figcaption>
+  <figcaption><strong>Figure 44.</strong> GBDT gradient/Hessian histogram accumulation and best-split latency (262,144 × 256 bins) on NVIDIA L4.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Causal self-attention latency on NVIDIA L4](assets/bench-attn-l4.svg)
-  <figcaption><strong>Figure 40.</strong> Causal self-attention latency (4 × 512 × 64, float32) on NVIDIA L4.</figcaption>
+  <figcaption><strong>Figure 45.</strong> Causal self-attention latency (4 × 512 × 64, float32) on NVIDIA L4.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Linear cross-entropy latency on NVIDIA L4](assets/bench-cce-l4.svg)
-  <figcaption><strong>Figure 41.</strong> Linear cross-entropy latency (512 × 128 × 2,048, float32) on NVIDIA L4.</figcaption>
+  <figcaption><strong>Figure 46.</strong> Linear cross-entropy latency (512 × 128 × 2,048, float32) on NVIDIA L4.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Small nanoGPT training step times on NVIDIA L4](assets/bench-nanogpt-small-l4.svg)
-  <figcaption><strong>Figure 42.</strong> Small nanoGPT training step latency (B=16, T=64, C=128, L=2, H=4; forward + backward + Adam) on NVIDIA L4.</figcaption>
+  <figcaption><strong>Figure 47.</strong> Small nanoGPT training step latency (B=16, T=64, C=128, L=2, H=4; forward + backward + Adam) on NVIDIA L4.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Medium nanoGPT training step times on NVIDIA L4](assets/bench-nanogpt-med-l4.svg)
-  <figcaption><strong>Figure 43.</strong> Medium nanoGPT training step latency (B=32, T=128, C=256, L=4, H=4; forward + backward + Adam) on NVIDIA L4.</figcaption>
+  <figcaption><strong>Figure 48.</strong> Medium nanoGPT training step latency (B=32, T=128, C=256, L=4, H=4; forward + backward + Adam) on NVIDIA L4.</figcaption>
 </figure>
 
 ### Bioinformatics (Apple M1 Pro, 10 cores)
 
 <figure markdown="span">
   ![Myers 64-bit edit distance latency on Apple M1 Pro](assets/bench-bio-myers-m1pro.svg)
-  <figcaption><strong>Figure 44.</strong> Myers 64-bit bit-vector edit distance (1,000 × 256 bp) on Apple M1 Pro (10 cores): Parakeet vs. edlib C++.</figcaption>
+  <figcaption><strong>Figure 49.</strong> Myers 64-bit bit-vector edit distance (1,000 × 256 bp) on Apple M1 Pro (10 cores): Parakeet vs. edlib C++.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Affine-gap Gotoh alignment and traceback latency on Apple M1 Pro](assets/bench-bio-gotoh-m1pro.svg)
-  <figcaption><strong>Figure 45.</strong> Affine-gap Gotoh global alignment with full traceback (200 × 128 bp) on Apple M1 Pro: Parakeet vs. Biopython C and Biotite Cython.</figcaption>
+  <figcaption><strong>Figure 50.</strong> Affine-gap Gotoh global alignment with full traceback (200 × 128 bp) on Apple M1 Pro: Parakeet vs. Biopython C and Biotite Cython.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![SSHash and delta-map long-read RNA mapping latency on Apple M1 Pro](assets/bench-bio-rna-m1pro.svg)
-  <figcaption><strong>Figure 46.</strong> SSHash + delta-map long-read RNA mapping (3.01 Mbp across 80 human Ensembl isoforms) on Apple M1 Pro.</figcaption>
+  <figcaption><strong>Figure 51.</strong> SSHash + delta-map long-read RNA mapping (3.01 Mbp across 80 human Ensembl isoforms) on Apple M1 Pro.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![2048-bit Tanimoto 1-NN search latency on Apple M1 Pro](assets/bench-bio-tanimoto-m1pro.svg)
-  <figcaption><strong>Figure 47.</strong> 2048-bit Morgan fingerprint Tanimoto 1-NN search (256 × 8,192 compounds) on Apple M1 Pro: Parakeet vs. RDKit C++.</figcaption>
+  <figcaption><strong>Figure 52.</strong> 2048-bit Morgan fingerprint Tanimoto 1-NN search (256 × 8,192 compounds) on Apple M1 Pro: Parakeet vs. RDKit C++.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Batched Kabsch 3D protein RMSD latency on Apple M1 Pro](assets/bench-bio-kabsch-m1pro.svg)
-  <figcaption><strong>Figure 48.</strong> Batched Kabsch 3D protein superposition and RMSD (2,000 × 128 CA atoms) on Apple M1 Pro: Parakeet vs. Biotite and NumPy.</figcaption>
+  <figcaption><strong>Figure 53.</strong> Batched Kabsch 3D protein superposition and RMSD (2,000 × 128 CA atoms) on Apple M1 Pro: Parakeet vs. Biotite and NumPy.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![6-channel BAM pileup latency on Apple M1 Pro](assets/bench-bio-pileup-m1pro.svg)
-  <figcaption><strong>Figure 49.</strong> Single-pass 6-channel BAM alignment pileup (2M observations) on Apple M1 Pro: Parakeet fused IndexScatter vs. NumPy 6× bincount.</figcaption>
+  <figcaption><strong>Figure 54.</strong> Single-pass 6-channel BAM alignment pileup (2M observations) on Apple M1 Pro: Parakeet fused <code>IndexScatter</code> vs. NumPy 6× <code>bincount</code>.</figcaption>
 </figure>

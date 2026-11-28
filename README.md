@@ -221,13 +221,14 @@ plus PR #119 Modal A100-SXM4 measurements for TF32 MMA monoidal kernels):
 | Causal attention, A100 (`4 × 16 × 4,096 × 64`, PR #119) | **16.35 ms** (0 GB scores) | PyTorch SDPA `6.59` (cuDNN), JAX `jit` `14.89` (materializes `8.59 GB` scores), CuPy `62.99` ms | [`examples/algebraic_gallery.py`](examples/algebraic_gallery.py) |
 | nanoGPT step, A100 (`L=2` / `L=4`, zero cuBLAS, PR #119) | **3.82–4.46** / **10.94–12.48 ms** | PyTorch eager `9.30` / `17.82`, `torch.compile` TF32 `3.68` / `6.16`, JAX `jit` TF32 `1.72` / `6.05` ms | [`examples/nanogpt.py`](examples/nanogpt.py) |
 | Gaussian RBF regression, 32-core CPU (`1,024 × 4,096 × 32`) | **2.93 ms** | Numba parallel `3.96`, PyKeOps `4.23`, SciPy `cdist` `71.9`, NumPy `261.5` ms | [`benchmarks/release_comparison.py`](benchmarks/release_comparison.py) |
-| Mandelbrot / Parallel EMA scan, 32-core CPU | **3.58** / **14.56 ms** | Numba `6.04` / `27.27`, SciPy `lfilter` `58.42` ms | [`benchmarks/scientific_suite.py`](benchmarks/scientific_suite.py) |
-| Myers edit / Gotoh / Kabsch RMSD, 32-core CPU | **0.927** / **1.74** / **0.967 ms** | **6.3×** / **6.0×** / **9.7×** faster than `rapidfuzz` / `parasail` / PyTorch batched SVD | [`examples/bio_algorithms.py`](examples/bio_algorithms.py) |
+| Mandelbrot / Parallel EMA scan, 32-core CPU | **4.33** / **17.66 ms** | Numba `6.94` / `31.64`, SciPy `lfilter` `76.06` ms | [`benchmarks/scientific_suite.py`](benchmarks/scientific_suite.py) |
+| Myers edit / Gotoh / Kabsch RMSD, 32-core CPU | **0.921** / **1.91** / **1.33 ms** | **6.3×** / **7.3×** / **6.6×** faster than `rapidfuzz` / `parasail` / PyTorch batched SVD | [`examples/bio_algorithms.py`](examples/bio_algorithms.py) |
 
 See the full [**Benchmarks report**](https://rubinsteyn.com/parakeet/release-benchmarks/)
-for all 55 standalone figures (A100, 32-core CPU, 24-core EPYC, L4, Apple M1 Pro,
-CUDA NVRTC vs. `nvcc -O3` vs. direct PTX, GBDT trees, Numba scientific suite,
-and bioinformatics), plus the
+for all 54 standalone figures—including dedicated **cold compile-time**
+comparisons against Numba, PyKeOps, `torch.compile`, and JAX `jit` alongside
+A100, 32-core CPU, 24-core EPYC, L4, Apple M1 Pro, CUDA NVRTC vs. `nvcc -O3`
+vs. direct PTX, GBDT trees, Numba scientific suite, and bioinformatics—plus the
 [**Performance guide**](https://rubinsteyn.com/parakeet/performance/).
 
 ### Local CPU micro-benchmarks (Apple M1 Pro, 10 cores, `float64`)

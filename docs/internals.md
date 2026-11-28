@@ -47,15 +47,18 @@ Three events trigger an automatic elaboration restart with refined information:
 **Automatic differentiation** (`autodiff.py`, `jvp.py`, `algebraic_vjp.py`)
 runs during elaboration: forward mode propagates symbolic tangents alongside
 primals, while reverse mode records operators on an algebraic tape, applies
-[Law 2 rematerialization](algebra.md#law-2-algebraic-rematerialization-in-reverse-mode-ad),
+[algebraic rematerialization](algebra.md#algebraic-rematerialization),
 and emits adjoint operators back into the same pipeline.
 
 ## 3. Middle-end passes
 
-`parakeet/transforms/pipeline.py` runs **12 passes** over the operator IR in
+`parakeet/transforms/pipeline.py` runs **12 passes** over the
+[coordinate-driven operator IR](primitives.md#what-the-index-prefix-means) in
 order (`parakeet.transforms.pipeline.names()`). When `config.verify` is enabled,
 `parakeet.verify` checks types, scoping, and buffer ownership after every pass;
-individual passes can be disabled via `config.skip_transforms`.
+individual passes can be disabled via `config.skip_transforms`. Inspect which
+passes fired on your function with
+[`par.show_rewrite`](primitives.md#inspecting-your-own-functions).
 
 | # | Pass | Module | Responsibility |
 |---:|---|---|---|
@@ -65,7 +68,7 @@ individual passes can be disabled via `config.skip_transforms`.
 | 4 | `filter fusion` | `fusion.py` | Merge adjacent `IndexFilter`s and fold `Filter→Reduce` into zero-alloc guarded `IndexReduce` |
 | 5 | `sibling fusion` | `fusion.py` | Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online `logsumexp` |
 | 6 | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption) |
-| 7 | `monoidal tiling` | `monoid_tile.py` | Tile rescaled semiring reductions (attention, Split-K, CCE, RBF) with Law 5 tile-interval mask pruning |
+| 7 | `monoidal tiling` | `monoid_tile.py` | Tile [rescaled-monoid](algebra.md#rescaled-monoid-tiling) reductions (attention, Split-K, CCE, RBF) with [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning) |
 | 8 | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines |
 | 9 | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state `for` loops into parallel chunkwise scans |
 | 10 | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN) |
@@ -150,11 +153,12 @@ min/max, RNG) so CPU, Metal, and CUDA agree bit-for-bit on integer results.
   runtime function pointer (thread pool, OpenMP, GCD, or sequential), so one
   compiled library serves every CPU backend.
 * **GPU kernels (`backends/metal.py`, `cuda.py`, `tiled_gpu.py`, `monoidal_gpu.py`):**
-  eligible `ParLoop`s and tiled plans emit MSL or CUDA kernels. On CUDA,
-  alpha-canonical kernel deduplication collapses structurally identical kernels
-  across repeated layers (such as transformer blocks) into one NVRTC compile.
-  Arrays remain device-resident across consecutive GPU kernels and across calls
-  via `par.to_device`.
+  eligible `ParLoop`s and [`IndexTile`](primitives.md#tile) plans emit MSL or
+  CUDA kernels. On CUDA, alpha-canonical kernel deduplication collapses
+  structurally identical kernels across repeated layers (such as transformer
+  blocks) into one NVRTC compile. Arrays remain device-resident across
+  consecutive GPU kernels and across calls via
+  [`par.to_device`](backends.md#device-residency-and-data-movement).
 * **Calling convention:** entry points receive flat 64-bit slots (scalars, plus
   pointer, offset, shape, and strides per array). Newly allocated outputs wrap
   into NumPy arrays without copying using a finalizer that releases the native
