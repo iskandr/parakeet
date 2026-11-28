@@ -59,9 +59,11 @@ Parakeet accepts `list[str]` directly (packing fixed-length strings into 2D
 
 ## 2. Single-pass multi-channel alignment pileup
 
-All six `par.scatter_add` channels (A/C/G/T counts, Phred quality sum, reverse
-strand count) share `ref_pos`, so scatter fusion merges them into one
-thread-privatized pass (`IndexScatter: 6 → 1`):
+You can write a 6-channel pileup either as six declarative `par.scatter_add`
+calls—which scatter fusion merges into one thread-privatized pass
+(`IndexScatter: 6 → 1`)—or as the naive single `for` loop most people write
+first (`pileup_loop`). Both compile cleanly to native code without Python
+interpreter overhead:
 
 ```python
 --8<-- "examples/bio_gallery.py:bam_pileup_fused"
@@ -69,9 +71,17 @@ thread-privatized pass (`IndexScatter: 6 → 1`):
 
 ## 3. 2048-bit Morgan fingerprint Tanimoto screening
 
-Compares query fingerprints `(N, 32)` against a library `(M, 32)` of packed
-`uint64` bitvectors using `par.popcount`, `par.allpairs`, and an ordered
-`par.fold` (preserving first-index ties without allocating an `N × M` matrix):
+Three ways to express exact Tanimoto 1-NN over 2048-bit fingerprints, from the
+most naive broadcasting expression to packed 64-bit POPCNT:
+
+- **`tanimoto_nearest_hit`** (fastest): `par.popcount` + `par.allpairs` +
+  ordered `par.fold` over packed `(N, 32)` `uint64` words with zero `N × M`
+  materialization.
+- **`tanimoto_nearest_hit_numpy`** (most idiomatic): five lines of plain NumPy
+  broadcasting `(q[:, None, :] & lib[None, :, :]).sum(-1)` over unpacked bit
+  arrays, zero bit-packing required.
+- **`tanimoto_nearest_hit_loop`** (naive nested loop): straightforward triple
+  `for` loop over queries, library compounds, and 64-bit words.
 
 ```python
 --8<-- "examples/bio_gallery.py:tanimoto_screen"
@@ -104,17 +114,17 @@ exponential recurrences rewrite automatically into
 
 [`examples/bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py)
 implements seven textbook algorithms in compiled Python/NumPy
-([see head-to-head timings](release-benchmarks.md#bioinformatics-and-structural-biology-24-core-amd-epyc)):
+([see head-to-head timings](release-benchmarks.md#bioinformatics-and-structural-biology-32-core-cpu)):
 
-| Algorithm | Function | Key Parakeet mechanisms |
+| Algorithm | Functions (idiomatic / optimized) | Key Parakeet mechanisms |
 |---|---|---|
-| 3-state affine-gap Gotoh + traceback | `gotoh_global_align` | `M`/`Ix`/`Iy` DP tables, packed traceback, local growable CIGAR lists |
-| Multi-word Myers bit-vector edit distance | `myers_edit_distance` | 64-bit `uint64` bit-parallel blocks (`Pv`, `Mv`, `Peq`) |
+| 3-state affine-gap Gotoh | `gotoh_score_naive`, `gotoh_global_align` | Two-row score-only DP vs. full traceback tables & local growable CIGAR lists |
+| Levenshtein edit distance | `edit_distance_dp`, `myers_edit_distance` | Naive 2-row Wagner–Fischer DP vs. 64-bit multi-word Myers bit-vector (`Pv`, `Mv`, `Peq`) |
 | `O(N)` monotone-deque minimizer sketch | `minimizer_sketch` | `par.Alphabet("ACGT", unknown=4)`, SplitMix64 hash, circular monotone deque |
 | FM-index / BWT backward search | `build_fm_index`, `fm_backward_search_batch` | Sampled `Occ` checkpoints + parallel `RaggedArray[uint8]` batch queries |
 | Parallel CIGAR expansion | `expand_cigar` | One-line `par.flatmap` (`IndexExpand`) |
 | Profile HMM Viterbi + Forward-Backward | `hmm_viterbi_and_posterior` | Log-space decoding and posterior probabilities |
-| Kabsch 3D superposition & RMSD | `kabsch_rmsd`, `batched_kabsch_rmsd` | Compiled `np.linalg.svd` + `det` (reflection-corrected) inside `par.parfor`, zero external LAPACK |
+| Kabsch 3D superposition & RMSD | `batched_kabsch_rmsd_loop`, `batched_kabsch_rmsd_comp`, `batched_kabsch_rmsd` | Naive loop, list comprehension, and `par.map` over compiled `np.linalg.svd` + `det` |
 
 ---
 

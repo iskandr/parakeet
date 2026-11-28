@@ -80,6 +80,31 @@ def single_pass_pileup(ref_pos, base_code, phred_q, is_rev, contig_len):
   return cnt_a, cnt_c, cnt_g, cnt_t, qual_sum, rev_cnt
 
 
+@par.jit
+def pileup_loop(ref_pos, base_code, phred_q, is_rev, contig_len):
+  """Naive single-loop 6-channel BAM pileup (the first way most people write it)."""
+  cnt_a = np.zeros(contig_len, dtype=np.int64)
+  cnt_c = np.zeros(contig_len, dtype=np.int64)
+  cnt_g = np.zeros(contig_len, dtype=np.int64)
+  cnt_t = np.zeros(contig_len, dtype=np.int64)
+  qual_sum = np.zeros(contig_len, dtype=np.int64)
+  rev_cnt = np.zeros(contig_len, dtype=np.int64)
+  for i in range(len(ref_pos)):
+    p = ref_pos[i]
+    b = base_code[i]
+    if b == A:
+      cnt_a[p] += 1
+    elif b == C:
+      cnt_c[p] += 1
+    elif b == G:
+      cnt_g[p] += 1
+    elif b == T:
+      cnt_t[p] += 1
+    qual_sum[p] += phred_q[i]
+    rev_cnt[p] += is_rev[i]
+  return cnt_a, cnt_c, cnt_g, cnt_t, qual_sum, rev_cnt
+
+
 # --8<-- [end:bam_pileup_fused]
 
 
@@ -110,6 +135,44 @@ def tanimoto_nearest_hit(queries, library):
   denom = pop_q[:, None] + pop_l[None, :] - inter
   sim = np.where(denom > 0, inter.astype(np.float32) / np.maximum(denom, 1).astype(np.float32), np.float32(0.0))
   return par.fold(BestHit, better_hit, sim, axis=1, indexed=True, emit=lambda hit: hit.index)
+
+
+@par.jit
+def tanimoto_nearest_hit_numpy(queries_bits, library_bits):
+  """Naive broadcasting NumPy Tanimoto 1-NN over unpacked boolean/uint8 fingerprints.
+
+  Zero bit-packing or ``par.popcount``: expresses intersection / union directly
+  via NumPy broadcasting over ``(N, B)`` and ``(M, B)`` bit arrays.
+  """
+  q = queries_bits[:, None, :]
+  lib = library_bits[None, :, :]
+  inter = np.sum(q & lib, axis=2).astype(np.float32)
+  uni = np.sum(q | lib, axis=2).astype(np.float32)
+  sim = np.where(uni > np.float32(0.0), inter / np.maximum(uni, np.float32(1.0)), np.float32(0.0))
+  return np.argmax(sim, axis=1)
+
+
+@par.jit
+def tanimoto_nearest_hit_loop(queries, library):
+  """Naive nested loop over packed uint64 fingerprints using ``par.popcount``."""
+  nq, nw = queries.shape
+  nl = library.shape[0]
+  out = np.empty(nq, dtype=np.int64)
+  for i in range(nq):
+    best_sim = np.float32(-1.0)
+    best_j = 0
+    for j in range(nl):
+      inter = np.int64(0)
+      uni = np.int64(0)
+      for w in range(nw):
+        inter += np.int64(par.popcount(queries[i, w] & library[j, w]))
+        uni += np.int64(par.popcount(queries[i, w] | library[j, w]))
+      sim = np.float32(inter) / np.float32(uni) if uni > 0 else np.float32(0.0)
+      if sim > best_sim:
+        best_sim = sim
+        best_j = j
+    out[i] = best_j
+  return out
 
 
 # --8<-- [end:tanimoto_screen]

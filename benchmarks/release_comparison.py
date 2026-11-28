@@ -239,8 +239,49 @@ def _numba_cpu_adapter(task: str, args, num_threads: int):
       out[1] = best_gain
       return out
 
+    @numba.njit(parallel=True)
+    def nb_split_parallel(ids, grads, hess, nchunks):
+      n = len(ids)
+      g_loc = np.zeros((nchunks, 256), dtype=np.float32)
+      h_loc = np.zeros((nchunks, 256), dtype=np.float32)
+      chunk = (n + nchunks - 1) // nchunks
+      for c in numba.prange(nchunks):
+        lo = c * chunk
+        hi = min(n, lo + chunk)
+        for i in range(lo, hi):
+          b = ids[i]
+          g_loc[c, b] += grads[i]
+          h_loc[c, b] += hess[i]
+      g_hist = np.zeros(256, dtype=np.float32)
+      h_hist = np.zeros(256, dtype=np.float32)
+      for c in range(nchunks):
+        for b in range(256):
+          g_hist[b] += g_loc[c, b]
+          h_hist[b] += h_loc[c, b]
+      gl = np.cumsum(g_hist)
+      hl = np.cumsum(h_hist)
+      g_tot = gl[255]
+      h_tot = hl[255]
+      best_gain = np.float32(-np.inf)
+      best_bin = 0
+      for b in range(256):
+        gr = g_tot - gl[b]
+        hr = h_tot - hl[b]
+        gain = (gl[b] * gl[b]) / (hl[b] + np.float32(1.0)) + (gr * gr) / (hr + np.float32(1.0))
+        if gain > best_gain:
+          best_gain = gain
+          best_bin = b
+      out = np.empty(2, dtype=np.float32)
+      out[0] = np.float32(best_bin)
+      out[1] = best_gain
+      return out
+
     ids, grads, hess = args
-    return "numba", lambda: nb_split(ids, grads, hess)
+    nchunks = max(2, min(num_threads, 32))
+    return [
+      ("numba-parallel", lambda: nb_split_parallel(ids, grads, hess, nchunks)),
+      ("numba", lambda: nb_split(ids, grads, hess)),
+    ]
 
   return None
 
@@ -327,7 +368,9 @@ def cpu_adapters(task: str, args, num_threads: int):
 
   try:
     nb = _numba_cpu_adapter(task, args, num_threads)
-    if nb is not None:
+    if isinstance(nb, list):
+      yield from nb
+    elif nb is not None:
       yield nb
   except ImportError:
     pass
@@ -373,21 +416,60 @@ def cpu_adapters(task: str, args, num_threads: int):
     except ImportError:
       pass
 
-  if task in ("causal", "cce"):
+  if task == "rbf":
     try:
-      import torch
+      from scipy.spatial.distance import cdist
 
-      torch.set_num_threads(num_threads)
-      targs = tuple(torch.from_numpy(a) for a in args)
-      if task == "causal":
-        yield (
-          "torch-sdpa",
-          lambda: torch.nn.functional.scaled_dot_product_attention(*targs, is_causal=True).numpy(),
-        )
-      else:
-        yield "torch-cross-entropy", lambda: torch.nn.functional.cross_entropy(targs[0] @ targs[1], targs[2]).numpy()
+      v = rest[0]
+
+      def _scipy_rbf():
+        s = -cdist(x, y, metric="sqeuclidean").astype(np.float32)
+        w = np.exp(s - s.max(axis=1, keepdims=True))
+        return (w @ v) / w.sum(axis=1, keepdims=True)
+
+      yield "scipy-cdist", _scipy_rbf
     except ImportError:
       pass
+
+  try:
+    import torch
+
+    torch.set_num_threads(num_threads)
+    targs = tuple(torch.from_numpy(a) for a in args)
+    if task == "nn":
+      yield "torch-cdist", lambda: torch.cdist(targs[0], targs[1]).argmin(dim=1).numpy()
+    elif task == "rbf":
+
+      def _torch_rbf():
+        d2 = torch.cdist(targs[0], targs[1]).pow(2)
+        w = torch.softmax(-d2, dim=1)
+        return (w @ targs[2]).numpy()
+
+      yield "torch-cdist", _torch_rbf
+    elif task == "split":
+
+      def _torch_split():
+        ids_t, g_t, h_t = targs
+        gh = torch.zeros(256, dtype=torch.float32).scatter_add_(0, ids_t, g_t)
+        hh = torch.zeros(256, dtype=torch.float32).scatter_add_(0, ids_t, h_t)
+        gl = gh.cumsum(0)
+        hl = hh.cumsum(0)
+        gt, ht = gl[-1], hl[-1]
+        gr, hr = gt - gl, ht - hl
+        gain = (gl * gl) / (hl + 1.0) + (gr * gr) / (hr + 1.0)
+        best = int(gain.argmax().item())
+        return np.array([float(best), float(gain[best].item())], dtype=np.float32)
+
+      yield "torch-scatter", _torch_split
+    elif task == "causal":
+      yield (
+        "torch-sdpa",
+        lambda: torch.nn.functional.scaled_dot_product_attention(*targs, is_causal=True).numpy(),
+      )
+    elif task == "cce":
+      yield "torch-cross-entropy", lambda: torch.nn.functional.cross_entropy(targs[0] @ targs[1], targs[2]).numpy()
+  except ImportError:
+    pass
 
   yield "numpy", lambda: broadcast(np, task, args)
 

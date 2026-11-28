@@ -11,6 +11,8 @@ from examples.bio_gallery import (
   protein_rbf_message_passing,
   single_pass_pileup,
   tanimoto_nearest_hit,
+  tanimoto_nearest_hit_loop,
+  tanimoto_nearest_hit_numpy,
 )
 from parakeet import dsl
 
@@ -96,6 +98,12 @@ def test_bio_gallery_tanimoto_protein_sw_and_ssm(backend):
   got_hits = tanimoto_nearest_hit(q_fp, l_fp, _backend=backend)
   np.testing.assert_array_equal(got_hits, exp_hits)
   assert int(got_hits[1]) == 5
+  np.testing.assert_array_equal(tanimoto_nearest_hit_loop(q_fp, l_fp, _backend=backend), exp_hits)
+  q_bits = np.unpackbits(q_fp[:4].view(np.uint8), axis=1)
+  l_bits = np.unpackbits(l_fp[:24].view(np.uint8), axis=1)
+  np.testing.assert_array_equal(
+    tanimoto_nearest_hit_numpy(q_bits, l_bits, _backend=backend), np.argmax(sim[:4, :24], axis=1)
+  )
 
   # 4. 3D protein RBF smoothing (Law 1 flash_monoid) + coordinate gradient vs finite diff
   coords = rng.normal(size=(16, 3)).astype(np.float32) * 0.8
