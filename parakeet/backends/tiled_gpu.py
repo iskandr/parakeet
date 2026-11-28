@@ -299,6 +299,25 @@ def _choose_cuda_wmma_config(plan: ir.SharedTilePlan) -> tuple[int, int, int, in
   if m_hi is not None and m_hi <= 127:
     # 64x128x16 double-buffered: 4 warps (2x2), 2x4 WMMA/warp, 28.5 KiB SMEM
     return 64, 128, 16, 2, 2, 2, 4, 128
+  # SM-occupancy guard for large GPUs (e.g. A100 has 108 SMs): avoid leaving
+  # >40% of SMs idle when 128x128 produces fewer than 96 blocks (e.g. 4096x256 -> 64 blocks).
+  if m_hi is not None and n_hi is not None:
+    batch_prod = 1
+    batch_known = True
+    for d in plan.shape[:-2]:
+      if isinstance(d, ir.Const):
+        batch_prod *= max(1, int(d.value))
+      else:
+        batch_known = False
+        break
+    if batch_known:
+      blocks_128 = batch_prod * ((m_hi + 127) // 128) * ((n_hi + 127) // 128)
+      if blocks_128 <= 32:
+        return 64, 64, 32, 2, 2, 2, 2, 128
+      if blocks_128 < 96:
+        if m_hi >= n_hi:
+          return 128, 64, 16, 2, 2, 4, 2, 128
+        return 64, 128, 16, 2, 2, 2, 4, 128
   # Default / large / dynamic: 128x128x16 double-buffered: 8 warps (4x2), 2x4 WMMA/warp, 36.5 KiB SMEM
   return 128, 128, 16, 4, 2, 2, 4, 256
 

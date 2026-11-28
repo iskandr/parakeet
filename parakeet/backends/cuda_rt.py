@@ -744,12 +744,12 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     if (base_blocks <= 0) return 0;
     grid = base_blocks;
     k_csize = 1;
-    if (kd->split_k_enabled && rt->sm_count > 0 && base_blocks < rt->sm_count) {
+    if (kd->split_k_enabled && rt->sm_count > 0 && base_blocks * 2 <= rt->sm_count) {
       int64_t K = kd->split_k_dim_is_var ? *(int64_t*)(raw + kd->split_k_dim_val) : kd->split_k_dim_val;
       int ob = kd->split_k_out_buf;
-      if (K >= 256 && ob >= 0 && ob < n_bufs && ((orig_flags[ob] & 6) || sizes[ob] == batch * M * N * 4)) {
+      if (K >= 512 && ob >= 0 && ob < n_bufs && ((orig_flags[ob] & 6) || sizes[ob] == batch * M * N * 4)) {
         int64_t sk = (rt->sm_count * 2) / base_blocks;
-        int64_t max_k = K / 64;
+        int64_t max_k = K / 128;
         if (sk > max_k) sk = max_k;
         if (sk > 16) sk = 16;
         if (sk > 1) {
