@@ -16,7 +16,7 @@
         <link rel="prev" href="../language/">
       
       
-        <link rel="next" href="../autodiff/">
+        <link rel="next" href="../wrappers/">
       
       
         
@@ -904,6 +904,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#scatter_reduce" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        par.scatter_reduce(n, idx, vals, op="add", where=None)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -985,6 +996,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library wrappers & Arrow / pandas
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -1960,6 +1999,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#scatter_reduce" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        par.scatter_reduce(n, idx, vals, op="add", where=None)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2096,7 +2146,7 @@ compiling callable arguments):</p>
 </tr>
 <tr>
 <td>Histograms and indexed accumulation</td>
-<td><a href="#scatter_add"><code>par.scatter_add</code></a></td>
+<td><a href="#scatter_add"><code>par.scatter_add</code></a>, <a href="#scatter_reduce"><code>par.scatter_reduce</code></a></td>
 </tr>
 <tr>
 <td>2D / banded dynamic programming</td>
@@ -2223,6 +2273,16 @@ shared <code>idx</code>, and an exact gather adjoint under <code>par.grad</code>
 automatically by <code>np.bincount</code>, <code>np.add.at</code>, and canonical <code>out[idx[i]] += v</code>
 loops.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">grad_hist</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="mi">256</span><span class="p">,</span> <span class="n">bin_ids</span><span class="p">,</span> <span class="n">grads</span><span class="p">)</span>
+</code></pre></div>
+<h3 id="scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op="add", where=None)</code><a class="headerlink" href="#scatter_reduce" title="Permanent link">&para;</a></h3>
+<p>Generalized associative scatter-reduce over <code>op</code> in <code>"add"</code>/<code>"sum"</code>,
+<code>"mul"</code>/<code>"prod"</code>, <code>"min"</code>, or <code>"max"</code> (or the corresponding NumPy ufunc),
+optionally guarded by <code>where</code>. Outputs are seeded with the operator's identity
+(<code>0</code>, <code>1</code>, <code>+∞</code>, <code>-∞</code>) and multiple <code>scatter_reduce</code> calls sharing <code>(idx, where)</code>
+automatically fuse into a single-pass multi-channel <a href="../primitives/#scatter"><code>IndexScatter</code></a>
+(driving fused <code>groupby</code> aggregations in <a href="../wrappers/"><code>parakeet.pandas</code></a>).
+Also triggered by <code>np.{add,multiply,minimum,maximum}.at</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">group_max</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"max"</span><span class="p">,</span> <span class="n">where</span><span class="o">=</span><span class="n">valid</span><span class="p">)</span>
 </code></pre></div>
 <hr />
 <h2 id="2d-dynamic-programming-wavefront-recurrences">2D dynamic programming &amp; wavefront recurrences<a class="headerlink" href="#2d-dynamic-programming-wavefront-recurrences" title="Permanent link">&para;</a></h2>

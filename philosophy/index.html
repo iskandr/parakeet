@@ -626,6 +626,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library wrappers & Arrow / pandas
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../autodiff/" class="md-nav__link">
         
   
@@ -1031,10 +1059,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#library-wrapping-numpy-scipy-and-arrow-pandas-3-roadmap" class="md-nav__link">
+  <a href="#library-wrapping-parakeetnumpy-parakeetscipy-parakeetarrow-parakeetpandas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Library wrapping (numpy, scipy, and Arrow / pandas 3+ roadmap)
+        Library wrapping (parakeet.numpy, parakeet.scipy, parakeet.arrow, parakeet.pandas)
       
     </span>
   </a>
@@ -1522,10 +1550,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#library-wrapping-numpy-scipy-and-arrow-pandas-3-roadmap" class="md-nav__link">
+  <a href="#library-wrapping-parakeetnumpy-parakeetscipy-parakeetarrow-parakeetpandas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Library wrapping (numpy, scipy, and Arrow / pandas 3+ roadmap)
+        Library wrapping (parakeet.numpy, parakeet.scipy, parakeet.arrow, parakeet.pandas)
       
     </span>
   </a>
@@ -1709,27 +1737,31 @@ or SciPy.</p>
   width) rather than online search; chunkwise <code>TileScan</code> covers affine and
   bilinear recurrences rather than arbitrary scans.</li>
 </ul>
-<h3 id="library-wrapping-numpy-scipy-and-arrow-pandas-3-roadmap">Library wrapping (<code>numpy</code>, <code>scipy</code>, and Arrow / pandas 3+ roadmap)<a class="headerlink" href="#library-wrapping-numpy-scipy-and-arrow-pandas-3-roadmap" title="Permanent link">&para;</a></h3>
+<h3 id="library-wrapping-parakeetnumpy-parakeetscipy-parakeetarrow-parakeetpandas">Library wrapping (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>, <code>parakeet.arrow</code>, <code>parakeet.pandas</code>)<a class="headerlink" href="#library-wrapping-parakeetnumpy-parakeetscipy-parakeetarrow-parakeetpandas" title="Permanent link">&para;</a></h3>
+<p>Rather than building monolithic per-library compiler sidecars, Parakeet wraps
+external libraries through four explicit, thin modules—all lowering onto the
+same <a href="../primitives/#why-this-set">core <code>Index*</code> primitives</a> and compile-time
+records (see <a href="../wrappers/">Library wrappers &amp; Arrow / pandas</a> and
+<a href="../supported/">Supported functions</a> for complete supported vs. unsupported
+tables):</p>
 <ul>
-<li><strong>How NumPy is wrapped today:</strong> Inside <code>@par.jit</code>, Parakeet intercepts calls
-  to real <code>import numpy as np</code> functions via internal staged handlers
-  (<code>parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib,index_lib}.py</code>),
-  and re-exports common NumPy functions on the top-level <code>parakeet</code> namespace.
-  There is not yet a dedicated <code>parakeet.numpy</code> or <code>parakeet.scipy</code> submodule.
-  Core NumPy 2 arguments (<code>axis</code>, <code>keepdims</code>, <code>dtype</code>, <code>initial</code>, <code>ddof</code>,
-  <code>rtol</code>, <code>atol</code>, <code>equal_nan</code>) match NumPy faithfully, while a few optional
-  kwargs (<code>out=</code>, <code>order=</code>, <code>where=</code> on ufuncs) are not yet implemented—tracked
-  alongside planned <code>parakeet.numpy</code> and <code>parakeet.scipy</code> submodules in
+<li><strong><code>parakeet.numpy</code>:</strong> explicit NumPy wrapper (<code>linalg</code>, <code>random</code>, ufuncs,
+  dtypes) mirroring the exact handlers also intercepted automatically on
+  <code>import numpy as np</code>. Unsupported kwargs (<code>out=</code>, <code>order=</code>, <code>where=</code> on
+  ufuncs) and remaining parity items are tracked in
   <a href="https://github.com/iskandr/parakeet/issues/117">Issue #117</a>.</li>
-<li><strong>Apache Arrow &amp; pandas 3+ roadmap:</strong> Parakeet's <code>RaggedArray(values, offsets)</code>
-  (a flat values buffer plus 64-bit CSR row offsets for variable-length rows)
-  and compile-time record types (<code>@dataclass</code> / SoA) map directly onto Apache
-  Arrow's columnar format (<code>LargeListArray</code> / <code>ListArray</code>,
-  <code>LargeStringArray</code> / <code>StringArray</code>, <code>StructArray</code>, plus optional validity
-  bitmaps). Planned support for the zero-copy Arrow C Data Interface
-  (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>)—tracked in
-  <a href="https://github.com/iskandr/parakeet/issues/115">Issue #115</a>—is designed to
-  unlock zero-copy interop with <strong>pandas 3+</strong>, Polars, PyArrow, and DuckDB.</li>
+<li><strong><code>parakeet.scipy</code>:</strong> zero-dependency compiled subset covering <code>special</code>,
+  <code>linalg</code>, <code>spatial.distance</code> (<code>cdist</code>/<code>pdist</code>), and <code>signal</code> (<code>lfilter</code>),
+  also auto-registered on real <code>scipy.*</code> callables when SciPy is installed.</li>
+<li><strong><code>parakeet.arrow</code>:</strong> zero-dependency <code>ctypes</code> + PyCapsule implementation of
+  the Apache Arrow C Data Interface (<code>__arrow_c_array__</code> /
+  <code>__arrow_c_stream__</code>) mapping primitive arrays, validity bitmaps
+  (<code>MaskedArray</code>), Binary/Utf8/List (<code>RaggedArray</code>), and Struct/RecordBatch/
+  Stream (<code>Table</code>) zero-copy into <code>@par.jit</code> (<a href="https://github.com/iskandr/parakeet/issues/115">Issue #115</a>).</li>
+<li><strong><code>parakeet.pandas</code>:</strong> thin columnar <code>Series</code> / <code>DataFrame</code> / <code>GroupBy</code> layer
+  over <code>parakeet.arrow</code>, <code>par.scatter_reduce</code>, and <code>FrozenHashTable</code>—compiling
+  masked reductions, row filters, hash joins, and multi-op groupby into fused
+  <code>Index*</code> passes with zero pandas-specific IR.</li>
 </ul>
 
 

@@ -616,6 +616,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library wrappers & Arrow / pandas
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../autodiff/" class="md-nav__link">
         
   
@@ -1258,10 +1286,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#numpy-element-wise-functions-ufuncs" class="md-nav__link">
+  <a href="#numpy-element-wise-functions-ufuncs-parakeetnumpy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NumPy element-wise functions (ufuncs)
+        NumPy element-wise functions (ufuncs, parakeet.numpy)
       
     </span>
   </a>
@@ -1269,10 +1297,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#numpy-functions" class="md-nav__link">
+  <a href="#numpy-functions-parakeetnumpy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NumPy functions
+        NumPy functions (parakeet.numpy)
       
     </span>
   </a>
@@ -1280,10 +1308,32 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#nplinalg-and-nprandom" class="md-nav__link">
+  <a href="#nplinalg-and-nprandom-parakeetnumpylinalg-parakeetnumpyrandom" class="md-nav__link">
     <span class="md-ellipsis">
       
-        np.linalg and np.random
+        np.linalg and np.random (parakeet.numpy.linalg, parakeet.numpy.random)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#scipy-wrapper-parakeetscipy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SciPy wrapper (parakeet.scipy)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#apache-arrow-pandas-wrappers-parakeetarrow-parakeetpandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Apache Arrow &amp; pandas wrappers (parakeet.arrow, parakeet.pandas)
       
     </span>
   </a>
@@ -1328,6 +1378,17 @@
     <span class="md-ellipsis">
       
         Parakeet operators
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#explicitly-not-supported" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Explicitly not supported
       
     </span>
   </a>
@@ -1461,10 +1522,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#numpy-element-wise-functions-ufuncs" class="md-nav__link">
+  <a href="#numpy-element-wise-functions-ufuncs-parakeetnumpy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NumPy element-wise functions (ufuncs)
+        NumPy element-wise functions (ufuncs, parakeet.numpy)
       
     </span>
   </a>
@@ -1472,10 +1533,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#numpy-functions" class="md-nav__link">
+  <a href="#numpy-functions-parakeetnumpy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NumPy functions
+        NumPy functions (parakeet.numpy)
       
     </span>
   </a>
@@ -1483,10 +1544,32 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#nplinalg-and-nprandom" class="md-nav__link">
+  <a href="#nplinalg-and-nprandom-parakeetnumpylinalg-parakeetnumpyrandom" class="md-nav__link">
     <span class="md-ellipsis">
       
-        np.linalg and np.random
+        np.linalg and np.random (parakeet.numpy.linalg, parakeet.numpy.random)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#scipy-wrapper-parakeetscipy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SciPy wrapper (parakeet.scipy)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#apache-arrow-pandas-wrappers-parakeetarrow-parakeetpandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Apache Arrow &amp; pandas wrappers (parakeet.arrow, parakeet.pandas)
       
     </span>
   </a>
@@ -1537,6 +1620,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#explicitly-not-supported" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Explicitly not supported
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1560,8 +1654,11 @@
 <h1 id="supported-functions">Supported functions<a class="headerlink" href="#supported-functions" title="Permanent link">&para;</a></h1>
 <p>Generated from Parakeet's library registry by <code>tools/gen_supported.py</code>. Anything not listed here
 raises an <code>UnsupportedError</code> naming the function (and suggesting similarly named supported ones).</p>
-<h2 id="numpy-element-wise-functions-ufuncs">NumPy element-wise functions (ufuncs)<a class="headerlink" href="#numpy-element-wise-functions-ufuncs" title="Permanent link">&para;</a></h2>
-<p>All follow NumPy 2 broadcasting and type promotion rules.</p>
+<p>For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas—plus explicit <strong>not supported</strong>
+tables and alternatives—see <a href="../wrappers/">Library wrappers &amp; Arrow / pandas</a>.</p>
+<h2 id="numpy-element-wise-functions-ufuncs-parakeetnumpy">NumPy element-wise functions (ufuncs, <code>parakeet.numpy</code>)<a class="headerlink" href="#numpy-element-wise-functions-ufuncs-parakeetnumpy" title="Permanent link">&para;</a></h2>
+<p>All follow NumPy 2 broadcasting and type promotion rules (accessible via either <code>import numpy as np</code>
+or <code>import parakeet.numpy as pnp</code>).</p>
 <table>
 <thead>
 <tr>
@@ -1688,7 +1785,7 @@ raises an <code>UnsupportedError</code> naming the function (and suggesting simi
 </tr>
 </tbody>
 </table>
-<h2 id="numpy-functions">NumPy functions<a class="headerlink" href="#numpy-functions" title="Permanent link">&para;</a></h2>
+<h2 id="numpy-functions-parakeetnumpy">NumPy functions (<code>parakeet.numpy</code>)<a class="headerlink" href="#numpy-functions-parakeetnumpy" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
@@ -1875,7 +1972,7 @@ raises an <code>UnsupportedError</code> naming the function (and suggesting simi
 </tr>
 </tbody>
 </table>
-<h2 id="nplinalg-and-nprandom"><code>np.linalg</code> and <code>np.random</code><a class="headerlink" href="#nplinalg-and-nprandom" title="Permanent link">&para;</a></h2>
+<h2 id="nplinalg-and-nprandom-parakeetnumpylinalg-parakeetnumpyrandom"><code>np.linalg</code> and <code>np.random</code> (<code>parakeet.numpy.linalg</code>, <code>parakeet.numpy.random</code>)<a class="headerlink" href="#nplinalg-and-nprandom-parakeetnumpylinalg-parakeetnumpyrandom" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
@@ -1921,6 +2018,89 @@ raises an <code>UnsupportedError</code> naming the function (and suggesting simi
 <td><code>np.random.shuffle</code></td>
 <td><code>np.random.standard_normal</code></td>
 <td><code>np.random.uniform</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="scipy-wrapper-parakeetscipy">SciPy wrapper (<code>parakeet.scipy</code>)<a class="headerlink" href="#scipy-wrapper-parakeetscipy" title="Permanent link">&para;</a></h2>
+<p>Works with zero SciPy installation (and registers matching real <code>scipy.*</code> callables when installed).</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>par.scipy.linalg.cholesky</code></td>
+<td><code>par.scipy.linalg.det</code></td>
+<td><code>par.scipy.linalg.eigh</code></td>
+<td><code>par.scipy.linalg.eigvalsh</code></td>
+</tr>
+<tr>
+<td><code>par.scipy.linalg.inv</code></td>
+<td><code>par.scipy.linalg.lstsq</code></td>
+<td><code>par.scipy.linalg.norm</code></td>
+<td><code>par.scipy.linalg.pinv</code></td>
+</tr>
+<tr>
+<td><code>par.scipy.linalg.qr</code></td>
+<td><code>par.scipy.linalg.solve</code></td>
+<td><code>par.scipy.linalg.svd</code></td>
+<td><code>par.scipy.signal.lfilter</code></td>
+</tr>
+<tr>
+<td><code>par.scipy.spatial.distance.cdist</code></td>
+<td><code>par.scipy.spatial.distance.pdist</code></td>
+<td><code>par.scipy.special.erf</code></td>
+<td><code>par.scipy.special.erfc</code></td>
+</tr>
+<tr>
+<td><code>par.scipy.special.expit</code></td>
+<td><code>par.scipy.special.gamma</code></td>
+<td><code>par.scipy.special.gammaln</code></td>
+<td><code>par.scipy.special.logit</code></td>
+</tr>
+<tr>
+<td><code>par.scipy.special.logsumexp</code></td>
+<td><code>par.scipy.special.ndtr</code></td>
+<td><code>par.scipy.special.softmax</code></td>
+<td><code>par.scipy.special.xlogy</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="apache-arrow-pandas-wrappers-parakeetarrow-parakeetpandas">Apache Arrow &amp; pandas wrappers (<code>parakeet.arrow</code>, <code>parakeet.pandas</code>)<a class="headerlink" href="#apache-arrow-pandas-wrappers-parakeetarrow-parakeetpandas" title="Permanent link">&para;</a></h2>
+<p>Zero-dependency Arrow C Data Interface (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>) and thin columnar
+records built directly on Parakeet's core <code>Index*</code> primitives.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>par.arrow.from_arrow</code></td>
+<td><code>par.arrow.to_arrow</code></td>
+<td><code>par.arrow.to_arrow_stream</code></td>
+<td><code>par.arrow.MaskedArray</code></td>
+</tr>
+<tr>
+<td><code>par.arrow.Table</code></td>
+<td><code>par.pandas.Series</code></td>
+<td><code>par.pandas.DataFrame</code></td>
+<td><code>par.pandas.GroupBy</code></td>
+</tr>
+<tr>
+<td><code>par.pandas.from_pandas</code></td>
+<td><code>par.pandas.to_pandas</code></td>
+<td></td>
+<td></td>
 </tr>
 </tbody>
 </table>
@@ -2191,13 +2371,22 @@ raises an <code>UnsupportedError</code> naming the function (and suggesting simi
 <td><code>parakeet.scatter_add</code></td>
 </tr>
 <tr>
+<td><code>parakeet.scatter_reduce</code></td>
 <td><code>parakeet.soft_align</code></td>
 <td><code>parakeet.topk</code></td>
 <td><code>parakeet.wavefront</code></td>
-<td></td>
 </tr>
 </tbody>
 </table>
+<h2 id="explicitly-not-supported">Explicitly not supported<a class="headerlink" href="#explicitly-not-supported" title="Permanent link">&para;</a></h2>
+<p>The items below fail loudly at compile time or import time (see <a href="../wrappers/">Library wrappers</a> for details and alternatives):</p>
+<ul>
+<li><strong>NumPy kwargs:</strong> <code>out</code>, <code>where</code>, <code>order</code>, <code>subok</code>, <code>casting</code>, <code>initial (non-scalar)</code>, <code>like</code></li>
+<li><strong>NumPy submodules:</strong> <code>numpy.fft</code>, <code>numpy.ma</code>, <code>numpy.polynomial</code>, <code>numpy.char / numpy.strings</code>, <code>numpy.datetime64 / timedelta64</code></li>
+<li><strong>SciPy submodules:</strong> <code>scipy.optimize</code>, <code>scipy.integrate</code>, <code>scipy.interpolate</code>, <code>scipy.sparse</code>, <code>scipy.stats</code>, <code>scipy.fft</code>, <code>scipy.ndimage</code>, <code>scipy.cluster</code></li>
+<li><strong>Arrow formats:</strong> <code>d:p,s[,w]</code>, <code>tdD/tdm/tt*/ts*/ti*</code>, <code>vu/vz</code>, <code>+w:n</code>, <code>+m</code>, <code>+ud:/+us:</code>, <code>+r</code>, <code>nullable</code>, <code>dictionary-encoded</code></li>
+<li><strong>pandas features:</strong> Index / MultiIndex alignment, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex &amp; locale collation, Dynamic-cardinality string groupby, pivot / pivot_table / melt / stack / unstack, rolling / expanding custom Python UDFs, DataFrame.apply(axis=1) with dynamic types</li>
+</ul>
 
 
 
