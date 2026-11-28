@@ -228,6 +228,9 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         "lightgbm",
         "xgboost",
         "edlib",
+        "rapidfuzz",
+        "parasail",
+        "mappy",
         "biopython",
         "biotite",
         "rdkit",
@@ -274,7 +277,31 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
 
     if want("trees"):
       tree_env = dict(env, PARAKEET_NUM_THREADS=str(eff_threads), OMP_NUM_THREADS=str(eff_threads))
-      _run([py, "-m", "benchmarks.tree_models"], cwd=repo, env=tree_env, label="tree_models", allow_fail=True)
+      _run(
+        [py, "-m", "benchmarks.tree_models", "--json", str(out / f"cpu_{eff_threads}t_trees.json")],
+        cwd=repo,
+        env=tree_env,
+        label="tree_models",
+        allow_fail=True,
+      )
+
+    if want("scientific"):
+      sci_env = dict(env, PARAKEET_NUM_THREADS=str(eff_threads), OMP_NUM_THREADS=str(eff_threads))
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.scientific_suite",
+          "--threads",
+          str(eff_threads),
+          "--json",
+          str(out / f"cpu_{eff_threads}t_scientific.json"),
+        ],
+        cwd=repo,
+        env=sci_env,
+        label=f"cpu_{eff_threads}t_scientific",
+        allow_fail=True,
+      )
 
   print("\n===== Output files in", out, flush=True)
   for p in sorted(out.glob("*.json")):

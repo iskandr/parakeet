@@ -131,9 +131,61 @@ def gotoh_global_align(seq_a, seq_b, match_score=2, mismatch_score=-1, gap_open=
   return best_score, np.array(cigar_ops, dtype=np.uint8), np.array(cigar_lens, dtype=np.int64)
 
 
+@par.jit
+def gotoh_score_naive(seq_a, seq_b, match_score=2, mismatch_score=-1, gap_open=-4, gap_extend=-1):
+  """Idiomatic textbook score-only affine-gap Gotoh DP (two rolling rows, no traceback)."""
+  n, m = len(seq_a), len(seq_b)
+  neg_inf = np.int32(-1_000_000_000)
+  M_prev = np.full(m + 1, neg_inf, dtype=np.int32)
+  Ix_prev = np.full(m + 1, neg_inf, dtype=np.int32)
+  Iy_prev = np.full(m + 1, neg_inf, dtype=np.int32)
+  M_curr = np.empty(m + 1, dtype=np.int32)
+  Ix_curr = np.empty(m + 1, dtype=np.int32)
+  Iy_curr = np.empty(m + 1, dtype=np.int32)
+
+  M_prev[0] = 0
+  for j in range(1, m + 1):
+    Iy_prev[j] = gap_open + j * gap_extend
+
+  for i in range(1, n + 1):
+    ai = seq_a[i - 1]
+    M_curr[0] = neg_inf
+    Ix_curr[0] = gap_open + i * gap_extend
+    Iy_curr[0] = neg_inf
+    for j in range(1, m + 1):
+      Ix_curr[j] = max(M_prev[j] + gap_open + gap_extend, Ix_prev[j] + gap_extend)
+      Iy_curr[j] = max(M_curr[j - 1] + gap_open + gap_extend, Iy_curr[j - 1] + gap_extend)
+      sub = match_score if ai == seq_b[j - 1] else mismatch_score
+      M_curr[j] = max(M_prev[j - 1], Ix_prev[j - 1], Iy_prev[j - 1]) + sub
+    M_prev, M_curr = M_curr, M_prev
+    Ix_prev, Ix_curr = Ix_curr, Ix_prev
+    Iy_prev, Iy_curr = Iy_curr, Iy_prev
+
+  return max(M_prev[m], Ix_prev[m], Iy_prev[m])
+
+
 # ---------------------------------------------------------------------------
-# 2. Myers bit-vector Levenshtein edit distance (multi-word uint64)
+# 2. Edit distance: naive Wagner-Fischer DP vs. Myers 64-bit bit-vector
 # ---------------------------------------------------------------------------
+
+
+@par.jit
+def edit_distance_dp(pattern, text):
+  """Textbook 2-row Wagner-Fischer Levenshtein edit distance in ``O(len(pattern) * len(text))``.
+
+  Simple, idiomatic loop implementation to contrast against ``myers_edit_distance``.
+  """
+  m, n = len(pattern), len(text)
+  prev = np.arange(n + 1, dtype=np.int64)
+  curr = np.empty(n + 1, dtype=np.int64)
+  for i in range(1, m + 1):
+    curr[0] = i
+    pi = pattern[i - 1]
+    for j in range(1, n + 1):
+      cost = 0 if pi == text[j - 1] else 1
+      curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+    prev, curr = curr, prev
+  return prev[n]
 
 
 @par.jit
@@ -441,6 +493,23 @@ def batched_kabsch_rmsd(P_batch, Q_ref):
     return np.sqrt(np.mean(np.sum(diff * diff, axis=1)))
 
   return par.map(rmsd_one, P_batch)
+
+
+@par.jit
+def batched_kabsch_rmsd_loop(P_batch, Q_ref):
+  """Naive sequential loop over structures calling ``kabsch_rmsd``."""
+  n = len(P_batch)
+  out = np.empty(n, dtype=np.float64)
+  for i in range(n):
+    rmsd, _, _ = kabsch_rmsd(P_batch[i], Q_ref)
+    out[i] = rmsd
+  return out
+
+
+@par.jit
+def batched_kabsch_rmsd_comp(P_batch, Q_ref):
+  """Idiomatic list comprehension over structures calling ``kabsch_rmsd``."""
+  return np.array([kabsch_rmsd(P, Q_ref)[0] for P in P_batch])
 
 
 # ---------------------------------------------------------------------------
