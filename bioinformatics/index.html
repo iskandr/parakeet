@@ -1728,9 +1728,11 @@ enum members, Parakeet provides two lightweight categorical encoders:</p>
 <a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="n">encode_read</span><span class="p">,</span> <span class="n">reads</span><span class="p">,</span> <span class="n">quals</span><span class="p">)</span>
 </code></pre></div>
 <h2 id="2-single-pass-multi-channel-alignment-pileup">2. Single-pass multi-channel alignment pileup<a class="headerlink" href="#2-single-pass-multi-channel-alignment-pileup" title="Permanent link">&para;</a></h2>
-<p>All six <code>par.scatter_add</code> channels (A/C/G/T counts, Phred quality sum, reverse
-strand count) share <code>ref_pos</code>, so scatter fusion merges them into one
-thread-privatized pass (<code>IndexScatter: 6 → 1</code>):</p>
+<p>You can write a 6-channel pileup either as six declarative <code>par.scatter_add</code>
+calls—which scatter fusion merges into one thread-privatized pass
+(<code>IndexScatter: 6 → 1</code>)—or as the naive single <code>for</code> loop most people write
+first (<code>pileup_loop</code>). Both compile cleanly to native code without Python
+interpreter overhead:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">single_pass_pileup</span><span class="p">(</span><span class="n">ref_pos</span><span class="p">,</span> <span class="n">base_code</span><span class="p">,</span> <span class="n">phred_q</span><span class="p">,</span> <span class="n">is_rev</span><span class="p">,</span> <span class="n">contig_len</span><span class="p">):</span>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="sd">"""Accumulate A/C/G/T counts, quality sums, and reverse-strand counts across</span>
@@ -1743,11 +1745,45 @@ thread-privatized pass (<code>IndexScatter: 6 → 1</code>):</p>
 <a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>  <span class="n">qual_sum</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">ref_pos</span><span class="p">,</span> <span class="n">phred_q</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span>
 <a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>  <span class="n">rev_cnt</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">ref_pos</span><span class="p">,</span> <span class="n">is_rev</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span>
 <a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>  <span class="k">return</span> <span class="n">cnt_a</span><span class="p">,</span> <span class="n">cnt_c</span><span class="p">,</span> <span class="n">cnt_g</span><span class="p">,</span> <span class="n">cnt_t</span><span class="p">,</span> <span class="n">qual_sum</span><span class="p">,</span> <span class="n">rev_cnt</span>
+<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>
+<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>
+<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="k">def</span><span class="w"> </span><span class="nf">pileup_loop</span><span class="p">(</span><span class="n">ref_pos</span><span class="p">,</span> <span class="n">base_code</span><span class="p">,</span> <span class="n">phred_q</span><span class="p">,</span> <span class="n">is_rev</span><span class="p">,</span> <span class="n">contig_len</span><span class="p">):</span>
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a><span class="w">  </span><span class="sd">"""Naive single-loop 6-channel BAM pileup (the first way most people write it)."""</span>
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>  <span class="n">cnt_a</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>  <span class="n">cnt_c</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>  <span class="n">cnt_g</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>  <span class="n">cnt_t</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>  <span class="n">qual_sum</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>  <span class="n">rev_cnt</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">contig_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>  <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">ref_pos</span><span class="p">)):</span>
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>    <span class="n">p</span> <span class="o">=</span> <span class="n">ref_pos</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>    <span class="n">b</span> <span class="o">=</span> <span class="n">base_code</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>    <span class="k">if</span> <span class="n">b</span> <span class="o">==</span> <span class="n">A</span><span class="p">:</span>
+<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>      <span class="n">cnt_a</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+<a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a>    <span class="k">elif</span> <span class="n">b</span> <span class="o">==</span> <span class="n">C</span><span class="p">:</span>
+<a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a>      <span class="n">cnt_c</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+<a id="__codelineno-2-31" name="__codelineno-2-31" href="#__codelineno-2-31"></a>    <span class="k">elif</span> <span class="n">b</span> <span class="o">==</span> <span class="n">G</span><span class="p">:</span>
+<a id="__codelineno-2-32" name="__codelineno-2-32" href="#__codelineno-2-32"></a>      <span class="n">cnt_g</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+<a id="__codelineno-2-33" name="__codelineno-2-33" href="#__codelineno-2-33"></a>    <span class="k">elif</span> <span class="n">b</span> <span class="o">==</span> <span class="n">T</span><span class="p">:</span>
+<a id="__codelineno-2-34" name="__codelineno-2-34" href="#__codelineno-2-34"></a>      <span class="n">cnt_t</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+<a id="__codelineno-2-35" name="__codelineno-2-35" href="#__codelineno-2-35"></a>    <span class="n">qual_sum</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">+=</span> <span class="n">phred_q</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+<a id="__codelineno-2-36" name="__codelineno-2-36" href="#__codelineno-2-36"></a>    <span class="n">rev_cnt</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">+=</span> <span class="n">is_rev</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+<a id="__codelineno-2-37" name="__codelineno-2-37" href="#__codelineno-2-37"></a>  <span class="k">return</span> <span class="n">cnt_a</span><span class="p">,</span> <span class="n">cnt_c</span><span class="p">,</span> <span class="n">cnt_g</span><span class="p">,</span> <span class="n">cnt_t</span><span class="p">,</span> <span class="n">qual_sum</span><span class="p">,</span> <span class="n">rev_cnt</span>
 </code></pre></div>
 <h2 id="3-2048-bit-morgan-fingerprint-tanimoto-screening">3. 2048-bit Morgan fingerprint Tanimoto screening<a class="headerlink" href="#3-2048-bit-morgan-fingerprint-tanimoto-screening" title="Permanent link">&para;</a></h2>
-<p>Compares query fingerprints <code>(N, 32)</code> against a library <code>(M, 32)</code> of packed
-<code>uint64</code> bitvectors using <code>par.popcount</code>, <code>par.allpairs</code>, and an ordered
-<code>par.fold</code> (preserving first-index ties without allocating an <code>N × M</code> matrix):</p>
+<p>Three ways to express exact Tanimoto 1-NN over 2048-bit fingerprints, from the
+most naive broadcasting expression to packed 64-bit POPCNT:</p>
+<ul>
+<li><strong><code>tanimoto_nearest_hit</code></strong> (fastest): <code>par.popcount</code> + <code>par.allpairs</code> +
+  ordered <code>par.fold</code> over packed <code>(N, 32)</code> <code>uint64</code> words with zero <code>N × M</code>
+  materialization.</li>
+<li><strong><code>tanimoto_nearest_hit_numpy</code></strong> (most idiomatic): five lines of plain NumPy
+  broadcasting <code>(q[:, None, :] &amp; lib[None, :, :]).sum(-1)</code> over unpacked bit
+  arrays, zero bit-packing required.</li>
+<li><strong><code>tanimoto_nearest_hit_loop</code></strong> (naive nested loop): straightforward triple
+  <code>for</code> loop over queries, library compounds, and 64-bit words.</li>
+</ul>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">BestHit</span><span class="p">(</span><span class="n">NamedTuple</span><span class="p">):</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>  <span class="n">sim</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span>
 <a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="n">index</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span>
@@ -1769,6 +1805,44 @@ thread-privatized pass (<code>IndexScatter: 6 → 1</code>):</p>
 <a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a>  <span class="n">denom</span> <span class="o">=</span> <span class="n">pop_q</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span> <span class="o">+</span> <span class="n">pop_l</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">inter</span>
 <a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a>  <span class="n">sim</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">denom</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span> <span class="n">inter</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="o">/</span> <span class="n">np</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">denom</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mf">0.0</span><span class="p">))</span>
 <a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">fold</span><span class="p">(</span><span class="n">BestHit</span><span class="p">,</span> <span class="n">better_hit</span><span class="p">,</span> <span class="n">sim</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">indexed</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">emit</span><span class="o">=</span><span class="k">lambda</span> <span class="n">hit</span><span class="p">:</span> <span class="n">hit</span><span class="o">.</span><span class="n">index</span><span class="p">)</span>
+<a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a>
+<a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a>
+<a id="__codelineno-3-24" name="__codelineno-3-24" href="#__codelineno-3-24"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanimoto_nearest_hit_numpy</span><span class="p">(</span><span class="n">queries_bits</span><span class="p">,</span> <span class="n">library_bits</span><span class="p">):</span>
+<a id="__codelineno-3-26" name="__codelineno-3-26" href="#__codelineno-3-26"></a><span class="w">  </span><span class="sd">"""Naive broadcasting NumPy Tanimoto 1-NN over unpacked boolean/uint8 fingerprints.</span>
+<a id="__codelineno-3-27" name="__codelineno-3-27" href="#__codelineno-3-27"></a>
+<a id="__codelineno-3-28" name="__codelineno-3-28" href="#__codelineno-3-28"></a><span class="sd">  Zero bit-packing or ``par.popcount``: expresses intersection / union directly</span>
+<a id="__codelineno-3-29" name="__codelineno-3-29" href="#__codelineno-3-29"></a><span class="sd">  via NumPy broadcasting over ``(N, B)`` and ``(M, B)`` bit arrays.</span>
+<a id="__codelineno-3-30" name="__codelineno-3-30" href="#__codelineno-3-30"></a><span class="sd">  """</span>
+<a id="__codelineno-3-31" name="__codelineno-3-31" href="#__codelineno-3-31"></a>  <span class="n">q</span> <span class="o">=</span> <span class="n">queries_bits</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span>
+<a id="__codelineno-3-32" name="__codelineno-3-32" href="#__codelineno-3-32"></a>  <span class="n">lib</span> <span class="o">=</span> <span class="n">library_bits</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
+<a id="__codelineno-3-33" name="__codelineno-3-33" href="#__codelineno-3-33"></a>  <span class="n">inter</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">q</span> <span class="o">&amp;</span> <span class="n">lib</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<a id="__codelineno-3-34" name="__codelineno-3-34" href="#__codelineno-3-34"></a>  <span class="n">uni</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">q</span> <span class="o">|</span> <span class="n">lib</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<a id="__codelineno-3-35" name="__codelineno-3-35" href="#__codelineno-3-35"></a>  <span class="n">sim</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uni</span> <span class="o">&gt;</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mf">0.0</span><span class="p">),</span> <span class="n">inter</span> <span class="o">/</span> <span class="n">np</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">uni</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mf">1.0</span><span class="p">)),</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mf">0.0</span><span class="p">))</span>
+<a id="__codelineno-3-36" name="__codelineno-3-36" href="#__codelineno-3-36"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">sim</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<a id="__codelineno-3-37" name="__codelineno-3-37" href="#__codelineno-3-37"></a>
+<a id="__codelineno-3-38" name="__codelineno-3-38" href="#__codelineno-3-38"></a>
+<a id="__codelineno-3-39" name="__codelineno-3-39" href="#__codelineno-3-39"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-3-40" name="__codelineno-3-40" href="#__codelineno-3-40"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanimoto_nearest_hit_loop</span><span class="p">(</span><span class="n">queries</span><span class="p">,</span> <span class="n">library</span><span class="p">):</span>
+<a id="__codelineno-3-41" name="__codelineno-3-41" href="#__codelineno-3-41"></a><span class="w">  </span><span class="sd">"""Naive nested loop over packed uint64 fingerprints using ``par.popcount``."""</span>
+<a id="__codelineno-3-42" name="__codelineno-3-42" href="#__codelineno-3-42"></a>  <span class="n">nq</span><span class="p">,</span> <span class="n">nw</span> <span class="o">=</span> <span class="n">queries</span><span class="o">.</span><span class="n">shape</span>
+<a id="__codelineno-3-43" name="__codelineno-3-43" href="#__codelineno-3-43"></a>  <span class="n">nl</span> <span class="o">=</span> <span class="n">library</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+<a id="__codelineno-3-44" name="__codelineno-3-44" href="#__codelineno-3-44"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="n">nq</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<a id="__codelineno-3-45" name="__codelineno-3-45" href="#__codelineno-3-45"></a>  <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">nq</span><span class="p">):</span>
+<a id="__codelineno-3-46" name="__codelineno-3-46" href="#__codelineno-3-46"></a>    <span class="n">best_sim</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="o">-</span><span class="mf">1.0</span><span class="p">)</span>
+<a id="__codelineno-3-47" name="__codelineno-3-47" href="#__codelineno-3-47"></a>    <span class="n">best_j</span> <span class="o">=</span> <span class="mi">0</span>
+<a id="__codelineno-3-48" name="__codelineno-3-48" href="#__codelineno-3-48"></a>    <span class="k">for</span> <span class="n">j</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">nl</span><span class="p">):</span>
+<a id="__codelineno-3-49" name="__codelineno-3-49" href="#__codelineno-3-49"></a>      <span class="n">inter</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+<a id="__codelineno-3-50" name="__codelineno-3-50" href="#__codelineno-3-50"></a>      <span class="n">uni</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+<a id="__codelineno-3-51" name="__codelineno-3-51" href="#__codelineno-3-51"></a>      <span class="k">for</span> <span class="n">w</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">nw</span><span class="p">):</span>
+<a id="__codelineno-3-52" name="__codelineno-3-52" href="#__codelineno-3-52"></a>        <span class="n">inter</span> <span class="o">+=</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">popcount</span><span class="p">(</span><span class="n">queries</span><span class="p">[</span><span class="n">i</span><span class="p">,</span> <span class="n">w</span><span class="p">]</span> <span class="o">&amp;</span> <span class="n">library</span><span class="p">[</span><span class="n">j</span><span class="p">,</span> <span class="n">w</span><span class="p">]))</span>
+<a id="__codelineno-3-53" name="__codelineno-3-53" href="#__codelineno-3-53"></a>        <span class="n">uni</span> <span class="o">+=</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">popcount</span><span class="p">(</span><span class="n">queries</span><span class="p">[</span><span class="n">i</span><span class="p">,</span> <span class="n">w</span><span class="p">]</span> <span class="o">|</span> <span class="n">library</span><span class="p">[</span><span class="n">j</span><span class="p">,</span> <span class="n">w</span><span class="p">]))</span>
+<a id="__codelineno-3-54" name="__codelineno-3-54" href="#__codelineno-3-54"></a>      <span class="n">sim</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="n">inter</span><span class="p">)</span> <span class="o">/</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="n">uni</span><span class="p">)</span> <span class="k">if</span> <span class="n">uni</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mf">0.0</span><span class="p">)</span>
+<a id="__codelineno-3-55" name="__codelineno-3-55" href="#__codelineno-3-55"></a>      <span class="k">if</span> <span class="n">sim</span> <span class="o">&gt;</span> <span class="n">best_sim</span><span class="p">:</span>
+<a id="__codelineno-3-56" name="__codelineno-3-56" href="#__codelineno-3-56"></a>        <span class="n">best_sim</span> <span class="o">=</span> <span class="n">sim</span>
+<a id="__codelineno-3-57" name="__codelineno-3-57" href="#__codelineno-3-57"></a>        <span class="n">best_j</span> <span class="o">=</span> <span class="n">j</span>
+<a id="__codelineno-3-58" name="__codelineno-3-58" href="#__codelineno-3-58"></a>    <span class="n">out</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">=</span> <span class="n">best_j</span>
+<a id="__codelineno-3-59" name="__codelineno-3-59" href="#__codelineno-3-59"></a>  <span class="k">return</span> <span class="n">out</span>
 </code></pre></div>
 <h2 id="4-3d-protein-coordinate-rbf-message-passing">4. 3D protein coordinate RBF message passing<a class="headerlink" href="#4-3d-protein-coordinate-rbf-message-passing" title="Permanent link">&para;</a></h2>
 <p>Pairwise radial-basis-function smoothing over 3D residue coordinates <code>(N, 3)</code>
@@ -1840,25 +1914,25 @@ exponential recurrences rewrite automatically into
 <h2 id="6-classic-sequence-structural-algorithms">6. Classic sequence &amp; structural algorithms<a class="headerlink" href="#6-classic-sequence-structural-algorithms" title="Permanent link">&para;</a></h2>
 <p><a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py"><code>examples/bio_algorithms.py</code></a>
 implements seven textbook algorithms in compiled Python/NumPy
-(<a href="../release-benchmarks/#bioinformatics-and-structural-biology-24-core-amd-epyc">see head-to-head timings</a>):</p>
+(<a href="../release-benchmarks/#bioinformatics-and-structural-biology-32-core-cpu">see head-to-head timings</a>):</p>
 <table>
 <thead>
 <tr>
 <th>Algorithm</th>
-<th>Function</th>
+<th>Functions (idiomatic / optimized)</th>
 <th>Key Parakeet mechanisms</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>3-state affine-gap Gotoh + traceback</td>
-<td><code>gotoh_global_align</code></td>
-<td><code>M</code>/<code>Ix</code>/<code>Iy</code> DP tables, packed traceback, local growable CIGAR lists</td>
+<td>3-state affine-gap Gotoh</td>
+<td><code>gotoh_score_naive</code>, <code>gotoh_global_align</code></td>
+<td>Two-row score-only DP vs. full traceback tables &amp; local growable CIGAR lists</td>
 </tr>
 <tr>
-<td>Multi-word Myers bit-vector edit distance</td>
-<td><code>myers_edit_distance</code></td>
-<td>64-bit <code>uint64</code> bit-parallel blocks (<code>Pv</code>, <code>Mv</code>, <code>Peq</code>)</td>
+<td>Levenshtein edit distance</td>
+<td><code>edit_distance_dp</code>, <code>myers_edit_distance</code></td>
+<td>Naive 2-row Wagner–Fischer DP vs. 64-bit multi-word Myers bit-vector (<code>Pv</code>, <code>Mv</code>, <code>Peq</code>)</td>
 </tr>
 <tr>
 <td><code>O(N)</code> monotone-deque minimizer sketch</td>
@@ -1882,8 +1956,8 @@ implements seven textbook algorithms in compiled Python/NumPy
 </tr>
 <tr>
 <td>Kabsch 3D superposition &amp; RMSD</td>
-<td><code>kabsch_rmsd</code>, <code>batched_kabsch_rmsd</code></td>
-<td>Compiled <code>np.linalg.svd</code> + <code>det</code> (reflection-corrected) inside <code>par.parfor</code>, zero external LAPACK</td>
+<td><code>batched_kabsch_rmsd_loop</code>, <code>batched_kabsch_rmsd_comp</code>, <code>batched_kabsch_rmsd</code></td>
+<td>Naive loop, list comprehension, and <code>par.map</code> over compiled <code>np.linalg.svd</code> + <code>det</code></td>
 </tr>
 </tbody>
 </table>
