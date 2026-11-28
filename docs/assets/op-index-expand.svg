@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 232" width="680" height="232" role="img" aria-label="IndexExpand traversal contour: two-pass count, prefix offsets, and parallel 1-to-K ragged emit">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="231" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexExpand — Two-Pass 1-to-K Ragged Emission</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Pass 1 counts outputs and scans CSR offsets; Pass 2 emits each slice in parallel.</text>
+<text x="24.0" y="72.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#475569">PASS 1:  COUNT cᵢ = count_fn(i)   →   PREFIX SUM  offsets = [0, 2, 2, 5, 6]</text>
+<rect x="34.0" y="82.0" width="132.0" height="32.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="100.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3" font-weight="600" fill="#245744">i=0  →  c=2  (off=0)</text>
+<rect x="194.0" y="82.0" width="132.0" height="32.0" rx="4" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.1"/>
+<text x="260.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3" font-weight="600" fill="#64748b">i=1  →  c=0  (off=2)</text>
+<rect x="354.0" y="82.0" width="132.0" height="32.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="420.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3" font-weight="600" fill="#245744">i=2  →  c=3  (off=2)</text>
+<rect x="514.0" y="82.0" width="132.0" height="32.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="580.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3" font-weight="600" fill="#245744">i=3  →  c=1  (off=5)</text>
+<line x1="100.0" y1="114.0" x2="88.0" y2="162.0" stroke="#245744" stroke-width="1.2" marker-end="url(#arr)"/>
+<rect x="40.0" y="164.0" width="96.0" height="28.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="88.0" y="181.3" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#245744">e(0, 0)</text>
+<line x1="100.0" y1="114.0" x2="189.0" y2="162.0" stroke="#245744" stroke-width="1.2" marker-end="url(#arr)"/>
+<rect x="141.0" y="164.0" width="96.0" height="28.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="189.0" y="181.3" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#245744">e(0, 1)</text>
+<line x1="420.0" y1="114.0" x2="290.0" y2="162.0" stroke="#176083" stroke-width="1.2" marker-end="url(#arr)"/>
+<rect x="242.0" y="164.0" width="96.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="290.0" y="181.3" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#176083">e(2, 0)</text>
+<line x1="420.0" y1="114.0" x2="391.0" y2="162.0" stroke="#176083" stroke-width="1.2" marker-end="url(#arr)"/>
+<rect x="343.0" y="164.0" width="96.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="391.0" y="181.3" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#176083">e(2, 1)</text>
+<line x1="420.0" y1="114.0" x2="492.0" y2="162.0" stroke="#176083" stroke-width="1.2" marker-end="url(#arr)"/>
+<rect x="444.0" y="164.0" width="96.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="492.0" y="181.3" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#176083">e(2, 2)</text>
+<line x1="580.0" y1="114.0" x2="593.0" y2="162.0" stroke="#92400e" stroke-width="1.2" marker-end="url(#arr)"/>
+<rect x="545.0" y="164.0" width="96.0" height="28.0" rx="4" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="593.0" y="181.3" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#92400e">e(3, 0)</text>
+<text x="340.0" y="212.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">PASS 2: PARALLEL EMIT emit_fn(i, k) → RaggedArray(values, offsets)  (generalizes Filter)</text>
+</svg>

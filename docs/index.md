@@ -126,6 +126,23 @@ arrays; `_loop` compiles to a single sequential C loop:
 --8 < --"examples/tanh_rescale.py:tanh_rescale_four_ways"
 ```
 
+## Origins & research lineage
+
+Parakeet grew out of research at NYU Courant introduced in the
+[USENIX HotPar '12 paper](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
+(*Parakeet: A Just-In-Time Parallel Accelerator for Python*) and early
+[PyData Boston '13](https://vimeo.com/73895275) and
+[PyData NYC '13](https://vimeo.com/79556629) talks, and formalized in two NYU
+PhD theses:
+[Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) on
+locality optimization and tiling over data-parallel operator trees, and
+[Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)
+on runtime type specialization and algebraic fusion. Its central thesis is still
+the same: **keep array code in algebraic operator form until the very last
+lowering step**, so fusion, cache/GPU tiling, and automatic differentiation are
+simple algebraic rewrites instead of fragile C-loop analyses. See
+[Design, boundaries, and history](philosophy.md#origins-and-research-lineage).
+
 ## Where to go next
 
 * **New to Parakeet?** Follow [Getting started](quickstart.md) — five minutes

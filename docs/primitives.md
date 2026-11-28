@@ -15,9 +15,13 @@ or Fortran. The bottleneck shows up when you **compose** operations:
 
 Traditional compilers lower array code straight into nested C `for`-loops and
 then try to *re-discover* parallelism, associativity, and cache reuse through
-fragile loop-nest dependence analysis. Following the NYU Parakeet theses
-([Rubinsteyn 2014](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf),
-[Hielscher 2013](https://cs.nyu.edu/media/publications/eric_h.pdf)), Parakeet
+fragile loop-nest dependence analysis. Introduced at
+[USENIX HotPar '12](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
+and in the [PyData Boston '13](https://vimeo.com/73895275) and
+[PyData NYC '13](https://vimeo.com/79556629) talks—and formalized in the NYU
+PhD theses of
+[Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) and
+[Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)—Parakeet
 does the opposite: **it keeps array programs in algebraic operator form until
 the final lowering step.** Because independence, associativity, and data reuse
 stay explicit in the IR, fusion, cache/GPU tiling, and differentiation become
@@ -62,100 +66,176 @@ without a single special case for broadcasting or transposes.
 
 ---
 
-## From Python and `par.*` to the eight primitives
+## Why this exact set of core operators? {#why-this-set}
 
 Everything you write in NumPy, Python, or `par.*` lowers into **seven source
-primitives** (grouped below into six families, with `IndexFilter` and
-`IndexExpand` sharing the dynamic-length card), and the locality optimizer adds
-an **eighth (`IndexTile`)** when blocking reductions for CPU cache or GPU shared
-memory:
+primitives** (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`,
+`IndexExpand`, `IndexScatter`, `IndexWavefront`), and the locality optimizer
+introduces an **eighth (`IndexTile`)** when blocking reductions for cache or
+GPU shared memory.
 
-<div class="pk-prim-grid" markdown>
+This set is not arbitrary—it partitions array computation by **data-dependence
+topology** (which coordinates depend on which) and **output cardinality**
+(1-to-1, N-to-1, 1-to-K, or irregular writes). Several primitives *can* be
+defined mathematically in terms of others, and Parakeet keeps them distinct
+strictly when doing so unlocks a cleaner algebraic rewrite or lower memory
+footprint:
 
-<div class="pk-prim-card" id="map" markdown>
-<div class="pk-prim-head"><strong><code>IndexMap</code></strong> · independent N-D grid</div>
+| Primitive | Dependence & output shape | Can it be defined via another primitive? | Why Parakeet keeps it distinct |
+|---|---|---|---|
+| `IndexMap` | 0 dependencies · 1-to-1 N-D grid | Bijective `IndexScatter` (or 1D `IndexExpand` with `cᵢ = 1`) | Expresses pure shape-preserving parallelism directly for vertical & sibling fusion |
+| `IndexReduce` | N-to-1 collapse along axes | Mathematically the final element of `IndexScan` | Discarding intermediate prefixes enables `O(1)` register accumulators, unordered tree reductions, and cache/SRAM tiling |
+| `IndexScan` | 1D causal prefix chain (`0..i`) | **Irreducible** to `IndexMap` without `O(N²)` work | Captures all linear recurrences (`cumsum`, EMA, IIR, Mamba-2) with 3-stage parallel scans and Law 4 chunked GEMMs |
+| `IndexFilter` | Boolean compaction (`K ≤ N`) | **Special case of `IndexExpand`** with count `cᵢ ∈ {0, 1}` | Boolean predicates enable `Filter ∘ Filter` conjunction (`p ∧ q`) and zero-allocation `Filter ∘ Reduce` guarded loops |
+| `IndexExpand` | Variable 1-to-K ragged fan-out | **Irreducible** to fixed-shape `IndexMap` | Lock-free two-pass count → prefix-sum → emit for `RaggedArray` outputs (tokenizers, CIGAR expansion, sparse pairs) |
+| `IndexScatter` | Data-dependent colliding writes | **Irreducible** without `O(N·B)` dense indicator matrix | Algebraic transpose (adjoint) of gather `x[idx]`; compiles to CPU privatized histograms and GPU atomics |
+| `IndexWavefront` | Multi-axis causal recurrences | **Irreducible** to `IndexMap` or 1D `IndexScan` | Schedules anti-diagonal hyperplanes in parallel with `O(M)` rolling memory instead of `O(M·N)` DP tables |
+| `IndexTile` | Blocked `Map(Reduce)` schedule | **Derived** by the optimizer over `IndexMap` + `IndexReduce` | Makes cache/SRAM staging and hardware matrix units explicit in one target-independent IR |
 
-Evaluates a pure body independently at every coordinate of an N-D box. Vertical
-chains collapse (`np.tanh(x * a) + b`), sibling maps merge (`sin(x), cos(x)`),
-and nested maps flatten into one parallel grid.
+---
+
+## The eight operators: traversal, generation, and contours {#the-eight-operators}
+
+### 1. `IndexMap` — independent N-D grid {#map}
+
+Evaluates a pure body independently at every coordinate of an N-D box. Because
+there are zero inter-cell dependencies, all coordinates sit on contour `t = 0`:
+vertical chains collapse (`np.tanh(x * a) + b`), sibling maps merge
+(`sin(x), cos(x)`), and nested maps flatten into one parallel grid.
 
 * **NumPy / Python:** ufuncs, broadcasting, slices, `np.where`, comprehensions, `@` / `einsum` outer grid
 * **`par.*`:** `par.map`, `par.each`, `par.imap`, `par.allpairs`, `par.outer_map`, `par.parfor`
-</div>
 
-<div class="pk-prim-card" id="reduce-and-fold" markdown>
-<div class="pk-prim-head"><strong><code>IndexReduce</code></strong> · reductions &amp; ordered folds</div>
+<figure markdown="span">
+  ![IndexMap traversal and generation contour: independent parallel N-D grid](assets/op-index-map.svg)
+  <figcaption><strong>Figure 2.</strong> <code>IndexMap</code>: every coordinate <code>(i, j)</code> sits on the same parallel wave (<code>t = 0</code>) and generates <code>out[i, j]</code> independently.</figcaption>
+</figure>
+
+### 2. `IndexReduce` — axis collapse & ordered folds {#reduce-and-fold}
 
 Combines values across a reduction box into scalar accumulators. Associative
 combiners (`+`, `*`, `min`, `max`, bitwise ops) split across threads and SIMD
-lanes; structured `Carry` state (`argmin`, Welford variance, `par.fold`) merges
-in strict left-to-right order so ties and NaNs stay exact.
+lanes in an `O(log K)` binary reduction tree; structured `Carry` state
+(`argmin`, Welford variance, `par.fold`) streams in `O(1)` registers and merges
+tiles in strict left-to-right order so first-index ties and NaNs stay exact.
 
 * **NumPy / Python:** `sum`, `prod`, `min`, `max`, `mean`, `var`, `argmin`, `argmax`, inner dot of `@` / `einsum`
 * **`par.*`:** `par.reduce`, `par.ireduce`, `par.fold`, `par.topk_fold`
-</div>
 
-<div class="pk-prim-card" id="scan" markdown>
-<div class="pk-prim-head"><strong><code>IndexScan</code></strong> · running prefixes &amp; recurrences</div>
+<figure markdown="span">
+  ![IndexReduce traversal contour: parallel binary reduction tree vs ordered left-to-right carry](assets/op-index-reduce.svg)
+  <figcaption><strong>Figure 3.</strong> <code>IndexReduce</code>: associative combiners collapse in an <code>O(log K)</code> parallel tree (left), while ordered <code>Carry</code> folds merge left-to-right to preserve exact tie and NaN semantics (right).</figcaption>
+</figure>
 
-Computes running prefixes via a 3-stage parallel chunk scan. Consumer maps fuse
-directly into `emit` (`np.cumsum(x) * 2 + 1` in one pass), and affine/bilinear
-`for t:` loops rewrite via [Law 4 chunkwise duality](algebra.md#law-4-chunkwise-state-space-duality).
+### 3. `IndexScan` — running prefixes & recurrences {#scan}
+
+Computes running prefixes `y[i] = x₀ ⊕ … ⊕ xᵢ` along an axis. Associative
+combiners execute as a 3-stage parallel chunk scan (local scan → chunk-totals
+scan → parallel offset add), consumer maps fuse directly into `emit`
+(`np.cumsum(x) * 2 + 1` in one pass), and affine/bilinear `for t:` loops
+rewrite via [Law 4 chunkwise duality](algebra.md#law-4-chunkwise-state-space-duality).
 
 * **NumPy / Python:** `np.cumsum`, `np.cumprod`, affine/bilinear `for t in range(T):` loops
 * **`par.*`:** `par.scan`
-</div>
 
-<div class="pk-prim-card" id="filter-and-expand" markdown>
-<div class="pk-prim-head"><strong><code>IndexFilter</code> &amp; <code>IndexExpand</code></strong> · compaction &amp; ragged emission</div>
+<figure markdown="span">
+  ![IndexScan traversal contour: causal prefix chain and 3-stage parallel chunk scan](assets/op-index-scan.svg)
+  <figcaption><strong>Figure 4.</strong> <code>IndexScan</code>: logical left-to-right prefix dependence executes via a 3-stage parallel chunk scan (or Law 4 chunked GEMMs for affine/bilinear recurrences).</figcaption>
+</figure>
 
-Compacts sparse or variable-length outputs without serial locks. Chained
-filters merge (`x[p][q]`), `Filter` + `Reduce` collapses into a guarded
-zero-allocation loop (`np.sum(x[x > 0])`), and `IndexExpand` emits `RaggedArray`s
-in two passes (count → prefix sum → emit).
+### 4. `IndexFilter` — boolean predicate compaction {#filter-and-expand}
 
-* **NumPy / Python:** boolean masks `x[mask]`, `np.nonzero`, `np.flatnonzero`
-* **`par.*`:** `par.filter`, `par.filter_reduce`, `par.split_bytes`, `par.flatmap`, `par.filter_pairs`
-</div>
+Evaluates a boolean predicate `pred(i) ∈ {0, 1}` across an index domain,
+computes destination positions via prefix sum, and compacts kept items into a
+dense output of length `K ≤ N`. Although mathematically a `0/1` special case of
+`IndexExpand`, keeping `IndexFilter` explicit lets the optimizer fuse chained
+filters (`Filter ∘ Filter → p ∧ q`) and collapse `Filter ∘ Reduce`
+(`np.sum(x[x > 0])`) into a zero-allocation guarded loop.
 
-<div class="pk-prim-card" id="scatter" markdown>
-<div class="pk-prim-head"><strong><code>IndexScatter</code></strong> · keyed histograms &amp; bin updates</div>
+* **NumPy / Python:** boolean masks `x[mask]`, `np.nonzero`, `np.flatnonzero`, delimiter splitting
+* **`par.*`:** `par.filter`, `par.filter_reduce`, `par.split_bytes`
 
-Accumulates associatively into indexed bins. Sibling histograms sharing an
-index array merge into one pass, lower to thread-privatized bins on CPU and
-atomics on GPU, and differentiate to a gather (`g[idx]`) under `par.grad`.
+<figure markdown="span">
+  ![IndexFilter traversal contour: boolean mask compacted in order via prefix offsets](assets/op-index-filter.svg)
+  <figcaption><strong>Figure 5.</strong> <code>IndexFilter</code>: evaluates <code>pred(i)</code> in parallel, computes compacted offsets via prefix sum, and writes only kept items in order.</figcaption>
+</figure>
+
+### 5. `IndexExpand` — two-pass 1-to-K ragged emission {#expand}
+
+Generalizes `IndexFilter` to arbitrary variable-length emission without locks or
+serial dynamic resizing: Pass 1 evaluates `count_fn(i) ≥ 0` in parallel and
+prefix-sums counts into CSR `offsets`; Pass 2 evaluates `emit_fn(i, k)` for
+`0 ≤ k < cᵢ` in parallel straight into a `RaggedArray(values, offsets)`.
+
+* **NumPy / Python:** variable-length expansion, sparse pair emission
+* **`par.*`:** `par.flatmap`, `par.filter_pairs`
+
+<figure markdown="span">
+  ![IndexExpand traversal contour: count, prefix offsets, and parallel 1-to-K ragged emission](assets/op-index-expand.svg)
+  <figcaption><strong>Figure 6.</strong> <code>IndexExpand</code>: two-pass lock-free 1-to-K expansion (count → CSR prefix offsets → parallel emit into <code>RaggedArray</code>).</figcaption>
+</figure>
+
+### 6. `IndexScatter` — data-dependent indexed accumulation {#scatter}
+
+Accumulates values associatively into data-dependent destination bins
+(`out[idx[i]] ⊕= val[i]`). `IndexScatter` is the algebraic transpose (adjoint)
+of gather (`x[idx]`) under `par.grad`. Sibling scatters sharing an index array
+merge into a single pass, lowering to thread-privatized histograms on CPU and
+parallel `atomicAdd` on CUDA GPUs.
 
 * **NumPy / Python:** `np.bincount`, `np.add.at`, `for i: out[idx[i]] += v`, inverted `[np.sum(v[idx == b]) for b in range(n)]`
 * **`par.*`:** `par.scatter_add`, `par.segmented_histogram2d`
-</div>
 
-<div class="pk-prim-card" id="wavefront" markdown>
-<div class="pk-prim-head"><strong><code>IndexWavefront</code></strong> · anti-diagonal 2D DP</div>
+<figure markdown="span">
+  ![IndexScatter traversal contour: irregular crossing writes folding into shared destination bins](assets/op-index-scatter.svg)
+  <figcaption><strong>Figure 7.</strong> <code>IndexScatter</code>: irregular data-dependent writes collide on target bins and fold via an associative <code>⊕</code> (privatized on CPU, atomic on GPU).</figcaption>
+</figure>
 
-Schedules 2D dynamic programming along parallel anti-diagonals in `O(M)`
-rolling memory whenever cell `(i, j)` depends on `(i−1, j)`, `(i, j−1)`, and
-`(i−1, j−1)`, avoiding full `M × N` DP table allocation.
+### 7. `IndexWavefront` — anti-diagonal hyperplane recurrences {#wavefront}
 
-* **NumPy / Python:** banded &amp; anti-diagonal 2D recurrences
+Schedules multi-axis dynamic programming recurrences along parallel
+anti-diagonals `d = i + j` in `O(M)` rolling memory whenever cell `(i, j)`
+depends on its causal neighbors `(i−1, j)`, `(i, j−1)`, and `(i−1, j−1)`—never
+allocating the full `M × N` DP table. Supports multi-field tuple / `NamedTuple`
+states (such as 3-state Gotoh affine-gap alignment), custom semirings, diagonal
+banding, and checkpointed reverse-mode AD (`par.soft_align`).
+
+**Generalizing wavefronts to 3D, 4D, and arbitrary recurrences:** Today,
+`par.wavefront` and `IndexWavefront` are specialized to **2D** grids with the
+3-neighbor `(top, left, diag)` stencil. The underlying geometry generalizes
+directly to **arbitrary rank `k ≥ 2`** and **general causal stencil cones**:
+for any set of non-negative causal offsets `Δ ∈ ℕᵏ \ {0}`, all cells on the
+`(k − 1)`-dimensional hyperplane `i₀ + i₁ + … + iₖ₋₁ = d` are mutually
+independent and execute in parallel, collapsing memory from `O(∏ Nⱼ)` to
+`O(w · ∏_{j>0} Nⱼ)` rolling slices (covering 3D multiple-sequence alignment,
+3D/4D Gauss-Seidel PDE sweeps, and general wavefront recurrences). This
+generalization is tracked in [Issue #116](https://github.com/iskandr/parakeet/issues/116).
+
+* **NumPy / Python:** banded & anti-diagonal 2D recurrences, semiring sequence alignment
 * **`par.*`:** `par.wavefront`, `par.batched_wavefront`, `par.soft_align`
-</div>
 
-<div class="pk-prim-card pk-prim-card--wide" id="tile" markdown>
-<div class="pk-prim-head"><strong><code>IndexTile</code></strong> · optimizer-emitted locality blocking</div>
+<figure markdown="span">
+  ![IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies](assets/op-index-wavefront.svg)
+  <figcaption><strong>Figure 8.</strong> <code>IndexWavefront</code>: sweeps diagonal contours <code>d = i + j</code> sequentially while running all cells on each diagonal in parallel using a 3-slot rolling ring buffer.</figcaption>
+</figure>
+
+### 8. `IndexTile` — optimizer-emitted locality blocking {#tile}
 
 Following [Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf),
-never written directly: middle-end passes rewrite `IndexMap` wrapping
-`IndexReduce` (`@`, `einsum`, 1-NN, attention, RBF) into nested `IndexTile`
-operators with explicit `TileStage` buffers—driving CPU L1/L2 cache blocking,
-`2×4` register jamming, GPU `__shared__` / `threadgroup` memory, Metal
-`simdgroup_matrix`, and CUDA TF32 `mma.sync` from one representation.
-</div>
+users never write `IndexTile` directly: middle-end passes rewrite `IndexMap`
+wrapping `IndexReduce` (`@`, `einsum`, 1-NN, attention, CCE, RBF) into nested
+`IndexTile` operators with explicit `TileStage` buffers—driving CPU L1/L2 cache
+blocking, `2×4` register jamming, GPU `__shared__` / `threadgroup` memory,
+Metal `simdgroup_matrix`, and CUDA TF32 `mma.sync` from one IR.
 
-</div>
+<figure markdown="span">
+  ![IndexTile traversal contour: coarse parallel output tiles with blocked K-strip SRAM staging](assets/op-index-tile.svg)
+  <figcaption><strong>Figure 9.</strong> <code>IndexTile</code>: partitions outputs into parallel tiles and streams K-strips through fast on-chip L1 cache or GPU shared memory.</figcaption>
+</figure>
 
 <figure markdown="span">
   ![Vertical, filter-reduce, and sibling fusion collapse memory passes](assets/diag-fusion.svg)
-  <figcaption><strong>Figure 2.</strong> Algebraic fusion collapses vertical chains, boolean filter-reductions, and sibling passes into single-pass loops with zero intermediate allocations.</figcaption>
+  <figcaption><strong>Figure 10.</strong> Algebraic fusion collapses vertical chains, boolean filter-reductions, and sibling passes into single-pass loops with zero intermediate allocations.</figcaption>
 </figure>
 
 ---
@@ -181,7 +261,7 @@ def causal_attention(q, k, v):
 
 <figure markdown="span">
   ![Causal attention compiled from 3 O(T^2) buffers to 1 tiled kernel with Law 5 block skipping](assets/diag-attention-tiling.svg)
-  <figcaption><strong>Figure 3.</strong> Causal attention compiled from naive NumPy into a single monoidally tiled kernel with Law 5 upper-triangular block skipping.</figcaption>
+  <figcaption><strong>Figure 11.</strong> Causal attention compiled from naive NumPy into a single monoidally tiled kernel with Law 5 upper-triangular block skipping.</figcaption>
 </figure>
 
 Three general passes transform this function:
@@ -262,7 +342,7 @@ def nearest(x, y):
 
 <figure markdown="span">
   ![Exact 1-NN streams 16x128 score tiles in L1/SRAM with left-to-right ordered carry merge](assets/diag-pairwise-1nn.svg)
-  <figcaption><strong>Figure 4.</strong> Exact 1-NN pairwise fold tiling streams 16×128 score tiles in L1/SRAM with ordered carry merges, eliminating the Q×R distance matrix.</figcaption>
+  <figcaption><strong>Figure 12.</strong> Exact 1-NN pairwise fold tiling streams 16×128 score tiles in L1/SRAM with ordered carry merges, eliminating the Q×R distance matrix.</figcaption>
 </figure>
 
 Indexification turns the 3D broadcast `delta` and squared sum `d2` directly
