@@ -1,15 +1,19 @@
 # Rewrite rules & thesis lineage
 
 This reference maps each algebraic rewrite to its compiler pass and shows how
-Parakeet 1.x builds on the two NYU PhD theses behind the original compiler:
+Parakeet 1.x builds on the original NYU research—first introduced at
+[USENIX HotPar '12](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
+and in the [PyData Boston '13](https://vimeo.com/73895275) and
+[PyData NYC '13](https://vimeo.com/79556629) talks, and formalized in two NYU
+PhD theses:
 
-* **[R]** [Alex Rubinsteyn](https://rubinsteyn.com/),
-  [*Runtime Compilation of Array-Oriented Python Programs*](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)
-  (NYU, 2014) — type specialization, data-parallel operators, and fusion rules.
 * **[H]** [Eric Hielscher](https://github.com/hielscher),
   [*Locality Optimization for Data Parallel Programs*](https://cs.nyu.edu/media/publications/eric_h.pdf)
   (NYU, 2013; [arXiv:1304.1835](https://arxiv.org/abs/1304.1835)) — cache/register
   tiling and loop interchange over operator trees.
+* **[R]** [Alex Rubinsteyn](https://rubinsteyn.com/),
+  [*Runtime Compilation of Array-Oriented Python Programs*](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)
+  (NYU, 2014) — type specialization, data-parallel operators, and fusion rules.
 
 *(For the cohesive conceptual story behind these passes, read
 [Operators & compilation walkthrough](primitives.md) and

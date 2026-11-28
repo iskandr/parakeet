@@ -20,16 +20,79 @@ and state-space models.
 
 ---
 
-## Semantic contract: real algebra vs. exact order
+## What does "monoidal" mean here? {#what-is-a-monoid}
 
-* **Associative rewrites** (parallel reductions, monoidal tiling, contraction
-  reassociation, chunkwise scans, privatized scatter-add) assume
-  real-arithmetic associativity: floating-point rounding may differ in the last
-  ULP relative to a left-to-right loop, just like NumPy's pairwise summation or
-  cuBLAS.
-* **Order-sensitive operations** (first-index ties and NaNs in
-  `argmin`/`argmax`, non-commutative `par.fold` merges, arbitrary user folds)
-  preserve **exact left-to-right merge order**.
+You will see the word **monoid** throughout Parakeet's optimizer ("monoidal
+tiling", "rescaled semiring monoids", `flash_monoid`, `monoid_lse`). Despite
+the abstract-algebra name, the idea is simple and concrete:
+
+A **monoid** `(S, ⊕, e)` is just three things:
+
+1. A **state** `S` (a scalar or a small tuple of numbers, like `(m, l, o)`).
+2. A **combine rule** `⊕` that merges two partial states and is **associative**:
+   `(a ⊕ b) ⊕ c = a ⊕ (b ⊕ c)` — meaning you can parenthesize and group chunks
+   in any tree without changing the mathematical answer.
+3. An **identity** `e` for empty chunks (`e ⊕ a = a ⊕ e = a`).
+
+**Why does associativity matter so much for compilers?** If a computation is a
+monoid, Parakeet does **not** have to scan an entire row sequentially or store
+a giant intermediate matrix first. Instead, it can cut a row or sequence into
+cache-sized tiles (or parallel CPU/GPU chunks), summarize each tile into a tiny
+register state `S`, and merge those tile summaries with `⊕`:
+
+| Workload | State `S` | Associative combine `⊕` | Identity `e` | Commutative? |
+|---|---|---|---|---|
+| `np.sum(x)` | `s` | `s₁ + s₂` | `0` | Yes |
+| `np.max(x)` | `m` | `max(m₁, m₂)` | `-∞` | Yes |
+| **Law 1:** Softmax attention / RBF | `(m, l, o)` | Rescaled merge: `m = max(m₁, m₂)`, rescale `l, o` by `exp(mᵢ − m)` | `(-∞, 0, 0)` | Yes |
+| **Law 4:** Linear recurrence (`s = a·s + b`) | `(a, b)` | Affine composition: `(a₂·a₁, a₂·b₁ + b₂)` | `(1, 0)` | **No** (left-to-right chunks) |
+| **Law 6:** Exact `argmin` / `par.fold` | `(best, idx)` | Keep left on `≤` tie (or first NaN) | Empty sentinel `⊥` (or user `init=`; semigroup seeded per chunk) | **No** (left-to-right chunks) |
+
+Notice the last two rows: **associativity does not require commutativity!**
+Affine composition `(a₂, b₂) ∘ (a₁, b₁)` and first-index `argmin` are *not*
+commutative (`a ⊕ b ≠ b ⊕ a`), yet because they are **associative**, Parakeet
+can still process chunks in parallel and merge chunk summaries in left-to-right
+order—getting full parallelism and `O(1)` scratch memory while preserving exact
+sequence and tie-breaking semantics.
+
+---
+
+## Assumptions Parakeet makes about your code {#assumptions}
+
+Compilers earn speed by transforming your code under a semantic contract. Here
+is every assumption Parakeet relies on that may differ subtly from naive
+left-to-right CPython execution:
+
+* **Floating-point reassociation (last-ULP differences):** IEEE 754 floating
+  point is not strictly associative (`(a + b) + c` can differ from
+  `a + (b + c)` in the last ULP). Parallel reductions, Law 1 monoidal tiling,
+  Law 3 contraction reassociation, Law 4 chunkwise scans, and privatized
+  `IndexScatter` assume real-arithmetic associativity—the same trade-off made
+  by NumPy's pairwise summation and cuBLAS. On CUDA, opting into
+  `par.config.tensor_cores = True` additionally uses TF32 (10-bit mantissa) for
+  FP32 matrix multiplies, matching PyTorch's `allow_tf32=True`.
+* **Pure, race-free parallel bodies:** Functions passed to `par.map`,
+  `par.imap`, `par.reduce`, `par.fold`, `par.scan`, `par.wavefront`, and
+  parallel comprehensions must not mutate shared external arrays (or rely on
+  evaluation order). Inside `@par.jit`, Parakeet tracks array aliasing for
+  top-level delayed fusion, but explicit `par.parfor` bodies must write to
+  disjoint indices.
+* **Exact order where it matters, vs. GPU atomics:** `par.fold` and
+  `np.argmin`/`np.argmax` preserve **exact left-to-right tie and NaN order**
+  even when tiled. Arbitrary user reducers whose associativity cannot be proved
+  run sequentially left-to-right. By contrast, `IndexScatter` (`par.scatter_add`,
+  `np.bincount`, `np.add.at`) uses parallel `atomicAdd` on CUDA GPUs, so floating-point
+  scatter results may vary in the last ULP from run to run.
+* **Static ranks, 64-bit ints, and value specialization:** Every array's `ndim`
+  is fixed at compile time (e.g. `np.squeeze(x)` needs `axis=` if a dimension
+  is dynamic), Python `int`s compile to 64-bit wrapping integers (`int64`, not
+  arbitrary-precision bigints), and static arguments like `axis`, `keepdims`,
+  and `dtype` trigger automatic specialization.
+* **NumPy API & optional kwargs:** Inside `@par.jit`, Parakeet intercepts calls
+  to real `numpy` functions (see [Supported functions](supported.md)). Core
+  kwargs (`axis`, `keepdims`, `dtype`, `initial`, `ddof`, `rtol`, `atol`)
+  match NumPy 2, while a few optional kwargs (`out=`, `order=`, `where=` on
+  ufuncs) are not yet implemented ([Issue #117](https://github.com/iskandr/parakeet/issues/117)).
 
 ---
 

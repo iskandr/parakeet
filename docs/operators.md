@@ -175,10 +175,10 @@ prefix sum of counts.
 par.flatmap(lambda op, n: n, lambda op, n, k: op, ops, lengths)
 ```
 
-### `par.filter_pairs(pred, x, y, emit=None)` {#filter_pairs}
+### `par.filter_pairs(pred, x, y, value_fn=None)` {#filter_pairs}
 
 Compact all pairs `(i, j)` where `pred(x[i], y[j])` holds into a `RaggedArray`
-of matching pairs (or `emit(x[i], y[j])` payloads) without allocating a dense
+of matching pairs (or `value_fn(x[i], y[j])` payloads) without allocating a dense
 `N × M` mask.
 
 ---
@@ -200,24 +200,39 @@ grad_hist = par.scatter_add(256, bin_ids, grads)
 
 ---
 
-## 2D dynamic programming
+## 2D dynamic programming & wavefront recurrences
 
 ### `par.wavefront(step_fn, shape, init_top, init_left, *, init_corner=None, band=None, track_max=False)` {#wavefront}
 
 Execute a 2D or diagonally banded dynamic programming recurrence along parallel
-anti-diagonals in `O(M)` rolling memory (never allocating the full `M × N`
-table). `step_fn(top, left, diag, i, j)` returns the next scalar or
-tuple/`NamedTuple` state (e.g. 3-state affine-gap alignment).
+anti-diagonals `i + j = d` in `O(M)` rolling memory (never allocating the full
+`M × N` table). `step_fn(top, left, diag, i, j)` receives the three causal
+neighbors `(i−1, j)`, `(i, j−1)`, and `(i−1, j−1)` and returns the next scalar,
+tuple, or `NamedTuple` state (e.g. 3-state Gotoh affine-gap alignment or custom
+semiring recurrences).
 
-### `par.batched_wavefront(...)` {#batched_wavefront}
+**Dimensionality & generalization:** `par.wavefront` currently handles **2D**
+grids (`len(shape) == 2`) with the 3-neighbor stencil `(top, left, diag)`.
+Mathematically, the exact same schedule generalizes to **3D, 4D, and N-D
+hyperplanes** (`i₀ + i₁ + … + iₖ₋₁ = d`) and arbitrary causal offset cones
+(such as 3D multiple-sequence alignment or 3D/4D Gauss-Seidel PDE sweeps);
+see [Operators & compilation walkthrough](primitives.md#wavefront) and the
+generalization roadmap in [Issue #116](https://github.com/iskandr/parakeet/issues/116).
 
-Run [`par.wavefront`](#wavefront) independently across a batch of sequences or
-grids in parallel (one thread/lane per batch item on CPU or GPU).
+### `par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)` {#batched_wavefront}
 
-### `par.soft_align(scores, gamma=1.0, gap=-1.0, band=None)` {#soft_align}
+Run [`par.wavefront`](#wavefront) independently across a batch of `B`
+variable-length pairs in parallel (one thread/lane per batch item on CPU, CUDA,
+or Apple Metal, sharing one pre-allocated `(B, 3, max_m)` ring buffer). Unlike
+`par.wavefront`, `step_fn(b, top, left, diag, i, j)` receives the leading batch
+index `b` alongside the three causal neighbors and cell coordinates.
 
-Differentiable soft-maximum global or banded sequence alignment with a
-checkpointed reverse-mode VJP under `par.grad` / `par.value_and_grad`.
+### `par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)` {#soft_align}
+
+Differentiable log-semiring soft-maximum alignment (Soft-Smith-Waterman when
+`local=True`, Soft-Needleman-Wunsch when `local=False`) with `O(N)` forward
+memory and a Law 2 `O(√M · N)` checkpointed reverse-mode VJP under `par.grad` /
+`par.value_and_grad`.
 
 ---
 

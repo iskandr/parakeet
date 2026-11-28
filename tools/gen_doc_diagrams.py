@@ -895,6 +895,542 @@ def gen_rematerialization() -> str:
   return "".join(out)
 
 
+# ---------------------------------------------------------------------------
+# 7. Core index-space operator traversal & contour diagrams (docs/primitives.md)
+# ---------------------------------------------------------------------------
+
+
+def _grid_cell(
+  x: float,
+  y: float,
+  w: float,
+  h: float,
+  label: str = "",
+  *,
+  fill: str = "#ffffff",
+  stroke: str = BORDER,
+  ink: str = INK,
+  size: float = 9.5,
+  mono: bool = True,
+  weight: str = "600",
+  rx: float = 4,
+) -> str:
+  s = _box(x, y, w, h, fill=fill, stroke=stroke, rx=rx, stroke_width=1.1)
+  if label:
+    s += _text(
+      x + w / 2, y + h / 2 + size * 0.34, label, size=size, weight=weight, fill=ink, anchor="middle", mono=mono
+    )
+  return s
+
+
+def gen_op_index_map() -> str:
+  w, h = 680, 220
+  out = [_svg_open(w, h, "IndexMap traversal and generation contour: independent parallel N-D coordinate grid")]
+  out.append(
+    _title(
+      "IndexMap — Independent N-D Coordinate Generation",
+      "Every coordinate (i, j) evaluates f(i, j) in parallel with zero inter-cell dependencies.",
+    )
+  )
+
+  # Left: coordinate domain grid (all same wave t=0)
+  out.append(_text(28, 76, "COORDINATE BOX  (M × N)", size=9.8, weight="700", fill=SUB))
+  gx, gy, cw, ch, gap = 28, 86, 44, 24, 4
+  for r in range(3):
+    for c in range(4):
+      cx = gx + c * (cw + gap)
+      cy = gy + r * (ch + gap)
+      out.append(_grid_cell(cx, cy, cw, ch, f"({r},{c})", fill=GREEN_BG, stroke=GREEN_BD, ink=GREEN_DARK, size=9.2))
+  out.append(_text(28, 190, "Contour: all cells at t = 0 (parallel)", size=9.6, fill=GREEN_DARK, weight="600"))
+
+  # Center: independent parallel mapping arrows
+  for r in range(3):
+    ym = gy + r * (ch + gap) + ch / 2
+    out.append(_arrow(226, ym, 396, ym, color=GREEN_DARK, marker="arr-green", width=1.6))
+  out.append(
+    _pill(
+      243, 113, 136, 26, "out[i, j] = f(i, j)", fill="#ffffff", stroke=GREEN_BD, ink=GREEN_DARK, mono=True, size=9.5
+    )
+  )
+  out.append(_text(311, 174, "independent lanes", size=9.5, fill=SUB, anchor="middle"))
+
+  # Right: generated output array
+  out.append(_text(408, 76, "OUTPUT ARRAY  (M × N)", size=9.8, weight="700", fill=BLUE_DARK))
+  ox = 408
+  for r in range(3):
+    for c in range(4):
+      cx = ox + c * (cw + gap)
+      cy = gy + r * (ch + gap)
+      out.append(_grid_cell(cx, cy, cw, ch, f"y{r}{c}", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, size=9.5))
+  out.append(_text(408, 190, "1-to-1 shape · order-independent", size=9.6, fill=SUB))
+
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_reduce() -> str:
+  w, h = 680, 224
+  out = [_svg_open(w, h, "IndexReduce traversal contour: parallel binary tree reduction vs ordered fold")]
+  out.append(
+    _title(
+      "IndexReduce — Axis Collapse via Reduction Tree or Ordered Carry",
+      "Collapses an axis into a scalar via an associative ⊕ tree or left-to-right carry.",
+    )
+  )
+
+  # Left half: parallel binary tree reduction (associative ⊕)
+  out.append(
+    _text(24, 74, "ASSOCIATIVE COMBINER  (+, *, min, max)  →  O(log K) DEPTH", size=9.6, weight="700", fill=GREEN_DARK)
+  )
+  xs = [28 + k * 44 for k in range(8)]
+  for k, x in enumerate(xs):
+    out.append(_grid_cell(x, 84, 36, 22, f"x{k}", fill=BG_SOFT, stroke=BORDER, ink=INK, size=9.5))
+
+  # Level 1 pairs
+  l1 = []
+  for p in range(4):
+    mx = (xs[2 * p] + xs[2 * p + 1]) / 2
+    l1.append(mx)
+    out.append(_grid_cell(mx, 124, 36, 20, "⊕", fill=GREEN_BG, stroke=GREEN_BD, ink=GREEN_DARK, size=10.5))
+    out.append(_arrow(xs[2 * p] + 18, 106, mx + 12, 124, color=MUTED, marker="arr", width=1.1))
+    out.append(_arrow(xs[2 * p + 1] + 18, 106, mx + 24, 124, color=MUTED, marker="arr", width=1.1))
+
+  # Level 2 pairs
+  l2 = []
+  for p in range(2):
+    mx = (l1[2 * p] + l1[2 * p + 1]) / 2
+    l2.append(mx)
+    out.append(_grid_cell(mx, 160, 36, 20, "⊕", fill=GREEN_BG, stroke=GREEN_BD, ink=GREEN_DARK, size=10.5))
+    out.append(_arrow(l1[2 * p] + 18, 144, mx + 12, 160, color=GREEN_DARK, marker="arr-green", width=1.1))
+    out.append(_arrow(l1[2 * p + 1] + 18, 144, mx + 24, 160, color=GREEN_DARK, marker="arr-green", width=1.1))
+
+  # Root
+  rx = (l2[0] + l2[1]) / 2
+  out.append(_grid_cell(rx - 14, 192, 64, 22, "acc", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, size=10))
+  out.append(_arrow(l2[0] + 18, 180, rx + 8, 192, color=BLUE_DARK, marker="arr-blue", width=1.3))
+  out.append(_arrow(l2[1] + 18, 180, rx + 28, 192, color=BLUE_DARK, marker="arr-blue", width=1.3))
+
+  # Divider
+  out.append(f'<line x1="400" y1="68" x2="400" y2="210" stroke="{BORDER}" stroke-width="1" stroke-dasharray="4,3"/>\n')
+
+  # Right half: ordered carry fold (left-to-right merge)
+  out.append(_text(418, 74, "ORDERED CARRY  (argmin, par.fold)", size=9.6, weight="700", fill=AMBER_DARK))
+  out.append(_text(418, 92, "Tiles merge strictly left-to-right:", size=9.8, fill=SUB))
+  for k in range(4):
+    bx = 420 + k * 60
+    out.append(_grid_cell(bx, 108, 42, 26, f"s{k}", fill=AMBER_BG, stroke=AMBER_BD, ink=AMBER_DARK, size=9.8))
+    if k < 3:
+      out.append(_arrow(bx + 42, 121, bx + 58, 121, color=AMBER_DARK, marker="arr", width=1.4))
+  out.append(_box(420, 152, 236, 56, fill=BG_SOFT, stroke=BORDER, rx=6))
+  out.append(_text(432, 171, "State = (best_val, best_idx)", size=9.6, weight="600", fill=INK, mono=True))
+  out.append(_text(432, 188, "Preserves exact first-index ties & NaNs", size=9.5, fill=SUB))
+  out.append(_text(432, 201, "while still streaming in O(1) registers.", size=9.5, fill=SUB))
+
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_scan() -> str:
+  w, h = 680, 240
+  out = [_svg_open(w, h, "IndexScan traversal contour: prefix dependency chain and 3-stage parallel chunk scan")]
+  out.append(
+    _title(
+      "IndexScan — Prefix Propagation & 3-Stage Parallel Chunk Scan",
+      "Each y[i] depends on x[0..i]; associative combiners run in 3 parallel stages.",
+    )
+  )
+
+  # Top row: inputs split into 2 chunks
+  out.append(_text(24, 74, "INPUT  x[0..7]  (PARTITIONED INTO PARALLEL CHUNKS)", size=9.5, weight="700", fill=SUB))
+  out.append(_box(22, 82, 304, 52, fill=BG_SOFT, stroke=BORDER, rx=6, dash="4,2"))
+  out.append(_box(348, 82, 304, 52, fill=BG_SOFT, stroke=BORDER, rx=6, dash="4,2"))
+  out.append(
+    _text(174, 95, "Chunk 0  (local scan in parallel)", size=9.2, weight="600", fill=GREEN_DARK, anchor="middle")
+  )
+  out.append(
+    _text(500, 95, "Chunk 1  (local scan in parallel)", size=9.2, weight="600", fill=GREEN_DARK, anchor="middle")
+  )
+
+  c0x = [34 + k * 72 for k in range(4)]
+  c1x = [360 + k * 72 for k in range(4)]
+  for k, x in enumerate(c0x):
+    out.append(_grid_cell(x, 102, 52, 24, f"x{k}", fill="#ffffff", stroke=GREEN_BD, ink=INK, size=9.5))
+    if k < 3:
+      out.append(_arrow(x + 52, 114, x + 70, 114, color=GREEN_DARK, marker="arr-green", width=1.3))
+  for k, x in enumerate(c1x):
+    out.append(_grid_cell(x, 102, 52, 24, f"x{k + 4}", fill="#ffffff", stroke=GREEN_BD, ink=INK, size=9.5))
+    if k < 3:
+      out.append(_arrow(x + 52, 114, x + 70, 114, color=GREEN_DARK, marker="arr-green", width=1.3))
+
+  # Vertical arrows drawn BEFORE pill, with x3 arrow kept clear of pill
+  for x in c0x:
+    out.append(_arrow(x + 26, 126, x + 26, 174, color=MUTED, marker="arr", width=1.0))
+  for k, x in enumerate(c1x):
+    if k > 0:
+      out.append(_arrow(x + 26, 126, x + 26, 174, color=MUTED, marker="arr", width=1.0))
+
+  # Stage 2 carry bridge from chunk 0 total (right edge of x3) -> chunk 1 offset
+  out.append(
+    f'<path d="M 294 126 L 294 150 L 386 150 L 386 174" fill="none" stroke="{AMBER_BD}" stroke-width="1.8" marker-end="url(#arr)"/>\n'
+  )
+  out.append(_pill(302, 139, 142, 22, "Stage 2: carry C₀", fill=AMBER_BG, stroke=AMBER_BD, ink=AMBER_DARK, size=9.4))
+
+  # Bottom row: outputs y[0..7] with label cleanly BELOW the row
+  for k, x in enumerate(c0x):
+    out.append(_grid_cell(x, 176, 52, 24, f"y{k}", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, size=9.5))
+  for k, x in enumerate(c1x):
+    out.append(_grid_cell(x, 176, 52, 24, f"y{k + 4}", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, size=9.5))
+
+  out.append(
+    _text(
+      340,
+      218,
+      "OUTPUT  y[i] = x₀ ⊕ … ⊕ xᵢ  (Stage 3 adds C₀ in parallel · Law 4 chunks affine scans)",
+      size=9.3,
+      weight="600",
+      fill=BLUE_DARK,
+      anchor="middle",
+    )
+  )
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_filter() -> str:
+  w, h = 680, 228
+  out = [_svg_open(w, h, "IndexFilter traversal contour: boolean predicate mask compacted via prefix offsets")]
+  out.append(
+    _title(
+      "IndexFilter — Boolean Predicate Compaction",
+      "Evaluates pred(i) in parallel, scans kept flags for offsets, and compacts in order.",
+    )
+  )
+
+  xs = [28 + k * 78 for k in range(8)]
+  mask = [1, 0, 1, 1, 0, 0, 1, 0]
+  offs = [0, 1, 1, 2, 3, 3, 3, 4]
+
+  out.append(_text(28, 74, "INPUT  x[0..7]   &   PREDICATE  pred(i) ∈ {0, 1}", size=9.5, weight="700", fill=SUB))
+  for k, (x, keep, off) in enumerate(zip(xs, mask, offs)):
+    if keep:
+      out.append(_grid_cell(x, 82, 64, 26, f"x{k}  ✓", fill=GREEN_BG, stroke=GREEN_BD, ink=GREEN_DARK, size=9.5))
+      out.append(
+        _text(x + 32, 122, f"pos = {off}", size=9.0, fill=GREEN_DARK, anchor="middle", mono=True, weight="600")
+      )
+    else:
+      out.append(_box(x, 82, 64, 26, fill="url(#hatch)", stroke=BORDER, rx=4, stroke_width=1.0))
+      out.append(_text(x + 32, 99, f"x{k}  ✗", size=9.5, fill=MUTED, anchor="middle", mono=True))
+      out.append(_text(x + 32, 122, "drop", size=9.0, fill=MUTED, anchor="middle"))
+
+  # Output compacted array of length 4 (label placed cleanly BELOW boxes)
+  kept_items = [k for k, m in enumerate(mask) if m]
+  oxs = [132 + idx * 108 for idx in range(len(kept_items))]
+  for out_idx, (src_k, ox) in enumerate(zip(kept_items, oxs)):
+    out.append(_arrow(xs[src_k] + 32, 128, ox + 44, 162, color=GREEN_DARK, marker="arr-green", width=1.4))
+    out.append(
+      _grid_cell(ox, 164, 88, 28, f"out[{out_idx}] = x{src_k}", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, size=9.4)
+    )
+
+  out.append(
+    _text(
+      340,
+      210,
+      "COMPACTED OUTPUT (K = 4 ≤ N, order preserved) — fuses with Reduce into a guarded loop",
+      size=9.3,
+      weight="600",
+      fill=BLUE_DARK,
+      anchor="middle",
+    )
+  )
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_expand() -> str:
+  w, h = 680, 232
+  out = [
+    _svg_open(w, h, "IndexExpand traversal contour: two-pass count, prefix offsets, and parallel 1-to-K ragged emit")
+  ]
+  out.append(
+    _title(
+      "IndexExpand — Two-Pass 1-to-K Ragged Emission",
+      "Pass 1 counts outputs and scans CSR offsets; Pass 2 emits each slice in parallel.",
+    )
+  )
+
+  # Pass 1: input items with counts
+  out.append(
+    _text(
+      24,
+      72,
+      "PASS 1:  COUNT cᵢ = count_fn(i)   →   PREFIX SUM  offsets = [0, 2, 2, 5, 6]",
+      size=9.4,
+      weight="700",
+      fill=SUB,
+    )
+  )
+  counts = [2, 0, 3, 1]
+  starts = [0, 2, 2, 5]
+  ixs = [34, 194, 354, 514]
+  for i, (ix, c, st) in enumerate(zip(ixs, counts, starts)):
+    fill = GREEN_BG if c > 0 else BG_LIGHT
+    stroke = GREEN_BD if c > 0 else BORDER
+    ink = GREEN_DARK if c > 0 else MUTED
+    out.append(_grid_cell(ix, 82, 132, 32, f"i={i}  →  c={c}  (off={st})", fill=fill, stroke=stroke, ink=ink, size=9.3))
+
+  # Pass 2: emitted RaggedArray values buffer of length 6 (label cleanly BELOW boxes)
+  slots = [(0, 0), (0, 1), (2, 0), (2, 1), (2, 2), (3, 0)]
+  s_colors = {
+    0: (GREEN_BG, GREEN_BD, GREEN_DARK),
+    2: (BLUE_BG, BLUE_BD, BLUE_DARK),
+    3: (AMBER_BG, AMBER_BD, AMBER_DARK),
+  }
+  sx0 = 40
+  sw = 96
+  for pos, (src_i, k) in enumerate(slots):
+    sx = sx0 + pos * (sw + 5)
+    fl, st, ik = s_colors[src_i]
+    out.append(_arrow(ixs[src_i] + 66, 114, sx + sw / 2, 162, color=ik, marker="arr", width=1.2))
+    out.append(_grid_cell(sx, 164, sw, 28, f"e({src_i}, {k})", fill=fl, stroke=st, ink=ik, size=9.6))
+
+  out.append(
+    _text(
+      340,
+      212,
+      "PASS 2: PARALLEL EMIT emit_fn(i, k) → RaggedArray(values, offsets)  (generalizes Filter)",
+      size=9.3,
+      weight="600",
+      fill=BLUE_DARK,
+      anchor="middle",
+    )
+  )
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_scatter() -> str:
+  w, h = 680, 230
+  out = [_svg_open(w, h, "IndexScatter traversal contour: irregular data-dependent writes merging into shared bins")]
+  out.append(
+    _title(
+      "IndexScatter — Data-Dependent Indexed Accumulation",
+      "Reads (idx[i], val[i]) in parallel and folds colliding writes into bins via ⊕.",
+    )
+  )
+
+  # Top: source items (idx, val)
+  out.append(_text(24, 74, "PARALLEL INPUT STREAM  (idx[i], val[i])", size=9.5, weight="700", fill=SUB))
+  items = [(2, "v0"), (0, "v1"), (2, "v2"), (4, "v3"), (0, "v4"), (2, "v5")]
+  ixs = [28 + k * 106 for k in range(6)]
+  for k, (b, v) in enumerate(items):
+    out.append(_grid_cell(ixs[k], 84, 92, 26, f"b={b}, {v}", fill=BG_SOFT, stroke=BORDER, ink=INK, size=9.4))
+
+  # Crossing irregular arrows terminate cleanly above destination bins
+  bxs = [44 + b * 124 for b in range(5)]
+  hits = {0: 2, 1: 0, 2: 3, 3: 0, 4: 1}
+  for k, (b, _) in enumerate(items):
+    col = AMBER_DARK if hits[b] > 1 else BLUE_DARK
+    mk = "arr" if hits[b] > 1 else "arr-blue"
+    out.append(_arrow(ixs[k] + 46, 110, bxs[b] + 54, 162, color=col, marker=mk, width=1.35))
+
+  # Bottom: 5 destination bins (label cleanly BELOW boxes)
+  for b in range(5):
+    if hits[b] > 1:
+      fl, st, ik, lbl = AMBER_BG, AMBER_BD, AMBER_DARK, f"bin[{b}]  ({hits[b]}× ⊕)"
+    elif hits[b] == 1:
+      fl, st, ik, lbl = BLUE_BG, BLUE_BD, BLUE_DARK, f"bin[{b}]  (1×)"
+    else:
+      fl, st, ik, lbl = "#ffffff", BORDER, MUTED, f"bin[{b}]  (0)"
+    out.append(_grid_cell(bxs[b], 164, 108, 28, lbl, fill=fl, stroke=st, ink=ik, size=9.4))
+
+  out.append(
+    _text(
+      340,
+      212,
+      "DESTINATION BINS out[0..B-1] — privatized on CPU · atomicAdd on CUDA · gather adjoint",
+      size=9.3,
+      weight="600",
+      fill=BLUE_DARK,
+      anchor="middle",
+    )
+  )
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_wavefront() -> str:
+  w, h = 680, 266
+  out = [
+    _svg_open(
+      w, h, "IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies"
+    )
+  ]
+  out.append(
+    _title(
+      "IndexWavefront — Anti-Diagonal Hyperplane Recurrences",
+      "Sweeps diagonals d = i + j in order; cells on each diagonal run in parallel in O(M) RAM.",
+    )
+  )
+
+  # Left: 5x5 grid with 7px gap so all 3 causal arrows have visible shafts
+  out.append(_text(24, 72, "2D GRID  (CONTOURS  d = i + j)", size=9.5, weight="700", fill=SUB))
+  gx, gy, sz, gap = 24, 82, 28, 7
+  active_d = 4
+  for i in range(5):
+    for j in range(5):
+      d = i + j
+      cx = gx + j * (sz + gap)
+      cy = gy + i * (sz + gap)
+      if d < active_d:
+        fl, st, ik = BLUE_BG, BLUE_BD, BLUE_DARK
+      elif d == active_d:
+        fl, st, ik = GREEN_BG, GREEN, GREEN_DARK
+      else:
+        fl, st, ik = BG_SOFT, BORDER, MUTED
+      out.append(_grid_cell(cx, cy, sz, sz, f"d={d}", fill=fl, stroke=st, ink=ik, size=8.4))
+
+  # Draw 3 causal arrows into highlighted cell (2, 2) on active diagonal d=4
+  tx = gx + 2 * (sz + gap) + sz / 2
+  ty = gy + 2 * (sz + gap) + sz / 2
+  out.append(_arrow(tx, gy + 1 * (sz + gap) + sz, tx, gy + 2 * (sz + gap), color=RED, marker="arr-red", width=1.1))
+  out.append(_arrow(gx + 1 * (sz + gap) + sz, ty, gx + 2 * (sz + gap), ty, color=RED, marker="arr-red", width=1.1))
+  out.append(
+    _arrow(
+      gx + 1 * (sz + gap) + sz - 1,
+      gy + 1 * (sz + gap) + sz - 1,
+      gx + 2 * (sz + gap) + 1,
+      gy + 2 * (sz + gap) + 1,
+      color=RED,
+      marker="arr-red",
+      width=1.1,
+    )
+  )
+
+  # Right side: Legend, rolling ring buffer, and N-D note
+  rx = 224
+  out.append(_box(rx, 82, 434, 76, fill=GREEN_BG, stroke=GREEN_BD, rx=6))
+  out.append(
+    _text(
+      rx + 14,
+      102,
+      "Active anti-diagonal  d = 4  (all green cells run in parallel)",
+      size=10.5,
+      weight="700",
+      fill=GREEN_DARK,
+    )
+  )
+  out.append(_text(rx + 14, 121, "Each cell (i, j) reads only 3 already-finished neighbors:", size=9.8, fill=INK))
+  out.append(
+    _text(
+      rx + 14,
+      140,
+      "top (i−1, j)   ·   left (i, j−1)   ·   diag (i−1, j−1)   ∈  {d−1, d−2}",
+      size=9.5,
+      fill=RED_DARK,
+      mono=True,
+      weight="600",
+    )
+  )
+
+  # Rolling ring buffer box
+  out.append(_box(rx, 168, 434, 46, fill=BLUE_BG, stroke=BLUE_BD, rx=6))
+  out.append(
+    _text(
+      rx + 14,
+      187,
+      "Rolling 3-diagonal ring buffer:  O(M) memory (never allocates M × N)",
+      size=10.0,
+      weight="700",
+      fill=BLUE_DARK,
+    )
+  )
+  out.append(
+    _text(rx + 14, 203, "Slot d mod 3 writes current wave; reads (d−1) mod 3 and (d−2) mod 3.", size=9.4, fill=SUB)
+  )
+
+  # Generalization note
+  out.append(_box(rx, 224, 434, 28, fill=AMBER_BG, stroke=AMBER_BD, rx=6))
+  out.append(
+    _text(
+      rx + 14,
+      242,
+      "N-D generalization: hyperplane  i₀ + i₁ + … + iₖ₋₁ = d  (Issue #116)",
+      size=9.4,
+      weight="600",
+      fill=AMBER_DARK,
+    )
+  )
+
+  out.append("</svg>\n")
+  return "".join(out)
+
+
+def gen_op_index_tile() -> str:
+  w, h = 680, 234
+  out = [_svg_open(w, h, "IndexTile traversal contour: coarse parallel output tiles with blocked K-strip SRAM staging")]
+  out.append(
+    _title(
+      "IndexTile — Optimizer-Emitted Blocked Traversal (Hielscher 2013)",
+      "Rewrites Map(Reduce) into parallel output tiles staging K-strips in L1 / SRAM.",
+    )
+  )
+
+  # Left: A strip (BM x BK sliding right) and B strip (BK x BN sliding down)
+  out.append(_text(24, 72, "1. STREAM BLOCKED STRIPS  k = 0, Bₖ, 2Bₖ, …", size=9.4, weight="700", fill=SUB))
+  # Matrix A with highlighted tile
+  out.append(_box(28, 84, 132, 84, fill=BG_SOFT, stroke=BORDER, rx=5))
+  out.append(_text(36, 98, "A (M×K)", size=9.2, weight="700", fill=SUB))
+  out.append(_box(28, 108, 132, 26, fill=BLUE_BG, stroke=BLUE_BD, rx=3, stroke_width=1.0))
+  out.append(_box(68, 108, 36, 26, fill=GREEN_BG, stroke=GREEN, rx=3, stroke_width=1.4))
+  out.append(_text(86, 124, "Aₖ", size=9.5, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
+  out.append(_arrow(106, 121, 148, 121, color=GREEN_DARK, marker="arr-green", width=1.4))
+
+  # Matrix B with highlighted tile
+  out.append(_box(176, 84, 96, 114, fill=BG_SOFT, stroke=BORDER, rx=5))
+  out.append(_text(184, 98, "B (K×N)", size=9.2, weight="700", fill=SUB))
+  out.append(_box(212, 104, 28, 94, fill=BLUE_BG, stroke=BLUE_BD, rx=3, stroke_width=1.0))
+  out.append(_box(212, 124, 28, 34, fill=GREEN_BG, stroke=GREEN, rx=3, stroke_width=1.4))
+  out.append(_text(226, 144, "Bₖ", size=9.5, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
+  out.append(_arrow(226, 160, 226, 190, color=GREEN_DARK, marker="arr-green", width=1.4))
+
+  # Center: Fast memory TileStage box
+  out.append(_arrow(278, 138, 306, 138, color=GREEN_DARK, marker="arr-green", width=1.8))
+  out.append(_box(310, 84, 174, 114, fill=AMBER_BG, stroke=AMBER_BD, rx=7))
+  out.append(_text(397, 104, "TileStage  (L1 / SRAM)", size=10.5, weight="700", fill=AMBER_DARK, anchor="middle"))
+  out.append(_box(326, 116, 142, 42, fill="#ffffff", stroke=AMBER_BD, rx=5))
+  out.append(_text(397, 134, "acc += Aₖ ⊗ Bₖ", size=10.5, weight="700", fill=INK, anchor="middle", mono=True))
+  out.append(_text(397, 149, "register / WMMA / SIMD", size=9.2, fill=SUB, anchor="middle"))
+  out.append(_text(397, 178, "Reuses Aₖ Bₙ× and Bₖ Bₘ×", size=9.3, fill=AMBER_DARK, anchor="middle", weight="600"))
+  out.append(_text(397, 191, "before touching DRAM again", size=9.3, fill=AMBER_DARK, anchor="middle"))
+
+  # Right: Output matrix C partitioned into parallel tiles
+  out.append(_arrow(488, 138, 514, 138, color=BLUE_DARK, marker="arr-blue", width=1.8))
+  out.append(_text(520, 72, "2. PARALLEL OUTPUT TILES", size=9.4, weight="700", fill=BLUE_DARK))
+  out.append(_box(520, 84, 136, 114, fill=BG_SOFT, stroke=BORDER, rx=5))
+  for r in range(3):
+    for c in range(3):
+      tx = 530 + c * 40
+      ty = 96 + r * 32
+      is_cur = r == 1 and c == 1
+      fl = GREEN_BG if is_cur else BLUE_BG
+      st = GREEN if is_cur else BLUE_BD
+      ik = GREEN_DARK if is_cur else BLUE_DARK
+      out.append(_grid_cell(tx, ty, 36, 28, "Cᵢⱼ" if is_cur else "", fill=fl, stroke=st, ink=ik, size=9.4))
+
+  out.append(
+    _text(
+      340,
+      218,
+      "Never written by users: emitted automatically for @, einsum, 1-NN, attention, CCE, and RBF kernels.",
+      size=9.3,
+      fill=SUB,
+      anchor="middle",
+    )
+  )
+  out.append("</svg>\n")
+  return "".join(out)
+
+
 def main() -> None:
   ASSETS.mkdir(parents=True, exist_ok=True)
   diagrams = {
@@ -906,6 +1442,14 @@ def main() -> None:
     "diag-chunkwise-scan.svg": gen_chunkwise_scan(),
     "diag-autodiff-modes.svg": gen_autodiff_modes(),
     "diag-rematerialization.svg": gen_rematerialization(),
+    "op-index-map.svg": gen_op_index_map(),
+    "op-index-reduce.svg": gen_op_index_reduce(),
+    "op-index-scan.svg": gen_op_index_scan(),
+    "op-index-filter.svg": gen_op_index_filter(),
+    "op-index-expand.svg": gen_op_index_expand(),
+    "op-index-scatter.svg": gen_op_index_scatter(),
+    "op-index-wavefront.svg": gen_op_index_wavefront(),
+    "op-index-tile.svg": gen_op_index_tile(),
   }
   for name, svg in diagrams.items():
     path = ASSETS / name
