@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 452" width="680" height="452" role="img" aria-label="Cold Compile Time on A100 — Medium nanoGPT (32 × 128 × 256 × 4L)">
+<rect x="0.5" y="0.5" width="679" height="451" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Cold Compile Time on A100 — Medium nanoGPT (32 × 128 × 256 × 4L)</text>
+<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">XLA Triton autotuning takes 31–80 s vs. 14–19 s (torch.compile) and 20–27 s (Parakeet).</text>
+<rect x="246.6" y="64.0" width="337.4" height="324.0" rx="5" fill="#fafbfc" stroke="#e2e8f0"/>
+<line x1="246.6" y1="64.0" x2="246.6" y2="388.0" stroke="#e2e8f0"/>
+<text x="246.6" y="406.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">0</text>
+<line x1="326.0" y1="64.0" x2="326.0" y2="388.0" stroke="#e2e8f0"/>
+<text x="326.0" y="406.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">20</text>
+<line x1="405.4" y1="64.0" x2="405.4" y2="388.0" stroke="#e2e8f0"/>
+<text x="405.4" y="406.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">40</text>
+<line x1="484.8" y1="64.0" x2="484.8" y2="388.0" stroke="#e2e8f0"/>
+<text x="484.8" y="406.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">60</text>
+<line x1="564.2" y1="64.0" x2="564.2" y2="388.0" stroke="#e2e8f0"/>
+<text x="564.2" y="406.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">80</text>
+<text x="415.3" y="424.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Cold first-call compile time (seconds, lower is better)</text>
+<text x="236.6" y="86.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">PyTorch (eager, FP32)</text>
+<rect x="246.6" y="72.0" width="3.5" height="20.0" rx="3.5" fill="#64748b" fill-opacity="0.88"/>
+<text x="594.0" y="86.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">0.037 s</text>
+<line x1="246.6" y1="100.0" x2="584.0" y2="100.0" stroke="#f1f5f9"/>
+<text x="236.6" y="122.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">torch.compile (SDPA, TF32)</text>
+<rect x="246.6" y="108.0" width="55.5" height="20.0" rx="3.5" fill="#2563eb" fill-opacity="0.88"/>
+<text x="594.0" y="122.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">14.0 s</text>
+<line x1="246.6" y1="136.0" x2="584.0" y2="136.0" stroke="#f1f5f9"/>
+<text x="236.6" y="158.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">torch.compile (TF32)</text>
+<rect x="246.6" y="144.0" width="61.2" height="20.0" rx="3.5" fill="#2563eb" fill-opacity="0.88"/>
+<text x="594.0" y="158.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">15.4 s</text>
+<line x1="246.6" y1="172.0" x2="584.0" y2="172.0" stroke="#f1f5f9"/>
+<text x="236.6" y="194.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">torch.compile (FP32)</text>
+<rect x="246.6" y="180.0" width="74.4" height="20.0" rx="3.5" fill="#2563eb" fill-opacity="0.88"/>
+<text x="594.0" y="194.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">18.7 s</text>
+<rect x="247.6" y="210.2" width="335.4" height="31.7" rx="3" fill="#f0fdfa"/>
+<line x1="246.6" y1="208.0" x2="584.0" y2="208.0" stroke="#f1f5f9"/>
+<text x="236.6" y="230.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0f766e">Parakeet (functional, TF32)</text>
+<rect x="246.6" y="216.0" width="78.6" height="20.0" rx="3.5" fill="#0d9488" fill-opacity="0.88"/>
+<text x="594.0" y="230.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">19.8 s</text>
+<rect x="247.6" y="246.2" width="335.4" height="31.7" rx="3" fill="#f0fdfa"/>
+<line x1="246.6" y1="244.0" x2="584.0" y2="244.0" stroke="#f1f5f9"/>
+<text x="236.6" y="266.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0f766e">Parakeet (functional, FP32)</text>
+<rect x="246.6" y="252.0" width="98.2" height="20.0" rx="3.5" fill="#0f766e" fill-opacity="0.88"/>
+<text x="594.0" y="266.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">24.7 s</text>
+<rect x="247.6" y="282.2" width="335.4" height="31.7" rx="3" fill="#f0fdfa"/>
+<line x1="246.6" y1="280.0" x2="584.0" y2="280.0" stroke="#f1f5f9"/>
+<text x="236.6" y="302.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0f766e">Parakeet (nn.Module, TF32)</text>
+<rect x="246.6" y="288.0" width="107.7" height="20.0" rx="3.5" fill="#0f766e" fill-opacity="0.88"/>
+<text x="594.0" y="302.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">27.1 s</text>
+<line x1="246.6" y1="316.0" x2="584.0" y2="316.0" stroke="#f1f5f9"/>
+<text x="236.6" y="338.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">JAX (jit, TF32)</text>
+<rect x="246.6" y="324.0" width="124.8" height="20.0" rx="3.5" fill="#7c3aed" fill-opacity="0.88"/>
+<text x="594.0" y="338.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">31.4 s</text>
+<line x1="246.6" y1="352.0" x2="584.0" y2="352.0" stroke="#f1f5f9"/>
+<text x="236.6" y="374.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">JAX (jit, FP32)</text>
+<rect x="246.6" y="360.0" width="317.0" height="20.0" rx="3.5" fill="#7c3aed" fill-opacity="0.88"/>
+<text x="594.0" y="374.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">79.9 s</text>
+<text x="20" y="442" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: docs/assets/colab-a100-nanogpt.json · NVIDIA A100-SXM4-40GB, cold cache</text>
+</svg>

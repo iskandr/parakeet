@@ -1604,8 +1604,10 @@ Silicon or <code>parakeet[cuda12]</code> with an NVIDIA GPU.</p>
 <a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="n">rms</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>  <span class="c1"># later calls: straight into cached native code</span>
 <a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="n">rms</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">))</span>  <span class="c1"># compiles a separate float32 specialization</span>
 </code></pre></div>
-<p>Compilation takes a few hundred milliseconds per specialization (mostly in the
-C compiler) and is cached on disk across runs. <code>par.jit</code> also wraps lambdas or
+<p>Compilation takes a few hundred milliseconds per
+<a href="../internals/#1-specialization">type specialization</a> (one compiled native
+binary per combination of input dtypes and array ranks—mostly spent in the C
+compiler) and is cached on disk across runs. <code>par.jit</code> also wraps lambdas or
 plain functions directly, and <code>par.run(fn, *args)</code> compiles and calls in one
 step:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">fast_rms</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">x</span><span class="p">)))</span>
@@ -1644,9 +1646,11 @@ optimizer. Helper functions inline automatically—they do not need <code>@par.j
 <p>See the <a href="../gallery/">Kernel gallery</a> for side-by-side comparisons across
 smoothing, histograms, tropical products, scans, attention, and cross-entropy.</p>
 <h2 id="gradients-modules-and-optimizers">Gradients, modules, and optimizers<a class="headerlink" href="#gradients-modules-and-optimizers" title="Permanent link">&para;</a></h2>
-<p>Wrap any scalar-valued function with <code>par.grad</code> or <code>par.value_and_grad</code>. You
-can differentiate plain NumPy functions, dicts/tuples, <code>@dataclass</code> records, or
-ordinary Python classes inheriting from <code>par.nn.Module</code>:</p>
+<p>Wrap any scalar-valued function with <a href="../autodiff/"><code>par.grad</code></a> or
+<a href="../autodiff/"><code>par.value_and_grad</code></a>. You can differentiate plain NumPy
+functions, dicts/tuples, <code>@dataclass</code> records, or ordinary Python classes
+inheriting from <a href="../language/#objects-parnnmodule-and-records"><code>par.nn.Module</code></a>
+(Parakeet's zero-overhead compile-time model base class):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">TwoLayerMLP</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
 <a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">width</span><span class="p">,</span> <span class="n">hidden</span><span class="p">,</span> <span class="n">rng</span><span class="p">):</span>
 <a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">fc1</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">width</span><span class="p">,</span> <span class="n">hidden</span><span class="p">,</span> <span class="n">rng</span><span class="o">=</span><span class="n">rng</span><span class="p">)</span>
@@ -1674,9 +1678,10 @@ ordinary Python classes inheriting from <code>par.nn.Module</code>:</p>
 for both helper-based and from-scratch functional training loops.</p>
 <h2 id="sequences-alphabets-and-tokenization">Sequences, alphabets, and tokenization<a class="headerlink" href="#sequences-alphabets-and-tokenization" title="Permanent link">&para;</a></h2>
 <p>To pass character sequences (DNA reads, protein chains, text corpora) into
-compiled code without <code>IntEnum</code> or dict boilerplate, use <code>par.Alphabet</code> (fixed
-categorical alphabets) or <code>par.Vocab</code> (corpus-derived tokenizers). Both compile
-down to a 256-entry lookup table:</p>
+compiled code without <code>IntEnum</code> or dict boilerplate, use
+<a href="../language/#strings-alphabets-and-tokenization"><code>par.Alphabet</code></a> (fixed
+categorical alphabets) or <a href="../language/#strings-alphabets-and-tokenization"><code>par.Vocab</code></a>
+(corpus-derived tokenizers). Both compile down to a 256-entry lookup table:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>
 <a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>
 <a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="n">codes</span> <span class="o">=</span> <span class="n">DNA</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"ACGTGCGT"</span><span class="p">)</span>  <span class="c1"># array([0, 1, 2, 3, 2, 1, 2, 3], dtype=uint8)</span>

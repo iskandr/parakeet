@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 204" width="680" height="204" role="img" aria-label="Law 2 algebraic rematerialization replaces O(T^2) backward tapes with on-chip tile recomputation">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 204" width="680" height="204" role="img" aria-label="Algebraic rematerialization replaces O(T^2) backward tapes with on-chip tile recomputation">
 <defs>
   <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
     <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
@@ -17,8 +17,8 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="203" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Law 2: Algebraic Rematerialization in Reverse-Mode AD</text>
-<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Substitutes sufficient-statistic adjoints before lowering so backward never allocates O(T²) or O(M·V) tapes.</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Algebraic Rematerialization in Reverse-Mode AD</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Substitutes sufficient-statistic adjoints so backward never allocates O(T²) or O(M·V) tapes.</text>
 <rect x="20.0" y="64.0" width="294.0" height="122.0" rx="7" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.2"/>
 <text x="36.0" y="86.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#991b1b">Naive Reverse-Mode Tape</text>
 <text x="36.0" y="108.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#475569">Saves full score &amp; probability matrices:</text>

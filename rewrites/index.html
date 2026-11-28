@@ -1601,13 +1601,15 @@ PhD theses:</p>
 <hr />
 <h2 id="where-rewrites-run">Where rewrites run<a class="headerlink" href="#where-rewrites-run" title="Permanent link">&para;</a></h2>
 <ol>
-<li><strong>During elaboration:</strong> array expressions stay <em>delayed</em> (index-to-value
-   functions), so simple producer-consumer chains fuse on construction.</li>
+<li><strong>During <a href="../internals/#2-elaboration">elaboration</a>:</strong> array expressions stay
+   <em>delayed</em> (lazy index-to-value expressions without a materialized buffer),
+   so simple producer-consumer chains fuse on construction.</li>
 <li><strong>In the middle end:</strong> 12 passes in <code>parakeet.transforms.pipeline.PASSES</code>
-   rewrite the emitted operator IR (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>,
-   <code>IndexFilter</code>, <code>IndexExpand</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>) before loop
-   lowering. Inspect what fired on any function with
-   <code>par.show_rewrite(fn, *args).summary()</code>.</li>
+   rewrite the emitted <a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a>
+   (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>,
+   <code>IndexScatter</code>, <code>IndexWavefront</code>) before loop lowering. Inspect what fired
+   on any function with
+   <a href="../primitives/#inspecting-your-own-functions"><code>par.show_rewrite(fn, *args).summary()</code></a>.</li>
 </ol>
 <hr />
 <h2 id="fusion">Fusion rules<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
@@ -1692,19 +1694,21 @@ into one disjoint-union kernel to cut launch overhead.</p>
 <div class="pk-prim-grid">
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Generalized <code>IndexTile</code> + <code>TileStage</code></strong></div>
-<p>Extends <code>[H]</code>'s <code>TiledMap</code> to any rank <code>≥ 2</code> <code>IndexMap</code> wrapping one
-<code>IndexReduce</code> (arbitrary folds, <code>Carry</code> states, and prologues/epilogues) —
-driving CPU L1/L2 cache tiles, <code>2×4</code> register jamming, GPU <code>__shared__</code> /
-<code>threadgroup</code> staging, Metal <code>simdgroup_matrix</code>, and CUDA TF32 <code>mma.sync</code> from
-one IR.</p>
+<p>Extends <code>[H]</code>'s <code>TiledMap</code> to any rank <code>≥ 2</code> <a href="../primitives/#map"><code>IndexMap</code></a>
+wrapping one <a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a> (arbitrary folds,
+structured multi-field <code>Carry</code> states, and prologues/epilogues), with explicit
+<code>TileStage</code> on-chip tile buffers—driving CPU L1/L2 cache tiles, <code>2×4</code> register
+jamming, GPU <code>__shared__</code> / <code>threadgroup</code> staging, Metal <code>simdgroup_matrix</code>,
+and CUDA TF32 <code>mma.sync</code> from one IR (<a href="../primitives/#tile"><code>IndexTile</code></a>).</p>
 </div>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Target-aware reduction interchange</strong></div>
-<p>Implements <code>[H]</code>'s <code>PermuteReductions</code> selectively via <code>TargetProfile</code>: on CPU,
-hoists strided associative inner reductions (<code>np.sum(X, axis=0)</code>) outside
-L1-sized output strips; skipped on GPU so warps stay coalesced across columns.
-Stencils are never tiled (matching <code>[H]</code>'s finding that tiling slows blur
-stencils).</p>
+<p>Implements <code>[H]</code>'s <code>PermuteReductions</code> selectively via <code>TargetProfile</code>
+(Parakeet's hardware description of L1/L2 cache size, GPU shared memory, and
+warp width): on CPU, hoists strided associative inner reductions
+(<code>np.sum(X, axis=0)</code>) outside L1-sized output strips; skipped on GPU so warps
+stay coalesced across columns. Stencils are never tiled (matching <code>[H]</code>'s
+finding that tiling slows blur stencils).</p>
 </div>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Associativity &amp; linear algebra</strong></div>
@@ -1731,7 +1735,7 @@ SIMD codegen to <code>clang</code>/<code>gcc</code>/NVRTC/Metal.</p>
 <h2 id="operator-differentiation-rules">Operator differentiation rules<a class="headerlink" href="#operator-differentiation-rules" title="Permanent link">&para;</a></h2>
 <p><code>par.grad</code> attaches one reverse rule per algebraic operator (rather than
 differentiating flattened loops). See <a href="../autodiff/">Automatic differentiation</a>
-and <a href="../algebra/#law-2-algebraic-rematerialization-in-reverse-mode-ad">Law 2: Algebraic rematerialization</a>.</p>
+and <a href="../algebra/#algebraic-rematerialization">Algebraic rematerialization</a>.</p>
 <div class="pk-xform">
 <div class="pk-xform-col pk-xform-col--before">
 <div class="pk-xform-title">Forward operator</div>
@@ -1770,13 +1774,13 @@ selects values and adjoints by <code>c</code>.</p>
 <div class="pk-xform-col pk-xform-col--after">
 <div class="pk-xform-title">Added in Parakeet 1.x <span class="pk-xform-badge">new capabilities</span></div>
 <ul>
-<li><strong>Composable AD + Law 2 rematerialization:</strong> forward (<code>jvp</code>), reverse
-  (<code>grad</code>/<code>vjp</code>), higher-order (<code>hvp</code>/<code>hessian</code>), and zero-tape attention/CCE
-  adjoints.</li>
-<li><strong>Algebraic Laws 1–6:</strong> rescaled-monoid tiling (attention, CCE, RBF),
-  contraction reassociation (MLA/GQA), chunkwise state-space scans (IIR,
-  Mamba-2), <code>TileInterval</code> mask pruning, and ordered pairwise folds / fused
-  histograms.</li>
+<li><strong>Composable AD &amp; <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>:</strong>
+  forward (<code>jvp</code>), reverse (<code>grad</code>/<code>vjp</code>), higher-order (<code>hvp</code>/<code>hessian</code>), and
+  zero-tape attention/CCE adjoints.</li>
+<li><strong>Three categories of <a href="../algebra/#three-algebraic-walls">algebraic rewrites</a>:</strong>
+  rescaled-monoid tiling (attention, CCE, RBF), ordered pairwise folds &amp;
+  fused histograms, bilinear contraction reassociation (MLA/GQA), chunkwise
+  state-space scans (IIR, Mamba-2), and <code>TileInterval</code> mask pruning.</li>
 <li><strong>Soundness &amp; specialization:</strong> alias and multi-use duplication guards on
   fusion, static size-1 broadcasts, <code>DimInfo</code> shape-bucket specialization, and
   checked runtime <code>IndexError</code>/<code>ValueError</code> exceptions.</li>

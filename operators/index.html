@@ -2184,9 +2184,9 @@ allocating the <code>Q × R</code> score matrix.</p>
 <h2 id="prefix-scans">Prefix scans<a class="headerlink" href="#prefix-scans" title="Permanent link">&para;</a></h2>
 <h3 id="scan"><code>par.scan(f, *args, init=None, axis=0, map=None, emit=None)</code><a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
 <p>Running prefix fold along <code>axis</code> (a generalization of <code>np.cumsum</code> and
-<code>np.cumprod</code>). Associative combiners compile to a 3-stage parallel prefix scan,
-and affine/bilinear recurrences trigger
-<a href="../algebra/#law-4-chunkwise-state-space-duality">Law 4 chunkwise duality</a>.</p>
+<code>np.cumprod</code>). Associative combiners compile to a 3-stage parallel prefix scan
+(<a href="../primitives/#scan"><code>IndexScan</code></a>), and affine/bilinear recurrences trigger
+<a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">add</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="nb">map</span><span class="o">=</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span>  <span class="c1"># running sum of differences</span>
 <a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="k">lambda</span> <span class="n">acc</span><span class="p">,</span> <span class="n">v</span><span class="p">:</span> <span class="mf">0.9</span> <span class="o">*</span> <span class="n">acc</span> <span class="o">+</span> <span class="mf">0.1</span> <span class="o">*</span> <span class="n">v</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>  <span class="c1"># exponential moving average</span>
 </code></pre></div>
@@ -2249,8 +2249,9 @@ index <code>b</code> alongside the three causal neighbors and cell coordinates.<
 <h3 id="soft_align"><code>par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)</code><a class="headerlink" href="#soft_align" title="Permanent link">&para;</a></h3>
 <p>Differentiable log-semiring soft-maximum alignment (Soft-Smith-Waterman when
 <code>local=True</code>, Soft-Needleman-Wunsch when <code>local=False</code>) with <code>O(N)</code> forward
-memory and a Law 2 <code>O(√M · N)</code> checkpointed reverse-mode VJP under <code>par.grad</code> /
-<code>par.value_and_grad</code>.</p>
+memory and an <code>O(√M · N)</code> checkpointed reverse-mode VJP
+(<a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>) under
+<a href="../autodiff/"><code>par.grad</code></a> / <code>par.value_and_grad</code>.</p>
 <hr />
 <h2 id="specialized-data-scratch-helpers">Specialized data &amp; scratch helpers<a class="headerlink" href="#specialized-data-scratch-helpers" title="Permanent link">&para;</a></h2>
 <p>For ragged workloads, byte parsing, and per-thread scratch inside parallel loops:</p>

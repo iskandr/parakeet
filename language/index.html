@@ -1737,13 +1737,16 @@ supported and where compiled code intentionally differs from CPython.</p>
 <li><strong>Local scratch lists</strong> (<code>outs = []; outs.append(...)</code>) stay unboxed at
   compile time in straight-line or unrolled code (so <code>np.stack(outs)</code> and
   <code>RaggedArray.from_sequences(outs)</code> allocate zero Python objects and compose
-  with <code>par.grad</code>), and automatically promote to a growable CPU buffer when
-  mutated inside a runtime loop or dynamic branch.</li>
-<li><strong>Parallel &amp; GPU scratch:</strong> inside <code>par.parfor</code> / <code>par.map</code> bodies and GPU
-  kernels, use <code>par.fixed_list(capacity, dtype)</code> for a stack-allocated,
-  zero-<code>malloc</code> buffer.</li>
-<li><strong>Shape rebinding:</strong> variables holding arrays or <code>RaggedArray</code>s can be rebound
-  to new shapes across <code>for</code> / <code>while</code> iterations (for example <code>active = active[mask]</code>).</li>
+  with <a href="../autodiff/"><code>par.grad</code></a>), and automatically promote to a growable CPU
+  buffer when mutated inside a runtime loop or dynamic branch.</li>
+<li><strong>Parallel &amp; GPU scratch:</strong> inside <a href="../operators/#parfor"><code>par.parfor</code></a> /
+  <a href="../operators/#map"><code>par.map</code></a> bodies and GPU kernels, use
+  <a href="../operators/#specialized-data-scratch-helpers"><code>par.fixed_list(capacity, dtype)</code></a>
+  for a stack-allocated, zero-<code>malloc</code> buffer.</li>
+<li><strong>Shape rebinding &amp; ragged arrays:</strong> variables holding arrays or
+  <a href="../primitives/#expand"><code>RaggedArray</code></a>s (flat values paired with CSR row
+  offsets for variable-length rows) can be rebound to new shapes across <code>for</code> /
+  <code>while</code> iterations (for example <code>active = active[mask]</code>).</li>
 </ul>
 <h2 id="objects-parnnmodule-and-records">Objects, <code>par.nn.Module</code>, and records<a class="headerlink" href="#objects-parnnmodule-and-records" title="Permanent link">&para;</a></h2>
 <p><code>NamedTuple</code>s, <code>@dataclass</code>es (frozen or non-frozen), fixed string-key <code>dict</code>s,

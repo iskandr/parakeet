@@ -72,5 +72,5 @@
 <text x="530.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y6</text>
 <rect x="576.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
 <text x="602.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y7</text>
-<text x="340.0" y="218.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">OUTPUT  y[i] = x₀ ⊕ … ⊕ xᵢ  (Stage 3 adds C₀ in parallel · Law 4 chunks affine scans)</text>
+<text x="340.0" y="218.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">OUTPUT  y[i] = x₀ ⊕ … ⊕ xᵢ  (Stage 3 adds C₀ in parallel · chunkwise scan for affine loops)</text>
 </svg>

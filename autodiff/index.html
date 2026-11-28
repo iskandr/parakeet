@@ -1701,8 +1701,11 @@ tangent <code>v</code>, and cotangent <code>u</code>:</p>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="n">value</span><span class="p">,</span> <span class="n">g</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">value_and_grad</span><span class="p">(</span><span class="n">loss</span><span class="p">,</span> <span class="n">wrt</span><span class="o">=</span><span class="s2">"w"</span><span class="p">)(</span><span class="n">w</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>  <span class="c1"># by parameter name</span>
 <a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="n">gw</span><span class="p">,</span> <span class="n">gb</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span><span class="n">loss</span><span class="p">,</span> <span class="n">wrt</span><span class="o">=</span><span class="p">(</span><span class="s2">"w"</span><span class="p">,</span> <span class="s2">"b"</span><span class="p">))(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="n">y</span><span class="p">,</span> <span class="n">w</span><span class="o">=</span><span class="n">w</span><span class="p">,</span> <span class="n">b</span><span class="o">=</span><span class="n">b</span><span class="p">)</span>  <span class="c1"># keyword args work too</span>
 </code></pre></div>
-<p>Differentiated arguments may be floats, float/complex arrays, <code>RaggedArray</code>s, or
-nested tuples, <code>NamedTuple</code>s, fixed-key dicts, and <code>@dataclass</code> records
+<p>Differentiated arguments may be floats, float/complex arrays,
+<a href="../primitives/#expand"><code>RaggedArray</code></a>s (variable-length sequences packed as
+flat values + CSR offsets), or nested tuples, <code>NamedTuple</code>s, fixed-key dicts,
+<code>@dataclass</code> records, and
+<a href="../language/#objects-parnnmodule-and-records"><code>par.nn.Module</code></a> instances
 (discrete fields like <code>int</code>, <code>bool</code>, or <code>str</code> pass through as zero-tangent
 leaves):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">mlp</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">):</span>
@@ -1859,7 +1862,7 @@ compile time.</p>
   <code>RaggedArray</code> from both forward and reverse AD with zero copy.</li>
 <li><strong><code>@par.checkpoint</code></strong> discards forward intermediates for a block and
   rematerializes them during backprop, composing automatically with
-  <a href="../algebra/#law-2-algebraic-rematerialization-in-reverse-mode-ad">Law 2 algebraic rematerialization</a>
+  <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>
   for attention, linear cross-entropy, softmax, and LayerNorm / RMSNorm.</li>
 </ul>
 <h2 id="in-place-stores-and-fail-loud-guarantees">In-place stores and fail-loud guarantees<a class="headerlink" href="#in-place-stores-and-fail-loud-guarantees" title="Permanent link">&para;</a></h2>

@@ -1574,7 +1574,8 @@ PhD theses of
 <a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a> and
 <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>—bridges
 that gap with one guiding idea: <strong>keep array programs in algebraic operator
-form (data-parallel adverbs over explicit index spaces) all the way through
+form (data-parallel "adverbs"—high-level parallel array operators such as map,
+reduce, and scan over explicit index spaces) all the way through
 optimization.</strong> That single choice unifies five design principles:</p>
 <ol>
 <li><strong>Specialize on types, values, and shape buckets at call time.</strong> Python
@@ -1594,10 +1595,11 @@ optimization.</strong> That single choice unifies five design principles:</p>
    alias, single-use cost, and associativity guards
    (<a href="../rewrites/">Rewrite rules catalog</a>).</li>
 <li><strong>Tile for cache and GPU shared memory from one IR.</strong> Following Hielscher's
-   locality framework, target-aware reduction interchange, <code>IndexTile</code>
-   cache/register blocking, GPU SRAM staging, hardware matrix units (Metal
-   <code>simdgroup_matrix</code>, CUDA TF32 WMMA), and <a href="../algebra/">Laws 1–6</a> all run on
-   the same operator IR before codegen.</li>
+   locality framework, target-aware reduction interchange,
+   <a href="../primitives/#tile"><code>IndexTile</code></a> cache/register blocking, GPU SRAM staging,
+   hardware matrix units (Metal <code>simdgroup_matrix</code>, CUDA TF32 WMMA), and
+   Parakeet's <a href="../algebra/">algebraic rewrites</a> all run on the same operator IR
+   before codegen.</li>
 <li><strong>Inspectable, fail-loud compilation.</strong> Unsupported constructs raise a
    source-located <code>CompileError</code> instead of silently falling back; every pass
    is verified by <code>par.verify</code> and inspectable via <code>par.show_rewrite</code>,
@@ -1645,7 +1647,7 @@ original paper and talks, then dive into the two NYU PhD theses:</p>
 that exact HotPar '12 / NYU thesis architecture—combining <code>@jit</code> NumPy with
 explicit data-parallel operators—while closing soundness gaps (alias and
 multi-use guards, bounds checks) and adding Apple Metal, NVIDIA CUDA,
-composable AD, and tiled monoidal reductions (Laws 1–6).</p>
+composable AD, and <a href="../algebra/">algebraic monoidal tiling</a>.</p>
 <hr />
 <h2 id="current-boundaries">Current boundaries<a class="headerlink" href="#current-boundaries" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles a static-type numerical subset of Python, not all of CPython
@@ -1692,8 +1694,8 @@ or SciPy.</p>
   radix-2 FFT), <code>np.lexsort</code>/<code>np.isin</code>, and <code>scipy.*</code>.</li>
 <li><strong>Automatic differentiation:</strong> covers reverse mode (<code>grad</code>, <code>vjp</code>, <code>jacrev</code>),
   forward mode (<code>jvp</code>, <code>linearize</code>, <code>jacfwd</code>), <code>linear_transpose</code>, higher-order
-  AD (<code>hvp</code>, <code>hessian</code>), checkpointed <code>for</code>/<code>while</code> loops, and Law 2
-  rematerialization. Refused loudly: <code>break</code>/<code>continue</code> over differentiated
+  AD (<code>hvp</code>, <code>hessian</code>), checkpointed <code>for</code>/<code>while</code> loops, and
+  <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>. Refused loudly: <code>break</code>/<code>continue</code> over differentiated
   state, runtime <code>if</code> branches with array stores or control exits, <code>cumprod</code>,
   <code>convolve</code>, arbitrary indexed overwrites (<code>out[idx] = v</code>), overwriting a
   buffer needed by an earlier VJP, and reverse-over-reverse through non-scalar
@@ -1702,9 +1704,10 @@ or SciPy.</p>
   with a warning); parallel bodies that dynamically allocate arrays per thread
   run on CPU; standalone GPU GEMMs use Parakeet's tiled kernels (fusing
   prologues/epilogues, though trailing cuBLAS on large standalone matmuls);
-  tile sizes are chosen analytically from <code>TargetProfile</code> rather than online
-  search; chunkwise <code>TileScan</code> covers affine and bilinear recurrences rather
-  than arbitrary scans.</li>
+  tile sizes are chosen analytically from <code>TargetProfile</code> (Parakeet's
+  description of each target's L1/L2 cache size, GPU shared memory, and warp
+  width) rather than online search; chunkwise <code>TileScan</code> covers affine and
+  bilinear recurrences rather than arbitrary scans.</li>
 </ul>
 <h3 id="library-wrapping-numpy-scipy-and-arrow-pandas-3-roadmap">Library wrapping (<code>numpy</code>, <code>scipy</code>, and Arrow / pandas 3+ roadmap)<a class="headerlink" href="#library-wrapping-numpy-scipy-and-arrow-pandas-3-roadmap" title="Permanent link">&para;</a></h3>
 <ul>
@@ -1719,11 +1722,12 @@ or SciPy.</p>
   alongside planned <code>parakeet.numpy</code> and <code>parakeet.scipy</code> submodules in
   <a href="https://github.com/iskandr/parakeet/issues/117">Issue #117</a>.</li>
 <li><strong>Apache Arrow &amp; pandas 3+ roadmap:</strong> Parakeet's <code>RaggedArray(values, offsets)</code>
-  (with 64-bit offsets) and compile-time record types (<code>@dataclass</code> / SoA) map
-  directly onto Apache Arrow's columnar format (<code>LargeListArray</code> / <code>ListArray</code>,
+  (a flat values buffer plus 64-bit CSR row offsets for variable-length rows)
+  and compile-time record types (<code>@dataclass</code> / SoA) map directly onto Apache
+  Arrow's columnar format (<code>LargeListArray</code> / <code>ListArray</code>,
   <code>LargeStringArray</code> / <code>StringArray</code>, <code>StructArray</code>, plus optional validity
   bitmaps). Planned support for the zero-copy Arrow C Data Interface
-  Interface (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>)—tracked in
+  (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>)—tracked in
   <a href="https://github.com/iskandr/parakeet/issues/115">Issue #115</a>—is designed to
   unlock zero-copy interop with <strong>pandas 3+</strong>, Polars, PyArrow, and DuckDB.</li>
 </ul>

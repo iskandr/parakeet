@@ -2095,7 +2095,7 @@ single tiled pass without materializing the <code>Q × R</code> weight matrix:</
 </div>
 <h3 id="gaussian-kernel-regression">Gaussian kernel regression<a class="headerlink" href="#gaussian-kernel-regression" title="Permanent link">&para;</a></h3>
 <p>Nadaraya-Watson smoothing weights references by <code>exp(-gamma * ‖q[i] − x[j]‖²)</code>.
-<a href="../algebra/#law-1-rescaled-semiring-monoids">Law 1 rescaled-monoid tiling</a>
+<a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a>
 streams tiles without allocating an <code>N × M</code> weight matrix:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="3:5"><input checked="checked" id="__tabbed_3_1" name="__tabbed_3" type="radio" /><input id="__tabbed_3_2" name="__tabbed_3" type="radio" /><input id="__tabbed_3_3" name="__tabbed_3" type="radio" /><input id="__tabbed_3_4" name="__tabbed_3" type="radio" /><input id="__tabbed_3_5" name="__tabbed_3" type="radio" /><div class="tabbed-labels"><label for="__tabbed_3_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_3_2">Helpers (<code>_helpers</code>)</label><label for="__tabbed_3_3">Comprehension (<code>_comp</code>)</label><label for="__tabbed_3_4">Loop (<code>_loop</code>)</label><label for="__tabbed_3_5">Operators (<code>_par</code>)</label></div>
 <div class="tabbed-content">
@@ -2162,8 +2162,9 @@ streams tiles without allocating an <code>N × M</code> weight matrix:</p>
 <h3 id="histograms-and-tree-splits">Histograms and tree splits<a class="headerlink" href="#histograms-and-tree-splits" title="Permanent link">&para;</a></h3>
 <p>Gradient-boosted trees accumulate gradients and Hessians into feature bins and
 pick the split with maximum gain. All four styles below share the same gain
-helper and lower to <code>O(N)</code> <code>IndexScatter</code>, fusing both histograms into one
-<a href="../algebra/#law-6-privatized-scatter-ordered-multi-state-carries">thread-privatized pass</a>:</p>
+helper and lower to <code>O(N)</code> <a href="../primitives/#scatter"><code>IndexScatter</code></a>, fusing both
+histograms into one
+<a href="../algebra/#ordered-pairwise-folds-and-privatized-scatter">thread-privatized pass</a>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">_best_split_from_histograms</span><span class="p">(</span><span class="n">g_hist</span><span class="p">,</span> <span class="n">h_hist</span><span class="p">,</span> <span class="n">nbins</span><span class="p">,</span> <span class="n">reg_lambda</span><span class="p">):</span>
 <a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>  <span class="n">g_left</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">g_hist</span><span class="p">)</span>
 <a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a>  <span class="n">h_left</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">h_hist</span><span class="p">)</span>
@@ -2276,12 +2277,12 @@ broadcast tensor and triggers cache and register tiling:</p>
 <p>A plain <code>for t in range(T):</code> affine recurrence <code>s = a[t] * s + b[t]</code> works for
 arbitrary <code>a</code> (including zero or negative coefficients) without numerical
 underflow and rewrites via
-<a href="../algebra/#law-4-chunkwise-state-space-duality">Law 4 chunkwise duality</a> into
+<a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a> into
 a division-free parallel prefix scan. For short sequences with strictly positive
 decays (<code>a &gt; 0</code>), the closed-form prefix product can also be written directly
 in NumPy or <code>par.scan</code> (note that <code>b / np.cumprod(a)</code> underflows in <code>float32</code>
 for long sequences, and <code>_comp</code> does <code>O(T²)</code> work):</p>
-<div class="tabbed-set tabbed-alternate" data-tabs="6:4"><input checked="checked" id="__tabbed_6_1" name="__tabbed_6" type="radio" /><input id="__tabbed_6_2" name="__tabbed_6" type="radio" /><input id="__tabbed_6_3" name="__tabbed_6" type="radio" /><input id="__tabbed_6_4" name="__tabbed_6" type="radio" /><div class="tabbed-labels"><label for="__tabbed_6_1">Loop (<code>_loop</code> — arbitrary <code>a</code>, Law 4 <code>TileScan</code>)</label><label for="__tabbed_6_2">NumPy (<code>_numpy</code> — positive <code>a &gt; 0</code>)</label><label for="__tabbed_6_3">Comprehension (<code>_comp</code> — positive <code>a &gt; 0</code>)</label><label for="__tabbed_6_4">Operators (<code>_par</code> — positive <code>a &gt; 0</code>)</label></div>
+<div class="tabbed-set tabbed-alternate" data-tabs="6:4"><input checked="checked" id="__tabbed_6_1" name="__tabbed_6" type="radio" /><input id="__tabbed_6_2" name="__tabbed_6" type="radio" /><input id="__tabbed_6_3" name="__tabbed_6" type="radio" /><input id="__tabbed_6_4" name="__tabbed_6" type="radio" /><div class="tabbed-labels"><label for="__tabbed_6_1">Loop (<code>_loop</code> — arbitrary <code>a</code>, chunkwise <code>TileScan</code>)</label><label for="__tabbed_6_2">NumPy (<code>_numpy</code> — positive <code>a &gt; 0</code>)</label><label for="__tabbed_6_3">Comprehension (<code>_comp</code> — positive <code>a &gt; 0</code>)</label><label for="__tabbed_6_4">Operators (<code>_par</code> — positive <code>a &gt; 0</code>)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
@@ -2322,9 +2323,10 @@ for long sequences, and <code>_comp</code> does <code>O(T²)</code> work):</p>
 </div>
 </div>
 <h3 id="mamba-2-state-space-recurrence">Mamba-2 state-space recurrence<a class="headerlink" href="#mamba-2-state-space-recurrence" title="Permanent link">&para;</a></h3>
-<p>The same Law 4 pass turns a 6-line bilinear matrix-state loop into
-division-free chunkwise GEMMs that lower directly to CPU register tiles, Metal
-<code>simdgroup_matrix</code>, and CUDA TF32 WMMA:</p>
+<p>The same <a href="../algebra/#chunkwise-state-space-duality">chunkwise duality</a> pass
+turns a 6-line bilinear matrix-state loop into division-free chunkwise GEMMs
+that lower directly to CPU register tiles, Metal <code>simdgroup_matrix</code>, and CUDA
+TF32 WMMA:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">mamba2_ssd</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">a</span><span class="p">):</span>
 <a id="__codelineno-27-3" name="__codelineno-27-3" href="#__codelineno-27-3"></a>  <span class="n">T</span> <span class="o">=</span> <span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
@@ -2339,12 +2341,13 @@ division-free chunkwise GEMMs that lower directly to CPU register tiles, Metal
 <h2 id="5-attention-and-large-vocabulary-losses">5. Attention and large-vocabulary losses<a class="headerlink" href="#5-attention-and-large-vocabulary-losses" title="Permanent link">&para;</a></h2>
 <h3 id="causal-attention">Causal attention<a class="headerlink" href="#causal-attention" title="Permanent link">&para;</a></h3>
 <p>The <code>_numpy</code> and <code>_helpers</code> (<code>par.nn.scaled_dot_product_attention</code>) forms
-automatically compose <a href="../algebra/#law-1-rescaled-semiring-monoids">online monoidal tiling</a>
-(no <code>T × T</code> matrices), <a href="../algebra/#law-5-affine-tile-interval-mask-pruning">tile-interval block skipping</a>
+automatically compose <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid tiling</a>
+(no <code>T × T</code> matrices), <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-interval mask pruning</a>
 (upper triangle never loaded), and
-<a href="../algebra/#law-2-algebraic-rematerialization-in-reverse-mode-ad">rematerialized AD</a>
-under <code>par.grad</code>, <code>par.jvp</code>, and <code>par.hvp</code>. The <code>_comp</code>, <code>_loop</code>, and <code>_par</code>
-forms compute the exact same result without triggering <code>flash_monoid</code>:</p>
+<a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>
+under <a href="../autodiff/"><code>par.grad</code></a>, <code>par.jvp</code>, and <code>par.hvp</code>. The <code>_comp</code>, <code>_loop</code>,
+and <code>_par</code> forms compute the exact same result without triggering
+<code>flash_monoid</code>:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="7:5"><input checked="checked" id="__tabbed_7_1" name="__tabbed_7" type="radio" /><input id="__tabbed_7_2" name="__tabbed_7" type="radio" /><input id="__tabbed_7_3" name="__tabbed_7" type="radio" /><input id="__tabbed_7_4" name="__tabbed_7" type="radio" /><input id="__tabbed_7_5" name="__tabbed_7" type="radio" /><div class="tabbed-labels"><label for="__tabbed_7_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_7_2">Helpers (<code>_helpers</code>)</label><label for="__tabbed_7_3">Comprehension (<code>_comp</code>)</label><label for="__tabbed_7_4">Loop (<code>_loop</code>)</label><label for="__tabbed_7_5">Operators (<code>_par</code>)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -2484,7 +2487,7 @@ equivalent row-wise spellings:</p>
 </div>
 </div>
 <h3 id="multi-head-latent-attention">Multi-head latent attention<a class="headerlink" href="#multi-head-latent-attention" title="Permanent link">&para;</a></h3>
-<p><a href="../algebra/#law-3-bilinear-contraction-reassociation-shared-kv-tiling">Law 3 contraction reassociation</a>
+<p><a href="../algebra/#bilinear-contraction-reassociation">Bilinear contraction reassociation</a>
 absorbs <code>w_uk</code> into <code>q</code> and defers <code>w_uv</code> during short-query decode so tiled
 attention runs directly over the compressed latent <code>c_kv</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-38-1" name="__codelineno-38-1" href="#__codelineno-38-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
@@ -2510,9 +2513,10 @@ so all <code>G</code> query heads reuse one shared-memory load of <code>k</code>
 <hr />
 <h2 id="6-objects-methods-and-full-programs">6. Objects, methods, and full programs<a class="headerlink" href="#6-objects-methods-and-full-programs" title="Permanent link">&para;</a></h2>
 <h3 id="dataclasses-methods-and-polymorphic-dispatch">Dataclasses, methods, and polymorphic dispatch<a class="headerlink" href="#dataclasses-methods-and-polymorphic-dispatch" title="Permanent link">&para;</a></h3>
-<p><code>@dataclass</code> types and <code>par.nn.Module</code> subclasses inline pure methods,
-<code>@property</code>, <code>__call__</code>, and structural <code>match</code>/<code>case</code> completely during
-elaboration with zero <code>PyObject</code> overhead:</p>
+<p><code>@dataclass</code> types and <a href="../language/#objects-parnnmodule-and-records"><code>par.nn.Module</code></a>
+subclasses inline pure methods, <code>@property</code>, <code>__call__</code>, and structural
+<code>match</code>/<code>case</code> completely during <a href="../internals/#2-elaboration">elaboration</a>
+(Parakeet's compile-time staging pass) with zero <code>PyObject</code> overhead:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a><span class="nd">@dataclass</span>
 <a id="__codelineno-40-2" name="__codelineno-40-2" href="#__codelineno-40-2"></a><span class="k">class</span><span class="w"> </span><span class="nc">ProteinBackbone</span><span class="p">:</span>
 <a id="__codelineno-40-3" name="__codelineno-40-3" href="#__codelineno-40-3"></a><span class="w">  </span><span class="sd">"""Mutable-style @dataclass with pure methods, @property, and functional field updates."""</span>

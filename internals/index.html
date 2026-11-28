@@ -1566,13 +1566,16 @@ Python AST with compile-time values and emits IR only for runtime work:</p>
 <p><strong>Automatic differentiation</strong> (<code>autodiff.py</code>, <code>jvp.py</code>, <code>algebraic_vjp.py</code>)
 runs during elaboration: forward mode propagates symbolic tangents alongside
 primals, while reverse mode records operators on an algebraic tape, applies
-<a href="../algebra/#law-2-algebraic-rematerialization-in-reverse-mode-ad">Law 2 rematerialization</a>,
+<a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>,
 and emits adjoint operators back into the same pipeline.</p>
 <h2 id="3-middle-end-passes">3. Middle-end passes<a class="headerlink" href="#3-middle-end-passes" title="Permanent link">&para;</a></h2>
-<p><code>parakeet/transforms/pipeline.py</code> runs <strong>12 passes</strong> over the operator IR in
+<p><code>parakeet/transforms/pipeline.py</code> runs <strong>12 passes</strong> over the
+<a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a> in
 order (<code>parakeet.transforms.pipeline.names()</code>). When <code>config.verify</code> is enabled,
 <code>parakeet.verify</code> checks types, scoping, and buffer ownership after every pass;
-individual passes can be disabled via <code>config.skip_transforms</code>.</p>
+individual passes can be disabled via <code>config.skip_transforms</code>. Inspect which
+passes fired on your function with
+<a href="../primitives/#inspecting-your-own-functions"><code>par.show_rewrite</code></a>.</p>
 <table>
 <thead>
 <tr>
@@ -1623,7 +1626,7 @@ individual passes can be disabled via <code>config.skip_transforms</code>.</p>
 <td style="text-align: right;">7</td>
 <td><code>monoidal tiling</code></td>
 <td><code>monoid_tile.py</code></td>
-<td>Tile rescaled semiring reductions (attention, Split-K, CCE, RBF) with Law 5 tile-interval mask pruning</td>
+<td>Tile <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid</a> reductions (attention, Split-K, CCE, RBF) with <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-interval mask pruning</a></td>
 </tr>
 <tr>
 <td style="text-align: right;">8</td>
@@ -1722,11 +1725,12 @@ min/max, RNG) so CPU, Metal, and CUDA agree bit-for-bit on integer results.</p>
   runtime function pointer (thread pool, OpenMP, GCD, or sequential), so one
   compiled library serves every CPU backend.</li>
 <li><strong>GPU kernels (<code>backends/metal.py</code>, <code>cuda.py</code>, <code>tiled_gpu.py</code>, <code>monoidal_gpu.py</code>):</strong>
-  eligible <code>ParLoop</code>s and tiled plans emit MSL or CUDA kernels. On CUDA,
-  alpha-canonical kernel deduplication collapses structurally identical kernels
-  across repeated layers (such as transformer blocks) into one NVRTC compile.
-  Arrays remain device-resident across consecutive GPU kernels and across calls
-  via <code>par.to_device</code>.</li>
+  eligible <code>ParLoop</code>s and <a href="../primitives/#tile"><code>IndexTile</code></a> plans emit MSL or
+  CUDA kernels. On CUDA, alpha-canonical kernel deduplication collapses
+  structurally identical kernels across repeated layers (such as transformer
+  blocks) into one NVRTC compile. Arrays remain device-resident across
+  consecutive GPU kernels and across calls via
+  <a href="../backends/#device-residency-and-data-movement"><code>par.to_device</code></a>.</li>
 <li><strong>Calling convention:</strong> entry points receive flat 64-bit slots (scalars, plus
   pointer, offset, shape, and strides per array). Newly allocated outputs wrap
   into NumPy arrays without copying using a finalizer that releases the native

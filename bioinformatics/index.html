@@ -1679,12 +1679,12 @@ enum members, Parakeet provides two lightweight categorical encoders:</p>
 </tr>
 <tr>
 <td>3D protein RBF message passing</td>
-<td><a href="../algebra/#law-1-rescaled-semiring-monoids">Law 1 monoidal tiling</a> + <code>par.grad</code></td>
+<td><a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a> + <a href="../autodiff/"><code>par.grad</code></a></td>
 <td><code>O(N²)</code> pairwise distance &amp; weight matrices</td>
 </tr>
 <tr>
 <td>Banded Smith-Waterman &amp; DNA SSM</td>
-<td>Two-row banded DP + <a href="../algebra/#law-4-chunkwise-state-space-duality">Law 4 chunkwise scan</a></td>
+<td>Two-row banded DP + <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space scan</a></td>
 <td>Python DP interpreter overhead &amp; serial scan bottlenecks</td>
 </tr>
 </tbody>
@@ -1692,9 +1692,11 @@ enum members, Parakeet provides two lightweight categorical encoders:</p>
 <hr />
 <h2 id="1-fastq-2-bit-canonical-k-mers-and-read-qc">1. FASTQ 2-bit canonical k-mers and read QC<a class="headerlink" href="#1-fastq-2-bit-canonical-k-mers-and-read-qc" title="Permanent link">&para;</a></h2>
 <p>Parakeet accepts <code>list[str]</code> directly (packing fixed-length strings into 2D
-<code>uint8</code> or variable-length strings into <code>RaggedArray[uint8]</code>), compiles
-<code>DNA[seq]</code> and <code>GC[seq]</code> to 256-byte LUT gathers, and unboxes multi-output
-<code>par.map</code> tuples into one parallel pass:</p>
+<code>uint8</code> or variable-length strings into a <a href="../primitives/#expand"><code>RaggedArray</code></a>
+of flat <code>uint8</code> bytes plus CSR row offsets), compiles
+<a href="../language/#strings-alphabets-and-tokenization"><code>DNA[seq]</code> and <code>GC[seq]</code></a> to
+256-byte LUT gathers, and unboxes multi-output <a href="../operators/#map"><code>par.map</code></a>
+tuples into one parallel pass:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">A</span><span class="p">,</span> <span class="n">C</span><span class="p">,</span> <span class="n">G</span><span class="p">,</span> <span class="n">T</span> <span class="o">=</span> <span class="p">(</span><span class="n">DNA</span><span class="o">.</span><span class="n">code</span><span class="p">(</span><span class="n">b</span><span class="p">)</span> <span class="k">for</span> <span class="n">b</span> <span class="ow">in</span> <span class="s2">"ACGT"</span><span class="p">)</span>
@@ -1846,9 +1848,9 @@ most naive broadcasting expression to packed 64-bit POPCNT:</p>
 </code></pre></div>
 <h2 id="4-3d-protein-coordinate-rbf-message-passing">4. 3D protein coordinate RBF message passing<a class="headerlink" href="#4-3d-protein-coordinate-rbf-message-passing" title="Permanent link">&para;</a></h2>
 <p>Pairwise radial-basis-function smoothing over 3D residue coordinates <code>(N, 3)</code>
-uses the same <a href="../algebra/#law-1-rescaled-semiring-monoids">rescaled-monoid tiling</a>
+uses the same <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid tiling</a>
 as softmax attention—zero <code>O(N²)</code> buffers and directly differentiable through
-<code>par.grad</code>:</p>
+<a href="../autodiff/"><code>par.grad</code></a>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">protein_rbf_message_passing</span><span class="p">(</span><span class="n">coords</span><span class="p">,</span> <span class="n">features</span><span class="p">,</span> <span class="n">neg_inv_2sigma2</span><span class="p">):</span>
 <a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="sd">"""3D radial-basis-function message passing over residue coordinates (N, 3).</span>
@@ -1872,7 +1874,7 @@ as softmax attention—zero <code>O(N²)</code> buffers and directly differentia
 <h2 id="5-banded-smith-waterman-and-dna-state-space-scan">5. Banded Smith-Waterman and DNA state-space scan<a class="headerlink" href="#5-banded-smith-waterman-and-dna-state-space-scan" title="Permanent link">&para;</a></h2>
 <p>Two-row banded Smith-Waterman stays in <code>O(M)</code> L1 scratch, while 1D DNA
 exponential recurrences rewrite automatically into
-<a href="../algebra/#law-4-chunkwise-state-space-duality">Law 4 chunkwise parallel scans</a>:</p>
+<a href="../algebra/#chunkwise-state-space-duality">chunkwise parallel scans</a>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">banded_smith_waterman</span><span class="p">(</span><span class="n">seq_a</span><span class="p">,</span> <span class="n">seq_b</span><span class="p">,</span> <span class="n">match_score</span><span class="p">,</span> <span class="n">mismatch_pen</span><span class="p">,</span> <span class="n">gap_pen</span><span class="p">,</span> <span class="n">band_width</span><span class="p">):</span>
 <a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="sd">"""Banded Smith-Waterman local alignment score over sequences.</span>
@@ -1971,7 +1973,8 @@ compiled Python/NumPy:</p>
 <ol>
 <li><strong>Unitig collapse + SSHash minimizer index (<code>build_unitig_sshash_index</code>):</strong>
    collapses isoforms into maximal shared unitigs in CSR arrays with a
-   <code>FrozenHashTable</code> mapping sparse minimizers to unitig buckets.</li>
+   <code>FrozenHashTable</code> (Parakeet's immutable, compiled open-addressing hash table)
+   mapping sparse minimizers to unitig buckets.</li>
 <li><strong>Streaming unitig contiguity + Spearfish delta-mapping (<code>stream_map_long_reads</code>):</strong>
    extends Maximal Exact Matches along unitigs in <code>O(1)</code>/base (skipping hash
    lookups), projects anchors to isoforms via CSR postings, chains co-linear

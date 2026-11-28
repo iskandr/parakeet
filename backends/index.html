@@ -1569,10 +1569,11 @@ how parallel loops execute.</p>
 later with a linker error.</p>
 <h2 id="multi-core-cpu">Multi-core CPU<a class="headerlink" href="#multi-core-cpu" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Outermost parallelism:</strong> <code>map</code>, <code>allpairs</code>, <code>imap</code>, <code>parfor</code>, array
-  expressions, comprehensions, and associative reductions split across
-  <code>config.num_threads</code> threads (default: all cores). Nested parallel ops run
-  sequentially inside each worker.</li>
+<li><strong>Outermost parallelism:</strong> <a href="../operators/#map"><code>par.map</code></a>,
+  <a href="../operators/#allpairs"><code>par.allpairs</code></a>, <a href="../operators/#imap"><code>par.imap</code></a>,
+  <a href="../operators/#parfor"><code>par.parfor</code></a>, array expressions, comprehensions, and
+  associative reductions split across <code>config.num_threads</code> threads (default:
+  all cores). Nested parallel ops run sequentially inside each worker.</li>
 <li><strong>Grain threshold:</strong> Cheap loops run on the calling thread unless they have at
   least <code>2 * config.parallel_grain</code> iterations (default <code>8,192</code> per chunk).
   Loops containing inner loops always split.</li>
@@ -1612,9 +1613,10 @@ Python exceptions.</p>
 <ul>
 <li><strong><code>"nvrtc"</code> (default):</strong> compiles via NVRTC with LLVM IR optimizations and
   caches CUBINs on disk. Requires only an NVIDIA driver and matching CuPy wheel.</li>
-<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from Parakeet's flat <code>ParLoop</code> IR for
-  elementwise, loop, atomic, and warp-reduce kernels (loaded through the CUDA
-  driver JIT), falling back to NVRTC for tiled GEMMs and libm ops.</li>
+<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from Parakeet's lowered parallel loop IR
+  (<a href="../internals/#lowered-ir"><code>ParLoop</code></a>) for elementwise, loop, atomic, and
+  warp-reduce kernels (loaded through the CUDA driver JIT), falling back to
+  NVRTC for tiled GEMMs and libm ops.</li>
 <li><strong><code>"nvcc"</code>:</strong> compiles via standalone <code>nvcc --cubin -O3</code> when installed on
   <code>PATH</code>.</li>
 </ul>

@@ -1541,9 +1541,10 @@
 <p>Write ordinary NumPy, Python comprehensions, loops, or explicit data-parallel
 operators (<a href="operators/#map"><code>par.map</code></a>, <a href="operators/#reduce"><code>par.reduce</code></a>,
 <a href="operators/#fold"><code>par.fold</code></a>, <a href="operators/#scan"><code>par.scan</code></a>,
-<a href="operators/#allpairs"><code>par.allpairs</code></a>). Parakeet specializes your function
-for its input types, fuses and tiles the array math, and compiles native code
-for multi-core CPUs, Apple Metal, and NVIDIA CUDA.</p>
+<a href="operators/#allpairs"><code>par.allpairs</code></a>). On the first call, Parakeet
+<a href="internals/#1-specialization">specializes</a> your function for its input types
+and ranks, <a href="algebra/">fuses and tiles</a> the array math algebraically, and
+compiles native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.</p>
 <p><a class="md-button md-button--primary" href="quickstart/">Get started</a>
 <a class="md-button" href="gallery/">Explore the gallery</a></p>
 </div>
@@ -1576,9 +1577,12 @@ GPU.</p>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Idiomatic Python &amp; NumPy</strong></div>
 <p>Write NumPy expressions, comprehensions, explicit loops, Pythonic
-<code>par.nn.Module</code> / <code>@dataclass</code> objects, or explicit operators (<code>par.map</code>,
-<code>par.fold</code>, <code>par.scan</code>, <code>par.scatter_add</code>, <code>par.wavefront</code>). Unsupported
-constructs fail loudly with your exact source line.</p>
+<a href="language/#objects-parnnmodule-and-records"><code>par.nn.Module</code></a> / <code>@dataclass</code>
+objects, or explicit operators (<a href="operators/#map"><code>par.map</code></a>,
+<a href="operators/#fold"><code>par.fold</code></a>, <a href="operators/#scan"><code>par.scan</code></a>,
+<a href="operators/#scatter_add"><code>par.scatter_add</code></a>,
+<a href="operators/#wavefront"><code>par.wavefront</code></a>). Unsupported constructs fail loudly
+with your exact source line.</p>
 <p><a href="language/">Compiled language</a> · <a href="operators/">Operators</a></p>
 </div>
 <div class="pk-prim-card">
@@ -1599,7 +1603,8 @@ forward pass, backward pass, and optimizer compile into one native step.</p>
 <div class="pk-prim-head"><strong>Multi-core CPU, Metal &amp; CUDA</strong></div>
 <p>One Python function compiles to sequential C, multi-core threads, OpenMP, GCD,
 Apple Metal, or NVIDIA CUDA (with TF32 Tensor Cores). Keep arrays resident on
-device across calls with <code>par.to_device</code>.</p>
+device across calls with
+<a href="backends/#device-residency-and-data-movement"><code>par.to_device</code></a>.</p>
 <p><a href="backends/">Backends and GPUs</a> · <a href="release-benchmarks/">Benchmarks</a></p>
 </div>
 </div>

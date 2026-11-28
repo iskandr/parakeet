@@ -1526,9 +1526,11 @@
 <h1 id="performance-and-tuning">Performance and tuning<a class="headerlink" href="#performance-and-tuning" title="Permanent link">&para;</a></h1>
 <div class="admonition tip">
 <p class="admonition-title">Cross-library benchmarks</p>
-<p>For head-to-head comparisons against PyTorch, <code>torch.compile</code>, JAX, CuPy,
-Faiss, PyKeOps, RDKit, Biopython, and edlib on NVIDIA L4 and Apple M1 Pro,
-see <a href="../release-benchmarks/">Benchmarks</a>. This page explains <em>when</em> Parakeet
+<p>For head-to-head comparisons against PyTorch, <code>torch.compile</code>, JAX, Numba,
+CuPy, Faiss, PyKeOps, XGBoost, LightGBM, RDKit, Biopython, <code>parasail</code>,
+<code>rapidfuzz</code>, and <code>edlib</code> on NVIDIA A100, 32-core CPU, NVIDIA L4, and Apple
+M1 Pro (including cold compile times), see
+<a href="../release-benchmarks/">Benchmarks</a>. This page explains <em>when</em> Parakeet
 wins or loses and how to tune your code.</p>
 </div>
 <h2 id="where-parakeet-wins-vs-where-it-doesnt">Where Parakeet wins vs. where it doesn't<a class="headerlink" href="#where-parakeet-wins-vs-where-it-doesnt" title="Permanent link">&para;</a></h2>
@@ -1741,18 +1743,23 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS directly by default
 (<code>config.blas = True</code>).</p>
 <h2 id="practical-tuning-checklist">Practical tuning checklist<a class="headerlink" href="#practical-tuning-checklist" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Keep arrays contiguous:</strong> specializations track C-contiguity; unit-stride
-  arrays vectorize cleanly on CPU and coalesce on GPU.</li>
-<li><strong>Keep GPU arrays resident:</strong> wrap repeated GPU inputs with <code>par.to_device</code>
-  so you do not pay host-to-device transfers on every call.</li>
+<li><strong>Keep arrays contiguous:</strong> <a href="../internals/#1-specialization">specializations</a>
+  track C-contiguity; unit-stride arrays vectorize cleanly on CPU and coalesce
+  on GPU.</li>
+<li><strong>Keep GPU arrays resident:</strong> wrap repeated GPU inputs with
+  <a href="../backends/#device-residency-and-data-movement"><code>par.to_device</code></a> so you do
+  not pay host-to-device transfers on every call.</li>
 <li><strong>Use <code>float32</code> on Apple Metal:</strong> Metal has no hardware <code>float64</code> and falls
   back to CPU for double-precision loops.</li>
 <li><strong>Enable Tensor Cores on NVIDIA <code>sm_80+</code>:</strong> set <code>par.config.tensor_cores = True</code>
   (or <code>PARAKEET_TENSOR_CORES=1</code>) for TF32 WMMA matmuls and training steps.</li>
 <li><strong>Prefer expressions / operators over raw <code>for</code> loops:</strong> NumPy expressions,
-  comprehensions, <code>par.map</code>, <code>par.fold</code>, and <code>par.scatter_add</code> parallelize
-  automatically; arbitrary sequential <code>for</code> loops do not (except recognized
-  Law 4 affine/bilinear recurrences and canonical <code>out[idx[i]] += v</code> scatters).</li>
+  comprehensions, <a href="../operators/#map"><code>par.map</code></a>,
+  <a href="../operators/#fold"><code>par.fold</code></a>, and
+  <a href="../operators/#scatter_add"><code>par.scatter_add</code></a> parallelize automatically;
+  arbitrary sequential <code>for</code> loops do not (except recognized
+  <a href="../algebra/#chunkwise-state-space-duality">chunkwise affine/bilinear recurrences</a>
+  and canonical <code>out[idx[i]] += v</code> <a href="../primitives/#scatter">scatter accumulations</a>).</li>
 <li><strong>Inline across helpers:</strong> put the outer workflow inside one <code>@par.jit</code>
   function so fusion crosses helper boundaries automatically.</li>
 <li><strong>Drop checks when verified:</strong> <code>@par.jit(bounds_check=False)</code> eliminates
