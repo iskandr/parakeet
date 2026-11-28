@@ -94,6 +94,10 @@ __device__ __forceinline__ T pk_shfl_down(T v, int delta) {
   return __shfl_down_sync(0xffffffffu, v, delta);
 }
 template <typename T>
+__device__ __forceinline__ T pk_shfl_xor(T v, int lane_mask) {
+  return __shfl_xor_sync(0xffffffffu, v, lane_mask);
+}
+template <typename T>
 __device__ __forceinline__ T pk_shfl_bcast(T v, int src_lane) {
   return __shfl_sync(0xffffffffu, v, src_lane);
 }
@@ -270,6 +274,17 @@ static inline T pk_shfl_down(T v, int delta) {
   pk_shfl_buf[w][l] = v;
   __syncwarp();
   T res = (l + delta < 32) ? pk_shfl_buf[w][l + delta] : v;
+  __syncwarp();
+  return res;
+}
+template <typename T>
+static inline T pk_shfl_xor(T v, int lane_mask) {
+  static T pk_shfl_buf[8][32];
+  int w = (int)((threadIdx.x >> 5) & 7u), l = (int)(threadIdx.x & 31u);
+  __syncwarp();
+  pk_shfl_buf[w][l] = v;
+  __syncwarp();
+  T res = pk_shfl_buf[w][(l ^ lane_mask) & 31];
   __syncwarp();
   return res;
 }
@@ -1480,11 +1495,13 @@ class CudaDevice(DeviceBase):
         return
       n = base_blocks
       csize = 1
-      if sk_spec is not None and self.profile.num_compute_units > 0 and base_blocks < self.profile.num_compute_units:
+      if (
+        sk_spec is not None and self.profile.num_compute_units > 0 and base_blocks * 2 <= self.profile.num_compute_units
+      ):
         k_kind, k_val, ob_idx = sk_spec
         k_dim = k_val if k_kind == 0 else struct.unpack_from("<q", raw_ctx, k_val)[0]
-        if k_dim >= 256:
-          sk = min(16, max(1, (self.profile.num_compute_units * 2) // base_blocks), k_dim // 64)
+        if k_dim >= 512:
+          sk = min(16, max(1, (self.profile.num_compute_units * 2) // base_blocks), k_dim // 128)
           if sk > 1:
             split_k_val = sk
             split_k_out_idx = ob_idx

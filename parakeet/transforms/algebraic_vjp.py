@@ -657,7 +657,13 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
   body.append(ReleaseScope(scope))
 
-  out_bufs: dict[str, Var] = {"dq": dq_arr.buf, "dk": dk_arr.buf, "dv": dv_arr.buf}
+  out_bufs: dict[str, Var] = {}
+  if active_q:
+    out_bufs["dq"] = dq_arr.buf
+  if active_k:
+    out_bufs["dk"] = dk_arr.buf
+  if active_v:
+    out_bufs["dv"] = dv_arr.buf
   if db_arr is not None:
     out_bufs["db"] = db_arr.buf
   stages: dict[str, TileStage] = {"q": q_st, "k": k_st, "v": v_st, "do": do_st}
@@ -1659,6 +1665,11 @@ def _bwd_cce(tape, el, node, g: ArrayVal) -> None:
   body.append(ForRange(v_lp, ZERO, n_dim, ONE, v_blk, Scope("loop")))
   body.append(ReleaseScope(scope))
 
+  out_bufs: dict[str, Var] = {}
+  if active_h:
+    out_bufs["dh"] = dh_arr.buf
+  if active_w:
+    out_bufs["dw"] = dw_arr.buf
   plan = MonoidalTilePlan(
     kind="cce_bwd",
     elt=elt,
@@ -1668,7 +1679,7 @@ def _bwd_cce(tape, el, node, g: ArrayVal) -> None:
     n_dim=n_dim,
     k_dim=k_dim,
     stages={"h": h_st, "w": w_st},
-    out_bufs={"dh": dh_arr.buf, "dw": dw_arr.buf},
+    out_bufs=out_bufs,
     aux_exprs={
       "m_buf": m_1d.buf,
       "m_offset": m_1d.offset,

@@ -34,6 +34,22 @@ def _plain_attention(q, k, v):
   return (e / np.sum(e, axis=-1, keepdims=True)) @ v
 
 
+def _causal_attn_loss(q, k, v, mask):
+  s = (q @ k.swapaxes(-1, -2)) * np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
+  s = np.where(mask, s, np.float32(-1e9))
+  e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+  out = (e / np.sum(e, axis=-1, keepdims=True)) @ v
+  return np.sum(out * out)
+
+
+def _cce_loss(h, w, tgt):
+  logits = h @ w
+  shifted = logits - np.max(logits, axis=1, keepdims=True)
+  lse = np.log(np.sum(np.exp(shifted), axis=1))
+  picked = shifted[np.arange(h.shape[0]), tgt]
+  return -np.mean(picked - lse)
+
+
 def _cuda_available() -> bool:
   return os.environ.get("PARAKEET_CUDA_SIMULATE") == "1" or pk.available_backends().get("cuda") == "ok"
 
@@ -121,12 +137,125 @@ def _run_matrix_unit_checks(backend: str, *, tensor_cores: bool, marker: str | N
     cce = pk.jit(cut_cross_entropy)
     spec_cce = cce.specialize(h, w, tgt)
     if marker is not None:
-      assert any(marker in src for src in spec_cce.kernels)
+      cce_marker = "pk_mma_m16n8k8_tf32(" if (backend == "cuda" and tensor_cores) else marker
+      assert any(cce_marker in src.split("pk_kernel(", 1)[-1] for src in spec_cce.kernels)
+    if backend == "cuda" and tensor_cores:
+      assert any("pk_cp_async_16(" in src.split("pk_kernel(", 1)[-1] for src in spec_cce.kernels)
     loss = cce(*pk.to_device((h, w, tgt), backend=backend))
     logits = h.astype("d") @ w.astype("d")
     z = logits - logits.max(1, keepdims=True)
     ref_loss = np.mean(np.log(np.exp(z).sum(1)) - z[np.arange(71), tgt])
     np.testing.assert_allclose(float(loss), float(ref_loss), rtol=1e-3, atol=1e-3)
+
+    # 7. Transposed W (h @ w.T -> b_col_major=True) and transposed H (h.T @ w -> a_col_major=True)
+    wt = np.ascontiguousarray(w.T)
+    ht = np.ascontiguousarray(h.T)
+
+    @pk.jit
+    def cce_wt(h_in, wt_in, t_in):
+      return cut_cross_entropy(h_in, wt_in.T, t_in)
+
+    @pk.jit
+    def cce_ht(ht_in, w_in, t_in):
+      return cut_cross_entropy(ht_in.T, w_in, t_in)
+
+    loss_wt = cce_wt(*pk.to_device((h, wt, tgt), backend=backend))
+    loss_ht = cce_ht(*pk.to_device((ht, w, tgt), backend=backend))
+    np.testing.assert_allclose(float(loss_wt), float(ref_loss), rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(float(loss_ht), float(ref_loss), rtol=1e-3, atol=1e-3)
+
+
+def _symbolic_causal_attn_loss(q, k, v):
+  t = q.shape[0]
+  idx = np.arange(t)
+  causal = idx[:, None] >= idx[None, :]
+  s = np.where(causal, (q @ k.T) * np.float32(0.125), np.float32(-np.inf))
+  m = np.max(s, axis=-1, keepdims=True)
+  e = np.exp(s - m)
+  o = (e / np.sum(e, axis=-1, keepdims=True)) @ v
+  return np.sum(o * o)
+
+
+def test_monoidal_bwd_mma_cuda():
+  if not _cuda_available():
+    pytest.skip("CUDA backend/simulator unavailable")
+  rng = np.random.default_rng(42)
+  _vg_attn = pk.value_and_grad(_causal_attn_loss, argnum=(0, 1, 2))
+
+  @pk.jit
+  def vg_attn(q, k, v, mask):
+    return _vg_attn(q, k, v, mask)
+
+  for shape_q, shape_v in [
+    ((1, 2, 40, 32), (1, 2, 40, 32)),
+    ((1, 1, 36, 64), (1, 1, 36, 64)),
+    ((1, 1, 36, 80), (1, 1, 36, 80)),
+    ((1, 1, 37, 37), (1, 1, 37, 45)),  # non-multiple-of-8 K, D
+    ((1, 1, 36, 80), (1, 1, 36, 32)),  # asymmetric K > 64, D <= 64
+    ((1, 1, 36, 32), (1, 1, 36, 80)),  # asymmetric K <= 64, D > 64
+  ]:
+    q = (rng.standard_normal(shape_q) * 0.2).astype(np.float32)
+    k = (rng.standard_normal(shape_q) * 0.2).astype(np.float32)
+    v = (rng.standard_normal(shape_v) * 0.2).astype(np.float32)
+    mask = np.tril(np.ones((shape_q[-2], shape_q[-2]), dtype=bool))
+    with pk.options(backend="c"):
+      l_ref, (dq_ref, dk_ref, dv_ref) = vg_attn(q, k, v, mask)
+    with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=True):
+      spec = vg_attn.specialize(q, k, v, mask)
+      assert any("pk_mma_m16n8k8_tf32(" in src.split("pk_kernel(", 1)[-1] for src in spec.kernels)
+      l_gpu, (dq_gpu, dk_gpu, dv_gpu) = vg_attn(q, k, v, mask)
+    np.testing.assert_allclose(l_gpu, l_ref, rtol=5e-3, atol=5e-3)
+    np.testing.assert_allclose(dq_gpu, dq_ref, rtol=5e-3, atol=5e-3)
+    np.testing.assert_allclose(dk_gpu, dk_ref, rtol=5e-3, atol=5e-3)
+    np.testing.assert_allclose(dv_gpu, dv_ref, rtol=5e-3, atol=5e-3)
+
+  # Symbolic causal mask with -inf fill (Law 5 affine skip) + partial argnum (dQ only)
+  _vg_sym = pk.value_and_grad(_symbolic_causal_attn_loss, argnum=(0, 1, 2))
+  vg_q_only = pk.value_and_grad(_symbolic_causal_attn_loss, argnum=0)
+
+  @pk.jit
+  def vg_sym(q, k, v):
+    return _vg_sym(q, k, v)
+
+  qs = (rng.standard_normal((40, 32)) * 0.2).astype(np.float32)
+  ks = (rng.standard_normal((40, 32)) * 0.2).astype(np.float32)
+  vs = (rng.standard_normal((40, 32)) * 0.2).astype(np.float32)
+  with pk.options(backend="c"):
+    ls_ref, (dqs_ref, dks_ref, dvs_ref) = vg_sym(qs, ks, vs)
+  with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=True):
+    spec_s = vg_sym.specialize(qs, ks, vs)
+    assert any("pk_mma_m16n8k8_tf32(" in src.split("pk_kernel(", 1)[-1] for src in spec_s.kernels)
+    ls_gpu, (dqs_gpu, dks_gpu, dvs_gpu) = vg_sym(qs, ks, vs)
+    _, dqs_only = vg_q_only(qs, ks, vs)
+  np.testing.assert_allclose(ls_gpu, ls_ref, rtol=5e-3, atol=5e-3)
+  np.testing.assert_allclose(dqs_gpu, dqs_ref, rtol=5e-3, atol=5e-3)
+  np.testing.assert_allclose(dks_gpu, dks_ref, rtol=5e-3, atol=5e-3)
+  np.testing.assert_allclose(dvs_gpu, dvs_ref, rtol=5e-3, atol=5e-3)
+  np.testing.assert_allclose(dqs_only, dqs_ref, rtol=5e-3, atol=5e-3)
+
+  _vg_cce = pk.value_and_grad(_cce_loss, argnum=(0, 1))
+  vg_cce_w = pk.value_and_grad(_cce_loss, argnum=1)
+
+  @pk.jit
+  def vg_cce(h, w, tgt):
+    return _vg_cce(h, w, tgt)
+
+  for m_dim, k_dim, v_dim in [(40, 37, 70), (132, 64, 96)]:
+    h = (rng.standard_normal((m_dim, k_dim)) * 0.1).astype(np.float32)
+    w = (rng.standard_normal((k_dim, v_dim)) * 0.1).astype(np.float32)
+    tgt = rng.integers(v_dim, size=m_dim, dtype=np.int64)
+    tgt[0] = -1  # negative target index wrap check
+    with pk.options(backend="c"):
+      l_ref, (dh_ref, dw_ref) = vg_cce(h, w, tgt)
+    with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=True):
+      spec_c = vg_cce.specialize(h, w, tgt)
+      assert any("pk_mma_m16n8k8_tf32(" in src.split("pk_kernel(", 1)[-1] for src in spec_c.kernels)
+      l_gpu, (dh_gpu, dw_gpu) = vg_cce(h, w, tgt)
+      _, dw_only = vg_cce_w(h, w, tgt)
+    np.testing.assert_allclose(l_gpu, l_ref, rtol=5e-3, atol=5e-3)
+    np.testing.assert_allclose(dh_gpu, dh_ref, rtol=5e-3, atol=5e-3)
+    np.testing.assert_allclose(dw_gpu, dw_ref, rtol=5e-3, atol=5e-3)
+    np.testing.assert_allclose(dw_only, dw_ref, rtol=5e-3, atol=5e-3)
 
 
 def test_monoidal_wmma_cuda():
