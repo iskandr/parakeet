@@ -109,11 +109,13 @@ ownership is tracked via `private_data` tokens and `release` callbacks.
 import parakeet as par
 import parakeet.arrow as pa_pk
 
+
 # Any Arrow-compatible object (PyArrow, pandas 3+, Polars, DuckDB) crosses @par.jit directly:
 @par.jit
 def revenue(tbl):
   kept = tbl[tbl["qty"] >= 2.0]
   return (kept["price"] * kept["qty"]).sum()
+
 
 # Parakeet RaggedArray, MaskedArray, and Table also export zero-copy via __arrow_c_array__ / __arrow_c_stream__:
 # pyarrow.table(my_parakeet_table)  or  pandas.DataFrame.from_arrow(my_parakeet_table)
@@ -147,9 +149,7 @@ import parakeet.pandas as ppd
 @par.jit
 def dept_summary(df, bonus_index):
   active = df[df["active"]]
-  enriched = active.assign(
-    comp=active["salary"] + active.join_lookup("dept", bonus_index, default=0.0)
-  )
+  enriched = active.assign(comp=active["salary"] + active.join_lookup("dept", bonus_index, default=0.0))
   gb = enriched.groupby("dept", 3)
   # All 4 groupby aggregations fuse into ONE single-pass IndexScatter!
   return gb.sum("comp"), gb.mean("comp"), gb.max("comp"), gb.count("comp")
