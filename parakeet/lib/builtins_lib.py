@@ -66,12 +66,16 @@ def _len(el, x):
     return Const(len(x.items), I)
   if isinstance(x, (VecVal, FixedListVal)):
     return x.length
-  if isinstance(x, (tuple, str)):
+  if isinstance(x, (tuple, str, dict)):
     return Const(len(x), I)
   if isinstance(x, RangeVal):
     return el.range_length(x)
   if isinstance(x, (ZipVal, EnumerateVal, ChainVal, ProductVal, BatchedVal)):
     return el.iter_source(x)[0]
+  if (rec := record_type(x)) is not None and rec.cls is not dict:
+    raw_len = inspect.getattr_static(rec.cls, "__len__", None)
+    if isinstance(raw_len, pytypes.FunctionType):
+      return el.call_user(el.lift(raw_len), [x], {}, None)
   raise el.error(TypeInferenceError, f"object of type {describe(x)} has no len()")
 
 
@@ -313,6 +317,10 @@ def _slice(el, start, stop=None, step=None):
 
 @register(abs)
 def _abs(el, x):
+  if (rec := record_type(x)) is not None and rec.cls is not dict:
+    raw_abs = inspect.getattr_static(rec.cls, "__abs__", None)
+    if isinstance(raw_abs, pytypes.FunctionType):
+      return el.call_user(el.lift(raw_abs), [x], {}, None)
   return el.apply_ufunc(UF["abs"], [x], python=True)
 
 

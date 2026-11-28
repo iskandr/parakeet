@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import inspect
+import sys
 import types as pytypes
 from collections.abc import Callable
 from typing import Any
@@ -90,13 +91,25 @@ def source(*targets, name: str | None = None):
   return deco
 
 
+_scipy_hooked = False
+
+
 def lookup(obj) -> Callable | None:
+  global _scipy_hooked
   try:
     impl = FUNCTIONS.get(obj)
   except TypeError:  # unhashable
     return None
   if impl is not None:
     return impl
+  if not _scipy_hooked and "scipy" in sys.modules:
+    _scipy_hooked = True
+    from .. import scipy as _psp
+
+    _psp._register_optional_scipy()
+    impl = FUNCTIONS.get(obj)
+    if impl is not None:
+      return impl
   if isinstance(obj, np.ufunc):
     uf = prims.BY_NUMPY.get(obj)
     if uf is not None:

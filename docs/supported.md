@@ -3,9 +3,13 @@
 Generated from Parakeet's library registry by `tools/gen_supported.py`. Anything not listed here
 raises an `UnsupportedError` naming the function (and suggesting similarly named supported ones).
 
-## NumPy element-wise functions (ufuncs)
+For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas—plus explicit **not supported**
+tables and alternatives—see [Library wrappers & Arrow / pandas](wrappers.md).
 
-All follow NumPy 2 broadcasting and type promotion rules.
+## NumPy element-wise functions (ufuncs, `parakeet.numpy`)
+
+All follow NumPy 2 broadcasting and type promotion rules (accessible via either `import numpy as np`
+or `import parakeet.numpy as pnp`).
 
 |  |  |  |  |
 |---|---|---|---|
@@ -29,7 +33,7 @@ All follow NumPy 2 broadcasting and type promotion rules.
 | `np.sin` | `np.sinh` | `np.sqrt` | `np.square` |
 | `np.subtract` | `np.tan` | `np.tanh` | `np.trunc` |
 
-## NumPy functions
+## NumPy functions (`parakeet.numpy`)
 
 |  |  |  |  |
 |---|---|---|---|
@@ -63,7 +67,7 @@ All follow NumPy 2 broadcasting and type promotion rules.
 | `np.true_divide` | `np.unique` | `np.var` | `np.vdot` |
 | `np.vstack` | `np.where` | `np.zeros` | `np.zeros_like` |
 
-## `np.linalg` and `np.random`
+## `np.linalg` and `np.random` (`parakeet.numpy.linalg`, `parakeet.numpy.random`)
 
 |  |  |  |  |
 |---|---|---|---|
@@ -73,6 +77,30 @@ All follow NumPy 2 broadcasting and type promotion rules.
 | `np.random.permutation` | `np.random.rand` | `np.random.randint` | `np.random.randn` |
 | `np.random.random` | `np.random.random_sample` | `np.random.ranf` | `np.random.sample` |
 | `np.random.seed` | `np.random.shuffle` | `np.random.standard_normal` | `np.random.uniform` |
+
+## SciPy wrapper (`parakeet.scipy`)
+
+Works with zero SciPy installation (and registers matching real `scipy.*` callables when installed).
+
+|  |  |  |  |
+|---|---|---|---|
+| `par.scipy.linalg.cholesky` | `par.scipy.linalg.det` | `par.scipy.linalg.eigh` | `par.scipy.linalg.eigvalsh` |
+| `par.scipy.linalg.inv` | `par.scipy.linalg.lstsq` | `par.scipy.linalg.norm` | `par.scipy.linalg.pinv` |
+| `par.scipy.linalg.qr` | `par.scipy.linalg.solve` | `par.scipy.linalg.svd` | `par.scipy.signal.lfilter` |
+| `par.scipy.spatial.distance.cdist` | `par.scipy.spatial.distance.pdist` | `par.scipy.special.erf` | `par.scipy.special.erfc` |
+| `par.scipy.special.expit` | `par.scipy.special.gamma` | `par.scipy.special.gammaln` | `par.scipy.special.logit` |
+| `par.scipy.special.logsumexp` | `par.scipy.special.ndtr` | `par.scipy.special.softmax` | `par.scipy.special.xlogy` |
+
+## Apache Arrow & pandas wrappers (`parakeet.arrow`, `parakeet.pandas`)
+
+Zero-dependency Arrow C Data Interface (`__arrow_c_array__` / `__arrow_c_stream__`) and thin columnar
+records built directly on Parakeet's core `Index*` primitives.
+
+|  |  |  |  |
+|---|---|---|---|
+| `par.arrow.from_arrow` | `par.arrow.to_arrow` | `par.arrow.to_arrow_stream` | `par.arrow.MaskedArray` |
+| `par.arrow.Table` | `par.pandas.Series` | `par.pandas.DataFrame` | `par.pandas.GroupBy` |
+| `par.pandas.from_pandas` | `par.pandas.to_pandas` |  |  |
 
 ## Array attributes and methods
 
@@ -129,4 +157,14 @@ All follow NumPy 2 broadcasting and type promotion rules.
 | `parakeet.fold` | `parakeet.imap` | `parakeet.ireduce` | `parakeet.map` |
 | `parakeet.outer_map` | `parakeet.parfor` | `parakeet.pmap1` | `parakeet.pmap2` |
 | `parakeet.pmap2_trim` | `parakeet.reduce` | `parakeet.scan` | `parakeet.scatter_add` |
-| `parakeet.soft_align` | `parakeet.topk` | `parakeet.wavefront` |  |
+| `parakeet.scatter_reduce` | `parakeet.soft_align` | `parakeet.topk` | `parakeet.wavefront` |
+
+## Explicitly not supported
+
+The items below fail loudly at compile time or import time (see [Library wrappers](wrappers.md) for details and alternatives):
+
+* **NumPy kwargs:** `out`, `where`, `order`, `subok`, `casting`, `initial (non-scalar)`, `like`
+* **NumPy submodules:** `numpy.fft`, `numpy.ma`, `numpy.polynomial`, `numpy.char / numpy.strings`, `numpy.datetime64 / timedelta64`
+* **SciPy submodules:** `scipy.optimize`, `scipy.integrate`, `scipy.interpolate`, `scipy.sparse`, `scipy.stats`, `scipy.fft`, `scipy.ndimage`, `scipy.cluster`
+* **Arrow formats:** `d:p,s[,w]`, `tdD/tdm/tt*/ts*/ti*`, `vu/vz`, `+w:n`, `+m`, `+ud:/+us:`, `+r`, `nullable`, `dictionary-encoded`
+* **pandas features:** Index / MultiIndex alignment, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex & locale collation, Dynamic-cardinality string groupby, pivot / pivot_table / melt / stack / unstack, rolling / expanding custom Python UDFs, DataFrame.apply(axis=1) with dynamic types

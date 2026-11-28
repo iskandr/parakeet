@@ -20,7 +20,7 @@ import math as _math
 
 import numpy as _np
 
-from . import dsl, errors, frontend, lib, ndtypes, nn, optim, prims, syntax, transforms
+from . import arrow, dsl, errors, frontend, lib, ndtypes, nn, numpy, optim, pandas, prims, syntax, transforms
 from ._version import __version__
 from .api import (
   DeviceArray,
@@ -37,6 +37,7 @@ from .api import (
   to_host,
   typed_repr,
 )
+from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
 from .config import config, options
 from .dsl import RewriteReport, show_rewrite
 from .errors import (
@@ -80,6 +81,7 @@ from .lib.adverbs import (
   reduce,
   scan,
   scatter_add,
+  scatter_reduce,
   stop_gradient,
   tanimoto_topk,
   topk,
@@ -200,6 +202,12 @@ def __getattr__(name: str):
     from . import api
 
     return api.openmp_available
+  if name == "scipy":  # lazy submodule so `import parakeet` never pays scipy startup cost
+    import importlib
+
+    mod = importlib.import_module(".scipy", __name__)
+    globals()["scipy"] = mod
+    return mod
   raise AttributeError(f"module 'parakeet' has no attribute {name!r}")
 
 
@@ -212,19 +220,19 @@ def clear_cache() -> int:
 
 __all__ = [
     "Alphabet", "BackendError", "BackendUnavailable", "BlockMask", "CompileError", "DeviceArray", "FallbackWarning",
-    "FrozenHashTable", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
-    "Specialization", "StaticValueError", "TargetProfile",
+    "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
+    "Specialization", "StaticValueError", "Table", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
-    "allpairs", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
+    "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
     "bswap", "checkpoint", "clear_cache", "clz", "config", "ctz", "custom_jvp", "custom_vjp", "each", "errors",
-    "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "hessian", "hvp", "ifilter_reduce",
+    "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "hessian", "hvp", "ifilter_reduce",
     "imap", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
-    "linear_transpose", "linearize", "map", "morton_order", "nn", "optim",
-    "options", "outer_map", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
-    "pmap2_trim", "popcount", "ragged_partition", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "seed",
+    "linear_transpose", "linearize", "map", "morton_order", "nn", "numpy", "optim",
+    "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
+    "pmap2_trim", "popcount", "ragged_partition", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
     "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax",
     "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
-    "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
+    "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
     "varlen_flash_attention", "vjp", "vjp_for", "wavefront",
     "ndtypes", "openmp_available", "prims", "run_python_fn", "specialize", "target_profile",
     "to_device", "to_host", "typed_repr",

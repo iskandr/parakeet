@@ -1260,7 +1260,7 @@ class Elaborator(ArrayMixin):
       isinstance(fn, type)
       and is_dataclass(fn)
       and getattr(fn, "__dataclass_params__", None) is not None
-      and not fn.__module__.startswith("parakeet.")
+      and (not fn.__module__.startswith("parakeet.") or getattr(fn, "__parakeet_record__", False))
     ):
       return self._construct_dataclass(fn, args, kwargs, node)
     if isinstance(fn, operator.itemgetter):
@@ -1296,17 +1296,26 @@ class Elaborator(ArrayMixin):
         raise self.error(TypeInferenceError, f"{fn.__name__}() expects an integer, got {describe(val)}", node)
       return cast(val, WeakInt)
     if isinstance(fn, BoundMethod):
-      if isinstance(fn.obj, dict) and fn.name == "get":
-        if not 1 <= len(args) <= 2 or kwargs:
-          raise self.error(TypeInferenceError, "dict.get() takes 1 or 2 positional arguments", node)
-        key_arg = args[0]
-        default_arg = args[1] if len(args) == 2 else None
-        if isinstance(key_arg, str):
-          return fn.obj.get(key_arg, default_arg)
-        lut = self._char_dict_lut(fn.obj, key_arg, default=default_arg, node=node)
-        if lut is not None:
-          return lut
-        raise self.error(StaticValueError, "dictionary lookup requires a known string key", node)
+      if isinstance(fn.obj, dict):
+        if fn.name == "get":
+          if not 1 <= len(args) <= 2 or kwargs:
+            raise self.error(TypeInferenceError, "dict.get() takes 1 or 2 positional arguments", node)
+          key_arg = args[0]
+          default_arg = args[1] if len(args) == 2 else None
+          if isinstance(key_arg, str):
+            return fn.obj.get(key_arg, default_arg)
+          lut = self._char_dict_lut(fn.obj, key_arg, default=default_arg, node=node)
+          if lut is not None:
+            return lut
+          raise self.error(StaticValueError, "dictionary lookup requires a known string key", node)
+        if fn.name in ("keys", "values", "items"):
+          if args or kwargs:
+            raise self.error(TypeInferenceError, f"dict.{fn.name}() takes no arguments", node)
+          if fn.name == "keys":
+            return tuple(fn.obj.keys())
+          if fn.name == "values":
+            return tuple(fn.obj.values())
+          return tuple(fn.obj.items())
       impl = lib.lookup_method(fn.obj, fn.name)
       if impl is None:
         raise self.error(UnsupportedError, f"method '{fn.name}' of {describe(fn.obj)} is not supported", node)
@@ -3323,6 +3332,94 @@ class Elaborator(ArrayMixin):
       )
     return lib.array_literal(self, items)
 
+  def eval_Dict(self, node: ast.Dict):
+    out: dict[str, Any] = {}
+    for k_node, v_node in zip(node.keys, node.values):
+      if k_node is None:
+        mapping = self.eval(v_node)
+        if not isinstance(mapping, dict):
+          raise self.error(
+            TypeInferenceError,
+            f"'**' dict unpacking requires a compile-time dict, got {describe(mapping)}",
+            v_node,
+          )
+        for mk in mapping:
+          if not isinstance(mk, str):
+            raise self.error(
+              StaticValueError,
+              f"dict unpacking inside @jit requires compile-time string keys, got {describe(mk)}",
+              v_node,
+            )
+        out.update(mapping)
+      else:
+        key = self.eval(k_node)
+        if not isinstance(key, str):
+          raise self.error(
+            StaticValueError,
+            f"dict literals inside @jit require compile-time string keys, got {describe(key)}",
+            k_node,
+          )
+        out[key] = self.eval(v_node)
+    return out
+
+  def eval_DictComp(self, node: ast.DictComp):
+    if len(node.generators) != 1 or node.generators[0].is_async:
+      raise self.error(UnsupportedError, "dict comprehensions support a single synchronous for-clause", node)
+    gen = node.generators[0]
+    src = self.eval(gen.iter)
+    if isinstance(src, dict):
+      items = tuple(src.keys())
+    elif isinstance(src, tuple):
+      items = src
+    elif isinstance(src, ListVal):
+      items = tuple(src.items)
+    else:
+      raise self.error(
+        StaticValueError,
+        f"dict comprehension iterable must be a compile-time tuple, list, or dict, got {describe(src)}",
+        gen.iter,
+      )
+    out: dict[str, Any] = {}
+    saved_env = dict(self.frame.env)
+    try:
+      for item in items:
+        self._bind_static_target(gen.target, item)
+        keep = True
+        for cond_node in gen.ifs:
+          cv = self.truth(self.eval(cond_node), cond_node)
+          if not isinstance(cv, Const):
+            raise self.error(
+              StaticValueError, "dict comprehension 'if' guard must be a compile-time constant", cond_node
+            )
+          if not cv.value:
+            keep = False
+            break
+        if not keep:
+          continue
+        k = self.eval(node.key)
+        if not isinstance(k, str):
+          raise self.error(
+            StaticValueError,
+            f"dict comprehension keys must be compile-time strings, got {describe(k)}",
+            node.key,
+          )
+        out[k] = self.eval(node.value)
+    finally:
+      self.frame.env = saved_env
+    return out
+
+  def _bind_static_target(self, target: ast.expr, value) -> None:
+    if isinstance(target, ast.Name):
+      self.frame.env[target.id] = value
+      return
+    if isinstance(target, (ast.Tuple, ast.List)):
+      if not isinstance(value, tuple) or len(value) != len(target.elts):
+        raise self.error(TypeInferenceError, f"cannot unpack {describe(value)} into {len(target.elts)} names", target)
+      for sub_t, sub_v in zip(target.elts, value):
+        self._bind_static_target(sub_t, sub_v)
+      return
+    raise self.error(UnsupportedError, "unsupported dict comprehension loop target", target)
+
   # ---- static ListVal, CPU VecVal, and GPU FixedListVal operations ----------
 
   def _promote_list_to_vec(self, lst: ListVal, elt: ScalarType) -> None:
@@ -3842,8 +3939,8 @@ class Elaborator(ArrayMixin):
       if isinstance(raw_attr, pytypes.FunctionType):
         return Partial(self.lift(raw_attr), (obj,), {})
     if isinstance(obj, dict):
-      if name == "get":
-        return BoundMethod(obj, "get")
+      if name in ("get", "keys", "values", "items"):
+        return BoundMethod(obj, name)
       raise self.error(TypeInferenceError, f"unsupported record attribute {name!r}", node)
     if record is not None:
       raise self.error(TypeInferenceError, f"unsupported record attribute {name!r}", node)
@@ -3864,6 +3961,10 @@ class Elaborator(ArrayMixin):
           return Const(obj.type.itemsize, I)
         if name == "type":
           return obj
+        if name == "kind":
+          return obj.type.kind
+        if name == "name":
+          return obj.type.name
       raise self.error(TypeInferenceError, f"{describe(obj)} has no attribute '{name}'", node)
     try:
       value = getattr(obj, name)
@@ -3888,19 +3989,73 @@ class Elaborator(ArrayMixin):
         tb = b if isinstance(b, tuple) else (b,)
         return (*ta, *tb)
     if isinstance(node.op, ast.MatMult):
-      return self.matmul(a, b)
-    return self.binop(_BINOPS[type(node.op)], a, b)
+      return self.matmul(a, b, node)
+    return self.binop(_BINOPS[type(node.op)], a, b, node)
 
-  def matmul(self, a, b):
+  @staticmethod
+  def _record_dunder(obj, dunder: str) -> pytypes.FunctionType | None:
+    """Look up a user-defined Python dunder method on a compile-time record class.
+
+    Synthetic methods generated via ``exec`` (such as ``@dataclass`` ``__eq__`` /
+    ``__lt__`` with ``co_filename == '<string>'``) are skipped so they fall
+    through to structural record handling rather than failing AST inspection."""
+    rec = record_type(obj)
+    if rec is None or rec.cls is dict:
+      return None
+    raw = inspect.getattr_static(rec.cls, dunder, None)
+    if not isinstance(raw, pytypes.FunctionType):
+      return None
+    if raw.__code__.co_filename == "<string>":
+      return None
+    return raw
+
+  def matmul(self, a, b, node=None):
+    fn = self._record_dunder(a, "__matmul__")
+    if fn is not None:
+      res = self.call_user(self.lift(fn), [a, b], {}, node)
+      if res is not NotImplemented:
+        return res
+    rfn = self._record_dunder(b, "__rmatmul__")
+    if rfn is not None:
+      res = self.call_user(self.lift(rfn), [b, a], {}, node)
+      if res is not NotImplemented:
+        return res
     from .. import lib
 
     return lib.matmul(self, a, b)
 
-  def binop(self, op: str, a, b):
+  def binop(self, op: str, a, b, node=None):
     if isinstance(a, (ComplexArray, ComplexScalar)) or isinstance(b, (ComplexArray, ComplexScalar)):
       from ..lib import complex_lib
 
       return complex_lib.complex_binop(self, op, a, b)
+    _dunders = {
+      "add": ("__add__", "__radd__"),
+      "sub": ("__sub__", "__rsub__"),
+      "mul": ("__mul__", "__rmul__"),
+      "div": ("__truediv__", "__rtruediv__"),
+      "floordiv": ("__floordiv__", "__rfloordiv__"),
+      "mod": ("__mod__", "__rmod__"),
+      "pow": ("__pow__", "__rpow__"),
+      "bitand": ("__and__", "__rand__"),
+      "bitor": ("__or__", "__ror__"),
+      "bitxor": ("__xor__", "__rxor__"),
+      "lshift": ("__lshift__", "__rlshift__"),
+      "rshift": ("__rshift__", "__rrshift__"),
+    }
+    pair = _dunders.get(op)
+    if pair is not None:
+      fwd_name, rev_name = pair
+      fn = self._record_dunder(a, fwd_name)
+      if fn is not None:
+        res = self.call_user(self.lift(fn), [a, b], {}, node)
+        if res is not NotImplemented:
+          return res
+      rfn = self._record_dunder(b, rev_name)
+      if rfn is not None:
+        res = self.call_user(self.lift(rfn), [b, a], {}, node)
+        if res is not NotImplemented:
+          return res
     if isinstance(a, tuple) or isinstance(b, tuple):
       if op == "add" and isinstance(a, tuple) and isinstance(b, tuple):
         return a + b
@@ -3985,6 +4140,11 @@ class Elaborator(ArrayMixin):
       from ..lib import complex_lib
 
       return complex_lib.complex_unary(self, op, v)
+    _u_dunder = {"neg": "__neg__", "pos": "__pos__", "bitnot": "__invert__"}.get(op)
+    if _u_dunder is not None:
+      ufn = self._record_dunder(v, _u_dunder)
+      if ufn is not None:
+        return self.call_user(self.lift(ufn), [v], {}, node)
     if op == "pos" and isinstance(v, (Expr, ArrayVal)):
       return v
     if isinstance(v, Const) and op == "neg" and v.type.weak and v.type.kind != "b":
@@ -4176,6 +4336,26 @@ class Elaborator(ArrayMixin):
 
         return complex_lib.complex_binop(self, name, a, b)
       raise self.error(TypeInferenceError, "ordering comparisons are not supported for complex numbers", node)
+    _cmp_dunders = {
+      "lt": ("__lt__", "__gt__"),
+      "le": ("__le__", "__ge__"),
+      "gt": ("__gt__", "__lt__"),
+      "ge": ("__ge__", "__le__"),
+      "eq": ("__eq__", "__eq__"),
+      "ne": ("__ne__", "__ne__"),
+    }
+    cpair = _cmp_dunders.get(name)
+    if cpair is not None:
+      cfn = self._record_dunder(a, cpair[0])
+      if cfn is not None:
+        res = self.call_user(self.lift(cfn), [a, b], {}, node)
+        if res is not NotImplemented:
+          return res
+      rcfn = self._record_dunder(b, cpair[1])
+      if rcfn is not None:
+        res = self.call_user(self.lift(rcfn), [b, a], {}, node)
+        if res is not NotImplemented:
+          return res
     # Single-character ASCII string literal compared against uint8 byte scalar or array
     if name in ("eq", "ne", "lt", "le", "gt", "ge"):
       if isinstance(a, str) and len(a) == 1 and ord(a) < 128 and self._is_byte_value(b):

@@ -1494,12 +1494,119 @@ def gen_operator_basis() -> str:
   return "".join(out)
 
 
+def gen_arrow_wrappers() -> str:
+  w, h = 680, 320
+  out = [
+    _svg_open(
+      w,
+      h,
+      "Thin library wrappers (numpy, scipy, arrow, pandas) lower onto Parakeet compile-time records and core Index* primitives",
+    )
+  ]
+  out.append(
+    _title(
+      "Zero-Sidecar Library Wrappers → Core Index* Primitives",
+      "Thin wrappers map NumPy, SciPy, Arrow, and pandas onto records and existing IR.",
+    )
+  )
+
+  # Tier 1: Explicit Wrapper Submodules (Blue)
+  out.append(
+    _text(
+      20,
+      74,
+      "1. EXPLICIT WRAPPER MODULES  (CLEAR SUPPORTED / UNSUPPORTED BOUNDARIES)",
+      size=9.2,
+      weight="700",
+      fill=BLUE_DARK,
+    )
+  )
+  wrappers = [
+    ("parakeet.numpy", "ufuncs · linalg · random"),
+    ("parakeet.scipy", "special · linalg · cdist · lfilter"),
+    ("parakeet.arrow", "C Data PyCapsule · zero-copy"),
+    ("parakeet.pandas", "Series · DataFrame · GroupBy"),
+  ]
+  ww, wh, wgap = 151, 46, 12
+  for i, (name, sub) in enumerate(wrappers):
+    x = 20 + i * (ww + wgap)
+    out.append(_box(x, 82, ww, wh, fill=BLUE_BG, stroke=BLUE_BD, rx=6))
+    out.append(_text(x + ww / 2, 101, name, size=10.0, weight="700", fill=BLUE_DARK, mono=True, anchor="middle"))
+    out.append(_text(x + ww / 2, 117, sub, size=8.6, fill=SUB, anchor="middle"))
+    out.append(_arrow(x + ww / 2, 128, x + ww / 2, 152, color=BLUE_DARK, marker="arr-blue", width=1.4))
+
+  # Tier 2: General Compile-Time Records & Protocols (Amber)
+  out.append(_box(20, 154, 640, 52, fill=AMBER_BG, stroke=AMBER_BD, rx=7))
+  out.append(
+    _text(
+      34,
+      173,
+      "2. GENERAL COMPILE-TIME RECORDS & PROTOCOLS  (NO LIBRARY-SPECIFIC IR)",
+      size=9.2,
+      weight="700",
+      fill=AMBER_DARK,
+    )
+  )
+  out.append(
+    _text(
+      34,
+      193,
+      "Record + Python dunders  ·  MaskedArray(data, valid)  ·  Table(columns)  ·  RaggedArray  ·  FrozenHashTable",
+      size=9.5,
+      weight="600",
+      fill=INK,
+    )
+  )
+  out.append(_arrow(340, 206, 340, 230, color=GREEN_DARK, marker="arr-green", width=1.8))
+
+  # Tier 3: Core Index* Primitives (Green)
+  out.append(_box(20, 232, 640, 74, fill=GREEN_BG, stroke=GREEN_BD, rx=7))
+  out.append(
+    _text(
+      34,
+      251,
+      "3. CORE INDEX-SPACE PRIMITIVES  (CPU · APPLE METAL · NVIDIA CUDA)",
+      size=9.2,
+      weight="700",
+      fill=GREEN_DARK,
+    )
+  )
+  out.append(
+    _text(
+      340,
+      272,
+      "IndexMap  ·  IndexReduce(where=)  ·  IndexScan  ·  IndexFilter / IndexExpand",
+      size=9.4,
+      weight="700",
+      fill=GREEN_DARK,
+      mono=True,
+      anchor="middle",
+    )
+  )
+  out.append(
+    _text(
+      340,
+      291,
+      "IndexScatter(op, where=)  ·  IndexWavefront  ·  IndexTile",
+      size=9.4,
+      weight="700",
+      fill=GREEN_DARK,
+      mono=True,
+      anchor="middle",
+    )
+  )
+
+  out.append("</svg>\n")
+  return "".join(out)
+
+
 def main() -> None:
   ASSETS.mkdir(parents=True, exist_ok=True)
   diagrams = {
     "diag-pipeline.svg": gen_pipeline(),
     "diag-indexification.svg": gen_indexification(),
     "diag-operator-basis.svg": gen_operator_basis(),
+    "diag-arrow-wrappers.svg": gen_arrow_wrappers(),
     "diag-fusion.svg": gen_fusion(),
     "diag-attention-tiling.svg": gen_attention_tiling(),
     "diag-pairwise-1nn.svg": gen_pairwise_1nn(),

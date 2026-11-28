@@ -37,6 +37,7 @@ _PARAKEET_OPERATORS = (
   "reduce",
   "scan",
   "scatter_add",
+  "scatter_reduce",
   "soft_align",
   "topk",
   "wavefront",
@@ -68,27 +69,67 @@ def table(names: list[str], cols: int = 4) -> str:
 
 
 def main() -> None:
+  from parakeet import arrow as pa_pk
+  from parakeet import numpy as pnp
+  from parakeet import pandas as ppd
+  from parakeet import scipy as psp
+
   ufuncs = sorted({f"np.{u.__name__}" for u in prims.BY_NUMPY})
   np_funcs = [n for n in names_in(np, "np.") if n not in ufuncs]
+  scipy_entries = []
+  for sub, fns in psp.supported().items():
+    for fn in fns:
+      scipy_entries.append(f"par.scipy.{sub}.{fn}")
+
   sections = [
     "# Supported functions",
     "",
     "Generated from Parakeet's library registry by `tools/gen_supported.py`. Anything not listed here",
     "raises an `UnsupportedError` naming the function (and suggesting similarly named supported ones).",
     "",
-    "## NumPy element-wise functions (ufuncs)",
+    "For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas—plus explicit **not supported**",
+    "tables and alternatives—see [Library wrappers & Arrow / pandas](wrappers.md).",
     "",
-    "All follow NumPy 2 broadcasting and type promotion rules.",
+    "## NumPy element-wise functions (ufuncs, `parakeet.numpy`)",
+    "",
+    "All follow NumPy 2 broadcasting and type promotion rules (accessible via either `import numpy as np`",
+    "or `import parakeet.numpy as pnp`).",
     "",
     table(ufuncs),
     "",
-    "## NumPy functions",
+    "## NumPy functions (`parakeet.numpy`)",
     "",
     table(np_funcs),
     "",
-    "## `np.linalg` and `np.random`",
+    "## `np.linalg` and `np.random` (`parakeet.numpy.linalg`, `parakeet.numpy.random`)",
     "",
     table(names_in(np.linalg, "np.linalg.") + names_in(np.random, "np.random.")),
+    "",
+    "## SciPy wrapper (`parakeet.scipy`)",
+    "",
+    "Works with zero SciPy installation (and registers matching real `scipy.*` callables when installed).",
+    "",
+    table(sorted(scipy_entries)),
+    "",
+    "## Apache Arrow & pandas wrappers (`parakeet.arrow`, `parakeet.pandas`)",
+    "",
+    "Zero-dependency Arrow C Data Interface (`__arrow_c_array__` / `__arrow_c_stream__`) and thin columnar",
+    "records built directly on Parakeet's core `Index*` primitives.",
+    "",
+    table(
+      [
+        "par.arrow.from_arrow",
+        "par.arrow.to_arrow",
+        "par.arrow.to_arrow_stream",
+        "par.arrow.MaskedArray",
+        "par.arrow.Table",
+        "par.pandas.Series",
+        "par.pandas.DataFrame",
+        "par.pandas.GroupBy",
+        "par.pandas.from_pandas",
+        "par.pandas.to_pandas",
+      ]
+    ),
     "",
     "## Array attributes and methods",
     "",
@@ -105,6 +146,16 @@ def main() -> None:
     "## Parakeet operators",
     "",
     table(sorted(f"parakeet.{n}" for n in _PARAKEET_OPERATORS)),
+    "",
+    "## Explicitly not supported",
+    "",
+    "The items below fail loudly at compile time or import time (see [Library wrappers](wrappers.md) for details and alternatives):",
+    "",
+    "* **NumPy kwargs:** " + ", ".join(f"`{k}`" for k in pnp.unsupported_kwargs()),
+    "* **NumPy submodules:** " + ", ".join(f"`{k}`" for k in pnp.unsupported_submodules()),
+    "* **SciPy submodules:** " + ", ".join(f"`{k}`" for k in psp.unsupported_submodules()),
+    "* **Arrow formats:** " + ", ".join(f"`{f.split(' ')[0]}`" for f in pa_pk.unsupported()),
+    "* **pandas features:** " + ", ".join(ppd.unsupported().keys()),
     "",
   ]
   out = Path(__file__).resolve().parent.parent / "docs" / "supported.md"
