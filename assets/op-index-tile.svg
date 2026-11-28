@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 234" width="680" height="234" role="img" aria-label="IndexTile traversal contour: coarse parallel output tiles with blocked K-strip SRAM staging">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="233" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexTile — Optimizer-Emitted Blocked Traversal (Hielscher 2013)</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Rewrites Map(Reduce) into parallel output tiles staging K-strips in L1 / SRAM.</text>
+<text x="24.0" y="72.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#475569">1. STREAM BLOCKED STRIPS  k = 0, Bₖ, 2Bₖ, …</text>
+<rect x="28.0" y="84.0" width="132.0" height="84.0" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+<text x="36.0" y="98.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="700" fill="#475569">A (M×K)</text>
+<rect x="28.0" y="108.0" width="132.0" height="26.0" rx="3" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.0"/>
+<rect x="68.0" y="108.0" width="36.0" height="26.0" rx="3" fill="#edf4ef" stroke="#0d9488" stroke-width="1.4"/>
+<text x="86.0" y="124.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#245744">Aₖ</text>
+<line x1="106.0" y1="121.0" x2="148.0" y2="121.0" stroke="#245744" stroke-width="1.4" marker-end="url(#arr-green)"/>
+<rect x="176.0" y="84.0" width="96.0" height="114.0" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+<text x="184.0" y="98.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="700" fill="#475569">B (K×N)</text>
+<rect x="212.0" y="104.0" width="28.0" height="94.0" rx="3" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.0"/>
+<rect x="212.0" y="124.0" width="28.0" height="34.0" rx="3" fill="#edf4ef" stroke="#0d9488" stroke-width="1.4"/>
+<text x="226.0" y="144.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#245744">Bₖ</text>
+<line x1="226.0" y1="160.0" x2="226.0" y2="190.0" stroke="#245744" stroke-width="1.4" marker-end="url(#arr-green)"/>
+<line x1="278.0" y1="138.0" x2="306.0" y2="138.0" stroke="#245744" stroke-width="1.8" marker-end="url(#arr-green)"/>
+<rect x="310.0" y="84.0" width="174.0" height="114.0" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+<text x="397.0" y="104.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#92400e">TileStage  (L1 / SRAM)</text>
+<rect x="326.0" y="116.0" width="142.0" height="42.0" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="1.2"/>
+<text x="397.0" y="134.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0f172a">acc += Aₖ ⊗ Bₖ</text>
+<text x="397.0" y="149.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="500" fill="#475569">register / WMMA / SIMD</text>
+<text x="397.0" y="178.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#92400e">Reuses Aₖ Bₙ× and Bₖ Bₘ×</text>
+<text x="397.0" y="191.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="500" fill="#92400e">before touching DRAM again</text>
+<line x1="488.0" y1="138.0" x2="514.0" y2="138.0" stroke="#176083" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+<text x="520.0" y="72.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#176083">2. PARALLEL OUTPUT TILES</text>
+<rect x="520.0" y="84.0" width="136.0" height="114.0" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+<rect x="530.0" y="96.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="570.0" y="96.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="610.0" y="96.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="530.0" y="128.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="570.0" y="128.0" width="36.0" height="28.0" rx="4" fill="#edf4ef" stroke="#0d9488" stroke-width="1.1"/>
+<text x="588.0" y="145.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#245744">Cᵢⱼ</text>
+<rect x="610.0" y="128.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="530.0" y="160.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="570.0" y="160.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="610.0" y="160.0" width="36.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="340.0" y="218.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="500" fill="#475569">Never written by users: emitted automatically for @, einsum, 1-NN, attention, CCE, and RBF kernels.</text>
+</svg>

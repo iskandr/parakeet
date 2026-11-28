@@ -869,7 +869,7 @@
   <a href="#filter_pairs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.filter_pairs(pred, x, y, emit=None)
+        par.filter_pairs(pred, x, y, value_fn=None)
       
     </span>
   </a>
@@ -910,15 +910,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2d-dynamic-programming" class="md-nav__link">
+  <a href="#2d-dynamic-programming-wavefront-recurrences" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2D dynamic programming
+        2D dynamic programming &amp; wavefront recurrences
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="2D dynamic programming">
+    <nav class="md-nav" aria-label="2D dynamic programming &amp; wavefront recurrences">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -936,7 +936,7 @@
   <a href="#batched_wavefront" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.batched_wavefront(...)
+        par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)
       
     </span>
   </a>
@@ -947,7 +947,7 @@
   <a href="#soft_align" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.soft_align(scores, gamma=1.0, gap=-1.0, band=None)
+        par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)
       
     </span>
   </a>
@@ -1925,7 +1925,7 @@
   <a href="#filter_pairs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.filter_pairs(pred, x, y, emit=None)
+        par.filter_pairs(pred, x, y, value_fn=None)
       
     </span>
   </a>
@@ -1966,15 +1966,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2d-dynamic-programming" class="md-nav__link">
+  <a href="#2d-dynamic-programming-wavefront-recurrences" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2D dynamic programming
+        2D dynamic programming &amp; wavefront recurrences
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="2D dynamic programming">
+    <nav class="md-nav" aria-label="2D dynamic programming &amp; wavefront recurrences">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1992,7 +1992,7 @@
   <a href="#batched_wavefront" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.batched_wavefront(...)
+        par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)
       
     </span>
   </a>
@@ -2003,7 +2003,7 @@
   <a href="#soft_align" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.soft_align(scores, gamma=1.0, gap=-1.0, band=None)
+        par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)
       
     </span>
   </a>
@@ -2209,9 +2209,9 @@ prefix sum of counts.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="c1"># Expand run-length-encoded CIGAR operations into a RaggedArray</span>
 <a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">par</span><span class="o">.</span><span class="n">flatmap</span><span class="p">(</span><span class="k">lambda</span> <span class="n">op</span><span class="p">,</span> <span class="n">n</span><span class="p">:</span> <span class="n">n</span><span class="p">,</span> <span class="k">lambda</span> <span class="n">op</span><span class="p">,</span> <span class="n">n</span><span class="p">,</span> <span class="n">k</span><span class="p">:</span> <span class="n">op</span><span class="p">,</span> <span class="n">ops</span><span class="p">,</span> <span class="n">lengths</span><span class="p">)</span>
 </code></pre></div>
-<h3 id="filter_pairs"><code>par.filter_pairs(pred, x, y, emit=None)</code><a class="headerlink" href="#filter_pairs" title="Permanent link">&para;</a></h3>
+<h3 id="filter_pairs"><code>par.filter_pairs(pred, x, y, value_fn=None)</code><a class="headerlink" href="#filter_pairs" title="Permanent link">&para;</a></h3>
 <p>Compact all pairs <code>(i, j)</code> where <code>pred(x[i], y[j])</code> holds into a <code>RaggedArray</code>
-of matching pairs (or <code>emit(x[i], y[j])</code> payloads) without allocating a dense
+of matching pairs (or <code>value_fn(x[i], y[j])</code> payloads) without allocating a dense
 <code>N × M</code> mask.</p>
 <hr />
 <h2 id="histograms-and-scatter">Histograms and scatter<a class="headerlink" href="#histograms-and-scatter" title="Permanent link">&para;</a></h2>
@@ -2225,18 +2225,32 @@ loops.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">grad_hist</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="mi">256</span><span class="p">,</span> <span class="n">bin_ids</span><span class="p">,</span> <span class="n">grads</span><span class="p">)</span>
 </code></pre></div>
 <hr />
-<h2 id="2d-dynamic-programming">2D dynamic programming<a class="headerlink" href="#2d-dynamic-programming" title="Permanent link">&para;</a></h2>
+<h2 id="2d-dynamic-programming-wavefront-recurrences">2D dynamic programming &amp; wavefront recurrences<a class="headerlink" href="#2d-dynamic-programming-wavefront-recurrences" title="Permanent link">&para;</a></h2>
 <h3 id="wavefront"><code>par.wavefront(step_fn, shape, init_top, init_left, *, init_corner=None, band=None, track_max=False)</code><a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
 <p>Execute a 2D or diagonally banded dynamic programming recurrence along parallel
-anti-diagonals in <code>O(M)</code> rolling memory (never allocating the full <code>M × N</code>
-table). <code>step_fn(top, left, diag, i, j)</code> returns the next scalar or
-tuple/<code>NamedTuple</code> state (e.g. 3-state affine-gap alignment).</p>
-<h3 id="batched_wavefront"><code>par.batched_wavefront(...)</code><a class="headerlink" href="#batched_wavefront" title="Permanent link">&para;</a></h3>
-<p>Run <a href="#wavefront"><code>par.wavefront</code></a> independently across a batch of sequences or
-grids in parallel (one thread/lane per batch item on CPU or GPU).</p>
-<h3 id="soft_align"><code>par.soft_align(scores, gamma=1.0, gap=-1.0, band=None)</code><a class="headerlink" href="#soft_align" title="Permanent link">&para;</a></h3>
-<p>Differentiable soft-maximum global or banded sequence alignment with a
-checkpointed reverse-mode VJP under <code>par.grad</code> / <code>par.value_and_grad</code>.</p>
+anti-diagonals <code>i + j = d</code> in <code>O(M)</code> rolling memory (never allocating the full
+<code>M × N</code> table). <code>step_fn(top, left, diag, i, j)</code> receives the three causal
+neighbors <code>(i−1, j)</code>, <code>(i, j−1)</code>, and <code>(i−1, j−1)</code> and returns the next scalar,
+tuple, or <code>NamedTuple</code> state (e.g. 3-state Gotoh affine-gap alignment or custom
+semiring recurrences).</p>
+<p><strong>Dimensionality &amp; generalization:</strong> <code>par.wavefront</code> currently handles <strong>2D</strong>
+grids (<code>len(shape) == 2</code>) with the 3-neighbor stencil <code>(top, left, diag)</code>.
+Mathematically, the exact same schedule generalizes to <strong>3D, 4D, and N-D
+hyperplanes</strong> (<code>i₀ + i₁ + … + iₖ₋₁ = d</code>) and arbitrary causal offset cones
+(such as 3D multiple-sequence alignment or 3D/4D Gauss-Seidel PDE sweeps);
+see <a href="../primitives/#wavefront">Operators &amp; compilation walkthrough</a> and the
+generalization roadmap in <a href="https://github.com/iskandr/parakeet/issues/116">Issue #116</a>.</p>
+<h3 id="batched_wavefront"><code>par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)</code><a class="headerlink" href="#batched_wavefront" title="Permanent link">&para;</a></h3>
+<p>Run <a href="#wavefront"><code>par.wavefront</code></a> independently across a batch of <code>B</code>
+variable-length pairs in parallel (one thread/lane per batch item on CPU, CUDA,
+or Apple Metal, sharing one pre-allocated <code>(B, 3, max_m)</code> ring buffer). Unlike
+<code>par.wavefront</code>, <code>step_fn(b, top, left, diag, i, j)</code> receives the leading batch
+index <code>b</code> alongside the three causal neighbors and cell coordinates.</p>
+<h3 id="soft_align"><code>par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)</code><a class="headerlink" href="#soft_align" title="Permanent link">&para;</a></h3>
+<p>Differentiable log-semiring soft-maximum alignment (Soft-Smith-Waterman when
+<code>local=True</code>, Soft-Needleman-Wunsch when <code>local=False</code>) with <code>O(N)</code> forward
+memory and a Law 2 <code>O(√M · N)</code> checkpointed reverse-mode VJP under <code>par.grad</code> /
+<code>par.value_and_grad</code>.</p>
 <hr />
 <h2 id="specialized-data-scratch-helpers">Specialized data &amp; scratch helpers<a class="headerlink" href="#specialized-data-scratch-helpers" title="Permanent link">&para;</a></h2>
 <p>For ragged workloads, byte parsing, and per-thread scratch inside parallel loops:</p>

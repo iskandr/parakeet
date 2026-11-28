@@ -506,6 +506,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#origins-research-lineage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Origins &amp; research lineage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#where-to-go-next" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1480,6 +1491,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#origins-research-lineage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Origins &amp; research lineage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#where-to-go-next" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1597,6 +1619,21 @@ so you can recognize each style at a glance:</p>
 arrays; <code>_loop</code> compiles to a single sequential C loop:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="o">--</span><span class="mi">8</span> <span class="o">&lt;</span> <span class="o">--</span><span class="s2">"examples/tanh_rescale.py:tanh_rescale_four_ways"</span>
 </code></pre></div>
+<h2 id="origins-research-lineage">Origins &amp; research lineage<a class="headerlink" href="#origins-research-lineage" title="Permanent link">&para;</a></h2>
+<p>Parakeet grew out of research at NYU Courant introduced in the
+<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn">USENIX HotPar '12 paper</a>
+(<em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em>) and early
+<a href="https://vimeo.com/73895275">PyData Boston '13</a> and
+<a href="https://vimeo.com/79556629">PyData NYC '13</a> talks, and formalized in two NYU
+PhD theses:
+<a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a> on
+locality optimization and tiling over data-parallel operator trees, and
+<a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>
+on runtime type specialization and algebraic fusion. Its central thesis is still
+the same: <strong>keep array code in algebraic operator form until the very last
+lowering step</strong>, so fusion, cache/GPU tiling, and automatic differentiation are
+simple algebraic rewrites instead of fragile C-loop analyses. See
+<a href="philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>.</p>
 <h2 id="where-to-go-next">Where to go next<a class="headerlink" href="#where-to-go-next" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>New to Parakeet?</strong> Follow <a href="quickstart/">Getting started</a> — five minutes

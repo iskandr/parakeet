@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 220" width="680" height="220" role="img" aria-label="IndexMap traversal and generation contour: independent parallel N-D coordinate grid">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="219" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexMap — Independent N-D Coordinate Generation</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Every coordinate (i, j) evaluates f(i, j) in parallel with zero inter-cell dependencies.</text>
+<text x="28.0" y="76.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#475569">COORDINATE BOX  (M × N)</text>
+<rect x="28.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="50.0" y="101.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(0,0)</text>
+<rect x="76.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="98.0" y="101.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(0,1)</text>
+<rect x="124.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="146.0" y="101.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(0,2)</text>
+<rect x="172.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="194.0" y="101.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(0,3)</text>
+<rect x="28.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="50.0" y="129.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(1,0)</text>
+<rect x="76.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="98.0" y="129.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(1,1)</text>
+<rect x="124.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="146.0" y="129.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(1,2)</text>
+<rect x="172.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="194.0" y="129.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(1,3)</text>
+<rect x="28.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="50.0" y="157.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(2,0)</text>
+<rect x="76.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="98.0" y="157.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(2,1)</text>
+<rect x="124.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="146.0" y="157.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(2,2)</text>
+<rect x="172.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="194.0" y="157.1" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#245744">(2,3)</text>
+<text x="28.0" y="190.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#245744">Contour: all cells at t = 0 (parallel)</text>
+<line x1="226.0" y1="98.0" x2="396.0" y2="98.0" stroke="#245744" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<line x1="226.0" y1="126.0" x2="396.0" y2="126.0" stroke="#245744" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<line x1="226.0" y1="154.0" x2="396.0" y2="154.0" stroke="#245744" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<rect x="243.0" y="113.0" width="136.0" height="26.0" rx="13.0" fill="#ffffff" stroke="#86c5a8" stroke-width="1.0"/>
+<text x="311.0" y="129.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#245744">out[i, j] = f(i, j)</text>
+<text x="311.0" y="174.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="500" fill="#475569">independent lanes</text>
+<text x="408.0" y="76.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#176083">OUTPUT ARRAY  (M × N)</text>
+<rect x="408.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="430.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y00</text>
+<rect x="456.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="478.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y01</text>
+<rect x="504.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="526.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y02</text>
+<rect x="552.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="574.0" y="101.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y03</text>
+<rect x="408.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="430.0" y="129.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y10</text>
+<rect x="456.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="478.0" y="129.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y11</text>
+<rect x="504.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="526.0" y="129.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y12</text>
+<rect x="552.0" y="114.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="574.0" y="129.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y13</text>
+<rect x="408.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="430.0" y="157.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y20</text>
+<rect x="456.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="478.0" y="157.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y21</text>
+<rect x="504.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="526.0" y="157.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y22</text>
+<rect x="552.0" y="142.0" width="44.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="574.0" y="157.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y23</text>
+<text x="408.0" y="190.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="500" fill="#475569">1-to-1 shape · order-independent</text>
+</svg>

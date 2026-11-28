@@ -891,10 +891,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#semantic-contract-real-algebra-vs-exact-order" class="md-nav__link">
+  <a href="#what-is-a-monoid" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Semantic contract: real algebra vs. exact order
+        What does "monoidal" mean here?
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#assumptions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Assumptions Parakeet makes about your code
       
     </span>
   </a>
@@ -1555,10 +1566,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#semantic-contract-real-algebra-vs-exact-order" class="md-nav__link">
+  <a href="#what-is-a-monoid" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Semantic contract: real algebra vs. exact order
+        What does "monoidal" mean here?
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#assumptions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Assumptions Parakeet makes about your code
       
     </span>
   </a>
@@ -1754,16 +1776,113 @@ the exact same passes accelerate Gaussian kernel regression, exact 1-NN, GBDT
 histograms, and IIR filters alongside causal attention, linear cross-entropy,
 and state-space models.</p>
 <hr />
-<h2 id="semantic-contract-real-algebra-vs-exact-order">Semantic contract: real algebra vs. exact order<a class="headerlink" href="#semantic-contract-real-algebra-vs-exact-order" title="Permanent link">&para;</a></h2>
+<h2 id="what-is-a-monoid">What does "monoidal" mean here?<a class="headerlink" href="#what-is-a-monoid" title="Permanent link">&para;</a></h2>
+<p>You will see the word <strong>monoid</strong> throughout Parakeet's optimizer ("monoidal
+tiling", "rescaled semiring monoids", <code>flash_monoid</code>, <code>monoid_lse</code>). Despite
+the abstract-algebra name, the idea is simple and concrete:</p>
+<p>A <strong>monoid</strong> <code>(S, ⊕, e)</code> is just three things:</p>
+<ol>
+<li>A <strong>state</strong> <code>S</code> (a scalar or a small tuple of numbers, like <code>(m, l, o)</code>).</li>
+<li>A <strong>combine rule</strong> <code>⊕</code> that merges two partial states and is <strong>associative</strong>:
+   <code>(a ⊕ b) ⊕ c = a ⊕ (b ⊕ c)</code> — meaning you can parenthesize and group chunks
+   in any tree without changing the mathematical answer.</li>
+<li>An <strong>identity</strong> <code>e</code> for empty chunks (<code>e ⊕ a = a ⊕ e = a</code>).</li>
+</ol>
+<p><strong>Why does associativity matter so much for compilers?</strong> If a computation is a
+monoid, Parakeet does <strong>not</strong> have to scan an entire row sequentially or store
+a giant intermediate matrix first. Instead, it can cut a row or sequence into
+cache-sized tiles (or parallel CPU/GPU chunks), summarize each tile into a tiny
+register state <code>S</code>, and merge those tile summaries with <code>⊕</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Workload</th>
+<th>State <code>S</code></th>
+<th>Associative combine <code>⊕</code></th>
+<th>Identity <code>e</code></th>
+<th>Commutative?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>np.sum(x)</code></td>
+<td><code>s</code></td>
+<td><code>s₁ + s₂</code></td>
+<td><code>0</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>np.max(x)</code></td>
+<td><code>m</code></td>
+<td><code>max(m₁, m₂)</code></td>
+<td><code>-∞</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><strong>Law 1:</strong> Softmax attention / RBF</td>
+<td><code>(m, l, o)</code></td>
+<td>Rescaled merge: <code>m = max(m₁, m₂)</code>, rescale <code>l, o</code> by <code>exp(mᵢ − m)</code></td>
+<td><code>(-∞, 0, 0)</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><strong>Law 4:</strong> Linear recurrence (<code>s = a·s + b</code>)</td>
+<td><code>(a, b)</code></td>
+<td>Affine composition: <code>(a₂·a₁, a₂·b₁ + b₂)</code></td>
+<td><code>(1, 0)</code></td>
+<td><strong>No</strong> (left-to-right chunks)</td>
+</tr>
+<tr>
+<td><strong>Law 6:</strong> Exact <code>argmin</code> / <code>par.fold</code></td>
+<td><code>(best, idx)</code></td>
+<td>Keep left on <code>≤</code> tie (or first NaN)</td>
+<td>Empty sentinel <code>⊥</code> (or user <code>init=</code>; semigroup seeded per chunk)</td>
+<td><strong>No</strong> (left-to-right chunks)</td>
+</tr>
+</tbody>
+</table>
+<p>Notice the last two rows: <strong>associativity does not require commutativity!</strong>
+Affine composition <code>(a₂, b₂) ∘ (a₁, b₁)</code> and first-index <code>argmin</code> are <em>not</em>
+commutative (<code>a ⊕ b ≠ b ⊕ a</code>), yet because they are <strong>associative</strong>, Parakeet
+can still process chunks in parallel and merge chunk summaries in left-to-right
+order—getting full parallelism and <code>O(1)</code> scratch memory while preserving exact
+sequence and tie-breaking semantics.</p>
+<hr />
+<h2 id="assumptions">Assumptions Parakeet makes about your code<a class="headerlink" href="#assumptions" title="Permanent link">&para;</a></h2>
+<p>Compilers earn speed by transforming your code under a semantic contract. Here
+is every assumption Parakeet relies on that may differ subtly from naive
+left-to-right CPython execution:</p>
 <ul>
-<li><strong>Associative rewrites</strong> (parallel reductions, monoidal tiling, contraction
-  reassociation, chunkwise scans, privatized scatter-add) assume
-  real-arithmetic associativity: floating-point rounding may differ in the last
-  ULP relative to a left-to-right loop, just like NumPy's pairwise summation or
-  cuBLAS.</li>
-<li><strong>Order-sensitive operations</strong> (first-index ties and NaNs in
-  <code>argmin</code>/<code>argmax</code>, non-commutative <code>par.fold</code> merges, arbitrary user folds)
-  preserve <strong>exact left-to-right merge order</strong>.</li>
+<li><strong>Floating-point reassociation (last-ULP differences):</strong> IEEE 754 floating
+  point is not strictly associative (<code>(a + b) + c</code> can differ from
+  <code>a + (b + c)</code> in the last ULP). Parallel reductions, Law 1 monoidal tiling,
+  Law 3 contraction reassociation, Law 4 chunkwise scans, and privatized
+  <code>IndexScatter</code> assume real-arithmetic associativity—the same trade-off made
+  by NumPy's pairwise summation and cuBLAS. On CUDA, opting into
+  <code>par.config.tensor_cores = True</code> additionally uses TF32 (10-bit mantissa) for
+  FP32 matrix multiplies, matching PyTorch's <code>allow_tf32=True</code>.</li>
+<li><strong>Pure, race-free parallel bodies:</strong> Functions passed to <code>par.map</code>,
+  <code>par.imap</code>, <code>par.reduce</code>, <code>par.fold</code>, <code>par.scan</code>, <code>par.wavefront</code>, and
+  parallel comprehensions must not mutate shared external arrays (or rely on
+  evaluation order). Inside <code>@par.jit</code>, Parakeet tracks array aliasing for
+  top-level delayed fusion, but explicit <code>par.parfor</code> bodies must write to
+  disjoint indices.</li>
+<li><strong>Exact order where it matters, vs. GPU atomics:</strong> <code>par.fold</code> and
+  <code>np.argmin</code>/<code>np.argmax</code> preserve <strong>exact left-to-right tie and NaN order</strong>
+  even when tiled. Arbitrary user reducers whose associativity cannot be proved
+  run sequentially left-to-right. By contrast, <code>IndexScatter</code> (<code>par.scatter_add</code>,
+  <code>np.bincount</code>, <code>np.add.at</code>) uses parallel <code>atomicAdd</code> on CUDA GPUs, so floating-point
+  scatter results may vary in the last ULP from run to run.</li>
+<li><strong>Static ranks, 64-bit ints, and value specialization:</strong> Every array's <code>ndim</code>
+  is fixed at compile time (e.g. <code>np.squeeze(x)</code> needs <code>axis=</code> if a dimension
+  is dynamic), Python <code>int</code>s compile to 64-bit wrapping integers (<code>int64</code>, not
+  arbitrary-precision bigints), and static arguments like <code>axis</code>, <code>keepdims</code>,
+  and <code>dtype</code> trigger automatic specialization.</li>
+<li><strong>NumPy API &amp; optional kwargs:</strong> Inside <code>@par.jit</code>, Parakeet intercepts calls
+  to real <code>numpy</code> functions (see <a href="../supported/">Supported functions</a>). Core
+  kwargs (<code>axis</code>, <code>keepdims</code>, <code>dtype</code>, <code>initial</code>, <code>ddof</code>, <code>rtol</code>, <code>atol</code>)
+  match NumPy 2, while a few optional kwargs (<code>out=</code>, <code>order=</code>, <code>where=</code> on
+  ufuncs) are not yet implemented (<a href="https://github.com/iskandr/parakeet/issues/117">Issue #117</a>).</li>
 </ul>
 <hr />
 <h2 id="stage-1-classical-fusion-eliminating-temporaries">Stage 1: Classical fusion (eliminating temporaries)<a class="headerlink" href="#stage-1-classical-fusion-eliminating-temporaries" title="Permanent link">&para;</a></h2>

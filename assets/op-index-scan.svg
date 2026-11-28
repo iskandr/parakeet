@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 240" width="680" height="240" role="img" aria-label="IndexScan traversal contour: prefix dependency chain and 3-stage parallel chunk scan">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="239" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexScan — Prefix Propagation &amp; 3-Stage Parallel Chunk Scan</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Each y[i] depends on x[0..i]; associative combiners run in 3 parallel stages.</text>
+<text x="24.0" y="74.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#475569">INPUT  x[0..7]  (PARTITIONED INTO PARALLEL CHUNKS)</text>
+<rect x="22.0" y="82.0" width="304.0" height="52.0" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4,2"/>
+<rect x="348.0" y="82.0" width="304.0" height="52.0" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4,2"/>
+<text x="174.0" y="95.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#245744">Chunk 0  (local scan in parallel)</text>
+<text x="500.0" y="95.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#245744">Chunk 1  (local scan in parallel)</text>
+<rect x="34.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="60.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x0</text>
+<line x1="86.0" y1="114.0" x2="104.0" y2="114.0" stroke="#245744" stroke-width="1.3" marker-end="url(#arr-green)"/>
+<rect x="106.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="132.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x1</text>
+<line x1="158.0" y1="114.0" x2="176.0" y2="114.0" stroke="#245744" stroke-width="1.3" marker-end="url(#arr-green)"/>
+<rect x="178.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="204.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x2</text>
+<line x1="230.0" y1="114.0" x2="248.0" y2="114.0" stroke="#245744" stroke-width="1.3" marker-end="url(#arr-green)"/>
+<rect x="250.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="276.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x3</text>
+<rect x="360.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="386.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x4</text>
+<line x1="412.0" y1="114.0" x2="430.0" y2="114.0" stroke="#245744" stroke-width="1.3" marker-end="url(#arr-green)"/>
+<rect x="432.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="458.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x5</text>
+<line x1="484.0" y1="114.0" x2="502.0" y2="114.0" stroke="#245744" stroke-width="1.3" marker-end="url(#arr-green)"/>
+<rect x="504.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="530.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x6</text>
+<line x1="556.0" y1="114.0" x2="574.0" y2="114.0" stroke="#245744" stroke-width="1.3" marker-end="url(#arr-green)"/>
+<rect x="576.0" y="102.0" width="52.0" height="24.0" rx="4" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<text x="602.0" y="117.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0f172a">x7</text>
+<line x1="60.0" y1="126.0" x2="60.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<line x1="132.0" y1="126.0" x2="132.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<line x1="204.0" y1="126.0" x2="204.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<line x1="276.0" y1="126.0" x2="276.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<line x1="458.0" y1="126.0" x2="458.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<line x1="530.0" y1="126.0" x2="530.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<line x1="602.0" y1="126.0" x2="602.0" y2="174.0" stroke="#64748b" stroke-width="1.0" marker-end="url(#arr)"/>
+<path d="M 294 126 L 294 150 L 386 150 L 386 174" fill="none" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="302.0" y="139.0" width="142.0" height="22.0" rx="11.0" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="373.0" y="153.2" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="600" fill="#92400e">Stage 2: carry C₀</text>
+<rect x="34.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="60.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y0</text>
+<rect x="106.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="132.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y1</text>
+<rect x="178.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="204.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y2</text>
+<rect x="250.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="276.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y3</text>
+<rect x="360.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="386.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y4</text>
+<rect x="432.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="458.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y5</text>
+<rect x="504.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="530.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y6</text>
+<rect x="576.0" y="176.0" width="52.0" height="24.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
+<text x="602.0" y="191.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#176083">y7</text>
+<text x="340.0" y="218.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">OUTPUT  y[i] = x₀ ⊕ … ⊕ xᵢ  (Stage 3 adds C₀ in parallel · Law 4 chunks affine scans)</text>
+</svg>
