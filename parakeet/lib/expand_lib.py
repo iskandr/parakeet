@@ -215,6 +215,121 @@ def flatmap(el, count_fn, emit_fn, *xs):
   return RaggedArray(diff_vals, offsets_arr)
 
 
+def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
+  """Gather segments ``[r[indices[0]], r[indices[1]], ...]`` into a new
+  :class:`RaggedArray` via a two-pass parallel :class:`IndexExpand`."""
+  if not isinstance(r.values, ArrayVal) or r.values.rank != 1:
+    raise el.error(
+      UnsupportedError,
+      f"fancy/mask indexing on RaggedArray currently requires 1-d flat values, got {describe(r.values)}",
+    )
+  offsets = r.offsets
+  if el.options.bounds_check:
+    el.check(cmp("ge", offsets.shape[0], ONE), "ValueError", "RaggedArray offsets must have length >= 1")
+  n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
+  total_vals = r.values.shape[0]
+  if indices.buf is None and indices.cost > 24:
+    indices = el.as_concrete(indices)
+  el.consume(indices)
+  el.consume(offsets)
+  el.consume(r.values)
+  n = el.tmp(indices.shape[0], "n")
+
+  tape = el.tape
+  jvp = el.jvp
+  ad_active = (tape is not None and not tape.muted and tape.is_active(el, r.values)) or (
+    jvp is not None and not jvp.muted and jvp.has_tangent(el, r.values)
+  )
+
+  # Discrete topology (offsets + element positions) runs with AD paused
+  saved_tape, saved_jvp = el.tape, el.jvp
+  if ad_active:
+    el.tape, el.jvp = None, None
+  try:
+    idx = Var("i", I)
+    el.nonneg.add(idx.uid)
+    el.upper[idx.uid] = n
+
+    count_scope = el.new_scope("rag_take_cnt")
+    count_blk: list = []
+    with el.in_block(count_blk, count_scope, loop=True, par=el.can_parallel((n,))):
+      raw = el.tmp(cast(el.elem(indices, (idx,)), I), "raw")
+      src = el.normalize_index(raw, n_seg)
+      s0 = el.tmp(cast(el.elem(offsets, (src,)), I), "s0")
+      s1 = el.tmp(cast(el.elem(offsets, (iadd(src, ONE),)), I), "s1")
+      if el.options.bounds_check:
+        el.check(cmp("ge", s0, ZERO), "ValueError", "RaggedArray offset must be non-negative")
+        el.check(cmp("le", s0, s1), "ValueError", "RaggedArray offsets must be non-decreasing")
+        el.check(cmp("le", s1, total_vals), "ValueError", "RaggedArray offset exceeds len(values)")
+      count_expr = el.tmp(isub(s1, s0), "cnt")
+
+    emit_k = Var("k", I)
+    el.nonneg.add(emit_k.uid)
+    emit_scope = el.new_scope("rag_take_emit")
+    emit_blk: list = []
+    elt = r.values.elt.strong
+    with el.in_block(emit_blk, emit_scope, loop=True, par=el.can_parallel((n,))):
+      raw2 = el.tmp(cast(el.elem(indices, (idx,)), I), "raw")
+      src2 = el.tmp(ops.select(cmp("lt", raw2, ZERO), iadd(raw2, n_seg), raw2), "src")
+      base2 = el.tmp(cast(el.elem(offsets, (src2,)), I), "base")
+      if ad_active:
+        val = el.tmp(cast(iadd(base2, emit_k), Int64), "src_pos")
+      else:
+        val = el.tmp(cast(el.elem(r.values, (iadd(base2, emit_k),)), elt), "val")
+
+    out_elt = Int64 if ad_active else elt
+    offsets_buf = Var("rt_off", BufType(Int64))
+    out_buf = Var("rt_pos" if ad_active else "rt_val", BufType(out_elt))
+    total_var = Var("rt_tot", I)
+    el.nonneg.add(total_var.uid)
+    el.scope.owned.extend((offsets_buf, out_buf))
+
+    el.emit(
+      IndexExpand(
+        n,
+        idx,
+        count_blk,
+        count_expr,
+        emit_k,
+        emit_blk,
+        [(out_buf, val)],
+        offsets_buf,
+        total_var,
+        count_scope,
+        emit_scope,
+        el.can_parallel((n,)),
+        el.loc(),
+      )
+    )
+    offsets_arr = ArrayVal(
+      Int64,
+      (el.tmp(iadd(n, ONE), "n1"),),
+      buf=offsets_buf,
+      offset=ZERO,
+      strides=(ONE,),
+      roots=frozenset({Root(el.scope, "rt_off")}),
+      contig=True,
+    )
+    offsets_arr.inj = True
+    out_arr = ArrayVal(
+      out_elt,
+      (total_var,),
+      buf=out_buf,
+      offset=ZERO,
+      strides=(ONE,),
+      roots=frozenset({Root(el.scope, out_buf.name)}),
+      contig=True,
+    )
+    out_arr.inj = True
+  finally:
+    el.tape, el.jvp = saved_tape, saved_jvp
+
+  if ad_active:
+    # Replay gather differentiably over the exact precomputed element positions
+    return RaggedArray(el.as_concrete(el.getitem(r.values, out_arr)), offsets_arr)
+  return RaggedArray(out_arr, offsets_arr)
+
+
 @libfunction("filter_pairs")
 def filter_pairs(el, pred_fn, x, y, value_fn=None):
   """Sparse pairwise neighbor expansion with zero ``O(N * M)`` materialization.

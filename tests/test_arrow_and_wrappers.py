@@ -700,3 +700,420 @@ def test_dataclass_order_true_does_not_crash_in_jit():
 
   assert bool(same(Point(1.0, 2.0), Point(1.0, 2.0))) is True
   assert bool(same(Point(1.0, 2.0), Point(1.0, 3.0))) is False
+
+
+# ---------------------------------------------------------------------------
+# 5. Cross-version NumPy compat kwargs, general Python idioms, and full pandas
+# ---------------------------------------------------------------------------
+
+
+def test_numpy_compat_kwargs_aliases_and_array_api():
+  @par.jit
+  def compat_fn(x):
+    a = np.reshape(x, shape=(2, 3), copy=False)
+    b = np.reshape(x, newshape=(2, 3))
+    c = np.clip(a, min=0.0, max=4.0)
+    s1 = np.std(c, correction=1, mean=None)
+    v1 = np.var(c, correction=1, mean=None)
+    z = np.zeros(2, dtype=np.float64, device="cpu", like=None)
+    o = np.ones(2, dtype=np.float64, device=None)
+    cat = np.concatenate((z, o))
+    cs = np.cumsum(cat)
+    return a + b, c, s1, v1, cs
+
+  x = np.array([-2.0, 1.0, 3.0, 5.0, 2.0, 4.0], dtype=np.float64)
+  ab, c, s1, v1, cs = compat_fn(x)
+  np.testing.assert_allclose(ab, x.reshape(2, 3) * 2.0)
+  np.testing.assert_allclose(c, np.clip(x.reshape(2, 3), 0.0, 4.0))
+  assert np.isclose(s1, np.std(c, ddof=1))
+  assert np.isclose(v1, np.var(c, ddof=1))
+  np.testing.assert_allclose(cs, [0.0, 0.0, 1.0, 2.0])
+
+  # Passing both old and new alias names must fail with TypeInferenceError
+  @par.jit
+  def dup_alias(v):
+    return np.clip(v, a_min=0.0, min=1.0)
+
+  with pytest.raises(par.TypeInferenceError):
+    dup_alias(x)
+
+  # Passing unsupported non-default compat kwarg must fail with UnsupportedError
+  @par.jit
+  def bad_device():
+    return np.zeros(4, device="cuda")
+
+  with pytest.raises(par.UnsupportedError):
+    bad_device()
+
+  # Optional Array API aliases (when present on installed NumPy 2.x)
+  if hasattr(np, "matrix_transpose") and hasattr(np, "concat") and hasattr(np, "cumulative_sum"):
+
+    @par.jit
+    def array_api_aliases(m, u, v):
+      return np.matrix_transpose(m), np.concat((u, v)), np.cumulative_sum(u, include_initial=False)
+
+    mt, cat2, csum2 = array_api_aliases(
+      np.arange(6, dtype=np.float64).reshape(2, 3),
+      np.array([1.0, 2.0]),
+      np.array([3.0, 4.0]),
+    )
+    assert mt.shape == (3, 2)
+    np.testing.assert_allclose(cat2, [1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_allclose(csum2, [1.0, 3.0])
+
+  # All four wrappers expose lightweight api_info() metadata
+  for mod in (pnp, psp, pa_pk, ppd):
+    info = mod.api_info()
+    assert "library" in info and "target_api" in info
+
+
+def test_unique_return_inverse_and_ragged_jit_indexing():
+  @par.jit
+  def uniq_inv(arr):
+    u, inv, cnt = np.unique(arr, return_inverse=True, return_counts=True)
+    return u, inv, cnt
+
+  arr = np.array([30, 10, 30, 20, 10, 30], dtype=np.int64)
+  u, inv, cnt = uniq_inv(arr)
+  np.testing.assert_array_equal(u, [10, 20, 30])
+  np.testing.assert_array_equal(u[inv], arr)
+  np.testing.assert_array_equal(cnt, [2, 1, 3])
+
+  # Empty array return_inverse
+  u0, inv0, cnt0 = uniq_inv(np.empty(0, dtype=np.int64))
+  assert len(u0) == 0 and len(inv0) == 0 and len(cnt0) == 0
+
+  # RaggedArray boolean-mask and integer-array indexing inside @par.jit (via IndexExpand)
+  @par.jit
+  def ragged_ops(rag, mask, order):
+    return rag[mask], rag[order]
+
+  rag = par.RaggedArray.from_sequences(
+    [
+      np.frombuffer(b"alpha", dtype=np.uint8),
+      np.frombuffer(b"", dtype=np.uint8),
+      np.frombuffer(b"beta", dtype=np.uint8),
+      np.frombuffer(b"gamma", dtype=np.uint8),
+    ]
+  )
+  kept, reordered = ragged_ops(
+    rag,
+    np.array([True, False, True, False], dtype=np.bool_),
+    np.array([3, -2, 0, 1], dtype=np.int64),
+  )
+  assert [bytes(s) for s in kept] == [b"alpha", b"beta"]
+  assert [bytes(s) for s in reordered] == [b"gamma", b"beta", b"alpha", b""]
+
+  # Empty mask / empty index array
+  empty_kept, empty_ord = ragged_ops(
+    rag,
+    np.array([False, False, False, False], dtype=np.bool_),
+    np.empty(0, dtype=np.int64),
+  )
+  assert len(empty_kept) == 0 and len(empty_ord) == 0
+
+
+def test_python_generalizations_sets_fstrings_str_methods_and_sorted():
+  @par.jit
+  def idioms(nums, dna, d, allowed_set):
+    hits = np.array([v in allowed_set for v in nums])
+    lit_hits = np.array([v in {2, 4} for v in nums])
+    gc_mask = np.array([ch in {"G", "C"} for ch in dna])
+    has_a = "a" in d
+    has_z = "z" in d
+    names = sorted(d, reverse=True)
+    derived = {f"{k.upper()}_x2": d[k] * 2.0 for k in names if k.startswith("a") or k.endswith("b")}
+    comp_set = {k for k in d if k != "a"}
+    desc = sorted(nums, reverse=True)
+    return hits, lit_hits, gc_mask, has_a, has_z, derived, ("b" in comp_set), desc
+
+  d = {"a": np.array([1.0, 2.0]), "b": np.array([3.0, 4.0])}
+  hits, lit_hits, gc_mask, has_a, has_z, derived, b_in_cs, desc = idioms(
+    np.array([1, 2, 3, 4, 5], dtype=np.int64),
+    np.frombuffer(b"ACGTGC", dtype=np.uint8),
+    d,
+    {1, 3, 5},
+  )
+  np.testing.assert_array_equal(hits, [True, False, True, False, True])
+  np.testing.assert_array_equal(lit_hits, [False, True, False, True, False])
+  np.testing.assert_array_equal(gc_mask, [False, True, True, False, True, True])
+  assert has_a is True and has_z is False
+  assert list(derived.keys()) == ["B_x2", "A_x2"]
+  np.testing.assert_allclose(derived["A_x2"], [2.0, 4.0])
+  assert b_in_cs is True
+  np.testing.assert_array_equal(desc, [5, 4, 3, 2, 1])
+
+
+def test_pandas_full_dataframe_and_series_in_jit():
+  left = ppd.DataFrame.from_dict(
+    {
+      "dept": np.array([100, 200, 100, 200, 300, 100], dtype=np.int64),
+      "name": par.RaggedArray.from_sequences(
+        [np.frombuffer(s, np.uint8) for s in (b"alice", b"bob", b"carol", b"dave", b"eve", b"frank")]
+      ),
+      "salary": pa_pk.MaskedArray(
+        np.array([100.0, 200.0, 999.0, 300.0, 150.0, 50.0], dtype=np.float64),
+        np.array([True, True, False, True, True, True], dtype=np.bool_),
+      ),
+      "active": np.array([True, True, True, True, False, True], dtype=np.bool_),
+    }
+  )
+  right = ppd.DataFrame.from_dict(
+    {
+      "dept": np.array([100, 200], dtype=np.int64),
+      "bonus": np.array([10.0, 25.0], dtype=np.float64),
+      "salary": np.array([1.0, 2.0], dtype=np.float64),  # overlapping name tests suffixes
+    }
+  )
+
+  @par.jit
+  def workflow(df, bonuses):
+    kept = df[df["active"]]
+    merged_left = kept.merge(bonuses, on="dept", how="left")
+    merged_inner = kept.merge(bonuses, on="dept", how="inner")
+    sorted_df = merged_left.sort_values("salary_x", ascending=False)
+    top2 = merged_left.nlargest(2, "salary_x")
+    sub = merged_left[["dept", "name", "bonus"]]
+    renamed = sub.rename({"bonus": "award"}).drop("dept")
+    gb = kept.groupby("dept")  # n_groups omitted: arbitrary sparse keys 100, 200
+    summary = gb.agg(
+      {
+        "sum_sal": ("salary", "sum"),
+        "avg_sal": ("salary", "mean"),
+        "std_sal": ("salary", "std"),
+        "cnt": ("salary", "count"),
+      }
+    )
+    centered = kept["salary"] - gb.transform("salary", "mean")
+    col_count = 0
+    for _c in kept:
+      col_count += 1
+    return sorted_df, merged_inner, top2, renamed, summary, centered, col_count, ("salary" in kept)
+
+  sorted_df, merged_inner, top2, renamed, summary, centered, col_count, has_sal = workflow(left, right)
+  assert has_sal is True and col_count == 4
+  assert renamed.columns == ("name", "award")
+  assert len(merged_inner) == 5
+  assert [bytes(x) for x in sorted_df["name"].values] == [b"dave", b"bob", b"alice", b"frank", b"carol"]
+  assert [bytes(x) for x in top2["name"].values] == [b"dave", b"bob"]
+  np.testing.assert_array_equal(summary["dept"].values, [100, 200])
+  np.testing.assert_allclose(summary["sum_sal"].values, [150.0, 500.0])
+  np.testing.assert_allclose(summary["avg_sal"].values, [75.0, 250.0])
+  np.testing.assert_allclose(summary["std_sal"].values, [np.std([100.0, 50.0], ddof=1), np.std([200.0, 300.0], ddof=1)])
+  np.testing.assert_array_equal(summary["cnt"].values, [2, 2])
+  # centered valid rows: [100-75, 200-250, NULL, 300-250, 50-75] = [25, -50, NULL, 50, -25]
+  np.testing.assert_allclose(centered.dropna().values, [25.0, -50.0, 50.0, -25.0])
+
+  # Series windows, shifts, EWM, quantile, value_counts, isin, cum*
+  @par.jit
+  def series_suite(s):
+    return (
+      s.rolling(3).mean(),
+      s.rolling(3).sum(),
+      s.rolling(3).min(),
+      s.rolling(3).max(),
+      s.rolling(3).std(),
+      s.ewm(alpha=0.4).mean(),
+      s.shift(1),
+      s.diff(1),
+      s.pct_change(1),
+      s.median(),
+      s.quantile(0.25),
+      s.isin({10.0, 40.0}),
+      s.clip(lower=15.0, upper=35.0),
+      s.cummax(),
+      s.cummin(),
+      s.value_counts(),
+    )
+
+  s = ppd.Series(np.array([10.0, 20.0, 30.0, 40.0, 10.0], dtype=np.float64), name="px")
+  r_mean, r_sum, r_min, r_max, r_std, ema, sh, df1, pct, med, q25, isin_m, clipped, cmax, cmin, vc = series_suite(s)
+  assert np.isnan(r_mean.values[0]) and np.isnan(r_mean.values[1])
+  np.testing.assert_allclose(r_mean.values[2:], [20.0, 30.0, 80.0 / 3.0])
+  np.testing.assert_allclose(r_sum.values[2:], [60.0, 90.0, 80.0])
+  np.testing.assert_allclose(r_min.values[2:], [10.0, 20.0, 10.0])
+  np.testing.assert_allclose(r_max.values[2:], [30.0, 40.0, 40.0])
+  np.testing.assert_allclose(r_std.values[2], np.std([10.0, 20.0, 30.0], ddof=1))
+  # Check EWM against reference recurrence
+  ref_ema = np.empty(5)
+  ref_ema[0] = 10.0
+  for i in range(1, 5):
+    ref_ema[i] = 0.6 * ref_ema[i - 1] + 0.4 * s.values[i]
+  np.testing.assert_allclose(ema.values, ref_ema)
+  assert np.isnan(sh.values[0]) and np.allclose(sh.values[1:], [10.0, 20.0, 30.0, 40.0])
+  assert np.isnan(df1.values[0]) and np.allclose(df1.values[1:], [10.0, 10.0, 10.0, -30.0])
+  assert np.isnan(pct.values[0]) and np.allclose(pct.values[1:], [1.0, 0.5, 1.0 / 3.0, -0.75])
+  assert np.isclose(med, 20.0)
+  assert np.isclose(q25, 10.0)
+  np.testing.assert_array_equal(isin_m.values, [True, False, False, True, True])
+  np.testing.assert_allclose(clipped.values, [15.0, 20.0, 30.0, 35.0, 15.0])
+  np.testing.assert_allclose(cmax.values, [10.0, 20.0, 30.0, 40.0, 40.0])
+  np.testing.assert_allclose(cmin.values, [10.0, 10.0, 10.0, 10.0, 10.0])
+  assert vc["value"].values[0] == 10.0 and vc["count"].values[0] == 2
+
+  # Concatenation helper
+  c_df = ppd.concat([left.head(2), left.tail(2)])
+  assert len(c_df) == 4
+  assert [bytes(x) for x in c_df["name"].values] == [b"alice", b"bob", b"eve", b"frank"]
+
+
+def test_pr124_audit_regressions():
+  # #1: par.grad & par.jvp through RaggedArray[indices] and RaggedArray[mask]
+  off = np.array([0, 2, 2, 5], dtype=np.int64)
+  vals = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+  take_idx = np.array([2, 0, 2], dtype=np.int64)
+
+  g = par.grad(lambda v: np.sum(par.RaggedArray(v, off)[take_idx].values))(vals)
+  np.testing.assert_allclose(g, [1.0, 1.0, 2.0, 2.0, 2.0])
+
+  _, dv = par.jvp(
+    lambda v: np.sum(par.RaggedArray(v, off)[np.array([True, False, True], dtype=np.bool_)].values),
+    (vals,),
+    (np.ones_like(vals),),
+  )
+  assert np.isclose(dv, 5.0)
+
+  # #2: EWM.mean() on MaskedArray Series compiles in @par.jit and carries state across nulls
+  @par.jit
+  def masked_ewm(s):
+    return s.ewm(alpha=0.5).mean()
+
+  ms = ppd.Series(
+    pa_pk.MaskedArray(
+      np.array([10.0, 999.0, 20.0], dtype=np.float64),
+      np.array([True, False, True], dtype=np.bool_),
+    )
+  )
+  ewm_out = masked_ewm(ms)
+  assert isinstance(ewm_out.values, pa_pk.MaskedArray)
+  np.testing.assert_array_equal(ewm_out.values.valid, [True, False, True])
+  np.testing.assert_allclose(ewm_out.dropna().values, [10.0, 15.0])
+
+  # #3: DataFrame.merge() null right key with same masked payload must NOT shadow valid right key
+  l_df = ppd.DataFrame.from_dict({"k": np.array([0, 1], dtype=np.int64)})
+  r_df = ppd.DataFrame.from_dict(
+    {
+      "k": pa_pk.MaskedArray(np.array([0, 0, 1], dtype=np.int64), np.array([False, True, True], dtype=np.bool_)),
+      "v": np.array([999.0, 10.0, 20.0], dtype=np.float64),
+    }
+  )
+
+  @par.jit
+  def merge_null_right(a, b):
+    return a.merge(b, on="k", how="left"), a.merge(b, on="k", how="inner")
+
+  ml, mi = merge_null_right(l_df, r_df)
+  np.testing.assert_array_equal(ml["v"].values.valid, [True, True])
+  np.testing.assert_allclose(ml["v"].values.data, [10.0, 20.0])
+  assert len(mi) == 2
+  np.testing.assert_allclose(mi["v"].values, [10.0, 20.0])
+
+  # #5: np.unique(..., return_inverse=True) preserves ND shape (NumPy 2.0+)
+  @par.jit
+  def uniq_2d(m):
+    return np.unique(m, return_inverse=True)
+
+  m2d = np.array([[3, 1], [1, 3]], dtype=np.int64)
+  u2, inv2 = uniq_2d(m2d)
+  assert inv2.shape == (2, 2)
+  np.testing.assert_array_equal(u2[inv2], m2d)
+
+  # #6: compile-time set scalar lifting & len(set)
+  @par.jit
+  def set_ops():
+    tot = 0
+    for k in {1, 2, 3}:
+      tot += k
+    bumped = {k + 1 for k in {1, 2}}
+    t = tuple({10, 20})
+    s_lst = sorted({3, 1, 2})
+    return tot, len({1, 2, 3}), len(bumped), (3 in bumped), t[0] + t[1], s_lst[0] + s_lst[2]
+
+  tot, n3, nb, has3, tsum, ssum = set_ops()
+  assert tot == 6 and n3 == 3 and nb == 2 and has3 is True and tsum == 30 and ssum == 4
+
+  # #7: GroupBy.transform() on all-null keys and OOB masked keys
+  @par.jit
+  def safe_transform(frame):
+    return frame.groupby("k").transform("v", "mean"), frame.groupby("k", 2).transform("v", "mean")
+
+  all_null_df = ppd.DataFrame.from_dict(
+    {
+      "k": pa_pk.MaskedArray(np.array([999, 888], dtype=np.int64), np.array([False, False], dtype=np.bool_)),
+      "v": np.array([1.0, 2.0], dtype=np.float64),
+    }
+  )
+  t1, t2 = safe_transform(all_null_df)
+  assert len(t1) == 2 and not bool(np.any(t1.values.valid))
+  assert len(t2) == 2 and not bool(np.any(t2.values.valid))
+
+  # #8: RaggedArray[[]] works in both @par.jit and Python
+  rag = par.RaggedArray.from_sequences([np.frombuffer(b"hi", np.uint8)])
+  assert len(rag[[]]) == 0
+
+  @par.jit
+  def empty_rag_index(r):
+    return r[[]]
+
+  assert len(empty_rag_index(rag)) == 0
+
+  # #9 & #11 & #14: dense float Series NaN handling, Series.isin(MaskedArray), Series[0], int cummax
+  @par.jit
+  def series_edge_ops(sf, s_int_masked):
+    return (
+      sf.count(),
+      sf.sum(),
+      sf.mean(),
+      sf.median(),
+      sf.isin(s_int_masked),
+      sf[0],
+      s_int_masked.cummax(),
+    )
+
+  sf = ppd.Series(np.array([1.0, np.nan, 3.0], dtype=np.float64))
+  sm = ppd.Series(
+    pa_pk.MaskedArray(np.array([1, 99, 3], dtype=np.int64), np.array([True, False, True], dtype=np.bool_))
+  )
+  cnt, sm_sum, mn, med, isin_r, s0, cmax_i = series_edge_ops(sf, sm)
+  assert cnt == 2 and np.isclose(sm_sum, 4.0) and np.isclose(mn, 2.0) and np.isclose(med, 2.0)
+  np.testing.assert_array_equal(isin_r.values, [True, False, True])
+  assert np.isclose(s0, 1.0)
+  assert cmax_i.values.data.dtype == np.int64
+
+  # Narrow int32 masked cummax / cummin must not truncate sentinels
+  @par.jit
+  def narrow_cum(s32):
+    return s32.cummax(), s32.cummin()
+
+  s32 = ppd.Series(
+    pa_pk.MaskedArray(np.array([0, -5, 10], dtype=np.int32), np.array([False, True, True], dtype=np.bool_))
+  )
+  cmax32, cmin32 = narrow_cum(s32)
+  assert cmax32.values.data.dtype == np.int32 and cmin32.values.data.dtype == np.int32
+  np.testing.assert_array_equal(cmax32.dropna().values, [-5, 10])
+  np.testing.assert_array_equal(cmin32.dropna().values, [-5, -5])
+
+  # #10, #12, #13: ndarray.reshape method compat kwargs, str.split(None, 1), bad format spec, non-scalar compat_default
+  @par.jit
+  def method_and_str_ops(x):
+    r1 = x.reshape((2, 3), copy=False)
+    r2 = x.reshape(shape=(2, 3))
+    parts = "a b c".split(None, 1)
+    return r1 + r2, len(parts)
+
+  out_r, n_parts = method_and_str_ops(np.arange(6, dtype=np.float64))
+  assert out_r.shape == (2, 3) and n_parts == 2
+
+  @par.jit
+  def bad_fmt():
+    return f"{'abc':.2f}"
+
+  with pytest.raises(par.StaticValueError):
+    bad_fmt()
+
+  @par.jit
+  def bad_device_series(s):
+    return np.zeros(3, device=s)
+
+  with pytest.raises(par.UnsupportedError):
+    bad_device_series(sf)

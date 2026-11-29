@@ -151,7 +151,7 @@ def _full(el, shape, value: Expr | None, elt: ScalarType, zero: bool = False) ->
   return out
 
 
-@register(np.zeros)
+@register(np.zeros, compat_defaults={"device": (None, "cpu"), "like": (None,)})
 def zeros(el, shape, dtype=None, order="C"):
   from . import complex_lib
 
@@ -160,7 +160,7 @@ def zeros(el, shape, dtype=None, order="C"):
   return _full(el, shape, None, _dtype(el, dtype, Float64), zero=True)
 
 
-@register(np.ones)
+@register(np.ones, compat_defaults={"device": (None, "cpu"), "like": (None,)})
 def ones(el, shape, dtype=None, order="C"):
   from . import complex_lib
 
@@ -170,7 +170,7 @@ def ones(el, shape, dtype=None, order="C"):
   return _full(el, shape, Const(1, elt), elt)
 
 
-@register(np.empty)
+@register(np.empty, compat_defaults={"device": (None, "cpu"), "like": (None,)})
 def empty(el, shape, dtype=None, order="C"):
   from . import complex_lib
 
@@ -179,7 +179,7 @@ def empty(el, shape, dtype=None, order="C"):
   return _full(el, shape, None, _dtype(el, dtype, Float64))
 
 
-@register(np.full)
+@register(np.full, compat_defaults={"device": (None, "cpu"), "like": (None,)})
 def full(el, shape, fill_value, dtype=None, order="C"):
   from . import complex_lib
 
@@ -261,7 +261,7 @@ def full_like(el, a, fill_value, dtype=None):
   return _full(el, a.shape, cast(el.as_scalar(fill_value, "fill_value"), elt), elt)
 
 
-@register(np.arange)
+@register(np.arange, compat_defaults={"device": (None, "cpu"), "like": (None,)})
 def arange(el, start, stop=None, step=None, dtype=None):
   if stop is None:
     start, stop = Const(0, I), start
@@ -311,7 +311,13 @@ def identity(el, n, dtype=None):
   return eye(el, n, dtype=dtype)
 
 
-@register(np.array, np.asarray, np.ascontiguousarray, np.asanyarray)
+@register(
+  np.array,
+  np.asarray,
+  np.ascontiguousarray,
+  np.asanyarray,
+  compat_defaults={"device": (None, "cpu"), "like": (None,)},
+)
 def array(el, obj, dtype=None, copy=None, order=None, ndmin=0):
   from ..syntax.records import ComplexArray, ComplexScalar
   from . import complex_lib
@@ -413,12 +419,10 @@ def tolist(el, a):
 # ---------------------------------------------------------------------------
 
 
-@register(np.reshape)
-def reshape(el, a, shape=None, *more, order="C", newshape=None):
+@register(np.reshape, aliases={"newshape": "shape"}, compat_defaults={"copy": (None, False)})
+def reshape(el, a, shape, *more, order="C"):
   from ..syntax.records import ComplexArray
 
-  if shape is None:
-    shape = newshape
   if more:
     shape = (shape, *more)
   dims = el.shape_tuple(shape, "new shape")
@@ -427,11 +431,17 @@ def reshape(el, a, shape=None, *more, order="C", newshape=None):
   return el.reshape(_arr(el, a), dims)
 
 
-@method("reshape")
-def _reshape_method(el, a, *shape, order="C"):
-  if len(shape) == 1:
-    shape = shape[0]
-  return reshape(el, a, shape, order=order)
+@method("reshape", aliases={"newshape": "shape"}, compat_defaults={"copy": (None, False)})
+def _reshape_method(el, a, *more, shape=None, order="C"):
+  if shape is not None:
+    if more:
+      raise el.error(TypeInferenceError, "reshape() got multiple values for argument 'shape'")
+    target = shape
+  elif len(more) == 1:
+    target = more[0]
+  else:
+    target = more
+  return reshape(el, a, target, order=order)
 
 
 @register(np.ravel)
@@ -486,6 +496,14 @@ def swapaxes(el, a, axis1, axis2):
   perm = list(range(a.rank))
   perm[i], perm[j] = perm[j], perm[i]
   return el.transpose(a, perm)
+
+
+@register(getattr(np, "matrix_transpose", None))
+def matrix_transpose(el, x):
+  a = _arr(el, x)
+  if a.rank < 2:
+    raise el.error(TypeInferenceError, f"matrix_transpose() requires at least a 2-d array, got {a.rank}-d")
+  return swapaxes(el, a, -1, -2)
 
 
 @register(np.moveaxis)
@@ -605,7 +623,7 @@ def _sequence(el, seq, what: str) -> list[ArrayVal]:
   )
 
 
-@register(np.concatenate)
+@register(np.concatenate, getattr(np, "concat", None))
 def concatenate(el, arrays, axis=0, dtype=None):
   from . import complex_lib
 
@@ -1063,13 +1081,13 @@ def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
   return el.apply_ufunc(UF["sqrt"], [res]) if sqrt else res
 
 
-@register(np.var)
+@register(np.var, aliases={"correction": "ddof"}, compat_defaults={"mean": (None,)})
 @method("var")
 def var(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
   return _var(el, a, axis, ddof, keepdims, False, dtype)
 
 
-@register(np.std)
+@register(np.std, aliases={"correction": "ddof"}, compat_defaults={"mean": (None,)})
 @method("std")
 def std(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
   return _var(el, a, axis, ddof, keepdims, True, dtype)
@@ -1193,6 +1211,22 @@ def cumsum(el, a, axis=None, dtype=None, out=None):
 @method("cumprod")
 def cumprod(el, a, axis=None, dtype=None, out=None):
   return _cumulative(el, a, axis, "mul", dtype)
+
+
+@register(getattr(np, "cumulative_sum", None), compat_defaults={"include_initial": (False,)})
+def cumulative_sum(el, x, *, axis=None, dtype=None, out=None):
+  arr = _arr(el, x)
+  if axis is None and arr.rank > 1:
+    raise el.error(TypeInferenceError, "cumulative_sum() requires explicit axis= for arrays with ndim > 1")
+  return cumsum(el, arr, axis=axis, dtype=dtype, out=out)
+
+
+@register(getattr(np, "cumulative_prod", None), compat_defaults={"include_initial": (False,)})
+def cumulative_prod(el, x, *, axis=None, dtype=None, out=None):
+  arr = _arr(el, x)
+  if axis is None and arr.rank > 1:
+    raise el.error(TypeInferenceError, "cumulative_prod() requires explicit axis= for arrays with ndim > 1")
+  return cumprod(el, arr, axis=axis, dtype=dtype, out=out)
 
 
 # ---------------------------------------------------------------------------
@@ -1594,16 +1628,14 @@ def bincount(el, x, weights=None, minlength=0):
   return _emit_scatter_add(el, out_len, x, w, out_elt, check_bounds=False)
 
 
-@register(np.clip)
+@register(np.clip, aliases={"min": "a_min", "max": "a_max"})
 @method("clip")
-def clip(el, a, a_min=None, a_max=None, out=None, min=None, max=None):  # noqa: A002
-  lo = a_min if a_min is not None else min
-  hi = a_max if a_max is not None else max
+def clip(el, a, a_min=None, a_max=None, out=None):
   res = el.operand(a, "clip")
-  if lo is not None:
-    res = el.apply_ufunc(UF["max"], [res, lo])
-  if hi is not None:
-    res = el.apply_ufunc(UF["min"], [res, hi])
+  if a_min is not None:
+    res = el.apply_ufunc(UF["max"], [res, a_min])
+  if a_max is not None:
+    res = el.apply_ufunc(UF["min"], [res, a_max])
   return res
 
 

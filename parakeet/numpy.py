@@ -5,11 +5,22 @@ exported here are compiled natively inside ``@par.jit`` (and run as standard
 NumPy outside ``@par.jit``).
 
 Inside ``@par.jit``, you may import either ``import numpy as np`` or
-``import parakeet.numpy as pnp`` — both resolve to the exact same staged
+``import parakeet.numpy as pnp``; both resolve to the exact same staged
 implementations in ``parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py``.
-Using ``parakeet.numpy`` makes the supported subset explicit and provides
-introspection helpers (:func:`supported`, :func:`unsupported_kwargs`,
-:func:`unsupported_submodules`).
+
+API versioning policy
+---------------------
+* **Canonical contract:** NumPy 2.x (NEP 50 weak-scalar promotion) and the
+  Python Array API standard.
+* **Cross-version parameters:** renamed or newly added optional NumPy kwargs
+  (such as ``reshape(shape= / newshape=)``, ``clip(min=/max= / a_min=/a_max=)``,
+  ``std/var(correction= / ddof=)``, and no-op defaults like ``device=None`` or
+  ``copy=None``) are normalized via lightweight ``aliases`` / ``compat_defaults``
+  declarations on :func:`parakeet.lib.core.register`.
+* **Newer function aliases:** Array API aliases added in newer NumPy 2.x
+  releases (``concat``, ``cumulative_sum``, ``cumulative_prod``,
+  ``matrix_transpose``, ``acos``/``asin``/``atan``, ``pow``, etc.) are
+  registered conditionally via ``getattr(np, name, None)``.
 """
 
 from __future__ import annotations
@@ -103,6 +114,18 @@ for _n in _RANDOM_NAMES:
 random.__all__ = list(_RANDOM_NAMES)
 
 
+API_BASELINE: dict[str, str] = {
+  "library": "numpy",
+  "target_api": "NumPy 2.0+ (NEP 50) & Python Array API",
+  "version_strategy": "Conditional getattr registration + lightweight aliases/compat_defaults in parakeet.lib.core.register",
+}
+
+
+def api_info() -> dict[str, str]:
+  """Return the NumPy API baseline and cross-version compatibility contract."""
+  return dict(API_BASELINE)
+
+
 def supported() -> dict[str, list[str]]:
   """Return every compiled NumPy ufunc, function, ``linalg``, and ``random`` entry."""
   return {
@@ -128,8 +151,10 @@ __all__ = sorted(
     *_DTYPES,
     *_UFUNC_NAMES,
     *_FUNC_NAMES,
+    "API_BASELINE",
     "UNSUPPORTED_KWARGS",
     "UNSUPPORTED_SUBMODULES",
+    "api_info",
     "linalg",
     "random",
     "supported",

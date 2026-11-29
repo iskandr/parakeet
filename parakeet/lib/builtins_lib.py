@@ -66,7 +66,7 @@ def _len(el, x):
     return Const(len(x.items), I)
   if isinstance(x, (VecVal, FixedListVal)):
     return x.length
-  if isinstance(x, (tuple, str, dict)):
+  if isinstance(x, (tuple, str, dict, set, frozenset)):
     return Const(len(x), I)
   if isinstance(x, RangeVal):
     return el.range_length(x)
@@ -257,6 +257,10 @@ def _zip(el, *items, strict=False):
 @register(enumerate)
 def _enumerate(el, x, start=0):
   s = Const(start, I) if isinstance(start, int) else el.as_index(start, "start")
+  if isinstance(x, ListVal):
+    x = tuple(x.items)
+  elif isinstance(x, dict):
+    x = tuple(x.keys())
   if isinstance(x, tuple):
     if not isinstance(s, Const):
       raise el.error(StaticValueError, "enumerate() over a tuple needs a constant start")
@@ -266,6 +270,8 @@ def _enumerate(el, x, start=0):
 
 @register(reversed)
 def _reversed(el, x):
+  if isinstance(x, ListVal):
+    x = tuple(x.items)
   if isinstance(x, tuple):
     return tuple(builtins.reversed(x))
   if isinstance(x, RangeVal):
@@ -277,10 +283,29 @@ def _reversed(el, x):
   raise el.error(TypeInferenceError, f"{describe(x)} is not reversible")
 
 
+@register(iter)
+def _iter_builtin(el, x):
+  from ..ragged import RaggedArray
+
+  if isinstance(x, dict):
+    return tuple(x.keys())
+  if (
+    not isinstance(x, RaggedArray)
+    and (ifn := el._record_dunder(x, "__iter__")) is not None
+    and not inspect.isgeneratorfunction(ifn)
+  ):
+    return el.call_user(el.lift(ifn), [x], {}, None)
+  return x
+
+
 @register(tuple)
 def _tuple(el, x=()):
   if isinstance(x, ListVal):
     return tuple(x.items)
+  if isinstance(x, dict):
+    return tuple(x.keys())
+  if isinstance(x, (set, frozenset)):
+    return tuple(el.lift(v) for v in builtins.sorted(x, key=lambda item: (type(item).__name__, str(item))))
   if isinstance(x, tuple):
     return x
   if isinstance(x, ArrayVal) and x.rank >= 1 and isinstance(x.shape[0], Const):
@@ -466,10 +491,23 @@ def _all(el, x):
 
 
 @register(sorted)
-def _sorted(el, x):
-  from . import pure
+def _sorted(el, x, *, reverse=False):
+  rev = reverse if isinstance(reverse, bool) else el.static_bool(reverse, "reverse")
+  if isinstance(x, dict):
+    return ListVal(builtins.sorted(x.keys(), reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+  if isinstance(x, (set, frozenset)):
+    ordered = builtins.sorted(x, reverse=rev)
+    if builtins.all(isinstance(v, str) for v in ordered):
+      return ListVal(ordered, loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+    return ListVal([el.lift(v) for v in ordered], loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+  if isinstance(x, (tuple, ListVal)):
+    seq = x.items if isinstance(x, ListVal) else x
+    if builtins.all(isinstance(v, str) for v in seq):
+      return ListVal(builtins.sorted(seq, reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+  from . import index_lib
 
-  return pure.sort1d.__parakeet_impl__(el, el.as_array(x))
+  out = index_lib._sort_1d(el, el.as_array(x))
+  return npl.flip(el, out, 0) if rev else out
 
 
 @register(isinstance)
@@ -503,6 +541,8 @@ def _isinstance(el, x, types):
       return x is None
     if t is str:
       return isinstance(x, str)
+    if t is set:
+      return isinstance(x, (set, frozenset))
     if isinstance(t, type) and issubclass(t, (np.integer, np.floating, np.number, np.generic)):
       if not isinstance(x, Expr) or x.type.weak:
         return False

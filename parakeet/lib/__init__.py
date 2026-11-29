@@ -35,16 +35,58 @@ from .numpy_lib import matmul
 
 
 def contains(el, container, item):
-  """``item in container`` for tuples and arrays of scalars."""
-  from ..syntax import ops
-  from ..syntax.values import ArrayVal, RangeVal
+  """``item in container`` for tuples, lists, sets, dicts, records, strings, and arrays."""
+  from ..errors import TypeInferenceError
+  from ..index import FrozenHashTable, SortedIndex
+  from ..ndtypes import WeakBool
+  from ..syntax import ir, ops
+  from ..syntax.values import ArrayVal, ListVal, RangeVal, describe
 
+  if isinstance(container, SortedIndex):
+    return index_lib._sorted_index_contains(el, container, item)
+  if isinstance(container, FrozenHashTable):
+    return index_lib._hashtable_contains(el, container, item)
+  cfn = el._record_dunder(container, "__contains__")
+  if cfn is not None:
+    return el.call_user(el.lift(cfn), [container, item], {}, None)
+  if isinstance(container, dict):
+    if isinstance(item, str):
+      return ir.Const(item in container, WeakBool)
+    if el._is_byte_value(item) and all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in container):
+      lut = el._char_dict_lut({k: 1 for k in container}, item, default=0)
+      if lut is not None:
+        return el.compare(_NE, lut, ir.Const(0, lut.elt if isinstance(lut, ArrayVal) else lut.type))
+    raise el.error(
+      TypeInferenceError,
+      f"'in <dict>' requires a compile-time string key (or ASCII byte for single-char dicts), got {describe(item)}",
+    )
+  if isinstance(container, (set, frozenset)):
+    if isinstance(item, str) or item is None:
+      return ir.Const(item in container, WeakBool)
+    if isinstance(item, ir.Const):
+      return ir.Const(item.value in container, WeakBool)
+    if (
+      el._is_byte_value(item)
+      and container
+      and all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in container)
+    ):
+      lut = el._char_dict_lut({k: 1 for k in container}, item, default=0)
+      if lut is not None:
+        return el.compare(_NE, lut, ir.Const(0, lut.elt if isinstance(lut, ArrayVal) else lut.type))
+    acc = ops.FALSE
+    for x in sorted(container, key=lambda v: (type(v).__name__, str(v))):
+      acc = ops.lor(acc, el.truth(el.compare(_EQ, item, el.lift(x))))
+    return acc
+  if isinstance(container, ListVal):
+    container = tuple(container.items)
   if isinstance(container, tuple):
     acc = ops.FALSE
     for x in container:
       acc = ops.lor(acc, el.truth(el.compare(_EQ, item, x)))
     return acc
   if isinstance(container, str):
+    if isinstance(item, str):
+      return ir.Const(item in container, WeakBool)
     acc = ops.FALSE
     for ch in container:
       acc = ops.lor(acc, el.truth(el.compare(_EQ, item, ch)))
@@ -70,6 +112,7 @@ def contains(el, container, item):
 import ast as _ast  # noqa: E402
 
 _EQ = _ast.Eq()
+_NE = _ast.NotEq()
 
 __all__ = [
     "FUNCTIONS", "METHODS", "NAMES", "PROPERTIES", "array_literal", "build_map", "call_ufunc",
