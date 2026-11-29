@@ -148,13 +148,25 @@ Key loop and comprehension semantics:
   skipped by `break`. `zip(..., strict=True)` checks equal lengths.
 * **Chained comparisons** (`0 <= i < n`) evaluate each reached operand once and
   short-circuit.
-* **Cartesian comprehensions** (`[f(x, y) for x in xs for y in ys]`) over
-  independent ranges or arrays compile to parallel maps (rightmost iterator
-  varies fastest) and fuse directly into scalar consumers like `sum(...)`.
-  Dependent inner bounds (`for j in range(i)`) run sequentially.
-* **Dict and set comprehensions** (`{k: v * 2 for k, v in d.items()}`,
-  `{k for k in cols if k != "id"}`) evaluate at compile time over fixed
-  compile-time keys and constants.
+* **Cartesian, dependent, and filtered comprehensions:**
+  * Independent multi-clause comprehensions (`[f(x, y) for x in xs for y in ys]`)
+    compile to parallel multi-dimensional maps (rightmost iterator varies
+    fastest) and fuse directly into scalar consumers like `sum(...)`.
+  * Two-clause dependent or filtered comprehensions lower to two-pass parallel
+    prefix-sum expansion (`IndexExpand` / `IndexMap` + `cumsum`), supporting
+    nested read-to-k-mer flatmaps (`[kmer(r, j) for r in reads for j in range(len(r) - k + 1)]`)
+    and filtered triangular pair searches (`[(i, j) for i in range(n) for j in range(i + 1, n) if sqdist(i, j) < r2]`).
+  * Single-clause comprehensions over a `RaggedArray` that return variable-length
+    1D slices (`[r for r, q in zip(reads, quals) if np.mean(q) >= 25.0]`,
+    `[r[1:-1] for r in reads]`) return a `RaggedArray` via parallel `IndexExpand`.
+* **Dict and set comprehensions:**
+  * Over compile-time `tuple`/`list`/`dict`/`set` keys (`{k: v * 2 for k, v in d.items()}`,
+    `{k for k in cols if k != "id"}`), they evaluate at compile time into
+    compile-time `dict` / `frozenset`.
+  * Over runtime iterables (`{kmer(r, j) for r in reads for j in range(len(r) - k + 1)}`,
+    `{k: v for k, v in zip(keys, vals) if v > 0}`), set comprehensions lower to
+    deduplicated sorted 1D arrays (`np.unique`) and dict comprehensions lower to
+    a `SortedIndex` supporting `d[k]`, `d.get(k, default)`, `k in d`, and `len(d)`.
 
 ---
 

@@ -20,6 +20,60 @@ and state-space models.
 
 ---
 
+## Why passes run in this exact order {#pass-order}
+
+Parakeet's middle end ([`parakeet/transforms/pipeline.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py))
+runs 12 passes in three stages:
+
+```text
+ 1. dead code                  (cleanup)
+ 2. normalize                  (canonicalize shapes, simplify trivial maps)
+ 3. vertical fusion            \
+ 4. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
+ 5. sibling fusion             /
+ 6. contraction reassociation  \
+ 7. monoidal tiling             \
+ 8. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
+ 9. chunkwise scan              /
+10. pairwise fold tiling       /
+11. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
+12. tiling                     /
+```
+
+### Why monoidal laws differ from classical fusion
+
+* **Classical fusion (passes 3–5)** never changes *what* is computed logically.
+  It only inlines a producer into a consumer when every output coordinate
+  `(i, j)` depends on one known coordinate of the producer (`Map -> Map`,
+  `Map -> Reduce`, `Filter -> Reduce`, or sibling passes over the same grid).
+* **Fusion hits a barrier** whenever a consumer needs a whole-row summary
+  before it can proceed: `softmax` needs `max(row)` before `exp(x - max)`, and
+  needs `sum(exp)` before dividing and multiplying by `V`. Classical vertical
+  fusion cannot fuse across that row-wide barrier.
+* **Algebraic barrier-breakers (passes 6–10)** use **associativity** to change
+  the algorithm itself: reassociating `(A @ B) @ C` to `A @ (B @ C)`, replacing
+  3-pass softmax + matmul with a single-pass rescaled monoid `(m, l, O)`,
+  splitting serial recurrences into parallel affine chunks `(a2*a1, a2*b1 + b2)`,
+  and splitting ordered folds (`argmin`, `par.fold`) into left-to-right tile
+  merges.
+
+### Why the ordering matters
+
+1. **Classical fusion runs first (passes 3–5):** it collapses chains like
+   `scale * (Q @ K.T) + mask` into one clean operator and merges sibling passes
+   so Stage 2 sees canonical operator patterns instead of fragmented chains.
+2. **Contraction reassociation runs before monoidal tiling (pass 6 -> 7):**
+   reassociating low-rank contractions (such as latent attention
+   `Q @ (K_proj @ C_kv)`) shrinks dimensions *before* SRAM tiling picks tile
+   shapes.
+3. **Algebraic barrier-breakers run before general tiling (passes 7–10 -> 11–12):**
+   if general `tiling` ran first, it would eagerly tile `Q @ K.T` into a
+   materialized `N × N` matrix and destroy single-pass SRAM fusion. Running
+   passes 7–10 first claims those multi-stage patterns; passes 11–12 then tile
+   whatever standard contractions and strided reductions remain.
+
+---
+
 ## What does "monoidal" mean here? {#what-is-a-monoid}
 
 You will see the word **monoid** throughout Parakeet's optimizer ("monoidal
@@ -109,36 +163,19 @@ memory traffic:
   <figcaption><strong>Figure 1.</strong> Stage 1 fusion merges vertical producer-consumer chains, boolean filter-reductions, and sibling passes into single-pass loops with zero temporary arrays.</figcaption>
 </figure>
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">Naive execution <span class="pk-xform-badge">allocates intermediates</span></div>
+Before Stage 1 fusion, these expressions sweep memory multiple times and
+allocate temporaries:
 
 ```python
-# Vertical chain: 3 passes, 2 temporaries
-y = np.tanh(x * alpha) + beta
-
-# Filter-reduce: allocates compacted array
-s = np.sum(x[x > 0])
-
-# Sibling passes: reads x (or idx) twice
-lo, hi = np.min(x), np.max(x)
+y = np.tanh(x * alpha) + beta   # 3 passes, 2 temporaries
+s = np.sum(x[x > 0])            # allocates compacted filtered array
+lo, hi = np.min(x), np.max(x)   # sweeps x twice
 ```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">After Stage 1 fusion <span class="pk-xform-badge">1 pass · 0 temporaries</span></div>
 
-```python
-# Single fused parallel map
-y[i] = tanh(x[i] * alpha) + beta
-
-# Guarded reduction, zero index allocation
-s = sum(x[i] for i in range(N) if x[i] > 0)
-
-# Single-pass multi-fold (or multi-channel scatter)
-lo, hi = fold2(min, max, x)
-```
-</div>
-</div>
+After Stage 1 fusion, each runs in a single pass with zero temporary buffers:
+`y[i] = tanh(x[i] * alpha) + beta` becomes one parallel map, `np.sum(x[x > 0])`
+becomes a guarded reduction (`IndexReduce(where=x[i] > 0)`), and `lo, hi` merge
+into one multi-fold pass.
 
 ---
 
@@ -289,25 +326,16 @@ and memory in the wrong parenthesization:
 For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C) &nbsp;&nbsp;(pick min( M·R·(K + P),  K·P·(M + R) ) FLOPs)
 </div>
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">Expanded (prefill optimal) <span class="pk-xform-badge">materializes K, V</span></div>
-
 ```python
+# Expanded (lower FLOPs during long-query prefill; materializes K, V):
 K = C_kv @ W_uk
 V = C_kv @ W_uv
 O = softmax(Q @ K.T) @ V
-```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">Absorbed (decode optimal) <span class="pk-xform-badge">stays in latent C_kv</span></div>
 
-```python
-Q_abs = Q @ W_uk.T  # absorb W_uk into Q
+# Absorbed (lower FLOPs during short-query decode; stays in compressed C_kv):
+Q_abs = Q @ W_uk.T
 O = (softmax(Q_abs @ C_kv.T) @ C_kv) @ W_uv
 ```
-</div>
-</div>
 
 The `contraction reassociation` pass emits a runtime shape-guarded branch so
 short-query decode runs [rescaled-monoid attention](#rescaled-monoid-tiling)
@@ -332,28 +360,24 @@ parallel [`IndexScan`](primitives.md#scan)s and GEMMs:
   <figcaption><strong>Figure 4.</strong> Chunkwise state-space duality splits an O(T) serial recurrence into parallel intra-chunk matmuls, a 64× shorter inter-chunk scan, and parallel state readout.</figcaption>
 </figure>
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">What you write <span class="pk-xform-badge">O(T) serial depth</span></div>
+You write the natural `O(T)` recurrence:
 
 ```python
 for t in range(T):
   S = a[t] * S + k[t][:, None] * v[t][None, :]
   out[t] = q[t] @ S
 ```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">Compiled schedule (C = 64) <span class="pk-xform-badge">64× shorter scan + GEMMs</span></div>
+
+Parakeet rewrites it into chunk-parallel GEMMs plus a `64×` shorter inter-chunk
+scan (`C = 64`):
 
 ```python
 L, A = chunk_decay_products(a, C=64)  # parallel, zero-safe
-Y_intra = ((Q_c @ K_c.T) * L) @ V_c  # parallel over chunks
-B_c = K_scaled.T @ V_c  # parallel chunk summaries
-S_in = scan_affine(A, B_c)  # 64× shorter recurrence
-out = Y_intra + (Q_c @ S_in)  # parallel readout
+Y_intra = ((Q_c @ K_c.T) * L) @ V_c   # parallel over chunks
+B_c = K_scaled.T @ V_c                # parallel chunk summaries
+S_in = scan_affine(A, B_c)            # 64× shorter recurrence
+out = Y_intra + (Q_c @ S_in)          # parallel readout
 ```
-</div>
-</div>
 
 Because `chunkwise scan` runs before Stage 2 tiling, the chunk GEMMs flow
 directly into CPU register tiles, Metal `simdgroup_matrix`, and CUDA TF32
@@ -396,24 +420,12 @@ evaluate millions of entries that are immediately discarded. Parakeet's
 `[i₀, i₀ + Bₘ − 1] × [j₀, j₀ + Bₙ − 1]` through affine index predicates to
 classify every tile before loading data:
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">Causal predicate on tile (i₀, j₀) <span class="pk-xform-badge">naive: check every element</span></div>
-
-```python
-# Naive: loads K, V for every (i0, j0) tile
-# and evaluates (i >= j) inside the inner loop.
-for j0 in range(0, T, BN):
-  load(K[j0 : j0 + BN], V[j0 : j0 + BN])
-  score = dot(Q, K) if i >= j else -1e9
-```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">TileInterval classification <span class="pk-xform-badge">skip empty · branchless interior</span></div>
+Instead of loading `K` and `V` for every tile and checking `i >= j` on every
+element, `TileInterval` classifies each tile upfront:
 
 ```python
 for j0 in range(0, T, BN):
-  if j0 > i0 + BM - 1:     # always false -> skip tile
+  if j0 > i0 + BM - 1:     # always false -> skip tile completely
     continue
   load(K[j0 : j0 + BN], V[j0 : j0 + BN])
   if j0 + BN - 1 <= i0:    # always true -> branchless inner loop
@@ -421,8 +433,6 @@ for j0 in range(0, T, BN):
   else:                    # diagonal tile -> per-element mask
     accumulate_masked(Q, K, V)
 ```
-</div>
-</div>
 
 Sliding-window masks (`(j <= i) & (i - j <= W)`) drop automatically from
 `O(N²)` to `O(N · W)` work. For runtime boolean mask arrays, GPU threadblocks
@@ -431,6 +441,6 @@ before loading values.
 
 ---
 
-**Next:** [Rewrite rules & thesis lineage](rewrites.md) gives the exact pass-by-pass
-reference and shows how Parakeet 1.x evolved from the 2013–2014 NYU theses. See
-the [Kernel gallery](gallery.md) for runnable examples of every law.
+**Next:** [Rewrite rules catalog](rewrites.md) gives the exact pass-by-pass
+reference table. See the [Kernel gallery](gallery.md) for runnable examples of
+every law.

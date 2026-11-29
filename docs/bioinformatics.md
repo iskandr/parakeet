@@ -128,6 +128,18 @@ implements seven textbook algorithms in compiled Python/NumPy
 | Profile HMM Viterbi + Forward-Backward | `hmm_viterbi_and_posterior` | Log-space decoding and posterior probabilities |
 | Kabsch 3D superposition & RMSD | `batched_kabsch_rmsd_loop`, `batched_kabsch_rmsd_comp`, `batched_kabsch_rmsd` | Naive loop, list comprehension, and `par.map` over compiled `np.linalg.svd` + `det` |
 
+[`examples/bio_extended.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py)
+adds four more workloads written in multiple Parakeet coding styles (including
+ragged read comprehensions, nested read-to-k-mer flatmaps, filtered triangular
+pair comprehensions, and 3D spatial cell lists):
+
+| Algorithm | Parakeet styles | Comparators benchmarked |
+|---|---|---|
+| Backbone Ramachandran dihedrals (`phi`/`psi`) | `dihedral_backbone_comp`, `_par`, `_numpy`, `_loop` | `Numba`, `PyTorch`, `NumPy` |
+| C-alpha contact map (`d < 8 Å`) | `contact_map_cell_list`, `contact_map_comp`, `contact_map_filter_pairs`, `_loop` | `SciPy` (`cKDTree`, `cdist`), `Biotite` (`CellList`), `Numba` |
+| FASTQ Q25 filter + canonical 21-mers | `fastq_kmers_rolling`, `fastq_kmers_comp`, `_loop` | `Numba`, `Biotite` (`KmerAlphabet`) |
+| RNA-seq transcript quantification (EM) | `rnaseq_quant_kmer_em_rolling`, `rnaseq_quant_kmer_em` | `salmon quant` (CLI), `minimap2` (`mappy`) + EM |
+
 ---
 
 ## 7. Long-read RNA alignment & quantification

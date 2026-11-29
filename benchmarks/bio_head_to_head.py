@@ -33,6 +33,23 @@ from examples.bio_algorithms import (
   gotoh_score_naive,
   myers_edit_distance,
 )
+from examples.bio_extended import (
+  build_kmer_tx_index,
+  contact_map_cell_list,
+  contact_map_comp,
+  contact_map_filter_pairs,
+  contact_map_loop,
+  dihedral_backbone_comp,
+  dihedral_backbone_loop,
+  dihedral_backbone_numpy,
+  dihedral_backbone_par,
+  fastq_kmers_comp,
+  fastq_kmers_loop,
+  fastq_kmers_rolling,
+  make_rnaseq_dataset,
+  rnaseq_quant_kmer_em,
+  rnaseq_quant_kmer_em_rolling,
+)
 from examples.bio_gallery import (
   pileup_loop,
   single_pass_pileup,
@@ -95,6 +112,10 @@ def _batched_gotoh_naive(seqs_a, seqs_b, match_s=2, mismatch_s=-1, gap_open=-4, 
 
   par.parfor(_one, n)
   return out
+
+
+def _assert_eq(a, b) -> None:
+  assert a == b, f"mismatch: {a!r} != {b!r}"
 
 
 def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
@@ -704,6 +725,671 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     "unitig_collapse_x": round(idx["raw_bp"] / max(1, idx["unitig_bp"]), 2),
     "arms": patro_arms,
   }
+
+  # 7. Protein backbone Ramachandran dihedral angles (500 proteins x 256 residues)
+  n_prot, n_res = 500, 256
+  bb_N = rng.standard_normal((n_prot, n_res, 3))
+  bb_CA = bb_N + np.array([1.46, 0.0, 0.0]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
+  bb_C = bb_CA + np.array([0.52, 1.38, 0.25]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
+
+  def _np_dihedral(p0, p1, p2, p3):
+    b1 = p1 - p0
+    b2 = p2 - p1
+    b3 = p3 - p2
+    n1 = np.cross(b1, b2)
+    n2 = np.cross(b2, b3)
+    u2 = b2 / np.linalg.norm(b2, axis=-1, keepdims=True)
+    m1 = np.cross(n1, u2)
+    return np.arctan2(np.sum(m1 * n2, axis=-1), np.sum(n1 * n2, axis=-1))
+
+  def _np_ramachandran():
+    phi = _np_dihedral(bb_C[:, :-1], bb_N[:, 1:], bb_CA[:, 1:], bb_C[:, 1:])
+    psi = _np_dihedral(bb_N[:, :-1], bb_CA[:, :-1], bb_C[:, :-1], bb_N[:, 1:])
+    return phi, psi
+
+  ref_phi, ref_psi = _np_ramachandran()
+
+  def _chk_dih(out, rtol=1e-10, atol=1e-10):
+    np.testing.assert_allclose(out[0], ref_phi, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(out[1], ref_psi, rtol=rtol, atol=atol)
+
+  dih_arms: dict[str, dict] = {
+    "Parakeet (par.parfor)": _bench(
+      lambda: dihedral_backbone_par(bb_N, bb_CA, bb_C, _backend="multicore"), repeats, check=_chk_dih
+    ),
+    "Parakeet (comprehension)": _bench(
+      lambda: dihedral_backbone_comp(bb_N, bb_CA, bb_C, _backend="multicore"), repeats, check=_chk_dih
+    ),
+    "Parakeet (NumPy)": _bench(
+      lambda: dihedral_backbone_numpy(bb_N, bb_CA, bb_C, _backend="multicore"), repeats, check=_chk_dih
+    ),
+    "Parakeet (loop, 1T)": _bench(
+      lambda: dihedral_backbone_loop(bb_N, bb_CA, bb_C, _backend="c"), repeats, check=_chk_dih
+    ),
+    "NumPy (broadcast)": _bench(_np_ramachandran, repeats),
+  }
+  try:
+    import biotite.structure as bstruct
+
+    def _biotite_dih():
+      phi = bstruct.dihedral(bb_C[:, :-1], bb_N[:, 1:], bb_CA[:, 1:], bb_C[:, 1:])
+      psi = bstruct.dihedral(bb_N[:, :-1], bb_CA[:, :-1], bb_C[:, :-1], bb_N[:, 1:])
+      return phi, psi
+
+    dih_arms["Biotite (dihedral)"] = _bench(
+      _biotite_dih,
+      repeats,
+      check=lambda out: (
+        np.testing.assert_allclose(np.abs(out[0]), np.abs(ref_phi), rtol=1e-4, atol=1e-4),
+        np.testing.assert_allclose(np.abs(out[1]), np.abs(ref_psi), rtol=1e-4, atol=1e-4),
+      ),
+    )
+  except Exception as exc:
+    print(f"  [skip Biotite dihedral: {exc}]", flush=True)
+  try:
+    import numba
+
+    @numba.njit(parallel=True)
+    def _nb_dih(N_a, CA_a, C_a):
+      B, L1, _ = N_a.shape
+      L = L1 - 1
+      phi = np.empty((B, L), dtype=np.float64)
+      psi = np.empty((B, L), dtype=np.float64)
+      for b in numba.prange(B):
+        for r in range(L):
+          for which in range(2):
+            if which == 0:
+              p0x, p0y, p0z = C_a[b, r, 0], C_a[b, r, 1], C_a[b, r, 2]
+              p1x, p1y, p1z = N_a[b, r + 1, 0], N_a[b, r + 1, 1], N_a[b, r + 1, 2]
+              p2x, p2y, p2z = CA_a[b, r + 1, 0], CA_a[b, r + 1, 1], CA_a[b, r + 1, 2]
+              p3x, p3y, p3z = C_a[b, r + 1, 0], C_a[b, r + 1, 1], C_a[b, r + 1, 2]
+            else:
+              p0x, p0y, p0z = N_a[b, r, 0], N_a[b, r, 1], N_a[b, r, 2]
+              p1x, p1y, p1z = CA_a[b, r, 0], CA_a[b, r, 1], CA_a[b, r, 2]
+              p2x, p2y, p2z = C_a[b, r, 0], C_a[b, r, 1], C_a[b, r, 2]
+              p3x, p3y, p3z = N_a[b, r + 1, 0], N_a[b, r + 1, 1], N_a[b, r + 1, 2]
+            b1x, b1y, b1z = p1x - p0x, p1y - p0y, p1z - p0z
+            b2x, b2y, b2z = p2x - p1x, p2y - p1y, p2z - p1z
+            b3x, b3y, b3z = p3x - p2x, p3y - p2y, p3z - p2z
+            n1x = b1y * b2z - b1z * b2y
+            n1y = b1z * b2x - b1x * b2z
+            n1z = b1x * b2y - b1y * b2x
+            n2x = b2y * b3z - b2z * b3y
+            n2y = b2z * b3x - b2x * b3z
+            n2z = b2x * b3y - b2y * b3x
+            inv_b2 = 1.0 / np.sqrt(b2x * b2x + b2y * b2y + b2z * b2z)
+            u2x, u2y, u2z = b2x * inv_b2, b2y * inv_b2, b2z * inv_b2
+            m1x = n1y * u2z - n1z * u2y
+            m1y = n1z * u2x - n1x * u2z
+            m1z = n1x * u2y - n1y * u2x
+            ang = np.arctan2(m1x * n2x + m1y * n2y + m1z * n2z, n1x * n2x + n1y * n2y + n1z * n2z)
+            if which == 0:
+              phi[b, r] = ang
+            else:
+              psi[b, r] = ang
+      return phi, psi
+
+    dih_arms["Numba (parallel)"] = _bench(lambda: _nb_dih(bb_N, bb_CA, bb_C), repeats, check=_chk_dih)
+  except ImportError:
+    pass
+  try:
+    import torch
+
+    Nt, CAt, Ct = torch.from_numpy(bb_N), torch.from_numpy(bb_CA), torch.from_numpy(bb_C)
+
+    def _torch_dih():
+      def _d(p0, p1, p2, p3):
+        b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
+        n1 = torch.linalg.cross(b1, b2, dim=-1)
+        n2 = torch.linalg.cross(b2, b3, dim=-1)
+        u2 = b2 / torch.linalg.norm(b2, dim=-1, keepdim=True)
+        m1 = torch.linalg.cross(n1, u2, dim=-1)
+        return torch.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
+
+      return _d(Ct[:, :-1], Nt[:, 1:], CAt[:, 1:], Ct[:, 1:]).numpy(), _d(
+        Nt[:, :-1], CAt[:, :-1], Ct[:, :-1], Nt[:, 1:]
+      ).numpy()
+
+    dih_arms["PyTorch (vectorized)"] = _bench(_torch_dih, repeats, check=_chk_dih)
+  except ImportError:
+    pass
+  results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
+  print("  finished ramachandran_500x256", flush=True)
+
+  # 8. Protein C-alpha contact map (4,096 CA atoms, d < 8.0 A)
+  n_ca = 4096
+  ca_coords = rng.uniform(0.0, 60.0, size=(n_ca, 3))
+  ref_src_box: list[tuple[np.ndarray, np.ndarray]] = []
+
+  def _chk_contacts(out):
+    s_o, d_o = out
+    s_r, d_r = ref_src_box[0]
+    assert len(s_o) == len(s_r)
+    got_enc = np.sort(s_o * n_ca + d_o)
+    ref_enc = np.sort(s_r * n_ca + d_r)
+    np.testing.assert_array_equal(got_enc, ref_enc)
+
+  cm_arms: dict[str, dict] = {
+    "Parakeet (cell list, multicore)": _bench(
+      lambda: contact_map_cell_list(ca_coords, 8.0, _backend="multicore"),
+      repeats,
+      check=lambda out: ref_src_box.append(out),
+    ),
+    "Parakeet (filtered comprehension)": _bench(
+      lambda: contact_map_comp(ca_coords, 8.0, _backend="multicore"),
+      repeats,
+      check=_chk_contacts,
+    ),
+    "Parakeet (par.filter_pairs)": _bench(
+      lambda: contact_map_filter_pairs(ca_coords, 8.0, _backend="multicore"),
+      repeats,
+      check=lambda out: _assert_eq(len(out.values), 2 * len(ref_src_box[0][0])),
+    ),
+    "Parakeet (loop, 1T)": _bench(
+      lambda: contact_map_loop(ca_coords, 8.0, _backend="c"),
+      max(5, repeats // 2),
+      warmup=1,
+      check=_chk_contacts,
+    ),
+  }
+  try:
+    from scipy.spatial import cKDTree
+
+    cm_arms["SciPy (cKDTree.query_pairs)"] = _bench(
+      lambda: cKDTree(ca_coords).query_pairs(r=8.0, output_type="ndarray"),
+      repeats,
+      check=lambda out: _chk_contacts((out[:, 0], out[:, 1])),
+    )
+  except ImportError:
+    pass
+  try:
+    import biotite.structure as bstruct
+
+    def _biotite_contacts():
+      cl = bstruct.CellList(ca_coords, cell_size=8.0)
+      return cl.get_atoms(ca_coords, radius=8.0)
+
+    def _chk_bt_cm(adj):
+      row_ids = np.arange(n_ca)[:, None]
+      n_pairs = int(np.sum((adj >= 0) & (adj > row_ids)))
+      assert abs(n_pairs - len(ref_src_box[0][0])) <= 1  # <= vs < boundary tolerance
+
+    cm_arms["Biotite (CellList)"] = _bench(_biotite_contacts, repeats, check=_chk_bt_cm)
+  except Exception as exc:
+    print(f"  [skip Biotite CellList: {exc}]", flush=True)
+  try:
+    import numba
+
+    @numba.njit(parallel=True)
+    def _nb_contacts(pts, cutoff):
+      n = pts.shape[0]
+      r2 = cutoff * cutoff
+      counts = np.zeros(n, dtype=np.int64)
+      for i in numba.prange(n):
+        xi, yi, zi = pts[i, 0], pts[i, 1], pts[i, 2]
+        c = 0
+        for j in range(i + 1, n):
+          dx = xi - pts[j, 0]
+          dy = yi - pts[j, 1]
+          dz = zi - pts[j, 2]
+          if dx * dx + dy * dy + dz * dz < r2:
+            c += 1
+        counts[i] = c
+      offs = np.zeros(n + 1, dtype=np.int64)
+      for i in range(n):
+        offs[i + 1] = offs[i] + counts[i]
+      tot = offs[n]
+      src = np.empty(tot, dtype=np.int64)
+      dst = np.empty(tot, dtype=np.int64)
+      for i in numba.prange(n):
+        xi, yi, zi = pts[i, 0], pts[i, 1], pts[i, 2]
+        p = offs[i]
+        for j in range(i + 1, n):
+          dx = xi - pts[j, 0]
+          dy = yi - pts[j, 1]
+          dz = zi - pts[j, 2]
+          if dx * dx + dy * dy + dz * dz < r2:
+            src[p] = i
+            dst[p] = j
+            p += 1
+      return src, dst
+
+    cm_arms["Numba (parallel O(N^2))"] = _bench(lambda: _nb_contacts(ca_coords, 8.0), repeats, check=_chk_contacts)
+  except ImportError:
+    pass
+  try:
+    from scipy.spatial.distance import cdist as _sp_cdist
+
+    cm_arms["SciPy (cdist full matrix)"] = _bench(
+      lambda: np.nonzero(np.triu(_sp_cdist(ca_coords, ca_coords, metric="sqeuclidean") < 64.0, k=1)),
+      max(3, repeats // 3),
+      warmup=1,
+      check=_chk_contacts,
+    )
+  except ImportError:
+    pass
+  results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
+  print("  finished contact_map_4096", flush=True)
+
+  # 9. FASTQ quality filter + canonical 21-mer counting (50,000 variable-length reads, ~7.5 Mbp)
+  n_fq = 50_000
+  fq_lens = rng.integers(100, 201, size=n_fq, dtype=np.int64)
+  fq_offs = np.zeros(n_fq + 1, dtype=np.int64)
+  fq_offs[1:] = np.cumsum(fq_lens)
+  fq_tot = int(fq_offs[n_fq])
+  fq_bases = alph[rng.integers(0, 4, size=fq_tot)]
+  # 80% high-quality reads (Phred 26..40), 20% low-quality reads (Phred 10..22)
+  fq_quals = np.empty(fq_tot, dtype=np.uint8)
+  high_q = rng.random(n_fq) < 0.80
+  fq_quals[:] = rng.integers(26, 41, size=fq_tot, dtype=np.uint8)
+  for ri in np.nonzero(~high_q)[0]:
+    fq_quals[fq_offs[ri] : fq_offs[ri + 1]] = rng.integers(10, 23, size=int(fq_lens[ri]), dtype=np.uint8)
+  reads_fq = par.RaggedArray(fq_bases, fq_offs)
+  quals_fq = par.RaggedArray(fq_quals, fq_offs)
+
+  ref_fq_box: list[tuple[int, int]] = []
+  fq_arms: dict[str, dict] = {
+    "Parakeet (rolling parfor)": _bench(
+      lambda: fastq_kmers_rolling(reads_fq, quals_fq, 25.0, 21, _backend="multicore"),
+      repeats,
+      check=lambda out: ref_fq_box.append(out),
+    ),
+    "Parakeet (read comprehension)": _bench(
+      lambda: fastq_kmers_comp(reads_fq, quals_fq, 25.0, 21, _backend="multicore"),
+      repeats,
+      check=lambda out: _assert_eq(out, ref_fq_box[0]),
+    ),
+    "Parakeet (rolling loop, 1T)": _bench(
+      lambda: fastq_kmers_loop(reads_fq, quals_fq, 25.0, 21, _backend="c"),
+      max(5, repeats // 2),
+      warmup=1,
+      check=lambda out: _assert_eq(out, ref_fq_box[0]),
+    ),
+  }
+  try:
+    import numba
+
+    _nb_lut = np.zeros(256, dtype=np.uint64)
+    _nb_lut[ord("A")] = 0
+    _nb_lut[ord("C")] = 1
+    _nb_lut[ord("G")] = 2
+    _nb_lut[ord("T")] = 3
+
+    @numba.njit(parallel=True)
+    def _nb_fastq_kmers(r_vals, r_offs, q_vals, min_q, k, lut):
+      n = len(r_offs) - 1
+      counts = np.zeros(n, dtype=np.int64)
+      for i in numba.prange(n):
+        lo = r_offs[i]
+        hi = r_offs[i + 1]
+        L = hi - lo
+        if L >= k:
+          qsum = 0
+          for p in range(lo, hi):
+            qsum += q_vals[p]
+          if float(qsum) >= min_q * float(L):
+            counts[i] = L - k + 1
+      offs = np.zeros(n + 1, dtype=np.int64)
+      for i in range(n):
+        offs[i + 1] = offs[i] + counts[i]
+      tot = offs[n]
+      kmers = np.empty(tot, dtype=np.uint64)
+      mask = (np.uint64(1) << np.uint64(2 * k)) - np.uint64(1)
+      shift_rc = np.uint64(2 * (k - 1))
+      for i in numba.prange(n):
+        cnt = counts[i]
+        if cnt > 0:
+          lo = r_offs[i]
+          L = cnt + k - 1
+          out_p = offs[i]
+          fwd = np.uint64(0)
+          rev = np.uint64(0)
+          for p in range(k - 1):
+            b = lut[r_vals[lo + p]]
+            fwd = (fwd << np.uint64(2)) | b
+            rev = (rev >> np.uint64(2)) | ((np.uint64(3) - b) << shift_rc)
+          for p in range(k - 1, L):
+            b = lut[r_vals[lo + p]]
+            fwd = ((fwd << np.uint64(2)) | b) & mask
+            rev = (rev >> np.uint64(2)) | ((np.uint64(3) - b) << shift_rc)
+            kmers[out_p] = fwd if fwd < rev else rev
+            out_p += 1
+      return tot, len(np.unique(kmers))
+
+    fq_arms["Numba (parallel rolling)"] = _bench(
+      lambda: _nb_fastq_kmers(fq_bases, fq_offs, fq_quals, 25.0, 21, _nb_lut),
+      repeats,
+      check=lambda out: _assert_eq(out, ref_fq_box[0]),
+    )
+  except ImportError:
+    pass
+  try:
+    import biotite.sequence as bseq
+
+    # Biotite NucleotideSequence + KmerAlphabet (k=15; k=21 exceeds int32 4^21 alphabet limit, so measure exact 2-bit k-mer pipeline)
+    # Use a 2,000-read slice scaled? No, never extrapolate! Run full 50k reads with Biotite reverse-complement + quality check if fast,
+    # or exact Biotite KmerAlphabet(k=15) is a different k -> skip if k=21 unsupported, use Biotite exact k=21 via KmerTable?
+    # Check Biotite KmerAlphabet(alph, k=21) -> raises OverflowError/ValueError if > int64; test cleanly!
+    _b_alph = bseq.NucleotideSequence.alphabet_unambiguous
+    _ka21 = bseq.align.KmerAlphabet(_b_alph, 21)
+    # Build sequences once outside timer
+    _fq_bseqs = [
+      bseq.NucleotideSequence(bytes(fq_bases[fq_offs[i] : fq_offs[i + 1]]).decode("ascii")) for i in range(n_fq)
+    ]
+    _fq_qmeans = np.array([float(np.mean(fq_quals[fq_offs[i] : fq_offs[i + 1]])) for i in range(n_fq)])
+
+    def _biotite_kmers():
+      all_k = []
+      for i in range(n_fq):
+        if _fq_qmeans[i] >= 25.0:
+          s = _fq_bseqs[i]
+          f = _ka21.create_kmers(s.code)
+          r = _ka21.create_kmers(s.reverse().complement().code)[::-1]
+          all_k.append(np.minimum(f, r))
+      flat = np.concatenate(all_k)
+      return len(flat), len(np.unique(flat))
+
+    fq_arms["Biotite (KmerAlphabet)"] = _bench(
+      _biotite_kmers,
+      3,
+      warmup=1,
+      check=lambda out: _assert_eq(out, ref_fq_box[0]),
+    )
+  except Exception as exc:
+    print(f"  [skip Biotite KmerAlphabet: {exc}]", flush=True)
+  results["fastq_kmers_50k"] = {"label": "FASTQ Q25 filter + canonical 21-mers (50k reads)", "arms": fq_arms}
+  print("  finished fastq_kmers_50k", flush=True)
+
+  # 10. RNA-seq transcript quantification (pseudoalignment + EM, 100k reads x 120 isoforms)
+  tx_seqs, sr_reads, true_counts = make_rnaseq_dataset(
+    n_genes=40, isoforms_per_gene=3, n_reads=100_000, read_len=100, seed=7
+  )
+  kidx = build_kmer_tx_index(tx_seqs, k=21)
+
+  def _chk_em(est, min_r=0.985):
+    r = float(np.corrcoef(est, true_counts)[0, 1])
+    assert r >= min_r, f"EM Pearson r={r:.4f} < {min_r}"
+
+  quant_arms: dict[str, dict] = {
+    "Parakeet (rolling EC + EM, multicore)": _bench(
+      lambda: rnaseq_quant_kmer_em_rolling(
+        sr_reads, kidx["ht"], kidx["post_offs"], kidx["post_tx"], kidx["eff_lens"], kidx["n_tx"], _backend="multicore"
+      ),
+      repeats,
+      check=_chk_em,
+    ),
+    "Parakeet (k-mer + EM, multicore)": _bench(
+      lambda: rnaseq_quant_kmer_em(
+        sr_reads, kidx["ht"], kidx["post_offs"], kidx["post_tx"], kidx["eff_lens"], kidx["n_tx"], _backend="multicore"
+      ),
+      repeats,
+      check=_chk_em,
+    ),
+    "Parakeet (rolling EC + EM, 1T)": _bench(
+      lambda: rnaseq_quant_kmer_em_rolling(
+        sr_reads, kidx["ht"], kidx["post_offs"], kidx["post_tx"], kidx["eff_lens"], kidx["n_tx"], _backend="c"
+      ),
+      max(5, repeats // 2),
+      warmup=1,
+      check=_chk_em,
+    ),
+  }
+  try:
+    import shutil
+    import subprocess
+    import tempfile
+
+    salmon_bin = shutil.which("salmon")
+    if salmon_bin:
+      with tempfile.TemporaryDirectory() as tmpd:
+        td = pathlib.Path(tmpd)
+        fa_p = td / "tx.fa"
+        fq_p = td / "reads.fq"
+        idx_d = td / "salmon_idx"
+        out_d = td / "salmon_out"
+        with fa_p.open("w") as f:
+          for ti, s in enumerate(tx_seqs):
+            f.write(f">tx_{ti}\n{s.decode('ascii')}\n")
+        q_str = "I" * sr_reads.shape[1]
+        with fq_p.open("w") as f:
+          for ri in range(sr_reads.shape[0]):
+            f.write(f"@r{ri}\n{bytes(sr_reads[ri]).decode('ascii')}\n+\n{q_str}\n")
+        n_thr = max(1, int(os.environ.get("PARAKEET_NUM_THREADS") or os.cpu_count() or 4))
+        subprocess.run(
+          [salmon_bin, "index", "-t", str(fa_p), "-i", str(idx_d), "-k", "21", "-p", str(n_thr)],
+          check=True,
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+        )
+
+        def _run_salmon():
+          subprocess.run(
+            [
+              salmon_bin,
+              "quant",
+              "-i",
+              str(idx_d),
+              "-l",
+              "U",
+              "-r",
+              str(fq_p),
+              "-p",
+              str(n_thr),
+              "-o",
+              str(out_d),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+          )
+          est = np.zeros(len(tx_seqs), dtype=np.float64)
+          with (out_d / "quant.sf").open() as sf:
+            next(sf)
+            for line in sf:
+              parts = line.split("\t")
+              tid = int(parts[0].split("_")[1])
+              est[tid] = float(parts[4])
+          return est
+
+        quant_arms["salmon quant (C++ CLI, multithreaded)"] = _bench(
+          _run_salmon, 5, warmup=1, check=lambda est: _chk_em(est, min_r=0.98)
+        )
+  except Exception as exc:
+    print(f"  [skip salmon quant: {exc}]", flush=True)
+  try:
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+
+    import mappy as mp
+
+    sr_strs = [bytes(sr_reads[i]).decode("ascii") for i in range(sr_reads.shape[0])]
+    with tempfile.NamedTemporaryFile("w", suffix=".fa", delete=False) as tf:
+      for ti, s in enumerate(tx_seqs):
+        tf.write(f">tx_{ti}\n{s.decode('ascii')}\n")
+      fa_sr = tf.name
+    try:
+      n_thr = max(1, int(os.environ.get("PARAKEET_NUM_THREADS") or os.cpu_count() or 4))
+      aligner_sr = mp.Aligner(fa_sr, preset="sr", n_threads=n_thr)
+      assert aligner_sr is not None
+
+      def _mappy_sr_em():
+        chunk = (len(sr_strs) + n_thr - 1) // n_thr
+
+        def _worker(lo):
+          buf = mp.ThreadBuffer()
+          ec: dict[tuple[int, ...], int] = {}
+          for r in sr_strs[lo : lo + chunk]:
+            hits = tuple(sorted({int(h.ctg.split("_")[1]) for h in aligner_sr.map(r, buf=buf)}))
+            if hits:
+              ec[hits] = ec.get(hits, 0) + 1
+          return ec
+
+        with ThreadPoolExecutor(max_workers=n_thr) as ex:
+          parts = list(ex.map(_worker, range(0, len(sr_strs), chunk)))
+        merged: dict[tuple[int, ...], float] = {}
+        for part in parts:
+          for k_ec, w in part.items():
+            merged[k_ec] = merged.get(k_ec, 0.0) + float(w)
+        alpha = np.full(len(tx_seqs), float(len(sr_strs)) / len(tx_seqs), dtype=np.float64)
+        eff = kidx["eff_lens"]
+        for _ in range(50):
+          theta = alpha / eff
+          nxt = np.zeros_like(alpha)
+          for k_ec, w in merged.items():
+            denom = sum(theta[t] for t in k_ec)
+            if denom > 0.0:
+              inv_d = w / denom
+              for t in k_ec:
+                nxt[t] += theta[t] * inv_d
+          alpha = nxt
+        return alpha
+
+      quant_arms["minimap2 (mappy, multithreaded) + EM"] = _bench(
+        _mappy_sr_em, 5, warmup=1, check=lambda est: _chk_em(est, min_r=0.98)
+      )
+    finally:
+      pathlib.Path(fa_sr).unlink(missing_ok=True)
+  except Exception as exc:
+    print(f"  [skip minimap2 SR+EM: {exc}]", flush=True)
+  try:
+    import numba
+
+    _ht_k = kidx["ht"].keys
+    _ht_v = kidx["ht"].values
+    _ht_ek = np.uint64(kidx["ht"].empty_key)
+    _po = kidx["post_offs"]
+    _pt = kidx["post_tx"]
+    _el = kidx["eff_lens"]
+    _nb_lut2 = np.zeros(256, dtype=np.uint64)
+    _nb_lut2[ord("A")] = 0
+    _nb_lut2[ord("C")] = 1
+    _nb_lut2[ord("G")] = 2
+    _nb_lut2[ord("T")] = 3
+
+    @numba.njit(inline="always")
+    def _nb_ht_get(keys, vals, ek, qk):
+      cap = len(keys)
+      mask_h = np.uint64(cap - 1)
+      mask_i = np.int64(cap - 1)
+      z = qk
+      z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+      z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+      z = z ^ (z >> np.uint64(31))
+      slot = np.int64(z & mask_h)
+      for _ in range(cap):
+        cur = keys[slot]
+        if cur == ek:
+          return -1
+        if cur == qk:
+          return vals[slot]
+        slot = (slot + np.int64(1)) & mask_i
+      return -1
+
+    @numba.njit(parallel=True)
+    def _nb_rnaseq_em(reads, ht_k, ht_v, ht_ek, post_offs, post_tx, eff_lens, n_tx, lut):
+      n_reads, read_len = reads.shape
+      k = 21
+      max_c = 8
+      cand_tx = np.full((n_reads, max_c), -1, dtype=np.int64)
+      cand_cnt = np.zeros(n_reads, dtype=np.int64)
+      eq_hash = np.zeros(n_reads, dtype=np.uint64)
+      mask = (np.uint64(1) << np.uint64(2 * k)) - np.uint64(1)
+      shift_rc = np.uint64(2 * (k - 1))
+      for r_idx in numba.prange(n_reads):
+        cur_len = 0
+        has_seed = False
+        fwd = np.uint64(0)
+        rev = np.uint64(0)
+        for p in range(k - 1):
+          b = lut[reads[r_idx, p]]
+          fwd = (fwd << np.uint64(2)) | b
+          rev = (rev >> np.uint64(2)) | ((np.uint64(3) - b) << shift_rc)
+        for p in range(k - 1, read_len):
+          b = lut[reads[r_idx, p]]
+          fwd = ((fwd << np.uint64(2)) | b) & mask
+          rev = (rev >> np.uint64(2)) | ((np.uint64(3) - b) << shift_rc)
+          if ((p - (k - 1)) & 3) == 0:
+            ck = fwd if fwd < rev else rev
+            kid = _nb_ht_get(ht_k, ht_v, ht_ek, ck)
+            if kid >= 0:
+              lo = post_offs[kid]
+              hi = post_offs[kid + 1]
+              if not has_seed:
+                for pos in range(lo, hi):
+                  if cur_len < max_c:
+                    cand_tx[r_idx, cur_len] = post_tx[pos]
+                    cur_len += 1
+                has_seed = True
+                if cur_len == 1:
+                  break
+              else:
+                new_len = 0
+                for ci in range(cur_len):
+                  tid = cand_tx[r_idx, ci]
+                  found = False
+                  for pos in range(lo, hi):
+                    if post_tx[pos] == tid:
+                      found = True
+                      break
+                  if found:
+                    cand_tx[r_idx, new_len] = tid
+                    new_len += 1
+                if new_len > 0:
+                  cur_len = new_len
+                  if cur_len == 1:
+                    break
+        cand_cnt[r_idx] = cur_len
+        h = np.uint64(cur_len)
+        for ci in range(cur_len):
+          h = h * np.uint64(1000003) + np.uint64(cand_tx[r_idx, ci] + 1)
+        eq_hash[r_idx] = h
+      mapped_rows = np.nonzero(cand_cnt > 0)[0]
+      order = np.argsort(eq_hash[mapped_rows])
+      s_rows = mapped_rows[order]
+      s_hash = eq_hash[s_rows]
+      m = len(s_rows)
+      eq_rep = np.empty(m, dtype=np.int64)
+      eq_w = np.empty(m, dtype=np.float64)
+      n_eq = 0
+      i = 0
+      while i < m:
+        j = i + 1
+        while j < m and s_hash[j] == s_hash[i]:
+          j += 1
+        eq_rep[n_eq] = s_rows[i]
+        eq_w[n_eq] = float(j - i)
+        n_eq += 1
+        i = j
+      alpha = np.full(n_tx, float(m) / float(n_tx), dtype=np.float64)
+      for _ in range(50):
+        theta = alpha / eff_lens
+        nxt = np.zeros(n_tx, dtype=np.float64)
+        for c in range(n_eq):
+          r = eq_rep[c]
+          cnt = cand_cnt[r]
+          denom = 0.0
+          for ci in range(cnt):
+            denom += theta[cand_tx[r, ci]]
+          if denom > 0.0:
+            inv_d = eq_w[c] / denom
+            for ci in range(cnt):
+              t = cand_tx[r, ci]
+              nxt[t] += theta[t] * inv_d
+        alpha = nxt
+      return alpha
+
+    quant_arms["Numba (parallel EC + EM)"] = _bench(
+      lambda: _nb_rnaseq_em(sr_reads, _ht_k, _ht_v, _ht_ek, _po, _pt, _el, kidx["n_tx"], _nb_lut2),
+      repeats,
+      check=_chk_em,
+    )
+  except Exception as exc:
+    print(f"  [skip Numba RNA-seq EM: {exc}]", flush=True)
+  results["rnaseq_quant_100k"] = {
+    "label": "RNA-seq transcript quantification (100k reads × 120 isoforms)",
+    "arms": quant_arms,
+  }
+  print("  finished rnaseq_quant_100k", flush=True)
 
   return {
     "machine": f"{platform.machine()} / {platform.system()} ({os.cpu_count()} cores)",

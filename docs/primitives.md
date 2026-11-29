@@ -13,15 +13,9 @@ NumPy is fast on a single call, but composing operations hits two walls:
 
 Traditional compilers flatten array code into C `for`-loops and then try to
 recover parallelism and cache reuse via fragile dependence analysis. Parakeet
-takes the opposite approach (first presented in a 2012 parallel-computing
-workshop paper,
-[*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
-at USENIX HotPar '12, and formalized in the NYU PhD theses of
-[Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) and
-[Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)):
-it keeps array programs in **algebraic operator form** until the final lowering
-step, so fusion, tiling, and differentiation stay small, sound algebraic
-rewrites.
+takes the opposite approach: it keeps array programs in **algebraic operator
+form** until the final lowering step, so fusion, tiling, and differentiation
+stay small, sound algebraic rewrites.
 
 ---
 
@@ -66,18 +60,77 @@ blocking schedule (`IndexTile`).
   <figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: six irreducible dependence patterns (green &amp; blue), the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code> (amber).</figcaption>
 </figure>
 
-### Irreducibility & generality at a glance
+### Generality, ragged inputs, and tiling at a glance
 
-| Primitive | Basis status | Generality in IR | Why it cannot be dropped (or why it is kept) |
-|---|---|---|---|
-| [`IndexMap`](#map) | **Irreducible** | Arbitrary N-D box, pure body | Pure 0-dependency 1-to-1 parallelism; drives vertical & sibling fusion |
-| [`IndexReduce`](#reduce-and-fold) | **Irreducible** | Arbitrary N-D, multi-fold, multi-`Carry`, optional `where` guard | Discards intermediate prefixes (`IndexScan` final value) for `O(1)` register accumulators, tree reductions, and tiling |
-| [`IndexScan`](#scan) | **Irreducible** | 1D prefix + fused `emit` (nests inside `IndexMap` for N-D axes) | Linear `0..i` prefix chains cannot reduce to `IndexMap` without `O(N²)` work; compiles to 3-stage parallel scans & [chunkwise GEMMs](algebra.md#chunkwise-state-space-duality) |
-| [`IndexExpand`](#expand) | **Irreducible** | 1D domain, multi-output flat CSR `RaggedArray` | Lock-free two-pass count → prefix-sum → parallel 1-to-K ragged emission |
-| [`IndexScatter`](#scatter) | **Irreducible** | Arbitrary N-D, multi-channel (`+`, `*`, `min`, `max`, `=`), optional `where` | Irregular colliding writes cannot reduce to `IndexMap` without an `O(N·B)` indicator matrix; exact adjoint of gather `x[idx]` |
-| [`IndexWavefront`](#wavefront) | **Irreducible** | 2D causal stencil + banding + multi-field state (N-D causal cones in [#116](https://github.com/iskandr/parakeet/issues/116)) | Multi-axis causal recurrences run along parallel anti-diagonal hyperplanes in `O(M)` rolling memory |
-| [`IndexFilter`](#filter-and-expand) | `0/1` shortcut of `IndexExpand` | 1D predicate compaction (`K ≤ N`) | Keeps boolean predicates explicit so `Filter ∘ Filter → p ∧ q` and `Filter ∘ Reduce → IndexReduce(where=...)` fire with zero allocation |
-| [`IndexTile`](#tile) | Derived schedule (`Map` + `Reduce`) | Arbitrary N-D composable blocking + `TileStage` (`cache`/`shared`/`register`) | Makes cache blocking, GPU SRAM staging, and matrix units explicit in one target-independent IR |
+Because Parakeet indexifies array expressions during elaboration, **none of the
+eight operators take array operands directly**. Each operator takes only an
+integer index box `shape` and a body that reads arbitrary `k` buffers (and
+ragged CSR slices `offsets[i]..offsets[i+1]`) via `Load(buf, addr)`. As a
+result, multi-input and ragged computations work inside every operator with no
+special arity or ragged variants.
+
+| Operator | Dimensionality | `k` inputs / ragged inputs | Tiling & blocking | Basis role |
+|---|---|---|---|---|
+| [`IndexMap`](#map) | Arbitrary N-D (`shape = (N₀, N₁, …)`) | Any `k` buffers, any rank, ragged CSR indexing | Wrapped in `IndexTile` when enclosing a reduction or pairwise fold | **Irreducible.** Pure 0-dependency 1-to-1 grid |
+| [`IndexReduce`](#reduce-and-fold) | Arbitrary N-D, multi-`Fold`, multi-`Carry`, optional `where` | Any `k` buffers / ragged slices | K-tiled, `2×4` register-jammed, L1-strip interchanged, GPU shared-memory & warp-reduced | **Irreducible.** Collapses N-D box to scalar/tuple state in `O(1)` registers |
+| [`IndexScan`](#scan) | 1-D prefix (`n`); nests inside `IndexMap` for N-D axes | Any `k` buffers / ragged slices | 3-stage parallel chunk scan; affine/bilinear loops tiled into chunked GEMMs | **Irreducible.** Linear `0..i` prefix chain |
+| [`IndexScatter`](#scatter) | Arbitrary N-D source `shape`, multi-channel (`+`, `*`, `min`, `max`, `=`), optional `where` | Any `k` buffers / ragged slices | Thread-privatized partial buffers on CPU/GPU when `dest_size` fits budget; sequential fallback otherwise | **Irreducible.** Irregular colliding writes (and exact AD adjoint of gather `x[idx]`) |
+| [`IndexWavefront`](#wavefront) | 2-D `(m, n)` anti-diagonal DP, optional `band`, multi-field state | Any `k` buffers | Parallel along anti-diagonals in `O(m)` rolling rings (not yet 2-D cache-tiled) | **Irreducible class (currently 2-D).** Multi-axis causal DP (`(i-1,j)`, `(i,j-1)`, `(i-1,j-1)`) |
+| [`IndexExpand`](#expand) | 1-D outer domain `n`, multi-output flat CSR `RaggedArray` | Any `k` buffers; primary producer/consumer of `RaggedArray` | Two-pass parallel count -> prefix sum -> parallel fill | **Irreducible for 1-to-K ragged output.** Variable-length compaction (`flatmap`, 1-clause ragged comprehensions; 2-clause read-to-k-mer comprehensions use an equivalent `IndexMap` + `cumsum` + `IndexMap` expansion) |
+| [`IndexFilter`](#filter-and-expand) | 1-D (`[0, n)`) boolean predicate -> `int64` indices + `count` | Any `k` buffers | Two-pass parallel chunk count + prefix-sum compaction | **`0/1` shortcut of `IndexExpand`.** Kept explicit so `Filter ∘ Filter -> p ∧ q` and `Filter ∘ Reduce -> IndexReduce(where=...)` fire cheaply |
+| [`IndexTile`](#tile) | Arbitrary N-D blocking (`tile_shape` with `None` for untiled axes) + `TileStage` scratch | Any `k` staged operands/prologues, any rank | *Is* the tiling representation (`level = "cache" | "shared" | "register"`) | **Derived locality schedule** over `IndexMap` + `IndexReduce` (carries GPU `SharedTilePlan` / `MonoidalTilePlan` metadata for CUDA/Metal codegen) |
+
+### Why tiling has its own IR node (`IndexTile`)
+
+Tiling is a **schedule**, not a new mathematical operation: every `IndexTile`
+computes the exact same values as its untiled `IndexMap` / `IndexReduce` body.
+Parakeet keeps `IndexTile` explicit in the IR for two reasons:
+
+1. **Scratch staging (`TileStage`):** Tiling pays off by loading a reused tile
+   of inputs (or a fused prologue like `relu(A[i, k])`) once into CPU L1 cache
+   or GPU `__shared__` / `threadgroup` memory and reusing it across all `(i, j)`
+   in the tile. A plain strip-mined loop has no structured place to hoist that
+   cooperative tile load and barrier.
+2. **Multi-level composition:** Because `IndexTile.body` holds ordinary
+   operator IR, cache blocking (`level="cache"`), GPU shared memory
+   (`level="shared"`), and register jamming (`level="register"`) nest cleanly
+   before lowering to loops.
+
+### When Parakeet can (and cannot) tile
+
+**Parakeet can tile:**
+
+* **Map-of-reduction (`tiling.py`):** any `IndexMap` of rank `>= 2` wrapping
+  one `IndexReduce` (any reduction rank, any number of folds, straight-line
+  prologue/epilogue) where operands have reusable indices (`A[i, k]`
+  independent of `j`, `B[k, j]` independent of `i`, or `k`-only vectors) above
+  `MIN_STATIC_SIZE = 256` (or dynamic sizes). Also **reduction interchange**
+  when the inner reduction is strided and the outer map's last axis is
+  unit-stride (`np.sum(X, axis=0)`).
+* **Ordered pairwise folds (`pairwise_fold.py`):** `IndexMap` wrapping an
+  ordered `IndexReduce` (`argmin`, `topk_fold`, `par.fold`) over an inner score
+  map, tiled into `(query_strip, ref_tile)` blocks merged strictly
+  left-to-right with zero `Q × R` allocation.
+* **Rescaled-monoid reductions (`monoid_tile.py`):** multi-pass row
+  normalizations (`max` -> `exp(x - max)` -> `sum` -> weighted sum, such as
+  attention, Gaussian RBF, LogSumExp, and linear cross-entropy) merged via an
+  associative `(m, l, O)` monoid in one SRAM pass.
+* **Chunkwise scans (`tile_scan.py`):** affine (`s = a*s + b`) and bilinear
+  matrix-state recurrences split into parallel chunks.
+
+**Parakeet cannot tile (today):**
+
+* **Non-associative or impure reductions:** arbitrary user `par.reduce` whose
+  combiner is not proved associative, or bodies with array stores / unhoistable
+  checks inside the reduction.
+* **Zero-reuse elementwise maps:** pure 1-to-1 `IndexMap`s (`y = a + b`) gain
+  nothing from tiling.
+* **Irregular data-dependent inner loads:** indirect gathers (`A[idx[i], k]`)
+  that break rectangular tile bounds.
+* **2-D wavefront DP (`IndexWavefront`):** currently uses 1-D rolling
+  anti-diagonal rings rather than 2-D cache-blocked diamond tiles.
+* **Unrelated sibling reductions inside one `IndexMap`** that do not match a
+  monoidal or row-pipeline pattern.
 
 ---
 
@@ -208,28 +261,9 @@ Three general passes transform this function:
    (`j0 > i0 + BM - 1`) are fully masked and skips loading them, while interior
    tiles run branchless.
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">Naive execution <span class="pk-xform-badge">4 passes · 3 × O(T²) buffers</span></div>
-
-```python
-scores = np.empty((T, T), np.float32)
-for i in range(T):
-  for j in range(T):
-    dot = sum(q[i, d] * k[j, d] for d in range(D))
-    scores[i, j] = dot * 0.125 if i >= j else -1e9
-
-exp_s = np.empty((T, T), np.float32)
-for i in range(T):
-  row_max = max(scores[i, :])
-  exp_s[i, :] = np.exp(scores[i, :] - row_max)
-
-weights = exp_s / np.sum(exp_s, axis=1, keepdims=True)
-out = weights @ v
-```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">Compiled schedule (monoidal tiling + mask pruning) <span class="pk-xform-badge">1 pass · 0 O(T²) buffers</span></div>
+**Naive execution** runs 4 separate passes and allocates three `O(T²)` buffers
+(`scores`, `exp_s`, `weights`). **After monoidal tiling + mask pruning**,
+Parakeet runs a single parallel tiled pass with zero `O(T²)` buffers:
 
 ```python
 out = np.empty((T, D), np.float32)
@@ -247,11 +281,9 @@ for i0 in parallel_range(0, T, BM):
 
   out[i0 : i0 + BM] = o / l[:, None]
 ```
-</div>
-</div>
 
 Verify what fired with `par.show_rewrite(causal_attention, q, k, v).summary()`
-(see [Rewrite rules & thesis lineage](rewrites.md)):
+(see [Rewrite rules catalog](rewrites.md)):
 
 ```text
 Parakeet Algebraic Rewrite Report for `causal_attention`
@@ -279,18 +311,8 @@ both the `(Q, R, D)` difference tensor and `(Q, R)` distance matrix.
 then blocks the search into `16 × 128` L1/SRAM score tiles merged strictly
 left-to-right so ties and NaNs keep NumPy's exact first-index rule:
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">Naive NumPy <span class="pk-xform-badge">O(Q · R · D) + O(Q · R) RAM</span></div>
-
-```python
-delta = x[:, None, :] - y[None, :, :]  # (Q, R, D)
-d2 = np.sum(delta**2, axis=2)  # (Q, R): 64 MiB
-out = np.argmin(d2, axis=1)  # (Q,)
-```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">Parakeet Tiled Fold <span class="pk-xform-badge">8 KiB L1 / 16 KiB SRAM</span></div>
+Naive NumPy allocates `(Q, R, D)` and `(Q, R)` buffers. Parakeet compiles the
+same expression into an `8 KiB` L1 (or `16 KiB` GPU SRAM) tiled fold:
 
 ```python
 out = np.empty(Q, np.int64)
@@ -301,8 +323,6 @@ for q0 in parallel_range(0, Q, 16):
     best_d, best_j = merge_ordered(best_d, best_j, tile, r0)
   out[q0 : q0 + 16] = best_j
 ```
-</div>
-</div>
 
 On CUDA and Metal, the same pass emits a 2-stage schedule: Stage 1 computes
 `16 KiB` shared-memory tiles and writes `O(Q · #tiles)` partial winners; Stage 2
@@ -322,17 +342,8 @@ Because the compacted index array has no other consumer and `add` has identity
 `0.0`, **`filter fusion`** collapses `IndexFilter` + `IndexReduce` into a single
 guarded parallel reduction with zero allocation and no gather bounds check:
 
-<div class="pk-xform" markdown>
-<div class="pk-xform-col pk-xform-col--before" markdown>
-<div class="pk-xform-title">Before filter fusion <span class="pk-xform-badge">2 passes · index alloc</span></div>
-
-```python
-kept = [i for i in range(N) if x[i] > 0.0]
-total = sum(x[i] for i in kept)
-```
-</div>
-<div class="pk-xform-col pk-xform-col--after" markdown>
-<div class="pk-xform-title">After filter fusion <span class="pk-xform-badge">1 pass · 0 allocations</span></div>
+Instead of allocating a compacted index list and reading `x` twice, Parakeet
+emits one guarded parallel reduction:
 
 ```python
 partials = parallel_chunks(N)
@@ -343,8 +354,6 @@ for chunk in partials:
       acc += x[i]
 total = sum(partials)
 ```
-</div>
-</div>
 
 ---
 

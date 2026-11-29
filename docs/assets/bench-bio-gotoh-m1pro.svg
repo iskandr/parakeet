@@ -33,10 +33,10 @@
 <circle cx="307.6" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="305.2" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <text x="518.0" y="128.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">8.55 ms (±0.206)</text>
-<rect x="211.0" y="146.4" width="296.0" height="35.2" rx="3" fill="#f0fdfa"/>
+<rect x="211.0" y="146.4" width="296.0" height="35.2" rx="3" fill="#fffbeb"/>
 <line x1="210.0" y1="144.0" x2="508.0" y2="144.0" stroke="#f1f5f9"/>
-<text x="200.0" y="168.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (1T)</text>
-<rect x="210.0" y="153.5" width="224.5" height="21" rx="3.5" fill="#0f766e" fill-opacity="0.88"/>
+<text x="200.0" y="168.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#d97706">Parakeet (1T)</text>
+<rect x="210.0" y="153.5" width="224.5" height="21" rx="3.5" fill="#d97706" fill-opacity="0.88"/>
 <circle cx="377.8" cy="164.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="385.2" cy="164.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="434.5" cy="164.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
@@ -48,7 +48,7 @@
 <circle cx="441.5" cy="164.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="466.9" cy="164.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="417.4" cy="164.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
-<text x="518.0" y="168.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">19.7 ms (±2.46)</text>
+<text x="518.0" y="168.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#d97706">19.7 ms (±2.46)</text>
 <line x1="210.0" y1="184.0" x2="508.0" y2="184.0" stroke="#f1f5f9"/>
 <text x="200.0" y="208.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#0f172a">Biotite (Cython)</text>
 <rect x="210.0" y="193.5" width="259.1" height="21" rx="3.5" fill="#7c3aed" fill-opacity="0.88"/>

@@ -3436,55 +3436,103 @@ class Elaborator(ArrayMixin):
     return frozenset(items)
 
   def eval_SetComp(self, node: ast.SetComp):
-    if len(node.generators) != 1 or node.generators[0].is_async:
-      raise self.error(UnsupportedError, "set comprehensions support a single synchronous for-clause", node)
-    gen = node.generators[0]
-    src = self.eval(gen.iter)
-    if isinstance(src, dict):
-      seq = tuple(src.keys())
-    elif isinstance(src, tuple):
-      seq = src
-    elif isinstance(src, ListVal):
-      seq = tuple(src.items)
-    elif isinstance(src, (set, frozenset)):
-      seq = tuple(self.lift(v) for v in sorted(src, key=lambda item: (type(item).__name__, str(item))))
-    else:
-      raise self.error(
-        StaticValueError,
-        f"set comprehension iterable must be a compile-time tuple, list, set, or dict, got {describe(src)}",
-        gen.iter,
-      )
-    out: list[Any] = []
-    saved_env = dict(self.frame.env)
-    try:
-      for item in seq:
-        self._bind_static_target(gen.target, item)
-        keep = True
-        for cond_node in gen.ifs:
-          cv = self.truth(self.eval(cond_node), cond_node)
-          if not isinstance(cv, Const):
-            raise self.error(
-              StaticValueError, "set comprehension 'if' guard must be a compile-time constant", cond_node
-            )
-          if not cv.value:
-            keep = False
-            break
-        if not keep:
-          continue
-        v = self.eval(node.elt)
-        if isinstance(v, Const):
-          out.append(v.value)
-        elif isinstance(v, (str, bool, int, float)) or v is None:
-          out.append(v)
+    if any(g.is_async for g in node.generators):
+      raise self.error(UnsupportedError, "async set comprehensions are not supported", node)
+    pre_source = None
+    if len(node.generators) == 1:
+      gen = node.generators[0]
+      src = self.eval(gen.iter)
+      if isinstance(src, (dict, tuple, ListVal, set, frozenset)):
+        if isinstance(src, dict):
+          seq = tuple(src.keys())
+        elif isinstance(src, tuple):
+          seq = src
+        elif isinstance(src, ListVal):
+          seq = tuple(src.items)
         else:
+          seq = tuple(self.lift(v) for v in sorted(src, key=lambda item: (type(item).__name__, str(item))))
+        out: list[Any] = []
+        is_static = True
+        saved_env = dict(self.frame.env)
+        try:
+          with self.trial() as tblk:
+            for item in seq:
+              self._bind_static_target(gen.target, item)
+              keep = True
+              for cond_node in gen.ifs:
+                cv = self.truth(self.eval(cond_node), cond_node)
+                if not isinstance(cv, Const):
+                  is_static = False
+                  break
+                if not cv.value:
+                  keep = False
+                  break
+              if not is_static:
+                break
+              if not keep:
+                continue
+              v = self.eval(node.elt)
+              if isinstance(v, Const):
+                out.append(v.value)
+              elif isinstance(v, (str, bool, int, float)) or v is None:
+                out.append(v)
+              else:
+                is_static = False
+                break
+            if tblk:
+              is_static = False
+        finally:
+          self.frame.env = saved_env
+        if is_static:
+          return frozenset(out)
+        # Runtime fallback over static container (e.g. runtime scalar elements or runtime if guards)
+        from .. import lib
+
+        vals: list[Any] = []
+        masks: list[Expr] = []
+        has_runtime_mask = False
+        saved_env = dict(self.frame.env)
+        try:
+          for item in seq:
+            self._bind_static_target(gen.target, item)
+            keep_expr: Expr = ops.TRUE
+            skip = False
+            for cond_node in gen.ifs:
+              cv = self.truth(self.eval(cond_node), cond_node)
+              if isinstance(cv, Const):
+                if not cv.value:
+                  skip = True
+                  break
+              else:
+                has_runtime_mask = True
+                keep_expr = ops.land(keep_expr, cv)
+            if skip:
+              continue
+            vals.append(self.eval(node.elt))
+            masks.append(keep_expr)
+        finally:
+          self.frame.env = saved_env
+        arr = lib.array_literal(self, vals)
+        if not isinstance(arr, ArrayVal) or arr.rank != 1:
           raise self.error(
-            StaticValueError,
-            f"set comprehension elements must be compile-time scalar/string constants, got {describe(v)}",
+            TypeInferenceError,
+            f"runtime set comprehension elements must be scalars, got {describe(arr)}",
             node.elt,
           )
-    finally:
-      self.frame.env = saved_env
-    return frozenset(out)
+        if has_runtime_mask:
+          mask_arr = lib.array_literal(self, masks)
+          arr = self.getitem(arr, mask_arr)
+        return self.call(self.lift(np.unique), [arr], {}, node)
+      pre_source = src
+    # Runtime set comprehension: evaluate comprehension and deduplicate via np.unique
+    arr = self._comprehension(node, node.elt, pre_source=pre_source)
+    if not isinstance(arr, ArrayVal) or arr.rank != 1:
+      raise self.error(
+        TypeInferenceError,
+        f"runtime set comprehension elements must be scalars, got {describe(arr)}",
+        node.elt,
+      )
+    return self.call(self.lift(np.unique), [arr], {}, node)
 
   def eval_Dict(self, node: ast.Dict):
     out: dict[str, Any] = {}
@@ -3517,50 +3565,141 @@ class Elaborator(ArrayMixin):
     return out
 
   def eval_DictComp(self, node: ast.DictComp):
-    if len(node.generators) != 1 or node.generators[0].is_async:
-      raise self.error(UnsupportedError, "dict comprehensions support a single synchronous for-clause", node)
-    gen = node.generators[0]
-    src = self.eval(gen.iter)
-    if isinstance(src, dict):
-      items = tuple(src.keys())
-    elif isinstance(src, tuple):
-      items = src
-    elif isinstance(src, ListVal):
-      items = tuple(src.items)
-    else:
+    if any(g.is_async for g in node.generators):
+      raise self.error(UnsupportedError, "async dict comprehensions are not supported", node)
+    pre_source = None
+    k_arr: ArrayVal | None = None
+    v_arr: ArrayVal | None = None
+    if len(node.generators) == 1:
+      gen = node.generators[0]
+      src = self.eval(gen.iter)
+      if isinstance(src, (dict, tuple, ListVal, set, frozenset)):
+        if isinstance(src, dict):
+          items = tuple(src.keys())
+        elif isinstance(src, tuple):
+          items = src
+        elif isinstance(src, ListVal):
+          items = tuple(src.items)
+        else:
+          items = tuple(self.lift(v) for v in sorted(src, key=lambda item: (type(item).__name__, str(item))))
+        # Check if all guards are compile-time constants and all kept keys are compile-time strings
+        is_static_str_dict = True
+        saved_env = dict(self.frame.env)
+        try:
+          with self.trial():
+            for item in items:
+              self._bind_static_target(gen.target, item)
+              keep = True
+              for cond_node in gen.ifs:
+                cv = self.truth(self.eval(cond_node), cond_node)
+                if not isinstance(cv, Const):
+                  is_static_str_dict = False
+                  break
+                if not cv.value:
+                  keep = False
+                  break
+              if not is_static_str_dict:
+                break
+              if not keep:
+                continue
+              k = self.eval(node.key)
+              if not isinstance(k, str):
+                is_static_str_dict = False
+                break
+        finally:
+          self.frame.env = saved_env
+        if is_static_str_dict:
+          out: dict[str, Any] = {}
+          saved_env = dict(self.frame.env)
+          try:
+            for item in items:
+              self._bind_static_target(gen.target, item)
+              keep = True
+              for cond_node in gen.ifs:
+                cv = self.truth(self.eval(cond_node), cond_node)
+                if not cv.value:
+                  keep = False
+                  break
+              if not keep:
+                continue
+              k = self.eval(node.key)
+              out[k] = self.eval(node.value)
+          finally:
+            self.frame.env = saved_env
+          return out
+        # Runtime SortedIndex fallback over static container (e.g. int/scalar keys or runtime guards)
+        from .. import lib
+
+        keys_list: list[Any] = []
+        vals_list: list[Any] = []
+        masks_list: list[Expr] = []
+        has_runtime_mask = False
+        saved_env = dict(self.frame.env)
+        try:
+          for item in items:
+            self._bind_static_target(gen.target, item)
+            keep_expr: Expr = ops.TRUE
+            skip = False
+            for cond_node in gen.ifs:
+              cv = self.truth(self.eval(cond_node), cond_node)
+              if isinstance(cv, Const):
+                if not cv.value:
+                  skip = True
+                  break
+              else:
+                has_runtime_mask = True
+                keep_expr = ops.land(keep_expr, cv)
+            if skip:
+              continue
+            keys_list.append(self.eval(node.key))
+            vals_list.append(self.eval(node.value))
+            masks_list.append(keep_expr)
+        finally:
+          self.frame.env = saved_env
+        k_arr = lib.array_literal(self, keys_list)
+        v_arr = lib.array_literal(self, vals_list)
+        if has_runtime_mask:
+          mask_arr = lib.array_literal(self, masks_list)
+          k_arr = self.getitem(k_arr, mask_arr)
+          v_arr = self.getitem(v_arr, mask_arr)
+      else:
+        pre_source = src
+    if k_arr is None or v_arr is None:
+      # Runtime dict comprehension: evaluate (keys, values) and lower to SortedIndex
+      pair_node = ast.Tuple(elts=[node.key, node.value], ctx=ast.Load())
+      ast.copy_location(pair_node, node)
+      kv = self._comprehension(node, pair_node, pre_source=pre_source)
+      if not (isinstance(kv, tuple) and len(kv) == 2 and isinstance(kv[0], ArrayVal) and isinstance(kv[1], ArrayVal)):
+        raise self.error(
+          TypeInferenceError,
+          f"runtime dict comprehension expects scalar key/value pairs, got {describe(kv)}",
+          node,
+        )
+      k_arr, v_arr = kv
+    if not isinstance(k_arr, ArrayVal) or not isinstance(v_arr, ArrayVal) or k_arr.rank != 1 or v_arr.rank != 1:
       raise self.error(
-        StaticValueError,
-        f"dict comprehension iterable must be a compile-time tuple, list, or dict, got {describe(src)}",
-        gen.iter,
+        TypeInferenceError,
+        "runtime dict comprehension requires scalar keys and scalar values",
+        node,
       )
-    out: dict[str, Any] = {}
-    saved_env = dict(self.frame.env)
-    try:
-      for item in items:
-        self._bind_static_target(gen.target, item)
-        keep = True
-        for cond_node in gen.ifs:
-          cv = self.truth(self.eval(cond_node), cond_node)
-          if not isinstance(cv, Const):
-            raise self.error(
-              StaticValueError, "dict comprehension 'if' guard must be a compile-time constant", cond_node
-            )
-          if not cv.value:
-            keep = False
-            break
-        if not keep:
-          continue
-        k = self.eval(node.key)
-        if not isinstance(k, str):
-          raise self.error(
-            StaticValueError,
-            f"dict comprehension keys must be compile-time strings, got {describe(k)}",
-            node.key,
-          )
-        out[k] = self.eval(node.value)
-    finally:
-      self.frame.env = saved_env
-    return out
+    from ..index import SortedIndex
+
+    order = self.call(self.lift(np.argsort), [k_arr], {}, node)
+    sk = self.as_concrete(self.getitem(k_arr, order))
+    sv = self.as_concrete(self.getitem(v_arr, order))
+    n = sk.shape[0]
+    # Keep the last occurrence for duplicate keys (matching Python dict semantics)
+    from .. import lib
+
+    def _keep_last(idx):
+      i = idx[0]
+      is_last = cmp("eq", iadd(i, ONE), n)
+      nxt = ops.select(is_last, i, iadd(i, ONE))
+      return ops.lor(is_last, ops.prim("ne", (self.elem(sk, (i,)), self.elem(sk, (nxt,))), Bool))
+
+    keep = lib.build_map(self, (n,), _keep_last, "dict comprehension dedup")
+    picks = self.nonzero1d(keep)
+    return SortedIndex(self.as_concrete(self.getitem(sk, picks)), self.as_concrete(self.getitem(sv, picks)))
 
   def _bind_static_target(self, target: ast.expr, value) -> None:
     if isinstance(target, ast.Name):
@@ -3838,6 +3977,12 @@ class Elaborator(ArrayMixin):
       return obj.field(index)
     if isinstance(obj, RaggedArray):
       return self._ragged_getitem(obj, index, node)
+    from ..index import SortedIndex
+
+    if isinstance(obj, SortedIndex):
+      from ..lib.index_lib import _sorted_index_getitem
+
+      return _sorted_index_getitem(self, obj, index)
     if isinstance(obj, dict):
       if isinstance(index, str) and index in obj:
         return obj[index]
@@ -5062,15 +5207,289 @@ class Elaborator(ArrayMixin):
   def eval_Lambda(self, node: ast.Lambda):
     return self.make_closure(node, "<lambda>")
 
-  def _comprehension(self, node, elt: ast.expr):
+  def _has_ragged_source(self, src) -> bool:
+    if isinstance(src, RaggedArray):
+      return True
+    if isinstance(src, EnumerateVal):
+      return self._has_ragged_source(src.item)
+    if isinstance(src, ZipVal):
+      return any(self._has_ragged_source(x) for x in src.items)
+    return False
+
+  def _ragged_comprehension(self, length: Expr, getter, body, node) -> RaggedArray:
+    """Lower a 1D variable-length comprehension over ragged inputs to two-pass ``IndexExpand``."""
+    from ..lib.expand_lib import _check_pure
+    from ..syntax.ir import IndexExpand
+
+    if (self.tape is not None and not self.tape.muted) or (self.jvp is not None and not self.jvp.muted):
+      raise self.error(
+        UnsupportedError, "differentiating through variable-length ragged comprehensions is not yet supported", node
+      )
+
+    n = self.tmp(length, "n")
+    idx = Var("i", I)
+    self.nonneg.add(idx.uid)
+    self.upper[idx.uid] = n
+
+    count_scope = self.new_scope("comp_rag_cnt")
+    count_blk: list = []
+    with self.in_block(count_blk, count_scope, loop=True, par=self.can_parallel((n,))):
+      seg = self.as_array(body(getter(idx)))
+      if seg.rank != 1:
+        raise self.error(
+          UnsupportedError, f"ragged comprehension body must yield a 1-D array, got {describe(seg)}", node
+        )
+      count_expr = self.tmp(seg.shape[0], "cnt")
+      elt = seg.elt.strong
+    _check_pure(self, count_blk, "ragged comprehension")
+
+    emit_k = Var("k", I)
+    self.nonneg.add(emit_k.uid)
+    emit_scope = self.new_scope("comp_rag_emit")
+    emit_blk: list = []
+    with self.in_block(emit_blk, emit_scope, loop=True, par=self.can_parallel((n,))):
+      seg2 = self.as_array(body(getter(idx)))
+      val = self.tmp(cast(self.elem(seg2, (emit_k,)), elt), "val")
+    _check_pure(self, emit_blk, "ragged comprehension")
+
+    offsets_buf = Var("rc_off", BufType(I))
+    out_buf = Var("rc_val", BufType(elt))
+    total_var = Var("rc_tot", I)
+    self.nonneg.add(total_var.uid)
+    self.scope.owned.extend((offsets_buf, out_buf))
+
+    self.emit(
+      IndexExpand(
+        n,
+        idx,
+        count_blk,
+        count_expr,
+        emit_k,
+        emit_blk,
+        [(out_buf, val)],
+        offsets_buf,
+        total_var,
+        count_scope,
+        emit_scope,
+        self.can_parallel((n,)),
+        self.loc(node),
+      )
+    )
+    offsets_arr = ArrayVal(
+      I,
+      (self.tmp(iadd(n, ONE), "n1"),),
+      buf=offsets_buf,
+      offset=ZERO,
+      strides=(ONE,),
+      roots=frozenset({Root(self.scope, "rc_off")}),
+      contig=True,
+    )
+    offsets_arr.inj = True
+    out_arr = ArrayVal(
+      elt,
+      (total_var,),
+      buf=out_buf,
+      offset=ZERO,
+      strides=(ONE,),
+      roots=frozenset({Root(self.scope, out_buf.name)}),
+      contig=True,
+    )
+    out_arr.inj = True
+    return RaggedArray(out_arr, offsets_arr)
+
+  def _expand_comprehension(self, node, elt: ast.expr):
+    """Lower a 2-clause dependent or filtered comprehension to parallel two-pass prefix-sum expansion."""
+    from .. import lib
+    from ..lib.expand_lib import _check_pure, _flatten_scalars
+    from ..lib.numpy_lib import cumsum as _np_cumsum
+
+    if (self.tape is not None and not self.tape.muted) or (self.jvp is not None and not self.jvp.muted):
+      raise self.error(
+        UnsupportedError,
+        "differentiating through filtered or dependent multi-clause comprehensions is not yet supported",
+        node,
+      )
+
+    gen0, gen1 = node.generators
+    if gen0.is_async or gen1.is_async:
+      raise self.error(UnsupportedError, "async comprehensions are not supported", node)
+    if any(isinstance(n, ast.NamedExpr) for n in ast.walk(node)):
+      raise self.error(UnsupportedError, "assignments inside multi-clause comprehensions are unsupported", node)
+    fr = self.frame
+
+    def bind_target(target, item, fn):
+      saved = dict(fr.env)
+      try:
+        self.assign(target, item)
+        return fn()
+      finally:
+        fr.env.clear()
+        fr.env.update(saved)
+
+    end_checks = []
+    source0 = self.eval(gen0.iter)
+    n0, get0 = self.iter_source(source0, gen0.iter, end_checks)
+    if gen0.ifs:
+
+      def keep0():
+        acc: Expr = ops.TRUE
+        for cond in gen0.ifs:
+          acc = ops.land(acc, self.truth(self.eval(cond), cond))
+        return acc
+
+      flags0 = lib.build_map(self, (n0,), lambda idx: bind_target(gen0.target, get0(idx[0]), keep0))
+      picks0 = self.nonzero1d(flags0)
+      n0 = picks0.shape[0]
+      orig_get0 = get0
+      get0 = lambda k, _p=picks0, _g=orig_get0: _g(self.tmp(self.elem(_p, (k,)), "oi"))  # noqa: E731
+    n0 = self.tmp(n0, "n0")
+
+    # Pass 1: count emitted elements per outer item i in parallel
+    counts = self.alloc_array(I, (n0,), label="ec_cnt")
+
+    def count_i(idx):
+      i = idx[0]
+
+      def _inner():
+        start_len = len(self.block)
+        inner_checks = []
+        src1 = self.eval(gen1.iter)
+        n1, get1 = self.iter_source(src1, gen1.iter, inner_checks)
+        if inner_checks:
+          raise self.error(
+            UnsupportedError, "strict zip() is not supported in inner multi-clause comprehension iterator", gen1.iter
+          )
+        _check_pure(self, self.block[start_len:], "comprehension iterator")
+        if not gen1.ifs:
+          self.emit(Store(counts.buf, i, cast(n1, I)))
+          return
+        cnt = Var("cnt", I)
+        self.mutables.add(cnt.uid)
+        self.emit(Assign(cnt, Const(0, I)))
+        j = Var("j", I)
+        self.nonneg.add(j.uid)
+        self.upper[j.uid] = n1
+        jscope = self.new_scope("loop")
+        jbody: list = []
+        with self.in_block(jbody, jscope, loop=True):
+
+          def _chk():
+            acc: Expr = ops.TRUE
+            for cond in gen1.ifs:
+              acc = ops.land(acc, self.truth(self.eval(cond), cond))
+            return acc
+
+          keep = bind_target(gen1.target, get1(j), _chk)
+          self.emit(Assign(cnt, ops.prim("add", (cnt, ops.select(keep, Const(1, I), Const(0, I))), I)))
+        _check_pure(self, jbody, "comprehension filter")
+        self.emit(ForRange(j, ZERO, n1, ONE, jbody, jscope))
+        self.emit(Store(counts.buf, i, cnt))
+
+      bind_target(gen0.target, get0(i), _inner)
+
+    self.index_map((n0,), count_i, ordered=False)
+
+    # Exclusive prefix sum -> offsets[n0 + 1], total = offsets[n0]
+    n0_1 = self.tmp(iadd(n0, ONE), "n0_1")
+    offsets = self.alloc_array(I, (n0_1,), zero=True, label="ec_off")
+    if not (isinstance(n0, Const) and n0.value == 0):
+      cs = _np_cumsum(self, counts, None, None)
+      self.store_array(self.getitem(offsets, slice(ONE, n0_1, None)), cs)
+    total = self.tmp(cast(self.elem(offsets, (n0,)), I), "ec_tot")
+
+    # Trial-probe elt leaf types
+    with self.trial():
+      pi, pj = Var("pi", I), Var("pj", I)
+      self.nonneg.update((pi.uid, pj.uid))
+
+      def _probe_outer():
+        inner_checks = []
+        src1 = self.eval(gen1.iter)
+        _, get1 = self.iter_source(src1, gen1.iter, inner_checks)
+        return bind_target(gen1.target, get1(pj), lambda: self.eval(elt))
+
+      sample = bind_target(gen0.target, get0(pi), _probe_outer)
+      sample_leaves, rebuild = _flatten_scalars(self, sample, "multi-clause comprehension")
+      leaf_elts = [lf.type.strong for lf in sample_leaves]
+
+    val_arrays = [self.alloc_array(le, (total,), label=f"ec_v{m}") for m, le in enumerate(leaf_elts)]
+
+    # Pass 2: scatter emitted elements into [offsets[i], offsets[i + 1]) in parallel
+    def fill_i(idx):
+      i = idx[0]
+
+      def _inner():
+        start_len = len(self.block)
+        inner_checks = []
+        src1 = self.eval(gen1.iter)
+        n1, get1 = self.iter_source(src1, gen1.iter, inner_checks)
+        if inner_checks:
+          raise self.error(
+            UnsupportedError, "strict zip() is not supported in inner multi-clause comprehension iterator", gen1.iter
+          )
+        _check_pure(self, self.block[start_len:], "comprehension iterator")
+        pos = Var("pos", I)
+        self.mutables.add(pos.uid)
+        self.emit(Assign(pos, cast(self.elem(offsets, (i,)), I)))
+        j = Var("j", I)
+        self.nonneg.add(j.uid)
+        self.upper[j.uid] = n1
+        jscope = self.new_scope("loop")
+        jbody: list = []
+        with self.in_block(jbody, jscope, loop=True):
+
+          def _emit_one():
+            val = self.eval(elt)
+            vleaves, _ = _flatten_scalars(self, val, "multi-clause comprehension")
+            for va, lf, le in zip(val_arrays, vleaves, leaf_elts):
+              self.emit(Store(va.buf, pos, cast(lf, le)))
+            self.emit(Assign(pos, iadd(pos, ONE)))
+
+          def _step():
+            if gen1.ifs:
+              cond_start = len(self.block)
+              acc: Expr = ops.TRUE
+              for cond in gen1.ifs:
+                acc = ops.land(acc, self.truth(self.eval(cond), cond))
+              _check_pure(self, self.block[cond_start:], "comprehension filter")
+              tblk: list = []
+              with self.in_block(tblk):
+                _emit_one()
+              _check_pure(self, tblk[: -len(val_arrays) - 1], "comprehension body")
+              self.emit(If(acc, tblk, []))
+            else:
+              start_len_e = len(self.block)
+              _emit_one()
+              _check_pure(self, self.block[start_len_e : -len(val_arrays) - 1], "comprehension body")
+
+          get_start = len(self.block)
+          item1 = get1(j)
+          _check_pure(self, self.block[get_start:], "comprehension iterator")
+          bind_target(gen1.target, item1, _step)
+        self.emit(ForRange(j, ZERO, n1, ONE, jbody, jscope))
+
+      bind_target(gen0.target, get0(i), _inner)
+
+    self.index_map((n0,), fill_i, ordered=False)
+    if end_checks:
+      self.block.extend(end_checks)
+    return rebuild(val_arrays)
+
+  def _comprehension(self, node, elt: ast.expr, pre_source=None):
     from .. import lib
 
     if len(node.generators) > 1:
+      if len(node.generators) == 2:
+        g0, g1 = node.generators
+        g0_names = {n.id for n in ast.walk(g0.target) if isinstance(n, ast.Name)}
+        is_dependent = any(isinstance(n, ast.Name) and n.id in g0_names for n in ast.walk(g1.iter))
+        if g0.ifs or g1.ifs or is_dependent:
+          return self._expand_comprehension(node, elt)
       return self._cartesian_comprehension(node, elt)
     gen = node.generators[0]
     if gen.is_async:
       raise self.error(UnsupportedError, "async comprehensions are not supported", node)
-    source = self.eval(gen.iter)
+    source = pre_source if pre_source is not None else self.eval(gen.iter)
     if (
       not gen.ifs
       and isinstance(gen.target, ast.Name)
@@ -5115,9 +5534,30 @@ class Elaborator(ArrayMixin):
 
       flags = lib.build_map(self, (length,), lambda idx: bind_and(keep)(getter(idx[0])))
       picks = self.nonzero1d(flags)
-      result = lib.build_map(self, picks.shape, lambda idx: body(getter(self.tmp(self.elem(picks, idx), "i"))))
+      eff_len = picks.shape[0]
+      eff_get = lambda i, _p=picks, _g=getter: _g(self.tmp(self.elem(_p, (i,)), "i"))  # noqa: E731
     else:
-      result = lib.build_map(self, (self.tmp(length, "n"),), lambda idx: body(getter(idx[0])))
+      eff_len = self.tmp(length, "n")
+      eff_get = getter
+    if self._has_ragged_source(source):
+      from ..lib.core import _defined_vars, outer_expr
+
+      is_varlen = False
+      with self.trial() as tblk:
+        pi = Var("pi", I)
+        self.nonneg.add(pi.uid)
+        self.upper[pi.uid] = eff_len
+        probe_r = body(eff_get(pi))
+        if isinstance(probe_r, ArrayVal) and probe_r.rank == 1:
+          inner_vars = _defined_vars(tblk) | {pi.uid}
+          if outer_expr(self, probe_r.shape[0], inner_vars) is None:
+            is_varlen = True
+      if is_varlen:
+        result = self._ragged_comprehension(eff_len, eff_get, body, node)
+        if end_checks:
+          self.block.extend(end_checks)
+        return result
+    result = lib.build_map(self, (eff_len,), lambda idx: body(eff_get(idx[0])))
     if end_checks:
       result = self.as_concrete(result)
       self.block.extend(end_checks)
@@ -5180,7 +5620,14 @@ class Elaborator(ArrayMixin):
         fr.env.update(saved)
 
     mapped = lib.build_map(self, tuple(shape), body, "Cartesian comprehension")
-    return self.reshape(mapped, (ops.iprod(shape), *mapped.shape[len(shape) :]), checked=True)
+    flat_n = ops.iprod(shape)
+
+    def _flatten_mapped(x):
+      if isinstance(x, tuple):
+        return tuple(_flatten_mapped(m) for m in x)
+      return self.reshape(x, (flat_n, *x.shape[len(shape) :]), checked=True)
+
+    return _flatten_mapped(mapped)
 
   def _static_filter(self, gen, item, bind_and) -> bool:
     def keep():

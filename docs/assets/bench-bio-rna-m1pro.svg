@@ -18,10 +18,10 @@
 <circle cx="266.4" cy="84.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="257.7" cy="84.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <text x="498.0" y="88.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">5.48 ms (549 Mbp/s)</text>
-<rect x="211.0" y="106.4" width="276.0" height="35.2" rx="3" fill="#f0fdfa"/>
+<rect x="211.0" y="106.4" width="276.0" height="35.2" rx="3" fill="#fffbeb"/>
 <line x1="210.0" y1="104.0" x2="488.0" y2="104.0" stroke="#f1f5f9"/>
-<text x="200.0" y="128.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (1T)</text>
-<rect x="210.0" y="113.5" width="241.7" height="21" rx="3.5" fill="#0f766e" fill-opacity="0.88"/>
+<text x="200.0" y="128.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#d97706">Parakeet (1T)</text>
+<rect x="210.0" y="113.5" width="241.7" height="21" rx="3.5" fill="#d97706" fill-opacity="0.88"/>
 <circle cx="484.0" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="402.8" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="475.1" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
@@ -33,6 +33,6 @@
 <circle cx="451.7" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="423.4" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="421.3" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
-<text x="498.0" y="128.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">21.7 ms (138 Mbp/s)</text>
+<text x="498.0" y="128.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#d97706">21.7 ms (138 Mbp/s)</text>
 <text x="20" y="174" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">arm64 / Darwin (10 cores) · n=11 replicates (median bar + replicate dots; lower is faster)</text>
 </svg>

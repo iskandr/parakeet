@@ -62,6 +62,69 @@ GPU. This documentation site tracks the latest `master` branch automatically;
 to install unreleased features directly from GitHub, run
 `python -m pip install git+https://github.com/iskandr/parakeet.git`.
 
+## What it looks like
+
+Wrap a short Python function with `@par.jit` and call it like normal Python.
+Parakeet compiles the types on the first call and runs native code after that.
+
+**Fused array math.** Instead of allocating temporary arrays for `x * a`, `tanh(...)`, and `+ b`, Parakeet fuses the expression into one parallel pass over memory:
+
+```python
+@par.jit
+def affine_tanh(x, a, b):
+  return np.tanh(x * a) + b
+```
+
+**Pairwise search without an `N × M` matrix.** Even though this looks like 3D NumPy broadcasting, Parakeet streams tiles through cache or GPU shared memory and keeps only the winning index per query:
+
+```python
+@par.jit
+def nearest(queries, refs):
+  return np.argmin(np.sum((queries[:, None, :] - refs[None, :, :]) ** 2, axis=2), axis=1)
+```
+
+**Comprehensions over variable-length sequences.** Filter a `RaggedArray` of DNA reads by Phred quality (or extract k-mers with a nested `for`) in parallel with plain Python comprehensions:
+
+```python
+@par.jit
+def keep_high_q(reads, quals, min_q=25.0):
+  return [r for r, q in zip(reads, quals) if np.mean(q) >= min_q]
+```
+
+**Automatic differentiation.** `par.grad` and `par.value_and_grad` differentiate straight through NumPy ops, loops, and `@par.record` / `par.nn.Module` objects:
+
+```python
+grad_w = par.grad(lambda w, x, y: np.mean((x @ w - y) ** 2))(w, x, y)
+```
+
+**Direct `pandas` DataFrames.** Pass a real `pandas.DataFrame` or `pandas.Series` straight into `@par.jit` to run multi-core filtering, joins, rolling windows, and fused grouped aggregations:
+
+```python
+@par.jit
+def dept_stats(df):
+  return df[df["active"]].groupby("dept")["salary"].agg(["mean", "std", "count"])
+```
+
+**Plain Python loops that parallelize automatically.** Linear recurrences like an exponential moving average are rewritten into parallel chunk scans across CPU cores:
+
+```python
+@par.jit
+def ema(x, alpha=0.1):
+  out = np.empty_like(x)
+  s = x[0]
+  for t in range(len(x)):
+    s = (1.0 - alpha) * s + alpha * x[t]
+    out[t] = s
+  return out
+```
+
+**Run the same function on Apple Metal or NVIDIA CUDA.** Move arrays once with `par.to_device` and call the exact same `@par.jit` function without changing a line:
+
+```python
+x_gpu = par.to_device(x, "cuda")  # or "metal" on Apple Silicon
+y_gpu = affine_tanh(x_gpu, a_gpu, b_gpu)
+```
+
 ## What Parakeet gives you
 
 <div class="pk-prim-grid" markdown>
