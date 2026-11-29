@@ -632,18 +632,96 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#values-and-types" class="md-nav__link">
+  <a href="#type-system" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Values and types
+        Type system and specialization
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Type system and specialization">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#scalar-types-weak-vs-strong-numpy-2-nep-50" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scalar types: weak vs. strong (NumPy 2 / NEP 50)
       
     </span>
   </a>
   
 </li>
+        
+          <li class="md-nav__item">
+  <a href="#compile-time-values-vs-runtime-values" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compile-time values vs. runtime values
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-goes-into-a-specialization-cache-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What goes into a specialization cache key
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#branch-and-loop-type-joining" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Branch and loop type joining
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
-  <a href="#statements-and-control-flow" class="md-nav__link">
+  <a href="#shape-and-rank" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rank, layout, and symbolic shape inference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Rank, layout, and symbolic shape inference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-the-symbolic-shape-lattice-helps-optimization" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How the symbolic shape lattice helps optimization
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#control-flow" class="md-nav__link">
     <span class="md-ellipsis">
       
         Statements and control flow
@@ -1510,18 +1588,96 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#values-and-types" class="md-nav__link">
+  <a href="#type-system" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Values and types
+        Type system and specialization
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Type system and specialization">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#scalar-types-weak-vs-strong-numpy-2-nep-50" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scalar types: weak vs. strong (NumPy 2 / NEP 50)
       
     </span>
   </a>
   
 </li>
+        
+          <li class="md-nav__item">
+  <a href="#compile-time-values-vs-runtime-values" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compile-time values vs. runtime values
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-goes-into-a-specialization-cache-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What goes into a specialization cache key
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#branch-and-loop-type-joining" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Branch and loop type joining
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
-  <a href="#statements-and-control-flow" class="md-nav__link">
+  <a href="#shape-and-rank" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rank, layout, and symbolic shape inference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Rank, layout, and symbolic shape inference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-the-symbolic-shape-lattice-helps-optimization" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How the symbolic shape lattice helps optimization
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#control-flow" class="md-nav__link">
     <span class="md-ellipsis">
       
         Statements and control flow
@@ -1618,45 +1774,88 @@
 
 
 <h1 id="the-compiled-language">The compiled language<a class="headerlink" href="#the-compiled-language" title="Permanent link">&para;</a></h1>
-<p>Parakeet compiles a statically typed numerical subset of Python: every value has
-a type and array rank known at compile time. This page summarizes what is
-supported and where compiled code intentionally differs from CPython.</p>
-<h2 id="values-and-types">Values and types<a class="headerlink" href="#values-and-types" title="Permanent link">&para;</a></h2>
+<p>Parakeet compiles a statically typed numerical subset of Python. Every runtime
+value has a concrete scalar dtype or array rank known at compile time, while
+structural Python values (tuples, dataclasses, fixed-key dicts, sets, strings,
+slices, dtypes, functions) dissolve completely during compilation.</p>
+<p>This page explains how Parakeet's type system, rank and shape inference, and
+Python subset semantics work, and where compiled code intentionally differs
+from CPython.</p>
+<hr />
+<h2 id="type-system">Type system and specialization<a class="headerlink" href="#type-system" title="Permanent link">&para;</a></h2>
+<p>Parakeet does not require type annotations. Instead, a <code>@par.jit</code> function acts
+like a template: when you call <code>f(x, y)</code>, Parakeet inspects the arguments,
+builds a <strong>type key</strong>, and compiles one cached native binary for that key.</p>
+<h3 id="scalar-types-weak-vs-strong-numpy-2-nep-50">Scalar types: weak vs. strong (NumPy 2 / NEP 50)<a class="headerlink" href="#scalar-types-weak-vs-strong-numpy-2-nep-50" title="Permanent link">&para;</a></h3>
+<p>Parakeet distinguishes two kinds of scalars, matching NumPy 2 (NEP 50) exactly:</p>
+<ul>
+<li><strong>Weak scalars</strong> come from Python literals and Python <code>bool</code>, <code>int</code>, and
+  <code>float</code> arguments (<code>WeakBool</code>, <code>WeakInt</code>, <code>WeakFloat</code>). They adopt the dtype
+  of any strong array or NumPy scalar they combine with:</li>
+<li><code>float32_arr * 2.0</code> stays <code>float32</code> (no silent upcast to <code>float64</code>).</li>
+<li><code>int8_arr + 1</code> stays <code>int8</code>.</li>
+<li>Two weak integers divided with <code>/</code> promote to <code>float64</code> (<code>int32_arr / 2</code>
+    is <code>float64</code>).</li>
+<li><strong>Strong scalars</strong> come from NumPy scalar values (<code>np.float32(1)</code>,
+  <code>np.int32(7)</code>, <code>np.complex64(1+2j)</code>) and array element loads. Combining two
+  strong types follows standard NumPy promotion (<code>int32 + float32 -&gt; float64</code>,
+  <code>float32 + float64 -&gt; float64</code>).</li>
+</ul>
+<p>Unsupported or reduced-precision scalar inputs are handled explicitly:
+* <strong><code>float16</code></strong> inputs are widened to <code>float32</code> at the boundary.
+* <strong><code>complex64</code> / <code>complex128</code></strong> lower to unboxed <code>(re, im)</code> float views across
+  CPU, Metal (<code>complex64</code>), and CUDA, and compose with Wirtinger <code>par.grad</code> and
+  <code>par.jvp</code>.
+* <strong>Unsupported objects</strong> (object arrays, arbitrary non-record class instances)
+  raise a <code>TypeError</code> naming the unsupported type.</p>
+<h3 id="compile-time-values-vs-runtime-values">Compile-time values vs. runtime values<a class="headerlink" href="#compile-time-values-vs-runtime-values" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
 <th>Python value</th>
-<th>Inside compiled code</th>
+<th>Representation inside <code>@par.jit</code></th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><code>int</code>, <code>float</code>, <code>bool</code></td>
-<td>64-bit integer, <code>float64</code>, <code>bool</code> (weakly typed like NumPy scalars)</td>
+<td>64-bit signed integer, <code>float64</code>, <code>bool</code> (weak scalars)</td>
 </tr>
 <tr>
-<td>NumPy scalars (<code>np.float32(1)</code>, <code>np.complex64(1+2j)</code>)</td>
-<td>Exact scalar dtype (<code>complex</code> lowers to unboxed <code>(re, im)</code> pairs)</td>
+<td>NumPy scalars (<code>np.float32</code>, <code>np.complex64</code>, ...)</td>
+<td>Exact strong scalar dtype (<code>complex</code> lowers to <code>(re, im)</code> pairs)</td>
 </tr>
 <tr>
-<td>NumPy arrays</td>
-<td><code>bool</code>, <code>int8</code>–<code>int64</code>, <code>uint8</code>–<code>uint64</code>, <code>float32</code>, <code>float64</code>, <code>complex64</code>, <code>complex128</code>; any rank and strides</td>
+<td>NumPy arrays (<code>ndarray</code>)</td>
+<td><code>ArrayType(dtype, rank, layout, unit_axes)</code> over <code>bool</code>, <code>int8</code>..<code>int64</code>, <code>uint8</code>..<code>uint64</code>, <code>float32</code>, <code>float64</code>, <code>complex64</code>, <code>complex128</code></td>
+</tr>
+<tr>
+<td><code>RaggedArray</code></td>
+<td>Flat <code>values</code> array paired with 1D CSR <code>offsets</code> (variable-length rows, bytes, or lists)</td>
+</tr>
+<tr>
+<td><code>MaskedArray</code>, <code>Table</code>, <code>Series</code>, <code>DataFrame</code></td>
+<td>Compile-time records over dense arrays and <code>RaggedArray</code>s (zero Python object overhead)</td>
 </tr>
 <tr>
 <td>Tuples (arbitrarily nested)</td>
 <td>Compile-time structures (zero runtime overhead)</td>
 </tr>
 <tr>
-<td><code>NamedTuple</code>, <code>@dataclass</code>, and <code>par.nn.Module</code></td>
-<td>Compile-time records with normal <code>__init__</code>, pure methods, <code>@property</code>, <code>__call__</code>, and functional field rebinding (<code>obj.x = v</code>)</td>
+<td><code>NamedTuple</code>, <code>@dataclass</code>, <code>par.nn.Module</code>, <code>__parakeet_record__</code></td>
+<td>Compile-time records with methods, <code>@property</code>, <code>__call__</code>, <code>__getitem__</code>, <code>__contains__</code>, <code>__iter__</code>, arithmetic/comparison dunders, and functional field rebinding</td>
+</tr>
+<tr>
+<td>Fixed string-key <code>dict</code></td>
+<td>Compile-time record keyed by literal strings (key order is part of the type); supports <code>{**d, k: v}</code>, <code>{k: v for ...}</code>, <code>.get()</code>, <code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, and <code>k in d</code></td>
+</tr>
+<tr>
+<td>Constant <code>set</code> / <code>frozenset</code></td>
+<td>Compile-time constant set (<code>{1, 3, 5}</code>, <code>{"G", "C"}</code>, <code>{... for ...}</code>) supporting <code>x in s</code> (lowering ASCII char sets to a 256-byte LUT)</td>
 </tr>
 <tr>
 <td><code>par.Alphabet</code> and <code>par.Vocab</code></td>
 <td>256-entry categorical lookup tables for ASCII sequences and character tokenization (<code>DNA[seq]</code>, <code>vocab.encode(text)</code>)</td>
-</tr>
-<tr>
-<td>Fixed string-key <code>dict</code></td>
-<td>Compile-time record keyed by literal strings (key order is part of the type)</td>
 </tr>
 <tr>
 <td>Lists &amp; comprehensions</td>
@@ -1667,22 +1866,77 @@ supported and where compiled code intentionally differs from CPython.</p>
 <td>Supported as values and zero-allocation iterators (<code>pairwise</code>, <code>islice</code>, <code>chain</code>, <code>product</code>, <code>batched</code>)</td>
 </tr>
 <tr>
-<td><code>None</code>, strings, dtypes, functions, modules</td>
-<td>Compile-time constants</td>
+<td><code>None</code>, strings, compile-time f-strings, dtypes, functions, modules</td>
+<td>Compile-time constants (f-strings and <code>str</code> methods fold when all parts are compile-time constants)</td>
 </tr>
 </tbody>
 </table>
-<p>Type promotion follows <strong>NumPy 2 (NEP 50)</strong> exactly: <code>float32_arr * 2.0</code> stays
-<code>float32</code>, <code>int8_arr + 1</code> stays <code>int8</code>, and <code>int32_arr / 2</code> is <code>float64</code>.</p>
+<h3 id="what-goes-into-a-specialization-cache-key">What goes into a specialization cache key<a class="headerlink" href="#what-goes-into-a-specialization-cache-key" title="Permanent link">&para;</a></h3>
+<p>Calling <code>@par.jit</code> builds a specialization key from:</p>
+<ol>
+<li><strong>Scalar argument types</strong> (not values, except when a function body demands a
+   compile-time constant such as <code>axis=</code>, in which case Parakeet automatically
+   re-specializes on that argument's value).</li>
+<li><strong>Array dtype, rank (<code>ndim</code>), contiguity (<code>C</code> vs. strided <code>S</code>), and unit axes
+   (<code>dim == 1</code> booleans)</strong>, not concrete lengths. Calling <code>f(x)</code> on a 1,000-row
+   array and then a 1,000,000-row array reuses the exact same compiled binary.</li>
+<li><strong>Container structure</strong> (tuple lengths, record classes, dict key tuples,
+   constant sets, strings, and callable identities).</li>
+</ol>
+<h3 id="branch-and-loop-type-joining">Branch and loop type joining<a class="headerlink" href="#branch-and-loop-type-joining" title="Permanent link">&para;</a></h3>
+<p>Every variable that stays live after an <code>if</code>/<code>else</code> or loop must have one
+compatible type:</p>
 <ul>
-<li><strong><code>float16</code></strong> inputs are widened to <code>float32</code>.</li>
-<li><strong><code>complex64</code> / <code>complex128</code></strong> lower to unboxed <code>(re, im)</code> float views across
-  CPU, Metal (<code>complex64</code>), and CUDA, and compose with Wirtinger <code>par.grad</code> and
-  <code>par.jvp</code>.</li>
-<li><strong>Unsupported objects</strong> (object arrays, <code>set</code>, arbitrary non-dataclass class
-  instances) raise a <code>TypeError</code> naming the unsupported type.</li>
+<li><strong>Compatible scalar types promote:</strong> assigning <code>int</code> in one branch and <code>float</code>
+  in the other widens both paths to <code>float</code>.</li>
+<li><strong>Compatible array types with the same rank join</strong> to their promoted element
+  dtype and dynamic shape.</li>
+<li><strong>Dead or incompatible branches:</strong> if a variable is assigned incompatible
+  types (for example an array in one branch and <code>None</code> in the other), compilation
+  only fails if that variable is actually read afterward.</li>
 </ul>
-<h2 id="statements-and-control-flow">Statements and control flow<a class="headerlink" href="#statements-and-control-flow" title="Permanent link">&para;</a></h2>
+<hr />
+<h2 id="shape-and-rank">Rank, layout, and symbolic shape inference<a class="headerlink" href="#shape-and-rank" title="Permanent link">&para;</a></h2>
+<p>Parakeet separates <strong>static rank</strong> from <strong>symbolic extents</strong>:</p>
+<ul>
+<li><strong>Rank (<code>ndim</code>) is always known at compile time.</strong> Every array expression
+  produces a fixed tuple of <code>ndim</code> symbolic integer expressions <code>(d0, d1, ...)</code>.
+  This is why operations whose output <em>rank</em> depends on runtime values (such as
+  <code>np.squeeze(x)</code> without <code>axis=</code>) require an explicit <code>axis=</code> argument.</li>
+<li><strong>Extents (<code>shape[k]</code>) are symbolic integer expressions</strong>, not compile-time
+  constants. One compiled binary handles arbitrary sizes <code>(N, M)</code> without
+  recompiling for every new input length.</li>
+<li><strong>Unit axes (<code>dim == 1</code>) are tracked in the type key</strong> so NumPy broadcasting
+  knows statically which axes broadcast and which must match. At runtime,
+  mismatched non-unit dimensions raise <code>ValueError</code> (unless
+  <code>bounds_check=False</code>).</li>
+<li><strong>Views carry symbolic offset and strides</strong> (<code>offset</code>, <code>strides = (s0, s1, ...)</code>).
+  Slicing (<code>x[1:-1, ::2]</code>), transposing (<code>x.T</code>), <code>np.newaxis</code>, and <code>np.broadcast_to</code>
+  never copy data: they rewrite coordinate arithmetic before any optimizer pass
+  runs (<a href="../primitives/#what-the-index-prefix-means">Indexification</a>).</li>
+</ul>
+<h3 id="how-the-symbolic-shape-lattice-helps-optimization">How the symbolic shape lattice helps optimization<a class="headerlink" href="#how-the-symbolic-shape-lattice-helps-optimization" title="Permanent link">&para;</a></h3>
+<p>During optimization, Parakeet's <code>ShapeLattice</code> and <code>IndexFacts</code> track symbolic
+equalities and bounds across the IR:</p>
+<ol>
+<li><strong>Equality propagation:</strong> when a runtime check proves <code>a == b</code> (for example
+   broadcasting or <code>assert len(x) == len(y)</code>), downstream passes treat <code>a</code> and
+   <code>b</code> as the same symbolic extent, enabling sibling fusion and eliminating
+   redundant checks.</li>
+<li><strong>Non-negativity and loop bounds:</strong> loop index variables <code>i in range(n)</code>
+   record <code>0 &lt;= i &lt; n</code>, allowing bounds checks on <code>x[i]</code> to fold away whenever
+   <code>len(x) == n</code> is proven.</li>
+<li><strong>Dynamic shape rebinding across loops:</strong> a variable holding an array or
+   <code>RaggedArray</code> may be rebound to a different runtime length on each iteration
+   (as long as its rank and dtype match), such as <code>active = active[mask]</code> in
+   iterative filtering or tree training.</li>
+<li><strong>GPU power-of-2 shape buckets:</strong> tiled CUDA and Metal schedules optionally
+   propagate divisibility and power-of-2 bucket guards so aligned dimensions
+   share one fast branchless tiled kernel without recompiling for every exact
+   shape.</li>
+</ol>
+<hr />
+<h2 id="control-flow">Statements and control flow<a class="headerlink" href="#control-flow" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
@@ -1700,7 +1954,7 @@ supported and where compiled code intentionally differs from CPython.</p>
 <td><code>with</code> context managers</td>
 </tr>
 <tr>
-<td><code>for</code> (ranges, arrays, tuples, <code>zip</code>, <code>enumerate</code>), <code>while</code>, loop <code>else</code></td>
+<td><code>for</code> (ranges, arrays, tuples, dicts, sets, records, <code>zip</code>, <code>enumerate</code>), <code>while</code>, loop <code>else</code></td>
 <td><code>class</code> definitions inside <code>@jit</code></td>
 </tr>
 <tr>
@@ -1713,7 +1967,11 @@ supported and where compiled code intentionally differs from CPython.</p>
 </tr>
 <tr>
 <td><code>assert</code>, <code>raise</code> built-in exceptions (literal message), <code>pass</code>, <code>del</code></td>
-<td><code>import</code> inside <code>@jit</code>, f-strings, <code>print</code></td>
+<td><code>import</code> inside <code>@jit</code>, runtime f-strings, <code>print</code></td>
+</tr>
+<tr>
+<td>Compile-time f-strings (<code>f"{col}_mean"</code>), <code>str</code> <code>+</code>/<code>*</code> and methods, <code>sorted(..., reverse=...)</code></td>
+<td>Dynamic runtime string formatting</td>
 </tr>
 </tbody>
 </table>
@@ -1727,7 +1985,11 @@ supported and where compiled code intentionally differs from CPython.</p>
   independent ranges or arrays compile to parallel maps (rightmost iterator
   varies fastest) and fuse directly into scalar consumers like <code>sum(...)</code>.
   Dependent inner bounds (<code>for j in range(i)</code>) run sequentially.</li>
+<li><strong>Dict and set comprehensions</strong> (<code>{k: v * 2 for k, v in d.items()}</code>,
+  <code>{k for k in cols if k != "id"}</code>) evaluate at compile time over fixed
+  compile-time keys and constants.</li>
 </ul>
+<hr />
 <h2 id="functions-and-closures">Functions and closures<a class="headerlink" href="#functions-and-closures" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>All helper calls are inlined</strong> automatically; helpers do not need <code>@par.jit</code>.
@@ -1739,6 +2001,7 @@ supported and where compiled code intentionally differs from CPython.</p>
 <li><strong>Globals and closures are read on every call</strong>, just like Python. If a global
   changes type, a new specialization is compiled.</li>
 </ul>
+<hr />
 <h2 id="arrays-views-and-indexing">Arrays, views, and indexing<a class="headerlink" href="#arrays-views-and-indexing" title="Permanent link">&para;</a></h2>
 <p>Compiled code matches NumPy's view and mutation semantics:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
@@ -1753,11 +2016,16 @@ supported and where compiled code intentionally differs from CPython.</p>
 <ul>
 <li>Basic slicing (<code>x[i, 1:-1, ::2, None, ...]</code>), integer-array indexing, and
   boolean masks work for both reads and writes.</li>
+<li><strong><code>RaggedArray</code> indexing:</strong> inside <code>@par.jit</code>, <code>rag[i]</code> returns a zero-copy
+  slice of segment <code>i</code>, <code>rag[start:stop]</code> slices contiguous segments, and
+  <code>rag[bool_mask]</code> / <code>rag[int_indices]</code> gather segments in parallel via
+  <a href="../primitives/#expand"><code>IndexExpand</code></a>.</li>
 <li>Returning an input returns the same object; returning a view returns a NumPy
   view over caller memory. Writing to a read-only array raises <code>ValueError</code>.</li>
 <li>Indices are bounds-checked (<code>IndexError</code>) and broadcast shapes are checked
   (<code>ValueError</code>). Pass <code>@par.jit(bounds_check=False)</code> once code is verified.</li>
 </ul>
+<hr />
 <h2 id="lists-and-dynamic-loops">Lists and dynamic loops<a class="headerlink" href="#lists-and-dynamic-loops" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Numeric list literals</strong> (<code>[1.0, 2.0, 3.0]</code>) and comprehensions build NumPy
@@ -1776,6 +2044,7 @@ supported and where compiled code intentionally differs from CPython.</p>
   offsets for variable-length rows) can be rebound to new shapes across <code>for</code> /
   <code>while</code> iterations (for example <code>active = active[mask]</code>).</li>
 </ul>
+<hr />
 <h2 id="objects-parnnmodule-and-records">Objects, <code>par.nn.Module</code>, and records<a class="headerlink" href="#objects-parnnmodule-and-records" title="Permanent link">&para;</a></h2>
 <p><code>NamedTuple</code>s, <code>@dataclass</code>es (frozen or non-frozen), fixed string-key <code>dict</code>s,
 and ordinary Python classes inheriting from <code>par.nn.Module</code> (or setting
@@ -1785,8 +2054,9 @@ arrays, scalars, static metadata, or nested records.</p>
 <li>Standard <code>__init__</code> runs in Python when constructing the object; inside
   <code>@par.jit</code> and <code>par.value_and_grad</code>, Parakeet unpacks <code>self.__dict__</code> into a
   typed compile-time record with zero <code>PyObject</code> overhead.</li>
-<li>Pure methods, <code>@property</code>, <code>@staticmethod</code>, <code>@classmethod</code>, <code>__call__</code>, and
-  <code>__getitem__</code> inline at compile time.</li>
+<li>Pure methods, <code>@property</code>, <code>@staticmethod</code>, <code>@classmethod</code>, <code>__call__</code>,
+  <code>__getitem__</code>, <code>__contains__</code>, <code>__iter__</code>, <code>__len__</code>, <code>__abs__</code>, and
+  arithmetic/comparison dunders inline at compile time.</li>
 <li>Local field updates (<code>obj.x = v</code>, <code>obj.x += v</code>) functionally rebind the
   compile-time record (value semantics, no heap mutation).</li>
 <li>Returning a record reconstructs its Python type while preserving NumPy view
@@ -1794,17 +2064,21 @@ arrays, scalars, static metadata, or nested records.</p>
 <li><code>par.tree_map</code> and <code>par.tree_map_arrays</code> walk nested tuples, dicts,
   dataclasses, and <code>par.nn.Module</code> trees both in Python and inside <code>@par.jit</code>.</li>
 </ul>
+<hr />
 <h2 id="strings-alphabets-and-tokenization">Strings, alphabets, and tokenization<a class="headerlink" href="#strings-alphabets-and-tokenization" title="Permanent link">&para;</a></h2>
 <p>Strings and <code>list[str]</code> passed into <code>@par.jit</code> are packed into dense <code>uint8</code>
 arrays (fixed length) or <code>RaggedArray[uint8]</code> (variable length). To map ASCII
 characters to compact integer categories (whether DNA bases, GC masks, or
-language-model tokens), use <code>par.Alphabet</code> or <code>par.Vocab</code>:</p>
+language-model tokens), use <code>par.Alphabet</code>, <code>par.Vocab</code>, or constant character
+sets (<code>b in {"G", "C"}</code>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>  <span class="c1"># 'A'-&gt;0, 'C'-&gt;1, 'G'-&gt;2, 'T'-&gt;3 (case-insensitive)</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>  <span class="c1"># 1 for G/C, 0 elsewhere</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">vocab</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Vocab</span><span class="o">.</span><span class="n">from_text</span><span class="p">(</span><span class="n">corpus</span><span class="p">)</span>  <span class="c1"># sorted character vocabulary -&gt; int64 IDs</span>
 </code></pre></div>
-<p>Indexing <code>DNA[seq]</code> or <code>GC[seq]</code> inside <code>@par.jit</code> compiles directly to a
-256-byte LUT gather with no <code>IntEnum</code> or dictionary boilerplate.</p>
+<p>Indexing <code>DNA[seq]</code>, <code>GC[seq]</code>, or testing <code>ch in {"G", "C"}</code> inside <code>@par.jit</code>
+compiles directly to a 256-byte LUT gather with no <code>IntEnum</code> or dictionary
+boilerplate.</p>
+<hr />
 <h2 id="differences-from-cpython-numpy">Differences from CPython / NumPy<a class="headerlink" href="#differences-from-cpython-numpy" title="Permanent link">&para;</a></h2>
 <table>
 <thead>

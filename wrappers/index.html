@@ -699,6 +699,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#api-versioning" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How Parakeet tracks upstream library versions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#how-arrow-pandas-avoid-a-compiler-sidecar" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1499,6 +1510,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#api-versioning" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How Parakeet tracks upstream library versions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#how-arrow-pandas-avoid-a-compiler-sidecar" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1599,12 +1621,12 @@ ecosystem API using Parakeet's general compile-time records and
 <tr>
 <td><strong>NumPy</strong> (<code>numpy</code>)</td>
 <td><code>parakeet.numpy</code> (<code>linalg</code>, <code>random</code>), also intercepted automatically on <code>import numpy as np</code></td>
-<td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py"><code>parakeet/numpy.py</code></a> + <code>parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py</code></td>
+<td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py"><code>parakeet/numpy.py</code></a> + <code>parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib,index_lib}.py</code></td>
 <td><code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexScatter</code>, <code>IndexTile</code></td>
 </tr>
 <tr>
 <td><strong>SciPy</strong> (<code>scipy</code>)</td>
-<td><code>parakeet.scipy</code> (<code>special</code>, <code>linalg</code>, <code>spatial.distance</code>, <code>signal</code>), also auto-registered on <code>import scipy</code> when installed</td>
+<td><code>parakeet.scipy</code> (<code>special</code>, <code>linalg</code>, <code>spatial.distance</code>, <code>signal</code>), also lazily registered on <code>import scipy</code> when installed</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py"><code>parakeet/scipy.py</code></a> (pure compiled Python + <code>np.linalg</code>)</td>
 <td><code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code> (chunkwise <code>lfilter</code>), <code>IndexTile</code> (<code>cdist</code>)</td>
 </tr>
@@ -1612,46 +1634,92 @@ ecosystem API using Parakeet's general compile-time records and
 <td><strong>Apache Arrow</strong></td>
 <td><code>parakeet.arrow</code> (zero-dependency <code>ctypes</code> + PyCapsule C Data Interface)</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/arrow.py"><code>parakeet/arrow.py</code></a> + <a href="../primitives/#expand"><code>RaggedArray</code></a></td>
-<td>Zero-copy <code>ndarray</code>, <code>RaggedArray</code>, <code>MaskedArray</code> (<code>IndexMap</code> / <code>IndexReduce(where=)</code> / <code>IndexFilter</code>), <code>Table</code></td>
+<td>Zero-copy <code>ndarray</code>, <code>RaggedArray</code> (<code>IndexExpand</code>), <code>MaskedArray</code> (<code>IndexMap</code> / <code>IndexReduce(where=)</code> / <code>IndexFilter</code>), <code>Table</code></td>
 </tr>
 <tr>
 <td><strong>pandas</strong> (<code>pandas</code>)</td>
-<td><code>parakeet.pandas</code> (<code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>from_pandas</code>, <code>to_pandas</code>)</td>
+<td><code>parakeet.pandas</code> (<code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>Rolling</code>, <code>EWM</code>, <code>concat</code>, <code>from_pandas</code>, <code>to_pandas</code>)</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py"><code>parakeet/pandas.py</code></a> over <code>parakeet.arrow</code> + <code>par.scatter_reduce</code> + <code>FrozenHashTable</code></td>
-<td><code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexFilter</code>, fused multi-channel <code>IndexScatter</code></td>
+<td><code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code> (<code>ewm</code>), <code>IndexFilter</code>, <code>IndexExpand</code> (ragged/string cols), fused multi-channel <code>IndexScatter</code></td>
 </tr>
 </tbody>
 </table>
+<hr />
+<h2 id="api-versioning">How Parakeet tracks upstream library versions<a class="headerlink" href="#api-versioning" title="Permanent link">&para;</a></h2>
+<p>External libraries change parameter names, defaults, and internal layouts across
+releases (for example NumPy 2.1 renaming <code>reshape(newshape=)</code> to <code>shape=</code> and
+<code>clip(a_min=, a_max=)</code> to <code>min=, max=</code>, Array API <code>correction=</code> alongside
+<code>ddof=</code>, or pandas 2.x moving to pandas 3.0 Copy-on-Write and Arrow strings).
+Parakeet handles upstream evolution without heavyweight version-bookkeeping
+machinery:</p>
+<ol>
+<li><strong>Protocol-first boundaries (no private internals):</strong></li>
+<li>Arrow, pandas 3+, Polars, and DuckDB cross <code>@par.jit</code> via the stable C ABI
+     PyCapsule protocol (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>), never
+     PyArrow C++ headers or pandas <code>BlockManager</code> internals.</li>
+<li>Boundary adapters use capability checks (<code>hasattr(obj, "__arrow_c_stream__")</code>,
+     <code>hasattr(ext, "_mask")</code>, <code>hasattr(pd.DataFrame, "from_arrow")</code>) rather than
+     brittle version-string comparisons.</li>
+<li><strong>One canonical contract per wrapper (<code>api_info()</code>):</strong></li>
+<li>Every wrapper module exposes <code>API_BASELINE</code> and <code>api_info()</code> stating its
+     single canonical semantics (<code>NumPy 2.0+</code> NEP 50, <code>SciPy 1.13+</code> with
+     <code>cholesky(lower=False)</code>, <code>Arrow C Data Interface 1.0</code>, <code>pandas 2.2+ / 3.x</code>
+     with immutable Copy-on-Write semantics and <code>ddof=1</code> for <code>var</code>/<code>std</code>).</li>
+<li>Compiled IR inside <code>@par.jit</code> never silently changes behavior depending on
+     which upstream version is installed; thin Python boundary adapters
+     normalize older layouts (such as pandas 2.x <code>object</code> strings or nullable
+     <code>ExtensionArray</code>s) into the same canonical <code>Table</code> / <code>MaskedArray</code> /
+     <code>RaggedArray</code> records.</li>
+<li><strong>Lightweight cross-version kwargs (<code>aliases</code> &amp; <code>compat_defaults</code>):</strong></li>
+<li>In <code>parakeet/lib/core.py</code>, <code>@register(..., aliases=..., compat_defaults=...)</code>
+     handles renamed parameters (<code>shape</code>/<code>newshape</code>, <code>min</code>/<code>a_min</code>, <code>max</code>/<code>a_max</code>,
+     <code>correction</code>/<code>ddof</code>) and no-op optional defaults (<code>device=None</code>,
+     <code>copy=None</code>, <code>like=None</code>, <code>mean=None</code>, <code>include_initial=False</code>) in one
+     central dispatch check (~25 lines). Passing both old and new names raises a
+     <code>TypeInferenceError</code>; passing an unsupported non-default value fails loudly
+     with <code>UnsupportedError</code>.</li>
+<li>Newer upstream function aliases (<code>np.concat</code>, <code>np.cumulative_sum</code>,
+     <code>np.cumulative_prod</code>, <code>np.matrix_transpose</code>, <code>np.acos</code>, <code>np.pow</code>, etc.) are
+     registered conditionally with <code>getattr(np, name, None)</code>, which <code>register()</code>
+     skips cleanly on older releases.</li>
+<li><strong>Live CI parity checks:</strong></li>
+<li>Core CI tests remain strictly zero-dependency (NumPy only across macOS,
+     Linux, and Windows on Python 3.11–3.14), while a dedicated <code>interop</code> CI job
+     installs real <code>pyarrow</code>, <code>pandas</code>, and <code>scipy</code> to verify zero-copy
+     round-trips and API parity on every pull request.</li>
+</ol>
 <hr />
 <h2 id="how-arrow-pandas-avoid-a-compiler-sidecar">How Arrow &amp; pandas avoid a compiler sidecar<a class="headerlink" href="#how-arrow-pandas-avoid-a-compiler-sidecar" title="Permanent link">&para;</a></h2>
 <p>Three small, completely general compiler capabilities let columnar and
 nullable-array code compile natively without any pandas-specific IR:</p>
 <ol>
-<li><strong>Generic record operators &amp; compile-time dicts (<code>elab.py</code>):</strong> any
+<li><strong>Generic record operators &amp; compile-time containers (<code>elab.py</code>):</strong> any
    <code>@dataclass</code> or <code>__parakeet_record__</code> class can overload Python arithmetic,
-   comparisons, unary ops, <code>len()</code>, <code>abs()</code>, and <code>[]</code>, and build fixed
-   string-key dicts via <code>{**d, k: v}</code> and <code>{k: f(v) for k, v in d.items()}</code>.
-   <code>MaskedArray</code>, <code>Table</code>, <code>Series</code>, <code>DataFrame</code>, and <code>GroupBy</code> are plain
-   Python records that dissolve completely during
-   <a href="../internals/#2-elaboration">elaboration</a>.</li>
-<li><strong>Generalized <code>par.scatter_reduce</code> + sibling fusion (<code>IndexScatter</code>):</strong>
+   comparisons, unary ops, <code>len()</code>, <code>abs()</code>, <code>[]</code>, <code>in</code>, and <code>iter()</code>, and build
+   compile-time dicts, sets, and f-strings (<code>{**d, k: v}</code>,
+   <code>{f"{k}_z": ... for k in cols}</code>). <code>MaskedArray</code>, <code>Table</code>, <code>Series</code>,
+   <code>DataFrame</code>, <code>GroupBy</code>, <code>Rolling</code>, and <code>EWM</code> are plain Python records that
+   dissolve completely during <a href="../internals/#2-elaboration">elaboration</a>.</li>
+<li><strong>Generalized <code>IndexScatter</code> &amp; <code>IndexExpand</code>:</strong>
    <a href="../operators/#scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op=..., where=...)</code></a>
    exposes <code>IndexScatter</code>'s associative <code>add</code>, <code>mul</code>, <code>min</code>, and <code>max</code> ops with
    an optional validity <code>where</code> guard, and sibling fusion merges multiple
-   <code>groupby</code> aggregations (<code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>prod</code>, <code>count</code>) over
-   the same keys into <strong>one single-pass <code>IndexScatter</code></strong>.</li>
-<li><strong>Zero-dependency Arrow PyCapsule protocol (<code>signature.py</code> + <code>parakeet.arrow</code>):</strong>
-   any object implementing <code>__arrow_c_array__</code> or <code>__arrow_c_stream__</code>
-   (PyArrow, pandas 3+, Polars, DuckDB, nanoarrow) crosses the <code>@par.jit</code>
-   boundary automatically with zero copy and zero hard dependency on <code>pyarrow</code>
-   or <code>pandas</code>.</li>
+   <code>groupby</code> aggregations into <strong>one single-pass <code>IndexScatter</code></strong>. Meanwhile,
+   <code>RaggedArray[bool_mask]</code> and <code>RaggedArray[int_indices]</code> lower to two-pass
+   parallel <a href="../primitives/#expand"><code>IndexExpand</code></a> so tables with string columns
+   filter and sort natively inside <code>@par.jit</code>.</li>
+<li><strong>Zero-dependency Arrow PyCapsule &amp; pandas boundary (<code>signature.py</code>):</strong>
+   real <code>pandas.DataFrame</code> / <code>pandas.Series</code> (pandas 2.x and 3+) and any
+   Arrow-compatible object (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>: PyArrow,
+   Polars, DuckDB, nanoarrow) cross the <code>@par.jit</code> boundary automatically with
+   zero hard dependency on <code>pyarrow</code> or <code>pandas</code>.</li>
 </ol>
 <hr />
 <h2 id="1-numpy-parakeetnumpy">1. NumPy (<code>parakeet.numpy</code>)<a class="headerlink" href="#1-numpy-parakeetnumpy" title="Permanent link">&para;</a></h2>
 <p>Use either <code>import numpy as np</code> or <code>import parakeet.numpy as pnp</code> inside
 <code>@par.jit</code>; both invoke the exact same compiled handlers. See
 <a href="../supported/">Supported functions</a> for the auto-generated full function list,
-or inspect live at runtime via <code>par.numpy.supported()</code>,
+or inspect live at runtime via <code>par.numpy.api_info()</code>, <code>par.numpy.supported()</code>,
 <code>par.numpy.unsupported_kwargs()</code>, and <code>par.numpy.unsupported_submodules()</code>.</p>
 <table>
 <thead>
@@ -1662,12 +1730,16 @@ or inspect live at runtime via <code>par.numpy.supported()</code>,
 </thead>
 <tbody>
 <tr>
-<td>76 ufuncs with NumPy 2 (NEP 50) broadcasting &amp; promotion</td>
+<td>76 ufuncs (plus Array API aliases <code>acos</code>, <code>asin</code>, <code>atan</code>, <code>pow</code>, <code>bitwise_invert</code>, ...) with NumPy 2 (NEP 50) broadcasting &amp; promotion</td>
 <td>Ufunc kwargs <code>out=</code>, <code>where=</code>, <code>casting=</code>, <code>subok=</code> (use <code>np.where</code> or slice assignment)</td>
 </tr>
 <tr>
-<td>116 core array functions (<code>sum</code>, <code>mean</code>, <code>argmin</code>, <code>argsort</code>, <code>bincount</code>, <code>einsum</code>, <code>unique</code>, <code>searchsorted</code>, <code>np.{add,multiply,minimum,maximum}.at</code>, …)</td>
-<td>Layout/dispatch kwargs <code>order=</code>, <code>like=</code>, non-scalar <code>initial=</code>; AD on non-<code>add</code> <code>.at()</code></td>
+<td>119+ core array functions (<code>sum</code>, <code>mean</code>, <code>argmin</code>, <code>argsort</code>, <code>bincount</code>, <code>einsum</code>, <code>unique</code> incl. <code>return_inverse=True</code>, <code>searchsorted</code>, <code>np.{add,multiply,minimum,maximum}.at</code>, <code>concat</code>, <code>cumulative_sum</code>, <code>matrix_transpose</code>, ...)</td>
+<td>Non-default <code>order=</code>, <code>like=</code>, non-scalar <code>initial=</code>; AD on non-<code>add</code> <code>.at()</code></td>
+</tr>
+<tr>
+<td>Cross-version kwargs: <code>reshape(shape=/newshape=)</code>, <code>clip(min=/max=)</code>, <code>std/var(correction=/ddof=)</code>, compatible no-op <code>device=</code>/<code>copy=</code>/<code>like=</code></td>
+<td>Non-CPU <code>device=</code>, <code>copy=True</code> forcing extra allocation, non-<code>None</code> <code>mean=</code> on <code>std</code>/<code>var</code></td>
 </tr>
 <tr>
 <td><code>np.linalg</code>: <code>cholesky</code>, <code>det</code>, <code>eigh</code>, <code>eigvalsh</code>, <code>inv</code>, <code>lstsq</code>, <code>norm</code>, <code>pinv</code>, <code>qr</code>, <code>solve</code>, <code>svd</code> (2D &amp; batched 3D)</td>
@@ -1685,9 +1757,11 @@ or inspect live at runtime via <code>par.numpy.supported()</code>,
 </table>
 <hr />
 <h2 id="2-scipy-parakeetscipy">2. SciPy (<code>parakeet.scipy</code>)<a class="headerlink" href="#2-scipy-parakeetscipy" title="Permanent link">&para;</a></h2>
-<p><code>parakeet.scipy</code> works with <strong>zero SciPy installation</strong> (and also registers
-matching real <code>scipy.*</code> callables automatically when SciPy is installed).
-Inspect live via <code>par.scipy.supported()</code> and <code>par.scipy.unsupported_submodules()</code>.</p>
+<p><code>parakeet.scipy</code> works with <strong>zero SciPy installation</strong> (and lazily registers
+matching real <code>scipy.*</code> callables only if your code imports <code>scipy</code>, adding
+zero import overhead to <code>import parakeet</code>). Inspect live via
+<code>par.scipy.api_info()</code>, <code>par.scipy.supported()</code>, and
+<code>par.scipy.unsupported_submodules()</code>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.scipy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">psp</span>
@@ -1710,7 +1784,7 @@ Inspect live via <code>par.scipy.supported()</code> and <code>par.scipy.unsuppor
 </thead>
 <tbody>
 <tr>
-<td><code>special</code>: <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>, <code>expit</code>, <code>logit</code>, <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code></td>
+<td><code>special</code>: <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>, <code>expit</code>, <code>logit</code>, <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code> (<code>float32</code> preserved)</td>
 <td>Bessel/hypergeometric/beta functions (<code>jv</code>, <code>betainc</code>, etc.)</td>
 </tr>
 <tr>
@@ -1722,7 +1796,7 @@ Inspect live via <code>par.scipy.supported()</code> and <code>par.scipy.unsuppor
 <td><code>KDTree</code>, <code>Delaunay</code>, <code>ConvexHull</code>, Mahalanobis/Minkowski metrics</td>
 </tr>
 <tr>
-<td><code>signal</code>: <code>lfilter</code> (general IIR/FIR; 1st-order triggers chunkwise parallel scan)</td>
+<td><code>signal</code>: <code>lfilter</code> (general IIR/FIR; float promotion on integer inputs; 1st-order triggers chunkwise parallel scan)</td>
 <td><code>scipy.optimize</code>, <code>integrate</code>, <code>interpolate</code>, <code>sparse</code> (use <code>RaggedArray</code>), <code>stats</code>, <code>fft</code>, <code>ndimage</code>, <code>cluster</code></td>
 </tr>
 </tbody>
@@ -1737,7 +1811,7 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.arrow</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pa_pk</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="c1"># Any Arrow-compatible object (PyArrow, pandas 3+, Polars, DuckDB) crosses @par.jit directly:</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="c1"># Any Arrow-compatible object (PyArrow, Polars, DuckDB) crosses @par.jit directly:</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">revenue</span><span class="p">(</span><span class="n">tbl</span><span class="p">):</span>
 <a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>  <span class="n">kept</span> <span class="o">=</span> <span class="n">tbl</span><span class="p">[</span><span class="n">tbl</span><span class="p">[</span><span class="s2">"qty"</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="mf">2.0</span><span class="p">]</span>
@@ -1756,46 +1830,55 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 </thead>
 <tbody>
 <tr>
-<td>Primitives: <code>b</code> (<code>bool</code>), <code>c</code>/<code>C</code> (<code>int8</code>/<code>uint8</code>), <code>s</code>/<code>S</code>, <code>i</code>/<code>I</code>, <code>l</code>/<code>L</code>, <code>e</code> (<code>float16→float32</code>), <code>f</code> (<code>float32</code>), <code>g</code> (<code>float64</code>)</td>
+<td>Primitives: <code>b</code> (<code>bool</code>), <code>c</code>/<code>C</code> (<code>int8</code>/<code>uint8</code>), <code>s</code>/<code>S</code>, <code>i</code>/<code>I</code>, <code>l</code>/<code>L</code>, <code>e</code> (<code>float16-&gt;float32</code>), <code>f</code> (<code>float32</code>), <code>g</code> (<code>float64</code>)</td>
 <td><code>d:p,s[,w]</code> (<code>Decimal128</code>/<code>Decimal256</code>)</td>
 </tr>
 <tr>
-<td>Validity bitmaps (LSB-packed) → <code>MaskedArray(data, valid)</code></td>
+<td>Validity bitmaps (LSB-packed) -&gt; <code>MaskedArray(data, valid)</code></td>
 <td><code>td*</code>/<code>tt*</code>/<code>ts*</code>/<code>ti*</code> calendar &amp; timezone-aware temporal types</td>
 </tr>
 <tr>
-<td><code>z</code>/<code>Z</code> (<code>Binary</code>/<code>LargeBinary</code>) &amp; <code>u</code>/<code>U</code> (<code>Utf8</code>/<code>LargeUtf8</code>) → <code>RaggedArray[uint8]</code></td>
+<td><code>z</code>/<code>Z</code> (<code>Binary</code>/<code>LargeBinary</code>) &amp; <code>u</code>/<code>U</code> (<code>Utf8</code>/<code>LargeUtf8</code>) -&gt; <code>RaggedArray[uint8]</code></td>
 <td><code>vu</code>/<code>vz</code> (<code>Utf8View</code> / <code>BinaryView</code>)</td>
 </tr>
 <tr>
-<td><code>+l</code>/<code>+L</code> (<code>List</code>/<code>LargeList</code>) → <code>RaggedArray</code></td>
+<td><code>+l</code>/<code>+L</code> (<code>List</code>/<code>LargeList</code>) -&gt; <code>RaggedArray</code></td>
 <td><code>+w:n</code> (<code>FixedSizeList</code>), <code>+m</code> (<code>Map</code>), <code>+ud</code>/<code>+us</code> (Unions), <code>+r</code> (Run-End Encoded)</td>
 </tr>
 <tr>
-<td><code>+s</code> (<code>Struct</code>/<code>RecordBatch</code>) &amp; <code>ArrowArrayStream</code> (multi-batch concat) → <code>Table</code></td>
-<td>Dictionary-encoded arrays (decode to dense codes first)</td>
+<td><code>+s</code> (<code>Struct</code>/<code>RecordBatch</code>) &amp; <code>ArrowArrayStream</code> (multi-batch concat) -&gt; <code>Table</code></td>
+<td>Dictionary-encoded arrays (decode to dense codes first); nullable top-level Structs</td>
 </tr>
 </tbody>
 </table>
-<p>Inspect live via <code>par.arrow.supported()</code> and <code>par.arrow.unsupported()</code>.</p>
+<p>Inspect live via <code>par.arrow.api_info()</code>, <code>par.arrow.supported()</code>, and
+<code>par.arrow.unsupported()</code>.</p>
 <hr />
 <h2 id="4-pandas-parakeetpandas">4. pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h2>
-<p><code>parakeet.pandas</code> provides a thin columnar <code>Series</code> / <code>DataFrame</code> / <code>GroupBy</code>
-layer over <code>parakeet.arrow.Table</code> and <code>MaskedArray</code>, where every operation compiles
-directly to <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexFilter</code>, fused
-<code>IndexScatter</code>, and <code>FrozenHashTable</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">ppd</span>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">dept_summary</span><span class="p">(</span><span class="n">df</span><span class="p">,</span> <span class="n">bonus_index</span><span class="p">):</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">active</span> <span class="o">=</span> <span class="n">df</span><span class="p">[</span><span class="n">df</span><span class="p">[</span><span class="s2">"active"</span><span class="p">]]</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="n">enriched</span> <span class="o">=</span> <span class="n">active</span><span class="o">.</span><span class="n">assign</span><span class="p">(</span><span class="n">comp</span><span class="o">=</span><span class="n">active</span><span class="p">[</span><span class="s2">"salary"</span><span class="p">]</span> <span class="o">+</span> <span class="n">active</span><span class="o">.</span><span class="n">join_lookup</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">,</span> <span class="n">bonus_index</span><span class="p">,</span> <span class="n">default</span><span class="o">=</span><span class="mf">0.0</span><span class="p">))</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>  <span class="n">gb</span> <span class="o">=</span> <span class="n">enriched</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>  <span class="c1"># All 4 groupby aggregations fuse into ONE single-pass IndexScatter!</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>  <span class="k">return</span> <span class="n">gb</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="s2">"comp"</span><span class="p">),</span> <span class="n">gb</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="s2">"comp"</span><span class="p">),</span> <span class="n">gb</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="s2">"comp"</span><span class="p">),</span> <span class="n">gb</span><span class="o">.</span><span class="n">count</span><span class="p">(</span><span class="s2">"comp"</span><span class="p">)</span>
+<p><code>parakeet.pandas</code> provides a thin columnar <code>Series</code> / <code>DataFrame</code> / <code>GroupBy</code> /
+<code>Rolling</code> / <code>EWM</code> layer over <code>parakeet.arrow.Table</code>, <code>MaskedArray</code>, and
+<code>RaggedArray</code>. Real <code>pandas.DataFrame</code> and <code>pandas.Series</code> objects can be passed
+directly into <code>@par.jit</code> (on both pandas 2.x and pandas 3+), where every
+operation compiles onto <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code>,
+<code>IndexFilter</code>, <code>IndexExpand</code>, and fused <code>IndexScatter</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="k">def</span><span class="w"> </span><span class="nf">dept_report</span><span class="p">(</span><span class="n">df</span><span class="p">,</span> <span class="n">bonuses</span><span class="p">):</span>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>  <span class="n">active</span> <span class="o">=</span> <span class="n">df</span><span class="p">[</span><span class="n">df</span><span class="p">[</span><span class="s2">"active"</span><span class="p">]]</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>  <span class="n">merged</span> <span class="o">=</span> <span class="n">active</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">bonuses</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"dept"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"left"</span><span class="p">)</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">gb</span> <span class="o">=</span> <span class="n">merged</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)</span>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="n">summary</span> <span class="o">=</span> <span class="n">gb</span><span class="o">.</span><span class="n">agg</span><span class="p">(</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="p">{</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>      <span class="s2">"total_salary"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"sum"</span><span class="p">),</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>      <span class="s2">"avg_salary"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">),</span>
+<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>      <span class="s2">"std_salary"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"std"</span><span class="p">),</span>
+<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>      <span class="s2">"n"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">),</span>
+<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>    <span class="p">}</span>
+<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>  <span class="p">)</span>
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>  <span class="n">centered</span> <span class="o">=</span> <span class="n">merged</span><span class="p">[</span><span class="s2">"salary"</span><span class="p">]</span> <span class="o">-</span> <span class="n">gb</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">)</span>
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>  <span class="k">return</span> <span class="n">summary</span><span class="o">.</span><span class="n">sort_values</span><span class="p">(</span><span class="s2">"avg_salary"</span><span class="p">,</span> <span class="n">ascending</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span> <span class="n">centered</span>
 </code></pre></div>
 <table>
 <thead>
@@ -1806,28 +1889,33 @@ directly to <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>Index
 </thead>
 <tbody>
 <tr>
-<td><code>Series</code>: arithmetic/comparisons with null propagation, <code>isna</code>/<code>notna</code>/<code>fillna</code>/<code>dropna</code>, <code>sum</code>/<code>mean</code>/<code>min</code>/<code>max</code>/<code>count</code>/<code>std</code>/<code>var</code>/<code>cumsum</code></td>
+<td><code>Series</code>: arithmetic/comparisons with null propagation, <code>abs</code>/<code>clip</code>/<code>round</code>/<code>astype</code>, <code>isna</code>/<code>notna</code>/<code>fillna</code>/<code>dropna</code>, <code>sum</code>/<code>mean</code>/<code>min</code>/<code>max</code>/<code>count</code>/<code>std</code>/<code>var</code>/<code>any</code>/<code>all</code>/<code>idxmin</code>/<code>idxmax</code>/<code>median</code>/<code>quantile</code>, <code>cumsum</code>/<code>cumprod</code>/<code>cummax</code>/<code>cummin</code></td>
 <td><code>Index</code> / <code>MultiIndex</code> automatic label alignment (tables are positional <code>0..N-1</code>)</td>
 </tr>
 <tr>
-<td><code>DataFrame</code>: <code>df["col"]</code>, <code>df[mask]</code> (numeric / <code>MaskedArray</code> columns inside <code>@par.jit</code>; <code>RaggedArray</code> columns in Python), <code>select(*cols)</code>, <code>assign(**cols)</code>, <code>len(df)</code></td>
-<td>Arbitrary Python <code>object</code> columns; boolean-mask filtering <code>RaggedArray</code> columns inside <code>@par.jit</code></td>
+<td><code>Series</code> transforms &amp; windows: <code>shift</code>, <code>diff</code>, <code>pct_change</code>, <code>isin</code>, <code>sort_values</code>, <code>argsort</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>unique</code>/<code>nunique</code>/<code>value_counts</code>, <code>rolling(w).{sum,mean,min,max,var,std}</code>, <code>ewm(alpha=...).mean()</code> (parallel affine scan)</td>
+<td><code>inplace=True</code> mutations (immutable Copy-on-Write semantics matching pandas 3.0)</td>
 </tr>
 <tr>
-<td><code>GroupBy</code>: <code>df.groupby(key_col, n_groups).sum() / .mean() / .min() / .max() / .prod() / .count()</code> (fuses sibling scatters)</td>
-<td>Dynamic-cardinality string groupby (encode keys to integer group IDs <code>0..K-1</code> first)</td>
+<td><code>DataFrame</code>: <code>df["col"]</code>, <code>df[["a", "b"]]</code>, <code>df[mask]</code> (including string/<code>RaggedArray</code> columns in <code>@par.jit</code>), <code>df.iloc[...]</code>, <code>head</code>/<code>tail</code>, <code>select</code>, <code>assign</code>, <code>drop</code>, <code>rename</code>, <code>dropna</code>, <code>fillna</code>, <code>sort_values</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>len(df)</code>, <code>"col" in df</code>, <code>iter(df)</code></td>
+<td>Arbitrary Python <code>object</code> columns (UTF-8 strings are supported via <code>RaggedArray[uint8]</code>)</td>
 </tr>
 <tr>
-<td>Hash joins: <code>df.join_lookup(key_col, FrozenHashTable, default=...)</code></td>
-<td>Timezone-aware <code>DatetimeIndex</code> / <code>PeriodIndex</code> / <code>Timedelta</code></td>
+<td><code>GroupBy</code>: <code>df.groupby(key_col, n_groups=None)</code> (dense IDs or arbitrary integer keys via <code>np.unique</code>), <code>.sum()</code>/<code>.mean()</code>/<code>.min()</code>/<code>.max()</code>/<code>.prod()</code>/<code>.count()</code>/<code>.var()</code>/<code>.std()</code>/<code>.agg()</code>/<code>.transform()</code> (fuses sibling scatters)</td>
+<td>Dynamic-cardinality string groupby (encode string keys to integer IDs first)</td>
 </tr>
 <tr>
-<td>Interop: <code>from_pandas()</code> / <code>to_pandas()</code> (zero-copy Arrow on pandas 3+, NumPy fallback on pandas 2.x)</td>
-<td><code>pivot</code> / <code>pivot_table</code> / <code>melt</code> / <code>stack</code>, <code>rolling</code> custom Python UDFs, dynamic <code>apply(axis=1)</code></td>
+<td>Joins &amp; concat: <code>df.merge(right, on=..., how="left"\|"inner")</code>, <code>df.join_lookup(key_col, FrozenHashTable, default=0)</code>, <code>parakeet.pandas.concat(objs)</code></td>
+<td>Many-to-many join expansion; timezone-aware <code>DatetimeIndex</code> / <code>PeriodIndex</code> / <code>Timedelta</code></td>
+</tr>
+<tr>
+<td>Interop: direct <code>pd.DataFrame</code> / <code>pd.Series</code> arguments in <code>@par.jit</code>, <code>from_pandas()</code>, <code>to_pandas()</code> (Arrow on pandas 3+, nullable <code>ExtensionArray</code>/string/NumPy adapter on pandas 2.x)</td>
+<td><code>pivot</code> / <code>pivot_table</code> / <code>melt</code> / <code>stack</code>, custom Python UDFs in <code>rolling</code>/<code>apply(axis=1)</code></td>
 </tr>
 </tbody>
 </table>
-<p>Inspect live via <code>par.pandas.supported()</code> and <code>par.pandas.unsupported()</code>.</p>
+<p>Inspect live via <code>par.pandas.api_info()</code>, <code>par.pandas.supported()</code>, and
+<code>par.pandas.unsupported()</code>.</p>
 
 
 
