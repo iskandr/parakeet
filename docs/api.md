@@ -6,6 +6,8 @@
     options:
       members: [specialize, specializations, inspect]
 
+::: parakeet.record
+
 ::: parakeet.run
 
 ::: parakeet.specialize
@@ -119,7 +121,7 @@ tables and the cross-version API compatibility policy.
 
 ::: parakeet.pandas
     options:
-      members: [Series, DataFrame, GroupBy, Rolling, EWM, concat, from_pandas, to_pandas]
+      members: [Series, DataFrame, GroupBy, SeriesGroupBy, Rolling, Expanding, EWM, StringAccessor, merge_asof, cut, concat, from_pandas, to_pandas]
 
 ## Structured folds and rewrite inspection
 

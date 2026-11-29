@@ -940,6 +940,18 @@ def call_staged(libfn, args: tuple, kwargs: dict, backend: str | None = None, op
   return wrapper(*args, **kwargs)
 
 
+def record(cls):
+  """Class decorator marking a Python class as a compile-time Parakeet value record.
+
+  Instances can be passed into ``@par.jit``, constructed via ``__init__`` inside
+  ``@par.jit``, updated via functional field rebinding (``obj.x = ...``), and
+  returned with zero runtime ``PyObject`` overhead. Methods, ``@property``
+  accessors, and Python operator dunders inline directly during compilation.
+  """
+  cls.__parakeet_record__ = True
+  return cls
+
+
 def warn_fallback(message: str) -> None:
   if config.device_fallback == "error":
     raise BackendUnavailable(message)

@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.12.0 (November 29, 2026)
+
+Expanded `parakeet.pandas` tabular operations, general object-style Python class
+compilation via `@par.record`, and an 11-workload pandas & `@par.record`
+benchmark suite measured on Colab 24-core AMD EPYC and Apple M1 Pro.
+
+### Object-style Python classes (`@par.record`)
+
+- **`@par.record` decorator & in-JIT `__init__` construction (`parakeet/api.py`, `parakeet/frontend/elab.py`):**
+  Decorate ordinary (non-dataclass) Python classes with `@par.record` to
+  construct instances inside `@par.jit` via their normal `__init__`, access
+  `@property` and methods, functionally rebind attributes (`self.x = ...`),
+  return typed instances to Python, and differentiate through them with
+  `par.grad` with zero `PyObject` overhead.
+- **`str.encode()` in compiled code (`parakeet/frontend/elab.py`):**
+  Compile-time `str.encode("utf-8")` lifts directly to a `uint8` byte array
+  inside `@par.jit`.
+
+### Expanded `parakeet.pandas` coverage
+
+- **String accessor (`Series.str`):** `str.len()`, `str.startswith()`,
+  `str.endswith()`, `str.contains()`, `str.lower()`, and `str.upper()` over
+  dense or nullable `RaggedArray[uint8]` columns (zero-copy with PyArrow
+  strings).
+- **Windows & time series:** `Series.expanding(min_periods=1).{sum,mean,min,max}()`;
+  `Series.ewm(alpha=..., span=..., halflife=..., com=...).{mean,var,std}()`.
+- **Series transforms, null handling & ranking:** `between()`, `where()`,
+  `mask()`, `map()`, `apply()`, `ffill()`, `bfill()`,
+  `rank(method="average"|"min"|"max"|"first", ascending=True)`, and `**`, `//`,
+  `%` operators.
+- **GroupBy, joins, binning & DataFrame ergonomics:**
+  `SeriesGroupBy` (`df.groupby(...)["col"].agg([...])`), multi-key
+  `df.groupby(["k1", "k2"])`, `merge_asof(left, right, on=..., direction="backward"|"forward"|"nearest")`,
+  `cut(x, bins, right=True)`, `ppd.DataFrame({...})` dict constructor (in both
+  Python and `@par.jit`), `df.loc[...]`, `df.shape`, `df.copy()`, and
+  `df.drop_duplicates()`.
+
+### Benchmarks
+
+- Expanded [`benchmarks/pandas_suite.py`](https://github.com/iskandr/parakeet/blob/master/benchmarks/pandas_suite.py)
+  from 4 to 11 workloads (adding multi-key GroupBy, `SeriesGroupBy`,
+  `merge_asof`, EWM mean/std + expanding, `.str` pipeline vs. PyArrow and
+  object strings, `ffill`/`clip`/`between`/`rank`, `cut` + GroupBy, and
+  `@par.record` `Portfolio`), benchmarked live on Colab 24-core AMD EPYC 7B13
+  and Apple M1 Pro with updated SVG charts in `docs/release-benchmarks.md`.
+
 ## 1.11.0 (November 28, 2026)
 
 Zero-dependency Apache Arrow C Data Interface and full zero-sidecar `pandas`

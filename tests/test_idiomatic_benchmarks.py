@@ -6,15 +6,25 @@ import numpy as np
 import pytest
 
 import parakeet as par
+import parakeet.arrow as pa_pk
 import parakeet.pandas as ppd
 from benchmarks.pandas_suite import (
+  clean_rank_pandas,
+  cut_groupby_pandas,
+  ewm_expanding_pandas,
   gc_content_alphabet,
   gc_content_loop,
   gc_content_set,
   groupby_agg_numpy,
   groupby_agg_pandas,
   groupby_agg_pandas_dynamic,
+  groupby_series_agg_pandas,
   join_sort_topk_pandas,
+  merge_asof_pandas,
+  multikey_groupby_pandas,
+  portfolio_eval_python,
+  portfolio_eval_record,
+  string_ops_pandas,
   timeseries_features_pandas,
 )
 from benchmarks.scientific_suite import (
@@ -184,6 +194,63 @@ def test_pandas_suite_all_kernels_correct():
   ref_gc = float(np.mean((seq == ord("G")) | (seq == ord("C"))))
   for fn in (gc_content_set, gc_content_alphabet, gc_content_loop):
     assert np.isclose(fn(seq), ref_gc)
+
+  # 5. SeriesGroupBy, Multi-Key GroupBy, merge_asof, ewm_expanding, string_ops, clean_rank, cut_groupby, Portfolio
+  sg = groupby_series_agg_pandas(df)
+  np.testing.assert_allclose(sg["sum"].values, s1, rtol=1e-10)
+  np.testing.assert_allclose(sg["mean"].values, avg, equal_nan=True, rtol=1e-10)
+  np.testing.assert_array_equal(sg["count"].values, cnt)
+
+  mk_df = ppd.DataFrame(
+    {
+      "dept": rng.integers(0, 4, size=60, dtype=np.int64),
+      "region": rng.integers(0, 3, size=60, dtype=np.int64),
+      "salary": rng.uniform(10.0, 100.0, size=60),
+    }
+  )
+  mk_out = multikey_groupby_pandas(mk_df)
+  assert len(mk_out) <= 12 and np.isclose(np.sum(mk_out["salary_sum"].values), np.sum(mk_df["salary"].values))
+
+  tr = ppd.DataFrame({"ts": np.array([2, 6, 12], dtype=np.int64), "trade_px": np.array([10.5, 20.5, 30.5])})
+  qt = ppd.DataFrame({"ts": np.array([5, 10], dtype=np.int64), "quote_px": np.array([20.0, 30.0])})
+  asof_out = merge_asof_pandas(tr, qt)
+  np.testing.assert_array_equal(asof_out["slippage"].values.valid, [False, True, True])
+  np.testing.assert_allclose(asof_out["slippage"].values.data[1:], [0.5, 0.5])
+
+  em, es, xm, xmx = ewm_expanding_pandas(px)
+  assert np.isnan(es.values[0]) and np.all(es.values[1:] >= 0.0)
+  np.testing.assert_allclose(xm.values, np.cumsum(arr) / np.arange(1, len(arr) + 1))
+  np.testing.assert_allclose(xmx.values, np.maximum.accumulate(arr))
+
+  s_rag = ppd.Series(
+    par.RaggedArray.from_sequences([np.frombuffer(x.encode(), dtype=np.uint8) for x in ("dept_04", "ops_01")]),
+    "code",
+  )
+  sl, ssw, sct, sup = string_ops_pandas(s_rag)
+  np.testing.assert_array_equal(sl.values, [7, 6])
+  np.testing.assert_array_equal(ssw.values, [True, False])
+  np.testing.assert_array_equal(sct.values, [True, False])
+  assert [bytes(sup.values[i]).decode() for i in range(2)] == ["DEPT_04", "OPS_01"]
+
+  cln_s = ppd.Series(
+    pa_pk.MaskedArray(np.array([9.0, 0.5, 0.0, -5.0]), np.array([False, True, False, True], dtype=np.bool_)),
+    "sig",
+  )
+  cl_c, cl_b, cl_r = clean_rank_pandas(cln_s)
+  np.testing.assert_allclose(cl_c.values, [0.0, 0.5, 0.5, -3.0])
+  np.testing.assert_array_equal(cl_b.values, [True, True, True, False])
+  np.testing.assert_allclose(cl_r.values, [2.0, 3.5, 3.5, 1.0])
+
+  cut_df = ppd.DataFrame({"score": np.array([5.0, 15.0, 25.0, 95.0]), "salary": np.array([10.0, 20.0, 30.0, 40.0])})
+  cut_out = cut_groupby_pandas(cut_df, np.linspace(0.0, 100.0, 11))
+  np.testing.assert_array_equal(cut_out["n"].values, [1, 1, 1, 0, 0, 0, 0, 0, 0, 1])
+
+  sh = rng.uniform(-100.0, 100.0, size=64)
+  ep = rng.uniform(10.0, 200.0, size=64)
+  lp = ep * rng.uniform(0.9, 1.1, size=64)
+  np.testing.assert_allclose(
+    portfolio_eval_record(sh, ep, lp, 0.001, 1.1), portfolio_eval_python(sh, ep, lp, 0.001, 1.1)
+  )
 
 
 def test_pandas_suite_direct_real_pandas_objects():

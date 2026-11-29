@@ -20,7 +20,7 @@ ecosystem API using Parakeet's general compile-time records and
 | **NumPy** (`numpy`) | `parakeet.numpy` (`linalg`, `random`), also intercepted automatically on `import numpy as np` | [`parakeet/numpy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py) + `parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib,index_lib}.py` | `IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexScatter`, `IndexTile` |
 | **SciPy** (`scipy`) | `parakeet.scipy` (`special`, `linalg`, `spatial.distance`, `signal`), also lazily registered on `import scipy` when installed | [`parakeet/scipy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py) (pure compiled Python + `np.linalg`) | `IndexMap`, `IndexReduce`, `IndexScan` (chunkwise `lfilter`), `IndexTile` (`cdist`) |
 | **Apache Arrow** | `parakeet.arrow` (zero-dependency `ctypes` + PyCapsule C Data Interface) | [`parakeet/arrow.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/arrow.py) + [`RaggedArray`](primitives.md#expand) | Zero-copy `ndarray`, `RaggedArray` (`IndexExpand`), `MaskedArray` (`IndexMap` / `IndexReduce(where=)` / `IndexFilter`), `Table` |
-| **pandas** (`pandas`) | `parakeet.pandas` (`Series`, `DataFrame`, `GroupBy`, `Rolling`, `EWM`, `concat`, `from_pandas`, `to_pandas`) | [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py) over `parakeet.arrow` + `par.scatter_reduce` + `FrozenHashTable` | `IndexMap`, `IndexReduce(where=)`, `IndexScan` (`ewm`), `IndexFilter`, `IndexExpand` (ragged/string cols), fused multi-channel `IndexScatter` |
+| **pandas** (`pandas`) | `parakeet.pandas` (`Series`, `DataFrame`, `GroupBy`, `SeriesGroupBy`, `Rolling`, `Expanding`, `EWM`, `StringAccessor`, `merge_asof`, `cut`, `concat`, `from_pandas`, `to_pandas`) | [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py) over `parakeet.arrow` + `par.scatter_reduce` + `FrozenHashTable` | `IndexMap`, `IndexReduce(where=)`, `IndexScan` (`ewm.mean`), `IndexFilter`, `IndexExpand` (ragged/string cols), fused multi-channel `IndexScatter` |
 
 ---
 
@@ -80,8 +80,9 @@ nullable-array code compile natively without any pandas-specific IR:
    comparisons, unary ops, `len()`, `abs()`, `[]`, `in`, and `iter()`, and build
    compile-time dicts, sets, and f-strings (`{**d, k: v}`,
    `{f"{k}_z": ... for k in cols}`). `MaskedArray`, `Table`, `Series`,
-   `DataFrame`, `GroupBy`, `Rolling`, and `EWM` are plain Python records that
-   dissolve completely during [elaboration](internals.md#2-elaboration).
+   `DataFrame`, `GroupBy`, `SeriesGroupBy`, `Rolling`, `Expanding`, `EWM`, and
+   `StringAccessor` are plain Python records that dissolve completely during
+   [elaboration](internals.md#2-elaboration).
 2. **Generalized `IndexScatter` & `IndexExpand`:**
    [`par.scatter_reduce(n, idx, vals, op=..., where=...)`](operators.md#scatter_reduce)
    exposes `IndexScatter`'s associative `add`, `mul`, `min`, and `max` ops with
@@ -189,40 +190,34 @@ Inspect live via `par.arrow.api_info()`, `par.arrow.supported()`, and
 ## 4. pandas (`parakeet.pandas`)
 
 `parakeet.pandas` provides a thin columnar `Series` / `DataFrame` / `GroupBy` /
-`Rolling` / `EWM` layer over `parakeet.arrow.Table`, `MaskedArray`, and
-`RaggedArray`. Real `pandas.DataFrame` and `pandas.Series` objects can be passed
-directly into `@par.jit` (on both pandas 2.x and pandas 3+), where every
-operation compiles onto `IndexMap`, `IndexReduce(where=)`, `IndexScan`,
-`IndexFilter`, `IndexExpand`, and fused `IndexScatter`:
+`SeriesGroupBy` / `Rolling` / `Expanding` / `EWM` / `StringAccessor` layer over
+`parakeet.arrow.Table`, `MaskedArray`, and `RaggedArray`. Real
+`pandas.DataFrame` and `pandas.Series` objects can be passed directly into
+`@par.jit` (on both pandas 2.x and pandas 3+), where every operation compiles
+onto `IndexMap`, `IndexReduce(where=)`, `IndexScan`, `IndexFilter`,
+`IndexExpand`, and fused `IndexScatter`:
 
 ```python
 import parakeet as par
+import parakeet.pandas as ppd
 
 
 @par.jit
 def dept_report(df, bonuses):
   active = df[df["active"]]
   merged = active.merge(bonuses, on="dept", how="left")
-  gb = merged.groupby("dept")
-  summary = gb.agg(
-    {
-      "total_salary": ("salary", "sum"),
-      "avg_salary": ("salary", "mean"),
-      "std_salary": ("salary", "std"),
-      "n": ("salary", "count"),
-    }
-  )
-  centered = merged["salary"] - gb.transform("salary", "mean")
-  return summary.sort_values("avg_salary", ascending=False), centered
+  summary = merged.groupby("dept")["salary"].agg(["sum", "mean", "std", "count"])
+  centered = merged["salary"] - merged.groupby("dept")["salary"].transform("mean")
+  return summary.sort_values("mean", ascending=False), centered
 ```
 
 | Supported in `parakeet.pandas` | Not supported (with alternatives) |
 |---|---|
-| `Series`: arithmetic/comparisons with null propagation, `abs`/`clip`/`round`/`astype`, `isna`/`notna`/`fillna`/`dropna`, `sum`/`mean`/`min`/`max`/`count`/`std`/`var`/`any`/`all`/`idxmin`/`idxmax`/`median`/`quantile`, `cumsum`/`cumprod`/`cummax`/`cummin` | `Index` / `MultiIndex` automatic label alignment (tables are positional `0..N-1`) |
-| `Series` transforms & windows: `shift`, `diff`, `pct_change`, `isin`, `sort_values`, `argsort`, `nlargest`/`nsmallest`, `unique`/`nunique`/`value_counts`, `rolling(w).{sum,mean,min,max,var,std}`, `ewm(alpha=...).mean()` (parallel affine scan) | `inplace=True` mutations (immutable Copy-on-Write semantics matching pandas 3.0) |
-| `DataFrame`: `df["col"]`, `df[["a", "b"]]`, `df[mask]` (including string/`RaggedArray` columns in `@par.jit`), `df.iloc[...]`, `head`/`tail`, `select`, `assign`, `drop`, `rename`, `dropna`, `fillna`, `sort_values`, `nlargest`/`nsmallest`, `len(df)`, `"col" in df`, `iter(df)` | Arbitrary Python `object` columns (UTF-8 strings are supported via `RaggedArray[uint8]`) |
-| `GroupBy`: `df.groupby(key_col, n_groups=None)` (dense IDs or arbitrary integer keys via `np.unique`), `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.var()`/`.std()`/`.agg()`/`.transform()` (fuses sibling scatters) | Dynamic-cardinality string groupby (encode string keys to integer IDs first) |
-| Joins & concat: `df.merge(right, on=..., how="left"|"inner")`, `df.join_lookup(key_col, FrozenHashTable, default=0)`, `parakeet.pandas.concat(objs)` | Many-to-many join expansion; timezone-aware `DatetimeIndex` / `PeriodIndex` / `Timedelta` |
+| `Series`: arithmetic/comparisons (`+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `~`, comparisons) with null propagation, `abs`/`clip`/`between`/`where`/`mask`/`round`/`astype`/`map`/`apply`, `isna`/`notna`/`fillna`/`ffill`/`bfill`/`dropna`, reductions & order stats (`sum`/`mean`/`min`/`max`/`count`/`std`/`var`/`any`/`all`/`idxmin`/`idxmax`/`median`/`quantile`), `cumsum`/`cumprod`/`cummax`/`cummin` | `Index` / `MultiIndex` automatic label alignment (tables are positional `0..N-1`) |
+| `Series` windows, strings & ranking: `shift`, `diff`, `pct_change`, `isin`, `sort_values`, `argsort`, `rank(method="average"|"min"|"max"|"first")`, `nlargest`/`nsmallest`, `unique`/`nunique`/`value_counts`, `cut(x, bins)`, `expanding().{sum,mean,min,max}`, `rolling(w).{sum,mean,min,max,var,std}`, `ewm(alpha|span|halflife|com).{mean,var,std}` (`mean` lowers to parallel affine scan; `var`/`std` are compiled sequential scans), `str.{len,startswith,endswith,contains,lower,upper}` | `inplace=True` mutations (immutable Copy-on-Write semantics matching pandas 3.0); regex in `str.contains` |
+| `DataFrame`: `ppd.DataFrame({...})` (both Python and in-JIT), `df["col"]`, `df[["a", "b"]]`, `df[mask]` (including string/`RaggedArray` columns), `df.loc[...]`, `df.iloc[...]`, `shape`, `copy`, `head`/`tail`, `select`, `assign`, `drop`, `drop_duplicates`, `rename`, `dropna`, `fillna`, `sort_values`, `nlargest`/`nsmallest`, `len(df)`, `"col" in df`, `iter(df)` | Arbitrary Python `object` columns (UTF-8 strings are supported via `RaggedArray[uint8]`) |
+| `GroupBy` & `SeriesGroupBy`: single-key `df.groupby(key_col, n_groups=None)`, multi-key `df.groupby(["k1", "k2"])`, and `df.groupby(...)["col"]` with `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.var()`/`.std()`/`.agg()`/`.transform()` (fuses sibling scatters) | Dynamic-cardinality string groupby (encode string keys to integer IDs first) |
+| Joins & concat: `df.merge(right, on=..., how="left"|"inner")`, `merge_asof(left, right, on=..., direction="backward"|"forward"|"nearest")`, `df.join_lookup(key_col, FrozenHashTable, default=0)`, `parakeet.pandas.concat(objs)` | Many-to-many join expansion; timezone-aware `DatetimeIndex` / `PeriodIndex` / `Timedelta` |
 | Interop: direct `pd.DataFrame` / `pd.Series` arguments in `@par.jit`, `from_pandas()`, `to_pandas()` (Arrow on pandas 3+, nullable `ExtensionArray`/string/NumPy adapter on pandas 2.x) | `pivot` / `pivot_table` / `melt` / `stack`, custom Python UDFs in `rolling`/`apply(axis=1)` |
 
 Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and

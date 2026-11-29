@@ -986,8 +986,8 @@ def test_pr124_audit_regressions():
   )
   ewm_out = masked_ewm(ms)
   assert isinstance(ewm_out.values, pa_pk.MaskedArray)
-  np.testing.assert_array_equal(ewm_out.values.valid, [True, False, True])
-  np.testing.assert_allclose(ewm_out.dropna().values, [10.0, 15.0])
+  np.testing.assert_array_equal(ewm_out.values.valid, [True, True, True])
+  np.testing.assert_allclose(ewm_out.values.data, [10.0, 10.0, 15.0])
 
   # #3: DataFrame.merge() null right key with same masked payload must NOT shadow valid right key
   l_df = ppd.DataFrame.from_dict({"k": np.array([0, 1], dtype=np.int64)})
@@ -1117,3 +1117,269 @@ def test_pr124_audit_regressions():
 
   with pytest.raises(par.UnsupportedError):
     bad_device_series(sf)
+
+
+def test_pandas_v112_expanded_ops_str_ewm_expanding_groupby_asof_cut():
+  # 1. StringAccessor (dense & nullable)
+  raw_strs = ["dept_01", "dept_04", "sales_04", "Dept_04", "x", ""]
+  rag = par.RaggedArray.from_sequences([np.frombuffer(x.encode(), dtype=np.uint8) for x in raw_strs])
+  s_str = ppd.Series(rag, "label")
+  s_str_null = ppd.Series(
+    pa_pk.MaskedArray(rag, np.array([True, True, False, True, True, True], dtype=np.bool_)),
+    "label",
+  )
+
+  @par.jit
+  def str_pipe(s, sn):
+    return (
+      s.str.len().values,
+      s.str.startswith("dept_").values,
+      s.str.endswith("_04").values,
+      s.str.contains("04").values,
+      s.str.upper().values,
+      s.str.lower().values,
+      sn.str.len().values,
+      sn.str.startswith("dept_").values,
+    )
+
+  lens, sw, ew, ct, up, lo, n_lens, n_sw = str_pipe(s_str, s_str_null)
+  np.testing.assert_array_equal(lens, [len(x) for x in raw_strs])
+  np.testing.assert_array_equal(sw, [x.startswith("dept_") for x in raw_strs])
+  np.testing.assert_array_equal(ew, [x.endswith("_04") for x in raw_strs])
+  np.testing.assert_array_equal(ct, ["04" in x for x in raw_strs])
+  assert [bytes(up[i]).decode() for i in range(len(up))] == [x.upper() for x in raw_strs]
+  assert [bytes(lo[i]).decode() for i in range(len(lo))] == [x.lower() for x in raw_strs]
+  np.testing.assert_array_equal(n_lens.valid, [True, True, False, True, True, True])
+  np.testing.assert_array_equal(n_sw.valid, [True, True, False, True, True, True])
+
+  # 2. EWM (span/halflife/com, mean/var/std) + Expanding
+  rng = np.random.default_rng(7)
+  arr = rng.normal(10.0, 3.0, size=32)
+
+  @par.jit
+  def win_pipe(s):
+    return (
+      s.ewm(span=9).mean().values,
+      s.ewm(span=9).var(bias=False).values,
+      s.ewm(span=9).std(bias=False).values,
+      s.ewm(halflife=4.0).mean().values,
+      s.ewm(com=4.0).mean().values,
+      s.expanding().sum().values,
+      s.expanding().mean().values,
+      s.expanding(min_periods=3).mean().values,
+      s.expanding().min().values,
+      s.expanding().max().values,
+    )
+
+  ewm_m, ewm_v, ewm_s, ewm_hl, ewm_com, exp_sum, exp_mean, exp_mp3, exp_min, exp_max = win_pipe(ppd.Series(arr, "x"))
+  assert np.isnan(ewm_v[0]) and np.all(ewm_v[1:] >= 0.0)
+  np.testing.assert_allclose(ewm_s[1:], np.sqrt(ewm_v[1:]), rtol=1e-12)
+  assert np.isfinite(ewm_hl).all() and np.isfinite(ewm_com).all() and np.isfinite(ewm_m).all()
+  np.testing.assert_allclose(exp_sum, np.cumsum(arr))
+  np.testing.assert_allclose(exp_mean, np.cumsum(arr) / np.arange(1, len(arr) + 1))
+  assert np.isnan(exp_mp3[0]) and np.isnan(exp_mp3[1])
+  np.testing.assert_allclose(exp_mp3[2:], exp_mean[2:])
+  np.testing.assert_allclose(exp_min, np.minimum.accumulate(arr))
+  np.testing.assert_allclose(exp_max, np.maximum.accumulate(arr))
+
+  # 3. Series between, where, mask, map, rank (average/min/max/first), **, //, %, ffill, bfill
+  @par.jit
+  def series_ops(s, m, ties):
+    return (
+      s.between(2.0, 5.0).values,
+      s.where(s > 3.0, -1.0).values,
+      s.mask(s > 3.0, -1.0).values,
+      s.map(lambda x: x * 2.0 + 1.0).values,
+      ties.rank("average").values,
+      ties.rank("min").values,
+      ties.rank("max").values,
+      ties.rank("first").values,
+      (s**2).values,
+      (s // 2.0).values,
+      (s % 2.0).values,
+      m.ffill().values,
+      m.bfill().values,
+    )
+
+  vals = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  m_vals = pa_pk.MaskedArray(
+    np.array([0.0, 10.0, 0.0, 0.0, 20.0, 0.0]),
+    np.array([False, True, False, False, True, False]),
+  )
+  ties = np.array([3.0, 1.0, 2.0, 2.0, 5.0, 2.0])
+  btw, wh, msk, mp, r_avg, r_min, r_max, r_fst, pw, fdiv, modv, ff, bf = series_ops(
+    ppd.Series(vals, "v"), ppd.Series(m_vals, "m"), ppd.Series(ties, "t")
+  )
+  np.testing.assert_array_equal(btw, [False, True, True, True, True, False])
+  np.testing.assert_allclose(wh, [-1.0, -1.0, -1.0, 4.0, 5.0, 6.0])
+  np.testing.assert_allclose(msk, [1.0, 2.0, 3.0, -1.0, -1.0, -1.0])
+  np.testing.assert_allclose(mp, vals * 2.0 + 1.0)
+  np.testing.assert_allclose(r_avg, [5.0, 1.0, 3.0, 3.0, 6.0, 3.0])
+  np.testing.assert_allclose(r_min, [5.0, 1.0, 2.0, 2.0, 6.0, 2.0])
+  np.testing.assert_allclose(r_max, [5.0, 1.0, 4.0, 4.0, 6.0, 4.0])
+  np.testing.assert_allclose(r_fst, [5.0, 1.0, 2.0, 3.0, 6.0, 4.0])
+  np.testing.assert_allclose(pw, vals**2)
+  np.testing.assert_allclose(fdiv, vals // 2.0)
+  np.testing.assert_allclose(modv, vals % 2.0)
+  np.testing.assert_array_equal(ff.valid, [False, True, True, True, True, True])
+  np.testing.assert_allclose(ff.data[1:], [10.0, 10.0, 10.0, 20.0, 20.0])
+  np.testing.assert_array_equal(bf.valid, [True, True, True, True, True, False])
+  np.testing.assert_allclose(bf.data[:5], [10.0, 10.0, 20.0, 20.0, 20.0])
+
+  # 4. DataFrame dict construction in Python & @par.jit, loc, drop_duplicates, shape, SeriesGroupBy, multi-key groupby
+  df = ppd.DataFrame(
+    {
+      "dept": np.array([2, 0, 2, 1, 0, 2], dtype=np.int64),
+      "region": np.array([10, 20, 10, 10, 10, 20], dtype=np.int64),
+      "salary": np.array([100.0, 40.0, 120.0, 60.0, 80.0, 140.0]),
+    }
+  )
+
+  @par.jit
+  def df_and_gb(frame):
+    built = ppd.DataFrame({"dept": frame["dept"], "salary": frame["salary"] * 2.0})
+    sg = frame.groupby("dept")["salary"].agg(["sum", "mean", "count"])
+    mk = frame.groupby(["dept", "region"]).agg({"salary": ["sum", "mean", "count"]})
+    sub = frame.loc[frame["salary"] > 50.0, ["dept", "salary"]]
+    dedup = frame.drop_duplicates(subset=["dept"])
+    nr, nc = built.copy().shape
+    return sg.table, mk.table, sub.table, dedup.table, nr, nc
+
+  sg_t, mk_t, sub_t, dedup_t, nr, nc = df_and_gb(df)
+  assert nr == 6 and nc == 2
+  np.testing.assert_allclose(sg_t.columns["sum"], [120.0, 60.0, 360.0])
+  np.testing.assert_array_equal(mk_t.columns["dept"], [0, 0, 1, 2, 2])
+  np.testing.assert_array_equal(mk_t.columns["region"], [10, 20, 10, 10, 20])
+  np.testing.assert_allclose(mk_t.columns["salary_sum"], [80.0, 40.0, 60.0, 220.0, 140.0])
+  assert len(sub_t.columns["salary"]) == 5
+  assert len(dedup_t.columns["dept"]) == 3
+
+  # 5. merge_asof (backward, forward, nearest, empty right) + cut (right=True/False)
+  left = ppd.DataFrame({"ts": np.array([1, 5, 10, 15, 25], dtype=np.int64), "qty": np.array([1, 2, 3, 4, 5])})
+  right = ppd.DataFrame({"ts": np.array([3, 10, 20], dtype=np.int64), "px": np.array([30.0, 100.0, 200.0])})
+  empty_r = ppd.DataFrame({"ts": np.empty(0, dtype=np.int64), "px": np.empty(0, dtype=np.float64)})
+
+  @par.jit
+  def asof_and_cut(l_df, r_df, er_df, x, bins):
+    b = ppd.merge_asof(l_df, r_df, on="ts", direction="backward")
+    f = ppd.merge_asof(l_df, r_df, on="ts", direction="forward")
+    n = ppd.merge_asof(l_df, r_df, on="ts", direction="nearest")
+    e = ppd.merge_asof(l_df, er_df, on="ts", direction="backward")
+    c_r = ppd.cut(x, bins, right=True)
+    c_l = ppd.cut(x, bins, right=False)
+    return b.table, f.table, n.table, e.table, c_r.values, c_l.values
+
+  b_t, f_t, n_t, e_t, cr, cl = asof_and_cut(
+    left, right, empty_r, ppd.Series(np.array([-1.0, 0.0, 0.5, 1.0, 2.5, 3.0, 4.0])), np.array([0.0, 1.0, 3.0])
+  )
+  np.testing.assert_array_equal(b_t.columns["px"].valid, [False, True, True, True, True])
+  np.testing.assert_allclose(b_t.columns["px"].data[1:], [30.0, 100.0, 100.0, 200.0])
+  np.testing.assert_array_equal(f_t.columns["px"].valid, [True, True, True, True, False])
+  np.testing.assert_allclose(f_t.columns["px"].data[:4], [30.0, 100.0, 100.0, 200.0])
+  np.testing.assert_allclose(n_t.columns["px"].data, [30.0, 30.0, 100.0, 100.0, 200.0])
+  assert not np.any(e_t.columns["px"].valid)
+  np.testing.assert_array_equal(cr.valid, [False, False, True, True, True, True, False])
+  np.testing.assert_array_equal(cr.data[cr.valid], [0, 0, 1, 1])
+  np.testing.assert_array_equal(cl.valid, [False, True, True, True, True, False, False])
+  np.testing.assert_array_equal(cl.data[cl.valid], [0, 0, 1, 1])
+
+
+def test_pandas_v112_review_edge_cases():
+  # 1. MaskedArray **, //, % and Series.where with NaN / MaskedArray other
+  ms = ppd.Series(
+    pa_pk.MaskedArray(np.array([2.0, 5.0, 7.0, 9.0]), np.array([True, False, True, True], dtype=np.bool_)),
+    "m",
+  )
+  ds = ppd.Series(np.array([1.0, 2.0, 3.0, 4.0]), "d")
+
+  @par.jit
+  def masked_arith_and_where(s_m, s_d):
+    p = s_m**2.0
+    fd = s_m // 2.0
+    md = s_m % 2.0
+    w_nan = s_m.where(s_m > 3.0)
+    w_dm = s_d.where(s_d > 2.0, s_m)
+    return p.values, fd.values, md.values, w_nan.values, w_dm.values
+
+  p, fd, md, w_nan, w_dm = masked_arith_and_where(ms, ds)
+  np.testing.assert_array_equal(p.valid, [True, False, True, True])
+  np.testing.assert_allclose(p.data[p.valid], [4.0, 49.0, 81.0])
+  np.testing.assert_allclose(fd.data[fd.valid], [1.0, 3.0, 4.0])
+  np.testing.assert_allclose(md.data[md.valid], [0.0, 1.0, 1.0])
+  np.testing.assert_array_equal(w_nan.valid, [False, False, True, True])
+  np.testing.assert_array_equal(w_dm.valid, [True, False, True, True])
+  np.testing.assert_allclose(w_dm.data[w_dm.valid], [2.0, 3.0, 4.0])
+
+  # 2. Expanding & EWM with interior nulls and min_periods
+  @par.jit
+  def masked_win(s_m):
+    return (
+      s_m.expanding(1).sum().values,
+      s_m.expanding(2).sum().values,
+      s_m.expanding(1).min().values,
+      s_m.ewm(alpha=0.5).mean().values,
+      s_m.ewm(alpha=0.5).var(bias=False).values,
+    )
+
+  s_gap = ppd.Series(
+    pa_pk.MaskedArray(np.array([0.0, 1.0, 2.0, 99.0, 4.0]), np.array([False, True, True, False, True], dtype=np.bool_))
+  )
+  es1, es2, emn, emean, evar = masked_win(s_gap)
+  np.testing.assert_array_equal(es1.valid, [False, True, True, True, True])
+  np.testing.assert_allclose(es1.data[1:], [1.0, 3.0, 3.0, 7.0])
+  np.testing.assert_array_equal(es2.valid, [False, False, True, True, True])
+  np.testing.assert_allclose(emn.data[1:], [1.0, 1.0, 1.0, 1.0])
+  np.testing.assert_array_equal(emean.valid, [False, True, True, True, True])
+  np.testing.assert_allclose(emean.data[1:], [1.0, 1.5, 1.5, 2.75])
+  np.testing.assert_array_equal(evar.valid, [False, False, True, True, True])
+
+  # 3. Series.rank with dense float NaNs & descending first-tie order
+  @par.jit
+  def rank_edge(sf, si):
+    return sf.rank().values, si.rank(method="first", ascending=False).values
+
+  rf, ri = rank_edge(
+    ppd.Series(np.array([3.0, np.nan, 1.0, 2.0])),
+    ppd.Series(np.array([10, 20, 20, 30], dtype=np.int64)),
+  )
+  np.testing.assert_allclose(rf, [3.0, np.nan, 1.0, 2.0], equal_nan=True)
+  np.testing.assert_allclose(ri, [4.0, 2.0, 3.0, 1.0])
+
+  # 4. DataFrame dict with Python lists, drop_duplicates multi-col + MaskedArray + NaN, SeriesGroupBy.agg(str), merge_asof masked right
+  df_list = ppd.DataFrame({"a": [1, 1, 2], "b": [10, 20, 10]})
+  assert df_list["a"].sum() == 4
+  dd_multi = df_list.drop_duplicates(subset=["a", "b"])
+  assert len(dd_multi) == 3
+  assert len(df_list.drop_duplicates(subset=["a"])) == 2
+
+  df_null = ppd.DataFrame(
+    {
+      "k": pa_pk.MaskedArray(np.array([0, 0, 5], dtype=np.int64), np.array([False, True, True], dtype=np.bool_)),
+      "v": np.array([1.0, 2.0, 3.0]),
+    }
+  )
+
+  @par.jit
+  def dd_and_sgb_str(d_null, d_f, r_masked, l_df):
+    dn = d_null.drop_duplicates(subset=["k"])
+    df_dedup = d_f.drop_duplicates(subset=["x"])
+    s_agg = d_f.groupby("g")["y"].agg("sum")
+    asof_m = ppd.merge_asof(l_df, r_masked, on="ts", direction="backward")
+    return dn.table, df_dedup.table, s_agg.values, asof_m.table
+
+  df_nan = ppd.DataFrame(
+    {"x": np.array([1.0, np.nan, np.nan, 1.0]), "g": np.array([0, 0, 1, 1], dtype=np.int64), "y": np.ones(4)}
+  )
+  r_m = ppd.DataFrame(
+    {
+      "ts": pa_pk.MaskedArray(np.array([1, 5, 10], dtype=np.int64), np.array([False, True, True], dtype=np.bool_)),
+      "px": np.array([999.0, 50.0, 100.0]),
+    }
+  )
+  l_m = ppd.DataFrame({"ts": np.array([2, 6, 12], dtype=np.int64)})
+  dn_t, df_t, s_agg_v, am_t = dd_and_sgb_str(df_null, df_nan, r_m, l_m)
+  assert len(dn_t) == 3  # NULL, 0, and 5 are all distinct!
+  assert len(df_t) == 2  # 1.0 and NaN (only first NaN kept)
+  np.testing.assert_allclose(s_agg_v, [2.0, 2.0])
+  np.testing.assert_array_equal(am_t.columns["px"].valid, [False, True, True])
+  np.testing.assert_allclose(am_t.columns["px"].data[1:], [50.0, 100.0])

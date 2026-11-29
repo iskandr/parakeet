@@ -219,25 +219,44 @@ def f(x):
 
 ---
 
-## Objects, `par.nn.Module`, and records
+## Objects, `@par.record`, `par.nn.Module`, and records {#objects-parnnmodule-and-records}
 
 `NamedTuple`s, `@dataclass`es (frozen or non-frozen), fixed string-key `dict`s,
-and ordinary Python classes inheriting from `par.nn.Module` (or setting
-`__parakeet_record__ = True`) can cross the `@par.jit` boundary and hold
-arrays, scalars, static metadata, or nested records.
+and ordinary Python classes decorated with `@par.record` (or inheriting from
+`par.nn.Module`, or setting `__parakeet_record__ = True`) can be constructed,
+called, and differentiated inside `@par.jit` as well as passed across the
+Python/`@par.jit` boundary:
 
-* Standard `__init__` runs in Python when constructing the object; inside
-  `@par.jit` and `par.value_and_grad`, Parakeet unpacks `self.__dict__` into a
-  typed compile-time record with zero `PyObject` overhead.
+```python
+@par.record
+class Portfolio:
+  def __init__(self, shares, entry_px, live_px):
+    self.shares = shares
+    self.entry_px = entry_px
+    self.live_px = live_px
+
+  @property
+  def notional(self):
+    return self.shares * self.live_px
+
+  def rebalance(self, scale):
+    self.shares = self.shares * scale
+    return self
+```
+
+* Standard `__init__` runs both in Python and when constructing `@par.record`
+  instances inside `@par.jit` or `par.grad`; Parakeet flattens attributes into
+  a typed compile-time record with zero `PyObject` overhead.
 * Pure methods, `@property`, `@staticmethod`, `@classmethod`, `__call__`,
   `__getitem__`, `__contains__`, `__iter__`, `__len__`, `__abs__`, and
   arithmetic/comparison dunders inline at compile time.
-* Local field updates (`obj.x = v`, `obj.x += v`) functionally rebind the
+* Attribute assignments (`self.x = v`, `obj.x += v`) functionally rebind the
   compile-time record (value semantics, no heap mutation).
 * Returning a record reconstructs its Python type while preserving NumPy view
   semantics for array fields.
 * `par.tree_map` and `par.tree_map_arrays` walk nested tuples, dicts,
-  dataclasses, and `par.nn.Module` trees both in Python and inside `@par.jit`.
+  dataclasses, `@par.record` classes, and `par.nn.Module` trees both in Python
+  and inside `@par.jit`.
 
 ---
 

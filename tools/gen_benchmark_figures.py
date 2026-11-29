@@ -1047,90 +1047,176 @@ def _make_cpu_suite_svgs(
 
 
 def _make_pandas_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
-  p = assets_dir / "pandas-suite-m1pro.json"
-  if not p.exists():
-    return []
-  data = json.loads(p.read_text())
-  reps = data.get("repeats", 11)
-  pd_ver = data.get("pandas") or "N/A"
-  np_ver = data.get("numpy") or "N/A"
-  pd_footer = f"Source: docs/assets/pandas-suite-m1pro.json · Apple M1 Pro (10 cores), pandas {pd_ver}, n={reps}"
-  np_footer = f"Source: docs/assets/pandas-suite-m1pro.json · Apple M1 Pro (10 cores), NumPy {np_ver}, n={reps}"
-  specs = [
-    (
-      "bench-pandas-groupby-m1pro.svg",
-      "groupby_500k",
-      "Filter + GroupBy 4-Agg on Apple M1 Pro (500k rows, 64 groups)",
-      "Fused single-pass scatter (sum, mean, std, count; dense & dynamic keys) vs. eager pandas.",
-      pd_footer,
-      None,
-      "pandas eager",
-    ),
-    (
-      "bench-pandas-join-m1pro.svg",
-      "join_topk_200k",
-      "Left Join + Sort + Top-50 on Apple M1 Pro (200k rows, string col)",
-      "Keyed merge with variable-length string column + nlargest vs. eager pandas.",
-      pd_footer,
-      None,
-      "pandas eager",
-    ),
-    (
-      "bench-pandas-timeseries-m1pro.svg",
-      "timeseries_500k",
-      "Time-Series Rolling + EWM + Returns on Apple M1 Pro (500k rows)",
-      "rolling(20).mean(), parallel ewm(alpha=0.1), pct_change, isin vs. eager pandas.",
-      pd_footer,
-      None,
-      "pandas eager",
-    ),
-    (
-      "bench-pandas-gc-m1pro.svg",
-      "gc_content_10m",
-      "Idiomatic Python GC-Content on Apple M1 Pro (10M DNA bases)",
-      "Set comprehension (ch in {'G','C'}) vs. Alphabet LUT, loop, and NumPy.",
-      np_footer,
-      "Parakeet (1T loop)",
-      "NumPy",
-    ),
-  ]
   outputs: list[tuple[str, str]] = []
-  for fname, key, title, sub, footer, leg_lbl, slt_lbl in specs:
-    if key not in data.get("workloads", {}):
-      continue
-    w_arms = []
-    for name, st in data["workloads"][key]["arms"].items():
-      is_pk = name.startswith("Parakeet")
-      if is_pk and ("1T" in name or "loop" in name):
-        col = PK_LEGACY
-      elif is_pk and ("direct pd." in name or "dynamic keys" in name):
-        col = PK_ALT
-      elif is_pk:
-        col = PK_MAIN
-      elif "NumPy" in name or "pandas" in name.lower():
-        col = BASE_SLATE
-      else:
-        col = BASE_BLUE
-      w_arms.append((name, st["samples_ms"], col, is_pk))
-    w_arms.sort(key=lambda item: median(item[1]))
-    vals = [v for _, s, _, _ in w_arms for v in s]
-    vmin = max(0.2, min(vals) * 0.65)
-    vmax = max(vals) * 1.45
-    outputs.append(
-      (
-        fname,
-        _make_single_dot_svg(
-          title=title,
-          subtitle=sub,
-          footer=footer,
-          arms=w_arms,
-          vmin=vmin,
-          vmax=vmax,
-          legacy_label=leg_lbl,
-          slate_label=slt_lbl,
-        ),
+
+  def _render_suite(json_name: str, hw_label: str, specs: list[tuple]):
+    p = assets_dir / json_name
+    if not p.exists():
+      return
+    data = json.loads(p.read_text())
+    reps = data.get("repeats", 11)
+    pd_ver = data.get("pandas") or "N/A"
+    np_ver = data.get("numpy") or "N/A"
+    pd_footer = f"Source: docs/assets/{json_name} · {hw_label}, pandas {pd_ver}, n={reps}"
+    np_footer = f"Source: docs/assets/{json_name} · {hw_label}, NumPy {np_ver}, n={reps}"
+    for fname, key, title, sub, is_np, leg_lbl, slt_lbl in specs:
+      if key not in data.get("workloads", {}):
+        continue
+      w_arms = []
+      for name, st in data["workloads"][key]["arms"].items():
+        is_pk = name.startswith("Parakeet")
+        if is_pk and ("1T" in name or "loop" in name):
+          col = PK_LEGACY
+        elif is_pk and ("direct pd." in name or "dynamic keys" in name):
+          col = PK_ALT
+        elif is_pk:
+          col = PK_MAIN
+        elif "NumPy" in name or "pandas" in name.lower() or "Python class" in name:
+          col = BASE_SLATE
+        else:
+          col = BASE_BLUE
+        w_arms.append((name, st["samples_ms"], col, is_pk))
+      w_arms.sort(key=lambda item: median(item[1]))
+      vals = [v for _, s, _, _ in w_arms for v in s]
+      vmin = max(0.08, min(vals) * 0.65)
+      vmax = max(vals) * 1.45
+      outputs.append(
+        (
+          fname,
+          _make_single_dot_svg(
+            title=title,
+            subtitle=sub,
+            footer=np_footer if is_np else pd_footer,
+            arms=w_arms,
+            vmin=vmin,
+            vmax=vmax,
+            legacy_label=leg_lbl,
+            slate_label=slt_lbl,
+          ),
+        )
       )
-    )
+
+  _render_suite(
+    "pandas-suite-m1pro.json",
+    "Apple M1 Pro (10 cores)",
+    [
+      (
+        "bench-pandas-groupby-m1pro.svg",
+        "groupby_500k",
+        "Filter + GroupBy 4-Agg on Apple M1 Pro (500k rows, 64 groups)",
+        "Fused single-pass scatter (sum, mean, std, count; dense, SeriesGroupBy & dynamic keys) vs. eager pandas.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-join-m1pro.svg",
+        "join_topk_200k",
+        "Left Join + Sort + Top-50 on Apple M1 Pro (200k rows, string col)",
+        "Keyed merge with variable-length string column + nlargest vs. eager pandas.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-timeseries-m1pro.svg",
+        "timeseries_500k",
+        "Time-Series Rolling + EWM + Returns on Apple M1 Pro (500k rows)",
+        "rolling(20).mean(), parallel ewm(alpha=0.1), pct_change, isin vs. eager pandas.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-gc-m1pro.svg",
+        "gc_content_10m",
+        "Idiomatic Python GC-Content on Apple M1 Pro (10M DNA bases)",
+        "Set comprehension (ch in {'G','C'}) vs. Alphabet LUT, loop, and NumPy.",
+        True,
+        "Parakeet (1T loop)",
+        "NumPy",
+      ),
+    ],
+  )
+
+  _render_suite(
+    "colab-epyc24-pandas.json",
+    "Colab 24-core AMD EPYC 7B13",
+    [
+      (
+        "bench-pandas-groupby-epyc24.svg",
+        "groupby_500k",
+        "Filter + GroupBy 4-Agg on 24-core EPYC (500k rows, 64 groups)",
+        "Fused single-pass scatter (NumPy, dense keys, SeriesGroupBy .agg, dynamic keys) vs. eager pandas.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-multikey-epyc24.svg",
+        "multikey_groupby_500k",
+        "Multi-Key GroupBy on 24-core EPYC (500k rows, 512 groups)",
+        "Two-key groupby(['dept','region']) radix sort-encode vs. pandas C hash table.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-asof-epyc24.svg",
+        "merge_asof_200k",
+        "merge_asof Backward Join on 24-core EPYC (200k x 200k)",
+        "Sorted timestamp backward quote lookup + slippage calculation vs. pd.merge_asof.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-ewm-epyc24.svg",
+        "ewm_expanding_500k",
+        "EWM(span=19) Mean/Std + Expanding on 24-core EPYC (500k rows)",
+        "Parallel affine scan ewm(span=19).mean(), compiled ewm.std(), and expanding().{mean,max} vs. eager pandas.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-str-epyc24.svg",
+        "string_ops_200k",
+        "String .str Pipeline on 24-core EPYC (200k rows, 4 ops)",
+        "s.str.{len,startswith,contains,upper} over RaggedArray[uint8] vs. pandas pyarrow & object strings.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-clean-rank-epyc24.svg",
+        "clean_rank_200k",
+        "Clean + Clip + Between + Rank on 24-core EPYC (200k rows, 10% nulls)",
+        "ffill().fillna(0) + clip + between + average-tie rank() vs. eager pandas.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-cut-epyc24.svg",
+        "cut_groupby_500k",
+        "cut Binning + GroupBy on 24-core EPYC (500k rows, 10 bins)",
+        "ppd.cut(score, bins) + groupby('bin') mean & count vs. pd.cut + groupby.",
+        False,
+        None,
+        "pandas eager",
+      ),
+      (
+        "bench-pandas-record-epyc24.svg",
+        "record_portfolio_500k",
+        "@par.record Portfolio Class on 24-core EPYC (500k positions)",
+        "Regular Python class (__init__, @property, methods) compiled via @par.record vs. eager Python + NumPy.",
+        True,
+        None,
+        "Python + NumPy",
+      ),
+    ],
+  )
   return outputs
 
 
