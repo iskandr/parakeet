@@ -318,17 +318,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="../release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -710,34 +711,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -802,7 +775,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -818,7 +791,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1391,9 +1364,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1407,7 +1396,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -2083,30 +2172,21 @@ blocking schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 10.</strong> <code>IndexTile</code>: partitions outputs into parallel tiles and streams K-strips through fast on-chip L1 cache or GPU shared memory.</figcaption>
 </figure>
-<figure>
-  <img alt="Vertical, filter-reduce, and sibling fusion collapse memory passes" src="../assets/diag-fusion.svg" />
-<br />
-<figcaption><strong>Figure 11.</strong> Algebraic fusion collapses vertical chains, boolean filter-reductions, and sibling passes into single-pass loops with zero intermediate allocations.</figcaption>
-</figure>
 <hr />
 <h2 id="worked-end-to-end-compilation-walkthroughs">Worked compilation walkthroughs<a class="headerlink" href="#worked-end-to-end-compilation-walkthroughs" title="Permanent link">&para;</a></h2>
 <p>Each walkthrough below starts from ordinary Python/NumPy and shows the exact
-compiled schedule Parakeet produces. (To inspect raw SSA loop IR, see
-<a href="../internals/#lowered-ir">Compiler architecture: Lowered IR</a>.)</p>
+compiled schedule Parakeet produces. (See <a href="../algebra/">Algebraic optimization</a>
+for the fusion and tiling diagrams, and <a href="../internals/#lowered-ir">Compiler architecture: Lowered IR</a>
+for raw SSA loop IR.)</p>
 <h3 id="walkthrough-attention">1. Causal self-attention (<code>O(T²)</code> NumPy → <code>O(T)</code> tiled kernel)<a class="headerlink" href="#walkthrough-attention" title="Permanent link">&para;</a></h3>
 <p>Start from four lines of ordinary NumPy:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">causal_attention</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">):</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>  <span class="n">causal</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">imap</span><span class="p">(</span><span class="k">lambda</span> <span class="n">i</span><span class="p">,</span> <span class="n">j</span><span class="p">:</span> <span class="n">i</span> <span class="o">&gt;=</span> <span class="n">j</span><span class="p">,</span> <span class="p">(</span><span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">k</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>  <span class="n">s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">causal</span><span class="p">,</span> <span class="p">(</span><span class="n">q</span> <span class="o">@</span> <span class="n">k</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">*</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mf">0.125</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="o">-</span><span class="mf">1e9</span><span class="p">))</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>  <span class="n">s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">causal</span><span class="p">,</span> <span class="p">(</span><span class="n">q</span> <span class="o">@</span> <span class="n">k</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">*</span> <span class="mf">0.125</span><span class="p">,</span> <span class="o">-</span><span class="mf">1e9</span><span class="p">)</span>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>  <span class="n">e</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">s</span> <span class="o">-</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">s</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdims</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>  <span class="k">return</span> <span class="p">(</span><span class="n">e</span> <span class="o">/</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">e</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdims</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span> <span class="o">@</span> <span class="n">v</span>
 </code></pre></div>
-<figure>
-  <img alt="Causal attention compiled from 3 O(T^2) buffers to 1 tiled kernel with affine mask pruning" src="../assets/diag-attention-tiling.svg" />
-<br />
-<figcaption><strong>Figure 12.</strong> Causal attention compiled from naive NumPy into a single monoidally tiled kernel with affine tile-interval block skipping.</figcaption>
-</figure>
 <p>Three general passes transform this function:</p>
 <ol>
 <li><strong>Indexification &amp; delayed fusion</strong> fold <code>causal</code>, <code>* 0.125</code>, and <code>np.where</code>
@@ -2170,14 +2250,9 @@ compiled schedule Parakeet produces. (To inspect raw SSA loop IR, see
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">nearest</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">):</span>
 <a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  <span class="n">delta</span> <span class="o">=</span> <span class="n">x</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">y</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>  <span class="n">d2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mi">2</span><span class="p">),</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>  <span class="n">d2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="mi">2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
 <a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">d2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
 </code></pre></div>
-<figure>
-  <img alt="Exact 1-NN streams 16x128 score tiles in L1/SRAM with left-to-right ordered carry merge" src="../assets/diag-pairwise-1nn.svg" />
-<br />
-<figcaption><strong>Figure 13.</strong> Exact 1-NN pairwise fold tiling streams 16×128 score tiles in L1/SRAM with ordered carry merges, eliminating the Q×R distance matrix.</figcaption>
-</figure>
 <p><a href="#what-the-index-prefix-means">Indexification</a> turns the 3D broadcast <code>delta</code>
 and squared sum <code>d2</code> directly into index expressions inside <code>argmin</code>, eliminating
 both the <code>(Q, R, D)</code> difference tensor and <code>(Q, R)</code> distance matrix.

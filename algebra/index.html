@@ -318,17 +318,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="../release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -710,34 +711,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -802,7 +775,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -818,7 +791,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1347,9 +1320,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1363,7 +1352,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -2168,12 +2257,12 @@ classify every tile before loading data:</p>
 <div class="pk-xform-col pk-xform-col--after">
 <div class="pk-xform-title">TileInterval classification <span class="pk-xform-badge">skip empty · branchless interior</span></div>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">for</span> <span class="n">j0</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">BN</span><span class="p">):</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">&gt;</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>  <span class="c1"># always false -&gt; skip tile</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">&gt;</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>     <span class="c1"># always false -&gt; skip tile</span>
 <a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="k">continue</span>
 <a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>  <span class="n">load</span><span class="p">(</span><span class="n">K</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">],</span> <span class="n">V</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">])</span>
-<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">&lt;=</span> <span class="n">i0</span><span class="p">:</span>  <span class="c1"># always true  -&gt; branchless inner loop</span>
+<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">&lt;=</span> <span class="n">i0</span><span class="p">:</span>    <span class="c1"># always true -&gt; branchless inner loop</span>
 <a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">accumulate_branchless</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">,</span> <span class="n">V</span><span class="p">)</span>
-<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>  <span class="k">else</span><span class="p">:</span>  <span class="c1"># diagonal tile -&gt; per-element mask</span>
+<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>  <span class="k">else</span><span class="p">:</span>                    <span class="c1"># diagonal tile -&gt; per-element mask</span>
 <a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>    <span class="n">accumulate_masked</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">,</span> <span class="n">V</span><span class="p">)</span>
 </code></pre></div>
 </div>

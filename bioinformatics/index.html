@@ -316,17 +316,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="../release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -700,34 +701,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -787,7 +760,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -803,7 +776,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1275,9 +1248,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1291,7 +1280,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -1732,10 +1821,10 @@ tuples into one parallel pass:</p>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">encode_canonical_kmers_and_gc</span><span class="p">(</span><span class="n">reads</span><span class="p">,</span> <span class="n">quals</span><span class="p">,</span> <span class="n">k</span><span class="p">):</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="sd">"""Encode ASCII DNA reads (``list[str]`` or ``(N, L)`` uint8) into:</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="sd">  - canonical 2-bit k-mers ``(N, L - k + 1)`` uint64  [min(fwd, revcomp)]</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="sd">  - per-read GC fraction ``(N,)`` float32</span>
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="sd">  - per-read mean Phred quality ``(N,)`` float32</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="sd">"""Encode ASCII DNA reads (list[str] or (N, L) uint8) into:</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="sd">  - canonical 2-bit k-mers (N, L - k + 1) uint64 [min(fwd, revcomp)]</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="sd">  - per-read GC fraction (N,) float32</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="sd">  - per-read mean Phred quality (N,) float32</span>
 <a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="sd">  """</span>
 <a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>  <span class="n">mask</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">np</span><span class="o">.</span><span class="n">uint64</span><span class="p">(</span><span class="mi">0</span><span class="p">))</span> <span class="o">&gt;&gt;</span> <span class="n">np</span><span class="o">.</span><span class="n">uint64</span><span class="p">(</span><span class="mi">64</span> <span class="o">-</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">k</span><span class="p">)</span>
 <a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>  <span class="n">rev_shift</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">uint64</span><span class="p">(</span><span class="mi">2</span> <span class="o">*</span> <span class="p">(</span><span class="n">k</span> <span class="o">-</span> <span class="mi">1</span><span class="p">))</span>
@@ -1841,8 +1930,8 @@ most naive broadcasting expression to packed 64-bit POPCNT:</p>
 <a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanimoto_nearest_hit_numpy</span><span class="p">(</span><span class="n">queries_bits</span><span class="p">,</span> <span class="n">library_bits</span><span class="p">):</span>
 <a id="__codelineno-3-26" name="__codelineno-3-26" href="#__codelineno-3-26"></a><span class="w">  </span><span class="sd">"""Naive broadcasting NumPy Tanimoto 1-NN over unpacked boolean/uint8 fingerprints.</span>
 <a id="__codelineno-3-27" name="__codelineno-3-27" href="#__codelineno-3-27"></a>
-<a id="__codelineno-3-28" name="__codelineno-3-28" href="#__codelineno-3-28"></a><span class="sd">  Zero bit-packing or ``par.popcount``: expresses intersection / union directly</span>
-<a id="__codelineno-3-29" name="__codelineno-3-29" href="#__codelineno-3-29"></a><span class="sd">  via NumPy broadcasting over ``(N, B)`` and ``(M, B)`` bit arrays.</span>
+<a id="__codelineno-3-28" name="__codelineno-3-28" href="#__codelineno-3-28"></a><span class="sd">  Zero bit-packing or par.popcount: expresses intersection / union directly</span>
+<a id="__codelineno-3-29" name="__codelineno-3-29" href="#__codelineno-3-29"></a><span class="sd">  via NumPy broadcasting over (N, B) and (M, B) bit arrays.</span>
 <a id="__codelineno-3-30" name="__codelineno-3-30" href="#__codelineno-3-30"></a><span class="sd">  """</span>
 <a id="__codelineno-3-31" name="__codelineno-3-31" href="#__codelineno-3-31"></a>  <span class="n">q</span> <span class="o">=</span> <span class="n">queries_bits</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span>
 <a id="__codelineno-3-32" name="__codelineno-3-32" href="#__codelineno-3-32"></a>  <span class="n">lib</span> <span class="o">=</span> <span class="n">library_bits</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
@@ -1854,7 +1943,7 @@ most naive broadcasting expression to packed 64-bit POPCNT:</p>
 <a id="__codelineno-3-38" name="__codelineno-3-38" href="#__codelineno-3-38"></a>
 <a id="__codelineno-3-39" name="__codelineno-3-39" href="#__codelineno-3-39"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-3-40" name="__codelineno-3-40" href="#__codelineno-3-40"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanimoto_nearest_hit_loop</span><span class="p">(</span><span class="n">queries</span><span class="p">,</span> <span class="n">library</span><span class="p">):</span>
-<a id="__codelineno-3-41" name="__codelineno-3-41" href="#__codelineno-3-41"></a><span class="w">  </span><span class="sd">"""Naive nested loop over packed uint64 fingerprints using ``par.popcount``."""</span>
+<a id="__codelineno-3-41" name="__codelineno-3-41" href="#__codelineno-3-41"></a><span class="w">  </span><span class="sd">"""Naive nested loop over packed uint64 fingerprints using par.popcount."""</span>
 <a id="__codelineno-3-42" name="__codelineno-3-42" href="#__codelineno-3-42"></a>  <span class="n">nq</span><span class="p">,</span> <span class="n">nw</span> <span class="o">=</span> <span class="n">queries</span><span class="o">.</span><span class="n">shape</span>
 <a id="__codelineno-3-43" name="__codelineno-3-43" href="#__codelineno-3-43"></a>  <span class="n">nl</span> <span class="o">=</span> <span class="n">library</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
 <a id="__codelineno-3-44" name="__codelineno-3-44" href="#__codelineno-3-44"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="n">nq</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
@@ -2032,11 +2121,13 @@ work overlaps cleanly with compute:</p>
   uncompressed sizes, <a href="https://github.com/iskandr/parakeet/blob/master/examples/bgzf_and_streaming_io.py"><code>examples/bgzf_and_streaming_io.py</code></a>
   compiles a full RFC-1951 DEFLATE inflater across all blocks in parallel. On
   20,000 FASTQ reads (6.31 MB raw, 97 blocks, Apple M1 Pro):</li>
-<li><strong>Raw inflate:</strong> Python <code>gzip</code> (1T) <strong>226 MB/s</strong> vs. Parakeet BGZF 1T
-    <strong>203 MB/s</strong> vs. Parakeet BGZF multicore <strong>1,579 MB/s</strong> (<strong>7.0×</strong>).</li>
-<li><strong>Decompress + FASTQ QC:</strong> sequential <code>gzip</code> + QC <strong>168 MB/s</strong> vs.
-    overlapped double-buffered <code>zlib</code> + QC <strong>341 MB/s</strong> (<strong>2.0×</strong>) vs. Parakeet
-    parallel BGZF + QC <strong>906 MB/s</strong> (<strong>5.4×</strong>).</li>
+<li><strong>Raw inflate:</strong> single-threaded Python <code>gzip</code> reaches <code>226 MB/s</code> (faster
+    than 1-thread Parakeet BGZF at <code>203 MB/s</code>); spreading BGZF blocks across 10
+    CPU cores in Parakeet reaches <code>1,579 MB/s</code> (multi-threaded native codecs
+    such as <code>pigz</code>/<code>bgzip</code>/<code>isal</code> were not benchmarked here).</li>
+<li><strong>Decompress + FASTQ QC:</strong> sequential 1-thread <code>gzip</code> + QC (<code>168 MB/s</code>),
+    overlapped double-buffered <code>zlib</code> + QC (<code>341 MB/s</code>), and 10-core Parakeet
+    BGZF + QC (<code>906 MB/s</code>).</li>
 <li><strong>Use native codecs for single-stream <code>gzip</code>/<code>zstd</code>:</strong> single-stream DEFLATE
   has a serial 32 KiB sliding-window dependency with no data parallelism; feed
   decompressed <code>uint8</code> slabs from <code>isa-l</code>/<code>libdeflate</code>/<code>zstd</code> into Parakeet.</li>

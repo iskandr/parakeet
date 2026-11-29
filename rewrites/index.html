@@ -318,17 +318,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="../release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -710,34 +711,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -802,7 +775,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -818,7 +791,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1258,9 +1231,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1274,7 +1263,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -1608,26 +1697,11 @@
 
 
 <h1 id="rewrite-rules-thesis-lineage">Rewrite rules &amp; thesis lineage<a class="headerlink" href="#rewrite-rules-thesis-lineage" title="Permanent link">&para;</a></h1>
-<p>This reference maps each algebraic rewrite to its compiler pass and shows how
-Parakeet 1.x builds on the original NYU research, first presented in a 2012
-workshop paper on parallel computing
-(<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>,
-USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in the
-<a href="https://vimeo.com/73895275">PyData Boston '13</a> and
-<a href="https://vimeo.com/79556629">PyData NYC '13</a> talks, and formalized in two NYU
-PhD theses:</p>
-<ul>
-<li><strong>[H]</strong> <a href="https://github.com/hielscher">Eric Hielscher</a>,
-  <a href="https://cs.nyu.edu/media/publications/eric_h.pdf"><em>Locality Optimization for Data Parallel Programs</em></a>
-  (NYU, 2013; <a href="https://arxiv.org/abs/1304.1835">arXiv:1304.1835</a>): cache/register
-  tiling and loop interchange over operator trees.</li>
-<li><strong>[R]</strong> <a href="https://rubinsteyn.com/">Alex Rubinsteyn</a>,
-  <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf"><em>Runtime Compilation of Array-Oriented Python Programs</em></a>
-  (NYU, 2014): type specialization, data-parallel operators, and fusion rules.</li>
-</ul>
-<p><em>(For the cohesive conceptual story behind these passes, read
-<a href="../primitives/">Operators &amp; compilation walkthrough</a> and
-<a href="../algebra/">Algebraic optimization</a> first.)</em></p>
+<p>This reference maps each algebraic rewrite to its compiler pass and notes how
+Parakeet 1.x extends the NYU theses of Eric Hielscher (<code>[H]</code>, 2013) and Alex
+Rubinsteyn (<code>[R]</code>, 2014). See <a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
+for full citations and talks, and read <a href="../algebra/">Algebraic optimization</a> for
+the conceptual walkthrough.</p>
 <hr />
 <h2 id="where-rewrites-run">Where rewrites run<a class="headerlink" href="#where-rewrites-run" title="Permanent link">&para;</a></h2>
 <ol>
@@ -1643,31 +1717,28 @@ PhD theses:</p>
 </ol>
 <hr />
 <h2 id="fusion">Fusion rules<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
-<figure>
-  <img alt="Vertical, filter-reduce, and sibling fusion collapse memory passes" src="../assets/diag-fusion.svg" />
-<br />
-<figcaption><strong>Figure 1.</strong> Vertical, filter-reduce, and sibling fusion eliminate intermediate arrays and redundant DRAM passes before loop lowering.</figcaption>
-</figure>
+<p>See <a href="../algebra/#stage-1-classical-fusion-eliminating-temporaries">Algebraic optimization: Stage 1 fusion</a>
+for the memory-pass diagram; the table below gives the exact rewrite patterns.</p>
 <h3 id="producer-consumer-vertical-fusion-r-fig-61">Producer-consumer (vertical) fusion (<code>[R]</code> Fig. 6.1)<a class="headerlink" href="#producer-consumer-vertical-fusion-r-fig-61" title="Permanent link">&para;</a></h3>
 <div class="pk-xform">
 <div class="pk-xform-col pk-xform-col--before">
 <div class="pk-xform-title">Chained operators <span class="pk-xform-badge">separate passes</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">Map</span><span class="p">(</span><span class="n">g</span><span class="p">,</span> <span class="n">Map</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">X</span><span class="p">))</span>  <span class="c1"># np.tanh(x * a) + b</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">Reduce</span><span class="p">(</span><span class="n">g</span><span class="p">,</span> <span class="o">+</span><span class="p">,</span> <span class="n">Map</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">X</span><span class="p">))</span>  <span class="c1"># np.sum(x * x)</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">Scatter</span><span class="p">(</span><span class="o">+</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="n">Map</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">X</span><span class="p">))</span>  <span class="c1"># np.bincount(idx, weights=w * s)</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">Map</span><span class="p">(</span><span class="n">g</span><span class="p">,</span> <span class="n">Scan</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="o">+</span><span class="p">,</span> <span class="n">X</span><span class="p">))</span>  <span class="c1"># np.cumsum(x) * 2 + 1</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">Reduce</span><span class="p">(</span><span class="n">g</span><span class="p">,</span> <span class="o">+</span><span class="p">,</span> <span class="n">Filter</span><span class="p">(</span><span class="n">p</span><span class="p">,</span> <span class="n">X</span><span class="p">))</span>  <span class="c1"># np.sum(x[x &gt; 0])</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="n">Filter</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">Filter</span><span class="p">(</span><span class="n">p</span><span class="p">,</span> <span class="n">X</span><span class="p">))</span>  <span class="c1"># x[x &gt; 0][x[x &gt; 0] &lt; 1]</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>Map(g, Map(f, X))            # np.tanh(x * a) + b
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>Reduce(g, +, Map(f, X))      # np.sum(x * x)
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>Scatter(+, idx, Map(f, X))   # np.bincount(idx, weights=w * s)
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>Map(g, Scan(f, +, X))        # np.cumsum(x) * 2 + 1
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>Reduce(g, +, Filter(p, X))   # np.sum(x[x &gt; 0])
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>Filter(q, Filter(p, X))      # x[x &gt; 0][x[x &gt; 0] &lt; 1]
 </code></pre></div>
 </div>
 <div class="pk-xform-col pk-xform-col--after">
 <div class="pk-xform-title">Fused operator <span class="pk-xform-badge">1 pass · 0 temporaries</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">Map</span><span class="p">(</span><span class="n">g</span> <span class="err">∘</span> <span class="n">f</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># + affine inversion for transpose/slices</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">Reduce</span><span class="p">(</span><span class="n">g</span> <span class="err">∘</span> <span class="n">f</span><span class="p">,</span> <span class="o">+</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">IndexScatter</span><span class="p">(</span><span class="o">+</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="n">f</span><span class="p">)</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="n">IndexScan</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="o">+</span><span class="p">,</span> <span class="n">emit</span><span class="o">=</span><span class="n">g</span><span class="p">)</span>  <span class="c1"># fused into scan's emit block</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="n">FilterReduce</span><span class="p">(</span><span class="n">g</span><span class="p">,</span> <span class="o">+</span><span class="p">,</span> <span class="n">p</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># guarded loop, no index buffer</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="n">Filter</span><span class="p">(</span><span class="n">p</span> <span class="err">∧</span> <span class="n">q</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># single short-circuit compaction</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>Map(g ∘ f, X)                # + affine inversion for transpose/slices
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>Reduce(g ∘ f, +, X)
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>IndexScatter(+, idx, f)
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>IndexScan(f, +, emit=g)      # fused into scan's emit block
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>FilterReduce(g, +, p, X)     # guarded loop, no index buffer
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>Filter(p ∧ q, X)             # single short-circuit compaction
 </code></pre></div>
 </div>
 </div>
@@ -1769,28 +1840,28 @@ and <a href="../algebra/#algebraic-rematerialization">Algebraic rematerializatio
 <div class="pk-xform">
 <div class="pk-xform-col pk-xform-col--before">
 <div class="pk-xform-title">Forward operator</div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">Map</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># elementwise</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">Reduce</span><span class="p">(</span><span class="o">+</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># sum reduction</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">Reduce</span><span class="p">(</span><span class="nb">max</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># max reduction</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">Reduce</span><span class="p">(</span><span class="o">*</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># product reduction</span>
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="n">Scan</span><span class="p">(</span><span class="o">+</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># prefix sum</span>
-<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="n">A</span> <span class="o">@</span> <span class="n">B</span>  <span class="c1"># matrix product</span>
-<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="n">X</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span>  <span class="c1"># gather</span>
-<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="n">n</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="n">v</span><span class="p">)</span>  <span class="c1"># scatter-add</span>
-<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="n">np</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">X</span><span class="p">)</span>  <span class="c1"># sort</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>Map(f, X)                    # elementwise
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>Reduce(+, X)                 # sum reduction
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>Reduce(max, X)               # max reduction
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>Reduce(*, X)                 # product reduction
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>Scan(+, X)                   # prefix sum
+<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>A @ B                        # matrix product
+<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>X[idx]                       # gather
+<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>par.scatter_add(n, idx, v)   # scatter-add
+<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>np.sort(X)                   # sort
 </code></pre></div>
 </div>
 <div class="pk-xform-col pk-xform-col--after">
 <div class="pk-xform-title">Reverse adjoint given output cotangent <code>ȳ</code></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">Map</span><span class="p">(</span><span class="err">∂</span><span class="n">f</span> <span class="o">/</span> <span class="err">∂</span><span class="n">x</span> <span class="o">*</span> <span class="n">ȳ</span><span class="p">,</span> <span class="n">X</span><span class="p">)</span>  <span class="c1"># summed over broadcast axes</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">broadcast</span><span class="p">(</span><span class="n">ȳ</span><span class="p">,</span> <span class="n">X</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">ȳ</span> <span class="o">*</span> <span class="p">(</span><span class="n">X</span> <span class="o">==</span> <span class="n">result</span><span class="p">)</span> <span class="o">/</span> <span class="n">tie_count</span>
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="n">zero_safe</span><span class="p">(</span><span class="n">ȳ</span> <span class="o">*</span> <span class="n">result</span> <span class="o">/</span> <span class="n">X</span><span class="p">)</span>
-<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="n">ReverseScan</span><span class="p">(</span><span class="o">+</span><span class="p">,</span> <span class="n">ȳ</span><span class="p">)</span>
-<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="n">ȳ</span> <span class="o">@</span> <span class="n">B</span><span class="o">.</span><span class="n">T</span><span class="p">,</span> <span class="n">A</span><span class="o">.</span><span class="n">T</span> <span class="o">@</span> <span class="n">ȳ</span>
-<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">X</span><span class="p">),</span> <span class="n">idx</span><span class="p">,</span> <span class="n">ȳ</span><span class="p">)</span>
-<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="n">ȳ</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span>  <span class="c1"># gather</span>
-<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="n">scatter</span><span class="p">(</span><span class="n">ȳ</span><span class="p">,</span> <span class="n">inverse_permutation</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>Map((∂f/∂x) * ȳ, X)          # summed over broadcast axes
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>broadcast(ȳ, X.shape)
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>ȳ * (X == result) / tie_count
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>zero_safe(ȳ * result / X)
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>ReverseScan(+, ȳ)
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>ȳ @ B.T, A.T @ ȳ
+<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>par.scatter_add(len(X), idx, ȳ)
+<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>ȳ[idx]                       # gather
+<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>scatter(ȳ, inverse_permutation)
 </code></pre></div>
 </div>
 </div>

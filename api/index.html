@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/api/">
       
       
-        <link rel="prev" href="../release-benchmarks/">
+        <link rel="prev" href="../benchmarks-archive/">
       
       
         <link rel="next" href="../supported/">
@@ -314,17 +314,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="../release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -700,34 +701,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -787,7 +760,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -803,7 +776,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1113,9 +1086,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1129,7 +1118,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -1796,6 +1885,617 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Neural-network helpers, optimizers, trees, and sequences">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        nn
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="nn">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Module" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Module
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Module">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Module.parameters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        parameters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Linear" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Linear
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.LayerNorm" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LayerNorm
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Embedding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Embedding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.MLP" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MLP
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.CausalSelfAttention" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CausalSelfAttention
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.TransformerBlock" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TransformerBlock
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.causal_mask" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        causal_mask
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.scaled_dot_product_attention" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        scaled_dot_product_attention
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.cross_entropy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        cross_entropy
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        optim
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="optim">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.Adam" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Adam
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Adam">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.Adam.update" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        update
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.sgd_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        sgd_step
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.adam_init" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        adam_init
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.adam_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        adam_step
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.tree_map" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tree_map
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alphabet
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Alphabet">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.mask" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        mask
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.__getitem__" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        __getitem__
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.encode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        encode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        decode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Vocab
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Vocab">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.from_text" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_text
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.__getitem__" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        __getitem__
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.encode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        encode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        decode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#library-wrappers-numpy-scipy-arrow-pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Library wrappers (numpy, scipy, arrow, pandas)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Library wrappers (numpy, scipy, arrow, pandas)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        arrow
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="arrow">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow.MaskedArray" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MaskedArray
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow.Table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow.from_arrow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_arrow
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pandas
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="pandas">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas--api-versioning-policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        API versioning policy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Series
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        DataFrame
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="DataFrame">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.join_lookup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        join_lookup
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.merge" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        merge
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GroupBy
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="GroupBy">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy.agg" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        agg
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy.transform" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        transform
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Rolling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rolling
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.EWM" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        EWM
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.concat" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        concat
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.from_pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_pandas
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.to_pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        to_pandas
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -2831,6 +3531,617 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Neural-network helpers, optimizers, trees, and sequences">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        nn
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="nn">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Module" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Module
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Module">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Module.parameters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        parameters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Linear" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Linear
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.LayerNorm" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LayerNorm
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.Embedding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Embedding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.MLP" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MLP
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.CausalSelfAttention" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CausalSelfAttention
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.TransformerBlock" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TransformerBlock
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.causal_mask" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        causal_mask
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.scaled_dot_product_attention" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        scaled_dot_product_attention
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.nn.cross_entropy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        cross_entropy
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        optim
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="optim">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.Adam" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Adam
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Adam">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.Adam.update" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        update
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.sgd_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        sgd_step
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.adam_init" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        adam_init
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.optim.adam_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        adam_step
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.tree_map" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tree_map
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alphabet
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Alphabet">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.mask" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        mask
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.__getitem__" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        __getitem__
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.encode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        encode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Alphabet.decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        decode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Vocab
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Vocab">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.from_text" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_text
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.__getitem__" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        __getitem__
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.encode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        encode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.Vocab.decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        decode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#library-wrappers-numpy-scipy-arrow-pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Library wrappers (numpy, scipy, arrow, pandas)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Library wrappers (numpy, scipy, arrow, pandas)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        arrow
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="arrow">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow.MaskedArray" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MaskedArray
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow.Table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.arrow.from_arrow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_arrow
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pandas
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="pandas">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas--api-versioning-policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        API versioning policy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Series
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        DataFrame
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="DataFrame">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.join_lookup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        join_lookup
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.merge" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        merge
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GroupBy
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="GroupBy">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy.agg" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        agg
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy.transform" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        transform
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Rolling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rolling
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.EWM" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        EWM
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.concat" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        concat
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.from_pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_pandas
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.to_pandas" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        to_pandas
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -4105,24 +5416,1573 @@ examples in <a href="../operators/#operator-reference">Data-parallel operators</
 <a href="../operators/#flatmap"><code>par.flatmap</code></a>,
 <a href="../operators/#filter_pairs"><code>par.filter_pairs</code></a>,
 <a href="../operators/#scatter_add"><code>par.scatter_add</code></a>,
+<a href="../operators/#scatter_add"><code>par.scatter_reduce</code></a>,
 <a href="../operators/#wavefront"><code>par.wavefront</code></a>,
 <a href="../operators/#batched_wavefront"><code>par.batched_wavefront</code></a>,
 <a href="../operators/#soft_align"><code>par.soft_align</code></a>.</p>
 <h2 id="neural-network-helpers-optimizers-trees-and-sequences">Neural-network helpers, optimizers, trees, and sequences<a class="headerlink" href="#neural-network-helpers-optimizers-trees-and-sequences" title="Permanent link">&para;</a></h2>
+
+
+<div class="doc doc-object doc-module">
+
+
+
+<h3 id="parakeet.nn" class="doc doc-heading">
+            <code>parakeet.nn</code>
+
+
+<a href="#parakeet.nn" class="headerlink" title="Permanent link">&para;</a></h3>
+
+    <div class="doc doc-contents first">
+
+        <p>Minimal, composable neural-network primitives and Pythonic modules.</p>
+<p>Every functional helper is plain NumPy so Parakeet's algebraic passes
+(monoidal FlashAttention, cut cross-entropy, warp-row LayerNorm, and fused
+elementwise loops) trigger automatically.  Every :class:<code>Module</code> subclass is a
+normal Python object with a standard <code>__init__</code> that crosses <code>@par.jit</code>,
+<code>par.value_and_grad</code>, <code>par.to_device</code>, and <code>par.tree_map</code> with zero
+<code>PyObject</code> overhead.</p>
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.Module" class="doc doc-heading">
+            <code>Module</code>
+
+
+<a href="#parakeet.nn.Module" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Base class for trainable Parakeet modules with ordinary Python <code>__init__</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.nn.Module.parameters" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parameters</span><span class="p">()</span></code>
+
+<a href="#parakeet.nn.Module.parameters" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Return all floating/complex parameter arrays in deterministic depth-first order.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.Linear" class="doc doc-heading">
+            <code>Linear</code>
+
+
+<a href="#parakeet.nn.Linear" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="Module (parakeet.nn.Module)" href="#parakeet.nn.Module">Module</a></code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.LayerNorm" class="doc doc-heading">
+            <code>LayerNorm</code>
+
+
+<a href="#parakeet.nn.LayerNorm" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="Module (parakeet.nn.Module)" href="#parakeet.nn.Module">Module</a></code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.Embedding" class="doc doc-heading">
+            <code>Embedding</code>
+
+
+<a href="#parakeet.nn.Embedding" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="Module (parakeet.nn.Module)" href="#parakeet.nn.Module">Module</a></code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.MLP" class="doc doc-heading">
+            <code>MLP</code>
+
+
+<a href="#parakeet.nn.MLP" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="Module (parakeet.nn.Module)" href="#parakeet.nn.Module">Module</a></code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.CausalSelfAttention" class="doc doc-heading">
+            <code>CausalSelfAttention</code>
+
+
+<a href="#parakeet.nn.CausalSelfAttention" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="Module (parakeet.nn.Module)" href="#parakeet.nn.Module">Module</a></code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.nn.TransformerBlock" class="doc doc-heading">
+            <code>TransformerBlock</code>
+
+
+<a href="#parakeet.nn.TransformerBlock" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="Module (parakeet.nn.Module)" href="#parakeet.nn.Module">Module</a></code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.nn.causal_mask" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">causal_mask</span><span class="p">(</span><span class="n">seq_len</span><span class="p">)</span></code>
+
+<a href="#parakeet.nn.causal_mask" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Lower-triangular boolean mask of shape <code>(seq_len, seq_len)</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.nn.scaled_dot_product_attention" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">scaled_dot_product_attention</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">causal</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">mask</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
+
+<a href="#parakeet.nn.scaled_dot_product_attention" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Scaled dot-product attention over <code>(..., T_q, D)</code>, <code>(..., T_kv, D)</code>, <code>(..., T_kv, D_v)</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.nn.cross_entropy" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">cross_entropy</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">targets</span><span class="p">)</span></code>
+
+<a href="#parakeet.nn.cross_entropy" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Mean cross-entropy loss for <code>(N, V)</code> or <code>(B, T, V)</code> logits and integer targets.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-module">
+
+
+
+<h3 id="parakeet.optim" class="doc doc-heading">
+            <code>parakeet.optim</code>
+
+
+<a href="#parakeet.optim" class="headerlink" title="Permanent link">&para;</a></h3>
+
+    <div class="doc doc-contents first">
+
+        <p>Minimal, JIT-compilable optimizers for Parakeet models and parameter trees.</p>
+<p>Both functional update steps (:func:<code>sgd_step</code>, :func:<code>adam_step</code>) and a
+stateful :class:<code>Adam</code> helper are provided. Functional steps work identically
+in plain Python and inside <code>@par.jit</code> via :func:<code>parakeet.tree.tree_map_floating</code>,
+leaving static module attributes and non-floating buffers (such as boolean
+masks or integer lookup tables) untouched while preserving each parameter's
+exact floating-point dtype (e.g. <code>float32</code> stays <code>float32</code>).</p>
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.optim.Adam" class="doc doc-heading">
+            <code>Adam</code>
+
+
+<a href="#parakeet.optim.Adam" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Stateful Pythonic Adam optimizer wrapping :func:<code>adam_step</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.optim.Adam.update" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">update</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">grads</span><span class="p">)</span></code>
+
+<a href="#parakeet.optim.Adam.update" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Apply one Adam update and return the updated parameter tree.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.optim.sgd_step" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">sgd_step</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">grads</span><span class="p">,</span> <span class="n">lr</span><span class="o">=</span><span class="mf">0.01</span><span class="p">)</span></code>
+
+<a href="#parakeet.optim.sgd_step" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>One SGD update step over floating parameter leaves (Python or inside <code>@par.jit</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.optim.adam_init" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">adam_init</span><span class="p">(</span><span class="n">params</span><span class="p">)</span></code>
+
+<a href="#parakeet.optim.adam_init" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Create zero-initialized <code>(m, v)</code> moment trees matching floating leaves of <code>params</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.optim.adam_step" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">adam_step</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">grads</span><span class="p">,</span> <span class="n">m</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">step</span><span class="p">,</span> <span class="n">lr</span><span class="o">=</span><span class="mf">0.003</span><span class="p">,</span> <span class="n">b1</span><span class="o">=</span><span class="mf">0.9</span><span class="p">,</span> <span class="n">b2</span><span class="o">=</span><span class="mf">0.99</span><span class="p">,</span> <span class="n">eps</span><span class="o">=</span><span class="mf">1e-08</span><span class="p">)</span></code>
+
+<a href="#parakeet.optim.adam_step" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>One standard Adam update step returning <code>(new_params, new_m, new_v)</code>.</p>
+<p>Matches PyTorch and JAX Adam bias correction
+(<code>(lr * m / (1 - b1**step)) / (sqrt(v / (1 - b2**step)) + eps)</code>),
+preserves each parameter leaf's dtype (<code>float32</code> stays <code>float32</code>), and
+works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
+<code>par.value_and_grad</code> for zero-round-trip GPU training steps).</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="parakeet.tree_map" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">tree_map</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">trees</span><span class="p">)</span></code>
+
+<a href="#parakeet.tree_map" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+        <p>Apply <code>fn</code> to matching leaves across one or more identically structured trees.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.Alphabet" class="doc doc-heading">
+            <code>parakeet.Alphabet</code>
+
+
+<a href="#parakeet.Alphabet" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+
+
+        <p>Fixed ASCII categorical mapping compiled as an L1-resident 256-byte LUT.</p>
+<p>Examples::</p>
+<div class="highlight"><pre><span></span><code>DNA = par.Alphabet("ACGT")
+codes = DNA.encode("ACGTACGT")        # array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)
+codes = DNA[read_bytes]               # also works inside @par.jit!
+GC = par.Alphabet.mask("GC", ignore_case=True)
+gc_frac = np.mean(GC[read_bytes].astype(np.float32))
+</code></pre></div>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Alphabet.mask" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">mask</span><span class="p">(</span><span class="n">symbols</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">ignore_case</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+<a href="#parakeet.Alphabet.mask" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Create a 0/1 indicator alphabet (1 for characters in <code>symbols</code>, 0 elsewhere).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Alphabet.code" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">code</span><span class="p">(</span><span class="n">ch</span><span class="p">)</span></code>
+
+<a href="#parakeet.Alphabet.code" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Return the integer code for a single character (or <code>self.unknown</code> if out of ASCII range).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Alphabet.__getitem__" class="doc doc-heading">
+            <code class="highlight language-python"><span class="fm">__getitem__</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span></code>
+
+<a href="#parakeet.Alphabet.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Map a <code>uint8</code> byte or array through the 256-byte LUT (compiles inside <code>@par.jit</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Alphabet.encode" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">encode</span><span class="p">(</span><span class="n">seq</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
+
+<a href="#parakeet.Alphabet.encode" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Encode <code>str</code>, <code>bytes</code>, <code>list[str]</code>, <code>RaggedArray</code>, or <code>uint8</code> array to codes.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Alphabet.decode" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">decode</span><span class="p">(</span><span class="n">codes</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">unknown_char</span><span class="o">=</span><span class="s1">'?'</span><span class="p">)</span></code>
+
+<a href="#parakeet.Alphabet.decode" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Decode a 1D integer code array back into a Python string.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.Vocab" class="doc doc-heading">
+            <code>parakeet.Vocab</code>
+
+
+<a href="#parakeet.Vocab" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+
+
+        <p>Character vocabulary for tokenizing text into compact integer arrays.</p>
+<p>Example::</p>
+<div class="highlight"><pre><span></span><code>vocab = par.Vocab.from_text(text)
+ids = vocab.encode(text)   # int64 token array
+vocab.decode(ids[:32])
+</code></pre></div>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Vocab.from_text" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">from_text</span><span class="p">(</span><span class="n">text</span><span class="p">)</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+<a href="#parakeet.Vocab.from_text" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Build a sorted vocabulary from the distinct characters in <code>text</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Vocab.__getitem__" class="doc doc-heading">
+            <code class="highlight language-python"><span class="fm">__getitem__</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span></code>
+
+<a href="#parakeet.Vocab.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Map ASCII <code>uint8</code> bytes/arrays to <code>int64</code> token IDs (compiles inside <code>@par.jit</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Vocab.encode" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">encode</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span></code>
+
+<a href="#parakeet.Vocab.encode" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Encode a Python string or ASCII bytes into a 1D token ID array.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.Vocab.decode" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">decode</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span></code>
+
+<a href="#parakeet.Vocab.decode" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Decode a 1D sequence of token IDs back into a Python string.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div><h2 id="library-wrappers-numpy-scipy-arrow-pandas">Library wrappers (<code>numpy</code>, <code>scipy</code>, <code>arrow</code>, <code>pandas</code>)<a class="headerlink" href="#library-wrappers-numpy-scipy-arrow-pandas" title="Permanent link">&para;</a></h2>
+<p>See <a href="../wrappers/">Library wrappers &amp; Arrow / pandas</a> for supported/unsupported
+tables and the cross-version API compatibility policy.</p>
+
+
+<div class="doc doc-object doc-module">
+
+
+
+<h3 id="parakeet.arrow" class="doc doc-heading">
+            <code>parakeet.arrow</code>
+
+
+<a href="#parakeet.arrow" class="headerlink" title="Permanent link">&para;</a></h3>
+
+    <div class="doc doc-contents first">
+
+        <p>Zero-dependency Apache Arrow C Data / PyCapsule Interface and columnar primitives.</p>
+<p>Implements the official Apache Arrow C Data Interface (<code>ArrowSchema</code>,
+<code>ArrowArray</code>, <code>ArrowArrayStream</code>) and PyCapsule Interface
+(<code>__arrow_c_array__</code>, <code>__arrow_c_stream__</code>) using Python's standard
+:mod:<code>ctypes</code> and :mod:<code>numpy</code>, with <strong>zero</strong> required dependency on <code>pyarrow</code>
+or <code>pandas</code>.</p>
+<p>Every Arrow column maps directly onto Parakeet's existing compile-time data
+structures with zero copy whenever layouts match:</p>
 <ul>
-<li><strong>Neural network primitives (<code>par.nn</code>):</strong> <code>par.nn.Module</code>, <code>Linear</code>,
-  <code>LayerNorm</code>, <code>Embedding</code>, <code>MLP</code>, <code>CausalSelfAttention</code>, <code>TransformerBlock</code>,
-  plus functional <code>relu</code>, <code>gelu</code>, <code>silu</code>, <code>softmax</code>, <code>log_softmax</code>,
-  <code>layer_norm</code>, <code>rms_norm</code>, <code>causal_mask</code>, <code>scaled_dot_product_attention</code>, and
-  <code>cross_entropy</code>.</li>
-<li><strong>Optimizers (<code>par.optim</code>):</strong> <code>par.optim.sgd_step</code>, <code>par.optim.adam_init</code>,
-  <code>par.optim.adam_step</code>, and stateful <code>par.optim.Adam</code>.</li>
-<li><strong>Parameter trees:</strong> <code>par.tree_map</code>, <code>par.tree_map_arrays</code>, <code>par.tree_leaves</code>,
-  <code>par.tree_array_leaves</code>.</li>
-<li><strong>Categorical sequence &amp; text encoders:</strong> <code>par.Alphabet</code> (including
-  <code>par.Alphabet.mask</code>) and <code>par.Vocab</code> (including <code>par.Vocab.from_text</code>).</li>
+<li>Fixed-width primitives (<code>bool</code>, <code>int8..64</code>, <code>uint8..64</code>, <code>float32</code>,
+  <code>float64</code>) -&gt; :class:<code>numpy.ndarray</code> view (or :class:<code>MaskedArray</code> when
+  nulls are present).</li>
+<li>Variable-length binary / UTF-8 / list arrays (<code>z</code>, <code>Z</code>, <code>u</code>, <code>U</code>,
+  <code>+l</code>, <code>+L</code>) -&gt; :class:<code>~parakeet.RaggedArray</code> (or :class:<code>MaskedArray</code>
+  wrapping a <code>RaggedArray</code>).</li>
+<li><code>StructArray</code> (<code>+s</code>) / <code>RecordBatch</code> / <code>Table</code> / <code>ArrowArrayStream</code>
+  -&gt; :class:<code>Table</code>, a compile-time record of named columns that dissolves into
+  flat array leaves during elaboration with zero sidecar IR.</li>
 </ul>
-<h2 id="structured-folds-and-rewrite-inspection">Structured folds and rewrite inspection<a class="headerlink" href="#structured-folds-and-rewrite-inspection" title="Permanent link">&para;</a></h2>
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.arrow.MaskedArray" class="doc doc-heading">
+            <code>MaskedArray</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.arrow.MaskedArray" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Immutable nullable array (<code>data</code> + boolean <code>valid</code> mask, <code>True</code> = valid).</p>
+<p>Generalizes Arrow validity bitmaps, NumPy masked arrays, and pandas nullable
+columns into one 2-field compile-time record. Inside <code>@par.jit</code>, every
+operation lowers directly onto Parakeet's core primitives:</p>
+<ul>
+<li>Elementwise arithmetic &amp; comparisons -&gt; <code>IndexMap</code> (propagating <code>valid</code>)</li>
+<li><code>sum</code> / <code>mean</code> / <code>min</code> / <code>max</code> / <code>count</code> -&gt; <code>IndexReduce(where=valid)</code></li>
+<li><code>dropna</code> / boolean indexing -&gt; <code>IndexFilter</code></li>
+<li><code>fillna</code> -&gt; <code>np.where(valid, data, fill)</code> (<code>IndexMap</code>)</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.arrow.Table" class="doc doc-heading">
+            <code>Table</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.arrow.Table" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Immutable columnar table represented as a compile-time record of named columns.</p>
+<p>Columns may be dense :class:<code>numpy.ndarray</code>s, :class:<code>MaskedArray</code>s, or
+:class:<code>~parakeet.RaggedArray</code>s sharing the same leading row count. Inside
+<code>@par.jit</code>, <code>Table</code> dissolves completely into its column leaves with zero
+Python object overhead.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.arrow.from_arrow" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">from_arrow</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span></code>
+
+<a href="#parakeet.arrow.from_arrow" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Import any Arrow C Data / PyCapsule object zero-copy into Parakeet.</p>
+<p>Accepts any object implementing <code>__arrow_c_array__</code> or
+<code>__arrow_c_stream__</code> (PyArrow <code>Array</code>/<code>RecordBatch</code>/<code>Table</code>,
+pandas 3+ <code>Series</code>/<code>DataFrame</code>, Polars, DuckDB, nanoarrow, a raw
+<code>(schema_capsule, array_capsule)</code> pair, or a raw <code>arrow_array_stream</code>
+capsule).</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-module">
+
+
+
+<h3 id="parakeet.pandas" class="doc doc-heading">
+            <code>parakeet.pandas</code>
+
+
+<a href="#parakeet.pandas" class="headerlink" title="Permanent link">&para;</a></h3>
+
+    <div class="doc doc-contents first">
+
+        <p>Thin, zero-sidecar pandas-style wrapper over :mod:<code>parakeet.arrow</code> and core <code>Index*</code> primitives.</p>
+<p>Rather than maintaining a separate DataFrame engine or pandas-specific IR,
+every type here is a thin compile-time record (<code>__parakeet_record__ = True</code>)
+backed directly by :class:<code>parakeet.arrow.Table</code>,
+:class:<code>parakeet.arrow.MaskedArray</code>, :class:<code>parakeet.RaggedArray</code>,
+:class:<code>parakeet.SortedIndex</code>, and :class:<code>parakeet.FrozenHashTable</code>:</p>
+<ul>
+<li>Elementwise column arithmetic, shifts, windows &amp; comparisons -&gt; <code>IndexMap</code></li>
+<li>Masked reductions (<code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>var</code>, <code>std</code>, <code>count</code>) -&gt; <code>IndexReduce(where=valid)</code></li>
+<li>Row filtering (<code>df[mask]</code>, <code>dropna</code>) -&gt; <code>IndexFilter</code> (+ <code>IndexExpand</code> for <code>RaggedArray</code> columns)</li>
+<li><code>groupby(keys)</code> aggregations &amp; transforms -&gt; <code>par.scatter_reduce</code> (fused single-pass <code>IndexScatter</code>)</li>
+<li>Exponential moving averages (<code>ewm(alpha=...).mean()</code>) -&gt; chunkwise parallel affine <code>IndexScan</code></li>
+<li>Keyed joins (<code>merge</code> / <code>join_lookup</code>) -&gt; <code>np.argsort</code> + <code>np.searchsorted</code> / <code>FrozenHashTable</code></li>
+</ul>
+<h5 id="parakeet.pandas--api-versioning-policy">API versioning policy<a class="headerlink" href="#parakeet.pandas--api-versioning-policy" title="Permanent link">&para;</a></h5>
+<ul>
+<li><strong>Canonical contract:</strong> pandas 3.0 Copy-on-Write / Arrow-first semantics
+  (immutable transforms, <code>ddof=1</code> default on <code>var</code>/<code>std</code>, Arrow-native
+  null propagation via :class:<code>~parakeet.arrow.MaskedArray</code>; <code>inplace=True</code>
+  is rejected loudly).</li>
+<li><strong>Boundary compatibility (pandas 2.x and 3+):</strong> zero hard dependency on
+  <code>pandas</code>. :func:<code>from_pandas</code> / :func:<code>to_pandas</code> use the Arrow PyCapsule
+  protocol (<code>__arrow_c_stream__</code> / <code>__arrow_c_array__</code>) when available
+  (pandas 3+ and Arrow-backed pandas 2.x columns), and fall back cleanly to
+  pandas 2.x nullable <code>ExtensionArray</code> (<code>_data</code>/<code>_mask</code>), <code>object</code>
+  string arrays (packed to <code>RaggedArray[uint8]</code>), and dense NumPy columns.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.pandas.Series" class="doc doc-heading">
+            <code>Series</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.pandas.Series" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Thin 1D column wrapper over a dense <code>ndarray</code>, :class:<code>~parakeet.arrow.MaskedArray</code>,
+or :class:<code>~parakeet.RaggedArray</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.pandas.DataFrame" class="doc doc-heading">
+            <code>DataFrame</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.pandas.DataFrame" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Thin columnar DataFrame record wrapping :class:<code>~parakeet.arrow.Table</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.DataFrame.join_lookup" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">join_lookup</span><span class="p">(</span><span class="n">key_col</span><span class="p">,</span> <span class="n">index</span><span class="p">,</span> <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.DataFrame.join_lookup" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>O(1) compiled hash join lookup of <code>self[key_col]</code> against a :class:<code>FrozenHashTable</code>.</p>
+<p>When <code>self[key_col]</code> is a :class:<code>~parakeet.arrow.MaskedArray</code>, null keys
+produce null outputs (with <code>default</code> in the underlying data buffer) rather
+than looking up the masked payload value.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.DataFrame.merge" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">merge</span><span class="p">(</span><span class="n">right</span><span class="p">,</span> <span class="n">on</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s1">'left'</span><span class="p">,</span> <span class="n">suffixes</span><span class="o">=</span><span class="p">(</span><span class="s1">'_x'</span><span class="p">,</span> <span class="s1">'_y'</span><span class="p">))</span></code>
+
+<a href="#parakeet.pandas.DataFrame.merge" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Compiled keyed join (<code>how='left'</code> or <code>how='inner'</code>) on unique right keys.</p>
+<p>Lowers cleanly onto <code>np.argsort</code> + <code>np.searchsorted</code> + <code>IndexMap</code>
+(plus <code>IndexFilter</code> for inner joins), working inside <code>@par.jit</code> with
+numeric, <code>MaskedArray</code>, and <code>RaggedArray</code> payload columns.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.pandas.GroupBy" class="doc doc-heading">
+            <code>GroupBy</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.pandas.GroupBy" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Grouped view of a :class:<code>DataFrame</code> lowering aggregations directly to <code>IndexScatter</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.GroupBy.agg" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">agg</span><span class="p">(</span><span class="n">spec</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.GroupBy.agg" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Run multiple aggregations into one :class:<code>DataFrame</code> (sibling scatters fuse).</p>
+<p><code>spec</code> maps either <code>col_name -&gt; op_name</code> (e.g. <code>{"salary": "mean"}</code>)
+or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("salary", "mean")}</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.GroupBy.transform" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">transform</span><span class="p">(</span><span class="n">col_name</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s1">'mean'</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.GroupBy.transform" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Broadcast a group aggregation back to the original row index.</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.pandas.Rolling" class="doc doc-heading">
+            <code>Rolling</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.pandas.Rolling" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Fixed-window rolling view over a :class:<code>Series</code> lowering to parallel <code>IndexMap</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h4 id="parakeet.pandas.EWM" class="doc doc-heading">
+            <code>EWM</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.pandas.EWM" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Exponentially weighted moving view over a :class:<code>Series</code> (<code>adjust=False</code>).</p>
+<p>Emits a canonical first-order affine recurrence <code>s = (1 - alpha) * s + alpha * x[t]</code>
+that triggers Parakeet's chunkwise parallel affine prefix scan across CPU cores.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.pandas.concat" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">concat</span><span class="p">(</span><span class="n">objs</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.concat" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Concatenate a sequence of :class:<code>DataFrame</code>s or :class:<code>Series</code> along axis 0.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.pandas.from_pandas" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">from_pandas</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.from_pandas" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Import a pandas <code>Series</code> or <code>DataFrame</code> (zero-copy via Arrow on pandas 3+,
+with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.pandas.to_pandas" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">to_pandas</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.to_pandas" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Convert a Parakeet :class:<code>DataFrame</code>, :class:<code>Series</code>, :class:<code>Table</code>, or
+:class:<code>MaskedArray</code> to a pandas object (requires <code>pandas</code> installed).</p>
+
+
+    </div>
+
+</div>
+
+
+
+  </div>
+
+    </div>
+
+</div><h2 id="structured-folds-and-rewrite-inspection">Structured folds and rewrite inspection<a class="headerlink" href="#structured-folds-and-rewrite-inspection" title="Permanent link">&para;</a></h2>
 
 
 <div class="doc doc-object doc-function">

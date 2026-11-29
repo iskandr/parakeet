@@ -312,17 +312,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="../release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -698,34 +699,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -785,7 +758,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -801,7 +774,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1111,9 +1084,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1127,7 +1116,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -1368,15 +1457,15 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#unreleased-master" class="md-nav__link">
+  <a href="#1110-november-28-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Unreleased (master)
+        1.11.0 (November 28, 2026)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Unreleased (master)">
+    <nav class="md-nav" aria-label="1.11.0 (November 28, 2026)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1900,15 +1989,15 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#unreleased-master" class="md-nav__link">
+  <a href="#1110-november-28-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Unreleased (master)
+        1.11.0 (November 28, 2026)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Unreleased (master)">
+    <nav class="md-nav" aria-label="1.11.0 (November 28, 2026)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2410,13 +2499,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
-<h2 id="unreleased-master">Unreleased (<code>master</code>)<a class="headerlink" href="#unreleased-master" title="Permanent link">&para;</a></h2>
+<h2 id="1110-november-28-2026">1.11.0 (November 28, 2026)<a class="headerlink" href="#1110-november-28-2026" title="Permanent link">&para;</a></h2>
 <p>Zero-dependency Apache Arrow C Data Interface and full zero-sidecar <code>pandas</code>
 interop, explicit library wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,
 <code>parakeet.arrow</code>, <code>parakeet.pandas</code>) with lightweight cross-version parameter
 support, <code>par.nn</code> / <code>par.optim</code> / <code>par.Alphabet</code>, direct PTX emission and TF32
-Tensor Cores on CUDA, expanded language/type-system documentation, and
-multi-style scientific, bioinformatics, and tabular benchmarks.</p>
+Tensor Cores on CUDA, cleaned-up natural <code>nanoGPT</code> training benchmark using
+<code>par.optim.adam_step</code>, reorganized and de-slopped docs with balanced benchmark
+reporting, and fresh 24-core Colab EPYC &amp; Apple M1 Pro suites.</p>
 <h3 id="arrow-pandas-and-explicit-library-wrappers">Arrow, pandas, and explicit library wrappers<a class="headerlink" href="#arrow-pandas-and-explicit-library-wrappers" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Zero-dependency Arrow C Data Interface (<code>parakeet/arrow.py</code>):</strong>
@@ -2448,10 +2538,11 @@ multi-style scientific, bioinformatics, and tabular benchmarks.</p>
   indexing via <code>IndexExpand</code>, <code>np.unique(..., return_inverse=True)</code>,
   compile-time <code>dict</code> / <code>set</code> / f-strings, <code>str</code> methods, <code>sorted</code>, <code>iter</code>,
   and <code>in</code>.</li>
-<li><strong>Deep learning &amp; sequence ergonomics (<code>parakeet/nn.py</code>, <code>parakeet/optim.py</code>, <code>parakeet/alphabet.py</code>):</strong>
-  Added <code>par.nn.Module</code>, <code>par.optim</code> (SGD, Adam, AdamW), compiled
-  <code>par.tree_map</code>, and <code>par.Alphabet</code> / <code>par.Vocab</code> lookup tables.</li>
-<li><strong>CUDA TF32 Tensor Cores &amp; Direct PTX (<code>parakeet/backends/cuda_ptx.py</code>):</strong>
+<li><strong>Deep learning &amp; sequence ergonomics (<code>parakeet/nn.py</code>, <code>parakeet/optim.py</code>, <code>parakeet/vocab.py</code>):</strong>
+  Added <code>par.nn.Module</code>, <code>par.optim</code> (<code>sgd_step</code>, <code>adam_init</code>, <code>adam_step</code>,
+  <code>Adam</code> with standard PyTorch/JAX bias correction), compiled <code>par.tree_map</code>,
+  and <code>par.Alphabet</code> / <code>par.Vocab</code> lookup tables.</li>
+<li><strong>CUDA TF32 Tensor Cores &amp; Direct PTX (<code>parakeet/backends/ptx.py</code>):</strong>
   Added inline PTX <code>mma.sync</code> TF32 matrix-multiply and monoidal kernels,
   coalesced <code>cp.async</code> linear cross-entropy, SM-aware tiling, persistent CUBIN
   disk caching, and a direct PTX 7.8 emitter selectable alongside <code>nvrtc</code> and
@@ -2715,7 +2806,7 @@ dead-branch pruning; and <code>*args</code>/<code>**kwargs</code>, <code>functoo
 <h2 id="130-november-25-2026">1.3.0 (November 25, 2026)<a class="headerlink" href="#130-november-25-2026" title="Permanent link">&para;</a></h2>
 <p>Composable forward-mode, general reverse-mode, and higher-order automatic
 differentiation (<code>jvp</code>, <code>vjp</code>, <code>linearize</code>, <code>linear_transpose</code>, <code>hvp</code>,
-<code>jacfwd</code>, <code>jacrev</code>, <code>hessian</code>, <code>@custom_jvp</code>), zero-$O(T^2)$ rematerialized
+<code>jacfwd</code>, <code>jacrev</code>, <code>hessian</code>, <code>@custom_jvp</code>), zero-<code>O(T^2)</code> rematerialized
 attention JVP/HVP, idiomatic <code>np.add.at</code> and <code>for</code>-loop scatter lifting, and a
 documentation and examples overhaul (AD Upgrade Wave 2, closing <code>#76</code>, <code>#77</code>,
 and <code>#78</code>).</p>
@@ -2724,7 +2815,7 @@ and <code>#78</code>).</p>
 <li><strong><code>par.jvp</code> &amp; <code>@par.custom_jvp</code>:</strong> Symbolic forward-mode differentiation over
   scalars, arrays, matmul/einsum, reductions (tie-averaged <code>min</code>/<code>max</code>,
   zero-safe <code>prod</code>), scans, folds, <code>map</code>, gather/scatter, <code>if</code>/<code>else</code>,
-  runtime <code>for</code>/<code>while</code> loops (in $O(1)$ extra memory), <code>NamedTuple</code> / frozen
+  runtime <code>for</code>/<code>while</code> loops (in <code>O(1)</code> extra memory), <code>NamedTuple</code> / frozen
   <code>@dataclass</code> records, and <code>RaggedArray</code>s.</li>
 <li><strong>General non-scalar <code>par.vjp</code>, <code>par.linearize</code>, &amp; <code>par.linear_transpose</code>:</strong>
   Full reverse-mode pullbacks for array, tuple, record, and <code>RaggedArray</code>
@@ -2738,9 +2829,9 @@ and <code>#78</code>).</p>
 </ul>
 <h3 id="composable-algebraic-ad-indexing-adjoints">Composable algebraic AD &amp; indexing adjoints<a class="headerlink" href="#composable-algebraic-ad-indexing-adjoints" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Zero-$O(T^2)$ attention JVP &amp; HVP:</strong> Fused dual <code>(S, dS) -&gt; (O, dO)</code>
+<li><strong>Zero-<code>O(T^2)</code> attention JVP &amp; HVP:</strong> Fused dual <code>(S, dS) -&gt; (O, dO)</code>
   monoidal tiling and parallel rematerialized HVP tangent emission drop all
-  quadratic $O(T^2)$ allocations during both <code>par.jvp</code> and <code>par.hvp</code> (reported
+  quadratic <code>O(T^2)</code> allocations during both <code>par.jvp</code> and <code>par.hvp</code> (reported
   by <code>par.show_rewrite</code>).</li>
 <li><strong>Composable <code>ALGEBRAIC_AD_RULES</code> registry:</strong> Unified FlashAttention,
   Cut Cross-Entropy, softmax, and LayerNorm / RMSNorm rematerialization rules
@@ -2774,18 +2865,18 @@ plus <code>par.stop_gradient</code>, <code>@par.custom_vjp</code>, and <code>@pa
 Wave 1, closing <code>#75</code> and advancing <code>#77</code>).</p>
 <h3 id="reverse-mode-ad-through-runtime-long-loops">Reverse-mode AD through runtime &amp; long loops<a class="headerlink" href="#reverse-mode-ad-through-runtime-long-loops" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>IR-level $O(\sqrt{T})$ checkpointed reverse <code>for</code> loops:</strong> Loops over
+<li><strong>IR-level <code>O(sqrt(T))</code> checkpointed reverse <code>for</code> loops:</strong> Loops over
   runtime-length ranges or arrays (<code>for t in range(T):</code>, <code>for t in range(weights.shape[0]):</code>)
   and long static loops (<code>&gt; 32</code> iterations) compile once to a two-level
   checkpointed reverse loop in IR without unrolling or recompiling per length,
   removing the <code>MAX_UNROLL = 4096</code> cliff.</li>
-<li><strong>IR-level $O(\log T)$ checkpointed reverse <code>while</code> loops:</strong> Runtime-converging
+<li><strong>IR-level <code>O(log T)</code> checkpointed reverse <code>while</code> loops:</strong> Runtime-converging
   <code>while</code> loops (fixed-point solvers, adaptive ODE/relaxation steps) now
   differentiate through a fixed-slot (<code>64</code> slots) stride-doubling online
   checkpoint schedule with bounded memory.</li>
-<li><strong>Checkpointed $O(\sqrt{N})$ <code>par.fold</code> &amp; differentiable general <code>par.scan</code>:</strong>
+<li><strong>Checkpointed <code>O(sqrt(N))</code> <code>par.fold</code> &amp; differentiable general <code>par.scan</code>:</strong>
   Arbitrary non-monoidal <code>par.reduce</code>/<code>par.fold</code> and 1-D <code>par.scan</code> now
-  differentiate via checkpointed reverse segments without storing full $O(N)$
+  differentiate via checkpointed reverse segments without storing full <code>O(N)</code>
   histories.</li>
 <li><strong>Rewrite inspection:</strong> <code>par.show_rewrite(par.grad(...), ...)</code> now reports
   <code>AD: Checkpointed Reverse Loop</code> when checkpointed reverse loops are emitted.</li>

@@ -314,17 +314,18 @@
   
   
   
-    <li class="md-tabs__item">
-      <a href="release-benchmarks/" class="md-tabs__link">
-        
-  
-  
     
+    
+      <li class="md-tabs__item">
+        <a href="release-benchmarks/" class="md-tabs__link">
+          
+  
   
   Benchmarks
 
-      </a>
-    </li>
+        </a>
+      </li>
+    
   
 
       
@@ -506,10 +507,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#origins-research-lineage" class="md-nav__link">
+  <a href="#origins" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Origins &amp; research lineage
+        Origins
       
     </span>
   </a>
@@ -813,34 +814,6 @@
   
   
     <li class="md-nav__item">
-      <a href="performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance and tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="debugging/" class="md-nav__link">
         
   
@@ -900,7 +873,7 @@
   <span class="md-ellipsis">
     
   
-    How Parakeet optimizes
+    Compiler internals
   
 
     
@@ -916,7 +889,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    How Parakeet optimizes
+    Compiler internals
   
 
           </label>
@@ -1226,9 +1199,25 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="release-benchmarks/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
   
   
   <span class="md-ellipsis">
@@ -1242,7 +1231,107 @@
   
   
 
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release benchmarks
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Earlier hardware baselines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -1519,10 +1608,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#origins-research-lineage" class="md-nav__link">
+  <a href="#origins" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Origins &amp; research lineage
+        Origins
       
     </span>
   </a>
@@ -1585,7 +1674,7 @@ compiles native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.</p>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">nearest_numpy</span><span class="p">(</span><span class="n">queries</span><span class="p">,</span> <span class="n">references</span><span class="p">):</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>  <span class="n">delta</span> <span class="o">=</span> <span class="n">queries</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">references</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>  <span class="n">d2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mi">2</span><span class="p">),</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>  <span class="n">d2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="mi">2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">d2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
 </code></pre></div>
 <p>Parakeet streams distances a tile at a time on both CPU and GPU, keeping only
@@ -1675,23 +1764,12 @@ arrays; <code>_loop</code> compiles to a single sequential C loop:</p>
 <a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanh_rescale_par</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">beta</span><span class="o">=</span><span class="mf">0.3</span><span class="p">):</span>
 <a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="k">lambda</span> <span class="n">xi</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">xi</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
 </code></pre></div>
-<h2 id="origins-research-lineage">Origins &amp; research lineage<a class="headerlink" href="#origins-research-lineage" title="Permanent link">&para;</a></h2>
-<p>Parakeet grew out of compiler research at New York University (Courant
-Institute). It was first presented in a 2012 workshop paper on parallel
-computing
-(<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>,
-USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in early
-<a href="https://vimeo.com/73895275">PyData Boston '13</a> and
-<a href="https://vimeo.com/79556629">PyData NYC '13</a> talks, then formalized in two NYU
-PhD theses:
-<a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a> on
-locality optimization and tiling over data-parallel operator trees, and
-<a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>
-on runtime type specialization and algebraic fusion. Its central thesis is still
-the same: <strong>keep array code in algebraic operator form until the very last
-lowering step</strong>, so fusion, cache/GPU tiling, and automatic differentiation are
-simple algebraic rewrites instead of fragile C-loop analyses. See
-<a href="philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>.</p>
+<h2 id="origins">Origins<a class="headerlink" href="#origins" title="Permanent link">&para;</a></h2>
+<p>Parakeet grew out of compiler research at NYU (Courant Institute), first
+presented at USENIX HotPar '12 and formalized in the PhD theses of Eric
+Hielscher (2013) and Alex Rubinsteyn (2014). See
+<a href="philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
+for papers, talks, and lineage.</p>
 <h2 id="where-to-go-next">Where to go next<a class="headerlink" href="#where-to-go-next" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>New to Parakeet?</strong> Follow <a href="quickstart/">Getting started</a>: five minutes
