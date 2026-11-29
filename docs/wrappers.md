@@ -158,7 +158,6 @@ ownership is tracked via `private_data` tokens and `release` callbacks.
 
 ```python
 import parakeet as par
-import parakeet.arrow as pa_pk
 
 
 # Any Arrow-compatible object (PyArrow, Polars, DuckDB) crosses @par.jit directly:
@@ -168,8 +167,10 @@ def revenue(tbl):
   return (kept["price"] * kept["qty"]).sum()
 
 
-# Parakeet RaggedArray, MaskedArray, and Table also export zero-copy via __arrow_c_array__ / __arrow_c_stream__:
-# pyarrow.table(my_parakeet_table)  or  pandas.DataFrame.from_arrow(my_parakeet_table)
+# Parakeet RaggedArray, MaskedArray, and Table also export zero-copy via
+# __arrow_c_array__ / __arrow_c_stream__:
+#   pyarrow.table(my_parakeet_table)
+#   pandas.DataFrame.from_arrow(my_parakeet_table)
 ```
 
 | Supported in `parakeet.arrow` | Not supported |
@@ -221,7 +222,7 @@ def dept_report(df, bonuses):
 | `Series` transforms & windows: `shift`, `diff`, `pct_change`, `isin`, `sort_values`, `argsort`, `nlargest`/`nsmallest`, `unique`/`nunique`/`value_counts`, `rolling(w).{sum,mean,min,max,var,std}`, `ewm(alpha=...).mean()` (parallel affine scan) | `inplace=True` mutations (immutable Copy-on-Write semantics matching pandas 3.0) |
 | `DataFrame`: `df["col"]`, `df[["a", "b"]]`, `df[mask]` (including string/`RaggedArray` columns in `@par.jit`), `df.iloc[...]`, `head`/`tail`, `select`, `assign`, `drop`, `rename`, `dropna`, `fillna`, `sort_values`, `nlargest`/`nsmallest`, `len(df)`, `"col" in df`, `iter(df)` | Arbitrary Python `object` columns (UTF-8 strings are supported via `RaggedArray[uint8]`) |
 | `GroupBy`: `df.groupby(key_col, n_groups=None)` (dense IDs or arbitrary integer keys via `np.unique`), `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.var()`/`.std()`/`.agg()`/`.transform()` (fuses sibling scatters) | Dynamic-cardinality string groupby (encode string keys to integer IDs first) |
-| Joins & concat: `df.merge(right, on=..., how="left"\|"inner")`, `df.join_lookup(key_col, FrozenHashTable, default=0)`, `parakeet.pandas.concat(objs)` | Many-to-many join expansion; timezone-aware `DatetimeIndex` / `PeriodIndex` / `Timedelta` |
+| Joins & concat: `df.merge(right, on=..., how="left"|"inner")`, `df.join_lookup(key_col, FrozenHashTable, default=0)`, `parakeet.pandas.concat(objs)` | Many-to-many join expansion; timezone-aware `DatetimeIndex` / `PeriodIndex` / `Timedelta` |
 | Interop: direct `pd.DataFrame` / `pd.Series` arguments in `@par.jit`, `from_pandas()`, `to_pandas()` (Arrow on pandas 3+, nullable `ExtensionArray`/string/NumPy adapter on pandas 2.x) | `pivot` / `pivot_table` / `melt` / `stack`, custom Python UDFs in `rolling`/`apply(axis=1)` |
 
 Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and

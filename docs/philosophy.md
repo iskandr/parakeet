@@ -100,68 +100,27 @@ guards, bounds checks) and adding Apple Metal, NVIDIA CUDA, composable AD, and
 
 ## Current boundaries
 
-Parakeet compiles a static-type numerical subset of Python, not all of CPython
-or SciPy.
+Parakeet compiles a statically typed numerical subset of Python rather than all
+of CPython or SciPy. Canonical, up-to-date feature tables live on their
+dedicated reference pages so they stay in sync with the codebase:
 
-### Python language and types
-
-| Supported | Not supported |
-|---|---|
-| `bool`, `int8`–`int64`, `uint8`–`uint64`, `float32`, `float64`, `complex64`, `complex128` scalars & arrays | Native `float16` compute (widened to `float32`), object or string arrays |
-| Tuples, `NamedTuple`, fixed string-key dicts, `@dataclass`, `par.nn.Module` (normal `__init__`, pure methods, `@property`, `__call__`), `par.Alphabet`, `par.Vocab`, `slice`, `range`, `zip`, `enumerate`, `itertools` | Dynamic dict keys, `set`, runtime string manipulation, arbitrary non-record classes |
-| Compile-time lists, CPU growable homogeneous lists, `par.fixed_list`, dynamic-shape array / `RaggedArray` loop rebinding | Heterogeneously typed lists mutated inside runtime loops |
-| `if`/`elif`/`else`, `for`, `while`, `break`, `continue`, early `return`, scalar `match`/`case`, closures, `*args`/`**kwargs`, `assert`, `raise` | `try`/`except`, `with`, `yield`, `global`/`nonlocal`, `import` inside `@jit`, recursion, `print` |
-| Static array rank; automatic value specialization on `axis`, `keepdims`, `dtype`, tuple length | Value-dependent output rank (e.g. `np.squeeze(x)` without `axis=`) |
-
-### NumPy, SciPy, AD, and GPUs
-
-* **NumPy & SciPy:** ~215 NumPy functions and ufuncs are built in
-  ([full list](supported.md)), including `einsum`, `np.unique`, `np.searchsorted`,
-  2D & batched 3D `np.linalg` (`cholesky`, `det`, `solve`, `inv`, `qr`, `eigh`,
-  `eigvalsh`, `svd`, `pinv`, `lstsq`, `norm`), and parallel `np.random`. Not
-  built in: non-symmetric `eig`/`eigvals`, 4D+ `np.linalg` (wrap with
-  `par.map`), `np.fft.*` (see `examples/fft.py` for a compiled
-  radix-2 FFT), `np.lexsort`/`np.isin`, and `scipy.*`.
-* **Automatic differentiation:** covers reverse mode (`grad`, `vjp`, `jacrev`),
-  forward mode (`jvp`, `linearize`, `jacfwd`), `linear_transpose`, higher-order
-  AD (`hvp`, `hessian`), checkpointed `for`/`while` loops, and
-  [algebraic rematerialization](algebra.md#algebraic-rematerialization). Refused loudly: `break`/`continue` over differentiated
-  state, runtime `if` branches with array stores or control exits, `cumprod`,
-  `convolve`, arbitrary indexed overwrites (`out[idx] = v`), overwriting a
-  buffer needed by an earlier VJP, and reverse-over-reverse through non-scalar
-  `par.map` bodies.
+* **Python language, types, and rank/shape rules:** see
+  [The compiled language](language.md) (scalar/array types, compile-time dicts
+  and sets, `RaggedArray`, `par.nn.Module` / `@dataclass` records, control flow,
+  and unsupported constructs).
+* **Wrapped libraries (`numpy`, `scipy`, `arrow`, `pandas`):** see
+  [Library wrappers & Arrow / pandas](wrappers.md) and the auto-generated
+  [Supported functions](supported.md) reference.
+* **Automatic differentiation:** reverse mode (`grad`, `vjp`, `jacrev`),
+  forward mode (`jvp`, `linearize`, `jacfwd`), higher-order AD (`hvp`,
+  `hessian`), checkpointed loops, and algebraic rematerialization (see
+  [Automatic differentiation](autodiff.md)). Refused loudly: `break`/`continue`
+  over differentiated state, runtime `if` branches with array stores or exits,
+  `cumprod`, `convolve`, arbitrary indexed overwrites (`out[idx] = v`), and
+  reverse-over-reverse through non-scalar `par.map` bodies.
 * **GPUs & locality:** Apple Metal lacks hardware `float64` (falls back to CPU
   with a warning); parallel bodies that dynamically allocate arrays per thread
-  run on CPU; standalone GPU GEMMs use Parakeet's tiled kernels (fusing
-  prologues/epilogues, though trailing cuBLAS on large standalone matmuls);
-  tile sizes are chosen analytically from `TargetProfile` (Parakeet's
-  description of each target's L1/L2 cache size, GPU shared memory, and warp
-  width) rather than online search; chunkwise `TileScan` covers affine and
-  bilinear recurrences rather than arbitrary scans.
-
-### Library wrapping (`parakeet.numpy`, `parakeet.scipy`, `parakeet.arrow`, `parakeet.pandas`)
-
-Rather than building monolithic per-library compiler sidecars, Parakeet wraps
-external libraries through four explicit, thin modules, all lowering onto the
-same [core `Index*` primitives](primitives.md#why-this-set) and compile-time
-records (see [Library wrappers & Arrow / pandas](wrappers.md) and
-[Supported functions](supported.md) for complete supported vs. unsupported
-tables):
-
-* **`parakeet.numpy`:** explicit NumPy wrapper (`linalg`, `random`, ufuncs,
-  dtypes) mirroring the exact handlers also intercepted automatically on
-  `import numpy as np`. Unsupported kwargs (`out=`, `order=`, `where=` on
-  ufuncs) and remaining parity items are tracked in
-  [Issue #117](https://github.com/iskandr/parakeet/issues/117).
-* **`parakeet.scipy`:** zero-dependency compiled subset covering `special`,
-  `linalg`, `spatial.distance` (`cdist`/`pdist`), and `signal` (`lfilter`),
-  also auto-registered on real `scipy.*` callables when SciPy is installed.
-* **`parakeet.arrow`:** zero-dependency `ctypes` + PyCapsule implementation of
-  the Apache Arrow C Data Interface (`__arrow_c_array__` /
-  `__arrow_c_stream__`) mapping primitive arrays, validity bitmaps
-  (`MaskedArray`), Binary/Utf8/List (`RaggedArray`), and Struct/RecordBatch/
-  Stream (`Table`) zero-copy into `@par.jit` ([Issue #115](https://github.com/iskandr/parakeet/issues/115)).
-* **`parakeet.pandas`:** thin columnar `Series` / `DataFrame` / `GroupBy` layer
-  over `parakeet.arrow`, `par.scatter_reduce`, and `FrozenHashTable`, compiling
-  masked reductions, row filters, hash joins, and multi-op groupby into fused
-  `Index*` passes with zero pandas-specific IR.
+  run on CPU; standalone GPU GEMMs use Parakeet's tiled kernels rather than
+  cuBLAS; tile sizes are chosen analytically from `TargetProfile` rather than
+  online autotuning; chunkwise `TileScan` covers affine and bilinear
+  recurrences rather than arbitrary scans.

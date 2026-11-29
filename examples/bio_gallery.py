@@ -31,10 +31,10 @@ A, C, G, T = (DNA.code(b) for b in "ACGT")
 
 @par.jit
 def encode_canonical_kmers_and_gc(reads, quals, k):
-  """Encode ASCII DNA reads (``list[str]`` or ``(N, L)`` uint8) into:
-  - canonical 2-bit k-mers ``(N, L - k + 1)`` uint64  [min(fwd, revcomp)]
-  - per-read GC fraction ``(N,)`` float32
-  - per-read mean Phred quality ``(N,)`` float32
+  """Encode ASCII DNA reads (list[str] or (N, L) uint8) into:
+  - canonical 2-bit k-mers (N, L - k + 1) uint64 [min(fwd, revcomp)]
+  - per-read GC fraction (N,) float32
+  - per-read mean Phred quality (N,) float32
   """
   mask = (~np.uint64(0)) >> np.uint64(64 - 2 * k)
   rev_shift = np.uint64(2 * (k - 1))
@@ -141,8 +141,8 @@ def tanimoto_nearest_hit(queries, library):
 def tanimoto_nearest_hit_numpy(queries_bits, library_bits):
   """Naive broadcasting NumPy Tanimoto 1-NN over unpacked boolean/uint8 fingerprints.
 
-  Zero bit-packing or ``par.popcount``: expresses intersection / union directly
-  via NumPy broadcasting over ``(N, B)`` and ``(M, B)`` bit arrays.
+  Zero bit-packing or par.popcount: expresses intersection / union directly
+  via NumPy broadcasting over (N, B) and (M, B) bit arrays.
   """
   q = queries_bits[:, None, :]
   lib = library_bits[None, :, :]
@@ -154,7 +154,7 @@ def tanimoto_nearest_hit_numpy(queries_bits, library_bits):
 
 @par.jit
 def tanimoto_nearest_hit_loop(queries, library):
-  """Naive nested loop over packed uint64 fingerprints using ``par.popcount``."""
+  """Naive nested loop over packed uint64 fingerprints using par.popcount."""
   nq, nw = queries.shape
   nl = library.shape[0]
   out = np.empty(nq, dtype=np.int64)

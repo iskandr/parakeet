@@ -37,7 +37,7 @@ import parakeet as par
 @par.jit
 def nearest_numpy(queries, references):
   delta = queries[:, None, :] - references[None, :, :]
-  d2 = np.sum(delta ** np.float32(2), axis=2)
+  d2 = np.sum(delta ** 2, axis=2)
   return np.argmin(d2, axis=1)
 ```
 
@@ -134,24 +134,13 @@ arrays; `_loop` compiles to a single sequential C loop:
 --8<-- "examples/tanh_rescale.py:tanh_rescale_four_ways"
 ```
 
-## Origins & research lineage
+## Origins
 
-Parakeet grew out of compiler research at New York University (Courant
-Institute). It was first presented in a 2012 workshop paper on parallel
-computing
-([*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn),
-USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in early
-[PyData Boston '13](https://vimeo.com/73895275) and
-[PyData NYC '13](https://vimeo.com/79556629) talks, then formalized in two NYU
-PhD theses:
-[Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) on
-locality optimization and tiling over data-parallel operator trees, and
-[Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)
-on runtime type specialization and algebraic fusion. Its central thesis is still
-the same: **keep array code in algebraic operator form until the very last
-lowering step**, so fusion, cache/GPU tiling, and automatic differentiation are
-simple algebraic rewrites instead of fragile C-loop analyses. See
-[Design, boundaries, and history](philosophy.md#origins-and-research-lineage).
+Parakeet grew out of compiler research at NYU (Courant Institute), first
+presented at USENIX HotPar '12 and formalized in the PhD theses of Eric
+Hielscher (2013) and Alex Rubinsteyn (2014). See
+[Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
+for papers, talks, and lineage.
 
 ## Where to go next
 

@@ -174,11 +174,13 @@ work overlaps cleanly with compute:
   uncompressed sizes, [`examples/bgzf_and_streaming_io.py`](https://github.com/iskandr/parakeet/blob/master/examples/bgzf_and_streaming_io.py)
   compiles a full RFC-1951 DEFLATE inflater across all blocks in parallel. On
   20,000 FASTQ reads (6.31 MB raw, 97 blocks, Apple M1 Pro):
-  - **Raw inflate:** Python `gzip` (1T) **226 MB/s** vs. Parakeet BGZF 1T
-    **203 MB/s** vs. Parakeet BGZF multicore **1,579 MB/s** (**7.0×**).
-  - **Decompress + FASTQ QC:** sequential `gzip` + QC **168 MB/s** vs.
-    overlapped double-buffered `zlib` + QC **341 MB/s** (**2.0×**) vs. Parakeet
-    parallel BGZF + QC **906 MB/s** (**5.4×**).
+  - **Raw inflate:** single-threaded Python `gzip` reaches `226 MB/s` (faster
+    than 1-thread Parakeet BGZF at `203 MB/s`); spreading BGZF blocks across 10
+    CPU cores in Parakeet reaches `1,579 MB/s` (multi-threaded native codecs
+    such as `pigz`/`bgzip`/`isal` were not benchmarked here).
+  - **Decompress + FASTQ QC:** sequential 1-thread `gzip` + QC (`168 MB/s`),
+    overlapped double-buffered `zlib` + QC (`341 MB/s`), and 10-core Parakeet
+    BGZF + QC (`906 MB/s`).
 * **Use native codecs for single-stream `gzip`/`zstd`:** single-stream DEFLATE
   has a serial 32 KiB sliding-window dependency with no data parallelism; feed
   decompressed `uint8` slabs from `isa-l`/`libdeflate`/`zstd` into Parakeet.

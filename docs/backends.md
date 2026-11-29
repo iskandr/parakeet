@@ -45,7 +45,14 @@ never later with a linker error.
 ```python
 @par.jit(backend="metal")
 def blur_energy(img):
-  return (img[1:-1, 1:-1] * 4 - img[:-2, 1:-1] - img[2:, 1:-1] - img[1:-1, :-2] - img[1:-1, 2:]) ** 2
+  lap = (
+    img[1:-1, 1:-1] * 4
+    - img[:-2, 1:-1]
+    - img[2:, 1:-1]
+    - img[1:-1, :-2]
+    - img[1:-1, 2:]
+  )
+  return lap ** 2
 ```
 
 Eligible parallel loops compile to Metal Shading Language (MSL) compute kernels,

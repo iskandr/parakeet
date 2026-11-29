@@ -1,13 +1,14 @@
 # Changelog
 
-## Unreleased (`master`)
+## 1.11.0 (November 28, 2026)
 
 Zero-dependency Apache Arrow C Data Interface and full zero-sidecar `pandas`
 interop, explicit library wrapper modules (`parakeet.numpy`, `parakeet.scipy`,
 `parakeet.arrow`, `parakeet.pandas`) with lightweight cross-version parameter
 support, `par.nn` / `par.optim` / `par.Alphabet`, direct PTX emission and TF32
-Tensor Cores on CUDA, expanded language/type-system documentation, and
-multi-style scientific, bioinformatics, and tabular benchmarks.
+Tensor Cores on CUDA, cleaned-up natural `nanoGPT` training benchmark using
+`par.optim.adam_step`, reorganized and de-slopped docs with balanced benchmark
+reporting, and fresh 24-core Colab EPYC & Apple M1 Pro suites.
 
 ### Arrow, pandas, and explicit library wrappers
 
@@ -40,10 +41,11 @@ multi-style scientific, bioinformatics, and tabular benchmarks.
   indexing via `IndexExpand`, `np.unique(..., return_inverse=True)`,
   compile-time `dict` / `set` / f-strings, `str` methods, `sorted`, `iter`,
   and `in`.
-- **Deep learning & sequence ergonomics (`parakeet/nn.py`, `parakeet/optim.py`, `parakeet/alphabet.py`):**
-  Added `par.nn.Module`, `par.optim` (SGD, Adam, AdamW), compiled
-  `par.tree_map`, and `par.Alphabet` / `par.Vocab` lookup tables.
-- **CUDA TF32 Tensor Cores & Direct PTX (`parakeet/backends/cuda_ptx.py`):**
+- **Deep learning & sequence ergonomics (`parakeet/nn.py`, `parakeet/optim.py`, `parakeet/vocab.py`):**
+  Added `par.nn.Module`, `par.optim` (`sgd_step`, `adam_init`, `adam_step`,
+  `Adam` with standard PyTorch/JAX bias correction), compiled `par.tree_map`,
+  and `par.Alphabet` / `par.Vocab` lookup tables.
+- **CUDA TF32 Tensor Cores & Direct PTX (`parakeet/backends/ptx.py`):**
   Added inline PTX `mma.sync` TF32 matrix-multiply and monoidal kernels,
   coalesced `cp.async` linear cross-entropy, SM-aware tiling, persistent CUBIN
   disk caching, and a direct PTX 7.8 emitter selectable alongside `nvrtc` and
@@ -322,7 +324,7 @@ dead-branch pruning; and `*args`/`**kwargs`, `functools.partial`, and
 
 Composable forward-mode, general reverse-mode, and higher-order automatic
 differentiation (`jvp`, `vjp`, `linearize`, `linear_transpose`, `hvp`,
-`jacfwd`, `jacrev`, `hessian`, `@custom_jvp`), zero-$O(T^2)$ rematerialized
+`jacfwd`, `jacrev`, `hessian`, `@custom_jvp`), zero-`O(T^2)` rematerialized
 attention JVP/HVP, idiomatic `np.add.at` and `for`-loop scatter lifting, and a
 documentation and examples overhaul (AD Upgrade Wave 2, closing `#76`, `#77`,
 and `#78`).
@@ -332,7 +334,7 @@ and `#78`).
 - **`par.jvp` & `@par.custom_jvp`:** Symbolic forward-mode differentiation over
   scalars, arrays, matmul/einsum, reductions (tie-averaged `min`/`max`,
   zero-safe `prod`), scans, folds, `map`, gather/scatter, `if`/`else`,
-  runtime `for`/`while` loops (in $O(1)$ extra memory), `NamedTuple` / frozen
+  runtime `for`/`while` loops (in `O(1)` extra memory), `NamedTuple` / frozen
   `@dataclass` records, and `RaggedArray`s.
 - **General non-scalar `par.vjp`, `par.linearize`, & `par.linear_transpose`:**
   Full reverse-mode pullbacks for array, tuple, record, and `RaggedArray`
@@ -346,9 +348,9 @@ and `#78`).
 
 ### Composable algebraic AD & indexing adjoints
 
-- **Zero-$O(T^2)$ attention JVP & HVP:** Fused dual `(S, dS) -> (O, dO)`
+- **Zero-`O(T^2)` attention JVP & HVP:** Fused dual `(S, dS) -> (O, dO)`
   monoidal tiling and parallel rematerialized HVP tangent emission drop all
-  quadratic $O(T^2)$ allocations during both `par.jvp` and `par.hvp` (reported
+  quadratic `O(T^2)` allocations during both `par.jvp` and `par.hvp` (reported
   by `par.show_rewrite`).
 - **Composable `ALGEBRAIC_AD_RULES` registry:** Unified FlashAttention,
   Cut Cross-Entropy, softmax, and LayerNorm / RMSNorm rematerialization rules
@@ -384,18 +386,18 @@ Wave 1, closing `#75` and advancing `#77`).
 
 ### Reverse-mode AD through runtime & long loops
 
-- **IR-level $O(\sqrt{T})$ checkpointed reverse `for` loops:** Loops over
+- **IR-level `O(sqrt(T))` checkpointed reverse `for` loops:** Loops over
   runtime-length ranges or arrays (`for t in range(T):`, `for t in range(weights.shape[0]):`)
   and long static loops (`> 32` iterations) compile once to a two-level
   checkpointed reverse loop in IR without unrolling or recompiling per length,
   removing the `MAX_UNROLL = 4096` cliff.
-- **IR-level $O(\log T)$ checkpointed reverse `while` loops:** Runtime-converging
+- **IR-level `O(log T)` checkpointed reverse `while` loops:** Runtime-converging
   `while` loops (fixed-point solvers, adaptive ODE/relaxation steps) now
   differentiate through a fixed-slot (`64` slots) stride-doubling online
   checkpoint schedule with bounded memory.
-- **Checkpointed $O(\sqrt{N})$ `par.fold` & differentiable general `par.scan`:**
+- **Checkpointed `O(sqrt(N))` `par.fold` & differentiable general `par.scan`:**
   Arbitrary non-monoidal `par.reduce`/`par.fold` and 1-D `par.scan` now
-  differentiate via checkpointed reverse segments without storing full $O(N)$
+  differentiate via checkpointed reverse segments without storing full `O(N)`
   histories.
 - **Rewrite inspection:** `par.show_rewrite(par.grad(...), ...)` now reports
   `AD: Checkpointed Reverse Loop` when checkpointed reverse loops are emitted.
@@ -590,7 +592,7 @@ unchanged; everything underneath is new.
 
 # Releases before the rewrite
 
-## 0.24 / March 24th, 2014 ###
+## 0.24 / March 24th, 2014
 - cache compiled code by hash of generated C source
 - tuple slicing
 - fixed (or disabled) unreliable optimizations

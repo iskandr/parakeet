@@ -63,9 +63,7 @@ rematerialized AD trigger automatically on both versions.
 
     ```python
     --8<-- "examples/nanogpt_functional.py:gpt_functional_primitives"
-    ```
 
-    ```python
     --8<-- "examples/nanogpt_functional.py:gpt_functional_loss"
     ```
 
@@ -73,11 +71,9 @@ rematerialized AD trigger automatically on both versions.
 
 ## Tokenization and training loop
 
-`par.Vocab.from_text(TEXT)` builds a compact character vocabulary backed by a
-256-entry lookup table, using the same categorical encoding pattern as
-`par.Alphabet("ACGT")` in the [bioinformatics gallery](../bioinformatics.md).
-Calling `vocab.encode(TEXT)` returns a 1D `int64` token array ready for
-windowed batching.
+`par.Vocab.from_text(TEXT)` builds a character vocabulary backed by a 256-entry
+lookup table (see [The compiled language](../language.md#strings-alphabets-and-tokenization))
+and encodes text into a 1D `int64` token array:
 
 ```python
 --8<-- "examples/nanogpt.py:gpt_train"
@@ -85,20 +81,23 @@ windowed batching.
 
 ### Fusing the optimizer step on GPU
 
-In the walkthrough above, `optimizer.update(model, grads)` runs in Python so
-each step is easy to inspect. When training on a GPU, wrap both
-`par.value_and_grad(loss)` and `par.optim.adam_step` inside one `@par.jit`
-function and keep `(model, m, v)` resident on the device with `par.to_device`:
+For GPU training, wrap `par.value_and_grad(loss)` and `par.optim.adam_step` in
+one `@par.jit` function and keep `(model, m, v)` resident on the device with
+`par.to_device`:
 
 ```python
+m, v = par.optim.adam_init(model)
+model, m, v = (par.to_device(x, backend="cuda") for x in (model, m, v))
+
+
 @par.jit(backend="cuda", tensor_cores=True)
-def train_step(model, m, v, step, tokens, targets, mask):
-  value, grads = par.value_and_grad(loss)(model, tokens, targets, mask)
+def train_step(model, m, v, step, tokens, targets):
+  value, grads = loss_and_grad(model, tokens, targets)
   model, m, v = par.optim.adam_step(model, grads, m, v, step, lr=3e-3)
   return value, model, m, v
 ```
 
 That compiles forward, backward, and Adam into a single zero-round-trip device
-step. See the [nanoGPT GPU benchmarks](../release-benchmarks.md#end-to-end-nanogpt-training-nvidia-a100)
-for full timings comparing Parakeet FP32/TF32, PyTorch (`eager`, `SDPA`,
-`torch.compile`), and JAX.
+step, matching [`benchmarks/nanogpt_bench.py`](https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py).
+See the [nanoGPT GPU benchmarks](../release-benchmarks.md#end-to-end-nanogpt-training-nvidia-a100)
+for timings against PyTorch (`eager`, `SDPA`, `torch.compile`) and JAX.

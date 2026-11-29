@@ -1,13 +1,10 @@
-# --8<-- [start:gpt_functional_primitives]
-"""Minimalist functional nanoGPT written from scratch without ``par.nn`` or ``par.optim``.
+"""Minimalist functional nanoGPT written from scratch without par.nn or par.optim.
 
 Parameters live in plain dicts and tuples of NumPy arrays. Every neural-network
 building block (layer normalization, softmax, multi-head causal attention,
-cross-entropy, and Adam) is written inline in a few lines of NumPy so there are
-no hidden abstractions.
+cross-entropy, and Adam) is written inline in a few lines of NumPy.
 
-Compare with the Pythonic ``par.nn.Module`` + ``par.optim.Adam`` version in
-``examples/nanogpt.py``.
+Compare with the par.nn.Module version in examples/nanogpt.py.
 """
 
 from __future__ import annotations
@@ -18,6 +15,7 @@ import numpy as np
 
 import parakeet as par
 
+# --8<-- [start:gpt_functional_primitives]
 N_HEAD = 2
 
 
@@ -34,15 +32,15 @@ def softmax(x):
 
 
 def causal_attention(x, block, mask):
-  """Multi-head causal self-attention over ``(B, T, C)``."""
+  """Multi-head causal self-attention over (B, T, C)."""
   b, t, c = x.shape
   d = c // N_HEAD
   q = (x @ block["wq"]).reshape((b, t, N_HEAD, d)).transpose((0, 2, 1, 3))
   k = (x @ block["wk"]).reshape((b, t, N_HEAD, d)).transpose((0, 2, 1, 3))
   v = (x @ block["wv"]).reshape((b, t, N_HEAD, d)).transpose((0, 2, 1, 3))
-  scores = np.matmul(q, np.swapaxes(k, -1, -2)) / np.sqrt(d)
+  scores = (q @ np.swapaxes(k, -1, -2)) / np.sqrt(d)
   weights = softmax(np.where(mask, scores, -1e9))
-  out = np.matmul(weights, v).transpose((0, 2, 1, 3)).reshape((b, t, c))
+  out = (weights @ v).transpose((0, 2, 1, 3)).reshape((b, t, c))
   return out @ block["wo"]
 
 
@@ -59,12 +57,13 @@ def transformer_block(x, block, mask):
 def loss(params, tokens, targets, mask):
   b, t = tokens.shape
   c = params["wte"].shape[1]
-  x = params["wte"][tokens.reshape((b * t,))].reshape((b, t, c)) + params["wpe"]
+  x = params["wte"][tokens.reshape((b * t,))].reshape((b, t, c)) + params["wpe"][:t]
   for block in params["blocks"]:
     x = transformer_block(x, block, mask)
-  logits = (layer_norm(x, params["gf"], params["bf"]) @ params["head"]).reshape((b * t, params["head"].shape[1]))
-  shifted = logits - np.max(logits, axis=1, keepdims=True)
-  log_denom = np.log(np.sum(np.exp(shifted), axis=1))
+  logits = layer_norm(x, params["gf"], params["bf"]) @ params["head"]
+  logits = logits.reshape((b * t, logits.shape[-1]))
+  shifted = logits - np.max(logits, axis=-1, keepdims=True)
+  log_denom = np.log(np.sum(np.exp(shifted), axis=-1))
   picked = shifted[np.arange(b * t), targets.reshape((b * t,))]
   return -np.mean(picked - log_denom)
 
@@ -73,21 +72,23 @@ loss_and_grad = par.value_and_grad(loss)
 
 
 def init_params(vocab, context, width, layers, rng):
-  w = lambda *shape: rng.normal(0.0, 0.02, shape)  # noqa: E731
+  def w(*shape):
+    return rng.normal(0.0, 0.02, shape).astype(np.float32)
+
   blocks = tuple(
     {
-      "g1": np.ones(width),
-      "b1": np.zeros(width),
+      "g1": np.ones(width, dtype=np.float32),
+      "b1": np.zeros(width, dtype=np.float32),
       "wq": w(width, width),
       "wk": w(width, width),
       "wv": w(width, width),
       "wo": w(width, width),
-      "g2": np.ones(width),
-      "b2": np.zeros(width),
+      "g2": np.ones(width, dtype=np.float32),
+      "b2": np.zeros(width, dtype=np.float32),
       "w1": w(width, 4 * width),
-      "bf1": np.zeros(4 * width),
+      "bf1": np.zeros(4 * width, dtype=np.float32),
       "w2": w(4 * width, width),
-      "bf2": np.zeros(width),
+      "bf2": np.zeros(width, dtype=np.float32),
     }
     for _ in range(layers)
   )
@@ -95,18 +96,14 @@ def init_params(vocab, context, width, layers, rng):
     "wte": w(vocab, width),
     "wpe": w(context, width),
     "blocks": blocks,
-    "gf": np.ones(width),
-    "bf": np.zeros(width),
+    "gf": np.ones(width, dtype=np.float32),
+    "bf": np.zeros(width, dtype=np.float32),
     "head": w(width, vocab),
   }
 
 
 def adam_step(params, grads, m, v, step, lr=3e-3, b1=0.9, b2=0.99):
-  m = par.tree_map(lambda mi, g: b1 * mi + (1.0 - b1) * g, m, grads)
-  v = par.tree_map(lambda vi, g: b2 * vi + (1.0 - b2) * g * g, v, grads)
-  scale = lr * np.sqrt(1.0 - b2**step) / (1.0 - b1**step)
-  params = par.tree_map(lambda p, mi, vi: p - scale * mi / (np.sqrt(vi) + 1e-8), params, m, v)
-  return params, m, v
+  return par.optim.adam_step(params, grads, m, v, step, lr=lr, b1=b1, b2=b2)
 
 
 # --8<-- [end:gpt_functional_loss]

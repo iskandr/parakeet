@@ -64,7 +64,6 @@ optimizer. Helper functions inline automatically; they do not need `@par.jit`:
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:nearest_comp"
     ```
 
@@ -72,7 +71,6 @@ optimizer. Helper functions inline automatically; they do not need `@par.jit`:
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:nearest_loop"
     ```
 
@@ -80,7 +78,6 @@ optimizer. Helper functions inline automatically; they do not need `@par.jit`:
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:nearest_par"
     ```
 
@@ -147,11 +144,12 @@ Switch backends per function, per call, globally, or for a block:
 
 ```python
 @par.jit(backend="metal")  # per function ("cuda", "gpu", "c", "threads", ...)
-def f(x): ...
+def f(x):
+  return x * 2 + 1
 
 
-f(x, _backend="c")  # single call
-par.config.backend = "threads"  # process-wide
+f(x, _backend="c")                             # single call
+par.config.backend = "threads"                 # process-wide
 with par.options(backend="c", num_threads=1):  # scoped block
   f(x)
 ```

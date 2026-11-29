@@ -34,7 +34,7 @@ import argparse
 import json
 import statistics
 import time
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -59,37 +59,15 @@ DEFAULT_CONFIGS: dict[str, GPTConfig] = {
 }
 
 
-def tree_map(fn, *trees):
-  first = trees[0]
-  if isinstance(first, tuple):
-    return tuple(tree_map(fn, *parts) for parts in zip(*trees))
-  if is_dataclass(first):
-    return type(first)(*(tree_map(fn, *(getattr(t, fl.name) for t in trees)) for fl in fields(first)))
-  return fn(*trees)
-
-
-def _adam_leaf(param, grad, m, v, lr, b1, b2, bc1, bc2):
-  one = np.float32(1.0)
-  m_next = b1 * m + (one - b1) * grad
-  v_next = b2 * v + (one - b2) * grad * grad
-  step = (lr * m_next / bc1) / (np.sqrt(v_next / bc2) + np.float32(1e-8))
-  return param - step, m_next, v_next
-
-
 @dataclass
 class LayerNorm:
   gain: np.ndarray
   bias: np.ndarray
 
-  def __call__(self, x, axis=-1):
-    mu = np.mean(x, axis=axis, keepdims=True)
-    var = np.mean((x - mu) ** np.float32(2.0), axis=axis, keepdims=True)
-    return (x - mu) / np.sqrt(var + np.float32(1e-5)) * self.gain + self.bias
-
-  def adam_update(self, grad, m, v, lr, b1, b2, bc1, bc2):
-    gain, mg, vg = _adam_leaf(self.gain, grad.gain, m.gain, v.gain, lr, b1, b2, bc1, bc2)
-    bias, mb, vb = _adam_leaf(self.bias, grad.bias, m.bias, v.bias, lr, b1, b2, bc1, bc2)
-    return LayerNorm(gain, bias), LayerNorm(mg, mb), LayerNorm(vg, vb)
+  def __call__(self, x):
+    mu = np.mean(x, axis=-1, keepdims=True)
+    var = np.mean((x - mu) ** 2, axis=-1, keepdims=True)
+    return (x - mu) / np.sqrt(var + 1e-5) * self.gain + self.bias
 
 
 @dataclass
@@ -111,10 +89,10 @@ class Block:
     q = (x @ self.wq).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     k = (x @ self.wk).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     v = (x @ self.wv).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
-    scores = (q @ k.transpose((0, 1, 3, 2))) * np.float32(1.0 / np.sqrt(head_dim))
-    masked = np.where(causal, scores, np.float32(-1e9))
-    shifted = np.exp(masked - np.max(masked, axis=3, keepdims=True))
-    weights = shifted / np.sum(shifted, axis=3, keepdims=True)
+    scores = (q @ k.transpose((0, 1, 3, 2))) / np.sqrt(head_dim)
+    masked = np.where(causal, scores, -1e9)
+    shifted = np.exp(masked - np.max(masked, axis=-1, keepdims=True))
+    weights = shifted / np.sum(shifted, axis=-1, keepdims=True)
     out = (weights @ v).transpose((0, 2, 1, 3)).reshape((batch, seq, width))
     return out @ self.wo
 
@@ -124,39 +102,22 @@ class Block:
     q = (x @ self.wq).reshape((seq, n_head, head_dim)).transpose((1, 0, 2))
     k = (x @ self.wk).reshape((seq, n_head, head_dim)).transpose((1, 0, 2))
     v = (x @ self.wv).reshape((seq, n_head, head_dim)).transpose((1, 0, 2))
-    scores = (q @ k.transpose((0, 2, 1))) * np.float32(1.0 / np.sqrt(head_dim))
-    masked = np.where(causal, scores, np.float32(-1e9))
-    shifted = np.exp(masked - np.max(masked, axis=2, keepdims=True))
-    weights = shifted / np.sum(shifted, axis=2, keepdims=True)
+    scores = (q @ k.transpose((0, 2, 1))) / np.sqrt(head_dim)
+    masked = np.where(causal, scores, -1e9)
+    shifted = np.exp(masked - np.max(masked, axis=-1, keepdims=True))
+    weights = shifted / np.sum(shifted, axis=-1, keepdims=True)
     out = (weights @ v).transpose((1, 0, 2)).reshape((seq, width))
     return out @ self.wo
 
   def forward_batched(self, x, causal, n_head):
-    x = x + self.attention_batched(self.ln1(x, axis=2), causal, n_head)
-    h = np.tanh(self.ln2(x, axis=2) @ self.w1 + self.b1)
+    x = x + self.attention_batched(self.ln1(x), causal, n_head)
+    h = np.tanh(self.ln2(x) @ self.w1 + self.b1)
     return x + h @ self.w2 + self.b2
 
   def forward_sequence(self, x, causal, n_head):
-    x = x + self.attention_sequence(self.ln1(x, axis=1), causal, n_head)
-    h = np.tanh(self.ln2(x, axis=1) @ self.w1 + self.b1)
+    x = x + self.attention_sequence(self.ln1(x), causal, n_head)
+    h = np.tanh(self.ln2(x) @ self.w1 + self.b1)
     return x + h @ self.w2 + self.b2
-
-  def adam_update(self, grad, m, v, lr, b1, b2, bc1, bc2):
-    ln1, m_ln1, v_ln1 = self.ln1.adam_update(grad.ln1, m.ln1, v.ln1, lr, b1, b2, bc1, bc2)
-    wq, m_wq, v_wq = _adam_leaf(self.wq, grad.wq, m.wq, v.wq, lr, b1, b2, bc1, bc2)
-    wk, m_wk, v_wk = _adam_leaf(self.wk, grad.wk, m.wk, v.wk, lr, b1, b2, bc1, bc2)
-    wv, m_wv, v_wv = _adam_leaf(self.wv, grad.wv, m.wv, v.wv, lr, b1, b2, bc1, bc2)
-    wo, m_wo, v_wo = _adam_leaf(self.wo, grad.wo, m.wo, v.wo, lr, b1, b2, bc1, bc2)
-    ln2, m_ln2, v_ln2 = self.ln2.adam_update(grad.ln2, m.ln2, v.ln2, lr, b1, b2, bc1, bc2)
-    w1, m_w1, v_w1 = _adam_leaf(self.w1, grad.w1, m.w1, v.w1, lr, b1, b2, bc1, bc2)
-    b1_p, m_b1, v_b1 = _adam_leaf(self.b1, grad.b1, m.b1, v.b1, lr, b1, b2, bc1, bc2)
-    w2, m_w2, v_w2 = _adam_leaf(self.w2, grad.w2, m.w2, v.w2, lr, b1, b2, bc1, bc2)
-    b2_p, m_b2, v_b2 = _adam_leaf(self.b2, grad.b2, m.b2, v.b2, lr, b1, b2, bc1, bc2)
-    return (
-      Block(ln1, wq, wk, wv, wo, ln2, w1, b1_p, w2, b2_p),
-      Block(m_ln1, m_wq, m_wk, m_wv, m_wo, m_ln2, m_w1, m_b1, m_w2, m_b2),
-      Block(v_ln1, v_wq, v_wk, v_wv, v_wo, v_ln2, v_w1, v_b1, v_w2, v_b2),
-    )
 
 
 @dataclass
@@ -166,27 +127,6 @@ class NanoGPT:
   blocks: tuple[Block, ...]
   ln_f: LayerNorm
   head: np.ndarray
-
-  def adam_update(self, grad, m, v, lr, b1, b2, bc1, bc2):
-    wte, m_wte, v_wte = _adam_leaf(self.wte, grad.wte, m.wte, v.wte, lr, b1, b2, bc1, bc2)
-    wpe, m_wpe, v_wpe = _adam_leaf(self.wpe, grad.wpe, m.wpe, v.wpe, lr, b1, b2, bc1, bc2)
-    ln_f, m_ln_f, v_ln_f = self.ln_f.adam_update(grad.ln_f, m.ln_f, v.ln_f, lr, b1, b2, bc1, bc2)
-    head, m_head, v_head = _adam_leaf(self.head, grad.head, m.head, v.head, lr, b1, b2, bc1, bc2)
-
-    blocks_next = ()
-    m_blocks_next = ()
-    v_blocks_next = ()
-    for blk, g_blk, m_blk, v_blk in zip(self.blocks, grad.blocks, m.blocks, v.blocks):
-      b_new, mb_new, vb_new = blk.adam_update(g_blk, m_blk, v_blk, lr, b1, b2, bc1, bc2)
-      blocks_next = blocks_next + (b_new,)
-      m_blocks_next = m_blocks_next + (mb_new,)
-      v_blocks_next = v_blocks_next + (vb_new,)
-
-    return (
-      NanoGPT(wte, wpe, blocks_next, ln_f, head),
-      NanoGPT(m_wte, m_wpe, m_blocks_next, m_ln_f, m_head),
-      NanoGPT(v_wte, v_wpe, v_blocks_next, v_ln_f, v_head),
-    )
 
 
 def init_gpt(cfg: GPTConfig, seed: int = 0) -> NanoGPT:
@@ -236,19 +176,19 @@ def _cross_entropy(logits, targets):
 def loss_batched(model: NanoGPT, tokens, targets, causal, n_head):
   batch, seq = tokens.shape
   width = model.wte.shape[1]
-  x = model.wte[tokens.reshape((batch * seq,))].reshape((batch, seq, width)) + model.wpe
+  x = model.wte[tokens.reshape((batch * seq,))].reshape((batch, seq, width)) + model.wpe[:seq]
   for blk in model.blocks:
     x = blk.forward_batched(x, causal, n_head)
-  logits = model.ln_f(x, axis=2) @ model.head
-  return _cross_entropy(logits.reshape((batch * seq, logits.shape[2])), targets.reshape((batch * seq,)))
+  logits = model.ln_f(x) @ model.head
+  return _cross_entropy(logits.reshape((batch * seq, logits.shape[-1])), targets.reshape((batch * seq,)))
 
 
 def loss_mapped(model: NanoGPT, tokens, targets, causal, n_head):
   def sequence_loss(tok_row, tgt_row):
-    x = model.wte[tok_row] + model.wpe
+    x = model.wte[tok_row] + model.wpe[: len(tok_row)]
     for blk in model.blocks:
       x = blk.forward_sequence(x, causal, n_head)
-    logits = model.ln_f(x, axis=1) @ model.head
+    logits = model.ln_f(x) @ model.head
     return _cross_entropy(logits, tgt_row)
 
   return np.mean(par.map(sequence_loss, tokens, targets))
@@ -263,7 +203,7 @@ def _init_nn_module_from(cfg: GPTConfig, initial: NanoGPT):
 
   mod = NNModuleGPT(cfg.vocab, cfg.context, cfg.width, cfg.layers, heads=cfg.heads, dtype=np.float32)
   mod.wte.weight = initial.wte.copy()
-  mod.wpe = initial.wpe.copy()
+  mod.wpe.weight = initial.wpe.copy()
   for dst, src in zip(mod.blocks, initial.blocks):
     dst.ln1.gain = src.ln1.gain.copy()
     dst.ln1.bias = src.ln1.bias.copy()
@@ -291,33 +231,24 @@ _vg_nn_module = par.value_and_grad(_loss_nn_module)
 
 
 @par.jit
-def step_nn_module_compiled(model, m, v, tokens, targets, causal, lr, b1, b2, bc1, bc2):
+def step_nn_module_compiled(model, m, v, step, tokens, targets, causal, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_nn_module(model, tokens, targets, causal)
-  one = np.float32(1.0)
-  m_next = par.tree_map_arrays(lambda mi, g: b1 * mi + (one - b1) * g, m, grads)
-  v_next = par.tree_map_arrays(lambda vi, g: b2 * vi + (one - b2) * g * g, v, grads)
-  model_next = par.tree_map_arrays(
-    lambda p, mi, vi: p - (lr * mi / bc1) / (np.sqrt(vi / bc2) + np.float32(1e-8)), model, m_next, v_next
-  )
-  return loss_val, model_next, m_next, v_next
+  model, m, v = par.optim.adam_step(model, grads, m, v, step, lr=lr, b1=b1, b2=b2)
+  return loss_val, model, m, v
 
 
 @par.jit
-def step_batched_compiled(model, m, v, tokens, targets, causal, n_head, lr, b1, b2, bc1, bc2):
+def step_batched_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_batched(model, tokens, targets, causal, n_head)
-  model, m, v = model.adam_update(grads, m, v, lr, b1, b2, bc1, bc2)
+  model, m, v = par.optim.adam_step(model, grads, m, v, step, lr=lr, b1=b1, b2=b2)
   return loss_val, model, m, v
 
 
 @par.jit
-def step_mapped_compiled(model, m, v, tokens, targets, causal, n_head, lr, b1, b2, bc1, bc2):
+def step_mapped_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_mapped(model, tokens, targets, causal, n_head)
-  model, m, v = model.adam_update(grads, m, v, lr, b1, b2, bc1, bc2)
+  model, m, v = par.optim.adam_step(model, grads, m, v, step, lr=lr, b1=b1, b2=b2)
   return loss_val, model, m, v
-
-
-def _adam_bias_correction(step: int, b1: float = 0.9, b2: float = 0.99):
-  return np.float32(1.0 - b1**step), np.float32(1.0 - b2**step)
 
 
 def _summarize_times(times_ms: list[float], compile_s: float, loss0: float, loss_end: float) -> dict:
@@ -354,10 +285,6 @@ def bench_parakeet(
 
     sync = cupy.cuda.Stream.null.synchronize
 
-  lr = np.float32(3e-3)
-  b1 = np.float32(0.9)
-  b2 = np.float32(0.99)
-
   opts = dict(
     backend=backend,
     device_threshold=1,
@@ -369,42 +296,31 @@ def bench_parakeet(
   with par.options(**opts):
     if variant == "nn_module":
       model = _init_nn_module_from(cfg, initial)
-      m, v = par.optim.adam_init(model)
     else:
-      model = tree_map(np.copy, initial)
-      m = tree_map(np.zeros_like, initial)
-      v = tree_map(np.zeros_like, initial)
+      model = par.tree_map(np.copy, initial)
+    m, v = par.optim.adam_init(model)
     tok, tgt, cas = tokens, targets, causal
 
     if backend == "cuda" and variant != "host_adam":
-      model = par.to_device(model, backend="cuda")
-      m = par.to_device(m, backend="cuda")
-      v = par.to_device(v, backend="cuda")
-      tok = par.to_device(tokens, backend="cuda")
-      tgt = par.to_device(targets, backend="cuda")
-      cas = par.to_device(causal, backend="cuda")
+      model, m, v, tok, tgt, cas = (par.to_device(x, backend="cuda") for x in (model, m, v, tokens, targets, causal))
 
     if variant == "batched":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
-        bc1, bc2 = _adam_bias_correction(step_idx)
-        return step_batched_compiled(cur_model, cur_m, cur_v, tok, tgt, cas, cfg.heads, lr, b1, b2, bc1, bc2)
+        return step_batched_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
     elif variant == "nn_module":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
-        bc1, bc2 = _adam_bias_correction(step_idx)
-        return step_nn_module_compiled(cur_model, cur_m, cur_v, tok, tgt, cas, lr, b1, b2, bc1, bc2)
+        return step_nn_module_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas)
     elif variant == "mapped":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
-        bc1, bc2 = _adam_bias_correction(step_idx)
-        return step_mapped_compiled(cur_model, cur_m, cur_v, tok, tgt, cas, cfg.heads, lr, b1, b2, bc1, bc2)
+        return step_mapped_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
     elif variant == "host_adam":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
-        bc1, bc2 = _adam_bias_correction(step_idx)
         lv, grads = _vg_batched(cur_model, tok, tgt, cas, cfg.heads)
-        cur_model, cur_m, cur_v = cur_model.adam_update(grads, cur_m, cur_v, lr, b1, b2, bc1, bc2)
+        cur_model, cur_m, cur_v = par.optim.adam_step(cur_model, grads, cur_m, cur_v, step_idx)
         return lv, cur_model, cur_m, cur_v
     else:
       raise ValueError(f"unknown Parakeet variant: {variant}")

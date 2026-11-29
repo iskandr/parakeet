@@ -86,10 +86,12 @@ native function (see [Train nanoGPT](gallery/nanogpt.md) and
 
 ```python
 @par.jit
-def descend(w, x, y, rate, steps):
+def descend(w, b, x, y, rate, steps):
   for _ in range(steps):
-    w = w - rate * par.grad(loss)(w, x, y)
-  return w
+    gw, gb = par.grad(loss, wrt=("w", "b"))(w, b, x, y)
+    w = w - rate * gw
+    b = b - rate * gb
+  return w, b
 ```
 
 ## Forward mode (`jvp`), general `vjp`, and higher-order AD

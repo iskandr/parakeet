@@ -26,17 +26,20 @@ def adam_init(params):
 
 
 def adam_step(params, grads, m, v, step, lr=3e-3, b1=0.9, b2=0.99, eps=1e-8):
-  """One Adam update step returning ``(new_params, new_m, new_v)``.
+  """One standard Adam update step returning ``(new_params, new_m, new_v)``.
 
-  Preserves each parameter leaf's dtype (``float32`` stays ``float32``) and
+  Matches PyTorch and JAX Adam bias correction
+  (``(lr * m / (1 - b1**step)) / (sqrt(v / (1 - b2**step)) + eps)``),
+  preserves each parameter leaf's dtype (``float32`` stays ``float32``), and
   works both in plain Python and inside ``@par.jit`` (e.g. fused with
   ``par.value_and_grad`` for zero-round-trip GPU training steps).
   """
   m_next = tree_map_floating(lambda mi, g: (b1 * mi + (1.0 - b1) * g).astype(mi.dtype), m, grads)
   v_next = tree_map_floating(lambda vi, g: (b2 * vi + (1.0 - b2) * g * g).astype(vi.dtype), v, grads)
-  scale = lr * np.sqrt(1.0 - b2**step) / (1.0 - b1**step)
+  bc1 = 1.0 - b1**step
+  bc2 = 1.0 - b2**step
   params_next = tree_map_floating(
-    lambda p, mi, vi: p - (scale * mi / (np.sqrt(vi) + eps)).astype(p.dtype),
+    lambda p, mi, vi: p - ((lr * mi / bc1) / (np.sqrt(vi / bc2) + eps)).astype(p.dtype),
     params,
     m_next,
     v_next,
