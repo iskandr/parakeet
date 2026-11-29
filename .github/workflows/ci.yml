@@ -58,7 +58,7 @@ jobs:
       - name: Verify lazy SciPy startup and run live interop & API parity tests
         run: |
           python -c "import sys, parakeet; assert 'scipy' not in sys.modules and 'pandas' not in sys.modules and 'pyarrow' not in sys.modules"
-          python -m pytest -v tests/test_arrow_and_wrappers.py tests/test_wrapper_interop.py
+          python -m pytest -v tests/test_arrow_and_wrappers.py tests/test_wrapper_interop.py tests/test_idiomatic_benchmarks.py
 
   docs:
     runs-on: ubuntu-latest

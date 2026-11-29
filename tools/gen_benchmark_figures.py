@@ -123,6 +123,8 @@ def _make_single_dot_svg(
   vmax: float,
   x_label: str = "Latency (ms, log scale, lower is better)",
   show_legacy_legend: bool = False,
+  legacy_label: str | None = None,
+  slate_label: str | None = None,
 ) -> str:
   """Render one 680px single-panel log-scale scatter + IQR + median chart."""
   w = CARD_W
@@ -160,17 +162,20 @@ def _make_single_dot_svg(
   if show_legacy_legend:
     legend_items.append((PK_LEGACY, "Parakeet 1.0.0"))
   elif PK_LEGACY in used_colors:
-    legend_items.append((PK_LEGACY, "Parakeet ablation / PTX"))
+    legend_items.append((PK_LEGACY, legacy_label or "Parakeet ablation / PTX"))
   if BASE_BLUE in used_colors:
     legend_items.append((BASE_BLUE, "Compiled / Specialist"))
   if BASE_PURPLE in used_colors:
     legend_items.append((BASE_PURPLE, "JAX jit"))
   if BASE_SLATE in used_colors:
-    slate_lbl = (
-      "PyTorch eager"
-      if any("PyTorch (eager" in n or "PyTorch eager" in n for n, _, c, _ in arms if c == BASE_SLATE)
-      else "NumPy / CuPy"
-    )
+    if slate_label is not None:
+      slate_lbl = slate_label
+    elif any("PyTorch (eager" in n or "PyTorch eager" in n for n, _, c, _ in arms if c == BASE_SLATE):
+      slate_lbl = "PyTorch eager"
+    elif any("pandas" in n.lower() for n, _, c, _ in arms if c == BASE_SLATE):
+      slate_lbl = "pandas eager"
+    else:
+      slate_lbl = "NumPy / CuPy"
     legend_items.append((BASE_SLATE, slate_lbl))
   lx = 20.0
   for color, lbl in legend_items:
@@ -1038,6 +1043,94 @@ def _make_cpu_suite_svgs(
         )
       )
 
+  return outputs
+
+
+def _make_pandas_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
+  p = assets_dir / "pandas-suite-m1pro.json"
+  if not p.exists():
+    return []
+  data = json.loads(p.read_text())
+  reps = data.get("repeats", 11)
+  pd_ver = data.get("pandas") or "N/A"
+  np_ver = data.get("numpy") or "N/A"
+  pd_footer = f"Source: docs/assets/pandas-suite-m1pro.json · Apple M1 Pro (10 cores), pandas {pd_ver}, n={reps}"
+  np_footer = f"Source: docs/assets/pandas-suite-m1pro.json · Apple M1 Pro (10 cores), NumPy {np_ver}, n={reps}"
+  specs = [
+    (
+      "bench-pandas-groupby-m1pro.svg",
+      "groupby_500k",
+      "Filter + GroupBy 4-Agg on Apple M1 Pro (500k rows, 64 groups)",
+      "Fused single-pass scatter (sum, mean, std, count; dense & dynamic keys) vs. eager pandas.",
+      pd_footer,
+      None,
+      "pandas eager",
+    ),
+    (
+      "bench-pandas-join-m1pro.svg",
+      "join_topk_200k",
+      "Left Join + Sort + Top-50 on Apple M1 Pro (200k rows, string col)",
+      "Keyed merge with variable-length string column + nlargest vs. eager pandas.",
+      pd_footer,
+      None,
+      "pandas eager",
+    ),
+    (
+      "bench-pandas-timeseries-m1pro.svg",
+      "timeseries_500k",
+      "Time-Series Rolling + EWM + Returns on Apple M1 Pro (500k rows)",
+      "rolling(20).mean(), parallel ewm(alpha=0.1), pct_change, isin vs. eager pandas.",
+      pd_footer,
+      None,
+      "pandas eager",
+    ),
+    (
+      "bench-pandas-gc-m1pro.svg",
+      "gc_content_10m",
+      "Idiomatic Python GC-Content on Apple M1 Pro (10M DNA bases)",
+      "Set comprehension (ch in {'G','C'}) vs. Alphabet LUT, loop, and NumPy.",
+      np_footer,
+      "Parakeet (1T loop)",
+      "NumPy",
+    ),
+  ]
+  outputs: list[tuple[str, str]] = []
+  for fname, key, title, sub, footer, leg_lbl, slt_lbl in specs:
+    if key not in data.get("workloads", {}):
+      continue
+    w_arms = []
+    for name, st in data["workloads"][key]["arms"].items():
+      is_pk = name.startswith("Parakeet")
+      if is_pk and ("1T" in name or "loop" in name):
+        col = PK_LEGACY
+      elif is_pk and ("direct pd." in name or "dynamic keys" in name):
+        col = PK_ALT
+      elif is_pk:
+        col = PK_MAIN
+      elif "NumPy" in name or "pandas" in name.lower():
+        col = BASE_SLATE
+      else:
+        col = BASE_BLUE
+      w_arms.append((name, st["samples_ms"], col, is_pk))
+    w_arms.sort(key=lambda item: median(item[1]))
+    vals = [v for _, s, _, _ in w_arms for v in s]
+    vmin = max(0.2, min(vals) * 0.65)
+    vmax = max(vals) * 1.45
+    outputs.append(
+      (
+        fname,
+        _make_single_dot_svg(
+          title=title,
+          subtitle=sub,
+          footer=footer,
+          arms=w_arms,
+          vmin=vmin,
+          vmax=vmax,
+          legacy_label=leg_lbl,
+          slate_label=slt_lbl,
+        ),
+      )
+    )
   return outputs
 
 
@@ -2126,6 +2219,8 @@ def generate_all(
   for fname, content in _make_a100_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
   for fname, content in _make_compile_time_svgs(out_dir):
+    outputs.append((out_dir / fname, content))
+  for fname, content in _make_pandas_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
 
   written: list[Path] = []

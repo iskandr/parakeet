@@ -1,0 +1,301 @@
+{
+  "machine": "arm64 / Darwin (10 cores)",
+  "threads": 10,
+  "python": "3.14.6",
+  "numpy": "2.4.4",
+  "pandas": "2.3.3",
+  "parakeet": "1.10.0",
+  "repeats": 11,
+  "workloads": {
+    "groupby_500k": {
+      "label": "Filter + GroupBy 4-Agg (500k rows, 64 groups)",
+      "arms": {
+        "Parakeet (NumPy + scatter)": {
+          "first_call_s": 0.7365,
+          "median_ms": 0.9173,
+          "iqr_ms": 0.1318,
+          "samples_ms": [
+            0.8339,
+            0.8821,
+            0.9173,
+            0.8493,
+            0.8475,
+            1.0092,
+            1.0937,
+            1.0339,
+            0.9182,
+            0.9857,
+            0.8943
+          ]
+        },
+        "Parakeet (pandas, dense keys)": {
+          "first_call_s": 0.4467,
+          "median_ms": 1.4562,
+          "iqr_ms": 0.194,
+          "samples_ms": [
+            1.7655,
+            1.7115,
+            1.6552,
+            1.4225,
+            1.4615,
+            1.371,
+            1.4562,
+            1.2745,
+            1.3357,
+            1.4295,
+            1.5264
+          ]
+        },
+        "Parakeet (pandas, dynamic keys)": {
+          "first_call_s": 0.4319,
+          "median_ms": 4.1029,
+          "iqr_ms": 0.1362,
+          "samples_ms": [
+            4.338,
+            4.0858,
+            4.0367,
+            4.1871,
+            4.1614,
+            4.1293,
+            3.9358,
+            4.0395,
+            4.0119,
+            4.1029,
+            4.2529
+          ]
+        },
+        "Parakeet (direct pd.DataFrame)": {
+          "first_call_s": 0.0115,
+          "median_ms": 5.8477,
+          "iqr_ms": 0.2462,
+          "samples_ms": [
+            6.0415,
+            5.9649,
+            5.9282,
+            6.0364,
+            5.7905,
+            5.8477,
+            5.984,
+            5.7964,
+            5.666,
+            5.5584,
+            5.4379
+          ]
+        },
+        "pandas (eager)": {
+          "first_call_s": 0.0097,
+          "median_ms": 7.5387,
+          "iqr_ms": 0.4616,
+          "samples_ms": [
+            7.5387,
+            7.7078,
+            7.3211,
+            7.5815,
+            7.7739,
+            7.2273,
+            7.7906,
+            7.1,
+            7.0925,
+            7.612,
+            7.1694
+          ]
+        }
+      }
+    },
+    "join_topk_200k": {
+      "label": "Left Join + Sort + Top-50 (200k rows, string col)",
+      "arms": {
+        "Parakeet (parakeet.pandas)": {
+          "first_call_s": 0.4887,
+          "median_ms": 6.7941,
+          "iqr_ms": 0.7423,
+          "samples_ms": [
+            8.3117,
+            7.6721,
+            7.4831,
+            7.3992,
+            6.6785,
+            6.6879,
+            7.2777,
+            6.7401,
+            6.7097,
+            6.6805,
+            6.7941
+          ]
+        },
+        "Parakeet (direct pd.DataFrame)": {
+          "first_call_s": 0.4388,
+          "median_ms": 7.752,
+          "iqr_ms": 0.5573,
+          "samples_ms": [
+            9.5227,
+            8.9416,
+            7.752,
+            7.6167,
+            7.3904,
+            7.6004,
+            7.3228,
+            7.5544,
+            7.7562,
+            8.1615,
+            8.108
+          ]
+        },
+        "pandas (eager)": {
+          "first_call_s": 0.011,
+          "median_ms": 8.1397,
+          "iqr_ms": 0.3293,
+          "samples_ms": [
+            8.2389,
+            8.4151,
+            8.2462,
+            8.3689,
+            8.1397,
+            8.0278,
+            8.149,
+            7.8558,
+            7.8482,
+            7.7107,
+            7.9706
+          ]
+        }
+      }
+    },
+    "timeseries_500k": {
+      "label": "Time-Series Rolling + EWM + Returns (500k rows)",
+      "arms": {
+        "Parakeet (parakeet.pandas)": {
+          "first_call_s": 0.3515,
+          "median_ms": 2.2738,
+          "iqr_ms": 0.5923,
+          "samples_ms": [
+            1.7284,
+            1.8195,
+            3.0189,
+            1.9072,
+            1.9035,
+            2.6382,
+            2.5182,
+            2.477,
+            2.2738,
+            2.3141,
+            2.2426
+          ]
+        },
+        "Parakeet (direct pd.Series)": {
+          "first_call_s": 0.002,
+          "median_ms": 1.9242,
+          "iqr_ms": 0.1009,
+          "samples_ms": [
+            1.9242,
+            2.0144,
+            1.973,
+            2.011,
+            1.937,
+            1.9454,
+            1.8782,
+            1.8715,
+            1.8452,
+            1.7404,
+            1.7059
+          ]
+        },
+        "pandas (eager)": {
+          "first_call_s": 0.0333,
+          "median_ms": 31.2324,
+          "iqr_ms": 0.4649,
+          "samples_ms": [
+            31.9442,
+            31.9928,
+            30.8367,
+            30.6078,
+            31.1663,
+            31.2421,
+            31.2324,
+            30.8291,
+            30.3332,
+            31.2755,
+            31.3202
+          ]
+        }
+      }
+    },
+    "gc_content_10m": {
+      "label": "Idiomatic GC-Content (10M DNA bases)",
+      "arms": {
+        "Parakeet (set comprehension)": {
+          "first_call_s": 0.2881,
+          "median_ms": 2.071,
+          "iqr_ms": 0.2962,
+          "samples_ms": [
+            1.7597,
+            2.1337,
+            2.0918,
+            2.071,
+            2.0892,
+            2.2271,
+            2.1738,
+            1.7815,
+            1.9485,
+            1.7733,
+            1.8516
+          ]
+        },
+        "Parakeet (Alphabet LUT)": {
+          "first_call_s": 0.2574,
+          "median_ms": 1.7725,
+          "iqr_ms": 0.1917,
+          "samples_ms": [
+            1.5025,
+            1.806,
+            1.7725,
+            1.6674,
+            2.0109,
+            2.0219,
+            2.0058,
+            1.5496,
+            1.7717,
+            1.7745,
+            1.7609
+          ]
+        },
+        "Parakeet (loop, 1T)": {
+          "first_call_s": 0.2762,
+          "median_ms": 1.73,
+          "iqr_ms": 0.0511,
+          "samples_ms": [
+            1.7795,
+            1.746,
+            1.7612,
+            1.7101,
+            1.6853,
+            1.7658,
+            1.73,
+            1.7234,
+            1.7377,
+            1.6798,
+            1.6948
+          ]
+        },
+        "NumPy (broadcast)": {
+          "first_call_s": 0.0089,
+          "median_ms": 6.2835,
+          "iqr_ms": 0.1154,
+          "samples_ms": [
+            6.344,
+            6.2562,
+            6.2151,
+            6.2256,
+            6.0623,
+            6.3194,
+            6.3943,
+            6.4419,
+            6.348,
+            6.2357,
+            6.2835
+          ]
+        }
+      }
+    }
+  }
+}

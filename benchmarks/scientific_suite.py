@@ -29,6 +29,7 @@ import time
 import numpy as np
 
 import parakeet as par
+import parakeet.scipy as psp
 
 # ---------------------------------------------------------------------------
 # 1. Black-Scholes option pricing (2,000,000 float64 options)
@@ -68,6 +69,28 @@ def black_scholes_comp(price, strike, t, rate, vol):
       for p, k, ti, v in zip(price, strike, t, vol)
     ]
   )
+
+
+def _bs_one(p, k, ti, rate, v):
+  st = math.sqrt(ti)
+  vst = v * st
+  d1 = (math.log(p / k) + (rate + 0.5 * v * v) * ti) / vst
+  d2 = d1 - vst
+  return p * _cnd(d1) - k * math.exp(-rate * ti) * _cnd(d2)
+
+
+@par.jit
+def black_scholes_par(price, strike, t, rate, vol):
+  return par.map(lambda p, k, ti, v: _bs_one(p, k, ti, rate, v), price, strike, t, vol)
+
+
+@par.jit
+def black_scholes_loop(price, strike, t, rate, vol):
+  n = len(price)
+  out = np.empty(n, dtype=np.float64)
+  for i in range(n):
+    out[i] = _bs_one(price[i], strike[i], t[i], rate, vol[i])
+  return out
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +171,41 @@ def nbody_par(pos, mass, eps2):
   return out
 
 
+@par.jit
+def nbody_comp(pos, mass, eps2):
+  def _force_i(pi):
+    d = pos - pi[None, :]
+    r2 = np.sum(d * d, axis=1) + eps2
+    inv_r3 = mass / (r2 * np.sqrt(r2))
+    return np.sum(d * inv_r3[:, None], axis=0)
+
+  return np.array([_force_i(pi) for pi in pos])
+
+
+@par.jit
+def nbody_loop(pos, mass, eps2):
+  n = len(pos)
+  out = np.empty((n, 3), dtype=np.float32)
+  for i in range(n):
+    xi, yi, zi = pos[i, 0], pos[i, 1], pos[i, 2]
+    fx = np.float32(0.0)
+    fy = np.float32(0.0)
+    fz = np.float32(0.0)
+    for j in range(n):
+      dx = pos[j, 0] - xi
+      dy = pos[j, 1] - yi
+      dz = pos[j, 2] - zi
+      r2 = dx * dx + dy * dy + dz * dz + eps2
+      s = mass[j] / (r2 * np.sqrt(r2))
+      fx += dx * s
+      fy += dy * s
+      fz += dz * s
+    out[i, 0] = fx
+    out[i, 1] = fy
+    out[i, 2] = fz
+  return out
+
+
 # ---------------------------------------------------------------------------
 # 4. 2D 5-point Jacobi heat stencil (1,024 x 1,024, 20 steps)
 # ---------------------------------------------------------------------------
@@ -182,6 +240,37 @@ def jacobi_par(grid, steps):
   return u
 
 
+@par.jit
+def jacobi_comp(grid, steps):
+  h, w = grid.shape
+  u = grid.copy()
+  nxt = grid.copy()
+  quarter = np.float32(0.25)
+  for _ in range(steps):
+    nxt[1:-1, 1:-1] = np.array(
+      [
+        [quarter * (u[i - 1, j] + u[i + 1, j] + u[i, j - 1] + u[i, j + 1]) for j in range(1, w - 1)]
+        for i in range(1, h - 1)
+      ]
+    )
+    u, nxt = nxt, u
+  return u
+
+
+@par.jit
+def jacobi_loop(grid, steps):
+  h, w = grid.shape
+  u = grid.copy()
+  nxt = grid.copy()
+  quarter = np.float32(0.25)
+  for _ in range(steps):
+    for i in range(1, h - 1):
+      for j in range(1, w - 1):
+        nxt[i, j] = quarter * (u[i - 1, j] + u[i + 1, j] + u[i, j - 1] + u[i, j + 1])
+    u, nxt = nxt, u
+  return u
+
+
 # ---------------------------------------------------------------------------
 # 5. Exponential moving average / 1D IIR filter (chunkwise parallel affine scan)
 # ---------------------------------------------------------------------------
@@ -197,6 +286,13 @@ def ema_scan(x, alpha):
     s = decay * s + alpha * x[t]
     out[t] = s
   return out
+
+
+@par.jit
+def ema_scipy(x, alpha):
+  b = np.array([alpha], dtype=np.float32)
+  a = np.array([np.float32(1.0), -(np.float32(1.0) - alpha)], dtype=np.float32)
+  return psp.signal.lfilter(b, a, x)
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +311,46 @@ def kmeans_step_numpy(points, centroids):
   for col in range(d):
     sums[:, col] = par.scatter_add(k, labels, points[:, col])
   return sums / np.maximum(counts[:, None], np.float32(1.0))
+
+
+@par.jit
+def kmeans_step_comp(points, centroids):
+  k = centroids.shape[0]
+  d = centroids.shape[1]
+  labels = np.array([np.argmin(np.sum((centroids - p[None, :]) ** 2, axis=1)) for p in points])
+  counts = par.scatter_add(k, labels, np.ones(len(points), dtype=np.float32))
+  sums = np.empty((k, d), dtype=np.float32)
+  for col in range(d):
+    sums[:, col] = par.scatter_add(k, labels, points[:, col])
+  return sums / np.maximum(counts[:, None], np.float32(1.0))
+
+
+@par.jit
+def kmeans_step_loop(points, centroids):
+  n, d = points.shape
+  k = centroids.shape[0]
+  sums = np.zeros((k, d), dtype=np.float32)
+  counts = np.zeros(k, dtype=np.float32)
+  for i in range(n):
+    best_d = np.float32(1e30)
+    best_j = 0
+    for j in range(k):
+      acc = np.float32(0.0)
+      for f in range(d):
+        diff = points[i, f] - centroids[j, f]
+        acc += diff * diff
+      if acc < best_d:
+        best_d = acc
+        best_j = j
+    counts[best_j] += np.float32(1.0)
+    for f in range(d):
+      sums[best_j, f] += points[i, f]
+  out = np.empty((k, d), dtype=np.float32)
+  for j in range(k):
+    denom = counts[j] if counts[j] > np.float32(1.0) else np.float32(1.0)
+    for f in range(d):
+      out[j, f] = sums[j, f] / denom
+  return out
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +421,12 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
       "Parakeet (NumPy)": _bench(lambda: black_scholes_numpy(price, strike, t_exp, rate, vol), repeats, check=_chk_bs),
       "Parakeet (comprehension)": _bench(
         lambda: black_scholes_comp(price, strike, t_exp, rate, vol), repeats, check=_chk_bs
+      ),
+      "Parakeet (par operators)": _bench(
+        lambda: black_scholes_par(price, strike, t_exp, rate, vol), repeats, check=_chk_bs
+      ),
+      "Parakeet (loop, 1T)": _bench(
+        lambda: black_scholes_loop(price, strike, t_exp, rate, vol), max(5, repeats // 2), warmup=1, check=_chk_bs
       ),
       "NumPy (broadcast)": _bench(_np_bs, repeats),
     }
@@ -428,7 +570,9 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
   with par.options(backend="threads", num_threads=threads):
     nb_arms = {
       "Parakeet (par operators)": _bench(lambda: nbody_par(pos, mass, eps2), repeats, check=_chk_nb),
+      "Parakeet (comprehension)": _bench(lambda: nbody_comp(pos, mass, eps2), repeats, check=_chk_nb),
       "Parakeet (NumPy)": _bench(lambda: nbody_numpy(pos, mass, eps2), repeats, check=_chk_nb),
+      "Parakeet (loop, 1T)": _bench(lambda: nbody_loop(pos, mass, eps2), max(5, repeats // 2), warmup=1, check=_chk_nb),
       "NumPy (broadcast)": _bench(_np_nbody, max(3, repeats // 3), warmup=1),
     }
   if has_numba:
@@ -487,6 +631,8 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
     jac_arms = {
       "Parakeet (NumPy)": _bench(lambda: jacobi_numpy(grid, j_steps), repeats, check=_chk_jac),
       "Parakeet (par operators)": _bench(lambda: jacobi_par(grid, j_steps), repeats, check=_chk_jac),
+      "Parakeet (comprehension)": _bench(lambda: jacobi_comp(grid, j_steps), repeats, check=_chk_jac),
+      "Parakeet (loop, 1T)": _bench(lambda: jacobi_loop(grid, j_steps), max(5, repeats // 2), warmup=1, check=_chk_jac),
       "NumPy (slicing)": _bench(_np_jacobi, repeats),
     }
   if has_numba:
@@ -528,6 +674,11 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
   with par.options(backend="threads", num_threads=threads):
     ema_arms["Parakeet (parallel scan)"] = _bench(
       lambda: ema_scan(x_ema, alpha), repeats, check=lambda out: ref_ema_box.append(out)
+    )
+    ema_arms["Parakeet (SciPy lfilter)"] = _bench(
+      lambda: ema_scipy(x_ema, alpha),
+      repeats,
+      check=lambda out: np.testing.assert_allclose(out, ref_ema_box[0], rtol=1e-4, atol=1e-4),
     )
   ref_ema = ref_ema_box[0]
   _chk_ema = lambda out: np.testing.assert_allclose(out, ref_ema, rtol=1e-4, atol=1e-4)  # noqa: E731
@@ -574,6 +725,10 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
   with par.options(backend="threads", num_threads=threads):
     km_arms = {
       "Parakeet (NumPy)": _bench(lambda: kmeans_step_numpy(pts, cents), repeats, check=_chk_km),
+      "Parakeet (comprehension)": _bench(lambda: kmeans_step_comp(pts, cents), repeats, check=_chk_km),
+      "Parakeet (loop, 1T)": _bench(
+        lambda: kmeans_step_loop(pts, cents), max(5, repeats // 2), warmup=1, check=_chk_km
+      ),
       "NumPy (matmul + add.at)": _bench(_np_kmeans, max(5, repeats // 2), warmup=1),
     }
   if has_numba:
