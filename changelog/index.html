@@ -1368,6 +1368,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#unreleased-master" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unreleased (master)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Unreleased (master)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#arrow-pandas-and-explicit-library-wrappers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Arrow, pandas, and explicit library wrappers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#compiler-python-subset-generalizations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compiler &amp; Python subset generalizations
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#documentation-benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Documentation &amp; benchmarks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1100-november-26-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1850,6 +1900,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#unreleased-master" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unreleased (master)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Unreleased (master)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#arrow-pandas-and-explicit-library-wrappers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Arrow, pandas, and explicit library wrappers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#compiler-python-subset-generalizations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compiler &amp; Python subset generalizations
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#documentation-benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Documentation &amp; benchmarks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1100-november-26-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2310,6 +2410,71 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="unreleased-master">Unreleased (<code>master</code>)<a class="headerlink" href="#unreleased-master" title="Permanent link">&para;</a></h2>
+<p>Zero-dependency Apache Arrow C Data Interface and full zero-sidecar <code>pandas</code>
+interop, explicit library wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,
+<code>parakeet.arrow</code>, <code>parakeet.pandas</code>) with lightweight cross-version parameter
+support, <code>par.nn</code> / <code>par.optim</code> / <code>par.Alphabet</code>, direct PTX emission and TF32
+Tensor Cores on CUDA, expanded language/type-system documentation, and
+multi-style scientific, bioinformatics, and tabular benchmarks.</p>
+<h3 id="arrow-pandas-and-explicit-library-wrappers">Arrow, pandas, and explicit library wrappers<a class="headerlink" href="#arrow-pandas-and-explicit-library-wrappers" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Zero-dependency Arrow C Data Interface (<code>parakeet/arrow.py</code>):</strong>
+  Import and export <code>Table</code>, <code>MaskedArray</code>, and <code>RaggedArray</code> via
+  <code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code> using only Python <code>ctypes</code> (zero
+  required <code>pyarrow</code> dependency). Supports numeric columns, bitpacked validity
+  bitmaps, and variable-length UTF-8/binary buffers.</li>
+<li><strong>Full zero-sidecar pandas support (<code>parakeet/pandas.py</code>):</strong>
+  Pass real <code>pandas.DataFrame</code> and <code>pandas.Series</code> objects (on both pandas 2.x
+  and pandas 3+) directly into <code>@par.jit</code> functions, or build pipelines with
+  <code>parakeet.pandas</code>. Compiles filtering, <code>groupby</code> (both dynamic unique keys
+  and dense integer codes), <code>merge</code> (<code>left</code>/<code>inner</code>), <code>sort_values</code>,
+  <code>nlargest</code>/<code>nsmallest</code>, <code>rolling</code>, <code>ewm</code>, <code>pct_change</code>, <code>shift</code>, <code>diff</code>,
+  <code>isin</code>, <code>fillna</code>, <code>dropna</code>, <code>assign</code>, and <code>concat</code> onto core array
+  primitives with no special compiler backend for pandas.</li>
+<li><strong>Explicit wrapper modules &amp; lightweight cross-version kwargs (<code>parakeet/numpy.py</code>, <code>parakeet/scipy.py</code>, <code>parakeet/lib/core.py</code>):</strong>
+  Separated library wrappers into clear modules with zero runtime import
+  overhead when optional libraries are not imported. Added <code>aliases</code> and
+  <code>compat_defaults</code> to <code>core.register</code> / <code>core.method</code> so wrapped functions
+  accept renamed or newly introduced NumPy/SciPy keyword arguments across
+  library versions without heavyweight version registries.</li>
+</ul>
+<h3 id="compiler-python-subset-generalizations">Compiler &amp; Python subset generalizations<a class="headerlink" href="#compiler-python-subset-generalizations" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Core primitives &amp; Python semantics:</strong>
+  Generalized <code>par.scatter_reduce</code> (<code>add</code>, <code>min</code>, <code>max</code>, <code>prod</code>), <code>Record</code>
+  dunder dispatch (<code>__getitem__</code>, <code>__len__</code>, <code>__contains__</code>, <code>__iter__</code>,
+  arithmetic/comparison ops), differentiable <code>RaggedArray</code> boolean/integer
+  indexing via <code>IndexExpand</code>, <code>np.unique(..., return_inverse=True)</code>,
+  compile-time <code>dict</code> / <code>set</code> / f-strings, <code>str</code> methods, <code>sorted</code>, <code>iter</code>,
+  and <code>in</code>.</li>
+<li><strong>Deep learning &amp; sequence ergonomics (<code>parakeet/nn.py</code>, <code>parakeet/optim.py</code>, <code>parakeet/alphabet.py</code>):</strong>
+  Added <code>par.nn.Module</code>, <code>par.optim</code> (SGD, Adam, AdamW), compiled
+  <code>par.tree_map</code>, and <code>par.Alphabet</code> / <code>par.Vocab</code> lookup tables.</li>
+<li><strong>CUDA TF32 Tensor Cores &amp; Direct PTX (<code>parakeet/backends/cuda_ptx.py</code>):</strong>
+  Added inline PTX <code>mma.sync</code> TF32 matrix-multiply and monoidal kernels,
+  coalesced <code>cp.async</code> linear cross-entropy, SM-aware tiling, persistent CUBIN
+  disk caching, and a direct PTX 7.8 emitter selectable alongside <code>nvrtc</code> and
+  <code>nvcc</code>.</li>
+</ul>
+<h3 id="documentation-benchmarks">Documentation &amp; benchmarks<a class="headerlink" href="#documentation-benchmarks" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Approachable docs &amp; reference guides:</strong>
+  Added <a href="https://rubinsteyn.com/parakeet/wrappers/"><code>docs/wrappers.md</code></a>
+  (supported/unsupported tables and lightweight API versioning guide),
+  expanded <a href="https://rubinsteyn.com/parakeet/language/"><code>docs/language.md</code></a>
+  (type system, rank/shape inference, Python subset semantics), refreshed
+  <a href="https://rubinsteyn.com/parakeet/primitives/"><code>docs/primitives.md</code></a>,
+  <a href="https://rubinsteyn.com/parakeet/algebra/"><code>docs/algebra.md</code></a>, and
+  <a href="https://rubinsteyn.com/parakeet/rewrites/"><code>docs/rewrites.md</code></a> with SVG
+  diagrams, and removed em dashes throughout the docs.</li>
+<li><strong>Benchmarks (<code>benchmarks/pandas_suite.py</code>, <code>benchmarks/scientific_suite.py</code>, <code>docs/release-benchmarks.md</code>):</strong>
+  Added NVIDIA A100, 32-core CPU, and Apple M1 Pro suites covering GPU
+  pairwise/monoidal kernels, end-to-end nanoGPT, CUDA compilers, cold compile
+  times, bioinformatics, tabular/pandas pipelines, and idiomatic Python style
+  comparisons (<code>_numpy</code>, <code>_comp</code>, <code>_par</code>, <code>_scipy</code>, <code>_loop</code>), backed by
+  committed raw JSON samples and single-panel SVG charts.</li>
+</ul>
 <h2 id="1100-november-26-2026">1.10.0 (November 26, 2026)<a class="headerlink" href="#1100-november-26-2026" title="Permanent link">&para;</a></h2>
 <p>Pythonic custom derivative syntax (<code>@par.jit(jvp=..., vjp=...)</code>,
 <code>@par.jvp_for</code>, <code>@par.vjp_for</code>), parameter-name differentiation (<code>wrt="w"</code>),
