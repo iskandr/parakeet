@@ -99,7 +99,7 @@ def type_value(obj: Any) -> ScalarType | ComplexTypeVal | type | None:
     return obj
   if obj is complex:
     return ComplexTypeVal(Float64, weak=True)
-  if obj in _ABSTRACT_NP_TYPES:
+  if isinstance(obj, type) and obj in _ABSTRACT_NP_TYPES:
     return None
   if isinstance(obj, np.dtype) or (isinstance(obj, type) and issubclass(obj, np.generic)):
     dt = np.dtype(obj)
