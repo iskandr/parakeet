@@ -1255,6 +1255,150 @@ def _make_pandas_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   return outputs
 
 
+def _make_diverse_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
+  outputs: list[tuple[str, str]] = []
+
+  def _render_diverse(json_name: str, hw_label: str, specs: list[tuple]):
+    p = assets_dir / json_name
+    if not p.exists():
+      return
+    data = json.loads(p.read_text())
+    reps = data.get("repeats", 7)
+    footer = f"Source: docs/assets/{json_name} · {hw_label}, n={reps}"
+    for fname, key, title, sub, slt_lbl in specs:
+      if key not in data.get("workloads", {}):
+        continue
+      w_arms = []
+      for name, st in data["workloads"][key]["arms"].items():
+        if st.get("skipped") or not st.get("samples_ms"):
+          continue
+        is_pk = name.startswith("Parakeet")
+        if is_pk and ("1T" in name or "loop" in name or "online" in name or "NumPy vectorized" in name):
+          col = PK_LEGACY if "1T" in name else PK_ALT
+        elif is_pk:
+          col = PK_MAIN
+        elif "JAX" in name:
+          col = BASE_PURPLE
+        elif "NumPy" in name or "eager" in name:
+          col = BASE_SLATE
+        else:
+          col = BASE_BLUE
+        w_arms.append((name, st["samples_ms"], col, is_pk))
+      if not w_arms:
+        continue
+      w_arms.sort(key=lambda item: median(item[1]))
+      vals = [v for _, s, _, _ in w_arms for v in s]
+      vmin = max(0.08, min(vals) * 0.65)
+      vmax = max(vals) * 1.45
+      outputs.append(
+        (
+          fname,
+          _make_single_dot_svg(
+            title=title,
+            subtitle=sub,
+            footer=footer,
+            arms=w_arms,
+            vmin=vmin,
+            vmax=vmax,
+            legacy_label="Parakeet (1T loop)",
+            slate_label=slt_lbl,
+          ),
+        )
+      )
+
+  _render_diverse(
+    "colab-epyc24-diverse.json",
+    "24-core Colab AMD EPYC 7B13 (JAX_PLATFORMS=cpu)",
+    [
+      (
+        "bench-diverse-pagerank-epyc24.svg",
+        "pagerank_100k",
+        "Sparse Graph PageRank on 24-core EPYC (100k nodes, 2M edges)",
+        "CSR SpMV power iteration (25 iters): Parakeet vs. Numba, PyTorch CSR, SciPy CSR, and JAX.",
+        "NumPy / 1T",
+      ),
+      (
+        "bench-diverse-bilateral-epyc24.svg",
+        "bilateral_512",
+        "2D Bilateral Image Filter on 24-core EPYC (512 × 512, 7×7)",
+        "Nonlinear spatial + intensity stencil: Parakeet vs. JAX, Numba, PyTorch unfold, and scikit-image.",
+        "NumPy / eager",
+      ),
+      (
+        "bench-diverse-sinkhorn-epyc24.svg",
+        "sinkhorn_2048",
+        "Sinkhorn Optimal Transport on 24-core EPYC (2,048 × 2,048, D=16)",
+        "20 log-stabilized iterations: Parakeet vs. JAX, PyTorch, Numba online, and SciPy.",
+        "NumPy / eager",
+      ),
+      (
+        "bench-diverse-logreg-epyc24.svg",
+        "logreg_100k",
+        "L2 Logistic Regression on 24-core EPYC (100k × 64, 50 steps)",
+        "Full-batch GD (1-pass & par.value_and_grad) vs. Numba, JAX, scikit-learn L-BFGS, NumPy, and PyTorch.",
+        "NumPy",
+      ),
+      (
+        "bench-diverse-dtw-epyc24.svg",
+        "dtw_1000x128",
+        "Batched Dynamic Time Warping on 24-core EPYC (1,000 × 128)",
+        "Two-row O(T) DP: Parakeet par.parfor vs. Numba, JAX lax.scan, PyTorch, and NumPy.",
+        "NumPy",
+      ),
+      (
+        "bench-diverse-viterbi-epyc24.svg",
+        "viterbi_2000x128",
+        "Batched HMM Viterbi Decoding on 24-core EPYC (2,000 × 128 × 16)",
+        "Log-space max-product + traceback: Parakeet par.parfor vs. Numba, JAX, PyTorch, and NumPy.",
+        "NumPy",
+      ),
+      (
+        "bench-diverse-lorenz-epyc24.svg",
+        "lorenz_rk4_100k",
+        "Batched RK4 Lorenz ODE Ensemble on 24-core EPYC (100k × 500 steps)",
+        "Chaotic 3D ODE integration: Parakeet vs. Numba, JAX fori_loop, PyTorch, and NumPy.",
+        "NumPy",
+      ),
+    ],
+  )
+
+  _render_diverse(
+    "colab-a100-diverse.json",
+    "NVIDIA A100-SXM4-40GB (GPU-resident)",
+    [
+      (
+        "bench-diverse-bilateral-a100.svg",
+        "bilateral_1024_gpu",
+        "2D Bilateral Image Filter on NVIDIA A100 (1,024 × 1,024, 7×7)",
+        "Flat 2D comprehension compiled to 1 CUDA kernel vs. JAX jit, torch.compile, and PyTorch eager.",
+        "PyTorch eager",
+      ),
+      (
+        "bench-diverse-sinkhorn-a100.svg",
+        "sinkhorn_4096_gpu",
+        "Sinkhorn Optimal Transport on NVIDIA A100 (4,096 × 4,096, D=16)",
+        "20 log-stabilized iterations on A100: Parakeet CUDA vs. JAX jit, torch.compile, and PyTorch eager.",
+        "PyTorch eager",
+      ),
+      (
+        "bench-diverse-lorenz-a100.svg",
+        "lorenz_rk4_250k_gpu",
+        "Batched RK4 Lorenz ODE Ensemble on NVIDIA A100 (250k × 500 steps)",
+        "Scalar-register RK4 per CUDA thread vs. JAX jit (fori_loop) and PyTorch eager.",
+        "PyTorch eager",
+      ),
+      (
+        "bench-diverse-logreg-a100.svg",
+        "logreg_200k_gpu",
+        "L2 Logistic Regression on NVIDIA A100 (200k × 64, 50 GD steps)",
+        "par.value_and_grad and manual GEMV on A100 vs. JAX value_and_grad and PyTorch autograd.",
+        "PyTorch eager",
+      ),
+    ],
+  )
+  return outputs
+
+
 def _make_a100_compiler_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   comp_path = assets_dir / "colab-a100-nanogpt-compilers.json"
   if not comp_path.exists():
@@ -2342,6 +2486,8 @@ def generate_all(
   for fname, content in _make_compile_time_svgs(out_dir):
     outputs.append((out_dir / fname, content))
   for fname, content in _make_pandas_suite_svgs(out_dir):
+    outputs.append((out_dir / fname, content))
+  for fname, content in _make_diverse_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
 
   written: list[Path] = []

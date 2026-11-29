@@ -387,19 +387,27 @@ def _scale(factor):
 def _logaddexp(base2: bool):
   def emit(xs, out):
     a, b = xs
-    hi = prim("max", (a, b), out)
-    lo = prim("min", (a, b), out)
-    diff = prim("sub", (lo, hi), out)
+    # Split into (hi, lo) via a single comparison so that when a == b (finite),
+    # hi = a and lo = b (never both a). Then diff = b - a = 0 differentiates
+    # smoothly to exact 1st-order (0.5, 0.5), 2nd-order (+0.25, -0.25), and
+    # all higher-order derivatives without a linear tie branch.
+    a_ge_b = prim("ge", (a, b), Bool)
+    hi = ops.select(a_ge_b, a, b)
+    lo = ops.select(a_ge_b, b, a)
+    # Guard equal infinities (+inf, +inf) or (-inf, -inf) where lo - hi = NaN
+    # (which would also poison reverse-mode AD via 0.0 * NaN).
+    same_inf = ops.land(prim("eq", (a, b), Bool), prim("isinf", (a,), Bool))
+    diff = ops.select(same_inf, Const(0.0, out), prim("sub", (lo, hi), out))
     if base2:
       inner = prim("log1p", (prim("exp2", (diff,), out),), out)
       tail = prim("mul", (inner, Const(1.0 / math.log(2.0), out)), out)
     else:
       tail = prim("log1p", (prim("exp", (diff,), out),), out)
     res = prim("add", (hi, tail), out)
-    # a == b (including infinities of equal sign) would give inf - inf
-    same = prim("eq", (a, b), Bool)
     ln2 = Const(1.0 if base2 else math.log(2.0), out)
-    return ops.select(same, prim("add", (a, ln2), out), res)
+    half = Const(0.5, out)
+    mid = prim("add", (prim("mul", (a, half), out), prim("mul", (b, half), out)), out)
+    return ops.select(same_inf, prim("add", (mid, ln2), out), res)
 
   return emit
 
