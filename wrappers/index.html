@@ -1575,14 +1575,14 @@
 
 <h1 id="library-wrappers-arrow-pandas-interop">Library wrappers &amp; Arrow / pandas interop<a class="headerlink" href="#library-wrappers-arrow-pandas-interop" title="Permanent link">&para;</a></h1>
 <p>Parakeet does <strong>not</strong> build giant per-library compiler sidecars. Instead, four
-thin, explicit wrapper modules—<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,
-<code>parakeet.arrow</code>, and <code>parakeet.pandas</code>—reimplement supported subsets of each
+thin, explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,
+<code>parakeet.arrow</code>, and <code>parakeet.pandas</code>) reimplement supported subsets of each
 ecosystem API using Parakeet's general compile-time records and
 <a href="../primitives/#why-this-set">six core <code>Index*</code> primitives</a>.</p>
 <figure>
   <img alt="Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
 <br />
-<figcaption><strong>Figure 1.</strong> Parakeet's explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>, <code>parakeet.arrow</code>, <code>parakeet.pandas</code>) dissolve into compile-time records and the same core <code>Index*</code> primitives—zero library-specific IR.</figcaption>
+<figcaption><strong>Figure 1.</strong> Parakeet's explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>, <code>parakeet.arrow</code>, <code>parakeet.pandas</code>) dissolve into compile-time records and the same core <code>Index*</code> primitives, with zero library-specific IR.</figcaption>
 </figure>
 <hr />
 <h2 id="where-each-library-is-wrapped">Where each library is wrapped<a class="headerlink" href="#where-each-library-is-wrapped" title="Permanent link">&para;</a></h2>
@@ -1598,13 +1598,13 @@ ecosystem API using Parakeet's general compile-time records and
 <tbody>
 <tr>
 <td><strong>NumPy</strong> (<code>numpy</code>)</td>
-<td><code>parakeet.numpy</code> (<code>linalg</code>, <code>random</code>) — also intercepted automatically on <code>import numpy as np</code></td>
+<td><code>parakeet.numpy</code> (<code>linalg</code>, <code>random</code>), also intercepted automatically on <code>import numpy as np</code></td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py"><code>parakeet/numpy.py</code></a> + <code>parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py</code></td>
 <td><code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexScatter</code>, <code>IndexTile</code></td>
 </tr>
 <tr>
 <td><strong>SciPy</strong> (<code>scipy</code>)</td>
-<td><code>parakeet.scipy</code> (<code>special</code>, <code>linalg</code>, <code>spatial.distance</code>, <code>signal</code>) — also auto-registered on <code>import scipy</code> when installed</td>
+<td><code>parakeet.scipy</code> (<code>special</code>, <code>linalg</code>, <code>spatial.distance</code>, <code>signal</code>), also auto-registered on <code>import scipy</code> when installed</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py"><code>parakeet/scipy.py</code></a> (pure compiled Python + <code>np.linalg</code>)</td>
 <td><code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code> (chunkwise <code>lfilter</code>), <code>IndexTile</code> (<code>cdist</code>)</td>
 </tr>
@@ -1637,19 +1637,19 @@ nullable-array code compile natively without any pandas-specific IR:</p>
 <li><strong>Generalized <code>par.scatter_reduce</code> + sibling fusion (<code>IndexScatter</code>):</strong>
    <a href="../operators/#scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op=..., where=...)</code></a>
    exposes <code>IndexScatter</code>'s associative <code>add</code>, <code>mul</code>, <code>min</code>, and <code>max</code> ops with
-   an optional validity <code>where</code> guard—and sibling fusion merges multiple
+   an optional validity <code>where</code> guard, and sibling fusion merges multiple
    <code>groupby</code> aggregations (<code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>prod</code>, <code>count</code>) over
    the same keys into <strong>one single-pass <code>IndexScatter</code></strong>.</li>
 <li><strong>Zero-dependency Arrow PyCapsule protocol (<code>signature.py</code> + <code>parakeet.arrow</code>):</strong>
    any object implementing <code>__arrow_c_array__</code> or <code>__arrow_c_stream__</code>
    (PyArrow, pandas 3+, Polars, DuckDB, nanoarrow) crosses the <code>@par.jit</code>
-   boundary automatically with zero copy—and zero hard dependency on <code>pyarrow</code>
+   boundary automatically with zero copy and zero hard dependency on <code>pyarrow</code>
    or <code>pandas</code>.</li>
 </ol>
 <hr />
 <h2 id="1-numpy-parakeetnumpy">1. NumPy (<code>parakeet.numpy</code>)<a class="headerlink" href="#1-numpy-parakeetnumpy" title="Permanent link">&para;</a></h2>
 <p>Use either <code>import numpy as np</code> or <code>import parakeet.numpy as pnp</code> inside
-<code>@par.jit</code>—both invoke the exact same compiled handlers. See
+<code>@par.jit</code>; both invoke the exact same compiled handlers. See
 <a href="../supported/">Supported functions</a> for the auto-generated full function list,
 or inspect live at runtime via <code>par.numpy.supported()</code>,
 <code>par.numpy.unsupported_kwargs()</code>, and <code>par.numpy.unsupported_submodules()</code>.</p>
@@ -1781,7 +1781,7 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 <hr />
 <h2 id="4-pandas-parakeetpandas">4. pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h2>
 <p><code>parakeet.pandas</code> provides a thin columnar <code>Series</code> / <code>DataFrame</code> / <code>GroupBy</code>
-layer over <code>parakeet.arrow.Table</code> and <code>MaskedArray</code>—every operation compiles
+layer over <code>parakeet.arrow.Table</code> and <code>MaskedArray</code>, where every operation compiles
 directly to <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexFilter</code>, fused
 <code>IndexScatter</code>, and <code>FrozenHashTable</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>

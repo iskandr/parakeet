@@ -1812,7 +1812,7 @@ the abstract-algebra name, the idea is simple and concrete:</p>
 <ol>
 <li>A <strong>state</strong> <code>S</code> (a scalar or a small tuple of numbers, like <code>(m, l, o)</code>).</li>
 <li>A <strong>combine rule</strong> <code>⊕</code> that merges two partial states and is <strong>associative</strong>:
-   <code>(a ⊕ b) ⊕ c = a ⊕ (b ⊕ c)</code> — meaning you can parenthesize and group chunks
+   <code>(a ⊕ b) ⊕ c = a ⊕ (b ⊕ c)</code>, meaning you can parenthesize and group chunks
    in any tree without changing the mathematical answer.</li>
 <li>An <strong>identity</strong> <code>e</code> for empty chunks (<code>e ⊕ a = a ⊕ e = a</code>).</li>
 </ol>
@@ -1873,7 +1873,7 @@ register state <code>S</code>, and merge those tile summaries with <code>⊕</co
 Affine composition <code>(a₂, b₂) ∘ (a₁, b₁)</code> and first-index <code>argmin</code> are <em>not</em>
 commutative (<code>a ⊕ b ≠ b ⊕ a</code>), yet because they are <strong>associative</strong>, Parakeet
 can still process chunks in parallel and merge chunk summaries in left-to-right
-order—getting full parallelism and <code>O(1)</code> scratch memory while preserving exact
+order, getting full parallelism and <code>O(1)</code> scratch memory while preserving exact
 sequence and tie-breaking semantics.</p>
 <hr />
 <h2 id="assumptions">Assumptions Parakeet makes about your code<a class="headerlink" href="#assumptions" title="Permanent link">&para;</a></h2>
@@ -1888,7 +1888,7 @@ left-to-right CPython execution:</p>
   <a href="#bilinear-contraction-reassociation">contraction reassociation</a>,
   <a href="#chunkwise-state-space-duality">chunkwise scans</a>, and privatized
   <a href="../primitives/#scatter"><code>IndexScatter</code></a> assume real-arithmetic
-  associativity—the same trade-off made by NumPy's pairwise summation and
+  associativity, the same trade-off made by NumPy's pairwise summation and
   cuBLAS. On CUDA, opting into <code>par.config.tensor_cores = True</code> additionally
   uses TF32 (10-bit mantissa) for FP32 matrix multiplies, matching PyTorch's
   <code>allow_tf32=True</code>.</li>
@@ -2008,7 +2008,7 @@ dead tiles statically via coordinate boxes.</p>
 <p><a id="law-1-rescaled-semiring-monoids"></a></p>
 <p>Softmax attention, linear cross-entropy, and Gaussian/RBF kernel regression all
 normalize by a row-wide <code>max</code> and <code>sum(exp(...))</code> before taking a weighted
-sum—naively allocating <code>O(N · M)</code> or <code>O(M · V)</code> intermediates.</p>
+sum, naively allocating <code>O(N · M)</code> or <code>O(M · V)</code> intermediates.</p>
 <p>Tracking the running maximum <code>m</code>, normalizing denominator <code>l</code>, and unnormalized
 output <code>o</code> forms an associative <a href="#what-is-a-monoid">monoid</a> <code>(S, ⊕, e)</code>:</p>
 <div class="pk-eq">
@@ -2044,7 +2044,7 @@ merge in any grouping with zero score-matrix allocation:</p>
 <li><strong>Ordered pairwise tile folds (<code>pairwise fold tiling</code>):</strong>
   <a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a> carries multiple scalar fields
   (<code>Fold.carries</code>, such as <code>(min_dist, idx)</code> or <code>(weight_sum, value_sum)</code>)
-  across L1/SRAM score tiles merged strictly left-to-right—eliminating
+  across L1/SRAM score tiles merged strictly left-to-right, eliminating
   <code>O(Q · R)</code> distance matrices in exact 1-NN and inverse-distance smoothing
   while preserving NumPy's exact first-index rule on ties and NaNs.</li>
 <li><strong>Keyed histogram fusion (<a href="../primitives/#scatter"><code>IndexScatter</code></a>):</strong> sibling
@@ -2067,7 +2067,7 @@ merge in any grouping with zero score-matrix allocation:</p>
 <code>K = C_kv @ W_uk</code>, <code>V = C_kv @ W_uv</code>) can cost orders of magnitude more FLOPs
 and memory in the wrong parenthesization:</p>
 <div class="pk-eq">
-For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C) &nbsp;&nbsp;— pick min( M·R·(K + P),  K·P·(M + R) ) FLOPs
+For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C) &nbsp;&nbsp;(pick min( M·R·(K + P),  K·P·(M + R) ) FLOPs)
 </div>
 
 <div class="pk-xform">

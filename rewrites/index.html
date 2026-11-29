@@ -1609,19 +1609,21 @@
 
 <h1 id="rewrite-rules-thesis-lineage">Rewrite rules &amp; thesis lineage<a class="headerlink" href="#rewrite-rules-thesis-lineage" title="Permanent link">&para;</a></h1>
 <p>This reference maps each algebraic rewrite to its compiler pass and shows how
-Parakeet 1.x builds on the original NYU research—first introduced at
-<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn">USENIX HotPar '12</a>
-and in the <a href="https://vimeo.com/73895275">PyData Boston '13</a> and
+Parakeet 1.x builds on the original NYU research, first presented in a 2012
+workshop paper on parallel computing
+(<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>,
+USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in the
+<a href="https://vimeo.com/73895275">PyData Boston '13</a> and
 <a href="https://vimeo.com/79556629">PyData NYC '13</a> talks, and formalized in two NYU
 PhD theses:</p>
 <ul>
 <li><strong>[H]</strong> <a href="https://github.com/hielscher">Eric Hielscher</a>,
   <a href="https://cs.nyu.edu/media/publications/eric_h.pdf"><em>Locality Optimization for Data Parallel Programs</em></a>
-  (NYU, 2013; <a href="https://arxiv.org/abs/1304.1835">arXiv:1304.1835</a>) — cache/register
+  (NYU, 2013; <a href="https://arxiv.org/abs/1304.1835">arXiv:1304.1835</a>): cache/register
   tiling and loop interchange over operator trees.</li>
 <li><strong>[R]</strong> <a href="https://rubinsteyn.com/">Alex Rubinsteyn</a>,
   <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf"><em>Runtime Compilation of Array-Oriented Python Programs</em></a>
-  (NYU, 2014) — type specialization, data-parallel operators, and fusion rules.</li>
+  (NYU, 2014): type specialization, data-parallel operators, and fusion rules.</li>
 </ul>
 <p><em>(For the cohesive conceptual story behind these passes, read
 <a href="../primitives/">Operators &amp; compilation walkthrough</a> and
@@ -1725,7 +1727,7 @@ into one disjoint-union kernel to cut launch overhead.</p>
 <p>Extends <code>[H]</code>'s <code>TiledMap</code> to any rank <code>≥ 2</code> <a href="../primitives/#map"><code>IndexMap</code></a>
 wrapping one <a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a> (arbitrary folds,
 structured multi-field <code>Carry</code> states, and prologues/epilogues), with explicit
-<code>TileStage</code> on-chip tile buffers—driving CPU L1/L2 cache tiles, <code>2×4</code> register
+<code>TileStage</code> on-chip tile buffers, driving CPU L1/L2 cache tiles, <code>2×4</code> register
 jamming, GPU <code>__shared__</code> / <code>threadgroup</code> staging, Metal <code>simdgroup_matrix</code>,
 and CUDA TF32 <code>mma.sync</code> from one IR (<a href="../primitives/#tile"><code>IndexTile</code></a>).</p>
 </div>

@@ -956,7 +956,7 @@
   <a href="#map" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. IndexMap — independent N-D grid
+        1. IndexMap: independent N-D grid
       
     </span>
   </a>
@@ -967,7 +967,7 @@
   <a href="#reduce-and-fold" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. IndexReduce — N-D axis collapse, multi-Carry folds &amp; guarded reductions
+        2. IndexReduce: N-D axis collapse, multi-Carry folds &amp; guarded reductions
       
     </span>
   </a>
@@ -978,7 +978,7 @@
   <a href="#scan" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. IndexScan — running prefixes &amp; recurrences
+        3. IndexScan: running prefixes &amp; recurrences
       
     </span>
   </a>
@@ -989,7 +989,7 @@
   <a href="#filter-and-expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. IndexFilter — 0/1 boolean compaction shortcut
+        4. IndexFilter: 0/1 boolean compaction shortcut
       
     </span>
   </a>
@@ -1000,7 +1000,7 @@
   <a href="#expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. IndexExpand — two-pass 1-to-K ragged emission
+        5. IndexExpand: two-pass 1-to-K ragged emission
       
     </span>
   </a>
@@ -1011,7 +1011,7 @@
   <a href="#scatter" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. IndexScatter — N-D data-dependent indexed accumulation
+        6. IndexScatter: N-D data-dependent indexed accumulation
       
     </span>
   </a>
@@ -1022,7 +1022,7 @@
   <a href="#wavefront" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. IndexWavefront — anti-diagonal hyperplane recurrences
+        7. IndexWavefront: anti-diagonal hyperplane recurrences
       
     </span>
   </a>
@@ -1033,7 +1033,7 @@
   <a href="#tile" class="md-nav__link">
     <span class="md-ellipsis">
       
-        8. IndexTile — optimizer-emitted composable N-D blocking
+        8. IndexTile: optimizer-emitted composable N-D blocking
       
     </span>
   </a>
@@ -1703,7 +1703,7 @@
   <a href="#map" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. IndexMap — independent N-D grid
+        1. IndexMap: independent N-D grid
       
     </span>
   </a>
@@ -1714,7 +1714,7 @@
   <a href="#reduce-and-fold" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. IndexReduce — N-D axis collapse, multi-Carry folds &amp; guarded reductions
+        2. IndexReduce: N-D axis collapse, multi-Carry folds &amp; guarded reductions
       
     </span>
   </a>
@@ -1725,7 +1725,7 @@
   <a href="#scan" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. IndexScan — running prefixes &amp; recurrences
+        3. IndexScan: running prefixes &amp; recurrences
       
     </span>
   </a>
@@ -1736,7 +1736,7 @@
   <a href="#filter-and-expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. IndexFilter — 0/1 boolean compaction shortcut
+        4. IndexFilter: 0/1 boolean compaction shortcut
       
     </span>
   </a>
@@ -1747,7 +1747,7 @@
   <a href="#expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. IndexExpand — two-pass 1-to-K ragged emission
+        5. IndexExpand: two-pass 1-to-K ragged emission
       
     </span>
   </a>
@@ -1758,7 +1758,7 @@
   <a href="#scatter" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. IndexScatter — N-D data-dependent indexed accumulation
+        6. IndexScatter: N-D data-dependent indexed accumulation
       
     </span>
   </a>
@@ -1769,7 +1769,7 @@
   <a href="#wavefront" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. IndexWavefront — anti-diagonal hyperplane recurrences
+        7. IndexWavefront: anti-diagonal hyperplane recurrences
       
     </span>
   </a>
@@ -1780,7 +1780,7 @@
   <a href="#tile" class="md-nav__link">
     <span class="md-ellipsis">
       
-        8. IndexTile — optimizer-emitted composable N-D blocking
+        8. IndexTile: optimizer-emitted composable N-D blocking
       
     </span>
   </a>
@@ -1885,14 +1885,16 @@
   broadcasting or drops into CPython.</li>
 </ul>
 <p>Traditional compilers flatten array code into C <code>for</code>-loops and then try to
-recover parallelism and cache reuse via fragile dependence analysis. Introduced
-at <a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn">USENIX HotPar '12</a>
-and <a href="https://vimeo.com/73895275">PyData '13</a>, and formalized in the NYU PhD
-theses of <a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a>
-and <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>,
-Parakeet keeps array programs in <strong>algebraic operator form</strong> until the final
-lowering step—so fusion, tiling, and differentiation stay small, sound
-algebraic rewrites.</p>
+recover parallelism and cache reuse via fragile dependence analysis. Parakeet
+takes the opposite approach (first presented in a 2012 parallel-computing
+workshop paper,
+<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>
+at USENIX HotPar '12, and formalized in the NYU PhD theses of
+<a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a> and
+<a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>):
+it keeps array programs in <strong>algebraic operator form</strong> until the final lowering
+step, so fusion, tiling, and differentiation stay small, sound algebraic
+rewrites.</p>
 <hr />
 <h2 id="what-the-index-prefix-means">What does the <code>Index</code> prefix mean?<a class="headerlink" href="#what-the-index-prefix-means" title="Permanent link">&para;</a></h2>
 <p>At the Python surface, operators are <strong>array-driven</strong>: <code>par.map(f, X)</code> iterates
@@ -1920,10 +1922,10 @@ array expression into a <strong>coordinate-driven</strong> <code>Index*</code> p
 special cases.</p>
 <hr />
 <h2 id="why-this-set">A minimal, fundamental operator basis<a class="headerlink" href="#why-this-set" title="Permanent link">&para;</a></h2>
-<p>Parakeet's IR has <strong>six mathematically irreducible primitives</strong>—partitioning
-array computation by <strong>data-dependence topology</strong> and <strong>output cardinality</strong>—plus
-one <code>0/1</code> boolean shortcut (<code>IndexFilter</code>) and one optimizer-derived blocking
-schedule (<code>IndexTile</code>).</p>
+<p>Parakeet's IR has <strong>six mathematically irreducible primitives</strong> that partition
+array computation by <strong>data-dependence topology</strong> and <strong>output cardinality</strong>,
+plus one <code>0/1</code> boolean shortcut (<code>IndexFilter</code>) and one optimizer-derived
+blocking schedule (<code>IndexTile</code>).</p>
 <figure>
   <img alt="Parakeet index-space operator basis: six irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule" src="../assets/diag-operator-basis.svg" />
 <br />
@@ -1992,7 +1994,7 @@ schedule (<code>IndexTile</code>).</p>
 </table>
 <hr />
 <h2 id="the-eight-operators">The eight operators: traversal, generation, and contours<a class="headerlink" href="#the-eight-operators" title="Permanent link">&para;</a></h2>
-<h3 id="map">1. <code>IndexMap</code> — independent N-D grid<a class="headerlink" href="#map" title="Permanent link">&para;</a></h3>
+<h3 id="map">1. <code>IndexMap</code>: independent N-D grid<a class="headerlink" href="#map" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> <code>0</code> inter-cell dependencies; arbitrary N-D <code>1-to-1</code> output grid (all coordinates sit on wave <code>t = 0</code>).</li>
 <li><strong>Rewrites unlocked:</strong> vertical chain fusion (<code>np.tanh(x * a) + b</code>), sibling merging (<code>sin(x), cos(x)</code>), nested map flattening, and CUDA horizontal batching.</li>
@@ -2003,7 +2005,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 3.</strong> <code>IndexMap</code>: every coordinate <code>(i, j)</code> sits on the same parallel wave (<code>t = 0</code>) and generates <code>out[i, j]</code> independently.</figcaption>
 </figure>
-<h3 id="reduce-and-fold">2. <code>IndexReduce</code> — N-D axis collapse, multi-<code>Carry</code> folds &amp; guarded reductions<a class="headerlink" href="#reduce-and-fold" title="Permanent link">&para;</a></h3>
+<h3 id="reduce-and-fold">2. <code>IndexReduce</code>: N-D axis collapse, multi-<code>Carry</code> folds &amp; guarded reductions<a class="headerlink" href="#reduce-and-fold" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> collapses an arbitrary N-D box into one or more scalar accumulators (<code>folds</code>), each optionally carrying extra <a href="../algebra/#what-is-a-monoid">monoid</a> state fields (<code>Carry</code>) and an optional <code>where</code> predicate guard.</li>
 <li><strong>Execution:</strong> associative combiners (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, bitwise) run as an <code>O(log K)</code> parallel tree; ordered <code>Carry</code> folds (<code>argmin</code>, Welford variance, <a href="../operators/#fold"><code>par.fold</code></a>) stream in <code>O(1)</code> registers and merge strictly left-to-right to keep exact tie and NaN semantics.</li>
@@ -2014,7 +2016,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 4.</strong> <code>IndexReduce</code>: associative combiners collapse in an <code>O(log K)</code> parallel tree (left), while ordered <code>Carry</code> folds merge left-to-right to preserve exact tie and NaN semantics (right).</figcaption>
 </figure>
-<h3 id="scan">3. <code>IndexScan</code> — running prefixes &amp; recurrences<a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
+<h3 id="scan">3. <code>IndexScan</code>: running prefixes &amp; recurrences<a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> 1D causal prefix chain <code>y[i] = x₀ ⊕ … ⊕ xᵢ</code> with a fused <code>emit</code> block (<code>np.cumsum(x) * 2 + 1</code> in one pass); multi-axis scans compose cleanly by nesting <code>IndexScan</code> inside an outer <code>IndexMap</code>.</li>
 <li><strong>Execution:</strong> associative combiners run a 3-stage parallel chunk scan (local scan → chunk-totals scan → parallel offset add); affine and bilinear <code>for t:</code> loops rewrite via <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</li>
@@ -2025,7 +2027,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 5.</strong> <code>IndexScan</code>: logical left-to-right prefix dependence executes via a 3-stage parallel chunk scan (or chunked GEMMs via chunkwise state-space duality for affine/bilinear recurrences).</figcaption>
 </figure>
-<h3 id="filter-and-expand">4. <code>IndexFilter</code> — <code>0/1</code> boolean compaction shortcut<a class="headerlink" href="#filter-and-expand" title="Permanent link">&para;</a></h3>
+<h3 id="filter-and-expand">4. <code>IndexFilter</code>: <code>0/1</code> boolean compaction shortcut<a class="headerlink" href="#filter-and-expand" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> <code>0/1</code> specialization of <code>IndexExpand</code> that evaluates <code>pred(i) ∈ {0, 1}</code> in parallel, prefix-sums kept counts, and compacts matching indices in order (<code>K ≤ N</code>).</li>
 <li><strong>Rewrites unlocked:</strong> merges chained filters (<code>Filter ∘ Filter → p ∧ q</code>) and folds <code>Filter ∘ Reduce</code> (<code>np.sum(x[x &gt; 0])</code>) directly into a zero-allocation guarded <code>IndexReduce(where=...)</code>.</li>
@@ -2036,7 +2038,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 6.</strong> <code>IndexFilter</code>: evaluates <code>pred(i)</code> in parallel, computes compacted offsets via prefix sum, and writes only kept items in order.</figcaption>
 </figure>
-<h3 id="expand">5. <code>IndexExpand</code> — two-pass <code>1-to-K</code> ragged emission<a class="headerlink" href="#expand" title="Permanent link">&para;</a></h3>
+<h3 id="expand">5. <code>IndexExpand</code>: two-pass <code>1-to-K</code> ragged emission<a class="headerlink" href="#expand" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> lock-free variable-length <code>1-to-K</code> fan-out (generalizing <code>IndexFilter</code> to any <code>cᵢ ≥ 0</code>) emitting one or more flat arrays paired with CSR <code>offsets</code> as a <code>RaggedArray(values, offsets)</code>.</li>
 <li><strong>Execution:</strong> Pass 1 evaluates <code>count_fn(i)</code> in parallel and exclusive-scans CSR <code>offsets</code>; Pass 2 evaluates <code>emit_fn(i, k)</code> for <code>0 ≤ k &lt; cᵢ</code> in parallel with zero locks or dynamic reallocation.</li>
@@ -2047,7 +2049,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 7.</strong> <code>IndexExpand</code>: two-pass lock-free 1-to-K expansion (count → CSR prefix offsets → parallel emit into <code>RaggedArray</code>).</figcaption>
 </figure>
-<h3 id="scatter">6. <code>IndexScatter</code> — N-D data-dependent indexed accumulation<a class="headerlink" href="#scatter" title="Permanent link">&para;</a></h3>
+<h3 id="scatter">6. <code>IndexScatter</code>: N-D data-dependent indexed accumulation<a class="headerlink" href="#scatter" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> arbitrary N-D input domain folding one or more channels (<code>updates</code>) into data-dependent bins <code>buf[target] ⊕= val</code> via an associative combiner (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>assign</code>), with optional <code>where</code> guard.</li>
 <li><strong>Rewrites unlocked:</strong> algebraic transpose (adjoint) of gather <code>x[idx]</code> under <a href="../autodiff/"><code>par.grad</code></a>; sibling scatters sharing <code>target</code> fuse into one pass, lowering to thread-privatized histograms on CPU and parallel <code>atomicAdd</code> on CUDA.</li>
@@ -2058,7 +2060,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 8.</strong> <code>IndexScatter</code>: irregular data-dependent writes collide on target bins and fold via an associative <code>⊕</code> (privatized on CPU, atomic on GPU).</figcaption>
 </figure>
-<h3 id="wavefront">7. <code>IndexWavefront</code> — anti-diagonal hyperplane recurrences<a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
+<h3 id="wavefront">7. <code>IndexWavefront</code>: anti-diagonal hyperplane recurrences<a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> multi-axis causal recurrence where cell <code>(i, j)</code> reads <code>(i−1, j)</code>, <code>(i, j−1)</code>, and <code>(i−1, j−1)</code>. Sweeps anti-diagonals <code>d = i + j</code> sequentially while running all cells on each diagonal in parallel in a <code>3</code>-slot rolling ring buffer (<code>O(M)</code> RAM instead of <code>O(M · N)</code>).</li>
 <li><strong>Capabilities today:</strong> multi-field tuple / <code>NamedTuple</code> states (e.g. 3-state affine-gap Gotoh), custom semirings, diagonal banding (<code>|i − j| ≤ band</code>), batched variable-length grids, and <code>O(√M · N)</code> checkpointed AD (<code>par.soft_align</code>).</li>
@@ -2070,7 +2072,7 @@ schedule (<code>IndexTile</code>).</p>
 <br />
 <figcaption><strong>Figure 9.</strong> <code>IndexWavefront</code>: sweeps diagonal contours <code>d = i + j</code> sequentially while running all cells on each diagonal in parallel using a 3-slot rolling ring buffer.</figcaption>
 </figure>
-<h3 id="tile">8. <code>IndexTile</code> — optimizer-emitted composable N-D blocking<a class="headerlink" href="#tile" title="Permanent link">&para;</a></h3>
+<h3 id="tile">8. <code>IndexTile</code>: optimizer-emitted composable N-D blocking<a class="headerlink" href="#tile" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> never written by users; partitions an arbitrary N-D index space into blocks (<code>tile_shape</code>), staging input slices into explicit on-chip <code>TileStage</code> buffers (<code>cache</code>, <code>shared</code>, or <code>register</code>) and nesting ordinary operator IR (including inner <code>IndexTile</code>s).</li>
 <li><strong>Targets unified:</strong> drives CPU L1/L2 cache blocking and <code>2×4</code> register jamming, Apple Metal <code>threadgroup</code> + <code>simdgroup_matrix</code> tiles, and NVIDIA CUDA <code>__shared__</code> double-buffered <code>cp.async</code> + TF32 <code>mma.sync</code> kernels from one IR (following <a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Hielscher 2013</a>).</li>
@@ -2177,7 +2179,7 @@ compiled schedule Parakeet produces. (To inspect raw SSA loop IR, see
 <figcaption><strong>Figure 13.</strong> Exact 1-NN pairwise fold tiling streams 16×128 score tiles in L1/SRAM with ordered carry merges, eliminating the Q×R distance matrix.</figcaption>
 </figure>
 <p><a href="#what-the-index-prefix-means">Indexification</a> turns the 3D broadcast <code>delta</code>
-and squared sum <code>d2</code> directly into index expressions inside <code>argmin</code>—eliminating
+and squared sum <code>d2</code> directly into index expressions inside <code>argmin</code>, eliminating
 both the <code>(Q, R, D)</code> difference tensor and <code>(Q, R)</code> distance matrix.
 <strong><a href="../algebra/#ordered-pairwise-folds-and-privatized-scatter">Ordered pairwise fold tiling</a></strong>
 then blocks the search into <code>16 × 128</code> L1/SRAM score tiles merged strictly

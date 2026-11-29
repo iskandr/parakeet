@@ -1576,7 +1576,7 @@ wins or loses and how to tune your code.</p>
 </tr>
 <tr>
 <td>Pairwise kernels, attention, cross-entropy, 1-NN (<code>O(N²)</code> buffers tiled away)</td>
-<td>Single-threaded transcendentals (<code>np.tanh</code>, <code>np.exp</code> — NumPy uses SIMD; Parakeet wins once multi-core kicks in)</td>
+<td>Single-threaded transcendentals (<code>np.tanh</code>, <code>np.exp</code>: NumPy uses SIMD; Parakeet wins once multi-core kicks in)</td>
 </tr>
 <tr>
 <td>Algorithms that would otherwise need a Python loop (stencils, Julia set, DP, bit-parallel bio kernels)</td>
@@ -1731,7 +1731,7 @@ threads, <code>float32</code>, identical Python source):</p>
 <p>N-body and k-means do thousands of operations per output element (186× faster
 than 1 core on n-body). Heat equation runs 600 kernels on device-resident grids
 with zero intermediate host copies (down from 1.4 s before residency).
-Black-Scholes is mostly PCIe transfer (240 MB in, 80 MB out)—passing
+Black-Scholes is mostly PCIe transfer (240 MB in, 80 MB out); passing
 <code>par.to_device</code> inputs removes that bus bottleneck across repeated calls.</p>
 <h2 id="tiling">Cache and register tiling<a class="headerlink" href="#tiling" title="Permanent link">&para;</a></h2>
 <p>Any 2D+ map wrapping a reduction (<code>a @ b</code>, <code>allpairs</code>, <code>einsum</code>, tropical
@@ -1761,7 +1761,7 @@ micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).</p>
 </tr>
 <tr>
 <td>NumPy (Accelerate BLAS, <code>blas=True</code>)</td>
-<td style="text-align: right;">—</td>
+<td style="text-align: right;">N/A</td>
 <td style="text-align: right;">4.5 ms</td>
 </tr>
 </tbody>

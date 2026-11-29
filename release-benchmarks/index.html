@@ -2049,7 +2049,7 @@ faster on GBDT trees.</p>
 <div class="pk-prim-head"><strong>Bioinformatics &amp; Cold Compile Times</strong></div>
 <p>Parakeet runs <strong>6.3×</strong> faster than <code>rapidfuzz</code>, <strong>8.8×</strong> faster than <code>edlib</code>,
 <strong>7.3×</strong> faster than <code>parasail</code>, <strong>6.6×</strong> faster than PyTorch SVD on Kabsch
-RMSD, and <strong>955 Mbp/s</strong> on long-read RNA—while compiling <strong>2–11× faster</strong> than
+RMSD, and <strong>955 Mbp/s</strong> on long-read RNA, while compiling <strong>2–11× faster</strong> than
 parallel Numba on CPU and <strong>1.6–4.8× faster</strong> than JAX <code>jit</code> on A100 nanoGPT.</p>
 <p><a href="#bioinformatics-and-structural-biology-32-core-cpu">Bioinformatics</a> · <a href="#cold-compile-times-first-call-vs-warmed-runtime">Cold compile times</a></p>
 </div>
@@ -2592,9 +2592,9 @@ scikit-learn's Cython <code>HistGradientBoosting</code> (<code>50,000 × 16</cod
 <hr />
 <h2 id="scientific-computing-numba-benchmark-suite-32-core-cpu">Scientific computing (Numba benchmark suite, 32-core CPU)<a class="headerlink" href="#scientific-computing-numba-benchmark-suite-32-core-cpu" title="Permanent link">&para;</a></h2>
 <p>Six classic scientific computing kernels commonly used to benchmark Numba and
-array compilers—Black-Scholes option pricing, Mandelbrot fractal iteration,
+array compilers (Black-Scholes option pricing, Mandelbrot fractal iteration,
 direct <code>O(N²)</code> N-body forces, a 2D 5-point Jacobi PDE stencil, an exponential
-moving average (EMA) recurrence, and a K-means Lloyd iteration—implemented in
+moving average (EMA) recurrence, and a K-means Lloyd iteration), implemented in
 <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/scientific_suite.py"><code>benchmarks/scientific_suite.py</code></a>
 and timed on 32 cores against Numba (<code>@njit(parallel=True)</code> and 1T), NumPy,
 SciPy, PyTorch, and scikit-learn.</p>
@@ -2621,7 +2621,7 @@ SciPy, PyTorch, and scikit-learn.</p>
 <figure>
   <img alt="Exponential moving average parallel scan on 32-core CPU" src="../assets/bench-sci-ema-cpu32.svg" />
 <br />
-<figcaption><strong>Figure 23.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's chunkwise parallel affine scan (17.66 ms) parallelizes a first-order IIR recurrence across all 32 cores—1.79× faster than Numba 1T (31.64 ms) and 4.31× faster than native float32 SciPy <code>lfilter</code> (76.06 ms).</figcaption>
+<figcaption><strong>Figure 23.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's chunkwise parallel affine scan (17.66 ms) parallelizes a first-order IIR recurrence across all 32 cores: 1.79× faster than Numba 1T (31.64 ms) and 4.31× faster than native float32 SciPy <code>lfilter</code> (76.06 ms).</figcaption>
 </figure>
 <figure>
   <img alt="K-means Lloyd iteration on 32-core CPU" src="../assets/bench-sci-kmeans-cpu32.svg" />
@@ -2800,7 +2800,7 @@ disk cache on GPU).</p>
    full unrolled Jacobi SVD from Python instead of calling precompiled LAPACK).</li>
 <li><strong>Analytic tiling vs. XLA autotuning on GPU:</strong> On A100 nanoGPT, Parakeet's
    analytic schedules compile the entire forward + backward + Adam step in
-   <strong>8.4–27.1 s</strong>—close to <code>torch.compile</code> (<code>5.4–18.7 s</code>) and <strong>1.6–4.8× faster</strong>
+   <strong>8.4–27.1 s</strong>, close to <code>torch.compile</code> (<code>5.4–18.7 s</code>) and <strong>1.6–4.8× faster</strong>
    than JAX <code>jit</code> (<code>20.7–79.9 s</code>), where XLA spends tens of seconds autotuning
    Triton GEMM tiles to reach its faster warmed step time.</li>
 </ol>
@@ -2822,7 +2822,7 @@ disk cache on GPU).</p>
 <figure>
   <img alt="Cold compile time on 32-core CPU scientific suite" src="../assets/bench-compile-cpu32-scientific.svg" />
 <br />
-<figcaption><strong>Figure 34.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads—1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
+<figcaption><strong>Figure 34.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
 </figure>
 <figure>
   <img alt="Cold compile time on 32-core CPU bioinformatics suite" src="../assets/bench-compile-cpu32-bio.svg" />
@@ -2913,7 +2913,7 @@ disk cache on GPU).</p>
 <li>On long-read RNA mapping, <code>minimap2</code> (<code>mappy</code>) performs full splice-aware
   seed-chain-align over transcriptome references, whereas Parakeet's
   <code>patro_longread_rna</code> implements lightweight SSHash k-mer pseudoalignment and
-  delta-map coverage—an intentionally apples-to-oranges throughput contrast
+  delta-map coverage, an intentionally apples-to-oranges throughput contrast
   showing why pseudoalignment is 72× faster than full alignment.</li>
 <li>On Kabsch 3D RMSD, Biotite converts coordinates to <code>float32</code>, while Parakeet,
   PyTorch, and NumPy compute in <code>float64</code>.</li>

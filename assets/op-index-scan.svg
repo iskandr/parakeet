@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="239" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexScan — Prefix Propagation &amp; 3-Stage Parallel Chunk Scan</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexScan: Prefix Propagation &amp; 3-Stage Parallel Chunk Scan</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Each y[i] depends on x[0..i]; associative combiners run in 3 parallel stages.</text>
 <text x="24.0" y="74.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#475569">INPUT  x[0..7]  (PARTITIONED INTO PARALLEL CHUNKS)</text>
 <rect x="22.0" y="82.0" width="304.0" height="52.0" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4,2"/>

@@ -1664,8 +1664,8 @@ Run the examples or benchmarks from a checkout:</p>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>python<span class="w"> </span>benchmarks/bio_workloads.py
 </code></pre></div>
 <h2 id="categorical-encoding-for-sequences-and-tokens">Categorical encoding for sequences and tokens<a class="headerlink" href="#categorical-encoding-for-sequences-and-tokens" title="Permanent link">&para;</a></h2>
-<p>Working with character sequences in compiled code—whether DNA bases (<code>ACGT</code>),
-amino acids, GC indicator masks, or text tokens for a language model—comes down
+<p>Working with character sequences in compiled code (whether DNA bases (<code>ACGT</code>),
+amino acids, GC indicator masks, or text tokens for a language model) comes down
 to the same operation: mapping ASCII bytes to compact integer codes through a
 256-entry lookup table.</p>
 <p>Rather than defining an <code>IntEnum</code> and a separate dict mapping characters to
@@ -1759,8 +1759,8 @@ tuples into one parallel pass:</p>
 </code></pre></div>
 <h2 id="2-single-pass-multi-channel-alignment-pileup">2. Single-pass multi-channel alignment pileup<a class="headerlink" href="#2-single-pass-multi-channel-alignment-pileup" title="Permanent link">&para;</a></h2>
 <p>You can write a 6-channel pileup either as six declarative <code>par.scatter_add</code>
-calls—which scatter fusion merges into one thread-privatized pass
-(<code>IndexScatter: 6 → 1</code>)—or as the naive single <code>for</code> loop most people write
+calls (which scatter fusion merges into one thread-privatized pass,
+<code>IndexScatter: 6 → 1</code>), or as the naive single <code>for</code> loop most people write
 first (<code>pileup_loop</code>). Both compile cleanly to native code without Python
 interpreter overhead:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
@@ -1877,7 +1877,7 @@ most naive broadcasting expression to packed 64-bit POPCNT:</p>
 <h2 id="4-3d-protein-coordinate-rbf-message-passing">4. 3D protein coordinate RBF message passing<a class="headerlink" href="#4-3d-protein-coordinate-rbf-message-passing" title="Permanent link">&para;</a></h2>
 <p>Pairwise radial-basis-function smoothing over 3D residue coordinates <code>(N, 3)</code>
 uses the same <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid tiling</a>
-as softmax attention—zero <code>O(N²)</code> buffers and directly differentiable through
+as softmax attention, with zero <code>O(N²)</code> buffers and direct differentiation through
 <a href="../autodiff/"><code>par.grad</code></a>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">protein_rbf_message_passing</span><span class="p">(</span><span class="n">coords</span><span class="p">,</span> <span class="n">features</span><span class="p">,</span> <span class="n">neg_inv_2sigma2</span><span class="p">):</span>
@@ -2038,7 +2038,7 @@ work overlaps cleanly with compute:</p>
     overlapped double-buffered <code>zlib</code> + QC <strong>341 MB/s</strong> (<strong>2.0×</strong>) vs. Parakeet
     parallel BGZF + QC <strong>906 MB/s</strong> (<strong>5.4×</strong>).</li>
 <li><strong>Use native codecs for single-stream <code>gzip</code>/<code>zstd</code>:</strong> single-stream DEFLATE
-  has a serial 32 KiB sliding-window dependency with no data parallelism—feed
+  has a serial 32 KiB sliding-window dependency with no data parallelism; feed
   decompressed <code>uint8</code> slabs from <code>isa-l</code>/<code>libdeflate</code>/<code>zstd</code> into Parakeet.</li>
 </ul>
 

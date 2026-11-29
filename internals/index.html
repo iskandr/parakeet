@@ -1561,8 +1561,8 @@
 <figcaption><strong>Figure 1.</strong> Parakeet's four-stage compilation pipeline: type/shape specialization and staged elaboration, algebraic operator optimization, loop lowering, and multi-target C / Metal / CUDA code generation.</figcaption>
 </figure>
 <h2 id="1-specialization">1. Specialization<a class="headerlink" href="#1-specialization" title="Permanent link">&para;</a></h2>
-<p>Calling a <code>@par.jit</code> function classifies its arguments—array dtype, rank,
-contiguity/layout, scalar types, container structure, and callable identity—into
+<p>Calling a <code>@par.jit</code> function classifies its arguments (array dtype, rank,
+contiguity/layout, scalar types, container structure, and callable identity) into
 a <strong>type key</strong>. Each distinct key compiles to one cached native specialization.
 Globals and closed-over variables are classified the same way on every call and
 passed as hidden arguments so compiled code never reads stale values.</p>
@@ -1576,9 +1576,9 @@ Python AST with compile-time values and emits IR only for runtime work:</p>
 <ul>
 <li><strong>Scalars</strong> become typed SSA expressions.</li>
 <li><strong>Compile-time structures</strong> (tuples, <code>NamedTuple</code>s, fixed-key dicts,
-  <code>@dataclass</code>es, slices, functions, dtypes) dissolve completely—helper calls
+  <code>@dataclass</code>es, slices, functions, dtypes) dissolve completely; helper calls
   inline with zero Python frame or object overhead.</li>
-<li><strong>Arrays</strong> are either <em>concrete</em> (buffer pointer, offset, shape, strides—so
+<li><strong>Arrays</strong> are either <em>concrete</em> (buffer pointer, offset, shape, strides, so
   views are pure integer arithmetic) or <em>delayed</em> (an index-to-value function
   that fuses into its consumer before any middle-end pass runs).</li>
 </ul>

@@ -1630,7 +1630,7 @@ that matches your input/output shape:</p>
   it when <code>n ≫ m</code> (scalar training losses, inverse problems).</li>
 <li><strong>Forward mode (<code>par.jvp</code>, <code>par.jacfwd</code>)</strong> computes a Jacobian-vector product
   <code>J · v</code> in cost proportional to <strong>inputs <code>n</code></strong> with <strong><code>O(1)</code> extra memory</strong>
-  and no backward tape—even through long loops. Use it when <code>m ≫ n</code>, for
+  and no backward tape, even through long loops. Use it when <code>m ≫ n</code>, for
   directional derivatives, or inside forward-over-reverse <code>par.hvp</code>.</li>
 </ul>
 <figure>
@@ -1767,7 +1767,7 @@ native function (see <a href="../gallery/nanogpt/">Train nanoGPT</a> and
 <a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="n">gx</span><span class="p">,</span> <span class="n">gw</span> <span class="o">=</span> <span class="n">pullback</span><span class="p">((</span><span class="n">u1</span><span class="p">,</span> <span class="n">u2</span><span class="p">))</span>
 </code></pre></div>
 <p><code>par.hvp</code> computes Hessian-vector products via <strong>forward-over-reverse</strong>
-(<code>jvp(grad(f))</code>) in one fused pass—including through checkpointed loops,
+(<code>jvp(grad(f))</code>) in one fused pass, including through checkpointed loops,
 LayerNorm, and tiled attention (recomputing score tiles on the fly without
 allocating <code>T × T</code> matrices):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">objective</span><span class="p">(</span><span class="n">w</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
@@ -1860,9 +1860,9 @@ gather/scatter-add, and scalar <code>par.map</code>.</p>
 </tbody>
 </table>
 <p>Loops not touching differentiated state are left untouched. Loops with <code>break</code>,
-<code>continue</code>, or early <code>return</code> over differentiated state—and runtime <code>if</code>
-branches containing array stores, <code>return</code>, <code>break</code>, or <code>raise</code>—fail loudly at
-compile time.</p>
+<code>continue</code>, or early <code>return</code> over differentiated state, as well as runtime
+<code>if</code> branches containing array stores, <code>return</code>, <code>break</code>, or <code>raise</code>, fail
+loudly at compile time.</p>
 <h2 id="custom-rules-stop_gradient-and-checkpoint">Custom rules, <code>stop_gradient</code>, and <code>checkpoint</code><a class="headerlink" href="#custom-rules-stop_gradient-and-checkpoint" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong><code>@par.jit(jvp=..., vjp=...)</code></strong> attaches custom rules with plain flat

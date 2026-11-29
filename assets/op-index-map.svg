@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="219" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexMap — Independent N-D Coordinate Generation</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexMap: Independent N-D Coordinate Generation</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Every coordinate (i, j) evaluates f(i, j) in parallel with zero inter-cell dependencies.</text>
 <text x="28.0" y="76.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#475569">COORDINATE BOX  (M × N)</text>
 <rect x="28.0" y="86.0" width="44.0" height="24.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>

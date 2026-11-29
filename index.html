@@ -1623,8 +1623,8 @@ cache or GPU shared memory without materializing giant intermediates.</p>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Composable Gradients</strong></div>
 <p><code>par.grad</code>, <code>par.value_and_grad</code>, <code>par.jvp</code>, <code>par.vjp</code>, and <code>par.hvp</code>
-differentiate directly through loops, arrays, and <code>par.nn.Module</code> parameters—so
-forward pass, backward pass, and optimizer compile into one native step.</p>
+differentiate directly through loops, arrays, and <code>par.nn.Module</code> parameters,
+so forward pass, backward pass, and optimizer compile into one native step.</p>
 <p><a href="autodiff/">Automatic differentiation</a></p>
 </div>
 <div class="pk-prim-card">
@@ -1640,12 +1640,12 @@ device across calls with
 <p>Throughout the docs and <a href="gallery/">gallery</a>, examples use consistent suffixes
 so you can recognize each style at a glance:</p>
 <ul>
-<li><code>*_numpy</code> — NumPy broadcasting and array expressions</li>
-<li><code>*_comp</code> — Python comprehensions</li>
-<li><code>*_loop</code> — explicit Python <code>for</code> loops</li>
-<li><code>*_par</code> — explicit Parakeet operators (<code>par.map</code>, <code>par.allpairs</code>, <code>par.fold</code>,
+<li><code>*_numpy</code>: NumPy broadcasting and array expressions</li>
+<li><code>*_comp</code>: Python comprehensions</li>
+<li><code>*_loop</code>: explicit Python <code>for</code> loops</li>
+<li><code>*_par</code>: explicit Parakeet operators (<code>par.map</code>, <code>par.allpairs</code>, <code>par.fold</code>,
   <code>par.imap</code>, <code>par.scatter_add</code>, <code>par.scan</code>)</li>
-<li><code>*_helpers</code> — wrapped <code>par.nn</code> / <code>par.optim</code> helpers where applicable</li>
+<li><code>*_helpers</code>: wrapped <code>par.nn</code> / <code>par.optim</code> helpers where applicable</li>
 </ul>
 <p>For elementwise work like <code>tanh(x * alpha) + beta</code>, <code>_numpy</code>, <code>_comp</code>, and
 <code>_par</code> compile to the same single-pass parallel loop with zero temporary
@@ -1653,11 +1653,13 @@ arrays; <code>_loop</code> compiles to a single sequential C loop:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="o">--</span><span class="mi">8</span> <span class="o">&lt;</span> <span class="o">--</span><span class="s2">"examples/tanh_rescale.py:tanh_rescale_four_ways"</span>
 </code></pre></div>
 <h2 id="origins-research-lineage">Origins &amp; research lineage<a class="headerlink" href="#origins-research-lineage" title="Permanent link">&para;</a></h2>
-<p>Parakeet grew out of research at NYU Courant introduced in the
-<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn">USENIX HotPar '12 paper</a>
-(<em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em>) and early
+<p>Parakeet grew out of compiler research at New York University (Courant
+Institute). It was first presented in a 2012 workshop paper on parallel
+computing
+(<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>,
+USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in early
 <a href="https://vimeo.com/73895275">PyData Boston '13</a> and
-<a href="https://vimeo.com/79556629">PyData NYC '13</a> talks, and formalized in two NYU
+<a href="https://vimeo.com/79556629">PyData NYC '13</a> talks, then formalized in two NYU
 PhD theses:
 <a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a> on
 locality optimization and tiling over data-parallel operator trees, and
@@ -1669,7 +1671,7 @@ simple algebraic rewrites instead of fragile C-loop analyses. See
 <a href="philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>.</p>
 <h2 id="where-to-go-next">Where to go next<a class="headerlink" href="#where-to-go-next" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>New to Parakeet?</strong> Follow <a href="quickstart/">Getting started</a> — five minutes
+<li><strong>New to Parakeet?</strong> Follow <a href="quickstart/">Getting started</a>: five minutes
   from <code>pip install</code> to your first compiled function and gradient.</li>
 <li><strong>Learn by example:</strong> Browse the <a href="gallery/">Kernel gallery</a>,
   <a href="gallery/nanogpt/">Train nanoGPT</a>, or

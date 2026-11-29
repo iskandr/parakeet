@@ -1634,7 +1634,7 @@ Silicon or <code>parakeet[cuda12]</code> with an NVIDIA GPU.</p>
 </code></pre></div>
 <p>Compilation takes a few hundred milliseconds per
 <a href="../internals/#1-specialization">type specialization</a> (one compiled native
-binary per combination of input dtypes and array ranks—mostly spent in the C
+binary per combination of input dtypes and array ranks, mostly spent in the C
 compiler) and is cached on disk across runs. <code>par.jit</code> also wraps lambdas or
 plain functions directly, and <code>par.run(fn, *args)</code> compiles and calls in one
 step:</p>
@@ -1644,7 +1644,7 @@ step:</p>
 <h2 id="four-styles-one-compiler">Four styles, one compiler<a class="headerlink" href="#four-styles-one-compiler" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles NumPy broadcasting (<code>_numpy</code>), comprehensions (<code>_comp</code>),
 explicit loops (<code>_loop</code>), and data-parallel operators (<code>_par</code>) through the same
-optimizer. Helper functions inline automatically—they do not need <code>@par.jit</code>:</p>
+optimizer. Helper functions inline automatically; they do not need <code>@par.jit</code>:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:4"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><input id="__tabbed_1_3" name="__tabbed_1" type="radio" /><input id="__tabbed_1_4" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_1_2">Comprehension (<code>_comp</code>)</label><label for="__tabbed_1_3">Loop (<code>_loop</code>)</label><label for="__tabbed_1_4">Operators (<code>_par</code>)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -1745,13 +1745,13 @@ kernels, call <code>rms.specialize(x).source</code> (see
 <a href="../debugging/">Errors and debugging</a>).</p>
 <h2 id="where-to-go-next">Where to go next<a class="headerlink" href="#where-to-go-next" title="Permanent link">&para;</a></h2>
 <ul>
-<li><a href="../language/">The compiled language</a> — supported types, <code>par.nn.Module</code>,
+<li><a href="../language/">The compiled language</a>: supported types, <code>par.nn.Module</code>,
   <code>par.Alphabet</code>/<code>par.Vocab</code>, and differences from CPython.</li>
-<li><a href="../operators/">Data-parallel operators</a> — <code>map</code>, <code>fold</code>, <code>scan</code>, <code>scatter_add</code>,
+<li><a href="../operators/">Data-parallel operators</a>: <code>map</code>, <code>fold</code>, <code>scan</code>, <code>scatter_add</code>,
   and <code>wavefront</code>.</li>
-<li><a href="../gallery/">Kernel gallery</a> — runnable four-flavor examples from nearest
+<li><a href="../gallery/">Kernel gallery</a>: runnable four-flavor examples from nearest
   neighbor to attention and nanoGPT.</li>
-<li><a href="../primitives/">Operators &amp; compilation walkthrough</a> — how Parakeet fuses and
+<li><a href="../primitives/">Operators &amp; compilation walkthrough</a>: how Parakeet fuses and
   tiles your code under the hood.</li>
 </ul>
 

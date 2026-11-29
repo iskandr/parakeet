@@ -1546,8 +1546,8 @@ positions <code>0..t</code> while computing every position's logits in parallel.
 <li><strong>Minimalist functional from scratch</strong>
    (<a href="https://github.com/iskandr/parakeet/blob/master/examples/nanogpt_functional.py"><code>examples/nanogpt_functional.py</code></a>):
    plain dicts and tuples of NumPy arrays with every layer (layer norm, softmax,
-   multi-head attention, cross-entropy, and Adam) written inline in raw NumPy—no
-   <code>par.nn</code> or <code>par.optim</code> helpers at all.</li>
+   multi-head attention, cross-entropy, and Adam) written inline in raw NumPy,
+   with no <code>par.nn</code> or <code>par.optim</code> helpers at all.</li>
 </ol>
 <p>Run either version directly from a checkout:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>python<span class="w"> </span>-m<span class="w"> </span>examples.nanogpt
@@ -1566,7 +1566,7 @@ unpacking to compile neural networks. Any class inheriting from <code>par.nn.Mod
   cleanly with <code>par.to_device</code>, and update via <code>par.tree_map_arrays</code> /
   <code>par.optim</code>.</li>
 <li><strong>Static attributes</strong> (<code>heads</code>, <code>eps</code>, <code>activation</code>) become compile-time
-  constants—zero runtime memory and untouched by optimizers.</li>
+  constants, using zero runtime memory and remaining untouched by optimizers.</li>
 <li><strong>Methods</strong> (<code>__call__</code>, helper methods) inline completely during elaboration
   with zero <code>PyObject</code> overhead.</li>
 </ul>
@@ -1736,7 +1736,7 @@ rematerialized AD trigger automatically on both versions.</p>
 <hr />
 <h2 id="tokenization-and-training-loop">Tokenization and training loop<a class="headerlink" href="#tokenization-and-training-loop" title="Permanent link">&para;</a></h2>
 <p><code>par.Vocab.from_text(TEXT)</code> builds a compact character vocabulary backed by a
-256-entry lookup table—the exact same categorical encoding pattern as
+256-entry lookup table, using the same categorical encoding pattern as
 <code>par.Alphabet("ACGT")</code> in the <a href="../../bioinformatics/">bioinformatics gallery</a>.
 Calling <code>vocab.encode(TEXT)</code> returns a 1D <code>int64</code> token array ready for
 windowed batching.</p>
