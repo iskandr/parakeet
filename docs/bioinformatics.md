@@ -17,8 +17,8 @@ python benchmarks/bio_workloads.py
 
 ## Categorical encoding for sequences and tokens
 
-Working with character sequences in compiled code—whether DNA bases (`ACGT`),
-amino acids, GC indicator masks, or text tokens for a language model—comes down
+Working with character sequences in compiled code (whether DNA bases (`ACGT`),
+amino acids, GC indicator masks, or text tokens for a language model) comes down
 to the same operation: mapping ASCII bytes to compact integer codes through a
 256-entry lookup table.
 
@@ -62,8 +62,8 @@ tuples into one parallel pass:
 ## 2. Single-pass multi-channel alignment pileup
 
 You can write a 6-channel pileup either as six declarative `par.scatter_add`
-calls—which scatter fusion merges into one thread-privatized pass
-(`IndexScatter: 6 → 1`)—or as the naive single `for` loop most people write
+calls (which scatter fusion merges into one thread-privatized pass,
+`IndexScatter: 6 → 1`), or as the naive single `for` loop most people write
 first (`pileup_loop`). Both compile cleanly to native code without Python
 interpreter overhead:
 
@@ -93,7 +93,7 @@ most naive broadcasting expression to packed 64-bit POPCNT:
 
 Pairwise radial-basis-function smoothing over 3D residue coordinates `(N, 3)`
 uses the same [rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling)
-as softmax attention—zero `O(N²)` buffers and directly differentiable through
+as softmax attention, with zero `O(N²)` buffers and direct differentiation through
 [`par.grad`](autodiff.md):
 
 ```python
@@ -180,5 +180,5 @@ work overlaps cleanly with compute:
     overlapped double-buffered `zlib` + QC **341 MB/s** (**2.0×**) vs. Parakeet
     parallel BGZF + QC **906 MB/s** (**5.4×**).
 * **Use native codecs for single-stream `gzip`/`zstd`:** single-stream DEFLATE
-  has a serial 32 KiB sliding-window dependency with no data parallelism—feed
+  has a serial 32 KiB sliding-window dependency with no data parallelism; feed
   decompressed `uint8` slabs from `isa-l`/`libdeflate`/`zstd` into Parakeet.

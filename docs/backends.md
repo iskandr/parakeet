@@ -23,8 +23,8 @@ parakeet.available_backends()
 #  'cuda': 'unavailable: the CUDA backend needs CuPy, which is not installed. ...'}
 ```
 
-Unavailable backends fail immediately when selected with install instructions—never
-later with a linker error.
+Unavailable backends fail immediately when selected with install instructions,
+never later with a linker error.
 
 ## Multi-core CPU
 

@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="231" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexExpand — Two-Pass 1-to-K Ragged Emission</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexExpand: Two-Pass 1-to-K Ragged Emission</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Pass 1 counts outputs and scans CSR offsets; Pass 2 emits each slice in parallel.</text>
 <text x="24.0" y="72.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#475569">PASS 1:  COUNT cᵢ = count_fn(i)   →   PREFIX SUM  offsets = [0, 2, 2, 5, 6]</text>
 <rect x="34.0" y="82.0" width="132.0" height="32.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>

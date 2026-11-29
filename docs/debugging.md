@@ -67,5 +67,5 @@ float division by zero yields `inf` / `nan`.
 | `par.clear_cache()` | Delete disk-cached compiled modules (keyed by generated source + compiler, so never required for correctness) |
 
 If you ever hit an `InternalError` or `CCompilerError`, the exception message
-includes the saved path to the generated source—please attach it to a GitHub
+includes the saved path to the generated source; please attach it to a GitHub
 issue.

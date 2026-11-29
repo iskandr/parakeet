@@ -3,8 +3,8 @@
 Generated from Parakeet's library registry by `tools/gen_supported.py`. Anything not listed here
 raises an `UnsupportedError` naming the function (and suggesting similarly named supported ones).
 
-For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas—plus explicit **not supported**
-tables and alternatives—see [Library wrappers & Arrow / pandas](wrappers.md).
+For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas (plus explicit **not supported**
+tables and alternatives), see [Library wrappers & Arrow / pandas](wrappers.md).
 
 ## NumPy element-wise functions (ufuncs, `parakeet.numpy`)
 

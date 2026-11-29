@@ -4,15 +4,19 @@ Parakeet
 [![CI](https://github.com/iskandr/parakeet/actions/workflows/ci.yml/badge.svg)](https://github.com/iskandr/parakeet/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-Parakeet-blue)](https://rubinsteyn.com/parakeet/)
 
-Parakeet is a runtime compiler for an array-oriented subset of Python—originating
-in the [USENIX HotPar '12 paper](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
-and [PyData '13 talks](https://vimeo.com/73895275), and formalized in the NYU PhD
-theses of [Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf)
-and [Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf).
-It generates a native specialization of a function for each distinct set of input
+Parakeet is a runtime compiler for an array-oriented subset of Python. It
+generates a native specialization of a function for each distinct set of input
 types, fuses and tiles array operations algebraically before lowering them to
 loops, and runs those loops across CPU cores or on Apple Metal and NVIDIA CUDA
 GPUs.
+
+The compiler started as a research project at New York University, first
+presented in a 2012 paper at the USENIX Workshop on Hot Topics in Parallelism
+([*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn),
+HotPar '12) and in [PyData '13 talks](https://vimeo.com/73895275), and later
+formalized in the NYU PhD theses of
+[Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) and
+[Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf).
 
 Underneath, ordinary NumPy expressions, comprehensions, explicit loops, and
 Parakeet's data-parallel operators ([`parakeet.map`](https://rubinsteyn.com/parakeet/operators/#map),
@@ -225,10 +229,10 @@ plus PR #119 Modal A100-SXM4 measurements for TF32 MMA monoidal kernels):
 | Myers edit / Gotoh / Kabsch RMSD, 32-core CPU | **0.921** / **1.91** / **1.33 ms** | **6.3×** / **7.3×** / **6.6×** faster than `rapidfuzz` / `parasail` / PyTorch batched SVD | [`examples/bio_algorithms.py`](examples/bio_algorithms.py) |
 
 See the full [**Benchmarks report**](https://rubinsteyn.com/parakeet/release-benchmarks/)
-for all 54 standalone figures—including dedicated **cold compile-time**
-comparisons against Numba, PyKeOps, `torch.compile`, and JAX `jit` alongside
+for all 54 standalone figures (including dedicated **cold compile-time**
+comparisons against Numba, PyKeOps, `torch.compile`, and JAX `jit`, alongside
 A100, 32-core CPU, 24-core EPYC, L4, Apple M1 Pro, CUDA NVRTC vs. `nvcc -O3`
-vs. direct PTX, GBDT trees, Numba scientific suite, and bioinformatics—plus the
+vs. direct PTX, GBDT trees, Numba scientific suite, and bioinformatics), plus the
 [**Performance guide**](https://rubinsteyn.com/parakeet/performance/).
 
 ### Local CPU micro-benchmarks (Apple M1 Pro, 10 cores, `float64`)
@@ -279,7 +283,7 @@ The original research is documented in:
   [Nathaniel Weinman](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2022/EECS-2022-257.html),
   and [Dennis Shasha](https://cs.nyu.edu/~shasha/),
   [*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
-  (USENIX HotPar '12), plus the [PyData Boston 2013](https://vimeo.com/73895275)
+  (USENIX Workshop on Hot Topics in Parallelism, HotPar '12), plus the [PyData Boston 2013](https://vimeo.com/73895275)
   and [PyData NYC 2013](https://vimeo.com/79556629) talks.
 * **PhD thesis (Locality & Tiling):** [Eric Hielscher](https://github.com/hielscher),
   [*Locality Optimization for Data Parallel Programs*](https://cs.nyu.edu/media/publications/eric_h.pdf)

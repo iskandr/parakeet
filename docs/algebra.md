@@ -30,7 +30,7 @@ A **monoid** `(S, ⊕, e)` is just three things:
 
 1. A **state** `S` (a scalar or a small tuple of numbers, like `(m, l, o)`).
 2. A **combine rule** `⊕` that merges two partial states and is **associative**:
-   `(a ⊕ b) ⊕ c = a ⊕ (b ⊕ c)` — meaning you can parenthesize and group chunks
+   `(a ⊕ b) ⊕ c = a ⊕ (b ⊕ c)`, meaning you can parenthesize and group chunks
    in any tree without changing the mathematical answer.
 3. An **identity** `e` for empty chunks (`e ⊕ a = a ⊕ e = a`).
 
@@ -52,7 +52,7 @@ Notice the last two rows: **associativity does not require commutativity!**
 Affine composition `(a₂, b₂) ∘ (a₁, b₁)` and first-index `argmin` are *not*
 commutative (`a ⊕ b ≠ b ⊕ a`), yet because they are **associative**, Parakeet
 can still process chunks in parallel and merge chunk summaries in left-to-right
-order—getting full parallelism and `O(1)` scratch memory while preserving exact
+order, getting full parallelism and `O(1)` scratch memory while preserving exact
 sequence and tie-breaking semantics.
 
 ---
@@ -70,7 +70,7 @@ left-to-right CPython execution:
   [contraction reassociation](#bilinear-contraction-reassociation),
   [chunkwise scans](#chunkwise-state-space-duality), and privatized
   [`IndexScatter`](primitives.md#scatter) assume real-arithmetic
-  associativity—the same trade-off made by NumPy's pairwise summation and
+  associativity, the same trade-off made by NumPy's pairwise summation and
   cuBLAS. On CUDA, opting into `par.config.tensor_cores = True` additionally
   uses TF32 (10-bit mantissa) for FP32 matrix multiplies, matching PyTorch's
   `allow_tf32=True`.
@@ -217,7 +217,7 @@ Below is each named rewrite paired with the exact transformation it performs.
 
 Softmax attention, linear cross-entropy, and Gaussian/RBF kernel regression all
 normalize by a row-wide `max` and `sum(exp(...))` before taking a weighted
-sum—naively allocating `O(N · M)` or `O(M · V)` intermediates.
+sum, naively allocating `O(N · M)` or `O(M · V)` intermediates.
 
 Tracking the running maximum `m`, normalizing denominator `l`, and unnormalized
 output `o` forms an associative [monoid](#what-is-a-monoid) `(S, ⊕, e)`:
@@ -258,7 +258,7 @@ Two core patterns sit outside standard dense linear algebra:
 * **Ordered pairwise tile folds (`pairwise fold tiling`):**
   [`IndexReduce`](primitives.md#reduce-and-fold) carries multiple scalar fields
   (`Fold.carries`, such as `(min_dist, idx)` or `(weight_sum, value_sum)`)
-  across L1/SRAM score tiles merged strictly left-to-right—eliminating
+  across L1/SRAM score tiles merged strictly left-to-right, eliminating
   `O(Q · R)` distance matrices in exact 1-NN and inverse-distance smoothing
   while preserving NumPy's exact first-index rule on ties and NaNs.
 * **Keyed histogram fusion ([`IndexScatter`](primitives.md#scatter)):** sibling
@@ -286,7 +286,7 @@ Chaining two bilinear contractions (`(U @ Vᵀ) @ Wᵀ`, such as latent attentio
 and memory in the wrong parenthesization:
 
 <div class="pk-eq">
-For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C) &nbsp;&nbsp;— pick min( M·R·(K + P),  K·P·(M + R) ) FLOPs
+For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C) &nbsp;&nbsp;(pick min( M·R·(K + P),  K·P·(M + R) ) FLOPs)
 </div>
 
 <div class="pk-xform" markdown>

@@ -14,7 +14,7 @@ that matches your input/output shape:
   it when `n ≫ m` (scalar training losses, inverse problems).
 * **Forward mode (`par.jvp`, `par.jacfwd`)** computes a Jacobian-vector product
   `J · v` in cost proportional to **inputs `n`** with **`O(1)` extra memory**
-  and no backward tape—even through long loops. Use it when `m ≫ n`, for
+  and no backward tape, even through long loops. Use it when `m ≫ n`, for
   directional derivatives, or inside forward-over-reverse `par.hvp`.
 
 <figure markdown="span">
@@ -109,7 +109,7 @@ gx, gw = pullback((u1, u2))
 ```
 
 `par.hvp` computes Hessian-vector products via **forward-over-reverse**
-(`jvp(grad(f))`) in one fused pass—including through checkpointed loops,
+(`jvp(grad(f))`) in one fused pass, including through checkpointed loops,
 LayerNorm, and tiled attention (recomputing score tiles on the fly without
 allocating `T × T` matrices):
 
@@ -152,9 +152,9 @@ gather/scatter-add, and scalar `par.map`.
 | Runtime `if` / `else` | Evaluates both pure branches and selects (guard-only `raise` skips unselected side) | Selects tangent alongside value |
 
 Loops not touching differentiated state are left untouched. Loops with `break`,
-`continue`, or early `return` over differentiated state—and runtime `if`
-branches containing array stores, `return`, `break`, or `raise`—fail loudly at
-compile time.
+`continue`, or early `return` over differentiated state, as well as runtime
+`if` branches containing array stores, `return`, `break`, or `raise`, fail
+loudly at compile time.
 
 ## Custom rules, `stop_gradient`, and `checkpoint`
 

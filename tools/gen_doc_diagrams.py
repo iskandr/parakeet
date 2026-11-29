@@ -343,7 +343,7 @@ def gen_indexification() -> str:
     _text(
       338,
       y1 + 95,
-      "No array operands — broadcasts & views become index math",
+      "No array operands: broadcasts & views become index math",
       size=9.5,
       weight="500",
       fill=GREEN_DARK,
@@ -924,7 +924,7 @@ def gen_op_index_map() -> str:
   out = [_svg_open(w, h, "IndexMap traversal and generation contour: independent parallel N-D coordinate grid")]
   out.append(
     _title(
-      "IndexMap — Independent N-D Coordinate Generation",
+      "IndexMap: Independent N-D Coordinate Generation",
       "Every coordinate (i, j) evaluates f(i, j) in parallel with zero inter-cell dependencies.",
     )
   )
@@ -969,7 +969,7 @@ def gen_op_index_reduce() -> str:
   out = [_svg_open(w, h, "IndexReduce traversal contour: parallel binary tree reduction vs ordered fold")]
   out.append(
     _title(
-      "IndexReduce — Axis Collapse via Reduction Tree or Ordered Carry",
+      "IndexReduce: Axis Collapse via Reduction Tree or Ordered Carry",
       "Collapses an axis into a scalar via an associative ⊕ tree or left-to-right carry.",
     )
   )
@@ -1031,7 +1031,7 @@ def gen_op_index_scan() -> str:
   out = [_svg_open(w, h, "IndexScan traversal contour: prefix dependency chain and 3-stage parallel chunk scan")]
   out.append(
     _title(
-      "IndexScan — Prefix Propagation & 3-Stage Parallel Chunk Scan",
+      "IndexScan: Prefix Propagation & 3-Stage Parallel Chunk Scan",
       "Each y[i] depends on x[0..i]; associative combiners run in 3 parallel stages.",
     )
   )
@@ -1097,7 +1097,7 @@ def gen_op_index_filter() -> str:
   out = [_svg_open(w, h, "IndexFilter traversal contour: boolean predicate mask compacted via prefix offsets")]
   out.append(
     _title(
-      "IndexFilter — Boolean Predicate Compaction",
+      "IndexFilter: Boolean Predicate Compaction",
       "Evaluates pred(i) in parallel, scans kept flags for offsets, and compacts in order.",
     )
   )
@@ -1131,7 +1131,7 @@ def gen_op_index_filter() -> str:
     _text(
       340,
       210,
-      "COMPACTED OUTPUT (K = 4 ≤ N, order preserved) — fuses with Reduce into a guarded loop",
+      "COMPACTED OUTPUT (K = 4 ≤ N, order preserved): fuses with Reduce into a guarded loop",
       size=9.3,
       weight="600",
       fill=BLUE_DARK,
@@ -1149,7 +1149,7 @@ def gen_op_index_expand() -> str:
   ]
   out.append(
     _title(
-      "IndexExpand — Two-Pass 1-to-K Ragged Emission",
+      "IndexExpand: Two-Pass 1-to-K Ragged Emission",
       "Pass 1 counts outputs and scans CSR offsets; Pass 2 emits each slice in parallel.",
     )
   )
@@ -1209,7 +1209,7 @@ def gen_op_index_scatter() -> str:
   out = [_svg_open(w, h, "IndexScatter traversal contour: irregular data-dependent writes merging into shared bins")]
   out.append(
     _title(
-      "IndexScatter — Data-Dependent Indexed Accumulation",
+      "IndexScatter: Data-Dependent Indexed Accumulation",
       "Reads (idx[i], val[i]) in parallel and folds colliding writes into bins via ⊕.",
     )
   )
@@ -1243,7 +1243,7 @@ def gen_op_index_scatter() -> str:
     _text(
       340,
       212,
-      "DESTINATION BINS out[0..B-1] — privatized on CPU · atomicAdd on CUDA · gather adjoint",
+      "DESTINATION BINS out[0..B-1]: privatized on CPU · atomicAdd on CUDA · gather adjoint",
       size=9.3,
       weight="600",
       fill=BLUE_DARK,
@@ -1263,7 +1263,7 @@ def gen_op_index_wavefront() -> str:
   ]
   out.append(
     _title(
-      "IndexWavefront — Anti-Diagonal Hyperplane Recurrences",
+      "IndexWavefront: Anti-Diagonal Hyperplane Recurrences",
       "Sweeps diagonals d = i + j in order; cells on each diagonal run in parallel in O(M) RAM.",
     )
   )
@@ -1366,7 +1366,7 @@ def gen_op_index_tile() -> str:
   out = [_svg_open(w, h, "IndexTile traversal contour: coarse parallel output tiles with blocked K-strip SRAM staging")]
   out.append(
     _title(
-      "IndexTile — Optimizer-Emitted Blocked Traversal (Hielscher 2013)",
+      "IndexTile: Optimizer-Emitted Blocked Traversal (Hielscher 2013)",
       "Rewrites Map(Reduce) into parallel output tiles staging K-strips in L1 / SRAM.",
     )
   )

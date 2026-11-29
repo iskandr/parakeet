@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="229" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexScatter — Data-Dependent Indexed Accumulation</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexScatter: Data-Dependent Indexed Accumulation</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Reads (idx[i], val[i]) in parallel and folds colliding writes into bins via ⊕.</text>
 <text x="24.0" y="74.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#475569">PARALLEL INPUT STREAM  (idx[i], val[i])</text>
 <rect x="28.0" y="84.0" width="92.0" height="26.0" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
@@ -48,5 +48,5 @@
 <text x="470.0" y="181.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#64748b">bin[3]  (0)</text>
 <rect x="540.0" y="164.0" width="108.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
 <text x="594.0" y="181.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#176083">bin[4]  (1×)</text>
-<text x="340.0" y="212.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">DESTINATION BINS out[0..B-1] — privatized on CPU · atomicAdd on CUDA · gather adjoint</text>
+<text x="340.0" y="212.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">DESTINATION BINS out[0..B-1]: privatized on CPU · atomicAdd on CUDA · gather adjoint</text>
 </svg>

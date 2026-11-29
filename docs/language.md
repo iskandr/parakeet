@@ -53,7 +53,7 @@ Key loop and comprehension semantics:
 
 ## Functions and closures
 
-* **All helper calls are inlined** automatically—helpers do not need `@par.jit`.
+* **All helper calls are inlined** automatically; helpers do not need `@par.jit`.
   Because calls inline at compile time, recursion is not supported.
 * Positional, keyword, default, keyword-only, `*args`, `**kwargs`, `**d`
   unpacking, `functools.partial`, and `operator.*` callables all work.
@@ -125,8 +125,8 @@ arrays, scalars, static metadata, or nested records.
 
 Strings and `list[str]` passed into `@par.jit` are packed into dense `uint8`
 arrays (fixed length) or `RaggedArray[uint8]` (variable length). To map ASCII
-characters to compact integer categories—whether DNA bases, GC masks, or
-language-model tokens—use `par.Alphabet` or `par.Vocab`:
+characters to compact integer categories (whether DNA bases, GC masks, or
+language-model tokens), use `par.Alphabet` or `par.Vocab`:
 
 ```python
 DNA = par.Alphabet("ACGT")  # 'A'->0, 'C'->1, 'G'->2, 'T'->3 (case-insensitive)

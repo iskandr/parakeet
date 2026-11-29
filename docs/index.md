@@ -92,8 +92,8 @@ cache or GPU shared memory without materializing giant intermediates.
 <div class="pk-prim-head"><strong>Composable Gradients</strong></div>
 
 `par.grad`, `par.value_and_grad`, `par.jvp`, `par.vjp`, and `par.hvp`
-differentiate directly through loops, arrays, and `par.nn.Module` parameters—so
-forward pass, backward pass, and optimizer compile into one native step.
+differentiate directly through loops, arrays, and `par.nn.Module` parameters,
+so forward pass, backward pass, and optimizer compile into one native step.
 
 [Automatic differentiation](autodiff.md)
 </div>
@@ -116,12 +116,12 @@ device across calls with
 Throughout the docs and [gallery](gallery.md), examples use consistent suffixes
 so you can recognize each style at a glance:
 
-* `*_numpy` — NumPy broadcasting and array expressions
-* `*_comp` — Python comprehensions
-* `*_loop` — explicit Python `for` loops
-* `*_par` — explicit Parakeet operators (`par.map`, `par.allpairs`, `par.fold`,
+* `*_numpy`: NumPy broadcasting and array expressions
+* `*_comp`: Python comprehensions
+* `*_loop`: explicit Python `for` loops
+* `*_par`: explicit Parakeet operators (`par.map`, `par.allpairs`, `par.fold`,
   `par.imap`, `par.scatter_add`, `par.scan`)
-* `*_helpers` — wrapped `par.nn` / `par.optim` helpers where applicable
+* `*_helpers`: wrapped `par.nn` / `par.optim` helpers where applicable
 
 For elementwise work like `tanh(x * alpha) + beta`, `_numpy`, `_comp`, and
 `_par` compile to the same single-pass parallel loop with zero temporary
@@ -133,11 +133,13 @@ arrays; `_loop` compiles to a single sequential C loop:
 
 ## Origins & research lineage
 
-Parakeet grew out of research at NYU Courant introduced in the
-[USENIX HotPar '12 paper](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
-(*Parakeet: A Just-In-Time Parallel Accelerator for Python*) and early
+Parakeet grew out of compiler research at New York University (Courant
+Institute). It was first presented in a 2012 workshop paper on parallel
+computing
+([*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn),
+USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in early
 [PyData Boston '13](https://vimeo.com/73895275) and
-[PyData NYC '13](https://vimeo.com/79556629) talks, and formalized in two NYU
+[PyData NYC '13](https://vimeo.com/79556629) talks, then formalized in two NYU
 PhD theses:
 [Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) on
 locality optimization and tiling over data-parallel operator trees, and
@@ -150,7 +152,7 @@ simple algebraic rewrites instead of fragile C-loop analyses. See
 
 ## Where to go next
 
-* **New to Parakeet?** Follow [Getting started](quickstart.md) — five minutes
+* **New to Parakeet?** Follow [Getting started](quickstart.md): five minutes
   from `pip install` to your first compiled function and gradient.
 * **Learn by example:** Browse the [Kernel gallery](gallery.md),
   [Train nanoGPT](gallery/nanogpt.md), or

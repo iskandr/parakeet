@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="227" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexFilter — Boolean Predicate Compaction</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexFilter: Boolean Predicate Compaction</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Evaluates pred(i) in parallel, scans kept flags for offsets, and compacts in order.</text>
 <text x="28.0" y="74.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#475569">INPUT  x[0..7]   &amp;   PREDICATE  pred(i) ∈ {0, 1}</text>
 <rect x="28.0" y="82.0" width="64.0" height="26.0" rx="4" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.1"/>
@@ -56,5 +56,5 @@
 <line x1="528.0" y1="128.0" x2="500.0" y2="162.0" stroke="#245744" stroke-width="1.4" marker-end="url(#arr-green)"/>
 <rect x="456.0" y="164.0" width="88.0" height="28.0" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
 <text x="500.0" y="181.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#176083">out[3] = x6</text>
-<text x="340.0" y="210.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">COMPACTED OUTPUT (K = 4 ≤ N, order preserved) — fuses with Reduce into a guarded loop</text>
+<text x="340.0" y="210.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.3" font-weight="600" fill="#176083">COMPACTED OUTPUT (K = 4 ≤ N, order preserved): fuses with Reduce into a guarded loop</text>
 </svg>

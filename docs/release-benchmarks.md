@@ -70,7 +70,7 @@ faster on GBDT trees.
 
 Parakeet runs **6.3×** faster than `rapidfuzz`, **8.8×** faster than `edlib`,
 **7.3×** faster than `parasail`, **6.6×** faster than PyTorch SVD on Kabsch
-RMSD, and **955 Mbp/s** on long-read RNA—while compiling **2–11× faster** than
+RMSD, and **955 Mbp/s** on long-read RNA, while compiling **2–11× faster** than
 parallel Numba on CPU and **1.6–4.8× faster** than JAX `jit` on A100 nanoGPT.
 
 [Bioinformatics](#bioinformatics-and-structural-biology-32-core-cpu) · [Cold compile times](#cold-compile-times-first-call-vs-warmed-runtime)
@@ -321,9 +321,9 @@ scikit-learn's Cython `HistGradientBoosting` (`50,000 × 16`, 32 bins, depth 6).
 ## Scientific computing (Numba benchmark suite, 32-core CPU)
 
 Six classic scientific computing kernels commonly used to benchmark Numba and
-array compilers—Black-Scholes option pricing, Mandelbrot fractal iteration,
+array compilers (Black-Scholes option pricing, Mandelbrot fractal iteration,
 direct `O(N²)` N-body forces, a 2D 5-point Jacobi PDE stencil, an exponential
-moving average (EMA) recurrence, and a K-means Lloyd iteration—implemented in
+moving average (EMA) recurrence, and a K-means Lloyd iteration), implemented in
 [`benchmarks/scientific_suite.py`](https://github.com/iskandr/parakeet/blob/master/benchmarks/scientific_suite.py)
 and timed on 32 cores against Numba (`@njit(parallel=True)` and 1T), NumPy,
 SciPy, PyTorch, and scikit-learn.
@@ -350,7 +350,7 @@ SciPy, PyTorch, and scikit-learn.
 
 <figure markdown="span">
   ![Exponential moving average parallel scan on 32-core CPU](assets/bench-sci-ema-cpu32.svg)
-  <figcaption><strong>Figure 23.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's chunkwise parallel affine scan (17.66 ms) parallelizes a first-order IIR recurrence across all 32 cores—1.79× faster than Numba 1T (31.64 ms) and 4.31× faster than native float32 SciPy <code>lfilter</code> (76.06 ms).</figcaption>
+  <figcaption><strong>Figure 23.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's chunkwise parallel affine scan (17.66 ms) parallelizes a first-order IIR recurrence across all 32 cores: 1.79× faster than Numba 1T (31.64 ms) and 4.31× faster than native float32 SciPy <code>lfilter</code> (76.06 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -444,7 +444,7 @@ Three architectural properties dominate cold compile latency:
    full unrolled Jacobi SVD from Python instead of calling precompiled LAPACK).
 3. **Analytic tiling vs. XLA autotuning on GPU:** On A100 nanoGPT, Parakeet's
    analytic schedules compile the entire forward + backward + Adam step in
-   **8.4–27.1 s**—close to `torch.compile` (`5.4–18.7 s`) and **1.6–4.8× faster**
+   **8.4–27.1 s**, close to `torch.compile` (`5.4–18.7 s`) and **1.6–4.8× faster**
    than JAX `jit` (`20.7–79.9 s`), where XLA spends tens of seconds autotuning
    Triton GEMM tiles to reach its faster warmed step time.
 
@@ -465,7 +465,7 @@ Three architectural properties dominate cold compile latency:
 
 <figure markdown="span">
   ![Cold compile time on 32-core CPU scientific suite](assets/bench-compile-cpu32-scientific.svg)
-  <figcaption><strong>Figure 34.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads—1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
+  <figcaption><strong>Figure 34.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -515,7 +515,7 @@ Three architectural properties dominate cold compile latency:
 * On long-read RNA mapping, `minimap2` (`mappy`) performs full splice-aware
   seed-chain-align over transcriptome references, whereas Parakeet's
   `patro_longread_rna` implements lightweight SSHash k-mer pseudoalignment and
-  delta-map coverage—an intentionally apples-to-oranges throughput contrast
+  delta-map coverage, an intentionally apples-to-oranges throughput contrast
   showing why pseudoalignment is 72× faster than full alignment.
 * On Kabsch 3D RMSD, Biotite converts coordinates to `float32`, while Parakeet,
   PyTorch, and NumPy compute in `float64`.
