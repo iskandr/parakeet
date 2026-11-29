@@ -13,7 +13,7 @@
 | Parakeet excels at | Specialist libraries still lead on |
 |---|---|
 | Multi-step array expressions (eliminates temporaries, single pass over RAM) | Large standalone GPU GEMMs (use cuBLAS; on CPU, Parakeet already calls NumPy's BLAS) |
-| Pairwise kernels, attention, cross-entropy, 1-NN (`O(N²)` buffers tiled away) | Single-threaded transcendentals (`np.tanh`, `np.exp` — NumPy uses SIMD; Parakeet wins once multi-core kicks in) |
+| Pairwise kernels, attention, cross-entropy, 1-NN (`O(N²)` buffers tiled away) | Single-threaded transcendentals (`np.tanh`, `np.exp`: NumPy uses SIMD; Parakeet wins once multi-core kicks in) |
 | Algorithms that would otherwise need a Python loop (stencils, Julia set, DP, bit-parallel bio kernels) | Tiny inputs (~10–100 elements), where native call marshalling outweighs work |
 | Multi-core CPU scaling & GIL-free concurrency | Memory-bound GPU loops that copy host arrays back and forth on every call (use `par.to_device`) |
 
@@ -53,7 +53,7 @@ threads, `float32`, identical Python source):
 N-body and k-means do thousands of operations per output element (186× faster
 than 1 core on n-body). Heat equation runs 600 kernels on device-resident grids
 with zero intermediate host copies (down from 1.4 s before residency).
-Black-Scholes is mostly PCIe transfer (240 MB in, 80 MB out)—passing
+Black-Scholes is mostly PCIe transfer (240 MB in, 80 MB out); passing
 `par.to_device` inputs removes that bus bottleneck across repeated calls.
 
 ## Cache and register tiling {#tiling}
@@ -70,7 +70,7 @@ micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).
 |---|---:|---:|
 | Untiled (`tiling=False`) | 190 ms | 43 ms |
 | Tiled (default) | **92 ms** | **13 ms** |
-| NumPy (Accelerate BLAS, `blas=True`) | — | 4.5 ms |
+| NumPy (Accelerate BLAS, `blas=True`) | N/A | 4.5 ms |
 
 Disable tiling with `@par.jit(tiling=False)` or `par.config.tiling = False`. On
 CPU, standalone float `a @ b` calls NumPy's BLAS directly by default

@@ -1,14 +1,14 @@
 # Library wrappers & Arrow / pandas interop
 
 Parakeet does **not** build giant per-library compiler sidecars. Instead, four
-thin, explicit wrapper modules—`parakeet.numpy`, `parakeet.scipy`,
-`parakeet.arrow`, and `parakeet.pandas`—reimplement supported subsets of each
+thin, explicit wrapper modules (`parakeet.numpy`, `parakeet.scipy`,
+`parakeet.arrow`, and `parakeet.pandas`) reimplement supported subsets of each
 ecosystem API using Parakeet's general compile-time records and
 [six core `Index*` primitives](primitives.md#why-this-set).
 
 <figure markdown="span">
   ![Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives](assets/diag-arrow-wrappers.svg)
-  <figcaption><strong>Figure 1.</strong> Parakeet's explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>, <code>parakeet.arrow</code>, <code>parakeet.pandas</code>) dissolve into compile-time records and the same core <code>Index*</code> primitives—zero library-specific IR.</figcaption>
+  <figcaption><strong>Figure 1.</strong> Parakeet's explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>, <code>parakeet.arrow</code>, <code>parakeet.pandas</code>) dissolve into compile-time records and the same core <code>Index*</code> primitives, with zero library-specific IR.</figcaption>
 </figure>
 
 ---
@@ -17,8 +17,8 @@ ecosystem API using Parakeet's general compile-time records and
 
 | External library | Parakeet wrapper module | Internal implementation | Underlying `Index*` primitives |
 |---|---|---|---|
-| **NumPy** (`numpy`) | `parakeet.numpy` (`linalg`, `random`) — also intercepted automatically on `import numpy as np` | [`parakeet/numpy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py) + `parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py` | `IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexScatter`, `IndexTile` |
-| **SciPy** (`scipy`) | `parakeet.scipy` (`special`, `linalg`, `spatial.distance`, `signal`) — also auto-registered on `import scipy` when installed | [`parakeet/scipy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py) (pure compiled Python + `np.linalg`) | `IndexMap`, `IndexReduce`, `IndexScan` (chunkwise `lfilter`), `IndexTile` (`cdist`) |
+| **NumPy** (`numpy`) | `parakeet.numpy` (`linalg`, `random`), also intercepted automatically on `import numpy as np` | [`parakeet/numpy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py) + `parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py` | `IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexScatter`, `IndexTile` |
+| **SciPy** (`scipy`) | `parakeet.scipy` (`special`, `linalg`, `spatial.distance`, `signal`), also auto-registered on `import scipy` when installed | [`parakeet/scipy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py) (pure compiled Python + `np.linalg`) | `IndexMap`, `IndexReduce`, `IndexScan` (chunkwise `lfilter`), `IndexTile` (`cdist`) |
 | **Apache Arrow** | `parakeet.arrow` (zero-dependency `ctypes` + PyCapsule C Data Interface) | [`parakeet/arrow.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/arrow.py) + [`RaggedArray`](primitives.md#expand) | Zero-copy `ndarray`, `RaggedArray`, `MaskedArray` (`IndexMap` / `IndexReduce(where=)` / `IndexFilter`), `Table` |
 | **pandas** (`pandas`) | `parakeet.pandas` (`Series`, `DataFrame`, `GroupBy`, `from_pandas`, `to_pandas`) | [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py) over `parakeet.arrow` + `par.scatter_reduce` + `FrozenHashTable` | `IndexMap`, `IndexReduce(where=)`, `IndexFilter`, fused multi-channel `IndexScatter` |
 
@@ -39,13 +39,13 @@ nullable-array code compile natively without any pandas-specific IR:
 2. **Generalized `par.scatter_reduce` + sibling fusion (`IndexScatter`):**
    [`par.scatter_reduce(n, idx, vals, op=..., where=...)`](operators.md#scatter_reduce)
    exposes `IndexScatter`'s associative `add`, `mul`, `min`, and `max` ops with
-   an optional validity `where` guard—and sibling fusion merges multiple
+   an optional validity `where` guard, and sibling fusion merges multiple
    `groupby` aggregations (`sum`, `mean`, `min`, `max`, `prod`, `count`) over
    the same keys into **one single-pass `IndexScatter`**.
 3. **Zero-dependency Arrow PyCapsule protocol (`signature.py` + `parakeet.arrow`):**
    any object implementing `__arrow_c_array__` or `__arrow_c_stream__`
    (PyArrow, pandas 3+, Polars, DuckDB, nanoarrow) crosses the `@par.jit`
-   boundary automatically with zero copy—and zero hard dependency on `pyarrow`
+   boundary automatically with zero copy and zero hard dependency on `pyarrow`
    or `pandas`.
 
 ---
@@ -53,7 +53,7 @@ nullable-array code compile natively without any pandas-specific IR:
 ## 1. NumPy (`parakeet.numpy`)
 
 Use either `import numpy as np` or `import parakeet.numpy as pnp` inside
-`@par.jit`—both invoke the exact same compiled handlers. See
+`@par.jit`; both invoke the exact same compiled handlers. See
 [Supported functions](supported.md) for the auto-generated full function list,
 or inspect live at runtime via `par.numpy.supported()`,
 `par.numpy.unsupported_kwargs()`, and `par.numpy.unsupported_submodules()`.
@@ -136,7 +136,7 @@ Inspect live via `par.arrow.supported()` and `par.arrow.unsupported()`.
 ## 4. pandas (`parakeet.pandas`)
 
 `parakeet.pandas` provides a thin columnar `Series` / `DataFrame` / `GroupBy`
-layer over `parakeet.arrow.Table` and `MaskedArray`—every operation compiles
+layer over `parakeet.arrow.Table` and `MaskedArray`, where every operation compiles
 directly to `IndexMap`, `IndexReduce(where=)`, `IndexFilter`, fused
 `IndexScatter`, and `FrozenHashTable`:
 

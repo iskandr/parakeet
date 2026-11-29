@@ -11,8 +11,8 @@ Parakeet compiles a decorated Python function through four clean stages:
 
 ## 1. Specialization
 
-Calling a `@par.jit` function classifies its arguments—array dtype, rank,
-contiguity/layout, scalar types, container structure, and callable identity—into
+Calling a `@par.jit` function classifies its arguments (array dtype, rank,
+contiguity/layout, scalar types, container structure, and callable identity) into
 a **type key**. Each distinct key compiles to one cached native specialization.
 Globals and closed-over variables are classified the same way on every call and
 passed as hidden arguments so compiled code never reads stale values.
@@ -29,9 +29,9 @@ Python AST with compile-time values and emits IR only for runtime work:
 
 * **Scalars** become typed SSA expressions.
 * **Compile-time structures** (tuples, `NamedTuple`s, fixed-key dicts,
-  `@dataclass`es, slices, functions, dtypes) dissolve completely—helper calls
+  `@dataclass`es, slices, functions, dtypes) dissolve completely; helper calls
   inline with zero Python frame or object overhead.
-* **Arrays** are either *concrete* (buffer pointer, offset, shape, strides—so
+* **Arrays** are either *concrete* (buffer pointer, offset, shape, strides, so
   views are pure integer arithmetic) or *delayed* (an index-to-value function
   that fuses into its consumer before any middle-end pass runs).
 

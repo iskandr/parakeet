@@ -38,7 +38,7 @@ rms(x.astype(np.float32))  # compiles a separate float32 specialization
 
 Compilation takes a few hundred milliseconds per
 [type specialization](internals.md#1-specialization) (one compiled native
-binary per combination of input dtypes and array ranks—mostly spent in the C
+binary per combination of input dtypes and array ranks, mostly spent in the C
 compiler) and is cached on disk across runs. `par.jit` also wraps lambdas or
 plain functions directly, and `par.run(fn, *args)` compiles and calls in one
 step:
@@ -52,7 +52,7 @@ par.run(rms.fn, x)
 
 Parakeet compiles NumPy broadcasting (`_numpy`), comprehensions (`_comp`),
 explicit loops (`_loop`), and data-parallel operators (`_par`) through the same
-optimizer. Helper functions inline automatically—they do not need `@par.jit`:
+optimizer. Helper functions inline automatically; they do not need `@par.jit`:
 
 === "NumPy (`_numpy`)"
 
@@ -178,11 +178,11 @@ kernels, call `rms.specialize(x).source` (see
 
 ## Where to go next
 
-* [The compiled language](language.md) — supported types, `par.nn.Module`,
+* [The compiled language](language.md): supported types, `par.nn.Module`,
   `par.Alphabet`/`par.Vocab`, and differences from CPython.
-* [Data-parallel operators](operators.md) — `map`, `fold`, `scan`, `scatter_add`,
+* [Data-parallel operators](operators.md): `map`, `fold`, `scan`, `scatter_add`,
   and `wavefront`.
-* [Kernel gallery](gallery.md) — runnable four-flavor examples from nearest
+* [Kernel gallery](gallery.md): runnable four-flavor examples from nearest
   neighbor to attention and nanoGPT.
-* [Operators & compilation walkthrough](primitives.md) — how Parakeet fuses and
+* [Operators & compilation walkthrough](primitives.md): how Parakeet fuses and
   tiles your code under the hood.

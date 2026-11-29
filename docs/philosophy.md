@@ -4,23 +4,24 @@
 
 Numerical Python sits between two worlds. **NumPy** gives concise, readable
 code and fast C/Fortran kernels for individual operations, but composing
-expressions allocates temporary arrays and sweeps DRAM on every step—and any
+expressions allocates temporary arrays and sweeps DRAM on every step, and any
 algorithm that does not fit a built-in ufunc falls back to slow CPython loops.
 **C/CUDA compilers** generate fast scalar loops, but once array code is
 flattened into imperative `for`-loops, high-level structure (independence,
 associativity, data reuse) is lost and must be painfully recovered by
 dependence analysis.
 
-Parakeet—introduced at
-[USENIX HotPar '12](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
-and in [PyData '13](https://vimeo.com/73895275) talks, and developed in the NYU
-PhD theses of
-[Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf) and
-[Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)—bridges
-that gap with one guiding idea: **keep array programs in algebraic operator
-form (data-parallel "adverbs"—high-level parallel array operators such as map,
-reduce, and scan over explicit index spaces) all the way through
-optimization.** That single choice unifies five design principles:
+Parakeet bridges that gap with one guiding idea: **keep array programs in
+algebraic operator form (data-parallel "adverbs": high-level parallel array
+operators such as map, reduce, and scan over explicit index spaces) all the way
+through optimization.** The project began at New York University, was first
+introduced in a 2012 workshop paper on parallel computing
+([*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn),
+USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in
+[PyData '13](https://vimeo.com/73895275) talks, and was developed in the NYU PhD
+theses of [Eric Hielscher (2013)](https://cs.nyu.edu/media/publications/eric_h.pdf)
+and [Alex Rubinsteyn (2014)](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf).
+That single design choice unifies five principles:
 
 1. **Specialize on types, values, and shape buckets at call time.** Python
    functions act as templates specialized on argument dtypes, array ranks,
@@ -66,11 +67,11 @@ from [Russell Power](https://rjp.io/) ([`@rjpower`](https://github.com/rjpower))
 If you want to understand *why* Parakeet looks the way it does, start with the
 original paper and talks, then dive into the two NYU PhD theses:
 
-* **Paper:** [USENIX HotPar '12](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
-  — *Parakeet: A Just-In-Time Parallel Accelerator for Python*
-  (Alex Rubinsteyn, Eric Hielscher, Nathaniel Weinman, Dennis Shasha). Lays out
-  the core motivation: compiling array-oriented Python via high-level parallel
-  adverbs so fusion and vectorization happen before loop lowering.
+* **Paper:** [*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn)
+  (Alex Rubinsteyn, Eric Hielscher, Nathaniel Weinman, Dennis Shasha; USENIX
+  Workshop on Hot Topics in Parallelism, HotPar '12). Lays out the core
+  motivation: compiling array-oriented Python via high-level parallel adverbs
+  so fusion and vectorization happen before loop lowering.
 * **Talks:**
   [PyData Boston '13](https://vimeo.com/73895275) (overview of runtime
   specialization and data-parallel adverbs) and
@@ -81,19 +82,19 @@ original paper and talks, then dive into the two NYU PhD theses:
   [*Locality Optimization for Data Parallel Programs*](https://cs.nyu.edu/media/publications/eric_h.pdf)
   (NYU, 2013; also [NYU TR2013-955](https://cs.nyu.edu/media/publications/TR2013-955.pdf) /
   [arXiv:1304.1835](https://arxiv.org/abs/1304.1835) with Alex Rubinsteyn and
-  Dennis Shasha) — introduces `TiledMap`, `TiledReduce`, and `TiledScan` for
+  Dennis Shasha). Introduces `TiledMap`, `TiledReduce`, and `TiledScan` for
   cache tiling, register blocking, and loop interchange over operator trees.
 * **PhD Thesis (Runtime Compilation & Fusion):**
   [Alex Rubinsteyn](https://rubinsteyn.com/),
   [*Runtime Compilation of Array-Oriented Python Programs*](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)
-  (NYU, 2014) — formalizes runtime type/value specialization, data-parallel
+  (NYU, 2014). Formalizes runtime type/value specialization, data-parallel
   adverbs, and algebraic fusion rules.
 
 Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that preserves
-that exact HotPar '12 / NYU thesis architecture—combining `@jit` NumPy with
-explicit data-parallel operators—while closing soundness gaps (alias and
-multi-use guards, bounds checks) and adding Apple Metal, NVIDIA CUDA,
-composable AD, and [algebraic monoidal tiling](algebra.md).
+that original NYU compiler architecture (combining `@jit` NumPy with explicit
+data-parallel operators) while closing soundness gaps (alias and multi-use
+guards, bounds checks) and adding Apple Metal, NVIDIA CUDA, composable AD, and
+[algebraic monoidal tiling](algebra.md).
 
 ---
 
@@ -141,7 +142,7 @@ or SciPy.
 ### Library wrapping (`parakeet.numpy`, `parakeet.scipy`, `parakeet.arrow`, `parakeet.pandas`)
 
 Rather than building monolithic per-library compiler sidecars, Parakeet wraps
-external libraries through four explicit, thin modules—all lowering onto the
+external libraries through four explicit, thin modules, all lowering onto the
 same [core `Index*` primitives](primitives.md#why-this-set) and compile-time
 records (see [Library wrappers & Arrow / pandas](wrappers.md) and
 [Supported functions](supported.md) for complete supported vs. unsupported
@@ -161,6 +162,6 @@ tables):
   (`MaskedArray`), Binary/Utf8/List (`RaggedArray`), and Struct/RecordBatch/
   Stream (`Table`) zero-copy into `@par.jit` ([Issue #115](https://github.com/iskandr/parakeet/issues/115)).
 * **`parakeet.pandas`:** thin columnar `Series` / `DataFrame` / `GroupBy` layer
-  over `parakeet.arrow`, `par.scatter_reduce`, and `FrozenHashTable`—compiling
+  over `parakeet.arrow`, `par.scatter_reduce`, and `FrozenHashTable`, compiling
   masked reductions, row filters, hash joins, and multi-op groupby into fused
   `Index*` passes with zero pandas-specific IR.

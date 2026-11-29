@@ -235,25 +235,25 @@ decays (`a > 0`), the closed-form prefix product can also be written directly
 in NumPy or `par.scan` (note that `b / np.cumprod(a)` underflows in `float32`
 for long sequences, and `_comp` does `O(T²)` work):
 
-=== "Loop (`_loop` — arbitrary `a`, chunkwise `TileScan`)"
+=== "Loop (`_loop`: arbitrary `a`, chunkwise `TileScan`)"
 
     ```python
     --8<-- "examples/algebraic_gallery.py:iir_filter_loop"
     ```
 
-=== "NumPy (`_numpy` — positive `a > 0`)"
+=== "NumPy (`_numpy`: positive `a > 0`)"
 
     ```python
     --8<-- "examples/algebraic_gallery.py:iir_filter_numpy"
     ```
 
-=== "Comprehension (`_comp` — positive `a > 0`)"
+=== "Comprehension (`_comp`: positive `a > 0`)"
 
     ```python
     --8<-- "examples/algebraic_gallery.py:iir_filter_comp"
     ```
 
-=== "Operators (`_par` — positive `a > 0`)"
+=== "Operators (`_par`: positive `a > 0`)"
 
     ```python
     --8<-- "examples/algebraic_gallery.py:iir_filter_par"

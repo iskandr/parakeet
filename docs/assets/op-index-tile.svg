@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="233" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexTile — Optimizer-Emitted Blocked Traversal (Hielscher 2013)</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">IndexTile: Optimizer-Emitted Blocked Traversal (Hielscher 2013)</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Rewrites Map(Reduce) into parallel output tiles staging K-strips in L1 / SRAM.</text>
 <text x="24.0" y="72.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#475569">1. STREAM BLOCKED STRIPS  k = 0, Bₖ, 2Bₖ, …</text>
 <rect x="28.0" y="84.0" width="132.0" height="84.0" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
