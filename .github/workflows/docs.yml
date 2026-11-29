@@ -1,12 +1,16 @@
 name: Publish docs
 
 # Builds the documentation site and publishes it to the gh-pages branch
-# (https://iskandr.github.io/parakeet/) whenever master changes.
+# (https://rubinsteyn.com/parakeet/) whenever master changes.
 
 on:
   push:
     branches: [master]
   workflow_dispatch:
+
+concurrency:
+  group: docs-deploy
+  cancel-in-progress: false
 
 permissions:
   contents: write

@@ -58,7 +58,9 @@ python -m pip install parakeet
 
 Requires Python 3.11+, NumPy 2, and a system C compiler. For GPU backends,
 install `parakeet[metal]` on Apple Silicon or `parakeet[cuda12]` with an NVIDIA
-GPU.
+GPU. This documentation site tracks the latest `master` branch automatically;
+to install unreleased features directly from GitHub, run
+`python -m pip install git+https://github.com/iskandr/parakeet.git`.
 
 ## What Parakeet gives you
 
@@ -122,13 +124,14 @@ so you can recognize each style at a glance:
 * `*_par`: explicit Parakeet operators (`par.map`, `par.allpairs`, `par.fold`,
   `par.imap`, `par.scatter_add`, `par.scan`)
 * `*_helpers`: wrapped `par.nn` / `par.optim` helpers where applicable
+* `*_pandas` / `*_scipy`: tabular [`parakeet.pandas`](wrappers.md#4-pandas-parakeetpandas) and [`parakeet.scipy`](wrappers.md#2-scipy-parakeetscipy) wrappers
 
 For elementwise work like `tanh(x * alpha) + beta`, `_numpy`, `_comp`, and
 `_par` compile to the same single-pass parallel loop with zero temporary
 arrays; `_loop` compiles to a single sequential C loop:
 
 ```python
---8 < --"examples/tanh_rescale.py:tanh_rescale_four_ways"
+--8<-- "examples/tanh_rescale.py:tanh_rescale_four_ways"
 ```
 
 ## Origins & research lineage
