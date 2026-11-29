@@ -135,6 +135,25 @@ class RaggedArray:
         )
         return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
       return RaggedArray.from_sequences(kept)
+    if isinstance(idx, (np.ndarray, list, tuple)):
+      if isinstance(idx, (list, tuple)) and len(idx) == 0:
+        vals = (
+          self.values.numpy()
+          if getattr(type(self.values), "__parakeet_device_array__", False)
+          else np.asarray(self.values)
+        )
+        return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
+      arr_idx = np.asarray(idx)
+      if arr_idx.ndim == 1 and arr_idx.dtype.kind in "iu":
+        kept = [self[int(k)] for k in arr_idx]
+        if not kept:
+          vals = (
+            self.values.numpy()
+            if getattr(type(self.values), "__parakeet_device_array__", False)
+            else np.asarray(self.values)
+          )
+          return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
+        return RaggedArray.from_sequences(kept)
     i = int(idx)
     if i < 0:
       i += n

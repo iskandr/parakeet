@@ -531,6 +531,12 @@ class Table:
     vals = tuple(self.columns.values())
     return len(vals[0]) if len(vals) > 0 else 0
 
+  def __contains__(self, name):
+    return name in self.columns
+
+  def __iter__(self):
+    return iter(self.columns.keys())
+
   def __getitem__(self, key):
     if isinstance(key, str):
       return self.columns[key]
@@ -540,8 +546,17 @@ class Table:
     m = mask.data & mask.valid if isinstance(mask, MaskedArray) else mask
     return Table({k: v[m] for k, v in self.columns.items()})
 
+  def take(self, indices):
+    return Table({k: v[indices] for k, v in self.columns.items()})
+
   def select(self, *names: str):
     return Table({k: self.columns[k] for k in names})
+
+  def drop(self, *names: str):
+    return Table({k: v for k, v in self.columns.items() if k not in names})
+
+  def rename(self, mapping: dict[str, str]):
+    return Table({mapping.get(k, k): v for k, v in self.columns.items()})
 
   def with_column(self, name: str, col):
     return Table({**self.columns, name: col})
@@ -1150,6 +1165,18 @@ def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
   return _PyCapsule_New(stream_addr, _STREAM_NAME, ctypes.cast(_destroy_stream_capsule, ctypes.c_void_p))
 
 
+API_BASELINE: dict[str, str] = {
+  "library": "apache-arrow",
+  "target_api": "Arrow C Data Interface 1.0 & Arrow PyCapsule Interface (__arrow_c_array__ / __arrow_c_stream__)",
+  "version_strategy": "Protocol-first C ABI via ctypes + PYFUNCTYPE (independent of PyArrow / pandas / Polars release versions)",
+}
+
+
+def api_info() -> dict[str, str]:
+  """Return the Apache Arrow C Data Interface baseline and compatibility contract."""
+  return dict(API_BASELINE)
+
+
 def supported() -> tuple[str, ...]:
   """Return the Arrow C Data Interface formats supported by Parakeet."""
   return SUPPORTED_ARROW_FORMATS
@@ -1161,6 +1188,7 @@ def unsupported() -> tuple[str, ...]:
 
 
 __all__ = [
+  "API_BASELINE",
   "ARROW_TO_DTYPE",
   "DTYPE_TO_ARROW",
   "SUPPORTED_ARROW_FORMATS",
@@ -1170,6 +1198,7 @@ __all__ = [
   "ArrowSchema",
   "MaskedArray",
   "Table",
+  "api_info",
   "from_arrow",
   "is_arrow_c_array",
   "is_arrow_c_stream",

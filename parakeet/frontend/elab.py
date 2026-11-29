@@ -742,6 +742,8 @@ class Elaborator(ArrayMixin):
       return None
     if tag == "str":
       return key[1]
+    if tag == "set":
+      return frozenset(v for _, v in key[1])
     if tag == "e":
       return Ellipsis
     if tag == "sl":
@@ -1296,6 +1298,27 @@ class Elaborator(ArrayMixin):
         raise self.error(TypeInferenceError, f"{fn.__name__}() expects an integer, got {describe(val)}", node)
       return cast(val, WeakInt)
     if isinstance(fn, BoundMethod):
+      if isinstance(fn.obj, str):
+        _s_args = []
+        for a in args:
+          if a is None or isinstance(a, (str, tuple)):
+            _s_args.append(a)
+          elif isinstance(a, ListVal):
+            _s_args.append(tuple(a.items))
+          elif isinstance(a, Const):
+            _s_args.append(a.value)
+          else:
+            raise self.error(StaticValueError, f"str.{fn.name}() arguments must be compile-time constants", node)
+        if kwargs:
+          raise self.error(UnsupportedError, f"str.{fn.name}() keyword arguments are not supported", node)
+        res = getattr(fn.obj, fn.name)(*_s_args)
+        if isinstance(res, list):
+          return tuple(res)
+        if isinstance(res, bool):
+          return Const(res, WeakBool)
+        if isinstance(res, int):
+          return Const(res, WeakInt)
+        return res
       if isinstance(fn.obj, dict):
         if fn.name == "get":
           if not 1 <= len(args) <= 2 or kwargs:
@@ -2842,6 +2865,16 @@ class Elaborator(ArrayMixin):
 
   def exec_For(self, node: ast.For) -> bool:
     it = self.eval(node.iter)
+    if isinstance(it, dict):
+      it = tuple(it.keys())
+    elif isinstance(it, (set, frozenset)):
+      it = tuple(self.lift(v) for v in sorted(it, key=lambda item: (type(item).__name__, str(item))))
+    elif (
+      not isinstance(it, RaggedArray)
+      and (ifn := self._record_dunder(it, "__iter__")) is not None
+      and not inspect.isgeneratorfunction(ifn)
+    ):
+      it = self.call_user(self.lift(ifn), [it], {}, node.iter)
     if isinstance(it, ListVal):
       it = tuple(it.items)
     if isinstance(it, ChainVal):
@@ -3332,6 +3365,73 @@ class Elaborator(ArrayMixin):
       )
     return lib.array_literal(self, items)
 
+  def eval_Set(self, node: ast.Set):
+    items = []
+    for e in node.elts:
+      v = self.eval(e)
+      if isinstance(v, Const):
+        items.append(v.value)
+      elif isinstance(v, (str, bool, int, float)) or v is None:
+        items.append(v)
+      else:
+        raise self.error(
+          StaticValueError,
+          f"set literals inside @jit require compile-time scalar/string constants, got {describe(v)}",
+          e,
+        )
+    return frozenset(items)
+
+  def eval_SetComp(self, node: ast.SetComp):
+    if len(node.generators) != 1 or node.generators[0].is_async:
+      raise self.error(UnsupportedError, "set comprehensions support a single synchronous for-clause", node)
+    gen = node.generators[0]
+    src = self.eval(gen.iter)
+    if isinstance(src, dict):
+      seq = tuple(src.keys())
+    elif isinstance(src, tuple):
+      seq = src
+    elif isinstance(src, ListVal):
+      seq = tuple(src.items)
+    elif isinstance(src, (set, frozenset)):
+      seq = tuple(self.lift(v) for v in sorted(src, key=lambda item: (type(item).__name__, str(item))))
+    else:
+      raise self.error(
+        StaticValueError,
+        f"set comprehension iterable must be a compile-time tuple, list, set, or dict, got {describe(src)}",
+        gen.iter,
+      )
+    out: list[Any] = []
+    saved_env = dict(self.frame.env)
+    try:
+      for item in seq:
+        self._bind_static_target(gen.target, item)
+        keep = True
+        for cond_node in gen.ifs:
+          cv = self.truth(self.eval(cond_node), cond_node)
+          if not isinstance(cv, Const):
+            raise self.error(
+              StaticValueError, "set comprehension 'if' guard must be a compile-time constant", cond_node
+            )
+          if not cv.value:
+            keep = False
+            break
+        if not keep:
+          continue
+        v = self.eval(node.elt)
+        if isinstance(v, Const):
+          out.append(v.value)
+        elif isinstance(v, (str, bool, int, float)) or v is None:
+          out.append(v)
+        else:
+          raise self.error(
+            StaticValueError,
+            f"set comprehension elements must be compile-time scalar/string constants, got {describe(v)}",
+            node.elt,
+          )
+    finally:
+      self.frame.env = saved_env
+    return frozenset(out)
+
   def eval_Dict(self, node: ast.Dict):
     out: dict[str, Any] = {}
     for k_node, v_node in zip(node.keys, node.values):
@@ -3787,6 +3887,31 @@ class Elaborator(ArrayMixin):
       s = ops.imax(ZERO, ops.imin(ops.select(cmp("lt", s, ZERO), iadd(s, n_seg), s), n_seg))
       e = ops.imax(s, ops.imin(ops.select(cmp("lt", e, ZERO), iadd(e, n_seg), e), n_seg))
       return self._slice_leading(r, s, e)
+    if isinstance(index, (ListVal, tuple)):
+      seq = index.items if isinstance(index, ListVal) else index
+      if not seq:
+        from ..lib import expand_lib, numpy_lib
+        from ..ndtypes import Int64
+
+        empty_idx = numpy_lib.zeros(self, Const(0, I), dtype=self.type_val(Int64))
+        return expand_lib.ragged_take(self, r, empty_idx)
+      index = self.as_array(index, "RaggedArray index")
+    if isinstance(index, ArrayVal) and index.rank == 1:
+      from ..lib import expand_lib, numpy_lib
+
+      if index.elt.kind == "b":
+        if self.options.bounds_check:
+          self.check(
+            cmp("eq", index.shape[0], n_seg),
+            "IndexError",
+            "boolean mask length ({0}) does not match RaggedArray length ({1})",
+            index.shape[0],
+            n_seg,
+          )
+        kept = numpy_lib.nonzero(self, index)[0]
+        return expand_lib.ragged_take(self, r, kept)
+      if index.elt.kind in "iu":
+        return expand_lib.ragged_take(self, r, index)
     idx = self.normalize_index(self.as_index(index, "RaggedArray index"), n_seg)
     start = self.tmp(cast(self.elem(offsets, (idx,)), I), "rstart")
     stop = self.tmp(cast(self.elem(offsets, (iadd(idx, ONE),)), I), "rstop")
@@ -3944,6 +4069,10 @@ class Elaborator(ArrayMixin):
       raise self.error(TypeInferenceError, f"unsupported record attribute {name!r}", node)
     if record is not None:
       raise self.error(TypeInferenceError, f"unsupported record attribute {name!r}", node)
+    if isinstance(obj, str):
+      if name in ("startswith", "endswith", "lower", "upper", "strip", "lstrip", "rstrip", "replace", "split", "join"):
+        return BoundMethod(obj, name)
+      raise self.error(TypeInferenceError, f"str has no supported attribute {name!r}", node)
     if isinstance(obj, (ListVal, VecVal, FixedListVal)):
       if name in ("append", "extend", "pop", "clear"):
         return BoundMethod(obj, name)
@@ -4056,6 +4185,11 @@ class Elaborator(ArrayMixin):
         res = self.call_user(self.lift(rfn), [b, a], {}, node)
         if res is not NotImplemented:
           return res
+    if isinstance(a, str) and isinstance(b, str) and op == "add":
+      return a + b
+    if op == "mul" and ((isinstance(a, str) and isinstance(b, Expr)) or (isinstance(b, str) and isinstance(a, Expr))):
+      s_val, n_val = (a, b) if isinstance(a, str) else (b, a)
+      return s_val * self.static_int(n_val, "string repetition count")
     if isinstance(a, tuple) or isinstance(b, tuple):
       if op == "add" and isinstance(a, tuple) and isinstance(b, tuple):
         return a + b
@@ -4997,8 +5131,40 @@ class Elaborator(ArrayMixin):
   def eval_GeneratorExp(self, node: ast.GeneratorExp):
     return self._comprehension(node, node.elt)
 
-  def eval_JoinedStr(self, node):
-    raise self.error(UnsupportedError, "f-strings are not supported in compiled code", node)
+  def eval_JoinedStr(self, node: ast.JoinedStr):
+    parts: list[str] = []
+    for part in node.values:
+      if isinstance(part, ast.Constant) and isinstance(part.value, str):
+        parts.append(part.value)
+        continue
+      if isinstance(part, ast.FormattedValue):
+        val = self.eval(part.value)
+        if isinstance(val, Const):
+          raw = val.value
+        elif isinstance(val, (str, bool, int, float)) or val is None:
+          raw = val
+        else:
+          raise self.error(
+            UnsupportedError,
+            "f-strings with runtime values are not supported in compiled code; only compile-time constants can be formatted",
+            part,
+          )
+        if part.conversion == 114:  # !r
+          raw = repr(raw)
+        elif part.conversion == 115:  # !s
+          raw = str(raw)
+        elif part.conversion == 97:  # !a
+          raw = ascii(raw)
+        spec = self.eval(part.format_spec) if part.format_spec is not None else ""
+        if not isinstance(spec, str):
+          raise self.error(StaticValueError, "f-string format spec must be a compile-time string", part)
+        try:
+          parts.append(format(raw, spec))
+        except (ValueError, TypeError) as e:
+          raise self.error(StaticValueError, f"invalid f-string format spec {spec!r}: {e}", part) from None
+        continue
+      raise self.error(UnsupportedError, "unsupported f-string element", part)
+    return "".join(parts)
 
   # ================================================================ coercions
 

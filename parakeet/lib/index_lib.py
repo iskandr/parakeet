@@ -148,10 +148,9 @@ def unique(el, ar, return_index=False, return_inverse=False, return_counts=False
   ret_inv = el.static_bool(return_inverse, "return_inverse") if not isinstance(return_inverse, bool) else return_inverse
   ret_cnt = el.static_bool(return_counts, "return_counts") if not isinstance(return_counts, bool) else return_counts
   eq_nan = el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan
-  if ret_inv:
-    raise el.error(UnsupportedError, "unique(..., return_inverse=True) is not yet supported")
 
-  flat = el.as_concrete(el.flat_view(el.as_array(ar, "ar")))
+  ar_arr = el.as_array(ar, "ar")
+  flat = el.as_concrete(el.flat_view(ar_arr))
   n = flat.shape[0]
   order = _argsort_1d(el, flat)
   sorted_v = el.as_concrete(el.getitem(flat, order))
@@ -175,6 +174,23 @@ def unique(el, ar, return_index=False, return_inverse=False, return_counts=False
   outputs = [uniq_vals]
   if ret_idx:
     outputs.append(el.as_concrete(el.getitem(order, starts)))
+  if ret_inv:
+    from .numpy_lib import cumsum as _np_cumsum
+
+    flags = el.delayed(Int64, (n,), lambda idx: cast(is_new(idx), Int64), cost=4)
+    sorted_gid = el.as_concrete(_np_cumsum(el, flags))
+    inv = el.alloc_array(Int64, (n,), label="uniq_inv")
+    el.consume(order)
+    el.consume(sorted_gid)
+
+    def _scatter_inv(idx):
+      k = idx[0]
+      dst = cast(el.elem(order, (k,)), I)
+      gid = isub(cast(el.elem(sorted_gid, (k,)), Int64), Const(1, Int64))
+      el.emit(Store(inv.buf, dst, gid))
+
+    el.index_map((n,), _scatter_inv, ordered=False)
+    outputs.append(el.reshape(inv, ar_arr.shape) if ar_arr.rank != 1 else inv)
   if ret_cnt:
     m = starts.shape[0]
     counts = el.alloc_array(Int64, (m,), label="uniq_cnt")

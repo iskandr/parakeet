@@ -1,44 +1,146 @@
 # The compiled language
 
-Parakeet compiles a statically typed numerical subset of Python: every value has
-a type and array rank known at compile time. This page summarizes what is
-supported and where compiled code intentionally differs from CPython.
+Parakeet compiles a statically typed numerical subset of Python. Every runtime
+value has a concrete scalar dtype or array rank known at compile time, while
+structural Python values (tuples, dataclasses, fixed-key dicts, sets, strings,
+slices, dtypes, functions) dissolve completely during compilation.
 
-## Values and types
+This page explains how Parakeet's type system, rank and shape inference, and
+Python subset semantics work, and where compiled code intentionally differs
+from CPython.
 
-| Python value | Inside compiled code |
-|---|---|
-| `int`, `float`, `bool` | 64-bit integer, `float64`, `bool` (weakly typed like NumPy scalars) |
-| NumPy scalars (`np.float32(1)`, `np.complex64(1+2j)`) | Exact scalar dtype (`complex` lowers to unboxed `(re, im)` pairs) |
-| NumPy arrays | `bool`, `int8`–`int64`, `uint8`–`uint64`, `float32`, `float64`, `complex64`, `complex128`; any rank and strides |
-| Tuples (arbitrarily nested) | Compile-time structures (zero runtime overhead) |
-| `NamedTuple`, `@dataclass`, and `par.nn.Module` | Compile-time records with normal `__init__`, pure methods, `@property`, `__call__`, and functional field rebinding (`obj.x = v`) |
-| `par.Alphabet` and `par.Vocab` | 256-entry categorical lookup tables for ASCII sequences and character tokenization (`DNA[seq]`, `vocab.encode(text)`) |
-| Fixed string-key `dict` | Compile-time record keyed by literal strings (key order is part of the type) |
-| Lists & comprehensions | Numeric literals/comprehensions build arrays; local `[]` lists unbox at compile time or promote to growable CPU buffers in dynamic loops |
-| `slice`, `range`, `zip`, `enumerate`, `itertools` | Supported as values and zero-allocation iterators (`pairwise`, `islice`, `chain`, `product`, `batched`) |
-| `None`, strings, dtypes, functions, modules | Compile-time constants |
+---
 
-Type promotion follows **NumPy 2 (NEP 50)** exactly: `float32_arr * 2.0` stays
-`float32`, `int8_arr + 1` stays `int8`, and `int32_arr / 2` is `float64`.
+## Type system and specialization {#type-system}
 
-* **`float16`** inputs are widened to `float32`.
+Parakeet does not require type annotations. Instead, a `@par.jit` function acts
+like a template: when you call `f(x, y)`, Parakeet inspects the arguments,
+builds a **type key**, and compiles one cached native binary for that key.
+
+### Scalar types: weak vs. strong (NumPy 2 / NEP 50)
+
+Parakeet distinguishes two kinds of scalars, matching NumPy 2 (NEP 50) exactly:
+
+* **Weak scalars** come from Python literals and Python `bool`, `int`, and
+  `float` arguments (`WeakBool`, `WeakInt`, `WeakFloat`). They adopt the dtype
+  of any strong array or NumPy scalar they combine with:
+  * `float32_arr * 2.0` stays `float32` (no silent upcast to `float64`).
+  * `int8_arr + 1` stays `int8`.
+  * Two weak integers divided with `/` promote to `float64` (`int32_arr / 2`
+    is `float64`).
+* **Strong scalars** come from NumPy scalar values (`np.float32(1)`,
+  `np.int32(7)`, `np.complex64(1+2j)`) and array element loads. Combining two
+  strong types follows standard NumPy promotion (`int32 + float32 -> float64`,
+  `float32 + float64 -> float64`).
+
+Unsupported or reduced-precision scalar inputs are handled explicitly:
+* **`float16`** inputs are widened to `float32` at the boundary.
 * **`complex64` / `complex128`** lower to unboxed `(re, im)` float views across
   CPU, Metal (`complex64`), and CUDA, and compose with Wirtinger `par.grad` and
   `par.jvp`.
-* **Unsupported objects** (object arrays, `set`, arbitrary non-dataclass class
-  instances) raise a `TypeError` naming the unsupported type.
+* **Unsupported objects** (object arrays, arbitrary non-record class instances)
+  raise a `TypeError` naming the unsupported type.
 
-## Statements and control flow
+### Compile-time values vs. runtime values
+
+| Python value | Representation inside `@par.jit` |
+|---|---|
+| `int`, `float`, `bool` | 64-bit signed integer, `float64`, `bool` (weak scalars) |
+| NumPy scalars (`np.float32`, `np.complex64`, ...) | Exact strong scalar dtype (`complex` lowers to `(re, im)` pairs) |
+| NumPy arrays (`ndarray`) | `ArrayType(dtype, rank, layout, unit_axes)` over `bool`, `int8`..`int64`, `uint8`..`uint64`, `float32`, `float64`, `complex64`, `complex128` |
+| `RaggedArray` | Flat `values` array paired with 1D CSR `offsets` (variable-length rows, bytes, or lists) |
+| `MaskedArray`, `Table`, `Series`, `DataFrame` | Compile-time records over dense arrays and `RaggedArray`s (zero Python object overhead) |
+| Tuples (arbitrarily nested) | Compile-time structures (zero runtime overhead) |
+| `NamedTuple`, `@dataclass`, `par.nn.Module`, `__parakeet_record__` | Compile-time records with methods, `@property`, `__call__`, `__getitem__`, `__contains__`, `__iter__`, arithmetic/comparison dunders, and functional field rebinding |
+| Fixed string-key `dict` | Compile-time record keyed by literal strings (key order is part of the type); supports `{**d, k: v}`, `{k: v for ...}`, `.get()`, `.keys()`, `.values()`, `.items()`, and `k in d` |
+| Constant `set` / `frozenset` | Compile-time constant set (`{1, 3, 5}`, `{"G", "C"}`, `{... for ...}`) supporting `x in s` (lowering ASCII char sets to a 256-byte LUT) |
+| `par.Alphabet` and `par.Vocab` | 256-entry categorical lookup tables for ASCII sequences and character tokenization (`DNA[seq]`, `vocab.encode(text)`) |
+| Lists & comprehensions | Numeric literals/comprehensions build arrays; local `[]` lists unbox at compile time or promote to growable CPU buffers in dynamic loops |
+| `slice`, `range`, `zip`, `enumerate`, `itertools` | Supported as values and zero-allocation iterators (`pairwise`, `islice`, `chain`, `product`, `batched`) |
+| `None`, strings, compile-time f-strings, dtypes, functions, modules | Compile-time constants (f-strings and `str` methods fold when all parts are compile-time constants) |
+
+### What goes into a specialization cache key
+
+Calling `@par.jit` builds a specialization key from:
+
+1. **Scalar argument types** (not values, except when a function body demands a
+   compile-time constant such as `axis=`, in which case Parakeet automatically
+   re-specializes on that argument's value).
+2. **Array dtype, rank (`ndim`), contiguity (`C` vs. strided `S`), and unit axes
+   (`dim == 1` booleans)**, not concrete lengths. Calling `f(x)` on a 1,000-row
+   array and then a 1,000,000-row array reuses the exact same compiled binary.
+3. **Container structure** (tuple lengths, record classes, dict key tuples,
+   constant sets, strings, and callable identities).
+
+### Branch and loop type joining
+
+Every variable that stays live after an `if`/`else` or loop must have one
+compatible type:
+
+* **Compatible scalar types promote:** assigning `int` in one branch and `float`
+  in the other widens both paths to `float`.
+* **Compatible array types with the same rank join** to their promoted element
+  dtype and dynamic shape.
+* **Dead or incompatible branches:** if a variable is assigned incompatible
+  types (for example an array in one branch and `None` in the other), compilation
+  only fails if that variable is actually read afterward.
+
+---
+
+## Rank, layout, and symbolic shape inference {#shape-and-rank}
+
+Parakeet separates **static rank** from **symbolic extents**:
+
+* **Rank (`ndim`) is always known at compile time.** Every array expression
+  produces a fixed tuple of `ndim` symbolic integer expressions `(d0, d1, ...)`.
+  This is why operations whose output *rank* depends on runtime values (such as
+  `np.squeeze(x)` without `axis=`) require an explicit `axis=` argument.
+* **Extents (`shape[k]`) are symbolic integer expressions**, not compile-time
+  constants. One compiled binary handles arbitrary sizes `(N, M)` without
+  recompiling for every new input length.
+* **Unit axes (`dim == 1`) are tracked in the type key** so NumPy broadcasting
+  knows statically which axes broadcast and which must match. At runtime,
+  mismatched non-unit dimensions raise `ValueError` (unless
+  `bounds_check=False`).
+* **Views carry symbolic offset and strides** (`offset`, `strides = (s0, s1, ...)`).
+  Slicing (`x[1:-1, ::2]`), transposing (`x.T`), `np.newaxis`, and `np.broadcast_to`
+  never copy data: they rewrite coordinate arithmetic before any optimizer pass
+  runs ([Indexification](primitives.md#what-the-index-prefix-means)).
+
+### How the symbolic shape lattice helps optimization
+
+During optimization, Parakeet's `ShapeLattice` and `IndexFacts` track symbolic
+equalities and bounds across the IR:
+
+1. **Equality propagation:** when a runtime check proves `a == b` (for example
+   broadcasting or `assert len(x) == len(y)`), downstream passes treat `a` and
+   `b` as the same symbolic extent, enabling sibling fusion and eliminating
+   redundant checks.
+2. **Non-negativity and loop bounds:** loop index variables `i in range(n)`
+   record `0 <= i < n`, allowing bounds checks on `x[i]` to fold away whenever
+   `len(x) == n` is proven.
+3. **Dynamic shape rebinding across loops:** a variable holding an array or
+   `RaggedArray` may be rebound to a different runtime length on each iteration
+   (as long as its rank and dtype match), such as `active = active[mask]` in
+   iterative filtering or tree training.
+4. **GPU power-of-2 shape buckets:** tiled CUDA and Metal schedules optionally
+   propagate divisibility and power-of-2 bucket guards so aligned dimensions
+   share one fast branchless tiled kernel without recompiling for every exact
+   shape.
+
+---
+
+## Statements and control flow {#control-flow}
 
 | Supported | Not supported (`UnsupportedError`) |
 |---|---|
 | Assignments (`=`, tuple unpack, `+=`, `:=`, annotations) | `try` / `except` / `finally` |
 | `if` / `elif` / `else`, scalar `match` / `case` | `with` context managers |
-| `for` (ranges, arrays, tuples, `zip`, `enumerate`), `while`, loop `else` | `class` definitions inside `@jit` |
+| `for` (ranges, arrays, tuples, dicts, sets, records, `zip`, `enumerate`), `while`, loop `else` | `class` definitions inside `@jit` |
 | `break`, `continue`, early `return` anywhere | Generators (`yield`) |
 | Nested `def` and `lambda`, closures | `global` / `nonlocal` statements |
-| `assert`, `raise` built-in exceptions (literal message), `pass`, `del` | `import` inside `@jit`, f-strings, `print` |
+| `assert`, `raise` built-in exceptions (literal message), `pass`, `del` | `import` inside `@jit`, runtime f-strings, `print` |
+| Compile-time f-strings (`f"{col}_mean"`), `str` `+`/`*` and methods, `sorted(..., reverse=...)` | Dynamic runtime string formatting |
 
 Key loop and comprehension semantics:
 
@@ -50,6 +152,11 @@ Key loop and comprehension semantics:
   independent ranges or arrays compile to parallel maps (rightmost iterator
   varies fastest) and fuse directly into scalar consumers like `sum(...)`.
   Dependent inner bounds (`for j in range(i)`) run sequentially.
+* **Dict and set comprehensions** (`{k: v * 2 for k, v in d.items()}`,
+  `{k for k in cols if k != "id"}`) evaluate at compile time over fixed
+  compile-time keys and constants.
+
+---
 
 ## Functions and closures
 
@@ -61,6 +168,8 @@ Key loop and comprehension semantics:
   locals).
 * **Globals and closures are read on every call**, just like Python. If a global
   changes type, a new specialization is compiled.
+
+---
 
 ## Arrays, views, and indexing
 
@@ -79,10 +188,16 @@ def f(x):
 
 * Basic slicing (`x[i, 1:-1, ::2, None, ...]`), integer-array indexing, and
   boolean masks work for both reads and writes.
+* **`RaggedArray` indexing:** inside `@par.jit`, `rag[i]` returns a zero-copy
+  slice of segment `i`, `rag[start:stop]` slices contiguous segments, and
+  `rag[bool_mask]` / `rag[int_indices]` gather segments in parallel via
+  [`IndexExpand`](primitives.md#expand).
 * Returning an input returns the same object; returning a view returns a NumPy
   view over caller memory. Writing to a read-only array raises `ValueError`.
 * Indices are bounds-checked (`IndexError`) and broadcast shapes are checked
   (`ValueError`). Pass `@par.jit(bounds_check=False)` once code is verified.
+
+---
 
 ## Lists and dynamic loops
 
@@ -102,6 +217,8 @@ def f(x):
   offsets for variable-length rows) can be rebound to new shapes across `for` /
   `while` iterations (for example `active = active[mask]`).
 
+---
+
 ## Objects, `par.nn.Module`, and records
 
 `NamedTuple`s, `@dataclass`es (frozen or non-frozen), fixed string-key `dict`s,
@@ -112,8 +229,9 @@ arrays, scalars, static metadata, or nested records.
 * Standard `__init__` runs in Python when constructing the object; inside
   `@par.jit` and `par.value_and_grad`, Parakeet unpacks `self.__dict__` into a
   typed compile-time record with zero `PyObject` overhead.
-* Pure methods, `@property`, `@staticmethod`, `@classmethod`, `__call__`, and
-  `__getitem__` inline at compile time.
+* Pure methods, `@property`, `@staticmethod`, `@classmethod`, `__call__`,
+  `__getitem__`, `__contains__`, `__iter__`, `__len__`, `__abs__`, and
+  arithmetic/comparison dunders inline at compile time.
 * Local field updates (`obj.x = v`, `obj.x += v`) functionally rebind the
   compile-time record (value semantics, no heap mutation).
 * Returning a record reconstructs its Python type while preserving NumPy view
@@ -121,12 +239,15 @@ arrays, scalars, static metadata, or nested records.
 * `par.tree_map` and `par.tree_map_arrays` walk nested tuples, dicts,
   dataclasses, and `par.nn.Module` trees both in Python and inside `@par.jit`.
 
+---
+
 ## Strings, alphabets, and tokenization
 
 Strings and `list[str]` passed into `@par.jit` are packed into dense `uint8`
 arrays (fixed length) or `RaggedArray[uint8]` (variable length). To map ASCII
 characters to compact integer categories (whether DNA bases, GC masks, or
-language-model tokens), use `par.Alphabet` or `par.Vocab`:
+language-model tokens), use `par.Alphabet`, `par.Vocab`, or constant character
+sets (`b in {"G", "C"}`):
 
 ```python
 DNA = par.Alphabet("ACGT")  # 'A'->0, 'C'->1, 'G'->2, 'T'->3 (case-insensitive)
@@ -134,8 +255,11 @@ GC = par.Alphabet.mask("GC")  # 1 for G/C, 0 elsewhere
 vocab = par.Vocab.from_text(corpus)  # sorted character vocabulary -> int64 IDs
 ```
 
-Indexing `DNA[seq]` or `GC[seq]` inside `@par.jit` compiles directly to a
-256-byte LUT gather with no `IntEnum` or dictionary boilerplate.
+Indexing `DNA[seq]`, `GC[seq]`, or testing `ch in {"G", "C"}` inside `@par.jit`
+compiles directly to a 256-byte LUT gather with no `IntEnum` or dictionary
+boilerplate.
+
+---
 
 ## Differences from CPython / NumPy
 

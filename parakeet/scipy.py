@@ -112,7 +112,8 @@ def logsumexp(a, axis=None, keepdims=False):
   m = _np.max(a, axis=axis, keepdims=True)
   finite = _np.isfinite(m)
   m_safe = _np.where(finite, m, 0.0)
-  s = _np.log(_np.sum(_np.exp(a - m_safe), axis=axis, keepdims=True)) + m_safe
+  expsum = _np.sum(_np.exp(a - m_safe), axis=axis, keepdims=True)
+  s = _np.log(_np.where(finite, expsum, 1.0)) + m_safe
   s = _np.where(finite, s, m)
   if keepdims:
     return s
@@ -328,6 +329,19 @@ def _register_optional_scipy() -> None:
   _source(_sp_signal.lfilter, name="scipy.signal.lfilter")(lfilter)
 
 
+API_BASELINE: dict[str, str] = {
+  "library": "scipy",
+  "target_api": "SciPy 1.13+",
+  "semantics": "cholesky defaults to lower=False (upper U); special ufuncs preserve float32; signal.lfilter promotes integers to float",
+  "version_strategy": "Zero-dependency plain-Python implementations + lazy getattr registration when scipy is imported",
+}
+
+
+def api_info() -> dict[str, str]:
+  """Return the SciPy API baseline and compatibility contract."""
+  return dict(API_BASELINE)
+
+
 def supported() -> dict[str, list[str]]:
   """Return every compiled SciPy function grouped by submodule."""
   return {
@@ -344,7 +358,9 @@ def unsupported_submodules() -> dict[str, str]:
 
 
 __all__ = [
+  "API_BASELINE",
   "UNSUPPORTED_SUBMODULES",
+  "api_info",
   "linalg",
   "signal",
   "spatial",

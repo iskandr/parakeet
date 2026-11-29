@@ -49,23 +49,24 @@ or `import parakeet.numpy as pnp`).
 | `np.complex64` | `np.concat` | `np.concatenate` | `np.conj` |
 | `np.conjugate` | `np.convolve` | `np.copy` | `np.count_nonzero` |
 | `np.cross` | `np.csingle` | `np.cumprod` | `np.cumsum` |
-| `np.diag` | `np.diagonal` | `np.diff` | `np.dot` |
-| `np.dtype` | `np.einsum` | `np.empty` | `np.empty_like` |
-| `np.expand_dims` | `np.eye` | `np.flatnonzero` | `np.flip` |
-| `np.fliplr` | `np.flipud` | `np.full` | `np.full_like` |
-| `np.histogram` | `np.hstack` | `np.identity` | `np.imag` |
-| `np.inner` | `np.isclose` | `np.isscalar` | `np.linspace` |
-| `np.matmul` | `np.max` | `np.mean` | `np.median` |
-| `np.min` | `np.mod` | `np.moveaxis` | `np.ndim` |
-| `np.nonzero` | `np.ones` | `np.ones_like` | `np.outer` |
-| `np.permute_dims` | `np.pow` | `np.prod` | `np.promote_types` |
-| `np.ravel` | `np.real` | `np.repeat` | `np.reshape` |
-| `np.result_type` | `np.round` | `np.searchsorted` | `np.shape` |
-| `np.size` | `np.sort` | `np.squeeze` | `np.stack` |
-| `np.std` | `np.sum` | `np.swapaxes` | `np.tile` |
-| `np.trace` | `np.transpose` | `np.tril` | `np.triu` |
-| `np.true_divide` | `np.unique` | `np.var` | `np.vdot` |
-| `np.vstack` | `np.where` | `np.zeros` | `np.zeros_like` |
+| `np.cumulative_prod` | `np.cumulative_sum` | `np.diag` | `np.diagonal` |
+| `np.diff` | `np.dot` | `np.dtype` | `np.einsum` |
+| `np.empty` | `np.empty_like` | `np.expand_dims` | `np.eye` |
+| `np.flatnonzero` | `np.flip` | `np.fliplr` | `np.flipud` |
+| `np.full` | `np.full_like` | `np.histogram` | `np.hstack` |
+| `np.identity` | `np.imag` | `np.inner` | `np.isclose` |
+| `np.isscalar` | `np.linspace` | `np.matmul` | `np.matrix_transpose` |
+| `np.max` | `np.mean` | `np.median` | `np.min` |
+| `np.mod` | `np.moveaxis` | `np.ndim` | `np.nonzero` |
+| `np.ones` | `np.ones_like` | `np.outer` | `np.permute_dims` |
+| `np.pow` | `np.prod` | `np.promote_types` | `np.ravel` |
+| `np.real` | `np.repeat` | `np.reshape` | `np.result_type` |
+| `np.round` | `np.searchsorted` | `np.shape` | `np.size` |
+| `np.sort` | `np.squeeze` | `np.stack` | `np.std` |
+| `np.sum` | `np.swapaxes` | `np.tile` | `np.trace` |
+| `np.transpose` | `np.tril` | `np.triu` | `np.true_divide` |
+| `np.unique` | `np.var` | `np.vdot` | `np.vstack` |
+| `np.where` | `np.zeros` | `np.zeros_like` |  |
 
 ## `np.linalg` and `np.random` (`parakeet.numpy.linalg`, `parakeet.numpy.random`)
 
@@ -126,11 +127,12 @@ records built directly on Parakeet's core `Index*` primitives.
 |---|---|---|---|
 | `abs` | `all` | `any` | `complex` |
 | `divmod` | `enumerate` | `filter` | `getattr` |
-| `hasattr` | `isinstance` | `len` | `list` |
-| `map` | `max` | `min` | `ord` |
-| `pow` | `range` | `reversed` | `round` |
-| `slice` | `sorted` | `sum` | `tuple` |
-| `zip` | `bool` | `float` | `int` |
+| `hasattr` | `isinstance` | `iter` | `len` |
+| `list` | `map` | `max` | `min` |
+| `ord` | `pow` | `range` | `reversed` |
+| `round` | `slice` | `sorted` | `sum` |
+| `tuple` | `zip` | `bool` | `float` |
+| `int` |  |  |  |
 
 ## `math`
 
@@ -167,4 +169,4 @@ The items below fail loudly at compile time or import time (see [Library wrapper
 * **NumPy submodules:** `numpy.fft`, `numpy.ma`, `numpy.polynomial`, `numpy.char / numpy.strings`, `numpy.datetime64 / timedelta64`
 * **SciPy submodules:** `scipy.optimize`, `scipy.integrate`, `scipy.interpolate`, `scipy.sparse`, `scipy.stats`, `scipy.fft`, `scipy.ndimage`, `scipy.cluster`
 * **Arrow formats:** `d:p,s[,w]`, `tdD/tdm/tt*/ts*/ti*`, `vu/vz`, `+w:n`, `+m`, `+ud:/+us:`, `+r`, `nullable`, `dictionary-encoded`
-* **pandas features:** Index / MultiIndex alignment, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex & locale collation, Dynamic-cardinality string groupby, pivot / pivot_table / melt / stack / unstack, rolling / expanding custom Python UDFs, DataFrame.apply(axis=1) with dynamic types
+* **pandas features:** Index / MultiIndex alignment, inplace=True mutations, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex & locale collation, Dynamic-cardinality string groupby, pivot / pivot_table / melt / stack / unstack, rolling / expanding custom Python UDFs, DataFrame.apply(axis=1) with dynamic types

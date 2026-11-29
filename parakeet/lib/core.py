@@ -34,12 +34,32 @@ METHODS: dict[str, Callable] = {}
 PROPERTIES: dict[str, Callable] = {}
 NAMES: dict[Any, str] = {}
 _signatures: dict[Callable, inspect.Signature] = {}
+_COMPAT_KWARGS: dict[Callable, tuple[dict[str, str], dict[str, tuple[Any, ...]]]] = {}
 
 
-def register(*targets, name: str | None = None):
-  """Register a staged implementation for one or more Python callables."""
+def register(
+  *targets,
+  name: str | None = None,
+  aliases: dict[str, str] | None = None,
+  compat_defaults: dict[str, tuple[Any, ...]] | None = None,
+):
+  """Register a staged implementation for one or more Python callables.
+
+  Optional lightweight cross-version compatibility helpers:
+
+  * ``aliases``: maps renamed upstream keyword arguments to the handler's
+    canonical parameter name (e.g. ``{"shape": "newshape"}`` or
+    ``{"correction": "ddof"}``). Passing both old and new names raises a
+    :class:`TypeInferenceError`.
+  * ``compat_defaults``: maps newly added optional upstream keyword arguments
+    to their accepted no-op default values (e.g. ``{"device": (None, "cpu")}``).
+    Passing a non-default unsupported value raises :class:`UnsupportedError`.
+  """
 
   def deco(impl):
+    if aliases or compat_defaults:
+      prev_a, prev_d = _COMPAT_KWARGS.get(impl, ({}, {}))
+      _COMPAT_KWARGS[impl] = ({**prev_a, **(aliases or {})}, {**prev_d, **(compat_defaults or {})})
     for t in targets:
       if t is None:
         continue
@@ -50,8 +70,15 @@ def register(*targets, name: str | None = None):
   return deco
 
 
-def method(*names):
+def method(
+  *names,
+  aliases: dict[str, str] | None = None,
+  compat_defaults: dict[str, tuple[Any, ...]] | None = None,
+):
   def deco(impl):
+    if aliases or compat_defaults:
+      prev_a, prev_d = _COMPAT_KWARGS.get(impl, ({}, {}))
+      _COMPAT_KWARGS[impl] = ({**prev_a, **(aliases or {})}, {**prev_d, **(compat_defaults or {})})
     for n in names:
       METHODS[n] = impl
     return impl
@@ -125,9 +152,42 @@ def lookup_property(name: str) -> Callable | None:
   return PROPERTIES.get(name)
 
 
+def _matches_compat_default(val, allowed: tuple[Any, ...]) -> bool:
+  raw = val.value if isinstance(val, Const) else val
+  for a in allowed:
+    if a is None:
+      if raw is None:
+        return True
+    elif type(a) is bool:
+      if type(raw) is bool and raw is a:
+        return True
+    elif type(raw) is not bool and isinstance(raw, (int, float, str, bytes)) and raw == a:
+      return True
+  return False
+
+
 def invoke(el, impl: Callable, args: list, kwargs: dict, name: str):
   """Call a staged implementation, turning argument mismatches into
   compile errors that name the user-visible function."""
+  compat = _COMPAT_KWARGS.get(impl)
+  if compat is not None and kwargs:
+    aliases, compat_defaults = compat
+    norm_kw: dict[str, Any] = {}
+    for k, v in kwargs.items():
+      if k in aliases:
+        canon = aliases[k]
+        if canon in kwargs or canon in norm_kw:
+          raise el.error(TypeInferenceError, f"{name}() got both '{k}' and '{canon}' keyword arguments")
+        norm_kw[canon] = v
+      elif k in compat_defaults:
+        if not _matches_compat_default(v, compat_defaults[k]):
+          raise el.error(
+            UnsupportedError,
+            f"{name}() does not support {k}={describe(v)}; supported values: {compat_defaults[k]!r}",
+          )
+      else:
+        norm_kw[k] = v
+    kwargs = norm_kw
   sig = _signatures.get(impl)
   if sig is None:
     try:

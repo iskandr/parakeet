@@ -79,12 +79,28 @@ STAGED: dict = {}
 CODE_FUNCTIONS: dict[pytypes.CodeType, pytypes.FunctionType] = {}
 
 
+_ABSTRACT_NP_TYPES = (
+  np.generic,
+  np.number,
+  np.inexact,
+  np.floating,
+  np.integer,
+  np.signedinteger,
+  np.unsignedinteger,
+  np.complexfloating,
+  np.flexible,
+  np.character,
+)
+
+
 def type_value(obj: Any) -> ScalarType | ComplexTypeVal | type | None:
   """Normalise a dtype-like object; ``None`` if ``obj`` is not one."""
   if obj is bool or obj is int or obj is float:
     return obj
   if obj is complex:
     return ComplexTypeVal(Float64, weak=True)
+  if isinstance(obj, type) and obj in _ABSTRACT_NP_TYPES:
+    return None
   if isinstance(obj, np.dtype) or (isinstance(obj, type) and issubclass(obj, np.generic)):
     dt = np.dtype(obj)
     if dt.kind == "c":
@@ -264,6 +280,15 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("rec", record, classify(record.values(value), leaves, fixups))
   if isinstance(value, tuple):
     return ("t", *[classify(v, leaves, fixups) for v in value])
+  if t in (set, frozenset):
+    items = []
+    for item in value:
+      if isinstance(item, np.generic):
+        item = item.item()
+      if type(item) not in (bool, int, float, str) and item is not None:
+        raise Unsupported(f"compile-time sets only support scalar/string constants, got {type(item).__name__}")
+      items.append((type(item).__name__, item))
+    return ("set", frozenset(items))
   if t is slice:
     return (
       "sl",
@@ -325,7 +350,17 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     )
   if callable(value) or isinstance(value, pytypes.ModuleType):
     return ("o", Ref(value))
-  # Apache Arrow C Data / PyCapsule Interface (PyArrow, pandas 3+, Polars, DuckDB, nanoarrow)
+  # Direct pandas DataFrame / Series ingestion (pandas 2.x and 3+, zero eager pandas import)
+  mod = getattr(t, "__module__", "") or ""
+  if (mod == "pandas" or mod.startswith("pandas.")) and t.__name__ in ("DataFrame", "Series"):
+    from ..pandas import from_pandas
+
+    try:
+      converted = from_pandas(value)
+    except Exception as e:  # noqa: BLE001
+      raise Unsupported(f"could not import pandas {t.__name__}: {e}") from None
+    return classify(converted, leaves, fixups)
+  # Apache Arrow C Data / PyCapsule Interface (PyArrow, Polars, DuckDB, nanoarrow)
   if hasattr(value, "__arrow_c_array__") or hasattr(value, "__arrow_c_stream__"):
     from ..arrow import from_arrow
 
@@ -368,6 +403,8 @@ def describe(key: Key) -> str:
     return "None"
   if tag == "str":
     return repr(key[1])
+  if tag == "set":
+    return f"set({len(key[1])})"
   if tag == "fn":
     return f"<function {key[1].co_name}>"
   if tag == "bm":
