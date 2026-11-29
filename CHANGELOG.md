@@ -1,5 +1,72 @@
 # Changelog
 
+## Unreleased (`master`)
+
+Zero-dependency Apache Arrow C Data Interface and full zero-sidecar `pandas`
+interop, explicit library wrapper modules (`parakeet.numpy`, `parakeet.scipy`,
+`parakeet.arrow`, `parakeet.pandas`) with lightweight cross-version parameter
+support, `par.nn` / `par.optim` / `par.Alphabet`, direct PTX emission and TF32
+Tensor Cores on CUDA, expanded language/type-system documentation, and
+multi-style scientific, bioinformatics, and tabular benchmarks.
+
+### Arrow, pandas, and explicit library wrappers
+
+- **Zero-dependency Arrow C Data Interface (`parakeet/arrow.py`):**
+  Import and export `Table`, `MaskedArray`, and `RaggedArray` via
+  `__arrow_c_array__` / `__arrow_c_stream__` using only Python `ctypes` (zero
+  required `pyarrow` dependency). Supports numeric columns, bitpacked validity
+  bitmaps, and variable-length UTF-8/binary buffers.
+- **Full zero-sidecar pandas support (`parakeet/pandas.py`):**
+  Pass real `pandas.DataFrame` and `pandas.Series` objects (on both pandas 2.x
+  and pandas 3+) directly into `@par.jit` functions, or build pipelines with
+  `parakeet.pandas`. Compiles filtering, `groupby` (both dynamic unique keys
+  and dense integer codes), `merge` (`left`/`inner`), `sort_values`,
+  `nlargest`/`nsmallest`, `rolling`, `ewm`, `pct_change`, `shift`, `diff`,
+  `isin`, `fillna`, `dropna`, `assign`, and `concat` onto core array
+  primitives with no special compiler backend for pandas.
+- **Explicit wrapper modules & lightweight cross-version kwargs (`parakeet/numpy.py`, `parakeet/scipy.py`, `parakeet/lib/core.py`):**
+  Separated library wrappers into clear modules with zero runtime import
+  overhead when optional libraries are not imported. Added `aliases` and
+  `compat_defaults` to `core.register` / `core.method` so wrapped functions
+  accept renamed or newly introduced NumPy/SciPy keyword arguments across
+  library versions without heavyweight version registries.
+
+### Compiler & Python subset generalizations
+
+- **Core primitives & Python semantics:**
+  Generalized `par.scatter_reduce` (`add`, `min`, `max`, `prod`), `Record`
+  dunder dispatch (`__getitem__`, `__len__`, `__contains__`, `__iter__`,
+  arithmetic/comparison ops), differentiable `RaggedArray` boolean/integer
+  indexing via `IndexExpand`, `np.unique(..., return_inverse=True)`,
+  compile-time `dict` / `set` / f-strings, `str` methods, `sorted`, `iter`,
+  and `in`.
+- **Deep learning & sequence ergonomics (`parakeet/nn.py`, `parakeet/optim.py`, `parakeet/alphabet.py`):**
+  Added `par.nn.Module`, `par.optim` (SGD, Adam, AdamW), compiled
+  `par.tree_map`, and `par.Alphabet` / `par.Vocab` lookup tables.
+- **CUDA TF32 Tensor Cores & Direct PTX (`parakeet/backends/cuda_ptx.py`):**
+  Added inline PTX `mma.sync` TF32 matrix-multiply and monoidal kernels,
+  coalesced `cp.async` linear cross-entropy, SM-aware tiling, persistent CUBIN
+  disk caching, and a direct PTX 7.8 emitter selectable alongside `nvrtc` and
+  `nvcc`.
+
+### Documentation & benchmarks
+
+- **Approachable docs & reference guides:**
+  Added [`docs/wrappers.md`](https://rubinsteyn.com/parakeet/wrappers/)
+  (supported/unsupported tables and lightweight API versioning guide),
+  expanded [`docs/language.md`](https://rubinsteyn.com/parakeet/language/)
+  (type system, rank/shape inference, Python subset semantics), refreshed
+  [`docs/primitives.md`](https://rubinsteyn.com/parakeet/primitives/),
+  [`docs/algebra.md`](https://rubinsteyn.com/parakeet/algebra/), and
+  [`docs/rewrites.md`](https://rubinsteyn.com/parakeet/rewrites/) with SVG
+  diagrams, and removed em dashes throughout the docs.
+- **Benchmarks (`benchmarks/pandas_suite.py`, `benchmarks/scientific_suite.py`, `docs/release-benchmarks.md`):**
+  Added NVIDIA A100, 32-core CPU, and Apple M1 Pro suites covering GPU
+  pairwise/monoidal kernels, end-to-end nanoGPT, CUDA compilers, cold compile
+  times, bioinformatics, tabular/pandas pipelines, and idiomatic Python style
+  comparisons (`_numpy`, `_comp`, `_par`, `_scipy`, `_loop`), backed by
+  committed raw JSON samples and single-panel SVG charts.
+
 ## 1.10.0 (November 26, 2026)
 
 Pythonic custom derivative syntax (`@par.jit(jvp=..., vjp=...)`,

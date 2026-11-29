@@ -57,31 +57,31 @@ optimizer. Helper functions inline automatically; they do not need `@par.jit`:
 === "NumPy (`_numpy`)"
 
     ```python
-    --8 < --"examples/algebraic_gallery.py:nearest_numpy"
+    --8<-- "examples/algebraic_gallery.py:nearest_numpy"
     ```
 
 === "Comprehension (`_comp`)"
 
     ```python
-    --8 < --"examples/algebraic_gallery.py:squared_distance"
+    --8<-- "examples/algebraic_gallery.py:squared_distance"
 
-    --8 < --"examples/algebraic_gallery.py:nearest_comp"
+    --8<-- "examples/algebraic_gallery.py:nearest_comp"
     ```
 
 === "Loop (`_loop`)"
 
     ```python
-    --8 < --"examples/algebraic_gallery.py:squared_distance"
+    --8<-- "examples/algebraic_gallery.py:squared_distance"
 
-    --8 < --"examples/algebraic_gallery.py:nearest_loop"
+    --8<-- "examples/algebraic_gallery.py:nearest_loop"
     ```
 
 === "Operators (`_par`)"
 
     ```python
-    --8 < --"examples/algebraic_gallery.py:squared_distance"
+    --8<-- "examples/algebraic_gallery.py:squared_distance"
 
-    --8 < --"examples/algebraic_gallery.py:nearest_par"
+    --8<-- "examples/algebraic_gallery.py:nearest_par"
     ```
 
 See the [Kernel gallery](gallery.md) for side-by-side comparisons across

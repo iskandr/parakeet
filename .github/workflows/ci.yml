@@ -72,4 +72,6 @@ jobs:
         run: |
           python tools/gen_supported.py
           git diff --exit-code docs/supported.md
+      - name: Verify snippet directives have no broken spaces
+        run: '! grep -rn -- "--8 < --" docs/'
       - run: mkdocs build --strict
