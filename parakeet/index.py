@@ -65,6 +65,16 @@ class SortedIndex:
       return v[pos]
     return default
 
+  def __getitem__(self, key):
+    k = self.keys.numpy() if getattr(type(self.keys), "__parakeet_device_array__", False) else np.asarray(self.keys)
+    v = (
+      self.values.numpy() if getattr(type(self.values), "__parakeet_device_array__", False) else np.asarray(self.values)
+    )
+    pos = int(np.searchsorted(k, key, side="left"))
+    if pos < len(k) and bool(k[pos] == key):
+      return v[pos]
+    raise KeyError(key)
+
   def range(self, lo, hi) -> tuple[int, int]:
     """Return ``(start, stop)`` bounds of entries with ``lo <= key < hi``."""
     k = self.keys.numpy() if getattr(type(self.keys), "__parakeet_device_array__", False) else np.asarray(self.keys)

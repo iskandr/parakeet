@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.13.0 (November 29, 2026)
+
+Expanded Python comprehension support (ragged read filtering/trimming, nested
+flatmaps, filtered triangular pairs, runtime set and dict comprehensions),
+expanded bioinformatics benchmarks against `salmon`, `minimap2`, `Biotite`,
+`SciPy`, and `Numba` on 24-core Colab AMD EPYC, and streamlined operator,
+tiling, and pipeline documentation.
+
+### Comprehensions & `SortedIndex`
+
+- **Ragged-output list comprehensions (`parakeet/frontend/elab.py`):**
+  Single-clause comprehensions over `RaggedArray` sources returning
+  variable-length 1D slices (such as `[r for r, q in zip(reads, quals) if np.mean(q) >= 25.0]`
+  and `[r[1:-1] for r in reads]`) now lower to two-pass parallel `IndexExpand`
+  and return a `RaggedArray`.
+- **Two-clause dependent & filtered comprehensions (`parakeet/frontend/elab.py`):**
+  Nested dependent flatmaps (`[encode_kmer(r, j) for r in reads for j in range(len(r) - k + 1)]`)
+  and filtered triangular pair searches (`[(i, j) for i in range(n) for j in range(i + 1, n) if sqdist(i, j) < r2]`)
+  now lower to parallel two-pass prefix-sum expansion with zero `O(N*M)`
+  materialization.
+- **Runtime set & dict comprehensions (`parakeet/frontend/elab.py`, `parakeet/index.py`, `parakeet/lib/index_lib.py`):**
+  Set comprehensions over runtime iterables lower to sorted deduplicated 1D
+  arrays via `np.unique`, and runtime dict comprehensions lower to
+  `SortedIndex` (now also supporting `d[k]` subscripting in addition to
+  `d.get(k, default)`, `k in d`, and `len(d)`).
+
+### Expanded bioinformatics suite & Colab 24-core EPYC benchmarks
+
+- **Four new bioinformatics workloads (`examples/bio_extended.py`, `benchmarks/bio_head_to_head.py`):**
+  Added multi-style implementations for protein backbone Ramachandran dihedrals
+  (`_comp`, `_par`, `_numpy`, `_loop`), C-alpha contact maps (3D cell list,
+  filtered comprehension, `par.filter_pairs`, `_loop`), FASTQ Q25 filtering +
+  canonical 2-bit 21-mer counting (`rolling parfor`, read comprehension,
+  `_loop`), and RNA-seq k-mer pseudoalignment + equivalence-class EM isoform
+  quantification, benchmarked live on 24-core Colab AMD EPYC 7B13 against
+  `salmon quant` v1.10.0, `minimap2` (`mappy`), `Biotite`, `Biopython`,
+  `parasail`, `edlib`, `rapidfuzz`, `RDKit`, `Numba`, `PyTorch`, `SciPy`, and
+  `NumPy`.
+
+### Documentation
+
+- Added focal 1-2 line `@par.jit` examples to `docs/index.md`.
+- Documented operator generality (`k` inputs, ragged inputs, tiling status),
+  when Parakeet can and cannot tile, why monoidal laws differ from classical
+  fusion, and the exact 12-pass pipeline order in `docs/primitives.md` and
+  `docs/algebra.md`.
+- Replaced HTML side-by-side boxes (`pk-xform`) and detailed thesis-chapter
+  dissections with clean Markdown tables across `docs/rewrites.md`,
+  `docs/primitives.md`, `docs/algebra.md`, and `docs/philosophy.md`.
+
 ## 1.12.0 (November 29, 2026)
 
 Expanded `parakeet.pandas` tabular operations, general object-style Python class

@@ -608,16 +608,42 @@ def make_bio_individual_svgs(bio_data: dict, *, suffix: str = "m1pro") -> list[t
       "6-Channel BAM Pileup (2,000,000 Alignments)",
       "Single-pass fused multi-channel scatter vs. 6× NumPy bincount.",
     ),
+    (
+      f"bench-bio-ramachandran-{suffix}.svg",
+      "ramachandran_500x256",
+      "Protein Backbone Ramachandran Dihedrals (500 × 256)",
+      "Batched phi/psi dihedral angles (4 Parakeet styles) vs. Numba, PyTorch, and NumPy.",
+    ),
+    (
+      f"bench-bio-contact-{suffix}.svg",
+      "contact_map_4096",
+      "Protein C-alpha Contact Map (4,096 Atoms, d < 8 Å)",
+      "3D cell list, filtered triangular comprehension, and filter_pairs vs. SciPy cKDTree, Biotite CellList, and Numba.",
+    ),
+    (
+      f"bench-bio-fastq-{suffix}.svg",
+      "fastq_kmers_50k",
+      "FASTQ Q25 Filter + Canonical 21-Mers (50,000 Reads)",
+      "Rolling parfor & nested read-to-k-mer comprehension vs. Numba parallel and Biotite KmerAlphabet.",
+    ),
+    (
+      f"bench-bio-rnaseq-{suffix}.svg",
+      "rnaseq_quant_100k",
+      "RNA-seq Transcript Quantification (100k Reads × 120 Isoforms)",
+      "In-memory k-mer pseudoalignment + EM vs. salmon quant CLI (incl. FASTQ I/O) and minimap2 + EM.",
+    ),
   ]
 
   def color_for(name: str) -> tuple[str, bool]:
     if name.startswith("Parakeet"):
-      if "naive" in name or "1T" in name:
-        return PK_LEGACY if "1T" in name and "naive" in name else PK_ALT, True
-      if "multicore" in name:
+      if "naive" in name or "1T" in name or "loop" in name:
+        return PK_LEGACY if "1T" in name else PK_ALT, True
+      if any(k in name for k in ("multicore", "comprehension", "parfor", "cell list", "rolling")):
         return PK_MAIN, True
       return PK_ALT, True
-    if any(k in name for k in ("edlib", "rapidfuzz", "parasail", "RDKit", "minimap2", "Numba", "PyTorch", "SciPy")):
+    if any(
+      k in name for k in ("edlib", "rapidfuzz", "parasail", "RDKit", "minimap2", "salmon", "Numba", "PyTorch", "SciPy")
+    ):
       return BASE_BLUE, False
     if "Biopython" in name or "Biotite" in name:
       return BASE_PURPLE, False
@@ -634,6 +660,13 @@ def make_bio_individual_svgs(bio_data: dict, *, suffix: str = "m1pro") -> list[t
       "Parakeet (par.map, multicore)": "Parakeet (par.map)",
       "Parakeet (comprehension, multicore)": "Parakeet (comprehension)",
       "Parakeet (scatter, multicore)": "Parakeet (scatter)",
+      "Parakeet (cell list, multicore)": "Parakeet (cell list)",
+      "Parakeet (filtered comprehension)": "Parakeet (comprehension)",
+      "Parakeet (rolling EC + EM, multicore)": "Parakeet (rolling EC + EM)",
+      "Parakeet (k-mer + EM, multicore)": "Parakeet (k-mer + EM)",
+      "Parakeet (rolling EC + EM, 1T)": "Parakeet (rolling EC + EM, 1T)",
+      "salmon quant (C++ CLI, multithreaded)": "salmon quant (C++ CLI)",
+      "minimap2 (mappy, multithreaded) + EM": "minimap2 (mappy) + EM",
       "Biotite (Cython align_optimal)": "Biotite (Cython)",
       "Biopython (C PairwiseAligner)": "Biopython (C)",
       "RDKit (C++ BulkTanimoto)": "RDKit (C++)",
@@ -645,6 +678,8 @@ def make_bio_individual_svgs(bio_data: dict, *, suffix: str = "m1pro") -> list[t
 
   outputs: list[tuple[str, str]] = []
   for fname, key, title, sub in specs:
+    if key not in workloads:
+      continue
     wdata = workloads[key]
     arms = sorted(wdata["arms"].items(), key=lambda kv: kv[1]["median_ms"])
     w = CARD_W

@@ -248,6 +248,33 @@ def _sorted_index_get(el, idx_obj: SortedIndex, key, default=None):
   return el.tmp(ops.select(safe_hit, raw, cast(def_e, out_t)), "si_val")
 
 
+def _sorted_index_getitem(el, idx_obj: SortedIndex, key):
+  keys, values = idx_obj.keys, idx_obj.values
+  if values.rank != 1:
+    raise el.error(UnsupportedError, "SortedIndex[] inside @jit currently expects 1-D values")
+  k_expr = el.as_scalar(key, "key")
+  pos = el.tmp(cast(_searchsorted_scalar(el, keys, k_expr, right=False), I), "pos")
+  in_bounds = cmp("lt", pos, keys.shape[0])
+  common = join(keys.elt, k_expr.type).strong
+  hit = Var("hit", Bool)
+  el.mutables.add(hit.uid)
+  el.emit(Assign(hit, Const(False, Bool)))
+  tblk: list = []
+  with el.in_block(tblk):
+    el.emit(Assign(hit, ops.prim("eq", (cast(el.elem(keys, (pos,)), common), cast(k_expr, common)), Bool)))
+  el.emit(If(in_bounds, tblk, []))
+  if el.options.bounds_check:
+    el.check(hit, "KeyError", "key not found in SortedIndex")
+  out = Var("si_item", values.elt.strong)
+  el.mutables.add(out.uid)
+  el.emit(Assign(out, Const(0.0 if values.elt.kind == "f" else 0, values.elt.strong)))
+  vblk: list = []
+  with el.in_block(vblk):
+    el.emit(Assign(out, cast(el.elem(values, (pos,)), values.elt.strong)))
+  el.emit(If(in_bounds, vblk, []))
+  return out
+
+
 def _sorted_index_range(el, idx_obj: SortedIndex, lo, hi):
   keys = idx_obj.keys
   s = _searchsorted_scalar(el, keys, el.as_scalar(lo, "lo"), right=False)

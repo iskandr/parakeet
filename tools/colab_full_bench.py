@@ -262,12 +262,41 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
       )
 
     if want("bio"):
-      bio_env = dict(env, PARAKEET_NUM_THREADS=str(eff_threads))
+      bio_cache = pathlib.Path("/tmp/parakeet-cache-bio")
+      if bio_cache.exists():
+        import shutil
+
+        shutil.rmtree(bio_cache, ignore_errors=True)
+      # Install official prebuilt Linux salmon binary for RNA-seq quantification head-to-head
+      salmon_dir = pathlib.Path("/tmp/salmon")
+      if not (salmon_dir / "bin" / "salmon").exists():
+        _run(
+          [
+            "bash",
+            "-c",
+            "mkdir -p /tmp/salmon && curl -fsSL https://github.com/COMBINE-lab/salmon/releases/download/v1.10.0/salmon-1.10.0_linux_x86_64.tar.gz"
+            " | tar -xz --strip-components=1 -C /tmp/salmon && /tmp/salmon/bin/salmon --version",
+          ],
+          cwd=repo,
+          env=env,
+          label="install_salmon",
+          allow_fail=True,
+        )
+      bio_path = f"{salmon_dir / 'bin'}:{env.get('PATH', '')}"
+      bio_env = dict(
+        env,
+        PATH=bio_path,
+        PARAKEET_NUM_THREADS=str(eff_threads),
+        OMP_NUM_THREADS=str(eff_threads),
+        PARAKEET_CACHE_DIR=str(bio_cache),
+      )
       _run(
         [
           py,
           "-m",
           "benchmarks.bio_head_to_head",
+          "--threads",
+          str(eff_threads),
           "--json",
           str(out / f"cpu_{eff_threads}t_bio.json"),
         ],
