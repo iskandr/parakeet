@@ -18,10 +18,10 @@
 <circle cx="323.0" cy="84.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="323.0" cy="84.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <text x="518.0" y="88.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">17.6 ms (±1.68)</text>
-<rect x="211.0" y="106.4" width="296.0" height="35.2" rx="3" fill="#f0fdfa"/>
+<rect x="211.0" y="106.4" width="296.0" height="35.2" rx="3" fill="#fffbeb"/>
 <line x1="210.0" y1="104.0" x2="508.0" y2="104.0" stroke="#f1f5f9"/>
-<text x="200.0" y="128.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (1T)</text>
-<rect x="210.0" y="113.5" width="206.7" height="21" rx="3.5" fill="#0f766e" fill-opacity="0.88"/>
+<text x="200.0" y="128.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#d97706">Parakeet (1T)</text>
+<rect x="210.0" y="113.5" width="206.7" height="21" rx="3.5" fill="#d97706" fill-opacity="0.88"/>
 <circle cx="435.9" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="416.7" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="326.1" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
@@ -33,7 +33,7 @@
 <circle cx="339.2" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="454.4" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="372.4" cy="124.0" r="2.6" fill="#0f172a" fill-opacity="0.44"/>
-<text x="518.0" y="128.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">32.2 ms (±14.8)</text>
+<text x="518.0" y="128.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#d97706">32.2 ms (±14.8)</text>
 <line x1="210.0" y1="144.0" x2="508.0" y2="144.0" stroke="#f1f5f9"/>
 <text x="200.0" y="168.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#0f172a">NumPy (6× bincount)</text>
 <rect x="210.0" y="153.5" width="259.1" height="21" rx="3.5" fill="#64748b" fill-opacity="0.88"/>

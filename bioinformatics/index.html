@@ -852,7 +852,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -2077,6 +2077,41 @@ implements seven textbook algorithms in compiled Python/NumPy
 <td>Kabsch 3D superposition &amp; RMSD</td>
 <td><code>batched_kabsch_rmsd_loop</code>, <code>batched_kabsch_rmsd_comp</code>, <code>batched_kabsch_rmsd</code></td>
 <td>Naive loop, list comprehension, and <code>par.map</code> over compiled <code>np.linalg.svd</code> + <code>det</code></td>
+</tr>
+</tbody>
+</table>
+<p><a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py"><code>examples/bio_extended.py</code></a>
+adds four more workloads written in multiple Parakeet coding styles (including
+ragged read comprehensions, nested read-to-k-mer flatmaps, filtered triangular
+pair comprehensions, and 3D spatial cell lists):</p>
+<table>
+<thead>
+<tr>
+<th>Algorithm</th>
+<th>Parakeet styles</th>
+<th>Comparators benchmarked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Backbone Ramachandran dihedrals (<code>phi</code>/<code>psi</code>)</td>
+<td><code>dihedral_backbone_comp</code>, <code>_par</code>, <code>_numpy</code>, <code>_loop</code></td>
+<td><code>Numba</code>, <code>PyTorch</code>, <code>NumPy</code></td>
+</tr>
+<tr>
+<td>C-alpha contact map (<code>d &lt; 8 Å</code>)</td>
+<td><code>contact_map_cell_list</code>, <code>contact_map_comp</code>, <code>contact_map_filter_pairs</code>, <code>_loop</code></td>
+<td><code>SciPy</code> (<code>cKDTree</code>, <code>cdist</code>), <code>Biotite</code> (<code>CellList</code>), <code>Numba</code></td>
+</tr>
+<tr>
+<td>FASTQ Q25 filter + canonical 21-mers</td>
+<td><code>fastq_kmers_rolling</code>, <code>fastq_kmers_comp</code>, <code>_loop</code></td>
+<td><code>Numba</code>, <code>Biotite</code> (<code>KmerAlphabet</code>)</td>
+</tr>
+<tr>
+<td>RNA-seq transcript quantification (EM)</td>
+<td><code>rnaseq_quant_kmer_em_rolling</code>, <code>rnaseq_quant_kmer_em</code></td>
+<td><code>salmon quant</code> (CLI), <code>minimap2</code> (<code>mappy</code>) + EM</td>
 </tr>
 </tbody>
 </table>

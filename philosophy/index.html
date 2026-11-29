@@ -867,7 +867,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -990,7 +990,7 @@
   <a href="#origins-and-research-lineage" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Origins and research lineage
+        Origins
       
     </span>
   </a>
@@ -1558,7 +1558,7 @@
   <a href="#origins-and-research-lineage" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Origins and research lineage
+        Origins
       
     </span>
   </a>
@@ -1607,16 +1607,9 @@ flattened into imperative <code>for</code>-loops, high-level structure (independ
 associativity, data reuse) is lost and must be painfully recovered by
 dependence analysis.</p>
 <p>Parakeet bridges that gap with one guiding idea: <strong>keep array programs in
-algebraic operator form (data-parallel "adverbs": high-level parallel array
-operators such as map, reduce, and scan over explicit index spaces) all the way
-through optimization.</strong> The project began at New York University, was first
-introduced in a 2012 workshop paper on parallel computing
-(<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>,
-USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in
-<a href="https://vimeo.com/73895275">PyData '13</a> talks, and was developed in the NYU PhD
-theses of <a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a>
-and <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>.
-That single design choice unifies five principles:</p>
+algebraic operator form (data-parallel "adverbs" such as map, reduce, and scan
+over explicit index spaces) all the way through optimization.</strong> That single
+design choice unifies five principles:</p>
 <ol>
 <li><strong>Specialize on types, values, and shape buckets at call time.</strong> Python
    functions act as templates specialized on argument dtypes, array ranks,
@@ -1626,7 +1619,7 @@ That single design choice unifies five principles:</p>
    sizes share one branchless binary.</li>
 <li><strong>Normalize everything into coordinate-driven primitives.</strong> NumPy
    expressions, comprehensions, matrix products, <code>einsum</code>, and <code>par.*</code> calls
-   all indexify into seven source primitives (<code>IndexMap</code>, <code>IndexReduce</code>,
+   all indexify into coordinate-driven primitives (<code>IndexMap</code>, <code>IndexReduce</code>,
    <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>),
    turning broadcasts, transposes, and slices into plain index arithmetic
    (<a href="../primitives/">Operators &amp; compilation walkthrough</a>).</li>
@@ -1634,8 +1627,7 @@ That single design choice unifies five principles:</p>
    sibling, and online fusion operate directly on the operator IR with explicit
    alias, single-use cost, and associativity guards
    (<a href="../rewrites/">Rewrite rules catalog</a>).</li>
-<li><strong>Tile for cache and GPU shared memory from one IR.</strong> Following Hielscher's
-   locality framework, target-aware reduction interchange,
+<li><strong>Tile for cache and GPU shared memory from one IR.</strong> Reduction interchange,
    <a href="../primitives/#tile"><code>IndexTile</code></a> cache/register blocking, GPU SRAM staging,
    hardware matrix units (Metal <code>simdgroup_matrix</code>, CUDA TF32 WMMA), and
    Parakeet's <a href="../algebra/">algebraic rewrites</a> all run on the same operator IR
@@ -1646,48 +1638,23 @@ That single design choice unifies five principles:</p>
    <code>f.specialize()</code>, and <code>par.find_broken_transform</code>.</li>
 </ol>
 <hr />
-<h2 id="origins-and-research-lineage">Origins and research lineage<a class="headerlink" href="#origins-and-research-lineage" title="Permanent link">&para;</a></h2>
-<p>Parakeet began in OCaml as an array compiler modeling the array language Q,
-shifted to modeling numerical Python, and was reimplemented in Python at New York
-University (Courant Institute) by co-creators
-<a href="https://rubinsteyn.com/">Alex Rubinsteyn</a>
-(<a href="https://github.com/iskandr"><code>@iskandr</code></a>) and
-<a href="https://github.com/hielscher">Eric Hielscher</a>
-(<a href="https://github.com/hielscher"><code>@hielscher</code></a>), with
+<h2 id="origins-and-research-lineage">Origins<a class="headerlink" href="#origins-and-research-lineage" title="Permanent link">&para;</a></h2>
+<p>Parakeet grew out of research at NYU's Courant Institute by
+<a href="https://rubinsteyn.com/">Alex Rubinsteyn</a> (<code>@iskandr</code>) and
+<a href="https://github.com/hielscher">Eric Hielscher</a> (<code>@hielscher</code>), with
 <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2022/EECS-2022-257.html">Nathaniel Weinman</a>,
-advised by <a href="https://cs.nyu.edu/~shasha/">Dennis Shasha</a>, and with early advice
-from <a href="https://rjp.io/">Russell Power</a> (<a href="https://github.com/rjpower"><code>@rjpower</code></a>).
-If you want to understand <em>why</em> Parakeet looks the way it does, start with the
-original paper and talks, then dive into the two NYU PhD theses:</p>
-<ul>
-<li><strong>Paper:</strong> <a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn"><em>Parakeet: A Just-In-Time Parallel Accelerator for Python</em></a>
-  (Alex Rubinsteyn, Eric Hielscher, Nathaniel Weinman, Dennis Shasha; USENIX
-  Workshop on Hot Topics in Parallelism, HotPar '12). Lays out the core
-  motivation: compiling array-oriented Python via high-level parallel adverbs
-  so fusion and vectorization happen before loop lowering.</li>
-<li><strong>Talks:</strong>
-  <a href="https://vimeo.com/73895275">PyData Boston '13</a> (overview of runtime
-  specialization and data-parallel adverbs) and
-  <a href="https://vimeo.com/79556629">PyData NYC '13</a> (<em>Python on the GPU with
-  Parakeet</em>).</li>
-<li><strong>PhD Thesis (Locality &amp; Tiling):</strong>
-  <a href="https://github.com/hielscher">Eric Hielscher</a>,
-  <a href="https://cs.nyu.edu/media/publications/eric_h.pdf"><em>Locality Optimization for Data Parallel Programs</em></a>
-  (NYU, 2013; also <a href="https://cs.nyu.edu/media/publications/TR2013-955.pdf">NYU TR2013-955</a> /
-  <a href="https://arxiv.org/abs/1304.1835">arXiv:1304.1835</a> with Alex Rubinsteyn and
-  Dennis Shasha). Introduces <code>TiledMap</code>, <code>TiledReduce</code>, and <code>TiledScan</code> for
-  cache tiling, register blocking, and loop interchange over operator trees.</li>
-<li><strong>PhD Thesis (Runtime Compilation &amp; Fusion):</strong>
-  <a href="https://rubinsteyn.com/">Alex Rubinsteyn</a>,
-  <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf"><em>Runtime Compilation of Array-Oriented Python Programs</em></a>
-  (NYU, 2014). Formalizes runtime type/value specialization, data-parallel
-  adverbs, and algebraic fusion rules.</li>
-</ul>
-<p>Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that preserves
-that original NYU compiler architecture (combining <code>@jit</code> NumPy with explicit
-data-parallel operators) while closing soundness gaps (alias and multi-use
-guards, bounds checks) and adding Apple Metal, NVIDIA CUDA, composable AD, and
-<a href="../algebra/">algebraic monoidal tiling</a>.</p>
+advised by <a href="https://cs.nyu.edu/~shasha/">Dennis Shasha</a> (with early advice from
+<a href="https://rjp.io/">Russell Power</a>). The original idea of compiling
+array-oriented Python via runtime specialization, high-level data-parallel
+adverbs, algebraic fusion, and operator-level locality tiling was presented at
+<a href="https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn">USENIX HotPar '12</a>,
+in <a href="https://vimeo.com/73895275">PyData '13</a> talks, and in the NYU PhD theses of
+<a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Eric Hielscher (2013)</a> and
+<a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>.</p>
+<p>Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that keeps
+that high-level operator-IR architecture while adding strict alias and bounds
+checking, Apple Metal and NVIDIA CUDA backends, composable automatic
+differentiation, and <a href="../algebra/">algebraic monoidal tiling</a>.</p>
 <hr />
 <h2 id="current-boundaries">Current boundaries<a class="headerlink" href="#current-boundaries" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles a statically typed numerical subset of Python rather than all

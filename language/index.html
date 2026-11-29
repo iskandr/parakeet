@@ -1080,7 +1080,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -2070,13 +2070,25 @@ equalities and bounds across the IR:</p>
   skipped by <code>break</code>. <code>zip(..., strict=True)</code> checks equal lengths.</li>
 <li><strong>Chained comparisons</strong> (<code>0 &lt;= i &lt; n</code>) evaluate each reached operand once and
   short-circuit.</li>
-<li><strong>Cartesian comprehensions</strong> (<code>[f(x, y) for x in xs for y in ys]</code>) over
-  independent ranges or arrays compile to parallel maps (rightmost iterator
-  varies fastest) and fuse directly into scalar consumers like <code>sum(...)</code>.
-  Dependent inner bounds (<code>for j in range(i)</code>) run sequentially.</li>
-<li><strong>Dict and set comprehensions</strong> (<code>{k: v * 2 for k, v in d.items()}</code>,
-  <code>{k for k in cols if k != "id"}</code>) evaluate at compile time over fixed
-  compile-time keys and constants.</li>
+<li><strong>Cartesian, dependent, and filtered comprehensions:</strong></li>
+<li>Independent multi-clause comprehensions (<code>[f(x, y) for x in xs for y in ys]</code>)
+    compile to parallel multi-dimensional maps (rightmost iterator varies
+    fastest) and fuse directly into scalar consumers like <code>sum(...)</code>.</li>
+<li>Two-clause dependent or filtered comprehensions lower to two-pass parallel
+    prefix-sum expansion (<code>IndexExpand</code> / <code>IndexMap</code> + <code>cumsum</code>), supporting
+    nested read-to-k-mer flatmaps (<code>[kmer(r, j) for r in reads for j in range(len(r) - k + 1)]</code>)
+    and filtered triangular pair searches (<code>[(i, j) for i in range(n) for j in range(i + 1, n) if sqdist(i, j) &lt; r2]</code>).</li>
+<li>Single-clause comprehensions over a <code>RaggedArray</code> that return variable-length
+    1D slices (<code>[r for r, q in zip(reads, quals) if np.mean(q) &gt;= 25.0]</code>,
+    <code>[r[1:-1] for r in reads]</code>) return a <code>RaggedArray</code> via parallel <code>IndexExpand</code>.</li>
+<li><strong>Dict and set comprehensions:</strong></li>
+<li>Over compile-time <code>tuple</code>/<code>list</code>/<code>dict</code>/<code>set</code> keys (<code>{k: v * 2 for k, v in d.items()}</code>,
+    <code>{k for k in cols if k != "id"}</code>), they evaluate at compile time into
+    compile-time <code>dict</code> / <code>frozenset</code>.</li>
+<li>Over runtime iterables (<code>{kmer(r, j) for r in reads for j in range(len(r) - k + 1)}</code>,
+    <code>{k: v for k, v in zip(keys, vals) if v &gt; 0}</code>), set comprehensions lower to
+    deduplicated sorted 1D arrays (<code>np.unique</code>) and dict comprehensions lower to
+    a <code>SortedIndex</code> supporting <code>d[k]</code>, <code>d.get(k, default)</code>, <code>k in d</code>, and <code>len(d)</code>.</li>
 </ul>
 <hr />
 <h2 id="functions-and-closures">Functions and closures<a class="headerlink" href="#functions-and-closures" title="Permanent link">&para;</a></h2>

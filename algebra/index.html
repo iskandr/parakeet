@@ -892,6 +892,45 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#pass-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why passes run in this exact order
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Why passes run in this exact order">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#why-monoidal-laws-differ-from-classical-fusion" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why monoidal laws differ from classical fusion
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-the-ordering-matters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why the ordering matters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-is-a-monoid" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1086,7 +1125,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -1683,6 +1722,45 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#pass-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why passes run in this exact order
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Why passes run in this exact order">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#why-monoidal-laws-differ-from-classical-fusion" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why monoidal laws differ from classical fusion
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-the-ordering-matters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why the ordering matters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-is-a-monoid" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1893,6 +1971,55 @@ the exact same passes accelerate Gaussian kernel regression, exact 1-NN, GBDT
 histograms, and IIR filters alongside causal attention, linear cross-entropy,
 and state-space models.</p>
 <hr />
+<h2 id="pass-order">Why passes run in this exact order<a class="headerlink" href="#pass-order" title="Permanent link">&para;</a></h2>
+<p>Parakeet's middle end (<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py"><code>parakeet/transforms/pipeline.py</code></a>)
+runs 12 passes in three stages:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a> 1. dead code                  (cleanup)
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a> 2. normalize                  (canonicalize shapes, simplify trivial maps)
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a> 3. vertical fusion            \
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a> 4. filter fusion               &gt; Stage 1: Classical fusion (1-to-1 / same-domain merging)
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a> 5. sibling fusion             /
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a> 6. contraction reassociation  \
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a> 7. monoidal tiling             \
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a> 8. row pipeline fusion          &gt; Stage 2: Algebraic barrier-breakers (associativity rewrites)
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a> 9. chunkwise scan              /
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>10. pairwise fold tiling       /
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>11. reduction interchange      \  Stage 3: Classical locality scheduling (cache &amp; GPU blocking)
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>12. tiling                     /
+</code></pre></div>
+<h3 id="why-monoidal-laws-differ-from-classical-fusion">Why monoidal laws differ from classical fusion<a class="headerlink" href="#why-monoidal-laws-differ-from-classical-fusion" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Classical fusion (passes 3–5)</strong> never changes <em>what</em> is computed logically.
+  It only inlines a producer into a consumer when every output coordinate
+  <code>(i, j)</code> depends on one known coordinate of the producer (<code>Map -&gt; Map</code>,
+  <code>Map -&gt; Reduce</code>, <code>Filter -&gt; Reduce</code>, or sibling passes over the same grid).</li>
+<li><strong>Fusion hits a barrier</strong> whenever a consumer needs a whole-row summary
+  before it can proceed: <code>softmax</code> needs <code>max(row)</code> before <code>exp(x - max)</code>, and
+  needs <code>sum(exp)</code> before dividing and multiplying by <code>V</code>. Classical vertical
+  fusion cannot fuse across that row-wide barrier.</li>
+<li><strong>Algebraic barrier-breakers (passes 6–10)</strong> use <strong>associativity</strong> to change
+  the algorithm itself: reassociating <code>(A @ B) @ C</code> to <code>A @ (B @ C)</code>, replacing
+  3-pass softmax + matmul with a single-pass rescaled monoid <code>(m, l, O)</code>,
+  splitting serial recurrences into parallel affine chunks <code>(a2*a1, a2*b1 + b2)</code>,
+  and splitting ordered folds (<code>argmin</code>, <code>par.fold</code>) into left-to-right tile
+  merges.</li>
+</ul>
+<h3 id="why-the-ordering-matters">Why the ordering matters<a class="headerlink" href="#why-the-ordering-matters" title="Permanent link">&para;</a></h3>
+<ol>
+<li><strong>Classical fusion runs first (passes 3–5):</strong> it collapses chains like
+   <code>scale * (Q @ K.T) + mask</code> into one clean operator and merges sibling passes
+   so Stage 2 sees canonical operator patterns instead of fragmented chains.</li>
+<li><strong>Contraction reassociation runs before monoidal tiling (pass 6 -&gt; 7):</strong>
+   reassociating low-rank contractions (such as latent attention
+   <code>Q @ (K_proj @ C_kv)</code>) shrinks dimensions <em>before</em> SRAM tiling picks tile
+   shapes.</li>
+<li><strong>Algebraic barrier-breakers run before general tiling (passes 7–10 -&gt; 11–12):</strong>
+   if general <code>tiling</code> ran first, it would eagerly tile <code>Q @ K.T</code> into a
+   materialized <code>N × N</code> matrix and destroy single-pass SRAM fusion. Running
+   passes 7–10 first claims those multi-stage patterns; passes 11–12 then tile
+   whatever standard contractions and strided reductions remain.</li>
+</ol>
+<hr />
 <h2 id="what-is-a-monoid">What does "monoidal" mean here?<a class="headerlink" href="#what-is-a-monoid" title="Permanent link">&para;</a></h2>
 <p>You will see the word <strong>monoid</strong> throughout Parakeet's optimizer ("monoidal
 tiling", "rescaled semiring monoids", <code>flash_monoid</code>, <code>monoid_lse</code>). Despite
@@ -2013,32 +2140,16 @@ memory traffic:</p>
 <br />
 <figcaption><strong>Figure 1.</strong> Stage 1 fusion merges vertical producer-consumer chains, boolean filter-reductions, and sibling passes into single-pass loops with zero temporary arrays.</figcaption>
 </figure>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">Naive execution <span class="pk-xform-badge">allocates intermediates</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Vertical chain: 3 passes, 2 temporaries</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">y</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c1"># Filter-reduce: allocates compacted array</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">x</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">])</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="c1"># Sibling passes: reads x (or idx) twice</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">lo</span><span class="p">,</span> <span class="n">hi</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+<p>Before Stage 1 fusion, these expressions sweep memory multiple times and
+allocate temporaries:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">y</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span>   <span class="c1"># 3 passes, 2 temporaries</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">x</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">])</span>            <span class="c1"># allocates compacted filtered array</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">lo</span><span class="p">,</span> <span class="n">hi</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>   <span class="c1"># sweeps x twice</span>
 </code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">After Stage 1 fusion <span class="pk-xform-badge">1 pass · 0 temporaries</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># Single fused parallel map</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">y</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">=</span> <span class="n">tanh</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="c1"># Guarded reduction, zero index allocation</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="n">s</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">N</span><span class="p">)</span> <span class="k">if</span> <span class="n">x</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="c1"># Single-pass multi-fold (or multi-channel scatter)</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="n">lo</span><span class="p">,</span> <span class="n">hi</span> <span class="o">=</span> <span class="n">fold2</span><span class="p">(</span><span class="nb">min</span><span class="p">,</span> <span class="nb">max</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
-</code></pre></div>
-</div>
-</div>
+<p>After Stage 1 fusion, each runs in a single pass with zero temporary buffers:
+<code>y[i] = tanh(x[i] * alpha) + beta</code> becomes one parallel map, <code>np.sum(x[x &gt; 0])</code>
+becomes a guarded reduction (<code>IndexReduce(where=x[i] &gt; 0)</code>), and <code>lo, hi</code> merge
+into one multi-fold pass.</p>
 <hr />
 <h2 id="stage-2-classical-tiling-staying-in-cache-and-sram">Stage 2: Classical tiling (staying in cache and SRAM)<a class="headerlink" href="#stage-2-classical-tiling-staying-in-cache-and-sram" title="Permanent link">&para;</a></h2>
 <p>Fusion alone does not fix nested contractions like <code>C = A @ B</code> or min-plus
@@ -2159,21 +2270,15 @@ and memory in the wrong parenthesization:</p>
 For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C) &nbsp;&nbsp;(pick min( M·R·(K + P),  K·P·(M + R) ) FLOPs)
 </div>
 
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">Expanded (prefill optimal) <span class="pk-xform-badge">materializes K, V</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">K</span> <span class="o">=</span> <span class="n">C_kv</span> <span class="o">@</span> <span class="n">W_uk</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">V</span> <span class="o">=</span> <span class="n">C_kv</span> <span class="o">@</span> <span class="n">W_uv</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">O</span> <span class="o">=</span> <span class="n">softmax</span><span class="p">(</span><span class="n">Q</span> <span class="o">@</span> <span class="n">K</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">@</span> <span class="n">V</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># Expanded (lower FLOPs during long-query prefill; materializes K, V):</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">K</span> <span class="o">=</span> <span class="n">C_kv</span> <span class="o">@</span> <span class="n">W_uk</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">V</span> <span class="o">=</span> <span class="n">C_kv</span> <span class="o">@</span> <span class="n">W_uv</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="n">O</span> <span class="o">=</span> <span class="n">softmax</span><span class="p">(</span><span class="n">Q</span> <span class="o">@</span> <span class="n">K</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">@</span> <span class="n">V</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="c1"># Absorbed (lower FLOPs during short-query decode; stays in compressed C_kv):</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="n">Q_abs</span> <span class="o">=</span> <span class="n">Q</span> <span class="o">@</span> <span class="n">W_uk</span><span class="o">.</span><span class="n">T</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="n">O</span> <span class="o">=</span> <span class="p">(</span><span class="n">softmax</span><span class="p">(</span><span class="n">Q_abs</span> <span class="o">@</span> <span class="n">C_kv</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">@</span> <span class="n">C_kv</span><span class="p">)</span> <span class="o">@</span> <span class="n">W_uv</span>
 </code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">Absorbed (decode optimal) <span class="pk-xform-badge">stays in latent C_kv</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">Q_abs</span> <span class="o">=</span> <span class="n">Q</span> <span class="o">@</span> <span class="n">W_uk</span><span class="o">.</span><span class="n">T</span>  <span class="c1"># absorb W_uk into Q</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">O</span> <span class="o">=</span> <span class="p">(</span><span class="n">softmax</span><span class="p">(</span><span class="n">Q_abs</span> <span class="o">@</span> <span class="n">C_kv</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">@</span> <span class="n">C_kv</span><span class="p">)</span> <span class="o">@</span> <span class="n">W_uv</span>
-</code></pre></div>
-</div>
-</div>
 <p>The <code>contraction reassociation</code> pass emits a runtime shape-guarded branch so
 short-query decode runs <a href="#rescaled-monoid-tiling">rescaled-monoid attention</a>
 directly over compressed <code>C_kv</code>, while long-query prefill takes the lower-FLOP
@@ -2193,24 +2298,19 @@ parallel <a href="../primitives/#scan"><code>IndexScan</code></a>s and GEMMs:</p
 <br />
 <figcaption><strong>Figure 4.</strong> Chunkwise state-space duality splits an O(T) serial recurrence into parallel intra-chunk matmuls, a 64× shorter inter-chunk scan, and parallel state readout.</figcaption>
 </figure>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">What you write <span class="pk-xform-badge">O(T) serial depth</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">T</span><span class="p">):</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>  <span class="n">S</span> <span class="o">=</span> <span class="n">a</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">*</span> <span class="n">S</span> <span class="o">+</span> <span class="n">k</span><span class="p">[</span><span class="n">t</span><span class="p">][:,</span> <span class="kc">None</span><span class="p">]</span> <span class="o">*</span> <span class="n">v</span><span class="p">[</span><span class="n">t</span><span class="p">][</span><span class="kc">None</span><span class="p">,</span> <span class="p">:]</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  <span class="n">out</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">=</span> <span class="n">q</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">@</span> <span class="n">S</span>
+<p>You write the natural <code>O(T)</code> recurrence:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">T</span><span class="p">):</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>  <span class="n">S</span> <span class="o">=</span> <span class="n">a</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">*</span> <span class="n">S</span> <span class="o">+</span> <span class="n">k</span><span class="p">[</span><span class="n">t</span><span class="p">][:,</span> <span class="kc">None</span><span class="p">]</span> <span class="o">*</span> <span class="n">v</span><span class="p">[</span><span class="n">t</span><span class="p">][</span><span class="kc">None</span><span class="p">,</span> <span class="p">:]</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="n">out</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">=</span> <span class="n">q</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">@</span> <span class="n">S</span>
 </code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">Compiled schedule (C = 64) <span class="pk-xform-badge">64× shorter scan + GEMMs</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">L</span><span class="p">,</span> <span class="n">A</span> <span class="o">=</span> <span class="n">chunk_decay_products</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">C</span><span class="o">=</span><span class="mi">64</span><span class="p">)</span>  <span class="c1"># parallel, zero-safe</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">Y_intra</span> <span class="o">=</span> <span class="p">((</span><span class="n">Q_c</span> <span class="o">@</span> <span class="n">K_c</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">*</span> <span class="n">L</span><span class="p">)</span> <span class="o">@</span> <span class="n">V_c</span>  <span class="c1"># parallel over chunks</span>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">B_c</span> <span class="o">=</span> <span class="n">K_scaled</span><span class="o">.</span><span class="n">T</span> <span class="o">@</span> <span class="n">V_c</span>  <span class="c1"># parallel chunk summaries</span>
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="n">S_in</span> <span class="o">=</span> <span class="n">scan_affine</span><span class="p">(</span><span class="n">A</span><span class="p">,</span> <span class="n">B_c</span><span class="p">)</span>  <span class="c1"># 64× shorter recurrence</span>
-<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="n">out</span> <span class="o">=</span> <span class="n">Y_intra</span> <span class="o">+</span> <span class="p">(</span><span class="n">Q_c</span> <span class="o">@</span> <span class="n">S_in</span><span class="p">)</span>  <span class="c1"># parallel readout</span>
+<p>Parakeet rewrites it into chunk-parallel GEMMs plus a <code>64×</code> shorter inter-chunk
+scan (<code>C = 64</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">L</span><span class="p">,</span> <span class="n">A</span> <span class="o">=</span> <span class="n">chunk_decay_products</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">C</span><span class="o">=</span><span class="mi">64</span><span class="p">)</span>  <span class="c1"># parallel, zero-safe</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">Y_intra</span> <span class="o">=</span> <span class="p">((</span><span class="n">Q_c</span> <span class="o">@</span> <span class="n">K_c</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">*</span> <span class="n">L</span><span class="p">)</span> <span class="o">@</span> <span class="n">V_c</span>   <span class="c1"># parallel over chunks</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">B_c</span> <span class="o">=</span> <span class="n">K_scaled</span><span class="o">.</span><span class="n">T</span> <span class="o">@</span> <span class="n">V_c</span>                <span class="c1"># parallel chunk summaries</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">S_in</span> <span class="o">=</span> <span class="n">scan_affine</span><span class="p">(</span><span class="n">A</span><span class="p">,</span> <span class="n">B_c</span><span class="p">)</span>            <span class="c1"># 64× shorter recurrence</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="n">out</span> <span class="o">=</span> <span class="n">Y_intra</span> <span class="o">+</span> <span class="p">(</span><span class="n">Q_c</span> <span class="o">@</span> <span class="n">S_in</span><span class="p">)</span>          <span class="c1"># parallel readout</span>
 </code></pre></div>
-</div>
-</div>
 <p>Because <code>chunkwise scan</code> runs before Stage 2 tiling, the chunk GEMMs flow
 directly into CPU register tiles, Metal <code>simdgroup_matrix</code>, and CUDA TF32
 Tensor Cores.</p>
@@ -2244,37 +2344,25 @@ evaluate millions of entries that are immediately discarded. Parakeet's
 <code>TileInterval</code> analyzer propagates each tile's coordinate box
 <code>[i₀, i₀ + Bₘ − 1] × [j₀, j₀ + Bₙ − 1]</code> through affine index predicates to
 classify every tile before loading data:</p>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">Causal predicate on tile (i₀, j₀) <span class="pk-xform-badge">naive: check every element</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># Naive: loads K, V for every (i0, j0) tile</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="c1"># and evaluates (i &gt;= j) inside the inner loop.</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="k">for</span> <span class="n">j0</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">BN</span><span class="p">):</span>
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>  <span class="n">load</span><span class="p">(</span><span class="n">K</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">],</span> <span class="n">V</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">])</span>
-<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>  <span class="n">score</span> <span class="o">=</span> <span class="n">dot</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">)</span> <span class="k">if</span> <span class="n">i</span> <span class="o">&gt;=</span> <span class="n">j</span> <span class="k">else</span> <span class="o">-</span><span class="mf">1e9</span>
+<p>Instead of loading <code>K</code> and <code>V</code> for every tile and checking <code>i &gt;= j</code> on every
+element, <code>TileInterval</code> classifies each tile upfront:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">for</span> <span class="n">j0</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">BN</span><span class="p">):</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">&gt;</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>     <span class="c1"># always false -&gt; skip tile completely</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="k">continue</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>  <span class="n">load</span><span class="p">(</span><span class="n">K</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">],</span> <span class="n">V</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">])</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">&lt;=</span> <span class="n">i0</span><span class="p">:</span>    <span class="c1"># always true -&gt; branchless inner loop</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    <span class="n">accumulate_branchless</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">,</span> <span class="n">V</span><span class="p">)</span>
+<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>  <span class="k">else</span><span class="p">:</span>                    <span class="c1"># diagonal tile -&gt; per-element mask</span>
+<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>    <span class="n">accumulate_masked</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">,</span> <span class="n">V</span><span class="p">)</span>
 </code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">TileInterval classification <span class="pk-xform-badge">skip empty · branchless interior</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">for</span> <span class="n">j0</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">BN</span><span class="p">):</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">&gt;</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>     <span class="c1"># always false -&gt; skip tile</span>
-<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="k">continue</span>
-<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>  <span class="n">load</span><span class="p">(</span><span class="n">K</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">],</span> <span class="n">V</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">])</span>
-<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>  <span class="k">if</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">&lt;=</span> <span class="n">i0</span><span class="p">:</span>    <span class="c1"># always true -&gt; branchless inner loop</span>
-<a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">accumulate_branchless</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">,</span> <span class="n">V</span><span class="p">)</span>
-<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>  <span class="k">else</span><span class="p">:</span>                    <span class="c1"># diagonal tile -&gt; per-element mask</span>
-<a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>    <span class="n">accumulate_masked</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">K</span><span class="p">,</span> <span class="n">V</span><span class="p">)</span>
-</code></pre></div>
-</div>
-</div>
 <p>Sliding-window masks (<code>(j &lt;= i) &amp; (i - j &lt;= W)</code>) drop automatically from
 <code>O(N²)</code> to <code>O(N · W)</code> work. For runtime boolean mask arrays, GPU threadblocks
 cooperatively check whether any entry in the tile is true and skip empty tiles
 before loading values.</p>
 <hr />
-<p><strong>Next:</strong> <a href="../rewrites/">Rewrite rules &amp; thesis lineage</a> gives the exact pass-by-pass
-reference and shows how Parakeet 1.x evolved from the 2013–2014 NYU theses. See
-the <a href="../gallery/">Kernel gallery</a> for runnable examples of every law.</p>
+<p><strong>Next:</strong> <a href="../rewrites/">Rewrite rules catalog</a> gives the exact pass-by-pass
+reference table. See the <a href="../gallery/">Kernel gallery</a> for runnable examples of
+every law.</p>
 
 
 

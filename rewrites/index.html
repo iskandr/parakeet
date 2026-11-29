@@ -27,7 +27,7 @@
     
     
       
-        <title>Rewrite rules & thesis lineage - Parakeet</title>
+        <title>Rewrite rules catalog - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#rewrite-rules-thesis-lineage" class="md-skip">
+        <a href="#rewrite-rules-catalog" class="md-skip">
           Skip to content
         </a>
       
@@ -116,7 +116,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Rewrite rules & thesis lineage
+              Rewrite rules catalog
             
           </span>
         </div>
@@ -876,7 +876,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -894,7 +894,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -943,10 +943,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#producer-consumer-vertical-fusion-r-fig-61" class="md-nav__link">
+  <a href="#producer-consumer-vertical-fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Producer-consumer (vertical) fusion ([R] Fig. 6.1)
+        Producer-consumer (vertical) fusion
       
     </span>
   </a>
@@ -954,10 +954,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#nested-and-sibling-horizontal-fusion-r-figs-6263" class="md-nav__link">
+  <a href="#nested-and-sibling-horizontal-fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Nested and sibling (horizontal) fusion ([R] Figs. 6.2–6.3)
+        Nested and sibling (horizontal) fusion
       
     </span>
   </a>
@@ -970,10 +970,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#tiling-locality-and-shape-specialization-h-r-64" class="md-nav__link">
+  <a href="#tiling-locality-and-shape-specialization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tiling, locality, and shape specialization ([H] &amp; [R] §6.4)
+        Tiling, locality, and shape specialization
       
     </span>
   </a>
@@ -985,17 +985,6 @@
     <span class="md-ellipsis">
       
         Operator differentiation rules
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#evolution-from-the-20132014-nyu-theses" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Evolution from the 2013–2014 NYU theses
       
     </span>
   </a>
@@ -1617,10 +1606,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#producer-consumer-vertical-fusion-r-fig-61" class="md-nav__link">
+  <a href="#producer-consumer-vertical-fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Producer-consumer (vertical) fusion ([R] Fig. 6.1)
+        Producer-consumer (vertical) fusion
       
     </span>
   </a>
@@ -1628,10 +1617,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#nested-and-sibling-horizontal-fusion-r-figs-6263" class="md-nav__link">
+  <a href="#nested-and-sibling-horizontal-fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Nested and sibling (horizontal) fusion ([R] Figs. 6.2–6.3)
+        Nested and sibling (horizontal) fusion
       
     </span>
   </a>
@@ -1644,10 +1633,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#tiling-locality-and-shape-specialization-h-r-64" class="md-nav__link">
+  <a href="#tiling-locality-and-shape-specialization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tiling, locality, and shape specialization ([H] &amp; [R] §6.4)
+        Tiling, locality, and shape specialization
       
     </span>
   </a>
@@ -1659,17 +1648,6 @@
     <span class="md-ellipsis">
       
         Operator differentiation rules
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#evolution-from-the-20132014-nyu-theses" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Evolution from the 2013–2014 NYU theses
       
     </span>
   </a>
@@ -1696,12 +1674,12 @@
   
 
 
-<h1 id="rewrite-rules-thesis-lineage">Rewrite rules &amp; thesis lineage<a class="headerlink" href="#rewrite-rules-thesis-lineage" title="Permanent link">&para;</a></h1>
-<p>This reference maps each algebraic rewrite to its compiler pass and notes how
-Parakeet 1.x extends the NYU theses of Eric Hielscher (<code>[H]</code>, 2013) and Alex
-Rubinsteyn (<code>[R]</code>, 2014). See <a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
-for full citations and talks, and read <a href="../algebra/">Algebraic optimization</a> for
-the conceptual walkthrough.</p>
+<h1 id="rewrite-rules-catalog">Rewrite rules catalog<a class="headerlink" href="#rewrite-rules-catalog" title="Permanent link">&para;</a></h1>
+<p>This reference maps each algebraic rewrite to its compiler pass. See
+<a href="../algebra/">Algebraic optimization</a> for the conceptual walkthrough and
+<a href="../algebra/#pass-order">why the 12 passes run in order</a>, and
+<a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
+for Parakeet's background.</p>
 <hr />
 <h2 id="where-rewrites-run">Where rewrites run<a class="headerlink" href="#where-rewrites-run" title="Permanent link">&para;</a></h2>
 <ol>
@@ -1718,116 +1696,127 @@ the conceptual walkthrough.</p>
 <hr />
 <h2 id="fusion">Fusion rules<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
 <p>See <a href="../algebra/#stage-1-classical-fusion-eliminating-temporaries">Algebraic optimization: Stage 1 fusion</a>
-for the memory-pass diagram; the table below gives the exact rewrite patterns.</p>
-<h3 id="producer-consumer-vertical-fusion-r-fig-61">Producer-consumer (vertical) fusion (<code>[R]</code> Fig. 6.1)<a class="headerlink" href="#producer-consumer-vertical-fusion-r-fig-61" title="Permanent link">&para;</a></h3>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">Chained operators <span class="pk-xform-badge">separate passes</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>Map(g, Map(f, X))            # np.tanh(x * a) + b
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>Reduce(g, +, Map(f, X))      # np.sum(x * x)
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>Scatter(+, idx, Map(f, X))   # np.bincount(idx, weights=w * s)
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>Map(g, Scan(f, +, X))        # np.cumsum(x) * 2 + 1
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>Reduce(g, +, Filter(p, X))   # np.sum(x[x &gt; 0])
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>Filter(q, Filter(p, X))      # x[x &gt; 0][x[x &gt; 0] &lt; 1]
-</code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">Fused operator <span class="pk-xform-badge">1 pass · 0 temporaries</span></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>Map(g ∘ f, X)                # + affine inversion for transpose/slices
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>Reduce(g ∘ f, +, X)
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>IndexScatter(+, idx, f)
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>IndexScan(f, +, emit=g)      # fused into scan's emit block
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>FilterReduce(g, +, p, X)     # guarded loop, no index buffer
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>Filter(p ∧ q, X)             # single short-circuit compaction
-</code></pre></div>
-</div>
-</div>
-<p><strong>Safety guards added in 1.x (extending <code>[R]</code>):</strong></p>
+for the memory-pass diagram.</p>
+<h3 id="producer-consumer-vertical-fusion">Producer-consumer (vertical) fusion<a class="headerlink" href="#producer-consumer-vertical-fusion" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Before (separate passes)</th>
+<th>After (1 pass, 0 temporaries)</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Map(g, Map(f, X))</code></td>
+<td><code>Map(g ∘ f, X)</code> (with affine inversion for transpose/slices)</td>
+<td><code>np.tanh(x * a) + b</code></td>
+</tr>
+<tr>
+<td><code>Reduce(g, +, Map(f, X))</code></td>
+<td><code>Reduce(g ∘ f, +, X)</code></td>
+<td><code>np.sum(x * x)</code></td>
+</tr>
+<tr>
+<td><code>Scatter(+, idx, Map(f, X))</code></td>
+<td><code>IndexScatter(+, idx, f)</code></td>
+<td><code>np.bincount(idx, weights=w * s)</code></td>
+</tr>
+<tr>
+<td><code>Map(g, Scan(f, +, X))</code></td>
+<td><code>IndexScan(f, +, emit=g)</code> (fused into scan's emit block)</td>
+<td><code>np.cumsum(x) * 2 + 1</code></td>
+</tr>
+<tr>
+<td><code>Reduce(g, +, Filter(p, X))</code></td>
+<td><code>IndexReduce(g, +, where=p, X)</code> (guarded loop, no index buffer)</td>
+<td><code>np.sum(x[x &gt; 0])</code></td>
+</tr>
+<tr>
+<td><code>Filter(q, Filter(p, X))</code></td>
+<td><code>IndexFilter(p ∧ q, X)</code> (single short-circuit compaction)</td>
+<td><code>x[x &gt; 0][x[x &gt; 0] &lt; 1]</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Safety guards:</strong></p>
 <ul>
 <li><strong>Alias safety:</strong> every delayed array snapshots the store counter; a
   potentially aliasing store before consumption restarts elaboration with that
   array materialized eagerly.</li>
-<li><strong>Multi-use duplication guard:</strong> <code>[R]</code> had no cost guard; 1.x fuses an
-  expensive delayed array at most once so repeated uses or loop bodies never
-  recompute it.</li>
-<li><strong>Empty-mask semantics:</strong> <code>FilterReduce</code> requires single use of compacted
+<li><strong>Multi-use duplication guard:</strong> an expensive delayed array fuses at most
+  once so repeated uses or loop bodies never recompute it.</li>
+<li><strong>Empty-mask semantics:</strong> filter-reduce requires single use of compacted
   indices and an explicit identity <code>init</code> (so <code>np.min(x[mask])</code> still raises
   <code>ValueError</code> on an empty mask).</li>
 </ul>
-<h3 id="nested-and-sibling-horizontal-fusion-r-figs-6263">Nested and sibling (horizontal) fusion (<code>[R]</code> Figs. 6.2–6.3)<a class="headerlink" href="#nested-and-sibling-horizontal-fusion-r-figs-6263" title="Permanent link">&para;</a></h3>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">Separate or nested passes</div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># Nested independent maps</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="p">[[</span><span class="n">f</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span> <span class="k">for</span> <span class="n">y</span> <span class="ow">in</span> <span class="n">Y</span><span class="p">]</span> <span class="k">for</span> <span class="n">x</span> <span class="ow">in</span> <span class="n">X</span><span class="p">]</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="c1"># Sibling maps / reductions / scatters</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="n">lo</span><span class="p">,</span> <span class="n">hi</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="n">gh</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="n">g</span><span class="p">)</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="n">hh</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_add</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="n">h</span><span class="p">)</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="c1"># Two-pass logsumexp / softmax</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="n">m</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="n">s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">x</span> <span class="o">-</span> <span class="n">m</span><span class="p">))</span>
-</code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">Merged operator</div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Single flattened N-D IndexMap (full parallelism)</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">IndexMap</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">shape</span><span class="o">=</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">X</span><span class="p">),</span> <span class="nb">len</span><span class="p">(</span><span class="n">Y</span><span class="p">)))</span>
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
-<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="c1"># Single traversal over x (or idx)</span>
-<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">IndexMap2</span><span class="p">(</span><span class="n">sin</span><span class="p">,</span> <span class="n">cos</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="n">lo</span><span class="p">,</span> <span class="n">hi</span> <span class="o">=</span> <span class="n">IndexReduce2</span><span class="p">(</span><span class="nb">min</span><span class="p">,</span> <span class="nb">max</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="n">gh</span><span class="p">,</span> <span class="n">hh</span> <span class="o">=</span> <span class="n">IndexScatter2</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="n">g</span><span class="p">,</span> <span class="n">h</span><span class="p">)</span>
-<a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>
-<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="c1"># Single-pass online (m, s) carry fold</span>
-<a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="n">m</span><span class="p">,</span> <span class="n">s</span> <span class="o">=</span> <span class="n">OnlineLogSumExp</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-</code></pre></div>
-</div>
-</div>
+<h3 id="nested-and-sibling-horizontal-fusion">Nested and sibling (horizontal) fusion<a class="headerlink" href="#nested-and-sibling-horizontal-fusion" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Before (separate or nested passes)</th>
+<th>After (merged operator)</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Nested independent maps</td>
+<td>Single flattened N-D <code>IndexMap</code></td>
+<td><code>[[f(x, y) for y in Y] for x in X]</code></td>
+</tr>
+<tr>
+<td>Sibling maps over same domain</td>
+<td>Multi-output <code>IndexMap</code> (one pass)</td>
+<td><code>a, b = np.sin(x), np.cos(x)</code></td>
+</tr>
+<tr>
+<td>Sibling reductions over same domain</td>
+<td>Multi-fold <code>IndexReduce</code> (one pass)</td>
+<td><code>lo, hi = np.min(x), np.max(x)</code></td>
+</tr>
+<tr>
+<td>Sibling scatters on same <code>idx</code></td>
+<td>Multi-channel <code>IndexScatter</code></td>
+<td><code>par.scatter_add(B, idx, g)</code> + <code>h</code></td>
+</tr>
+<tr>
+<td>Two-pass <code>max</code> + <code>sum(exp(x - m))</code></td>
+<td>Single-pass online <code>(m, s)</code> carry fold</td>
+<td><code>logsumexp</code> / <code>softmax</code></td>
+</tr>
+</tbody>
+</table>
 <p>On CUDA, independent contiguous elementwise maps of differing sizes (such as
 updating dozens of parameter tensors in an Adam step) also batch horizontally
 into one disjoint-union kernel to cut launch overhead.</p>
 <hr />
-<h2 id="tiling-locality-and-shape-specialization-h-r-64">Tiling, locality, and shape specialization (<code>[H]</code> &amp; <code>[R]</code> §6.4)<a class="headerlink" href="#tiling-locality-and-shape-specialization-h-r-64" title="Permanent link">&para;</a></h2>
-<div class="pk-prim-grid">
-<div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Generalized <code>IndexTile</code> + <code>TileStage</code></strong></div>
-<p>Extends <code>[H]</code>'s <code>TiledMap</code> to any rank <code>≥ 2</code> <a href="../primitives/#map"><code>IndexMap</code></a>
-wrapping one <a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a> (arbitrary folds,
-structured multi-field <code>Carry</code> states, and prologues/epilogues), with explicit
-<code>TileStage</code> on-chip tile buffers, driving CPU L1/L2 cache tiles, <code>2×4</code> register
-jamming, GPU <code>__shared__</code> / <code>threadgroup</code> staging, Metal <code>simdgroup_matrix</code>,
-and CUDA TF32 <code>mma.sync</code> from one IR (<a href="../primitives/#tile"><code>IndexTile</code></a>).</p>
-</div>
-<div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Target-aware reduction interchange</strong></div>
-<p>Implements <code>[H]</code>'s <code>PermuteReductions</code> selectively via <code>TargetProfile</code>
-(Parakeet's hardware description of L1/L2 cache size, GPU shared memory, and
-warp width): on CPU, hoists strided associative inner reductions
-(<code>np.sum(X, axis=0)</code>) outside L1-sized output strips; skipped on GPU so warps
-stay coalesced across columns. Stencils are never tiled (matching <code>[H]</code>'s
-finding that tiling slows blur stencils).</p>
-</div>
-<div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Associativity &amp; linear algebra</strong></div>
-<p>Reductions parallelize and vectorize only when the combiner is provably
-associative (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>and</code>, <code>or</code>, <code>&amp;</code>, <code>|</code>, <code>^</code>); arbitrary
-user folds keep strict left-to-right order. <code>a @ b</code> lowers to <code>Map(Reduce(+))</code>
-so prologues/epilogues fuse, while standalone CPU float <code>a @ b</code> dispatches to
-NumPy's <code>cblas_?gemm</code> unless <code>config.blas = False</code>.</p>
-</div>
-<div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Value &amp; shape-bucket specialization</strong></div>
-<p>Extends <code>[R]</code> §6.4: size-1 broadcast dimensions are always static constants,
-compile-time arguments (<code>axis</code>, <code>keepdims</code>, tuple lengths) specialize
-automatically, and tiled/GPU passes propagate finite power-of-2 shape buckets
-and divisibility (<code>DimInfo(lo, hi, align)</code>) so aligned sizes
-(<code>128, 256, 512, 1024, 4096</code>) share one branchless fast-path binary.</p>
-</div>
-</div>
+<h2 id="tiling-locality-and-shape-specialization">Tiling, locality, and shape specialization<a class="headerlink" href="#tiling-locality-and-shape-specialization" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Generalized <code>IndexTile</code> + <code>TileStage</code>:</strong> blocks any rank <code>&gt;= 2</code>
+  <a href="../primitives/#map"><code>IndexMap</code></a> wrapping one
+  <a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a> (arbitrary folds, structured
+  <code>Carry</code> states, and prologues/epilogues) into explicit on-chip tile buffers
+  (<code>TileStage</code>), driving CPU L1/L2 cache tiles, <code>2×4</code> register jamming, GPU
+  <code>__shared__</code> / <code>threadgroup</code> staging, Metal <code>simdgroup_matrix</code>, and CUDA TF32
+  <code>mma.sync</code> from one IR.</li>
+<li><strong>Target-aware reduction interchange:</strong> guided by <code>TargetProfile</code> (L1/L2
+  cache size, GPU shared memory, warp width). On CPU, strided associative inner
+  reductions (<code>np.sum(X, axis=0)</code>) hoist outside L1-sized output strips; on
+  GPU, interchange is skipped so warps stay coalesced across columns. Stencils
+  are left untiled.</li>
+<li><strong>Associativity &amp; linear algebra:</strong> reductions parallelize and vectorize only
+  when the combiner is provably associative (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>and</code>,
+  <code>or</code>, <code>&amp;</code>, <code>|</code>, <code>^</code>); arbitrary user folds keep strict left-to-right order.
+  <code>a @ b</code> lowers to <code>Map(Reduce(+))</code> so prologues and epilogues fuse, while
+  standalone CPU float <code>a @ b</code> dispatches to NumPy's <code>cblas_?gemm</code> unless
+  <code>config.blas = False</code>.</li>
+<li><strong>Value &amp; shape-bucket specialization:</strong> size-1 broadcast dimensions are
+  static constants, compile-time arguments (<code>axis</code>, <code>keepdims</code>, tuple lengths)
+  specialize automatically, and tiled/GPU passes propagate power-of-2 shape
+  buckets and divisibility (<code>DimInfo(lo, hi, align)</code>) so aligned sizes
+  (<code>128, 256, 512, 1024, 4096</code>) share one branchless fast-path binary.</li>
+</ul>
 <p>Scalar algebraic simplifications (<code>x + 0</code>, <code>x * 1</code>, <code>x ** 2 → x * x</code>, zero-copy
 view arithmetic, and redundant broadcast/bounds check elimination) happen on
 the fly during IR construction, delegating low-level CSE, LICM, unrolling, and
@@ -1837,75 +1826,56 @@ SIMD codegen to <code>clang</code>/<code>gcc</code>/NVRTC/Metal.</p>
 <p><code>par.grad</code> attaches one reverse rule per algebraic operator (rather than
 differentiating flattened loops). See <a href="../autodiff/">Automatic differentiation</a>
 and <a href="../algebra/#algebraic-rematerialization">Algebraic rematerialization</a>.</p>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">Forward operator</div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>Map(f, X)                    # elementwise
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>Reduce(+, X)                 # sum reduction
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>Reduce(max, X)               # max reduction
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>Reduce(*, X)                 # product reduction
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>Scan(+, X)                   # prefix sum
-<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>A @ B                        # matrix product
-<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>X[idx]                       # gather
-<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>par.scatter_add(n, idx, v)   # scatter-add
-<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>np.sort(X)                   # sort
-</code></pre></div>
-</div>
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">Reverse adjoint given output cotangent <code>ȳ</code></div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>Map((∂f/∂x) * ȳ, X)          # summed over broadcast axes
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>broadcast(ȳ, X.shape)
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>ȳ * (X == result) / tie_count
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>zero_safe(ȳ * result / X)
-<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>ReverseScan(+, ȳ)
-<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>ȳ @ B.T, A.T @ ȳ
-<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>par.scatter_add(len(X), idx, ȳ)
-<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>ȳ[idx]                       # gather
-<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>scatter(ȳ, inverse_permutation)
-</code></pre></div>
-</div>
-</div>
+<table>
+<thead>
+<tr>
+<th>Forward operator</th>
+<th>Reverse adjoint given output cotangent <code>ȳ</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Map(f, X)</code> (elementwise)</td>
+<td><code>Map((∂f/∂x) * ȳ, X)</code> (summed over broadcast axes)</td>
+</tr>
+<tr>
+<td><code>Reduce(+, X)</code></td>
+<td><code>broadcast(ȳ, X.shape)</code></td>
+</tr>
+<tr>
+<td><code>Reduce(max, X)</code></td>
+<td><code>ȳ * (X == result) / tie_count</code></td>
+</tr>
+<tr>
+<td><code>Reduce(*, X)</code></td>
+<td><code>zero_safe(ȳ * result / X)</code></td>
+</tr>
+<tr>
+<td><code>Scan(+, X)</code></td>
+<td><code>ReverseScan(+, ȳ)</code></td>
+</tr>
+<tr>
+<td><code>A @ B</code></td>
+<td><code>ȳ @ B.T</code>, <code>A.T @ ȳ</code></td>
+</tr>
+<tr>
+<td><code>X[idx]</code> (gather)</td>
+<td><code>par.scatter_add(len(X), idx, ȳ)</code></td>
+</tr>
+<tr>
+<td><code>par.scatter_add(n, idx, v)</code></td>
+<td><code>ȳ[idx]</code> (gather)</td>
+</tr>
+<tr>
+<td><code>np.sort(X)</code></td>
+<td><code>scatter(ȳ, inverse_permutation)</code></td>
+</tr>
+</tbody>
+</table>
 <p>Arbitrary non-elementary reductions use <code>O(√N)</code> checkpointed reverse replay,
 general <code>par.map</code> bodies differentiate per element with thread-privatized
 adjoints, and runtime <code>if c: A else: B</code> evaluates both pure branches and
 selects values and adjoints by <code>c</code>.</p>
-<hr />
-<h2 id="evolution-from-the-20132014-nyu-theses">Evolution from the 2013–2014 NYU theses<a class="headerlink" href="#evolution-from-the-20132014-nyu-theses" title="Permanent link">&para;</a></h2>
-<div class="pk-xform">
-<div class="pk-xform-col pk-xform-col--after">
-<div class="pk-xform-title">Added in Parakeet 1.x <span class="pk-xform-badge">new capabilities</span></div>
-<ul>
-<li><strong>Composable AD &amp; <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>:</strong>
-  forward (<code>jvp</code>), reverse (<code>grad</code>/<code>vjp</code>), higher-order (<code>hvp</code>/<code>hessian</code>), and
-  zero-tape attention/CCE adjoints.</li>
-<li><strong>Three categories of <a href="../algebra/#three-algebraic-walls">algebraic rewrites</a>:</strong>
-  rescaled-monoid tiling (attention, CCE, RBF), ordered pairwise folds &amp;
-  fused histograms, bilinear contraction reassociation (MLA/GQA), chunkwise
-  state-space scans (IIR, Mamba-2), and <code>TileInterval</code> mask pruning.</li>
-<li><strong>Soundness &amp; specialization:</strong> alias and multi-use duplication guards on
-  fusion, static size-1 broadcasts, <code>DimInfo</code> shape-bucket specialization, and
-  checked runtime <code>IndexError</code>/<code>ValueError</code> exceptions.</li>
-<li><strong>Modern targets &amp; surface:</strong> unified multi-core CPU, Apple Metal
-  (<code>simdgroup_matrix</code>), and NVIDIA CUDA (TF32 <code>mma.sync</code>, NVRTC/PTX/<code>nvcc</code>,
-  device residency), plus <code>RaggedArray</code>, wavefront DP, <code>einsum</code>, <code>par.nn</code>, and
-  <code>par.Alphabet</code>/<code>par.Vocab</code>.</li>
-</ul>
-</div>
-<div class="pk-xform-col pk-xform-col--before">
-<div class="pk-xform-title">In <code>[R]</code> / <code>[H]</code> only <span class="pk-xform-badge">deliberately replaced or omitted</span></div>
-<ul>
-<li><strong>IR-to-IR loop AD:</strong> replaced by an operator-level algebraic tape during
-  elaboration so adjoints undergo full fusion and tiling.</li>
-<li><strong>Recursive arbitrary-depth tiling &amp; general <code>TiledScan</code>:</strong> 1.x focuses
-  <code>IndexTile</code> on rank <code>≥ 2</code> map-of-reduce nests and <code>TileScan</code> on affine and
-  bilinear recurrences.</li>
-<li><strong>Online runtime tile-size autotuning:</strong> replaced by analytical compile-time
-  sizing from <code>TargetProfile</code> and <code>config.tile_bytes</code>.</li>
-<li><strong>Custom low-level scalar optimizer:</strong> delegated to <code>clang</code>/<code>gcc</code>, NVRTC,
-  <code>nvcc</code>, and the Metal compiler.</li>
-</ul>
-</div>
-</div>
 <hr />
 <p><strong>Next:</strong> <a href="../internals/">Compiler architecture</a> walks through specialization,
 elaboration, all 12 middle-end passes, lowered loop IR, and C/Metal/CUDA

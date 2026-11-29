@@ -850,7 +850,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules & thesis lineage
+    Rewrite rules catalog
   
 
     
@@ -1457,6 +1457,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1130-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.13.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.13.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#comprehensions-sortedindex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Comprehensions &amp; SortedIndex
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#expanded-bioinformatics-suite-colab-24-core-epyc-benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expanded bioinformatics suite &amp; Colab 24-core EPYC benchmarks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#documentation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Documentation
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1120-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2039,6 +2089,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1130-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.13.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.13.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#comprehensions-sortedindex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Comprehensions &amp; SortedIndex
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#expanded-bioinformatics-suite-colab-24-core-epyc-benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expanded bioinformatics suite &amp; Colab 24-core EPYC benchmarks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#documentation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Documentation
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1120-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2599,6 +2699,54 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1130-november-29-2026">1.13.0 (November 29, 2026)<a class="headerlink" href="#1130-november-29-2026" title="Permanent link">&para;</a></h2>
+<p>Expanded Python comprehension support (ragged read filtering/trimming, nested
+flatmaps, filtered triangular pairs, runtime set and dict comprehensions),
+expanded bioinformatics benchmarks against <code>salmon</code>, <code>minimap2</code>, <code>Biotite</code>,
+<code>SciPy</code>, and <code>Numba</code> on 24-core Colab AMD EPYC, and streamlined operator,
+tiling, and pipeline documentation.</p>
+<h3 id="comprehensions-sortedindex">Comprehensions &amp; <code>SortedIndex</code><a class="headerlink" href="#comprehensions-sortedindex" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Ragged-output list comprehensions (<code>parakeet/frontend/elab.py</code>):</strong>
+  Single-clause comprehensions over <code>RaggedArray</code> sources returning
+  variable-length 1D slices (such as <code>[r for r, q in zip(reads, quals) if np.mean(q) &gt;= 25.0]</code>
+  and <code>[r[1:-1] for r in reads]</code>) now lower to two-pass parallel <code>IndexExpand</code>
+  and return a <code>RaggedArray</code>.</li>
+<li><strong>Two-clause dependent &amp; filtered comprehensions (<code>parakeet/frontend/elab.py</code>):</strong>
+  Nested dependent flatmaps (<code>[encode_kmer(r, j) for r in reads for j in range(len(r) - k + 1)]</code>)
+  and filtered triangular pair searches (<code>[(i, j) for i in range(n) for j in range(i + 1, n) if sqdist(i, j) &lt; r2]</code>)
+  now lower to parallel two-pass prefix-sum expansion with zero <code>O(N*M)</code>
+  materialization.</li>
+<li><strong>Runtime set &amp; dict comprehensions (<code>parakeet/frontend/elab.py</code>, <code>parakeet/index.py</code>, <code>parakeet/lib/index_lib.py</code>):</strong>
+  Set comprehensions over runtime iterables lower to sorted deduplicated 1D
+  arrays via <code>np.unique</code>, and runtime dict comprehensions lower to
+  <code>SortedIndex</code> (now also supporting <code>d[k]</code> subscripting in addition to
+  <code>d.get(k, default)</code>, <code>k in d</code>, and <code>len(d)</code>).</li>
+</ul>
+<h3 id="expanded-bioinformatics-suite-colab-24-core-epyc-benchmarks">Expanded bioinformatics suite &amp; Colab 24-core EPYC benchmarks<a class="headerlink" href="#expanded-bioinformatics-suite-colab-24-core-epyc-benchmarks" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Four new bioinformatics workloads (<code>examples/bio_extended.py</code>, <code>benchmarks/bio_head_to_head.py</code>):</strong>
+  Added multi-style implementations for protein backbone Ramachandran dihedrals
+  (<code>_comp</code>, <code>_par</code>, <code>_numpy</code>, <code>_loop</code>), C-alpha contact maps (3D cell list,
+  filtered comprehension, <code>par.filter_pairs</code>, <code>_loop</code>), FASTQ Q25 filtering +
+  canonical 2-bit 21-mer counting (<code>rolling parfor</code>, read comprehension,
+  <code>_loop</code>), and RNA-seq k-mer pseudoalignment + equivalence-class EM isoform
+  quantification, benchmarked live on 24-core Colab AMD EPYC 7B13 against
+  <code>salmon quant</code> v1.10.0, <code>minimap2</code> (<code>mappy</code>), <code>Biotite</code>, <code>Biopython</code>,
+  <code>parasail</code>, <code>edlib</code>, <code>rapidfuzz</code>, <code>RDKit</code>, <code>Numba</code>, <code>PyTorch</code>, <code>SciPy</code>, and
+  <code>NumPy</code>.</li>
+</ul>
+<h3 id="documentation">Documentation<a class="headerlink" href="#documentation" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Added focal 1-2 line <code>@par.jit</code> examples to <code>docs/index.md</code>.</li>
+<li>Documented operator generality (<code>k</code> inputs, ragged inputs, tiling status),
+  when Parakeet can and cannot tile, why monoidal laws differ from classical
+  fusion, and the exact 12-pass pipeline order in <code>docs/primitives.md</code> and
+  <code>docs/algebra.md</code>.</li>
+<li>Replaced HTML side-by-side boxes (<code>pk-xform</code>) and detailed thesis-chapter
+  dissections with clean Markdown tables across <code>docs/rewrites.md</code>,
+  <code>docs/primitives.md</code>, <code>docs/algebra.md</code>, and <code>docs/philosophy.md</code>.</li>
+</ul>
 <h2 id="1120-november-29-2026">1.12.0 (November 29, 2026)<a class="headerlink" href="#1120-november-29-2026" title="Permanent link">&para;</a></h2>
 <p>Expanded <code>parakeet.pandas</code> tabular operations, general object-style Python class
 compilation via <code>@par.record</code>, and an 11-workload pandas &amp; <code>@par.record</code>
