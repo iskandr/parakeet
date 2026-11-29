@@ -769,7 +769,7 @@
   <a href="#objects-parnnmodule-and-records" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Objects, par.nn.Module, and records
+        Objects, @par.record, par.nn.Module, and records
       
     </span>
   </a>
@@ -1813,7 +1813,7 @@
   <a href="#objects-parnnmodule-and-records" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Objects, par.nn.Module, and records
+        Objects, @par.record, par.nn.Module, and records
       
     </span>
   </a>
@@ -2134,24 +2134,41 @@ equalities and bounds across the IR:</p>
   <code>while</code> iterations (for example <code>active = active[mask]</code>).</li>
 </ul>
 <hr />
-<h2 id="objects-parnnmodule-and-records">Objects, <code>par.nn.Module</code>, and records<a class="headerlink" href="#objects-parnnmodule-and-records" title="Permanent link">&para;</a></h2>
+<h2 id="objects-parnnmodule-and-records">Objects, <code>@par.record</code>, <code>par.nn.Module</code>, and records<a class="headerlink" href="#objects-parnnmodule-and-records" title="Permanent link">&para;</a></h2>
 <p><code>NamedTuple</code>s, <code>@dataclass</code>es (frozen or non-frozen), fixed string-key <code>dict</code>s,
-and ordinary Python classes inheriting from <code>par.nn.Module</code> (or setting
-<code>__parakeet_record__ = True</code>) can cross the <code>@par.jit</code> boundary and hold
-arrays, scalars, static metadata, or nested records.</p>
+and ordinary Python classes decorated with <code>@par.record</code> (or inheriting from
+<code>par.nn.Module</code>, or setting <code>__parakeet_record__ = True</code>) can be constructed,
+called, and differentiated inside <code>@par.jit</code> as well as passed across the
+Python/<code>@par.jit</code> boundary:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">record</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">class</span><span class="w"> </span><span class="nc">Portfolio</span><span class="p">:</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">shares</span><span class="p">,</span> <span class="n">entry_px</span><span class="p">,</span> <span class="n">live_px</span><span class="p">):</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">shares</span> <span class="o">=</span> <span class="n">shares</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">entry_px</span> <span class="o">=</span> <span class="n">entry_px</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">live_px</span> <span class="o">=</span> <span class="n">live_px</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>  <span class="nd">@property</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>  <span class="k">def</span><span class="w"> </span><span class="nf">notional</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">shares</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">live_px</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>  <span class="k">def</span><span class="w"> </span><span class="nf">rebalance</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">scale</span><span class="p">):</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">shares</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">shares</span> <span class="o">*</span> <span class="n">scale</span>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="k">return</span> <span class="bp">self</span>
+</code></pre></div>
 <ul>
-<li>Standard <code>__init__</code> runs in Python when constructing the object; inside
-  <code>@par.jit</code> and <code>par.value_and_grad</code>, Parakeet unpacks <code>self.__dict__</code> into a
-  typed compile-time record with zero <code>PyObject</code> overhead.</li>
+<li>Standard <code>__init__</code> runs both in Python and when constructing <code>@par.record</code>
+  instances inside <code>@par.jit</code> or <code>par.grad</code>; Parakeet flattens attributes into
+  a typed compile-time record with zero <code>PyObject</code> overhead.</li>
 <li>Pure methods, <code>@property</code>, <code>@staticmethod</code>, <code>@classmethod</code>, <code>__call__</code>,
   <code>__getitem__</code>, <code>__contains__</code>, <code>__iter__</code>, <code>__len__</code>, <code>__abs__</code>, and
   arithmetic/comparison dunders inline at compile time.</li>
-<li>Local field updates (<code>obj.x = v</code>, <code>obj.x += v</code>) functionally rebind the
+<li>Attribute assignments (<code>self.x = v</code>, <code>obj.x += v</code>) functionally rebind the
   compile-time record (value semantics, no heap mutation).</li>
 <li>Returning a record reconstructs its Python type while preserving NumPy view
   semantics for array fields.</li>
 <li><code>par.tree_map</code> and <code>par.tree_map_arrays</code> walk nested tuples, dicts,
-  dataclasses, and <code>par.nn.Module</code> trees both in Python and inside <code>@par.jit</code>.</li>
+  dataclasses, <code>@par.record</code> classes, and <code>par.nn.Module</code> trees both in Python
+  and inside <code>@par.jit</code>.</li>
 </ul>
 <hr />
 <h2 id="strings-alphabets-and-tokenization">Strings, alphabets, and tokenization<a class="headerlink" href="#strings-alphabets-and-tokenization" title="Permanent link">&para;</a></h2>
@@ -2160,9 +2177,9 @@ arrays (fixed length) or <code>RaggedArray[uint8]</code> (variable length). To m
 characters to compact integer categories (whether DNA bases, GC masks, or
 language-model tokens), use <code>par.Alphabet</code>, <code>par.Vocab</code>, or constant character
 sets (<code>b in {"G", "C"}</code>):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>  <span class="c1"># 'A'-&gt;0, 'C'-&gt;1, 'G'-&gt;2, 'T'-&gt;3 (case-insensitive)</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>  <span class="c1"># 1 for G/C, 0 elsewhere</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">vocab</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Vocab</span><span class="o">.</span><span class="n">from_text</span><span class="p">(</span><span class="n">corpus</span><span class="p">)</span>  <span class="c1"># sorted character vocabulary -&gt; int64 IDs</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>  <span class="c1"># 'A'-&gt;0, 'C'-&gt;1, 'G'-&gt;2, 'T'-&gt;3 (case-insensitive)</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>  <span class="c1"># 1 for G/C, 0 elsewhere</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">vocab</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Vocab</span><span class="o">.</span><span class="n">from_text</span><span class="p">(</span><span class="n">corpus</span><span class="p">)</span>  <span class="c1"># sorted character vocabulary -&gt; int64 IDs</span>
 </code></pre></div>
 <p>Indexing <code>DNA[seq]</code>, <code>GC[seq]</code>, or testing <code>ch in {"G", "C"}</code> inside <code>@par.jit</code>
 compiles directly to a 256-byte LUT gather with no <code>IntEnum</code> or dictionary

@@ -1457,6 +1457,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1120-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.12.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.12.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#object-style-python-classes-parrecord" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Object-style Python classes (@par.record)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#expanded-parakeetpandas-coverage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expanded parakeet.pandas coverage
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmarks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1110-november-28-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1989,6 +2039,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1120-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.12.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.12.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#object-style-python-classes-parrecord" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Object-style Python classes (@par.record)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#expanded-parakeetpandas-coverage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expanded parakeet.pandas coverage
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmarks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1110-november-28-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2499,6 +2599,50 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1120-november-29-2026">1.12.0 (November 29, 2026)<a class="headerlink" href="#1120-november-29-2026" title="Permanent link">&para;</a></h2>
+<p>Expanded <code>parakeet.pandas</code> tabular operations, general object-style Python class
+compilation via <code>@par.record</code>, and an 11-workload pandas &amp; <code>@par.record</code>
+benchmark suite measured on Colab 24-core AMD EPYC and Apple M1 Pro.</p>
+<h3 id="object-style-python-classes-parrecord">Object-style Python classes (<code>@par.record</code>)<a class="headerlink" href="#object-style-python-classes-parrecord" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong><code>@par.record</code> decorator &amp; in-JIT <code>__init__</code> construction (<code>parakeet/api.py</code>, <code>parakeet/frontend/elab.py</code>):</strong>
+  Decorate ordinary (non-dataclass) Python classes with <code>@par.record</code> to
+  construct instances inside <code>@par.jit</code> via their normal <code>__init__</code>, access
+  <code>@property</code> and methods, functionally rebind attributes (<code>self.x = ...</code>),
+  return typed instances to Python, and differentiate through them with
+  <code>par.grad</code> with zero <code>PyObject</code> overhead.</li>
+<li><strong><code>str.encode()</code> in compiled code (<code>parakeet/frontend/elab.py</code>):</strong>
+  Compile-time <code>str.encode("utf-8")</code> lifts directly to a <code>uint8</code> byte array
+  inside <code>@par.jit</code>.</li>
+</ul>
+<h3 id="expanded-parakeetpandas-coverage">Expanded <code>parakeet.pandas</code> coverage<a class="headerlink" href="#expanded-parakeetpandas-coverage" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>String accessor (<code>Series.str</code>):</strong> <code>str.len()</code>, <code>str.startswith()</code>,
+  <code>str.endswith()</code>, <code>str.contains()</code>, <code>str.lower()</code>, and <code>str.upper()</code> over
+  dense or nullable <code>RaggedArray[uint8]</code> columns (zero-copy with PyArrow
+  strings).</li>
+<li><strong>Windows &amp; time series:</strong> <code>Series.expanding(min_periods=1).{sum,mean,min,max}()</code>;
+  <code>Series.ewm(alpha=..., span=..., halflife=..., com=...).{mean,var,std}()</code>.</li>
+<li><strong>Series transforms, null handling &amp; ranking:</strong> <code>between()</code>, <code>where()</code>,
+  <code>mask()</code>, <code>map()</code>, <code>apply()</code>, <code>ffill()</code>, <code>bfill()</code>,
+  <code>rank(method="average"|"min"|"max"|"first", ascending=True)</code>, and <code>**</code>, <code>//</code>,
+  <code>%</code> operators.</li>
+<li><strong>GroupBy, joins, binning &amp; DataFrame ergonomics:</strong>
+  <code>SeriesGroupBy</code> (<code>df.groupby(...)["col"].agg([...])</code>), multi-key
+  <code>df.groupby(["k1", "k2"])</code>, <code>merge_asof(left, right, on=..., direction="backward"|"forward"|"nearest")</code>,
+  <code>cut(x, bins, right=True)</code>, <code>ppd.DataFrame({...})</code> dict constructor (in both
+  Python and <code>@par.jit</code>), <code>df.loc[...]</code>, <code>df.shape</code>, <code>df.copy()</code>, and
+  <code>df.drop_duplicates()</code>.</li>
+</ul>
+<h3 id="benchmarks">Benchmarks<a class="headerlink" href="#benchmarks" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Expanded <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/pandas_suite.py"><code>benchmarks/pandas_suite.py</code></a>
+  from 4 to 11 workloads (adding multi-key GroupBy, <code>SeriesGroupBy</code>,
+  <code>merge_asof</code>, EWM mean/std + expanding, <code>.str</code> pipeline vs. PyArrow and
+  object strings, <code>ffill</code>/<code>clip</code>/<code>between</code>/<code>rank</code>, <code>cut</code> + GroupBy, and
+  <code>@par.record</code> <code>Portfolio</code>), benchmarked live on Colab 24-core AMD EPYC 7B13
+  and Apple M1 Pro with updated SVG charts in <code>docs/release-benchmarks.md</code>.</li>
+</ul>
 <h2 id="1110-november-28-2026">1.11.0 (November 28, 2026)<a class="headerlink" href="#1110-november-28-2026" title="Permanent link">&para;</a></h2>
 <p>Zero-dependency Apache Arrow C Data Interface and full zero-sidecar <code>pandas</code>
 interop, explicit library wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,

@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 372" width="680" height="372" role="img" aria-label="Filter + GroupBy 4-Agg on 24-core EPYC (500k rows, 64 groups)">
+<rect x="0.5" y="0.5" width="679" height="371" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Filter + GroupBy 4-Agg on 24-core EPYC (500k rows, 64 groups)</text>
+<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Fused single-pass scatter (NumPy, dense keys, SeriesGroupBy .agg, dynamic keys) vs. eager pandas.</text>
+<circle cx="25.0" cy="66" r="4.5" fill="#0d9488"/>
+<text x="34.0" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f766e">Parakeet</text>
+<circle cx="109.4" cy="66" r="4.5" fill="#64748b"/>
+<text x="118.4" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">pandas eager</text>
+<rect x="272.0" y="84.0" width="258.0" height="228.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="285.0" y1="84.0" x2="285.0" y2="312.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="285.0" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">1</text>
+<line x1="338.5" y1="84.0" x2="338.5" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="338.5" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">2</text>
+<line x1="409.1" y1="84.0" x2="409.1" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="409.1" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">5</text>
+<line x1="462.6" y1="84.0" x2="462.6" y2="312.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="462.6" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">10</text>
+<line x1="516.0" y1="84.0" x2="516.0" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="516.0" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">20</text>
+<text x="401.0" y="348.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
+<rect x="273.0" y="86.3" width="256.0" height="33.4" rx="3" fill="#f0fdfa"/>
+<text x="262.0" y="107.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (NumPy + scatter)</text>
+<line x1="305.2" y1="103.0" x2="312.0" y2="103.0" stroke="#0d9488" stroke-opacity="0.55" stroke-width="2.0"/>
+<circle cx="309.0" cy="99.5" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="307.3" cy="99.1" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="307.5" cy="101.9" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="312.0" cy="97.0" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="310.2" cy="104.0" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="308.7" cy="104.1" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="311.4" cy="97.0" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="305.2" cy="106.2" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="305.8" cy="103.2" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="310.2" cy="96.0" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="309.1" cy="107.2" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<rect x="307.0" y="96.0" width="4.0" height="14.0" rx="3" fill="#0d9488" fill-opacity="0.30" stroke="#0d9488" stroke-width="1.6"/>
+<circle cx="309.0" cy="103.0" r="5.0" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+<text x="540.0" y="107.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">1.37 ms<tspan dx="3" font-weight="400" font-size="11" fill="#64748b">±0.025</tspan></text>
+<rect x="273.0" y="124.3" width="256.0" height="33.4" rx="3" fill="#f0fdfa"/>
+<line x1="272.0" y1="122.0" x2="530.0" y2="122.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="262.0" y="145.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (pandas, dense keys)</text>
+<line x1="328.6" y1="141.0" x2="346.8" y2="141.0" stroke="#0d9488" stroke-opacity="0.55" stroke-width="2.0"/>
+<circle cx="338.7" cy="135.2" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="343.0" cy="142.0" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="337.7" cy="135.6" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="336.0" cy="143.1" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="333.9" cy="134.0" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="328.6" cy="147.2" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="339.7" cy="139.3" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="335.2" cy="142.2" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="340.3" cy="146.8" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="346.8" cy="141.9" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="337.6" cy="142.4" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<rect x="335.6" y="134.0" width="4.4" height="14.0" rx="3" fill="#0d9488" fill-opacity="0.30" stroke="#0d9488" stroke-width="1.6"/>
+<circle cx="337.7" cy="141.0" r="5.0" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+<text x="540.0" y="145.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">1.98 ms<tspan dx="3" font-weight="400" font-size="11" fill="#64748b">±0.057</tspan></text>
+<rect x="273.0" y="162.3" width="256.0" height="33.4" rx="3" fill="#f0fdfa"/>
+<line x1="272.0" y1="160.0" x2="530.0" y2="160.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="262.0" y="183.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (SeriesGroupBy .agg)</text>
+<line x1="335.9" y1="179.0" x2="345.0" y2="179.0" stroke="#0d9488" stroke-opacity="0.55" stroke-width="2.0"/>
+<circle cx="341.9" cy="181.3" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="343.2" cy="172.7" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="345.0" cy="179.6" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="343.9" cy="182.9" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="341.6" cy="176.8" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="339.3" cy="177.7" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="341.6" cy="176.4" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="339.3" cy="182.3" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="336.6" cy="173.6" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="336.1" cy="181.8" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<circle cx="335.9" cy="181.9" r="2.8" fill="#0d9488" fill-opacity="0.34"/>
+<rect x="337.9" y="172.0" width="4.6" height="14.0" rx="3" fill="#0d9488" fill-opacity="0.30" stroke="#0d9488" stroke-width="1.6"/>
+<circle cx="341.6" cy="179.0" r="5.0" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+<text x="540.0" y="183.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">2.08 ms<tspan dx="3" font-weight="400" font-size="11" fill="#64748b">±0.061</tspan></text>
+<rect x="273.0" y="200.3" width="256.0" height="33.4" rx="3" fill="#f0fdfa"/>
+<line x1="272.0" y1="198.0" x2="530.0" y2="198.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="262.0" y="221.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (pandas, dynamic keys)</text>
+<line x1="443.1" y1="217.0" x2="452.3" y2="217.0" stroke="#0f766e" stroke-opacity="0.55" stroke-width="2.0"/>
+<circle cx="452.3" cy="220.2" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="445.8" cy="213.8" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="446.7" cy="216.7" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="450.3" cy="214.0" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="451.6" cy="217.4" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="446.3" cy="218.1" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="448.5" cy="212.2" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="446.5" cy="222.3" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="445.1" cy="211.6" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="447.6" cy="221.6" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="443.1" cy="222.2" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<rect x="444.7" y="210.0" width="4.0" height="14.0" rx="3" fill="#0f766e" fill-opacity="0.30" stroke="#0f766e" stroke-width="1.6"/>
+<circle cx="446.7" cy="217.0" r="5.0" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="540.0" y="221.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">8.14 ms<tspan dx="3" font-weight="400" font-size="11" fill="#64748b">±0.180</tspan></text>
+<rect x="273.0" y="238.3" width="256.0" height="33.4" rx="3" fill="#f0fdfa"/>
+<line x1="272.0" y1="236.0" x2="530.0" y2="236.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="262.0" y="259.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (direct pd.DataFrame)</text>
+<line x1="461.2" y1="255.0" x2="483.4" y2="255.0" stroke="#0f766e" stroke-opacity="0.55" stroke-width="2.0"/>
+<circle cx="461.2" cy="260.1" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="463.0" cy="250.7" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="465.2" cy="258.9" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="467.9" cy="252.4" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="474.2" cy="259.8" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="483.4" cy="258.7" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="471.4" cy="259.2" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="463.0" cy="258.0" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="463.5" cy="256.2" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="464.0" cy="258.2" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<circle cx="464.7" cy="261.1" r="2.8" fill="#0f766e" fill-opacity="0.34"/>
+<rect x="463.2" y="248.0" width="6.5" height="14.0" rx="3" fill="#0f766e" fill-opacity="0.30" stroke="#0f766e" stroke-width="1.6"/>
+<circle cx="464.7" cy="255.0" r="5.0" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="540.0" y="259.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0f766e">10.3 ms<tspan dx="3" font-weight="400" font-size="11" fill="#64748b">±0.441</tspan></text>
+<line x1="272.0" y1="274.0" x2="530.0" y2="274.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="262.0" y="297.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#0f172a">pandas (eager)</text>
+<line x1="498.1" y1="293.0" x2="501.3" y2="293.0" stroke="#64748b" stroke-opacity="0.55" stroke-width="2.0"/>
+<circle cx="498.7" cy="291.0" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="498.3" cy="290.0" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="498.1" cy="293.6" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="499.0" cy="298.0" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="499.4" cy="294.4" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="498.4" cy="286.9" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="498.3" cy="290.4" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="499.2" cy="287.3" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="498.2" cy="291.1" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="501.3" cy="290.1" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<circle cx="499.8" cy="296.8" r="2.8" fill="#64748b" fill-opacity="0.34"/>
+<rect x="496.7" y="286.0" width="4.0" height="14.0" rx="3" fill="#64748b" fill-opacity="0.30" stroke="#64748b" stroke-width="1.6"/>
+<circle cx="498.7" cy="293.0" r="5.0" fill="#64748b" stroke="#ffffff" stroke-width="1.5"/>
+<text x="540.0" y="297.8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="500" fill="#0f172a">16.0 ms<tspan dx="3" font-weight="400" font-size="11" fill="#64748b">±0.106</tspan></text>
+<text x="20" y="362" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: docs/assets/colab-epyc24-pandas.json · Colab 24-core AMD EPYC 7B13, pandas 2.2.3, n=11</text>
+</svg>

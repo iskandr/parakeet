@@ -1727,9 +1727,9 @@ ecosystem API using Parakeet's general compile-time records and
 </tr>
 <tr>
 <td><strong>pandas</strong> (<code>pandas</code>)</td>
-<td><code>parakeet.pandas</code> (<code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>Rolling</code>, <code>EWM</code>, <code>concat</code>, <code>from_pandas</code>, <code>to_pandas</code>)</td>
+<td><code>parakeet.pandas</code> (<code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>SeriesGroupBy</code>, <code>Rolling</code>, <code>Expanding</code>, <code>EWM</code>, <code>StringAccessor</code>, <code>merge_asof</code>, <code>cut</code>, <code>concat</code>, <code>from_pandas</code>, <code>to_pandas</code>)</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py"><code>parakeet/pandas.py</code></a> over <code>parakeet.arrow</code> + <code>par.scatter_reduce</code> + <code>FrozenHashTable</code></td>
-<td><code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code> (<code>ewm</code>), <code>IndexFilter</code>, <code>IndexExpand</code> (ragged/string cols), fused multi-channel <code>IndexScatter</code></td>
+<td><code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code> (<code>ewm.mean</code>), <code>IndexFilter</code>, <code>IndexExpand</code> (ragged/string cols), fused multi-channel <code>IndexScatter</code></td>
 </tr>
 </tbody>
 </table>
@@ -1787,8 +1787,9 @@ nullable-array code compile natively without any pandas-specific IR:</p>
    comparisons, unary ops, <code>len()</code>, <code>abs()</code>, <code>[]</code>, <code>in</code>, and <code>iter()</code>, and build
    compile-time dicts, sets, and f-strings (<code>{**d, k: v}</code>,
    <code>{f"{k}_z": ... for k in cols}</code>). <code>MaskedArray</code>, <code>Table</code>, <code>Series</code>,
-   <code>DataFrame</code>, <code>GroupBy</code>, <code>Rolling</code>, and <code>EWM</code> are plain Python records that
-   dissolve completely during <a href="../internals/#2-elaboration">elaboration</a>.</li>
+   <code>DataFrame</code>, <code>GroupBy</code>, <code>SeriesGroupBy</code>, <code>Rolling</code>, <code>Expanding</code>, <code>EWM</code>, and
+   <code>StringAccessor</code> are plain Python records that dissolve completely during
+   <a href="../internals/#2-elaboration">elaboration</a>.</li>
 <li><strong>Generalized <code>IndexScatter</code> &amp; <code>IndexExpand</code>:</strong>
    <a href="../operators/#scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op=..., where=...)</code></a>
    exposes <code>IndexScatter</code>'s associative <code>add</code>, <code>mul</code>, <code>min</code>, and <code>max</code> ops with
@@ -1946,29 +1947,23 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 <hr />
 <h2 id="4-pandas-parakeetpandas">4. pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h2>
 <p><code>parakeet.pandas</code> provides a thin columnar <code>Series</code> / <code>DataFrame</code> / <code>GroupBy</code> /
-<code>Rolling</code> / <code>EWM</code> layer over <code>parakeet.arrow.Table</code>, <code>MaskedArray</code>, and
-<code>RaggedArray</code>. Real <code>pandas.DataFrame</code> and <code>pandas.Series</code> objects can be passed
-directly into <code>@par.jit</code> (on both pandas 2.x and pandas 3+), where every
-operation compiles onto <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code>,
-<code>IndexFilter</code>, <code>IndexExpand</code>, and fused <code>IndexScatter</code>:</p>
+<code>SeriesGroupBy</code> / <code>Rolling</code> / <code>Expanding</code> / <code>EWM</code> / <code>StringAccessor</code> layer over
+<code>parakeet.arrow.Table</code>, <code>MaskedArray</code>, and <code>RaggedArray</code>. Real
+<code>pandas.DataFrame</code> and <code>pandas.Series</code> objects can be passed directly into
+<code>@par.jit</code> (on both pandas 2.x and pandas 3+), where every operation compiles
+onto <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code>, <code>IndexFilter</code>,
+<code>IndexExpand</code>, and fused <code>IndexScatter</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">ppd</span>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="k">def</span><span class="w"> </span><span class="nf">dept_report</span><span class="p">(</span><span class="n">df</span><span class="p">,</span> <span class="n">bonuses</span><span class="p">):</span>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>  <span class="n">active</span> <span class="o">=</span> <span class="n">df</span><span class="p">[</span><span class="n">df</span><span class="p">[</span><span class="s2">"active"</span><span class="p">]]</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>  <span class="n">merged</span> <span class="o">=</span> <span class="n">active</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">bonuses</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"dept"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"left"</span><span class="p">)</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">gb</span> <span class="o">=</span> <span class="n">merged</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="n">summary</span> <span class="o">=</span> <span class="n">gb</span><span class="o">.</span><span class="n">agg</span><span class="p">(</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="p">{</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>      <span class="s2">"total_salary"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"sum"</span><span class="p">),</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>      <span class="s2">"avg_salary"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">),</span>
-<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>      <span class="s2">"std_salary"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"std"</span><span class="p">),</span>
-<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>      <span class="s2">"n"</span><span class="p">:</span> <span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">),</span>
-<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>    <span class="p">}</span>
-<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>  <span class="p">)</span>
-<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>  <span class="n">centered</span> <span class="o">=</span> <span class="n">merged</span><span class="p">[</span><span class="s2">"salary"</span><span class="p">]</span> <span class="o">-</span> <span class="n">gb</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="s2">"salary"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">)</span>
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>  <span class="k">return</span> <span class="n">summary</span><span class="o">.</span><span class="n">sort_values</span><span class="p">(</span><span class="s2">"avg_salary"</span><span class="p">,</span> <span class="n">ascending</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span> <span class="n">centered</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">dept_report</span><span class="p">(</span><span class="n">df</span><span class="p">,</span> <span class="n">bonuses</span><span class="p">):</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>  <span class="n">active</span> <span class="o">=</span> <span class="n">df</span><span class="p">[</span><span class="n">df</span><span class="p">[</span><span class="s2">"active"</span><span class="p">]]</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">merged</span> <span class="o">=</span> <span class="n">active</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">bonuses</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"dept"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"left"</span><span class="p">)</span>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="n">summary</span> <span class="o">=</span> <span class="n">merged</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)[</span><span class="s2">"salary"</span><span class="p">]</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="s2">"sum"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">,</span> <span class="s2">"std"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">])</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>  <span class="n">centered</span> <span class="o">=</span> <span class="n">merged</span><span class="p">[</span><span class="s2">"salary"</span><span class="p">]</span> <span class="o">-</span> <span class="n">merged</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)[</span><span class="s2">"salary"</span><span class="p">]</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="s2">"mean"</span><span class="p">)</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>  <span class="k">return</span> <span class="n">summary</span><span class="o">.</span><span class="n">sort_values</span><span class="p">(</span><span class="s2">"mean"</span><span class="p">,</span> <span class="n">ascending</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span> <span class="n">centered</span>
 </code></pre></div>
 <table>
 <thead>
@@ -1979,23 +1974,23 @@ operation compiles onto <code>IndexMap</code>, <code>IndexReduce(where=)</code>,
 </thead>
 <tbody>
 <tr>
-<td><code>Series</code>: arithmetic/comparisons with null propagation, <code>abs</code>/<code>clip</code>/<code>round</code>/<code>astype</code>, <code>isna</code>/<code>notna</code>/<code>fillna</code>/<code>dropna</code>, <code>sum</code>/<code>mean</code>/<code>min</code>/<code>max</code>/<code>count</code>/<code>std</code>/<code>var</code>/<code>any</code>/<code>all</code>/<code>idxmin</code>/<code>idxmax</code>/<code>median</code>/<code>quantile</code>, <code>cumsum</code>/<code>cumprod</code>/<code>cummax</code>/<code>cummin</code></td>
+<td><code>Series</code>: arithmetic/comparisons (<code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>//</code>, <code>%</code>, <code>**</code>, <code>&amp;</code>, <code>|</code>, <code>~</code>, comparisons) with null propagation, <code>abs</code>/<code>clip</code>/<code>between</code>/<code>where</code>/<code>mask</code>/<code>round</code>/<code>astype</code>/<code>map</code>/<code>apply</code>, <code>isna</code>/<code>notna</code>/<code>fillna</code>/<code>ffill</code>/<code>bfill</code>/<code>dropna</code>, reductions &amp; order stats (<code>sum</code>/<code>mean</code>/<code>min</code>/<code>max</code>/<code>count</code>/<code>std</code>/<code>var</code>/<code>any</code>/<code>all</code>/<code>idxmin</code>/<code>idxmax</code>/<code>median</code>/<code>quantile</code>), <code>cumsum</code>/<code>cumprod</code>/<code>cummax</code>/<code>cummin</code></td>
 <td><code>Index</code> / <code>MultiIndex</code> automatic label alignment (tables are positional <code>0..N-1</code>)</td>
 </tr>
 <tr>
-<td><code>Series</code> transforms &amp; windows: <code>shift</code>, <code>diff</code>, <code>pct_change</code>, <code>isin</code>, <code>sort_values</code>, <code>argsort</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>unique</code>/<code>nunique</code>/<code>value_counts</code>, <code>rolling(w).{sum,mean,min,max,var,std}</code>, <code>ewm(alpha=...).mean()</code> (parallel affine scan)</td>
-<td><code>inplace=True</code> mutations (immutable Copy-on-Write semantics matching pandas 3.0)</td>
+<td><code>Series</code> windows, strings &amp; ranking: <code>shift</code>, <code>diff</code>, <code>pct_change</code>, <code>isin</code>, <code>sort_values</code>, <code>argsort</code>, <code>rank(method="average"|"min"|"max"|"first")</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>unique</code>/<code>nunique</code>/<code>value_counts</code>, <code>cut(x, bins)</code>, <code>expanding().{sum,mean,min,max}</code>, <code>rolling(w).{sum,mean,min,max,var,std}</code>, <code>ewm(alpha|span|halflife|com).{mean,var,std}</code> (<code>mean</code> lowers to parallel affine scan; <code>var</code>/<code>std</code> are compiled sequential scans), <code>str.{len,startswith,endswith,contains,lower,upper}</code></td>
+<td><code>inplace=True</code> mutations (immutable Copy-on-Write semantics matching pandas 3.0); regex in <code>str.contains</code></td>
 </tr>
 <tr>
-<td><code>DataFrame</code>: <code>df["col"]</code>, <code>df[["a", "b"]]</code>, <code>df[mask]</code> (including string/<code>RaggedArray</code> columns in <code>@par.jit</code>), <code>df.iloc[...]</code>, <code>head</code>/<code>tail</code>, <code>select</code>, <code>assign</code>, <code>drop</code>, <code>rename</code>, <code>dropna</code>, <code>fillna</code>, <code>sort_values</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>len(df)</code>, <code>"col" in df</code>, <code>iter(df)</code></td>
+<td><code>DataFrame</code>: <code>ppd.DataFrame({...})</code> (both Python and in-JIT), <code>df["col"]</code>, <code>df[["a", "b"]]</code>, <code>df[mask]</code> (including string/<code>RaggedArray</code> columns), <code>df.loc[...]</code>, <code>df.iloc[...]</code>, <code>shape</code>, <code>copy</code>, <code>head</code>/<code>tail</code>, <code>select</code>, <code>assign</code>, <code>drop</code>, <code>drop_duplicates</code>, <code>rename</code>, <code>dropna</code>, <code>fillna</code>, <code>sort_values</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>len(df)</code>, <code>"col" in df</code>, <code>iter(df)</code></td>
 <td>Arbitrary Python <code>object</code> columns (UTF-8 strings are supported via <code>RaggedArray[uint8]</code>)</td>
 </tr>
 <tr>
-<td><code>GroupBy</code>: <code>df.groupby(key_col, n_groups=None)</code> (dense IDs or arbitrary integer keys via <code>np.unique</code>), <code>.sum()</code>/<code>.mean()</code>/<code>.min()</code>/<code>.max()</code>/<code>.prod()</code>/<code>.count()</code>/<code>.var()</code>/<code>.std()</code>/<code>.agg()</code>/<code>.transform()</code> (fuses sibling scatters)</td>
+<td><code>GroupBy</code> &amp; <code>SeriesGroupBy</code>: single-key <code>df.groupby(key_col, n_groups=None)</code>, multi-key <code>df.groupby(["k1", "k2"])</code>, and <code>df.groupby(...)["col"]</code> with <code>.sum()</code>/<code>.mean()</code>/<code>.min()</code>/<code>.max()</code>/<code>.prod()</code>/<code>.count()</code>/<code>.var()</code>/<code>.std()</code>/<code>.agg()</code>/<code>.transform()</code> (fuses sibling scatters)</td>
 <td>Dynamic-cardinality string groupby (encode string keys to integer IDs first)</td>
 </tr>
 <tr>
-<td>Joins &amp; concat: <code>df.merge(right, on=..., how="left"|"inner")</code>, <code>df.join_lookup(key_col, FrozenHashTable, default=0)</code>, <code>parakeet.pandas.concat(objs)</code></td>
+<td>Joins &amp; concat: <code>df.merge(right, on=..., how="left"|"inner")</code>, <code>merge_asof(left, right, on=..., direction="backward"|"forward"|"nearest")</code>, <code>df.join_lookup(key_col, FrozenHashTable, default=0)</code>, <code>parakeet.pandas.concat(objs)</code></td>
 <td>Many-to-many join expansion; timezone-aware <code>DatetimeIndex</code> / <code>PeriodIndex</code> / <code>Timedelta</code></td>
 </tr>
 <tr>
