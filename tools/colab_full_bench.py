@@ -210,6 +210,24 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         allow_fail=True,
       )
 
+    if want("diverse"):
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.diverse_suite",
+          "--gpu",
+          "--repeats",
+          "7",
+          "--json",
+          str(out / "gpu_a100_diverse.json"),
+        ],
+        cwd=repo,
+        env=env,
+        label="gpu_a100_diverse",
+        allow_fail=True,
+      )
+
   else:
     eff_threads = min(threads, os.cpu_count() or threads)
     print(f"CPU host detected {os.cpu_count()} cores; running with {eff_threads} threads", flush=True)
@@ -227,6 +245,7 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         "pandas",
         "pyarrow",
         "scikit-learn",
+        "scikit-image",
         "lightgbm",
         "xgboost",
         "edlib",
@@ -369,6 +388,35 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         cwd=repo,
         env=pd_env,
         label=f"cpu_{eff_threads}t_pandas",
+        allow_fail=True,
+      )
+
+    if want("diverse"):
+      div_cache = pathlib.Path("/tmp/parakeet-cache-diverse")
+      if div_cache.exists():
+        import shutil
+
+        shutil.rmtree(div_cache, ignore_errors=True)
+      div_env = dict(
+        env,
+        JAX_PLATFORMS="cpu",
+        PARAKEET_NUM_THREADS=str(eff_threads),
+        OMP_NUM_THREADS=str(eff_threads),
+        PARAKEET_CACHE_DIR=str(div_cache),
+      )
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.diverse_suite",
+          "--repeats",
+          "7",
+          "--json",
+          str(out / f"cpu_{eff_threads}t_diverse.json"),
+        ],
+        cwd=repo,
+        env=div_env,
+        label=f"cpu_{eff_threads}t_diverse",
         allow_fail=True,
       )
 

@@ -1,0 +1,257 @@
+{
+  "machine": {
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "cpu": "x86_64",
+    "cores": 12
+  },
+  "python": "3.13.16",
+  "numpy": "2.4.6",
+  "parakeet": "1.13.0",
+  "repeats": 7,
+  "workloads": {
+    "bilateral_1024_gpu": {
+      "label": "2D Bilateral Filter (1024 \u00d7 1024, 7\u00d77, GPU)",
+      "arms": {
+        "Parakeet (CUDA)": {
+          "first_call_s": 0.7643,
+          "median_ms": 0.5673,
+          "iqr_ms": 0.0349,
+          "samples_ms": [
+            0.5529,
+            0.5552,
+            0.5646,
+            0.5673,
+            0.5711,
+            0.5901,
+            0.5972
+          ]
+        },
+        "PyTorch (CUDA eager)": {
+          "first_call_s": 0.1093,
+          "median_ms": 2.6056,
+          "iqr_ms": 0.0166,
+          "samples_ms": [
+            2.6034,
+            2.6035,
+            2.6055,
+            2.6056,
+            2.6102,
+            2.6201,
+            2.66
+          ]
+        },
+        "PyTorch (CUDA torch.compile)": {
+          "first_call_s": 9.5082,
+          "median_ms": 0.5251,
+          "iqr_ms": 0.0318,
+          "samples_ms": [
+            0.5123,
+            0.5147,
+            0.5248,
+            0.5251,
+            0.5361,
+            0.5465,
+            0.5796
+          ]
+        },
+        "JAX (CUDA jit)": {
+          "first_call_s": 1.4683,
+          "median_ms": 0.3329,
+          "iqr_ms": 0.0161,
+          "samples_ms": [
+            0.3136,
+            0.3211,
+            0.3265,
+            0.3329,
+            0.3341,
+            0.3372,
+            0.3407
+          ]
+        }
+      }
+    },
+    "sinkhorn_4096_gpu": {
+      "label": "Sinkhorn Optimal Transport (4,096 \u00d7 4,096, GPU)",
+      "arms": {
+        "Parakeet (CUDA, precomputed C)": {
+          "first_call_s": 1.6779,
+          "median_ms": 47.554,
+          "iqr_ms": 0.7088,
+          "samples_ms": [
+            47.4187,
+            47.4336,
+            47.464,
+            47.554,
+            47.6023,
+            48.1424,
+            49.6548
+          ]
+        },
+        "Parakeet (CUDA, online O(N) mem)": {
+          "first_call_s": 0.7764,
+          "median_ms": 393.4755,
+          "iqr_ms": 0.1318,
+          "samples_ms": [
+            393.2514,
+            393.4147,
+            393.4721,
+            393.4755,
+            393.5089,
+            393.5466,
+            393.6425
+          ]
+        },
+        "PyTorch (CUDA eager)": {
+          "first_call_s": 0.4034,
+          "median_ms": 18.8598,
+          "iqr_ms": 0.0424,
+          "samples_ms": [
+            18.8336,
+            18.8542,
+            18.8549,
+            18.8598,
+            18.8638,
+            18.8966,
+            18.9203
+          ]
+        },
+        "PyTorch (CUDA torch.compile)": {
+          "first_call_s": 8.2659,
+          "median_ms": 5.6379,
+          "iqr_ms": 0.041,
+          "samples_ms": [
+            5.6114,
+            5.6142,
+            5.6162,
+            5.6379,
+            5.6538,
+            5.6552,
+            5.7314
+          ]
+        },
+        "JAX (CUDA jit)": {
+          "first_call_s": 73.5878,
+          "median_ms": 5.3202,
+          "iqr_ms": 0.0346,
+          "samples_ms": [
+            5.2944,
+            5.2994,
+            5.3026,
+            5.3202,
+            5.3301,
+            5.334,
+            5.3442
+          ]
+        }
+      }
+    },
+    "lorenz_rk4_250k_gpu": {
+      "label": "Batched RK4 Lorenz ODE (250k \u00d7 500, GPU)",
+      "arms": {
+        "Parakeet (CUDA par.parfor)": {
+          "first_call_s": 0.258,
+          "median_ms": 1.8065,
+          "iqr_ms": 0.0361,
+          "samples_ms": [
+            1.7924,
+            1.7961,
+            1.8001,
+            1.8065,
+            1.8138,
+            1.8321,
+            1.8642
+          ]
+        },
+        "PyTorch (CUDA eager)": {
+          "first_call_s": 0.3692,
+          "median_ms": 350.1801,
+          "iqr_ms": 3.1783,
+          "samples_ms": [
+            347.5251,
+            347.7626,
+            349.0129,
+            350.1801,
+            350.2155,
+            350.9409,
+            389.14
+          ]
+        },
+        "JAX (CUDA jit)": {
+          "first_call_s": 0.179,
+          "median_ms": 5.4098,
+          "iqr_ms": 0.055,
+          "samples_ms": [
+            5.3879,
+            5.3902,
+            5.4046,
+            5.4098,
+            5.4212,
+            5.4452,
+            5.4819
+          ]
+        }
+      }
+    },
+    "logreg_200k_gpu": {
+      "label": "L2 Logistic Regression (200k \u00d7 64, 50 steps, GPU)",
+      "arms": {
+        "Parakeet (CUDA par.value_and_grad)": {
+          "first_call_s": 0.7714,
+          "median_ms": 52.3968,
+          "iqr_ms": 0.0987,
+          "samples_ms": [
+            52.216,
+            52.354,
+            52.3588,
+            52.3968,
+            52.397,
+            52.4527,
+            52.5385
+          ]
+        },
+        "Parakeet (CUDA manual GEMV)": {
+          "first_call_s": 0.5447,
+          "median_ms": 50.992,
+          "iqr_ms": 0.0541,
+          "samples_ms": [
+            50.9459,
+            50.9618,
+            50.9736,
+            50.992,
+            50.9961,
+            51.0159,
+            51.0625
+          ]
+        },
+        "PyTorch (CUDA autograd)": {
+          "first_call_s": 0.2463,
+          "median_ms": 33.9519,
+          "iqr_ms": 0.3021,
+          "samples_ms": [
+            33.5868,
+            33.7234,
+            33.7265,
+            33.9519,
+            33.9582,
+            34.0255,
+            34.6421
+          ]
+        },
+        "JAX (CUDA jit + value_and_grad)": {
+          "first_call_s": 0.3985,
+          "median_ms": 8.9379,
+          "iqr_ms": 0.0339,
+          "samples_ms": [
+            8.9115,
+            8.9149,
+            8.9231,
+            8.9379,
+            8.9389,
+            8.9488,
+            8.9588
+          ]
+        }
+      }
+    }
+  }
+}

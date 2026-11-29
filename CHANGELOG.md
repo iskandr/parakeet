@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.14.0 (November 29, 2026)
+
+Added a 7-algorithm diverse benchmark and example suite inspired by the Numba,
+scikit-learn, SciPy, scikit-image, PyTorch, and JAX documentation (benchmarked
+head-to-head on 24-core Colab AMD EPYC and NVIDIA A100), and fixed a subtle
+automatic differentiation bug in `np.logaddexp` and `np.logaddexp2` at equal
+inputs (`a == b`).
+
+### Autodiff bug fix
+
+- **Smooth `logaddexp` / `logaddexp2` derivatives at `a == b` (`parakeet/prims.py`):**
+  Replaced separate `max`/`min` calls and the linear `a + ln(2)` tie branch
+  with a single `ge`-selected `(hi, lo)` split (and an `same_inf`-only guard
+  for equal infinities), giving exact 1st-order `(0.5, 0.5)`, 2nd-order
+  `(+0.25, -0.25)`, and higher-order derivatives at finite `a == b` while
+  eliminating `0.0 * NaN` poisoning in reverse-mode AD at `a == b == ±inf`.
+
+### Diverse algorithm suite (24-core Colab AMD EPYC & NVIDIA A100)
+
+- **Seven new idiomatic Pythonic workloads (`examples/diverse_algorithms.py`, `benchmarks/diverse_suite.py`, `tests/test_diverse_algorithms.py`):**
+  1. **Sparse Graph PageRank (CSR SpMV, `100k` nodes, `2M` edges, 25 iters):**
+     Numba leads (`9.61 ms`); Parakeet comprehension runs in `12.04 ms` (cold
+     `0.21 s` vs. Numba `1.50 s`), ahead of PyTorch sparse CSR (`20.23 ms`),
+     SciPy CSR (`65.72 ms`), and JAX `segment_sum` (`123.2 ms`).
+  2. **2D Bilateral Image Filter (`512 × 512` CPU / `1,024 × 1,024` A100, `7×7`):**
+     JAX leads on EPYC (`1.14 ms`) and A100 (`0.333 ms`); Parakeet's flat 2D
+     comprehension runs in `5.88 ms` on EPYC (ahead of PyTorch unfold
+     `32.74 ms` and `scikit-image` `110.4 ms`) and `0.567 ms` on A100 (within
+     ~8% of `torch.compile` `0.525 ms`, compiling `12.4×` faster, and `4.6×`
+     faster than PyTorch eager `2.61 ms`).
+  3. **Log-Stabilized Sinkhorn Optimal Transport (`2,048²` CPU / `4,096²` A100):**
+     JAX leads on EPYC (`71.96 ms`) and A100 (`5.32 ms`); Parakeet runs in
+     `79.97 ms` on EPYC (within 4% of PyTorch `76.92 ms` and `22.2×` faster
+     than SciPy `1,774 ms`) and `47.55 ms` on A100 (behind JAX and PyTorch on
+     dense row-reduction bandwidth, compiling `44×` faster than JAX).
+  4. **L2-Regularized Logistic Regression (`100k × 64` CPU / `200k × 64` A100, 50 GD steps):**
+     Numba 1-pass leads on EPYC (`22.24 ms`) and JAX leads on A100 (`8.94 ms`);
+     Parakeet fused 1-pass runs in `27.81 ms` on EPYC (cold `0.25 s` vs. Numba
+     `1.18 s`), while `par.value_and_grad` runs in `319.9 ms` on EPYC (faster
+     than PyTorch autograd `483.4 ms`) and `52.40 ms` on A100 (zero cuBLAS).
+  5. **Batched Dynamic Time Warping (`1,000 × 128`):**
+     Parakeet leads on EPYC (**2.63 ms**), `2.3×` faster than Numba (`6.00 ms`),
+     `35×` faster than JAX `vmap + lax.scan` (`92.70 ms`), `54×` faster than
+     PyTorch (`141.4 ms`), and `368×` faster than NumPy (`968.2 ms`).
+  6. **Batched HMM Viterbi Decoding (`2,000 × 128 × 16`):**
+     Parakeet leads on EPYC (**5.06 ms**), `2.4×` faster than Numba (`11.98 ms`),
+     `5.0×` faster than JAX `lax.scan` (`25.03 ms`), `8.6×` faster than PyTorch
+     (`43.30 ms`), and `69×` faster than NumPy (`348.3 ms`).
+  7. **Batched RK4 Lorenz Chaotic ODE Ensemble (`100k × 500` CPU / `250k × 500` A100):**
+     Numba leads on EPYC (`45.11 ms` vs. Parakeet `52.89 ms`, `4.5×` faster
+     than JAX `236.6 ms` and `8.7×` faster than PyTorch `460.9 ms`), and
+     Parakeet leads on NVIDIA A100 (**1.806 ms**, `3.0×` faster than JAX CUDA
+     `5.410 ms` and `194×` faster than PyTorch eager `350.2 ms`).
+- **Benchmark figures & docs (`docs/release-benchmarks.md`, `docs/gallery.md`, `tools/gen_benchmark_figures.py`):**
+  Added raw JSONs (`colab-epyc24-diverse.json`, `colab-a100-diverse.json`) and
+  11 single-panel SVGs (`bench-diverse-*-epyc24.svg`, `bench-diverse-*-a100.svg`).
+
 ## 1.13.0 (November 29, 2026)
 
 Expanded Python comprehension support (ragged read filtering/trimming, nested
