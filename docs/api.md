@@ -87,23 +87,39 @@ examples in [Data-parallel operators](operators.md#operator-reference):
 [`par.flatmap`](operators.md#flatmap),
 [`par.filter_pairs`](operators.md#filter_pairs),
 [`par.scatter_add`](operators.md#scatter_add),
+[`par.scatter_reduce`](operators.md#scatter_add),
 [`par.wavefront`](operators.md#wavefront),
 [`par.batched_wavefront`](operators.md#batched_wavefront),
 [`par.soft_align`](operators.md#soft_align).
 
 ## Neural-network helpers, optimizers, trees, and sequences
 
-* **Neural network primitives (`par.nn`):** `par.nn.Module`, `Linear`,
-  `LayerNorm`, `Embedding`, `MLP`, `CausalSelfAttention`, `TransformerBlock`,
-  plus functional `relu`, `gelu`, `silu`, `softmax`, `log_softmax`,
-  `layer_norm`, `rms_norm`, `causal_mask`, `scaled_dot_product_attention`, and
-  `cross_entropy`.
-* **Optimizers (`par.optim`):** `par.optim.sgd_step`, `par.optim.adam_init`,
-  `par.optim.adam_step`, and stateful `par.optim.Adam`.
-* **Parameter trees:** `par.tree_map`, `par.tree_map_arrays`, `par.tree_leaves`,
-  `par.tree_array_leaves`.
-* **Categorical sequence & text encoders:** `par.Alphabet` (including
-  `par.Alphabet.mask`) and `par.Vocab` (including `par.Vocab.from_text`).
+::: parakeet.nn
+    options:
+      members: [Module, Linear, LayerNorm, Embedding, MLP, CausalSelfAttention, TransformerBlock, causal_mask, scaled_dot_product_attention, cross_entropy]
+
+::: parakeet.optim
+    options:
+      members: [sgd_step, adam_init, adam_step, Adam]
+
+::: parakeet.tree_map
+
+::: parakeet.Alphabet
+
+::: parakeet.Vocab
+
+## Library wrappers (`numpy`, `scipy`, `arrow`, `pandas`)
+
+See [Library wrappers & Arrow / pandas](wrappers.md) for supported/unsupported
+tables and the cross-version API compatibility policy.
+
+::: parakeet.arrow
+    options:
+      members: [MaskedArray, Table, from_arrow, to_arrow_capsule]
+
+::: parakeet.pandas
+    options:
+      members: [Series, DataFrame, GroupBy, Rolling, EWM, concat, from_pandas, to_pandas]
 
 ## Structured folds and rewrite inspection
 

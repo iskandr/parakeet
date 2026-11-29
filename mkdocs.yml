@@ -41,9 +41,8 @@ nav:
           - Library wrappers & Arrow / pandas: wrappers.md
           - Automatic differentiation: autodiff.md
           - Backends and GPUs: backends.md
-          - Performance and tuning: performance.md
           - Errors and debugging: debugging.md
-      - How Parakeet optimizes:
+      - Compiler internals:
           - Operators & compilation walkthrough: primitives.md
           - Algebraic optimization: algebra.md
           - Rewrite rules & thesis lineage: rewrites.md
@@ -53,7 +52,10 @@ nav:
       - Kernel gallery: gallery.md
       - Train nanoGPT: gallery/nanogpt.md
       - Bioinformatics & structural biology: bioinformatics.md
-  - Benchmarks: release-benchmarks.md
+  - Benchmarks:
+      - Release benchmarks: release-benchmarks.md
+      - Performance & tuning: performance.md
+      - Earlier hardware baselines: benchmarks-archive.md
   - Reference:
       - API: api.md
       - Supported functions: supported.md

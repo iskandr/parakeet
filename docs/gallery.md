@@ -45,7 +45,6 @@ NumPy's exact first-index rule on ties and NaNs.
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:nearest_comp"
     ```
 
@@ -53,7 +52,6 @@ NumPy's exact first-index rule on ties and NaNs.
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:nearest_loop"
     ```
 
@@ -61,7 +59,6 @@ NumPy's exact first-index rule on ties and NaNs.
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:nearest_par"
     ```
 
@@ -84,7 +81,6 @@ single tiled pass without materializing the `Q × R` weight matrix:
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:smooth_comp"
     ```
 
@@ -92,7 +88,6 @@ single tiled pass without materializing the `Q × R` weight matrix:
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:smooth_loop"
     ```
 
@@ -100,7 +95,6 @@ single tiled pass without materializing the `Q × R` weight matrix:
 
     ```python
     --8<-- "examples/algebraic_gallery.py:squared_distance"
-
     --8<-- "examples/algebraic_gallery.py:smooth_par"
     ```
 

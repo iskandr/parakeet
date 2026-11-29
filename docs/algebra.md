@@ -413,12 +413,12 @@ for j0 in range(0, T, BN):
 
 ```python
 for j0 in range(0, T, BN):
-  if j0 > i0 + BM - 1:  # always false -> skip tile
+  if j0 > i0 + BM - 1:     # always false -> skip tile
     continue
   load(K[j0 : j0 + BN], V[j0 : j0 + BN])
-  if j0 + BN - 1 <= i0:  # always true  -> branchless inner loop
+  if j0 + BN - 1 <= i0:    # always true -> branchless inner loop
     accumulate_branchless(Q, K, V)
-  else:  # diagonal tile -> per-element mask
+  else:                    # diagonal tile -> per-element mask
     accumulate_masked(Q, K, V)
 ```
 </div>

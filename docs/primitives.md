@@ -172,18 +172,14 @@ blocking schedule (`IndexTile`).
   <figcaption><strong>Figure 10.</strong> <code>IndexTile</code>: partitions outputs into parallel tiles and streams K-strips through fast on-chip L1 cache or GPU shared memory.</figcaption>
 </figure>
 
-<figure markdown="span">
-  ![Vertical, filter-reduce, and sibling fusion collapse memory passes](assets/diag-fusion.svg)
-  <figcaption><strong>Figure 11.</strong> Algebraic fusion collapses vertical chains, boolean filter-reductions, and sibling passes into single-pass loops with zero intermediate allocations.</figcaption>
-</figure>
-
 ---
 
 ## Worked compilation walkthroughs {#worked-end-to-end-compilation-walkthroughs}
 
 Each walkthrough below starts from ordinary Python/NumPy and shows the exact
-compiled schedule Parakeet produces. (To inspect raw SSA loop IR, see
-[Compiler architecture: Lowered IR](internals.md#lowered-ir).)
+compiled schedule Parakeet produces. (See [Algebraic optimization](algebra.md)
+for the fusion and tiling diagrams, and [Compiler architecture: Lowered IR](internals.md#lowered-ir)
+for raw SSA loop IR.)
 
 ### 1. Causal self-attention (`O(T²)` NumPy → `O(T)` tiled kernel) {#walkthrough-attention}
 
@@ -193,15 +189,10 @@ Start from four lines of ordinary NumPy:
 @par.jit
 def causal_attention(q, k, v):
   causal = par.imap(lambda i, j: i >= j, (q.shape[0], k.shape[0]))
-  s = np.where(causal, (q @ k.T) * np.float32(0.125), np.float32(-1e9))
+  s = np.where(causal, (q @ k.T) * 0.125, -1e9)
   e = np.exp(s - np.max(s, axis=-1, keepdims=True))
   return (e / np.sum(e, axis=-1, keepdims=True)) @ v
 ```
-
-<figure markdown="span">
-  ![Causal attention compiled from 3 O(T^2) buffers to 1 tiled kernel with affine mask pruning](assets/diag-attention-tiling.svg)
-  <figcaption><strong>Figure 12.</strong> Causal attention compiled from naive NumPy into a single monoidally tiled kernel with affine tile-interval block skipping.</figcaption>
-</figure>
 
 Three general passes transform this function:
 
@@ -277,14 +268,9 @@ Parakeet Algebraic Rewrite Report for `causal_attention`
 @par.jit
 def nearest(x, y):
   delta = x[:, None, :] - y[None, :, :]
-  d2 = np.sum(delta ** np.float32(2), axis=2)
+  d2 = np.sum(delta ** 2, axis=2)
   return np.argmin(d2, axis=1)
 ```
-
-<figure markdown="span">
-  ![Exact 1-NN streams 16x128 score tiles in L1/SRAM with left-to-right ordered carry merge](assets/diag-pairwise-1nn.svg)
-  <figcaption><strong>Figure 13.</strong> Exact 1-NN pairwise fold tiling streams 16×128 score tiles in L1/SRAM with ordered carry merges, eliminating the Q×R distance matrix.</figcaption>
-</figure>
 
 [Indexification](#what-the-index-prefix-means) turns the 3D broadcast `delta`
 and squared sum `d2` directly into index expressions inside `argmin`, eliminating

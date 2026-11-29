@@ -1,25 +1,10 @@
 # Rewrite rules & thesis lineage
 
-This reference maps each algebraic rewrite to its compiler pass and shows how
-Parakeet 1.x builds on the original NYU research, first presented in a 2012
-workshop paper on parallel computing
-([*Parakeet: A Just-In-Time Parallel Accelerator for Python*](https://www.usenix.org/conference/hotpar12/workshop-program/presentation/rubinsteyn),
-USENIX Workshop on Hot Topics in Parallelism / HotPar '12) and in the
-[PyData Boston '13](https://vimeo.com/73895275) and
-[PyData NYC '13](https://vimeo.com/79556629) talks, and formalized in two NYU
-PhD theses:
-
-* **[H]** [Eric Hielscher](https://github.com/hielscher),
-  [*Locality Optimization for Data Parallel Programs*](https://cs.nyu.edu/media/publications/eric_h.pdf)
-  (NYU, 2013; [arXiv:1304.1835](https://arxiv.org/abs/1304.1835)): cache/register
-  tiling and loop interchange over operator trees.
-* **[R]** [Alex Rubinsteyn](https://rubinsteyn.com/),
-  [*Runtime Compilation of Array-Oriented Python Programs*](https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf)
-  (NYU, 2014): type specialization, data-parallel operators, and fusion rules.
-
-*(For the cohesive conceptual story behind these passes, read
-[Operators & compilation walkthrough](primitives.md) and
-[Algebraic optimization](algebra.md) first.)*
+This reference maps each algebraic rewrite to its compiler pass and notes how
+Parakeet 1.x extends the NYU theses of Eric Hielscher (`[H]`, 2013) and Alex
+Rubinsteyn (`[R]`, 2014). See [Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
+for full citations and talks, and read [Algebraic optimization](algebra.md) for
+the conceptual walkthrough.
 
 ---
 
@@ -39,10 +24,8 @@ PhD theses:
 
 ## Fusion rules {#fusion}
 
-<figure markdown="span">
-  ![Vertical, filter-reduce, and sibling fusion collapse memory passes](assets/diag-fusion.svg)
-  <figcaption><strong>Figure 1.</strong> Vertical, filter-reduce, and sibling fusion eliminate intermediate arrays and redundant DRAM passes before loop lowering.</figcaption>
-</figure>
+See [Algebraic optimization: Stage 1 fusion](algebra.md#stage-1-classical-fusion-eliminating-temporaries)
+for the memory-pass diagram; the table below gives the exact rewrite patterns.
 
 ### Producer-consumer (vertical) fusion (`[R]` Fig. 6.1)
 
@@ -50,25 +33,25 @@ PhD theses:
 <div class="pk-xform-col pk-xform-col--before" markdown>
 <div class="pk-xform-title">Chained operators <span class="pk-xform-badge">separate passes</span></div>
 
-```python
-Map(g, Map(f, X))  # np.tanh(x * a) + b
-Reduce(g, +, Map(f, X))  # np.sum(x * x)
-Scatter(+, idx, Map(f, X))  # np.bincount(idx, weights=w * s)
-Map(g, Scan(f, +, X))  # np.cumsum(x) * 2 + 1
-Reduce(g, +, Filter(p, X))  # np.sum(x[x > 0])
-Filter(q, Filter(p, X))  # x[x > 0][x[x > 0] < 1]
+```text
+Map(g, Map(f, X))            # np.tanh(x * a) + b
+Reduce(g, +, Map(f, X))      # np.sum(x * x)
+Scatter(+, idx, Map(f, X))   # np.bincount(idx, weights=w * s)
+Map(g, Scan(f, +, X))        # np.cumsum(x) * 2 + 1
+Reduce(g, +, Filter(p, X))   # np.sum(x[x > 0])
+Filter(q, Filter(p, X))      # x[x > 0][x[x > 0] < 1]
 ```
 </div>
 <div class="pk-xform-col pk-xform-col--after" markdown>
 <div class="pk-xform-title">Fused operator <span class="pk-xform-badge">1 pass · 0 temporaries</span></div>
 
-```python
-Map(g ∘ f, X)  # + affine inversion for transpose/slices
+```text
+Map(g ∘ f, X)                # + affine inversion for transpose/slices
 Reduce(g ∘ f, +, X)
 IndexScatter(+, idx, f)
-IndexScan(f, +, emit=g)  # fused into scan's emit block
-FilterReduce(g, +, p, X)  # guarded loop, no index buffer
-Filter(p ∧ q, X)  # single short-circuit compaction
+IndexScan(f, +, emit=g)      # fused into scan's emit block
+FilterReduce(g, +, p, X)     # guarded loop, no index buffer
+Filter(p ∧ q, X)             # single short-circuit compaction
 ```
 </div>
 </div>
@@ -195,30 +178,30 @@ and [Algebraic rematerialization](algebra.md#algebraic-rematerialization).
 <div class="pk-xform-col pk-xform-col--before" markdown>
 <div class="pk-xform-title">Forward operator</div>
 
-```python
-Map(f, X)  # elementwise
-Reduce(+, X)  # sum reduction
-Reduce(max, X)  # max reduction
-Reduce(*, X)  # product reduction
-Scan(+, X)  # prefix sum
-A @ B  # matrix product
-X[idx]  # gather
-par.scatter_add(n, idx, v)  # scatter-add
-np.sort(X)  # sort
+```text
+Map(f, X)                    # elementwise
+Reduce(+, X)                 # sum reduction
+Reduce(max, X)               # max reduction
+Reduce(*, X)                 # product reduction
+Scan(+, X)                   # prefix sum
+A @ B                        # matrix product
+X[idx]                       # gather
+par.scatter_add(n, idx, v)   # scatter-add
+np.sort(X)                   # sort
 ```
 </div>
 <div class="pk-xform-col pk-xform-col--after" markdown>
 <div class="pk-xform-title">Reverse adjoint given output cotangent <code>ȳ</code></div>
 
-```python
-Map(∂f / ∂x * ȳ, X)  # summed over broadcast axes
+```text
+Map((∂f/∂x) * ȳ, X)          # summed over broadcast axes
 broadcast(ȳ, X.shape)
 ȳ * (X == result) / tie_count
 zero_safe(ȳ * result / X)
 ReverseScan(+, ȳ)
 ȳ @ B.T, A.T @ ȳ
 par.scatter_add(len(X), idx, ȳ)
-ȳ[idx]  # gather
+ȳ[idx]                       # gather
 scatter(ȳ, inverse_permutation)
 ```
 </div>

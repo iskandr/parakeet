@@ -85,12 +85,7 @@ ignore = [
 "parakeet/testing_helpers.py" = ["F401", "F403"]
 
 [tool.ruff.format]
-# Fenced Python blocks in these docs hold MkDocs --8<-- include directives for source examples.
-exclude = [
-  "docs/index.md",
-  "docs/quickstart.md",
-  "docs/gallery.md",
-  "docs/gallery/nanogpt.md",
-  "docs/bioinformatics.md",
-]
+# Markdown docs contain MkDocs --8<-- include directives and intentionally aligned
+# pseudocode/example blocks that ruff format should not rewrite.
+exclude = ["docs/**"]
 quote-style = "double"

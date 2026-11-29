@@ -224,6 +224,8 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         "faiss-cpu",
         "pykeops",
         "scipy",
+        "pandas",
+        "pyarrow",
         "scikit-learn",
         "lightgbm",
         "xgboost",
@@ -286,7 +288,17 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
       )
 
     if want("scientific"):
-      sci_env = dict(env, PARAKEET_NUM_THREADS=str(eff_threads), OMP_NUM_THREADS=str(eff_threads))
+      sci_cache = pathlib.Path("/tmp/parakeet-cache-scientific")
+      if sci_cache.exists():
+        import shutil
+
+        shutil.rmtree(sci_cache, ignore_errors=True)
+      sci_env = dict(
+        env,
+        PARAKEET_NUM_THREADS=str(eff_threads),
+        OMP_NUM_THREADS=str(eff_threads),
+        PARAKEET_CACHE_DIR=str(sci_cache),
+      )
       _run(
         [
           py,
@@ -300,6 +312,34 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         cwd=repo,
         env=sci_env,
         label=f"cpu_{eff_threads}t_scientific",
+        allow_fail=True,
+      )
+
+    if want("pandas"):
+      pd_cache = pathlib.Path("/tmp/parakeet-cache-pandas")
+      if pd_cache.exists():
+        import shutil
+
+        shutil.rmtree(pd_cache, ignore_errors=True)
+      pd_env = dict(
+        env,
+        PARAKEET_NUM_THREADS=str(eff_threads),
+        OMP_NUM_THREADS=str(eff_threads),
+        PARAKEET_CACHE_DIR=str(pd_cache),
+      )
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.pandas_suite",
+          "--threads",
+          str(eff_threads),
+          "--json",
+          str(out / f"cpu_{eff_threads}t_pandas.json"),
+        ],
+        cwd=repo,
+        env=pd_env,
+        label=f"cpu_{eff_threads}t_pandas",
         allow_fail=True,
       )
 
