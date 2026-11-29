@@ -173,10 +173,11 @@ def test_pandas_live_direct_jit_and_parity():
   assert np.isclose(v, ps.var())
   assert np.isclose(sd, ps.std())
 
-  # Round-trip back to pandas (including RaggedArray & MaskedArray(RaggedArray))
+  # Round-trip back to pandas (pandas 3+ imports LargeBinary via from_arrow as bytes; pandas 2.x decodes UTF-8)
   back = ppd.to_pandas(sorted_df)
   assert isinstance(back, pd.DataFrame)
-  assert list(back["name"]) == ["dave", "bob", "alice", "frank", "carol"]
+  names_out = [v.decode("utf-8") if isinstance(v, bytes) else v for v in back["name"]]
+  assert names_out == ["dave", "bob", "alice", "frank", "carol"]
 
   # ArrowDtype ints and pd.NA string columns on pandas 2.x / 3+ (no silent float64 cast or NAType crash)
   import warnings
