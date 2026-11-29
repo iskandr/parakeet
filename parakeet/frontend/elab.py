@@ -201,6 +201,7 @@ class Frame:
   locals: frozenset
   ret: Ret = field(default_factory=Ret)
   loops: list = field(default_factory=list)
+  return_self: str | None = None
 
 
 @dataclass(eq=False)
@@ -1019,7 +1020,16 @@ class Elaborator(ArrayMixin):
 
   # ================================================================ calling
 
-  def call_user(self, fnval, args: list, kwargs: dict, node: ast.AST | None, env: dict | None = None):
+  def call_user(
+    self,
+    fnval,
+    args: list,
+    kwargs: dict,
+    node: ast.AST | None,
+    env: dict | None = None,
+    *,
+    return_self_param: bool = False,
+  ):
     if isinstance(fnval, PyFunc) and env is None:
       from ..lib.adverbs import CUSTOM_JVP_RULES, CUSTOM_VJP_RULES
 
@@ -1091,9 +1101,15 @@ class Elaborator(ArrayMixin):
     path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
     local_names = _local_names(fnode)
     sub_src = src if src.node is fnode else FunctionSource(fnode, src.filename, name)
+    return_self_name: str | None = None
+    if return_self_param:
+      all_pos = [*fnode.args.posonlyargs, *fnode.args.args]
+      if not all_pos:
+        raise self.error(UnsupportedError, "record __init__ must accept an explicit self parameter", node)
+      return_self_name = all_pos[0].arg
     frame = Frame(
             sub_src, fnode, env, lexical, cells, gl, path, self.scope, self.block,
-            len(self.block), call_loc, local_names,
+            len(self.block), call_loc, local_names, return_self=return_self_name,
         )  # fmt: skip
     facts = self.save_facts()
     self.frames.append(frame)
@@ -1102,7 +1118,9 @@ class Elaborator(ArrayMixin):
       if isinstance(fnode, ast.Lambda):
         result = self.eval(fnode.body)
       else:
-        self.exec_block(fnode.body)
+        terminated = self.exec_block(fnode.body)
+        if return_self_name is not None and not terminated:
+          self.exec_Return(ast.Return(value=None))
         ret = frame.ret
         if ret.target is not _MISSING:
           result = ret.target
@@ -1265,6 +1283,8 @@ class Elaborator(ArrayMixin):
       and (not fn.__module__.startswith("parakeet.") or getattr(fn, "__parakeet_record__", False))
     ):
       return self._construct_dataclass(fn, args, kwargs, node)
+    if isinstance(fn, type) and getattr(fn, "__parakeet_record__", False):
+      return self._construct_record_class(fn, args, kwargs, node)
     if isinstance(fn, operator.itemgetter):
       if len(args) != 1 or kwargs:
         raise self.error(TypeInferenceError, "itemgetter expected 1 positional argument", node)
@@ -1312,6 +1332,8 @@ class Elaborator(ArrayMixin):
         if kwargs:
           raise self.error(UnsupportedError, f"str.{fn.name}() keyword arguments are not supported", node)
         res = getattr(fn.obj, fn.name)(*_s_args)
+        if isinstance(res, bytes):
+          return self.lift(res)
         if isinstance(res, list):
           return tuple(res)
         if isinstance(res, bool):
@@ -1364,6 +1386,23 @@ class Elaborator(ArrayMixin):
     if isinstance(fn, (Expr, ArrayVal, tuple)) or fn is None:
       raise self.error(TypeInferenceError, f"{describe(fn)} is not callable", node)
     raise self.error(UnsupportedError, lib.unsupported_message(fn), node)
+
+  def _construct_record_class(self, cls: type, args: list, kwargs: dict, node):
+    """Construct a non-dataclass ``@par.record`` / ``par.nn.Module`` object via its ``__init__``."""
+    init_fn = None
+    for base in cls.__mro__:
+      if base is object:
+        break
+      cand = inspect.getattr_static(base, "__init__", None)
+      if isinstance(cand, pytypes.FunctionType):
+        init_fn = cand
+        break
+    inst = Record(cls, ()).build([])
+    if init_fn is None:
+      if args or kwargs:
+        raise self.error(TypeInferenceError, f"{cls.__name__}() takes no arguments", node)
+      return inst
+    return self.call_user(self.lift(init_fn), [inst, *args], kwargs, node, return_self_param=True)
 
   def _construct_dataclass(self, cls: type, args: list, kwargs: dict, node):
     if hasattr(cls, "__post_init__"):
@@ -1517,7 +1556,9 @@ class Elaborator(ArrayMixin):
       cur = cur.value
     if not isinstance(cur, ast.Name):
       raise self.error(
-        UnsupportedError, "assigning to attributes is only supported on local dataclass variables", target
+        UnsupportedError,
+        "assigning to attributes is only supported on local dataclass or @par.record variables",
+        target,
       )
     attrs.reverse()
     root_name = cur.id
@@ -1525,13 +1566,19 @@ class Elaborator(ArrayMixin):
 
     def _rebuild(obj, path: list[str], new_leaf):
       rec = record_type(obj)
-      if rec is None or not is_dataclass(rec.cls):
+      is_user_record = (
+        rec is not None
+        and getattr(rec.cls, "__parakeet_record__", False)
+        and not is_dataclass(rec.cls)
+        and not issubclass(rec.cls, tuple)
+      )
+      if rec is None or (not is_dataclass(rec.cls) and not is_user_record):
         raise self.error(
           TypeInferenceError,
-          f"cannot assign to attribute {path[0]!r} of {describe(obj)}; attribute assignment is supported on non-frozen dataclasses",
+          f"cannot assign to attribute {path[0]!r} of {describe(obj)}; attribute assignment is supported on non-frozen dataclasses and @par.record objects",
           target,
         )
-      if rec.cls.__dataclass_params__.frozen:
+      if is_dataclass(rec.cls) and rec.cls.__dataclass_params__.frozen:
         raise self.error(
           TypeInferenceError,
           f"cannot assign to field {path[0]!r} of frozen dataclass {rec.cls.__name__}",
@@ -1539,6 +1586,9 @@ class Elaborator(ArrayMixin):
         )
       fname = path[0]
       if fname not in rec.names:
+        if is_user_record and len(path) == 1:
+          new_rec = Record(rec.cls, rec.names + (fname,))
+          return new_rec.build([*(getattr(obj, n) for n in rec.names), new_leaf])
         raise self.error(TypeInferenceError, f"{rec.cls.__name__} has no field {fname!r}", target)
       updated = new_leaf if len(path) == 1 else _rebuild(getattr(obj, fname), path[1:], new_leaf)
       vals = [updated if n == fname else getattr(obj, n) for n in rec.names]
@@ -3193,6 +3243,10 @@ class Elaborator(ArrayMixin):
   def exec_Return(self, node: ast.Return) -> bool:
     v = self.eval(node.value) if node.value is not None else None
     fr = self.frame
+    if fr.return_self is not None:
+      if v is not None:
+        raise self.error(TypeInferenceError, "__init__() should return None", node)
+      v = fr.env[fr.return_self]
     ret = fr.ret
     if self.block is fr.entry_block and not fr.loops and ret.target is _MISSING:
       ret.value, ret.done = v, True
@@ -4070,7 +4124,19 @@ class Elaborator(ArrayMixin):
     if record is not None:
       raise self.error(TypeInferenceError, f"unsupported record attribute {name!r}", node)
     if isinstance(obj, str):
-      if name in ("startswith", "endswith", "lower", "upper", "strip", "lstrip", "rstrip", "replace", "split", "join"):
+      if name in (
+        "startswith",
+        "endswith",
+        "lower",
+        "upper",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "replace",
+        "split",
+        "join",
+        "encode",
+      ):
         return BoundMethod(obj, name)
       raise self.error(TypeInferenceError, f"str has no supported attribute {name!r}", node)
     if isinstance(obj, (ListVal, VecVal, FixedListVal)):

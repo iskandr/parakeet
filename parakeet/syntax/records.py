@@ -266,5 +266,15 @@ def record_type(obj):
   ):
     return Record(cls, tuple(f.name for f in fields(obj)))
   if not isinstance(obj, type) and getattr(cls, "__parakeet_record__", False):
-    return Record(cls, tuple(obj.__dict__.keys()))
+    if hasattr(obj, "__dict__"):
+      return Record(cls, tuple(obj.__dict__.keys()))
+    names: list[str] = []
+    for base in cls.__mro__:
+      slots = base.__dict__.get("__slots__", ())
+      if isinstance(slots, str):
+        slots = (slots,)
+      for s in slots:
+        if s not in ("__dict__", "__weakref__") and s not in names and hasattr(obj, s):
+          names.append(s)
+    return Record(cls, tuple(names))
   return None

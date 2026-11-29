@@ -119,3 +119,128 @@ def test_welford_and_leftmost_argmin_folds():
   for backend in test_backends():
     np.testing.assert_allclose(variance(x, _backend=backend), np.var(x), rtol=1e-7)
     assert lowest(rows, _backend=backend) == np.argmin(keys)
+
+
+def test_par_record_object_class_construction_methods_and_grad():
+  @pk.record
+  class LinearModel:
+    def __init__(self, w, b):
+      self.w = w
+      self.b = b
+
+    @property
+    def n_features(self):
+      return len(self.w)
+
+    def scale_weights(self, alpha):
+      self.w = self.w * alpha
+      return self
+
+    def __call__(self, x):
+      return np.sum(self.w * x) + self.b
+
+  @pk.jit
+  def build_and_eval(w, b, x, alpha):
+    m = LinearModel(w, b)
+    m = m.scale_weights(alpha)
+    return m, m(x), m.n_features
+
+  w = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+  x = np.array([4.0, 5.0, 6.0], dtype=np.float64)
+  m_out, pred, nf = build_and_eval(w, 0.5, x, 2.0)
+  assert isinstance(m_out, LinearModel)
+  np.testing.assert_allclose(m_out.w, [2.0, 4.0, 6.0])
+  assert np.isclose(m_out.b, 0.5)
+  assert np.isclose(pred, 2.0 * 4.0 + 4.0 * 5.0 + 6.0 * 6.0 + 0.5)
+  assert nf == 3
+
+  # Passing a Python-constructed @pk.record instance into @pk.jit and differentiating
+  def loss(w_in):
+    m = LinearModel(w_in, 1.0)
+    m = m.scale_weights(3.0)
+    return m(x) ** 2
+
+  g = pk.grad(loss)(w)
+  # d/dw (3 * dot(w, x) + 1)^2 = 2 * (3 * dot(w, x) + 1) * 3 * x
+  expected_g = 2.0 * (3.0 * float(np.dot(w, x)) + 1.0) * 3.0 * x
+  np.testing.assert_allclose(g, expected_g)
+
+  # Passing an already-constructed instance in and rebinding an attribute inside @pk.jit
+  @pk.jit
+  def shift_bias(model, delta):
+    model.b = model.b + delta
+    return model
+
+  m_shifted = shift_bias(LinearModel(w, 2.0), 5.0)
+  assert isinstance(m_shifted, LinearModel)
+  assert np.isclose(m_shifted.b, 7.0)
+  np.testing.assert_allclose(m_shifted.w, w)
+
+
+def test_par_record_init_early_return_posonly_and_slots():
+  @pk.record
+  class EarlyRetBoth:
+    def __init__(self, x):
+      self.x = x
+      if x > 0.0:
+        self.x = x * 2.0
+        return
+      else:
+        self.x = 0.0
+        return
+
+  @pk.record
+  class EarlyRetOne:
+    def __init__(self, x):
+      self.x = 0.0
+      if x < 0.0:
+        self.x = 42.0
+        return
+      self.x = x * 2.0
+
+  @pk.record
+  class PosOnlySelf:
+    def __init__(self, /, x):
+      self.x = x + 1.0
+
+  @pk.record
+  class SlottedRec:
+    __slots__ = ("a", "b")
+
+    def __init__(self, a, b):
+      self.a = a
+      self.b = b
+
+  @pk.jit
+  def check_all(x):
+    r1 = EarlyRetBoth(x)
+    r2 = EarlyRetOne(x)
+    r3 = PosOnlySelf(x)
+    r4 = SlottedRec(x, x + 2.0)
+    return r1.x, r2.x, r3.x, r4.a + r4.b
+
+  assert check_all(3.0) == (6.0, 6.0, 4.0, 8.0)
+  assert check_all(-3.0) == (0.0, 42.0, -2.0, -4.0)
+
+  # Passing a Python-constructed __slots__ @pk.record into @pk.jit
+  @pk.jit
+  def read_slotted(r):
+    return r.a * r.b
+
+  assert np.isclose(read_slotted(SlottedRec(3.0, 4.0)), 12.0)
+
+  # Returning a non-None value from __init__ must raise TypeInferenceError
+  @pk.record
+  class BadInit:
+    def __init__(self, x):
+      self.x = x
+      return 42
+
+  @pk.jit
+  def make_bad(x):
+    return BadInit(x)
+
+  import pytest
+
+  with pytest.raises(pk.TypeInferenceError):
+    make_bad(1.0)

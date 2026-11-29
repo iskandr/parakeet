@@ -42,7 +42,7 @@ Parakeet's best style so wins and gaps are equally visible:
 | [32-core CPU arrays &amp; trees](#multi-core-cpu-workloads-32-core-cpu) | Faiss 1-NN (`0.648 ms`), Numba split (`0.139 ms`), XGBoost trees (`4.74–4.76 ms`) | RBF **2.93 ms** (leads), 1-NN `1.37 ms`, trees `8.80–16.55 ms` | Leads RBF; 4.6–7.6× faster than scikit-learn HistGB, behind XGBoost and LightGBM |
 | [Scientific suite (32-core CPU)](#scientific-computing-numba-benchmark-suite-32-core-cpu) | Numba parallel leads 4/6 (BS `3.50`, N-body `2.18`, Jacobi `2.14`, K-means `10.69 ms`) | Leads 2/6: Mandelbrot **4.33 ms**, EMA **17.66 ms** | Compiles 1.6–6.0× faster than Numba; on 24-core Colab EPYC, Parakeet leads 4/6 (Mandelbrot, N-body, EMA, K-means) |
 | [Bioinformatics (32-core CPU)](#bioinformatics-and-structural-biology-32-core-cpu) | Numba parallel leads 4/6 (Myers `0.273`, Gotoh `0.762`, Tanimoto `2.37`, pileup `9.53 ms`) | Kabsch **1.33 ms**, RNA pseudoalign **1.64 ms** | Faster than `rapidfuzz`, `edlib`, `parasail`, `RDKit`, `Biotite`, and PyTorch SVD; compiles 2.3–11.4× faster than parallel Numba |
-| [Tabular / pandas (Colab 24T &amp; M1 Pro)](#tabular-pandas-and-idiomatic-python-styles) | Eager pandas: GroupBy `15.9` / `7.54`, Join `15.3` / `8.14`, TS `45.6` / `31.2 ms` | GroupBy **2.05–7.97** / **1.46–4.10**, Join **9.17** / **6.79**, TS **3.32** / **1.92 ms** | Multi-core compiled `parakeet.pandas` and direct `pd.DataFrame`/`pd.Series` ingest vs. single-threaded eager pandas |
+| [Tabular / pandas &amp; `@par.record` (Colab 24T &amp; M1 Pro)](#tabular-pandas-and-idiomatic-python-styles) | Eager pandas leads Multi-Key GroupBy (`24.54` / `11.09 ms`); GroupBy `15.97` / `7.34`, TS `42.72` / `31.07`, `.str` PyArrow `16.98` / `13.54 ms` | Leads 10/11: GroupBy **1.98–8.14** / **1.36–3.89**, TS **1.74** / **1.95**, `.str` **1.15** / **0.958**, `@par.record` **0.319** / **0.163 ms** | Multi-core compiled `parakeet.pandas` and direct `pd.DataFrame`/`pd.Series` ingest vs. single-threaded eager pandas |
 
 ### On this page
 
@@ -402,41 +402,79 @@ EPYC 7B13** (`pandas 2.2.3`, Numba installed) and an **Apple M1 Pro** (10 cores,
    comprehension (`_comp`), explicit parallel operators (`_par`),
    `parakeet.scipy.signal.lfilter` (`_scipy`), or a plain `for` loop (`_loop`).
 
-### Tabular / pandas and Pythonic DNA filtering
+### Tabular / pandas, `@par.record` objects, and Pythonic DNA filtering
+
+Measured on both a **24-core Colab AMD EPYC 7B13** (24 threads, pandas 2.2.3 +
+PyArrow) and an **Apple M1 Pro** (10 threads, pandas 2.3.3 + PyArrow) across 11
+workloads in [`benchmarks/pandas_suite.py`](https://github.com/iskandr/parakeet/blob/master/benchmarks/pandas_suite.py).
+All Parakeet arms compile pure-Python `parakeet.pandas` and `@par.record`
+classes onto core array primitives; direct `pd.DataFrame` and `pd.Series` arms
+include per-call boundary conversion. Eager `pandas` leads on two-key GroupBy
+via its C hash table (and beats the direct `pd.DataFrame` ingest arm on M1 Pro
+Left Join and `merge_asof`); `parakeet.pandas` leads on single-key GroupBy,
+joins, time-series windows, string `.str` ops, cleaning/ranking, `cut` binning,
+`@par.record` objects, and GC-content.
 
 <figure markdown="span">
-  ![Filter and GroupBy 4-agg latency on Apple M1 Pro](assets/bench-pandas-groupby-m1pro.svg)
-  <figcaption><strong>Figure 31.</strong> Filter + GroupBy 4-agg (500,000 rows, 64 groups: sum, mean, std, count) on Apple M1 Pro (10 cores). Dynamic <code>groupby("dept")</code> runs in 4.10 ms (<code>parakeet.pandas</code>) and 5.85 ms (direct <code>pd.DataFrame</code>) vs. 7.54 ms in eager pandas; dense integer-code <code>groupby("dept", 64)</code> reaches 1.46 ms (0.917 ms in NumPy + scatter).</figcaption>
+  ![Filter and GroupBy 4-agg latency on 24-core EPYC](assets/bench-pandas-groupby-epyc24.svg)
+  <figcaption><strong>Figure 31.</strong> Filter + GroupBy 4-agg (500,000 rows, 64 groups: sum, mean, std, count) on 24-core Colab EPYC. NumPy + scatter leads (1.37 ms), followed by dense <code>groupby("dept", 64)</code> (1.98 ms) and <code>SeriesGroupBy .agg</code> (2.08 ms); dynamic <code>groupby("dept")</code> runs in 8.14 ms (10.28 ms via direct <code>pd.DataFrame</code>) vs. 15.97 ms in eager pandas.</figcaption>
 </figure>
 
 <figure markdown="span">
-  ![Left Join, Sort, and Top-50 latency on Apple M1 Pro](assets/bench-pandas-join-m1pro.svg)
-  <figcaption><strong>Figure 32.</strong> Keyed left join + computed column + top-50 (200,000 fact rows joined to 1,024 dimension rows with a variable-length string column) on Apple M1 Pro. <code>parakeet.pandas</code> (6.79 ms) and direct <code>pd.DataFrame</code> (7.75 ms) finish slightly ahead of eager pandas (8.14 ms).</figcaption>
+  ![Multi-key GroupBy latency on 24-core EPYC](assets/bench-pandas-multikey-epyc24.svg)
+  <figcaption><strong>Figure 32.</strong> Multi-key GroupBy (<code>df.groupby(["dept", "region"]).agg(...)</code>, 500,000 rows, 512 groups) on 24-core Colab EPYC. Eager pandas leads (24.54 ms) via its C hash table, ahead of Parakeet's sort-based radix encoding (26.11 ms in <code>parakeet.pandas</code>, 30.90 ms via direct <code>pd.DataFrame</code>).</figcaption>
 </figure>
 
 <figure markdown="span">
-  ![Time-series feature pipeline latency on Apple M1 Pro](assets/bench-pandas-timeseries-m1pro.svg)
-  <figcaption><strong>Figure 33.</strong> Time-series feature pipeline (500,000 rows: <code>rolling(20).mean()</code>, <code>ewm(alpha=0.1).mean()</code>, <code>pct_change(1)</code>, and <code>isin({100.0, 105.0, 110.0})</code>) on Apple M1 Pro. Direct <code>pd.Series</code> (1.92 ms) and <code>parakeet.pandas</code> (2.27 ms) run 13.7–16.2× faster than eager pandas (31.2 ms) via parallel per-window maps and parallel affine EWM scans.</figcaption>
+  ![merge_asof backward join latency on 24-core EPYC](assets/bench-pandas-asof-epyc24.svg)
+  <figcaption><strong>Figure 33.</strong> Time-series <code>merge_asof(..., direction="backward")</code> + slippage calculation (200,000 trades × 200,000 quotes) on 24-core Colab EPYC. <code>parakeet.pandas</code> leads (2.39 ms), followed by direct <code>pd.DataFrame</code> (4.46 ms) and eager <code>pd.merge_asof</code> (5.34 ms).</figcaption>
 </figure>
 
 <figure markdown="span">
-  ![Idiomatic GC-content latency on Apple M1 Pro](assets/bench-pandas-gc-m1pro.svg)
-  <figcaption><strong>Figure 34.</strong> DNA GC-content over 10,000,000 bases on Apple M1 Pro. A compiled 1T loop (1.73 ms), a 256-byte <code>par.Alphabet</code> lookup table (1.77 ms), and a Python set comprehension (<code>[ch in {"G", "C"} for ch in seq]</code>, 2.07 ms) all run 3.0–3.6× faster than NumPy broadcasting (6.28 ms).</figcaption>
+  ![EWM mean/std and expanding windows latency on 24-core EPYC](assets/bench-pandas-ewm-epyc24.svg)
+  <figcaption><strong>Figure 34.</strong> <code>ewm(span=19).mean()</code>, <code>ewm(span=19).std()</code>, <code>expanding().mean()</code>, and <code>expanding().max()</code> (500,000 rows) on 24-core Colab EPYC. Direct <code>pd.Series</code> (4.03 ms) and <code>parakeet.pandas</code> (4.03 ms) run 6.4× faster than eager pandas (25.77 ms).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![String .str pipeline latency on 24-core EPYC](assets/bench-pandas-str-epyc24.svg)
+  <figcaption><strong>Figure 35.</strong> Vectorized string <code>.str</code> pipeline (200,000 strings: <code>len</code>, <code>startswith</code>, <code>contains</code>, <code>upper</code>) on 24-core Colab EPYC. <code>parakeet.pandas</code> (1.15 ms) and zero-copy Arrow <code>pd.Series</code> (1.33 ms) run 12.8–14.8× faster than pandas PyArrow strings (16.98 ms) and 85–99× faster than pandas Python-object strings (113.69 ms).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Clean, clip, between, and rank latency on 24-core EPYC](assets/bench-pandas-clean-rank-epyc24.svg)
+  <figcaption><strong>Figure 36.</strong> Null-aware cleaning and ranking (200,000 rows, 10% nulls: <code>ffill().fillna(0.0)</code>, <code>clip</code>, <code>between</code>, and average-tie <code>rank()</code>) on 24-core Colab EPYC. Direct nullable <code>pd.Series Float64</code> (5.80 ms) and <code>parakeet.pandas</code> (6.46 ms) run 4.1–4.5× faster than eager pandas (26.23 ms).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![cut binning and GroupBy latency on 24-core EPYC](assets/bench-pandas-cut-epyc24.svg)
+  <figcaption><strong>Figure 37.</strong> Interval binning + GroupBy (500,000 rows, 10 bins: <code>cut</code> + <code>groupby</code> mean and count) on 24-core Colab EPYC. <code>parakeet.pandas</code> (3.06 ms) and direct <code>pd.DataFrame</code> (5.13 ms) run 3.4–5.8× faster than eager <code>pd.cut</code> + <code>groupby</code> (17.70 ms).</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![@par.record Portfolio class latency on 24-core EPYC](assets/bench-pandas-record-epyc24.svg)
+  <figcaption><strong>Figure 38.</strong> Object-oriented <code>@par.record</code> <code>Portfolio</code> class (<code>__init__</code>, <code>@property</code>, methods, and attribute updates over 500,000 positions) on 24-core Colab EPYC. Compiled <code>@par.record</code> runs in 0.319 ms vs. 1.56 ms for the identical class running eagerly over NumPy arrays (4.9× faster).</figcaption>
 </figure>
 
 | Workload | Colab 24-core EPYC (`parakeet.pandas` / direct `pd` / eager `pandas`) | Apple M1 Pro 10-core (`parakeet.pandas` / direct `pd` / eager `pandas`) | Cold compile (`first_call_s`, EPYC / M1) |
 |---|---:|---:|---:|
-| Filter + GroupBy 4-Agg (`500k` rows, 64 groups) | **1.33** (NumPy) / **2.05** (dense) / 7.97 (dyn) / 11.32 (`pd.DF`) vs. 15.89 ms | **0.917** (NumPy) / 1.46 (dense) / 4.10 (dyn) / 5.85 (`pd.DF`) vs. 7.54 ms | `0.48 s` / `0.43 s` (`0.023` / `0.011 s` binary reuse on `pd.DF`) |
-| Left Join + Sort + Top-50 (`200k` rows, string col) | **9.17** / 12.30 (`pd.DF`) vs. 15.33 ms | **6.79** / 7.75 (`pd.DF`) vs. 8.14 ms | `0.67 s` / `0.49 s` (`0.59` / `0.44 s` on `pd.DF`) |
-| Time-Series Rolling + EWM + Returns (`500k` rows) | **3.32** (`pd.Series`) / 3.33 vs. 45.56 ms | **1.92** (`pd.Series`) / 2.27 vs. 31.23 ms | `0.27 s` / `0.35 s` (`0.003` / `0.002 s` binary reuse on `pd.Series`) |
-| Idiomatic GC-Content (`10M` DNA bases) | **0.726** (`Alphabet`) / 2.47 (set comp) / 2.56 (1T) vs. 8.34 ms (`NumPy`) | **1.73** (1T) / 1.77 (`Alphabet`) / 2.07 (set comp) vs. 6.28 ms (`NumPy`) | `0.09–0.11 s` / `0.26–0.29 s` |
+| Filter + GroupBy 4-Agg (`500k` rows, 64 groups) | **1.37** (NumPy) / 1.98 (dense) / 2.08 (`SeriesGB`) / 8.14 (dyn) / 10.28 (`pd.DF`) vs. 15.97 ms | **0.885** (NumPy) / 1.36 (dense) / 1.43 (`SeriesGB`) / 3.89 (dyn) / 6.24 (`pd.DF`) vs. 7.34 ms | `0.35–0.50 s` / `0.38–1.40 s` |
+| Multi-Key GroupBy (`500k` rows, 512 groups) | 26.11 / 30.90 (`pd.DF`) vs. **24.54 ms** (`pandas`) | 11.46 / 14.39 (`pd.DF`) vs. **11.09 ms** (`pandas`) | `0.49 s` / `0.45 s` (`0.033` / `0.015 s` hit on `pd.DF`) |
+| Left Join + Sort + Top-50 (`200k` rows, string col) | **9.68** / 11.08 (`pd.DF`) vs. 13.18 ms | **7.05** / 11.87 (`pd.DF`) vs. 10.69 ms | `0.71 s` / `0.55 s` (`0.58` / `0.48 s` on `pd.DF`) |
+| `merge_asof` Backward Join (`200k × 200k`) | **2.39** / 4.46 (`pd.DF`) vs. 5.34 ms | **3.40** / 4.90 (`pd.DF`) vs. 3.93 ms | `0.22 s` / `0.42 s` (`0.005` / `0.006 s` hit on `pd.DF`) |
+| Time-Series Rolling + EWM + Returns (`500k` rows) | **1.74** / 1.76 (`pd.Series`) vs. 42.72 ms | 2.02 / **1.95** (`pd.Series`) vs. 31.07 ms | `0.31 s` / `0.39 s` (`0.002` / `0.002 s` hit) |
+| EWM(`span=19`) Mean/Std + Expanding (`500k` rows) | 4.03 / **4.03** (`pd.Series`) vs. 25.77 ms | 4.44 / **4.11** (`pd.Series`) vs. 21.61 ms | `0.30 s` / `0.38 s` (`0.004` / `0.004 s` hit) |
+| String `.str` Pipeline (`200k` rows, 4 ops) | **1.15** / 1.33 (`pd Arrow`) vs. 16.98 (`pyarrow`) / 113.69 ms (`obj`) | **0.958** / 1.11 (`pd Arrow`) vs. 13.54 (`pyarrow`) / 84.59 ms (`obj`) | `0.27 s` / `0.40 s` (`0.002` / `0.001 s` hit) |
+| Clean + Clip + Between + Rank (`200k`, 10% nulls) | 6.46 / **5.80** (`pd Float64`) vs. 26.23 ms | **3.46** / 3.59 (`pd Float64`) vs. 18.90 ms | `0.36 s` / `0.40 s` (`0.006` / `0.004 s` hit) |
+| `cut` Binning + GroupBy (`500k` rows, 10 bins) | **3.06** / 5.13 (`pd.DF`) vs. 17.70 ms | **3.25** / 5.52 (`pd.DF`) vs. 15.79 ms | `0.26 s` / `0.35 s` (`0.006` / `0.006 s` hit) |
+| `@par.record` Portfolio Class (`500k` positions) | **0.319 ms** (`@par.record`) vs. 1.56 ms (`Python + NumPy`) | **0.163 ms** (`@par.record`) vs. 1.60 ms (`Python + NumPy`) | `0.14 s` / `0.31 s` |
+| Idiomatic GC-Content (`10M` DNA bases) | **0.721** (`Alphabet`) / 2.40 (set comp) / 2.56 (1T) vs. 6.01 ms (`NumPy`) | **1.60** (set comp) / 1.62 (`Alphabet`) / 2.45 (1T) vs. 6.45 ms (`NumPy`) | `0.09–0.12 s` / `0.30–0.31 s` |
 
-On GroupBy (`0.011–0.023 s`) and time series (`0.002–0.003 s`), passing a real
-`pandas.DataFrame` or `pandas.Series` reuses the compiled binary from
-`parakeet.pandas` without recompiling. On the left join, the pandas object
-string column imports via Arrow with `int32` offsets while
-`RaggedArray.from_sequences` uses `int64` offsets, triggering one separate
-specialization (`0.44–0.59 s`).
+On GroupBy, `merge_asof`, time series, string Arrow `Series`, cleaning/ranking,
+and `cut`, passing a real `pandas.DataFrame` or `pandas.Series` reuses the
+compiled binary from `parakeet.pandas` in `0.001–0.033 s` without recompiling.
+On the left join, the pandas object string column imports via Arrow with
+`int32` offsets while `RaggedArray.from_sequences` uses `int64` offsets,
+triggering one separate specialization (`0.48–0.58 s`).
 
 ### How coding style affects speed (24-core Colab EPYC &amp; Apple M1 Pro)
 
@@ -510,27 +548,27 @@ Three architectural properties dominate cold compile latency:
 
 <figure markdown="span">
   ![Cold compile time on NVIDIA A100 for small nanoGPT](assets/bench-compile-nanogpt-small-a100.svg)
-  <figcaption><strong>Figure 35.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
+  <figcaption><strong>Figure 39.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time on NVIDIA A100 for medium nanoGPT](assets/bench-compile-nanogpt-med-a100.svg)
-  <figcaption><strong>Figure 36.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
+  <figcaption><strong>Figure 40.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time and shape reuse on 32-core CPU array kernels](assets/bench-compile-cpu32-array.svg)
-  <figcaption><strong>Figure 37.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
+  <figcaption><strong>Figure 41.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time on 32-core CPU scientific suite](assets/bench-compile-cpu32-scientific.svg)
-  <figcaption><strong>Figure 38.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
+  <figcaption><strong>Figure 42.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time on 32-core CPU bioinformatics suite](assets/bench-compile-cpu32-bio.svg)
-  <figcaption><strong>Figure 39.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
+  <figcaption><strong>Figure 43.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
 </figure>
 
 | Suite &amp; Workload | Parakeet cold compile | Comparator cold compile | Warmed speedup / tradeoff |
@@ -582,8 +620,9 @@ Three architectural properties dominate cold compile latency:
   call `groupby("dept")` to discover and sort unique keys dynamically just like
   pandas, whereas `Parakeet (pandas, dense keys)` (`groupby("dept", 64)`) and
   `Parakeet (NumPy + scatter)` take advantage of known dense `0..63` codes (and
-  `df[df["active"]]` filters all three columns while the NumPy + scatter arm
-  filters only `dept` and `salary`).
+  similarly `cut_groupby_500k` passes known `n_groups=10` for the 10-bin `cut`
+  output while pandas runs dynamic `groupby(b)`; `df[df["active"]]` filters all
+  three columns while the NumPy + scatter arm filters only `dept` and `salary`).
 * On Gotoh alignment, Biopython `PairwiseAligner.score()` and the Numba parallel
   arm compute scores only, whereas Parakeet's `gotoh_global_align`, Biotite
   `align_optimal`, and `parasail.nw_trace_striped_16` compute full traceback

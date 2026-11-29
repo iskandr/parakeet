@@ -1,13 +1,21 @@
-"""Tabular / pandas and Pythonic-idiom benchmark suite for Parakeet.
+"""Tabular / pandas, @par.record object, and Pythonic-idiom benchmark suite for Parakeet.
 
 Compares idiomatic Parakeet ``@par.jit`` pipelines (taking real ``pandas.DataFrame``
-and ``pandas.Series`` objects directly via ``parakeet.pandas`` / ``parakeet.arrow``)
-against eager ``pandas`` and ``NumPy`` across four realistic workloads:
+and ``pandas.Series`` objects directly via ``parakeet.pandas`` / ``parakeet.arrow``,
+as well as user-defined ``@par.record`` classes) against eager ``pandas`` and
+``NumPy`` across eleven realistic workloads:
 
-1. Filter + GroupBy multi-agg (500,000 rows, 64 groups: fused single-pass ``IndexScatter``)
-2. Keyed Left Join + Sort + Top-K (200,000 rows, 1,024 dim rows, with string payload)
-3. Time-series feature pipeline: rolling mean + EWM + pct_change + isin (500,000 rows)
-4. Idiomatic Pythonic GC-content & sequence filter (``ch in {"G", "C"}`` vs. ``par.Alphabet``)
+1. Filter + GroupBy 4-Agg (500,000 rows, 64 groups: fused single-pass ``IndexScatter``)
+2. Multi-Key GroupBy (500,000 rows, 64 x 8 = 512 groups)
+3. Keyed Left Join + Sort + Top-50 (200,000 rows, 1,024 dim rows, with string payload)
+4. Time-Series ``merge_asof`` backward join (200,000 trades x 200,000 quotes)
+5. Time-Series Rolling(20) + EWM + Returns + isin (500,000 rows)
+6. EWM(span=19) Mean & Std + Expanding Mean & Max (500,000 rows)
+7. String ``.str`` Pipeline: len, startswith, contains, upper (200,000 strings)
+8. Cleaning & Ranking: ffill + clip + between + rank (200,000 rows, 10% nulls)
+9. Binning + GroupBy: ``cut`` + GroupBy mean & count (500,000 rows, 10 bins)
+10. Object-Oriented ``@par.record`` Portfolio Valuation (500,000 positions)
+11. Idiomatic Pythonic GC-content (``ch in {"G", "C"}`` vs. ``par.Alphabet``)
 
 Run::
 
@@ -26,6 +34,7 @@ import time
 import numpy as np
 
 import parakeet as par
+import parakeet.arrow as pa_pk
 import parakeet.pandas as ppd
 
 # ---------------------------------------------------------------------------
@@ -62,6 +71,12 @@ def groupby_agg_pandas_dynamic(df):
 
 
 @par.jit
+def groupby_series_agg_pandas(df):
+  kept = df[df["active"]]
+  return kept.groupby("dept", 64)["salary"].agg(["sum", "mean", "std", "count"])
+
+
+@par.jit
 def groupby_agg_numpy(dept, salary, active):
   k = dept[active]
   s = salary[active]
@@ -76,7 +91,17 @@ def groupby_agg_numpy(dept, salary, active):
 
 
 # ---------------------------------------------------------------------------
-# 2. Keyed Left Join + Sort + Top-K (including RaggedArray string payload)
+# 2. Multi-Key GroupBy (dept x region -> sum, mean, count)
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def multikey_groupby_pandas(df):
+  return df.groupby(["dept", "region"]).agg({"salary": ["sum", "mean", "count"]})
+
+
+# ---------------------------------------------------------------------------
+# 3. Keyed Left Join + Sort + Top-K (including RaggedArray string payload)
 # ---------------------------------------------------------------------------
 
 
@@ -88,7 +113,19 @@ def join_sort_topk_pandas(orders, depts):
 
 
 # ---------------------------------------------------------------------------
-# 3. Time-series feature pipeline (rolling + EWM parallel scan + pct_change + isin)
+# 4. Time-Series merge_asof (backward quote lookup for sorted trades)
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def merge_asof_pandas(trades, quotes):
+  joined = ppd.merge_asof(trades, quotes, on="ts", direction="backward")
+  slippage = joined["trade_px"] - joined["quote_px"]
+  return joined.assign(slippage=slippage)
+
+
+# ---------------------------------------------------------------------------
+# 5. Time-series feature pipeline (rolling + EWM parallel scan + pct_change + isin)
 # ---------------------------------------------------------------------------
 
 
@@ -102,7 +139,104 @@ def timeseries_features_pandas(s):
 
 
 # ---------------------------------------------------------------------------
-# 4. Idiomatic Pythonic GC-content (set literal vs. Alphabet vs. NumPy)
+# 6. EWM(span=19) mean/std + Expanding mean/max
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def ewm_expanding_pandas(s):
+  ewm = s.ewm(span=19)
+  exp = s.expanding()
+  return ewm.mean(), ewm.std(), exp.mean(), exp.max()
+
+
+# ---------------------------------------------------------------------------
+# 7. Vectorized String .str pipeline
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def string_ops_pandas(s):
+  lengths = s.str.len()
+  is_dept = s.str.startswith("dept_")
+  has_04 = s.str.contains("04")
+  upper = s.str.upper()
+  return lengths, is_dept, has_04, upper
+
+
+# ---------------------------------------------------------------------------
+# 8. Cleaning, Masking & Ranking (ffill + clip + between + rank)
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def clean_rank_pandas(s):
+  filled = s.ffill().fillna(0.0)
+  clipped = filled.clip(lower=-3.0, upper=3.0)
+  in_band = clipped.between(-1.0, 1.0)
+  ranks = clipped.rank()
+  return clipped, in_band, ranks
+
+
+# ---------------------------------------------------------------------------
+# 9. Binning (cut) + GroupBy aggregation
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def cut_groupby_pandas(df, bins):
+  b = ppd.cut(df["score"], bins)
+  tagged = df.assign(bin=b)
+  gb = tagged.groupby("bin", 10)
+  return gb.agg({"avg_sal": ("salary", "mean"), "n": ("salary", "count")})
+
+
+# ---------------------------------------------------------------------------
+# 10. Object-Oriented @par.record Portfolio Valuation
+# ---------------------------------------------------------------------------
+
+
+@par.record
+class Portfolio:
+  """Regular Python class compiled directly by Parakeet via ``@par.record``."""
+
+  def __init__(self, shares, entry_px, live_px, fee_rate):
+    self.shares = shares
+    self.entry_px = entry_px
+    self.live_px = live_px
+    self.fee_rate = fee_rate
+
+  @property
+  def notional(self):
+    return self.shares * self.live_px
+
+  def net_pnl(self):
+    gross = self.shares * (self.live_px - self.entry_px)
+    fees = np.abs(self.notional) * self.fee_rate
+    return gross - fees
+
+  def rebalance(self, scale):
+    self.shares = self.shares * scale
+    return self
+
+
+@par.jit
+def portfolio_eval_record(shares, entry_px, live_px, fee_rate, scale):
+  p = Portfolio(shares, entry_px, live_px, fee_rate)
+  pnl0 = p.net_pnl()
+  p = p.rebalance(scale)
+  return float(np.sum(pnl0)), float(np.sum(p.notional))
+
+
+def portfolio_eval_python(shares, entry_px, live_px, fee_rate, scale):
+  p = Portfolio(shares, entry_px, live_px, fee_rate)
+  pnl0 = p.net_pnl()
+  p = p.rebalance(scale)
+  return float(np.sum(pnl0)), float(np.sum(p.notional))
+
+
+# ---------------------------------------------------------------------------
+# 11. Idiomatic Pythonic GC-content (set literal vs. Alphabet vs. NumPy)
 # ---------------------------------------------------------------------------
 
 _GC_ALPHA = par.Alphabet.mask("GC")
@@ -164,9 +298,17 @@ def run_all(threads: int | None = None, repeats: int = 11) -> dict:
     pd = None
     has_pandas = False
 
+  try:
+    import pyarrow as _pa  # noqa: F401
+
+    has_pyarrow = True
+  except ImportError:
+    has_pyarrow = False
+
   # 1. Filter + GroupBy multi-agg (500,000 rows, 64 groups)
   n_gb = 500_000
   dept = rng.integers(0, 64, size=n_gb, dtype=np.int64)
+  region = rng.integers(0, 8, size=n_gb, dtype=np.int64)
   salary = rng.uniform(40_000.0, 200_000.0, size=n_gb)
   active = rng.random(n_gb) > 0.25
   pk_df = ppd.DataFrame.from_dict({"dept": dept, "salary": salary, "active": active})
@@ -180,6 +322,12 @@ def run_all(threads: int | None = None, repeats: int = 11) -> dict:
       np.testing.assert_allclose(df["sd"].values, ref_gb_box[0][2], rtol=1e-7)
       np.testing.assert_array_equal(df["n"].values, ref_gb_box[0][3])
 
+    def _chk_pk_sgb(df):
+      np.testing.assert_allclose(df["sum"].values, ref_gb_box[0][0], rtol=1e-9)
+      np.testing.assert_allclose(df["mean"].values, ref_gb_box[0][1], rtol=1e-9)
+      np.testing.assert_allclose(df["std"].values, ref_gb_box[0][2], rtol=1e-7)
+      np.testing.assert_array_equal(df["count"].values, ref_gb_box[0][3])
+
     gb_arms = {
       "Parakeet (NumPy + scatter)": _bench(
         lambda: groupby_agg_numpy(dept, salary, active),
@@ -190,6 +338,11 @@ def run_all(threads: int | None = None, repeats: int = 11) -> dict:
         lambda: groupby_agg_pandas(pk_df),
         repeats,
         check=_chk_pk_gb,
+      ),
+      "Parakeet (SeriesGroupBy .agg)": _bench(
+        lambda: groupby_series_agg_pandas(pk_df),
+        repeats,
+        check=_chk_pk_sgb,
       ),
       "Parakeet (pandas, dynamic keys)": _bench(
         lambda: groupby_agg_pandas_dynamic(pk_df),
@@ -218,7 +371,51 @@ def run_all(threads: int | None = None, repeats: int = 11) -> dict:
       gb_arms["pandas (eager)"] = _bench(_eager_pd_gb, repeats, check=_chk_pd_gb)
   workloads["groupby_500k"] = {"label": "Filter + GroupBy 4-Agg (500k rows, 64 groups)", "arms": gb_arms}
 
-  # 2. Keyed Left Join + Sort + Top-K (200,000 rows, 1,024 dim rows)
+  # 2. Multi-Key GroupBy (500,000 rows, 64 x 8 = 512 groups)
+  pk_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
+  with par.options(backend="threads", num_threads=threads):
+    ref_mk_box: list = []
+
+    def _chk_mk_ref(df):
+      ref_mk_box.append(df)
+      assert len(df) == 512
+
+    def _chk_mk_pk(df):
+      np.testing.assert_array_equal(df["dept"].values, ref_mk_box[0]["dept"].values)
+      np.testing.assert_array_equal(df["region"].values, ref_mk_box[0]["region"].values)
+      np.testing.assert_allclose(df["salary_sum"].values, ref_mk_box[0]["salary_sum"].values, rtol=1e-9)
+      np.testing.assert_allclose(df["salary_mean"].values, ref_mk_box[0]["salary_mean"].values, rtol=1e-9)
+      np.testing.assert_array_equal(df["salary_count"].values, ref_mk_box[0]["salary_count"].values)
+
+    mk_arms = {
+      "Parakeet (parakeet.pandas)": _bench(
+        lambda: multikey_groupby_pandas(pk_mk),
+        repeats,
+        check=_chk_mk_ref,
+      ),
+    }
+    if has_pandas:
+      pdf_mk = pd.DataFrame({"dept": dept, "region": region, "salary": salary})
+      mk_arms["Parakeet (direct pd.DataFrame)"] = _bench(
+        lambda: multikey_groupby_pandas(pdf_mk),
+        repeats,
+        check=_chk_mk_pk,
+      )
+
+      def _eager_pd_mk():
+        return pdf_mk.groupby(["dept", "region"])["salary"].agg(["sum", "mean", "count"]).reset_index()
+
+      def _chk_mk_pd(df):
+        np.testing.assert_array_equal(df["dept"].to_numpy(), ref_mk_box[0]["dept"].values)
+        np.testing.assert_array_equal(df["region"].to_numpy(), ref_mk_box[0]["region"].values)
+        np.testing.assert_allclose(df["sum"].to_numpy(), ref_mk_box[0]["salary_sum"].values, rtol=1e-9)
+        np.testing.assert_allclose(df["mean"].to_numpy(), ref_mk_box[0]["salary_mean"].values, rtol=1e-9)
+        np.testing.assert_array_equal(df["count"].to_numpy(), ref_mk_box[0]["salary_count"].values)
+
+      mk_arms["pandas (eager)"] = _bench(_eager_pd_mk, repeats, check=_chk_mk_pd)
+  workloads["multikey_groupby_500k"] = {"label": "Multi-Key GroupBy (500k rows, 512 groups)", "arms": mk_arms}
+
+  # 3. Keyed Left Join + Sort + Top-K (200,000 rows, 1,024 dim rows)
   n_ord = 200_000
   ord_dept = rng.integers(0, 1024, size=n_ord, dtype=np.int64)
   ord_sal = rng.uniform(10.0, 1000.0, size=n_ord)
@@ -280,10 +477,58 @@ def run_all(threads: int | None = None, repeats: int = 11) -> dict:
       join_arms["pandas (eager)"] = _bench(_eager_pd_join, repeats, check=_chk_join_pd)
   workloads["join_topk_200k"] = {"label": "Left Join + Sort + Top-50 (200k rows, string col)", "arms": join_arms}
 
-  # 3. Time-series pipeline (500,000 rows)
+  # 4. Time-Series merge_asof (200,000 trades x 200,000 quotes)
+  n_asof = 200_000
+  q_ts = np.cumsum(rng.integers(1, 20, size=n_asof, dtype=np.int64))
+  t_ts = np.cumsum(rng.integers(1, 20, size=n_asof, dtype=np.int64))
+  q_px = 100.0 + np.cumsum(rng.standard_normal(n_asof) * 0.05)
+  t_px = 100.0 + np.cumsum(rng.standard_normal(n_asof) * 0.05)
+  pk_trades = ppd.DataFrame.from_dict({"ts": t_ts, "trade_px": t_px})
+  pk_quotes = ppd.DataFrame.from_dict({"ts": q_ts, "quote_px": q_px})
+
+  with par.options(backend="threads", num_threads=threads):
+    ref_asof_box: list = []
+
+    def _chk_asof_ref(df):
+      ref_asof_box.append(df)
+
+    def _chk_asof_pk(df):
+      np.testing.assert_array_equal(df["slippage"].values.valid, ref_asof_box[0]["slippage"].values.valid)
+      ok = df["slippage"].values.valid
+      np.testing.assert_allclose(df["slippage"].values.data[ok], ref_asof_box[0]["slippage"].values.data[ok])
+
+    asof_arms = {
+      "Parakeet (parakeet.pandas)": _bench(
+        lambda: merge_asof_pandas(pk_trades, pk_quotes),
+        repeats,
+        check=_chk_asof_ref,
+      ),
+    }
+    if has_pandas:
+      pdf_trades = pd.DataFrame({"ts": t_ts, "trade_px": t_px})
+      pdf_quotes = pd.DataFrame({"ts": q_ts, "quote_px": q_px})
+      asof_arms["Parakeet (direct pd.DataFrame)"] = _bench(
+        lambda: merge_asof_pandas(pdf_trades, pdf_quotes),
+        repeats,
+        check=_chk_asof_pk,
+      )
+
+      def _eager_pd_asof():
+        j = pd.merge_asof(pdf_trades, pdf_quotes, on="ts", direction="backward")
+        j["slippage"] = j["trade_px"] - j["quote_px"]
+        return j
+
+      def _chk_asof_pd(df):
+        ref_v = ref_asof_box[0]["slippage"].values
+        expected = np.where(ref_v.valid, ref_v.data, np.nan)
+        np.testing.assert_allclose(df["slippage"].to_numpy(), expected, equal_nan=True, rtol=1e-12)
+
+      asof_arms["pandas (eager)"] = _bench(_eager_pd_asof, repeats, check=_chk_asof_pd)
+  workloads["merge_asof_200k"] = {"label": "merge_asof Backward Join (200k x 200k)", "arms": asof_arms}
+
+  # 5. Time-series pipeline (500,000 rows)
   n_ts = 500_000
   px = 100.0 + np.cumsum(rng.standard_normal(n_ts) * 0.25)
-  # Plant exact values so isin({100.0, 105.0, 110.0}) exercises both True and False paths
   px[0::1000] = 100.0
   px[1::1000] = 105.0
   px[2::1000] = 110.0
@@ -334,7 +579,219 @@ def run_all(threads: int | None = None, repeats: int = 11) -> dict:
       ts_arms["pandas (eager)"] = _bench(_eager_pd_ts, repeats, check=_chk_ts_pd)
   workloads["timeseries_500k"] = {"label": "Time-Series Rolling + EWM + Returns (500k rows)", "arms": ts_arms}
 
-  # 4. Idiomatic Pythonic GC-content (10,000,000 bases)
+  # 6. EWM(span=19) mean/std + Expanding mean/max (500,000 rows)
+  with par.options(backend="threads", num_threads=threads):
+    ref_ee_box: list = []
+
+    def _chk_ee_ref(out):
+      ref_ee_box.append(out)
+
+    def _chk_ee_pk(out):
+      for got, ref in zip(out, ref_ee_box[0]):
+        np.testing.assert_allclose(got.values, ref.values, equal_nan=True, rtol=1e-7, atol=1e-10)
+
+    ee_arms = {
+      "Parakeet (parakeet.pandas)": _bench(
+        lambda: ewm_expanding_pandas(pk_s),
+        repeats,
+        check=_chk_ee_ref,
+      ),
+    }
+    if has_pandas:
+      ee_arms["Parakeet (direct pd.Series)"] = _bench(
+        lambda: ewm_expanding_pandas(ps),
+        repeats,
+        check=_chk_ee_pk,
+      )
+
+      def _eager_pd_ee():
+        ewm = ps.ewm(span=19, adjust=False)
+        exp = ps.expanding()
+        return ewm.mean(), ewm.std(bias=False), exp.mean(), exp.max()
+
+      def _chk_ee_pd(out):
+        for got, ref in zip(out, ref_ee_box[0]):
+          np.testing.assert_allclose(got.to_numpy(), ref.values, equal_nan=True, rtol=1e-7, atol=1e-10)
+
+      ee_arms["pandas (eager)"] = _bench(_eager_pd_ee, repeats, check=_chk_ee_pd)
+  workloads["ewm_expanding_500k"] = {"label": "EWM(span=19) Mean/Std + Expanding (500k rows)", "arms": ee_arms}
+
+  # 7. Vectorized String .str Pipeline (200,000 strings)
+  n_str = 200_000
+  vocab = [
+    f"{pfx}_{i:04d}_code" for pfx in ("dept", "sales", "ops", "eng") for i in range(256)
+  ]  # 1,024 distinct strings
+  str_idx = rng.integers(0, len(vocab), size=n_str)
+  vocab_bytes = [s.encode("utf-8") for s in vocab]
+  flat_len = np.array([len(vocab_bytes[i]) for i in str_idx], dtype=np.int64)
+  str_offs = np.empty(n_str + 1, dtype=np.int64)
+  str_offs[0] = 0
+  np.cumsum(flat_len, out=str_offs[1:])
+  str_buf = np.frombuffer(b"".join(vocab_bytes[i] for i in str_idx), dtype=np.uint8).copy()
+  pk_str = ppd.Series(par.RaggedArray(str_buf, str_offs), name="code")
+
+  with par.options(backend="threads", num_threads=threads):
+    ref_str_box: list = []
+
+    def _chk_str_ref(out):
+      ref_str_box.append(out)
+      np.testing.assert_array_equal(out[0].values, flat_len)
+
+    def _chk_str_pk(out):
+      np.testing.assert_array_equal(out[0].values, ref_str_box[0][0].values)
+      np.testing.assert_array_equal(out[1].values, ref_str_box[0][1].values)
+      np.testing.assert_array_equal(out[2].values, ref_str_box[0][2].values)
+      np.testing.assert_array_equal(out[3].values.values, ref_str_box[0][3].values.values)
+
+    str_arms = {
+      "Parakeet (parakeet.pandas)": _bench(
+        lambda: string_ops_pandas(pk_str),
+        repeats,
+        check=_chk_str_ref,
+      ),
+    }
+    if has_pandas:
+      py_strs = [vocab[i] for i in str_idx]
+      ps_obj = pd.Series(py_strs, name="code")
+
+      def _chk_str_pd(out):
+        np.testing.assert_array_equal(out[0].to_numpy(), ref_str_box[0][0].values)
+        np.testing.assert_array_equal(out[1].to_numpy(), ref_str_box[0][1].values)
+        np.testing.assert_array_equal(out[2].to_numpy(), ref_str_box[0][2].values)
+        ref_up = ref_str_box[0][3].values
+        expected_up = [bytes(ref_up[i]).decode("utf-8") for i in range(50)]
+        assert out[3].iloc[:50].tolist() == expected_up
+
+      def _eager_pd_str(ser):
+        return ser.str.len(), ser.str.startswith("dept_"), ser.str.contains("04", regex=False), ser.str.upper()
+
+      str_arms["pandas (eager, object str)"] = _bench(lambda: _eager_pd_str(ps_obj), repeats, check=_chk_str_pd)
+      if has_pyarrow:
+        ps_arrow = pd.Series(py_strs, name="code", dtype="string[pyarrow]")
+        str_arms["Parakeet (direct pd.Series Arrow)"] = _bench(
+          lambda: string_ops_pandas(ps_arrow),
+          repeats,
+          check=_chk_str_pk,
+        )
+        str_arms["pandas (eager, pyarrow str)"] = _bench(lambda: _eager_pd_str(ps_arrow), repeats, check=_chk_str_pd)
+  workloads["string_ops_200k"] = {"label": "String .str Pipeline (200k rows, 4 ops)", "arms": str_arms}
+
+  # 8. Cleaning, Masking & Ranking (200,000 rows, 10% nulls)
+  n_cln = 200_000
+  cln_raw = rng.normal(0.0, 2.0, size=n_cln)
+  cln_valid = rng.random(n_cln) > 0.10
+  cln_valid[0] = False  # exercise leading null -> fillna(0.0)
+  pk_cln = ppd.Series(pa_pk.MaskedArray(cln_raw, cln_valid), name="sig")
+
+  with par.options(backend="threads", num_threads=threads):
+    ref_cln_box: list = []
+
+    def _chk_cln_ref(out):
+      ref_cln_box.append(out)
+
+    def _chk_cln_pk(out):
+      np.testing.assert_allclose(out[0].values, ref_cln_box[0][0].values, rtol=1e-12)
+      np.testing.assert_array_equal(out[1].values, ref_cln_box[0][1].values)
+      np.testing.assert_allclose(out[2].values, ref_cln_box[0][2].values, rtol=1e-12)
+
+    cln_arms = {
+      "Parakeet (parakeet.pandas)": _bench(
+        lambda: clean_rank_pandas(pk_cln),
+        repeats,
+        check=_chk_cln_ref,
+      ),
+    }
+    if has_pandas:
+      cln_nan = np.where(cln_valid, cln_raw, np.nan)
+      ps_cln = pd.Series(cln_nan, name="sig")
+      ps_cln_masked = pd.Series(pd.array(cln_raw, dtype="Float64"), name="sig")
+      ps_cln_masked[~cln_valid] = pd.NA
+      cln_arms["Parakeet (direct pd.Series Float64)"] = _bench(
+        lambda: clean_rank_pandas(ps_cln_masked),
+        repeats,
+        check=_chk_cln_pk,
+      )
+
+      def _eager_pd_cln():
+        filled = ps_cln.ffill().fillna(0.0)
+        clipped = filled.clip(lower=-3.0, upper=3.0)
+        return clipped, clipped.between(-1.0, 1.0), clipped.rank()
+
+      def _chk_cln_pd(out):
+        np.testing.assert_allclose(out[0].to_numpy(), ref_cln_box[0][0].values, rtol=1e-12)
+        np.testing.assert_array_equal(out[1].to_numpy(), ref_cln_box[0][1].values)
+        np.testing.assert_allclose(out[2].to_numpy(), ref_cln_box[0][2].values, rtol=1e-12)
+
+      cln_arms["pandas (eager)"] = _bench(_eager_pd_cln, repeats, check=_chk_cln_pd)
+  workloads["clean_rank_200k"] = {"label": "Clean + Clip + Between + Rank (200k rows, 10% nulls)", "arms": cln_arms}
+
+  # 9. Binning (cut) + GroupBy (500,000 rows, 10 bins)
+  score = rng.uniform(0.0, 100.0, size=n_gb)
+  edges = np.linspace(0.0, 100.0, 11)
+  pk_cut_df = ppd.DataFrame.from_dict({"score": score, "salary": salary})
+
+  with par.options(backend="threads", num_threads=threads):
+    ref_cut_box: list = []
+
+    def _chk_cut_ref(df):
+      ref_cut_box.append(df)
+
+    def _chk_cut_pk(df):
+      np.testing.assert_allclose(df["avg_sal"].values, ref_cut_box[0]["avg_sal"].values, rtol=1e-9)
+      np.testing.assert_array_equal(df["n"].values, ref_cut_box[0]["n"].values)
+
+    cut_arms = {
+      "Parakeet (parakeet.pandas)": _bench(
+        lambda: cut_groupby_pandas(pk_cut_df, edges),
+        repeats,
+        check=_chk_cut_ref,
+      ),
+    }
+    if has_pandas:
+      pdf_cut = pd.DataFrame({"score": score, "salary": salary})
+      cut_arms["Parakeet (direct pd.DataFrame)"] = _bench(
+        lambda: cut_groupby_pandas(pdf_cut, edges),
+        repeats,
+        check=_chk_cut_pk,
+      )
+
+      def _eager_pd_cut():
+        b = pd.cut(pdf_cut["score"], edges, labels=False)
+        return pdf_cut.groupby(b)["salary"].agg(["mean", "count"])
+
+      def _chk_cut_pd(df):
+        np.testing.assert_allclose(df["mean"].to_numpy(), ref_cut_box[0]["avg_sal"].values, rtol=1e-9)
+        np.testing.assert_array_equal(df["count"].to_numpy(), ref_cut_box[0]["n"].values)
+
+      cut_arms["pandas (eager)"] = _bench(_eager_pd_cut, repeats, check=_chk_cut_pd)
+  workloads["cut_groupby_500k"] = {"label": "cut Binning + GroupBy (500k rows, 10 bins)", "arms": cut_arms}
+
+  # 10. Object-Oriented @par.record Portfolio Valuation (500,000 positions)
+  shares = rng.uniform(-500.0, 500.0, size=n_gb)
+  entry_px = rng.uniform(10.0, 400.0, size=n_gb)
+  live_px = entry_px * rng.uniform(0.92, 1.08, size=n_gb)
+  ref_port = portfolio_eval_python(shares, entry_px, live_px, 0.0005, 1.05)
+
+  def _chk_port(out):
+    np.testing.assert_allclose(out[0], ref_port[0], rtol=1e-9)
+    np.testing.assert_allclose(out[1], ref_port[1], rtol=1e-9)
+
+  with par.options(backend="threads", num_threads=threads):
+    port_arms = {
+      "Parakeet (@par.record class)": _bench(
+        lambda: portfolio_eval_record(shares, entry_px, live_px, 0.0005, 1.05),
+        repeats,
+        check=_chk_port,
+      ),
+      "Python class + NumPy (eager)": _bench(
+        lambda: portfolio_eval_python(shares, entry_px, live_px, 0.0005, 1.05),
+        repeats,
+        check=_chk_port,
+      ),
+    }
+  workloads["record_portfolio_500k"] = {"label": "@par.record Portfolio Class (500k positions)", "arms": port_arms}
+
+  # 11. Idiomatic Pythonic GC-content (10,000,000 bases)
   n_dna = 10_000_000
   bases = np.frombuffer(b"ACGT", dtype=np.uint8)
   seq = bases[rng.integers(0, 4, size=n_dna)]
@@ -378,7 +835,7 @@ def main():
     print(f"=== {w['label']} ===")
     for name, st in sorted(w["arms"].items(), key=lambda kv: kv[1]["median_ms"]):
       print(
-        f"  {name:32s}: median={st['median_ms']:8.3f} ms   IQR={st['iqr_ms']:6.3f} ms   first_call={st['first_call_s']:.3f}s"
+        f"  {name:35s}: median={st['median_ms']:8.3f} ms   IQR={st['iqr_ms']:6.3f} ms   first_call={st['first_call_s']:.3f}s"
       )
   if args.json:
     p = pathlib.Path(args.json)

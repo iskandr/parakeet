@@ -195,3 +195,63 @@ def test_pandas_live_direct_jit_and_parity():
   assert isinstance(str_pa_s.values, pa_pk.MaskedArray) and isinstance(str_pa_s.values.data, par.RaggedArray)
   np.testing.assert_array_equal(str_na_s.values.valid, [True, False, True])
   np.testing.assert_array_equal(str_pa_s.values.valid, [True, False, True])
+
+  # Cross-check v1.12 expanded pandas ops directly against real pandas
+  rng = np.random.default_rng(19)
+  arr = rng.normal(10.0, 3.0, size=64)
+  ps_ewm = pd.Series(arr, name="x")
+
+  @par.jit
+  def ewm_exp_check(s):
+    return (
+      s.ewm(span=9).mean().values,
+      s.ewm(span=9).var(bias=False).values,
+      s.ewm(span=9).std(bias=False).values,
+      s.expanding().mean().values,
+      s.expanding().max().values,
+    )
+
+  em, ev, es, xm, xmx = ewm_exp_check(ps_ewm)
+  np.testing.assert_allclose(em, ps_ewm.ewm(span=9, adjust=False).mean().to_numpy(), rtol=1e-10)
+  np.testing.assert_allclose(ev, ps_ewm.ewm(span=9, adjust=False).var(bias=False).to_numpy(), equal_nan=True, rtol=1e-9)
+  np.testing.assert_allclose(es, ps_ewm.ewm(span=9, adjust=False).std(bias=False).to_numpy(), equal_nan=True, rtol=1e-9)
+  np.testing.assert_allclose(xm, ps_ewm.expanding().mean().to_numpy(), rtol=1e-11)
+  np.testing.assert_allclose(xmx, ps_ewm.expanding().max().to_numpy(), rtol=1e-11)
+
+  # merge_asof, cut, rank, and multi-key groupby vs. real pandas
+  pl = pd.DataFrame({"ts": np.array([1, 5, 10, 15, 25], dtype=np.int64), "qty": np.array([1, 2, 3, 4, 5])})
+  pr = pd.DataFrame({"ts": np.array([3, 10, 20], dtype=np.int64), "px": np.array([30.0, 100.0, 200.0])})
+
+  @par.jit
+  def asof_cut_rank_mk(l_df, r_df, ties_s, mk_df, bins):
+    ab = ppd.merge_asof(l_df, r_df, on="ts", direction="backward")
+    af = ppd.merge_asof(l_df, r_df, on="ts", direction="forward")
+    an = ppd.merge_asof(l_df, r_df, on="ts", direction="nearest")
+    rnk = ties_s.rank()
+    ct = ppd.cut(ties_s, bins)
+    mk = mk_df.groupby(["dept", "region"]).agg({"salary": ["sum", "mean", "count"]})
+    return ab.table, af.table, an.table, rnk.values, ct.values, mk.table
+
+  ties_pd = pd.Series([3.0, 1.0, 2.0, 2.0, 5.0, 2.0], name="t")
+  mk_pd = pd.DataFrame(
+    {
+      "dept": np.array([2, 0, 2, 1, 0, 2], dtype=np.int64),
+      "region": np.array([10, 20, 10, 10, 10, 20], dtype=np.int64),
+      "salary": np.array([100.0, 40.0, 120.0, 60.0, 80.0, 140.0]),
+    }
+  )
+  bins = np.array([0.0, 2.0, 4.0])
+  ab_t, af_t, an_t, rnk_v, ct_v, mk_t = asof_cut_rank_mk(pl, pr, ties_pd, mk_pd, bins)
+  for direction, tbl in (("backward", ab_t), ("forward", af_t), ("nearest", an_t)):
+    ref = pd.merge_asof(pl, pr, on="ts", direction=direction)["px"].to_numpy()
+    got = np.where(tbl.columns["px"].valid, tbl.columns["px"].data, np.nan)
+    np.testing.assert_allclose(got, ref, equal_nan=True)
+  np.testing.assert_allclose(rnk_v, ties_pd.rank().to_numpy())
+  got_ct = np.where(ct_v.valid, ct_v.data.astype(np.float64), np.nan)
+  np.testing.assert_allclose(got_ct, pd.cut(ties_pd, bins, labels=False).to_numpy(), equal_nan=True)
+  ref_mk = mk_pd.groupby(["dept", "region"])["salary"].agg(["sum", "mean", "count"]).reset_index()
+  np.testing.assert_array_equal(mk_t.columns["dept"], ref_mk["dept"].to_numpy())
+  np.testing.assert_array_equal(mk_t.columns["region"], ref_mk["region"].to_numpy())
+  np.testing.assert_allclose(mk_t.columns["salary_sum"], ref_mk["sum"].to_numpy())
+  np.testing.assert_allclose(mk_t.columns["salary_mean"], ref_mk["mean"].to_numpy())
+  np.testing.assert_array_equal(mk_t.columns["salary_count"], ref_mk["count"].to_numpy())

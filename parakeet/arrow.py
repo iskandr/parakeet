@@ -435,6 +435,42 @@ class MaskedArray:
       return NotImplemented
     return MaskedArray(other / self.data, self.valid)
 
+  def __floordiv__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data // other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data // other, self.valid)
+
+  def __rfloordiv__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other // self.data, self.valid)
+
+  def __mod__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data % other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data % other, self.valid)
+
+  def __rmod__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other % self.data, self.valid)
+
+  def __pow__(self, other):
+    if isinstance(other, MaskedArray):
+      return MaskedArray(self.data**other.data, self.valid & other.valid)
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(self.data**other, self.valid)
+
+  def __rpow__(self, other):
+    if getattr(other, "__parakeet_record__", False):
+      return NotImplemented
+    return MaskedArray(other**self.data, self.valid)
+
   def __and__(self, other):
     if isinstance(other, MaskedArray):
       return MaskedArray(self.data & other.data, self.valid & other.valid)
