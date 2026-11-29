@@ -1449,6 +1449,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#diverse-algorithms-24-core-epyc-and-nvidia-a100" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diverse algorithms (24-core EPYC and NVIDIA A100)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Diverse algorithms (24-core EPYC and NVIDIA A100)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#24-core-colab-amd-epyc-all-7-algorithms-jax_platformscpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        24-core Colab AMD EPYC (all 7 algorithms, JAX_PLATFORMS=cpu)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nvidia-a100-gpu-subset-4-gpu-parallel-workloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NVIDIA A100 GPU subset (4 GPU-parallel workloads)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#cold-compile-times-first-call-vs-warmed-runtime" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2063,6 +2102,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#diverse-algorithms-24-core-epyc-and-nvidia-a100" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diverse algorithms (24-core EPYC and NVIDIA A100)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Diverse algorithms (24-core EPYC and NVIDIA A100)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#24-core-colab-amd-epyc-all-7-algorithms-jax_platformscpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        24-core Colab AMD EPYC (all 7 algorithms, JAX_PLATFORMS=cpu)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nvidia-a100-gpu-subset-4-gpu-parallel-workloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NVIDIA A100 GPU subset (4 GPU-parallel workloads)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#cold-compile-times-first-call-vs-warmed-runtime" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2232,6 +2310,12 @@ Parakeet's best style so wins and gaps are equally visible:</p>
 <td>Leads 10/11: GroupBy <strong>1.98–8.14</strong> / <strong>1.36–3.89</strong>, TS <strong>1.74</strong> / <strong>1.95</strong>, <code>.str</code> <strong>1.15</strong> / <strong>0.958</strong>, <code>@par.record</code> <strong>0.319</strong> / <strong>0.163 ms</strong></td>
 <td>Multi-core compiled <code>parakeet.pandas</code> and direct <code>pd.DataFrame</code>/<code>pd.Series</code> ingest vs. single-threaded eager pandas</td>
 </tr>
+<tr>
+<td><a href="#diverse-algorithms-24-core-epyc-and-nvidia-a100">Diverse algorithms (24-core EPYC &amp; A100)</a></td>
+<td>EPYC: Numba leads 3/7 (PageRank <code>9.61</code>, LogReg <code>22.24</code>, Lorenz <code>45.11 ms</code>), JAX leads 2/7 (Bilateral <code>1.14</code>, Sinkhorn <code>71.96 ms</code>); A100: JAX leads 3/4 (<code>0.333–8.94 ms</code>)</td>
+<td>EPYC leads 2/7: DTW <strong>2.63 ms</strong>, Viterbi <strong>5.06 ms</strong>; A100 leads Lorenz RK4 <strong>1.806 ms</strong> (Bilateral <code>0.567 ms</code>)</td>
+<td>Beats SciPy CSR (<code>5.5×</code>), <code>scikit-image</code> (<code>18.8×</code>), SciPy Sinkhorn (<code>22.2×</code>), and PyTorch on 6/7 EPYC tasks; compiles <code>3.2–7.1×</code> faster than Numba</td>
+</tr>
 </tbody>
 </table>
 <h3 id="on-this-page">On this page<a class="headerlink" href="#on-this-page" title="Permanent link">&para;</a></h3>
@@ -2252,6 +2336,7 @@ Parakeet's best style so wins and gaps are equally visible:</p>
 <li><a href="#scientific-computing-numba-benchmark-suite-32-core-cpu">Scientific computing (Numba benchmark suite)</a></li>
 <li><a href="#bioinformatics-and-structural-biology-32-core-cpu">Bioinformatics and structural biology (32-core CPU)</a></li>
 <li><a href="#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas and idiomatic Python styles</a></li>
+<li><a href="#diverse-algorithms-24-core-epyc-and-nvidia-a100">Diverse algorithms (24-core EPYC and NVIDIA A100)</a></li>
 <li><a href="#cold-compile-times-first-call-vs-warmed-runtime">Cold compile times (first call vs. warmed runtime)</a></li>
 <li><a href="#hardware-methodology-and-raw-data">Hardware, methodology, and raw data</a></li>
 </ol>
@@ -3362,6 +3447,192 @@ the 1T loop update double-buffered grids in place. On K-means, PyTorch <code>cdi
 leads on M1 Pro (<code>15.48 ms</code> vs. <code>20.70 ms</code>), while Parakeet leads on 24-core
 Colab EPYC (<code>11.48 ms</code> vs. Numba <code>16.11 ms</code> and PyTorch <code>101.0 ms</code>).</p>
 <hr />
+<h2 id="diverse-algorithms-24-core-epyc-and-nvidia-a100">Diverse algorithms (24-core EPYC and NVIDIA A100)<a class="headerlink" href="#diverse-algorithms-24-core-epyc-and-nvidia-a100" title="Permanent link">&para;</a></h2>
+<p>To test Parakeet across algorithms outside our core pairwise, tree, tabular,
+and bioinformatics benchmarks, <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py"><code>examples/diverse_algorithms.py</code></a>
+and <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py"><code>benchmarks/diverse_suite.py</code></a>
+implement seven classic examples inspired by the Numba, scikit-learn, SciPy,
+scikit-image, PyTorch, and JAX documentation. Each workload is written in
+15–35 lines of idiomatic Python and benchmarked head-to-head against both
+dedicated domain libraries (<code>scipy.sparse</code>, <code>scikit-image</code>, <code>scipy.special</code>,
+<code>scikit-learn</code>) and ML/JIT frameworks (<code>Numba</code>, <code>PyTorch</code>, <code>JAX</code>, <code>NumPy</code>).</p>
+<h3 id="24-core-colab-amd-epyc-all-7-algorithms-jax_platformscpu">24-core Colab AMD EPYC (all 7 algorithms, <code>JAX_PLATFORMS=cpu</code>)<a class="headerlink" href="#24-core-colab-amd-epyc-all-7-algorithms-jax_platformscpu" title="Permanent link">&para;</a></h3>
+<p>Across the seven workloads on 24-core EPYC, <strong>Numba leads 3/7</strong> (PageRank,
+1-pass logistic regression, Lorenz RK4), <strong>JAX leads 2/7</strong> (2D bilateral
+filter, Sinkhorn OT), and <strong>Parakeet leads 2/7</strong> (batched DTW and HMM Viterbi).
+Parakeet runs faster than every dedicated domain library (<code>5.5×</code> faster than
+<code>scipy.sparse</code> CSR on PageRank, <code>18.8×</code> faster than <code>scikit-image</code> on the
+bilateral filter, and <code>22.2×</code> faster than SciPy on Sinkhorn), beats PyTorch on
+6 of 7 workloads, and compiles <code>3.2–7.1×</code> faster than Numba.</p>
+<figure>
+  <img alt="Sparse graph PageRank on 24-core EPYC" src="../assets/bench-diverse-pagerank-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 43.</strong> Sparse graph PageRank (100,000 nodes, 2,000,000 edges, 25 CSR SpMV iterations, 24-core Colab EPYC). Parallel Numba leads (9.61 ms, cold 1.50 s); Parakeet's 1-line comprehension runs in 12.04 ms (cold 0.21 s, 7.1× faster compile), ahead of <code>par.parfor</code> (16.47 ms), PyTorch sparse CSR (20.23 ms), SciPy CSR (65.72 ms), and JAX <code>segment_sum</code> (123.2 ms).</figcaption>
+</figure>
+<figure>
+  <img alt="2D bilateral image filter on 24-core EPYC" src="../assets/bench-diverse-bilateral-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 44.</strong> 2D edge-preserving bilateral image filter (512 × 512 float32, 7 × 7 window, 24-core Colab EPYC). JAX <code>jit</code> leads (1.14 ms) by vectorizing 49 shifted slices with XLA SIMD <code>exp</code>; parallel Numba runs in 5.29 ms, and Parakeet's flat 2D comprehension runs in 5.88 ms (cold 0.17 s), 5.6× faster than PyTorch <code>unfold</code> (32.74 ms) and 18.8× faster than <code>scikit-image</code> (110.4 ms).</figcaption>
+</figure>
+<figure>
+  <img alt="Sinkhorn optimal transport on 24-core EPYC" src="../assets/bench-diverse-sinkhorn-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 45.</strong> Log-stabilized Sinkhorn optimal transport (2,048 × 2,048 points in D=16, 20 iterations, 24-core Colab EPYC). JAX leads (71.96 ms), followed closely by PyTorch (76.92 ms) and Parakeet precomputed-cost NumPy (79.97 ms), all 22–25× faster than SciPy <code>cdist + logsumexp</code> (1,774 ms). Streaming O(N)-memory variants run in 174.8 ms (Numba) and 210.6 ms (Parakeet <code>parfor</code>).</figcaption>
+</figure>
+<figure>
+  <img alt="L2-regularized logistic regression on 24-core EPYC" src="../assets/bench-diverse-logreg-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 46.</strong> L2-regularized logistic regression (100,000 × 64, 50 full-batch GD steps, 24-core Colab EPYC). Single-pass chunked Numba leads (22.24 ms, cold 1.18 s) ahead of Parakeet's 1-pass <code>parfor</code> (27.81 ms, cold 0.25 s). Among automatic-differentiation implementations, JAX <code>value_and_grad</code> (95.95 ms) leads ahead of Parakeet <code>par.value_and_grad</code> (319.9 ms) and PyTorch autograd (483.4 ms). <code>scikit-learn</code> L-BFGS (126.3 ms) is plotted as a reference quasi-Newton solver on the same objective.</figcaption>
+</figure>
+<figure>
+  <img alt="Batched dynamic time warping on 24-core EPYC" src="../assets/bench-diverse-dtw-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 47.</strong> Batched exact Dynamic Time Warping (1,000 pairs of length 128, 24-core Colab EPYC). Parakeet <code>par.parfor</code> leads (2.63 ms, cold 0.21 s), running 2.3× faster than parallel Numba (6.00 ms), 35× faster than JAX <code>vmap + lax.scan</code> (92.70 ms), 54× faster than PyTorch anti-diagonal batching (141.4 ms), and 368× faster than NumPy (968.2 ms).</figcaption>
+</figure>
+<figure>
+  <img alt="Batched HMM Viterbi decoding on 24-core EPYC" src="../assets/bench-diverse-viterbi-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 48.</strong> Batched log-space HMM Viterbi decoding (2,000 sequences × 128 steps × 16 states, forward max-product + traceback, 24-core Colab EPYC). Parakeet <code>par.parfor</code> leads (5.06 ms, cold 0.19 s), running 2.4× faster than parallel Numba (11.98 ms), 5.0× faster than JAX <code>lax.scan</code> (25.03 ms), 8.6× faster than PyTorch (43.30 ms), and 69× faster than NumPy (348.3 ms).</figcaption>
+</figure>
+<figure>
+  <img alt="Batched RK4 Lorenz ODE ensemble on 24-core EPYC" src="../assets/bench-diverse-lorenz-epyc24.svg" />
+<br />
+<figcaption><strong>Figure 49.</strong> Batched 4th-order Runge-Kutta Lorenz chaotic ODE ensemble (100,000 trajectories × 500 steps, 24-core Colab EPYC). Parallel Numba leads (45.11 ms, cold 0.58 s), followed by Parakeet <code>par.parfor</code> (52.89 ms, cold 0.18 s), running 4.5× faster than JAX <code>fori_loop</code> (236.6 ms), 8.7× faster than PyTorch (460.9 ms), and 20.2× faster than NumPy (1,069 ms).</figcaption>
+</figure>
+<table>
+<thead>
+<tr>
+<th>Workload (24-core Colab EPYC)</th>
+<th style="text-align: right;">Parakeet (fastest)</th>
+<th style="text-align: right;">Parakeet (other styles)</th>
+<th style="text-align: right;">Fastest comparator / baselines</th>
+<th style="text-align: right;">Cold compile (Parakeet)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sparse PageRank (<code>100k</code> nodes, <code>2M</code> edges)</td>
+<td style="text-align: right;">12.04 ms (<code>comp</code>)</td>
+<td style="text-align: right;">16.47 ms (<code>parfor</code>) / 149.5 ms (1T)</td>
+<td style="text-align: right;"><strong>Numba par 9.61 ms</strong>; PyTorch CSR <code>20.23</code>; SciPy CSR <code>65.72</code>; JAX <code>123.2 ms</code></td>
+<td style="text-align: right;"><code>0.21–0.30 s</code></td>
+</tr>
+<tr>
+<td>2D Bilateral filter (<code>512 × 512</code>, <code>7×7</code>)</td>
+<td style="text-align: right;">5.88 ms (<code>2D comp</code>)</td>
+<td style="text-align: right;">6.27 ms (<code>parfor</code>)</td>
+<td style="text-align: right;"><strong>JAX 1.14 ms</strong>; Numba <code>5.29</code>; PyTorch <code>32.74</code>; <code>scikit-image</code> <code>110.4 ms</code></td>
+<td style="text-align: right;"><code>0.17–1.62 s</code></td>
+</tr>
+<tr>
+<td>Sinkhorn OT (<code>2,048 × 2,048</code>, <code>D=16</code>)</td>
+<td style="text-align: right;">79.97 ms (<code>NumPy C</code>)</td>
+<td style="text-align: right;">210.6 ms (<code>online parfor</code>)</td>
+<td style="text-align: right;"><strong>JAX 71.96 ms</strong>; PyTorch <code>76.92</code>; Numba online <code>174.8</code>; SciPy <code>1,774 ms</code></td>
+<td style="text-align: right;"><code>0.38–0.45 s</code></td>
+</tr>
+<tr>
+<td>L2 Logistic Regression (<code>100k × 64</code>, 50 steps)</td>
+<td style="text-align: right;">27.81 ms (<code>1-pass parfor</code>)</td>
+<td style="text-align: right;">249.1 ms (<code>manual</code>) / 319.9 ms (<code>value_and_grad</code>)</td>
+<td style="text-align: right;"><strong>Numba 1-pass 22.24 ms</strong>; JAX AD <code>95.95</code>; sklearn L-BFGS <code>126.3</code>; NumPy <code>217.9</code>; PyTorch AD <code>483.4 ms</code></td>
+<td style="text-align: right;"><code>0.25–0.73 s</code></td>
+</tr>
+<tr>
+<td>Batched DTW (<code>1,000 × 128</code>)</td>
+<td style="text-align: right;"><strong>2.63 ms</strong> (<code>parfor</code>)</td>
+<td style="text-align: right;">26.83 ms (1T)</td>
+<td style="text-align: right;">Numba <code>6.00</code>; JAX <code>92.70</code>; PyTorch <code>141.4</code>; NumPy <code>968.2 ms</code></td>
+<td style="text-align: right;"><code>0.16–0.21 s</code></td>
+</tr>
+<tr>
+<td>Batched HMM Viterbi (<code>2,000 × 128 × 16</code>)</td>
+<td style="text-align: right;"><strong>5.06 ms</strong> (<code>parfor</code>)</td>
+<td style="text-align: right;">-</td>
+<td style="text-align: right;">Numba <code>11.98</code>; JAX <code>25.03</code>; PyTorch <code>43.30</code>; NumPy <code>348.3 ms</code></td>
+<td style="text-align: right;"><code>0.19 s</code></td>
+</tr>
+<tr>
+<td>RK4 Lorenz ODE (<code>100k × 500</code> steps)</td>
+<td style="text-align: right;">52.89 ms (<code>parfor</code>)</td>
+<td style="text-align: right;">890.4 ms (<code>NumPy</code>)</td>
+<td style="text-align: right;"><strong>Numba par 45.11 ms</strong>; JAX <code>236.6</code>; PyTorch <code>460.9</code>; NumPy <code>1,069 ms</code></td>
+<td style="text-align: right;"><code>0.18–2.16 s</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="nvidia-a100-gpu-subset-4-gpu-parallel-workloads">NVIDIA A100 GPU subset (4 GPU-parallel workloads)<a class="headerlink" href="#nvidia-a100-gpu-subset-4-gpu-parallel-workloads" title="Permanent link">&para;</a></h3>
+<p>On NVIDIA A100-SXM4-40GB, the exact same Python functions run GPU-resident via
+<code>par.options(backend="cuda")</code> and <code>par.to_device(..., backend="cuda")</code> with
+zero CPU fallbacks. <strong>Parakeet leads on the RK4 Lorenz ODE ensemble</strong>
+(<code>1.806 ms</code>, <code>3.0×</code> faster than JAX and <code>194×</code> faster than PyTorch eager)
+because every CUDA thread keeps its <code>(x, y, z)</code> trajectory in scalar registers
+for all 500 steps. On the 2D bilateral filter, Parakeet's flat 2D comprehension
+runs in <code>0.567 ms</code> (within ~8% of <code>torch.compile</code>'s <code>0.525 ms</code> while compiling
+<code>12.4×</code> faster). <strong>JAX leads 3/4 on A100</strong> (bilateral <code>0.333 ms</code>, Sinkhorn
+<code>5.320 ms</code>, and cuBLAS-backed logistic regression <code>8.938 ms</code>).</p>
+<figure>
+  <img alt="2D bilateral image filter on NVIDIA A100" src="../assets/bench-diverse-bilateral-a100.svg" />
+<br />
+<figcaption><strong>Figure 50.</strong> 2D bilateral image filter on NVIDIA A100 (1,024 × 1,024 float32, 7 × 7 window). JAX <code>jit</code> leads (0.333 ms, cold 1.47 s), followed by <code>torch.compile</code> (0.525 ms, cold 9.51 s) and Parakeet's flat 2D comprehension compiled to a single CUDA kernel (0.567 ms, cold 0.76 s), 4.6× faster than PyTorch eager (2.61 ms).</figcaption>
+</figure>
+<figure>
+  <img alt="Sinkhorn optimal transport on NVIDIA A100" src="../assets/bench-diverse-sinkhorn-a100.svg" />
+<br />
+<figcaption><strong>Figure 51.</strong> Log-stabilized Sinkhorn optimal transport on NVIDIA A100 (4,096 × 4,096, D=16, 20 iterations). JAX <code>jit</code> (5.32 ms, cold 73.6 s) and <code>torch.compile</code> (5.64 ms, cold 8.27 s) lead, ahead of PyTorch eager (18.86 ms), Parakeet precomputed-cost CUDA (47.55 ms, cold 1.68 s), and Parakeet streaming O(N)-memory CUDA (393.5 ms).</figcaption>
+</figure>
+<figure>
+  <img alt="Batched RK4 Lorenz ODE ensemble on NVIDIA A100" src="../assets/bench-diverse-lorenz-a100.svg" />
+<br />
+<figcaption><strong>Figure 52.</strong> Batched RK4 Lorenz chaotic ODE ensemble on NVIDIA A100 (250,000 trajectories × 500 steps). Parakeet <code>par.parfor</code> leads (1.806 ms, cold 0.26 s), running 3.0× faster than JAX <code>fori_loop</code> (5.410 ms, cold 0.18 s) and 194× faster than PyTorch eager (350.2 ms) by holding all 500 RK4 steps in per-thread scalar registers.</figcaption>
+</figure>
+<figure>
+  <img alt="L2-regularized logistic regression on NVIDIA A100" src="../assets/bench-diverse-logreg-a100.svg" />
+<br />
+<figcaption><strong>Figure 53.</strong> L2-regularized logistic regression on NVIDIA A100 (200,000 × 64 float64, 50 full-batch GD steps). JAX <code>jit + value_and_grad</code> leads (8.94 ms), followed by PyTorch autograd (33.95 ms, cuBLAS) and Parakeet CUDA (50.99 ms manual GEMV, 52.40 ms <code>par.value_and_grad</code>, zero cuBLAS).</figcaption>
+</figure>
+<table>
+<thead>
+<tr>
+<th>Workload (NVIDIA A100-SXM4-40GB)</th>
+<th style="text-align: right;">Parakeet (CUDA)</th>
+<th style="text-align: right;">PyTorch (CUDA eager / <code>compile</code>)</th>
+<th style="text-align: right;">JAX (<code>CUDA jit</code>)</th>
+<th>Cold compile (Parakeet vs. JAX / <code>compile</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2D Bilateral (<code>1,024 × 1,024</code>, <code>7×7</code>)</td>
+<td style="text-align: right;">0.567 ms (<code>2D comp</code>)</td>
+<td style="text-align: right;">2.61 ms / 0.525 ms</td>
+<td style="text-align: right;"><strong>0.333 ms</strong></td>
+<td><code>0.76 s</code> vs. <code>1.47 s</code> (JAX) / <code>9.51 s</code> (<code>compile</code>)</td>
+</tr>
+<tr>
+<td>Sinkhorn OT (<code>4,096 × 4,096</code>, 20 iters)</td>
+<td style="text-align: right;">47.55 ms (<code>C</code>) / 393.5 ms (<code>O(N)</code>)</td>
+<td style="text-align: right;">18.86 ms / 5.64 ms</td>
+<td style="text-align: right;"><strong>5.32 ms</strong></td>
+<td><code>1.68 s</code> vs. <code>73.59 s</code> (JAX) / <code>8.27 s</code> (<code>compile</code>)</td>
+</tr>
+<tr>
+<td>RK4 Lorenz ODE (<code>250k × 500</code> steps)</td>
+<td style="text-align: right;"><strong>1.806 ms</strong> (<code>parfor</code>)</td>
+<td style="text-align: right;">350.2 ms (eager)</td>
+<td style="text-align: right;">5.41 ms</td>
+<td><code>0.26 s</code> vs. <code>0.18 s</code> (JAX)</td>
+</tr>
+<tr>
+<td>L2 Logistic Regression (<code>200k × 64</code>, 50 steps)</td>
+<td style="text-align: right;">50.99 ms (<code>GEMV</code>) / 52.40 ms (<code>AD</code>)</td>
+<td style="text-align: right;">33.95 ms (autograd)</td>
+<td style="text-align: right;"><strong>8.94 ms</strong></td>
+<td><code>0.54–0.77 s</code> vs. <code>0.40 s</code> (JAX)</td>
+</tr>
+</tbody>
+</table>
+<hr />
 <h2 id="cold-compile-times-first-call-vs-warmed-runtime">Cold compile times (first call vs. warmed runtime)<a class="headerlink" href="#cold-compile-times-first-call-vs-warmed-runtime" title="Permanent link">&para;</a></h2>
 <p>Every steady-state timing above excludes compilation (warmed medians after a
 cold first call). To show the upfront compilation cost separately, every suite
@@ -3391,27 +3662,27 @@ disk cache on GPU).</p>
 <figure>
   <img alt="Cold compile time on NVIDIA A100 for small nanoGPT" src="../assets/bench-compile-nanogpt-small-a100.svg" />
 <br />
-<figcaption><strong>Figure 43.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
+<figcaption><strong>Figure 54.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
 </figure>
 <figure>
   <img alt="Cold compile time on NVIDIA A100 for medium nanoGPT" src="../assets/bench-compile-nanogpt-med-a100.svg" />
 <br />
-<figcaption><strong>Figure 44.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
+<figcaption><strong>Figure 55.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
 </figure>
 <figure>
   <img alt="Cold compile time and shape reuse on 32-core CPU array kernels" src="../assets/bench-compile-cpu32-array.svg" />
 <br />
-<figcaption><strong>Figure 45.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
+<figcaption><strong>Figure 56.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
 </figure>
 <figure>
   <img alt="Cold compile time on 32-core CPU scientific suite" src="../assets/bench-compile-cpu32-scientific.svg" />
 <br />
-<figcaption><strong>Figure 46.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
+<figcaption><strong>Figure 57.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
 </figure>
 <figure>
   <img alt="Cold compile time on 32-core CPU bioinformatics suite" src="../assets/bench-compile-cpu32-bio.svg" />
 <br />
-<figcaption><strong>Figure 47.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
+<figcaption><strong>Figure 58.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
 </figure>
 <table>
 <thead>
@@ -3472,17 +3743,19 @@ disk cache on GPU).</p>
 <h3 id="environments">Environments<a class="headerlink" href="#environments" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>NVIDIA A100 GPU:</strong> NVIDIA A100-SXM4-40GB on Google Colab, GPU-resident
-  <code>float32</code> inputs (TF32 Tensor Cores enabled where noted), explicit CUDA
-  synchronization before and after every replicate, <code>n = 21</code> kernel replicates
-  and <code>n = 20</code> training steps.</li>
+  <code>float32</code> inputs (TF32 Tensor Cores enabled where noted; <code>float64</code> on A100
+  diverse Lorenz/LogReg), explicit CUDA synchronization before and after every
+  replicate, <code>n = 21</code> kernel replicates, <code>n = 20</code> training steps, and <code>n = 7</code>
+  replicates on the diverse suite.</li>
 <li><strong>32-core CPU:</strong> 32-core x86_64 Linux worker (Modal, <code>cpu=(32, 32)</code>, <code>32 GiB</code>
   container memory, Python 3.12, NumPy 2.5), <code>32</code> threads, <code>n = 11</code> replicates
   for the array, scientific, and bioinformatics suites (<code>n = 3–5</code> for slow
   baselines) and <code>n = 9</code> replicates for GBDT tree training.</li>
 <li><strong>24-core Colab AMD EPYC 7B13:</strong> Google Colab TPU v5e1 host (24 cores, 47 GiB
-  RAM, Python 3.13, pandas 2.2.3, Numba, PyTorch, SciPy, scikit-learn), <code>24</code>
-  threads, cold <code>PARAKEET_CACHE_DIR</code> per suite, <code>n = 11</code> replicates (<code>n = 3–5</code>
-  for slow baselines and 1T loops).</li>
+  RAM, Python 3.13, pandas 2.2.3, Numba, PyTorch, SciPy, scikit-learn,
+  scikit-image, JAX with <code>JAX_PLATFORMS=cpu</code>), <code>24</code> threads, cold
+  <code>PARAKEET_CACHE_DIR</code> per suite, <code>n = 11</code> replicates (<code>n = 7</code> on the diverse
+  suite; <code>n = 3–5</code> for slow baselines and 1T loops).</li>
 <li><strong>Apple M1 Pro (10-core CPU):</strong> arm64 macOS, Python 3.14, NumPy 2.4.4, pandas
   2.3.3, SciPy 1.17.1, <code>10</code> threads, cold <code>PARAKEET_CACHE_DIR</code> per suite,
   <code>n = 11</code> replicates (<code>n = 3–5</code> for slow baselines and 1T loops in the
@@ -3531,6 +3804,14 @@ disk cache on GPU).</p>
 <li>On <code>edlib</code>, <code>rapidfuzz</code>, <code>parasail</code>, and <code>RDKit</code>, part of Parakeet's speedup
   comes from batching all queries inside one GIL-free compiled loop instead of
   crossing the Python-to-C boundary once per read or compound.</li>
+<li>On the diverse algorithm suite (<code>benchmarks/diverse_suite.py</code>), the 24-core
+  Colab EPYC CPU run sets <code>JAX_PLATFORMS=cpu</code> so JAX executes strictly on CPU
+  (zero TPU compilations). On logistic regression (<code>logreg_100k</code>), all GD arms
+  run the exact same 50 full-batch steps verified to <code>max_abs &lt; 1e-6</code>, whereas
+  <code>scikit-learn (L-BFGS solver)</code> runs SciPy's quasi-Newton L-BFGS solver to
+  convergence on the equivalent L2 objective (<code>C = 1 / (N * lam)</code>). On the
+  bilateral filter, <code>scikit-image</code> uses a 10,000-bin intensity LUT approximation
+  (<code>bins=10000</code>) while Parakeet, Numba, PyTorch, and JAX evaluate exact <code>exp()</code>.</li>
 <li>On CPU, Parakeet's pairwise fold uses an <code>8 KiB</code> (<code>16 × 128</code> float32) score
   tile per active strip; on GPU, it uses a <code>16 KiB</code> shared-memory tile per block
   and <code>O(Q · #tiles)</code> partial winners rather than an <code>O(Q · R)</code> distance matrix.</li>
@@ -3542,7 +3823,8 @@ disk cache on GPU).</p>
   <a href="../assets/colab-a100-release.json">release-scale</a> ·
   <a href="../assets/colab-a100-nanogpt.json">nanoGPT suite</a> ·
   <a href="../assets/colab-a100-nanogpt-compilers.json">PTX vs. NVRTC vs. nvcc</a> ·
-  <a href="../assets/colab-a100-pairwise.json">pairwise scaling</a></li>
+  <a href="../assets/colab-a100-pairwise.json">pairwise scaling</a> ·
+  <a href="../assets/colab-a100-diverse.json">diverse algorithms</a></li>
 <li><strong>32-core CPU:</strong>
   <a href="../assets/modal-cpu32-release.json">array suite</a> ·
   <a href="../assets/modal-cpu32-trees.json">GBDT trees</a> ·
@@ -3552,7 +3834,8 @@ disk cache on GPU).</p>
   <a href="../assets/colab-epyc24-pandas.json">tabular / pandas suite</a> ·
   <a href="../assets/colab-epyc24-scientific.json">scientific idiomatic styles</a> ·
   <a href="../assets/colab-epyc24-release.json">array suite</a> ·
-  <a href="../assets/colab-epyc24-bio.json">bioinformatics suite</a></li>
+  <a href="../assets/colab-epyc24-bio.json">bioinformatics suite</a> ·
+  <a href="../assets/colab-epyc24-diverse.json">diverse algorithms</a></li>
 <li><strong>Apple M1 Pro (10-core CPU):</strong>
   <a href="../assets/pandas-suite-m1pro.json">tabular / pandas suite</a> ·
   <a href="../assets/scientific-idioms-m1pro.json">scientific idiomatic styles</a> ·
@@ -3597,6 +3880,11 @@ disk cache on GPU).</p>
 <td>Bioinformatics head-to-head suite</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/bio_head_to_head.py"><code>benchmarks/bio_head_to_head.py</code></a></td>
 <td><code>python -m benchmarks.bio_head_to_head --threads 32 --json out.json</code></td>
+</tr>
+<tr>
+<td>Diverse algorithms suite (CPU &amp; A100 GPU)</td>
+<td><a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py"><code>benchmarks/diverse_suite.py</code></a></td>
+<td><code>python -m benchmarks.diverse_suite --repeats 7 --json out.json</code> (add <code>--gpu</code> on CUDA)</td>
 </tr>
 <tr>
 <td>GBDT decision-tree benchmark</td>

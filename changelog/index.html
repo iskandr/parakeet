@@ -1457,6 +1457,45 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1140-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.14.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.14.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#autodiff-bug-fix" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Autodiff bug fix
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#diverse-algorithm-suite-24-core-colab-amd-epyc-nvidia-a100" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diverse algorithm suite (24-core Colab AMD EPYC &amp; NVIDIA A100)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1130-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2089,6 +2128,45 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1140-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.14.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.14.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#autodiff-bug-fix" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Autodiff bug fix
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#diverse-algorithm-suite-24-core-colab-amd-epyc-nvidia-a100" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diverse algorithm suite (24-core Colab AMD EPYC &amp; NVIDIA A100)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1130-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2699,6 +2777,61 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1140-november-29-2026">1.14.0 (November 29, 2026)<a class="headerlink" href="#1140-november-29-2026" title="Permanent link">&para;</a></h2>
+<p>Added a 7-algorithm diverse benchmark and example suite inspired by the Numba,
+scikit-learn, SciPy, scikit-image, PyTorch, and JAX documentation (benchmarked
+head-to-head on 24-core Colab AMD EPYC and NVIDIA A100), and fixed a subtle
+automatic differentiation bug in <code>np.logaddexp</code> and <code>np.logaddexp2</code> at equal
+inputs (<code>a == b</code>).</p>
+<h3 id="autodiff-bug-fix">Autodiff bug fix<a class="headerlink" href="#autodiff-bug-fix" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Smooth <code>logaddexp</code> / <code>logaddexp2</code> derivatives at <code>a == b</code> (<code>parakeet/prims.py</code>):</strong>
+  Replaced separate <code>max</code>/<code>min</code> calls and the linear <code>a + ln(2)</code> tie branch
+  with a single <code>ge</code>-selected <code>(hi, lo)</code> split (and an <code>same_inf</code>-only guard
+  for equal infinities), giving exact 1st-order <code>(0.5, 0.5)</code>, 2nd-order
+  <code>(+0.25, -0.25)</code>, and higher-order derivatives at finite <code>a == b</code> while
+  eliminating <code>0.0 * NaN</code> poisoning in reverse-mode AD at <code>a == b == ±inf</code>.</li>
+</ul>
+<h3 id="diverse-algorithm-suite-24-core-colab-amd-epyc-nvidia-a100">Diverse algorithm suite (24-core Colab AMD EPYC &amp; NVIDIA A100)<a class="headerlink" href="#diverse-algorithm-suite-24-core-colab-amd-epyc-nvidia-a100" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Seven new idiomatic Pythonic workloads (<code>examples/diverse_algorithms.py</code>, <code>benchmarks/diverse_suite.py</code>, <code>tests/test_diverse_algorithms.py</code>):</strong></li>
+<li><strong>Sparse Graph PageRank (CSR SpMV, <code>100k</code> nodes, <code>2M</code> edges, 25 iters):</strong>
+     Numba leads (<code>9.61 ms</code>); Parakeet comprehension runs in <code>12.04 ms</code> (cold
+     <code>0.21 s</code> vs. Numba <code>1.50 s</code>), ahead of PyTorch sparse CSR (<code>20.23 ms</code>),
+     SciPy CSR (<code>65.72 ms</code>), and JAX <code>segment_sum</code> (<code>123.2 ms</code>).</li>
+<li><strong>2D Bilateral Image Filter (<code>512 × 512</code> CPU / <code>1,024 × 1,024</code> A100, <code>7×7</code>):</strong>
+     JAX leads on EPYC (<code>1.14 ms</code>) and A100 (<code>0.333 ms</code>); Parakeet's flat 2D
+     comprehension runs in <code>5.88 ms</code> on EPYC (ahead of PyTorch unfold
+     <code>32.74 ms</code> and <code>scikit-image</code> <code>110.4 ms</code>) and <code>0.567 ms</code> on A100 (within
+     ~8% of <code>torch.compile</code> <code>0.525 ms</code>, compiling <code>12.4×</code> faster, and <code>4.6×</code>
+     faster than PyTorch eager <code>2.61 ms</code>).</li>
+<li><strong>Log-Stabilized Sinkhorn Optimal Transport (<code>2,048²</code> CPU / <code>4,096²</code> A100):</strong>
+     JAX leads on EPYC (<code>71.96 ms</code>) and A100 (<code>5.32 ms</code>); Parakeet runs in
+     <code>79.97 ms</code> on EPYC (within 4% of PyTorch <code>76.92 ms</code> and <code>22.2×</code> faster
+     than SciPy <code>1,774 ms</code>) and <code>47.55 ms</code> on A100 (behind JAX and PyTorch on
+     dense row-reduction bandwidth, compiling <code>44×</code> faster than JAX).</li>
+<li><strong>L2-Regularized Logistic Regression (<code>100k × 64</code> CPU / <code>200k × 64</code> A100, 50 GD steps):</strong>
+     Numba 1-pass leads on EPYC (<code>22.24 ms</code>) and JAX leads on A100 (<code>8.94 ms</code>);
+     Parakeet fused 1-pass runs in <code>27.81 ms</code> on EPYC (cold <code>0.25 s</code> vs. Numba
+     <code>1.18 s</code>), while <code>par.value_and_grad</code> runs in <code>319.9 ms</code> on EPYC (faster
+     than PyTorch autograd <code>483.4 ms</code>) and <code>52.40 ms</code> on A100 (zero cuBLAS).</li>
+<li><strong>Batched Dynamic Time Warping (<code>1,000 × 128</code>):</strong>
+     Parakeet leads on EPYC (<strong>2.63 ms</strong>), <code>2.3×</code> faster than Numba (<code>6.00 ms</code>),
+     <code>35×</code> faster than JAX <code>vmap + lax.scan</code> (<code>92.70 ms</code>), <code>54×</code> faster than
+     PyTorch (<code>141.4 ms</code>), and <code>368×</code> faster than NumPy (<code>968.2 ms</code>).</li>
+<li><strong>Batched HMM Viterbi Decoding (<code>2,000 × 128 × 16</code>):</strong>
+     Parakeet leads on EPYC (<strong>5.06 ms</strong>), <code>2.4×</code> faster than Numba (<code>11.98 ms</code>),
+     <code>5.0×</code> faster than JAX <code>lax.scan</code> (<code>25.03 ms</code>), <code>8.6×</code> faster than PyTorch
+     (<code>43.30 ms</code>), and <code>69×</code> faster than NumPy (<code>348.3 ms</code>).</li>
+<li><strong>Batched RK4 Lorenz Chaotic ODE Ensemble (<code>100k × 500</code> CPU / <code>250k × 500</code> A100):</strong>
+     Numba leads on EPYC (<code>45.11 ms</code> vs. Parakeet <code>52.89 ms</code>, <code>4.5×</code> faster
+     than JAX <code>236.6 ms</code> and <code>8.7×</code> faster than PyTorch <code>460.9 ms</code>), and
+     Parakeet leads on NVIDIA A100 (<strong>1.806 ms</strong>, <code>3.0×</code> faster than JAX CUDA
+     <code>5.410 ms</code> and <code>194×</code> faster than PyTorch eager <code>350.2 ms</code>).</li>
+<li><strong>Benchmark figures &amp; docs (<code>docs/release-benchmarks.md</code>, <code>docs/gallery.md</code>, <code>tools/gen_benchmark_figures.py</code>):</strong>
+  Added raw JSONs (<code>colab-epyc24-diverse.json</code>, <code>colab-a100-diverse.json</code>) and
+  11 single-panel SVGs (<code>bench-diverse-*-epyc24.svg</code>, <code>bench-diverse-*-a100.svg</code>).</li>
+</ul>
 <h2 id="1130-november-29-2026">1.13.0 (November 29, 2026)<a class="headerlink" href="#1130-november-29-2026" title="Permanent link">&para;</a></h2>
 <p>Expanded Python comprehension support (ragged read filtering/trimming, nested
 flatmaps, filtered triangular pairs, runtime set and dict comprehensions),
