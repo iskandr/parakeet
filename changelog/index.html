@@ -1416,6 +1416,56 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1210-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.21.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.21.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cuda-runtime-and-codegen-parakeetbackendscuda_rtpy-cudapy-tiled_gpupy-cpy-runtime_cpy-devicepy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CUDA runtime and codegen (parakeet/backends/cuda_rt.py, cuda.py, tiled_gpu.py, c.py, runtime_c.py, device.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#autodiff-parakeettransformsautodiffpy-parakeetfrontendarrayspy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Autodiff (parakeet/transforms/autodiff.py, parakeet/frontend/arrays.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tests-teststest_cuda_phase1py" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tests (tests/test_cuda_phase1.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1200-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2314,6 +2364,56 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1210-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.21.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.21.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cuda-runtime-and-codegen-parakeetbackendscuda_rtpy-cudapy-tiled_gpupy-cpy-runtime_cpy-devicepy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CUDA runtime and codegen (parakeet/backends/cuda_rt.py, cuda.py, tiled_gpu.py, c.py, runtime_c.py, device.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#autodiff-parakeettransformsautodiffpy-parakeetfrontendarrayspy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Autodiff (parakeet/transforms/autodiff.py, parakeet/frontend/arrays.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tests-teststest_cuda_phase1py" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tests (tests/test_cuda_phase1.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1200-november-30-2026" class="md-nav__link">
@@ -3242,6 +3342,58 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1210-november-30-2026">1.21.0 (November 30, 2026)<a class="headerlink" href="#1210-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>CUDA Phase 1 runtime and occupancy acceleration: dynamic multi-tile WMMA
+dispatch, lock-free Split-K up to 64, device-only stack-header temporaries
+backed by a learned GPU scratch arena, segment-based CUDA Graph recording and
+replay, and parallel dynamic-axis <code>unbroadcast</code> eliminating mid-step CPU syncs.
+On an NVIDIA A100, <code>med_B32_T128_C256_L4</code> nanoGPT TF32 drops from 24.14 ms to
+8.67 ms (2.8x faster, surpassing <code>jax_jit_fp32</code> at 9.06 ms and
+<code>torch_eager_fp32</code> at 11.45 ms), and <code>small_B16_T64_C128_L2</code> drops from 5.03 ms
+to 3.31 ms.</p>
+<h3 id="cuda-runtime-and-codegen-parakeetbackendscuda_rtpy-cudapy-tiled_gpupy-cpy-runtime_cpy-devicepy">CUDA runtime and codegen (<code>parakeet/backends/cuda_rt.py</code>, <code>cuda.py</code>, <code>tiled_gpu.py</code>, <code>c.py</code>, <code>runtime_c.py</code>, <code>device.py</code>)<a class="headerlink" href="#cuda-runtime-and-codegen-parakeetbackendscuda_rtpy-cudapy-tiled_gpupy-cpy-runtime_cpy-devicepy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Multi-tile WMMA family and wave-efficiency selector:</strong> Emits up to 5
+  specialized TF32 WMMA tile variants per GEMM (<code>128x128x16</code>, <code>128x64x16</code>,
+  <code>64x128x16</code>, <code>64x64x32</code>, <code>32x64x32</code>) compiled in the same NVRTC batch and
+  selected dynamically at runtime in <code>pk_cu_dispatch</code> based on live
+  <code>(batch, M, N, K)</code> and SM count.</li>
+<li><strong>Lock-free Split-K up to 64:</strong> Eliminates global <code>atomicAdd</code> contention and
+  output <code>memset</code> overhead on K-heavy matmuls (such as backward weight
+  gradients) by writing each split into a persistent device workspace slice
+  (<code>pk_csize = -sk</code>) followed by a coalesced <code>pk_splitk_reduce_f32</code> kernel.</li>
+<li><strong>Device-only temporaries and learned GPU scratch arena:</strong> Non-escaping CUDA
+  temporaries use stack-allocated <code>PK_DEV_ONLY | PK_STACK_HDR</code> headers
+  (<code>pk_alloc_dev_slot</code>, zero host <code>posix_memalign</code>/<code>free</code>), with cold-fallback
+  host materialization (<code>pk_ensure_host</code>, kernel <code>-5</code>). On step 1 the native
+  runtime records live intervals and packs them into a single 256-byte-aligned
+  GPU scratch arena via greedy first-fit interval coloring, serving subsequent
+  steps at O(1) with fixed device pointers (<code>arena_hits = 194</code> on medium
+  nanoGPT).</li>
+<li><strong>Segment-based CUDA Graph recording and replay:</strong> Explicitly constructs and
+  replays <code>CUgraphExec</code> segments across mid-call host sync boundaries (<code>-3</code>/<code>-4</code>
+  and <code>pk_cu_take_output</code>) with exact scalar/pointer dirty checking via
+  <code>cuGraphExecKernelNodeSetParams</code> / <code>cuGraphExecMemsetNodeSetParams</code>, deferred
+  error-slot compatibility, and eager prefix replay on any structural abort
+  (configurable via <code>PARAKEET_CUDA_GRAPHS=0</code>).</li>
+</ul>
+<h3 id="autodiff-parakeettransformsautodiffpy-parakeetfrontendarrayspy">Autodiff (<code>parakeet/transforms/autodiff.py</code>, <code>parakeet/frontend/arrays.py</code>)<a class="headerlink" href="#autodiff-parakeettransformsautodiffpy-parakeetfrontendarrayspy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Zero-CPU-sync dynamic <code>unbroadcast</code>:</strong> Strengthened <code>Array.is_not_one</code>
+  across symbolic <code>min</code>/<code>max</code>/<code>add</code>/<code>sub</code>/<code>select</code> expressions and rewrote
+  <code>_reduce_dynamic_axis</code> in <code>autodiff.py</code> to always reduce leading broadcast
+  axes in parallel and lower dynamic trailing axes via parallel <code>reduce_values</code>
+  instead of serial host <code>ForRange</code> loops, removing 3 x 4 MiB mid-step D2H/H2D
+  syncs from <code>nn.Module</code> training steps.</li>
+</ul>
+<h3 id="tests-teststest_cuda_phase1py">Tests (<code>tests/test_cuda_phase1.py</code>)<a class="headerlink" href="#tests-teststest_cuda_phase1py" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Added unit and simulator tests verifying learned GPU scratch arena interval
+  coloring, 2-segment CUDA Graph capture/replay/SetParams across <code>-3</code> syncs,
+  multi-tile WMMA variant selection, lock-free Split-K workspace reduction
+  parity, and <code>PK_DEV_ONLY</code> + <code>graph_safe</code> execution on a 2-layer MLP training
+  step.</li>
+</ul>
 <h2 id="1200-november-30-2026">1.20.0 (November 30, 2026)<a class="headerlink" href="#1200-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Unified bottom-up IR loop-lifting pass (<code>parakeet/transforms/loop_lift.py</code>) that
 automatically lifts plain Python <code>for</code> loops into data-parallel <code>IndexMap</code>,
