@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1230-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.23.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.23.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#middle-end-compiler-parakeettransformsschedulepy-syntaxirpy-transformsloweringpy-transformsverifypy-transformspipelinepy-frontendarrayspy-libcorepy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Middle-end compiler (parakeet/transforms/schedule.py, syntax/ir.py, transforms/lowering.py, transforms/verify.py, transforms/pipeline.py, frontend/arrays.py, lib/core.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1220-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2392,6 +2420,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1230-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.23.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.23.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#middle-end-compiler-parakeettransformsschedulepy-syntaxirpy-transformsloweringpy-transformsverifypy-transformspipelinepy-frontendarrayspy-libcorepy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Middle-end compiler (parakeet/transforms/schedule.py, syntax/ir.py, transforms/lowering.py, transforms/verify.py, transforms/pipeline.py, frontend/arrays.py, lib/core.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1220-november-30-2026" class="md-nav__link">
@@ -3398,6 +3454,34 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1230-november-30-2026">1.23.0 (November 30, 2026)<a class="headerlink" href="#1230-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Decoupled operator dependence semantics from target-aware execution scheduling
+with a unified <code>parakeet/transforms/schedule.py</code> pass, explicit <code>AxisBinding</code> /
+<code>OpSchedule</code> annotations, and <code>verify_schedule</code> IR verification (Closes #155).</p>
+<h3 id="middle-end-compiler-parakeettransformsschedulepy-syntaxirpy-transformsloweringpy-transformsverifypy-transformspipelinepy-frontendarrayspy-libcorepy">Middle-end compiler (<code>parakeet/transforms/schedule.py</code>, <code>syntax/ir.py</code>, <code>transforms/lowering.py</code>, <code>transforms/verify.py</code>, <code>transforms/pipeline.py</code>, <code>frontend/arrays.py</code>, <code>lib/core.py</code>)<a class="headerlink" href="#middle-end-compiler-parakeettransformsschedulepy-syntaxirpy-transformsloweringpy-transformsverifypy-transformspipelinepy-frontendarrayspy-libcorepy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Unified target-aware schedule pass (<code>schedule.schedule_ops</code>):</strong> Runs in
+  <code>pipeline.run</code> right before <code>lowering.lower</code>, attaching a conflict-free
+  <code>OpSchedule(axes, dispatch, reason)</code> to every schedulable operator
+  (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexFilter</code>, <code>IndexExpand</code>, <code>IndexScan</code>,
+  <code>IndexTile</code>, <code>IndexScatter</code>) across both CPU (<code>THREAD_POOL</code>, <code>CACHE_TILE</code>,
+  <code>SIMD</code>, <code>SERIAL</code>) and GPU (<code>GPU_GRID</code>, <code>GPU_SHARED</code>, <code>GPU_WARP</code>, <code>GPU_LANE</code>,
+  <code>GPU_REG</code>) hardware hierarchies.</li>
+<li><strong>Pure semantic operator IR:</strong> Removed premature constant tiny-shape
+  thresholding from <code>arrays.py:can_parallel</code> and populated semantic <code>Fold.op</code>
+  on <code>IndexScan</code> via <code>_associative_op</code> in <code>parakeet/lib/core.py</code>. Tiny-shape
+  vs. heavy-body decisions, nested-parallelism resolution (including loops
+  lifted by <code>loop_lift.py</code>), and specialized GPU tile/warp plans are now
+  governed uniformly in <code>schedule.py</code>.</li>
+<li><strong>Schedule-driven lowering and verification:</strong> Updated <code>lowering.py</code> to read
+  <code>s.schedule.is_parallel</code> and <code>AxisBinding.SIMD</code> directly, and added
+  <code>verify_schedule</code> in <code>parakeet/transforms/verify.py</code> checking schedule
+  completeness, rank/axis agreement, ordered non-parallelism, and zero nested
+  parallel dispatches.</li>
+<li><strong>Tests (<code>tests/test_schedule_ir.py</code>):</strong> Added unit, negative-verifier,
+  GPU <code>SharedTilePlan</code>/<code>WarpRowReducePlan</code>, tiny-vs-heavy, and end-to-end
+  verified compilation tests.</li>
+</ul>
 <h2 id="1220-november-30-2026">1.22.0 (November 30, 2026)<a class="headerlink" href="#1220-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Generalized array layout specialization key replacing binary <code>contig: bool</code>
 with a compact 4-state <code>LayoutKey</code> lattice (<code>Packed(order)</code>, <code>UnitAxis(axis)</code>,
