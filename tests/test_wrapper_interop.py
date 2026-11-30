@@ -353,7 +353,7 @@ def test_pandas_wild_tutorials_live_parity():
 
 def test_real_pandas_issues_135_to_140():
   """Exact end-to-end parity against live pandas + pyarrow for issues #135-#140."""
-  import pandas as pd
+  pd = pytest.importorskip("pandas")
 
   @par.jit
   def repro_all(d_apply, d_var, d_len, s_rep, s_rep_nullable, s_dt, s_cut):
