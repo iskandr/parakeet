@@ -169,7 +169,42 @@ reaches **Pearson r = 0.965** against ground truth.
 
 ---
 
-## 8. Streaming I/O, BGZF inflate, and compiler scope
+## 8. RNA-seq variant assembly & mutant peptide translation (OpenVax Isovar)
+
+Inspired by [`openvax/isovar`](https://github.com/openvax/isovar) (used in
+cancer neoantigen pipelines such as Vaxrank to reconstruct mutant protein
+sequences directly from tumor RNA-seq reads),
+[`examples/isovar_assembly.py`](https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py)
+compiles all three core stages across all somatic variants in parallel:
+
+1. **`partition_allele_reads`:** filters overlapping reads by MAPQ and per-base
+   Phred quality over the variant span, classifies each read as `REF`, `ALT`, or
+   `OTHER` (handling SNVs, insertions, and deletions), and extracts
+   `(prefix, allele, suffix)` spans.
+2. **`assemble_variant_sequences`:** runs anchored exact-overlap consensus
+   assembly per locus in L1-sized per-locus coverage scratch (preserving phased
+   co-occurring variants and alternative splice junctions as separate ranked
+   contigs), then applies monotonic outward `trim_by_coverage(min_coverage)`.
+3. **`translate_variant_sequences`:** aligns each assembled contig to its
+   transcript reading frame (`frame_offset in {0, 1, 2}`), translates codons
+   through a compiled 64-entry NCBI genetic code table (`CODON_LUT`), and stops
+   at the first in-frame stop codon.
+
+On 2,000 somatic variants × 50 RNA-seq reads (100,000 reads, 75 bp, 32-core
+CPU), Parakeet completes all three stages in **4.09 ms** (cold compile `1.32 s`),
+running `2.4×` faster than parallel Numba (`9.87 ms`, cold compile `10.80 s`),
+`387×` faster than the matching pure-Python reference (`1,583 ms`), and
+`2,464×` faster than `openvax/isovar`'s Python `VariantSequenceCreator`
+(`10,077 ms`, which performs exhaustive multi-branch graph assembly over
+pre-partitioned `AlleleRead`s). See [Bioinformatics benchmarks](release-benchmarks.md#bioinformatics-and-structural-biology-32-core-cpu).
+
+```python
+--8<-- "examples/isovar_assembly.py:isovar_translate"
+```
+
+---
+
+## 9. Streaming I/O, BGZF inflate, and compiler scope
 
 Parakeet intentionally keeps file descriptors, container framing, and streaming
 I/O syscalls outside `@par.jit` so compiled kernels stay small, portable, and

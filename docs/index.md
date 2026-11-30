@@ -27,7 +27,7 @@ compiles native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
 </div>
 <div class="pk-example" markdown>
 
-## Exact nearest neighbor
+## Example: nearest neighbor
 
 ```python
 import numpy as np
@@ -64,7 +64,7 @@ to install unreleased features directly from GitHub, run
 
 ## What it looks like
 
-Wrap a short Python function with `@par.jit` and call it like normal Python.
+Wrap a short Python function with [`@par.jit`](api.md#parakeet.jit) and call it like normal Python.
 Parakeet compiles the types on the first call and runs native code after that.
 
 **Fused array math.** Instead of allocating temporary arrays for `x * a`, `tanh(...)`, and `+ b`, Parakeet fuses the expression into one parallel pass over memory:
@@ -83,7 +83,7 @@ def nearest(queries, refs):
   return np.argmin(np.sum((queries[:, None, :] - refs[None, :, :]) ** 2, axis=2), axis=1)
 ```
 
-**Comprehensions over variable-length sequences.** Filter a `RaggedArray` of DNA reads by Phred quality (or extract k-mers with a nested `for`) in parallel with plain Python comprehensions:
+**Comprehensions over variable-length sequences.** Filter a [`RaggedArray`](primitives.md#expand) of DNA reads by Phred quality (or extract k-mers with a nested `for`) in parallel with plain Python comprehensions:
 
 ```python
 @par.jit
@@ -91,13 +91,13 @@ def keep_high_q(reads, quals, min_q=25.0):
   return [r for r, q in zip(reads, quals) if np.mean(q) >= min_q]
 ```
 
-**Automatic differentiation.** `par.grad` and `par.value_and_grad` differentiate straight through NumPy ops, loops, and plain Python classes / `par.nn.Module` objects:
+**Automatic differentiation.** [`par.grad`](api.md#parakeet.grad) and [`par.value_and_grad`](api.md#parakeet.value_and_grad) differentiate straight through NumPy ops, loops, and plain Python classes / [`par.nn.Module`](api.md#parakeet.nn.Module) objects:
 
 ```python
 grad_w = par.grad(lambda w, x, y: np.mean((x @ w - y) ** 2))(w, x, y)
 ```
 
-**Direct `pandas` DataFrames.** Pass a real `pandas.DataFrame` or `pandas.Series` straight into `@par.jit` to run multi-core filtering, joins, rolling windows, and fused grouped aggregations:
+**Direct `pandas` DataFrames.** Pass a real `pandas.DataFrame` or `pandas.Series` straight into [`@par.jit`](api.md#parakeet.jit) to run multi-core filtering, joins, rolling windows, and fused grouped aggregations ([`parakeet.pandas`](wrappers.md#4-pandas-parakeetpandas)):
 
 ```python
 @par.jit
@@ -118,7 +118,7 @@ def ema(x, alpha=0.1):
   return out
 ```
 
-**Run the same function on Apple Metal or NVIDIA CUDA.** Move arrays once with `par.to_device` and run the exact same `@par.jit` function under `par.options(backend="cuda")` (or `"metal"`):
+**Run the same function on Apple Metal or NVIDIA CUDA.** Move arrays once with [`par.to_device`](api.md#parakeet.to_device) and run the exact same [`@par.jit`](api.md#parakeet.jit) function under [`par.options(backend="cuda")`](api.md#parakeet.options) (or `"metal"`):
 
 ```python
 x_gpu = par.to_device(x, backend="cuda")  # or "metal" on Apple Silicon
@@ -133,9 +133,9 @@ with par.options(backend="cuda"):
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Idiomatic Python &amp; NumPy</strong></div>
 
-Write NumPy expressions, comprehensions, explicit loops, Pythonic
-[`par.nn.Module`](language.md#objects-parnnmodule-and-records) / `@dataclass`
-objects, or explicit operators ([`par.map`](operators.md#map),
+Write NumPy expressions, comprehensions, explicit loops, ordinary Python classes
+([`par.nn.Module`](api.md#parakeet.nn.Module) / `@dataclass`), `pandas` DataFrames,
+or explicit operators ([`par.map`](operators.md#map),
 [`par.fold`](operators.md#fold), [`par.scan`](operators.md#scan),
 [`par.scatter_add`](operators.md#scatter_add),
 [`par.wavefront`](operators.md#wavefront)). Unsupported constructs fail loudly
@@ -151,15 +151,18 @@ Chained array expressions, boolean filters, same-key histograms, matrix
 products, pairwise distances, and online softmax attention fuse and tile into
 cache or GPU shared memory without materializing giant intermediates.
 
-[How Parakeet optimizes](primitives.md) · [Algebraic laws](algebra.md)
+[How Parakeet optimizes](primitives.md) · [Algebraic optimization](algebra.md)
 </div>
 
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Composable Gradients</strong></div>
 
-`par.grad`, `par.value_and_grad`, `par.jvp`, `par.vjp`, and `par.hvp`
-differentiate directly through loops, arrays, and `par.nn.Module` parameters,
-so forward pass, backward pass, and optimizer compile into one native step.
+[`par.grad`](api.md#parakeet.grad),
+[`par.value_and_grad`](api.md#parakeet.value_and_grad),
+[`par.jvp`](api.md#parakeet.jvp), [`par.vjp`](api.md#parakeet.vjp), and
+[`par.hvp`](api.md#parakeet.hvp) differentiate directly through loops, arrays,
+and [`par.nn.Module`](api.md#parakeet.nn.Module) parameters, so forward pass,
+backward pass, and optimizer compile into one native step.
 
 [Automatic differentiation](autodiff.md)
 </div>
@@ -170,7 +173,7 @@ so forward pass, backward pass, and optimizer compile into one native step.
 One Python function compiles to sequential C, multi-core threads, OpenMP, GCD,
 Apple Metal, or NVIDIA CUDA (with TF32 Tensor Cores). Keep arrays resident on
 device across calls with
-[`par.to_device`](backends.md#device-residency-and-data-movement).
+[`par.to_device`](api.md#parakeet.to_device).
 
 [Backends and GPUs](backends.md) · [Benchmarks](release-benchmarks.md)
 </div>
@@ -185,9 +188,11 @@ so you can recognize each style at a glance:
 * `*_numpy`: NumPy broadcasting and array expressions
 * `*_comp`: Python comprehensions
 * `*_loop`: explicit Python `for` loops
-* `*_par`: explicit Parakeet operators (`par.map`, `par.allpairs`, `par.fold`,
-  `par.imap`, `par.scatter_add`, `par.scan`)
-* `*_helpers`: wrapped `par.nn` / `par.optim` helpers where applicable
+* `*_par`: explicit Parakeet operators ([`par.map`](operators.md#map),
+  [`par.allpairs`](operators.md#allpairs), [`par.fold`](operators.md#fold),
+  [`par.imap`](operators.md#imap), [`par.scatter_add`](operators.md#scatter_add),
+  [`par.scan`](operators.md#scan))
+* `*_helpers`: wrapped [`par.nn`](api.md#parakeet.nn) / [`par.optim`](api.md#parakeet.optim) helpers where applicable
 * `*_pandas` / `*_scipy`: tabular [`parakeet.pandas`](wrappers.md#4-pandas-parakeetpandas) and [`parakeet.scipy`](wrappers.md#2-scipy-parakeetscipy) wrappers
 
 For elementwise work like `tanh(x * alpha) + beta`, `_numpy`, `_comp`, and
@@ -210,8 +215,8 @@ for papers, talks, and lineage.
 
 | Section | What is inside | Start here |
 |---|---|---|
-| **Guide** (how to use Parakeet) | Quickstart, Python subset & OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, porting guide, GPUs, tuning, debugging | [Quickstart](quickstart.md) · [Porting code](porting.md) · [Python subset &amp; OOP](language.md) |
-| **Examples** | Multi-style kernel gallery, nanoGPT training, bioinformatics & structural biology, diverse algorithms | [Kernel gallery](gallery.md) · [Train nanoGPT](gallery/nanogpt.md) · [Bioinformatics](bioinformatics.md) |
-| **Benchmarks** | 24-core EPYC, 32-core CPU, M1 Pro, and NVIDIA A100 runtime + compile-vs-runtime Pareto charts | [Release benchmarks](release-benchmarks.md) |
-| **Compiler** (how it works) | 8-operator IR & tiling, algebraic optimization laws, rewrite catalog, 12-pass pipeline, design scope | [Operators & tiling](primitives.md) · [Algebraic optimization](algebra.md) · [Compiler pipeline](internals.md) |
-| **Reference** | Public API, supported NumPy/SciPy/pandas functions, config options, migration, changelog | [API](api.md) · [Supported functions](supported.md) · [Changelog](changelog.md) |
+| **[Guide](quickstart.md)** (how to use Parakeet) | Quickstart, Python subset &amp; OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, porting guide, GPUs, tuning, debugging | [Quickstart](quickstart.md) · [Porting code](porting.md) · [Python subset &amp; OOP](language.md) |
+| **[Examples](gallery.md)** | Multi-style kernel gallery, nanoGPT training, bioinformatics &amp; structural biology, diverse algorithms | [Kernel gallery](gallery.md) · [Train nanoGPT](gallery/nanogpt.md) · [Bioinformatics](bioinformatics.md) |
+| **[Benchmarks](release-benchmarks.md)** | Per-problem GPU vs. CPU benchmarks (NVIDIA A100, 32-core CPU, 24-core EPYC, M1 Pro) and compile-vs-runtime Pareto charts | [Release benchmarks](release-benchmarks.md) |
+| **[Compiler](primitives.md)** | 8-operator IR &amp; tiling, algebraic optimizations, rewrite catalog, 12-pass pipeline, design scope | [Operators &amp; tiling](primitives.md) · [Algebraic optimization](algebra.md) · [Compiler pipeline](internals.md) |
+| **[Reference](api.md)** | Public API, supported NumPy/SciPy/pandas functions, config options, migration, changelog | [API](api.md) · [Supported functions](supported.md) · [Changelog](changelog.md) |

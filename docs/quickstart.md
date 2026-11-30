@@ -48,11 +48,14 @@ fast_rms = par.jit(lambda x: np.sqrt(np.mean(x * x)))
 par.run(rms.fn, x)
 ```
 
-## Four styles, one compiler
+## Writing the same kernel in different styles
 
 Parakeet compiles NumPy broadcasting (`_numpy`), comprehensions (`_comp`),
 explicit loops (`_loop`), and data-parallel operators (`_par`) through the same
-optimizer. Helper functions inline automatically; they do not need `@par.jit`:
+compiler pipeline, alongside ordinary Python classes (`@dataclass` and OOP
+methods), [`pandas.DataFrame` / `Series`](wrappers.md#4-pandas-parakeetpandas),
+and [`scipy`](wrappers.md#2-scipy-parakeetscipy) helpers. Helper functions
+inline automatically; they do not need [`@par.jit`](api.md#parakeet.jit):
 
 === "NumPy (`_numpy`)"
 
@@ -86,17 +89,27 @@ smoothing, histograms, tropical products, scans, attention, and cross-entropy.
 
 ## Gradients, modules, and optimizers
 
-Wrap any scalar-valued function with [`par.grad`](autodiff.md) or
-[`par.value_and_grad`](autodiff.md). You can differentiate plain NumPy
-functions, dicts/tuples, `@dataclass` records, or ordinary Python classes
-inheriting from [`par.nn.Module`](language.md#objects-parnnmodule-and-records)
-(Parakeet's zero-overhead compile-time model base class):
+Wrap any scalar-valued function with [`par.grad`](api.md#parakeet.grad) or
+[`par.value_and_grad`](api.md#parakeet.value_and_grad). You can differentiate
+plain NumPy functions, dicts/tuples, `@dataclass` records, or ordinary Python
+classes.
+
+Parakeet does **not** depend on or wrap PyTorch. For neural-network code,
+[`par.nn`](api.md#parakeet.nn) provides a small (~250-line) pure-NumPy
+convenience module implementing a PyTorch-inspired subset (`Module`, `Linear`,
+`Embedding`, `LayerNorm`, `RMSNorm`, `MultiHeadAttention`, `Sequential`, plus
+functional `relu`, `gelu`, `silu`, `softmax`, `log_softmax`, `layer_norm`,
+`rms_norm`, `scaled_dot_product_attention`, and `cross_entropy`). Everything in
+`par.nn` is ordinary NumPy underneath, so Parakeet's fusion and tiling passes
+apply automatically. Layer constructors use NumPy's default RNG automatically
+(pass `rng=np.random.default_rng(seed)` only when you want deterministic
+weights):
 
 ```python
 class TwoLayerMLP(par.nn.Module):
-  def __init__(self, width, hidden, rng):
-    self.fc1 = par.nn.Linear(width, hidden, rng=rng)
-    self.fc2 = par.nn.Linear(hidden, width, rng=rng)
+  def __init__(self, width, hidden):
+    self.fc1 = par.nn.Linear(width, hidden)
+    self.fc2 = par.nn.Linear(hidden, width)
 
   def __call__(self, x):
     return self.fc2(np.tanh(self.fc1(x)))
@@ -106,10 +119,9 @@ def mse_loss(model, x, y):
   return np.mean((model(x) - y) ** 2)
 
 
-rng = np.random.default_rng(0)
-model = TwoLayerMLP(width=32, hidden=64, rng=rng)
-x = rng.standard_normal((128, 32), dtype=np.float32)
-y = rng.standard_normal((128, 32), dtype=np.float32)
+model = TwoLayerMLP(width=32, hidden=64)
+x = np.random.randn(128, 32).astype(np.float32)
+y = np.random.randn(128, 32).astype(np.float32)
 
 loss_and_grad = par.value_and_grad(mse_loss)
 opt = par.optim.Adam(model, lr=1e-3)
@@ -118,15 +130,15 @@ model = opt.update(model, grads)
 ```
 
 See [Automatic differentiation](autodiff.md) and [Train nanoGPT](gallery/nanogpt.md)
-for both helper-based and from-scratch functional training loops.
+for both [`par.nn`](api.md#parakeet.nn) and from-scratch functional training loops.
 
 ## Sequences, alphabets, and tokenization
 
 To pass character sequences (DNA reads, protein chains, text corpora) into
 compiled code without `IntEnum` or dict boilerplate, use
-[`par.Alphabet`](language.md#strings-alphabets-and-tokenization) (fixed
-categorical alphabets) or [`par.Vocab`](language.md#strings-alphabets-and-tokenization)
-(corpus-derived tokenizers). Both compile down to a 256-entry lookup table:
+[`par.Alphabet`](api.md#parakeet.Alphabet) (fixed categorical alphabets) or
+[`par.Vocab`](api.md#parakeet.Vocab) (corpus-derived tokenizers). Both compile
+down to a 256-entry lookup table:
 
 ```python
 DNA = par.Alphabet("ACGT")
@@ -140,22 +152,31 @@ tokens = vocab.encode("parakeet")
 ## Picking a backend
 
 By default (`backend="auto"`), Parakeet parallelizes across all CPU cores.
-Switch backends per function, per call, globally, or for a block:
+Backend selection follows strict precedence: **per-call `_backend=` >
+per-function `@par.jit(backend=...)` > scoped [`par.options(...)`](api.md#parakeet.options)
+/ global `par.config.backend`**. In particular, a function pinned with
+`@par.jit(backend="metal")` is *not* overridden by `par.config.backend` or
+`par.options(...)` (only by passing `_backend=...` at the call site):
 
 ```python
-@par.jit(backend="metal")  # per function ("cuda", "gpu", "c", "threads", ...)
+@par.jit
 def f(x):
   return x * 2 + 1
 
 
-f(x, _backend="c")                             # single call
-par.config.backend = "threads"                 # process-wide
-with par.options(backend="c", num_threads=1):  # scoped block
+par.config.backend = "threads"                 # process-wide default
+with par.options(backend="c", num_threads=1):  # scoped override for unpinned functions
   f(x)
+
+@par.jit(backend="metal")                      # pinned per function ("cuda", "gpu", "c", "threads", ...)
+def f_gpu(x):
+  return x * 2 + 1
+
+f_gpu(x, _backend="c")                         # per-call override (highest precedence)
 ```
 
 See [Backends and GPUs](backends.md) for Metal, CUDA, and keeping arrays
-resident on device with `par.to_device`.
+resident on device with [`par.to_device`](api.md#parakeet.to_device).
 
 ## Errors and debugging
 

@@ -612,8 +612,14 @@ for side-by-side source code.
   <figcaption><strong>Figure 35.</strong> RNA-seq transcript quantification (100,000 reads × 120 isoforms, Pearson r &gt; 0.99, 24-core Colab EPYC). Parakeet in-memory rolling EC + EM runs in 8.07 ms, contrasted against full CLI <code>salmon quant</code> (236.8 ms, including disk FASTQ/output I/O) and <code>minimap2</code> + EM (2,205 ms).</figcaption>
 </figure>
 
-| Workload (24-core Colab EPYC) | Parakeet (fastest) | Parakeet (other styles) | Fastest comparator / baselines | Cold compile |
+<figure markdown="span">
+  ![OpenVax Isovar RNA-seq variant assembly and translation on 32-core CPU](assets/bench-bio-isovar-cpu32.svg)
+  <figcaption><strong>Figure 35b.</strong> OpenVax Isovar RNA-seq variant assembly and mutant peptide translation (2,000 somatic loci × 50 reads = 100,000 reads, 75 bp, 32-core CPU). Parakeet <code>par.parfor</code> leads (4.09 ms, cold 1.32 s), running 2.4× faster than parallel Numba (9.87 ms, cold 10.80 s), 387× faster than the pure-Python reference (1,583 ms), and 2,464× faster than <code>openvax/isovar</code>'s Python <code>VariantSequenceCreator</code> (10,077 ms, which performs exhaustive multi-branch graph assembly over pre-partitioned <code>AlleleRead</code> objects).</figcaption>
+</figure>
+
+| Workload (24-core Colab EPYC / 32-core CPU) | Parakeet (fastest) | Parakeet (other styles) | Fastest comparator / baselines | Cold compile |
 |---|---:|---:|---:|---:|
+| Isovar RNA-seq assembly (`2k` loci, `100k` reads, 32T) | **4.09 ms** (`parfor`, 32T) | 20.77 ms (1T) | Numba par `9.87`; Python ref `1,583`; `isovar` `10,077 ms` | `1.32 s` |
 | Edit distance (`1,000 × 256 bp`) | **0.645 ms** (Myers) | 4.20 ms (1T) / 8.63 ms (DP) | `rapidfuzz` `4.80`; Numba `5.99`; `edlib` `6.78 ms` | `0.14–0.29 s` |
 | Affine-gap Gotoh (`200 × 128 bp`) | **0.817 ms** (score) | 1.50 ms (traceback) / 15.86 ms (1T) | Numba `6.00`; `parasail` `11.97`; Biopython `14.20 ms` | `0.23–0.44 s` |
 | 2048-bit Tanimoto 1-NN (`256 × 8,192`) | **7.04 ms** (tiled) | 51.89 ms (1T) / 65.90 ms (loop) | Numba `8.99`; RDKit `262.9`; SciPy `7,381 ms` | `0.17–1.90 s` |
@@ -761,7 +767,12 @@ python tools/gen_benchmark_figures.py
   in-memory SSHash k-mer pseudoalignment while `minimap2` runs full
   splice-aware alignment. On RNA-seq EM quantification, Parakeet runs in-memory
   over preloaded arrays while `salmon quant` is timed as an end-to-end CLI
-  process including disk FASTQ/output I/O. On logistic regression CPU,
+  process including disk FASTQ/output I/O. On Isovar RNA-seq assembly, Parakeet
+  and Numba run all three stages (read partitioning, greedy overlap assembly
+  capped at `max_contigs=8` with monotonic coverage trimming, and codon
+  translation), while `openvax/isovar`'s `VariantSequenceCreator` runs
+  exhaustive multi-branch overlap assembly over pre-constructed `AlleleRead`
+  objects. On logistic regression CPU,
   `scikit-learn` runs quasi-Newton L-BFGS to convergence while all GD arms run
   50 full-batch steps. On the tabular suite, `Parakeet (direct pd.DataFrame)`
   includes per-call Arrow C Data Interface ingest while `pandas (eager)` runs
@@ -781,6 +792,7 @@ python tools/gen_benchmark_figures.py
   [GBDT trees](assets/modal-cpu32-trees.json) ·
   [scientific suite](assets/modal-cpu32-scientific.json) ·
   [bioinformatics suite](assets/modal-cpu32-bio.json) ·
+  [Isovar RNA-seq assembly](assets/modal-cpu32-isovar.json) ·
   [array compile reuse](assets/modal-cpu32-release.json)
 * **24-core Colab AMD EPYC 7B13:**
   [tabular / pandas suite](assets/colab-epyc24-pandas.json) ·
