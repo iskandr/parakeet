@@ -242,6 +242,33 @@ class _AssignedNames(ast.NodeVisitor):
   visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _comprehension
 
 
+class _SubscriptAssignedNames(ast.NodeVisitor):
+  def __init__(self) -> None:
+    self.names: set[str] = set()
+
+  def visit_Subscript(self, node: ast.Subscript) -> None:
+    if isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
+      self.names.add(node.value.id)
+    self.generic_visit(node)
+
+  def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+    pass
+
+  def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+    pass
+
+  def visit_ClassDef(self, node: ast.ClassDef) -> None:
+    pass
+
+
+def subscript_assigned_names(nodes: list[ast.stmt] | ast.AST) -> frozenset[str]:
+  """Root variable names targeted by ``name[...] = ...``, excluding nested function bodies."""
+  visitor = _SubscriptAssignedNames()
+  for n in nodes if isinstance(nodes, list) else [nodes]:
+    visitor.visit(n)
+  return frozenset(visitor.names)
+
+
 _assigned_cache: dict[int, tuple[ast.AST, frozenset[str]]] = {}
 
 

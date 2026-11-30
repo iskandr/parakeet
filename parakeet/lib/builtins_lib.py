@@ -600,7 +600,20 @@ def _has_attr_static(el, obj, name: str) -> bool:
       ):
         return True
     raw = inspect.getattr_static(rec.cls, name, _MISSING_ATTR)
-    return isinstance(raw, (property, pytypes.FunctionType, staticmethod, classmethod))
+    if isinstance(raw, (property, pytypes.FunctionType, staticmethod, classmethod)):
+      return True
+    if raw is not _MISSING_ATTR and not hasattr(raw, "__get__"):
+      return True
+    if not (name.startswith("__") and name.endswith("__")):
+      raw_ga = inspect.getattr_static(rec.cls, "__getattr__", _MISSING_ATTR)
+      if isinstance(raw_ga, pytypes.FunctionType):
+        try:
+          with el.trial():
+            el.getattr(obj, name)
+          return True
+        except TypeInferenceError:
+          return False
+    return False
   if isinstance(obj, TypeVal):
     return name in ("itemsize", "type")
   if isinstance(obj, (tuple, PyFunc, Closure, BoundMethod, Partial, RangeVal)) or obj is None:
@@ -627,6 +640,23 @@ def _getattr_builtin(el, obj, name, default=_NO_DEFAULT):
   if default is not _NO_DEFAULT:
     return default
   raise el.error(TypeInferenceError, f"{describe(obj)} has no attribute {name!r}")
+
+
+@register(callable)
+def _callable_builtin(el, obj):
+  from ..syntax.values import BoundMethod, Closure, Partial, PyFunc
+
+  if isinstance(obj, (PyFunc, Closure, BoundMethod, Partial, TypeVal, ComplexTypeVal)):
+    return Const(True, WeakBool)
+  if isinstance(obj, (Expr, ArrayVal, RangeVal, tuple, dict, list, str, bytes)) or obj is None:
+    return Const(False, WeakBool)
+  rec = record_type(obj)
+  if rec is not None and rec.cls is not dict:
+    for base in rec.cls.__mro__:
+      if "__call__" in base.__dict__:
+        return Const(base.__dict__["__call__"] is not None, WeakBool)
+    return Const(False, WeakBool)
+  return Const(builtins.callable(obj), WeakBool)
 
 
 @register(functools.partial, name="functools.partial")

@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.16.0 (November 29, 2026)
+
+Expanded wild pandas compatibility from 49/80 to 78/80 real-world tutorial
+snippets using six general, zero-special-case compiler and Arrow mechanisms
+(array protocol, compile-time `__getattr__` and functional `__setitem__`,
+lazy `pandas.*` module registration, lexicographic `RaggedArray[uint8]`
+factorization, naive Arrow timestamps with `.dt` calendar math, and pure-Python
+DataFrame/GroupBy methods), fixed a latent filter-fusion scope bug, and added
+a dedicated Porting Code to Parakeet guide.
+
+### General compiler & Arrow protocols (zero library special-casing)
+
+- **NumPy `__array__` protocol in `@par.jit` (`parakeet/frontend/elab.py`, `parakeet/lib/core.py`):**
+  Any `@par.record` class implementing `def __array__(self, dtype=None)` now
+  coerces cleanly inside every NumPy ufunc (`np.log`, `np.exp`, `np.sqrt`,
+  ...), `np.where`, and array literals, unlocking `np.log(df.price)` and
+  `np.where(df.price > 100, ...)` directly on `Series` and custom user wrappers.
+- **Compile-time `__getattr__`, functional `__setitem__`, and `callable()` (`parakeet/frontend/elab.py`, `parakeet/lib/builtins_lib.py`):**
+  Added general `__getattr__` delegation on records (with crisp compile-time
+  `TypeInferenceError` when `AttributeError` is raised), local functional
+  rebinding for `dict["k"] = v` and `_pk_setitem(key, value)` records (mirroring
+  `obj.x = v`), and built-in `callable(obj)`.
+- **Lazy optional `pandas.*` registration (`parakeet/lib/core.py`, `parakeet/frontend/elab.py`, `parakeet/pandas.py`):**
+  Mirrored `_scipy_hooked` so top-level `pd.merge`, `pd.concat`,
+  `pd.merge_asof`, `pd.cut`, `pd.qcut`, `pd.pivot_table`, `pd.isna`/`pd.isnull`,
+  `pd.notna`/`pd.notnull`, `pd.Series`, and `pd.DataFrame` compile directly
+  when `pandas` is imported (also fixing lazy `scipy.*` / `pandas.*` lookup
+  inside `Elaborator.lift`).
+- **Naive Arrow temporal formats (`parakeet/arrow.py`):**
+  Added support for timezone-naive Arrow timestamps and dates (`tsn:` zero-copy
+  `int64` nanoseconds, `tsu:`, `tsm:`, `tss:`, `tdD`, `tdm`) while continuing
+  to reject timezone-aware timestamps loudly.
+- **Filter-fusion scope ownership bug fix (`parakeet/transforms/fusion.py`):**
+  Preserved existing `Scope` identity inside in-place rewriters
+  (`_FoldIdenticalSelect` and `CollapseFilterChain`) so deduplicating or
+  fusing filters inside `ForRange` loops never invents phantom owned variables
+  on `ForRange.scope` or `ReleaseScope`.
+
+### Expanded `parakeet.pandas` coverage & Porting guide
+
+- **String-key factorization & `.dt` calendar accessor (`parakeet/pandas.py`):**
+  Added order-preserving 8-byte prefix `uint64` sort + exact lexicographic
+  tie-breaking on `RaggedArray[uint8]`, unlocking string keys across
+  `groupby` (single and multi-key), `merge`, `unique`, `value_counts`,
+  `sort_values`, and `drop_duplicates`. Added `DatetimeAccessor` (`.dt.year`,
+  `.month`, `.day`, `.dayofweek`, `.weekday`, `.dayofyear`, `.quarter`,
+  `.hour`, `.minute`, `.second`, `.nanosecond`, `.is_leap_year`).
+- **Wild pandas DataFrame/Series/GroupBy methods (`parakeet/pandas.py`):**
+  Added `df.col` and `gb.col` attribute access, `df["col"] = expr`, callable
+  `df.assign(k=lambda d: ...)`, `df.pipe`, `df.apply(axis=0|1)`, `df.describe`,
+  `df.corr`, `Series.corr`, `Series.replace`, `Series.interpolate`,
+  `Series.isnull`/`notnull`, `reset_index`, integer `cut(x, bins=k)` & `qcut`,
+  dense `PivotTable` via `pivot_table`, `GroupBy` multi-column defaults
+  (`sum()`, `count()`, `mean()`, ...), `size()`, `first()`, `last()`,
+  `nunique()`, `apply()`, `as_index=False`, and callable `[len, min, max]` in
+  `agg()`.
+- **Documentation & runnable examples (`docs/porting.md`, `docs/wrappers.md`, `examples/pandas_workflows.py`):**
+  Added a new **Porting Code to Parakeet** guide covering pandas, NumPy/SciPy,
+  Numba, PyTorch/JAX, plain Python OOP, and troubleshooting, expanded
+  `docs/wrappers.md` with multi-step pandas examples and protocol explanations,
+  and added runnable `examples/pandas_workflows.py`.
+
 ## 1.15.0 (November 29, 2026)
 
 Ordinary undecorated Python classes, fieldless classes, `types.SimpleNamespace`,

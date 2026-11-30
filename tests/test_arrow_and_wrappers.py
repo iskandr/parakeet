@@ -1383,3 +1383,371 @@ def test_pandas_v112_review_edge_cases():
   np.testing.assert_allclose(s_agg_v, [2.0, 2.0])
   np.testing.assert_array_equal(am_t.columns["px"].valid, [False, True, True])
   np.testing.assert_allclose(am_t.columns["px"].data[1:], [50.0, 100.0])
+
+
+def test_general_protocols_array_getattr_setitem_and_callable():
+  """Verify the 3 general compiler protocols (__array__, __getattr__, _pk_setitem/dict setitem) + callable()."""
+  from dataclasses import dataclass
+
+  @par.record
+  @dataclass
+  class ScaledVec:
+    data: np.ndarray
+    scale: float
+
+    def __array__(self, dtype=None):
+      out = self.data * self.scale
+      return out if dtype is None else out.astype(dtype)
+
+    def __getattr__(self, name: str):
+      if name == "doubled":
+        return self.data * 2.0
+      raise AttributeError(f"ScaledVec has no attribute {name!r}")
+
+    def _pk_setitem(self, key: str, value):
+      if key == "scale":
+        return ScaledVec(self.data, value)
+      raise KeyError(key)
+
+  @par.record
+  @dataclass
+  class CallableBias:
+    bias: float
+
+    def __call__(self, x):
+      return x + self.bias
+
+  @par.jit
+  def use_protocols(v, cb, d):
+    logged = np.log(v)
+    picked = np.where(v > 4.0, v, 0.0)
+    dbl = v.doubled
+    v["scale"] = 3.0
+    d["c"] = d["a"] + d["b"]
+    return (
+      logged,
+      picked,
+      dbl,
+      v.scale,
+      d["c"],
+      callable(cb),
+      callable(v),
+      callable(lambda z: z + 1.0),
+    )
+
+  sv = ScaledVec(np.array([1.0, 2.0, 3.0]), 2.0)
+  d_in = {"a": 10.0, "b": 5.0}
+  logged, picked, dbl, new_scale, d_c, cb_c, v_c, lam_c = use_protocols(sv, CallableBias(1.5), d_in)
+  np.testing.assert_allclose(logged, np.log(np.array([2.0, 4.0, 6.0])))
+  np.testing.assert_allclose(picked, [0.0, 0.0, 6.0])
+  np.testing.assert_allclose(dbl, [2.0, 4.0, 6.0])
+  assert new_scale == 3.0 and sv.scale == 2.0  # functional value semantics
+  assert d_c == 15.0 and "c" not in d_in
+  assert cb_c is True and v_c is False and lam_c is True
+
+  # Missing attribute raised from __getattr__ produces clean TypeInferenceError
+  @par.jit
+  def bad_attr(v):
+    return v.nonexistent
+
+  with pytest.raises(par.TypeInferenceError, match="ScaledVec has no attribute"):
+    bad_attr(sv)
+
+
+def test_wild_pandas_string_keys_datetime_and_methods_zero_dep():
+  """Zero-dependency tests for string-key groupby/merge/dedup, .dt calendar math, pivot_table, and DataFrame methods."""
+  # Strings > 8 bytes with identical 8-byte prefix ("prefix_0...") to test exact lexicographic tie-breaking
+  names = par.RaggedArray.from_sequences(
+    [
+      np.frombuffer(s, np.uint8)
+      for s in (
+        b"prefix_00_beta",
+        b"prefix_00_alpha",
+        b"prefix_00_beta",
+        b"prefix_00_gamma",
+        b"prefix_00_alpha",
+        b"prefix_00_beta",
+      )
+    ]
+  )
+  df = ppd.DataFrame(
+    {
+      "country": names,
+      "dept": np.array([1, 0, 1, 0, 1, 0], dtype=np.int64),
+      "price": np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+      "qty": np.array([2, 1, 3, 2, 1, 4], dtype=np.int64),
+    }
+  )
+  lookup = ppd.DataFrame(
+    {
+      "country": par.RaggedArray.from_sequences(
+        [np.frombuffer(s, np.uint8) for s in (b"prefix_00_gamma", b"prefix_00_alpha")]
+      ),
+      "tax": np.array([0.2, 0.1]),
+    }
+  )
+  # Epoch nanoseconds: 1969-12-31T23:59:59, 1970-01-01T00:00:00, 2000-02-29T12:34:56.789, 2024-03-01T08:15:30
+  ts_ns = np.array(
+    [
+      -1_000_000_000,
+      0,
+      951_827_696_789_000_000,
+      1_709_280_930_000_000_000,
+    ],
+    dtype=np.int64,
+  )
+  ts_s = ppd.Series(ts_ns, name="ts")
+
+  @par.jit
+  def workflow(d, r, ts):
+    d["total"] = d.price * d.qty
+    d2 = d.assign(doubled=lambda x: x.total * 2.0).pipe(lambda x: x[x.price > 15.0])
+    log_p = np.log(d.price)
+    hi = np.where(d.price >= 30.0, 1.0, 0.0)
+    gb_str = d.groupby("country").price.agg([len, min, max])
+    gb_mk = d.groupby(["country", "dept"])["price"].sum()
+    gb_sz = d.groupby("dept").size()
+    gb_cnt = d.groupby("dept").count()
+    gb_fl = (d.groupby("dept").price.first(), d.groupby("dept").price.last(), d.groupby("dept").price.nunique())
+    gb_app = d.groupby("dept").apply(lambda g: g.price.mean())
+    vc = d.country.value_counts()
+    dd = d.drop_duplicates(subset=["country"])
+    merged = ppd.merge(d, r, on="country", how="inner")
+    piv = ppd.pivot_table(d, values="price", index="country", columns="dept", aggfunc="sum")
+    col_rng = d[["price", "qty"]].apply(lambda c: c.max() - c.min(), axis=0)
+    row_val = d.apply(lambda row: row["price"] * row["qty"], axis=1)
+    desc = d[["price", "qty"]].describe()
+    corr_df = d[["price", "qty"]].corr()
+    cat_df = ppd.concat([r, r])
+    binned = ppd.cut(d.price, 3)
+    dt_parts = (
+      ts.dt.year.values,
+      ts.dt.month.values,
+      ts.dt.day.values,
+      ts.dt.dayofweek.values,
+      ts.dt.hour.values,
+      ts.dt.minute.values,
+      ts.dt.second.values,
+      ts.dt.is_leap_year.values,
+    )
+    return (
+      d2.table,
+      log_p,
+      hi,
+      gb_str.table,
+      gb_mk.values,
+      gb_sz.values,
+      gb_cnt.table,
+      gb_fl[0].values,
+      gb_fl[1].values,
+      gb_fl[2].values,
+      gb_app.values,
+      vc.table,
+      dd.table,
+      merged.table,
+      piv,
+      col_rng.values,
+      row_val.values,
+      desc.table,
+      corr_df.table,
+      cat_df.table,
+      binned.values,
+      dt_parts,
+    )
+
+  (
+    d2_t,
+    log_p,
+    hi,
+    gb_str_t,
+    gb_mk_v,
+    gb_sz_v,
+    gb_cnt_t,
+    gb_first,
+    gb_last,
+    gb_nuniq,
+    gb_app_v,
+    vc_t,
+    dd_t,
+    merged_t,
+    piv,
+    col_rng_v,
+    row_val_v,
+    desc_t,
+    corr_t,
+    cat_t,
+    binned_v,
+    dt_parts,
+  ) = workflow(df, lookup, ts_s)
+
+  assert len(d2_t) == 5
+  np.testing.assert_allclose(log_p, np.log(df["price"].values))
+  np.testing.assert_allclose(hi, [0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+  assert [bytes(s) for s in gb_str_t.columns["country"]] == [b"prefix_00_alpha", b"prefix_00_beta", b"prefix_00_gamma"]
+  np.testing.assert_array_equal(gb_str_t.columns["count"], [2, 3, 1])
+  np.testing.assert_allclose(gb_str_t.columns["min"], [20.0, 10.0, 40.0])
+  np.testing.assert_allclose(gb_str_t.columns["max"], [50.0, 60.0, 40.0])
+  assert len(gb_mk_v) == 5
+  np.testing.assert_array_equal(gb_sz_v, [3, 3])
+  np.testing.assert_array_equal(gb_cnt_t.columns["price"], [3, 3])
+  np.testing.assert_allclose(gb_first, [20.0, 10.0])
+  np.testing.assert_allclose(gb_last, [60.0, 50.0])
+  np.testing.assert_array_equal(gb_nuniq, [3, 3])
+  np.testing.assert_allclose(gb_app_v, [40.0, 30.0])
+  assert [bytes(s) for s in vc_t.columns["value"]] == [b"prefix_00_beta", b"prefix_00_alpha", b"prefix_00_gamma"]
+  np.testing.assert_array_equal(vc_t.columns["count"], [3, 2, 1])
+  assert len(dd_t) == 3
+  assert len(merged_t) == 3
+  assert piv.values.shape == (3, 2)
+  np.testing.assert_allclose(piv.values, [[20.0, 50.0], [60.0, 40.0], [40.0, 0.0]])
+  np.testing.assert_allclose(col_rng_v, [50.0, 3.0])
+  np.testing.assert_allclose(row_val_v, df["price"].values * df["qty"].values)
+  assert len(desc_t.columns["price"]) == 8 and np.isclose(desc_t.columns["price"][1], 35.0)
+  np.testing.assert_allclose(corr_t.columns["price"][0], 1.0)
+  assert len(cat_t) == 4
+  assert int(np.sum(binned_v.valid)) == 6
+  yr, mo, dy, dow, hr, mn, sc, leap = dt_parts
+  np.testing.assert_array_equal(yr, [1969, 1970, 2000, 2024])
+  np.testing.assert_array_equal(mo, [12, 1, 2, 3])
+  np.testing.assert_array_equal(dy, [31, 1, 29, 1])
+  np.testing.assert_array_equal(dow, [2, 3, 1, 4])  # Wed, Thu, Tue, Fri
+  np.testing.assert_array_equal(hr, [23, 0, 12, 8])
+  np.testing.assert_array_equal(mn, [59, 0, 34, 15])
+  np.testing.assert_array_equal(sc, [59, 0, 56, 30])
+  np.testing.assert_array_equal(leap, [False, False, True, True])
+
+  # Series.replace & Series.interpolate
+  @par.jit
+  def rep_interp(s_int, s_nan):
+    return s_int.replace(0, 99).values, s_nan.interpolate().values
+
+  r_out, i_out = rep_interp(
+    ppd.Series(np.array([0, 1, 0, 2], dtype=np.int64)),
+    ppd.Series(np.array([1.0, np.nan, np.nan, 4.0, np.nan, 6.0])),
+  )
+  np.testing.assert_array_equal(r_out, [99, 1, 99, 2])
+  np.testing.assert_allclose(i_out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+
+
+def test_v116_reviewer_edge_cases():
+  """Regression tests for all PR #132 review findings (loops, nulls, cut/qcut, corr, empty groups, precision)."""
+  from dataclasses import dataclass
+
+  # 1. Functional dict["k"] = v and df["col"] = expr carried cleanly across for/while loops
+  @par.jit
+  def loop_rebind(d, df, n):
+    for _ in range(n):
+      d["acc"] = d["acc"] + 1.0
+      df["x"] = df.x + 1.0
+    return d["acc"], df.x.values
+
+  acc_v, df_x = loop_rebind({"acc": 0.0}, ppd.DataFrame({"x": np.array([1.0, 2.0])}), 4)
+  assert np.isclose(acc_v, 4.0)
+  np.testing.assert_allclose(df_x, [5.0, 6.0])
+
+  # 2. hasattr / getattr respect __getattr__, callable respects ComplexTypeVal & __call__ = None
+  @par.record
+  @dataclass
+  class NonCallableExplicit:
+    x: float
+    __call__ = None
+
+  @par.jit
+  def introspect(df, nc):
+    return (
+      hasattr(df, "x"),
+      hasattr(df, "missing"),
+      getattr(df, "x").sum(),
+      getattr(df, "missing", -1.0),
+      callable(np.complex64),
+      callable(nc),
+    )
+
+  h1, h2, gx, gm, c_cplx, c_nc = introspect(ppd.DataFrame({"x": np.array([2.0, 3.0])}), NonCallableExplicit(1.0))
+  assert h1 is True and h2 is False and np.isclose(gx, 5.0) and np.isclose(gm, -1.0)
+  assert c_cplx is True and c_nc is False
+
+  # 3. Recursive __array__ raises TypeInferenceError cleanly (no RecursionError)
+  @par.record
+  @dataclass
+  class SelfArray:
+    x: float
+
+    def __array__(self, dtype=None):
+      return self
+
+  @par.jit
+  def bad_arr(a):
+    return np.log(a)
+
+  with pytest.raises(par.TypeInferenceError, match="__array__"):
+    bad_arr(SelfArray(1.0))
+
+  # 4. Series.__array__ preserves MaskedArray null semantics, cut/qcut exact edges, corr on constant series,
+  #    GroupBy empty frame & NaN handling, SeriesGroupBy.size(as_index=False), 64-bit timestamp argsort, NaT .dt
+  @par.jit
+  def edge_suite(s_mfloat, s_cut, s_large, s_const, df_empty, df_nan_gb, ts_masked):
+    w_out = np.where(s_mfloat > 1.0, s_mfloat, 0.0)
+    c_exact = ppd.cut(s_cut, 3)
+    qc_large = ppd.qcut(s_large, 4)
+    c_const = s_const.corr(s_const)
+    gb_e = df_empty.groupby("k", 3)
+    ef, el = gb_e.first("v"), gb_e.last("v")
+    gb_nan = df_nan_gb.groupby("k", as_index=False)
+    nan_sum = gb_nan.v.sum()
+    nan_cnt = gb_nan.v.count()
+    nan_sz = gb_nan.v.size()
+    ts_ord = ts_masked.argsort()
+    dt_yr = ts_masked.dt.year
+    return (
+      w_out,
+      c_exact.values,
+      qc_large.values,
+      c_const,
+      ef,
+      el,
+      nan_sum.table,
+      nan_cnt.table,
+      nan_sz.table,
+      ts_ord,
+      dt_yr.values,
+    )
+
+  s_mf = ppd.Series(
+    pa_pk.MaskedArray(np.array([5.0, 10.0, 0.5]), np.array([True, False, True], dtype=np.bool_)),
+    name="v",
+  )
+  df_e = ppd.DataFrame({"k": np.empty(0, dtype=np.int64), "v": np.empty(0, dtype=np.float64)})
+  df_ngb = ppd.DataFrame({"k": np.array([0, 0, 1], dtype=np.int64), "v": np.array([2.0, np.nan, 4.0])})
+  # Two timestamps 1ns apart (> 2^53) + an INT64_MIN NaT masked invalid
+  t0 = np.int64(1_709_280_930_000_000_002)
+  t1 = np.int64(1_709_280_930_000_000_001)
+  nat = np.int64(-(1 << 63))
+  ts_m = ppd.Series(
+    pa_pk.MaskedArray(np.array([t0, nat, t1], dtype=np.int64), np.array([True, False, True], dtype=np.bool_)),
+    name="ts",
+  )
+
+  w_out, c_ex, qc_l, c_const, ef, el, n_sum, n_cnt, n_sz, ts_ord, dt_yr = edge_suite(
+    s_mf,
+    ppd.Series(np.array([0.0, 1.0, 2.0, 3.0])),
+    ppd.Series(np.array([50000.0, 50001.0, 50002.0, 50003.0, 50004.0])),
+    ppd.Series(np.array([0.1, 0.1, 0.1])),
+    df_e,
+    df_ngb,
+    ts_m,
+  )
+  # Null element (index 1, raw payload 10.0) must NOT trigger > 1.0!
+  np.testing.assert_allclose(w_out, [5.0, 0.0, 0.0])
+  # cut([0, 1, 2, 3], 3) matches pandas exact interior edges -> [0, 0, 1, 2]
+  np.testing.assert_array_equal(c_ex.data, [0, 0, 1, 2])
+  assert bool(qc_l.valid.all())  # min value 50000.0 is valid (no ULP underflow!)
+  assert np.isnan(c_const)
+  assert len(ef) == 3 and bool(np.all(np.isnan(ef))) and bool(np.all(np.isnan(el)))
+  np.testing.assert_allclose(n_sum.columns["v"], [2.0, 4.0])
+  np.testing.assert_array_equal(n_cnt.columns["v"], [1, 1])
+  np.testing.assert_array_equal(n_sz.columns["v"], [2, 1])
+  # 1ns precision preserved & NaT sorted last
+  np.testing.assert_array_equal(ts_ord, [2, 0, 1])
+  np.testing.assert_array_equal(dt_yr.valid, [True, False, True])
+  np.testing.assert_array_equal(dt_yr.data[[0, 2]], [2024, 2024])

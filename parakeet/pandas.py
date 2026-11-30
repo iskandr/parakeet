@@ -51,28 +51,27 @@ API_BASELINE: dict[str, str] = {
 }
 
 SUPPORTED_OPERATIONS: dict[str, str] = {
-  "Series arithmetic & comparisons": "+, -, *, /, //, %, **, &, |, ~, <, <=, >, >=, ==, !=, abs(), clip(), between(), where(), mask(), round(), astype(), map(), apply() -> IndexMap",
-  "Series reductions & order stats": "sum(), mean(), min(), max(), count(), std(ddof=1), var(ddof=1), any(), all(), idxmin(), idxmax(), median(), quantile(q)",
-  "Series null handling": "isna(), notna(), fillna(value), ffill(), bfill(), dropna() -> IndexMap / IndexScan / IndexFilter",
+  "Series arithmetic & comparisons": "+, -, *, /, //, %, **, &, |, ~, <, <=, >, >=, ==, !=, abs(), clip(), between(), where(), mask(), replace(), round(), astype(), map(), apply(), plus any NumPy ufunc (np.log, np.where, ...) via __array__ -> IndexMap",
+  "Series reductions & order stats": "sum(), mean(), min(), max(), count(), std(ddof=1), var(ddof=1), any(), all(), idxmin(), idxmax(), median(), quantile(q), corr(other)",
+  "Series null handling": "isna()/isnull(), notna()/notnull(), fillna(value), ffill(), bfill(), interpolate(), dropna() -> IndexMap / IndexScan / IndexFilter",
   "Series transforms & windows": "shift(), diff(), pct_change(), isin(), cumsum(), cumprod(), cummax(), cummin(), expanding().{sum,mean,min,max}(), rolling(w).{sum,mean,min,max,var,std}(), ewm(alpha|span|halflife|com).{mean (parallel scan),var,std}()",
-  "Series string accessor (.str)": "str.len(), str.startswith(), str.endswith(), str.contains(), str.lower(), str.upper() over RaggedArray[uint8] -> IndexMap",
-  "Series sorting, ranking & binning": "sort_values(), argsort(), rank(), nlargest(), nsmallest(), unique(), nunique(), value_counts(), cut(x, bins)",
-  "DataFrame column & row ops": "df['col'], df[['a', 'b']], df[mask], df.loc[...], df.iloc[...], shape, copy(), head(), tail(), select(), assign(), drop(), drop_duplicates(), rename(), dropna(), fillna(), sort_values(), nlargest(), nsmallest(), len(df), 'col' in df, iter(df)",
-  "DataFrame GroupBy aggregations": "df.groupby(key_or_keys, n_groups=None) and df.groupby(...)['col'] with sum()/mean()/min()/max()/prod()/count()/var()/std()/agg()/transform() -> fused IndexScatter",
-  "Joins & concatenation": "df.merge(right, on=..., how='left'|'inner'), merge_asof(left, right, on=..., direction='backward'|'forward'|'nearest'), df.join_lookup(key_col, index, default=0), parakeet.pandas.concat(objs)",
-  "pandas / Arrow interop": "Direct pd.DataFrame/pd.Series args in @par.jit, from_pandas(), to_pandas(), __arrow_c_array__, __arrow_c_stream__",
+  "Series string & datetime accessors": "str.{len,startswith,endswith,contains,lower,upper}() over RaggedArray[uint8]; dt.{year,month,day,dayofweek,weekday,dayofyear,quarter,hour,minute,second,nanosecond,is_leap_year} over naive datetime64/Arrow timestamps -> IndexMap",
+  "Series sorting, ranking & binning": "sort_values(), argsort(), rank(), nlargest(), nsmallest(), unique(), nunique(), value_counts() (numeric and string), cut(x, bins), qcut(x, q)",
+  "DataFrame column & row ops": "df['col'], df.col, df[['a', 'b']], df[mask], df['new'] = expr, df.loc[...], df.iloc[...], shape, copy(), head(), tail(), select(), assign(k=val_or_fn), pipe(), apply(axis=0|1), describe(), corr(), reset_index(), drop(), drop_duplicates(), rename(), dropna(), fillna(), sort_values(), nlargest(), nsmallest(), len(df), 'col' in df, iter(df)",
+  "DataFrame GroupBy aggregations": "df.groupby(key_or_keys, n_groups=None, as_index=True) (numeric or string keys, single or multi-key) with sum()/mean()/min()/max()/prod()/count()/size()/var()/std()/first()/last()/nunique()/agg()/transform()/apply(); pivot_table()",
+  "Joins & concatenation": "df.merge(right, on=..., how='left'|'inner') & pd.merge(...) (numeric or string keys), merge_asof(left, right, on=...), df.join_lookup(key_col, index, default=0), pd.concat(objs)",
+  "pandas / Arrow interop": "Direct pd.DataFrame/pd.Series args & pd.* module calls in @par.jit, from_pandas(), to_pandas(), __arrow_c_array__, __arrow_c_stream__",
 }
 
 UNSUPPORTED_OPERATIONS: dict[str, str] = {
   "Index / MultiIndex alignment": "Parakeet tables are positional (0..N-1); align keys explicitly before calling @par.jit",
-  "inplace=True mutations": "Follows pandas 3.0 Copy-on-Write semantics; assign the returned DataFrame/Series instead",
-  "Arbitrary Python object columns": "Only numeric, bool, MaskedArray, and RaggedArray[uint8] (UTF-8 bytes) columns are supported",
-  "Timezone-aware datetime / Period / Timedelta": "Convert timestamps to integer epoch units (int64) before @par.jit",
+  "inplace=True mutations": "Follows pandas 3.0 Copy-on-Write semantics; df['col'] = expr rebinds locally inside @par.jit (return the updated DataFrame)",
+  "Arbitrary Python object columns": "Only numeric, bool, naive datetime64/timestamp, MaskedArray, and RaggedArray[uint8] (UTF-8 bytes) columns are supported",
+  "Timezone-aware datetime / Period / Timedelta": "Convert timezone-aware timestamps to UTC naive datetime64 or int64 epoch units before @par.jit",
   "String regex & locale collation": "Use s.str.{len,startswith,endswith,contains,lower,upper} or byte-level RaggedArray[uint8] kernels",
-  "Dynamic-cardinality string groupby": "Encode string group keys to integer IDs first (single- and multi-key integer groupby work directly with n_groups=None)",
-  "pivot / pivot_table / melt / stack / unstack": "Reshape or construct dense/CSR arrays explicitly",
+  "Dynamic runtime df.query() / df.eval()": "Write standard Python/NumPy filter expressions (df[(df.price > 50) & df.active])",
+  "Data-dependent output column schemas": "pivot_table() returns a dense PivotTable(index, columns, values) rather than dynamically named DataFrame columns",
   "rolling / expanding custom Python UDFs": "Use rolling(w).{sum,mean,min,max,var,std}(), expanding().{sum,mean,min,max}(), ewm().{mean,var,std}(), or par.imap / par.scan directly",
-  "DataFrame.apply(axis=1) with dynamic types": "Use par.map or columnwise expressions inside @par.jit",
 }
 
 
@@ -114,6 +113,241 @@ def _max_sentinel(arr):
   if dt == np.int32:
     return np.int32(2147483647)
   return np.int64((1 << 63) - 1)
+
+
+def _rag_prefix64(vals, offs, i):
+  s = np.int64(offs[i])
+  e = np.int64(offs[i + 1])
+  acc = np.uint64(0)
+  for k in range(8):
+    pos = s + k
+    if pos < e:
+      b = np.uint64(vals[pos])
+    else:
+      b = np.uint64(0)
+    acc = (acc << np.uint64(8)) | b
+  return acc
+
+
+def _rag_cmp(vals, offs, i, j):
+  si = np.int64(offs[i])
+  ei = np.int64(offs[i + 1])
+  sj = np.int64(offs[j])
+  ej = np.int64(offs[j + 1])
+  li = ei - si
+  lj = ej - sj
+  m = li if li < lj else lj
+  res = 0
+  for k in range(m):
+    if res == 0:
+      bi = vals[si + k]
+      bj = vals[sj + k]
+      if bi < bj:
+        res = -1
+      elif bi > bj:
+        res = 1
+  if res == 0:
+    if li < lj:
+      res = -1
+    elif li > lj:
+      res = 1
+  return res
+
+
+def _argsort_ragged(rag: RaggedArray):
+  """Exact lexicographic argsort of a ``RaggedArray[uint8]`` (UTF-8 string column)."""
+  n = len(rag)
+  if n == 0:
+    return np.empty(0, dtype=np.int64)
+  vals = rag.values
+  offs = rag.offsets
+  p64 = _pimap(lambda i: _rag_prefix64(vals, offs, i), (n,))
+  order = np.argsort(p64, kind="mergesort").copy()
+  run_start = 0
+  while run_start < n:
+    pk = p64[order[run_start]]
+    run_end = run_start + 1
+    while run_end < n and p64[order[run_end]] == pk:
+      run_end = run_end + 1
+    if run_end - run_start > 1:
+      for a in range(run_start + 1, run_end):
+        key_idx = order[a]
+        j = a - 1
+        while j >= run_start and _rag_cmp(vals, offs, order[j], key_idx) > 0:
+          order[j + 1] = order[j]
+          j = j - 1
+        order[j + 1] = key_idx
+    run_start = run_end
+  return order
+
+
+def _factorize_ragged(rag: RaggedArray):
+  """Sorted unique ``RaggedArray[uint8]`` and dense ``0..K-1`` int64 group codes."""
+  n = len(rag)
+  if n == 0:
+    return rag, np.empty(0, dtype=np.int64)
+  order = _argsort_ragged(rag)
+  vals = rag.values
+  offs = rag.offsets
+  codes = np.empty(n, dtype=np.int64)
+  is_new = np.zeros(n, dtype=np.bool_)
+  is_new[0] = True
+  cur_id = np.int64(0)
+  codes[order[0]] = cur_id
+  for k in range(1, n):
+    if _rag_cmp(vals, offs, order[k], order[k - 1]) != 0:
+      cur_id = cur_id + np.int64(1)
+      is_new[k] = True
+    codes[order[k]] = cur_id
+  uniq_idx = order[is_new]
+  return rag[uniq_idx], codes
+
+
+def _factorize_column(col):
+  """Factorize a numeric, ``MaskedArray``, or ``RaggedArray[uint8]`` column into ``(unique_vals, codes, valid_or_None)``."""
+  if isinstance(col, MaskedArray):
+    kv = col.valid
+    raw = col.data
+    if isinstance(raw, RaggedArray):
+      valid_idx = np.nonzero(kv)[0]
+      if len(valid_idx) == 0:
+        empty_rag = RaggedArray(np.empty(0, dtype=raw.values.dtype), np.zeros(1, dtype=np.int64))
+        return empty_rag, np.zeros(len(raw), dtype=np.int64), kv
+      u_rag, v_codes = _factorize_ragged(raw[valid_idx])
+      codes = np.zeros(len(raw), dtype=np.int64)
+      for k in range(len(valid_idx)):
+        codes[valid_idx[k]] = v_codes[k]
+      return u_rag, codes, kv
+    if raw.dtype.kind == "f":
+      kv = kv & ~np.isnan(raw)
+    uk = np.unique(raw[kv])
+    m_k = len(uk)
+    pos = np.searchsorted(uk, raw)
+    codes = np.where(kv & (pos < m_k), pos, 0).astype(np.int64)
+    return uk, codes, kv
+  if isinstance(col, RaggedArray):
+    u_rag, codes = _factorize_ragged(col)
+    return u_rag, codes, None
+  if col.dtype.kind == "f":
+    kv = ~np.isnan(col)
+    uk = np.unique(col[kv])
+    m_k = len(uk)
+    pos = np.searchsorted(uk, col)
+    codes = np.where(kv & (pos < m_k), pos, 0).astype(np.int64)
+    return uk, codes, kv
+  uk, codes = np.unique(col, return_inverse=True)
+  return uk, codes.astype(np.int64), None
+
+
+@dataclass(frozen=True)
+class DatetimeAccessor:
+  """Vectorized calendar accessor (``s.dt.*``) over a :class:`Series` of ``int64`` epoch nanoseconds."""
+
+  __parakeet_record__ = True
+
+  series: Series
+
+  def _ns_and_valid(self):
+    vals = self.series.values
+    if isinstance(vals, MaskedArray):
+      return vals.data.astype(np.int64), vals.valid
+    return vals.astype(np.int64), None
+
+  def _wrap(self, arr):
+    _, valid = self._ns_and_valid()
+    if valid is not None:
+      return Series(MaskedArray(arr, valid), self.series.name)
+    return Series(arr, self.series.name)
+
+  def _civil(self):
+    ns, _ = self._ns_and_valid()
+    day_ns = np.int64(86_400_000_000_000)
+    days = ns // day_ns
+    rem_ns = ns % day_ns
+    # Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian calendar)
+    z = days + np.int64(719468)
+    era = z // np.int64(146097)
+    doe = z - era * np.int64(146097)
+    yoe = (doe - doe // np.int64(1460) + doe // np.int64(36524) - doe // np.int64(146096)) // np.int64(365)
+    y = yoe + era * np.int64(400)
+    doy = doe - (np.int64(365) * yoe + yoe // np.int64(4) - yoe // np.int64(100))
+    mp = (np.int64(5) * doy + np.int64(2)) // np.int64(153)
+    day = doy - (np.int64(153) * mp + np.int64(2)) // np.int64(5) + np.int64(1)
+    month = np.where(mp < np.int64(10), mp + np.int64(3), mp - np.int64(9))
+    year = y + (month <= np.int64(2)).astype(np.int64)
+    return year, month, day, days, rem_ns
+
+  @property
+  def year(self):
+    year, _, _, _, _ = self._civil()
+    return self._wrap(year)
+
+  @property
+  def month(self):
+    _, month, _, _, _ = self._civil()
+    return self._wrap(month)
+
+  @property
+  def day(self):
+    _, _, day, _, _ = self._civil()
+    return self._wrap(day)
+
+  @property
+  def dayofweek(self):
+    _, _, _, days, _ = self._civil()
+    return self._wrap((days + np.int64(3)) % np.int64(7))
+
+  @property
+  def weekday(self):
+    return self.dayofweek
+
+  @property
+  def quarter(self):
+    _, month, _, _, _ = self._civil()
+    return self._wrap((month - np.int64(1)) // np.int64(3) + np.int64(1))
+
+  @property
+  def is_leap_year(self):
+    year, _, _, _, _ = self._civil()
+    leap = ((year % np.int64(4) == np.int64(0)) & (year % np.int64(100) != np.int64(0))) | (
+      year % np.int64(400) == np.int64(0)
+    )
+    return self._wrap(leap)
+
+  @property
+  def dayofyear(self):
+    year, month, day, _, _ = self._civil()
+    leap = (
+      ((year % np.int64(4) == np.int64(0)) & (year % np.int64(100) != np.int64(0)))
+      | (year % np.int64(400) == np.int64(0))
+    ).astype(np.int64)
+    cum = (
+      (np.int64(275) * month) // np.int64(9)
+      - (np.int64(2) - leap) * ((month + np.int64(9)) // np.int64(12))
+      + day
+      - np.int64(30)
+    )
+    return self._wrap(cum)
+
+  @property
+  def hour(self):
+    _, _, _, _, rem_ns = self._civil()
+    return self._wrap(rem_ns // np.int64(3_600_000_000_000))
+
+  @property
+  def minute(self):
+    _, _, _, _, rem_ns = self._civil()
+    return self._wrap((rem_ns // np.int64(60_000_000_000)) % np.int64(60))
+
+  @property
+  def second(self):
+    _, _, _, _, rem_ns = self._civil()
+    return self._wrap((rem_ns // np.int64(1_000_000_000)) % np.int64(60))
+
+  @property
+  def nanosecond(self):
+    _, _, _, _, rem_ns = self._civil()
+    return self._wrap(rem_ns % np.int64(1_000_000_000))
 
 
 @dataclass(frozen=True)
@@ -531,6 +765,21 @@ class Series:
       return cls(data, name=name)
     return cls(np.asarray(data), name=name)
 
+  def __array__(self, dtype=None):
+    if isinstance(self.values, MaskedArray):
+      data = self.values.data
+      if isinstance(data, RaggedArray):
+        raise TypeError("cannot coerce string/ragged Series to dense ndarray")
+      if data.dtype.kind == "f":
+        raw = np.where(self.values.valid, data, np.nan)
+      elif data.dtype == np.bool_:
+        raw = self.values.valid & data
+      else:
+        raise TypeError("cannot coerce nullable non-float/bool Series directly to ndarray; call .fillna(...) first")
+    else:
+      raw = self.values
+    return raw if dtype is None else raw.astype(dtype)
+
   def __bool__(self):
     raise ValueError("The truth value of a Series is ambiguous. Use .any() or .all().")
 
@@ -561,19 +810,29 @@ class Series:
   def isna(self):
     if isinstance(self.values, MaskedArray):
       return Series(self.values.isna(), self.name)
+    if isinstance(self.values, RaggedArray):
+      return Series(np.zeros(len(self.values), dtype=np.bool_), self.name)
     return Series(
       np.isnan(self.values) if self.values.dtype.kind == "f" else np.zeros(len(self.values), dtype=np.bool_), self.name
     )
 
+  def isnull(self):
+    return self.isna()
+
   def notna(self):
     if isinstance(self.values, MaskedArray):
       return Series(self.values.notna(), self.name)
+    if isinstance(self.values, RaggedArray):
+      return Series(np.ones(len(self.values), dtype=np.bool_), self.name)
     return Series(
       np.logical_not(np.isnan(self.values))
       if self.values.dtype.kind == "f"
       else np.ones(len(self.values), dtype=np.bool_),
       self.name,
     )
+
+  def notnull(self):
+    return self.notna()
 
   def fillna(self, value):
     if isinstance(self.values, MaskedArray):
@@ -700,13 +959,27 @@ class Series:
     return self.quantile(0.5)
 
   def argsort(self, ascending=True):
+    if isinstance(self.values, RaggedArray):
+      order = _argsort_ragged(self.values)
+      return order if ascending else order[::-1]
     if isinstance(self.values, MaskedArray):
-      # Place nulls last regardless of ascending/descending
-      sentinel = np.inf if ascending else -np.inf
-      key = np.where(self.values.valid, self.values.data.astype(np.float64), sentinel)
-      if ascending:
-        return np.argsort(key)
-      return np.argsort(-key)
+      # Sort valid elements with full precision (incl. 64-bit int64/timestamps and RaggedArray) and place nulls last.
+      valid = self.values.valid
+      valid_idx = np.nonzero(valid)[0]
+      invalid_idx = np.nonzero(np.logical_not(valid))[0]
+      if isinstance(self.values.data, RaggedArray):
+        sub_ord = _argsort_ragged(self.values.data[valid_idx])
+        if not ascending:
+          sub_ord = sub_ord[::-1]
+      else:
+        sub_vals = self.values.data[valid_idx]
+        if not ascending and sub_vals.dtype.kind == "f":
+          sub_ord = np.argsort(-sub_vals)
+        else:
+          sub_ord = np.argsort(sub_vals)
+          if not ascending:
+            sub_ord = sub_ord[::-1]
+      return np.concatenate((valid_idx[sub_ord], invalid_idx), axis=0)
     if not ascending and self.values.dtype.kind == "f":
       return np.argsort(-self.values)
     order = np.argsort(self.values)
@@ -724,6 +997,9 @@ class Series:
 
   def unique(self):
     clean = self.values.dropna() if isinstance(self.values, MaskedArray) else self.values
+    if isinstance(clean, RaggedArray):
+      u_rag, _ = _factorize_ragged(clean)
+      return u_rag
     return np.unique(clean)
 
   def nunique(self):
@@ -731,6 +1007,12 @@ class Series:
 
   def value_counts(self):
     clean = self.values.dropna() if isinstance(self.values, MaskedArray) else self.values
+    if isinstance(clean, RaggedArray):
+      u_rag, codes = _factorize_ragged(clean)
+      ones = np.ones(len(codes), dtype=np.int64)
+      cnts = scatter_reduce(len(u_rag), codes, ones, op="add")
+      order = np.argsort(-cnts)
+      return DataFrame(Table({"value": u_rag[order], "count": cnts[order]}))
     vals, cnts = np.unique(clean, return_counts=True)
     order = np.argsort(-cnts)
     return DataFrame(Table({"value": vals[order], "count": cnts[order]}))
@@ -805,6 +1087,93 @@ class Series:
   @property
   def str(self) -> StringAccessor:
     return StringAccessor(self)
+
+  @property
+  def dt(self) -> DatetimeAccessor:
+    return DatetimeAccessor(self)
+
+  def replace(self, to_replace, value=None):
+    """Replace scalar value(s) or a ``{old: new}`` mapping with new value(s)."""
+    is_m = isinstance(self.values, MaskedArray)
+    raw = self.values.data if is_m else self.values
+    if isinstance(to_replace, dict):
+      out = raw
+      for old_k, new_v in to_replace.items():
+        out = np.where(raw == old_k, new_v, out)
+    else:
+      out = np.where(raw == to_replace, value, raw)
+    return Series(MaskedArray(out, self.values.valid) if is_m else out, self.name)
+
+  def interpolate(self):
+    """Linearly interpolate missing (null / NaN) entries between surrounding valid observations."""
+    n = len(self.values)
+    is_m = isinstance(self.values, MaskedArray)
+    raw = (self.values.data if is_m else self.values).astype(np.float64)
+    if is_m:
+      valid = self.values.valid & ~np.isnan(raw)
+    else:
+      valid = ~np.isnan(raw)
+    if n == 0:
+      return Series(raw, self.name)
+    out = np.empty(n, dtype=np.float64)
+    prev_val = np.empty(n, dtype=np.float64)
+    prev_idx = np.empty(n, dtype=np.int64)
+    last_i = np.int64(-1)
+    last_v = 0.0
+    for i in range(n):
+      if valid[i]:
+        last_i = np.int64(i)
+        last_v = raw[i]
+      prev_idx[i] = last_i
+      prev_val[i] = last_v
+    next_i = np.int64(-1)
+    next_v = 0.0
+    for k in range(n):
+      i = n - 1 - k
+      if valid[i]:
+        next_i = np.int64(i)
+        next_v = raw[i]
+        out[i] = raw[i]
+      elif prev_idx[i] >= 0 and next_i >= 0:
+        t = float(i - prev_idx[i]) / float(next_i - prev_idx[i])
+        out[i] = prev_val[i] + t * (next_v - prev_val[i])
+      elif prev_idx[i] >= 0:
+        out[i] = prev_val[i]
+      else:
+        out[i] = np.nan
+    return Series(out, self.name)
+
+  def corr(self, other):
+    """Pearson correlation coefficient between ``self`` and ``other`` over jointly valid entries."""
+    other_s = other if isinstance(other, Series) else Series(other)
+    x_raw = (self.values.data if isinstance(self.values, MaskedArray) else self.values).astype(np.float64)
+    y_raw = (other_s.values.data if isinstance(other_s.values, MaskedArray) else other_s.values).astype(np.float64)
+    xv = (self.values.valid & ~np.isnan(x_raw)) if isinstance(self.values, MaskedArray) else ~np.isnan(x_raw)
+    yv = (other_s.values.valid & ~np.isnan(y_raw)) if isinstance(other_s.values, MaskedArray) else ~np.isnan(y_raw)
+    m = xv & yv
+    mf = m.astype(np.float64)
+    cnt = np.sum(mf)
+    if cnt < 2.0:
+      return np.nan
+    x_min = np.min(np.where(m, x_raw, np.inf))
+    x_max = np.max(np.where(m, x_raw, -np.inf))
+    y_min = np.min(np.where(m, y_raw, np.inf))
+    y_max = np.max(np.where(m, y_raw, -np.inf))
+    if x_min == x_max or y_min == y_max:
+      return np.nan
+    mx = np.sum(np.where(m, x_raw, 0.0)) / cnt
+    my = np.sum(np.where(m, y_raw, 0.0)) / cnt
+    dx = np.where(m, x_raw - mx, 0.0)
+    dy = np.where(m, y_raw - my, 0.0)
+    num = np.sum(dx * dy)
+    den = np.sqrt(np.sum(dx * dx) * np.sum(dy * dy))
+    return num / den if den > 0.0 else np.nan
+
+  def reset_index(self, drop: bool = False):
+    if drop:
+      return self
+    col_name = self.name if self.name else "value"
+    return DataFrame(Table({"index": np.arange(len(self.values), dtype=np.int64), col_name: self.values}))
 
   def rolling(self, window):
     return Rolling(self, window)
@@ -1100,6 +1469,20 @@ class Series:
     return _arrow.to_arrow(self.values, requested_schema=requested_schema)
 
 
+def _norm_agg_op(op) -> str:
+  if isinstance(op, str):
+    return op
+  if op is len:
+    return "count"
+  if op is min:
+    return "min"
+  if op is max:
+    return "max"
+  if op is sum:
+    return "sum"
+  raise ValueError(f"unsupported groupby aggregation {op!r}")
+
+
 @dataclass(frozen=True)
 class SeriesGroupBy:
   """Single-column grouped view returned by ``df.groupby(key)[col]``."""
@@ -1109,37 +1492,61 @@ class SeriesGroupBy:
   groupby: GroupBy
   col_name: str
 
+  def _wrap_result(self, vals):
+    if not self.groupby.as_index and self.groupby.group_keys is not None:
+      cols: dict[str, Any] = {}
+      if isinstance(self.groupby.key_name, tuple):
+        for kn, kv in zip(self.groupby.key_name, self.groupby.group_keys):
+          cols = {**cols, kn: kv}
+      elif self.groupby.key_name:
+        cols = {self.groupby.key_name: self.groupby.group_keys}
+      cols = {**cols, self.col_name: vals}
+      return DataFrame(Table(cols))
+    return Series(vals, self.col_name)
+
   def sum(self):
-    return Series(self.groupby.sum(self.col_name), self.col_name)
+    return self._wrap_result(self.groupby.sum(self.col_name))
 
   def prod(self):
-    return Series(self.groupby.prod(self.col_name), self.col_name)
+    return self._wrap_result(self.groupby.prod(self.col_name))
 
   def min(self):
-    return Series(self.groupby.min(self.col_name), self.col_name)
+    return self._wrap_result(self.groupby.min(self.col_name))
 
   def max(self):
-    return Series(self.groupby.max(self.col_name), self.col_name)
+    return self._wrap_result(self.groupby.max(self.col_name))
 
   def count(self):
-    return Series(self.groupby.count(self.col_name), self.col_name)
+    return self._wrap_result(self.groupby.count(self.col_name))
+
+  def size(self):
+    return self._wrap_result(self.groupby._size_raw())
 
   def mean(self):
-    return Series(self.groupby.mean(self.col_name), self.col_name)
+    return self._wrap_result(self.groupby.mean(self.col_name))
 
   def var(self, ddof=1):
-    return Series(self.groupby.var(self.col_name, ddof=ddof), self.col_name)
+    return self._wrap_result(self.groupby.var(self.col_name, ddof=ddof))
 
   def std(self, ddof=1):
-    return Series(self.groupby.std(self.col_name, ddof=ddof), self.col_name)
+    return self._wrap_result(self.groupby.std(self.col_name, ddof=ddof))
+
+  def first(self):
+    return self._wrap_result(self.groupby.first(self.col_name))
+
+  def last(self):
+    return self._wrap_result(self.groupby.last(self.col_name))
+
+  def nunique(self):
+    return self._wrap_result(self.groupby.nunique(self.col_name))
 
   def transform(self, op: str = "mean"):
     return self.groupby.transform(self.col_name, op=op)
 
   def agg(self, ops):
-    """Apply a string, list/tuple, or dict of aggregations matching ``df.groupby(k)[c].agg(...)``."""
-    if isinstance(ops, str):
-      return Series(self.groupby._dispatch_agg(self.col_name, ops), self.col_name)
+    """Apply a string, callable (``len``/``min``/``max``/``sum``), list/tuple, or dict of aggregations."""
+    if isinstance(ops, str) or callable(ops):
+      return self._wrap_result(self.groupby._dispatch_agg(self.col_name, _norm_agg_op(ops)))
     cols: dict[str, Any] = {}
     if self.groupby.group_keys is not None:
       if isinstance(self.groupby.key_name, tuple):
@@ -1148,10 +1555,11 @@ class SeriesGroupBy:
       elif self.groupby.key_name:
         cols = {self.groupby.key_name: self.groupby.group_keys}
     if isinstance(ops, dict):
-      for out_k, op_name in ops.items():
-        cols = {**cols, out_k: self.groupby._dispatch_agg(self.col_name, op_name)}
+      for out_k, op_spec in ops.items():
+        cols = {**cols, out_k: self.groupby._dispatch_agg(self.col_name, _norm_agg_op(op_spec))}
     else:
-      for op_name in ops:
+      for op_spec in ops:
+        op_name = _norm_agg_op(op_spec)
         cols = {**cols, op_name: self.groupby._dispatch_agg(self.col_name, op_name)}
     return DataFrame(Table(cols))
 
@@ -1168,52 +1576,85 @@ class GroupBy:
   key_valid: Any = None
   key_name: Any = ""
   group_keys: Any = None
+  as_index: bool = True
 
-  def __getitem__(self, col_name: str) -> SeriesGroupBy:
+  def __getitem__(self, col_name):
+    if isinstance(col_name, (list, tuple)):
+      sub_cols = {k: self.frame.table.columns[k] for k in col_name}
+      return GroupBy(
+        DataFrame(Table(sub_cols)),
+        self.keys,
+        self.n_groups,
+        self.key_valid,
+        self.key_name,
+        self.group_keys,
+        self.as_index,
+      )
     return SeriesGroupBy(self, col_name)
 
-  def _agg_col(self, col, op: str):
+  def __getattr__(self, name: str):
+    if name in self.frame.table.columns:
+      return SeriesGroupBy(self, name)
+    raise AttributeError(f"GroupBy has no column or attribute {name!r}")
+
+  def _key_cols_dict(self) -> dict[str, Any]:
+    cols: dict[str, Any] = {}
+    if self.group_keys is not None:
+      if isinstance(self.key_name, tuple):
+        for kn, kv in zip(self.key_name, self.group_keys):
+          cols = {**cols, kn: kv}
+      elif self.key_name:
+        cols = {self.key_name: self.group_keys}
+    return cols
+
+  def _non_key_columns(self, numeric_only: bool = True) -> tuple[str, ...]:
+    key_set = self.key_name if isinstance(self.key_name, tuple) else ((self.key_name,) if self.key_name else ())
+    out = ()
+    for c in self.frame.table.column_names:
+      if c not in key_set:
+        col = self.frame.table.columns[c]
+        raw = col.data if isinstance(col, MaskedArray) else col
+        if not (numeric_only and isinstance(raw, RaggedArray)):
+          out = (*out, c)
+    return out
+
+  def _agg_all(self, op: str, numeric_only: bool = True):
+    cols = self._key_cols_dict()
+    for c in self._non_key_columns(numeric_only=numeric_only):
+      cols = {**cols, c: self._dispatch_agg(c, op)}
+    return DataFrame(Table(cols))
+
+  def _col_valid_mask(self, col):
     if isinstance(col, MaskedArray):
-      mask = col.valid if self.key_valid is None else (col.valid & self.key_valid)
-      return scatter_reduce(self.n_groups, self.keys, col.data, op=op, where=mask)
-    return scatter_reduce(self.n_groups, self.keys, col, op=op, where=self.key_valid)
+      raw = col.data
+      m = col.valid
+      if not isinstance(raw, RaggedArray) and raw.dtype.kind == "f":
+        m = m & ~np.isnan(raw)
+      return m if self.key_valid is None else (m & self.key_valid)
+    if not isinstance(col, RaggedArray) and col.dtype.kind == "f":
+      m = ~np.isnan(col)
+      return m if self.key_valid is None else (m & self.key_valid)
+    return self.key_valid
+
+  def _agg_col(self, col, op: str):
+    raw = col.data if isinstance(col, MaskedArray) else col
+    mask = self._col_valid_mask(col)
+    return scatter_reduce(self.n_groups, self.keys, raw, op=op, where=mask)
 
   def _count_col(self, col):
     ones = np.ones(len(self.keys), dtype=np.int64)
-    if isinstance(col, MaskedArray):
-      mask = col.valid if self.key_valid is None else (col.valid & self.key_valid)
-      return scatter_reduce(self.n_groups, self.keys, ones, op="add", where=mask)
-    return scatter_reduce(self.n_groups, self.keys, ones, op="add", where=self.key_valid)
+    mask = self._col_valid_mask(col)
+    return scatter_reduce(self.n_groups, self.keys, ones, op="add", where=mask)
 
-  def sum(self, col_name: str):
-    return self._agg_col(self.frame.table.columns[col_name], "add")
-
-  def prod(self, col_name: str):
-    return self._agg_col(self.frame.table.columns[col_name], "mul")
-
-  def min(self, col_name: str):
-    return self._agg_col(self.frame.table.columns[col_name], "min")
-
-  def max(self, col_name: str):
-    return self._agg_col(self.frame.table.columns[col_name], "max")
-
-  def count(self, col_name: str):
-    return self._count_col(self.frame.table.columns[col_name])
-
-  def mean(self, col_name: str):
-    col = self.frame.table.columns[col_name]
+  def _mean_col(self, col):
     s = self._agg_col(col, "add")
     c = self._count_col(col)
     return s.astype(np.float64) / c.astype(np.float64)
 
-  def var(self, col_name: str, ddof=1):
-    col = self.frame.table.columns[col_name]
-    if isinstance(col, MaskedArray):
-      x = col.data.astype(np.float64)
-      mask = col.valid if self.key_valid is None else (col.valid & self.key_valid)
-    else:
-      x = col.astype(np.float64)
-      mask = self.key_valid
+  def _var_col(self, col, ddof=1):
+    raw = col.data if isinstance(col, MaskedArray) else col
+    x = raw.astype(np.float64)
+    mask = self._col_valid_mask(col)
     ones = np.ones(len(self.keys), dtype=np.int64)
     s1 = scatter_reduce(self.n_groups, self.keys, x, op="add", where=mask)
     s2 = scatter_reduce(self.n_groups, self.keys, x * x, op="add", where=mask)
@@ -1222,26 +1663,173 @@ class GroupBy:
     denom = c - ddof
     return np.where(denom > 0.0, np.maximum(s2 - s1 * mean, 0.0) / denom, np.nan)
 
-  def std(self, col_name: str, ddof=1):
-    return np.sqrt(self.var(col_name, ddof=ddof))
+  def _gather_group_idx(self, col, grp_idx, has_val):
+    raw = col.data if isinstance(col, MaskedArray) else col
+    n = len(self.keys)
+    m = self.n_groups
+    if n == 0:
+      if isinstance(raw, RaggedArray):
+        empty_rag = RaggedArray(np.empty(0, dtype=raw.values.dtype), np.zeros(m + 1, dtype=np.int64))
+        return MaskedArray(empty_rag, np.zeros(m, dtype=np.bool_))
+      if not isinstance(col, MaskedArray) and raw.dtype.kind == "f":
+        return np.full(m, np.nan, dtype=raw.dtype)
+      return MaskedArray(np.zeros(m, dtype=raw.dtype), np.zeros(m, dtype=np.bool_))
+    safe_idx = np.where(has_val, grp_idx, 0)
+    gathered = raw[safe_idx]
+    if isinstance(col, MaskedArray):
+      return MaskedArray(gathered, has_val)
+    if not isinstance(raw, RaggedArray) and raw.dtype.kind == "f":
+      return np.where(has_val, gathered, np.nan)
+    return MaskedArray(gathered, has_val)
+
+  def _first_col(self, col):
+    n = len(self.keys)
+    idx = np.arange(n, dtype=np.int64)
+    mask = self._col_valid_mask(col)
+    first_idx = scatter_reduce(self.n_groups, self.keys, idx, op="min", where=mask)
+    has_val = first_idx < n
+    return self._gather_group_idx(col, first_idx, has_val)
+
+  def _last_col(self, col):
+    n = len(self.keys)
+    idx = np.arange(n, dtype=np.int64)
+    mask = self._col_valid_mask(col)
+    last_idx = scatter_reduce(self.n_groups, self.keys, idx, op="max", where=mask)
+    has_val = last_idx >= 0
+    return self._gather_group_idx(col, last_idx, has_val)
+
+  def _nunique_col(self, col):
+    u_vals, v_codes, v_valid = _factorize_column(col)
+    if v_valid is not None and self.key_valid is not None:
+      mask = v_valid & self.key_valid
+    elif v_valid is not None:
+      mask = v_valid
+    else:
+      mask = self.key_valid
+    stride = np.int64(max(len(u_vals), 1))
+    pair_key = self.keys.astype(np.int64) * stride + v_codes.astype(np.int64)
+    if mask is not None:
+      u_pairs = np.unique(pair_key[mask])
+    else:
+      u_pairs = np.unique(pair_key)
+    grp_of_pair = u_pairs // stride
+    ones = np.ones(len(grp_of_pair), dtype=np.int64)
+    return scatter_reduce(self.n_groups, grp_of_pair, ones, op="add")
+
+  def _size_raw(self):
+    ones = np.ones(len(self.keys), dtype=np.int64)
+    return scatter_reduce(self.n_groups, self.keys, ones, op="add", where=self.key_valid)
+
+  def size(self):
+    cnts = self._size_raw()
+    if not self.as_index and self.group_keys is not None:
+      cols = self._key_cols_dict()
+      cols = {**cols, "size": cnts}
+      return DataFrame(Table(cols))
+    return Series(cnts, "size")
+
+  def sum(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("sum", numeric_only=True)
+    return self._agg_col(self.frame.table.columns[col_name], "add")
+
+  def prod(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("prod", numeric_only=True)
+    return self._agg_col(self.frame.table.columns[col_name], "mul")
+
+  def min(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("min", numeric_only=True)
+    return self._agg_col(self.frame.table.columns[col_name], "min")
+
+  def max(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("max", numeric_only=True)
+    return self._agg_col(self.frame.table.columns[col_name], "max")
+
+  def count(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("count", numeric_only=False)
+    return self._count_col(self.frame.table.columns[col_name])
+
+  def mean(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("mean", numeric_only=True)
+    return self._mean_col(self.frame.table.columns[col_name])
+
+  def var(self, col_name: str | None = None, ddof=1):
+    if col_name is None:
+      cols = self._key_cols_dict()
+      for c in self._non_key_columns(numeric_only=True):
+        cols = {**cols, c: self._var_col(self.frame.table.columns[c], ddof=ddof)}
+      return DataFrame(Table(cols))
+    return self._var_col(self.frame.table.columns[col_name], ddof=ddof)
+
+  def std(self, col_name: str | None = None, ddof=1):
+    if col_name is None:
+      cols = self._key_cols_dict()
+      for c in self._non_key_columns(numeric_only=True):
+        cols = {**cols, c: np.sqrt(self._var_col(self.frame.table.columns[c], ddof=ddof))}
+      return DataFrame(Table(cols))
+    return np.sqrt(self._var_col(self.frame.table.columns[col_name], ddof=ddof))
+
+  def first(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("first", numeric_only=False)
+    return self._first_col(self.frame.table.columns[col_name])
+
+  def last(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("last", numeric_only=False)
+    return self._last_col(self.frame.table.columns[col_name])
+
+  def nunique(self, col_name: str | None = None):
+    if col_name is None:
+      return self._agg_all("nunique", numeric_only=False)
+    return self._nunique_col(self.frame.table.columns[col_name])
+
+  def apply(self, fn):
+    """Apply a pure function ``fn(group_df)`` returning a scalar to each group."""
+    m = self.n_groups
+    out = np.empty(m, dtype=np.float64)
+    for g in range(m):
+      mask = self.keys == g
+      if self.key_valid is not None:
+        mask = mask & self.key_valid
+      sub = self.frame[mask]
+      out[g] = fn(sub)
+    if not self.as_index and self.group_keys is not None:
+      cols = self._key_cols_dict()
+      cols = {**cols, "value": out}
+      return DataFrame(Table(cols))
+    return Series(out, "")
 
   def _dispatch_agg(self, col_name: str, op: str):
-    if op == "sum":
-      return self.sum(col_name)
-    if op == "mean":
-      return self.mean(col_name)
-    if op == "min":
-      return self.min(col_name)
-    if op == "max":
-      return self.max(col_name)
-    if op == "prod":
-      return self.prod(col_name)
-    if op == "count":
-      return self.count(col_name)
-    if op == "var":
-      return self.var(col_name)
-    if op == "std":
-      return self.std(col_name)
+    op_s = _norm_agg_op(op)
+    col = self.frame.table.columns[col_name]
+    if op_s == "sum":
+      return self._agg_col(col, "add")
+    if op_s == "mean":
+      return self._mean_col(col)
+    if op_s == "min":
+      return self._agg_col(col, "min")
+    if op_s == "max":
+      return self._agg_col(col, "max")
+    if op_s == "prod":
+      return self._agg_col(col, "mul")
+    if op_s == "count":
+      return self._count_col(col)
+    if op_s == "var":
+      return self._var_col(col)
+    if op_s == "std":
+      return np.sqrt(self._var_col(col))
+    if op_s == "first":
+      return self._first_col(col)
+    if op_s == "last":
+      return self._last_col(col)
+    if op_s == "nunique":
+      return self._nunique_col(col)
     raise ValueError(f"unsupported groupby aggregation {op!r}")
 
   def agg(self, spec: dict[str, Any]):
@@ -1251,20 +1839,15 @@ class GroupBy:
     ``col_name -> [op1, op2, ...]`` (producing ``f"{col_name}_{op}"`` columns),
     or ``out_name -> (col_name, op_name)`` (e.g. ``{"avg_sal": ("salary", "mean")}``).
     """
-    cols: dict[str, Any] = {}
-    if self.group_keys is not None:
-      if isinstance(self.key_name, tuple):
-        for kn, kv in zip(self.key_name, self.group_keys):
-          cols = {**cols, kn: kv}
-      elif self.key_name:
-        cols = {self.key_name: self.group_keys}
+    cols = self._key_cols_dict()
     for out_k, target in spec.items():
       if isinstance(target, list):
-        for op_name in target:
+        for op_spec in target:
+          op_name = _norm_agg_op(op_spec)
           cols = {**cols, out_k + "_" + op_name: self._dispatch_agg(out_k, op_name)}
       elif isinstance(target, tuple):
-        col_name, op_name = target
-        cols = {**cols, out_k: self._dispatch_agg(col_name, op_name)}
+        col_name, op_spec = target
+        cols = {**cols, out_k: self._dispatch_agg(col_name, op_spec)}
       else:
         cols = {**cols, out_k: self._dispatch_agg(out_k, target)}
     return DataFrame(Table(cols))
@@ -1274,16 +1857,21 @@ class GroupBy:
     agg_vals = self._dispatch_agg(col_name, op)
     n_rows = len(self.keys)
     n_grp = len(agg_vals)
-    if self.key_valid is not None:
-      if n_grp == 0:
-        return Series(
-          MaskedArray(np.zeros(n_rows, dtype=agg_vals.dtype), np.zeros(n_rows, dtype=np.bool_)),
-          col_name,
-        )
-      safe_keys = np.where(self.key_valid, self.keys, 0)
-      return Series(MaskedArray(agg_vals[safe_keys], self.key_valid), col_name)
+    is_masked_agg = isinstance(agg_vals, MaskedArray)
+    base = agg_vals.data if is_masked_agg else agg_vals
     if n_grp == 0:
-      return Series(np.zeros(n_rows, dtype=agg_vals.dtype), col_name)
+      if isinstance(base, RaggedArray):
+        empty_rag = RaggedArray(np.empty(0, dtype=base.values.dtype), np.zeros(n_rows + 1, dtype=np.int64))
+        return Series(MaskedArray(empty_rag, np.zeros(n_rows, dtype=np.bool_)), col_name)
+      zeros = np.zeros(n_rows, dtype=base.dtype)
+      if self.key_valid is not None or is_masked_agg:
+        return Series(MaskedArray(zeros, np.zeros(n_rows, dtype=np.bool_)), col_name)
+      return Series(zeros, col_name)
+    if self.key_valid is not None:
+      safe_keys = np.where(self.key_valid, self.keys, 0)
+      if is_masked_agg:
+        return Series(MaskedArray(base[safe_keys], agg_vals.valid[safe_keys] & self.key_valid), col_name)
+      return Series(MaskedArray(base[safe_keys], self.key_valid), col_name)
     return Series(agg_vals[self.keys], col_name)
 
 
@@ -1378,6 +1966,14 @@ class DataFrame:
       return DataFrame(self.table.filter(key.values))
     return DataFrame(self.table.filter(key))
 
+  def __getattr__(self, name: str):
+    if name in self.table.columns:
+      return Series(self.table.columns[name], name)
+    raise AttributeError(f"DataFrame has no column or attribute {name!r}")
+
+  def _pk_setitem(self, key: str, value):
+    return DataFrame(self.table.with_column(key, value.values if isinstance(value, Series) else value))
+
   def head(self, n=5):
     return DataFrame(self.table.take(slice(0, n)))
 
@@ -1403,8 +1999,98 @@ class DataFrame:
   def assign(self, **cols):
     cur = self.table
     for k, v in cols.items():
-      cur = cur.with_column(k, v.values if isinstance(v, Series) else v)
+      if callable(v):
+        val = v(DataFrame(cur))
+      else:
+        val = v
+      cur = cur.with_column(k, val.values if isinstance(val, Series) else val)
     return DataFrame(cur)
+
+  def pipe(self, fn, *args, **kwargs):
+    return fn(self, *args, **kwargs)
+
+  def reset_index(self, drop: bool = False):
+    if drop:
+      return self
+    return self
+
+  def apply(self, fn, axis=0):
+    """Apply ``fn`` column-wise (``axis=0`` / ``'index'``) or row-wise (``axis=1`` / ``'columns'``)."""
+    if axis == 0 or axis == "index":
+      col_names = self.table.column_names
+      if len(col_names) == 0:
+        return Series(np.empty(0, dtype=np.float64), "")
+      res_vals = [fn(self[c]) for c in col_names]
+      first = res_vals[0]
+      if isinstance(first, Series):
+        return DataFrame(Table({c: r.values for c, r in zip(col_names, res_vals)}))
+      if isinstance(first, (MaskedArray, RaggedArray)):
+        return DataFrame(Table({c: r for c, r in zip(col_names, res_vals)}))
+      if hasattr(first, "ndim") and first.ndim >= 1:
+        return DataFrame(Table({c: r for c, r in zip(col_names, res_vals)}))
+      return Series(np.array(res_vals), "")
+    if axis == 1 or axis == "columns":
+      n = len(self.table)
+      col_names = self.table.column_names
+      col_dict = self.table.columns
+
+      def _row_fn(i):
+        row = {}
+        for c in col_names:
+          col = col_dict[c]
+          base = col.data if isinstance(col, MaskedArray) else col
+          if not isinstance(base, RaggedArray):
+            if isinstance(col, MaskedArray) and base.dtype.kind == "f":
+              val = col.data[i] if col.valid[i] else np.nan
+            else:
+              val = base[i]
+            row = {**row, c: val}
+        return fn(row)
+
+      return Series(_pimap(_row_fn, (n,)), "")
+    raise ValueError(f"apply() axis must be 0/'index' or 1/'columns', got {axis!r}")
+
+  def describe(self):
+    """Summary statistics (count, mean, std, min, 25%, 50%, 75%, max) for every numeric column."""
+    cols: dict[str, Any] = {}
+    for c in self.table.column_names:
+      raw = self.table.columns[c]
+      base = raw.data if isinstance(raw, MaskedArray) else raw
+      if not isinstance(base, RaggedArray) and base.dtype != np.bool_:
+        s = Series(raw, c)
+        stats = np.array(
+          [
+            float(s.count()),
+            float(s.mean()),
+            float(s.std()),
+            float(s.min()),
+            float(s.quantile(0.25)),
+            float(s.quantile(0.5)),
+            float(s.quantile(0.75)),
+            float(s.max()),
+          ],
+          dtype=np.float64,
+        )
+        cols = {**cols, c: stats}
+    return DataFrame(Table(cols))
+
+  def corr(self):
+    """Pairwise Pearson correlation matrix across all numeric columns."""
+    num_cols = ()
+    for c in self.table.column_names:
+      raw = self.table.columns[c]
+      base = raw.data if isinstance(raw, MaskedArray) else raw
+      if not isinstance(base, RaggedArray) and base.dtype != np.bool_:
+        num_cols = (*num_cols, c)
+    out: dict[str, Any] = {}
+    for c2 in num_cols:
+      s2 = self[c2]
+      vals = np.array([self[c1].corr(s2) for c1 in num_cols], dtype=np.float64)
+      out = {**out, c2: vals}
+    return DataFrame(Table(out))
+
+  def pivot_table(self, values: str, index: str, columns: str, aggfunc="mean"):
+    return pivot_table(self, values=values, index=index, columns=columns, aggfunc=aggfunc)
 
   def dropna(self, subset=None):
     names = self.table.column_names if subset is None else subset
@@ -1454,31 +2140,16 @@ class DataFrame:
     n = len(self.table)
     if n == 0:
       return DataFrame(self.table)
-    # Factorize each key column into dense non-negative int64 codes where nulls / NaNs
-    # map to a dedicated sentinel code (so all nulls collapse into one duplicate group).
     comp = np.zeros(n, dtype=np.int64)
     for kn in key_names:
       col = self.table.columns[kn]
-      is_m = isinstance(col, MaskedArray)
-      raw = col.data if is_m else col
-      is_f = raw.dtype.kind == "f"
-      if is_m:
-        valid = col.valid & ~np.isnan(raw) if is_f else col.valid
-        uk = np.unique(raw[valid])
-        m_k = len(uk)
-        pos = np.searchsorted(uk, raw)
-        codes = np.where(valid & (pos < m_k), pos, m_k)
-        stride = m_k + 1
-      elif is_f:
-        valid = ~np.isnan(raw)
-        uk = np.unique(raw[valid])
-        m_k = len(uk)
-        pos = np.searchsorted(uk, raw)
-        codes = np.where(valid & (pos < m_k), pos, m_k)
+      uk, codes, kv = _factorize_column(col)
+      m_k = len(uk)
+      if kv is not None:
+        codes = np.where(kv, codes, m_k)
         stride = m_k + 1
       else:
-        uk, codes = np.unique(raw, return_inverse=True)
-        stride = max(len(uk), 1)
+        stride = max(m_k, 1)
       comp = comp * stride + codes.astype(np.int64)
     order = np.argsort(comp, kind="mergesort")
     s_comp = comp[order]
@@ -1489,31 +2160,20 @@ class DataFrame:
     keep_idx = np.sort(order[is_first])
     return DataFrame(self.table.take(keep_idx))
 
-  def groupby(self, key_col, n_groups=None):
+  def groupby(self, key_col, n_groups=None, as_index: bool = True):
     if isinstance(key_col, (list, tuple)):
       key_names = tuple(key_col)
       if len(key_names) == 0:
         raise ValueError("groupby() requires at least one key column")
       if len(key_names) == 1:
-        return self.groupby(key_names[0], n_groups=n_groups)
-      # Multi-key integer groupby: rank each column into dense codes, pack into
-      # composite int64 key, then factorize via np.unique(return_inverse=True).
+        return self.groupby(key_names[0], n_groups=n_groups, as_index=as_index)
       key_valid = None
       pairs = ()
       for kn in key_names:
-        raw = self.table.columns[kn]
-        if isinstance(raw, MaskedArray):
-          kv = raw.valid
+        uk, inv_k, kv = _factorize_column(self.table.columns[kn])
+        if kv is not None:
           key_valid = kv if key_valid is None else (key_valid & kv)
-          rk = raw.data
-          uk = np.unique(rk[kv])
-          pos = np.searchsorted(uk, rk)
-          m_k = len(uk)
-          inv_k = np.where(kv & (pos < m_k), pos, 0)
-        else:
-          uk, inv_k = np.unique(raw, return_inverse=True)
         pairs = (*pairs, (uk, inv_k))
-      # Composite rank key across all key columns (exact radix encoding)
       comp = pairs[0][1].astype(np.int64)
       for uk, ck in pairs[1:]:
         stride = max(len(uk), 1)
@@ -1526,7 +2186,6 @@ class DataFrame:
       else:
         u_comp, inv = np.unique(comp, return_inverse=True)
         m = len(u_comp)
-      # Recover per-column unique key arrays from u_comp
       rem = u_comp
       rev_u = ()
       for uk, _ in pairs[1:][::-1]:
@@ -1535,23 +2194,15 @@ class DataFrame:
         rem = rem // stride
         rev_u = (uk[cj], *rev_u)
       rev_u = (pairs[0][0][rem], *rev_u)
-      return GroupBy(self, inv, m, key_valid, key_names, rev_u)
+      return GroupBy(self, inv, m, key_valid, key_names, rev_u, as_index=as_index)
 
     raw = self.table.columns[key_col]
     key_valid = raw.valid if isinstance(raw, MaskedArray) else None
     raw_k = raw.data if isinstance(raw, MaskedArray) else raw
     if n_groups is not None:
-      return GroupBy(self, raw_k, n_groups, key_valid, key_col, None)
-    # Arbitrary integer keys: encode into dense 0..K-1 via np.unique(return_inverse=True)
-    if key_valid is not None:
-      clean_keys = raw_k[key_valid]
-      u_keys = np.unique(clean_keys)
-      pos = np.searchsorted(u_keys, raw_k)
-      m = len(u_keys)
-      inv = np.where(key_valid & (pos < m), pos, 0)
-      return GroupBy(self, inv, m, key_valid, key_col, u_keys)
-    u_keys, inv = np.unique(raw_k, return_inverse=True)
-    return GroupBy(self, inv, len(u_keys), None, key_col, u_keys)
+      return GroupBy(self, raw_k, n_groups, key_valid, key_col, None, as_index=as_index)
+    u_keys, inv, kv = _factorize_column(raw)
+    return GroupBy(self, inv, len(u_keys), kv, key_col, u_keys, as_index=as_index)
 
   def join_lookup(self, key_col: str, index: FrozenHashTable, default=0):
     """O(1) compiled hash join lookup of ``self[key_col]`` against a :class:`FrozenHashTable`.
@@ -1567,11 +2218,11 @@ class DataFrame:
     return _pmap(lambda k: index.get(k, default), keys)
 
   def merge(self, right: DataFrame, on: str, how: str = "left", suffixes=("_x", "_y")):
-    """Compiled keyed join (``how='left'`` or ``how='inner'``) on unique right keys.
+    """Compiled keyed join (``how='left'`` or ``how='inner'``) on numeric or string keys.
 
     Lowers cleanly onto ``np.argsort`` + ``np.searchsorted`` + ``IndexMap``
     (plus ``IndexFilter`` for inner joins), working inside ``@par.jit`` with
-    numeric, ``MaskedArray``, and ``RaggedArray`` payload columns.
+    numeric, ``MaskedArray``, and ``RaggedArray`` key and payload columns.
     """
     if how != "left" and how != "inner":
       raise ValueError(f"merge() supports how='left' or 'inner', got {how!r}")
@@ -1581,6 +2232,13 @@ class DataFrame:
     lk_ok = lk.valid if isinstance(lk, MaskedArray) else None
     rk_raw = rk.data if isinstance(rk, MaskedArray) else rk
     rk_ok = rk.valid if isinstance(rk, MaskedArray) else None
+
+    if isinstance(lk_raw, RaggedArray) and isinstance(rk_raw, RaggedArray):
+      n_l = len(lk_raw)
+      combined = _concat_dense_or_ragged((lk_raw, rk_raw))
+      _, all_codes = _factorize_ragged(combined)
+      lk_raw = all_codes[:n_l]
+      rk_raw = all_codes[n_l:]
 
     # Filter out null right keys before sorting so null payload slots never shadow valid keys
     if rk_ok is not None:
@@ -1740,16 +2398,96 @@ def merge_asof(
   return DataFrame(Table(cols))
 
 
-def cut(x, bins, *, right: bool = True) -> Series:
-  """Bin values into discrete interval indices ``0 .. len(bins) - 2`` (like ``pd.cut(..., labels=False)``).
+@dataclass(frozen=True)
+class PivotTable:
+  """Dense 2D pivot result returned by :func:`pivot_table` (works for dynamic column cardinalities)."""
 
-  Values outside ``[bins[0], bins[-1]]`` become null in a :class:`~parakeet.arrow.MaskedArray`.
+  __parakeet_record__ = True
+
+  index: Any
+  columns: Any
+  values: Any
+
+  def __array__(self, dtype=None):
+    return self.values if dtype is None else self.values.astype(dtype)
+
+
+def merge(left: DataFrame, right: DataFrame, on: str, how: str = "inner", suffixes=("_x", "_y")) -> DataFrame:
+  """Module-level keyed join matching ``pd.merge(left, right, on=..., how='inner')``."""
+  return left.merge(right, on=on, how=how, suffixes=suffixes)
+
+
+def pivot_table(data: DataFrame, values: str, index: str, columns: str, aggfunc="mean") -> PivotTable:
+  """Dense 2D pivot table returning ``PivotTable(index, columns, values)`` via fused ``IndexScatter``."""
+  u_rows, r_codes, r_ok = _factorize_column(data.table.columns[index])
+  u_cols, c_codes, c_ok = _factorize_column(data.table.columns[columns])
+  nr = len(u_rows)
+  nc = len(u_cols)
+  flat_key = r_codes.astype(np.int64) * np.int64(nc) + c_codes.astype(np.int64)
+  vcol = data.table.columns[values]
+  v_raw = vcol.data if isinstance(vcol, MaskedArray) else vcol
+  v_ok = vcol.valid if isinstance(vcol, MaskedArray) else None
+  if v_raw.dtype.kind == "f":
+    fnan = ~np.isnan(v_raw)
+    v_ok = fnan if v_ok is None else (v_ok & fnan)
+  mask = r_ok
+  if c_ok is not None:
+    mask = c_ok if mask is None else (mask & c_ok)
+  if v_ok is not None:
+    mask = v_ok if mask is None else (mask & v_ok)
+  op_s = _norm_agg_op(aggfunc)
+  n_cells = nr * nc
+  if op_s == "mean":
+    s = scatter_reduce(n_cells, flat_key, v_raw.astype(np.float64), op="add", where=mask)
+    cnt = scatter_reduce(n_cells, flat_key, np.ones(len(flat_key), dtype=np.int64), op="add", where=mask).astype(
+      np.float64
+    )
+    mat = np.where(cnt > 0.0, s / cnt, np.nan).reshape((nr, nc))
+  elif op_s == "count":
+    mat = scatter_reduce(n_cells, flat_key, np.ones(len(flat_key), dtype=np.int64), op="add", where=mask).reshape(
+      (nr, nc)
+    )
+  elif op_s == "sum":
+    mat = scatter_reduce(n_cells, flat_key, v_raw, op="add", where=mask).reshape((nr, nc))
+  else:
+    sc_op = "mul" if op_s == "prod" else op_s
+    raw_mat = scatter_reduce(n_cells, flat_key, v_raw.astype(np.float64), op=sc_op, where=mask)
+    cnt = scatter_reduce(n_cells, flat_key, np.ones(len(flat_key), dtype=np.int64), op="add", where=mask)
+    mat = np.where(cnt > 0, raw_mat, np.nan).reshape((nr, nc))
+  return PivotTable(u_rows, u_cols, mat)
+
+
+def cut(x, bins, *, right: bool = True) -> Series:
+  """Bin values into discrete interval indices ``0 .. n_bins - 1`` (like ``pd.cut(..., labels=False)``).
+
+  ``bins`` may be an integer bin count (equal-width bins over ``[min(x), max(x)]``)
+  or a sorted sequence/array of bin edges. Values outside ``[edges[0], edges[-1]]``
+  become null in a :class:`~parakeet.arrow.MaskedArray`.
   """
   vals = x.values if isinstance(x, Series) else x
   name = x.name if isinstance(x, Series) else ""
   raw = vals.data if isinstance(vals, MaskedArray) else vals
   prev_valid = vals.valid if isinstance(vals, MaskedArray) else None
-  edges = np.asarray(bins)
+  if isinstance(bins, int):
+    if bins <= 0:
+      raise ValueError("bins must be a positive integer")
+    fraw = raw.astype(np.float64)
+    fvalid = (prev_valid & ~np.isnan(fraw)) if prev_valid is not None else ~np.isnan(fraw)
+    clean = fraw[fvalid]
+    if len(clean) == 0:
+      return Series(MaskedArray(np.zeros(len(raw), dtype=np.int64), np.zeros(len(raw), dtype=np.bool_)), name)
+    lo = float(np.min(clean))
+    hi = float(np.max(clean))
+    span = hi - lo
+    pad = 0.001 * span if span > 0.0 else max(abs(lo) * 0.001, 0.001)
+    # Match pandas: compute exact equal-width interior edges first, then extend ONLY the outer edge.
+    edges = np.linspace(lo, hi, bins + 1)
+    if right:
+      edges = np.concatenate((np.array([lo - pad], dtype=np.float64), edges[1:]))
+    else:
+      edges = np.concatenate((edges[:bins], np.array([hi + pad], dtype=np.float64)))
+  else:
+    edges = np.asarray(bins)
   n_bins = len(edges) - 1
   if right:
     idx = np.searchsorted(edges, raw, side="left") - 1
@@ -1762,6 +2500,76 @@ def cut(x, bins, *, right: bool = True) -> Series:
   return Series(MaskedArray(safe_idx.astype(np.int64), valid), name)
 
 
+def qcut(x, q: int) -> Series:
+  """Quantile-based discretization into ``q`` equal-sized buckets ``0 .. q - 1``."""
+  s = x if isinstance(x, Series) else Series(x)
+  edges = np.array([s.quantile(float(k) / float(q)) for k in range(q + 1)], dtype=np.float64)
+  e0 = float(edges[0])
+  lo_pad = max(abs(e0) * 1e-12, 1e-12)
+  edges_pad = np.concatenate((np.array([e0 - lo_pad], dtype=np.float64), edges[1:]))
+  return cut(s, edges_pad, right=True)
+
+
+def isna(x):
+  if isinstance(x, Series):
+    return x.isna()
+  if isinstance(x, MaskedArray):
+    return x.isna()
+  if isinstance(x, RaggedArray):
+    return np.zeros(len(x), dtype=np.bool_)
+  return np.isnan(x) if x.dtype.kind == "f" else np.zeros(len(x), dtype=np.bool_)
+
+
+def notna(x):
+  if isinstance(x, Series):
+    return x.notna()
+  if isinstance(x, MaskedArray):
+    return x.notna()
+  if isinstance(x, RaggedArray):
+    return np.ones(len(x), dtype=np.bool_)
+  return np.logical_not(np.isnan(x)) if x.dtype.kind == "f" else np.ones(len(x), dtype=np.bool_)
+
+
+def _concat_dense_or_ragged(cols):
+  if len(cols) == 1:
+    return cols[0]
+  first = cols[0]
+  if isinstance(first, RaggedArray):
+    val_parts = ()
+    for c in cols:
+      val_parts = (*val_parts, c.values)
+    vals = np.concatenate(val_parts, axis=0)
+    off_parts = (np.zeros(1, dtype=np.int64),)
+    acc = np.int64(0)
+    for c in cols:
+      o = c.offsets.astype(np.int64)
+      off_parts = (*off_parts, o[1:] + acc)
+      acc = acc + o[len(o) - 1]
+    return RaggedArray(vals, np.concatenate(off_parts, axis=0))
+  return np.concatenate(cols, axis=0)
+
+
+def _concat_col_seq(cols):
+  if len(cols) == 1:
+    return cols[0]
+  has_masked = False
+  for c in cols:
+    if isinstance(c, MaskedArray):
+      has_masked = True
+  if has_masked:
+    data_parts = ()
+    valid_parts = ()
+    for c in cols:
+      if isinstance(c, MaskedArray):
+        data_parts = (*data_parts, c.data)
+        valid_parts = (*valid_parts, c.valid)
+      else:
+        data_parts = (*data_parts, c)
+        valid_parts = (*valid_parts, np.ones(len(c), dtype=np.bool_))
+    return MaskedArray(_concat_dense_or_ragged(data_parts), np.concatenate(valid_parts, axis=0))
+  return _concat_dense_or_ragged(cols)
+
+
 def concat(objs) -> DataFrame | Series:
   """Concatenate a sequence of :class:`DataFrame`s or :class:`Series` along axis 0."""
   seq = tuple(objs)
@@ -1769,9 +2577,18 @@ def concat(objs) -> DataFrame | Series:
     raise ValueError("concat() requires at least one DataFrame or Series")
   first = seq[0]
   if isinstance(first, DataFrame):
-    return DataFrame(_arrow._concat_columns([o.table for o in seq]))
+    out_cols: dict[str, Any] = {}
+    for k in first.table.column_names:
+      parts = ()
+      for o in seq:
+        parts = (*parts, o.table.columns[k])
+      out_cols = {**out_cols, k: _concat_col_seq(parts)}
+    return DataFrame(Table(out_cols))
   if isinstance(first, Series):
-    return Series(_arrow._concat_columns([o.values for o in seq]), first.name)
+    parts = ()
+    for o in seq:
+      parts = (*parts, o.values)
+    return Series(_concat_col_seq(parts), first.name)
   raise TypeError(f"concat() expects DataFrame or Series objects, got {type(first).__name__}")
 
 
@@ -1804,6 +2621,11 @@ def _import_pandas_column(col: Any) -> np.ndarray | MaskedArray | RaggedArray:
   arr = np.asarray(col)
   if arr.dtype.kind in "biuf":
     return arr
+  if arr.dtype.kind == "M":
+    ns = arr.astype("datetime64[ns]").view(np.int64)
+    nat = np.int64(-(1 << 63))
+    valid = ns != nat
+    return MaskedArray(ns, valid) if not bool(valid.all()) else ns
   # pandas 2.x object/string columns -> RaggedArray[uint8] (or MaskedArray(RaggedArray[uint8]))
   if arr.dtype == object or arr.dtype.kind in "SU":
     seq: list[np.ndarray] = []
@@ -1897,6 +2719,42 @@ def to_pandas(obj: Series | DataFrame | Table | MaskedArray):
   raise TypeError(f"to_pandas() does not accept {type(obj).__name__}")
 
 
+def _make_series(data, name: str = ""):
+  return Series.from_array(data, name=name)
+
+
+def _make_dataframe(data):
+  return DataFrame(data)
+
+
+def _register_optional_pandas() -> None:
+  """Register real ``pandas.*`` callables if ``pandas`` is already imported (lazy, zero hard dep)."""
+  import sys
+
+  _pd = sys.modules.get("pandas")
+  if _pd is None:
+    return
+  from .lib.core import source as _source
+
+  for pd_name, pk_fn in (
+    ("merge", merge),
+    ("merge_asof", merge_asof),
+    ("concat", concat),
+    ("cut", cut),
+    ("qcut", qcut),
+    ("pivot_table", pivot_table),
+    ("isna", isna),
+    ("isnull", isna),
+    ("notna", notna),
+    ("notnull", notna),
+    ("Series", _make_series),
+    ("DataFrame", _make_dataframe),
+  ):
+    target = getattr(_pd, pd_name, None)
+    if target is not None:
+      _source(target, name=f"pandas.{pd_name}")(pk_fn)
+
+
 def api_info() -> dict[str, str]:
   """Return the pandas API baseline and compatibility contract."""
   return dict(API_BASELINE)
@@ -1917,9 +2775,11 @@ __all__ = [
   "SUPPORTED_OPERATIONS",
   "UNSUPPORTED_OPERATIONS",
   "DataFrame",
+  "DatetimeAccessor",
   "EWM",
   "Expanding",
   "GroupBy",
+  "PivotTable",
   "Rolling",
   "Series",
   "SeriesGroupBy",
@@ -1928,7 +2788,12 @@ __all__ = [
   "concat",
   "cut",
   "from_pandas",
+  "isna",
+  "merge",
   "merge_asof",
+  "notna",
+  "pivot_table",
+  "qcut",
   "supported",
   "to_pandas",
   "unsupported",

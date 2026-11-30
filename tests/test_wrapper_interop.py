@@ -255,3 +255,97 @@ def test_pandas_live_direct_jit_and_parity():
   np.testing.assert_allclose(mk_t.columns["salary_sum"], ref_mk["sum"].to_numpy())
   np.testing.assert_allclose(mk_t.columns["salary_mean"], ref_mk["mean"].to_numpy())
   np.testing.assert_array_equal(mk_t.columns["salary_count"], ref_mk["count"].to_numpy())
+
+
+def test_pandas_wild_tutorials_live_parity():
+  """Verify wild pandas tutorial idioms (pd.*, .dt, string groupby/merge, assign, apply) directly against real pandas."""
+  pd = pytest.importorskip("pandas")
+
+  rng = np.random.default_rng(7)
+  n = 40
+  df = pd.DataFrame(
+    {
+      "country": [["US", "FR", "IT", "ES"][i % 4] for i in range(n)],
+      "dept": rng.integers(0, 3, size=n, dtype=np.int64),
+      "price": rng.uniform(10.0, 200.0, size=n),
+      "qty": rng.integers(1, 8, size=n, dtype=np.int64),
+    }
+  )
+  df_nan = pd.DataFrame({"x": [1.0, np.nan, np.nan, 7.0, 9.0, np.nan, 13.0]})
+  df_dt = pd.DataFrame(
+    {
+      "ts": pd.to_datetime(
+        ["1969-12-31 23:59:59", "1970-01-01 00:00:00", "2000-02-29 12:34:56", "2024-07-04 18:45:10"]
+      ),
+      "v": [1.0, 2.0, 3.0, 4.0],
+    }
+  )
+  rates = pd.DataFrame({"country": ["FR", "US", "ES"], "rate": [1.1, 1.0, 1.2]})
+
+  @par.jit
+  def wild_pipeline(d, r, d_nan, d_dt):
+    d["rev"] = d.price * d.qty
+    gb_c = d.groupby("country").price.agg([len, min, max])
+    gb_mean = d.groupby("country", as_index=False)["price"].mean()
+    m = pd.merge(d, r, on="country", how="inner")
+    cat = pd.concat([r, r])
+    piv = pd.pivot_table(d, values="price", index="country", columns="dept", aggfunc="sum")
+    binned = pd.cut(d.price, bins=5)
+    log_p = np.log(d.price)
+    hi = np.where(d.price > 100.0, d.rev, 0.0)
+    interp = d_nan.x.interpolate()
+    corr_v = d.price.corr(d.qty)
+    dt_out = (
+      d_dt.ts.dt.year.values,
+      d_dt.ts.dt.month.values,
+      d_dt.ts.dt.day.values,
+      d_dt.ts.dt.dayofweek.values,
+      d_dt.ts.dt.dayofyear.values,
+      d_dt.ts.dt.quarter.values,
+      d_dt.ts.dt.hour.values,
+      d_dt.ts.dt.minute.values,
+      d_dt.ts.dt.second.values,
+    )
+    return gb_c.table, gb_mean.table, m.table, cat.table, piv, binned.values, log_p, hi, interp.values, corr_v, dt_out
+
+  gb_c_t, gb_m_t, m_t, cat_t, piv, binned_v, log_p, hi, interp_v, corr_v, dt_out = wild_pipeline(
+    df, rates, df_nan, df_dt
+  )
+
+  ref_gb = df.groupby("country")["price"].agg([len, "min", "max"]).reset_index()
+  assert [bytes(s).decode() for s in gb_c_t.columns["country"]] == list(ref_gb["country"])
+  np.testing.assert_array_equal(gb_c_t.columns["count"], ref_gb["len"].to_numpy())
+  np.testing.assert_allclose(gb_c_t.columns["min"], ref_gb["min"].to_numpy())
+  np.testing.assert_allclose(gb_c_t.columns["max"], ref_gb["max"].to_numpy())
+
+  ref_m = df.groupby("country", as_index=False)["price"].mean()
+  np.testing.assert_allclose(gb_m_t.columns["price"], ref_m["price"].to_numpy())
+  assert len(m_t) == len(pd.merge(df, rates, on="country", how="inner"))
+  assert len(cat_t) == 6
+
+  ref_piv = pd.pivot_table(df, values="price", index="country", columns="dept", aggfunc="sum", fill_value=0.0)
+  np.testing.assert_allclose(piv.values, ref_piv.to_numpy())
+  np.testing.assert_array_equal(binned_v.data, pd.cut(df["price"], bins=5, labels=False).to_numpy())
+  np.testing.assert_allclose(log_p, np.log(df["price"].to_numpy()))
+  np.testing.assert_allclose(hi, np.where(df["price"] > 100.0, df["price"] * df["qty"], 0.0))
+  np.testing.assert_allclose(interp_v, df_nan["x"].interpolate().to_numpy())
+  assert np.isclose(corr_v, df["price"].corr(df["qty"]))
+
+  yr, mo, dy, dow, doy, qtr, hr, mn, sc = dt_out
+  np.testing.assert_array_equal(yr, df_dt["ts"].dt.year.to_numpy())
+  np.testing.assert_array_equal(mo, df_dt["ts"].dt.month.to_numpy())
+  np.testing.assert_array_equal(dy, df_dt["ts"].dt.day.to_numpy())
+  np.testing.assert_array_equal(dow, df_dt["ts"].dt.dayofweek.to_numpy())
+  np.testing.assert_array_equal(doy, df_dt["ts"].dt.dayofyear.to_numpy())
+  np.testing.assert_array_equal(qtr, df_dt["ts"].dt.quarter.to_numpy())
+  np.testing.assert_array_equal(hr, df_dt["ts"].dt.hour.to_numpy())
+  np.testing.assert_array_equal(mn, df_dt["ts"].dt.minute.to_numpy())
+  np.testing.assert_array_equal(sc, df_dt["ts"].dt.second.to_numpy())
+
+  # Missing attribute on DataFrame gives clean TypeInferenceError
+  @par.jit
+  def bad_df_attr(d):
+    return d.query("price > 100")
+
+  with pytest.raises(par.TypeInferenceError, match="DataFrame has no column or attribute"):
+    bad_df_attr(df)
