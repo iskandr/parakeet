@@ -367,10 +367,6 @@ def stack_arrays(el, arrays: list[ArrayVal], axis: int = 0, dtype: ScalarType | 
       if rank == 1:
         val = el.tmp(cast(el.elem(a, ()), elt), "sv")
         el.emit(Store(out.buf, Const(k, I), val))
-        if jvp is not None and not jvp.muted and out.buf.uid in jvp.buf_t:
-          dv = jvp.tangent_expr(el, val)
-          with jvp.computing(el):
-            el.emit(Store(jvp.buf_t[out.buf.uid], Const(k, I), cast(dv, elt) if dv is not None else Const(0.0, elt)))
         parts.append((element_view(out, k), a))
       else:
         view = el.axis_view(out, axis, Const(k, I))

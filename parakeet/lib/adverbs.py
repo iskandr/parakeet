@@ -1627,7 +1627,7 @@ def ipa_attention(el, q, k, v, coords_q, coords_k, gamma, *, scale=None, bias=No
   in a single Law 1 SRAM-tiled monoidal pass with zero ``O(N^2)`` allocation, and
   differentiates via Law 2 ``D_i``-recomputed backward w.r.t. ``(q, k, v, coords_q, coords_k, bias)``.
   """
-  from ..transforms.algebraic_vjp import emit_ipa_attention
+  from .spatial_lib import emit_ipa_attention
 
   q_a = el.as_array(_arrayish(el, q))
   k_a = el.as_array(_arrayish(el, k))

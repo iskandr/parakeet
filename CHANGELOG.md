@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.17.0 (November 29, 2026)
+
+Simplified and deduplicated the automatic differentiation subsystem (removing
+dead code, centralizing forward-mode JVP mirroring inside `Elaborator.emit`,
+unifying checkpointed loop/scan/fold AD helpers, and factoring shared
+FlashAttention backward IR builders) with zero performance regression.
+
+### Autodiff architecture cleanup & deduplication
+
+- **Centralized JVP tangent mirroring (`parakeet/frontend/elab.py`, `parakeet/frontend/arrays.py`, `parakeet/transforms/autodiff.py`, `parakeet/transforms/ad_loops.py`, `parakeet/lib/core.py`):**
+  Moved automatic tangent `Store` and `Assign` mirroring directly into
+  `Elaborator.emit()`, evaluating tangent expressions before in-place overwrites
+  while preserving canonical primal-then-tangent IR store ordering. Removed
+  redundant manual JVP mirroring from `arrays.fill()`, `ScalarAdj.add()`,
+  `store_element()`, `stack_arrays()`, `_store_leaf_slot()`,
+  `_copy_state_leaves()`, and `backward_rev_for()`.
+- **Shared AD building blocks (`parakeet/transforms/ad_builders.py`):**
+  Centralized pytree flattening/unflattening (`flatten_tree`, `unflatten_tree`,
+  `zero_like_tree`), dry-run tape probing (`dry_probe_tape`), and reusable
+  FlashAttention / attention backward IR builders (`emit_row_dot`,
+  `emit_dot_loop`, `emit_axpy_loop`, `emit_flash_dq_pair`, `emit_flash_dkv_pair`,
+  `emit_stage_dot`, `emit_stage_axpy`, `emit_stage_axpy_pair`).
+- **Unified loop, fold, and scan AD (`parakeet/transforms/ad_loops.py`, `parakeet/transforms/autodiff.py`):**
+  Consolidated final loop state snapshotting onto `_snapshot_targets()` (using
+  `el.copy_scalar()` for ping-pong safety) and shared scalar-combiner setup,
+  dry probing, and step backpropagation across `checkpointed_fold` and
+  `differentiate_scan`. Deleted dead `_fold` / `_fold_step` in `autodiff.py`
+  and dead `_bwd_logsumexp` in `algebraic_vjp.py`.
+- **Deduplicated attention backward builders & module boundaries (`parakeet/transforms/algebraic_vjp.py`, `parakeet/lib/ragged_lib.py`, `parakeet/lib/spatial_lib.py`, `parakeet/lib/adverbs.py`):**
+  Moved forward `emit_ipa_attention` out of `algebraic_vjp.py` into
+  `parakeet/lib/spatial_lib.py` and refactored `_bwd_flash_attn`,
+  `_bwd_ipa_attn`, `_bwd_cce`, `_emit_flash_attn_hvp_tangent`,
+  `_varlen_flash_attention_vjp`, and `_block_sparse_attention_vjp` onto the
+  shared `ad_builders.py` IR helpers.
+- **Documentation (`docs/autodiff.md`):**
+  Added a concise table showing how each differentiable forward construct
+  lowers into the core `Index*` IR operators and linked to Issue #133 for the
+  longer-term IR-level AD roadmap.
+
 ## 1.16.0 (November 29, 2026)
 
 Expanded wild pandas compatibility from 49/80 to 78/80 real-world tutorial

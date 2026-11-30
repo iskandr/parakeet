@@ -213,13 +213,6 @@ class ScalarAdj:
     if self.redirect is not None:
       buf, at = self.redirect
       el.emit(Store(buf, at, ops.prim("add", (Load(buf, at), cast(c, buf.type.elt)), buf.type.elt)))
-      jvp = el.jvp
-      if jvp is not None and not jvp.muted and buf.uid in jvp.buf_t:
-        dc = jvp.tangent_expr(el, c)
-        if dc is not None:
-          dbuf = jvp.buf_t[buf.uid]
-          with jvp.computing(el):
-            el.emit(Store(dbuf, at, ops.prim("add", (Load(dbuf, at), cast(dc, dbuf.type.elt)), dbuf.type.elt)))
       return
     if el.block is self.tape.home:
       self.parts.append(el.tmp(c, "adj"))
@@ -229,13 +222,6 @@ class ScalarAdj:
     el.emit(
       Store(self.cell, ZERO, ops.prim("add", (Load(self.cell, ZERO), cast(c, self.cell.type.elt)), self.cell.type.elt))
     )
-    jvp = el.jvp
-    if jvp is not None and not jvp.muted and self.cell.uid in jvp.buf_t:
-      dc = jvp.tangent_expr(el, c)
-      if dc is not None:
-        dcell = jvp.buf_t[self.cell.uid]
-        with jvp.computing(el):
-          el.emit(Store(dcell, ZERO, ops.prim("add", (Load(dcell, ZERO), cast(dc, dcell.type.elt)), dcell.type.elt)))
 
   def allocate(self, el) -> None:
     """Materialize the 1-element accumulator cell when inner loops write to this scalar."""
@@ -439,17 +425,11 @@ def settled(el, g: ArrayVal) -> ArrayVal:
 
 
 def store_element(el, arr: ArrayVal, pos: Expr, v: Expr) -> None:
-  """``arr.buf[pos] = v``, recorded if a tape is listening."""
+  """``arr.buf[pos] = v``, recorded if a tape is listening (JVP mirrored by ``el.emit``)."""
   tape = el.tape
   if tape is not None and not tape.muted and tape.store_element(el, arr, pos, v):
     return
   el.emit(Store(arr.buf, pos, v))
-  jvp = el.jvp
-  if jvp is not None and not jvp.muted and arr.buf.uid in jvp.buf_t:
-    dv = jvp.tangent_expr(el, v)
-    dbuf = jvp.buf_t[arr.buf.uid]
-    with jvp.computing(el):
-      el.emit(Store(dbuf, pos, cast(dv, arr.elt) if dv is not None else Const(0.0, arr.elt)))
   el.record_store(arr)
 
 
@@ -915,35 +895,35 @@ class Tape:
       with el.restored(context):
         return fn(idx)
 
+    from .ad_builders import dry_probe_tape
+
     probe = tuple(Var("i", I) for _ in shape)
     for p, d in zip(probe, shape):
       el.nonneg.add(p.uid)
       el.upper[p.uid] = d
-    el.loop_depth += 1
-    try:
-      with el.trial():
-        child = Tape(el, self, dry=True, key=(*self.key, id(el.node_stack[-1]) if el.node_stack else 0, "probe"))
-        el.tape = child
-        try:
-          r = at(probe)
-        finally:
-          el.tape = self
-        if isinstance(r, tuple):
-          return None  # the plain map reports the error
-        active = child.is_active(el, r)
-        if active:
-          if isinstance(r, ArrayVal):
-            seed: Any = el.alloc_array(r.elt, r.shape, label="seed")
-          else:
-            seed = Var("seed", r.type)
-          el.tape = None
-          try:
-            child.backward(el, r, seed)
-          finally:
-            el.tape = self
-    finally:
-      el.loop_depth -= 1
-    if not active:
+    saw_tuple = False
+    active = False
+
+    def _run_map_probe(child: Tape) -> None:
+      nonlocal saw_tuple, active
+      el.tape = child
+      try:
+        r = at(probe)
+      finally:
+        el.tape = self
+      if isinstance(r, tuple):
+        saw_tuple = True
+        return
+      active = child.is_active(el, r)
+      if active:
+        seed: Any = el.alloc_array(r.elt, r.shape, label="seed") if isinstance(r, ArrayVal) else Var("seed", r.type)
+        el.tape = None
+        child.backward(el, r, seed)
+
+    child = dry_probe_tape(
+      self, el, (*self.key, id(el.node_stack[-1]) if el.node_stack else 0, "probe"), _run_map_probe, in_loop=True
+    )
+    if saw_tuple or not active:
       return None
     if self.dry:
       for t in child.touched:
@@ -1645,47 +1625,6 @@ def _cumsum(tape: Tape, el, node: Node, g: ArrayVal) -> None:
   tape.add(el, a, back)
 
 
-def _fold_step(tape: Tape, el, x: ArrayVal, info, i: Expr, cell: ArrayVal, dry: bool, key) -> None:
-  """One step of a fold, backwards: the adjoint of the running value after
-  element ``i`` (in ``cell``) becomes that of the one before, and of ``x[i]``."""
-  accs, init, step, _ = info
-  t = accs.elt
-  before = Load(accs.buf, ops.imax(isub(i, 1), 0))
-  if init is not None:
-    before = ops.select(cmp("gt", i, 0), before, cast(init, t))
-  acc = Var("acc", t)
-  el.block.append(Assign(acc, before))
-  child = Tape(el, tape, dry=dry, key=(*tape.key, key))
-  leaf = child.leaf_scalar(el, acc)
-  el.tape = child
-  try:
-    r = step(acc, el.tmp(el.elem(x, (i,)), "x"))
-  finally:
-    el.tape = None
-  child.backward(el, r, el.tmp(Load(cell.buf, ZERO), "g"))
-  total = leaf.total(el)
-  el.emit(Store(cell.buf, ZERO, cast(total, t) if total is not None else Const(0.0, t)))
-
-
-def _fold(tape: Tape, el, node: Node, g: Expr) -> None:
-  """Reverse-mode rule for a sequential 1D fold with saved per-step accumulators."""
-  (x,) = node.inputs
-  accs, init, step, n = node.info
-  tape.stale(el, node)
-  cell = el.alloc_array(accs.elt, (ONE,), zero=True, label="adj")
-  el.emit(Store(cell.buf, ZERO, cast(g, accs.elt)))
-  lower = ZERO if init is not None else ONE
-  el.for_range(
-    isub(n, 1), isub(lower, 1), lambda i: _fold_step(tape, el, x, node.info, i, cell, False, id(node.origin)),
-    step=Const(-1, I),
-  )  # fmt: skip
-  rest = el.tmp(Load(cell.buf, ZERO), "g")
-  if init is None:
-    tape.add(el, el.tmp(el.elem(x, (ZERO,)), "x"), rest)  # the fold started from x[0]
-  else:
-    tape.add(el, init, rest)
-
-
 def _scatter_add(tape: Tape, el, node: Node, g: ArrayVal) -> None:
   """Reverse-mode rule for ``scatter_add(n, idx, values, where=...)``:
   the linear transpose of scatter-add is a (optionally masked/bounds-guarded)
@@ -1936,7 +1875,6 @@ _BACKWARD = {
   "cumsum": _cumsum,
   "store": _store,
   "store_element": _store_element,
-  "fold": _fold,
   "fold_ckpt": _fold_ckpt_ad,
   "scan_ad": _scan_ad,
   "scatter_add": _scatter_add,

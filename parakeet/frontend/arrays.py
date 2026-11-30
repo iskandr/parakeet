@@ -253,43 +253,12 @@ class ArrayMixin:
     return out
 
   def fill(self, dest: ArrayVal, src, parallel: bool = True) -> None:
-    """``dest[...] = src`` where shapes already agree (or ``src`` is a scalar)."""
+    """``dest[...] = src`` where shapes already agree (or ``src`` is a scalar).
+
+    When ``jvp`` is active and ``dest.buf`` has a paired tangent buffer, ``self.emit(Store(...))``
+    automatically mirrors the tangent store into the same ``IndexMap`` loop.
+    """
     elt = dest.elt
-    jvp = self.jvp
-    d_dest = None
-    if jvp is not None and not jvp.muted and elt.kind == "f" and dest.buf is not None:
-      dbuf = jvp.buf_t.get(dest.buf.uid)
-      if dbuf is not None:
-        d_dest = ArrayVal(
-          elt, dest.shape, buf=dbuf, offset=dest.offset, strides=dest.strides, roots=jvp.buf_roots.get(dest.buf.uid)
-        )
-
-    if d_dest is not None:
-      if isinstance(src, ArrayVal):
-
-        def body(idx):
-          pos = self.index_expr(dest, idx)
-          val = self.tmp(ops.cast(self.elem(src, idx), elt), "v")
-          self.emit(Store(dest.buf, pos, val))
-          dval = jvp.tangent_expr(self, val)
-          with jvp.computing(self):
-            self.emit(Store(d_dest.buf, pos, ops.cast(dval, elt) if dval is not None else Const(0.0, elt)))
-
-      else:
-        value = self.tmp(ops.cast(src, elt), "v")
-        dval = jvp.tangent_expr(self, value)
-        with jvp.computing(self):
-          dvalue = self.tmp(ops.cast(dval, elt) if dval is not None else Const(0.0, elt), "dv")
-
-        def body(idx):
-          pos = self.index_expr(dest, idx)
-          self.emit(Store(dest.buf, pos, value))
-          with jvp.computing(self):
-            self.emit(Store(d_dest.buf, pos, dvalue))
-
-      self.loop_nest(dest.shape, body, parallel=parallel)
-      return
-
     if isinstance(src, ArrayVal):
 
       def body(idx):
