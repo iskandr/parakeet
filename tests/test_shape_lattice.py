@@ -133,7 +133,7 @@ def test_cuda_sim_shape_specialized_wmma_and_cache_reuse(monkeypatch):
     np.testing.assert_allclose(out2, a2 @ b2, rtol=1e-2, atol=3e-2)
     assert len(mm.specializations) == 1
 
-    # 3. N=128 -> misses N=64 guard, compiles 128x128x16 interior f^k specialization
+    # 3. N=128 -> misses N=64 guard, compiles 128x128x32 interior f^k specialization
     a3 = rng.standard_normal((128, 128)).astype(np.float32)
     b3 = rng.standard_normal((128, 128)).astype(np.float32)
     out3 = mm(a3, b3)
@@ -141,7 +141,7 @@ def test_cuda_sim_shape_specialized_wmma_and_cache_reuse(monkeypatch):
     assert len(mm.specializations) == 2
     spec3 = mm.specialize(a3, b3)
     tiled_meta3 = next(k.device.extra["tiled"] for k in spec3.module.kernels if k.device and "tiled" in k.device.extra)
-    assert (tiled_meta3["bm"], tiled_meta3["bn"], tiled_meta3["bk"]) == (128, 128, 16)
+    assert (tiled_meta3["bm"], tiled_meta3["bn"], tiled_meta3["bk"]) == (128, 128, 32)
     assert "15ULL" not in "\n".join(spec3.kernels)
 
     # 4. Odd straggler shape (37, 29) @ (29, 19) -> misses alignment guards, runs guarded f path
