@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.17.1 (November 29, 2026)
+
+Fixed six `parakeet.pandas` semantic and numerical parity bugs reported in
+issues #135-#140 with full regression tests against live `pandas` + `pyarrow`.
+
+### Bug fixes (`parakeet/pandas.py`)
+
+- **Nullable integers in `DataFrame.apply(axis=1)` (#135):** Added
+  `MaskedScalar` (a null-propagating `@par.record` scalar with full arithmetic,
+  comparison, bitwise, and zero-guarded division operators) so nullable
+  non-float columns never expose their invalid backing payload to row callbacks
+  and propagate validity into a `MaskedArray` result.
+- **Numerically stable `GroupBy.var()` / `GroupBy.std()` (#136):** Replaced the
+  one-pass `sum(x^2) - sum(x)^2 / n` formula with a centered two-pass reduction
+  `sum((x - mean[g])^2) / (n - ddof)`, eliminating catastrophic cancellation on
+  large shifted values (e.g. `[1e9, 1e9 + 1, 1e9 + 2]`).
+- **`GroupBy.agg(len)` vs. `"count"` (#137):** Mapped built-in `len` to total
+  group row count (`"size"`, naming the output column `"len"` to match pandas)
+  instead of valid-only `"count"`, while keeping explicit `"count"` counting
+  non-missing values.
+- **`Series.replace(np.nan, value)` (#138):** Matched `np.nan` and `None`
+  against both IEEE NaN floats and Arrow validity bitmaps, marking replaced
+  entries valid (unless replaced by NaN) and skipping invalid backing payloads
+  for non-NaN keys.
+- **`Series.dt.nanosecond` & `Series.dt.microsecond` (#139):** Fixed
+  `dt.nanosecond` to return the sub-microsecond nanosecond component
+  (`rem_ns % 1_000`) instead of the full fractional second, and added
+  `dt.microsecond`.
+- **Constant-input `pd.cut()` (#140):** Expanded both ends symmetrically by
+  `0.1%` (or `0.001` at zero) for zero-width inputs (`lo == hi`) before calling
+  `linspace`, placing constant inputs in the exact same middle bin as pandas.
+
 ## 1.17.0 (November 29, 2026)
 
 Simplified and deduplicated the automatic differentiation subsystem (removing
