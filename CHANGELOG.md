@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.25.0 (November 30, 2026)
+
+CUDA Phase 2 kernel acceleration: opt-in >48 KiB dynamic shared memory, 3-stage
+`BK=32` `cp.async.cg` + XOR-swizzled TF32 Tensor Core GEMMs, vectorized `float2`
+register-direct epilogues, `BN=64` FlashAttention-2 with `float4` coalesced
+loads and zero-transpose `K`, and `BK=32` XOR-swizzled online Cut Cross-Entropy
+verified on live NVIDIA A100 hardware.
+
+### CUDA codegen & runtime (`parakeet/backends/tiled_gpu.py`, `parakeet/backends/monoidal_gpu.py`, `parakeet/backends/cuda.py`, `parakeet/backends/cuda_rt.py`)
+
+- **Opt-in >48 KiB dynamic shared memory (`cuda_rt.py`, `cuda.py`):**
+  Queried `MaxSharedMemoryPerBlockOptin` on CUDA devices (163 KiB on A100),
+  added `cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)`
+  configuration in both the native CUDA dispatch runtime and `CuPyDriver.launch`
+  (covering `cupy.cuda.function.Function` handles on first call), threaded
+  per-variant `dynamic_smem_bytes` through `PkCuKDesc` and CUDA Graph kernel
+  nodes, and isolated mock-driver unit tests (`ready = 2`) from real
+  `libcuda.so.1` initialization (`ready = 1`).
+- **3-stage `BK=32` XOR-swizzled TF32 GEMM + `float2` epilogues (`tiled_gpu.py`):**
+  Upgraded TF32 Tensor Core tile variants to 5 `BK=32` 3-stage software-pipelined
+  configs (`128x128x32` at 96 KiB down to `32x64x32` at 36 KiB, with automatic
+  2-stage `BK=16` fallback on 48 KiB GPUs), `cp.async.cg.shared.global` with
+  `wait_group 1`, 0-way bank-conflict XOR swizzling (`col ^ (((row & 3) << 3) | (row & 4))`)
+  with zero shared-memory padding, and vectorized `float2` (`STG.64`) stores for
+  unit-stride contiguous epilogues.
+- **FlashAttention-2 `BN=64` + `BK=32` XOR-swizzled online CCE (`monoidal_gpu.py`):**
+  Upgraded CUDA FlashAttention forward to `BN=64` dynamic SMEM (68 KiB),
+  128-bit `float4` coalesced global loads across forward/backward Attention and
+  CCE, zero-transpose `K` loading, separate `V` staging (2 barriers/tile instead
+  of 4), hoisted `Q`/`P` MMA loads, and fast `ex2.approx.ftz.f32` online softmax.
+  Upgraded CUDA online Cut Cross-Entropy forward to `BK=32` XOR-swizzled dynamic
+  SMEM (48 KiB) + `ex2.approx.ftz.f32`.
+- **Verified on live NVIDIA A100:** All 22/22 real CUDA pytest cases pass;
+  Causal Attention (`8x16x4096x64`) improved `31.18 -> 28.74 ms`, Linear CCE
+  (`16384x512x65536`, zero logit buffer) improved `41.75 -> 37.62 ms`, and
+  nanoGPT Medium TF32 improved `13.16 -> 10.26 ms` (`nn.Module` `12.65 -> 12.02 ms`).
+- **Tests (`tests/test_cuda_phase2.py`, `tests/test_cuda_phase1.py`):** Added
+  native runtime dynamic-SMEM forwarding tests, NN/NT/TN/TT + fused-epilogue
+  3-stage GEMM tests, FlashAttention (`D=32, 64, 96` + explicit 64-bit mask) and
+  CCE forward/backward parity tests with `device_threshold=1` launch assertions.
+
 ## 1.24.0 (November 30, 2026)
 
 Enforced symmetric CPU and GPU benchmark coverage across the unified suite,

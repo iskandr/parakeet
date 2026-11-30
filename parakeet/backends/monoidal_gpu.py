@@ -1971,9 +1971,51 @@ def _emit_mm_stage_load_2d(
   pad: str,
   zero_lit: str,
   transpose: bool = False,
+  is_cuda: bool = False,
 ) -> None:
   """Cooperatively load ``r_size x c_size`` tile of ``st`` into shared memory
-  (optionally transposed as ``sh[c * out_stride + r]``)."""
+  (optionally transposed as ``sh[c * out_stride + r]``). Uses 128-bit ``float4``
+  vectorized loads on CUDA whenever the stage is row-major contiguous."""
+  if is_cuda and not transpose and c_size % 4 == 0 and out_stride % 4 == 0:
+    unit = _extract_unit_stride_load(st, st.index[1])
+    if unit is not None:
+      u_buf, u_prep, u_idx = unit
+      chunks_per_row = c_size // 4
+      chunks_shift = chunks_per_row.bit_length() - 1
+      total_chunks = r_size * chunks_per_row
+      b_ptr = em.data(u_buf)
+      lines.append(f"{pad}for ({idx_t} pk_l = pk_tid; pk_l < {total_chunks}; pk_l += {MM_THREADS}) {{")
+      lines.append(f"{pad}  const {idx_t} pk_lr = pk_l >> {chunks_shift};")
+      lines.append(f"{pad}  const {idx_t} pk_lc = (pk_l & {chunks_per_row - 1}) << 2;")
+      lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {r0_expr} + pk_lr;")
+      lines.append(f"{pad}  const {idx_t} {st.index[1].name} = {c0_expr} + pk_lc;")
+      lines.append(f"{pad}  float* pk_sp = &{sh_name}[pk_lr * {out_stride} + pk_lc];")
+      lines.append(f"{pad}  if ({st.index[0].name} < {r_lim}) {{")
+      _emit_decl_locals(em, u_prep, {st.index[0].uid, st.index[1].uid}, lines, pad + "    ")
+      em.block(u_prep, lines, (len(pad) + 4) // 2)
+      lines.append(f"{pad}    const {idx_t} pk_goff = ({idx_t})({em.expr(u_idx)});")
+      lines.append(f"{pad}    if ({st.index[1].name} + 3 < {c_lim}) {{")
+      lines.append(f"{pad}      const float* pk_gp = &{b_ptr}[pk_goff];")
+      lines.append(f"{pad}      if ((((unsigned long long)pk_gp) & 15ULL) == 0ULL) {{")
+      lines.append(f"{pad}        *(float4*)pk_sp = *(const float4*)pk_gp;")
+      lines.append(f"{pad}      }} else {{")
+      lines.append(f"{pad}        pk_sp[0] = pk_gp[0]; pk_sp[1] = pk_gp[1]; pk_sp[2] = pk_gp[2]; pk_sp[3] = pk_gp[3];")
+      lines.append(f"{pad}      }}")
+      lines.append(f"{pad}    }} else {{")
+      lines.append(f"{pad}      #pragma unroll")
+      lines.append(f"{pad}      for (int pk_v = 0; pk_v < 4; ++pk_v)")
+      lines.append(
+        f"{pad}        pk_sp[pk_v] = (({st.index[1].name} + pk_v) < {c_lim}) ? {b_ptr}[pk_goff + pk_v] : {zero_lit};"
+      )
+      lines.append(f"{pad}    }}")
+      lines.append(f"{pad}  }} else {{")
+      lines.append(
+        f"{pad}    pk_sp[0] = {zero_lit}; pk_sp[1] = {zero_lit}; pk_sp[2] = {zero_lit}; pk_sp[3] = {zero_lit};"
+      )
+      lines.append(f"{pad}  }}")
+      lines.append(f"{pad}}}")
+      return
+
   r_shift = r_size.bit_length() - 1
   c_shift = c_size.bit_length() - 1
   d0_fast = _stage_prefers_dim0_fast(st)
@@ -2065,20 +2107,27 @@ def _generate_flash_monoid_matrix_unit(
   em: CFamilyEmitter,
   prelude: str,
   max_buffers: int | None,
+  max_shared_mem_bytes: int = 48 * 1024,
 ) -> KernelPlan:
   """Generate low-register, hoisted-Q hardware matrix-unit FlashAttention kernel
-  (Metal ``32x32`` ``simdgroup_matrix`` / CUDA ``64x32`` ``nvcuda::wmma`` TF32)."""
+  (Metal ``32x32`` ``simdgroup_matrix`` / CUDA ``64x64`` dynamic-SMEM ``mma.sync`` TF32)."""
   is_cuda = target == "cuda"
+  use_bn64 = is_cuda and max_shared_mem_bytes >= 76 * 1024
   bm = MM_BM if is_cuda else MM_METAL_BM
-  bn = MM_BN if is_cuda else MM_METAL_BN
+  bn = 64 if use_bn64 else (MM_BN if is_cuda else MM_METAL_BN)
   bk = MM_BK if is_cuda else MM_METAL_BK
+  n_k_tiles = bn // 16
   lanes_per_row = 2 if is_cuda else 4
   cols_per_lane = bn // lanes_per_row
-  q_hoist_stride = 65 if is_cuda else 68
-  k_stride = bk + 1 if is_cuda else bk + 4
-  s_stride = bn + 1 if is_cuda else bn + 4
-  b_kt_stride = bn + 1 if is_cuda else bn + 4
-  b_elems = max(64 * b_kt_stride, bn * q_hoist_stride)
+  q_hoist_stride = 68  # 16-byte aligned for float4 loads + low bank conflicts
+  k_stride = bk + 4
+  s_stride = bn + 4
+  b_kt_stride = bn + 4
+  a_elems = bm * q_hoist_stride
+  b_elems = bn * q_hoist_stride if is_cuda else max(64 * b_kt_stride, bn * q_hoist_stride)
+  v_elems = bn * q_hoist_stride
+  s_elems = bm * s_stride
+  dynamic_smem_bytes = (a_elems + b_elems + v_elems + s_elems) * 4 if use_bn64 else 0
   ep_per_warp = 256 if is_cuda else 64
 
   zero_lit = "0.0f" if is_cuda else "0.0"
@@ -2112,10 +2161,24 @@ def _generate_flash_monoid_matrix_unit(
   if plan.mask_fill is not None:
     lines.append(f"  const float pk_mfill = (float)({em.expr(plan.mask_fill)});")
 
-  lines.append(f"  {sh_qual} float pk_sh_a[{bm * q_hoist_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_b[{b_elems}];")
-  lines.append(f"  {sh_qual} float pk_sh_s[{bm * s_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_ep[{4 * ep_per_warp}];")
+  if use_bn64:
+    lines.append("  PK_EXTERN_SMEM(pk_dyn_smem);")
+    lines.append("  float* pk_sh_a = pk_dyn_smem;")
+    lines.append(f"  float* pk_sh_b = pk_dyn_smem + {a_elems};")
+    lines.append(f"  float* pk_sh_v = pk_dyn_smem + {a_elems + b_elems};")
+    lines.append(f"  float* pk_sh_s = pk_dyn_smem + {a_elems + b_elems + v_elems};")
+  else:
+    align_q = "alignas(16) " if is_cuda else ""
+    lines.append(f"  {align_q}{sh_qual} float pk_sh_a[{a_elems}];")
+    lines.append(f"  {align_q}{sh_qual} float pk_sh_b[{b_elems}];")
+    if is_cuda:
+      lines.append(f"  {align_q}{sh_qual} float pk_sh_v[{v_elems}];")
+    lines.append(f"  {align_q}{sh_qual} float pk_sh_s[{s_elems}];")
+  if is_cuda:
+    # pk_sh_ep is only used in the !pk_d_mma_reg fallback, where pk_sh_v is unused.
+    lines.append("  float* pk_sh_ep = pk_sh_v;")
+  else:
+    lines.append(f"  {sh_qual} float pk_sh_ep[{4 * ep_per_warp}];")
   lines.append(f"  {sh_qual} float pk_sh_m[{bm}];")
   lines.append(f"  {sh_qual} float pk_sh_l[{bm}];")
   lines.append(f"  {sh_qual} float pk_sh_alpha[{bm}];")
@@ -2123,8 +2186,11 @@ def _generate_flash_monoid_matrix_unit(
 
   has_mask_buf = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None
   has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
+  mask_t = "unsigned long long" if is_cuda else "unsigned int"
+  mask_zero = "0ULL" if is_cuda else "0u"
+  mask_one = "1ULL" if is_cuda else "1u"
   if has_mask_buf:
-    lines.append(f"  {sh_qual} uint32_t pk_sh_mask[{bm}];")
+    lines.append(f"  {sh_qual} {mask_t} pk_sh_mask[{bm}];")
     lines.append(f"  {sh_qual} int pk_any_mask;")
     lines.append(f"  {sh_qual} int pk_row_valid[{bm}];")
     lines.append(f"  {sh_qual} int pk_all_valid;")
@@ -2169,6 +2235,7 @@ def _generate_flash_monoid_matrix_unit(
     lines,
     "    ",
     zero_lit,
+    is_cuda=is_cuda,
   )
   lines.append("  }")
   lines.append(f"  {barrier}")
@@ -2216,15 +2283,15 @@ def _generate_flash_monoid_matrix_unit(
     lines.append(f"    {barrier}")
     lines.append(f"    if (pk_tid < {bm}) {{")
     lines.append(f"      const {idx_t} {mi_v.name} = pk_i0 + pk_tid;")
-    lines.append("      uint32_t pk_bits = 0u;")
+    lines.append(f"      {mask_t} pk_bits = {mask_zero};")
     lines.append(f"      if ({mi_v.name} < pk_M) {{")
-    lines.append("        for (int pk_b = 0; pk_b < 32; ++pk_b) {")
+    lines.append(f"        for (int pk_b = 0; pk_b < {bn}; ++pk_b) {{")
     lines.append(f"          const {idx_t} {mj_v.name} = pk_j0 + pk_b;")
     lines.append(f"          if ({mj_v.name} < pk_j_end && {em.data(plan.mask_buf)}[{em.expr(plan.mask_index)}]) {{")
-    lines.append("            pk_bits |= (1u << pk_b);")
+    lines.append(f"            pk_bits |= ({mask_one} << pk_b);")
     lines.append("          }")
     lines.append("        }")
-    lines.append("        if (pk_bits != 0u) { pk_any_mask = 1; pk_row_valid[pk_tid] = 1; }")
+    lines.append(f"        if (pk_bits != {mask_zero}) {{ pk_any_mask = 1; pk_row_valid[pk_tid] = 1; }}")
     lines.append("      }")
     lines.append("      pk_sh_mask[pk_tid] = pk_bits;")
     lines.append("    }")
@@ -2250,7 +2317,8 @@ def _generate_flash_monoid_matrix_unit(
     lines.append("    }")
 
   if is_cuda:
-    lines.append("    float pk_s_frag[2][8] = {{0.0f}, {0.0f}};")
+    init_zeros = ", ".join("{0.0f}" for _ in range(n_k_tiles))
+    lines.append(f"    float pk_s_frag[{n_k_tiles}][8] = {{{init_zeros}}};")
   else:
     lines.append("    simdgroup_float8x8 pk_s_frag[4];")
     for rn in range(4):
@@ -2263,7 +2331,7 @@ def _generate_flash_monoid_matrix_unit(
     "pk_sh_b",
     bn,
     64,
-    b_kt_stride if is_cuda else q_hoist_stride,
+    q_hoist_stride,
     "pk_j0",
     "0",
     "pk_j_end",
@@ -2272,17 +2340,73 @@ def _generate_flash_monoid_matrix_unit(
     lines,
     "      ",
     zero_lit,
-    transpose=is_cuda,
+    transpose=False,
+    is_cuda=is_cuda,
   )
+  if is_cuda:
+    lines.append("      if (pk_d_mma_reg) {")
+    _emit_mm_stage_load_2d(
+      em,
+      plan.stages["v"],
+      "pk_sh_v",
+      bn,
+      64,
+      q_hoist_stride,
+      "pk_j0",
+      "0",
+      "pk_j_end",
+      "pk_D",
+      idx_t,
+      lines,
+      "        ",
+      zero_lit,
+      transpose=False,
+      is_cuda=True,
+    )
+    lines.append("      }")
   lines.append(f"      {barrier}")
   lines.append(f"      for ({idx_t} pk_tk = 0; pk_tk < pk_K; pk_tk += 8) {{")
   if is_cuda:
+    lines.append("        const int pk_qr = pk_sgid * 16 + pk_mma_grp;")
+    lines.append("        const int pk_qt4 = (int)(pk_lane & 3);")
     lines.append(
-      f"        pk_mma_16x16x8_row_row(pk_s_frag[0], &pk_sh_a[(pk_sgid * 16) * {q_hoist_stride} + pk_tk], {q_hoist_stride}, &pk_sh_b[pk_tk * {b_kt_stride}], {b_kt_stride});"
+      f"        const unsigned int pk_qa0 = pk_f32_to_tf32(pk_sh_a[pk_qr * {q_hoist_stride} + pk_tk + pk_qt4]);"
     )
     lines.append(
-      f"        pk_mma_16x16x8_row_row(pk_s_frag[1], &pk_sh_a[(pk_sgid * 16) * {q_hoist_stride} + pk_tk], {q_hoist_stride}, &pk_sh_b[pk_tk * {b_kt_stride} + 16], {b_kt_stride});"
+      f"        const unsigned int pk_qa1 = pk_f32_to_tf32(pk_sh_a[(pk_qr + 8) * {q_hoist_stride} + pk_tk + pk_qt4]);"
     )
+    lines.append(
+      f"        const unsigned int pk_qa2 = pk_f32_to_tf32(pk_sh_a[pk_qr * {q_hoist_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append(
+      f"        const unsigned int pk_qa3 = pk_f32_to_tf32(pk_sh_a[(pk_qr + 8) * {q_hoist_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append("        #pragma unroll")
+    lines.append(f"        for (int pk_rk = 0; pk_rk < {n_k_tiles}; ++pk_rk) {{")
+    lines.append("          const int pk_kr = pk_rk * 16 + pk_mma_grp;")
+    lines.append(
+      f"          const unsigned int pk_kb00 = pk_f32_to_tf32(pk_sh_b[pk_kr * {q_hoist_stride} + pk_tk + pk_qt4]);"
+    )
+    lines.append(
+      f"          const unsigned int pk_kb01 = pk_f32_to_tf32(pk_sh_b[pk_kr * {q_hoist_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append(
+      f"          const unsigned int pk_kb10 = pk_f32_to_tf32(pk_sh_b[(pk_kr + 8) * {q_hoist_stride} + pk_tk + pk_qt4]);"
+    )
+    lines.append(
+      f"          const unsigned int pk_kb11 = pk_f32_to_tf32(pk_sh_b[(pk_kr + 8) * {q_hoist_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append(
+      "          pk_mma_m16n8k8_tf32(pk_s_frag[pk_rk][0], pk_s_frag[pk_rk][1], pk_s_frag[pk_rk][2], pk_s_frag[pk_rk][3], "
+      "pk_qa0, pk_qa1, pk_qa2, pk_qa3, pk_kb00, pk_kb01, "
+      "pk_s_frag[pk_rk][0], pk_s_frag[pk_rk][1], pk_s_frag[pk_rk][2], pk_s_frag[pk_rk][3]);"
+    )
+    lines.append(
+      "          pk_mma_m16n8k8_tf32(pk_s_frag[pk_rk][4], pk_s_frag[pk_rk][5], pk_s_frag[pk_rk][6], pk_s_frag[pk_rk][7], "
+      "pk_qa0, pk_qa1, pk_qa2, pk_qa3, pk_kb10, pk_kb11, "
+      "pk_s_frag[pk_rk][4], pk_s_frag[pk_rk][5], pk_s_frag[pk_rk][6], pk_s_frag[pk_rk][7]);"
+    )
+    lines.append("        }")
   else:
     lines.append("        simdgroup_float8x8 pk_fa;")
     lines.append(
@@ -2312,6 +2436,7 @@ def _generate_flash_monoid_matrix_unit(
     lines,
     "        ",
     zero_lit,
+    is_cuda=is_cuda,
   )
   _emit_mm_stage_load_2d(
     em,
@@ -2319,7 +2444,7 @@ def _generate_flash_monoid_matrix_unit(
     "pk_sh_b",
     bn,
     bk,
-    b_kt_stride if is_cuda else k_stride,
+    k_stride,
     "pk_j0",
     "pk_k0",
     "pk_j_end",
@@ -2328,18 +2453,51 @@ def _generate_flash_monoid_matrix_unit(
     lines,
     "        ",
     zero_lit,
-    transpose=is_cuda,
+    transpose=False,
+    is_cuda=is_cuda,
   )
   lines.append(f"        {barrier}")
   lines.append(f"        const {idx_t} pk_klen = pk_K - pk_k0 < {bk} ? pk_K - pk_k0 : {bk};")
   lines.append(f"        for ({idx_t} pk_tk = 0; pk_tk < pk_klen; pk_tk += 8) {{")
   if is_cuda:
+    lines.append("          const int pk_qr = pk_sgid * 16 + pk_mma_grp;")
+    lines.append("          const int pk_qt4 = (int)(pk_lane & 3);")
+    lines.append(f"          const unsigned int pk_qa0 = pk_f32_to_tf32(pk_sh_a[pk_qr * {k_stride} + pk_tk + pk_qt4]);")
     lines.append(
-      f"          pk_mma_16x16x8_row_row(pk_s_frag[0], &pk_sh_a[(pk_sgid * 16) * {k_stride} + pk_tk], {k_stride}, &pk_sh_b[pk_tk * {b_kt_stride}], {b_kt_stride});"
+      f"          const unsigned int pk_qa1 = pk_f32_to_tf32(pk_sh_a[(pk_qr + 8) * {k_stride} + pk_tk + pk_qt4]);"
     )
     lines.append(
-      f"          pk_mma_16x16x8_row_row(pk_s_frag[1], &pk_sh_a[(pk_sgid * 16) * {k_stride} + pk_tk], {k_stride}, &pk_sh_b[pk_tk * {b_kt_stride} + 16], {b_kt_stride});"
+      f"          const unsigned int pk_qa2 = pk_f32_to_tf32(pk_sh_a[pk_qr * {k_stride} + pk_tk + pk_qt4 + 4]);"
     )
+    lines.append(
+      f"          const unsigned int pk_qa3 = pk_f32_to_tf32(pk_sh_a[(pk_qr + 8) * {k_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append("          #pragma unroll")
+    lines.append(f"          for (int pk_rk = 0; pk_rk < {n_k_tiles}; ++pk_rk) {{")
+    lines.append("            const int pk_kr = pk_rk * 16 + pk_mma_grp;")
+    lines.append(
+      f"            const unsigned int pk_kb00 = pk_f32_to_tf32(pk_sh_b[pk_kr * {k_stride} + pk_tk + pk_qt4]);"
+    )
+    lines.append(
+      f"            const unsigned int pk_kb01 = pk_f32_to_tf32(pk_sh_b[pk_kr * {k_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append(
+      f"            const unsigned int pk_kb10 = pk_f32_to_tf32(pk_sh_b[(pk_kr + 8) * {k_stride} + pk_tk + pk_qt4]);"
+    )
+    lines.append(
+      f"            const unsigned int pk_kb11 = pk_f32_to_tf32(pk_sh_b[(pk_kr + 8) * {k_stride} + pk_tk + pk_qt4 + 4]);"
+    )
+    lines.append(
+      "            pk_mma_m16n8k8_tf32(pk_s_frag[pk_rk][0], pk_s_frag[pk_rk][1], pk_s_frag[pk_rk][2], pk_s_frag[pk_rk][3], "
+      "pk_qa0, pk_qa1, pk_qa2, pk_qa3, pk_kb00, pk_kb01, "
+      "pk_s_frag[pk_rk][0], pk_s_frag[pk_rk][1], pk_s_frag[pk_rk][2], pk_s_frag[pk_rk][3]);"
+    )
+    lines.append(
+      "            pk_mma_m16n8k8_tf32(pk_s_frag[pk_rk][4], pk_s_frag[pk_rk][5], pk_s_frag[pk_rk][6], pk_s_frag[pk_rk][7], "
+      "pk_qa0, pk_qa1, pk_qa2, pk_qa3, pk_kb10, pk_kb11, "
+      "pk_s_frag[pk_rk][4], pk_s_frag[pk_rk][5], pk_s_frag[pk_rk][6], pk_s_frag[pk_rk][7]);"
+    )
+    lines.append("          }")
   else:
     lines.append("          simdgroup_float8x8 pk_fa;")
     lines.append(f"          simdgroup_load(pk_fa, &pk_sh_a[(pk_sgid * 8) * {k_stride} + pk_tk], {k_stride});")
@@ -2355,127 +2513,110 @@ def _generate_flash_monoid_matrix_unit(
   lines.append("    }")
 
   if is_cuda:
-    lines.append(f"    pk_mma_16x16x8_store(&pk_sh_s[(pk_sgid * 16) * {s_stride}], pk_s_frag[0], {s_stride});")
-    lines.append(f"    pk_mma_16x16x8_store(&pk_sh_s[(pk_sgid * 16) * {s_stride} + 16], pk_s_frag[1], {s_stride});")
-  else:
-    for rn in range(4):
-      lines.append(
-        f"    simdgroup_store(pk_s_frag[{rn}], &pk_sh_s[(pk_sgid * 8) * {s_stride} + {rn * 8}], {s_stride});"
-      )
-  lines.append(f"    {warp_barrier}")
-
-  lines.append(f"    float pk_lmax = {neg_inf};")
-  if is_cuda:
-    lines.append(f"    float pk_sc[{cols_per_lane}];")
-    lines.append("    #pragma unroll")
-  lines.append(f"    for (int pk_c = 0; pk_c < {cols_per_lane}; ++pk_c) {{")
-  lines.append(f"      const {idx_t} pk_jc = pk_c * {lanes_per_row} + pk_lt;")
-  lines.append(f"      const {idx_t} pk_gj = pk_j0 + pk_jc;")
-  lines.append(f"      float pk_sv = {neg_inf};")
-  lines.append("      if (pk_gi < pk_M && pk_gj < pk_j_end) {")
-  lines.append(f"        pk_sv = pk_sh_s[pk_r * {s_stride} + pk_jc];")
-  if plan.score_scale is not None:
-    lines.append("        pk_sv *= pk_scale;")
-  if has_mask_buf:
-    lines.append("        if (!((pk_sh_mask[pk_r] >> pk_jc) & 1u)) pk_sv = pk_mfill;")
-  elif has_mask_cond:
-    assert plan.mask_index_vars is not None and plan.mask_cond is not None
-    mi_v, mj_v = plan.mask_index_vars
-    lines.append("        if (!pk_tile_all_true) {")
-    lines.append(f"          const {idx_t} {mi_v.name} = pk_gi;")
-    lines.append(f"          const {idx_t} {mj_v.name} = pk_gj;")
-    lines.append(f"          if (!({em.expr(plan.mask_cond)})) pk_sv = pk_mfill;")
-    lines.append("        }")
-  lines.append(f"        pk_lmax = {fmax}(pk_lmax, pk_sv);")
-  lines.append("      }")
-  if is_cuda:
-    lines.append("      pk_sc[pk_c] = pk_sv;")
-  else:
-    lines.append(f"      pk_sh_s[pk_r * {s_stride} + pk_jc] = pk_sv;")
-  lines.append("    }")
-  if is_cuda:
-    lines.append("    const float pk_mold = pk_sh_m[pk_r];")
-    lines.append(f"    {warp_barrier}")
-    lines.append("    float pk_tm = fmaxf(pk_lmax, pk_shfl_xor(pk_lmax, 1));")
-    lines.append("    float pk_mcur = pk_tm;")
-    lines.append("    float pk_al = 0.0f;")
-    lines.append("    if (pk_gi < pk_M) {")
-    lines.append(f"      if (pk_j0 == pk_j_start || pk_mold == {neg_inf}) {{")
-    lines.append("        pk_mcur = pk_tm;")
-    lines.append("        pk_al = 0.0f;")
-    lines.append("      } else {")
-    lines.append("        pk_mcur = fmaxf(pk_mold, pk_tm);")
-    lines.append("        pk_al = expf(pk_mold - pk_mcur);")
-    lines.append("      }")
-    lines.append("      if (pk_lt == 0) { pk_sh_m[pk_r] = pk_mcur; pk_sh_alpha[pk_r] = pk_al; }")
-    lines.append("    } else if (pk_lt == 0) { pk_sh_alpha[pk_r] = 0.0f; }")
-  else:
-    lines.append(f"    pk_sh_red[pk_r * {lanes_per_row} + pk_lt] = pk_lmax;")
-    lines.append(f"    {warp_barrier}")
-    lines.append("    if (pk_lt == 0 && pk_gi < pk_M) {")
-    lines.append(
-      f"      float pk_tm = {fmax}({fmax}(pk_sh_red[pk_r * 4], pk_sh_red[pk_r * 4 + 1]), {fmax}(pk_sh_red[pk_r * 4 + 2], pk_sh_red[pk_r * 4 + 3]));"
-    )
-    lines.append("      float pk_mold = pk_sh_m[pk_r];")
-    lines.append(f"      if (pk_j0 == pk_j_start || pk_mold == {neg_inf}) {{")
-    lines.append("        pk_sh_m[pk_r] = pk_tm;")
-    lines.append(f"        pk_sh_alpha[pk_r] = {zero_lit};")
-    lines.append("      } else {")
-    lines.append(f"        float pk_mnew = {fmax}(pk_mold, pk_tm);")
-    lines.append("        pk_sh_m[pk_r] = pk_mnew;")
-    lines.append(f"        pk_sh_alpha[pk_r] = {expf}(pk_mold - pk_mnew);")
-    lines.append("      }")
-    lines.append(f"    }} else if (pk_lt == 0) {{ pk_sh_alpha[pk_r] = {zero_lit}; }}")
-    lines.append(f"    {warp_barrier}")
-    lines.append("    const float pk_mcur = pk_sh_m[pk_r];")
-    lines.append("    const float pk_al = pk_sh_alpha[pk_r];")
-
-  lines.append(f"    float pk_lsum = {zero_lit};")
-  if is_cuda:
-    lines.append("    #pragma unroll")
-  lines.append(f"    for (int pk_c = 0; pk_c < {cols_per_lane}; ++pk_c) {{")
-  lines.append(f"      const {idx_t} pk_jc = pk_c * {lanes_per_row} + pk_lt;")
-  lines.append(f"      const {idx_t} pk_gj = pk_j0 + pk_jc;")
-  lines.append(f"      float pk_pv = {zero_lit};")
-  lines.append("      if (pk_gi < pk_M && pk_gj < pk_j_end) {")
-  if is_cuda:
-    lines.append("        float pk_sv2 = pk_sc[pk_c];")
-  else:
-    lines.append(f"        float pk_sv2 = pk_sh_s[pk_r * {s_stride} + pk_jc];")
-  if is_neg_inf_fill:
-    lines.append(f"        pk_pv = (pk_sv2 > {neg_inf}) ? {expf}(pk_sv2 - pk_mcur) : {zero_lit};")
-  else:
-    lines.append(f"        pk_pv = {expf}(pk_sv2 - pk_mcur);")
-  lines.append("        pk_lsum += pk_pv;")
-  lines.append("      }")
-  lines.append(f"      pk_sh_s[pk_r * {s_stride} + pk_jc] = pk_pv;")
-  lines.append("    }")
-  if is_cuda:
-    lines.append("    float pk_rsum = pk_lsum + pk_shfl_xor(pk_lsum, 1);")
-    lines.append("    if (pk_lt == 0 && pk_gi < pk_M) {")
-    lines.append("      pk_sh_l[pk_r] = pk_sh_l[pk_r] * pk_al + pk_rsum;")
-    lines.append("    }")
-  else:
-    lines.append(f"    pk_sh_red[pk_r * {lanes_per_row} + pk_lt] = pk_lsum;")
-    lines.append(f"    {warp_barrier}")
-    lines.append("    if (pk_lt == 0 && pk_gi < pk_M) {")
-    lines.append(
-      "      pk_sh_l[pk_r] = pk_sh_l[pk_r] * pk_al + (pk_sh_red[pk_r * 4] + pk_sh_red[pk_r * 4 + 1] + pk_sh_red[pk_r * 4 + 2] + pk_sh_red[pk_r * 4 + 3]);"
-    )
-    lines.append("    }")
-  lines.append(f"    {barrier}")
-
-  ep_ptr = (
-    f"float* pk_ep = &pk_sh_ep[pk_sgid * {ep_per_warp}];"
-    if is_cuda
-    else f"threadgroup float* pk_ep = &pk_sh_ep[pk_sgid * {ep_per_warp}];"
-  )
-  if is_cuda:
+    # Fast register-direct online softmax + hoisted-P P@V for D <= 64 (2 barriers/tile!)
     lines.append("    if (pk_d_mma_reg) {")
+    lines.append("      const int pk_sr0 = pk_sgid * 16 + pk_mma_grp;")
+    lines.append("      const int pk_sr1 = pk_sr0 + 8;")
+    lines.append(f"      const {idx_t} pk_sg0 = pk_i0 + pk_sr0;")
+    lines.append(f"      const {idx_t} pk_sg1 = pk_i0 + pk_sr1;")
+    lines.append(f"      float pk_lm0 = {neg_inf};")
+    lines.append(f"      float pk_lm1 = {neg_inf};")
+    lines.append("      #pragma unroll")
+    lines.append(f"      for (int pk_rn = 0; pk_rn < {n_k_tiles}; ++pk_rn) {{")
+    lines.append("        const int pk_jc0 = pk_rn * 16 + pk_mma_col;")
+    lines.append("        const int pk_jc8 = pk_jc0 + 8;")
+    for reg_i, c_expr, r_tag in (
+      (0, "pk_jc0", "0"),
+      (1, "pk_jc0 + 1", "0"),
+      (4, "pk_jc8", "0"),
+      (5, "pk_jc8 + 1", "0"),
+      (2, "pk_jc0", "1"),
+      (3, "pk_jc0 + 1", "1"),
+      (6, "pk_jc8", "1"),
+      (7, "pk_jc8 + 1", "1"),
+    ):
+      lines.append(f"        {{ float pk_sv = {neg_inf};")
+      lines.append(f"          const {idx_t} pk_gj = pk_j0 + ({c_expr});")
+      lines.append(f"          if (pk_sg{r_tag} < pk_M && pk_gj < pk_j_end) {{")
+      lines.append(f"            pk_sv = pk_s_frag[pk_rn][{reg_i}];")
+      if plan.score_scale is not None:
+        lines.append("            pk_sv *= pk_scale;")
+      if has_mask_buf:
+        lines.append(f"            if (!((pk_sh_mask[pk_sr{r_tag}] >> ({c_expr})) & 1ULL)) pk_sv = pk_mfill;")
+      elif has_mask_cond:
+        assert plan.mask_index_vars is not None and plan.mask_cond is not None
+        mi_v, mj_v = plan.mask_index_vars
+        lines.append("            if (!pk_tile_all_true) {")
+        lines.append(f"              const {idx_t} {mi_v.name} = pk_sg{r_tag};")
+        lines.append(f"              const {idx_t} {mj_v.name} = pk_gj;")
+        lines.append(f"              if (!({em.expr(plan.mask_cond)})) pk_sv = pk_mfill;")
+        lines.append("            }")
+      lines.append(f"            pk_lm{r_tag} = fmaxf(pk_lm{r_tag}, pk_sv);")
+      lines.append("          }")
+      lines.append(f"          pk_s_frag[pk_rn][{reg_i}] = pk_sv; }}")
+    lines.append("      }")
+    lines.append("      pk_lm0 = fmaxf(pk_lm0, pk_shfl_xor(pk_lm0, 1));")
+    lines.append("      pk_lm0 = fmaxf(pk_lm0, pk_shfl_xor(pk_lm0, 2));")
+    lines.append("      pk_lm1 = fmaxf(pk_lm1, pk_shfl_xor(pk_lm1, 1));")
+    lines.append("      pk_lm1 = fmaxf(pk_lm1, pk_shfl_xor(pk_lm1, 2));")
+    lines.append("      const float pk_mo0 = pk_sh_m[pk_sr0];")
+    lines.append("      const float pk_mo1 = pk_sh_m[pk_sr1];")
+    lines.append("      float pk_mc0 = pk_lm0, pk_a0 = 0.0f;")
+    lines.append(f"      if (pk_sg0 < pk_M && !(pk_j0 == pk_j_start || pk_mo0 == {neg_inf})) {{")
+    lines.append("        pk_mc0 = fmaxf(pk_mo0, pk_lm0);")
+    lines.append("        pk_a0 = pk_exp2_approx_f32((pk_mo0 - pk_mc0) * 1.4426950408889634f);")
+    lines.append("      }")
+    lines.append("      float pk_mc1 = pk_lm1, pk_a1 = 0.0f;")
+    lines.append(f"      if (pk_sg1 < pk_M && !(pk_j0 == pk_j_start || pk_mo1 == {neg_inf})) {{")
+    lines.append("        pk_mc1 = fmaxf(pk_mo1, pk_lm1);")
+    lines.append("        pk_a1 = pk_exp2_approx_f32((pk_mo1 - pk_mc1) * 1.4426950408889634f);")
+    lines.append("      }")
+    lines.append("      float pk_ls0 = 0.0f, pk_ls1 = 0.0f;")
+    lines.append("      #pragma unroll")
+    lines.append(f"      for (int pk_rn = 0; pk_rn < {n_k_tiles}; ++pk_rn) {{")
+    lines.append("        const int pk_jc0 = pk_rn * 16 + pk_mma_col;")
+    lines.append("        const int pk_jc8 = pk_jc0 + 8;")
+    for reg_i, c_expr, r_tag in (
+      (0, "pk_jc0", "0"),
+      (1, "pk_jc0 + 1", "0"),
+      (4, "pk_jc8", "0"),
+      (5, "pk_jc8 + 1", "0"),
+      (2, "pk_jc0", "1"),
+      (3, "pk_jc0 + 1", "1"),
+      (6, "pk_jc8", "1"),
+      (7, "pk_jc8 + 1", "1"),
+    ):
+      lines.append("        { float pk_pv = 0.0f;")
+      lines.append(f"          const {idx_t} pk_gj = pk_j0 + ({c_expr});")
+      lines.append(f"          if (pk_sg{r_tag} < pk_M && pk_gj < pk_j_end) {{")
+      lines.append(f"            const float pk_sv2 = pk_s_frag[pk_rn][{reg_i}];")
+      if is_neg_inf_fill:
+        lines.append(
+          f"            pk_pv = (pk_sv2 > {neg_inf}) ? pk_exp2_approx_f32((pk_sv2 - pk_mc{r_tag}) * 1.4426950408889634f) : 0.0f;"
+        )
+      else:
+        lines.append(f"            pk_pv = pk_exp2_approx_f32((pk_sv2 - pk_mc{r_tag}) * 1.4426950408889634f);")
+      lines.append(f"            pk_ls{r_tag} += pk_pv;")
+      lines.append("          }")
+      lines.append(f"          pk_sh_s[pk_sr{r_tag} * {s_stride} + ({c_expr})] = pk_pv; }}")
+    lines.append("      }")
+    lines.append("      pk_ls0 += pk_shfl_xor(pk_ls0, 1);")
+    lines.append("      pk_ls0 += pk_shfl_xor(pk_ls0, 2);")
+    lines.append("      pk_ls1 += pk_shfl_xor(pk_ls1, 1);")
+    lines.append("      pk_ls1 += pk_shfl_xor(pk_ls1, 2);")
+    lines.append("      if ((pk_lane & 3) == 0) {")
+    lines.append(
+      "        if (pk_sg0 < pk_M) { pk_sh_m[pk_sr0] = pk_mc0; pk_sh_l[pk_sr0] = pk_sh_l[pk_sr0] * pk_a0 + pk_ls0; }"
+    )
+    lines.append(
+      "        if (pk_sg1 < pk_M) { pk_sh_m[pk_sr1] = pk_mc1; pk_sh_l[pk_sr1] = pk_sh_l[pk_sr1] * pk_a1 + pk_ls1; }"
+    )
+    lines.append("      }")
+    lines.append("      if (!pk_q_hoisted) {")
     _emit_mm_stage_load_2d(
       em,
       plan.stages["v"],
-      "pk_sh_b",
+      "pk_sh_v",
       bn,
       64,
       q_hoist_stride,
@@ -2485,29 +2626,131 @@ def _generate_flash_monoid_matrix_unit(
       "pk_D",
       idx_t,
       lines,
-      "      ",
+      "        ",
       zero_lit,
       transpose=False,
+      is_cuda=True,
     )
-    lines.append(f"      {barrier}")
-    lines.append("      const float pk_a0 = pk_sh_alpha[pk_sgid * 16 + pk_mma_grp];")
-    lines.append("      const float pk_a1 = pk_sh_alpha[pk_sgid * 16 + pk_mma_grp + 8];")
+    lines.append(f"        {barrier}")
+    lines.append("      } else {")
+    lines.append(f"        {warp_barrier}")
+    lines.append("      }")
     lines.append("      #pragma unroll")
     lines.append("      for (int pk_rn = 0; pk_rn < 4; ++pk_rn) {")
     lines.append("        pk_o_frag[pk_rn][0] *= pk_a0; pk_o_frag[pk_rn][1] *= pk_a0;")
     lines.append("        pk_o_frag[pk_rn][2] *= pk_a1; pk_o_frag[pk_rn][3] *= pk_a1;")
     lines.append("        pk_o_frag[pk_rn][4] *= pk_a0; pk_o_frag[pk_rn][5] *= pk_a0;")
     lines.append("        pk_o_frag[pk_rn][6] *= pk_a1; pk_o_frag[pk_rn][7] *= pk_a1;")
-    lines.append("        #pragma unroll")
-    lines.append(f"        for (int pk_tk = 0; pk_tk < {bn}; pk_tk += 8) {{")
+    lines.append("      }")
+    lines.append("      const int pk_pt4 = (int)(pk_lane & 3);")
+    lines.append("      #pragma unroll")
+    lines.append(f"      for (int pk_tk = 0; pk_tk < {bn}; pk_tk += 8) {{")
+    lines.append(f"        const unsigned int pk_pa0 = pk_f32_to_tf32(pk_sh_s[pk_sr0 * {s_stride} + pk_tk + pk_pt4]);")
+    lines.append(f"        const unsigned int pk_pa1 = pk_f32_to_tf32(pk_sh_s[pk_sr1 * {s_stride} + pk_tk + pk_pt4]);")
     lines.append(
-      f"          pk_mma_16x16x8_row_row(pk_o_frag[pk_rn], &pk_sh_s[(pk_sgid * 16) * {s_stride} + pk_tk], {s_stride}, &pk_sh_b[pk_tk * {q_hoist_stride} + pk_rn * 16], {q_hoist_stride});"
+      f"        const unsigned int pk_pa2 = pk_f32_to_tf32(pk_sh_s[pk_sr0 * {s_stride} + pk_tk + pk_pt4 + 4]);"
+    )
+    lines.append(
+      f"        const unsigned int pk_pa3 = pk_f32_to_tf32(pk_sh_s[pk_sr1 * {s_stride} + pk_tk + pk_pt4 + 4]);"
+    )
+    lines.append("        #pragma unroll")
+    lines.append("        for (int pk_rn = 0; pk_rn < 4; ++pk_rn) {")
+    lines.append("          const int pk_vc = pk_rn * 16 + pk_mma_grp;")
+    lines.append(
+      f"          const unsigned int pk_vb00 = pk_f32_to_tf32(pk_sh_v[(pk_tk + pk_pt4) * {q_hoist_stride} + pk_vc]);"
+    )
+    lines.append(
+      f"          const unsigned int pk_vb01 = pk_f32_to_tf32(pk_sh_v[(pk_tk + pk_pt4 + 4) * {q_hoist_stride} + pk_vc]);"
+    )
+    lines.append(
+      f"          const unsigned int pk_vb10 = pk_f32_to_tf32(pk_sh_v[(pk_tk + pk_pt4) * {q_hoist_stride} + pk_vc + 8]);"
+    )
+    lines.append(
+      f"          const unsigned int pk_vb11 = pk_f32_to_tf32(pk_sh_v[(pk_tk + pk_pt4 + 4) * {q_hoist_stride} + pk_vc + 8]);"
+    )
+    lines.append(
+      "          pk_mma_m16n8k8_tf32(pk_o_frag[pk_rn][0], pk_o_frag[pk_rn][1], pk_o_frag[pk_rn][2], pk_o_frag[pk_rn][3], "
+      "pk_pa0, pk_pa1, pk_pa2, pk_pa3, pk_vb00, pk_vb01, "
+      "pk_o_frag[pk_rn][0], pk_o_frag[pk_rn][1], pk_o_frag[pk_rn][2], pk_o_frag[pk_rn][3]);"
+    )
+    lines.append(
+      "          pk_mma_m16n8k8_tf32(pk_o_frag[pk_rn][4], pk_o_frag[pk_rn][5], pk_o_frag[pk_rn][6], pk_o_frag[pk_rn][7], "
+      "pk_pa0, pk_pa1, pk_pa2, pk_pa3, pk_vb10, pk_vb11, "
+      "pk_o_frag[pk_rn][4], pk_o_frag[pk_rn][5], pk_o_frag[pk_rn][6], pk_o_frag[pk_rn][7]);"
     )
     lines.append("        }")
     lines.append("      }")
     lines.append(f"      {barrier}")
     lines.append("    } else {")
-    lines.append(f"      {ep_ptr}")
+    for rk_s in range(n_k_tiles):
+      lines.append(
+        f"      pk_mma_16x16x8_store(&pk_sh_s[(pk_sgid * 16) * {s_stride} + {rk_s * 16}], pk_s_frag[{rk_s}], {s_stride});"
+      )
+    lines.append(f"      {warp_barrier}")
+    lines.append(f"      float pk_lmax = {neg_inf};")
+    lines.append(f"      float pk_sc[{cols_per_lane}];")
+    lines.append("      #pragma unroll")
+    lines.append(f"      for (int pk_c = 0; pk_c < {cols_per_lane}; ++pk_c) {{")
+    lines.append(f"        const {idx_t} pk_jc = pk_c * {lanes_per_row} + pk_lt;")
+    lines.append(f"        const {idx_t} pk_gj = pk_j0 + pk_jc;")
+    lines.append(f"        float pk_sv = {neg_inf};")
+    lines.append("        if (pk_gi < pk_M && pk_gj < pk_j_end) {")
+    lines.append(f"          pk_sv = pk_sh_s[pk_r * {s_stride} + pk_jc];")
+    if plan.score_scale is not None:
+      lines.append("          pk_sv *= pk_scale;")
+    if has_mask_buf:
+      lines.append("          if (!((pk_sh_mask[pk_r] >> pk_jc) & 1ULL)) pk_sv = pk_mfill;")
+    elif has_mask_cond:
+      assert plan.mask_index_vars is not None and plan.mask_cond is not None
+      mi_v, mj_v = plan.mask_index_vars
+      lines.append("          if (!pk_tile_all_true) {")
+      lines.append(f"            const {idx_t} {mi_v.name} = pk_gi;")
+      lines.append(f"            const {idx_t} {mj_v.name} = pk_gj;")
+      lines.append(f"            if (!({em.expr(plan.mask_cond)})) pk_sv = pk_mfill;")
+      lines.append("          }")
+    lines.append(f"          pk_lmax = {fmax}(pk_lmax, pk_sv);")
+    lines.append("        }")
+    lines.append("        pk_sc[pk_c] = pk_sv;")
+    lines.append("      }")
+    lines.append("      const float pk_mold = pk_sh_m[pk_r];")
+    lines.append(f"      {warp_barrier}")
+    lines.append("      float pk_tm = fmaxf(pk_lmax, pk_shfl_xor(pk_lmax, 1));")
+    lines.append("      float pk_mcur = pk_tm;")
+    lines.append("      float pk_al = 0.0f;")
+    lines.append("      if (pk_gi < pk_M) {")
+    lines.append(f"        if (pk_j0 == pk_j_start || pk_mold == {neg_inf}) {{")
+    lines.append("          pk_mcur = pk_tm;")
+    lines.append("          pk_al = 0.0f;")
+    lines.append("        } else {")
+    lines.append("          pk_mcur = fmaxf(pk_mold, pk_tm);")
+    lines.append("          pk_al = pk_exp2_approx_f32((pk_mold - pk_mcur) * 1.4426950408889634f);")
+    lines.append("        }")
+    lines.append("        if (pk_lt == 0) { pk_sh_m[pk_r] = pk_mcur; pk_sh_alpha[pk_r] = pk_al; }")
+    lines.append("      } else if (pk_lt == 0) { pk_sh_alpha[pk_r] = 0.0f; }")
+    lines.append(f"      float pk_lsum = {zero_lit};")
+    lines.append("      #pragma unroll")
+    lines.append(f"      for (int pk_c = 0; pk_c < {cols_per_lane}; ++pk_c) {{")
+    lines.append(f"        const {idx_t} pk_jc = pk_c * {lanes_per_row} + pk_lt;")
+    lines.append(f"        const {idx_t} pk_gj = pk_j0 + pk_jc;")
+    lines.append(f"        float pk_pv = {zero_lit};")
+    lines.append("        if (pk_gi < pk_M && pk_gj < pk_j_end) {")
+    lines.append("          float pk_sv2 = pk_sc[pk_c];")
+    if is_neg_inf_fill:
+      lines.append(
+        f"          pk_pv = (pk_sv2 > {neg_inf}) ? pk_exp2_approx_f32((pk_sv2 - pk_mcur) * 1.4426950408889634f) : {zero_lit};"
+      )
+    else:
+      lines.append("          pk_pv = pk_exp2_approx_f32((pk_sv2 - pk_mcur) * 1.4426950408889634f);")
+    lines.append("          pk_lsum += pk_pv;")
+    lines.append("        }")
+    lines.append(f"        pk_sh_s[pk_r * {s_stride} + pk_jc] = pk_pv;")
+    lines.append("      }")
+    lines.append("      float pk_rsum = pk_lsum + pk_shfl_xor(pk_lsum, 1);")
+    lines.append("      if (pk_lt == 0 && pk_gi < pk_M) {")
+    lines.append("        pk_sh_l[pk_r] = pk_sh_l[pk_r] * pk_al + pk_rsum;")
+    lines.append("      }")
+    lines.append(f"      {barrier}")
+    lines.append(f"      float* pk_ep = &pk_sh_ep[pk_sgid * {ep_per_warp}];")
     lines.append(f"      for ({idx_t} pk_d0 = 0; pk_d0 < pk_D; pk_d0 += 64) {{")
     _emit_mm_stage_load_2d(
       em,
@@ -2525,6 +2768,7 @@ def _generate_flash_monoid_matrix_unit(
       "        ",
       zero_lit,
       transpose=False,
+      is_cuda=True,
     )
     lines.append(f"        {barrier}")
     lines.append("        for (int pk_rn = 0; pk_rn < 4; ++pk_rn) {")
@@ -2559,7 +2803,77 @@ def _generate_flash_monoid_matrix_unit(
     lines.append("      }")
     lines.append("    }")
   else:
-    lines.append(f"    {ep_ptr}")
+    for rn in range(4):
+      lines.append(
+        f"    simdgroup_store(pk_s_frag[{rn}], &pk_sh_s[(pk_sgid * 8) * {s_stride} + {rn * 8}], {s_stride});"
+      )
+    lines.append(f"    {warp_barrier}")
+    lines.append(f"    float pk_lmax = {neg_inf};")
+    lines.append(f"    for (int pk_c = 0; pk_c < {cols_per_lane}; ++pk_c) {{")
+    lines.append(f"      const {idx_t} pk_jc = pk_c * {lanes_per_row} + pk_lt;")
+    lines.append(f"      const {idx_t} pk_gj = pk_j0 + pk_jc;")
+    lines.append(f"      float pk_sv = {neg_inf};")
+    lines.append("      if (pk_gi < pk_M && pk_gj < pk_j_end) {")
+    lines.append(f"        pk_sv = pk_sh_s[pk_r * {s_stride} + pk_jc];")
+    if plan.score_scale is not None:
+      lines.append("        pk_sv *= pk_scale;")
+    if has_mask_buf:
+      lines.append("        if (!((pk_sh_mask[pk_r] >> pk_jc) & 1u)) pk_sv = pk_mfill;")
+    elif has_mask_cond:
+      assert plan.mask_index_vars is not None and plan.mask_cond is not None
+      mi_v, mj_v = plan.mask_index_vars
+      lines.append("        if (!pk_tile_all_true) {")
+      lines.append(f"          const {idx_t} {mi_v.name} = pk_gi;")
+      lines.append(f"          const {idx_t} {mj_v.name} = pk_gj;")
+      lines.append(f"          if (!({em.expr(plan.mask_cond)})) pk_sv = pk_mfill;")
+      lines.append("        }")
+    lines.append(f"        pk_lmax = {fmax}(pk_lmax, pk_sv);")
+    lines.append("      }")
+    lines.append(f"      pk_sh_s[pk_r * {s_stride} + pk_jc] = pk_sv;")
+    lines.append("    }")
+    lines.append(f"    pk_sh_red[pk_r * {lanes_per_row} + pk_lt] = pk_lmax;")
+    lines.append(f"    {warp_barrier}")
+    lines.append("    if (pk_lt == 0 && pk_gi < pk_M) {")
+    lines.append(
+      f"      float pk_tm = {fmax}({fmax}(pk_sh_red[pk_r * 4], pk_sh_red[pk_r * 4 + 1]), {fmax}(pk_sh_red[pk_r * 4 + 2], pk_sh_red[pk_r * 4 + 3]));"
+    )
+    lines.append("      float pk_mold = pk_sh_m[pk_r];")
+    lines.append(f"      if (pk_j0 == pk_j_start || pk_mold == {neg_inf}) {{")
+    lines.append("        pk_sh_m[pk_r] = pk_tm;")
+    lines.append(f"        pk_sh_alpha[pk_r] = {zero_lit};")
+    lines.append("      } else {")
+    lines.append(f"        float pk_mnew = {fmax}(pk_mold, pk_tm);")
+    lines.append("        pk_sh_m[pk_r] = pk_mnew;")
+    lines.append(f"        pk_sh_alpha[pk_r] = {expf}(pk_mold - pk_mnew);")
+    lines.append("      }")
+    lines.append(f"    }} else if (pk_lt == 0) {{ pk_sh_alpha[pk_r] = {zero_lit}; }}")
+    lines.append(f"    {warp_barrier}")
+    lines.append("    const float pk_mcur = pk_sh_m[pk_r];")
+    lines.append("    const float pk_al = pk_sh_alpha[pk_r];")
+    lines.append(f"    float pk_lsum = {zero_lit};")
+    lines.append(f"    for (int pk_c = 0; pk_c < {cols_per_lane}; ++pk_c) {{")
+    lines.append(f"      const {idx_t} pk_jc = pk_c * {lanes_per_row} + pk_lt;")
+    lines.append(f"      const {idx_t} pk_gj = pk_j0 + pk_jc;")
+    lines.append(f"      float pk_pv = {zero_lit};")
+    lines.append("      if (pk_gi < pk_M && pk_gj < pk_j_end) {")
+    lines.append(f"        float pk_sv2 = pk_sh_s[pk_r * {s_stride} + pk_jc];")
+    if is_neg_inf_fill:
+      lines.append(f"        pk_pv = (pk_sv2 > {neg_inf}) ? {expf}(pk_sv2 - pk_mcur) : {zero_lit};")
+    else:
+      lines.append(f"        pk_pv = {expf}(pk_sv2 - pk_mcur);")
+    lines.append("        pk_lsum += pk_pv;")
+    lines.append("      }")
+    lines.append(f"      pk_sh_s[pk_r * {s_stride} + pk_jc] = pk_pv;")
+    lines.append("    }")
+    lines.append(f"    pk_sh_red[pk_r * {lanes_per_row} + pk_lt] = pk_lsum;")
+    lines.append(f"    {warp_barrier}")
+    lines.append("    if (pk_lt == 0 && pk_gi < pk_M) {")
+    lines.append(
+      "      pk_sh_l[pk_r] = pk_sh_l[pk_r] * pk_al + (pk_sh_red[pk_r * 4] + pk_sh_red[pk_r * 4 + 1] + pk_sh_red[pk_r * 4 + 2] + pk_sh_red[pk_r * 4 + 3]);"
+    )
+    lines.append("    }")
+    lines.append(f"    {barrier}")
+    lines.append(f"    threadgroup float* pk_ep = &pk_sh_ep[pk_sgid * {ep_per_warp}];")
     lines.append(f"    for ({idx_t} pk_d0 = 0; pk_d0 < pk_D; pk_d0 += 64) {{")
     _emit_mm_stage_load_2d(
       em,
@@ -2697,6 +3011,7 @@ def _generate_flash_monoid_matrix_unit(
         "tm": 1,
         "tn": 1,
         "threads": MM_THREADS,
+        "dynamic_smem_bytes": dynamic_smem_bytes,
         "matrix_unit": "wmma" if is_cuda else "simdgroup_matrix",
         "shape": shape_meta,
       }
@@ -2712,25 +3027,30 @@ def _generate_monoid_lse_matrix_unit(
   em: CFamilyEmitter,
   prelude: str,
   max_buffers: int | None,
+  max_shared_mem_bytes: int = 48 * 1024,
 ) -> KernelPlan:
   """Generate low-register hardware matrix-unit Cut Cross-Entropy / LogSumExp kernel
-  (Metal ``32x32x32`` ``simdgroup_matrix`` / CUDA ``64x128x16`` register-direct TF32 MMA)."""
+  (Metal ``32x32x32`` ``simdgroup_matrix`` / CUDA ``64x128x32`` XOR-swizzled register-direct TF32 MMA)."""
   is_cuda = target == "cuda"
   if is_cuda:
-    # CUDA 64x128x16 (4x2 warp grid, 8 warps = 256 threads, 4x 16x16 MMA/warp)
-    # with double-buffered 128-bit cp.async DMA (28.6 KiB SMEM -> 3 blocks/SM!):
-    # - 1 cp.async/thread for H (64x16) and 2 cp.async/thread for W (16x128)
-    # - 2x less W HBM traffic than BM=32 and 4x less H traffic than BN=32
-    # - Register-direct score max/exp/sum via warp shuffles (ZERO pk_sh_s SMEM!)
-    bm, bn, bk, threads = 64, 128, 16, 256
+    # CUDA 64x128x32 (4x2 warp grid, 8 warps = 256 threads, 4x 16x16 MMA/warp)
+    # with double-buffered 128-bit cp.async.cg DMA + 0-way XOR-swizzled SMEM
+    # (48 KiB dynamic SMEM on A100+, falling back to BK=16 static on 48 KiB GPUs).
+    use_bk32 = max_shared_mem_bytes >= 56 * 1024
+    bm, bn, bk, threads = 64, 128, (32 if use_bk32 else 16), 256
     a_d0_fast = _stage_prefers_dim0_fast(plan.stages["h"])
     b_d0_fast = _stage_prefers_dim0_fast(plan.stages["w"])
     a_col_major = a_d0_fast
     b_col_major = not b_d0_fast
     a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
     b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
-    a_stride = a_fast + 4  # 16-byte aligned for cp.async + low bank conflicts
-    b_stride = b_fast + 4
+    a_swizzle = a_fast >= 32 and (a_fast % 32 == 0)
+    b_swizzle = b_fast >= 32 and (b_fast % 32 == 0)
+    a_stride = a_fast if a_swizzle else (a_fast + 4)
+    b_stride = b_fast if b_swizzle else (b_fast + 4)
+    a_size = a_slow * a_stride
+    b_size = b_slow * b_stride
+    dynamic_smem_bytes = 2 * (a_size + b_size) * 4 if use_bk32 else 0
     a_unit = _extract_unit_stride_load(
       plan.stages["h"], plan.stages["h"].index[0] if a_col_major else plan.stages["h"].index[1]
     )
@@ -2763,8 +3083,13 @@ def _generate_monoid_lse_matrix_unit(
     if plan.score_scale is not None:
       lines.append(f"  const float pk_scale = (float)({em.expr(plan.score_scale)});")
 
-    lines.append(f"  alignas(16) {sh_qual} float pk_sh_a[2][{a_slow * a_stride}];")
-    lines.append(f"  alignas(16) {sh_qual} float pk_sh_b[2][{b_slow * b_stride}];")
+    if use_bk32:
+      lines.append("  PK_EXTERN_SMEM(pk_dyn_smem);")
+      lines.append("  float* pk_sh_a = pk_dyn_smem;")
+      lines.append(f"  float* pk_sh_b = pk_dyn_smem + {2 * a_size};")
+    else:
+      lines.append(f"  alignas(16) {sh_qual} float pk_sh_a[2][{a_size}];")
+      lines.append(f"  alignas(16) {sh_qual} float pk_sh_b[2][{b_size}];")
     lines.append(f"  {sh_qual} float pk_sh_m[{bm}];")
     lines.append(f"  {sh_qual} float pk_sh_l[{bm}];")
     lines.append(f"  {sh_qual} float pk_sh_red[{bm * 2}];")
@@ -2800,6 +3125,9 @@ def _generate_monoid_lse_matrix_unit(
       lines.append(f"  const {idx_t} pk_tgt0 = pk_sh_tgt[pk_r0];")
       lines.append(f"  const {idx_t} pk_tgt1 = pk_sh_tgt[pk_r1];")
 
+    a_flat_sz = a_size if use_bk32 else None
+    b_flat_sz = b_size if use_bk32 else None
+
     def _emit_lse_loads(buf_expr: str, k_expr: str, pad_s: str) -> None:
       st_h = plan.stages["h"]
       st_w = plan.stages["w"]
@@ -2824,6 +3152,8 @@ def _generate_monoid_lse_matrix_unit(
         a_unit,
         lines,
         pad_s,
+        swizzle=a_swizzle,
+        flat_tile_size=a_flat_sz,
       )
       w_svar, w_fvar = (st_w.index[0], st_w.index[1]) if b_col_major else (st_w.index[1], st_w.index[0])
       w_sbase, w_fbase = ("pk_j0", k_expr) if b_col_major else (k_expr, "pk_j0")
@@ -2846,17 +3176,25 @@ def _generate_monoid_lse_matrix_unit(
         b_unit,
         lines,
         pad_s,
+        swizzle=b_swizzle,
+        flat_tile_size=b_flat_sz,
       )
+
+    def _lse_sh(name: str, stg: str, row_e: str, col_e: str, stride: int, swiz: bool, flat_sz: int | None) -> str:
+      c_idx = f"(({col_e}) ^ (((({row_e}) & 3) << 3) | (({row_e}) & 4)))" if swiz else f"({col_e})"
+      if flat_sz is not None:
+        return f"{name}[({stg}) * {flat_sz} + ({row_e}) * {stride} + {c_idx}]"
+      return f"{name}[{stg}][({row_e}) * {stride} + {c_idx}]"
 
     def _a_smem(stage_e: str, r_e: str, k_e: str) -> str:
       if a_col_major:
-        return f"pk_sh_a[{stage_e}][({k_e}) * {a_stride} + ({r_e})]"
-      return f"pk_sh_a[{stage_e}][({r_e}) * {a_stride} + ({k_e})]"
+        return _lse_sh("pk_sh_a", stage_e, k_e, r_e, a_stride, a_swizzle, a_flat_sz)
+      return _lse_sh("pk_sh_a", stage_e, r_e, k_e, a_stride, a_swizzle, a_flat_sz)
 
     def _b_smem(stage_e: str, c_e: str, k_e: str) -> str:
       if b_col_major:
-        return f"pk_sh_b[{stage_e}][({c_e}) * {b_stride} + ({k_e})]"
-      return f"pk_sh_b[{stage_e}][({k_e}) * {b_stride} + ({c_e})]"
+        return _lse_sh("pk_sh_b", stage_e, c_e, k_e, b_stride, b_swizzle, b_flat_sz)
+      return _lse_sh("pk_sh_b", stage_e, k_e, c_e, b_stride, b_swizzle, b_flat_sz)
 
     lines.append(f"  for ({idx_t} pk_j0 = 0; pk_j0 < pk_N; pk_j0 += {bn}) {{")
     lines.append("    float pk_s_frag[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
@@ -2970,7 +3308,7 @@ def _generate_monoid_lse_matrix_unit(
     lines.append("          float pk_mold = pk_sh_m[pk_tid];")
     lines.append("          float pk_mnew = fmaxf(pk_mold, pk_tm);")
     lines.append("          pk_sh_m[pk_tid] = pk_mnew;")
-    lines.append("          pk_sh_l[pk_tid] *= expf(pk_mold - pk_mnew);")
+    lines.append("          pk_sh_l[pk_tid] *= pk_exp2_approx_f32((pk_mold - pk_mnew) * 1.4426950408889634f);")
     lines.append("        }")
     lines.append("      }")
     lines.append("    }")
@@ -2984,7 +3322,7 @@ def _generate_monoid_lse_matrix_unit(
     lines.append("    for (int pk_rn = 0; pk_rn < 4; ++pk_rn) {")
     for reg_i, row_tag in ((0, "0"), (1, "0"), (4, "0"), (5, "0"), (2, "1"), (3, "1"), (6, "1"), (7, "1")):
       lines.append(
-        f"      if (pk_s_frag[pk_rn][{reg_i}] > {neg_inf}) pk_ls{row_tag} += expf(pk_s_frag[pk_rn][{reg_i}] - pk_mc{row_tag});"
+        f"      if (pk_s_frag[pk_rn][{reg_i}] > {neg_inf}) pk_ls{row_tag} += pk_exp2_approx_f32((pk_s_frag[pk_rn][{reg_i}] - pk_mc{row_tag}) * 1.4426950408889634f);"
       )
     lines.append("    }")
     lines.append("    pk_ls0 += pk_shfl_xor(pk_ls0, 1);")
@@ -3039,6 +3377,7 @@ def _generate_monoid_lse_matrix_unit(
           "tm": 1,
           "tn": 1,
           "threads": threads,
+          "dynamic_smem_bytes": dynamic_smem_bytes,
           "matrix_unit": "wmma",
           "shape": shape_meta,
         }
@@ -3304,10 +3643,9 @@ def _generate_flash_monoid_bwd_matrix_unit(
   with a tiled MMA fallback for larger head dimensions.
   """
   bm, bn, threads = 32, 32, 128
-  kd_stride = 65
+  kd_stride = 68  # 16-byte aligned for float4 coalesced loads
   s_stride = 33
   zero_lit = "0.0f"
-  expf = "expf"
   log_fn = "logf"
 
   scalars = [v for v in free if not isinstance(v.type, BufType)]
@@ -3352,10 +3690,10 @@ def _generate_flash_monoid_bwd_matrix_unit(
   act_k = int(plan.aux_exprs["active_k"].value) if isinstance(plan.aux_exprs.get("active_k"), ir.Const) else 1
   act_v = int(plan.aux_exprs["active_v"].value) if isinstance(plan.aux_exprs.get("active_v"), ir.Const) else 1
 
-  lines.append(f"  {sh_qual} float pk_sh_k[{bn * kd_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_v[{bn * kd_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_q[{bm * kd_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_do[{bm * kd_stride}];")
+  lines.append(f"  alignas(16) {sh_qual} float pk_sh_k[{bn * kd_stride}];")
+  lines.append(f"  alignas(16) {sh_qual} float pk_sh_v[{bn * kd_stride}];")
+  lines.append(f"  alignas(16) {sh_qual} float pk_sh_q[{bm * kd_stride}];")
+  lines.append(f"  alignas(16) {sh_qual} float pk_sh_do[{bm * kd_stride}];")
   lines.append(f"  {sh_qual} float pk_sh_p[{bn * s_stride}];")
   lines.append(f"  {sh_qual} float pk_sh_ds[{bn * s_stride}];")
   lines.append(f"  {sh_qual} float pk_sh_lse[{bm}];")
@@ -3371,10 +3709,38 @@ def _generate_flash_monoid_bwd_matrix_unit(
   lines.append("  float pk_dv_frag[2][8] = {{0.0f}, {0.0f}};")
   lines.append("  if (pk_kv_hoisted) {")
   _emit_mm_stage_load_2d(
-    em, plan.stages["k"], "pk_sh_k", bn, 64, kd_stride, "pk_j0", "0", "pk_N", "pk_K", idx_t, lines, "    ", zero_lit
+    em,
+    plan.stages["k"],
+    "pk_sh_k",
+    bn,
+    64,
+    kd_stride,
+    "pk_j0",
+    "0",
+    "pk_N",
+    "pk_K",
+    idx_t,
+    lines,
+    "    ",
+    zero_lit,
+    is_cuda=True,
   )
   _emit_mm_stage_load_2d(
-    em, plan.stages["v"], "pk_sh_v", bn, 64, kd_stride, "pk_j0", "0", "pk_N", "pk_D", idx_t, lines, "    ", zero_lit
+    em,
+    plan.stages["v"],
+    "pk_sh_v",
+    bn,
+    64,
+    kd_stride,
+    "pk_j0",
+    "0",
+    "pk_N",
+    "pk_D",
+    idx_t,
+    lines,
+    "    ",
+    zero_lit,
+    is_cuda=True,
   )
   lines.append("  }")
   lines.append(f"  {barrier}")
@@ -3469,10 +3835,38 @@ def _generate_flash_monoid_bwd_matrix_unit(
   lines.append("    float pk_dp_frag[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};")
   lines.append("    if (pk_kv_hoisted) {")
   _emit_mm_stage_load_2d(
-    em, plan.stages["q"], "pk_sh_q", bm, 64, kd_stride, "pk_i0", "0", "pk_M", "pk_K", idx_t, lines, "      ", zero_lit
+    em,
+    plan.stages["q"],
+    "pk_sh_q",
+    bm,
+    64,
+    kd_stride,
+    "pk_i0",
+    "0",
+    "pk_M",
+    "pk_K",
+    idx_t,
+    lines,
+    "      ",
+    zero_lit,
+    is_cuda=True,
   )
   _emit_mm_stage_load_2d(
-    em, plan.stages["do"], "pk_sh_do", bm, 64, kd_stride, "pk_i0", "0", "pk_M", "pk_D", idx_t, lines, "      ", zero_lit
+    em,
+    plan.stages["do"],
+    "pk_sh_do",
+    bm,
+    64,
+    kd_stride,
+    "pk_i0",
+    "0",
+    "pk_M",
+    "pk_D",
+    idx_t,
+    lines,
+    "      ",
+    zero_lit,
+    is_cuda=True,
   )
   lines.append(f"      {barrier}")
   lines.append("      for (long long pk_tk = 0; pk_tk < pk_K; pk_tk += 8) {")
@@ -3550,6 +3944,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines,
     "        ",
     zero_lit,
+    is_cuda=True,
   )
   _emit_mm_stage_load_2d(
     em,
@@ -3566,6 +3961,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines,
     "        ",
     zero_lit,
+    is_cuda=True,
   )
   lines.append(f"        {barrier}")
   lines.append("        const long long pk_klen = pk_K - pk_k0 < 64 ? pk_K - pk_k0 : 64;")
@@ -3619,6 +4015,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines,
     "        ",
     zero_lit,
+    is_cuda=True,
   )
   _emit_mm_stage_load_2d(
     em,
@@ -3635,6 +4032,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines,
     "        ",
     zero_lit,
+    is_cuda=True,
   )
   lines.append(f"        {barrier}")
   lines.append("        const long long pk_dlen = pk_D - pk_d0 < 64 ? pk_D - pk_d0 : 64;")
@@ -3699,9 +4097,11 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines.append(f"        pk_keep = ({em.expr(plan.mask_cond)});")
       lines.append("        if (!pk_keep) pk_sv = pk_mfill;")
     if is_neg_inf_fill:
-      lines.append(f"        pk_pv = pk_keep ? {expf}(pk_sv - pk_sh_lse[pk_li]) : 0.0f;")
+      lines.append(
+        "        pk_pv = pk_keep ? pk_exp2_approx_f32((pk_sv - pk_sh_lse[pk_li]) * 1.4426950408889634f) : 0.0f;"
+      )
     else:
-      lines.append(f"        pk_pv = {expf}(pk_sv - pk_sh_lse[pk_li]);")
+      lines.append("        pk_pv = pk_exp2_approx_f32((pk_sv - pk_sh_lse[pk_li]) * 1.4426950408889634f);")
     lines.append("        if (pk_keep) {")
     lines.append(f"          pk_dsv = pk_pv * (pk_dp_frag[{reg_i}] - pk_sh_d[pk_li]);")
     if plan.score_scale is not None:
@@ -3870,6 +4270,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines,
       "        ",
       zero_lit,
+      is_cuda=True,
     )
     lines.append(f"        {barrier}")
     lines.append("        float pk_dvt[2][8] = {{0.0f}, {0.0f}};")
@@ -3944,6 +4345,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
         lines,
         "        ",
         zero_lit,
+        is_cuda=True,
       )
     if act_q:
       _emit_mm_stage_load_2d(
@@ -3961,6 +4363,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
         lines,
         "        ",
         zero_lit,
+        is_cuda=True,
       )
     lines.append(f"        {barrier}")
     if act_k:
@@ -4140,7 +4543,7 @@ def _generate_cce_bwd_matrix_unit(
   """Generate CUDA TF32 ``mma.sync`` Cut Cross-Entropy backward kernel (32x32, 4 warps)."""
   bm, bn, bk, threads = 32, 32, 32, 128
   cce_m_chunk = 128
-  k_stride = bk + 1
+  k_stride = bk + 4  # 16-byte aligned for float4 coalesced loads
   s_stride = bm + 1
   zero_lit = "0.0f"
 
@@ -4188,8 +4591,8 @@ def _generate_cce_bwd_matrix_unit(
   act_h = int(plan.aux_exprs["active_h"].value) if isinstance(plan.aux_exprs.get("active_h"), ir.Const) else 1
   act_w = int(plan.aux_exprs["active_w"].value) if isinstance(plan.aux_exprs.get("active_w"), ir.Const) else 1
 
-  lines.append(f"  {sh_qual} float pk_sh_a[{bm * k_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_b[{bn * k_stride}];")
+  lines.append(f"  alignas(16) {sh_qual} float pk_sh_a[{bm * k_stride}];")
+  lines.append(f"  alignas(16) {sh_qual} float pk_sh_b[{bn * k_stride}];")
   lines.append(f"  {sh_qual} float pk_sh_dl[{bn * s_stride}];")
   lines.append(f"  {sh_qual} float pk_sh_lse[{bm}];")
   lines.append(f"  {sh_qual} float pk_sh_g[{bm}];")
@@ -4246,6 +4649,7 @@ def _generate_cce_bwd_matrix_unit(
     lines,
     "      ",
     zero_lit,
+    is_cuda=True,
   )
   _emit_mm_stage_load_2d(
     em,
@@ -4262,6 +4666,7 @@ def _generate_cce_bwd_matrix_unit(
     lines,
     "      ",
     zero_lit,
+    is_cuda=True,
   )
   lines.append(f"      {barrier}")
   lines.append("      #pragma unroll")
@@ -4303,7 +4708,9 @@ def _generate_cce_bwd_matrix_unit(
     lines.append(f"      const {idx_t} pk_gi = pk_i0 + pk_li;")
     lines.append("      float pk_dl = 0.0f;")
     lines.append("      if (pk_gi < pk_m_end && pk_gv < pk_N) {")
-    lines.append(f"        const float pk_pv = expf(pk_s_frag[{reg_i}] - pk_sh_lse[pk_li]);")
+    lines.append(
+      f"        const float pk_pv = pk_exp2_approx_f32((pk_s_frag[{reg_i}] - pk_sh_lse[pk_li]) * 1.4426950408889634f);"
+    )
     lines.append("        pk_dl = pk_sh_g[pk_li] * ((pk_gv == pk_sh_tgt[pk_li] ? 1.0f : 0.0f) - pk_pv);")
     lines.append("      }")
     lines.append(f"      pk_sh_dl[pk_lv * {s_stride} + pk_li] = pk_dl;")
@@ -4328,6 +4735,7 @@ def _generate_cce_bwd_matrix_unit(
       lines,
       "      ",
       zero_lit,
+      is_cuda=True,
     )
   if act_h:
     _emit_mm_stage_load_2d(
@@ -4345,6 +4753,7 @@ def _generate_cce_bwd_matrix_unit(
       lines,
       "      ",
       zero_lit,
+      is_cuda=True,
     )
   lines.append(f"      {barrier}")
   if act_w:
@@ -4480,7 +4889,10 @@ def generate_monoidal_gpu_kernel(
   has_extra = "bias" in plan.stages or ("xq" in plan.stages and "xk" in plan.stages)
   if plan.kind == "flash_monoid":
     if use_mm and not has_extra:
-      return _generate_flash_monoid_matrix_unit(loop, plan, free, target, em, prelude, max_buffers)
+      max_smem = int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
+      return _generate_flash_monoid_matrix_unit(
+        loop, plan, free, target, em, prelude, max_buffers, max_shared_mem_bytes=max_smem
+      )
     return _generate_flash_monoid(loop, plan, free, target, em, prelude, max_buffers)
   if plan.kind == "flash_monoid_bwd":
     if use_mm and target == "cuda" and not has_extra:
@@ -4488,7 +4900,10 @@ def generate_monoidal_gpu_kernel(
     return _generate_flash_monoid_bwd(loop, plan, free, target, em, prelude, max_buffers)
   if plan.kind == "monoid_lse":
     if use_mm and not has_extra:
-      return _generate_monoid_lse_matrix_unit(loop, plan, free, target, em, prelude, max_buffers)
+      max_smem = int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
+      return _generate_monoid_lse_matrix_unit(
+        loop, plan, free, target, em, prelude, max_buffers, max_shared_mem_bytes=max_smem
+      )
     return _generate_monoid_lse(loop, plan, free, target, em, prelude, max_buffers)
   if plan.kind == "cce_bwd":
     if use_mm and target == "cuda":
