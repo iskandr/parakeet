@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1250-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.25.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.25.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cuda-codegen-runtime-parakeetbackendstiled_gpupy-parakeetbackendsmonoidal_gpupy-parakeetbackendscudapy-parakeetbackendscuda_rtpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CUDA codegen &amp; runtime (parakeet/backends/tiled_gpu.py, parakeet/backends/monoidal_gpu.py, parakeet/backends/cuda.py, parakeet/backends/cuda_rt.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1240-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2448,6 +2476,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1250-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.25.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.25.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cuda-codegen-runtime-parakeetbackendstiled_gpupy-parakeetbackendsmonoidal_gpupy-parakeetbackendscudapy-parakeetbackendscuda_rtpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CUDA codegen &amp; runtime (parakeet/backends/tiled_gpu.py, parakeet/backends/monoidal_gpu.py, parakeet/backends/cuda.py, parakeet/backends/cuda_rt.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1240-november-30-2026" class="md-nav__link">
@@ -3510,6 +3566,45 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1250-november-30-2026">1.25.0 (November 30, 2026)<a class="headerlink" href="#1250-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>CUDA Phase 2 kernel acceleration: opt-in &gt;48 KiB dynamic shared memory, 3-stage
+<code>BK=32</code> <code>cp.async.cg</code> + XOR-swizzled TF32 Tensor Core GEMMs, vectorized <code>float2</code>
+register-direct epilogues, <code>BN=64</code> FlashAttention-2 with <code>float4</code> coalesced
+loads and zero-transpose <code>K</code>, and <code>BK=32</code> XOR-swizzled online Cut Cross-Entropy
+verified on live NVIDIA A100 hardware.</p>
+<h3 id="cuda-codegen-runtime-parakeetbackendstiled_gpupy-parakeetbackendsmonoidal_gpupy-parakeetbackendscudapy-parakeetbackendscuda_rtpy">CUDA codegen &amp; runtime (<code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/monoidal_gpu.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>)<a class="headerlink" href="#cuda-codegen-runtime-parakeetbackendstiled_gpupy-parakeetbackendsmonoidal_gpupy-parakeetbackendscudapy-parakeetbackendscuda_rtpy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Opt-in &gt;48 KiB dynamic shared memory (<code>cuda_rt.py</code>, <code>cuda.py</code>):</strong>
+  Queried <code>MaxSharedMemoryPerBlockOptin</code> on CUDA devices (163 KiB on A100),
+  added <code>cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)</code>
+  configuration in both the native CUDA dispatch runtime and <code>CuPyDriver.launch</code>
+  (covering <code>cupy.cuda.function.Function</code> handles on first call), threaded
+  per-variant <code>dynamic_smem_bytes</code> through <code>PkCuKDesc</code> and CUDA Graph kernel
+  nodes, and isolated mock-driver unit tests (<code>ready = 2</code>) from real
+  <code>libcuda.so.1</code> initialization (<code>ready = 1</code>).</li>
+<li><strong>3-stage <code>BK=32</code> XOR-swizzled TF32 GEMM + <code>float2</code> epilogues (<code>tiled_gpu.py</code>):</strong>
+  Upgraded TF32 Tensor Core tile variants to 5 <code>BK=32</code> 3-stage software-pipelined
+  configs (<code>128x128x32</code> at 96 KiB down to <code>32x64x32</code> at 36 KiB, with automatic
+  2-stage <code>BK=16</code> fallback on 48 KiB GPUs), <code>cp.async.cg.shared.global</code> with
+  <code>wait_group 1</code>, 0-way bank-conflict XOR swizzling (<code>col ^ (((row &amp; 3) &lt;&lt; 3) | (row &amp; 4))</code>)
+  with zero shared-memory padding, and vectorized <code>float2</code> (<code>STG.64</code>) stores for
+  unit-stride contiguous epilogues.</li>
+<li><strong>FlashAttention-2 <code>BN=64</code> + <code>BK=32</code> XOR-swizzled online CCE (<code>monoidal_gpu.py</code>):</strong>
+  Upgraded CUDA FlashAttention forward to <code>BN=64</code> dynamic SMEM (68 KiB),
+  128-bit <code>float4</code> coalesced global loads across forward/backward Attention and
+  CCE, zero-transpose <code>K</code> loading, separate <code>V</code> staging (2 barriers/tile instead
+  of 4), hoisted <code>Q</code>/<code>P</code> MMA loads, and fast <code>ex2.approx.ftz.f32</code> online softmax.
+  Upgraded CUDA online Cut Cross-Entropy forward to <code>BK=32</code> XOR-swizzled dynamic
+  SMEM (48 KiB) + <code>ex2.approx.ftz.f32</code>.</li>
+<li><strong>Verified on live NVIDIA A100:</strong> All 22/22 real CUDA pytest cases pass;
+  Causal Attention (<code>8x16x4096x64</code>) improved <code>31.18 -&gt; 28.74 ms</code>, Linear CCE
+  (<code>16384x512x65536</code>, zero logit buffer) improved <code>41.75 -&gt; 37.62 ms</code>, and
+  nanoGPT Medium TF32 improved <code>13.16 -&gt; 10.26 ms</code> (<code>nn.Module</code> <code>12.65 -&gt; 12.02 ms</code>).</li>
+<li><strong>Tests (<code>tests/test_cuda_phase2.py</code>, <code>tests/test_cuda_phase1.py</code>):</strong> Added
+  native runtime dynamic-SMEM forwarding tests, NN/NT/TN/TT + fused-epilogue
+  3-stage GEMM tests, FlashAttention (<code>D=32, 64, 96</code> + explicit 64-bit mask) and
+  CCE forward/backward parity tests with <code>device_threshold=1</code> launch assertions.</li>
+</ul>
 <h2 id="1240-november-30-2026">1.24.0 (November 30, 2026)<a class="headerlink" href="#1240-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Enforced symmetric CPU and GPU benchmark coverage across the unified suite,
 added matched 32-core CPU and NVIDIA A100 nanoGPT benchmarks, simplified the
