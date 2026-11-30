@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1171-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.17.1 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.17.1 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#bug-fixes-parakeetpandaspy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bug fixes (parakeet/pandas.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1170-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2191,6 +2219,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1171-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.17.1 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.17.1 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#bug-fixes-parakeetpandaspy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bug fixes (parakeet/pandas.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1170-november-29-2026" class="md-nav__link">
@@ -2996,6 +3052,36 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1171-november-29-2026">1.17.1 (November 29, 2026)<a class="headerlink" href="#1171-november-29-2026" title="Permanent link">&para;</a></h2>
+<p>Fixed six <code>parakeet.pandas</code> semantic and numerical parity bugs reported in
+issues #135-#140 with full regression tests against live <code>pandas</code> + <code>pyarrow</code>.</p>
+<h3 id="bug-fixes-parakeetpandaspy">Bug fixes (<code>parakeet/pandas.py</code>)<a class="headerlink" href="#bug-fixes-parakeetpandaspy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Nullable integers in <code>DataFrame.apply(axis=1)</code> (#135):</strong> Added
+  <code>MaskedScalar</code> (a null-propagating <code>@par.record</code> scalar with full arithmetic,
+  comparison, bitwise, and zero-guarded division operators) so nullable
+  non-float columns never expose their invalid backing payload to row callbacks
+  and propagate validity into a <code>MaskedArray</code> result.</li>
+<li><strong>Numerically stable <code>GroupBy.var()</code> / <code>GroupBy.std()</code> (#136):</strong> Replaced the
+  one-pass <code>sum(x^2) - sum(x)^2 / n</code> formula with a centered two-pass reduction
+  <code>sum((x - mean[g])^2) / (n - ddof)</code>, eliminating catastrophic cancellation on
+  large shifted values (e.g. <code>[1e9, 1e9 + 1, 1e9 + 2]</code>).</li>
+<li><strong><code>GroupBy.agg(len)</code> vs. <code>"count"</code> (#137):</strong> Mapped built-in <code>len</code> to total
+  group row count (<code>"size"</code>, naming the output column <code>"len"</code> to match pandas)
+  instead of valid-only <code>"count"</code>, while keeping explicit <code>"count"</code> counting
+  non-missing values.</li>
+<li><strong><code>Series.replace(np.nan, value)</code> (#138):</strong> Matched <code>np.nan</code> and <code>None</code>
+  against both IEEE NaN floats and Arrow validity bitmaps, marking replaced
+  entries valid (unless replaced by NaN) and skipping invalid backing payloads
+  for non-NaN keys.</li>
+<li><strong><code>Series.dt.nanosecond</code> &amp; <code>Series.dt.microsecond</code> (#139):</strong> Fixed
+  <code>dt.nanosecond</code> to return the sub-microsecond nanosecond component
+  (<code>rem_ns % 1_000</code>) instead of the full fractional second, and added
+  <code>dt.microsecond</code>.</li>
+<li><strong>Constant-input <code>pd.cut()</code> (#140):</strong> Expanded both ends symmetrically by
+  <code>0.1%</code> (or <code>0.001</code> at zero) for zero-width inputs (<code>lo == hi</code>) before calling
+  <code>linspace</code>, placing constant inputs in the exact same middle bin as pandas.</li>
+</ul>
 <h2 id="1170-november-29-2026">1.17.0 (November 29, 2026)<a class="headerlink" href="#1170-november-29-2026" title="Permanent link">&para;</a></h2>
 <p>Simplified and deduplicated the automatic differentiation subsystem (removing
 dead code, centralizing forward-mode JVP mirroring inside <code>Elaborator.emit</code>,
