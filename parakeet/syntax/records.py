@@ -1,8 +1,82 @@
 """Fixed Python record structure carried alongside flattened numerical leaves."""
 
+import enum
+import inspect
+import sys
+import types as pytypes
 from dataclasses import dataclass, fields, is_dataclass
 
 import numpy as np
+
+_HEAPTYPE_FLAG = 1 << 9  # Py_TPFLAGS_HEAPTYPE: Python-defined class (not static C type)
+
+_NON_RECORD_TOP_MODS = frozenset(
+  {
+    "builtins",
+    "",
+    "parakeet",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "torch",
+    "jax",
+    "scipy",
+    "sklearn",
+    "skimage",
+    "numba",
+    "unittest",
+    "pytest",
+    "_pytest",
+  }
+) | frozenset(sys.stdlib_module_names)
+
+_DEFERRED_PROTOCOLS = (
+  "__array__",
+  "__array_interface__",
+  "__cuda_array_interface__",
+  "__arrow_c_array__",
+  "__arrow_c_stream__",
+  "__parakeet_fn__",
+  "__parakeet_value__",
+)
+
+
+def is_plain_record_class(cls: type) -> bool:
+  """True if ``cls`` is an ordinary user-defined Python class that can be
+  lowered structurally as a compile-time value record without ``@par.record``.
+
+  Explicitly decorated ``@par.record`` / ``par.nn.Module`` classes and
+  ``types.SimpleNamespace`` always return ``True``. Built-in types, static C
+  types, C-extension heap types, stdlib classes, classes with custom
+  ``__new__`` / ``__getattr__`` / ``__getattribute__`` / ``__setattr__``,
+  exceptions, enums, framework objects, and classes implementing array/Arrow
+  staging protocols return ``False``.
+  """
+  if not isinstance(cls, type) or cls is object:
+    return False
+  if cls is pytypes.SimpleNamespace or getattr(cls, "__parakeet_record__", False):
+    return True
+  if issubclass(cls, (BaseException, enum.Enum, pytypes.ModuleType)):
+    return False
+  if cls.__getattribute__ is not object.__getattribute__ or cls.__setattr__ is not object.__setattr__:
+    return False
+  if inspect.getattr_static(cls, "__getattr__", None) is not None:
+    return False
+  for base in cls.__mro__:
+    if base is object:
+      continue
+    if not (base.__flags__ & _HEAPTYPE_FLAG):
+      return False
+    if base.__new__ is not object.__new__ or base.__itemsize__ != 0:
+      return False
+    mod = getattr(base, "__module__", "") or ""
+    top = mod.split(".", 1)[0]
+    if top.startswith("_") or top in _NON_RECORD_TOP_MODS:
+      return False
+  for proto in _DEFERRED_PROTOCOLS:
+    if inspect.getattr_static(cls, proto, None) is not None:
+      return False
+  return True
 
 
 @dataclass(frozen=True)
@@ -18,6 +92,8 @@ class Record:
   def build(self, values):
     if self.cls is dict:
       return dict(zip(self.names, values, strict=True))
+    if self.cls is pytypes.SimpleNamespace:
+      return pytypes.SimpleNamespace(**dict(zip(self.names, values, strict=True)))
     if issubclass(self.cls, tuple):
       return tuple.__new__(self.cls, values)
     obj = object.__new__(self.cls)
@@ -265,16 +341,29 @@ def record_type(obj):
     )
   ):
     return Record(cls, tuple(f.name for f in fields(obj)))
-  if not isinstance(obj, type) and getattr(cls, "__parakeet_record__", False):
-    if hasattr(obj, "__dict__"):
-      return Record(cls, tuple(obj.__dict__.keys()))
+  if not isinstance(obj, type) and is_plain_record_class(cls):
     names: list[str] = []
+    try:
+      inst_dict = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+      inst_dict = None
+    if isinstance(inst_dict, dict):
+      names.extend(inst_dict.keys())
     for base in cls.__mro__:
       slots = base.__dict__.get("__slots__", ())
       if isinstance(slots, str):
         slots = (slots,)
+      cls_prefix = base.__name__.lstrip("_")
       for s in slots:
-        if s not in ("__dict__", "__weakref__") and s not in names and hasattr(obj, s):
-          names.append(s)
-    return Record(cls, tuple(names))
+        if s in ("__dict__", "__weakref__"):
+          continue
+        attr_name = f"_{cls_prefix}{s}" if (s.startswith("__") and not s.endswith("__") and cls_prefix) else s
+        if attr_name in names:
+          continue
+        try:
+          object.__getattribute__(obj, attr_name)
+        except AttributeError:
+          continue
+        names.append(attr_name)
+    return Record(cls, tuple(sorted(names)))
   return None

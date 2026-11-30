@@ -213,6 +213,24 @@ class BatchedVal:
 
 
 @dataclass(eq=False, slots=True)
+class SuperProxy:
+  """Compile-time ``super(cls, obj)`` proxy for Python class inheritance."""
+
+  cls: type
+  obj: Any
+  self_var: str | None = None
+
+
+@dataclass(eq=False, slots=True)
+class SuperInitCall:
+  """Callable ``super().__init__`` handle that rebinds ``self`` in the caller's frame."""
+
+  fn: Any
+  obj: Any
+  self_var: str | None = None
+
+
+@dataclass(eq=False, slots=True)
 class Undefined:
   """Placeholder for a name that is not bound on every path."""
 

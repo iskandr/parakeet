@@ -78,6 +78,7 @@ from ..syntax.records import (
   Record,
   StructuredRow,
   StructuredView,
+  is_plain_record_class,
   record_type,
 )
 from ..syntax.values import (
@@ -94,6 +95,8 @@ from ..syntax.values import (
   PyFunc,
   RangeVal,
   Root,
+  SuperInitCall,
+  SuperProxy,
   TypeVal,
   Undefined,
   VecVal,
@@ -844,7 +847,17 @@ class Elaborator(ArrayMixin):
         raise self.error(UnsupportedError, str(e)) from None
       return Const(obj.item(), tv)
     if record := record_type(obj):
-      return record.build(self.lift(x) for x in record.values(obj))
+      lifting = getattr(self, "_lifting_records", None)
+      if lifting is None:
+        lifting = self._lifting_records = set()
+      oid = id(obj)
+      if oid in lifting:
+        raise self.error(UnsupportedError, f"cyclic object reference in {record.cls.__qualname__} is not supported")
+      lifting.add(oid)
+      try:
+        return record.build(self.lift(x) for x in record.values(obj))
+      finally:
+        lifting.discard(oid)
     if isinstance(obj, tuple):
       return tuple(self.lift(x) for x in obj)
     try:
@@ -1283,7 +1296,24 @@ class Elaborator(ArrayMixin):
       and (not fn.__module__.startswith("parakeet.") or getattr(fn, "__parakeet_record__", False))
     ):
       return self._construct_dataclass(fn, args, kwargs, node)
-    if isinstance(fn, type) and getattr(fn, "__parakeet_record__", False):
+    if fn is pytypes.SimpleNamespace:
+      if args:
+        raise self.error(TypeInferenceError, "SimpleNamespace() inside @jit expects keyword arguments only", node)
+      names = tuple(sorted(kwargs.keys()))
+      return Record(pytypes.SimpleNamespace, names).build([kwargs[k] for k in names])
+    if fn is super:
+      return self._eval_super_call(args, kwargs, node)
+    if isinstance(fn, SuperInitCall):
+      if fn.fn is None:
+        if args or kwargs:
+          raise self.error(TypeInferenceError, "object.__init__() takes no arguments", node)
+        return None
+      if fn.self_var is None:
+        raise self.error(UnsupportedError, "super().__init__() requires a local self variable", node)
+      updated_self = self.call_user(self.lift(fn.fn), [fn.obj, *args], kwargs, node, return_self_param=True)
+      self.bind(fn.self_var, updated_self)
+      return None
+    if isinstance(fn, type) and is_plain_record_class(fn):
       return self._construct_record_class(fn, args, kwargs, node)
     if isinstance(fn, operator.itemgetter):
       if len(args) != 1 or kwargs:
@@ -1386,6 +1416,50 @@ class Elaborator(ArrayMixin):
     if isinstance(fn, (Expr, ArrayVal, tuple)) or fn is None:
       raise self.error(TypeInferenceError, f"{describe(fn)} is not callable", node)
     raise self.error(UnsupportedError, lib.unsupported_message(fn), node)
+
+  def _eval_super_call(self, args: list, kwargs: dict, node) -> SuperProxy:
+    if kwargs:
+      raise self.error(TypeInferenceError, "super() takes no keyword arguments", node)
+    if len(args) == 0:
+      fnode = self.frame.node
+      if not isinstance(fnode, ast.FunctionDef):
+        raise self.error(UnsupportedError, "zero-argument super() can only be used inside a method", node)
+      params = list(fnode.args.posonlyargs) + list(fnode.args.args)
+      if not params:
+        raise self.error(UnsupportedError, "zero-argument super() requires a self parameter", node)
+      self_var = params[0].arg
+      obj = self.frame.env.get(self_var, _MISSING)
+      if obj is _MISSING:
+        raise self.error(UnsupportedError, "super(): self is not bound", node)
+      owner_cls = None
+      if self.frame.cells and "__class__" in self.frame.cells:
+        cand_cls = self.frame.cells["__class__"]
+        if isinstance(cand_cls, type):
+          owner_cls = cand_cls
+      if owner_cls is None:
+        # Fallback: locate the class in MRO owning a function with matching name
+        mro = obj.__mro__ if isinstance(obj, type) else type(obj).__mro__
+        for base in mro:
+          raw = base.__dict__.get(fnode.name)
+          if isinstance(raw, property):
+            raw = raw.fget
+          elif isinstance(raw, (staticmethod, classmethod)):
+            raw = raw.__func__
+          if isinstance(raw, pytypes.FunctionType) and raw.__name__ == fnode.name:
+            owner_cls = base
+            break
+      if owner_cls is None:
+        raise self.error(UnsupportedError, "could not resolve enclosing class for super()", node)
+      return SuperProxy(owner_cls, obj, self_var=self_var)
+    if len(args) == 2:
+      cls_arg, obj_arg = args
+      if not isinstance(cls_arg, type):
+        raise self.error(TypeInferenceError, f"super() first argument must be a type, got {describe(cls_arg)}", node)
+      self_var = None
+      if isinstance(node, ast.Call) and len(node.args) == 2 and isinstance(node.args[1], ast.Name):
+        self_var = node.args[1].id
+      return SuperProxy(cls_arg, obj_arg, self_var=self_var)
+    raise self.error(TypeInferenceError, "super() takes 0 or 2 arguments inside @jit", node)
 
   def _construct_record_class(self, cls: type, args: list, kwargs: dict, node):
     """Construct a non-dataclass ``@par.record`` / ``par.nn.Module`` object via its ``__init__``."""
@@ -1545,6 +1619,26 @@ class Elaborator(ArrayMixin):
     else:
       raise self.error(UnsupportedError, "unsupported assignment target", target)
 
+  def _mangle_private_attr(self, name: str) -> str:
+    """Apply CPython's syntactic private-attribute name mangling (``__x`` -> ``_Class__x``)."""
+    if not (name.startswith("__") and not name.endswith("__")):
+      return name
+    f: Frame | None = self.frame
+    while f is not None:
+      cls_name: str | None = None
+      if f.cells and isinstance(f.cells.get("__class__"), type):
+        cls_name = f.cells["__class__"].__name__
+      else:
+        qname = f.src.qualname or f.src.name
+        parts = qname.split(".")
+        if len(parts) >= 2 and parts[-2] != "<locals>":
+          cls_name = parts[-2]
+      if cls_name is not None:
+        stripped = cls_name.lstrip("_")
+        return f"_{stripped}{name}" if stripped else name
+      f = f.lexical
+    return name
+
   def _assign_attribute(self, target: ast.Attribute, v) -> None:
     """Functional local field rebinding on non-frozen dataclasses:
     ``obj.x = v`` or ``obj.a.b = v`` rebuilds the compile-time Record chain
@@ -1552,7 +1646,7 @@ class Elaborator(ArrayMixin):
     attrs: list[str] = []
     cur: ast.expr = target
     while isinstance(cur, ast.Attribute):
-      attrs.append(cur.attr)
+      attrs.append(self._mangle_private_attr(cur.attr))
       cur = cur.value
     if not isinstance(cur, ast.Name):
       raise self.error(
@@ -1568,14 +1662,14 @@ class Elaborator(ArrayMixin):
       rec = record_type(obj)
       is_user_record = (
         rec is not None
-        and getattr(rec.cls, "__parakeet_record__", False)
+        and is_plain_record_class(rec.cls)
         and not is_dataclass(rec.cls)
         and not issubclass(rec.cls, tuple)
       )
       if rec is None or (not is_dataclass(rec.cls) and not is_user_record):
         raise self.error(
           TypeInferenceError,
-          f"cannot assign to attribute {path[0]!r} of {describe(obj)}; attribute assignment is supported on non-frozen dataclasses and @par.record objects",
+          f"cannot assign to attribute {path[0]!r} of {describe(obj)}; attribute assignment is supported on non-frozen dataclasses and plain Python / @par.record objects",
           target,
         )
       if is_dataclass(rec.cls) and rec.cls.__dataclass_params__.frozen:
@@ -1587,8 +1681,14 @@ class Elaborator(ArrayMixin):
       fname = path[0]
       if fname not in rec.names:
         if is_user_record and len(path) == 1:
-          new_rec = Record(rec.cls, rec.names + (fname,))
-          return new_rec.build([*(getattr(obj, n) for n in rec.names), new_leaf])
+          new_names = tuple(sorted(rec.names + (fname,)))
+          new_rec = Record(rec.cls, new_names)
+          val_map = {n: getattr(obj, n) for n in rec.names}
+          val_map[fname] = new_leaf
+          try:
+            return new_rec.build([val_map[n] for n in new_names])
+          except AttributeError as exc:
+            raise self.error(TypeInferenceError, str(exc), target) from None
         raise self.error(TypeInferenceError, f"{rec.cls.__name__} has no field {fname!r}", target)
       updated = new_leaf if len(path) == 1 else _rebuild(getattr(obj, fname), path[1:], new_leaf)
       vals = [updated if n == fname else getattr(obj, n) for n in rec.names]
@@ -2207,7 +2307,8 @@ class Elaborator(ArrayMixin):
     rec = record_type(subject)
     if rec is None or not isinstance(cls, type) or not issubclass(rec.cls, cls):
       return ops.FALSE, []
-    match_args = getattr(cls, "__match_args__", rec.names)
+    default_match_args = rec.names if (is_dataclass(cls) or issubclass(cls, tuple)) else ()
+    match_args = getattr(cls, "__match_args__", default_match_args)
     if len(pat.patterns) > len(match_args):
       raise self.error(
         TypeInferenceError,
@@ -4158,7 +4259,7 @@ class Elaborator(ArrayMixin):
 
   def eval_Attribute(self, node: ast.Attribute):
     obj = self.eval(node.value)
-    return self.getattr(obj, node.attr, node)
+    return self.getattr(obj, self._mangle_private_attr(node.attr), node)
 
   def getattr(self, obj, name: str, node=None):
     from .. import lib
@@ -4243,6 +4344,41 @@ class Elaborator(ArrayMixin):
           self.getitem(obj.offsets, slice(None, Const(-1, I), None)),
         )
       raise self.error(TypeInferenceError, f"RaggedArray has no attribute {name!r}", node)
+    if isinstance(obj, SuperProxy):
+      is_cls_target = isinstance(obj.obj, type)
+      target_cls = obj.obj if is_cls_target else type(obj.obj)
+      mro = target_cls.__mro__
+      if obj.cls not in mro:
+        raise self.error(TypeInferenceError, f"super({obj.cls.__name__}, {target_cls.__name__}): not a subtype", node)
+      start_idx = mro.index(obj.cls) + 1
+      for base in mro[start_idx:]:
+        if base is object:
+          if name == "__init__" and not is_cls_target:
+            return SuperInitCall(None, obj.obj, obj.self_var)
+          break
+        raw_attr = base.__dict__.get(name, _MISSING)
+        if raw_attr is _MISSING:
+          continue
+        if isinstance(raw_attr, property) and raw_attr.fget is not None and not is_cls_target:
+          return self.call_user(self.lift(raw_attr.fget), [obj.obj], {}, node)
+        if isinstance(raw_attr, staticmethod):
+          return self.lift(raw_attr.__func__)
+        if isinstance(raw_attr, classmethod):
+          return Partial(self.lift(raw_attr.__func__), (target_cls,), {})
+        if isinstance(raw_attr, pytypes.FunctionType):
+          if is_cls_target:
+            return self.lift(raw_attr)
+          if name == "__init__":
+            return SuperInitCall(raw_attr, obj.obj, obj.self_var)
+          return Partial(self.lift(raw_attr), (obj.obj,), {})
+        if isinstance(raw_attr, pytypes.MemberDescriptorType) and not is_cls_target:
+          rec_obj = record_type(obj.obj)
+          if rec_obj is not None and name in rec_obj.names:
+            return getattr(obj.obj, name)
+          raise self.error(TypeInferenceError, f"{target_cls.__name__} has no initialized slot {name!r}", node)
+        if not hasattr(raw_attr, "__get__"):
+          return self.lift(raw_attr)
+      raise self.error(TypeInferenceError, f"'super' object has no supported attribute {name!r}", node)
     if (record := record_type(obj)) and record.cls is not dict and name in record.names:
       return getattr(obj, name)
     if record is not None and issubclass(record.cls, tuple) and name == "_replace":
@@ -4262,6 +4398,8 @@ class Elaborator(ArrayMixin):
         return Partial(self.lift(raw_attr.__func__), (record.cls,), {})
       if isinstance(raw_attr, pytypes.FunctionType):
         return Partial(self.lift(raw_attr), (obj,), {})
+      if raw_attr is not _MISSING and not hasattr(raw_attr, "__get__"):
+        return self.lift(raw_attr)
     if isinstance(obj, dict):
       if name in ("get", "keys", "values", "items"):
         return BoundMethod(obj, name)

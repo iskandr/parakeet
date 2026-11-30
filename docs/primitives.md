@@ -1,5 +1,16 @@
 # Operators & compilation walkthrough
 
+How Parakeet lowers Python and NumPy into eight coordinate-driven `Index*`
+primitives, why that basis is minimal, and how real kernels compile end to end.
+
+**On this page:**
+[Why an operator algebra](#why-compile-through-an-operator-algebra) ·
+[What `Index` means](#what-the-index-prefix-means) ·
+[The operator basis](#why-this-set) ·
+[All eight operators](#the-eight-operators) ·
+[Worked walkthroughs](#worked-end-to-end-compilation-walkthroughs) ·
+[Inspecting your own functions](#inspecting-your-own-functions)
+
 ## Why compile through an operator algebra?
 
 NumPy is fast on a single call, but composing operations hits two walls:

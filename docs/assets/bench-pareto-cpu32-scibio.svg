@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 460" width="740" height="460" role="img" aria-label="Compile Time vs. Warmed Runtime on 32-Core CPU (Sci, Bio &amp; Arrays)">
+<rect x="0.5" y="0.5" width="739" height="459" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Compile Time vs. Warmed Runtime on 32-Core CPU (Sci, Bio &amp; Arrays)</text>
+<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">13 workloads: Parakeet (C compiler) vs. Numba (LLVM JIT) and PyKeOps (C++).</text>
+<circle cx="26.0" cy="68.0" r="5.4" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<text x="37.0" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">Parakeet</text>
+<rect x="110.7" y="63.5" width="8.9" height="8.9" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="126.2" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">Numba (@njit)</text>
+<polygon points="238.9,61.2 245.7,73.7 232.2,73.7" fill="#d97706" stroke="#ffffff" stroke-width="1.5"/>
+<text x="249.9" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">PyKeOps (C++)</text>
+<line x1="360.6" y1="68.0" x2="380.6" y2="68.0" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<text x="386.6" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">Same benchmark</text>
+<rect x="76.0" y="96.0" width="636.0" height="294.0" rx="5" fill="#fafbfc" stroke="#e2e8f0"/>
+<rect x="84.0" y="364.0" width="218" height="20" rx="4" fill="#f0fdfa" stroke="#99f6e4"/>
+<text x="92.0" y="378.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f766e">Better: faster compile &amp; faster run</text>
+<line x1="133.0" y1="96.0" x2="133.0" y2="390.0" stroke="#e2e8f0"/>
+<text x="133.0" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2s</text>
+<line x1="279.4" y1="96.0" x2="279.4" y2="390.0" stroke="#e2e8f0"/>
+<text x="279.4" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5s</text>
+<line x1="390.1" y1="96.0" x2="390.1" y2="390.0" stroke="#e2e8f0"/>
+<text x="390.1" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1s</text>
+<line x1="500.8" y1="96.0" x2="500.8" y2="390.0" stroke="#e2e8f0"/>
+<text x="500.8" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2s</text>
+<line x1="647.2" y1="96.0" x2="647.2" y2="390.0" stroke="#e2e8f0"/>
+<text x="647.2" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5s</text>
+<line x1="76.0" y1="367.3" x2="712.0" y2="367.3" stroke="#e2e8f0"/>
+<text x="67.0" y="371.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.05 ms</text>
+<line x1="76.0" y1="344.6" x2="712.0" y2="344.6" stroke="#e2e8f0"/>
+<text x="67.0" y="348.6" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.1 ms</text>
+<line x1="76.0" y1="322.0" x2="712.0" y2="322.0" stroke="#e2e8f0"/>
+<text x="67.0" y="326.0" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2 ms</text>
+<line x1="76.0" y1="292.0" x2="712.0" y2="292.0" stroke="#e2e8f0"/>
+<text x="67.0" y="296.0" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5 ms</text>
+<line x1="76.0" y1="269.3" x2="712.0" y2="269.3" stroke="#e2e8f0"/>
+<text x="67.0" y="273.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1 ms</text>
+<line x1="76.0" y1="246.6" x2="712.0" y2="246.6" stroke="#e2e8f0"/>
+<text x="67.0" y="250.6" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2 ms</text>
+<line x1="76.0" y1="216.7" x2="712.0" y2="216.7" stroke="#e2e8f0"/>
+<text x="67.0" y="220.7" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5 ms</text>
+<line x1="76.0" y1="194.0" x2="712.0" y2="194.0" stroke="#e2e8f0"/>
+<text x="67.0" y="198.0" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10 ms</text>
+<line x1="76.0" y1="171.3" x2="712.0" y2="171.3" stroke="#e2e8f0"/>
+<text x="67.0" y="175.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20 ms</text>
+<line x1="76.0" y1="141.4" x2="712.0" y2="141.4" stroke="#e2e8f0"/>
+<text x="67.0" y="145.4" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50 ms</text>
+<line x1="76.0" y1="118.7" x2="712.0" y2="118.7" stroke="#e2e8f0"/>
+<text x="67.0" y="122.7" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100 ms</text>
+<text x="394.0" y="428.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#475569">Cold first-call compile time (seconds, log scale, lower is better)</text>
+<text x="20" y="243.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#475569" transform="rotate(-90 20 243.0)">Warmed runtime (ms, log scale, lower is better)</text>
+<line x1="293.4" y1="216.4" x2="456.5" y2="228.3" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="153.1" y1="221.4" x2="350.5" y2="205.9" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="199.6" y1="229.7" x2="318.4" y2="243.8" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="199.1" y1="195.7" x2="306.2" y2="244.5" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="189.7" y1="175.4" x2="261.2" y2="156.3" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="304.7" y1="177.4" x2="592.0" y2="191.8" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="324.3" y1="272.0" x2="603.5" y2="311.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="331.2" y1="248.1" x2="483.2" y2="278.2" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="281.2" y1="153.5" x2="411.6" y2="241.1" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="243.0" y1="156.9" x2="632.2" y2="113.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="291.2" y1="296.4" x2="390.3" y2="377.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="291.2" y1="296.4" x2="638.9" y2="364.0" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="170.1" y1="266.0" x2="453.1" y2="343.1" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="170.1" y1="266.0" x2="639.4" y2="326.0" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="176.9" y1="294.6" x2="524.5" y2="333.9" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<rect x="451.4" y="223.2" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="345.4" y="200.8" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="313.3" y="238.6" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="301.1" y="239.4" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="256.1" y="151.2" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="586.9" y="186.7" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="598.3" y="306.6" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="478.1" y="273.1" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="406.5" y="236.0" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="627.1" y="108.6" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="385.2" y="372.5" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="638.9,356.2 646.6,370.6 631.1,370.6" fill="#d97706" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="447.9" y="338.0" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="639.4,318.2 647.2,332.6 631.7,332.6" fill="#d97706" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="519.3" y="328.7" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="293.4" cy="216.4" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="153.1" cy="221.4" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="199.6" cy="229.7" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="199.1" cy="195.7" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="189.7" cy="175.4" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="304.7" cy="177.4" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="324.3" cy="272.0" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="331.2" cy="248.1" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="281.2" cy="153.5" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="243.0" cy="156.9" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="291.2" cy="296.4" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="170.1" cy="266.0" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="176.9" cy="294.6" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<text x="293.4" y="202.4" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Black-Scholes</text>
+<text x="153.1" y="243.4" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Mandelbrot</text>
+<text x="209.6" y="241.7" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">N-body</text>
+<text x="189.1" y="199.7" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">2D Jacobi</text>
+<text x="179.7" y="179.4" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">EMA scan</text>
+<text x="314.7" y="171.4" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">K-means</text>
+<text x="334.3" y="286.0" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Myers edit</text>
+<text x="341.2" y="240.1" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Gotoh</text>
+<text x="291.2" y="146.5" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Tanimoto</text>
+<text x="233.0" y="150.9" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">BAM pileup</text>
+<text x="301.2" y="300.4" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">1-NN (256×1024)</text>
+<text x="180.1" y="270.0" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">RBF (256×1024)</text>
+<text x="166.9" y="307.6" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">GBDT split</text>
+<text x="20" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: docs/assets/modal-cpu32-{scientific,bio,release}.json · 32-core x86_64 Linux, cold cache</text>
+</svg>

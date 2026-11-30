@@ -222,3 +222,7 @@ def dept_report(df, bonuses):
 
 Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and
 `par.pandas.unsupported()`.
+
+---
+
+**See also:** [Supported functions](supported.md) · [Tabular / pandas benchmarks](release-benchmarks.md#tabular-pandas-and-idiomatic-python-styles) · [Python subset, types & OOP](language.md)

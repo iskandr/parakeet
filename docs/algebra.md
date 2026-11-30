@@ -13,6 +13,17 @@ follows one three-stage progression:
    row-wide normalizations, chained contractions/recurrences, and masked or
    differentiated intermediates that defeat classical fusion alone.
 
+**On this page:**
+[Pass order](#pass-order) ·
+[What is a monoid?](#what-is-a-monoid) ·
+[Assumptions](#assumptions) ·
+[Classical fusion](#stage-1-classical-fusion-eliminating-temporaries) ·
+[Classical tiling](#stage-2-classical-tiling-staying-in-cache-and-sram) ·
+[Three algebraic walls](#three-algebraic-walls) ·
+[Associative accumulator rewrites](#associative-accumulator-rewrites) ·
+[Contraction &amp; recurrence restructuring](#contraction-and-recurrence-restructuring) ·
+[Structure-preserving shortcuts](#structure-preserving-shortcuts)
+
 Because these rewrites match mathematical structure rather than library APIs,
 the exact same passes accelerate Gaussian kernel regression, exact 1-NN, GBDT
 histograms, and IIR filters alongside causal attention, linear cross-entropy,

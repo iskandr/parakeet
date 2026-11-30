@@ -91,7 +91,7 @@ def keep_high_q(reads, quals, min_q=25.0):
   return [r for r, q in zip(reads, quals) if np.mean(q) >= min_q]
 ```
 
-**Automatic differentiation.** `par.grad` and `par.value_and_grad` differentiate straight through NumPy ops, loops, and `@par.record` / `par.nn.Module` objects:
+**Automatic differentiation.** `par.grad` and `par.value_and_grad` differentiate straight through NumPy ops, loops, and plain Python classes / `par.nn.Module` objects:
 
 ```python
 grad_w = par.grad(lambda w, x, y: np.mean((x @ w - y) ** 2))(w, x, y)
@@ -118,11 +118,12 @@ def ema(x, alpha=0.1):
   return out
 ```
 
-**Run the same function on Apple Metal or NVIDIA CUDA.** Move arrays once with `par.to_device` and call the exact same `@par.jit` function without changing a line:
+**Run the same function on Apple Metal or NVIDIA CUDA.** Move arrays once with `par.to_device` and run the exact same `@par.jit` function under `par.options(backend="cuda")` (or `"metal"`):
 
 ```python
-x_gpu = par.to_device(x, "cuda")  # or "metal" on Apple Silicon
-y_gpu = affine_tanh(x_gpu, a_gpu, b_gpu)
+x_gpu = par.to_device(x, backend="cuda")  # or "metal" on Apple Silicon
+with par.options(backend="cuda"):
+  y_gpu = affine_tanh(x_gpu, a_gpu, b_gpu)
 ```
 
 ## What Parakeet gives you
@@ -205,13 +206,12 @@ Hielscher (2013) and Alex Rubinsteyn (2014). See
 [Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
 for papers, talks, and lineage.
 
-## Where to go next
+## Documentation map
 
-* **New to Parakeet?** Follow [Getting started](quickstart.md): five minutes
-  from `pip install` to your first compiled function and gradient.
-* **Learn by example:** Browse the [Kernel gallery](gallery.md),
-  [Train nanoGPT](gallery/nanogpt.md), or
-  [Bioinformatics & structural biology](bioinformatics.md).
-* **Under the hood:** See [Operators & compilation walkthrough](primitives.md)
-  and [Compiler architecture](internals.md) for how Parakeet fuses, tiles, and
-  lowers your code.
+| Section | What is inside | Start here |
+|---|---|---|
+| **Guide** (how to use Parakeet) | Quickstart, Python subset & OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, GPUs, tuning, debugging | [Quickstart](quickstart.md) · [Python subset, types & OOP](language.md) |
+| **Examples** | Multi-style kernel gallery, nanoGPT training, bioinformatics & structural biology, diverse algorithms | [Kernel gallery](gallery.md) · [Train nanoGPT](gallery/nanogpt.md) · [Bioinformatics](bioinformatics.md) |
+| **Benchmarks** | 24-core EPYC, 32-core CPU, M1 Pro, and NVIDIA A100 runtime + compile-vs-runtime Pareto charts | [Release benchmarks](release-benchmarks.md) |
+| **Compiler** (how it works) | 8-operator IR & tiling, algebraic optimization laws, rewrite catalog, 12-pass pipeline, design scope | [Operators & tiling](primitives.md) · [Algebraic optimization](algebra.md) · [Compiler pipeline](internals.md) |
+| **Reference** | Public API, supported NumPy/SciPy/pandas functions, config options, migration, changelog | [API](api.md) · [Supported functions](supported.md) · [Changelog](changelog.md) |

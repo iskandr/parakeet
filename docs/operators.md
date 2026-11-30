@@ -276,3 +276,7 @@ For ragged workloads, byte parsing, and per-thread scratch inside parallel loops
 * **Combiners:** Standard NumPy ufuncs (`np.add`, `np.multiply`, `np.minimum`,
   `np.maximum`) are idiomatic; `par.add` / `parakeet.dsl` aliases remain
   available for compatibility.
+
+---
+
+**See also:** [Python subset, types & OOP](language.md) · [Automatic differentiation](autodiff.md) · [Operators & tiling (Compiler)](primitives.md) · [Kernel gallery](gallery.md)

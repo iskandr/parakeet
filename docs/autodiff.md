@@ -208,3 +208,7 @@ Implementation modules:
 [`autodiff.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/autodiff.py),
 [`jvp.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/jvp.py),
 [`algebraic_vjp.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/algebraic_vjp.py).
+
+---
+
+**See also:** [Train nanoGPT](gallery/nanogpt.md) · [Python subset, types & OOP](language.md) · [Algebraic optimization (Compiler)](algebra.md) · [API reference](api.md)

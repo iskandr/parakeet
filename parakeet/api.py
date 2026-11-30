@@ -941,12 +941,13 @@ def call_staged(libfn, args: tuple, kwargs: dict, backend: str | None = None, op
 
 
 def record(cls):
-  """Class decorator marking a Python class as a compile-time Parakeet value record.
+  """Optional class decorator marking a Python class as a compile-time Parakeet value record.
 
-  Instances can be passed into ``@par.jit``, constructed via ``__init__`` inside
-  ``@par.jit``, updated via functional field rebinding (``obj.x = ...``), and
-  returned with zero runtime ``PyObject`` overhead. Methods, ``@property``
-  accessors, and Python operator dunders inline directly during compilation.
+  Ordinary user-defined Python classes already work automatically inside ``@par.jit``
+  without ``@par.record``, ``@dataclass``, ``__slots__``, or type annotations (even
+  fieldless classes with only methods or class attributes). ``@par.record`` remains
+  available as an explicit opt-in marker for documentation or for classes inside
+  framework namespaces.
   """
   cls.__parakeet_record__ = True
   return cls

@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.15.0 (November 29, 2026)
+
+Ordinary undecorated Python classes, fieldless classes, `types.SimpleNamespace`,
+and `super()` class inheritance now compile natively inside `@par.jit` and
+`par.grad` with zero `@par.record` boilerplate; added compile-time vs. warmed
+runtime Pareto scatter plots across CPU and NVIDIA A100 compilers; and
+reorganized documentation navigation so Guide covers only how to use Parakeet
+while compiler internals live under a dedicated Compiler section.
+
+### Plain Python OOP & structs without `@par.record`
+
+- **Automatic plain Python class records (`parakeet/syntax/records.py`, `parakeet/frontend/elab.py`, `parakeet/frontend/signature.py`):**
+  Any user-defined pure-Python class (no `@par.record`, no `@dataclass`, no
+  `__slots__`, no type annotations, and even zero instance fields) is now
+  lowered automatically as a compile-time value record with zero `PyObject`
+  overhead. Supports `__init__`, class constants, `@property`, `@staticmethod`,
+  `@classmethod`, `__call__`, operator dunders, bound methods in `par.map`,
+  functional field rebinding, order-independent `if`/`else` attribute
+  initialization (canonical sorted field keys), and `par.grad` / `par.jvp`.
+  Framework objects and classes defining `__array__` / Arrow protocols keep
+  their dedicated staging paths; cyclic object graphs fail cleanly with
+  `TypeError`.
+- **`types.SimpleNamespace` & `super()` inheritance (`parakeet/syntax/values.py`, `parakeet/frontend/elab.py`):**
+  Added native support for `SimpleNamespace(k=v, ...)` (passed in, constructed
+  inside `@par.jit`, rebound, and returned) and class inheritance via zero-arg
+  `super()` and explicit `super(Cls, self)` (including `super().__init__(...)`
+  and `super().method(...)` across multi-level hierarchies and `par.grad`).
+
+### Compile-time vs. runtime scatter plots & docs IA cleanup
+
+- **Pareto scatter plots (`tools/gen_benchmark_figures.py`, `docs/release-benchmarks.md`):**
+  Added 3 log-log scatter plots of cold compile time (s) vs. warmed runtime
+  (ms) linking compiler systems on each benchmark:
+  `bench-pareto-diverse-epyc24.svg` (24-core EPYC: Parakeet vs. Numba vs. JAX),
+  `bench-pareto-cpu32-scibio.svg` (32-core CPU: Parakeet vs. Numba vs. PyKeOps),
+  and `bench-pareto-a100-gpu.svg` (NVIDIA A100: Parakeet CUDA vs.
+  `torch.compile` vs. JAX `jit`).
+- **Cleaner docs organization (`mkdocs.yml`, `docs/index.md`, `docs/language.md`):**
+  Separated `Guide` (strictly how to use Parakeet) from `Compiler` (operators,
+  algebra, rewrites, pipeline, design), enabled top breadcrumbs
+  (`navigation.path`) and Prev/Next footers (`navigation.footer`), and added
+  cross-link maps and `On this page` navigation across guide and compiler pages.
+
 ## 1.14.0 (November 29, 2026)
 
 Added a 7-algorithm diverse benchmark and example suite inspired by the Numba,

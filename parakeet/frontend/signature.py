@@ -277,7 +277,15 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       arr = np.empty(0, dtype=np.float64)
     return classify(arr, leaves, fixups)
   if record := record_type(value):
-    return ("rec", record, classify(record.values(value), leaves, fixups))
+    active_recs = _active.__dict__.setdefault("records", set())
+    oid = id(value)
+    if oid in active_recs:
+      raise Unsupported(f"cyclic object reference in {type(value).__qualname__} cannot be passed to compiled code")
+    active_recs.add(oid)
+    try:
+      return ("rec", record, classify(record.values(value), leaves, fixups))
+    finally:
+      active_recs.discard(oid)
   if isinstance(value, tuple):
     return ("t", *[classify(v, leaves, fixups) for v in value])
   if t in (set, frozenset):

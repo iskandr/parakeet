@@ -1,5 +1,10 @@
 # Errors and debugging
 
+Parakeet fails loudly on unsupported Python features at compile time and raises
+standard Python exceptions with source locations at runtime. This page covers
+compile-time errors, runtime exceptions, and tools for inspecting compiled IR
+and generated code.
+
 ## Compile-time errors
 
 Anything outside Parakeet's supported subset fails at specialization time as a
@@ -69,3 +74,7 @@ float division by zero yields `inf` / `nan`.
 If you ever hit an `InternalError` or `CCompilerError`, the exception message
 includes the saved path to the generated source; please attach it to a GitHub
 issue.
+
+---
+
+**See also:** [Python subset, types & OOP](language.md) · [Configuration reference](configuration.md) · [Operators & tiling (Compiler)](primitives.md#inspecting-your-own-functions) · [Compiler pipeline](internals.md)
