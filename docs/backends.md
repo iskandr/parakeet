@@ -26,6 +26,12 @@ parakeet.available_backends()
 Unavailable backends fail immediately when selected with install instructions,
 never later with a linker error.
 
+Backend selection follows strict precedence: **per-call `_backend=` >
+per-function `@par.jit(backend=...)` > scoped [`par.options(...)`](api.md#parakeet.options)
+/ global `par.config.backend`**. A function pinned with `@par.jit(backend="cuda")`
+is not overridden by `par.config.backend` or `par.options(backend=...)`; pass
+`_backend=...` at the call site to override a pinned function.
+
 ## Multi-core CPU
 
 * **Outermost parallelism:** [`par.map`](operators.md#map),

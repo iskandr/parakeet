@@ -3177,6 +3177,56 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
   return out
 
 
+def _make_isovar_svg(out_dir: Path) -> list[tuple[str, str]]:
+  p = out_dir / "modal-cpu32-isovar.json"
+  if not p.exists():
+    return []
+  data = json.loads(p.read_text())
+  wl = data.get("workloads", {}).get("isovar_assembly")
+  if not wl:
+    return []
+  arms = []
+  for name, st in wl.get("arms", {}).items():
+    if not st.get("samples_ms"):
+      continue
+    is_pk = name.startswith("Parakeet")
+    if is_pk and "1T" in name:
+      col = PK_LEGACY
+    elif is_pk:
+      col = PK_MAIN
+    elif "isovar" in name.lower():
+      col = BASE_PURPLE
+    elif "Python" in name:
+      col = BASE_SLATE
+    else:
+      col = BASE_BLUE
+    arms.append((name, list(st["samples_ms"]), col, is_pk))
+  if not arms:
+    return []
+  arms.sort(key=lambda item: median(item[1]))
+  vals = [v for _, ss, _, _ in arms for v in ss if v > 0]
+  vmin, vmax = _nice_log_bounds(vals)
+  loci = data.get("loci", 2000)
+  total_reads = data.get("total_reads", 100000)
+  threads = data.get("threads", 32)
+  reps = data.get("repeats", 11)
+  return [
+    (
+      "bench-bio-isovar-cpu32.svg",
+      _make_single_dot_svg(
+        title=f"Isovar RNA-seq Assembly & Translation ({loci:,} loci, {total_reads:,} reads)",
+        subtitle=f"Read partitioning + overlap consensus + codon translation ({threads}-core CPU).",
+        footer=f"Source: docs/assets/modal-cpu32-isovar.json · {threads}-core x86_64 CPU, n={reps}",
+        arms=arms,
+        vmin=vmin,
+        vmax=vmax,
+        legacy_label="Parakeet (1T)",
+        slate_label="Pure Python",
+      ),
+    )
+  ]
+
+
 def generate_all(
   data_path: Path = DEFAULT_DATA,
   nanogpt_path: Path = DEFAULT_NANOGPT_DATA,
@@ -3411,6 +3461,8 @@ def generate_all(
   for fname, content in _make_pareto_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
   for fname, content in _make_unified_suite_svgs(out_dir):
+    outputs.append((out_dir / fname, content))
+  for fname, content in _make_isovar_svg(out_dir):
     outputs.append((out_dir / fname, content))
 
   written: list[Path] = []

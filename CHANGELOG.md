@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.19.0 (November 30, 2026)
+
+Compiled multi-core OpenVax Isovar RNA-seq variant assembly and mutant peptide
+translation pipeline, 32-core CPU benchmark against Numba and `openvax/isovar`,
+and documentation clarity & accuracy fixes.
+
+### Bioinformatics (`examples/isovar_assembly.py`, `benchmarks/isovar_bench.py`)
+
+- **3-stage compiled OpenVax Isovar pipeline (`examples/isovar_assembly.py`):**
+  Implemented `partition_allele_reads` (MAPQ/Phred filtering and SNV/indel
+  `(prefix, allele, suffix)` partitioning), `assemble_variant_sequences`
+  (anchored exact-overlap consensus assembly with L1 per-locus coverage scratch
+  and monotonic outward `trim_by_coverage`), and `translate_variant_sequences`
+  (reading-frame-aligned 64-entry NCBI codon LUT translation stopping at the
+  first in-frame stop codon), with full parity tests in
+  `tests/test_isovar_assembly.py`.
+- **32-core CPU head-to-head benchmark (`benchmarks/isovar_bench.py`):** On
+  2,000 somatic loci × 50 reads (100,000 reads, 75 bp), Parakeet finishes in
+  **4.09 ms** (cold `1.32 s`), running `2.4×` faster than parallel Numba
+  (`9.87 ms`, cold `10.80 s`), `387×` faster than the pure-Python reference
+  (`1,583 ms`), and `2,464×` faster than `openvax/isovar`'s Python
+  `VariantSequenceCreator` (`10,077 ms`). Added `bench-bio-isovar-cpu32.svg`
+  and `docs/assets/modal-cpu32-isovar.json`.
+
+### Documentation fixes (`docs/index.md`, `docs/quickstart.md`, `docs/backends.md`, `docs/bioinformatics.md`)
+
+- Renamed homepage example heading to `"Example: nearest neighbor"`, linked all
+  referenced `par.*` functions directly to `docs/api.md`, and made every
+  section name in the Documentation map clickable.
+- Replaced `"Four styles, one compiler"` in `docs/quickstart.md` with a plain
+  overview including OOP classes, `pandas`, and `scipy`; clarified that
+  `par.nn` is a standalone pure-NumPy convenience module (no PyTorch
+  dependency) with optional `rng`; and fixed the backend selection example to
+  match exact precedence (`_backend=` > `@par.jit(backend=...)` >
+  `par.options(...)` / `par.config.backend`).
+
 ## 1.18.0 (November 30, 2026)
 
 Unified runnable GPU + CPU benchmark suite (`--scale suite`) calibrated so the
