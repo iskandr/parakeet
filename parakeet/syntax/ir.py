@@ -697,8 +697,9 @@ class ArrayParam:
   buf: Var
   offset: Var
   shape: tuple[Var, ...]
-  strides: tuple[Var, ...] | None  # None: C-contiguous, strides derived from shape
+  strides: tuple[Var, ...] | None  # None: Packed layout, all strides derived from shape
   writes: bool = False  # generated code may store into it
+  stride_axes: tuple[int, ...] | None = None  # axes whose runtime strides appear in ``strides``
 
 
 @dataclass(eq=False)

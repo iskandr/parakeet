@@ -704,7 +704,7 @@ class HostEmitter(CFamilyEmitter):
         ext.append(f"&{name}_ext")
         for v in (p.buf, p.offset, *p.shape, *(p.strides or ())):
           param_uids.add(v.uid)
-        self.params_plan.append(("a", elt, len(p.shape), p.strides is not None, p))
+        self.params_plan.append(("a", elt, len(p.shape), p.stride_axes, p))
       else:
         t = p.type
         ct = self.ctype(t)
