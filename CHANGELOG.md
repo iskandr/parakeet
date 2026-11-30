@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.24.0 (November 30, 2026)
+
+Enforced symmetric CPU and GPU benchmark coverage across the unified suite,
+added matched 32-core CPU and NVIDIA A100 nanoGPT benchmarks, simplified the
+benchmark overview, and added a compiler pipeline graphical abstract (Closes #156).
+
+### Benchmarks & documentation (`benchmarks/diverse_suite.py`, `tools/modal_suite_bench.py`, `tools/gen_benchmark_figures.py`, `tools/gen_graphical_abstract.py`, `docs/release-benchmarks.md`, `docs/internals.md`)
+
+- **Symmetric Parakeet variant registry (`benchmarks/diverse_suite.py`):**
+  Defined a shared `PARAKEET_VARIANTS` registry for all cross-tier workloads
+  (`bilateral`, `sinkhorn`, `lorenz`, `logreg`) so CPU and GPU runners execute
+  the exact same Parakeet coding styles with identical labels and inputs.
+- **Matched 32-core CPU + NVIDIA A100 nanoGPT benchmarks (`tools/modal_suite_bench.py`, `docs/release-benchmarks.md`):**
+  Wired `benchmarks.nanogpt_bench --device cpu` into the unified 32-core CPU
+  Modal suite, recorded matched `small`/`medium`/`large` nanoGPT results on
+  both A100 and 32-core CPU (`docs/assets/suite-a100.json`,
+  `docs/assets/suite-cpu32.json`), and upgraded Figures 10 and 11 into combined
+  GPU + CPU log-scale charts.
+- **Cleaner benchmark overview & label hygiene (`docs/release-benchmarks.md`, `tools/gen_benchmark_figures.py`):**
+  Removed the cluttered top-level overview summary table in favor of a direct
+  table of contents, mapped `pk-helpers` cleanly in chart labels, and added
+  `check_parakeet_variant_symmetry` plus `tests/test_benchmark_symmetry.py`.
+- **Compiler pipeline graphical abstract (`tools/gen_graphical_abstract.py`, `docs/assets/parakeet-compiler-pipeline.svg`, `docs/internals.md`):**
+  Added a reproducible SVG graphical abstract tracing exact broadcasted 1-NN
+  from Python source through the two-tier type/layout/shape cache key, semantic
+  operator IR, algebraic fusion + online monoid tiling + `OpSchedule`, to the
+  generated zero-allocation CUDA kernel.
+
 ## 1.23.0 (November 30, 2026)
 
 Decoupled operator dependence semantics from target-aware execution scheduling

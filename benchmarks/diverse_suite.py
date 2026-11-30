@@ -49,6 +49,28 @@ from examples.diverse_algorithms import (
   viterbi_batch_par,
 )
 
+# Shared registry of Parakeet implementations for every cross-tier (CPU + GPU)
+# workload so CPU and GPU always benchmark the exact same variant set and names.
+PARAKEET_VARIANTS: dict[str, tuple[tuple[str, object], ...]] = {
+  "bilateral": (
+    ("Parakeet (par.parfor)", bilateral_filter_par),
+    ("Parakeet (2D comprehension)", bilateral_filter_comp),
+  ),
+  "sinkhorn": (
+    ("Parakeet (NumPy precomputed C)", sinkhorn_precomp_numpy),
+    ("Parakeet (online parfor, O(N) mem)", sinkhorn_online_par),
+  ),
+  "lorenz": (
+    ("Parakeet (par.parfor)", lorenz_rk4_par),
+    ("Parakeet (NumPy vectorized)", lorenz_rk4_numpy),
+  ),
+  "logreg": (
+    ("Parakeet (fused 1-pass parfor)", logreg_train_fused_par),
+    ("Parakeet (par.value_and_grad)", logreg_train_grad),
+    ("Parakeet (manual GEMV)", logreg_train_manual),
+  ),
+}
+
 
 def _time_fn(fn, repeats: int, sync=None) -> dict:
   """Measure first-call (compile + run) time, then warmed median/IQR."""
@@ -261,25 +283,34 @@ def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
   sigma_s, sigma_r = 2.0, 0.1
 
   arms: dict = {}
-  ref = _record(
-    arms,
-    "Parakeet (par.parfor)",
-    lambda: bilateral_filter_par(img, radius=radius, sigma_spatial=sigma_s, sigma_range=sigma_r),
-    repeats,
-  )
+  ref = None
+  for idx, (label, fn) in enumerate(PARAKEET_VARIANTS["bilateral"]):
+    if idx == 0:
+      ref = _record(
+        arms,
+        label,
+        lambda f=fn: f(img, radius=radius, sigma_spatial=sigma_s, sigma_range=sigma_r),
+        repeats,
+      )
+    else:
+
+      def _verify(out):
+        arr = np.asarray(out, dtype=np.float32)
+        err = float(np.max(np.abs(arr - ref)))
+        assert err < 2e-3, f"Bilateral max_abs err={err:.3e}"
+
+      _record(
+        arms,
+        label,
+        lambda f=fn: f(img, radius=radius, sigma_spatial=sigma_s, sigma_range=sigma_r),
+        repeats,
+        _verify,
+      )
 
   def _verify(out):
     arr = np.asarray(out, dtype=np.float32)
     err = float(np.max(np.abs(arr - ref)))
     assert err < 2e-3, f"Bilateral max_abs err={err:.3e}"
-
-  _record(
-    arms,
-    "Parakeet (2D comprehension)",
-    lambda: bilateral_filter_comp(img, radius=radius, sigma_spatial=sigma_s, sigma_range=sigma_r),
-    repeats,
-    _verify,
-  )
 
   skimage_rest = _try_import("skimage.restoration")
   if skimage_rest is not None and scale != "suite":
@@ -413,12 +444,7 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
   y = rng.standard_normal((m, d)).astype(np.float32)
 
   arms: dict = {}
-  ref_f, ref_g = _record(
-    arms,
-    "Parakeet (NumPy precomputed C)",
-    lambda: sinkhorn_precomp_numpy(x, y, eps=eps, n_iters=n_iters),
-    repeats,
-  )
+  ref_f = ref_g = None
 
   def _verify(out):
     f, g = out
@@ -426,13 +452,16 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
     eg = float(np.max(np.abs(np.asarray(g) - ref_g)))
     assert max(ef, eg) < 2e-3, f"Sinkhorn max_abs err={max(ef, eg):.3e}"
 
-  _record(
-    arms,
-    "Parakeet (online parfor, O(N) mem)",
-    lambda: sinkhorn_online_par(x, y, eps=eps, n_iters=n_iters),
-    repeats,
-    _verify,
-  )
+  for idx, (label, fn) in enumerate(PARAKEET_VARIANTS["sinkhorn"]):
+    out = _record(
+      arms,
+      label,
+      lambda f=fn: f(x, y, eps=eps, n_iters=n_iters),
+      repeats,
+      None if idx == 0 else _verify,
+    )
+    if idx == 0:
+      ref_f, ref_g = out
 
   scipy_sp = _try_import("scipy.special")
   if scipy_sp is not None:
@@ -591,27 +620,14 @@ def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
     assert max(ew, eb) < 1e-6, f"LogReg max_abs err={max(ew, eb):.3e}"
 
   arms: dict = {}
-  _record(
-    arms,
-    "Parakeet (fused 1-pass parfor)",
-    lambda: logreg_train_fused_par(X, y, lr=lr, lam=lam, n_steps=n_steps),
-    repeats,
-    _verify,
-  )
-  _record(
-    arms,
-    "Parakeet (par.value_and_grad)",
-    lambda: logreg_train_grad(X, y, lr=lr, lam=lam, n_steps=n_steps),
-    repeats,
-    _verify,
-  )
-  _record(
-    arms,
-    "Parakeet (manual GEMV)",
-    lambda: logreg_train_manual(X, y, lr=lr, lam=lam, n_steps=n_steps),
-    repeats,
-    _verify,
-  )
+  for label, fn in PARAKEET_VARIANTS["logreg"]:
+    _record(
+      arms,
+      label,
+      lambda f=fn: f(X, y, lr=lr, lam=lam, n_steps=n_steps),
+      repeats,
+      _verify,
+    )
   _record(arms, "NumPy (vectorized GD)", _np_logreg, repeats, _verify)
 
   numba = _try_import("numba")
@@ -1003,16 +1019,23 @@ def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
   init_xyz = rng.uniform(-10.0, 10.0, size=(n, 3))
 
   arms: dict = {}
-  ref = _record(arms, "Parakeet (par.parfor)", lambda: lorenz_rk4_par(init_xyz, dt=dt, n_steps=n_steps), repeats)
+  ref = None
 
   def _verify(out):
     arr = np.asarray(out, dtype=np.float64)
     err = float(np.max(np.abs(arr - ref)))
     assert err < 1e-6, f"Lorenz RK4 max_abs err={err:.3e}"
 
-  _record(
-    arms, "Parakeet (NumPy vectorized)", lambda: lorenz_rk4_numpy(init_xyz, dt=dt, n_steps=n_steps), repeats, _verify
-  )
+  for idx, (label, fn) in enumerate(PARAKEET_VARIANTS["lorenz"]):
+    out = _record(
+      arms,
+      label,
+      lambda f=fn: f(init_xyz, dt=dt, n_steps=n_steps),
+      repeats,
+      None if idx == 0 else _verify,
+    )
+    if idx == 0:
+      ref = out
 
   def _np_lorenz():
     x = init_xyz[:, 0].copy()
@@ -1160,18 +1183,31 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     print(f"\n[GPU 1/4] 2D Bilateral Image Filter ({bf_size:,} x {bf_size:,}, {bf_win}x{bf_win})")
     rng = np.random.default_rng(1)
     img = rng.random((bf_size, bf_size), dtype=np.float32)
+    q0, q1 = bf_size // 4, (3 * bf_size) // 4
+    img[q0:q1, q0:q1] += np.float32(0.5)
+    img = np.clip(img, 0.0, 1.0)
     ss, sr = 2.0, 0.1
     d_img = par.to_device(img, backend="cuda")
     arms_bf: dict = {}
-    out_bf = _record(
-      arms_bf,
-      "Parakeet (CUDA)",
-      lambda: bilateral_filter_comp(d_img, radius=radius, sigma_spatial=ss, sigma_range=sr),
-      repeats,
-      verify=_assert_cuda_out,
-      sync=_sync_cuda,
-    )
-    ref_bf = np.asarray(par.to_host(out_bf)) if out_bf is not None else None
+    ref_bf = None
+    for label, fn in PARAKEET_VARIANTS["bilateral"]:
+      out_v = _record(
+        arms_bf,
+        label,
+        lambda f=fn: f(d_img, radius=radius, sigma_spatial=ss, sigma_range=sr),
+        repeats,
+        verify=(
+          lambda out, r=ref_bf: (
+            _assert_cuda_out(out),
+            np.testing.assert_allclose(np.asarray(par.to_host(out)), r, atol=2e-3, rtol=2e-3),
+          )
+        )
+        if ref_bf is not None
+        else _assert_cuda_out,
+        sync=_sync_cuda,
+      )
+      if ref_bf is None and out_v is not None:
+        ref_bf = np.asarray(par.to_host(out_v))
     t_img = torch.from_numpy(img).cuda()
     inv_2sr2 = -0.5 / (sr * sr)
     inv_2ss2 = -0.5 / (ss * ss)
@@ -1256,36 +1292,31 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     y_sk = rng.standard_normal((n_sk, d_sk)).astype(np.float32)
     dx_sk, dy_sk = par.to_device(x_sk, backend="cuda"), par.to_device(y_sk, backend="cuda")
     arms_sk: dict = {}
-    out_sk = _record(
-      arms_sk,
-      "Parakeet (CUDA, precomputed C)",
-      lambda: sinkhorn_precomp_numpy(dx_sk, dy_sk, eps=eps, n_iters=it_sk),
-      repeats,
-      verify=_assert_cuda_out,
-      sync=_sync_cuda,
-    )
-    ref_sf = np.asarray(par.to_host(out_sk[0])) if out_sk is not None else None
-    ref_sg = np.asarray(par.to_host(out_sk[1])) if out_sk is not None else None
+    ref_sf = ref_sg = None
 
     def _verify_sk_pair(f_arr, g_arr):
       np.testing.assert_allclose(f_arr, ref_sf, atol=5e-3, rtol=5e-3)
       np.testing.assert_allclose(g_arr, ref_sg, atol=5e-3, rtol=5e-3)
 
-    _record(
-      arms_sk,
-      "Parakeet (CUDA, online O(N) mem)",
-      lambda: sinkhorn_online_par(dx_sk, dy_sk, eps=eps, n_iters=it_sk),
-      repeats,
-      verify=(
-        lambda out: (
-          _assert_cuda_out(out),
-          _verify_sk_pair(np.asarray(par.to_host(out[0])), np.asarray(par.to_host(out[1]))),
+    for label, fn in PARAKEET_VARIANTS["sinkhorn"]:
+      out_sk = _record(
+        arms_sk,
+        label,
+        lambda f=fn: f(dx_sk, dy_sk, eps=eps, n_iters=it_sk),
+        repeats,
+        verify=(
+          lambda out: (
+            _assert_cuda_out(out),
+            _verify_sk_pair(np.asarray(par.to_host(out[0])), np.asarray(par.to_host(out[1]))),
+          )
         )
+        if ref_sf is not None
+        else _assert_cuda_out,
+        sync=_sync_cuda,
       )
-      if ref_sf is not None
-      else _assert_cuda_out,
-      sync=_sync_cuda,
-    )
+      if ref_sf is None and out_sk is not None:
+        ref_sf = np.asarray(par.to_host(out_sk[0]))
+        ref_sg = np.asarray(par.to_host(out_sk[1]))
     tx_sk, ty_sk = torch.from_numpy(x_sk).cuda(), torch.from_numpy(y_sk).cuda()
 
     def _torch_sk_gpu(xa, ya):
@@ -1360,15 +1391,25 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     xyz_lor = rng.uniform(-10.0, 10.0, size=(n_lor, 3))
     d_xyz = par.to_device(xyz_lor, backend="cuda")
     arms_lor: dict = {}
-    out_lor = _record(
-      arms_lor,
-      "Parakeet (CUDA par.parfor)",
-      lambda: lorenz_rk4_par(d_xyz, dt=dt, n_steps=steps_lor),
-      repeats,
-      verify=_assert_cuda_out,
-      sync=_sync_cuda,
-    )
-    ref_lor = np.asarray(par.to_host(out_lor)) if out_lor is not None else None
+    ref_lor = None
+    for label, fn in PARAKEET_VARIANTS["lorenz"]:
+      out_lor = _record(
+        arms_lor,
+        label,
+        lambda f=fn: f(d_xyz, dt=dt, n_steps=steps_lor),
+        repeats,
+        verify=(
+          lambda out, r=ref_lor: (
+            _assert_cuda_out(out),
+            np.testing.assert_allclose(np.asarray(par.to_host(out)), r, atol=1e-6, rtol=1e-6),
+          )
+        )
+        if ref_lor is not None
+        else _assert_cuda_out,
+        sync=_sync_cuda,
+      )
+      if ref_lor is None and out_lor is not None:
+        ref_lor = np.asarray(par.to_host(out_lor))
     t_xyz = torch.from_numpy(xyz_lor).cuda()
     sg, rh, bt = 10.0, 28.0, 8.0 / 3.0
 
@@ -1444,36 +1485,31 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     y_lr = (rng.random(n_lr) < (1.0 / (1.0 + np.exp(-(X_lr @ w_t + 0.1))))).astype(np.float64)
     dX_lr, dy_lr = par.to_device(X_lr, backend="cuda"), par.to_device(y_lr, backend="cuda")
     arms_lr: dict = {}
-    out_lr = _record(
-      arms_lr,
-      "Parakeet (CUDA par.value_and_grad)",
-      lambda: logreg_train_grad(dX_lr, dy_lr, lr=lr_v, lam=lam_v, n_steps=st_lr),
-      repeats,
-      verify=_assert_cuda_out,
-      sync=_sync_cuda,
-    )
-    ref_w_np = np.asarray(par.to_host(out_lr[0])) if out_lr is not None else None
-    ref_b_np = float(par.to_host(out_lr[1])) if out_lr is not None else None
+    ref_w_np = ref_b_np = None
 
     def _verify_lr_pair(w_arr, b_val):
       np.testing.assert_allclose(w_arr, ref_w_np, atol=1e-6, rtol=1e-6)
       np.testing.assert_allclose(float(b_val), ref_b_np, atol=1e-6, rtol=1e-6)
 
-    _record(
-      arms_lr,
-      "Parakeet (CUDA manual GEMV)",
-      lambda: logreg_train_manual(dX_lr, dy_lr, lr=lr_v, lam=lam_v, n_steps=st_lr),
-      repeats,
-      verify=(
-        lambda out: (
-          _assert_cuda_out(out),
-          _verify_lr_pair(np.asarray(par.to_host(out[0])), par.to_host(out[1])),
+    for label, fn in PARAKEET_VARIANTS["logreg"]:
+      out_lr = _record(
+        arms_lr,
+        label,
+        lambda f=fn: f(dX_lr, dy_lr, lr=lr_v, lam=lam_v, n_steps=st_lr),
+        repeats,
+        verify=(
+          lambda out: (
+            _assert_cuda_out(out),
+            _verify_lr_pair(np.asarray(par.to_host(out[0])), par.to_host(out[1])),
+          )
         )
+        if ref_w_np is not None
+        else _assert_cuda_out,
+        sync=_sync_cuda,
       )
-      if ref_w_np is not None
-      else _assert_cuda_out,
-      sync=_sync_cuda,
-    )
+      if ref_w_np is None and out_lr is not None:
+        ref_w_np = np.asarray(par.to_host(out_lr[0]))
+        ref_b_np = float(par.to_host(out_lr[1]))
     tX_lr, ty_lr = torch.from_numpy(X_lr).cuda(), torch.from_numpy(y_lr).cuda()
 
     def _torch_lr_gpu():

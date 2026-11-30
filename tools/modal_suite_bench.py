@@ -89,7 +89,7 @@ def _merge_release_providers(files: list[pathlib.Path]) -> dict | None:
   return merged
 
 
-@app.function(image=gpu_image, gpu="A100-40GB", cpu=8, memory=32768, timeout=2400)
+@app.function(image=gpu_image, gpu=["A100-80GB", "A100-40GB"], cpu=8, memory=32768, timeout=2400)
 def run_gpu_suite(git_sha: str, stages: str = "array,diverse,nanogpt") -> str:
   wanted = {s.strip() for s in stages.split(",") if s.strip()}
   repo = pathlib.Path("/opt/parakeet")
@@ -252,6 +252,29 @@ def run_cpu_suite(git_sha: str, threads: int = 32) -> str:
     label="cpu_suite_diverse",
   )
 
+  _run(
+    [
+      py,
+      "-m",
+      "benchmarks.nanogpt_bench",
+      "--device",
+      "cpu",
+      "--no-mapped",
+      "--no-host-adam",
+      "--configs",
+      "small",
+      "medium",
+      "large",
+      "--steps",
+      "7",
+      "--output",
+      str(out / "cpu_suite_nanogpt.json"),
+    ],
+    cwd=repo,
+    env=_stage_env("nanogpt"),
+    label="cpu_suite_nanogpt",
+  )
+
   bundle: dict = {
     "mode": "cpu",
     "scale": "suite",
@@ -260,7 +283,11 @@ def run_cpu_suite(git_sha: str, threads: int = 32) -> str:
     "timestamp_utc": datetime.now(UTC).isoformat(),
     "stages": {},
   }
-  for k, name in [("array", "cpu_suite_array.json"), ("diverse", "cpu_suite_diverse.json")]:
+  for k, name in [
+    ("array", "cpu_suite_array.json"),
+    ("diverse", "cpu_suite_diverse.json"),
+    ("nanogpt", "cpu_suite_nanogpt.json"),
+  ]:
     p = out / name
     if p.exists():
       bundle["stages"][k] = json.loads(p.read_text())
