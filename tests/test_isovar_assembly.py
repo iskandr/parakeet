@@ -332,7 +332,7 @@ def test_translation_frames_and_stop_codons(prefix_str, alt_str, suffix_str, pha
 def test_end_to_end_parity_against_python_reference():
   data = make_synthetic_isovar_dataset(n_loci=48, reads_per_locus=35, read_len=75, seed=123)
   ref = _ref_python_isovar(data)
-  with par.options(backend="threads", num_threads=4):
+  with par.options(backend="auto", num_threads=4):
     got = run_isovar_parakeet(data)
 
   np.testing.assert_array_equal(got["allele_class"], ref["allele_class"])
