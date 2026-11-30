@@ -709,6 +709,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#how-gradients-compile-to-core-index-operators" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How gradients compile to core Index* operators
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1635,6 +1646,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#how-gradients-compile-to-core-index-operators" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How gradients compile to core Index* operators
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1991,8 +2013,53 @@ differentiated path (such as <code>np.cumprod</code>, <code>np.convolve</code>, 
 overwrites <code>out[idx] = v</code>) raises an <code>UnsupportedError</code> naming the line:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>UnsupportedError: cannot differentiate through cumprod() (line 12): its derivative is not implemented
 </code></pre></div>
+<h2 id="how-gradients-compile-to-core-index-operators">How gradients compile to core <code>Index*</code> operators<a class="headerlink" href="#how-gradients-compile-to-core-index-operators" title="Permanent link">&para;</a></h2>
+<p>Parakeet has no separate "backward runtime". Both forward-mode (<code>par.jvp</code>) and
+reverse-mode (<code>par.grad</code> / <code>par.vjp</code>) emit the same core <code>Index*</code> IR operators
+as normal forward code, so derivatives flow through the full 12-pass
+optimization pipeline (fusion, cache tiling, vectorization, OpenMP / CUDA /
+Metal codegen):</p>
+<table>
+<thead>
+<tr>
+<th>Forward operation</th>
+<th>Reverse-mode gradient IR</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Elementwise ops, views, broadcasts, <code>par.map</code></td>
+<td><code>IndexMap</code> (fuses directly with surrounding backward math)</td>
+</tr>
+<tr>
+<td>Reductions (<code>sum</code>, <code>mean</code>, <code>max</code>, <code>min</code>, <code>prod</code>) &amp; <code>matmul</code></td>
+<td><code>IndexMap</code> + <code>IndexReduce</code> (matmuls reuse tiled GEMM / BLAS)</td>
+</tr>
+<tr>
+<td>Gather <code>x[idx]</code> / <code>par.topk</code> / <code>FrozenHashTable.get</code></td>
+<td><code>IndexScatter</code> (thread-privatized on CPU/GPU; exact linear transpose of gather)</td>
+</tr>
+<tr>
+<td>Scatter-add (<code>np.add.at</code>, <code>par.scatter_add</code>)</td>
+<td><code>IndexMap</code> gather (transpose of scatter-add)</td>
+</tr>
+<tr>
+<td><code>cumsum</code> / 1-D <code>par.scan</code> / <code>par.fold</code></td>
+<td>Reverse <code>IndexScan</code> (<code>cumsum</code>) / reverse <code>ForRange</code> (direct for <code>scan</code>, <code>O(√N)</code>-checkpointed for <code>fold</code>)</td>
+</tr>
+<tr>
+<td>Attention, IPA attention, Cut Cross-Entropy</td>
+<td><code>IndexTile</code> with <code>MonoidalTilePlan</code> (<code>flash_monoid_bwd</code> / <code>cce_bwd</code>, zero <code>O(T²)</code> saved tensors)</td>
+</tr>
+</tbody>
+</table>
+<p>For the longer-term roadmap to unify reverse and forward AD further via
+post-elaboration IR-level JVP + linear-IR transpose over the 8 core <code>Index*</code>
+operators, see <a href="https://github.com/iskandr/parakeet/issues/133">Issue #133</a>.</p>
 <p>Implementation modules:
+<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/ad_builders.py"><code>ad_builders.py</code></a>,
 <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/autodiff.py"><code>autodiff.py</code></a>,
+<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/ad_loops.py"><code>ad_loops.py</code></a>,
 <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/jvp.py"><code>jvp.py</code></a>,
 <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/algebraic_vjp.py"><code>algebraic_vjp.py</code></a>.</p>
 <hr />

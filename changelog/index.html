@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1170-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.17.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.17.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#autodiff-architecture-cleanup-deduplication" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Autodiff architecture cleanup &amp; deduplication
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1160-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2163,6 +2191,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1170-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.17.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.17.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#autodiff-architecture-cleanup-deduplication" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Autodiff architecture cleanup &amp; deduplication
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1160-november-29-2026" class="md-nav__link">
@@ -2940,6 +2996,43 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1170-november-29-2026">1.17.0 (November 29, 2026)<a class="headerlink" href="#1170-november-29-2026" title="Permanent link">&para;</a></h2>
+<p>Simplified and deduplicated the automatic differentiation subsystem (removing
+dead code, centralizing forward-mode JVP mirroring inside <code>Elaborator.emit</code>,
+unifying checkpointed loop/scan/fold AD helpers, and factoring shared
+FlashAttention backward IR builders) with zero performance regression.</p>
+<h3 id="autodiff-architecture-cleanup-deduplication">Autodiff architecture cleanup &amp; deduplication<a class="headerlink" href="#autodiff-architecture-cleanup-deduplication" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Centralized JVP tangent mirroring (<code>parakeet/frontend/elab.py</code>, <code>parakeet/frontend/arrays.py</code>, <code>parakeet/transforms/autodiff.py</code>, <code>parakeet/transforms/ad_loops.py</code>, <code>parakeet/lib/core.py</code>):</strong>
+  Moved automatic tangent <code>Store</code> and <code>Assign</code> mirroring directly into
+  <code>Elaborator.emit()</code>, evaluating tangent expressions before in-place overwrites
+  while preserving canonical primal-then-tangent IR store ordering. Removed
+  redundant manual JVP mirroring from <code>arrays.fill()</code>, <code>ScalarAdj.add()</code>,
+  <code>store_element()</code>, <code>stack_arrays()</code>, <code>_store_leaf_slot()</code>,
+  <code>_copy_state_leaves()</code>, and <code>backward_rev_for()</code>.</li>
+<li><strong>Shared AD building blocks (<code>parakeet/transforms/ad_builders.py</code>):</strong>
+  Centralized pytree flattening/unflattening (<code>flatten_tree</code>, <code>unflatten_tree</code>,
+  <code>zero_like_tree</code>), dry-run tape probing (<code>dry_probe_tape</code>), and reusable
+  FlashAttention / attention backward IR builders (<code>emit_row_dot</code>,
+  <code>emit_dot_loop</code>, <code>emit_axpy_loop</code>, <code>emit_flash_dq_pair</code>, <code>emit_flash_dkv_pair</code>,
+  <code>emit_stage_dot</code>, <code>emit_stage_axpy</code>, <code>emit_stage_axpy_pair</code>).</li>
+<li><strong>Unified loop, fold, and scan AD (<code>parakeet/transforms/ad_loops.py</code>, <code>parakeet/transforms/autodiff.py</code>):</strong>
+  Consolidated final loop state snapshotting onto <code>_snapshot_targets()</code> (using
+  <code>el.copy_scalar()</code> for ping-pong safety) and shared scalar-combiner setup,
+  dry probing, and step backpropagation across <code>checkpointed_fold</code> and
+  <code>differentiate_scan</code>. Deleted dead <code>_fold</code> / <code>_fold_step</code> in <code>autodiff.py</code>
+  and dead <code>_bwd_logsumexp</code> in <code>algebraic_vjp.py</code>.</li>
+<li><strong>Deduplicated attention backward builders &amp; module boundaries (<code>parakeet/transforms/algebraic_vjp.py</code>, <code>parakeet/lib/ragged_lib.py</code>, <code>parakeet/lib/spatial_lib.py</code>, <code>parakeet/lib/adverbs.py</code>):</strong>
+  Moved forward <code>emit_ipa_attention</code> out of <code>algebraic_vjp.py</code> into
+  <code>parakeet/lib/spatial_lib.py</code> and refactored <code>_bwd_flash_attn</code>,
+  <code>_bwd_ipa_attn</code>, <code>_bwd_cce</code>, <code>_emit_flash_attn_hvp_tangent</code>,
+  <code>_varlen_flash_attention_vjp</code>, and <code>_block_sparse_attention_vjp</code> onto the
+  shared <code>ad_builders.py</code> IR helpers.</li>
+<li><strong>Documentation (<code>docs/autodiff.md</code>):</strong>
+  Added a concise table showing how each differentiable forward construct
+  lowers into the core <code>Index*</code> IR operators and linked to Issue #133 for the
+  longer-term IR-level AD roadmap.</li>
+</ul>
 <h2 id="1160-november-29-2026">1.16.0 (November 29, 2026)<a class="headerlink" href="#1160-november-29-2026" title="Permanent link">&para;</a></h2>
 <p>Expanded wild pandas compatibility from 49/80 to 78/80 real-world tutorial
 snippets using six general, zero-special-case compiler and Arrow mechanisms
