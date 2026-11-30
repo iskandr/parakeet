@@ -9,11 +9,17 @@ Parakeet compiles a decorated Python function through four clean stages:
   <figcaption><strong>Figure 1.</strong> Parakeet's four-stage compilation pipeline: type/shape specialization and staged elaboration, algebraic operator optimization, loop lowering, and multi-target C / Metal / CUDA code generation.</figcaption>
 </figure>
 
+<figure markdown="span">
+  ![Worked graphical abstract: exact 1-NN from broadcasted Python through two-tier specialization, semantic operator IR, algebraic fusion and online monoid tiling to a single-pass CUDA kernel](assets/parakeet-compiler-pipeline.svg)
+  <figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier type/layout/shape cache key, semantic operator IR, producer-consumer fusion + online monoid tiling + decoupled <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
+</figure>
+
 ## 1. Specialization
 
 Calling a `@par.jit` function classifies its arguments (array dtype, rank,
-contiguity/layout, scalar types, container structure, and callable identity) into
-a **type key**. Each distinct key compiles to one cached native specialization.
+`LayoutKey` lattice (`Packed(order)`, `UnitAxis(axis)`, or `Strided`), scalar
+types, container structure, and callable identity) into a **type key**. Each
+distinct key compiles to one cached native specialization.
 Globals and closed-over variables are classified the same way on every call and
 passed as hidden arguments so compiled code never reads stale values.
 

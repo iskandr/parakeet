@@ -2930,8 +2930,9 @@ def _clean_suite_method_label(method: str) -> str:
   table = {
     "pk-numpy": "Parakeet (NumPy broadcast)",
     "pk-comp": "Parakeet (comprehension)",
-    "pk-par": "Parakeet (par.* helpers)",
-    "pk-dsl": "Parakeet (par.* helpers)",
+    "pk-helpers": "Parakeet (par.nn helpers)",
+    "pk-par": "Parakeet (par.* combinators)",
+    "pk-dsl": "Parakeet (par.* combinators)",
     "pk-map": "Parakeet (par.map)",
     "pk-loop": "Parakeet (for loop)",
     "torch-compile-cdist": "torch.compile (cdist)",
@@ -2996,6 +2997,39 @@ def _extract_diverse_arms(stage: dict | None, workload_key: str) -> list[tuple[s
   return arms
 
 
+def check_parakeet_variant_symmetry(
+  gpu_arms: list[tuple[str, list[float], str, bool]],
+  cpu_arms: list[tuple[str, list[float], str, bool]],
+) -> tuple[set[str], set[str]]:
+  """Return (only_on_gpu, only_on_cpu) Parakeet variant labels for a matched workload."""
+  gpu_pk = {lbl for lbl, _, _, is_pk in gpu_arms if is_pk}
+  cpu_pk = {lbl for lbl, _, _, is_pk in cpu_arms if is_pk}
+  return (gpu_pk - cpu_pk, cpu_pk - gpu_pk)
+
+
+def _extract_nanogpt_arms(
+  ng_stage: dict | None,
+  cfg_key: str,
+  arm_spec: list[tuple[str, str, str, bool]],
+) -> list[tuple[str, list[float], str, bool]]:
+  if not ng_stage:
+    return []
+  cfg_d = ng_stage.get("configs", {}).get(cfg_key)
+  if not cfg_d:
+    return []
+  arms: list[tuple[str, list[float], str, bool]] = []
+  for lbl, key, col, is_pk in arm_spec:
+    entry = cfg_d.get(key)
+    if isinstance(entry, dict):
+      samples = entry.get("samples_ms") or entry.get("times_ms")
+      if samples:
+        arms.append((lbl, [float(v) for v in samples], col, is_pk))
+      elif entry.get("median_ms") is not None:
+        arms.append((lbl, [float(entry["median_ms"])], col, is_pk))
+  arms.sort(key=lambda x: median(x[1]))
+  return arms
+
+
 def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
   """Generate combined GPU + CPU dashed-separator charts from unified suite JSONs."""
   gpu_p = out_dir / "suite-a100.json"
@@ -3013,6 +3047,7 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
   gpu_div = gpu_d.get("stages", {}).get("diverse")
   cpu_div = cpu_d.get("stages", {}).get("diverse")
   gpu_ng = gpu_d.get("stages", {}).get("nanogpt")
+  cpu_ng = cpu_d.get("stages", {}).get("nanogpt")
 
   cpu_threads = int(cpu_d.get("threads", 32 if "cpu32" in cpu_p.name else 24))
   cpu_short = f"{cpu_threads}-core CPU" if "cpu32" in cpu_p.name else f"{cpu_threads}-core AMD EPYC"
@@ -3119,10 +3154,8 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
         )
       )
 
-  if gpu_ng:
-    ng_cfgs = gpu_ng.get("configs", {})
-    ng_footer = f"Source: docs/assets/{gpu_p.name} · NVIDIA A100, median of 15 warmed steps"
-    ng_arm_spec = [
+  if gpu_ng or cpu_ng:
+    ng_gpu_spec = [
       ("torch.compile (SDPA, TF32)", "torch_sdpa_compile_tf32", BASE_BLUE, False),
       ("torch.compile (TF32)", "torch_compile_tf32", BASE_BLUE, False),
       ("JAX (jit, TF32)", "jax_jit_tf32", BASE_PURPLE, False),
@@ -3133,47 +3166,61 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
       ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
       ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PK_LEGACY, True),
     ]
+    ng_cpu_spec = [
+      ("torch.compile (FP32)", "torch_compile_fp32", BASE_BLUE, False),
+      ("JAX (jit, FP32)", "jax_jit_fp32", BASE_PURPLE, False),
+      ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
+      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PK_MAIN, True),
+      ("Parakeet (nn.Module, FP32)", "parakeet_nn_module_fp32", PK_ALT, True),
+    ]
     for cfg_key, fname, title, sub in [
       (
         "large_B32_T256_C384_L6",
         "bench-suite-nanogpt-large-a100.svg",
-        "nanoGPT Large Training Step on NVIDIA A100 (32 × 256 × 384 × 6L)",
-        "Forward + reverse-mode AD + Adam (6 heads, zero cuBLAS in Parakeet).",
+        "nanoGPT Large Training Step: GPU vs. CPU (32 × 256 × 384 × 6L)",
+        f"Forward + reverse-mode AD + Adam (6 heads, zero cuBLAS/BLAS in Parakeet). A100 & {cpu_short}.",
       ),
       (
         "med_B32_T128_C256_L4",
         "bench-suite-nanogpt-med-a100.svg",
-        "nanoGPT Medium Training Step on NVIDIA A100 (32 × 128 × 256 × 4L)",
-        "Forward + reverse-mode AD + Adam (4 heads, zero cuBLAS in Parakeet).",
+        "nanoGPT Medium Training Step: GPU vs. CPU (32 × 128 × 256 × 4L)",
+        f"Forward + reverse-mode AD + Adam (4 heads, zero cuBLAS/BLAS in Parakeet). A100 & {cpu_short}.",
       ),
     ]:
-      if cfg_key in ng_cfgs:
-        cfg_d = ng_cfgs[cfg_key]
-        ng_arms = []
-        for lbl, key, col, is_pk in ng_arm_spec:
-          entry = cfg_d.get(key)
-          if isinstance(entry, dict) and entry.get("times_ms"):
-            ng_arms.append((lbl, list(entry["times_ms"]), col, is_pk))
-          elif isinstance(entry, dict) and entry.get("median_ms") is not None:
-            ng_arms.append((lbl, [float(entry["median_ms"])], col, is_pk))
-        if ng_arms:
-          ng_arms.sort(key=lambda x: median(x[1]))
-          vmin, vmax = _nice_log_bounds([v for _, ss, _, _ in ng_arms for v in ss if v > 0])
-          out.append(
-            (
-              fname,
-              _make_single_dot_svg(
-                title=title,
-                subtitle=sub,
-                footer=ng_footer,
-                arms=ng_arms,
-                vmin=vmin,
-                vmax=vmax,
-                legacy_label="Parakeet (FP32)",
-                slate_label="PyTorch eager",
-              ),
-            )
+      g_arms = _extract_nanogpt_arms(gpu_ng, cfg_key, ng_gpu_spec)
+      c_arms = _extract_nanogpt_arms(cpu_ng, cfg_key, ng_cpu_spec)
+      if g_arms and c_arms:
+        out.append(
+          (
+            fname,
+            _make_combined_gpu_cpu_dot_svg(
+              title=title,
+              subtitle=sub,
+              footer=footer,
+              gpu_arms=g_arms,
+              cpu_arms=c_arms,
+              cpu_label=cpu_label,
+            ),
           )
+        )
+      elif g_arms:
+        ng_footer = f"Source: docs/assets/{gpu_p.name} · NVIDIA A100, median of 15 warmed steps"
+        vmin, vmax = _nice_log_bounds([v for _, ss, _, _ in g_arms for v in ss if v > 0])
+        out.append(
+          (
+            fname,
+            _make_single_dot_svg(
+              title=title,
+              subtitle=sub,
+              footer=ng_footer,
+              arms=g_arms,
+              vmin=vmin,
+              vmax=vmax,
+              legacy_label="Parakeet (FP32)",
+              slate_label="PyTorch eager",
+            ),
+          )
+        )
   return out
 
 
