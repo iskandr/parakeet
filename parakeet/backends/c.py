@@ -47,6 +47,8 @@ class HostEmitter(CFamilyEmitter):
       for t in ir.walk_stmts(fn.body)
       if isinstance(t, ir.Alloc) and t.stack and isinstance(t.count, ir.Const)
     }
+    self.dev_only_bufs: dict[int, int] = {}
+    self.graph_safe: bool = False
 
   # ---- statements ----------------------------------------------------------
 
@@ -88,6 +90,19 @@ class HostEmitter(CFamilyEmitter):
         out.append(f"{pad}memset({name}_d, 0, sizeof({name}_d));")
       return
     self.label_used = True
+    slot_id = self.dev_only_bufs.get(s.var.uid)
+    if slot_id is not None and not self.nesting:
+      out.append(f"{pad}if (rt->device) {{")
+      out.append(
+        f"{pad}  if (PK_UNLIKELY(!pk_alloc_dev_slot(rt, &{name}_s, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_id}))) goto {self.fail_label};"
+      )
+      out.append(f"{pad}  {name} = &{name}_s; {name}_d = NULL;")
+      out.append(f"{pad}}} else {{")
+      out.append(f"{pad}  {name} = pk_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
+      out.append(f"{pad}  if (PK_UNLIKELY(!{name})) goto {self.fail_label};")
+      out.append(f"{pad}  {name}_d = ({ct}*){name}->data;")
+      out.append(f"{pad}}}")
+      return
     out.append(f"{pad}{name} = pk_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
     out.append(f"{pad}if (PK_UNLIKELY(!{name})) goto {self.fail_label};")
     out.append(f"{pad}{name}_d = ({ct}*){name}->data;")
@@ -193,6 +208,8 @@ class HostEmitter(CFamilyEmitter):
     if isinstance(t, BufType):
       if v.uid in self.stack_bufs:
         out.append(f"{pad}{self.ctype(t.elt)} {v.name}_d[{self.stack_bufs[v.uid]}];")
+      elif v.uid in self.dev_only_bufs and not self.nesting:
+        out.append(f"{pad}pk_buf {v.name}_s; pk_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;")
       else:
         out.append(f"{pad}pk_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;")
     elif t.kind == "b":
@@ -515,11 +532,16 @@ class HostEmitter(CFamilyEmitter):
             parts.append(f"PK_DEV_SYNC_READ(rt, {v.name}); ")
         sync = "".join(parts)
     if on_device:
+      host_prep = "".join(
+        f"pk_ensure_host(rt, {v.name}); c.{name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; "
+        for name, v in zip(fields, free)
+        if isinstance(v.type, BufType) and v.uid in self.dev_only_bufs
+      )
       out.append(
         f"{pad}  if (rt->device && c.total >= pk_device_min(rt, {self.expr(s.work) if s.work is not None else 1}) && "
         f"((pk_device_fn)rt->device)({shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
       )
-      out.append(f"{pad}  else {{ {sync}{launch} }}")
+      out.append(f"{pad}  else {{ {host_prep}{sync}{launch} }}")
     else:
       out.append(f"{pad}  {sync}{launch}")
     out.append(f"{pad}}}")
@@ -528,8 +550,117 @@ class HostEmitter(CFamilyEmitter):
 
   # ---- whole module --------------------------------------------------------
 
+  def _analyze_device_temps(self) -> None:
+    """Identify top-level non-escaping CUDA temporaries eligible for stack-allocated
+    ``PK_DEV_ONLY`` slots (zero host ``posix_memalign``/``free``) and check whether
+    the function's ``ParLoop`` sequence is statically graph-safe."""
+    fn = self.fn
+    # Track host scalar variables derived from buffer loads (data-dependent control flow).
+    data_vars: set[int] = set()
+    for st in ir.walk_stmts(fn.body):
+      if isinstance(st, ir.Assign):
+        for x in ir.walk_expr(st.value):
+          if isinstance(x, ir.Load) or (isinstance(x, ir.Var) and x.uid in data_vars):
+            data_vars.add(st.var.uid)
+            break
+
+    def _is_data_dep(expr: ir.Expr) -> bool:
+      return any(isinstance(x, ir.Load) or (isinstance(x, ir.Var) and x.uid in data_vars) for x in ir.walk_expr(expr))
+
+    def _has_unsafe_ctrl(stmts: list[ir.Stmt]) -> bool:
+      for st in stmts:
+        if isinstance(st, ir.While):
+          if any(isinstance(sub, ir.ParLoop) for sub in ir.walk_stmts(st.body)):
+            return True
+        elif isinstance(st, ir.ForRange):
+          has_pl = any(isinstance(sub, ir.ParLoop) for sub in ir.walk_stmts(st.body))
+          if has_pl and (_is_data_dep(st.start) or _is_data_dep(st.stop) or _is_data_dep(st.step)):
+            return True
+          if _has_unsafe_ctrl(st.body):
+            return True
+        elif isinstance(st, ir.If):
+          has_pl = any(isinstance(sub, ir.ParLoop) for sub in ir.walk_stmts(st.then + st.orelse))
+          if has_pl and _is_data_dep(st.cond):
+            return True
+          if _has_unsafe_ctrl(st.then) or _has_unsafe_ctrl(st.orelse):
+            return True
+      return False
+
+    self.graph_safe = not _has_unsafe_ctrl(fn.body)
+
+    dev_name = getattr(getattr(self.device, "device", None), "name", None) or getattr(self.device, "name", None)
+    if self.device is None or dev_name != "cuda":
+      return
+    # Exclude buffers that escape, are copied, or are touched directly on host outside ParLoop
+    excluded: set[int] = set()
+    for r in fn.results:
+      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+        excluded.add(r.buf.uid)
+      elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+        excluded.add(r.uid)
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
+        excluded.add(s.buf.uid)
+      elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+        excluded.add(s.var.uid)
+        if isinstance(s.value, ir.Var):
+          excluded.add(s.value.uid)
+
+    def _mark_host_touches(stmts: list[ir.Stmt]) -> None:
+      for st in stmts:
+        if isinstance(st, ir.ParLoop):
+          if not self.device.eligible(st):
+            for sub in ir.walk_stmts(st.body):
+              if isinstance(sub, ir.Store):
+                excluded.add(sub.buf.uid)
+              for e in ir.stmt_exprs(sub):
+                for x in ir.walk_expr(e):
+                  if isinstance(x, ir.Load):
+                    excluded.add(x.buf.uid)
+                  elif isinstance(x, ir.Var) and isinstance(x.type, BufType):
+                    excluded.add(x.uid)
+          continue
+        if isinstance(st, ir.Store):
+          excluded.add(st.buf.uid)
+        for e in ir.stmt_exprs(st):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Load):
+              excluded.add(x.buf.uid)
+            elif isinstance(x, ir.RtCall) and not x.pure:
+              for a in x.args:
+                if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                  excluded.add(a.uid)
+        if isinstance(st, ir.If):
+          _mark_host_touches(st.then)
+          _mark_host_touches(st.orelse)
+        elif isinstance(st, (ir.ForRange, ir.While)):
+          _mark_host_touches(st.body)
+
+    _mark_host_touches(fn.body)
+
+    # Assign contiguous slot IDs (0..N-1) to eligible single-execution Alloc statements (outside loops)
+    slot = 0
+    seen_alloc: dict[int, int] = {}
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, ir.Alloc):
+        seen_alloc[s.var.uid] = seen_alloc.get(s.var.uid, 0) + 1
+
+    def _collect_dev_allocs(stmts: list[ir.Stmt]) -> None:
+      nonlocal slot
+      for st in stmts:
+        if isinstance(st, ir.Alloc):
+          if not st.stack and st.var.uid not in excluded and seen_alloc.get(st.var.uid, 0) == 1 and slot < 2048:
+            self.dev_only_bufs[st.var.uid] = slot
+            slot += 1
+        elif isinstance(st, ir.If):
+          _collect_dev_allocs(st.then)
+          _collect_dev_allocs(st.orelse)
+
+    _collect_dev_allocs(fn.body)
+
   def module(self) -> str:
     fn = self.fn
+    self._analyze_device_temps()
     # which nchunks variables belong to which loop (for heavy / device hints)
     for s in ir.walk_stmts(fn.body):
       if isinstance(s, ir.ParLoop) and isinstance(s.nchunks, ir.Var):
@@ -659,3 +790,5 @@ class CModule:
     self.n_io, self.n_fo = max(emitter.n_io, 1), max(emitter.n_fo, 1)
     self.kernels = emitter.kernels
     self.device = device
+    self.graph_safe = emitter.graph_safe
+    self.n_dev_slots = len(emitter.dev_only_bufs)

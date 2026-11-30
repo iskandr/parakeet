@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.21.0 (November 30, 2026)
+
+CUDA Phase 1 runtime and occupancy acceleration: dynamic multi-tile WMMA
+dispatch, lock-free Split-K up to 64, device-only stack-header temporaries
+backed by a learned GPU scratch arena, segment-based CUDA Graph recording and
+replay, and parallel dynamic-axis `unbroadcast` eliminating mid-step CPU syncs.
+On an NVIDIA A100, `med_B32_T128_C256_L4` nanoGPT TF32 drops from 24.14 ms to
+8.67 ms (2.8x faster, surpassing `jax_jit_fp32` at 9.06 ms and
+`torch_eager_fp32` at 11.45 ms), and `small_B16_T64_C128_L2` drops from 5.03 ms
+to 3.31 ms.
+
+### CUDA runtime and codegen (`parakeet/backends/cuda_rt.py`, `cuda.py`, `tiled_gpu.py`, `c.py`, `runtime_c.py`, `device.py`)
+
+- **Multi-tile WMMA family and wave-efficiency selector:** Emits up to 5
+  specialized TF32 WMMA tile variants per GEMM (`128x128x16`, `128x64x16`,
+  `64x128x16`, `64x64x32`, `32x64x32`) compiled in the same NVRTC batch and
+  selected dynamically at runtime in `pk_cu_dispatch` based on live
+  `(batch, M, N, K)` and SM count.
+- **Lock-free Split-K up to 64:** Eliminates global `atomicAdd` contention and
+  output `memset` overhead on K-heavy matmuls (such as backward weight
+  gradients) by writing each split into a persistent device workspace slice
+  (`pk_csize = -sk`) followed by a coalesced `pk_splitk_reduce_f32` kernel.
+- **Device-only temporaries and learned GPU scratch arena:** Non-escaping CUDA
+  temporaries use stack-allocated `PK_DEV_ONLY | PK_STACK_HDR` headers
+  (`pk_alloc_dev_slot`, zero host `posix_memalign`/`free`), with cold-fallback
+  host materialization (`pk_ensure_host`, kernel `-5`). On step 1 the native
+  runtime records live intervals and packs them into a single 256-byte-aligned
+  GPU scratch arena via greedy first-fit interval coloring, serving subsequent
+  steps at O(1) with fixed device pointers (`arena_hits = 194` on medium
+  nanoGPT).
+- **Segment-based CUDA Graph recording and replay:** Explicitly constructs and
+  replays `CUgraphExec` segments across mid-call host sync boundaries (`-3`/`-4`
+  and `pk_cu_take_output`) with exact scalar/pointer dirty checking via
+  `cuGraphExecKernelNodeSetParams` / `cuGraphExecMemsetNodeSetParams`, deferred
+  error-slot compatibility, and eager prefix replay on any structural abort
+  (configurable via `PARAKEET_CUDA_GRAPHS=0`).
+
+### Autodiff (`parakeet/transforms/autodiff.py`, `parakeet/frontend/arrays.py`)
+
+- **Zero-CPU-sync dynamic `unbroadcast`:** Strengthened `Array.is_not_one`
+  across symbolic `min`/`max`/`add`/`sub`/`select` expressions and rewrote
+  `_reduce_dynamic_axis` in `autodiff.py` to always reduce leading broadcast
+  axes in parallel and lower dynamic trailing axes via parallel `reduce_values`
+  instead of serial host `ForRange` loops, removing 3 x 4 MiB mid-step D2H/H2D
+  syncs from `nn.Module` training steps.
+
+### Tests (`tests/test_cuda_phase1.py`)
+
+- Added unit and simulator tests verifying learned GPU scratch arena interval
+  coloring, 2-segment CUDA Graph capture/replay/SetParams across `-3` syncs,
+  multi-tile WMMA variant selection, lock-free Split-K workspace reduction
+  parity, and `PK_DEV_ONLY` + `graph_safe` execution on a 2-layer MLP training
+  step.
+
 ## 1.20.0 (November 30, 2026)
 
 Unified bottom-up IR loop-lifting pass (`parakeet/transforms/loop_lift.py`) that

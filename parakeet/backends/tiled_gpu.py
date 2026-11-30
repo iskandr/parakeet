@@ -536,6 +536,41 @@ def _emit_cuda_wmma_stage_load(
   lines.append(f"{pad}}}")
 
 
+_CUDA_WMMA_VARIANTS: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
+  (128, 128, 16, 4, 2, 2, 4, 256),  # 36.5 KiB SMEM: large GEMMs (4096x1024+)
+  (128, 64, 16, 2, 2, 4, 2, 128),  # 28.5 KiB SMEM: tall-skinny M >> N
+  (64, 128, 16, 2, 2, 2, 4, 128),  # 28.5 KiB SMEM: short-wide N >> M
+  (64, 64, 32, 2, 2, 2, 2, 128),  # 35.0 KiB SMEM: medium GEMMs (4096x256 -> 256 blks, BK=32) & dW
+  (32, 64, 32, 2, 2, 1, 2, 128),  # 27.6 KiB SMEM: small GEMMs (1024x128 -> 64 blks)
+)
+
+
+def _select_cuda_wmma_variants(
+  plan: ir.SharedTilePlan, primary: tuple[int, int, int, int, int, int, int, int]
+) -> list[tuple[int, int, int, int, int, int, int, int]]:
+  """Return the compact family of CUDA WMMA tile configs to attach for runtime
+  SM wave-efficiency selection in ``pk_cu_dispatch``, with ``primary`` first."""
+  m_hi = int(plan.shape[-2].value) if isinstance(plan.shape[-2], ir.Const) else None
+  n_hi = int(plan.shape[-1].value) if isinstance(plan.shape[-1], ir.Const) else None
+  if plan.dim_hints is not None:
+    mh, nh, _kh = plan.dim_hints
+    if m_hi is None and mh.hi is not None:
+      m_hi = mh.hi
+    if n_hi is None and nh.hi is not None:
+      n_hi = nh.hi
+  out = [primary]
+  for cfg in _CUDA_WMMA_VARIANTS:
+    if cfg in out:
+      continue
+    bm, bn = cfg[0], cfg[1]
+    if m_hi is not None and bm > 64 and m_hi <= 64:
+      continue
+    if n_hi is not None and bn > 64 and n_hi <= 64:
+      continue
+    out.append(cfg)
+  return out
+
+
 def _generate_matrix_unit_kernel(
   loop: ir.ParLoop,
   plan: ir.SharedTilePlan,
@@ -548,6 +583,7 @@ def _generate_matrix_unit_kernel(
   fold: ir.Fold,
   init_val: float,
   max_buffers: int | None = None,
+  wmma_cfg: tuple[int, int, int, int, int, int, int, int] | None = None,
 ) -> KernelPlan:
   """Generate a hardware matrix-unit block-tiled kernel:
 
@@ -570,7 +606,7 @@ def _generate_matrix_unit_kernel(
   col_d0_fast = _stage_prefers_dim0_fast(st_col)
 
   if is_cuda:
-    bm, bn, bk, wm, wn, r_m, r_n, threads = _choose_cuda_wmma_config(plan)
+    bm, bn, bk, wm, wn, r_m, r_n, threads = wmma_cfg if wmma_cfg is not None else _choose_cuda_wmma_config(plan)
     # Match SMEM orientation to each operand's unit-stride axis so all four
     # NN/NT/TN/TT GEMMs stream contiguously with 128-bit cp.async DMA.
     a_col_major = row_d0_fast
@@ -681,7 +717,8 @@ def _generate_matrix_unit_kernel(
   lines.append(f"  const {idx_t} pk_nb_n = (pk_N + {bn - 1}) / {bn};")
   lines.append(f"  const {idx_t} pk_nb_m = (pk_M + {bm - 1}) / {bm};")
   if split_k_enabled:
-    lines.append(f"  const {idx_t} pk_split_k = pk_csize > 1 ? pk_csize : 1;")
+    lines.append(f"  const {idx_t} pk_split_k = pk_csize < -1 ? -pk_csize : (pk_csize > 1 ? pk_csize : 1);")
+    lines.append("  const int pk_sk_ws_mode = (pk_csize < -1);")
     lines.append(f"  const {idx_t} pk_sk = pk_blk % pk_split_k;")
     lines.append(f"  const {idx_t} pk_tile_blk = pk_blk / pk_split_k;")
     blk_expr = "pk_tile_blk"
@@ -694,12 +731,17 @@ def _generate_matrix_unit_kernel(
     lines.append(f"  {idx_t} pk_bflat = pk_rem0 / pk_nb_m;")
     batch_dims = plan.shape[:-2]
     batch_vars = plan.index[:-2]
+    if split_k_enabled:
+      bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
+      lines.append(f"  const {idx_t} pk_batch_mn = ({' * '.join(bprod_terms)}) * pk_M * pk_N;")
     for b_idx in range(len(batch_dims) - 1, 0, -1):
       d_expr = em.expr(batch_dims[b_idx])
       bv = batch_vars[b_idx]
       lines.append(f"  const {idx_t} {bv.name} = pk_bflat % ({idx_t})({d_expr});")
       lines.append(f"  pk_bflat = pk_bflat / ({idx_t})({d_expr});")
     lines.append(f"  const {idx_t} {batch_vars[0].name} = pk_bflat;")
+  elif split_k_enabled:
+    lines.append(f"  const {idx_t} pk_batch_mn = pk_M * pk_N;")
   lines.append(f"  const {idx_t} pk_i0 = pk_blk_m * {bm};")
   lines.append(f"  const {idx_t} pk_j0 = pk_blk_n * {bn};")
 
@@ -754,7 +796,7 @@ def _generate_matrix_unit_kernel(
       lines.append(f"  const {idx_t} pk_kt_per = (pk_ktiles + pk_split_k - 1) / pk_split_k;")
       lines.append(f"  const {idx_t} pk_k_start = (pk_sk * pk_kt_per) * {bk};")
       lines.append(f"  const {idx_t} pk_k_end = min(pk_K, ((pk_sk + 1) * pk_kt_per) * {bk});")
-      lines.append("  if (pk_split_k > 1 && pk_k_start >= pk_K) return;")
+      lines.append("  if (!pk_sk_ws_mode && pk_split_k > 1 && pk_k_start >= pk_K) return;")
     else:
       lines.append(f"  const {idx_t} pk_k_start = 0;")
       lines.append(f"  const {idx_t} pk_k_end = pk_K;")
@@ -1047,7 +1089,9 @@ def _generate_matrix_unit_kernel(
       em.block(prefix_ep, lines, ep_ind)
       st_idx = em.expr(store_ep.index)
       st_val = em.expr(store_ep.value)
-      lines.append(f"{ep_pad}if (pk_split_k > 1) {{")
+      lines.append(f"{ep_pad}if (pk_sk_ws_mode) {{")
+      lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[pk_sk * pk_batch_mn + ({st_idx})] = {st_val};")
+      lines.append(f"{ep_pad}}} else if (pk_split_k > 1) {{")
       lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
       lines.append(f"{ep_pad}}} else {{")
       lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
@@ -1371,6 +1415,60 @@ def generate_tiled_gpu_kernel(
       mm = match_matrix_unit_plan(plan)
       if mm is not None:
         row_idx, col_idx, fold, init_val = mm
+        if target == "cuda":
+          primary_cfg = _choose_cuda_wmma_config(plan)
+          kp = _generate_matrix_unit_kernel(
+            loop,
+            plan,
+            free,
+            target,
+            em,
+            prelude,
+            row_idx,
+            col_idx,
+            fold,
+            init_val,
+            max_buffers=max_buffers,
+            wmma_cfg=primary_cfg,
+          )
+          variants: list[dict] = [
+            {
+              "bm": primary_cfg[0],
+              "bn": primary_cfg[1],
+              "bk": primary_cfg[2],
+              "threads": primary_cfg[7],
+              "source": kp.source,
+              "compiled": None,
+            }
+          ]
+          for vcfg in _select_cuda_wmma_variants(plan, primary_cfg)[1:]:
+            v_em = type(em)()
+            v_kp = _generate_matrix_unit_kernel(
+              loop,
+              plan,
+              free,
+              target,
+              v_em,
+              prelude,
+              row_idx,
+              col_idx,
+              fold,
+              init_val,
+              max_buffers=max_buffers,
+              wmma_cfg=vcfg,
+            )
+            variants.append(
+              {
+                "bm": vcfg[0],
+                "bn": vcfg[1],
+                "bk": vcfg[2],
+                "threads": vcfg[7],
+                "source": v_kp.source,
+                "compiled": None,
+              }
+            )
+          kp.extra["tiled"]["variants"] = variants
+          return kp
         return _generate_matrix_unit_kernel(
           loop, plan, free, target, em, prelude, row_idx, col_idx, fold, init_val, max_buffers=max_buffers
         )

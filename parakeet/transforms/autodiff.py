@@ -1087,6 +1087,33 @@ _DRY: Any = _Dry()
 # ---------------------------------------------------------------------------
 
 
+def _reduce_dynamic_axis(el, g: ArrayVal, axis: int, target_dim: Expr) -> ArrayVal:
+  """Reduce ``g`` along ``axis`` to length ``target_dim`` (which at runtime is either 1 or ``g.shape[axis]``),
+  staying 100% in parallel operator IR (multi-core CPU and GPU safe, zero serial fallback)."""
+  from ..lib.numpy_lib import reduce_values
+
+  if g.buf is None and g.cost > CHEAP_COST:
+    g = el.as_concrete(g)
+  el.consume(g)
+  g_dim = g.shape[axis]
+  is_bcast = el.tmp(cmp("eq", target_dim, ONE), "dbcast")
+  red_len = el.tmp(ops.select(is_bcast, g_dim, ONE), "dredn")
+  out_shape = (*g.shape[:axis], target_dim, *g.shape[axis + 1 :])
+  zero = Const(0, g.elt)
+
+  def elem(idx):
+    return reduce_values(
+      el,
+      (red_len,),
+      lambda k: el.tmp(el.elem(g, (*idx[:axis], ops.select(is_bcast, k[0], idx[axis]), *idx[axis + 1 :])), "x"),
+      lambda a, b: ops.prim("add", (a, b), g.elt),
+      zero,
+      "sum",
+    )
+
+  return el.delayed(g.elt, out_shape, elem, cost=g.cost + 8)
+
+
 def unbroadcast(el, g: ArrayVal, target):
   """Sum ``g`` over the dimensions along which ``target`` was broadcast to it."""
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
@@ -1095,24 +1122,24 @@ def unbroadcast(el, g: ArrayVal, target):
   if not isinstance(target, ArrayVal) or target.rank == 0:
     return g if g.rank == 0 else reduce_plain(el, "add", g, None, zero, "sum", False)
   lead = g.rank - target.rank
-  axes = list(range(lead))
+  if lead > 0:
+    g = reduce_plain(el, "add", g, tuple(range(lead)), zero, "sum", False)
+  static_axes: list[int] = []
+  dyn_axes: list[tuple[int, Expr]] = []
   for k, d in enumerate(target.shape):
-    if el.dim_equal(d, g.shape[k + lead]):
+    if el.dim_equal(d, g.shape[k]):
       continue
     if isinstance(d, Const) and d.value == 1:
-      axes.append(k + lead)
+      static_axes.append(k)
       continue
-    # whether this dimension was stretched is only known at run time
-    out = el.alloc_array(g.elt, target.shape, zero=True, label="adj")
-    accumulate(el, el.broadcast_to(out, g.shape), g)
-    return out
-  if not axes:
-    return g
-  if lead:
-    g = reduce_plain(el, "add", g, tuple(range(lead)), zero, "sum", False)
-    axes = [a - lead for a in axes if a >= lead]
-  if axes:
-    g = reduce_plain(el, "add", g, tuple(axes), zero, "sum", True)
+    if el.is_not_one(d):
+      el.assume_equal(d, g.shape[k])
+      continue
+    dyn_axes.append((k, d))
+  if static_axes:
+    g = reduce_plain(el, "add", g, tuple(static_axes), zero, "sum", True)
+  for k, d in dyn_axes:
+    g = _reduce_dynamic_axis(el, g, k, d)
   return g
 
 
