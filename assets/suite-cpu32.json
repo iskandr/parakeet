@@ -1381,6 +1381,259 @@
           }
         }
       }
+    },
+    "nanogpt": {
+      "device": "cpu",
+      "profile": "TargetProfile(kind='cpu', name='x86_64', num_compute_units=32, vector_width=8, simd_regs=16, l1_bytes=32768, l2_bytes=524288, tile_bytes=262144, shared_mem_bytes=0, max_threads_per_block=1, unified_memory=True, supports_float64=True, compute_capability=(0, 0), matrix_unit=None, prefer_interchange=True, tensor_cores=False)",
+      "steps": 7,
+      "configs": {
+        "small_B16_T64_C128_L2": {
+          "parakeet_batched_fp32": {
+            "compile_s": 8.658,
+            "median_ms": 46.611,
+            "iqr_ms": 4.061,
+            "samples_ms": [
+              44.598,
+              47.729,
+              50.609,
+              45.345,
+              46.611,
+              44.872,
+              52.962
+            ],
+            "loss0": 4.19925,
+            "loss_end": 3.10555
+          },
+          "parakeet_nn_module_fp32": {
+            "compile_s": 8.727,
+            "median_ms": 46.541,
+            "iqr_ms": 3.261,
+            "samples_ms": [
+              47.91,
+              43.446,
+              41.156,
+              45.576,
+              46.541,
+              50.81,
+              47.634
+            ],
+            "loss0": 4.19925,
+            "loss_end": 3.10555
+          },
+          "torch_eager_fp32": {
+            "compile_s": 0.22,
+            "median_ms": 64.613,
+            "iqr_ms": 22.19,
+            "samples_ms": [
+              64.613,
+              23.539,
+              77.901,
+              45.38,
+              53.7,
+              75.561,
+              67.899
+            ],
+            "loss0": 4.19925,
+            "loss_end": 3.10555
+          },
+          "torch_compile_fp32": {
+            "compile_s": 21.962,
+            "median_ms": 45.016,
+            "iqr_ms": 10.821,
+            "samples_ms": [
+              37.099,
+              53.474,
+              35.042,
+              48.717,
+              45.016,
+              43.45,
+              57.067
+            ],
+            "loss0": 4.19925,
+            "loss_end": 3.10555
+          },
+          "jax_jit_fp32": {
+            "compile_s": 1.082,
+            "median_ms": 26.173,
+            "iqr_ms": 2.717,
+            "samples_ms": [
+              32.934,
+              25.521,
+              26.173,
+              29.363,
+              27.33,
+              25.227,
+              25.738
+            ],
+            "loss0": 4.19925,
+            "loss_end": 3.10555
+          }
+        },
+        "med_B32_T128_C256_L4": {
+          "parakeet_batched_fp32": {
+            "compile_s": 26.182,
+            "median_ms": 391.159,
+            "iqr_ms": 46.254,
+            "samples_ms": [
+              394.935,
+              456.105,
+              391.159,
+              371.001,
+              373.17,
+              385.362,
+              468.369
+            ],
+            "loss0": 4.23095,
+            "loss_end": 4.13216
+          },
+          "parakeet_nn_module_fp32": {
+            "compile_s": 26.757,
+            "median_ms": 445.032,
+            "iqr_ms": 58.592,
+            "samples_ms": [
+              433.577,
+              516.416,
+              445.032,
+              656.609,
+              469.384,
+              388.132,
+              435.039
+            ],
+            "loss0": 4.23095,
+            "loss_end": 4.13182
+          },
+          "torch_eager_fp32": {
+            "compile_s": 0.874,
+            "median_ms": 189.357,
+            "iqr_ms": 77.14,
+            "samples_ms": [
+              258.597,
+              136.569,
+              189.357,
+              178.733,
+              236.468,
+              160.598,
+              257.142
+            ],
+            "loss0": 4.23095,
+            "loss_end": 4.13203
+          },
+          "torch_compile_fp32": {
+            "compile_s": 13.362,
+            "median_ms": 118.597,
+            "iqr_ms": 70.351,
+            "samples_ms": [
+              114.199,
+              189.5,
+              118.597,
+              186.667,
+              116.396,
+              114.58,
+              185.012
+            ],
+            "loss0": 4.23095,
+            "loss_end": 4.13217
+          },
+          "jax_jit_fp32": {
+            "compile_s": 1.067,
+            "median_ms": 209.273,
+            "iqr_ms": 16.598,
+            "samples_ms": [
+              256.988,
+              202.61,
+              215.885,
+              202.016,
+              204.898,
+              209.273,
+              224.82
+            ],
+            "loss0": 4.23095,
+            "loss_end": 4.13174
+          }
+        },
+        "large_B32_T256_C384_L6": {
+          "parakeet_batched_fp32": {
+            "compile_s": 55.169,
+            "median_ms": 1755.359,
+            "iqr_ms": 197.499,
+            "samples_ms": [
+              1755.359,
+              1668.923,
+              2088.152,
+              1838.78,
+              1719.522,
+              1944.662,
+              1656.752
+            ],
+            "loss0": 4.24785,
+            "loss_end": 4.20778
+          },
+          "parakeet_nn_module_fp32": {
+            "compile_s": 60.502,
+            "median_ms": 1908.347,
+            "iqr_ms": 301.495,
+            "samples_ms": [
+              1743.738,
+              1908.347,
+              2205.393,
+              2081.086,
+              1754.041,
+              1840.364,
+              2116.308
+            ],
+            "loss0": 4.24785,
+            "loss_end": 4.20778
+          },
+          "torch_eager_fp32": {
+            "compile_s": 1.829,
+            "median_ms": 823.728,
+            "iqr_ms": 83.583,
+            "samples_ms": [
+              1165.071,
+              817.03,
+              823.728,
+              825.836,
+              860.833,
+              702.473,
+              606.41
+            ],
+            "loss0": 4.24784,
+            "loss_end": 4.20778
+          },
+          "torch_compile_fp32": {
+            "compile_s": 21.805,
+            "median_ms": 959.14,
+            "iqr_ms": 144.207,
+            "samples_ms": [
+              959.14,
+              1054.01,
+              1172.879,
+              914.158,
+              962.73,
+              798.57,
+              814.168
+            ],
+            "loss0": 4.24784,
+            "loss_end": 4.20778
+          },
+          "jax_jit_fp32": {
+            "compile_s": 2.06,
+            "median_ms": 944.016,
+            "iqr_ms": 14.222,
+            "samples_ms": [
+              919.732,
+              946.565,
+              944.016,
+              927.918,
+              940.105,
+              998.661,
+              949.902
+            ],
+            "loss0": 4.24784,
+            "loss_end": 4.20778
+          }
+        }
+      }
     }
   }
 }

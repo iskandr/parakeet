@@ -995,27 +995,10 @@
   <a href="#overview" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Overview
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Overview">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#on-this-page" class="md-nav__link">
-    <span class="md-ellipsis">
-      
         On this page
       
     </span>
   </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1768,27 +1751,10 @@
   <a href="#overview" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Overview
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Overview">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#on-this-page" class="md-nav__link">
-    <span class="md-ellipsis">
-      
         On this page
       
     </span>
   </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -2169,107 +2135,7 @@ measuring sub-millisecond launch noise. Each combined chart plots GPU runs in
 the upper band and CPU runs in the lower band on a shared logarithmic latency
 axis separated by a dashed divider, showing individual warmed replicates,
 interquartile range (IQR), and median.</p>
-<h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<p>The summary table lists the fastest valid comparator first alongside Parakeet's
-best style for every unified GPU+CPU workload (<code>--scale suite</code>, matched shapes,
-NVIDIA A100 GPU and 32-core CPU) and the CPU-focused suites below:</p>
-<table>
-<thead>
-<tr>
-<th>Problem (matched <code>--scale suite</code> shape)</th>
-<th>A100 GPU fastest / Parakeet</th>
-<th>32-core CPU fastest / Parakeet</th>
-<th>Notes</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><a href="#exact-1-nn-search">Exact 1-NN Search</a> (<code>24,576 × 98,304 × 32</code>)</td>
-<td>Faiss <strong>17.52 ms</strong> / Parakeet <code>30.59 ms</code></td>
-<td><strong>Parakeet 372.4 ms</strong> (KeOps <code>1,203</code>, Faiss <code>2,087 ms</code>)</td>
-<td>Zero <code>309 GB</code> pair matrix (CuPy &amp; NumPy OOM); beats JAX <code>4.3×</code> on GPU</td>
-</tr>
-<tr>
-<td><a href="#gaussian-rbf-kernel-regression">Gaussian / RBF Regression</a> (<code>24,576 × 98,304 × 32</code>)</td>
-<td><code>torch.compile</code> <strong>40.16 ms</strong> / Parakeet <code>68.26 ms</code></td>
-<td><strong>Parakeet 1,380 ms</strong> (Numba <code>2,328</code>, KeOps <code>2,406 ms</code>)</td>
-<td>Online softmax tiling avoids <code>309 GB</code> allocation; beats JAX <code>2.3×</code> on GPU</td>
-</tr>
-<tr>
-<td><a href="#causal-self-attention">Causal Self-Attention</a> (<code>8 × 16 × 4,096 × 64</code>)</td>
-<td>PyTorch SDPA <strong>12.73 ms</strong> / Parakeet <code>30.96 ms</code></td>
-<td><strong>Parakeet 3,090 ms</strong> (PyTorch SDPA <code>96,226 ms</code>)</td>
-<td>Online monoid tiling + causal tile pruning avoids <code>8.6 GB</code> score buffer</td>
-</tr>
-<tr>
-<td><a href="#gbdt-histogram-split-and-decision-tree-training">GBDT Histogram Split</a> (<code>40M × 256</code>)</td>
-<td>JAX <strong>13.14 ms</strong> / Parakeet <code>13.47 ms</code></td>
-<td>Numba <strong>9.31 ms</strong> / Parakeet <code>13.21 ms</code></td>
-<td>Within 2.5% of JAX/<code>torch.compile</code> on A100; 2× faster than CuPy/PyTorch</td>
-</tr>
-<tr>
-<td><a href="#linear-cross-entropy">Linear Cross-Entropy</a> (<code>16,384 × 512 × 65,536</code>)</td>
-<td><code>torch.compile</code> <strong>12.79 ms</strong> / Parakeet <code>41.75 ms</code></td>
-<td>PyTorch <strong>799.1 ms</strong> / Parakeet <code>8,292 ms</code></td>
-<td>Zero <code>4.3 GB</code> logit buffer; 1.8× faster than CuPy on A100</td>
-</tr>
-<tr>
-<td><a href="#end-to-end-nanogpt-training-nvidia-a100">nanoGPT Training</a> (<code>32 × 256 × 384 × 6L</code>)</td>
-<td><code>torch.compile</code> SDPA <strong>14.16 ms</strong> / Parakeet <code>51.44 ms</code></td>
-<td>-</td>
-<td>Zero cuBLAS in Parakeet; faster than PyTorch eager (<code>54.87 ms</code>)</td>
-</tr>
-<tr>
-<td><a href="#2d-bilateral-image-filter">2D Bilateral Image Filter</a> (<code>6,144 × 6,144</code>, <code>13×13</code>)</td>
-<td><code>torch.compile</code> <strong>16.37 ms</strong> / Parakeet <code>30.34 ms</code></td>
-<td>Numba <strong>1,116 ms</strong> / Parakeet <code>1,123 ms</code></td>
-<td>Parakeet compiles <code>225×</code> faster than <code>torch.compile</code> (<code>0.45</code> vs <code>101 s</code>)</td>
-</tr>
-<tr>
-<td><a href="#sinkhorn-optimal-transport">Sinkhorn Optimal Transport</a> (<code>4,096 × 4,096</code>, 60 iters)</td>
-<td>JAX <strong>12.31 ms</strong> / Parakeet <code>42.36 ms</code></td>
-<td><strong>Parakeet 811.2 ms</strong> (Numba <code>1,226</code>, JAX <code>3,048 ms</code>)</td>
-<td>Beats PyTorch eager on A100 (<code>46.38 ms</code>) and leads 32-core CPU</td>
-</tr>
-<tr>
-<td><a href="#lorenz-63-rk4-chaotic-ode-ensemble">Lorenz-63 RK4 ODE</a> (<code>2M × 500</code> steps)</td>
-<td><strong>Parakeet 11.61 ms</strong> (JAX <code>34.43</code>, PyTorch <code>875 ms</code>)</td>
-<td><strong>Parakeet 642.4 ms</strong> (Numba <code>681</code>, JAX <code>5,107 ms</code>)</td>
-<td>Leads both A100 GPU (<code>3.0×</code> vs JAX) and 32-core CPU</td>
-</tr>
-<tr>
-<td><a href="#l2-regularized-logistic-regression">L2 Logistic Regression</a> (<code>250k × 256</code>, 50 steps)</td>
-<td>JAX <strong>31.07 ms</strong> / Parakeet <code>72.78 ms</code></td>
-<td>Numba <strong>127.8 ms</strong> / Parakeet <code>1,351 ms</code></td>
-<td>Zero cuBLAS; <code>par.value_and_grad</code> matches manual GEMV within 5% on A100</td>
-</tr>
-<tr>
-<td><a href="#sparse-graph-and-sequence-dynamic-programming">Sparse Graph &amp; Sequence DP</a> (CPU)</td>
-<td>-</td>
-<td>Numba PageRank <strong>14.62 ms</strong>; <strong>Parakeet DTW 1.87 ms, Viterbi 3.76 ms</strong></td>
-<td>Parakeet beats Numba <code>1.6–3.2×</code> on DTW/Viterbi and SciPy CSR <code>2.9×</code></td>
-</tr>
-<tr>
-<td><a href="#scientific-computing-numba-benchmark-suite-32-core-cpu">Scientific Suite</a> (32-core CPU)</td>
-<td>-</td>
-<td>Numba leads 4/6; <strong>Parakeet leads Mandelbrot 4.33 ms, EMA 17.66 ms</strong></td>
-<td>Compiles <code>1.6–6.0×</code> faster than Numba; leads 4/6 on 24-core Colab EPYC</td>
-</tr>
-<tr>
-<td><a href="#bioinformatics-and-structural-biology-32-core-cpu">Bioinformatics</a> (32-core &amp; 24-core EPYC)</td>
-<td>-</td>
-<td>32-core: Numba leads 4/6; EPYC: <strong>Parakeet leads 8/10</strong></td>
-<td>Beats <code>rapidfuzz</code>, <code>edlib</code>, <code>parasail</code>, <code>RDKit</code>, <code>Biotite</code>, and <code>SciPy</code></td>
-</tr>
-<tr>
-<td><a href="#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas &amp; <code>@par.record</code></a> (CPU)</td>
-<td>-</td>
-<td>Eager pandas leads Multi-Key GroupBy; <strong>Parakeet leads 10/11</strong></td>
-<td>Multi-core compiled <code>parakeet.pandas</code> &amp; direct <code>pd.DataFrame</code> ingest</td>
-</tr>
-</tbody>
-</table>
-<h3 id="on-this-page">On this page<a class="headerlink" href="#on-this-page" title="Permanent link">&para;</a></h3>
+<h2 id="overview">On this page<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
 <ol>
 <li><a href="#exact-1-nn-search">Exact 1-NN search</a></li>
 <li><a href="#gaussian-rbf-kernel-regression">Gaussian / RBF kernel regression</a></li>
@@ -2679,104 +2545,171 @@ buffer completely (<code>O(M)</code> memory).</p>
 <hr />
 <h2 id="end-to-end-nanogpt-training-nvidia-a100">6. End-to-end nanoGPT training and CUDA compiler backends<a class="headerlink" href="#end-to-end-nanogpt-training-nvidia-a100" title="Permanent link">&para;</a></h2>
 <p>Each training step executes the full forward pass, reverse-mode
-backpropagation, and on-device Adam update (<code>par.optim.adam_step</code>). Parakeet
-compiles every GEMM, online attention forward/backward kernel, LayerNorm, and
-Adam update natively with <strong>zero cuBLAS calls</strong>.</p>
+backpropagation, and compiled Adam update (<code>par.optim.adam_step</code>) across the
+exact same model sizes on both <strong>NVIDIA A100 GPU</strong> and <strong>32-core CPU</strong>, checking
+exact loss agreement before timing. Parakeet compiles every GEMM, online
+attention forward/backward kernel, LayerNorm, and Adam update natively with
+<strong>zero cuBLAS or host BLAS/MKL calls</strong>.</p>
 <ul>
-<li><strong>nanoGPT Large (<code>B=32, T=256, C=384, L=6, H=6</code> on A100):</strong> Calibrated so the
-  fastest GPU run exceeds <code>10 ms</code>. <code>torch.compile</code> SDPA TF32 (<strong>14.16 ms</strong>),
-  <code>torch.compile</code> TF32 (<code>15.77 ms</code>), and JAX <code>jit</code> TF32 (<code>20.39 ms</code>) lead via
-  cuBLAS/cuDNN and autotuned Triton GEMMs. Parakeet functional TF32 runs in
-  <code>51.44 ms</code> (ahead of PyTorch eager FP32 at <code>54.87 ms</code>), and <code>par.nn.Module</code>
-  TF32 runs in <code>63.19 ms</code>.</li>
-<li><strong>nanoGPT Medium (<code>B=32, T=128, C=256, L=4, H=4</code> on A100):</strong> <code>torch.compile</code>
-  TF32 (<strong>4.11 ms</strong>), <code>torch.compile</code> SDPA (<code>4.28 ms</code>), and JAX <code>jit</code> TF32
-  (<code>5.53 ms</code>) lead; PyTorch eager FP32 runs in <code>14.21 ms</code> and Parakeet
-  functional TF32 runs in <code>24.14 ms</code> (<code>29.44 ms</code> <code>par.nn.Module</code>).</li>
+<li><strong>nanoGPT Large (<code>B=32, T=256, C=384, L=6, H=6</code>):</strong></li>
+<li><strong>NVIDIA A100:</strong> <code>torch.compile</code> TF32 (<strong>14.98 ms</strong>), <code>torch.compile</code> SDPA
+    TF32 (<code>19.86 ms</code>), and JAX <code>jit</code> TF32 (<code>21.97 ms</code>) lead via cuBLAS/cuDNN and
+    autotuned Triton GEMMs. Parakeet functional TF32 runs in <code>34.04 ms</code> (<code>37.82 ms</code>
+    for <code>par.nn.Module</code>), running faster than <code>torch.compile</code> FP32 (<code>44.74 ms</code>),
+    JAX <code>jit</code> FP32 (<code>48.44 ms</code>), and PyTorch eager FP32 (<code>52.97 ms</code>).</li>
+<li><strong>32-core CPU (matched shape):</strong> PyTorch eager FP32 leads (<strong>823.7 ms</strong>) via
+    oneDNN/MKL GEMMs, followed by JAX <code>jit</code> FP32 (<code>944.0 ms</code>) and <code>torch.compile</code>
+    FP32 (<code>959.1 ms</code>). Parakeet functional FP32 runs in <code>1,755.4 ms</code>
+    (<code>1,908.3 ms</code> for <code>par.nn.Module</code>) with zero BLAS library calls.</li>
+<li><strong>nanoGPT Medium (<code>B=32, T=128, C=256, L=4, H=4</code>):</strong></li>
+<li><strong>NVIDIA A100:</strong> <code>torch.compile</code> SDPA TF32 (<strong>5.30 ms</strong>), <code>torch.compile</code>
+    TF32 (<code>5.55 ms</code>), JAX <code>jit</code> TF32 (<code>8.49 ms</code>), and <code>torch.compile</code> FP32
+    (<code>8.80 ms</code>) lead; Parakeet <code>par.nn.Module</code> TF32 (<code>12.65 ms</code>) and functional
+    TF32 (<code>13.16 ms</code>) both run ahead of PyTorch eager FP32 (<code>14.02 ms</code>) and JAX
+    <code>jit</code> FP32 (<code>14.88 ms</code>).</li>
+<li><strong>32-core CPU (matched shape):</strong> <code>torch.compile</code> FP32 leads (<strong>118.6 ms</strong>),
+    followed by PyTorch eager FP32 (<code>189.4 ms</code>), JAX <code>jit</code> FP32 (<code>209.3 ms</code>),
+    Parakeet functional FP32 (<code>391.2 ms</code>), and <code>par.nn.Module</code> FP32 (<code>445.0 ms</code>).</li>
+<li><strong>nanoGPT Small (<code>B=16, T=64, C=128, L=2, H=4</code>):</strong></li>
+<li><strong>NVIDIA A100:</strong> JAX <code>jit</code> FP32 (<strong>2.58 ms</strong>) and <code>torch.compile</code> (<code>2.98-3.07 ms</code>)
+    lead; Parakeet functional TF32 (<code>4.00 ms</code>) edges out JAX <code>jit</code> TF32 (<code>4.18 ms</code>)
+    and runs <code>1.86×</code> faster than PyTorch eager FP32 (<code>7.44 ms</code>).</li>
+<li><strong>32-core CPU (matched shape):</strong> JAX <code>jit</code> FP32 leads (<strong>26.17 ms</strong>),
+    followed by <code>torch.compile</code> FP32 (<code>45.02 ms</code>), Parakeet <code>par.nn.Module</code> FP32
+    (<code>46.54 ms</code>), Parakeet functional FP32 (<code>46.61 ms</code>, <code>1.39×</code> faster than
+    PyTorch eager), and PyTorch eager FP32 (<code>64.61 ms</code>).</li>
 </ul>
 <figure>
-  <img alt="nanoGPT large training step on NVIDIA A100" src="../assets/bench-suite-nanogpt-large-a100.svg" />
+  <img alt="nanoGPT large training step: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-suite-nanogpt-large-a100.svg" />
 <br />
-<figcaption><strong>Figure 10.</strong> End-to-end nanoGPT Large training step (B=32, T=256, C=384, L=6, H=6; forward + backward + Adam) on NVIDIA A100. <code>torch.compile</code> SDPA (14.16 ms) and JAX <code>jit</code> TF32 (20.39 ms) lead; Parakeet TF32 (51.44 ms, zero cuBLAS) runs faster than PyTorch eager (54.87 ms).</figcaption>
+<figcaption><strong>Figure 10.</strong> End-to-end nanoGPT Large training step (B=32, T=256, C=384, L=6, H=6; forward + backward + Adam) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). Parakeet compiles all GEMMs, attention, LayerNorm, and Adam natively with zero cuBLAS or BLAS/MKL calls.</figcaption>
 </figure>
 <figure>
-  <img alt="nanoGPT medium training step on NVIDIA A100" src="../assets/bench-suite-nanogpt-med-a100.svg" />
+  <img alt="nanoGPT medium training step: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-suite-nanogpt-med-a100.svg" />
 <br />
-<figcaption><strong>Figure 11.</strong> End-to-end nanoGPT Medium training step (B=32, T=128, C=256, L=4, H=4; forward + backward + Adam) on NVIDIA A100.</figcaption>
+<figcaption><strong>Figure 11.</strong> End-to-end nanoGPT Medium training step (B=32, T=128, C=256, L=4, H=4; forward + backward + Adam) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom).</figcaption>
 </figure>
 <table>
 <thead>
 <tr>
 <th>Implementation (NVIDIA A100, <code>suite-a100.json</code>)</th>
-<th style="text-align: right;">Large step (<code>L=6</code>)</th>
+<th style="text-align: right;">Large (<code>L=6</code>)</th>
+<th style="text-align: right;">Medium (<code>L=4</code>)</th>
+<th style="text-align: right;">Small (<code>L=2</code>)</th>
 <th style="text-align: right;">Large compile</th>
-<th style="text-align: right;">Medium step (<code>L=4</code>)</th>
-<th style="text-align: right;">Medium compile</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>torch.compile</code> (SDPA, TF32)</td>
-<td style="text-align: right;"><strong>14.16 ms</strong></td>
-<td style="text-align: right;">14.6 s</td>
-<td style="text-align: right;">4.28 ms</td>
-<td style="text-align: right;">8.7 s</td>
+<td><code>torch.compile</code> (TF32)</td>
+<td style="text-align: right;"><strong>14.98 ms</strong></td>
+<td style="text-align: right;">5.55 ms</td>
+<td style="text-align: right;">3.02 ms</td>
+<td style="text-align: right;">27.8 s</td>
 </tr>
 <tr>
-<td><code>torch.compile</code> (TF32)</td>
-<td style="text-align: right;">15.77 ms</td>
-<td style="text-align: right;">18.3 s</td>
-<td style="text-align: right;"><strong>4.11 ms</strong></td>
-<td style="text-align: right;">8.2 s</td>
+<td><code>torch.compile</code> (SDPA, TF32)</td>
+<td style="text-align: right;">19.86 ms</td>
+<td style="text-align: right;"><strong>5.30 ms</strong></td>
+<td style="text-align: right;">3.07 ms</td>
+<td style="text-align: right;">0.03 s (warm cache)</td>
 </tr>
 <tr>
 <td>JAX (<code>jit</code>, TF32)</td>
-<td style="text-align: right;">20.39 ms</td>
-<td style="text-align: right;"><strong>8.5 s</strong></td>
-<td style="text-align: right;">5.53 ms</td>
-<td style="text-align: right;"><strong>7.2 s</strong></td>
-</tr>
-<tr>
-<td><code>torch.compile</code> (FP32)</td>
-<td style="text-align: right;">45.34 ms</td>
-<td style="text-align: right;">21.7 s</td>
-<td style="text-align: right;">8.39 ms</td>
-<td style="text-align: right;">13.5 s</td>
-</tr>
-<tr>
-<td>JAX (<code>jit</code>, FP32)</td>
-<td style="text-align: right;">45.72 ms</td>
-<td style="text-align: right;">29.7 s</td>
-<td style="text-align: right;">11.89 ms</td>
-<td style="text-align: right;">26.9 s</td>
+<td style="text-align: right;">21.97 ms</td>
+<td style="text-align: right;">8.49 ms</td>
+<td style="text-align: right;">4.18 ms</td>
+<td style="text-align: right;"><strong>15.2 s</strong></td>
 </tr>
 <tr>
 <td>Parakeet (functional, TF32, zero cuBLAS)</td>
-<td style="text-align: right;">51.44 ms</td>
-<td style="text-align: right;">40.2 s</td>
-<td style="text-align: right;">24.14 ms</td>
-<td style="text-align: right;">20.8 s</td>
-</tr>
-<tr>
-<td>PyTorch (eager, FP32)</td>
-<td style="text-align: right;">54.87 ms</td>
-<td style="text-align: right;"><strong>0.1 s</strong></td>
-<td style="text-align: right;">14.21 ms</td>
-<td style="text-align: right;"><strong>0.5 s</strong></td>
+<td style="text-align: right;">34.04 ms</td>
+<td style="text-align: right;">13.16 ms</td>
+<td style="text-align: right;">4.00 ms</td>
+<td style="text-align: right;">57.2 s</td>
 </tr>
 <tr>
 <td>Parakeet (<code>par.nn.Module</code>, TF32)</td>
-<td style="text-align: right;">63.19 ms</td>
-<td style="text-align: right;">47.2 s</td>
-<td style="text-align: right;">29.44 ms</td>
-<td style="text-align: right;">23.4 s</td>
+<td style="text-align: right;">37.82 ms</td>
+<td style="text-align: right;">12.65 ms</td>
+<td style="text-align: right;">5.02 ms</td>
+<td style="text-align: right;">61.1 s</td>
+</tr>
+<tr>
+<td><code>torch.compile</code> (FP32)</td>
+<td style="text-align: right;">44.74 ms</td>
+<td style="text-align: right;">8.80 ms</td>
+<td style="text-align: right;">2.98 ms</td>
+<td style="text-align: right;">31.0 s</td>
+</tr>
+<tr>
+<td>JAX (<code>jit</code>, FP32)</td>
+<td style="text-align: right;">48.44 ms</td>
+<td style="text-align: right;">14.88 ms</td>
+<td style="text-align: right;"><strong>2.58 ms</strong></td>
+<td style="text-align: right;">35.6 s</td>
+</tr>
+<tr>
+<td>PyTorch (eager, FP32)</td>
+<td style="text-align: right;">52.97 ms</td>
+<td style="text-align: right;">14.02 ms</td>
+<td style="text-align: right;">7.44 ms</td>
+<td style="text-align: right;"><strong>0.18 s</strong></td>
 </tr>
 <tr>
 <td>Parakeet (functional, FP32)</td>
-<td style="text-align: right;">126.30 ms</td>
-<td style="text-align: right;">48.4 s</td>
-<td style="text-align: right;">37.67 ms</td>
-<td style="text-align: right;">25.0 s</td>
+<td style="text-align: right;">113.17 ms</td>
+<td style="text-align: right;">27.35 ms</td>
+<td style="text-align: right;">5.42 ms</td>
+<td style="text-align: right;">63.2 s</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Implementation (32-core CPU, <code>suite-cpu32.json</code>)</th>
+<th style="text-align: right;">Large (<code>L=6</code>)</th>
+<th style="text-align: right;">Medium (<code>L=4</code>)</th>
+<th style="text-align: right;">Small (<code>L=2</code>)</th>
+<th style="text-align: right;">Large compile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PyTorch (eager, FP32, oneDNN/MKL)</td>
+<td style="text-align: right;"><strong>823.7 ms</strong></td>
+<td style="text-align: right;">189.4 ms</td>
+<td style="text-align: right;">64.61 ms</td>
+<td style="text-align: right;"><strong>1.83 s</strong></td>
+</tr>
+<tr>
+<td>JAX (<code>jit</code>, FP32)</td>
+<td style="text-align: right;">944.0 ms</td>
+<td style="text-align: right;">209.3 ms</td>
+<td style="text-align: right;"><strong>26.17 ms</strong></td>
+<td style="text-align: right;">2.06 s</td>
+</tr>
+<tr>
+<td><code>torch.compile</code> (FP32)</td>
+<td style="text-align: right;">959.1 ms</td>
+<td style="text-align: right;"><strong>118.6 ms</strong></td>
+<td style="text-align: right;">45.02 ms</td>
+<td style="text-align: right;">21.8 s</td>
+</tr>
+<tr>
+<td>Parakeet (functional, FP32, zero BLAS)</td>
+<td style="text-align: right;">1,755.4 ms</td>
+<td style="text-align: right;">391.2 ms</td>
+<td style="text-align: right;">46.61 ms</td>
+<td style="text-align: right;">55.2 s</td>
+</tr>
+<tr>
+<td>Parakeet (<code>par.nn.Module</code>, FP32, zero BLAS)</td>
+<td style="text-align: right;">1,908.3 ms</td>
+<td style="text-align: right;">445.0 ms</td>
+<td style="text-align: right;">46.54 ms</td>
+<td style="text-align: right;">60.5 s</td>
 </tr>
 </tbody>
 </table>

@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1240-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.24.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.24.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#benchmarks-documentation-benchmarksdiverse_suitepy-toolsmodal_suite_benchpy-toolsgen_benchmark_figurespy-toolsgen_graphical_abstractpy-docsrelease-benchmarksmd-docsinternalsmd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmarks &amp; documentation (benchmarks/diverse_suite.py, tools/modal_suite_bench.py, tools/gen_benchmark_figures.py, tools/gen_graphical_abstract.py, docs/release-benchmarks.md, docs/internals.md)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1230-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2420,6 +2448,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1240-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.24.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.24.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#benchmarks-documentation-benchmarksdiverse_suitepy-toolsmodal_suite_benchpy-toolsgen_benchmark_figurespy-toolsgen_graphical_abstractpy-docsrelease-benchmarksmd-docsinternalsmd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmarks &amp; documentation (benchmarks/diverse_suite.py, tools/modal_suite_bench.py, tools/gen_benchmark_figures.py, tools/gen_graphical_abstract.py, docs/release-benchmarks.md, docs/internals.md)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1230-november-30-2026" class="md-nav__link">
@@ -3454,6 +3510,32 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1240-november-30-2026">1.24.0 (November 30, 2026)<a class="headerlink" href="#1240-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Enforced symmetric CPU and GPU benchmark coverage across the unified suite,
+added matched 32-core CPU and NVIDIA A100 nanoGPT benchmarks, simplified the
+benchmark overview, and added a compiler pipeline graphical abstract (Closes #156).</p>
+<h3 id="benchmarks-documentation-benchmarksdiverse_suitepy-toolsmodal_suite_benchpy-toolsgen_benchmark_figurespy-toolsgen_graphical_abstractpy-docsrelease-benchmarksmd-docsinternalsmd">Benchmarks &amp; documentation (<code>benchmarks/diverse_suite.py</code>, <code>tools/modal_suite_bench.py</code>, <code>tools/gen_benchmark_figures.py</code>, <code>tools/gen_graphical_abstract.py</code>, <code>docs/release-benchmarks.md</code>, <code>docs/internals.md</code>)<a class="headerlink" href="#benchmarks-documentation-benchmarksdiverse_suitepy-toolsmodal_suite_benchpy-toolsgen_benchmark_figurespy-toolsgen_graphical_abstractpy-docsrelease-benchmarksmd-docsinternalsmd" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Symmetric Parakeet variant registry (<code>benchmarks/diverse_suite.py</code>):</strong>
+  Defined a shared <code>PARAKEET_VARIANTS</code> registry for all cross-tier workloads
+  (<code>bilateral</code>, <code>sinkhorn</code>, <code>lorenz</code>, <code>logreg</code>) so CPU and GPU runners execute
+  the exact same Parakeet coding styles with identical labels and inputs.</li>
+<li><strong>Matched 32-core CPU + NVIDIA A100 nanoGPT benchmarks (<code>tools/modal_suite_bench.py</code>, <code>docs/release-benchmarks.md</code>):</strong>
+  Wired <code>benchmarks.nanogpt_bench --device cpu</code> into the unified 32-core CPU
+  Modal suite, recorded matched <code>small</code>/<code>medium</code>/<code>large</code> nanoGPT results on
+  both A100 and 32-core CPU (<code>docs/assets/suite-a100.json</code>,
+  <code>docs/assets/suite-cpu32.json</code>), and upgraded Figures 10 and 11 into combined
+  GPU + CPU log-scale charts.</li>
+<li><strong>Cleaner benchmark overview &amp; label hygiene (<code>docs/release-benchmarks.md</code>, <code>tools/gen_benchmark_figures.py</code>):</strong>
+  Removed the cluttered top-level overview summary table in favor of a direct
+  table of contents, mapped <code>pk-helpers</code> cleanly in chart labels, and added
+  <code>check_parakeet_variant_symmetry</code> plus <code>tests/test_benchmark_symmetry.py</code>.</li>
+<li><strong>Compiler pipeline graphical abstract (<code>tools/gen_graphical_abstract.py</code>, <code>docs/assets/parakeet-compiler-pipeline.svg</code>, <code>docs/internals.md</code>):</strong>
+  Added a reproducible SVG graphical abstract tracing exact broadcasted 1-NN
+  from Python source through the two-tier type/layout/shape cache key, semantic
+  operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to the
+  generated zero-allocation CUDA kernel.</li>
+</ul>
 <h2 id="1230-november-30-2026">1.23.0 (November 30, 2026)<a class="headerlink" href="#1230-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Decoupled operator dependence semantics from target-aware execution scheduling
 with a unified <code>parakeet/transforms/schedule.py</code> pass, explicit <code>AxisBinding</code> /
