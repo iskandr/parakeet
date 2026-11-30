@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1220-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.22.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.22.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#frontend-ir-and-abi-parakeetfrontendsignaturepy-elabpy-syntaxirpy-backendscpy-apipy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Frontend, IR, and ABI (parakeet/frontend/signature.py, elab.py, syntax/ir.py, backends/c.py, api.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1210-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2364,6 +2392,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1220-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.22.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.22.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#frontend-ir-and-abi-parakeetfrontendsignaturepy-elabpy-syntaxirpy-backendscpy-apipy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Frontend, IR, and ABI (parakeet/frontend/signature.py, elab.py, syntax/ir.py, backends/c.py, api.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1210-november-30-2026" class="md-nav__link">
@@ -3342,6 +3398,34 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1220-november-30-2026">1.22.0 (November 30, 2026)<a class="headerlink" href="#1220-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Generalized array layout specialization key replacing binary <code>contig: bool</code>
+with a compact 4-state <code>LayoutKey</code> lattice (<code>Packed(order)</code>, <code>UnitAxis(axis)</code>,
+<code>Strided</code>) across the frontend signature, elaborator, IR, and C/GPU ABI
+(Closes #154).</p>
+<h3 id="frontend-ir-and-abi-parakeetfrontendsignaturepy-elabpy-syntaxirpy-backendscpy-apipy">Frontend, IR, and ABI (<code>parakeet/frontend/signature.py</code>, <code>elab.py</code>, <code>syntax/ir.py</code>, <code>backends/c.py</code>, <code>api.py</code>)<a class="headerlink" href="#frontend-ir-and-abi-parakeetfrontendsignaturepy-elabpy-syntaxirpy-backendscpy-apipy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>4-state <code>LayoutKey</code> lattice (<code>classify_layout</code>, <code>describe_layout</code>):</strong></li>
+<li><code>("P", order)</code> (<strong>Packed</strong>): dense layouts with zero gaps and zero runtime
+    stride arguments. C-contiguous is <code>("P", (0, ..., r-1))</code>, Fortran / <code>A.T</code>
+    is <code>("P", (r-1, ..., 0))</code>, and dense permuted tensors up to rank 4 (such as
+    NHWC and <code>(B, H, T, D)</code> attention views) get exact symbolic strides and
+    <code>inj = True</code> without copying.</li>
+<li><code>("U", axis)</code> (<strong>UnitAxis</strong>): general outer runtime strides with statically
+    hardcoded <code>stride[axis] = 1</code>, covering pitched slices (<code>A[:, :k]</code>,
+    <code>A.T[:k, :]</code>), reversed outer axes (<code>A[::-1, :]</code>), and broadcast views with
+    contiguous inner rows.</li>
+<li><code>("S",)</code> (<strong>Strided</strong>): fully discontiguous layouts with all strides passed
+    at runtime.</li>
+<li><strong>Minimal runtime stride ABI (<code>ArrayParam.stride_axes</code>):</strong> <code>Packed</code> inputs
+  pass 0 runtime strides, <code>UnitAxis</code> inputs pass <code>rank - 1</code> runtime strides,
+  and <code>Strided</code> inputs pass <code>rank</code> runtime strides. Static <code>Const(1)</code> strides
+  automatically unlock zero-copy BLAS (<code>A.T @ B</code>, <code>A @ B.T</code>), CPU SIMD
+  vectorization, and coalesced GPU loads with zero downstream special cases.</li>
+<li><strong>Tests (<code>tests/test_layout_lattice.py</code>):</strong> Added unit, autodiff, in-place
+  mutation, cache-stability, and CUDA simulator tests covering all lattice
+  states.</li>
+</ul>
 <h2 id="1210-november-30-2026">1.21.0 (November 30, 2026)<a class="headerlink" href="#1210-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>CUDA Phase 1 runtime and occupancy acceleration: dynamic multi-tile WMMA
 dispatch, lock-free Split-K up to 64, device-only stack-header temporaries
