@@ -992,17 +992,6 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#overview" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        On this page
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#exact-1-nn-search" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1076,10 +1065,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#gbdt-decision-tree-training-50000-16-depth-6-32-core-cpu" class="md-nav__link">
+  <a href="#gbdt-decision-tree-training-50000-16-depth-6-cpu-only" class="md-nav__link">
     <span class="md-ellipsis">
       
-        GBDT decision-tree training (50,000 × 16, depth 6, 32-core CPU)
+        GBDT decision-tree training (50,000 × 16, depth 6, CPU-only)
       
     </span>
   </a>
@@ -1748,17 +1737,6 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#overview" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        On this page
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#exact-1-nn-search" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1832,10 +1810,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#gbdt-decision-tree-training-50000-16-depth-6-32-core-cpu" class="md-nav__link">
+  <a href="#gbdt-decision-tree-training-50000-16-depth-6-cpu-only" class="md-nav__link">
     <span class="md-ellipsis">
       
-        GBDT decision-tree training (50,000 × 16, depth 6, 32-core CPU)
+        GBDT decision-tree training (50,000 × 16, depth 6, CPU-only)
       
     </span>
   </a>
@@ -2104,11 +2082,11 @@
 
 
 <h1 id="benchmarks">Benchmarks<a class="headerlink" href="#benchmarks" title="Permanent link">&para;</a></h1>
+<p><a id="overview"></a></p>
 <p>Parakeet compiles idiomatic Python and NumPy into native multi-core CPU and GPU
-code using online monoid tiling, rematerialized reverse-mode AD, cache- and
-shared-memory tiling, and algebraic fusion. This page compares Parakeet
-head-to-head against both general array compilers
-(<a href="https://pytorch.org/docs/stable/generated/torch.compile.html"><code>torch.compile</code></a>,
+code via online monoid tiling, rematerialized reverse-mode AD, cache and shared-memory
+tiling, and algebraic fusion. Below are head-to-head measurements against general
+array compilers (<a href="https://pytorch.org/docs/stable/generated/torch.compile.html"><code>torch.compile</code></a>,
 <a href="https://docs.jax.dev/en/latest/jit-compilation.html">JAX <code>jit</code></a>,
 <a href="https://numba.pydata.org/">Numba</a>, <a href="https://cupy.dev/">CuPy</a>,
 <a href="https://numpy.org/">NumPy</a>) and domain-specific libraries
@@ -2125,40 +2103,17 @@ head-to-head against both general array compilers
 <a href="https://biopython.org/">Biopython</a>, <a href="https://www.biotite-python.org/">Biotite</a>,
 <a href="https://www.rdkit.org/">RDKit</a>, and
 <a href="https://github.com/lh3/minimap2">minimap2</a>).</p>
-<p>This page is organized <strong>one problem per section</strong>. For every workload that
-runs on both GPU and CPU, a single unified suite (<code>--scale suite</code>, runnable on
-Google Colab via <a href="https://github.com/iskandr/parakeet/blob/master/tools/colab_full_bench.py"><code>tools/colab_full_bench.py</code></a>
-or Modal via <a href="https://github.com/iskandr/parakeet/blob/master/tools/modal_suite_bench.py"><code>tools/modal_suite_bench.py</code></a>)
-runs the <strong>exact same problem size</strong> on NVIDIA A100 GPU and 32-core CPU,
-calibrated so that the <strong>fastest GPU comparator takes &gt; 10 ms</strong> rather than
-measuring sub-millisecond launch noise. Each combined chart plots GPU runs in
-the upper band and CPU runs in the lower band on a shared logarithmic latency
-axis separated by a dashed divider, showing individual warmed replicates,
-interquartile range (IQR), and median.</p>
-<h2 id="overview">On this page<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<ol>
-<li><a href="#exact-1-nn-search">Exact 1-NN search</a></li>
-<li><a href="#gaussian-rbf-kernel-regression">Gaussian / RBF kernel regression</a></li>
-<li><a href="#causal-self-attention">Causal self-attention</a></li>
-<li><a href="#gbdt-histogram-split-and-decision-tree-training">GBDT histogram split and decision-tree training</a></li>
-<li><a href="#linear-cross-entropy">Linear cross-entropy</a></li>
-<li><a href="#end-to-end-nanogpt-training-nvidia-a100">End-to-end nanoGPT training and CUDA compiler backends</a></li>
-<li><a href="#2d-bilateral-image-filter">2D bilateral image filter</a></li>
-<li><a href="#sinkhorn-optimal-transport">Sinkhorn optimal transport</a></li>
-<li><a href="#lorenz-63-rk4-chaotic-ode-ensemble">Lorenz-63 RK4 chaotic ODE ensemble</a></li>
-<li><a href="#l2-regularized-logistic-regression">L2-regularized logistic regression</a></li>
-<li><a href="#sparse-graph-and-sequence-dynamic-programming">Sparse graph and sequence dynamic programming</a></li>
-<li><a href="#scientific-computing-numba-benchmark-suite-32-core-cpu">Scientific computing (Numba benchmark suite)</a></li>
-<li><a href="#bioinformatics-and-structural-biology-32-core-cpu">Bioinformatics and structural biology</a></li>
-<li><a href="#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas and idiomatic Python styles</a></li>
-<li><a href="#cold-compile-times-first-call-vs-warmed-runtime">Cold compile times (first call vs. warmed runtime)</a></li>
-<li><a href="#hardware-methodology-and-raw-data">Unified suite, methodology, and raw data</a></li>
-</ol>
-<p>Earlier single-tier baselines (24-core EPYC array/bio, NVIDIA L4, and Apple M1
-Pro bio) are archived on <a href="../benchmarks-archive/">Earlier hardware baselines</a>.</p>
+<p>Cross-tier workloads run at identical problem shapes on NVIDIA A100 GPU and
+32-core CPU via <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/__main__.py"><code>python -m benchmarks</code></a>
+(runnable on <a href="https://github.com/iskandr/parakeet/blob/master/tools/modal_suite_bench.py">Modal</a>
+or <a href="https://github.com/iskandr/parakeet/blob/master/tools/colab_full_bench.py">Google Colab via <code>runplz</code></a>),
+with GPU runs in the upper band and CPU runs in the lower band on a shared
+logarithmic latency axis separated by a dashed divider. Earlier single-tier
+baselines are archived on <a href="../benchmarks-archive/">Earlier hardware baselines</a>.</p>
 <hr />
 <h2 id="exact-1-nn-search">1. Exact 1-NN search<a class="headerlink" href="#exact-1-nn-search" title="Permanent link">&para;</a></h2>
 <p><a id="gpu-workloads-nvidia-a100"></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/algebraic_gallery.py#L44"><code>nearest_numpy</code> / <code>comp</code> / <code>par</code> / <code>exact_1nn</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <p>Computing exact Euclidean 1-nearest neighbors over <code>24,576 × 98,304 × 32</code>
 (<code>2.42 billion</code> pairs, <code>float32</code>) would materialize a <code>309 GB</code> intermediate
 broadcast tensor (causing both CuPy on A100 and NumPy on CPU to OOM). Parakeet's
@@ -2265,6 +2220,7 @@ host transfers.</p>
 </figure>
 <hr />
 <h2 id="gaussian-rbf-kernel-regression">2. Gaussian / RBF kernel regression<a class="headerlink" href="#gaussian-rbf-kernel-regression" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/algebraic_gallery.py#L201"><code>rbf_regression_numpy</code> / <code>helpers</code> / <code>comp</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <p>Online softmax-weighted Nadaraya-Watson kernel regression over <code>24,576 × 98,304 × 32</code>
 with 4 output channels (<code>float32</code>). Materializing the broadcast tensor requires
 <code>309 GB</code> (CuPy and NumPy OOM).</p>
@@ -2338,6 +2294,7 @@ with 4 output channels (<code>float32</code>). Materializing the broadcast tenso
 </table>
 <hr />
 <h2 id="causal-self-attention">3. Causal self-attention<a class="headerlink" href="#causal-self-attention" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/algebraic_gallery.py#L483"><code>causal_attention_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <p>Multi-head causal scaled dot-product attention at <code>8 × 16 × 4,096 × 64</code>
 (<code>128</code> heads, <code>float32</code>). Materializing the full score matrix takes <code>8.59 GB</code>.
 Parakeet compiles plain NumPy attention expressions into an online monoid tiled
@@ -2394,6 +2351,7 @@ kernel with causal interval tile pruning (skipping upper-triangular tiles).</p>
 </table>
 <hr />
 <h2 id="gbdt-histogram-split-and-decision-tree-training">4. GBDT histogram split and decision-tree training<a class="headerlink" href="#gbdt-histogram-split-and-decision-tree-training" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/algebraic_gallery.py#L293"><code>gbdt_split_numpy</code> / <code>comp</code> / <code>par</code> / <code>loop</code></a> and <a href="https://github.com/iskandr/parakeet/blob/master/examples/cudatree_gbdt.py#L311"><code>fit_cudatree_gbdt</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/tree_models.py#L65"><code>benchmarks/tree_models.py</code></a></p>
 <h3 id="gradienthessian-histogram-and-best-split-40000000-256-bins">Gradient/Hessian histogram and best split (<code>40,000,000 × 256</code> bins)<a class="headerlink" href="#gradienthessian-histogram-and-best-split-40000000-256-bins" title="Permanent link">&para;</a></h3>
 <p>Scatter-adding <code>40 million</code> gradients and Hessians into <code>256</code> histogram bins,
 running inclusive prefix scans, and selecting the argmax split gain.</p>
@@ -2461,7 +2419,8 @@ running inclusive prefix scans, and selecting the argmax split gain.</p>
 </tr>
 </tbody>
 </table>
-<h3 id="gbdt-decision-tree-training-50000-16-depth-6-32-core-cpu">GBDT decision-tree training (<code>50,000 × 16</code>, depth 6, 32-core CPU)<a class="headerlink" href="#gbdt-decision-tree-training-50000-16-depth-6-32-core-cpu" title="Permanent link">&para;</a></h3>
+<h3 id="gbdt-decision-tree-training-50000-16-depth-6-cpu-only">GBDT decision-tree training (<code>50,000 × 16</code>, depth 6, CPU-only)<a class="headerlink" href="#gbdt-decision-tree-training-50000-16-depth-6-cpu-only" title="Permanent link">&para;</a></h3>
+<p><em>(CPU-only: recursive per-node split-queue tree construction targets host CPU.)</em></p>
 <p>Comparing Parakeet's compiled pure-BFS and adaptive BFS→DFS histogram tree
 builders (with sibling histogram subtraction) against C++ XGBoost, LightGBM,
 and scikit-learn's Cython <code>HistGradientBoosting</code> (<code>50,000 × 16</code>, 32 bins, depth
@@ -2480,6 +2439,7 @@ Parakeet reaches <code>16.55 / 8.80 ms</code>, running <code>4.6–7.6×</code> 
 </figure>
 <hr />
 <h2 id="linear-cross-entropy">5. Linear cross-entropy<a class="headerlink" href="#linear-cross-entropy" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/algebraic_gallery.py#L617"><code>cross_entropy_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <p>Fused projection plus cross-entropy loss (<code>cross_entropy(H @ W, targets)</code>) at
 <code>16,384 × 512 × 65,536</code> (<code>float32</code>). Materializing the full logits matrix
 allocates <code>4.29 GB</code>. Parakeet's online log-sum-exp tiling avoids the logit
@@ -2544,6 +2504,7 @@ buffer completely (<code>O(M)</code> memory).</p>
 </table>
 <hr />
 <h2 id="end-to-end-nanogpt-training-nvidia-a100">6. End-to-end nanoGPT training and CUDA compiler backends<a class="headerlink" href="#end-to-end-nanogpt-training-nvidia-a100" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/nanogpt.py#L47"><code>examples/nanogpt.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py#L179"><code>benchmarks/nanogpt_bench.py</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py#L369"><code>bench_torch</code> / <code>bench_jax</code></a></p>
 <p>Each training step executes the full forward pass, reverse-mode
 backpropagation, and compiled Adam update (<code>par.optim.adam_step</code>) across the
 exact same model sizes on both <strong>NVIDIA A100 GPU</strong> and <strong>32-core CPU</strong>, checking
@@ -2714,21 +2675,24 @@ attention forward/backward kernel, LayerNorm, and Adam update natively with
 </tbody>
 </table>
 <h3 id="cuda-compiler-backends-nvrtc-vs-nvcc-o3-vs-direct-ptx">CUDA compiler backends: NVRTC vs. <code>nvcc -O3</code> vs. direct PTX<a class="headerlink" href="#cuda-compiler-backends-nvrtc-vs-nvcc-o3-vs-direct-ptx" title="Permanent link">&para;</a></h3>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/ptx.py"><code>parakeet/backends/ptx.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/cuda.py#L613"><code>CuPyDriver</code></a> · Runner <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py#L270"><code>benchmarks/nanogpt_bench.py</code></a></p>
 <p>Parakeet supports three selectable CUDA code-generation pipelines via
 <code>par.config.cuda_compiler</code>: <code>"nvrtc"</code> (default), <code>"nvcc"</code> (standalone
 <code>nvcc -O3</code>), and <code>"ptx"</code> (Parakeet's direct SSA PTX 7.8 emitter loaded via
 <code>cuModuleLoadDataEx</code>, falling back to NVRTC for libm and tensor-core kernels).
-NVRTC (<code>13.66 ms</code>) and <code>nvcc -O3</code> (<code>13.68 ms</code>) tie within 0.2%; direct PTX cuts
-cold compile time by 13.4% (<code>23.4 s</code> vs. <code>27.0 s</code>) at ~17% slower warmed
-execution (<code>16.00 ms</code>).</p>
+Figure 12 separates cold compile time (left, seconds) from warmed step runtime
+(right, milliseconds): NVRTC (<code>13.66 ms</code>) and <code>nvcc -O3</code> (<code>13.68 ms</code>) tie within
+0.2%, while direct PTX cuts cold compile time by 13.4% (<code>23.4 s</code> vs. <code>27.0 s</code>
+NVRTC and <code>26.6 s</code> <code>nvcc</code>) at <code>16.00 ms</code> warmed runtime.</p>
 <figure>
-  <img alt="CUDA compiler comparison on A100 for medium nanoGPT" src="../assets/bench-a100-compilers-med.svg" />
+  <img alt="CUDA compiler backends on A100: cold compile time vs. warmed runtime" src="../assets/bench-a100-compilers-med.svg" />
 <br />
-<figcaption><strong>Figure 12.</strong> Direct PTX vs. NVRTC vs. standalone <code>nvcc -O3</code> (fresh cache, TF32) on medium nanoGPT on NVIDIA A100.</figcaption>
+<figcaption><strong>Figure 12.</strong> Direct PTX vs. NVRTC vs. standalone <code>nvcc -O3</code> on medium nanoGPT (NVIDIA A100, TF32), plotting cold compile time (left, seconds) separately from warmed step runtime (right, milliseconds).</figcaption>
 </figure>
 <hr />
 <h2 id="2d-bilateral-image-filter">7. 2D bilateral image filter<a class="headerlink" href="#2d-bilateral-image-filter" title="Permanent link">&para;</a></h2>
 <p><a id="diverse-algorithms-24-core-epyc-and-nvidia-a100"></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py#L139"><code>bilateral_filter_par</code> / <code>comp</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py#L270"><code>bench_bilateral</code></a></p>
 <p>Nonlinear edge-preserving spatial + range Gaussian stencil at <code>6,144 × 6,144</code>
 (<code>37.7 million</code> pixels, <code>13 × 13</code> window, <code>float32</code>).</p>
 <ul>
@@ -2790,6 +2754,7 @@ execution (<code>16.00 ms</code>).</p>
 </table>
 <hr />
 <h2 id="sinkhorn-optimal-transport">8. Sinkhorn optimal transport<a class="headerlink" href="#sinkhorn-optimal-transport" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py#L221"><code>sinkhorn_precomp_numpy</code> / <code>sinkhorn_online_par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py#L436"><code>bench_sinkhorn</code></a></p>
 <p>Log-stabilized entropic optimal transport over <code>4,096 × 4,096</code> points in
 <code>D = 16</code>, <code>60</code> Sinkhorn iterations (<code>float32</code>).</p>
 <ul>
@@ -2857,6 +2822,7 @@ execution (<code>16.00 ms</code>).</p>
 </table>
 <hr />
 <h2 id="lorenz-63-rk4-chaotic-ode-ensemble">9. Lorenz-63 RK4 chaotic ODE ensemble<a class="headerlink" href="#lorenz-63-rk4-chaotic-ode-ensemble" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py#L548"><code>lorenz_rk4_par</code> / <code>lorenz_rk4_numpy</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py#L1011"><code>bench_lorenz</code></a></p>
 <p>Integrating <code>2,000,000</code> independent 3D Lorenz chaotic trajectories for <code>500</code>
 fourth-order Runge-Kutta steps (<code>float64</code>). Because <code>par.parfor</code> keeps each
 trajectory's <code>(x, y, z)</code> state in scalar registers across all 500 steps with
@@ -2919,15 +2885,16 @@ zero intermediate global memory writes, <strong>Parakeet leads on both GPU and C
 </table>
 <hr />
 <h2 id="l2-regularized-logistic-regression">10. L2-regularized logistic regression<a class="headerlink" href="#l2-regularized-logistic-regression" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py#L339"><code>logreg_train_fused_par</code> / <code>manual</code> / <code>grad</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py#L589"><code>bench_logreg</code></a></p>
 <p>End-to-end training loop (<code>250,000 × 256</code>, <code>float64</code>, <code>50</code> full-batch gradient
 descent steps) comparing automatic differentiation (<code>par.value_and_grad</code>, JAX
-<code>value_and_grad</code>, PyTorch autograd) and explicit GEMV/fused loops, plus
-<code>scikit-learn</code> L-BFGS as a quasi-Newton solver reference on CPU.</p>
+<code>value_and_grad</code>, PyTorch autograd), closed-form vectorized gradients (<code>@</code>), and
+a single-pass <code>par.parfor</code> loop, plus <code>scikit-learn</code> L-BFGS on CPU.</p>
 <ul>
 <li><strong>NVIDIA A100:</strong> JAX <code>jit + value_and_grad</code> (<strong>31.07 ms</strong>) and PyTorch
   autograd (<code>35.11 ms</code>) lead via cuBLAS DGEMV. Parakeet CUDA (zero cuBLAS) runs
-  in <code>72.78 ms</code> (manual GEMV) and <code>76.40 ms</code> (<code>par.value_and_grad</code>, within 5%
-  of manual gradients).</li>
+  in <code>72.78 ms</code> (closed-form grad) and <code>76.40 ms</code> (<code>par.value_and_grad</code>, within 5%
+  of closed-form gradients).</li>
 <li><strong>32-core CPU (matched shape):</strong> Parallel chunked Numba leads (<strong>127.8 ms</strong>),
   followed by <code>scikit-learn</code> L-BFGS (<code>1,189 ms</code>) and Parakeet's fused 1-pass
   <code>parfor</code> (<code>1,351 ms</code>). Among autodiff implementations, JAX (<code>3,887 ms</code>) and
@@ -2974,7 +2941,7 @@ descent steps) comparing automatic differentiation (<code>par.value_and_grad</co
 <td style="text-align: right;">- / <code>0.75 s</code></td>
 </tr>
 <tr>
-<td>Parakeet (fused 1-pass <code>parfor</code> / manual / <code>value_and_grad</code>)</td>
+<td>Parakeet (fused 1-pass <code>parfor</code> / closed-form grad / <code>value_and_grad</code>)</td>
 <td style="text-align: right;">72.78 / 76.40 ms</td>
 <td style="text-align: right;">1,351.1 / 4,805.5 / 4,366.8 ms</td>
 <td style="text-align: right;"><code>0.72–0.80 s</code> / <code>1.75–5.38 s</code></td>
@@ -2989,6 +2956,8 @@ descent steps) comparing automatic differentiation (<code>par.value_and_grad</co
 </table>
 <hr />
 <h2 id="sparse-graph-and-sequence-dynamic-programming">11. Sparse graph and sequence dynamic programming<a class="headerlink" href="#sparse-graph-and-sequence-dynamic-programming" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py#L61"><code>pagerank_csr_par</code></a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py#L422"><code>dtw_batch_par</code> / <code>viterbi_batch_par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/diverse_suite.py#L138"><code>benchmarks/diverse_suite.py</code></a></p>
+<p><em>(CPU-only: irregular CSR scatter-gather and per-sequence dynamic-programming traceback buffers target CPU.)</em></p>
 <p>Three irregular CPU workloads from <a href="https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py"><code>examples/diverse_algorithms.py</code></a>
 (CSR sparse matrix-vector PageRank, batched Dynamic Time Warping, and batched
 log-space HMM Viterbi decoding) measured on both 32-core CPU (<code>suite-cpu32.json</code>)
@@ -3047,144 +3016,133 @@ and 24-core Colab EPYC (<code>colab-epyc24-diverse.json</code>).</p>
 </table>
 <hr />
 <h2 id="scientific-computing-numba-benchmark-suite-32-core-cpu">12. Scientific computing (Numba benchmark suite)<a class="headerlink" href="#scientific-computing-numba-benchmark-suite-32-core-cpu" title="Permanent link">&para;</a></h2>
-<p>Six classic scientific computing kernels from
-<a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/scientific_suite.py"><code>benchmarks/scientific_suite.py</code></a>
-timed against Numba (<code>@njit(parallel=True)</code> and 1T), NumPy, SciPy, PyTorch, and
-scikit-learn. On 32-core CPU, parallel Numba leads 4/6 while Parakeet leads
-Mandelbrot (<code>4.33 ms</code>) and EMA parallel affine scan (<code>17.66 ms</code>) and compiles
-<code>1.6–6.0×</code> faster; on 24-core Colab EPYC, Parakeet leads 4/6 (Mandelbrot,
-N-body, EMA, K-means).</p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/scientific_suite.py#L55"><code>black_scholes</code> / <code>mandelbrot</code> / <code>nbody</code> / <code>jacobi</code> / <code>ema</code> / <code>kmeans</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/scientific_suite.py#L384"><code>benchmarks/scientific_suite.py</code></a></p>
+<p>Six classic scientific computing kernels timed at identical shapes on both
+NVIDIA A100 GPU (<code>suite-a100-scibio.json</code>) and 32-core CPU
+(<code>modal-cpu32-scientific.json</code>) against <code>torch.compile</code>, JAX <code>jit</code>, Numba,
+NumPy, SciPy, PyTorch, and scikit-learn.</p>
 <figure>
-  <img alt="Black-Scholes option pricing on 32-core CPU" src="../assets/bench-sci-blackscholes-cpu32.svg" />
+  <img alt="Black-Scholes option pricing: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-sci-blackscholes-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 20.</strong> Black-Scholes European call pricing (2,000,000 float64 options, 32 cores). Parallel Numba leads (3.50 ms), followed by Parakeet NumPy (5.04 ms) and comprehension (5.66 ms).</figcaption>
+<figcaption><strong>Figure 20.</strong> Black-Scholes European call pricing (2,000,000 float64 options) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, <code>torch.compile</code> leads (0.114 ms), followed by Parakeet NumPy/comp/map (0.218–0.225 ms), ahead of JAX <code>jit</code> (0.278 ms) and PyTorch eager (0.629 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="Mandelbrot set on 32-core CPU" src="../assets/bench-sci-mandelbrot-cpu32.svg" />
+  <img alt="Mandelbrot set: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-sci-mandelbrot-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 21.</strong> Mandelbrot escape-time grid (1,024 × 1,024, 100 max iterations, 32 cores). Parakeet comprehension (4.33 ms) and <code>par</code> operators (4.37 ms) lead ahead of parallel Numba (6.94 ms).</figcaption>
+<figcaption><strong>Figure 21.</strong> Mandelbrot escape-time grid (1,024 × 1,024, 100 max iterations) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). Parakeet leads on both tiers: 0.180 ms on A100 (21.8× faster than JAX <code>jit</code> at 3.93 ms) and 4.33 ms on 32-core CPU (ahead of parallel Numba at 6.94 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="Direct N-body gravitational force on 32-core CPU" src="../assets/bench-sci-nbody-cpu32.svg" />
+  <img alt="Direct N-body gravitational force: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-sci-nbody-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 22.</strong> Direct N-body gravitational acceleration (4,096 bodies, 16.8M pairs, 32 cores). Parallel Numba leads (2.18 ms), followed by Parakeet <code>par</code> operators (3.36 ms).</figcaption>
+<figcaption><strong>Figure 22.</strong> Direct N-body gravitational acceleration (4,096 bodies, 16.8M pairs) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, JAX (0.402 ms) and <code>torch.compile</code> (0.431 ms) lead ahead of Parakeet <code>par.parfor</code> (1.88 ms); on CPU, Numba (2.18 ms) leads ahead of Parakeet (3.36 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="2D 5-point Jacobi stencil on 32-core CPU" src="../assets/bench-sci-jacobi-cpu32.svg" />
+  <img alt="2D 5-point Jacobi stencil: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-sci-jacobi-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 23.</strong> 2D 5-point Jacobi PDE stencil (1,024 × 1,024 grid, 20 steps, 32 cores). Parallel Numba leads (2.14 ms); Parakeet <code>par</code> operators (9.48 ms) beat NumPy (30.45 ms) and PyTorch <code>conv2d</code> (40.72 ms).</figcaption>
+<figcaption><strong>Figure 23.</strong> 2D 5-point Jacobi PDE stencil (1,024 × 1,024 grid, 20 steps) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, <code>torch.compile</code> leads (0.249 ms), followed by Parakeet comprehension (0.705 ms) and NumPy (0.838 ms), 2.3–2.7× faster than JAX <code>jit</code> (1.93 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="Exponential moving average parallel scan on 32-core CPU" src="../assets/bench-sci-ema-cpu32.svg" />
+  <img alt="Exponential moving average parallel scan: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-sci-ema-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 24.</strong> Exponential moving average (10,000,000 float32 samples, 32 cores). Parakeet's chunkwise parallel affine scan leads (17.66 ms), ahead of Numba 1T (31.64 ms) and SciPy <code>lfilter</code> (76.06 ms).</figcaption>
+<figcaption><strong>Figure 24.</strong> Exponential moving average (10,000,000 float32 samples) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, JAX <code>associative_scan</code> leads (0.720 ms), followed by Parakeet <code>par.scan</code> (1.41 ms); on CPU, Parakeet's chunkwise parallel scan leads (17.66 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="K-means Lloyd iteration on 32-core CPU" src="../assets/bench-sci-kmeans-cpu32.svg" />
+  <img alt="K-means Lloyd iteration: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-sci-kmeans-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 25.</strong> K-means Lloyd step (200,000 × 32 points, K = 64 centroids, 32 cores). Parallel Numba leads (10.69 ms), followed by Parakeet NumPy (16.62 ms) and scikit-learn (63.19 ms).</figcaption>
+<figcaption><strong>Figure 25.</strong> K-means Lloyd step (200,000 × 32 points, K = 64 centroids) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, <code>torch.compile</code> (0.353 ms) and JAX (0.863 ms) lead ahead of Parakeet (3.70 ms); on CPU, Numba (10.69 ms) leads ahead of Parakeet (16.62 ms) and scikit-learn (63.19 ms).</figcaption>
 </figure>
 <table>
 <thead>
 <tr>
-<th>Workload (32-core CPU)</th>
-<th style="text-align: right;">Parakeet (best)</th>
-<th style="text-align: right;">Parakeet (secondary style)</th>
-<th style="text-align: right;">Numba (parallel / 1T)</th>
-<th style="text-align: right;">Other baselines</th>
+<th>Workload (matched shape)</th>
+<th style="text-align: right;">A100 GPU (Parakeet / fastest comparator)</th>
+<th style="text-align: right;">32-core CPU (Parakeet / fastest comparator)</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>Black-Scholes (<code>2M</code> float64)</td>
-<td style="text-align: right;">5.04 ms (NumPy)</td>
-<td style="text-align: right;">5.66 ms (comp)</td>
-<td style="text-align: right;"><strong>3.50 ms</strong> / 102.8 ms</td>
-<td style="text-align: right;">NumPy <code>138.1 ms</code>; PyTorch <code>1,464 ms</code></td>
+<td style="text-align: right;">0.218 ms / <strong>0.114 ms</strong> (<code>torch.compile</code>); JAX <code>0.278</code></td>
+<td style="text-align: right;">5.04 ms / <strong>3.50 ms</strong> (Numba); NumPy <code>138.1</code></td>
 </tr>
 <tr>
 <td>Mandelbrot (<code>1,024²</code>, 100 iters)</td>
-<td style="text-align: right;"><strong>4.33 ms</strong> (comp)</td>
-<td style="text-align: right;">4.37 ms (<code>par.*</code>) / 97.91 ms (1T)</td>
-<td style="text-align: right;">6.94 ms / 93.93 ms</td>
-<td style="text-align: right;">NumPy <code>719.9 ms</code></td>
+<td style="text-align: right;"><strong>0.180 ms</strong> / 3.93 ms (JAX <code>jit</code>)</td>
+<td style="text-align: right;"><strong>4.33 ms</strong> / 6.94 ms (Numba)</td>
 </tr>
 <tr>
 <td>Direct N-body (<code>4,096</code> bodies)</td>
-<td style="text-align: right;">3.36 ms (<code>par.*</code>)</td>
-<td style="text-align: right;">23.99 ms (NumPy)</td>
-<td style="text-align: right;"><strong>2.18 ms</strong></td>
-<td style="text-align: right;">PyTorch <code>373.5 ms</code>; NumPy <code>1,175 ms</code></td>
+<td style="text-align: right;">1.88 ms / <strong>0.402 ms</strong> (JAX); <code>torch.compile</code> <code>0.431</code></td>
+<td style="text-align: right;">3.36 ms / <strong>2.18 ms</strong> (Numba)</td>
 </tr>
 <tr>
 <td>2D Jacobi stencil (<code>1,024²</code>, 20 steps)</td>
-<td style="text-align: right;">9.48 ms (<code>par.*</code>)</td>
-<td style="text-align: right;">17.34 ms (NumPy)</td>
-<td style="text-align: right;"><strong>2.14 ms</strong></td>
-<td style="text-align: right;">NumPy <code>30.45 ms</code>; PyTorch <code>40.72 ms</code></td>
+<td style="text-align: right;">0.705 ms / <strong>0.249 ms</strong> (<code>torch.compile</code>); JAX <code>1.93</code></td>
+<td style="text-align: right;">9.48 ms / <strong>2.14 ms</strong> (Numba)</td>
 </tr>
 <tr>
 <td>EMA scan (<code>10M</code> float32)</td>
-<td style="text-align: right;"><strong>17.66 ms</strong> (parallel scan)</td>
-<td style="text-align: right;">38.63 ms (1T)</td>
-<td style="text-align: right;">31.64 ms (1T)</td>
-<td style="text-align: right;">SciPy <code>lfilter</code> <code>76.06 ms</code></td>
+<td style="text-align: right;">1.41 ms / <strong>0.720 ms</strong> (JAX <code>associative_scan</code>)</td>
+<td style="text-align: right;"><strong>17.66 ms</strong> / 31.64 ms (Numba 1T)</td>
 </tr>
 <tr>
 <td>K-means Lloyd (<code>200K × 32</code>, <code>K=64</code>)</td>
-<td style="text-align: right;">16.62 ms (NumPy)</td>
-<td style="text-align: right;">-</td>
-<td style="text-align: right;"><strong>10.69 ms</strong></td>
-<td style="text-align: right;">scikit-learn <code>63.19 ms</code>; NumPy <code>180.3 ms</code></td>
+<td style="text-align: right;">3.70 ms / <strong>0.353 ms</strong> (<code>torch.compile</code>); JAX <code>0.863</code></td>
+<td style="text-align: right;">16.62 ms / <strong>10.69 ms</strong> (Numba)</td>
 </tr>
 </tbody>
 </table>
 <hr />
 <h2 id="bioinformatics-and-structural-biology-32-core-cpu">13. Bioinformatics and structural biology<a class="headerlink" href="#bioinformatics-and-structural-biology-32-core-cpu" title="Permanent link">&para;</a></h2>
-<p>Comparing both idiomatic Python implementations and optimized Parakeet kernels
-against C/C++/Cython genomics and cheminformatics libraries (<code>rapidfuzz</code>,
-<code>edlib</code>, <code>parasail</code>, <code>Biopython</code>, <code>Biotite</code>, <code>RDKit</code>, <code>minimap2</code>, <code>salmon</code>) as
-well as Numba, PyTorch, SciPy, and NumPy. See <a href="../bioinformatics/">Bioinformatics</a>
-for side-by-side source code.</p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py#L192"><code>myers</code> / <code>gotoh</code> / <code>kabsch_rmsd</code></a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py#L128"><code>tanimoto</code> / <code>single_pass_pileup</code></a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py#L85"><code>dihedral_backbone</code> / <code>contact_map</code> / <code>fastq_kmers</code> / <code>rnaseq_quant</code></a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py#L226"><code>stream_map_long_reads</code></a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py#L698"><code>run_isovar_parakeet</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/bio_head_to_head.py#L144"><code>benchmarks/bio_head_to_head.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/isovar_bench.py"><code>benchmarks/isovar_bench.py</code></a></p>
+<p>Comparing idiomatic Python and compiled Parakeet kernels against C/C++/Cython
+genomics and cheminformatics libraries (<code>rapidfuzz</code>, <code>edlib</code>, <code>parasail</code>,
+<code>Biopython</code>, <code>Biotite</code>, <code>RDKit</code>, <code>minimap2</code>, <code>salmon</code>) as well as Numba,
+PyTorch, JAX, SciPy, and NumPy. Data-parallel workloads that run natively on
+CUDA (<code>tanimoto</code>, <code>bam_pileup</code>, <code>ramachandran</code>, <code>contact_map</code>) are plotted as
+combined NVIDIA A100 GPU + CPU charts; workloads relying on per-thread
+temporary scratch arrays, ragged byte streams, or dynamic k-mer hash tables
+(<code>myers</code>, <code>gotoh</code>, <code>kabsch</code>, <code>patro</code>, <code>fastq</code>, <code>rnaseq</code>, <code>isovar</code>) currently
+run CPU-only. See <a href="../bioinformatics/">Bioinformatics</a> for side-by-side code.</p>
 <figure>
   <img alt="Myers 64-bit edit distance latency on 32-core CPU" src="../assets/bench-bio-myers-cpu32.svg" />
 <br />
-<figcaption><strong>Figure 26.</strong> Exact Levenshtein edit distance (1,000 × 256 bp, 32 cores). Parallel Numba Myers leads (0.273 ms), followed by Parakeet Myers (0.921 ms), C++ <code>rapidfuzz</code> (5.80 ms), and <code>edlib</code> (8.12 ms). On 24-core EPYC, Parakeet Myers leads (0.645 ms).</figcaption>
+<figcaption><strong>Figure 26.</strong> Exact Levenshtein edit distance (1,000 × 256 bp, CPU-only: per-sequence 256-entry bit-vector table allocates inside <code>parfor</code>). Parallel Numba Myers leads (0.273 ms), followed by Parakeet Myers (0.921 ms), C++ <code>rapidfuzz</code> (5.80 ms), and <code>edlib</code> (8.12 ms). On 24-core EPYC, Parakeet Myers leads (0.645 ms).</figcaption>
 </figure>
 <figure>
   <img alt="Affine-gap Gotoh alignment latency on 32-core CPU" src="../assets/bench-bio-gotoh-cpu32.svg" />
 <br />
-<figcaption><strong>Figure 27.</strong> Affine-gap Gotoh global alignment (200 × 128 bp, 32 cores). Score-only Numba leads (0.762 ms), followed by Parakeet score-only (1.31 ms) and full traceback (1.91 ms), ahead of <code>parasail</code> (13.86 ms), Biopython (16.93 ms), and Biotite (25.69 ms).</figcaption>
+<figcaption><strong>Figure 27.</strong> Affine-gap Gotoh global alignment (200 × 128 bp, CPU-only: per-pair DP traceback buffers allocate inside <code>parfor</code>). Score-only Numba leads (0.762 ms), followed by Parakeet score-only (1.31 ms) and full traceback (1.91 ms), ahead of <code>parasail</code> (13.86 ms), Biopython (16.93 ms), and Biotite (25.69 ms).</figcaption>
 </figure>
 <figure>
   <img alt="SSHash long-read RNA mapping latency on 32-core CPU" src="../assets/bench-bio-rna-cpu32.svg" />
 <br />
-<figcaption><strong>Figure 28.</strong> Long-read RNA mapping (1.57 Mbp across 30 isoforms, 32 cores). Parakeet SSHash k-mer pseudoalignment reaches 955 Mbp/s (1.64 ms), contrasted against full splice-aware alignment in <code>minimap2</code> (119.1 ms MT).</figcaption>
+<figcaption><strong>Figure 28.</strong> Long-read RNA mapping (1.57 Mbp across 30 isoforms, CPU-only: ragged reads and SSHash k-mer table). Parakeet SSHash k-mer pseudoalignment reaches 955 Mbp/s (1.64 ms), contrasted against full splice-aware alignment in <code>minimap2</code> (119.1 ms MT).</figcaption>
 </figure>
 <figure>
-  <img alt="2048-bit Tanimoto 1-NN search latency on 32-core CPU" src="../assets/bench-bio-tanimoto-cpu32.svg" />
+  <img alt="2048-bit Tanimoto 1-NN search: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-bio-tanimoto-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 29.</strong> 2048-bit Morgan fingerprint Tanimoto 1-NN search (256 × 8,192 compounds, 32 cores). Parallel Numba leads (2.37 ms); Parakeet tiled (34.49 ms; 7.04 ms on 24-core EPYC) beats C++ RDKit (332.2 ms) and SciPy <code>cdist</code> (8,614 ms).</figcaption>
+<figcaption><strong>Figure 29.</strong> 2048-bit Morgan fingerprint Tanimoto 1-NN search (256 × 8,192 compounds) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, <code>torch.compile</code> float32 GEMM leads (0.896 ms), followed by Parakeet bit-packed tiled popcount (5.05 ms, zero N×M buffer); on CPU, Numba leads (2.37 ms) ahead of Parakeet (34.49 ms; 7.04 ms on EPYC), C++ RDKit (332.2 ms), and SciPy (8,614 ms).</figcaption>
 </figure>
 <figure>
   <img alt="Batched Kabsch 3D protein RMSD latency on 32-core CPU" src="../assets/bench-bio-kabsch-cpu32.svg" />
 <br />
-<figcaption><strong>Figure 30.</strong> Batched Kabsch 3D protein superposition and RMSD (2,000 × 128 CA atoms, 32 cores). Parakeet comprehension leads (1.33 ms), ahead of PyTorch SVD (8.80 ms), NumPy (33.16 ms), and Biotite (33.22 ms).</figcaption>
+<figcaption><strong>Figure 30.</strong> Batched Kabsch 3D protein superposition and RMSD (2,000 × 128 CA atoms, CPU-only for Parakeet due to per-protein 3×3 scratch allocation; PyTorch GPU batched SVD runs in 2.90 ms on A100). On 32-core CPU, Parakeet comprehension leads (1.33 ms), ahead of PyTorch SVD (8.80 ms), NumPy (33.16 ms), and Biotite (33.22 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="6-channel BAM pileup latency on 32-core CPU" src="../assets/bench-bio-pileup-cpu32.svg" />
+  <img alt="6-channel BAM pileup: NVIDIA A100 GPU vs 32-core CPU" src="../assets/bench-bio-pileup-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 31.</strong> Single-pass 6-channel BAM alignment pileup (2,000,000 alignments, 32 cores). Single-threaded Numba leads (9.53 ms), followed by Parakeet 1T scatter (25.61 ms), ahead of PyTorch (42.46 ms) and NumPy (49.41 ms).</figcaption>
+<figcaption><strong>Figure 31.</strong> Single-pass 6-channel BAM alignment pileup (2,000,000 alignments) on NVIDIA A100 GPU (top) vs. 32-core CPU (bottom). On A100, PyTorch <code>scatter_add</code> leads (1.02 ms) vs. Parakeet atomic scatter (36.21 ms); on CPU, Numba 1T leads (9.53 ms), followed by Parakeet 1T scatter (25.61 ms), ahead of PyTorch (42.46 ms) and NumPy (49.41 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="Protein backbone Ramachandran dihedrals on 24-core EPYC" src="../assets/bench-bio-ramachandran-epyc24.svg" />
+  <img alt="Protein backbone Ramachandran dihedrals: NVIDIA A100 GPU vs 24-core EPYC" src="../assets/bench-bio-ramachandran-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 32.</strong> Protein backbone Ramachandran dihedral angles (500 proteins × 256 residues, 24-core Colab EPYC). Parallel Numba leads (0.591 ms); Parakeet comprehension (1.01 ms) runs 10.1× faster than PyTorch (10.18 ms) and 34× faster than NumPy (34.40 ms).</figcaption>
+<figcaption><strong>Figure 32.</strong> Protein backbone Ramachandran dihedral angles (500 proteins × 256 residues) on NVIDIA A100 GPU (top) vs. 24-core Colab EPYC (bottom). On A100, <code>torch.compile</code> (0.136 ms) and JAX <code>jit</code> (0.328 ms) lead, followed by Parakeet <code>par.parfor</code> (0.459 ms) and NumPy (0.610 ms); on CPU, Numba leads (0.591 ms), followed by Parakeet comprehension (1.01 ms).</figcaption>
 </figure>
 <figure>
-  <img alt="Protein C-alpha contact map on 24-core EPYC" src="../assets/bench-bio-contact-epyc24.svg" />
+  <img alt="Protein C-alpha contact map: NVIDIA A100 GPU vs 24-core EPYC" src="../assets/bench-bio-contact-gpu-cpu.svg" />
 <br />
-<figcaption><strong>Figure 33.</strong> Protein C-alpha contact map (4,096 atoms, d &lt; 8 Å, 24-core Colab EPYC). Parakeet's 3D cell list leads (0.925 ms), followed by its 4-line filtered triangular comprehension (2.01 ms) and parallel Numba (2.89 ms), ahead of SciPy <code>cKDTree</code> (6.05 ms) and Biotite (7.39 ms).</figcaption>
+<figcaption><strong>Figure 33.</strong> Protein C-alpha contact map (4,096 atoms, d &lt; 8 Å) on NVIDIA A100 GPU (top) vs. 24-core Colab EPYC (bottom). On A100, PyTorch <code>cdist + nonzero</code> leads (1.01 ms), followed by Parakeet filtered comprehension (3.02 ms); on CPU, Parakeet's 3D cell list leads (0.925 ms), followed by its 4-line comprehension (2.01 ms) and Numba (2.89 ms).</figcaption>
 </figure>
 <figure>
   <img alt="FASTQ quality filter and canonical 21-mer counting on 24-core EPYC" src="../assets/bench-bio-fastq-epyc24.svg" />
@@ -3293,6 +3251,8 @@ for side-by-side source code.</p>
 </table>
 <hr />
 <h2 id="tabular-pandas-and-idiomatic-python-styles">14. Tabular / pandas and idiomatic Python styles<a class="headerlink" href="#tabular-pandas-and-idiomatic-python-styles" title="Permanent link">&para;</a></h2>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py"><code>parakeet/pandas.py</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/pandas_suite.py#L289"><code>benchmarks/pandas_suite.py</code></a></p>
+<p><em>(CPU-only: Arrow C Data Interface tables, variable-length string columns, and DataFrame joins run on CPU.)</em></p>
 <p>Measured across 11 workloads in <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/pandas_suite.py"><code>benchmarks/pandas_suite.py</code></a>
 on both a <strong>24-core Colab AMD EPYC 7B13</strong> (<code>pandas 2.2.3</code>) and an <strong>Apple M1
 Pro</strong> (10 cores, <code>pandas 2.3.3</code>). Eager <code>pandas</code> leads on two-key GroupBy via
@@ -3438,15 +3398,22 @@ thanks to rank/dtype specialization.</p>
 <h3 id="running-the-unified-benchmark-suite">Running the unified benchmark suite<a class="headerlink" href="#running-the-unified-benchmark-suite" title="Permanent link">&para;</a></h3>
 <p>Both hardware tiers (<code>--scale suite</code>) can be reproduced end-to-end from a
 single command on either <strong>Google Colab</strong> or <strong>Modal</strong>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Google Colab (A100 GPU or 24-core EPYC CPU via runplz):</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nv">PK_BENCH_MODE</span><span class="o">=</span>gpu<span class="w"> </span>runplz<span class="w"> </span>colab<span class="w"> </span>tools/colab_full_bench.py
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nv">PK_BENCH_MODE</span><span class="o">=</span>cpu<span class="w"> </span><span class="nv">PK_COLAB_TPU</span><span class="o">=</span>v5e1<span class="w"> </span>runplz<span class="w"> </span>colab<span class="w"> </span>tools/colab_full_bench.py
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="c1"># Modal (runs NVIDIA A100 GPU and 32-core CPU in parallel at exact matched shapes):</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>modal<span class="w"> </span>run<span class="w"> </span>tools/modal_suite_bench.py<span class="w"> </span>--out-dir<span class="w"> </span>/tmp/pk-unified-suite
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># List all registered benchmarks and their GPU/CPU support:</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>python<span class="w"> </span>-m<span class="w"> </span>benchmarks<span class="w"> </span>--list
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c1"># Google Colab (A100 GPU or 24-core EPYC CPU via runplz; select subsets with PARAKEET_BENCHMARKS):</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nv">PARAKEET_BENCH_MODE</span><span class="o">=</span>gpu<span class="w"> </span><span class="nv">PARAKEET_BENCHMARKS</span><span class="o">=</span>array,diverse,nanogpt<span class="w"> </span>runplz<span class="w"> </span>colab<span class="w"> </span>tools/colab_full_bench.py
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="nv">PARAKEET_BENCH_MODE</span><span class="o">=</span>cpu<span class="w"> </span><span class="nv">PARAKEET_COLAB_TPU</span><span class="o">=</span>v5e1<span class="w"> </span>runplz<span class="w"> </span>colab<span class="w"> </span>tools/colab_full_bench.py
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="c1"># Regenerate all SVG figures from committed raw JSONs:</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>python<span class="w"> </span>tools/gen_benchmark_figures.py
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="c1"># Modal (runs NVIDIA A100 GPU and 32-core CPU in parallel at exact matched shapes):</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>modal<span class="w"> </span>run<span class="w"> </span>tools/modal_suite_bench.py<span class="w"> </span>--benchmarks<span class="w"> </span>array,diverse,nanogpt<span class="w"> </span>--out-dir<span class="w"> </span>/tmp/parakeet-unified-suite
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>modal<span class="w"> </span>run<span class="w"> </span>tools/modal_suite_bench.py<span class="w"> </span>--benchmarks<span class="w"> </span>bio,scientific<span class="w"> </span>--out-dir<span class="w"> </span>/tmp/parakeet-scibio
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="c1"># Real NVIDIA GPU CUDA pytest suite on Modal:</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>modal<span class="w"> </span>run<span class="w"> </span>tools/modal_cuda_test.py
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="c1"># Regenerate all SVG figures from committed raw JSONs:</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>python<span class="w"> </span>tools/gen_benchmark_figures.py
 </code></pre></div>
 <h3 id="environments-and-fairness-notes">Environments and fairness notes<a class="headerlink" href="#environments-and-fairness-notes" title="Permanent link">&para;</a></h3>
 <ul>
@@ -3482,6 +3449,7 @@ single command on either <strong>Google Colab</strong> or <strong>Modal</strong>
 <ul>
 <li><strong>Unified <code>--scale suite</code> (matched GPU + CPU shapes, &gt;10 ms fastest GPU):</strong>
   <a href="../assets/suite-a100.json">NVIDIA A100 (<code>suite-a100.json</code>)</a> ·
+  <a href="../assets/suite-a100-scibio.json">NVIDIA A100 scientific &amp; bio (<code>suite-a100-scibio.json</code>)</a> ·
   <a href="../assets/suite-cpu32.json">32-core CPU (<code>suite-cpu32.json</code>)</a></li>
 <li><strong>Additional A100 runs:</strong>
   <a href="../assets/colab-a100-nanogpt-compilers.json">PTX vs. NVRTC vs. nvcc</a> ·

@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1260-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.26.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.26.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#benchmark-suite-tooling-benchmarksregistrypy-benchmarksharnesspy-benchmarks__main__py-benchmarksreadmemd-toolsmodal_suite_benchpy-toolscolab_full_benchpy-toolsmodal_cuda_testpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmark suite &amp; tooling (benchmarks/registry.py, benchmarks/harness.py, benchmarks/__main__.py, benchmarks/README.md, tools/modal_suite_bench.py, tools/colab_full_bench.py, tools/modal_cuda_test.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1250-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2476,6 +2504,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1260-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.26.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.26.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#benchmark-suite-tooling-benchmarksregistrypy-benchmarksharnesspy-benchmarks__main__py-benchmarksreadmemd-toolsmodal_suite_benchpy-toolscolab_full_benchpy-toolsmodal_cuda_testpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmark suite &amp; tooling (benchmarks/registry.py, benchmarks/harness.py, benchmarks/__main__.py, benchmarks/README.md, tools/modal_suite_bench.py, tools/colab_full_bench.py, tools/modal_cuda_test.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1250-november-30-2026" class="md-nav__link">
@@ -3566,6 +3622,46 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1260-november-30-2026">1.26.0 (November 30, 2026)<a class="headerlink" href="#1260-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Unified and reorganized the benchmark suite behind a declarative registry and
+CLI, added GPU execution to scientific and bioinformatics benchmarks on NVIDIA
+A100, standardized all benchmark figures onto horizontal median bars with
+replicate dots, separated PTX compile time from warmed runtime in a two-panel
+chart, added source links to every benchmark section, and replaced user-facing
+<code>PK_*</code> / <code>pk-*</code> names with <code>PARAKEET_*</code> / <code>parakeet-*</code>.</p>
+<h3 id="benchmark-suite-tooling-benchmarksregistrypy-benchmarksharnesspy-benchmarks__main__py-benchmarksreadmemd-toolsmodal_suite_benchpy-toolscolab_full_benchpy-toolsmodal_cuda_testpy">Benchmark suite &amp; tooling (<code>benchmarks/registry.py</code>, <code>benchmarks/harness.py</code>, <code>benchmarks/__main__.py</code>, <code>benchmarks/README.md</code>, <code>tools/modal_suite_bench.py</code>, <code>tools/colab_full_bench.py</code>, <code>tools/modal_cuda_test.py</code>)<a class="headerlink" href="#benchmark-suite-tooling-benchmarksregistrypy-benchmarksharnesspy-benchmarks__main__py-benchmarksreadmemd-toolsmodal_suite_benchpy-toolscolab_full_benchpy-toolsmodal_cuda_testpy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Central benchmark registry &amp; CLI (<code>benchmarks/registry.py</code>, <code>benchmarks/harness.py</code>, <code>benchmarks/__main__.py</code>):</strong>
+  Added a declarative registry of all 14 benchmark sections (device support,
+  explicit CPU-only reasons, AST-verified GitHub source links for both Parakeet
+  kernels and comparators), a shared timing/provenance harness, and
+  <code>python -m benchmarks --list</code> / <code>--benchmarks ... --device cpu|cuda</code>.</li>
+<li><strong>Unified Modal &amp; <code>runplz</code> Colab launchers + real GPU CUDA pytest (<code>tools/modal_suite_bench.py</code>, <code>tools/colab_full_bench.py</code>, <code>tools/modal_cuda_test.py</code>):</strong>
+  Both Modal and <code>runplz</code> Colab runners now delegate to <code>python -m benchmarks</code>
+  with selectable benchmark subsets (<code>--benchmarks</code> / <code>PARAKEET_BENCHMARKS</code>,
+  including <code>cuda_compilers</code>, <code>bio</code>, and <code>scientific</code>). Added
+  <code>tools/modal_cuda_test.py</code> for running the real NVIDIA GPU CUDA pytest suite
+  (<code>PARAKEET_CUDA_SIMULATE=0</code>) on Modal hardware.</li>
+<li><strong>GPU scientific &amp; bioinformatics benchmarks (<code>benchmarks/scientific_suite.py</code>, <code>benchmarks/bio_head_to_head.py</code>, <code>docs/assets/suite-a100-scibio.json</code>):</strong>
+  Added <code>--device cuda</code> (<code>run_gpu</code>) covering all 6 scientific workloads and
+  GPU-capable bioinformatics/structural biology workloads (<code>tanimoto</code>,
+  <code>bam_pileup</code>, <code>ramachandran</code>, <code>contact_map</code>) at CPU-matched shapes on NVIDIA
+  A100 (e.g., Mandelbrot <code>0.180 ms</code> vs. JAX <code>3.93 ms</code>; Black-Scholes <code>0.218 ms</code>
+  vs. JAX <code>0.278 ms</code>; Ramachandran <code>0.459 ms</code>).</li>
+<li><strong>Standardized horizontal bar + replicate-dot charts &amp; two-panel PTX chart (<code>tools/gen_benchmark_figures.py</code>, <code>docs/release-benchmarks.md</code>):</strong>
+  Upgraded all combined GPU/CPU charts (keeping GPU top and CPU bottom in the
+  same plot separated by the dashed divider) to Section 13's rounded horizontal
+  median-bar + overlaid replicate-dots style, converted Figure 12 into a
+  two-panel side-by-side <strong>Cold Compile Time (s) vs. Warmed Step Runtime (ms)</strong>
+  chart for NVRTC / <code>nvcc -O3</code> / direct PTX, added direct source links under
+  every section (1-14), removed the redundant intro ToC and filler phrasing,
+  and renamed <code>"Parakeet (manual GEMV)"</code> to <code>"Parakeet (closed-form grad)"</code>.</li>
+<li><strong>Naming cleanup &amp; tests (<code>benchmarks/release_comparison.py</code>, <code>tools/colab_*.py</code>, <code>tests/test_benchmark_symmetry.py</code>):</strong>
+  Replaced all user-facing <code>PK_*</code> environment variables, <code>/tmp/pk-*</code> paths, and
+  <code>pk-*</code> benchmark method IDs with <code>PARAKEET_*</code> / <code>/tmp/parakeet-*</code> /
+  <code>parakeet-*</code>, with regression tests verifying source links, CLI listing, and
+  naming hygiene.</li>
+</ul>
 <h2 id="1250-november-30-2026">1.25.0 (November 30, 2026)<a class="headerlink" href="#1250-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>CUDA Phase 2 kernel acceleration: opt-in &gt;48 KiB dynamic shared memory, 3-stage
 <code>BK=32</code> <code>cp.async.cg</code> + XOR-swizzled TF32 Tensor Core GEMMs, vectorized <code>float2</code>
