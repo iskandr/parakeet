@@ -1,20 +1,28 @@
-"""Comprehensive Colab benchmark launcher for NVIDIA A100 GPU and high-core CPU.
+"""Unified Colab benchmark suite for NVIDIA A100 GPU and 24-core AMD EPYC CPU.
+
+Every GPU problem is calibrated (``--scale suite``) so even the fastest GPU
+comparator runs > 10 ms, and every shared GPU+CPU workload runs at the exact
+same problem shape on both hardware tiers before merging into one
+provenance-tracked JSON per tier (``colab-a100-suite.json`` /
+``colab-epyc24-suite.json``).
 
 Usage::
 
-    # NVIDIA A100 GPU suite (release + large + nanoGPT + PTX/NVRTC/nvcc + gallery + pairwise fold)
-    PK_BENCH_MODE=gpu PK_COLAB_GPU=A100 runplz colab tools/colab_full_bench.py
+    # 1. Full unified NVIDIA A100 GPU suite (>10 ms calibrated sizes)
+    PK_BENCH_MODE=gpu PK_COLAB_GPU=A100 runplz --outputs-dir /tmp/pk-a100-suite colab tools/colab_full_bench.py
 
-    # High-core CPU suite on Colab TPU v5e host (up to 32 threads: release_comparison + bio + trees)
-    PK_BENCH_MODE=cpu PK_COLAB_TPU=v5e1 runplz colab tools/colab_full_bench.py
+    # 2. Full unified 24-core Colab AMD EPYC CPU suite (matched shapes + CPU suites)
+    PK_BENCH_MODE=cpu PK_COLAB_TPU=v5e1 runplz --outputs-dir /tmp/pk-epyc-suite colab tools/colab_full_bench.py
 """
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
 import sys
+from datetime import UTC, datetime
 
 from runplz import App, ColabConfig, Image
 
@@ -37,6 +45,30 @@ def _run(cmd, *, cwd, env, label, allow_fail=False):
       raise subprocess.CalledProcessError(p.returncode, cmd)
 
 
+def _git_sha(repo: pathlib.Path) -> str:
+  try:
+    return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True).strip()
+  except Exception:  # noqa: BLE001
+    return "unknown"
+
+
+def _merge_release_providers(files: list[pathlib.Path]) -> dict | None:
+  merged: dict | None = None
+  for p in files:
+    if not p.exists():
+      continue
+    d = json.loads(p.read_text())
+    if merged is None:
+      merged = dict(d)
+      merged["rows"] = list(d.get("rows", []))
+      merged["providers"] = [p.stem]
+    else:
+      merged["rows"].extend(d.get("rows", []))
+      merged["providers"].append(p.stem)
+      merged.setdefault("packages", {}).update(d.get("packages", {}))
+  return merged
+
+
 @app.function(image=image, gpu=GPU, timeout=60 * 60)
 def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
   repo = pathlib.Path(__file__).resolve().parents[1]
@@ -44,10 +76,15 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
   out.mkdir(parents=True, exist_ok=True)
   py = sys.executable
   env = dict(os.environ, PYTHONPATH=str(repo))
-  only = {s.strip() for s in stages.split(",") if s.strip()}
+  default_stages = (
+    {"suite_array", "suite_diverse", "suite_nanogpt"}
+    if mode == "gpu"
+    else {"suite_cpu", "suite_diverse", "trees", "scientific", "bio", "pandas"}
+  )
+  only = {s.strip() for s in stages.split(",") if s.strip()} if stages.strip() else default_stages
 
   def want(name: str) -> bool:
-    return not only or name in only
+    return name in only
 
   _run(
     [
@@ -70,6 +107,77 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
       label="install_gpu_baselines",
       allow_fail=True,
     )
+
+    if want("suite_array"):
+      prov_files = []
+      for prov in ("array", "torch", "jax", "faiss", "keops"):
+        pf = out / f"gpu_suite_tf32_{prov}.json"
+        prov_files.append(pf)
+        _run(
+          [
+            py,
+            "-m",
+            "benchmarks.release_comparison",
+            prov,
+            str(pf),
+            "--scale",
+            "suite",
+            "--tensor-cores",
+            "--repeats",
+            "11",
+          ],
+          cwd=repo,
+          env=env,
+          label=f"suite_tf32_{prov}",
+          allow_fail=True,
+        )
+      merged_arr = _merge_release_providers(prov_files)
+      if merged_arr is not None:
+        (out / "gpu_suite_array.json").write_text(json.dumps(merged_arr, indent=2) + "\n")
+
+    if want("suite_diverse"):
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.diverse_suite",
+          "--gpu",
+          "--scale",
+          "suite",
+          "--repeats",
+          "7",
+          "--json",
+          str(out / "gpu_suite_diverse.json"),
+        ],
+        cwd=repo,
+        env=env,
+        label="gpu_suite_diverse",
+        allow_fail=True,
+      )
+
+    if want("suite_nanogpt"):
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.nanogpt_bench",
+          "--device",
+          "cuda",
+          "--no-mapped",
+          "--no-host-adam",
+          "--configs",
+          "medium",
+          "large",
+          "--steps",
+          "15",
+          "--output",
+          str(out / "gpu_suite_nanogpt.json"),
+        ],
+        cwd=repo,
+        env=env,
+        label="gpu_suite_nanogpt",
+        allow_fail=True,
+      )
 
     if want("release_fp32"):
       for prov in ("array", "torch", "jax", "faiss", "keops"):
@@ -262,6 +370,65 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
       allow_fail=True,
     )
 
+    if want("suite_cpu"):
+      cpu_env = dict(
+        env,
+        JAX_PLATFORMS="cpu",
+        PARAKEET_NUM_THREADS=str(eff_threads),
+        OMP_NUM_THREADS=str(eff_threads),
+      )
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.release_comparison",
+          "cpu",
+          str(out / f"cpu_{eff_threads}t_suite_array.json"),
+          "--scale",
+          "suite",
+          "--threads",
+          str(eff_threads),
+          "--all-tasks",
+          "--repeats",
+          "5",
+        ],
+        cwd=repo,
+        env=cpu_env,
+        label=f"cpu_{eff_threads}t_suite_array",
+        allow_fail=True,
+      )
+
+    if want("suite_diverse"):
+      div_cache = pathlib.Path("/tmp/parakeet-cache-diverse-suite")
+      if div_cache.exists():
+        import shutil
+
+        shutil.rmtree(div_cache, ignore_errors=True)
+      div_env = dict(
+        env,
+        JAX_PLATFORMS="cpu",
+        PARAKEET_NUM_THREADS=str(eff_threads),
+        OMP_NUM_THREADS=str(eff_threads),
+        PARAKEET_CACHE_DIR=str(div_cache),
+      )
+      _run(
+        [
+          py,
+          "-m",
+          "benchmarks.diverse_suite",
+          "--scale",
+          "suite",
+          "--repeats",
+          "5",
+          "--json",
+          str(out / f"cpu_{eff_threads}t_suite_diverse.json"),
+        ],
+        cwd=repo,
+        env=div_env,
+        label=f"cpu_{eff_threads}t_suite_diverse",
+        allow_fail=True,
+      )
+
     if want("release_cpu"):
       _run(
         [
@@ -419,6 +586,39 @@ def run_suite(mode: str = "gpu", threads: int = 32, stages: str = ""):
         label=f"cpu_{eff_threads}t_diverse",
         allow_fail=True,
       )
+
+  # Write one unified provenance-tracked suite manifest merging completed stages
+  suite_bundle: dict = {
+    "mode": mode,
+    "scale": "suite",
+    "git_sha": _git_sha(repo),
+    "timestamp_utc": datetime.now(UTC).isoformat(),
+    "stages": {},
+  }
+  stage_map = (
+    {
+      "array": out / "gpu_suite_array.json",
+      "diverse": out / "gpu_suite_diverse.json",
+      "nanogpt": out / "gpu_suite_nanogpt.json",
+    }
+    if mode == "gpu"
+    else {
+      "array": out / f"cpu_{min(threads, os.cpu_count() or threads)}t_suite_array.json",
+      "diverse": out / f"cpu_{min(threads, os.cpu_count() or threads)}t_suite_diverse.json",
+      "trees": out / f"cpu_{min(threads, os.cpu_count() or threads)}t_trees.json",
+      "scientific": out / f"cpu_{min(threads, os.cpu_count() or threads)}t_scientific.json",
+      "bio": out / f"cpu_{min(threads, os.cpu_count() or threads)}t_bio.json",
+      "pandas": out / f"cpu_{min(threads, os.cpu_count() or threads)}t_pandas.json",
+    }
+  )
+  for k, p in stage_map.items():
+    if p.exists():
+      suite_bundle["stages"][k] = json.loads(p.read_text())
+  if suite_bundle["stages"]:
+    bundle_name = (
+      "colab-a100-suite.json" if mode == "gpu" else f"colab-cpu{min(threads, os.cpu_count() or threads)}-suite.json"
+    )
+    (out / bundle_name).write_text(json.dumps(suite_bundle, indent=2) + "\n")
 
   print("\n===== Output files in", out, flush=True)
   for p in sorted(out.glob("*.json")):

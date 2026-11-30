@@ -1,0 +1,1386 @@
+{
+  "mode": "cpu",
+  "scale": "suite",
+  "threads": 32,
+  "git_sha": "93dc39b",
+  "timestamp_utc": "2026-11-30T10:59:06.865232+00:00",
+  "stages": {
+    "array": {
+      "packages": {
+        "numpy": "2.5.5",
+        "numba": "0.68.1",
+        "torch": "2.15.0",
+        "pykeops": "2.3",
+        "jax": "0.12.1",
+        "jaxlib": "0.12.1",
+        "faiss-cpu": "1.16.0",
+        "scipy": "1.18.1",
+        "scikit-learn": "1.9.1"
+      },
+      "scale": "suite",
+      "tensor_cores": false,
+      "cuda_compiler": "nvrtc",
+      "rows": [
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-numpy",
+          "first_call_s": 1.086240134,
+          "max_abs_error": 0.0,
+          "median_ms": 422.340584,
+          "samples_ms": [
+            434.62868,
+            420.896862,
+            422.340584
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-comp",
+          "first_call_s": 0.8161267270000003,
+          "max_abs_error": 0.0,
+          "median_ms": 435.191787,
+          "samples_ms": [
+            416.32594,
+            436.024663,
+            435.191787
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-par",
+          "first_call_s": 0.7721634900000005,
+          "max_abs_error": 0.0,
+          "median_ms": 372.377681,
+          "samples_ms": [
+            364.584464,
+            372.377681,
+            376.028652
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-map",
+          "first_call_s": 0.8177347009999991,
+          "max_abs_error": 0.0,
+          "median_ms": 422.955371,
+          "samples_ms": [
+            428.735474,
+            422.955371,
+            421.849127
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numba-parallel",
+          "first_call_s": 2.849723389000001,
+          "max_abs_error": 0.0,
+          "median_ms": 1599.692199,
+          "samples_ms": [
+            1599.692199,
+            1590.525945,
+            1603.714333
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "faiss-flat",
+          "first_call_s": 2.2928088120000005,
+          "max_abs_error": 0.0,
+          "median_ms": 2086.590275,
+          "samples_ms": [
+            2156.200076,
+            2086.590275,
+            1944.255654
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "scipy-tree",
+          "first_call_s": 2.8503221070000038,
+          "max_abs_error": 0.0,
+          "median_ms": 2670.195239,
+          "samples_ms": [
+            2706.024637,
+            2575.356651,
+            2670.195239
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "sklearn-brute",
+          "first_call_s": 10.076639983,
+          "max_abs_error": 0.0,
+          "median_ms": 10070.332814,
+          "samples_ms": [
+            10049.680412,
+            10083.712946,
+            10070.332814
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "keops",
+          "first_call_s": 7.547560300000001,
+          "max_abs_error": 0.0,
+          "median_ms": 1203.239124,
+          "samples_ms": [
+            1198.827918,
+            1203.239124,
+            1207.17303
+          ]
+        },
+        {
+          "task": "nn",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numpy",
+          "error": "MemoryError: NumPy broadcast would allocate 309.2 GB"
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-numpy",
+          "first_call_s": 2.3426513649999947,
+          "max_abs_error": 1.553788299801795e-05,
+          "median_ms": 1907.530581,
+          "samples_ms": [
+            1907.530581,
+            1891.445535,
+            2002.013188
+          ]
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-helpers",
+          "first_call_s": 2.0987727819999975,
+          "max_abs_error": 1.553788299801795e-05,
+          "median_ms": 1896.648899,
+          "samples_ms": [
+            1867.455252,
+            1954.680841,
+            1896.648899
+          ]
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-comp",
+          "first_call_s": 1.6644682170000067,
+          "max_abs_error": 1.5299464418916386e-05,
+          "median_ms": 1379.794489,
+          "samples_ms": [
+            1379.794489,
+            1368.022683,
+            1426.936259
+          ]
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-par",
+          "first_call_s": 2.1947783580000078,
+          "max_abs_error": 1.553788299801795e-05,
+          "median_ms": 1941.636435,
+          "samples_ms": [
+            1891.54008,
+            1941.636435,
+            1968.588875
+          ]
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numba-parallel",
+          "first_call_s": 4.0644589899999914,
+          "max_abs_error": 1.553788299801795e-05,
+          "median_ms": 2328.05557,
+          "samples_ms": [
+            2363.06465,
+            2328.05557,
+            2319.463504
+          ]
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "keops",
+          "first_call_s": 8.419799267999991,
+          "max_abs_error": 2.5659276436940104e-06,
+          "median_ms": 2406.333248,
+          "samples_ms": [
+            2406.333248,
+            2424.934075,
+            2387.650033
+          ]
+        },
+        {
+          "task": "rbf",
+          "shapes": [
+            [
+              24576,
+              32
+            ],
+            [
+              98304,
+              32
+            ],
+            [
+              98304,
+              4
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numpy",
+          "error": "MemoryError: NumPy broadcast would allocate 309.2 GB"
+        },
+        {
+          "task": "causal",
+          "shapes": [
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-numpy",
+          "first_call_s": 3.201771201000014,
+          "max_abs_error": 3.42839029665587e-08,
+          "median_ms": 3090.354219,
+          "samples_ms": [
+            3063.781262,
+            3122.599261,
+            3090.354219
+          ]
+        },
+        {
+          "task": "causal",
+          "shapes": [
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-helpers",
+          "first_call_s": 3.638180011000003,
+          "max_abs_error": 3.42839029665587e-08,
+          "median_ms": 3224.082272,
+          "samples_ms": [
+            3224.082272,
+            3222.347621,
+            3251.915782
+          ]
+        },
+        {
+          "task": "causal",
+          "shapes": [
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-par",
+          "first_call_s": 6.967746152999979,
+          "max_abs_error": 2.9354533442882413e-08,
+          "median_ms": 5538.626633,
+          "samples_ms": [
+            5538.626633,
+            5530.228193,
+            5758.130217
+          ]
+        },
+        {
+          "task": "causal",
+          "shapes": [
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ]
+          ],
+          "provider": "cpu",
+          "method": "torch-sdpa",
+          "first_call_s": 100.92752348000002,
+          "max_abs_error": 2.4313683191778956e-08,
+          "median_ms": 96226.156705,
+          "samples_ms": [
+            93827.296227,
+            96226.156705,
+            99239.810466
+          ]
+        },
+        {
+          "task": "causal",
+          "shapes": [
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ],
+            [
+              8,
+              16,
+              4096,
+              64
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numpy",
+          "error": "MemoryError: NumPy broadcast would allocate 8.6 GB"
+        },
+        {
+          "task": "cce",
+          "shapes": [
+            [
+              16384,
+              512
+            ],
+            [
+              512,
+              65536
+            ],
+            [
+              16384
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-numpy",
+          "first_call_s": 11.342239762999952,
+          "max_abs_error": 1.8291628869349097e-06,
+          "median_ms": 9018.80927,
+          "samples_ms": [
+            9018.80927,
+            9046.005601,
+            8018.696869
+          ]
+        },
+        {
+          "task": "cce",
+          "shapes": [
+            [
+              16384,
+              512
+            ],
+            [
+              512,
+              65536
+            ],
+            [
+              16384
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-helpers",
+          "first_call_s": 8.574790724999957,
+          "max_abs_error": 1.8291628869349097e-06,
+          "median_ms": 8292.273722,
+          "samples_ms": [
+            8292.273722,
+            8253.433372,
+            8763.595715
+          ]
+        },
+        {
+          "task": "cce",
+          "shapes": [
+            [
+              16384,
+              512
+            ],
+            [
+              512,
+              65536
+            ],
+            [
+              16384
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-par",
+          "first_call_s": 176.994826955,
+          "max_abs_error": 1.8291628869349097e-06,
+          "median_ms": 167197.093477,
+          "samples_ms": [
+            167197.093477,
+            171302.189052,
+            162492.081726
+          ]
+        },
+        {
+          "task": "cce",
+          "shapes": [
+            [
+              16384,
+              512
+            ],
+            [
+              512,
+              65536
+            ],
+            [
+              16384
+            ]
+          ],
+          "provider": "cpu",
+          "method": "torch-cross-entropy",
+          "first_call_s": 0.8745756719999918,
+          "max_abs_error": 7.818574587759031e-08,
+          "median_ms": 799.076142,
+          "samples_ms": [
+            783.290275,
+            830.211374,
+            799.076142
+          ]
+        },
+        {
+          "task": "cce",
+          "shapes": [
+            [
+              16384,
+              512
+            ],
+            [
+              512,
+              65536
+            ],
+            [
+              16384
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numpy",
+          "error": "MemoryError: NumPy broadcast would allocate 4.3 GB"
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-par",
+          "first_call_s": 0.3487641149999945,
+          "max_abs_error": 0.5417492780834436,
+          "median_ms": 13.210172,
+          "samples_ms": [
+            10.739936,
+            13.210172,
+            13.428067
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-comp",
+          "first_call_s": 0.27869996900017213,
+          "max_abs_error": 0.5417492780834436,
+          "median_ms": 17.881756,
+          "samples_ms": [
+            17.849469,
+            17.881756,
+            18.633538
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-numpy",
+          "first_call_s": 0.2797897720001856,
+          "max_abs_error": 0.5417492780834436,
+          "median_ms": 18.196977,
+          "samples_ms": [
+            18.196977,
+            17.973828,
+            19.776789
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "pk-loop",
+          "first_call_s": 0.28607952700008354,
+          "max_abs_error": 0.5417492780834436,
+          "median_ms": 18.025478,
+          "samples_ms": [
+            18.025478,
+            18.310456,
+            18.005909
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numba-parallel",
+          "first_call_s": 2.5929501670000263,
+          "max_abs_error": 0.04174927808344364,
+          "median_ms": 9.305887,
+          "samples_ms": [
+            9.325834,
+            9.283634,
+            9.305887
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numba",
+          "first_call_s": 0.4191914430000452,
+          "max_abs_error": 7.458250721916556,
+          "median_ms": 44.727773,
+          "samples_ms": [
+            46.58054,
+            44.516536,
+            44.727773
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "torch-scatter",
+          "first_call_s": 0.09694567700012158,
+          "max_abs_error": 6.958250721916556,
+          "median_ms": 69.008751,
+          "samples_ms": [
+            69.008751,
+            70.198382,
+            68.981555
+          ]
+        },
+        {
+          "task": "split",
+          "shapes": [
+            [
+              40000000
+            ],
+            [
+              40000000
+            ],
+            [
+              40000000
+            ]
+          ],
+          "provider": "cpu",
+          "method": "numpy",
+          "first_call_s": 0.11906169899998531,
+          "max_abs_error": 7.458250721916556,
+          "median_ms": 120.031667,
+          "samples_ms": [
+            120.031667,
+            125.378071,
+            118.902322
+          ]
+        }
+      ],
+      "cpu": "unknown",
+      "threads": 32
+    },
+    "diverse": {
+      "machine": {
+        "system": "Linux",
+        "machine": "x86_64",
+        "cores": 32
+      },
+      "scale": "suite",
+      "python": "3.12.1",
+      "numpy": "2.5.5",
+      "parakeet": "1.17.1",
+      "repeats": 3,
+      "workloads": {
+        "pagerank_100k": {
+          "label": "Sparse Graph PageRank (100k nodes, 2M edges, 25 iters)",
+          "arms": {
+            "Parakeet (par.parfor)": {
+              "first_call_s": 0.4673,
+              "median_ms": 19.6364,
+              "iqr_ms": 3.7337,
+              "samples_ms": [
+                18.1979,
+                19.6364,
+                21.9315
+              ]
+            },
+            "Parakeet (comprehension)": {
+              "first_call_s": 0.3165,
+              "median_ms": 18.8281,
+              "iqr_ms": 1.0194,
+              "samples_ms": [
+                18.6892,
+                18.8281,
+                19.7087
+              ]
+            },
+            "Parakeet (loop, 1T)": {
+              "first_call_s": 0.4102,
+              "median_ms": 154.7252,
+              "iqr_ms": 13.47,
+              "samples_ms": [
+                152.5355,
+                154.7252,
+                166.0055
+              ]
+            },
+            "SciPy (scipy.sparse CSR)": {
+              "first_call_s": 0.0554,
+              "median_ms": 54.0006,
+              "iqr_ms": 0.4243,
+              "samples_ms": [
+                53.8889,
+                54.0006,
+                54.3132
+              ]
+            },
+            "Numba (parallel)": {
+              "first_call_s": 1.0093,
+              "median_ms": 14.6166,
+              "iqr_ms": 0.1975,
+              "samples_ms": [
+                14.435,
+                14.6166,
+                14.6325
+              ]
+            },
+            "PyTorch (sparse CSR mm)": {
+              "first_call_s": 0.0465,
+              "median_ms": 20.8173,
+              "iqr_ms": 0.4648,
+              "samples_ms": [
+                20.5538,
+                20.8173,
+                21.0186
+              ]
+            },
+            "JAX (jit segment_sum)": {
+              "first_call_s": 0.4216,
+              "median_ms": 172.3633,
+              "iqr_ms": 20.3827,
+              "samples_ms": [
+                163.4422,
+                172.3633,
+                183.8249
+              ]
+            }
+          }
+        },
+        "bilateral_suite": {
+          "label": "2D Bilateral Image Filter (6,144 \u00d7 6,144, 13\u00d713)",
+          "arms": {
+            "Parakeet (par.parfor)": {
+              "first_call_s": 2.9833,
+              "median_ms": 1217.3038,
+              "iqr_ms": 26.0657,
+              "samples_ms": [
+                1202.4529,
+                1217.3038,
+                1228.5186
+              ]
+            },
+            "Parakeet (2D comprehension)": {
+              "first_call_s": 1.2909,
+              "median_ms": 1123.2934,
+              "iqr_ms": 71.7796,
+              "samples_ms": [
+                1111.2234,
+                1123.2934,
+                1183.0031
+              ]
+            },
+            "Numba (parallel)": {
+              "first_call_s": 2.115,
+              "median_ms": 1115.6303,
+              "iqr_ms": 26.0896,
+              "samples_ms": [
+                1097.4983,
+                1115.6303,
+                1123.5879
+              ]
+            },
+            "PyTorch (shifted stencil)": {
+              "first_call_s": 17.3436,
+              "median_ms": 16672.8957,
+              "iqr_ms": 632.2092,
+              "samples_ms": [
+                16626.6113,
+                16672.8957,
+                17258.8204
+              ]
+            },
+            "JAX (jit shifted stencil)": {
+              "first_call_s": 3.8247,
+              "median_ms": 2736.9145,
+              "iqr_ms": 266.47,
+              "samples_ms": [
+                2696.0149,
+                2736.9145,
+                2962.4848
+              ]
+            }
+          }
+        },
+        "sinkhorn_suite": {
+          "label": "Sinkhorn Optimal Transport (4,096 \u00d7 4,096, D=16, 60 iters)",
+          "arms": {
+            "Parakeet (NumPy precomputed C)": {
+              "first_call_s": 1.4087,
+              "median_ms": 811.1603,
+              "iqr_ms": 5.3253,
+              "samples_ms": [
+                806.4878,
+                811.1603,
+                811.8131
+              ]
+            },
+            "Parakeet (online parfor, O(N) mem)": {
+              "first_call_s": 1.638,
+              "median_ms": 1269.4184,
+              "iqr_ms": 122.2948,
+              "samples_ms": [
+                1248.0951,
+                1269.4184,
+                1370.3899
+              ]
+            },
+            "SciPy (cdist + logsumexp)": {
+              "first_call_s": 25.3168,
+              "median_ms": 24031.3392,
+              "iqr_ms": 1586.3458,
+              "samples_ms": [
+                23486.8752,
+                24031.3392,
+                25073.221
+              ]
+            },
+            "Numba (parallel online)": {
+              "first_call_s": 3.2928,
+              "median_ms": 1225.537,
+              "iqr_ms": 71.0076,
+              "samples_ms": [
+                1177.9308,
+                1225.537,
+                1248.9385
+              ]
+            },
+            "PyTorch (cdist + logsumexp)": {
+              "first_call_s": 3.8449,
+              "median_ms": 3888.8405,
+              "iqr_ms": 68.3875,
+              "samples_ms": [
+                3880.1317,
+                3888.8405,
+                3948.5192
+              ]
+            },
+            "JAX (jit + logsumexp)": {
+              "first_call_s": 2.9239,
+              "median_ms": 3047.724,
+              "iqr_ms": 137.6965,
+              "samples_ms": [
+                2987.0043,
+                3047.724,
+                3124.7008
+              ]
+            }
+          }
+        },
+        "logreg_suite": {
+          "label": "L2 Logistic Regression (100k \u00d7 64, 50 GD steps)",
+          "arms": {
+            "Parakeet (fused 1-pass parfor)": {
+              "first_call_s": 1.7529,
+              "median_ms": 1351.0946,
+              "iqr_ms": 47.5203,
+              "samples_ms": [
+                1332.2919,
+                1351.0946,
+                1379.8122
+              ]
+            },
+            "Parakeet (par.value_and_grad)": {
+              "first_call_s": 5.3787,
+              "median_ms": 4366.8355,
+              "iqr_ms": 359.5802,
+              "samples_ms": [
+                4250.7756,
+                4366.8355,
+                4610.3558
+              ]
+            },
+            "Parakeet (manual GEMV)": {
+              "first_call_s": 4.9743,
+              "median_ms": 4805.476,
+              "iqr_ms": 741.126,
+              "samples_ms": [
+                4431.8328,
+                4805.476,
+                5172.9588
+              ]
+            },
+            "NumPy (vectorized GD)": {
+              "first_call_s": 4.3005,
+              "median_ms": 4150.2324,
+              "iqr_ms": 242.3761,
+              "samples_ms": [
+                3932.4295,
+                4150.2324,
+                4174.8056
+              ]
+            },
+            "Numba (parallel)": {
+              "first_call_s": 1.6136,
+              "median_ms": 127.788,
+              "iqr_ms": 2.6138,
+              "samples_ms": [
+                126.3658,
+                127.788,
+                128.9796
+              ]
+            },
+            "PyTorch (autograd GD)": {
+              "first_call_s": 8.225,
+              "median_ms": 7140.3652,
+              "iqr_ms": 2127.5424,
+              "samples_ms": [
+                6199.9788,
+                7140.3652,
+                8327.5212
+              ]
+            },
+            "JAX (jit + value_and_grad)": {
+              "first_call_s": 4.2076,
+              "median_ms": 3887.3413,
+              "iqr_ms": 344.7823,
+              "samples_ms": [
+                3772.5679,
+                3887.3413,
+                4117.3502
+              ]
+            },
+            "scikit-learn (L-BFGS solver)": {
+              "first_call_s": 0.7482,
+              "median_ms": 1188.9933,
+              "iqr_ms": 117.2153,
+              "samples_ms": [
+                1132.2286,
+                1188.9933,
+                1249.4439
+              ]
+            }
+          }
+        },
+        "dtw_1000x128": {
+          "label": "Batched Dynamic Time Warping (1,000 \u00d7 128)",
+          "arms": {
+            "Parakeet (par.parfor)": {
+              "first_call_s": 0.2666,
+              "median_ms": 1.8744,
+              "iqr_ms": 0.2071,
+              "samples_ms": [
+                1.8428,
+                1.8744,
+                2.0499
+              ]
+            },
+            "Parakeet (loop, 1T)": {
+              "first_call_s": 0.2513,
+              "median_ms": 29.734,
+              "iqr_ms": 1.5743,
+              "samples_ms": [
+                29.1326,
+                29.734,
+                30.7068
+              ]
+            },
+            "Numba (parallel)": {
+              "first_call_s": 1.355,
+              "median_ms": 6.0141,
+              "iqr_ms": 0.043,
+              "samples_ms": [
+                5.9741,
+                6.0141,
+                6.0171
+              ]
+            },
+            "NumPy (anti-diagonal batched)": {
+              "first_call_s": 1.1488,
+              "median_ms": 1093.918,
+              "iqr_ms": 48.5546,
+              "samples_ms": [
+                1083.9961,
+                1093.918,
+                1132.5507
+              ]
+            },
+            "PyTorch (anti-diagonal batched)": {
+              "first_call_s": 0.291,
+              "median_ms": 266.9706,
+              "iqr_ms": 40.0783,
+              "samples_ms": [
+                245.0059,
+                266.9706,
+                285.0841
+              ]
+            },
+            "JAX (vmap + lax.scan)": {
+              "first_call_s": 0.4716,
+              "median_ms": 60.9101,
+              "iqr_ms": 3.4124,
+              "samples_ms": [
+                57.843,
+                60.9101,
+                61.2554
+              ]
+            }
+          }
+        },
+        "viterbi_2000x128": {
+          "label": "Batched HMM Viterbi (2,000 \u00d7 128 \u00d7 16)",
+          "arms": {
+            "Parakeet (par.parfor)": {
+              "first_call_s": 0.3194,
+              "median_ms": 3.7638,
+              "iqr_ms": 1.1425,
+              "samples_ms": [
+                3.5325,
+                3.7638,
+                4.675
+              ]
+            },
+            "NumPy (batched vectorized)": {
+              "first_call_s": 0.4244,
+              "median_ms": 408.9689,
+              "iqr_ms": 6.486,
+              "samples_ms": [
+                408.1377,
+                408.9689,
+                414.6237
+              ]
+            },
+            "Numba (parallel)": {
+              "first_call_s": 2.2419,
+              "median_ms": 5.9591,
+              "iqr_ms": 0.324,
+              "samples_ms": [
+                5.6656,
+                5.9591,
+                5.9896
+              ]
+            },
+            "PyTorch (batched vectorized)": {
+              "first_call_s": 0.1191,
+              "median_ms": 123.8369,
+              "iqr_ms": 52.2069,
+              "samples_ms": [
+                97.8351,
+                123.8369,
+                150.042
+              ]
+            },
+            "JAX (jit + lax.scan)": {
+              "first_call_s": 0.2696,
+              "median_ms": 51.6072,
+              "iqr_ms": 6.4562,
+              "samples_ms": [
+                46.1009,
+                51.6072,
+                52.557
+              ]
+            }
+          }
+        },
+        "lorenz_suite": {
+          "label": "Batched RK4 Lorenz ODE (2,000,000 \u00d7 500 steps)",
+          "arms": {
+            "Parakeet (par.parfor)": {
+              "first_call_s": 0.9281,
+              "median_ms": 642.4104,
+              "iqr_ms": 40.8339,
+              "samples_ms": [
+                637.0826,
+                642.4104,
+                677.9166
+              ]
+            },
+            "Parakeet (NumPy vectorized)": {
+              "first_call_s": 22.5117,
+              "median_ms": 17575.6452,
+              "iqr_ms": 4790.0894,
+              "samples_ms": [
+                14439.4055,
+                17575.6452,
+                19229.4949
+              ]
+            },
+            "NumPy (vectorized RK4)": {
+              "first_call_s": 28.7651,
+              "median_ms": 29486.1513,
+              "iqr_ms": 16944.9986,
+              "samples_ms": [
+                29038.008,
+                29486.1513,
+                45983.0066
+              ]
+            },
+            "Numba (parallel)": {
+              "first_call_s": 1.2312,
+              "median_ms": 680.9781,
+              "iqr_ms": 22.035,
+              "samples_ms": [
+                672.5494,
+                680.9781,
+                694.5844
+              ]
+            },
+            "PyTorch (vectorized RK4)": {
+              "first_call_s": 10.5515,
+              "median_ms": 9101.6776,
+              "iqr_ms": 928.3276,
+              "samples_ms": [
+                8952.8292,
+                9101.6776,
+                9881.1567
+              ]
+            },
+            "JAX (jit + fori_loop)": {
+              "first_call_s": 5.2384,
+              "median_ms": 5107.0478,
+              "iqr_ms": 329.3288,
+              "samples_ms": [
+                5008.6518,
+                5107.0478,
+                5337.9807
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

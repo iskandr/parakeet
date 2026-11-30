@@ -10,11 +10,11 @@
 <text x="270.8" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">NumPy</text>
 <rect x="260.0" y="84.0" width="270.0" height="152.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="275.2" y1="84.0" x2="275.2" y2="236.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="275.2" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">1</text>
+<text x="275.2" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
 <line x1="352.3" y1="84.0" x2="352.3" y2="236.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="352.3" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">2</text>
+<text x="352.3" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
 <line x1="454.2" y1="84.0" x2="454.2" y2="236.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="454.2" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">5</text>
+<text x="454.2" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
 <text x="395.0" y="272.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <rect x="261.0" y="86.3" width="268.0" height="33.4" rx="3" fill="#f0fdfa"/>
 <text x="250.0" y="107.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (set comprehension)</text>

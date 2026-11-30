@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.18.0 (November 30, 2026)
+
+Unified runnable GPU + CPU benchmark suite (`--scale suite`) calibrated so the
+fastest GPU comparator runs `> 10 ms`, per-problem benchmark documentation, and
+combined GPU vs. CPU dashed-separator charts.
+
+### Benchmarks & tooling
+
+- **Unified `--scale suite` benchmark tier:** Added matched GPU+CPU problem
+  sizes across `benchmarks/release_comparison.py`, `benchmarks/diverse_suite.py`,
+  and `benchmarks/nanogpt_bench.py` (`large_B32_T256_C384_L6`) so every GPU
+  workload's fastest comparator runs `> 10 ms` on NVIDIA A100 while running the
+  exact same problem size on 32-core CPU.
+- **One-command Colab & Modal suite runners:** Updated `tools/colab_full_bench.py`
+  and added `tools/modal_suite_bench.py` to execute the full unified suite and
+  write provenance-tracked `suite-a100.json` and `suite-cpu32.json` bundles.
+- **Combined GPU vs. CPU SVG charts (`tools/gen_benchmark_figures.py`):** Added
+  `_make_combined_gpu_cpu_dot_svg` with GPU runs on top, a dashed horizontal
+  divider, and CPU runs below on a shared collision-free log latency axis,
+  regenerating 11 unified suite charts in `docs/assets/`.
+- **Per-problem benchmark documentation (`docs/release-benchmarks.md`):**
+  Reorganized benchmarks into one dedicated section per problem with honest,
+  fastest-first tables and raw JSON downloads.
+- **NumPy 2.0 float64 promotion fix (`benchmarks/nanogpt_bench.py`):** Fixed
+  attention scaling (`* np.float32(head_dim ** -0.5)` instead of
+  `/ np.sqrt(head_dim)`) to preserve `float32` scores under NumPy 2.x.
+
 ## 1.17.1 (November 29, 2026)
 
 Fixed six `parakeet.pandas` semantic and numerical parity bugs reported in
