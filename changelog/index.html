@@ -611,6 +611,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -1388,6 +1416,45 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1160-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.16.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.16.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#general-compiler-arrow-protocols-zero-library-special-casing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        General compiler &amp; Arrow protocols (zero library special-casing)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#expanded-parakeetpandas-coverage-porting-guide" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expanded parakeet.pandas coverage &amp; Porting guide
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1150-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2096,6 +2163,45 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1160-november-29-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.16.0 (November 29, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.16.0 (November 29, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#general-compiler-arrow-protocols-zero-library-special-casing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        General compiler &amp; Arrow protocols (zero library special-casing)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#expanded-parakeetpandas-coverage-porting-guide" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expanded parakeet.pandas coverage &amp; Porting guide
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1150-november-29-2026" class="md-nav__link">
@@ -2834,6 +2940,66 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1160-november-29-2026">1.16.0 (November 29, 2026)<a class="headerlink" href="#1160-november-29-2026" title="Permanent link">&para;</a></h2>
+<p>Expanded wild pandas compatibility from 49/80 to 78/80 real-world tutorial
+snippets using six general, zero-special-case compiler and Arrow mechanisms
+(array protocol, compile-time <code>__getattr__</code> and functional <code>__setitem__</code>,
+lazy <code>pandas.*</code> module registration, lexicographic <code>RaggedArray[uint8]</code>
+factorization, naive Arrow timestamps with <code>.dt</code> calendar math, and pure-Python
+DataFrame/GroupBy methods), fixed a latent filter-fusion scope bug, and added
+a dedicated Porting Code to Parakeet guide.</p>
+<h3 id="general-compiler-arrow-protocols-zero-library-special-casing">General compiler &amp; Arrow protocols (zero library special-casing)<a class="headerlink" href="#general-compiler-arrow-protocols-zero-library-special-casing" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>NumPy <code>__array__</code> protocol in <code>@par.jit</code> (<code>parakeet/frontend/elab.py</code>, <code>parakeet/lib/core.py</code>):</strong>
+  Any <code>@par.record</code> class implementing <code>def __array__(self, dtype=None)</code> now
+  coerces cleanly inside every NumPy ufunc (<code>np.log</code>, <code>np.exp</code>, <code>np.sqrt</code>,
+  ...), <code>np.where</code>, and array literals, unlocking <code>np.log(df.price)</code> and
+  <code>np.where(df.price &gt; 100, ...)</code> directly on <code>Series</code> and custom user wrappers.</li>
+<li><strong>Compile-time <code>__getattr__</code>, functional <code>__setitem__</code>, and <code>callable()</code> (<code>parakeet/frontend/elab.py</code>, <code>parakeet/lib/builtins_lib.py</code>):</strong>
+  Added general <code>__getattr__</code> delegation on records (with crisp compile-time
+  <code>TypeInferenceError</code> when <code>AttributeError</code> is raised), local functional
+  rebinding for <code>dict["k"] = v</code> and <code>_pk_setitem(key, value)</code> records (mirroring
+  <code>obj.x = v</code>), and built-in <code>callable(obj)</code>.</li>
+<li><strong>Lazy optional <code>pandas.*</code> registration (<code>parakeet/lib/core.py</code>, <code>parakeet/frontend/elab.py</code>, <code>parakeet/pandas.py</code>):</strong>
+  Mirrored <code>_scipy_hooked</code> so top-level <code>pd.merge</code>, <code>pd.concat</code>,
+  <code>pd.merge_asof</code>, <code>pd.cut</code>, <code>pd.qcut</code>, <code>pd.pivot_table</code>, <code>pd.isna</code>/<code>pd.isnull</code>,
+  <code>pd.notna</code>/<code>pd.notnull</code>, <code>pd.Series</code>, and <code>pd.DataFrame</code> compile directly
+  when <code>pandas</code> is imported (also fixing lazy <code>scipy.*</code> / <code>pandas.*</code> lookup
+  inside <code>Elaborator.lift</code>).</li>
+<li><strong>Naive Arrow temporal formats (<code>parakeet/arrow.py</code>):</strong>
+  Added support for timezone-naive Arrow timestamps and dates (<code>tsn:</code> zero-copy
+  <code>int64</code> nanoseconds, <code>tsu:</code>, <code>tsm:</code>, <code>tss:</code>, <code>tdD</code>, <code>tdm</code>) while continuing
+  to reject timezone-aware timestamps loudly.</li>
+<li><strong>Filter-fusion scope ownership bug fix (<code>parakeet/transforms/fusion.py</code>):</strong>
+  Preserved existing <code>Scope</code> identity inside in-place rewriters
+  (<code>_FoldIdenticalSelect</code> and <code>CollapseFilterChain</code>) so deduplicating or
+  fusing filters inside <code>ForRange</code> loops never invents phantom owned variables
+  on <code>ForRange.scope</code> or <code>ReleaseScope</code>.</li>
+</ul>
+<h3 id="expanded-parakeetpandas-coverage-porting-guide">Expanded <code>parakeet.pandas</code> coverage &amp; Porting guide<a class="headerlink" href="#expanded-parakeetpandas-coverage-porting-guide" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>String-key factorization &amp; <code>.dt</code> calendar accessor (<code>parakeet/pandas.py</code>):</strong>
+  Added order-preserving 8-byte prefix <code>uint64</code> sort + exact lexicographic
+  tie-breaking on <code>RaggedArray[uint8]</code>, unlocking string keys across
+  <code>groupby</code> (single and multi-key), <code>merge</code>, <code>unique</code>, <code>value_counts</code>,
+  <code>sort_values</code>, and <code>drop_duplicates</code>. Added <code>DatetimeAccessor</code> (<code>.dt.year</code>,
+  <code>.month</code>, <code>.day</code>, <code>.dayofweek</code>, <code>.weekday</code>, <code>.dayofyear</code>, <code>.quarter</code>,
+  <code>.hour</code>, <code>.minute</code>, <code>.second</code>, <code>.nanosecond</code>, <code>.is_leap_year</code>).</li>
+<li><strong>Wild pandas DataFrame/Series/GroupBy methods (<code>parakeet/pandas.py</code>):</strong>
+  Added <code>df.col</code> and <code>gb.col</code> attribute access, <code>df["col"] = expr</code>, callable
+  <code>df.assign(k=lambda d: ...)</code>, <code>df.pipe</code>, <code>df.apply(axis=0|1)</code>, <code>df.describe</code>,
+  <code>df.corr</code>, <code>Series.corr</code>, <code>Series.replace</code>, <code>Series.interpolate</code>,
+  <code>Series.isnull</code>/<code>notnull</code>, <code>reset_index</code>, integer <code>cut(x, bins=k)</code> &amp; <code>qcut</code>,
+  dense <code>PivotTable</code> via <code>pivot_table</code>, <code>GroupBy</code> multi-column defaults
+  (<code>sum()</code>, <code>count()</code>, <code>mean()</code>, ...), <code>size()</code>, <code>first()</code>, <code>last()</code>,
+  <code>nunique()</code>, <code>apply()</code>, <code>as_index=False</code>, and callable <code>[len, min, max]</code> in
+  <code>agg()</code>.</li>
+<li><strong>Documentation &amp; runnable examples (<code>docs/porting.md</code>, <code>docs/wrappers.md</code>, <code>examples/pandas_workflows.py</code>):</strong>
+  Added a new <strong>Porting Code to Parakeet</strong> guide covering pandas, NumPy/SciPy,
+  Numba, PyTorch/JAX, plain Python OOP, and troubleshooting, expanded
+  <code>docs/wrappers.md</code> with multi-step pandas examples and protocol explanations,
+  and added runnable <code>examples/pandas_workflows.py</code>.</li>
+</ul>
 <h2 id="1150-november-29-2026">1.15.0 (November 29, 2026)<a class="headerlink" href="#1150-november-29-2026" title="Permanent link">&para;</a></h2>
 <p>Ordinary undecorated Python classes, fieldless classes, <code>types.SimpleNamespace</code>,
 and <code>super()</code> class inheritance now compile natively inside <code>@par.jit</code> and

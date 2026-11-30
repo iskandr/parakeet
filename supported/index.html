@@ -613,6 +613,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -2284,47 +2312,47 @@ records built directly on Parakeet's core <code>Index*</code> primitives.</p>
 <td><code>abs</code></td>
 <td><code>all</code></td>
 <td><code>any</code></td>
-<td><code>complex</code></td>
+<td><code>callable</code></td>
 </tr>
 <tr>
+<td><code>complex</code></td>
 <td><code>divmod</code></td>
 <td><code>enumerate</code></td>
 <td><code>filter</code></td>
-<td><code>getattr</code></td>
 </tr>
 <tr>
+<td><code>getattr</code></td>
 <td><code>hasattr</code></td>
 <td><code>isinstance</code></td>
 <td><code>iter</code></td>
-<td><code>len</code></td>
 </tr>
 <tr>
+<td><code>len</code></td>
 <td><code>list</code></td>
 <td><code>map</code></td>
 <td><code>max</code></td>
-<td><code>min</code></td>
 </tr>
 <tr>
+<td><code>min</code></td>
 <td><code>ord</code></td>
 <td><code>pow</code></td>
 <td><code>range</code></td>
-<td><code>reversed</code></td>
 </tr>
 <tr>
+<td><code>reversed</code></td>
 <td><code>round</code></td>
 <td><code>slice</code></td>
 <td><code>sorted</code></td>
-<td><code>sum</code></td>
 </tr>
 <tr>
+<td><code>sum</code></td>
 <td><code>tuple</code></td>
 <td><code>zip</code></td>
 <td><code>bool</code></td>
-<td><code>float</code></td>
 </tr>
 <tr>
+<td><code>float</code></td>
 <td><code>int</code></td>
-<td></td>
 <td></td>
 <td></td>
 </tr>
@@ -2464,8 +2492,8 @@ records built directly on Parakeet's core <code>Index*</code> primitives.</p>
 <li><strong>NumPy kwargs:</strong> <code>out</code>, <code>where</code>, <code>order</code>, <code>subok</code>, <code>casting</code>, <code>initial (non-scalar)</code>, <code>like</code></li>
 <li><strong>NumPy submodules:</strong> <code>numpy.fft</code>, <code>numpy.ma</code>, <code>numpy.polynomial</code>, <code>numpy.char / numpy.strings</code>, <code>numpy.datetime64 / timedelta64</code></li>
 <li><strong>SciPy submodules:</strong> <code>scipy.optimize</code>, <code>scipy.integrate</code>, <code>scipy.interpolate</code>, <code>scipy.sparse</code>, <code>scipy.stats</code>, <code>scipy.fft</code>, <code>scipy.ndimage</code>, <code>scipy.cluster</code></li>
-<li><strong>Arrow formats:</strong> <code>d:p,s[,w]</code>, <code>tdD/tdm/tt*/ts*/ti*</code>, <code>vu/vz</code>, <code>+w:n</code>, <code>+m</code>, <code>+ud:/+us:</code>, <code>+r</code>, <code>nullable</code>, <code>dictionary-encoded</code></li>
-<li><strong>pandas features:</strong> Index / MultiIndex alignment, inplace=True mutations, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex &amp; locale collation, Dynamic-cardinality string groupby, pivot / pivot_table / melt / stack / unstack, rolling / expanding custom Python UDFs, DataFrame.apply(axis=1) with dynamic types</li>
+<li><strong>Arrow formats:</strong> <code>d:p,s[,w]</code>, <code>ts*:&lt;tz&gt;/tt*/ti*</code>, <code>vu/vz</code>, <code>+w:n</code>, <code>+m</code>, <code>+ud:/+us:</code>, <code>+r</code>, <code>nullable</code>, <code>dictionary-encoded</code></li>
+<li><strong>pandas features:</strong> Index / MultiIndex alignment, inplace=True mutations, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex &amp; locale collation, Dynamic runtime df.query() / df.eval(), Data-dependent output column schemas, rolling / expanding custom Python UDFs</li>
 </ul>
 
 

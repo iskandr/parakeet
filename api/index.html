@@ -613,6 +613,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -2300,6 +2328,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series.replace" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        replace
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series.interpolate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        interpolate
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series.corr" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        corr
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.pandas.Series.ffill" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2350,6 +2411,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.apply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        apply
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.describe" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        describe
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.corr" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        corr
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.pandas.DataFrame.drop_duplicates" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2398,6 +2492,17 @@
   
     <nav class="md-nav" aria-label="GroupBy">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy.apply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        apply
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#parakeet.pandas.GroupBy.agg" class="md-nav__link">
@@ -4107,6 +4212,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series.replace" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        replace
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series.interpolate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        interpolate
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.Series.corr" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        corr
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.pandas.Series.ffill" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4157,6 +4295,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.apply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        apply
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.describe" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        describe
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.DataFrame.corr" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        corr
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.pandas.DataFrame.drop_duplicates" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4205,6 +4376,17 @@
   
     <nav class="md-nav" aria-label="GroupBy">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pandas.GroupBy.apply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        apply
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#parakeet.pandas.GroupBy.agg" class="md-nav__link">
@@ -6956,6 +7138,60 @@ or :class:<code>~parakeet.RaggedArray</code>.</p>
 <div class="doc doc-object doc-function">
 
 
+<h5 id="parakeet.pandas.Series.replace" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">replace</span><span class="p">(</span><span class="n">to_replace</span><span class="p">,</span> <span class="n">value</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.Series.replace" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Replace scalar value(s) or a <code>{old: new}</code> mapping with new value(s).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.Series.interpolate" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">interpolate</span><span class="p">()</span></code>
+
+<a href="#parakeet.pandas.Series.interpolate" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Linearly interpolate missing (null / NaN) entries between surrounding valid observations.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.Series.corr" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">corr</span><span class="p">(</span><span class="n">other</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.Series.corr" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Pearson correlation coefficient between <code>self</code> and <code>other</code> over jointly valid entries.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h5 id="parakeet.pandas.Series.ffill" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">ffill</span><span class="p">()</span></code>
 
@@ -7056,6 +7292,60 @@ or :class:<code>~parakeet.RaggedArray</code>.</p>
 <div class="doc doc-object doc-function">
 
 
+<h5 id="parakeet.pandas.DataFrame.apply" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">apply</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.DataFrame.apply" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Apply <code>fn</code> column-wise (<code>axis=0</code> / <code>'index'</code>) or row-wise (<code>axis=1</code> / <code>'columns'</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.DataFrame.describe" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">describe</span><span class="p">()</span></code>
+
+<a href="#parakeet.pandas.DataFrame.describe" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Summary statistics (count, mean, std, min, 25%, 50%, 75%, max) for every numeric column.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.DataFrame.corr" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">corr</span><span class="p">()</span></code>
+
+<a href="#parakeet.pandas.DataFrame.corr" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Pairwise Pearson correlation matrix across all numeric columns.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h5 id="parakeet.pandas.DataFrame.drop_duplicates" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">drop_duplicates</span><span class="p">(</span><span class="n">subset</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
@@ -7103,10 +7393,10 @@ than looking up the masked payload value.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Compiled keyed join (<code>how='left'</code> or <code>how='inner'</code>) on unique right keys.</p>
+        <p>Compiled keyed join (<code>how='left'</code> or <code>how='inner'</code>) on numeric or string keys.</p>
 <p>Lowers cleanly onto <code>np.argsort</code> + <code>np.searchsorted</code> + <code>IndexMap</code>
 (plus <code>IndexFilter</code> for inner joins), working inside <code>@par.jit</code> with
-numeric, <code>MaskedArray</code>, and <code>RaggedArray</code> payload columns.</p>
+numeric, <code>MaskedArray</code>, and <code>RaggedArray</code> key and payload columns.</p>
 
 
     </div>
@@ -7162,6 +7452,24 @@ numeric, <code>MaskedArray</code>, and <code>RaggedArray</code> payload columns.
 
 
 
+
+<div class="doc doc-object doc-function">
+
+
+<h5 id="parakeet.pandas.GroupBy.apply" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">apply</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span></code>
+
+<a href="#parakeet.pandas.GroupBy.apply" class="headerlink" title="Permanent link">&para;</a></h5>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Apply a pure function <code>fn(group_df)</code> returning a scalar to each group.</p>
+
+
+    </div>
+
+</div>
 
 <div class="doc doc-object doc-function">
 
@@ -7263,7 +7571,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
 
     <div class="doc doc-contents ">
 
-        <p>Apply a string, list/tuple, or dict of aggregations matching <code>df.groupby(k)[c].agg(...)</code>.</p>
+        <p>Apply a string, callable (<code>len</code>/<code>min</code>/<code>max</code>/<code>sum</code>), list/tuple, or dict of aggregations.</p>
 
 
     </div>
@@ -7550,8 +7858,10 @@ payload columns.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Bin values into discrete interval indices <code>0 .. len(bins) - 2</code> (like <code>pd.cut(..., labels=False)</code>).</p>
-<p>Values outside <code>[bins[0], bins[-1]]</code> become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
+        <p>Bin values into discrete interval indices <code>0 .. n_bins - 1</code> (like <code>pd.cut(..., labels=False)</code>).</p>
+<p><code>bins</code> may be an integer bin count (equal-width bins over <code>[min(x), max(x)]</code>)
+or a sorted sequence/array of bin edges. Values outside <code>[edges[0], edges[-1]]</code>
+become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
 
 
     </div>

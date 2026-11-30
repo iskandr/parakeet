@@ -16,7 +16,7 @@
         <link rel="prev" href="../autodiff/">
       
       
-        <link rel="next" href="../backends/">
+        <link rel="next" href="../porting/">
       
       
         
@@ -724,12 +724,79 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="4. pandas (parakeet.pandas)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-1-sales-analytics-with-string-key-joins-groupby-and-pivot-tables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 1: Sales analytics with string-key joins, groupby, and pivot tables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-2-time-series-missing-value-interpolation-and-dt-calendar-math" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 2: Time series, missing-value interpolation, and .dt calendar math
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-3-cleaning-rowcolumn-apply-describe-corr-and-cut" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 3: Cleaning, row/column apply, describe, corr, and cut
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -1583,6 +1650,45 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="4. pandas (parakeet.pandas)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-1-sales-analytics-with-string-key-joins-groupby-and-pivot-tables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 1: Sales analytics with string-key joins, groupby, and pivot tables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-2-time-series-missing-value-interpolation-and-dt-calendar-math" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 2: Time series, missing-value interpolation, and .dt calendar math
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-3-cleaning-rowcolumn-apply-describe-corr-and-cut" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 3: Cleaning, row/column apply, describe, corr, and cut
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -1658,7 +1764,8 @@
 thin, explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,
 <code>parakeet.arrow</code>, and <code>parakeet.pandas</code>) reimplement supported subsets of each
 ecosystem API using Parakeet's general compile-time records and
-<a href="../primitives/#why-this-set">six core <code>Index*</code> primitives</a>.</p>
+<a href="../primitives/#why-this-set">eight <code>Index*</code> primitives</a> (six irreducible plus
+<code>IndexFilter</code> and <code>IndexTile</code>).</p>
 <figure>
   <img alt="Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
 <br />
@@ -1696,7 +1803,7 @@ ecosystem API using Parakeet's general compile-time records and
 </tr>
 <tr>
 <td><strong>pandas</strong> (<code>pandas</code>)</td>
-<td><code>parakeet.pandas</code> (<code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>SeriesGroupBy</code>, <code>Rolling</code>, <code>Expanding</code>, <code>EWM</code>, <code>StringAccessor</code>, <code>merge_asof</code>, <code>cut</code>, <code>concat</code>, <code>from_pandas</code>, <code>to_pandas</code>)</td>
+<td><code>parakeet.pandas</code> (<code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>SeriesGroupBy</code>, <code>PivotTable</code>, <code>Rolling</code>, <code>Expanding</code>, <code>EWM</code>, <code>StringAccessor</code>, <code>DatetimeAccessor</code>, <code>merge</code>, <code>merge_asof</code>, <code>pivot_table</code>, <code>cut</code>, <code>qcut</code>, <code>concat</code>, <code>from_pandas</code>, <code>to_pandas</code>)</td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py"><code>parakeet/pandas.py</code></a> over <code>parakeet.arrow</code> + <code>par.scatter_reduce</code> + <code>FrozenHashTable</code></td>
 <td><code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code> (<code>ewm.mean</code>), <code>IndexFilter</code>, <code>IndexExpand</code> (ragged/string cols), fused multi-channel <code>IndexScatter</code></td>
 </tr>
@@ -1748,30 +1855,44 @@ machinery:</p>
 </ol>
 <hr />
 <h2 id="how-arrow-pandas-avoid-a-compiler-sidecar">How Arrow &amp; pandas avoid a compiler sidecar<a class="headerlink" href="#how-arrow-pandas-avoid-a-compiler-sidecar" title="Permanent link">&para;</a></h2>
-<p>Three small, completely general compiler capabilities let columnar and
-nullable-array code compile natively without any pandas-specific IR:</p>
+<p>Five small, completely general compiler capabilities let columnar, temporal,
+string, and nullable-array code compile natively without any pandas-specific IR:</p>
 <ol>
-<li><strong>Generic record operators &amp; compile-time containers (<code>elab.py</code>):</strong> any
-   <code>@dataclass</code> or <code>__parakeet_record__</code> class can overload Python arithmetic,
-   comparisons, unary ops, <code>len()</code>, <code>abs()</code>, <code>[]</code>, <code>in</code>, and <code>iter()</code>, and build
-   compile-time dicts, sets, and f-strings (<code>{**d, k: v}</code>,
-   <code>{f"{k}_z": ... for k in cols}</code>). <code>MaskedArray</code>, <code>Table</code>, <code>Series</code>,
-   <code>DataFrame</code>, <code>GroupBy</code>, <code>SeriesGroupBy</code>, <code>Rolling</code>, <code>Expanding</code>, <code>EWM</code>, and
-   <code>StringAccessor</code> are plain Python records that dissolve completely during
+<li><strong>Generic record operators &amp; protocols (<code>elab.py</code>, <code>builtins_lib.py</code>):</strong> any
+   <code>@dataclass</code>, plain class, or <code>@par.record</code> class can overload arithmetic,
+   comparisons, unary ops, <code>len()</code>, <code>abs()</code>, <code>[]</code>, <code>in</code>, <code>iter()</code>, <code>callable()</code>,
+   <code>__getattr__</code> (compile-time attribute delegation), <code>_pk_setitem</code> (functional
+   <code>obj[k] = v</code> local rebinding alongside <code>d["k"] = v</code> on dicts), and
+   <code>__array__</code> (automatic coercion inside every NumPy ufunc and <code>np.where</code>).
+   <code>MaskedArray</code>, <code>Table</code>, <code>Series</code>, <code>DataFrame</code>, <code>GroupBy</code>, <code>SeriesGroupBy</code>,
+   <code>PivotTable</code>, <code>Rolling</code>, <code>Expanding</code>, <code>EWM</code>, <code>StringAccessor</code>, and
+   <code>DatetimeAccessor</code> are plain Python records that dissolve completely during
    <a href="../internals/#2-elaboration">elaboration</a>.</li>
+<li><strong>Lazy optional module registration (<code>lib/core.py</code>):</strong> just as <code>scipy.*</code>
+   callables register lazily when <code>scipy</code> is imported, <code>pandas.*</code> callables
+   (<code>pd.merge</code>, <code>pd.concat</code>, <code>pd.merge_asof</code>, <code>pd.cut</code>, <code>pd.qcut</code>,
+   <code>pd.pivot_table</code>, <code>pd.isna</code>, <code>pd.notna</code>, <code>pd.Series</code>, <code>pd.DataFrame</code>)
+   redirect cleanly to <code>parakeet.pandas</code> with zero hard dependency on <code>pandas</code>.</li>
 <li><strong>Generalized <code>IndexScatter</code> &amp; <code>IndexExpand</code>:</strong>
    <a href="../operators/#scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op=..., where=...)</code></a>
    exposes <code>IndexScatter</code>'s associative <code>add</code>, <code>mul</code>, <code>min</code>, and <code>max</code> ops with
    an optional validity <code>where</code> guard, and sibling fusion merges multiple
    <code>groupby</code> aggregations into <strong>one single-pass <code>IndexScatter</code></strong>. Meanwhile,
    <code>RaggedArray[bool_mask]</code> and <code>RaggedArray[int_indices]</code> lower to two-pass
-   parallel <a href="../primitives/#expand"><code>IndexExpand</code></a> so tables with string columns
-   filter and sort natively inside <code>@par.jit</code>.</li>
-<li><strong>Zero-dependency Arrow PyCapsule &amp; pandas boundary (<code>signature.py</code>):</strong>
+   parallel <a href="../primitives/#expand"><code>IndexExpand</code></a>, and a single order-preserving
+   8-byte prefix sort + exact tie-break on <code>RaggedArray[uint8]</code> unlocks string
+   keys across <code>groupby</code>, <code>merge</code>, <code>unique</code>, <code>value_counts</code>, <code>sort_values</code>, and
+   <code>drop_duplicates</code>.</li>
+<li><strong>Zero-dependency Arrow PyCapsule &amp; naive timestamp boundary (<code>arrow.py</code>, <code>signature.py</code>):</strong>
    real <code>pandas.DataFrame</code> / <code>pandas.Series</code> (pandas 2.x and 3+) and any
    Arrow-compatible object (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>: PyArrow,
-   Polars, DuckDB, nanoarrow) cross the <code>@par.jit</code> boundary automatically with
-   zero hard dependency on <code>pyarrow</code> or <code>pandas</code>.</li>
+   Polars, DuckDB, nanoarrow) cross <code>@par.jit</code> automatically, including naive
+   Arrow timestamps/dates (<code>tsn:</code> zero-copy <code>int64</code> nanoseconds, <code>tsu:</code>,
+   <code>tsm:</code>, <code>tss:</code>, <code>tdD</code>, <code>tdm</code>).</li>
+<li><strong>Pure integer calendar math (<code>.dt</code>):</strong> <code>DatetimeAccessor</code> extracts
+   <code>year</code>, <code>month</code>, <code>day</code>, <code>dayofweek</code>, <code>dayofyear</code>, <code>quarter</code>, <code>hour</code>,
+   <code>minute</code>, <code>second</code>, <code>nanosecond</code>, and <code>is_leap_year</code> directly from <code>int64</code>
+   epoch nanoseconds using Howard Hinnant's civil-from-days integer formulas.</li>
 </ol>
 <hr />
 <h2 id="1-numpy-parakeetnumpy">1. NumPy (<code>parakeet.numpy</code>)<a class="headerlink" href="#1-numpy-parakeetnumpy" title="Permanent link">&para;</a></h2>
@@ -1894,20 +2015,24 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 <td><code>d:p,s[,w]</code> (<code>Decimal128</code>/<code>Decimal256</code>)</td>
 </tr>
 <tr>
-<td>Validity bitmaps (LSB-packed) -&gt; <code>MaskedArray(data, valid)</code></td>
-<td><code>td*</code>/<code>tt*</code>/<code>ts*</code>/<code>ti*</code> calendar &amp; timezone-aware temporal types</td>
+<td>Naive temporal types: <code>tsn:</code> (zero-copy <code>int64</code> ns), <code>tsu:</code>, <code>tsm:</code>, <code>tss:</code>, <code>tdD</code>, <code>tdm</code> -&gt; <code>int64</code> nanoseconds</td>
+<td><code>ts*:&lt;tz&gt;</code> / <code>tt*</code> / <code>ti*</code> timezone-aware timestamps, times, and intervals</td>
 </tr>
 <tr>
-<td><code>z</code>/<code>Z</code> (<code>Binary</code>/<code>LargeBinary</code>) &amp; <code>u</code>/<code>U</code> (<code>Utf8</code>/<code>LargeUtf8</code>) -&gt; <code>RaggedArray[uint8]</code></td>
+<td>Validity bitmaps (LSB-packed) -&gt; <code>MaskedArray(data, valid)</code></td>
 <td><code>vu</code>/<code>vz</code> (<code>Utf8View</code> / <code>BinaryView</code>)</td>
 </tr>
 <tr>
-<td><code>+l</code>/<code>+L</code> (<code>List</code>/<code>LargeList</code>) -&gt; <code>RaggedArray</code></td>
+<td><code>z</code>/<code>Z</code> (<code>Binary</code>/<code>LargeBinary</code>) &amp; <code>u</code>/<code>U</code> (<code>Utf8</code>/<code>LargeUtf8</code>) -&gt; <code>RaggedArray[uint8]</code></td>
 <td><code>+w:n</code> (<code>FixedSizeList</code>), <code>+m</code> (<code>Map</code>), <code>+ud</code>/<code>+us</code> (Unions), <code>+r</code> (Run-End Encoded)</td>
 </tr>
 <tr>
+<td><code>+l</code>/<code>+L</code> (<code>List</code>/<code>LargeList</code>) -&gt; <code>RaggedArray</code></td>
+<td>Dictionary-encoded arrays (decode to dense codes first)</td>
+</tr>
+<tr>
 <td><code>+s</code> (<code>Struct</code>/<code>RecordBatch</code>) &amp; <code>ArrowArrayStream</code> (multi-batch concat) -&gt; <code>Table</code></td>
-<td>Dictionary-encoded arrays (decode to dense codes first); nullable top-level Structs</td>
+<td>Nullable top-level Structs</td>
 </tr>
 </tbody>
 </table>
@@ -1916,62 +2041,89 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 <hr />
 <h2 id="4-pandas-parakeetpandas">4. pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h2>
 <p><code>parakeet.pandas</code> provides a thin columnar <code>Series</code> / <code>DataFrame</code> / <code>GroupBy</code> /
-<code>SeriesGroupBy</code> / <code>Rolling</code> / <code>Expanding</code> / <code>EWM</code> / <code>StringAccessor</code> layer over
-<code>parakeet.arrow.Table</code>, <code>MaskedArray</code>, and <code>RaggedArray</code>. Real
-<code>pandas.DataFrame</code> and <code>pandas.Series</code> objects can be passed directly into
-<code>@par.jit</code> (on both pandas 2.x and pandas 3+), where every operation compiles
-onto <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</code>, <code>IndexFilter</code>,
-<code>IndexExpand</code>, and fused <code>IndexScatter</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">ppd</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
+<code>SeriesGroupBy</code> / <code>PivotTable</code> / <code>Rolling</code> / <code>Expanding</code> / <code>EWM</code> /
+<code>StringAccessor</code> / <code>DatetimeAccessor</code> layer over <code>parakeet.arrow.Table</code>,
+<code>MaskedArray</code>, and <code>RaggedArray</code>. Real <code>pandas.DataFrame</code> and <code>pandas.Series</code>
+objects and top-level <code>pd.*</code> functions (<code>pd.merge</code>, <code>pd.concat</code>, <code>pd.cut</code>,
+<code>pd.qcut</code>, <code>pd.merge_asof</code>, <code>pd.pivot_table</code>, <code>pd.isna</code>, <code>pd.notna</code>) compile
+directly inside <code>@par.jit</code> (see also <a href="https://github.com/iskandr/parakeet/blob/master/examples/pandas_workflows.py"><code>examples/pandas_workflows.py</code></a>
+and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> guide).</p>
+<h3 id="example-1-sales-analytics-with-string-key-joins-groupby-and-pivot-tables">Example 1: Sales analytics with string-key joins, groupby, and pivot tables<a class="headerlink" href="#example-1-sales-analytics-with-string-key-joins-groupby-and-pivot-tables" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pd</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
 <a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">dept_report</span><span class="p">(</span><span class="n">df</span><span class="p">,</span> <span class="n">bonuses</span><span class="p">):</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>  <span class="n">active</span> <span class="o">=</span> <span class="n">df</span><span class="p">[</span><span class="n">df</span><span class="p">[</span><span class="s2">"active"</span><span class="p">]]</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">merged</span> <span class="o">=</span> <span class="n">active</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">bonuses</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"dept"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"left"</span><span class="p">)</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="n">summary</span> <span class="o">=</span> <span class="n">merged</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)[</span><span class="s2">"salary"</span><span class="p">]</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="s2">"sum"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">,</span> <span class="s2">"std"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">])</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>  <span class="n">centered</span> <span class="o">=</span> <span class="n">merged</span><span class="p">[</span><span class="s2">"salary"</span><span class="p">]</span> <span class="o">-</span> <span class="n">merged</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)[</span><span class="s2">"salary"</span><span class="p">]</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="s2">"mean"</span><span class="p">)</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>  <span class="k">return</span> <span class="n">summary</span><span class="o">.</span><span class="n">sort_values</span><span class="p">(</span><span class="s2">"mean"</span><span class="p">,</span> <span class="n">ascending</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span> <span class="n">centered</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">sales_report</span><span class="p">(</span><span class="n">orders</span><span class="p">,</span> <span class="n">rates</span><span class="p">):</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="c1"># Attribute column access, functional df["col"] = expr, callable assign, NumPy ufuncs on Series</span>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="n">orders</span><span class="p">[</span><span class="s2">"rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">orders</span><span class="o">.</span><span class="n">price</span> <span class="o">*</span> <span class="n">orders</span><span class="o">.</span><span class="n">qty</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>  <span class="n">orders</span> <span class="o">=</span> <span class="n">orders</span><span class="o">.</span><span class="n">assign</span><span class="p">(</span><span class="n">log_rev</span><span class="o">=</span><span class="k">lambda</span> <span class="n">d</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">d</span><span class="o">.</span><span class="n">rev</span><span class="p">))</span><span class="o">.</span><span class="n">pipe</span><span class="p">(</span><span class="k">lambda</span> <span class="n">d</span><span class="p">:</span> <span class="n">d</span><span class="p">[</span><span class="n">d</span><span class="o">.</span><span class="n">price</span> <span class="o">&gt;=</span> <span class="mf">15.0</span><span class="p">])</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>  <span class="c1"># String-key merge, string-key groupby with [len, min, max], and dense pivot_table</span>
+<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>  <span class="n">joined</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">orders</span><span class="p">,</span> <span class="n">rates</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"country"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"inner"</span><span class="p">)</span>
+<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>  <span class="n">joined</span><span class="p">[</span><span class="s2">"usd_rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">rev</span> <span class="o">*</span> <span class="n">joined</span><span class="o">.</span><span class="n">fx_rate</span>
+<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>  <span class="n">by_country</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"country"</span><span class="p">)</span><span class="o">.</span><span class="n">usd_rev</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="nb">len</span><span class="p">,</span> <span class="nb">min</span><span class="p">,</span> <span class="nb">max</span><span class="p">])</span>
+<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>  <span class="n">piv</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">pivot_table</span><span class="p">(</span><span class="n">joined</span><span class="p">,</span> <span class="n">values</span><span class="o">=</span><span class="s2">"usd_rev"</span><span class="p">,</span> <span class="n">index</span><span class="o">=</span><span class="s2">"country"</span><span class="p">,</span> <span class="n">columns</span><span class="o">=</span><span class="s2">"dept"</span><span class="p">,</span> <span class="n">aggfunc</span><span class="o">=</span><span class="s2">"sum"</span><span class="p">)</span>
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>  <span class="k">return</span> <span class="n">by_country</span><span class="p">,</span> <span class="n">piv</span>
+</code></pre></div>
+<h3 id="example-2-time-series-missing-value-interpolation-and-dt-calendar-math">Example 2: Time series, missing-value interpolation, and <code>.dt</code> calendar math<a class="headerlink" href="#example-2-time-series-missing-value-interpolation-and-dt-calendar-math" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">timeseries_features</span><span class="p">(</span><span class="n">ts_df</span><span class="p">):</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="n">clean</span> <span class="o">=</span> <span class="n">ts_df</span><span class="o">.</span><span class="n">val</span><span class="o">.</span><span class="n">interpolate</span><span class="p">()</span>
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>  <span class="n">ema</span> <span class="o">=</span> <span class="n">clean</span><span class="o">.</span><span class="n">ewm</span><span class="p">(</span><span class="n">span</span><span class="o">=</span><span class="mi">7</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>       <span class="c1"># lowers to chunkwise parallel affine IndexScan</span>
+<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>  <span class="n">roll</span> <span class="o">=</span> <span class="n">clean</span><span class="o">.</span><span class="n">rolling</span><span class="p">(</span><span class="mi">5</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>       <span class="c1"># fused rolling window</span>
+<a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>  <span class="n">is_weekend</span> <span class="o">=</span> <span class="n">ts_df</span><span class="o">.</span><span class="n">ts</span><span class="o">.</span><span class="n">dt</span><span class="o">.</span><span class="n">dayofweek</span> <span class="o">&gt;=</span> <span class="mi">5</span>
+<a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>  <span class="k">return</span> <span class="n">clean</span><span class="p">,</span> <span class="n">ema</span><span class="p">,</span> <span class="n">roll</span><span class="p">,</span> <span class="n">ts_df</span><span class="o">.</span><span class="n">ts</span><span class="o">.</span><span class="n">dt</span><span class="o">.</span><span class="n">month</span><span class="p">,</span> <span class="n">is_weekend</span>
+</code></pre></div>
+<h3 id="example-3-cleaning-rowcolumn-apply-describe-corr-and-cut">Example 3: Cleaning, row/column <code>apply</code>, <code>describe</code>, <code>corr</code>, and <code>cut</code><a class="headerlink" href="#example-3-cleaning-rowcolumn-apply-describe-corr-and-cut" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">summarize_and_bin</span><span class="p">(</span><span class="n">df</span><span class="p">):</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  <span class="n">col_ranges</span> <span class="o">=</span> <span class="n">df</span><span class="p">[[</span><span class="s2">"price"</span><span class="p">,</span> <span class="s2">"qty"</span><span class="p">]]</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">max</span><span class="p">()</span> <span class="o">-</span> <span class="n">c</span><span class="o">.</span><span class="n">min</span><span class="p">(),</span> <span class="n">axis</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>  <span class="n">row_totals</span> <span class="o">=</span> <span class="n">df</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">r</span><span class="p">[</span><span class="s2">"price"</span><span class="p">]</span> <span class="o">*</span> <span class="n">r</span><span class="p">[</span><span class="s2">"qty"</span><span class="p">],</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>  <span class="n">desc</span> <span class="o">=</span> <span class="n">df</span><span class="p">[[</span><span class="s2">"price"</span><span class="p">,</span> <span class="s2">"qty"</span><span class="p">]]</span><span class="o">.</span><span class="n">describe</span><span class="p">()</span>
+<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>  <span class="n">corr</span> <span class="o">=</span> <span class="n">df</span><span class="p">[[</span><span class="s2">"price"</span><span class="p">,</span> <span class="s2">"qty"</span><span class="p">]]</span><span class="o">.</span><span class="n">corr</span><span class="p">()</span>
+<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>  <span class="n">bins</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">cut</span><span class="p">(</span><span class="n">df</span><span class="o">.</span><span class="n">price</span><span class="p">,</span> <span class="n">bins</span><span class="o">=</span><span class="mi">5</span><span class="p">)</span>
+<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>  <span class="k">return</span> <span class="n">col_ranges</span><span class="p">,</span> <span class="n">row_totals</span><span class="p">,</span> <span class="n">desc</span><span class="p">,</span> <span class="n">corr</span><span class="p">,</span> <span class="n">bins</span>
 </code></pre></div>
 <table>
 <thead>
 <tr>
 <th>Supported in <code>parakeet.pandas</code></th>
-<th>Not supported (with alternatives)</th>
+<th>Boundary / alternative</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>Series</code>: arithmetic/comparisons (<code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>//</code>, <code>%</code>, <code>**</code>, <code>&amp;</code>, <code>|</code>, <code>~</code>, comparisons) with null propagation, <code>abs</code>/<code>clip</code>/<code>between</code>/<code>where</code>/<code>mask</code>/<code>round</code>/<code>astype</code>/<code>map</code>/<code>apply</code>, <code>isna</code>/<code>notna</code>/<code>fillna</code>/<code>ffill</code>/<code>bfill</code>/<code>dropna</code>, reductions &amp; order stats (<code>sum</code>/<code>mean</code>/<code>min</code>/<code>max</code>/<code>count</code>/<code>std</code>/<code>var</code>/<code>any</code>/<code>all</code>/<code>idxmin</code>/<code>idxmax</code>/<code>median</code>/<code>quantile</code>), <code>cumsum</code>/<code>cumprod</code>/<code>cummax</code>/<code>cummin</code></td>
-<td><code>Index</code> / <code>MultiIndex</code> automatic label alignment (tables are positional <code>0..N-1</code>)</td>
+<td><code>Series</code>: arithmetic/comparisons with null propagation, all NumPy ufuncs &amp; <code>np.where</code> via <code>__array__</code>, <code>abs</code>/<code>clip</code>/<code>between</code>/<code>where</code>/<code>mask</code>/<code>replace</code>/<code>round</code>/<code>astype</code>/<code>map</code>/<code>apply</code>, <code>isna</code>/<code>isnull</code>/<code>notna</code>/<code>notnull</code>/<code>fillna</code>/<code>ffill</code>/<code>bfill</code>/<code>interpolate</code>/<code>dropna</code>, reductions &amp; order stats (<code>sum</code>/<code>mean</code>/<code>min</code>/<code>max</code>/<code>count</code>/<code>std</code>/<code>var</code>/<code>any</code>/<code>all</code>/<code>idxmin</code>/<code>idxmax</code>/<code>median</code>/<code>quantile</code>/<code>corr</code>), <code>cumsum</code>/<code>cumprod</code>/<code>cummax</code>/<code>cummin</code>, <code>reset_index</code></td>
+<td><code>Index</code> / <code>MultiIndex</code> automatic label alignment (tables are positional <code>0..N-1</code>; join explicitly with <code>pd.merge</code>)</td>
 </tr>
 <tr>
-<td><code>Series</code> windows, strings &amp; ranking: <code>shift</code>, <code>diff</code>, <code>pct_change</code>, <code>isin</code>, <code>sort_values</code>, <code>argsort</code>, <code>rank(method="average"|"min"|"max"|"first")</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>unique</code>/<code>nunique</code>/<code>value_counts</code>, <code>cut(x, bins)</code>, <code>expanding().{sum,mean,min,max}</code>, <code>rolling(w).{sum,mean,min,max,var,std}</code>, <code>ewm(alpha|span|halflife|com).{mean,var,std}</code> (<code>mean</code> lowers to parallel affine scan; <code>var</code>/<code>std</code> are compiled sequential scans), <code>str.{len,startswith,endswith,contains,lower,upper}</code></td>
-<td><code>inplace=True</code> mutations (immutable Copy-on-Write semantics matching pandas 3.0); regex in <code>str.contains</code></td>
+<td><code>Series</code> windows, strings, dates &amp; ranking: <code>shift</code>, <code>diff</code>, <code>pct_change</code>, <code>isin</code>, <code>sort_values</code>, <code>argsort</code>, <code>rank</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>unique</code>/<code>nunique</code>/<code>value_counts</code> (numeric &amp; string), <code>cut(x, bins)</code> (int or edges), <code>qcut(x, q)</code>, <code>expanding()</code>, <code>rolling(w)</code>, <code>ewm(alpha\|span\|halflife\|com)</code>, <code>str.{len,startswith,endswith,contains,lower,upper}</code>, <code>dt.{year,month,day,dayofweek,weekday,dayofyear,quarter,hour,minute,second,nanosecond,is_leap_year}</code></td>
+<td><code>inplace=True</code> mutations (use Copy-on-Write return semantics); regex in <code>str.contains</code>; timezone-aware timestamps / <code>Period</code> / <code>Timedelta</code></td>
 </tr>
 <tr>
-<td><code>DataFrame</code>: <code>ppd.DataFrame({...})</code> (both Python and in-JIT), <code>df["col"]</code>, <code>df[["a", "b"]]</code>, <code>df[mask]</code> (including string/<code>RaggedArray</code> columns), <code>df.loc[...]</code>, <code>df.iloc[...]</code>, <code>shape</code>, <code>copy</code>, <code>head</code>/<code>tail</code>, <code>select</code>, <code>assign</code>, <code>drop</code>, <code>drop_duplicates</code>, <code>rename</code>, <code>dropna</code>, <code>fillna</code>, <code>sort_values</code>, <code>nlargest</code>/<code>nsmallest</code>, <code>len(df)</code>, <code>"col" in df</code>, <code>iter(df)</code></td>
-<td>Arbitrary Python <code>object</code> columns (UTF-8 strings are supported via <code>RaggedArray[uint8]</code>)</td>
+<td><code>DataFrame</code>: <code>df["col"]</code>, <code>df.col</code>, <code>df[["a", "b"]]</code>, <code>df[mask]</code>, <code>df["new"] = expr</code> (local functional rebinding), <code>df.loc[...]</code>, <code>df.iloc[...]</code>, <code>shape</code>, <code>copy</code>, <code>head</code>/<code>tail</code>, <code>select</code>, <code>assign(k=val_or_fn)</code>, <code>pipe</code>, <code>apply(axis=0\|1)</code>, <code>describe</code>, <code>corr</code>, <code>reset_index</code>, <code>drop</code>, <code>drop_duplicates</code> (numeric &amp; string), <code>rename</code>, <code>dropna</code>, <code>fillna</code>, <code>sort_values</code> (numeric &amp; string), <code>nlargest</code>/<code>nsmallest</code>, <code>len(df)</code>, <code>"col" in df</code>, <code>iter(df)</code></td>
+<td>Arbitrary mixed <code>object</code> columns; dynamic runtime <code>df.query(...)</code> / <code>df.eval(...)</code> string DSLs (write standard boolean masks)</td>
 </tr>
 <tr>
-<td><code>GroupBy</code> &amp; <code>SeriesGroupBy</code>: single-key <code>df.groupby(key_col, n_groups=None)</code>, multi-key <code>df.groupby(["k1", "k2"])</code>, and <code>df.groupby(...)["col"]</code> with <code>.sum()</code>/<code>.mean()</code>/<code>.min()</code>/<code>.max()</code>/<code>.prod()</code>/<code>.count()</code>/<code>.var()</code>/<code>.std()</code>/<code>.agg()</code>/<code>.transform()</code> (fuses sibling scatters)</td>
-<td>Dynamic-cardinality string groupby (encode string keys to integer IDs first)</td>
+<td><code>GroupBy</code> &amp; <code>SeriesGroupBy</code>: single-key &amp; multi-key <code>df.groupby(..., n_groups=None, as_index=True)</code> on numeric or string keys, attribute access <code>gb.col</code>, <code>.sum()</code>/<code>.mean()</code>/<code>.min()</code>/<code>.max()</code>/<code>.prod()</code>/<code>.count()</code>/<code>.size()</code>/<code>.var()</code>/<code>.std()</code>/<code>.first()</code>/<code>.last()</code>/<code>.nunique()</code>/<code>.agg(...)</code> (incl. <code>[len, min, max]</code>), <code>.transform()</code>, <code>.apply(fn)</code>, <code>pivot_table</code></td>
+<td><code>pivot_table</code> returns a dense <code>PivotTable(index, columns, values)</code> rather than dynamically named DataFrame columns</td>
 </tr>
 <tr>
-<td>Joins &amp; concat: <code>df.merge(right, on=..., how="left"|"inner")</code>, <code>merge_asof(left, right, on=..., direction="backward"|"forward"|"nearest")</code>, <code>df.join_lookup(key_col, FrozenHashTable, default=0)</code>, <code>parakeet.pandas.concat(objs)</code></td>
-<td>Many-to-many join expansion; timezone-aware <code>DatetimeIndex</code> / <code>PeriodIndex</code> / <code>Timedelta</code></td>
+<td>Joins &amp; concat: <code>df.merge</code> / <code>pd.merge(left, right, on=..., how="left"\|"inner")</code> (numeric or string keys), <code>pd.merge_asof</code>, <code>df.join_lookup(key_col, FrozenHashTable)</code>, <code>pd.concat(objs)</code></td>
+<td>Many-to-many join expansion</td>
 </tr>
 <tr>
-<td>Interop: direct <code>pd.DataFrame</code> / <code>pd.Series</code> arguments in <code>@par.jit</code>, <code>from_pandas()</code>, <code>to_pandas()</code> (Arrow on pandas 3+, nullable <code>ExtensionArray</code>/string/NumPy adapter on pandas 2.x)</td>
-<td><code>pivot</code> / <code>pivot_table</code> / <code>melt</code> / <code>stack</code>, custom Python UDFs in <code>rolling</code>/<code>apply(axis=1)</code></td>
+<td>Interop: direct <code>pd.DataFrame</code> / <code>pd.Series</code> args and <code>pd.*</code> module calls in <code>@par.jit</code>, <code>from_pandas()</code>, <code>to_pandas()</code></td>
+<td>Custom Python UDFs inside <code>rolling</code> / <code>expanding</code></td>
 </tr>
 </tbody>
 </table>
 <p>Inspect live via <code>par.pandas.api_info()</code>, <code>par.pandas.supported()</code>, and
 <code>par.pandas.unsupported()</code>.</p>
 <hr />
-<p><strong>See also:</strong> <a href="../supported/">Supported functions</a> · <a href="../release-benchmarks/#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas benchmarks</a> · <a href="../language/">Python subset, types &amp; OOP</a></p>
+<p><strong>See also:</strong> <a href="../porting/">Porting code to Parakeet</a> · <a href="../supported/">Supported functions</a> · <a href="../release-benchmarks/#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas benchmarks</a> · <a href="../language/">Python subset, types &amp; OOP</a></p>
 
 
 
@@ -2024,13 +2176,13 @@ onto <code>IndexMap</code>, <code>IndexReduce(where=)</code>, <code>IndexScan</c
         
         
           
-          <a href="../backends/" class="md-footer__link md-footer__link--next" aria-label="Next: Backends &amp; GPUs">
+          <a href="../porting/" class="md-footer__link md-footer__link--next" aria-label="Next: Porting code to Parakeet">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Backends & GPUs
+                Porting code to Parakeet
               </div>
             </div>
             <div class="md-footer__button md-icon">
