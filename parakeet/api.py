@@ -179,7 +179,7 @@ class Specialization:
           iv = int(v)
           ia.append(iv - _U64 if iv >= _I63 else iv)
       else:
-        _, elt, rank, strided, param = entry
+        _, elt, rank, stride_axes, param = entry
         da: DeviceArray | None = None
         if isinstance(v, DeviceArray):
           if dev is not None and v._device is dev:
@@ -196,11 +196,11 @@ class Specialization:
         arrays.append(arr)
         input_das.append(da)
         ptr = arr.ctypes.data
-        if strided:
+        if stride_axes is not None:
           low, high = _byte_bounds(arr)
           itemsize = elt.itemsize
           ia += [low, high - low, (ptr - low) // itemsize, *arr.shape]
-          ia += [s // itemsize for s in arr.strides]
+          ia += [arr.strides[ax] // itemsize for ax in stride_axes]
         else:
           ia += [ptr, arr.nbytes, 0, *arr.shape]
     n = len(ia)

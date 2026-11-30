@@ -741,22 +741,46 @@ class Elaborator(ArrayMixin):
           if raw_shape is not None and k < len(raw_shape):
             self.dim_facts[v.uid] = (leaf, k, classify_dim(int(raw_shape[k])))
           shape.append(v)
-      if layout == "C":
+      lkind = layout if isinstance(layout, str) else layout[0]
+      is_c = lkind == "C" or (lkind == "P" and layout[1] == tuple(range(rank)))
+      if is_c:
         stride_vars = None
+        stride_axes = None
         with self.in_entry():
           strides = self.c_strides(shape)
+        is_packed = True
+      elif lkind == "P":
+        order = layout[1]
+        stride_vars = None
+        stride_axes = None
+        with self.in_entry():
+          ordered = self.c_strides([shape[ax] for ax in order])
+          s_list: list[Expr] = [ONE] * rank
+          for pos_i, ax in enumerate(order):
+            s_list[ax] = ordered[pos_i]
+          strides = tuple(s_list)
+        is_packed = True
+      elif lkind == "U":
+        unit_ax = layout[1]
+        stride_axes = tuple(k for k in range(rank) if k != unit_ax)
+        stride_vars = tuple(Var(f"{name}_s{k}", I) for k in stride_axes)
+        var_by_ax = dict(zip(stride_axes, stride_vars))
+        strides = tuple(ONE if k == unit_ax else var_by_ax[k] for k in range(rank))
+        is_packed = False
       else:
+        stride_axes = tuple(range(rank))
         stride_vars = tuple(Var(f"{name}_s{k}", I) for k in range(rank))
         strides = stride_vars
-      param = ArrayParam(buf, off, shape_vars, stride_vars)
+        is_packed = False
+      param = ArrayParam(buf, off, shape_vars, stride_vars, stride_axes=stride_axes)
       self.params.append(param)
       self.array_params.append(param)
       root = Root(None, name, param)
       arr = ArrayVal(
                 elt, tuple(shape), buf=buf, offset=off, strides=strides,
-                roots=frozenset({root}), contig=layout == "C",
+                roots=frozenset({root}), contig=is_c,
             )  # fmt: skip
-      arr.inj = layout == "C"
+      arr.inj = is_packed
       return arr
     if tag == "rec":
       return key[1].build(self.value_from_key(key[2], source, pos, name))

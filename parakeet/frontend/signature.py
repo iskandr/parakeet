@@ -138,6 +138,76 @@ def _convert_array(arr: np.ndarray) -> np.ndarray:
   raise Unsupported(f"arrays of dtype {dt.name} are not supported")
 
 
+_C_ORDERS = tuple(tuple(range(r)) for r in range(16))
+_F_ORDERS = tuple(tuple(range(r - 1, -1, -1)) for r in range(16))
+
+
+def classify_layout(arr: np.ndarray) -> tuple:
+  """Classify an array's memory layout into the 4-state LayoutKey lattice:
+
+  - ``("P", order)``: packed (dense, zero gaps) with axes ordered outermost to
+    innermost; ``C`` is ``("P", (0, 1, ..., r-1))`` and ``F`` / ``A.T`` is
+    ``("P", (r-1, ..., 0))``. Zero runtime strides are passed.
+  - ``("U", axis)``: general outer runtime strides, statically unit stride (1)
+    on ``axis`` (e.g. pitched slices ``A[:, :k]`` or broadcast/reversed outer
+    views with contiguous inner rows).
+  - ``("S",)``: general discontiguous layout; all strides passed at runtime.
+  """
+  ndim = arr.ndim
+  if arr.flags.c_contiguous:
+    return ("P", _C_ORDERS[ndim] if ndim < 16 else tuple(range(ndim)))
+  if arr.flags.f_contiguous:
+    return ("P", _F_ORDERS[ndim] if ndim < 16 else tuple(range(ndim - 1, -1, -1)))
+
+  shape = arr.shape
+  strides = arr.strides
+  itemsize = arr.itemsize
+
+  # Check for dense permuted layouts (e.g. NHWC, (B, H, T, D) attention views) up to rank 4.
+  if ndim <= 4 and arr.size > 0:
+    non_unit = [k for k in range(ndim) if shape[k] > 1]
+    if non_unit and all(strides[k] > 0 for k in non_unit):
+      non_unit.sort(key=lambda k: (-strides[k], k))
+      expected = itemsize
+      packed = True
+      for ax in reversed(non_unit):
+        if strides[ax] != expected:
+          packed = False
+          break
+        expected *= shape[ax]
+      if packed:
+        unit_axes = [k for k in range(ndim) if shape[k] == 1]
+        return ("P", tuple(unit_axes + non_unit))
+
+  # Pitched / strided array with a statically unit-stride non-unit axis (prefer innermost).
+  for k in range(ndim - 1, -1, -1):
+    if shape[k] > 1 and strides[k] == itemsize:
+      return ("U", k)
+
+  return ("S",)
+
+
+def describe_layout(layout, rank: int) -> str:
+  """Format a LayoutKey suffix for human-readable type descriptions."""
+  if layout == "C":
+    return ""
+  if layout == "S":
+    return ", strided"
+  kind = layout[0]
+  if kind == "P":
+    order = layout[1]
+    c_order = _C_ORDERS[rank] if rank < 16 else tuple(range(rank))
+    if order == c_order:
+      return ""
+    f_order = _F_ORDERS[rank] if rank < 16 else tuple(range(rank - 1, -1, -1))
+    if rank >= 2 and order == f_order:
+      return ", F"
+    return f", packed{order}"
+  if kind == "U":
+    return f", unit_axis={layout[1]}"
+  return ", strided"
+
+
 def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   """Return the type key of ``value`` and append its runtime leaves to ``leaves``.
 
@@ -157,7 +227,7 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       "a",
       elt,
       len(shape),
-      "C" if host.flags.c_contiguous else "S",
+      classify_layout(host),
       tuple([d == 1 for d in shape]),
     )
   if t is np.ndarray:
@@ -182,8 +252,7 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
         fixups.append((value, converted))
       value = converted
       elt = _DIRECT[value.dtype]
-    c_contig = value.flags.c_contiguous
-    if not c_contig:
+    if not value.flags.c_contiguous:
       itemsize = value.itemsize
       for s in value.strides:
         if s % itemsize:
@@ -192,7 +261,6 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
           if fixups is not None:
             fixups.append((value, converted))
           value = converted
-          c_contig = True
           break
     leaves.append(value)
     shape = value.shape
@@ -200,7 +268,7 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       "a",
       elt,
       len(shape),
-      "C" if c_contig else "S",
+      classify_layout(value),
       tuple([d == 1 for d in shape]),
     )
   if t is float:
@@ -402,7 +470,7 @@ def describe(key: Key) -> str:
   if tag == "c":
     return f"{describe(('s', key[1]))}={key[2]!r}"
   if tag == "a":
-    return f"array[{key[1].name}, {key[2]}d{'' if key[3] == 'C' else ', strided'}]"
+    return f"array[{key[1].name}, {key[2]}d{describe_layout(key[3], key[2])}]"
   if tag == "rec":
     return key[1].cls.__name__ + describe(key[2])
   if tag == "t":

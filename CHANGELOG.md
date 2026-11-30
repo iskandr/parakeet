@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.22.0 (November 30, 2026)
+
+Generalized array layout specialization key replacing binary `contig: bool`
+with a compact 4-state `LayoutKey` lattice (`Packed(order)`, `UnitAxis(axis)`,
+`Strided`) across the frontend signature, elaborator, IR, and C/GPU ABI
+(Closes #154).
+
+### Frontend, IR, and ABI (`parakeet/frontend/signature.py`, `elab.py`, `syntax/ir.py`, `backends/c.py`, `api.py`)
+
+- **4-state `LayoutKey` lattice (`classify_layout`, `describe_layout`):**
+  - `("P", order)` (**Packed**): dense layouts with zero gaps and zero runtime
+    stride arguments. C-contiguous is `("P", (0, ..., r-1))`, Fortran / `A.T`
+    is `("P", (r-1, ..., 0))`, and dense permuted tensors up to rank 4 (such as
+    NHWC and `(B, H, T, D)` attention views) get exact symbolic strides and
+    `inj = True` without copying.
+  - `("U", axis)` (**UnitAxis**): general outer runtime strides with statically
+    hardcoded `stride[axis] = 1`, covering pitched slices (`A[:, :k]`,
+    `A.T[:k, :]`), reversed outer axes (`A[::-1, :]`), and broadcast views with
+    contiguous inner rows.
+  - `("S",)` (**Strided**): fully discontiguous layouts with all strides passed
+    at runtime.
+- **Minimal runtime stride ABI (`ArrayParam.stride_axes`):** `Packed` inputs
+  pass 0 runtime strides, `UnitAxis` inputs pass `rank - 1` runtime strides,
+  and `Strided` inputs pass `rank` runtime strides. Static `Const(1)` strides
+  automatically unlock zero-copy BLAS (`A.T @ B`, `A @ B.T`), CPU SIMD
+  vectorization, and coalesced GPU loads with zero downstream special cases.
+- **Tests (`tests/test_layout_lattice.py`):** Added unit, autodiff, in-place
+  mutation, cache-stability, and CUDA simulator tests covering all lattice
+  states.
+
 ## 1.21.0 (November 30, 2026)
 
 CUDA Phase 1 runtime and occupancy acceleration: dynamic multi-tile WMMA
