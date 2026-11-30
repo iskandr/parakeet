@@ -122,7 +122,7 @@ whereas Parakeet generates scalar C/MSL/CUDA kernels.)*
 
     ```bash
     pip install runplz google-colab-cli
-    runplz colab tools/colab_job.py   # T4; set PK_COLAB_GPU=A100 for A100
+    runplz colab tools/colab_job.py   # T4; set PARAKEET_COLAB_GPU=A100 for A100
     ```
 
 ## Device residency and data movement

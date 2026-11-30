@@ -38,9 +38,9 @@ TEXT = "#0f172a"
 MUTED = "#475569"
 SUBTLE = "#64748b"
 
-PK_MAIN = "#0d9488"  # Parakeet primary (teal)
-PK_ALT = "#0f766e"  # Parakeet secondary (deep teal)
-PK_LEGACY = "#d97706"  # Earlier Parakeet baseline (amber)
+PAR_MAIN = "#0d9488"  # Parakeet primary (teal)
+PAR_ALT = "#0f766e"  # Parakeet secondary (deep teal)
+PAR_LEGACY = "#d97706"  # Earlier Parakeet baseline (amber)
 BASE_BLUE = "#2563eb"  # Compiled / specialist baselines
 BASE_PURPLE = "#7c3aed"  # Bio C/Cython baselines
 BASE_SLATE = "#64748b"  # Eager / NumPy / CuPy baselines
@@ -158,11 +158,11 @@ def _make_single_dot_svg(
 
   # Clean dynamic legend row underneath subtitle matching the actual colors plotted
   used_colors = {c for _, _, c, _ in arms}
-  legend_items = [(PK_MAIN, "Parakeet")]
+  legend_items = [(PAR_MAIN, "Parakeet")]
   if show_legacy_legend:
-    legend_items.append((PK_LEGACY, "Parakeet 1.0.0"))
-  elif PK_LEGACY in used_colors:
-    legend_items.append((PK_LEGACY, legacy_label or "Parakeet ablation / PTX"))
+    legend_items.append((PAR_LEGACY, "Parakeet 1.0.0"))
+  elif PAR_LEGACY in used_colors:
+    legend_items.append((PAR_LEGACY, legacy_label or "Parakeet ablation / PTX"))
   if BASE_BLUE in used_colors:
     legend_items.append((BASE_BLUE, "Compiled / Specialist"))
   if BASE_PURPLE in used_colors:
@@ -179,12 +179,12 @@ def _make_single_dot_svg(
     legend_items.append((BASE_SLATE, slate_lbl))
   lx = 20.0
   for color, lbl in legend_items:
-    out.append(f'<circle cx="{lx + 5:.1f}" cy="66" r="4.5" fill="{color}"/>')
+    out.append(f'<rect x="{lx:.1f}" y="61" width="12" height="10" rx="2.5" fill="{color}" fill-opacity="0.88"/>')
     out.append(
-      f'<text x="{lx + 14:.1f}" y="70" font-family="{FONT}" font-size="12" '
-      f'font-weight="{"600" if color == PK_MAIN else "500"}" fill="{PK_ALT if color == PK_MAIN else TEXT}">{_esc(lbl)}</text>'
+      f'<text x="{lx + 16:.1f}" y="70" font-family="{FONT}" font-size="12" '
+      f'font-weight="{"600" if color == PAR_MAIN else "500"}" fill="{PAR_ALT if color == PAR_MAIN else TEXT}">{_esc(lbl)}</text>'
     )
-    lx += len(lbl) * 6.8 + 30.0
+    lx += len(lbl) * 6.8 + 34.0
 
   # Plot frame
   out.append(
@@ -227,7 +227,7 @@ def _make_single_dot_svg(
     iqr = q3 - q1
 
     if is_pk:
-      bg_fill = "#fffbeb" if color == PK_LEGACY else "#f0fdfa"
+      bg_fill = "#fffbeb" if color == PAR_LEGACY else "#f0fdfa"
       out.append(
         f'<rect x="{plot_x0 + 1:.1f}" y="{cy - row_h * 0.44:.1f}" '
         f'width="{plot_w - 2:.1f}" height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
@@ -241,30 +241,20 @@ def _make_single_dot_svg(
       )
 
     weight = "700" if is_pk else "500"
-    label_fill = PK_LEGACY if color == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+    label_fill = PAR_LEGACY if color == PAR_LEGACY else (PAR_ALT if is_pk else TEXT)
     out.append(
       f'<text x="{plot_x0 - 10:.1f}" y="{cy + 4.8:.1f}" text-anchor="end" '
       f'font-family="{FONT}" font-size="13.5" font-weight="{weight}" fill="{label_fill}">{_esc(name)}</text>'
     )
 
-    x_lo, x_q1, x_med, x_q3, x_hi = sx(lo), sx(q1), sx(med), sx(q3), sx(hi)
+    bw = max(6.0, sx(med) - plot_x0)
     out.append(
-      f'<line x1="{x_lo:.1f}" y1="{cy:.1f}" x2="{x_hi:.1f}" y2="{cy:.1f}" '
-      f'stroke="{color}" stroke-opacity="0.55" stroke-width="2.0"/>'
+      f'<rect x="{plot_x0:.1f}" y="{cy - 10.0:.1f}" width="{bw:.1f}" height="20.0" '
+      f'rx="3.5" fill="{color}" fill-opacity="0.88"/>'
     )
-
-    for j, sv in enumerate(samples):
-      dx = sx(sv)
-      dy = cy + _jitter(f"{title}:{name}", j, amplitude=7.0)
-      out.append(f'<circle cx="{dx:.1f}" cy="{dy:.1f}" r="2.8" fill="{color}" fill-opacity="0.34"/>')
-
-    box_w = max(4.0, x_q3 - x_q1)
-    box_x = x_q1 if (x_q3 - x_q1) >= 4.0 else x_med - 2.0
-    out.append(
-      f'<rect x="{box_x:.1f}" y="{cy - 7.0:.1f}" width="{box_w:.1f}" height="14.0" '
-      f'rx="3" fill="{color}" fill-opacity="0.30" stroke="{color}" stroke-width="1.6"/>'
-    )
-    out.append(f'<circle cx="{x_med:.1f}" cy="{cy:.1f}" r="5.0" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>')
+    for sv in samples:
+      dx = min(plot_x0 + plot_w - 3.0, sx(sv))
+      out.append(f'<circle cx="{dx:.1f}" cy="{cy:.1f}" r="2.6" fill="{TEXT}" fill-opacity="0.44"/>')
 
     med_txt = f"{_fmt_ms(med)} ms"
     iqr_txt = f"±{_fmt_ms(iqr / 2)}" if iqr >= 0.002 else ""
@@ -354,7 +344,7 @@ def _make_combined_gpu_cpu_dot_svg(
   ]
 
   used_colors = {c for _, _, c, _ in all_arms}
-  legend_items = [(PK_MAIN, "Parakeet")]
+  legend_items = [(PAR_MAIN, "Parakeet")]
   if BASE_BLUE in used_colors:
     legend_items.append((BASE_BLUE, "Compiled / Specialist"))
   if BASE_PURPLE in used_colors:
@@ -363,12 +353,12 @@ def _make_combined_gpu_cpu_dot_svg(
     legend_items.append((BASE_SLATE, "Eager / NumPy / CuPy"))
   lx = 20.0
   for color, lbl in legend_items:
-    out.append(f'<circle cx="{lx + 5:.1f}" cy="66" r="4.5" fill="{color}"/>')
+    out.append(f'<rect x="{lx:.1f}" y="61" width="12" height="10" rx="2.5" fill="{color}" fill-opacity="0.88"/>')
     out.append(
-      f'<text x="{lx + 14:.1f}" y="70" font-family="{FONT}" font-size="12" '
-      f'font-weight="{"600" if color == PK_MAIN else "500"}" fill="{PK_ALT if color == PK_MAIN else TEXT}">{_esc(lbl)}</text>'
+      f'<text x="{lx + 16:.1f}" y="70" font-family="{FONT}" font-size="12" '
+      f'font-weight="{"600" if color == PAR_MAIN else "500"}" fill="{PAR_ALT if color == PAR_MAIN else TEXT}">{_esc(lbl)}</text>'
     )
-    lx += len(lbl) * 6.8 + 30.0
+    lx += len(lbl) * 6.8 + 34.0
 
   # Plot frame
   out.append(
@@ -422,7 +412,7 @@ def _make_combined_gpu_cpu_dot_svg(
       iqr = q3 - q1
 
       if is_pk:
-        bg_fill = "#fffbeb" if color == PK_LEGACY else "#f0fdfa"
+        bg_fill = "#fffbeb" if color == PAR_LEGACY else "#f0fdfa"
         out.append(
           f'<rect x="{plot_x0 + 1:.1f}" y="{cy - row_h * 0.44:.1f}" '
           f'width="{plot_w - 2:.1f}" height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
@@ -436,28 +426,20 @@ def _make_combined_gpu_cpu_dot_svg(
         )
 
       weight = "700" if is_pk else "500"
-      label_fill = PK_LEGACY if color == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+      label_fill = PAR_LEGACY if color == PAR_LEGACY else (PAR_ALT if is_pk else TEXT)
       out.append(
         f'<text x="{plot_x0 - 10:.1f}" y="{cy + 4.5:.1f}" text-anchor="end" '
         f'font-family="{FONT}" font-size="13" font-weight="{weight}" fill="{label_fill}">{_esc(name)}</text>'
       )
 
-      x_lo, x_q1, x_med, x_q3, x_hi = sx(lo), sx(q1), sx(med), sx(q3), sx(hi)
+      bw = max(6.0, sx(med) - plot_x0)
       out.append(
-        f'<line x1="{x_lo:.1f}" y1="{cy:.1f}" x2="{x_hi:.1f}" y2="{cy:.1f}" '
-        f'stroke="{color}" stroke-opacity="0.55" stroke-width="2.0"/>'
+        f'<rect x="{plot_x0:.1f}" y="{cy - 9.5:.1f}" width="{bw:.1f}" height="19.0" '
+        f'rx="3.5" fill="{color}" fill-opacity="0.88"/>'
       )
-      for j, sv in enumerate(samples):
-        dx = sx(sv)
-        dy = cy + _jitter(f"{title}:{sec_title}:{name}", j, amplitude=6.5)
-        out.append(f'<circle cx="{dx:.1f}" cy="{dy:.1f}" r="2.7" fill="{color}" fill-opacity="0.34"/>')
-      box_w = max(4.0, x_q3 - x_q1)
-      box_x = x_q1 if (x_q3 - x_q1) >= 4.0 else x_med - 2.0
-      out.append(
-        f'<rect x="{box_x:.1f}" y="{cy - 6.5:.1f}" width="{box_w:.1f}" height="13.0" '
-        f'rx="3" fill="{color}" fill-opacity="0.30" stroke="{color}" stroke-width="1.6"/>'
-      )
-      out.append(f'<circle cx="{x_med:.1f}" cy="{cy:.1f}" r="4.8" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>')
+      for sv in samples:
+        dx = min(plot_x0 + plot_w - 3.0, sx(sv))
+        out.append(f'<circle cx="{dx:.1f}" cy="{cy:.1f}" r="2.5" fill="{TEXT}" fill-opacity="0.44"/>')
 
       med_txt = f"{_fmt_ms(med)} ms"
       iqr_txt = f"±{_fmt_ms(iqr / 2)}" if iqr >= 0.002 else ""
@@ -554,9 +536,9 @@ def make_scaling_latency_svg(data: dict) -> str:
   )
 
   series = [
-    ("Parakeet 1.0.0 (full Q×R score matrix)", base_rows, PK_LEGACY, "0", -6.0),
-    ("Parakeet tiled fold (broadcasting NumPy)", cur_np, PK_MAIN, "0", 0.0),
-    ("Parakeet tiled fold (nested par.map)", cur_dsl, PK_ALT, "5,3", 6.0),
+    ("Parakeet 1.0.0 (full Q×R score matrix)", base_rows, PAR_LEGACY, "0", -6.0),
+    ("Parakeet tiled fold (broadcasting NumPy)", cur_np, PAR_MAIN, "0", 0.0),
+    ("Parakeet tiled fold (nested par.map)", cur_dsl, PAR_ALT, "5,3", 6.0),
   ]
 
   for label, rdict, color, dash, xoff in series:
@@ -582,11 +564,11 @@ def make_scaling_latency_svg(data: dict) -> str:
   x16 = sx(16384)
   out.append(
     f'<text x="{x16 - 14:.1f}" y="{sy(base_rows[16384]["median_ms"]) - 10:.1f}" text-anchor="end" '
-    f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PK_LEGACY}">2.60 ms (1.0.0)</text>'
+    f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PAR_LEGACY}">2.60 ms (1.0.0)</text>'
   )
   out.append(
     f'<text x="{x16 - 14:.1f}" y="{sy(cur_np[16384]["median_ms"]) - 12:.1f}" text-anchor="end" '
-    f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PK_ALT}">0.54 ms (4.8× faster)</text>'
+    f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PAR_ALT}">0.54 ms (4.8× faster)</text>'
   )
 
   # Legend box top-left
@@ -654,21 +636,21 @@ def make_scaling_memory_svg() -> str:
     y1 = smy(mem_old[i])
     out.append(
       f'<rect x="{cx - bar_w - 5:.1f}" y="{y1:.1f}" width="{bar_w:.1f}" height="{smy(0) - y1:.1f}" '
-      f'rx="4" fill="{PK_LEGACY}" fill-opacity="0.88"/>'
+      f'rx="4" fill="{PAR_LEGACY}" fill-opacity="0.88"/>'
     )
     out.append(
       f'<text x="{cx - bar_w / 2 - 5:.1f}" y="{y1 - 6:.1f}" text-anchor="middle" font-family="{MONO}" '
-      f'font-size="12" font-weight="700" fill="{PK_LEGACY}">{mem_old[i]:.0f} MiB</text>'
+      f'font-size="12" font-weight="700" fill="{PAR_LEGACY}">{mem_old[i]:.0f} MiB</text>'
     )
     y2 = smy(mem_new[i])
     h2 = max(4.0, smy(0) - y2)
     out.append(
-      f'<rect x="{cx + 5:.1f}" y="{smy(0) - h2:.1f}" width="{bar_w:.1f}" height="{h2:.1f}" rx="4" fill="{PK_MAIN}"/>'
+      f'<rect x="{cx + 5:.1f}" y="{smy(0) - h2:.1f}" width="{bar_w:.1f}" height="{h2:.1f}" rx="4" fill="{PAR_MAIN}"/>'
     )
     lbl_new = "192 KiB" if r == 1024 else ("768 KiB" if r == 4096 else "3.0 MiB")
     out.append(
       f'<text x="{cx + bar_w / 2 + 5:.1f}" y="{smy(0) - h2 - 6:.1f}" text-anchor="middle" font-family="{MONO}" '
-      f'font-size="12" font-weight="700" fill="{PK_ALT}">{lbl_new}</text>'
+      f'font-size="12" font-weight="700" fill="{PAR_ALT}">{lbl_new}</text>'
     )
     out.append(
       f'<text x="{cx:.1f}" y="{ry0 + rh + 22:.1f}" text-anchor="middle" font-family="{MONO}" '
@@ -678,11 +660,11 @@ def make_scaling_memory_svg() -> str:
   out.append(
     f'<rect x="{rx0 + 12:.1f}" y="{ry0 + 12:.1f}" width="266" height="54" rx="6" fill="#ffffff" fill-opacity="0.95" stroke="{GRID}"/>'
   )
-  out.append(f'<rect x="{rx0 + 22:.1f}" y="{ry0 + 23:.1f}" width="14" height="12" rx="2" fill="{PK_LEGACY}"/>')
+  out.append(f'<rect x="{rx0 + 22:.1f}" y="{ry0 + 23:.1f}" width="14" height="12" rx="2" fill="{PAR_LEGACY}"/>')
   out.append(
     f'<text x="{rx0 + 44:.1f}" y="{ry0 + 33:.1f}" font-family="{FONT}" font-size="12.5" fill="{TEXT}">Parakeet 1.0.0 (full Q×R matrix)</text>'
   )
-  out.append(f'<rect x="{rx0 + 22:.1f}" y="{ry0 + 44:.1f}" width="14" height="12" rx="2" fill="{PK_MAIN}"/>')
+  out.append(f'<rect x="{rx0 + 22:.1f}" y="{ry0 + 44:.1f}" width="14" height="12" rx="2" fill="{PAR_MAIN}"/>')
   out.append(
     f'<text x="{rx0 + 44:.1f}" y="{ry0 + 54:.1f}" font-family="{FONT}" font-size="12.5" fill="{TEXT}">Parakeet tiled partial winners</text>'
   )
@@ -708,9 +690,9 @@ def _make_nanogpt_single_svg(
   order = [
     ("JAX (jit, XLA)", "jax_jit", BASE_PURPLE, False),
     ("torch.compile", "torch_compile", BASE_BLUE, False),
-    ("Parakeet (TF32, WMMA)", "parakeet_tf32_wmma", PK_MAIN, True),
-    ("Parakeet (FP32)", "parakeet_fp32", PK_ALT, True),
-    ("Parakeet 0dcb7d5 (TF32)", "parakeet_prev_tf32", PK_LEGACY, True),
+    ("Parakeet (TF32, WMMA)", "parakeet_tf32_wmma", PAR_MAIN, True),
+    ("Parakeet (FP32)", "parakeet_fp32", PAR_ALT, True),
+    ("Parakeet 0dcb7d5 (TF32)", "parakeet_prev_tf32", PAR_LEGACY, True),
     ("PyTorch (eager)", "torch_eager", BASE_SLATE, False),
   ]
   rows = [(lbl, float(cfg_d[key]["median_ms"]), col, is_pk) for lbl, key, col, is_pk in order if key in cfg_d]
@@ -753,7 +735,7 @@ def _make_nanogpt_single_svg(
   for i, (label, val, color, is_pk) in enumerate(rows):
     cy = py0 + (i + 0.5) * row_h
     if is_pk:
-      bg_fill = "#fffbeb" if color == PK_LEGACY else "#f0fdfa"
+      bg_fill = "#fffbeb" if color == PAR_LEGACY else "#f0fdfa"
       out.append(
         f'<rect x="{px0 + 1:.1f}" y="{cy - row_h * 0.44:.1f}" width="{pw - 2:.1f}" '
         f'height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
@@ -763,7 +745,7 @@ def _make_nanogpt_single_svg(
         f'<line x1="{px0:.1f}" y1="{py0 + i * row_h:.1f}" x2="{px0 + pw:.1f}" y2="{py0 + i * row_h:.1f}" stroke="{GRID_SUB}"/>'
       )
     weight = "700" if is_pk else "500"
-    lfill = PK_LEGACY if color == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+    lfill = PAR_LEGACY if color == PAR_LEGACY else (PAR_ALT if is_pk else TEXT)
     out.append(
       f'<text x="{px0 - 10:.1f}" y="{cy + 4.8:.1f}" text-anchor="end" font-family="{FONT}" '
       f'font-size="13.5" font-weight="{weight}" fill="{lfill}">{_esc(label)}</text>'
@@ -854,10 +836,10 @@ def make_bio_individual_svgs(bio_data: dict, *, suffix: str = "m1pro") -> list[t
   def color_for(name: str) -> tuple[str, bool]:
     if name.startswith("Parakeet"):
       if "naive" in name or "1T" in name or "loop" in name:
-        return PK_LEGACY if "1T" in name else PK_ALT, True
+        return PAR_LEGACY if "1T" in name else PAR_ALT, True
       if any(k in name for k in ("multicore", "comprehension", "parfor", "cell list", "rolling")):
-        return PK_MAIN, True
-      return PK_ALT, True
+        return PAR_MAIN, True
+      return PAR_ALT, True
     if any(
       k in name for k in ("edlib", "rapidfuzz", "parasail", "RDKit", "minimap2", "salmon", "Numba", "PyTorch", "SciPy")
     ):
@@ -975,10 +957,10 @@ def make_bio_individual_svgs(bio_data: dict, *, suffix: str = "m1pro") -> list[t
       col_hex, is_pk = color_for(arm_name)
       disp_name = clean_bio_label(arm_name)
       weight = "700" if is_pk else "500"
-      lfill = PK_LEGACY if col_hex == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+      lfill = PAR_LEGACY if col_hex == PAR_LEGACY else (PAR_ALT if is_pk else TEXT)
 
       if is_pk:
-        bg_fill = "#fffbeb" if col_hex == PK_LEGACY else "#f0fdfa"
+        bg_fill = "#fffbeb" if col_hex == PAR_LEGACY else "#f0fdfa"
         lines.append(
           f'<rect x="{bar_left + 1:.1f}" y="{cy - row_h * 0.44:.1f}" width="{bar_max_w - 2:.1f}" '
           f'height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
@@ -1074,11 +1056,11 @@ def _make_cpu_suite_svgs(
       "nn",
       "large",
       [
-        ("pk-par", "Parakeet (par operators)", PK_MAIN, True),
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-comp", "Parakeet (comprehension)", PK_ALT, True),
-        ("pk-map", "Parakeet (nested par.map)", PK_ALT, True),
-        ("pk-loop", "Parakeet (loop, 1T)", PK_LEGACY, True),
+        ("pk-par", "Parakeet (par operators)", PAR_MAIN, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-comp", "Parakeet (comprehension)", PAR_ALT, True),
+        ("pk-map", "Parakeet (nested par.map)", PAR_ALT, True),
+        ("pk-loop", "Parakeet (loop, 1T)", PAR_LEGACY, True),
         ("torch-cdist", "PyTorch (cdist)", BASE_BLUE, False),
         ("sklearn-brute", "scikit-learn (brute)", BASE_BLUE, False),
         ("numba-parallel", "Numba (parallel)", BASE_BLUE, False),
@@ -1109,11 +1091,11 @@ def _make_cpu_suite_svgs(
       "rbf",
       "large",
       [
-        ("pk-comp", "Parakeet (comprehension)", PK_MAIN, True),
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-par", "Parakeet (par operators)", PK_ALT, True),
-        ("pk-helpers", "Parakeet (helpers)", PK_ALT, True),
-        ("pk-loop", "Parakeet (loop, 1T)", PK_LEGACY, True),
+        ("pk-comp", "Parakeet (comprehension)", PAR_MAIN, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-par", "Parakeet (par operators)", PAR_ALT, True),
+        ("pk-helpers", "Parakeet (helpers)", PAR_ALT, True),
+        ("pk-loop", "Parakeet (loop, 1T)", PAR_LEGACY, True),
         ("torch-cdist", "PyTorch (cdist)", BASE_BLUE, False),
         ("numba-parallel", "Numba (parallel)", BASE_BLUE, False),
         ("keops", "PyKeOps", BASE_BLUE, False),
@@ -1142,10 +1124,10 @@ def _make_cpu_suite_svgs(
       "split",
       "default",
       [
-        ("pk-par", "Parakeet (par operators)", PK_MAIN, True),
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-loop", "Parakeet (loop)", PK_ALT, True),
-        ("pk-comp", "Parakeet (comprehension)", PK_ALT, True),
+        ("pk-par", "Parakeet (par operators)", PAR_MAIN, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-loop", "Parakeet (loop)", PAR_ALT, True),
+        ("pk-comp", "Parakeet (comprehension)", PAR_ALT, True),
         ("numba-parallel", "Numba (parallel)", BASE_BLUE, False),
         ("numba", "Numba (1T)", BASE_BLUE, False),
         ("torch-scatter", "PyTorch (scatter)", BASE_BLUE, False),
@@ -1192,9 +1174,9 @@ def _make_cpu_suite_svgs(
       ds_arms = []
       for name, st in td["datasets"][ds_key].items():
         is_pk = name.startswith("Parakeet")
-        col = PK_MAIN if ("BFS->DFS" in name and "multicore" in name) else (PK_ALT if is_pk else BASE_BLUE)
+        col = PAR_MAIN if ("BFS->DFS" in name and "multicore" in name) else (PAR_ALT if is_pk else BASE_BLUE)
         if is_pk and "1T" in name:
-          col = PK_LEGACY
+          col = PAR_LEGACY
         clean_t = name.replace("BFS->DFS", "BFS→DFS").replace("multicore", threads_tag)
         ds_arms.append((clean_t, st["samples_ms"], col, is_pk))
       ds_arms.sort(key=lambda item: median(item[1]))
@@ -1268,9 +1250,9 @@ def _make_cpu_suite_svgs(
       for name, st in sd["workloads"][key]["arms"].items():
         is_pk = name.startswith("Parakeet")
         if is_pk and ("1T" in name or "loop" in name):
-          col = PK_LEGACY
+          col = PAR_LEGACY
         elif is_pk:
-          col = PK_MAIN if ("NumPy" in name or "par operators" in name or "parallel" in name) else PK_ALT
+          col = PAR_MAIN if ("NumPy" in name or "par operators" in name or "parallel" in name) else PAR_ALT
         elif "NumPy" in name:
           col = BASE_SLATE
         else:
@@ -1318,11 +1300,11 @@ def _make_pandas_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       for name, st in data["workloads"][key]["arms"].items():
         is_pk = name.startswith("Parakeet")
         if is_pk and ("1T" in name or "loop" in name):
-          col = PK_LEGACY
+          col = PAR_LEGACY
         elif is_pk and ("direct pd." in name or "dynamic keys" in name):
-          col = PK_ALT
+          col = PAR_ALT
         elif is_pk:
-          col = PK_MAIN
+          col = PAR_MAIN
         elif "NumPy" in name or "pandas" in name.lower() or "Python class" in name:
           col = BASE_SLATE
         else:
@@ -1491,9 +1473,9 @@ def _make_diverse_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           continue
         is_pk = name.startswith("Parakeet")
         if is_pk and ("1T" in name or "loop" in name or "online" in name or "NumPy vectorized" in name):
-          col = PK_LEGACY if "1T" in name else PK_ALT
+          col = PAR_LEGACY if "1T" in name else PAR_ALT
         elif is_pk:
-          col = PK_MAIN
+          col = PAR_MAIN
         elif "JAX" in name:
           col = BASE_PURPLE
         elif "NumPy" in name or "eager" in name:
@@ -1702,7 +1684,7 @@ def _make_pareto_scatter_svg(
   )
   out.append(
     f'<text x="{px0 + 16:.1f}" y="{py0 + ph - 12:.1f}" font-family="{FONT}" font-size="11" font-weight="600" '
-    f'fill="{PK_ALT}">Better: faster compile &amp; faster run</text>'
+    f'fill="{PAR_ALT}">Better: faster compile &amp; faster run</text>'
   )
 
   for xt in xticks:
@@ -1821,7 +1803,7 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       arms = ws.get(wk, {}).get("arms", {})
       pts = []
       for eng, k, col, shp in (
-        ("Parakeet", pk_k, PK_MAIN, "circle"),
+        ("Parakeet", pk_k, PAR_MAIN, "circle"),
         ("Numba", nb_k, BASE_BLUE, "square"),
         ("JAX", jx_k, BASE_PURPLE, "diamond"),
       ):
@@ -1839,7 +1821,7 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
             subtitle="7 algorithms: Parakeet vs. Numba (@njit parallel) and JAX (jit, JAX_PLATFORMS=cpu).",
             footer="Source: docs/assets/colab-epyc24-diverse.json · 24-core AMD EPYC 7B13, fresh cache per stage",
             legend=[
-              ("Parakeet (fastest style)", PK_MAIN, "circle"),
+              ("Parakeet (fastest style)", PAR_MAIN, "circle"),
               ("Numba (parallel)", BASE_BLUE, "square"),
               ("JAX (jit CPU)", BASE_PURPLE, "diamond"),
             ],
@@ -1895,7 +1877,7 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           (
             lbl,
             [
-              ("Parakeet", float(pk_a["first_call_s"]), float(pk_a["median_ms"]), PK_MAIN, "circle"),
+              ("Parakeet", float(pk_a["first_call_s"]), float(pk_a["median_ms"]), PAR_MAIN, "circle"),
               ("Numba", float(nb_a["first_call_s"]), float(nb_a["median_ms"]), BASE_BLUE, "square"),
             ],
             off,
@@ -1913,11 +1895,11 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
         ko_r = rm.get((task, sz, "keops"))
         pts = []
         if pk_r and pk_r.get("first_call_s"):
-          pts.append(("Parakeet", float(pk_r["first_call_s"]), float(pk_r["median_ms"]), PK_MAIN, "circle"))
+          pts.append(("Parakeet", float(pk_r["first_call_s"]), float(pk_r["median_ms"]), PAR_MAIN, "circle"))
         if nb_r and nb_r.get("first_call_s"):
           pts.append(("Numba", float(nb_r["first_call_s"]), float(nb_r["median_ms"]), BASE_BLUE, "square"))
         if ko_r and ko_r.get("first_call_s"):
-          pts.append(("PyKeOps", float(ko_r["first_call_s"]), float(ko_r["median_ms"]), PK_LEGACY, "triangle"))
+          pts.append(("PyKeOps", float(ko_r["first_call_s"]), float(ko_r["median_ms"]), PAR_LEGACY, "triangle"))
         if len(pts) >= 2:
           w_list.append((lbl, pts, off))
     if w_list:
@@ -1929,9 +1911,9 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
             subtitle="13 workloads: Parakeet (C compiler) vs. Numba (LLVM JIT) and PyKeOps (C++).",
             footer="Source: docs/assets/modal-cpu32-{scientific,bio,release}.json · 32-core x86_64 Linux, cold cache",
             legend=[
-              ("Parakeet", PK_MAIN, "circle"),
+              ("Parakeet", PAR_MAIN, "circle"),
               ("Numba (@njit)", BASE_BLUE, "square"),
-              ("PyKeOps (C++)", PK_LEGACY, "triangle"),
+              ("PyKeOps (C++)", PAR_LEGACY, "triangle"),
             ],
             workloads=w_list,
             xmin=0.14,
@@ -1989,7 +1971,7 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       arms = dg_ws.get(wk, {}).get("arms", {})
       pts = []
       for eng, k, col, shp in (
-        ("Parakeet", pk_k, PK_MAIN, "circle"),
+        ("Parakeet", pk_k, PAR_MAIN, "circle"),
         ("torch.compile", tc_k, BASE_BLUE, "square"),
         ("JAX", jx_k, BASE_PURPLE, "diamond"),
       ):
@@ -2020,7 +2002,7 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       arms = ng_cfgs.get(cfg, {})
       pts = []
       for eng, k, col, shp in (
-        ("Parakeet", pk_k, PK_MAIN, "circle"),
+        ("Parakeet", pk_k, PAR_MAIN, "circle"),
         ("torch.compile", tc_k, BASE_BLUE, "square"),
         ("JAX", jx_k, BASE_PURPLE, "diamond"),
       ):
@@ -2038,7 +2020,7 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
             subtitle="Diverse GPU kernels & nanoGPT training: Parakeet CUDA vs. torch.compile and JAX jit.",
             footer="Source: docs/assets/colab-a100-{diverse,nanogpt}.json · NVIDIA A100-SXM4-40GB, GPU-resident",
             legend=[
-              ("Parakeet (CUDA)", PK_MAIN, "circle"),
+              ("Parakeet (CUDA)", PAR_MAIN, "circle"),
               ("torch.compile (CUDA)", BASE_BLUE, "square"),
               ("JAX (CUDA jit)", BASE_PURPLE, "diamond"),
             ],
@@ -2056,49 +2038,143 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   return outputs
 
 
+def _make_compiler_two_panel_svg(
+  *,
+  title: str,
+  subtitle: str,
+  footer: str,
+  rows: list[tuple[str, float, list[float], str, bool]],
+) -> str:
+  """Render a two-panel side-by-side bar chart separating Cold Compile Time (s) from Warmed Runtime (ms)."""
+  w = 780
+  row_h = 34.0
+  header_h = 92.0
+  footer_h = 44.0
+  plot_h = len(rows) * row_h
+  h = int(header_h + plot_h + footer_h)
+
+  label_w = 212.0
+  val_w = 56.0
+  gap_w = 28.0
+  panel_w = (w - 32.0 - label_w - 2 * val_w - gap_w) / 2.0
+  x_left = 18.0 + label_w
+  x_right = x_left + panel_w + val_w + gap_w
+  y0 = header_h
+
+  max_compile = max((c for _, c, _, _, _ in rows), default=1.0) * 1.15
+  max_run = max((median(s) for _, _, s, _, _ in rows), default=1.0) * 1.15
+
+  def _w_left(v: float) -> float:
+    return max(4.0, (v / max_compile) * panel_w)
+
+  def _w_right(v: float) -> float:
+    return max(4.0, (v / max_run) * panel_w)
+
+  out = [
+    f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+    f'aria-label="{_esc(title)}">',
+    f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="{BG}" stroke="{CARD_BORDER}"/>',
+    f'<text x="20" y="28" font-family="{FONT}" font-size="16" font-weight="700" fill="{TEXT}">{_esc(title)}</text>',
+    f'<text x="20" y="48" font-family="{FONT}" font-size="12.5" fill="{MUTED}">{_esc(subtitle)}</text>',
+    f'<text x="{x_left + panel_w / 2:.1f}" y="76" text-anchor="middle" font-family="{FONT}" '
+    f'font-size="12.5" font-weight="700" fill="{TEXT}">Cold Compile Time (seconds, lower is faster)</text>',
+    f'<text x="{x_right + panel_w / 2:.1f}" y="76" text-anchor="middle" font-family="{FONT}" '
+    f'font-size="12.5" font-weight="700" fill="{TEXT}">Warmed Step Runtime (ms, lower is faster)</text>',
+    f'<rect x="{x_left:.1f}" y="{y0:.1f}" width="{panel_w:.1f}" height="{plot_h:.1f}" rx="5" fill="#fafbfc" stroke="{GRID}"/>',
+    f'<rect x="{x_right:.1f}" y="{y0:.1f}" width="{panel_w:.1f}" height="{plot_h:.1f}" rx="5" fill="#fafbfc" stroke="{GRID}"/>',
+  ]
+
+  for i, (name, comp_s, samples_ms, color, is_pk) in enumerate(rows):
+    cy = y0 + (i + 0.5) * row_h
+    med_ms = median(samples_ms)
+    if is_pk:
+      bg_fill = "#fffbeb" if color == PAR_LEGACY else "#f0fdfa"
+      out.append(
+        f'<rect x="{x_left + 1:.1f}" y="{cy - row_h * 0.44:.1f}" width="{panel_w - 2:.1f}" height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
+      )
+      out.append(
+        f'<rect x="{x_right + 1:.1f}" y="{cy - row_h * 0.44:.1f}" width="{panel_w - 2:.1f}" height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
+      )
+    if i > 0:
+      sy = y0 + i * row_h
+      out.append(
+        f'<line x1="{x_left:.1f}" y1="{sy:.1f}" x2="{x_left + panel_w:.1f}" y2="{sy:.1f}" stroke="{GRID_SUB}"/>'
+      )
+      out.append(
+        f'<line x1="{x_right:.1f}" y1="{sy:.1f}" x2="{x_right + panel_w:.1f}" y2="{sy:.1f}" stroke="{GRID_SUB}"/>'
+      )
+
+    weight = "700" if is_pk else "500"
+    lfill = PAR_LEGACY if color == PAR_LEGACY else (PAR_ALT if is_pk else TEXT)
+    out.append(
+      f'<text x="{x_left - 10:.1f}" y="{cy + 4.5:.1f}" text-anchor="end" font-family="{FONT}" '
+      f'font-size="12.8" font-weight="{weight}" fill="{lfill}">{_esc(name)}</text>'
+    )
+    # Left panel: compile time (s)
+    wl = _w_left(comp_s)
+    out.append(
+      f'<rect x="{x_left:.1f}" y="{cy - 9.0:.1f}" width="{wl:.1f}" height="18.0" rx="3.5" fill="{color}" fill-opacity="0.88"/>'
+    )
+    out.append(
+      f'<text x="{x_left + panel_w + 6:.1f}" y="{cy + 4.5:.1f}" font-family="{MONO}" '
+      f'font-size="11.8" font-weight="{weight}" fill="{lfill}">{comp_s:.1f} s</text>'
+    )
+    # Right panel: warmed runtime (ms) + replicate dots
+    wr = _w_right(med_ms)
+    out.append(
+      f'<rect x="{x_right:.1f}" y="{cy - 9.0:.1f}" width="{wr:.1f}" height="18.0" rx="3.5" fill="{color}" fill-opacity="0.88"/>'
+    )
+    for sv in samples_ms:
+      sx_dot = x_right + min(panel_w - 3.0, _w_right(sv))
+      out.append(f'<circle cx="{sx_dot:.1f}" cy="{cy:.1f}" r="2.3" fill="{TEXT}" fill-opacity="0.44"/>')
+    out.append(
+      f'<text x="{x_right + panel_w + 6:.1f}" y="{cy + 4.5:.1f}" font-family="{MONO}" '
+      f'font-size="11.8" font-weight="{weight}" fill="{lfill}">{_fmt_ms(med_ms)} ms</text>'
+    )
+
+  out.append(f'<text x="20" y="{h - 12}" font-family="{FONT}" font-size="11" fill="{SUBTLE}">{_esc(footer)}</text>')
+  out.append("</svg>")
+  return "\n".join(out) + "\n"
+
+
 def _make_a100_compiler_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   comp_path = assets_dir / "colab-a100-nanogpt-compilers.json"
   if not comp_path.exists():
     return []
   data = json.loads(comp_path.read_text())
   cfgs = data["configs"]
-  footer = (
-    "Source: docs/assets/colab-a100-nanogpt-compilers.json · NVIDIA A100-SXM4-40GB, 20 warmed steps (fresh cache)"
-  )
+  footer = "Source: docs/assets/colab-a100-nanogpt-compilers.json · NVIDIA A100-SXM4-40GB, fresh cache (left) & 20 warmed steps (right)"
 
-  def _arms_for(cfg_d: dict):
+  def _rows_for(cfg_d: dict):
     spec = [
-      ("parakeet_tf32_nvrtc", "Parakeet (NVRTC, TF32)", PK_MAIN, True),
-      ("parakeet_tf32_nvcc", "Parakeet (nvcc -O3, TF32)", PK_ALT, True),
-      ("parakeet_tf32_ptx", "Parakeet (direct PTX, TF32)", PK_LEGACY, True),
-      ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
-      ("torch_compile_fp32", "torch.compile (FP32)", BASE_BLUE, False),
+      ("parakeet_tf32_nvrtc", "Parakeet (NVRTC, TF32)", PAR_MAIN, True),
+      ("parakeet_tf32_nvcc", "Parakeet (nvcc -O3, TF32)", PAR_ALT, True),
+      ("parakeet_tf32_ptx", "Parakeet (direct PTX, TF32)", PAR_LEGACY, True),
       ("torch_compile_tf32", "torch.compile (TF32)", BASE_BLUE, False),
       ("torch_sdpa_compile_tf32", "torch.compile (SDPA, TF32)", BASE_BLUE, False),
-      ("jax_jit_fp32", "JAX (jit, FP32)", BASE_PURPLE, False),
+      ("torch_compile_fp32", "torch.compile (FP32)", BASE_BLUE, False),
       ("jax_jit_tf32", "JAX (jit, TF32)", BASE_PURPLE, False),
+      ("jax_jit_fp32", "JAX (jit, FP32)", BASE_PURPLE, False),
+      ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
     ]
-    arms = []
+    rows = []
     for key, label, color, is_pk in spec:
       entry = cfg_d.get(key)
-      if entry and entry.get("samples_ms"):
-        arms.append((label, entry["samples_ms"], color, is_pk))
-    arms.sort(key=lambda item: median(item[1]))
-    return arms
+      if entry and entry.get("samples_ms") and entry.get("compile_s") is not None:
+        rows.append((label, float(entry["compile_s"]), list(entry["samples_ms"]), color, is_pk))
+    rows.sort(key=lambda item: median(item[2]))
+    return rows
 
   outputs: list[tuple[str, str]] = []
   if "small_B16_T64_C128_L2" in cfgs:
     outputs.append(
       (
         "bench-a100-compilers-small.svg",
-        _make_single_dot_svg(
-          title="CUDA Compiler Comparison on A100 — Small nanoGPT (16×64×128×2L)",
-          subtitle="Direct PTX vs. NVRTC vs. standalone nvcc -O3 (fresh cache) + PyTorch & JAX.",
+        _make_compiler_two_panel_svg(
+          title="CUDA Compiler Backends on A100: Small nanoGPT (16×64×128×2L)",
+          subtitle="Cold compile time (left, s) vs. warmed step runtime (right, ms) across NVRTC, nvcc -O3, and direct PTX.",
           footer=footer,
-          arms=_arms_for(cfgs["small_B16_T64_C128_L2"]),
-          vmin=1.2,
-          vmax=12.0,
-          show_legacy_legend=False,
+          rows=_rows_for(cfgs["small_B16_T64_C128_L2"]),
         ),
       )
     )
@@ -2106,14 +2182,11 @@ def _make_a100_compiler_svgs(assets_dir: Path) -> list[tuple[str, str]]:
     outputs.append(
       (
         "bench-a100-compilers-med.svg",
-        _make_single_dot_svg(
-          title="CUDA Compiler Comparison on A100 — Medium nanoGPT (32×128×256×4L)",
-          subtitle="NVRTC matches nvcc -O3 (13.66 vs 13.68 ms); direct PTX compiles 13.4% faster (16.0 ms).",
+        _make_compiler_two_panel_svg(
+          title="CUDA Compiler Backends on A100: Medium nanoGPT (32×128×256×4L)",
+          subtitle="Direct PTX cuts cold compile time (23.4 s vs. 27.0 s NVRTC); NVRTC & nvcc -O3 lead warmed runtime (13.7 ms).",
           footer=footer,
-          arms=_arms_for(cfgs["med_B32_T128_C256_L4"]),
-          vmin=4.0,
-          vmax=22.0,
-          show_legacy_legend=False,
+          rows=_rows_for(cfgs["med_B32_T128_C256_L4"]),
         ),
       )
     )
@@ -2135,10 +2208,10 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "nn",
       "large",
       [
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-comp", "Parakeet (comprehension)", PK_MAIN, True),
-        ("pk-par", "Parakeet (par operators)", PK_ALT, True),
-        ("pk-map", "Parakeet (nested par.map)", PK_ALT, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-comp", "Parakeet (comprehension)", PAR_MAIN, True),
+        ("pk-par", "Parakeet (par operators)", PAR_ALT, True),
+        ("pk-map", "Parakeet (nested par.map)", PAR_ALT, True),
         ("faiss-flat", "Faiss (FlatL2)", BASE_BLUE, False),
         ("torch-cdist", "PyTorch (cdist)", BASE_BLUE, False),
         ("torch-compile", "torch.compile (cdist)", BASE_BLUE, False),
@@ -2168,9 +2241,9 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "rbf",
       "large",
       [
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-helpers", "Parakeet (helpers)", PK_MAIN, True),
-        ("pk-par", "Parakeet (par operators)", PK_ALT, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-helpers", "Parakeet (helpers)", PAR_MAIN, True),
+        ("pk-par", "Parakeet (par operators)", PAR_ALT, True),
         ("torch-compile", "torch.compile (cdist)", BASE_BLUE, False),
         ("torch-cdist", "PyTorch (cdist)", BASE_BLUE, False),
         ("torch-compile-broadcast", "torch.compile (broadcast)", BASE_BLUE, False),
@@ -2208,10 +2281,10 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "nn",
       "xlarge",
       [
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-comp", "Parakeet (comprehension)", PK_MAIN, True),
-        ("pk-par", "Parakeet (par operators)", PK_ALT, True),
-        ("pk-map", "Parakeet (nested par.map)", PK_ALT, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-comp", "Parakeet (comprehension)", PAR_MAIN, True),
+        ("pk-par", "Parakeet (par operators)", PAR_ALT, True),
+        ("pk-map", "Parakeet (nested par.map)", PAR_ALT, True),
         ("torch-compile", "torch.compile (cdist)", BASE_BLUE, False),
         ("faiss-flat", "Faiss (FlatL2)", BASE_BLUE, False),
         ("keops", "PyKeOps", BASE_BLUE, False),
@@ -2240,9 +2313,9 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "rbf",
       "xlarge",
       [
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-helpers", "Parakeet (helpers)", PK_MAIN, True),
-        ("pk-par", "Parakeet (par operators)", PK_ALT, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-helpers", "Parakeet (helpers)", PAR_MAIN, True),
+        ("pk-par", "Parakeet (par operators)", PAR_ALT, True),
         ("keops", "PyKeOps", BASE_BLUE, False),
         ("torch-compile-broadcast", "torch.compile (broadcast)", BASE_BLUE, False),
         ("torch-cdist", "PyTorch (cdist)", BASE_BLUE, False),
@@ -2269,8 +2342,8 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "causal",
       "default",
       [
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-helpers", "Parakeet (helpers)", PK_ALT, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-helpers", "Parakeet (helpers)", PAR_ALT, True),
         ("torch-sdpa", "PyTorch (SDPA)", BASE_BLUE, False),
         ("torch-compile", "torch.compile (SDPA)", BASE_BLUE, False),
         ("jax-jit", "JAX (jit)", BASE_PURPLE, False),
@@ -2297,10 +2370,10 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "split",
       "default",
       [
-        ("pk-par", "Parakeet (par operators)", PK_MAIN, True),
-        ("pk-comp", "Parakeet (comprehension)", PK_MAIN, True),
-        ("pk-numpy", "Parakeet (NumPy)", PK_ALT, True),
-        ("pk-loop", "Parakeet (loop)", PK_ALT, True),
+        ("pk-par", "Parakeet (par operators)", PAR_MAIN, True),
+        ("pk-comp", "Parakeet (comprehension)", PAR_MAIN, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_ALT, True),
+        ("pk-loop", "Parakeet (loop)", PAR_ALT, True),
         ("jax-jit", "JAX (jit)", BASE_PURPLE, False),
         ("torch-compile", "torch.compile", BASE_BLUE, False),
         ("torch-scatter", "PyTorch (scatter)", BASE_BLUE, False),
@@ -2327,8 +2400,8 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       "cce",
       "default",
       [
-        ("pk-numpy", "Parakeet (NumPy)", PK_MAIN, True),
-        ("pk-helpers", "Parakeet (helpers)", PK_ALT, True),
+        ("pk-numpy", "Parakeet (NumPy)", PAR_MAIN, True),
+        ("pk-helpers", "Parakeet (helpers)", PAR_ALT, True),
         ("torch-compile", "torch.compile", BASE_BLUE, False),
         ("torch-cross-entropy", "PyTorch (cross-entropy)", BASE_BLUE, False),
         ("jax-jit", "JAX (jit)", BASE_PURPLE, False),
@@ -2359,10 +2432,10 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
 
     def _ng_arms(cfg_d: dict):
       spec = [
-        ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PK_MAIN, True),
-        ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PK_ALT, True),
-        ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PK_ALT, True),
-        ("parakeet_host_adam_fp32", "Parakeet (host Adam, FP32)", PK_LEGACY, True),
+        ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PAR_MAIN, True),
+        ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PAR_ALT, True),
+        ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PAR_ALT, True),
+        ("parakeet_host_adam_fp32", "Parakeet (host Adam, FP32)", PAR_LEGACY, True),
         ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
         ("torch_compile_fp32", "torch.compile (FP32)", BASE_BLUE, False),
         ("torch_compile_tf32", "torch.compile (TF32)", BASE_BLUE, False),
@@ -2475,9 +2548,9 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       )
 
       series = [
-        ("Untiled (full Q×R distance matrix)", off_np, PK_LEGACY, "0", -5.0),
-        ("Tiled pairwise fold (broadcasting NumPy)", on_np, PK_MAIN, "0", 0.0),
-        ("Tiled pairwise fold (nested par.map)", on_dsl, PK_ALT, "5,3", 5.0),
+        ("Untiled (full Q×R distance matrix)", off_np, PAR_LEGACY, "0", -5.0),
+        ("Tiled pairwise fold (broadcasting NumPy)", on_np, PAR_MAIN, "0", 0.0),
+        ("Tiled pairwise fold (nested par.map)", on_dsl, PAR_ALT, "5,3", 5.0),
       ]
       for label, rdict, color, dash, xoff in series:
         pts = []
@@ -2504,11 +2577,11 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       x16 = sx_pw(16384)
       out.append(
         f'<text x="{x16 - 14:.1f}" y="{sy_pw(off_np[16384]["median_ms"]) - 10:.1f}" text-anchor="end" '
-        f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PK_LEGACY}">100.3 ms (untiled)</text>'
+        f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PAR_LEGACY}">100.3 ms (untiled)</text>'
       )
       out.append(
         f'<text x="{x16 - 14:.1f}" y="{sy_pw(on_np[16384]["median_ms"]) - 14:.1f}" text-anchor="end" '
-        f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PK_ALT}">0.49 ms (206× faster)</text>'
+        f'font-family="{MONO}" font-size="12.5" font-weight="700" fill="{PAR_ALT}">0.49 ms (206× faster)</text>'
       )
 
       # Place legend in the open middle-left band between Untiled (y <= 161) and Tiled (y >= 236)
@@ -2593,7 +2666,7 @@ def _make_compile_bar_svg(
   for i, (label, val, color, is_pk) in enumerate(rows):
     cy = py0 + (i + 0.5) * row_h
     if is_pk:
-      bg_fill = "#fffbeb" if color == PK_LEGACY else "#f0fdfa"
+      bg_fill = "#fffbeb" if color == PAR_LEGACY else "#f0fdfa"
       out.append(
         f'<rect x="{px0 + 1:.1f}" y="{cy - row_h * 0.44:.1f}" width="{pw - 2:.1f}" '
         f'height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
@@ -2603,7 +2676,7 @@ def _make_compile_bar_svg(
         f'<line x1="{px0:.1f}" y1="{py0 + i * row_h:.1f}" x2="{px0 + pw:.1f}" y2="{py0 + i * row_h:.1f}" stroke="{GRID_SUB}"/>'
       )
     weight = "700" if is_pk else "500"
-    lfill = PK_LEGACY if color == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+    lfill = PAR_LEGACY if color == PAR_LEGACY else (PAR_ALT if is_pk else TEXT)
     out.append(
       f'<text x="{px0 - 10:.1f}" y="{cy + 4.8:.1f}" text-anchor="end" font-family="{FONT}" '
       f'font-size="13" font-weight="{weight}" fill="{lfill}">{_esc(label)}</text>'
@@ -2668,7 +2741,7 @@ def _make_grouped_compile_svg(
     out.append(f'<rect x="{lx:.1f}" y="59" width="12" height="12" rx="2.5" fill="{color}"/>')
     out.append(
       f'<text x="{lx + 17:.1f}" y="69.5" font-family="{FONT}" font-size="12" '
-      f'font-weight="{"600" if color == PK_MAIN else "500"}" fill="{PK_ALT if color == PK_MAIN else TEXT}">{_esc(lbl)}</text>'
+      f'font-weight="{"600" if color == PAR_MAIN else "500"}" fill="{PAR_ALT if color == PAR_MAIN else TEXT}">{_esc(lbl)}</text>'
     )
     lx += len(lbl) * 6.9 + 34.0
 
@@ -2708,7 +2781,7 @@ def _make_grouped_compile_svg(
       vtxt = _fmt_s(val) + (f" {note}" if note else "")
       out.append(
         f'<text x="{px0 + bw + 6:.1f}" y="{by + bar_h - 2.2:.1f}" font-family="{MONO}" '
-        f'font-size="11.2" font-weight="{"700" if is_pk else "500"}" fill="{PK_ALT if is_pk else MUTED}">{_esc(vtxt)}</text>'
+        f'font-size="11.2" font-weight="{"700" if is_pk else "500"}" fill="{PAR_ALT if is_pk else MUTED}">{_esc(vtxt)}</text>'
       )
       by += bar_h + bar_gap
     y_cur += gh
@@ -2728,9 +2801,9 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
     cfgs = json.loads(ng_path.read_text())["configs"]
     ng_footer = "Source: docs/assets/colab-a100-nanogpt.json · NVIDIA A100-SXM4-40GB, cold cache"
     ng_spec = [
-      ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PK_MAIN, True),
-      ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PK_ALT, True),
-      ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PK_ALT, True),
+      ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PAR_MAIN, True),
+      ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PAR_ALT, True),
+      ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PAR_ALT, True),
       ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
       ("torch_compile_tf32", "torch.compile (TF32)", BASE_BLUE, False),
       ("torch_sdpa_compile_tf32", "torch.compile (SDPA, TF32)", BASE_BLUE, False),
@@ -2802,7 +2875,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           (
             label,
             [
-              ("Parakeet", float(pk_s), PK_MAIN, True, ""),
+              ("Parakeet", float(pk_s), PAR_MAIN, True, ""),
               ("Numba", float(nb_s), BASE_BLUE, False, ""),
             ],
           )
@@ -2814,7 +2887,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           _make_grouped_compile_svg(
             title="Cold Compile Time — 32-Core CPU Scientific Suite (Parakeet vs. Numba)",
             subtitle="Isolated cold cache per stage; fastest Parakeet style vs. parallel Numba (1T on EMA).",
-            legend=[(PK_MAIN, "Parakeet (fastest style)"), (BASE_BLUE, "Numba (@njit)")],
+            legend=[(PAR_MAIN, "Parakeet (fastest style)"), (BASE_BLUE, "Numba (@njit)")],
             groups=groups,
             vmax=4.3,
             ticks=(0, 1, 2, 3, 4),
@@ -2844,7 +2917,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           (
             label,
             [
-              ("Parakeet", float(pk_s), PK_MAIN, True, ""),
+              ("Parakeet", float(pk_s), PAR_MAIN, True, ""),
               ("Numba", float(nb_s), BASE_BLUE, False, ""),
             ],
           )
@@ -2856,7 +2929,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
           _make_grouped_compile_svg(
             title="Cold Compile Time — 32-Core CPU Bioinformatics (Parakeet vs. Numba)",
             subtitle="Parakeet compiles 2.3–11.4× faster than parallel Numba across bio kernels (cold cache).",
-            legend=[(PK_MAIN, "Parakeet (multicore)"), (BASE_BLUE, "Numba (parallel)")],
+            legend=[(PAR_MAIN, "Parakeet (multicore)"), (BASE_BLUE, "Numba (parallel)")],
             groups=groups,
             vmax=5.4,
             ticks=(0, 1, 2, 3, 4, 5),
@@ -2885,7 +2958,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       ko_r = rm.get((task, size, "keops")) if has_keops else None
       if pk_r and pk_r.get("first_call_s") is not None:
         v = float(pk_r["first_call_s"])
-        bars.append(("Parakeet", v, PK_MAIN, True, "(cache hit)" if v < 0.02 else ""))
+        bars.append(("Parakeet", v, PAR_MAIN, True, "(cache hit)" if v < 0.02 else ""))
       if nb_r and nb_r.get("first_call_s") is not None:
         bars.append(("Numba", float(nb_r["first_call_s"]), BASE_BLUE, False, ""))
       if ko_r and ko_r.get("first_call_s") is not None:
@@ -2900,7 +2973,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
             title="Cold Compile & Shape Reuse — 32-Core CPU Array Kernels",
             subtitle="Parakeet compiles once per (rank, dtype) (2–5 ms on resize) vs. per-shape PyKeOps.",
             legend=[
-              (PK_MAIN, "Parakeet (NumPy)"),
+              (PAR_MAIN, "Parakeet (NumPy)"),
               (BASE_BLUE, "Numba (fresh closure)"),
               (BASE_PURPLE, "PyKeOps (C++ per shape)"),
             ],
@@ -2918,7 +2991,7 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
 def _classify_arm_color(name: str) -> tuple[str, bool]:
   low = name.lower()
   if low.startswith("parakeet") or low.startswith("pk-"):
-    return PK_MAIN, True
+    return PAR_MAIN, True
   if "jax" in low:
     return BASE_PURPLE, False
   if any(k in low for k in ("eager", "numpy", "cupy", "scipy")):
@@ -2928,6 +3001,13 @@ def _classify_arm_color(name: str) -> tuple[str, bool]:
 
 def _clean_suite_method_label(method: str) -> str:
   table = {
+    "parakeet-numpy": "Parakeet (NumPy broadcast)",
+    "parakeet-comp": "Parakeet (comprehension)",
+    "parakeet-helpers": "Parakeet (par.nn helpers)",
+    "parakeet-par": "Parakeet (par.* combinators)",
+    "parakeet-dsl": "Parakeet (par.* combinators)",
+    "parakeet-map": "Parakeet (par.map)",
+    "parakeet-loop": "Parakeet (for loop)",
     "pk-numpy": "Parakeet (NumPy broadcast)",
     "pk-comp": "Parakeet (comprehension)",
     "pk-helpers": "Parakeet (par.nn helpers)",
@@ -2936,6 +3016,7 @@ def _clean_suite_method_label(method: str) -> str:
     "pk-map": "Parakeet (par.map)",
     "pk-loop": "Parakeet (for loop)",
     "torch-compile-cdist": "torch.compile (cdist)",
+    "torch-compile-broadcast": "torch.compile (broadcast)",
     "torch-compile": "torch.compile",
     "torch-cdist": "PyTorch (cdist)",
     "torch-sdpa": "PyTorch SDPA",
@@ -2951,6 +3032,7 @@ def _clean_suite_method_label(method: str) -> str:
     "numpy": "NumPy",
     "numba": "Numba (parallel)",
     "numba-par": "Numba (parallel)",
+    "numba-parallel": "Numba (parallel)",
     "scipy-cdist": "SciPy (cdist)",
     "scipy-tree": "SciPy (cKDTree)",
     "sklearn-brute": "scikit-learn (brute)",
@@ -2989,6 +3071,7 @@ def _extract_diverse_arms(stage: dict | None, workload_key: str) -> list[tuple[s
     clean_name = (
       name.replace(" (CUDA)", "")
       .replace(" (CUDA ", " (")
+      .replace("Parakeet (manual GEMV)", "Parakeet (closed-form grad)")
       .replace("Parakeet (online parfor, O(N) mem)", "Parakeet (online O(N) mem)")
     )
     color, is_pk = _classify_arm_color(clean_name)
@@ -3133,7 +3216,7 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
       "logreg_suite",
       "bench-suite-logreg-gpu-cpu.svg",
       "L2 Logistic Regression: GPU vs. CPU (250,000 × 256, 50 GD steps)",
-      f"End-to-end GD training via AD & manual GEMV, float64 ({cpu_short} & A100).",
+      f"End-to-end GD training via AD & closed-form grad, float64 ({cpu_short} & A100).",
     ),
   ]
   for g_key, c_key, fname, title, subtitle in diverse_specs:
@@ -3161,17 +3244,17 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
       ("JAX (jit, TF32)", "jax_jit_tf32", BASE_PURPLE, False),
       ("torch.compile (FP32)", "torch_compile_fp32", BASE_BLUE, False),
       ("JAX (jit, FP32)", "jax_jit_fp32", BASE_PURPLE, False),
-      ("Parakeet (functional, TF32)", "parakeet_batched_tf32", PK_MAIN, True),
-      ("Parakeet (nn.Module, TF32)", "parakeet_nn_module_tf32", PK_ALT, True),
+      ("Parakeet (functional, TF32)", "parakeet_batched_tf32", PAR_MAIN, True),
+      ("Parakeet (nn.Module, TF32)", "parakeet_nn_module_tf32", PAR_ALT, True),
       ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
-      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PK_LEGACY, True),
+      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PAR_LEGACY, True),
     ]
     ng_cpu_spec = [
       ("torch.compile (FP32)", "torch_compile_fp32", BASE_BLUE, False),
       ("JAX (jit, FP32)", "jax_jit_fp32", BASE_PURPLE, False),
       ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
-      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PK_MAIN, True),
-      ("Parakeet (nn.Module, FP32)", "parakeet_nn_module_fp32", PK_ALT, True),
+      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PAR_MAIN, True),
+      ("Parakeet (nn.Module, FP32)", "parakeet_nn_module_fp32", PAR_ALT, True),
     ]
     for cfg_key, fname, title, sub in [
       (
@@ -3221,6 +3304,149 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
             ),
           )
         )
+
+  # Combined GPU + CPU charts for Section 12 (Scientific) & Section 13 (Bioinformatics)
+  scibio_gpu_p = out_dir / "suite-a100-scibio.json"
+  if scibio_gpu_p.exists():
+    sb_gpu = json.loads(scibio_gpu_p.read_text())
+    sci_gpu = sb_gpu.get("stages", {}).get("scientific")
+    bio_gpu = sb_gpu.get("stages", {}).get("bio")
+    sci_cpu_p = out_dir / "modal-cpu32-scientific.json"
+    bio_cpu_p = out_dir / "modal-cpu32-bio.json"
+    bio_epyc_p = out_dir / "colab-epyc24-bio.json"
+    sci_cpu = json.loads(sci_cpu_p.read_text()) if sci_cpu_p.exists() else None
+    bio_cpu = json.loads(bio_cpu_p.read_text()) if bio_cpu_p.exists() else None
+    bio_epyc = json.loads(bio_epyc_p.read_text()) if bio_epyc_p.exists() else None
+
+    sci_specs = [
+      (
+        "black_scholes_2m",
+        "bench-sci-blackscholes-gpu-cpu.svg",
+        "Black-Scholes Option Pricing: GPU vs. CPU (2,000,000 float64)",
+        "Closed-form option pricing across NumPy, par.map, and comprehensions vs. PyTorch, JAX, and Numba.",
+      ),
+      (
+        "mandelbrot_1024",
+        "bench-sci-mandelbrot-gpu-cpu.svg",
+        "Mandelbrot Set: GPU vs. CPU (1,024 × 1,024, 100 iters)",
+        "2D escape-time iteration across par.allpairs and comprehensions vs. JAX and Numba.",
+      ),
+      (
+        "nbody_4096",
+        "bench-sci-nbody-gpu-cpu.svg",
+        "Direct N-Body Force: GPU vs. CPU (4,096 bodies, 16.8M pairs)",
+        "Pairwise gravitational force reduction vs. PyTorch, JAX, and Numba.",
+      ),
+      (
+        "jacobi_2d_1024",
+        "bench-sci-jacobi-gpu-cpu.svg",
+        "2D 5-Point Jacobi Stencil: GPU vs. CPU (1,024 × 1,024, 20 steps)",
+        "Iterative 5-point stencil vs. PyTorch, JAX, and Numba.",
+      ),
+      (
+        "ema_scan_10m",
+        "bench-sci-ema-gpu-cpu.svg",
+        "Exponential Moving Average Scan: GPU vs. CPU (10,000,000 float32)",
+        "Chunked parallel associative prefix scan vs. JAX associative_scan, SciPy lfilter, and Numba.",
+      ),
+      (
+        "kmeans_200k",
+        "bench-sci-kmeans-gpu-cpu.svg",
+        "K-Means Lloyd Step: GPU vs. CPU (200,000 × 32, K = 64)",
+        "Tiled assignment + centroid scatter-update vs. PyTorch, JAX, Numba, and scikit-learn.",
+      ),
+    ]
+    for key, fname, title, sub in sci_specs:
+      g_arms = _extract_diverse_arms(sci_gpu, key)
+      c_arms = _extract_diverse_arms(sci_cpu, key)
+      if g_arms and c_arms:
+        out.append(
+          (
+            fname,
+            _make_combined_gpu_cpu_dot_svg(
+              title=title,
+              subtitle=sub,
+              footer="Source: suite-a100-scibio.json & modal-cpu32-scientific.json · Matched shapes, dashed line separates GPU and CPU",
+              gpu_arms=g_arms,
+              cpu_arms=c_arms,
+              cpu_label="CPU · 32-core x86_64",
+            ),
+          )
+        )
+
+    bio_specs = [
+      (
+        "edit_distance_1000x256",
+        "bench-bio-myers-gpu-cpu.svg",
+        "Myers 64-Bit Edit Distance: GPU vs. CPU (1,000 × 256 bp)",
+        "Exact bit-parallel Levenshtein distance vs. Numba, rapidfuzz, and edlib.",
+        bio_cpu,
+        "CPU · 32-core x86_64",
+        "modal-cpu32-bio.json",
+      ),
+      (
+        "tanimoto_256x8192",
+        "bench-bio-tanimoto-gpu-cpu.svg",
+        "2048-Bit Tanimoto 1-NN: GPU vs. CPU (256 × 8,192 compounds)",
+        "Bit-packed popcount Tanimoto 1-NN vs. PyTorch GPU, Numba, RDKit, and SciPy.",
+        bio_cpu,
+        "CPU · 32-core x86_64",
+        "modal-cpu32-bio.json",
+      ),
+      (
+        "kabsch_rmsd_2000x128",
+        "bench-bio-kabsch-gpu-cpu.svg",
+        "Batched Kabsch 3D Protein RMSD: GPU vs. CPU (2,000 × 128 CA)",
+        "Closed-form 3×3 superposition RMSD vs. PyTorch SVD, Biotite, and NumPy.",
+        bio_cpu,
+        "CPU · 32-core x86_64",
+        "modal-cpu32-bio.json",
+      ),
+      (
+        "bam_pileup_2m",
+        "bench-bio-pileup-gpu-cpu.svg",
+        "6-Channel BAM Pileup: GPU vs. CPU (2,000,000 alignments)",
+        "Single-pass 6-channel atomic scatter pileup vs. PyTorch scatter_add, Numba, and NumPy.",
+        bio_cpu,
+        "CPU · 32-core x86_64",
+        "modal-cpu32-bio.json",
+      ),
+      (
+        "ramachandran_500x256",
+        "bench-bio-ramachandran-gpu-cpu.svg",
+        "Backbone Ramachandran Dihedrals: GPU vs. CPU (500 × 256 residues)",
+        "Phi/psi backbone dihedral angles vs. PyTorch, JAX, Numba, and NumPy.",
+        bio_epyc,
+        "CPU · 24-core AMD EPYC",
+        "colab-epyc24-bio.json",
+      ),
+      (
+        "contact_map_4096",
+        "bench-bio-contact-gpu-cpu.svg",
+        "Protein C-alpha Contact Map: GPU vs. CPU (4,096 atoms, d < 8 Å)",
+        "Pairwise contact map vs. PyTorch cdist, Numba, SciPy cKDTree, and Biotite.",
+        bio_epyc,
+        "CPU · 24-core AMD EPYC",
+        "colab-epyc24-bio.json",
+      ),
+    ]
+    for key, fname, title, sub, cpu_src, c_lbl, c_name in bio_specs:
+      g_arms = _extract_diverse_arms(bio_gpu, key)
+      c_arms = _extract_diverse_arms(cpu_src, key)
+      if g_arms and c_arms:
+        out.append(
+          (
+            fname,
+            _make_combined_gpu_cpu_dot_svg(
+              title=title,
+              subtitle=sub,
+              footer=f"Source: suite-a100-scibio.json & {c_name} · Matched shapes, dashed line separates GPU and CPU",
+              gpu_arms=g_arms,
+              cpu_arms=c_arms,
+              cpu_label=c_lbl,
+            ),
+          )
+        )
   return out
 
 
@@ -3238,9 +3464,9 @@ def _make_isovar_svg(out_dir: Path) -> list[tuple[str, str]]:
       continue
     is_pk = name.startswith("Parakeet")
     if is_pk and "1T" in name:
-      col = PK_LEGACY
+      col = PAR_LEGACY
     elif is_pk:
-      col = PK_MAIN
+      col = PAR_MAIN
     elif "isovar" in name.lower():
       col = BASE_PURPLE
     elif "Python" in name:
@@ -3290,8 +3516,8 @@ def generate_all(
 
   gpu_nn = [
     ("Faiss (FlatL2)", rows[("gpu", "nn", "large", "faiss-flat")]["samples_ms"], BASE_BLUE, False),
-    ("Parakeet (NumPy, tiled)", rows[("gpu", "nn", "large", "pk-numpy")]["samples_ms"], PK_MAIN, True),
-    ("Parakeet (nested par.map)", rows[("gpu", "nn", "large", "pk-dsl")]["samples_ms"], PK_ALT, True),
+    ("Parakeet (NumPy, tiled)", rows[("gpu", "nn", "large", "pk-numpy")]["samples_ms"], PAR_MAIN, True),
+    ("Parakeet (nested par.map)", rows[("gpu", "nn", "large", "pk-dsl")]["samples_ms"], PAR_ALT, True),
     ("PyTorch (cdist)", rows[("gpu", "nn", "large", "torch-cdist")]["samples_ms"], BASE_BLUE, False),
     ("torch.compile (cdist)", rows[("gpu", "nn", "large", "torch-compile")]["samples_ms"], BASE_BLUE, False),
     ("JAX (jit)", rows[("gpu", "nn", "large", "jax-jit")]["samples_ms"], BASE_PURPLE, False),
@@ -3301,15 +3527,15 @@ def generate_all(
       BASE_BLUE,
       False,
     ),
-    ("Parakeet 1.0.0 (untiled)", base_4096, PK_LEGACY, True),
+    ("Parakeet 1.0.0 (untiled)", base_4096, PAR_LEGACY, True),
     ("PyKeOps", rows[("gpu", "nn", "large", "keops")]["samples_ms"], BASE_BLUE, False),
     ("CuPy (broadcast)", rows[("gpu", "nn", "large", "cupy")]["samples_ms"], BASE_SLATE, False),
   ]
 
   cpu_nn = [
     ("scikit-learn (brute)", rows[("cpu", "nn", "large", "sklearn-brute")]["samples_ms"], BASE_BLUE, False),
-    ("Parakeet (nested par.map)", rows[("cpu", "nn", "large", "pk-dsl")]["samples_ms"], PK_ALT, True),
-    ("Parakeet (NumPy)", rows[("cpu", "nn", "large", "pk-numpy")]["samples_ms"], PK_MAIN, True),
+    ("Parakeet (nested par.map)", rows[("cpu", "nn", "large", "pk-dsl")]["samples_ms"], PAR_ALT, True),
+    ("Parakeet (NumPy)", rows[("cpu", "nn", "large", "pk-numpy")]["samples_ms"], PAR_MAIN, True),
     ("Faiss (FlatL2)", rows[("cpu", "nn", "large", "faiss-flat")]["samples_ms"], BASE_BLUE, False),
     ("PyKeOps", rows[("cpu", "nn", "large", "keops")]["samples_ms"], BASE_BLUE, False),
     ("SciPy (cKDTree)", rows[("cpu", "nn", "large", "scipy-tree")]["samples_ms"], BASE_BLUE, False),
@@ -3326,13 +3552,13 @@ def generate_all(
       False,
     ),
     ("JAX (jit)", rows[("gpu", "rbf", "large", "jax-jit")]["samples_ms"], BASE_PURPLE, False),
-    ("Parakeet (NumPy, online)", rows[("gpu", "rbf", "large", "pk-numpy")]["samples_ms"], PK_MAIN, True),
+    ("Parakeet (NumPy, online)", rows[("gpu", "rbf", "large", "pk-numpy")]["samples_ms"], PAR_MAIN, True),
     ("PyKeOps", rows[("gpu", "rbf", "large", "keops")]["samples_ms"], BASE_BLUE, False),
     ("CuPy (broadcast)", rows[("gpu", "rbf", "large", "cupy")]["samples_ms"], BASE_SLATE, False),
   ]
 
   cpu_rbf = [
-    ("Parakeet (NumPy, 4T)", rows[("cpu", "rbf", "large", "pk-numpy")]["samples_ms"], PK_MAIN, True),
+    ("Parakeet (NumPy, 4T)", rows[("cpu", "rbf", "large", "pk-numpy")]["samples_ms"], PAR_MAIN, True),
     ("PyKeOps (4T)", rows[("cpu", "rbf", "large", "keops")]["samples_ms"], BASE_BLUE, False),
     ("NumPy (broadcast)", rows[("cpu", "rbf", "large", "numpy")]["samples_ms"], BASE_SLATE, False),
   ]
@@ -3341,7 +3567,7 @@ def generate_all(
     ("torch.compile", rows[("gpu", "split", "default", "torch-compile")]["samples_ms"], BASE_BLUE, False),
     ("JAX (jit)", rows[("gpu", "split", "default", "jax-jit")]["samples_ms"], BASE_PURPLE, False),
     ("PyTorch (scatter)", rows[("gpu", "split", "default", "torch-scatter")]["samples_ms"], BASE_BLUE, False),
-    ("Parakeet (fused scatter)", rows[("gpu", "split", "default", "pk-dsl")]["samples_ms"], PK_MAIN, True),
+    ("Parakeet (fused scatter)", rows[("gpu", "split", "default", "pk-dsl")]["samples_ms"], PAR_MAIN, True),
     ("CuPy (add.at)", rows[("gpu", "split", "default", "cupy")]["samples_ms"], BASE_SLATE, False),
   ]
 
@@ -3350,7 +3576,7 @@ def generate_all(
     ("JAX (jit)", rows[("gpu", "causal", "default", "jax-jit")]["samples_ms"], BASE_PURPLE, False),
     ("torch.compile", rows[("gpu", "causal", "default", "torch-compile")]["samples_ms"], BASE_BLUE, False),
     ("CuPy (broadcast)", rows[("gpu", "causal", "default", "cupy")]["samples_ms"], BASE_SLATE, False),
-    ("Parakeet (monoidal tile)", rows[("gpu", "causal", "default", "pk-numpy")]["samples_ms"], PK_MAIN, True),
+    ("Parakeet (monoidal tile)", rows[("gpu", "causal", "default", "pk-numpy")]["samples_ms"], PAR_MAIN, True),
   ]
 
   cce = [
@@ -3358,7 +3584,7 @@ def generate_all(
     ("torch.compile", rows[("gpu", "cce", "default", "torch-compile")]["samples_ms"], BASE_BLUE, False),
     ("JAX (jit)", rows[("gpu", "cce", "default", "jax-jit")]["samples_ms"], BASE_PURPLE, False),
     ("CuPy", rows[("gpu", "cce", "default", "cupy")]["samples_ms"], BASE_SLATE, False),
-    ("Parakeet (tiled CE)", rows[("gpu", "cce", "default", "pk-numpy")]["samples_ms"], PK_MAIN, True),
+    ("Parakeet (tiled CE)", rows[("gpu", "cce", "default", "pk-numpy")]["samples_ms"], PAR_MAIN, True),
   ]
 
   outputs: list[tuple[Path, str]] = [

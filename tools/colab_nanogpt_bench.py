@@ -2,8 +2,8 @@
 
 Usage::
 
-    PK_COLAB_GPU=A100 runplz colab tools/colab_nanogpt_bench.py
-    PK_COLAB_GPU=L4   runplz colab tools/colab_nanogpt_bench.py
+    PARAKEET_COLAB_GPU=A100 runplz colab tools/colab_nanogpt_bench.py
+    PARAKEET_COLAB_GPU=L4   runplz colab tools/colab_nanogpt_bench.py
 """
 
 import os
@@ -13,8 +13,8 @@ import sys
 
 from runplz import App, Image
 
-GPU = os.environ.get("PK_COLAB_GPU", "L4")
-NANOGPT_ARGS = os.environ.get("PK_NANOGPT_ARGS", "")
+GPU = os.environ.get("PARAKEET_COLAB_GPU", "L4")
+NANOGPT_ARGS = os.environ.get("PARAKEET_NANOGPT_ARGS", "")
 app = App("parakeet-nanogpt-bench")
 image = Image.from_registry("python:3.12")
 

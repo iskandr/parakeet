@@ -2,7 +2,7 @@
 
 Usage::
 
-    runplz --outputs-dir /tmp/pk-jax-inspect colab tools/colab_jax_inspect.py
+    runplz --outputs-dir /tmp/parakeet-jax-inspect colab tools/colab_jax_inspect.py
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 
 from runplz import App, Image
 
-GPU = os.environ.get("PK_COLAB_GPU", "A100")
+GPU = os.environ.get("PARAKEET_COLAB_GPU", "A100")
 app = App("parakeet-jax-inspect")
 image = Image.from_registry("python:3.12")
 

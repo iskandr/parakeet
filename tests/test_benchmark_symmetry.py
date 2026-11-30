@@ -50,11 +50,67 @@ def test_nanogpt_bench_runs_symmetric_tiers():
 
 
 def test_modal_suite_runs_nanogpt_on_both_gpu_and_cpu():
-  """tools/modal_suite_bench.py runs nanogpt_bench in both GPU and CPU suite functions."""
-  src = (ROOT / "tools" / "modal_suite_bench.py").read_text()
-  assert '"--device",\n        "cuda"' in src or "'--device', 'cuda'" in src
-  assert '"--device",\n      "cpu"' in src or "'--device', 'cpu'" in src
-  assert '("nanogpt", "cpu_suite_nanogpt.json")' in src
+  """tools/modal_suite_bench.py and benchmarks/__main__.py run nanogpt on both GPU and CPU."""
+  modal_src = (ROOT / "tools" / "modal_suite_bench.py").read_text(encoding="utf-8")
+  assert '"cuda"' in modal_src and '"cpu"' in modal_src
+  assert '"benchmarks"' in modal_src
+  cli_src = (ROOT / "benchmarks" / "__main__.py").read_text(encoding="utf-8")
+  assert "benchmarks.nanogpt_bench" in cli_src
+  assert "args.device" in cli_src
+
+
+def test_benchmark_registry_source_links_resolve():
+  """Every source reference in benchmarks/registry.py resolves to a real file and AST symbol."""
+  from benchmarks.registry import BENCHMARKS, REPO_ROOT, resolve_source_url, resolve_symbol_line
+
+  assert len(BENCHMARKS) >= 14
+  for spec in BENCHMARKS:
+    assert spec.parakeet_sources, f"{spec.id} missing Parakeet source links"
+    assert spec.comparator_sources, f"{spec.id} missing comparator source links"
+    if not spec.supports_gpu:
+      assert spec.cpu_only_reason, f"CPU-only benchmark {spec.id} must explain why"
+    for ref in (*spec.parakeet_sources, *spec.comparator_sources):
+      assert (REPO_ROOT / ref.path).exists(), f"Missing source file {ref.path} for {spec.id}"
+      if ref.symbol is not None:
+        line = resolve_symbol_line(ref.path, ref.symbol)
+        assert line is not None and line > 0, f"Symbol {ref.symbol} not found in {ref.path}"
+      url = resolve_source_url(ref)
+      assert url.startswith("https://github.com/iskandr/parakeet/blob/master/")
+
+
+def test_no_legacy_pk_env_vars_or_method_ids():
+  """User-facing benchmark configs, docs, and remote launchers use PARAKEET_ / parakeet- names."""
+  checked_files = [
+    ROOT / "tools" / "modal_suite_bench.py",
+    ROOT / "tools" / "modal_cuda_test.py",
+    ROOT / "tools" / "colab_full_bench.py",
+    ROOT / "tools" / "colab_job.py",
+    ROOT / "tools" / "colab_nanogpt_bench.py",
+    ROOT / "tools" / "colab_gallery_bench.py",
+    ROOT / "tools" / "colab_jax_inspect.py",
+    ROOT / "docs" / "release-benchmarks.md",
+    ROOT / "docs" / "backends.md",
+  ]
+  for path in checked_files:
+    text = path.read_text(encoding="utf-8")
+    assert "PK_" not in text, f"Found legacy PK_ identifier in {path}"
+    assert "/tmp/pk-" not in text, f"Found legacy /tmp/pk- path in {path}"
+
+  rc_src = (ROOT / "benchmarks" / "release_comparison.py").read_text(encoding="utf-8")
+  assert '("pk-' not in rc_src, "release_comparison.py should register parakeet-* method IDs"
+  assert "Parakeet (closed-form grad)" in (ROOT / "benchmarks" / "diverse_suite.py").read_text(encoding="utf-8")
+
+
+def test_benchmarks_cli_list():
+  """python -m benchmarks --list runs cleanly and prints registered workloads."""
+  import subprocess
+  import sys
+
+  proc = subprocess.run([sys.executable, "-m", "benchmarks", "--list"], cwd=ROOT, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+  assert "Parakeet Benchmark Registry" in proc.stdout
+  assert "cuda_compilers" in proc.stdout
+  assert "bio_gpu" in proc.stdout
 
 
 def test_check_parakeet_variant_symmetry_helper():

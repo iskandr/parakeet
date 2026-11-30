@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.26.0 (November 30, 2026)
+
+Unified and reorganized the benchmark suite behind a declarative registry and
+CLI, added GPU execution to scientific and bioinformatics benchmarks on NVIDIA
+A100, standardized all benchmark figures onto horizontal median bars with
+replicate dots, separated PTX compile time from warmed runtime in a two-panel
+chart, added source links to every benchmark section, and replaced user-facing
+`PK_*` / `pk-*` names with `PARAKEET_*` / `parakeet-*`.
+
+### Benchmark suite & tooling (`benchmarks/registry.py`, `benchmarks/harness.py`, `benchmarks/__main__.py`, `benchmarks/README.md`, `tools/modal_suite_bench.py`, `tools/colab_full_bench.py`, `tools/modal_cuda_test.py`)
+
+- **Central benchmark registry & CLI (`benchmarks/registry.py`, `benchmarks/harness.py`, `benchmarks/__main__.py`):**
+  Added a declarative registry of all 14 benchmark sections (device support,
+  explicit CPU-only reasons, AST-verified GitHub source links for both Parakeet
+  kernels and comparators), a shared timing/provenance harness, and
+  `python -m benchmarks --list` / `--benchmarks ... --device cpu|cuda`.
+- **Unified Modal & `runplz` Colab launchers + real GPU CUDA pytest (`tools/modal_suite_bench.py`, `tools/colab_full_bench.py`, `tools/modal_cuda_test.py`):**
+  Both Modal and `runplz` Colab runners now delegate to `python -m benchmarks`
+  with selectable benchmark subsets (`--benchmarks` / `PARAKEET_BENCHMARKS`,
+  including `cuda_compilers`, `bio`, and `scientific`). Added
+  `tools/modal_cuda_test.py` for running the real NVIDIA GPU CUDA pytest suite
+  (`PARAKEET_CUDA_SIMULATE=0`) on Modal hardware.
+- **GPU scientific & bioinformatics benchmarks (`benchmarks/scientific_suite.py`, `benchmarks/bio_head_to_head.py`, `docs/assets/suite-a100-scibio.json`):**
+  Added `--device cuda` (`run_gpu`) covering all 6 scientific workloads and
+  GPU-capable bioinformatics/structural biology workloads (`tanimoto`,
+  `bam_pileup`, `ramachandran`, `contact_map`) at CPU-matched shapes on NVIDIA
+  A100 (e.g., Mandelbrot `0.180 ms` vs. JAX `3.93 ms`; Black-Scholes `0.218 ms`
+  vs. JAX `0.278 ms`; Ramachandran `0.459 ms`).
+- **Standardized horizontal bar + replicate-dot charts & two-panel PTX chart (`tools/gen_benchmark_figures.py`, `docs/release-benchmarks.md`):**
+  Upgraded all combined GPU/CPU charts (keeping GPU top and CPU bottom in the
+  same plot separated by the dashed divider) to Section 13's rounded horizontal
+  median-bar + overlaid replicate-dots style, converted Figure 12 into a
+  two-panel side-by-side **Cold Compile Time (s) vs. Warmed Step Runtime (ms)**
+  chart for NVRTC / `nvcc -O3` / direct PTX, added direct source links under
+  every section (1-14), removed the redundant intro ToC and filler phrasing,
+  and renamed `"Parakeet (manual GEMV)"` to `"Parakeet (closed-form grad)"`.
+- **Naming cleanup & tests (`benchmarks/release_comparison.py`, `tools/colab_*.py`, `tests/test_benchmark_symmetry.py`):**
+  Replaced all user-facing `PK_*` environment variables, `/tmp/pk-*` paths, and
+  `pk-*` benchmark method IDs with `PARAKEET_*` / `/tmp/parakeet-*` /
+  `parakeet-*`, with regression tests verifying source links, CLI listing, and
+  naming hygiene.
+
 ## 1.25.0 (November 30, 2026)
 
 CUDA Phase 2 kernel acceleration: opt-in >48 KiB dynamic shared memory, 3-stage

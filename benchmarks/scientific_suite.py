@@ -812,15 +812,424 @@ def run_all(threads: int = 24, repeats: int = 11) -> dict:
   }
 
 
+def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> dict:
+  """Measure GPU first-call (compile + run) time, verify accuracy, and record warmed replicates."""
+  import statistics
+
+  t0 = time.perf_counter()
+  out = fn()
+  sync()
+  first_s = time.perf_counter() - t0
+  if check is not None:
+    check(out)
+  for _ in range(max(0, warmup - 1)):
+    fn()
+    sync()
+  samples_ms = []
+  for _ in range(repeats):
+    t1 = time.perf_counter()
+    fn()
+    sync()
+    samples_ms.append((time.perf_counter() - t1) * 1e3)
+  samples_ms.sort()
+  med = statistics.median(samples_ms)
+  q = statistics.quantiles(samples_ms, n=4) if len(samples_ms) >= 4 else [samples_ms[0], med, samples_ms[-1]]
+  return {
+    "first_call_s": round(first_s, 4),
+    "median_ms": round(med, 4),
+    "iqr_ms": round(q[2] - q[0], 4),
+    "samples_ms": [round(x, 4) for x in samples_ms],
+  }
+
+
+def run_gpu(repeats: int = 11) -> dict:
+  """Run all 6 scientific workloads on NVIDIA CUDA GPU at exact CPU-matched shapes."""
+  import cupy as cp
+
+  par.config.device_fallback = "error"
+  par.config.device_threshold = 1
+  par.config.tensor_cores = True
+
+  cp_sync = cp.cuda.Stream.null.synchronize
+  workloads: dict[str, dict] = {}
+  rng = np.random.default_rng(42)
+
+  def _try_arm(arms: dict, name: str, fn, *, sync, check=None):
+    try:
+      arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
+    except Exception as exc:  # noqa: BLE001
+      print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)
+
+  torch = None
+  try:
+    import torch as _torch
+
+    if _torch.cuda.is_available():
+      torch = _torch
+  except ImportError:
+    pass
+
+  jax = None
+  jnp = None
+  try:
+    import jax as _jax
+    import jax.numpy as _jnp
+
+    _jax.config.update("jax_enable_x64", True)
+    if any(d.platform == "gpu" for d in _jax.devices()):
+      jax, jnp = _jax, _jnp
+  except Exception:  # noqa: BLE001
+    pass
+
+  # 1. Black-Scholes (2,000,000 float64)
+  n_opt = 2_000_000
+  price = rng.uniform(50.0, 150.0, n_opt)
+  strike = rng.uniform(50.0, 150.0, n_opt)
+  t_exp = rng.uniform(0.1, 3.0, n_opt)
+  rate = 0.05
+  vol = rng.uniform(0.1, 0.5, n_opt)
+  ref_bs = black_scholes_numpy(price, strike, t_exp, rate, vol, _backend="multicore")
+  d_price, d_strike, d_t, d_vol = (par.to_device(x, backend="cuda") for x in (price, strike, t_exp, vol))
+  bs_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (NumPy)", black_scholes_numpy),
+    ("Parakeet (par.map)", black_scholes_par),
+    ("Parakeet (comprehension)", black_scholes_comp),
+  ):
+    _try_arm(
+      bs_arms,
+      label,
+      lambda f=fn: f(d_price, d_strike, d_t, rate, d_vol, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_bs, rtol=1e-6, atol=1e-6),
+    )
+  if torch is not None:
+    tp, tk, tt, tv = (torch.as_tensor(x, device="cuda") for x in (price, strike, t_exp, vol))
+
+    def _tc_bs(p, k, ti, v):
+      sr = torch.sqrt(ti)
+      d1 = (torch.log(p / k) + (rate + 0.5 * v * v) * ti) / (v * sr)
+      d2 = d1 - v * sr
+      inv_s2 = 0.7071067811865475
+      c1 = 0.5 * (1.0 + torch.erf(d1 * inv_s2))
+      c2 = 0.5 * (1.0 + torch.erf(d2 * inv_s2))
+      return p * c1 - k * torch.exp(-rate * ti) * c2
+
+    _tc_bs_c = torch.compile(_tc_bs)
+    _try_arm(
+      bs_arms,
+      "PyTorch (torch.compile)",
+      lambda: _tc_bs_c(tp, tk, tt, tv),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_bs, rtol=1e-3, atol=5e-5),
+    )
+    _try_arm(
+      bs_arms,
+      "PyTorch (eager)",
+      lambda: _tc_bs(tp, tk, tt, tv),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_bs, rtol=1e-3, atol=5e-5),
+    )
+  if jax is not None:
+    jp, jk, jt, jv = (jnp.asarray(x) for x in (price, strike, t_exp, vol))
+
+    @jax.jit
+    def _jx_bs(p, k, ti, v):
+      sr = jnp.sqrt(ti)
+      d1 = (jnp.log(p / k) + (rate + 0.5 * v * v) * ti) / (v * sr)
+      d2 = d1 - v * sr
+      inv_s2 = 0.7071067811865475
+      c1 = 0.5 * (1.0 + jax.lax.erf(d1 * inv_s2))
+      c2 = 0.5 * (1.0 + jax.lax.erf(d2 * inv_s2))
+      return p * c1 - k * jnp.exp(-rate * ti) * c2
+
+    _try_arm(
+      bs_arms,
+      "JAX (jit)",
+      lambda: _jx_bs(jp, jk, jt, jv).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_bs, rtol=1e-3, atol=5e-5),
+    )
+  workloads["black_scholes_2m"] = {"label": "Black-Scholes Option Pricing (2,000,000 float64)", "arms": bs_arms}
+
+  # 2. Mandelbrot (1,024 x 1,024, 100 iters)
+  xs = np.linspace(-2.0, 1.0, 1024, dtype=np.float64)
+  ys = np.linspace(-1.5, 1.5, 1024, dtype=np.float64)
+  ref_mb = mandelbrot_par(xs, ys, 100, _backend="multicore")
+  d_xs, d_ys = par.to_device(xs, backend="cuda"), par.to_device(ys, backend="cuda")
+  mb_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (par.allpairs)", mandelbrot_par),
+    ("Parakeet (comprehension)", mandelbrot_comp),
+  ):
+    _try_arm(
+      mb_arms,
+      label,
+      lambda f=fn: f(d_xs, d_ys, 100, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_mb),
+    )
+  if jax is not None:
+    jxs, jys = jnp.asarray(xs), jnp.asarray(ys)
+
+    @jax.jit
+    def _jx_mb(x, y):
+      cr = x[None, :]
+      ci = y[:, None]
+      zr = jnp.zeros((y.shape[0], x.shape[0]), dtype=jnp.float64)
+      zi = jnp.zeros_like(zr)
+      cnt = jnp.zeros((y.shape[0], x.shape[0]), dtype=jnp.int64)
+
+      def _body(_i, state):
+        r, im, c = state
+        active = (r * r + im * im) <= 4.0
+        nr = jnp.where(active, r * r - im * im + cr, r)
+        ni = jnp.where(active, 2.0 * r * im + ci, im)
+        return (nr, ni, c + active.astype(jnp.int64))
+
+      _, _, out = jax.lax.fori_loop(0, 100, _body, (zr, zi, cnt))
+      return out
+
+    _try_arm(
+      mb_arms,
+      "JAX (jit)",
+      lambda: _jx_mb(jxs, jys).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_mb),
+    )
+  workloads["mandelbrot_1024"] = {"label": "Mandelbrot Set (1,024 × 1,024, 100 iters)", "arms": mb_arms}
+
+  # 3. Direct N-Body Force (4,096 bodies)
+  pos = rng.uniform(-10.0, 10.0, (4096, 3)).astype(np.float64)
+  mass = rng.uniform(0.5, 2.0, 4096).astype(np.float64)
+  eps2 = 0.01
+  ref_nb = nbody_par(pos, mass, eps2, _backend="multicore")
+  d_pos, d_mass = par.to_device(pos, backend="cuda"), par.to_device(mass, backend="cuda")
+  nb_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (par.parfor)", nbody_par),
+    ("Parakeet (NumPy)", nbody_numpy),
+    ("Parakeet (comprehension)", nbody_comp),
+  ):
+    _try_arm(
+      nb_arms,
+      label,
+      lambda f=fn: f(d_pos, d_mass, eps2, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_nb, rtol=1e-6, atol=1e-6),
+    )
+  if torch is not None:
+    tpos, tmass = torch.as_tensor(pos, device="cuda"), torch.as_tensor(mass, device="cuda")
+
+    def _tc_nb(p, m):
+      d = p[None, :, :] - p[:, None, :]
+      r2 = (d * d).sum(dim=2) + eps2
+      inv_r3 = m[None, :] / (r2 * torch.sqrt(r2))
+      return (d * inv_r3[:, :, None]).sum(dim=1)
+
+    _tc_nb_c = torch.compile(_tc_nb)
+    _try_arm(
+      nb_arms,
+      "PyTorch (torch.compile)",
+      lambda: _tc_nb_c(tpos, tmass),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_nb, rtol=1e-6, atol=1e-6),
+    )
+  if jax is not None:
+    jpos, jmass = jnp.asarray(pos), jnp.asarray(mass)
+
+    @jax.jit
+    def _jx_nb(p, m):
+      d = p[None, :, :] - p[:, None, :]
+      r2 = jnp.sum(d * d, axis=2) + eps2
+      inv_r3 = m[None, :] / (r2 * jnp.sqrt(r2))
+      return jnp.sum(d * inv_r3[:, :, None], axis=1)
+
+    _try_arm(
+      nb_arms,
+      "JAX (jit)",
+      lambda: _jx_nb(jpos, jmass).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_nb, rtol=1e-6, atol=1e-6),
+    )
+  workloads["nbody_4096"] = {"label": "Direct N-Body Force (4,096 Bodies, 16.8M Pairs)", "arms": nb_arms}
+
+  # 4. 2D 5-point Jacobi Stencil (1,024 x 1,024, 20 steps)
+  grid = rng.uniform(0.0, 1.0, (1024, 1024)).astype(np.float64)
+  ref_jac = jacobi_numpy(grid, 20, _backend="multicore")
+  d_grid = par.to_device(grid, backend="cuda")
+  jac_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (NumPy)", jacobi_numpy),
+    ("Parakeet (par.parfor)", jacobi_par),
+    ("Parakeet (comprehension)", jacobi_comp),
+  ):
+    _try_arm(
+      jac_arms,
+      label,
+      lambda f=fn: f(d_grid, 20, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_jac, rtol=1e-7, atol=1e-7),
+    )
+  if torch is not None:
+    tg = torch.as_tensor(grid, device="cuda")
+
+    def _tc_jac(g):
+      cur = g.clone()
+      nxt = g.clone()
+      for _ in range(20):
+        nxt[1:-1, 1:-1] = 0.25 * (cur[:-2, 1:-1] + cur[2:, 1:-1] + cur[1:-1, :-2] + cur[1:-1, 2:])
+        cur, nxt = nxt, cur
+      return cur
+
+    _tc_jac_c = torch.compile(_tc_jac)
+    _try_arm(
+      jac_arms,
+      "PyTorch (torch.compile)",
+      lambda: _tc_jac_c(tg),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_jac, rtol=1e-7, atol=1e-7),
+    )
+  if jax is not None:
+    jg = jnp.asarray(grid)
+
+    @jax.jit
+    def _jx_jac(g):
+      def _step(_i, cur):
+        mid = 0.25 * (cur[:-2, 1:-1] + cur[2:, 1:-1] + cur[1:-1, :-2] + cur[1:-1, 2:])
+        return cur.at[1:-1, 1:-1].set(mid)
+
+      return jax.lax.fori_loop(0, 20, _step, g)
+
+    _try_arm(
+      jac_arms,
+      "JAX (jit)",
+      lambda: _jx_jac(jg).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_jac, rtol=1e-7, atol=1e-7),
+    )
+  workloads["jacobi_2d_1024"] = {"label": "2D 5-Point Jacobi Stencil (1,024 × 1,024, 20 steps)", "arms": jac_arms}
+
+  # 5. Exponential Moving Average Scan (10,000,000 float32)
+  sig = rng.standard_normal(10_000_000).astype(np.float32)
+  alpha = np.float32(0.05)
+  ref_ema = ema_scan(sig, alpha, _backend="multicore")
+  d_sig = par.to_device(sig, backend="cuda")
+  ema_arms: dict[str, dict] = {}
+  _try_arm(
+    ema_arms,
+    "Parakeet (par.scan)",
+    lambda: ema_scan(d_sig, alpha, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_ema, rtol=1e-4, atol=1e-4),
+  )
+  if jax is not None:
+    jsig = jnp.asarray(sig)
+    ja = jnp.float32(alpha)
+
+    @jax.jit
+    def _jx_ema(x):
+      a_arr = jnp.full_like(x, 1.0 - ja)
+      b_arr = ja * x
+
+      def _comb(left, right):
+        a1, b1 = left
+        a2, b2 = right
+        return (a2 * a1, a2 * b1 + b2)
+
+      _, out = jax.lax.associative_scan(_comb, (a_arr, b_arr))
+      return out
+
+    _try_arm(
+      ema_arms,
+      "JAX (associative_scan)",
+      lambda: _jx_ema(jsig).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_ema, rtol=1e-4, atol=1e-4),
+    )
+  workloads["ema_scan_10m"] = {"label": "Exponential Moving Average Scan (10,000,000 float32)", "arms": ema_arms}
+
+  # 6. K-Means Lloyd Step (200,000 x 32, K = 64)
+  pts = rng.standard_normal((200_000, 32)).astype(np.float32)
+  cents = pts[:64].copy()
+  ref_km = kmeans_step_numpy(pts, cents, _backend="multicore")
+  d_pts, d_cents = par.to_device(pts, backend="cuda"), par.to_device(cents, backend="cuda")
+  km_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (NumPy)", kmeans_step_numpy),
+    ("Parakeet (comprehension)", kmeans_step_comp),
+  ):
+    _try_arm(
+      km_arms,
+      label,
+      lambda f=fn: f(d_pts, d_cents, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_km, rtol=1e-2, atol=1e-2),
+    )
+  if torch is not None:
+    tpts, tc = torch.as_tensor(pts, device="cuda"), torch.as_tensor(cents, device="cuda")
+
+    def _tc_km(p, c):
+      d2 = torch.cdist(p, c)
+      lbl = torch.argmin(d2, dim=1)
+      k = c.shape[0]
+      sums = torch.zeros_like(c)
+      sums.index_add_(0, lbl, p)
+      cnt = torch.bincount(lbl, minlength=k).to(p.dtype).clamp(min=1.0)
+      return sums / cnt[:, None]
+
+    _tc_km_c = torch.compile(_tc_km)
+    _try_arm(
+      km_arms,
+      "PyTorch (torch.compile)",
+      lambda: _tc_km_c(tpts, tc),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_km, rtol=1e-2, atol=1e-2),
+    )
+  if jax is not None:
+    jpts, jc = jnp.asarray(pts), jnp.asarray(cents)
+
+    @jax.jit
+    def _jx_km(p, c):
+      d2 = jnp.sum(p * p, axis=1, keepdims=True) + jnp.sum(c * c, axis=1)[None, :] - 2.0 * (p @ c.T)
+      lbl = jnp.argmin(d2, axis=1)
+      sums = jnp.zeros_like(c).at[lbl].add(p)
+      cnt = jnp.maximum(jnp.zeros((c.shape[0],), dtype=p.dtype).at[lbl].add(1.0), 1.0)
+      return sums / cnt[:, None]
+
+    _try_arm(
+      km_arms,
+      "JAX (jit)",
+      lambda: _jx_km(jpts, jc).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_km, rtol=1e-2, atol=1e-2),
+    )
+  workloads["kmeans_200k"] = {"label": "K-Means Lloyd Step (200,000 × 32, K = 64)", "arms": km_arms}
+
+  dev_name = str(cp.cuda.runtime.getDeviceProperties(0)["name"].decode("utf-8", errors="replace"))
+  return {
+    "device": "cuda",
+    "machine": dev_name,
+    "python": platform.python_version(),
+    "numpy": np.__version__,
+    "parakeet": par.__version__,
+    "repeats": repeats,
+    "workloads": workloads,
+  }
+
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
   ap.add_argument("--threads", type=int, default=os.cpu_count() or 4)
   ap.add_argument("--repeats", type=int, default=11)
   ap.add_argument("--json", default=None)
   args = ap.parse_args()
 
-  report = run_all(threads=args.threads, repeats=args.repeats)
-  print(f"\nMachine: {report['machine']} | threads={report['threads']} | Parakeet {report['parakeet']}\n")
+  report = (
+    run_gpu(repeats=args.repeats) if args.device == "cuda" else run_all(threads=args.threads, repeats=args.repeats)
+  )
+  print(f"\nMachine: {report['machine']} | device={args.device} | Parakeet {report['parakeet']}\n")
   for _key, w in report["workloads"].items():
     print(f"=== {w['label']} ===")
     for name, st in sorted(w["arms"].items(), key=lambda kv: kv[1]["median_ms"]):

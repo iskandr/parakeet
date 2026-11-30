@@ -67,7 +67,7 @@ PARAKEET_VARIANTS: dict[str, tuple[tuple[str, object], ...]] = {
   "logreg": (
     ("Parakeet (fused 1-pass parfor)", logreg_train_fused_par),
     ("Parakeet (par.value_and_grad)", logreg_train_grad),
-    ("Parakeet (manual GEMV)", logreg_train_manual),
+    ("Parakeet (closed-form grad)", logreg_train_manual),
   ),
 }
 
