@@ -10,17 +10,17 @@
 <text x="291.2" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">JAX jit</text>
 <rect x="272.0" y="84.0" width="258.0" height="228.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="281.1" y1="84.0" x2="281.1" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="281.1" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">50</text>
+<text x="281.1" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
 <line x1="324.7" y1="84.0" x2="324.7" y2="312.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="324.7" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">100</text>
+<text x="324.7" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100</text>
 <line x1="368.4" y1="84.0" x2="368.4" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="368.4" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">200</text>
+<text x="368.4" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">200</text>
 <line x1="426.1" y1="84.0" x2="426.1" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="426.1" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">500</text>
+<text x="426.1" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">500</text>
 <line x1="469.8" y1="84.0" x2="469.8" y2="312.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="469.8" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">1000</text>
+<text x="469.8" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1k</text>
 <line x1="513.5" y1="84.0" x2="513.5" y2="312.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="513.5" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">2000</text>
+<text x="513.5" y="330.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2k</text>
 <text x="401.0" y="348.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <text x="262.0" y="107.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#0f172a">JAX (jit + logsumexp)</text>
 <line x1="299.1" y1="103.0" x2="306.6" y2="103.0" stroke="#7c3aed" stroke-opacity="0.55" stroke-width="2.0"/>

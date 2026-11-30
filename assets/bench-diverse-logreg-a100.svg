@@ -10,11 +10,11 @@
 <text x="291.2" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">JAX jit</text>
 <rect x="272.0" y="84.0" width="258.0" height="152.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="326.7" y1="84.0" x2="326.7" y2="236.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="326.7" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">10</text>
+<text x="326.7" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
 <line x1="396.1" y1="84.0" x2="396.1" y2="236.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="396.1" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">20</text>
+<text x="396.1" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20</text>
 <line x1="487.8" y1="84.0" x2="487.8" y2="236.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="487.8" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">50</text>
+<text x="487.8" y="254.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
 <text x="401.0" y="272.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <text x="262.0" y="107.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#0f172a">JAX (CUDA jit + value_and_grad)</text>
 <line x1="315.1" y1="103.0" x2="315.7" y2="103.0" stroke="#7c3aed" stroke-opacity="0.55" stroke-width="2.0"/>

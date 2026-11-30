@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1180-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.18.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.18.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#benchmarks-tooling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmarks &amp; tooling
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1171-november-29-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2219,6 +2247,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1180-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.18.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.18.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#benchmarks-tooling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Benchmarks &amp; tooling
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1171-november-29-2026" class="md-nav__link">
@@ -3052,6 +3108,31 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1180-november-30-2026">1.18.0 (November 30, 2026)<a class="headerlink" href="#1180-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Unified runnable GPU + CPU benchmark suite (<code>--scale suite</code>) calibrated so the
+fastest GPU comparator runs <code>&gt; 10 ms</code>, per-problem benchmark documentation, and
+combined GPU vs. CPU dashed-separator charts.</p>
+<h3 id="benchmarks-tooling">Benchmarks &amp; tooling<a class="headerlink" href="#benchmarks-tooling" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Unified <code>--scale suite</code> benchmark tier:</strong> Added matched GPU+CPU problem
+  sizes across <code>benchmarks/release_comparison.py</code>, <code>benchmarks/diverse_suite.py</code>,
+  and <code>benchmarks/nanogpt_bench.py</code> (<code>large_B32_T256_C384_L6</code>) so every GPU
+  workload's fastest comparator runs <code>&gt; 10 ms</code> on NVIDIA A100 while running the
+  exact same problem size on 32-core CPU.</li>
+<li><strong>One-command Colab &amp; Modal suite runners:</strong> Updated <code>tools/colab_full_bench.py</code>
+  and added <code>tools/modal_suite_bench.py</code> to execute the full unified suite and
+  write provenance-tracked <code>suite-a100.json</code> and <code>suite-cpu32.json</code> bundles.</li>
+<li><strong>Combined GPU vs. CPU SVG charts (<code>tools/gen_benchmark_figures.py</code>):</strong> Added
+  <code>_make_combined_gpu_cpu_dot_svg</code> with GPU runs on top, a dashed horizontal
+  divider, and CPU runs below on a shared collision-free log latency axis,
+  regenerating 11 unified suite charts in <code>docs/assets/</code>.</li>
+<li><strong>Per-problem benchmark documentation (<code>docs/release-benchmarks.md</code>):</strong>
+  Reorganized benchmarks into one dedicated section per problem with honest,
+  fastest-first tables and raw JSON downloads.</li>
+<li><strong>NumPy 2.0 float64 promotion fix (<code>benchmarks/nanogpt_bench.py</code>):</strong> Fixed
+  attention scaling (<code>* np.float32(head_dim ** -0.5)</code> instead of
+  <code>/ np.sqrt(head_dim)</code>) to preserve <code>float32</code> scores under NumPy 2.x.</li>
+</ul>
 <h2 id="1171-november-29-2026">1.17.1 (November 29, 2026)<a class="headerlink" href="#1171-november-29-2026" title="Permanent link">&para;</a></h2>
 <p>Fixed six <code>parakeet.pandas</code> semantic and numerical parity bugs reported in
 issues #135-#140 with full regression tests against live <code>pandas</code> + <code>pyarrow</code>.</p>
