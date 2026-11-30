@@ -13,10 +13,22 @@ from __future__ import annotations
 
 from ..config import config
 from ..syntax import ir
-from . import fusion, lowering, monoid_tile, normalize, pairwise_fold, reassociate, simplify, tile_scan, tiling
+from . import (
+  fusion,
+  loop_lift,
+  lowering,
+  monoid_tile,
+  normalize,
+  pairwise_fold,
+  reassociate,
+  simplify,
+  tile_scan,
+  tiling,
+)
 from .verify import verify
 
 PASSES: list[tuple[str, object]] = [
+  ("loop lift", loop_lift.lift_loops),
   ("dead code", simplify.dead_code),
   ("normalize", normalize.normalize),
   ("vertical fusion", fusion.fuse_vertical),

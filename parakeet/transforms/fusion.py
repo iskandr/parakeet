@@ -522,7 +522,9 @@ def fuse_vertical_pair(
       nested_buf_read = any(
         count_reads_in([t], buf) > 0
         for t in consumer.body
-        if isinstance(t, (IndexReduce, IndexMap, ir.ForRange, ir.While))
+        if isinstance(
+          t, (IndexReduce, IndexMap, IndexFilter, ir.IndexExpand, IndexScan, IndexScatter, ir.ForRange, ir.While)
+        )
       )
       allow_noncontraction_reduce = False
       if nested_buf_read and not allow_partial and readers.get(buf.uid, 0) == consumer_reads == 1:

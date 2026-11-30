@@ -3171,7 +3171,7 @@ class Elaborator(ArrayMixin):
     tuple_domain = isinstance(it, tuple)
     if tuple_domain and (not it or not _loop_transfers(node.body)):
       return self._unrolled_for(node, it)
-    if self._try_lift_scatter_loop(node, it):
+    if (self.tape is not None or self.jvp is not None) and self._try_lift_scatter_loop(node, it):
       return False
     if self.hint_get((self.frame.path, id(node), "unroll")):
       return self._unroll(node, it)
