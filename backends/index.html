@@ -1681,6 +1681,11 @@ how parallel loops execute.</p>
 </code></pre></div>
 <p>Unavailable backends fail immediately when selected with install instructions,
 never later with a linker error.</p>
+<p>Backend selection follows strict precedence: <strong>per-call <code>_backend=</code> &gt;
+per-function <code>@par.jit(backend=...)</code> &gt; scoped <a href="../api/#parakeet.options"><code>par.options(...)</code></a>
+/ global <code>par.config.backend</code></strong>. A function pinned with <code>@par.jit(backend="cuda")</code>
+is not overridden by <code>par.config.backend</code> or <code>par.options(backend=...)</code>; pass
+<code>_backend=...</code> at the call site to override a pinned function.</p>
 <h2 id="multi-core-cpu">Multi-core CPU<a class="headerlink" href="#multi-core-cpu" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Outermost parallelism:</strong> <a href="../operators/#map"><code>par.map</code></a>,

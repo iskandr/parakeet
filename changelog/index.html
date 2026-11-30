@@ -1416,6 +1416,45 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1190-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.19.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.19.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#bioinformatics-examplesisovar_assemblypy-benchmarksisovar_benchpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bioinformatics (examples/isovar_assembly.py, benchmarks/isovar_bench.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#documentation-fixes-docsindexmd-docsquickstartmd-docsbackendsmd-docsbioinformaticsmd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Documentation fixes (docs/index.md, docs/quickstart.md, docs/backends.md, docs/bioinformatics.md)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1180-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2247,6 +2286,45 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1190-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.19.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.19.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#bioinformatics-examplesisovar_assemblypy-benchmarksisovar_benchpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bioinformatics (examples/isovar_assembly.py, benchmarks/isovar_bench.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#documentation-fixes-docsindexmd-docsquickstartmd-docsbackendsmd-docsbioinformaticsmd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Documentation fixes (docs/index.md, docs/quickstart.md, docs/backends.md, docs/bioinformatics.md)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1180-november-30-2026" class="md-nav__link">
@@ -3108,6 +3186,40 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1190-november-30-2026">1.19.0 (November 30, 2026)<a class="headerlink" href="#1190-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Compiled multi-core OpenVax Isovar RNA-seq variant assembly and mutant peptide
+translation pipeline, 32-core CPU benchmark against Numba and <code>openvax/isovar</code>,
+and documentation clarity &amp; accuracy fixes.</p>
+<h3 id="bioinformatics-examplesisovar_assemblypy-benchmarksisovar_benchpy">Bioinformatics (<code>examples/isovar_assembly.py</code>, <code>benchmarks/isovar_bench.py</code>)<a class="headerlink" href="#bioinformatics-examplesisovar_assemblypy-benchmarksisovar_benchpy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>3-stage compiled OpenVax Isovar pipeline (<code>examples/isovar_assembly.py</code>):</strong>
+  Implemented <code>partition_allele_reads</code> (MAPQ/Phred filtering and SNV/indel
+  <code>(prefix, allele, suffix)</code> partitioning), <code>assemble_variant_sequences</code>
+  (anchored exact-overlap consensus assembly with L1 per-locus coverage scratch
+  and monotonic outward <code>trim_by_coverage</code>), and <code>translate_variant_sequences</code>
+  (reading-frame-aligned 64-entry NCBI codon LUT translation stopping at the
+  first in-frame stop codon), with full parity tests in
+  <code>tests/test_isovar_assembly.py</code>.</li>
+<li><strong>32-core CPU head-to-head benchmark (<code>benchmarks/isovar_bench.py</code>):</strong> On
+  2,000 somatic loci × 50 reads (100,000 reads, 75 bp), Parakeet finishes in
+  <strong>4.09 ms</strong> (cold <code>1.32 s</code>), running <code>2.4×</code> faster than parallel Numba
+  (<code>9.87 ms</code>, cold <code>10.80 s</code>), <code>387×</code> faster than the pure-Python reference
+  (<code>1,583 ms</code>), and <code>2,464×</code> faster than <code>openvax/isovar</code>'s Python
+  <code>VariantSequenceCreator</code> (<code>10,077 ms</code>). Added <code>bench-bio-isovar-cpu32.svg</code>
+  and <code>docs/assets/modal-cpu32-isovar.json</code>.</li>
+</ul>
+<h3 id="documentation-fixes-docsindexmd-docsquickstartmd-docsbackendsmd-docsbioinformaticsmd">Documentation fixes (<code>docs/index.md</code>, <code>docs/quickstart.md</code>, <code>docs/backends.md</code>, <code>docs/bioinformatics.md</code>)<a class="headerlink" href="#documentation-fixes-docsindexmd-docsquickstartmd-docsbackendsmd-docsbioinformaticsmd" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Renamed homepage example heading to <code>"Example: nearest neighbor"</code>, linked all
+  referenced <code>par.*</code> functions directly to <code>docs/api.md</code>, and made every
+  section name in the Documentation map clickable.</li>
+<li>Replaced <code>"Four styles, one compiler"</code> in <code>docs/quickstart.md</code> with a plain
+  overview including OOP classes, <code>pandas</code>, and <code>scipy</code>; clarified that
+  <code>par.nn</code> is a standalone pure-NumPy convenience module (no PyTorch
+  dependency) with optional <code>rng</code>; and fixed the backend selection example to
+  match exact precedence (<code>_backend=</code> &gt; <code>@par.jit(backend=...)</code> &gt;
+  <code>par.options(...)</code> / <code>par.config.backend</code>).</li>
+</ul>
 <h2 id="1180-november-30-2026">1.18.0 (November 30, 2026)<a class="headerlink" href="#1180-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Unified runnable GPU + CPU benchmark suite (<code>--scale suite</code>) calibrated so the
 fastest GPU comparator runs <code>&gt; 10 ms</code>, per-problem benchmark documentation, and

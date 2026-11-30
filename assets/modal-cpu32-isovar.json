@@ -1,0 +1,77 @@
+{
+  "machine": "x86_64",
+  "threads": 32,
+  "repeats": 11,
+  "loci": 2000,
+  "reads_per_locus": 50,
+  "read_len": 75,
+  "total_reads": 100000,
+  "workloads": {
+    "isovar_assembly": {
+      "label": "Isovar RNA-seq Variant Assembly & Translation (2,000 loci, 100,000 reads)",
+      "arms": {
+        "Parakeet (par.parfor, 32T)": {
+          "first_call_s": 1.3184,
+          "median_ms": 4.0886,
+          "iqr_ms": 0.9815,
+          "samples_ms": [
+            3.4526,
+            3.5713,
+            3.6911,
+            3.8286,
+            3.9932,
+            4.0886,
+            4.1415,
+            4.4592,
+            4.6726,
+            4.7933,
+            5.281
+          ]
+        },
+        "Parakeet (1T)": {
+          "first_call_s": 0.0241,
+          "median_ms": 20.7721,
+          "iqr_ms": 0.2151,
+          "samples_ms": [
+            20.6192,
+            20.622,
+            20.7721,
+            20.837,
+            20.9262
+          ]
+        },
+        "Numba (parallel, 32T)": {
+          "first_call_s": 10.7963,
+          "median_ms": 9.8668,
+          "iqr_ms": 0.887,
+          "samples_ms": [
+            9.1107,
+            9.8668,
+            9.9977
+          ]
+        },
+        "isovar (openvax Python)": {
+          "first_call_s": 9.7214,
+          "median_ms": 10076.5074,
+          "iqr_ms": 1218.5475,
+          "samples_ms": [
+            9912.1599,
+            10076.5074,
+            11130.7074
+          ],
+          "assembled_contigs": 69220
+        },
+        "Python (pure reference)": {
+          "first_call_s": 1.6255,
+          "median_ms": 1583.2692,
+          "iqr_ms": 48.832,
+          "samples_ms": [
+            1574.6914,
+            1583.2692,
+            1623.5234
+          ]
+        }
+      }
+    }
+  }
+}

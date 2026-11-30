@@ -560,10 +560,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#four-styles-one-compiler" class="md-nav__link">
+  <a href="#writing-the-same-kernel-in-different-styles" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Four styles, one compiler
+        Writing the same kernel in different styles
       
     </span>
   </a>
@@ -1570,10 +1570,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#four-styles-one-compiler" class="md-nav__link">
+  <a href="#writing-the-same-kernel-in-different-styles" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Four styles, one compiler
+        Writing the same kernel in different styles
       
     </span>
   </a>
@@ -1742,10 +1742,13 @@ step:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">fast_rms</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">x</span><span class="p">)))</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">par</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">rms</span><span class="o">.</span><span class="n">fn</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
 </code></pre></div>
-<h2 id="four-styles-one-compiler">Four styles, one compiler<a class="headerlink" href="#four-styles-one-compiler" title="Permanent link">&para;</a></h2>
+<h2 id="writing-the-same-kernel-in-different-styles">Writing the same kernel in different styles<a class="headerlink" href="#writing-the-same-kernel-in-different-styles" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles NumPy broadcasting (<code>_numpy</code>), comprehensions (<code>_comp</code>),
 explicit loops (<code>_loop</code>), and data-parallel operators (<code>_par</code>) through the same
-optimizer. Helper functions inline automatically; they do not need <code>@par.jit</code>:</p>
+compiler pipeline, alongside ordinary Python classes (<code>@dataclass</code> and OOP
+methods), <a href="../wrappers/#4-pandas-parakeetpandas"><code>pandas.DataFrame</code> / <code>Series</code></a>,
+and <a href="../wrappers/#2-scipy-parakeetscipy"><code>scipy</code></a> helpers. Helper functions
+inline automatically; they do not need <a href="../api/#parakeet.jit"><code>@par.jit</code></a>:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:4"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><input id="__tabbed_1_3" name="__tabbed_1" type="radio" /><input id="__tabbed_1_4" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_1_2">Comprehension (<code>_comp</code>)</label><label for="__tabbed_1_3">Loop (<code>_loop</code>)</label><label for="__tabbed_1_4">Operators (<code>_par</code>)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -1812,15 +1815,24 @@ optimizer. Helper functions inline automatically; they do not need <code>@par.ji
 <p>See the <a href="../gallery/">Kernel gallery</a> for side-by-side comparisons across
 smoothing, histograms, tropical products, scans, attention, and cross-entropy.</p>
 <h2 id="gradients-modules-and-optimizers">Gradients, modules, and optimizers<a class="headerlink" href="#gradients-modules-and-optimizers" title="Permanent link">&para;</a></h2>
-<p>Wrap any scalar-valued function with <a href="../autodiff/"><code>par.grad</code></a> or
-<a href="../autodiff/"><code>par.value_and_grad</code></a>. You can differentiate plain NumPy
-functions, dicts/tuples, <code>@dataclass</code> records, or ordinary Python classes
-inheriting from <a href="../language/#objects-parnnmodule-and-records"><code>par.nn.Module</code></a>
-(Parakeet's zero-overhead compile-time model base class):</p>
+<p>Wrap any scalar-valued function with <a href="../api/#parakeet.grad"><code>par.grad</code></a> or
+<a href="../api/#parakeet.value_and_grad"><code>par.value_and_grad</code></a>. You can differentiate
+plain NumPy functions, dicts/tuples, <code>@dataclass</code> records, or ordinary Python
+classes.</p>
+<p>Parakeet does <strong>not</strong> depend on or wrap PyTorch. For neural-network code,
+<a href="../api/#parakeet.nn"><code>par.nn</code></a> provides a small (~250-line) pure-NumPy
+convenience module implementing a PyTorch-inspired subset (<code>Module</code>, <code>Linear</code>,
+<code>Embedding</code>, <code>LayerNorm</code>, <code>RMSNorm</code>, <code>MultiHeadAttention</code>, <code>Sequential</code>, plus
+functional <code>relu</code>, <code>gelu</code>, <code>silu</code>, <code>softmax</code>, <code>log_softmax</code>, <code>layer_norm</code>,
+<code>rms_norm</code>, <code>scaled_dot_product_attention</code>, and <code>cross_entropy</code>). Everything in
+<code>par.nn</code> is ordinary NumPy underneath, so Parakeet's fusion and tiling passes
+apply automatically. Layer constructors use NumPy's default RNG automatically
+(pass <code>rng=np.random.default_rng(seed)</code> only when you want deterministic
+weights):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">TwoLayerMLP</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">width</span><span class="p">,</span> <span class="n">hidden</span><span class="p">,</span> <span class="n">rng</span><span class="p">):</span>
-<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">fc1</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">width</span><span class="p">,</span> <span class="n">hidden</span><span class="p">,</span> <span class="n">rng</span><span class="o">=</span><span class="n">rng</span><span class="p">)</span>
-<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">fc2</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden</span><span class="p">,</span> <span class="n">width</span><span class="p">,</span> <span class="n">rng</span><span class="o">=</span><span class="n">rng</span><span class="p">)</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">width</span><span class="p">,</span> <span class="n">hidden</span><span class="p">):</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">fc1</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">width</span><span class="p">,</span> <span class="n">hidden</span><span class="p">)</span>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">fc2</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden</span><span class="p">,</span> <span class="n">width</span><span class="p">)</span>
 <a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>
 <a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
 <a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>    <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">fc2</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">fc1</span><span class="p">(</span><span class="n">x</span><span class="p">)))</span>
@@ -1830,24 +1842,23 @@ inheriting from <a href="../language/#objects-parnnmodule-and-records"><code>par
 <a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">((</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">)</span> <span class="o">-</span> <span class="n">y</span><span class="p">)</span> <span class="o">**</span> <span class="mi">2</span><span class="p">)</span>
 <a id="__codelineno-7-12" name="__codelineno-7-12" href="#__codelineno-7-12"></a>
 <a id="__codelineno-7-13" name="__codelineno-7-13" href="#__codelineno-7-13"></a>
-<a id="__codelineno-7-14" name="__codelineno-7-14" href="#__codelineno-7-14"></a><span class="n">rng</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">random</span><span class="o">.</span><span class="n">default_rng</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-<a id="__codelineno-7-15" name="__codelineno-7-15" href="#__codelineno-7-15"></a><span class="n">model</span> <span class="o">=</span> <span class="n">TwoLayerMLP</span><span class="p">(</span><span class="n">width</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span> <span class="n">rng</span><span class="o">=</span><span class="n">rng</span><span class="p">)</span>
-<a id="__codelineno-7-16" name="__codelineno-7-16" href="#__codelineno-7-16"></a><span class="n">x</span> <span class="o">=</span> <span class="n">rng</span><span class="o">.</span><span class="n">standard_normal</span><span class="p">((</span><span class="mi">128</span><span class="p">,</span> <span class="mi">32</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-<a id="__codelineno-7-17" name="__codelineno-7-17" href="#__codelineno-7-17"></a><span class="n">y</span> <span class="o">=</span> <span class="n">rng</span><span class="o">.</span><span class="n">standard_normal</span><span class="p">((</span><span class="mi">128</span><span class="p">,</span> <span class="mi">32</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-<a id="__codelineno-7-18" name="__codelineno-7-18" href="#__codelineno-7-18"></a>
-<a id="__codelineno-7-19" name="__codelineno-7-19" href="#__codelineno-7-19"></a><span class="n">loss_and_grad</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">value_and_grad</span><span class="p">(</span><span class="n">mse_loss</span><span class="p">)</span>
-<a id="__codelineno-7-20" name="__codelineno-7-20" href="#__codelineno-7-20"></a><span class="n">opt</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">lr</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
-<a id="__codelineno-7-21" name="__codelineno-7-21" href="#__codelineno-7-21"></a><span class="n">loss_val</span><span class="p">,</span> <span class="n">grads</span> <span class="o">=</span> <span class="n">loss_and_grad</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
-<a id="__codelineno-7-22" name="__codelineno-7-22" href="#__codelineno-7-22"></a><span class="n">model</span> <span class="o">=</span> <span class="n">opt</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">grads</span><span class="p">)</span>
+<a id="__codelineno-7-14" name="__codelineno-7-14" href="#__codelineno-7-14"></a><span class="n">model</span> <span class="o">=</span> <span class="n">TwoLayerMLP</span><span class="p">(</span><span class="n">width</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">64</span><span class="p">)</span>
+<a id="__codelineno-7-15" name="__codelineno-7-15" href="#__codelineno-7-15"></a><span class="n">x</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">random</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">128</span><span class="p">,</span> <span class="mi">32</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<a id="__codelineno-7-16" name="__codelineno-7-16" href="#__codelineno-7-16"></a><span class="n">y</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">random</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">128</span><span class="p">,</span> <span class="mi">32</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<a id="__codelineno-7-17" name="__codelineno-7-17" href="#__codelineno-7-17"></a>
+<a id="__codelineno-7-18" name="__codelineno-7-18" href="#__codelineno-7-18"></a><span class="n">loss_and_grad</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">value_and_grad</span><span class="p">(</span><span class="n">mse_loss</span><span class="p">)</span>
+<a id="__codelineno-7-19" name="__codelineno-7-19" href="#__codelineno-7-19"></a><span class="n">opt</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">lr</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
+<a id="__codelineno-7-20" name="__codelineno-7-20" href="#__codelineno-7-20"></a><span class="n">loss_val</span><span class="p">,</span> <span class="n">grads</span> <span class="o">=</span> <span class="n">loss_and_grad</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+<a id="__codelineno-7-21" name="__codelineno-7-21" href="#__codelineno-7-21"></a><span class="n">model</span> <span class="o">=</span> <span class="n">opt</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">grads</span><span class="p">)</span>
 </code></pre></div>
 <p>See <a href="../autodiff/">Automatic differentiation</a> and <a href="../gallery/nanogpt/">Train nanoGPT</a>
-for both helper-based and from-scratch functional training loops.</p>
+for both <a href="../api/#parakeet.nn"><code>par.nn</code></a> and from-scratch functional training loops.</p>
 <h2 id="sequences-alphabets-and-tokenization">Sequences, alphabets, and tokenization<a class="headerlink" href="#sequences-alphabets-and-tokenization" title="Permanent link">&para;</a></h2>
 <p>To pass character sequences (DNA reads, protein chains, text corpora) into
 compiled code without <code>IntEnum</code> or dict boilerplate, use
-<a href="../language/#strings-alphabets-and-tokenization"><code>par.Alphabet</code></a> (fixed
-categorical alphabets) or <a href="../language/#strings-alphabets-and-tokenization"><code>par.Vocab</code></a>
-(corpus-derived tokenizers). Both compile down to a 256-entry lookup table:</p>
+<a href="../api/#parakeet.Alphabet"><code>par.Alphabet</code></a> (fixed categorical alphabets) or
+<a href="../api/#parakeet.Vocab"><code>par.Vocab</code></a> (corpus-derived tokenizers). Both compile
+down to a 256-entry lookup table:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>
 <a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>
 <a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="n">codes</span> <span class="o">=</span> <span class="n">DNA</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"ACGTGCGT"</span><span class="p">)</span>  <span class="c1"># array([0, 1, 2, 3, 2, 1, 2, 3], dtype=uint8)</span>
@@ -1857,19 +1868,28 @@ categorical alphabets) or <a href="../language/#strings-alphabets-and-tokenizati
 </code></pre></div>
 <h2 id="picking-a-backend">Picking a backend<a class="headerlink" href="#picking-a-backend" title="Permanent link">&para;</a></h2>
 <p>By default (<code>backend="auto"</code>), Parakeet parallelizes across all CPU cores.
-Switch backends per function, per call, globally, or for a block:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"metal"</span><span class="p">)</span>  <span class="c1"># per function ("cuda", "gpu", "c", "threads", ...)</span>
+Backend selection follows strict precedence: <strong>per-call <code>_backend=</code> &gt;
+per-function <code>@par.jit(backend=...)</code> &gt; scoped <a href="../api/#parakeet.options"><code>par.options(...)</code></a>
+/ global <code>par.config.backend</code></strong>. In particular, a function pinned with
+<code>@par.jit(backend="metal")</code> is <em>not</em> overridden by <code>par.config.backend</code> or
+<code>par.options(...)</code> (only by passing <code>_backend=...</code> at the call site):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">f</span><span class="p">(</span><span class="n">x</span><span class="p">):</span>
 <a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>  <span class="k">return</span> <span class="n">x</span> <span class="o">*</span> <span class="mi">2</span> <span class="o">+</span> <span class="mi">1</span>
 <a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>
 <a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>
-<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="n">f</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">_backend</span><span class="o">=</span><span class="s2">"c"</span><span class="p">)</span>                             <span class="c1"># single call</span>
-<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="n">par</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">backend</span> <span class="o">=</span> <span class="s2">"threads"</span>                 <span class="c1"># process-wide</span>
-<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"c"</span><span class="p">,</span> <span class="n">num_threads</span><span class="o">=</span><span class="mi">1</span><span class="p">):</span>  <span class="c1"># scoped block</span>
-<a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a>  <span class="n">f</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="n">par</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">backend</span> <span class="o">=</span> <span class="s2">"threads"</span>                 <span class="c1"># process-wide default</span>
+<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"c"</span><span class="p">,</span> <span class="n">num_threads</span><span class="o">=</span><span class="mi">1</span><span class="p">):</span>  <span class="c1"># scoped override for unpinned functions</span>
+<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a>  <span class="n">f</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+<a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a>
+<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"metal"</span><span class="p">)</span>                      <span class="c1"># pinned per function ("cuda", "gpu", "c", "threads", ...)</span>
+<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="k">def</span><span class="w"> </span><span class="nf">f_gpu</span><span class="p">(</span><span class="n">x</span><span class="p">):</span>
+<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a>  <span class="k">return</span> <span class="n">x</span> <span class="o">*</span> <span class="mi">2</span> <span class="o">+</span> <span class="mi">1</span>
+<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a>
+<a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a><span class="n">f_gpu</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">_backend</span><span class="o">=</span><span class="s2">"c"</span><span class="p">)</span>                         <span class="c1"># per-call override (highest precedence)</span>
 </code></pre></div>
 <p>See <a href="../backends/">Backends and GPUs</a> for Metal, CUDA, and keeping arrays
-resident on device with <code>par.to_device</code>.</p>
+resident on device with <a href="../api/#parakeet.to_device"><code>par.to_device</code></a>.</p>
 <h2 id="errors-and-debugging">Errors and debugging<a class="headerlink" href="#errors-and-debugging" title="Permanent link">&para;</a></h2>
 <p>Anything outside the supported subset fails at compile time with your exact
 source line:</p>
