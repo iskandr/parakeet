@@ -21,11 +21,12 @@ from . import (
   normalize,
   pairwise_fold,
   reassociate,
+  schedule,
   simplify,
   tile_scan,
   tiling,
 )
-from .verify import verify
+from .verify import verify, verify_schedule
 
 PASSES: list[tuple[str, object]] = [
   ("loop lift", loop_lift.lift_loops),
@@ -57,6 +58,11 @@ def run(fn: ir.Function, options, trace=None) -> None:
         verify(fn, f"after {name}")
       if trace is not None:
         trace(name, fn)
+  schedule.schedule_ops(fn, options)
+  if check:
+    verify_schedule(fn, "after schedule")
+  if trace is not None:
+    trace("schedule", fn)
   lowering.lower(fn, target=getattr(options, "target", None))
   if check:
     verify(fn, "after lowering")

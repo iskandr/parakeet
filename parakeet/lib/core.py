@@ -961,7 +961,8 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan") -> Ar
   # the scan itself is an operator statement; what loops it becomes is up to the passes
   from ..syntax.ir import Fold, IndexScan
 
-  threads = _is_associative(el, combine, acc_type, x_type) and el.can_parallel((n,))
+  assoc_op = _associative_op(el, combine, acc_type, x_type)
+  threads = assoc_op is not None and el.can_parallel((n,))
   index = Var("i", I)
   el.nonneg.add(index.uid)
   el.upper[index.uid] = n
@@ -974,30 +975,36 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan") -> Ar
   with el.in_block(combine_block, loop=True):
     combined = cast(el.as_scalar(combine(a, b), "scan result"), acc_type)
   result = Var("run", acc_type)
-  fold = Fold(result, value, a, b, combine_block, combined, None if init is None else cast(init, acc_type))
+  fold = Fold(result, value, a, b, combine_block, combined, None if init is None else cast(init, acc_type), op=assoc_op)
   el.emit(
     IndexScan(n, index, body, fold, [Store(out.buf, index, cast(result, acc_type.strong))], scope, threads, el.loc())
   )
   return out
 
 
-def _is_associative(el, combine, acc_type, x_type) -> bool:
-  """Is ``combine`` one of the primitives whose folds may be regrouped?"""
+def _associative_op(el, combine, acc_type, x_type) -> str | None:
+  """Return the associative primitive name if ``combine`` may be regrouped, else None."""
   a, x = Var("acc", acc_type), Var("x", x_type)
   el.loop_depth += 1
   try:
     with el.trial() as blk:
       r = combine(a, x)
       core = _strip(r) if isinstance(r, Expr) else None
-      return (
+      if (
         not blk
         and isinstance(core, ops.Prim)
         and core.op in ops.ASSOCIATIVE
         and len(core.args) == 2
         and {id(_strip(core.args[0])), id(_strip(core.args[1]))} == {id(a), id(x)}
-      )
+      ):
+        return core.op
+      return None
   finally:
     el.loop_depth -= 1
+
+
+def _is_associative(el, combine, acc_type, x_type) -> bool:
+  return _associative_op(el, combine, acc_type, x_type) is not None
 
 
 def along_axis(
