@@ -144,6 +144,11 @@ result:
 
 ```python
 x_dev = par.to_device(x, backend="cuda")
-y_dev = my_kernel(x_dev)
+with par.options(backend="cuda"):
+  y_dev = my_kernel(x_dev)
 y_np = par.to_host(y_dev)
 ```
+
+---
+
+**See also:** [Performance & tuning](performance.md) · [Configuration reference](configuration.md) · [GPU benchmarks (NVIDIA A100)](release-benchmarks.md#gpu-workloads-nvidia-a100) · [Errors & debugging](debugging.md)

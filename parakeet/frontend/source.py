@@ -19,6 +19,7 @@ class FunctionSource:
   node: FuncNode
   filename: str
   name: str
+  qualname: str = ""
   _outside_loads: dict[int, frozenset[str]] | None = None
   _mutated_lists: frozenset[str] | None = None
 
@@ -190,7 +191,7 @@ def get_source(fn: pytypes.FunctionType) -> FunctionSource:
       "Parakeet compiles functions from their Python source, so functions built with "
       "exec/eval or defined in an interactive prompt without source cannot be compiled"
     )
-  src = FunctionSource(node, filename, fn.__name__)
+  src = FunctionSource(node, filename, fn.__name__, qualname=name)
   _source_cache[code] = src
   return src
 

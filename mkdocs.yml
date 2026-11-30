@@ -14,6 +14,8 @@ theme:
   features:
     - navigation.tabs
     - navigation.sections
+    - navigation.path
+    - navigation.footer
     - navigation.top
     - content.code.copy
     - toc.follow
@@ -33,29 +35,28 @@ extra_css:
 
 nav:
   - Home: index.md
-  - Getting started: quickstart.md
   - Guide:
-      - Using Parakeet:
-          - The compiled language: language.md
-          - Data-parallel operators: operators.md
-          - Library wrappers & Arrow / pandas: wrappers.md
-          - Automatic differentiation: autodiff.md
-          - Backends and GPUs: backends.md
-          - Errors and debugging: debugging.md
-      - Compiler internals:
-          - Operators & compilation walkthrough: primitives.md
-          - Algebraic optimization: algebra.md
-          - Rewrite rules catalog: rewrites.md
-          - Compiler architecture: internals.md
-          - Design, boundaries, and history: philosophy.md
-  - Gallery:
+      - Quickstart: quickstart.md
+      - Python subset, types & OOP: language.md
+      - Data-parallel operators: operators.md
+      - Automatic differentiation: autodiff.md
+      - Library wrappers (pandas, Arrow, SciPy): wrappers.md
+      - Backends & GPUs: backends.md
+      - Performance & tuning: performance.md
+      - Errors & debugging: debugging.md
+  - Examples:
       - Kernel gallery: gallery.md
       - Train nanoGPT: gallery/nanogpt.md
       - Bioinformatics & structural biology: bioinformatics.md
   - Benchmarks:
       - Release benchmarks: release-benchmarks.md
-      - Performance & tuning: performance.md
       - Earlier hardware baselines: benchmarks-archive.md
+  - Compiler:
+      - Operators & tiling: primitives.md
+      - Algebraic optimization: algebra.md
+      - Rewrite rules catalog: rewrites.md
+      - Compiler pipeline: internals.md
+      - Design & scope: philosophy.md
   - Reference:
       - API: api.md
       - Supported functions: supported.md

@@ -700,28 +700,43 @@ Three architectural properties dominate cold compile latency:
    Triton GEMM tiles to reach its faster warmed step time.
 
 <figure markdown="span">
+  ![Compile time vs. warmed runtime on 24-core EPYC diverse suite](assets/bench-pareto-diverse-epyc24.svg)
+  <figcaption><strong>Figure 54.</strong> Cold compile time (s) vs. warmed runtime (ms) on 24-core Colab EPYC across the 7 diverse algorithms (log-log; bottom-left is faster compile and faster run). Dashed lines link Parakeet, Numba, and JAX CPU on the same benchmark: Parakeet compiles in 0.17–0.45 s (3.2–7.1× faster than Numba) while leading DTW and Viterbi and trailing Numba narrowly on PageRank, LogReg, and Lorenz RK4.</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Compile time vs. warmed runtime on 32-core CPU scientific, bio, and array suites](assets/bench-pareto-cpu32-scibio.svg)
+  <figcaption><strong>Figure 55.</strong> Cold compile time (s) vs. warmed runtime (ms) on 32-core CPU across 13 scientific, bioinformatics, and array benchmarks (Parakeet vs. Numba and PyKeOps, fresh cache). Parakeet clusters on the left (0.23–0.69 s compile, 1.6–11.4× faster than Numba and 9–19× faster than PyKeOps) while Numba achieves lower warmed latency on several loop-heavy bio and array kernels.</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Compile time vs. warmed runtime on NVIDIA A100 GPU](assets/bench-pareto-a100-gpu.svg)
+  <figcaption><strong>Figure 56.</strong> Cold compile time (s) vs. warmed runtime (ms) on NVIDIA A100 GPU across diverse GPU kernels and TF32 nanoGPT training (Parakeet CUDA vs. <code>torch.compile</code> and JAX <code>jit</code>). On Lorenz RK4, Parakeet leads warmed runtime (1.81 ms) at 0.26 s compile; on Bilateral, Parakeet matches <code>torch.compile</code> within ~8% (0.57 vs. 0.53 ms) at 12.4× faster compile (0.76 vs. 9.51 s); on Sinkhorn and nanoGPT, JAX spends 21–74 s autotuning to reach faster warmed execution.</figcaption>
+</figure>
+
+<figure markdown="span">
   ![Cold compile time on NVIDIA A100 for small nanoGPT](assets/bench-compile-nanogpt-small-a100.svg)
-  <figcaption><strong>Figure 54.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
+  <figcaption><strong>Figure 57.</strong> Cold first-call compile time on NVIDIA A100 for small nanoGPT (16 × 64 × 128 × 2L; forward + backward + Adam). Parakeet TF32 compiles in 8.4 s (vs. 5.4 s for <code>torch.compile</code> TF32, 20.7 s for JAX TF32, and 63.4 s for JAX FP32).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time on NVIDIA A100 for medium nanoGPT](assets/bench-compile-nanogpt-med-a100.svg)
-  <figcaption><strong>Figure 55.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
+  <figcaption><strong>Figure 58.</strong> Cold first-call compile time on NVIDIA A100 for medium nanoGPT (32 × 128 × 256 × 4L). Parakeet functional TF32 compiles in 19.8 s (vs. 14.0–18.7 s for <code>torch.compile</code>, 31.4 s for JAX TF32, and 79.9 s for JAX FP32).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time and shape reuse on 32-core CPU array kernels](assets/bench-compile-cpu32-array.svg)
-  <figcaption><strong>Figure 56.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
+  <figcaption><strong>Figure 59.</strong> Cold first-call compile time and shape reuse on 32-core CPU array kernels. Parakeet compiles once per <code>(rank, dtype)</code> (0.25–0.54 s) and hits cache in 2–5 ms when resizing from <code>256×1024×3</code> to <code>1024×4096×32</code>, whereas PyKeOps recompiles C++ for each feature dimension (4.75–5.69 s). <em>Note:</em> Numba is also shape-polymorphic; its 0.55–0.96 s second-shape times in this JSON reflect a fresh <code>@njit</code> adapter closure per benchmark call rather than shape-triggered recompilation.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time on 32-core CPU scientific suite](assets/bench-compile-cpu32-scientific.svg)
-  <figcaption><strong>Figure 57.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
+  <figcaption><strong>Figure 60.</strong> Cold first-call compile time on the 32-core CPU scientific suite (fresh cache per stage). Parakeet's fastest style compiles in 0.23–0.59 s across all six workloads, 1.6–6.0× faster than Numba (0.45–3.54 s).</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Cold compile time on 32-core CPU bioinformatics suite](assets/bench-compile-cpu32-bio.svg)
-  <figcaption><strong>Figure 58.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
+  <figcaption><strong>Figure 61.</strong> Cold first-call compile time on the 32-core CPU bioinformatics suite (fresh cache per stage). Parakeet compiles 2.3–11.4× faster than parallel Numba on Myers edit distance (0.66 vs. 3.80 s), Gotoh (0.69 vs. 1.79 s), Tanimoto (0.51 vs. 1.14 s), and BAM pileup (0.40 vs. 4.55 s; Numba 1T: 0.41 s). On Kabsch 3D SVD (no Numba arm), Parakeet compiles its unrolled 3×3 SVD in 4.62 s.</figcaption>
 </figure>
 
 | Suite &amp; Workload | Parakeet cold compile | Comparator cold compile | Warmed speedup / tradeoff |

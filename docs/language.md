@@ -1,13 +1,22 @@
-# The compiled language
+# Python subset, types & OOP
 
 Parakeet compiles a statically typed numerical subset of Python. Every runtime
 value has a concrete scalar dtype or array rank known at compile time, while
-structural Python values (tuples, dataclasses, fixed-key dicts, sets, strings,
-slices, dtypes, functions) dissolve completely during compilation.
+structural Python values (tuples, plain Python objects, dataclasses,
+`SimpleNamespace`, fixed-key dicts, sets, strings, slices, dtypes, functions)
+dissolve completely during compilation.
 
-This page explains how Parakeet's type system, rank and shape inference, and
-Python subset semantics work, and where compiled code intentionally differs
-from CPython.
+### On this page
+
+* [Type system and specialization](#type-system)
+* [Rank, layout, and symbolic shape inference](#shape-and-rank)
+* [Statements and control flow](#control-flow)
+* [Functions and closures](#functions-and-closures)
+* [Arrays, views, and indexing](#arrays-views-and-indexing)
+* [Lists and dynamic loops](#lists-and-dynamic-loops)
+* [Objects, plain Python classes, and OOP](#objects-parnnmodule-and-records)
+* [Strings, alphabets, and tokenization](#strings-alphabets-and-tokenization)
+* [Differences from CPython / NumPy](#differences-from-cpython-numpy)
 
 ---
 
@@ -38,8 +47,8 @@ Unsupported or reduced-precision scalar inputs are handled explicitly:
 * **`complex64` / `complex128`** lower to unboxed `(re, im)` float views across
   CPU, Metal (`complex64`), and CUDA, and compose with Wirtinger `par.grad` and
   `par.jvp`.
-* **Unsupported objects** (object arrays, arbitrary non-record class instances)
-  raise a `TypeError` naming the unsupported type.
+* **Unsupported objects** (object arrays, opaque C/IO objects, cyclic object
+  graphs) raise a `TypeError` naming the unsupported type.
 
 ### Compile-time values vs. runtime values
 
@@ -51,7 +60,7 @@ Unsupported or reduced-precision scalar inputs are handled explicitly:
 | `RaggedArray` | Flat `values` array paired with 1D CSR `offsets` (variable-length rows, bytes, or lists) |
 | `MaskedArray`, `Table`, `Series`, `DataFrame` | Compile-time records over dense arrays and `RaggedArray`s (zero Python object overhead) |
 | Tuples (arbitrarily nested) | Compile-time structures (zero runtime overhead) |
-| `NamedTuple`, `@dataclass`, `par.nn.Module`, `__parakeet_record__` | Compile-time records with methods, `@property`, `__call__`, `__getitem__`, `__contains__`, `__iter__`, arithmetic/comparison dunders, and functional field rebinding |
+| Plain Python classes, `SimpleNamespace`, `NamedTuple`, `@dataclass`, `par.nn.Module` | Compile-time records (zero `PyObject` overhead) with methods, `@property`, `__call__`, class constants, `super()` inheritance, operator dunders, and functional field rebinding |
 | Fixed string-key `dict` | Compile-time record keyed by literal strings (key order is part of the type); supports `{**d, k: v}`, `{k: v for ...}`, `.get()`, `.keys()`, `.values()`, `.items()`, and `k in d` |
 | Constant `set` / `frozenset` | Compile-time constant set (`{1, 3, 5}`, `{"G", "C"}`, `{... for ...}`) supporting `x in s` (lowering ASCII char sets to a 256-byte LUT) |
 | `par.Alphabet` and `par.Vocab` | 256-entry categorical lookup tables for ASCII sequences and character tokenization (`DNA[seq]`, `vocab.encode(text)`) |
@@ -231,17 +240,18 @@ def f(x):
 
 ---
 
-## Objects, `@par.record`, `par.nn.Module`, and records {#objects-parnnmodule-and-records}
+## Objects, plain Python classes, and OOP {#objects-parnnmodule-and-records}
 
-`NamedTuple`s, `@dataclass`es (frozen or non-frozen), fixed string-key `dict`s,
-and ordinary Python classes decorated with `@par.record` (or inheriting from
-`par.nn.Module`, or setting `__parakeet_record__ = True`) can be constructed,
-called, and differentiated inside `@par.jit` as well as passed across the
-Python/`@par.jit` boundary:
+Ordinary user-defined Python classes work directly inside `@par.jit` and
+`par.grad` **without any decorator, type annotations, `__slots__`, or special
+fields** (even fieldless classes with only methods or class constants).
+`types.SimpleNamespace`, `@dataclass` (frozen or non-frozen), `NamedTuple`,
+fixed string-key `dict`, and `par.nn.Module` all compile the same way:
 
 ```python
-@par.record
 class Portfolio:
+  fee = 0.001  # class constants work with zero instance fields too
+
   def __init__(self, shares, entry_px, live_px):
     self.shares = shares
     self.entry_px = entry_px
@@ -249,21 +259,32 @@ class Portfolio:
 
   @property
   def notional(self):
-    return self.shares * self.live_px
+    return self.shares * self.live_px * (1.0 - self.fee)
 
   def rebalance(self, scale):
     self.shares = self.shares * scale
     return self
 ```
 
-* Standard `__init__` runs both in Python and when constructing `@par.record`
-  instances inside `@par.jit` or `par.grad`; Parakeet flattens attributes into
-  a typed compile-time record with zero `PyObject` overhead.
-* Pure methods, `@property`, `@staticmethod`, `@classmethod`, `__call__`,
-  `__getitem__`, `__contains__`, `__iter__`, `__len__`, `__abs__`, and
-  arithmetic/comparison dunders inline at compile time.
-* Attribute assignments (`self.x = v`, `obj.x += v`) functionally rebind the
-  compile-time record (value semantics, no heap mutation).
+* **Zero boilerplate:** pass Python-constructed instances into `@par.jit`,
+  construct new instances via `__init__` inside `@par.jit`, or return them back
+  to Python with zero `PyObject` overhead in the compiled kernel. `@par.record`
+  remains available as an optional explicit marker (for documentation or for
+  classes inside framework namespaces).
+* **Struct-like containers:** `types.SimpleNamespace(x=arr, scale=2.0)`,
+  `@dataclass`, `NamedTuple`, and fixed string-key `dict`s all work out of the
+  box (including empty / zero-field classes and `__slots__` classes).
+* **Inheritance & `super()`:** subclass hierarchies can call
+  `super().__init__(...)` and `super().method(...)` (both zero-arg `super()`
+  and explicit `super(Cls, self)`), resolving MRO cleanly at compile time.
+* **Methods & dunders:** pure methods, `@property`, `@staticmethod`,
+  `@classmethod`, class constants, `__call__`, `__getitem__`, `__contains__`,
+  `__iter__`, `__len__`, `__abs__`, and arithmetic/comparison dunders inline at
+  compile time. Bound methods on objects (`par.map(model.forward, xs)`) work too.
+* **Functional value semantics:** attribute assignments (`self.x = v`,
+  `obj.x += v`) functionally rebind the local record chain (including inside
+  loops and `par.grad` / `par.jvp`), while leaving the caller's Python instance
+  unchanged. Cyclic object references fail cleanly with `TypeError`.
 * Returning a record reconstructs its Python type while preserving NumPy view
   semantics for array fields.
 * `par.tree_map` and `par.tree_map_arrays` walk nested tuples, dicts,
@@ -303,3 +324,7 @@ boilerplate.
 | **Unentered loop variables** | A variable first assigned inside a loop keeps its final value after the loop, or `0` if the loop ran zero times (CPython raises `NameError`). |
 | **Random number streams** | `np.random` uses Parakeet's parallel RNG ([`par.seed`](api.md)); values are statistically valid but differ from NumPy's stream. |
 | **Parallel evaluation order** | Array expressions, comprehensions, and `par.map` run elements in parallel in unspecified order. User reductions run in parallel only when associativity is proved (`+`, `*`, `min`, `max`, `&`, `|`, `^`); otherwise left-to-right. |
+
+---
+
+**See also:** [Data-parallel operators](operators.md) · [Automatic differentiation](autodiff.md) · [Supported functions](supported.md) · [Errors & debugging](debugging.md)

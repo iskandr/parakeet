@@ -1399,6 +1399,446 @@ def _make_diverse_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   return outputs
 
 
+def _make_pareto_scatter_svg(
+  *,
+  title: str,
+  subtitle: str,
+  footer: str,
+  legend: list[tuple[str, str, str]],
+  workloads: list[tuple[str, list[tuple[str, float, float, str, str]], tuple[float, float, str]]],
+  xmin: float,
+  xmax: float,
+  ymin: float,
+  ymax: float,
+  xticks: tuple[float, ...],
+  yticks: tuple[float, ...],
+) -> str:
+  """Render a large, uncluttered log-log scatter plot of cold compile time (s) vs. warmed runtime (ms)."""
+  w = 740
+  h = 460
+  px0, py0 = 76.0, 96.0
+  pw, ph = 636.0, 294.0
+
+  lxmin, lxmax = math.log10(xmin), math.log10(xmax)
+  lymin, lymax = math.log10(ymin), math.log10(ymax)
+
+  def sx(v: float) -> float:
+    t = (math.log10(max(v, xmin * 0.8)) - lxmin) / (lxmax - lxmin)
+    return px0 + max(0.0, min(1.0, t)) * pw
+
+  def sy(v: float) -> float:
+    t = (math.log10(max(v, ymin * 0.8)) - lymin) / (lymax - lymin)
+    return py0 + (1.0 - max(0.0, min(1.0, t))) * ph
+
+  def marker(cx: float, cy: float, color: str, shape: str, r: float = 6.2) -> str:
+    if shape == "circle":
+      return f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{color}" stroke="#ffffff" stroke-width="1.6"/>'
+    if shape == "square":
+      d = r * 1.65
+      return (
+        f'<rect x="{cx - d / 2:.1f}" y="{cy - d / 2:.1f}" width="{d:.1f}" height="{d:.1f}" '
+        f'rx="1.5" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>'
+      )
+    if shape == "diamond":
+      d = r * 1.25
+      pts = f"{cx:.1f},{cy - d:.1f} {cx + d:.1f},{cy:.1f} {cx:.1f},{cy + d:.1f} {cx - d:.1f},{cy:.1f}"
+      return f'<polygon points="{pts}" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>'
+    d = r * 1.25
+    pts = f"{cx:.1f},{cy - d:.1f} {cx + d:.1f},{cy + d * 0.85:.1f} {cx - d:.1f},{cy + d * 0.85:.1f}"
+    return f'<polygon points="{pts}" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>'
+
+  def fmt_tick(v: float, unit: str) -> str:
+    if v >= 10:
+      return f"{int(round(v))}{unit}"
+    return f"{v:g}{unit}"
+
+  out = [
+    f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+    f'aria-label="{_esc(title)}">',
+    f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="{BG}" stroke="{CARD_BORDER}"/>',
+    f'<text x="20" y="28" font-family="{FONT}" font-size="16" font-weight="700" fill="{TEXT}">{_esc(title)}</text>',
+    f'<text x="20" y="48" font-family="{FONT}" font-size="12.5" fill="{MUTED}">{_esc(subtitle)}</text>',
+  ]
+
+  lx = 20.0
+  ly = 72.0
+  for lbl, col, shp in legend:
+    out.append(marker(lx + 6.0, ly - 4.0, col, shp, r=5.4))
+    out.append(
+      f'<text x="{lx + 17.0:.1f}" y="{ly:.1f}" font-family="{FONT}" font-size="12" font-weight="600" fill="{TEXT}">{_esc(lbl)}</text>'
+    )
+    lx += len(lbl) * 6.9 + 34.0
+  out.append(
+    f'<line x1="{lx + 4.0:.1f}" y1="{ly - 4.0:.1f}" x2="{lx + 24.0:.1f}" y2="{ly - 4.0:.1f}" '
+    f'stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3"/>'
+  )
+  out.append(
+    f'<text x="{lx + 30.0:.1f}" y="{ly:.1f}" font-family="{FONT}" font-size="11.5" '
+    f'fill="{SUBTLE}">Same benchmark</text>'
+  )
+
+  out.append(
+    f'<rect x="{px0:.1f}" y="{py0:.1f}" width="{pw:.1f}" height="{ph:.1f}" rx="5" fill="#fafbfc" stroke="{GRID}"/>'
+  )
+  out.append(
+    f'<rect x="{px0 + 8:.1f}" y="{py0 + ph - 26:.1f}" width="218" height="20" rx="4" fill="#f0fdfa" stroke="#99f6e4"/>'
+  )
+  out.append(
+    f'<text x="{px0 + 16:.1f}" y="{py0 + ph - 12:.1f}" font-family="{FONT}" font-size="11" font-weight="600" '
+    f'fill="{PK_ALT}">Better: faster compile &amp; faster run</text>'
+  )
+
+  for xt in xticks:
+    x = sx(xt)
+    out.append(f'<line x1="{x:.1f}" y1="{py0:.1f}" x2="{x:.1f}" y2="{py0 + ph:.1f}" stroke="{GRID}"/>')
+    out.append(
+      f'<text x="{x:.1f}" y="{py0 + ph + 17:.1f}" text-anchor="middle" font-family="{MONO}" '
+      f'font-size="11.5" fill="{SUBTLE}">{_esc(fmt_tick(xt, "s"))}</text>'
+    )
+  for yt in yticks:
+    y = sy(yt)
+    out.append(f'<line x1="{px0:.1f}" y1="{y:.1f}" x2="{px0 + pw:.1f}" y2="{y:.1f}" stroke="{GRID}"/>')
+    out.append(
+      f'<text x="{px0 - 9:.1f}" y="{y + 4:.1f}" text-anchor="end" font-family="{MONO}" '
+      f'font-size="11.5" fill="{SUBTLE}">{_esc(fmt_tick(yt, " ms"))}</text>'
+    )
+
+  out.append(
+    f'<text x="{px0 + pw / 2:.1f}" y="{py0 + ph + 38:.1f}" text-anchor="middle" font-family="{FONT}" '
+    f'font-size="12.5" font-weight="600" fill="{MUTED}">Cold first-call compile time (seconds, log scale, lower is better)</text>'
+  )
+  out.append(
+    f'<text x="20" y="{py0 + ph / 2:.1f}" text-anchor="middle" font-family="{FONT}" '
+    f'font-size="12.5" font-weight="600" fill="{MUTED}" transform="rotate(-90 20 {py0 + ph / 2:.1f})">Warmed runtime (ms, log scale, lower is better)</text>'
+  )
+
+  for _wlbl, pts, _off in workloads:
+    if len(pts) >= 2:
+      x0, y0 = sx(pts[0][1]), sy(pts[0][2])
+      for _eng, cx_v, cy_v, _col, _shp in pts[1:]:
+        out.append(
+          f'<line x1="{x0:.1f}" y1="{y0:.1f}" x2="{sx(cx_v):.1f}" y2="{sy(cy_v):.1f}" '
+          f'stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>'
+        )
+
+  for _wlbl, pts, _off in workloads:
+    for _eng, cx_v, cy_v, col, shp in pts[1:]:
+      out.append(marker(sx(cx_v), sy(cy_v), col, shp))
+  for _wlbl, pts, _off in workloads:
+    _eng, cx_v, cy_v, col, shp = pts[0]
+    out.append(marker(sx(cx_v), sy(cy_v), col, shp, r=6.8))
+
+  for wlbl, pts, (dx, dy, anchor) in workloads:
+    tx = sx(pts[0][1]) + dx
+    ty = sy(pts[0][2]) + dy
+    out.append(
+      f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" font-family="{FONT}" '
+      f'font-size="11.5" font-weight="600" fill="{TEXT}" stroke="#fafbfc" stroke-width="3" paint-order="stroke">{_esc(wlbl)}</text>'
+    )
+
+  out.append(f'<text x="20" y="{h - 10}" font-family="{FONT}" font-size="11" fill="{SUBTLE}">{_esc(footer)}</text>')
+  out.append("</svg>")
+  return "\n".join(out) + "\n"
+
+
+def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
+  """Generate 3 uncluttered log-log Compile Time vs. Warmed Runtime scatter plots."""
+  outputs: list[tuple[str, str]] = []
+
+  div_cpu_p = assets_dir / "colab-epyc24-diverse.json"
+  if div_cpu_p.exists():
+    ws = json.loads(div_cpu_p.read_text()).get("workloads", {})
+    specs = [
+      (
+        "PageRank",
+        "pagerank_100k",
+        "Parakeet (comprehension)",
+        "Numba (parallel)",
+        "JAX (jit segment_sum)",
+        (10, -8, "start"),
+      ),
+      (
+        "Bilateral",
+        "bilateral_512",
+        "Parakeet (2D comprehension)",
+        "Numba (parallel)",
+        "JAX (jit shifted stencil)",
+        (-10, 4, "end"),
+      ),
+      (
+        "Sinkhorn",
+        "sinkhorn_2048",
+        "Parakeet (NumPy precomputed C)",
+        "Numba (parallel online)",
+        "JAX (jit + logsumexp)",
+        (10, -8, "start"),
+      ),
+      (
+        "LogReg",
+        "logreg_100k",
+        "Parakeet (fused 1-pass parfor)",
+        "Numba (parallel)",
+        "JAX (jit + value_and_grad)",
+        (10, -8, "start"),
+      ),
+      ("DTW", "dtw_1000x128", "Parakeet (par.parfor)", "Numba (parallel)", "JAX (vmap + lax.scan)", (10, 14, "start")),
+      (
+        "Viterbi",
+        "viterbi_2000x128",
+        "Parakeet (par.parfor)",
+        "Numba (parallel)",
+        "JAX (jit + lax.scan)",
+        (10, 14, "start"),
+      ),
+      (
+        "Lorenz RK4",
+        "lorenz_rk4_100k",
+        "Parakeet (par.parfor)",
+        "Numba (parallel)",
+        "JAX (jit + fori_loop)",
+        (-10, 14, "end"),
+      ),
+    ]
+    w_list = []
+    for lbl, wk, pk_k, nb_k, jx_k, off in specs:
+      arms = ws.get(wk, {}).get("arms", {})
+      pts = []
+      for eng, k, col, shp in (
+        ("Parakeet", pk_k, PK_MAIN, "circle"),
+        ("Numba", nb_k, BASE_BLUE, "square"),
+        ("JAX", jx_k, BASE_PURPLE, "diamond"),
+      ):
+        a = arms.get(k)
+        if a and not a.get("skipped") and a.get("first_call_s") and a.get("median_ms"):
+          pts.append((eng, float(a["first_call_s"]), float(a["median_ms"]), col, shp))
+      if len(pts) >= 2:
+        w_list.append((lbl, pts, off))
+    if w_list:
+      outputs.append(
+        (
+          "bench-pareto-diverse-epyc24.svg",
+          _make_pareto_scatter_svg(
+            title="Compile Time vs. Warmed Runtime on 24-Core EPYC (Diverse Suite)",
+            subtitle="7 algorithms: Parakeet vs. Numba (@njit parallel) and JAX (jit, JAX_PLATFORMS=cpu).",
+            footer="Source: docs/assets/colab-epyc24-diverse.json · 24-core AMD EPYC 7B13, fresh cache per stage",
+            legend=[
+              ("Parakeet (fastest style)", PK_MAIN, "circle"),
+              ("Numba (parallel)", BASE_BLUE, "square"),
+              ("JAX (jit CPU)", BASE_PURPLE, "diamond"),
+            ],
+            workloads=w_list,
+            xmin=0.1,
+            xmax=3.0,
+            ymin=0.8,
+            ymax=400.0,
+            xticks=(0.1, 0.2, 0.5, 1.0, 2.0),
+            yticks=(1, 2, 5, 10, 20, 50, 100, 200),
+          ),
+        )
+      )
+
+  sci_p = assets_dir / "modal-cpu32-scientific.json"
+  bio_p = assets_dir / "modal-cpu32-bio.json"
+  rel_p = assets_dir / "modal-cpu32-release.json"
+  if sci_p.exists() and bio_p.exists():
+    sci_ws = json.loads(sci_p.read_text()).get("workloads", {})
+    bio_ws = json.loads(bio_p.read_text()).get("workloads", {})
+    w_list = []
+    cpu32_specs = [
+      (sci_ws, "Black-Scholes", "black_scholes_2m", "Parakeet (NumPy)", "Numba (parallel)", (0, -14, "middle")),
+      (sci_ws, "Mandelbrot", "mandelbrot_1024", "Parakeet (comprehension)", "Numba (parallel)", (0, 22, "middle")),
+      (sci_ws, "N-body", "nbody_4096", "Parakeet (par operators)", "Numba (parallel)", (10, 12, "start")),
+      (sci_ws, "2D Jacobi", "jacobi_2d_1024", "Parakeet (par operators)", "Numba (parallel)", (-10, 4, "end")),
+      (sci_ws, "EMA scan", "ema_scan_10m", "Parakeet (parallel scan)", "Numba (1T)", (-10, 4, "end")),
+      (sci_ws, "K-means", "kmeans_200k", "Parakeet (NumPy)", "Numba (parallel)", (10, -6, "start")),
+      (
+        bio_ws,
+        "Myers edit",
+        "edit_distance_1000x256",
+        "Parakeet (Myers, multicore)",
+        "Numba (parallel)",
+        (10, 14, "start"),
+      ),
+      (
+        bio_ws,
+        "Gotoh",
+        "gotoh_align_200x128",
+        "Parakeet (traceback, multicore)",
+        "Numba (parallel)",
+        (10, -8, "start"),
+      ),
+      (bio_ws, "Tanimoto", "tanimoto_256x8192", "Parakeet (tiled, multicore)", "Numba (parallel)", (10, -7, "start")),
+      (bio_ws, "BAM pileup", "bam_pileup_2m", "Parakeet (scatter, multicore)", "Numba (parallel)", (-10, -6, "end")),
+    ]
+    for src_ws, lbl, wk, pk_k, nb_k, off in cpu32_specs:
+      arms = src_ws.get(wk, {}).get("arms", {})
+      pk_a, nb_a = arms.get(pk_k), arms.get(nb_k)
+      if pk_a and nb_a and pk_a.get("first_call_s") and nb_a.get("first_call_s"):
+        w_list.append(
+          (
+            lbl,
+            [
+              ("Parakeet", float(pk_a["first_call_s"]), float(pk_a["median_ms"]), PK_MAIN, "circle"),
+              ("Numba", float(nb_a["first_call_s"]), float(nb_a["median_ms"]), BASE_BLUE, "square"),
+            ],
+            off,
+          )
+        )
+    if rel_p.exists():
+      rm = _index_flat_rows(json.loads(rel_p.read_text())["rows"])
+      for lbl, task, sz, off in (
+        ("1-NN (256×1024)", "nn", "small", (10, 4, "start")),
+        ("RBF (256×1024)", "rbf", "small", (10, 4, "start")),
+        ("GBDT split", "split", "default", (-10, 13, "end")),
+      ):
+        pk_r = rm.get((task, sz, "pk-numpy"))
+        nb_r = rm.get((task, sz, "numba-parallel"))
+        ko_r = rm.get((task, sz, "keops"))
+        pts = []
+        if pk_r and pk_r.get("first_call_s"):
+          pts.append(("Parakeet", float(pk_r["first_call_s"]), float(pk_r["median_ms"]), PK_MAIN, "circle"))
+        if nb_r and nb_r.get("first_call_s"):
+          pts.append(("Numba", float(nb_r["first_call_s"]), float(nb_r["median_ms"]), BASE_BLUE, "square"))
+        if ko_r and ko_r.get("first_call_s"):
+          pts.append(("PyKeOps", float(ko_r["first_call_s"]), float(ko_r["median_ms"]), PK_LEGACY, "triangle"))
+        if len(pts) >= 2:
+          w_list.append((lbl, pts, off))
+    if w_list:
+      outputs.append(
+        (
+          "bench-pareto-cpu32-scibio.svg",
+          _make_pareto_scatter_svg(
+            title="Compile Time vs. Warmed Runtime on 32-Core CPU (Sci, Bio & Arrays)",
+            subtitle="13 workloads: Parakeet (C compiler) vs. Numba (LLVM JIT) and PyKeOps (C++).",
+            footer="Source: docs/assets/modal-cpu32-{scientific,bio,release}.json · 32-core x86_64 Linux, cold cache",
+            legend=[
+              ("Parakeet", PK_MAIN, "circle"),
+              ("Numba (@njit)", BASE_BLUE, "square"),
+              ("PyKeOps (C++)", PK_LEGACY, "triangle"),
+            ],
+            workloads=w_list,
+            xmin=0.14,
+            xmax=7.5,
+            ymin=0.025,
+            ymax=200.0,
+            xticks=(0.2, 0.5, 1.0, 2.0, 5.0),
+            yticks=(0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100),
+          ),
+        )
+      )
+
+  ng_p = assets_dir / "colab-a100-nanogpt.json"
+  div_gpu_p = assets_dir / "colab-a100-diverse.json"
+  if ng_p.exists() and div_gpu_p.exists():
+    ng_cfgs = json.loads(ng_p.read_text()).get("configs", {})
+    dg_ws = json.loads(div_gpu_p.read_text()).get("workloads", {})
+    w_list = []
+
+    dg_specs = [
+      (
+        "Bilateral 1024²",
+        "bilateral_1024_gpu",
+        "Parakeet (CUDA)",
+        "PyTorch (CUDA torch.compile)",
+        "JAX (CUDA jit)",
+        (-10, 4, "end"),
+      ),
+      (
+        "Sinkhorn 4096²",
+        "sinkhorn_4096_gpu",
+        "Parakeet (CUDA, precomputed C)",
+        "PyTorch (CUDA torch.compile)",
+        "JAX (CUDA jit)",
+        (10, -6, "start"),
+      ),
+      (
+        "Lorenz RK4 250k",
+        "lorenz_rk4_250k_gpu",
+        "Parakeet (CUDA par.parfor)",
+        None,
+        "JAX (CUDA jit)",
+        (10, 4, "start"),
+      ),
+      (
+        "LogReg 200k AD",
+        "logreg_200k_gpu",
+        "Parakeet (CUDA par.value_and_grad)",
+        None,
+        "JAX (CUDA jit + value_and_grad)",
+        (-10, -7, "end"),
+      ),
+    ]
+    for lbl, wk, pk_k, tc_k, jx_k, off in dg_specs:
+      arms = dg_ws.get(wk, {}).get("arms", {})
+      pts = []
+      for eng, k, col, shp in (
+        ("Parakeet", pk_k, PK_MAIN, "circle"),
+        ("torch.compile", tc_k, BASE_BLUE, "square"),
+        ("JAX", jx_k, BASE_PURPLE, "diamond"),
+      ):
+        if k and k in arms and not arms[k].get("skipped"):
+          pts.append((eng, float(arms[k]["first_call_s"]), float(arms[k]["median_ms"]), col, shp))
+      if len(pts) >= 2:
+        w_list.append((lbl, pts, off))
+
+    ng_specs = [
+      (
+        "nanoGPT Small (TF32)",
+        "small_B16_T64_C128_L2",
+        "parakeet_batched_tf32",
+        "torch_compile_tf32",
+        "jax_jit_tf32",
+        (10, 14, "start"),
+      ),
+      (
+        "nanoGPT Med (TF32)",
+        "med_B32_T128_C256_L4",
+        "parakeet_batched_tf32",
+        "torch_compile_tf32",
+        "jax_jit_tf32",
+        (-10, -8, "end"),
+      ),
+    ]
+    for lbl, cfg, pk_k, tc_k, jx_k, off in ng_specs:
+      arms = ng_cfgs.get(cfg, {})
+      pts = []
+      for eng, k, col, shp in (
+        ("Parakeet", pk_k, PK_MAIN, "circle"),
+        ("torch.compile", tc_k, BASE_BLUE, "square"),
+        ("JAX", jx_k, BASE_PURPLE, "diamond"),
+      ):
+        if k in arms and arms[k].get("compile_s") is not None:
+          pts.append((eng, float(arms[k]["compile_s"]), float(arms[k]["median_ms"]), col, shp))
+      if len(pts) >= 2:
+        w_list.append((lbl, pts, off))
+
+    if w_list:
+      outputs.append(
+        (
+          "bench-pareto-a100-gpu.svg",
+          _make_pareto_scatter_svg(
+            title="Compile Time vs. Warmed Runtime on NVIDIA A100 GPU",
+            subtitle="Diverse GPU kernels & nanoGPT training: Parakeet CUDA vs. torch.compile and JAX jit.",
+            footer="Source: docs/assets/colab-a100-{diverse,nanogpt}.json · NVIDIA A100-SXM4-40GB, GPU-resident",
+            legend=[
+              ("Parakeet (CUDA)", PK_MAIN, "circle"),
+              ("torch.compile (CUDA)", BASE_BLUE, "square"),
+              ("JAX (CUDA jit)", BASE_PURPLE, "diamond"),
+            ],
+            workloads=w_list,
+            xmin=0.12,
+            xmax=110.0,
+            ymin=0.2,
+            ymax=95.0,
+            xticks=(0.2, 0.5, 1, 2, 5, 10, 20, 50, 100),
+            yticks=(0.2, 0.5, 1, 2, 5, 10, 20, 50),
+          ),
+        )
+      )
+
+  return outputs
+
+
 def _make_a100_compiler_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   comp_path = assets_dir / "colab-a100-nanogpt-compilers.json"
   if not comp_path.exists():
@@ -2488,6 +2928,8 @@ def generate_all(
   for fname, content in _make_pandas_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
   for fname, content in _make_diverse_suite_svgs(out_dir):
+    outputs.append((out_dir / fname, content))
+  for fname, content in _make_pareto_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
 
   written: list[Path] = []

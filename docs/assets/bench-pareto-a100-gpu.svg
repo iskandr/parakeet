@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 460" width="740" height="460" role="img" aria-label="Compile Time vs. Warmed Runtime on NVIDIA A100 GPU">
+<rect x="0.5" y="0.5" width="739" height="459" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Compile Time vs. Warmed Runtime on NVIDIA A100 GPU</text>
+<text x="20" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Diverse GPU kernels &amp; nanoGPT training: Parakeet CUDA vs. torch.compile and JAX jit.</text>
+<circle cx="26.0" cy="68.0" r="5.4" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<text x="37.0" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">Parakeet (CUDA)</text>
+<rect x="159.0" y="63.5" width="8.9" height="8.9" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="174.5" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">torch.compile (CUDA)</text>
+<polygon points="335.5,61.2 342.2,68.0 335.5,74.8 328.8,68.0" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<text x="346.5" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">JAX (CUDA jit)</text>
+<line x1="464.1" y1="68.0" x2="484.1" y2="68.0" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<text x="490.1" y="72.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">Same benchmark</text>
+<rect x="76.0" y="96.0" width="636.0" height="294.0" rx="5" fill="#fafbfc" stroke="#e2e8f0"/>
+<rect x="84.0" y="364.0" width="218" height="20" rx="4" fill="#f0fdfa" stroke="#99f6e4"/>
+<text x="92.0" y="378.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f766e">Better: faster compile &amp; faster run</text>
+<line x1="123.6" y1="96.0" x2="123.6" y2="390.0" stroke="#e2e8f0"/>
+<text x="123.6" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2s</text>
+<line x1="209.1" y1="96.0" x2="209.1" y2="390.0" stroke="#e2e8f0"/>
+<text x="209.1" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5s</text>
+<line x1="273.7" y1="96.0" x2="273.7" y2="390.0" stroke="#e2e8f0"/>
+<text x="273.7" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1s</text>
+<line x1="338.3" y1="96.0" x2="338.3" y2="390.0" stroke="#e2e8f0"/>
+<text x="338.3" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2s</text>
+<line x1="423.8" y1="96.0" x2="423.8" y2="390.0" stroke="#e2e8f0"/>
+<text x="423.8" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5s</text>
+<line x1="488.4" y1="96.0" x2="488.4" y2="390.0" stroke="#e2e8f0"/>
+<text x="488.4" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10s</text>
+<line x1="553.0" y1="96.0" x2="553.0" y2="390.0" stroke="#e2e8f0"/>
+<text x="553.0" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20s</text>
+<line x1="638.5" y1="96.0" x2="638.5" y2="390.0" stroke="#e2e8f0"/>
+<text x="638.5" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50s</text>
+<line x1="703.1" y1="96.0" x2="703.1" y2="390.0" stroke="#e2e8f0"/>
+<text x="703.1" y="407.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100s</text>
+<line x1="76.0" y1="390.0" x2="712.0" y2="390.0" stroke="#e2e8f0"/>
+<text x="67.0" y="394.0" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2 ms</text>
+<line x1="76.0" y1="346.3" x2="712.0" y2="346.3" stroke="#e2e8f0"/>
+<text x="67.0" y="350.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5 ms</text>
+<line x1="76.0" y1="313.2" x2="712.0" y2="313.2" stroke="#e2e8f0"/>
+<text x="67.0" y="317.2" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1 ms</text>
+<line x1="76.0" y1="280.2" x2="712.0" y2="280.2" stroke="#e2e8f0"/>
+<text x="67.0" y="284.2" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2 ms</text>
+<line x1="76.0" y1="236.5" x2="712.0" y2="236.5" stroke="#e2e8f0"/>
+<text x="67.0" y="240.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5 ms</text>
+<line x1="76.0" y1="203.4" x2="712.0" y2="203.4" stroke="#e2e8f0"/>
+<text x="67.0" y="207.4" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10 ms</text>
+<line x1="76.0" y1="170.3" x2="712.0" y2="170.3" stroke="#e2e8f0"/>
+<text x="67.0" y="174.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20 ms</text>
+<line x1="76.0" y1="126.6" x2="712.0" y2="126.6" stroke="#e2e8f0"/>
+<text x="67.0" y="130.6" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50 ms</text>
+<text x="394.0" y="428.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#475569">Cold first-call compile time (seconds, log scale, lower is better)</text>
+<text x="20" y="243.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#475569" transform="rotate(-90 20 243.0)">Warmed runtime (ms, log scale, lower is better)</text>
+<line x1="248.6" y1="340.3" x2="483.7" y2="344.0" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="248.6" y1="340.3" x2="309.5" y2="365.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="322.0" y1="129.0" x2="470.7" y2="230.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="322.0" y1="129.0" x2="674.5" y2="233.5" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="147.4" y1="285.0" x2="113.3" y2="232.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="249.5" y1="124.4" x2="187.9" y2="208.7" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="472.5" y1="236.2" x2="431.7" y2="251.1" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="472.5" y1="236.2" x2="556.5" y2="287.2" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="552.2" y1="187.6" x2="528.8" y2="226.5" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<line x1="552.2" y1="187.6" x2="595.2" y2="227.4" stroke="#cbd5e1" stroke-width="1.35" stroke-dasharray="4 3"/>
+<rect x="478.6" y="338.8" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="309.5,357.9 317.3,365.7 309.5,373.4 301.8,365.7" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="465.5" y="225.6" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="674.5,225.7 682.3,233.5 674.5,241.2 666.8,233.5" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="113.3,224.9 121.0,232.7 113.3,240.4 105.5,232.7" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="187.9,201.0 195.7,208.7 187.9,216.5 180.2,208.7" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="426.6" y="246.0" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="556.5,279.5 564.2,287.2 556.5,295.0 548.7,287.2" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="523.7" y="221.4" width="10.2" height="10.2" rx="1.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<polygon points="595.2,219.6 603.0,227.4 595.2,235.1 587.5,227.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="248.6" cy="340.3" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="322.0" cy="129.0" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="147.4" cy="285.0" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="249.5" cy="124.4" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="472.5" cy="236.2" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="552.2" cy="187.6" r="6.8" fill="#0d9488" stroke="#ffffff" stroke-width="1.6"/>
+<text x="238.6" y="344.3" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Bilateral 1024²</text>
+<text x="332.0" y="123.0" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Sinkhorn 4096²</text>
+<text x="157.4" y="289.0" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">Lorenz RK4 250k</text>
+<text x="239.5" y="117.4" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">LogReg 200k AD</text>
+<text x="482.5" y="250.2" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">nanoGPT Small (TF32)</text>
+<text x="542.2" y="179.6" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" stroke="#fafbfc" stroke-width="3" paint-order="stroke">nanoGPT Med (TF32)</text>
+<text x="20" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: docs/assets/colab-a100-{diverse,nanogpt}.json · NVIDIA A100-SXM4-40GB, GPU-resident</text>
+</svg>
