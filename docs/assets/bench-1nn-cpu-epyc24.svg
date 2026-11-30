@@ -12,23 +12,17 @@
 <text x="477.6" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">NumPy / CuPy</text>
 <rect x="236.0" y="84.0" width="294.0" height="418.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="236.0" y1="84.0" x2="236.0" y2="502.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="236.0" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">0.5</text>
 <line x1="266.5" y1="84.0" x2="266.5" y2="502.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="266.5" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">1</text>
+<text x="266.5" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
 <line x1="297.0" y1="84.0" x2="297.0" y2="502.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="297.0" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">2</text>
 <line x1="337.3" y1="84.0" x2="337.3" y2="502.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="337.3" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">5</text>
 <line x1="367.8" y1="84.0" x2="367.8" y2="502.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="367.8" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">10</text>
+<text x="367.8" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
 <line x1="398.2" y1="84.0" x2="398.2" y2="502.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="398.2" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">20</text>
 <line x1="438.5" y1="84.0" x2="438.5" y2="502.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="438.5" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">50</text>
 <line x1="469.0" y1="84.0" x2="469.0" y2="502.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="469.0" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">100</text>
+<text x="469.0" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100</text>
 <line x1="499.5" y1="84.0" x2="499.5" y2="502.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="499.5" y="520.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">200</text>
 <text x="383.0" y="538.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <rect x="237.0" y="86.3" width="292.0" height="33.4" rx="3" fill="#f0fdfa"/>
 <text x="226.0" y="107.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f766e">Parakeet (par operators)</text>

@@ -192,8 +192,11 @@ def _make_single_dot_svg(
     f'rx="5" fill="#fafbfc" stroke="{GRID}" stroke-width="1"/>'
   )
 
-  # Gridlines & ticks
-  for t in _log_ticks(vmin, vmax):
+  # Gridlines & ticks (avoid overlapping tick labels on wide GPU-to-CPU spans)
+  decades = log_max - log_min
+  ticks = _log_ticks(vmin, vmax)
+  last_lbl_x = -1e9
+  for t in ticks:
     tx = sx(t)
     is_decade = abs(math.log10(t) - round(math.log10(t))) < 1e-6
     stroke = GRID if is_decade else GRID_SUB
@@ -201,10 +204,17 @@ def _make_single_dot_svg(
       f'<line x1="{tx:.1f}" y1="{plot_y0:.1f}" x2="{tx:.1f}" y2="{plot_y0 + plot_h:.1f}" '
       f'stroke="{stroke}" stroke-width="1"/>'
     )
-    out.append(
-      f'<text x="{tx:.1f}" y="{plot_y0 + plot_h + 18:.1f}" text-anchor="middle" '
-      f'font-family="{MONO}" font-size="12" fill="{SUBTLE}">{t:g}</text>'
-    )
+    show_lbl = is_decade or (decades <= 2.4)
+    if show_lbl and (tx - last_lbl_x) >= 34.0:
+      if t >= 1000.0:
+        lbl = f"{t / 1000.0:g}k"
+      else:
+        lbl = f"{t:g}"
+      out.append(
+        f'<text x="{tx:.1f}" y="{plot_y0 + plot_h + 18:.1f}" text-anchor="middle" '
+        f'font-family="{MONO}" font-size="11.5" fill="{SUBTLE}">{lbl}</text>'
+      )
+      last_lbl_x = tx
 
   out.append(
     f'<text x="{plot_x0 + plot_w / 2:.1f}" y="{plot_y0 + plot_h + 36:.1f}" text-anchor="middle" '
@@ -264,6 +274,213 @@ def _make_single_dot_svg(
       f"{_esc(med_txt)}"
       f'<tspan dx="3" font-weight="400" font-size="11" fill="{SUBTLE}">{iqr_txt}</tspan></text>'
     )
+
+  out.append(f'<text x="20" y="{h - 10}" font-family="{FONT}" font-size="11" fill="{SUBTLE}">{_esc(footer)}</text>')
+  out.append("</svg>")
+  return "\n".join(out) + "\n"
+
+
+def _nice_log_bounds(all_samples: list[float]) -> tuple[float, float]:
+  """Choose clean 1-2-5 decade log-scale bounds bracketing all samples."""
+  lo = min(all_samples)
+  hi = max(all_samples)
+  lo_exp = math.floor(math.log10(max(lo, 1e-4)))
+  hi_exp = math.ceil(math.log10(max(hi, 1e-3)))
+  cands = [m * (10.0**e) for e in range(lo_exp - 1, hi_exp + 2) for m in (1.0, 2.0, 5.0)]
+  vmin = max((c for c in cands if c <= lo * 0.85), default=10.0**lo_exp)
+  vmax = min((c for c in cands if c >= hi * 1.20), default=10.0**hi_exp)
+  if vmax <= vmin * 1.5:
+    vmax = vmin * 10.0
+  return vmin, vmax
+
+
+def _make_combined_gpu_cpu_dot_svg(
+  *,
+  title: str,
+  subtitle: str,
+  footer: str,
+  gpu_arms: list[tuple[str, list[float], str, bool]],
+  cpu_arms: list[tuple[str, list[float], str, bool]],
+  gpu_label: str = "GPU · NVIDIA A100",
+  cpu_label: str = "CPU · 24-core AMD EPYC",
+  x_label: str = "Latency (ms, log scale, lower is better)",
+  vmin: float | None = None,
+  vmax: float | None = None,
+) -> str:
+  """Render one 680px single-panel chart with GPU runs on top, a dashed separator, and CPU runs below."""
+  w = CARD_W
+  row_h = 36.0
+  sec_h = 24.0
+  sep_gap = 14.0
+  header_h = 84.0
+  footer_h = 60.0
+
+  has_gpu = bool(gpu_arms)
+  has_cpu = bool(cpu_arms)
+  plot_h = (
+    (sec_h + len(gpu_arms) * row_h if has_gpu else 0.0)
+    + (sep_gap if (has_gpu and has_cpu) else 0.0)
+    + (sec_h + len(cpu_arms) * row_h if has_cpu else 0.0)
+  )
+  h = int(header_h + plot_h + footer_h)
+
+  all_arms = [*gpu_arms, *cpu_arms]
+  all_vals = [v for _, ss, _, _ in all_arms for v in ss if v > 0]
+  if vmin is None or vmax is None:
+    auto_min, auto_max = _nice_log_bounds(all_vals)
+    vmin = auto_min if vmin is None else vmin
+    vmax = auto_max if vmax is None else vmax
+
+  max_lbl = max((len(a[0]) for a in all_arms), default=20)
+  label_w = max(206.0, min(256.0, max_lbl * 7.8 + 18.0))
+  val_w = 132.0
+  plot_x0 = 18.0 + label_w
+  plot_w = w - 36.0 - label_w - val_w
+  plot_y0 = header_h
+
+  log_min = math.log10(vmin)
+  log_max = math.log10(vmax)
+
+  def sx(v: float) -> float:
+    clamped = max(vmin, min(vmax, v))
+    return plot_x0 + (math.log10(clamped) - log_min) / (log_max - log_min) * plot_w
+
+  out = [
+    f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+    f'aria-label="{_esc(title)}">',
+    f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="{BG}" stroke="{CARD_BORDER}"/>',
+    f'<text x="20" y="28" font-family="{FONT}" font-size="16" font-weight="700" fill="{TEXT}">{_esc(title)}</text>',
+    f'<text x="20" y="48" font-family="{FONT}" font-size="12.5" fill="{MUTED}">{_esc(subtitle)}</text>',
+  ]
+
+  used_colors = {c for _, _, c, _ in all_arms}
+  legend_items = [(PK_MAIN, "Parakeet")]
+  if BASE_BLUE in used_colors:
+    legend_items.append((BASE_BLUE, "Compiled / Specialist"))
+  if BASE_PURPLE in used_colors:
+    legend_items.append((BASE_PURPLE, "JAX jit"))
+  if BASE_SLATE in used_colors:
+    legend_items.append((BASE_SLATE, "Eager / NumPy / CuPy"))
+  lx = 20.0
+  for color, lbl in legend_items:
+    out.append(f'<circle cx="{lx + 5:.1f}" cy="66" r="4.5" fill="{color}"/>')
+    out.append(
+      f'<text x="{lx + 14:.1f}" y="70" font-family="{FONT}" font-size="12" '
+      f'font-weight="{"600" if color == PK_MAIN else "500"}" fill="{PK_ALT if color == PK_MAIN else TEXT}">{_esc(lbl)}</text>'
+    )
+    lx += len(lbl) * 6.8 + 30.0
+
+  # Plot frame
+  out.append(
+    f'<rect x="{plot_x0:.1f}" y="{plot_y0:.1f}" width="{plot_w:.1f}" height="{plot_h:.1f}" '
+    f'rx="5" fill="#fafbfc" stroke="{GRID}" stroke-width="1"/>'
+  )
+
+  # Gridlines & ticks (avoid overlapping tick labels on wide GPU-to-CPU spans)
+  decades = log_max - log_min
+  ticks = _log_ticks(vmin, vmax)
+  last_lbl_x = -1e9
+  for t in ticks:
+    tx = sx(t)
+    is_decade = abs(math.log10(t) - round(math.log10(t))) < 1e-6
+    stroke = GRID if is_decade else GRID_SUB
+    out.append(
+      f'<line x1="{tx:.1f}" y1="{plot_y0:.1f}" x2="{tx:.1f}" y2="{plot_y0 + plot_h:.1f}" '
+      f'stroke="{stroke}" stroke-width="1"/>'
+    )
+    show_lbl = is_decade or (decades <= 2.4)
+    if show_lbl and (tx - last_lbl_x) >= 34.0:
+      if t >= 1000.0:
+        lbl = f"{t / 1000.0:g}k"
+      else:
+        lbl = f"{t:g}"
+      out.append(
+        f'<text x="{tx:.1f}" y="{plot_y0 + plot_h + 18:.1f}" text-anchor="middle" '
+        f'font-family="{MONO}" font-size="11.5" fill="{SUBTLE}">{lbl}</text>'
+      )
+      last_lbl_x = tx
+
+  out.append(
+    f'<text x="{plot_x0 + plot_w / 2:.1f}" y="{plot_y0 + plot_h + 36:.1f}" text-anchor="middle" '
+    f'font-family="{FONT}" font-size="12" fill="{SUBTLE}">{_esc(x_label)}</text>'
+  )
+
+  def _draw_section(
+    y_cur: float, sec_title: str, sec_arms: list[tuple[str, list[float], str, bool]], pill_bg: str, pill_fg: str
+  ) -> float:
+    out.append(
+      f'<rect x="18" y="{y_cur + 3:.1f}" width="{label_w - 14:.1f}" height="{sec_h - 6:.1f}" rx="4" fill="{pill_bg}"/>'
+    )
+    out.append(
+      f'<text x="26" y="{y_cur + 16:.1f}" font-family="{FONT}" font-size="11" font-weight="700" '
+      f'letter-spacing="0.03em" fill="{pill_fg}">{_esc(sec_title)}</text>'
+    )
+    y_cur += sec_h
+    for i, (name, samples, color, is_pk) in enumerate(sec_arms):
+      cy = y_cur + (i + 0.5) * row_h
+      lo, q1, med, q3, hi = _stats(samples)
+      iqr = q3 - q1
+
+      if is_pk:
+        bg_fill = "#fffbeb" if color == PK_LEGACY else "#f0fdfa"
+        out.append(
+          f'<rect x="{plot_x0 + 1:.1f}" y="{cy - row_h * 0.44:.1f}" '
+          f'width="{plot_w - 2:.1f}" height="{row_h * 0.88:.1f}" rx="3" fill="{bg_fill}"/>'
+        )
+
+      if i > 0:
+        sy_sep = y_cur + i * row_h
+        out.append(
+          f'<line x1="{plot_x0:.1f}" y1="{sy_sep:.1f}" x2="{plot_x0 + plot_w:.1f}" y2="{sy_sep:.1f}" '
+          f'stroke="{GRID_SUB}" stroke-width="1"/>'
+        )
+
+      weight = "700" if is_pk else "500"
+      label_fill = PK_LEGACY if color == PK_LEGACY else (PK_ALT if is_pk else TEXT)
+      out.append(
+        f'<text x="{plot_x0 - 10:.1f}" y="{cy + 4.5:.1f}" text-anchor="end" '
+        f'font-family="{FONT}" font-size="13" font-weight="{weight}" fill="{label_fill}">{_esc(name)}</text>'
+      )
+
+      x_lo, x_q1, x_med, x_q3, x_hi = sx(lo), sx(q1), sx(med), sx(q3), sx(hi)
+      out.append(
+        f'<line x1="{x_lo:.1f}" y1="{cy:.1f}" x2="{x_hi:.1f}" y2="{cy:.1f}" '
+        f'stroke="{color}" stroke-opacity="0.55" stroke-width="2.0"/>'
+      )
+      for j, sv in enumerate(samples):
+        dx = sx(sv)
+        dy = cy + _jitter(f"{title}:{sec_title}:{name}", j, amplitude=6.5)
+        out.append(f'<circle cx="{dx:.1f}" cy="{dy:.1f}" r="2.7" fill="{color}" fill-opacity="0.34"/>')
+      box_w = max(4.0, x_q3 - x_q1)
+      box_x = x_q1 if (x_q3 - x_q1) >= 4.0 else x_med - 2.0
+      out.append(
+        f'<rect x="{box_x:.1f}" y="{cy - 6.5:.1f}" width="{box_w:.1f}" height="13.0" '
+        f'rx="3" fill="{color}" fill-opacity="0.30" stroke="{color}" stroke-width="1.6"/>'
+      )
+      out.append(f'<circle cx="{x_med:.1f}" cy="{cy:.1f}" r="4.8" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>')
+
+      med_txt = f"{_fmt_ms(med)} ms"
+      iqr_txt = f"±{_fmt_ms(iqr / 2)}" if iqr >= 0.002 else ""
+      out.append(
+        f'<text x="{plot_x0 + plot_w + 10:.1f}" y="{cy + 4.5:.1f}" '
+        f'font-family="{MONO}" font-size="12" font-weight="{weight}" fill="{label_fill}">'
+        f"{_esc(med_txt)}"
+        f'<tspan dx="3" font-weight="400" font-size="10.5" fill="{SUBTLE}">{iqr_txt}</tspan></text>'
+      )
+    return y_cur + len(sec_arms) * row_h
+
+  y_pos = plot_y0
+  if has_gpu:
+    y_pos = _draw_section(y_pos, gpu_label, gpu_arms, "#ecfeff", "#0e7490")
+  if has_gpu and has_cpu:
+    sep_y = y_pos + sep_gap * 0.5
+    out.append(
+      f'<line x1="18" y1="{sep_y:.1f}" x2="{w - 18}" y2="{sep_y:.1f}" '
+      f'stroke="#64748b" stroke-width="1.6" stroke-dasharray="6,4"/>'
+    )
+    y_pos += sep_gap
+  if has_cpu:
+    y_pos = _draw_section(y_pos, cpu_label, cpu_arms, "#f1f5f9", "#334155")
 
   out.append(f'<text x="20" y="{h - 10}" font-family="{FONT}" font-size="11" fill="{SUBTLE}">{_esc(footer)}</text>')
   out.append("</svg>")
@@ -2698,6 +2915,268 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
   return outputs
 
 
+def _classify_arm_color(name: str) -> tuple[str, bool]:
+  low = name.lower()
+  if low.startswith("parakeet") or low.startswith("pk-"):
+    return PK_MAIN, True
+  if "jax" in low:
+    return BASE_PURPLE, False
+  if any(k in low for k in ("eager", "numpy", "cupy", "scipy")):
+    return BASE_SLATE, False
+  return BASE_BLUE, False
+
+
+def _clean_suite_method_label(method: str) -> str:
+  table = {
+    "pk-numpy": "Parakeet (NumPy broadcast)",
+    "pk-comp": "Parakeet (comprehension)",
+    "pk-par": "Parakeet (par.* helpers)",
+    "pk-dsl": "Parakeet (par.* helpers)",
+    "pk-map": "Parakeet (par.map)",
+    "pk-loop": "Parakeet (for loop)",
+    "torch-compile-cdist": "torch.compile (cdist)",
+    "torch-compile": "torch.compile",
+    "torch-cdist": "PyTorch (cdist)",
+    "torch-sdpa": "PyTorch SDPA",
+    "torch-compile-sdpa": "torch.compile (SDPA)",
+    "torch-scatter": "PyTorch (scatter_add)",
+    "torch-cross-entropy": "PyTorch (cross_entropy)",
+    "jax-jit": "JAX jit",
+    "jax": "JAX jit",
+    "faiss-flat": "Faiss (IndexFlatL2)",
+    "faiss": "Faiss (IndexFlatL2)",
+    "keops": "PyKeOps",
+    "cupy": "CuPy",
+    "numpy": "NumPy",
+    "numba": "Numba (parallel)",
+    "numba-par": "Numba (parallel)",
+    "scipy-cdist": "SciPy (cdist)",
+    "scipy-tree": "SciPy (cKDTree)",
+    "sklearn-brute": "scikit-learn (brute)",
+  }
+  return table.get(method, method)
+
+
+def _extract_array_arms(stage: dict | None, task: str) -> list[tuple[str, list[float], str, bool]]:
+  if not stage:
+    return []
+  arms: list[tuple[str, list[float], str, bool]] = []
+  seen: set[str] = set()
+  for r in stage.get("rows", []):
+    if r.get("task") != task or "samples_ms" not in r:
+      continue
+    label = _clean_suite_method_label(r["method"])
+    if label in seen:
+      continue
+    seen.add(label)
+    color, is_pk = _classify_arm_color(label)
+    arms.append((label, list(r["samples_ms"]), color, is_pk))
+  arms.sort(key=lambda x: median(x[1]))
+  return arms
+
+
+def _extract_diverse_arms(stage: dict | None, workload_key: str) -> list[tuple[str, list[float], str, bool]]:
+  if not stage:
+    return []
+  wl = stage.get("workloads", {}).get(workload_key)
+  if not wl:
+    return []
+  arms: list[tuple[str, list[float], str, bool]] = []
+  for name, info in wl.get("arms", {}).items():
+    if "samples_ms" not in info:
+      continue
+    clean_name = (
+      name.replace(" (CUDA)", "")
+      .replace(" (CUDA ", " (")
+      .replace("Parakeet (online parfor, O(N) mem)", "Parakeet (online O(N) mem)")
+    )
+    color, is_pk = _classify_arm_color(clean_name)
+    arms.append((clean_name, list(info["samples_ms"]), color, is_pk))
+  arms.sort(key=lambda x: median(x[1]))
+  return arms
+
+
+def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
+  """Generate combined GPU + CPU dashed-separator charts from unified suite JSONs."""
+  gpu_p = out_dir / "suite-a100.json"
+  if not gpu_p.exists():
+    gpu_p = out_dir / "colab-a100-suite.json"
+  cpu_p = out_dir / "suite-cpu32.json"
+  if not cpu_p.exists():
+    cpu_p = out_dir / "colab-epyc24-suite.json"
+  if not gpu_p.exists() and not cpu_p.exists():
+    return []
+  gpu_d = json.loads(gpu_p.read_text()) if gpu_p.exists() else {"stages": {}}
+  cpu_d = json.loads(cpu_p.read_text()) if cpu_p.exists() else {"stages": {}}
+  gpu_arr = gpu_d.get("stages", {}).get("array")
+  cpu_arr = cpu_d.get("stages", {}).get("array")
+  gpu_div = gpu_d.get("stages", {}).get("diverse")
+  cpu_div = cpu_d.get("stages", {}).get("diverse")
+  gpu_ng = gpu_d.get("stages", {}).get("nanogpt")
+
+  cpu_threads = int(cpu_d.get("threads", 32 if "cpu32" in cpu_p.name else 24))
+  cpu_short = f"{cpu_threads}-core CPU" if "cpu32" in cpu_p.name else f"{cpu_threads}-core AMD EPYC"
+  cpu_label = f"CPU · {cpu_short}"
+  src_parts = [p.name for p in (gpu_p, cpu_p) if p.exists()]
+  footer = f"Source: {' & '.join(src_parts)} · Matched shapes, dashed line separates GPU and CPU"
+  out: list[tuple[str, str]] = []
+
+  array_specs = [
+    (
+      "nn",
+      "bench-suite-1nn-gpu-cpu.svg",
+      "Exact 1-NN Search: GPU vs. CPU (24,576 × 98,304 × 32)",
+      f"2.42 billion Euclidean pairs, float32. Same problem size on A100 GPU and {cpu_short}.",
+    ),
+    (
+      "rbf",
+      "bench-suite-rbf-gpu-cpu.svg",
+      "Gaussian RBF Kernel Regression: GPU vs. CPU (24,576 × 98,304 × 32)",
+      "Online softmax-weighted kernel regression (zero 9.6 GB pair matrix in Parakeet/KeOps).",
+    ),
+    (
+      "causal",
+      "bench-suite-causal-gpu-cpu.svg",
+      "Causal Self-Attention: GPU vs. CPU (8 × 16 × 4,096 × 64)",
+      "128 causal heads, float32. Online monoid tiling avoids 8.6 GB score matrix allocation.",
+    ),
+    (
+      "split",
+      "bench-suite-split-gpu-cpu.svg",
+      "GBDT Histogram & Best Split: GPU vs. CPU (40,000,000 × 256 bins)",
+      "Gradient/Hessian scatter-add histogram + prefix scan + argmax split gain, float32.",
+    ),
+    (
+      "cce",
+      "bench-suite-cce-gpu-cpu.svg",
+      "Linear Cross-Entropy: GPU vs. CPU (16,384 × 512 × 65,536)",
+      "65,536-class vocab (4.3 GB logits if materialized). Online log-sum-exp vs. GEMM + CE.",
+    ),
+  ]
+  for task, fname, title, subtitle in array_specs:
+    g_arms = _extract_array_arms(gpu_arr, task)
+    c_arms = _extract_array_arms(cpu_arr, task)
+    if g_arms or c_arms:
+      out.append(
+        (
+          fname,
+          _make_combined_gpu_cpu_dot_svg(
+            title=title,
+            subtitle=subtitle,
+            footer=footer,
+            gpu_arms=g_arms,
+            cpu_arms=c_arms,
+            cpu_label=cpu_label,
+          ),
+        )
+      )
+
+  diverse_specs = [
+    (
+      "bilateral_suite_gpu",
+      "bilateral_suite",
+      "bench-suite-bilateral-gpu-cpu.svg",
+      "2D Bilateral Image Filter: GPU vs. CPU (6,144 × 6,144, 13×13)",
+      f"Spatial + range Gaussian stencil, float32. Matched on A100 & {cpu_short}.",
+    ),
+    (
+      "sinkhorn_suite_gpu",
+      "sinkhorn_suite",
+      "bench-suite-sinkhorn-gpu-cpu.svg",
+      "Sinkhorn Optimal Transport: GPU vs. CPU (4,096 × 4,096, 60 iters)",
+      f"Log-stabilized entropic OT (D=16, float32). Matched on A100 & {cpu_short}.",
+    ),
+    (
+      "lorenz_suite_gpu",
+      "lorenz_suite",
+      "bench-suite-lorenz-gpu-cpu.svg",
+      "Lorenz-63 RK4 Chaotic ODE: GPU vs. CPU (2,000,000 × 500 steps)",
+      f"Fused 4th-order Runge-Kutta ensemble, float64. Matched on A100 & {cpu_short}.",
+    ),
+    (
+      "logreg_suite_gpu",
+      "logreg_suite",
+      "bench-suite-logreg-gpu-cpu.svg",
+      "L2 Logistic Regression: GPU vs. CPU (250,000 × 256, 50 GD steps)",
+      f"End-to-end GD training via AD & manual GEMV, float64 ({cpu_short} & A100).",
+    ),
+  ]
+  for g_key, c_key, fname, title, subtitle in diverse_specs:
+    g_arms = _extract_diverse_arms(gpu_div, g_key)
+    c_arms = _extract_diverse_arms(cpu_div, c_key)
+    if g_arms or c_arms:
+      out.append(
+        (
+          fname,
+          _make_combined_gpu_cpu_dot_svg(
+            title=title,
+            subtitle=subtitle,
+            footer=footer,
+            gpu_arms=g_arms,
+            cpu_arms=c_arms,
+            cpu_label=cpu_label,
+          ),
+        )
+      )
+
+  if gpu_ng:
+    ng_cfgs = gpu_ng.get("configs", {})
+    ng_footer = f"Source: docs/assets/{gpu_p.name} · NVIDIA A100, median of 15 warmed steps"
+    ng_arm_spec = [
+      ("torch.compile (SDPA, TF32)", "torch_sdpa_compile_tf32", BASE_BLUE, False),
+      ("torch.compile (TF32)", "torch_compile_tf32", BASE_BLUE, False),
+      ("JAX (jit, TF32)", "jax_jit_tf32", BASE_PURPLE, False),
+      ("torch.compile (FP32)", "torch_compile_fp32", BASE_BLUE, False),
+      ("JAX (jit, FP32)", "jax_jit_fp32", BASE_PURPLE, False),
+      ("Parakeet (functional, TF32)", "parakeet_batched_tf32", PK_MAIN, True),
+      ("Parakeet (nn.Module, TF32)", "parakeet_nn_module_tf32", PK_ALT, True),
+      ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
+      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PK_LEGACY, True),
+    ]
+    for cfg_key, fname, title, sub in [
+      (
+        "large_B32_T256_C384_L6",
+        "bench-suite-nanogpt-large-a100.svg",
+        "nanoGPT Large Training Step on NVIDIA A100 (32 × 256 × 384 × 6L)",
+        "Forward + reverse-mode AD + Adam (6 heads, zero cuBLAS in Parakeet).",
+      ),
+      (
+        "med_B32_T128_C256_L4",
+        "bench-suite-nanogpt-med-a100.svg",
+        "nanoGPT Medium Training Step on NVIDIA A100 (32 × 128 × 256 × 4L)",
+        "Forward + reverse-mode AD + Adam (4 heads, zero cuBLAS in Parakeet).",
+      ),
+    ]:
+      if cfg_key in ng_cfgs:
+        cfg_d = ng_cfgs[cfg_key]
+        ng_arms = []
+        for lbl, key, col, is_pk in ng_arm_spec:
+          entry = cfg_d.get(key)
+          if isinstance(entry, dict) and entry.get("times_ms"):
+            ng_arms.append((lbl, list(entry["times_ms"]), col, is_pk))
+          elif isinstance(entry, dict) and entry.get("median_ms") is not None:
+            ng_arms.append((lbl, [float(entry["median_ms"])], col, is_pk))
+        if ng_arms:
+          ng_arms.sort(key=lambda x: median(x[1]))
+          vmin, vmax = _nice_log_bounds([v for _, ss, _, _ in ng_arms for v in ss if v > 0])
+          out.append(
+            (
+              fname,
+              _make_single_dot_svg(
+                title=title,
+                subtitle=sub,
+                footer=ng_footer,
+                arms=ng_arms,
+                vmin=vmin,
+                vmax=vmax,
+                legacy_label="Parakeet (FP32)",
+                slate_label="PyTorch eager",
+              ),
+            )
+          )
+  return out
+
+
 def generate_all(
   data_path: Path = DEFAULT_DATA,
   nanogpt_path: Path = DEFAULT_NANOGPT_DATA,
@@ -2930,6 +3409,8 @@ def generate_all(
   for fname, content in _make_diverse_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
   for fname, content in _make_pareto_suite_svgs(out_dir):
+    outputs.append((out_dir / fname, content))
+  for fname, content in _make_unified_suite_svgs(out_dir):
     outputs.append((out_dir / fname, content))
 
   written: list[Path] = []

@@ -33,10 +33,22 @@ def cases(scale: str = "release"):
   ``scale="release"`` matches the standard comparison shapes.
   ``scale="large"`` targets larger GPU shapes where materializing pairwise or
   score matrices allocates 1-4 GiB intermediates.
+  ``scale="suite"`` calibrates all 5 workloads so even the fastest NVIDIA A100
+  comparator runs > 10 ms while using the exact same problem shapes on CPU.
   """
   rng = np.random.default_rng(123)
-  if scale == "large":
-    n, m, d = 16384, 65536, 32
+  if scale in ("large", "suite"):
+    if scale == "suite":
+      n, m, d = 24576, 98304, 32
+      attn_shape = (3, 8, 16, 4096, 64)
+      cce_m, cce_k, cce_v = 16384, 512, 65536
+      split_n = 40_000_000
+    else:
+      n, m, d = 16384, 65536, 32
+      attn_shape = (3, 4, 16, 4096, 64)
+      cce_m, cce_k, cce_v = 4096, 512, 65536
+      split_n = 10_000_000
+
     x = rng.standard_normal((n, d), dtype=np.float32)
     y = rng.standard_normal((m, d), dtype=np.float32)
     v = rng.standard_normal((m, 4), dtype=np.float32)
@@ -51,20 +63,21 @@ def cases(scale: str = "release"):
     yield "nn", (x, y), (sample_idx, np.asarray(nn_ref))
     yield "rbf", (x, y, v), (sample_idx, np.asarray(rbf_ref))
 
-    q, k, va = rng.standard_normal((3, 4, 16, 4096, 64), dtype=np.float32) * np.float32(0.2)
-    t_idx = np.concatenate([np.arange(32), np.arange(4064, 4096)])
+    q, k, va = rng.standard_normal(attn_shape, dtype=np.float32) * np.float32(0.2)
+    t_len = attn_shape[3]
+    t_idx = np.concatenate([np.arange(32), np.arange(t_len - 32, t_len)])
     q0, k0, v0 = q[0, 0, t_idx].astype("d"), k[0, 0].astype("d"), va[0, 0].astype("d")
     scores = (q0 @ k0.T) / 8.0
-    scores = np.where(t_idx[:, None] >= np.arange(4096)[None, :], scores, -np.inf)
+    scores = np.where(t_idx[:, None] >= np.arange(t_len)[None, :], scores, -np.inf)
     probs = np.exp(scores - scores.max(-1, keepdims=True))
     yield "causal", (q, k, va), (t_idx, (probs / probs.sum(-1, keepdims=True)) @ v0)
 
-    h = rng.standard_normal((4096, 512), dtype=np.float32) * np.float32(0.05)
-    w = rng.standard_normal((512, 65536), dtype=np.float32) * np.float32(0.05)
-    targets = rng.integers(65536, size=4096, dtype=np.int64)
+    h = rng.standard_normal((cce_m, cce_k), dtype=np.float32) * np.float32(0.05)
+    w = rng.standard_normal((cce_k, cce_v), dtype=np.float32) * np.float32(0.05)
+    targets = rng.integers(cce_v, size=cce_m, dtype=np.int64)
     losses = []
     w64 = w.astype("d")
-    for start in range(0, 4096, 256):
+    for start in range(0, cce_m, 256):
       hb = h[start : start + 256].astype("d")
       tb = targets[start : start + 256]
       lg = hb @ w64
@@ -72,7 +85,7 @@ def cases(scale: str = "release"):
       losses.append(np.log(np.exp(z).sum(1)) - z[np.arange(len(hb)), tb])
     yield "cce", (h, w, targets), np.mean(np.concatenate(losses))
 
-    ids = rng.integers(256, size=10_000_000, dtype=np.int64)
+    ids = rng.integers(256, size=split_n, dtype=np.int64)
     g = rng.standard_normal(len(ids), dtype=np.float32) + np.where(ids < 71, -0.25, 0.25).astype("f")
     hessian = rng.uniform(0.1, 1.0, len(ids)).astype("f")
     gl, hl = [np.bincount(ids, weights=a, minlength=256).cumsum() for a in (g, hessian)]
@@ -367,14 +380,14 @@ def _extra_args_for_parakeet(task: str) -> tuple:
   return ()
 
 
-def cpu_adapters(task: str, args, num_threads: int):
+def cpu_adapters(task: str, args, num_threads: int, *, include_loops: bool = True):
   import parakeet as pk
 
   x, y, *rest = args
   extra = _extra_args_for_parakeet(task)
 
   with pk.options(backend="threads", num_threads=num_threads, blas=False):
-    for name, fn in _parakeet_implementations(task, include_loops=True):
+    for name, fn in _parakeet_implementations(task, include_loops=include_loops):
       yield name, (lambda f=fn, a=args, ex=extra: f(*a, *ex))
 
   try:
@@ -428,19 +441,21 @@ def cpu_adapters(task: str, args, num_threads: int):
       pass
 
   if task == "rbf":
-    try:
-      from scipy.spatial.distance import cdist
+    pair_bytes = x.shape[0] * y.shape[0] * 4
+    if pair_bytes <= 4_000_000_000:
+      try:
+        from scipy.spatial.distance import cdist
 
-      v = rest[0]
+        v = rest[0]
 
-      def _scipy_rbf():
-        s = -cdist(x, y, metric="sqeuclidean").astype(np.float32)
-        w = np.exp(s - s.max(axis=1, keepdims=True))
-        return (w @ v) / w.sum(axis=1, keepdims=True)
+        def _scipy_rbf():
+          s = -cdist(x, y, metric="sqeuclidean").astype(np.float32)
+          w = np.exp(s - s.max(axis=1, keepdims=True))
+          return (w @ v) / w.sum(axis=1, keepdims=True)
 
-      yield "scipy-cdist", _scipy_rbf
-    except ImportError:
-      pass
+        yield "scipy-cdist", _scipy_rbf
+      except ImportError:
+        pass
 
   try:
     import torch
@@ -448,15 +463,17 @@ def cpu_adapters(task: str, args, num_threads: int):
     torch.set_num_threads(num_threads)
     targs = tuple(torch.from_numpy(a) for a in args)
     if task == "nn":
-      yield "torch-cdist", lambda: torch.cdist(targs[0], targs[1]).argmin(dim=1).numpy()
+      if x.shape[0] * y.shape[0] * 4 <= 4_000_000_000:
+        yield "torch-cdist", lambda: torch.cdist(targs[0], targs[1]).argmin(dim=1).numpy()
     elif task == "rbf":
+      if x.shape[0] * y.shape[0] * 4 <= 4_000_000_000:
 
-      def _torch_rbf():
-        d2 = torch.cdist(targs[0], targs[1]).pow(2)
-        w = torch.softmax(-d2, dim=1)
-        return (w @ targs[2]).numpy()
+        def _torch_rbf():
+          d2 = torch.cdist(targs[0], targs[1]).pow(2)
+          w = torch.softmax(-d2, dim=1)
+          return (w @ targs[2]).numpy()
 
-      yield "torch-cdist", _torch_rbf
+        yield "torch-cdist", _torch_rbf
     elif task == "split":
 
       def _torch_split():
@@ -482,7 +499,22 @@ def cpu_adapters(task: str, args, num_threads: int):
   except ImportError:
     pass
 
-  yield "numpy", lambda: broadcast(np, task, args)
+  # Estimate materialized NumPy broadcast intermediate size to prevent Linux OOM-kill on suite scale
+  est_bytes = 0
+  if task in ("nn", "rbf"):
+    est_bytes = x.shape[0] * y.shape[0] * x.shape[1] * 4
+  elif task == "causal":
+    est_bytes = x.shape[0] * x.shape[1] * x.shape[2] * x.shape[2] * 4
+  elif task == "cce":
+    est_bytes = x.shape[0] * y.shape[1] * 4
+  if est_bytes <= 4_000_000_000:
+    yield "numpy", lambda: broadcast(np, task, args)
+  else:
+
+    def _oom_numpy(gb=est_bytes / 1e9):
+      raise MemoryError(f"NumPy broadcast would allocate {gb:.1f} GB")
+
+    yield "numpy", _oom_numpy
 
 
 def _noop_sync(_out):
@@ -507,9 +539,10 @@ def adapters(
   tensor_cores: bool = False,
   num_threads: int = 4,
   cuda_compiler: str = "nvrtc",
+  include_loops: bool = True,
 ):
   if provider == "cpu":
-    for name, fn in cpu_adapters(task, host, num_threads):
+    for name, fn in cpu_adapters(task, host, num_threads, include_loops=include_loops):
       yield name, fn, _noop_sync, np.asarray
     return
 
@@ -672,6 +705,8 @@ def run(
   num_threads: int | None = None,
   cpu_all_tasks: bool = False,
   cuda_compiler: str = "nvrtc",
+  repeats: int | None = None,
+  only_tasks: set[str] | None = None,
 ) -> dict:
   threads = num_threads or (os.cpu_count() or 1)
   unsupported: tuple[type[BaseException], ...] = ()
@@ -697,6 +732,8 @@ def run(
 
   atol, rtol = (3e-3, 5e-3) if tensor_cores else (3e-5, 5e-4)
   for task, host, ref in cases(scale=scale):
+    if only_tasks and task not in only_tasks:
+      continue
     if provider == "faiss" and task != "nn":
       continue
     if provider == "keops" and task not in ("nn", "rbf"):
@@ -713,6 +750,7 @@ def run(
         tensor_cores=tensor_cores,
         num_threads=threads,
         cuda_compiler=cuda_compiler,
+        include_loops=(scale != "suite"),
       ):
         item = dict(row, method=name)
         try:
@@ -737,7 +775,9 @@ def run(
             np.testing.assert_allclose(actual_cmp, ref_vals, atol=atol, rtol=rtol)
           item["max_abs_error"] = float(np.abs(actual_cmp - ref_vals).max())
 
-          for _ in range(3):
+          is_slow_cpu = provider == "cpu" and item["first_call_s"] > 10.0
+          n_warm = 0 if is_slow_cpu else (1 if (provider == "cpu" and scale in ("large", "suite")) else 3)
+          for _ in range(n_warm):
             sync(call())
 
           device = None
@@ -748,8 +788,15 @@ def run(
             device = CudaDevice.get()
             counters = (device.launches, device.uploads, device.downloads)
 
+          n_samples = (
+            repeats
+            if repeats is not None
+            else (5 if (provider == "cpu" and scale in ("large", "suite")) else (11 if provider == "cpu" else 21))
+          )
+          if is_slow_cpu:
+            n_samples = min(n_samples, 3)
           samples = []
-          for _ in range(11 if provider == "cpu" else 21):
+          for _ in range(n_samples):
             t0 = time.perf_counter_ns()
             sync(call())
             samples.append((time.perf_counter_ns() - t0) / 1e6)
@@ -781,11 +828,13 @@ def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("provider", choices=("cpu", "array", "faiss", "keops", "torch", "jax"))
   parser.add_argument("output", type=Path)
-  parser.add_argument("--scale", choices=("release", "large"), default="release")
+  parser.add_argument("--scale", choices=("release", "large", "suite"), default="release")
   parser.add_argument("--tensor-cores", action="store_true")
   parser.add_argument("--threads", type=int, default=None, help="CPU thread count (default: all cores)")
   parser.add_argument("--all-tasks", action="store_true", help="Include causal, cce, and split on CPU")
   parser.add_argument("--cuda-compiler", choices=("nvrtc", "ptx", "nvcc"), default="nvrtc")
+  parser.add_argument("--repeats", type=int, default=None, help="Override timed sample count")
+  parser.add_argument("--tasks", nargs="+", default=None, help="Optional task subset (nn rbf causal cce split)")
   cli = parser.parse_args(argv)
   cli.output.parent.mkdir(parents=True, exist_ok=True)
   cli.output.write_text(
@@ -797,6 +846,8 @@ def main(argv=None):
         num_threads=cli.threads,
         cpu_all_tasks=cli.all_tasks,
         cuda_compiler=cli.cuda_compiler,
+        repeats=cli.repeats,
+        only_tasks=set(cli.tasks) if cli.tasks else None,
       ),
       indent=2,
     )

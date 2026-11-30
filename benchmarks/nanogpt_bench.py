@@ -56,6 +56,7 @@ class GPTConfig:
 DEFAULT_CONFIGS: dict[str, GPTConfig] = {
   "small": GPTConfig("small_B16_T64_C128_L2", batch=16, context=64, width=128, heads=4, layers=2),
   "medium": GPTConfig("med_B32_T128_C256_L4", batch=32, context=128, width=256, heads=4, layers=4),
+  "large": GPTConfig("large_B32_T256_C384_L6", batch=32, context=256, width=384, heads=6, layers=6),
 }
 
 
@@ -89,7 +90,8 @@ class Block:
     q = (x @ self.wq).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     k = (x @ self.wk).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     v = (x @ self.wv).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
-    scores = (q @ k.transpose((0, 1, 3, 2))) / np.sqrt(head_dim)
+    scale = np.float32(head_dim**-0.5)
+    scores = (q @ k.transpose((0, 1, 3, 2))) * scale
     masked = np.where(causal, scores, -1e9)
     shifted = np.exp(masked - np.max(masked, axis=-1, keepdims=True))
     weights = shifted / np.sum(shifted, axis=-1, keepdims=True)
@@ -102,7 +104,8 @@ class Block:
     q = (x @ self.wq).reshape((seq, n_head, head_dim)).transpose((1, 0, 2))
     k = (x @ self.wk).reshape((seq, n_head, head_dim)).transpose((1, 0, 2))
     v = (x @ self.wv).reshape((seq, n_head, head_dim)).transpose((1, 0, 2))
-    scores = (q @ k.transpose((0, 2, 1))) / np.sqrt(head_dim)
+    scale = np.float32(head_dim**-0.5)
+    scores = (q @ k.transpose((0, 2, 1))) * scale
     masked = np.where(causal, scores, -1e9)
     shifted = np.exp(masked - np.max(masked, axis=-1, keepdims=True))
     weights = shifted / np.sum(shifted, axis=-1, keepdims=True)
@@ -798,7 +801,7 @@ def run_benchmark(
 def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-  parser.add_argument("--configs", nargs="+", choices=tuple(DEFAULT_CONFIGS), default=list(DEFAULT_CONFIGS))
+  parser.add_argument("--configs", nargs="+", choices=tuple(DEFAULT_CONFIGS), default=["small", "medium"])
   parser.add_argument("--steps", type=int, default=20)
   parser.add_argument("--no-mapped", action="store_true", help="Skip the per-sequence par.map variant")
   parser.add_argument("--no-host-adam", action="store_true", help="Skip the plain-Python Adam variant")

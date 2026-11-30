@@ -57,12 +57,14 @@ def _time_fn(fn, repeats: int, sync=None) -> dict:
   if sync is not None:
     sync()
   first_s = time.perf_counter() - t0
-  # Extra warmup
-  fn()
-  if sync is not None:
-    sync()
+  # Extra warmup (skip if a single slow CPU baseline already exceeded 25s)
+  if first_s <= 25.0:
+    fn()
+    if sync is not None:
+      sync()
+  eff_repeats = min(repeats, 3) if first_s > 12.0 else repeats
   samples_ms: list[float] = []
-  for _ in range(repeats):
+  for _ in range(eff_repeats):
     t1 = time.perf_counter()
     fn()
     if sync is not None:
@@ -243,14 +245,20 @@ def bench_pagerank(repeats: int) -> dict:
   return {"label": "Sparse Graph PageRank (100k nodes, 2M edges, 25 iters)", "arms": arms}
 
 
-def bench_bilateral(repeats: int) -> dict:
-  print("\n[2/7] 2D Bilateral Edge-Preserving Image Filter (512 x 512, 7x7 window)")
+def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
+  if scale == "suite":
+    size, radius = 6144, 6
+  else:
+    size, radius = 512, 3
+  win = 2 * radius + 1
+  print(f"\n[2/7] 2D Bilateral Edge-Preserving Image Filter ({size:,} x {size:,}, {win}x{win} window)")
   rng = np.random.default_rng(1)
-  img = rng.random((512, 512), dtype=np.float32)
+  img = rng.random((size, size), dtype=np.float32)
   # Add sharp edges so range weighting is realistic
-  img[128:384, 128:384] += np.float32(0.5)
+  q0, q1 = size // 4, (3 * size) // 4
+  img[q0:q1, q0:q1] += np.float32(0.5)
   img = np.clip(img, 0.0, 1.0)
-  radius, sigma_s, sigma_r = 3, 2.0, 0.1
+  sigma_s, sigma_r = 2.0, 0.1
 
   arms: dict = {}
   ref = _record(
@@ -274,7 +282,7 @@ def bench_bilateral(repeats: int) -> dict:
   )
 
   skimage_rest = _try_import("skimage.restoration")
-  if skimage_rest is not None:
+  if skimage_rest is not None and scale != "suite":
     from skimage.restoration import denoise_bilateral
 
     _record(
@@ -347,21 +355,23 @@ def bench_bilateral(repeats: int) -> dict:
     t_img = torch.from_numpy(img)
     inv_2sr2 = -0.5 / (sigma_r * sigma_r)
     inv_2ss2 = -0.5 / (sigma_s * sigma_s)
-    dy = torch.arange(-radius, radius + 1, dtype=torch.float32)
-    dx = torch.arange(-radius, radius + 1, dtype=torch.float32)
-    sp_k = torch.exp((dy[:, None] ** 2 + dx[None, :] ** 2) * inv_2ss2).reshape(1, 1, -1)
 
     def _torch_bf():
       h, w = t_img.shape
-      pad = F.pad(t_img.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")
-      patches = F.unfold(pad, kernel_size=2 * radius + 1).transpose(1, 2)  # (1, H*W, K*K)
-      center = t_img.reshape(1, h * w, 1)
-      diff = patches - center
-      wt = sp_k * torch.exp(diff * diff * inv_2sr2)
-      out = (wt * patches).sum(dim=-1) / wt.sum(dim=-1)
-      return out.reshape(h, w).numpy()
+      pad = F.pad(t_img.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")[0, 0]
+      wsum = torch.zeros_like(t_img)
+      vsum = torch.zeros_like(t_img)
+      for d_y in range(-radius, radius + 1):
+        for d_x in range(-radius, radius + 1):
+          sp = float(np.exp((d_y * d_y + d_x * d_x) * inv_2ss2))
+          nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
+          df = nb - t_img
+          wt = sp * torch.exp(df * df * inv_2sr2)
+          wsum = wsum + wt
+          vsum = vsum + wt * nb
+      return (vsum / wsum).numpy()
 
-    _record(arms, "PyTorch (unfold vectorized)", _torch_bf, repeats, _verify)
+    _record(arms, "PyTorch (shifted stencil)", _torch_bf, repeats, _verify)
 
   jax = _try_import("jax")
   if jax is not None:
@@ -389,13 +399,16 @@ def bench_bilateral(repeats: int) -> dict:
 
     _record(arms, "JAX (jit shifted stencil)", lambda: np.asarray(_jax_bf(j_img).block_until_ready()), repeats, _verify)
 
-  return {"label": "2D Bilateral Image Filter (512 × 512, 7×7)", "arms": arms}
+  return {"label": f"2D Bilateral Image Filter ({size:,} × {size:,}, {win}×{win})", "arms": arms}
 
 
-def bench_sinkhorn(repeats: int) -> dict:
-  print("\n[3/7] Log-Stabilized Sinkhorn Optimal Transport (2,048 x 2,048, D=16, 20 iters)")
+def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
+  if scale == "suite":
+    n, m, d, eps, n_iters = 4096, 4096, 16, 0.5, 60
+  else:
+    n, m, d, eps, n_iters = 2048, 2048, 16, 0.5, 20
+  print(f"\n[3/7] Log-Stabilized Sinkhorn Optimal Transport ({n:,} x {m:,}, D={d}, {n_iters} iters)")
   rng = np.random.default_rng(2)
-  n, m, d, eps, n_iters = 2048, 2048, 16, 0.5, 20
   x = rng.standard_normal((n, d)).astype(np.float32)
   y = rng.standard_normal((m, d)).astype(np.float32)
 
@@ -541,13 +554,16 @@ def bench_sinkhorn(repeats: int) -> dict:
 
     _record(arms, "JAX (jit + logsumexp)", _run_jax_sk, repeats, _verify)
 
-  return {"label": "Sinkhorn Optimal Transport (2,048 × 2,048, D=16, 20 iters)", "arms": arms}
+  return {"label": f"Sinkhorn Optimal Transport ({n:,} × {m:,}, D={d}, {n_iters} iters)", "arms": arms}
 
 
-def bench_logreg(repeats: int) -> dict:
-  print("\n[4/7] L2-Regularized Logistic Regression (100,000 x 64, 50 GD steps)")
+def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
+  if scale == "suite":
+    n, d, lr, lam, n_steps = 250_000, 256, 0.5, 1e-3, 50
+  else:
+    n, d, lr, lam, n_steps = 100_000, 64, 0.5, 1e-3, 50
+  print(f"\n[4/7] L2-Regularized Logistic Regression ({n:,} x {d}, {n_steps} GD steps)")
   rng = np.random.default_rng(3)
-  n, d, lr, lam, n_steps = 100_000, 64, 0.5, 1e-3, 50
   X = rng.standard_normal((n, d))
   w_true = rng.standard_normal(d) * 0.4
   probs_true = 1.0 / (1.0 + np.exp(-(X @ w_true + 0.1)))
@@ -976,10 +992,13 @@ def bench_viterbi(repeats: int) -> dict:
   return {"label": "Batched HMM Viterbi (2,000 × 128 × 16)", "arms": arms}
 
 
-def bench_lorenz(repeats: int) -> dict:
-  print("\n[7/7] Batched RK4 Lorenz Chaotic ODE Ensemble (100,000 trajectories x 500 steps)")
+def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
+  if scale == "suite":
+    n, dt, n_steps = 2_000_000, 0.01, 500
+  else:
+    n, dt, n_steps = 100_000, 0.01, 500
+  print(f"\n[7/7] Batched RK4 Lorenz Chaotic ODE Ensemble ({n:,} trajectories x {n_steps} steps)")
   rng = np.random.default_rng(6)
-  n, dt, n_steps = 100_000, 0.01, 500
   sigma, rho, beta = 10.0, 28.0, 8.0 / 3.0
   init_xyz = rng.uniform(-10.0, 10.0, size=(n, 3))
 
@@ -1109,7 +1128,7 @@ def bench_lorenz(repeats: int) -> dict:
       _verify,
     )
 
-  return {"label": "Batched RK4 Lorenz ODE (100k × 500 steps)", "arms": arms}
+  return {"label": f"Batched RK4 Lorenz ODE ({n:,} × {n_steps} steps)", "arms": arms}
 
 
 # ---------------------------------------------------------------------------
@@ -1117,14 +1136,14 @@ def bench_lorenz(repeats: int) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def run_gpu_suite(repeats: int) -> dict:
+def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
   """Run GPU-parallel subset (Sinkhorn, Bilateral, LogReg AD, Lorenz RK4) on CUDA."""
   import torch
   import torch.nn.functional as F
 
   assert torch.cuda.is_available(), "CUDA GPU required for --gpu"
   gpu_name = torch.cuda.get_device_name(0)
-  print(f"\n=== GPU Diverse Suite on {gpu_name} ===")
+  print(f"\n=== GPU Diverse Suite ({scale}) on {gpu_name} ===")
   workloads: dict = {}
 
   def _sync_cuda():
@@ -1135,11 +1154,13 @@ def run_gpu_suite(repeats: int) -> dict:
     assert type(first).__name__ == "DeviceArray", f"Expected CUDA DeviceArray, got {type(first).__name__}"
 
   with par.options(backend="cuda"):
-    # 1. Bilateral 1024x1024 (7x7)
-    print("\n[GPU 1/4] 2D Bilateral Image Filter (1,024 x 1,024, 7x7)")
+    # 1. Bilateral
+    bf_size, radius = (6144, 6) if scale == "suite" else (1024, 3)
+    bf_win = 2 * radius + 1
+    print(f"\n[GPU 1/4] 2D Bilateral Image Filter ({bf_size:,} x {bf_size:,}, {bf_win}x{bf_win})")
     rng = np.random.default_rng(1)
-    img = rng.random((1024, 1024), dtype=np.float32)
-    radius, ss, sr = 3, 2.0, 0.1
+    img = rng.random((bf_size, bf_size), dtype=np.float32)
+    ss, sr = 2.0, 0.1
     d_img = par.to_device(img, backend="cuda")
     arms_bf: dict = {}
     out_bf = _record(
@@ -1154,17 +1175,21 @@ def run_gpu_suite(repeats: int) -> dict:
     t_img = torch.from_numpy(img).cuda()
     inv_2sr2 = -0.5 / (sr * sr)
     inv_2ss2 = -0.5 / (ss * ss)
-    dy = torch.arange(-radius, radius + 1, dtype=torch.float32, device="cuda")
-    dx = torch.arange(-radius, radius + 1, dtype=torch.float32, device="cuda")
-    sp_k = torch.exp((dy[:, None] ** 2 + dx[None, :] ** 2) * inv_2ss2).reshape(1, 1, -1)
 
     def _torch_bf_gpu(im):
       h, w = im.shape
-      pad = F.pad(im.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")
-      patches = F.unfold(pad, kernel_size=2 * radius + 1).transpose(1, 2)
-      diff = patches - im.reshape(1, h * w, 1)
-      wt = sp_k * torch.exp(diff * diff * inv_2sr2)
-      return ((wt * patches).sum(dim=-1) / wt.sum(dim=-1)).reshape(h, w)
+      pad = F.pad(im.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")[0, 0]
+      wsum = torch.zeros_like(im)
+      vsum = torch.zeros_like(im)
+      for d_y in range(-radius, radius + 1):
+        for d_x in range(-radius, radius + 1):
+          sp = float(np.exp((d_y * d_y + d_x * d_x) * inv_2ss2))
+          nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
+          df = nb - im
+          wt = sp * torch.exp(df * df * inv_2sr2)
+          wsum = wsum + wt
+          vsum = vsum + wt * nb
+      return vsum / wsum
 
     _record(
       arms_bf,
@@ -1218,11 +1243,15 @@ def run_gpu_suite(repeats: int) -> dict:
         if ref_bf is not None
         else None,
       )
-    workloads["bilateral_1024_gpu"] = {"label": "2D Bilateral Filter (1024 × 1024, 7×7, GPU)", "arms": arms_bf}
+    bf_key = "bilateral_suite_gpu" if scale == "suite" else "bilateral_1024_gpu"
+    workloads[bf_key] = {
+      "label": f"2D Bilateral Filter ({bf_size:,} × {bf_size:,}, {bf_win}×{bf_win}, GPU)",
+      "arms": arms_bf,
+    }
 
-    # 2. Sinkhorn 4096x4096 (D=16, 20 iters)
-    print("\n[GPU 2/4] Sinkhorn Optimal Transport (4,096 x 4,096, D=16, 20 iters)")
-    n_sk, d_sk, eps, it_sk = 4096, 16, 0.5, 20
+    # 2. Sinkhorn
+    n_sk, d_sk, eps, it_sk = (4096, 16, 0.5, 60) if scale == "suite" else (4096, 16, 0.5, 20)
+    print(f"\n[GPU 2/4] Sinkhorn Optimal Transport ({n_sk:,} x {n_sk:,}, D={d_sk}, {it_sk} iters)")
     x_sk = rng.standard_normal((n_sk, d_sk)).astype(np.float32)
     y_sk = rng.standard_normal((n_sk, d_sk)).astype(np.float32)
     dx_sk, dy_sk = par.to_device(x_sk, backend="cuda"), par.to_device(y_sk, backend="cuda")
@@ -1319,11 +1348,15 @@ def run_gpu_suite(repeats: int) -> dict:
         repeats,
         verify=(lambda out: _verify_sk_pair(np.asarray(out[0]), np.asarray(out[1]))) if ref_sf is not None else None,
       )
-    workloads["sinkhorn_4096_gpu"] = {"label": "Sinkhorn Optimal Transport (4,096 × 4,096, GPU)", "arms": arms_sk}
+    sk_key = "sinkhorn_suite_gpu" if scale == "suite" else "sinkhorn_4096_gpu"
+    workloads[sk_key] = {
+      "label": f"Sinkhorn Optimal Transport ({n_sk:,} × {n_sk:,}, {it_sk} iters, GPU)",
+      "arms": arms_sk,
+    }
 
-    # 3. Lorenz RK4 250k x 500 steps on GPU
-    print("\n[GPU 3/4] Batched RK4 Lorenz ODE Ensemble (250,000 trajectories x 500 steps)")
-    n_lor, dt, steps_lor = 250_000, 0.01, 500
+    # 3. Lorenz RK4
+    n_lor, dt, steps_lor = (2_000_000, 0.01, 500) if scale == "suite" else (250_000, 0.01, 500)
+    print(f"\n[GPU 3/4] Batched RK4 Lorenz ODE Ensemble ({n_lor:,} trajectories x {steps_lor} steps)")
     xyz_lor = rng.uniform(-10.0, 10.0, size=(n_lor, 3))
     d_xyz = par.to_device(xyz_lor, backend="cuda")
     arms_lor: dict = {}
@@ -1400,11 +1433,12 @@ def run_gpu_suite(repeats: int) -> dict:
         if ref_lor is not None
         else None,
       )
-    workloads["lorenz_rk4_250k_gpu"] = {"label": "Batched RK4 Lorenz ODE (250k × 500, GPU)", "arms": arms_lor}
+    lor_key = "lorenz_suite_gpu" if scale == "suite" else "lorenz_rk4_250k_gpu"
+    workloads[lor_key] = {"label": f"Batched RK4 Lorenz ODE ({n_lor:,} × {steps_lor}, GPU)", "arms": arms_lor}
 
-    # 4. Logistic Regression 200k x 64, 50 steps on GPU
-    print("\n[GPU 4/4] L2-Regularized Logistic Regression (200,000 x 64, 50 GD steps)")
-    n_lr, d_lr, lr_v, lam_v, st_lr = 200_000, 64, 0.5, 1e-3, 50
+    # 4. Logistic Regression
+    n_lr, d_lr, lr_v, lam_v, st_lr = (250_000, 256, 0.5, 1e-3, 50) if scale == "suite" else (200_000, 64, 0.5, 1e-3, 50)
+    print(f"\n[GPU 4/4] L2-Regularized Logistic Regression ({n_lr:,} x {d_lr}, {st_lr} GD steps)")
     X_lr = rng.standard_normal((n_lr, d_lr))
     w_t = rng.standard_normal(d_lr) * 0.4
     y_lr = (rng.random(n_lr) < (1.0 / (1.0 + np.exp(-(X_lr @ w_t + 0.1))))).astype(np.float64)
@@ -1494,10 +1528,12 @@ def run_gpu_suite(repeats: int) -> dict:
         repeats,
         verify=(lambda out: _verify_lr_pair(np.asarray(out[0]), float(out[1]))) if ref_w_np is not None else None,
       )
-    workloads["logreg_200k_gpu"] = {"label": "L2 Logistic Regression (200k × 64, 50 steps, GPU)", "arms": arms_lr}
+    lr_key = "logreg_suite_gpu" if scale == "suite" else "logreg_200k_gpu"
+    workloads[lr_key] = {"label": f"L2 Logistic Regression ({n_lr:,} × {d_lr}, {st_lr} steps, GPU)", "arms": arms_lr}
 
   return {
     "machine": {"gpu": gpu_name, "cpu": platform.processor(), "cores": os.cpu_count()},
+    "scale": scale,
     "python": platform.python_version(),
     "numpy": np.__version__,
     "parakeet": par.__version__,
@@ -1510,25 +1546,38 @@ def main() -> None:
   ap = argparse.ArgumentParser(description="Run diverse algorithm head-to-head benchmarks")
   ap.add_argument("--repeats", type=int, default=7)
   ap.add_argument("--gpu", action="store_true", help="Run GPU subset on CUDA (A100)")
+  ap.add_argument("--scale", choices=("default", "suite"), default="default")
   ap.add_argument("--json", type=str, default=None, help="Output JSON path")
   args = ap.parse_args()
 
   if args.gpu:
-    payload = run_gpu_suite(args.repeats)
+    payload = run_gpu_suite(args.repeats, scale=args.scale)
   else:
     # Ensure JAX benchmarks on CPU even when hosted on a TPU VM
     os.environ["JAX_PLATFORMS"] = "cpu"
-    workloads = {
-      "pagerank_100k": bench_pagerank(args.repeats),
-      "bilateral_512": bench_bilateral(args.repeats),
-      "sinkhorn_2048": bench_sinkhorn(args.repeats),
-      "logreg_100k": bench_logreg(args.repeats),
-      "dtw_1000x128": bench_dtw(args.repeats),
-      "viterbi_2000x128": bench_viterbi(args.repeats),
-      "lorenz_rk4_100k": bench_lorenz(args.repeats),
-    }
+    if args.scale == "suite":
+      workloads = {
+        "pagerank_100k": bench_pagerank(args.repeats),
+        "bilateral_suite": bench_bilateral(args.repeats, scale="suite"),
+        "sinkhorn_suite": bench_sinkhorn(args.repeats, scale="suite"),
+        "logreg_suite": bench_logreg(args.repeats, scale="suite"),
+        "dtw_1000x128": bench_dtw(args.repeats),
+        "viterbi_2000x128": bench_viterbi(args.repeats),
+        "lorenz_suite": bench_lorenz(args.repeats, scale="suite"),
+      }
+    else:
+      workloads = {
+        "pagerank_100k": bench_pagerank(args.repeats),
+        "bilateral_512": bench_bilateral(args.repeats),
+        "sinkhorn_2048": bench_sinkhorn(args.repeats),
+        "logreg_100k": bench_logreg(args.repeats),
+        "dtw_1000x128": bench_dtw(args.repeats),
+        "viterbi_2000x128": bench_viterbi(args.repeats),
+        "lorenz_rk4_100k": bench_lorenz(args.repeats),
+      }
     payload = {
       "machine": {"system": platform.system(), "machine": platform.machine(), "cores": os.cpu_count()},
+      "scale": args.scale,
       "python": platform.python_version(),
       "numpy": np.__version__,
       "parakeet": par.__version__,

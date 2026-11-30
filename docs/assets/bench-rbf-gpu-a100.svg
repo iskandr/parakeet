@@ -12,17 +12,17 @@
 <text x="368.8" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">NumPy / CuPy</text>
 <rect x="236.0" y="84.0" width="294.0" height="342.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="236.0" y1="84.0" x2="236.0" y2="426.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="236.0" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">0.2</text>
+<text x="236.0" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2</text>
 <line x1="298.4" y1="84.0" x2="298.4" y2="426.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="298.4" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">0.5</text>
+<text x="298.4" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
 <line x1="345.6" y1="84.0" x2="345.6" y2="426.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="345.6" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">1</text>
+<text x="345.6" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
 <line x1="392.8" y1="84.0" x2="392.8" y2="426.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="392.8" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">2</text>
+<text x="392.8" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
 <line x1="455.2" y1="84.0" x2="455.2" y2="426.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="455.2" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">5</text>
+<text x="455.2" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
 <line x1="502.4" y1="84.0" x2="502.4" y2="426.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="502.4" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">10</text>
+<text x="502.4" y="444.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
 <text x="383.0" y="462.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <text x="226.0" y="107.8" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#0f172a">torch.compile (cdist)</text>
 <line x1="252.5" y1="103.0" x2="263.1" y2="103.0" stroke="#2563eb" stroke-opacity="0.55" stroke-width="2.0"/>
