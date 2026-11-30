@@ -4,7 +4,8 @@ Parakeet does **not** build giant per-library compiler sidecars. Instead, four
 thin, explicit wrapper modules (`parakeet.numpy`, `parakeet.scipy`,
 `parakeet.arrow`, and `parakeet.pandas`) reimplement supported subsets of each
 ecosystem API using Parakeet's general compile-time records and
-[six core `Index*` primitives](primitives.md#why-this-set).
+[eight `Index*` primitives](primitives.md#why-this-set) (six irreducible plus
+`IndexFilter` and `IndexTile`).
 
 <figure markdown="span">
   ![Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives](assets/diag-arrow-wrappers.svg)
@@ -20,7 +21,7 @@ ecosystem API using Parakeet's general compile-time records and
 | **NumPy** (`numpy`) | `parakeet.numpy` (`linalg`, `random`), also intercepted automatically on `import numpy as np` | [`parakeet/numpy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/numpy.py) + `parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib,index_lib}.py` | `IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexScatter`, `IndexTile` |
 | **SciPy** (`scipy`) | `parakeet.scipy` (`special`, `linalg`, `spatial.distance`, `signal`), also lazily registered on `import scipy` when installed | [`parakeet/scipy.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py) (pure compiled Python + `np.linalg`) | `IndexMap`, `IndexReduce`, `IndexScan` (chunkwise `lfilter`), `IndexTile` (`cdist`) |
 | **Apache Arrow** | `parakeet.arrow` (zero-dependency `ctypes` + PyCapsule C Data Interface) | [`parakeet/arrow.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/arrow.py) + [`RaggedArray`](primitives.md#expand) | Zero-copy `ndarray`, `RaggedArray` (`IndexExpand`), `MaskedArray` (`IndexMap` / `IndexReduce(where=)` / `IndexFilter`), `Table` |
-| **pandas** (`pandas`) | `parakeet.pandas` (`Series`, `DataFrame`, `GroupBy`, `SeriesGroupBy`, `Rolling`, `Expanding`, `EWM`, `StringAccessor`, `merge_asof`, `cut`, `concat`, `from_pandas`, `to_pandas`) | [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py) over `parakeet.arrow` + `par.scatter_reduce` + `FrozenHashTable` | `IndexMap`, `IndexReduce(where=)`, `IndexScan` (`ewm.mean`), `IndexFilter`, `IndexExpand` (ragged/string cols), fused multi-channel `IndexScatter` |
+| **pandas** (`pandas`) | `parakeet.pandas` (`Series`, `DataFrame`, `GroupBy`, `SeriesGroupBy`, `PivotTable`, `Rolling`, `Expanding`, `EWM`, `StringAccessor`, `DatetimeAccessor`, `merge`, `merge_asof`, `pivot_table`, `cut`, `qcut`, `concat`, `from_pandas`, `to_pandas`) | [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py) over `parakeet.arrow` + `par.scatter_reduce` + `FrozenHashTable` | `IndexMap`, `IndexReduce(where=)`, `IndexScan` (`ewm.mean`), `IndexFilter`, `IndexExpand` (ragged/string cols), fused multi-channel `IndexScatter` |
 
 ---
 
@@ -72,30 +73,44 @@ machinery:
 
 ## How Arrow & pandas avoid a compiler sidecar
 
-Three small, completely general compiler capabilities let columnar and
-nullable-array code compile natively without any pandas-specific IR:
+Five small, completely general compiler capabilities let columnar, temporal,
+string, and nullable-array code compile natively without any pandas-specific IR:
 
-1. **Generic record operators & compile-time containers (`elab.py`):** any
-   `@dataclass` or `__parakeet_record__` class can overload Python arithmetic,
-   comparisons, unary ops, `len()`, `abs()`, `[]`, `in`, and `iter()`, and build
-   compile-time dicts, sets, and f-strings (`{**d, k: v}`,
-   `{f"{k}_z": ... for k in cols}`). `MaskedArray`, `Table`, `Series`,
-   `DataFrame`, `GroupBy`, `SeriesGroupBy`, `Rolling`, `Expanding`, `EWM`, and
-   `StringAccessor` are plain Python records that dissolve completely during
+1. **Generic record operators & protocols (`elab.py`, `builtins_lib.py`):** any
+   `@dataclass`, plain class, or `@par.record` class can overload arithmetic,
+   comparisons, unary ops, `len()`, `abs()`, `[]`, `in`, `iter()`, `callable()`,
+   `__getattr__` (compile-time attribute delegation), `_pk_setitem` (functional
+   `obj[k] = v` local rebinding alongside `d["k"] = v` on dicts), and
+   `__array__` (automatic coercion inside every NumPy ufunc and `np.where`).
+   `MaskedArray`, `Table`, `Series`, `DataFrame`, `GroupBy`, `SeriesGroupBy`,
+   `PivotTable`, `Rolling`, `Expanding`, `EWM`, `StringAccessor`, and
+   `DatetimeAccessor` are plain Python records that dissolve completely during
    [elaboration](internals.md#2-elaboration).
-2. **Generalized `IndexScatter` & `IndexExpand`:**
+2. **Lazy optional module registration (`lib/core.py`):** just as `scipy.*`
+   callables register lazily when `scipy` is imported, `pandas.*` callables
+   (`pd.merge`, `pd.concat`, `pd.merge_asof`, `pd.cut`, `pd.qcut`,
+   `pd.pivot_table`, `pd.isna`, `pd.notna`, `pd.Series`, `pd.DataFrame`)
+   redirect cleanly to `parakeet.pandas` with zero hard dependency on `pandas`.
+3. **Generalized `IndexScatter` & `IndexExpand`:**
    [`par.scatter_reduce(n, idx, vals, op=..., where=...)`](operators.md#scatter_reduce)
    exposes `IndexScatter`'s associative `add`, `mul`, `min`, and `max` ops with
    an optional validity `where` guard, and sibling fusion merges multiple
    `groupby` aggregations into **one single-pass `IndexScatter`**. Meanwhile,
    `RaggedArray[bool_mask]` and `RaggedArray[int_indices]` lower to two-pass
-   parallel [`IndexExpand`](primitives.md#expand) so tables with string columns
-   filter and sort natively inside `@par.jit`.
-3. **Zero-dependency Arrow PyCapsule & pandas boundary (`signature.py`):**
+   parallel [`IndexExpand`](primitives.md#expand), and a single order-preserving
+   8-byte prefix sort + exact tie-break on `RaggedArray[uint8]` unlocks string
+   keys across `groupby`, `merge`, `unique`, `value_counts`, `sort_values`, and
+   `drop_duplicates`.
+4. **Zero-dependency Arrow PyCapsule & naive timestamp boundary (`arrow.py`, `signature.py`):**
    real `pandas.DataFrame` / `pandas.Series` (pandas 2.x and 3+) and any
    Arrow-compatible object (`__arrow_c_array__` / `__arrow_c_stream__`: PyArrow,
-   Polars, DuckDB, nanoarrow) cross the `@par.jit` boundary automatically with
-   zero hard dependency on `pyarrow` or `pandas`.
+   Polars, DuckDB, nanoarrow) cross `@par.jit` automatically, including naive
+   Arrow timestamps/dates (`tsn:` zero-copy `int64` nanoseconds, `tsu:`,
+   `tsm:`, `tss:`, `tdD`, `tdm`).
+5. **Pure integer calendar math (`.dt`):** `DatetimeAccessor` extracts
+   `year`, `month`, `day`, `dayofweek`, `dayofyear`, `quarter`, `hour`,
+   `minute`, `second`, `nanosecond`, and `is_leap_year` directly from `int64`
+   epoch nanoseconds using Howard Hinnant's civil-from-days integer formulas.
 
 ---
 
@@ -177,10 +192,11 @@ def revenue(tbl):
 | Supported in `parakeet.arrow` | Not supported |
 |---|---|
 | Primitives: `b` (`bool`), `c`/`C` (`int8`/`uint8`), `s`/`S`, `i`/`I`, `l`/`L`, `e` (`float16->float32`), `f` (`float32`), `g` (`float64`) | `d:p,s[,w]` (`Decimal128`/`Decimal256`) |
-| Validity bitmaps (LSB-packed) -> `MaskedArray(data, valid)` | `td*`/`tt*`/`ts*`/`ti*` calendar & timezone-aware temporal types |
-| `z`/`Z` (`Binary`/`LargeBinary`) & `u`/`U` (`Utf8`/`LargeUtf8`) -> `RaggedArray[uint8]` | `vu`/`vz` (`Utf8View` / `BinaryView`) |
-| `+l`/`+L` (`List`/`LargeList`) -> `RaggedArray` | `+w:n` (`FixedSizeList`), `+m` (`Map`), `+ud`/`+us` (Unions), `+r` (Run-End Encoded) |
-| `+s` (`Struct`/`RecordBatch`) & `ArrowArrayStream` (multi-batch concat) -> `Table` | Dictionary-encoded arrays (decode to dense codes first); nullable top-level Structs |
+| Naive temporal types: `tsn:` (zero-copy `int64` ns), `tsu:`, `tsm:`, `tss:`, `tdD`, `tdm` -> `int64` nanoseconds | `ts*:<tz>` / `tt*` / `ti*` timezone-aware timestamps, times, and intervals |
+| Validity bitmaps (LSB-packed) -> `MaskedArray(data, valid)` | `vu`/`vz` (`Utf8View` / `BinaryView`) |
+| `z`/`Z` (`Binary`/`LargeBinary`) & `u`/`U` (`Utf8`/`LargeUtf8`) -> `RaggedArray[uint8]` | `+w:n` (`FixedSizeList`), `+m` (`Map`), `+ud`/`+us` (Unions), `+r` (Run-End Encoded) |
+| `+l`/`+L` (`List`/`LargeList`) -> `RaggedArray` | Dictionary-encoded arrays (decode to dense codes first) |
+| `+s` (`Struct`/`RecordBatch`) & `ArrowArrayStream` (multi-batch concat) -> `Table` | Nullable top-level Structs |
 
 Inspect live via `par.arrow.api_info()`, `par.arrow.supported()`, and
 `par.arrow.unsupported()`.
@@ -190,39 +206,73 @@ Inspect live via `par.arrow.api_info()`, `par.arrow.supported()`, and
 ## 4. pandas (`parakeet.pandas`)
 
 `parakeet.pandas` provides a thin columnar `Series` / `DataFrame` / `GroupBy` /
-`SeriesGroupBy` / `Rolling` / `Expanding` / `EWM` / `StringAccessor` layer over
-`parakeet.arrow.Table`, `MaskedArray`, and `RaggedArray`. Real
-`pandas.DataFrame` and `pandas.Series` objects can be passed directly into
-`@par.jit` (on both pandas 2.x and pandas 3+), where every operation compiles
-onto `IndexMap`, `IndexReduce(where=)`, `IndexScan`, `IndexFilter`,
-`IndexExpand`, and fused `IndexScatter`:
+`SeriesGroupBy` / `PivotTable` / `Rolling` / `Expanding` / `EWM` /
+`StringAccessor` / `DatetimeAccessor` layer over `parakeet.arrow.Table`,
+`MaskedArray`, and `RaggedArray`. Real `pandas.DataFrame` and `pandas.Series`
+objects and top-level `pd.*` functions (`pd.merge`, `pd.concat`, `pd.cut`,
+`pd.qcut`, `pd.merge_asof`, `pd.pivot_table`, `pd.isna`, `pd.notna`) compile
+directly inside `@par.jit` (see also [`examples/pandas_workflows.py`](https://github.com/iskandr/parakeet/blob/master/examples/pandas_workflows.py)
+and the [Porting code to Parakeet](porting.md#porting-pandas-code) guide).
+
+### Example 1: Sales analytics with string-key joins, groupby, and pivot tables
 
 ```python
+import numpy as np
+import pandas as pd
 import parakeet as par
-import parakeet.pandas as ppd
 
 
 @par.jit
-def dept_report(df, bonuses):
-  active = df[df["active"]]
-  merged = active.merge(bonuses, on="dept", how="left")
-  summary = merged.groupby("dept")["salary"].agg(["sum", "mean", "std", "count"])
-  centered = merged["salary"] - merged.groupby("dept")["salary"].transform("mean")
-  return summary.sort_values("mean", ascending=False), centered
+def sales_report(orders, rates):
+  # Attribute column access, functional df["col"] = expr, callable assign, NumPy ufuncs on Series
+  orders["rev"] = orders.price * orders.qty
+  orders = orders.assign(log_rev=lambda d: np.log(d.rev)).pipe(lambda d: d[d.price >= 15.0])
+
+  # String-key merge, string-key groupby with [len, min, max], and dense pivot_table
+  joined = pd.merge(orders, rates, on="country", how="inner")
+  joined["usd_rev"] = joined.rev * joined.fx_rate
+  by_country = joined.groupby("country").usd_rev.agg([len, min, max])
+  piv = pd.pivot_table(joined, values="usd_rev", index="country", columns="dept", aggfunc="sum")
+  return by_country, piv
 ```
 
-| Supported in `parakeet.pandas` | Not supported (with alternatives) |
+### Example 2: Time series, missing-value interpolation, and `.dt` calendar math
+
+```python
+@par.jit
+def timeseries_features(ts_df):
+  clean = ts_df.val.interpolate()
+  ema = clean.ewm(span=7).mean()       # lowers to chunkwise parallel affine IndexScan
+  roll = clean.rolling(5).mean()       # fused rolling window
+  is_weekend = ts_df.ts.dt.dayofweek >= 5
+  return clean, ema, roll, ts_df.ts.dt.month, is_weekend
+```
+
+### Example 3: Cleaning, row/column `apply`, `describe`, `corr`, and `cut`
+
+```python
+@par.jit
+def summarize_and_bin(df):
+  col_ranges = df[["price", "qty"]].apply(lambda c: c.max() - c.min(), axis=0)
+  row_totals = df.apply(lambda r: r["price"] * r["qty"], axis=1)
+  desc = df[["price", "qty"]].describe()
+  corr = df[["price", "qty"]].corr()
+  bins = pd.cut(df.price, bins=5)
+  return col_ranges, row_totals, desc, corr, bins
+```
+
+| Supported in `parakeet.pandas` | Boundary / alternative |
 |---|---|
-| `Series`: arithmetic/comparisons (`+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `~`, comparisons) with null propagation, `abs`/`clip`/`between`/`where`/`mask`/`round`/`astype`/`map`/`apply`, `isna`/`notna`/`fillna`/`ffill`/`bfill`/`dropna`, reductions & order stats (`sum`/`mean`/`min`/`max`/`count`/`std`/`var`/`any`/`all`/`idxmin`/`idxmax`/`median`/`quantile`), `cumsum`/`cumprod`/`cummax`/`cummin` | `Index` / `MultiIndex` automatic label alignment (tables are positional `0..N-1`) |
-| `Series` windows, strings & ranking: `shift`, `diff`, `pct_change`, `isin`, `sort_values`, `argsort`, `rank(method="average"|"min"|"max"|"first")`, `nlargest`/`nsmallest`, `unique`/`nunique`/`value_counts`, `cut(x, bins)`, `expanding().{sum,mean,min,max}`, `rolling(w).{sum,mean,min,max,var,std}`, `ewm(alpha|span|halflife|com).{mean,var,std}` (`mean` lowers to parallel affine scan; `var`/`std` are compiled sequential scans), `str.{len,startswith,endswith,contains,lower,upper}` | `inplace=True` mutations (immutable Copy-on-Write semantics matching pandas 3.0); regex in `str.contains` |
-| `DataFrame`: `ppd.DataFrame({...})` (both Python and in-JIT), `df["col"]`, `df[["a", "b"]]`, `df[mask]` (including string/`RaggedArray` columns), `df.loc[...]`, `df.iloc[...]`, `shape`, `copy`, `head`/`tail`, `select`, `assign`, `drop`, `drop_duplicates`, `rename`, `dropna`, `fillna`, `sort_values`, `nlargest`/`nsmallest`, `len(df)`, `"col" in df`, `iter(df)` | Arbitrary Python `object` columns (UTF-8 strings are supported via `RaggedArray[uint8]`) |
-| `GroupBy` & `SeriesGroupBy`: single-key `df.groupby(key_col, n_groups=None)`, multi-key `df.groupby(["k1", "k2"])`, and `df.groupby(...)["col"]` with `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.var()`/`.std()`/`.agg()`/`.transform()` (fuses sibling scatters) | Dynamic-cardinality string groupby (encode string keys to integer IDs first) |
-| Joins & concat: `df.merge(right, on=..., how="left"|"inner")`, `merge_asof(left, right, on=..., direction="backward"|"forward"|"nearest")`, `df.join_lookup(key_col, FrozenHashTable, default=0)`, `parakeet.pandas.concat(objs)` | Many-to-many join expansion; timezone-aware `DatetimeIndex` / `PeriodIndex` / `Timedelta` |
-| Interop: direct `pd.DataFrame` / `pd.Series` arguments in `@par.jit`, `from_pandas()`, `to_pandas()` (Arrow on pandas 3+, nullable `ExtensionArray`/string/NumPy adapter on pandas 2.x) | `pivot` / `pivot_table` / `melt` / `stack`, custom Python UDFs in `rolling`/`apply(axis=1)` |
+| `Series`: arithmetic/comparisons with null propagation, all NumPy ufuncs & `np.where` via `__array__`, `abs`/`clip`/`between`/`where`/`mask`/`replace`/`round`/`astype`/`map`/`apply`, `isna`/`isnull`/`notna`/`notnull`/`fillna`/`ffill`/`bfill`/`interpolate`/`dropna`, reductions & order stats (`sum`/`mean`/`min`/`max`/`count`/`std`/`var`/`any`/`all`/`idxmin`/`idxmax`/`median`/`quantile`/`corr`), `cumsum`/`cumprod`/`cummax`/`cummin`, `reset_index` | `Index` / `MultiIndex` automatic label alignment (tables are positional `0..N-1`; join explicitly with `pd.merge`) |
+| `Series` windows, strings, dates & ranking: `shift`, `diff`, `pct_change`, `isin`, `sort_values`, `argsort`, `rank`, `nlargest`/`nsmallest`, `unique`/`nunique`/`value_counts` (numeric & string), `cut(x, bins)` (int or edges), `qcut(x, q)`, `expanding()`, `rolling(w)`, `ewm(alpha\|span\|halflife\|com)`, `str.{len,startswith,endswith,contains,lower,upper}`, `dt.{year,month,day,dayofweek,weekday,dayofyear,quarter,hour,minute,second,nanosecond,is_leap_year}` | `inplace=True` mutations (use Copy-on-Write return semantics); regex in `str.contains`; timezone-aware timestamps / `Period` / `Timedelta` |
+| `DataFrame`: `df["col"]`, `df.col`, `df[["a", "b"]]`, `df[mask]`, `df["new"] = expr` (local functional rebinding), `df.loc[...]`, `df.iloc[...]`, `shape`, `copy`, `head`/`tail`, `select`, `assign(k=val_or_fn)`, `pipe`, `apply(axis=0\|1)`, `describe`, `corr`, `reset_index`, `drop`, `drop_duplicates` (numeric & string), `rename`, `dropna`, `fillna`, `sort_values` (numeric & string), `nlargest`/`nsmallest`, `len(df)`, `"col" in df`, `iter(df)` | Arbitrary mixed `object` columns; dynamic runtime `df.query(...)` / `df.eval(...)` string DSLs (write standard boolean masks) |
+| `GroupBy` & `SeriesGroupBy`: single-key & multi-key `df.groupby(..., n_groups=None, as_index=True)` on numeric or string keys, attribute access `gb.col`, `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.size()`/`.var()`/`.std()`/`.first()`/`.last()`/`.nunique()`/`.agg(...)` (incl. `[len, min, max]`), `.transform()`, `.apply(fn)`, `pivot_table` | `pivot_table` returns a dense `PivotTable(index, columns, values)` rather than dynamically named DataFrame columns |
+| Joins & concat: `df.merge` / `pd.merge(left, right, on=..., how="left"\|"inner")` (numeric or string keys), `pd.merge_asof`, `df.join_lookup(key_col, FrozenHashTable)`, `pd.concat(objs)` | Many-to-many join expansion |
+| Interop: direct `pd.DataFrame` / `pd.Series` args and `pd.*` module calls in `@par.jit`, `from_pandas()`, `to_pandas()` | Custom Python UDFs inside `rolling` / `expanding` |
 
 Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and
 `par.pandas.unsupported()`.
 
 ---
 
-**See also:** [Supported functions](supported.md) · [Tabular / pandas benchmarks](release-benchmarks.md#tabular-pandas-and-idiomatic-python-styles) · [Python subset, types & OOP](language.md)
+**See also:** [Porting code to Parakeet](porting.md) · [Supported functions](supported.md) · [Tabular / pandas benchmarks](release-benchmarks.md#tabular-pandas-and-idiomatic-python-styles) · [Python subset, types & OOP](language.md)

@@ -41,6 +41,7 @@ nav:
       - Data-parallel operators: operators.md
       - Automatic differentiation: autodiff.md
       - Library wrappers (pandas, Arrow, SciPy): wrappers.md
+      - Porting code to Parakeet: porting.md
       - Backends & GPUs: backends.md
       - Performance & tuning: performance.md
       - Errors & debugging: debugging.md

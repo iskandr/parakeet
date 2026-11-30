@@ -1217,8 +1217,14 @@ class CollapseFilterChain(Cloner):
           )
         )
         continue
+      if isinstance(s, ir.ReleaseScope):
+        out.append(s)
+        continue
       out.append(self.stmt(s))
     return out
+
+  def scope(self, sc: ir.Scope) -> ir.Scope:
+    return sc
 
 
 def filter_filter(first: IndexFilter, second: IndexFilter, rest: list, readers: dict[int, int], defs: dict[int, Expr]):
@@ -1314,7 +1320,15 @@ def _is_trivial_self_broadcast_check(s: ir.Stmt) -> bool:
 
 
 class _FoldIdenticalSelect(Cloner):
-  """Substitute ``subst`` and fold ``select(cond, x, x) -> x``."""
+  """Substitute ``subst`` in-place within the same block and fold ``select(cond, x, x) -> x``."""
+
+  def scope(self, sc: ir.Scope) -> ir.Scope:
+    return sc
+
+  def stmt(self, s: ir.Stmt) -> ir.Stmt:
+    if isinstance(s, ir.ReleaseScope):
+      return s
+    return super().stmt(s)
 
   def expr(self, e: Expr) -> Expr:
     out = super().expr(e)

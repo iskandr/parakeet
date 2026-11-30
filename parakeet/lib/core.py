@@ -119,10 +119,11 @@ def source(*targets, name: str | None = None):
 
 
 _scipy_hooked = False
+_pandas_hooked = False
 
 
 def lookup(obj) -> Callable | None:
-  global _scipy_hooked
+  global _scipy_hooked, _pandas_hooked
   try:
     impl = FUNCTIONS.get(obj)
   except TypeError:  # unhashable
@@ -134,6 +135,14 @@ def lookup(obj) -> Callable | None:
     from .. import scipy as _psp
 
     _psp._register_optional_scipy()
+    impl = FUNCTIONS.get(obj)
+    if impl is not None:
+      return impl
+  if not _pandas_hooked and "pandas" in sys.modules:
+    _pandas_hooked = True
+    from .. import pandas as _ppd
+
+    _ppd._register_optional_pandas()
     impl = FUNCTIONS.get(obj)
     if impl is not None:
       return impl
@@ -318,6 +327,10 @@ def array_literal(el, items: list, dtype: ScalarType | None = None) -> ArrayVal:
   for x in items:
     if isinstance(x, Expr):
       x = el.scalar_to_array(x)
+    if not isinstance(x, ArrayVal):
+      coerced = el._try_dunder_array(x)
+      if coerced is not None:
+        x = el.as_array(coerced)
     if not isinstance(x, ArrayVal):
       raise el.error(TypeInferenceError, f"cannot build an array from {describe(x)}")
     arrays.append(x)

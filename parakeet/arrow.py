@@ -245,6 +245,18 @@ DTYPE_TO_ARROW: dict[np.dtype, bytes] = {
   np.dtype(np.float64): b"g",
 }
 
+# Timezone-naive Arrow temporal formats -> (storage dtype, scale factor to int64 nanoseconds).
+# Timezone-aware timestamps (e.g. b"tsn:UTC" or b"tsn:America/New_York") are intentionally
+# rejected so local timezone / DST semantics are never silently dropped.
+ARROW_TEMPORAL_NS: dict[bytes, tuple[np.dtype, int]] = {
+  b"tsn:": (np.dtype(np.int64), 1),
+  b"tsu:": (np.dtype(np.int64), 1_000),
+  b"tsm:": (np.dtype(np.int64), 1_000_000),
+  b"tss:": (np.dtype(np.int64), 1_000_000_000),
+  b"tdD": (np.dtype(np.int32), 86_400_000_000_000),
+  b"tdm": (np.dtype(np.int64), 1_000_000),
+}
+
 SUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
   "b (bool)",
   "c/C (int8/uint8)",
@@ -254,6 +266,7 @@ SUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
   "e (float16 -> float32)",
   "f (float32)",
   "g (float64)",
+  "tsn:/tsu:/tsm:/tss:/tdD/tdm (naive Timestamp / Date -> int64 nanoseconds)",
   "z/Z (Binary / LargeBinary -> RaggedArray[uint8])",
   "u/U (Utf8 / LargeUtf8 -> RaggedArray[uint8])",
   "+l/+L (List / LargeList -> RaggedArray)",
@@ -262,7 +275,7 @@ SUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
 
 UNSUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
   "d:p,s[,w] (Decimal128 / Decimal256)",
-  "tdD/tdm/tt*/ts*/ti* (Date / Time / Timestamp / Interval with calendar/timezone metadata)",
+  "ts*:<tz>/tt*/ti* (Timezone-aware Timestamp / Time / Interval)",
   "vu/vz (Utf8View / BinaryView)",
   "+w:n (FixedSizeList)",
   "+m (Map)",
@@ -702,6 +715,8 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
   if fmt in ARROW_TO_DTYPE:
     dt = ARROW_TO_DTYPE[fmt]
     return np.empty(0, dtype=np.float32 if dt == np.dtype(np.float16) else dt)
+  if fmt in ARROW_TEMPORAL_NS:
+    return np.empty(0, dtype=np.int64)
   if fmt in (b"z", b"Z", b"u", b"U"):
     off_dt = np.int64 if fmt in (b"Z", b"U") else np.int32
     return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt))
@@ -752,6 +767,20 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
       if dt == np.dtype(np.float16):
         data = data.astype(np.float32)
     valid = _extract_validity(arr, owner)
+    return MaskedArray(data, valid) if valid is not None else data
+
+  # 1b. Naive timestamps & dates -> int64 nanoseconds (zero-copy for tsn:)
+  if fmt in ARROW_TEMPORAL_NS:
+    if arr.n_buffers < 2:
+      raise ValueError(f"Arrow temporal array ({fmt.decode()}) requires 2 buffers")
+    storage_dt, scale = ARROW_TEMPORAL_NS[fmt]
+    raw_t = _zero_copy_1d(arr.buffers[1], length, storage_dt, owner, offset_elems=offset)
+    valid = _extract_validity(arr, owner)
+    if scale != 1 or storage_dt != np.dtype(np.int64):
+      safe = np.where(valid, raw_t.astype(np.int64), np.int64(0)) if valid is not None else raw_t.astype(np.int64)
+      data = np.ascontiguousarray(safe * np.int64(scale))
+    else:
+      data = raw_t
     return MaskedArray(data, valid) if valid is not None else data
 
   # 2. Variable-length Binary / Utf8 (32-bit or 64-bit offsets) -> RaggedArray[uint8]

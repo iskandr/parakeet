@@ -210,7 +210,7 @@ for papers, talks, and lineage.
 
 | Section | What is inside | Start here |
 |---|---|---|
-| **Guide** (how to use Parakeet) | Quickstart, Python subset & OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, GPUs, tuning, debugging | [Quickstart](quickstart.md) · [Python subset, types & OOP](language.md) |
+| **Guide** (how to use Parakeet) | Quickstart, Python subset & OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, porting guide, GPUs, tuning, debugging | [Quickstart](quickstart.md) · [Porting code](porting.md) · [Python subset &amp; OOP](language.md) |
 | **Examples** | Multi-style kernel gallery, nanoGPT training, bioinformatics & structural biology, diverse algorithms | [Kernel gallery](gallery.md) · [Train nanoGPT](gallery/nanogpt.md) · [Bioinformatics](bioinformatics.md) |
 | **Benchmarks** | 24-core EPYC, 32-core CPU, M1 Pro, and NVIDIA A100 runtime + compile-vs-runtime Pareto charts | [Release benchmarks](release-benchmarks.md) |
 | **Compiler** (how it works) | 8-operator IR & tiling, algebraic optimization laws, rewrite catalog, 12-pass pipeline, design scope | [Operators & tiling](primitives.md) · [Algebraic optimization](algebra.md) · [Compiler pipeline](internals.md) |

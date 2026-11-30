@@ -50,6 +50,7 @@ from ..syntax.ir import (
   ArrayResult,
   Assign,
   Break,
+  Check,
   Const,
   Continue,
   Expr,
@@ -239,7 +240,7 @@ _EXCEPTIONS = {
   n: getattr(builtins, n)
   for n in (
     "ValueError TypeError IndexError ZeroDivisionError AssertionError RuntimeError "
-    "ArithmeticError OverflowError KeyError NotImplementedError FloatingPointError"
+    "ArithmeticError AttributeError OverflowError KeyError NotImplementedError FloatingPointError"
   ).split()
 }
 
@@ -882,8 +883,11 @@ class Elaborator(ArrayMixin):
       return Partial(self.lift(obj.__func__), (self.lift(obj.__self__),), {})
     if hasattr(obj, "__parakeet_fn__"):
       obj = obj.__parakeet_fn__
-    if isinstance(obj, pytypes.FunctionType) and obj in STAGED:
-      return obj
+    if isinstance(obj, pytypes.FunctionType):
+      from .. import lib
+
+      if obj in STAGED or lib.lookup(obj) is not None:
+        return obj
     if isinstance(obj, (np.ndarray, bytes, bytearray, memoryview, mmap.mmap, pytypes.FunctionType, list)):
       return self.implicit_value(("const", id(obj)), lambda o=obj: o, obj)
     return obj
@@ -1612,6 +1616,18 @@ class Elaborator(ArrayMixin):
         self.vec_setitem(obj, index, v, target)
       elif isinstance(obj, FixedListVal):
         self.fixed_list_setitem(obj, index, v, target)
+      elif (rec := record_type(obj)) is not None and isinstance(target.value, ast.Name):
+        if rec.cls is dict and isinstance(index, str):
+          updated = dict(obj)
+          updated[index] = v
+          self.bind(target.value.id, updated)
+        else:
+          setter = inspect.getattr_static(rec.cls, "_pk_setitem", _MISSING)
+          if isinstance(setter, pytypes.FunctionType):
+            updated = self.call_user(self.lift(setter), [obj, index, v], {}, target)
+            self.bind(target.value.id, updated)
+          else:
+            raise self.error(TypeInferenceError, f"{describe(obj)} does not support item assignment", target)
       else:
         raise self.error(TypeInferenceError, f"{describe(obj)} does not support item assignment", target)
     elif isinstance(target, ast.Attribute):
@@ -2497,13 +2513,22 @@ class Elaborator(ArrayMixin):
   # ---- loops ----------------------------------------------------------------
 
   def begin_loop(self, node: ast.AST, names: frozenset[str]) -> LoopCtx:
+    from .source import subscript_assigned_names
+
     fr = self.frame
     ctx = LoopCtx(node, self.scope, self.block, self.new_scope("loop"))
     outside = fr.src.loads_outside(node) | {
       n.id for stmt in node.orelse for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
     }
+    # Carry record / dict variables whose subscripts are functionally rebound (e.g. d["k"] = v, df["c"] = expr)
+    sub_names = {
+      n
+      for n in subscript_assigned_names(node.body)
+      if record_type(fr.env.get(n, _MISSING)) is not None  # type: ignore[attr-defined]
+    }
+    all_names = names | sub_names
     post = []
-    for name in sorted(names):
+    for name in sorted(all_names):
       v = fr.env.get(name, _MISSING)
       if v is _MISSING or isinstance(v, Undefined):
         if name in outside:
@@ -4400,6 +4425,17 @@ class Elaborator(ArrayMixin):
         return Partial(self.lift(raw_attr), (obj,), {})
       if raw_attr is not _MISSING and not hasattr(raw_attr, "__get__"):
         return self.lift(raw_attr)
+      if not (name.startswith("__") and name.endswith("__")):
+        raw_ga = inspect.getattr_static(record.cls, "__getattr__", _MISSING)
+        if isinstance(raw_ga, pytypes.FunctionType):
+          pos = len(self.block)
+          res = self.call_user(self.lift(raw_ga), [obj, name], {}, node)
+          if res is None and len(self.block) > pos and isinstance(self.block[-1], Check):
+            chk = self.block[-1]
+            if isinstance(chk.cond, Const) and not chk.cond.value and chk.err.exc == "AttributeError":
+              del self.block[pos:]
+              raise self.error(TypeInferenceError, chk.err.fmt or f"unsupported record attribute {name!r}", node)
+          return res
     if isinstance(obj, dict):
       if name in ("get", "keys", "values", "items"):
         return BoundMethod(obj, name)
@@ -4550,6 +4586,20 @@ class Elaborator(ArrayMixin):
       b = self.as_array(b) if isinstance(b, tuple) else b
     return self.apply_ufunc(prims.UFUNCS[op], [a, b], python=True, symbol=_SYMBOL[op])
 
+  def _try_dunder_array(self, v):
+    rec = record_type(v)
+    if rec is not None and rec.cls is not dict:
+      raw = inspect.getattr_static(rec.cls, "__array__", _MISSING)
+      if isinstance(raw, pytypes.FunctionType):
+        out = self.call_user(self.lift(raw), [v], {}, None)
+        if not isinstance(out, (Expr, ArrayVal, RangeVal, tuple)):
+          raise self.error(
+            TypeInferenceError,
+            f"{rec.cls.__name__}.__array__() must return an array or scalar, got {describe(out)}",
+          )
+        return out
+    return None
+
   def operand(self, v, symbol: str = ""):
     """Scalar expression or array for use in an element-wise operation."""
     if isinstance(v, (Expr, ArrayVal)):
@@ -4558,6 +4608,9 @@ class Elaborator(ArrayMixin):
       return self.range_array(v)
     if isinstance(v, tuple):
       return self.as_array(v)
+    coerced = self._try_dunder_array(v)
+    if coerced is not None:
+      return self.operand(coerced, symbol)
     what = f"operand of '{symbol}'" if symbol else "operand"
     raise self.error(TypeInferenceError, f"unsupported {what}: {describe(v)}")
 
@@ -5863,6 +5916,9 @@ class Elaborator(ArrayMixin):
       return lib.array_literal(self, list(v))
     if isinstance(v, RangeVal):
       return self.range_array(v)
+    coerced = self._try_dunder_array(v)
+    if coerced is not None:
+      return self.as_array(coerced, what)
     raise self.error(TypeInferenceError, f"{what} must be an array, got {describe(v)}")
 
   def range_array(self, r: RangeVal) -> ArrayVal:
