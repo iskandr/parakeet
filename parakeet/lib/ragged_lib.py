@@ -770,11 +770,12 @@ def varlen_flash_attention(el, q, k, v, cu_seqlens=None, *, cu_seqlens_kv=None, 
 
 def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
   """Law 2 ``D_i``-recomputed varlen FlashAttention backward: zero ``T^2`` memory, zero atomics."""
+  from ..transforms.ad_builders import emit_flash_dkv_pair, emit_flash_dq_pair, emit_row_dot
+
   q3, k3, v3 = node.inputs
   off_q, off_kv, q_seg, fwd_out, lse, sc, is_causal, win = node.info
-  tape.stale(el, node, q3)
-  tape.stale(el, node, k3)
-  tape.stale(el, node, v3)
+  for arr in (q3, k3, v3):
+    tape.stale(el, node, arr)
   g = el.as_concrete(el.cast_array(g, q3.elt))
   elt = q3.elt
   total_q, H, K_dim = q3.shape
@@ -785,27 +786,7 @@ def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
   need_v = tape.is_active(el, v3)
 
   # Step 1: D[qi, h] = sum_d dO[qi, h, d] * O[qi, h, d]
-  d_vec = el.alloc_array(elt, (total_q, H), label="vfa_D")
-
-  def compute_d(idx):
-    qi, h = idx
-    acc = Var("d_acc", elt)
-    el.mutables.add(acc.uid)
-    el.emit(Assign(acc, Const(0.0, elt)))
-    d = Var("d", I)
-    el.nonneg.add(d.uid)
-    dsc = el.new_scope("loop")
-    db: list = []
-    with el.in_block(db, dsc, loop=True):
-      el.emit(
-        Assign(
-          acc, ops.prim("add", (acc, ops.prim("mul", (el.elem(g, (qi, h, d)), el.elem(fwd_out, (qi, h, d))), elt)), elt)
-        )
-      )
-    el.emit(ForRange(d, ZERO, D_dim, ONE, db, dsc))
-    el.emit(Store(d_vec.buf, el.index_expr(d_vec, (qi, h)), acc))
-
-  el.index_map((total_q, H), compute_d, ordered=False)
+  d_vec = emit_row_dot(el, g, fwd_out)
 
   # Step 2: Atomic-free dQ parallel over (total_q, H)
   if need_q:
@@ -835,52 +816,7 @@ def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
         ksc = el.new_scope("loop")
         kb: list = []
         with el.in_block(kb, ksc, loop=True):
-          dot = Var("dot", elt)
-          el.mutables.add(dot.uid)
-          el.emit(Assign(dot, Const(0.0, elt)))
-          c = Var("c", I)
-          el.nonneg.add(c.uid)
-          csc = el.new_scope("loop")
-          cb: list = []
-          with el.in_block(cb, csc, loop=True):
-            el.emit(
-              Assign(
-                dot,
-                ops.prim("add", (dot, ops.prim("mul", (el.elem(q3, (qi, h, c)), el.elem(k3, (kj, h, c))), elt)), elt),
-              )
-            )
-          el.emit(ForRange(c, ZERO, K_dim, ONE, cb, csc))
-          p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (ops.prim("mul", (dot, sc), elt), lse_i), elt),), elt), "p")
-          dp = Var("dp", elt)
-          el.mutables.add(dp.uid)
-          el.emit(Assign(dp, Const(0.0, elt)))
-          d = Var("d", I)
-          el.nonneg.add(d.uid)
-          dsc = el.new_scope("loop")
-          db: list = []
-          with el.in_block(db, dsc, loop=True):
-            el.emit(
-              Assign(
-                dp,
-                ops.prim("add", (dp, ops.prim("mul", (el.elem(g, (qi, h, d)), el.elem(v3, (kj, h, d))), elt)), elt),
-              )
-            )
-          el.emit(ForRange(d, ZERO, D_dim, ONE, db, dsc))
-          ds = el.tmp(ops.prim("mul", (ops.prim("mul", (p_ij, ops.prim("sub", (dp, d_i), elt)), elt), sc), elt), "ds")
-          c2 = Var("c2", I)
-          el.nonneg.add(c2.uid)
-          c2sc = el.new_scope("loop")
-          c2b: list = []
-          with el.in_block(c2b, c2sc, loop=True):
-            qpos = el.index_expr(dq, (qi, h, c2))
-            el.emit(
-              Store(
-                dq.buf,
-                qpos,
-                ops.prim("add", (Load(dq.buf, qpos), ops.prim("mul", (ds, el.elem(k3, (kj, h, c2))), elt)), elt),
-              )
-            )
-          el.emit(ForRange(c2, ZERO, K_dim, ONE, c2b, c2sc))
+          emit_flash_dq_pair(el, q3, k3, v3, g, dq, (qi, h), (kj, h), lse_i, d_i, sc, K_dim, D_dim, elt)
         el.emit(ForRange(kj, lo, hi, ONE, kb, ksc))
       el.emit(If(cmp("ge", b, ZERO), vb_q, []))
 
@@ -902,7 +838,6 @@ def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
         qe = el.tmp(cast(el.elem(off_q, (iadd(b, ONE),)), I), "qe")
         ks = el.tmp(cast(el.elem(off_kv, (b,)), I), "ks")
         kloc = el.tmp(isub(kj, ks), "kloc")
-        # Invert causal & window bounds: qi_local >= kloc (if causal), kloc <= qi_local <= kloc + win (if causal+win), etc.
         qlo, qhi = qs, qe
         if is_causal:
           qlo = el.tmp(imax(qlo, iadd(qs, kloc)), "qlo")
@@ -916,70 +851,7 @@ def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
         qsc = el.new_scope("loop")
         qb: list = []
         with el.in_block(qb, qsc, loop=True):
-          dot = Var("dot", elt)
-          el.mutables.add(dot.uid)
-          el.emit(Assign(dot, Const(0.0, elt)))
-          c = Var("c", I)
-          el.nonneg.add(c.uid)
-          csc = el.new_scope("loop")
-          cb: list = []
-          with el.in_block(cb, csc, loop=True):
-            el.emit(
-              Assign(
-                dot,
-                ops.prim("add", (dot, ops.prim("mul", (el.elem(q3, (qi, h, c)), el.elem(k3, (kj, h, c))), elt)), elt),
-              )
-            )
-          el.emit(ForRange(c, ZERO, K_dim, ONE, cb, csc))
-          lse_i = el.elem(lse, (qi, h))
-          p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (ops.prim("mul", (dot, sc), elt), lse_i), elt),), elt), "p")
-          if dv is not None:
-            d = Var("d", I)
-            el.nonneg.add(d.uid)
-            dsc = el.new_scope("loop")
-            db: list = []
-            with el.in_block(db, dsc, loop=True):
-              vpos = el.index_expr(dv, (kj, h, d))
-              el.emit(
-                Store(
-                  dv.buf,
-                  vpos,
-                  ops.prim("add", (Load(dv.buf, vpos), ops.prim("mul", (p_ij, el.elem(g, (qi, h, d))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(d, ZERO, D_dim, ONE, db, dsc))
-          if dk is not None:
-            dp = Var("dp", elt)
-            el.mutables.add(dp.uid)
-            el.emit(Assign(dp, Const(0.0, elt)))
-            d2 = Var("d2", I)
-            el.nonneg.add(d2.uid)
-            d2sc = el.new_scope("loop")
-            d2b: list = []
-            with el.in_block(d2b, d2sc, loop=True):
-              el.emit(
-                Assign(
-                  dp,
-                  ops.prim("add", (dp, ops.prim("mul", (el.elem(g, (qi, h, d2)), el.elem(v3, (kj, h, d2))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(d2, ZERO, D_dim, ONE, d2b, d2sc))
-            d_i = el.elem(d_vec, (qi, h))
-            ds = el.tmp(ops.prim("mul", (ops.prim("mul", (p_ij, ops.prim("sub", (dp, d_i), elt)), elt), sc), elt), "ds")
-            c2 = Var("c2", I)
-            el.nonneg.add(c2.uid)
-            c2sc = el.new_scope("loop")
-            c2b: list = []
-            with el.in_block(c2b, c2sc, loop=True):
-              kpos = el.index_expr(dk, (kj, h, c2))
-              el.emit(
-                Store(
-                  dk.buf,
-                  kpos,
-                  ops.prim("add", (Load(dk.buf, kpos), ops.prim("mul", (ds, el.elem(q3, (qi, h, c2))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(c2, ZERO, K_dim, ONE, c2b, c2sc))
+          emit_flash_dkv_pair(el, q3, k3, v3, g, lse, d_vec, dk, dv, (qi, h), (kj, h), sc, K_dim, D_dim, elt)
         el.emit(ForRange(qi, qlo, qhi, ONE, qb, qsc))
       el.emit(If(cmp("ge", b, ZERO), vb_kv, []))
 

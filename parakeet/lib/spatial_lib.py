@@ -524,11 +524,12 @@ def block_sparse_attention(el, q, k, v, block_mask, *, scale=None, causal=False,
 
 def _block_sparse_attention_vjp(tape, el, node, g: ArrayVal) -> None:
   """Law 2 ``D_i``-recomputed CSR/CSC block-sparse FlashAttention backward (zero atomics)."""
+  from ..transforms.ad_builders import emit_flash_dkv_pair, emit_flash_dq_pair, emit_row_dot
+
   q3, k3, v3 = node.inputs
   row_ptr, col_idx, col_ptr, row_idx, bq, bk, fwd_out, lse, sc, is_causal, mask_arr = node.info
-  tape.stale(el, node, q3)
-  tape.stale(el, node, k3)
-  tape.stale(el, node, v3)
+  for arr in (q3, k3, v3):
+    tape.stale(el, node, arr)
   g = el.as_concrete(el.cast_array(g, q3.elt))
   elt = q3.elt
   B_flat, M, K_dim = q3.shape
@@ -541,27 +542,7 @@ def _block_sparse_attention_vjp(tape, el, node, g: ArrayVal) -> None:
   need_v = tape.is_active(el, v3)
 
   # D[b, qi] = sum_d dO[b, qi, d] * O[b, qi, d]
-  d_vec = el.alloc_array(elt, (B_flat, M), label="bsa_D")
-
-  def compute_d(idx):
-    b, qi = idx
-    acc = Var("d_acc", elt)
-    el.mutables.add(acc.uid)
-    el.emit(Assign(acc, Const(0.0, elt)))
-    d = Var("d", I)
-    el.nonneg.add(d.uid)
-    dsc = el.new_scope("loop")
-    db: list = []
-    with el.in_block(db, dsc, loop=True):
-      el.emit(
-        Assign(
-          acc, ops.prim("add", (acc, ops.prim("mul", (el.elem(g, (b, qi, d)), el.elem(fwd_out, (b, qi, d))), elt)), elt)
-        )
-      )
-    el.emit(ForRange(d, ZERO, D_dim, ONE, db, dsc))
-    el.emit(Store(d_vec.buf, el.index_expr(d_vec, (b, qi)), acc))
-
-  el.index_map((B_flat, M), compute_d, ordered=False)
+  d_vec = emit_row_dot(el, g, fwd_out)
 
   # Atomic-free dQ iterating CSR row_ptr[qb] .. row_ptr[qb + 1]
   if need_q:
@@ -591,52 +572,7 @@ def _block_sparse_attention_vjp(tape, el, node, g: ArrayVal) -> None:
         with el.in_block(kbody, ksc, loop=True):
           inner: list = []
           with el.in_block(inner):
-            dot = Var("dot", elt)
-            el.mutables.add(dot.uid)
-            el.emit(Assign(dot, Const(0.0, elt)))
-            c = Var("c", I)
-            el.nonneg.add(c.uid)
-            csc = el.new_scope("loop")
-            cb: list = []
-            with el.in_block(cb, csc, loop=True):
-              el.emit(
-                Assign(
-                  dot,
-                  ops.prim("add", (dot, ops.prim("mul", (el.elem(q3, (b, qi, c)), el.elem(k3, (b, kj, c))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(c, ZERO, K_dim, ONE, cb, csc))
-            p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (ops.prim("mul", (dot, sc), elt), lse_i), elt),), elt), "p")
-            dp = Var("dp", elt)
-            el.mutables.add(dp.uid)
-            el.emit(Assign(dp, Const(0.0, elt)))
-            d = Var("d", I)
-            el.nonneg.add(d.uid)
-            dsc = el.new_scope("loop")
-            db: list = []
-            with el.in_block(db, dsc, loop=True):
-              el.emit(
-                Assign(
-                  dp,
-                  ops.prim("add", (dp, ops.prim("mul", (el.elem(g, (b, qi, d)), el.elem(v3, (b, kj, d))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(d, ZERO, D_dim, ONE, db, dsc))
-            ds = el.tmp(ops.prim("mul", (ops.prim("mul", (p_ij, ops.prim("sub", (dp, d_i), elt)), elt), sc), elt), "ds")
-            c2 = Var("c2", I)
-            el.nonneg.add(c2.uid)
-            c2sc = el.new_scope("loop")
-            c2b: list = []
-            with el.in_block(c2b, c2sc, loop=True):
-              qpos = el.index_expr(dq, (b, qi, c2))
-              el.emit(
-                Store(
-                  dq.buf,
-                  qpos,
-                  ops.prim("add", (Load(dq.buf, qpos), ops.prim("mul", (ds, el.elem(k3, (b, kj, c2))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(c2, ZERO, K_dim, ONE, c2b, c2sc))
+            emit_flash_dq_pair(el, q3, k3, v3, g, dq, (b, qi), (b, kj), lse_i, d_i, sc, K_dim, D_dim, elt)
           if mask_arr is not None:
             el.emit(If(cast(el.elem(mask_arr, (qi, kj)), Bool), inner, []))
           else:
@@ -674,74 +610,7 @@ def _block_sparse_attention_vjp(tape, el, node, g: ArrayVal) -> None:
         with el.in_block(qbody, qsc, loop=True):
           inner: list = []
           with el.in_block(inner):
-            dot = Var("dot", elt)
-            el.mutables.add(dot.uid)
-            el.emit(Assign(dot, Const(0.0, elt)))
-            c = Var("c", I)
-            el.nonneg.add(c.uid)
-            csc = el.new_scope("loop")
-            cb: list = []
-            with el.in_block(cb, csc, loop=True):
-              el.emit(
-                Assign(
-                  dot,
-                  ops.prim("add", (dot, ops.prim("mul", (el.elem(q3, (b, qi, c)), el.elem(k3, (b, kj, c))), elt)), elt),
-                )
-              )
-            el.emit(ForRange(c, ZERO, K_dim, ONE, cb, csc))
-            lse_i = el.elem(lse, (b, qi))
-            p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (ops.prim("mul", (dot, sc), elt), lse_i), elt),), elt), "p")
-            if dv is not None:
-              d = Var("d", I)
-              el.nonneg.add(d.uid)
-              dsc = el.new_scope("loop")
-              db: list = []
-              with el.in_block(db, dsc, loop=True):
-                vpos = el.index_expr(dv, (b, kj, d))
-                el.emit(
-                  Store(
-                    dv.buf,
-                    vpos,
-                    ops.prim("add", (Load(dv.buf, vpos), ops.prim("mul", (p_ij, el.elem(g, (b, qi, d))), elt)), elt),
-                  )
-                )
-              el.emit(ForRange(d, ZERO, D_dim, ONE, db, dsc))
-            if dk is not None:
-              dp = Var("dp", elt)
-              el.mutables.add(dp.uid)
-              el.emit(Assign(dp, Const(0.0, elt)))
-              d2 = Var("d2", I)
-              el.nonneg.add(d2.uid)
-              d2sc = el.new_scope("loop")
-              d2b: list = []
-              with el.in_block(d2b, d2sc, loop=True):
-                el.emit(
-                  Assign(
-                    dp,
-                    ops.prim(
-                      "add", (dp, ops.prim("mul", (el.elem(g, (b, qi, d2)), el.elem(v3, (b, kj, d2))), elt)), elt
-                    ),
-                  )
-                )
-              el.emit(ForRange(d2, ZERO, D_dim, ONE, d2b, d2sc))
-              d_i = el.elem(d_vec, (b, qi))
-              ds = el.tmp(
-                ops.prim("mul", (ops.prim("mul", (p_ij, ops.prim("sub", (dp, d_i), elt)), elt), sc), elt), "ds"
-              )
-              c2 = Var("c2", I)
-              el.nonneg.add(c2.uid)
-              c2sc = el.new_scope("loop")
-              c2b: list = []
-              with el.in_block(c2b, c2sc, loop=True):
-                kpos = el.index_expr(dk, (b, kj, c2))
-                el.emit(
-                  Store(
-                    dk.buf,
-                    kpos,
-                    ops.prim("add", (Load(dk.buf, kpos), ops.prim("mul", (ds, el.elem(q3, (b, qi, c2))), elt)), elt),
-                  )
-                )
-              el.emit(ForRange(c2, ZERO, K_dim, ONE, c2b, c2sc))
+            emit_flash_dkv_pair(el, q3, k3, v3, g, lse, d_vec, dk, dv, (b, qi), (b, kj), sc, K_dim, D_dim, elt)
           if mask_arr is not None:
             el.emit(If(cast(el.elem(mask_arr, (qi, kj)), Bool), inner, []))
           else:
@@ -754,3 +623,283 @@ def _block_sparse_attention_vjp(tape, el, node, g: ArrayVal) -> None:
       tape.add(el, k3, dk)
     if dv is not None:
       tape.add(el, v3, dv)
+
+
+# ---------------------------------------------------------------------------
+# 4. 3D distance-biased Invariant Point Attention (AlphaFold2/3 IPA / SE(3))
+# ---------------------------------------------------------------------------
+
+
+def emit_ipa_attention(
+  el,
+  q: ArrayVal,
+  k: ArrayVal,
+  v: ArrayVal,
+  coords_q: ArrayVal,
+  coords_k: ArrayVal,
+  gamma: Expr,
+  *,
+  scale: Expr | None = None,
+  bias: ArrayVal | None = None,
+) -> ArrayVal:
+  """Emit 1-pass Law 1 SRAM-tiled 3D distance-biased IPA attention + Law 2 AD node."""
+  from ..syntax.ir import IndexTile, MonoidalTilePlan, ReleaseScope, Scope, Stmt, TileStage
+  from ..transforms.ad_builders import emit_stage_dot
+  from ..transforms.algebraic_vjp import (
+    _bwd_ipa_attn,
+    _inline_stage,
+    _stage_from_array,
+    _stage_from_broadcast_array,
+  )
+  from ..transforms.autodiff import Node
+  from ..transforms.lowering import row_major_index
+
+  if q.rank < 2 or k.rank != q.rank or v.rank != q.rank:
+    raise el.error(TypeInferenceError, "ipa_attention() requires q, k, v with matching rank >= 2")
+  if coords_q.rank < 2 or coords_k.rank < 2 or coords_q.rank > q.rank or coords_k.rank > k.rank:
+    raise el.error(TypeInferenceError, "ipa_attention() coords_q/coords_k must have rank in [2, q.rank]")
+  elt = q.elt.strong
+  if elt.kind != "f":
+    raise el.error(TypeInferenceError, "ipa_attention() requires floating-point inputs")
+  batch_shape = q.shape[:-2]
+  m_dim, k_dim = q.shape[-2], q.shape[-1]
+  n_dim, d_dim = k.shape[-2], v.shape[-1]
+  c_dim = coords_q.shape[-1]
+
+  for bq_d, bk_d, bv_d in zip(batch_shape, k.shape[:-2], v.shape[:-2]):
+    el.check(cmp("eq", bk_d, bq_d), "ValueError", "q and k batch dimensions must match")
+    el.check(cmp("eq", bv_d, bq_d), "ValueError", "q and v batch dimensions must match")
+  el.check(cmp("eq", k.shape[-1], k_dim), "ValueError", "q and k feature dimensions must match")
+  el.check(cmp("eq", v.shape[-2], n_dim), "ValueError", "k and v sequence lengths must match")
+  el.check(cmp("eq", coords_q.shape[-2], m_dim), "ValueError", "coords_q length must match q")
+  el.check(cmp("eq", coords_k.shape[-2], n_dim), "ValueError", "coords_k length must match k")
+  el.check(cmp("eq", coords_k.shape[-1], c_dim), "ValueError", "coords_q and coords_k coordinate dims must match")
+
+  if k.elt.strong is not elt:
+    k = el.cast_array(k, elt)
+  if v.elt.strong is not elt:
+    v = el.cast_array(v, elt)
+  if coords_q.elt.strong is not elt:
+    coords_q = el.cast_array(coords_q, elt)
+  if coords_k.elt.strong is not elt:
+    coords_k = el.cast_array(coords_k, elt)
+  if bias is not None and bias.elt.strong is not elt:
+    bias = el.cast_array(bias, elt)
+
+  q_c = el.as_concrete(q) if q.buf is None else q
+  k_c = el.as_concrete(k) if k.buf is None else k
+  v_c = el.as_concrete(v) if v.buf is None else v
+  xq_c = el.as_concrete(coords_q) if coords_q.buf is None else coords_q
+  xk_c = el.as_concrete(coords_k) if coords_k.buf is None else coords_k
+  b_c = None if bias is None else (el.as_concrete(bias) if bias.buf is None else bias)
+
+  scale_c = (
+    cast(scale, elt)
+    if scale is not None
+    else ops.select(
+      cmp("gt", k_dim, ZERO),
+      ops.prim("div", (Const(1.0, elt), ops.prim("sqrt", (cast(k_dim, elt),), elt)), elt),
+      Const(0.0, elt),
+    )
+  )
+  gamma_c = cast(gamma, elt)
+
+  tape = el.tape
+  if tape is not None and not tape.muted:
+    if tape.is_active(el, gamma_c):
+      raise el.error(UnsupportedError, "differentiating ipa_attention() with respect to gamma is not supported")
+    if scale is not None and tape.is_active(el, scale_c):
+      raise el.error(UnsupportedError, "differentiating ipa_attention() with respect to scale is not supported")
+  want_ad = (
+    tape is not None
+    and not tape.muted
+    and any(tape.is_active(el, x) for x in (q, k, v, coords_q, coords_k, *((bias,) if bias is not None else ())))
+  )
+
+  o_arr = el.alloc_array(elt, (*batch_shape, m_dim, d_dim), zero=False, label="ipa_o")
+  lse_arr = el.alloc_array(elt, (*batch_shape, m_dim), zero=False, label="ipa_lse") if want_ad else None
+
+  shape = (*batch_shape, m_dim)
+  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
+  origin = tuple(Var("io", I) for _ in shape)
+  extent = tuple(Var("ie", I) for _ in shape)
+  b_vars = origin[:-1]
+  i_var = origin[-1]
+
+  q_st = _stage_from_array(el, q_c, b_vars, "iq")
+  k_st = _stage_from_array(el, k_c, b_vars, "ik")
+  v_st = _stage_from_array(el, v_c, b_vars, "iv")
+  xq_st = _stage_from_broadcast_array(el, xq_c, b_vars, batch_shape, "ixq")
+  xk_st = _stage_from_broadcast_array(el, xk_c, b_vars, batch_shape, "ixk")
+  bias_st = _stage_from_broadcast_array(el, b_c, b_vars, batch_shape, "ibias") if b_c is not None else None
+
+  body: list[Stmt] = []
+  scope = Scope("loop")
+  row_flat = row_major_index((*b_vars, i_var), shape)
+  o_row_base = Var("io_base", I)
+  body.append(Assign(o_row_base, imul(row_flat, d_dim)))
+  zero_c = Const(0.0, elt)
+  one_c = Const(1.0, elt)
+  d0 = Var("id0", I)
+  body.append(
+    ForRange(d0, ZERO, d_dim, ONE, [Store(o_arr.buf, iadd(o_row_base, d0), zero_c)], Scope("loop"), simd=True)
+  )
+
+  m_acc = Var("im_acc", elt)
+  l_acc = Var("il_acc", elt)
+  body.append(Assign(m_acc, Const(float("-inf"), elt)))
+  body.append(Assign(l_acc, zero_c))
+
+  j_lp = Var("ij", I)
+  j_blk: list[Stmt] = []
+  s_acc = emit_stage_dot(j_blk, k_dim, q_st, i_var, k_st, j_lp, elt, "is", _inline_stage)
+
+  c_lp = Var("ic", I)
+  sq_acc = Var("isq_acc", elt)
+  j_blk.append(Assign(sq_acc, zero_c))
+  c_blk: list[Stmt] = []
+  xqv = _inline_stage(xq_st, (i_var, c_lp), c_blk)
+  xkv = _inline_stage(xk_st, (j_lp, c_lp), c_blk)
+  cdf = Var("icdf", elt)
+  c_blk.append(Assign(cdf, ops.prim("sub", (xqv, xkv), elt)))
+  c_blk.append(Assign(sq_acc, ops.prim("add", (sq_acc, ops.prim("mul", (cdf, cdf), elt)), elt)))
+  j_blk.append(ForRange(c_lp, ZERO, c_dim, ONE, c_blk, Scope("loop"), simd=True, reduction=("add", [sq_acc])))
+
+  s_val: Expr = ops.prim("sub", (ops.prim("mul", (s_acc, scale_c), elt), ops.prim("mul", (gamma_c, sq_acc), elt)), elt)
+  if bias_st is not None:
+    bv = cast(_inline_stage(bias_st, (i_var, j_lp), j_blk), elt)
+    s_val = ops.prim("add", (s_val, bv), elt)
+  s_cur = Var("is_cur", elt)
+  j_blk.append(Assign(s_cur, s_val))
+
+  m_new = Var("im_new", elt)
+  alpha = Var("ialpha", elt)
+  beta = Var("ibeta", elt)
+  is_first = cmp("eq", j_lp, ZERO)
+  j_blk.append(Assign(m_new, ops.select(is_first, s_cur, ops.prim("max", (m_acc, s_cur), elt))))
+  j_blk.append(
+    Assign(alpha, ops.select(is_first, zero_c, ops.prim("exp", (ops.prim("sub", (m_acc, m_new), elt),), elt)))
+  )
+  j_blk.append(Assign(beta, ops.select(is_first, one_c, ops.prim("exp", (ops.prim("sub", (s_cur, m_new), elt),), elt))))
+  j_blk.append(Assign(l_acc, ops.prim("add", (ops.prim("mul", (l_acc, alpha), elt), beta), elt)))
+  j_blk.append(Assign(m_acc, m_new))
+
+  d_lp = Var("id", I)
+  d_blk: list[Stmt] = []
+  vv = _inline_stage(v_st, (j_lp, d_lp), d_blk)
+  o_pos = iadd(o_row_base, d_lp)
+  d_blk.append(
+    Store(
+      o_arr.buf,
+      o_pos,
+      ops.prim("add", (ops.prim("mul", (Load(o_arr.buf, o_pos), alpha), elt), ops.prim("mul", (beta, vv), elt)), elt),
+    )
+  )
+  j_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True))
+  body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
+
+  inv_l = Var("iinv_l", elt)
+  has_any = cmp("gt", l_acc, zero_c)
+  body.append(Assign(inv_l, ops.select(has_any, ops.prim("div", (one_c, l_acc), elt), zero_c)))
+  d_end = Var("id_end", I)
+  end_pos = iadd(o_row_base, d_end)
+  body.append(
+    ForRange(
+      d_end,
+      ZERO,
+      d_dim,
+      ONE,
+      [Store(o_arr.buf, end_pos, ops.prim("mul", (Load(o_arr.buf, end_pos), inv_l), elt))],
+      Scope("loop"),
+      simd=True,
+    )
+  )
+  out_bufs: dict[str, Var] = {"o": o_arr.buf}
+  if lse_arr is not None:
+    lse_val = ops.select(
+      has_any, ops.prim("add", (m_acc, ops.prim("log", (l_acc,), elt)), elt), Const(float("-inf"), elt)
+    )
+    body.append(Store(lse_arr.buf, row_flat, lse_val))
+    out_bufs["lse"] = lse_arr.buf
+  body.append(ReleaseScope(scope))
+
+  stages: dict[str, TileStage] = {"q": q_st, "k": k_st, "v": v_st, "xq": xq_st, "xk": xk_st}
+  if bias_st is not None:
+    stages["bias"] = bias_st
+  plan = MonoidalTilePlan(
+    kind="flash_monoid",
+    elt=elt,
+    batch_shape=batch_shape,
+    batch_index=b_vars,
+    m_dim=m_dim,
+    n_dim=n_dim,
+    k_dim=k_dim,
+    d_dim=d_dim,
+    stages=stages,
+    score_op="dot",
+    score_scale=scale_c,
+    out_bufs=out_bufs,
+    aux_exprs={"ipa_gamma": gamma_c, "ipa_c_dim": c_dim},
+    split_k=False,
+  )
+  el.emit(
+    IndexTile(
+      shape=shape,
+      tile_shape=tile_shape,
+      origin=origin,
+      extent=extent,
+      stages=[],
+      body=body,
+      scope=scope,
+      level="shared",
+      parallel=True,
+      loc=el.loc(),
+      monoidal_tile=plan,
+    )
+  )
+  el.record_store(o_arr)
+  if lse_arr is not None:
+    el.record_store(lse_arr)
+
+  if want_ad and tape is not None and lse_arr is not None:
+    act_q = tape.is_active(el, q)
+    act_k = tape.is_active(el, k)
+    act_v = tape.is_active(el, v)
+    act_xq = tape.is_active(el, coords_q)
+    act_xk = tape.is_active(el, coords_k)
+    act_b = bias is not None and tape.is_active(el, bias)
+    inps = (q, k, v, coords_q, coords_k) + ((bias,) if bias is not None else ())
+    node = Node(
+      "algebraic_vjp",
+      inps,
+      (
+        _bwd_ipa_attn,
+        (
+          q,
+          k,
+          v,
+          coords_q,
+          coords_k,
+          bias,
+          q_c,
+          k_c,
+          v_c,
+          xq_c,
+          xk_c,
+          b_c,
+          o_arr,
+          lse_arr,
+          scale_c,
+          gamma_c,
+          act_q,
+          act_k,
+          act_v,
+          act_xq,
+          act_xk,
+          act_b,
+        ),
+      ),
+    )
+    tape.record(el, node)
+    tape.register(el, node, o_arr)
+  return o_arr

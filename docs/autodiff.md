@@ -204,8 +204,31 @@ overwrites `out[idx] = v`) raises an `UnsupportedError` naming the line:
 UnsupportedError: cannot differentiate through cumprod() (line 12): its derivative is not implemented
 ```
 
+## How gradients compile to core `Index*` operators
+
+Parakeet has no separate "backward runtime". Both forward-mode (`par.jvp`) and
+reverse-mode (`par.grad` / `par.vjp`) emit the same core `Index*` IR operators
+as normal forward code, so derivatives flow through the full 12-pass
+optimization pipeline (fusion, cache tiling, vectorization, OpenMP / CUDA /
+Metal codegen):
+
+| Forward operation | Reverse-mode gradient IR |
+|---|---|
+| Elementwise ops, views, broadcasts, `par.map` | `IndexMap` (fuses directly with surrounding backward math) |
+| Reductions (`sum`, `mean`, `max`, `min`, `prod`) & `matmul` | `IndexMap` + `IndexReduce` (matmuls reuse tiled GEMM / BLAS) |
+| Gather `x[idx]` / `par.topk` / `FrozenHashTable.get` | `IndexScatter` (thread-privatized on CPU/GPU; exact linear transpose of gather) |
+| Scatter-add (`np.add.at`, `par.scatter_add`) | `IndexMap` gather (transpose of scatter-add) |
+| `cumsum` / 1-D `par.scan` / `par.fold` | Reverse `IndexScan` (`cumsum`) / reverse `ForRange` (direct for `scan`, `O(√N)`-checkpointed for `fold`) |
+| Attention, IPA attention, Cut Cross-Entropy | `IndexTile` with `MonoidalTilePlan` (`flash_monoid_bwd` / `cce_bwd`, zero `O(T²)` saved tensors) |
+
+For the longer-term roadmap to unify reverse and forward AD further via
+post-elaboration IR-level JVP + linear-IR transpose over the 8 core `Index*`
+operators, see [Issue #133](https://github.com/iskandr/parakeet/issues/133).
+
 Implementation modules:
+[`ad_builders.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/ad_builders.py),
 [`autodiff.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/autodiff.py),
+[`ad_loops.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/ad_loops.py),
 [`jvp.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/jvp.py),
 [`algebraic_vjp.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/algebraic_vjp.py).
 

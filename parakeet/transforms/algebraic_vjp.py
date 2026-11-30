@@ -55,6 +55,7 @@ from ..syntax.ir import (
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul
 from ..syntax.values import CHEAP_COST, ArrayVal
+from .ad_builders import emit_row_dot, emit_stage_axpy, emit_stage_axpy_pair, emit_stage_dot
 from .analysis import IndexFacts, TileInterval, tile_predicate_guards
 from .lowering import row_major_index
 
@@ -307,21 +308,6 @@ def _bwd_softmax(tape, el, node, g: ArrayVal) -> None:
   tape.add(el, x_val, dx)
 
 
-def _bwd_logsumexp(tape, el, node, g: ArrayVal) -> None:
-  """Closed-form logsumexp VJP: ``g * exp(x - lse)``."""
-  from .autodiff import UF
-
-  (x_val,) = node.inputs
-  lse_out, ax, kd = node.info[1]
-  tape.stale(el, node, x_val)
-  tape.stale(el, node, lse_out)
-  gb = g if (kd or not isinstance(g, ArrayVal)) else el.expand_dims(g, [ax])
-  lb = lse_out if kd else el.expand_dims(lse_out, [ax])
-  p = el.apply_ufunc(UF["exp"], [el.apply_ufunc(UF["sub"], [x_val, lb])])
-  dx = el.apply_ufunc(UF["mul"], [gb, p])
-  tape.add(el, x_val, dx)
-
-
 def _bwd_norm(tape, el, node, g: ArrayVal) -> None:
   """Single-pass closed-form LayerNorm / RMSNorm VJP avoiding the 9-node variance chain."""
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
@@ -408,7 +394,6 @@ def _stage_from_broadcast_array(
 def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   """Law 2 FlashAttention rematerialized backward (D_i form):
   reads only (Q, K, V[, B], O, m, l, dO) with zero N x N tensors saved."""
-  from ..lib.numpy_lib import _reduce_prim as reduce_plain
   from .autodiff import UF
 
   (
@@ -428,16 +413,9 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
     bias_sign,
     active_b,
   ) = node.info[1]
-  tape.stale(el, node, q_view)
-  tape.stale(el, node, k_view)
-  tape.stale(el, node, v_view)
-  tape.stale(el, node, o_out)
-  tape.stale(el, node, m_out)
-  tape.stale(el, node, l_out)
-  if mask_arr is not None:
-    tape.stale(el, node, mask_arr)
-  if bias_arr is not None:
-    tape.stale(el, node, bias_arr)
+  for arr in (q_view, k_view, v_view, o_out, m_out, l_out, mask_arr, bias_arr):
+    if arr is not None:
+      tape.stale(el, node, arr)
 
   elt: ScalarType = q_view.elt
   if g.buf is None or not g.contig:
@@ -464,11 +442,7 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
       m_out = el.as_concrete(m_out)
     if l_out.buf is None or not l_out.contig:
       l_out = el.as_concrete(l_out)
-  d_arr = el.as_concrete(
-    reduce_plain(
-      el, "add", el.apply_ufunc(UF["mul"], [g, o_out]), Const(o_out.rank - 1, I), Const(0, elt), "sum", False
-    )
-  )
+  d_arr = emit_row_dot(el, g, o_out)
 
   # Allocate dense zero-initialized gradients dQ, dK, dV (and optional dB)
   dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="dq")
@@ -479,10 +453,7 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   # Build IndexTile parallel over (*batch_shape,) on CPU (zero data races!),
   # with MonoidalTilePlan(kind="flash_monoid_bwd") for SRAM-tiled GPU execution!
   tile_shape_all = (*batch_shape, n_dim) if batch_shape else (n_dim,)
-  if batch_shape:
-    t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), None)
-  else:
-    t_shape = (n_dim,)
+  t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), None) if batch_shape else (n_dim,)
   origin = tuple(Var("fbo", I) for _ in tile_shape_all)
   extent = tuple(Var("fbe", I) for _ in tile_shape_all)
   b_vars = origin[:-1] if batch_shape else ()
@@ -550,16 +521,7 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   i_lp = Var("fbi", I)
   i_blk: list[Stmt] = []
 
-  # s_ij = dot(Q[i], K[j])
-  s_acc = Var("fbs", elt)
-  i_blk.append(Assign(s_acc, zero_c))
-  k_lp = Var("fbk", I)
-  k_blk: list[Stmt] = []
-  qv = _inline_stage(q_st, (i_lp, k_lp), k_blk)
-  kv = _inline_stage(k_st, (j_lp, k_lp), k_blk)
-  k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, ops.prim("mul", (qv, kv), elt)), elt)))
-  i_blk.append(ForRange(k_lp, ZERO, k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [s_acc])))
-
+  s_acc = emit_stage_dot(i_blk, k_dim, q_st, i_lp, k_st, j_lp, elt, "fbs", _inline_stage)
   s_scaled: Expr = ops.prim("mul", (s_acc, scale_c), elt) if scale_c is not None else s_acc
   if bias_st is not None:
     bv = cast(_inline_stage(bias_st, (i_lp, j_lp), i_blk), elt)
@@ -595,16 +557,7 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   p_ij = Var("fbp", elt)
   i_blk.append(Assign(p_ij, ops.prim("exp", (ops.prim("sub", (s_eff, lse_i), elt),), elt)))
 
-  # dp_ij = dot(dO[i], V[j])
-  dp_acc = Var("fbdp", elt)
-  i_blk.append(Assign(dp_acc, zero_c))
-  d_lp = Var("fbd", I)
-  d_blk: list[Stmt] = []
-  dov = _inline_stage(do_st, (i_lp, d_lp), d_blk)
-  vv = _inline_stage(v_st, (j_lp, d_lp), d_blk)
-  d_blk.append(Assign(dp_acc, ops.prim("add", (dp_acc, ops.prim("mul", (dov, vv), elt)), elt)))
-  i_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True, reduction=("add", [dp_acc])))
-
+  dp_acc = emit_stage_dot(i_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, "fbdp", _inline_stage)
   ds_unscaled: Expr = ops.prim("mul", (p_ij, ops.prim("sub", (dp_acc, d_i), elt)), elt)
   if cond_v is not None:
     ds_unscaled = ops.select(cond_v, ds_unscaled, zero_c)
@@ -618,40 +571,27 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   ds_ij = Var("fbds", elt)
   i_blk.append(Assign(ds_ij, ds_raw))
 
-  # dV[j, d] += p_ij * dO[i, d]
   if active_v:
-    dv_base = Var("dv_b", I)
-    i_blk.append(Assign(dv_base, imul(row_j, d_dim)))
-    dv_d = Var("dvd", I)
-    dv_blk: list[Stmt] = []
-    dov2 = _inline_stage(do_st, (i_lp, dv_d), dv_blk)
-    dv_pos = iadd(dv_base, dv_d)
-    dv_blk.append(
-      Store(dv_arr.buf, dv_pos, ops.prim("add", (Load(dv_arr.buf, dv_pos), ops.prim("mul", (p_ij, dov2), elt)), elt))
-    )
-    i_blk.append(ForRange(dv_d, ZERO, d_dim, ONE, dv_blk, Scope("loop"), simd=True))
-
-  # dK[j, k] += ds_ij * Q[i, k]  and  dQ[i, k] += ds_ij * K[j, k]
+    emit_stage_axpy(i_blk, d_dim, dv_arr, row_j, do_st, i_lp, p_ij, elt, "dv", _inline_stage)
   if active_k or active_q:
-    dk_base = Var("dk_b", I)
-    dq_base = Var("dq_b", I)
-    i_blk.append(Assign(dk_base, imul(row_j, k_dim)))
-    i_blk.append(Assign(dq_base, imul(row_i, k_dim)))
-    dk_k = Var("dkk", I)
-    dk_blk: list[Stmt] = []
-    if active_k:
-      qv2 = _inline_stage(q_st, (i_lp, dk_k), dk_blk)
-      dk_pos = iadd(dk_base, dk_k)
-      dk_blk.append(
-        Store(dk_arr.buf, dk_pos, ops.prim("add", (Load(dk_arr.buf, dk_pos), ops.prim("mul", (ds_ij, qv2), elt)), elt))
-      )
-    if active_q:
-      kv2 = _inline_stage(k_st, (j_lp, dk_k), dk_blk)
-      dq_pos = iadd(dq_base, dk_k)
-      dk_blk.append(
-        Store(dq_arr.buf, dq_pos, ops.prim("add", (Load(dq_arr.buf, dq_pos), ops.prim("mul", (ds_ij, kv2), elt)), elt))
-      )
-    i_blk.append(ForRange(dk_k, ZERO, k_dim, ONE, dk_blk, Scope("loop"), simd=True))
+    emit_stage_axpy_pair(
+      i_blk,
+      k_dim,
+      dq_arr,
+      row_i,
+      dk_arr,
+      row_j,
+      q_st,
+      i_lp,
+      k_st,
+      j_lp,
+      ds_ij,
+      elt,
+      "dk",
+      active_q,
+      active_k,
+      _inline_stage,
+    )
 
   j_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, i_blk, Scope("loop")))
   body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
@@ -833,29 +773,31 @@ def _emit_flash_attn_hvp_tangent(
   tdo_c = el.as_concrete(el.cast_array(tdo_v, elt)) if tdo_v is not None else None
   td_c = el.as_concrete(el.cast_array(td_v, elt)) if td_v is not None else None
 
-  def _score_and_dscore(b_idx, i_e, j_e):
-    s_acc = Var("hs", elt)
-    ds_acc = Var("hds", elt)
-    el.mutables.update((s_acc.uid, ds_acc.uid))
-    el.emit(Assign(s_acc, zero_c))
-    el.emit(Assign(ds_acc, zero_c))
+  def _dual_dot(dim: Expr, a: ArrayVal, ta: ArrayVal | None, b: ArrayVal, tb: ArrayVal | None, idx_a, idx_b, pfx: str):
+    acc = Var(f"{pfx}", elt)
+    tacc = Var(f"d{pfx}", elt)
+    el.mutables.update((acc.uid, tacc.uid))
+    el.emit(Assign(acc, zero_c))
+    el.emit(Assign(tacc, zero_c))
 
-    def k_step(kv: Expr) -> None:
-      qv = el.tmp(el.elem(q_c, (*b_idx, i_e, kv)), "hq")
-      kkv = el.tmp(el.elem(k_c, (*b_idx, j_e, kv)), "hk")
-      el.emit(Assign(s_acc, ops.prim("add", (s_acc, ops.prim("mul", (qv, kkv), elt)), elt)))
+    def step(k: Expr) -> None:
+      av = el.tmp(el.elem(a, idx_a(k)), f"{pfx}a")
+      bv = el.tmp(el.elem(b, idx_b(k)), f"{pfx}b")
+      el.emit(Assign(acc, ops.prim("add", (acc, ops.prim("mul", (av, bv), elt)), elt)))
       t_sum: Expr | None = None
-      if tq_c is not None:
-        tqv = el.tmp(el.elem(tq_c, (*b_idx, i_e, kv)), "htq")
-        t_sum = ops.prim("mul", (tqv, kkv), elt)
-      if tk_c is not None:
-        tkv = el.tmp(el.elem(tk_c, (*b_idx, j_e, kv)), "htk")
-        term = ops.prim("mul", (qv, tkv), elt)
+      if ta is not None:
+        t_sum = ops.prim("mul", (el.tmp(el.elem(ta, idx_a(k)), f"{pfx}ta"), bv), elt)
+      if tb is not None:
+        term = ops.prim("mul", (av, el.tmp(el.elem(tb, idx_b(k)), f"{pfx}tb")), elt)
         t_sum = term if t_sum is None else ops.prim("add", (t_sum, term), elt)
       if t_sum is not None:
-        el.emit(Assign(ds_acc, ops.prim("add", (ds_acc, t_sum), elt)))
+        el.emit(Assign(tacc, ops.prim("add", (tacc, t_sum), elt)))
 
-    el.for_range(ZERO, k_dim, k_step, name="hk")
+    el.for_range(ZERO, dim, step, name=f"{pfx}k")
+    return acc, tacc
+
+  def _score_and_dscore(b_idx, i_e, j_e):
+    s_acc, ds_acc = _dual_dot(k_dim, q_c, tq_c, k_c, tk_c, lambda k: (*b_idx, i_e, k), lambda k: (*b_idx, j_e, k), "hs")
     s_val: Expr = ops.prim("mul", (s_acc, scale_c), elt) if scale_c is not None else s_acc
     ds_val: Expr = ops.prim("mul", (ds_acc, scale_c), elt) if scale_c is not None else ds_acc
     cond_v: Expr | None = None
@@ -870,6 +812,24 @@ def _emit_flash_attn_hvp_tangent(
       s_val = ops.select(cond_v, s_val, cast(mask_fill, elt))
       ds_val = ops.select(cond_v, ds_val, zero_c)
     return el.tmp(s_val, "hs_v"), el.tmp(ds_val, "hds_v"), cond_v
+
+  def _ds_and_dds(b_idx, i_e, j_e, p_ij, dp_t, d_i, td_i, cond_v):
+    dp_ij, ddp_ij = _dual_dot(
+      d_dim, g_c, tdo_c, v_c, tv_c, lambda d: (*b_idx, i_e, d), lambda d: (*b_idx, j_e, d), "hdp"
+    )
+    diff = el.tmp(ops.prim("sub", (dp_ij, d_i), elt), "hdiff")
+    ddiff = el.tmp(ops.prim("sub", (ddp_ij, td_i), elt), "hddiff")
+    ds_u = el.tmp(ops.prim("mul", (p_ij, diff), elt), "hdsu")
+    dds_u = el.tmp(
+      ops.prim("add", (ops.prim("mul", (dp_t, diff), elt), ops.prim("mul", (p_ij, ddiff), elt)), elt),
+      "hddsu",
+    )
+    if cond_v is not None:
+      ds_u = el.tmp(ops.select(cond_v, ds_u, zero_c), "hdsu")
+      dds_u = el.tmp(ops.select(cond_v, dds_u, zero_c), "hddsu")
+    ds_sc = el.tmp(ops.prim("mul", (ds_u, scale_c), elt), "hdss") if scale_c is not None else ds_u
+    dds_sc = el.tmp(ops.prim("mul", (dds_u, scale_c), elt), "hddss") if scale_c is not None else dds_u
+    return ds_sc, dds_sc
 
   # 1. O(T) row-wise dlse[b, i] = sum_j P_{ij} * dS_{ij}
   dlse_arr = el.alloc_array(elt, (*batch_shape, m_dim), zero=False, label="fhvp_dlse")
@@ -892,31 +852,6 @@ def _emit_flash_attn_hvp_tangent(
   el.index_map((*batch_shape, m_dim), dlse_body, ordered=False)
   el.record_store(dlse_arr)
 
-  def _dp_and_ddp(b_idx, i_e, j_e):
-    dp_a = Var("hdp", elt)
-    ddp_a = Var("hddp", elt)
-    el.mutables.update((dp_a.uid, ddp_a.uid))
-    el.emit(Assign(dp_a, zero_c))
-    el.emit(Assign(ddp_a, zero_c))
-
-    def d_step(dv: Expr) -> None:
-      dov = el.tmp(el.elem(g_c, (*b_idx, i_e, dv)), "hdo")
-      vv = el.tmp(el.elem(v_c, (*b_idx, j_e, dv)), "hv")
-      el.emit(Assign(dp_a, ops.prim("add", (dp_a, ops.prim("mul", (dov, vv), elt)), elt)))
-      t_sum: Expr | None = None
-      if tdo_c is not None:
-        tdov = el.tmp(el.elem(tdo_c, (*b_idx, i_e, dv)), "htdo")
-        t_sum = ops.prim("mul", (tdov, vv), elt)
-      if tv_c is not None:
-        tvv = el.tmp(el.elem(tv_c, (*b_idx, j_e, dv)), "htv")
-        term = ops.prim("mul", (dov, tvv), elt)
-        t_sum = term if t_sum is None else ops.prim("add", (t_sum, term), elt)
-      if t_sum is not None:
-        el.emit(Assign(ddp_a, ops.prim("add", (ddp_a, t_sum), elt)))
-
-    el.for_range(ZERO, d_dim, d_step, name="hd")
-    return dp_a, ddp_a
-
   # 2. Race-free parallel ddQ[b, i, k] over (*batch, M)
   if active_q:
     ddq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="fhvp_ddq")
@@ -934,19 +869,7 @@ def _emit_flash_attn_hvp_tangent(
         dp_t = el.tmp(ops.prim("mul", (p_ij, ops.prim("sub", (ds_v, dlse_i), elt)), elt), "hdpt")
         if cond_v is not None:
           dp_t = el.tmp(ops.select(cond_v, dp_t, zero_c), "hdpt")
-        dp_ij, ddp_ij = _dp_and_ddp(b_idx, i_e, jv)
-        diff = el.tmp(ops.prim("sub", (dp_ij, d_i), elt), "hdiff")
-        ddiff = el.tmp(ops.prim("sub", (ddp_ij, td_i), elt), "hddiff")
-        ds_u = el.tmp(ops.prim("mul", (p_ij, diff), elt), "hdsu")
-        dds_u = el.tmp(
-          ops.prim("add", (ops.prim("mul", (dp_t, diff), elt), ops.prim("mul", (p_ij, ddiff), elt)), elt),
-          "hddsu",
-        )
-        if cond_v is not None:
-          ds_u = el.tmp(ops.select(cond_v, ds_u, zero_c), "hdsu")
-          dds_u = el.tmp(ops.select(cond_v, dds_u, zero_c), "hddsu")
-        ds_sc = el.tmp(ops.prim("mul", (ds_u, scale_c), elt), "hdss") if scale_c is not None else ds_u
-        dds_sc = el.tmp(ops.prim("mul", (dds_u, scale_c), elt), "hddss") if scale_c is not None else dds_u
+        ds_sc, dds_sc = _ds_and_dds(b_idx, i_e, jv, p_ij, dp_t, d_i, td_i, cond_v)
 
         def k_acc(kv: Expr) -> None:
           pos = el.tmp(el.index_expr(ddq_arr, (*b_idx, i_e, kv)), "qpos")
@@ -998,19 +921,7 @@ def _emit_flash_attn_hvp_tangent(
           el.for_range(ZERO, d_dim, d_acc, name="hvd")
 
         if ddk_arr is not None:
-          dp_ij, ddp_ij = _dp_and_ddp(b_idx, iv, j_e)
-          diff = el.tmp(ops.prim("sub", (dp_ij, d_i), elt), "hdiff")
-          ddiff = el.tmp(ops.prim("sub", (ddp_ij, td_i), elt), "hddiff")
-          ds_u = el.tmp(ops.prim("mul", (p_ij, diff), elt), "hdsu")
-          dds_u = el.tmp(
-            ops.prim("add", (ops.prim("mul", (dp_t, diff), elt), ops.prim("mul", (p_ij, ddiff), elt)), elt),
-            "hddsu",
-          )
-          if cond_v is not None:
-            ds_u = el.tmp(ops.select(cond_v, ds_u, zero_c), "hdsu")
-            dds_u = el.tmp(ops.select(cond_v, dds_u, zero_c), "hddsu")
-          ds_sc = el.tmp(ops.prim("mul", (ds_u, scale_c), elt), "hdss") if scale_c is not None else ds_u
-          dds_sc = el.tmp(ops.prim("mul", (dds_u, scale_c), elt), "hddss") if scale_c is not None else dds_u
+          ds_sc, dds_sc = _ds_and_dds(b_idx, iv, j_e, p_ij, dp_t, d_i, td_i, cond_v)
 
           def k_acc(kv: Expr) -> None:
             pos = el.tmp(el.index_expr(ddk_arr, (*b_idx, j_e, kv)), "kpos")
@@ -1034,285 +945,8 @@ def _emit_flash_attn_hvp_tangent(
       jvp.bind_array(el, dv_arr, ddv_arr)
 
 
-def emit_ipa_attention(
-  el,
-  q: ArrayVal,
-  k: ArrayVal,
-  v: ArrayVal,
-  coords_q: ArrayVal,
-  coords_k: ArrayVal,
-  gamma: Expr,
-  *,
-  scale: Expr | None = None,
-  bias: ArrayVal | None = None,
-) -> ArrayVal:
-  """Emit 1-pass Law 1 SRAM-tiled 3D distance-biased IPA attention + Law 2 AD node."""
-  from ..errors import TypeInferenceError, UnsupportedError
-  from .autodiff import Node
-
-  if q.rank < 2 or k.rank != q.rank or v.rank != q.rank:
-    raise el.error(TypeInferenceError, "ipa_attention() requires q, k, v with matching rank >= 2")
-  if coords_q.rank < 2 or coords_k.rank < 2 or coords_q.rank > q.rank or coords_k.rank > k.rank:
-    raise el.error(TypeInferenceError, "ipa_attention() coords_q/coords_k must have rank in [2, q.rank]")
-  elt = q.elt.strong
-  if elt.kind != "f":
-    raise el.error(TypeInferenceError, "ipa_attention() requires floating-point inputs")
-  batch_shape = q.shape[:-2]
-  m_dim, k_dim = q.shape[-2], q.shape[-1]
-  n_dim, d_dim = k.shape[-2], v.shape[-1]
-  c_dim = coords_q.shape[-1]
-
-  for bq_d, bk_d, bv_d in zip(batch_shape, k.shape[:-2], v.shape[:-2]):
-    el.check(cmp("eq", bk_d, bq_d), "ValueError", "q and k batch dimensions must match")
-    el.check(cmp("eq", bv_d, bq_d), "ValueError", "q and v batch dimensions must match")
-  el.check(cmp("eq", k.shape[-1], k_dim), "ValueError", "q and k feature dimensions must match")
-  el.check(cmp("eq", v.shape[-2], n_dim), "ValueError", "k and v sequence lengths must match")
-  el.check(cmp("eq", coords_q.shape[-2], m_dim), "ValueError", "coords_q length must match q")
-  el.check(cmp("eq", coords_k.shape[-2], n_dim), "ValueError", "coords_k length must match k")
-  el.check(cmp("eq", coords_k.shape[-1], c_dim), "ValueError", "coords_q and coords_k coordinate dims must match")
-
-  if k.elt.strong is not elt:
-    k = el.cast_array(k, elt)
-  if v.elt.strong is not elt:
-    v = el.cast_array(v, elt)
-  if coords_q.elt.strong is not elt:
-    coords_q = el.cast_array(coords_q, elt)
-  if coords_k.elt.strong is not elt:
-    coords_k = el.cast_array(coords_k, elt)
-  if bias is not None and bias.elt.strong is not elt:
-    bias = el.cast_array(bias, elt)
-
-  q_c = el.as_concrete(q) if q.buf is None else q
-  k_c = el.as_concrete(k) if k.buf is None else k
-  v_c = el.as_concrete(v) if v.buf is None else v
-  xq_c = el.as_concrete(coords_q) if coords_q.buf is None else coords_q
-  xk_c = el.as_concrete(coords_k) if coords_k.buf is None else coords_k
-  b_c = None if bias is None else (el.as_concrete(bias) if bias.buf is None else bias)
-
-  scale_c = (
-    cast(scale, elt)
-    if scale is not None
-    else ops.select(
-      cmp("gt", k_dim, ZERO),
-      ops.prim("div", (Const(1.0, elt), ops.prim("sqrt", (cast(k_dim, elt),), elt)), elt),
-      Const(0.0, elt),
-    )
-  )
-  gamma_c = cast(gamma, elt)
-
-  tape = el.tape
-  if tape is not None and not tape.muted:
-    if tape.is_active(el, gamma_c):
-      raise el.error(UnsupportedError, "differentiating ipa_attention() with respect to gamma is not supported")
-    if scale is not None and tape.is_active(el, scale_c):
-      raise el.error(UnsupportedError, "differentiating ipa_attention() with respect to scale is not supported")
-  want_ad = (
-    tape is not None
-    and not tape.muted
-    and any(tape.is_active(el, x) for x in (q, k, v, coords_q, coords_k, *((bias,) if bias is not None else ())))
-  )
-
-  o_arr = el.alloc_array(elt, (*batch_shape, m_dim, d_dim), zero=False, label="ipa_o")
-  lse_arr = el.alloc_array(elt, (*batch_shape, m_dim), zero=False, label="ipa_lse") if want_ad else None
-
-  shape = (*batch_shape, m_dim)
-  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
-  origin = tuple(Var("io", I) for _ in shape)
-  extent = tuple(Var("ie", I) for _ in shape)
-  b_vars = origin[:-1]
-  i_var = origin[-1]
-
-  q_st = _stage_from_array(el, q_c, b_vars, "iq")
-  k_st = _stage_from_array(el, k_c, b_vars, "ik")
-  v_st = _stage_from_array(el, v_c, b_vars, "iv")
-  xq_st = _stage_from_broadcast_array(el, xq_c, b_vars, batch_shape, "ixq")
-  xk_st = _stage_from_broadcast_array(el, xk_c, b_vars, batch_shape, "ixk")
-  bias_st = _stage_from_broadcast_array(el, b_c, b_vars, batch_shape, "ibias") if b_c is not None else None
-
-  body: list[Stmt] = []
-  scope = Scope("loop")
-  row_flat = row_major_index((*b_vars, i_var), shape)
-  o_row_base = Var("io_base", I)
-  body.append(Assign(o_row_base, imul(row_flat, d_dim)))
-  zero_c = Const(0.0, elt)
-  one_c = Const(1.0, elt)
-  d0 = Var("id0", I)
-  body.append(
-    ForRange(d0, ZERO, d_dim, ONE, [Store(o_arr.buf, iadd(o_row_base, d0), zero_c)], Scope("loop"), simd=True)
-  )
-
-  m_acc = Var("im_acc", elt)
-  l_acc = Var("il_acc", elt)
-  body.append(Assign(m_acc, Const(float("-inf"), elt)))
-  body.append(Assign(l_acc, zero_c))
-
-  j_lp = Var("ij", I)
-  j_blk: list[Stmt] = []
-  k_lp = Var("ik", I)
-  s_acc = Var("is_acc", elt)
-  j_blk.append(Assign(s_acc, zero_c))
-  k_blk: list[Stmt] = []
-  qv = _inline_stage(q_st, (i_var, k_lp), k_blk)
-  kv = _inline_stage(k_st, (j_lp, k_lp), k_blk)
-  k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, ops.prim("mul", (qv, kv), elt)), elt)))
-  j_blk.append(ForRange(k_lp, ZERO, k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [s_acc])))
-
-  c_lp = Var("ic", I)
-  sq_acc = Var("isq_acc", elt)
-  j_blk.append(Assign(sq_acc, zero_c))
-  c_blk: list[Stmt] = []
-  xqv = _inline_stage(xq_st, (i_var, c_lp), c_blk)
-  xkv = _inline_stage(xk_st, (j_lp, c_lp), c_blk)
-  cdf = Var("icdf", elt)
-  c_blk.append(Assign(cdf, ops.prim("sub", (xqv, xkv), elt)))
-  c_blk.append(Assign(sq_acc, ops.prim("add", (sq_acc, ops.prim("mul", (cdf, cdf), elt)), elt)))
-  j_blk.append(ForRange(c_lp, ZERO, c_dim, ONE, c_blk, Scope("loop"), simd=True, reduction=("add", [sq_acc])))
-
-  s_val: Expr = ops.prim("sub", (ops.prim("mul", (s_acc, scale_c), elt), ops.prim("mul", (gamma_c, sq_acc), elt)), elt)
-  if bias_st is not None:
-    bv = cast(_inline_stage(bias_st, (i_var, j_lp), j_blk), elt)
-    s_val = ops.prim("add", (s_val, bv), elt)
-  s_cur = Var("is_cur", elt)
-  j_blk.append(Assign(s_cur, s_val))
-
-  m_new = Var("im_new", elt)
-  alpha = Var("ialpha", elt)
-  beta = Var("ibeta", elt)
-  is_first = cmp("eq", j_lp, ZERO)
-  j_blk.append(Assign(m_new, ops.select(is_first, s_cur, ops.prim("max", (m_acc, s_cur), elt))))
-  j_blk.append(
-    Assign(alpha, ops.select(is_first, zero_c, ops.prim("exp", (ops.prim("sub", (m_acc, m_new), elt),), elt)))
-  )
-  j_blk.append(Assign(beta, ops.select(is_first, one_c, ops.prim("exp", (ops.prim("sub", (s_cur, m_new), elt),), elt))))
-  j_blk.append(Assign(l_acc, ops.prim("add", (ops.prim("mul", (l_acc, alpha), elt), beta), elt)))
-  j_blk.append(Assign(m_acc, m_new))
-
-  d_lp = Var("id", I)
-  d_blk: list[Stmt] = []
-  vv = _inline_stage(v_st, (j_lp, d_lp), d_blk)
-  o_pos = iadd(o_row_base, d_lp)
-  d_blk.append(
-    Store(
-      o_arr.buf,
-      o_pos,
-      ops.prim("add", (ops.prim("mul", (Load(o_arr.buf, o_pos), alpha), elt), ops.prim("mul", (beta, vv), elt)), elt),
-    )
-  )
-  j_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True))
-  body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
-
-  inv_l = Var("iinv_l", elt)
-  has_any = cmp("gt", l_acc, zero_c)
-  body.append(Assign(inv_l, ops.select(has_any, ops.prim("div", (one_c, l_acc), elt), zero_c)))
-  d_end = Var("id_end", I)
-  end_pos = iadd(o_row_base, d_end)
-  body.append(
-    ForRange(
-      d_end,
-      ZERO,
-      d_dim,
-      ONE,
-      [Store(o_arr.buf, end_pos, ops.prim("mul", (Load(o_arr.buf, end_pos), inv_l), elt))],
-      Scope("loop"),
-      simd=True,
-    )
-  )
-  out_bufs: dict[str, Var] = {"o": o_arr.buf}
-  if lse_arr is not None:
-    lse_val = ops.select(
-      has_any, ops.prim("add", (m_acc, ops.prim("log", (l_acc,), elt)), elt), Const(float("-inf"), elt)
-    )
-    body.append(Store(lse_arr.buf, row_flat, lse_val))
-    out_bufs["lse"] = lse_arr.buf
-  body.append(ReleaseScope(scope))
-
-  stages: dict[str, TileStage] = {"q": q_st, "k": k_st, "v": v_st, "xq": xq_st, "xk": xk_st}
-  if bias_st is not None:
-    stages["bias"] = bias_st
-  plan = MonoidalTilePlan(
-    kind="flash_monoid",
-    elt=elt,
-    batch_shape=batch_shape,
-    batch_index=b_vars,
-    m_dim=m_dim,
-    n_dim=n_dim,
-    k_dim=k_dim,
-    d_dim=d_dim,
-    stages=stages,
-    score_op="dot",
-    score_scale=scale_c,
-    out_bufs=out_bufs,
-    aux_exprs={"ipa_gamma": gamma_c, "ipa_c_dim": c_dim},
-    split_k=False,
-  )
-  el.emit(
-    IndexTile(
-      shape=shape,
-      tile_shape=tile_shape,
-      origin=origin,
-      extent=extent,
-      stages=[],
-      body=body,
-      scope=scope,
-      level="shared",
-      parallel=True,
-      loc=el.loc(),
-      monoidal_tile=plan,
-    )
-  )
-  el.record_store(o_arr)
-  if lse_arr is not None:
-    el.record_store(lse_arr)
-
-  if want_ad and tape is not None and lse_arr is not None:
-    act_q = tape.is_active(el, q)
-    act_k = tape.is_active(el, k)
-    act_v = tape.is_active(el, v)
-    act_xq = tape.is_active(el, coords_q)
-    act_xk = tape.is_active(el, coords_k)
-    act_b = bias is not None and tape.is_active(el, bias)
-    inps = (q, k, v, coords_q, coords_k) + ((bias,) if bias is not None else ())
-    node = Node(
-      "algebraic_vjp",
-      inps,
-      (
-        _bwd_ipa_attn,
-        (
-          q,
-          k,
-          v,
-          coords_q,
-          coords_k,
-          bias,
-          q_c,
-          k_c,
-          v_c,
-          xq_c,
-          xk_c,
-          b_c,
-          o_arr,
-          lse_arr,
-          scale_c,
-          gamma_c,
-          act_q,
-          act_k,
-          act_v,
-          act_xq,
-          act_xk,
-          act_b,
-        ),
-      ),
-    )
-    tape.record(el, node)
-    tape.register(el, node, o_arr)
-  return o_arr
-
-
 def _bwd_ipa_attn(tape, el, node, g: ArrayVal) -> None:
   """Law 2 D_i-recomputed backward for 3D distance-biased IPA attention (ZERO N x N saved)."""
-  from ..lib.numpy_lib import _reduce_prim as reduce_plain
-  from .autodiff import UF
-
   (
     q_orig,
     k_orig,
@@ -1337,10 +971,9 @@ def _bwd_ipa_attn(tape, el, node, g: ArrayVal) -> None:
     act_xk,
     act_b,
   ) = node.info[1]
-  for arr in (q_c, k_c, v_c, xq_c, xk_c, o_out, lse_arr):
-    tape.stale(el, node, arr)
-  if b_c is not None:
-    tape.stale(el, node, b_c)
+  for arr in (q_c, k_c, v_c, xq_c, xk_c, o_out, lse_arr, b_c):
+    if arr is not None:
+      tape.stale(el, node, arr)
 
   elt: ScalarType = q_c.elt
   if g.buf is None or not g.contig:
@@ -1350,11 +983,7 @@ def _bwd_ipa_attn(tape, el, node, g: ArrayVal) -> None:
   n_dim, d_dim = k_c.shape[-2], v_c.shape[-1]
   c_dim = xq_c.shape[-1]
 
-  d_arr = el.as_concrete(
-    reduce_plain(
-      el, "add", el.apply_ufunc(UF["mul"], [g, o_out]), Const(o_out.rank - 1, I), Const(0, elt), "sum", False
-    )
-  )
+  d_arr = emit_row_dot(el, g, o_out)
 
   dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="ipa_dq")
   dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="ipa_dk")
@@ -1387,14 +1016,7 @@ def _bwd_ipa_attn(tape, el, node, g: ArrayVal) -> None:
   i_lp = Var("ibi", I)
   i_blk: list[Stmt] = []
 
-  s_acc = Var("ibs", elt)
-  i_blk.append(Assign(s_acc, zero_c))
-  k_lp = Var("ibk", I)
-  k_blk: list[Stmt] = []
-  qv = _inline_stage(q_st, (i_lp, k_lp), k_blk)
-  kv = _inline_stage(k_st, (j_lp, k_lp), k_blk)
-  k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, ops.prim("mul", (qv, kv), elt)), elt)))
-  i_blk.append(ForRange(k_lp, ZERO, k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [s_acc])))
+  s_acc = emit_stage_dot(i_blk, k_dim, q_st, i_lp, k_st, j_lp, elt, "ibs", _inline_stage)
 
   c_lp = Var("ibc", I)
   sq_acc = Var("ibsq", elt)
@@ -1418,14 +1040,7 @@ def _bwd_ipa_attn(tape, el, node, g: ArrayVal) -> None:
   p_ij = Var("ibp", elt)
   i_blk.append(Assign(p_ij, ops.prim("exp", (ops.prim("sub", (s_eff, lse_i), elt),), elt)))
 
-  dp_acc = Var("ibdp", elt)
-  i_blk.append(Assign(dp_acc, zero_c))
-  d_lp = Var("ibd", I)
-  d_blk: list[Stmt] = []
-  dov = _inline_stage(do_st, (i_lp, d_lp), d_blk)
-  vv = _inline_stage(v_st, (j_lp, d_lp), d_blk)
-  d_blk.append(Assign(dp_acc, ops.prim("add", (dp_acc, ops.prim("mul", (dov, vv), elt)), elt)))
-  i_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True, reduction=("add", [dp_acc])))
+  dp_acc = emit_stage_dot(i_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, "ibdp", _inline_stage)
 
   ds_u = Var("ibds_u", elt)
   i_blk.append(Assign(ds_u, ops.prim("mul", (p_ij, ops.prim("sub", (dp_acc, d_i), elt)), elt)))
@@ -1435,37 +1050,11 @@ def _bwd_ipa_attn(tape, el, node, g: ArrayVal) -> None:
   i_blk.append(Assign(ds_ij, ops.prim("mul", (ds_u, scale_c), elt)))
 
   if act_v:
-    dv_base = Var("idv_b", I)
-    i_blk.append(Assign(dv_base, imul(row_j, d_dim)))
-    dv_d = Var("idvd", I)
-    dv_blk: list[Stmt] = []
-    dov2 = _inline_stage(do_st, (i_lp, dv_d), dv_blk)
-    dv_pos = iadd(dv_base, dv_d)
-    dv_blk.append(
-      Store(dv_arr.buf, dv_pos, ops.prim("add", (Load(dv_arr.buf, dv_pos), ops.prim("mul", (p_ij, dov2), elt)), elt))
-    )
-    i_blk.append(ForRange(dv_d, ZERO, d_dim, ONE, dv_blk, Scope("loop"), simd=True))
-
+    emit_stage_axpy(i_blk, d_dim, dv_arr, row_j, do_st, i_lp, p_ij, elt, "idv", _inline_stage)
   if act_k or act_q:
-    dk_base = Var("idk_b", I)
-    dq_base = Var("idq_b", I)
-    i_blk.append(Assign(dk_base, imul(row_j, k_dim)))
-    i_blk.append(Assign(dq_base, imul(row_i, k_dim)))
-    dk_k = Var("idkk", I)
-    dk_blk: list[Stmt] = []
-    if act_k:
-      qv2 = _inline_stage(q_st, (i_lp, dk_k), dk_blk)
-      dk_pos = iadd(dk_base, dk_k)
-      dk_blk.append(
-        Store(dk_arr.buf, dk_pos, ops.prim("add", (Load(dk_arr.buf, dk_pos), ops.prim("mul", (ds_ij, qv2), elt)), elt))
-      )
-    if act_q:
-      kv2 = _inline_stage(k_st, (j_lp, dk_k), dk_blk)
-      dq_pos = iadd(dq_base, dk_k)
-      dk_blk.append(
-        Store(dq_arr.buf, dq_pos, ops.prim("add", (Load(dq_arr.buf, dq_pos), ops.prim("mul", (ds_ij, kv2), elt)), elt))
-      )
-    i_blk.append(ForRange(dk_k, ZERO, k_dim, ONE, dk_blk, Scope("loop"), simd=True))
+    emit_stage_axpy_pair(
+      i_blk, k_dim, dq_arr, row_i, dk_arr, row_j, q_st, i_lp, k_st, j_lp, ds_ij, elt, "idk", act_q, act_k, _inline_stage
+    )
 
   if act_xq or act_xk:
     dc_coef = Var("idc_coef", elt)
@@ -1615,14 +1204,7 @@ def _bwd_cce(tape, el, node, g: ArrayVal) -> None:
   i_blk: list[Stmt] = []
 
   # logit = dot(H[i], W[:, v])
-  dot_acc = Var("cbdot", elt)
-  i_blk.append(Assign(dot_acc, zero_c))
-  k_lp = Var("cbk", I)
-  k_blk: list[Stmt] = []
-  hv = _inline_stage(h_st, (i_lp, k_lp), k_blk)
-  wv = _inline_stage(w_st, (v_lp, k_lp), k_blk)
-  k_blk.append(Assign(dot_acc, ops.prim("add", (dot_acc, ops.prim("mul", (hv, wv), elt)), elt)))
-  i_blk.append(ForRange(k_lp, ZERO, k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [dot_acc])))
+  dot_acc = emit_stage_dot(i_blk, k_dim, h_st, i_lp, w_st, v_lp, elt, "cbdot", _inline_stage)
 
   lse_i = ops.prim(
     "add",
@@ -2248,4 +1830,4 @@ def optimize_tape(tape, el, out) -> None:
   tape.nodes[:] = new_nodes
 
 
-__all__ = ["ALGEBRAIC_AD_RULES", "AlgebraicADRule", "emit_ipa_attention", "optimize_tape", "run_algebraic_vjp"]
+__all__ = ["ALGEBRAIC_AD_RULES", "AlgebraicADRule", "optimize_tape", "run_algebraic_vjp"]

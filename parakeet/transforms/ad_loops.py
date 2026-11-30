@@ -48,6 +48,16 @@ from ..syntax.ir import (
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imod, imul, isub
 from ..syntax.records import record_type
 from ..syntax.values import ArrayVal, RangeVal, describe
+from .ad_builders import (
+  dry_probe_tape,
+  flatten_tree,
+  unflatten_tree,
+  zero_like_leaf,
+  zero_like_tree,
+)
+from .ad_builders import (
+  is_float_leaf as _is_float_leaf,
+)
 from .derivatives import is_float
 
 # Static for-loops up to this length keep fast straight-line unrolling (zero
@@ -58,83 +68,6 @@ UNROLL_THRESHOLD = 32
 # Fixed checkpoint slot budget for data-dependent while loops (stride doubles
 # on overflow -> O(1) slots during forward pass, zero dynamic reallocations).
 WHILE_CHECKPOINT_SLOTS = 64
-
-
-# ---------------------------------------------------------------------------
-# Tree utilities (scalars, arrays, tuples, records, RaggedArray)
-# ---------------------------------------------------------------------------
-
-
-def flatten_tree(v) -> tuple[list[Any], Any]:
-  """Flatten a nested value into ``(leaves, spec)``."""
-  if isinstance(v, RaggedArray):
-    v_leaves, v_spec = flatten_tree(v.values)
-    o_leaves, o_spec = flatten_tree(v.offsets)
-    return v_leaves + o_leaves, ("ragged", len(v_leaves), v_spec, o_spec)
-  if record := record_type(v):
-    leaves, spec = flatten_tree(record.values(v))
-    return leaves, ("rec", record, spec)
-  if isinstance(v, tuple):
-    all_leaves: list[Any] = []
-    sub_specs = []
-    counts = []
-    for x in v:
-      ls, sp = flatten_tree(x)
-      all_leaves.extend(ls)
-      sub_specs.append(sp)
-      counts.append(len(ls))
-    return all_leaves, ("tuple", tuple(counts), tuple(sub_specs))
-  return [v], ("leaf",)
-
-
-def unflatten_tree(leaves: list[Any], spec: Any):
-  """Reconstruct a nested value from ``(leaves, spec)``."""
-  tag = spec[0]
-  if tag == "leaf":
-    return leaves[0]
-  if tag == "tuple":
-    _, counts, sub_specs = spec
-    out = []
-    pos = 0
-    for c, sp in zip(counts, sub_specs):
-      out.append(unflatten_tree(leaves[pos : pos + c], sp))
-      pos += c
-    return tuple(out)
-  if tag == "rec":
-    _, record, sub_spec = spec
-    return record.build(unflatten_tree(leaves, sub_spec))
-  if tag == "ragged":
-    _, n_val, v_spec, o_spec = spec
-    return RaggedArray(unflatten_tree(leaves[:n_val], v_spec), unflatten_tree(leaves[n_val:], o_spec))
-  raise AssertionError(f"unknown tree spec {tag!r}")
-
-
-def _is_float_leaf(v) -> bool:
-  """Return ``True`` when leaf ``v`` is a floating-point scalar ``Expr`` or ``ArrayVal``."""
-  if isinstance(v, Expr):
-    return is_float(v)
-  if isinstance(v, ArrayVal):
-    return v.elt.kind == "f"
-  return False
-
-
-def zero_like_leaf(el, v):
-  """Allocate a zero cotangent/tangent matching floating-point leaf ``v``, passing discrete leaves through."""
-  if isinstance(v, Expr):
-    if is_float(v):
-      return Const(0.0, v.type.strong)
-    return v
-  if isinstance(v, ArrayVal):
-    if v.elt.kind == "f":
-      return el.alloc_array(v.elt, v.shape, zero=True, label="zero")
-    return v
-  return v
-
-
-def zero_like_tree(el, v):
-  """Map :func:`zero_like_leaf` over every leaf of a nested value tree."""
-  leaves, spec = flatten_tree(v)
-  return unflatten_tree([zero_like_leaf(el, x) for x in leaves], spec)
 
 
 def _register_output_tree(el, tape, node, out) -> tuple[list[Any], Any]:
@@ -336,7 +269,7 @@ def backward_custom_vjp(tape, el, node, _g) -> None:
 
 def checkpoint_call(el, fn, args: list, kwargs: dict):
   """Rematerialize ``fn(*args, **kwargs)`` during reverse-mode AD."""
-  from .autodiff import Node, Tape
+  from .autodiff import Node
 
   tape = el.tape
   if tape is None or tape.muted:
@@ -349,8 +282,10 @@ def checkpoint_call(el, fn, args: list, kwargs: dict):
       return el.call(fn, args, kwargs)
 
   # Dry-run probe to detect activity and mark any outer captured adjoints.
-  with el.trial():
-    child = Tape(el, tape, dry=True, key=(*tape.key, id(el.node_stack[-1]) if el.node_stack else 0, "ckpt_probe"))
+  active = False
+
+  def _probe_ckpt(child) -> None:
+    nonlocal active
     el.tape = child
     try:
       probe_out = run_fn()
@@ -359,10 +294,11 @@ def checkpoint_call(el, fn, args: list, kwargs: dict):
     active = child.is_active(el, probe_out)
     if active:
       el.tape = None
-      try:
-        child.backward(el, probe_out, zero_like_tree(el, probe_out))
-      finally:
-        el.tape = tape
+      child.backward(el, probe_out, zero_like_tree(el, probe_out))
+
+  child = dry_probe_tape(
+    tape, el, (*tape.key, id(el.node_stack[-1]) if el.node_stack else 0, "ckpt_probe"), _probe_ckpt, in_loop=False
+  )
 
   if not active:
     return run_fn()
@@ -415,15 +351,9 @@ def backward_checkpoint(tape, el, node, _g) -> None:
 
 
 def _store_leaf_slot(el, buf_arr: ArrayVal, slot: Expr, val) -> None:
-  """Store a scalar or array loop-state leaf into checkpoint buffer slot ``slot`` (mirroring JVP)."""
+  """Store a scalar or array loop-state leaf into checkpoint buffer slot ``slot`` (JVP mirrored by ``el.emit``)."""
   if isinstance(val, Expr):
     el.emit(Store(buf_arr.buf, slot, cast(val, buf_arr.elt)))
-    jvp = el.jvp
-    if jvp is not None and not jvp.muted and buf_arr.buf.uid in jvp.buf_t:
-      dv = jvp.tangent_expr(el, val)
-      dbuf = jvp.buf_t[buf_arr.buf.uid]
-      with jvp.computing(el):
-        el.emit(Store(dbuf, slot, cast(dv, buf_arr.elt) if dv is not None else Const(0.0, buf_arr.elt)))
   else:
     el.store_array(el.axis_view(buf_arr, 0, slot), val)
 
@@ -436,29 +366,29 @@ def _load_leaf_slot(el, buf_arr: ArrayVal, slot: Expr, is_scalar: bool):
 
 
 def _copy_state_leaves(el, targets: list[Any], vals: list[Any]) -> None:
-  """Copy updated leaf values into fixed-shape loop targets (ping-pong safe)."""
-  jvp = el.jvp
+  """Copy updated leaf values into fixed-shape loop targets (ping-pong safe; JVP mirrored by ``el.emit``)."""
   snaps = []
   for tgt, v in zip(targets, vals):
     if isinstance(tgt, Var):
-      sv = el.tmp(cast(el.as_scalar(v, "loop state"), tgt.type), "st")
-      dsv = None
-      if jvp is not None and not jvp.muted and tgt.uid in jvp.targets:
-        dt = jvp.tangent_expr(el, sv)
-        with jvp.computing(el):
-          dsv = el.tmp(cast(dt, tgt.type) if dt is not None else Const(0.0, tgt.type), "dst")
-      snaps.append((tgt, sv, dsv))
+      snaps.append((tgt, el.copy_scalar(cast(el.as_scalar(v, "loop state"), tgt.type), "st")))
     else:
-      c = el.materialize(el.cast_array(v, tgt.elt), "st")
-      snaps.append((tgt, c, None))
-  for tgt, s, ds in snaps:
+      snaps.append((tgt, el.materialize(el.cast_array(v, tgt.elt), "st")))
+  for tgt, s in snaps:
     if isinstance(tgt, Var):
       el.emit(Assign(tgt, s))
-      if ds is not None and jvp is not None and tgt.uid in jvp.targets:
-        with jvp.computing(el):
-          el.emit(Assign(jvp.targets[tgt.uid], ds))
     else:
       el.store_array(tgt, s)
+
+
+def _snapshot_targets(el, cur_targets: list[Any], label: str) -> list[Any]:
+  """Snapshot mutable loop targets into fresh SSA vars / materialized arrays (preserving JVP tangents)."""
+  out: list[Any] = []
+  for ct in cur_targets:
+    if isinstance(ct, Var):
+      out.append(el.copy_scalar(ct, label))
+    else:
+      out.append(el.materialize(ct, label))
+  return out
 
 
 def _prepare_carried_state(el, node: ast.AST, names: frozenset[str]):
@@ -853,20 +783,7 @@ def differentiate_for_loop(
       el.emit(ReleaseScope(fwd_scope))
     el.emit(ForRange(t_var, ZERO, total, ONE, fwd_blk, fwd_scope))
     # Snapshot final state leaves into clean SSA outputs while muted, then register on tape
-    raw_out_leaves = []
-    jvp = el.jvp
-    for ct in cur_targets:
-      if isinstance(ct, Var):
-        v = Var("fout", ct.type)
-        el.block.append(Assign(v, ct))
-        if jvp is not None and not jvp.muted and ct.uid in jvp.targets:
-          dv = Var("dfout", ct.type)
-          with jvp.computing(el):
-            el.block.append(Assign(dv, jvp.targets[ct.uid]))
-          jvp.scalar_t[v.uid] = dv
-        raw_out_leaves.append(v)
-      else:
-        raw_out_leaves.append(el.materialize(ct, "fout"))
+    raw_out_leaves = _snapshot_targets(el, cur_targets, "fout")
   finally:
     tape.muted -= 1
   raw_out = unflatten_tree(raw_out_leaves, state_spec)
@@ -902,10 +819,6 @@ def backward_rev_for(tape, el, node, _g) -> None:
       if jvp is not None and not jvp.muted:
         jvp.ensure_zero_buf_tangent(el, ab, label="d_ladj")
       el.emit(Store(ab.buf, ZERO, cast(gl, ab.elt)))
-      if jvp is not None and not jvp.muted and ab.buf.uid in jvp.buf_t:
-        dgl = jvp.tangent_expr(el, gl)
-        with jvp.computing(el):
-          el.emit(Store(jvp.buf_t[ab.buf.uid], ZERO, cast(dgl, ab.elt) if dgl is not None else Const(0.0, ab.elt)))
       adj_bufs.append(ab)
     elif isinstance(leaf, ArrayVal) and leaf.elt.kind == "f":
       ab = el.alloc_array(leaf.elt, leaf.shape, label="ladj")
@@ -1074,14 +987,7 @@ def differentiate_while_loop(el, node: ast.While, names: frozenset[str]) -> bool
       el.emit(Assign(total_var, iadd(total_var, ONE)))
       el.emit(ReleaseScope(wscope))
     el.emit(While(wblk, wscope))
-    raw_out_leaves = []
-    for ct in cur_targets:
-      if isinstance(ct, Var):
-        v = Var("wout", ct.type)
-        el.block.append(Assign(v, ct))
-        raw_out_leaves.append(v)
-      else:
-        raw_out_leaves.append(el.materialize(ct, "wout"))
+    raw_out_leaves = _snapshot_targets(el, cur_targets, "wout")
   finally:
     tape.muted -= 1
 
@@ -1118,11 +1024,9 @@ def differentiate_while_loop(el, node: ast.While, names: frozenset[str]) -> bool
 # ---------------------------------------------------------------------------
 
 
-def checkpointed_fold(tape, el, combine, x: ArrayVal, init, what: str):
-  """Checkpointed O(sqrt(N)) reverse-mode AD for ``par.reduce(combine, x, init=...)``."""
-  from .autodiff import Node, Tape
-
-  tape.first_order(el, "a fold with a function of your own")
+def _prepare_scalar_combiner(tape, el, combine, x: ArrayVal, init, what: str, label: str):
+  """Normalize 1-D input, capture combiner closure, and probe accumulator type for fold/scan AD."""
+  tape.first_order(el, f"a {label} with a custom combiner")
   if x.rank != 1:
     x = el.flat_view(x)
   if x.buf is None and x.cost > 24:
@@ -1132,19 +1036,64 @@ def checkpointed_fold(tape, el, combine, x: ArrayVal, init, what: str):
 
   def step(acc, xi):
     with el.restored(context):
-      return el.as_scalar(combine(acc, xi), "reduction result")
+      return el.as_scalar(combine(acc, xi), f"{label} result")
+
+  with el.trial():
+    seed_t = init.type.strong if init is not None else x.elt
+    probe_acc = Var("acc", seed_t)
+    probe_r = step(probe_acc, el.tmp(el.elem(x, (ZERO,)), "x"))
+    acc_t = probe_r.type.strong
+  return x, n, step, acc_t
+
+
+def _dry_probe_scalar_combiner(tape, el, x: ArrayVal, n: Expr, step, acc_t, tag: str) -> None:
+  """Dry-run probe a scalar combiner step to mark outer captured adjoints needing mutable cells."""
+  probe = Var("i", I)
+  el.nonneg.add(probe.uid)
+  el.upper[probe.uid] = n
+
+  def _run(child) -> None:
+    a_var = Var("acc", acc_t)
+    el.block.append(Assign(a_var, Const(0.0, acc_t)))
+    child.leaf_scalar(el, a_var)
+    el.tape = child
+    try:
+      r = step(a_var, el.tmp(el.elem(x, (probe,)), "x"))
+    finally:
+      el.tape = tape
+    el.tape = None
+    child.backward(el, r, Const(1.0, acc_t))
+
+  dry_probe_tape(tape, el, (*tape.key, tag), _run, in_loop=True)
+
+
+def _backprop_scalar_step(tape, el, x: ArrayVal, step, acc_t, acc_val: Expr, idx: Expr, g_in: Expr, carry_buf, key):
+  """Run one reverse step of a scalar fold/scan combiner and store the updated carry cotangent."""
+  from .autodiff import Tape
+
+  acc = Var("acc", acc_t)
+  el.block.append(Assign(acc, acc_val))
+  child = Tape(el, tape, dry=tape.dry, key=(*tape.key, key))
+  leaf = child.leaf_scalar(el, acc)
+  el.tape = child
+  try:
+    r = step(acc, el.tmp(el.elem(x, (idx,)), "x"))
+  finally:
+    el.tape = None
+  child.backward(el, r, g_in)
+  tot = leaf.total(el)
+  el.emit(Store(carry_buf, ZERO, cast(tot, acc_t) if tot is not None else Const(0.0, acc_t)))
+
+
+def checkpointed_fold(tape, el, combine, x: ArrayVal, init, what: str):
+  """Checkpointed O(sqrt(N)) reverse-mode AD for ``par.reduce(combine, x, init=...)``."""
+  from .autodiff import Node
 
   tape.muted += 1
   try:
+    x, n, step, acc_t = _prepare_scalar_combiner(tape, el, combine, x, init, what, "reduction")
     if init is None:
       el.check(cmp("gt", n, 0), "ValueError", f"zero-size array to {what}, which has no identity")
-    # Probe accumulator type on one step
-    with el.trial():
-      seed_t = init.type.strong if init is not None else x.elt
-      probe_acc = Var("acc", seed_t)
-      probe_r = step(probe_acc, el.tmp(el.elem(x, (ZERO,)), "x"))
-      acc_t = probe_r.type.strong
-
     start_idx = ZERO if init is not None else ONE
     steps = el.tmp(imax(isub(n, start_idx), ZERO), "fsteps")
     stride = _isqrt_ir(el, steps)
@@ -1153,14 +1102,10 @@ def checkpointed_fold(tape, el, combine, x: ArrayVal, init, what: str):
 
     acc_var = Var("acc", acc_t)
     el.mutables.add(acc_var.uid)
-    if init is not None:
-      el.emit(Assign(acc_var, cast(init, acc_t)))
-    else:
-      el.emit(Assign(acc_var, cast(el.elem(x, (ZERO,)), acc_t)))
+    el.emit(Assign(acc_var, cast(init if init is not None else el.elem(x, (ZERO,)), acc_t)))
 
     def fwd_step(k: Expr) -> None:
-      save_blk = [Store(ckpt.buf, idiv(k, stride), acc_var)]
-      el.emit(If(cmp("eq", imod(k, stride), ZERO), save_blk, []))
+      el.emit(If(cmp("eq", imod(k, stride), ZERO), [Store(ckpt.buf, idiv(k, stride), acc_var)], []))
       xi = el.tmp(el.elem(x, (iadd(start_idx, k),)), "x")
       el.emit(Assign(acc_var, cast(step(acc_var, xi), acc_t)))
 
@@ -1170,30 +1115,7 @@ def checkpointed_fold(tape, el, combine, x: ArrayVal, init, what: str):
   finally:
     tape.muted -= 1
 
-  # Dry-run probe to mark any outer touched adjoints
-  probe = Var("i", I)
-  el.nonneg.add(probe.uid)
-  el.upper[probe.uid] = n
-  el.loop_depth += 1
-  try:
-    with el.trial():
-      child = Tape(el, tape, dry=True, key=(*tape.key, "fold_ckpt_probe"))
-      a_var = Var("acc", acc_t)
-      el.block.append(Assign(a_var, Const(0.0, acc_t)))
-      child.leaf_scalar(el, a_var)
-      el.tape = child
-      try:
-        r = step(a_var, el.tmp(el.elem(x, (probe,)), "x"))
-      finally:
-        el.tape = tape
-      el.tape = None
-      try:
-        child.backward(el, r, Const(1.0, acc_t))
-      finally:
-        el.tape = tape
-  finally:
-    el.loop_depth -= 1
-
+  _dry_probe_scalar_combiner(tape, el, x, n, step, acc_t, "fold_ckpt_probe")
   node = Node("fold_ckpt", (x,), (ckpt, init, step, n, start_idx, steps, stride, n_segs, acc_t))
   tape.record(el, node)
   tape.register(el, node, out)
@@ -1202,8 +1124,6 @@ def checkpointed_fold(tape, el, combine, x: ArrayVal, init, what: str):
 
 def backward_fold_ckpt(tape, el, node, g: Expr) -> None:
   """Reverse pass for ``O(sqrt(N))`` checkpointed ``par.reduce`` folds."""
-  from .autodiff import Tape
-
   (x,) = node.inputs
   ckpt, init, step, n, start_idx, steps, stride, n_segs, acc_t = node.info
   tape.stale(el, node)
@@ -1222,8 +1142,7 @@ def backward_fold_ckpt(tape, el, node, g: Expr) -> None:
 
     def replay(u: Expr) -> None:
       el.emit(Store(win.buf, u, cur_var))
-      idx = iadd(start_idx, iadd(seg_start, u))
-      xi = el.tmp(el.elem(x, (idx,)), "x")
+      xi = el.tmp(el.elem(x, (iadd(start_idx, iadd(seg_start, u)),)), "x")
       el.emit(Assign(cur_var, cast(step(cur_var, xi), acc_t)))
 
     el.for_range(ZERO, seg_len, replay)
@@ -1231,108 +1150,49 @@ def backward_fold_ckpt(tape, el, node, g: Expr) -> None:
     def back(u_rev: Expr) -> None:
       u = el.tmp(isub(isub(seg_len, ONE), u_rev), "u")
       idx = iadd(start_idx, iadd(seg_start, u))
-      acc = Var("acc", acc_t)
-      el.block.append(Assign(acc, Load(win.buf, u)))
-      child = Tape(el, tape, dry=tape.dry, key=(*tape.key, id(node.origin)))
-      leaf = child.leaf_scalar(el, acc)
-      el.tape = child
-      try:
-        r = step(acc, el.tmp(el.elem(x, (idx,)), "x"))
-      finally:
-        el.tape = None
-      child.backward(el, r, el.tmp(Load(cell.buf, ZERO), "g"))
-      tot = leaf.total(el)
-      el.emit(Store(cell.buf, ZERO, cast(tot, acc_t) if tot is not None else Const(0.0, acc_t)))
+      _backprop_scalar_step(
+        tape, el, x, step, acc_t, Load(win.buf, u), idx, el.tmp(Load(cell.buf, ZERO), "g"), cell.buf, id(node.origin)
+      )
 
     el.for_range(ZERO, seg_len, back)
 
   el.for_range(ZERO, n_segs, seg_body)
-
   rest = el.tmp(Load(cell.buf, ZERO), "g")
-  if init is None:
-    tape.add(el, el.tmp(el.elem(x, (ZERO,)), "x"), rest)
-  else:
-    tape.add(el, init, rest)
+  tape.add(el, el.tmp(el.elem(x, (ZERO,)), "x") if init is None else init, rest)
 
 
 def differentiate_scan(tape, el, combine, x: ArrayVal, init, what: str) -> ArrayVal:
   """Checkpointed O(sqrt(N)) reverse-mode AD for 1-D ``par.scan(combine, x, init=...)``."""
-  from .autodiff import Node, Tape
-
-  tape.first_order(el, "a scan with a custom combiner")
-  if x.rank != 1:
-    x = el.flat_view(x)
-  if x.buf is None and x.cost > 24:
-    x = el.as_concrete(x)
-  n = el.tmp(x.shape[0], "n")
-  context = el.capture()
-
-  def step(acc, xi):
-    with el.restored(context):
-      return el.as_scalar(combine(acc, xi), "scan result")
+  from .autodiff import Node
 
   tape.muted += 1
   try:
-    with el.trial():
-      seed_t = init.type.strong if init is not None else x.elt
-      probe_acc = Var("acc", seed_t)
-      probe_r = step(probe_acc, el.tmp(el.elem(x, (ZERO,)), "x"))
-      acc_t = probe_r.type.strong
-
+    x, n, step, acc_t = _prepare_scalar_combiner(tape, el, combine, x, init, what, "scan")
     out = el.alloc_array(acc_t, (n,), label="scan_out")
     acc_var = Var("sacc", acc_t)
     el.mutables.add(acc_var.uid)
+
+    def fwd_body(i: Expr) -> None:
+      xi = el.tmp(el.elem(x, (i,)), "x")
+      el.emit(Assign(acc_var, cast(step(acc_var, xi), acc_t)))
+      el.emit(Store(out.buf, i, acc_var))
+
     if init is not None:
       el.emit(Assign(acc_var, cast(init, acc_t)))
-
-      def fwd_init(i: Expr) -> None:
-        xi = el.tmp(el.elem(x, (i,)), "x")
-        el.emit(Assign(acc_var, cast(step(acc_var, xi), acc_t)))
-        el.emit(Store(out.buf, i, acc_var))
-
-      el.for_range(ZERO, n, fwd_init)
+      el.for_range(ZERO, n, fwd_body)
     else:
       body_pos: list = []
       sc_pos = el.new_scope("if")
       with el.in_block(body_pos, sc_pos):
         el.emit(Assign(acc_var, cast(el.elem(x, (ZERO,)), acc_t)))
         el.emit(Store(out.buf, ZERO, acc_var))
-
-        def fwd_noinit(i: Expr) -> None:
-          xi = el.tmp(el.elem(x, (i,)), "x")
-          el.emit(Assign(acc_var, cast(step(acc_var, xi), acc_t)))
-          el.emit(Store(out.buf, i, acc_var))
-
-        el.for_range(ONE, n, fwd_noinit)
+        el.for_range(ONE, n, fwd_body)
         el.emit(ReleaseScope(sc_pos))
       el.emit(If(cmp("gt", n, ZERO), body_pos, []))
   finally:
     tape.muted -= 1
 
-  # Dry-run probe
-  probe = Var("i", I)
-  el.nonneg.add(probe.uid)
-  el.upper[probe.uid] = n
-  el.loop_depth += 1
-  try:
-    with el.trial():
-      child = Tape(el, tape, dry=True, key=(*tape.key, "scan_probe"))
-      a_var = Var("acc", acc_t)
-      el.block.append(Assign(a_var, Const(0.0, acc_t)))
-      child.leaf_scalar(el, a_var)
-      el.tape = child
-      try:
-        r = step(a_var, el.tmp(el.elem(x, (probe,)), "x"))
-      finally:
-        el.tape = tape
-      el.tape = None
-      try:
-        child.backward(el, r, Const(1.0, acc_t))
-      finally:
-        el.tape = tape
-  finally:
-    el.loop_depth -= 1
-
+  _dry_probe_scalar_combiner(tape, el, x, n, step, acc_t, "scan_probe")
   node = Node("scan_ad", (x,), (out, init, step, n, acc_t))
   tape.record(el, node)
   tape.register(el, node, out)
@@ -1341,14 +1201,11 @@ def differentiate_scan(tape, el, combine, x: ArrayVal, init, what: str) -> Array
 
 def backward_scan_ad(tape, el, node, g: ArrayVal) -> None:
   """Reverse pass for 1-D ``par.scan`` reusing stored forward prefix outputs as per-step states."""
-  from .autodiff import Tape
-
   (x,) = node.inputs
   out, init, step, n, acc_t = node.info
   tape.stale(el, node)
   g = el.as_concrete(g)
 
-  # Each output out[i] IS the state after step i, so prev state is out[i-1] (or init at i=0).
   carry = el.alloc_array(acc_t, (ONE,), zero=True, label="sadj")
   lower = ZERO if init is not None else ONE
 
@@ -1356,23 +1213,11 @@ def backward_scan_ad(tape, el, node, g: ArrayVal) -> None:
     prev = Load(out.buf, imax(isub(i, ONE), ZERO))
     if init is not None:
       prev = ops.select(cmp("gt", i, ZERO), prev, cast(init, acc_t))
-    acc = Var("acc", acc_t)
-    el.block.append(Assign(acc, prev))
     gi = el.tmp(ops.prim("add", (cast(el.elem(g, (i,)), acc_t), Load(carry.buf, ZERO)), acc_t), "g")
-    child = Tape(el, tape, dry=tape.dry, key=(*tape.key, id(node.origin)))
-    leaf = child.leaf_scalar(el, acc)
-    el.tape = child
-    try:
-      r = step(acc, el.tmp(el.elem(x, (i,)), "x"))
-    finally:
-      el.tape = None
-    child.backward(el, r, gi)
-    tot = leaf.total(el)
-    el.emit(Store(carry.buf, ZERO, cast(tot, acc_t) if tot is not None else Const(0.0, acc_t)))
+    _backprop_scalar_step(tape, el, x, step, acc_t, prev, i, gi, carry.buf, id(node.origin))
 
   el.for_range(isub(n, ONE), isub(lower, ONE), bstep, step=Const(-1, I))
   if init is None:
-    # At i = 0, out[0] = x[0], so d_x[0] += g[0] + carry
     body_pos: list = []
     sc_pos = el.new_scope("if")
     with el.in_block(body_pos, sc_pos):

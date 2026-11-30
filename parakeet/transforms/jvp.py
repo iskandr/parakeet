@@ -2,7 +2,7 @@
 Hessian-vector products (HVP), Jacobians, and ``@custom_jvp``.
 
 Forward-mode AD propagates ``(primal, tangent)`` pairs during elaboration with
-zero tape and ``O(1)`` extra memory — even through arbitrary runtime ``for`` /
+zero tape and ``O(1)`` extra memory, even through arbitrary runtime ``for`` /
 ``while`` loops, ``par.fold``, ``par.scan``, ``par.map``, ``RaggedArray``,
 records, and ``grad`` (giving forward-over-reverse ``hvp`` with zero ``O(N^2)``
 Hessian materialization).
@@ -21,7 +21,7 @@ from ..syntax.ir import Assign, Const, Expr, Load, Store, Var
 from ..syntax.ops import ZERO, I, cast, cmp, iadd
 from ..syntax.records import record_type
 from ..syntax.values import ArrayVal, describe
-from .ad_loops import flatten_tree, unflatten_tree, zero_like_leaf, zero_like_tree
+from .ad_builders import flatten_tree, unflatten_tree, zero_like_leaf, zero_like_tree
 from .derivatives import is_float, pushforward
 
 # ---------------------------------------------------------------------------

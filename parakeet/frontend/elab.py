@@ -315,9 +315,33 @@ class Elaborator(ArrayMixin):
     return self.frames[-1]
 
   def emit(self, stmt) -> None:
+    jvp = self.jvp
+    tangent_stmt = None
+    if jvp is not None and not jvp.muted:
+      if isinstance(stmt, Store) and stmt.buf.uid in jvp.buf_t:
+        dv = jvp.tangent_expr(self, stmt.value)
+        dbuf = jvp.buf_t[stmt.buf.uid]
+        with jvp.computing(self):
+          idx = self.tmp(stmt.index, "idx")
+          dval = self.tmp(cast(dv, dbuf.type.elt) if dv is not None else Const(0.0, dbuf.type.elt), "dv")
+        if idx is not stmt.index:
+          stmt = Store(stmt.buf, idx, stmt.value, stmt.atomic)
+        tangent_stmt = Store(dbuf, idx, dval, stmt.atomic)
+      elif isinstance(stmt, Assign) and stmt.var.uid in jvp.targets:
+        dtgt = jvp.targets[stmt.var.uid]
+        if isinstance(dtgt, Var):
+          dv = jvp.tangent_expr(self, stmt.value)
+          with jvp.computing(self):
+            dval = self.tmp(cast(dv, dtgt.type) if dv is not None else Const(0.0, dtgt.type), "dv")
+            if isinstance(dval, Var) and dval.uid == stmt.var.uid:
+              dval = self.copy_scalar(dval, "dv")
+          tangent_stmt = Assign(dtgt, dval)
     self.block.append(stmt)
     if self.tape is not None:
       _autodiff.observe(self, stmt)
+    if tangent_stmt is not None and jvp is not None:
+      with jvp.computing(self):
+        self.emit(tangent_stmt)
 
   def tmp(self, e, name: str = "t") -> Expr:
     """Bind a non-trivial scalar expression to a fresh variable."""
@@ -578,12 +602,7 @@ class Elaborator(ArrayMixin):
     jvp = self.jvp
     if isinstance(target, Var):
       sv = self.as_scalar(v, "value")
-      dv = jvp.tangent_expr(self, sv) if (jvp is not None and not jvp.muted and target.type.kind == "f") else None
       self.emit(Assign(target, cast(sv, target.type)))
-      if jvp is not None and not jvp.muted and target.uid in jvp.targets:
-        dt_var = jvp.targets[target.uid]
-        with jvp.computing(self):
-          self.emit(Assign(dt_var, cast(dv, dt_var.type) if dv is not None else Const(0.0, dt_var.type)))
       return
     elif isinstance(target, ArrayVal):
       info = self.targets[id(target)]
