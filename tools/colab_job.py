@@ -4,9 +4,9 @@ This is an on-demand hardware check, not part of the normal test suite or CI.
 It needs `runplz <https://github.com/pirl-unc/runplz>`_ and a Colab account::
 
     runplz colab tools/colab_job.py                  # NVIDIA T4, real CUDA
-    PK_COLAB_GPU=A100 runplz colab tools/colab_job.py
-    PK_COLAB_STAGES=cuda_core,showcase runplz colab tools/colab_job.py   # only some stages
-    PK_COLAB_TPU=v5e1 runplz colab tools/colab_job.py   # TPU host (CPU backends + probe)
+    PARAKEET_COLAB_GPU=A100 runplz colab tools/colab_job.py
+    PARAKEET_COLAB_STAGES=cuda_core,showcase runplz colab tools/colab_job.py   # only some stages
+    PARAKEET_COLAB_TPU=v5e1 runplz colab tools/colab_job.py   # TPU host (CPU backends + probe)
 
 Logs and a ``summary.json`` land in ``out/``.
 """
@@ -15,8 +15,8 @@ import os
 
 from runplz import App, ColabConfig, Image
 
-TPU = os.environ.get("PK_COLAB_TPU") or None
-GPU = None if TPU else os.environ.get("PK_COLAB_GPU", "T4")
+TPU = os.environ.get("PARAKEET_COLAB_TPU") or None
+GPU = None if TPU else os.environ.get("PARAKEET_COLAB_GPU", "T4")
 
 app = App("parakeet-hw", colab_config=ColabConfig(tpu=TPU))
 image = Image.from_registry("python:3.12")
@@ -142,4 +142,4 @@ def hardware_check(tpu: bool = False, stages: str = ""):
 
 @app.local_entrypoint()
 def main():
-  hardware_check.remote(tpu=bool(TPU), stages=os.environ.get("PK_COLAB_STAGES", ""))
+  hardware_check.remote(tpu=bool(TPU), stages=os.environ.get("PARAKEET_COLAB_STAGES", ""))

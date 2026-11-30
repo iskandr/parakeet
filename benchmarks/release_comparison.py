@@ -337,38 +337,38 @@ def _parakeet_implementations(task: str, *, include_loops: bool = True):
 
   impls = {
     "nn": [
-      ("pk-numpy", nearest_numpy),
-      ("pk-comp", nearest_comp),
-      ("pk-par", nearest_par),
-      ("pk-map", exact_1nn),
+      ("parakeet-numpy", nearest_numpy),
+      ("parakeet-comp", nearest_comp),
+      ("parakeet-par", nearest_par),
+      ("parakeet-map", exact_1nn),
     ],
     "rbf": [
-      ("pk-numpy", rbf_regression_numpy),
-      ("pk-helpers", rbf_regression_helpers),
-      ("pk-comp", rbf_regression_comp),
-      ("pk-par", rbf_regression_par),
+      ("parakeet-numpy", rbf_regression_numpy),
+      ("parakeet-helpers", rbf_regression_helpers),
+      ("parakeet-comp", rbf_regression_comp),
+      ("parakeet-par", rbf_regression_par),
     ],
     "causal": [
-      ("pk-numpy", causal_attention_numpy),
-      ("pk-helpers", causal_attention_helpers),
-      ("pk-par", causal_attention_par),
+      ("parakeet-numpy", causal_attention_numpy),
+      ("parakeet-helpers", causal_attention_helpers),
+      ("parakeet-par", causal_attention_par),
     ],
     "cce": [
-      ("pk-numpy", pk.jit(cross_entropy_numpy)),
-      ("pk-helpers", pk.jit(cross_entropy_helpers)),
-      ("pk-par", cross_entropy_par),
+      ("parakeet-numpy", pk.jit(cross_entropy_numpy)),
+      ("parakeet-helpers", pk.jit(cross_entropy_helpers)),
+      ("parakeet-par", cross_entropy_par),
     ],
     "split": [
-      ("pk-par", gbdt_split_par),
-      ("pk-comp", gbdt_split_comp),
-      ("pk-numpy", gbdt_split_numpy),
-      ("pk-loop", gbdt_split_loop),
+      ("parakeet-par", gbdt_split_par),
+      ("parakeet-comp", gbdt_split_comp),
+      ("parakeet-numpy", gbdt_split_numpy),
+      ("parakeet-loop", gbdt_split_loop),
     ],
   }[task]
   if include_loops and task == "nn":
-    impls = [*impls, ("pk-loop", nearest_loop)]
+    impls = [*impls, ("parakeet-loop", nearest_loop)]
   elif include_loops and task == "rbf":
-    impls = [*impls, ("pk-loop", rbf_regression_loop)]
+    impls = [*impls, ("parakeet-loop", rbf_regression_loop)]
   return impls
 
 
@@ -782,7 +782,7 @@ def run(
 
           device = None
           counters = (0, 0, 0)
-          if provider == "array" and name.startswith("pk-"):
+          if provider == "array" and name.startswith(("parakeet-", "pk-")):
             from parakeet.backends.cuda import CudaDevice
 
             device = CudaDevice.get()
@@ -810,7 +810,11 @@ def run(
 
           item.update(median_ms=statistics.median(samples), samples_ms=samples)
         except unsupported as exc:
-          if name in ("pk-map", "pk-dsl") and task == "nn" and "temporary arrays inside the loop" in str(exc):
+          if (
+            name in ("parakeet-map", "parakeet-dsl", "pk-map", "pk-dsl")
+            and task == "nn"
+            and "temporary arrays inside the loop" in str(exc)
+          ):
             item["unsupported"] = str(exc)
           else:
             item["error"] = f"{type(exc).__name__}: {exc}"

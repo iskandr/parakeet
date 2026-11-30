@@ -1,0 +1,52 @@
+# Parakeet Benchmark Suite
+
+All Parakeet benchmarks share a central registry (`benchmarks/registry.py`),
+timing/provenance harness (`benchmarks/harness.py`), and unified CLI
+(`python -m benchmarks`).
+
+## Listing available benchmarks
+
+```bash
+python -m benchmarks --list
+```
+
+## Running locally
+
+```bash
+# Matched CPU suite (array, diverse, nanogpt)
+python -m benchmarks --benchmarks array,diverse,nanogpt --device cpu --scale suite --out-dir /tmp/parakeet-suite
+
+# GPU bioinformatics and scientific computing workloads
+python -m benchmarks --benchmarks bio,scientific --device cuda --out-dir /tmp/parakeet-gpu-scibio
+```
+
+## Running on Modal (NVIDIA A100 GPU and/or 32-core CPU)
+
+```bash
+# Run both A100 GPU and 32-core CPU in parallel at matched shapes
+modal run tools/modal_suite_bench.py --benchmarks array,diverse,nanogpt --out-dir /tmp/parakeet-suite
+
+# Run GPU + CPU bioinformatics & scientific suites
+modal run tools/modal_suite_bench.py --benchmarks bio,scientific --out-dir /tmp/parakeet-scibio
+
+# Run the real NVIDIA GPU CUDA pytest suite on Modal
+modal run tools/modal_cuda_test.py
+```
+
+## Running on Google Colab via `runplz`
+
+```bash
+# NVIDIA A100 GPU benchmarks (select any subset with PARAKEET_BENCHMARKS)
+PARAKEET_BENCH_MODE=gpu PARAKEET_COLAB_GPU=A100 PARAKEET_BENCHMARKS=array,diverse,nanogpt \
+  runplz --outputs-dir /tmp/parakeet-a100 colab tools/colab_full_bench.py
+
+# 24-core EPYC CPU benchmarks
+PARAKEET_BENCH_MODE=cpu PARAKEET_COLAB_TPU=v5e1 PARAKEET_BENCHMARKS=array,diverse,nanogpt,bio,scientific,pandas,trees \
+  runplz --outputs-dir /tmp/parakeet-cpu colab tools/colab_full_bench.py
+```
+
+## Regenerating benchmark figures
+
+```bash
+python tools/gen_benchmark_figures.py
+```

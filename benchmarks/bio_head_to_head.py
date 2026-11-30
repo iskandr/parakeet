@@ -1488,8 +1488,342 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
   svg_path.write_text("\n".join(lines) + "\n")
 
 
+def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> dict:
+  """Measure GPU first-call (compile + run) time, verify accuracy, and record warmed replicates."""
+  t0 = time.perf_counter()
+  out = fn()
+  sync()
+  first_s = time.perf_counter() - t0
+  if check is not None:
+    check(out)
+  for _ in range(max(0, warmup - 1)):
+    fn()
+    sync()
+  samples = []
+  for _ in range(repeats):
+    t1 = time.perf_counter()
+    fn()
+    sync()
+    samples.append((time.perf_counter() - t1) * 1e3)
+  samples.sort()
+  med = float(np.median(samples))
+  q25, q75 = float(np.percentile(samples, 25)), float(np.percentile(samples, 75))
+  return {
+    "first_call_s": round(first_s, 4),
+    "median_ms": round(med, 4),
+    "iqr_ms": round(q75 - q25, 4),
+    "samples_ms": [round(x, 4) for x in samples],
+  }
+
+
+def run_gpu(repeats: int = 11) -> dict:
+  """Run GPU-natural data-parallel bioinformatics workloads on NVIDIA CUDA at exact CPU-matched shapes."""
+  import cupy as cp
+
+  par.config.device_fallback = "error"
+  par.config.device_threshold = 1
+  par.config.tensor_cores = True
+  cp_sync = cp.cuda.Stream.null.synchronize
+  rng = np.random.default_rng(42)
+  results: dict[str, dict] = {}
+
+  def _try_arm(arms: dict, name: str, fn, *, sync, check=None):
+    try:
+      arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
+    except Exception as exc:  # noqa: BLE001
+      print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)
+
+  torch = None
+  try:
+    import torch as _torch
+
+    if _torch.cuda.is_available():
+      torch = _torch
+  except ImportError:
+    pass
+
+  jax = None
+  jnp = None
+  try:
+    import jax as _jax
+    import jax.numpy as _jnp
+
+    _jax.config.update("jax_enable_x64", True)
+    if any(d.platform == "gpu" for d in _jax.devices()):
+      jax, jnp = _jax, _jnp
+  except Exception:  # noqa: BLE001
+    pass
+
+  # 1. Myers 64-bit Edit Distance (1,000 x 256 bp)
+  pats = rng.integers(0, 4, size=(1000, 256), dtype=np.uint8)
+  txts = rng.integers(0, 4, size=(1000, 256), dtype=np.uint8)
+  ref_ed = _batched_myers(pats, txts, _backend="multicore")
+  d_pats, d_txts = par.to_device(pats, backend="cuda"), par.to_device(txts, backend="cuda")
+  ed_arms: dict[str, dict] = {}
+  _try_arm(
+    ed_arms,
+    "Parakeet (Myers 64-bit)",
+    lambda: _batched_myers(d_pats, d_txts, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_ed),
+  )
+  results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
+
+  # 2. 2048-bit Tanimoto 1-NN (256 x 8,192 compounds)
+  q_fp = rng.integers(0, 1 << 63, size=(256, 32), dtype=np.uint64)
+  lib_fp = rng.integers(0, 1 << 63, size=(8192, 32), dtype=np.uint64)
+  ref_tan_idx = np.asarray(tanimoto_nearest_hit(q_fp, lib_fp, _backend="multicore"))
+  d_qfp, d_lfp = par.to_device(q_fp, backend="cuda"), par.to_device(lib_fp, backend="cuda")
+  tan_arms: dict[str, dict] = {}
+  _try_arm(
+    tan_arms,
+    "Parakeet (tiled)",
+    lambda: tanimoto_nearest_hit(d_qfp, d_lfp, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_tan_idx),
+  )
+  if torch is not None:
+    q_bits = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(np.float32)
+    l_bits = np.unpackbits(lib_fp.view(np.uint8), axis=1).astype(np.float32)
+    tq, tl = torch.as_tensor(q_bits, device="cuda"), torch.as_tensor(l_bits, device="cuda")
+
+    def _tc_tan(qb, lb):
+      inter = qb @ lb.T
+      qa = qb.sum(dim=1, keepdim=True)
+      la = lb.sum(dim=1).unsqueeze(0)
+      sim = inter / (qa + la - inter).clamp(min=1.0)
+      return sim.argmax(dim=1)
+
+    _tc_tan_c = torch.compile(_tc_tan)
+    _try_arm(
+      tan_arms,
+      "PyTorch (torch.compile float32)",
+      lambda: _tc_tan_c(tq, tl),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_tan_idx),
+    )
+  results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
+
+  # 3. Batched Kabsch 3D RMSD (2,000 x 128 CA atoms)
+  q_ref = rng.standard_normal((128, 3)).astype(np.float64)
+  p_batch = rng.standard_normal((2000, 128, 3)).astype(np.float64)
+  ref_kabsch = batched_kabsch_rmsd(p_batch, q_ref, _backend="multicore")
+  d_pb, d_qr = par.to_device(p_batch, backend="cuda"), par.to_device(q_ref, backend="cuda")
+  kabsch_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (par.map)", batched_kabsch_rmsd),
+    ("Parakeet (comprehension)", batched_kabsch_rmsd_comp),
+  ):
+    _try_arm(
+      kabsch_arms,
+      label,
+      lambda f=fn: f(d_pb, d_qr, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_kabsch, atol=1e-5, rtol=1e-5),
+    )
+  if torch is not None:
+    tp, tq = torch.as_tensor(p_batch, device="cuda"), torch.as_tensor(q_ref, device="cuda")
+
+    def _tc_kabsch():
+      pc = tp - tp.mean(dim=1, keepdim=True)
+      qc = tq - tq.mean(dim=0, keepdim=True)
+      h = torch.einsum("bni,nj->bij", pc, qc)
+      u, s, vh = torch.linalg.svd(h)
+      d = torch.sign(torch.linalg.det(torch.bmm(vh.transpose(1, 2), u.transpose(1, 2))))
+      s_adj = s.clone()
+      s_adj[:, -1] *= d
+      msd = ((pc * pc).sum(dim=(1, 2)) + (qc * qc).sum() - 2.0 * s_adj.sum(dim=1)) / tp.shape[1]
+      return torch.sqrt(msd.clamp(min=0.0))
+
+    _try_arm(
+      kabsch_arms,
+      "PyTorch (batched SVD)",
+      _tc_kabsch,
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_kabsch, atol=1e-5, rtol=1e-5),
+    )
+  results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
+
+  # 4. 6-channel BAM pileup (2,000,000 alignments)
+  contig_len = 50_000
+  ref_pos = rng.integers(0, contig_len, size=2_000_000, dtype=np.int64)
+  base_code = rng.integers(0, 4, size=2_000_000, dtype=np.int64)
+  phred_q = rng.integers(10, 41, size=2_000_000, dtype=np.int64)
+  is_rev = rng.integers(0, 2, size=2_000_000, dtype=np.int64)
+  ref_pile = single_pass_pileup(ref_pos, base_code, phred_q, is_rev, contig_len, _backend="multicore")
+  d_pile = tuple(par.to_device(x, backend="cuda") for x in (ref_pos, base_code, phred_q, is_rev))
+  pile_arms: dict[str, dict] = {}
+  _try_arm(
+    pile_arms,
+    "Parakeet (scatter_add)",
+    lambda: single_pass_pileup(*d_pile, contig_len, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_pile),
+  )
+  if torch is not None:
+    trp, tbc, tpq, trev = (torch.as_tensor(x, device="cuda") for x in (ref_pos, base_code, phred_q, is_rev))
+
+    def _tc_pile():
+      out = torch.zeros((6, contig_len), dtype=torch.int64, device="cuda")
+      ones = torch.ones_like(trp)
+      for c in range(4):
+        m = tbc == c
+        out[c].scatter_add_(0, trp[m], ones[m])
+      out[4].scatter_add_(0, trp, tpq)
+      out[5].scatter_add_(0, trp, trev)
+      return out
+
+    _try_arm(
+      pile_arms,
+      "PyTorch (scatter_add)",
+      _tc_pile,
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_pile),
+    )
+  results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
+
+  # 5. Backbone Ramachandran Dihedrals (500 proteins x 256 residues)
+  n_prot, n_res = 500, 256
+  bb_N = rng.standard_normal((n_prot, n_res, 3))
+  bb_CA = bb_N + np.array([1.46, 0.0, 0.0]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
+  bb_C = bb_CA + np.array([0.52, 1.38, 0.25]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
+  ref_phi, ref_psi = dihedral_backbone_comp(bb_N, bb_CA, bb_C, _backend="multicore")
+  d_bb = tuple(par.to_device(x, backend="cuda") for x in (bb_N, bb_CA, bb_C))
+  dih_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (comprehension)", dihedral_backbone_comp),
+    ("Parakeet (par.parfor)", dihedral_backbone_par),
+    ("Parakeet (NumPy)", dihedral_backbone_numpy),
+  ):
+    _try_arm(
+      dih_arms,
+      label,
+      lambda f=fn: f(*d_bb, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: (
+        np.testing.assert_allclose(np.asarray(out[0]), ref_phi, atol=1e-6, rtol=1e-6),
+        np.testing.assert_allclose(np.asarray(out[1]), ref_psi, atol=1e-6, rtol=1e-6),
+      ),
+    )
+  if torch is not None:
+    tN, tCA, tC = (torch.as_tensor(x, device="cuda") for x in (bb_N, bb_CA, bb_C))
+
+    def _tc_dih_one(p0, p1, p2, p3):
+      b1 = p1 - p0
+      b2 = p2 - p1
+      b3 = p3 - p2
+      n1 = torch.linalg.cross(b1, b2, dim=-1)
+      n2 = torch.linalg.cross(b2, b3, dim=-1)
+      u2 = b2 / torch.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
+      m1 = torch.linalg.cross(n1, u2, dim=-1)
+      x = (n1 * n2).sum(dim=-1)
+      y = (m1 * n2).sum(dim=-1)
+      return torch.atan2(y, x)
+
+    def _tc_rama(n_a, ca_a, c_a):
+      phi = _tc_dih_one(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:])
+      psi = _tc_dih_one(n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
+      return phi, psi
+
+    _tc_rama_c = torch.compile(_tc_rama)
+    _try_arm(
+      dih_arms,
+      "PyTorch (torch.compile)",
+      lambda: _tc_rama_c(tN, tCA, tC),
+      sync=torch.cuda.synchronize,
+      check=lambda out: (
+        np.testing.assert_allclose(out[0].cpu().numpy(), ref_phi, atol=1e-6, rtol=1e-6),
+        np.testing.assert_allclose(out[1].cpu().numpy(), ref_psi, atol=1e-6, rtol=1e-6),
+      ),
+    )
+  if jax is not None:
+    jN, jCA, jC = (jnp.asarray(x) for x in (bb_N, bb_CA, bb_C))
+
+    def _jx_dih_one(p0, p1, p2, p3):
+      b1 = p1 - p0
+      b2 = p2 - p1
+      b3 = p3 - p2
+      n1 = jnp.cross(b1, b2, axis=-1)
+      n2 = jnp.cross(b2, b3, axis=-1)
+      u2 = b2 / jnp.sqrt(jnp.sum(b2 * b2, axis=-1, keepdims=True))
+      m1 = jnp.cross(n1, u2, axis=-1)
+      x = jnp.sum(n1 * n2, axis=-1)
+      y = jnp.sum(m1 * n2, axis=-1)
+      return jnp.arctan2(y, x)
+
+    @jax.jit
+    def _jx_rama(n_a, ca_a, c_a):
+      phi = _jx_dih_one(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:])
+      psi = _jx_dih_one(n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
+      return phi, psi
+
+    _try_arm(
+      dih_arms,
+      "JAX (jit)",
+      lambda: tuple(a.block_until_ready() for a in _jx_rama(jN, jCA, jC)),
+      sync=lambda: None,
+      check=lambda out: (
+        np.testing.assert_allclose(np.asarray(out[0]), ref_phi, atol=1e-6, rtol=1e-6),
+        np.testing.assert_allclose(np.asarray(out[1]), ref_psi, atol=1e-6, rtol=1e-6),
+      ),
+    )
+  results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
+
+  # 6. C-alpha Contact Map (4,096 atoms, d < 8 A)
+  coords = rng.uniform(0.0, 60.0, size=(4096, 3)).astype(np.float64)
+  cutoff = 8.0
+  ref_ci, ref_cj = contact_map_comp(coords, cutoff, _backend="multicore")
+  ref_n_contacts = int(len(ref_ci))
+  d_coords = par.to_device(coords, backend="cuda")
+  cm_arms: dict[str, dict] = {}
+  for label, fn in (
+    ("Parakeet (comprehension)", contact_map_comp),
+    ("Parakeet (filter_pairs)", contact_map_filter_pairs),
+  ):
+    _try_arm(
+      cm_arms,
+      label,
+      lambda f=fn: f(d_coords, cutoff, _backend="cuda"),
+      sync=cp_sync,
+      check=lambda out: assert_contact_count(out, ref_n_contacts),
+    )
+  if torch is not None:
+    tc = torch.as_tensor(coords, device="cuda")
+
+    def _tc_cm():
+      d = torch.cdist(tc, tc)
+      mask = torch.triu(d < cutoff, diagonal=1)
+      return torch.nonzero(mask, as_tuple=True)
+
+    _try_arm(
+      cm_arms,
+      "PyTorch (cdist + nonzero)",
+      _tc_cm,
+      sync=torch.cuda.synchronize,
+      check=lambda out: assert_contact_count((out[0].cpu().numpy(), out[1].cpu().numpy()), ref_n_contacts),
+    )
+  results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
+
+  dev_name = str(cp.cuda.runtime.getDeviceProperties(0)["name"].decode("utf-8", errors="replace"))
+  return {
+    "device": "cuda",
+    "machine": dev_name,
+    "python": platform.python_version(),
+    "numpy": np.__version__,
+    "parakeet": par.__version__,
+    "repeats": repeats,
+    "workloads": results,
+  }
+
+
+def assert_contact_count(out, expected: int) -> None:
+  n_got = int(np.asarray(out[0]).shape[0])
+  assert n_got == expected, f"contact count mismatch: {n_got} != {expected}"
+
+
 def main():
   ap = argparse.ArgumentParser()
+  ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
   ap.add_argument("--fasta", default="/tmp/real_human_isoforms.fa")
   ap.add_argument("--repeats", type=int, default=11)
   ap.add_argument("--threads", type=int, default=None)
@@ -1513,8 +1847,10 @@ def main():
     except ImportError:
       pass
 
-  report = run_all(args.fasta, repeats=args.repeats)
-  print(f"\nMachine: {report['machine']} | Python {report['python']} | Parakeet {report['parakeet']}\n")
+  report = run_gpu(repeats=args.repeats) if args.device == "cuda" else run_all(args.fasta, repeats=args.repeats)
+  print(
+    f"\nMachine: {report['machine']} | device={args.device} | Python {report['python']} | Parakeet {report['parakeet']}\n"
+  )
   for _key, w in report["workloads"].items():
     print(f"=== {w['label']} ===")
     for name, s in w["arms"].items():
