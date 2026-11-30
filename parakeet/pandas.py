@@ -55,7 +55,7 @@ SUPPORTED_OPERATIONS: dict[str, str] = {
   "Series reductions & order stats": "sum(), mean(), min(), max(), count(), std(ddof=1), var(ddof=1), any(), all(), idxmin(), idxmax(), median(), quantile(q), corr(other)",
   "Series null handling": "isna()/isnull(), notna()/notnull(), fillna(value), ffill(), bfill(), interpolate(), dropna() -> IndexMap / IndexScan / IndexFilter",
   "Series transforms & windows": "shift(), diff(), pct_change(), isin(), cumsum(), cumprod(), cummax(), cummin(), expanding().{sum,mean,min,max}(), rolling(w).{sum,mean,min,max,var,std}(), ewm(alpha|span|halflife|com).{mean (parallel scan),var,std}()",
-  "Series string & datetime accessors": "str.{len,startswith,endswith,contains,lower,upper}() over RaggedArray[uint8]; dt.{year,month,day,dayofweek,weekday,dayofyear,quarter,hour,minute,second,nanosecond,is_leap_year} over naive datetime64/Arrow timestamps -> IndexMap",
+  "Series string & datetime accessors": "str.{len,startswith,endswith,contains,lower,upper}() over RaggedArray[uint8]; dt.{year,month,day,dayofweek,weekday,dayofyear,quarter,hour,minute,second,microsecond,nanosecond,is_leap_year} over naive datetime64/Arrow timestamps -> IndexMap",
   "Series sorting, ranking & binning": "sort_values(), argsort(), rank(), nlargest(), nsmallest(), unique(), nunique(), value_counts() (numeric and string), cut(x, bins), qcut(x, q)",
   "DataFrame column & row ops": "df['col'], df.col, df[['a', 'b']], df[mask], df['new'] = expr, df.loc[...], df.iloc[...], shape, copy(), head(), tail(), select(), assign(k=val_or_fn), pipe(), apply(axis=0|1), describe(), corr(), reset_index(), drop(), drop_duplicates(), rename(), dropna(), fillna(), sort_values(), nlargest(), nsmallest(), len(df), 'col' in df, iter(df)",
   "DataFrame GroupBy aggregations": "df.groupby(key_or_keys, n_groups=None, as_index=True) (numeric or string keys, single or multi-key) with sum()/mean()/min()/max()/prod()/count()/size()/var()/std()/first()/last()/nunique()/agg()/transform()/apply(); pivot_table()",
@@ -239,6 +239,149 @@ def _factorize_column(col):
   return uk, codes.astype(np.int64), None
 
 
+def _ms_unpack(x):
+  if isinstance(x, MaskedScalar):
+    return x.value, x.valid
+  return x, x == x
+
+
+@dataclass(frozen=True)
+class MaskedScalar:
+  """Null-propagating scalar wrapper used for nullable non-float columns in ``DataFrame.apply(axis=1)``."""
+
+  __parakeet_record__ = True
+
+  value: Any
+  valid: Any
+
+  def __add__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value + b, self.valid & vb)
+
+  def __radd__(self, other):
+    a, va = _ms_unpack(other)
+    return MaskedScalar(a + self.value, va & self.valid)
+
+  def __sub__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value - b, self.valid & vb)
+
+  def __rsub__(self, other):
+    a, va = _ms_unpack(other)
+    return MaskedScalar(a - self.value, va & self.valid)
+
+  def __mul__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value * b, self.valid & vb)
+
+  def __rmul__(self, other):
+    a, va = _ms_unpack(other)
+    return MaskedScalar(a * self.value, va & self.valid)
+
+  def __truediv__(self, other):
+    b, vb = _ms_unpack(other)
+    ok = self.valid & vb
+    return MaskedScalar(self.value / (b if ok else 1), ok)
+
+  def __rtruediv__(self, other):
+    a, va = _ms_unpack(other)
+    ok = va & self.valid
+    return MaskedScalar(a / (self.value if ok else 1), ok)
+
+  def __floordiv__(self, other):
+    b, vb = _ms_unpack(other)
+    ok = self.valid & vb
+    return MaskedScalar(self.value // (b if ok else 1), ok)
+
+  def __rfloordiv__(self, other):
+    a, va = _ms_unpack(other)
+    ok = va & self.valid
+    return MaskedScalar(a // (self.value if ok else 1), ok)
+
+  def __mod__(self, other):
+    b, vb = _ms_unpack(other)
+    ok = self.valid & vb
+    return MaskedScalar(self.value % (b if ok else 1), ok)
+
+  def __rmod__(self, other):
+    a, va = _ms_unpack(other)
+    ok = va & self.valid
+    return MaskedScalar(a % (self.value if ok else 1), ok)
+
+  def __pow__(self, other):
+    b, vb = _ms_unpack(other)
+    ok = self.valid & vb
+    return MaskedScalar(self.value ** (b if ok else 0), ok)
+
+  def __rpow__(self, other):
+    a, va = _ms_unpack(other)
+    ok = va & self.valid
+    return MaskedScalar(a ** (self.value if ok else 0), ok)
+
+  def __neg__(self):
+    return MaskedScalar(-self.value, self.valid)
+
+  def __pos__(self):
+    return MaskedScalar(+self.value, self.valid)
+
+  def __abs__(self):
+    return MaskedScalar(abs(self.value), self.valid)
+
+  def __invert__(self):
+    return MaskedScalar(~self.value, self.valid)
+
+  def __lt__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value < b, self.valid & vb)
+
+  def __le__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value <= b, self.valid & vb)
+
+  def __gt__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value > b, self.valid & vb)
+
+  def __ge__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value >= b, self.valid & vb)
+
+  def __eq__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value == b, self.valid & vb)
+
+  def __ne__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value != b, self.valid & vb)
+
+  def __and__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value & b, self.valid & vb)
+
+  def __rand__(self, other):
+    a, va = _ms_unpack(other)
+    return MaskedScalar(a & self.value, va & self.valid)
+
+  def __or__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value | b, self.valid & vb)
+
+  def __ror__(self, other):
+    a, va = _ms_unpack(other)
+    return MaskedScalar(a | self.value, va & self.valid)
+
+  def __xor__(self, other):
+    b, vb = _ms_unpack(other)
+    return MaskedScalar(self.value ^ b, self.valid & vb)
+
+  def __rxor__(self, other):
+    a, va = _ms_unpack(other)
+    return MaskedScalar(a ^ self.value, va & self.valid)
+
+  def __float__(self):
+    return float(self.value) if self.valid else np.nan
+
+
 @dataclass(frozen=True)
 class DatetimeAccessor:
   """Vectorized calendar accessor (``s.dt.*``) over a :class:`Series` of ``int64`` epoch nanoseconds."""
@@ -345,9 +488,14 @@ class DatetimeAccessor:
     return self._wrap((rem_ns // np.int64(1_000_000_000)) % np.int64(60))
 
   @property
+  def microsecond(self):
+    _, _, _, _, rem_ns = self._civil()
+    return self._wrap((rem_ns // np.int64(1_000)) % np.int64(1_000_000))
+
+  @property
   def nanosecond(self):
     _, _, _, _, rem_ns = self._civil()
-    return self._wrap(rem_ns % np.int64(1_000_000_000))
+    return self._wrap(rem_ns % np.int64(1_000))
 
 
 @dataclass(frozen=True)
@@ -1093,16 +1241,45 @@ class Series:
     return DatetimeAccessor(self)
 
   def replace(self, to_replace, value=None):
-    """Replace scalar value(s) or a ``{old: new}`` mapping with new value(s)."""
+    """Replace scalar value(s) or a ``{old: new}`` mapping with new value(s).
+
+    Matches ``np.nan`` / ``None`` against both IEEE NaN floats and Arrow
+    validity bitmaps, updating the output validity bitmap accordingly.
+    """
     is_m = isinstance(self.values, MaskedArray)
     raw = self.values.data if is_m else self.values
-    if isinstance(to_replace, dict):
-      out = raw
-      for old_k, new_v in to_replace.items():
-        out = np.where(raw == old_k, new_v, out)
+    orig_valid = self.values.valid if is_m else None
+    is_float = not isinstance(raw, RaggedArray) and raw.dtype.kind == "f"
+    if is_m:
+      elem_missing = (~orig_valid | np.isnan(raw)) if is_float else ~orig_valid
+    elif is_float:
+      elem_missing = np.isnan(raw)
     else:
-      out = np.where(raw == to_replace, value, raw)
-    return Series(MaskedArray(out, self.values.valid) if is_m else out, self.name)
+      elem_missing = np.zeros(len(raw), dtype=np.bool_)
+
+    def _apply_one(cur_out, cur_valid, old_k, new_v):
+      if old_k is None:
+        hit = elem_missing
+      else:
+        key_is_nan = old_k != old_k
+        eq_hit = (orig_valid & (raw == old_k)) if is_m else (raw == old_k)
+        hit = np.where(key_is_nan, elem_missing, eq_hit)
+      next_out = np.where(hit, new_v, cur_out)
+      if is_m:
+        new_valid = (new_v is not None) and (new_v == new_v)
+        next_valid = np.where(hit, new_valid, cur_valid)
+      else:
+        next_valid = cur_valid
+      return next_out, next_valid
+
+    out = raw
+    out_valid = orig_valid
+    if isinstance(to_replace, dict):
+      for old_k, new_v in to_replace.items():
+        out, out_valid = _apply_one(out, out_valid, old_k, new_v)
+    else:
+      out, out_valid = _apply_one(out, out_valid, to_replace, value)
+    return Series(MaskedArray(out, out_valid) if is_m else out, self.name)
 
   def interpolate(self):
     """Linearly interpolate missing (null / NaN) entries between surrounding valid observations."""
@@ -1473,7 +1650,7 @@ def _norm_agg_op(op) -> str:
   if isinstance(op, str):
     return op
   if op is len:
-    return "count"
+    return "size"
   if op is min:
     return "min"
   if op is max:
@@ -1481,6 +1658,12 @@ def _norm_agg_op(op) -> str:
   if op is sum:
     return "sum"
   raise ValueError(f"unsupported groupby aggregation {op!r}")
+
+
+def _agg_col_name(op) -> str:
+  if op is len:
+    return "len"
+  return _norm_agg_op(op)
 
 
 @dataclass(frozen=True)
@@ -1559,8 +1742,9 @@ class SeriesGroupBy:
         cols = {**cols, out_k: self.groupby._dispatch_agg(self.col_name, _norm_agg_op(op_spec))}
     else:
       for op_spec in ops:
+        col_name = _agg_col_name(op_spec)
         op_name = _norm_agg_op(op_spec)
-        cols = {**cols, op_name: self.groupby._dispatch_agg(self.col_name, op_name)}
+        cols = {**cols, col_name: self.groupby._dispatch_agg(self.col_name, op_name)}
     return DataFrame(Table(cols))
 
 
@@ -1657,11 +1841,15 @@ class GroupBy:
     mask = self._col_valid_mask(col)
     ones = np.ones(len(self.keys), dtype=np.int64)
     s1 = scatter_reduce(self.n_groups, self.keys, x, op="add", where=mask)
-    s2 = scatter_reduce(self.n_groups, self.keys, x * x, op="add", where=mask)
     c = scatter_reduce(self.n_groups, self.keys, ones, op="add", where=mask).astype(np.float64)
-    mean = s1 / c
+    if self.n_groups == 0:
+      return np.empty(0, dtype=np.float64)
+    mean = np.where(c > 0.0, s1 / c, 0.0)
+    safe_keys = np.where(self.key_valid, self.keys, 0) if self.key_valid is not None else self.keys
+    diff = x - mean[safe_keys]
+    sq_diff = scatter_reduce(self.n_groups, self.keys, diff * diff, op="add", where=mask)
     denom = c - ddof
-    return np.where(denom > 0.0, np.maximum(s2 - s1 * mean, 0.0) / denom, np.nan)
+    return np.where(denom > 0.0, sq_diff / denom, np.nan)
 
   def _gather_group_idx(self, col, grp_idx, has_val):
     raw = col.data if isinstance(col, MaskedArray) else col
@@ -1820,6 +2008,8 @@ class GroupBy:
       return self._agg_col(col, "mul")
     if op_s == "count":
       return self._count_col(col)
+    if op_s == "size":
+      return self._size_raw()
     if op_s == "var":
       return self._var_col(col)
     if op_s == "std":
@@ -1843,8 +2033,9 @@ class GroupBy:
     for out_k, target in spec.items():
       if isinstance(target, list):
         for op_spec in target:
+          col_label = _agg_col_name(op_spec)
           op_name = _norm_agg_op(op_spec)
-          cols = {**cols, out_k + "_" + op_name: self._dispatch_agg(out_k, op_name)}
+          cols = {**cols, out_k + "_" + col_label: self._dispatch_agg(out_k, op_name)}
       elif isinstance(target, tuple):
         col_name, op_spec = target
         cols = {**cols, out_k: self._dispatch_agg(col_name, op_spec)}
@@ -2040,14 +2231,24 @@ class DataFrame:
           col = col_dict[c]
           base = col.data if isinstance(col, MaskedArray) else col
           if not isinstance(base, RaggedArray):
-            if isinstance(col, MaskedArray) and base.dtype.kind == "f":
-              val = col.data[i] if col.valid[i] else np.nan
+            if isinstance(col, MaskedArray):
+              if base.dtype.kind == "f":
+                val = col.data[i] if col.valid[i] else np.nan
+              else:
+                safe_v = col.data[i] if col.valid[i] else (False if base.dtype == np.bool_ else 0)
+                val = MaskedScalar(safe_v, col.valid[i])
             else:
               val = base[i]
             row = {**row, c: val}
-        return fn(row)
+        res = fn(row)
+        if isinstance(res, MaskedScalar):
+          return res.value, res.valid
+        return res
 
-      return Series(_pimap(_row_fn, (n,)), "")
+      out = _pimap(_row_fn, (n,))
+      if isinstance(out, tuple):
+        return Series(MaskedArray(out[0], out[1]), "")
+      return Series(out, "")
     raise ValueError(f"apply() axis must be 0/'index' or 1/'columns', got {axis!r}")
 
   def describe(self):
@@ -2478,14 +2679,18 @@ def cut(x, bins, *, right: bool = True) -> Series:
       return Series(MaskedArray(np.zeros(len(raw), dtype=np.int64), np.zeros(len(raw), dtype=np.bool_)), name)
     lo = float(np.min(clean))
     hi = float(np.max(clean))
-    span = hi - lo
-    pad = 0.001 * span if span > 0.0 else max(abs(lo) * 0.001, 0.001)
-    # Match pandas: compute exact equal-width interior edges first, then extend ONLY the outer edge.
-    edges = np.linspace(lo, hi, bins + 1)
-    if right:
-      edges = np.concatenate((np.array([lo - pad], dtype=np.float64), edges[1:]))
+    if lo == hi:
+      # Match pandas: expand both ends symmetrically for constant input so values land in the center bin.
+      adj = 0.001 * abs(lo) if lo != 0.0 else 0.001
+      edges = np.linspace(lo - adj, hi + adj, bins + 1)
     else:
-      edges = np.concatenate((edges[:bins], np.array([hi + pad], dtype=np.float64)))
+      pad = 0.001 * (hi - lo)
+      # Match pandas: compute exact equal-width interior edges first, then extend ONLY the outer edge.
+      edges = np.linspace(lo, hi, bins + 1)
+      if right:
+        edges = np.concatenate((np.array([lo - pad], dtype=np.float64), edges[1:]))
+      else:
+        edges = np.concatenate((edges[:bins], np.array([hi + pad], dtype=np.float64)))
   else:
     edges = np.asarray(bins)
   n_bins = len(edges) - 1

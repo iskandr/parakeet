@@ -314,7 +314,7 @@ def test_pandas_wild_tutorials_live_parity():
 
   ref_gb = df.groupby("country")["price"].agg([len, "min", "max"]).reset_index()
   assert [bytes(s).decode() for s in gb_c_t.columns["country"]] == list(ref_gb["country"])
-  np.testing.assert_array_equal(gb_c_t.columns["count"], ref_gb["len"].to_numpy())
+  np.testing.assert_array_equal(gb_c_t.columns["len"], ref_gb["len"].to_numpy())
   np.testing.assert_allclose(gb_c_t.columns["min"], ref_gb["min"].to_numpy())
   np.testing.assert_allclose(gb_c_t.columns["max"], ref_gb["max"].to_numpy())
 
@@ -349,3 +349,57 @@ def test_pandas_wild_tutorials_live_parity():
 
   with pytest.raises(par.TypeInferenceError, match="DataFrame has no column or attribute"):
     bad_df_attr(df)
+
+
+def test_real_pandas_issues_135_to_140():
+  """Exact end-to-end parity against live pandas + pyarrow for issues #135-#140."""
+  import pandas as pd
+
+  @par.jit
+  def repro_all(d_apply, d_var, d_len, s_rep, s_rep_nullable, s_dt, s_cut):
+    r135 = d_apply.apply(lambda row: row["n"] + 1, axis=1).values
+    r136 = d_var.groupby("k").v.var().values
+    r137_len = d_len.groupby("k").v.agg(len).values
+    r137_cnt = d_len.groupby("k").v.agg("count").values
+    r138 = s_rep.replace(np.nan, 7.0).values
+    r138_m = s_rep_nullable.replace(np.nan, 7.0).values
+    r139_ns = s_dt.dt.nanosecond.values
+    r139_us = s_dt.dt.microsecond.values
+    r140 = pd.cut(s_cut, 3).values
+    return r135, r136, r137_len, r137_cnt, r138, r138_m, r139_ns, r139_us, r140
+
+  d_apply = pd.DataFrame({"n": pd.array([10, None, 30], dtype="Int64")})
+  d_var = pd.DataFrame({"k": [0, 0, 0], "v": [1e9, 1e9 + 1.0, 1e9 + 2.0]})
+  d_len = pd.DataFrame({"k": [1, 1, 2], "v": [4.0, np.nan, np.nan]})
+  s_rep = pd.Series([1.0, np.nan])
+  s_rep_nullable = pd.Series(pd.array([1.0, pd.NA], dtype="Float64"))
+  s_dt = pd.Series(pd.to_datetime(["1970-01-01T00:00:00.123456789", "1969-12-31T23:59:59.999999999"]))
+  s_cut = pd.Series([10.0, 10.0])
+
+  r135, r136, r137_len, r137_cnt, r138, r138_m, r139_ns, r139_us, r140 = repro_all(
+    d_apply, d_var, d_len, s_rep, s_rep_nullable, s_dt, s_cut
+  )
+
+  # #135
+  np.testing.assert_array_equal(r135.valid, [True, False, True])
+  np.testing.assert_array_equal(r135.data[[0, 2]], [11, 31])
+  # #136
+  np.testing.assert_allclose(r136, d_var.groupby("k").v.var().to_numpy(), rtol=1e-12, atol=1e-12)
+  # #137
+  np.testing.assert_array_equal(r137_len, d_len.groupby("k").v.agg(len).to_numpy())
+  np.testing.assert_array_equal(r137_cnt, d_len.groupby("k").v.agg("count").to_numpy())
+  # #138 (covers both unmasked NaN and Arrow/nullable validity bitmap)
+  from parakeet.arrow import MaskedArray
+
+  if isinstance(r138, MaskedArray):
+    np.testing.assert_array_equal(r138.valid, [True, True])
+    np.testing.assert_allclose(r138.data, s_rep.replace(np.nan, 7.0).to_numpy())
+  else:
+    np.testing.assert_allclose(r138, s_rep.replace(np.nan, 7.0).to_numpy())
+  np.testing.assert_array_equal(r138_m.valid, [True, True])
+  np.testing.assert_allclose(r138_m.data, [1.0, 7.0])
+  # #139
+  np.testing.assert_array_equal(r139_ns, s_dt.dt.nanosecond.to_numpy())
+  np.testing.assert_array_equal(r139_us, s_dt.dt.microsecond.to_numpy())
+  # #140
+  np.testing.assert_array_equal(r140.data, pd.cut(s_cut, 3, labels=False).to_numpy())

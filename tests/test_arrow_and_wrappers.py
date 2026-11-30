@@ -1584,7 +1584,7 @@ def test_wild_pandas_string_keys_datetime_and_methods_zero_dep():
   np.testing.assert_allclose(log_p, np.log(df["price"].values))
   np.testing.assert_allclose(hi, [0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
   assert [bytes(s) for s in gb_str_t.columns["country"]] == [b"prefix_00_alpha", b"prefix_00_beta", b"prefix_00_gamma"]
-  np.testing.assert_array_equal(gb_str_t.columns["count"], [2, 3, 1])
+  np.testing.assert_array_equal(gb_str_t.columns["len"], [2, 3, 1])
   np.testing.assert_allclose(gb_str_t.columns["min"], [20.0, 10.0, 40.0])
   np.testing.assert_allclose(gb_str_t.columns["max"], [50.0, 60.0, 40.0])
   assert len(gb_mk_v) == 5
@@ -1751,3 +1751,136 @@ def test_v116_reviewer_edge_cases():
   np.testing.assert_array_equal(ts_ord, [2, 0, 1])
   np.testing.assert_array_equal(dt_yr.valid, [True, False, True])
   np.testing.assert_array_equal(dt_yr.data[[0, 2]], [2024, 2024])
+
+
+def test_pandas_bugfixes_135_to_140():
+  """Regression tests for GitHub issues #135-#140 (nullable apply, shifted var, agg(len), replace(nan), dt.nanosecond, constant cut)."""
+  import parakeet.arrow as pa_pk
+  import parakeet.pandas as ppd
+
+  @par.jit
+  def check_all(df_apply, df_var, df_len, s_nan_unmasked, s_nan_masked, s_garbage_masked, s_dt, s_const, s_zero):
+    # #135: apply(axis=1) on nullable integer must propagate missingness without reading backing payload
+    a_add = df_apply.apply(lambda row: row["n"] + 1, axis=1).values
+    a_div = df_apply.apply(lambda row: 100 // row["n"], axis=1).values
+    # #136: GroupBy.var/std on large shifted values (no catastrophic cancellation)
+    g_var = df_var.groupby("k").v.var().values
+    g_std = df_var.groupby("k").v.std().values
+    # #137: GroupBy.agg(len) counts total rows including NaNs; count counts valid rows only
+    g_len = df_len.groupby("k").v.agg(len).values
+    g_cnt = df_len.groupby("k").v.agg("count").values
+    g_both = df_len.groupby("k").v.agg([len, "count"]).table
+    # #138: Series.replace(np.nan, val) on unmasked float, masked NaN, and masked garbage payload
+    r_unm = s_nan_unmasked.replace(np.nan, 7.0).values
+    r_msk = s_nan_masked.replace(np.nan, 7.0).values
+    r_gbg = s_garbage_masked.replace(np.nan, 7.0).values
+    r_no_false = s_garbage_masked.replace(999.0, 7.0).values
+    r_to_nan = s_nan_masked.replace(1.0, np.nan).values
+    # #139: Series.dt.nanosecond (mod 1_000) and microsecond (mod 1_000_000)
+    dt_ns = s_dt.dt.nanosecond.values
+    dt_us = s_dt.dt.microsecond.values
+    # #140: pd.cut on constant input expands both ends symmetrically
+    cut_3_r = ppd.cut(s_const, 3, right=True).values
+    cut_3_l = ppd.cut(s_const, 3, right=False).values
+    cut_4_r = ppd.cut(s_const, 4, right=True).values
+    cut_4_l = ppd.cut(s_const, 4, right=False).values
+    cut_z = ppd.cut(s_zero, 3, right=True).values
+    return (
+      a_add,
+      a_div,
+      g_var,
+      g_std,
+      g_len,
+      g_cnt,
+      g_both,
+      r_unm,
+      r_msk,
+      r_gbg,
+      r_no_false,
+      r_to_nan,
+      dt_ns,
+      dt_us,
+      cut_3_r,
+      cut_3_l,
+      cut_4_r,
+      cut_4_l,
+      cut_z,
+    )
+
+  # Use non-zero garbage payload (999999) in the invalid slot to prove it is never read
+  df_apply = ppd.DataFrame(
+    {"n": pa_pk.MaskedArray(np.array([10, 999999, 30], dtype=np.int64), np.array([True, False, True], dtype=np.bool_))}
+  )
+  df_var = ppd.DataFrame(
+    {"k": np.array([0, 0, 0, 1, 1], dtype=np.int64), "v": np.array([1e9, 1e9 + 1.0, 1e9 + 2.0, np.nan, np.nan])}
+  )
+  df_len = ppd.DataFrame({"k": np.array([1, 1, 2], dtype=np.int64), "v": np.array([4.0, np.nan, np.nan])})
+  s_nan_unmasked = ppd.Series(np.array([1.0, np.nan]))
+  s_nan_masked = ppd.Series(pa_pk.MaskedArray(np.array([1.0, np.nan]), np.array([True, False], dtype=np.bool_)))
+  s_garbage_masked = ppd.Series(pa_pk.MaskedArray(np.array([1.0, 999.0]), np.array([True, False], dtype=np.bool_)))
+  # 1970-01-01T00:00:00.123456789 and 1969-12-31T23:59:59.999999999
+  s_dt = ppd.Series(np.array([123_456_789, -1], dtype=np.int64))
+  s_const = ppd.Series(np.array([10.0, 10.0]))
+  s_zero = ppd.Series(np.array([0.0, 0.0]))
+
+  (
+    a_add,
+    a_div,
+    g_var,
+    g_std,
+    g_len,
+    g_cnt,
+    g_both,
+    r_unm,
+    r_msk,
+    r_gbg,
+    r_no_false,
+    r_to_nan,
+    dt_ns,
+    dt_us,
+    cut_3_r,
+    cut_3_l,
+    cut_4_r,
+    cut_4_l,
+    cut_z,
+  ) = check_all(df_apply, df_var, df_len, s_nan_unmasked, s_nan_masked, s_garbage_masked, s_dt, s_const, s_zero)
+
+  # #135: missingness preserved independently of backing payload (and division doesn't crash on invalid slot)
+  assert isinstance(a_add, pa_pk.MaskedArray)
+  np.testing.assert_array_equal(a_add.valid, [True, False, True])
+  np.testing.assert_array_equal(a_add.data[[0, 2]], [11, 31])
+  assert a_add.data[1] != 1000000  # backing payload 999999 was never fed to callback
+  np.testing.assert_array_equal(a_div.valid, [True, False, True])
+  np.testing.assert_array_equal(a_div.data[[0, 2]], [10, 3])
+
+  # #136: exact variance/std on shifted values, NaN on all-missing group
+  np.testing.assert_allclose(g_var[0], 1.0, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(g_std[0], 1.0, rtol=1e-12, atol=1e-12)
+  assert np.isnan(g_var[1])
+
+  # #137: len -> total row count [2, 1], count -> valid row count [1, 0]
+  np.testing.assert_array_equal(g_len, [2, 1])
+  np.testing.assert_array_equal(g_cnt, [1, 0])
+  np.testing.assert_array_equal(g_both.columns["len"], [2, 1])
+  np.testing.assert_array_equal(g_both.columns["count"], [1, 0])
+
+  # #138: replace(np.nan, 7.0) fills missing entries and sets valid=True; non-NaN key skips invalid slots
+  np.testing.assert_allclose(r_unm, [1.0, 7.0])
+  np.testing.assert_array_equal(r_msk.valid, [True, True])
+  np.testing.assert_allclose(r_msk.data, [1.0, 7.0])
+  np.testing.assert_array_equal(r_gbg.valid, [True, True])
+  np.testing.assert_allclose(r_gbg.data, [1.0, 7.0])
+  np.testing.assert_array_equal(r_no_false.valid, [True, False])
+  np.testing.assert_array_equal(r_to_nan.valid, [False, False])
+
+  # #139: nanosecond is mod 1_000, microsecond is mod 1_000_000
+  np.testing.assert_array_equal(dt_ns, [789, 999])
+  np.testing.assert_array_equal(dt_us, [123456, 999999])
+
+  # #140: constant pd.cut matches pandas bin indices for right=True/False and bins=3/4
+  np.testing.assert_array_equal(cut_3_r.data, [1, 1])
+  np.testing.assert_array_equal(cut_3_l.data, [1, 1])
+  np.testing.assert_array_equal(cut_4_r.data, [1, 1])
+  np.testing.assert_array_equal(cut_4_l.data, [2, 2])
+  np.testing.assert_array_equal(cut_z.data, [1, 1])
+  assert bool(cut_3_r.valid.all() and cut_3_l.valid.all() and cut_z.valid.all())
