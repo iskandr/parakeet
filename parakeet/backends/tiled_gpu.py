@@ -291,14 +291,14 @@ def _choose_cuda_wmma_config(plan: ir.SharedTilePlan) -> tuple[int, int, int, in
     if n_hi is None and nh.hi is not None:
       n_hi = nh.hi
   if (m_hi is not None and m_hi <= 64) or (n_hi is not None and n_hi <= 64):
-    # 64x64x32 double-buffered: 4 warps (2x2), 2x2 WMMA/warp, 35.0 KiB SMEM
+    # 64x64x32 3-stage XOR-swizzled: 4 warps (2x2), 2x2 WMMA/warp, 48 KiB SMEM
     return 64, 64, 32, 2, 2, 2, 2, 128
   if n_hi is not None and n_hi <= 127:
-    # 128x64x16 double-buffered: 4 warps (2x2), 4x2 WMMA/warp, 28.5 KiB SMEM
-    return 128, 64, 16, 2, 2, 4, 2, 128
+    # 128x64x32 3-stage XOR-swizzled: 4 warps (2x2), 4x2 WMMA/warp, 72 KiB SMEM
+    return 128, 64, 32, 2, 2, 4, 2, 128
   if m_hi is not None and m_hi <= 127:
-    # 64x128x16 double-buffered: 4 warps (2x2), 2x4 WMMA/warp, 28.5 KiB SMEM
-    return 64, 128, 16, 2, 2, 2, 4, 128
+    # 64x128x32 3-stage XOR-swizzled: 4 warps (2x2), 2x4 WMMA/warp, 72 KiB SMEM
+    return 64, 128, 32, 2, 2, 2, 4, 128
   # SM-occupancy guard for large GPUs (e.g. A100 has 108 SMs): avoid leaving
   # >40% of SMs idle when 128x128 produces fewer than 96 blocks (e.g. 4096x256 -> 64 blocks).
   if m_hi is not None and n_hi is not None:
@@ -316,10 +316,10 @@ def _choose_cuda_wmma_config(plan: ir.SharedTilePlan) -> tuple[int, int, int, in
         return 64, 64, 32, 2, 2, 2, 2, 128
       if blocks_128 < 96:
         if m_hi >= n_hi:
-          return 128, 64, 16, 2, 2, 4, 2, 128
-        return 64, 128, 16, 2, 2, 2, 4, 128
-  # Default / large / dynamic: 128x128x16 double-buffered: 8 warps (4x2), 2x4 WMMA/warp, 36.5 KiB SMEM
-  return 128, 128, 16, 4, 2, 2, 4, 256
+          return 128, 64, 32, 2, 2, 4, 2, 128
+        return 64, 128, 32, 2, 2, 2, 4, 128
+  # Default / large / dynamic: 128x128x32 3-stage XOR-swizzled: 8 warps (4x2), 2x4 WMMA/warp, 96 KiB SMEM
+  return 128, 128, 32, 4, 2, 2, 4, 256
 
 
 def _extract_unit_stride_load(st: ir.TileStage, fast_var: ir.Var) -> tuple[ir.Var, list[ir.Stmt], ir.Expr] | None:
@@ -434,13 +434,22 @@ def _emit_cuda_wmma_stage_load(
   slow_full: bool = False,
   fast_full: bool = False,
   aligned_16: bool = False,
+  swizzle: bool = False,
+  flat_tile_size: int | None = None,
 ) -> None:
-  """Emit cooperative loading of one A or B tile into ``sh_name[buf_expr]``,
-  using 128-bit ``cp.async`` DMA when ``unit_load`` is contiguous.
+  """Emit cooperative loading of one A or B tile into ``sh_name`` stage ``buf_expr``,
+  using 128-bit ``cp.async.cg`` DMA when ``unit_load`` is contiguous.
 
-  When ``slow_full`` / ``fast_full`` / ``aligned_16`` are statically proven by
-  the shape-divisibility lattice (Hielscher's ``f^k`` interior tile fast path),
-  the bounds and alignment branches are elided completely."""
+  When ``swizzle=True`` (requires ``fast_dim >= 32`` and ``fast_dim % 32 == 0``),
+  applies the 0-way bank-conflict bijection ``col ^ (((row & 3) << 3) | (row & 4))``
+  so both row-major and col-major MMA loads have zero bank conflicts with zero padding."""
+
+  def _sh_elem(ts_expr: str, tf_expr: str) -> str:
+    col = f"(({tf_expr}) ^ (((({ts_expr}) & 3) << 3) | (({ts_expr}) & 4)))" if swizzle else tf_expr
+    if flat_tile_size is not None:
+      return f"{sh_name}[({buf_expr}) * {flat_tile_size} + ({ts_expr}) * {sh_stride} + {col}]"
+    return f"{sh_name}[{buf_expr}][({ts_expr}) * {sh_stride} + {col}]"
+
   if unit_load is not None and fast_dim % 4 == 0:
     u_buf, u_prep, u_idx = unit_load
     chunks_per_row = fast_dim // 4
@@ -452,7 +461,7 @@ def _emit_cuda_wmma_stage_load(
     lines.append(f"{pad}  const long long pk_tf = (pk_c & {chunks_per_row - 1}) << 2;")
     lines.append(f"{pad}  const long long {slow_var.name} = {slow_base} + pk_ts;")
     lines.append(f"{pad}  const long long {fast_var.name} = {fast_base} + pk_tf;")
-    lines.append(f"{pad}  float* pk_sp = &{sh_name}[{buf_expr}][pk_ts * {sh_stride} + pk_tf];")
+    lines.append(f"{pad}  float* pk_sp = &{_sh_elem('pk_ts', 'pk_tf')};")
     if slow_full and fast_full:
       _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
       em.block(u_prep, lines, len(pad) // 2 + 1)
@@ -519,7 +528,7 @@ def _emit_cuda_wmma_stage_load(
   if slow_full and fast_full:
     _emit_decl_locals(em, st.body, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
     em.block(st.body, lines, len(pad) // 2 + 1)
-    lines.append(f"{pad}  {sh_name}[{buf_expr}][pk_ts * {sh_stride} + pk_tf] = (float)({em.expr(st.value)});")
+    lines.append(f"{pad}  {_sh_elem('pk_ts', 'pk_tf')} = (float)({em.expr(st.value)});")
   else:
     cond_parts = []
     if not slow_full:
@@ -529,19 +538,19 @@ def _emit_cuda_wmma_stage_load(
     lines.append(f"{pad}  if ({' && '.join(cond_parts)}) {{")
     _emit_decl_locals(em, st.body, {slow_var.uid, fast_var.uid}, lines, pad + "    ")
     em.block(st.body, lines, len(pad) // 2 + 2)
-    lines.append(f"{pad}    {sh_name}[{buf_expr}][pk_ts * {sh_stride} + pk_tf] = (float)({em.expr(st.value)});")
+    lines.append(f"{pad}    {_sh_elem('pk_ts', 'pk_tf')} = (float)({em.expr(st.value)});")
     lines.append(f"{pad}  }} else {{")
-    lines.append(f"{pad}    {sh_name}[{buf_expr}][pk_ts * {sh_stride} + pk_tf] = 0.0f;")
+    lines.append(f"{pad}    {_sh_elem('pk_ts', 'pk_tf')} = 0.0f;")
     lines.append(f"{pad}  }}")
   lines.append(f"{pad}}}")
 
 
 _CUDA_WMMA_VARIANTS: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
-  (128, 128, 16, 4, 2, 2, 4, 256),  # 36.5 KiB SMEM: large GEMMs (4096x1024+)
-  (128, 64, 16, 2, 2, 4, 2, 128),  # 28.5 KiB SMEM: tall-skinny M >> N
-  (64, 128, 16, 2, 2, 2, 4, 128),  # 28.5 KiB SMEM: short-wide N >> M
-  (64, 64, 32, 2, 2, 2, 2, 128),  # 35.0 KiB SMEM: medium GEMMs (4096x256 -> 256 blks, BK=32) & dW
-  (32, 64, 32, 2, 2, 1, 2, 128),  # 27.6 KiB SMEM: small GEMMs (1024x128 -> 64 blks)
+  (128, 128, 32, 4, 2, 2, 4, 256),  # 96 KiB dyn SMEM (3-stage BK=32): large GEMMs
+  (128, 64, 32, 2, 2, 4, 2, 128),  # 72 KiB dyn SMEM (3-stage BK=32, 2 blk/SM): tall-skinny M >> N
+  (64, 128, 32, 2, 2, 2, 4, 128),  # 72 KiB dyn SMEM (3-stage BK=32, 2 blk/SM): short-wide N >> M
+  (64, 64, 32, 2, 2, 2, 2, 128),  # 48 KiB dyn SMEM (3-stage BK=32, 3 blk/SM): medium GEMMs & dW
+  (32, 64, 32, 2, 2, 1, 2, 128),  # 36 KiB dyn SMEM (3-stage BK=32, 4 blk/SM): small GEMMs
 )
 
 
@@ -571,6 +580,46 @@ def _select_cuda_wmma_variants(
   return out
 
 
+def _expr_has_unit_stride_in(expr: ir.Expr, var: ir.Var) -> bool:
+  """Return True if ``expr`` has exact additive coefficient +1 in ``var`` (so
+  ``expr(var + 1) == expr(var) + 1``)."""
+  uid = var.uid
+
+  def _coeff(e: ir.Expr, depth: int = 12) -> tuple[bool, int]:
+    if depth <= 0:
+      return False, 0
+    if isinstance(e, ir.Const):
+      return True, 0
+    if isinstance(e, ir.Var):
+      return (True, 1) if e.uid == uid else (True, 0)
+    if isinstance(e, ir.Prim):
+      if e.op == "add" and len(e.args) == 2:
+        ok0, c0 = _coeff(e.args[0], depth - 1)
+        ok1, c1 = _coeff(e.args[1], depth - 1)
+        return ok0 and ok1, c0 + c1
+      if e.op == "sub" and len(e.args) == 2:
+        ok0, c0 = _coeff(e.args[0], depth - 1)
+        ok1, c1 = _coeff(e.args[1], depth - 1)
+        return ok0 and ok1, c0 - c1
+      if e.op == "mul" and len(e.args) == 2:
+        a, b = e.args
+        ok0, c0 = _coeff(a, depth - 1)
+        ok1, c1 = _coeff(b, depth - 1)
+        if ok0 and ok1 and c0 == 0 and c1 == 0:
+          return True, 0
+        if ok0 and c0 == 0 and isinstance(a, ir.Const) and a.value == 1:
+          return ok1, c1
+        if ok1 and c1 == 0 and isinstance(b, ir.Const) and b.value == 1:
+          return ok0, c0
+        return False, 0
+    if any(isinstance(x, ir.Var) and x.uid == uid for x in ir.walk_expr(e)):
+      return False, 0
+    return True, 0
+
+  ok, c = _coeff(expr)
+  return ok and c == 1
+
+
 def _generate_matrix_unit_kernel(
   loop: ir.ParLoop,
   plan: ir.SharedTilePlan,
@@ -584,16 +633,17 @@ def _generate_matrix_unit_kernel(
   init_val: float,
   max_buffers: int | None = None,
   wmma_cfg: tuple[int, int, int, int, int, int, int, int] | None = None,
+  max_shared_mem_bytes: int = 48 * 1024,
 ) -> KernelPlan:
   """Generate a hardware matrix-unit block-tiled kernel:
 
   * ``target == "metal"``: Apple Silicon ``simdgroup_matrix<float, 8, 8>`` (full
     IEEE FP32, 128 threads = 4 SIMD-groups, ``64x64x16`` block, 10 KiB SRAM).
-  * ``target == "cuda"``: NVIDIA Ampere+/Ada ``nvcuda::wmma`` TF32 Tensor Cores
-    with shape-adapted tiles (``128x128x16`` 8-warp default, ``128x64x16``,
-    ``64x128x16``, or ``64x64x32``), native ``row_major`` / ``col_major``
-    operand layouts (all four NN/NT/TN/TT orientations coalesced), and
-    double-buffered 128-bit ``cp.async`` shared-memory pipelining.
+  * ``target == "cuda"``: NVIDIA Ampere+/Ada ``mma.sync.aligned.m16n8k8`` TF32
+    Tensor Cores with shape-adapted ``BK=32`` tiles, 3-stage ``cp.async.cg``
+    dynamic shared-memory pipelining, 0-way bank-conflict XOR-swizzled SMEM,
+    native ``row_major`` / ``col_major`` operand layouts (all four NN/NT/TN/TT
+    orientations coalesced), and vectorized ``float2`` register-direct epilogues.
 
   Both support arbitrary batch rank, arbitrary fused prologue stages (``sin(a) @
   cos(b)``), non-multiple-of-tile tail bounds, and arbitrary fused epilogues
@@ -604,19 +654,47 @@ def _generate_matrix_unit_kernel(
   st_col = plan.stages[col_idx]
   row_d0_fast = _stage_prefers_dim0_fast(st_row)
   col_d0_fast = _stage_prefers_dim0_fast(st_col)
+  dynamic_smem_bytes = 0
+  n_stages = 2
+  a_swizzle = False
+  b_swizzle = False
 
   if is_cuda:
     bm, bn, bk, wm, wn, r_m, r_n, threads = wmma_cfg if wmma_cfg is not None else _choose_cuda_wmma_config(plan)
     # Match SMEM orientation to each operand's unit-stride axis so all four
-    # NN/NT/TN/TT GEMMs stream contiguously with 128-bit cp.async DMA.
+    # NN/NT/TN/TT GEMMs stream contiguously with 128-bit cp.async.cg DMA.
     a_col_major = row_d0_fast
     b_col_major = not col_d0_fast
     a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
     b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
-    a_stride = a_fast + 4  # 16-byte aligned + bank-conflict-free
-    b_stride = b_fast + 4
+    # 0-way bank-conflict XOR swizzle when fast_dim >= 32 (multiple of 32): zero padding!
+    a_swizzle = a_fast >= 32 and (a_fast % 32 == 0)
+    b_swizzle = b_fast >= 32 and (b_fast % 32 == 0)
+    a_stride = a_fast if a_swizzle else (a_fast + 4)
+    b_stride = b_fast if b_swizzle else (b_fast + 4)
     a_size = a_slow * a_stride
     b_size = b_slow * b_stride
+    need_3stage = 3 * (a_size + b_size) * 4
+    need_2stage = 2 * (a_size + b_size) * 4
+    if need_3stage <= max_shared_mem_bytes:
+      n_stages = 3
+      dynamic_smem_bytes = need_3stage
+    elif need_2stage <= max_shared_mem_bytes:
+      n_stages = 2
+      dynamic_smem_bytes = need_2stage if need_2stage > 48 * 1024 else 0
+    else:
+      # Fallback for 48 KiB GPUs on 128x128: drop BK from 32 -> 16 (2 stages)
+      bk = 16
+      a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
+      b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
+      a_swizzle = a_fast >= 32 and (a_fast % 32 == 0)
+      b_swizzle = b_fast >= 32 and (b_fast % 32 == 0)
+      a_stride = a_fast if a_swizzle else (a_fast + 4)
+      b_stride = b_fast if b_swizzle else (b_fast + 4)
+      a_size = a_slow * a_stride
+      b_size = b_slow * b_stride
+      n_stages = 2
+      dynamic_smem_bytes = 0
     warp_m = bm // wm
     warp_n = bn // wn
     a_unit = _extract_unit_stride_load(st_row, st_row.index[0] if a_col_major else st_row.index[1])
@@ -756,10 +834,16 @@ def _generate_matrix_unit_kernel(
     lines.append("    return;")
     lines.append("  }")
 
-  # Shared / threadgroup tiles (pk_sh_a[0] also reused for zero-overhead epilogue staging)
+  # Shared / threadgroup tiles (dynamic SMEM enables 3-stage BK=32 up to 164 KiB on A100)
+  use_dyn_smem = is_cuda and dynamic_smem_bytes > 0
   if is_cuda:
-    lines.append(f"  __align__(16) __shared__ float pk_sh_a[2][{a_size}];")
-    lines.append(f"  __align__(16) __shared__ float pk_sh_b[2][{b_size}];")
+    if use_dyn_smem:
+      lines.append("  PK_EXTERN_SMEM(pk_dyn_smem);")
+      lines.append("  float* pk_sh_a = pk_dyn_smem;")
+      lines.append(f"  float* pk_sh_b = pk_dyn_smem + {n_stages * a_size};")
+    else:
+      lines.append(f"  __align__(16) __shared__ float pk_sh_a[{n_stages}][{a_size}];")
+      lines.append(f"  __align__(16) __shared__ float pk_sh_b[{n_stages}][{b_size}];")
   else:
     lines.append(f"  {sh_qual} float pk_sh_a[{a_size}];")
     lines.append(f"  {sh_qual} float pk_sh_b[{b_size}];")
@@ -822,110 +906,103 @@ def _generate_matrix_unit_kernel(
     a_aligned_16 = plan.stage_align4[row_idx][0 if a_col_major else 1] if row_idx < len(plan.stage_align4) else False
     b_aligned_16 = plan.stage_align4[col_idx][1 if b_col_major else 0] if col_idx < len(plan.stage_align4) else False
 
-    lines.append("  if (pk_k_start < pk_k_end) {")
-    # Prologue: prefetch first K tile into buffer 0
-    lines.append("    {")
-    _emit_cuda_wmma_stage_load(
-      em,
-      st_row,
-      "pk_sh_a",
-      "0",
-      a_slow,
-      a_fast,
-      a_stride,
-      a_slow_v,
-      a_fast_v,
-      "pk_k_start" if a_col_major else "pk_i0",
-      "pk_i0" if a_col_major else "pk_k_start",
-      a_slow_lim,
-      a_fast_lim,
-      threads,
-      a_unit,
-      lines,
-      "      ",
-      slow_full=a_slow_full,
-      fast_full=a_fast_full,
-      aligned_16=a_aligned_16,
-    )
-    _emit_cuda_wmma_stage_load(
-      em,
-      st_col,
-      "pk_sh_b",
-      "0",
-      b_slow,
-      b_fast,
-      b_stride,
-      b_slow_v,
-      b_fast_v,
-      "pk_j0" if b_col_major else "pk_k_start",
-      "pk_k_start" if b_col_major else "pk_j0",
-      b_slow_lim,
-      b_fast_lim,
-      threads,
-      b_unit,
-      lines,
-      "      ",
-      slow_full=b_slow_full,
-      fast_full=b_fast_full,
-      aligned_16=b_aligned_16,
-    )
-    lines.append("      pk_cp_async_commit();")
-    lines.append("      pk_cp_async_wait();")
-    lines.append(f"      {barrier}")
-    lines.append("    }")
+    a_flat_sz = a_size if use_dyn_smem else None
+    b_flat_sz = b_size if use_dyn_smem else None
 
-    # Software-pipelined K-loop: 1 __syncthreads() per BK step, async load overlapped with WMMA!
-    lines.append("    int pk_stage = 0;")
-    lines.append(f"    for ({idx_t} pk_k0 = pk_k_start; pk_k0 < pk_k_end; pk_k0 += {bk}) {{")
-    lines.append(f"      const {idx_t} pk_k_next = pk_k0 + {bk};")
-    lines.append("      const int pk_next = pk_stage ^ 1;")
-    lines.append("      if (pk_k_next < pk_k_end) {")
-    _emit_cuda_wmma_stage_load(
-      em,
-      st_row,
-      "pk_sh_a",
-      "pk_next",
-      a_slow,
-      a_fast,
-      a_stride,
-      a_slow_v,
-      a_fast_v,
-      "pk_k_next" if a_col_major else "pk_i0",
-      "pk_i0" if a_col_major else "pk_k_next",
-      a_slow_lim,
-      a_fast_lim,
-      threads,
-      a_unit,
-      lines,
-      "        ",
-      slow_full=a_slow_full,
-      fast_full=a_fast_full,
-      aligned_16=a_aligned_16,
-    )
-    _emit_cuda_wmma_stage_load(
-      em,
-      st_col,
-      "pk_sh_b",
-      "pk_next",
-      b_slow,
-      b_fast,
-      b_stride,
-      b_slow_v,
-      b_fast_v,
-      "pk_j0" if b_col_major else "pk_k_next",
-      "pk_k_next" if b_col_major else "pk_j0",
-      b_slow_lim,
-      b_fast_lim,
-      threads,
-      b_unit,
-      lines,
-      "        ",
-      slow_full=b_slow_full,
-      fast_full=b_fast_full,
-      aligned_16=b_aligned_16,
-    )
-    lines.append("        pk_cp_async_commit();")
-    lines.append("      }")
+    def _sh_rd(name: str, stg: str, row_e: str, col_e: str, stride: int, swiz: bool, flat_sz: int | None) -> str:
+      c_idx = f"(({col_e}) ^ (((({row_e}) & 3) << 3) | (({row_e}) & 4)))" if swiz else f"({col_e})"
+      if flat_sz is not None:
+        return f"{name}[({stg}) * {flat_sz} + ({row_e}) * {stride} + {c_idx}]"
+      return f"{name}[{stg}][({row_e}) * {stride} + {c_idx}]"
+
+    def _emit_ab_stage(stg_expr: str, k_expr: str, pad_s: str) -> None:
+      _emit_cuda_wmma_stage_load(
+        em,
+        st_row,
+        "pk_sh_a",
+        stg_expr,
+        a_slow,
+        a_fast,
+        a_stride,
+        a_slow_v,
+        a_fast_v,
+        k_expr if a_col_major else "pk_i0",
+        "pk_i0" if a_col_major else k_expr,
+        a_slow_lim,
+        a_fast_lim,
+        threads,
+        a_unit,
+        lines,
+        pad_s,
+        slow_full=a_slow_full,
+        fast_full=a_fast_full,
+        aligned_16=a_aligned_16,
+        swizzle=a_swizzle,
+        flat_tile_size=a_flat_sz,
+      )
+      _emit_cuda_wmma_stage_load(
+        em,
+        st_col,
+        "pk_sh_b",
+        stg_expr,
+        b_slow,
+        b_fast,
+        b_stride,
+        b_slow_v,
+        b_fast_v,
+        "pk_j0" if b_col_major else k_expr,
+        k_expr if b_col_major else "pk_j0",
+        b_slow_lim,
+        b_fast_lim,
+        threads,
+        b_unit,
+        lines,
+        pad_s,
+        slow_full=b_slow_full,
+        fast_full=b_fast_full,
+        aligned_16=b_aligned_16,
+        swizzle=b_swizzle,
+        flat_tile_size=b_flat_sz,
+      )
+
+    lines.append("  if (pk_k_start < pk_k_end) {")
+    if n_stages == 3:
+      # 3-stage software pipeline (CUTLASS-style): prefetch stages 0 & 1, then wait_group 1
+      lines.append("    {")
+      _emit_ab_stage("0", "pk_k_start", "      ")
+      lines.append("      pk_cp_async_commit();")
+      lines.append(f"      const {idx_t} pk_k1 = pk_k_start + {bk};")
+      lines.append("      if (pk_k1 < pk_k_end) {")
+      _emit_ab_stage("1", "pk_k1", "        ")
+      lines.append("      }")
+      lines.append("      pk_cp_async_commit();")
+      lines.append("      pk_cp_async_wait_1();")
+      lines.append(f"      {barrier}")
+      lines.append("    }")
+      lines.append("    int pk_stage = 0;")
+      lines.append(f"    for ({idx_t} pk_k0 = pk_k_start; pk_k0 < pk_k_end; pk_k0 += {bk}) {{")
+      lines.append(f"      const {idx_t} pk_k_pref = pk_k0 + {2 * bk};")
+      lines.append("      const int pk_pref_stage = (pk_stage == 0) ? 2 : (pk_stage - 1);")
+      lines.append("      if (pk_k_pref < pk_k_end) {")
+      _emit_ab_stage("pk_pref_stage", "pk_k_pref", "        ")
+      lines.append("      }")
+      lines.append("      pk_cp_async_commit();")
+    else:
+      # 2-stage fallback for 48 KiB SMEM GPUs
+      lines.append("    {")
+      _emit_ab_stage("0", "pk_k_start", "      ")
+      lines.append("      pk_cp_async_commit();")
+      lines.append("      pk_cp_async_wait();")
+      lines.append(f"      {barrier}")
+      lines.append("    }")
+      lines.append("    int pk_stage = 0;")
+      lines.append(f"    for ({idx_t} pk_k0 = pk_k_start; pk_k0 < pk_k_end; pk_k0 += {bk}) {{")
+      lines.append(f"      const {idx_t} pk_k_next = pk_k0 + {bk};")
+      lines.append("      const int pk_next = pk_stage ^ 1;")
+      lines.append("      if (pk_k_next < pk_k_end) {")
+      _emit_ab_stage("pk_next", "pk_k_next", "        ")
+      lines.append("        pk_cp_async_commit();")
+      lines.append("      }")
 
     lines.append("      #pragma unroll")
     lines.append(f"      for ({idx_t} pk_tk = 0; pk_tk < {bk}; pk_tk += 8) {{")
@@ -934,46 +1011,54 @@ def _generate_matrix_unit_kernel(
     for rm in range(r_m):
       am = f"pk_sg_m * {warp_m} + {rm * 16}"
       if a_col_major:
+        r0, r1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
+        c0, c1 = f"{am} + pk_grp", f"{am} + pk_grp + 8"
         lines.append(
-          f"        pk_fa[{rm}][0] = pk_f32_to_tf32(pk_sh_a[pk_stage][(pk_tk + pk_tid4) * {a_stride} + {am} + pk_grp]);"
+          f"        pk_fa[{rm}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c0, a_stride, a_swizzle, a_flat_sz)});"
         )
         lines.append(
-          f"        pk_fa[{rm}][1] = pk_f32_to_tf32(pk_sh_a[pk_stage][(pk_tk + pk_tid4) * {a_stride} + {am} + pk_grp + 8]);"
+          f"        pk_fa[{rm}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c1, a_stride, a_swizzle, a_flat_sz)});"
         )
         lines.append(
-          f"        pk_fa[{rm}][2] = pk_f32_to_tf32(pk_sh_a[pk_stage][(pk_tk + pk_tid4 + 4) * {a_stride} + {am} + pk_grp]);"
+          f"        pk_fa[{rm}][2] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c0, a_stride, a_swizzle, a_flat_sz)});"
         )
         lines.append(
-          f"        pk_fa[{rm}][3] = pk_f32_to_tf32(pk_sh_a[pk_stage][(pk_tk + pk_tid4 + 4) * {a_stride} + {am} + pk_grp + 8]);"
+          f"        pk_fa[{rm}][3] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c1, a_stride, a_swizzle, a_flat_sz)});"
         )
       else:
+        r0, r1 = f"{am} + pk_grp", f"{am} + pk_grp + 8"
+        c0, c1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
         lines.append(
-          f"        pk_fa[{rm}][0] = pk_f32_to_tf32(pk_sh_a[pk_stage][({am} + pk_grp) * {a_stride} + pk_tk + pk_tid4]);"
+          f"        pk_fa[{rm}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c0, a_stride, a_swizzle, a_flat_sz)});"
         )
         lines.append(
-          f"        pk_fa[{rm}][1] = pk_f32_to_tf32(pk_sh_a[pk_stage][({am} + pk_grp + 8) * {a_stride} + pk_tk + pk_tid4]);"
+          f"        pk_fa[{rm}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c0, a_stride, a_swizzle, a_flat_sz)});"
         )
         lines.append(
-          f"        pk_fa[{rm}][2] = pk_f32_to_tf32(pk_sh_a[pk_stage][({am} + pk_grp) * {a_stride} + pk_tk + pk_tid4 + 4]);"
+          f"        pk_fa[{rm}][2] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c1, a_stride, a_swizzle, a_flat_sz)});"
         )
         lines.append(
-          f"        pk_fa[{rm}][3] = pk_f32_to_tf32(pk_sh_a[pk_stage][({am} + pk_grp + 8) * {a_stride} + pk_tk + pk_tid4 + 4]);"
+          f"        pk_fa[{rm}][3] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c1, a_stride, a_swizzle, a_flat_sz)});"
         )
     for rn in range(n_tiles_8):
       bn_off = f"pk_sg_n * {warp_n} + {rn * 8}"
       if b_col_major:
+        r0 = f"{bn_off} + pk_grp"
+        c0, c1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
         lines.append(
-          f"        pk_fb[{rn}][0] = pk_f32_to_tf32(pk_sh_b[pk_stage][({bn_off} + pk_grp) * {b_stride} + pk_tk + pk_tid4]);"
+          f"        pk_fb[{rn}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r0, c0, b_stride, b_swizzle, b_flat_sz)});"
         )
         lines.append(
-          f"        pk_fb[{rn}][1] = pk_f32_to_tf32(pk_sh_b[pk_stage][({bn_off} + pk_grp) * {b_stride} + pk_tk + pk_tid4 + 4]);"
+          f"        pk_fb[{rn}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r0, c1, b_stride, b_swizzle, b_flat_sz)});"
         )
       else:
+        r0, r1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
+        c0 = f"{bn_off} + pk_grp"
         lines.append(
-          f"        pk_fb[{rn}][0] = pk_f32_to_tf32(pk_sh_b[pk_stage][(pk_tk + pk_tid4) * {b_stride} + {bn_off} + pk_grp]);"
+          f"        pk_fb[{rn}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r0, c0, b_stride, b_swizzle, b_flat_sz)});"
         )
         lines.append(
-          f"        pk_fb[{rn}][1] = pk_f32_to_tf32(pk_sh_b[pk_stage][(pk_tk + pk_tid4 + 4) * {b_stride} + {bn_off} + pk_grp]);"
+          f"        pk_fb[{rn}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r1, c0, b_stride, b_swizzle, b_flat_sz)});"
         )
     for rm in range(r_m):
       for rn in range(n_tiles_8):
@@ -985,11 +1070,18 @@ def _generate_matrix_unit_kernel(
           f"pk_c[{rm}][{rn}][0], pk_c[{rm}][{rn}][1], pk_c[{rm}][{rn}][2], pk_c[{rm}][{rn}][3]);"
         )
     lines.append("      }")
-    lines.append("      if (pk_k_next < pk_k_end) {")
-    lines.append("        pk_cp_async_wait();")
-    lines.append(f"        {barrier}")
-    lines.append("      }")
-    lines.append("      pk_stage = pk_next;")
+    if n_stages == 3:
+      lines.append(f"      if (pk_k0 + {bk} < pk_k_end) {{")
+      lines.append("        pk_cp_async_wait_1();")
+      lines.append(f"        {barrier}")
+      lines.append("      }")
+      lines.append("      pk_stage = (pk_stage == 2) ? 0 : (pk_stage + 1);")
+    else:
+      lines.append("      if (pk_k_next < pk_k_end) {")
+      lines.append("        pk_cp_async_wait();")
+      lines.append(f"        {barrier}")
+      lines.append("      }")
+      lines.append("      pk_stage = pk_next;")
     lines.append("    }")
     lines.append("  }")
   else:
@@ -1068,42 +1160,99 @@ def _generate_matrix_unit_kernel(
     ep_full = m_div_bm and n_div_bn
     ep_pad = "        " if ep_full else "          "
     ep_ind = 4 if ep_full else 5
-    lines.append("  #pragma unroll")
-    lines.append(f"  for (int pk_rm = 0; pk_rm < {r_m}; ++pk_rm) {{")
-    lines.append("    #pragma unroll")
-    lines.append(f"    for (int pk_rn = 0; pk_rn < {n_tiles_8}; ++pk_rn) {{")
-    lines.append("      #pragma unroll")
-    lines.append("      for (int pk_e = 0; pk_e < 4; ++pk_e) {")
-    lines.append(
-      f"        const {idx_t} {i_var.name} = pk_i0 + pk_sg_m * {warp_m} + pk_rm * 16 + pk_grp + ((pk_e >> 1) << 3);"
+    can_vec2_ep = (
+      ep_full
+      and pure_ep is not None
+      and len(pure_ep[0]) == 0
+      and pure_ep[1].buf.type.elt == Float32
+      and isinstance(pure_ep[1].value, ir.Var)
+      and pure_ep[1].value.uid == fold.result.uid
+      and _expr_has_unit_stride_in(pure_ep[1].index, j_var)
     )
-    lines.append(
-      f"        const {idx_t} {j_var.name} = pk_j0 + pk_sg_n * {warp_n} + pk_rn * 8 + (pk_tid4 << 1) + (pk_e & 1);"
-    )
-    if not ep_full:
-      lines.append(f"        if ({i_var.name} < pk_M && {j_var.name} < pk_N) {{")
-    lines.append(f"{ep_pad}const float {fold.result.name} = pk_c[pk_rm][pk_rn][pk_e];")
-    if split_k_enabled and pure_ep is not None:
-      prefix_ep, store_ep = pure_ep
-      _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
-      em.block(prefix_ep, lines, ep_ind)
+    if can_vec2_ep:
+      assert pure_ep is not None
+      _, store_ep = pure_ep
       st_idx = em.expr(store_ep.index)
-      st_val = em.expr(store_ep.value)
-      lines.append(f"{ep_pad}if (pk_sk_ws_mode) {{")
-      lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[pk_sk * pk_batch_mn + ({st_idx})] = {st_val};")
-      lines.append(f"{ep_pad}}} else if (pk_split_k > 1) {{")
-      lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
-      lines.append(f"{ep_pad}}} else {{")
-      lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
-      lines.append(f"{ep_pad}}}")
+      st_buf = em.data(store_ep.buf)
+      lines.append("  #pragma unroll")
+      lines.append(f"  for (int pk_rm = 0; pk_rm < {r_m}; ++pk_rm) {{")
+      lines.append("    #pragma unroll")
+      lines.append(f"    for (int pk_rn = 0; pk_rn < {n_tiles_8}; ++pk_rn) {{")
+      lines.append(f"      const {idx_t} {j_var.name} = pk_j0 + pk_sg_n * {warp_n} + pk_rn * 8 + (pk_tid4 << 1);")
+      lines.append("      #pragma unroll")
+      lines.append("      for (int pk_er = 0; pk_er < 2; ++pk_er) {")
+      lines.append(
+        f"        const {idx_t} {i_var.name} = pk_i0 + pk_sg_m * {warp_m} + pk_rm * 16 + pk_grp + (pk_er << 3);"
+      )
+      lines.append("        const float pk_v0 = pk_c[pk_rm][pk_rn][pk_er * 2];")
+      lines.append("        const float pk_v1 = pk_c[pk_rm][pk_rn][pk_er * 2 + 1];")
+      lines.append(f"        const {idx_t} pk_ep_off = ({st_idx});")
+      if split_k_enabled:
+        lines.append("        if (pk_sk_ws_mode) {")
+        lines.append(f"          float* pk_dp = &{st_buf}[pk_sk * pk_batch_mn + pk_ep_off];")
+        lines.append("          if ((((unsigned long long)pk_dp) & 7ULL) == 0ULL) {")
+        lines.append("            *(float2*)pk_dp = make_float2(pk_v0, pk_v1);")
+        lines.append("          } else {")
+        lines.append("            pk_dp[0] = pk_v0; pk_dp[1] = pk_v1;")
+        lines.append("          }")
+        lines.append("        } else if (pk_split_k > 1) {")
+        lines.append(f"          atomicAdd(&{st_buf}[pk_ep_off], pk_v0);")
+        lines.append(f"          atomicAdd(&{st_buf}[pk_ep_off + 1], pk_v1);")
+        lines.append("        } else {")
+        lines.append(f"          float* pk_dp = &{st_buf}[pk_ep_off];")
+        lines.append("          if ((((unsigned long long)pk_dp) & 7ULL) == 0ULL) {")
+        lines.append("            *(float2*)pk_dp = make_float2(pk_v0, pk_v1);")
+        lines.append("          } else {")
+        lines.append("            pk_dp[0] = pk_v0; pk_dp[1] = pk_v1;")
+        lines.append("          }")
+        lines.append("        }")
+      else:
+        lines.append(f"        float* pk_dp = &{st_buf}[pk_ep_off];")
+        lines.append("        if ((((unsigned long long)pk_dp) & 7ULL) == 0ULL) {")
+        lines.append("          *(float2*)pk_dp = make_float2(pk_v0, pk_v1);")
+        lines.append("        } else {")
+        lines.append("          pk_dp[0] = pk_v0; pk_dp[1] = pk_v1;")
+        lines.append("        }")
+      lines.append("      }")
+      lines.append("    }")
+      lines.append("  }")
     else:
-      _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
-      em.block(epilogue_stmts, lines, ep_ind)
-    if not ep_full:
-      lines.append("        }")
-    lines.append("      }")
-    lines.append("    }")
-    lines.append("  }")
+      lines.append("  #pragma unroll")
+      lines.append(f"  for (int pk_rm = 0; pk_rm < {r_m}; ++pk_rm) {{")
+      lines.append("    #pragma unroll")
+      lines.append(f"    for (int pk_rn = 0; pk_rn < {n_tiles_8}; ++pk_rn) {{")
+      lines.append("      #pragma unroll")
+      lines.append("      for (int pk_e = 0; pk_e < 4; ++pk_e) {")
+      lines.append(
+        f"        const {idx_t} {i_var.name} = pk_i0 + pk_sg_m * {warp_m} + pk_rm * 16 + pk_grp + ((pk_e >> 1) << 3);"
+      )
+      lines.append(
+        f"        const {idx_t} {j_var.name} = pk_j0 + pk_sg_n * {warp_n} + pk_rn * 8 + (pk_tid4 << 1) + (pk_e & 1);"
+      )
+      if not ep_full:
+        lines.append(f"        if ({i_var.name} < pk_M && {j_var.name} < pk_N) {{")
+      lines.append(f"{ep_pad}const float {fold.result.name} = pk_c[pk_rm][pk_rn][pk_e];")
+      if split_k_enabled and pure_ep is not None:
+        prefix_ep, store_ep = pure_ep
+        _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
+        em.block(prefix_ep, lines, ep_ind)
+        st_idx = em.expr(store_ep.index)
+        st_val = em.expr(store_ep.value)
+        lines.append(f"{ep_pad}if (pk_sk_ws_mode) {{")
+        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[pk_sk * pk_batch_mn + ({st_idx})] = {st_val};")
+        lines.append(f"{ep_pad}}} else if (pk_split_k > 1) {{")
+        lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
+        lines.append(f"{ep_pad}}} else {{")
+        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
+        lines.append(f"{ep_pad}}}")
+      else:
+        _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
+        em.block(epilogue_stmts, lines, ep_ind)
+      if not ep_full:
+        lines.append("        }")
+      lines.append("      }")
+      lines.append("    }")
+      lines.append("  }")
   else:
     lines.append("  threadgroup float* pk_ep = &pk_sh_a[pk_sgid * 256];")
     lines.append("  for (int pk_rm = 0; pk_rm < 4; ++pk_rm) {")
@@ -1133,6 +1282,7 @@ def _generate_matrix_unit_kernel(
     "tm": 4,
     "tn": 4,
     "threads": threads,
+    "dynamic_smem_bytes": dynamic_smem_bytes,
     "matrix_unit": "wmma" if is_cuda else "simdgroup_matrix",
     "shape": shape_meta,
   }
@@ -1416,6 +1566,9 @@ def generate_tiled_gpu_kernel(
       if mm is not None:
         row_idx, col_idx, fold, init_val = mm
         if target == "cuda":
+          max_smem = (
+            int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
+          )
           primary_cfg = _choose_cuda_wmma_config(plan)
           kp = _generate_matrix_unit_kernel(
             loop,
@@ -1430,13 +1583,15 @@ def generate_tiled_gpu_kernel(
             init_val,
             max_buffers=max_buffers,
             wmma_cfg=primary_cfg,
+            max_shared_mem_bytes=max_smem,
           )
           variants: list[dict] = [
             {
-              "bm": primary_cfg[0],
-              "bn": primary_cfg[1],
-              "bk": primary_cfg[2],
-              "threads": primary_cfg[7],
+              "bm": int(kp.extra["tiled"]["bm"]),
+              "bn": int(kp.extra["tiled"]["bn"]),
+              "bk": int(kp.extra["tiled"]["bk"]),
+              "threads": int(kp.extra["tiled"]["threads"]),
+              "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
               "source": kp.source,
               "compiled": None,
             }
@@ -1456,13 +1611,15 @@ def generate_tiled_gpu_kernel(
               init_val,
               max_buffers=max_buffers,
               wmma_cfg=vcfg,
+              max_shared_mem_bytes=max_smem,
             )
             variants.append(
               {
-                "bm": vcfg[0],
-                "bn": vcfg[1],
-                "bk": vcfg[2],
-                "threads": vcfg[7],
+                "bm": int(v_kp.extra["tiled"]["bm"]),
+                "bn": int(v_kp.extra["tiled"]["bn"]),
+                "bk": int(v_kp.extra["tiled"]["bk"]),
+                "threads": int(v_kp.extra["tiled"]["threads"]),
+                "dynamic_smem_bytes": int(v_kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
                 "source": v_kp.source,
                 "compiled": None,
               }

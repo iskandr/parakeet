@@ -115,6 +115,7 @@ typedef CUresult (*fn_cuModuleLoadDataEx)(
     unsigned int numOptions, int* options, void** optionValues);
 typedef CUresult (*fn_cuModuleGetFunction)(CUfunction* hfunc, CUmodule hmod, const char* name);
 typedef CUresult (*fn_cuModuleUnload)(CUmodule hmod);
+typedef CUresult (*fn_cuFuncSetAttribute)(CUfunction hfunc, int attrib, int value);
 
 /* CUDA Graph Driver API function pointers */
 typedef CUresult (*fn_cuGraphCreate)(CUgraph* phGraph, unsigned int flags);
@@ -169,12 +170,14 @@ typedef struct {
   int32_t buf_offsets[PK_MAX_BUFS];
   uint8_t buf_written[PK_MAX_BUFS];
   /* Multi-tile WMMA variant table for runtime wave-efficiency selection */
+  int32_t dynamic_smem_bytes;
   int32_t n_variants;
   void* var_fn[PK_MAX_VARIANTS];
   int32_t var_bm[PK_MAX_VARIANTS];
   int32_t var_bn[PK_MAX_VARIANTS];
   int32_t var_bk[PK_MAX_VARIANTS];
   int32_t var_threads[PK_MAX_VARIANTS];
+  int32_t var_smem[PK_MAX_VARIANTS];
 } pk_cu_kdesc;
 
 typedef struct {
@@ -215,6 +218,7 @@ typedef struct {
   void* cu_fn;
   unsigned int grid_x;
   unsigned int block_x;
+  unsigned int shared_mem_bytes;
   int32_t n_bufs;
   int32_t scalar_nbytes;
   uint64_t last_dptrs[PK_MAX_BUFS];
@@ -257,6 +261,7 @@ typedef struct {
   fn_cuModuleLoadDataEx mod_load_ex;
   fn_cuModuleGetFunction mod_get_fn;
   fn_cuModuleUnload mod_unload;
+  fn_cuFuncSetAttribute func_set_attr;
   /* Graph API */
   fn_cuGraphCreate graph_create;
   fn_cuGraphDestroy graph_destroy;
@@ -709,7 +714,7 @@ static void pk_cu_replay_nodes_eager(pk_cu_rt* rt, pk_gseg* seg, int32_t n_prefi
       dptrs[b] = gn->last_dptrs[b];
       kargs[pos++] = &dptrs[b];
     }
-    g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+    g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, gn->shared_mem_bytes, rt->stream, kargs, NULL);
   }
 }
 
@@ -873,16 +878,17 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
 
 static CUresult pk_cu_emit_kernel(
     pk_cu_rt* rt, int32_t kernel_idx, void* cu_fn, unsigned int grid_x, unsigned int block_x,
+    unsigned int smem_bytes,
     void** kargs, int64_t k_total, int64_t k_csize,
     CUdeviceptr flag_ptr, CUdeviceptr info_ptr,
     const uint8_t* scalar_buf, int32_t scalar_nbytes,
     const CUdeviceptr* dptrs, int32_t n_bufs) {
   if (rt->gmode == 0 || !rt->gplan) {
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
   }
   if (rt->cur_seg_idx >= PK_MAX_SEGS || scalar_nbytes < 0 || scalar_nbytes > PK_MAX_SCALAR_BYTES) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
   }
   pk_gseg* seg = &rt->gplan->segs[rt->cur_seg_idx];
   PK_CUDA_KERNEL_NODE_PARAMS kp;
@@ -894,7 +900,7 @@ static CUresult pk_cu_emit_kernel(
   kp.blockDimX = block_x;
   kp.blockDimY = 1u;
   kp.blockDimZ = 1u;
-  kp.sharedMemBytes = 0u;
+  kp.sharedMemBytes = smem_bytes;
   kp.kernelParams = kargs;
   kp.extra = NULL;
 
@@ -902,7 +908,7 @@ static CUresult pk_cu_emit_kernel(
     if (!seg->graph) {
       if (g_drv.graph_create(&seg->graph, 0) != 0) {
         pk_cu_abort_graph(rt);
-        return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+        return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
       }
     }
     CUgraphNode node = NULL;
@@ -910,12 +916,12 @@ static CUresult pk_cu_emit_kernel(
         &node, seg->graph, rt->prev_node ? &rt->prev_node : NULL, rt->prev_node ? 1u : 0u, &kp);
     if (rc != 0) {
       pk_cu_abort_graph(rt);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
     }
     pk_gnode* gn = pk_gseg_push_node(seg);
     if (!gn) {
       pk_cu_abort_graph(rt);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
     }
     gn->node = node;
     gn->kind = 0;
@@ -923,6 +929,7 @@ static CUresult pk_cu_emit_kernel(
     gn->cu_fn = cu_fn;
     gn->grid_x = grid_x;
     gn->block_x = block_x;
+    gn->shared_mem_bytes = smem_bytes;
     gn->n_bufs = n_bufs;
     gn->last_total = k_total;
     gn->last_csize = k_csize;
@@ -939,14 +946,15 @@ static CUresult pk_cu_emit_kernel(
   /* Replay mode */
   if (rt->cur_seg_idx >= rt->gplan->n_segs || rt->cur_node_idx >= seg->n_nodes) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
   }
   pk_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 0 || gn->kernel_idx != kernel_idx || gn->cu_fn != cu_fn || gn->n_bufs != n_bufs) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
   }
   int dirty = (gn->grid_x != grid_x || gn->block_x != block_x ||
+               gn->shared_mem_bytes != smem_bytes ||
                gn->last_total != k_total || gn->last_csize != k_csize ||
                gn->last_flag_ptr != flag_ptr || gn->last_info_ptr != info_ptr ||
                gn->scalar_nbytes != scalar_nbytes);
@@ -960,10 +968,11 @@ static CUresult pk_cu_emit_kernel(
     CUresult rc = g_drv.graph_set_kernel_params(seg->exec, gn->node, &kp);
     if (rc != 0) {
       pk_cu_abort_graph_at(rt, __LINE__, (int32_t)rc);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
     }
     gn->grid_x = grid_x;
     gn->block_x = block_x;
+    gn->shared_mem_bytes = smem_bytes;
     gn->last_total = k_total;
     gn->last_csize = k_csize;
     gn->last_flag_ptr = flag_ptr;
@@ -1006,7 +1015,7 @@ static void pk_cu_flush_to_host_internal(pk_cu_rt* rt, int include_pinned) {
 
 PK_EXPORT int32_t pk_cu_init(void) {
   pthread_mutex_lock(&g_init_mu);
-  if (g_drv.ready) {
+  if (g_drv.ready == 1) {
     pthread_mutex_unlock(&g_init_mu);
     return 0;
   }
@@ -1033,6 +1042,7 @@ PK_EXPORT int32_t pk_cu_init(void) {
   g_drv.mod_load_ex = (fn_cuModuleLoadDataEx)dlsym(lib, "cuModuleLoadDataEx");
   g_drv.mod_get_fn = (fn_cuModuleGetFunction)dlsym(lib, "cuModuleGetFunction");
   g_drv.mod_unload = (fn_cuModuleUnload)dlsym(lib, "cuModuleUnload");
+  g_drv.func_set_attr = (fn_cuFuncSetAttribute)dlsym(lib, "cuFuncSetAttribute");
 
   g_drv.graph_create = (fn_cuGraphCreate)dlsym(lib, "cuGraphCreate");
   g_drv.graph_destroy = (fn_cuGraphDestroy)dlsym(lib, "cuGraphDestroy");
@@ -1075,6 +1085,10 @@ PK_EXPORT int32_t pk_cu_init_custom(
   g_drv.dtoh = (fn_cuMemcpyDtoH)dtoh;
   g_drv.stream_sync = (fn_cuStreamSynchronize)stream_sync;
   g_drv.ctx_get_current = NULL;
+  g_drv.mod_load_ex = NULL;
+  g_drv.mod_get_fn = NULL;
+  g_drv.mod_unload = NULL;
+  g_drv.func_set_attr = NULL;
   g_drv.graph_create = NULL;
   g_drv.graph_destroy = NULL;
   g_drv.graph_add_kernel = NULL;
@@ -1086,7 +1100,7 @@ PK_EXPORT int32_t pk_cu_init_custom(
   g_drv.graph_set_kernel_params = NULL;
   g_drv.graph_set_memset_params = NULL;
   g_drv.has_graphs = 0;
-  g_drv.ready = 1;
+  g_drv.ready = 2; /* custom/mock driver; subsequent pk_cu_init() restores libcuda.so */
   pthread_mutex_unlock(&g_init_mu);
   return 0;
 }
@@ -1366,11 +1380,12 @@ static int32_t pk_cu_fallback_with_flush(
 static void pk_select_tiled_variant(
     const pk_cu_kdesc* kd, int32_t sm_count, int64_t batch, int64_t M, int64_t N, int64_t K,
     int64_t out_nbytes, int64_t out_flags, int has_lockfree_reduce,
-    void** out_fn, int32_t* out_block, int64_t* out_grid, int64_t* out_sk, int* out_lockfree) {
+    void** out_fn, int32_t* out_block, int32_t* out_smem, int64_t* out_grid, int64_t* out_sk, int* out_lockfree) {
   int nv = kd->n_variants > 0 ? kd->n_variants : 1;
   double best_score = -1.0;
   void* best_fn = kd->cu_fn;
   int32_t best_blk = kd->block_threads;
+  int32_t best_smem = kd->dynamic_smem_bytes;
   int64_t best_grid = 1;
   int64_t best_sk = 1;
   int best_lf = 0;
@@ -1387,6 +1402,7 @@ static void pk_select_tiled_variant(
     int32_t bn = (kd->n_variants > 0) ? kd->var_bn[v] : kd->bn;
     int32_t bk = (kd->n_variants > 0) ? kd->var_bk[v] : 16;
     int32_t thr = (kd->n_variants > 0) ? kd->var_threads[v] : kd->block_threads;
+    int32_t vsmem = (kd->n_variants > 0) ? kd->var_smem[v] : kd->dynamic_smem_bytes;
     int64_t b_m = (M + bm - 1) / bm;
     int64_t b_n = (N + bn - 1) / bn;
     int64_t base = batch * b_m * b_n;
@@ -1430,6 +1446,7 @@ static void pk_select_tiled_variant(
       best_score = score;
       best_fn = vfn;
       best_blk = thr;
+      best_smem = vsmem;
       best_grid = eff;
       best_sk = sk;
       best_lf = lf;
@@ -1437,6 +1454,7 @@ static void pk_select_tiled_variant(
   }
   *out_fn = best_fn;
   *out_block = best_blk;
+  *out_smem = best_smem;
   *out_grid = best_grid;
   *out_sk = best_sk;
   *out_lockfree = best_lf;
@@ -1698,6 +1716,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
   int64_t k_csize = 1;
   int64_t grid = 1;
   int32_t block = kd->block_threads;
+  int32_t smem_bytes = kd->dynamic_smem_bytes;
   void* launch_fn = kd->cu_fn;
   int use_lockfree_sk = 0;
   int64_t lf_sk = 1;
@@ -1727,7 +1746,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     pk_select_tiled_variant(
         kd, rt->sm_count, batch, M, N, K, ob_nbytes, ob_flags,
         (rt->splitk_reduce_fn != NULL && rt->pool != NULL) ? 1 : 0,
-        &launch_fn, &block, &grid, &sk, &lf);
+        &launch_fn, &block, &smem_bytes, &grid, &sk, &lf);
     if (grid <= 0) return 0;
 
     if (sk > 1 && ob >= 0 && ob < n_bufs) {
@@ -1801,7 +1820,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
   }
 
   CUresult rc = pk_cu_emit_kernel(
-      rt, kernel, launch_fn, (unsigned int)grid, (unsigned int)block, kargs,
+      rt, kernel, launch_fn, (unsigned int)grid, (unsigned int)block, (unsigned int)(smem_bytes > 0 ? smem_bytes : 0), kargs,
       k_total, k_csize, flag_ptr, info_ptr, scalar_snap, scalar_nbytes, dptrs, n_bufs);
   if (rc != 0) {
     return pk_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 8, (int)rc);
@@ -1814,7 +1833,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     void* rargs[4] = { &red_dptrs[0], &red_dptrs[1], &lf_numel, &lf_sk };
     unsigned int rgrid = (unsigned int)((lf_numel + 255) / 256);
     CUresult rrc = pk_cu_emit_kernel(
-        rt, -1, rt->splitk_reduce_fn, rgrid, 256u, rargs, lf_numel, lf_sk, 0, 0, NULL, 0, red_dptrs, 2);
+        rt, -1, rt->splitk_reduce_fn, rgrid, 256u, 0u, rargs, lf_numel, lf_sk, 0, 0, NULL, 0, red_dptrs, 2);
     if (rrc != 0) {
       return pk_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 9, (int)rrc);
     }
@@ -1848,6 +1867,12 @@ PK_EXPORT int32_t pk_cu_unload_module(void* mod) {
   if (!g_drv.ready || !g_drv.mod_unload || !mod) return -1;
   return (int32_t)g_drv.mod_unload((CUmodule)mod);
 }
+
+PK_EXPORT int32_t pk_cu_set_func_max_smem(void* cu_fn, int32_t smem_bytes) {
+  if (!g_drv.ready || !g_drv.func_set_attr || !cu_fn || smem_bytes <= 0) return 0;
+  /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8 */
+  return (int32_t)g_drv.func_set_attr((CUfunction)cu_fn, 8, (int)smem_bytes);
+}
 """
 
 
@@ -1874,12 +1899,14 @@ class PkCuKDesc(ctypes.Structure):
     ("n_bufs", ctypes.c_int32),
     ("buf_offsets", ctypes.c_int32 * MAX_BUFS),
     ("buf_written", ctypes.c_uint8 * MAX_BUFS),
+    ("dynamic_smem_bytes", ctypes.c_int32),
     ("n_variants", ctypes.c_int32),
     ("var_fn", ctypes.c_void_p * MAX_VARIANTS),
     ("var_bm", ctypes.c_int32 * MAX_VARIANTS),
     ("var_bn", ctypes.c_int32 * MAX_VARIANTS),
     ("var_bk", ctypes.c_int32 * MAX_VARIANTS),
     ("var_threads", ctypes.c_int32 * MAX_VARIANTS),
+    ("var_smem", ctypes.c_int32 * MAX_VARIANTS),
   ]
 
 
@@ -1979,6 +2006,8 @@ class NativeCudaRuntime:
     lib.pk_cu_get_function.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.pk_cu_unload_module.restype = ctypes.c_int32
     lib.pk_cu_unload_module.argtypes = [ctypes.c_void_p]
+    lib.pk_cu_set_func_max_smem.restype = ctypes.c_int32
+    lib.pk_cu_set_func_max_smem.argtypes = [ctypes.c_void_p, ctypes.c_int32]
     self.lib = lib
     self.dispatch_address = ctypes.cast(lib.pk_cu_dispatch, ctypes.c_void_p).value or 0
 

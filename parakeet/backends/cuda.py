@@ -114,6 +114,8 @@ __device__ void pk_fail(int* flag, long long* info, int id, long long a0, long l
   }
 }
 #ifndef PK_CUDA_SIMULATE
+#define PK_EXTERN_SMEM(name) extern __shared__ float name[]
+#define PK_LAUNCH_BOUNDS(t, b) __launch_bounds__(t, b)
 template <typename T>
 __device__ __forceinline__ T pk_shfl_down(T v, int delta) {
   return __shfl_down_sync(0xffffffffu, v, delta);
@@ -126,17 +128,25 @@ template <typename T>
 __device__ __forceinline__ T pk_shfl_bcast(T v, int src_lane) {
   return __shfl_sync(0xffffffffu, v, src_lane);
 }
+__device__ __forceinline__ float pk_exp2_approx_f32(float x) {
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void pk_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
   unsigned int s;
   asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(smem_ptr));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr) : "memory");
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr) : "memory");
 }
 __device__ __forceinline__ void pk_cp_async_commit() {
   asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 __device__ __forceinline__ void pk_cp_async_wait() {
   asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+__device__ __forceinline__ void pk_cp_async_wait_1() {
+  asm volatile("cp.async.wait_group 1;\n" ::: "memory");
 }
 __device__ __forceinline__ unsigned int pk_f32_to_tf32(float v) {
   unsigned int r;
@@ -191,6 +201,7 @@ __device__ __forceinline__ void pk_cp_async_16(void* smem_ptr, const void* gmem_
 }
 __device__ __forceinline__ void pk_cp_async_commit() {}
 __device__ __forceinline__ void pk_cp_async_wait() {}
+__device__ __forceinline__ void pk_cp_async_wait_1() {}
 __device__ __forceinline__ unsigned int pk_f32_to_tf32(float v) { return __float_as_uint(v); }
 __device__ __forceinline__ void pk_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
@@ -250,6 +261,12 @@ using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __forceinline__ inline
 #define __shared__ static
 #define __align__(n) alignas(n)
+#define PK_EXTERN_SMEM(name) alignas(16) static float name[65536]
+#define PK_LAUNCH_BOUNDS(t, b)
+struct float2 { float x, y; };
+struct float4 { float x, y, z, w; };
+static inline float2 make_float2(float x, float y) { return {x, y}; }
+static inline float pk_exp2_approx_f32(float x) { return std::exp2(x); }
 struct pk_dim3 { unsigned int x, y, z; };
 static pk_dim3 blockIdx, blockDim;
 static thread_local pk_dim3 threadIdx;
@@ -329,6 +346,7 @@ static inline void pk_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
 }
 static inline void pk_cp_async_commit() {}
 static inline void pk_cp_async_wait() {}
+static inline void pk_cp_async_wait_1() {}
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 static inline unsigned int pk_f32_to_tf32(float v) {
   unsigned int u;
@@ -805,6 +823,9 @@ class CuPyDriver:
       sm_count = int(attrs.get("MultiProcessorCount", 0))
       warp = int(attrs.get("WarpSize", 32)) or 32
       smem = int(attrs.get("MaxSharedMemoryPerBlock", 48 * 1024)) or 48 * 1024
+      smem_optin = int(attrs.get("MaxSharedMemoryPerBlockOptin", 0))
+      if smem_optin > smem:
+        smem = smem_optin
       l2 = int(attrs.get("L2CacheSize", 0))
       max_threads = int(attrs.get("MaxThreadsPerBlock", 1024)) or 1024
       integrated = bool(attrs.get("Integrated", 0))
@@ -1059,11 +1080,62 @@ class CuPyDriver:
   def empty(self, nbytes: int):
     return self.cp.empty(nbytes, dtype=np.uint8)
 
-  def launch(self, kernel, plan: KernelPlan, n: int, args: list, *, block_threads: int | None = None) -> None:
+  def _set_func_max_smem(self, kernel, smem: int) -> None:
+    """Configure CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES (8) for opt-in >48 KiB SMEM."""
+    if smem <= 0:
+      return
+    fn_ptr = _cu_fn_ptr(kernel)
+    cfg = getattr(self, "_smem_configured", None)
+    if cfg is None:
+      cfg = {}
+      self._smem_configured = cfg
+    if fn_ptr and cfg.get(fn_ptr, 0) >= smem:
+      return
+    ok = False
+    if fn_ptr:
+      # 1. CuPy driver API directly (works on cupy.cuda.function.Function & RawKernel)
+      drv_mod = getattr(self.cp.cuda, "driver", None)
+      fsa = getattr(drv_mod, "funcSetAttribute", None) if drv_mod is not None else None
+      if fsa is not None:
+        try:
+          fsa(fn_ptr, 8, int(smem))
+          ok = True
+        except Exception:  # noqa: BLE001
+          ok = False
+      # 2. Native CUDA dispatch runtime (calls cuFuncSetAttribute via libcuda.so.1)
+      if not ok:
+        native = getattr(self, "_native_rt", None)
+        if native is None:
+          native = try_load_native_cuda_rt()
+          self._native_rt = native
+        if native is not None:
+          rc = int(native.lib.pk_cu_set_func_max_smem(fn_ptr, int(smem)))
+          if rc == 0:
+            ok = True
+    # 3. RawKernel property fallback
+    if not ok and hasattr(kernel, "max_dynamic_shared_size_bytes"):
+      kernel.max_dynamic_shared_size_bytes = int(smem)
+      ok = True
+    if ok and fn_ptr:
+      cfg[fn_ptr] = int(smem)
+
+  def launch(
+    self,
+    kernel,
+    plan: KernelPlan,
+    n: int,
+    args: list,
+    *,
+    block_threads: int | None = None,
+    shared_mem: int = 0,
+  ) -> None:
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
       thr = int(block_threads if block_threads is not None else tiled_meta.get("threads", BLOCK_THREADS))
-      kernel((n,), (thr,), tuple(args))
+      smem = int(shared_mem if shared_mem > 0 else tiled_meta.get("dynamic_smem_bytes", 0))
+      if smem > 0:
+        self._set_func_max_smem(kernel, smem)
+      kernel((n,), (thr,), tuple(args), shared_mem=smem)
       return
     grid = (n + BLOCK - 1) // BLOCK
     kernel((grid,), (BLOCK,), tuple(args))
@@ -1094,7 +1166,7 @@ class SimulatorDriver:
       l1_bytes=48 * 1024,
       l2_bytes=4 * 1024 * 1024,
       tile_bytes=config.tile_bytes,
-      shared_mem_bytes=48 * 1024,
+      shared_mem_bytes=163 * 1024,
       max_threads_per_block=1024,
       unified_memory=False,
       supports_float64=True,
@@ -1223,7 +1295,17 @@ class SimulatorDriver:
   def empty(self, nbytes: int):
     return np.full(nbytes, 0xA5, dtype=np.uint8)  # recognisable garbage: nothing may rely on it
 
-  def launch(self, kernel, plan: KernelPlan, n: int, args: list, *, block_threads: int | None = None) -> None:
+  def launch(
+    self,
+    kernel,
+    plan: KernelPlan,
+    n: int,
+    args: list,
+    *,
+    block_threads: int | None = None,
+    shared_mem: int = 0,
+  ) -> None:
+    _ = shared_mem
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
       thr = int(block_threads if block_threads is not None else tiled_meta.get("threads", BLOCK_THREADS))
@@ -1344,6 +1426,12 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         continue
       d.is_tiled = 1
       d.block_threads = int(tiled_meta.get("threads", BLOCK_THREADS))
+      d.dynamic_smem_bytes = int(tiled_meta.get("dynamic_smem_bytes", 0))
+      if d.dynamic_smem_bytes > 0 and p.compiled is not None:
+        try:
+          p.compiled.max_dynamic_shared_size_bytes = d.dynamic_smem_bytes
+        except Exception:  # noqa: BLE001
+          pass
       d.bm = int(tiled_meta["bm"])
       d.bn = int(tiled_meta["bn"])
       d.n_dims = len(shape)
@@ -1376,6 +1464,13 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         d.var_bn[nv] = int(v["bn"])
         d.var_bk[nv] = int(v.get("bk", 16))
         d.var_threads[nv] = int(v["threads"])
+        vsmem = int(v.get("dynamic_smem_bytes", 0))
+        d.var_smem[nv] = vsmem
+        if vsmem > 0 and v.get("compiled") is not None:
+          try:
+            v["compiled"].max_dynamic_shared_size_bytes = vsmem
+          except Exception:  # noqa: BLE001
+            pass
         nv += 1
       d.n_variants = nv
     else:
@@ -1444,6 +1539,15 @@ class CudaDevice(DeviceBase):
       if descs is None:
         descs = _build_native_descs(spec)
         if descs is not None:
+          descs_arr_new, n_k_new = descs
+          set_smem = self._native.lib.pk_cu_set_func_max_smem
+          for ki in range(n_k_new):
+            kd = descs_arr_new[ki]
+            if kd.cu_fn and kd.dynamic_smem_bytes > 0:
+              set_smem(kd.cu_fn, int(kd.dynamic_smem_bytes))
+            for vi in range(kd.n_variants):
+              if kd.var_fn[vi] and kd.var_smem[vi] > 0:
+                set_smem(kd.var_fn[vi], int(kd.var_smem[vi]))
           spec.module._cu_descs = descs
       if descs is not None:
         descs_arr, n_kernels = descs
@@ -1652,6 +1756,7 @@ class CudaDevice(DeviceBase):
     split_k_exact_bytes = 0
     launch_kernel = plan.compiled
     launch_threads: int | None = None
+    launch_smem = 0
 
     if tiled_spec is not None:
       bm, bn, dim_specs, sk_spec = tiled_spec
@@ -1693,6 +1798,7 @@ class CudaDevice(DeviceBase):
             "bn": bn,
             "bk": 16,
             "threads": int(tiled_meta.get("threads", BLOCK_THREADS)),
+            "dynamic_smem_bytes": int(tiled_meta.get("dynamic_smem_bytes", 0)),
             "compiled": plan.compiled,
           },
         )
@@ -1747,6 +1853,7 @@ class CudaDevice(DeviceBase):
           best_v["compiled"] = drv.compile(plan, source=best_v["source"])
       launch_kernel = best_v["compiled"]
       launch_threads = int(best_v["threads"])
+      launch_smem = int(best_v.get("dynamic_smem_bytes", 0))
       n = best_grid
       csize = 1
       if best_sk > 1:
@@ -1836,7 +1943,7 @@ class CudaDevice(DeviceBase):
             out_dev.fill(0)
           args[1] = np.int64(split_k_val)
 
-    drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads)
+    drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads, shared_mem=launch_smem)
     if lf_orig_out is not None and lf_ws is not None:
       drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val)
       self.splitk_lockfree_launches += 1

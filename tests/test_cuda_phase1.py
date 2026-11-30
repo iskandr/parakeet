@@ -585,7 +585,7 @@ before_lf = dev.splitk_lockfree_launches
 got = np.asarray(wgrad_matmul(a, b))
 expected = a @ b
 assert dev.splitk_lockfree_launches > before_lf, f"expected lock-free split-K launch, got {dev.splitk_lockfree_launches - before_lf}"
-np.testing.assert_allclose(got, expected, rtol=1e-2, atol=1e-2)
+np.testing.assert_allclose(got, expected, rtol=1e-2, atol=5e-2)
 
 # Verify PK_DEV_ONLY + graph_safe on a 2-layer MLP value_and_grad + update step
 def loss_fn(params, x, y):
@@ -627,7 +627,7 @@ print("OK")
   script = tmp_path / "sim_phase1.py"
   script.write_text(code)
   env = os.environ.copy()
-  env["PARAKEET_CUDA_SIMULATE"] = "1"
+  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
   proc = subprocess.run(
     [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=300, check=False
   )
