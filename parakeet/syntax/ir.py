@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from ..errors import SourceLocation
 from ..ndtypes import Bool, BufType, Int64, ScalarType
@@ -315,7 +316,45 @@ class ParLoop(Stmt):
 # The frontend does not emit the loops of an array operation itself.  It
 # emits one of the statements below, whose body is a block of this same IR
 # parameterised by index variables; the passes in parakeet.transforms rewrite
-# them (fusion, tiling) and the last one lowers them to the loops above.
+# them (fusion, tiling), ``schedule.py`` attaches a target-aware OpSchedule,
+# and lowering turns them into the loops above.
+
+
+class AxisBinding(StrEnum):
+  """Hardware execution level assigned to one operator axis by ``schedule.py``."""
+
+  SERIAL = "serial"
+  SIMD = "simd"
+  CACHE_TILE = "cache_tile"
+  THREAD_POOL = "threads"
+  GPU_GRID = "gpu_grid"
+  GPU_SHARED = "gpu_shared"
+  GPU_WARP = "gpu_warp"
+  GPU_LANE = "gpu_lane"
+  GPU_REG = "gpu_reg"
+
+
+@dataclass(eq=False)
+class OpSchedule:
+  """Target-aware execution schedule attached to an operator by ``schedule.py``.
+
+  Cleanly separates *how* hardware executes an operator (axis bindings,
+  parallel dispatch, tile mapping) from its dependence semantics (``ordered``,
+  associative fold/scan/scatter ops).
+  """
+
+  axes: tuple[AxisBinding, ...]
+  dispatch: AxisBinding
+  reason: str = ""
+
+  @property
+  def is_parallel(self) -> bool:
+    return self.dispatch in (
+      AxisBinding.THREAD_POOL,
+      AxisBinding.GPU_GRID,
+      AxisBinding.GPU_SHARED,
+      AxisBinding.GPU_WARP,
+    )
 
 
 @dataclass(eq=False, slots=True)
@@ -331,9 +370,10 @@ class IndexMap(Stmt):
   body: list[Stmt]
   scope: Scope
   ordered: bool = False
-  parallel: bool = True  # may use threads or a device (false: nested in a parallel loop, or tiny)
+  parallel: bool = True  # semantic/schedule mirror updated by schedule.py
   loc: SourceLocation | None = None
   warp_reduce: WarpRowReducePlan | None = None
+  schedule: OpSchedule | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -390,6 +430,7 @@ class IndexReduce(Stmt):
   loc: SourceLocation | None = None
   pre: list[Stmt] = field(default_factory=list)
   where: Expr | None = None
+  schedule: OpSchedule | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -406,6 +447,7 @@ class IndexFilter(Stmt):
   scope: Scope
   parallel: bool = False
   loc: SourceLocation | None = None
+  schedule: OpSchedule | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -430,14 +472,15 @@ class IndexExpand(Stmt):
   emit_scope: Scope
   parallel: bool = True
   loc: SourceLocation | None = None
+  schedule: OpSchedule | None = None
 
 
 @dataclass(eq=False, slots=True)
 class IndexScan(Stmt):
   """A running fold over ``[0, n)``: at every index, in order, the value
   ``body`` computes is folded in, and ``emit`` runs with ``fold.result``
-  holding the running value (it usually stores it).  ``parallel`` says the
-  combiner is associative, so chunks may be folded independently first."""
+  holding the running value (it usually stores it).  When ``fold.op`` is set
+  (associative combiner), chunks may be folded independently first."""
 
   n: Expr
   index: Var
@@ -447,6 +490,7 @@ class IndexScan(Stmt):
   scope: Scope
   parallel: bool = False
   loc: SourceLocation | None = None
+  schedule: OpSchedule | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -635,6 +679,7 @@ class IndexTile(Stmt):
   loc: SourceLocation | None = None
   shared_tile: SharedTilePlan | None = None
   monoidal_tile: MonoidalTilePlan | None = None
+  schedule: OpSchedule | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -666,6 +711,7 @@ class IndexScatter(Stmt):
   parallel: bool = True
   loc: SourceLocation | None = None
   where: Expr | None = None
+  schedule: OpSchedule | None = None
 
 
 OPERATORS = (IndexMap, IndexReduce, IndexFilter, IndexExpand, IndexScan, IndexWavefront, IndexTile, IndexScatter)

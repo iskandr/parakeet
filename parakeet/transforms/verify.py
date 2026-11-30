@@ -439,4 +439,44 @@ def verify(fn: Function, phase: str = "") -> Function:
   return fn
 
 
-__all__ = ["verify"]
+def verify_schedule(fn: Function, stage: str = "after schedule") -> Function:
+  """Verify that every schedulable operator in ``fn`` carries a valid,
+  conflict-free :class:`~parakeet.syntax.ir.OpSchedule`."""
+  from .schedule import SCHEDULABLE_OPERATORS
+
+  def fail(msg: str) -> None:
+    raise InternalError(f"IR schedule check failed {stage} in {fn.name}: {msg}")
+
+  def expected_rank(s: ir.Stmt) -> int:
+    if isinstance(s, (ir.IndexFilter, ir.IndexExpand, ir.IndexScan)):
+      return 1
+    return len(s.shape)  # type: ignore[attr-defined]
+
+  def check_block(stmts: list[ir.Stmt], in_parallel: bool) -> None:
+    for s in stmts:
+      if isinstance(s, SCHEDULABLE_OPERATORS):
+        sched = s.schedule
+        if sched is None:
+          fail(f"{type(s).__name__} is missing an OpSchedule")
+          continue
+        rk = expected_rank(s)
+        if len(sched.axes) != rk:
+          fail(f"{type(s).__name__} has rank {rk} but OpSchedule has {len(sched.axes)} axis bindings")
+        if isinstance(s, ir.IndexMap) and s.ordered and sched.is_parallel:
+          fail("ordered IndexMap must not be scheduled in parallel")
+        if in_parallel and sched.is_parallel:
+          fail(f"nested parallel {type(s).__name__} inside an already-parallel region")
+        child_in_par = in_parallel or sched.is_parallel
+        for blk in ir.sub_blocks(s):
+          check_block(blk, child_in_par)
+      elif isinstance(s, ir.ParLoop):
+        check_block(s.body, True)
+      else:
+        for blk in ir.sub_blocks(s):
+          check_block(blk, in_parallel)
+
+  check_block(fn.body, False)
+  return fn
+
+
+__all__ = ["verify", "verify_schedule"]

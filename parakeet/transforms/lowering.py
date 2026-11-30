@@ -243,10 +243,22 @@ def pure_defs(fn_body: list) -> dict[int, Expr]:
 # ---------------------------------------------------------------------------
 
 
+def _is_parallel(s) -> bool:
+  sched = getattr(s, "schedule", None)
+  if sched is not None:
+    return sched.is_parallel
+  return bool(getattr(s, "parallel", False))
+
+
 def lower_map(lp: Loops, s: ir.IndexMap) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
-  if s.ordered or not s.parallel:
-    lp.nest(shape, s.index, s.body, s.scope)
+  if s.ordered or not _is_parallel(s):
+    simd = True
+    if s.ordered:
+      simd = False
+    elif s.schedule is not None and s.schedule.axes:
+      simd = s.schedule.axes[-1] == ir.AxisBinding.SIMD
+    lp.nest(shape, s.index, s.body, s.scope, simd=simd)
     return
   total = lp.tmp(iprod(shape), "total")
   heavy = depth(s.body) > 0
@@ -360,7 +372,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope]) -> None:
         lp.emit(ir.Check(cmp("gt", total, 0), f.empty))
         return
 
-  if s.parallel and all(f.op is not None for f in folds):
+  if _is_parallel(s) and all(f.op is not None for f in folds):
     nchunks = lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     partials = []
     p_partials: list[list[Var]] = []
@@ -463,7 +475,7 @@ def lower_filter(lp: Loops, s: ir.IndexFilter) -> None:
     blk.append(ir.ReleaseScope(s.scope))
     inner.emit(ForRange(s.index, start, stop, ONE, blk, s.scope))
 
-  if not s.parallel:
+  if not _is_parallel(s):
     count = Var("count", I)
     counting(lp, ZERO, n, count)
     lp.emit(Assign(s.count, count))
@@ -522,7 +534,7 @@ def lower_expand(lp: Loops, s: ir.IndexExpand, target=None) -> None:
     blk.append(ir.ReleaseScope(s.count_scope))
     inner.emit(ForRange(s.index, start, stop, ONE, blk, s.count_scope, True))
 
-  if not s.parallel:
+  if not _is_parallel(s):
     count_range(lp, ZERO, n)
     # Serial in-place inclusive scan of offsets[1..n]
     run = Var("run", Int64)
@@ -611,7 +623,7 @@ def lower_expand(lp: Loops, s: ir.IndexExpand, target=None) -> None:
     ]
     inner.emit(ForRange(ei, start, stop, ONE, outer_blk, Scope("loop")))
 
-  if not s.parallel:
+  if not _is_parallel(s):
     emit_range(lp, ZERO, n)
   else:
     w_emit = imul(Const(4, I), work(lp.defs, s.emit_body, (s.index, s.emit_index)))
@@ -672,7 +684,7 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
     blk.append(ir.ReleaseScope(scope))
     inner.emit(ForRange(index, start, stop, ONE, blk, scope))
 
-  if not s.parallel:
+  if not _is_parallel(s):
     acc = Var("acc", f.a.type)
     if seeded:
       lp.emit(Assign(acc, cast(f.init, acc.type)))
@@ -1094,7 +1106,7 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) 
     for k in tiled_axes
   )
 
-  if not s.parallel:
+  if not _is_parallel(s):
     # Sequential N-D loop nest over tiles
     t_vars = tuple(Var("t", I) for _ in tiled_axes)
     inner_blk: list = []
@@ -1165,7 +1177,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   if (
     target is not None
     and target.kind == "cuda"
-    and s.parallel
+    and _is_parallel(s)
     and all(u.op == "add" and u.buf.type.elt.name in atomic_types for u in s.updates)
   ):
     cl = Cloner()
@@ -1186,7 +1198,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   cl = Cloner()
   indices = tuple(cl.var(v) for v in s.index)
   lp.sub(seq).nest(shape, indices, iteration(cl, dests), cl.scope(s.scope), simd=False)
-  if not s.parallel or any(identity(u.op, u.buf.type.elt) is None for u in s.updates):
+  if not _is_parallel(s) or any(identity(u.op, u.buf.type.elt) is None for u in s.updates):
     lp.block.extend(seq)
     return
 

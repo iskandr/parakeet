@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.23.0 (November 30, 2026)
+
+Decoupled operator dependence semantics from target-aware execution scheduling
+with a unified `parakeet/transforms/schedule.py` pass, explicit `AxisBinding` /
+`OpSchedule` annotations, and `verify_schedule` IR verification (Closes #155).
+
+### Middle-end compiler (`parakeet/transforms/schedule.py`, `syntax/ir.py`, `transforms/lowering.py`, `transforms/verify.py`, `transforms/pipeline.py`, `frontend/arrays.py`, `lib/core.py`)
+
+- **Unified target-aware schedule pass (`schedule.schedule_ops`):** Runs in
+  `pipeline.run` right before `lowering.lower`, attaching a conflict-free
+  `OpSchedule(axes, dispatch, reason)` to every schedulable operator
+  (`IndexMap`, `IndexReduce`, `IndexFilter`, `IndexExpand`, `IndexScan`,
+  `IndexTile`, `IndexScatter`) across both CPU (`THREAD_POOL`, `CACHE_TILE`,
+  `SIMD`, `SERIAL`) and GPU (`GPU_GRID`, `GPU_SHARED`, `GPU_WARP`, `GPU_LANE`,
+  `GPU_REG`) hardware hierarchies.
+- **Pure semantic operator IR:** Removed premature constant tiny-shape
+  thresholding from `arrays.py:can_parallel` and populated semantic `Fold.op`
+  on `IndexScan` via `_associative_op` in `parakeet/lib/core.py`. Tiny-shape
+  vs. heavy-body decisions, nested-parallelism resolution (including loops
+  lifted by `loop_lift.py`), and specialized GPU tile/warp plans are now
+  governed uniformly in `schedule.py`.
+- **Schedule-driven lowering and verification:** Updated `lowering.py` to read
+  `s.schedule.is_parallel` and `AxisBinding.SIMD` directly, and added
+  `verify_schedule` in `parakeet/transforms/verify.py` checking schedule
+  completeness, rank/axis agreement, ordered non-parallelism, and zero nested
+  parallel dispatches.
+- **Tests (`tests/test_schedule_ir.py`):** Added unit, negative-verifier,
+  GPU `SharedTilePlan`/`WarpRowReducePlan`, tiny-vs-heavy, and end-to-end
+  verified compilation tests.
+
 ## 1.22.0 (November 30, 2026)
 
 Generalized array layout specialization key replacing binary `contig: bool`

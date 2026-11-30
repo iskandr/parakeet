@@ -315,14 +315,13 @@ class ArrayMixin:
     self.emit(ForRange(var, ops._i(start), ops._i(stop), ops._i(step), blk, scope, simd, reduction))
 
   def can_parallel(self, shape: Sequence[Expr]) -> bool:
-    if not self.options.parallel or self.par_depth > 0:
-      return False
-    if all(isinstance(d, Const) for d in shape):
-      total = 1
-      for d in shape:
-        total *= d.value
-      return total >= 64
-    return True
+    """Whether an elaborated operator is eligible for top-level parallelism.
+
+    Tiny-shape thresholding and nested-operator conflict resolution are handled
+    by the target-aware :mod:`parakeet.transforms.schedule` pass right before
+    lowering rather than prematurely during elaboration.
+    """
+    return bool(self.options.parallel and self.par_depth == 0)
 
   def loop_nest(self, shape: Sequence[Expr], body: Callable[[tuple[Expr, ...]], None], parallel: bool = True) -> None:
     """Run ``body(idx)`` for every index of ``shape``: an ``IndexMap`` whose
