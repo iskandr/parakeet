@@ -466,10 +466,35 @@ class ArrayMixin:
       if a.uid in self.not_one or b.uid in self.not_one:
         self.not_one.update((a.uid, b.uid))
 
-  def is_not_one(self, e: Expr) -> bool:
+  def is_not_one(self, e: Expr, _depth: int = 0) -> bool:
     if isinstance(e, Const):
       return e.value != 1
-    return isinstance(e, Var) and e.uid in self.not_one
+    if isinstance(e, Var):
+      if e.uid in self.not_one:
+        return True
+      if _depth < 6 and e.uid in self.defs:
+        return self.is_not_one(self.defs[e.uid], _depth + 1)
+      return False
+    if _depth < 6 and isinstance(e, ops.Prim):
+      if e.op == "min" and len(e.args) == 2:
+        return all(self.is_not_one(a, _depth + 1) and self.is_nonneg(a) for a in e.args)
+      if e.op == "max" and len(e.args) == 2:
+        a, b = e.args
+        if isinstance(b, Const) and b.value == 0:
+          return self.is_not_one(a, _depth + 1)
+        if isinstance(a, Const) and a.value == 0:
+          return self.is_not_one(b, _depth + 1)
+      if e.op == "sub" and len(e.args) == 2 and isinstance(e.args[1], Const) and e.args[1].value == 0:
+        return self.is_not_one(e.args[0], _depth + 1)
+      if e.op == "add" and len(e.args) == 2:
+        a, b = e.args
+        if isinstance(b, Const) and b.value == 0:
+          return self.is_not_one(a, _depth + 1)
+        if isinstance(a, Const) and a.value == 0:
+          return self.is_not_one(b, _depth + 1)
+      if e.op == "select" and len(e.args) == 3:
+        return self.is_not_one(e.args[1], _depth + 1) and self.is_not_one(e.args[2], _depth + 1)
+    return False
 
   def is_nonneg(self, e, _depth: int = 0) -> bool:
     if isinstance(e, int):

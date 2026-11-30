@@ -29,7 +29,7 @@ from ..syntax import ir
 from ..target import MatrixUnit, TargetProfile
 from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
-from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, PkCuKDesc, try_load_native_cuda_rt
+from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, PkCuKDesc, try_load_native_cuda_rt
 from .device import (
   DeviceArray,
   DeviceBase,
@@ -46,6 +46,31 @@ from .ptx import bundle_ptx_module, emit_ptx_entry_body, verify_ptx
 from .tiled_gpu import BLOCK_THREADS, generate_tiled_gpu_kernel, generate_warp_reduce_cuda_kernel
 
 BLOCK = 256
+
+_SPLITK_REDUCE_CUDA = (
+  'extern "C" __global__ void pk_splitk_reduce_f32('
+  "float* __restrict__ dst, const float* __restrict__ ws, long long numel, long long sk) {\n"
+  "  long long i = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n"
+  "  if (i >= numel) return;\n"
+  "  float acc = ws[i];\n"
+  "  for (long long s = 1; s < sk; ++s) acc += ws[s * numel + i];\n"
+  "  dst[i] = acc;\n"
+  "}\n"
+)
+
+
+def _cu_fn_ptr(fn) -> int:
+  if fn is None:
+    return 0
+  fn_ptr = getattr(fn, "ptr", None)
+  if fn_ptr is None:
+    kern = getattr(fn, "kernel", None)
+    if kern is None and hasattr(fn, "compile"):
+      fn.compile()
+      kern = getattr(fn, "kernel", None)
+    fn_ptr = getattr(kern, "ptr", None) if kern is not None else None
+  return int(fn_ptr) if fn_ptr else 0
+
 
 _CUDA_TYPES = {
     "bool": "bool", "int8": "signed char", "int16": "short", "int32": "int", "int64": "long long",
@@ -607,6 +632,30 @@ class CuPyDriver:
     self.nvcc_compiled_count = 0
     self.last_ptx_error: str | None = None
     self.last_nvcc_error: str | None = None
+    self._splitk_reduce_pair: tuple[object, int] | None = None
+
+  def get_splitk_reduce_fn(self) -> tuple[object | None, int]:
+    """Compile (once) and return the shared lock-free Split-K reduction kernel."""
+    pair = self._splitk_reduce_pair
+    if pair is not None:
+      return pair
+    binary = self._compile_nvrtc_binary(_SPLITK_REDUCE_CUDA)
+    if binary is not None:
+      mod = self._load_binary_module(binary)
+      fn = mod.get_function("pk_splitk_reduce_f32")
+    else:
+      fn = self.cp.RawKernel(_SPLITK_REDUCE_CUDA, "pk_splitk_reduce_f32")
+      fn.compile()
+    pair = (fn, _cu_fn_ptr(fn))
+    with self._cache_lock:
+      if self._splitk_reduce_pair is None:
+        self._splitk_reduce_pair = pair
+      return self._splitk_reduce_pair
+
+  def splitk_reduce(self, dst_dev, ws_dev, numel: int, sk: int) -> None:
+    fn, _ = self.get_splitk_reduce_fn()
+    grid = (numel + 255) // 256
+    fn((grid,), (256,), (dst_dev, ws_dev, np.int64(numel), np.int64(sk)))
 
   @staticmethod
   def _nvcc_version_tag(nvcc_path: str | None) -> str:
@@ -837,40 +886,60 @@ class CuPyDriver:
     import hashlib
 
     mode = self._effective_compiler()
-    todo: list[tuple[KernelPlan, str, str]] = []
+    todo: list[tuple[KernelPlan | None, str, str]] = []
     seen_keys: set[str] = set()
     plan_keys: list[tuple[KernelPlan, str]] = []
+    var_keys: list[tuple[dict, str]] = []
     for p in plans:
-      if p.compiled is not None:
-        continue
-      canon = _canonicalize_cuda_kernel(p.source)
-      ckey = f"{mode}:{canon}"
-      plan_keys.append((p, ckey))
-      cached = self._compiled_cache.get(ckey)
-      if cached is not None:
-        p.compiled = cached
-        continue
-      if ckey not in seen_keys:
-        seen_keys.add(ckey)
-        todo.append((p, canon, ckey))
+      if p.compiled is None:
+        canon = _canonicalize_cuda_kernel(p.source)
+        ckey = f"{mode}:{canon}"
+        plan_keys.append((p, ckey))
+        cached = self._compiled_cache.get(ckey)
+        if cached is not None:
+          p.compiled = cached
+        elif ckey not in seen_keys:
+          seen_keys.add(ckey)
+          todo.append((p, canon, ckey))
+      tiled_meta = p.extra.get("tiled")
+      if tiled_meta is not None:
+        for v in tiled_meta.get("variants", ()):
+          if v.get("compiled") is not None:
+            continue
+          vcanon = _canonicalize_cuda_kernel(v["source"])
+          vkey = f"{mode}:{vcanon}"
+          var_keys.append((v, vkey))
+          vcached = self._compiled_cache.get(vkey)
+          if vcached is not None:
+            v["compiled"] = vcached
+          elif vkey not in seen_keys:
+            seen_keys.add(vkey)
+            todo.append((None, vcanon, vkey))
 
-    if not todo:
+    def _assign_all() -> None:
       for p, ckey in plan_keys:
         if p.compiled is None:
           p.compiled = self._compiled_cache.get(ckey)
+      for v, vkey in var_keys:
+        if v.get("compiled") is None:
+          v["compiled"] = self._compiled_cache.get(vkey)
+
+    if not todo:
+      _assign_all()
       return
 
     # 1. Direct PTX batch for all PTX-eligible kernels (single driver JIT load)
     ptx_todo: list[tuple[KernelPlan, str, str, str, str]] = []
-    c_todo: list[tuple[KernelPlan, str, str]] = []
+    c_todo: list[tuple[KernelPlan | None, str, str]] = []
     if mode == "ptx":
       for idx, (p, canon, ckey) in enumerate(todo):
-        ename = f"pk_ptx_{idx}"
-        body = emit_ptx_entry_body(p, entry_name=ename)
-        if body is not None:
-          ptx_todo.append((p, canon, ckey, ename, body))
-        else:
-          c_todo.append((p, canon, ckey))
+        if p is not None:
+          ename = f"pk_ptx_{idx}"
+          body = emit_ptx_entry_body(p, entry_name=ename)
+          if body is not None:
+            ptx_todo.append((p, canon, ckey, ename, body))
+            continue
+        c_todo.append((p, canon, ckey))
     else:
       c_todo = list(todo)
 
@@ -884,27 +953,52 @@ class CuPyDriver:
       else:
         c_todo.extend((p, canon, ckey) for p, canon, ckey, _, _ in ptx_todo)
 
-    if len(c_todo) <= 1:
-      for p, _canon, _ckey in c_todo:
-        p.compiled = self.compile(p, allow_ptx=False)
+    def _compile_single_source(canon: str, ckey: str) -> object:
+      binary = None
+      used_kind = "nvrtc"
+      if mode == "nvcc":
+        binary = self._compile_nvcc_binary(canon)
+        if binary is not None:
+          used_kind = "nvcc"
+      if binary is None:
+        binary = self._compile_nvrtc_binary(canon)
+      if binary is not None:
+        mod = self._load_binary_module(binary)
+        fn = mod.get_function("pk_kernel")
+      else:
+        fn = self.cp.RawKernel(canon, "pk_kernel")
+        fn.compile()
       with self._cache_lock:
-        for p, ckey in plan_keys:
-          if p.compiled is None:
-            p.compiled = self._compiled_cache.get(ckey)
+        self._compiled_cache[ckey] = fn
+        if used_kind == "nvcc":
+          self.nvcc_compiled_count += 1
+        else:
+          self.nvrtc_compiled_count += 1
+      return fn
+
+    if len(c_todo) <= 1:
+      for p, canon, ckey in c_todo:
+        if p is not None:
+          p.compiled = self.compile(p, allow_ptx=False)
+        else:
+          _compile_single_source(canon, ckey)
+      with self._cache_lock:
+        _assign_all()
       return
 
     marker = _KERNEL_MARKER
     for _, canon, _ in c_todo:
       if canon.find(marker) < 0:
-        for q, _, _ in c_todo:
-          q.compiled = self.compile(q, allow_ptx=False)
+        for q, qcanon, qkey in c_todo:
+          if q is not None:
+            q.compiled = self.compile(q, allow_ptx=False)
+          else:
+            _compile_single_source(qcanon, qkey)
         with self._cache_lock:
-          for p, ck in plan_keys:
-            if p.compiled is None:
-              p.compiled = self._compiled_cache.get(ck)
+          _assign_all()
         return
 
-    def _build_chunk(chunk: list[tuple[KernelPlan, str, str]]) -> tuple[str, list[tuple[str, object]]]:
+    def _build_chunk(chunk: list[tuple[KernelPlan | None, str, str]]) -> tuple[str, list[tuple[str, object]]]:
       parts: list[str] = [PRELUDE]
       for idx, (_, canon, _) in enumerate(chunk):
         pos = canon.find(marker)
@@ -939,7 +1033,7 @@ class CuPyDriver:
 
       dev_id = int(self.cp.cuda.runtime.getDevice())
 
-      def _worker(chunk: list[tuple[KernelPlan, str, str]]):
+      def _worker(chunk: list[tuple[KernelPlan | None, str, str]]):
         with self.cp.cuda.Device(dev_id):
           return _build_chunk(chunk)
 
@@ -954,9 +1048,7 @@ class CuPyDriver:
           self.nvcc_compiled_count += len(pairs)
         else:
           self.nvrtc_compiled_count += len(pairs)
-      for p, ckey in plan_keys:
-        if p.compiled is None:
-          p.compiled = self._compiled_cache.get(ckey)
+      _assign_all()
 
   def to_device(self, host: np.ndarray):
     return self.cp.asarray(host)
@@ -967,10 +1059,11 @@ class CuPyDriver:
   def empty(self, nbytes: int):
     return self.cp.empty(nbytes, dtype=np.uint8)
 
-  def launch(self, kernel, plan: KernelPlan, n: int, args: list) -> None:
+  def launch(self, kernel, plan: KernelPlan, n: int, args: list, *, block_threads: int | None = None) -> None:
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
-      kernel((n,), (int(tiled_meta.get("threads", BLOCK_THREADS)),), tuple(args))
+      thr = int(block_threads if block_threads is not None else tiled_meta.get("threads", BLOCK_THREADS))
+      kernel((n,), (thr,), tuple(args))
       return
     grid = (n + BLOCK - 1) // BLOCK
     kernel((grid,), (BLOCK,), tuple(args))
@@ -1026,7 +1119,7 @@ class SimulatorDriver:
         return path
     raise BackendUnavailable("the CUDA simulator needs a C++ compiler (c++, g++ or clang++) on PATH")
 
-  def compile(self, plan: KernelPlan):
+  def compile(self, plan: KernelPlan, source: str | None = None):
     em = CudaEmitter()
     casts = ["*(long long*)a[0]", "*(long long*)a[1]"]
     k = 2
@@ -1038,6 +1131,7 @@ class SimulatorDriver:
     for v in plan.bufs:
       casts.append(f"({em.ctype(v.type.elt)}*)a[{k}]")
       k += 1
+    src_body = plan.source if source is None else source
     if plan.extra.get("tiled") is not None:
       trampoline = (
         '\nextern "C" __attribute__((visibility("default"))) '
@@ -1063,7 +1157,7 @@ class SimulatorDriver:
         "  for (auto& th : threads) th.join();\n"
         "}\n"
       )
-      source = SIM_SHIM_TILED + plan.source + trampoline
+      source_full = SIM_SHIM_TILED + src_body + trampoline
     else:
       trampoline = (
         '\nextern "C" __attribute__((visibility("default"))) '
@@ -1074,12 +1168,20 @@ class SimulatorDriver:
         f"      pk_kernel({', '.join(casts)});\n"
         "    }\n  }\n}\n"
       )
-      source = SIM_SHIM + plan.source + trampoline
-    path = self._build(source, threaded=plan.extra.get("tiled") is not None)
+      source_full = SIM_SHIM + src_body + trampoline
+    path = self._build(source_full, threaded=plan.extra.get("tiled") is not None)
     lib = toolchain.load(path)
     lib.pk_sim_launch.restype = None
     lib.pk_sim_launch.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
     return lib
+
+  def splitk_reduce(self, dst_dev: np.ndarray, ws_dev: np.ndarray, numel: int, sk: int) -> None:
+    ws_f = ws_dev.view(np.float32)[: sk * numel].reshape(sk, numel)
+    dst_f = dst_dev.view(np.float32)[:numel]
+    acc = ws_f[0].copy()
+    for s in range(1, sk):
+      acc += ws_f[s]
+    dst_f[...] = acc
 
   def _build(self, source: str, threaded: bool = False):
     import hashlib
@@ -1121,10 +1223,11 @@ class SimulatorDriver:
   def empty(self, nbytes: int):
     return np.full(nbytes, 0xA5, dtype=np.uint8)  # recognisable garbage: nothing may rely on it
 
-  def launch(self, kernel, plan: KernelPlan, n: int, args: list) -> None:
+  def launch(self, kernel, plan: KernelPlan, n: int, args: list, *, block_threads: int | None = None) -> None:
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
-      grid, block = n, int(tiled_meta.get("threads", BLOCK_THREADS))
+      thr = int(block_threads if block_threads is not None else tiled_meta.get("threads", BLOCK_THREADS))
+      grid, block = n, thr
     else:
       grid, block = (n + BLOCK - 1) // BLOCK, BLOCK
     keep = []
@@ -1209,6 +1312,12 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
     p = k.device
     if p is not None and p.compiled is None:
       return None
+    if p is not None:
+      tiled_meta = p.extra.get("tiled")
+      if tiled_meta is not None:
+        for v in tiled_meta.get("variants", ()):
+          if v.get("compiled") is None:
+            return None
   arr = (PkCuKDesc * n)()
   for idx, k in enumerate(kernels):
     p = k.device
@@ -1220,14 +1329,7 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
       continue
     if len(p.scalars) > MAX_SCALARS or len(p.bufs) > MAX_BUFS:
       continue
-    fn = p.compiled
-    fn_ptr = getattr(fn, "ptr", None)
-    if fn_ptr is None:
-      kern = getattr(fn, "kernel", None)
-      if kern is None and hasattr(fn, "compile"):
-        fn.compile()
-        kern = getattr(fn, "kernel", None)
-      fn_ptr = getattr(kern, "ptr", None) if kern is not None else None
+    fn_ptr = _cu_fn_ptr(p.compiled)
     if not fn_ptr:
       continue
     cls = p.host_struct
@@ -1263,12 +1365,27 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
           d.split_k_dim_is_var = 1
           d.split_k_dim_val = int(getattr(cls, k_val).offset)
         d.split_k_out_buf = int(sk_meta["out_buf_idx"])
+      variants = tiled_meta.get("variants", ())
+      nv = 0
+      for v in variants[:MAX_VARIANTS]:
+        vptr = _cu_fn_ptr(v.get("compiled"))
+        if not vptr:
+          continue
+        d.var_fn[nv] = vptr
+        d.var_bm[nv] = int(v["bm"])
+        d.var_bn[nv] = int(v["bn"])
+        d.var_bk[nv] = int(v.get("bk", 16))
+        d.var_threads[nv] = int(v["threads"])
+        nv += 1
+      d.n_variants = nv
     else:
       d.is_tiled = 0
       d.block_threads = BLOCK
+      d.n_variants = 0
     d.n_scalars = len(p.scalars)
     for si, v in enumerate(p.scalars):
       d.scalar_offsets[si] = int(getattr(cls, v.name).offset)
+      d.scalar_sizes[si] = ctypes.sizeof(ctype_of(v.type))
     d.n_bufs = len(p.bufs)
     for bi, v in enumerate(p.bufs):
       d.buf_offsets[bi] = int(getattr(cls, v.name).offset)
@@ -1296,6 +1413,11 @@ class CudaDevice(DeviceBase):
     self.simulated = simulate
     self._err_cap = 256
     self._native = None if simulate else try_load_native_cuda_rt()
+    self.arena_hits = 0
+    self.graph_launches = 0
+    self.graph_param_updates = 0
+    self.splitk_lockfree_launches = 0
+    self._last_phase1_stats = (0, 0, 0, 0)
     super().__init__()
     self._py_callback_addr = self.callback_address
     if self._native is not None:
@@ -1341,6 +1463,14 @@ class CudaDevice(DeviceBase):
           int(err_infos.data.ptr),
           self._err_cap,
         )
+        key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
+        call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
+        graph_env = os.environ.get("PARAKEET_CUDA_GRAPHS", "1").strip().lower()
+        graph_enabled = (
+          1 if (getattr(spec.module, "graph_safe", False) and graph_env not in ("", "0", "false", "no")) else 0
+        )
+        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
+        lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         pin_das = []
         if pinned:
           for pin_idx, (da, _writes) in enumerate(pinned):
@@ -1393,6 +1523,13 @@ class CudaDevice(DeviceBase):
       self._native.lib.pk_cu_end_call(
         out_dirty, out_inval, n_pin, out_stats, ctypes.byref(out_err_count), out_err_kernels
       )
+      p1_stats = (ctypes.c_int64 * 4)()
+      self._native.lib.pk_cu_get_phase1_stats(p1_stats)
+      self.arena_hits += int(p1_stats[0])
+      self.graph_launches += int(p1_stats[1])
+      self.graph_param_updates += int(p1_stats[2])
+      self.splitk_lockfree_launches += int(p1_stats[3])
+      self._last_phase1_stats = (int(p1_stats[0]), int(p1_stats[1]), int(p1_stats[2]), int(p1_stats[3]))
       py_used = bool(out_stats[3])
       self._last_native_fallback = (int(out_stats[4]), int(out_stats[5]), int(out_stats[6]))
       for i, da in enumerate(pin_das):
@@ -1482,30 +1619,142 @@ class CudaDevice(DeviceBase):
       fast = plan.extra["_fast"] = _build_fast_meta(plan)
     ctx_size, scalar_specs, buf_offsets, written_mask, tiled_spec, is_map = fast
     raw_ctx = ctypes.string_at(ctx_addr, ctx_size)
+
+    # Fast path for disjoint buffers (avoids sorting / merge_regions on 99.9% of launches!)
+    n_bufs = len(buf_offsets)
+    pk_ptrs = [_UNPACK_P(raw_ctx, off)[0] for off in buf_offsets]
+    infos = [_PKBUF_UNPACK(ctypes.string_at(ptr, 32)) for ptr in pk_ptrs]
+    disjoint = True
+    for i in range(n_bufs):
+      a0, s0, fl0 = infos[i]
+      if s0 <= 0:
+        disjoint = False
+        break
+      dev0 = (fl0 & 16) != 0
+      e0 = a0 + s0
+      for j in range(i + 1, n_bufs):
+        a1, s1, fl1 = infos[j]
+        dev1 = (fl1 & 16) != 0
+        if dev0 or dev1:
+          if a0 == a1:
+            disjoint = False
+            break
+        elif a0 < a1 + s1 and a1 < e0:
+          disjoint = False
+          break
+      if not disjoint:
+        break
+
     split_k_out_idx = -1
     split_k_val = 1
+    split_k_lockfree = False
+    split_k_numel = 0
+    split_k_exact_bytes = 0
+    launch_kernel = plan.compiled
+    launch_threads: int | None = None
+
     if tiled_spec is not None:
       bm, bn, dim_specs, sk_spec = tiled_spec
       dims = [val if kind == 0 else struct.unpack_from("<q", raw_ctx, val)[0] for kind, val in dim_specs]
       if any(d <= 0 for d in dims):
         return
       batch = math.prod(dims[:-2]) if len(dims) > 2 else 1
-      base_blocks = batch * ((dims[-2] + bm - 1) // bm) * ((dims[-1] + bn - 1) // bn)
-      if base_blocks <= 0:
-        return
-      n = base_blocks
-      csize = 1
-      if (
-        sk_spec is not None and self.profile.num_compute_units > 0 and base_blocks * 2 <= self.profile.num_compute_units
-      ):
+      m_dim, n_dim = dims[-2], dims[-1]
+      k_dim = 0
+      ob_idx = -1
+      ob_nbytes = 0
+      ob_flags = 0
+      if sk_spec is not None:
         k_kind, k_val, ob_idx = sk_spec
         k_dim = k_val if k_kind == 0 else struct.unpack_from("<q", raw_ctx, k_val)[0]
-        if k_dim >= 512:
-          sk = min(16, max(1, (self.profile.num_compute_units * 2) // base_blocks), k_dim // 128)
-          if sk > 1:
-            split_k_val = sk
-            split_k_out_idx = ob_idx
-            split_k_exact_bytes = batch * dims[-2] * dims[-1] * 4
+        if 0 <= ob_idx < n_bufs:
+          _, ob_nbytes, ob_flags = infos[ob_idx]
+      exact_bytes = batch * m_dim * n_dim * 4
+      sm_count = int(self.profile.num_compute_units)
+      tiled_meta = plan.extra.get("tiled") or {}
+      variants = tiled_meta.get("variants") or ()
+      sk_buf_ok = (
+        disjoint and sk_spec is not None and 0 <= ob_idx < n_bufs and ((ob_flags & 6) or ob_nbytes == exact_bytes)
+      )
+      lf_buf_ok = (
+        disjoint
+        and sk_spec is not None
+        and 0 <= ob_idx < n_bufs
+        and ob_nbytes == exact_bytes
+        and hasattr(drv, "splitk_reduce")
+      )
+
+      cand_list = (
+        variants
+        if variants
+        else (
+          {
+            "bm": bm,
+            "bn": bn,
+            "bk": 16,
+            "threads": int(tiled_meta.get("threads", BLOCK_THREADS)),
+            "compiled": plan.compiled,
+          },
+        )
+      )
+      best_score = -1.0
+      best_v = None
+      best_grid = 0
+      best_sk = 1
+      best_lf = False
+      for v in cand_list:
+        vbm, vbn, vbk = int(v["bm"]), int(v["bn"]), int(v.get("bk", 16))
+        b_m = (m_dim + vbm - 1) // vbm
+        b_n = (n_dim + vbn - 1) // vbn
+        base = batch * b_m * b_n
+        if base <= 0:
+          continue
+        sk = 1
+        lf = False
+        if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < sm_count * 2:
+          target_blocks = sm_count * 2
+          want_sk = (target_blocks + base - 1) // base
+          min_k_per_split = max(64, vbk * 4)
+          want_sk = min(64, want_sk, k_dim // min_k_per_split)
+          if want_sk > 1:
+            ws_bytes = want_sk * exact_bytes
+            if lf_buf_ok and 0 < ws_bytes <= (32 << 20):
+              sk = want_sk
+              lf = True
+            elif k_dim >= 512 and base * 2 <= sm_count:
+              sk = min(16, want_sk)
+              lf = False
+        eff = base * sk
+        sm_eff = eff / (((eff + sm_count - 1) // sm_count) * sm_count) if sm_count > 0 else 1.0
+        pad_eff = (m_dim * n_dim) / ((b_m * vbm) * (b_n * vbn))
+        reuse = (vbm * vbn) / (vbm + vbn)
+        sk_pen = 1.0 if sk == 1 else (0.94 if lf else 0.86)
+        bk_bonus = 1.05 if vbk >= 32 else 1.0
+        score = sm_eff * pad_eff * (0.65 + 0.35 * (reuse / 64.0)) * sk_pen * bk_bonus
+        if score > best_score:
+          best_score = score
+          best_v = v
+          best_grid = eff
+          best_sk = sk
+          best_lf = lf
+
+      if best_v is None or best_grid <= 0:
+        return
+      if best_v.get("compiled") is None:
+        if best_v.get("source") == plan.source:
+          best_v["compiled"] = plan.compiled
+        else:
+          best_v["compiled"] = drv.compile(plan, source=best_v["source"])
+      launch_kernel = best_v["compiled"]
+      launch_threads = int(best_v["threads"])
+      n = best_grid
+      csize = 1
+      if best_sk > 1:
+        split_k_val = best_sk
+        split_k_out_idx = ob_idx
+        split_k_lockfree = best_lf
+        split_k_numel = batch * m_dim * n_dim
+        split_k_exact_bytes = exact_bytes
     else:
       if is_map:
         n = min(total, 1 << 24)  # one GPU thread per element when possible
@@ -1530,25 +1779,6 @@ class CudaDevice(DeviceBase):
       info = info_buf
     args += [flag, info]
 
-    # Fast path for disjoint buffers (avoids sorting / merge_regions on 99.9% of launches!)
-    n_bufs = len(buf_offsets)
-    pk_ptrs = [_UNPACK_P(raw_ctx, off)[0] for off in buf_offsets]
-    infos = [_PKBUF_UNPACK(ctypes.string_at(ptr, 32)) for ptr in pk_ptrs]
-    disjoint = True
-    for i in range(n_bufs):
-      a0, s0, _ = infos[i]
-      if s0 <= 0:
-        disjoint = False
-        break
-      e0 = a0 + s0
-      for j in range(i + 1, n_bufs):
-        a1, s1, _ = infos[j]
-        if a0 < a1 + s1 and a1 < e0:
-          disjoint = False
-          break
-      if not disjoint:
-        break
-
     if disjoint:
       pinned = self._state.pinned
       cache = self._state.cache
@@ -1570,9 +1800,9 @@ class CudaDevice(DeviceBase):
             hit.dirty = True
           args.append(hit.dev)
           continue
-        unt = 4 if (flags & 4) else (2 if (flags & 2) else 0)
+        unt = 4 if (flags & 4) else (2 if ((flags & 2) or (flags & 16)) else 0)
         if unt and hit is None:
-          # Brand-new pk_alloc buffer: guaranteed disjoint from live pinned & cached buffers
+          # Brand-new pk_alloc or PK_DEV_ONLY buffer: guaranteed disjoint from live pinned & cached buffers
           dev_buf = self.upload(addr, nbytes, False, unt)
           res = cache[addr] = _Resident(addr, nbytes, dev_buf)
           res.dirty = w or (unt == 4)
@@ -1589,16 +1819,27 @@ class CudaDevice(DeviceBase):
       for r, off in where:
         args.append(devs[r][off:] if off else devs[r])
 
+    lf_orig_out = None
+    lf_ws = None
     if disjoint and split_k_val > 1 and 0 <= split_k_out_idx < n_bufs:
-      _, ob_nbytes, ob_flags = infos[split_k_out_idx]
-      if (ob_flags & 6) or ob_nbytes == split_k_exact_bytes:
-        out_dev = args[len(args) - n_bufs + split_k_out_idx]
-        if not (ob_flags & 4):
-          out_dev.fill(0)
-        n = n * split_k_val
-        args[1] = np.int64(split_k_val)
+      out_arg_idx = len(args) - n_bufs + split_k_out_idx
+      if split_k_lockfree:
+        lf_orig_out = args[out_arg_idx]
+        lf_ws = drv.empty(split_k_val * split_k_exact_bytes)
+        args[out_arg_idx] = lf_ws
+        args[1] = np.int64(-split_k_val)
+      else:
+        _, ob_nbytes, ob_flags = infos[split_k_out_idx]
+        if (ob_flags & 6) or ob_nbytes == split_k_exact_bytes:
+          out_dev = args[out_arg_idx]
+          if not (ob_flags & 4):
+            out_dev.fill(0)
+          args[1] = np.int64(split_k_val)
 
-    drv.launch(plan.compiled, plan, n, args)
+    drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads)
+    if lf_orig_out is not None and lf_ws is not None:
+      drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val)
+      self.splitk_lockfree_launches += 1
 
 
 _ = ctype_of

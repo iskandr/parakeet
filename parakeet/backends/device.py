@@ -491,7 +491,7 @@ class DeviceBase:
 
   def _retire(self, entry: _Resident, download: bool) -> None:
     self._state.cache.pop(entry.addr, None)
-    if download and entry.dirty:
+    if download and entry.dirty and entry.addr < 0xD000000000000000:
       self.download(entry.dev, entry.addr, entry.nbytes)
       self.downloads += 1
 
@@ -542,10 +542,23 @@ class DeviceBase:
     if entry is not None:
       self._retire(entry, False)
 
+  def rekey_host(self, old_synth: int, new_host: int, nbytes: int) -> None:
+    """Materialize a ``PK_DEV_ONLY`` synthetic cache entry under real host memory ``new_host``."""
+    cache = self._state.cache
+    entry = cache.pop(old_synth, None)
+    if entry is not None:
+      entry.addr = new_host
+      if entry.dirty and entry.nbytes > 0:
+        self.download(entry.dev, new_host, min(entry.nbytes, nbytes))
+        self.downloads += 1
+        entry.dirty = False
+      cache[new_host] = entry
+
   def _launch(self, kernel: int, ctx_addr: int, total: int, nchunks: int) -> int:
     """Returns 0 if the loop ran (or failed for good); 1 to run it on the CPU.
     Kernel -1 flushes all buffers, -2 forgets ``ctx_addr``, -3 syncs a single
-    buffer for host read, and -4 syncs+invalidates a single buffer for host write."""
+    buffer for host read, -4 syncs+invalidates a single buffer for host write,
+    and -5 rekeys a ``PK_DEV_ONLY`` synthetic address to real host memory."""
     stack = self._state.stack
     if kernel < 0:
       try:
@@ -557,6 +570,8 @@ class DeviceBase:
           self.sync_buf(ctx_addr or 0, total, write=False)
         elif kernel == -4:
           self.sync_buf(ctx_addr or 0, total, write=True)
+        elif kernel == -5:
+          self.rekey_host(ctx_addr or 0, total, nchunks)
       except BaseException as e:  # noqa: BLE001 - must not propagate through C frames
         self._state.cache.clear()
         if stack:

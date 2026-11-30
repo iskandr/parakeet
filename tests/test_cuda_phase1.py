@@ -1,0 +1,635 @@
+"""Tests for CUDA Phase 1 runtime optimizations (v1.21.0):
+- Multi-tile WMMA variant selection & lock-free Split-K reduction
+- Device-only stack-header temporaries (PK_DEV_ONLY | PK_STACK_HDR) & GPU scratch arena
+- Segment-based CUDA Graph recording, replay, and incremental parameter updates
+- Dynamic-axis parallel unbroadcast eliminating mid-step CPU syncs
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_native_cuda_rt_arena_and_segmented_graphs():
+  """Verify learned GPU scratch arena packing and 2-segment CUDA Graph replay across -3 host syncs."""
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_void_p),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class Ctx(ctypes.Structure):
+    _fields_ = [
+      ("step", ctypes.c_int64),
+      ("b0", ctypes.c_void_p),
+      ("b1", ctypes.c_void_p),
+    ]
+
+  class KernelNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("func", ctypes.c_void_p),
+      ("gridDimX", ctypes.c_uint32),
+      ("gridDimY", ctypes.c_uint32),
+      ("gridDimZ", ctypes.c_uint32),
+      ("blockDimX", ctypes.c_uint32),
+      ("blockDimY", ctypes.c_uint32),
+      ("blockDimZ", ctypes.c_uint32),
+      ("sharedMemBytes", ctypes.c_uint32),
+      ("kernelParams", ctypes.POINTER(ctypes.c_void_p)),
+      ("extra", ctypes.c_void_p),
+      ("kern", ctypes.c_void_p),
+      ("ctx", ctypes.c_void_p),
+    ]
+
+  class MemsetNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("dst", ctypes.c_uint64),
+      ("pitch", ctypes.c_size_t),
+      ("value", ctypes.c_uint32),
+      ("elementSize", ctypes.c_uint32),
+      ("width", ctypes.c_size_t),
+      ("height", ctypes.c_size_t),
+    ]
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+  dispatch = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(
+    rt.dispatch_address
+  )
+
+  # Mock driver state
+  next_dptr = [0x10000000]
+  next_handle = [100]
+  stats = {
+    "allocs": [],
+    "launches": [],
+    "memsets": [],
+    "g_create": 0,
+    "g_add_kernel": [],
+    "g_add_memset": [],
+    "g_inst": 0,
+    "g_launch": [],
+    "g_set_kparams": [],
+    "g_set_mparams": [],
+    "dtoh": 0,
+  }
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(KernelNodeParams),
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(MemsetNodeParams),
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(KernelNodeParams))
+  G_SET_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(MemsetNodeParams), ctypes.c_void_p
+  )
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  @LAUNCH_T
+  def mock_launch(fn, gx, gy, gz, bx, by, bz, smem, stream, kparams, extra):
+    stats["launches"].append((fn, gx, bx))
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, nbytes):
+    dptr = next_dptr[0]
+    next_dptr[0] += ((nbytes + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
+    out_p[0] = dptr
+    stats["allocs"].append(nbytes)
+    return 0
+
+  @FREE_T
+  def mock_free(dptr):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(dst, val, nbytes, stream):
+    stats["memsets"].append((dst, nbytes))
+    return 0
+
+  @HTOD_T
+  def mock_htod(dst, src, nbytes, stream):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(dst, src, nbytes):
+    stats["dtoh"] += 1
+    return 0
+
+  @SYNC_T
+  def mock_sync(stream):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, flags):
+    h = next_handle[0]
+    next_handle[0] += 1
+    out_g[0] = h
+    stats["g_create"] += 1
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, g, deps, ndeps, params):
+    h = next_handle[0]
+    next_handle[0] += 1
+    out_n[0] = h
+    p = params.contents
+    step_val = ctypes.c_int64.from_address(p.kernelParams[2]).value
+    d0 = ctypes.c_uint64.from_address(p.kernelParams[5]).value
+    d1 = ctypes.c_uint64.from_address(p.kernelParams[6]).value
+    stats["g_add_kernel"].append((g, h, p.func, step_val, d0, d1))
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, g, deps, ndeps, params, ctx):
+    h = next_handle[0]
+    next_handle[0] += 1
+    out_n[0] = h
+    p = params.contents
+    stats["g_add_memset"].append((g, h, p.dst, p.width))
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, g, flags):
+    h = next_handle[0]
+    next_handle[0] += 1
+    out_e[0] = h
+    stats["g_inst"] += 1
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(e, stream):
+    stats["g_launch"].append(e)
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(e, node, params):
+    p = params.contents
+    step_val = ctypes.c_int64.from_address(p.kernelParams[2]).value
+    d0 = ctypes.c_uint64.from_address(p.kernelParams[5]).value
+    d1 = ctypes.c_uint64.from_address(p.kernelParams[6]).value
+    stats["g_set_kparams"].append((e, node, step_val, d0, d1))
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(e, node, params, ctx):
+    stats["g_set_mparams"].append((e, node, params.contents.dst))
+    return 0
+
+  @FB_T
+  def mock_fb(k, ctx, total, nchunks):
+    raise AssertionError(f"unexpected python fallback for kernel={k}")
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.pk_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+
+  # 4 kernels: k0(in->t0), k1(t0->loss_host), [-3 sync loss_host], k2(t1->t1_zeroed), k3(t1->out)
+  # Notice t0 (slot 0) is forgotten before t1 (slot 1) is used => interval coloring aliases both at offset 0!
+  descs = (PkCuKDesc * 4)()
+  for idx in range(4):
+    d = descs[idx]
+    d.cu_fn = 0x5000 + idx * 0x10
+    d.is_map = 1
+    d.block_threads = 256
+    d.n_scalars = 1
+    d.scalar_offsets[0] = Ctx.step.offset
+    d.scalar_sizes[0] = 8
+    d.n_bufs = 2
+    d.buf_offsets[0] = Ctx.b0.offset
+    d.buf_offsets[1] = Ctx.b1.offset
+    d.buf_written[0] = 0
+    d.buf_written[1] = 1
+
+  SYNTH_BASE = 0xD000000000000000
+  host_in = (ctypes.c_uint8 * 4096)()
+  host_out = (ctypes.c_uint8 * 4096)()
+  host_loss = (ctypes.c_uint8 * 64)()
+
+  def run_step(step_val: int, in_dptr: int, out_dptr: int):
+    stats["launches"].clear()
+    stats["memsets"].clear()
+    stats["g_launch"].clear()
+    stats["g_set_kparams"].clear()
+    stats["g_set_mparams"].clear()
+    allocs_before = len(stats["allocs"])
+
+    lib.pk_cu_begin_call(
+      0xCAFE, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 4, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0xABCD123456789001, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_in), in_dptr, 4096, 0, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_out), out_dptr, 4096, 1, 0)
+
+    b_in = Buf(ctypes.addressof(host_in), 4096, 1, 0)
+    b_out = Buf(ctypes.addressof(host_out), 4096, 1, 0)
+    b_loss = Buf(ctypes.addressof(host_loss), 64, 1, 2)  # regular untouched temp
+    b_t0 = Buf(SYNTH_BASE | (0 << 24) | step_val, 8192, 1, 16 | 32 | 2)  # PK_DEV_ONLY | PK_STACK_HDR | UNTOUCHED
+    b_t1 = Buf(SYNTH_BASE | (1 << 24) | step_val, 8192, 1, 16 | 32 | 4)  # PK_DEV_ONLY | PK_STACK_HDR | ZERO
+
+    c0 = Ctx(step_val, ctypes.addressof(b_in), ctypes.addressof(b_t0))
+    assert dispatch(0, ctypes.addressof(c0), 1024, 4) == 0
+
+    c1 = Ctx(step_val, ctypes.addressof(b_t0), ctypes.addressof(b_loss))
+    assert dispatch(1, ctypes.addressof(c1), 16, 1) == 0
+
+    # Forget slot 0 before slot 1 starts
+    assert dispatch(-2, b_t0.data, 0, 0) == 0
+    # Mid-call host sync of loss scalar (segment boundary!)
+    assert dispatch(-3, ctypes.addressof(host_loss), 64, 0) == 0
+
+    c2 = Ctx(step_val, ctypes.addressof(b_in), ctypes.addressof(b_t1))
+    assert dispatch(2, ctypes.addressof(c2), 1024, 4) == 0
+
+    c3 = Ctx(step_val, ctypes.addressof(b_t1), ctypes.addressof(b_out))
+    assert dispatch(3, ctypes.addressof(c3), 1024, 4) == 0
+
+    assert dispatch(-2, b_t1.data, 0, 0) == 0
+
+    out_dirty = (ctypes.c_int32 * 2)()
+    out_inval = (ctypes.c_int32 * 2)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
+    p1 = (ctypes.c_int64 * 4)()
+    lib.pk_cu_get_phase1_stats(p1)
+    return tuple(p1), len(stats["allocs"]) - allocs_before, tuple(out_stats)
+
+  # Step 1: records arena plan (slots 0 & 1 have disjoint lifetimes -> packed at same offset 0!), runs eagerly
+  p1_s1, new_allocs_s1, st_s1 = run_step(1, 0x20000000, 0x30000000)
+  assert p1_s1 == (0, 0, 0, 0)
+  assert len(stats["launches"]) == 4
+  assert st_s1[4] == 0  # no fallback
+
+  # Step 2: uses packed arena (2 hits!) AND records + launches 2 graph segments (0 direct launches!)
+  p1_s2, new_allocs_s2, st_s2 = run_step(1, 0x20000000, 0x30000000)
+  assert p1_s2[0] == 2  # arena_hits for slot 0 and slot 1
+  assert p1_s2[1] == 2  # 2 graph segment launches!
+  assert len(stats["launches"]) == 0
+  assert len(stats["g_launch"]) == 2
+  assert stats["g_create"] == 2
+  assert stats["g_inst"] == 2
+  assert new_allocs_s2 == 0  # zero new cuMemAllocs!
+  # Verify slot 0 (k0 dst) and slot 1 (k2 dst) aliased the EXACT SAME arena offset!
+  t0_dptr = stats["g_add_kernel"][0][5]
+  t1_dptr = stats["g_add_kernel"][2][5]
+  assert t0_dptr == t1_dptr
+
+  # Step 3: identical dptrs & step -> 2 graph launches, ZERO param updates, ZERO allocs, ZERO direct launches!
+  p1_s3, new_allocs_s3, _ = run_step(1, 0x20000000, 0x30000000)
+  assert p1_s3 == (2, 2, 0, 0)
+  assert len(stats["launches"]) == 0
+  assert len(stats["g_launch"]) == 2
+  assert len(stats["g_set_kparams"]) == 0
+  assert new_allocs_s3 == 0
+
+  # Step 4: rotated pinned dptrs & incremented step -> 2 graph launches, incremental SetParams!
+  p1_s4, new_allocs_s4, _ = run_step(2, 0x40000000, 0x50000000)
+  assert p1_s4[0] == 2
+  assert p1_s4[1] == 2
+  assert p1_s4[2] == 4  # all 4 kernels saw step change (1 -> 2), memset node had 0 updates (fixed arena dptr!)
+  assert len(stats["g_set_mparams"]) == 0
+  assert len(stats["launches"]) == 0
+  assert len(stats["g_launch"]) == 2
+  assert new_allocs_s4 == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
+  """Verify runtime multi-tile WMMA variant selection and lock-free Split-K + reduction dispatch."""
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_void_p),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class TiledCtx(ctypes.Structure):
+    _fields_ = [
+      ("M", ctypes.c_int64),
+      ("N", ctypes.c_int64),
+      ("K", ctypes.c_int64),
+      ("a", ctypes.c_void_p),
+      ("b", ctypes.c_void_p),
+      ("c", ctypes.c_void_p),
+    ]
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+  dispatch = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(
+    rt.dispatch_address
+  )
+
+  launches = []
+  memsets = []
+  next_dptr = [0x60000000]
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  REDUCE_FN = 0x99990000
+
+  @LAUNCH_T
+  def mock_launch(fn, gx, gy, gz, bx, by, bz, smem, stream, kparams, extra):
+    if fn == REDUCE_FN:
+      numel = ctypes.c_int64.from_address(kparams[2]).value
+      sk = ctypes.c_int64.from_address(kparams[3]).value
+      launches.append(("reduce", fn, gx, bx, numel, sk))
+    else:
+      csize = ctypes.c_int64.from_address(kparams[1]).value
+      launches.append(("gemm", fn, gx, bx, csize))
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, nbytes):
+    out_p[0] = next_dptr[0]
+    next_dptr[0] += ((nbytes + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
+    return 0
+
+  @FREE_T
+  def mock_free(dptr):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(dst, val, nbytes, stream):
+    memsets.append((dst, nbytes))
+    return 0
+
+  @HTOD_T
+  def mock_htod(dst, src, nbytes, stream):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(dst, src, nbytes):
+    return 0
+
+  @SYNC_T
+  def mock_sync(stream):
+    return 0
+
+  @FB_T
+  def mock_fb(k, ctx, total, nchunks):
+    raise AssertionError(f"unexpected fallback kernel={k}")
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+
+  descs = (PkCuKDesc * 1)()
+  d = descs[0]
+  d.cu_fn = 0x7000
+  d.is_map = 1
+  d.is_tiled = 1
+  d.block_threads = 256
+  d.bm = 128
+  d.bn = 128
+  d.n_dims = 2
+  d.dim_is_var[0] = 1
+  d.dim_val[0] = TiledCtx.M.offset
+  d.dim_is_var[1] = 1
+  d.dim_val[1] = TiledCtx.N.offset
+  d.split_k_enabled = 1
+  d.split_k_dim_is_var = 1
+  d.split_k_dim_val = TiledCtx.K.offset
+  d.split_k_out_buf = 2
+  d.n_scalars = 3
+  d.scalar_offsets[0] = TiledCtx.M.offset
+  d.scalar_offsets[1] = TiledCtx.N.offset
+  d.scalar_offsets[2] = TiledCtx.K.offset
+  d.scalar_sizes[0] = 8
+  d.scalar_sizes[1] = 8
+  d.scalar_sizes[2] = 8
+  d.n_bufs = 3
+  d.buf_offsets[0] = TiledCtx.a.offset
+  d.buf_offsets[1] = TiledCtx.b.offset
+  d.buf_offsets[2] = TiledCtx.c.offset
+  d.buf_written[2] = 1
+
+  variants = [
+    (0x7000, 128, 128, 16, 256),
+    (0x7010, 128, 64, 16, 256),
+    (0x7020, 64, 128, 16, 256),
+    (0x7030, 64, 64, 32, 128),
+    (0x7040, 32, 64, 32, 128),
+  ]
+  d.n_variants = len(variants)
+  for i, (fn, bm, bn, bk, thr) in enumerate(variants):
+    d.var_fn[i] = fn
+    d.var_bm[i] = bm
+    d.var_bn[i] = bn
+    d.var_bk[i] = bk
+    d.var_threads[i] = thr
+
+  def invoke(M: int, N: int, K: int):
+    launches.clear()
+    memsets.clear()
+    lib.pk_cu_begin_call(
+      0xBEEF, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0x9999 + M * 7 + N * 13 + K * 17, 0, REDUCE_FN)
+    ba = Buf(0xD000000000000001, M * K * 4, 1, 16 | 32 | 2)
+    bb = Buf(0xD000000001000002, K * N * 4, 1, 16 | 32 | 2)
+    bc = Buf(0xD000000002000003, M * N * 4, 1, 16 | 32 | 2)
+    ctx = TiledCtx(M, N, K, ctypes.addressof(ba), ctypes.addressof(bb), ctypes.addressof(bc))
+    assert dispatch(0, ctypes.addressof(ctx), M * N, 1) == 0
+    out_dirty = (ctypes.c_int32 * 1)()
+    out_inval = (ctypes.c_int32 * 1)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 0, out_stats, ctypes.byref(out_err_n), out_err_k)
+    p1 = (ctypes.c_int64 * 4)()
+    lib.pk_cu_get_phase1_stats(p1)
+    return list(launches), list(memsets), tuple(p1)
+
+  # 1. Tall-skinny N=64: must NOT pick 128x128 (0x7000) which wastes half the N tile!
+  ls1, ms1, _ = invoke(1024, 64, 128)
+  assert ls1[0][0] == "gemm"
+  assert ls1[0][1] != 0x7000  # chose an N=64 variant (128x64, 64x64x32, or 32x64x32)
+  assert len(ms1) == 0
+
+  # 2. Weight-grad shape (512 x 512, K=8192): triggers lock-free Split-K + pk_splitk_reduce_f32 with ZERO memset!
+  ls2, ms2, p1_2 = invoke(512, 512, 8192)
+  assert len(ls2) == 2
+  assert ls2[0][0] == "gemm"
+  assert ls2[0][4] < -1  # negative csize = -sk signals lock-free workspace mode
+  sk = -ls2[0][4]
+  assert ls2[1] == ("reduce", REDUCE_FN, (512 * 512 + 255) // 256, 256, 512 * 512, sk)
+  assert len(ms2) == 0  # zero memset needed!
+  assert p1_2[3] == 1  # splitk_lockfree_launches == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++ toolchain")
+def test_cuda_sim_lockfree_splitk_and_dev_only_parity(tmp_path):
+  """End-to-end CUDA simulator test: lock-free Split-K WMMA parity + PK_DEV_ONLY graph_safe MLP step."""
+  code = """
+import numpy as np
+import parakeet as par
+from parakeet.backends.cuda import CudaDevice
+
+@par.jit(backend="cuda")
+def wgrad_matmul(a, b):
+  return a @ b
+
+par.config.device_fallback = "error"
+par.config.device_threshold = 1
+par.config.tensor_cores = True
+rng = np.random.default_rng(7)
+a = rng.standard_normal((128, 512)).astype(np.float32)
+b = rng.standard_normal((512, 64)).astype(np.float32)
+dev = CudaDevice.get()
+before_lf = dev.splitk_lockfree_launches
+got = np.asarray(wgrad_matmul(a, b))
+expected = a @ b
+assert dev.splitk_lockfree_launches > before_lf, f"expected lock-free split-K launch, got {dev.splitk_lockfree_launches - before_lf}"
+np.testing.assert_allclose(got, expected, rtol=1e-2, atol=1e-2)
+
+# Verify PK_DEV_ONLY + graph_safe on a 2-layer MLP value_and_grad + update step
+def loss_fn(params, x, y):
+  w1, b1, w2, b2 = params
+  h = np.maximum(x @ w1 + b1, np.float32(0.0))
+  pred = h @ w2 + b2
+  diff = pred - y
+  return np.mean(diff * diff)
+
+@par.jit(backend="cuda")
+def train_step(w1, b1, w2, b2, x, y, lr):
+  loss, grads = par.value_and_grad(loss_fn)((w1, b1, w2, b2), x, y)
+  gw1, gb1, gw2, gb2 = grads
+  return loss, w1 - lr * gw1, b1 - lr * gb1, w2 - lr * gw2, b2 - lr * gb2
+
+@par.jit(backend="c")
+def train_step_cpu(w1, b1, w2, b2, x, y, lr):
+  loss, grads = par.value_and_grad(loss_fn)((w1, b1, w2, b2), x, y)
+  gw1, gb1, gw2, gb2 = grads
+  return loss, w1 - lr * gw1, b1 - lr * gb1, w2 - lr * gw2, b2 - lr * gb2
+
+w1 = (rng.standard_normal((32, 64)) * 0.1).astype(np.float32)
+b1 = np.zeros(64, dtype=np.float32)
+w2 = (rng.standard_normal((64, 16)) * 0.1).astype(np.float32)
+b2 = np.zeros(16, dtype=np.float32)
+x = rng.standard_normal((32, 32)).astype(np.float32)
+y = rng.standard_normal((32, 16)).astype(np.float32)
+lr = np.float32(0.01)
+
+res_gpu = train_step(w1, b1, w2, b2, x, y, lr)
+res_cpu = train_step_cpu(w1, b1, w2, b2, x, y, lr)
+spec = train_step.specializations[0]
+assert spec.module.graph_safe is True, "expected straight-line MLP train_step to be graph_safe"
+assert spec.module.n_dev_slots > 0, f"expected PK_DEV_ONLY temporaries, got {spec.module.n_dev_slots}"
+for g, c in zip(res_gpu, res_cpu):
+  np.testing.assert_allclose(np.asarray(g), np.asarray(c), rtol=1e-2, atol=1e-2)
+print("OK")
+"""
+  script = tmp_path / "sim_phase1.py"
+  script.write_text(code)
+  env = os.environ.copy()
+  env["PARAKEET_CUDA_SIMULATE"] = "1"
+  proc = subprocess.run(
+    [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=300, check=False
+  )
+  assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+  assert "OK" in proc.stdout

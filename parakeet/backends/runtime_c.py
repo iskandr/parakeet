@@ -385,6 +385,8 @@ _PRELUDE_TEMPLATE = r"""
 #define PK_FRESH 2
 #define PK_ZEROED 4
 #define PK_LAZY_ZERO 8
+#define PK_DEV_ONLY 16
+#define PK_STACK_HDR 32
 #define PK_UNTOUCHED (PK_FRESH | PK_ZEROED)
 #define PK_PAGE 16384
 
@@ -408,8 +410,9 @@ typedef struct pk_call {
   uint64_t rng_key;
   volatile int64_t rng_counter;
   int64_t dev_live; /* arrays are on the device: flush before the host touches array memory */
-  int64_t blas;    /* bit 0: there is one; bit 1: it takes 64-bit integers */
-  void* gemm[2];   /* cblas_sgemm, cblas_dgemm */
+  int64_t dev_seq;  /* monotonic counter for unique synthetic PK_DEV_ONLY keys */
+  int64_t blas;     /* bit 0: there is one; bit 1: it takes 64-bit integers */
+  void* gemm[2];    /* cblas_sgemm, cblas_dgemm */
 } pk_call;
 
 #define PK_ERR_MEMORY (-1)
@@ -464,9 +467,27 @@ PK_OUTLINE pk_buf* pk_alloc(pk_call* rt, int64_t count, int64_t itemsize, int ze
   return b;
 }
 
+PK_OUTLINE int pk_alloc_dev_slot(pk_call* rt, pk_buf* b, int64_t count, int64_t itemsize, int zero, int32_t slot_id) {
+  if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
+    pk_fail(rt, PK_ERR_MEMORY, count, itemsize, 0, 0);
+    return 0;
+  }
+  int64_t nbytes = count * itemsize;
+  size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
+  if (size >= PK_PAGE) { size = (size + PK_PAGE - 1) / PK_PAGE * PK_PAGE; }
+  else { size = (size + 63) / 64 * 64; }
+  uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
+  uint64_t synth = UINT64_C(0xD000000000000000) | ((uint64_t)(uint32_t)slot_id << 24) | seq;
+  b->data = (void*)(uintptr_t)synth;
+  b->nbytes = (int64_t)size;
+  b->refcount = 1;
+  b->flags = PK_DEV_ONLY | PK_STACK_HDR | (zero ? (PK_ZEROED | PK_LAZY_ZERO) : PK_FRESH);
+  return 1;
+}
+
 PK_OUTLINE void pk_ensure_zero(pk_buf* b) {
   if (b && (b->flags & PK_LAZY_ZERO)) {
-    if (b->data && b->nbytes > 0) memset(b->data, 0, (size_t)b->nbytes);
+    if (b->data && !(b->flags & PK_DEV_ONLY) && b->nbytes > 0) memset(b->data, 0, (size_t)b->nbytes);
     b->flags &= ~PK_LAZY_ZERO;
   }
 }
@@ -477,8 +498,8 @@ PK_INLINE void pk_incref(pk_buf* b) {
 
 PK_OUTLINE void pk_drop(pk_buf* b) {
   if (b && pk_atomic_add(&b->refcount, -1) == 0 && !(b->flags & PK_EXTERNAL)) {
-    pk_aligned_free(b->data);
-    free(b);
+    if (!(b->flags & PK_DEV_ONLY)) pk_aligned_free(b->data);
+    if (!(b->flags & PK_STACK_HDR)) free(b);
   }
 }
 
@@ -490,9 +511,31 @@ PK_OUTLINE void pk_release(pk_buf** pb) {
 /* Called from Python when the last NumPy view of a result goes away. */
 PK_EXPORT void pk_decref(void* b) { pk_drop((pk_buf*)b); }
 
+typedef int32_t (*pk_device_fn_early)(int32_t kernel, void* ctx, int64_t total, int64_t nchunks);
+
+PK_OUTLINE int pk_ensure_host(pk_call* rt, pk_buf* b) {
+  if (!b || !(b->flags & PK_DEV_ONLY)) return 1;
+  size_t size = (size_t)(b->nbytes > 0 ? b->nbytes : 1);
+  size_t align = size >= PK_PAGE ? PK_PAGE : 64;
+  void* data = pk_aligned_alloc(align, size);
+  if (!data) {
+    pk_fail(rt, PK_ERR_MEMORY, b->nbytes, 1, 0, 0);
+    return 0;
+  }
+  void* old_synth = b->data;
+  b->data = data;
+  b->flags &= ~PK_DEV_ONLY;
+  if (rt->device) {
+    ((pk_device_fn_early)rt->device)(-5, old_synth, (int64_t)(uintptr_t)data, b->nbytes);
+  }
+  if (b->flags & PK_LAZY_ZERO) pk_ensure_zero(b);
+  return 1;
+}
+
 PK_OUTLINE void pk_export(pk_call* rt, pk_buf* b, pk_buf** exts, int n_ext, int64_t* io) {
   int k;
   if (!b) b = pk_alloc(rt, 0, 1, 0);
+  if (PK_UNLIKELY(b && (b->flags & PK_DEV_ONLY))) pk_ensure_host(rt, b);
   if (PK_UNLIKELY(b && (b->flags & PK_LAZY_ZERO))) pk_ensure_zero(b);
   for (k = 0; k < n_ext; k++) {
     if (b == exts[k]) { io[0] = 1; io[1] = k; io[2] = (int64_t)(intptr_t)b->data; return; }
@@ -766,8 +809,8 @@ PK_OUTLINE void pk_dev_sync_buf(pk_call* rt, pk_buf* b, int write) {
     ((pk_device_fn)rt->device)(write ? -4 : -3, b->data, b->nbytes, 0);
 }
 #define PK_DEV_SYNC(rt) do { if (PK_UNLIKELY((rt)->dev_live)) pk_dev_flush(rt); } while (0)
-#define PK_DEV_SYNC_READ(rt, b) do { if (PK_UNLIKELY((rt)->dev_live)) pk_dev_sync_buf(rt, b, 0); if (PK_UNLIKELY((b) && ((b)->flags & PK_LAZY_ZERO))) pk_ensure_zero(b); } while (0)
-#define PK_DEV_SYNC_WRITE(rt, b) do { if (PK_UNLIKELY((rt)->dev_live)) pk_dev_sync_buf(rt, b, 1); if (PK_UNLIKELY((b) && ((b)->flags & PK_LAZY_ZERO))) pk_ensure_zero(b); } while (0)
+#define PK_DEV_SYNC_READ(rt, b) do { if (PK_UNLIKELY((b) && ((b)->flags & PK_DEV_ONLY))) pk_ensure_host(rt, b); if (PK_UNLIKELY((rt)->dev_live)) pk_dev_sync_buf(rt, b, 0); if (PK_UNLIKELY((b) && ((b)->flags & PK_LAZY_ZERO))) pk_ensure_zero(b); } while (0)
+#define PK_DEV_SYNC_WRITE(rt, b) do { if (PK_UNLIKELY((b) && ((b)->flags & PK_DEV_ONLY))) pk_ensure_host(rt, b); if (PK_UNLIKELY((rt)->dev_live)) pk_dev_sync_buf(rt, b, 1); if (PK_UNLIKELY((b) && ((b)->flags & PK_LAZY_ZERO))) pk_ensure_zero(b); } while (0)
 
 PK_OUTLINE void pk_parallel_for(pk_call* rt, pk_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;
