@@ -154,6 +154,7 @@ def test_passes_can_be_skipped_by_name():
   from parakeet.transforms import pipeline
 
   assert pipeline.names() == [
+    "loop lift",
     "dead code",
     "normalize",
     "vertical fusion",

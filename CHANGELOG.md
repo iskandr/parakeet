@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.20.0 (November 30, 2026)
+
+Unified bottom-up IR loop-lifting pass (`parakeet/transforms/loop_lift.py`) that
+automatically lifts plain Python `for` loops into data-parallel `IndexMap`,
+`IndexReduce`, and `IndexScatter` operators before fusion, tiling, and GPU
+codegen (Closes #144).
+
+### Middle-end compiler (`parakeet/transforms/loop_lift.py`, `pipeline.py`, `fusion.py`, `elab.py`)
+
+- **Unified linear-time loop-lifting pass (`loop_lift.lift_loops`):** Added a
+  bottom-up `O(|body|)` dependence classification pass at the front of
+  `pipeline.PASSES` handling three structured idioms:
+  1. **Indexed associative scatter (`ForRange -> IndexScatter`):** Lifts
+     `h[idx[i]] op= val[i]` (`add`, `mul`, `min`, `max`), interleaved
+     multi-target sibling histograms (`gh[b] += g[i]; hh[b] += h[i]`), and
+     conditionally guarded scatters (`if mask[i]: h[idx[i]] += val[i]`) directly
+     into fused `IndexScatter` with check deduplication, while leaving injective
+     updates (`out[i] += val[i]`) for lock-free DOALL lifting.
+  2. **Scalar, multi-accumulator, and argmin/argmax reductions
+     (`ForRange -> IndexReduce`):** Lifts associative scalar reductions
+     (`add`, `mul`, `min`, `max`, including `if cand > acc:` branches),
+     multi-accumulator loops, and winner-tuple argmin/argmax loops with
+     transitive carried-state dependence checks so coupled recurrences (such as
+     Lorenz RK4) stay sequential. Collapses seeded `range(1, M)` argmin/argmax
+     loops when the `j = 0` seed is structurally equivalent to the loop body at
+     `j = 0`, unlocking downstream pairwise fold tiling (`IndexTile`) for
+     `nearest_loop` identical to `nearest_numpy`.
+  3. **Independent iteration spaces (`ForRange -> IndexMap(parallel=True)`):**
+     Proves per-iteration slice disjointness via `IndexFacts` affine
+     decomposition (`base + i * stride + inner_off` with `0 <= inner_off < stride`)
+     and `BufferInfo.may_alias`, unlocking multi-core CPU parallelism and strict
+     CUDA GPU execution (`device_fallback="error"`) for plain Python `for` loops
+     such as `nearest_loop`, `smooth_loop`, and `rbf_regression_loop`.
+- **Frontend & fusion cleanup:** Restricted `Elaborator._try_lift_scatter_loop`
+  in `parakeet/frontend/elab.py` to active AD contexts (`grad`/`jvp` tape
+  recording), routing all standard scatter loops through `loop_lift.py`. Fixed
+  `nested_buf_read` in `parakeet/transforms/fusion.py` to include `IndexFilter`,
+  `IndexExpand`, `IndexScan`, and `IndexScatter` so affine `Map -> Map` fusion
+  never hoists nested filter indices out of scope.
+- **Tests (`tests/test_loop_lift.py`):** Added unit and soundness tests covering
+  scatter, reduction, argmin/argmax collapse, DOALL 1-D/2-D/non-zero-start
+  loops, gallery loop lifting and tiling, strict CUDA simulator execution, and
+  negative dependence tests (RAW/WAR recurrences, non-injective overwrites,
+  `break`, and overlapping parameter views).
+
 ## 1.19.0 (November 30, 2026)
 
 Compiled multi-core OpenVax Isovar RNA-seq variant assembly and mutant peptide

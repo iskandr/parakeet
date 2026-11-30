@@ -506,7 +506,8 @@ def test_np_add_at_and_for_loop_scatter_lowering():
   np.testing.assert_allclose(gh_out, np.bincount(idx, weights=vals, minlength=4), rtol=1e-12)
   np.testing.assert_allclose(hh_out, np.bincount(idx, weights=hvals, minlength=4), rtol=1e-12)
   rep_dual = par.show_rewrite(dual_hist_loop, idx, vals, hvals, 4)
-  assert rep_dual.before_scatters == 2 and rep_dual.after_scatters == 1
+  assert rep_dual.after_scatters == 1
+  assert any("2 updates" in law for law in rep_dual.laws_triggered)
 
 
 # ---------------------------------------------------------------------------
