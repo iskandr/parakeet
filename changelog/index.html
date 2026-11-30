@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1200-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.20.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.20.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#middle-end-compiler-parakeettransformsloop_liftpy-pipelinepy-fusionpy-elabpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Middle-end compiler (parakeet/transforms/loop_lift.py, pipeline.py, fusion.py, elab.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1190-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2286,6 +2314,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1200-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.20.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.20.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#middle-end-compiler-parakeettransformsloop_liftpy-pipelinepy-fusionpy-elabpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Middle-end compiler (parakeet/transforms/loop_lift.py, pipeline.py, fusion.py, elab.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1190-november-30-2026" class="md-nav__link">
@@ -3186,6 +3242,49 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1200-november-30-2026">1.20.0 (November 30, 2026)<a class="headerlink" href="#1200-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Unified bottom-up IR loop-lifting pass (<code>parakeet/transforms/loop_lift.py</code>) that
+automatically lifts plain Python <code>for</code> loops into data-parallel <code>IndexMap</code>,
+<code>IndexReduce</code>, and <code>IndexScatter</code> operators before fusion, tiling, and GPU
+codegen (Closes #144).</p>
+<h3 id="middle-end-compiler-parakeettransformsloop_liftpy-pipelinepy-fusionpy-elabpy">Middle-end compiler (<code>parakeet/transforms/loop_lift.py</code>, <code>pipeline.py</code>, <code>fusion.py</code>, <code>elab.py</code>)<a class="headerlink" href="#middle-end-compiler-parakeettransformsloop_liftpy-pipelinepy-fusionpy-elabpy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Unified linear-time loop-lifting pass (<code>loop_lift.lift_loops</code>):</strong> Added a
+  bottom-up <code>O(|body|)</code> dependence classification pass at the front of
+  <code>pipeline.PASSES</code> handling three structured idioms:</li>
+<li><strong>Indexed associative scatter (<code>ForRange -&gt; IndexScatter</code>):</strong> Lifts
+     <code>h[idx[i]] op= val[i]</code> (<code>add</code>, <code>mul</code>, <code>min</code>, <code>max</code>), interleaved
+     multi-target sibling histograms (<code>gh[b] += g[i]; hh[b] += h[i]</code>), and
+     conditionally guarded scatters (<code>if mask[i]: h[idx[i]] += val[i]</code>) directly
+     into fused <code>IndexScatter</code> with check deduplication, while leaving injective
+     updates (<code>out[i] += val[i]</code>) for lock-free DOALL lifting.</li>
+<li><strong>Scalar, multi-accumulator, and argmin/argmax reductions
+     (<code>ForRange -&gt; IndexReduce</code>):</strong> Lifts associative scalar reductions
+     (<code>add</code>, <code>mul</code>, <code>min</code>, <code>max</code>, including <code>if cand &gt; acc:</code> branches),
+     multi-accumulator loops, and winner-tuple argmin/argmax loops with
+     transitive carried-state dependence checks so coupled recurrences (such as
+     Lorenz RK4) stay sequential. Collapses seeded <code>range(1, M)</code> argmin/argmax
+     loops when the <code>j = 0</code> seed is structurally equivalent to the loop body at
+     <code>j = 0</code>, unlocking downstream pairwise fold tiling (<code>IndexTile</code>) for
+     <code>nearest_loop</code> identical to <code>nearest_numpy</code>.</li>
+<li><strong>Independent iteration spaces (<code>ForRange -&gt; IndexMap(parallel=True)</code>):</strong>
+     Proves per-iteration slice disjointness via <code>IndexFacts</code> affine
+     decomposition (<code>base + i * stride + inner_off</code> with <code>0 &lt;= inner_off &lt; stride</code>)
+     and <code>BufferInfo.may_alias</code>, unlocking multi-core CPU parallelism and strict
+     CUDA GPU execution (<code>device_fallback="error"</code>) for plain Python <code>for</code> loops
+     such as <code>nearest_loop</code>, <code>smooth_loop</code>, and <code>rbf_regression_loop</code>.</li>
+<li><strong>Frontend &amp; fusion cleanup:</strong> Restricted <code>Elaborator._try_lift_scatter_loop</code>
+  in <code>parakeet/frontend/elab.py</code> to active AD contexts (<code>grad</code>/<code>jvp</code> tape
+  recording), routing all standard scatter loops through <code>loop_lift.py</code>. Fixed
+  <code>nested_buf_read</code> in <code>parakeet/transforms/fusion.py</code> to include <code>IndexFilter</code>,
+  <code>IndexExpand</code>, <code>IndexScan</code>, and <code>IndexScatter</code> so affine <code>Map -&gt; Map</code> fusion
+  never hoists nested filter indices out of scope.</li>
+<li><strong>Tests (<code>tests/test_loop_lift.py</code>):</strong> Added unit and soundness tests covering
+  scatter, reduction, argmin/argmax collapse, DOALL 1-D/2-D/non-zero-start
+  loops, gallery loop lifting and tiling, strict CUDA simulator execution, and
+  negative dependence tests (RAW/WAR recurrences, non-injective overwrites,
+  <code>break</code>, and overlapping parameter views).</li>
+</ul>
 <h2 id="1190-november-30-2026">1.19.0 (November 30, 2026)<a class="headerlink" href="#1190-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Compiled multi-core OpenVax Isovar RNA-seq variant assembly and mutant peptide
 translation pipeline, 32-core CPU benchmark against Numba and <code>openvax/isovar</code>,
