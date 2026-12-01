@@ -777,6 +777,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#dictionary-columns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Dictionary columns
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1720,6 +1731,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#dictionary-columns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Dictionary columns
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2170,6 +2192,9 @@ and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> g
 <code>par.pandas.unsupported()</code>.</p>
 <hr />
 <p><strong>See also:</strong> <a href="../porting/">Porting code to Parakeet</a> · <a href="../supported/">Supported functions</a> · <a href="../release-benchmarks/#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas benchmarks</a> · <a href="../language/">Python subset, types &amp; OOP</a></p>
+<h3 id="dictionary-columns">Dictionary columns<a class="headerlink" href="#dictionary-columns" title="Permanent link">&para;</a></h3>
+<p>An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as <code>column == "silver"</code> match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.</p>
+<p>For a small fixed UTF-8 dictionary, calling <code>column.static_strings()</code> on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.</p>
 
 
 
