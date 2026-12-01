@@ -183,6 +183,25 @@ of matching pairs (or `value_fn(x[i], y[j])` payloads) without allocating a dens
 
 ---
 
+### Segmented log reductions
+
+For a `RaggedArray(values, offsets)`, `par.segmented_logsumexp(r, beta)` computes
+`log(sum(exp(beta * x))) / beta` along each segment. Positive and negative nonzero
+temperatures are supported. Trailing feature dimensions are independent. Pass
+`return_weights=True` to also receive the normalized weights with the original
+offsets. `par.segmented_log_softmax(r)` returns log probabilities directly, so
+a finite log probability survives even when exponentiating it would underflow.
+
+At unit temperature an empty segment has log-sum-exp of negative infinity.
+A negative-infinity score masks that entry in log-softmax. An entirely masked row
+has zero weights and zero input gradient. Host NumPy half-precision inputs use
+Parakeet’s float32 conversion and accumulate in float32.
+
+For two levels of CSR offsets, `par.nested_segmented_logsumexp(values, inner, outer)`
+pools values between `inner[outer[i]]` and `inner[outer[i + 1]]`. The forward
+reduction reads both endpoints on device. Automatic differentiation computes the
+softmax-weighted adjoint for each input.
+
 ## Histograms and scatter
 
 ### `par.scatter_add(n, idx, vals, where=None)` {#scatter_add}

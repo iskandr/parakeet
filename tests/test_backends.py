@@ -574,7 +574,14 @@ def resident_arrays(backend, dtype=np.float32):
   x = np.random.default_rng(0).random(200_000).astype(dtype)
   cls.upload, cls.download = counting_upload, counting_download
   try:
-    with parakeet.options(backend=backend, device_threshold=1, device_fallback="error"):
+    # Exercise residency across ten distinct launches, including when the
+    # optimizer could otherwise run the entire recurrence in one kernel.
+    with parakeet.options(
+      backend=backend,
+      device_threshold=1,
+      device_fallback="error",
+      skip_transforms=("pointwise recurrence interchange",),
+    ):
       before = dev.launches
       got = chain(x, 10)
       assert dev.launches - before == 10
