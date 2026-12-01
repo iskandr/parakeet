@@ -736,6 +736,7 @@ def run_benchmark(
   include_host_adam: bool = True,
   include_mapped: bool = True,
   compare_cuda_compilers: bool = False,
+  paired_training: bool = False,
 ) -> dict:
   pk_backend = "cuda" if device == "cuda" else "multicore"
   prof = str(par.target_profile(pk_backend))
@@ -927,6 +928,11 @@ def run_benchmark(
     # The eager autograd reference runs once, on the same device and batch.
     # All other snapshots are released immediately after checking that arm.
     runners.sort(key=lambda item: item[0] != "torch_eager_fp32")
+    candidate_step = None
+    if paired_training:
+      runners = [
+        pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_resident_tf32", "jax_tuned_tf32")
+      ]
     for label, fn in runners:
       try:
         res = fn()
@@ -936,6 +942,13 @@ def run_benchmark(
         if reference is None:
           raise ValueError("missing Torch first-step reference")
         res["first_step"] = compare_step(reference, snapshot, tf32="tf32" in label)
+        if paired_training and label == "parakeet_resident_tf32":
+          candidate_step = snapshot
+        elif paired_training and label == "jax_tuned_tf32" and candidate_step is not None:
+          pair = compare_step(snapshot, candidate_step, tf32=True)
+          pair["reference"] = "jax_tuned_tf32"
+          row["parakeet_resident_tf32"]["first_step_vs_tuned"] = pair
+          candidate_step = None
         del snapshot
         if ref_loss0 is None:
           ref_loss0 = res["loss0"]
@@ -955,6 +968,34 @@ def run_benchmark(
   return results
 
 
+def training_failures(results, baseline):
+  """Check every published shape against its prior launch count and same-run tuned JAX."""
+  failures = []
+  for cfg in DEFAULT_CONFIGS.values():
+    row = results.get("configs", {}).get(cfg.name, {})
+    candidate = row.get("parakeet_resident_tf32", {})
+    reference = row.get("jax_tuned_tf32", {})
+    for name, arm in (("Parakeet", candidate), ("JAX", reference)):
+      parity = arm.get("first_step", {})
+      if arm.get("error") or arm.get("loss_mismatch_vs_ref") or parity.get("failed") != [] or parity.get("error"):
+        failures.append(
+          f"{cfg.name} {name}: {arm.get('error') or parity.get('error') or 'missing or failed correctness check'}"
+        )
+    direct = candidate.get("first_step_vs_tuned", {})
+    if direct.get("failed") != [] or direct.get("error"):
+      failures.append(f"{cfg.name}: missing or failed direct gradient/update comparison")
+    previous = (
+      baseline.get("configs", {}).get(cfg.name, {}).get("parakeet_batched_tf32", {}).get("launches_per_step", 0)
+    )
+    count = candidate.get("launches_per_step", 0)
+    if not 0 < count < previous:
+      failures.append(f"{cfg.name}: required fewer launches, observed {count} versus {previous}")
+    ours, theirs = candidate.get("median_ms", float("nan")), reference.get("median_ms", float("nan"))
+    if not np.isfinite([ours, theirs]).all() or not 0 < ours < theirs:
+      failures.append(f"{cfg.name}: Parakeet {ours:.3f} ms, tuned JAX {theirs:.3f} ms")
+  return failures
+
+
 def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -967,23 +1008,38 @@ def main(argv=None):
     action="store_true",
     help="Benchmark Parakeet TF32 across direct PTX, NVRTC, and nvcc with fresh caches",
   )
+  parser.add_argument(
+    "--training-gate",
+    type=Path,
+    help="Check all published A100 training shapes against tuned JAX and a baseline suite bundle",
+  )
   parser.add_argument("--output", type=Path, default=None)
   args = parser.parse_args(argv)
 
+  baseline = None
+  if args.training_gate:
+    if args.device != "cuda" or args.compare_cuda_compilers:
+      parser.error("--training-gate requires a CUDA training run")
+    baseline = json.loads(args.training_gate.read_text())["stages"]["nanogpt"]
   results = run_benchmark(
-    args.configs,
+    list(DEFAULT_CONFIGS) if baseline is not None else args.configs,
     device=args.device,
     steps=args.steps,
     include_mapped=not args.no_mapped,
     include_host_adam=not args.no_host_adam,
     compare_cuda_compilers=args.compare_cuda_compilers,
+    paired_training=baseline is not None,
   )
+  if baseline is not None:
+    results["training_failures"] = training_failures(results, baseline)
   encoded = json.dumps(results, indent=2) + "\n"
   if args.output is not None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(encoded)
     print(f"\nWrote {args.output}", flush=True)
   print("\nSUMMARY_JSON:" + json.dumps(results), flush=True)
+  if results.get("training_failures"):
+    raise SystemExit("\n".join(results["training_failures"]))
 
 
 if __name__ == "__main__":
