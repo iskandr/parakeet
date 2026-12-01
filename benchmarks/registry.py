@@ -57,10 +57,21 @@ SUITES: tuple[str, ...] = (
   "dictionary_columns",
   "packed_sequences",
   "torch_interop",
+  "labeled_arrays",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="named_climate",
+    suite="labeled_arrays",
+    section=23,
+    title="Labeled climate arrays",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("Named temperature differences", "benchmarks/labeled_arrays.py", "tendency"),),
+    comparator_sources=(SourceRef("Native xarray", "benchmarks/labeled_arrays.py", "run"),),
+  ),
   BenchmarkSpec(
     id="torch_tensor",
     suite="torch_interop",

@@ -1145,3 +1145,11 @@ The same PyTorch projection, activation and reduction run under three execution 
 <!-- measurements torch_interop -->
 
 <!-- end measurements -->
+
+## 23. Labeled climate arrays
+
+The native xarray and compiled arms multiply fields with reversed spatial dimension order, compute adjacent time differences and average over latitude. Both check the output labels, dtype and numerical values against a float64 reference.
+
+<!-- measurements labeled_arrays -->
+
+<!-- end measurements -->

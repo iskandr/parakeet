@@ -395,6 +395,14 @@ _backends: dict[str, Backend] = {}
 _backend_lock = threading.RLock()
 
 
+def _backend_for_leaves(selected, leaves):
+  if any(isinstance(v, DeviceArray) and getattr(v, "__parakeet_cuda_buffer__", False) for v in leaves):
+    if normalize_backend(selected) not in ("auto", "cuda"):
+      raise ValueError("CUDA tensor inputs require a CUDA execution backend")
+    selected = "cuda"
+  return get_backend(selected)
+
+
 def get_backend(name: str | None = None) -> Backend:
   name = normalize_backend(name or config.backend)
   b = _backends.get(name)
@@ -671,13 +679,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     table = _tables.get(code)
     if table is None:
       table = _tables.setdefault(code, _Table())
-    selected = backend_name or self.backend or config.backend
-    torch_cuda = any(isinstance(v, DeviceArray) and getattr(v, "__parakeet_torch_cuda__", False) for v in leaves)
-    if torch_cuda:
-      if normalize_backend(selected) not in ("auto", "cuda"):
-        raise ValueError("CUDA tensor inputs require a CUDA execution backend")
-      selected = "cuda"
-    backend = get_backend(selected)
+    backend = _backend_for_leaves(backend_name or self.backend or config.backend, leaves)
+    torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in leaves if isinstance(v, DeviceArray))
     options = self._options()
     options.parallel = backend.parallel
     options.blas = options.blas and backend.device_kind is None and blas.available()
@@ -806,7 +809,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
-    backend = get_backend(_backend or self.backend)
+    backend = _backend_for_leaves(_backend or self.backend or config.backend, leaves)
     options = self._options()
     options.parallel = backend.parallel
     options.blas = options.blas and backend.device_kind is None and blas.available()

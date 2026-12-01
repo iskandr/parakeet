@@ -355,6 +355,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     from ..encoded import from_biotite_sequence
 
     return classify(from_biotite_sequence(value), leaves, fixups)
+  if any(base.__module__.startswith("xarray.") and base.__name__ in ("DataArray", "Dataset") for base in t.__mro__):
+    from ..xarray import from_xarray
+
+    return classify(from_xarray(value), leaves, fixups)
   if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
     from ..torch import from_torch
 
