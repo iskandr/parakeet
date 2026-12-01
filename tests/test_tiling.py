@@ -157,6 +157,7 @@ def test_passes_can_be_skipped_by_name():
     "loop lift",
     "dead code",
     "normalize",
+    "pointwise recurrence interchange",
     "index network planning",
     "map distribution",
     "vertical fusion",
