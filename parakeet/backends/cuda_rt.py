@@ -173,8 +173,9 @@ typedef struct {
   /* Multi-tile WMMA variant table for runtime wave-efficiency selection */
   int32_t dynamic_smem_bytes;
   int32_t dense_gemm, gemm_bufs[3];
-  uint8_t gemm_dynamic[9];
-  int64_t gemm_layout[9];
+  uint8_t gemm_dynamic[3*(PK_MAX_DIMS+1)];
+  int64_t gemm_layout[3*(PK_MAX_DIMS+1)];
+  int32_t gemm_factors[3*(PK_MAX_DIMS+1)][3];
   int32_t n_variants;
   void* var_fn[PK_MAX_VARIANTS];
   int32_t var_bm[PK_MAX_VARIANTS];
@@ -420,6 +421,8 @@ static struct {
   int (*set_math)(void*, int);
   int (*sgemm)(void*, int, int, int, int, int, const float*, const float*, int,
                const float*, int, const float*, float*, int);
+  int (*strided)(void*, int, int, int, int, int, const float*, const float*, int, int64_t,
+                 const float*, int, int64_t, const float*, float*, int, int64_t, int);
 } pk_blas;
 static pthread_once_t pk_blas_once = PTHREAD_ONCE_INIT;
 
@@ -434,6 +437,7 @@ static void pk_blas_load(void) {
   pk_blas.set_stream = dlsym(lib, "cublasSetStream_v2");
   pk_blas.set_math = dlsym(lib, "cublasSetMathMode");
   pk_blas.sgemm = dlsym(lib, "cublasSgemm_v2");
+  pk_blas.strided = dlsym(lib, "cublasSgemmStridedBatched");
 }
 
 static void* pk_pool_blas(pk_pool* pool) {
@@ -1514,35 +1518,64 @@ PK_EXPORT int64_t pk_cu_vendor_calls(void) { return t_rt.vendor_calls; }
 /* Evaluate the proven affine address maps for A[M,K], B[K,N], C[M,N].
    Row-major C is column-major C^T = B^T A^T in the BLAS ABI. */
 static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
-                         CUdeviceptr* buffers, int64_t* sizes, int64_t m, int64_t n, int64_t k) {
+                         CUdeviceptr* buffers, int64_t* sizes, const int64_t* dims, int64_t batch, int64_t m, int64_t n, int64_t k) {
   if (!kd->dense_gemm || kd->has_errors || m < 1 || n < 1 || k < 1 ||
-      m > INT32_MAX || n > INT32_MAX || k > INT32_MAX) return 0;
+      m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || batch < 1 || batch > INT32_MAX) return 0;
   const int64_t rows[] = {m,k,m}, cols[] = {k,n,n};
   float* ptr[3];
   int ld[3], trans[3];
+  int64_t batch_stride[3] = {0,0,0};
+  int rank = kd->n_dims;
   for (int i = 0; i < 3; ++i) {
-    int64_t layout[3];
-    for (int j = 0; j < 3; ++j) {
-      int slot = 3*i + j;
+    int64_t layout[PK_MAX_DIMS+1];
+    for (int j = 0; j <= rank; ++j) {
+      int slot = (PK_MAX_DIMS+1)*i + j;
       int64_t v = kd->gemm_layout[slot];
-      layout[j] = kd->gemm_dynamic[slot] ? *(int64_t*)(raw + v) : v;
+      for (int f = 0; f < kd->gemm_dynamic[slot]; ++f) {
+        int64_t factor = *(int64_t*)(raw + kd->gemm_factors[slot][f]);
+        if (factor < 0 || (factor && v > INT64_MAX/factor)) return 0;
+        v *= factor;
+      }
+      layout[j] = v;
     }
-    int64_t off = layout[0], rs = layout[1], cs = layout[2];
+    int64_t off = layout[0], rs = layout[rank-1], cs = layout[rank];
+    int64_t inner = 1;
+    for (int d = rank-3; d >= 0; --d) {
+      if (dims[d] == 1) continue;
+      if (layout[d+1] < 0) return 0;
+      if (inner == 1) batch_stride[i] = layout[d+1];
+      else if (layout[d+1]/inner != batch_stride[i] || layout[d+1]%inner) return 0;
+      inner *= dims[d];
+    }
     int b = kd->gemm_bufs[i];
     if (off < 0 || rs < 1 || cs < 1 || rs > INT32_MAX || cs > INT32_MAX || off >= sizes[b]/4 ||
         (rows[i]-1)*rs + (cols[i]-1)*cs >= sizes[b]/4-off) return 0;
+    int64_t matrix_end = (rows[i]-1)*rs + (cols[i]-1)*cs;
+    if (batch > 1 && batch_stride[i] > (sizes[b]/4 - 1 - off - matrix_end)/(batch-1)) return 0;
+    if (i == 2 && batch > 1 && batch_stride[i] <= matrix_end) return 0;
     if (cs == 1 && rs >= cols[i]) { ld[i] = (int)rs; trans[i] = 0; }
     else if (i < 2 && rs == 1 && cs >= rows[i]) { ld[i] = (int)cs; trans[i] = 1; }
     else return 0;
     ptr[i] = (float*)(uintptr_t)(buffers[b] + (uint64_t)off * 4);
     if ((uintptr_t)ptr[i] & 15) return 0;
   }
+  if (batch > 1 && !trans[0] && !batch_stride[1] && batch_stride[0] == m*ld[0] &&
+      batch_stride[2] == m*ld[2] && m <= INT32_MAX/batch) {
+    /* The same right factor applies to every adjacent row across batch axes. */
+    m *= batch;
+    batch = 1;
+  }
+  if (batch > 1 && (!batch_stride[0] || !batch_stride[1])) return 0;
   void* h = pk_pool_blas(rt->pool);
-  if (!h) return 0;
+  if (!h || (batch > 1 && !pk_blas.strided)) return 0;
   pk_cu_submit_pending_graph(rt);
   float alpha = 1, beta = 0;
-  int rc = pk_blas.sgemm(h, trans[1], trans[0], (int)n, (int)m, (int)k, &alpha,
-                         ptr[1], ld[1], ptr[0], ld[0], &beta, ptr[2], ld[2]);
+  int rc = batch == 1
+    ? pk_blas.sgemm(h, trans[1], trans[0], (int)n, (int)m, (int)k, &alpha,
+                    ptr[1], ld[1], ptr[0], ld[0], &beta, ptr[2], ld[2])
+    : pk_blas.strided(h, trans[1], trans[0], (int)n, (int)m, (int)k, &alpha,
+                      ptr[1], ld[1], batch_stride[1], ptr[0], ld[0], batch_stride[0],
+                      &beta, ptr[2], ld[2], batch_stride[2], (int)batch);
   if (rc) return 0;
   rt->vendor_calls++;
   return 1;
@@ -1825,7 +1858,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     int64_t K = kd->split_k_enabled
                     ? (kd->split_k_dim_is_var ? *(int64_t*)(raw + kd->split_k_dim_val) : kd->split_k_dim_val)
                     : 0;
-    if (batch == 1 && pk_dense_gemm(rt, kd, raw, dptrs, sizes, M, N, K)) return 0;
+    if (pk_dense_gemm(rt, kd, raw, dptrs, sizes, dims, batch, M, N, K)) return 0;
     int ob = kd->split_k_out_buf;
     int64_t ob_nbytes = (ob >= 0 && ob < n_bufs) ? sizes[ob] : 0;
     int64_t ob_flags = (ob >= 0 && ob < n_bufs) ? orig_flags[ob] : 0;
@@ -1991,8 +2024,9 @@ class PkCuKDesc(ctypes.Structure):
     ("dynamic_smem_bytes", ctypes.c_int32),
     ("dense_gemm", ctypes.c_int32),
     ("gemm_bufs", ctypes.c_int32 * 3),
-    ("gemm_dynamic", ctypes.c_uint8 * 9),
-    ("gemm_layout", ctypes.c_int64 * 9),
+    ("gemm_dynamic", ctypes.c_uint8 * (3 * (MAX_TILED_DIMS + 1))),
+    ("gemm_layout", ctypes.c_int64 * (3 * (MAX_TILED_DIMS + 1))),
+    ("gemm_factors", (ctypes.c_int32 * 3) * (3 * (MAX_TILED_DIMS + 1))),
     ("n_variants", ctypes.c_int32),
     ("var_fn", ctypes.c_void_p * MAX_VARIANTS),
     ("var_bm", ctypes.c_int32 * MAX_VARIANTS),

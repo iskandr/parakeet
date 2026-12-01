@@ -1468,9 +1468,12 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         for operand, (buf_idx, layout) in enumerate(zip(operands, layouts, strict=True)):
           d.gemm_bufs[operand] = buf_idx
           for component, (kind, value) in enumerate(layout):
-            slot = 3 * operand + component
-            d.gemm_dynamic[slot] = kind == "v"
-            d.gemm_layout[slot] = getattr(cls, value).offset if kind == "v" else value
+            slot = (MAX_TILED_DIMS + 1) * operand + component
+            scale, factors = (1, (value,)) if kind == "v" else value if kind == "product" else (value, ())
+            d.gemm_layout[slot] = scale
+            d.gemm_dynamic[slot] = len(factors)
+            for j, name in enumerate(factors):
+              d.gemm_factors[slot][j] = getattr(cls, name).offset
       variants = tiled_meta.get("variants", ())
       nv = 0
       for v in variants[:MAX_VARIANTS]:

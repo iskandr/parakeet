@@ -1364,7 +1364,7 @@ def _generate_matrix_unit_kernel(
     and pure_ep is not None
     and not em.errors
     and not plan.pre_checks
-    and len(plan.index) == 2
+    and len(plan.index) <= 8
     and a_unit
     and b_unit
   ):
@@ -1374,8 +1374,8 @@ def _generate_matrix_unit_kernel(
     layouts = [
       matrix_layout(indices, address, assigns, scalars)
       for indices, address, assigns in (
-        (st_row.index, a_unit[2], a_unit[1]),
-        (st_col.index[::-1], b_unit[2], b_unit[1]),
+        ((*plan.index[:-2], *st_row.index), a_unit[2], a_unit[1]),
+        ((*plan.index[:-2], *st_col.index[::-1]), b_unit[2], b_unit[1]),
         (plan.index, output.index, preparations),
       )
     ]

@@ -642,6 +642,17 @@ with parakeet.options(device_threshold=1, blas=False, tensor_cores=True):
     assert lhs[1] == rhs[2] == out[2] == ("c", 1)
 
     @jit(backend="cuda")
+    def batched(a, b):
+        return a @ b
+
+    ba = np.broadcast_to(x[:16], (3, 16, 64)).copy()
+    bb = np.broadcast_to(dy[:16].T, (3, 64, 16)).copy()
+    batched_spec = batched.specialize(ba, bb)
+    plans = [k.device.extra["tiled"]["dense_gemm"] for k in batched_spec.module.kernels
+             if k.device and k.device.extra.get("tiled", {}).get("dense_gemm")]
+    assert len(plans) == 1 and all(len(layout) == 4 for layout in plans[0][1])
+
+    @jit(backend="cuda")
     def nonlinear(a, b):
         return np.tanh(a.T @ b)
 
