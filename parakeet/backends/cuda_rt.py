@@ -2137,7 +2137,7 @@ def _load_cublas_lt():
   include, library = toolkit / "include", toolkit / "lib64"
   if not (include / "cublasLt.h").is_file() or not (library / "libcublasLt.so").is_file():
     return None
-  flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt")
+  flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt", "-lcudart")
   try:
     source = Path(__file__).with_name("cublas_lt.c").read_text()
     return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
