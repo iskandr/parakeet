@@ -41,6 +41,7 @@ from .api import (
 from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
 from .config import config, options
 from .dsl import RewriteReport, show_rewrite
+from .encoded import EncodedArray
 from .errors import (
   BackendError,
   BackendUnavailable,
@@ -223,7 +224,7 @@ def clear_cache() -> int:
 
 
 __all__ = [
-    "Alphabet", "BackendError", "BackendUnavailable", "BlockMask", "CompileError", "DeviceArray", "FallbackWarning",
+    "Alphabet", "BackendError", "BackendUnavailable", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",

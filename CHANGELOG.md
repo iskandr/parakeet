@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.8
+
+Integer dictionary columns retain their ordered domains and row validity at the JIT boundary. Arrow arrays and pandas categoricals support compiled label comparison, round trips and chunked input.
+
 ## 1.28.7
 
 - Generalized wavefront hyperplanes and rolling storage to static causal stencils of arbitrary rank.
