@@ -11,69 +11,69 @@
       "label": "Isovar RNA-seq Variant Assembly & Translation (2,000 loci, 100,000 reads)",
       "arms": {
         "Parakeet (par.parfor, 32T)": {
-          "first_call_s": 1.6984,
-          "median_ms": 3.5314,
-          "iqr_ms": 0.5039,
+          "first_call_s": 1.7434,
+          "median_ms": 3.7665,
+          "iqr_ms": 0.467,
           "samples_ms": [
-            3.4079,
-            3.4447,
-            3.4773,
-            3.4881,
-            3.4918,
-            3.5314,
-            3.5609,
-            3.8211,
-            3.9812,
-            4.0507,
-            4.1572
+            3.6193,
+            3.6224,
+            3.623,
+            3.7047,
+            3.7215,
+            3.7665,
+            3.8643,
+            4.0503,
+            4.09,
+            4.1783,
+            4.5713
           ]
         },
         "Parakeet (1T)": {
-          "first_call_s": 0.0274,
-          "median_ms": 24.8802,
-          "iqr_ms": 0.0969,
+          "first_call_s": 0.0288,
+          "median_ms": 24.8937,
+          "iqr_ms": 0.1249,
           "samples_ms": [
-            24.8423,
-            24.8582,
-            24.8802,
-            24.9551,
-            25.0885
+            24.8323,
+            24.8755,
+            24.8937,
+            25.0004,
+            25.0092
           ]
         },
         "Numba (parallel, 32T)": {
-          "first_call_s": 12.1767,
-          "median_ms": 10.1588,
-          "iqr_ms": 0.9478,
+          "first_call_s": 13.2174,
+          "median_ms": 10.718,
+          "iqr_ms": 1.0896,
           "samples_ms": [
-            10.0346,
-            10.1588,
-            10.9824
+            10.4579,
+            10.718,
+            11.5475
           ]
         },
         "isovar (openvax Python)": {
-          "first_call_s": 15.1112,
-          "median_ms": 15220.1728,
-          "iqr_ms": 55.8476,
+          "first_call_s": 15.6402,
+          "median_ms": 15411.0625,
+          "iqr_ms": 120.1202,
           "samples_ms": [
-            15164.7895,
-            15220.1728,
-            15220.6371
+            15361.2873,
+            15411.0625,
+            15481.4075
           ],
           "assembled_contigs": 69220
         },
         "Python (pure reference)": {
-          "first_call_s": 2.4343,
-          "median_ms": 2359.8368,
-          "iqr_ms": 127.1803,
+          "first_call_s": 2.4579,
+          "median_ms": 2452.553,
+          "iqr_ms": 9.7138,
           "samples_ms": [
-            2261.9358,
-            2359.8368,
-            2389.1161
+            2443.7169,
+            2452.553,
+            2453.4307
           ]
         }
       }
     }
   },
-  "release": "v1.28.1",
-  "revision": "2042b200de6e82e1fb02a27095b8471c28594067"
+  "release": "v1.28.2",
+  "revision": "5f8c445b621dc31925e6409901164fb5a29dd5e4"
 }
