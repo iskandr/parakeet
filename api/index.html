@@ -3085,6 +3085,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#local-sets-and-grouped-lookup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Local sets and grouped lookup
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5021,6 +5032,17 @@
         
       </ul>
     </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#local-sets-and-grouped-lookup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Local sets and grouped lookup
+      
+    </span>
+  </a>
   
 </li>
         
@@ -8929,7 +8951,9 @@ every available CPU backend.</p>
 
     </div>
 
-</div>
+</div><h3 id="local-sets-and-grouped-lookup">Local sets and grouped lookup<a class="headerlink" href="#local-sets-and-grouped-lookup" title="Permanent link">&para;</a></h3>
+<p>Inside a compiled function, <code>set()</code> accepts homogeneous integer or boolean keys, fixed tuples of such scalars, and one-dimensional uint8 slices. Byte keys snapshot their contents. Use <code>add</code>, <code>update</code>, <code>discard</code>, membership, iteration, <code>len</code>, or <code>sorted</code>. Return <code>sorted(s)</code> for a Python list or <code>np.array(sorted(s))</code> for numeric arrays. Iteration order is unspecified. A set mutated from another parallel iteration or while iterating raises a compile-time error.</p>
+<p><code>collections.defaultdict(list)</code> and <code>defaultdict(set)</code> build posting lists with <code>d[key].append(value)</code>, <code>d[key].add(value)</code> and <code>d[key].update(values)</code>. The first read freezes the index. Iterating <code>d.items()</code> then gives insertion-ordered keys and slices of the grouped values. Lists preserve insertion order, and set buckets remove duplicates. Use <code>d.get(key, ())</code> for an empty posting list on a miss. Direct lookup of a missing key raises <code>KeyError</code> at this read-only stage. Scalar factories <code>int</code> and <code>float</code> support accumulation with <code>+=</code>. The compiler diagnoses interleaved build and lookup in the same loop, aliased bucket writes and returning a raw mutable container.</p>
 
 
 

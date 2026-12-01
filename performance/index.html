@@ -1642,7 +1642,7 @@
 <p class="admonition-title">Cross-library benchmarks</p>
 <p>For head-to-head comparisons against PyTorch, <code>torch.compile</code>, JAX, Numba,
 CuPy, Faiss, PyKeOps, XGBoost, LightGBM, RDKit, Biopython, <code>parasail</code>,
-<code>rapidfuzz</code>, and <code>edlib</code>, see the <a href="../release-benchmarks/">v1.28.13 A100 and 32-core CPU results</a>.
+<code>rapidfuzz</code>, and <code>edlib</code>, see the <a href="../release-benchmarks/">v1.28.14 A100 and 32-core CPU results</a>.
 Results from earlier hardware are in the <a href="../benchmarks-archive/">benchmark archive</a>.</p>
 </div>
 <h2 id="where-parakeet-wins-vs-where-it-doesnt">Where Parakeet wins vs. where it doesn't<a class="headerlink" href="#where-parakeet-wins-vs-where-it-doesnt" title="Permanent link">&para;</a></h2>
@@ -1673,9 +1673,9 @@ Results from earlier hardware are in the <a href="../benchmarks-archive/">benchm
 </tbody>
 </table>
 <h2 id="cpu-microbenchmarks">CPU microbenchmarks<a class="headerlink" href="#cpu-microbenchmarks" title="Permanent link">&para;</a></h2>
-<p>The v1.28.13 CPU run uses float64 inputs. Native backends report the best of
+<p>The v1.28.14 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-<a href="https://github.com/iskandr/parakeet/blob/v1.28.13/benchmarks/run.py">Benchmark source</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v1.28.14/benchmarks/run.py">Benchmark source</a>.</p>
 <!-- CPU microbenchmarks -->
 
 <table>
@@ -1690,75 +1690,75 @@ five warmed calls. The NumPy column reports the best of two calls.
 <tbody>
 <tr>
 <td>tanh_rescale</td>
-<td style="text-align: right;">65.43</td>
-<td style="text-align: right;">49.41</td>
-<td style="text-align: right;">3.21</td>
+<td style="text-align: right;">65.27</td>
+<td style="text-align: right;">51.21</td>
+<td style="text-align: right;">3.60</td>
 </tr>
 <tr>
 <td>euclidean_norm</td>
-<td style="text-align: right;">10.64</td>
-<td style="text-align: right;">2.08</td>
-<td style="text-align: right;">1.44</td>
+<td style="text-align: right;">6.90</td>
+<td style="text-align: right;">2.00</td>
+<td style="text-align: right;">1.65</td>
 </tr>
 <tr>
 <td>arc_distance</td>
-<td style="text-align: right;">333.49</td>
-<td style="text-align: right;">294.66</td>
-<td style="text-align: right;">11.63</td>
+<td style="text-align: right;">317.41</td>
+<td style="text-align: right;">309.73</td>
+<td style="text-align: right;">12.80</td>
 </tr>
 <tr>
 <td>rosenbrock_derivative</td>
-<td style="text-align: right;">46.15</td>
-<td style="text-align: right;">15.48</td>
-<td style="text-align: right;">1.55</td>
+<td style="text-align: right;">31.40</td>
+<td style="text-align: right;">16.07</td>
+<td style="text-align: right;">1.91</td>
 </tr>
 <tr>
 <td>harris</td>
-<td style="text-align: right;">72.80</td>
-<td style="text-align: right;">7.53</td>
-<td style="text-align: right;">2.02</td>
-</tr>
-<tr>
-<td>diffuse (20 steps)</td>
-<td style="text-align: right;">91.35</td>
-<td style="text-align: right;">32.38</td>
-<td style="text-align: right;">16.76</td>
-</tr>
-<tr>
-<td>allpairs_distances</td>
-<td style="text-align: right;">295.06</td>
-<td style="text-align: right;">12.25</td>
-<td style="text-align: right;">1.28</td>
-</tr>
-<tr>
-<td>convolution_3x3</td>
-<td style="text-align: right;">61.43</td>
-<td style="text-align: right;">21.21</td>
+<td style="text-align: right;">71.82</td>
+<td style="text-align: right;">7.88</td>
 <td style="text-align: right;">2.16</td>
 </tr>
 <tr>
+<td>diffuse (20 steps)</td>
+<td style="text-align: right;">78.34</td>
+<td style="text-align: right;">33.96</td>
+<td style="text-align: right;">19.08</td>
+</tr>
+<tr>
+<td>allpairs_distances</td>
+<td style="text-align: right;">332.77</td>
+<td style="text-align: right;">12.81</td>
+<td style="text-align: right;">1.33</td>
+</tr>
+<tr>
+<td>convolution_3x3</td>
+<td style="text-align: right;">39.84</td>
+<td style="text-align: right;">22.53</td>
+<td style="text-align: right;">2.69</td>
+</tr>
+<tr>
 <td>julia set</td>
-<td style="text-align: right;">578.56</td>
-<td style="text-align: right;">56.55</td>
-<td style="text-align: right;">2.89</td>
+<td style="text-align: right;">421.61</td>
+<td style="text-align: right;">59.64</td>
+<td style="text-align: right;">2.69</td>
 </tr>
 <tr>
 <td>matmult 300x300</td>
-<td style="text-align: right;">0.33</td>
 <td style="text-align: right;">0.40</td>
-<td style="text-align: right;">0.38</td>
+<td style="text-align: right;">0.47</td>
+<td style="text-align: right;">0.43</td>
 </tr>
 <tr>
 <td>sum_loop</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.12</td>
-<td style="text-align: right;">0.94</td>
+<td style="text-align: right;">1.17</td>
+<td style="text-align: right;">0.93</td>
 </tr>
 <tr>
 <td>growcut 64x64</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.41</td>
-<td style="text-align: right;">0.66</td>
+<td style="text-align: right;">4.62</td>
+<td style="text-align: right;">0.79</td>
 </tr>
 </tbody>
 </table>
@@ -1769,7 +1769,7 @@ five warmed calls. The NumPy column reports the best of two calls.
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-<a href="https://github.com/iskandr/parakeet/blob/v1.28.13/benchmarks/gpu_showcase.py">Benchmark source</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v1.28.14/benchmarks/gpu_showcase.py">Benchmark source</a>.</p>
 <!-- GPU showcase -->
 
 <table>
@@ -1785,38 +1785,38 @@ include transfers for host-array arguments.
 <tbody>
 <tr>
 <td>Black-Scholes · 20,000,000 options</td>
-<td style="text-align: right;">463.38</td>
-<td style="text-align: right;">1,077.31</td>
-<td style="text-align: right;">43.91</td>
-<td style="text-align: right;">33.37</td>
+<td style="text-align: right;">529.69</td>
+<td style="text-align: right;">1,153.34</td>
+<td style="text-align: right;">44.62</td>
+<td style="text-align: right;">60.60</td>
 </tr>
 <tr>
 <td>Julia set · 4096 x 4096</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">943.14</td>
-<td style="text-align: right;">41.93</td>
-<td style="text-align: right;">21.93</td>
+<td style="text-align: right;">1,008.90</td>
+<td style="text-align: right;">44.65</td>
+<td style="text-align: right;">40.51</td>
 </tr>
 <tr>
 <td>n-body forces · 16,384 bodies</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">937.18</td>
-<td style="text-align: right;">30.50</td>
-<td style="text-align: right;">5.59</td>
+<td style="text-align: right;">981.00</td>
+<td style="text-align: right;">33.11</td>
+<td style="text-align: right;">6.80</td>
 </tr>
 <tr>
 <td>k-means assignment · 2,000,000 x 256 x 16</td>
-<td style="text-align: right;">1,016.91</td>
-<td style="text-align: right;">4,968.13</td>
-<td style="text-align: right;">189.77</td>
-<td style="text-align: right;">41.86</td>
+<td style="text-align: right;">1,450.90</td>
+<td style="text-align: right;">5,189.16</td>
+<td style="text-align: right;">224.74</td>
+<td style="text-align: right;">56.90</td>
 </tr>
 <tr>
 <td>heat equation · 2048², 200 steps</td>
-<td style="text-align: right;">5,274.57</td>
-<td style="text-align: right;">1,583.52</td>
-<td style="text-align: right;">591.25</td>
-<td style="text-align: right;">50.85</td>
+<td style="text-align: right;">4,935.30</td>
+<td style="text-align: right;">1,532.55</td>
+<td style="text-align: right;">929.50</td>
+<td style="text-align: right;">63.01</td>
 </tr>
 </tbody>
 </table>
@@ -1842,18 +1842,18 @@ micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).</p>
 <tbody>
 <tr>
 <td>Untiled</td>
-<td style="text-align: right;">248.36</td>
-<td style="text-align: right;">11.61</td>
+<td style="text-align: right;">261.87</td>
+<td style="text-align: right;">14.42</td>
 </tr>
 <tr>
 <td>Tiled</td>
-<td style="text-align: right;">102.10</td>
-<td style="text-align: right;">5.60</td>
+<td style="text-align: right;">108.53</td>
+<td style="text-align: right;">6.99</td>
 </tr>
 <tr>
 <td>NumPy BLAS</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.38</td>
+<td style="text-align: right;">6.29</td>
 </tr>
 </tbody>
 </table>
