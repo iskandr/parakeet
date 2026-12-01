@@ -35,6 +35,7 @@ from .device import (
   DeviceBase,
   DevicePlanner,
   KernelPlan,
+  NativeDeviceBuffer,
   _Resident,
   ctype_of,
   make_runtime_error,
@@ -1585,8 +1586,9 @@ class CudaDevice(DeviceBase):
         pin_das = []
         if pinned:
           for pin_idx, (da, _writes) in enumerate(pinned):
-            dev_buf = da.ensure_device()
-            lib.pk_cu_add_pinned(da._addr, int(dev_buf.data.ptr), da._nbytes, pin_idx, 1 if da._dirty else 0)
+            buf = da._dev_buf
+            ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
+            lib.pk_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
             pin_das.append(da)
         self._state.native_token = token
         self._state.native_pinned = pin_das
@@ -1598,25 +1600,15 @@ class CudaDevice(DeviceBase):
       if arr.flags.c_contiguous:
         addr = arr.ctypes.data
         nbytes = arr.nbytes
-        out_dptr = ctypes.c_uint64(0)
-        out_cap = ctypes.c_int64(0)
-        out_dirty = ctypes.c_int32(0)
-        owner_ctx = ctypes.c_void_p()
-        generation = ctypes.c_uint64()
-        if self._native.lib.pk_cu_take_output(
-          addr,
-          nbytes,
-          ctypes.byref(out_dptr),
-          ctypes.byref(out_cap),
-          ctypes.byref(out_dirty),
-          ctypes.byref(owner_ctx),
-          ctypes.byref(generation),
-        ):
-          cp = self.driver.cp
-          owner = self._native.make_owner(out_dptr.value, out_cap.value, owner_ctx.value, generation.value)
-          mem = cp.cuda.UnownedMemory(out_dptr.value, out_cap.value, owner)
-          dev_buf = cp.ndarray((nbytes,), dtype=np.uint8, memptr=cp.cuda.MemoryPointer(mem, 0))
-          return DeviceArray(arr, self, dev_buf, dirty=bool(out_dirty.value))
+        output = getattr(self._state, "output_descriptor", None)
+        if output is None:
+          fields = ctypes.c_uint64(), ctypes.c_int64(), ctypes.c_int32(), ctypes.c_void_p(), ctypes.c_uint64()
+          output = self._state.output_descriptor = fields, tuple(ctypes.byref(v) for v in fields)
+        fields, args = output
+        if self._native.lib.pk_cu_take_output(addr, nbytes, *args):
+          dptr, cap, dirty, ctx, generation = fields
+          owner = self._native.make_owner(dptr.value, cap.value, ctx.value, generation.value)
+          return DeviceArray(arr, self, owner, dirty=bool(dirty.value))
     return super().promote(arr)
 
   def end_call(self, token):

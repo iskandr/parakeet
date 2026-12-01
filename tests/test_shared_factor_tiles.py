@@ -55,3 +55,34 @@ def test_projected_folds_keep_multiple_accumulators_and_column_tails(monkeypatch
     result = projected_moments(a, b)
   for actual, expected in zip(result, projected_moments.fn(a, b), strict=True):
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_native_buffer_materializes_once_for_host_or_python_use():
+  from parakeet.backends.device import DeviceArray, NativeDeviceBuffer
+
+  class Pending(NativeDeviceBuffer):
+    def __init__(self):
+      self.calls = 0
+
+    @property
+    def ptr(self):
+      return 123
+
+    def materialize(self, device, nbytes):
+      self.calls += 1
+      return device.backing
+
+  class Device:
+    downloads = 0
+    backing = object()
+
+    def download(self, buffer, addr, nbytes):
+      assert buffer is self.backing
+
+  host = np.array([1.0, 4.0], dtype="f")
+  device, pending = Device(), Pending()
+  value = DeviceArray(host, device, pending, dirty=True)
+  assert value.on_device and pending.calls == 0
+  assert value.sync_host() is host
+  assert value.ensure_device() is device.backing
+  assert pending.calls == device.downloads == 1

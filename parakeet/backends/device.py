@@ -242,6 +242,20 @@ class DevicePlanner:
         warn_fallback(msg)
 
 
+class NativeDeviceBuffer:
+  """An owned device allocation that can be passed directly to native kernels."""
+
+  __slots__ = ()
+
+  @property
+  def ptr(self) -> int:
+    raise NotImplementedError
+
+  def materialize(self, device, nbytes):
+    """Expose the allocation as the Python driver's buffer type."""
+    raise NotImplementedError
+
+
 class DeviceArray:
   """An array resident on a GPU device (Metal or CUDA) across ``@jit`` calls.
 
@@ -309,7 +323,7 @@ class DeviceArray:
   def sync_host(self) -> np.ndarray:
     """Bring the host backing array up to date if the device copy is newer."""
     if self._dirty and self._dev_buf is not None and self._host.nbytes > 0:
-      self._device.download(self._dev_buf, self._host_addr, self._host.nbytes)
+      self._device.download(self.ensure_device(), self._host_addr, self._host.nbytes)
       self._device.downloads += 1
       self._dirty = False
     return self._host
@@ -322,6 +336,8 @@ class DeviceArray:
       if nbytes > 0:
         self._device.uploads += 1
       self._dirty = False
+    elif isinstance(self._dev_buf, NativeDeviceBuffer):
+      self._dev_buf = self._dev_buf.materialize(self._device, self._nbytes)
     return self._dev_buf
 
   def numpy(self) -> np.ndarray:

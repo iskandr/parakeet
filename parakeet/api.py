@@ -195,7 +195,7 @@ class Specialization:
           raise ValueError("assignment destination is read-only")
         arrays.append(arr)
         input_das.append(da)
-        ptr = arr.ctypes.data
+        ptr = da._addr if da is not None else arr.ctypes.data
         if stride_axes is not None:
           low, high = _byte_bounds(arr)
           itemsize = elt.itemsize

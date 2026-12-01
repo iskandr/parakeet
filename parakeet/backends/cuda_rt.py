@@ -31,6 +31,7 @@ import ctypes
 import sys
 
 from . import toolchain
+from .device import NativeDeviceBuffer
 
 MAX_SCALARS = 128
 MAX_BUFS = 128
@@ -1910,7 +1911,7 @@ class PkCuKDesc(ctypes.Structure):
   ]
 
 
-class _CBlockOwner:
+class _CBlockOwner(NativeDeviceBuffer):
   """Lifetime owner passed to ``cupy.cuda.UnownedMemory`` for C-allocated GPU
   outputs so freed tensors return directly to the C freelist."""
 
@@ -1922,6 +1923,15 @@ class _CBlockOwner:
     self._cap = cap
     self._ctx = ctx
     self._generation = generation
+
+  @property
+  def ptr(self):
+    return self._dptr
+
+  def materialize(self, device, nbytes):
+    cp = device.driver.cp
+    mem = cp.cuda.UnownedMemory(self._dptr, self._cap, self)
+    return cp.ndarray((nbytes,), dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(mem, 0))
 
   def __del__(self) -> None:
     dptr = self._dptr
