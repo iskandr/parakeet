@@ -1416,6 +1416,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1270-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.27.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.27.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#target-semantic-hull-verification-frontend-boundary-parakeettransformsverifypy-parakeettransformspipelinepy-parakeetconfigpy-parakeetapipy-parakeetfrontendelabpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Target semantic-hull verification &amp; frontend boundary (parakeet/transforms/verify.py, parakeet/transforms/pipeline.py, parakeet/config.py, parakeet/api.py, parakeet/frontend/elab.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1260-november-30-2026" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2504,6 +2532,34 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1270-november-30-2026" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.27.0 (November 30, 2026)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1.27.0 (November 30, 2026)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#target-semantic-hull-verification-frontend-boundary-parakeettransformsverifypy-parakeettransformspipelinepy-parakeetconfigpy-parakeetapipy-parakeetfrontendelabpy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Target semantic-hull verification &amp; frontend boundary (parakeet/transforms/verify.py, parakeet/transforms/pipeline.py, parakeet/config.py, parakeet/api.py, parakeet/frontend/elab.py)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1260-november-30-2026" class="md-nav__link">
@@ -3622,6 +3678,44 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1270-november-30-2026">1.27.0 (November 30, 2026)<a class="headerlink" href="#1270-november-30-2026" title="Permanent link">&para;</a></h2>
+<p>Added an early target semantic-hull verifier right after lowering (before
+backend codegen), made explicit GPU backends fail fast by default on
+out-of-hull loops, blocked silent global/captured dict and object mutations, and
+added a comprehensive negative rejection test suite covering frontend and GPU
+target boundaries.</p>
+<h3 id="target-semantic-hull-verification-frontend-boundary-parakeettransformsverifypy-parakeettransformspipelinepy-parakeetconfigpy-parakeetapipy-parakeetfrontendelabpy">Target semantic-hull verification &amp; frontend boundary (<code>parakeet/transforms/verify.py</code>, <code>parakeet/transforms/pipeline.py</code>, <code>parakeet/config.py</code>, <code>parakeet/api.py</code>, <code>parakeet/frontend/elab.py</code>)<a class="headerlink" href="#target-semantic-hull-verification-frontend-boundary-parakeettransformsverifypy-parakeettransformspipelinepy-parakeetconfigpy-parakeetapipy-parakeetfrontendelabpy" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Early target semantic-hull verifier (<code>verify_target_hull</code>, <code>check_target_hull</code>, <code>TargetHullViolation</code>):</strong>
+  Added a deterministic post-lowering verifier wired into <code>pipeline.run</code> (always
+  active for GPU targets before backend codegen runs) that inspects every
+  lowered <code>ParLoop</code> and its shared-tile, monoidal, or CUDA warp-reduction plan against the target
+  hardware hull: <code>float64</code> and unsupported libm calls (<code>erfc</code>, <code>lgamma</code>,
+  <code>tgamma</code>) on Metal, Metal's 28-buffer hardware limit, unsupported atomic
+  stores, dynamic heap allocations, refcount operations, runtime buffer
+  selection, nested multi-chunk <code>ParLoop</code>s, and impure host-only <code>RtCall</code>s.
+  Violations report exact <code>SourceLocation</code> frames and remediation hints.</li>
+<li>Independent rectangular GPU maps can now distribute lane-private arrays across
+  their consumers before fusion. CUDA can stream the RBF comprehension and
+  nested-map causal attention without allocating a score matrix per lane.</li>
+<li><strong>Fail-fast default for explicit GPU backends (<code>config.py</code>, <code>api.py</code>):</strong>
+  Changed <code>config.device_fallback</code> default from <code>"warn"</code> to <code>"error"</code> so
+  explicit <code>backend="cuda"</code> / <code>"metal"</code> / <code>"gpu"</code> calls fail fast at compile
+  time on out-of-hull loops, while <code>backend="auto"</code> continues running on CPU and
+  explicit <code>device_fallback="warn"</code> / <code>"silent"</code> opt into CPU fallback. Included
+  GPU <code>device_fallback</code> in the specialization cache key so fallback builds never
+  leak into strict <code>"error"</code> calls.</li>
+<li><strong>Reject silent global/captured dict and object mutations (<code>elab.py</code>):</strong>
+  Mutating a module-global or closure-captured <code>dict</code> or object attribute inside
+  <code>@par.jit</code> now raises <code>UnsupportedError</code> instead of silently shadowing a local
+  copy and leaving host state unchanged.</li>
+<li><strong>Negative rejection tests &amp; docs (<code>tests/test_semantic_hull_rejection.py</code>, <code>docs/language.md</code>, <code>docs/backends.md</code>, <code>docs/configuration.md</code>, <code>docs/api.md</code>):</strong>
+  Added rejection and dispatch tests spanning unsupported Python syntax/I/O,
+  reflection, recursion, global/closure mutation, heterogeneous containers,
+  invalid boundary inputs, emitter-table drift guards, direct <code>check_target_hull</code>
+  / <code>verify_target_hull</code> checks, pre-codegen enforcement, and CUDA simulator
+  fallback cache isolation.</li>
+</ul>
 <h2 id="1260-november-30-2026">1.26.0 (November 30, 2026)<a class="headerlink" href="#1260-november-30-2026" title="Permanent link">&para;</a></h2>
 <p>Unified and reorganized the benchmark suite behind a declarative registry and
 CLI, added GPU execution to scientific and bioinformatics benchmarks on NVIDIA

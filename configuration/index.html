@@ -1571,9 +1571,9 @@ names raise <code>AttributeError</code> listing valid settings.</p>
 </tr>
 <tr>
 <td><code>device_fallback</code></td>
-<td><code>"warn"</code></td>
+<td><code>"error"</code></td>
 <td><code>PARAKEET_DEVICE_FALLBACK</code></td>
-<td>Action when a loop cannot run on GPU: <code>"warn"</code>, <code>"silent"</code>, or <code>"error"</code></td>
+<td>Action when a loop violates the requested GPU target's semantic hull: <code>"error"</code> (fail fast at compile time), <code>"warn"</code> (CPU fallback + <code>FallbackWarning</code>), or <code>"silent"</code> (CPU fallback)</td>
 </tr>
 <tr>
 <td><code>tensor_cores</code></td>

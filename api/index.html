@@ -2780,6 +2780,39 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#parakeet.check_target_hull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        check_target_hull
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.verify_target_hull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify_target_hull
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetHullViolation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TargetHullViolation
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4658,6 +4691,39 @@
     <span class="md-ellipsis">
       
         verify
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.check_target_hull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        check_target_hull
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.verify_target_hull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify_target_hull
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetHullViolation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TargetHullViolation
       
     </span>
   </a>
@@ -8067,6 +8133,101 @@ A supplied seed is applied once on the left; an unseeded empty fold raises.</p>
 <p>Returns <code>fn</code> so it can be used inline; raises :class:<code>InternalError</code> on any
 violation.</p>
 
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="parakeet.check_target_hull" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">check_target_hull</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span></code>
+
+<a href="#parakeet.check_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+        <p>Inspect a lowered <code>ir.Function</code> and return any target semantic-hull violations.</p>
+<p>Runs right after lowering and before backend code generation so out-of-hull
+GPU constructs (e.g. <code>float64</code> or unsupported libm calls on Metal, heap
+allocations or host-only runtime calls inside a GPU <code>ParLoop</code>) are detected
+deterministically at compile time.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="parakeet.verify_target_hull" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">verify_target_hull</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">target</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">fallback</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
+
+<a href="#parakeet.verify_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+        <p>Verify that every lowered parallel loop in <code>fn</code> fits <code>target</code>'s semantic hull.</p>
+<p>When <code>fallback</code> (defaulting to <code>parakeet.config.device_fallback</code>) is
+<code>"error"</code> and any violation is found, raises :class:<code>BackendUnavailable</code>
+immediately before backend code generation.  Under <code>"warn"</code> or <code>"silent"</code>,
+returns the violation list and leaves CPU fallback handling to the device
+planner.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.TargetHullViolation" class="doc doc-heading">
+            <code>parakeet.TargetHullViolation</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.TargetHullViolation" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+
+
+        <p>One lowered parallel-loop construct that falls outside a target's semantic hull.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
 
     </div>
 

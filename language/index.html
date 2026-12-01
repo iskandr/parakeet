@@ -732,6 +732,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#semantic-hull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Semantic hull and early rejection
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#differences-from-cpython-numpy" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1803,6 +1814,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#semantic-hull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Semantic hull and early rejection
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#differences-from-cpython-numpy" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1897,6 +1919,7 @@ dissolve completely during compilation.</p>
 <li><a href="#lists-and-dynamic-loops">Lists and dynamic loops</a></li>
 <li><a href="#objects-parnnmodule-and-records">Objects, plain Python classes, and OOP</a></li>
 <li><a href="#strings-alphabets-and-tokenization">Strings, alphabets, and tokenization</a></li>
+<li><a href="#semantic-hull">Semantic hull and early rejection</a></li>
 <li><a href="#differences-from-cpython-numpy">Differences from CPython / NumPy</a></li>
 </ul>
 <hr />
@@ -2237,6 +2260,52 @@ sets (<code>b in {"G", "C"}</code>):</p>
 <p>Indexing <code>DNA[seq]</code>, <code>GC[seq]</code>, or testing <code>ch in {"G", "C"}</code> inside <code>@par.jit</code>
 compiles directly to a 256-byte LUT gather with no <code>IntEnum</code> or dictionary
 boilerplate.</p>
+<hr />
+<h2 id="semantic-hull">Semantic hull and early rejection<a class="headerlink" href="#semantic-hull" title="Permanent link">&para;</a></h2>
+<p>Constructs outside Parakeet's compiled subset fail at compile time with an
+informative exception pointing at the offending source line rather than silently
+falling back or producing undefined behavior:</p>
+<table>
+<thead>
+<tr>
+<th>Out-of-hull category</th>
+<th>Examples</th>
+<th>Compile-time error</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Host I/O, callbacks, and reflection</strong></td>
+<td><code>print()</code>, <code>open()</code>, <code>eval()</code>, <code>exec()</code>, <code>setattr()</code>, <code>globals()</code>, <code>locals()</code>, arbitrary C/Python host calls</td>
+<td><code>UnsupportedError</code></td>
+</tr>
+<tr>
+<td><strong>Global or captured state mutation</strong></td>
+<td><code>global x</code>, <code>nonlocal x</code>, mutating a global/captured <code>dict</code> or object attribute</td>
+<td><code>UnsupportedError</code></td>
+</tr>
+<tr>
+<td><strong>Unsupported control flow &amp; callables</strong></td>
+<td>generators (<code>yield</code> / <code>yield from</code>), <code>async def</code>, <code>try</code>/<code>except</code>, <code>with</code>, <code>import</code>, <code>class</code>, direct or mutual recursion</td>
+<td><code>UnsupportedError</code></td>
+</tr>
+<tr>
+<td><strong>Dynamic / heterogeneous containers</strong></td>
+<td>non-string dict keys, runtime-indexed dicts or heterogeneous lists, object-dtype or masked NumPy arrays, cyclic object graphs, integers exceeding 64 bits</td>
+<td><code>StaticValueError</code>, <code>TypeInferenceError</code>, or <code>TypeError</code></td>
+</tr>
+<tr>
+<td><strong>Type or rank mismatches</strong></td>
+<td>incompatible types across branches (array vs. <code>None</code>, 1D vs. 2D), runtime-computed <code>axis=</code>, mutating a frozen dataclass</td>
+<td><code>CompileError</code>, <code>StaticValueError</code>, or <code>TypeInferenceError</code></td>
+</tr>
+<tr>
+<td><strong>GPU target semantic hull</strong></td>
+<td><code>float64</code>, <code>erfc</code>/<code>lgamma</code>/<code>tgamma</code>, atomics, or &gt;28 arrays on Metal; dynamic heap allocations, runtime buffer selection, nested parallel loops, or host-only calls inside GPU <code>ParLoop</code>s</td>
+<td><code>BackendUnavailable</code> (raised right after lowering by <code>par.verify_target_hull</code> before backend codegen; opt into CPU fallback via <code>par.options(device_fallback="warn")</code>)</td>
+</tr>
+</tbody>
+</table>
 <hr />
 <h2 id="differences-from-cpython-numpy">Differences from CPython / NumPy<a class="headerlink" href="#differences-from-cpython-numpy" title="Permanent link">&para;</a></h2>
 <table>

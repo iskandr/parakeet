@@ -1717,15 +1717,23 @@ using Apple Silicon's <code>simdgroup_matrix</code> FP32 hardware units automati
 tiled contractions.</p>
 <div class="admonition warning">
 <p class="admonition-title">Apple GPUs have no hardware <code>float64</code></p>
-<p>Loops touching <code>float64</code> data fall back to the CPU thread pool with a
-<code>FallbackWarning</code>. Pass <code>float32</code> arrays and <code>np.float32</code> scalars to stay on
-Metal (Python float literals like <code>x * 2.0</code> preserve <code>float32</code> via NEP 50).</p>
+<p>With explicit <code>backend="metal"</code>, loops touching <code>float64</code> data fail fast at
+compile time with <code>BackendUnavailable</code> during target-hull verification
+(before Metal kernel codegen runs). Pass <code>float32</code> arrays and <code>np.float32</code>
+scalars to run on Metal (Python float literals like <code>x * 2.0</code> preserve
+<code>float32</code> via NEP 50), or opt into CPU fallback with
+<code>par.options(device_fallback="warn")</code>.</p>
 </div>
-<p>Loops also stay on CPU if they allocate dynamic arrays per iteration or call
-functions Metal lacks (<code>lgamma</code>, <code>erfc</code>). Control fallback behavior with
-<code>config.device_fallback</code>: <code>"warn"</code> (default), <code>"silent"</code>, or <code>"error"</code>. Runtime
-errors inside GPU kernels (<code>IndexError</code>, <code>AssertionError</code>) still raise normal
-Python exceptions.</p>
+<p>Loops also fail target-hull verification on GPU backends if they allocate
+dynamic heap arrays per iteration, select between buffers dynamically inside a
+parallel loop, call host-only runtime functions, exceed Metal's 28-buffer limit,
+or call libm functions Metal lacks (<code>lgamma</code>, <code>erfc</code>, <code>tgamma</code>). Control
+fallback behavior with <code>config.device_fallback</code>: <code>"error"</code> (default: fail fast
+on explicit <code>"metal"</code> / <code>"cuda"</code> / <code>"gpu"</code> backends), <code>"warn"</code> (run
+unsupported loops on CPU with a <code>FallbackWarning</code>), or <code>"silent"</code> (run on CPU
+quietly). Default <code>backend="auto"</code> runs on CPU and never triggers GPU fallback
+errors. Runtime errors inside GPU kernels (<code>IndexError</code>, <code>AssertionError</code>) still
+raise normal Python exceptions.</p>
 <h2 id="nvidia-gpus-cuda">NVIDIA GPUs (CUDA)<a class="headerlink" href="#nvidia-gpus-cuda" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">distances</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="n">C</span><span class="p">):</span>
