@@ -1427,6 +1427,8 @@ def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str
 def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel") -> str | None:
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
   try:
+    if plan.loop.column_reduce is not None:
+      return None
     if plan.loop.warp_reduce is not None:
       entry = _emit_warp_reduce_entry(plan, entry_name)
     elif plan.loop.shared_tile is None and plan.loop.monoidal_tile is None:

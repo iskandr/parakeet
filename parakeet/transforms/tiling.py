@@ -1060,6 +1060,57 @@ def _has_unit_k_load(stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, 
   return False
 
 
+def _column_reduce_plan(s: IndexMap) -> ir.ColumnReducePlan | None:
+  """Tile the retained unit-stride axis and distribute the reduced axes over lanes."""
+  if not s.parallel or s.ordered or s.scope.owned or len(s.shape) != 1 or not isinstance(s.shape[0], (Const, Var)):
+    return None
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  reductions = [i for i, t in enumerate(body) if isinstance(t, IndexReduce)]
+  if len(reductions) != 1:
+    return None
+  i = reductions[0]
+  red = body[i]
+  before, after = body[:i], body[i + 1 :]
+  if len(red.shape) < 2 or red.scope.owned or red.pre or red.where is not None or not red.folds:
+    return None
+  if not all(isinstance(d, (Const, Var)) for d in red.shape):
+    return None
+  if any(
+    f.op not in ("add", "mul")
+    or f.combine
+    or f.carries
+    or f.empty is not None
+    or f.a.type.name not in ("float32", "float64", "int32", "int64")
+    for f in red.folds
+  ):
+    return None
+  if not all(isinstance(t, (Assign, ir.Comment)) for t in (*before, *red.body)):
+    return None
+  if not all(isinstance(t, (Assign, Store, ir.Comment)) for t in after):
+    return None
+  if any(
+    isinstance(x, RtCall) for stmt in (*before, *red.body, *after) for e in ir.stmt_exprs(stmt) for x in ir.walk_expr(e)
+  ):
+    return None
+  defs = {t.var.uid: t.value for t in (*before, *red.body) if isinstance(t, Assign)}
+  if not _has_unit_k_load(red.body, [f.value for f in red.folds], s.index[0].uid, defs):
+    return None
+  # Kernel parameters describe the domain before any per-output computation.
+  bound = {s.index[0].uid, *(t.var.uid for t in before if isinstance(t, Assign))}
+  if any(isinstance(d, Var) and d.uid in bound for d in red.shape):
+    return None
+  return ir.ColumnReducePlan(s.shape[0], s.index[0], before, red, after)
+
+
+def tile_projected_reductions(fn: ir.Function, options) -> None:
+  target = getattr(options, "target", None)
+  if not options.tiling or "tiling" in getattr(options, "skip", ()) or target is None or target.kind != "cuda":
+    return
+  for stmt in ir.walk_stmts(fn.body):
+    if isinstance(stmt, IndexMap):
+      stmt.column_reduce = _column_reduce_plan(stmt)
+
+
 def extract_warp_row_pipeline_plan(
   s: IndexMap, defs: dict[int, Expr], target, facts: IndexFacts | None = None
 ) -> ir.WarpRowReducePlan | None:
@@ -1293,6 +1344,9 @@ def tile_block(
       s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts)
     elif isinstance(s, (IndexMap, ForRange, ir.While, ir.ParLoop)):
       s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts)
+    if isinstance(s, IndexMap) and s.column_reduce is not None:
+      out.append(s)
+      continue
     m = match(s, defs)
     if m is None:
       if target is not None and target.kind == "cuda" and isinstance(s, IndexMap):

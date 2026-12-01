@@ -43,7 +43,12 @@ from .device import (
 )
 from .monoidal_gpu import generate_monoidal_gpu_kernel
 from .ptx import bundle_ptx_module, emit_ptx_entry_body, verify_ptx
-from .tiled_gpu import BLOCK_THREADS, generate_tiled_gpu_kernel, generate_warp_reduce_cuda_kernel
+from .tiled_gpu import (
+  BLOCK_THREADS,
+  generate_column_reduce_cuda_kernel,
+  generate_tiled_gpu_kernel,
+  generate_warp_reduce_cuda_kernel,
+)
 
 BLOCK = 256
 
@@ -502,6 +507,8 @@ class CudaPlanner(DevicePlanner):
       mon_plan = generate_monoidal_gpu_kernel(loop, free, "cuda", em, PRELUDE, profile=self.profile)
       if mon_plan is not None:
         return mon_plan
+    if loop.column_reduce is not None:
+      return generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE)
     if loop.warp_reduce is not None:
       wr_plan = generate_warp_reduce_cuda_kernel(loop, free, em, PRELUDE)
       if wr_plan is not None:

@@ -1370,6 +1370,82 @@ def _generate_matrix_unit_kernel(
   )
 
 
+def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
+  """Four adjacent outputs share each block. Other lanes partition the fold."""
+  plan = loop.column_reduce
+  red = plan.reduce
+  cols, threads = 4, 256
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
+  params += ["int* pk_flag", "long long* pk_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
+  col = plan.column_index
+  lines = [
+    prelude,
+    'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {",
+    "  const int tid = threadIdx.x;",
+    f"  const long long {col.name} = (long long)blockIdx.x * {cols} + tid % {cols};",
+    f"  const bool live = {col.name} < {em.expr(plan.columns)};",
+  ]
+  declared = {col.uid}
+  _emit_decl_locals(em, plan.before, declared, lines, "  ")
+  declared |= set(defined_vars(plan.before))
+  for i, f in enumerate(red.folds):
+    ct = em.ctype(f.a.type)
+    lines.append(f"  {ct} acc{i} = {0 if f.op == 'add' else 1};")
+    lines.append(f"  __shared__ {ct} partial{i}[{threads}];")
+  lines.append("  if (live) {")
+  em.block(plan.before, lines, 2)
+  extent = " * ".join(f"(long long)({em.expr(n)})" for n in red.shape)
+  lines.append(f"    for (long long k = tid / {cols}; k < {extent}; k += {threads // cols}) {{")
+  lines.append("      long long rem = k;")
+  for axis in range(len(red.index) - 1, 0, -1):
+    n = em.expr(red.shape[axis])
+    lines.extend((f"      const long long {red.index[axis].name} = rem % ({n});", f"      rem /= ({n});"))
+  lines.append(f"      const long long {red.index[0].name} = rem;")
+  _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, "      ")
+  em.block(red.body, lines, 3)
+  for i, f in enumerate(red.folds):
+    sign = "+" if f.op == "add" else "*"
+    lines.append(f"      acc{i} {sign}= {em.expr(f.value)};")
+  lines.extend(("    }", "  }"))
+  for i in range(len(red.folds)):
+    lines.append(f"  partial{i}[tid] = acc{i};")
+  lines.extend(
+    (
+      "  __syncthreads();",
+      "  #pragma unroll",
+      f"  for (int delta = {threads // 2}; delta >= {cols}; delta /= 2) {{",
+      "    if (tid < delta) {",
+    )
+  )
+  for i, f in enumerate(red.folds):
+    sign = "+" if f.op == "add" else "*"
+    lines.append(f"      partial{i}[tid] {sign}= partial{i}[tid + delta];")
+  lines.extend(("    }", "    __syncthreads();", "  }", f"  if (tid < {cols} && live) {{"))
+  for i, f in enumerate(red.folds):
+    sign = "+" if f.op == "add" else "*"
+    init = f"({em.expr(f.init)}) {sign} " if f.init is not None else ""
+    lines.append(f"    const {em.ctype(f.a.type)} {f.result.name} = {init}partial{i}[tid];")
+    declared.add(f.result.uid)
+  _emit_decl_locals(em, plan.after, declared, lines, "    ")
+  em.block(plan.after, lines, 2)
+  lines.extend(("  }", "}"))
+  dim = ("c", int(plan.columns.value)) if isinstance(plan.columns, ir.Const) else ("v", plan.columns.name)
+  meta = {
+    "bm": 1,
+    "bn": cols,
+    "bk": threads // cols,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", 1), dim],
+    "column_reduce": True,
+  }
+  written = {s.buf.uid for s in plan.after if isinstance(s, ir.Store)}
+  return KernelPlan(loop, "\n".join(lines), scalars, bufs, em.errors, written, extra={"tiled": meta})
+
+
 def generate_warp_reduce_cuda_kernel(
   loop: ir.ParLoop,
   free: list[ir.Var],

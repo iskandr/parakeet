@@ -107,6 +107,7 @@ class Loops:
     shared_tile=None,
     monoidal_tile=None,
     warp_reduce=None,
+    column_reduce=None,
   ):
     """A chunked parallel loop; ``body(loops, chunk, start, stop)`` fills one chunk."""
     if nchunks is None:
@@ -134,6 +135,7 @@ class Loops:
         shared_tile=shared_tile,
         monoidal_tile=monoidal_tile,
         warp_reduce=warp_reduce,
+        column_reduce=column_reduce,
       )
     )
     return nchunks
@@ -266,7 +268,7 @@ def lower_map(lp: Loops, s: ir.IndexMap) -> None:
   lp.parallel(
     total,
     lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
-    loc=s.loc, work=est, heavy=heavy, warp_reduce=s.warp_reduce,
+    loc=s.loc, work=est, heavy=heavy, warp_reduce=s.warp_reduce, column_reduce=s.column_reduce,
   )  # fmt: skip
 
 

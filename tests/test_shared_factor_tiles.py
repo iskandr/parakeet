@@ -37,3 +37,21 @@ def test_virtual_column_groups_and_rectangular_tails(monkeypatch, fn, expected_g
     assert len(groups) == expected_groups
     for got, ref in zip(fn(*args), fn.fn(*args), strict=True):
       np.testing.assert_allclose(got, ref, atol=2e-5, rtol=1e-4)
+
+
+@par.jit
+def projected_moments(a, b):
+  return np.sum(a * b, axis=(0, 1)), np.sum(b * b, axis=(0, 1))
+
+
+@pytest.mark.parametrize("rows", [3, 0])
+def test_projected_folds_keep_multiple_accumulators_and_column_tails(monkeypatch, rows):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  a = np.arange(rows * 5 * 7, dtype=np.float32).reshape(rows, 5, 7) * 0.1
+  b = np.cos(a)
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    spec = projected_moments.specialize(a, b)
+    assert any(k.loop.column_reduce for k in spec.module.kernels)
+    result = projected_moments(a, b)
+  for actual, expected in zip(result, projected_moments.fn(a, b), strict=True):
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)

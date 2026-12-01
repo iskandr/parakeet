@@ -56,6 +56,7 @@ PASSES: list[tuple[str, object]] = [
   *FUSION_PASSES,
   ("reduction interchange", tiling.interchange),
   ("shared-factor tiling", shared_factors.fuse_shared_factors),
+  ("projected reduction tiling", tiling.tile_projected_reductions),
   ("tiling", tiling.tiling),
 ]
 

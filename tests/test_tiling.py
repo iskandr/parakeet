@@ -168,6 +168,8 @@ def test_passes_can_be_skipped_by_name():
     "chunkwise scan",
     "pairwise fold tiling",
     "reduction interchange",
+    "shared-factor tiling",
+    "projected reduction tiling",
     "tiling",
   ]
   a = np.arange(64.0).reshape(8, 8)

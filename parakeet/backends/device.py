@@ -140,6 +140,10 @@ class DevicePlanner:
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Var):
             used[x.uid] = x
+    if loop.column_reduce is not None:
+      for e in (loop.column_reduce.columns, *loop.column_reduce.reduce.shape):
+        if isinstance(e, ir.Var):
+          used[e.uid] = e
     if loop.warp_reduce is not None:
       for e in (*loop.warp_reduce.shape, loop.warp_reduce.k_dim):
         for x in ir.walk_expr(e):
