@@ -209,7 +209,7 @@ class _PendingGroup:
     binfo: BufferInfo,
   ) -> bool:
     if isinstance(stmt, ir.Release):
-      return binfo.may_alias(self.inputs | self.outputs, {stmt.buf.uid})
+      return binfo.may_alias(self.inputs | self.outputs, {stmt.var.uid})
     return (
       binfo.may_alias(self.outputs, s_reads | s_writes)
       or binfo.may_alias(self.inputs, s_writes)
@@ -448,7 +448,7 @@ def _fuse_summed_contractions(fn: ir.Function) -> None:
         sr, sw = buffer_accesses([ms])
         su = _stmt_used_vars(ms)
         sd = set(defined([ms]))
-        if isinstance(ms, ir.Release) and binfo.may_alias(g_inputs | g_outputs, {ms.buf.uid}):
+        if isinstance(ms, ir.Release) and binfo.may_alias(g_inputs | g_outputs, {ms.var.uid}):
           conflict_between = True
           break
         if binfo.may_alias(g_outputs, sr | sw) or binfo.may_alias(g_inputs, sw) or (su & g_defs) or (sd & g_uses):
@@ -511,7 +511,9 @@ def _fuse_summed_contractions(fn: ir.Function) -> None:
       continue
     if isinstance(stmt, ir.Alloc) and stmt.var.uid in dead_bufs:
       continue
-    if isinstance(stmt, (ir.Release, ir.Incref)) and stmt.buf.uid in dead_bufs:
+    if isinstance(stmt, ir.Release) and stmt.var.uid in dead_bufs:
+      continue
+    if isinstance(stmt, ir.Incref) and isinstance(stmt.buf, ir.Var) and stmt.buf.uid in dead_bufs:
       continue
     new_body.append(stmt)
   fn.body = new_body
@@ -673,11 +675,12 @@ def fuse_shared_factors(fn, options):
   for stmt in fn.body:
     if isinstance(stmt, ir.Incref):
       attached = False
-      for g in pending:
-        if stmt.buf.uid in g.outputs:
-          g.retains.append(stmt)
-          attached = True
-          break
+      if isinstance(stmt.buf, ir.Var):
+        for g in pending:
+          if stmt.buf.uid in g.outputs:
+            g.retains.append(stmt)
+            attached = True
+            break
       if not attached:
         out.append(stmt)
       continue
