@@ -1401,6 +1401,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#algebraic-property-inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Algebraic property inference &amp; inspection
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1878,6 +1889,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#algebraic-property-inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Algebraic property inference &amp; inspection
+      
+    </span>
+  </a>
   
 </li>
       
@@ -2374,6 +2396,49 @@ element, <code>TileInterval</code> classifies each tile upfront:</p>
 <code>O(N²)</code> to <code>O(N · W)</code> work. For runtime boolean mask arrays, GPU threadblocks
 cooperatively check whether any entry in the tile is true and skip empty tiles
 before loading values.</p>
+<hr />
+<h2 id="algebraic-property-inference">Algebraic property inference &amp; inspection<a class="headerlink" href="#algebraic-property-inference" title="Permanent link">&para;</a></h2>
+<p>Rather than hardcoding every associative combiner or distributive semiring,
+Parakeet infers algebraic properties directly over its typed operator IR using
+a finite, non-recursive abstract domain (<code>parakeet/transforms/algebraic_properties.py</code>):</p>
+<ul>
+<li><strong>Stratified value summaries:</strong> every input and output decomposes into
+  <code>PrimarySummary</code> (scalar or array leaf), <code>StaticSummary</code> (compile-time schema
+  metadata), <code>TupleSummary</code>, and <code>RecordSummary</code> (covering dataclasses,
+  <code>MaskedArray</code>, <code>RaggedArray</code>, <code>Table</code>, and <code>DataFrame</code> records uniformly).</li>
+<li><strong>Axis-level <code>(pointwise_axes, core_axes)</code> split:</strong> batch and broadcast axes
+  peel off automatically from coupled contraction, scan, stencil, or indirect
+  axes — so laws proven on a small scalar or matrix core lift automatically
+  over arbitrary batch/head/broadcast shapes.</li>
+<li><strong>Container transparency &amp; coupled groups:</strong> combiner proofs run on the
+  flattened leaf graph and project back onto tuples and records, yielding the
+  same inferred laws whether arrays arrive as loose variables, tuples,
+  dataclasses, or <code>MaskedArray</code> / <code>DataFrame</code> columns. Multi-field states are
+  partitioned into minimal coupled groups so an opaque or non-associative field
+  never hides valid sibling laws.</li>
+<li><strong>Explicit exactness &amp; refutation:</strong> every certified law records its
+  exactness (<code>EXACT</code>, <code>FP_REASSOC</code>, <code>FP_RESCALED</code>, or <code>APPROX</code>) alongside
+  synthesized identities and stability facts; non-associative combiners are
+  refuted immediately with a concrete counterexample witness.</li>
+</ul>
+<p>You can inspect what Parakeet infers for <strong>any plain Python function, lambda,
+dataclass combiner, or <code>DataFrame</code> transform without triggering native JIT
+compilation</strong>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="n">summary</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">inspect_algebraic_properties</span><span class="p">(</span>
+<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span> <span class="o">+</span> <span class="n">np</span><span class="o">.</span><span class="n">log1p</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">np</span><span class="o">.</span><span class="n">abs</span><span class="p">(</span><span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">))),</span>
+<a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>    <span class="mf">1.0</span><span class="p">,</span>
+<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>    <span class="mf">2.0</span><span class="p">,</span>
+<a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="p">)</span>
+<a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a><span class="nb">print</span><span class="p">(</span><span class="n">summary</span><span class="p">)</span>
+<a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a><span class="c1"># [rescaled_monoid] out: associative commutative exactness=fp_rescaled op=logaddexp identity=(-inf,)</span>
+</code></pre></div>
+<p>Proven laws directly power parallel custom combiners in <code>par.reduce</code>,
+<code>par.fold</code>, and <code>par.scan</code> (including dataclass and <code>MaskedArray</code> states) as
+well as Generalized Variable Elimination over inferred semirings such as
+log-space <code>(logaddexp, +)</code>.</p>
 <hr />
 <p><strong>Next:</strong> <a href="../rewrites/">Rewrite rules catalog</a> gives the exact pass-by-pass
 reference table. See the <a href="../gallery/">Kernel gallery</a> for runnable examples of

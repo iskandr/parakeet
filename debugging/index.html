@@ -1697,6 +1697,10 @@ float division by zero yields <code>inf</code> / <code>nan</code>.</p>
 <td>Report which algebraic laws fired and operator counts before/after optimization</td>
 </tr>
 <tr>
+<td><code>par.inspect_algebraic_properties(f, *args)</code></td>
+<td>Inspect inferred algebraic laws, exactness, axis roles, and counterexamples on any plain Python function without JIT compilation</td>
+</tr>
+<tr>
 <td><code>f.specialize(*args)</code></td>
 <td>Compile without running; returns a <a href="../api/"><code>Specialization</code></a> with <code>.operators</code>, <code>.ir</code>, <code>.source</code>, <code>.kernels</code>, <code>.signature</code></td>
 </tr>
