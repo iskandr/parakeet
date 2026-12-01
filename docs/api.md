@@ -137,6 +137,12 @@ tables and the cross-version API compatibility policy.
 
 ::: parakeet.verify
 
+::: parakeet.check_target_hull
+
+::: parakeet.verify_target_hull
+
+::: parakeet.TargetHullViolation
+
 ## Exceptions
 
 ::: parakeet.errors

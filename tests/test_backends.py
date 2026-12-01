@@ -139,19 +139,23 @@ def test_metal_runs_kernels_on_the_device():
 
 
 @needs_metal
-def test_metal_float64_falls_back_with_a_warning():
+def test_metal_float64_fails_fast_by_default_and_supports_explicit_fallback():
   @jit(backend="metal")
   def f(x):
     return np.sin(x) * 2
 
   x = np.linspace(0, 1, 50_000)
-  with pytest.warns(parakeet.FallbackWarning, match="float64"):
-    r = f(x)
-  assert np.allclose(r, np.sin(x) * 2)
-  with parakeet.options(device_fallback="error"):
-    g = jit(lambda x: np.cos(x) + 1, backend="metal")
-    with pytest.raises(parakeet.BackendUnavailable, match="float64"):
-      g(x)
+  with pytest.raises(parakeet.BackendUnavailable, match="float64"):
+    f(x)
+  with parakeet.options(device_fallback="warn"):
+    with pytest.warns(parakeet.FallbackWarning, match="float64"):
+      r = f(x)
+    assert np.allclose(r, np.sin(x) * 2)
+  with parakeet.options(device_fallback="silent"):
+    with warnings.catch_warnings():
+      warnings.simplefilter("error", parakeet.FallbackWarning)
+      g = jit(lambda x: np.cos(x) + 1, backend="metal")
+      assert np.allclose(g(x), np.cos(x) + 1)
 
 
 @needs_metal

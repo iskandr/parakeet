@@ -197,7 +197,8 @@ def get_source(fn: pytypes.FunctionType) -> FunctionSource:
 
 
 class _AssignedNames(ast.NodeVisitor):
-  def __init__(self) -> None:
+  def __init__(self, *, include_field_updates: bool) -> None:
+    self.include_field_updates = include_field_updates
     self.names: set[str] = set()
 
   def visit_Name(self, node: ast.Name) -> None:
@@ -205,7 +206,7 @@ class _AssignedNames(ast.NodeVisitor):
       self.names.add(node.id)
 
   def visit_Attribute(self, node: ast.Attribute) -> None:
-    if isinstance(node.ctx, (ast.Store, ast.Del)):
+    if self.include_field_updates and isinstance(node.ctx, (ast.Store, ast.Del)):
       cur = node.value
       while isinstance(cur, ast.Attribute):
         cur = cur.value
@@ -269,19 +270,21 @@ def subscript_assigned_names(nodes: list[ast.stmt] | ast.AST) -> frozenset[str]:
   return frozenset(visitor.names)
 
 
-_assigned_cache: dict[int, tuple[ast.AST, frozenset[str]]] = {}
+_assigned_cache: dict[tuple[int, bool], tuple[ast.AST, frozenset[str]]] = {}
 
 
-def assigned_names(nodes: list[ast.stmt] | ast.AST, cache_key: ast.AST | None = None) -> frozenset[str]:
+def assigned_names(
+  nodes: list[ast.stmt] | ast.AST, cache_key: ast.AST | None = None, *, include_field_updates: bool = True
+) -> frozenset[str]:
   """Names (re)bound by the given statements, excluding nested function bodies."""
   if cache_key is not None:
-    hit = _assigned_cache.get(id(cache_key))
+    hit = _assigned_cache.get((id(cache_key), include_field_updates))
     if hit is not None and hit[0] is cache_key:
       return hit[1]
-  visitor = _AssignedNames()
+  visitor = _AssignedNames(include_field_updates=include_field_updates)
   for n in nodes if isinstance(nodes, list) else [nodes]:
     visitor.visit(n)
   result = frozenset(visitor.names)
   if cache_key is not None:
-    _assigned_cache[id(cache_key)] = (cache_key, result)
+    _assigned_cache[id(cache_key), include_field_updates] = (cache_key, result)
   return result

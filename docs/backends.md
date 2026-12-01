@@ -66,15 +66,23 @@ using Apple Silicon's `simdgroup_matrix` FP32 hardware units automatically on
 tiled contractions.
 
 !!! warning "Apple GPUs have no hardware `float64`"
-    Loops touching `float64` data fall back to the CPU thread pool with a
-    `FallbackWarning`. Pass `float32` arrays and `np.float32` scalars to stay on
-    Metal (Python float literals like `x * 2.0` preserve `float32` via NEP 50).
+    With explicit `backend="metal"`, loops touching `float64` data fail fast at
+    compile time with `BackendUnavailable` during target-hull verification
+    (before Metal kernel codegen runs). Pass `float32` arrays and `np.float32`
+    scalars to run on Metal (Python float literals like `x * 2.0` preserve
+    `float32` via NEP 50), or opt into CPU fallback with
+    `par.options(device_fallback="warn")`.
 
-Loops also stay on CPU if they allocate dynamic arrays per iteration or call
-functions Metal lacks (`lgamma`, `erfc`). Control fallback behavior with
-`config.device_fallback`: `"warn"` (default), `"silent"`, or `"error"`. Runtime
-errors inside GPU kernels (`IndexError`, `AssertionError`) still raise normal
-Python exceptions.
+Loops also fail target-hull verification on GPU backends if they allocate
+dynamic heap arrays per iteration, select between buffers dynamically inside a
+parallel loop, call host-only runtime functions, exceed Metal's 28-buffer limit,
+or call libm functions Metal lacks (`lgamma`, `erfc`, `tgamma`). Control
+fallback behavior with `config.device_fallback`: `"error"` (default: fail fast
+on explicit `"metal"` / `"cuda"` / `"gpu"` backends), `"warn"` (run
+unsupported loops on CPU with a `FallbackWarning`), or `"silent"` (run on CPU
+quietly). Default `backend="auto"` runs on CPU and never triggers GPU fallback
+errors. Runtime errors inside GPU kernels (`IndexError`, `AssertionError`) still
+raise normal Python exceptions.
 
 ## NVIDIA GPUs (CUDA)
 

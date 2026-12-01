@@ -1660,6 +1660,13 @@ class Elaborator(ArrayMixin):
       elif isinstance(obj, FixedListVal):
         self.fixed_list_setitem(obj, index, v, target)
       elif (rec := record_type(obj)) is not None and isinstance(target.value, ast.Name):
+        if target.value.id not in self.frame.env:
+          raise self.error(
+            UnsupportedError,
+            f"cannot mutate global or captured {describe(obj)} '{target.value.id}' inside compiled code; "
+            "pass it as an argument and return the updated value",
+            target,
+          )
         if rec.cls is dict and isinstance(index, str):
           updated = dict(obj)
           updated[index] = v
@@ -1716,6 +1723,13 @@ class Elaborator(ArrayMixin):
     attrs.reverse()
     root_name = cur.id
     root_val = self.load_name(root_name, cur)
+    if root_name not in self.frame.env:
+      raise self.error(
+        UnsupportedError,
+        f"cannot mutate global or captured object '{root_name}' inside compiled code; "
+        "pass it as an argument and return the updated value",
+        target,
+      )
 
     def _rebuild(obj, path: list[str], new_leaf):
       rec = record_type(obj)
@@ -6020,7 +6034,8 @@ def _local_names(fnode) -> frozenset[str]:
   if isinstance(fnode, ast.Lambda):
     names: frozenset[str] = frozenset()
   else:
-    names = assigned_names(fnode.body)
+    # A field update rebuilds an existing record but does not declare a Python local.
+    names = assigned_names(fnode.body, include_field_updates=False)
   a = fnode.args
   params = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
   if a.vararg:

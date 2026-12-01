@@ -26,7 +26,7 @@ from . import (
   tile_scan,
   tiling,
 )
-from .verify import verify, verify_schedule
+from .verify import verify, verify_schedule, verify_target_hull
 
 PASSES: list[tuple[str, object]] = [
   ("loop lift", loop_lift.lift_loops),
@@ -63,9 +63,11 @@ def run(fn: ir.Function, options, trace=None) -> None:
     verify_schedule(fn, "after schedule")
   if trace is not None:
     trace("schedule", fn)
-  lowering.lower(fn, target=getattr(options, "target", None))
+  target = getattr(options, "target", None)
+  lowering.lower(fn, target=target)
   if check:
     verify(fn, "after lowering")
+  verify_target_hull(fn, target)
 
 
 def names() -> list[str]:
