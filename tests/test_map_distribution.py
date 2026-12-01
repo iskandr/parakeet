@@ -108,7 +108,9 @@ def _check_partial_tiles():
   ce = np.mean(np.logaddexp.reduce(logits, axis=1) - logits[np.arange(len(labels)), labels])
   with pytest.MonkeyPatch.context() as patch, par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     implement = map_distribution._bounded_distribution
-    patch.setattr(map_distribution, "_bounded_distribution", lambda *args, **kwargs: implement(*args[:-1], 80, **kwargs))
+    patch.setattr(
+      map_distribution, "_bounded_distribution", lambda *args, **kwargs: implement(*args[:-1], 80, **kwargs)
+    )
     for fn, args, expected in [
       (cross_entropy_par, (pos, w, labels), ce),
       (nbody_comp, (pos, mass, np.float32(0.1)), force),
