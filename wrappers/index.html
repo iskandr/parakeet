@@ -658,6 +658,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Where each library is wrapped">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#new-methods-in-upstream-libraries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        New methods in upstream libraries
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1584,6 +1601,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Where each library is wrapped">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#new-methods-in-upstream-libraries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        New methods in upstream libraries
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1810,6 +1844,18 @@ ecosystem API using Parakeet's general compile-time records and
 </tbody>
 </table>
 <hr />
+<h3 id="new-methods-in-upstream-libraries">New methods in upstream libraries<a class="headerlink" href="#new-methods-in-upstream-libraries" title="Permanent link">&para;</a></h3>
+<p>A record-backed Python class keeps its methods. When a new method has available
+Python source and composes supported operations, the frontend can inline it.
+Unsupported calls still produce a compile-time diagnostic. Converting an object
+to a wrapper record changes method lookup to that record's type. For example,
+a new pandas method becomes available through the DataFrame wrapper when its
+semantics are implemented there. A pure helper passed to <code>frame.pipe(fn)</code> can
+already compose existing DataFrame operations in a compiled call.</p>
+<p>Each explicit wrapper publishes <code>API_BASELINE</code>, <code>SUPPORTED_OPERATIONS</code>, and
+<code>UNSUPPORTED_OPERATIONS</code>. The interop CI matrix compares these contracts with
+pandas 2.2 on NumPy 2.0 and pandas 3.x on NumPy 2.x, including Arrow and SciPy
+operations in both environments.</p>
 <h2 id="api-versioning">How Parakeet tracks upstream library versions<a class="headerlink" href="#api-versioning" title="Permanent link">&para;</a></h2>
 <p>External libraries change parameter names, defaults, and internal layouts across
 releases (for example NumPy 2.1 renaming <code>reshape(newshape=)</code> to <code>shape=</code> and
@@ -1823,7 +1869,7 @@ machinery:</p>
      PyCapsule protocol (<code>__arrow_c_array__</code> / <code>__arrow_c_stream__</code>), never
      PyArrow C++ headers or pandas <code>BlockManager</code> internals.</li>
 <li>Boundary adapters use capability checks (<code>hasattr(obj, "__arrow_c_stream__")</code>,
-     <code>hasattr(ext, "_mask")</code>, <code>hasattr(pd.DataFrame, "from_arrow")</code>) rather than
+     public ExtensionArray <code>__arrow_array__</code>, <code>isna()</code>, and <code>to_numpy()</code>, <code>hasattr(pd.DataFrame, "from_arrow")</code>) rather than
      brittle version-string comparisons.</li>
 <li><strong>One canonical contract per wrapper (<code>api_info()</code>):</strong></li>
 <li>Every wrapper module exposes <code>API_BASELINE</code> and <code>api_info()</code> stating its
