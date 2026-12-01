@@ -2,7 +2,7 @@
 
 This reference maps each algebraic rewrite to its compiler pass. See
 [Algebraic optimization](algebra.md) for the conceptual walkthrough and
-[why the 14 passes run in order](algebra.md#pass-order), and
+[why the 15 passes run in order](algebra.md#pass-order), and
 [Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
 for Parakeet's background.
 
@@ -13,7 +13,7 @@ for Parakeet's background.
 1. **During [elaboration](internals.md#2-elaboration):** array expressions stay
    *delayed* (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.
-2. **In the middle end:** 14 passes in `parakeet.transforms.pipeline.PASSES`
+2. **In the middle end:** 15 passes in `parakeet.transforms.pipeline.PASSES`
    rewrite the emitted [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
    (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexExpand`,
    `IndexScatter`, `IndexWavefront`) before loop lowering. Inspect what fired
@@ -26,6 +26,24 @@ for Parakeet's background.
 
 See [Algebraic optimization: Stage 1 fusion](algebra.md#stage-1-classical-fusion-eliminating-temporaries)
 for the memory-pass diagram.
+
+### Ordering distributive reductions
+
+For a pure map of reductions, the compiler identifies which free and reduced
+indices each factor reads. A partial result keeps an index only while another
+factor or the final output needs it. For example, in
+`any(A[i,j] & B[j,k] & C[k])`, the compiler can reduce `B[j,k] & C[k]` over
+`k` once per `j`, then combine the result with each row of `A`. This rule also
+covers sum-product expressions with computed factors, integer min-max and
+max-min folds, and chains of singly consumed matrix products.
+
+The planner minimizes scalar iteration count and breaks ties by intermediate
+size. It searches all binary partitions through eight commuting factors and
+uses ordered interval dynamic programming for longer products and BLAS calls.
+Networks above 32 factors retain their original schedule. A specialization
+can serve other shapes that choose the same order. Empty dimensions retain
+the source schedule. The pass preserves shape checks and shared results.
+Disable it with `skip_transforms=("index network planning",)`.
 
 ### Distributing a rectangular map
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.0
+
+Distributive index networks now choose a global factor evaluation order from input shapes. Sum-product, Boolean and integer lattice reductions share the planner with chained CPU BLAS products.
+
 ## 1.27.1
 
 The unified benchmark CLI isolates each invocation, reports failed child processes, missing or invalid output and numerical failures in the suite bundle, and returns a failing exit status. Successful stages remain available for diagnosis. The array suite adds blocked JAX distance and cross-entropy, causal SDPA and segmented histogram comparisons on both CPU and CUDA.

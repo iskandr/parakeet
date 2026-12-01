@@ -1,0 +1,110 @@
+"""Matched CPU and CUDA measurements for global index-network ordering."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+import parakeet as par
+from benchmarks.harness import time_callable, write_json
+
+
+@par.jit
+def chain(m, n, x, y, v):
+  return m @ n @ x @ y @ v
+
+
+@par.jit
+def reachable(a, b, ends):
+  return np.any(a[:, :, None] & b[None, :, :] & ends[None, None, :], axis=(1, 2))
+
+
+@par.jit
+def bottleneck(a, b, terminal):
+  return np.min(np.maximum(np.maximum(a[:, :, None], b[None, :, :]), terminal[None, None, :]), axis=(1, 2))
+
+
+def cases():
+  rng = np.random.default_rng(173)
+  matrices = tuple(rng.normal(0, 1 / 32, size=(1024, 1024)).astype("f") for _ in range(4))
+  v = rng.standard_normal(1024).astype("f")
+  expected = v.astype("d")
+  for a in reversed(matrices):
+    expected = a.astype("d") @ expected
+  yield chain, "Four matrix factors and one vector (width 1,024)", (*matrices, v), expected
+  dims = 512, 256, 384
+  a, b, z = (rng.random(s) < 0.005 for s in (dims[:2], dims[1:], dims[2]))
+  yield reachable, "Boolean reachability (512 × 256 × 384)", (a, b, z), np.any(a & np.any(b & z, axis=1), axis=1)
+  a, b, z = (rng.integers(-1024, 1024, size=s, dtype="i") for s in (dims[:2], dims[1:], dims[2]))
+  yield (
+    bottleneck,
+    "Minimum bottleneck cost (512 × 256 × 384)",
+    (a, b, z),
+    np.minimum.reduce(np.maximum(a, np.minimum.reduce(np.maximum(b, z), axis=1)), axis=1),
+  )
+
+
+def run(device, threads, repeats):
+  import jax
+  import jax.numpy as jnp
+
+  cuda = device == "cuda"
+  sync = None
+  if cuda:
+    import cupy
+
+    from parakeet.backends.cuda import CudaDevice
+
+    sync = cupy.cuda.runtime.deviceSynchronize
+  target = jax.devices("gpu" if cuda else "cpu")[0]
+  workloads = {}
+  for fn, title, host, expected in cases():
+    inputs = tuple(par.to_device(a, backend="cuda") for a in host) if cuda else host
+    arms = {}
+    check = lambda out: np.testing.assert_allclose(np.asarray(out), expected, rtol=2e-4, atol=2e-5)  # noqa: E731
+    for planned in (True, False):
+      label = "Parakeet (planned)" if planned else "Parakeet (source order)"
+      try:
+        with par.options(
+          backend="cuda" if cuda else "multicore",
+          num_threads=threads,
+          device_fallback="error",
+          device_threshold=1,
+          skip_transforms=() if planned else ("index network planning", "contraction reassociation"),
+        ):
+          before = CudaDevice.get().launches if cuda else 0
+          result = time_callable(lambda: fn(*inputs), repeats=repeats, sync=sync, check=check)
+          if cuda:
+            count = CudaDevice.get().launches - before
+            if count == 0:
+              raise AssertionError("expected a CUDA kernel launch")
+            result["launches_per_call"] = count / (repeats + 2)
+          arms[label] = result
+      except Exception as exc:
+        arms[label] = {"error": f"{type(exc).__name__}: {exc}"}
+    args = jax.device_put(host, target)
+    jax.block_until_ready(args)
+    if fn is chain:
+      run_jax = jax.jit(lambda a, b, c, d, v: a @ (b @ (c @ (d @ v))))
+    elif fn is reachable:
+      run_jax = jax.jit(lambda a, b, z: jnp.any(a & jnp.any(b & z, axis=1), axis=1))
+    else:
+      run_jax = jax.jit(lambda a, b, z: jnp.min(jnp.maximum(a, jnp.min(jnp.maximum(b, z), axis=1)), axis=1))
+    with jax.default_matmul_precision("highest"):
+      arms["JAX jit (factored)"] = time_callable(
+        lambda: jax.block_until_ready(run_jax(*args)), repeats=repeats, check=check
+      )
+    workloads[fn.fn.__name__] = {"label": title, "arms": arms}
+  return {"workloads": workloads}
+
+
+if __name__ == "__main__":
+  ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--device", choices=("cuda", "cpu"), required=True)
+  ap.add_argument("--threads", type=int, required=True)
+  ap.add_argument("--repeats", type=int, required=True)
+  ap.add_argument("--json", type=Path, required=True)
+  args = ap.parse_args()
+  write_json(args.json, run(args.device, args.threads, args.repeats))

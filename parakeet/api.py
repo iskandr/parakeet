@@ -698,6 +698,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   def _match(spec: Specialization, leaves: list, fixups: list) -> list | None:
     """Runtime parameter list for ``spec``, or None if a shape guard or a guard
     on a global/closure variable no longer holds."""
+    if any(not guard.matches(leaves) for guard in spec.function.order_guards):
+      return None
     if spec.dim_guards:
       for leaf_idx, axis, req in spec.dim_guards:
         lv = leaves[leaf_idx]

@@ -15,6 +15,7 @@ from ..config import config
 from ..syntax import ir
 from . import (
   fusion,
+  index_network,
   loop_lift,
   lowering,
   map_distribution,
@@ -49,6 +50,7 @@ PASSES: list[tuple[str, object]] = [
   ("loop lift", loop_lift.lift_loops),
   ("dead code", simplify.dead_code),
   ("normalize", normalize.normalize),
+  ("index network planning", index_network.plan_index_networks),
   ("map distribution", _distribute_maps),
   *FUSION_PASSES,
   ("reduction interchange", tiling.interchange),
