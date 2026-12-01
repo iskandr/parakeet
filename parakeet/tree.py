@@ -102,3 +102,43 @@ def tree_array_leaves(tree) -> list:
 def tree_floating_leaves(tree) -> list:
   """Return only the floating/complex array leaves of ``tree`` (skipping bool/int buffers)."""
   return [x for x in tree_leaves(tree) if _is_floating_leaf(x)]
+
+
+def ravel_tree(tree):
+  """Pack equal-dtype NumPy array leaves and return a JIT-compilable inverse.
+
+  Leaves are placed in C order. The inverse rebuilds the original record and
+  tuple structure using views into the flat buffer and preserves scalar metadata.
+  """
+  leaves = []
+  end = 0
+
+  def make_reader(value):
+    nonlocal end
+    if not isinstance(value, np.ndarray):
+      return lambda buffer: value
+    start = end
+    end += value.size
+    stop, shape = end, value.shape
+    leaves.append(value.reshape(-1))
+
+    def read(buffer):
+      return buffer[start:stop].reshape(shape)
+
+    return read
+
+  readers = tree_map(make_reader, tree)
+  if not leaves:
+    raise ValueError("ravel_tree requires at least one NumPy array")
+  dtype = leaves[0].dtype
+  if any(leaf.dtype != dtype for leaf in leaves):
+    raise TypeError("ravel_tree requires a common dtype for all packed array leaves")
+
+  def unravel(buffer):
+    if buffer.ndim != 1 or len(buffer) != end:
+      raise ValueError("flat buffer has the wrong shape for this tree")
+    if buffer.dtype != dtype:
+      raise TypeError("flat buffer has the wrong dtype for this tree")
+    return tree_map(lambda read: read(buffer), readers)
+
+  return np.concatenate(leaves), unravel

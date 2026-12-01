@@ -118,3 +118,30 @@ def test_reshape_preserves_strided_and_broadcast_coordinates():
     actual = flatten_and_sum(a, b)
   for observed, expected in zip(actual, flatten_and_sum.fn(a, b), strict=True):
     np.testing.assert_array_equal(observed, expected)
+
+
+def test_packed_tree_rebuilds_views_and_preserves_metadata():
+  from parakeet.tree import ravel_tree
+
+  model = {"weights": np.arange(12, dtype="f").reshape(3, 4), "other": (np.ones(2, "f"), "frozen")}
+  flat, unpack = ravel_tree(model)
+  fields = unpack(flat)
+  assert np.shares_memory(flat, fields["weights"]) and fields["other"][1] == "frozen"
+  np.testing.assert_array_equal(fields["weights"], model["weights"])
+  with pytest.raises(ValueError, match="shape"):
+    unpack(flat[1:])
+  with pytest.raises(TypeError, match="dtype"):
+    unpack(flat.astype("d"))
+  with pytest.raises(TypeError, match="common dtype"):
+    ravel_tree((np.ones(2, "i"), np.ones(2, "f")))
+
+  @par.jit
+  def objective(p):
+    m = unpack(p)
+    return np.sum(m["weights"] ** 2) + 3 * np.sum(m["other"][0])
+
+  with par.options(backend="c"):
+    value, gradient = par.value_and_grad(objective)(flat)
+  assert value == np.sum(model["weights"] ** 2) + 6
+  np.testing.assert_array_equal(unpack(gradient)["weights"], 2 * model["weights"])
+  np.testing.assert_array_equal(unpack(gradient)["other"][0], np.full(2, 3))
