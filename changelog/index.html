@@ -1416,6 +1416,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1293" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.29.3
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1292" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2763,6 +2774,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1293" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.29.3
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1292" class="md-nav__link">
@@ -4140,6 +4162,11 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1293">1.29.3<a class="headerlink" href="#1293" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Compile native PyTorch module forward methods and differentiate them with respect to current parameters, including tied weights. The paired benchmark runs the same two-block nanoGPT module in Parakeet, PyTorch eager and torch.compile and compares every gradient.</li>
+<li>Record active lazy array outputs before seeding a VJP, including zero-dimensional results such as a mean loss.</li>
+</ul>
 <h2 id="1292">1.29.2<a class="headerlink" href="#1292" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Measure native sequence, string-column and structure inputs alongside prepacked biological data on CUDA and CPU. Compare unitig mapping to a Numba implementation of the same scoring algorithm and verify all six outputs.</li>
