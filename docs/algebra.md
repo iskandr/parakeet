@@ -34,7 +34,7 @@ and state-space models.
 ## Why passes run in this exact order {#pass-order}
 
 Parakeet's middle end ([`parakeet/transforms/pipeline.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py))
-runs 16 passes in three stages:
+runs 17 passes in three stages:
 
 ```text
  1. loop lift                  (expose maps, scatters and reductions)
@@ -43,16 +43,17 @@ runs 16 passes in three stages:
  4. pointwise recurrence interchange (interchange independent lanes with time)
  5. index network planning     (eliminate independent reduction axes early)
  6. map distribution           (expose rectangular lane-private array producers)
- 7. vertical fusion            \
- 8. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
- 9. sibling fusion             /
-10. contraction reassociation  \
-11. monoidal tiling             \
-12. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
-13. chunkwise scan              /
-14. pairwise fold tiling       /
-15. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
-16. tiling                     /
+ 7. private workspace tiling   (bound mutable lane-private storage on GPUs)
+ 8. vertical fusion            \
+ 9. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
+10. sibling fusion             /
+11. contraction reassociation  \
+12. monoidal tiling             \
+13. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
+14. chunkwise scan              /
+15. pairwise fold tiling       /
+16. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
+17. tiling                     /
 ```
 
 ### Why monoidal laws differ from classical fusion
@@ -88,6 +89,8 @@ runs 16 passes in three stages:
    whatever standard contractions and strided reductions remain.
 
 ---
+
+The private workspace tiling pass can move independent per-lane scratch storage into a bounded outer tile. It interleaves lanes at a common logical scratch index, preserves each lane’s serial recurrence and retains the full traceback where the result requires it.
 
 ## What does "monoidal" mean here? {#what-is-a-monoid}
 

@@ -160,6 +160,7 @@ def test_passes_can_be_skipped_by_name():
     "pointwise recurrence interchange",
     "index network planning",
     "map distribution",
+    "private workspace tiling",
     "vertical fusion",
     "filter fusion",
     "sibling fusion",
