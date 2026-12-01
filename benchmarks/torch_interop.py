@@ -184,7 +184,7 @@ def half_contractions(device, repeats):
           )
           raise AssertionError(
             f"CUDA native runtime={dev._native is not None}, Lt loaded={getattr(dev._native, 'lt', None) is not None}, "
-            f"planned storage={[m.get('gemm_storage') for m in metadata]}, descriptors={descriptors}. "
+            f"toolkit error={getattr(dev._native, 'lt_error', None)}, planned storage={[m.get('gemm_storage') for m in metadata]}, descriptors={descriptors}. "
             f"{label} {dtype} requires one resident cuBLASLt contraction: "
             f"observed {dev.lt_calls - before[0]} calls, "
             f"{dev.uploads - before[1]} uploads, {dev.downloads - before[2]} downloads"
