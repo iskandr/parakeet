@@ -32,19 +32,126 @@ def _merge_release_providers(providers: dict[str, dict]) -> dict:
   return merged
 
 
+def _is_parakeet_arm(value: dict, path: tuple[str, ...]) -> bool:
+  name = str(value.get("method") or (path[-1] if path else "")).lower()
+  return name.startswith("parakeet")
+
+
 def _row_failures(value, path=()):
-  """Keep per-arm errors in the raw output and surface unexpected failures in the run status."""
+  """Keep per-arm errors in the raw output and surface ALL unexpected failures.
+
+  Only expected baseline OOMs (MemoryError / OutOfMemoryError on non-Parakeet
+  reference arms such as naive NumPy or CuPy) are excluded. Every Parakeet
+  failure — including BackendUnavailable and semantic-hull rejections — is
+  always surfaced so cross-backend gaps are never silently hidden.
+  """
   if isinstance(value, list):
     for i, row in enumerate(value):
       yield from _row_failures(row, (*path, str(i)))
   elif isinstance(value, dict):
     reason = value.get("error")
-    if reason is not None and not str(reason).startswith(("MemoryError:", "OutOfMemoryError:", "BackendUnavailable:")):
-      yield {"path": list(path), "task": value.get("task"), "method": value.get("method"), "error": reason}
+    if reason is not None:
+      reason_str = str(reason)
+      is_parakeet = _is_parakeet_arm(value, path)
+      expected_baseline_oom = (not is_parakeet) and reason_str.startswith(("MemoryError:", "OutOfMemoryError:"))
+      if not expected_baseline_oom:
+        yield {
+          "path": list(path),
+          "task": value.get("task"),
+          "method": value.get("method") or (path[-1] if path else None),
+          "parakeet": is_parakeet,
+          "error": reason_str,
+        }
     if "loss_mismatch_vs_ref" in value:
       yield {"path": list(path), "error": f"initial loss mismatch: {value['loss_mismatch_vs_ref']}"}
+    if isinstance(value.get("first_step"), dict) and value["first_step"].get("error"):
+      yield {"path": list(path), "error": f"first-step check failed: {value['first_step']['error']}"}
     for key, child in value.items():
       yield from _row_failures(child, (*path, key))
+
+
+def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
+  """Compare benchmark bundles across devices (e.g. ``{"A100": ..., "32-core CPU": ...}``).
+
+  Returns a structured report of:
+    - ``arm_failures``: every non-OOM arm error on any backend (always including
+      every Parakeet ``BackendUnavailable`` / error).
+    - ``cross_backend_gaps``: every Parakeet workload/arm that succeeded on at
+      least one backend while failing, raising ``BackendUnavailable``, or not
+      running on another backend.
+  """
+  devices = list(bundles_by_device)
+  arm_failures = []
+  # Map (stage, workload_key, arm_label) -> {device: status_dict}
+  parakeet_matrix: dict[tuple[str, str, str], dict[str, dict]] = {}
+
+  for device, bundle in bundles_by_device.items():
+    stages = bundle.get("stages", {})
+    for stage_name, stage_data in stages.items():
+      for fail in _row_failures(stage_data, (stage_name,)):
+        arm_failures.append({"device": device, **fail})
+      if not isinstance(stage_data, dict):
+        continue
+      if "rows" in stage_data:
+        for row in stage_data["rows"]:
+          if not isinstance(row, dict):
+            continue
+          method = str(row.get("method", ""))
+          if not method.lower().startswith("parakeet"):
+            continue
+          key = (stage_name, str(row.get("task", "")), method)
+          parakeet_matrix.setdefault(key, {})[device] = row
+      elif "workloads" in stage_data:
+        for wkey, w in stage_data["workloads"].items():
+          if not isinstance(w, dict):
+            continue
+          for arm_label, row in w.get("arms", {}).items():
+            if not isinstance(row, dict) or not str(arm_label).lower().startswith("parakeet"):
+              continue
+            key = (stage_name, str(wkey), str(arm_label))
+            parakeet_matrix.setdefault(key, {})[device] = row
+      elif "configs" in stage_data:
+        for cname, arms in stage_data["configs"].items():
+          if not isinstance(arms, dict):
+            continue
+          for arm_label, row in arms.items():
+            if not isinstance(row, dict) or not str(arm_label).lower().startswith("parakeet"):
+              continue
+            key = (stage_name, str(cname), str(arm_label))
+            parakeet_matrix.setdefault(key, {})[device] = row
+
+  cross_backend_gaps = []
+  if len(devices) > 1:
+    for (stage_name, wkey, arm_label), dev_rows in sorted(parakeet_matrix.items()):
+      passed_on = [
+        d for d in devices if d in dev_rows and dev_rows[d].get("samples_ms") and not dev_rows[d].get("error")
+      ]
+      if not passed_on:
+        continue
+      for d in devices:
+        if d in passed_on:
+          continue
+        row = dev_rows.get(d)
+        if row is None:
+          reason = "not run / missing on this backend"
+        elif row.get("error"):
+          reason = str(row["error"]).splitlines()[0]
+        elif row.get("skipped") or row.get("unsupported"):
+          reason = str(row.get("skipped") or row.get("unsupported"))
+        else:
+          reason = "no timed samples"
+        cross_backend_gaps.append(
+          {
+            "stage": stage_name,
+            "workload": wkey,
+            "arm": arm_label,
+            "succeeded_on": passed_on,
+            "failed_or_missing_on": d,
+            "reason": reason,
+          }
+        )
+
+  return {"arm_failures": arm_failures, "cross_backend_gaps": cross_backend_gaps}
 
 
 def _expand_requested(raw: str) -> list[str]:

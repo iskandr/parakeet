@@ -3,23 +3,24 @@
 Parakeet does not optimize programs by matching hardcoded neural-network layer
 names ("FuseAttention", "FuseLinearCrossEntropy"). Instead, every optimization
 lives at the level of [coordinate-driven array operators](primitives.md) and
-follows one three-stage progression:
+follows a clean conceptual progression:
 
-1. **Eliminate temporaries (Fusion):** merge producer-consumer chains, boolean
-   filters, and sibling traversals into single-pass loops.
-2. **Stay in fast memory (Tiling):** block map-of-reduction nests into L1/L2
-   cache, registers, and GPU shared memory via [`IndexTile`](primitives.md#tile).
-3. **Break three algebraic walls (six named rewrite families):** overcome
-   row-wide normalizations, chained contractions/recurrences, and masked or
-   differentiated intermediates that defeat classical fusion alone.
+1. **Eliminate temporaries (Classical fusion):** merge producer-consumer chains,
+   boolean filters, and sibling traversals into single-pass loops.
+2. **Stay in fast memory (Locality tiling):** block map-of-reduction nests into
+   L1/L2 cache, registers, and GPU shared memory via [`IndexTile`](primitives.md#tile).
+3. **Break algebraic barriers (Associativity, distributivity, and structure):**
+   overcome row-wide normalizations, multi-tensor contraction chains, serial
+   recurrences, and masked or differentiated intermediates that defeat
+   classical fusion alone.
 
 **On this page:**
-[Pass order](#pass-order) ·
+[Pass ordering](#pass-order) ·
 [What is a monoid?](#what-is-a-monoid) ·
 [Assumptions](#assumptions) ·
 [Classical fusion](#stage-1-classical-fusion-eliminating-temporaries) ·
 [Classical tiling](#stage-2-classical-tiling-staying-in-cache-and-sram) ·
-[Three algebraic walls](#three-algebraic-walls) ·
+[Algebraic barriers](#three-algebraic-walls) ·
 [Associative accumulator rewrites](#associative-accumulator-rewrites) ·
 [Contraction &amp; recurrence restructuring](#contraction-and-recurrence-restructuring) ·
 [Structure-preserving shortcuts](#structure-preserving-shortcuts)
@@ -31,34 +32,32 @@ and state-space models.
 
 ---
 
-## Why passes run in this exact order {#pass-order}
+## Why passes run in this order {#pass-order}
 
-Parakeet's middle end ([`parakeet/transforms/pipeline.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py))
-runs 17 passes in three stages:
+Parakeet's middle end ([`parakeet/transforms/pipeline.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py);
+see [Compiler pipeline](internals.md#3-middle-end-passes) for the full pass
+table) is structured in phases:
 
 ```text
- 1. loop lift                  (expose maps, scatters and reductions)
- 2. dead code                  (cleanup)
- 3. normalize                  (canonicalize shapes, simplify trivial maps)
- 4. pointwise recurrence interchange (interchange independent lanes with time)
- 5. index network planning     (eliminate independent reduction axes early)
- 6. map distribution           (expose rectangular lane-private array producers)
- 7. private workspace tiling   (bound mutable lane-private storage on GPUs)
- 8. vertical fusion            \
- 9. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
-10. sibling fusion             /
-11. contraction reassociation  \
-12. monoidal tiling             \
-13. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
-14. chunkwise scan              /
-15. pairwise fold tiling       /
-16. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
-17. tiling                     /
+Phase 1 — Canonicalization & lifting
+  loop lift -> dead code -> normalize -> recurrence interchange
+  -> index network planning -> map distribution & private workspace tiling
+
+Phase 2 — Classical fusion (1-to-1 / same-domain merging)
+  vertical fusion -> filter fusion -> sibling fusion
+
+Phase 3 — Algebraic barrier-breakers (associativity & distributivity rewrites)
+  contraction reassociation -> monoidal tiling -> row pipeline fusion
+  -> chunkwise scan -> pairwise fold tiling
+
+Phase 4 — Locality scheduling (cache & GPU blocking)
+  projected reduction tiling -> reduction interchange
+  -> shared-factor tiling -> tiling -> OpSchedule
 ```
 
-### Why monoidal laws differ from classical fusion
+### Why algebraic rewrites differ from classical fusion
 
-* **Classical fusion (passes 6–8)** never changes *what* is computed logically.
+* **Classical fusion** never changes *what* is computed logically.
   It only inlines a producer into a consumer when every output coordinate
   `(i, j)` depends on one known coordinate of the producer (`Map -> Map`,
   `Map -> Reduce`, `Filter -> Reduce`, or sibling passes over the same grid).
@@ -66,27 +65,30 @@ runs 17 passes in three stages:
   before it can proceed: `softmax` needs `max(row)` before `exp(x - max)`, and
   needs `sum(exp)` before dividing and multiplying by `V`. Classical vertical
   fusion cannot fuse across that row-wide barrier.
-* **Algebraic barrier-breakers (passes 9–13)** use **associativity** to change
-  the algorithm itself: reassociating `(A @ B) @ C` to `A @ (B @ C)`, replacing
-  3-pass softmax + matmul with a single-pass rescaled monoid `(m, l, O)`,
-  splitting serial recurrences into parallel affine chunks `(a2*a1, a2*b1 + b2)`,
-  and splitting ordered folds (`argmin`, `par.fold`) into left-to-right tile
-  merges.
+* **Algebraic barrier-breakers** use **associativity and distributivity** to
+  change the algorithm itself: planning optimal factor elimination across
+  multi-tensor index networks, reassociating `(A @ B) @ C` to `A @ (B @ C)`,
+  replacing multi-pass softmax + matmul with a single-pass rescaled monoid
+  `(m, l, O)`, splitting serial recurrences into parallel affine chunks
+  `(a2*a1, a2*b1 + b2)`, and splitting ordered folds (`argmin`, `par.fold`)
+  into left-to-right tile merges.
 
 ### Why the ordering matters
 
-1. **Classical fusion runs first (passes 6–8):** it collapses chains like
+1. **Classical fusion runs before algebraic tiling:** it collapses chains like
    `scale * (Q @ K.T) + mask` into one clean operator and merges sibling passes
-   so Stage 2 sees canonical operator patterns instead of fragmented chains.
-2. **Contraction reassociation runs before monoidal tiling (pass 9 -> 10):**
-   reassociating low-rank contractions (such as latent attention
+   so downstream algebraic rewrites see canonical operator patterns instead of
+   fragmented chains.
+2. **Contraction planning and reassociation run before monoidal tiling:**
+   reordering low-rank contractions (such as latent attention
    `Q @ (K_proj @ C_kv)`) shrinks dimensions *before* SRAM tiling picks tile
    shapes.
-3. **Algebraic barrier-breakers run before general tiling (passes 10–13 -> 14–15):**
+3. **Algebraic barrier-breakers run before general tiling:**
    if general `tiling` ran first, it would eagerly tile `Q @ K.T` into a
    materialized `N × N` matrix and destroy single-pass SRAM fusion. Running
-   passes 10–13 first claims those multi-stage patterns; passes 14–15 then tile
-   whatever standard contractions and strided reductions remain.
+   monoidal and pairwise tiling first claims those multi-stage patterns; general
+   tiling then blocks whatever standard contractions and strided reductions
+   remain.
 
 ---
 
@@ -218,11 +220,11 @@ buffers (cooperative tiles loaded once into L1 cache or GPU shared memory):
 
 ---
 
-## Stage 3: Breaking three algebraic walls {#three-algebraic-walls}
+## Breaking algebraic barriers {#three-algebraic-walls}
 
-Classical fusion and tiling hit **three hard walls** on modern workloads.
-Parakeet organizes its higher-level algebraic rewrites into three matching
-categories:
+Classical fusion and tiling hit hard barriers on modern workloads. Parakeet
+organizes its higher-level algebraic rewrites by the mathematical structure they
+exploit:
 
 <div class="pk-prim-grid" markdown>
 

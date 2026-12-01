@@ -1,11 +1,10 @@
 # Library wrappers & Arrow / pandas interop
 
-Parakeet does **not** build giant per-library compiler sidecars. Instead, four
+Parakeet does **not** build giant per-library compiler sidecars. Instead,
 thin, explicit wrapper modules (`parakeet.numpy`, `parakeet.scipy`,
-`parakeet.arrow`, and `parakeet.pandas`) reimplement supported subsets of each
-ecosystem API using Parakeet's general compile-time records and
-[eight `Index*` primitives](primitives.md#why-this-set) (six irreducible plus
-`IndexFilter` and `IndexTile`).
+`parakeet.arrow`, `parakeet.pandas`, `parakeet.torch`, and more) lower
+supported subsets of each ecosystem API onto Parakeet's general compile-time
+records and [coordinate-driven `Index*` IR](primitives.md#why-this-set).
 
 <figure markdown="span">
   ![Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives](assets/diag-arrow-wrappers.svg)

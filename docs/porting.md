@@ -19,7 +19,7 @@ crosses that boundary.
 ## Quick mental model
 
 Parakeet compiles a Python function once per argument `(rank, dtype, record schema)`
-and lowers every operation into eight coordinate-driven `Index*` primitives.
+and lowers every operation into a small coordinate-driven `Index*` IR.
 Four properties follow from that design:
 
 1. **Static types and schemas, dynamic shapes:** Array lengths can vary freely

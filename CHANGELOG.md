@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.33.0
+
+- **Generalized Variable Elimination (GVE) contraction planner:** Generalize `index_network.py` beyond scalar matrix chains to arbitrary nonlinear opaque factor payloads across >2 tensors of varying ranks, floating-point tropical `(min, +)` / `(max, +)` and GF(2) bitwise semirings, structured multi-field semimodule payloads with a roofline + payload-width cost model, carried-witness pre-elimination, on-chip lazy outer-product inlining, and greedy hypergraph contraction for >10 factors. Added tuple-`axis` support to `par.reduce`.
+- **2× faster compilation & demand-driven pass planning:** Promote synthetic backward-tape origins directly to strict materialization, batch pure multi-use delayed-array discoveries (cutting medium nanoGPT restarts from 31 → 2), convert `IndexFacts.fork()` to O(1) copy-on-write preserving the normalized polynomial cache, and gate middle-end passes on a single-pass `IRFeatures` scan.
+- **Eliminate `par.map` Cut Cross-Entropy cliff:** Extend `monoidal tiling` (`monoid_lse`) to match direct `exp(S - M)` / `log(sum_exp) - (S[i, tgt] - M)` forms without requiring a materialized 2D `Z` buffer, add a `BJ=64` unit-stride stack-tiled CPU loop for column-contiguous weights, and enable zero-surviving-temporary `map_distribution` on CPU.
+- **Idiomatic nanoGPT benchmarks & explicit cross-backend failure visibility:** Remove non-idiomatic `parakeet_packed_tf32` and manual-QKV/SDPA `parakeet_tuned_tf32` cheat branches from `benchmarks/nanogpt_bench.py`. Stop hiding `BackendUnavailable` or Parakeet arm errors in benchmark runners and renderers, and add an explicit cross-backend failure and coverage-gap audit table.
+- **Linear compiler docs:** Remove brittle hardcoded pass/law/operator counts across `docs/` and reorder the `Compiler` documentation section into a linear progression (`philosophy` → `internals` → `primitives` → `algebra` → `rewrites`).
+
 ## 1.32.0
 
 Preserve native float16 and bfloat16 tensor storage across the compiler and PyTorch boundary. Accumulate contractions in float32 and round once on output. Use cuBLASLt for eligible affine dense and strided-batch Index contractions on CUDA.

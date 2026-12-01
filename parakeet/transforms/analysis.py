@@ -131,12 +131,34 @@ class AffineExpr:
 # ---------------------------------------------------------------------------
 
 
+_COW_DEFS = 1
+_COW_BOUNDS = 2
+_COW_GUARDED = 4
+_COW_EXPRS = 8
+_COW_DIMS = 16
+_COW_POLY = 32
+_COW_ALL = 63
+
+
 class IndexFacts:
   """Scoped symbolic facts over integer expressions and checked equalities.
 
   Fork with :meth:`fork` when entering a nested block or branch so local
   definitions and checked equalities never leak across sibling branches.
+  Forks are O(1) copy-on-write and preserve the normalized polynomial cache.
   """
+
+  __slots__ = (
+    "defs",
+    "vars_by_uid",
+    "bounds",
+    "guarded_eqs",
+    "expr_eqs",
+    "dim_facts",
+    "used_guards",
+    "_poly_cache",
+    "_cow",
+  )
 
   def __init__(
     self,
@@ -156,6 +178,44 @@ class IndexFacts:
     self.dim_facts: dict[int, tuple[DimInfo, frozenset[tuple]]] = {} if dim_facts is None else dict(dim_facts)
     self.used_guards: set[tuple] = set() if used_guards is None else used_guards
     self._poly_cache: dict[int, AffineExpr] = {}
+    self._cow: int = 0
+
+  def _mut_defs(self) -> dict[int, Expr]:
+    if self._cow & _COW_DEFS:
+      self.defs = dict(self.defs)
+      self._cow &= ~_COW_DEFS
+    return self.defs
+
+  def _mut_bounds(self) -> dict[int, Expr]:
+    if self._cow & _COW_BOUNDS:
+      self.bounds = dict(self.bounds)
+      self._cow &= ~_COW_BOUNDS
+    return self.bounds
+
+  def _mut_guarded(self) -> list[tuple[frozenset[object], Expr, Expr]]:
+    if self._cow & _COW_GUARDED:
+      self.guarded_eqs = list(self.guarded_eqs)
+      self._cow &= ~_COW_GUARDED
+    return self.guarded_eqs
+
+  def _mut_expr_eqs(self) -> set[tuple[object, object]]:
+    if self._cow & _COW_EXPRS:
+      self.expr_eqs = set(self.expr_eqs)
+      self._cow &= ~_COW_EXPRS
+    return self.expr_eqs
+
+  def _mut_dims(self) -> dict[int, tuple[DimInfo, frozenset[tuple]]]:
+    if self._cow & _COW_DIMS:
+      self.dim_facts = dict(self.dim_facts)
+      self._cow &= ~_COW_DIMS
+    return self.dim_facts
+
+  def _clear_poly(self) -> None:
+    if self._cow & _COW_POLY:
+      self._poly_cache = {}
+      self._cow &= ~_COW_POLY
+    elif self._poly_cache:
+      self._poly_cache.clear()
 
   @classmethod
   def from_function(cls, fn: ir.Function) -> IndexFacts:
@@ -196,15 +256,18 @@ class IndexFacts:
     return facts
 
   def fork(self) -> IndexFacts:
-    return IndexFacts(
-      self.defs,
-      self.vars_by_uid,
-      self.bounds,
-      self.guarded_eqs,
-      self.expr_eqs,
-      self.dim_facts,
-      self.used_guards,
-    )
+    child = object.__new__(IndexFacts)
+    child.defs = self.defs
+    child.vars_by_uid = self.vars_by_uid  # monotonic uid -> Var table; safe to share
+    child.bounds = self.bounds
+    child.guarded_eqs = self.guarded_eqs
+    child.expr_eqs = self.expr_eqs
+    child.dim_facts = self.dim_facts
+    child.used_guards = self.used_guards
+    child._poly_cache = self._poly_cache
+    self._cow = _COW_ALL
+    child._cow = _COW_ALL
+    return child
 
   def has_dim_facts(self) -> bool:
     return bool(self.dim_facts)
@@ -301,7 +364,7 @@ class IndexFacts:
   def bind_index(self, v: Var, bound: Expr) -> None:
     """Record that loop index ``v`` ranges over ``[0, bound)``."""
     self.vars_by_uid[v.uid] = v
-    self.bounds[v.uid] = bound
+    self._mut_bounds()[v.uid] = bound
 
   def _canon_var(self, v: Var, budget: int = 20) -> Expr:
     self.vars_by_uid[v.uid] = v
@@ -325,14 +388,14 @@ class IndexFacts:
     rb = self.resolve(b)
     if isinstance(ra, Var) and isinstance(rb, Const) and not isinstance(ra.type, ir.BufType) and ra.type.kind in "iu":
       if ra.uid not in self.defs:
-        self.defs[ra.uid] = rb
+        self._mut_defs()[ra.uid] = rb
         self.vars_by_uid[ra.uid] = ra
-        self._poly_cache.clear()
+        self._clear_poly()
     elif isinstance(rb, Var) and isinstance(ra, Const) and not isinstance(rb.type, ir.BufType) and rb.type.kind in "iu":
       if rb.uid not in self.defs:
-        self.defs[rb.uid] = ra
+        self._mut_defs()[rb.uid] = ra
         self.vars_by_uid[rb.uid] = rb
-        self._poly_cache.clear()
+        self._clear_poly()
     elif (
       isinstance(ra, Var)
       and isinstance(rb, Var)
@@ -344,17 +407,18 @@ class IndexFacts:
     ):
       hi, lo = (ra, rb) if ra.uid > rb.uid else (rb, ra)
       if hi.uid not in self.defs:
-        self.defs[hi.uid] = lo
+        self._mut_defs()[hi.uid] = lo
         self.vars_by_uid[hi.uid] = hi
         self.vars_by_uid[lo.uid] = lo
-        self._poly_cache.clear()
+        self._clear_poly()
         if hi.uid in self.dim_facts:
           hi_info, hi_deps = self.dim_facts[hi.uid]
-          if lo.uid in self.dim_facts:
-            lo_info, lo_deps = self.dim_facts[lo.uid]
-            self.dim_facts[lo.uid] = (lo_info.meet(hi_info), lo_deps | hi_deps)
+          df = self._mut_dims()
+          if lo.uid in df:
+            lo_info, lo_deps = df[lo.uid]
+            df[lo.uid] = (lo_info.meet(hi_info), lo_deps | hi_deps)
           else:
-            self.dim_facts[lo.uid] = (hi_info, hi_deps)
+            df[lo.uid] = (hi_info, hi_deps)
     elif (
       isinstance(a, Var)
       and isinstance(rb, (Var, Const))
@@ -363,11 +427,11 @@ class IndexFacts:
       and not isinstance(ra, (Var, Const))
     ):
       # A Check(a == rb) where a was previously bound to a complex expr (e.g. select) simplifies a -> rb
-      self.defs[a.uid] = rb
+      self._mut_defs()[a.uid] = rb
       self.vars_by_uid[a.uid] = a
       if isinstance(rb, Var):
         self.vars_by_uid[rb.uid] = rb
-      self._poly_cache.clear()
+      self._clear_poly()
     elif (
       isinstance(b, Var)
       and isinstance(ra, (Var, Const))
@@ -375,16 +439,17 @@ class IndexFacts:
       and b.type.kind in "iu"
       and not isinstance(rb, (Var, Const))
     ):
-      self.defs[b.uid] = ra
+      self._mut_defs()[b.uid] = ra
       self.vars_by_uid[b.uid] = b
       if isinstance(ra, Var):
         self.vars_by_uid[ra.uid] = ra
-      self._poly_cache.clear()
+      self._clear_poly()
     else:
       ka, kb = self.expr_key(a), self.expr_key(b)
       if ka != kb:
-        self.expr_eqs.add((ka, kb))
-        self.expr_eqs.add((kb, ka))
+        eqs = self._mut_expr_eqs()
+        eqs.add((ka, kb))
+        eqs.add((kb, ka))
 
   def record_stmt(self, s: ir.Stmt) -> None:
     """Absorb integer definitions and checked equalities from ``s``."""
@@ -396,17 +461,18 @@ class IndexFacts:
     ):
       self.vars_by_uid[s.var.uid] = s.var
       if s.var.uid not in self.defs:
-        self.defs[s.var.uid] = s.value
-        self._poly_cache.clear()
+        self._mut_defs()[s.var.uid] = s.value
+        self._clear_poly()
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
       self.record_equality(s.cond.args[0], s.cond.args[1])
     elif isinstance(s, ir.If) and not s.orelse and s.then and all(isinstance(t, ir.Check) for t in s.then):
       # Guarded hoisted check: ``if prod(dims) > 0: check (a == b)``
       guard_dims = self._positive_product_dims(s.cond)
       if guard_dims is not None:
+        geqs = self._mut_guarded()
         for t in s.then:
           if isinstance(t, ir.Check) and isinstance(t.cond, Prim) and t.cond.op == "eq" and len(t.cond.args) == 2:
-            self.guarded_eqs.append((guard_dims, t.cond.args[0], t.cond.args[1]))
+            geqs.append((guard_dims, t.cond.args[0], t.cond.args[1]))
 
   def activate_nonempty(self, shape: tuple[Expr, ...]) -> None:
     """Activate any guarded ``if prod(dims) > 0: check (a == b)`` equalities
@@ -487,7 +553,8 @@ class IndexFacts:
       d = self.defs.get(e.uid)
       if d is not None and budget > 0:
         res = self.affine(d, budget - 1)
-        self._poly_cache[e.uid] = res
+        if not (self._cow & _COW_POLY):
+          self._poly_cache[e.uid] = res
         return res
       return AffineExpr.factor(("v", e.uid))
     if isinstance(e, ir.Cast) and not isinstance(e.type, ir.BufType) and e.type.kind in "iu":

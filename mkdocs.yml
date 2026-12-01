@@ -53,11 +53,11 @@ nav:
       - Release benchmarks: release-benchmarks.md
       - Earlier hardware baselines: benchmarks-archive.md
   - Compiler:
-      - Operators & tiling: primitives.md
+      - Design & boundaries: philosophy.md
+      - Compiler pipeline: internals.md
+      - Index-space IR & tiling: primitives.md
       - Algebraic optimization: algebra.md
       - Rewrite rules catalog: rewrites.md
-      - Compiler pipeline: internals.md
-      - Design & scope: philosophy.md
   - Reference:
       - API: api.md
       - Supported functions: supported.md

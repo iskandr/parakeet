@@ -1,13 +1,14 @@
-# Operators & compilation walkthrough
+# Index-space IR & compilation walkthrough
 
-How Parakeet lowers Python and NumPy into eight coordinate-driven `Index*`
-primitives, why that basis is minimal, and how real kernels compile end to end.
+How Parakeet lowers Python, NumPy, and the user-facing [`par.*` operators](operators.md)
+onto a small, coordinate-driven `Index*` IR core, and how real kernels compile
+end to end.
 
 **On this page:**
 [Why an operator algebra](#why-compile-through-an-operator-algebra) ·
 [What `Index` means](#what-the-index-prefix-means) ·
 [The operator basis](#why-this-set) ·
-[All eight operators](#the-eight-operators) ·
+[Operators & dependence contours](#the-eight-operators) ·
 [Worked walkthroughs](#worked-end-to-end-compilation-walkthroughs) ·
 [Inspecting your own functions](#inspecting-your-own-functions)
 
@@ -61,20 +62,26 @@ special cases.
 
 ## A minimal, fundamental operator basis {#why-this-set}
 
-Parakeet's IR has **six mathematically irreducible primitives** that partition
-array computation by **data-dependence topology** and **output cardinality**,
-plus one `0/1` boolean shortcut (`IndexFilter`) and one optimizer-derived
-blocking schedule (`IndexTile`).
+The Python surface exposes many convenience operators (`par.map`, `par.imap`,
+`par.allpairs`, `par.outer_map`, `par.reduce`, `par.fold`, `par.scan`,
+`par.filter`, `par.flatmap`, `par.wavefront`, and more — see
+[Data-parallel operators](operators.md)), plus NumPy and comprehensions.
+During elaboration, all of them indexify onto a compact internal `Index*` IR
+organized by **data-dependence topology** and **output cardinality**: a small
+core of irreducible dependence primitives (`IndexMap`, `IndexReduce`,
+`IndexScan`, `IndexScatter`, `IndexWavefront`, `IndexExpand`), a `0/1` boolean
+compaction shortcut (`IndexFilter`), and an optimizer-derived blocking schedule
+(`IndexTile`).
 
 <figure markdown="span">
-  ![Parakeet index-space operator basis: six irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule](assets/diag-operator-basis.svg)
-  <figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: six irreducible dependence patterns (green &amp; blue), the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code> (amber).</figcaption>
+  ![Parakeet index-space operator basis: irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule](assets/diag-operator-basis.svg)
+  <figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: irreducible dependence patterns (green &amp; blue), the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code> (amber).</figcaption>
 </figure>
 
 ### Generality, ragged inputs, and tiling at a glance
 
 Because Parakeet indexifies array expressions during elaboration, **none of the
-eight operators take array operands directly**. Each operator takes only an
+`Index*` IR operators take array operands directly**. Each operator takes only an
 integer index box `shape` and a body that reads arbitrary `k` buffers (and
 ragged CSR slices `offsets[i]..offsets[i+1]`) via `Load(buf, addr)`. As a
 result, multi-input and ragged computations work inside every operator with no
@@ -86,7 +93,7 @@ special arity or ragged variants.
 | [`IndexReduce`](#reduce-and-fold) | Arbitrary N-D, multi-`Fold`, multi-`Carry`, optional `where` | Any `k` buffers / ragged slices | K-tiled, `2×4` register-jammed, L1-strip interchanged, GPU shared-memory & warp-reduced | **Irreducible.** Collapses N-D box to scalar/tuple state in `O(1)` registers |
 | [`IndexScan`](#scan) | 1-D prefix (`n`); nests inside `IndexMap` for N-D axes | Any `k` buffers / ragged slices | 3-stage parallel chunk scan; affine/bilinear loops tiled into chunked GEMMs | **Irreducible.** Linear `0..i` prefix chain |
 | [`IndexScatter`](#scatter) | Arbitrary N-D source `shape`, multi-channel (`+`, `*`, `min`, `max`, `=`), optional `where` | Any `k` buffers / ragged slices | Thread-privatized partial buffers on CPU/GPU when `dest_size` fits budget; sequential fallback otherwise | **Irreducible.** Irregular colliding writes (and exact AD adjoint of gather `x[idx]`) |
-| [`IndexWavefront`](#wavefront) | 2-D `(m, n)` anti-diagonal DP, optional `band`, multi-field state | Any `k` buffers | Parallel along anti-diagonals in `O(m)` rolling rings (not yet 2-D cache-tiled) | **Irreducible class (N-dimensional).** Multi-axis causal DP (`(i-1,j)`, `(i,j-1)`, `(i-1,j-1)`) |
+| [`IndexWavefront`](#wavefront) | N-D causal hyperplane DP, optional `band`, multi-field state | Any `k` buffers | Parallel along causal hyperplanes in rolling ring storage | **Irreducible class (N-dimensional).** Multi-axis causal DP over affine predecessor offsets |
 | [`IndexExpand`](#expand) | 1-D outer domain `n`, multi-output flat CSR `RaggedArray` | Any `k` buffers; primary producer/consumer of `RaggedArray` | Two-pass parallel count -> prefix sum -> parallel fill | **Irreducible for 1-to-K ragged output.** Variable-length compaction (`flatmap`, 1-clause ragged comprehensions; 2-clause read-to-k-mer comprehensions use an equivalent `IndexMap` + `cumsum` + `IndexMap` expansion) |
 | [`IndexFilter`](#filter-and-expand) | 1-D (`[0, n)`) boolean predicate -> `int64` indices + `count` | Any `k` buffers | Two-pass parallel chunk count + prefix-sum compaction | **`0/1` shortcut of `IndexExpand`.** Kept explicit so `Filter ∘ Filter -> p ∧ q` and `Filter ∘ Reduce -> IndexReduce(where=...)` fire cheaply |
 | [`IndexTile`](#tile) | Arbitrary N-D blocking (`tile_shape` with `None` for untiled axes) + `TileStage` scratch | Any `k` staged operands/prologues, any rank | *Is* the tiling representation (`level = "cache" | "shared" | "register"`) | **Derived locality schedule** over `IndexMap` + `IndexReduce` (carries GPU `SharedTilePlan` / `MonoidalTilePlan` metadata for CUDA/Metal codegen) |
@@ -144,7 +151,7 @@ Parakeet keeps `IndexTile` explicit in the IR for two reasons:
 
 ---
 
-## The eight operators: traversal, generation, and contours {#the-eight-operators}
+## The `Index*` operators: traversal, generation, and contours {#the-eight-operators}
 
 ### 1. `IndexMap`: independent N-D grid {#map}
 
@@ -381,6 +388,6 @@ print(spec.source)  # host C
 print(spec.kernels)  # CUDA or Metal kernels
 ```
 
-**Next:** [Algebraic optimization](algebra.md) explains the six mathematical identities
-that eliminate `O(N²)` memory, parallelize `O(T)` recurrences, and rematerialize
-gradients without quadratic tapes.
+**Next:** [Algebraic optimization](algebra.md) explains the algebraic rewrites
+that eliminate `O(N²)` memory, reorder contraction networks, parallelize `O(T)`
+recurrences, and rematerialize gradients without quadratic tapes.

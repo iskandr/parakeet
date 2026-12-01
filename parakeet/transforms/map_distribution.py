@@ -387,13 +387,17 @@ def _expand(fn, bounded=frozenset(), budget=0):
 
 
 def distribute_maps(fn, options, fusion_passes):
-  if not options.fusion or not getattr(options.target, "is_gpu", False):
+  if not options.fusion:
     return
+  is_gpu = bool(getattr(options.target, "is_gpu", False))
   if not any(isinstance(s, ir.IndexMap) and s.scope.owned and not s.ordered for s in ir.walk_stmts(fn.body)):
     return
 
   # Trial fusion identifies private arrays that would grow with the full
-  # outer domain. Strip-mine their owners so only a bounded tile is live.
+  # outer domain. On GPU, strip-mine surviving owners so only a bounded tile is
+  # live. On CPU, commit distribution only when fusion eliminates every promoted
+  # temporary (e.g. par.map(row_loss, h, targets) -> fused Cut Cross-Entropy),
+  # guaranteeing zero extra heap memory while unlocking monoidal/tiled kernels.
   trial = deepcopy(fn)
   promoted = _expand(trial)
   if not promoted:
@@ -410,4 +414,9 @@ def distribute_maps(fn, options, fusion_passes):
     and stmt.var.uid in promoted
     and not any(facts.same_expr(stmt.count, size) for size in outputs)
   }
+  if not is_gpu:
+    if surviving:
+      return
+    _expand(fn)
+    return
   _expand(fn, surviving, max(options.target.tile_bytes, options.target.l2_bytes))

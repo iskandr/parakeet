@@ -1,12 +1,12 @@
 # Compiler architecture
 
-Parakeet compiles a decorated Python function through four clean stages:
-**elaboration**, **algebraic optimization**, **loop lowering**, and
-**multi-target codegen**.
+Parakeet compiles a decorated Python function through a linear sequence of
+stages: **specialization**, **elaboration**, **algebraic middle-end passes**,
+**loop lowering**, and **multi-target codegen**.
 
 <figure markdown="span">
   ![Parakeet compiler pipeline from Python source through operator algebra and loop IR to C, CUDA, and Metal](assets/diag-pipeline.svg)
-  <figcaption><strong>Figure 1.</strong> Parakeet's four-stage compilation pipeline: type/shape specialization and staged elaboration, algebraic operator optimization, loop lowering, and multi-target C / Metal / CUDA code generation.</figcaption>
+  <figcaption><strong>Figure 1.</strong> Parakeet's compilation pipeline: type/shape specialization and staged elaboration, algebraic operator optimization, loop lowering, and multi-target C / Metal / CUDA code generation.</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -58,35 +58,40 @@ and emits adjoint operators back into the same pipeline.
 
 ## 3. Middle-end passes
 
-`parakeet/transforms/pipeline.py` runs **15 passes** over the
-[coordinate-driven operator IR](primitives.md#what-the-index-prefix-means) in
-order (`parakeet.transforms.pipeline.names()`). When `config.verify` is enabled,
-`parakeet.verify` checks types, scoping, and buffer ownership after every pass;
-individual passes can be disabled via `config.skip_transforms`. Inspect which
-passes fired on your function with
+`parakeet/transforms/pipeline.py` runs its middle-end passes over the
+[coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
+(inspect the live list via `parakeet.transforms.pipeline.names()`). When
+`config.verify` is enabled, `parakeet.verify` checks types, scoping, and buffer
+ownership after every pass; individual passes can be disabled via
+`config.skip_transforms`. Inspect which passes fired on your function with
 [`par.show_rewrite`](primitives.md#inspecting-your-own-functions).
 
-| # | Pass | Module | Responsibility |
-|---:|---|---|---|
-| 1 | `loop lift` | `loop_lift.py` | Lift eligible sequential loops into map, scatter and reduction operators |
-| 2 | `dead code` | `simplify.py` | Drop pure unused operators and allocations to a fixed point |
-| 3 | `normalize` | `normalize.py` | Squeeze unit `keepdims` map axes and hoist row-invariant inner reductions |
-| 4 | `index network planning` | `index_network.py` | Choose a factor evaluation order from index dependencies, algebra and input extents |
-| 5 | `map distribution` | `map_distribution.py` | Expose rectangular GPU map producers and reductions to fusion after checking the storage cost |
-| 6 | `vertical fusion` | `fusion.py` | Fuse `Map→Map` (incl. affine views/epilogues), `Scan→Map`, `Map→Reduce/Filter/Scatter`, and flatten nested maps |
-| 7 | `filter fusion` | `fusion.py` | Merge adjacent `IndexFilter`s and fold `Filter→Reduce` into zero-alloc guarded `IndexReduce` |
-| 8 | `sibling fusion` | `fusion.py` | Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online `logsumexp` |
-| 9 | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption) |
-| 10 | `monoidal tiling` | `monoid_tile.py` | Tile [rescaled-monoid](algebra.md#rescaled-monoid-tiling) reductions (attention, Split-K, CCE, RBF) with [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning) |
-| 11 | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines |
-| 12 | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state `for` loops into parallel chunkwise scans |
-| 13 | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN) |
-| 14 | `reduction interchange` | `tiling.py` | Hoist strided associative inner reductions outside L1 strips on CPU (`PermuteReductions`) |
-| 15 | `tiling` | `tiling.py` | Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
+| Phase | Pass | Module | Responsibility |
+|---|---|---|---|
+| **Canonicalization & lifting** | `loop lift` | `loop_lift.py` | Lift eligible sequential loops into map, scatter, and reduction operators |
+| | `dead code` | `simplify.py` | Drop pure unused operators and allocations to a fixed point |
+| | `normalize` | `normalize.py` | Squeeze unit `keepdims` map axes and hoist row-invariant inner reductions |
+| | `pointwise recurrence interchange` | `recurrence.py` | Interchange independent lane maps outside scalar time recurrences |
+| | `index network planning` | `index_network.py` | Choose contraction/elimination order over distributive index networks by shape and payload cost |
+| | `map distribution` / `private workspace tiling` | `map_distribution.py` | Distribute rectangular lane-private maps and bound mutable GPU scratch storage |
+| **Classical fusion** | `vertical fusion` | `fusion.py` | Fuse `Map→Map` (incl. affine views/epilogues), `Scan→Map`, `Map→Reduce/Filter/Scatter`, and flatten nested maps |
+| | `filter fusion` | `fusion.py` | Merge adjacent `IndexFilter`s and fold `Filter→Reduce` into zero-alloc guarded `IndexReduce` |
+| | `sibling fusion` | `fusion.py` | Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online `logsumexp` |
+| **Algebraic restructuring** | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. latent-attention absorption) |
+| | `monoidal tiling` | `monoid_tile.py` | Tile [rescaled-monoid](algebra.md#rescaled-monoid-tiling) reductions (attention, Split-K, CCE, RBF) with [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning) |
+| | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines |
+| | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state `for` loops into parallel chunkwise scans |
+| | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN) |
+| **Locality & scheduling** | `projected reduction tiling` | `tiling.py` | Tile projected multi-axis reductions across lanes and neighboring outputs |
+| | `reduction interchange` | `tiling.py` | Hoist strided associative inner reductions outside L1 strips on CPU |
+| | `shared-factor tiling` | `shared_factors.py` | Combine sibling reductions sharing an input factor over a virtual output axis |
+| | `tiling` | `tiling.py` | Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
+| | `schedule` | `schedule.py` | Attach target-specific execution schedules (`OpSchedule`) cleanly decoupled from operator semantics |
 
-After these 15 passes, **lowering** (`lowering.py`) turns all operator
-statements into scalar `ForRange` loops and the single parallel loop construct,
-`ParLoop`.
+After scheduling, **lowering** (`lowering.py`) turns all operator statements
+into scalar `ForRange` loops and the single parallel loop construct, `ParLoop`,
+and `verify_target_hull` (`verify.py`) checks GPU target constraints before code
+generation.
 
 ## 4. Lowered IR (`spec.operators` and `spec.ir`) {#lowered-ir}
 
@@ -108,7 +113,7 @@ def rms(x):
 
 
 spec = rms.specialize(np.ones(1024, dtype=np.float64))
-print(spec.operators)  # operator IR before the 12 middle-end passes
+print(spec.operators)  # operator IR before middle-end passes
 print(spec.ir)  # lowered loop IR after all passes + lowering
 ```
 
@@ -175,5 +180,5 @@ min/max, RNG) so CPU, Metal, and CUDA agree bit-for-bit on integer results.
 
 ---
 
-**Next:** [Design, boundaries, and history](philosophy.md) summarizes the core
-design principles, current compiler limits, and Parakeet's academic lineage.
+**Next:** [Index-space IR & tiling](primitives.md) introduces the
+coordinate-driven `Index*` operators that flow through this pipeline.

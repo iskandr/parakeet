@@ -3,13 +3,18 @@
 Compares multiple Parakeet implementations against PyTorch and JAX on identical
 float32 weights and batches, checking exact loss agreement before timing:
 
-Parakeet implementations (showing the main design choices):
+Parakeet implementations (idiomatic styles only):
   - ``parakeet_batched_fp32`` / ``parakeet_batched_tf32``:
-      4D batched ``(B, H, T, D)`` attention with Adam compiled inside ``@par.jit``
-      so each step executes with zero host round-trips.
+      4D batched ``(B, H, T, D)`` pure-NumPy attention with Adam compiled inside
+      ``@par.jit`` so each step executes with zero host round-trips.
+  - ``parakeet_resident_tf32``:
+      The exact same idiomatic ``loss_batched`` model, bound to caller-owned
+      device buffers with ``.bind(..., varying=("step",))`` and in-place Adam
+      (analogous to JAX ``donate_argnums``), with zero model-code changes.
+  - ``parakeet_nn_module_fp32`` / ``parakeet_nn_module_tf32``:
+      Idiomatic ``par.nn`` module style from ``examples/nanogpt.py``.
   - ``parakeet_mapped_fp32`` / ``parakeet_mapped_tf32``:
-      Per-sequence ``par.map`` over single-sequence attention (same model style
-      as ``examples/nanogpt.py``) with compiled Adam.
+      Per-sequence ``par.map`` over single-sequence attention with compiled Adam.
   - ``parakeet_host_adam_fp32``:
       Compiled ``value_and_grad`` paired with a plain Python Adam loop, showing
       the effect of leaving the optimizer outside the compiled step.
@@ -41,7 +46,6 @@ import numpy as np
 
 import parakeet as par
 from benchmarks.training_parity import compare_step, first_step, named_arrays
-from parakeet.tree import ravel_tree
 
 
 @dataclass(frozen=True)
@@ -89,15 +93,6 @@ class Block:
   def attention_batched(self, x, causal, n_head):
     batch, seq, width = x.shape
     head_dim = width // n_head
-    if causal is None:
-      # Same optimizer parameters as the shared-expression arm. This layout
-      # exposes a single projection and the causal predicate to both compilers.
-      qkv = x @ np.concatenate((self.wq, self.wk, self.wv), axis=1)
-      q = qkv[:, :, :width].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
-      k = qkv[:, :, width : 2 * width].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
-      v = qkv[:, :, 2 * width :].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
-      context = par.nn.scaled_dot_product_attention(q, k, v, causal=True)
-      return context.transpose((0, 2, 1, 3)).reshape((batch, seq, width)) @ self.wo
     q = (x @ self.wq).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     k = (x @ self.wk).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     v = (x @ self.wv).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
@@ -266,21 +261,6 @@ def step_resident_compiled(model, m, v, step, tokens, targets, causal, n_head):
   return loss
 
 
-def _packed_training_step(unravel):
-  def flat_loss(params, tokens, targets, causal, n_head):
-    return loss_batched(unravel(params), tokens, targets, causal, n_head)
-
-  value_grad = par.value_and_grad(flat_loss)
-
-  @par.jit
-  def step(params, m, v, iteration, tokens, targets, causal, n_head):
-    loss, grad = value_grad(params, tokens, targets, causal, n_head)
-    params_next, m_next, v_next = par.optim.adam_step(params, grad, m, v, iteration)
-    return loss, params_next, m_next, v_next
-
-  return step
-
-
 @par.jit
 def step_mapped_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_mapped(model, tokens, targets, causal, n_head)
@@ -335,9 +315,6 @@ def bench_parakeet(
       model = _init_nn_module_from(cfg, initial)
     else:
       model = par.tree_map(np.copy, initial)
-    if variant == "packed":
-      model, unravel = ravel_tree(model)
-      packed_step = _packed_training_step(unravel)
     m, v = par.optim.adam_init(model)
     tok, tgt, cas = tokens, targets, causal
 
@@ -348,13 +325,7 @@ def bench_parakeet(
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
         return step_batched_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
-    elif variant == "packed":
-
-      def run_step(step_idx, cur_model, cur_m, cur_v):
-        return packed_step(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
-    elif variant in ("resident", "tuned"):
-      if variant == "tuned":
-        cas = None
+    elif variant == "resident":
       bound_step = None
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
@@ -388,8 +359,6 @@ def bench_parakeet(
     compile_s = time.perf_counter() - t_compile
 
     def audit_tree(tree):
-      if variant == "packed":
-        tree = unravel(par.to_host(tree))
       if variant == "nn_module":
         return _model_to_pytree(_nn_module_weights(tree))
       return _model_to_pytree(tree)
@@ -830,25 +799,9 @@ def run_benchmark(
         )
         runners.append(
           (
-            "parakeet_packed_tf32",
-            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-              c, ini, tk, tg, cs, variant="packed", backend="cuda", tensor_cores=True, steps=steps
-            ),
-          )
-        )
-        runners.append(
-          (
             "parakeet_resident_tf32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
               c, ini, tk, tg, cs, variant="resident", backend="cuda", tensor_cores=True, steps=steps
-            ),
-          )
-        )
-        runners.append(
-          (
-            "parakeet_tuned_tf32",
-            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-              c, ini, tk, tg, cs, variant="tuned", backend="cuda", tensor_cores=True, steps=steps
             ),
           )
         )
@@ -968,7 +921,9 @@ def run_benchmark(
     runners.sort(key=lambda item: item[0] != "torch_eager_fp32")
     candidate_step = None
     if paired_training:
-      runners = [pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_tuned_tf32", "jax_tuned_tf32")]
+      runners = [
+        pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_resident_tf32", "jax_tuned_tf32")
+      ]
     for label, fn in runners:
       try:
         res = fn()
@@ -978,12 +933,12 @@ def run_benchmark(
         if reference is None:
           raise ValueError("missing Torch first-step reference")
         res["first_step"] = compare_step(reference, snapshot, tf32="tf32" in label)
-        if label == "parakeet_tuned_tf32":
+        if label == "parakeet_resident_tf32":
           candidate_step = snapshot
         elif label == "jax_tuned_tf32" and candidate_step is not None:
           pair = compare_step(snapshot, candidate_step, tf32=True)
           pair["reference"] = "jax_tuned_tf32"
-          row["parakeet_tuned_tf32"]["first_step_vs_tuned"] = pair
+          row["parakeet_resident_tf32"]["first_step_vs_tuned"] = pair
           candidate_step = None
         del snapshot
         if ref_loss0 is None:
@@ -1009,7 +964,7 @@ def training_failures(results, baseline):
   failures = []
   for cfg in DEFAULT_CONFIGS.values():
     row = results.get("configs", {}).get(cfg.name, {})
-    candidate = row.get("parakeet_tuned_tf32", {})
+    candidate = row.get("parakeet_resident_tf32", {})
     reference = row.get("jax_tuned_tf32", {})
     for name, arm in (("Parakeet", candidate), ("JAX", reference)):
       parity = arm.get("first_step", {})

@@ -152,6 +152,7 @@ class ElabState:
 
   eager: set[int] = field(default_factory=set)
   strict: set[int] = field(default_factory=set)
+  synthetic_origins: set[int] = field(default_factory=set)  # origins never visited by elab.eval()
   keep: list = field(default_factory=list)  # keeps AST nodes alive so ids stay unique
   hints: dict = field(default_factory=dict)
   static_leaves: set[int] = field(default_factory=set)
@@ -1039,13 +1040,20 @@ class Elaborator(ArrayMixin):
       for param in self.array_params:
         param.disjoint = True
     root = PyFunc(fn, cells)
+    self._deferred_restart: str | None = None
+    self._deferred_count: int = 0
+    self._deferred_keys: set[int] = set()
     try:
       result = self.call_user(root, [], {}, None, env=dict(zip(self.arg_keys[0], arg_values)))
       spec = self.export(result)
     except CompileError as e:
+      if self._deferred_restart is not None:
+        raise Restart(self._deferred_restart) from None
       if e.location is None and self.frames:
         e.location = self.loc()
       raise
+    if self._deferred_restart is not None:
+      raise Restart(self._deferred_restart)
     function = Function(
             _sanitize(fn.__name__), self.params, self.entry_block + self.body_block,
             self.results, self.fn_scope, src.location(),

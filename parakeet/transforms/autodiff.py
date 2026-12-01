@@ -649,6 +649,7 @@ class Tape:
     origin = el.state.tokens.get(key)
     if origin is None:
       origin = el.state.tokens[key] = copy.copy(site) if isinstance(site, ast.AST) else ast.Pass()
+      el.state.synthetic_origins.add(id(origin))
       el.state.keep.append(site)
     node.origin = origin
 

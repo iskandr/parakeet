@@ -2062,11 +2062,13 @@ def fuse_block(
   facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   for s in block:
     facts.record_stmt(s)
-    sub_facts = facts.fork()
-    if isinstance(s, (IndexMap, IndexReduce)):
-      sub_facts.activate_nonempty(s.shape)
-    for b in ir.sub_blocks(s):
-      b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs)
+    subs = ir.sub_blocks(s)
+    if subs:
+      sub_facts = facts.fork()
+      if isinstance(s, (IndexMap, IndexReduce)):
+        sub_facts.activate_nonempty(s.shape)
+      for b in subs:
+        b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs)
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
