@@ -120,6 +120,7 @@ class Specialization:
         if isinstance(p, ArrayParam):
           p.writes = True
     self.plan = module.params_plan
+    self.torch_cuda = False
 
   # ---- introspection ---------------------------------------------------------
 
@@ -156,6 +157,14 @@ class Specialization:
   # ---- calling ---------------------------------------------------------------
 
   def run(self, leaves: list):
+    if self.torch_cuda:
+      from .torch import torch_stream
+
+      with torch_stream():
+        return self._run(leaves)
+    return self._run(leaves)
+
+  def _run(self, leaves: list):
     mod = self.module
     backend = self.backend
     dev = backend._device
@@ -268,10 +277,14 @@ class Specialization:
         weakref.finalize(mem, _safe_decref, self.module.decref, ref)
       arr = np.asarray(mem)
       if promote_dev is not None:
+        if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
+          return input_das[ref].view(arr)
         return promote_dev.promote(arr)
       return arr
     if tag == "rec":
-      return spec[1].build(self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das))
+      record = spec[1].build(self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das))
+      unwrap = getattr(type(record), "__parakeet_result__", None)
+      return record if unwrap is None else unwrap(record)
     if tag == "t":
       return tuple(self._decode(s, results, io, fo, arrays, promote_dev, input_das) for s in spec[1:])
     if tag == "n":
@@ -658,7 +671,13 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     table = _tables.get(code)
     if table is None:
       table = _tables.setdefault(code, _Table())
-    backend = get_backend(backend_name or self.backend)
+    selected = backend_name or self.backend or config.backend
+    torch_cuda = any(isinstance(v, DeviceArray) and getattr(v, "__parakeet_torch_cuda__", False) for v in leaves)
+    if torch_cuda:
+      if normalize_backend(selected) not in ("auto", "cuda"):
+        raise ValueError("CUDA tensor inputs require a CUDA execution backend")
+      selected = "cuda"
+    backend = get_backend(selected)
     options = self._options()
     options.parallel = backend.parallel
     options.blas = options.blas and backend.device_kind is None and blas.available()
@@ -670,7 +689,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     )
     toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
     fallback_key = config.device_fallback if backend.device_kind is not None else None
-    variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
+    variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key, torch_cuda)
     type_key = (variant, arg_keys, cell_keys)
     static = table.static.get(type_key, frozenset())
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
@@ -761,6 +780,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     pipeline.run(elaborated.function, options, trace)
     module = backend.build(elaborated.function, options.target)
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
+    spec.torch_cuda = type_key[0][-1]
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)

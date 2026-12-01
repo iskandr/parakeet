@@ -374,6 +374,7 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     "wavefront_stencils",
     "dictionary_columns",
     "packed_sequences",
+    "torch_interop",
   ):
     if suite not in selected:
       continue

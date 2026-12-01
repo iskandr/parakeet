@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.10
+
+PyTorch inference functions can pass dense CPU and CUDA tensors directly to the JIT. The optional adapter preserves tensor results, named operation arguments and the active PyTorch CUDA stream.
+
 ## 1.28.9
 
 Compiled code can index sub-byte buffers, compare alphabet-tagged symbols, and consume dense or ragged token IDs. Raw string batches share a ragged representation across row lengths. Multi-output maps discover rectangular output dimensions at runtime when necessary.

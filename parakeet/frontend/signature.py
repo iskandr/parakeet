@@ -355,6 +355,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     from ..encoded import from_biotite_sequence
 
     return classify(from_biotite_sequence(value), leaves, fixups)
+  if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
+    from ..torch import from_torch
+
+    return classify(from_torch(value), leaves, fixups)
   if record := record_type(value):
     active_recs = _active.__dict__.setdefault("records", set())
     oid = id(value)

@@ -120,10 +120,11 @@ def source(*targets, name: str | None = None):
 
 _scipy_hooked = False
 _pandas_hooked = False
+_torch_hooked = False
 
 
 def lookup(obj) -> Callable | None:
-  global _scipy_hooked, _pandas_hooked
+  global _scipy_hooked, _pandas_hooked, _torch_hooked
   try:
     impl = FUNCTIONS.get(obj)
   except TypeError:  # unhashable
@@ -143,6 +144,14 @@ def lookup(obj) -> Callable | None:
     from .. import pandas as _ppd
 
     _ppd._register_optional_pandas()
+    impl = FUNCTIONS.get(obj)
+    if impl is not None:
+      return impl
+  if not _torch_hooked and "torch" in sys.modules and (getattr(obj, "__module__", "") or "").startswith("torch"):
+    from .. import torch as bridge
+
+    bridge._register_optional_torch()
+    _torch_hooked = True
     impl = FUNCTIONS.get(obj)
     if impl is not None:
       return impl
