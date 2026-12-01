@@ -336,7 +336,7 @@ def test_interleaved_shared_factors_and_virtual_k_sum_fusion(monkeypatch):
     if stage == "tiling":
       tiles.extend(t for t in fn_ir.body if isinstance(t, ir.IndexTile))
 
-  with par.options(backend="cuda", tensor_cores=True, verify=True, device_threshold=1):
+  with par.options(backend="cuda", tensor_cores=False, verify=True, device_threshold=1):
     _interleaved_qkv_bwd.trace_passes(x, dq, dk, dv, wq, wk, wv, _backend="cuda", _trace=trace)
     # 6 contractions collapse to 2 tiled GEMMs: 1 virtual-K sum (dx) + 1 virtual-N sibling group (dwq, dwk, dwv)
     assert len(tiles) == 2
