@@ -367,14 +367,26 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     if result is not None:
       stages["bio"] = result
 
-  if "trees" in selected and not is_gpu:
-    tr_out = out / "trees_cpu.json"
+  if "trees" in selected:
+    tr_out = out / f"trees_{args.device}.json"
     result = run_step(
-      [py, "-m", "benchmarks.tree_models", "--threads", str(args.threads), "--repeats", "9", "--json", str(tr_out)],
+      [
+        py,
+        "-m",
+        "benchmarks.tree_models",
+        "--device",
+        args.device,
+        "--threads",
+        str(args.threads),
+        "--repeats",
+        "9",
+        "--json",
+        str(tr_out),
+      ],
       tr_out,
       section="datasets",
       env=_stage_env("trees"),
-      label="trees_cpu",
+      label=f"trees_{args.device}",
     )
     if result is not None:
       stages["trees"] = result
