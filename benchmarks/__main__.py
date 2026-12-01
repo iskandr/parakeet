@@ -378,6 +378,7 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     "labeled_arrays",
     "columnar_inputs",
     "local_containers",
+    "atomistic_inputs",
   ):
     if suite not in selected:
       continue

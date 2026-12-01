@@ -40,6 +40,7 @@ from .api import (
   typed_repr,
 )
 from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
+from .atomistic import AtomTable, MolGraph, Neighbors, from_atoms, from_fingerprint, from_graph, from_molecules
 from .config import config, options
 from .dlpack import from_dlpack
 from .dsl import RewriteReport, show_rewrite
@@ -230,6 +231,7 @@ def clear_cache() -> int:
 
 
 __all__ = [
+  "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
   "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
   "from_dlpack",
   "torch_op",
