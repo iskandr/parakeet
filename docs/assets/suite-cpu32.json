@@ -9774,8 +9774,8 @@
                     "max_formula_error": 3.4677379726413826e-09,
                     "max_outside_gradient_envelope": 3.412695773977875e-09,
                     "worst_index": [
-                      38,
-                      39
+                      6,
+                      38
                     ],
                     "gradients_at_worst": [
                       1.2500095181167126e-06,
@@ -12409,10 +12409,10 @@
                   },
                   "adam": {
                     "max_formula_error": 4.032610210168153e-09,
-                    "max_outside_gradient_envelope": 4.027319411119279e-09,
+                    "max_outside_gradient_envelope": 4.0273182475535074e-09,
                     "worst_index": [
-                      6,
-                      38
+                      63,
+                      35
                     ],
                     "gradients_at_worst": [
                       2.9779039323329926e-07,
@@ -13997,15 +13997,15 @@
                     "limit": 1.5198899700484762e-05
                   },
                   "adam": {
-                    "max_formula_error": 3.9073560602342905e-09,
-                    "max_outside_gradient_envelope": 3.901250717874144e-09,
+                    "max_formula_error": 3.907357064639183e-09,
+                    "max_outside_gradient_envelope": 3.9012517227127175e-09,
                     "worst_index": [
                       0,
                       0
                     ],
                     "gradients_at_worst": [
-                      -0.002537327818572521,
-                      -0.002537327818572521
+                      -0.0025373282842338085,
+                      -0.0025373282842338085
                     ],
                     "updates_at_worst": [
                       0.0029999883845448494,
@@ -15584,8 +15584,8 @@
                     "limit": 1.5198899700484762e-05
                   },
                   "adam": {
-                    "max_formula_error": 3.9073560602342905e-09,
-                    "max_outside_gradient_envelope": 3.901250717874144e-09,
+                    "max_formula_error": 3.907357064639183e-09,
+                    "max_outside_gradient_envelope": 3.9012517227127175e-09,
                     "worst_index": [
                       55,
                       119
@@ -24240,8 +24240,8 @@
                       -5.551776121137664e-05
                     ],
                     "updates_at_worst": [
-                      0.002999459393322468,
-                      0.002999459393322468
+                      0.002999459858983755,
+                      0.002999459858983755
                     ]
                   }
                 }

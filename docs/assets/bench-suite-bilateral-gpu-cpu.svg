@@ -78,8 +78,6 @@
 <circle cx="364.6" cy="270.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="364.6" cy="270.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="364.6" cy="270.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
-<circle cx="364.6" cy="270.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
-<circle cx="364.6" cy="270.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="364.7" cy="270.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <text x="540.0" y="274.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="500" fill="#0f172a">302 ms<tspan dx="3" font-weight="400" font-size="10.5" fill="#64748b">±0.031</tspan></text>
 <line x1="18" y1="295.0" x2="662" y2="295.0" stroke="#64748b" stroke-width="1.6" stroke-dasharray="6,4"/>

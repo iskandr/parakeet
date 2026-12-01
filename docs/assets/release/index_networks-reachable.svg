@@ -7,14 +7,16 @@
 <rect x="108.4" y="61" width="12" height="10" rx="2.5" fill="#7c3aed" fill-opacity="0.88"/>
 <text x="124.4" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">JAX jit</text>
 <rect x="224.0" y="84.0" width="306.0" height="278.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="224.0" y1="84.0" x2="224.0" y2="362.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="224.0" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.1</text>
-<line x1="294.8" y1="84.0" x2="294.8" y2="362.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="294.8" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2</text>
-<line x1="388.4" y1="84.0" x2="388.4" y2="362.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="388.4" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
-<line x1="459.2" y1="84.0" x2="459.2" y2="362.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="459.2" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
+<line x1="224.0" y1="84.0" x2="224.0" y2="362.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="224.0" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.05</text>
+<line x1="281.5" y1="84.0" x2="281.5" y2="362.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="281.5" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.1</text>
+<line x1="339.0" y1="84.0" x2="339.0" y2="362.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="339.0" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2</text>
+<line x1="415.0" y1="84.0" x2="415.0" y2="362.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="415.0" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
+<line x1="472.5" y1="84.0" x2="472.5" y2="362.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="472.5" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
 <line x1="530.0" y1="84.0" x2="530.0" y2="362.0" stroke="#f1f5f9" stroke-width="1"/>
 <text x="530.0" y="380.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
 <text x="377.0" y="398.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>

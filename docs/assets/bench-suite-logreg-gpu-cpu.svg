@@ -27,7 +27,13 @@
 <rect x="18" y="87.0" width="242.0" height="18.0" rx="4" fill="#ecfeff"/>
 <text x="26" y="100.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.03em" fill="#0e7490">GPU · NVIDIA A100</text>
 <text x="264.0" y="130.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">JAX (CUDA jit + value_and_grad)</text>
-<rect x="274.0" y="116.5" width="18.5" height="19.0" rx="3.5" fill="#7c3aed" fill-opacity="0.88"/>
+<rect x="274.0" y="116.5" width="18.3" height="19.0" rx="3.5" fill="#7c3aed" fill-opacity="0.88"/>
+<circle cx="292.2" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
+<circle cx="292.2" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
+<circle cx="292.3" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
+<circle cx="292.3" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
+<circle cx="292.3" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
+<circle cx="292.3" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="292.4" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="292.5" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="292.5" cy="126.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
