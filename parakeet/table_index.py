@@ -46,6 +46,18 @@ def _known_matching_extent(el, left, right):
   return ir.Const(ir.same(left, right), WeakBool)
 
 
+def shared_labels(left, right):
+  if left.names != right.names or len(left.levels) != len(right.levels):
+    return False
+  for a, b in zip(left.levels, right.levels):
+    if isinstance(a, RaggedArray) and isinstance(b, RaggedArray):
+      if not (a.values is b.values and a.offsets is b.offsets):
+        return False
+    elif a is not b:
+      return False
+  return True
+
+
 def from_index(index):
   from .pandas import _import_pandas_column
 

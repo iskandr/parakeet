@@ -52,6 +52,7 @@ from .table_index import (
   matching_extent,
   range_labels,
   same_rows,
+  shared_labels,
   to_index,
 )
 
@@ -1584,6 +1585,12 @@ class Series:
       isinstance(self.index, RangeAxis)
       and isinstance(other.index, RangeAxis)
       and matching_extent(self.index.size, other.index.size)
+    ):
+      return self.values, other.values, self.index, name
+    if (
+      isinstance(self.index, RowLabels)
+      and isinstance(other.index, RowLabels)
+      and shared_labels(self.index, other.index)
     ):
       return self.values, other.values, self.index, name
     if (self.index is None or isinstance(self.index, RangeAxis)) and (

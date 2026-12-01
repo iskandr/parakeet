@@ -193,7 +193,13 @@ def test_filter_default_index_then_align_and_preserve_fast_path():
   def filtered(frame):
     return frame.x[frame.x > 0] - frame.y
 
+  @par.jit
+  def query_arithmetic(frame):
+    subset = frame.query("x > 0")
+    return subset.eval("x * (y + 1)").values
+
   df = pd.DataFrame({"x": [0, 2, 4], "y": [3, 6, 1]})
+  np.testing.assert_array_equal(query_arithmetic(df), df.query("x > 0").eval("x * (y + 1)"))
   np.testing.assert_array_equal(within(df), df.x + df.y)
   pd.testing.assert_series_equal(to_pandas(filtered(df)), df.x[df.x > 0] - df.y)
 
