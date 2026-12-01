@@ -368,14 +368,26 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     if result is not None:
       stages["trees"] = result
 
-  if "pandas" in selected and not is_gpu:
-    pd_out = out / "pandas_cpu.json"
+  if "pandas" in selected:
+    pd_out = out / f"pandas_{args.device}.json"
     result = run_step(
-      [py, "-m", "benchmarks.pandas_suite", "--threads", str(args.threads), "--repeats", "11", "--json", str(pd_out)],
+      [
+        py,
+        "-m",
+        "benchmarks.pandas_suite",
+        "--device",
+        args.device,
+        "--threads",
+        str(args.threads),
+        "--repeats",
+        "11",
+        "--json",
+        str(pd_out),
+      ],
       pd_out,
       section="workloads",
       env=_stage_env("pandas"),
-      label="pandas_cpu",
+      label=f"pandas_{args.device}",
     )
     if result is not None:
       stages["pandas"] = result

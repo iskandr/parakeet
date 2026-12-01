@@ -447,9 +447,8 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     suite="pandas",
     section=14,
     title="Tabular / pandas and idiomatic Python styles",
-    supports_gpu=False,
+    supports_gpu=True,
     supports_cpu=True,
-    cpu_only_reason="Arrow C Data Interface tables, variable-length string columns, and DataFrame joins run on CPU.",
     parakeet_sources=(SourceRef("parakeet.pandas compiler adapter", "parakeet/pandas.py", None),),
     comparator_sources=(
       SourceRef("pandas / pyarrow / Parakeet tabular harness", "benchmarks/pandas_suite.py", "run_all"),

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.29.4
+
+- Compile static DataFrame query and eval expressions with explicit caller variables. Encode statically named indicator columns and export dynamic pivot axes to pandas. Exercise table workloads on CPU and CUDA with synchronized GPU validation.
+
 ## 1.29.3
 
 - Compile native PyTorch module forward methods and differentiate them with respect to current parameters, including tied weights. The paired benchmark runs the same two-block nanoGPT module in Parakeet, PyTorch eager and torch.compile and compares every gradient.
