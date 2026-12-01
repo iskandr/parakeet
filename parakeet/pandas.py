@@ -2900,6 +2900,13 @@ def from_pandas(obj: Any) -> Series | DataFrame:
     return obj
   if isinstance(obj, Table):
     return DataFrame(obj)
+  # pandas' Arrow exporter can normalize distinct Python str and bytes
+  # categories to the same binary label. Inspect categorical domains while
+  # their original label types and ordering are still available.
+  if type(getattr(obj, "dtype", None)).__name__ == "CategoricalDtype":
+    return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""))
+  if hasattr(obj, "columns") and any(type(dt).__name__ == "CategoricalDtype" for dt in obj.dtypes):
+    return DataFrame(Table({str(c): _import_pandas_column(obj[c]) for c in obj.columns}))
   if hasattr(obj, "__arrow_c_stream__") or hasattr(obj, "__arrow_c_array__"):
     imported = _arrow.from_arrow(obj)
     if isinstance(imported, Table):
