@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Int64
 from ..syntax import ir, ops
-from ..syntax.clone import Cloner
+from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
 
@@ -1153,9 +1153,242 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
   return True
 
 
-def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> None:
+def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
+  """Lower a CPU ``monoid_lse`` :class:`~parakeet.syntax.ir.IndexTile` into bounded-memory
+  chunked ``@gemm`` calls (``BM x BN`` scratch tile) paired with parallel SIMD online
+  log-sum-exp updates and O(1) target gather."""
+  plan = s.monoidal_tile
+  if plan is None or plan.kind != "monoid_lse" or "_cpu_blas" not in plan.aux_exprs:
+    return False
+  aux = plan.aux_exprs
+  elt = plan.elt
+  dbl = Const(1 if elt.name == "float64" else 0, I)
+  a_buf = aux["_a_buf"]
+  a_off = aux["_a_off"]
+  lda = aux["_lda"]
+  ta = int(aux["_ta"].value)  # type: ignore[union-attr]
+  b_buf = aux["_b_buf"]
+  b_off = aux["_b_off"]
+  ldb = aux["_ldb"]
+  tb = int(aux["_tb"].value)  # type: ignore[union-attr]
+
+  # Extract target-index prefix (statements before `lm_acc = -inf`)
+  tgt_stmts: list = []
+  tgt_var: Var | None = None
+  for st in s.body:
+    if (
+      isinstance(st, Assign)
+      and isinstance(st.value, Const)
+      and isinstance(st.value.value, float)
+      and st.value.value == float("-inf")
+    ):
+      break
+    tgt_stmts.append(st)
+  if tgt_stmts:
+    last_st = tgt_stmts[-1]
+    if not isinstance(last_st, Assign):
+      return False
+    tgt_var = last_st.var
+
+  m_dim = lp.tmp(plan.m_dim, "cm")
+  n_dim = lp.tmp(plan.n_dim, "cn")
+  k_dim = lp.tmp(plan.k_dim, "ck")
+  bm_const = Const(1024 if elt.name == "float32" else 512, I)
+  bn_const = Const(2048, I)
+  zero_c = Const(0.0, elt)
+  scale_e = None if plan.score_scale is None else ops.cast(plan.score_scale, elt)
+
+  def _scaled(val: Expr) -> Expr:
+    return val if scale_e is None else ops.prim("mul", (val, scale_e), elt)
+
+  work_blk: list = []
+  wl = lp.sub(work_blk, owner)
+  bm_v = wl.tmp(imin(bm_const, m_dim), "cbm")
+  bn_v = wl.tmp(imin(bn_const, n_dim), "cbn")
+  tile_sz = wl.tmp(imul(bm_v, bn_v), "ctile_n")
+  s_tile = Var("cs_tile", ir.BufType(elt))
+  m_loc = Var("cm_loc", ir.BufType(elt))
+  l_loc = Var("cl_loc", ir.BufType(elt))
+  wl.emit(Alloc(s_tile, tile_sz, zero=False))
+  wl.emit(Alloc(m_loc, bm_v, zero=False))
+  wl.emit(Alloc(l_loc, bm_v, zero=False))
+  owner.owned.extend((s_tile, m_loc, l_loc))
+  p_loc: Var | None = None
+  tgt_loc: Var | None = None
+  if tgt_var is not None:
+    p_loc = Var("cp_loc", ir.BufType(elt))
+    tgt_loc = Var("ctgt_loc", ir.BufType(I))
+    wl.emit(Alloc(p_loc, bm_v, zero=False))
+    wl.emit(Alloc(tgt_loc, bm_v, zero=False))
+    owner.owned.extend((p_loc, tgt_loc))
+
+  i0 = Var("ci0", I)
+  i_blk: list = []
+  il = wl.sub(i_blk, owner)
+  mi = il.tmp(imin(bm_const, isub(m_dim, i0)), "cmi")
+
+  if tgt_var is not None and p_loc is not None and tgt_loc is not None:
+    orig_i = s.origin[-1]
+
+    def init_tgt_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+      ii = Var("cii", I)
+      gi = Var("cgi", I)
+      cl = Cloner({orig_i.uid: gi})
+      for v in defined(tgt_stmts).values():
+        cl.var(v)
+      row_body: list = [Assign(gi, iadd(i0, ii))]
+      row_body.extend(cl.stmt(st) for st in tgt_stmts)
+      row_body.append(Store(tgt_loc, ii, cl.expr(tgt_var)))
+      row_body.append(Store(p_loc, ii, zero_c))
+      inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+
+    il.parallel(mi, init_tgt_chunk, loc=s.loc)
+
+  j0 = Var("cj0", I)
+  j_blk: list = []
+  jl = il.sub(j_blk, owner)
+  nj = jl.tmp(imin(bn_const, isub(n_dim, j0)), "cnj")
+  a_tile_off = jl.tmp(iadd(a_off, i0 if ta else imul(i0, lda)), "ca_off")
+  b_tile_off = jl.tmp(iadd(b_off, imul(j0, ldb) if tb else j0), "cb_off")
+  gemm_args = (
+    dbl,
+    s_tile,
+    ZERO,
+    a_buf,
+    a_tile_off,
+    lda,
+    Const(ta, I),
+    b_buf,
+    b_tile_off,
+    ldb,
+    Const(tb, I),
+    mi,
+    nj,
+    k_dim,
+  )
+  jl.tmp(RtCall("gemm", gemm_args, I), "cblas")
+
+  def reduce_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    ii = Var("cri", I)
+    row_off = Var("crow_off", I)
+    tmax = Var("ctmax", elt)
+    tsum = Var("ctsum", elt)
+    jj1 = Var("cjj1", I)
+    jj2 = Var("cjj2", I)
+    row_body: list = [
+      Assign(row_off, imul(ii, nj)),
+      Assign(tmax, _scaled(Load(s_tile, row_off))),
+      ForRange(
+        jj1,
+        ONE,
+        nj,
+        ONE,
+        [Assign(tmax, ops.prim("max", (tmax, _scaled(Load(s_tile, iadd(row_off, jj1)))), elt))],
+        Scope("loop"),
+        simd=True,
+        reduction=("max", [tmax]),
+      ),
+      Assign(tsum, zero_c),
+      ForRange(
+        jj2,
+        ZERO,
+        nj,
+        ONE,
+        [
+          Assign(
+            tsum,
+            ops.prim(
+              "add",
+              (tsum, ops.prim("exp", (ops.prim("sub", (_scaled(Load(s_tile, iadd(row_off, jj2))), tmax), elt),), elt)),
+              elt,
+            ),
+          )
+        ],
+        Scope("loop"),
+        simd=True,
+        reduction=("add", [tsum]),
+      ),
+    ]
+    m_old = Var("cm_old", elt)
+    m_new = Var("cm_new", elt)
+    l_new = Var("cl_new", elt)
+    then_b: list = [Store(m_loc, ii, tmax), Store(l_loc, ii, tsum)]
+    else_b: list = [
+      Assign(m_old, Load(m_loc, ii)),
+      Assign(m_new, ops.prim("max", (m_old, tmax), elt)),
+      Assign(
+        l_new,
+        ops.prim(
+          "add",
+          (
+            ops.prim("mul", (Load(l_loc, ii), ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt)), elt),
+            ops.prim("mul", (tsum, ops.prim("exp", (ops.prim("sub", (tmax, m_new), elt),), elt)), elt),
+          ),
+          elt,
+        ),
+      ),
+      Store(m_loc, ii, m_new),
+      Store(l_loc, ii, l_new),
+    ]
+    row_body.append(If(cmp("eq", j0, ZERO), then_b, else_b))
+    if tgt_loc is not None and p_loc is not None:
+      tv = Var("ctv", I)
+      row_body.append(Assign(tv, Load(tgt_loc, ii)))
+      row_body.append(
+        If(
+          ops.land(cmp("ge", tv, j0), cmp("lt", tv, iadd(j0, nj))),
+          [Store(p_loc, ii, _scaled(Load(s_tile, iadd(row_off, isub(tv, j0)))))],
+          [],
+        )
+      )
+    inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+
+  jl.parallel(mi, reduce_chunk, loc=s.loc, heavy=True)
+  il.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
+
+  def finalize_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    ii = Var("cfi", I)
+    gi = Var("cfgi", I)
+    mv = Var("cfmv", elt)
+    lv = Var("cflv", elt)
+    lse = Var("cflse", elt)
+    f_body: list = [
+      Assign(gi, iadd(i0, ii)),
+      Assign(mv, Load(m_loc, ii)),
+      Assign(lv, Load(l_loc, ii)),
+      Assign(lse, ops.prim("add", (mv, ops.prim("log", (lv,), elt)), elt)),
+    ]
+    if "m" in plan.out_bufs:
+      f_body.append(Store(plan.out_bufs["m"], gi, mv))
+    if "l" in plan.out_bufs:
+      f_body.append(Store(plan.out_bufs["l"], gi, lv))
+    if "out" in plan.out_bufs and p_loc is not None:
+      f_body.append(Store(plan.out_bufs["out"], gi, ops.prim("sub", (Load(p_loc, ii), lse), elt)))
+    elif "lse_sub_picked" in plan.out_bufs and p_loc is not None:
+      f_body.append(Store(plan.out_bufs["lse_sub_picked"], gi, ops.prim("sub", (lse, Load(p_loc, ii)), elt)))
+    elif "picked_sub_m" in plan.out_bufs and p_loc is not None:
+      f_body.append(Store(plan.out_bufs["picked_sub_m"], gi, ops.prim("sub", (Load(p_loc, ii), mv), elt)))
+    elif "lse" in plan.out_bufs:
+      f_body.append(Store(plan.out_bufs["lse"], gi, lse))
+    inner.emit(ForRange(ii, start, stop, ONE, f_body, Scope("loop"), simd=True))
+
+  il.parallel(mi, finalize_chunk, loc=s.loc)
+  wl.emit(ForRange(i0, ZERO, m_dim, bm_const, i_blk, Scope("loop")))
+  wl.emit(ir.Release(s_tile))
+  wl.emit(ir.Release(m_loc))
+  wl.emit(ir.Release(l_loc))
+  if p_loc is not None and tgt_loc is not None:
+    wl.emit(ir.Release(p_loc))
+    wl.emit(ir.Release(tgt_loc))
+  lp.emit(If(ops.land(cmp("gt", m_dim, ZERO), cmp("gt", n_dim, ZERO)), work_blk, []))
+  return True
+
+
+def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, target=None) -> None:
   """Lower an N-dimensional :class:`~parakeet.syntax.ir.IndexTile` at any level
   (``"cache"``, ``"shared"``, or ``"register"``)."""
+  if (target is None or not target.is_gpu) and _lower_cpu_blas_monoid_lse(lp, s, owner):
+    return
   if s.level == "register" and jam_register_tile(lp, s, defs, owner):
     return
 
@@ -1354,7 +1587,7 @@ def lower_block(block: list, defs: dict[int, Expr], owner: Scope, target=None, s
       out.extend(final.releases)
       continue
     if isinstance(s, ir.IndexTile):
-      lower_tile(Loops(out, defs, owner), s, defs, owner)
+      lower_tile(Loops(out, defs, owner), s, defs, owner, target)
       continue
     if isinstance(s, ir.IndexScatter):
       s.body[:] = lower_block(s.body, defs, s.scope, target)

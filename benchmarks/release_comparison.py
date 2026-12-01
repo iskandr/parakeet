@@ -386,7 +386,7 @@ def cpu_adapters(task: str, args, num_threads: int, *, include_loops: bool = Tru
   x, y, *rest = args
   extra = _extra_args_for_parakeet(task)
 
-  with pk.options(backend="threads", num_threads=num_threads, blas=False):
+  with pk.options(backend="threads", num_threads=num_threads):
     for name, fn in _parakeet_implementations(task, include_loops=include_loops):
       yield name, (lambda f=fn, a=args, ex=extra: f(*a, *ex))
 
