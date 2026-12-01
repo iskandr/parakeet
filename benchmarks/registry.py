@@ -54,10 +54,21 @@ SUITES: tuple[str, ...] = (
   "index_networks",
   "segmented_normalization",
   "wavefront_stencils",
+  "dictionary_columns",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="dictionary_labels",
+    suite="dictionary_columns",
+    section=20,
+    title="Dictionary label comparisons",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("Label equality", "benchmarks/dictionary_columns.py", "matches"),),
+    comparator_sources=(SourceRef("pandas and JAX", "benchmarks/dictionary_columns.py", "run"),),
+  ),
   BenchmarkSpec(
     id="causal_stencil",
     suite="wavefront_stencils",

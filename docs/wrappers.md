@@ -291,3 +291,9 @@ Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and
 ---
 
 **See also:** [Porting code to Parakeet](porting.md) · [Supported functions](supported.md) · [Tabular / pandas benchmarks](release-benchmarks.md#tabular-pandas-and-idiomatic-python-styles) · [Python subset, types & OOP](language.md)
+
+### Dictionary columns
+
+An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as `column == "silver"` match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.
+
+For a small fixed UTF-8 dictionary, calling `column.static_strings()` on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.

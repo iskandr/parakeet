@@ -368,7 +368,7 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     if result is not None:
       stages["isovar"] = result
 
-  for suite in ("index_networks", "segmented_normalization", "wavefront_stencils"):
+  for suite in ("index_networks", "segmented_normalization", "wavefront_stencils", "dictionary_columns"):
     if suite not in selected:
       continue
     output = out / f"{suite}_{args.device}.json"

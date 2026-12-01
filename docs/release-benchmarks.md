@@ -1121,3 +1121,11 @@ The same scalar recurrence runs on a three-dimensional grid with three predecess
 <!-- measurements wavefront_stencils -->
 
 <!-- end measurements -->
+
+## 20. Dictionary label comparisons
+
+Native-input timings include the pandas or Arrow adapter and any host-to-device transfer on each call. The resident-input comparison gives both compilers integer codes, a validity mask and a fixed label domain. Every arm checks all one million output values.
+
+<!-- measurements dictionary_columns -->
+
+<!-- end measurements -->

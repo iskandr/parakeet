@@ -85,6 +85,7 @@ def collect(bundles):
       "index_networks",
       "segmented_normalization",
       "wavefront_stencils",
+      "dictionary_columns",
     ):
       for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
         key = raw_key.removesuffix("_gpu")

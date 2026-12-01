@@ -428,11 +428,11 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("o", Ref(value))
   # Direct pandas DataFrame / Series ingestion (pandas 2.x and 3+, zero eager pandas import)
   mod = getattr(t, "__module__", "") or ""
-  if (mod == "pandas" or mod.startswith("pandas.")) and t.__name__ in ("DataFrame", "Series"):
-    from ..pandas import from_pandas
+  if (mod == "pandas" or mod.startswith("pandas.")) and t.__name__ in ("DataFrame", "Series", "Categorical"):
+    from ..pandas import _import_pandas_column, from_pandas
 
     try:
-      converted = from_pandas(value)
+      converted = _import_pandas_column(value) if t.__name__ == "Categorical" else from_pandas(value)
     except Exception as e:  # noqa: BLE001
       raise Unsupported(f"could not import pandas {t.__name__}: {e}") from None
     return classify(converted, leaves, fixups)

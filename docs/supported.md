@@ -168,5 +168,5 @@ The items below fail loudly at compile time or import time (see [Library wrapper
 * **NumPy kwargs:** `out`, `where`, `order`, `subok`, `casting`, `initial (non-scalar)`, `like`
 * **NumPy submodules:** `numpy.fft`, `numpy.ma`, `numpy.polynomial`, `numpy.char / numpy.strings`, `numpy.datetime64 / timedelta64`
 * **SciPy submodules:** `scipy.optimize`, `scipy.integrate`, `scipy.interpolate`, `scipy.sparse`, `scipy.stats`, `scipy.fft`, `scipy.ndimage`, `scipy.cluster`
-* **Arrow formats:** `d:p,s[,w]`, `ts*:<tz>/tt*/ti*`, `vu/vz`, `+w:n`, `+m`, `+ud:/+us:`, `+r`, `nullable`, `dictionary-encoded`
+* **Arrow formats:** `d:p,s[,w]`, `ts*:<tz>/tt*/ti*`, `vu/vz`, `+w:n`, `+m`, `+ud:/+us:`, `+r`, `nullable`
 * **pandas features:** Index / MultiIndex alignment, inplace=True mutations, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex & locale collation, Dynamic runtime df.query() / df.eval(), Data-dependent output column schemas, rolling / expanding custom Python UDFs
