@@ -55,10 +55,21 @@ SUITES: tuple[str, ...] = (
   "segmented_normalization",
   "wavefront_stencils",
   "dictionary_columns",
+  "packed_sequences",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="subbyte_gather",
+    suite="packed_sequences",
+    section=21,
+    title="Sub-byte sequence indexing",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("2-bit indexed gather", "benchmarks/packed_sequences.py", "gather"),),
+    comparator_sources=(SourceRef("JAX packed gather", "benchmarks/packed_sequences.py", "run"),),
+  ),
   BenchmarkSpec(
     id="dictionary_labels",
     suite="dictionary_columns",

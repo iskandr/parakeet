@@ -41,7 +41,7 @@ from .api import (
 from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
 from .config import config, options
 from .dsl import RewriteReport, show_rewrite
-from .encoded import EncodedArray
+from .encoded import EncodedArray, SymbolArray, TokenBatch, from_biotite_sequence
 from .errors import (
   BackendError,
   BackendUnavailable,
@@ -122,11 +122,13 @@ from .ndtypes import (
   Int16,
   Int32,
   Int64,
+  StaticInt,
   UInt8,
   UInt16,
   UInt32,
   UInt64,
 )
+from .packed import BitPackedArray, PackedRows, packed_hamming, packed_tanimoto, reverse_complement_words, rolling_codes
 from .ragged import RaggedArray
 from .spatial import BlockMask
 from .target import MatrixUnit
@@ -224,7 +226,7 @@ def clear_cache() -> int:
 
 
 __all__ = [
-    "Alphabet", "BackendError", "BackendUnavailable", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "FallbackWarning",
+    "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",

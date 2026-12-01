@@ -714,6 +714,8 @@ class Elaborator(ArrayMixin):
       self.param_origin[v.uid] = (source, pos[0])
       pos[0] += 1
       return v
+    if tag == "literal_int":
+      return Const(key[1], WeakInt)
     if tag == "c":
       pos[0] += 1
       return Const(key[2], key[1])
@@ -4259,6 +4261,11 @@ class Elaborator(ArrayMixin):
     return ZERO
 
   def _ragged_getitem(self, r: RaggedArray, index, node=None):
+    if isinstance(index, tuple):
+      if not index or not isinstance(index[0], Expr):
+        raise self.error(UnsupportedError, "ragged multi-axis indexing requires a scalar row index", node)
+      row = self._ragged_getitem(r, index[0], node)
+      return row if len(index) == 1 else self.subscript(row, index[1] if len(index) == 2 else index[1:], node)
     offsets = r.offsets
     if self.options.bounds_check:
       self.check(cmp("ge", offsets.shape[0], ONE), "ValueError", "RaggedArray offsets must have length >= 1")

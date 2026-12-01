@@ -228,3 +228,11 @@ work overlaps cleanly with compute:
 * **Use native codecs for single-stream `gzip`/`zstd`:** single-stream DEFLATE
   has a serial 32 KiB sliding-window dependency with no data parallelism; feed
   decompressed `uint8` slabs from `isa-l`/`libdeflate`/`zstd` into Parakeet.
+
+### Alphabet-tagged and packed sequences
+
+Pass a Biotite letter sequence directly or call `alphabet.tag(codes)` to attach the ordered symbol domain to an existing buffer. A scalar comparison such as `seq[i] == "G"` uses that alphabet's index. Equivalent ordered alphabets and physical layouts share compiled code. Raw lists of strings use ASCII bytes and a common ragged row layout for rectangular and variable-length inputs. Use `rows[i, j]` for a scalar column in one row. Code that requires a rectangular ndarray and its shape can pass an explicitly packed two-dimensional uint8 array. A mapped array result with inconsistent row widths raises a shape error. Use `par.TokenBatch.from_ids(rows, special_tokens={"bos": 1})` for tokenized input. Ragged token batches expose flat IDs and row offsets for embedding gathers.
+
+`par.BitPackedArray(words, n_items, bit_width, order="msb", item_offset=0)` views unsigned 1-, 2- or 4-bit items. The order is within each storage word. Specify byte words when importing byte-oriented formats. Logical lengths and offsets exclude padding. `PackedRows` uses row offsets in logical items. `packed_hamming` and `packed_tanimoto` count aligned word interiors by popcount. `rolling_codes` accepts windows of up to 64 bits. `reverse_complement_words` returns LSB-first uint64 words with zero padding and an explicit complement XOR mask.
+
+An alphabet ordered ACGT uses XOR 3 for complementation. The packed DNA payload of UCSC twoBit uses the order TCAG, highest pair first, and XOR 2. Its N blocks and masked blocks require separate handling. BAM sequence bytes use the high nibble first and the domain `=ACMGRSVTWYHKDBN`. [UCSC twoBit format](https://genome.ucsc.edu/FAQ/FAQformat.html#format7) · [SAM and BAM specifications](https://samtools.github.io/hts-specs/).
