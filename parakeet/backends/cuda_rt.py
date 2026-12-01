@@ -172,6 +172,9 @@ typedef struct {
   uint8_t buf_written[PK_MAX_BUFS];
   /* Multi-tile WMMA variant table for runtime wave-efficiency selection */
   int32_t dynamic_smem_bytes;
+  int32_t dense_gemm, gemm_bufs[3];
+  uint8_t gemm_dynamic[9];
+  int64_t gemm_layout[9];
   int32_t n_variants;
   void* var_fn[PK_MAX_VARIANTS];
   int32_t var_bm[PK_MAX_VARIANTS];
@@ -285,6 +288,8 @@ typedef struct {
   CUstream stream;
   uint64_t generation;
   pk_bucket buckets[PK_NUM_BUCKETS];
+  void* blas_handle;
+  int blas_tried;
   /* Persistent scratch arena & lock-free Split-K workspace */
   CUdeviceptr arena_dptr;
   int64_t arena_cap;
@@ -340,6 +345,7 @@ typedef struct {
   int64_t graph_launches;
   int64_t graph_param_updates;
   int64_t splitk_lockfree_launches;
+  int64_t vendor_calls;
   int32_t g_abort_site;
   int32_t g_abort_rc;
 
@@ -406,10 +412,51 @@ static void pk_pool_invalidate_graphs(pk_pool* pool) {
   }
 }
 
+/* Optional cuBLAS. Each host thread, context and stream owns its own handle. */
+static struct {
+  int (*create)(void**);
+  int (*destroy)(void*);
+  int (*set_stream)(void*, CUstream);
+  int (*set_math)(void*, int);
+  int (*sgemm)(void*, int, int, int, int, int, const float*, const float*, int,
+               const float*, int, const float*, float*, int);
+} pk_blas;
+static pthread_once_t pk_blas_once = PTHREAD_ONCE_INIT;
+
+static void pk_blas_load(void) {
+  const char* names[] = {"libcublas.so", "libcublas.so.13", "libcublas.so.12", "libcublas.so.11"};
+  void* lib = NULL;
+  for (size_t i = 0; i < sizeof(names)/sizeof(names[0]) && !lib; ++i)
+    lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+  if (!lib) return;
+  pk_blas.create = dlsym(lib, "cublasCreate_v2");
+  pk_blas.destroy = dlsym(lib, "cublasDestroy_v2");
+  pk_blas.set_stream = dlsym(lib, "cublasSetStream_v2");
+  pk_blas.set_math = dlsym(lib, "cublasSetMathMode");
+  pk_blas.sgemm = dlsym(lib, "cublasSgemm_v2");
+}
+
+static void* pk_pool_blas(pk_pool* pool) {
+  if (!pool || pool->blas_tried) return pool ? pool->blas_handle : NULL;
+  pool->blas_tried = 1;
+  pthread_once(&pk_blas_once, pk_blas_load);
+  if (!pk_blas.create || !pk_blas.destroy || !pk_blas.set_stream || !pk_blas.set_math || !pk_blas.sgemm)
+    return NULL;
+  void* handle = NULL;
+  if (pk_blas.create(&handle) != 0) return NULL;
+  /* CUBLAS_TF32_TENSOR_OP_MATH, permitted only on TF32-eligible IndexTiles. */
+  if (pk_blas.set_stream(handle, pool->stream) || pk_blas.set_math(handle, 3)) {
+    pk_blas.destroy(handle);
+    return NULL;
+  }
+  return pool->blas_handle = handle;
+}
+
 static void pk_pool_destroy(void* ptr) {
   pk_pool* pool = ptr;
   int ctx_ok = (!pool->ctx || (g_drv.ctx_push && g_drv.ctx_push(pool->ctx) == 0));
   if (ctx_ok) {
+    if (pool->blas_handle) pk_blas.destroy(pool->blas_handle);
     for (int i = 0; i < pool->n_gplans; ++i) {
       pk_gplan_clear_cuda(pool->gplans[i]);
     }
@@ -1196,6 +1243,7 @@ PK_EXPORT void pk_cu_begin_call(
   rt->graph_launches = 0;
   rt->graph_param_updates = 0;
   rt->splitk_lockfree_launches = 0;
+  rt->vendor_calls = 0;
   rt->g_abort_site = 0;
   rt->g_abort_rc = 0;
 }
@@ -1459,6 +1507,45 @@ static void pk_select_tiled_variant(
   *out_grid = best_grid;
   *out_sk = best_sk;
   *out_lockfree = best_lf;
+}
+
+PK_EXPORT int64_t pk_cu_vendor_calls(void) { return t_rt.vendor_calls; }
+
+/* Evaluate the proven affine address maps for A[M,K], B[K,N], C[M,N].
+   Row-major C is column-major C^T = B^T A^T in the BLAS ABI. */
+static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
+                         CUdeviceptr* buffers, int64_t* sizes, int64_t m, int64_t n, int64_t k) {
+  if (!kd->dense_gemm || kd->has_errors || m < 1 || n < 1 || k < 1 ||
+      m > INT32_MAX || n > INT32_MAX || k > INT32_MAX) return 0;
+  const int64_t rows[] = {m,k,m}, cols[] = {k,n,n};
+  float* ptr[3];
+  int ld[3], trans[3];
+  for (int i = 0; i < 3; ++i) {
+    int64_t layout[3];
+    for (int j = 0; j < 3; ++j) {
+      int slot = 3*i + j;
+      int64_t v = kd->gemm_layout[slot];
+      layout[j] = kd->gemm_dynamic[slot] ? *(int64_t*)(raw + v) : v;
+    }
+    int64_t off = layout[0], rs = layout[1], cs = layout[2];
+    int b = kd->gemm_bufs[i];
+    if (off < 0 || rs < 1 || cs < 1 || rs > INT32_MAX || cs > INT32_MAX || off >= sizes[b]/4 ||
+        (rows[i]-1)*rs + (cols[i]-1)*cs >= sizes[b]/4-off) return 0;
+    if (cs == 1 && rs >= cols[i]) { ld[i] = (int)rs; trans[i] = 0; }
+    else if (i < 2 && rs == 1 && cs >= rows[i]) { ld[i] = (int)cs; trans[i] = 1; }
+    else return 0;
+    ptr[i] = (float*)(uintptr_t)(buffers[b] + (uint64_t)off * 4);
+    if ((uintptr_t)ptr[i] & 15) return 0;
+  }
+  void* h = pk_pool_blas(rt->pool);
+  if (!h) return 0;
+  pk_cu_submit_pending_graph(rt);
+  float alpha = 1, beta = 0;
+  int rc = pk_blas.sgemm(h, trans[1], trans[0], (int)n, (int)m, (int)k, &alpha,
+                         ptr[1], ld[1], ptr[0], ld[0], &beta, ptr[2], ld[2]);
+  if (rc) return 0;
+  rt->vendor_calls++;
+  return 1;
 }
 
 PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64_t nchunks) {
@@ -1738,6 +1825,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     int64_t K = kd->split_k_enabled
                     ? (kd->split_k_dim_is_var ? *(int64_t*)(raw + kd->split_k_dim_val) : kd->split_k_dim_val)
                     : 0;
+    if (batch == 1 && pk_dense_gemm(rt, kd, raw, dptrs, sizes, M, N, K)) return 0;
     int ob = kd->split_k_out_buf;
     int64_t ob_nbytes = (ob >= 0 && ob < n_bufs) ? sizes[ob] : 0;
     int64_t ob_flags = (ob >= 0 && ob < n_bufs) ? orig_flags[ob] : 0;
@@ -1901,6 +1989,10 @@ class PkCuKDesc(ctypes.Structure):
     ("buf_offsets", ctypes.c_int32 * MAX_BUFS),
     ("buf_written", ctypes.c_uint8 * MAX_BUFS),
     ("dynamic_smem_bytes", ctypes.c_int32),
+    ("dense_gemm", ctypes.c_int32),
+    ("gemm_bufs", ctypes.c_int32 * 3),
+    ("gemm_dynamic", ctypes.c_uint8 * 9),
+    ("gemm_layout", ctypes.c_int64 * 9),
     ("n_variants", ctypes.c_int32),
     ("var_fn", ctypes.c_void_p * MAX_VARIANTS),
     ("var_bm", ctypes.c_int32 * MAX_VARIANTS),
@@ -2001,6 +2093,8 @@ class NativeCudaRuntime:
     lib.pk_cu_get_phase1_stats.argtypes = [ctypes.POINTER(ctypes.c_int64)]
     lib.pk_cu_get_graph_diag.restype = None
     lib.pk_cu_get_graph_diag.argtypes = [ctypes.POINTER(ctypes.c_int32)]
+    lib.pk_cu_vendor_calls.restype = ctypes.c_int64
+    lib.pk_cu_vendor_calls.argtypes = []
     lib.pk_cu_end_call.restype = None
     lib.pk_cu_end_call.argtypes = [
       ctypes.POINTER(ctypes.c_int32),

@@ -1359,6 +1359,28 @@ def _generate_matrix_unit_kernel(
       "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
       "out_buf_idx": split_k_out_buf,
     }
+  if (
+    is_cuda
+    and pure_ep is not None
+    and not em.errors
+    and not plan.pre_checks
+    and len(plan.index) == 2
+    and a_unit
+    and b_unit
+  ):
+    from .dense_layout import matrix_layout
+
+    preparations, output = pure_ep
+    layouts = [
+      matrix_layout(indices, address, assigns, scalars)
+      for indices, address, assigns in (
+        (st_row.index, a_unit[2], a_unit[1]),
+        (st_col.index[::-1], b_unit[2], b_unit[1]),
+        (plan.index, output.index, preparations),
+      )
+    ]
+    if all(layouts):
+      tiled_info["dense_gemm"] = ([bufs.index(v) for v in (a_unit[0], b_unit[0], output.buf)], layouts)
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),

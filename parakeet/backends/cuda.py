@@ -1461,6 +1461,16 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
           d.split_k_dim_is_var = 1
           d.split_k_dim_val = int(getattr(cls, k_val).offset)
         d.split_k_out_buf = int(sk_meta["out_buf_idx"])
+      dense = tiled_meta.get("dense_gemm")
+      if dense is not None:
+        operands, layouts = dense
+        d.dense_gemm = 1
+        for operand, (buf_idx, layout) in enumerate(zip(operands, layouts, strict=True)):
+          d.gemm_bufs[operand] = buf_idx
+          for component, (kind, value) in enumerate(layout):
+            slot = 3 * operand + component
+            d.gemm_dynamic[slot] = kind == "v"
+            d.gemm_layout[slot] = getattr(cls, value).offset if kind == "v" else value
       variants = tiled_meta.get("variants", ())
       nv = 0
       for v in variants[:MAX_VARIANTS]:
@@ -1520,6 +1530,7 @@ class CudaDevice(DeviceBase):
     self.graph_launches = 0
     self.graph_param_updates = 0
     self.splitk_lockfree_launches = 0
+    self.vendor_calls = 0
     self._last_phase1_stats = (0, 0, 0, 0)
     super().__init__()
     self._py_callback_addr = self.callback_address
@@ -1628,6 +1639,7 @@ class CudaDevice(DeviceBase):
       )
       p1_stats = (ctypes.c_int64 * 4)()
       self._native.lib.pk_cu_get_phase1_stats(p1_stats)
+      self.vendor_calls += self._native.lib.pk_cu_vendor_calls()
       self.arena_hits += int(p1_stats[0])
       self.graph_launches += int(p1_stats[1])
       self.graph_param_updates += int(p1_stats[2])

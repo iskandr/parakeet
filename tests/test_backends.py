@@ -635,6 +635,19 @@ x = rng.standard_normal((512, 64)).astype(np.float32)
 dy = rng.standard_normal((512, 64)).astype(np.float32)
 with parakeet.options(device_threshold=1, blas=False, tensor_cores=True):
     spec = dw_gemm.specialize(x, dy)
+    dense = [k.device.extra["tiled"]["dense_gemm"] for k in spec.module.kernels
+             if k.device and k.device.extra.get("tiled", {}).get("dense_gemm")]
+    assert len(dense) == 1
+    _, (lhs, rhs, out) = dense[0]
+    assert lhs[1] == rhs[2] == out[2] == ("c", 1)
+
+    @jit(backend="cuda")
+    def nonlinear(a, b):
+        return np.tanh(a.T @ b)
+
+    mixed = nonlinear.specialize(x, dy)
+    assert not any(k.device.extra.get("tiled", {}).get("dense_gemm")
+                   for k in mixed.module.kernels if k.device)
     src = "\\n".join(spec.kernels)
     assert "pk_mma_m16n8k8_tf32(" in src, src
     assert "#include <mma.h>" not in src, src

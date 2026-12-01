@@ -386,7 +386,7 @@ def bench_parakeet(
     sync()
 
     dev = par.api.get_backend("cuda").device() if backend == "cuda" else None
-    before = (dev.uploads, dev.downloads, dev.launches) if dev is not None else None
+    before = (dev.uploads, dev.downloads, dev.launches, dev.vendor_calls) if dev is not None else None
 
     times_ms = []
     for s in range(4, 4 + steps):
@@ -397,7 +397,7 @@ def bench_parakeet(
 
     out = _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
     if dev is not None and before is not None:
-      u0, d0, l0 = before
+      u0, d0, l0, vendor_start = before
       out["uploads_per_step"] = round((dev.uploads - u0) / steps, 2)
       out["downloads_per_step"] = round((dev.downloads - d0) / steps, 2)
       out["launches_per_step"] = round((dev.launches - l0) / steps, 1)
@@ -406,6 +406,28 @@ def bench_parakeet(
       out["ptx_kernels"] = getattr(drv, "ptx_compiled_count", 0)
       out["nvrtc_kernels"] = getattr(drv, "nvrtc_compiled_count", 0)
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
+      vendor_calls = dev.vendor_calls - vendor_start
+      if vendor_calls:
+        import torch
+
+        out["vendor_calls_per_step"] = vendor_calls / steps
+        out["generated_kernel_launches_per_step"] = out["launches_per_step"]
+        with torch.profiler.profile(
+          activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+          run_step(4 + steps, model, m, v)
+          sync()
+        kernels = [
+          e
+          for e in prof.events()
+          if e.device_type == torch.autograd.DeviceType.CUDA
+          and e.name != "[memory]"
+          and not e.name.startswith(("Memcpy", "Memset"))
+        ]
+        if not kernels:
+          raise AssertionError("CUPTI saw no training kernels")
+        out["launches_per_step"] = len(kernels)
+        out["launch_count_source"] = "CUPTI on a separate warmed step, including vendor kernels"
       if out["launches_per_step"] <= 0:
         raise AssertionError("CUDA training produced no device launches")
     out["_step"] = snapshot
