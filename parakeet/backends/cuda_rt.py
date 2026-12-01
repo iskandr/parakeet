@@ -28,7 +28,10 @@ callback.
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+from functools import lru_cache
+from pathlib import Path
 
 from . import toolchain
 from .device import NativeDeviceBuffer
@@ -290,6 +293,9 @@ typedef struct {
   uint64_t generation;
   pk_bucket buckets[PK_NUM_BUCKETS];
   void* blas_handle;
+  void* lt_handle;
+  CUdeviceptr lt_workspace;
+  int lt_tried;
   int blas_tried;
   /* Persistent scratch arena & lock-free Split-K workspace */
   CUdeviceptr arena_dptr;
@@ -346,7 +352,7 @@ typedef struct {
   int64_t graph_launches;
   int64_t graph_param_updates;
   int64_t splitk_lockfree_launches;
-  int64_t vendor_calls;
+  int64_t vendor_calls, lt_calls;
   int32_t g_abort_site;
   int32_t g_abort_rc;
 
@@ -456,10 +462,43 @@ static void* pk_pool_blas(pk_pool* pool) {
   return pool->blas_handle = handle;
 }
 
+/* The optional toolkit shim is compiled against the installed NVIDIA headers. */
+static void* (*pk_lt_create_cb)(size_t);
+static void (*pk_lt_destroy_cb)(void*);
+static int (*pk_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const float*,int,const float*,int,float*,int);
+#define PK_LT_WORKSPACE (32u * 1024u * 1024u)
+
+PK_EXPORT void pk_cu_set_lt(void* create, void* destroy, void* gemm) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&lock);
+  if (!__atomic_load_n(&pk_lt_create_cb, __ATOMIC_ACQUIRE)) {
+    pk_lt_destroy_cb = destroy;
+    pk_lt_gemm_cb = gemm;
+    __atomic_store_n(&pk_lt_create_cb, (void* (*)(size_t))create, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&lock);
+}
+
+static void* pk_pool_lt(pk_pool* pool) {
+  void* (*create)(size_t) = __atomic_load_n(&pk_lt_create_cb, __ATOMIC_ACQUIRE);
+  if (!pool || !create) return NULL;
+  if (pool->lt_tried) return pool->lt_handle;
+  pool->lt_tried = 1;
+  if (g_drv.mem_alloc(&pool->lt_workspace, PK_LT_WORKSPACE)) return NULL;
+  pool->lt_handle = create(PK_LT_WORKSPACE);
+  if (!pool->lt_handle) {
+    g_drv.mem_free(pool->lt_workspace);
+    pool->lt_workspace = 0;
+  }
+  return pool->lt_handle;
+}
+
 static void pk_pool_destroy(void* ptr) {
   pk_pool* pool = ptr;
   int ctx_ok = (!pool->ctx || (g_drv.ctx_push && g_drv.ctx_push(pool->ctx) == 0));
   if (ctx_ok) {
+    if (pool->lt_handle) pk_lt_destroy_cb(pool->lt_handle);
+    if (pool->lt_workspace) g_drv.mem_free(pool->lt_workspace);
     if (pool->blas_handle) pk_blas.destroy(pool->blas_handle);
     for (int i = 0; i < pool->n_gplans; ++i) {
       pk_gplan_clear_cuda(pool->gplans[i]);
@@ -1247,7 +1286,7 @@ PK_EXPORT void pk_cu_begin_call(
   rt->graph_launches = 0;
   rt->graph_param_updates = 0;
   rt->splitk_lockfree_launches = 0;
-  rt->vendor_calls = 0;
+  rt->vendor_calls = rt->lt_calls = 0;
   rt->g_abort_site = 0;
   rt->g_abort_rc = 0;
 }
@@ -1518,6 +1557,8 @@ static void pk_select_tiled_variant(
   *out_lockfree = best_lf;
 }
 
+PK_EXPORT int64_t pk_cu_lt_calls(void) { return t_rt.lt_calls; }
+
 PK_EXPORT int64_t pk_cu_vendor_calls(void) { return t_rt.vendor_calls; }
 
 /* Evaluate the proven affine address maps for A[M,K], B[K,N], C[M,N].
@@ -1571,6 +1612,18 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
     batch = 1;
   }
   if (batch > 1 && (!batch_stride[0] || !batch_stride[1])) return 0;
+  if (batch == 1) {
+    void* lt = pk_pool_lt(rt->pool);
+    if (lt) {
+      pk_cu_submit_pending_graph(rt);
+      if (pk_lt_gemm_cb(lt, rt->pool->stream, (void*)(uintptr_t)rt->pool->lt_workspace, PK_LT_WORKSPACE,
+                        (int)n, (int)m, (int)k, trans[1], trans[0], ptr[1], ld[1], ptr[0], ld[0], ptr[2], ld[2])) {
+        rt->lt_calls++;
+        rt->vendor_calls++;
+        return 1;
+      }
+    }
+  }
   void* h = pk_pool_blas(rt->pool);
   if (!h || (batch > 1 && !pk_blas.strided)) return 0;
   pk_cu_submit_pending_graph(rt);
@@ -2074,6 +2127,24 @@ class _CBlockOwner(NativeDeviceBuffer):
         pass
 
 
+@lru_cache(maxsize=1)
+def _load_cublas_lt():
+  if not sys.platform.startswith("linux"):
+    return None
+  from ..errors import CCompilerError
+
+  toolkit = Path(os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda")
+  include, library = toolkit / "include", toolkit / "lib64"
+  if not (include / "cublasLt.h").is_file() or not (library / "libcublasLt.so").is_file():
+    return None
+  flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt")
+  try:
+    source = Path(__file__).with_name("cublas_lt.c").read_text()
+    return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
+  except (OSError, CCompilerError):
+    return None
+
+
 class NativeCudaRuntime:
   """Compiled C CUDA fast-dispatch library bound via ``ctypes``."""
 
@@ -2089,6 +2160,13 @@ class NativeCudaRuntime:
     lib.pk_cu_init_graph_custom.argtypes = [ctypes.c_void_p] * 9
     if init_driver and lib.pk_cu_init() != 0:
       raise RuntimeError("libcuda.so.1 driver symbols unavailable")
+    self.lt = _load_cublas_lt()
+    if self.lt is not None:
+      lib.pk_cu_set_lt.argtypes = [ctypes.c_void_p] * 3
+      lib.pk_cu_set_lt.restype = None
+      lib.pk_cu_set_lt(self.lt.pk_lt_create, self.lt.pk_lt_destroy, self.lt.pk_lt_gemm)
+    lib.pk_cu_lt_calls.argtypes = []
+    lib.pk_cu_lt_calls.restype = ctypes.c_int64
     lib.pk_cu_set_fallback.restype = None
     lib.pk_cu_set_fallback.argtypes = [ctypes.c_void_p]
     lib.pk_cu_pool_free_block.restype = None
