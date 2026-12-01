@@ -1614,6 +1614,12 @@ class CudaDevice(DeviceBase):
       return -1
 
   def begin_call(self, spec, arrays, pinned=None):
+    if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
+      plans = [k.device for k in spec.module.kernels if k.device is not None]
+      if any(p.compiled is None and "gemm_storage" in p.extra.get("tiled", {}) for p in plans):
+        # The native dispatcher needs compiled descriptors on the first call too.
+        # Prepare before pinning to keep the call stack intact on compiler errors.
+        self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned)
     if self._native is not None and len(self._state.stack) == 1:
       descs = getattr(spec.module, "_cu_descs", None)
