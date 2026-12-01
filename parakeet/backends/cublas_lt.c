@@ -72,7 +72,7 @@ static void choose_algorithm(pk_lt_pool *pool, pk_lt_plan *p, int count,
                              const cublasLtMatmulHeuristicResult_t *candidates,
                              cudaStream_t stream, void *workspace, size_t bytes,
                              const void *a, const void *b) {
-  cudaStreamCaptureStatus capture;
+  enum cudaStreamCaptureStatus capture;
   if (count < 2 || cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
       capture != cudaStreamCaptureStatusNone) return;
   size_t itemsize = p->shape.storage == 1 ? sizeof(float) : sizeof(uint16_t);

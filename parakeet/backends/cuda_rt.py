@@ -2141,19 +2141,15 @@ class _CBlockOwner(NativeDeviceBuffer):
 @lru_cache(maxsize=1)
 def _load_cublas_lt():
   if not sys.platform.startswith("linux"):
-    return None
-  from ..errors import CCompilerError
+    raise OSError("cuBLASLt native dispatch requires Linux")
 
   toolkit = Path(os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda")
   include, library = toolkit / "include", toolkit / "lib64"
   if not (include / "cublasLt.h").is_file() or not (library / "libcublasLt.so").is_file():
-    return None
+    raise FileNotFoundError(f"cuBLASLt headers or shared library missing from {toolkit}")
   flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt", "-lcudart")
-  try:
-    source = Path(__file__).with_name("cublas_lt.c").read_text()
-    return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
-  except (OSError, CCompilerError):
-    return None
+  source = Path(__file__).with_name("cublas_lt.c").read_text()
+  return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
 
 
 class NativeCudaRuntime:
@@ -2171,7 +2167,13 @@ class NativeCudaRuntime:
     lib.pk_cu_init_graph_custom.argtypes = [ctypes.c_void_p] * 9
     if init_driver and lib.pk_cu_init() != 0:
       raise RuntimeError("libcuda.so.1 driver symbols unavailable")
-    self.lt = _load_cublas_lt()
+    from ..errors import CCompilerError
+
+    self.lt_error = None
+    try:
+      self.lt = _load_cublas_lt()
+    except (OSError, CCompilerError) as exc:
+      self.lt, self.lt_error = None, str(exc)
     if self.lt is not None:
       lib.pk_cu_set_lt.argtypes = [ctypes.c_void_p] * 3
       lib.pk_cu_set_lt.restype = None

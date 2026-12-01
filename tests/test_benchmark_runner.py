@@ -37,7 +37,11 @@ def test_failed_stage_cannot_reuse_old_results(tmp_path, monkeypatch, failure):
     assert data["failures"]["trees_cpu"]["rows"][0]["error"] == "AssertionError: mismatch"
   else:
     assert "trees" not in data["stages"]
-    assert json.loads((tmp_path / "trees_cpu.json").read_text()) == {"failure": data["failures"]["trees_cpu"]}
+    expected = {"failure": data["failures"]["trees_cpu"]}
+    if failure == "exit":
+      expected["partial"] = {"datasets": {"partial": {}}}
+      assert expected["failure"]["returncode"] == 7
+    assert json.loads((tmp_path / "trees_cpu.json").read_text()) == expected
 
 
 def test_gpu_array_partial_provider_failure(tmp_path, monkeypatch):
