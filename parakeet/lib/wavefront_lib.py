@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 
 from ..errors import TypeInferenceError, UnsupportedError
 from ..ndtypes import Float64, Int64
@@ -188,7 +189,8 @@ def _stencil(el, step, shape, boundary, offsets, normal):
   predecessors = tuple(tuple(Var("wf_prev", e.type.strong) for e in fields) for _ in deltas)
   scope = el.new_scope("wavefront")
   body = []
-  with el.in_block(body, scope, loop=True):
+  tape = el.tape
+  with tape.computing(el) if tape is not None else nullcontext(), el.in_block(body, scope, loop=True):
     value = el.call(step, [tuple(rebuild(pred) for pred in predecessors), coords])
     nxt, _ = _flatten_state(el, value, "wavefront step")
     if len(nxt) != len(fields):
@@ -202,22 +204,25 @@ def _stencil(el, step, shape, boundary, offsets, normal):
   results = tuple(Var("wf_result", e.type.strong) for e in fields)
   el.mutables.update(v.uid for v in results)
   init = tuple(cast(e, v.type) for e, v in zip(fields, results))
-  el.emit(
-    IndexWavefront(
-      dims,
-      coords,
-      tuple(deltas),
-      predecessors,
-      (init,) * len(deltas),
-      init,
-      body,
-      tuple(cast(e, v.type) for e, v in zip(nxt, results)),
-      results,
-      scope,
-      normal=normal,
-      loc=el.loc(),
-    )
+  wf = IndexWavefront(
+    dims,
+    coords,
+    tuple(deltas),
+    predecessors,
+    (init,) * len(deltas),
+    init,
+    body,
+    tuple(cast(e, v.type) for e, v in zip(nxt, results)),
+    results,
+    scope,
+    normal=normal,
+    loc=el.loc(),
   )
+  el.emit(wf)
+  if el.tape is not None and not el.tape.muted:
+    from ..transforms.wavefront_ad import record
+
+    record(el, wf)
   return rebuild(results)
 
 

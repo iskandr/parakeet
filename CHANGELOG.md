@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.32.2
+
+- Differentiate pure scalar N-D wavefront steps in reverse using rolling checkpoints. Support conditional steps, multiple state fields, signed schedule normals, and gradients of captured inputs and boundaries.
+- Check the complete gradient of a 48 × 64 × 80 recurrence against an independent float64 reference on A100 and 32-core CPU.
+
 ## 1.32.1
 
 Schedule nested loops over a private recurrence table on rolling hyperplanes when affine accesses prove causal and only the final corner is observed. Uniform and multi-plane stencils share the IndexWavefront lowering with the explicit API. Preserve loop order for periodic or unproved accesses and retain tables returned to the caller.

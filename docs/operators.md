@@ -264,8 +264,14 @@ The compiler checks that each offset has a positive dot product with the
 hyperplane normal. For a skewed dependence cone, callers can supply an integer
 `normal=` explicitly. Each hyperplane runs as an independent map. Rolling
 storage holds at most one more plane than the largest predecessor lag.
-Automatic conversion of nested loops and checkpointed differentiation of
-general steps are tracked in [issue #116](https://github.com/iskandr/parakeet/issues/116).
+Rectangular, unit-stride nested loops can use this schedule when the compiler
+proves that a private table only supplies causal predecessors and the final
+corner. The explicit N-D operator also supports JVPs and first-order reverse
+derivatives of pure scalar steps. The pullback saves a rolling state about
+every square root of the number of planes, replays each block, and accumulates
+gradients for captured arrays, scalar parameters and the boundary. For fixed
+predecessor lags, its state workspace grows as the plane area times the
+square root of the number of planes, in addition to the requested gradients.
 
 ### `par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)` {#batched_wavefront}
 

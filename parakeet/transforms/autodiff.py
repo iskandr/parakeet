@@ -1039,7 +1039,7 @@ class Tape:
         g = holder.total(el)
       else:
         g = node.g
-      if g is None and node.kind not in ("store", "store_element", "custom_vjp", "checkpoint", "rev_for", "rev_while"):
+      if g is None and node.kind not in ("store", "store_element", "custom_vjp", "checkpoint", "rev_for", "rev_while", "wavefront"):
         continue
       el.node_stack.append(node.origin)
       try:
@@ -1861,6 +1861,12 @@ def _block_sparse_attention_ad(tape: Tape, el, node: Node, g) -> None:
   _block_sparse_attention_vjp(tape, el, node, g)
 
 
+def _wavefront_ad(tape, el, node, g):
+  from .wavefront_ad import reverse
+
+  reverse(tape, el, node, g)
+
+
 def _soft_align_ad(tape: Tape, el, node: Node, g) -> None:
   from ..lib.wavefront_lib import _soft_align_vjp
 
@@ -1921,6 +1927,7 @@ _BACKWARD = {
   "varlen_flash_attention": _varlen_flash_attention_ad,
   "block_sparse_attention": _block_sparse_attention_ad,
   "soft_align": _soft_align_ad,
+  "wavefront": _wavefront_ad,
   "custom_vjp": _custom_vjp_ad,
   "checkpoint": _checkpoint_ad,
   "rev_for": _rev_for_ad,
