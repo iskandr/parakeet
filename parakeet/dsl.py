@@ -70,7 +70,10 @@ from .lib.adverbs import (
 )
 from .lib.expand_lib import filter_pairs, flatmap
 from .lib.ragged_lib import (
+  nested_segmented_logsumexp,
   segment_ids,
+  segmented_log_softmax,
+  segmented_logsumexp,
   segmented_map,
   segmented_reduce,
   segmented_scan,
@@ -447,6 +450,9 @@ __all__ = [
   "segmented_reduce",
   "segmented_scan",
   "segmented_softmax",
+  "nested_segmented_logsumexp",
+  "segmented_log_softmax",
+  "segmented_logsumexp",
   "show_rewrite",
   "sin",
   "soft_align",

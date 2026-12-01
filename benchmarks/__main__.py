@@ -368,13 +368,15 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     if result is not None:
       stages["isovar"] = result
 
-  if "index_networks" in selected:
-    output = out / f"index_networks_{args.device}.json"
+  for suite in ("index_networks", "segmented_normalization"):
+    if suite not in selected:
+      continue
+    output = out / f"{suite}_{args.device}.json"
     result = run_step(
       [
         py,
         "-m",
-        "benchmarks.index_networks",
+        f"benchmarks.{suite}",
         "--device",
         args.device,
         "--threads",
@@ -386,11 +388,11 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
       ],
       output,
       section="workloads",
-      label=f"index_networks_{args.device}",
-      env=_stage_env("index_networks"),
+      label=f"{suite}_{args.device}",
+      env=_stage_env(suite),
     )
     if result is not None:
-      stages["index_networks"] = result
+      stages[suite] = result
 
   bundle = {
     "mode": "gpu" if is_gpu else "cpu",

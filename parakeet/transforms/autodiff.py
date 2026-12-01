@@ -1837,6 +1837,12 @@ def _segmented_reduce_ad(tape: Tape, el, node: Node, g) -> None:
   _segmented_reduce_vjp(tape, el, node, g)
 
 
+def _segmented_log_ad(tape: Tape, el, node: Node, g) -> None:
+  from ..lib.ragged_lib import _segmented_log_vjp
+
+  _segmented_log_vjp(tape, el, node, g)
+
+
 def _segmented_softmax_ad(tape: Tape, el, node: Node, g) -> None:
   from ..lib.ragged_lib import _segmented_softmax_vjp
 
@@ -1910,6 +1916,8 @@ _BACKWARD = {
   "algebraic_vjp": _algebraic_vjp,
   "segmented_reduce": _segmented_reduce_ad,
   "segmented_softmax": _segmented_softmax_ad,
+  "segmented_log_softmax": _segmented_log_ad,
+  "segmented_logsumexp": _segmented_log_ad,
   "varlen_flash_attention": _varlen_flash_attention_ad,
   "block_sparse_attention": _block_sparse_attention_ad,
   "soft_align": _soft_align_ad,
