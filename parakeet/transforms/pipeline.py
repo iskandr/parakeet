@@ -54,9 +54,9 @@ PASSES: list[tuple[str, object]] = [
   ("index network planning", index_network.plan_index_networks),
   ("map distribution", _distribute_maps),
   *FUSION_PASSES,
+  ("projected reduction tiling", tiling.tile_projected_reductions),
   ("reduction interchange", tiling.interchange),
   ("shared-factor tiling", shared_factors.fuse_shared_factors),
-  ("projected reduction tiling", tiling.tile_projected_reductions),
   ("tiling", tiling.tiling),
 ]
 

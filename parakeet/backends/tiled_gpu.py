@@ -1393,10 +1393,10 @@ def _generate_matrix_unit_kernel(
 
 
 def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
-  """Four adjacent outputs share each block. Other lanes partition the fold."""
+  """Neighboring lanes own adjacent outputs. Other lanes partition the fold."""
   plan = loop.column_reduce
   red = plan.reduce
-  cols, threads = 4, 256
+  cols, threads = (32 if plan.partitions > 1 else 4), 256
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
   params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
@@ -1406,7 +1406,7 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     prelude,
     'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {",
     "  const int tid = threadIdx.x;",
-    f"  const long long {col.name} = (long long)blockIdx.x * {cols} + tid % {cols};",
+    f"  const long long {col.name} = ((long long)blockIdx.x / {plan.partitions}) * {cols} + tid % {cols};",
     f"  const bool live = {col.name} < {em.expr(plan.columns)};",
   ]
   declared = {col.uid}
@@ -1418,19 +1418,25 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     lines.append(f"  __shared__ {ct} partial{i}[{threads}];")
   lines.append("  if (live) {")
   em.block(plan.before, lines, 2)
-  extent = " * ".join(f"(long long)({em.expr(n)})" for n in red.shape)
-  lines.append(f"    for (long long k = tid / {cols}; k < {extent}; k += {threads // cols}) {{")
-  lines.append("      long long rem = k;")
-  for axis in range(len(red.index) - 1, 0, -1):
-    n = em.expr(red.shape[axis])
-    lines.extend((f"      const long long {red.index[axis].name} = rem % ({n});", f"      rem /= ({n});"))
-  lines.append(f"      const long long {red.index[0].name} = rem;")
-  _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, "      ")
-  em.block(red.body, lines, 3)
+  # Iterate tensor axes directly. Every warp reads adjacent retained columns.
+  # Partition the innermost reduction axis across blocks and lanes.
+  for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
+    inner = axis == len(red.index) - 1
+    begin = f"(blockIdx.x % {plan.partitions}) * {threads // cols} + tid / {cols}" if inner else "0"
+    step = threads // cols * plan.partitions if inner else 1
+    pad = "  " * (2 + axis)
+    lines.append(
+      f"{pad}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+    )
+  indent = 2 + len(red.index)
+  pad = "  " * indent
+  _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
+  em.block(red.body, lines, indent)
   for i, f in enumerate(red.folds):
     sign = "+" if f.op == "add" else "*"
-    lines.append(f"      acc{i} {sign}= {em.expr(f.value)};")
-  lines.extend(("    }", "  }"))
+    lines.append(f"{pad}acc{i} {sign}= {em.expr(f.value)};")
+  for depth in reversed(range(1, indent)):
+    lines.append("  " * depth + "}")
   for i in range(len(red.folds)):
     lines.append(f"  partial{i}[tid] = acc{i};")
   lines.extend(
@@ -1451,7 +1457,12 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     lines.append(f"    const {em.ctype(f.a.type)} {f.result.name} = {init}partial{i}[tid];")
     declared.add(f.result.uid)
   _emit_decl_locals(em, plan.after, declared, lines, "    ")
-  em.block(plan.after, lines, 2)
+  epilogue = (
+    [replace(t, atomic="add") if isinstance(t, ir.Store) else t for t in plan.after]
+    if plan.partitions > 1
+    else plan.after
+  )
+  em.block(epilogue, lines, 2)
   lines.extend(("  }", "}"))
   dim = ("c", int(plan.columns.value)) if isinstance(plan.columns, ir.Const) else ("v", plan.columns.name)
   meta = {
@@ -1461,7 +1472,7 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     "tm": 1,
     "tn": 1,
     "threads": threads,
-    "shape": [("c", 1), dim],
+    "shape": [("c", plan.partitions), dim],
     "column_reduce": True,
   }
   written = {s.buf.uid for s in (*red.body, *plan.after) if isinstance(s, ir.Store)}

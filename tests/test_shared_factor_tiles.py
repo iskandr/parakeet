@@ -1,3 +1,5 @@
+import sys
+
 import numpy as np
 import pytest
 
@@ -16,6 +18,7 @@ def dependent(x, a, b):
   return first, first @ b
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
 @pytest.mark.parametrize("fn,expected_groups", [(siblings, 1), (dependent, 0)])
 def test_virtual_column_groups_and_rectangular_tails(monkeypatch, fn, expected_groups):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
@@ -44,6 +47,7 @@ def projected_moments(a, b):
   return np.sum(a * b, axis=(0, 1)), np.sum(b * b, axis=(0, 1))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
 @pytest.mark.parametrize("rows", [3, 0])
 def test_projected_folds_keep_multiple_accumulators_and_column_tails(monkeypatch, rows):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
@@ -95,6 +99,7 @@ def flatten_and_sum(a, b):
   return totals, elements
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
 @pytest.mark.parametrize("rows", [0, 3])
 def test_reshaped_map_shares_projected_fold_input(monkeypatch, rows):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
@@ -145,3 +150,23 @@ def test_packed_tree_rebuilds_views_and_preserves_metadata():
   assert value == np.sum(model["weights"] ** 2) + 6
   np.testing.assert_array_equal(unpack(gradient)["weights"], 2 * model["weights"])
   np.testing.assert_array_equal(unpack(gradient)["other"][0], np.full(2, 3))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
+@pytest.mark.parametrize("rows", [0, 35])
+def test_partitioned_shared_output_traversal(monkeypatch, rows):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def derivative(a, b):
+    z = a * (1 - b * b)
+    return z, z.sum(axis=(0, 1))
+
+  rng = np.random.default_rng(113)
+  a, b = (rng.random((3, rows, 13), dtype=np.float32) for _ in range(2))
+  with par.options(backend="cuda", device_threshold=1):
+    spec = derivative.specialize(a, b)
+    assert any(k.loop.column_reduce and k.loop.column_reduce.partitions > 1 for k in spec.module.kernels)
+    actual = derivative(a, b)
+  for got, ref in zip(actual, derivative.fn(a, b), strict=True):
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)

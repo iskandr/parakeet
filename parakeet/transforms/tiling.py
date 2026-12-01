@@ -685,6 +685,9 @@ def split_gpu_reduce_block(
       s.body[:] = split_gpu_reduce_block(s.body, defs, s.scope, target, store_counts, facts)
     elif isinstance(s, (IndexMap, ForRange, ir.While, ir.ParLoop)):
       s.body[:] = split_gpu_reduce_block(s.body, defs, s.scope, target, store_counts, facts)
+    if isinstance(s, IndexMap) and s.column_reduce is not None:
+      out.append(s)
+      continue
     m = match(s, defs, min_rank=1)
     if m is not None and should_split_gpu_reduce(s, m, defs, target, facts):  # type: ignore[arg-type]
       out.extend(split_gpu_reduce(s, m, defs, owner, target, block_allocs, store_counts, facts))  # type: ignore[arg-type]
@@ -1240,9 +1243,27 @@ def tile_projected_reductions(fn: ir.Function, options) -> None:
   target = getattr(options, "target", None)
   if not options.tiling or "tiling" in getattr(options, "skip", ()) or target is None or target.kind != "cuda":
     return
-  for stmt in ir.walk_stmts(fn.body):
-    if isinstance(stmt, IndexMap):
-      stmt.column_reduce = _column_reduce_plan(stmt)
+  info = BufferInfo.analyze(fn)
+  defs = pure_defs(fn.body)
+
+  def visit(block):
+    allocs = {stmt.var.uid: stmt for stmt in block if isinstance(stmt, Alloc)}
+    for stmt in block:
+      if isinstance(stmt, IndexMap):
+        plan = _column_reduce_plan(stmt)
+        stmt.column_reduce = plan
+        if plan is not None:
+          m = match(stmt, defs, min_rank=1)
+          if m is not None:
+            stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
+            if stores and all(t.index is plan.column_index for t, _ in stores):
+              plan.partitions = 16
+              for t, _ in stores:
+                allocs[t.buf.uid].zero = True
+      for nested in ir.sub_blocks(stmt):
+        visit(nested)
+
+  visit(fn.body)
   _share_projected_traversals(fn)
 
 

@@ -561,6 +561,7 @@ class ColumnReducePlan:
   before: list[Stmt]
   reduce: IndexReduce
   after: list[Stmt]
+  partitions: int = 1
 
 
 @dataclass(eq=False)
