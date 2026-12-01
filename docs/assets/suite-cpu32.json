@@ -9803,16 +9803,16 @@
                     "max_formula_error": 3.4677379726413826e-09,
                     "max_outside_gradient_envelope": 3.412694612146827e-09,
                     "worst_index": [
-                      38,
-                      39
+                      6,
+                      38
                     ],
                     "gradients_at_worst": [
                       1.2499804142862558e-06,
                       1.2527452781796455e-06
                     ],
                     "updates_at_worst": [
-                      -0.0029761902987957,
-                      -0.0029762424528598785
+                      -0.002902567619457841,
+                      -0.0029024987015873194
                     ]
                   }
                 }
@@ -14033,8 +14033,8 @@
                       0
                     ],
                     "gradients_at_worst": [
-                      -0.002537327818572521,
-                      -0.002537327818572521
+                      -0.0025373282842338085,
+                      -0.0025373282842338085
                     ],
                     "updates_at_worst": [
                       0.0029999883845448494,
@@ -17200,7 +17200,7 @@
                     "limit": 1.5198899096723385e-05
                   },
                   "adam": {
-                    "max_formula_error": 3.9073560602342905e-09,
+                    "max_formula_error": 3.757290275348962e-09,
                     "max_outside_gradient_envelope": 3.561081677802558e-09,
                     "worst_index": [
                       55,
@@ -26556,8 +26556,8 @@
                     "max_formula_error": 3.810261098823042e-09,
                     "max_outside_gradient_envelope": 3.7953073244931246e-09,
                     "worst_index": [
-                      43,
-                      106
+                      4,
+                      272
                     ],
                     "gradients_at_worst": [
                       -5.905021680518985e-07,
@@ -36023,7 +36023,7 @@
         "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
         "machine": "x86_64",
         "python": "3.12.16",
-        "cpu_count": 48,
+        "cpu_count": 43,
         "packages": {
           "parakeet": "1.28.12",
           "numpy": "2.5.5",
@@ -36527,7 +36527,7 @@
         "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
         "machine": "x86_64",
         "python": "3.12.16",
-        "cpu_count": 48,
+        "cpu_count": 43,
         "packages": {
           "parakeet": "1.28.12",
           "numpy": "2.5.5",

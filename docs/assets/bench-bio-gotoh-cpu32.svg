@@ -9,18 +9,17 @@
 <rect x="274.0" y="84.0" width="256.0" height="276.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="274.0" y1="84.0" x2="274.0" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
 <text x="274.0" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
-<line x1="312.5" y1="84.0" x2="312.5" y2="360.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="312.5" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
-<line x1="351.1" y1="84.0" x2="351.1" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="351.1" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
-<line x1="402.0" y1="84.0" x2="402.0" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="402.0" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
-<line x1="440.5" y1="84.0" x2="440.5" y2="360.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="440.5" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
-<line x1="479.1" y1="84.0" x2="479.1" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="479.1" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20</text>
-<line x1="530.0" y1="84.0" x2="530.0" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="530.0" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
+<line x1="307.5" y1="84.0" x2="307.5" y2="360.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="341.0" y1="84.0" x2="341.0" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="341.0" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
+<line x1="385.3" y1="84.0" x2="385.3" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="385.3" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
+<line x1="418.7" y1="84.0" x2="418.7" y2="360.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="452.2" y1="84.0" x2="452.2" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="452.2" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20</text>
+<line x1="496.5" y1="84.0" x2="496.5" y2="360.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="496.5" y="378.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
+<line x1="530.0" y1="84.0" x2="530.0" y2="360.0" stroke="#e2e8f0" stroke-width="1"/>
 <text x="402.0" y="396.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <rect x="18" y="87.0" width="242.0" height="18.0" rx="4" fill="#f1f5f9"/>
 <text x="26" y="100.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.03em" fill="#334155">CPU · 32 cores</text>
