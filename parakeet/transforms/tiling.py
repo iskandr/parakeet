@@ -51,7 +51,8 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
-from .analysis import BufferInfo, IndexFacts, buffer_accesses
+from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
+from .contraction_layout import match_matrix_unit_plan
 from .lowering import Loops, identity, outer_expr, pure_defs, row_major_index
 
 UNROLL_I = 2
@@ -1488,10 +1489,83 @@ def tiled(
   return out
 
 
+def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations):
+  """Trade an intermediate for a library contraction and a parallel pointwise map.
+
+  The extra write and read cost eight bytes per output. A long float32
+  contraction can amortize that traffic and an extra launch. Keep short
+  folds, indirect inputs and potentially observable stores inside the tile.
+  """
+  if len(m.extent) != 1 or len(m.reduce.folds) != 1 or facts is None:
+    return None
+  depth = facts.dim_info(m.extent[0])[0].lo
+  elements = math.prod(facts.dim_info(d)[0].lo for d in s.shape)
+  if depth < 256 or elements < 65536:
+    return None
+  stores = [t for t in m.after if isinstance(t, Store)]
+  if len(stores) != 1 or stores[0].atomic is not None or stores[0].buf.uid not in allocations:
+    return None
+  fold = m.reduce.folds[0]
+  if isinstance(stores[0].value, Var) and stores[0].value.uid == fold.result.uid:
+    return None
+  if any(not isinstance(t, (Assign, Store, ir.Comment)) for t in (*m.before, *m.after)):
+    return None
+  if any(not is_pure_expr(e) for t in (*m.before, *m.after) for e in ir.stmt_exprs(t)):
+    return None
+  reads, _ = buffer_accesses([s])
+  if stores[0].buf.uid in reads:
+    return None
+  plan = extract_shared_tile_plan(s, m, s.shape, m.extent, target=target)
+  if plan is None or plan.pre_checks or match_matrix_unit_plan(plan) is None:
+    return None
+  # Transformed, indirect or combined stage loads need the custom tile.
+  for stage in plan.stages:
+    stage_defs = {t.var.uid: t.value for t in stage.body if isinstance(t, Assign)}
+    value = stage.value
+    while isinstance(value, Var) and value.uid in stage_defs:
+      value = stage_defs[value.uid]
+    if not isinstance(value, Load):
+      return None
+  scope = Scope("loop", owner)
+  temp = Var("contraction_values", BufType(fold.result.type))
+  owner.owned.append(temp)
+  pos = row_major_index(s.index, s.shape)
+  pure = IndexMap(
+    s.shape,
+    s.index,
+    [*m.before, m.reduce, Store(temp, pos, fold.result), ir.ReleaseScope(s.scope)],
+    s.scope,
+    parallel=True,
+    loc=s.loc,
+  )
+  shape = match(pure, defs)
+  assert shape is not None
+  indices = tuple(Var("post_i", I) for _ in s.index)
+  subst = {i.uid: j for i, j in zip(s.index, indices, strict=True)}
+  subst[fold.result.uid] = Load(temp, row_major_index(indices, s.shape))
+  clone = Cloner(subst, scope)
+  body = clone.block([*m.before, *m.after])
+  post = IndexMap(s.shape, indices, [*body, ir.ReleaseScope(scope)], scope, parallel=True, loc=s.loc)
+  return [
+    Alloc(temp, iprod(s.shape)),
+    *tiled(pure, shape, defs, owner, tile_bytes, target, facts),
+    post,
+    ir.Release(temp),
+  ]
+
+
 def tile_block(
   block: list, defs: dict[int, Expr], owner: Scope, tile_bytes: int, target=None, facts: IndexFacts | None = None
 ) -> list:
   out: list = []
+  # A root copied into a differently named pointer may be read indirectly.
+  # Restrict reordering to fresh unaliased stores in the current block.
+  aliases = {
+    t.value.uid
+    for t in ir.walk_stmts(block)
+    if isinstance(t, Assign) and isinstance(t.var.type, BufType) and isinstance(t.value, Var)
+  }
+  allocations = {t.var.uid for t in block if isinstance(t, Alloc)} - aliases
   for s in block:
     if isinstance(s, If):
       s.then[:] = tile_block(s.then, defs, owner, tile_bytes, target, facts)
@@ -1511,7 +1585,10 @@ def tile_block(
           s.warp_reduce = wp
       out.append(s)
     else:
-      out.extend(tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
+      separate = None
+      if target is not None and target.kind == "cuda" and target.tensor_cores:
+        separate = split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations)
+      out.extend(separate if separate is not None else tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
   return out
 
 

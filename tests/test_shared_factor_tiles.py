@@ -223,3 +223,27 @@ def test_bound_dimensions_are_isolated_from_polymorphic_calls():
     np.testing.assert_array_equal(last_column(a), expected)
     a[:, -1] += 3
     np.testing.assert_array_equal(view(), expected + 3)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
+def test_dense_epilogue_schedule_depends_on_work(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def post(x, w, b):
+    return np.tanh(x @ w + b)
+
+  with par.options(backend="cuda", device_threshold=1, tensor_cores=True, verify=True):
+    for size, expected in ((8, False), (256, True)):
+      x = np.ones((size, size), np.float32)
+      w = x.copy()
+      b = x[0].copy()
+      bound = post.bind(x, w, b)
+      spec = next(c.cell_contents for c in bound.__closure__ if isinstance(c.cell_contents, par.api.Specialization))
+      split = any(
+        isinstance(t, ir.Alloc) and t.var.name.startswith("contraction_values")
+        for t in ir.walk_stmts(spec.function.body)
+      )
+      assert split is expected
+      if size == 8:
+        np.testing.assert_allclose(bound(), np.tanh(x @ w + b))
