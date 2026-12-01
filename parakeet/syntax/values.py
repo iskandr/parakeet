@@ -44,7 +44,7 @@ class ArrayVal:
 
   __slots__ = (
         "elt", "shape", "buf", "offset", "strides", "fn", "roots", "cost", "contig",
-        "depth", "epoch", "block", "origin", "uses", "reads", "inj", "base",
+        "depth", "epoch", "block", "origin", "uses", "reads", "inj", "base", "flat_fn",
     )  # fmt: skip
 
   def __init__(
@@ -67,6 +67,7 @@ class ArrayVal:
     self.offset = offset
     self.strides = None if strides is None else tuple(strides)
     self.fn = fn
+    self.flat_fn: Callable[[Expr], Expr] | None = None
     self.roots = roots  # None means "could alias anything"
     self.cost = cost
     self.contig = contig

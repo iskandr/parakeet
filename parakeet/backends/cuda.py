@@ -31,10 +31,12 @@ from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, PkCuKDesc, try_load_native_cuda_rt
 from .device import (
+  BoundPins,
   DeviceArray,
   DeviceBase,
   DevicePlanner,
   KernelPlan,
+  NativeDeviceBuffer,
   _Resident,
   ctype_of,
   make_runtime_error,
@@ -43,7 +45,12 @@ from .device import (
 )
 from .monoidal_gpu import generate_monoidal_gpu_kernel
 from .ptx import bundle_ptx_module, emit_ptx_entry_body, verify_ptx
-from .tiled_gpu import BLOCK_THREADS, generate_tiled_gpu_kernel, generate_warp_reduce_cuda_kernel
+from .tiled_gpu import (
+  BLOCK_THREADS,
+  generate_column_reduce_cuda_kernel,
+  generate_tiled_gpu_kernel,
+  generate_warp_reduce_cuda_kernel,
+)
 
 BLOCK = 256
 
@@ -108,6 +115,25 @@ PRELUDE = (
   + runtime_c.HELPERS_RNG
   + runtime_c.HELPERS_RNG_F64
   + r"""
+/* Dynamic extents commonly fit in 32 bits. Keep signed Python floor
+   semantics for negative values and the entire 64-bit domain. */
+PK_INLINE int64_t pk_cuda_floordiv(int64_t a, int64_t b) {
+  if (b > 0) {
+    uint64_t d = (uint64_t)b;
+    if ((d & (d - 1)) == 0) return a >> pk_ctz_u64(d);
+    if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a / (uint32_t)d;
+  }
+  return pk_floordiv_int64(a, b);
+}
+PK_INLINE int64_t pk_cuda_mod(int64_t a, int64_t b) {
+  if (b > 0) {
+    uint64_t d = (uint64_t)b;
+    if ((d & (d - 1)) == 0) return (int64_t)((uint64_t)a & (d - 1));
+    if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a % (uint32_t)d;
+  }
+  return pk_mod_int64(a, b);
+}
+
 __device__ void pk_fail(int* flag, long long* info, int id, long long a0, long long a1, long long a2, long long a3) {
   if (atomicCAS(flag, 0, id + 1) == 0) {
     info[0] = a0; info[1] = a1; info[2] = a2; info[3] = a3;
@@ -449,6 +475,11 @@ class CudaEmitter(CFamilyEmitter):
   def ctype(self, t: ScalarType) -> str:
     return _CUDA_TYPES[t.name]
 
+  def int_prim(self, op, a, t, ct):
+    if op in ("floordiv", "mod") and t.name == "int64":
+      return f"pk_cuda_{op}({a[0]}, {a[1]})"
+    return super().int_prim(op, a, t, ct)
+
   def int_literal(self, v: int, t: ScalarType) -> str:
     if t.name == "int64":
       if v == -(2**63):
@@ -502,6 +533,8 @@ class CudaPlanner(DevicePlanner):
       mon_plan = generate_monoidal_gpu_kernel(loop, free, "cuda", em, PRELUDE, profile=self.profile)
       if mon_plan is not None:
         return mon_plan
+    if loop.column_reduce is not None:
+      return generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE)
     if loop.warp_reduce is not None:
       wr_plan = generate_warp_reduce_cuda_kernel(loop, free, em, PRELUDE)
       if wr_plan is not None:
@@ -1453,6 +1486,19 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
           d.split_k_dim_is_var = 1
           d.split_k_dim_val = int(getattr(cls, k_val).offset)
         d.split_k_out_buf = int(sk_meta["out_buf_idx"])
+      dense = tiled_meta.get("dense_gemm")
+      if dense is not None:
+        operands, layouts = dense
+        d.dense_gemm = 1
+        for operand, (buf_idx, layout) in enumerate(zip(operands, layouts, strict=True)):
+          d.gemm_bufs[operand] = buf_idx
+          for component, (kind, value) in enumerate(layout):
+            slot = (MAX_TILED_DIMS + 1) * operand + component
+            scale, factors = (1, (value,)) if kind == "v" else value if kind == "product" else (value, ())
+            d.gemm_layout[slot] = scale
+            d.gemm_dynamic[slot] = len(factors)
+            for j, name in enumerate(factors):
+              d.gemm_factors[slot][j] = getattr(cls, name).offset
       variants = tiled_meta.get("variants", ())
       nv = 0
       for v in variants[:MAX_VARIANTS]:
@@ -1512,6 +1558,8 @@ class CudaDevice(DeviceBase):
     self.graph_launches = 0
     self.graph_param_updates = 0
     self.splitk_lockfree_launches = 0
+    self.vendor_calls = 0
+    self.lt_calls = 0
     self._last_phase1_stats = (0, 0, 0, 0)
     super().__init__()
     self._py_callback_addr = self.callback_address
@@ -1567,8 +1615,11 @@ class CudaDevice(DeviceBase):
           int(err_infos.data.ptr),
           self._err_cap,
         )
-        key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
-        call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
+        if isinstance(pinned, BoundPins):
+          call_key = pinned.graph_key
+        else:
+          key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
+          call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
         graph_env = os.environ.get("PARAKEET_CUDA_GRAPHS", "1").strip().lower()
         graph_enabled = (
           1 if (getattr(spec.module, "graph_safe", False) and graph_env not in ("", "0", "false", "no")) else 0
@@ -1576,10 +1627,14 @@ class CudaDevice(DeviceBase):
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
         lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         pin_das = []
-        if pinned:
+        if isinstance(pinned, BoundPins) and pinned:
+          pin_das = pinned.arrays
+          lib.pk_cu_add_pinned_batch(pinned.native_addresses(), bytes(da._dirty for da in pin_das), len(pin_das))
+        elif pinned:
           for pin_idx, (da, _writes) in enumerate(pinned):
-            dev_buf = da.ensure_device()
-            lib.pk_cu_add_pinned(da._addr, int(dev_buf.data.ptr), da._nbytes, pin_idx, 1 if da._dirty else 0)
+            buf = da._dev_buf
+            ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
+            lib.pk_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
             pin_das.append(da)
         self._state.native_token = token
         self._state.native_pinned = pin_das
@@ -1591,25 +1646,15 @@ class CudaDevice(DeviceBase):
       if arr.flags.c_contiguous:
         addr = arr.ctypes.data
         nbytes = arr.nbytes
-        out_dptr = ctypes.c_uint64(0)
-        out_cap = ctypes.c_int64(0)
-        out_dirty = ctypes.c_int32(0)
-        owner_ctx = ctypes.c_void_p()
-        generation = ctypes.c_uint64()
-        if self._native.lib.pk_cu_take_output(
-          addr,
-          nbytes,
-          ctypes.byref(out_dptr),
-          ctypes.byref(out_cap),
-          ctypes.byref(out_dirty),
-          ctypes.byref(owner_ctx),
-          ctypes.byref(generation),
-        ):
-          cp = self.driver.cp
-          owner = self._native.make_owner(out_dptr.value, out_cap.value, owner_ctx.value, generation.value)
-          mem = cp.cuda.UnownedMemory(out_dptr.value, out_cap.value, owner)
-          dev_buf = cp.ndarray((nbytes,), dtype=np.uint8, memptr=cp.cuda.MemoryPointer(mem, 0))
-          return DeviceArray(arr, self, dev_buf, dirty=bool(out_dirty.value))
+        output = getattr(self._state, "output_descriptor", None)
+        if output is None:
+          fields = ctypes.c_uint64(), ctypes.c_int64(), ctypes.c_int32(), ctypes.c_void_p(), ctypes.c_uint64()
+          output = self._state.output_descriptor = fields, tuple(ctypes.byref(v) for v in fields)
+        fields, args = output
+        if self._native.lib.pk_cu_take_output(addr, nbytes, *args):
+          dptr, cap, dirty, ctx, generation = fields
+          owner = self._native.make_owner(dptr.value, cap.value, ctx.value, generation.value)
+          return DeviceArray(arr, self, owner, dirty=bool(dirty.value))
     return super().promote(arr)
 
   def end_call(self, token):
@@ -1629,6 +1674,8 @@ class CudaDevice(DeviceBase):
       )
       p1_stats = (ctypes.c_int64 * 4)()
       self._native.lib.pk_cu_get_phase1_stats(p1_stats)
+      self.vendor_calls += self._native.lib.pk_cu_vendor_calls()
+      self.lt_calls += self._native.lib.pk_cu_lt_calls()
       self.arena_hits += int(p1_stats[0])
       self.graph_launches += int(p1_stats[1])
       self.graph_param_updates += int(p1_stats[2])

@@ -1748,9 +1748,13 @@ def fuse_reduce_maps(a: IndexMap, b: IndexMap, facts: IndexFacts, allocs: set[in
     return False
   a_reads, a_writes = buffer_accesses(a.body)
   b_reads, b_writes = buffer_accesses(b.body)
-  if buffers_may_alias(a_writes, b_reads | b_writes, allocs) or buffers_may_alias(b_writes, a_reads | a_writes, allocs):
-    return False
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
+  if buffers_may_alias(a_writes, b_reads | b_writes, allocs) or buffers_may_alias(b_writes, a_reads | a_writes, allocs):
+    # Keep the write-through producer substitution for temporary arrays. When
+    # caller-owned state changes, same-lane dependences preserve per-element
+    # program order and need no global barrier between the traversals.
+    if (a_writes | b_writes) <= local_allocs or not _lane_local_conflicts(a, b, facts, allocs):
+      return False
   if any(isinstance(t, ir.Check) for t in ir.walk_stmts(b.body)) and any(u not in local_allocs for u in a_writes):
     return False
   if any(isinstance(t, (ir.Store, ir.IndexScatter)) for t in (*ir.walk_stmts(a_pre), *ir.walk_stmts(b_pre))):
@@ -1772,6 +1776,50 @@ def fuse_reduce_maps(a: IndexMap, b: IndexMap, facts: IndexFacts, allocs: set[in
   return True
 
 
+def _lane_accesses(m, facts):
+  """Map reads/writes to a unit-stride row-major lane plus an invariant base."""
+  if not m.parallel or m.ordered or m.scope.owned or not m.shape:
+    return None
+  local = facts.fork()
+  linear = m.index[0]
+  for idx, dim in zip(m.index[1:], m.shape[1:]):
+    linear = ops.iadd(ops.imul(linear, dim), idx)
+  lane = local.affine(linear)
+  locals_ = set(defined(m.body)) | {i.uid for i in m.index}
+  accesses = []
+  for stmt in m.body:
+    if isinstance(stmt, ir.ReleaseScope) and stmt.scope is m.scope:
+      continue
+    if not isinstance(stmt, (Assign, ir.Store)) or isinstance(stmt, Assign) and isinstance(stmt.var.type, ir.BufType):
+      return None
+    if isinstance(stmt, Assign):
+      local.record_stmt(stmt)
+    for expr in ir.stmt_exprs(stmt):
+      for node in ir.walk_expr(expr):
+        if isinstance(node, ir.RtCall) and not node.pure:
+          return None
+        if isinstance(node, ir.Load):
+          accesses.append((node.buf.uid, False, local.affine(node.index).add(lane, -1)))
+    if isinstance(stmt, ir.Store):
+      accesses.append((stmt.buf.uid, True, local.affine(stmt.index).add(lane, -1)))
+  return [
+    (uid, write, base if all(f[0] == "v" and f[1] not in locals_ for mon, _ in base.terms for f in mon) else None)
+    for uid, write, base in accesses
+  ]
+
+
+def _lane_local_conflicts(a, b, facts, allocs):
+  left, right = _lane_accesses(a, facts), _lane_accesses(b, facts)
+  if left is None or right is None:
+    return False
+  for u, write_u, base_u in left:
+    for v, write_v, base_v in right:
+      if (write_u or write_v) and buffers_may_alias({u}, {v}, allocs):
+        if u != v or base_u is None or base_u != base_v:
+          return False
+  return True
+
+
 def compatible_maps(
   a: IndexMap, b: IndexMap, defs: dict[int, Expr] | IndexFacts, allocs: set[int] | BufferInfo
 ) -> bool:
@@ -1785,9 +1833,13 @@ def compatible_maps(
     return False
   a_reads, a_writes = buffer_accesses(a.body)
   b_reads, b_writes = buffer_accesses(b.body)
-  if buffers_may_alias(a_writes, b_reads | b_writes, allocs) or buffers_may_alias(b_writes, a_reads | a_writes, allocs):
-    return False
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
+  if buffers_may_alias(a_writes, b_reads | b_writes, allocs) or buffers_may_alias(b_writes, a_reads | a_writes, allocs):
+    # Keep the write-through producer substitution for temporary arrays. When
+    # caller-owned state changes, same-lane dependences preserve per-element
+    # program order and need no global barrier between the traversals.
+    if (a_writes | b_writes) <= local_allocs or not _lane_local_conflicts(a, b, facts, allocs):
+      return False
   # Preserve exact state on exception: do not hoist a check past a write to an input array
   if any(isinstance(t, ir.Check) for t in ir.walk_stmts(b.body)) and any(u not in local_allocs for u in a_writes):
     return False
@@ -2250,6 +2302,13 @@ def _flatten_contiguous_map(m: IndexMap, flat_var: Var, facts: IndexFacts) -> li
     for t in ir.walk_stmts(body)
   ):
     return None
+  if any(
+    isinstance(node, ir.RtCall) and not node.pure
+    for stmt in ir.walk_stmts(body)
+    for expr in ir.stmt_exprs(stmt)
+    for node in ir.walk_expr(expr)
+  ):
+    return None
   if len(m.shape) == 1:
     cl = Cloner({m.index[0].uid: flat_var})
     for v in defined(body).values():
@@ -2331,6 +2390,15 @@ def _flatten_contiguous_map(m: IndexMap, flat_var: Var, facts: IndexFacts) -> li
   return new_body
 
 
+def _shape_equality(check):
+  return (
+    isinstance(check, ir.Check)
+    and isinstance(check.cond, ir.Prim)
+    and check.cond.op == "eq"
+    and all(isinstance(e, (Var, Const)) and e.type.kind in "iu" for e in check.cond.args)
+  )
+
+
 def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_maps: int = 8, max_bufs: int = 64) -> list:
   """Horizontally batch independent pure contiguous GPU ``IndexMap``s of
   arbitrary shapes into one flat disjoint-union ``IndexMap`` using a balanced
@@ -2356,6 +2424,8 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
     if _flatten_contiguous_map(s, probe_v, walk_facts) is None:
       out.append(s)
       continue
+    group_start = k - 1
+    guarded = False
     s_reads, s_writes = buffer_accesses(s.body)
     group: list[IndexMap] = [s]
     group_bufs: set[int] = s_reads | s_writes
@@ -2371,6 +2441,7 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
       step_sink: list[ir.Stmt] = []
       step_facts = walk_facts.fork()
       blocked = group_defs | group_writes
+      needs_guard = False
       while j < len(block):
         t = block[j]
         if isinstance(t, ir.Comment):
@@ -2385,6 +2456,12 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
           and (group_writes <= binfo.local_allocs)
           and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
         ):
+          step_facts.record_stmt(t)
+          step_hoist.append(t)
+        elif _shape_equality(t) and not uses([t], blocked):
+          # In the normal case equality guards are immutable shape comparisons.
+          # A failed guard must still observe every earlier external mutation.
+          needs_guard = True
           step_facts.record_stmt(t)
           step_hoist.append(t)
         elif (
@@ -2405,6 +2482,16 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
         break
       if _flatten_contiguous_map(nxt, probe_v, step_facts) is None:
         break
+      if guarded or needs_guard:
+        if (
+          sunk_stmts
+          or step_sink
+          or any(not isinstance(v, (ir.Check, ir.Comment)) for v in (*hoisted_stmts, *step_hoist))
+        ):
+          break
+        if any(isinstance(v, ir.Check) and not _shape_equality(v) for v in (*hoisted_stmts, *step_hoist)):
+          break
+        guarded = True
       hoisted_stmts.extend(step_hoist)
       sunk_stmts.extend(step_sink)
       walk_facts = step_facts
@@ -2419,7 +2506,9 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
       continue
 
     # Emit hoisted allocations/scalars, prefix-sum offsets, and balanced binary dispatch map
-    out.extend(hoisted_stmts)
+    fast_start = len(out)
+    if not guarded:
+      out.extend(hoisted_stmts)
     offs: list[Var] = []
     cur_off: Expr = Const(0, ops.I)
     for gi, gm in enumerate(group):
@@ -2445,6 +2534,12 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
     b_scope = ir.Scope("loop")
     b_body = _emit_tree(0, len(group)) + [ir.ReleaseScope(b_scope)]
     out.append(IndexMap((total_v,), (tid,), b_body, b_scope, False, True, group[0].loc))
+    if guarded:
+      cond = Const(True, Bool)
+      for check in hoisted_stmts:
+        if isinstance(check, ir.Check):
+          cond = ops.land(cond, check.cond)
+      out[fast_start:] = [ir.If(cond, out[fast_start:], block[group_start:k])]
     out.extend(sunk_stmts)
   return out
 

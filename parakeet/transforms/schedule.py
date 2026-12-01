@@ -111,6 +111,42 @@ def _decide_general(
   return OpSchedule(axes, dispatch, "gpu_grid" if is_gpu else "cpu_threads")
 
 
+def _coalesce_map(s, facts):
+  """Choose a contiguous lane axis when it benefits all accesses of an independent map."""
+  if len(s.index) < 2 or s.warp_reduce is not None or s.column_reduce is not None:
+    return False
+  addresses = []
+  for stmt in s.body:
+    if not isinstance(stmt, (ir.Assign, ir.Store, ir.Comment, ir.ReleaseScope)):
+      return False
+    if isinstance(stmt, ir.Store):
+      if stmt.atomic:
+        return False
+      addresses.append(stmt.index)
+    for expr in ir.stmt_exprs(stmt):
+      for e in ir.walk_expr(expr):
+        if isinstance(e, ir.RtCall):
+          return False
+        if isinstance(e, ir.Load):
+          addresses.append(e.index)
+
+  # Adjacent lanes may broadcast a read or traverse it in either direction.
+  # Keep source order on ties and when accesses disagree about the fast axis.
+  def contiguous(axis):
+    return all(facts.axis_stride(addr, axis) in (-1, 0, 1) for addr in addresses)
+
+  if not addresses or contiguous(s.index[-1]):
+    return False
+  for k in reversed(range(len(s.index) - 1)):
+    if isinstance(s.shape[k], ir.Const) and s.shape[k].value < 8:
+      continue
+    if contiguous(s.index[k]) and any(facts.axis_stride(addr, s.index[k]) in (-1, 1) for addr in addresses):
+      s.shape = (*s.shape[:k], *s.shape[k + 1 :], s.shape[k])
+      s.index = (*s.index[:k], *s.index[k + 1 :], s.index[k])
+      return True
+  return False
+
+
 def _schedule_stmt(
   s: ir.Stmt,
   *,
@@ -139,6 +175,8 @@ def _schedule_stmt(
         in_parallel=in_parallel,
         enclosing=enclosing,
       )
+    if sched.dispatch == AxisBinding.GPU_GRID and _coalesce_map(s, facts):
+      sched = OpSchedule(sched.axes, sched.dispatch, "gpu_coalesced")
     s.schedule = sched
     s.parallel = sched.is_parallel
     child_in_par = in_parallel or sched.is_parallel

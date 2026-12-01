@@ -403,8 +403,12 @@ class HostEmitter(CFamilyEmitter):
         s.warp_reduce.epilogue is not None,
         s.warp_reduce.dim_hints,
       )
+    column_key = None
+    if s.column_reduce is not None:
+      cp = s.column_reduce
+      column_key = expr_key(cp.columns), tuple(expr_key(d) for d in cp.reduce.shape)
     free_types = tuple(v.type for v in free)
-    return (s.kind, free_types, body_key, owned_key, shared_key, monoid_key, warp_key), free
+    return (s.kind, free_types, body_key, owned_key, shared_key, monoid_key, warp_key, column_key), free
 
   def par_loop(self, s: ir.ParLoop, out: list[str], indent: int) -> None:
     pad = "  " * indent

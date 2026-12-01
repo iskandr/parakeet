@@ -504,6 +504,19 @@ class IndexFacts:
         return self.affine(e.args[0], budget - 1).mul(self.affine(e.args[1], budget - 1))
     return AffineExpr.factor(("o", self._struct_key(e, budget)))
 
+  def axis_stride(self, index: Expr, axis: Var) -> int | None:
+    """Constant change in an address for a unit step along an iteration axis."""
+    coefficient = 0
+    factor = ("v", axis.uid)
+    for term, scale in self.affine(index).terms:
+      if any(k == "o" and _key_mentions_uid(payload, axis.uid) for k, payload in term):
+        return None
+      if factor in term:
+        if term != (factor,):
+          return None
+        coefficient += scale
+    return coefficient
+
   def _struct_key(self, e: Expr, budget: int = 20) -> object:
     if isinstance(e, Var):
       self.vars_by_uid[e.uid] = e
@@ -824,13 +837,14 @@ class BufferInfo:
   local_allocs: set[int] = field(default_factory=set)
   root_alloc: dict[int, int] = field(default_factory=dict)
   readonly_params: set[int] = field(default_factory=set)
+  disjoint_params: set[int] = field(default_factory=set)
   escapes: set[int] = field(default_factory=set)
   store_counts: dict[int, int] = field(default_factory=dict)
   readers: dict[int, int] = field(default_factory=dict)
 
   @classmethod
   def analyze(cls, fn: ir.Function) -> BufferInfo:
-    info = cls()
+    info = cls(disjoint_params=fn.disjoint_params)
     for p in fn.params:
       if isinstance(p, ir.ArrayParam) and not p.writes:
         info.readonly_params.add(p.buf.uid)
@@ -911,7 +925,7 @@ class BufferInfo:
       return True
     ext1 = [u for u in r1 if u not in self.local_allocs]
     ext2 = [u for u in r2 if u not in self.local_allocs]
-    return bool(ext1 and ext2)
+    return bool(ext1 and ext2) and any(u not in self.disjoint_params for u in (*ext1, *ext2))
 
 
 # ---------------------------------------------------------------------------

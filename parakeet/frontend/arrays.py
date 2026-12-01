@@ -94,7 +94,11 @@ class ArrayMixin:
     if a & b:
       return True
     # two different inputs may overlap in the caller's memory
-    return any(r.scope is None for r in a) and any(r.scope is None for r in b)
+    external_a = [r for r in a if r.scope is None]
+    external_b = [r for r in b if r.scope is None]
+    return bool(external_a and external_b) and any(
+      r.param is None or not r.param.disjoint for r in (*external_a, *external_b)
+    )
 
   def record_store(self, arr: ArrayVal) -> None:
     roots = self.get_roots(arr)
@@ -192,6 +196,12 @@ class ArrayMixin:
       return Load(arr.buf, self.index_expr(arr, idx))
     return arr.fn(tuple(idx))
 
+  def flat_elem(self, arr: ArrayVal, offset: Expr) -> Expr:
+    """Read a C-order logical offset when the producer has a flat access path."""
+    if arr.buf is not None and arr.contig:
+      return Load(arr.buf, iadd(arr.offset, offset))
+    return arr.flat_fn(offset)
+
   # ------------------------------------------------------------- consumption
 
   def conflict(self, arr: ArrayVal, why: str = "") -> None:
@@ -285,6 +295,7 @@ class ArrayMixin:
     if tape is not None and not tape.muted:
       source = tape.detach(self, arr)  # the tape knows this array as a delayed value: keep that apart
     out = self.materialize(source)
+    arr.flat_fn = None
     arr.buf, arr.offset, arr.strides = out.buf, out.offset, out.strides
     arr.shape, arr.roots, arr.contig, arr.fn, arr.reads = out.shape, out.roots, True, None, None
     arr.inj = True
@@ -647,6 +658,36 @@ class ArrayMixin:
     """1-d C-order view of ``arr`` (copying only if it is strided)."""
     return self.reshape(arr, (self.tmp(iprod(arr.shape), "size"),), checked=True)
 
+  def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...]):
+    """Prove that a reshaped block of adjacent axes has an affine address.
+
+    Unchanged leading and trailing dimensions may have arbitrary strides.
+    Within the block, increasing the last logical index must advance by a
+    constant physical stride, including across each old axis boundary.
+    """
+    left = 0
+    while left < min(arr.rank, len(shape)) and self.dim_equal(arr.shape[left], shape[left]):
+      left += 1
+    old_end, new_end = arr.rank, len(shape)
+    while min(old_end, new_end) > left and self.dim_equal(arr.shape[old_end - 1], shape[new_end - 1]):
+      old_end -= 1
+      new_end -= 1
+    step, expected = ONE, None
+    for axis in reversed(range(left, old_end)):
+      dim = arr.shape[axis]
+      if isinstance(dim, Const) and dim.value == 1:
+        continue
+      stride = arr.strides[axis]
+      if expected is None:
+        step = stride
+      else:
+        actual = self.pure_defs.get(stride.uid, stride) if isinstance(stride, Var) else stride
+        if not self.dim_equal(stride, expected) and not same(actual, expected):
+          return None
+      expected = imul(stride, dim)
+    middle = self.c_strides(shape[left:new_end])
+    return (*arr.strides[:left], *(self.tmp(imul(s, step), "stride") for s in middle), *arr.strides[old_end:])
+
   def reshape(self, arr: ArrayVal, shape: Sequence[Expr], checked: bool = False) -> ArrayVal:
     shape = list(shape)
     arr = self.settle(arr)
@@ -688,35 +729,43 @@ class ArrayMixin:
     shape_t = tuple(self.tmp(d, "dim") for d in shape)
     if len(shape_t) == arr.rank and all(self.dim_equal(a, b) for a, b in zip(shape_t, arr.shape)):
       return arr
-    if arr.buf is not None and not arr.contig and self.tape is not None and not self.tape.muted:
-      if self.tape.is_active(self, arr):
-        arr = self.materialize(arr)  # then the reshaped array is a view again
-    if arr.buf is not None and arr.contig:
-      out = ArrayVal(
-                arr.elt, shape_t, buf=arr.buf, offset=arr.offset,
-                strides=self.c_strides(shape_t), roots=arr.roots, contig=True,
-            )  # fmt: skip
-      out.inj = arr.inj
-      return out
-    if arr.rank <= 1 and len(shape_t) >= 1 and arr.buf is not None:
-      # a strided 1-d (or 0-d) source: scale the C strides of the new shape
-      base = arr.strides[0] if arr.rank == 1 else ZERO
-      strides = tuple(self.tmp(imul(s, base), "stride") for s in self.c_strides(shape_t))
-      return ArrayVal(arr.elt, shape_t, buf=arr.buf, offset=arr.offset, strides=strides, roots=arr.roots)
+    if arr.buf is not None:
+      strides = self.c_strides(shape_t) if arr.contig else self.reshape_view_strides(arr, shape_t)
+      if strides is None and self.tape is not None and not self.tape.muted and self.tape.is_active(self, arr):
+        arr = self.materialize(arr)
+        strides = self.c_strides(shape_t)
+      if strides is not None:
+        out = ArrayVal(
+          arr.elt, shape_t, buf=arr.buf, offset=arr.offset, strides=strides, roots=arr.roots, contig=arr.contig
+        )
+        out.inj = arr.inj
+        return out
     # general case: index arithmetic over the source (copies when stored into)
     self.consume(arr)
     src_shape = arr.shape
+    flat_access = arr.flat_fn is not None
     new_strides = self.c_strides(shape_t)
 
     def fn(idx):
       flat: Expr = ZERO
       for i, s in zip(idx, new_strides):
         flat = iadd(flat, imul(i, s))
-      return self.elem(arr, self.unravel(self.tmp(flat, "flat"), src_shape)) if src_shape else self.elem(arr, ())
+      flat = self.tmp(flat, "flat")
+      if flat_access:
+        return self.flat_elem(arr, flat)
+      return self.elem(arr, self.unravel(flat, src_shape)) if src_shape else self.elem(arr, ())
 
-    return self.delayed(
-      arr.elt, shape_t, fn, roots=self.get_roots(arr), cost=arr.cost + 2 * arr.rank, origin=arr.origin
+    out = self.delayed(
+      arr.elt,
+      shape_t,
+      fn,
+      roots=self.get_roots(arr),
+      cost=arr.cost + (0 if flat_access else 2 * arr.rank),
+      origin=arr.origin,
     )
+    if out.buf is None and flat_access:
+      out.flat_fn = lambda offset: self.flat_elem(arr, offset)
+    return out
 
   # ------------------------------------------------------------ broadcasting
 
@@ -838,7 +887,12 @@ class ArrayMixin:
     def at(idx):
       return fn(*[self.elem(a, idx) if isinstance(a, ArrayVal) else a for a in adapted])
 
-    return self.delayed(elt, shape, at, roots=roots, cost=total_cost, reads=None if reads is None else tuple(reads))
+    out = self.delayed(elt, shape, at, roots=roots, cost=total_cost, reads=None if reads is None else tuple(reads))
+    if out.buf is None and all(a.contig or a.flat_fn is not None for a in adapted if isinstance(a, ArrayVal)):
+      # Broadcast and strided views retain their coordinate accessors. For a
+      # contiguous pointwise expression every leaf has the same logical offset.
+      out.flat_fn = lambda offset: fn(*[self.flat_elem(a, offset) if isinstance(a, ArrayVal) else a for a in adapted])
+    return out
 
   def cast_array(self, arr: ArrayVal, elt: ScalarType) -> ArrayVal:
     elt = elt.strong
@@ -923,6 +977,8 @@ class ArrayMixin:
       else:
         neg = Const(-1, I)
         start = isub(dim, 1) if sl.start is None else self._slice_bound(sl.start, dim, neg, False)
+        if sl.start is None and sl.stop is None and step.value == -1:
+          return self.tmp(start, "start"), step, dim
         stop = neg if sl.stop is None else self._slice_bound(sl.stop, dim, neg, False)
         span = idiv(iadd(isub(start, stop), -step.value - 1), -step.value)
         length = self.tmp(imax(span, 0), "len")

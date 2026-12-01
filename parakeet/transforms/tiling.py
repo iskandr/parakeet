@@ -29,6 +29,7 @@ every loaded value.
 from __future__ import annotations
 
 import math
+from collections import Counter
 
 from ..ndtypes import Bool, BufType
 from ..syntax import ir, ops
@@ -50,7 +51,8 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
-from .analysis import IndexFacts
+from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
+from .contraction_layout import match_matrix_unit_plan
 from .lowering import Loops, identity, outer_expr, pure_defs, row_major_index
 
 UNROLL_I = 2
@@ -82,7 +84,15 @@ def match(s: ir.Stmt, defs: dict[int, Expr], min_rank: int = 2) -> Shape | None:
     return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   where = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
-  if len(where) != 1 or not all(isinstance(t, STRAIGHT) for k, t in enumerate(body) if k != where[0]):
+
+  def store_choice(t):
+    return isinstance(t, Store) or (
+      isinstance(t, If) and len(t.then) == len(t.orelse) == 1 and store_choice(t.then[0]) and store_choice(t.orelse[0])
+    )
+
+  if len(where) != 1 or not all(
+    isinstance(t, STRAIGHT) or (k > where[0] and store_choice(t)) for k, t in enumerate(body) if k != where[0]
+  ):
     return None
   red = body[where[0]]
   if red.where is not None:
@@ -676,6 +686,9 @@ def split_gpu_reduce_block(
       s.body[:] = split_gpu_reduce_block(s.body, defs, s.scope, target, store_counts, facts)
     elif isinstance(s, (IndexMap, ForRange, ir.While, ir.ParLoop)):
       s.body[:] = split_gpu_reduce_block(s.body, defs, s.scope, target, store_counts, facts)
+    if isinstance(s, IndexMap) and s.column_reduce is not None:
+      out.append(s)
+      continue
     m = match(s, defs, min_rank=1)
     if m is not None and should_split_gpu_reduce(s, m, defs, target, facts):  # type: ignore[arg-type]
       out.extend(split_gpu_reduce(s, m, defs, owner, target, block_allocs, store_counts, facts))  # type: ignore[arg-type]
@@ -1052,6 +1065,216 @@ def _has_unit_k_load(stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, 
   return False
 
 
+def _column_reduce_plan(s: IndexMap) -> ir.ColumnReducePlan | None:
+  """Tile the retained unit-stride axis and distribute the reduced axes over lanes."""
+  if not s.parallel or s.ordered or s.scope.owned or len(s.shape) != 1 or not isinstance(s.shape[0], (Const, Var)):
+    return None
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  reductions = [i for i, t in enumerate(body) if isinstance(t, IndexReduce)]
+  if len(reductions) != 1:
+    return None
+  i = reductions[0]
+  red = body[i]
+  before, after = body[:i], body[i + 1 :]
+  if len(red.shape) < 2 or red.scope.owned or red.pre or red.where is not None or not red.folds:
+    return None
+  if not all(isinstance(d, (Const, Var)) for d in red.shape):
+    return None
+  if any(
+    f.op not in ("add", "mul")
+    or f.combine
+    or f.carries
+    or f.empty is not None
+    or f.a.type.name not in ("float32", "float64", "int32", "int64")
+    for f in red.folds
+  ):
+    return None
+  if not all(isinstance(t, (Assign, ir.Comment)) for t in (*before, *red.body)):
+    return None
+  if not all(isinstance(t, (Assign, Store, ir.Comment)) for t in after):
+    return None
+  if any(
+    isinstance(x, RtCall) for stmt in (*before, *red.body, *after) for e in ir.stmt_exprs(stmt) for x in ir.walk_expr(e)
+  ):
+    return None
+  defs = {t.var.uid: t.value for t in (*before, *red.body) if isinstance(t, Assign)}
+  if not _has_unit_k_load(red.body, [f.value for f in red.folds], s.index[0].uid, defs):
+    return None
+  # Kernel parameters describe the domain before any per-output computation.
+  bound = {s.index[0].uid, *(t.var.uid for t in before if isinstance(t, Assign))}
+  if any(isinstance(d, Var) and d.uid in bound for d in red.shape):
+    return None
+  return ir.ColumnReducePlan(s.shape[0], s.index[0], before, red, after)
+
+
+def _address_polynomial(expr, mutable):
+  return all(
+    x.type is I
+    and (
+      isinstance(x, Const)
+      or isinstance(x, Var)
+      and x.uid not in mutable
+      or isinstance(x, ir.Prim)
+      and x.op in ("add", "sub", "mul", "neg")
+    )
+    for x in ir.walk_expr(expr)
+  )
+
+
+def _record_address(facts, s, mutable):
+  if isinstance(s, Assign) and s.var.uid not in mutable and _address_polynomial(s.value, mutable):
+    facts.record_stmt(s)
+  elif isinstance(s, ir.Check) and isinstance(s.cond, ir.Prim) and s.cond.op == "eq":
+    if all(_address_polynomial(a, mutable) for a in s.cond.args):
+      facts.record_stmt(s)
+
+
+def _pointwise_key(value, defs, facts, flat, mutable, depth=0):
+  """Compare scalar expressions across two bijections onto the same flat domain."""
+  if depth > 36 or isinstance(value, Var) and value.uid in mutable:
+    return None
+  if isinstance(value, Var):
+    expr = defs.get(value.uid)
+    return ("var", value.uid) if expr is None else _pointwise_key(expr, defs, facts, flat, mutable, depth + 1)
+  if isinstance(value, Const):
+    return ("const", value.type, repr(value.value))
+  if isinstance(value, Load):
+    if _address_polynomial(value.index, mutable):
+      offset = facts.affine(value.index).add(facts.affine(flat), -1)
+      return ("load", value.buf.uid, offset.terms)
+    return None
+  if isinstance(value, (ir.Prim, ir.Cast)):
+    args = [_pointwise_key(x, defs, facts, flat, mutable, depth + 1) for x in ir.children(value)]
+    if None not in args:
+      return (getattr(value, "op", "cast"), value.type, *args)
+  return None
+
+
+def _store_fold_input(plan, point_map, facts, mutable):
+  """Emit a matching full-size map output alongside a projected reduction."""
+  red = plan.reduce
+  if point_map.ordered or point_map.scope.owned:
+    return False
+  body = [
+    s
+    for s in point_map.body
+    if not (isinstance(s, ir.Comment) or isinstance(s, ir.ReleaseScope) and s.scope is point_map.scope)
+  ]
+  if not body or not isinstance(body[-1], Store) or not all(isinstance(s, Assign) for s in body[:-1]):
+    return False
+  store = body[-1]
+  if store.atomic:
+    return False
+  reduce_shape = (*red.shape, plan.columns)
+  if not all(_address_polynomial(d, mutable) for d in (*reduce_shape, *point_map.shape)):
+    return False
+  if not facts.same_expr(iprod(reduce_shape), iprod(point_map.shape)):
+    return False
+  rf, mf = facts.fork(), facts.fork()
+  rp = [*plan.before, *red.body]
+  for inner, stmts in ((rf, rp), (mf, body[:-1])):
+    for stmt in stmts:
+      _record_address(inner, stmt, mutable)
+  rflat = row_major_index((*red.index, plan.column_index), reduce_shape)
+  mflat = row_major_index(point_map.index, point_map.shape)
+  if not _address_polynomial(store.index, mutable) or not mf.same_expr(store.index, mflat):
+    return False
+  mdefs = {s.var.uid: s.value for s in body[:-1]}
+  rdefs = {s.var.uid: s.value for s in rp if isinstance(s, Assign)}
+  signature = _pointwise_key(store.value, mdefs, mf, mflat, mutable)
+  if signature is None:
+    return False
+  for fold in red.folds:
+    if signature == _pointwise_key(fold.value, rdefs, rf, rflat, mutable):
+      red.body.append(Store(store.buf, rflat, fold.value))
+      return True
+  return False
+
+
+def _share_projected_traversals(fn):
+  # Only fresh allocations and pure SSA size calculations may separate the
+  # two maps. Every written buffer must be local and disjoint from peer reads.
+  info = BufferInfo.analyze(fn)
+  facts = IndexFacts()
+  counts = Counter(v.uid for s in ir.walk_stmts(fn.body) for v in ir.stmt_defs(s))
+  mutable = {uid for uid, count in counts.items() if count > 1}
+  block = fn.body
+  i = 0
+  while i < len(block):
+    stmt = block[i]
+    _record_address(facts, stmt, mutable)
+    i += 1
+    if not isinstance(stmt, IndexMap):
+      continue
+    j = i
+    while j < len(block):
+      other = block[j]
+      if not (
+        isinstance(other, Alloc) or isinstance(other, Assign) and other.var.type is I and other.var.uid not in mutable
+      ):
+        break
+      if any(isinstance(x, (Load, RtCall)) for e in ir.stmt_exprs(other) for x in ir.walk_expr(e)):
+        break
+      j += 1
+    if j >= len(block) or not isinstance(block[j], IndexMap):
+      continue
+    second = block[j]
+    reduce_map, point_map = (stmt, second) if stmt.column_reduce else (second, stmt)
+    if reduce_map.column_reduce is None or point_map.column_reduce is not None:
+      continue
+    red_reads, red_writes = buffer_accesses(reduce_map.body)
+    reads, writes = buffer_accesses(point_map.body)
+    if not (red_writes | writes) <= info.local_allocs:
+      continue
+    roots = info.root_alloc
+    if {roots.get(r, r) for r in red_reads | red_writes} & writes or {roots.get(r, r) for r in reads} & red_writes:
+      continue
+    if any(isinstance(x, RtCall) for s in point_map.body for e in ir.stmt_exprs(s) for x in ir.walk_expr(e)):
+      continue
+    scoped = facts.fork()
+    for other in block[i:j]:
+      _record_address(scoped, other, mutable)
+    if _store_fold_input(reduce_map.column_reduce, point_map, scoped, mutable):
+      block[i - 1 : j + 1] = [*block[i:j], reduce_map]
+      facts = scoped
+      i = j
+
+
+def tile_projected_reductions(fn: ir.Function, options) -> None:
+  target = getattr(options, "target", None)
+  if not options.tiling or "tiling" in getattr(options, "skip", ()) or target is None or target.kind != "cuda":
+    return
+  info = BufferInfo.analyze(fn)
+  defs = pure_defs(fn.body)
+
+  def visit(block):
+    allocs = {stmt.var.uid: stmt for stmt in block if isinstance(stmt, Alloc)}
+    for stmt in block:
+      if isinstance(stmt, IndexMap):
+        plan = _column_reduce_plan(stmt)
+        stmt.column_reduce = plan
+        if plan is not None:
+          m = match(stmt, defs, min_rank=1)
+          if m is not None:
+            stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
+            if stores and all(t.index is plan.column_index for t, _ in stores):
+              plan.partitions = 16
+              if isinstance(plan.columns, Const) and all(isinstance(d, Const) for d in plan.reduce.shape):
+                # Eight warps cover 32 adjacent columns. Keep several blocks
+                # per SM available, with enough rows per block to amortize the atomic.
+                column_tiles = max(1, (int(plan.columns.value) + 31) // 32)
+                rows = math.prod(int(d.value) for d in plan.reduce.shape)
+                saturation = (max(1, target.num_compute_units) * 8 + column_tiles - 1) // column_tiles
+                plan.partitions = max(1, min(saturation, (rows + 63) // 64))
+              for t, _ in stores:
+                allocs[t.buf.uid].zero = True
+      for nested in ir.sub_blocks(stmt):
+        visit(nested)
+
+  visit(fn.body)
+  _share_projected_traversals(fn)
+
+
 def extract_warp_row_pipeline_plan(
   s: IndexMap, defs: dict[int, Expr], target, facts: IndexFacts | None = None
 ) -> ir.WarpRowReducePlan | None:
@@ -1273,10 +1496,83 @@ def tiled(
   return out
 
 
+def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations):
+  """Trade an intermediate for a library contraction and a parallel pointwise map.
+
+  The extra write and read cost eight bytes per output. A long float32
+  contraction can amortize that traffic and an extra launch. Keep short
+  folds, indirect inputs and potentially observable stores inside the tile.
+  """
+  if len(m.extent) != 1 or len(m.reduce.folds) != 1 or facts is None:
+    return None
+  depth = facts.dim_info(m.extent[0])[0].lo
+  elements = math.prod(facts.dim_info(d)[0].lo for d in s.shape)
+  if depth < 256 or elements < 65536:
+    return None
+  stores = [t for t in m.after if isinstance(t, Store)]
+  if len(stores) != 1 or stores[0].atomic is not None or stores[0].buf.uid not in allocations:
+    return None
+  fold = m.reduce.folds[0]
+  if isinstance(stores[0].value, Var) and stores[0].value.uid == fold.result.uid:
+    return None
+  if any(not isinstance(t, (Assign, Store, ir.Comment)) for t in (*m.before, *m.after)):
+    return None
+  if any(not is_pure_expr(e) for t in (*m.before, *m.after) for e in ir.stmt_exprs(t)):
+    return None
+  reads, _ = buffer_accesses([s])
+  if stores[0].buf.uid in reads:
+    return None
+  plan = extract_shared_tile_plan(s, m, s.shape, m.extent, target=target)
+  if plan is None or plan.pre_checks or match_matrix_unit_plan(plan) is None:
+    return None
+  # Transformed, indirect or combined stage loads need the custom tile.
+  for stage in plan.stages:
+    stage_defs = {t.var.uid: t.value for t in stage.body if isinstance(t, Assign)}
+    value = stage.value
+    while isinstance(value, Var) and value.uid in stage_defs:
+      value = stage_defs[value.uid]
+    if not isinstance(value, Load):
+      return None
+  scope = Scope("loop", owner)
+  temp = Var("contraction_values", BufType(fold.result.type))
+  owner.owned.append(temp)
+  pos = row_major_index(s.index, s.shape)
+  pure = IndexMap(
+    s.shape,
+    s.index,
+    [*m.before, m.reduce, Store(temp, pos, fold.result), ir.ReleaseScope(s.scope)],
+    s.scope,
+    parallel=True,
+    loc=s.loc,
+  )
+  shape = match(pure, defs)
+  assert shape is not None
+  indices = tuple(Var("post_i", I) for _ in s.index)
+  subst = {i.uid: j for i, j in zip(s.index, indices, strict=True)}
+  subst[fold.result.uid] = Load(temp, row_major_index(indices, s.shape))
+  clone = Cloner(subst, scope)
+  body = clone.block([*m.before, *m.after])
+  post = IndexMap(s.shape, indices, [*body, ir.ReleaseScope(scope)], scope, parallel=True, loc=s.loc)
+  return [
+    Alloc(temp, iprod(s.shape)),
+    *tiled(pure, shape, defs, owner, tile_bytes, target, facts),
+    post,
+    ir.Release(temp),
+  ]
+
+
 def tile_block(
   block: list, defs: dict[int, Expr], owner: Scope, tile_bytes: int, target=None, facts: IndexFacts | None = None
 ) -> list:
   out: list = []
+  # A root copied into a differently named pointer may be read indirectly.
+  # Restrict reordering to fresh unaliased stores in the current block.
+  aliases = {
+    t.value.uid
+    for t in ir.walk_stmts(block)
+    if isinstance(t, Assign) and isinstance(t.var.type, BufType) and isinstance(t.value, Var)
+  }
+  allocations = {t.var.uid for t in block if isinstance(t, Alloc)} - aliases
   for s in block:
     if isinstance(s, If):
       s.then[:] = tile_block(s.then, defs, owner, tile_bytes, target, facts)
@@ -1285,6 +1581,9 @@ def tile_block(
       s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts)
     elif isinstance(s, (IndexMap, ForRange, ir.While, ir.ParLoop)):
       s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts)
+    if isinstance(s, IndexMap) and s.column_reduce is not None:
+      out.append(s)
+      continue
     m = match(s, defs)
     if m is None:
       if target is not None and target.kind == "cuda" and isinstance(s, IndexMap):
@@ -1293,7 +1592,10 @@ def tile_block(
           s.warp_reduce = wp
       out.append(s)
     else:
-      out.extend(tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
+      separate = None
+      if target is not None and target.kind == "cuda" and target.tensor_cores:
+        separate = split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations)
+      out.extend(separate if separate is not None else tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
   return out
 
 

@@ -17,10 +17,12 @@ register-blocked GPU kernel supporting:
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from ..ndtypes import BufType, Float32, ScalarType
 from ..syntax import ir
 from ..target import BK, DEFAULT_SHARED_BUDGET, TargetProfile, choose_tile_config
+from ..transforms.contraction_layout import match_matrix_unit_plan
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars, expr_types, used_vars
 from .device import KernelPlan
 
@@ -70,56 +72,6 @@ def _stage_prefers_dim0_fast(st: ir.TileStage) -> bool:
         if has_unit(x.index, d1.uid):
           unit1 = True
   return unit0 and not unit1
-
-
-def match_matrix_unit_plan(plan: ir.SharedTilePlan) -> tuple[int, int, ir.Fold, float] | None:
-  """Return ``(row_stage_idx, col_stage_idx, fold, init_float)`` when ``plan``
-  is a float32 sum-of-products contraction eligible for hardware matrix-unit
-  tiling (Metal ``simdgroup_matrix`` or CUDA ``nvcuda::wmma``)."""
-  if plan.has_mixed_loads or len(plan.stages) != 2 or len(plan.mixed_folds) != 1:
-    return None
-  if set(plan.stage_sides) != {"row", "col"}:
-    return None
-  row_idx = plan.stage_sides.index("row")
-  col_idx = plan.stage_sides.index("col")
-  if plan.stages[row_idx].buf.type.elt != Float32 or plan.stages[col_idx].buf.type.elt != Float32:
-    return None
-  f = plan.mixed_folds[0]
-  if f.op != "add" or f.combine or f.carries or f.a.type != Float32:
-    return None
-  if not isinstance(f.init, ir.Const):
-    return None
-  # Resolve straight-line Assigns inside mixed_body and confirm f.value == row_sv * col_sv
-  defs: dict[int, ir.Expr] = {}
-  for s in plan.mixed_body:
-    if isinstance(s, ir.Comment):
-      continue
-    if not isinstance(s, ir.Assign):
-      return None
-    defs[s.var.uid] = s.value
-
-  def unwrap(e: ir.Expr, depth: int = 8) -> ir.Expr:
-    while depth > 0:
-      if isinstance(e, ir.Cast) and e.type == Float32:
-        e = e.arg
-      elif isinstance(e, ir.Var) and e.uid in defs:
-        e = defs[e.uid]
-      else:
-        break
-      depth -= 1
-    return e
-
-  val = unwrap(f.value)
-  if not isinstance(val, ir.Prim) or val.op != "mul" or len(val.args) != 2:
-    return None
-  a = unwrap(val.args[0])
-  b = unwrap(val.args[1])
-  if not (isinstance(a, ir.Var) and isinstance(b, ir.Var)):
-    return None
-  want = {plan.stage_vars[row_idx].uid, plan.stage_vars[col_idx].uid}
-  if {a.uid, b.uid} != want:
-    return None
-  return row_idx, col_idx, f, float(f.init.value)
 
 
 def tiled_num_blocks(tiled_meta: dict, ctx) -> int:
@@ -412,6 +364,39 @@ def _extract_unit_stride_load(st: ir.TileStage, fast_var: ir.Var) -> tuple[ir.Va
   return val.buf, prep_stmts, raw_idx
 
 
+def _partitioned_load(em, stage, fast):
+  """Return a pointer choice and the interval boundaries a vector must avoid."""
+  if stage.body or not isinstance(stage.value, ir.Prim) or stage.value.op != "select":
+    return None
+  edges = []
+
+  def pointer(value):
+    if isinstance(value, ir.Load):
+      load = _extract_unit_stride_load(replace(stage, value=value), fast)
+      return None if load is None else f"(&{em.data(value.buf)}[{em.expr(value.index)}])"
+    if not isinstance(value, ir.Prim) or value.op != "select":
+      return None
+    pred, yes, no = value.args
+    if any(isinstance(e, (ir.Load, ir.RtCall)) for e in ir.walk_expr(pred)):
+      return None
+    if any(v is fast for v in ir.walk_expr(pred)):
+      if (
+        not isinstance(pred, ir.Prim)
+        or pred.op != "lt"
+        or pred.args[0] is not fast
+        or any(v is fast for v in ir.walk_expr(pred.args[1]))
+      ):
+        return None
+      edges.append(em.expr(pred.args[1]))
+    left, right = pointer(yes), pointer(no)
+    if left is None or right is None:
+      return None
+    return f"({em.expr(pred)} ? {left} : {right})"
+
+  addr = pointer(stage.value)
+  return (addr, edges) if addr is not None else None
+
+
 def _emit_cuda_wmma_stage_load(
   em: CFamilyEmitter,
   st: ir.TileStage,
@@ -517,6 +502,39 @@ def _emit_cuda_wmma_stage_load(
     lines.append(f"{pad}    for (int pk_v = 0; pk_v < 4; ++pk_v) pk_sp[pk_v] = 0.0f;")
     lines.append(f"{pad}  }}")
     lines.append(f"{pad}}}")
+    return
+
+  # A contiguous vector can span two logical operands when widths are not
+  # multiples of four. Only that vector (and unaligned or outer tails) needs
+  # scalar loads. Selecting addresses permits the async path on every other tile.
+  partition = _partitioned_load(em, st, fast_var)
+  if partition is not None and fast_dim % 4 == 0:
+    addr, edges = partition
+    chunks = fast_dim // 4
+    slow, fast = slow_var.name, fast_var.name
+    whole = [f"({slow} < {slow_lim})", f"({fast} + 3 < {fast_lim})"]
+    whole.extend(f"({fast} >= ({edge}) || {fast} + 3 < ({edge}))" for edge in edges)
+    lines.extend(
+      [
+        f"{pad}for (int pk_chunk = pk_tid; pk_chunk < {slow_dim * chunks}; pk_chunk += {threads}) {{",
+        f"{pad}  const int pk_ts = pk_chunk / {chunks}, pk_tf = 4 * (pk_chunk % {chunks});",
+        f"{pad}  const long long {slow} = {slow_base} + pk_ts, {fast} = {fast_base} + pk_tf;",
+        f"{pad}  float* pk_dst = &{_sh_elem('pk_ts', 'pk_tf')};",
+        f"{pad}  if ({' && '.join(whole)}) {{",
+        f"{pad}    const float* pk_src = {addr};",
+        f"{pad}    if (((unsigned long long)pk_src & 15ULL) == 0ULL) {{",
+        f"{pad}      pk_cp_async_16(pk_dst, pk_src);",
+        f"{pad}      continue;",
+        f"{pad}    }}",
+        f"{pad}  }}",
+        f"{pad}  #pragma unroll",
+        f"{pad}  for (int pk_v = 0; pk_v < 4; ++pk_v) {{",
+        f"{pad}    const long long {fast} = {fast_base} + pk_tf + pk_v;",
+        f"{pad}    pk_dst[pk_v] = {slow} < {slow_lim} && {fast} < {fast_lim} ? {em.expr(st.value)} : 0.0f;",
+        f"{pad}  }}",
+        f"{pad}}}",
+      ]
+    )
     return
 
   fast_shift = fast_dim.bit_length() - 1
@@ -1292,6 +1310,28 @@ def _generate_matrix_unit_kernel(
       "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
       "out_buf_idx": split_k_out_buf,
     }
+  if (
+    is_cuda
+    and pure_ep is not None
+    and not em.errors
+    and not plan.pre_checks
+    and len(plan.index) <= 8
+    and a_unit
+    and b_unit
+  ):
+    from .dense_layout import matrix_layout
+
+    preparations, output = pure_ep
+    layouts = [
+      matrix_layout(indices, address, assigns, scalars)
+      for indices, address, assigns in (
+        ((*plan.index[:-2], *st_row.index), a_unit[2], a_unit[1]),
+        ((*plan.index[:-2], *st_col.index[::-1]), b_unit[2], b_unit[1]),
+        (plan.index, output.index, preparations),
+      )
+    ]
+    if all(layouts):
+      tiled_info["dense_gemm"] = ([bufs.index(v) for v in (a_unit[0], b_unit[0], output.buf)], layouts)
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),
@@ -1301,6 +1341,109 @@ def _generate_matrix_unit_kernel(
     written={v.uid for v in bufs if v.uid in written},
     extra={"tiled": tiled_info},
   )
+
+
+def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
+  """Neighboring lanes own adjacent outputs. Other lanes partition the fold."""
+  plan = loop.column_reduce
+  red = plan.reduce
+  cols, threads = (32 if plan.partitions > 1 else 4), 256
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
+  params += ["int* pk_flag", "long long* pk_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
+  col = plan.column_index
+  lines = [
+    prelude,
+    'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {",
+    "  const int tid = threadIdx.x;",
+    f"  const long long {col.name} = ((long long)blockIdx.x / {plan.partitions}) * {cols} + tid % {cols};",
+    f"  const bool live = {col.name} < {em.expr(plan.columns)};",
+  ]
+  declared = {col.uid}
+  _emit_decl_locals(em, plan.before, declared, lines, "  ")
+  declared |= set(defined_vars(plan.before))
+  for i, f in enumerate(red.folds):
+    ct = em.ctype(f.a.type)
+    lines.append(f"  {ct} acc{i} = {0 if f.op == 'add' else 1};")
+    lines.append(f"  __shared__ {ct} partial{i}[{threads}];")
+  lines.append("  if (live) {")
+  em.block(plan.before, lines, 2)
+  if plan.partitions > 1:
+    # Linearize the entire fold so short inner axes do not strand blocks.
+    dims = [em.expr(size) for size in red.shape]
+    count = " * ".join(f"({size})" for size in dims)
+    group = threads // cols
+    lines.append(
+      f"    for (long long flat = (blockIdx.x % {plan.partitions}) * {group} + tid / {cols}; "
+      f"flat < {count}; flat += {group * plan.partitions}) {{"
+    )
+    lines.append("      long long coord = flat;")
+    for axis in reversed(range(1, len(red.index))):
+      # A zero dimension skips the loop. Use a nonzero divisor even in dead code.
+      stride = f"(({dims[axis]}) > 0 ? ({dims[axis]}) : 1LL)"
+      lines.append(f"      const long long {red.index[axis].name} = coord % {stride};")
+      lines.append(f"      coord /= {stride};")
+    lines.append(f"      const long long {red.index[0].name} = coord;")
+    indent = 3
+  else:
+    for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
+      inner = axis == len(red.index) - 1
+      begin = f"tid / {cols}" if inner else "0"
+      step = threads // cols if inner else 1
+      pad = "  " * (2 + axis)
+      lines.append(
+        f"{pad}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+      )
+    indent = 2 + len(red.index)
+  pad = "  " * indent
+  _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
+  em.block(red.body, lines, indent)
+  for i, f in enumerate(red.folds):
+    sign = "+" if f.op == "add" else "*"
+    lines.append(f"{pad}acc{i} {sign}= {em.expr(f.value)};")
+  for depth in reversed(range(1, indent)):
+    lines.append("  " * depth + "}")
+  for i in range(len(red.folds)):
+    lines.append(f"  partial{i}[tid] = acc{i};")
+  lines.extend(
+    (
+      "  __syncthreads();",
+      "  #pragma unroll",
+      f"  for (int delta = {threads // 2}; delta >= {cols}; delta /= 2) {{",
+      "    if (tid < delta) {",
+    )
+  )
+  for i, f in enumerate(red.folds):
+    sign = "+" if f.op == "add" else "*"
+    lines.append(f"      partial{i}[tid] {sign}= partial{i}[tid + delta];")
+  lines.extend(("    }", "    __syncthreads();", "  }", f"  if (tid < {cols} && live) {{"))
+  for i, f in enumerate(red.folds):
+    sign = "+" if f.op == "add" else "*"
+    init = f"({em.expr(f.init)}) {sign} " if f.init is not None else ""
+    lines.append(f"    const {em.ctype(f.a.type)} {f.result.name} = {init}partial{i}[tid];")
+    declared.add(f.result.uid)
+  _emit_decl_locals(em, plan.after, declared, lines, "    ")
+  epilogue = (
+    [replace(t, atomic="add") if isinstance(t, ir.Store) else t for t in plan.after]
+    if plan.partitions > 1
+    else plan.after
+  )
+  em.block(epilogue, lines, 2)
+  lines.extend(("  }", "}"))
+  dim = ("c", int(plan.columns.value)) if isinstance(plan.columns, ir.Const) else ("v", plan.columns.name)
+  meta = {
+    "bm": 1,
+    "bn": cols,
+    "bk": threads // cols,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", plan.partitions), dim],
+    "column_reduce": True,
+  }
+  written = {s.buf.uid for s in (*red.body, *plan.after) if isinstance(s, ir.Store)}
+  return KernelPlan(loop, "\n".join(lines), scalars, bufs, em.errors, written, extra={"tiled": meta})
 
 
 def generate_warp_reduce_cuda_kernel(

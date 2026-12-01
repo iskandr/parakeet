@@ -54,3 +54,11 @@ and the performance guide tables from those measurements.
 ```bash
 python tools/gen_benchmark_figures.py
 ```
+
+For a release that targets nanoGPT training performance, pass
+`--training-baseline /path/to/prior-suite-a100.json` to the unified
+CUDA runner with the nanoGPT suite enabled. It times all configured variants,
+checks the candidate's first gradient and parameter update against tuned JAX,
+compares physical kernel launches with the prior suite, and requires a faster
+median end-to-end step at each published shape. A failed gate keeps the raw
+samples and returns a nonzero process status.

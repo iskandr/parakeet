@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .backends import blas
-from .backends.device import DeviceArray
+from .backends.device import BoundPins, DeviceArray, NativeDeviceBuffer
 from .config import config, normalize_backend
 from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalError, ParakeetError
 from .frontend import signature as sig
@@ -101,6 +101,39 @@ _PY_EXC = {
 }
 
 
+def _disjoint_arrays(values):
+  """Prove pairwise disjoint byte extents in both host and native device memory."""
+  host_ranges = []
+  device_ranges = []
+  for value in values:
+    if isinstance(value, DeviceArray):
+      if not value.nbytes:
+        continue
+      host_ranges.append((value._addr, value._addr + value.nbytes))
+      buf = value._dev_buf
+      if buf is not None:
+        if isinstance(buf, NativeDeviceBuffer):
+          ptr = buf.ptr
+        elif isinstance(buf, np.ndarray):
+          ptr = buf.ctypes.data
+        else:
+          ptr = getattr(getattr(buf, "data", None), "ptr", None)
+        if ptr is None:
+          return False
+        device_ranges.append((ptr, ptr + value.nbytes))
+    elif isinstance(value, np.ndarray) and value.size:
+      if value.flags.c_contiguous:
+        start = value.ctypes.data
+        host_ranges.append((start, start + value.nbytes))
+      else:
+        host_ranges.append(_byte_bounds(value))
+  for ranges in (host_ranges, device_ranges):
+    ranges.sort()
+    if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
+      return False
+  return True
+
+
 class Specialization:
   """One compiled version of a function for specific argument types."""
 
@@ -120,6 +153,7 @@ class Specialization:
         if isinstance(p, ArrayParam):
           p.writes = True
     self.plan = module.params_plan
+    self.alias_sensitive = False
     self.torch_cuda = False
 
   # ---- introspection ---------------------------------------------------------
@@ -157,29 +191,25 @@ class Specialization:
   # ---- calling ---------------------------------------------------------------
 
   def run(self, leaves: list):
-    if self.torch_cuda:
-      from .torch import torch_stream
-
-      with torch_stream():
-        return self._run(leaves)
+    if self.function.disjoint_params and not _disjoint_arrays(
+      [value for p, value in zip(self.function.params, leaves) if isinstance(p, ArrayParam) and p.disjoint]
+    ):
+      raise ValueError("specialization requires disjoint input buffers")
     return self._run(leaves)
 
-  def _run(self, leaves: list):
-    mod = self.module
-    backend = self.backend
-    dev = backend._device
-    ia: list[int] = backend.header()
-    ia[5] = _next_rng_key()
+  def _arguments(self, leaves, scalar_slots=None):
+    dev = self.backend._device
+    ia: list[int] = self.backend.header()
     fa: list[float] = []
     arrays: list[np.ndarray] = []
     input_das: list[DeviceArray | None] = []
     pinned: list[tuple[DeviceArray, bool]] = []
     keep_on_device = False
-    it = iter(leaves)
-    for entry in self.plan:
-      v = next(it)
+    for index, (entry, v) in enumerate(zip(self.plan, leaves, strict=True)):
       if entry[0] == "s":
         kind = entry[1].kind
+        if scalar_slots is not None:
+          scalar_slots[index] = (kind, len(fa) if kind == "f" else len(ia))
         if kind == "f":
           fa.append(float(v))
         elif kind == "b":
@@ -204,7 +234,7 @@ class Specialization:
           raise ValueError("assignment destination is read-only")
         arrays.append(arr)
         input_das.append(da)
-        ptr = arr.ctypes.data
+        ptr = da._addr if da is not None else arr.ctypes.data
         if stride_axes is not None:
           low, high = _byte_bounds(arr)
           itemsize = elt.itemsize
@@ -212,9 +242,31 @@ class Specialization:
           ia += [arr.strides[ax] // itemsize for ax in stride_axes]
         else:
           ia += [ptr, arr.nbytes, 0, *arr.shape]
-    n = len(ia)
-    ia_c = (ctypes.c_int64 * n)(*ia)
-    fa_c = (ctypes.c_double * (len(fa) or 1))(*fa)
+    return (
+      (ctypes.c_int64 * len(ia))(*ia),
+      (ctypes.c_double * (len(fa) or 1))(*fa),
+      arrays,
+      input_das,
+      pinned,
+      keep_on_device,
+    )
+
+  def _run(self, leaves):
+    return self._invoke(*self._arguments(leaves))
+
+  def _invoke(self, *prepared):
+    if self.torch_cuda:
+      from .torch import torch_stream
+
+      with torch_stream():
+        return self._launch(*prepared)
+    return self._launch(*prepared)
+
+  def _launch(self, ia_c, fa_c, arrays, input_das, pinned, keep_on_device):
+    mod = self.module
+    backend = self.backend
+    dev = backend._device
+    ia_c[5] = _next_rng_key()
     io = (ctypes.c_int64 * mod.n_io)()
     fo = (ctypes.c_double * mod.n_fo)()
     eo = (ctypes.c_int64 * 5)()
@@ -668,13 +720,13 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
-    result = spec.run(leaves)
+    result = spec._run(leaves)
     for original, converted in fixups:
       if original.flags.writeable:
         np.copyto(original, converted, casting="unsafe")
     return result
 
-  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None):
+  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None, *, bound_varying=None):
     names, values = self._bind(args, kwargs)
     leaves: list = []
     fixups: list = []
@@ -701,9 +753,30 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     )
     toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
     fallback_key = config.device_fallback if backend.device_kind is not None else None
-    variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key, torch_cuda)
+    variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
+    initial_static = frozenset()
+    if bound_varying is not None:
+      # The bound ABI owns its layouts for its entire lifetime. Reuse the
+      # existing exact-dimension keys so all Index operators see these facts.
+      variant += ("bound", tuple(sorted(bound_varying)))
+      initial_static = frozenset(
+        (i, axis)
+        for i, leaf in enumerate(leaves)
+        if isinstance(leaf, (np.ndarray, DeviceArray))
+        for axis in range(len(leaf.shape))
+      )
+      # A fixed integer argument (axis, group size, etc.) is as stable as the
+      # shape of a bound buffer. Key its value using the existing scalar ABI.
+      offset = 0
+      fixed_integers = set()
+      for name, key, value in zip(names, arg_keys, values, strict=True):
+        if name not in bound_varying and key[0] == "s" and isinstance(value, (int, np.integer, np.bool_)):
+          fixed_integers.add(offset)
+        offset += sig.count_leaves(key)
+      initial_static = initial_static.union(fixed_integers)
+    variant += (torch_cuda,)
     type_key = (variant, arg_keys, cell_keys)
-    static = table.static.get(type_key, frozenset())
+    static = table.static.get(type_key, initial_static)
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
     candidates = table.specs.get(full_key)
     if candidates:
@@ -713,13 +786,13 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           return spec, passed, fixups
     with _compile_lock:
       # another thread may have compiled this specialization while we waited
-      static = table.static.get(type_key, frozenset())
+      static = table.static.get(type_key, initial_static)
       full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
       for spec in table.specs.get(full_key, ()):
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
           return spec, passed, fixups
-      spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options)
+      spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static)
     passed = self._match(spec, leaves, fixups)
     if passed is None:
       raise InternalError(f"freshly compiled specialization of {self.fn.__name__} does not match its arguments")
@@ -729,6 +802,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   def _match(spec: Specialization, leaves: list, fixups: list) -> list | None:
     """Runtime parameter list for ``spec``, or None if a shape guard or a guard
     on a global/closure variable no longer holds."""
+    if spec.alias_sensitive and bool(spec.function.disjoint_params) != _disjoint_arrays(leaves):
+      return None
     if any(not guard.matches(leaves) for guard in spec.function.order_guards):
       return None
     if spec.dim_guards:
@@ -757,7 +832,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       _passed_leaves(k, lv, [0], passed)
     return passed
 
-  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options) -> Specialization:
+  def _elaborate(self, names, arg_keys, cell_keys, leaves, options, state):
     leaf_shapes = (
       {
         i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
@@ -767,13 +842,19 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       if options.shape_specialization
       else None
     )
-    state = ElabState(static_leaves=set(table.static.get(type_key, ())))
     while True:
       static = frozenset(state.static_leaves)
       keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
       try:
         elaborated = Elaborator(self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes).run()
-        break
+        alias_sensitive = sum(isinstance(v, (np.ndarray, DeviceArray)) for v in leaves) > 1 and (
+          elaborated.writes_unknown or any(isinstance(p, ArrayParam) and p.writes for p in elaborated.function.params)
+        )
+        if alias_sensitive and not options.disjoint_inputs and _disjoint_arrays(leaves):
+          options.disjoint_inputs = True
+          state = ElabState(static_leaves=set(static))
+          continue
+        return elaborated, keys, static, alias_sensitive
       except Restart:
         state.restarts += 1
         if state.restarts > MAX_RESTARTS:
@@ -783,6 +864,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       except CompileError as e:
         e.add_note(f"while compiling {self.fn.__qualname__}({', '.join(sig.describe(k) for k in arg_keys)})")
         raise
+
+  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static) -> Specialization:
+    state = ElabState(static_leaves=set(static))
+    elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
     from .transforms import pipeline
 
     elaborated.operators = fmt_function(elaborated.function)  # before the passes: the operator level
@@ -792,6 +877,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     pipeline.run(elaborated.function, options, trace)
     module = backend.build(elaborated.function, options.target)
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
+    spec.alias_sensitive = alias_sensitive
     spec.torch_cuda = type_key[0][-1]
     with table.lock:
       table.static[type_key] = static
@@ -828,37 +914,78 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       device=backend.device(),
       tensor_cores=config.tensor_cores or config.fast_math,
     )
-    leaf_shapes = (
-      {
-        i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
-        for i, lv in enumerate(leaves)
-        if isinstance(lv, (np.ndarray, DeviceArray))
-      }
-      if options.shape_specialization
-      else None
-    )
-    state = ElabState()
-    while True:
-      static = frozenset(state.static_leaves)
-      keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
-      try:
-        elaborated = Elaborator(self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes).run()
-        break
-      except Restart:
-        state.restarts += 1
-        if state.restarts > MAX_RESTARTS:
-          raise InternalError(
-            f"type inference for {self.fn.__name__} did not converge after {MAX_RESTARTS} attempts"
-          ) from None
-      except CompileError as e:
-        e.add_note(f"while compiling {self.fn.__qualname__}({', '.join(sig.describe(k) for k in arg_keys)})")
-        raise
+    elaborated, _, _, _ = self._elaborate(names, arg_keys, cell_keys, leaves, options, ElabState())
     from .transforms import pipeline
 
     if _trace is not None:
       _trace("before passes", elaborated.function)
     pipeline.run(elaborated.function, options, _trace)
     return elaborated.function
+
+  def bind(self, *args, varying=(), **kwargs):
+    """Bind one compiled call to its current array buffers and captures.
+
+    The returned callable accepts positional replacements for the named runtime
+    scalars in ``varying``. Array contents stay live, including in-place writes.
+    The binding snapshots the container structure and backend options, and compiles
+    using the fixed array dimensions and fixed integer arguments.
+    """
+    backend_name = kwargs.pop("_backend", None)
+    names, _ = self._bind(args, kwargs)
+    if isinstance(varying, str):
+      varying = (varying,)
+    varying = tuple(varying)
+    if len(set(varying)) != len(varying) or any(name not in names for name in varying):
+      raise ValueError("varying must name distinct parameters")
+    spec, leaves, fixups = self._prepare(args, kwargs, backend_name, bound_varying=varying)
+    if fixups:
+      raise ValueError("binding requires directly representable input buffers")
+    slots = {}
+    keys = {}
+    offset = 0
+    for name, key in zip(names, spec.keys[0], strict=True):
+      if name in varying:
+        if key[0] != "s":
+          raise TypeError(f"bound parameter {name!r} must be a runtime scalar")
+        keys[name] = (key, offset)
+      offset += sig.count_leaves(key)
+    if any(isinstance(v, DeviceArray) and v._device is not spec.backend._device for v in leaves):
+      raise ValueError("bound device arrays must reside on the selected backend")
+    # Private ndarray views retain the original storage and keep their own shape
+    # and strides. DeviceArray owners retain both host and device allocations.
+    fixed = [v.view() if isinstance(v, np.ndarray) else v for v in leaves]
+    ints, floats, arrays, das, pinned, keep = spec._arguments(fixed, slots)
+    pinned = BoundPins(pinned, spec, arrays)
+    dynamic = [(name, keys[name][0], *slots[keys[name][1]]) for name in varying]
+    writable = [
+      v._host if isinstance(v, DeviceArray) else v
+      for entry, v in zip(spec.plan, leaves, strict=True)
+      if entry[0] != "s" and entry[-1].writes
+    ]
+    layouts = [(v, v.shape, v.strides, v.dtype) for v in leaves if isinstance(v, DeviceArray)]
+
+    def bound(*values):
+      if len(values) != len(dynamic):
+        raise TypeError(f"bound call expects {len(dynamic)} scalar arguments")
+      if any(not a.flags.writeable for a in writable):
+        raise ValueError("assignment destination is read-only")
+      if any(v.shape != shape or v.strides != stride or v.dtype != dt for v, shape, stride, dt in layouts):
+        raise ValueError("a bound device array changed its layout")
+      # Each invocation owns its scalar buffers so concurrent calls cannot
+      # overwrite a running call's arguments or random number key.
+      ia = type(ints).from_buffer_copy(ints)
+      fa = type(floats).from_buffer_copy(floats)
+      for value, (name, key, kind, pos) in zip(values, dynamic, strict=True):
+        flat = []
+        if sig.classify(value, flat) != key:
+          raise TypeError(f"bound parameter {name!r} changed scalar type")
+        if kind == "f":
+          fa[pos] = float(flat[0])
+        else:
+          ia[pos] = int(flat[0])
+      return spec._invoke(ia, fa, arrays, das, pinned, keep)
+
+    return bound
 
   def specialize(self, *args, **kwargs) -> Specialization:
     """Compile (without running) for the given example arguments."""

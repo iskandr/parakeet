@@ -140,6 +140,10 @@ class DevicePlanner:
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Var):
             used[x.uid] = x
+    if loop.column_reduce is not None:
+      for e in (loop.column_reduce.columns, *loop.column_reduce.reduce.shape):
+        if isinstance(e, ir.Var):
+          used[e.uid] = e
     if loop.warp_reduce is not None:
       for e in (*loop.warp_reduce.shape, loop.warp_reduce.k_dim):
         for x in ir.walk_expr(e):
@@ -238,6 +242,20 @@ class DevicePlanner:
         warn_fallback(msg)
 
 
+class NativeDeviceBuffer:
+  """An owned device allocation that can be passed directly to native kernels."""
+
+  __slots__ = ()
+
+  @property
+  def ptr(self) -> int:
+    raise NotImplementedError
+
+  def materialize(self, device, nbytes):
+    """Expose the allocation as the Python driver's buffer type."""
+    raise NotImplementedError
+
+
 class DeviceArray:
   """An array resident on a GPU device (Metal or CUDA) across ``@jit`` calls.
 
@@ -305,7 +323,7 @@ class DeviceArray:
   def sync_host(self) -> np.ndarray:
     """Bring the host backing array up to date if the device copy is newer."""
     if self._dirty and self._dev_buf is not None and self._host.nbytes > 0:
-      self._device.download(self._dev_buf, self._host_addr, self._host.nbytes)
+      self._device.download(self.ensure_device(), self._host_addr, self._host.nbytes)
       self._device.downloads += 1
       self._dirty = False
     return self._host
@@ -318,6 +336,8 @@ class DeviceArray:
       if nbytes > 0:
         self._device.uploads += 1
       self._dirty = False
+    elif isinstance(self._dev_buf, NativeDeviceBuffer):
+      self._dev_buf = self._dev_buf.materialize(self._device, self._nbytes)
     return self._dev_buf
 
   def numpy(self) -> np.ndarray:
@@ -373,6 +393,37 @@ class _Resident:
   def __init__(self, addr: int, nbytes: int, dev) -> None:
     self.addr, self.nbytes, self.dev = addr, nbytes, dev
     self.dirty = False  # the device copy is newer than the host's
+
+
+class BoundPins(list):
+  """Persistent device-array bindings shared by repeated calls to one specialization."""
+
+  def __init__(self, pinned, spec, arrays):
+    super().__init__(pinned)
+    self.arrays = tuple(da for da, _ in pinned)
+    self.graph_key = (
+      hash((id(spec), len(pinned), tuple((a.shape, a.strides) for a in arrays))) & 0xFFFFFFFFFFFFFFFF
+    ) or 1
+    self.descriptor = None
+
+  def native_addresses(self):
+    previous = self.descriptor
+    if previous is not None and all(da._dev_buf is owner for da, owner in zip(self.arrays, previous[0], strict=True)):
+      return previous[1]
+    fields = []
+    owners = []
+    for da in self.arrays:
+      owner = da._dev_buf
+      if isinstance(owner, NativeDeviceBuffer):
+        ptr = owner.ptr
+      else:
+        owner = da.ensure_device()
+        ptr = int(owner.data.ptr)
+      owners.append(owner)
+      fields.extend((da._addr, ptr, da._nbytes))
+    packed = (ctypes.c_uint64 * len(fields))(*fields)
+    self.descriptor = tuple(owners), packed
+    return packed
 
 
 class _Token:

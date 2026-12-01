@@ -47,6 +47,21 @@ def adam_step(params, grads, m, v, step, lr=3e-3, b1=0.9, b2=0.99, eps=1e-8):
   return params_next, m_next, v_next
 
 
+def adam_step_inplace(params, grads, m, v, step, lr=3e-3, b1=0.9, b2=0.99, eps=1e-8):
+  """Update caller-owned parameters and moments in place in deterministic leaf order."""
+  bc1 = 1.0 - b1**step
+  bc2 = 1.0 - b2**step
+
+  def update(p, g, mi, vi):
+    m_next = (b1 * mi + (1.0 - b1) * g).astype(mi.dtype)
+    v_next = (b2 * vi + (1.0 - b2) * g * g).astype(vi.dtype)
+    p[...] = p - ((lr * m_next / bc1) / (np.sqrt(v_next / bc2) + eps)).astype(p.dtype)
+    mi[...] = m_next
+    vi[...] = v_next
+
+  tree_map_floating(update, params, grads, m, v)
+
+
 class Adam:
   """Stateful Pythonic Adam optimizer wrapping :func:`adam_step`."""
 

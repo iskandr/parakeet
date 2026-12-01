@@ -41,6 +41,7 @@ import numpy as np
 
 import parakeet as par
 from benchmarks.training_parity import compare_step, first_step, named_arrays
+from parakeet.tree import ravel_tree
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,15 @@ class Block:
   def attention_batched(self, x, causal, n_head):
     batch, seq, width = x.shape
     head_dim = width // n_head
+    if causal is None:
+      # Same optimizer parameters as the shared-expression arm. This layout
+      # exposes a single projection and the causal predicate to both compilers.
+      qkv = x @ np.concatenate((self.wq, self.wk, self.wv), axis=1)
+      q = qkv[:, :, :width].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
+      k = qkv[:, :, width : 2 * width].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
+      v = qkv[:, :, 2 * width :].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
+      context = par.nn.scaled_dot_product_attention(q, k, v, causal=True)
+      return context.transpose((0, 2, 1, 3)).reshape((batch, seq, width)) @ self.wo
     q = (x @ self.wq).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     k = (x @ self.wk).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     v = (x @ self.wv).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
@@ -249,6 +259,29 @@ def step_batched_compiled(model, m, v, step, tokens, targets, causal, n_head, lr
 
 
 @par.jit
+def step_resident_compiled(model, m, v, step, tokens, targets, causal, n_head):
+  """Keep the caller-owned model and Adam moments at stable device addresses."""
+  loss, grads = _vg_batched(model, tokens, targets, causal, n_head)
+  par.optim.adam_step_inplace(model, grads, m, v, step)
+  return loss
+
+
+def _packed_training_step(unravel):
+  def flat_loss(params, tokens, targets, causal, n_head):
+    return loss_batched(unravel(params), tokens, targets, causal, n_head)
+
+  value_grad = par.value_and_grad(flat_loss)
+
+  @par.jit
+  def step(params, m, v, iteration, tokens, targets, causal, n_head):
+    loss, grad = value_grad(params, tokens, targets, causal, n_head)
+    params_next, m_next, v_next = par.optim.adam_step(params, grad, m, v, iteration)
+    return loss, params_next, m_next, v_next
+
+  return step
+
+
+@par.jit
 def step_mapped_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_mapped(model, tokens, targets, causal, n_head)
   model, m, v = par.optim.adam_step(model, grads, m, v, step, lr=lr, b1=b1, b2=b2)
@@ -302,6 +335,9 @@ def bench_parakeet(
       model = _init_nn_module_from(cfg, initial)
     else:
       model = par.tree_map(np.copy, initial)
+    if variant == "packed":
+      model, unravel = ravel_tree(model)
+      packed_step = _packed_training_step(unravel)
     m, v = par.optim.adam_init(model)
     tok, tgt, cas = tokens, targets, causal
 
@@ -312,6 +348,23 @@ def bench_parakeet(
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
         return step_batched_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+    elif variant == "packed":
+
+      def run_step(step_idx, cur_model, cur_m, cur_v):
+        return packed_step(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+    elif variant in ("resident", "tuned"):
+      if variant == "tuned":
+        cas = None
+      bound_step = None
+
+      def run_step(step_idx, cur_model, cur_m, cur_v):
+        nonlocal bound_step
+        if bound_step is None:
+          bound_step = step_resident_compiled.bind(
+            cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads, varying=("step",)
+          )
+        loss = bound_step(step_idx)
+        return loss, cur_model, cur_m, cur_v
     elif variant == "nn_module":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
@@ -335,6 +388,8 @@ def bench_parakeet(
     compile_s = time.perf_counter() - t_compile
 
     def audit_tree(tree):
+      if variant == "packed":
+        tree = unravel(par.to_host(tree))
       if variant == "nn_module":
         return _model_to_pytree(_nn_module_weights(tree))
       return _model_to_pytree(tree)
@@ -348,7 +403,8 @@ def bench_parakeet(
     sync()
 
     dev = par.api.get_backend("cuda").device() if backend == "cuda" else None
-    before = (dev.uploads, dev.downloads, dev.launches) if dev is not None else None
+    lt_start = dev.lt_calls if dev is not None else 0
+    before = (dev.uploads, dev.downloads, dev.launches, dev.vendor_calls) if dev is not None else None
 
     times_ms = []
     for s in range(4, 4 + steps):
@@ -359,7 +415,7 @@ def bench_parakeet(
 
     out = _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
     if dev is not None and before is not None:
-      u0, d0, l0 = before
+      u0, d0, l0, vendor_start = before
       out["uploads_per_step"] = round((dev.uploads - u0) / steps, 2)
       out["downloads_per_step"] = round((dev.downloads - d0) / steps, 2)
       out["launches_per_step"] = round((dev.launches - l0) / steps, 1)
@@ -368,6 +424,30 @@ def bench_parakeet(
       out["ptx_kernels"] = getattr(drv, "ptx_compiled_count", 0)
       out["nvrtc_kernels"] = getattr(drv, "nvrtc_compiled_count", 0)
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
+      lt_measured = dev.lt_calls - lt_start
+      vendor_calls = dev.vendor_calls - vendor_start
+      if vendor_calls:
+        import torch
+
+        out["vendor_calls_per_step"] = vendor_calls / steps
+        out["cublas_lt_calls_per_step"] = lt_measured / steps
+        out["generated_kernel_launches_per_step"] = out["launches_per_step"]
+        with torch.profiler.profile(
+          activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+          run_step(4 + steps, model, m, v)
+          sync()
+        kernels = [
+          e
+          for e in prof.events()
+          if e.device_type == torch.autograd.DeviceType.CUDA
+          and e.name != "[memory]"
+          and not e.name.startswith(("Memcpy", "Memset"))
+        ]
+        if not kernels:
+          raise AssertionError("CUPTI saw no training kernels")
+        out["launches_per_step"] = len(kernels)
+        out["launch_count_source"] = "CUPTI on a separate warmed step, including vendor kernels"
       if out["launches_per_step"] <= 0:
         raise AssertionError("CUDA training produced no device launches")
     out["_step"] = snapshot
@@ -471,7 +551,13 @@ def bench_torch(
   mask = torch.tensor(causal, device=device, dtype=torch.bool)
   opt = torch.optim.Adam(model.parameters(), lr=3e-3, betas=(0.9, 0.99), eps=1e-8)
 
-  forward_fn = torch.compile(model) if compiled else model
+  if compiled:
+    # Each arm constructs an independently configured module. A previous arm's
+    # Dynamo guards can otherwise exhaust its compile limit and run the last arm eagerly.
+    torch.compiler.reset()
+    forward_fn = torch.compile(model, fullgraph=True)
+  else:
+    forward_fn = model
 
   def one_step():
     opt.zero_grad(set_to_none=True)
@@ -670,6 +756,7 @@ def run_benchmark(
   include_host_adam: bool = True,
   include_mapped: bool = True,
   compare_cuda_compilers: bool = False,
+  paired_training: bool = False,
 ) -> dict:
   pk_backend = "cuda" if device == "cuda" else "multicore"
   prof = str(par.target_profile(pk_backend))
@@ -728,6 +815,30 @@ def run_benchmark(
             "parakeet_batched_tf32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
               c, ini, tk, tg, cs, variant="batched", backend="cuda", tensor_cores=True, steps=steps
+            ),
+          )
+        )
+        runners.append(
+          (
+            "parakeet_packed_tf32",
+            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
+              c, ini, tk, tg, cs, variant="packed", backend="cuda", tensor_cores=True, steps=steps
+            ),
+          )
+        )
+        runners.append(
+          (
+            "parakeet_resident_tf32",
+            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
+              c, ini, tk, tg, cs, variant="resident", backend="cuda", tensor_cores=True, steps=steps
+            ),
+          )
+        )
+        runners.append(
+          (
+            "parakeet_tuned_tf32",
+            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
+              c, ini, tk, tg, cs, variant="tuned", backend="cuda", tensor_cores=True, steps=steps
             ),
           )
         )
@@ -845,6 +956,9 @@ def run_benchmark(
     # The eager autograd reference runs once, on the same device and batch.
     # All other snapshots are released immediately after checking that arm.
     runners.sort(key=lambda item: item[0] != "torch_eager_fp32")
+    candidate_step = None
+    if paired_training:
+      runners = [pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_tuned_tf32", "jax_tuned_tf32")]
     for label, fn in runners:
       try:
         res = fn()
@@ -854,6 +968,13 @@ def run_benchmark(
         if reference is None:
           raise ValueError("missing Torch first-step reference")
         res["first_step"] = compare_step(reference, snapshot, tf32="tf32" in label)
+        if label == "parakeet_tuned_tf32":
+          candidate_step = snapshot
+        elif label == "jax_tuned_tf32" and candidate_step is not None:
+          pair = compare_step(snapshot, candidate_step, tf32=True)
+          pair["reference"] = "jax_tuned_tf32"
+          row["parakeet_tuned_tf32"]["first_step_vs_tuned"] = pair
+          candidate_step = None
         del snapshot
         if ref_loss0 is None:
           ref_loss0 = res["loss0"]
@@ -873,11 +994,39 @@ def run_benchmark(
   return results
 
 
+def training_failures(results, baseline):
+  """Check every published shape against its prior launch count and same-run tuned JAX."""
+  failures = []
+  for cfg in DEFAULT_CONFIGS.values():
+    row = results.get("configs", {}).get(cfg.name, {})
+    candidate = row.get("parakeet_tuned_tf32", {})
+    reference = row.get("jax_tuned_tf32", {})
+    for name, arm in (("Parakeet", candidate), ("JAX", reference)):
+      parity = arm.get("first_step", {})
+      if arm.get("error") or arm.get("loss_mismatch_vs_ref") or parity.get("failed") != [] or parity.get("error"):
+        failures.append(
+          f"{cfg.name} {name}: {arm.get('error') or parity.get('error') or 'missing or failed correctness check'}"
+        )
+    direct = candidate.get("first_step_vs_tuned", {})
+    if direct.get("failed") != [] or direct.get("error"):
+      failures.append(f"{cfg.name}: missing or failed direct gradient/update comparison")
+    previous = (
+      baseline.get("configs", {}).get(cfg.name, {}).get("parakeet_batched_tf32", {}).get("launches_per_step", 0)
+    )
+    count = candidate.get("launches_per_step", 0)
+    if not 0 < count < previous:
+      failures.append(f"{cfg.name}: required fewer launches, observed {count} versus {previous}")
+    ours, theirs = candidate.get("median_ms", float("nan")), reference.get("median_ms", float("nan"))
+    if not np.isfinite([ours, theirs]).all() or not 0 < ours < theirs:
+      failures.append(f"{cfg.name}: Parakeet {ours:.3f} ms, tuned JAX {theirs:.3f} ms")
+  return failures
+
+
 def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
   parser.add_argument("--configs", nargs="+", choices=tuple(DEFAULT_CONFIGS), default=["small", "medium"])
-  parser.add_argument("--steps", type=int, default=20)
+  parser.add_argument("--steps", type=int, help="Timed steps (default 20, or the published count for --training-gate)")
   parser.add_argument("--no-mapped", action="store_true", help="Skip the per-sequence par.map variant")
   parser.add_argument("--no-host-adam", action="store_true", help="Skip the plain-Python Adam variant")
   parser.add_argument(
@@ -885,23 +1034,38 @@ def main(argv=None):
     action="store_true",
     help="Benchmark Parakeet TF32 across direct PTX, NVRTC, and nvcc with fresh caches",
   )
+  parser.add_argument(
+    "--training-gate",
+    type=Path,
+    help="Check all published A100 training shapes against tuned JAX and a baseline suite bundle",
+  )
   parser.add_argument("--output", type=Path, default=None)
   args = parser.parse_args(argv)
 
+  baseline = None
+  if args.training_gate:
+    if args.device != "cuda" or args.compare_cuda_compilers:
+      parser.error("--training-gate requires a CUDA training run")
+    baseline = json.loads(args.training_gate.read_text())["stages"]["nanogpt"]
   results = run_benchmark(
-    args.configs,
+    list(DEFAULT_CONFIGS) if baseline is not None else args.configs,
     device=args.device,
-    steps=args.steps,
+    steps=args.steps if args.steps is not None else (baseline["steps"] if baseline is not None else 20),
     include_mapped=not args.no_mapped,
     include_host_adam=not args.no_host_adam,
     compare_cuda_compilers=args.compare_cuda_compilers,
+    paired_training=baseline is not None,
   )
+  if baseline is not None:
+    results["training_failures"] = training_failures(results, baseline)
   encoded = json.dumps(results, indent=2) + "\n"
   if args.output is not None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(encoded)
     print(f"\nWrote {args.output}", flush=True)
   print("\nSUMMARY_JSON:" + json.dumps(results), flush=True)
+  if results.get("training_failures"):
+    raise SystemExit("\n".join(results["training_failures"]))
 
 
 if __name__ == "__main__":

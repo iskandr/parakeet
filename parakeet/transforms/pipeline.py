@@ -25,6 +25,7 @@ from . import (
   reassociate,
   recurrence,
   schedule,
+  shared_factors,
   simplify,
   tile_scan,
   tiling,
@@ -56,7 +57,9 @@ PASSES: list[tuple[str, object]] = [
   ("map distribution", _distribute_maps),
   ("private workspace tiling", map_distribution.private_workspace),
   *FUSION_PASSES,
+  ("projected reduction tiling", tiling.tile_projected_reductions),
   ("reduction interchange", tiling.interchange),
+  ("shared-factor tiling", shared_factors.fuse_shared_factors),
   ("tiling", tiling.tiling),
 ]
 
