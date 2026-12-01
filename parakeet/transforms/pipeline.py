@@ -27,6 +27,7 @@ from . import (
   schedule,
   shared_factors,
   simplify,
+  stencil_loops,
   tile_scan,
   tiling,
 )
@@ -52,6 +53,7 @@ PASSES: list[tuple[str, object]] = [
   ("loop lift", loop_lift.lift_loops),
   ("dead code", simplify.dead_code),
   ("normalize", normalize.normalize),
+  ("causal loop scheduling", stencil_loops.schedule_stencil_loops),
   ("pointwise recurrence interchange", recurrence.interchange_recurrences),
   ("index network planning", index_network.plan_index_networks),
   ("map distribution", _distribute_maps),

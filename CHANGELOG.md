@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.32.1
+
+Schedule nested loops over a private recurrence table on rolling hyperplanes when affine accesses prove causal and only the final corner is observed. Uniform and multi-plane stencils share the IndexWavefront lowering with the explicit API. Preserve loop order for periodic or unproved accesses and retain tables returned to the caller.
+
 ## 1.32.0
 
 Preserve native float16 and bfloat16 tensor storage across the compiler and PyTorch boundary. Accumulate contractions in float32 and round once on output. Use cuBLASLt for eligible affine dense and strided-batch Index contractions on CUDA.
