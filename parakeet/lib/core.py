@@ -477,13 +477,17 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
   r_has_jvp = False
   try:
     with el.trial() as blk:
+      from ..syntax.records import record_type as _record_type
+
       r = fn(probe)
-      if isinstance(r, tuple):
-        if not r:
+      r_rec = _record_type(r)
+      if isinstance(r, tuple) or r_rec is not None:
+        r_slots = r_rec.values(r) if r_rec is not None else r
+        if not r_slots:
           raise el.error(UnsupportedError, f"the function passed to {what} returned an empty tuple")
         inner_vars = _defined_vars(blk) | {v.uid for v in probe}
         tuple_specs: list[tuple] = []
-        for slot in r:
+        for slot in r_slots:
           if isinstance(slot, RangeVal):
             slot = el.range_array(slot)
           if isinstance(slot, Expr):
@@ -520,6 +524,9 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
     el.loop_depth -= 1
 
   if is_tuple:
+    if r_rec is not None:
+      mapped_vals = _tuple_map(el, shape, lambda idx: r_rec.values(fn(idx)), tuple_specs, what)
+      return r_rec.build(mapped_vals)
     return _tuple_map(el, shape, fn, tuple_specs, what)
 
   if isinstance(r, Expr):
@@ -738,14 +745,28 @@ def reduce_values(
           )
         r_type = r.type
         core = _strip(r)
-        associative = (
+        if (
           not blk
           and isinstance(core, ops.Prim)
           and core.op in ops.ASSOCIATIVE
           and len(core.args) == 2
           and {id(_strip(core.args[0])), id(_strip(core.args[1]))} == {id(a), id(x)}
-        )
-        assoc_op = core.op if associative else None
+        ):
+          associative = True
+          assoc_op = core.op
+        elif acc_type.strong is x_type.strong and r_type.strong is acc_type.strong:
+          from ..transforms.algebraic_properties import analyze_combiner_ir
+
+          laws = analyze_combiner_ir(blk, [a], [x], [r])
+          if len(laws) == 1 and laws[0].associative:
+            associative = True
+            assoc_op = laws[0].canonical_op if laws[0].canonical_op in ops.ASSOCIATIVE else "structured"
+          else:
+            associative = False
+            assoc_op = None
+        else:
+          associative = False
+          assoc_op = None
       new = join(acc_type, r_type)
       if new is acc_type:
         break
@@ -1022,7 +1043,7 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan") -> Ar
 
 
 def _associative_op(el, combine, acc_type, x_type) -> str | None:
-  """Return the associative primitive name if ``combine`` may be regrouped, else None."""
+  """Return the associative primitive name (or ``"structured"``) if ``combine`` may be regrouped, else None."""
   a, x = Var("acc", acc_type), Var("x", x_type)
   el.loop_depth += 1
   try:
@@ -1037,6 +1058,12 @@ def _associative_op(el, combine, acc_type, x_type) -> str | None:
         and {id(_strip(core.args[0])), id(_strip(core.args[1]))} == {id(a), id(x)}
       ):
         return core.op
+      if isinstance(r, Expr) and acc_type.strong is x_type.strong and r.type.strong is acc_type.strong:
+        from ..transforms.algebraic_properties import analyze_combiner_ir
+
+        laws = analyze_combiner_ir(blk, [a], [x], [r])
+        if len(laws) == 1 and laws[0].associative:
+          return laws[0].canonical_op if laws[0].canonical_op in ops.ASSOCIATIVE else "structured"
       return None
   finally:
     el.loop_depth -= 1

@@ -75,7 +75,8 @@ class Cloner:
     bindings = [(self.var(c.result), self.var(c.a), self.var(c.b)) for c in f.carries]
     combine = self.block(f.combine)
     carries = [
-      ir.Carry(r, self.expr(c.value), ca, cb, self.expr(c.combined)) for c, (r, ca, cb) in zip(f.carries, bindings)
+      ir.Carry(r, self.expr(c.value), ca, cb, self.expr(c.combined), None if c.init is None else self.expr(c.init))
+      for c, (r, ca, cb) in zip(f.carries, bindings)
     ]
     return ir.Fold(
       result,

@@ -64,6 +64,7 @@ float division by zero yields `inf` / `nan`.
 |---|---|
 | `f(x, _backend="python")` | Run the original Python function uncompiled to separate an algorithm bug from a compiler issue |
 | `par.show_rewrite(f, *args)` | Report which algebraic laws fired and operator counts before/after optimization |
+| `par.inspect_algebraic_properties(f, *args)` | Inspect inferred algebraic laws, exactness, axis roles, and counterexamples on any plain Python function without JIT compilation |
 | `f.specialize(*args)` | Compile without running; returns a [`Specialization`](api.md) with `.operators`, `.ir`, `.source`, `.kernels`, `.signature` |
 | `f.inspect(*args)` | Print the lowered loop IR |
 | `@par.jit(fusion=False)` | Disable fusion to isolate whether an issue is fusion-related |

@@ -389,6 +389,7 @@ class Carry:
   a: Var
   b: Var
   combined: Expr
+  init: Expr | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -847,7 +848,10 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     return (s.n, s.count, *(val for _, val in s.values))
   if isinstance(s, IndexScan):
     f = s.fold
-    return (s.n, f.value, f.combined) + ((f.init,) if f.init is not None else ())
+    out = [s.n, f.value, f.combined] + ([f.init] if f.init is not None else [])
+    for c in f.carries:
+      out += [c.value, c.combined] + ([c.init] if c.init is not None else [])
+    return tuple(out)
   if isinstance(s, IndexWavefront):
     return (
       *s.shape,
@@ -893,7 +897,10 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
   if isinstance(s, IndexExpand):
     return (s.index, s.emit_index, s.offsets, s.total, *(buf for buf, _ in s.values))
   if isinstance(s, IndexScan):
-    return (s.index, s.fold.result, s.fold.a, s.fold.b)
+    defs = [s.index, s.fold.result, s.fold.a, s.fold.b]
+    for c in s.fold.carries:
+      defs.extend((c.result, c.a, c.b))
+    return tuple(defs)
   if isinstance(s, IndexWavefront):
     extra = (s.max_val, s.best_i, s.best_j) if s.track_max and s.max_val is not None else ()
     return (

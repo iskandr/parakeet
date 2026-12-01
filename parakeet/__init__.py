@@ -148,6 +148,21 @@ from .sparse import AnnotatedMatrix, CompressedMatrix, from_anndata, from_scipy,
 from .spatial import BlockMask
 from .target import MatrixUnit
 from .torch import torch_op
+from .transforms.algebraic_properties import (
+  AxisRole,
+  CoupledGroupLaw,
+  Exactness,
+  FunctionAlgebraicSummary,
+  PrimarySummary,
+  RecordSummary,
+  SemiringLaw,
+  SharedIntermediate,
+  StabilityFacts,
+  StaticSummary,
+  StructuralInvariant,
+  TupleSummary,
+  inspect_algebraic_properties,
+)
 from .transforms.verify import TargetHullViolation, check_target_hull, verify, verify_target_hull
 from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
@@ -247,6 +262,9 @@ __all__ = [
   "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
   "from_dlpack",
   "torch_op",
+  "AxisRole", "CoupledGroupLaw", "Exactness", "FunctionAlgebraicSummary", "PrimarySummary", "RecordSummary",
+  "SemiringLaw", "SharedIntermediate", "StabilityFacts", "StaticSummary", "StructuralInvariant", "TupleSummary",
+  "inspect_algebraic_properties",
     "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
