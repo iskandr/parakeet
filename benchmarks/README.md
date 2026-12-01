@@ -47,6 +47,10 @@ PARAKEET_BENCH_MODE=cpu PARAKEET_COLAB_TPU=v5e1 PARAKEET_BENCHMARKS=array,divers
 
 ## Regenerating benchmark figures
 
+After refreshing both release bundles in `docs/assets/suite-a100.json` and
+`docs/assets/suite-cpu32.json`, regenerate the release report, its figures,
+and the performance guide tables from those measurements.
+
 ```bash
 python tools/gen_benchmark_figures.py
 ```

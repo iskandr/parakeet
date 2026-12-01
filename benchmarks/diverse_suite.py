@@ -734,7 +734,7 @@ def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
 
     _record(arms, "scikit-learn (L-BFGS solver)", _sk_lr, repeats)
 
-  return {"label": "L2 Logistic Regression (100k × 64, 50 GD steps)", "arms": arms}
+  return {"label": f"L2 Logistic Regression ({n:,} × {d:,}, {n_steps} GD steps)", "arms": arms}
 
 
 def bench_dtw(repeats: int) -> dict:

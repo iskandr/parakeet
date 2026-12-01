@@ -1,0 +1,346 @@
+"""Refresh the measurement blocks and figures in docs/release-benchmarks.md.
+
+Run with `python -m tools.render_release_benchmarks` after collecting both
+release bundles. Preserve the surrounding hand-written discussion and anchors.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from statistics import median
+
+from benchmarks.registry import BENCHMARKS
+from tools import gen_benchmark_figures as figures
+
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+DEVICES = ("A100", "32-core CPU")
+ARRAYS = {
+  "nn": "Exact 1-NN search",
+  "rbf": "Gaussian RBF kernel regression",
+  "causal": "Causal self-attention",
+  "split": "GBDT histogram split",
+  "cce": "Linear cross-entropy",
+}
+
+
+@dataclass
+class Workload:
+  title: str
+  subtitle: str = ""
+  arms: dict = field(default_factory=lambda: defaultdict(dict))
+
+
+def method_label(key):
+  if key.startswith(("parakeet_", "torch_", "jax_")):
+    return (
+      key.replace("parakeet_", "Parakeet ")
+      .replace("torch_sdpa_compile", "torch.compile SDPA")
+      .replace("torch_compile", "torch.compile")
+      .replace("torch_eager", "PyTorch eager")
+      .replace("jax_jit", "JAX jit")
+      .replace("nn_module", "nn.Module")
+      .replace("batched", "functional")
+      .replace("_", " ")
+      .replace("tf32", "TF32")
+      .replace("fp32", "FP32")
+      .replace("nvrtc", "NVRTC")
+      .replace("ptx", "PTX")
+    )
+  return figures._clean_suite_method_label(key)
+
+
+def shape_text(shapes):
+  return " · ".join(" × ".join(f"{d:,}" for d in s) for s in shapes)
+
+
+def collect(bundles):
+  groups = defaultdict(dict)
+
+  def workload(group, key, title, subtitle=""):
+    return groups[group].setdefault(key, Workload(title, subtitle))
+
+  def add_method(w, device, key, row):
+    label = method_label(key)
+    if label in w.arms[device]:
+      raise ValueError(f"Duplicate implementation label {label} in {w.title} on {device}")
+    w.arms[device][label] = row
+
+  for device, bundle in zip(DEVICES, bundles, strict=True):
+    stages = bundle["stages"]
+    for r in stages["array"]["rows"]:
+      task = r["task"]
+      w = workload(task, task, ARRAYS[task], shape_text(r["shapes"]))
+      add_method(w, device, r["method"], r)
+    for stage in ("diverse", "scientific", "bio", "isovar", "pandas"):
+      for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
+        key = raw_key.removesuffix("_gpu")
+        group = key.split("_")[0] if stage == "diverse" else stage
+        title = w["label"].replace(", GPU)", ")")
+        row = workload(group, key, title)
+        row.arms[device].update(w["arms"])
+    for key, arms in stages.get("trees", {}).get("datasets", {}).items():
+      row = workload("trees", key, f"Single-tree training on {key} data", "50,000 rows × 16 features, maximum depth 6")
+      row.arms[device].update(arms)
+    for stage in ("nanogpt", "cuda_compilers"):
+      for config, arms in stages.get(stage, {}).get("configs", {}).items():
+        row = workload(stage, config, f"nanoGPT training · {config.replace('_', ' ')}")
+        for key, arm in arms.items():
+          add_method(row, device, key, arm)
+    for row in stages.get("pairwise", {}).get("rows", []):
+      n = row["references"]
+      w = workload(
+        "pairwise",
+        str(n),
+        f"Exact 1-NN · {n:,} reference points",
+        f"{row['queries']:,} queries × {row['features']} features",
+      )
+      style = {"numpy": "NumPy style", "dsl": "combinators"}[row["source"]]
+      label = f"Parakeet ({style}) · {'tiled' if row['enabled'] else 'untiled'}"
+      w.arms[device][label] = row
+    for row in stages.get("shape_reuse", {}).get("rows", []):
+      task = row["task"]
+      shape = shape_text(row["shapes"])
+      key = f"{task}-" + "-".join(str(d) for d in row["shapes"][0])
+      w = workload("shape_reuse", key, ARRAYS[task], shape)
+      add_method(w, device, row["method"], row)
+  return groups
+
+
+def status(row):
+  if not row:
+    return "—"
+  if row.get("samples_ms"):
+    if "loss_mismatch_vs_ref" in row:
+      return f"{row['median_ms']:,.3f} (initial loss differs by {row['loss_mismatch_vs_ref']:g})"
+    return f"{row['median_ms']:,.3f}"
+  reason = str(row.get("error") or row.get("skipped") or row.get("unsupported") or "No samples")
+  if "MemoryError" in reason or "out of memory" in reason.lower():
+    return "Memory limit"
+  if "BackendUnavailable" in reason or row.get("unsupported"):
+    return "Unsupported"
+  return reason.splitlines()[0].replace("|", " / ")[:100]
+
+
+def first_call(row):
+  val = row.get("first_call_s", row.get("compile_s"))
+  return "—" if val is None else f"{val:,.3f}"
+
+
+def figure_path(group, key):
+  """Keep established figure URLs when the workload and hardware tier match."""
+  if group in (*ARRAYS, "bilateral", "logreg", "lorenz", "sinkhorn"):
+    return f"bench-suite-{'1nn' if group == 'nn' else group}-gpu-cpu.svg"
+  if group == "trees":
+    return f"bench-trees-{key}-cpu32.svg"
+  if group == "scientific":
+    short = "blackscholes" if key.startswith("black_scholes") else key.split("_")[0]
+    return f"bench-sci-{short}-gpu-cpu.svg"
+  if group == "isovar":
+    return "bench-bio-isovar-cpu32.svg"
+  if group == "bio":
+    legacy = {
+      "gotoh": "gotoh-cpu32",
+      "patro": "rna-cpu32",
+      "tanimoto": "tanimoto-gpu-cpu",
+      "bam": "pileup-gpu-cpu",
+      "ramachandran": "ramachandran-gpu-cpu",
+      "contact": "contact-gpu-cpu",
+    }
+    prefix = key.split("_")[0]
+    if prefix in legacy:
+      return f"bench-bio-{legacy[prefix]}.svg"
+  if group == "nanogpt":
+    return f"bench-suite-nanogpt-{key.split('_')[0]}-a100.svg"
+  if group == "cuda_compilers":
+    return f"bench-a100-compilers-{key.split('_')[0]}.svg"
+  return f"release/{group}-{key}.svg"
+
+
+def render(group, key, w, assets, release):
+  title, _, details = w.title.partition(" (")
+  subtitle = w.subtitle or details.removesuffix(")")
+  depth = "####" if group in {"pairwise", "cuda_compilers"} else "###"
+  lines = [] if group == key and group in ARRAYS else [f"{depth} {w.title}", ""]
+  if w.subtitle:
+    lines.extend([w.subtitle, ""])
+  series = []
+  for device in DEVICES:
+    arms = []
+    for label, row in w.arms[device].items():
+      if samples := row.get("samples_ms"):
+        arms.append((label, samples, *figures._classify_arm_color(label)))
+    series.append(sorted(arms, key=lambda arm: median(arm[1])))
+
+  if any(series):
+    name = figure_path(group, key)
+    if group in {"cuda_compilers", "shape_reuse"}:
+      is_gpu = group == "cuda_compilers"
+      device = DEVICES[0 if is_gpu else 1]
+      field_name = "compile_s" if is_gpu else "first_call_s"
+      rows = [
+        (label, w.arms[device][label][field_name], samples, color, pk)
+        for label, samples, color, pk in series[0 if is_gpu else 1]
+      ]
+      svg = figures._make_compiler_two_panel_svg(
+        title=title,
+        subtitle=subtitle or device,
+        rows=rows,
+        footer=f"{release} · {device}",
+        first_call_label="Cold compile time (s)" if is_gpu else "First call at this shape (s)",
+      )
+    else:
+      svg = figures._make_combined_gpu_cpu_dot_svg(
+        title=title,
+        subtitle=subtitle,
+        gpu_arms=series[0],
+        cpu_arms=series[1],
+        cpu_label="CPU · 32 cores",
+        footer=f"{release} · Bars show median latency. Each dot represents one timed call.",
+      )
+    (assets / name).write_text(svg)
+    lines.extend([f"![{w.title}](assets/{name})", ""])
+
+  devices = [d for d in DEVICES if w.arms[d]]
+  header = ["Implementation", *(f"{d} median (ms)" for d in devices), *(f"{d} first call (s)" for d in devices)]
+  if group == "pairwise":
+    header.extend(["Temporary global storage (KiB)", "Shared score tile (KiB/block)"])
+  lines.extend(["| " + " | ".join(header) + " |", "|---" + "|---:" * (len(header) - 1) + "|"])
+  for label in dict.fromkeys(label for d in devices for label in w.arms[d]):
+    rows = [w.arms[d].get(label, {}) for d in devices]
+    values = [status(row) for row in rows] + [first_call(row) for row in rows]
+    if group == "pairwise":
+      scratch = rows[0].get("ir_scratch", [])
+      for shared in (False, True):
+        size = sum(item["bytes"] for item in scratch if item["shared_score_tile"] == shared)
+        values.append(f"{size / 1024:,.1f}")
+    lines.append("| " + " | ".join([label.replace("|", " / "), *values]) + " |")
+  return "\n".join(lines)
+
+
+def render_hardware(bundles):
+  revision = bundles[0]["revision"]
+  blocks = [
+    f"Measured commit [`{revision[:12]}`](https://github.com/iskandr/parakeet/commit/{revision}).",
+    "| Tier | Hardware allocation | Python | NumPy | PyTorch | JAX |",
+    "|---|---|---|---|---|---|",
+  ]
+  jobs = []
+  for device, bundle in zip(DEVICES, bundles, strict=True):
+    runs = bundle["runs"]
+    provenance = [m["provenance"] for m in runs.values() if "provenance" in m]
+    versions = [", ".join(sorted({m["python"] for m in provenance}))]
+    versions.extend(
+      ", ".join(sorted({m["packages"].get(pkg, "—") for m in provenance})) for pkg in ("numpy", "torch", "jax")
+    )
+    hardware = (
+      ", ".join(sorted({m["gpu"].split(",")[0] for m in runs.values() if "gpu" in m}))
+      if device == "A100"
+      else "32 logical CPUs per worker"
+    )
+    blocks.append("| " + " | ".join([device, hardware, *versions]) + " |")
+    links = [f"[{key.replace(',', ', ')}]({m['run_url']})" for key, m in runs.items() if m.get("run_url")]
+    if links:
+      jobs.append(f"{device} runs · " + " · ".join(links))
+  blocks.insert(1, "")
+  return "\n".join(blocks) + "\n\n" + "\n\n".join(jobs)
+
+
+def render_guide(bundles):
+  gpu, cpu = (b["stages"]["guide"] for b in bundles)
+  page = DOCS / "performance.md"
+  text = page.read_text()
+
+  def table(marker, columns, rows):
+    nonlocal text
+    body = ["| " + " | ".join(columns) + " |", "|---" + "|---:" * (len(columns) - 1) + "|"]
+    for name, *values in rows:
+      cells = ["—" if x is None else f"{x:,.2f}" for x in values]
+      body.append("| " + " | ".join([name, *cells]) + " |")
+    opening, closing = f"<!-- {marker} -->", f"<!-- end {marker} -->"
+    before, rest = text.split(opening)
+    _, after = rest.split(closing)
+    text = before + opening + "\n\n" + "\n".join(body) + "\n\n" + closing + after
+
+  table(
+    "CPU microbenchmarks",
+    ["Workload", "NumPy (ms)", "1 core (ms)", "32 cores (ms)"],
+    [(r["name"], r["numpy"], r["c"], r["multicore"]) for r in cpu["microbenchmarks"]],
+  )
+  gpu_rows = {r["kernel"]: r for r in gpu["showcase"]}
+  table(
+    "GPU showcase",
+    ["Kernel and size", "NumPy (ms)", "1 core (ms)", "32 cores (ms)", "A100 (ms)"],
+    [
+      (
+        r["kernel"] + " · " + r.get("size", gpu_rows[r["kernel"]].get("size", "")),
+        r.get("numpy"),
+        r.get("c"),
+        r.get("multicore"),
+        gpu_rows[r["kernel"]].get("cuda"),
+      )
+      for r in cpu["showcase"]
+    ],
+  )
+  t = cpu["tiling"]
+  table(
+    "CPU tiling",
+    ["Schedule", "1 core (ms)", "32-core worker (ms)"],
+    [
+      ("Untiled", t["untiled c"], t["untiled multicore"]),
+      ("Tiled", t["tiled c"], t["tiled multicore"]),
+      ("NumPy BLAS", None, t["NumPy BLAS"]),
+    ],
+  )
+  page.write_text(text)
+
+
+def main():
+  assets = DOCS / "assets"
+  (assets / "release").mkdir(exist_ok=True)
+  bundles = [json.loads((assets / f"suite-{name}.json").read_text()) for name in ("a100", "cpu32")]
+  for bundle, device in zip(bundles, ("cuda", "cpu"), strict=True):
+    supported = {b.suite for b in BENCHMARKS if (b.supports_gpu if device == "cuda" else b.supports_cpu)}
+    required = supported | {"guide", "pairwise" if device == "cuda" else "shape_reuse"}
+    missing = required.difference(bundle["stages"])
+    if missing:
+      raise ValueError(f"{device} release bundle is missing {sorted(missing)}")
+  commits = {b["revision"] for b in bundles}
+  versions = {b["release"] for b in bundles}
+  if len(commits) != 1 or len(versions) != 1:
+    raise ValueError("Both hardware tiers must report the same release and commit")
+  groups = collect(bundles)
+  page = DOCS / "release-benchmarks.md"
+  included = set()
+
+  def replace(match):
+    names = match[1].split(",")
+    blocks = []
+    for name in names:
+      if not groups.get(name):
+        raise ValueError(f"Missing release measurements for {name}")
+      included.add(name)
+      for key, w in groups[name].items():
+        blocks.append(render(name, key, w, assets, bundles[0]["release"]))
+    return match[0].split("\n", 1)[0] + "\n\n" + "\n\n".join(blocks) + "\n\n<!-- end measurements -->"
+
+  rendered = re.sub(
+    r"<!-- measurements ([\w,]+) -->.*?<!-- end measurements -->", replace, page.read_text(), flags=re.S
+  )
+  if set(groups) != included:
+    raise ValueError(f"Missing sections for {set(groups) - included}")
+  rendered = re.sub(
+    r"<!-- hardware records -->.*?<!-- end hardware records -->",
+    lambda _: "<!-- hardware records -->\n\n" + render_hardware(bundles) + "\n\n<!-- end hardware records -->",
+    rendered,
+    flags=re.S,
+  )
+  page.write_text(rendered)
+  render_guide(bundles)
+
+
+if __name__ == "__main__":
+  main()
