@@ -355,6 +355,16 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     from ..encoded import from_biotite_sequence
 
     return classify(from_biotite_sequence(value), leaves, fixups)
+  if any(
+    base.__module__.startswith("scipy.sparse.") and base.__name__ in ("spmatrix", "sparray") for base in t.__mro__
+  ):
+    from ..sparse import from_scipy
+
+    return classify(from_scipy(value), leaves, fixups)
+  if any(base.__module__.partition(".")[0] == "anndata" and base.__name__ == "AnnData" for base in t.__mro__):
+    from ..sparse import from_anndata
+
+    return classify(from_anndata(value), leaves, fixups)
   if any(base.__module__.startswith("xarray.") and base.__name__ in ("DataArray", "Dataset") for base in t.__mro__):
     from ..xarray import from_xarray
 

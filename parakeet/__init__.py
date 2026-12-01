@@ -22,6 +22,7 @@ import numpy as _np
 
 from . import arrow, dsl, errors, frontend, lib, ndtypes, nn, numpy, optim, pandas, prims, syntax, transforms
 from ._version import __version__
+from .alignment import AlignmentBatch, from_alignment_arrow, from_packed_columns, from_pysam
 from .api import (
   DeviceArray,
   Specialization,
@@ -131,6 +132,7 @@ from .ndtypes import (
 )
 from .packed import BitPackedArray, PackedRows, packed_hamming, packed_tanimoto, reverse_complement_words, rolling_codes
 from .ragged import RaggedArray
+from .sparse import AnnotatedMatrix, CompressedMatrix, from_anndata, from_scipy, normalize_rows
 from .spatial import BlockMask
 from .target import MatrixUnit
 from .torch import torch_op
@@ -228,6 +230,7 @@ def clear_cache() -> int:
 
 
 __all__ = [
+  "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
   "from_dlpack",
   "torch_op",
     "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "from_biotite_sequence", "FallbackWarning",

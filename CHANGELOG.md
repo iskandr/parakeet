@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.13
+
+- Added native compressed sparse and AnnData inputs, normalized Arrow alignment batches and pysam snapshots. Compiled operations include sparse products, row normalization, coverage and pileup.
+
 ## 1.28.12
 
 - Added native eager xarray inputs, named-axis arithmetic and reductions, positional and coordinate selection, rolling and coarsened statistics, and metadata-preserving gradients.
