@@ -537,7 +537,7 @@ def to_device(value, backend: str | None = None):
         return x
       x = x.numpy()
     if isinstance(x, np.ndarray):
-      arr = np.ascontiguousarray(x)
+      arr = x if x.flags.c_contiguous else np.ascontiguousarray(x)
       da = DeviceArray(arr, dev)
       da.ensure_device()
       return da

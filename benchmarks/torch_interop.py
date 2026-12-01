@@ -110,8 +110,10 @@ def native_transformer(device, repeats):
       launches, uploads, downloads = (
         a - b for a, b in zip((dev.launches, dev.uploads, dev.downloads), before, strict=True)
       )
-      if launches <= 0 or uploads:
-        raise AssertionError(f"native module forward/backward issued {launches} CUDA launches and {uploads} uploads")
+      if launches <= 0 or uploads or downloads:
+        raise AssertionError(
+          f"native module forward/backward issued {launches} CUDA launches, {uploads} uploads and {downloads} downloads"
+        )
       residency.update(launches=launches, host_to_device=uploads, device_to_host=downloads)
       return result
   else:

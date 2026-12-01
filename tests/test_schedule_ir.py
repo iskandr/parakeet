@@ -74,6 +74,18 @@ def test_schedule_cpu_vs_gpu_and_ordered_semantics():
   assert not m_ord.parallel
 
 
+def test_single_output_with_a_dynamic_inner_loop_stays_on_gpu():
+  n = ir.Var("n", I)
+  for target, parallel in ((_gpu_target(), True), (_cpu_target(), False)):
+    i, j = ir.Var("i", I), ir.Var("j", I)
+    body = [ir.ForRange(j, ir.Const(0, I), n, ir.Const(1, I), [], ir.Scope("loop"))]
+    op = ir.IndexMap((ir.Const(1, I),), (i,), body, ir.Scope("loop"), ordered=False, parallel=True)
+    fn = _make_fn([op], [n])
+    schedule_ops(fn, SimpleNamespace(parallel=True, target=target))
+    verify_schedule(fn)
+    assert op.schedule.is_parallel == parallel
+
+
 def test_schedule_resolves_nested_parallel_and_tiny_vs_heavy():
   n = ir.Var("n", I)
   i, j = ir.Var("i", I), ir.Var("j", I)
