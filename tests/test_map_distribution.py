@@ -1,0 +1,90 @@
+"""Check rectangular map distribution through the public CUDA JIT entry point."""
+
+import sys
+
+import numpy as np
+import pytest
+
+import parakeet as par
+from examples.algebraic_gallery import causal_attention_par, rbf_regression_comp
+from parakeet.syntax import ir
+
+
+@par.jit
+def centered_distances(x, y):
+  def center(row):
+    values = np.array([np.sum((row + other) ** 2) for other in y])
+    return values - np.max(values)
+
+  return par.map(center, x)
+
+
+@par.jit
+def sum_centered_distances(x, y):
+  def center(row):
+    values = np.array([np.sum((row + other) ** 2) for other in y])
+    return np.sum(values - np.max(values))
+
+  return par.map(center, x)
+
+
+def _check_cuda():
+  from parakeet.backends.cuda import CudaDevice
+
+  rng = np.random.default_rng(825)
+
+  def normal(shape):
+    return rng.normal(size=shape).astype(np.float32)
+
+  def check(fn, args, scores, values):
+    weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    expected = (weights / weights.sum(axis=-1, keepdims=True)) @ values
+    device = CudaDevice.get()
+    before = device.launches
+    result = fn(*args)
+    assert device.launches > before
+    np.testing.assert_allclose(result, expected, rtol=4e-3, atol=4e-3)
+    lowered = fn.trace_passes(*args)
+    assert any(isinstance(s, ir.ParLoop) and s.monoidal_tile for s in ir.walk_stmts(lowered.body))
+
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error", tensor_cores=True):
+    x, y, targets = normal((5, 4)), normal((17, 4)), normal((17, 3))
+    gamma = np.float32(-0.3)
+    check(rbf_regression_comp, (x, y, targets, gamma), ((x[:, None] - y) ** 2).sum(axis=-1) * gamma, targets)
+    distances = ((x[:, None] + y) ** 2).sum(axis=-1)
+    expected = distances - distances.max(axis=1, keepdims=True)
+    before = CudaDevice.get().launches
+    np.testing.assert_allclose(centered_distances(x, y), expected, atol=1e-5)
+    assert CudaDevice.get().launches > before
+
+    # A scalar result per row cannot justify a materialized all-pairs buffer.
+    allocations = {}
+
+    def inspect(stage, fn):
+      if stage in ("normalize", "map distribution"):
+        allocations[stage] = [s.var for s in fn.body if isinstance(s, ir.Alloc)]
+
+    with par.options(device_fallback="silent"):
+      sum_centered_distances.trace_passes(x, y, _trace=inspect)
+    assert allocations["normalize"] == allocations["map distribution"]
+    q, k, v = normal((2, 3, 7, 4)), normal((2, 3, 7, 4)), normal((2, 3, 7, 2))
+    scores = (q @ k.swapaxes(-1, -2)) * np.float32(q.shape[-1] ** -0.5)
+    check(causal_attention_par, (q, k, v), np.where(np.tri(7, dtype=bool), scores, -1e9), v)
+    assert rbf_regression_comp(x[:0], y[:0], targets[:0], gamma).shape == (0, 3)
+    with pytest.raises(ValueError, match="zero-size"):
+      rbf_regression_comp(x, y[:0], targets[:0], gamma)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires a POSIX C++ toolchain")
+def test_distributed_maps_cuda_sim(tmp_path):
+  from tests.test_backends import run_script
+
+  proc = run_script(
+    tmp_path, "from tests.test_map_distribution import _check_cuda\n_check_cuda()", PARAKEET_CUDA_SIMULATE="1"
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(par.available_backends().get("cuda") != "ok", reason="CUDA device required")
+def test_distributed_maps_cuda_device():
+  _check_cuda()

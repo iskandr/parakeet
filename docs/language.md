@@ -16,6 +16,7 @@ dissolve completely during compilation.
 * [Lists and dynamic loops](#lists-and-dynamic-loops)
 * [Objects, plain Python classes, and OOP](#objects-parnnmodule-and-records)
 * [Strings, alphabets, and tokenization](#strings-alphabets-and-tokenization)
+* [Semantic hull and early rejection](#semantic-hull)
 * [Differences from CPython / NumPy](#differences-from-cpython-numpy)
 
 ---
@@ -310,6 +311,23 @@ vocab = par.Vocab.from_text(corpus)  # sorted character vocabulary -> int64 IDs
 Indexing `DNA[seq]`, `GC[seq]`, or testing `ch in {"G", "C"}` inside `@par.jit`
 compiles directly to a 256-byte LUT gather with no `IntEnum` or dictionary
 boilerplate.
+
+---
+
+## Semantic hull and early rejection {#semantic-hull}
+
+Constructs outside Parakeet's compiled subset fail at compile time with an
+informative exception pointing at the offending source line rather than silently
+falling back or producing undefined behavior:
+
+| Out-of-hull category | Examples | Compile-time error |
+|---|---|---|
+| **Host I/O, callbacks, and reflection** | `print()`, `open()`, `eval()`, `exec()`, `setattr()`, `globals()`, `locals()`, arbitrary C/Python host calls | `UnsupportedError` |
+| **Global or captured state mutation** | `global x`, `nonlocal x`, mutating a global/captured `dict` or object attribute | `UnsupportedError` |
+| **Unsupported control flow & callables** | generators (`yield` / `yield from`), `async def`, `try`/`except`, `with`, `import`, `class`, direct or mutual recursion | `UnsupportedError` |
+| **Dynamic / heterogeneous containers** | non-string dict keys, runtime-indexed dicts or heterogeneous lists, object-dtype or masked NumPy arrays, cyclic object graphs, integers exceeding 64 bits | `StaticValueError`, `TypeInferenceError`, or `TypeError` |
+| **Type or rank mismatches** | incompatible types across branches (array vs. `None`, 1D vs. 2D), runtime-computed `axis=`, mutating a frozen dataclass | `CompileError`, `StaticValueError`, or `TypeInferenceError` |
+| **GPU target semantic hull** | `float64`, `erfc`/`lgamma`/`tgamma`, atomics, or >28 arrays on Metal; dynamic heap allocations, runtime buffer selection, nested parallel loops, or host-only calls inside GPU `ParLoop`s | `BackendUnavailable` (raised right after lowering by `par.verify_target_hull` before backend codegen; opt into CPU fallback via `par.options(device_fallback="warn")`) |
 
 ---
 

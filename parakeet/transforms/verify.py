@@ -17,7 +17,10 @@ invariants the middle end and backends depend on:
 
 from __future__ import annotations
 
-from ..errors import InternalError
+from dataclasses import dataclass
+
+from ..config import config
+from ..errors import BackendUnavailable, InternalError, SourceLocation
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from ..syntax.ir import (
@@ -47,6 +50,7 @@ from ..syntax.ir import (
   Var,
   While,
 )
+from ..target import TargetProfile
 
 
 def _fail(fn: Function, phase: str, msg: str) -> None:
@@ -479,4 +483,203 @@ def verify_schedule(fn: Function, stage: str = "after schedule") -> Function:
   return fn
 
 
-__all__ = ["verify", "verify_schedule"]
+# ---------------------------------------------------------------------------
+# Early target semantic-hull verification
+# ---------------------------------------------------------------------------
+
+# Float libm primitives emitted by C/CUDA that Metal Shading Language lacks.
+_METAL_UNSUPPORTED_MATH = frozenset({"erfc", "lgamma", "tgamma"})
+_METAL_MAX_BUFFERS = 28
+_CUDA_ATOMIC_ADD_DTYPES = frozenset({"float32", "float64", "int32", "uint32"})
+_MAX_GPU_STACK_ALLOC = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class TargetHullViolation:
+  """One lowered parallel-loop construct that falls outside a target's semantic hull."""
+
+  target: str
+  construct: str
+  reason: str
+  hint: str | None = None
+  location: SourceLocation | None = None
+
+  def format(self, fn_name: str) -> str:
+    where = f" at {self.location.short()}" if self.location is not None else ""
+    parts = [f"{fn_name}: parallel loop{where} is outside the {self.target} target hull because {self.reason}"]
+    if self.hint:
+      parts.append(f"hint: {self.hint}")
+    if self.location is not None:
+      parts.append(self.location.frame())
+    return "\n".join(parts)
+
+
+def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHullViolation]:
+  from ..backends.device import DevicePlanner
+
+  metal = target.kind == "metal"
+  label = "Metal" if metal else "CUDA"
+  violations: dict[tuple[str, str], TargetHullViolation] = {}
+  fallback_hint = "use backend='auto' or parakeet.options(device_fallback='warn') to run this loop on CPU"
+
+  def add(construct: str, reason: str, hint: str = fallback_hint) -> None:
+    key = (construct, reason)
+    if key not in violations:
+      violations[key] = TargetHullViolation(label, construct, reason, hint, loop.loc)
+
+  def check_type(t: ScalarType | BufType) -> None:
+    elt = t.elt if isinstance(t, BufType) else t
+    if not target.supports_float64 and elt.name == "float64":
+      add(
+        "float64",
+        "it uses float64, which Apple GPUs do not support",
+        "use float32 inputs and np.float32 scalars, or enable CPU fallback",
+      )
+
+  def check_expr(expr: Expr) -> None:
+    for x in ir.walk_expr(expr):
+      check_type(x.type)
+      if isinstance(x, ir.Prim) and metal and x.op in _METAL_UNSUPPORTED_MATH:
+        add(f"math:{x.op}", f"the math function '{x.op}' is not available in Metal")
+      elif isinstance(x, ir.RtCall) and (not x.pure or (metal and x.name == "rand_f64")):
+        add(f"rtcall:{x.name}", f"the runtime function '{x.name}' is not available on the GPU")
+
+  def check_block(stmts, *, allow_stack_alloc: bool = False) -> None:
+    for s in ir.walk_stmts(stmts):
+      if isinstance(s, Alloc):
+        stack_ok = (
+          allow_stack_alloc and s.stack and isinstance(s.count, ir.Const) and 1 <= s.count.value <= _MAX_GPU_STACK_ALLOC
+        )
+        if not stack_ok:
+          add("device_alloc", "it allocates temporary arrays inside a GPU parallel loop")
+      elif isinstance(s, Incref):
+        add("device_refcount", "it keeps references to temporary arrays inside a GPU parallel loop")
+      elif isinstance(s, Release) or (isinstance(s, ReleaseScope) and s.scope.owned):
+        add("device_alloc", "it releases temporary arrays inside a GPU parallel loop")
+      elif isinstance(s, Assign) and isinstance(s.var.type, BufType):
+        add("device_buf_select", "it selects between arrays at run time inside a GPU parallel loop")
+      elif isinstance(s, ParLoop) and not (isinstance(s.nchunks, ir.Const) and s.nchunks.value == 1):
+        add("nested_parloop", "it contains a nested parallel loop inside a GPU kernel")
+      elif isinstance(s, Store) and s.atomic is not None:
+        elt = s.buf.type.elt.name
+        if metal or s.atomic != "add" or elt not in _CUDA_ATOMIC_ADD_DTYPES:
+          add(f"atomic:{s.atomic}", f"atomic {s.atomic} stores on {elt} are not supported in {label} kernels")
+      for v in ir.stmt_defs(s):
+        check_type(v.type)
+      for e in ir.stmt_exprs(s):
+        check_expr(e)
+
+  free = DevicePlanner.free_vars(loop)
+  for v in free:
+    check_type(v.type)
+  nbufs = sum(isinstance(v.type, BufType) for v in free)
+  if metal and nbufs > _METAL_MAX_BUFFERS:
+    add("buffer_limit", f"it uses {nbufs} arrays (Metal kernels are limited to {_METAL_MAX_BUFFERS})")
+
+  def check_stage(stage: ir.TileStage) -> None:
+    check_type(stage.buf.type)
+    check_block(stage.body)
+    check_expr(stage.value)
+
+  # Specialized kernels execute the attached device plan. The lowered scalar
+  # body can contain allocations solely for the corresponding host algorithm.
+  mp = loop.monoidal_tile
+  wp = loop.warp_reduce
+  sp = loop.shared_tile
+  if mp is not None:
+    check_type(mp.elt)
+    if metal and mp.kind in ("flash_monoid_bwd", "cce_bwd") and mp.elt.name != "float32":
+      add("metal_atomic_dtype", "Metal monoidal backward atomics require float32")
+    for stage in mp.stages.values():
+      check_stage(stage)
+    for e in (
+      *mp.batch_shape,
+      mp.m_dim,
+      mp.n_dim,
+      mp.k_dim,
+      mp.d_dim,
+      mp.score_scale,
+      mp.mask_cond,
+      mp.mask_index,
+      mp.mask_fill,
+      mp.tile_false_guard,
+      mp.tile_true_guard,
+      *mp.aux_exprs.values(),
+    ):
+      if e is not None:
+        check_expr(e)
+  elif wp is not None and wp.stages and not metal:
+    for e in (*wp.shape, wp.k_dim):
+      check_expr(e)
+    for stage in wp.stages:
+      check_block(stage.before)
+      check_block([stage.reduce])
+      check_block(stage.after)
+    if wp.epilogue is not None:
+      check_block([wp.epilogue])
+  elif sp is not None:
+    for e in (*sp.shape, *sp.reduce.shape):
+      check_expr(e)
+    for stage in sp.stages:
+      check_stage(stage)
+    for block in (sp.mixed_body, sp.before, sp.after, sp.pre_checks):
+      check_block(block)
+    for fold in sp.mixed_folds:
+      check_block(fold.combine)
+      for e in (fold.value, fold.combined, fold.init):
+        if e is not None:
+          check_expr(e)
+      for carry in fold.carries:
+        check_expr(carry.value)
+        check_expr(carry.combined)
+    if sp.row_fold is not None:
+      check_block(sp.row_fold.rows.body)
+  else:
+    check_block(loop.body, allow_stack_alloc=True)
+  return list(violations.values())
+
+
+def check_target_hull(fn: Function, target: TargetProfile | None) -> list[TargetHullViolation]:
+  """Inspect a lowered ``ir.Function`` and return any target semantic-hull violations.
+
+  Runs right after lowering and before backend code generation so out-of-hull
+  GPU constructs (e.g. ``float64`` or unsupported libm calls on Metal, heap
+  allocations or host-only runtime calls inside a GPU ``ParLoop``) are detected
+  deterministically at compile time.
+  """
+  if target is None or not getattr(target, "is_gpu", False):
+    return []
+  violations: list[TargetHullViolation] = []
+
+  def walk(stmts: list[ir.Stmt]) -> None:
+    for s in stmts:
+      if isinstance(s, ParLoop):
+        violations.extend(_check_parloop_hull(s, target))
+      else:
+        for blk in ir.sub_blocks(s):
+          walk(blk)
+
+  walk(fn.body)
+  return violations
+
+
+def verify_target_hull(
+  fn: Function, target: TargetProfile | None, *, fallback: str | None = None
+) -> list[TargetHullViolation]:
+  """Verify that every lowered parallel loop in ``fn`` fits ``target``'s semantic hull.
+
+  When ``fallback`` (defaulting to ``parakeet.config.device_fallback``) is
+  ``"error"`` and any violation is found, raises :class:`BackendUnavailable`
+  immediately before backend code generation.  Under ``"warn"`` or ``"silent"``,
+  returns the violation list and leaves CPU fallback handling to the device
+  planner.
+  """
+  violations = check_target_hull(fn, target)
+  policy = config.device_fallback if fallback is None else fallback
+  if violations and policy == "error":
+    msg = "\n\n".join(v.format(fn.name) for v in violations)
+    raise BackendUnavailable(msg)
+  return violations
+
+
+__all__ = ["TargetHullViolation", "check_target_hull", "verify", "verify_schedule", "verify_target_hull"]

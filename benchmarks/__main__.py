@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
           "benchmarks.nanogpt_bench",
           "--device",
           "cuda",
-          "--compare-compilers",
+          "--compare-cuda-compilers",
           "--configs",
           "medium",
           "--steps",
@@ -279,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         py,
         "-m",
         "benchmarks.bio_head_to_head",
+        *([] if is_gpu else ["--threads", str(args.threads)]),
         "--device",
         args.device,
         "--repeats",
@@ -295,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
   if "trees" in selected and not is_gpu:
     tr_out = out / "trees_cpu.json"
     _run_step(
-      [py, "-m", "benchmarks.tree_models", "--repeats", "9", "--json", str(tr_out)],
+      [py, "-m", "benchmarks.tree_models", "--threads", str(args.threads), "--repeats", "9", "--json", str(tr_out)],
       env=_stage_env("trees"),
       label="trees_cpu",
     )
@@ -305,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
   if "pandas" in selected and not is_gpu:
     pd_out = out / "pandas_cpu.json"
     _run_step(
-      [py, "-m", "benchmarks.pandas_suite", "--repeats", "11", "--json", str(pd_out)],
+      [py, "-m", "benchmarks.pandas_suite", "--threads", str(args.threads), "--repeats", "11", "--json", str(pd_out)],
       env=_stage_env("pandas"),
       label="pandas_cpu",
     )
@@ -315,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
   if "isovar" in selected and not is_gpu:
     iso_out = out / "isovar_cpu.json"
     _run_step(
-      [py, "-m", "benchmarks.isovar_bench", "--json", str(iso_out)],
+      [py, "-m", "benchmarks.isovar_bench", "--threads", str(args.threads), "--json", str(iso_out)],
       env=_stage_env("isovar"),
       label="isovar_cpu",
     )

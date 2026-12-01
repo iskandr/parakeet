@@ -19,7 +19,7 @@ names raise `AttributeError` listing valid settings.
 | `parallel_grain` | `8192` | `PARAKEET_PARALLEL_GRAIN` | Minimum cheap iterations per chunk before spawning threads |
 | `device_threshold` | `32768` | `PARAKEET_DEVICE_THRESHOLD` | Minimum work (`elements × inner_iters`) to dispatch a loop to GPU (also requires `≥ 1024` elements) |
 | `device_reduce_chunks` | `8192` | – | Number of partial results for GPU reductions |
-| `device_fallback` | `"warn"` | `PARAKEET_DEVICE_FALLBACK` | Action when a loop cannot run on GPU: `"warn"`, `"silent"`, or `"error"` |
+| `device_fallback` | `"error"` | `PARAKEET_DEVICE_FALLBACK` | Action when a loop violates the requested GPU target's semantic hull: `"error"` (fail fast at compile time), `"warn"` (CPU fallback + `FallbackWarning`), or `"silent"` (CPU fallback) |
 | `tensor_cores` | `False` | `PARAKEET_TENSOR_CORES` | Enable TF32 Tensor Cores (inline PTX `mma.sync`) on CUDA `sm_80+` (Metal FP32 `simdgroup_matrix` is exact IEEE FP32 and always enabled) |
 | `cuda_compiler` | `"nvrtc"` | `PARAKEET_CUDA_COMPILER` | CUDA kernel compiler: `"nvrtc"` (default, zero-header NVRTC + CUBIN cache), `"ptx"` (direct PTX 7.8 + NVRTC fallback), or `"nvcc"` (`nvcc --cubin -O3`) |
 | `cc` | auto | `PARAKEET_CC`, `CC` | C compiler executable |

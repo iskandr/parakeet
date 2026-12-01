@@ -86,9 +86,10 @@ class Config:
   device_threshold: int = field(default_factory=lambda: _env_int("PARAKEET_DEVICE_THRESHOLD", 32768))
   #: Number of partial results used for reductions on a GPU.
   device_reduce_chunks: int = 8192
-  #: What to do when a loop cannot run on the requested GPU: "warn" (run on
-  #: the CPU and warn once), "silent" (run on the CPU) or "error".
-  device_fallback: str = field(default_factory=lambda: os.environ.get("PARAKEET_DEVICE_FALLBACK", "warn"))
+  #: What to do when a loop cannot run on an explicitly requested GPU backend:
+  #: "error" (default: fail fast at compile time), "warn" (run on CPU and warn
+  #: once), or "silent" (run on CPU). Has no effect on CPU backends ("auto", etc.).
+  device_fallback: str = field(default_factory=lambda: os.environ.get("PARAKEET_DEVICE_FALLBACK", "error"))
   #: C compiler executable (default: $PARAKEET_CC, $CC, then cc/gcc/clang).
   cc: str | None = field(default_factory=lambda: os.environ.get("PARAKEET_CC") or os.environ.get("CC"))
   #: Extra flags appended to the C compiler command line.

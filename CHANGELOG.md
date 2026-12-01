@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.27.0 (November 30, 2026)
+
+Added an early target semantic-hull verifier right after lowering (before
+backend codegen), made explicit GPU backends fail fast by default on
+out-of-hull loops, blocked silent global/captured dict and object mutations, and
+added a comprehensive negative rejection test suite covering frontend and GPU
+target boundaries.
+
+### Target semantic-hull verification & frontend boundary (`parakeet/transforms/verify.py`, `parakeet/transforms/pipeline.py`, `parakeet/config.py`, `parakeet/api.py`, `parakeet/frontend/elab.py`)
+
+- **Early target semantic-hull verifier (`verify_target_hull`, `check_target_hull`, `TargetHullViolation`):**
+  Added a deterministic post-lowering verifier wired into `pipeline.run` (always
+  active for GPU targets before backend codegen runs) that inspects every
+  lowered `ParLoop` and its shared-tile, monoidal, or CUDA warp-reduction plan against the target
+  hardware hull: `float64` and unsupported libm calls (`erfc`, `lgamma`,
+  `tgamma`) on Metal, Metal's 28-buffer hardware limit, unsupported atomic
+  stores, dynamic heap allocations, refcount operations, runtime buffer
+  selection, nested multi-chunk `ParLoop`s, and impure host-only `RtCall`s.
+  Violations report exact `SourceLocation` frames and remediation hints.
+- Independent rectangular GPU maps can now distribute lane-private arrays across
+  their consumers before fusion. CUDA can stream the RBF comprehension and
+  nested-map causal attention without allocating a score matrix per lane.
+- **Fail-fast default for explicit GPU backends (`config.py`, `api.py`):**
+  Changed `config.device_fallback` default from `"warn"` to `"error"` so
+  explicit `backend="cuda"` / `"metal"` / `"gpu"` calls fail fast at compile
+  time on out-of-hull loops, while `backend="auto"` continues running on CPU and
+  explicit `device_fallback="warn"` / `"silent"` opt into CPU fallback. Included
+  GPU `device_fallback` in the specialization cache key so fallback builds never
+  leak into strict `"error"` calls.
+- **Reject silent global/captured dict and object mutations (`elab.py`):**
+  Mutating a module-global or closure-captured `dict` or object attribute inside
+  `@par.jit` now raises `UnsupportedError` instead of silently shadowing a local
+  copy and leaving host state unchanged.
+- **Negative rejection tests & docs (`tests/test_semantic_hull_rejection.py`, `docs/language.md`, `docs/backends.md`, `docs/configuration.md`, `docs/api.md`):**
+  Added rejection and dispatch tests spanning unsupported Python syntax/I/O,
+  reflection, recursion, global/closure mutation, heterogeneous containers,
+  invalid boundary inputs, emitter-table drift guards, direct `check_target_hull`
+  / `verify_target_hull` checks, pre-codegen enforcement, and CUDA simulator
+  fallback cache isolation.
+
 ## 1.26.0 (November 30, 2026)
 
 Unified and reorganized the benchmark suite behind a declarative registry and

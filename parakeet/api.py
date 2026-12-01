@@ -669,7 +669,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       tensor_cores=config.tensor_cores or config.fast_math,
     )
     toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
-    variant = (backend.cache_key(), options.key(), names, toolchain_key)
+    fallback_key = config.device_fallback if backend.device_kind is not None else None
+    variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
     type_key = (variant, arg_keys, cell_keys)
     static = table.static.get(type_key, frozenset())
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))

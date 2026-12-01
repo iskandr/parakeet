@@ -129,6 +129,9 @@ class BufType:
   def __repr__(self) -> str:
     return f"buf[{self.elt}]"
 
+  def __reduce__(self):
+    return (BufType, (self.elt,))
+
 
 Bool = ScalarType("bool")
 Int8 = ScalarType("int8")

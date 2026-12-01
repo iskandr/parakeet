@@ -134,12 +134,12 @@ def run(references=(1024, 4096, 16384), queries=1024, features=32, repeats=21, b
           row = dict(queries=queries, references=m, features=features, source=source, enabled=enabled)
           results["rows"].append(row)
           with pk.options(skip_transforms=skip):
-            row["ir_scratch"] = allocations(fn, args)
             try:
+              row["ir_scratch"] = allocations(fn, args)
               out = fn(*args)
               sync()
             except BackendUnavailable as exc:
-              if (baseline or not enabled) and source == "dsl" and "temporary arrays inside the loop" in str(exc):
+              if (baseline or not enabled) and source == "dsl" and "temporary arrays inside" in str(exc):
                 row["unsupported"] = str(exc)
                 continue
               raise

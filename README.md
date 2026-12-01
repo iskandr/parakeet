@@ -190,9 +190,9 @@ You can also pick a backend per function (`@par.jit(backend="metal")`), per call
 `par.available_backends()` reports which backends work on your machine and what
 is missing for any that don't.
 
-GPUs only run loops they can execute natively. Apple GPUs lack hardware
-`float64`, so `float64` loops fall back to CPU cores with a warning unless you
-use `float32`.
+Apple GPUs support `float32`. Requesting Metal for a loop that uses `float64`
+raises `BackendUnavailable` at compile time. To run unsupported loops on the
+CPU with a warning, use `with par.options(device_fallback="warn"): ...`.
 
 
 Benchmarks
