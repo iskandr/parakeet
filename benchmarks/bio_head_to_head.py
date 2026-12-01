@@ -578,7 +578,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
 
   # 5. Single-pass 6-channel BAM pileup (2,000,000 alignments -> 100,000 bp contig)
-  contig_len = 100_000
+  contig_len = inputs.PILEUP_CONTIG_LEN
   pos, bases, phred, is_rev = inputs.pileup_inputs()
 
   def _np_pileup():
@@ -1042,7 +1042,6 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     pass
   try:
     import biotite.sequence as bseq
-
     from biotite.sequence.align import KmerAlphabet
 
     _b_alph = bseq.NucleotideSequence.alphabet_unambiguous
@@ -1635,7 +1634,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
 
   # 4. 6-channel BAM pileup (2,000,000 alignments)
-  contig_len = 50_000
+  contig_len = inputs.PILEUP_CONTIG_LEN
   ref_pos, base_code, phred_q, is_rev = inputs.pileup_inputs()
   ref_pile = single_pass_pileup(ref_pos, base_code, phred_q, is_rev, contig_len, _backend="multicore")
   d_pile = tuple(par.to_device(x, backend="cuda") for x in (ref_pos, base_code, phred_q, is_rev))

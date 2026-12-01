@@ -154,9 +154,14 @@ def fingerprints():
   return tuple(rng.integers(0, 1 << 63, (rows, 32), dtype=np.uint64) for rows in (256, 8192))
 
 
+PILEUP_CONTIG_LEN = 100_000
+
+
 def pileup_inputs():
   rng = np.random.default_rng(552)
-  return tuple(rng.integers(lo, hi, 2_000_000, dtype=np.int64) for lo, hi in ((0, 100_000), (0, 4), (10, 42), (0, 2)))
+  return tuple(
+    rng.integers(lo, hi, 2_000_000, dtype=np.int64) for lo, hi in ((0, PILEUP_CONTIG_LEN), (0, 4), (10, 42), (0, 2))
+  )
 
 
 def fastq_pairs(pairs, backend=None):
