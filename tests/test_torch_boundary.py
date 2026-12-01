@@ -49,7 +49,7 @@ def test_refuse_live_eager_tape_and_unsupported_dtypes():
   with pytest.raises(UnsupportedError, match="grad"):
     bridge.from_torch(torch.ones(3, requires_grad=True))
   with pytest.raises(UnsupportedError, match="dtype"):
-    bridge.from_torch(torch.ones(3, dtype=torch.float16))
+    bridge.from_torch(torch.ones(3, dtype=torch.complex64))
 
 
 def test_public_keyword_names_and_rank_three_transpose():
@@ -60,3 +60,18 @@ def test_public_keyword_names_and_rank_three_transpose():
 
   x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
   torch.testing.assert_close(dims(x), dims.fn(x))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_low_precision_storage_and_accumulation(dtype):
+  @par.jit
+  def product(x, w):
+    return x @ w, x.transpose(0, 1)
+
+  x = torch.arange(96, dtype=torch.float32).reshape(12, 8).mul(0.03).to(dtype)[::2, ::2]
+  w = torch.linspace(-1.23, 0.65, 20).reshape(4, 5).to(dtype)
+  alias = bridge.to_torch(bridge.from_torch(x))
+  assert alias.data_ptr() == x.data_ptr() and alias.stride() == x.stride()
+  result, view = product(x, w)
+  assert view.data_ptr() == x.data_ptr() and view.stride() == x.T.stride()
+  torch.testing.assert_close(result, (x.float() @ w.float()).to(dtype), atol=0, rtol=0)

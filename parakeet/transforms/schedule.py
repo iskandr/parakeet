@@ -103,7 +103,9 @@ def _decide_general(
   if not allow_parallel:
     return OpSchedule(_cpu_serial_axes(rank, vectorizable), AxisBinding.SERIAL, "backend_serial")
   hi = _shape_upper_bound(shape, facts)
-  if hi is not None and (hi <= 1 or (hi < TINY_PARALLEL_THRESHOLD and not heavy)):
+  # One output can combine a whole grid of partials. Keep such work on the
+  # GPU even when the number of output lanes cannot amortize a CPU thread pool.
+  if hi is not None and hi < TINY_PARALLEL_THRESHOLD and (not heavy or hi == 0 or (hi == 1 and not is_gpu)):
     axes = (AxisBinding.SERIAL,) * rank if is_gpu else _cpu_serial_axes(rank, vectorizable)
     return OpSchedule(axes, AxisBinding.SERIAL, "unit" if hi <= 1 else "tiny")
   dispatch = AxisBinding.GPU_GRID if is_gpu else AxisBinding.THREAD_POOL

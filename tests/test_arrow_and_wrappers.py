@@ -446,7 +446,7 @@ def test_parakeet_pandas_wrapper_groupby_filter_and_join():
   assert isinstance(imported, ppd.DataFrame)
   assert imported.columns == ("dept", "salary", "active")
   assert "DataFrame GroupBy aggregations" in ppd.supported()
-  assert "Index / MultiIndex alignment" in ppd.unsupported()
+  assert "Labeled Series arithmetic" in ppd.supported()
 
 
 # ---------------------------------------------------------------------------

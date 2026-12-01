@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.32.0
+
+Preserve native float16 and bfloat16 tensor storage across the compiler and PyTorch boundary. Accumulate contractions in float32 and round once on output. Use cuBLASLt for eligible affine dense and strided-batch Index contractions on CUDA.
+
+## 1.31.2
+
+Validate class indices where they are used and retain tensor reductions through the cross-entropy quotient and its pullback. Check data transfers as well as loss and every parameter gradient in the native PyTorch transformer benchmark.
+
+## 1.31.1
+
+Represent the default pandas row index by its extent. Numeric arithmetic on unequal ranges aligns and preserves missing rows, while columns from the same range take the dense path. Filtering preserves original labels. The optional host-side `parakeet.pandas.update_inplace` helper applies returned columns to a caller's DataFrame with a matching index.
+
+## 1.31.0
+
+Build typed, shape-checked array expressions and bounded loops directly from Python without parsing the builder source. Lower the same graph into Parakeet or export StableHLO and execute through optional JAX PJRT.
+
+## 1.30.2
+
+Emit direct PTX for column-tiled multi-axis reductions, including shared accumulator storage, synchronized combines, partitioned domains and atomic epilogues. Compare PTX, NVRTC and JAX on verified projected moments.
+
+## 1.30.1
+
+Align numeric Series arithmetic on non-null row labels, including duplicate keys and multi-level indexes. Compare native pandas inputs on both release devices. Static pivot schemas retain named row labels, and nullable categoricals can fill missing codes from their dictionary.
+
 ## 1.30.0
 
 Multiply variable-height matrices in packed rows by shared or per-group weights. The paired benchmark compares a skewed batch with JAX ragged_dot on both release machines and checks all rows against independent float64 products.

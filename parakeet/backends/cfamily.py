@@ -12,7 +12,7 @@ import math
 import numpy as np
 
 from ..errors import InternalError
-from ..ndtypes import BufType, ScalarType
+from ..ndtypes import BufType, Float32, ScalarType
 from ..syntax import ir
 
 _CMP = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
@@ -47,8 +47,25 @@ class CFamilyEmitter:
   def ctype(self, t: ScalarType) -> str:
     return t.ctype
 
+  def unpack(self, value, t):
+    if t.low_precision:
+      name = "bf16" if t.name == "bfloat16" else "f16"
+      return f"pk_{name}_to_f32({value})"
+    return value
+
+  def pack(self, value, t, source=None):
+    if t.low_precision:
+      if source is not None and source.name == "float64":
+        params = "7, 127" if t.name == "bfloat16" else "10, 15"
+        return f"pk_f64_to_low({value}, {params})"
+      name = "bf16" if t.name == "bfloat16" else "f16"
+      return f"pk_f32_to_{name}({value})"
+    return value
+
   def const(self, c: ir.Const) -> str:
     t, v = c.type, c.value
+    if t.low_precision:
+      return str(int(np.asarray(v, dtype=t.dtype).view(np.uint16))) + "u"
     if t.kind == "b":
       return "true" if v else "false"
     if t.kind == "f":
@@ -104,7 +121,7 @@ class CFamilyEmitter:
     if isinstance(e, ir.Cast):
       return self.cast(e)
     if isinstance(e, ir.Prim):
-      return self.prim(e)
+      return self.pack(self.prim(e), e.type)
     if isinstance(e, ir.RtCall):
       return self.rtcall(e)
     if isinstance(e, ir.Null):
@@ -116,6 +133,9 @@ class CFamilyEmitter:
     x = self.expr(e.arg)
     if src.name == dst.name:
       return x
+    x = self.unpack(x, src)
+    if dst.low_precision:
+      return self.pack(x, dst, src)
     ct = self.ctype(dst)
     if dst.kind == "b":
       return f"({x} != 0)"
@@ -133,8 +153,10 @@ class CFamilyEmitter:
 
   def prim(self, e: ir.Prim) -> str:
     op, t = e.op, e.type
-    args = [self.expr(a) for a in e.args]
+    args = [self.unpack(self.expr(a), a.type) for a in e.args]
     at = e.args[0].type
+    if t.low_precision:
+      t = Float32
     ct = self.ctype(t)
     if op in _CMP:
       return f"({args[0]} {_CMP[op]} {args[1]})"
@@ -284,7 +306,8 @@ class CFamilyEmitter:
     ct = self.ctype(s.buf.type.elt)
     value = self.expr(s.value)
     if s.value.type is not s.buf.type.elt and s.value.type.name != s.buf.type.elt.name:
-      value = f"(({ct}){value})"
+      value = self.pack(self.unpack(value, s.value.type), s.buf.type.elt, s.value.type)
+      value = f"(({ct})({value}))"
     if s.atomic is not None:
       self.atomic_store(s, ct, value, out, pad)
       return

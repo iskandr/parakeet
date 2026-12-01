@@ -483,7 +483,7 @@ def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=No
   """Online max and scaled mass for each segment and trailing coordinate."""
   if not isinstance(vals, ArrayVal) or vals.rank < 1:
     raise el.error(TypeInferenceError, "segmented normalization expects array values of rank >= 1")
-  if vals.elt.kind != "f":
+  if vals.elt.kind != "f" or vals.elt.low_precision:
     vals = el.cast_array(vals, Float32)
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   elt = vals.elt

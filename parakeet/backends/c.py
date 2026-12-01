@@ -683,7 +683,7 @@ class HostEmitter(CFamilyEmitter):
         t = p.type
         ct = self.ctype(t)
         if t.kind == "f":
-          head.append(f"  {ct} {p.name} = ({ct})fa[{f_pos}];")
+          head.append(f"  {ct} {p.name} = ({ct}){self.pack(f'fa[{f_pos}]', t)};")
           f_pos += 1
         elif t.kind == "b":
           head.append(f"  bool {p.name} = ia[{i_pos}] != 0;")
@@ -716,7 +716,7 @@ class HostEmitter(CFamilyEmitter):
       else:
         t: ScalarType = r.type  # type: ignore[assignment]
         if t.kind == "f":
-          tail.append(f"  fo[{fo_pos}] = (double)({self.expr(r)});")
+          tail.append(f"  fo[{fo_pos}] = (double)({self.unpack(self.expr(r), t)});")
           self.results_plan.append(("s", t, fo_pos))
           fo_pos += 1
         else:

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import parakeet as par
+from parakeet.lib.adverbs import _vjp_apply_staged
 
 
 @par.jit
@@ -17,6 +18,16 @@ def aggregate(values, keep):
 def shared_scalar(values):
   total = np.sum(values)
   return np.asarray(total), np.asarray(total + 1), total
+
+
+def mean_tensor(x):
+  return (np.sum(x.reshape((1, -1)), axis=1) / len(x)).reshape(())
+
+
+@par.jit
+def mean_pullback(x, cotangent):
+  _, gradients = _vjp_apply_staged(mean_tensor, (x,), cotangent)
+  return gradients[0]
 
 
 def _check():
@@ -33,6 +44,12 @@ def _check():
     assert result.on_device
     assert before == (dev.uploads, dev.downloads)
     np.testing.assert_allclose(np.asarray(result), x[k].mean())
+    cotangent = par.to_device(np.array(2.0))
+    assert cotangent.shape == ()
+    before = dev.uploads, dev.downloads
+    gradient = mean_pullback(dx, cotangent)
+    assert before == (dev.uploads, dev.downloads)
+    np.testing.assert_allclose(np.asarray(gradient), 2 / len(x))
     actual = shared_scalar(dx)
     np.testing.assert_allclose([np.asarray(v) for v in actual], [x.sum(), x.sum() + 1, x.sum()])
 

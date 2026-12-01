@@ -206,7 +206,7 @@ def revenue(tbl):
 
 | Supported in `parakeet.arrow` | Not supported |
 |---|---|
-| Primitives: `b` (`bool`), `c`/`C` (`int8`/`uint8`), `s`/`S`, `i`/`I`, `l`/`L`, `e` (`float16->float32`), `f` (`float32`), `g` (`float64`) | `d:p,s[,w]` (`Decimal128`/`Decimal256`) |
+| Primitives: `b` (`bool`), `c`/`C` (`int8`/`uint8`), `s`/`S`, `i`/`I`, `l`/`L`, `e` (`float16`), `f` (`float32`), `g` (`float64`) | `d:p,s[,w]` (`Decimal128`/`Decimal256`) |
 | Naive temporal types: `tsn:` (zero-copy `int64` ns), `tsu:`, `tsm:`, `tss:`, `tdD`, `tdm` -> `int64` nanoseconds | `ts*:<tz>` / `tt*` / `ti*` timezone-aware timestamps, times, and intervals |
 | Validity bitmaps (LSB-packed) -> `MaskedArray(data, valid)` | `vu`/`vz` (`Utf8View` / `BinaryView`) |
 | `z`/`Z` (`Binary`/`LargeBinary`) & `u`/`U` (`Utf8`/`LargeUtf8`) -> `RaggedArray[uint8]` | `+w:n` (`FixedSizeList`), `+m` (`Map`), `+ud`/`+us` (Unions), `+r` (Run-End Encoded) |
@@ -281,7 +281,7 @@ def summarize_and_bin(df):
 | `Series`: arithmetic/comparisons with null propagation, all NumPy ufuncs & `np.where` via `__array__`, `abs`/`clip`/`between`/`where`/`mask`/`replace`/`round`/`astype`/`map`/`apply`, `isna`/`isnull`/`notna`/`notnull`/`fillna`/`ffill`/`bfill`/`interpolate`/`dropna`, reductions & order stats (`sum`/`mean`/`min`/`max`/`count`/`std`/`var`/`any`/`all`/`idxmin`/`idxmax`/`median`/`quantile`/`corr`), `cumsum`/`cumprod`/`cummax`/`cummin`, `reset_index` | `Index` / `MultiIndex` automatic label alignment (tables are positional `0..N-1`; join explicitly with `pd.merge`) |
 | `Series` windows, strings, dates & ranking: `shift`, `diff`, `pct_change`, `isin`, `sort_values`, `argsort`, `rank`, `nlargest`/`nsmallest`, `unique`/`nunique`/`value_counts` (numeric & string), `cut(x, bins)` (int or edges), `qcut(x, q)`, `expanding()`, `rolling(w)`, `ewm(alpha\|span\|halflife\|com)`, `str.{len,startswith,endswith,contains,lower,upper}`, `dt.{year,month,day,dayofweek,weekday,dayofyear,quarter,hour,minute,second,nanosecond,is_leap_year}` | `inplace=True` mutations (use Copy-on-Write return semantics); regex in `str.contains`; timezone-aware timestamps / `Period` / `Timedelta` |
 | `DataFrame`: `df["col"]`, `df.col`, `df[["a", "b"]]`, `df[mask]`, `df["new"] = expr` (local functional rebinding), `df.loc[...]`, `df.iloc[...]`, `shape`, `copy`, `head`/`tail`, `select`, `assign(k=val_or_fn)`, `pipe`, `apply(axis=0\|1)`, `describe`, `corr`, `reset_index`, `drop`, `drop_duplicates` (numeric & string), `rename`, `dropna`, `fillna`, `sort_values` (numeric & string), `nlargest`/`nsmallest`, `len(df)`, `"col" in df`, `iter(df)` | Arbitrary mixed `object` columns; dynamic runtime `df.query(...)` / `df.eval(...)` string DSLs (write standard boolean masks) |
-| `GroupBy` & `SeriesGroupBy`: single-key & multi-key `df.groupby(..., n_groups=None, as_index=True)` on numeric or string keys, attribute access `gb.col`, `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.size()`/`.var()`/`.std()`/`.first()`/`.last()`/`.nunique()`/`.agg(...)` (incl. `[len, min, max]`), `.transform()`, `.apply(fn)`, `pivot_table` | `pivot_table` returns a dense `PivotTable(index, columns, values)` rather than dynamically named DataFrame columns |
+| `GroupBy` & `SeriesGroupBy`: single-key & multi-key `df.groupby(..., n_groups=None, as_index=True)` on numeric or string keys, attribute access `gb.col`, `.sum()`/`.mean()`/`.min()`/`.max()`/`.prod()`/`.count()`/`.size()`/`.var()`/`.std()`/`.first()`/`.last()`/`.nunique()`/`.agg(...)` (incl. `[len, min, max]`), `.transform()`, `.apply(fn)`, `pivot_table` | Static text categories produce named columns. Dynamic categories yield a dense `PivotTable(index, columns, values)` with a `to_pandas` export |
 | Joins & concat: `df.merge` / `pd.merge(left, right, on=..., how="left"\|"inner")` (numeric or string keys), `pd.merge_asof`, `df.join_lookup(key_col, FrozenHashTable)`, `pd.concat(objs)` | Many-to-many join expansion |
 | Interop: direct `pd.DataFrame` / `pd.Series` args and `pd.*` module calls in `@par.jit`, `from_pandas()`, `to_pandas()` | Custom Python UDFs inside `rolling` / `expanding` |
 
@@ -294,6 +294,8 @@ Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and
 
 ### Dictionary columns
 
+Native pandas inputs retain their row labels. Columns from the same default range can compile directly to positional arithmetic. Independent default ranges align over their union, including length-one operands. Filtering carries the selected original labels. Non-null numeric, string and matching multi-level indexes support outer alignment. For functional column updates, return the frame from the compiled function. Call `parakeet.pandas.update_inplace(original, result)` outside compiled code to apply the returned columns to a native frame with an identical index and unique columns.
+
 An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as `column == "silver"` match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.
 
 For a small fixed UTF-8 dictionary, calling `column.static_strings()` on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.
@@ -302,7 +304,7 @@ For a small fixed UTF-8 dictionary, calling `column.static_strings()` on the imp
 
 A function that accepts dense PyTorch tensors can use `@par.jit` directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.
 
-The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
+The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float16, bfloat16 (with `ml_dtypes`), float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
 
 [PyTorch DLPack interoperability](https://docs.pytorch.org/docs/stable/dlpack.html)
 
