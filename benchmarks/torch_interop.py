@@ -94,16 +94,25 @@ def native_transformer(device, repeats):
       torch.testing.assert_close(actual, ref, rtol=1e-4, atol=3e-6)
 
   compiled = par.jit(model)
+  residency = {}
   if device == "cuda":
     from parakeet.backends.cuda import CudaDevice
+    from parakeet.torch import from_torch, to_torch
 
     dev = CudaDevice.get()
+    for source in (*parameters, tokens, targets, mask):
+      if to_torch(from_torch(source.detach())).data_ptr() != source.data_ptr():
+        raise AssertionError("native CUDA module input lost its borrowed device storage")
 
     def pk_step():
-      before = dev.launches, dev.uploads
+      before = dev.launches, dev.uploads, dev.downloads
       result = step(compiled)
-      if dev.launches <= before[0] or dev.uploads != before[1]:
-        raise AssertionError("native CUDA module must launch and use its resident parameter storage")
+      launches, uploads, downloads = (
+        a - b for a, b in zip((dev.launches, dev.uploads, dev.downloads), before, strict=True)
+      )
+      if launches <= 0 or uploads:
+        raise AssertionError(f"native module forward/backward issued {launches} CUDA launches and {uploads} uploads")
+      residency.update(launches=launches, host_to_device=uploads, device_to_host=downloads)
       return result
   else:
 
@@ -119,6 +128,8 @@ def native_transformer(device, repeats):
       ("torch.compile", lambda: step(inductor)),
     )
   }
+  if residency:
+    arms["Parakeet (native module)"]["device_activity"] = residency
   return {"label": "Native PyTorch nanoGPT loss and gradients (16 × 64, width 128, 2 blocks)", "arms": arms}
 
 

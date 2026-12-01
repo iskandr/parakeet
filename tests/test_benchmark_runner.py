@@ -78,3 +78,20 @@ def test_jax_comparisons_match_reference():
       output = call()
       sync(output)
       np.testing.assert_allclose(host(output), broadcast(np, task, args), atol=2e-5, rtol=2e-5)
+
+
+def test_process_failure_preserves_fresh_diagnostic_rows(tmp_path, monkeypatch):
+  monkeypatch.setattr(runner, "system_provenance", lambda _: {})
+  partial = {"datasets": {"valid": {"median_ms": 2}, "bad": {"error": "wrong output"}}}
+
+  def child(cmd, **kwargs):
+    path = Path(cmd[cmd.index("--output") + 1]) if "--output" in cmd else Path(cmd[cmd.index("--json") + 1])
+    path.write_text(json.dumps(partial))
+    raise subprocess.CalledProcessError(1, cmd)
+
+  monkeypatch.setattr(subprocess, "run", child)
+  assert runner.main(["--benchmarks", "trees", "--out-dir", str(tmp_path)]) == 1
+  bundle = json.loads((tmp_path / "suite_cpu.json").read_text())
+  assert "trees" not in bundle["stages"]
+  assert bundle["failures"]["trees_cpu"]["rows"][0]["error"] == "wrong output"
+  assert json.loads((tmp_path / "trees_cpu.json").read_text())["partial"] == partial

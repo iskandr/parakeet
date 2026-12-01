@@ -1259,6 +1259,13 @@ def tile_projected_reductions(fn: ir.Function, options) -> None:
             stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
             if stores and all(t.index is plan.column_index for t, _ in stores):
               plan.partitions = 16
+              if isinstance(plan.columns, Const) and all(isinstance(d, Const) for d in plan.reduce.shape):
+                # Eight warps cover 32 adjacent columns. Keep several blocks
+                # per SM available, with enough rows per block to amortize the atomic.
+                column_tiles = max(1, (int(plan.columns.value) + 31) // 32)
+                rows = math.prod(int(d.value) for d in plan.reduce.shape)
+                saturation = (max(1, target.num_compute_units) * 8 + column_tiles - 1) // column_tiles
+                plan.partitions = max(1, min(saturation, (rows + 63) // 64))
               for t, _ in stores:
                 allocs[t.buf.uid].zero = True
       for nested in ir.sub_blocks(stmt):

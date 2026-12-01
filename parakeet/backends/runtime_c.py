@@ -328,6 +328,8 @@ _PRELUDE_TEMPLATE = r"""
       memcpy(&new_i, &new_f, 8);
     } while (_InterlockedCompareExchange64((volatile __int64*)p, (__int64)new_i, (__int64)old_i) != (__int64)old_i);
   }
+  PK_INLINE void pk_atomic_add_int64(int64_t* p, int64_t v) { _InterlockedExchangeAdd64((volatile __int64*)p, (__int64)v); }
+  PK_INLINE void pk_atomic_add_uint64(uint64_t* p, uint64_t v) { _InterlockedExchangeAdd64((volatile __int64*)p, (__int64)v); }
   PK_INLINE void pk_atomic_add_int32(int32_t* p, int32_t v) { _InterlockedExchangeAdd((volatile long*)p, (long)v); }
   PK_INLINE void pk_atomic_add_uint32(uint32_t* p, uint32_t v) { _InterlockedExchangeAdd((volatile long*)p, (long)v); }
 #else
@@ -366,6 +368,8 @@ _PRELUDE_TEMPLATE = r"""
       memcpy(&new_i, &new_f, 8);
     } while (!__sync_bool_compare_and_swap((uint64_t*)p, old_i, new_i));
   }
+  PK_INLINE void pk_atomic_add_int64(int64_t* p, int64_t v) { __sync_fetch_and_add(p, v); }
+  PK_INLINE void pk_atomic_add_uint64(uint64_t* p, uint64_t v) { __sync_fetch_and_add(p, v); }
   PK_INLINE void pk_atomic_add_int32(int32_t* p, int32_t v) { __sync_fetch_and_add(p, v); }
   PK_INLINE void pk_atomic_add_uint32(uint32_t* p, uint32_t v) { __sync_fetch_and_add(p, v); }
 #endif

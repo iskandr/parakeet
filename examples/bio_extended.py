@@ -43,10 +43,10 @@ def _dihedral_scalar(p0, p1, p2, p3):
   u2x = b2x * inv_b2
   u2y = b2y * inv_b2
   u2z = b2z * inv_b2
-  # m1 = n1 x u2
-  m1x = n1y * u2z - n1z * u2y
-  m1y = n1z * u2x - n1x * u2z
-  m1z = n1x * u2y - n1y * u2x
+  # m1 = u2 x n1
+  m1x = n1z * u2y - n1y * u2z
+  m1y = n1x * u2z - n1z * u2x
+  m1z = n1y * u2x - n1x * u2y
   x = n1x * n2x + n1y * n2y + n1z * n2z
   y = m1x * n2x + m1y * n2y + m1z * n2z
   return np.arctan2(y, x)
@@ -67,7 +67,7 @@ def _dihedral_vec_np(p0, p1, p2, p3):
   n2 = _cross3_np(b2, b3)
   b2_norm = np.sqrt(np.sum(b2 * b2, axis=-1, keepdims=True))
   u2 = b2 / b2_norm
-  m1 = _cross3_np(n1, u2)
+  m1 = _cross3_np(u2, n1)
   x = np.sum(n1 * n2, axis=-1)
   y = np.sum(m1 * n2, axis=-1)
   return np.arctan2(y, x)

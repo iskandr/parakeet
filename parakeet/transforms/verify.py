@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from ..config import config
 from ..errors import BackendUnavailable, InternalError, SourceLocation
-from ..ndtypes import BufType, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir
 from ..syntax.ir import (
   Alloc,
@@ -503,7 +503,6 @@ def verify_schedule(fn: Function, stage: str = "after schedule") -> Function:
 # Float libm primitives emitted by C/CUDA that Metal Shading Language lacks.
 _METAL_UNSUPPORTED_MATH = frozenset({"erfc", "lgamma", "tgamma"})
 _METAL_MAX_BUFFERS = 28
-_CUDA_ATOMIC_ADD_DTYPES = frozenset({"float32", "float64", "int32", "uint32"})
 _MAX_GPU_STACK_ALLOC = 4096
 
 
@@ -575,7 +574,7 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
         add("nested_parloop", "it contains a nested parallel loop inside a GPU kernel")
       elif isinstance(s, Store) and s.atomic is not None:
         elt = s.buf.type.elt.name
-        if metal or s.atomic != "add" or elt not in _CUDA_ATOMIC_ADD_DTYPES:
+        if metal or s.atomic != "add" or elt not in CUDA_ATOMIC_ADD_TYPES:
           add(f"atomic:{s.atomic}", f"atomic {s.atomic} stores on {elt} are not supported in {label} kernels")
       for v in ir.stmt_defs(s):
         check_type(v.type)

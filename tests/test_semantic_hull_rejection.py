@@ -523,9 +523,9 @@ def test_target_hull_atomic_and_metal_buffer_limits():
   assert check_target_hull(fn_atom_f32, _cuda_target()) == []
   assert any(v.construct == "atomic:add" for v in check_target_hull(fn_atom_f32, _metal_target()))
 
-  # Atomic add on int64: both CUDA and Metal reject
+  # CUDA supports 64-bit atomic addition. Metal rejects atomic stores here.
   fn_atom_i64 = _make_simple_parloop([ir.Store(buf_i64, i, ir.Const(1, Int64), atomic="add")], [buf_i64])
-  assert any(v.construct == "atomic:add" for v in check_target_hull(fn_atom_i64, _cuda_target()))
+  assert not check_target_hull(fn_atom_i64, _cuda_target())
   assert any(v.construct == "atomic:add" for v in check_target_hull(fn_atom_i64, _metal_target()))
 
   # Metal > 28 buffer limit
