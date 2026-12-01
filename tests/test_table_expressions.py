@@ -167,3 +167,66 @@ def test_extend_dictionary_before_filling_missing_codes():
   pd.testing.assert_series_equal(to_pandas(fill(extended)), source.cat.add_categories(["unknown"]).fillna("unknown"))
   assert imported.values.codes is extended.values.codes
   assert list(source.cat.categories) == ["a"]
+
+
+def test_default_ranges_align_singletons_and_unequal_lengths():
+  pd = pytest.importorskip("pandas")
+
+  @par.jit
+  def difference(left, right):
+    return (left - right) * 2
+
+  for nl, nr in ((4, 1), (1, 4), (0, 3), (3, 0), (3, 3)):
+    left = pd.Series(np.arange(nl, dtype=np.int64), name="x")
+    right = pd.Series(np.arange(nr, dtype=np.int64) + 4, name="x")
+    pd.testing.assert_series_equal(to_pandas(difference(left, right)), (left - right) * 2)
+
+
+def test_filter_default_index_then_align_and_preserve_fast_path():
+  pd = pytest.importorskip("pandas")
+
+  @par.jit
+  def within(frame):
+    return (frame.x + frame.y).values
+
+  @par.jit
+  def filtered(frame):
+    return frame.x[frame.x > 0] - frame.y
+
+  df = pd.DataFrame({"x": [0, 2, 4], "y": [3, 6, 1]})
+  np.testing.assert_array_equal(within(df), df.x + df.y)
+  pd.testing.assert_series_equal(to_pandas(filtered(df)), df.x[df.x > 0] - df.y)
+
+
+def test_power_alignment_preserves_identity_at_unmatched_labels():
+  pd = pytest.importorskip("pandas")
+
+  @par.jit
+  def power(left, right):
+    return left**right
+
+  a = pd.Series([1.0, 4.0, 3.0], index=["a", "b", "c"])
+  b = pd.Series([0.0, 2.0, 4.0], index=["d", "b", "e"])
+  pd.testing.assert_series_equal(to_pandas(power(a, b)), a**b)
+
+
+def test_explicit_writeback_updates_named_columns_and_rejects_a_different_axis():
+  pd = pytest.importorskip("pandas")
+  import parakeet.pandas as ppd
+
+  @par.jit
+  def adjust(frame):
+    frame["total"] = frame.x * 3
+    frame["x"] = frame.x + 1
+    return frame
+
+  target = pd.DataFrame({"x": [4, 1]}, index=pd.Index([7, 7], name="row"))
+  original = target.copy()
+  result = adjust(target)
+  pd.testing.assert_frame_equal(target, original)
+  other = target.set_axis([1, 2])
+  with pytest.raises(ValueError, match="identical row indexes"):
+    ppd.update_inplace(other, result)
+  pd.testing.assert_frame_equal(other, original.set_axis([1, 2]))
+  assert ppd.update_inplace(target, result) is target
+  pd.testing.assert_frame_equal(target, original.assign(x=original.x + 1, total=original.x * 3))
