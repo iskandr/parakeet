@@ -151,6 +151,7 @@
 <text x="244.4" y="418.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0f172a">CuPy</text>
 <rect x="254.4" y="404.5" width="89.2" height="19.0" rx="3.5" fill="#64748b" fill-opacity="0.88"/>
 <circle cx="343.5" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
+<circle cx="343.5" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="343.6" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="343.7" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="343.6" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
@@ -161,7 +162,7 @@
 <circle cx="343.6" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="343.6" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="343.5" cy="414.0" r="2.5" fill="#0f172a" fill-opacity="0.44"/>
-<text x="540.0" y="418.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="500" fill="#0f172a">26.4 ms<tspan dx="3" font-weight="400" font-size="10.5" fill="#64748b">±0.002</tspan></text>
+<text x="540.0" y="418.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="500" fill="#0f172a">26.4 ms<tspan dx="3" font-weight="400" font-size="10.5" fill="#64748b">±0.003</tspan></text>
 <line x1="18" y1="439.0" x2="662" y2="439.0" stroke="#64748b" stroke-width="1.6" stroke-dasharray="6,4"/>
 <rect x="18" y="449.0" width="222.4" height="18.0" rx="4" fill="#f1f5f9"/>
 <text x="26" y="462.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.03em" fill="#334155">CPU · 32 cores</text>

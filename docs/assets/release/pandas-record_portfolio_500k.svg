@@ -7,12 +7,14 @@
 <rect x="108.4" y="61" width="12" height="10" rx="2.5" fill="#64748b" fill-opacity="0.88"/>
 <text x="124.4" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">Eager / NumPy / CuPy</text>
 <rect x="254.4" y="84.0" width="275.6" height="96.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="254.4" y1="84.0" x2="254.4" y2="180.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="254.4" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2</text>
-<line x1="364.1" y1="84.0" x2="364.1" y2="180.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="364.1" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
-<line x1="447.0" y1="84.0" x2="447.0" y2="180.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="447.0" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
+<line x1="254.4" y1="84.0" x2="254.4" y2="180.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="254.4" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.1</text>
+<line x1="318.2" y1="84.0" x2="318.2" y2="180.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="318.2" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.2</text>
+<line x1="402.5" y1="84.0" x2="402.5" y2="180.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="402.5" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
+<line x1="466.2" y1="84.0" x2="466.2" y2="180.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="466.2" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
 <line x1="530.0" y1="84.0" x2="530.0" y2="180.0" stroke="#f1f5f9" stroke-width="1"/>
 <text x="530.0" y="198.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
 <text x="392.2" y="216.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
