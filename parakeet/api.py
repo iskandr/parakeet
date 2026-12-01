@@ -416,7 +416,7 @@ class Backend:
     return self._device
 
   def cache_key(self) -> tuple:
-    return (self.parallel, self.device_kind)
+    return (self.parallel, self.device_kind, config.cuda_compiler if self.device_kind == "cuda" else None)
 
   def header(self) -> list[int]:
     rt = self.runtime()

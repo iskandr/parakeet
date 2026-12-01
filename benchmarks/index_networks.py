@@ -106,7 +106,7 @@ def measure_projected_moments(device, threads, repeats):
             raise AssertionError("projected moment kernel did not launch on CUDA")
         return out
 
-      if mode == "ptx":
+      if cuda:
         previous = gpu.driver.ptx_compiled_count, gpu.driver.nvrtc_compiled_count
       stats = time_callable(compute, repeats=repeats, sync=sync, check=check)
       if mode == "ptx":
@@ -116,6 +116,11 @@ def measure_projected_moments(device, threads, repeats):
         if direct <= 0 or gpu.driver.nvrtc_compiled_count != previous[1]:
           raise AssertionError("expected direct PTX for the complete projected reduction")
         stats["ptx_kernels"] = direct
+      elif mode == "nvrtc":
+        native = gpu.driver.nvrtc_compiled_count - previous[1]
+        if native <= 0 or gpu.driver.ptx_compiled_count != previous[0]:
+          raise AssertionError("expected fresh NVRTC compilation for the projected reduction")
+        stats["nvrtc_kernels"] = native
       if cuda:
         stats["launches_per_sample"] = launches[-repeats:]
       arms["Parakeet (" + mode.upper() + ")"] = stats
