@@ -1186,6 +1186,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#pointwise-recurrence-interchange" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pointwise recurrence interchange
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#ordering-distributive-reductions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1577,6 +1588,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#pointwise-recurrence-interchange" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pointwise recurrence interchange
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#ordering-distributive-reductions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1718,7 +1740,7 @@
 <h1 id="rewrite-rules-catalog">Rewrite rules catalog<a class="headerlink" href="#rewrite-rules-catalog" title="Permanent link">&para;</a></h1>
 <p>This reference maps each algebraic rewrite to its compiler pass. See
 <a href="../algebra/">Algebraic optimization</a> for the conceptual walkthrough and
-<a href="../algebra/#pass-order">why the 15 passes run in order</a>, and
+<a href="../algebra/#pass-order">why the 16 passes run in order</a>, and
 <a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
 for Parakeet's background.</p>
 <hr />
@@ -1727,7 +1749,7 @@ for Parakeet's background.</p>
 <li><strong>During <a href="../internals/#2-elaboration">elaboration</a>:</strong> array expressions stay
    <em>delayed</em> (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.</li>
-<li><strong>In the middle end:</strong> 15 passes in <code>parakeet.transforms.pipeline.PASSES</code>
+<li><strong>In the middle end:</strong> 16 passes in <code>parakeet.transforms.pipeline.PASSES</code>
    rewrite the emitted <a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a>
    (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>,
    <code>IndexScatter</code>, <code>IndexWavefront</code>) before loop lowering. Inspect what fired
@@ -1738,6 +1760,14 @@ for Parakeet's background.</p>
 <h2 id="fusion">Fusion rules<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
 <p>See <a href="../algebra/#stage-1-classical-fusion-eliminating-temporaries">Algebraic optimization: Stage 1 fusion</a>
 for the memory-pass diagram.</p>
+<h3 id="pointwise-recurrence-interchange">Pointwise recurrence interchange<a class="headerlink" href="#pointwise-recurrence-interchange" title="Permanent link">&para;</a></h3>
+<p>When a time loop repeatedly maps over the same one-dimensional domain and
+every loop-carried value is read at its own lane, Parakeet can run the time
+loop inside a parallel map. Each lane loads its initial state through the
+original input view and writes its final state once. Coupled states, such as
+the three coordinates of a vectorized Runge–Kutta step, update together.
+The compiler checks the first and subsequent layouts separately. Neighbor
+reads and unproved shape changes retain the source loop.</p>
 <h3 id="ordering-distributive-reductions">Ordering distributive reductions<a class="headerlink" href="#ordering-distributive-reductions" title="Permanent link">&para;</a></h3>
 <p>For a pure map of reductions, the compiler identifies which free and reduced
 indices each factor reads. A partial result keeps an index only while another
