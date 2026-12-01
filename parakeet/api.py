@@ -630,6 +630,12 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   def __new__(cls, fn=None, **options):
     if fn is None:
       return functools.partial(cls, **options)
+    if not isinstance(fn, pytypes.FunctionType) and any(
+      base.__name__ == "Module" and base.__module__ == "torch.nn.modules.module" for base in type(fn).__mro__
+    ):
+      from .torch_modules import compile_module
+
+      return compile_module(fn, **options)
     if (not isinstance(fn, pytypes.FunctionType) or fn in sig.STAGED) and not hasattr(fn, "__parakeet_fn__"):
       # a NumPy function, builtin, dtype or Parakeet library function
       return StagedFunction(fn, **options)

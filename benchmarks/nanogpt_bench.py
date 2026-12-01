@@ -459,30 +459,11 @@ def bench_parakeet(
 # ---------------------------------------------------------------------------
 
 
-def bench_torch(
-  cfg: GPTConfig,
-  initial: NanoGPT,
-  tokens: np.ndarray,
-  targets: np.ndarray,
-  causal: np.ndarray,
-  *,
-  device_name: str = "cuda",
-  compiled: bool = False,
-  tf32: bool = False,
-  use_sdpa: bool = False,
-  steps: int = 20,
-) -> dict:
+def torch_model(cfg, initial, device, *, use_sdpa):
+  """Build the native module shared by eager, torch.compile and Parakeet benchmarks."""
   import torch
   import torch.nn as nn
   import torch.nn.functional as F
-
-  if device_name == "cuda":
-    torch.backends.cuda.matmul.allow_tf32 = tf32
-    torch.backends.cudnn.allow_tf32 = tf32
-    torch.set_float32_matmul_precision("high" if tf32 else "highest")
-
-  device = torch.device(device_name)
-  sync = torch.cuda.synchronize if device_name == "cuda" else (lambda: None)
 
   def as_param(arr):
     return nn.Parameter(torch.tensor(arr, device=device, dtype=torch.float32))
@@ -502,6 +483,8 @@ def bench_torch(
     def __init__(self, src: Block):
       super().__init__()
       self.ln1 = TorchLayerNorm(src.ln1)
+      self.heads = cfg.heads
+      self.use_sdpa = use_sdpa
       self.wq = as_param(src.wq)
       self.wk = as_param(src.wk)
       self.wv = as_param(src.wv)
@@ -514,24 +497,25 @@ def bench_torch(
 
     def forward(self, x, mask):
       batch, seq, width = x.shape
-      head_dim = width // cfg.heads
+      head_dim = width // self.heads
       nx = self.ln1(x)
-      q = (nx @ self.wq).view(batch, seq, cfg.heads, head_dim).transpose(1, 2)
-      k = (nx @ self.wk).view(batch, seq, cfg.heads, head_dim).transpose(1, 2)
-      v = (nx @ self.wv).view(batch, seq, cfg.heads, head_dim).transpose(1, 2)
-      if use_sdpa:
+      q = (nx @ self.wq).reshape(batch, seq, self.heads, head_dim).transpose(1, 2)
+      k = (nx @ self.wk).reshape(batch, seq, self.heads, head_dim).transpose(1, 2)
+      v = (nx @ self.wv).reshape(batch, seq, self.heads, head_dim).transpose(1, 2)
+      if self.use_sdpa:
         ctx = F.scaled_dot_product_attention(q, k, v, is_causal=True)
       else:
         scores = (q @ k.transpose(-2, -1)) * (head_dim**-0.5)
-        scores = torch.where(mask, scores, torch.tensor(-1e9, device=device, dtype=torch.float32))
+        scores = torch.where(mask, scores, -1e9)
         ctx = torch.softmax(scores, dim=-1) @ v
-      x = x + ctx.transpose(1, 2).contiguous().view(batch, seq, width) @ self.wo
+      x = x + ctx.transpose(1, 2).contiguous().reshape(batch, seq, width) @ self.wo
       h = torch.tanh(self.ln2(x) @ self.w1 + self.b1)
       return x + h @ self.w2 + self.b2
 
   class TorchNanoGPT(nn.Module):
     def __init__(self, src: NanoGPT):
       super().__init__()
+      self.vocab = cfg.vocab
       self.wte = as_param(src.wte)
       self.wpe = as_param(src.wpe)
       self.blocks = nn.ModuleList([TorchBlock(b) for b in src.blocks])
@@ -543,9 +527,35 @@ def bench_torch(
       for blk in self.blocks:
         x = blk(x, mask)
       logits = self.ln_f(x) @ self.head
-      return F.cross_entropy(logits.view(-1, cfg.vocab), tgt.view(-1))
+      return F.cross_entropy(logits.reshape(-1, self.vocab), tgt.reshape(-1))
 
-  model = TorchNanoGPT(initial)
+  return TorchNanoGPT(initial)
+
+
+def bench_torch(
+  cfg: GPTConfig,
+  initial: NanoGPT,
+  tokens: np.ndarray,
+  targets: np.ndarray,
+  causal: np.ndarray,
+  *,
+  device_name: str = "cuda",
+  compiled: bool = False,
+  tf32: bool = False,
+  use_sdpa: bool = False,
+  steps: int = 20,
+) -> dict:
+  import torch
+
+  if device_name == "cuda":
+    torch.backends.cuda.matmul.allow_tf32 = tf32
+    torch.backends.cudnn.allow_tf32 = tf32
+    torch.set_float32_matmul_precision("high" if tf32 else "highest")
+
+  device = torch.device(device_name)
+  sync = torch.cuda.synchronize if device_name == "cuda" else (lambda: None)
+
+  model = torch_model(cfg, initial, device, use_sdpa=use_sdpa)
   tok = torch.tensor(tokens, device=device, dtype=torch.long)
   tgt = torch.tensor(targets, device=device, dtype=torch.long)
   mask = torch.tensor(causal, device=device, dtype=torch.bool)

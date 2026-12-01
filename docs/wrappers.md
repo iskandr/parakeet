@@ -308,6 +308,17 @@ The adapter covers same-dtype arithmetic, matrix multiplication, transpose and r
 
 ### PyTorch autograd
 
+Pass a native PyTorch module to `par.jit(model)` to compile its Python forward and differentiate on PyTorch’s active stream. The compiled callable takes the current parameter and buffer tensors on every invocation. Tied parameters accumulate their gradients in the original PyTorch parameter, including when it occurs more than once in a `ModuleList`. The two-block nanoGPT comparison uses the same module under eager PyTorch, `torch.compile` and Parakeet.
+
+```python
+model = torch.nn.Sequential(torch.nn.Linear(8, 12), torch.nn.Tanh(), torch.nn.Linear(12, 1))
+predict = par.jit(model)
+loss = predict(torch.randn(16, 8)).square().mean()
+loss.backward()
+```
+
+The module adapter supports tensor arguments, registered children, and scalar configuration fields. Forward hooks, stochastic dropout and in-place parameter updates raise an error. PyTorch optimizers can update the original module after backward.
+
 Decorate a pure array function with `@par.torch_op` to use it inside a PyTorch model. The body uses Parakeet or NumPy operations. PyTorch controls the outer loss and optimizer. Parakeet compiles the forward function and its vector-Jacobian product. Integer index tensors can accompany differentiable inputs.
 
 ```python

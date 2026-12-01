@@ -575,10 +575,16 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
     el.tape = tape
     try:
       out = el.call(fn, bound_args, {})
+      # Lazy views returned directly can reach the VJP seed without having
+      # passed through any consuming operator. Record each active producer
+      # while its primal tape is still open, including every output in a tuple.
+      out_leaves, out_spec = flatten_tree(out)
+      for leaf in out_leaves:
+        if isinstance(leaf, ArrayVal) and leaf.buf is None:
+          tape.is_active(el, leaf)
     finally:
       el.tape = outer
     # Validate & coerce cotangent structure against output structure
-    out_leaves, out_spec = flatten_tree(out)
     ct_leaves, ct_spec = flatten_tree(ct)
     if len(out_leaves) != len(ct_leaves):
       raise el.error(

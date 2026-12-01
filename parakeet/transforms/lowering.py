@@ -351,7 +351,7 @@ def hint(s: ir.IndexReduce, accs: list[Var]):
   return None
 
 
-def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope]) -> None:
+def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
   folds = s.folds
@@ -422,6 +422,8 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope]) -> None:
           blk.append(Assign(acc, cast(ops.prim(f.op, (acc, loaded), acc.type), acc.type)))
       return blk
 
+    if final is not None:
+      lp = lp.sub(final.body)
     c = Var("c", I)
     if seeded:
       for f, acc in zip(folds, accs):
@@ -435,7 +437,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope]) -> None:
           lp.emit(Assign(pa, cast(Load(pbuf, ZERO), pa.type)))
       lp.emit(ForRange(c, ONE, nchunks, ONE, combine_partials(c), Scope("loop")))
     for buf in partials:
-      lp.emit(ir.Release(buf))
+      (final.releases if final is not None else lp.block).append(ir.Release(buf))
     for pbufs in p_partials:
       for pbuf in pbufs:
         lp.emit(ir.Release(pbuf))
@@ -1338,10 +1340,19 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 # ---------------------------------------------------------------------------
 
 
-def lower_block(block: list, defs: dict[int, Expr], owner: Scope, target=None) -> list:
+def lower_block(block: list, defs: dict[int, Expr], owner: Scope, target=None, scalar_results=None) -> list:
   """``owner`` is the scope whose release covers buffers allocated in ``block``."""
   out: list = []
   for s in block:
+    final = scalar_results.get(id(s)) if scalar_results else None
+    if final is not None and isinstance(s, Assign):
+      final.body.append(s)
+      continue
+    if final is not None and isinstance(s, Store):
+      final.body.append(s)
+      Loops(out, defs, owner).parallel(ONE, lambda inner, *_: inner.block.extend(final.body), nchunks=ONE)
+      out.extend(final.releases)
+      continue
     if isinstance(s, ir.IndexTile):
       lower_tile(Loops(out, defs, owner), s, defs, owner)
       continue
@@ -1355,7 +1366,7 @@ def lower_block(block: list, defs: dict[int, Expr], owner: Scope, target=None) -
       scratch = [Scope("fold") for _ in s.folds]
       for f, sc in zip(s.folds, scratch):
         f.combine[:] = lower_block(f.combine, defs, sc, target)
-      lower_reduce(Loops(out, defs, owner), s, scratch)
+      lower_reduce(Loops(out, defs, owner), s, scratch, final)
       continue
     if isinstance(s, ir.IndexMap):
       s.body[:] = lower_block(s.body, defs, s.scope, target)
@@ -1581,7 +1592,10 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
 
 def lower(fn: ir.Function, target=None) -> None:
   """Replace every operator statement of ``fn`` by loops."""
-  fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target)
+  from .scalar_finalization import plan_scalar_results
+
+  sinks = plan_scalar_results(fn) if target is not None and target.kind == "cuda" else None
+  fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks)
   if target is not None and target.is_gpu:
     sink_gpu_scalar_loads(fn, target)
 
