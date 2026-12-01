@@ -334,10 +334,8 @@ def _list(el, x=()):
 
 
 @register(slice)
-def _slice(el, start, stop=None, step=None):
-  if stop is None and step is None:
-    return slice(None, start, None)
-  return slice(start, stop, step)
+def _slice(el, *args):
+  return slice(*args)
 
 
 @register(abs)

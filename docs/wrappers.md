@@ -320,3 +320,9 @@ loss.backward()
 ```
 
 The bridge takes positional tensors on one CPU or CUDA device and returns a tensor or a flat tuple of tensors. It implements first-order gradients. Under autocast, half and bfloat16 arguments compute in float32. The CUDA path exchanges storage on PyTorch’s active stream. `par.from_dlpack(x)` borrows a CPU NumPy view or a CUDA DeviceArray. CUDA DeviceArray instances implement both DLPack export methods.
+
+### xarray
+
+A compiled function can accept eager xarray DataArray and Dataset objects. Dimension names and variable schemas specialize the function. Numerical payloads and coordinate buffers stay runtime inputs. Operations include named broadcasting, transpose, reductions, integer or slice `isel`, monotonic numeric `sel`, differences, shifts, and single-axis rolling and coarsened statistics. Reductions retain unconsumed coordinates. Reverse-mode derivatives preserve coordinates and differentiate data fields.
+
+Shared labeled axes must have equal lengths and matching numeric coordinates. Align unequal indexes in xarray before calling the compiled function. The adapter accepts numeric dimension or scalar coordinates, scalar attributes, and NumPy or CUDA data. Coordinate-based selection requires an increasing index. Use `xarray.apply_ufunc` per chunk for Dask arrays.

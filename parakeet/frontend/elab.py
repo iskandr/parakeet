@@ -4681,6 +4681,8 @@ class Elaborator(ArrayMixin):
     raise self.error(TypeInferenceError, f"unsupported {what}: {describe(v)}")
 
   def apply_ufunc(self, uf: prims.UFunc, args: list, python: bool = False, symbol: str = ""):
+    if uf.nin == 1 and (method := self._record_dunder(args[0], "__parakeet_unary__")) is not None:
+      return self.call_user(PyFunc(method, {}), [args[0], uf], {}, None)
     if any(isinstance(a, (ComplexArray, ComplexScalar)) for a in args):
       from ..lib import complex_lib
 

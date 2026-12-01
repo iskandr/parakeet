@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.12
+
+- Added native eager xarray inputs, named-axis arithmetic and reductions, positional and coordinate selection, rolling and coarsened statistics, and metadata-preserving gradients.
+
 ## 1.28.11
 
 - Added a first-order PyTorch autograd bridge for pure Parakeet functions, including compiled multi-output pullbacks and public DLPack exchange on CUDA.

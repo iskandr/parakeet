@@ -1951,6 +1951,14 @@ def _wrt_leaf(el, tape: Tape, v, what: str, *, in_record: bool = False):
     vals_in, vals_holder = _wrt_leaf(el, tape, v.values, what, in_record=True)
     return RaggedArray(vals_in, v.offsets), RaggedArray(vals_holder, _StaticLeaf(v.offsets))
   if record := record_type(v):
+    active = getattr(record.cls, "__parakeet_ad_fields__", None)
+    if active is not None:
+      fields = record.values(v)
+      parts = [
+        _wrt_leaf(el, tape, value, what, in_record=True) if name in active else (value, _StaticLeaf(value))
+        for name, value in zip(record.names, fields, strict=True)
+      ]
+      return record.build(a for a, _ in parts), record.build(h for _, h in parts)
     values, holders = _wrt_leaf(el, tape, record.values(v), what, in_record=True)
     return record.build(values), record.build(holders)
   if isinstance(v, tuple):

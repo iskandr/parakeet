@@ -10,6 +10,7 @@ class CudaDLPackBuffer(DeviceArray):
   """A CUDA allocation borrowed through DLPack with a host address for the native ABI."""
 
   __slots__ = ()
+  __parakeet_cuda_buffer__ = True
 
   @classmethod
   def borrow(cls, data, device):
