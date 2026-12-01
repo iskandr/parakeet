@@ -280,6 +280,11 @@ def aligned_difference(left, right):
   return result.index.levels[0], result.values.fillna(np.nan)
 
 
+@par.jit
+def range_difference(left, right):
+  return (left - right).values.fillna(np.nan)
+
+
 def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> dict:
   from benchmarks.harness import time_callable
 
@@ -891,6 +896,22 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
             lambda: aligned_difference(left, right), repeats, check=check_aligned
           ),
           "pandas (eager)": _bench(lambda: left - right, repeats),
+        },
+      }
+      short = pd.Series(rng.standard_normal(64_000), name="x")
+      long = pd.Series(rng.standard_normal(96_000), name="x")
+      expected_range = (short - long).to_numpy()
+
+      def check_ranges(actual):
+        np.testing.assert_allclose(actual, expected_range, equal_nan=True)
+
+      workloads["range_alignment"] = {
+        "label": "Outer alignment of default ranges (64k and 96k rows)",
+        "arms": {
+          "Parakeet (native pandas inputs)": _pk_bench(
+            lambda: range_difference(short, long), repeats, check=check_ranges
+          ),
+          "pandas (eager)": _bench(lambda: short - long, repeats),
         },
       }
       workloads["query_eval"] = {

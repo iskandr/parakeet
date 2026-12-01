@@ -44,7 +44,17 @@ from .lib.adverbs import scan as _pscan
 from .lib.adverbs import scatter_reduce
 from .lib.table_expressions import register_expressions
 from .ragged import RaggedArray
-from .table_index import RowLabels, from_index, gather_numeric, range_labels, same_rows, to_index
+from .table_index import (
+  RangeAxis,
+  RowLabels,
+  from_index,
+  gather_numeric,
+  matching_extent,
+  range_labels,
+  same_rows,
+  shared_labels,
+  to_index,
+)
 
 API_BASELINE: dict[str, str] = {
   "library": "pandas",
@@ -1572,14 +1582,40 @@ class Series:
     if not isinstance(other, Series):
       return self.values, other, self.index, self.name
     name = self.name if self.name == other.name else ""
-    if self.index is None and other.index is None:
-      return self.values, other.values, None, name
+    if self.index is other.index or (
+      isinstance(self.index, RangeAxis)
+      and isinstance(other.index, RangeAxis)
+      and matching_extent(self.index.size, other.index.size)
+    ):
+      return self.values, other.values, self.index, name
+    if (
+      isinstance(self.index, RowLabels)
+      and isinstance(other.index, RowLabels)
+      and shared_labels(self.index, other.index)
+    ):
+      return self.values, other.values, self.index, name
+    if (self.index is None or isinstance(self.index, RangeAxis)) and (
+      other.index is None or isinstance(other.index, RangeAxis)
+    ):
+      nl, nr = len(self.values), len(other.values)
+      size = max(nl, nr)
+      positions = np.arange(size, dtype=np.int64)
+      return (
+        gather_numeric(self.values, np.minimum(positions, nl)),
+        gather_numeric(other.values, np.minimum(positions, nr)),
+        RangeAxis(size),
+        name,
+      )
     index, left, right = align_rows(self.index, other.index, len(self.values), len(other.values))
     return gather_numeric(self.values, left), gather_numeric(other.values, right), index, name
 
   def __pow__(self, other):
-    rhs = other.values if isinstance(other, Series) else other
-    return Series(self.values**rhs, self.name, self.index)
+    lhs, rhs, labels, name = self._arithmetic_inputs(other)
+    if isinstance(lhs, MaskedArray) and isinstance(rhs, MaskedArray):
+      identity = (lhs.valid & (lhs.data == 1)) | (rhs.valid & (rhs.data == 0))
+      values = np.where(identity, 1, lhs.data**rhs.data)
+      return Series(MaskedArray(values, (lhs.valid & rhs.valid) | identity), name, labels)
+    return Series(lhs**rhs, name, labels)
 
   def __rpow__(self, other):
     return Series(other**self.values, self.name, self.index)
@@ -2731,9 +2767,12 @@ def get_dummies(
         if k in out:
           raise ValueError("duplicate dummy column name")
         out = {**out, k: v}
-    return DataFrame(Table(out))
+    return DataFrame(Table(out), data.index)
   raw = data.values if isinstance(data, Series) else data
-  return DataFrame(Table(_dummy_columns(raw, categories, prefix, prefix_sep, drop_first, dtype)))
+  return DataFrame(
+    Table(_dummy_columns(raw, categories, prefix, prefix_sep, drop_first, dtype)),
+    data.index if isinstance(data, Series) else None,
+  )
 
 
 def pivot_table(data: DataFrame, values: str, index: str, columns: str, aggfunc="mean", *, categories=None):
@@ -2896,9 +2935,9 @@ def _concat_dense_or_ragged(cols):
 
 
 def align_rows(left, right, nl, nr):
-  if left is None:
+  if left is None or isinstance(left, RangeAxis):
     left = range_labels(nl)
-  if right is None:
+  if right is None or isinstance(right, RangeAxis):
     right = range_labels(nr)
   if len(left.levels) != len(right.levels) or (len(left.levels) > 1 and left.names != right.names):
     raise ValueError("alignment needs matching MultiIndex levels and names")
@@ -3082,7 +3121,7 @@ def from_pandas(obj: Any) -> Series | DataFrame:
   if isinstance(obj, Table):
     return DataFrame(obj)
   row_index = from_index(obj.index) if hasattr(obj, "index") and hasattr(obj.index, "nlevels") else None
-  if row_index is not None:
+  if isinstance(row_index, RowLabels):
     if hasattr(obj, "columns"):
       return DataFrame(Table({str(c): _import_pandas_column(obj[c]) for c in obj.columns}), row_index)
     return Series(_import_pandas_column(obj), str(getattr(obj, "name", "") or ""), row_index)
@@ -3090,20 +3129,20 @@ def from_pandas(obj: Any) -> Series | DataFrame:
   # categories to the same binary label. Inspect categorical domains while
   # their original label types and ordering are still available.
   if type(getattr(obj, "dtype", None)).__name__ == "CategoricalDtype":
-    return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""))
+    return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""), index=row_index)
   if hasattr(obj, "columns") and any(type(dt).__name__ == "CategoricalDtype" for dt in obj.dtypes):
-    return DataFrame(Table({str(c): _import_pandas_column(obj[c]) for c in obj.columns}))
+    return DataFrame(Table({str(c): _import_pandas_column(obj[c]) for c in obj.columns}), row_index)
   if hasattr(obj, "__arrow_c_stream__") or hasattr(obj, "__arrow_c_array__"):
     imported = _arrow.from_arrow(obj)
     if isinstance(imported, Table):
-      return DataFrame(imported)
-    return Series(imported, name=str(getattr(obj, "name", "") or ""))
+      return DataFrame(imported, row_index)
+    return Series(imported, name=str(getattr(obj, "name", "") or ""), index=row_index)
   # Capability-detected fallback for pandas 2.x DataFrames / Series
   if hasattr(obj, "columns") and hasattr(obj, "__getitem__"):
     cols = {str(c): _import_pandas_column(obj[c]) for c in obj.columns}
-    return DataFrame(Table(cols))
+    return DataFrame(Table(cols), row_index)
   if hasattr(obj, "array") or hasattr(obj, "__array__"):
-    return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""))
+    return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""), index=row_index)
   raise TypeError(f"cannot import {type(obj).__module__}.{type(obj).__name__} via from_pandas()")
 
 
@@ -3163,13 +3202,37 @@ def to_pandas(obj: Series | DataFrame | Table | MaskedArray | PivotTable):
     return _pd.DataFrame(out)
   if isinstance(obj, Series):
     raw = _col_to_pandas_values(obj.values)
-    if isinstance(obj.values, MaskedArray) and obj.index is not None and isinstance(obj.values.data, np.ndarray):
+    if (
+      isinstance(obj.values, MaskedArray)
+      and isinstance(obj.index, (RowLabels, RangeAxis))
+      and isinstance(obj.values.data, np.ndarray)
+    ):
       data = obj.values.data
       raw = data if obj.values.valid.all() else np.where(obj.values.valid, data, np.nan)
     return _pd.Series(raw, index=None if obj.index is None else to_index(obj.index), name=obj.name or None)
   if isinstance(obj, MaskedArray):
     return to_pandas(Series(obj))
   raise TypeError(f"to_pandas() does not accept {type(obj).__name__}")
+
+
+def update_inplace(target, result):
+  """Apply returned columns to a native pandas frame with an identical row index."""
+  import pandas as pd
+
+  if type(target) is not pd.DataFrame or not isinstance(result, DataFrame):
+    raise TypeError("update_inplace expects a native pandas DataFrame and a returned Parakeet DataFrame")
+  converted = to_pandas(result)
+  if not target.columns.is_unique or not converted.columns.is_unique:
+    raise ValueError("writeback requires unique column names")
+  if not target.index.identical(converted.index):
+    raise ValueError("writeback requires identical row indexes")
+  # Stage assignments on a separate frame before applying the same block of columns.
+  columns = list(converted.columns)
+  if columns:
+    staged = target.copy(deep=False)
+    staged[columns] = converted
+    target[columns] = staged[columns]
+  return target
 
 
 def _make_series(data, name: str = ""):
@@ -3254,5 +3317,6 @@ __all__ = [
   "qcut",
   "supported",
   "to_pandas",
+  "update_inplace",
   "unsupported",
 ]

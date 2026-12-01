@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.31.1
+
+Represent the default pandas row index by its extent. Numeric arithmetic on unequal ranges aligns and preserves missing rows, while columns from the same range take the dense path. Filtering preserves original labels. The optional host-side `parakeet.pandas.update_inplace` helper applies returned columns to a caller's DataFrame with a matching index.
+
 ## 1.31.0
 
 Build typed, shape-checked array expressions and bounded loops directly from Python without parsing the builder source. Lower the same graph into Parakeet or export StableHLO and execute through optional JAX PJRT.

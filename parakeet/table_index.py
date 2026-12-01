@@ -5,7 +5,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from .arrow import MaskedArray
+from .lib.core import register
+from .ndtypes import WeakBool
 from .ragged import RaggedArray
+from .syntax import ir
 
 
 @dataclass(frozen=True)
@@ -22,11 +25,44 @@ class RowLabels:
     return RowLabels(selected, self.names)
 
 
+@dataclass(frozen=True)
+class RangeAxis:
+  """An unnamed zero-based pandas row axis, represented by its extent."""
+
+  __parakeet_record__ = True
+  size: int
+
+  def take(self, rows):
+    return RowLabels((np.arange(self.size, dtype=np.int64)[rows],), (None,))
+
+
+def matching_extent(left, right):
+  return left == right
+
+
+@register(matching_extent)
+def _known_matching_extent(el, left, right):
+  """Select a dense result only when the staged input extents are provably equal."""
+  return ir.Const(ir.same(left, right), WeakBool)
+
+
+def shared_labels(left, right):
+  if left.names != right.names or len(left.levels) != len(right.levels):
+    return False
+  for a, b in zip(left.levels, right.levels):
+    if isinstance(a, RaggedArray) and isinstance(b, RaggedArray):
+      if not (a.values is b.values and a.offsets is b.offsets):
+        return False
+    elif a is not b:
+      return False
+  return True
+
+
 def from_index(index):
   from .pandas import _import_pandas_column
 
   if type(index).__name__ == "RangeIndex" and index.start == 0 and index.step == 1 and index.name is None:
-    return None
+    return RangeAxis(len(index))
   levels = []
   for n in range(index.nlevels):
     labels = index.get_level_values(n)
@@ -42,6 +78,8 @@ def to_index(labels):
 
   from .pandas import _col_to_pandas_values
 
+  if isinstance(labels, RangeAxis):
+    return pd.RangeIndex(labels.size)
   levels = [_col_to_pandas_values(level) for level in labels.levels]
   if len(levels) == 1:
     return pd.Index(levels[0], name=labels.names[0])
@@ -55,11 +93,11 @@ def range_labels(size):
 def same_rows(left, right, nl, nr):
   if nl != nr:
     return False
-  if left is None and right is None:
+  if (left is None or isinstance(left, RangeAxis)) and (right is None or isinstance(right, RangeAxis)):
     return True
-  if left is None:
+  if left is None or isinstance(left, RangeAxis):
     left = range_labels(nl)
-  if right is None:
+  if right is None or isinstance(right, RangeAxis):
     right = range_labels(nr)
   if len(left.levels) != len(right.levels):
     return False
