@@ -1012,7 +1012,8 @@ class Series:
 
   def dropna(self):
     if isinstance(self.values, MaskedArray):
-      return self._take(self.values.valid)
+      index = None if self.index is None else self.index.take(self.values.valid)
+      return Series(self.values.dropna(), self.name, index)
     if self.values.dtype.kind == "f":
       return self._take(np.logical_not(np.isnan(self.values)))
     return self
