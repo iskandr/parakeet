@@ -25,18 +25,18 @@ five warmed calls. The NumPy column reports the best of two calls.
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 78.70 | 55.66 | 4.95 |
-| euclidean_norm | 18.21 | 2.16 | 1.93 |
-| arc_distance | 354.08 | 336.33 | 14.99 |
-| rosenbrock_derivative | 42.21 | 17.28 | 1.65 |
-| harris | 90.40 | 8.45 | 2.20 |
-| diffuse (20 steps) | 79.81 | 35.50 | 29.19 |
-| allpairs_distances | 351.62 | 13.22 | 1.64 |
-| convolution_3x3 | 77.80 | 23.88 | 2.53 |
-| julia set | 485.05 | 62.91 | 2.94 |
-| matmult 300x300 | 0.38 | 0.52 | 0.58 |
-| sum_loop | — | 1.84 | 1.32 |
-| growcut 64x64 | — | 4.93 | 0.85 |
+| tanh_rescale | 65.43 | 49.41 | 3.21 |
+| euclidean_norm | 10.64 | 2.08 | 1.44 |
+| arc_distance | 333.49 | 294.66 | 11.63 |
+| rosenbrock_derivative | 46.15 | 15.48 | 1.55 |
+| harris | 72.80 | 7.53 | 2.02 |
+| diffuse (20 steps) | 91.35 | 32.38 | 16.76 |
+| allpairs_distances | 295.06 | 12.25 | 1.28 |
+| convolution_3x3 | 61.43 | 21.21 | 2.16 |
+| julia set | 578.56 | 56.55 | 2.89 |
+| matmult 300x300 | 0.33 | 0.40 | 0.38 |
+| sum_loop | — | 2.12 | 0.94 |
+| growcut 64x64 | — | 4.41 | 0.66 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -52,11 +52,11 @@ include transfers for host-array arguments.
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 548.65 | 1,151.54 | 46.86 | 49.37 |
-| Julia set · 4096 x 4096 | — | 1,004.37 | 45.03 | 37.00 |
-| n-body forces · 16,384 bodies | — | 1,018.41 | 31.57 | 5.53 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,165.71 | 5,214.23 | 221.13 | 44.85 |
-| heat equation · 2048², 200 steps | 5,161.05 | 1,618.93 | 1,003.01 | 50.87 |
+| Black-Scholes · 20,000,000 options | 463.38 | 1,077.31 | 43.91 | 33.37 |
+| Julia set · 4096 x 4096 | — | 943.14 | 41.93 | 21.93 |
+| n-body forces · 16,384 bodies | — | 937.18 | 30.50 | 5.59 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,016.91 | 4,968.13 | 189.77 | 41.86 |
+| heat equation · 2048², 200 steps | 5,274.57 | 1,583.52 | 591.25 | 50.85 |
 
 <!-- end GPU showcase -->
 
@@ -74,9 +74,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 276.97 | 16.44 |
-| Tiled | 111.71 | 7.59 |
-| NumPy BLAS | — | 7.80 |
+| Untiled | 248.36 | 11.61 |
+| Tiled | 102.10 | 5.60 |
+| NumPy BLAS | — | 4.38 |
 
 <!-- end CPU tiling -->
 
