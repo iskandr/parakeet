@@ -1559,6 +1559,7 @@ class CudaDevice(DeviceBase):
     self.graph_param_updates = 0
     self.splitk_lockfree_launches = 0
     self.vendor_calls = 0
+    self.lt_calls = 0
     self._last_phase1_stats = (0, 0, 0, 0)
     super().__init__()
     self._py_callback_addr = self.callback_address
@@ -1674,6 +1675,7 @@ class CudaDevice(DeviceBase):
       p1_stats = (ctypes.c_int64 * 4)()
       self._native.lib.pk_cu_get_phase1_stats(p1_stats)
       self.vendor_calls += self._native.lib.pk_cu_vendor_calls()
+      self.lt_calls += self._native.lib.pk_cu_lt_calls()
       self.arena_hits += int(p1_stats[0])
       self.graph_launches += int(p1_stats[1])
       self.graph_param_updates += int(p1_stats[2])

@@ -403,6 +403,7 @@ def bench_parakeet(
     sync()
 
     dev = par.api.get_backend("cuda").device() if backend == "cuda" else None
+    lt_start = dev.lt_calls if dev is not None else 0
     before = (dev.uploads, dev.downloads, dev.launches, dev.vendor_calls) if dev is not None else None
 
     times_ms = []
@@ -423,11 +424,13 @@ def bench_parakeet(
       out["ptx_kernels"] = getattr(drv, "ptx_compiled_count", 0)
       out["nvrtc_kernels"] = getattr(drv, "nvrtc_compiled_count", 0)
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
+      lt_measured = dev.lt_calls - lt_start
       vendor_calls = dev.vendor_calls - vendor_start
       if vendor_calls:
         import torch
 
         out["vendor_calls_per_step"] = vendor_calls / steps
+        out["cublas_lt_calls_per_step"] = lt_measured / steps
         out["generated_kernel_launches_per_step"] = out["launches_per_step"]
         with torch.profiler.profile(
           activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
