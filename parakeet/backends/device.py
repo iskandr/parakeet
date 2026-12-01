@@ -382,6 +382,37 @@ class _Resident:
     self.dirty = False  # the device copy is newer than the host's
 
 
+class BoundPins(list):
+  """Persistent device-array bindings shared by repeated calls to one specialization."""
+
+  def __init__(self, pinned, spec, arrays):
+    super().__init__(pinned)
+    self.arrays = tuple(da for da, _ in pinned)
+    self.graph_key = (
+      hash((id(spec), len(pinned), tuple((a.shape, a.strides) for a in arrays))) & 0xFFFFFFFFFFFFFFFF
+    ) or 1
+    self.descriptor = None
+
+  def native_addresses(self):
+    previous = self.descriptor
+    if previous is not None and all(da._dev_buf is owner for da, owner in zip(self.arrays, previous[0], strict=True)):
+      return previous[1]
+    fields = []
+    owners = []
+    for da in self.arrays:
+      owner = da._dev_buf
+      if isinstance(owner, NativeDeviceBuffer):
+        ptr = owner.ptr
+      else:
+        owner = da.ensure_device()
+        ptr = int(owner.data.ptr)
+      owners.append(owner)
+      fields.extend((da._addr, ptr, da._nbytes))
+    packed = (ctypes.c_uint64 * len(fields))(*fields)
+    self.descriptor = tuple(owners), packed
+    return packed
+
+
 class _Token:
   __slots__ = ("spec", "pending")
 

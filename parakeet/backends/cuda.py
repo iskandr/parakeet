@@ -31,6 +31,7 @@ from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, PkCuKDesc, try_load_native_cuda_rt
 from .device import (
+  BoundPins,
   DeviceArray,
   DeviceBase,
   DevicePlanner,
@@ -1613,8 +1614,11 @@ class CudaDevice(DeviceBase):
           int(err_infos.data.ptr),
           self._err_cap,
         )
-        key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
-        call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
+        if isinstance(pinned, BoundPins):
+          call_key = pinned.graph_key
+        else:
+          key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
+          call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
         graph_env = os.environ.get("PARAKEET_CUDA_GRAPHS", "1").strip().lower()
         graph_enabled = (
           1 if (getattr(spec.module, "graph_safe", False) and graph_env not in ("", "0", "false", "no")) else 0
@@ -1622,7 +1626,10 @@ class CudaDevice(DeviceBase):
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
         lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         pin_das = []
-        if pinned:
+        if isinstance(pinned, BoundPins) and pinned:
+          pin_das = pinned.arrays
+          lib.pk_cu_add_pinned_batch(pinned.native_addresses(), bytes(da._dirty for da in pin_das), len(pin_das))
+        elif pinned:
           for pin_idx, (da, _writes) in enumerate(pinned):
             buf = da._dev_buf
             ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)

@@ -1293,6 +1293,11 @@ PK_EXPORT void pk_cu_add_pinned(
   e->from_arena = 0;
 }
 
+PK_EXPORT void pk_cu_add_pinned_batch(const uint64_t* fields, const uint8_t* dirty, int32_t count) {
+  for (int32_t i=0; i<count; ++i, fields+=3)
+    pk_cu_add_pinned(fields[0], fields[1], (int64_t)fields[2], i, dirty[i]);
+}
+
 PK_EXPORT int32_t pk_cu_drain_pending_errs(int32_t* out_err_kernels, int32_t max_n) {
   pk_cu_rt* rt = &t_rt;
   int32_t n = rt->pending_err_count;
@@ -2111,6 +2116,8 @@ class NativeCudaRuntime:
       ctypes.c_int32,
       ctypes.c_int32,
     ]
+    lib.pk_cu_add_pinned_batch.restype = None
+    lib.pk_cu_add_pinned_batch.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_char_p, ctypes.c_int32]
     lib.pk_cu_drain_pending_errs.restype = ctypes.c_int32
     lib.pk_cu_drain_pending_errs.argtypes = [ctypes.POINTER(ctypes.c_int32), ctypes.c_int32]
     lib.pk_cu_take_output.restype = ctypes.c_int32

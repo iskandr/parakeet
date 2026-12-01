@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .backends import blas
-from .backends.device import DeviceArray, NativeDeviceBuffer
+from .backends.device import BoundPins, DeviceArray, NativeDeviceBuffer
 from .config import config, normalize_backend
 from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalError, ParakeetError
 from .frontend import signature as sig
@@ -901,6 +901,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     # and strides. DeviceArray owners retain both host and device allocations.
     fixed = [v.view() if isinstance(v, np.ndarray) else v for v in leaves]
     ints, floats, arrays, das, pinned, keep = spec._arguments(fixed, slots)
+    pinned = BoundPins(pinned, spec, arrays)
     dynamic = [(name, keys[name][0], *slots[keys[name][1]]) for name in varying]
     writable = [
       v._host if isinstance(v, DeviceArray) else v
