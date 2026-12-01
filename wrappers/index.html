@@ -799,6 +799,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#pytorch-autograd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch autograd
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1764,6 +1775,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#pytorch-autograd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch autograd
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2221,6 +2243,16 @@ and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> g
 <p>A function that accepts dense PyTorch tensors can use <code>@par.jit</code> directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.</p>
 <p>The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or <code>torch.no_grad()</code> for this inference boundary.</p>
 <p><a href="https://docs.pytorch.org/docs/stable/dlpack.html">PyTorch DLPack interoperability</a></p>
+<h3 id="pytorch-autograd">PyTorch autograd<a class="headerlink" href="#pytorch-autograd" title="Permanent link">&para;</a></h3>
+<p>Decorate a pure array function with <code>@par.torch_op</code> to use it inside a PyTorch model. The body uses Parakeet or NumPy operations. PyTorch controls the outer loss and optimizer. Parakeet compiles the forward function and its vector-Jacobian product. Integer index tensors can accompany differentiable inputs.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">torch_op</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">weighted_gate</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">row_ids</span><span class="p">,</span> <span class="n">weight</span><span class="p">):</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">row_ids</span><span class="p">]</span> <span class="o">*</span> <span class="n">weight</span><span class="p">)</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="n">loss</span> <span class="o">=</span> <span class="n">weighted_gate</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">row_ids</span><span class="p">,</span> <span class="n">weight</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
+</code></pre></div>
+<p>The bridge takes positional tensors on one CPU or CUDA device and returns a tensor or a flat tuple of tensors. It implements first-order gradients. Under autocast, half and bfloat16 arguments compute in float32. The CUDA path exchanges storage on PyTorch’s active stream. <code>par.from_dlpack(x)</code> borrows a CPU NumPy view or a CUDA DeviceArray. CUDA DeviceArray instances implement both DLPack export methods.</p>
 
 
 
