@@ -1249,3 +1249,10 @@ The sparse workload normalizes the rows of a CSR matrix and applies it to 16 den
 | NumPy | — | 0.663 | — | 0.002 |
 
 <!-- end measurements -->
+
+## 25. Typed posting indexes
+
+Each arm builds a deduplicated index over 32,768 key-value pairs, answers 16,384 queries, and returns the sums to the host. The CUDA measurements include transfers. A separate Python dictionary of sets verifies every answer. [Workload and vectorized comparison](https://github.com/iskandr/parakeet/blob/v1.28.14/benchmarks/local_containers.py)
+
+<!-- measurements local_containers -->
+<!-- end measurements -->
