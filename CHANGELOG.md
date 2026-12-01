@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.15
+
+- Preserve native datetime coordinates through xarray selection, named reductions and gradients. Added descending and partial ISO ranges, nearest lookup, cumulative sums, argmin/argmax and joint multi-axis coarsening.
+
 ## 1.28.14
 
 - Compile local integer, tuple and byte-slice sets and write-then-read posting indexes. Preserve independent live CUDA buffers across host library calls.

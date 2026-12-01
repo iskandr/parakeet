@@ -13,6 +13,10 @@ def tendency(temperature, adjustment):
   return (temperature * adjustment).diff("time").mean("lat", skipna=False)
 
 
+def climate_blocks(temperature):
+  return temperature.sel(time=slice("2021-01-02", "2021-01-07")).coarsen(lat=4, lon=3).mean()
+
+
 def run(device, threads, repeats):
   import xarray as xr
 
@@ -59,7 +63,40 @@ def run(device, threads, repeats):
         ("xarray with CuPy" if cuda else "xarray with NumPy", lambda: tendency(field, weights)),
       )
     }
-  return {"workloads": {"tendency": {"label": "Weighted temperature differences (48 × 192 × 256)", "arms": arms}}}
+    x2 = rng.normal(size=(96, 128, 96)).astype(np.float32)
+    x2[::5, ::7, ::3] = np.nan
+    dates = np.datetime64("2021-01-01T00", "h") + 3 * np.arange(len(x2))
+    field2 = xr.DataArray(xp.asarray(x2), dims=("time", "lat", "lon"), coords={"time": dates}, name="temperature")
+    selected = (dates >= np.datetime64("2021-01-02")) & (dates < np.datetime64("2021-01-08"))
+    expected = np.nanmean(x2[selected].astype(np.float64).reshape(-1, 32, 4, 32, 3), axis=(2, 4))
+    block_kernel = par.jit(climate_blocks)
+
+    def blocks():
+      before = CudaDevice.get().launches if cuda else 0
+      result = block_kernel(field2)
+      if cuda and CudaDevice.get().launches <= before:
+        raise AssertionError("coarsening did not launch a CUDA kernel")
+      return result
+
+    def check_blocks(value):
+      if value.dims != field2.dims or value.dtype != x2.dtype or not isinstance(value.data, xp.ndarray):
+        raise AssertionError("coarsened result changed dimensions, dtype or device")
+      np.testing.assert_array_equal(value.time.data, dates[selected])
+      np.testing.assert_allclose(value.data.get() if cuda else value.data, expected, rtol=1e-5, atol=2e-7)
+
+    block_arms = {
+      name: time_callable(fn, check=check_blocks, sync=sync, repeats=repeats)
+      for name, fn in (
+        ("Parakeet (native xarray)", blocks),
+        ("xarray with CuPy" if cuda else "xarray with NumPy", lambda: climate_blocks(field2)),
+      )
+    }
+  return {
+    "workloads": {
+      "tendency": {"label": "Weighted temperature differences (48 × 192 × 256)", "arms": arms},
+      "datetime_blocks": {"label": "Datetime range and 4 × 3 spatial means (96 × 128 × 96)", "arms": block_arms},
+    }
+  }
 
 
 if __name__ == "__main__":

@@ -309,6 +309,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("t", *[classify(v, leaves, fixups) for v in value])
   if value is None:
     return _NONE_KEY
+  if isinstance(value, np.datetime64):
+    from ..labeled_time import timestamp
+
+    return classify(timestamp(value), leaves, fixups)
   if isinstance(value, np.generic):
     if isinstance(value, np.complexfloating):
       dt = np.dtype(np.complex64) if value.dtype.itemsize <= 8 else np.dtype(np.complex128)
