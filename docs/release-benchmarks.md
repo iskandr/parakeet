@@ -1031,3 +1031,11 @@ python -m benchmarks.release_comparison cpu results/cpu32/shape_reuse.json --sca
 ```
 
 Regenerate the figures and timing tables from the committed bundles with `python -m tools.render_release_benchmarks`.
+
+## 17. Distributive index-network planning
+
+These runs compare the same source program with planning enabled and disabled, alongside explicitly factored JAX programs. The Boolean workload tests whether any two-edge path reaches a terminal node. The integer workload minimizes the largest edge or terminal cost along such a path.
+
+<!-- measurements index_networks -->
+
+<!-- end measurements -->

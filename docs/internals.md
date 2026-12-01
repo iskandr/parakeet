@@ -58,7 +58,7 @@ and emits adjoint operators back into the same pipeline.
 
 ## 3. Middle-end passes
 
-`parakeet/transforms/pipeline.py` runs **14 passes** over the
+`parakeet/transforms/pipeline.py` runs **15 passes** over the
 [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means) in
 order (`parakeet.transforms.pipeline.names()`). When `config.verify` is enabled,
 `parakeet.verify` checks types, scoping, and buffer ownership after every pass;
@@ -71,19 +71,20 @@ passes fired on your function with
 | 1 | `loop lift` | `loop_lift.py` | Lift eligible sequential loops into map, scatter and reduction operators |
 | 2 | `dead code` | `simplify.py` | Drop pure unused operators and allocations to a fixed point |
 | 3 | `normalize` | `normalize.py` | Squeeze unit `keepdims` map axes and hoist row-invariant inner reductions |
-| 4 | `map distribution` | `map_distribution.py` | Expose rectangular GPU map producers and reductions to fusion after checking the storage cost |
-| 5 | `vertical fusion` | `fusion.py` | Fuse `Map→Map` (incl. affine views/epilogues), `Scan→Map`, `Map→Reduce/Filter/Scatter`, and flatten nested maps |
-| 6 | `filter fusion` | `fusion.py` | Merge adjacent `IndexFilter`s and fold `Filter→Reduce` into zero-alloc guarded `IndexReduce` |
-| 7 | `sibling fusion` | `fusion.py` | Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online `logsumexp` |
-| 8 | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption) |
-| 9 | `monoidal tiling` | `monoid_tile.py` | Tile [rescaled-monoid](algebra.md#rescaled-monoid-tiling) reductions (attention, Split-K, CCE, RBF) with [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning) |
-| 10 | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines |
-| 11 | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state `for` loops into parallel chunkwise scans |
-| 12 | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN) |
-| 13 | `reduction interchange` | `tiling.py` | Hoist strided associative inner reductions outside L1 strips on CPU (`PermuteReductions`) |
-| 14 | `tiling` | `tiling.py` | Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
+| 4 | `index network planning` | `index_network.py` | Choose a factor evaluation order from index dependencies, algebra and input extents |
+| 5 | `map distribution` | `map_distribution.py` | Expose rectangular GPU map producers and reductions to fusion after checking the storage cost |
+| 6 | `vertical fusion` | `fusion.py` | Fuse `Map→Map` (incl. affine views/epilogues), `Scan→Map`, `Map→Reduce/Filter/Scatter`, and flatten nested maps |
+| 7 | `filter fusion` | `fusion.py` | Merge adjacent `IndexFilter`s and fold `Filter→Reduce` into zero-alloc guarded `IndexReduce` |
+| 8 | `sibling fusion` | `fusion.py` | Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online `logsumexp` |
+| 9 | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption) |
+| 10 | `monoidal tiling` | `monoid_tile.py` | Tile [rescaled-monoid](algebra.md#rescaled-monoid-tiling) reductions (attention, Split-K, CCE, RBF) with [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning) |
+| 11 | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines |
+| 12 | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state `for` loops into parallel chunkwise scans |
+| 13 | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN) |
+| 14 | `reduction interchange` | `tiling.py` | Hoist strided associative inner reductions outside L1 strips on CPU (`PermuteReductions`) |
+| 15 | `tiling` | `tiling.py` | Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
 
-After these 14 passes, **lowering** (`lowering.py`) turns all operator
+After these 15 passes, **lowering** (`lowering.py`) turns all operator
 statements into scalar `ForRange` loops and the single parallel loop construct,
 `ParLoop`.
 

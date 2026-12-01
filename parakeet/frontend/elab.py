@@ -263,6 +263,7 @@ class Elaborator(ArrayMixin):
     self.options = options
     self.leaf_shapes: dict[int, tuple[int, ...]] = {} if leaf_shapes is None else leaf_shapes
     self.dim_facts: dict[int, tuple] = {}
+    self.dim_samples: dict[int, int] = {}
     self.root_fn = fn
     self.arg_keys = arg_keys
     self.fn_scope = Scope("function")
@@ -739,6 +740,7 @@ class Elaborator(ArrayMixin):
           self.not_one.add(v.uid)
           self.param_origin[v.uid] = (source, (leaf, k))
           if raw_shape is not None and k < len(raw_shape):
+            self.dim_samples[v.uid] = int(raw_shape[k])
             self.dim_facts[v.uid] = (leaf, k, classify_dim(int(raw_shape[k])))
           shape.append(v)
       lkind = layout if isinstance(layout, str) else layout[0]
@@ -1029,7 +1031,7 @@ class Elaborator(ArrayMixin):
     function = Function(
             _sanitize(fn.__name__), self.params, self.entry_block + self.body_block,
             self.results, self.fn_scope, src.location(),
-            dim_facts=self.dim_facts,
+            dim_facts=self.dim_facts, dim_samples=self.dim_samples,
         )  # fmt: skip
     return Elaborated(function, spec, self.implicits, self.writes_unknown)
 

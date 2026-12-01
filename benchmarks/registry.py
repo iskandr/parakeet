@@ -51,10 +51,23 @@ SUITES: tuple[str, ...] = (
   "pandas",
   "isovar",
   "cuda_compilers",
+  "index_networks",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="index_order",
+    suite="index_networks",
+    section=17,
+    title="Distributive index-network planning",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(
+      SourceRef("Product, reachability and bottleneck programs", "benchmarks/index_networks.py", "cases"),
+    ),
+    comparator_sources=(SourceRef("Factored JAX calculations", "benchmarks/index_networks.py", "run"),),
+  ),
   BenchmarkSpec(
     id="1nn",
     suite="array",

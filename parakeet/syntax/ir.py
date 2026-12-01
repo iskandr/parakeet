@@ -766,6 +766,8 @@ class Function:
   scope: Scope
   loc: SourceLocation | None = None
   dim_facts: dict[int, tuple] = field(default_factory=dict)  # shape Var.uid -> (leaf_idx, axis, DimInfo)
+  dim_samples: dict[int, int] = field(default_factory=dict)  # planning estimates, never emitted as constants
+  order_guards: list = field(default_factory=list)
   dim_guards: set[tuple] = field(default_factory=set)  # relied-upon (leaf_idx, axis, DimInfo) guards
 
 
