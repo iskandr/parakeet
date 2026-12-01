@@ -158,6 +158,7 @@ def test_passes_can_be_skipped_by_name():
     "dead code",
     "normalize",
     "pointwise recurrence interchange",
+    "algebraic graph rewrites",
     "index network planning",
     "map distribution",
     "private workspace tiling",

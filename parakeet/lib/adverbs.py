@@ -243,11 +243,13 @@ def outer_map(el, f, *args, axis=0, axes=None):
 
 
 def _as_combiner_ufunc(f):
-  """Map polymorphic DSL combiners (e.g. ``dsl.min`` / ``dsl.max``) to their binary UFunc."""
+  """Map polymorphic DSL combiners and NumPy ufuncs to their binary UFunc."""
   if f is _DSL_MIN:
     return prims.minimum
   if f is _DSL_MAX:
     return prims.maximum
+  if isinstance(f, np.ufunc):
+    return prims.BY_NUMPY.get(f, f)
   return f
 
 

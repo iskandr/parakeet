@@ -319,6 +319,71 @@ def _analyze_fold_law(fold: ir.Fold) -> CoupledGroupLaw | None:
   return laws[0] if len(laws) == 1 else None
 
 
+def _extract_nd_axis_coords(expr: ir.Expr, coord_uids: set[int], rank: int) -> dict[int, set[int]]:
+  """Map each axis ``0..rank-1`` of a row-major ``Load`` index to the coordinate uids addressing it.
+
+  Handles both flat strided sums ``(((i_0*s_0) + i_1*s_1) + ... + i_{R-1})`` emitted by
+  ``Elaborator.index_expr`` and nested Horner expressions ``((i_0*d_1 + i_1)*d_2 + i_2)``.
+  """
+  if rank <= 0:
+    return {}
+  if rank == 1:
+    uids = {v.uid for v in ir.walk_expr(expr) if isinstance(v, ir.Var) and v.uid in coord_uids}
+    return {0: uids} if uids else {}
+
+  # Collect ordered coordinate groups left-to-right across add/mul nesting
+  ordered: list[tuple[set[int], bool]] = []  # (coord_uids_in_term, is_strided)
+
+  def _walk(e: ir.Expr, strided: bool) -> None:
+    if isinstance(e, ir.Var):
+      if e.uid in coord_uids:
+        ordered.append(({e.uid}, strided))
+      return
+    if isinstance(e, ir.Prim):
+      if e.op == "add":
+        for a in e.args:
+          _walk(a, strided)
+        return
+      if e.op == "mul":
+        # Check for nested Horner form `(inner_sum) * stride`
+        lhs, rhs = e.args[0], e.args[1]
+        if isinstance(lhs, ir.Prim) and lhs.op == "add":
+          _walk(lhs, True)
+          _walk(rhs, True)
+          return
+        if isinstance(rhs, ir.Prim) and rhs.op == "add":
+          _walk(rhs, True)
+          _walk(lhs, True)
+          return
+        uids = {v.uid for v in ir.walk_expr(e) if isinstance(v, ir.Var) and v.uid in coord_uids}
+        if uids:
+          ordered.append((uids, True))
+        return
+    uids = {v.uid for v in ir.walk_expr(e) if isinstance(v, ir.Var) and v.uid in coord_uids}
+    if uids:
+      ordered.append((uids, strided))
+
+  _walk(expr, False)
+  axis_map: dict[int, set[int]] = defaultdict(set)
+  if len(ordered) == rank:
+    for ax, (uids, _) in enumerate(ordered):
+      axis_map[ax].update(uids)
+  elif rank == 2:
+    # Partial rank-2 access (e.g. one axis fixed to a constant): strided -> axis 0, unstrided -> axis 1
+    for uids, is_strided in ordered:
+      axis_map[0 if is_strided else 1].update(uids)
+  else:
+    # Partial higher-rank access: assign trailing unstrided term to axis rank-1, strided terms left-to-right
+    strided_terms = [u for u, s in ordered if s]
+    unit_terms = [u for u, s in ordered if not s]
+    for ax, uids in enumerate(strided_terms):
+      if ax < rank - 1:
+        axis_map[ax].update(uids)
+    for uids in unit_terms:
+      axis_map[rank - 1].update(uids)
+  return axis_map
+
+
 def _detect_eliminated_source_axes(
   red_indices: tuple[ir.Var, ...],
   map_indices: tuple[ir.Var, ...],
@@ -327,7 +392,7 @@ def _detect_eliminated_source_axes(
   uid_to_direct: dict[int, str],
   param_rank: dict[str, int],
 ) -> tuple[tuple[str, tuple[int, ...]], ...]:
-  """Determine which source-array axes are contracted by ``red_indices`` for marginal tracking."""
+  """Determine which source-array axes are contracted by ``red_indices`` for arbitrary rank."""
   red_uids = {v.uid for v in red_indices}
   map_uids = {v.uid for v in map_indices}
   all_exprs = list(fold_exprs)
@@ -342,39 +407,11 @@ def _detect_eliminated_source_axes(
         rank = param_rank.get(src_name, 0)
         if rank <= 0:
           continue
-        # Extract coordinate vars appearing in index expression (outer-to-inner heuristic on add/mul stride terms)
-        used_vars = [v for v in ir.walk_expr(sub.index) if isinstance(v, ir.Var) and v.uid in (red_uids | map_uids)]
-        if not used_vars:
-          continue
-        if rank == 1:
-          if any(v.uid in red_uids for v in used_vars):
-            by_source[src_name].add(0)
-        elif rank == 2:
-          # Row-major 2D load: `mul(row_idx, stride) + col_idx`
-          row_uids: set[int] = set()
-          col_uids: set[int] = set()
-          _classify_2d_index_vars(sub.index, red_uids | map_uids, row_uids, col_uids)
-          if row_uids & red_uids:
-            by_source[src_name].add(0)
-          if col_uids & red_uids:
-            by_source[src_name].add(1)
+        axis_map = _extract_nd_axis_coords(sub.index, red_uids | map_uids, rank)
+        for ax, uids in axis_map.items():
+          if uids & red_uids:
+            by_source[src_name].add(ax)
   return tuple((k, tuple(sorted(v))) for k, v in sorted(by_source.items()) if v)
-
-
-def _classify_2d_index_vars(expr: ir.Expr, coord_uids: set[int], row_uids: set[int], col_uids: set[int]) -> None:
-  """Separate row-axis (multiplied by stride) vs. col-axis (unit stride) coordinates in a 2D Load index."""
-  if isinstance(expr, ir.Var) and expr.uid in coord_uids:
-    col_uids.add(expr.uid)
-    return
-  if isinstance(expr, ir.Prim):
-    if expr.op == "add":
-      for a in expr.args:
-        _classify_2d_index_vars(a, coord_uids, row_uids, col_uids)
-    elif expr.op == "mul":
-      # Any coordinate multiplied by a stride (non-1 factor) is an outer (row) axis
-      for v in ir.walk_expr(expr):
-        if isinstance(v, ir.Var) and v.uid in coord_uids:
-          row_uids.add(v.uid)
 
 
 def lift_algebraic_graph(
@@ -548,9 +585,42 @@ def lift_algebraic_graph(
           st_val = st.value
           while isinstance(st_val, ir.Var) and st_val.uid in local_defs:
             st_val = local_defs[st_val.uid]
-          # Detect fused row-normalization inside a single IndexMap (e.g. `M / M.sum(axis=1)[:, None]`)
+          # Detect fused epilogue over an inner IndexReduce (e.g. `(Q @ K.T) + bias` or `M / M.sum(axis=1)[:, None]`)
           if not (isinstance(st_val, ir.Var) and st_val.uid == f.result.uid):
+            law = _analyze_fold_law(f)
+            r_coord_uids = coord_uids | {v.uid for v in red.index}
+            body_assigns = [t.value for t in ir.walk_stmts(red.body) if isinstance(t, ir.Assign)]
+            red_uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
+            fv = f.value
+            while isinstance(fv, ir.Var) and fv.uid in local_defs:
+              fv = local_defs[fv.uid]
+            sr = infer_semiring_ir(f, fv.op, f.result.type) if isinstance(fv, ir.Prim) and len(fv.args) == 2 else None
+            r_trans, r_direct = _block_sources([*red.body, ir.Assign(f.result, f.value)])
+            r_direct = {d for d in r_direct if d not in {uid_to_node.get(u) for u in out_uids}}
             elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
+            red_nid = fresh_id("reduce", f.result.uid)
+            nodes[red_nid] = ReduceExpr(
+              node_id=red_nid,
+              elim_axes=tuple(Extent(_extent_str(d)) for d in red.shape),
+              kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+              sources=tuple(sorted(r_trans)),
+              direct_sources=tuple(sorted(r_direct)),
+              op=f.op,
+              law=law,
+              semiring=sr,
+              uses_coords=red_uses_coords,
+              has_where=red.where is not None,
+              seeded=f.init is not None,
+              dtype=str(f.result.type),
+              eliminated_source_axes=elim_src,
+            )
+            uid_to_node[f.result.uid] = red_nid
+            uid_to_inputs[f.result.uid] = r_trans
+            node_rank[red_nid] = len(s.shape)
+            if len(elim_src) == 1 and f.op is not None:
+              marginal_of[red_nid] = (elim_src[0][0], f.op, elim_src[0][1])
+            emitted_ids.append(red_nid)
+
             nid = fresh_id("map", st.buf.uid)
             uses_coords = _uses_coord_arith([st_val], coord_uids)
             nodes[nid] = MapExpr(
