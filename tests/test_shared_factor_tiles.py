@@ -170,3 +170,20 @@ def test_partitioned_shared_output_traversal(monkeypatch, rows):
     actual = derivative(a, b)
   for got, ref in zip(actual, derivative.fn(a, b), strict=True):
     np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
+def test_dynamic_cuda_divmod_full_signed_domain(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def divmod_arrays(a, b):
+    return a // b, a % b
+
+  ns = np.array([-(2**63), -(2**40), -17, -1, 0, 1, 17, 2**32 - 1, 2**32 + 1, 2**63 - 1], dtype=np.int64)
+  ds = np.array([-7, -1, 1, 2, 7, 2**24, 2**32 + 1, 2**60], dtype=np.int64)
+  x, y = np.broadcast_arrays(ns[:, None], ds)
+  with par.options(backend="cuda", device_threshold=1), np.errstate(over="ignore"):
+    actual = divmod_arrays(x.copy(), y.copy())
+    for v, ref in zip(actual, (x // y, x % y), strict=True):
+      np.testing.assert_array_equal(v, ref)

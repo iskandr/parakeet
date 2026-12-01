@@ -114,6 +114,25 @@ PRELUDE = (
   + runtime_c.HELPERS_RNG
   + runtime_c.HELPERS_RNG_F64
   + r"""
+/* Dynamic extents commonly fit in 32 bits. Keep signed Python floor
+   semantics for negative values and the entire 64-bit domain. */
+PK_INLINE int64_t pk_cuda_floordiv(int64_t a, int64_t b) {
+  if (b > 0) {
+    uint64_t d = (uint64_t)b;
+    if ((d & (d - 1)) == 0) return a >> pk_ctz_u64(d);
+    if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a / (uint32_t)d;
+  }
+  return pk_floordiv_int64(a, b);
+}
+PK_INLINE int64_t pk_cuda_mod(int64_t a, int64_t b) {
+  if (b > 0) {
+    uint64_t d = (uint64_t)b;
+    if ((d & (d - 1)) == 0) return (int64_t)((uint64_t)a & (d - 1));
+    if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a % (uint32_t)d;
+  }
+  return pk_mod_int64(a, b);
+}
+
 __device__ void pk_fail(int* flag, long long* info, int id, long long a0, long long a1, long long a2, long long a3) {
   if (atomicCAS(flag, 0, id + 1) == 0) {
     info[0] = a0; info[1] = a1; info[2] = a2; info[3] = a3;
@@ -454,6 +473,11 @@ def _canonicalize_cuda_kernel(source: str) -> str:
 class CudaEmitter(CFamilyEmitter):
   def ctype(self, t: ScalarType) -> str:
     return _CUDA_TYPES[t.name]
+
+  def int_prim(self, op, a, t, ct):
+    if op in ("floordiv", "mod") and t.name == "int64":
+      return f"pk_cuda_{op}({a[0]}, {a[1]})"
+    return super().int_prim(op, a, t, ct)
 
   def int_literal(self, v: int, t: ScalarType) -> str:
     if t.name == "int64":
