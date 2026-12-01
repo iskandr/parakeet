@@ -264,7 +264,7 @@ SUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
   "s/S (int16/uint16)",
   "i/I (int32/uint32)",
   "l/L (int64/uint64)",
-  "e (float16 -> float32)",
+  "e (float16)",
   "f (float32)",
   "g (float64)",
   "tsn:/tsu:/tsm:/tss:/tdD/tdm (naive Timestamp / Date -> int64 nanoseconds)",
@@ -733,7 +733,7 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
     )
   if fmt in ARROW_TO_DTYPE:
     dt = ARROW_TO_DTYPE[fmt]
-    return np.empty(0, dtype=np.float32 if dt == np.dtype(np.float16) else dt)
+    return np.empty(0, dtype=dt)
   if fmt in ARROW_TEMPORAL_NS:
     return np.empty(0, dtype=np.int64)
   if fmt in (b"z", b"Z", b"u", b"U"):
@@ -794,8 +794,6 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
       if arr.n_buffers < 2:
         raise ValueError(f"Arrow primitive array ({fmt.decode()}) requires 2 buffers")
       data = _zero_copy_1d(arr.buffers[1], length, dt, owner, offset_elems=offset)
-      if dt == np.dtype(np.float16):
-        data = data.astype(np.float32)
     valid = _extract_validity(arr, owner)
     return MaskedArray(data, valid) if valid is not None else data
 

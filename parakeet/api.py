@@ -328,6 +328,8 @@ class Specialization:
       if kind == 0:
         weakref.finalize(mem, _safe_decref, self.module.decref, ref)
       arr = np.asarray(mem)
+      if arr.dtype != elt.dtype:
+        arr = arr.view(elt.dtype)
       if promote_dev is not None:
         if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
           return input_das[ref].view(arr)

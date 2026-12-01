@@ -84,6 +84,7 @@ _CUDA_TYPES = {
     "bool": "bool", "int8": "signed char", "int16": "short", "int32": "int", "int64": "long long",
     "uint8": "unsigned char", "uint16": "unsigned short", "uint32": "unsigned int",
     "uint64": "unsigned long long", "float32": "float", "float64": "double",
+    "float16": "unsigned short", "bfloat16": "unsigned short",
 }  # fmt: skip
 
 PRELUDE = (
@@ -548,6 +549,9 @@ class CudaPlanner(DevicePlanner):
     if loop.shared_tile is not None:
       tiled_plan = generate_tiled_gpu_kernel(loop, free, "cuda", em, PRELUDE, profile=self.profile)
       if tiled_plan is not None:
+        from .dense_layout import attach_low_precision_gemm
+
+        attach_low_precision_gemm(tiled_plan)
         return tiled_plan
     defined = defined_vars(loop.body, into_parloops=True)
     scalars = [v for v in free if not isinstance(v.type, BufType)]
@@ -1495,7 +1499,11 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
       dense = tiled_meta.get("dense_gemm")
       if dense is not None:
         operands, layouts = dense
-        d.dense_gemm = 1
+        d.dense_gemm = {"float32": 1, "float16": 2, "bfloat16": 3}[tiled_meta.get("gemm_storage", "float32")]
+        if "gemm_k" in tiled_meta:
+          kind, extent = tiled_meta["gemm_k"]
+          d.split_k_dim_is_var = int(kind == "v")
+          d.split_k_dim_val = int(getattr(cls, extent).offset if kind == "v" else extent)
         for operand, (buf_idx, layout) in enumerate(zip(operands, layouts, strict=True)):
           d.gemm_bufs[operand] = buf_idx
           for component, (kind, value) in enumerate(layout):
@@ -1606,6 +1614,12 @@ class CudaDevice(DeviceBase):
       return -1
 
   def begin_call(self, spec, arrays, pinned=None):
+    if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
+      plans = [k.device for k in spec.module.kernels if k.device is not None]
+      if any(p.compiled is None and "gemm_storage" in p.extra.get("tiled", {}) for p in plans):
+        # The native dispatcher needs compiled descriptors on the first call too.
+        # Prepare before pinning to keep the call stack intact on compiler errors.
+        self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned)
     if self._native is not None and len(self._state.stack) == 1:
       descs = getattr(spec.module, "_cu_descs", None)
