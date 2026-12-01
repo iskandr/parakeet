@@ -77,3 +77,89 @@ def test_labeled_gradient_and_unary():
   x = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("t", "x"), coords={"t": [1.0, 2.0, 3.0]}, name="v")
   grad = par.grad(norm.fn)(x)
   xr.testing.assert_identical(grad, np.cos(x))
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_datetime_selection_across_units_and_order(descending):
+  @par.jit
+  def nearest(x, t):
+    return x.sel(time=t, method="nearest")
+
+  @par.jit
+  def exact(x, t):
+    return x.sel(time=t)
+
+  @par.jit
+  def period(x):
+    return x.sel(time="2021-02")
+
+  times = np.array(["2021-01-30", "2021-02-01", "2021-02-03", "2021-03-01"], dtype="datetime64[s]")
+  x = xr.DataArray(np.arange(4.0), dims="time", coords={"time": times})
+  if descending:
+    x = x.isel(time=slice(None, None, -1))
+  for stamp in ["2021-02-02T00:00:00.000", "2021-02-01T23:59:59.999"]:
+    label = np.datetime64(stamp)
+    xr.testing.assert_identical(nearest(x, label), nearest.fn(x, label))
+  xr.testing.assert_identical(exact(x, np.datetime64("2021-02-01")), x.sel(time=np.datetime64("2021-02-01")))
+  xr.testing.assert_identical(period(x), period.fn(x))
+
+
+def test_named_positions_and_scan():
+  @par.jit
+  def f(x):
+    return x.argmin("time"), x.argmax("time"), x.cumsum("time")
+
+  x = xr.DataArray([[np.nan, np.inf], [np.inf, -1.0], [np.inf, np.nan]], dims=("time", "x"), coords={"time": [3, 4, 8]})
+  for a, b in zip(f(x), f.fn(x), strict=True):
+    xr.testing.assert_identical(a, b)
+  with pytest.raises(ValueError, match="NaN"):
+    f(x * float("nan"))
+
+
+def test_joint_coarsening_with_nan_and_datetimes():
+  @par.jit
+  def f(x):
+    w = x.coarsen(t=2, x=2, boundary="trim")
+    return w.mean(), w.std(), w.sum()
+
+  a = np.arange(25, dtype="f").reshape(5, 5)
+  a[1, :2] = np.nan
+  times = np.datetime64("2025-01-01", "ns") + np.arange(5) * 7
+  x = xr.DataArray(a, dims=("t", "x"), coords={"t": times, "x": np.arange(5.0)})
+  for got, ref in zip(f(x), f.fn(x), strict=True):
+    xr.testing.assert_allclose(got, ref)
+
+
+def test_dataset_selection_and_gradient_retain_coordinates():
+  @par.jit
+  def select(ds):
+    return ds.sel(t=slice("2022-01-01", "2022-01-02")).mean("t")
+
+  def energy(ds):
+    return np.sum(ds["u"].data * ds["u"].data) + np.sum(ds["v"].data)
+
+  ds = xr.Dataset(
+    {"u": (("t", "x"), np.arange(6.0).reshape(3, 2)), "v": ("x", [4.0, -1.0])},
+    coords={"t": np.arange("2022-01-01", "2022-01-04", dtype="datetime64[D]"), "x": [2, 4]},
+    attrs={"units": "m"},
+  )
+  xr.testing.assert_identical(select(ds), select.fn(ds))
+  got = par.grad(energy)(ds)
+  expected = ds.copy()
+  expected["u"] = 2 * ds.u
+  expected["v"] = xr.ones_like(ds.v)
+  xr.testing.assert_identical(got, expected)
+
+
+def test_time_index_rejections_and_negative_epoch():
+  @par.jit
+  def closest(x, q):
+    return x.sel(t=q, method="nearest")
+
+  x = xr.DataArray([1.0, 5.0], dims="t", coords={"t": np.array([-4, -2], dtype="datetime64[s]")})
+  for q in [np.datetime64(-3000, "ms"), np.datetime64(-3001, "ms")]:
+    xr.testing.assert_identical(closest(x, q), closest.fn(x, q))
+  with pytest.raises(ValueError, match="NaT"):
+    closest(x.assign_coords(t=np.array(["NaT", "1960-01-01"], dtype="datetime64[s]")), np.datetime64("1960-01-01"))
+  with pytest.raises(ValueError, match="monotonic"):
+    closest(x.assign_coords(t=[2, 2]), 3)

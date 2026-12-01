@@ -9,17 +9,22 @@ from .backends.device import DeviceArray
 from .dlpack import from_dlpack
 from .errors import UnsupportedError
 from .frontend.decorators import macro
+from .labeled_time import RESOLUTION, TICKS, calendar_label, tick_parts
 from .lib.adverbs import imap
 from .syntax import ops
 from .syntax.values import PyFunc
 
 
 def _buffer(data):
+  if hasattr(data, "__dask_graph__") or hasattr(data, "units") and hasattr(data, "magnitude"):
+    raise UnsupportedError("compute lazy chunks or strip physical units before passing data to jit")
   if isinstance(data, (np.ndarray, DeviceArray)):
     return data
   if hasattr(data, "__dlpack_device__"):
     return from_dlpack(data)
-  raise UnsupportedError("labeled arrays require eager NumPy or CUDA buffers")
+  raise UnsupportedError(
+    "labeled arrays require eager NumPy or CUDA buffers; compute lazy chunks and strip units first"
+  )
 
 
 def _attrs(attrs):
@@ -49,9 +54,18 @@ def from_xarray(obj):
     if not isinstance(name, str) or coord.dims not in ((name,), ()):
       raise UnsupportedError("compiled coordinates must be numeric dimension or scalar coordinates")
     arr = _buffer(coord.data)
-    if arr.dtype.kind not in "biuf":
+    temporal = None
+    if arr.dtype.kind == "M" and isinstance(arr, np.ndarray):
+      unit, count = np.datetime_data(arr.dtype)
+      if count != 1 or unit not in TICKS:
+        raise UnsupportedError("datetime coordinates require fixed units through nanoseconds")
+      index = obj.indexes.get(name)
+      resolution = RESOLUTION.get(getattr(index, "resolution", None), unit)
+      temporal = (unit, resolution)
+      arr = arr.view(np.int64)
+    elif arr.dtype.kind not in "biuf":
       raise UnsupportedError("compiled coordinates require numeric labels")
-    coords[name] = (coord.dims, arr, _attrs(coord.attrs))
+    coords[name] = (coord.dims, arr, _attrs(coord.attrs), temporal)
   return DataArray(_buffer(obj.data), dims, coords, obj.name, _attrs(obj.attrs))
 
 
@@ -73,6 +87,18 @@ class Dataset:
   def __getitem__(self, name):
     return self.variables[name]
 
+  def isel(self, indexers=None, **kwargs):
+    return _dataset_select(self, "isel", indexers, kwargs, None)
+
+  def sel(self, indexers=None, method=None, **kwargs):
+    return _dataset_select(self, "sel", indexers, kwargs, method)
+
+  def sum(self, dim=None, skipna=None):
+    return _dataset_reduce(self, "sum", dim, skipna)
+
+  def mean(self, dim=None, skipna=None):
+    return _dataset_reduce(self, "mean", dim, skipna)
+
   def __parakeet_result__(self):
     import xarray as xr
 
@@ -92,10 +118,12 @@ class DataArray:
   def __parakeet_result__(self):
     import xarray as xr
 
-    coords = {
-      k: (dims, v.sync_host() if isinstance(v, DeviceArray) else v, attrs)
-      for k, (dims, v, attrs) in self.coords.items()
-    }
+    coords = {}
+    for k, (dims, v, attrs, temporal) in self.coords.items():
+      raw = v.sync_host() if isinstance(v, DeviceArray) else v
+      if temporal is not None:
+        raw = np.asarray(raw).view("datetime64[" + temporal[0] + "]")
+      coords[k] = (dims, raw, attrs)
     return xr.DataArray(_native_buffer(self.data), dims=self.dims, coords=coords, name=self.name, attrs=self.attrs)
 
   @property
@@ -138,6 +166,15 @@ class DataArray:
   def std(self, dim=None, skipna=None):
     return _reduce(self, "std", dim, skipna)
 
+  def argmin(self, dim=None, skipna=None):
+    return _extreme_index(self, "argmin", dim, skipna)
+
+  def argmax(self, dim=None, skipna=None):
+    return _extreme_index(self, "argmax", dim, skipna)
+
+  def cumsum(self, dim=None, skipna=None):
+    return _cumsum(self, dim, skipna)
+
   def transpose(self, *dims):
     return _transpose(self, dims)
 
@@ -163,13 +200,41 @@ class DataArray:
     return _sel(self, indexers, kwargs, method)
 
   def rolling(self, dim=None, min_periods=None, center=False, **windows):
-    return _window(self, dim, windows, min_periods, center, None)
+    return _window(self, dim, windows, min_periods, center)
 
   def coarsen(self, dim=None, boundary="exact", **windows):
-    return _window(self, dim, windows, None, False, boundary)
+    return _block_window(self, dim, windows, boundary)
 
   def isnull(self):
     return DataArray(np.isnan(self.data), self.dims, self.coords, self.name, self.attrs)
+
+
+@macro
+def _dataset_select(el, ds, kind, indexers, kwargs, method):
+  if indexers is not None and kwargs:
+    raise ValueError("supply one selection mapping or named labels")
+  mapping = kwargs if indexers is None else indexers
+  dims = {d for v in ds.variables.values() for d in v.dims}
+  if not isinstance(mapping, dict) or set(mapping) - dims:
+    raise ValueError("unknown Dataset selection dimension")
+  result = {}
+  for name, v in ds.variables.items():
+    local = {k: index for k, index in mapping.items() if k in v.dims}
+    result[name] = el.call(_isel, [v, local, {}]) if kind == "isel" else el.call(_sel, [v, local, {}, method])
+  return Dataset(result, ds.attrs)
+
+
+@macro
+def _dataset_reduce(el, ds, kind, dim, skipna):
+  selected = (dim,) if isinstance(dim, str) else dim
+  known = {d for v in ds.variables.values() for d in v.dims}
+  if selected is not None and (not isinstance(selected, tuple) or set(selected) - known):
+    raise ValueError("unknown Dataset reduction dimension")
+  result = {}
+  for name, v in ds.variables.items():
+    local = v.dims if selected is None else tuple(d for d in v.dims if d in selected)
+    result[name] = el.call(_reduce, [v, kind, local, skipna]) if local else v
+  return Dataset(result, ds.attrs)
 
 
 def _ordered(el, array, dims):
@@ -180,6 +245,12 @@ def _ordered(el, array, dims):
     if len(dims) != len(axes)
     else ordered
   )
+
+
+def _same_time_index(coarse, fine, factor):
+  missing = np.int64(-9223372036854775807) - 1
+  both_missing = (coarse == missing) & (fine == missing)
+  return np.all(both_missing | (((fine % factor) == 0) & ((fine // factor) == coarse)))
 
 
 def _align_names(el, left, right):
@@ -194,10 +265,18 @@ def _align_names(el, left, right):
       )
   for k, meta in right.coords.items():
     if k in coords:
-      if coords[k][0] != meta[0]:
-        raise UnsupportedError("coordinate dimensions differ between operands")
+      ldim, lval, _, ltime = coords[k]
+      rdim, rval, _, rtime = meta
+      if ldim != rdim or (ltime is None) != (rtime is None):
+        raise UnsupportedError("coordinate dimensions or label types differ between operands")
+      if ltime is None or ltime[0] == rtime[0]:
+        equal = el.call(np.array_equal, [lval, rval])
+      else:
+        lu, ru = TICKS[ltime[0]], TICKS[rtime[0]]
+        coarse, fine = (lval, rval) if lu > ru else (rval, lval)
+        equal = el.call(PyFunc(_same_time_index, {}), [coarse, fine, el.lift(max(lu, ru) // min(lu, ru))])
       el.check(
-        el.call(np.array_equal, [coords[k][1], meta[1]]),
+        equal,
         "ValueError",
         "align unequal coordinates in xarray before calling jit",
       )
@@ -260,6 +339,44 @@ def _reduce(el, x, kind, dim, skipna):
   return DataArray(el.call(np.asarray, [reduced]), dims, coords, x.name, x.attrs)
 
 
+def _first_extreme(data, axis, kind):
+  valid = ~np.isnan(data)
+  if not np.all(np.any(valid, axis=axis)):
+    raise ValueError("All-NaN slice encountered")
+  if kind == "argmax":
+    return np.argmax(np.where(valid, data, -np.inf), axis=axis)
+  return np.argmin(np.where(valid, data, np.inf), axis=axis)
+
+
+@macro
+def _extreme_index(el, x, kind, dim, skipna):
+  if dim is not None and dim not in x.dims:
+    raise ValueError("expected one named dimension for argmin or argmax")
+  axis = x.dims.index(dim) if dim is not None else None
+  data = x.data if axis is not None else el.flat_view(x.data)
+  axis = 0 if axis is None else axis
+  if x.data.elt.kind == "f" and (skipna is None or el.require_static(skipna, "skipna")):
+    reduced = el.call(PyFunc(_first_extreme, {}), [data, el.lift(axis), kind])
+  else:
+    reduced = el.call(getattr(np, kind), [data], {"axis": axis})
+  dims = () if dim is None else tuple(d for d in x.dims if d != dim)
+  coords = {k: m for k, m in x.coords.items() if all(d in dims for d in m[0])}
+  return DataArray(el.call(np.asarray, [reduced]), dims, coords, x.name, x.attrs)
+
+
+@macro
+def _cumsum(el, x, dim, skipna):
+  dims = x.dims if dim is None or dim is Ellipsis else (dim,) if isinstance(dim, str) else dim
+  if not isinstance(dims, tuple) or len(set(dims)) != len(dims) or any(d not in x.dims for d in dims):
+    raise ValueError("unknown or repeated cumulative dimension")
+  data = x.data
+  if data.elt.kind == "f" and (skipna is None or el.require_static(skipna, "skipna")):
+    data = el.call(np.where, [el.call(np.isnan, [data]), ops.ZERO, data])
+  for d in dims:
+    data = el.call(np.cumsum, [data], {"axis": x.dims.index(d)})
+  return DataArray(data, x.dims, x.coords, x.name, x.attrs)
+
+
 @macro
 def _transpose(el, x, dims):
   if not dims:
@@ -285,8 +402,8 @@ def _isel(el, x, indexers, kwargs):
   coords = dict(x.coords)
   for d, index in indexes.items():
     if d in coords:
-      _, coord, attrs = coords[d]
-      coords[d] = ((d,) if d in dims else (), el.call(np.asarray, [el.subscript(coord, index)]), attrs)
+      _, coord, attrs, temporal = coords[d]
+      coords[d] = ((d,) if d in dims else (), el.call(np.asarray, [el.subscript(coord, index)]), attrs, temporal)
   data = el.subscript(x.data, tuple(indexes.get(d, slice(None)) for d in x.dims))
   return DataArray(el.call(np.asarray, [data]), dims, coords, x.name, x.attrs)
 
@@ -299,9 +416,9 @@ def _diff(el, x, dim, n, label):
   data = el.call(np.diff, [x.data], {"axis": x.dims.index(dim), "n": order})
   coords = dict(x.coords)
   if dim in coords and order:
-    dims, coord, attrs = coords[dim]
+    dims, coord, attrs, temporal = coords[dim]
     index = slice(order, None) if label == "upper" else slice(None, -order)
-    coords[dim] = (dims, el.subscript(coord, index), attrs)
+    coords[dim] = (dims, el.subscript(coord, index), attrs, temporal)
   return DataArray(data, x.dims, coords, x.name, x.attrs)
 
 
@@ -348,9 +465,12 @@ def _shift(el, x, mapping, kwargs, fill):
   return DataArray(data, x.dims, x.coords, x.name, x.attrs)
 
 
-def _ascending(coord):
-  if not np.all(coord[1:] > coord[:-1]):
-    raise ValueError("sel requires a strictly increasing numeric index")
+def _descending(coord):
+  if len(coord) < 2 or np.all(coord[1:] > coord[:-1]):
+    return False
+  if np.all(coord[1:] < coord[:-1]):
+    return True
+  raise ValueError("sel requires a strictly monotonic coordinate index")
 
 
 def _position(coord, label, method):
@@ -368,28 +488,194 @@ def _position(coord, label, method):
   return at
 
 
+def _time_position(coord, floor, rem, scale, nearest):
+  at = np.searchsorted(coord, floor, side="right")
+  if not nearest:
+    if rem or at == 0 or coord[at - 1] != floor:
+      raise KeyError("timestamp is absent")
+    return at - 1
+  if not len(coord):
+    raise KeyError("empty coordinate index")
+  if at == 0 or at == len(coord):
+    return max(0, at - 1)
+  low = np.uint64(floor) - np.uint64(coord[at - 1])
+  high = np.uint64(coord[at]) - np.uint64(floor)
+  take_upper = high <= low or (high - low == np.uint64(1) and 2 * rem >= scale)
+  return at if take_upper else at - 1
+
+
 @macro
 def _sel(el, x, mapping, kwargs, method):
   if mapping is not None and kwargs:
     raise ValueError("supply one selection mapping or named labels")
   labels = kwargs if mapping is None else mapping
   if not isinstance(labels, dict) or method not in (None, "nearest"):
-    raise UnsupportedError("sel supports exact and nearest numeric lookups")
+    raise UnsupportedError("sel supports exact and nearest coordinate lookups")
   indices = {}
   for dim, label in labels.items():
     if dim not in x.dims or dim not in x.coords:
       raise ValueError("sel needs an indexed dimension")
-    coord = x.coords[dim][1]
-    el.call(PyFunc(_ascending, {}), [coord])
+    _, coord, _, temporal = x.coords[dim]
+    if temporal:
+      missing = el.call(np.equal, [coord, el.lift(np.int64(-(2**63)))])
+      el.check(ops.lnot(el.call(np.any, [missing])), "ValueError", "datetime index contains NaT")
+    desc = el.call(PyFunc(_descending, {}), [coord])
+    ordered = el.call(PyFunc(_ascending_view, {}), [coord, desc])
+    size = coord.shape[0]
+    if temporal and isinstance(label, str):
+      value, unit = calendar_label(label)
+      ranks = ("Y", "M", *TICKS)
+      if method is None and ranks.index(unit) < ranks.index(temporal[1]):
+        label = slice(label, label)
+      else:
+        label = value
     if isinstance(label, slice):
       if label.step is not None or method is not None:
         raise UnsupportedError("label slices require exact lookup and unit stride")
-      lo = None if label.start is None else el.call(np.searchsorted, [coord, label.start])
-      hi = None if label.stop is None else el.call(np.searchsorted, [coord, label.stop], {"side": "right"})
-      indices[dim] = slice(lo, hi)
+
+      def boundary(bound, start):
+        if bound is None:
+          return ops.ZERO if start else size
+        if not temporal:
+          parts = (bound, ops.ZERO, 1)
+        else:
+          text = isinstance(bound, str)
+          if text:
+            value, unit = calendar_label(bound)
+            following = value + np.timedelta64(1, unit)
+            lower = tick_parts(el, value, temporal[0])
+            upper = tick_parts(el, following, temporal[0])
+            # String endpoint includes its entire calendar period.
+            first = el.call(PyFunc(_left_tick, {}), [ordered, *lower[:2]])
+            after = el.call(PyFunc(_left_tick, {}), [ordered, *upper[:2]])
+            return ops.select(desc, ops.isub(size, after if start else first), first if start else after)
+          parts = tick_parts(el, bound, temporal[0])
+        first = el.call(PyFunc(_left_tick, {}), [ordered, *parts[:2]])
+        after = el.call(np.searchsorted, [ordered, parts[0]], {"side": "right"})
+        return ops.select(desc, ops.isub(size, after if start else first), first if start else after)
+
+      indices[dim] = slice(boundary(label.start, True), boundary(label.stop, False))
     else:
-      indices[dim] = el.call(PyFunc(_position, {}), [coord, label, method])
+      if temporal:
+        parts = tick_parts(el, label, temporal[0])
+        idx = el.call(
+          PyFunc(_time_position, {}), [ordered, parts[0], parts[1], el.lift(parts[2]), el.lift(method == "nearest")]
+        )
+      else:
+        idx = el.call(PyFunc(_position, {}), [ordered, label, method])
+      indices[dim] = ops.select(desc, ops.isub(ops.isub(size, ops.ONE), idx), idx)
   return el.call(_isel, [x, indices, {}])
+
+
+def _left_tick(coord, floor, rem):
+  if rem != 0:
+    return np.searchsorted(coord, floor, side="right")
+  return np.searchsorted(coord, floor)
+
+
+def _ascending_view(coord, desc):
+  if desc:
+    return coord[::-1]
+  return coord
+
+
+@dataclass(eq=False)
+class BlockWindow:
+  __parakeet_record__ = True
+  array: DataArray
+  widths: dict
+  boundary: str
+
+  def mean(self):
+    return _block_reduce(self, "mean")
+
+  def sum(self):
+    return _block_reduce(self, "sum")
+
+  def std(self):
+    return _block_reduce(self, "std")
+
+
+@macro
+def _block_window(el, x, mapping, kwargs, boundary):
+  if mapping is not None and kwargs:
+    raise ValueError("supply one window mapping or named widths")
+  widths = kwargs if mapping is None else mapping
+  if not isinstance(widths, dict) or set(widths) - set(x.dims) or boundary not in ("trim", "exact"):
+    raise UnsupportedError("coarsen requires named axes and exact or trimmed boundaries")
+  for w in widths.values():
+    if el.static_int(w, "coarsen width") < 1:
+      raise ValueError("coarsen widths must be positive")
+  return BlockWindow(x, widths, boundary)
+
+
+def _mean_ticks(coord, width, count):
+  def block(i):
+    row = coord[i * width : (i + 1) * width]
+    n = 0
+    first = np.int64(9223372036854775807)
+    for t in row:
+      if t != np.int64(-9223372036854775807) - 1:
+        first = min(t, first)
+        n += 1
+    if n == 0:
+      return np.int64(-9223372036854775807) - 1
+    denom = np.uint64(n)
+    whole = np.uint64(0)
+    residual = np.uint64(0)
+    for t in row:
+      if t != np.int64(-9223372036854775807) - 1:
+        delta = np.uint64(t) - np.uint64(first)
+        whole += delta // denom
+        residual += delta % denom
+        if residual >= denom:
+          whole += np.uint64(1)
+          residual -= denom
+    return np.int64(np.uint64(first) + whole)
+
+  return imap(lambda index: block(index[0]), (count,))
+
+
+@macro
+def _block_reduce(el, w, kind):
+  x = w.array
+  if x.data.elt.kind != "f":
+    raise UnsupportedError("coarsened reductions currently require floating data")
+  shape = []
+  indices = []
+  axes = []
+  coords = dict(x.coords)
+  for axis, dim in enumerate(x.dims):
+    size = x.data.shape[axis]
+    if dim not in w.widths:
+      shape.append(size)
+      indices.append(slice(None))
+      continue
+    width = w.widths[dim]
+    if w.boundary == "exact":
+      el.check(
+        ops.cmp("eq", ops.imod(size, width), ops.ZERO), "ValueError", "coarsen dimension is not divisible by its window"
+      )
+    count = ops.idiv(size, width)
+    stop = ops.imul(count, width)
+    indices.append(slice(None, stop))
+    axes.append(len(shape) + 1)
+    shape.extend((count, width))
+    if dim in coords:
+      ds, coord, attrs, temporal = coords[dim]
+      if temporal is not None:
+        mean = el.call(PyFunc(_mean_ticks, {}), [coord, width, count])
+      else:
+        rows = el.call(np.reshape, [el.subscript(coord, slice(None, stop)), (count, width)])
+        mean = (
+          el.call(PyFunc(_nan_reduce, {}), [rows, el.lift(1), "mean"])
+          if rows.elt.kind == "f"
+          else el.call(np.mean, [rows], {"axis": 1})
+        )
+      coords[dim] = (ds, mean, attrs, temporal)
+  data = el.call(np.reshape, [el.subscript(x.data, tuple(indices)), tuple(shape)])
+  value = el.call(PyFunc(_nan_reduce, {}), [data, tuple(el.lift(axis) for axis in axes), kind])
+  return DataArray(value, x.dims, coords, x.name, x.attrs)
 
 
 @dataclass(eq=False)
@@ -400,7 +686,6 @@ class Window:
   width: int
   minimum: int
   center: bool
-  boundary: Any
 
   def mean(self):
     return _aggregate(self, "mean")
@@ -413,7 +698,7 @@ class Window:
 
 
 @macro
-def _window(el, x, mapping, kwargs, minimum, center, boundary):
+def _window(el, x, mapping, kwargs, minimum, center):
   if mapping is not None and kwargs:
     raise ValueError("supply one window mapping or named widths")
   widths = kwargs if mapping is None else mapping
@@ -424,24 +709,19 @@ def _window(el, x, mapping, kwargs, minimum, center, boundary):
   threshold = width if minimum is None else el.static_int(minimum, "min_periods")
   if d not in x.dims or width < 1 or threshold < 1:
     raise ValueError("invalid window dimension, width or minimum")
-  if boundary not in (None, "exact", "trim"):
-    raise UnsupportedError("coarsen supports exact or trimmed boundaries")
-  return Window(x, d, ops.const(width), ops.const(threshold), center, boundary)
+  return Window(x, d, ops.const(width), ops.const(threshold), center)
 
 
-def _window_rows(data, width, minimum, center, boundary, kind):
+def _window_rows(data, width, minimum, center, kind):
   length = data.shape[-1]
   rows = 1
   for size in data.shape[:-1]:
     rows *= size
   flat = data.reshape((rows, length))
-  if boundary == "exact" and length % width:
-    raise ValueError("coarsen dimension must be a multiple of the window width")
-  count = length if boundary is None else length // width
 
   def one(index):
     row, pos = index
-    start = pos - width + 1 + ((width - 1) // 2 if center else 0) if boundary is None else pos * width
+    start = pos - width + 1 + ((width - 1) // 2 if center else 0)
     total = 0.0
     avg = 0.0
     m2 = 0.0
@@ -456,7 +736,7 @@ def _window_rows(data, width, minimum, center, boundary, kind):
           m2 += delta * (val - avg)
         else:
           total += val
-    if boundary is None and valid < minimum:
+    if valid < minimum:
       return np.nan
     if kind == "sum":
       return total
@@ -464,7 +744,7 @@ def _window_rows(data, width, minimum, center, boundary, kind):
       return np.nan
     return np.sqrt(m2 / valid) if kind == "std" else total / valid
 
-  return imap(one, (rows, count)).reshape(data.shape[:-1] + (count,))
+  return imap(one, (rows, length)).reshape(data.shape)
 
 
 @macro
@@ -475,14 +755,10 @@ def _aggregate(el, w, kind):
   ordered = el.transpose(x.data, order)
 
   def compute(a, method):
-    y = el.call(PyFunc(_window_rows, {}), [a, w.width, w.minimum, w.center, w.boundary, method])
+    y = el.call(PyFunc(_window_rows, {}), [a, w.width, w.minimum, w.center, method])
     return el.cast_array(y, a.elt) if a.elt.kind == "f" else y
 
   if x.data.elt.kind != "f":
     raise UnsupportedError("window data must be floating-point")
   data = el.transpose(compute(ordered, kind), tuple(order.index(i) for i in range(x.data.rank)))
-  coords = dict(x.coords)
-  if w.boundary is not None and w.dimension in coords:
-    dims, coord, attrs = coords[w.dimension]
-    coords[w.dimension] = (dims, compute(coord, "mean"), attrs)
-  return DataArray(data, x.dims, coords, x.name, x.attrs)
+  return DataArray(data, x.dims, x.coords, x.name, x.attrs)
