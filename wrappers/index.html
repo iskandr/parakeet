@@ -810,6 +810,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#xarray" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        xarray
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1786,6 +1797,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#xarray" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        xarray
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2253,6 +2275,9 @@ and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> g
 <a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
 </code></pre></div>
 <p>The bridge takes positional tensors on one CPU or CUDA device and returns a tensor or a flat tuple of tensors. It implements first-order gradients. Under autocast, half and bfloat16 arguments compute in float32. The CUDA path exchanges storage on PyTorch’s active stream. <code>par.from_dlpack(x)</code> borrows a CPU NumPy view or a CUDA DeviceArray. CUDA DeviceArray instances implement both DLPack export methods.</p>
+<h3 id="xarray">xarray<a class="headerlink" href="#xarray" title="Permanent link">&para;</a></h3>
+<p>A compiled function can accept eager xarray DataArray and Dataset objects. Dimension names and variable schemas specialize the function. Numerical payloads and coordinate buffers stay runtime inputs. Operations include named broadcasting, transpose, reductions, integer or slice <code>isel</code>, monotonic numeric <code>sel</code>, differences, shifts, and single-axis rolling and coarsened statistics. Reductions retain unconsumed coordinates. Reverse-mode derivatives preserve coordinates and differentiate data fields.</p>
+<p>Shared labeled axes must have equal lengths and matching numeric coordinates. Align unequal indexes in xarray before calling the compiled function. The adapter accepts numeric dimension or scalar coordinates, scalar attributes, and NumPy or CUDA data. Coordinate-based selection requires an increasing index. Use <code>xarray.apply_ufunc</code> per chunk for Dask arrays.</p>
 
 
 
