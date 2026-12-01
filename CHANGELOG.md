@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.4
+
+GPU map distribution can retain lane-dependent checks and tile private intermediates to a bounded workspace. This extends CUDA coverage to mapped cross-entropy and the N-body comprehension.
+
 ## 1.28.3
 
 Ragged values now support temperature-scaled segmented log-sum-exp, optional weights, and log-softmax with differentiated reductions. Nested pooling composes CSR offsets directly in the kernel.
