@@ -42,6 +42,7 @@ def method_label(key):
       .replace("torch_compile", "torch.compile")
       .replace("torch_eager", "PyTorch eager")
       .replace("jax_jit", "JAX jit")
+      .replace("jax_tuned", "JAX tuned (QKV + SDPA)")
       .replace("nn_module", "nn.Module")
       .replace("batched", "functional")
       .replace("_", " ")

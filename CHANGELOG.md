@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.1
+
+The nanoGPT suite checks the first training gradient and Adam parameter change against eager PyTorch for every parameter leaf, on the same inputs and device. Timings synchronize the full JAX result.
+
 ## 1.28.0
 
 Distributive index networks now choose a global factor evaluation order from input shapes. Sum-product, Boolean and integer lattice reductions share the planner with chained CPU BLAS products.
