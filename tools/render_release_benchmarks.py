@@ -281,7 +281,14 @@ def render_hardware(bundles):
 def render_guide(bundles):
   gpu, cpu = (b["stages"]["guide"] for b in bundles)
   page = DOCS / "performance.md"
-  text = page.read_text()
+  release = bundles[0]["release"]
+  if bundles[1]["release"] != release or bundles[1]["revision"] != bundles[0]["revision"]:
+    raise ValueError("Both hardware tiers must have the same release and revision")
+  text = re.sub(
+    r"v\d+\.\d+\.\d+(?= A100 and 32-core CPU results| CPU run uses|/benchmarks/(?:run|gpu_showcase)\.py)",
+    release,
+    page.read_text(),
+  )
 
   def table(marker, columns, rows):
     nonlocal text
