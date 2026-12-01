@@ -248,9 +248,8 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     suite="trees",
     section=4,
     title="GBDT decision-tree training",
-    supports_gpu=False,
+    supports_gpu=True,
     supports_cpu=True,
-    cpu_only_reason="Recursive histogram tree construction uses dynamic per-node split queues on host CPU.",
     parakeet_sources=(
       SourceRef("Parakeet BFS / BFS->DFS tree builders", "examples/cudatree_gbdt.py", "fit_cudatree_gbdt"),
     ),

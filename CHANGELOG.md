@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.29.5
+
+Benchmark full histogram tree construction on CUDA and CPU. Verify the trained leaf weights against the observations in each leaf and check every CUDA training sample for a device launch.
+
 ## 1.29.4
 
 - Compile static DataFrame query and eval expressions with explicit caller variables. Encode statically named indicator columns and export dynamic pivot axes to pandas. Exercise table workloads on CPU and CUDA with synchronized GPU validation.
