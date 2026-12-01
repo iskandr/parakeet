@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.29.6
+
+Linearize the scalar body of an IndexWavefront recurrence and carry its tangent on the same hyperplanes. Benchmark the complete value and directional derivative on CPU and CUDA.
+
 ## 1.29.5
 
 Benchmark full histogram tree construction on CUDA and CPU. Verify the trained leaf weights against the observations in each leaf and check every CUDA training sample for a device launch.

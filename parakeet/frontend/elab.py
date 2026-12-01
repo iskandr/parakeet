@@ -60,6 +60,7 @@ from ..syntax.ir import (
   If,
   Incref,
   IndexScatter,
+  IndexWavefront,
   Load,
   Null,
   Release,
@@ -323,7 +324,15 @@ class Elaborator(ArrayMixin):
     jvp = self.jvp
     tangent_stmt = None
     if jvp is not None and not jvp.muted:
-      if isinstance(stmt, Store) and stmt.buf.uid in jvp.buf_t:
+      if isinstance(stmt, IndexWavefront):
+        from ..transforms.wavefront_ad import linearize
+
+        level = jvp
+        while level is not None:
+          if not level.muted:
+            stmt = linearize(self, stmt, level)
+          level = level.outer
+      elif isinstance(stmt, Store) and stmt.buf.uid in jvp.buf_t:
         dv = jvp.tangent_expr(self, stmt.value)
         dbuf = jvp.buf_t[stmt.buf.uid]
         with jvp.computing(self):

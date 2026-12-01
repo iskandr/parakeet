@@ -19,12 +19,17 @@ def sweep(x):
   return par.wavefront(update, x.shape, np.float32(0.25), offsets=((1, 0, 0), (0, 1, 0), (0, 0, 2)))
 
 
-def reference(x):
+@par.jit
+def sweep_jvp(x, dx):
+  return par.jvp(sweep, (x,), (dx,))
+
+
+def reference(x, boundary=0.25):
   table = np.empty(x.shape, dtype=np.float64)
   for i, j, k in np.ndindex(x.shape):
-    a = table[i - 1, j, k] if i > 0 else 0.25
-    b = table[i, j - 1, k] if j > 0 else 0.25
-    c = table[i, j, k - 2] if k > 1 else 0.25
+    a = table[i - 1, j, k] if i > 0 else boundary
+    b = table[i, j - 1, k] if j > 0 else boundary
+    c = table[i, j, k - 2] if k > 1 else boundary
     table[i, j, k] = 0.4 * x[i, j, k] + 0.3 * a + 0.2 * b + 0.1 * c
   return table[-1, -1, -1]
 
@@ -35,6 +40,11 @@ def run(device, threads, repeats):
 
   x = np.random.default_rng(116).normal(size=(48, 64, 80)).astype("f")
   expected = reference(x)
+  dx = np.random.default_rng(133).normal(size=x.shape).astype("f")
+  expected_pair = (expected, reference(dx, boundary=0.0))
+
+  def check_pair(value):
+    np.testing.assert_allclose(np.asarray(value), expected_pair, rtol=1e-5, atol=1e-6)
 
   def check(value):
     np.testing.assert_allclose(float(value), expected, rtol=1e-5, atol=1e-6)
@@ -51,13 +61,28 @@ def run(device, threads, repeats):
     backend="cuda" if cuda else "multicore", num_threads=threads, device_fallback="error", device_threshold=1
   ):
     inp = par.to_device(x, backend="cuda") if cuda else x
-    count = CudaDevice.get().launches if cuda else 0
-    pk = time_callable(lambda: sweep(inp), repeats=repeats, sync=sync, check=check)
-    if cuda:
-      launches = CudaDevice.get().launches - count
-      if launches < repeats + 2:
-        raise AssertionError("expected a CUDA launch on every wavefront call")
-      pk["launches_per_call"] = launches / (repeats + 2)
+    dinp = par.to_device(dx, backend="cuda") if cuda else dx
+
+    def time_parakeet(fn, validate):
+      launches = []
+
+      def run_sample():
+        before = CudaDevice.get().launches if cuda else 0
+        result = fn()
+        if cuda:
+          launches.append(CudaDevice.get().launches - before)
+          if launches[-1] <= 0:
+            raise AssertionError("wavefront sample issued no CUDA kernel")
+        return result
+
+      stats = time_callable(run_sample, repeats=repeats, sync=sync, check=validate)
+      if cuda:
+        stats["launches_per_sample"] = launches[-repeats:]
+        stats["launches_per_call"] = np.mean(launches[-repeats:]).item()
+      return stats
+
+    pk = time_parakeet(lambda: sweep(inp), check)
+    pk_jvp = time_parakeet(lambda: sweep_jvp(inp, dinp), check_pair)
 
   @jax.jit
   def alternative(grid):
@@ -78,12 +103,23 @@ def run(device, threads, repeats):
 
   arg = jax.block_until_ready(jax.device_put(x, jax.devices("gpu" if cuda else "cpu")[0]))
   alt = time_callable(lambda: jax.block_until_ready(alternative(arg)), repeats=repeats, check=check)
+
+  @jax.jit
+  def directional(grid, direction):
+    return jax.jvp(alternative, (grid,), (direction,))
+
+  direction = jax.block_until_ready(jax.device_put(dx, arg.device))
+  alt_jvp = time_callable(lambda: jax.block_until_ready(directional(arg, direction)), repeats=repeats, check=check_pair)
   return {
     "workloads": {
+      "jvp_3d": {
+        "label": "3D causal stencil value and directional derivative (48 × 64 × 80)",
+        "arms": {"Parakeet": pk_jvp, "JAX jit (rolling hyperplane JVP)": alt_jvp},
+      },
       "causal_3d": {
         "label": "3D causal stencil (48 × 64 × 80)",
         "arms": {"Parakeet": pk, "JAX jit (rolling hyperplanes)": alt},
-      }
+      },
     }
   }
 

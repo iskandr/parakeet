@@ -92,3 +92,55 @@ def test_skewed_stencils_and_early_corner(monkeypatch, backend):
       b = expected[i - 1, j, k, t - 1] if i and t else 0.0
       expected[i, j, k, t] = x[i, j, k, t] + 0.25 * a + 0.125 * b
     np.testing.assert_allclose(reverse_axis(x), expected[-1, -1, -1, -1])
+
+
+def nonlinear_causal(grid, bias):
+  def step(prev, coord):
+    a, b = prev
+    u = grid[coord] + 0.25 * a[0] + 0.125 * b[1]
+    v = a[1] - 0.25 * b[0]
+    if grid[coord] > 0.0:
+      u = np.tanh(u + v)
+    return (u, v + 0.5 * u)
+
+  return par.wavefront(step, grid.shape, (bias, bias * 2.0), offsets=((1, 0, 0), (0, 1, 1)))
+
+
+@par.jit
+def linearized_causal(grid, bias, dx, db):
+  return par.jvp(nonlinear_causal, (grid, bias), (dx, db))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_wavefront_jvp_matches_finite_differences(backend, monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  rng = np.random.default_rng(3116)
+  for shape in ((3, 4, 5), (3, 0, 5)):
+    x = rng.normal(size=shape)
+    dx = rng.normal(size=shape)
+    b, db, eps = 0.3, 0.6, 1e-5
+    fn = par.jit(nonlinear_causal)
+    with par.options(backend=backend, device_threshold=1, verify=True):
+      value, dv = linearized_causal(x, b, dx, db)
+      np.testing.assert_allclose(value, fn(x, b))
+      plus = np.asarray(fn(x + eps * dx, b + eps * db))
+      minus = np.asarray(fn(x - eps * dx, b - eps * db))
+      np.testing.assert_allclose(dv, (plus - minus) / (2 * eps), rtol=1e-6, atol=1e-8)
+
+
+def test_second_directional_derivative_of_wavefront():
+  def f(bias):
+    def update(p, c):
+      return np.tanh(0.3 * p[0] + 0.4 * p[1] + 0.17)
+
+    return par.wavefront(update, (4, 3), bias, offsets=((1, 0), (0, 1)))
+
+  def first(bias):
+    return par.jvp(f, (bias,), (1.0,))[1]
+
+  x, eps = 0.51, 1e-4
+  _, second = par.jvp(first, (x,), (1.0,))
+  compiled = par.jit(first)
+  expected = (compiled(x + eps) - compiled(x - eps)) / (2 * eps)
+  assert abs(expected) > 1e-4
+  np.testing.assert_allclose(second, expected, rtol=2e-5, atol=1e-7)
