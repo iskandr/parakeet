@@ -3,7 +3,7 @@
 !!! tip "Cross-library benchmarks"
     For head-to-head comparisons against PyTorch, `torch.compile`, JAX, Numba,
     CuPy, Faiss, PyKeOps, XGBoost, LightGBM, RDKit, Biopython, `parasail`,
-    `rapidfuzz`, and `edlib`, see the [v1.28.8 A100 and 32-core CPU results](release-benchmarks.md).
+    `rapidfuzz`, and `edlib`, see the [v1.28.9 A100 and 32-core CPU results](release-benchmarks.md).
     Results from earlier hardware are in the [benchmark archive](benchmarks-archive.md).
 
 ## Where Parakeet wins vs. where it doesn't
@@ -17,9 +17,9 @@
 
 ## CPU microbenchmarks
 
-The v1.28.8 CPU run uses float64 inputs. Native backends report the best of
+The v1.28.9 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.8/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.9/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
@@ -46,7 +46,7 @@ These float32 workloads compare the same Python source on an A100 and a
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.8/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.9/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
