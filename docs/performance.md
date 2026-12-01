@@ -3,7 +3,7 @@
 !!! tip "Cross-library benchmarks"
     For head-to-head comparisons against PyTorch, `torch.compile`, JAX, Numba,
     CuPy, Faiss, PyKeOps, XGBoost, LightGBM, RDKit, Biopython, `parasail`,
-    `rapidfuzz`, and `edlib`, see the [v1.28.11 A100 and 32-core CPU results](release-benchmarks.md).
+    `rapidfuzz`, and `edlib`, see the [v1.28.13 A100 and 32-core CPU results](release-benchmarks.md).
     Results from earlier hardware are in the [benchmark archive](benchmarks-archive.md).
 
 ## Where Parakeet wins vs. where it doesn't
@@ -17,26 +17,26 @@
 
 ## CPU microbenchmarks
 
-The v1.28.11 CPU run uses float64 inputs. Native backends report the best of
+The v1.28.13 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.11/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.13/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 65.49 | 51.44 | 3.49 |
-| euclidean_norm | 6.40 | 1.64 | 1.43 |
-| arc_distance | 313.71 | 307.95 | 12.64 |
-| rosenbrock_derivative | 37.40 | 15.92 | 2.11 |
-| harris | 76.67 | 7.81 | 2.00 |
-| diffuse (20 steps) | 71.87 | 34.13 | 20.83 |
-| allpairs_distances | 303.62 | 13.04 | 1.38 |
-| convolution_3x3 | 34.30 | 21.72 | 3.11 |
-| julia set | 422.08 | 59.27 | 2.60 |
-| matmult 300x300 | 0.35 | 0.46 | 0.46 |
-| sum_loop | — | 1.30 | 0.85 |
-| growcut 64x64 | — | 4.59 | 0.85 |
+| tanh_rescale | 78.70 | 55.66 | 4.95 |
+| euclidean_norm | 18.21 | 2.16 | 1.93 |
+| arc_distance | 354.08 | 336.33 | 14.99 |
+| rosenbrock_derivative | 42.21 | 17.28 | 1.65 |
+| harris | 90.40 | 8.45 | 2.20 |
+| diffuse (20 steps) | 79.81 | 35.50 | 29.19 |
+| allpairs_distances | 351.62 | 13.22 | 1.64 |
+| convolution_3x3 | 77.80 | 23.88 | 2.53 |
+| julia set | 485.05 | 62.91 | 2.94 |
+| matmult 300x300 | 0.38 | 0.52 | 0.58 |
+| sum_loop | — | 1.84 | 1.32 |
+| growcut 64x64 | — | 4.93 | 0.85 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -46,17 +46,17 @@ These float32 workloads compare the same Python source on an A100 and a
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.11/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.28.13/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 476.89 | 1,129.81 | 42.06 | 49.47 |
-| Julia set · 4096 x 4096 | — | 991.14 | 48.24 | 40.97 |
-| n-body forces · 16,384 bodies | — | 982.95 | 30.92 | 6.78 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,019.72 | 5,199.26 | 212.93 | 57.85 |
-| heat equation · 2048², 200 steps | 4,389.85 | 1,523.22 | 931.01 | 57.78 |
+| Black-Scholes · 20,000,000 options | 548.65 | 1,151.54 | 46.86 | 49.37 |
+| Julia set · 4096 x 4096 | — | 1,004.37 | 45.03 | 37.00 |
+| n-body forces · 16,384 bodies | — | 1,018.41 | 31.57 | 5.53 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,165.71 | 5,214.23 | 221.13 | 44.85 |
+| heat equation · 2048², 200 steps | 5,161.05 | 1,618.93 | 1,003.01 | 50.87 |
 
 <!-- end GPU showcase -->
 
@@ -74,9 +74,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 260.54 | 13.38 |
-| Tiled | 104.71 | 5.94 |
-| NumPy BLAS | — | 5.38 |
+| Untiled | 276.97 | 16.44 |
+| Tiled | 111.71 | 7.59 |
+| NumPy BLAS | — | 7.80 |
 
 <!-- end CPU tiling -->
 

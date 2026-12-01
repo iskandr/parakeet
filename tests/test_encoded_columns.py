@@ -64,5 +64,8 @@ def test_pandas_round_trip_and_direct_classification():
   for got in (matches(cat), matches_series(s)):
     np.testing.assert_array_equal(got, [False, True, False])
   pd.testing.assert_series_equal(pp.to_pandas(pp.from_pandas(s)), s)
-  with pytest.raises(TypeError, match="mixed binary"):
-    pp.from_pandas(pd.Series(pd.Categorical(["a", b"a"])))
+  mixed = pd.Categorical.from_codes([0, 1], categories=pd.Index(["a", b"a"], dtype=object))
+  for container in (pd.Series(mixed), pd.DataFrame({"k": mixed})):
+    with pytest.raises(TypeError, match="mixed binary"):
+      pp.from_pandas(container)
+  pd.testing.assert_frame_equal(pp.to_pandas(pp.from_pandas(s.to_frame())), s.to_frame())

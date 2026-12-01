@@ -123,6 +123,14 @@ tables and the cross-version API compatibility policy.
     options:
       members: [Series, DataFrame, GroupBy, SeriesGroupBy, Rolling, Expanding, EWM, StringAccessor, merge_asof, cut, concat, from_pandas, to_pandas]
 
+### Sparse and columnar inputs
+
+Pass a SciPy CSR or CSC matrix directly to a compiled function that uses `matrix @ rhs`. `parakeet.from_scipy(matrix)` exposes its data, indices and pointers as borrowed arrays. Duplicate entries contribute independently. `parakeet.normalize_rows(matrix, target)` scales floating CSR data and preserves rows whose sum is zero. In-memory AnnData inputs expose `X`, `obs`, `var`, and their row names. Adapter validation runs at conversion time. Convert once and use `parakeet.to_device` to reuse the same buffers across GPU calls.
+
+`parakeet.from_pysam(records)` snapshots records that share a reference header. `parakeet.from_alignment_arrow(source)` accepts SAM text fields, including Arrow dictionary reference names. For the polars-bio `chrom` schema, pass `position_base=0` or `position_base=1` to match the reader configuration. The resulting positions start at zero. Missing reference or mate positions use −1. A missing template length uses the SAM convention of zero.
+
+`parakeet.from_packed_columns(source, references)` borrows the numerical fields of a normalized Arrow batch. Supply integer vectors `chrom_id, pos, mapq, flag, tlen, rnext, pnext, lengths`, a list of uint32 words per row for `cigar`, and lists of uint8 bytes for `seq` and `qual`. Each row's first base occupies the high nibble. `parakeet.alignment.coverage` counts aligned bases over a half-open interval, and `pileup_codes` returns a base code or −1 per read.
+
 ## Structured folds and rewrite inspection
 
 ::: parakeet.show_rewrite
