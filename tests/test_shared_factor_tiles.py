@@ -86,3 +86,35 @@ def test_native_buffer_materializes_once_for_host_or_python_use():
   assert value.sync_host() is host
   assert value.ensure_device() is device.backing
   assert pending.calls == device.downloads == 1
+
+
+@par.jit
+def flatten_and_sum(a, b):
+  totals = np.sum(a * b + 1, axis=(0, 1))
+  elements = (a * b + 1).reshape((a.shape[0] * a.shape[1], a.shape[2])).copy()
+  return totals, elements
+
+
+@pytest.mark.parametrize("rows", [0, 3])
+def test_reshaped_map_shares_projected_fold_input(monkeypatch, rows):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  a = np.arange(rows * 5 * 7, dtype=np.float32).reshape(rows, 5, 7) / 53
+  b = np.cos(a)
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    spec = flatten_and_sum.specialize(a, b)
+    assert any(
+      k.loop.column_reduce and any(isinstance(s, ir.Store) for s in k.loop.column_reduce.reduce.body)
+      for k in spec.module.kernels
+    )
+    actual = flatten_and_sum(a, b)
+  for observed, expected in zip(actual, flatten_and_sum.fn(a, b), strict=True):
+    np.testing.assert_allclose(observed, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_reshape_preserves_strided_and_broadcast_coordinates():
+  a = np.arange(3 * 5 * 14, dtype=np.float32).reshape(3, 5, 14)[:, :, ::2]
+  b = np.arange(7, dtype=np.float32)[None, None, :]
+  with par.options(backend="c"):
+    actual = flatten_and_sum(a, b)
+  for observed, expected in zip(actual, flatten_and_sum.fn(a, b), strict=True):
+    np.testing.assert_array_equal(observed, expected)

@@ -190,6 +190,12 @@ class ArrayMixin:
       return Load(arr.buf, self.index_expr(arr, idx))
     return arr.fn(tuple(idx))
 
+  def flat_elem(self, arr: ArrayVal, offset: Expr) -> Expr:
+    """Read a C-order logical offset when the producer has a flat access path."""
+    if arr.buf is not None and arr.contig:
+      return Load(arr.buf, iadd(arr.offset, offset))
+    return arr.flat_fn(offset)
+
   # ------------------------------------------------------------- consumption
 
   def conflict(self, arr: ArrayVal, why: str = "") -> None:
@@ -283,6 +289,7 @@ class ArrayMixin:
     if tape is not None and not tape.muted:
       source = tape.detach(self, arr)  # the tape knows this array as a delayed value: keep that apart
     out = self.materialize(source)
+    arr.flat_fn = None
     arr.buf, arr.offset, arr.strides = out.buf, out.offset, out.strides
     arr.shape, arr.roots, arr.contig, arr.fn, arr.reads = out.shape, out.roots, True, None, None
     arr.inj = True
@@ -704,17 +711,29 @@ class ArrayMixin:
     # general case: index arithmetic over the source (copies when stored into)
     self.consume(arr)
     src_shape = arr.shape
+    flat_access = arr.flat_fn is not None
     new_strides = self.c_strides(shape_t)
 
     def fn(idx):
       flat: Expr = ZERO
       for i, s in zip(idx, new_strides):
         flat = iadd(flat, imul(i, s))
-      return self.elem(arr, self.unravel(self.tmp(flat, "flat"), src_shape)) if src_shape else self.elem(arr, ())
+      flat = self.tmp(flat, "flat")
+      if flat_access:
+        return self.flat_elem(arr, flat)
+      return self.elem(arr, self.unravel(flat, src_shape)) if src_shape else self.elem(arr, ())
 
-    return self.delayed(
-      arr.elt, shape_t, fn, roots=self.get_roots(arr), cost=arr.cost + 2 * arr.rank, origin=arr.origin
+    out = self.delayed(
+      arr.elt,
+      shape_t,
+      fn,
+      roots=self.get_roots(arr),
+      cost=arr.cost + (0 if flat_access else 2 * arr.rank),
+      origin=arr.origin,
     )
+    if out.buf is None and flat_access:
+      out.flat_fn = lambda offset: self.flat_elem(arr, offset)
+    return out
 
   # ------------------------------------------------------------ broadcasting
 
@@ -836,7 +855,12 @@ class ArrayMixin:
     def at(idx):
       return fn(*[self.elem(a, idx) if isinstance(a, ArrayVal) else a for a in adapted])
 
-    return self.delayed(elt, shape, at, roots=roots, cost=total_cost, reads=None if reads is None else tuple(reads))
+    out = self.delayed(elt, shape, at, roots=roots, cost=total_cost, reads=None if reads is None else tuple(reads))
+    if out.buf is None and all(a.contig or a.flat_fn is not None for a in adapted if isinstance(a, ArrayVal)):
+      # Broadcast and strided views retain their coordinate accessors. For a
+      # contiguous pointwise expression every leaf has the same logical offset.
+      out.flat_fn = lambda offset: fn(*[self.flat_elem(a, offset) if isinstance(a, ArrayVal) else a for a in adapted])
+    return out
 
   def cast_array(self, arr: ArrayVal, elt: ScalarType) -> ArrayVal:
     elt = elt.strong

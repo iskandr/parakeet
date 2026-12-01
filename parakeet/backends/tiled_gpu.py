@@ -1442,7 +1442,7 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     "shape": [("c", 1), dim],
     "column_reduce": True,
   }
-  written = {s.buf.uid for s in plan.after if isinstance(s, ir.Store)}
+  written = {s.buf.uid for s in (*red.body, *plan.after) if isinstance(s, ir.Store)}
   return KernelPlan(loop, "\n".join(lines), scalars, bufs, em.errors, written, extra={"tiled": meta})
 
 
