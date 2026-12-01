@@ -17,6 +17,9 @@ def test_source_free_program_reuses_nodes_and_checks_shapes():
     kernel(a[:2], w)
   with pytest.raises(ValueError, match="contraction"):
     dsl.program(weight, left)(builder)
+  pytest.importorskip("jax")
+  dot = next(line for line in kernel.stablehlo().splitlines() if "stablehlo.dot_general" in line)
+  assert "precision = [HIGHEST, HIGHEST]" in dot
 
 
 def test_views_predication_and_export():

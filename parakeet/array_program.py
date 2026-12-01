@@ -298,7 +298,12 @@ class ArrayProgram:
         def loop(body, n, initial, *invariants):
           return jax.lax.fori_loop(0, n, lambda i, state: lower(body, (i, state, *invariants)), initial)
 
-        return program._evaluate(args, lambda op, xs, kw: getattr(jnp, op)(*xs, **kw), lambda x: x, loop)
+        def call(op, operands, kwargs):
+          if op == "matmul":
+            return jnp.matmul(*operands, precision=jax.lax.Precision.HIGHEST)
+          return getattr(jnp, op)(*operands, **kwargs)
+
+        return program._evaluate(args, call, lambda x: x, loop)
 
       self._pjrt = jax.jit(lambda *args: lower(self, args))
     return self._pjrt
