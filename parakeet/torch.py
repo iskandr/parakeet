@@ -9,6 +9,7 @@ from . import nn as _nn
 from .backends.device import DeviceArray
 from .dlpack import CudaDLPackBuffer
 from .errors import UnsupportedError
+from .lib.adverbs import map as _map
 from .lib.adverbs import stop_gradient
 from .scipy import erf as _erf
 
@@ -370,6 +371,14 @@ def scaled_dot_product_attention(
   return Tensor(np.matmul(e / np.where(total == 0, 1, total), v))
 
 
+def _class_index(label, classes, ignored):
+  if label == ignored:
+    return 0
+  if label < 0 or label >= classes:
+    raise ValueError("cross_entropy target out of range")
+  return label
+
+
 def cross_entropy(
   input, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean", label_smoothing=0.0
 ):
@@ -379,10 +388,9 @@ def cross_entropy(
   if x.ndim != 2 or labels.ndim != 1 or labels.dtype != np.int64 or len(labels) != len(x):
     raise ValueError("cross_entropy expects (N,C) logits and (N,) int64 class indices")
   keep = labels != ignore_index
-  if np.any(keep & ((labels < 0) | (labels >= x.shape[1]))):
-    raise ValueError("cross_entropy target out of range")
+  indices = _map(_class_index, labels, x.shape[1], ignore_index)
   shifted = x - np.max(x, axis=1, keepdims=True)
-  picked = shifted[np.arange(x.shape[0]), np.where(keep, labels, 0)]
+  picked = shifted[np.arange(x.shape[0]), indices]
   losses = np.where(keep, np.log(np.sum(np.exp(shifted), axis=1)) - picked, 0)
   if reduction == "none":
     return Tensor(losses)
@@ -390,8 +398,10 @@ def cross_entropy(
     return Tensor(np.asarray(np.sum(losses)))
   if reduction != "mean":
     raise ValueError("unknown cross_entropy reduction")
-  count = np.sum(keep)
-  return Tensor(np.asarray(np.sum(losses) / np.asarray(count, dtype=x.dtype)))
+  # Preserve both reductions as tensors through the quotient and its pullback.
+  total = np.sum(losses.reshape((1, -1)), axis=1)
+  count = np.sum(keep.reshape((1, -1)), axis=1).astype(x.dtype)
+  return Tensor((total / count).reshape(()))
 
 
 def _register_optional_torch():

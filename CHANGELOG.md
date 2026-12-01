@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.31.2
+
+Validate class indices where they are used and retain tensor reductions through the cross-entropy quotient and its pullback. Check data transfers as well as loss and every parameter gradient in the native PyTorch transformer benchmark.
+
 ## 1.31.1
 
 Represent the default pandas row index by its extent. Numeric arithmetic on unequal ranges aligns and preserves missing rows, while columns from the same range take the dense path. Filtering preserves original labels. The optional host-side `parakeet.pandas.update_inplace` helper applies returned columns to a caller's DataFrame with a matching index.
