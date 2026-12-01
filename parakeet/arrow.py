@@ -1237,6 +1237,10 @@ API_BASELINE: dict[str, str] = {
 }
 
 
+SUPPORTED_OPERATIONS = SUPPORTED_ARROW_FORMATS
+UNSUPPORTED_OPERATIONS = UNSUPPORTED_ARROW_FORMATS
+
+
 def api_info() -> dict[str, str]:
   """Return the Apache Arrow C Data Interface baseline and compatibility contract."""
   return dict(API_BASELINE)
@@ -1254,6 +1258,8 @@ def unsupported() -> tuple[str, ...]:
 
 __all__ = [
   "API_BASELINE",
+  "SUPPORTED_OPERATIONS",
+  "UNSUPPORTED_OPERATIONS",
   "ARROW_TO_DTYPE",
   "DTYPE_TO_ARROW",
   "SUPPORTED_ARROW_FORMATS",

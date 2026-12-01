@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.5
+
+Explicit wrappers publish supported and unsupported operation inventories. Pandas nullable imports use public extension-array APIs, and CI exercises the same wrapper contracts against two generations of upstream dependencies.
+
 ## 1.28.4
 
 GPU map distribution can retain lane-dependent checks and tile private intermediates to a bounded workspace. This extends CUDA coverage to mapped cross-entropy and the N-body comprehension.

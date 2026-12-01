@@ -403,3 +403,74 @@ def test_real_pandas_issues_135_to_140():
   np.testing.assert_array_equal(r139_us, s_dt.dt.microsecond.to_numpy())
   # #140
   np.testing.assert_array_equal(r140.data, pd.cut(s_cut, 3, labels=False).to_numpy())
+
+
+def test_explicit_wrapper_contracts():
+  import parakeet.numpy as pnp
+
+  for module in (pnp, psp, pa_pk, ppd):
+    assert module.api_info()["target_api"]
+    assert module.SUPPORTED_OPERATIONS and module.UNSUPPORTED_OPERATIONS
+    assert set(module.supported()) == set(module.SUPPORTED_OPERATIONS)
+
+
+def test_public_nullable_extension_boundary():
+  class Nullable:
+    dtype = type("NullableInt", (), {"numpy_dtype": np.dtype("int16")})()
+
+    def __init__(self, data, valid):
+      self.data = data
+      self.valid = valid
+
+    def isna(self):
+      return ~self.valid
+
+    def to_numpy(self, *, dtype, copy=False, na_value=None):
+      if na_value is None:
+        return np.asarray(self.data, dtype=dtype)
+      return np.where(self.valid, self.data, na_value).astype(dtype)
+
+  class Column:
+    def __init__(self, ext):
+      self.array = ext
+
+  data = np.array([4, 8, 16], dtype="int16")
+  valid = np.array([True, False, True])
+  imported = ppd._import_pandas_column(Column(Nullable(data, valid)))
+  np.testing.assert_equal(imported.valid, valid)
+  np.testing.assert_equal(imported.data[valid], data[valid])
+  assert imported.data.dtype == data.dtype
+  dense = ppd._import_pandas_column(Column(Nullable(data, np.ones(3, dtype=bool))))
+  assert np.shares_memory(dense, data)
+
+
+def test_new_python_method_and_wrapper_composition():
+  from dataclasses import dataclass
+
+  @dataclass
+  class Sample:
+    samples: np.ndarray
+
+    def centered(self):
+      return self.samples - self.samples.mean()
+
+    def energy(self):
+      return np.sum(self.centered() ** 2)
+
+  @par.jit
+  def apply_method(sample):
+    return sample.energy()
+
+  def energy(frame):
+    values = frame["samples"].values
+    return np.sum((values - values.mean()) ** 2)
+
+  @par.jit
+  def apply_pipe(frame):
+    return frame.pipe(energy)
+
+  x = np.array([1.0, 3.0, 8.0])
+  np.testing.assert_allclose(apply_method(Sample(x)), Sample(x).energy())
+  pd = pytest.importorskip("pandas")
+  df = pd.DataFrame({"samples": x})
+  np.testing.assert_allclose(apply_pipe(df), df.pipe(energy))
