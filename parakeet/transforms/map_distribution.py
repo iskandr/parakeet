@@ -199,19 +199,16 @@ def _distribute(m, owner, info, promoted, *, tile=None):
   return out
 
 
-def _bounded_distribution(m, owner, info, promoted, budget):
-  """Strip-mine the output domain when complete fusion leaves private arrays.
-
-  Size the tile using the total byte footprint of a single lane. A single
-  lane is the minimum if its own intermediates already exceed the budget.
-  """
+def _workspace_layout(m):
+  """External expressions for private lengths and an upper bound on bytes per lane."""
   if len(m.shape) != 1 or not m.scope.owned:
     return None
   local = set(defined(m.body)) | {v.uid for v in m.index}
   defs = {}
+  sizes = {}
   bytes_per_lane = ops.ZERO
   for s in m.body:
-    if isinstance(s, ir.Assign) and s.var.type.is_int:
+    if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType) and s.var.type.is_int:
       expr = subst_expr(s.value, defs)
       if _uniform(expr, local) and all(
         not isinstance(v, ir.Prim)
@@ -219,6 +216,12 @@ def _bounded_distribution(m, owner, info, promoted, budget):
         for v in ir.walk_expr(expr)
       ):
         defs[s.var.uid] = expr
+      else:
+        defs.pop(s.var.uid, None)
+    else:
+      for inner in ir.sub_blocks(s):
+        for uid in defined(inner):
+          defs.pop(uid, None)
     # Budget all possible phase-boundary scalars. Some integer addresses
     # will fold away, so this is a conservative upper bound.
     if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
@@ -231,19 +234,113 @@ def _bounded_distribution(m, owner, info, promoted, budget):
       count = subst_expr(s.count, defs)
       if not _uniform(count, local):
         return None
+      sizes[s.var.uid] = count
       itemsize = max(1, s.var.type.elt.bits // 8)
       bytes_per_lane = ops.iadd(bytes_per_lane, ops.imul(count, ir.Const(itemsize, ops.I)))
+  return sizes, bytes_per_lane
+
+
+class _Interleaved(_Lane):
+  def __init__(self, index, origin, lane, extent, sizes, scope):
+    super().__init__({index.uid: ops.iadd(origin, lane)}, sizes, lane, scope)
+    self.extent = extent
+
+  def offset(self, buf, index):
+    if buf.uid in self.views:
+      return ops.iadd(ops.imul(index, self.extent), self.lane)
+    return index
+
+
+def _private_lane_body(m, scope, origin, extent, sizes, info):
+  """Retain the original lane program while giving each lane disjoint storage."""
+  owned = {v.uid for v in m.scope.owned}
+  if owned != sizes.keys() or owned & info.escapes:
+    return None
+  if len(sizes) != sum(isinstance(s, ir.Alloc) for s in m.body):
+    return None
+  allowed = (
+    ir.Assign,
+    ir.Alloc,
+    ir.Store,
+    ir.Check,
+    ir.Comment,
+    ir.If,
+    ir.ForRange,
+    ir.While,
+    ir.IndexMap,
+    ir.IndexReduce,
+    ir.ReleaseScope,
+  )
+  for s in ir.walk_stmts(m.body):
+    if not isinstance(s, allowed) or isinstance(s, ir.Alloc) and s.var.uid not in sizes:
+      return None
+    if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+      return None
+    exprs = (s.index, s.value) if isinstance(s, ir.Store) else ir.stmt_exprs(s)
+    pending = list(exprs)
+    while pending:
+      expr = pending.pop()
+      if isinstance(expr, ir.RtCall) or isinstance(expr, ir.Var) and expr.uid in owned:
+        return None
+      pending.extend((expr.index,) if isinstance(expr, ir.Load) else ir.children(expr))
+  lane = ir.Var("workspace_lane", ops.I)
+  lane_scope = ir.Scope("map", scope)
+  cloner = _Interleaved(m.index[0], origin, lane, extent, sizes, lane_scope)
+  cloner.scopes[id(m.scope)] = lane_scope
+  # A lane-private Alloc is evaluated at most once per lane. Moving it before
+  # the map also preserves initialization because every lane has its own slice.
+  allocs = [s for s in m.body if isinstance(s, ir.Alloc)]
+  body = [ir.Alloc(s.var, ops.imul(extent, sizes[s.var.uid]), s.zero) for s in allocs]
+  scope.owned.extend(s.var for s in allocs)
+  serial = [cloner.stmt(s) for s in m.body if not isinstance(s, ir.Alloc)]
+  body.append(ir.IndexMap((extent,), (lane,), serial, lane_scope, parallel=m.parallel, loc=m.loc))
+  return body
+
+
+def _bounded_distribution(m, owner, info, promoted, budget, *, private=False):
+  layout = _workspace_layout(m)
+  if layout is None:
+    return None
+  sizes, bytes_per_lane = layout
   tilesize = ir.Var("workspace_tile", ops.I)
   origin = ir.Var("workspace_origin", ops.I)
   extent = ir.Var("workspace_extent", ops.I)
   scope = ir.Scope("loop", owner)
-  body = _distribute(m, scope, info, promoted, tile=(origin, extent))
+  if private:
+    body = _private_lane_body(m, scope, origin, extent, sizes, info)
+  else:
+    body = _distribute(m, scope, info, promoted, tile=(origin, extent))
   if body is None:
     return None
   step = ops.imax(ops.ONE, ops.idiv(ir.Const(budget, ops.I), ops.imax(bytes_per_lane, ops.ONE)))
   body.insert(0, ir.Assign(extent, ops.imin(tilesize, ops.isub(m.shape[0], origin))))
   body.append(ir.ReleaseScope(scope))
   return [ir.Assign(tilesize, step), ir.ForRange(origin, ops.ZERO, m.shape[0], tilesize, body, scope)]
+
+
+def private_workspace(fn, options):
+  if not options.tiling or not getattr(options.target, "is_gpu", False):
+    return
+  info = BufferInfo.analyze(fn)
+  budget = max(options.target.tile_bytes, options.target.l2_bytes)
+
+  def visit(block, owner):
+    result = []
+    for s in block:
+      if isinstance(s, ir.IndexMap) and not s.ordered and s.parallel and s.scope.owned:
+        tiled = _bounded_distribution(s, owner, info, set(), budget, private=True)
+        if tiled is not None:
+          result.extend(tiled)
+          continue
+      # An enclosing map already binds GPU lanes; inner host launches would
+      # violate the device hull. Only hoist at a host-controlled boundary.
+      if not isinstance(s, (ir.IndexMap, ir.IndexReduce)):
+        for sub in ir.sub_blocks(s):
+          visit(sub, getattr(s, "scope", owner))
+      result.append(s)
+    block[:] = result
+
+  visit(fn.body, fn.scope)
 
 
 def _expand(fn, bounded=frozenset(), budget=0):

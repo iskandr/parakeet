@@ -54,6 +54,7 @@ PASSES: list[tuple[str, object]] = [
   ("pointwise recurrence interchange", recurrence.interchange_recurrences),
   ("index network planning", index_network.plan_index_networks),
   ("map distribution", _distribute_maps),
+  ("private workspace tiling", map_distribution.private_workspace),
   *FUSION_PASSES,
   ("reduction interchange", tiling.interchange),
   ("tiling", tiling.tiling),

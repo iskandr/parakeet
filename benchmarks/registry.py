@@ -255,15 +255,15 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     suite="diverse",
     section=11,
     title="Sparse graph PageRank, DTW, and HMM Viterbi",
-    supports_gpu=False,
+    supports_gpu=True,
     supports_cpu=True,
-    cpu_only_reason="Irregular CSR scatter-gather and per-sequence dynamic-programming traceback buffers target CPU.",
     parakeet_sources=(
       SourceRef("pagerank_csr_par", "examples/diverse_algorithms.py", "pagerank_csr_par"),
       SourceRef("dtw_batch_par / viterbi_batch_par", "examples/diverse_algorithms.py", "dtw_batch_par"),
     ),
     comparator_sources=(
       SourceRef("SciPy sparse / Numba / PyTorch / JAX harness", "benchmarks/diverse_suite.py", "bench_pagerank"),
+      SourceRef("Resident CUDA inputs and independent references", "benchmarks/graph_sequence_gpu.py", "run_graph_sequence"),
     ),
   ),
   BenchmarkSpec(

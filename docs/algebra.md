@@ -89,6 +89,8 @@ runs 16 passes in three stages:
 
 ---
 
+The private workspace tiling pass can move independent per-lane scratch storage into a bounded outer tile. It interleaves lanes at a common logical scratch index, preserves each lane’s serial recurrence and retains the full traceback where the result requires it.
+
 ## What does "monoidal" mean here? {#what-is-a-monoid}
 
 You will see the word **monoid** throughout Parakeet's optimizer ("monoidal

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.6
+
+Private mutable workspace in independent GPU lanes can be tiled across batches, including traceback tables. PageRank, dynamic time warping and HMM Viterbi now have matched A100 and CPU benchmarks with independent graph, path and score checks.
+
 ## 1.28.5
 
 Explicit wrappers publish supported and unsupported operation inventories. Pandas nullable imports use public extension-array APIs, and CI exercises the same wrapper contracts against two generations of upstream dependencies.

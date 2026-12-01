@@ -133,3 +133,36 @@ def test_bounded_workspace_and_data_dependent_checks(tmp_path):
     PARAKEET_CUDA_SIMULATE="1",
   )
   assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _check_private_recurrence_workspace():
+  from benchmarks.diverse_suite import numpy_viterbi
+  from benchmarks.graph_sequence_gpu import _numpy_dtw
+  from examples.diverse_algorithms import dtw_batch_par, viterbi_batch_par
+  from parakeet.backends.cuda import CudaDevice
+
+  rng = np.random.default_rng(176)
+  dtw = rng.normal(size=(5, 7)), rng.normal(size=(5, 7))
+  hmm = rng.normal(size=3), rng.normal(size=(3, 3)), rng.normal(size=(5, 7, 3))
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
+    for fn, args, expected in [
+      (dtw_batch_par, dtw, (_numpy_dtw(*dtw),)),
+      (viterbi_batch_par, hmm, numpy_viterbi(*hmm)),
+    ]:
+      before = CudaDevice.get().launches
+      value = fn(*args)
+      assert CudaDevice.get().launches > before
+      for actual, ref in zip(value if isinstance(value, tuple) else (value,), expected, strict=True):
+        np.testing.assert_allclose(actual, ref, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires a POSIX C++ toolchain")
+def test_private_recurrence_workspace(tmp_path):
+  from tests.test_backends import run_script
+
+  proc = run_script(
+    tmp_path,
+    "from tests.test_map_distribution import _check_private_recurrence_workspace\n_check_private_recurrence_workspace()",
+    PARAKEET_CUDA_SIMULATE="1",
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr
