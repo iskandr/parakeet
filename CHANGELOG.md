@@ -21,6 +21,8 @@ CUDA can tile sibling reductions that share a scalar factor over a virtual conca
 
 Independent Adam updates share a launch across parameter-tree leaves. The compiler fuses backward elementwise work with reductions and can use cuBLAS for eligible affine contractions. Bound calls specialize fixed shapes and integer operands. Strided subspaces with affine reshapes preserve their layout during reverse differentiation.
 
+On A100, tuned small, medium and large nanoGPT steps took 1.089, 4.363 and 15.273 ms, versus 1.938, 5.825 and 17.938 ms for tuned JAX. The first-step gradient and update checks passed at every shape.
+
 ## 1.28.16
 
 - Adapt ASE and Biotite coordinate and annotation arrays, RDKit molecules and fingerprints, and homogeneous PyG graphs at the JIT boundary. Compile supported pure-Python container methods against the array record.
