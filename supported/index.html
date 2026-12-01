@@ -308,7 +308,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1042,6 +1042,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1049,7 +1105,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1106,62 +1162,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -2493,7 +2493,7 @@ records built directly on Parakeet's core <code>Index*</code> primitives.</p>
 <li><strong>NumPy submodules:</strong> <code>numpy.fft</code>, <code>numpy.ma</code>, <code>numpy.polynomial</code>, <code>numpy.char / numpy.strings</code>, <code>numpy.datetime64 / timedelta64</code></li>
 <li><strong>SciPy submodules:</strong> <code>scipy.optimize</code>, <code>scipy.integrate</code>, <code>scipy.interpolate</code>, <code>scipy.sparse</code>, <code>scipy.stats</code>, <code>scipy.fft</code>, <code>scipy.ndimage</code>, <code>scipy.cluster</code></li>
 <li><strong>Arrow formats:</strong> <code>d:p,s[,w]</code>, <code>ts*:&lt;tz&gt;/tt*/ti*</code>, <code>vu/vz</code>, <code>+w:n</code>, <code>+m</code>, <code>+ud:/+us:</code>, <code>+r</code>, <code>nullable</code></li>
-<li><strong>pandas features:</strong> Index / MultiIndex alignment, inplace=True mutations, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex &amp; locale collation, Dynamic runtime df.query() / df.eval(), Data-dependent output column schemas, rolling / expanding custom Python UDFs</li>
+<li><strong>pandas features:</strong> Null or mixed-type index levels, inplace=True mutations, Arbitrary Python object columns, Timezone-aware datetime / Period / Timedelta, String regex &amp; locale collation, Dynamic runtime df.query() / df.eval(), Data-dependent output column schemas, rolling / expanding custom Python UDFs</li>
 </ul>
 
 

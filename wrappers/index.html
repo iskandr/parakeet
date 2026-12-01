@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1271,6 +1271,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1278,7 +1334,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1335,62 +1391,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -1882,12 +1882,11 @@
 
 
 <h1 id="library-wrappers-arrow-pandas-interop">Library wrappers &amp; Arrow / pandas interop<a class="headerlink" href="#library-wrappers-arrow-pandas-interop" title="Permanent link">&para;</a></h1>
-<p>Parakeet does <strong>not</strong> build giant per-library compiler sidecars. Instead, four
+<p>Parakeet does <strong>not</strong> build giant per-library compiler sidecars. Instead,
 thin, explicit wrapper modules (<code>parakeet.numpy</code>, <code>parakeet.scipy</code>,
-<code>parakeet.arrow</code>, and <code>parakeet.pandas</code>) reimplement supported subsets of each
-ecosystem API using Parakeet's general compile-time records and
-<a href="../primitives/#why-this-set">eight <code>Index*</code> primitives</a> (six irreducible plus
-<code>IndexFilter</code> and <code>IndexTile</code>).</p>
+<code>parakeet.arrow</code>, <code>parakeet.pandas</code>, <code>parakeet.torch</code>, and more) lower
+supported subsets of each ecosystem API onto Parakeet's general compile-time
+records and <a href="../primitives/#why-this-set">coordinate-driven <code>Index*</code> IR</a>.</p>
 <figure>
   <img alt="Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
 <br />
@@ -2145,7 +2144,7 @@ ownership is tracked via <code>private_data</code> tokens and <code>release</cod
 </thead>
 <tbody>
 <tr>
-<td>Primitives: <code>b</code> (<code>bool</code>), <code>c</code>/<code>C</code> (<code>int8</code>/<code>uint8</code>), <code>s</code>/<code>S</code>, <code>i</code>/<code>I</code>, <code>l</code>/<code>L</code>, <code>e</code> (<code>float16-&gt;float32</code>), <code>f</code> (<code>float32</code>), <code>g</code> (<code>float64</code>)</td>
+<td>Primitives: <code>b</code> (<code>bool</code>), <code>c</code>/<code>C</code> (<code>int8</code>/<code>uint8</code>), <code>s</code>/<code>S</code>, <code>i</code>/<code>I</code>, <code>l</code>/<code>L</code>, <code>e</code> (<code>float16</code>), <code>f</code> (<code>float32</code>), <code>g</code> (<code>float64</code>)</td>
 <td><code>d:p,s[,w]</code> (<code>Decimal128</code>/<code>Decimal256</code>)</td>
 </tr>
 <tr>
@@ -2242,7 +2241,7 @@ and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> g
 </tr>
 <tr>
 <td><code>GroupBy</code> &amp; <code>SeriesGroupBy</code>: single-key &amp; multi-key <code>df.groupby(..., n_groups=None, as_index=True)</code> on numeric or string keys, attribute access <code>gb.col</code>, <code>.sum()</code>/<code>.mean()</code>/<code>.min()</code>/<code>.max()</code>/<code>.prod()</code>/<code>.count()</code>/<code>.size()</code>/<code>.var()</code>/<code>.std()</code>/<code>.first()</code>/<code>.last()</code>/<code>.nunique()</code>/<code>.agg(...)</code> (incl. <code>[len, min, max]</code>), <code>.transform()</code>, <code>.apply(fn)</code>, <code>pivot_table</code></td>
-<td><code>pivot_table</code> returns a dense <code>PivotTable(index, columns, values)</code> rather than dynamically named DataFrame columns</td>
+<td>Static text categories produce named columns. Dynamic categories yield a dense <code>PivotTable(index, columns, values)</code> with a <code>to_pandas</code> export</td>
 </tr>
 <tr>
 <td>Joins &amp; concat: <code>df.merge</code> / <code>pd.merge(left, right, on=..., how="left"\|"inner")</code> (numeric or string keys), <code>pd.merge_asof</code>, <code>df.join_lookup(key_col, FrozenHashTable)</code>, <code>pd.concat(objs)</code></td>
@@ -2259,11 +2258,12 @@ and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> g
 <hr />
 <p><strong>See also:</strong> <a href="../porting/">Porting code to Parakeet</a> · <a href="../supported/">Supported functions</a> · <a href="../release-benchmarks/#tabular-pandas-and-idiomatic-python-styles">Tabular / pandas benchmarks</a> · <a href="../language/">Python subset, types &amp; OOP</a></p>
 <h3 id="dictionary-columns">Dictionary columns<a class="headerlink" href="#dictionary-columns" title="Permanent link">&para;</a></h3>
+<p>Native pandas inputs retain their row labels. Columns from the same default range can compile directly to positional arithmetic. Independent default ranges align over their union, including length-one operands. Filtering carries the selected original labels. Non-null numeric, string and matching multi-level indexes support outer alignment. For functional column updates, return the frame from the compiled function. Call <code>parakeet.pandas.update_inplace(original, result)</code> outside compiled code to apply the returned columns to a native frame with an identical index and unique columns.</p>
 <p>An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as <code>column == "silver"</code> match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.</p>
 <p>For a small fixed UTF-8 dictionary, calling <code>column.static_strings()</code> on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.</p>
 <h3 id="pytorch-inference">PyTorch inference<a class="headerlink" href="#pytorch-inference" title="Permanent link">&para;</a></h3>
 <p>A function that accepts dense PyTorch tensors can use <code>@par.jit</code> directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.</p>
-<p>The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or <code>torch.no_grad()</code> for this inference boundary.</p>
+<p>The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float16, bfloat16 (with <code>ml_dtypes</code>), float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or <code>torch.no_grad()</code> for this inference boundary.</p>
 <p><a href="https://docs.pytorch.org/docs/stable/dlpack.html">PyTorch DLPack interoperability</a></p>
 <h3 id="pytorch-autograd">PyTorch autograd<a class="headerlink" href="#pytorch-autograd" title="Permanent link">&para;</a></h3>
 <p>Pass a native PyTorch module to <code>par.jit(model)</code> to compile its Python forward and differentiate on PyTorch’s active stream. The compiled callable takes the current parameter and buffer tensors on every invocation. Tied parameters accumulate their gradients in the original PyTorch parameter, including when it occurs more than once in a <code>ModuleList</code>. The two-block nanoGPT comparison uses the same module under eager PyTorch, <code>torch.compile</code> and Parakeet.</p>

@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1193,6 +1193,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1200,7 +1256,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1257,62 +1313,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -2016,7 +2016,7 @@ overwrites <code>out[idx] = v</code>) raises an <code>UnsupportedError</code> na
 <h2 id="how-gradients-compile-to-core-index-operators">How gradients compile to core <code>Index*</code> operators<a class="headerlink" href="#how-gradients-compile-to-core-index-operators" title="Permanent link">&para;</a></h2>
 <p>Parakeet has no separate "backward runtime". Both forward-mode (<code>par.jvp</code>) and
 reverse-mode (<code>par.grad</code> / <code>par.vjp</code>) emit the same core <code>Index*</code> IR operators
-as normal forward code, so derivatives flow through the full 12-pass
+as normal forward code, so derivatives flow through the full algebraic
 optimization pipeline (fusion, cache tiling, vectorization, OpenMP / CUDA /
 Metal codegen):</p>
 <table>

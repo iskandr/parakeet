@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -747,6 +747,17 @@
     <span class="md-ellipsis">
       
         Differences from CPython / NumPy
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#typed-array-programs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Typed array programs
       
     </span>
   </a>
@@ -1282,6 +1293,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1289,7 +1356,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1346,62 +1413,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -1835,6 +1846,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#typed-array-programs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Typed array programs
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1943,7 +1965,7 @@ builds a <strong>type key</strong>, and compiles one cached native binary for th
   <code>float32 + float64 -&gt; float64</code>).</li>
 </ul>
 <p>Unsupported or reduced-precision scalar inputs are handled explicitly:
-* <strong><code>float16</code></strong> inputs are widened to <code>float32</code> at the boundary.
+* <strong><code>float16</code></strong> and <strong><code>bfloat16</code></strong> arrays retain two-byte storage. Arithmetic rounds to the result dtype. Dot products of two half-precision arrays accumulate in float32, then round once. The bfloat16 NumPy boundary uses the optional <code>ml_dtypes</code> package.
 * <strong><code>complex64</code> / <code>complex128</code></strong> lower to unboxed <code>(re, im)</code> float views across
   CPU, Metal (<code>complex64</code>), and CUDA, and compose with Wirtinger <code>par.grad</code> and
   <code>par.jvp</code>.
@@ -2348,6 +2370,22 @@ falling back or producing undefined behavior:</p>
 </table>
 <hr />
 <p><strong>See also:</strong> <a href="../operators/">Data-parallel operators</a> · <a href="../autodiff/">Automatic differentiation</a> · <a href="../supported/">Supported functions</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
+<h2 id="typed-array-programs">Typed array programs<a class="headerlink" href="#typed-array-programs" title="Permanent link">&para;</a></h2>
+<p>Use <code>parakeet.dsl.program</code> when Python should construct a graph once, including in an interactive session where the builder has no retrievable source. Each input has a concrete shape and dtype. The builder checks broadcast extents, contraction dimensions and reduction axes. A bounded loop requires its body to preserve the state signature.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.dsl</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">dsl</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="nd">@dsl</span><span class="o">.</span><span class="n">program</span><span class="p">(</span><span class="n">dsl</span><span class="o">.</span><span class="n">TensorSpec</span><span class="p">((</span><span class="mi">32</span><span class="p">,</span> <span class="mi">8</span><span class="p">)),</span> <span class="n">dsl</span><span class="o">.</span><span class="n">TensorSpec</span><span class="p">((</span><span class="mi">8</span><span class="p">,</span> <span class="mi">8</span><span class="p">)))</span>
+<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="k">def</span><span class="w"> </span><span class="nf">advance</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">):</span>
+<a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>    <span class="k">return</span> <span class="n">dsl</span><span class="o">.</span><span class="n">for_loop</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="k">lambda</span> <span class="n">i</span><span class="p">,</span> <span class="n">state</span><span class="p">,</span> <span class="n">w</span><span class="p">:</span> <span class="p">(</span><span class="n">state</span> <span class="o">@</span> <span class="n">w</span><span class="p">)</span><span class="o">.</span><span class="n">tanh</span><span class="p">(),</span> <span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">)</span>
+<a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>
+<a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="n">rows</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">((</span><span class="mi">32</span><span class="p">,</span> <span class="mi">8</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="n">weights</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">eye</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="n">native</span> <span class="o">=</span> <span class="n">advance</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">)</span>
+<a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="n">portable_ir</span> <span class="o">=</span> <span class="n">advance</span><span class="o">.</span><span class="n">stablehlo</span><span class="p">()</span>
+<a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="n">portable</span> <span class="o">=</span> <span class="n">advance</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="s2">"stablehlo"</span><span class="p">)</span>
+</code></pre></div>
+<p>The native path uses Parakeet's array operations and Index transformations. The StableHLO path uses optional JAX for lowering and PJRT execution. Contractions request the highest operand precision so float32 inputs retain their precision on accelerators. JAX device placement controls the execution device. Enable JAX 64-bit types before running programs with 64-bit operands. Graphs can return a tensor or a flat tuple of tensors. A scalar int32 input can supply a loop bound at runtime.</p>
 
 
 

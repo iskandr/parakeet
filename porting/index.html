@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1188,6 +1188,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1195,7 +1251,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1252,62 +1308,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -1731,7 +1731,7 @@ crosses that boundary.</p>
 <hr />
 <h2 id="quick-mental-model">Quick mental model<a class="headerlink" href="#quick-mental-model" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles a Python function once per argument <code>(rank, dtype, record schema)</code>
-and lowers every operation into eight coordinate-driven <code>Index*</code> primitives.
+and lowers every operation into a small coordinate-driven <code>Index*</code> IR.
 Four properties follow from that design:</p>
 <ol>
 <li><strong>Static types and schemas, dynamic shapes:</strong> Array lengths can vary freely

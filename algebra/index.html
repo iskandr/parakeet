@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1047,6 +1047,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1054,7 +1110,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1138,19 +1194,19 @@
   <a href="#pass-order" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why passes run in this exact order
+        Why passes run in this order
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Why passes run in this exact order">
+    <nav class="md-nav" aria-label="Why passes run in this order">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#why-monoidal-laws-differ-from-classical-fusion" class="md-nav__link">
+  <a href="#why-algebraic-rewrites-differ-from-classical-fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why monoidal laws differ from classical fusion
+        Why algebraic rewrites differ from classical fusion
       
     </span>
   </a>
@@ -1221,7 +1277,7 @@
   <a href="#three-algebraic-walls" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Stage 3: Breaking three algebraic walls
+        Breaking algebraic barriers
       
     </span>
   </a>
@@ -1369,62 +1425,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -1674,19 +1674,19 @@
   <a href="#pass-order" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why passes run in this exact order
+        Why passes run in this order
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Why passes run in this exact order">
+    <nav class="md-nav" aria-label="Why passes run in this order">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#why-monoidal-laws-differ-from-classical-fusion" class="md-nav__link">
+  <a href="#why-algebraic-rewrites-differ-from-classical-fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why monoidal laws differ from classical fusion
+        Why algebraic rewrites differ from classical fusion
       
     </span>
   </a>
@@ -1757,7 +1757,7 @@
   <a href="#three-algebraic-walls" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Stage 3: Breaking three algebraic walls
+        Breaking algebraic barriers
       
     </span>
   </a>
@@ -1924,7 +1924,7 @@
     
     
       <li class="md-path__item">
-        <a href="../primitives/" class="md-path__link">
+        <a href="../philosophy/" class="md-path__link">
           
   <span class="md-ellipsis">
     Compiler
@@ -1953,23 +1953,24 @@
 <p>Parakeet does not optimize programs by matching hardcoded neural-network layer
 names ("FuseAttention", "FuseLinearCrossEntropy"). Instead, every optimization
 lives at the level of <a href="../primitives/">coordinate-driven array operators</a> and
-follows one three-stage progression:</p>
+follows a clean conceptual progression:</p>
 <ol>
-<li><strong>Eliminate temporaries (Fusion):</strong> merge producer-consumer chains, boolean
-   filters, and sibling traversals into single-pass loops.</li>
-<li><strong>Stay in fast memory (Tiling):</strong> block map-of-reduction nests into L1/L2
-   cache, registers, and GPU shared memory via <a href="../primitives/#tile"><code>IndexTile</code></a>.</li>
-<li><strong>Break three algebraic walls (six named rewrite families):</strong> overcome
-   row-wide normalizations, chained contractions/recurrences, and masked or
-   differentiated intermediates that defeat classical fusion alone.</li>
+<li><strong>Eliminate temporaries (Classical fusion):</strong> merge producer-consumer chains,
+   boolean filters, and sibling traversals into single-pass loops.</li>
+<li><strong>Stay in fast memory (Locality tiling):</strong> block map-of-reduction nests into
+   L1/L2 cache, registers, and GPU shared memory via <a href="../primitives/#tile"><code>IndexTile</code></a>.</li>
+<li><strong>Break algebraic barriers (Associativity, distributivity, and structure):</strong>
+   overcome row-wide normalizations, multi-tensor contraction chains, serial
+   recurrences, and masked or differentiated intermediates that defeat
+   classical fusion alone.</li>
 </ol>
 <p><strong>On this page:</strong>
-<a href="#pass-order">Pass order</a> ·
+<a href="#pass-order">Pass ordering</a> ·
 <a href="#what-is-a-monoid">What is a monoid?</a> ·
 <a href="#assumptions">Assumptions</a> ·
 <a href="#stage-1-classical-fusion-eliminating-temporaries">Classical fusion</a> ·
 <a href="#stage-2-classical-tiling-staying-in-cache-and-sram">Classical tiling</a> ·
-<a href="#three-algebraic-walls">Three algebraic walls</a> ·
+<a href="#three-algebraic-walls">Algebraic barriers</a> ·
 <a href="#associative-accumulator-rewrites">Associative accumulator rewrites</a> ·
 <a href="#contraction-and-recurrence-restructuring">Contraction &amp; recurrence restructuring</a> ·
 <a href="#structure-preserving-shortcuts">Structure-preserving shortcuts</a></p>
@@ -1978,30 +1979,28 @@ the exact same passes accelerate Gaussian kernel regression, exact 1-NN, GBDT
 histograms, and IIR filters alongside causal attention, linear cross-entropy,
 and state-space models.</p>
 <hr />
-<h2 id="pass-order">Why passes run in this exact order<a class="headerlink" href="#pass-order" title="Permanent link">&para;</a></h2>
-<p>Parakeet's middle end (<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py"><code>parakeet/transforms/pipeline.py</code></a>)
-runs 17 passes in three stages:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a> 1. loop lift                  (expose maps, scatters and reductions)
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a> 2. dead code                  (cleanup)
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a> 3. normalize                  (canonicalize shapes, simplify trivial maps)
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a> 4. pointwise recurrence interchange (interchange independent lanes with time)
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a> 5. index network planning     (eliminate independent reduction axes early)
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a> 6. map distribution           (expose rectangular lane-private array producers)
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a> 7. private workspace tiling   (bound mutable lane-private storage on GPUs)
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a> 8. vertical fusion            \
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a> 9. filter fusion               &gt; Stage 1: Classical fusion (1-to-1 / same-domain merging)
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>10. sibling fusion             /
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>11. contraction reassociation  \
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>12. monoidal tiling             \
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>13. row pipeline fusion          &gt; Stage 2: Algebraic barrier-breakers (associativity rewrites)
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>14. chunkwise scan              /
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>15. pairwise fold tiling       /
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>16. reduction interchange      \  Stage 3: Classical locality scheduling (cache &amp; GPU blocking)
-<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>17. tiling                     /
+<h2 id="pass-order">Why passes run in this order<a class="headerlink" href="#pass-order" title="Permanent link">&para;</a></h2>
+<p>Parakeet's middle end (<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py"><code>parakeet/transforms/pipeline.py</code></a>;
+see <a href="../internals/#3-middle-end-passes">Compiler pipeline</a> for the full pass
+table) is structured in phases:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>Phase 1 — Canonicalization &amp; lifting
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>  loop lift -&gt; dead code -&gt; normalize -&gt; recurrence interchange
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>  -&gt; index network planning -&gt; map distribution &amp; private workspace tiling
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>Phase 2 — Classical fusion (1-to-1 / same-domain merging)
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>  vertical fusion -&gt; filter fusion -&gt; sibling fusion
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>Phase 3 — Algebraic barrier-breakers (associativity &amp; distributivity rewrites)
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>  contraction reassociation -&gt; monoidal tiling -&gt; row pipeline fusion
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>  -&gt; chunkwise scan -&gt; pairwise fold tiling
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>Phase 4 — Locality scheduling (cache &amp; GPU blocking)
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>  projected reduction tiling -&gt; reduction interchange
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>  -&gt; shared-factor tiling -&gt; tiling -&gt; OpSchedule
 </code></pre></div>
-<h3 id="why-monoidal-laws-differ-from-classical-fusion">Why monoidal laws differ from classical fusion<a class="headerlink" href="#why-monoidal-laws-differ-from-classical-fusion" title="Permanent link">&para;</a></h3>
+<h3 id="why-algebraic-rewrites-differ-from-classical-fusion">Why algebraic rewrites differ from classical fusion<a class="headerlink" href="#why-algebraic-rewrites-differ-from-classical-fusion" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Classical fusion (passes 6–8)</strong> never changes <em>what</em> is computed logically.
+<li><strong>Classical fusion</strong> never changes <em>what</em> is computed logically.
   It only inlines a producer into a consumer when every output coordinate
   <code>(i, j)</code> depends on one known coordinate of the producer (<code>Map -&gt; Map</code>,
   <code>Map -&gt; Reduce</code>, <code>Filter -&gt; Reduce</code>, or sibling passes over the same grid).</li>
@@ -2009,27 +2008,30 @@ runs 17 passes in three stages:</p>
   before it can proceed: <code>softmax</code> needs <code>max(row)</code> before <code>exp(x - max)</code>, and
   needs <code>sum(exp)</code> before dividing and multiplying by <code>V</code>. Classical vertical
   fusion cannot fuse across that row-wide barrier.</li>
-<li><strong>Algebraic barrier-breakers (passes 9–13)</strong> use <strong>associativity</strong> to change
-  the algorithm itself: reassociating <code>(A @ B) @ C</code> to <code>A @ (B @ C)</code>, replacing
-  3-pass softmax + matmul with a single-pass rescaled monoid <code>(m, l, O)</code>,
-  splitting serial recurrences into parallel affine chunks <code>(a2*a1, a2*b1 + b2)</code>,
-  and splitting ordered folds (<code>argmin</code>, <code>par.fold</code>) into left-to-right tile
-  merges.</li>
+<li><strong>Algebraic barrier-breakers</strong> use <strong>associativity and distributivity</strong> to
+  change the algorithm itself: planning optimal factor elimination across
+  multi-tensor index networks, reassociating <code>(A @ B) @ C</code> to <code>A @ (B @ C)</code>,
+  replacing multi-pass softmax + matmul with a single-pass rescaled monoid
+  <code>(m, l, O)</code>, splitting serial recurrences into parallel affine chunks
+  <code>(a2*a1, a2*b1 + b2)</code>, and splitting ordered folds (<code>argmin</code>, <code>par.fold</code>)
+  into left-to-right tile merges.</li>
 </ul>
 <h3 id="why-the-ordering-matters">Why the ordering matters<a class="headerlink" href="#why-the-ordering-matters" title="Permanent link">&para;</a></h3>
 <ol>
-<li><strong>Classical fusion runs first (passes 6–8):</strong> it collapses chains like
+<li><strong>Classical fusion runs before algebraic tiling:</strong> it collapses chains like
    <code>scale * (Q @ K.T) + mask</code> into one clean operator and merges sibling passes
-   so Stage 2 sees canonical operator patterns instead of fragmented chains.</li>
-<li><strong>Contraction reassociation runs before monoidal tiling (pass 9 -&gt; 10):</strong>
-   reassociating low-rank contractions (such as latent attention
+   so downstream algebraic rewrites see canonical operator patterns instead of
+   fragmented chains.</li>
+<li><strong>Contraction planning and reassociation run before monoidal tiling:</strong>
+   reordering low-rank contractions (such as latent attention
    <code>Q @ (K_proj @ C_kv)</code>) shrinks dimensions <em>before</em> SRAM tiling picks tile
    shapes.</li>
-<li><strong>Algebraic barrier-breakers run before general tiling (passes 10–13 -&gt; 14–15):</strong>
+<li><strong>Algebraic barrier-breakers run before general tiling:</strong>
    if general <code>tiling</code> ran first, it would eagerly tile <code>Q @ K.T</code> into a
    materialized <code>N × N</code> matrix and destroy single-pass SRAM fusion. Running
-   passes 10–13 first claims those multi-stage patterns; passes 14–15 then tile
-   whatever standard contractions and strided reductions remain.</li>
+   monoidal and pairwise tiling first claims those multi-stage patterns; general
+   tiling then blocks whatever standard contractions and strided reductions
+   remain.</li>
 </ol>
 <hr />
 <p>The private workspace tiling pass can move independent per-lane scratch storage into a bounded outer tile. It interleaves lanes at a common logical scratch index, preserves each lane’s serial recurrence and retains the full traceback where the result requires it.</p>
@@ -2182,10 +2184,10 @@ buffers (cooperative tiles loaded once into L1 cache or GPU shared memory):</p>
   TF32 <code>mma.sync</code> Tensor Cores (<code>config.tensor_cores = True</code>).</li>
 </ul>
 <hr />
-<h2 id="three-algebraic-walls">Stage 3: Breaking three algebraic walls<a class="headerlink" href="#three-algebraic-walls" title="Permanent link">&para;</a></h2>
-<p>Classical fusion and tiling hit <strong>three hard walls</strong> on modern workloads.
-Parakeet organizes its higher-level algebraic rewrites into three matching
-categories:</p>
+<h2 id="three-algebraic-walls">Breaking algebraic barriers<a class="headerlink" href="#three-algebraic-walls" title="Permanent link">&para;</a></h2>
+<p>Classical fusion and tiling hit hard barriers on modern workloads. Parakeet
+organizes its higher-level algebraic rewrites by the mathematical structure they
+exploit:</p>
 <div class="pk-prim-grid">
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Associative Accumulator &amp; Tiling Rewrites</strong></div>
@@ -2411,7 +2413,7 @@ every law.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../primitives/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Operators &amp; tiling">
+          <a href="../primitives/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Index-space IR &amp; tiling">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2421,7 +2423,7 @@ every law.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Operators & tiling
+                Index-space IR & tiling
               </div>
             </div>
           </a>

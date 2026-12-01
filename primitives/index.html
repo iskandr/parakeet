@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/primitives/">
       
       
-        <link rel="prev" href="../benchmarks-archive/">
+        <link rel="prev" href="../internals/">
       
       
         <link rel="next" href="../algebra/">
@@ -27,7 +27,7 @@
     
     
       
-        <title>Operators & tiling - Parakeet</title>
+        <title>Index-space IR & tiling - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#operators-compilation-walkthrough" class="md-skip">
+        <a href="#index-space-ir-compilation-walkthrough" class="md-skip">
           Skip to content
         </a>
       
@@ -116,7 +116,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Operators & tiling
+              Index-space IR & tiling
             
           </span>
         </div>
@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="./" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1044,6 +1044,62 @@
                 
   
   
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
     
   
   
@@ -1063,7 +1119,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1081,7 +1137,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1182,12 +1238,12 @@
   <a href="#the-eight-operators" class="md-nav__link">
     <span class="md-ellipsis">
       
-        The eight operators: traversal, generation, and contours
+        The Index* operators: traversal, generation, and contours
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="The eight operators: traversal, generation, and contours">
+    <nav class="md-nav" aria-label="The Index* operators: traversal, generation, and contours">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1396,62 +1452,6 @@
     
   
     Rewrite rules catalog
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
   
 
     
@@ -1773,12 +1773,12 @@
   <a href="#the-eight-operators" class="md-nav__link">
     <span class="md-ellipsis">
       
-        The eight operators: traversal, generation, and contours
+        The Index* operators: traversal, generation, and contours
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="The eight operators: traversal, generation, and contours">
+    <nav class="md-nav" aria-label="The Index* operators: traversal, generation, and contours">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1978,7 +1978,7 @@
     
     
       <li class="md-path__item">
-        <a href="./" class="md-path__link">
+        <a href="../philosophy/" class="md-path__link">
           
   <span class="md-ellipsis">
     Compiler
@@ -2003,14 +2003,15 @@
   
 
 
-<h1 id="operators-compilation-walkthrough">Operators &amp; compilation walkthrough<a class="headerlink" href="#operators-compilation-walkthrough" title="Permanent link">&para;</a></h1>
-<p>How Parakeet lowers Python and NumPy into eight coordinate-driven <code>Index*</code>
-primitives, why that basis is minimal, and how real kernels compile end to end.</p>
+<h1 id="index-space-ir-compilation-walkthrough">Index-space IR &amp; compilation walkthrough<a class="headerlink" href="#index-space-ir-compilation-walkthrough" title="Permanent link">&para;</a></h1>
+<p>How Parakeet lowers Python, NumPy, and the user-facing <a href="../operators/"><code>par.*</code> operators</a>
+onto a small, coordinate-driven <code>Index*</code> IR core, and how real kernels compile
+end to end.</p>
 <p><strong>On this page:</strong>
 <a href="#why-compile-through-an-operator-algebra">Why an operator algebra</a> ·
 <a href="#what-the-index-prefix-means">What <code>Index</code> means</a> ·
 <a href="#why-this-set">The operator basis</a> ·
-<a href="#the-eight-operators">All eight operators</a> ·
+<a href="#the-eight-operators">Operators &amp; dependence contours</a> ·
 <a href="#worked-end-to-end-compilation-walkthroughs">Worked walkthroughs</a> ·
 <a href="#inspecting-your-own-functions">Inspecting your own functions</a></p>
 <h2 id="why-compile-through-an-operator-algebra">Why compile through an operator algebra?<a class="headerlink" href="#why-compile-through-an-operator-algebra" title="Permanent link">&para;</a></h2>
@@ -2055,18 +2056,24 @@ array expression into a <strong>coordinate-driven</strong> <code>Index*</code> p
 special cases.</p>
 <hr />
 <h2 id="why-this-set">A minimal, fundamental operator basis<a class="headerlink" href="#why-this-set" title="Permanent link">&para;</a></h2>
-<p>Parakeet's IR has <strong>six mathematically irreducible primitives</strong> that partition
-array computation by <strong>data-dependence topology</strong> and <strong>output cardinality</strong>,
-plus one <code>0/1</code> boolean shortcut (<code>IndexFilter</code>) and one optimizer-derived
-blocking schedule (<code>IndexTile</code>).</p>
+<p>The Python surface exposes many convenience operators (<code>par.map</code>, <code>par.imap</code>,
+<code>par.allpairs</code>, <code>par.outer_map</code>, <code>par.reduce</code>, <code>par.fold</code>, <code>par.scan</code>,
+<code>par.filter</code>, <code>par.flatmap</code>, <code>par.wavefront</code>, and more — see
+<a href="../operators/">Data-parallel operators</a>), plus NumPy and comprehensions.
+During elaboration, all of them indexify onto a compact internal <code>Index*</code> IR
+organized by <strong>data-dependence topology</strong> and <strong>output cardinality</strong>: a small
+core of irreducible dependence primitives (<code>IndexMap</code>, <code>IndexReduce</code>,
+<code>IndexScan</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>, <code>IndexExpand</code>), a <code>0/1</code> boolean
+compaction shortcut (<code>IndexFilter</code>), and an optimizer-derived blocking schedule
+(<code>IndexTile</code>).</p>
 <figure>
-  <img alt="Parakeet index-space operator basis: six irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule" src="../assets/diag-operator-basis.svg" />
+  <img alt="Parakeet index-space operator basis: irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule" src="../assets/diag-operator-basis.svg" />
 <br />
-<figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: six irreducible dependence patterns (green &amp; blue), the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code> (amber).</figcaption>
+<figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: irreducible dependence patterns (green &amp; blue), the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code> (amber).</figcaption>
 </figure>
 <h3 id="generality-ragged-inputs-and-tiling-at-a-glance">Generality, ragged inputs, and tiling at a glance<a class="headerlink" href="#generality-ragged-inputs-and-tiling-at-a-glance" title="Permanent link">&para;</a></h3>
 <p>Because Parakeet indexifies array expressions during elaboration, <strong>none of the
-eight operators take array operands directly</strong>. Each operator takes only an
+<code>Index*</code> IR operators take array operands directly</strong>. Each operator takes only an
 integer index box <code>shape</code> and a body that reads arbitrary <code>k</code> buffers (and
 ragged CSR slices <code>offsets[i]..offsets[i+1]</code>) via <code>Load(buf, addr)</code>. As a
 result, multi-input and ragged computations work inside every operator with no
@@ -2112,10 +2119,10 @@ special arity or ragged variants.</p>
 </tr>
 <tr>
 <td><a href="#wavefront"><code>IndexWavefront</code></a></td>
-<td>2-D <code>(m, n)</code> anti-diagonal DP, optional <code>band</code>, multi-field state</td>
+<td>N-D causal hyperplane DP, optional <code>band</code>, multi-field state</td>
 <td>Any <code>k</code> buffers</td>
-<td>Parallel along anti-diagonals in <code>O(m)</code> rolling rings (not yet 2-D cache-tiled)</td>
-<td><strong>Irreducible class (N-dimensional).</strong> Multi-axis causal DP (<code>(i-1,j)</code>, <code>(i,j-1)</code>, <code>(i-1,j-1)</code>)</td>
+<td>Parallel along causal hyperplanes in rolling ring storage</td>
+<td><strong>Irreducible class (N-dimensional).</strong> Multi-axis causal DP over affine predecessor offsets</td>
 </tr>
 <tr>
 <td><a href="#expand"><code>IndexExpand</code></a></td>
@@ -2190,7 +2197,7 @@ Parakeet keeps <code>IndexTile</code> explicit in the IR for two reasons:</p>
   monoidal or row-pipeline pattern.</li>
 </ul>
 <hr />
-<h2 id="the-eight-operators">The eight operators: traversal, generation, and contours<a class="headerlink" href="#the-eight-operators" title="Permanent link">&para;</a></h2>
+<h2 id="the-eight-operators">The <code>Index*</code> operators: traversal, generation, and contours<a class="headerlink" href="#the-eight-operators" title="Permanent link">&para;</a></h2>
 <h3 id="map">1. <code>IndexMap</code>: independent N-D grid<a class="headerlink" href="#map" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Dependence &amp; shape:</strong> <code>0</code> inter-cell dependencies; arbitrary N-D <code>1-to-1</code> output grid (all coordinates sit on wave <code>t = 0</code>).</li>
@@ -2395,9 +2402,9 @@ emits one guarded parallel reduction:</p>
 <a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">source</span><span class="p">)</span>  <span class="c1"># host C</span>
 <a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">kernels</span><span class="p">)</span>  <span class="c1"># CUDA or Metal kernels</span>
 </code></pre></div>
-<p><strong>Next:</strong> <a href="../algebra/">Algebraic optimization</a> explains the six mathematical identities
-that eliminate <code>O(N²)</code> memory, parallelize <code>O(T)</code> recurrences, and rematerialize
-gradients without quadratic tapes.</p>
+<p><strong>Next:</strong> <a href="../algebra/">Algebraic optimization</a> explains the algebraic rewrites
+that eliminate <code>O(N²)</code> memory, reorder contraction networks, parallelize <code>O(T)</code>
+recurrences, and rematerialize gradients without quadratic tapes.</p>
 
 
 
@@ -2433,7 +2440,7 @@ gradients without quadratic tapes.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../benchmarks-archive/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Earlier hardware baselines">
+          <a href="../internals/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Compiler pipeline">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2443,7 +2450,7 @@ gradients without quadratic tapes.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Earlier hardware baselines
+                Compiler pipeline
               </div>
             </div>
           </a>

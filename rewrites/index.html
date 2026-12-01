@@ -16,7 +16,7 @@
         <link rel="prev" href="../algebra/">
       
       
-        <link rel="next" href="../internals/">
+        <link rel="next" href="../api/">
       
       
         
@@ -310,7 +310,7 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="../primitives/" class="md-tabs__link">
+        <a href="../philosophy/" class="md-tabs__link">
           
   
   
@@ -1047,6 +1047,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../primitives/" class="md-nav__link">
         
   
@@ -1054,7 +1110,7 @@
   <span class="md-ellipsis">
     
   
-    Operators & tiling
+    Index-space IR & tiling
   
 
     
@@ -1271,62 +1327,6 @@
   
 </nav>
       
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../internals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Compiler pipeline
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & scope
-  
-
-    
-  </span>
-  
-  
-
-      </a>
     </li>
   
 
@@ -1712,7 +1712,7 @@
     
     
       <li class="md-path__item">
-        <a href="../primitives/" class="md-path__link">
+        <a href="../philosophy/" class="md-path__link">
           
   <span class="md-ellipsis">
     Compiler
@@ -1740,7 +1740,7 @@
 <h1 id="rewrite-rules-catalog">Rewrite rules catalog<a class="headerlink" href="#rewrite-rules-catalog" title="Permanent link">&para;</a></h1>
 <p>This reference maps each algebraic rewrite to its compiler pass. See
 <a href="../algebra/">Algebraic optimization</a> for the conceptual walkthrough and
-<a href="../algebra/#pass-order">why the 16 passes run in order</a>, and
+<a href="../algebra/#pass-order">why passes run in phase order</a>, and
 <a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
 for Parakeet's background.</p>
 <hr />
@@ -1749,7 +1749,7 @@ for Parakeet's background.</p>
 <li><strong>During <a href="../internals/#2-elaboration">elaboration</a>:</strong> array expressions stay
    <em>delayed</em> (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.</li>
-<li><strong>In the middle end:</strong> 16 passes in <code>parakeet.transforms.pipeline.PASSES</code>
+<li><strong>In the middle end:</strong> the passes in <code>parakeet.transforms.pipeline.PASSES</code>
    rewrite the emitted <a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a>
    (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>,
    <code>IndexScatter</code>, <code>IndexWavefront</code>) before loop lowering. Inspect what fired
@@ -1974,9 +1974,9 @@ general <code>par.map</code> bodies differentiate per element with thread-privat
 adjoints, and runtime <code>if c: A else: B</code> evaluates both pure branches and
 selects values and adjoints by <code>c</code>.</p>
 <hr />
-<p><strong>Next:</strong> <a href="../internals/">Compiler architecture</a> walks through specialization,
-elaboration, all 12 middle-end passes, lowered loop IR, and C/Metal/CUDA
-codegen.</p>
+<p><strong>Next:</strong> <a href="../supported/">Supported functions</a> lists the complete API and wrapper
+coverage, or return to <a href="../internals/">Compiler pipeline</a> for the end-to-end
+execution walkthrough.</p>
 
 
 
@@ -2029,13 +2029,13 @@ codegen.</p>
         
         
           
-          <a href="../internals/" class="md-footer__link md-footer__link--next" aria-label="Next: Compiler pipeline">
+          <a href="../api/" class="md-footer__link md-footer__link--next" aria-label="Next: API">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Compiler pipeline
+                API
               </div>
             </div>
             <div class="md-footer__button md-icon">
