@@ -236,7 +236,10 @@ class Specialization:
         input_das.append(da)
         ptr = da._addr if da is not None else arr.ctypes.data
         if stride_axes is not None:
-          low, high = _byte_bounds(arr)
+          if da is not None and getattr(da, "__parakeet_cuda_buffer__", False):
+            low, high = ptr, ptr + da._nbytes
+          else:
+            low, high = _byte_bounds(arr)
           itemsize = elt.itemsize
           ia += [low, high - low, (ptr - low) // itemsize, *arr.shape]
           ia += [arr.strides[ax] // itemsize for ax in stride_axes]
@@ -318,6 +321,8 @@ class Specialization:
           if promote_dev is not None and input_das is not None and input_das[ref] is not None:
             return input_das[ref]
           return keep
+        if promote_dev is not None and input_das is not None and hasattr(input_das[ref], "view_meta"):
+          return input_das[ref].view_meta(addr, shape, strides, elt.dtype)
         readonly = not keep.flags.writeable
       else:
         keep = None

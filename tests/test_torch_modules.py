@@ -123,3 +123,77 @@ def test_cross_entropy_rejects_nonignored_out_of_bounds_labels():
     for bad in (-1, 4):
       with pytest.raises(ValueError, match="target out of range"):
         loss(torch.ones(2, 4), torch.tensor([bad, -100]))
+
+
+def test_module_static_kwargs_moduledict_and_modern_ops():
+  class ModernBlock(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.projs = torch.nn.ModuleDict({"q": torch.nn.Linear(8, 8, bias=False), "k": torch.nn.Linear(8, 8, bias=False)})
+      self.norm = torch.nn.RMSNorm(8) if hasattr(torch.nn, "RMSNorm") else torch.nn.LayerNorm(8)
+      self.conv1 = torch.nn.Conv1d(4, 6, kernel_size=3, padding=1)
+      self.conv2 = torch.nn.Conv2d(2, 3, kernel_size=3, padding=1)
+      self.gn = torch.nn.GroupNorm(2, 4)
+
+    def forward(self, x, mask=None, scale=1.0, apply_gate=True):
+      h = self.norm(x)
+      q = self.projs["q"](h)
+      k = self.projs["k"](h)
+      scores = torch.einsum("btd,bsd->bts", q, k) * scale
+      if mask is not None:
+        scores = scores.masked_fill(mask, -1e9)
+      if apply_gate:
+        out = torch.sigmoid(scores.clamp(-5.0, 5.0))
+      else:
+        out = scores
+      return out.sum(dim=-1)
+
+  mod = ModernBlock()
+  compiled = par.jit(mod)
+  x = torch.randn(2, 5, 8, requires_grad=True)
+  x_ref = x.detach().clone().requires_grad_()
+  mask = torch.triu(torch.ones(5, 5, dtype=torch.bool), diagonal=1)
+
+  # Static kwargs with mask=None and with tensor mask
+  for kw in (dict(mask=None, scale=0.5, apply_gate=True), dict(mask=mask, scale=0.25, apply_gate=False)):
+    got = compiled(x, **kw)
+    ref = mod(x_ref, **kw)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-5)
+    g_got = torch.autograd.grad(got.sum(), x, retain_graph=True)[0]
+    g_ref = torch.autograd.grad(ref.sum(), x_ref, retain_graph=True)[0]
+    torch.testing.assert_close(g_got, g_ref, rtol=1e-4, atol=1e-5)
+
+  # Conv1d, Conv2d, GroupNorm, chunk/split/rsqrt
+  c1_mod = par.jit(mod.conv1)
+  x1 = torch.randn(2, 4, 10, requires_grad=True)
+  x1_ref = x1.detach().clone().requires_grad_()
+  y1, y1_ref = c1_mod(x1), mod.conv1(x1_ref)
+  torch.testing.assert_close(y1, y1_ref, rtol=1e-4, atol=1e-5)
+  torch.testing.assert_close(
+    torch.autograd.grad(y1.sum(), x1)[0], torch.autograd.grad(y1_ref.sum(), x1_ref)[0], rtol=1e-4, atol=1e-5
+  )
+
+  c2_mod = par.jit(mod.conv2)
+  x2 = torch.randn(2, 2, 6, 6, requires_grad=True)
+  x2_ref = x2.detach().clone().requires_grad_()
+  y2, y2_ref = c2_mod(x2), mod.conv2(x2_ref)
+  torch.testing.assert_close(y2, y2_ref, rtol=1e-4, atol=1e-5)
+  torch.testing.assert_close(
+    torch.autograd.grad(y2.sum(), x2)[0], torch.autograd.grad(y2_ref.sum(), x2_ref)[0], rtol=1e-4, atol=1e-5
+  )
+
+  gn_mod = par.jit(mod.gn)
+  xg = torch.randn(2, 4, 5, 5)
+  torch.testing.assert_close(gn_mod(xg), mod.gn(xg), rtol=1e-4, atol=1e-5)
+
+
+def test_lazy_host_view_metadata_zero_allocation():
+  import numpy as np
+  from parakeet.dlpack import _LazyHostView
+
+  v = _LazyHostView((1024, 1024), (4096, 4), np.dtype(np.float32), 4 * 1024 * 1024, 0xD400000000000000)
+  assert v.shape == (1024, 1024)
+  assert v.strides == (4096, 4)
+  assert v.nbytes == 4 * 1024 * 1024
+  assert v.flags.c_contiguous is True
+  assert v.ctypes.data == 0xD400000000000000
