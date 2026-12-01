@@ -52,10 +52,21 @@ SUITES: tuple[str, ...] = (
   "isovar",
   "cuda_compilers",
   "index_networks",
+  "segmented_normalization",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="nested_log_pool",
+    suite="segmented_normalization",
+    section=18,
+    title="Nested CSR log pooling and gradient",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("Two-level log pooling", "benchmarks/segmented_normalization.py", "pool"),),
+    comparator_sources=(SourceRef("Sorted JAX segment reductions", "benchmarks/segmented_normalization.py", "run"),),
+  ),
   BenchmarkSpec(
     id="index_order",
     suite="index_networks",

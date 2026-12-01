@@ -1083,3 +1083,11 @@ With four 1,024-square factors and a vector, the planner selects four matrix-vec
 | JAX jit (factored) | 0.172 | 0.525 | 0.127 | 0.073 |
 
 <!-- end measurements -->
+
+## 18. Nested CSR log pooling and gradient
+
+Both implementations take the same two offset arrays and packed scores. The timed call returns the pooled objective and the gradient of every input score. A float64 NumPy calculation supplies independent reference values.
+
+<!-- measurements segmented_normalization -->
+
+<!-- end measurements -->

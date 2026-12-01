@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.3
+
+Ragged values now support temperature-scaled segmented log-sum-exp, optional weights, and log-softmax with differentiated reductions. Nested pooling composes CSR offsets directly in the kernel.
+
 ## 1.28.2
 
 The compiler can move an independent pointwise recurrence into an outer lane map. Each lane retains its iterative state in registers, including when the initial state is a strided input view.
