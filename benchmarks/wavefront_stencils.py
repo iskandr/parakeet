@@ -47,6 +47,24 @@ def reference(x, boundary=0.25):
   return table[-1, -1, -1]
 
 
+def reference_gradient(shape):
+  # Differentiate the scalar recurrence in reverse lexicographic order, using
+  # a full float64 table independent of both compilers' rolling schedules.
+  cotangent = np.zeros(shape, dtype=np.float64)
+  cotangent[-1, -1, -1] = 1.0
+  for i in reversed(range(shape[0])):
+    for j in reversed(range(shape[1])):
+      for k in reversed(range(shape[2])):
+        g = cotangent[i, j, k]
+        if i:
+          cotangent[i - 1, j, k] += 0.3 * g
+        if j:
+          cotangent[i, j - 1, k] += 0.2 * g
+        if k >= 2:
+          cotangent[i, j, k - 2] += 0.1 * g
+  return 0.4 * cotangent
+
+
 def run(device, threads, repeats):
   import jax
   import jax.numpy as jnp
@@ -61,6 +79,11 @@ def run(device, threads, repeats):
 
   def check(value):
     np.testing.assert_allclose(float(value), expected, rtol=1e-5, atol=1e-6)
+
+  expected_grad = reference_gradient(x.shape)
+
+  def check_grad(value):
+    np.testing.assert_allclose(np.asarray(value), expected_grad, rtol=1e-5, atol=1e-8)
 
   cuda = device == "cuda"
   sync = None
@@ -98,6 +121,8 @@ def run(device, threads, repeats):
     pk_loops = time_parakeet(lambda: nested_sweep(inp), check)
     if "wf_ring" not in nested_sweep.specialize(inp).ir:
       raise AssertionError("nested stencil loops retained the full state table")
+    gradient = par.grad(sweep.fn)
+    pk_grad = time_parakeet(lambda: gradient(inp), check_grad)
     pk_jvp = time_parakeet(lambda: sweep_jvp(inp, dinp), check_pair)
 
   @jax.jit
@@ -126,8 +151,14 @@ def run(device, threads, repeats):
 
   direction = jax.block_until_ready(jax.device_put(dx, arg.device))
   alt_jvp = time_callable(lambda: jax.block_until_ready(directional(arg, direction)), repeats=repeats, check=check_pair)
+  transpose = jax.jit(jax.grad(alternative))
+  alt_grad = time_callable(lambda: jax.block_until_ready(transpose(arg)), repeats=repeats, check=check_grad)
   return {
     "workloads": {
+      "gradient_3d": {
+        "label": "3D causal stencil input gradient (48 × 64 × 80)",
+        "arms": {"Parakeet (checkpointed pullback)": pk_grad, "JAX jit (rolling hyperplane VJP)": alt_grad},
+      },
       "jvp_3d": {
         "label": "3D causal stencil value and directional derivative (48 × 64 × 80)",
         "arms": {"Parakeet": pk_jvp, "JAX jit (rolling hyperplane JVP)": alt_jvp},

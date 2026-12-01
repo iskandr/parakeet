@@ -193,3 +193,55 @@ def test_retain_materialized_or_periodic_tables():
   for f in (full, periodic):
     assert "wf_ring" not in f.specialize(x).ir
     np.testing.assert_allclose(f(x), f.fn(x))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("shape", [(4, 5, 6), (1, 3, 4), (3, 0, 5)])
+def test_checkpointed_wavefront_pullback(backend, shape, monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  def loss(x, b):
+    a, c = nonlinear_causal(x, b)
+    return 0.4 * a - 0.7 * c
+
+  rng = np.random.default_rng(7116)
+  x = rng.normal(size=shape)
+  dx = rng.normal(size=shape)
+  b, db = 0.31, -0.4
+  with par.options(backend=backend, device_threshold=1, verify=True):
+    f, eps = par.jit(loss), 1e-5
+    gx, gb = par.grad(loss, 0)(x, b), par.grad(loss, 1)(x, b)
+    plus, minus = f(x + eps * dx, b + eps * db), f(x - eps * dx, b - eps * db)
+    np.testing.assert_allclose(np.sum(gx * dx) + gb * db, (plus - minus) / (2 * eps), rtol=2e-5, atol=1e-8)
+
+
+def test_checkpointed_signed_normal_corner_and_repeated_capture():
+  @par.jit
+  def step_loss(x, b):
+    def update(p, c):
+      return np.tanh(x[c[0], 0] + b * p[0] + 0.4 * p[1])
+
+    return par.wavefront(update, x.shape, b, offsets=((0, -1), (1, 0)), normal=(2, -1))
+
+  rng = np.random.default_rng(7117)
+  x, direction = rng.normal(size=(2, 5, 8))
+  b, eps = 0.23, 1e-5
+  gx, gb = par.grad(step_loss.fn, 0)(x, b), par.grad(step_loss.fn, 1)(x, b)
+  plus = step_loss(x + eps * direction, b + eps)
+  minus = step_loss(x - eps * direction, b - eps)
+  np.testing.assert_allclose(np.sum(gx * direction) + gb, (plus - minus) / (2 * eps), rtol=2e-5)
+  assert np.all(gx[:, 1:] == 0)
+
+
+def test_dead_wavefront_cells_with_singular_local_derivative():
+  def loss(x):
+    def step(p, c):
+      return np.sqrt(x[c]) + 0.5 * p[0]
+
+    return par.wavefront(step, x.shape, 0.0, offsets=((1, 0),))
+
+  x = np.zeros((5, 4))
+  x[:, -1] = 4.0
+  expected = np.zeros_like(x)
+  expected[:, -1] = 0.25 * 0.5 ** np.arange(4, -1, -1)
+  np.testing.assert_allclose(par.grad(loss)(x), expected)
