@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.29.2
+
+- Measure native sequence, string-column and structure inputs alongside prepacked biological data on CUDA and CPU. Compare unitig mapping to a Numba implementation of the same scoring algorithm and verify all six outputs.
+- Preserve lexical scope when a map producer fuses into a branch, loop or reduction with local index variables.
+
 ## 1.29.1
 
 - Borrow sliced Awkward numeric and record buffers through two ragged levels. Accept native tokenizer encodings and explicit cumulative token boundaries.

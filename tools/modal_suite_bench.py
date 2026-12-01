@@ -31,6 +31,8 @@ gpu_image = (
   .pip_install(
     "numpy>=2.2",
     "cupy-cuda12x",
+    "biotite",
+    "numba",
     "torch",
     "faiss-gpu-cu12",
     "rdkit",

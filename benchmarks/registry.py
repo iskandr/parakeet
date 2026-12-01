@@ -419,15 +419,14 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     suite="bio",
     section=13,
     title="Bioinformatics k-mer indexing, FASTQ, and RNA-seq EM",
-    supports_gpu=False,
+    supports_gpu=True,
     supports_cpu=True,
-    cpu_only_reason="Ragged variable-length byte sequences and dynamic open-addressing k-mer hash tables run on CPU.",
     parakeet_sources=(
       SourceRef("stream_map_long_reads", "examples/patro_longread_rna.py", "stream_map_long_reads"),
       SourceRef("fastq_kmers / rnaseq_quant_kmer_em", "examples/bio_extended.py", "fastq_kmers_rolling"),
     ),
     comparator_sources=(
-      SourceRef("minimap2 / salmon / Biotite / Numba harness", "benchmarks/bio_head_to_head.py", "run_all"),
+      SourceRef("matched Numba scoring / salmon / Biotite harness", "benchmarks/bio_head_to_head.py", "run_all"),
     ),
   ),
   BenchmarkSpec(
