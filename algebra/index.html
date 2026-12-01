@@ -1980,25 +1980,26 @@ and state-space models.</p>
 <hr />
 <h2 id="pass-order">Why passes run in this exact order<a class="headerlink" href="#pass-order" title="Permanent link">&para;</a></h2>
 <p>Parakeet's middle end (<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py"><code>parakeet/transforms/pipeline.py</code></a>)
-runs 14 passes in three stages:</p>
+runs 15 passes in three stages:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a> 1. loop lift                  (expose maps, scatters and reductions)
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a> 2. dead code                  (cleanup)
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a> 3. normalize                  (canonicalize shapes, simplify trivial maps)
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a> 4. map distribution           (expose rectangular lane-private array producers)
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a> 5. vertical fusion            \
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a> 6. filter fusion               &gt; Stage 1: Classical fusion (1-to-1 / same-domain merging)
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a> 7. sibling fusion             /
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a> 8. contraction reassociation  \
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a> 9. monoidal tiling             \
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>10. row pipeline fusion          &gt; Stage 2: Algebraic barrier-breakers (associativity rewrites)
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>11. chunkwise scan              /
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>12. pairwise fold tiling       /
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>13. reduction interchange      \  Stage 3: Classical locality scheduling (cache &amp; GPU blocking)
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>14. tiling                     /
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a> 4. index network planning     (eliminate independent reduction axes early)
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a> 5. map distribution           (expose rectangular lane-private array producers)
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a> 6. vertical fusion            \
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a> 7. filter fusion               &gt; Stage 1: Classical fusion (1-to-1 / same-domain merging)
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a> 8. sibling fusion             /
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a> 9. contraction reassociation  \
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>10. monoidal tiling             \
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>11. row pipeline fusion          &gt; Stage 2: Algebraic barrier-breakers (associativity rewrites)
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>12. chunkwise scan              /
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>13. pairwise fold tiling       /
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>14. reduction interchange      \  Stage 3: Classical locality scheduling (cache &amp; GPU blocking)
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>15. tiling                     /
 </code></pre></div>
 <h3 id="why-monoidal-laws-differ-from-classical-fusion">Why monoidal laws differ from classical fusion<a class="headerlink" href="#why-monoidal-laws-differ-from-classical-fusion" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Classical fusion (passes 5–7)</strong> never changes <em>what</em> is computed logically.
+<li><strong>Classical fusion (passes 6–8)</strong> never changes <em>what</em> is computed logically.
   It only inlines a producer into a consumer when every output coordinate
   <code>(i, j)</code> depends on one known coordinate of the producer (<code>Map -&gt; Map</code>,
   <code>Map -&gt; Reduce</code>, <code>Filter -&gt; Reduce</code>, or sibling passes over the same grid).</li>
@@ -2006,7 +2007,7 @@ runs 14 passes in three stages:</p>
   before it can proceed: <code>softmax</code> needs <code>max(row)</code> before <code>exp(x - max)</code>, and
   needs <code>sum(exp)</code> before dividing and multiplying by <code>V</code>. Classical vertical
   fusion cannot fuse across that row-wide barrier.</li>
-<li><strong>Algebraic barrier-breakers (passes 8–12)</strong> use <strong>associativity</strong> to change
+<li><strong>Algebraic barrier-breakers (passes 9–13)</strong> use <strong>associativity</strong> to change
   the algorithm itself: reassociating <code>(A @ B) @ C</code> to <code>A @ (B @ C)</code>, replacing
   3-pass softmax + matmul with a single-pass rescaled monoid <code>(m, l, O)</code>,
   splitting serial recurrences into parallel affine chunks <code>(a2*a1, a2*b1 + b2)</code>,
@@ -2015,17 +2016,17 @@ runs 14 passes in three stages:</p>
 </ul>
 <h3 id="why-the-ordering-matters">Why the ordering matters<a class="headerlink" href="#why-the-ordering-matters" title="Permanent link">&para;</a></h3>
 <ol>
-<li><strong>Classical fusion runs first (passes 5–7):</strong> it collapses chains like
+<li><strong>Classical fusion runs first (passes 6–8):</strong> it collapses chains like
    <code>scale * (Q @ K.T) + mask</code> into one clean operator and merges sibling passes
    so Stage 2 sees canonical operator patterns instead of fragmented chains.</li>
-<li><strong>Contraction reassociation runs before monoidal tiling (pass 8 -&gt; 9):</strong>
+<li><strong>Contraction reassociation runs before monoidal tiling (pass 9 -&gt; 10):</strong>
    reassociating low-rank contractions (such as latent attention
    <code>Q @ (K_proj @ C_kv)</code>) shrinks dimensions <em>before</em> SRAM tiling picks tile
    shapes.</li>
-<li><strong>Algebraic barrier-breakers run before general tiling (passes 9–12 -&gt; 13–14):</strong>
+<li><strong>Algebraic barrier-breakers run before general tiling (passes 10–13 -&gt; 14–15):</strong>
    if general <code>tiling</code> ran first, it would eagerly tile <code>Q @ K.T</code> into a
    materialized <code>N × N</code> matrix and destroy single-pass SRAM fusion. Running
-   passes 9–12 first claims those multi-stage patterns; passes 13–14 then tile
+   passes 10–13 first claims those multi-stage patterns; passes 14–15 then tile
    whatever standard contractions and strided reductions remain.</li>
 </ol>
 <hr />

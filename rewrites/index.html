@@ -1186,6 +1186,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#ordering-distributive-reductions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordering distributive reductions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#distributing-a-rectangular-map" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1566,6 +1577,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#ordering-distributive-reductions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordering distributive reductions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#distributing-a-rectangular-map" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1696,7 +1718,7 @@
 <h1 id="rewrite-rules-catalog">Rewrite rules catalog<a class="headerlink" href="#rewrite-rules-catalog" title="Permanent link">&para;</a></h1>
 <p>This reference maps each algebraic rewrite to its compiler pass. See
 <a href="../algebra/">Algebraic optimization</a> for the conceptual walkthrough and
-<a href="../algebra/#pass-order">why the 14 passes run in order</a>, and
+<a href="../algebra/#pass-order">why the 15 passes run in order</a>, and
 <a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
 for Parakeet's background.</p>
 <hr />
@@ -1705,7 +1727,7 @@ for Parakeet's background.</p>
 <li><strong>During <a href="../internals/#2-elaboration">elaboration</a>:</strong> array expressions stay
    <em>delayed</em> (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.</li>
-<li><strong>In the middle end:</strong> 14 passes in <code>parakeet.transforms.pipeline.PASSES</code>
+<li><strong>In the middle end:</strong> 15 passes in <code>parakeet.transforms.pipeline.PASSES</code>
    rewrite the emitted <a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a>
    (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>,
    <code>IndexScatter</code>, <code>IndexWavefront</code>) before loop lowering. Inspect what fired
@@ -1716,6 +1738,21 @@ for Parakeet's background.</p>
 <h2 id="fusion">Fusion rules<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
 <p>See <a href="../algebra/#stage-1-classical-fusion-eliminating-temporaries">Algebraic optimization: Stage 1 fusion</a>
 for the memory-pass diagram.</p>
+<h3 id="ordering-distributive-reductions">Ordering distributive reductions<a class="headerlink" href="#ordering-distributive-reductions" title="Permanent link">&para;</a></h3>
+<p>For a pure map of reductions, the compiler identifies which free and reduced
+indices each factor reads. A partial result keeps an index only while another
+factor or the final output needs it. For example, in
+<code>any(A[i,j] &amp; B[j,k] &amp; C[k])</code>, the compiler can reduce <code>B[j,k] &amp; C[k]</code> over
+<code>k</code> once per <code>j</code>, then combine the result with each row of <code>A</code>. This rule also
+covers sum-product expressions with computed factors, integer min-max and
+max-min folds, and chains of singly consumed matrix products.</p>
+<p>The planner minimizes scalar iteration count and breaks ties by intermediate
+size. It searches all binary partitions through eight commuting factors and
+uses ordered interval dynamic programming for longer products and BLAS calls.
+Networks above 32 factors retain their original schedule. A specialization
+can serve other shapes that choose the same order. Empty dimensions retain
+the source schedule. The pass preserves shape checks and shared results.
+Disable it with <code>skip_transforms=("index network planning",)</code>.</p>
 <h3 id="distributing-a-rectangular-map">Distributing a rectangular map<a class="headerlink" href="#distributing-a-rectangular-map" title="Permanent link">&para;</a></h3>
 <p>An independent map can contain several operations on a private array of length
 <code>K</code>. For a lane <code>i</code>, the compiler expresses element <code>j</code> at the flat index
