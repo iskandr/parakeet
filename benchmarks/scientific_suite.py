@@ -858,6 +858,7 @@ def run_gpu(repeats: int = 11) -> dict:
     try:
       arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
     except Exception as exc:  # noqa: BLE001
+      arms[name] = {"error": f"{type(exc).__name__}: {exc}"}
       print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)
 
   torch = None
@@ -1232,7 +1233,8 @@ def main():
   print(f"\nMachine: {report['machine']} | device={args.device} | Parakeet {report['parakeet']}\n")
   for _key, w in report["workloads"].items():
     print(f"=== {w['label']} ===")
-    for name, st in sorted(w["arms"].items(), key=lambda kv: kv[1]["median_ms"]):
+    timings = [(name, st) for name, st in w["arms"].items() if "median_ms" in st]
+    for name, st in sorted(timings, key=lambda kv: kv[1]["median_ms"]):
       print(f"  {name:32s}: median={st['median_ms']:8.3f} ms   IQR={st['iqr_ms']:6.3f} ms")
   if args.json:
     p = pathlib.Path(args.json)

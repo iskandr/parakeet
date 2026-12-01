@@ -217,6 +217,6 @@ for papers, talks, and lineage.
 |---|---|---|
 | **[Guide](quickstart.md)** (how to use Parakeet) | Quickstart, Python subset &amp; OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, porting guide, GPUs, tuning, debugging | [Quickstart](quickstart.md) · [Porting code](porting.md) · [Python subset &amp; OOP](language.md) |
 | **[Examples](gallery.md)** | Multi-style kernel gallery, nanoGPT training, bioinformatics &amp; structural biology, diverse algorithms | [Kernel gallery](gallery.md) · [Train nanoGPT](gallery/nanogpt.md) · [Bioinformatics](bioinformatics.md) |
-| **[Benchmarks](release-benchmarks.md)** | Per-problem GPU vs. CPU benchmarks (NVIDIA A100, 32-core CPU, 24-core EPYC, M1 Pro) and compile-vs-runtime Pareto charts | [Release benchmarks](release-benchmarks.md) |
+| **[Benchmarks](release-benchmarks.md)** | Release timings, first-call measurements and raw samples on NVIDIA A100 and 32-core CPU | [Release benchmarks](release-benchmarks.md) |
 | **[Compiler](primitives.md)** | 8-operator IR &amp; tiling, algebraic optimizations, rewrite catalog, 12-pass pipeline, design scope | [Operators &amp; tiling](primitives.md) · [Algebraic optimization](algebra.md) · [Compiler pipeline](internals.md) |
 | **[Reference](api.md)** | Public API, supported NumPy/SciPy/pandas functions, config options, migration, changelog | [API](api.md) · [Supported functions](supported.md) · [Changelog](changelog.md) |

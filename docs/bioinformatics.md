@@ -190,13 +190,10 @@ compiles all three core stages across all somatic variants in parallel:
    through a compiled 64-entry NCBI genetic code table (`CODON_LUT`), and stops
    at the first in-frame stop codon.
 
-On 2,000 somatic variants × 50 RNA-seq reads (100,000 reads, 75 bp, 32-core
-CPU), Parakeet completes all three stages in **4.09 ms** (cold compile `1.32 s`),
-running `2.4×` faster than parallel Numba (`9.87 ms`, cold compile `10.80 s`),
-`387×` faster than the matching pure-Python reference (`1,583 ms`), and
-`2,464×` faster than `openvax/isovar`'s Python `VariantSequenceCreator`
-(`10,077 ms`, which performs exhaustive multi-branch graph assembly over
-pre-partitioned `AlleleRead`s). See [Bioinformatics benchmarks](release-benchmarks.md#bioinformatics-and-structural-biology-32-core-cpu).
+The release benchmark measures partitioning, assembly and translation on 2,000
+synthetic loci with 50 reads each (100,000 reads of 75 bases). It includes the
+32-thread and single-threaded Parakeet implementations, Numba, pure Python,
+and upstream Isovar. [Timings and comparison methods](release-benchmarks.md#bioinformatics-and-structural-biology-32-core-cpu).
 
 ```python
 --8<-- "examples/isovar_assembly.py:isovar_translate"

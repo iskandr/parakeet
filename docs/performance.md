@@ -3,10 +3,8 @@
 !!! tip "Cross-library benchmarks"
     For head-to-head comparisons against PyTorch, `torch.compile`, JAX, Numba,
     CuPy, Faiss, PyKeOps, XGBoost, LightGBM, RDKit, Biopython, `parasail`,
-    `rapidfuzz`, and `edlib` on NVIDIA A100, 32-core CPU, NVIDIA L4, and Apple
-    M1 Pro (including cold compile times), see
-    [Benchmarks](release-benchmarks.md). This page explains *when* Parakeet
-    wins or loses and how to tune your code.
+    `rapidfuzz`, and `edlib`, see the [v1.27.0 A100 and 32-core CPU results](release-benchmarks.md).
+    Results from earlier hardware are in the [benchmark archive](benchmarks-archive.md).
 
 ## Where Parakeet wins vs. where it doesn't
 
@@ -17,44 +15,50 @@
 | Algorithms that would otherwise need a Python loop (stencils, Julia set, DP, bit-parallel bio kernels) | Tiny inputs (~10–100 elements), where native call marshalling outweighs work |
 | Multi-core CPU scaling & GIL-free concurrency | Memory-bound GPU loops that copy host arrays back and forth on every call (use `par.to_device`) |
 
-## CPU micro-benchmarks (Apple M1 Pro, 10 cores, `float64`)
+## CPU microbenchmarks
 
-Measured via `python benchmarks/run.py` (best of 5, compilation excluded; `×` is
-speedup over NumPy):
+The v1.27.0 CPU run uses float64 inputs. Native backends report the best of
+five warmed calls. The NumPy column reports the best of two calls.
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/run.py).
 
-| Benchmark | NumPy | `backend="c"` (1T) | `backend="multicore"` (10T) |
+<!-- CPU microbenchmarks -->
+
+| Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| `np.tanh(x * a) + b` (4M) | 14.5 ms | 24.8 ms (0.6×) | **3.5 ms (4.2×)** |
-| Euclidean norm (4M) | 3.4 ms | 1.1 ms (3.1×) | **0.65 ms (5.3×)** |
-| Arc distance (4M) | 174 ms | 174 ms (1.0×) | **23.3 ms (7.5×)** |
-| Rosenbrock derivative (4M) | 11.4 ms | 8.7 ms (1.3×) | **0.72 ms (16×)** |
-| Harris corner response (2000²) | 19.4 ms | 4.0 ms (4.9×) | **1.1 ms (17×)** |
-| Diffusion stencil, 20 steps (1000²) | 54.5 ms | 24.5 ms (2.2×) | **6.3 ms (8.6×)** |
-| All-pairs distances (40k × 64 × 32) | 103 ms | 11.1 ms (9.2×) | **1.6 ms (66×)** |
-| 3×3 convolution (2000²) | 21.2 ms | 9.1 ms (2.3×) | **1.4 ms (15×)** |
-| Julia set (1000²) | 402 ms | 47.2 ms (8.5×) | **6.1 ms (66×)** |
-| Matrix product (300², `blas=False`) | **0.16 ms** | 4.1 ms | 0.72 ms |
+| tanh_rescale | 67.58 | 51.22 | 5.47 |
+| euclidean_norm | 8.86 | 2.39 | 1.70 |
+| arc_distance | 321.96 | 309.30 | 13.30 |
+| rosenbrock_derivative | 48.34 | 15.56 | 2.02 |
+| harris | 70.35 | 7.75 | 1.90 |
+| diffuse (20 steps) | 76.43 | 33.72 | 24.32 |
+| allpairs_distances | 307.90 | 13.54 | 1.45 |
+| convolution_3x3 | 38.29 | 22.26 | 2.67 |
+| julia set | 417.62 | 59.06 | 2.66 |
+| matmult 300x300 | 0.49 | 0.49 | 0.51 |
+| sum_loop | — | 1.15 | 1.06 |
+| growcut 64x64 | — | 4.56 | 0.71 |
 
-## Compute-bound vs. transfer-bound on GPUs
+<!-- end CPU microbenchmarks -->
 
-GPUs win decisively when arithmetic intensity is high (many FLOPs per byte
-loaded) or when arrays stay resident across iterations via `par.to_device`.
-Measured with `python benchmarks/gpu_showcase.py` on an NVIDIA A100 (12 CPU
-threads, `float32`, identical Python source):
+## Compute-bound and transfer-bound GPU workloads
 
-| Kernel | Size | NumPy | 1 core | 12 threads | A100 | A100 vs 12T |
-|---|---|---:|---:|---:|---:|---:|
-| N-body forces | 16,384 bodies | – | 1,393 ms | 238 ms | **7.5 ms** | **32×** |
-| K-means assignment | 2M × 256 × 16 | 2,247 ms | 9,551 ms | 1,913 ms | **75.8 ms** | **25×** |
-| Heat equation, 200 steps | 2048² | 7,821 ms | 4,532 ms | 370 ms | **118 ms** | **3.1×** |
-| Black-Scholes | 20M options | 625 ms | 1,746 ms | 227 ms | **111 ms** | **2.0×** |
-| Julia set | 4096² | – | 1,425 ms | 155 ms | **95.5 ms** | **1.6×** |
+These float32 workloads compare the same Python source on an A100 and a
+separate 32-core CPU worker. The GPU and multicore columns report the best
+of two warmed calls. NumPy and single-core C use one timed call. A100 timings
+include transfers for host-array arguments.
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/gpu_showcase.py).
 
-N-body and k-means do thousands of operations per output element (186× faster
-than 1 core on n-body). Heat equation runs 600 kernels on device-resident grids
-with zero intermediate host copies (down from 1.4 s before residency).
-Black-Scholes is mostly PCIe transfer (240 MB in, 80 MB out); passing
-`par.to_device` inputs removes that bus bottleneck across repeated calls.
+<!-- GPU showcase -->
+
+| Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
+|---|---:|---:|---:|---:|
+| Black-Scholes · 20,000,000 options | 499.52 | 1,134.41 | 41.90 | 52.45 |
+| Julia set · 4096 x 4096 | — | 989.64 | 40.88 | 40.32 |
+| n-body forces · 16,384 bodies | — | 1,004.03 | 30.89 | 7.03 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,091.70 | 5,119.25 | 201.23 | 49.71 |
+| heat equation · 2048², 200 steps | 5,028.28 | 1,535.66 | 586.76 | 60.61 |
+
+<!-- end GPU showcase -->
 
 ## Cache and register tiling {#tiling}
 
@@ -64,13 +68,17 @@ thrashing L1/L2 cache. Parakeet automatically tiles the inner dimension to fit
 `config.tile_bytes` (default half of per-core L2) and jams `2×4` register
 micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).
 
-`a @ b` on `1024 × 1024` `float64` (Apple M1 Max, `config.blas = False`):
+For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured the best of five warmed calls. Parakeet used `blas=False` for both schedules.
 
-| Schedule | 1 core | All cores |
+<!-- CPU tiling -->
+
+| Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled (`tiling=False`) | 190 ms | 43 ms |
-| Tiled (default) | **92 ms** | **13 ms** |
-| NumPy (Accelerate BLAS, `blas=True`) | N/A | 4.5 ms |
+| Untiled | 260.18 | 13.33 |
+| Tiled | 108.34 | 6.66 |
+| NumPy BLAS | — | 6.59 |
+
+<!-- end CPU tiling -->
 
 Disable tiling with `@par.jit(tiling=False)` or `par.config.tiling = False`. On
 CPU, standalone float `a @ b` calls NumPy's BLAS directly by default

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import parakeet as par
 from examples.bio_extended import (
@@ -69,6 +70,17 @@ def test_contact_map_all_styles_and_empty():
   for fn in (contact_map_comp, contact_map_cell_list, contact_map_loop):
     es, ed = fn(empty_pts, 8.0)
     assert len(es) == 0 and len(ed) == 0
+
+
+def test_contact_benchmark_validates_both_edge_representations():
+  from benchmarks.bio_head_to_head import assert_contact_edges
+
+  reference = np.array([0, 1]), np.array([1, 2])
+  offsets = np.array([0, 1, 3, 4])
+  assert_contact_edges(reference, reference, 3)
+  assert_contact_edges(par.RaggedArray(np.array([1, 0, 2, 1]), offsets), reference, 3)
+  with pytest.raises(AssertionError):
+    assert_contact_edges(par.RaggedArray(np.array([2, 0, 2, 1]), offsets), reference, 3)
 
 
 def test_fastq_filter_and_canonical_kmers_all_styles():

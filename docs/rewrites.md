@@ -2,7 +2,7 @@
 
 This reference maps each algebraic rewrite to its compiler pass. See
 [Algebraic optimization](algebra.md) for the conceptual walkthrough and
-[why the 12 passes run in order](algebra.md#pass-order), and
+[why the 14 passes run in order](algebra.md#pass-order), and
 [Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
 for Parakeet's background.
 
@@ -13,7 +13,7 @@ for Parakeet's background.
 1. **During [elaboration](internals.md#2-elaboration):** array expressions stay
    *delayed* (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.
-2. **In the middle end:** 12 passes in `parakeet.transforms.pipeline.PASSES`
+2. **In the middle end:** 14 passes in `parakeet.transforms.pipeline.PASSES`
    rewrite the emitted [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
    (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexExpand`,
    `IndexScatter`, `IndexWavefront`) before loop lowering. Inspect what fired
@@ -26,6 +26,20 @@ for Parakeet's background.
 
 See [Algebraic optimization: Stage 1 fusion](algebra.md#stage-1-classical-fusion-eliminating-temporaries)
 for the memory-pass diagram.
+
+### Distributing a rectangular map
+
+An independent map can contain several operations on a private array of length
+`K`. For a lane `i`, the compiler expresses element `j` at the flat index
+`i * K + j` and exposes each producer and consumer as a separate map. A scalar
+reduction result that crosses between maps needs one element per lane. Fusion
+can then consume the intermediate arrays and choose a streaming tile.
+
+The GPU pass requires a lane-invariant allocation size and preserves zero-trip
+shape checks. It commits the transformation when fusion removes the expanded
+arrays or proves the surviving ones have the same element count as an output.
+The same rule applies to comprehensions and nested `par.map` calls after
+lowering to the operator IR.
 
 ### Producer-consumer (vertical) fusion
 

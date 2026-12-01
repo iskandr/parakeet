@@ -34,26 +34,28 @@ and state-space models.
 ## Why passes run in this exact order {#pass-order}
 
 Parakeet's middle end ([`parakeet/transforms/pipeline.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py))
-runs 12 passes in three stages:
+runs 14 passes in three stages:
 
 ```text
- 1. dead code                  (cleanup)
- 2. normalize                  (canonicalize shapes, simplify trivial maps)
- 3. vertical fusion            \
- 4. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
- 5. sibling fusion             /
- 6. contraction reassociation  \
- 7. monoidal tiling             \
- 8. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
- 9. chunkwise scan              /
-10. pairwise fold tiling       /
-11. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
-12. tiling                     /
+ 1. loop lift                  (expose maps, scatters and reductions)
+ 2. dead code                  (cleanup)
+ 3. normalize                  (canonicalize shapes, simplify trivial maps)
+ 4. map distribution           (expose rectangular lane-private array producers)
+ 5. vertical fusion            \
+ 6. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
+ 7. sibling fusion             /
+ 8. contraction reassociation  \
+ 9. monoidal tiling             \
+10. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
+11. chunkwise scan              /
+12. pairwise fold tiling       /
+13. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
+14. tiling                     /
 ```
 
 ### Why monoidal laws differ from classical fusion
 
-* **Classical fusion (passes 3–5)** never changes *what* is computed logically.
+* **Classical fusion (passes 5–7)** never changes *what* is computed logically.
   It only inlines a producer into a consumer when every output coordinate
   `(i, j)` depends on one known coordinate of the producer (`Map -> Map`,
   `Map -> Reduce`, `Filter -> Reduce`, or sibling passes over the same grid).
@@ -61,7 +63,7 @@ runs 12 passes in three stages:
   before it can proceed: `softmax` needs `max(row)` before `exp(x - max)`, and
   needs `sum(exp)` before dividing and multiplying by `V`. Classical vertical
   fusion cannot fuse across that row-wide barrier.
-* **Algebraic barrier-breakers (passes 6–10)** use **associativity** to change
+* **Algebraic barrier-breakers (passes 8–12)** use **associativity** to change
   the algorithm itself: reassociating `(A @ B) @ C` to `A @ (B @ C)`, replacing
   3-pass softmax + matmul with a single-pass rescaled monoid `(m, l, O)`,
   splitting serial recurrences into parallel affine chunks `(a2*a1, a2*b1 + b2)`,
@@ -70,17 +72,17 @@ runs 12 passes in three stages:
 
 ### Why the ordering matters
 
-1. **Classical fusion runs first (passes 3–5):** it collapses chains like
+1. **Classical fusion runs first (passes 5–7):** it collapses chains like
    `scale * (Q @ K.T) + mask` into one clean operator and merges sibling passes
    so Stage 2 sees canonical operator patterns instead of fragmented chains.
-2. **Contraction reassociation runs before monoidal tiling (pass 6 -> 7):**
+2. **Contraction reassociation runs before monoidal tiling (pass 8 -> 9):**
    reassociating low-rank contractions (such as latent attention
    `Q @ (K_proj @ C_kv)`) shrinks dimensions *before* SRAM tiling picks tile
    shapes.
-3. **Algebraic barrier-breakers run before general tiling (passes 7–10 -> 11–12):**
+3. **Algebraic barrier-breakers run before general tiling (passes 9–12 -> 13–14):**
    if general `tiling` ran first, it would eagerly tile `Q @ K.T` into a
    materialized `N × N` matrix and destroy single-pass SRAM fusion. Running
-   passes 7–10 first claims those multi-stage patterns; passes 11–12 then tile
+   passes 9–12 first claims those multi-stage patterns; passes 13–14 then tile
    whatever standard contractions and strided reductions remain.
 
 ---

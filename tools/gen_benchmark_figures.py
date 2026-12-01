@@ -1,4 +1,7 @@
-"""Generate reproducible, single-panel SVG benchmark figures at native content width.
+"""Generate benchmark figures from the committed measurements.
+
+The command refreshes the release report and its charts. The generate_all()
+function below is also available for rendering the historical datasets.
 
 Reads raw timing samples from ``docs/assets/colab-l4-0dcb7d5.json``,
 ``docs/assets/colab-l4-nanogpt.json``, and ``docs/assets/bio-benchmarks-m1pro.json``
@@ -2044,6 +2047,7 @@ def _make_compiler_two_panel_svg(
   subtitle: str,
   footer: str,
   rows: list[tuple[str, float, list[float], str, bool]],
+  first_call_label: str = "Cold compile time (s)",
 ) -> str:
   """Render a two-panel side-by-side bar chart separating Cold Compile Time (s) from Warmed Runtime (ms)."""
   w = 780
@@ -2077,7 +2081,7 @@ def _make_compiler_two_panel_svg(
     f'<text x="20" y="28" font-family="{FONT}" font-size="16" font-weight="700" fill="{TEXT}">{_esc(title)}</text>',
     f'<text x="20" y="48" font-family="{FONT}" font-size="12.5" fill="{MUTED}">{_esc(subtitle)}</text>',
     f'<text x="{x_left + panel_w / 2:.1f}" y="76" text-anchor="middle" font-family="{FONT}" '
-    f'font-size="12.5" font-weight="700" fill="{TEXT}">Cold Compile Time (seconds, lower is faster)</text>',
+    f'font-size="12.5" font-weight="700" fill="{TEXT}">{_esc(first_call_label)}</text>',
     f'<text x="{x_right + panel_w / 2:.1f}" y="76" text-anchor="middle" font-family="{FONT}" '
     f'font-size="12.5" font-weight="700" fill="{TEXT}">Warmed Step Runtime (ms, lower is faster)</text>',
     f'<rect x="{x_left:.1f}" y="{y0:.1f}" width="{panel_w:.1f}" height="{plot_h:.1f}" rx="5" fill="#fafbfc" stroke="{GRID}"/>',
@@ -2117,7 +2121,7 @@ def _make_compiler_two_panel_svg(
     )
     out.append(
       f'<text x="{x_left + panel_w + 6:.1f}" y="{cy + 4.5:.1f}" font-family="{MONO}" '
-      f'font-size="11.8" font-weight="{weight}" fill="{lfill}">{comp_s:.1f} s</text>'
+      f'font-size="11.8" font-weight="{weight}" fill="{lfill}">{comp_s:.3g} s</text>'
     )
     # Right panel: warmed runtime (ms) + replicate dots
     wr = _w_right(med_ms)
@@ -3030,7 +3034,7 @@ def _clean_suite_method_label(method: str) -> str:
     "keops": "PyKeOps",
     "cupy": "CuPy",
     "numpy": "NumPy",
-    "numba": "Numba (parallel)",
+    "numba": "Numba (serial)",
     "numba-par": "Numba (parallel)",
     "numba-parallel": "Numba (parallel)",
     "scipy-cdist": "SciPy (cdist)",
@@ -3746,5 +3750,9 @@ def generate_all(
 
 
 if __name__ == "__main__":
-  for p in generate_all():
-    print(f"wrote {p}")
+  import sys
+
+  sys.path.insert(0, str(ROOT))
+  from tools.render_release_benchmarks import main
+
+  main()

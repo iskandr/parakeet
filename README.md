@@ -205,35 +205,13 @@ Python loops replace vectorization. Hand-tuned libraries (`Faiss`, `cuDNN SDPA`,
 `torch.compile`) still lead on many workloads; every benchmark reports both
 where Parakeet leads and where other tools are faster.
 
-![Large-scale exact 1-NN search latency on NVIDIA A100](docs/assets/bench-1nn-large-a100.svg)
+![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-### Summary (NVIDIA A100-SXM4-40GB, 32-core CPU, & 24-core Colab EPYC)
-
-Warmed medians from committed raw JSON files
-([`colab-a100-large.json`](docs/assets/colab-a100-large.json),
-[`colab-a100-nanogpt.json`](docs/assets/colab-a100-nanogpt.json),
-[`modal-cpu32-release.json`](docs/assets/modal-cpu32-release.json),
-[`modal-cpu32-scientific.json`](docs/assets/modal-cpu32-scientific.json),
-[`modal-cpu32-bio.json`](docs/assets/modal-cpu32-bio.json),
-[`colab-epyc24-pandas.json`](docs/assets/colab-epyc24-pandas.json)); fastest
-valid time per row is in bold:
-
-| Workload | Fastest baseline | Parakeet (best style) | Notes |
-|---|---:|---:|---|
-| Exact 1-NN, A100 (`16,384 × 65,536 × 32`) | **`torch.compile(cdist)` 6.73 ms** / Faiss `8.16 ms` | 13.90 ms | Parakeet beats PyKeOps (`17.6`), `torch.compile(bcast)` (`33.0`), JAX (`64.9`); CuPy OOMs (`137 GB`) |
-| Gaussian RBF, A100 (`16,384 × 65,536 × 32`) | **PyKeOps 21.79 ms** | 28.85 ms | Parakeet beats `torch.compile(bcast)` (`42.6`), PyTorch `cdist` (`46.3`), JAX (`73.5`); CuPy OOMs |
-| Causal attention, A100 (`4 × 16 × 4,096 × 64`) | **PyTorch SDPA 6.59 ms** / JAX `14.89 ms` | 23.54 ms | Parakeet skips `8.6 GB` score buffer and beats CuPy (`63.0 ms`), behind cuDNN SDPA & JAX |
-| nanoGPT step, A100 (`L=2` / `L=4`, TF32) | **JAX `jit` 1.72 / 6.05 ms** / `torch.compile` `3.68 / 6.16 ms` | 5.03 / 13.93 ms | Zero cuBLAS; faster than PyTorch eager (`9.30 / 17.82 ms`), slower than JAX & `torch.compile` |
-| Gaussian RBF, 32-core CPU (`1,024 × 4,096 × 32`) | Numba parallel `3.96 ms` / PyKeOps `4.23 ms` | **2.93 ms** | Parakeet leads all comparators (SciPy `71.9`, NumPy `261.5 ms`) |
-| Scientific suite, 32-core CPU (6 kernels) | **Numba leads 4/6** (BS `3.50`, N-body `2.18`, Jacobi `2.14`, K-means `10.69 ms`) | **Parakeet leads 2/6** (Mandelbrot **4.33**, EMA **17.66 ms**) | Parakeet compiles 1.6-6.0× faster than Numba and runs 10-350× faster than NumPy |
-| Bioinformatics, 32-core CPU (6 kernels) | **Numba leads 4/6** (Myers `0.273`, Gotoh `0.762`, Tanimoto `2.37`, pileup `9.53 ms`) | **Kabsch 1.33 ms**, RNA pseudoalign **1.64 ms** | Faster than `rapidfuzz`, `edlib`, `parasail`, `RDKit`, `Biotite`, and PyTorch SVD |
-| Tabular / pandas, 24-core Colab EPYC | Eager pandas: GroupBy `15.9`, Join `15.3`, Time-series `45.6 ms` | **GroupBy 2.05 / 7.97**, **Join 9.17**, **TS 3.32 ms** | Dense (`2.05 ms`) & dynamic (`7.97 ms`) GroupBy; 13.7× faster on rolling + EWM time series |
-
-See the full [**Benchmarks report**](https://rubinsteyn.com/parakeet/release-benchmarks/)
-for all single-panel charts, cold compile-time comparisons, CUDA backend
-comparisons (`nvrtc` vs. `nvcc -O3` vs. direct PTX), and raw JSON downloads,
-and see the [**Performance guide**](https://rubinsteyn.com/parakeet/performance/)
-for local CPU micro-benchmarks and tuning tips.
+The v1.27.0 release report includes warmed timings, first-call costs, and individual
+measurements for every suite on the NVIDIA A100 and 32-core CPU tiers. It also
+covers CPU-only workloads and compares direct PTX, NVRTC and nvcc for nanoGPT.
+[Benchmarks report](https://rubinsteyn.com/parakeet/release-benchmarks/) ·
+[Performance guide](https://rubinsteyn.com/parakeet/performance/).
 
 
 More information
