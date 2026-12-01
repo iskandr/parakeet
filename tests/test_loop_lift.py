@@ -378,7 +378,7 @@ def test_negative_dependences_stay_sequential_and_exact():
     np.testing.assert_allclose(find_first_gt(x, 3.5), np.array([1.0, 2.0, 3.0, 0.0, 0.0, 0.0]), rtol=1e-12)
 
     # Overlapping views of the SAME underlying array: must NOT parallelize across i!
-    buf = np.arange(8, dtype=np.float64)
+    buf = np.zeros(8, dtype=np.float64)
     copy_shifted(buf[1:], buf[:-1])
     np.testing.assert_allclose(buf, np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), rtol=1e-12)
 
@@ -388,11 +388,14 @@ def test_negative_dependences_stay_sequential_and_exact():
     (shift_inplace, (x.copy(),)),
     (last_write_wins, (idx, vals, 3)),
     (find_first_gt, (x, 3.5)),
-    (copy_shifted, (np.zeros(4), np.zeros(4))),
+    (copy_shifted, (buf[1:], buf[:-1])),
   ):
     st = _trace_operator_counts(par.jit(fn.fn), *args)
     assert st["loop lift"].get("IndexMap(par=True)", 0) == 0, f"{fn.fn.__name__} was unsafely lifted to DOALL!"
     assert st["loop lift"].get("IndexScatter(par=True)", 0) == 0, f"{fn.fn.__name__} was unsafely lifted to Scatter!"
+
+  separate = _trace_operator_counts(par.jit(copy_shifted.fn), np.zeros(7), np.zeros(7))
+  assert separate["loop lift"].get("IndexMap(par=True)", 0) == 1
 
 
 def test_lifted_loops_run_on_strict_cuda_simulator(tmp_path):

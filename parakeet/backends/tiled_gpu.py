@@ -1369,17 +1369,33 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     lines.append(f"  __shared__ {ct} partial{i}[{threads}];")
   lines.append("  if (live) {")
   em.block(plan.before, lines, 2)
-  # Iterate tensor axes directly. Every warp reads adjacent retained columns.
-  # Partition the innermost reduction axis across blocks and lanes.
-  for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
-    inner = axis == len(red.index) - 1
-    begin = f"(blockIdx.x % {plan.partitions}) * {threads // cols} + tid / {cols}" if inner else "0"
-    step = threads // cols * plan.partitions if inner else 1
-    pad = "  " * (2 + axis)
+  if plan.partitions > 1:
+    # Linearize the entire fold so short inner axes do not strand blocks.
+    dims = [em.expr(size) for size in red.shape]
+    count = " * ".join(f"({size})" for size in dims)
+    group = threads // cols
     lines.append(
-      f"{pad}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+      f"    for (long long flat = (blockIdx.x % {plan.partitions}) * {group} + tid / {cols}; "
+      f"flat < {count}; flat += {group * plan.partitions}) {{"
     )
-  indent = 2 + len(red.index)
+    lines.append("      long long coord = flat;")
+    for axis in reversed(range(1, len(red.index))):
+      # A zero dimension skips the loop. Use a nonzero divisor even in dead code.
+      stride = f"(({dims[axis]}) > 0 ? ({dims[axis]}) : 1LL)"
+      lines.append(f"      const long long {red.index[axis].name} = coord % {stride};")
+      lines.append(f"      coord /= {stride};")
+    lines.append(f"      const long long {red.index[0].name} = coord;")
+    indent = 3
+  else:
+    for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
+      inner = axis == len(red.index) - 1
+      begin = f"tid / {cols}" if inner else "0"
+      step = threads // cols if inner else 1
+      pad = "  " * (2 + axis)
+      lines.append(
+        f"{pad}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+      )
+    indent = 2 + len(red.index)
   pad = "  " * indent
   _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
   em.block(red.body, lines, indent)

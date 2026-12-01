@@ -403,6 +403,7 @@ def bench_parakeet(
     sync()
 
     dev = par.api.get_backend("cuda").device() if backend == "cuda" else None
+    lt_start = dev.lt_calls if dev is not None else 0
     before = (dev.uploads, dev.downloads, dev.launches, dev.vendor_calls) if dev is not None else None
 
     times_ms = []
@@ -423,11 +424,13 @@ def bench_parakeet(
       out["ptx_kernels"] = getattr(drv, "ptx_compiled_count", 0)
       out["nvrtc_kernels"] = getattr(drv, "nvrtc_compiled_count", 0)
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
+      lt_measured = dev.lt_calls - lt_start
       vendor_calls = dev.vendor_calls - vendor_start
       if vendor_calls:
         import torch
 
         out["vendor_calls_per_step"] = vendor_calls / steps
+        out["cublas_lt_calls_per_step"] = lt_measured / steps
         out["generated_kernel_launches_per_step"] = out["launches_per_step"]
         with torch.profiler.profile(
           activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
@@ -548,7 +551,13 @@ def bench_torch(
   mask = torch.tensor(causal, device=device, dtype=torch.bool)
   opt = torch.optim.Adam(model.parameters(), lr=3e-3, betas=(0.9, 0.99), eps=1e-8)
 
-  forward_fn = torch.compile(model) if compiled else model
+  if compiled:
+    # Each arm constructs an independently configured module. A previous arm's
+    # Dynamo guards can otherwise exhaust its compile limit and run the last arm eagerly.
+    torch.compiler.reset()
+    forward_fn = torch.compile(model, fullgraph=True)
+  else:
+    forward_fn = model
 
   def one_step():
     opt.zero_grad(set_to_none=True)
