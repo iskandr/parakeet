@@ -2189,13 +2189,10 @@ compiles all three core stages across all somatic variants in parallel:</p>
    through a compiled 64-entry NCBI genetic code table (<code>CODON_LUT</code>), and stops
    at the first in-frame stop codon.</li>
 </ol>
-<p>On 2,000 somatic variants × 50 RNA-seq reads (100,000 reads, 75 bp, 32-core
-CPU), Parakeet completes all three stages in <strong>4.09 ms</strong> (cold compile <code>1.32 s</code>),
-running <code>2.4×</code> faster than parallel Numba (<code>9.87 ms</code>, cold compile <code>10.80 s</code>),
-<code>387×</code> faster than the matching pure-Python reference (<code>1,583 ms</code>), and
-<code>2,464×</code> faster than <code>openvax/isovar</code>'s Python <code>VariantSequenceCreator</code>
-(<code>10,077 ms</code>, which performs exhaustive multi-branch graph assembly over
-pre-partitioned <code>AlleleRead</code>s). See <a href="../release-benchmarks/#bioinformatics-and-structural-biology-32-core-cpu">Bioinformatics benchmarks</a>.</p>
+<p>The release benchmark measures partitioning, assembly and translation on 2,000
+synthetic loci with 50 reads each (100,000 reads of 75 bases). It includes the
+32-thread and single-threaded Parakeet implementations, Numba, pure Python,
+and upstream Isovar. <a href="../release-benchmarks/#bioinformatics-and-structural-biology-32-core-cpu">Timings and comparison methods</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">translate_variant_sequences</span><span class="p">(</span>
 <a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>  <span class="n">n_contigs</span><span class="p">,</span>

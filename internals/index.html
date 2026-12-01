@@ -1689,7 +1689,7 @@ primals, while reverse mode records operators on an algebraic tape, applies
 <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>,
 and emits adjoint operators back into the same pipeline.</p>
 <h2 id="3-middle-end-passes">3. Middle-end passes<a class="headerlink" href="#3-middle-end-passes" title="Permanent link">&para;</a></h2>
-<p><code>parakeet/transforms/pipeline.py</code> runs <strong>12 passes</strong> over the
+<p><code>parakeet/transforms/pipeline.py</code> runs <strong>14 passes</strong> over the
 <a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a> in
 order (<code>parakeet.transforms.pipeline.names()</code>). When <code>config.verify</code> is enabled,
 <code>parakeet.verify</code> checks types, scoping, and buffer ownership after every pass;
@@ -1708,79 +1708,91 @@ passes fired on your function with
 <tbody>
 <tr>
 <td style="text-align: right;">1</td>
+<td><code>loop lift</code></td>
+<td><code>loop_lift.py</code></td>
+<td>Lift eligible sequential loops into map, scatter and reduction operators</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
 <td><code>dead code</code></td>
 <td><code>simplify.py</code></td>
 <td>Drop pure unused operators and allocations to a fixed point</td>
 </tr>
 <tr>
-<td style="text-align: right;">2</td>
+<td style="text-align: right;">3</td>
 <td><code>normalize</code></td>
 <td><code>normalize.py</code></td>
 <td>Squeeze unit <code>keepdims</code> map axes and hoist row-invariant inner reductions</td>
 </tr>
 <tr>
-<td style="text-align: right;">3</td>
+<td style="text-align: right;">4</td>
+<td><code>map distribution</code></td>
+<td><code>map_distribution.py</code></td>
+<td>Expose rectangular GPU map producers and reductions to fusion after checking the storage cost</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
 <td><code>vertical fusion</code></td>
 <td><code>fusion.py</code></td>
 <td>Fuse <code>Map→Map</code> (incl. affine views/epilogues), <code>Scan→Map</code>, <code>Map→Reduce/Filter/Scatter</code>, and flatten nested maps</td>
 </tr>
 <tr>
-<td style="text-align: right;">4</td>
+<td style="text-align: right;">6</td>
 <td><code>filter fusion</code></td>
 <td><code>fusion.py</code></td>
 <td>Merge adjacent <code>IndexFilter</code>s and fold <code>Filter→Reduce</code> into zero-alloc guarded <code>IndexReduce</code></td>
 </tr>
 <tr>
-<td style="text-align: right;">5</td>
+<td style="text-align: right;">7</td>
 <td><code>sibling fusion</code></td>
 <td><code>fusion.py</code></td>
 <td>Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online <code>logsumexp</code></td>
 </tr>
 <tr>
-<td style="text-align: right;">6</td>
+<td style="text-align: right;">8</td>
 <td><code>contraction reassociation</code></td>
 <td><code>reassociate.py</code></td>
 <td>Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption)</td>
 </tr>
 <tr>
-<td style="text-align: right;">7</td>
+<td style="text-align: right;">9</td>
 <td><code>monoidal tiling</code></td>
 <td><code>monoid_tile.py</code></td>
 <td>Tile <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid</a> reductions (attention, Split-K, CCE, RBF) with <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-interval mask pruning</a></td>
 </tr>
 <tr>
-<td style="text-align: right;">8</td>
+<td style="text-align: right;">10</td>
 <td><code>row pipeline fusion</code></td>
 <td><code>fusion.py</code></td>
 <td>Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines</td>
 </tr>
 <tr>
-<td style="text-align: right;">9</td>
+<td style="text-align: right;">11</td>
 <td><code>chunkwise scan</code></td>
 <td><code>tile_scan.py</code></td>
 <td>Rewrite affine and bilinear matrix-state <code>for</code> loops into parallel chunkwise scans</td>
 </tr>
 <tr>
-<td style="text-align: right;">10</td>
+<td style="text-align: right;">12</td>
 <td><code>pairwise fold tiling</code></td>
 <td><code>pairwise_fold.py</code></td>
 <td>Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN)</td>
 </tr>
 <tr>
-<td style="text-align: right;">11</td>
+<td style="text-align: right;">13</td>
 <td><code>reduction interchange</code></td>
 <td><code>tiling.py</code></td>
 <td>Hoist strided associative inner reductions outside L1 strips on CPU (<code>PermuteReductions</code>)</td>
 </tr>
 <tr>
-<td style="text-align: right;">12</td>
+<td style="text-align: right;">14</td>
 <td><code>tiling</code></td>
 <td><code>tiling.py</code></td>
 <td>Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA &amp; Metal, and single-pass CUDA atomic reductions</td>
 </tr>
 </tbody>
 </table>
-<p>After these 12 passes, <strong>lowering</strong> (<code>lowering.py</code>) turns all operator
+<p>After these 14 passes, <strong>lowering</strong> (<code>lowering.py</code>) turns all operator
 statements into scalar <code>ForRange</code> loops and the single parallel loop construct,
 <code>ParLoop</code>.</p>
 <h2 id="lowered-ir">4. Lowered IR (<code>spec.operators</code> and <code>spec.ir</code>)<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
