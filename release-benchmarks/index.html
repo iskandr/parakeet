@@ -3215,11 +3215,11 @@
 
 <h1 id="release-benchmarks">Release benchmarks<a class="headerlink" href="#release-benchmarks" title="Permanent link">&para;</a></h1>
 <p><a id="overview"></a></p>
-<p>Parakeet v1.27.0 was measured on a physical NVIDIA A100 and a 32-core CPU allocation using runplz on Modal. The two hardware tiers use matched inputs for the cross-device comparisons. Bars show median warmed latency and dots show individual measurements. Tables also give the first-call time when recorded. <a href="https://github.com/iskandr/parakeet/releases/tag/v1.27.0">Release</a> · <a href="../assets/suite-a100.json">A100 measurements</a> · <a href="../assets/suite-cpu32.json">32-core measurements</a></p>
+<p>Parakeet v1.27.1 was measured on a physical NVIDIA A100 and a 32-core CPU allocation using runplz on Modal. The two hardware tiers use matched inputs for the cross-device comparisons. Bars show median warmed latency and dots show individual measurements. Tables also give the first-call time when recorded. <a href="https://github.com/iskandr/parakeet/releases/tag/v1.27.1">Release</a> · <a href="../assets/suite-a100.json">A100 measurements</a> · <a href="../assets/suite-cpu32.json">32-core measurements</a></p>
 <h2 id="exact-1-nn-search">1. Exact 1-NN search<a class="headerlink" href="#exact-1-nn-search" title="Permanent link">&para;</a></h2>
 <p><a id="gpu-workloads-nvidia-a100"></a></p>
-<p>Each query returns the index of its nearest reference by squared Euclidean distance. Materializing all pairwise feature differences at the suite shape would require 309 GB. Faiss uses an exact flat L2 index.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/algebraic_gallery.py#L44"><code>nearest_numpy</code> / <code>comp</code> / <code>par</code> / <code>exact_1nn</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
+<p>Each query returns the index of its nearest reference by squared Euclidean distance. Materializing all pairwise feature differences at the suite shape would require 309 GB. Faiss uses an exact flat L2 index. The blocked JAX comparison computes the distance scores in query blocks of 128 using a matrix product and reference norms. The shared-expression JAX comparison compiles the broadcasted distance formula.</p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/algebraic_gallery.py#L44"><code>nearest_numpy</code> / <code>comp</code> / <code>par</code> / <code>exact_1nn</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <!-- measurements nn -->
 
 <p>24,576 × 32 · 98,304 × 32</p>
@@ -3237,31 +3237,31 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">30.506</td>
-<td style="text-align: right;">464.045</td>
-<td style="text-align: right;">0.881</td>
-<td style="text-align: right;">1.224</td>
+<td style="text-align: right;">30.364</td>
+<td style="text-align: right;">447.400</td>
+<td style="text-align: right;">0.745</td>
+<td style="text-align: right;">1.044</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">30.448</td>
-<td style="text-align: right;">490.513</td>
-<td style="text-align: right;">0.728</td>
-<td style="text-align: right;">0.927</td>
+<td style="text-align: right;">30.197</td>
+<td style="text-align: right;">452.388</td>
+<td style="text-align: right;">0.551</td>
+<td style="text-align: right;">0.849</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">32.790</td>
-<td style="text-align: right;">449.223</td>
-<td style="text-align: right;">0.711</td>
-<td style="text-align: right;">0.901</td>
+<td style="text-align: right;">32.507</td>
+<td style="text-align: right;">452.964</td>
+<td style="text-align: right;">0.575</td>
+<td style="text-align: right;">0.793</td>
 </tr>
 <tr>
 <td>Parakeet (par.map)</td>
-<td style="text-align: right;">30.470</td>
-<td style="text-align: right;">453.418</td>
-<td style="text-align: right;">0.279</td>
-<td style="text-align: right;">0.862</td>
+<td style="text-align: right;">30.268</td>
+<td style="text-align: right;">448.194</td>
+<td style="text-align: right;">0.250</td>
+<td style="text-align: right;">0.743</td>
 </tr>
 <tr>
 <td>CuPy</td>
@@ -3272,66 +3272,73 @@
 </tr>
 <tr>
 <td>PyTorch (cdist)</td>
-<td style="text-align: right;">40.477</td>
+<td style="text-align: right;">40.348</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.295</td>
+<td style="text-align: right;">0.208</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile</td>
-<td style="text-align: right;">18.088</td>
+<td style="text-align: right;">17.309</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7.444</td>
+<td style="text-align: right;">4.641</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile (broadcast)</td>
-<td style="text-align: right;">75.445</td>
+<td style="text-align: right;">73.636</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">6.983</td>
+<td style="text-align: right;">6.687</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit</td>
-<td style="text-align: right;">131.014</td>
+<td style="text-align: right;">130.750</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.383</td>
+<td style="text-align: right;">0.349</td>
 <td style="text-align: right;">—</td>
+</tr>
+<tr>
+<td>JAX jit (blocked GEMM)</td>
+<td style="text-align: right;">26.876</td>
+<td style="text-align: right;">936.421</td>
+<td style="text-align: right;">1.926</td>
+<td style="text-align: right;">1.208</td>
 </tr>
 <tr>
 <td>Faiss (IndexFlatL2)</td>
-<td style="text-align: right;">18.275</td>
-<td style="text-align: right;">831.305</td>
-<td style="text-align: right;">0.114</td>
-<td style="text-align: right;">1.112</td>
+<td style="text-align: right;">18.373</td>
+<td style="text-align: right;">90.404</td>
+<td style="text-align: right;">0.092</td>
+<td style="text-align: right;">0.101</td>
 </tr>
 <tr>
 <td>PyKeOps</td>
-<td style="text-align: right;">42.842</td>
-<td style="text-align: right;">1,228.125</td>
-<td style="text-align: right;">0.194</td>
-<td style="text-align: right;">7.130</td>
+<td style="text-align: right;">42.930</td>
+<td style="text-align: right;">1,096.447</td>
+<td style="text-align: right;">0.156</td>
+<td style="text-align: right;">5.009</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1,785.004</td>
+<td style="text-align: right;">1,267.932</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.926</td>
+<td style="text-align: right;">2.156</td>
 </tr>
 <tr>
 <td>SciPy (cKDTree)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3,086.342</td>
+<td style="text-align: right;">2,468.886</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.767</td>
+<td style="text-align: right;">2.741</td>
 </tr>
 <tr>
 <td>scikit-learn (brute)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">10,443.148</td>
+<td style="text-align: right;">7,714.416</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">10.552</td>
+<td style="text-align: right;">7.611</td>
 </tr>
 <tr>
 <td>NumPy</td>
@@ -3364,28 +3371,28 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy style) · untiled</td>
-<td style="text-align: right;">7.866</td>
+<td style="text-align: right;">7.886</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">0.0</td>
 <td style="text-align: right;">0.0</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy style) · tiled</td>
-<td style="text-align: right;">0.180</td>
+<td style="text-align: right;">0.132</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">192.0</td>
 <td style="text-align: right;">16.0</td>
 </tr>
 <tr>
 <td>Parakeet (combinators) · untiled</td>
-<td style="text-align: right;">7.876</td>
+<td style="text-align: right;">7.898</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">12.0</td>
 <td style="text-align: right;">0.0</td>
 </tr>
 <tr>
 <td>Parakeet (combinators) · tiled</td>
-<td style="text-align: right;">0.194</td>
+<td style="text-align: right;">0.144</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">192.0</td>
 <td style="text-align: right;">16.0</td>
@@ -3408,28 +3415,28 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy style) · untiled</td>
-<td style="text-align: right;">25.263</td>
+<td style="text-align: right;">25.282</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">0.0</td>
 <td style="text-align: right;">0.0</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy style) · tiled</td>
-<td style="text-align: right;">0.253</td>
+<td style="text-align: right;">0.187</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">768.0</td>
 <td style="text-align: right;">16.0</td>
 </tr>
 <tr>
 <td>Parakeet (combinators) · untiled</td>
-<td style="text-align: right;">25.257</td>
+<td style="text-align: right;">25.294</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">12.0</td>
 <td style="text-align: right;">0.0</td>
 </tr>
 <tr>
 <td>Parakeet (combinators) · tiled</td>
-<td style="text-align: right;">0.269</td>
+<td style="text-align: right;">0.196</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">768.0</td>
 <td style="text-align: right;">16.0</td>
@@ -3452,28 +3459,28 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy style) · untiled</td>
-<td style="text-align: right;">100.280</td>
+<td style="text-align: right;">100.810</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">0.0</td>
 <td style="text-align: right;">0.0</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy style) · tiled</td>
-<td style="text-align: right;">0.514</td>
+<td style="text-align: right;">0.417</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">3,072.0</td>
 <td style="text-align: right;">16.0</td>
 </tr>
 <tr>
 <td>Parakeet (combinators) · untiled</td>
-<td style="text-align: right;">100.285</td>
+<td style="text-align: right;">100.812</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">12.0</td>
 <td style="text-align: right;">0.0</td>
 </tr>
 <tr>
 <td>Parakeet (combinators) · tiled</td>
-<td style="text-align: right;">0.490</td>
+<td style="text-align: right;">0.424</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">3,072.0</td>
 <td style="text-align: right;">16.0</td>
@@ -3484,7 +3491,7 @@
 
 <h2 id="gaussian-rbf-kernel-regression">2. Gaussian / RBF kernel regression<a class="headerlink" href="#gaussian-rbf-kernel-regression" title="Permanent link">&para;</a></h2>
 <p>Each query returns a weighted average over the training targets. The CUDA implementation can stream the normalized weights, including when the input program constructs the scores in a comprehension. At the suite shape the comprehension launched one CUDA kernel per call. Its maximum absolute error on the checked outputs was <code>1.03e-5</code>.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/algebraic_gallery.py#L201"><code>rbf_regression_numpy</code> / <code>helpers</code> / <code>comp</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/algebraic_gallery.py#L201"><code>rbf_regression_numpy</code> / <code>helpers</code> / <code>comp</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <!-- measurements rbf -->
 
 <p>24,576 × 32 · 98,304 × 32 · 98,304 × 4</p>
@@ -3502,31 +3509,31 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">68.665</td>
-<td style="text-align: right;">2,004.489</td>
-<td style="text-align: right;">2.270</td>
-<td style="text-align: right;">2.557</td>
+<td style="text-align: right;">68.137</td>
+<td style="text-align: right;">2,354.860</td>
+<td style="text-align: right;">1.828</td>
+<td style="text-align: right;">2.808</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">68.542</td>
-<td style="text-align: right;">2,004.033</td>
-<td style="text-align: right;">0.400</td>
-<td style="text-align: right;">2.294</td>
+<td style="text-align: right;">68.178</td>
+<td style="text-align: right;">2,474.928</td>
+<td style="text-align: right;">0.320</td>
+<td style="text-align: right;">2.602</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">68.523</td>
-<td style="text-align: right;">1,514.306</td>
-<td style="text-align: right;">1.194</td>
-<td style="text-align: right;">1.914</td>
+<td style="text-align: right;">67.842</td>
+<td style="text-align: right;">1,526.893</td>
+<td style="text-align: right;">0.978</td>
+<td style="text-align: right;">1.759</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">68.362</td>
-<td style="text-align: right;">1,924.052</td>
-<td style="text-align: right;">0.388</td>
-<td style="text-align: right;">2.289</td>
+<td style="text-align: right;">68.161</td>
+<td style="text-align: right;">2,532.172</td>
+<td style="text-align: right;">0.321</td>
+<td style="text-align: right;">2.831</td>
 </tr>
 <tr>
 <td>CuPy</td>
@@ -3537,45 +3544,52 @@
 </tr>
 <tr>
 <td>PyTorch (cdist)</td>
-<td style="text-align: right;">85.905</td>
+<td style="text-align: right;">85.722</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.092</td>
+<td style="text-align: right;">0.089</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile</td>
-<td style="text-align: right;">34.975</td>
+<td style="text-align: right;">34.360</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.344</td>
+<td style="text-align: right;">3.417</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile (broadcast)</td>
-<td style="text-align: right;">92.647</td>
+<td style="text-align: right;">90.912</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.474</td>
+<td style="text-align: right;">2.760</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit</td>
-<td style="text-align: right;">148.949</td>
+<td style="text-align: right;">148.634</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">9.060</td>
+<td style="text-align: right;">8.556</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
+<td>JAX jit (blocked GEMM)</td>
+<td style="text-align: right;">49.350</td>
+<td style="text-align: right;">3,496.194</td>
+<td style="text-align: right;">1.631</td>
+<td style="text-align: right;">4.335</td>
+</tr>
+<tr>
 <td>PyKeOps</td>
-<td style="text-align: right;">46.611</td>
-<td style="text-align: right;">2,474.422</td>
-<td style="text-align: right;">0.153</td>
-<td style="text-align: right;">7.930</td>
+<td style="text-align: right;">46.746</td>
+<td style="text-align: right;">2,111.396</td>
+<td style="text-align: right;">0.134</td>
+<td style="text-align: right;">6.485</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2,460.638</td>
+<td style="text-align: right;">2,213.777</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.335</td>
+<td style="text-align: right;">3.983</td>
 </tr>
 <tr>
 <td>NumPy</td>
@@ -3590,7 +3604,7 @@
 
 <h2 id="causal-self-attention">3. Causal self-attention<a class="headerlink" href="#causal-self-attention" title="Permanent link">&para;</a></h2>
 <p>Each position attends to the current and earlier positions within its head. The nested-map and NumPy implementations use the same online softmax reduction on CUDA. The nested-map implementation launched three kernels per call. Its maximum absolute error on the checked outputs was <code>1.22e-4</code>.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/algebraic_gallery.py#L483"><code>causal_attention_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/algebraic_gallery.py#L483"><code>causal_attention_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <!-- measurements causal -->
 
 <p>8 × 16 × 4,096 × 64 · 8 × 16 × 4,096 × 64 · 8 × 16 × 4,096 × 64</p>
@@ -3608,52 +3622,59 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">27.774</td>
-<td style="text-align: right;">3,237.723</td>
-<td style="text-align: right;">2.806</td>
-<td style="text-align: right;">3.688</td>
+<td style="text-align: right;">27.742</td>
+<td style="text-align: right;">2,870.414</td>
+<td style="text-align: right;">2.215</td>
+<td style="text-align: right;">3.258</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">27.674</td>
-<td style="text-align: right;">3,027.942</td>
-<td style="text-align: right;">0.420</td>
-<td style="text-align: right;">3.472</td>
+<td style="text-align: right;">27.680</td>
+<td style="text-align: right;">2,849.117</td>
+<td style="text-align: right;">0.331</td>
+<td style="text-align: right;">3.247</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">46.430</td>
-<td style="text-align: right;">6,015.393</td>
-<td style="text-align: right;">3.436</td>
-<td style="text-align: right;">7.115</td>
+<td style="text-align: right;">46.387</td>
+<td style="text-align: right;">5,238.080</td>
+<td style="text-align: right;">2.736</td>
+<td style="text-align: right;">6.313</td>
 </tr>
 <tr>
 <td>CuPy</td>
-<td style="text-align: right;">123.218</td>
+<td style="text-align: right;">122.956</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">6.218</td>
+<td style="text-align: right;">4.189</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch SDPA</td>
-<td style="text-align: right;">13.224</td>
-<td style="text-align: right;">229.065</td>
-<td style="text-align: right;">0.086</td>
-<td style="text-align: right;">0.247</td>
+<td style="text-align: right;">12.503</td>
+<td style="text-align: right;">136.312</td>
+<td style="text-align: right;">0.054</td>
+<td style="text-align: right;">0.250</td>
 </tr>
 <tr>
 <td>torch.compile</td>
-<td style="text-align: right;">13.200</td>
+<td style="text-align: right;">12.497</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.132</td>
+<td style="text-align: right;">0.102</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit</td>
-<td style="text-align: right;">22.649</td>
+<td style="text-align: right;">22.547</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.540</td>
+<td style="text-align: right;">3.745</td>
 <td style="text-align: right;">—</td>
+</tr>
+<tr>
+<td>JAX jit (causal SDPA)</td>
+<td style="text-align: right;">22.528</td>
+<td style="text-align: right;">1,374.865</td>
+<td style="text-align: right;">0.560</td>
+<td style="text-align: right;">1.713</td>
 </tr>
 <tr>
 <td>NumPy</td>
@@ -3668,7 +3689,7 @@
 
 <h2 id="gbdt-histogram-split-and-decision-tree-training">4. GBDT histogram split and decision-tree training<a class="headerlink" href="#gbdt-histogram-split-and-decision-tree-training" title="Permanent link">&para;</a></h2>
 <p>The histogram test bins gradients and Hessians, scans the bins and selects a split. The CPU tree benchmark trains a depth-six tree on balanced and skewed inputs.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/algebraic_gallery.py#L293"><code>gbdt_split_numpy</code> / <code>comp</code> / <code>par</code> / <code>loop</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/cudatree_gbdt.py#L311"><code>fit_cudatree_gbdt</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/tree_models.py#L65"><code>benchmarks/tree_models.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/algebraic_gallery.py#L293"><code>gbdt_split_numpy</code> / <code>comp</code> / <code>par</code> / <code>loop</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/cudatree_gbdt.py#L311"><code>fit_cudatree_gbdt</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/tree_models.py#L65"><code>benchmarks/tree_models.py</code></a></p>
 <!-- measurements split,trees -->
 
 <p>40,000,000 · 40,000,000 · 40,000,000</p>
@@ -3686,80 +3707,87 @@
 <tbody>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">13.892</td>
-<td style="text-align: right;">19.655</td>
-<td style="text-align: right;">0.560</td>
-<td style="text-align: right;">0.323</td>
+<td style="text-align: right;">13.404</td>
+<td style="text-align: right;">2.776</td>
+<td style="text-align: right;">0.395</td>
+<td style="text-align: right;">0.259</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">13.472</td>
-<td style="text-align: right;">17.968</td>
-<td style="text-align: right;">0.473</td>
-<td style="text-align: right;">0.310</td>
+<td style="text-align: right;">13.410</td>
+<td style="text-align: right;">2.863</td>
+<td style="text-align: right;">0.345</td>
+<td style="text-align: right;">0.230</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">13.521</td>
-<td style="text-align: right;">18.005</td>
-<td style="text-align: right;">0.334</td>
-<td style="text-align: right;">0.311</td>
+<td style="text-align: right;">13.406</td>
+<td style="text-align: right;">2.970</td>
+<td style="text-align: right;">0.254</td>
+<td style="text-align: right;">0.234</td>
 </tr>
 <tr>
 <td>Parakeet (for loop)</td>
-<td style="text-align: right;">13.496</td>
-<td style="text-align: right;">18.178</td>
-<td style="text-align: right;">0.383</td>
-<td style="text-align: right;">0.303</td>
+<td style="text-align: right;">13.406</td>
+<td style="text-align: right;">2.862</td>
+<td style="text-align: right;">0.291</td>
+<td style="text-align: right;">0.211</td>
 </tr>
 <tr>
 <td>CuPy</td>
-<td style="text-align: right;">26.399</td>
+<td style="text-align: right;">26.339</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.085</td>
+<td style="text-align: right;">0.757</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (scatter_add)</td>
-<td style="text-align: right;">26.396</td>
-<td style="text-align: right;">78.968</td>
-<td style="text-align: right;">0.079</td>
-<td style="text-align: right;">0.088</td>
+<td style="text-align: right;">26.332</td>
+<td style="text-align: right;">68.272</td>
+<td style="text-align: right;">0.067</td>
+<td style="text-align: right;">0.065</td>
 </tr>
 <tr>
 <td>torch.compile</td>
-<td style="text-align: right;">13.282</td>
+<td style="text-align: right;">13.194</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.040</td>
+<td style="text-align: right;">0.761</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit</td>
-<td style="text-align: right;">16.204</td>
+<td style="text-align: right;">16.175</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.190</td>
+<td style="text-align: right;">0.150</td>
 <td style="text-align: right;">—</td>
+</tr>
+<tr>
+<td>JAX jit (segment sum)</td>
+<td style="text-align: right;">25.301</td>
+<td style="text-align: right;">56.024</td>
+<td style="text-align: right;">0.136</td>
+<td style="text-align: right;">0.122</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">17.132</td>
+<td style="text-align: right;">6.192</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.844</td>
+<td style="text-align: right;">1.745</td>
 </tr>
 <tr>
 <td>Numba (serial)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">42.466</td>
+<td style="text-align: right;">35.088</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.449</td>
+<td style="text-align: right;">0.313</td>
 </tr>
 <tr>
 <td>NumPy</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">150.881</td>
+<td style="text-align: right;">91.695</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.150</td>
+<td style="text-align: right;">0.094</td>
 </tr>
 </tbody>
 </table>
@@ -3777,38 +3805,38 @@
 <tbody>
 <tr>
 <td>Parakeet (pure BFS, 1T)</td>
-<td style="text-align: right;">24.133</td>
-<td style="text-align: right;">0.874</td>
+<td style="text-align: right;">20.998</td>
+<td style="text-align: right;">0.777</td>
 </tr>
 <tr>
 <td>Parakeet (pure BFS, multicore)</td>
-<td style="text-align: right;">12.022</td>
-<td style="text-align: right;">0.912</td>
+<td style="text-align: right;">11.104</td>
+<td style="text-align: right;">0.802</td>
 </tr>
 <tr>
 <td>Parakeet (BFS-&gt;DFS, 1T)</td>
-<td style="text-align: right;">26.301</td>
-<td style="text-align: right;">1.042</td>
+<td style="text-align: right;">23.421</td>
+<td style="text-align: right;">0.893</td>
 </tr>
 <tr>
 <td>Parakeet (BFS-&gt;DFS, multicore)</td>
-<td style="text-align: right;">12.531</td>
-<td style="text-align: right;">1.107</td>
+<td style="text-align: right;">11.478</td>
+<td style="text-align: right;">0.945</td>
 </tr>
 <tr>
 <td>scikit-learn (HistGB)</td>
-<td style="text-align: right;">66.707</td>
-<td style="text-align: right;">0.117</td>
+<td style="text-align: right;">63.017</td>
+<td style="text-align: right;">0.104</td>
 </tr>
 <tr>
 <td>LightGBM (1 tree)</td>
-<td style="text-align: right;">5.305</td>
-<td style="text-align: right;">0.034</td>
+<td style="text-align: right;">4.719</td>
+<td style="text-align: right;">0.035</td>
 </tr>
 <tr>
 <td>XGBoost (hist, 1 tree)</td>
-<td style="text-align: right;">3.778</td>
-<td style="text-align: right;">0.014</td>
+<td style="text-align: right;">3.172</td>
+<td style="text-align: right;">0.013</td>
 </tr>
 </tbody>
 </table>
@@ -3826,37 +3854,37 @@
 <tbody>
 <tr>
 <td>Parakeet (pure BFS, 1T)</td>
-<td style="text-align: right;">9.684</td>
-<td style="text-align: right;">0.010</td>
+<td style="text-align: right;">9.874</td>
+<td style="text-align: right;">0.011</td>
 </tr>
 <tr>
 <td>Parakeet (pure BFS, multicore)</td>
-<td style="text-align: right;">6.486</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">6.323</td>
+<td style="text-align: right;">0.007</td>
 </tr>
 <tr>
 <td>Parakeet (BFS-&gt;DFS, 1T)</td>
-<td style="text-align: right;">10.101</td>
+<td style="text-align: right;">10.286</td>
 <td style="text-align: right;">0.011</td>
 </tr>
 <tr>
 <td>Parakeet (BFS-&gt;DFS, multicore)</td>
-<td style="text-align: right;">6.424</td>
-<td style="text-align: right;">0.007</td>
+<td style="text-align: right;">6.036</td>
+<td style="text-align: right;">0.006</td>
 </tr>
 <tr>
 <td>scikit-learn (HistGB)</td>
-<td style="text-align: right;">55.336</td>
+<td style="text-align: right;">52.953</td>
 <td style="text-align: right;">0.067</td>
 </tr>
 <tr>
 <td>LightGBM (1 tree)</td>
-<td style="text-align: right;">7.160</td>
-<td style="text-align: right;">0.029</td>
+<td style="text-align: right;">7.047</td>
+<td style="text-align: right;">0.033</td>
 </tr>
 <tr>
 <td>XGBoost (hist, 1 tree)</td>
-<td style="text-align: right;">3.917</td>
+<td style="text-align: right;">3.669</td>
 <td style="text-align: right;">0.012</td>
 </tr>
 </tbody>
@@ -3865,7 +3893,7 @@
 
 <h2 id="linear-cross-entropy">5. Linear cross-entropy<a class="headerlink" href="#linear-cross-entropy" title="Permanent link">&para;</a></h2>
 <p>The loss combines a linear projection, log-sum-exp reduction and target-class lookup. A dense float32 logit matrix at this shape occupies 4.3 GB.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/algebraic_gallery.py#L617"><code>cross_entropy_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/algebraic_gallery.py#L617"><code>cross_entropy_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <!-- measurements cce -->
 
 <p>16,384 × 512 · 512 × 65,536 · 16,384</p>
@@ -3883,52 +3911,59 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">37.979</td>
-<td style="text-align: right;">13,187.421</td>
-<td style="text-align: right;">2.094</td>
-<td style="text-align: right;">11.313</td>
+<td style="text-align: right;">37.548</td>
+<td style="text-align: right;">3,469.592</td>
+<td style="text-align: right;">1.256</td>
+<td style="text-align: right;">3.486</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">37.962</td>
-<td style="text-align: right;">11,967.290</td>
-<td style="text-align: right;">0.303</td>
-<td style="text-align: right;">11.366</td>
+<td style="text-align: right;">37.552</td>
+<td style="text-align: right;">3,337.896</td>
+<td style="text-align: right;">0.226</td>
+<td style="text-align: right;">3.284</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
 <td style="text-align: right;">Unsupported</td>
-<td style="text-align: right;">163,169.864</td>
+<td style="text-align: right;">84,954.427</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">158.156</td>
+<td style="text-align: right;">80.588</td>
 </tr>
 <tr>
 <td>CuPy</td>
-<td style="text-align: right;">75.251</td>
+<td style="text-align: right;">74.886</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.750</td>
+<td style="text-align: right;">0.535</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (cross_entropy)</td>
-<td style="text-align: right;">21.418</td>
-<td style="text-align: right;">851.370</td>
+<td style="text-align: right;">21.469</td>
+<td style="text-align: right;">662.225</td>
 <td style="text-align: right;">0.022</td>
-<td style="text-align: right;">0.788</td>
+<td style="text-align: right;">0.751</td>
 </tr>
 <tr>
 <td>torch.compile</td>
-<td style="text-align: right;">12.751</td>
+<td style="text-align: right;">11.684</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.030</td>
+<td style="text-align: right;">1.483</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit</td>
-<td style="text-align: right;">15.393</td>
+<td style="text-align: right;">15.419</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.559</td>
+<td style="text-align: right;">4.904</td>
 <td style="text-align: right;">—</td>
+</tr>
+<tr>
+<td>JAX jit (blocked logsumexp)</td>
+<td style="text-align: right;">21.353</td>
+<td style="text-align: right;">963.386</td>
+<td style="text-align: right;">1.231</td>
+<td style="text-align: right;">1.197</td>
 </tr>
 <tr>
 <td>NumPy</td>
@@ -3943,7 +3978,7 @@
 
 <h2 id="end-to-end-nanogpt-training-nvidia-a100">6. End-to-end nanoGPT training and CUDA compiler backends<a class="headerlink" href="#end-to-end-nanogpt-training-nvidia-a100" title="Permanent link">&para;</a></h2>
 <p>Each timed step includes the forward pass, gradients and Adam update. Compare FP32 and TF32 rows separately. The functional and module variants train the same model at each size.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/nanogpt.py#L47"><code>examples/nanogpt.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/nanogpt_bench.py#L179"><code>benchmarks/nanogpt_bench.py</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/nanogpt_bench.py#L369"><code>bench_torch</code> / <code>bench_jax</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/nanogpt.py#L47"><code>examples/nanogpt.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/nanogpt_bench.py#L179"><code>benchmarks/nanogpt_bench.py</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/nanogpt_bench.py#L369"><code>bench_torch</code> / <code>bench_jax</code></a></p>
 <!-- measurements nanogpt -->
 
 <h3 id="nanogpt-training-small-b16-t64-c128-l2">nanoGPT training · small B16 T64 C128 L2<a class="headerlink" href="#nanogpt-training-small-b16-t64-c128-l2" title="Permanent link">&para;</a></h3>
@@ -3961,73 +3996,73 @@
 <tbody>
 <tr>
 <td>Parakeet functional FP32</td>
-<td style="text-align: right;">5.094</td>
-<td style="text-align: right;">53.632</td>
-<td style="text-align: right;">9.682</td>
-<td style="text-align: right;">12.138</td>
+<td style="text-align: right;">5.122</td>
+<td style="text-align: right;">33.261</td>
+<td style="text-align: right;">11.749</td>
+<td style="text-align: right;">9.844</td>
 </tr>
 <tr>
 <td>Parakeet functional TF32</td>
-<td style="text-align: right;">3.104</td>
+<td style="text-align: right;">3.510</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7.557</td>
+<td style="text-align: right;">9.703</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet nn.Module TF32</td>
-<td style="text-align: right;">3.867</td>
+<td style="text-align: right;">4.321</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">9.812</td>
+<td style="text-align: right;">11.701</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch eager FP32</td>
-<td style="text-align: right;">4.666</td>
-<td style="text-align: right;">27.521</td>
-<td style="text-align: right;">0.486</td>
-<td style="text-align: right;">0.171</td>
+<td style="text-align: right;">7.697</td>
+<td style="text-align: right;">36.400</td>
+<td style="text-align: right;">0.634</td>
+<td style="text-align: right;">0.142</td>
 </tr>
 <tr>
 <td>torch.compile FP32</td>
-<td style="text-align: right;">2.067</td>
-<td style="text-align: right;">16.582</td>
-<td style="text-align: right;">11.355</td>
-<td style="text-align: right;">29.134</td>
+<td style="text-align: right;">2.499</td>
+<td style="text-align: right;">11.965</td>
+<td style="text-align: right;">13.677</td>
+<td style="text-align: right;">20.511</td>
 </tr>
 <tr>
 <td>torch.compile TF32</td>
-<td style="text-align: right;">2.068</td>
+<td style="text-align: right;">2.639</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.930</td>
+<td style="text-align: right;">5.137</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile SDPA TF32</td>
-<td style="text-align: right;">2.211</td>
+<td style="text-align: right;">2.699</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">8.156</td>
+<td style="text-align: right;">8.789</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit FP32</td>
-<td style="text-align: right;">2.324</td>
-<td style="text-align: right;">36.977</td>
-<td style="text-align: right;">34.051</td>
-<td style="text-align: right;">1.984</td>
+<td style="text-align: right;">2.522</td>
+<td style="text-align: right;">26.982</td>
+<td style="text-align: right;">38.521</td>
+<td style="text-align: right;">1.635</td>
 </tr>
 <tr>
 <td>JAX jit TF32</td>
-<td style="text-align: right;">1.953</td>
+<td style="text-align: right;">2.242</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">11.987</td>
+<td style="text-align: right;">13.109</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet nn.Module FP32</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">52.211</td>
+<td style="text-align: right;">47.276</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">11.008</td>
+<td style="text-align: right;">8.855</td>
 </tr>
 </tbody>
 </table>
@@ -4046,73 +4081,73 @@
 <tbody>
 <tr>
 <td>Parakeet functional FP32</td>
-<td style="text-align: right;">26.642</td>
-<td style="text-align: right;">330.428</td>
-<td style="text-align: right;">20.001</td>
-<td style="text-align: right;">32.087</td>
+<td style="text-align: right;">24.882</td>
+<td style="text-align: right;">297.350</td>
+<td style="text-align: right;">27.687</td>
+<td style="text-align: right;">25.510</td>
 </tr>
 <tr>
 <td>Parakeet functional TF32</td>
-<td style="text-align: right;">9.788</td>
+<td style="text-align: right;">10.155</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">15.326</td>
+<td style="text-align: right;">21.662</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet nn.Module TF32</td>
-<td style="text-align: right;">10.946</td>
+<td style="text-align: right;">11.622</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">20.373</td>
+<td style="text-align: right;">26.193</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch eager FP32</td>
-<td style="text-align: right;">11.261</td>
-<td style="text-align: right;">325.571</td>
-<td style="text-align: right;">0.028</td>
-<td style="text-align: right;">0.947</td>
+<td style="text-align: right;">14.614</td>
+<td style="text-align: right;">162.430</td>
+<td style="text-align: right;">0.074</td>
+<td style="text-align: right;">0.446</td>
 </tr>
 <tr>
 <td>torch.compile FP32</td>
-<td style="text-align: right;">8.550</td>
-<td style="text-align: right;">209.636</td>
-<td style="text-align: right;">13.432</td>
-<td style="text-align: right;">23.451</td>
+<td style="text-align: right;">8.467</td>
+<td style="text-align: right;">128.868</td>
+<td style="text-align: right;">15.618</td>
+<td style="text-align: right;">16.111</td>
 </tr>
 <tr>
 <td>torch.compile TF32</td>
-<td style="text-align: right;">4.165</td>
+<td style="text-align: right;">4.273</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">9.790</td>
+<td style="text-align: right;">12.474</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile SDPA TF32</td>
-<td style="text-align: right;">3.845</td>
+<td style="text-align: right;">4.395</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">9.638</td>
+<td style="text-align: right;">12.515</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit FP32</td>
-<td style="text-align: right;">11.090</td>
-<td style="text-align: right;">569.697</td>
-<td style="text-align: right;">45.356</td>
-<td style="text-align: right;">1.823</td>
+<td style="text-align: right;">12.675</td>
+<td style="text-align: right;">242.413</td>
+<td style="text-align: right;">50.813</td>
+<td style="text-align: right;">1.226</td>
 </tr>
 <tr>
 <td>JAX jit TF32</td>
-<td style="text-align: right;">5.169</td>
+<td style="text-align: right;">6.111</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">16.303</td>
+<td style="text-align: right;">17.016</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet nn.Module FP32</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">582.913</td>
+<td style="text-align: right;">327.418</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">36.409</td>
+<td style="text-align: right;">24.315</td>
 </tr>
 </tbody>
 </table>
@@ -4131,80 +4166,80 @@
 <tbody>
 <tr>
 <td>Parakeet functional FP32</td>
-<td style="text-align: right;">106.423</td>
-<td style="text-align: right;">1,729.238</td>
-<td style="text-align: right;">38.361</td>
-<td style="text-align: right;">74.137</td>
+<td style="text-align: right;">108.273</td>
+<td style="text-align: right;">1,483.629</td>
+<td style="text-align: right;">54.148</td>
+<td style="text-align: right;">49.361</td>
 </tr>
 <tr>
 <td>Parakeet functional TF32</td>
-<td style="text-align: right;">31.156</td>
+<td style="text-align: right;">30.954</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">32.410</td>
+<td style="text-align: right;">45.303</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet nn.Module TF32</td>
-<td style="text-align: right;">34.174</td>
+<td style="text-align: right;">35.481</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">41.982</td>
+<td style="text-align: right;">53.653</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch eager FP32</td>
-<td style="text-align: right;">52.893</td>
-<td style="text-align: right;">1,359.785</td>
-<td style="text-align: right;">0.059</td>
-<td style="text-align: right;">2.384</td>
+<td style="text-align: right;">53.440</td>
+<td style="text-align: right;">811.799</td>
+<td style="text-align: right;">0.066</td>
+<td style="text-align: right;">1.639</td>
 </tr>
 <tr>
 <td>torch.compile FP32</td>
-<td style="text-align: right;">44.683</td>
-<td style="text-align: right;">893.729</td>
-<td style="text-align: right;">19.739</td>
-<td style="text-align: right;">33.841</td>
+<td style="text-align: right;">44.946</td>
+<td style="text-align: right;">549.430</td>
+<td style="text-align: right;">26.205</td>
+<td style="text-align: right;">24.874</td>
 </tr>
 <tr>
 <td>torch.compile TF32</td>
-<td style="text-align: right;">14.858</td>
+<td style="text-align: right;">15.482</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">16.867</td>
+<td style="text-align: right;">21.395</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>torch.compile SDPA TF32</td>
-<td style="text-align: right;">19.653</td>
+<td style="text-align: right;">20.168</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.028</td>
+<td style="text-align: right;">0.043</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX jit FP32</td>
-<td style="text-align: right;">43.214</td>
-<td style="text-align: right;">1,417.687</td>
-<td style="text-align: right;">43.523</td>
-<td style="text-align: right;">2.848</td>
+<td style="text-align: right;">47.543</td>
+<td style="text-align: right;">981.466</td>
+<td style="text-align: right;">47.332</td>
+<td style="text-align: right;">2.156</td>
 </tr>
 <tr>
 <td>JAX jit TF32</td>
-<td style="text-align: right;">17.691</td>
+<td style="text-align: right;">17.464</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">19.686</td>
+<td style="text-align: right;">20.275</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet nn.Module FP32</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2,107.842</td>
+<td style="text-align: right;">1,357.750</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">63.608</td>
+<td style="text-align: right;">46.622</td>
 </tr>
 </tbody>
 </table>
 <!-- end measurements -->
 
 <h3 id="cuda-compiler-backends-nvrtc-vs-nvcc-o3-vs-direct-ptx">CUDA compiler backends<a class="headerlink" href="#cuda-compiler-backends-nvrtc-vs-nvcc-o3-vs-direct-ptx" title="Permanent link">&para;</a></h3>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/parakeet/backends/ptx.py"><code>parakeet/backends/ptx.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/parakeet/backends/cuda.py#L613"><code>CuPyDriver</code></a> · Runner <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/nanogpt_bench.py#L270"><code>benchmarks/nanogpt_bench.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/parakeet/backends/ptx.py"><code>parakeet/backends/ptx.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/parakeet/backends/cuda.py#L613"><code>CuPyDriver</code></a> · Runner <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/nanogpt_bench.py#L270"><code>benchmarks/nanogpt_bench.py</code></a></p>
 <p>The left panel measures the first step with a fresh compiler cache. The right panel measures warmed steps on the same inputs.</p>
 <!-- measurements cuda_compilers -->
 
@@ -4221,48 +4256,48 @@
 <tbody>
 <tr>
 <td>Parakeet TF32 PTX</td>
-<td style="text-align: right;">11.674</td>
-<td style="text-align: right;">20.522</td>
+<td style="text-align: right;">10.192</td>
+<td style="text-align: right;">22.411</td>
 </tr>
 <tr>
 <td>Parakeet TF32 NVRTC</td>
-<td style="text-align: right;">9.238</td>
-<td style="text-align: right;">19.674</td>
+<td style="text-align: right;">8.179</td>
+<td style="text-align: right;">21.529</td>
 </tr>
 <tr>
 <td>Parakeet TF32 nvcc</td>
-<td style="text-align: right;">9.533</td>
-<td style="text-align: right;">20.241</td>
+<td style="text-align: right;">8.472</td>
+<td style="text-align: right;">21.822</td>
 </tr>
 <tr>
 <td>PyTorch eager FP32</td>
-<td style="text-align: right;">13.113</td>
-<td style="text-align: right;">0.504</td>
+<td style="text-align: right;">11.556</td>
+<td style="text-align: right;">0.488</td>
 </tr>
 <tr>
 <td>torch.compile FP32</td>
-<td style="text-align: right;">8.657</td>
-<td style="text-align: right;">10.718</td>
+<td style="text-align: right;">8.286</td>
+<td style="text-align: right;">11.981</td>
 </tr>
 <tr>
 <td>torch.compile TF32</td>
-<td style="text-align: right;">3.898</td>
-<td style="text-align: right;">6.133</td>
+<td style="text-align: right;">3.843</td>
+<td style="text-align: right;">6.922</td>
 </tr>
 <tr>
 <td>torch.compile SDPA TF32</td>
-<td style="text-align: right;">3.996</td>
-<td style="text-align: right;">6.940</td>
+<td style="text-align: right;">3.853</td>
+<td style="text-align: right;">7.387</td>
 </tr>
 <tr>
 <td>JAX jit FP32</td>
-<td style="text-align: right;">10.696</td>
-<td style="text-align: right;">43.116</td>
+<td style="text-align: right;">9.338</td>
+<td style="text-align: right;">50.363</td>
 </tr>
 <tr>
 <td>JAX jit TF32</td>
-<td style="text-align: right;">5.433</td>
-<td style="text-align: right;">15.029</td>
+<td style="text-align: right;">4.566</td>
+<td style="text-align: right;">16.390</td>
 </tr>
 </tbody>
 </table>
@@ -4271,7 +4306,7 @@
 <h2 id="2d-bilateral-image-filter">7. 2D bilateral image filter<a class="headerlink" href="#2d-bilateral-image-filter" title="Permanent link">&para;</a></h2>
 <p><a id="diverse-algorithms-24-core-epyc-and-nvidia-a100"></a></p>
 <p>Each output pixel combines a spatial neighborhood with intensity-dependent weights.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/diverse_algorithms.py#L139"><code>bilateral_filter_par</code> / <code>comp</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/diverse_suite.py#L270"><code>bench_bilateral</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/diverse_algorithms.py#L139"><code>bilateral_filter_par</code> / <code>comp</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/diverse_suite.py#L270"><code>bench_bilateral</code></a></p>
 <!-- measurements bilateral -->
 
 <h3 id="2d-bilateral-filter-6144-6144-1313">2D Bilateral Filter (6,144 × 6,144, 13×13)<a class="headerlink" href="#2d-bilateral-filter-6144-6144-1313" title="Permanent link">&para;</a></h3>
@@ -4289,59 +4324,59 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">29.592</td>
-<td style="text-align: right;">1,283.342</td>
-<td style="text-align: right;">0.412</td>
-<td style="text-align: right;">2.951</td>
+<td style="text-align: right;">29.704</td>
+<td style="text-align: right;">1,230.947</td>
+<td style="text-align: right;">0.416</td>
+<td style="text-align: right;">2.916</td>
 </tr>
 <tr>
 <td>Parakeet (2D comprehension)</td>
-<td style="text-align: right;">24.885</td>
-<td style="text-align: right;">1,030.458</td>
-<td style="text-align: right;">0.292</td>
-<td style="text-align: right;">1.287</td>
+<td style="text-align: right;">24.863</td>
+<td style="text-align: right;">983.826</td>
+<td style="text-align: right;">0.289</td>
+<td style="text-align: right;">1.212</td>
 </tr>
 <tr>
 <td>PyTorch (CUDA eager)</td>
-<td style="text-align: right;">305.522</td>
+<td style="text-align: right;">305.554</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.390</td>
+<td style="text-align: right;">0.379</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (CUDA torch.compile)</td>
-<td style="text-align: right;">16.557</td>
+<td style="text-align: right;">16.674</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">103.287</td>
+<td style="text-align: right;">100.979</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (CUDA jit)</td>
-<td style="text-align: right;">25.716</td>
+<td style="text-align: right;">25.669</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.751</td>
+<td style="text-align: right;">4.461</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1,026.513</td>
+<td style="text-align: right;">975.767</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.970</td>
+<td style="text-align: right;">1.815</td>
 </tr>
 <tr>
 <td>PyTorch (shifted stencil)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">23,922.221</td>
+<td style="text-align: right;">15,521.138</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">18.092</td>
+<td style="text-align: right;">14.539</td>
 </tr>
 <tr>
 <td>JAX (jit shifted stencil)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3,798.331</td>
+<td style="text-align: right;">2,171.067</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.112</td>
+<td style="text-align: right;">3.145</td>
 </tr>
 </tbody>
 </table>
@@ -4349,7 +4384,7 @@
 
 <h2 id="sinkhorn-optimal-transport">8. Sinkhorn optimal transport<a class="headerlink" href="#sinkhorn-optimal-transport" title="Permanent link">&para;</a></h2>
 <p>The precomputed variants reuse a cost matrix across iterations. Online variants recompute costs during the marginal reductions.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/diverse_algorithms.py#L221"><code>sinkhorn_precomp_numpy</code> / <code>sinkhorn_online_par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/diverse_suite.py#L436"><code>bench_sinkhorn</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/diverse_algorithms.py#L221"><code>sinkhorn_precomp_numpy</code> / <code>sinkhorn_online_par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/diverse_suite.py#L436"><code>bench_sinkhorn</code></a></p>
 <!-- measurements sinkhorn -->
 
 <h3 id="sinkhorn-optimal-transport-4096-4096-60-iters">Sinkhorn Optimal Transport (4,096 × 4,096, 60 iters)<a class="headerlink" href="#sinkhorn-optimal-transport-4096-4096-60-iters" title="Permanent link">&para;</a></h3>
@@ -4367,66 +4402,66 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy precomputed C)</td>
-<td style="text-align: right;">45.877</td>
-<td style="text-align: right;">870.288</td>
-<td style="text-align: right;">1.755</td>
-<td style="text-align: right;">1.462</td>
+<td style="text-align: right;">44.730</td>
+<td style="text-align: right;">750.500</td>
+<td style="text-align: right;">1.661</td>
+<td style="text-align: right;">1.222</td>
 </tr>
 <tr>
 <td>Parakeet (online parfor, O(N) mem)</td>
-<td style="text-align: right;">1,167.635</td>
-<td style="text-align: right;">1,319.879</td>
-<td style="text-align: right;">1.453</td>
-<td style="text-align: right;">1.659</td>
+<td style="text-align: right;">1,167.598</td>
+<td style="text-align: right;">1,167.902</td>
+<td style="text-align: right;">1.448</td>
+<td style="text-align: right;">1.417</td>
 </tr>
 <tr>
 <td>PyTorch (CUDA eager)</td>
 <td style="text-align: right;">47.373</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.253</td>
+<td style="text-align: right;">0.261</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (CUDA torch.compile)</td>
-<td style="text-align: right;">16.304</td>
+<td style="text-align: right;">16.568</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">21.393</td>
+<td style="text-align: right;">21.258</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (CUDA jit)</td>
-<td style="text-align: right;">11.475</td>
+<td style="text-align: right;">11.544</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.925</td>
+<td style="text-align: right;">3.770</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>SciPy (cdist + logsumexp)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">28,905.532</td>
+<td style="text-align: right;">21,861.482</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">29.691</td>
+<td style="text-align: right;">22.281</td>
 </tr>
 <tr>
 <td>Numba (parallel online)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1,219.469</td>
+<td style="text-align: right;">1,170.079</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.102</td>
+<td style="text-align: right;">2.919</td>
 </tr>
 <tr>
 <td>PyTorch (cdist + logsumexp)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2,631.947</td>
+<td style="text-align: right;">2,930.837</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.642</td>
+<td style="text-align: right;">2.999</td>
 </tr>
 <tr>
 <td>JAX (jit + logsumexp)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1,698.796</td>
+<td style="text-align: right;">1,162.978</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.830</td>
+<td style="text-align: right;">1.340</td>
 </tr>
 </tbody>
 </table>
@@ -4434,7 +4469,7 @@
 
 <h2 id="lorenz-63-rk4-chaotic-ode-ensemble">9. Lorenz-63 RK4 chaotic ODE ensemble<a class="headerlink" href="#lorenz-63-rk4-chaotic-ode-ensemble" title="Permanent link">&para;</a></h2>
 <p>This benchmark integrates an ensemble of Lorenz systems with fourth-order Runge–Kutta.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/diverse_algorithms.py#L548"><code>lorenz_rk4_par</code> / <code>lorenz_rk4_numpy</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/diverse_suite.py#L1011"><code>bench_lorenz</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/diverse_algorithms.py#L548"><code>lorenz_rk4_par</code> / <code>lorenz_rk4_numpy</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/diverse_suite.py#L1011"><code>bench_lorenz</code></a></p>
 <!-- measurements lorenz -->
 
 <h3 id="batched-rk4-lorenz-ode-2000000-500">Batched RK4 Lorenz ODE (2,000,000 × 500)<a class="headerlink" href="#batched-rk4-lorenz-ode-2000000-500" title="Permanent link">&para;</a></h3>
@@ -4452,59 +4487,59 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">9.327</td>
-<td style="text-align: right;">634.152</td>
-<td style="text-align: right;">0.247</td>
-<td style="text-align: right;">0.827</td>
+<td style="text-align: right;">9.406</td>
+<td style="text-align: right;">601.169</td>
+<td style="text-align: right;">0.252</td>
+<td style="text-align: right;">0.792</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy vectorized)</td>
-<td style="text-align: right;">455.249</td>
-<td style="text-align: right;">14,315.979</td>
-<td style="text-align: right;">1.385</td>
-<td style="text-align: right;">15.584</td>
+<td style="text-align: right;">455.485</td>
+<td style="text-align: right;">11,527.266</td>
+<td style="text-align: right;">1.395</td>
+<td style="text-align: right;">11.971</td>
 </tr>
 <tr>
 <td>PyTorch (CUDA eager)</td>
-<td style="text-align: right;">860.412</td>
+<td style="text-align: right;">860.221</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.861</td>
+<td style="text-align: right;">0.860</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (CUDA jit)</td>
-<td style="text-align: right;">34.466</td>
+<td style="text-align: right;">34.456</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.157</td>
+<td style="text-align: right;">0.155</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>NumPy (vectorized RK4)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">42,358.090</td>
+<td style="text-align: right;">41,745.708</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">41.988</td>
+<td style="text-align: right;">42.136</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">641.433</td>
+<td style="text-align: right;">585.851</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.230</td>
+<td style="text-align: right;">1.136</td>
 </tr>
 <tr>
 <td>PyTorch (vectorized RK4)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">12,291.567</td>
+<td style="text-align: right;">9,904.326</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">12.429</td>
+<td style="text-align: right;">10.009</td>
 </tr>
 <tr>
 <td>JAX (jit + fori_loop)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5,431.030</td>
+<td style="text-align: right;">5,189.071</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.335</td>
+<td style="text-align: right;">5.661</td>
 </tr>
 </tbody>
 </table>
@@ -4512,7 +4547,7 @@
 
 <h2 id="l2-regularized-logistic-regression">10. L2-regularized logistic regression<a class="headerlink" href="#l2-regularized-logistic-regression" title="Permanent link">&para;</a></h2>
 <p>Gradient-descent implementations run 50 full-batch steps. The scikit-learn comparator fits the model with L-BFGS to its convergence criterion.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/diverse_algorithms.py#L339"><code>logreg_train_fused_par</code> / <code>manual</code> / <code>grad</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/diverse_suite.py#L589"><code>bench_logreg</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/diverse_algorithms.py#L339"><code>logreg_train_fused_par</code> / <code>manual</code> / <code>grad</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/diverse_suite.py#L589"><code>bench_logreg</code></a></p>
 <!-- measurements logreg -->
 
 <h3 id="l2-logistic-regression-250000-256-50-steps">L2 Logistic Regression (250,000 × 256, 50 steps)<a class="headerlink" href="#l2-logistic-regression-250000-256-50-steps" title="Permanent link">&para;</a></h3>
@@ -4530,73 +4565,73 @@
 <tbody>
 <tr>
 <td>Parakeet (fused 1-pass parfor)</td>
-<td style="text-align: right;">878.662</td>
-<td style="text-align: right;">980.325</td>
-<td style="text-align: right;">1.094</td>
-<td style="text-align: right;">1.381</td>
+<td style="text-align: right;">878.355</td>
+<td style="text-align: right;">799.232</td>
+<td style="text-align: right;">1.088</td>
+<td style="text-align: right;">1.017</td>
 </tr>
 <tr>
 <td>Parakeet (par.value_and_grad)</td>
-<td style="text-align: right;">72.109</td>
-<td style="text-align: right;">3,172.731</td>
+<td style="text-align: right;">72.039</td>
+<td style="text-align: right;">2,391.689</td>
 <td style="text-align: right;">0.683</td>
-<td style="text-align: right;">3.807</td>
+<td style="text-align: right;">2.754</td>
 </tr>
 <tr>
 <td>Parakeet (closed-form grad)</td>
-<td style="text-align: right;">69.839</td>
-<td style="text-align: right;">3,070.034</td>
+<td style="text-align: right;">69.764</td>
+<td style="text-align: right;">2,245.931</td>
 <td style="text-align: right;">0.694</td>
-<td style="text-align: right;">3.642</td>
+<td style="text-align: right;">2.599</td>
 </tr>
 <tr>
 <td>PyTorch (CUDA autograd)</td>
-<td style="text-align: right;">35.512</td>
+<td style="text-align: right;">35.539</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.096</td>
+<td style="text-align: right;">0.132</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (CUDA jit + value_and_grad)</td>
-<td style="text-align: right;">30.486</td>
+<td style="text-align: right;">30.435</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.379</td>
+<td style="text-align: right;">0.375</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>NumPy (vectorized GD)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2,653.627</td>
+<td style="text-align: right;">2,498.734</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.604</td>
+<td style="text-align: right;">2.390</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1,200.581</td>
+<td style="text-align: right;">869.756</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.669</td>
+<td style="text-align: right;">2.289</td>
 </tr>
 <tr>
 <td>PyTorch (autograd GD)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7,120.096</td>
+<td style="text-align: right;">5,209.357</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7.283</td>
+<td style="text-align: right;">4.449</td>
 </tr>
 <tr>
 <td>JAX (jit + value_and_grad)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5,306.505</td>
+<td style="text-align: right;">4,205.417</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.010</td>
+<td style="text-align: right;">4.357</td>
 </tr>
 <tr>
 <td>scikit-learn (L-BFGS solver)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">622.571</td>
+<td style="text-align: right;">636.443</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.687</td>
+<td style="text-align: right;">0.561</td>
 </tr>
 </tbody>
 </table>
@@ -4604,7 +4639,7 @@
 
 <h2 id="sparse-graph-and-sequence-dynamic-programming">11. Sparse graph and sequence dynamic programming<a class="headerlink" href="#sparse-graph-and-sequence-dynamic-programming" title="Permanent link">&para;</a></h2>
 <p>The CPU suite measures sparse PageRank and independent dynamic-programming problems for DTW and Viterbi decoding.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/diverse_algorithms.py#L61"><code>pagerank_csr_par</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/diverse_algorithms.py#L422"><code>dtw_batch_par</code> / <code>viterbi_batch_par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/diverse_suite.py#L138"><code>benchmarks/diverse_suite.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/diverse_algorithms.py#L61"><code>pagerank_csr_par</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/diverse_algorithms.py#L422"><code>dtw_batch_par</code> / <code>viterbi_batch_par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/diverse_suite.py#L138"><code>benchmarks/diverse_suite.py</code></a></p>
 <!-- measurements pagerank,dtw,viterbi -->
 
 <h3 id="sparse-graph-pagerank-100k-nodes-2m-edges-25-iters">Sparse Graph PageRank (100k nodes, 2M edges, 25 iters)<a class="headerlink" href="#sparse-graph-pagerank-100k-nodes-2m-edges-25-iters" title="Permanent link">&para;</a></h3>
@@ -4620,38 +4655,38 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">19.586</td>
-<td style="text-align: right;">0.600</td>
+<td style="text-align: right;">25.228</td>
+<td style="text-align: right;">0.591</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">18.852</td>
-<td style="text-align: right;">0.307</td>
+<td style="text-align: right;">24.003</td>
+<td style="text-align: right;">0.302</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
-<td style="text-align: right;">18.739</td>
-<td style="text-align: right;">0.303</td>
+<td style="text-align: right;">27.293</td>
+<td style="text-align: right;">0.302</td>
 </tr>
 <tr>
 <td>SciPy (scipy.sparse CSR)</td>
-<td style="text-align: right;">56.131</td>
-<td style="text-align: right;">0.057</td>
+<td style="text-align: right;">56.544</td>
+<td style="text-align: right;">0.060</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">35.809</td>
-<td style="text-align: right;">1.107</td>
+<td style="text-align: right;">39.247</td>
+<td style="text-align: right;">1.150</td>
 </tr>
 <tr>
 <td>PyTorch (sparse CSR mm)</td>
-<td style="text-align: right;">24.644</td>
-<td style="text-align: right;">0.063</td>
+<td style="text-align: right;">24.257</td>
+<td style="text-align: right;">0.053</td>
 </tr>
 <tr>
 <td>JAX (jit segment_sum)</td>
-<td style="text-align: right;">152.215</td>
-<td style="text-align: right;">0.404</td>
+<td style="text-align: right;">200.067</td>
+<td style="text-align: right;">0.417</td>
 </tr>
 </tbody>
 </table>
@@ -4668,33 +4703,33 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">1.842</td>
-<td style="text-align: right;">0.252</td>
+<td style="text-align: right;">2.016</td>
+<td style="text-align: right;">0.229</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
-<td style="text-align: right;">28.812</td>
-<td style="text-align: right;">0.253</td>
+<td style="text-align: right;">26.876</td>
+<td style="text-align: right;">0.228</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">2.370</td>
-<td style="text-align: right;">1.231</td>
+<td style="text-align: right;">2.416</td>
+<td style="text-align: right;">1.124</td>
 </tr>
 <tr>
 <td>NumPy (anti-diagonal batched)</td>
-<td style="text-align: right;">1,043.463</td>
-<td style="text-align: right;">1.063</td>
+<td style="text-align: right;">1,000.844</td>
+<td style="text-align: right;">0.991</td>
 </tr>
 <tr>
 <td>PyTorch (anti-diagonal batched)</td>
-<td style="text-align: right;">167.367</td>
-<td style="text-align: right;">0.155</td>
+<td style="text-align: right;">170.402</td>
+<td style="text-align: right;">0.163</td>
 </tr>
 <tr>
 <td>JAX (vmap + lax.scan)</td>
-<td style="text-align: right;">56.266</td>
-<td style="text-align: right;">0.405</td>
+<td style="text-align: right;">63.773</td>
+<td style="text-align: right;">0.385</td>
 </tr>
 </tbody>
 </table>
@@ -4711,28 +4746,28 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">2.863</td>
-<td style="text-align: right;">0.288</td>
+<td style="text-align: right;">2.838</td>
+<td style="text-align: right;">0.272</td>
 </tr>
 <tr>
 <td>NumPy (batched vectorized)</td>
-<td style="text-align: right;">375.954</td>
-<td style="text-align: right;">0.377</td>
+<td style="text-align: right;">359.540</td>
+<td style="text-align: right;">0.365</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">3.747</td>
-<td style="text-align: right;">1.708</td>
+<td style="text-align: right;">4.423</td>
+<td style="text-align: right;">1.475</td>
 </tr>
 <tr>
 <td>PyTorch (batched vectorized)</td>
-<td style="text-align: right;">62.305</td>
-<td style="text-align: right;">0.078</td>
+<td style="text-align: right;">85.471</td>
+<td style="text-align: right;">0.070</td>
 </tr>
 <tr>
 <td>JAX (jit + lax.scan)</td>
-<td style="text-align: right;">34.973</td>
-<td style="text-align: right;">0.239</td>
+<td style="text-align: right;">36.687</td>
+<td style="text-align: right;">0.223</td>
 </tr>
 </tbody>
 </table>
@@ -4740,7 +4775,7 @@
 
 <h2 id="scientific-computing-numba-benchmark-suite-32-core-cpu">12. Scientific computing (Numba benchmark suite)<a class="headerlink" href="#scientific-computing-numba-benchmark-suite-32-core-cpu" title="Permanent link">&para;</a></h2>
 <p>The six workloads cover elementwise pricing, escape-time iteration, all-pairs forces, a stencil, an associative scan and centroid assignment.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/scientific_suite.py#L55"><code>black_scholes</code> / <code>mandelbrot</code> / <code>nbody</code> / <code>jacobi</code> / <code>ema</code> / <code>kmeans</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/scientific_suite.py#L384"><code>benchmarks/scientific_suite.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/scientific_suite.py#L55"><code>black_scholes</code> / <code>mandelbrot</code> / <code>nbody</code> / <code>jacobi</code> / <code>ema</code> / <code>kmeans</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/scientific_suite.py#L384"><code>benchmarks/scientific_suite.py</code></a></p>
 <!-- measurements scientific -->
 
 <h3 id="black-scholes-option-pricing-2000000-float64">Black-Scholes Option Pricing (2,000,000 float64)<a class="headerlink" href="#black-scholes-option-pricing-2000000-float64" title="Permanent link">&para;</a></h3>
@@ -4758,87 +4793,87 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy)</td>
-<td style="text-align: right;">0.611</td>
-<td style="text-align: right;">16.416</td>
-<td style="text-align: right;">0.313</td>
-<td style="text-align: right;">2.320</td>
+<td style="text-align: right;">0.244</td>
+<td style="text-align: right;">7.420</td>
+<td style="text-align: right;">0.307</td>
+<td style="text-align: right;">2.297</td>
 </tr>
 <tr>
 <td>Parakeet (par.map)</td>
-<td style="text-align: right;">0.517</td>
+<td style="text-align: right;">0.244</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.246</td>
+<td style="text-align: right;">0.244</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">0.624</td>
-<td style="text-align: right;">12.236</td>
-<td style="text-align: right;">0.241</td>
-<td style="text-align: right;">0.224</td>
+<td style="text-align: right;">0.248</td>
+<td style="text-align: right;">6.856</td>
+<td style="text-align: right;">0.233</td>
+<td style="text-align: right;">0.220</td>
 </tr>
 <tr>
 <td>PyTorch (torch.compile)</td>
-<td style="text-align: right;">0.116</td>
+<td style="text-align: right;">0.114</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.314</td>
+<td style="text-align: right;">2.603</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (eager)</td>
-<td style="text-align: right;">0.613</td>
+<td style="text-align: right;">0.615</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.070</td>
+<td style="text-align: right;">0.048</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (jit)</td>
-<td style="text-align: right;">0.215</td>
+<td style="text-align: right;">0.246</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.154</td>
+<td style="text-align: right;">0.146</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (par operators)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">16.585</td>
+<td style="text-align: right;">6.515</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.233</td>
+<td style="text-align: right;">0.225</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">18.307</td>
+<td style="text-align: right;">7.063</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">0.225</td>
 </tr>
 <tr>
 <td>NumPy (broadcast)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">161.488</td>
+<td style="text-align: right;">156.997</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.197</td>
+<td style="text-align: right;">0.176</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.924</td>
+<td style="text-align: right;">3.780</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.078</td>
+<td style="text-align: right;">0.993</td>
 </tr>
 <tr>
 <td>Numba (1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">86.526</td>
+<td style="text-align: right;">83.280</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.349</td>
+<td style="text-align: right;">0.362</td>
 </tr>
 <tr>
 <td>PyTorch (CPU)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">13.399</td>
+<td style="text-align: right;">18.793</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.091</td>
+<td style="text-align: right;">0.100</td>
 </tr>
 </tbody>
 </table>
@@ -4857,59 +4892,59 @@
 <tbody>
 <tr>
 <td>Parakeet (par.allpairs)</td>
-<td style="text-align: right;">0.179</td>
+<td style="text-align: right;">0.180</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.227</td>
+<td style="text-align: right;">0.219</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">0.176</td>
-<td style="text-align: right;">3.678</td>
-<td style="text-align: right;">0.238</td>
-<td style="text-align: right;">0.203</td>
+<td style="text-align: right;">0.179</td>
+<td style="text-align: right;">3.764</td>
+<td style="text-align: right;">0.232</td>
+<td style="text-align: right;">0.217</td>
 </tr>
 <tr>
 <td>JAX (jit)</td>
-<td style="text-align: right;">3.415</td>
+<td style="text-align: right;">3.390</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.096</td>
+<td style="text-align: right;">0.100</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (par operators)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.839</td>
+<td style="text-align: right;">3.858</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.239</td>
+<td style="text-align: right;">0.228</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">89.636</td>
+<td style="text-align: right;">89.609</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.270</td>
+<td style="text-align: right;">0.286</td>
 </tr>
 <tr>
 <td>NumPy (vectorized)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">583.513</td>
+<td style="text-align: right;">530.130</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.640</td>
+<td style="text-align: right;">0.602</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">6.971</td>
+<td style="text-align: right;">6.925</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.631</td>
+<td style="text-align: right;">0.676</td>
 </tr>
 <tr>
 <td>Numba (1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">84.533</td>
+<td style="text-align: right;">84.124</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.288</td>
+<td style="text-align: right;">0.304</td>
 </tr>
 </tbody>
 </table>
@@ -4928,73 +4963,73 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">1.732</td>
+<td style="text-align: right;">1.728</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.222</td>
+<td style="text-align: right;">0.220</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy)</td>
-<td style="text-align: right;">1.970</td>
-<td style="text-align: right;">6.869</td>
-<td style="text-align: right;">1.695</td>
-<td style="text-align: right;">0.536</td>
+<td style="text-align: right;">1.971</td>
+<td style="text-align: right;">6.568</td>
+<td style="text-align: right;">1.682</td>
+<td style="text-align: right;">0.534</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
 <td style="text-align: right;">Unsupported</td>
-<td style="text-align: right;">3.832</td>
+<td style="text-align: right;">3.551</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.264</td>
+<td style="text-align: right;">0.247</td>
 </tr>
 <tr>
 <td>PyTorch (torch.compile)</td>
-<td style="text-align: right;">0.432</td>
+<td style="text-align: right;">0.433</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.048</td>
+<td style="text-align: right;">1.026</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (jit)</td>
-<td style="text-align: right;">0.387</td>
+<td style="text-align: right;">0.382</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.552</td>
+<td style="text-align: right;">1.511</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (par operators)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.764</td>
+<td style="text-align: right;">2.641</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.216</td>
+<td style="text-align: right;">0.229</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">59.235</td>
+<td style="text-align: right;">58.324</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.295</td>
+<td style="text-align: right;">0.297</td>
 </tr>
 <tr>
 <td>NumPy (broadcast)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">980.542</td>
+<td style="text-align: right;">928.782</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.987</td>
+<td style="text-align: right;">0.955</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.606</td>
+<td style="text-align: right;">3.808</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.562</td>
+<td style="text-align: right;">0.478</td>
 </tr>
 <tr>
 <td>PyTorch (broadcast)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">104.957</td>
+<td style="text-align: right;">99.017</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.088</td>
+<td style="text-align: right;">0.081</td>
 </tr>
 </tbody>
 </table>
@@ -5013,73 +5048,73 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy)</td>
-<td style="text-align: right;">0.785</td>
-<td style="text-align: right;">15.587</td>
-<td style="text-align: right;">0.436</td>
-<td style="text-align: right;">0.397</td>
+<td style="text-align: right;">0.786</td>
+<td style="text-align: right;">14.587</td>
+<td style="text-align: right;">0.431</td>
+<td style="text-align: right;">0.392</td>
 </tr>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">24.249</td>
+<td style="text-align: right;">24.215</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.285</td>
+<td style="text-align: right;">0.278</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">0.730</td>
-<td style="text-align: right;">17.590</td>
-<td style="text-align: right;">0.299</td>
-<td style="text-align: right;">0.344</td>
+<td style="text-align: right;">0.732</td>
+<td style="text-align: right;">16.021</td>
+<td style="text-align: right;">0.290</td>
+<td style="text-align: right;">0.330</td>
 </tr>
 <tr>
 <td>PyTorch (torch.compile)</td>
-<td style="text-align: right;">0.261</td>
+<td style="text-align: right;">0.240</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.146</td>
+<td style="text-align: right;">3.056</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (jit)</td>
-<td style="text-align: right;">1.695</td>
+<td style="text-align: right;">1.665</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.064</td>
+<td style="text-align: right;">0.057</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (par operators)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">8.735</td>
+<td style="text-align: right;">8.589</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.296</td>
+<td style="text-align: right;">0.288</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">58.125</td>
+<td style="text-align: right;">52.811</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.334</td>
+<td style="text-align: right;">0.331</td>
 </tr>
 <tr>
 <td>NumPy (slicing)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">25.278</td>
+<td style="text-align: right;">24.923</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.038</td>
+<td style="text-align: right;">0.028</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">9.048</td>
+<td style="text-align: right;">8.129</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.525</td>
+<td style="text-align: right;">0.511</td>
 </tr>
 <tr>
 <td>PyTorch (conv2d)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">79.262</td>
+<td style="text-align: right;">44.287</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.086</td>
+<td style="text-align: right;">0.093</td>
 </tr>
 </tbody>
 </table>
@@ -5098,52 +5133,52 @@
 <tbody>
 <tr>
 <td>Parakeet (par.scan)</td>
-<td style="text-align: right;">1.389</td>
+<td style="text-align: right;">1.383</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.238</td>
+<td style="text-align: right;">0.236</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (associative_scan)</td>
-<td style="text-align: right;">0.680</td>
+<td style="text-align: right;">0.711</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.462</td>
+<td style="text-align: right;">1.434</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (parallel scan)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">13.104</td>
+<td style="text-align: right;">14.682</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.230</td>
+<td style="text-align: right;">0.221</td>
 </tr>
 <tr>
 <td>Parakeet (SciPy lfilter)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">13.022</td>
+<td style="text-align: right;">12.038</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.238</td>
+<td style="text-align: right;">0.219</td>
 </tr>
 <tr>
 <td>Parakeet (1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">30.414</td>
+<td style="text-align: right;">25.975</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.218</td>
+<td style="text-align: right;">0.205</td>
 </tr>
 <tr>
 <td>SciPy (lfilter)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">63.320</td>
+<td style="text-align: right;">54.607</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.068</td>
+<td style="text-align: right;">0.058</td>
 </tr>
 <tr>
 <td>Numba (1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">22.705</td>
+<td style="text-align: right;">19.922</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.159</td>
+<td style="text-align: right;">0.141</td>
 </tr>
 </tbody>
 </table>
@@ -5162,64 +5197,64 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy)</td>
-<td style="text-align: right;">3.297</td>
-<td style="text-align: right;">13.170</td>
-<td style="text-align: right;">0.715</td>
-<td style="text-align: right;">0.692</td>
+<td style="text-align: right;">3.346</td>
+<td style="text-align: right;">12.671</td>
+<td style="text-align: right;">0.709</td>
+<td style="text-align: right;">0.731</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">3.300</td>
-<td style="text-align: right;">13.440</td>
-<td style="text-align: right;">0.636</td>
-<td style="text-align: right;">0.508</td>
+<td style="text-align: right;">3.353</td>
+<td style="text-align: right;">13.243</td>
+<td style="text-align: right;">0.626</td>
+<td style="text-align: right;">0.514</td>
 </tr>
 <tr>
 <td>PyTorch (torch.compile)</td>
-<td style="text-align: right;">0.407</td>
+<td style="text-align: right;">0.417</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.603</td>
+<td style="text-align: right;">1.565</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (jit)</td>
-<td style="text-align: right;">0.817</td>
+<td style="text-align: right;">0.818</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.394</td>
+<td style="text-align: right;">0.387</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">305.533</td>
+<td style="text-align: right;">304.725</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.554</td>
+<td style="text-align: right;">0.533</td>
 </tr>
 <tr>
 <td>NumPy (matmul + add.at)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">131.753</td>
+<td style="text-align: right;">129.786</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.132</td>
+<td style="text-align: right;">0.130</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">12.705</td>
+<td style="text-align: right;">12.997</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.103</td>
+<td style="text-align: right;">2.861</td>
 </tr>
 <tr>
 <td>PyTorch (cdist + scatter)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">14.825</td>
+<td style="text-align: right;">18.136</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.047</td>
+<td style="text-align: right;">0.046</td>
 </tr>
 <tr>
 <td>scikit-learn (KMeans, 1 iter)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">55.071</td>
+<td style="text-align: right;">54.170</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">0.097</td>
 </tr>
@@ -5229,7 +5264,7 @@
 
 <h2 id="bioinformatics-and-structural-biology-32-core-cpu">13. Bioinformatics and structural biology<a class="headerlink" href="#bioinformatics-and-structural-biology-32-core-cpu" title="Permanent link">&para;</a></h2>
 <p>The alignment, structure and fingerprint workloads use the dataset and sizes named in each figure. The JSON includes the dataset identity for long-read mapping. The mapping benchmark compares in-memory k-mer pseudoalignment with minimap2 alignment. Salmon quantification includes CLI startup and file I/O. The Isovar reference performs exhaustive branching from preconstructed reads, while the array implementations bound contig enumeration.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/bio_algorithms.py#L192"><code>myers</code> / <code>gotoh</code> / <code>kabsch_rmsd</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/bio_gallery.py#L128"><code>tanimoto</code> / <code>single_pass_pileup</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/bio_extended.py#L85"><code>dihedral_backbone</code> / <code>contact_map</code> / <code>fastq_kmers</code> / <code>rnaseq_quant</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/patro_longread_rna.py#L226"><code>stream_map_long_reads</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/examples/isovar_assembly.py#L698"><code>run_isovar_parakeet</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/bio_head_to_head.py#L144"><code>benchmarks/bio_head_to_head.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/isovar_bench.py"><code>benchmarks/isovar_bench.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/bio_algorithms.py#L192"><code>myers</code> / <code>gotoh</code> / <code>kabsch_rmsd</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/bio_gallery.py#L128"><code>tanimoto</code> / <code>single_pass_pileup</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/bio_extended.py#L85"><code>dihedral_backbone</code> / <code>contact_map</code> / <code>fastq_kmers</code> / <code>rnaseq_quant</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/patro_longread_rna.py#L226"><code>stream_map_long_reads</code></a> · <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/examples/isovar_assembly.py#L698"><code>run_isovar_parakeet</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/bio_head_to_head.py#L144"><code>benchmarks/bio_head_to_head.py</code></a> and <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/isovar_bench.py"><code>benchmarks/isovar_bench.py</code></a></p>
 <!-- measurements bio,isovar -->
 
 <h3 id="edit-distance-1000-256-bp">Edit distance (1,000 × 256 bp)<a class="headerlink" href="#edit-distance-1000-256-bp" title="Permanent link">&para;</a></h3>
@@ -5255,44 +5290,44 @@
 <tr>
 <td>Parakeet (Myers, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.815</td>
+<td style="text-align: right;">0.884</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.620</td>
+<td style="text-align: right;">0.564</td>
 </tr>
 <tr>
 <td>Parakeet (Myers, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.481</td>
+<td style="text-align: right;">4.205</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.234</td>
+<td style="text-align: right;">0.181</td>
 </tr>
 <tr>
 <td>Parakeet (naive DP, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.100</td>
+<td style="text-align: right;">3.544</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.262</td>
+<td style="text-align: right;">0.215</td>
 </tr>
 <tr>
 <td>edlib (C++ Myers)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7.483</td>
+<td style="text-align: right;">5.771</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">0.006</td>
 </tr>
 <tr>
 <td>rapidfuzz (C++ SIMD)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.073</td>
+<td style="text-align: right;">4.453</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.005</td>
+<td style="text-align: right;">0.004</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.840</td>
+<td style="text-align: right;">0.801</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.497</td>
+<td style="text-align: right;">2.031</td>
 </tr>
 </tbody>
 </table>
@@ -5311,59 +5346,59 @@
 <tbody>
 <tr>
 <td>Parakeet (tiled)</td>
-<td style="text-align: right;">3.974</td>
+<td style="text-align: right;">4.002</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.349</td>
+<td style="text-align: right;">1.304</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (torch.compile float32)</td>
-<td style="text-align: right;">0.634</td>
+<td style="text-align: right;">0.630</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.292</td>
+<td style="text-align: right;">2.236</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (tiled, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">12.463</td>
+<td style="text-align: right;">31.361</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.928</td>
+<td style="text-align: right;">1.646</td>
 </tr>
 <tr>
 <td>Parakeet (tiled, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">55.654</td>
+<td style="text-align: right;">22.439</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.461</td>
+<td style="text-align: right;">0.515</td>
 </tr>
 <tr>
 <td>Parakeet (naive loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">71.147</td>
+<td style="text-align: right;">59.461</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.270</td>
+<td style="text-align: right;">0.227</td>
 </tr>
 <tr>
 <td>RDKit (C++ BulkTanimoto)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">306.603</td>
+<td style="text-align: right;">268.197</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.303</td>
+<td style="text-align: right;">0.263</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.607</td>
+<td style="text-align: right;">2.183</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.850</td>
+<td style="text-align: right;">0.716</td>
 </tr>
 <tr>
 <td>SciPy (cdist jaccard)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7,759.066</td>
+<td style="text-align: right;">7,621.362</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7.829</td>
+<td style="text-align: right;">7.800</td>
 </tr>
 </tbody>
 </table>
@@ -5396,45 +5431,45 @@
 </tr>
 <tr>
 <td>PyTorch (batched SVD)</td>
-<td style="text-align: right;">1.725</td>
-<td style="text-align: right;">8.050</td>
-<td style="text-align: right;">0.734</td>
-<td style="text-align: right;">0.076</td>
+<td style="text-align: right;">1.656</td>
+<td style="text-align: right;">8.800</td>
+<td style="text-align: right;">0.716</td>
+<td style="text-align: right;">0.090</td>
 </tr>
 <tr>
 <td>Parakeet (par.map, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.547</td>
+<td style="text-align: right;">1.313</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.682</td>
+<td style="text-align: right;">3.974</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.408</td>
+<td style="text-align: right;">1.142</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.894</td>
+<td style="text-align: right;">3.565</td>
 </tr>
 <tr>
 <td>Parakeet (naive loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">16.043</td>
+<td style="text-align: right;">11.308</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.841</td>
+<td style="text-align: right;">2.126</td>
 </tr>
 <tr>
 <td>NumPy (batched SVD)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">27.468</td>
+<td style="text-align: right;">23.430</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.029</td>
+<td style="text-align: right;">0.024</td>
 </tr>
 <tr>
 <td>Biotite (batched f32)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">26.990</td>
+<td style="text-align: right;">22.776</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.027</td>
+<td style="text-align: right;">0.029</td>
 </tr>
 </tbody>
 </table>
@@ -5453,66 +5488,66 @@
 <tbody>
 <tr>
 <td>Parakeet (scatter_add)</td>
-<td style="text-align: right;">21.917</td>
+<td style="text-align: right;">21.765</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.425</td>
+<td style="text-align: right;">0.420</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (scatter_add)</td>
 <td style="text-align: right;">0.760</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.030</td>
+<td style="text-align: right;">0.028</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (scatter, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">23.864</td>
+<td style="text-align: right;">13.526</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.360</td>
+<td style="text-align: right;">0.347</td>
 </tr>
 <tr>
 <td>Parakeet (scatter, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">22.808</td>
+<td style="text-align: right;">13.727</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.247</td>
+<td style="text-align: right;">0.192</td>
 </tr>
 <tr>
 <td>Parakeet (naive loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">21.457</td>
+<td style="text-align: right;">19.187</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.259</td>
+<td style="text-align: right;">0.214</td>
 </tr>
 <tr>
 <td>NumPy (6× bincount)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">68.817</td>
+<td style="text-align: right;">28.878</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.100</td>
+<td style="text-align: right;">0.029</td>
 </tr>
 <tr>
 <td>Numba (1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">8.506</td>
+<td style="text-align: right;">9.563</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.290</td>
+<td style="text-align: right;">0.255</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">85.687</td>
+<td style="text-align: right;">62.985</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.652</td>
+<td style="text-align: right;">2.354</td>
 </tr>
 <tr>
 <td>PyTorch (scatter)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">30.807</td>
+<td style="text-align: right;">11.950</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.034</td>
+<td style="text-align: right;">0.024</td>
 </tr>
 </tbody>
 </table>
@@ -5532,72 +5567,72 @@
 <tr>
 <td>Parakeet (comprehension)</td>
 <td style="text-align: right;">Unsupported</td>
-<td style="text-align: right;">1.375</td>
+<td style="text-align: right;">1.231</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.372</td>
+<td style="text-align: right;">0.309</td>
 </tr>
 <tr>
 <td>Parakeet (par.parfor)</td>
-<td style="text-align: right;">0.224</td>
-<td style="text-align: right;">1.340</td>
-<td style="text-align: right;">0.369</td>
-<td style="text-align: right;">0.305</td>
+<td style="text-align: right;">0.223</td>
+<td style="text-align: right;">1.214</td>
+<td style="text-align: right;">0.367</td>
+<td style="text-align: right;">0.255</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy)</td>
-<td style="text-align: right;">0.393</td>
-<td style="text-align: right;">7.862</td>
-<td style="text-align: right;">2.702</td>
-<td style="text-align: right;">2.294</td>
+<td style="text-align: right;">0.396</td>
+<td style="text-align: right;">5.096</td>
+<td style="text-align: right;">2.546</td>
+<td style="text-align: right;">2.459</td>
 </tr>
 <tr>
 <td>PyTorch (torch.compile)</td>
-<td style="text-align: right;">0.079</td>
+<td style="text-align: right;">0.076</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.754</td>
+<td style="text-align: right;">1.720</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>JAX (jit)</td>
-<td style="text-align: right;">0.181</td>
+<td style="text-align: right;">0.196</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.641</td>
+<td style="text-align: right;">0.617</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">10.488</td>
+<td style="text-align: right;">9.415</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.307</td>
+<td style="text-align: right;">0.239</td>
 </tr>
 <tr>
 <td>NumPy (broadcast)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">33.096</td>
+<td style="text-align: right;">23.890</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.037</td>
+<td style="text-align: right;">0.024</td>
 </tr>
 <tr>
 <td>Biotite (dihedral)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">42.768</td>
+<td style="text-align: right;">29.969</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.043</td>
+<td style="text-align: right;">0.030</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.434</td>
+<td style="text-align: right;">1.334</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.986</td>
+<td style="text-align: right;">0.845</td>
 </tr>
 <tr>
 <td>PyTorch (vectorized)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">12.143</td>
+<td style="text-align: right;">9.740</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.026</td>
+<td style="text-align: right;">0.018</td>
 </tr>
 </tbody>
 </table>
@@ -5616,80 +5651,80 @@
 <tbody>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">2.194</td>
+<td style="text-align: right;">2.200</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.413</td>
+<td style="text-align: right;">0.411</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (filter_pairs)</td>
-<td style="text-align: right;">1.652</td>
+<td style="text-align: right;">1.646</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.336</td>
+<td style="text-align: right;">0.333</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>PyTorch (cdist + nonzero)</td>
-<td style="text-align: right;">0.833</td>
+<td style="text-align: right;">0.824</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.036</td>
+<td style="text-align: right;">0.034</td>
 <td style="text-align: right;">—</td>
 </tr>
 <tr>
 <td>Parakeet (cell list, multicore)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.769</td>
+<td style="text-align: right;">1.442</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.802</td>
+<td style="text-align: right;">0.651</td>
 </tr>
 <tr>
 <td>Parakeet (filtered comprehension)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">2.458</td>
+<td style="text-align: right;">1.813</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.306</td>
+<td style="text-align: right;">0.280</td>
 </tr>
 <tr>
 <td>Parakeet (par.filter_pairs)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">3.444</td>
+<td style="text-align: right;">2.198</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.290</td>
+<td style="text-align: right;">0.230</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">15.255</td>
+<td style="text-align: right;">13.007</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.289</td>
+<td style="text-align: right;">0.223</td>
 </tr>
 <tr>
 <td>SciPy (cKDTree.query_pairs)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.589</td>
+<td style="text-align: right;">4.839</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.006</td>
+<td style="text-align: right;">0.005</td>
 </tr>
 <tr>
 <td>Biotite (CellList)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">7.789</td>
+<td style="text-align: right;">6.311</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">0.007</td>
 </tr>
 <tr>
 <td>Numba (parallel O(N^2))</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">5.447</td>
+<td style="text-align: right;">4.207</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.472</td>
+<td style="text-align: right;">1.198</td>
 </tr>
 <tr>
 <td>SciPy (cdist full matrix)</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">117.748</td>
+<td style="text-align: right;">89.149</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">0.131</td>
+<td style="text-align: right;">0.081</td>
 </tr>
 </tbody>
 </table>
@@ -5706,38 +5741,38 @@
 <tbody>
 <tr>
 <td>Parakeet (score-only, multicore)</td>
-<td style="text-align: right;">1.271</td>
-<td style="text-align: right;">0.361</td>
+<td style="text-align: right;">0.997</td>
+<td style="text-align: right;">0.313</td>
 </tr>
 <tr>
 <td>Parakeet (traceback, multicore)</td>
-<td style="text-align: right;">1.357</td>
-<td style="text-align: right;">0.613</td>
+<td style="text-align: right;">1.210</td>
+<td style="text-align: right;">0.516</td>
 </tr>
 <tr>
 <td>Parakeet (traceback, 1T)</td>
-<td style="text-align: right;">63.690</td>
-<td style="text-align: right;">0.609</td>
+<td style="text-align: right;">11.477</td>
+<td style="text-align: right;">0.424</td>
 </tr>
 <tr>
 <td>Biopython (C PairwiseAligner)</td>
-<td style="text-align: right;">16.024</td>
-<td style="text-align: right;">0.017</td>
+<td style="text-align: right;">15.168</td>
+<td style="text-align: right;">0.016</td>
 </tr>
 <tr>
 <td>Biotite (Cython align_optimal)</td>
-<td style="text-align: right;">24.462</td>
-<td style="text-align: right;">0.033</td>
+<td style="text-align: right;">21.057</td>
+<td style="text-align: right;">0.022</td>
 </tr>
 <tr>
 <td>parasail (C SIMD)</td>
-<td style="text-align: right;">13.140</td>
-<td style="text-align: right;">0.013</td>
+<td style="text-align: right;">9.107</td>
+<td style="text-align: right;">0.009</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">1.326</td>
-<td style="text-align: right;">1.646</td>
+<td style="text-align: right;">1.253</td>
+<td style="text-align: right;">1.609</td>
 </tr>
 </tbody>
 </table>
@@ -5754,23 +5789,23 @@
 <tbody>
 <tr>
 <td>Parakeet (multicore)</td>
-<td style="text-align: right;">1.692</td>
-<td style="text-align: right;">0.606</td>
+<td style="text-align: right;">1.497</td>
+<td style="text-align: right;">0.556</td>
 </tr>
 <tr>
 <td>Parakeet (c, 1T)</td>
-<td style="text-align: right;">10.035</td>
-<td style="text-align: right;">0.546</td>
+<td style="text-align: right;">9.689</td>
+<td style="text-align: right;">0.477</td>
 </tr>
 <tr>
 <td>minimap2 (mappy, multithreaded)</td>
-<td style="text-align: right;">100.647</td>
-<td style="text-align: right;">0.109</td>
+<td style="text-align: right;">94.436</td>
+<td style="text-align: right;">0.093</td>
 </tr>
 <tr>
 <td>minimap2 (mappy, 1T)</td>
-<td style="text-align: right;">1,282.438</td>
-<td style="text-align: right;">1.472</td>
+<td style="text-align: right;">1,135.997</td>
+<td style="text-align: right;">1.416</td>
 </tr>
 </tbody>
 </table>
@@ -5787,28 +5822,28 @@
 <tbody>
 <tr>
 <td>Parakeet (rolling parfor)</td>
-<td style="text-align: right;">182.921</td>
-<td style="text-align: right;">0.629</td>
+<td style="text-align: right;">146.854</td>
+<td style="text-align: right;">0.512</td>
 </tr>
 <tr>
 <td>Parakeet (read comprehension)</td>
-<td style="text-align: right;">188.791</td>
-<td style="text-align: right;">0.725</td>
+<td style="text-align: right;">133.036</td>
+<td style="text-align: right;">0.560</td>
 </tr>
 <tr>
 <td>Parakeet (rolling loop, 1T)</td>
-<td style="text-align: right;">557.305</td>
-<td style="text-align: right;">0.936</td>
+<td style="text-align: right;">199.432</td>
+<td style="text-align: right;">0.535</td>
 </tr>
 <tr>
 <td>Numba (parallel rolling)</td>
-<td style="text-align: right;">524.017</td>
-<td style="text-align: right;">4.246</td>
+<td style="text-align: right;">497.912</td>
+<td style="text-align: right;">3.663</td>
 </tr>
 <tr>
 <td>Biotite (KmerAlphabet)</td>
-<td style="text-align: right;">6,577.388</td>
-<td style="text-align: right;">10.508</td>
+<td style="text-align: right;">7,652.439</td>
+<td style="text-align: right;">11.511</td>
 </tr>
 </tbody>
 </table>
@@ -5825,33 +5860,33 @@
 <tbody>
 <tr>
 <td>Parakeet (rolling EC + EM, multicore)</td>
-<td style="text-align: right;">9.623</td>
-<td style="text-align: right;">0.784</td>
+<td style="text-align: right;">9.855</td>
+<td style="text-align: right;">0.752</td>
 </tr>
 <tr>
 <td>Parakeet (k-mer + EM, multicore)</td>
-<td style="text-align: right;">142.896</td>
-<td style="text-align: right;">0.733</td>
+<td style="text-align: right;">135.653</td>
+<td style="text-align: right;">0.575</td>
 </tr>
 <tr>
 <td>Parakeet (rolling EC + EM, 1T)</td>
-<td style="text-align: right;">78.536</td>
-<td style="text-align: right;">0.743</td>
+<td style="text-align: right;">76.953</td>
+<td style="text-align: right;">0.565</td>
 </tr>
 <tr>
 <td>salmon quant (C++ CLI, multithreaded)</td>
-<td style="text-align: right;">1,034.975</td>
-<td style="text-align: right;">1.037</td>
+<td style="text-align: right;">1,008.030</td>
+<td style="text-align: right;">0.988</td>
 </tr>
 <tr>
 <td>minimap2 (mappy, multithreaded) + EM</td>
-<td style="text-align: right;">3,824.879</td>
-<td style="text-align: right;">4.025</td>
+<td style="text-align: right;">2,707.607</td>
+<td style="text-align: right;">3.033</td>
 </tr>
 <tr>
 <td>Numba (parallel EC + EM)</td>
-<td style="text-align: right;">73.273</td>
-<td style="text-align: right;">4.858</td>
+<td style="text-align: right;">75.291</td>
+<td style="text-align: right;">3.828</td>
 </tr>
 </tbody>
 </table>
@@ -5868,28 +5903,28 @@
 <tbody>
 <tr>
 <td>Parakeet (par.parfor, 32T)</td>
-<td style="text-align: right;">3.720</td>
-<td style="text-align: right;">1.749</td>
+<td style="text-align: right;">4.343</td>
+<td style="text-align: right;">1.407</td>
 </tr>
 <tr>
 <td>Parakeet (1T)</td>
-<td style="text-align: right;">24.905</td>
-<td style="text-align: right;">0.028</td>
+<td style="text-align: right;">24.321</td>
+<td style="text-align: right;">0.030</td>
 </tr>
 <tr>
 <td>Numba (parallel, 32T)</td>
-<td style="text-align: right;">12.683</td>
-<td style="text-align: right;">13.259</td>
+<td style="text-align: right;">12.559</td>
+<td style="text-align: right;">11.235</td>
 </tr>
 <tr>
 <td>isovar (openvax Python)</td>
-<td style="text-align: right;">15,641.841</td>
-<td style="text-align: right;">15.591</td>
+<td style="text-align: right;">11,485.509</td>
+<td style="text-align: right;">11.709</td>
 </tr>
 <tr>
 <td>Python (pure reference)</td>
-<td style="text-align: right;">2,444.796</td>
-<td style="text-align: right;">2.448</td>
+<td style="text-align: right;">1,847.926</td>
+<td style="text-align: right;">1.855</td>
 </tr>
 </tbody>
 </table>
@@ -5897,7 +5932,7 @@
 
 <h2 id="tabular-pandas-and-idiomatic-python-styles">14. Tabular / pandas and idiomatic Python styles<a class="headerlink" href="#tabular-pandas-and-idiomatic-python-styles" title="Permanent link">&para;</a></h2>
 <p>Direct pandas inputs include conversion at the JIT boundary. The prepacked variants measure the array computation on already-converted inputs.</p>
-<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/parakeet/pandas.py"><code>parakeet/pandas.py</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.0/benchmarks/pandas_suite.py#L289"><code>benchmarks/pandas_suite.py</code></a></p>
+<p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/parakeet/pandas.py"><code>parakeet/pandas.py</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.27.1/benchmarks/pandas_suite.py#L289"><code>benchmarks/pandas_suite.py</code></a></p>
 <!-- measurements pandas -->
 
 <h3 id="filter-groupby-4-agg-500k-rows-64-groups">Filter + GroupBy 4-Agg (500k rows, 64 groups)<a class="headerlink" href="#filter-groupby-4-agg-500k-rows-64-groups" title="Permanent link">&para;</a></h3>
@@ -5913,33 +5948,33 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy + scatter)</td>
-<td style="text-align: right;">1.827</td>
-<td style="text-align: right;">0.568</td>
+<td style="text-align: right;">1.732</td>
+<td style="text-align: right;">0.543</td>
 </tr>
 <tr>
 <td>Parakeet (pandas, dense keys)</td>
-<td style="text-align: right;">3.354</td>
-<td style="text-align: right;">0.958</td>
+<td style="text-align: right;">3.227</td>
+<td style="text-align: right;">0.827</td>
 </tr>
 <tr>
 <td>Parakeet (SeriesGroupBy .agg)</td>
-<td style="text-align: right;">3.361</td>
-<td style="text-align: right;">0.668</td>
+<td style="text-align: right;">3.358</td>
+<td style="text-align: right;">0.633</td>
 </tr>
 <tr>
 <td>Parakeet (pandas, dynamic keys)</td>
-<td style="text-align: right;">32.861</td>
-<td style="text-align: right;">0.884</td>
+<td style="text-align: right;">45.421</td>
+<td style="text-align: right;">0.812</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.DataFrame)</td>
-<td style="text-align: right;">57.319</td>
-<td style="text-align: right;">0.053</td>
+<td style="text-align: right;">39.827</td>
+<td style="text-align: right;">0.059</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">22.418</td>
-<td style="text-align: right;">0.030</td>
+<td style="text-align: right;">12.283</td>
+<td style="text-align: right;">0.018</td>
 </tr>
 </tbody>
 </table>
@@ -5956,18 +5991,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">51.761</td>
-<td style="text-align: right;">0.781</td>
+<td style="text-align: right;">46.145</td>
+<td style="text-align: right;">0.676</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.DataFrame)</td>
-<td style="text-align: right;">73.357</td>
-<td style="text-align: right;">0.049</td>
+<td style="text-align: right;">56.756</td>
+<td style="text-align: right;">0.039</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">20.853</td>
-<td style="text-align: right;">0.029</td>
+<td style="text-align: right;">13.445</td>
+<td style="text-align: right;">0.022</td>
 </tr>
 </tbody>
 </table>
@@ -5984,18 +6019,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">13.505</td>
-<td style="text-align: right;">0.933</td>
+<td style="text-align: right;">13.086</td>
+<td style="text-align: right;">0.795</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.DataFrame)</td>
-<td style="text-align: right;">18.398</td>
-<td style="text-align: right;">0.017</td>
+<td style="text-align: right;">16.698</td>
+<td style="text-align: right;">0.018</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">8.244</td>
-<td style="text-align: right;">0.014</td>
+<td style="text-align: right;">8.090</td>
+<td style="text-align: right;">0.011</td>
 </tr>
 </tbody>
 </table>
@@ -6012,18 +6047,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">2.321</td>
-<td style="text-align: right;">0.354</td>
+<td style="text-align: right;">2.203</td>
+<td style="text-align: right;">0.322</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.DataFrame)</td>
-<td style="text-align: right;">6.582</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">6.053</td>
+<td style="text-align: right;">0.006</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">4.926</td>
-<td style="text-align: right;">0.011</td>
+<td style="text-align: right;">4.811</td>
+<td style="text-align: right;">0.010</td>
 </tr>
 </tbody>
 </table>
@@ -6040,18 +6075,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">2.233</td>
-<td style="text-align: right;">0.540</td>
+<td style="text-align: right;">10.586</td>
+<td style="text-align: right;">0.475</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.Series)</td>
-<td style="text-align: right;">4.343</td>
-<td style="text-align: right;">0.004</td>
+<td style="text-align: right;">12.553</td>
+<td style="text-align: right;">0.012</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">21.288</td>
-<td style="text-align: right;">0.035</td>
+<td style="text-align: right;">27.279</td>
+<td style="text-align: right;">0.034</td>
 </tr>
 </tbody>
 </table>
@@ -6068,18 +6103,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">22.900</td>
-<td style="text-align: right;">0.551</td>
+<td style="text-align: right;">21.845</td>
+<td style="text-align: right;">0.480</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.Series)</td>
-<td style="text-align: right;">9.318</td>
-<td style="text-align: right;">0.022</td>
+<td style="text-align: right;">22.174</td>
+<td style="text-align: right;">0.023</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">26.387</td>
-<td style="text-align: right;">0.033</td>
+<td style="text-align: right;">29.160</td>
+<td style="text-align: right;">0.047</td>
 </tr>
 </tbody>
 </table>
@@ -6096,23 +6131,23 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">1.637</td>
-<td style="text-align: right;">0.436</td>
+<td style="text-align: right;">1.603</td>
+<td style="text-align: right;">0.408</td>
 </tr>
 <tr>
 <td>pandas (eager, object str)</td>
-<td style="text-align: right;">18.059</td>
-<td style="text-align: right;">0.022</td>
+<td style="text-align: right;">16.544</td>
+<td style="text-align: right;">0.023</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.Series Arrow)</td>
-<td style="text-align: right;">2.149</td>
-<td style="text-align: right;">0.002</td>
+<td style="text-align: right;">1.715</td>
+<td style="text-align: right;">0.003</td>
 </tr>
 <tr>
 <td>pandas (eager, pyarrow str)</td>
-<td style="text-align: right;">18.251</td>
-<td style="text-align: right;">0.026</td>
+<td style="text-align: right;">16.523</td>
+<td style="text-align: right;">0.022</td>
 </tr>
 </tbody>
 </table>
@@ -6129,18 +6164,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">10.412</td>
-<td style="text-align: right;">0.742</td>
+<td style="text-align: right;">10.297</td>
+<td style="text-align: right;">0.585</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.Series Float64)</td>
-<td style="text-align: right;">11.720</td>
-<td style="text-align: right;">0.012</td>
+<td style="text-align: right;">11.125</td>
+<td style="text-align: right;">0.016</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">27.188</td>
-<td style="text-align: right;">0.030</td>
+<td style="text-align: right;">23.697</td>
+<td style="text-align: right;">0.029</td>
 </tr>
 </tbody>
 </table>
@@ -6157,18 +6192,18 @@
 <tbody>
 <tr>
 <td>Parakeet (parakeet.pandas)</td>
-<td style="text-align: right;">4.257</td>
-<td style="text-align: right;">0.405</td>
+<td style="text-align: right;">4.182</td>
+<td style="text-align: right;">0.360</td>
 </tr>
 <tr>
 <td>Parakeet (direct pd.DataFrame)</td>
-<td style="text-align: right;">8.119</td>
-<td style="text-align: right;">0.009</td>
+<td style="text-align: right;">7.807</td>
+<td style="text-align: right;">0.008</td>
 </tr>
 <tr>
 <td>pandas (eager)</td>
-<td style="text-align: right;">24.228</td>
-<td style="text-align: right;">0.028</td>
+<td style="text-align: right;">23.220</td>
+<td style="text-align: right;">0.030</td>
 </tr>
 </tbody>
 </table>
@@ -6185,13 +6220,13 @@
 <tbody>
 <tr>
 <td>Parakeet (@par.record class)</td>
-<td style="text-align: right;">0.388</td>
-<td style="text-align: right;">0.221</td>
+<td style="text-align: right;">0.470</td>
+<td style="text-align: right;">0.199</td>
 </tr>
 <tr>
 <td>Python class + NumPy (eager)</td>
-<td style="text-align: right;">1.528</td>
-<td style="text-align: right;">0.003</td>
+<td style="text-align: right;">1.299</td>
+<td style="text-align: right;">0.004</td>
 </tr>
 </tbody>
 </table>
@@ -6208,23 +6243,23 @@
 <tbody>
 <tr>
 <td>Parakeet (set comprehension)</td>
-<td style="text-align: right;">2.254</td>
-<td style="text-align: right;">0.186</td>
+<td style="text-align: right;">2.241</td>
+<td style="text-align: right;">0.160</td>
 </tr>
 <tr>
 <td>Parakeet (Alphabet LUT)</td>
-<td style="text-align: right;">1.075</td>
-<td style="text-align: right;">0.182</td>
+<td style="text-align: right;">0.973</td>
+<td style="text-align: right;">0.169</td>
 </tr>
 <tr>
 <td>Parakeet (loop, 1T)</td>
-<td style="text-align: right;">2.764</td>
-<td style="text-align: right;">0.156</td>
+<td style="text-align: right;">2.365</td>
+<td style="text-align: right;">0.140</td>
 </tr>
 <tr>
 <td>NumPy (broadcast)</td>
-<td style="text-align: right;">13.572</td>
-<td style="text-align: right;">0.017</td>
+<td style="text-align: right;">12.063</td>
+<td style="text-align: right;">0.013</td>
 </tr>
 </tbody>
 </table>
@@ -6248,63 +6283,68 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">0.582</td>
-<td style="text-align: right;">0.680</td>
+<td style="text-align: right;">0.429</td>
+<td style="text-align: right;">0.515</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">0.599</td>
-<td style="text-align: right;">0.437</td>
+<td style="text-align: right;">0.485</td>
+<td style="text-align: right;">0.294</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">0.608</td>
-<td style="text-align: right;">0.401</td>
+<td style="text-align: right;">0.476</td>
+<td style="text-align: right;">0.297</td>
 </tr>
 <tr>
 <td>Parakeet (par.map)</td>
-<td style="text-align: right;">0.668</td>
-<td style="text-align: right;">0.407</td>
+<td style="text-align: right;">0.484</td>
+<td style="text-align: right;">0.313</td>
 </tr>
 <tr>
 <td>Parakeet (for loop)</td>
-<td style="text-align: right;">0.537</td>
-<td style="text-align: right;">0.411</td>
+<td style="text-align: right;">0.440</td>
+<td style="text-align: right;">0.298</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">0.319</td>
-<td style="text-align: right;">1.164</td>
+<td style="text-align: right;">0.263</td>
+<td style="text-align: right;">0.860</td>
 </tr>
 <tr>
 <td>Faiss (IndexFlatL2)</td>
-<td style="text-align: right;">0.066</td>
-<td style="text-align: right;">0.006</td>
+<td style="text-align: right;">0.060</td>
+<td style="text-align: right;">0.004</td>
 </tr>
 <tr>
 <td>SciPy (cKDTree)</td>
-<td style="text-align: right;">9.222</td>
-<td style="text-align: right;">0.010</td>
+<td style="text-align: right;">6.315</td>
+<td style="text-align: right;">0.007</td>
 </tr>
 <tr>
 <td>scikit-learn (brute)</td>
-<td style="text-align: right;">1.177</td>
-<td style="text-align: right;">0.024</td>
+<td style="text-align: right;">0.806</td>
+<td style="text-align: right;">0.016</td>
 </tr>
 <tr>
 <td>PyKeOps</td>
-<td style="text-align: right;">0.086</td>
-<td style="text-align: right;">6.459</td>
+<td style="text-align: right;">0.048</td>
+<td style="text-align: right;">3.701</td>
 </tr>
 <tr>
 <td>PyTorch (cdist)</td>
-<td style="text-align: right;">0.424</td>
-<td style="text-align: right;">0.019</td>
+<td style="text-align: right;">0.317</td>
+<td style="text-align: right;">0.017</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">16.350</td>
-<td style="text-align: right;">0.018</td>
+<td style="text-align: right;">10.793</td>
+<td style="text-align: right;">0.014</td>
+</tr>
+<tr>
+<td>JAX jit (blocked GEMM)</td>
+<td style="text-align: right;">1.294</td>
+<td style="text-align: right;">0.166</td>
 </tr>
 </tbody>
 </table>
@@ -6322,53 +6362,58 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">1.298</td>
-<td style="text-align: right;">0.477</td>
+<td style="text-align: right;">1.046</td>
+<td style="text-align: right;">0.347</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">1.235</td>
-<td style="text-align: right;">0.326</td>
+<td style="text-align: right;">1.041</td>
+<td style="text-align: right;">0.247</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">0.917</td>
-<td style="text-align: right;">0.292</td>
+<td style="text-align: right;">0.666</td>
+<td style="text-align: right;">0.231</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">1.289</td>
-<td style="text-align: right;">0.330</td>
+<td style="text-align: right;">1.040</td>
+<td style="text-align: right;">0.249</td>
 </tr>
 <tr>
 <td>Parakeet (for loop)</td>
-<td style="text-align: right;">3.109</td>
-<td style="text-align: right;">0.335</td>
+<td style="text-align: right;">2.672</td>
+<td style="text-align: right;">0.259</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">0.700</td>
-<td style="text-align: right;">1.903</td>
+<td style="text-align: right;">0.572</td>
+<td style="text-align: right;">1.187</td>
 </tr>
 <tr>
 <td>PyKeOps</td>
-<td style="text-align: right;">0.226</td>
-<td style="text-align: right;">5.194</td>
+<td style="text-align: right;">0.136</td>
+<td style="text-align: right;">3.571</td>
 </tr>
 <tr>
 <td>SciPy (cdist)</td>
-<td style="text-align: right;">1.602</td>
-<td style="text-align: right;">0.009</td>
+<td style="text-align: right;">1.005</td>
+<td style="text-align: right;">0.006</td>
 </tr>
 <tr>
 <td>PyTorch (cdist)</td>
-<td style="text-align: right;">0.774</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">0.543</td>
+<td style="text-align: right;">0.002</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">17.525</td>
-<td style="text-align: right;">0.017</td>
+<td style="text-align: right;">11.628</td>
+<td style="text-align: right;">0.009</td>
+</tr>
+<tr>
+<td>JAX jit (blocked GEMM)</td>
+<td style="text-align: right;">2.428</td>
+<td style="text-align: right;">0.085</td>
 </tr>
 </tbody>
 </table>
@@ -6386,63 +6431,68 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">1.640</td>
+<td style="text-align: right;">1.337</td>
 <td style="text-align: right;">0.002</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">1.763</td>
-<td style="text-align: right;">0.002</td>
+<td style="text-align: right;">1.281</td>
+<td style="text-align: right;">0.001</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">1.682</td>
-<td style="text-align: right;">0.002</td>
+<td style="text-align: right;">1.301</td>
+<td style="text-align: right;">0.001</td>
 </tr>
 <tr>
 <td>Parakeet (par.map)</td>
-<td style="text-align: right;">1.805</td>
-<td style="text-align: right;">0.002</td>
+<td style="text-align: right;">1.288</td>
+<td style="text-align: right;">0.001</td>
 </tr>
 <tr>
 <td>Parakeet (for loop)</td>
-<td style="text-align: right;">1.599</td>
-<td style="text-align: right;">0.002</td>
+<td style="text-align: right;">1.288</td>
+<td style="text-align: right;">0.001</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">5.101</td>
-<td style="text-align: right;">0.005</td>
+<td style="text-align: right;">4.081</td>
+<td style="text-align: right;">0.003</td>
 </tr>
 <tr>
 <td>Faiss (IndexFlatL2)</td>
-<td style="text-align: right;">0.979</td>
-<td style="text-align: right;">0.002</td>
+<td style="text-align: right;">0.507</td>
+<td style="text-align: right;">0.001</td>
 </tr>
 <tr>
 <td>SciPy (cKDTree)</td>
-<td style="text-align: right;">14.507</td>
-<td style="text-align: right;">0.023</td>
+<td style="text-align: right;">10.473</td>
+<td style="text-align: right;">0.016</td>
 </tr>
 <tr>
 <td>scikit-learn (brute)</td>
-<td style="text-align: right;">19.000</td>
-<td style="text-align: right;">0.023</td>
+<td style="text-align: right;">13.661</td>
+<td style="text-align: right;">0.014</td>
 </tr>
 <tr>
 <td>PyKeOps</td>
-<td style="text-align: right;">2.321</td>
+<td style="text-align: right;">1.716</td>
 <td style="text-align: right;">0.005</td>
 </tr>
 <tr>
 <td>PyTorch (cdist)</td>
-<td style="text-align: right;">1.642</td>
-<td style="text-align: right;">0.021</td>
+<td style="text-align: right;">1.132</td>
+<td style="text-align: right;">0.015</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">356.770</td>
-<td style="text-align: right;">0.342</td>
+<td style="text-align: right;">233.167</td>
+<td style="text-align: right;">0.233</td>
+</tr>
+<tr>
+<td>JAX jit (blocked GEMM)</td>
+<td style="text-align: right;">5.702</td>
+<td style="text-align: right;">0.070</td>
 </tr>
 </tbody>
 </table>
@@ -6460,53 +6510,58 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">4.960</td>
+<td style="text-align: right;">4.238</td>
 <td style="text-align: right;">0.005</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">4.582</td>
-<td style="text-align: right;">0.005</td>
-</tr>
-<tr>
-<td>Parakeet (comprehension)</td>
-<td style="text-align: right;">3.570</td>
+<td style="text-align: right;">4.228</td>
 <td style="text-align: right;">0.004</td>
 </tr>
 <tr>
+<td>Parakeet (comprehension)</td>
+<td style="text-align: right;">3.092</td>
+<td style="text-align: right;">0.003</td>
+</tr>
+<tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">4.614</td>
-<td style="text-align: right;">0.005</td>
+<td style="text-align: right;">4.223</td>
+<td style="text-align: right;">0.004</td>
 </tr>
 <tr>
 <td>Parakeet (for loop)</td>
-<td style="text-align: right;">23.212</td>
-<td style="text-align: right;">0.018</td>
+<td style="text-align: right;">18.404</td>
+<td style="text-align: right;">0.014</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">5.902</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">5.337</td>
+<td style="text-align: right;">0.006</td>
 </tr>
 <tr>
 <td>PyKeOps</td>
-<td style="text-align: right;">4.762</td>
-<td style="text-align: right;">0.008</td>
+<td style="text-align: right;">3.390</td>
+<td style="text-align: right;">0.006</td>
 </tr>
 <tr>
 <td>SciPy (cdist)</td>
-<td style="text-align: right;">100.195</td>
-<td style="text-align: right;">0.096</td>
+<td style="text-align: right;">59.757</td>
+<td style="text-align: right;">0.056</td>
 </tr>
 <tr>
 <td>PyTorch (cdist)</td>
-<td style="text-align: right;">36.245</td>
-<td style="text-align: right;">0.130</td>
+<td style="text-align: right;">14.032</td>
+<td style="text-align: right;">0.044</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">367.273</td>
-<td style="text-align: right;">0.393</td>
+<td style="text-align: right;">250.406</td>
+<td style="text-align: right;">0.265</td>
+</tr>
+<tr>
+<td>JAX jit (blocked GEMM)</td>
+<td style="text-align: right;">9.009</td>
+<td style="text-align: right;">0.081</td>
 </tr>
 </tbody>
 </table>
@@ -6524,28 +6579,33 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">2.762</td>
-<td style="text-align: right;">0.339</td>
+<td style="text-align: right;">1.817</td>
+<td style="text-align: right;">0.242</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">2.141</td>
-<td style="text-align: right;">0.352</td>
+<td style="text-align: right;">1.809</td>
+<td style="text-align: right;">0.242</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">11.554</td>
-<td style="text-align: right;">0.998</td>
+<td style="text-align: right;">9.513</td>
+<td style="text-align: right;">0.805</td>
 </tr>
 <tr>
 <td>PyTorch SDPA</td>
-<td style="text-align: right;">0.396</td>
-<td style="text-align: right;">0.006</td>
+<td style="text-align: right;">0.277</td>
+<td style="text-align: right;">0.003</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">7.342</td>
-<td style="text-align: right;">0.024</td>
+<td style="text-align: right;">4.978</td>
+<td style="text-align: right;">0.006</td>
+</tr>
+<tr>
+<td>JAX jit (causal SDPA)</td>
+<td style="text-align: right;">2.445</td>
+<td style="text-align: right;">0.086</td>
 </tr>
 </tbody>
 </table>
@@ -6563,28 +6623,33 @@
 <tbody>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">2.369</td>
-<td style="text-align: right;">0.324</td>
+<td style="text-align: right;">1.737</td>
+<td style="text-align: right;">0.234</td>
 </tr>
 <tr>
 <td>Parakeet (par.nn helpers)</td>
-<td style="text-align: right;">2.329</td>
-<td style="text-align: right;">0.316</td>
+<td style="text-align: right;">1.701</td>
+<td style="text-align: right;">0.233</td>
 </tr>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">45.780</td>
-<td style="text-align: right;">0.312</td>
+<td style="text-align: right;">13.334</td>
+<td style="text-align: right;">0.221</td>
 </tr>
 <tr>
 <td>PyTorch (cross_entropy)</td>
-<td style="text-align: right;">0.514</td>
+<td style="text-align: right;">0.311</td>
 <td style="text-align: right;">0.004</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">4.002</td>
-<td style="text-align: right;">0.013</td>
+<td style="text-align: right;">1.748</td>
+<td style="text-align: right;">0.006</td>
+</tr>
+<tr>
+<td>JAX jit (blocked logsumexp)</td>
+<td style="text-align: right;">2.609</td>
+<td style="text-align: right;">0.098</td>
 </tr>
 </tbody>
 </table>
@@ -6602,53 +6667,58 @@
 <tbody>
 <tr>
 <td>Parakeet (par.* combinators)</td>
-<td style="text-align: right;">0.683</td>
-<td style="text-align: right;">0.294</td>
+<td style="text-align: right;">0.598</td>
+<td style="text-align: right;">0.263</td>
 </tr>
 <tr>
 <td>Parakeet (comprehension)</td>
-<td style="text-align: right;">0.690</td>
-<td style="text-align: right;">0.301</td>
+<td style="text-align: right;">0.502</td>
+<td style="text-align: right;">0.219</td>
 </tr>
 <tr>
 <td>Parakeet (NumPy broadcast)</td>
-<td style="text-align: right;">0.691</td>
-<td style="text-align: right;">0.300</td>
+<td style="text-align: right;">0.506</td>
+<td style="text-align: right;">0.212</td>
 </tr>
 <tr>
 <td>Parakeet (for loop)</td>
-<td style="text-align: right;">0.729</td>
-<td style="text-align: right;">0.287</td>
+<td style="text-align: right;">0.558</td>
+<td style="text-align: right;">0.207</td>
 </tr>
 <tr>
 <td>Numba (parallel)</td>
-<td style="text-align: right;">0.682</td>
-<td style="text-align: right;">2.681</td>
+<td style="text-align: right;">0.567</td>
+<td style="text-align: right;">1.814</td>
 </tr>
 <tr>
 <td>Numba (serial)</td>
-<td style="text-align: right;">0.318</td>
-<td style="text-align: right;">0.381</td>
+<td style="text-align: right;">0.206</td>
+<td style="text-align: right;">0.266</td>
 </tr>
 <tr>
 <td>PyTorch (scatter_add)</td>
-<td style="text-align: right;">0.488</td>
+<td style="text-align: right;">0.357</td>
 <td style="text-align: right;">0.001</td>
 </tr>
 <tr>
 <td>NumPy</td>
-<td style="text-align: right;">0.775</td>
+<td style="text-align: right;">0.621</td>
 <td style="text-align: right;">0.001</td>
+</tr>
+<tr>
+<td>JAX jit (segment sum)</td>
+<td style="text-align: right;">0.579</td>
+<td style="text-align: right;">0.061</td>
 </tr>
 </tbody>
 </table>
 <!-- end measurements -->
 
 <h2 id="hardware-methodology-and-raw-data">16. Unified suite, methodology, and raw data<a class="headerlink" href="#hardware-methodology-and-raw-data" title="Permanent link">&para;</a></h2>
-<p>Each worker checked out the release commit. Each CPU worker had its affinity restricted to 32 logical CPUs. GPU timings use hardware CUDA with synchronized measurements. The raw bundles include per-stage hardware and software provenance, input shapes and the observations for each implementation. The A100 scientific and bio runs used a benchmark-only update that records unsuccessful rows and compares directed CSR contact edges with the upper-triangle reference. <a href="https://github.com/iskandr/parakeet/commit/d87648d6aa3258b162c92a9aff484b4abe56f3fc">Validation change</a>. A memory limit or unsupported operation appears in its table row. An em dash means the harness did not report that measurement.</p>
+<p>Each worker checked out the measured v1.27.1 candidate commit listed below. Each CPU worker had its affinity restricted to 32 logical CPUs. GPU timings use hardware CUDA with synchronized measurements. The raw bundles include per-stage hardware and software provenance, input shapes and the observations for each implementation. Every suite bundle was checked for failed jobs and numerical mismatches. A memory limit or unsupported operation appears in its table row. An em dash means the harness did not report that measurement.</p>
 <!-- hardware records -->
 
-<p>Measured commit <a href="https://github.com/iskandr/parakeet/commit/f151197d39da52bdecb61d3597bb0f4b8cca4be5"><code>f151197d39da</code></a>.</p>
+<p>Measured commit <a href="https://github.com/iskandr/parakeet/commit/89b1d9abdd99027a09c5954297b94e6389833931"><code>89b1d9abdd99</code></a>.</p>
 <table>
 <thead>
 <tr>
@@ -6679,15 +6749,15 @@
 </tr>
 </tbody>
 </table>
-<p>A100 runs · <a href="https://modal.com/apps/iskandr/main/ap-uNbjXpCeWh8s8eFnrIVY5p">array, pairwise, guide</a> · <a href="https://modal.com/apps/iskandr/main/ap-yP9h6gSjtykaTxeLAlI7HA">cuda_compilers</a> · <a href="https://modal.com/apps/iskandr/main/ap-OjJq8ACf4mrwuzW6DgINet">diverse</a> · <a href="https://modal.com/apps/iskandr/main/ap-I600dPh22q7neK7rUIbYYL">nanogpt</a> · <a href="https://modal.com/apps/iskandr/main/ap-Ru3qxK1L7oQqfIyfO95rpD">scientific, bio</a></p>
-<p>32-core CPU runs · <a href="https://modal.com/apps/iskandr/main/ap-8etB0VzR2u3nJV9fXo0SNa">array, shape_reuse</a> · <a href="https://modal.com/apps/iskandr/main/ap-QUF9VQLNVdbi9rhuFPX2jd">bio, isovar</a> · <a href="https://modal.com/apps/iskandr/main/ap-htK0puJteOuuOSKrG3j8ZL">diverse, guide</a> · <a href="https://modal.com/apps/iskandr/main/ap-VcTmf2YKDRHvEMIG6iBt4h">scientific, trees, pandas</a> · <a href="https://modal.com/apps/iskandr/main/ap-dhnSnYFYfZgqKIs8N2YlaG">nanogpt</a></p>
+<p>A100 runs · <a href="https://modal.com/apps/iskandr/main/ap-9vlZtzbVHMF6JejU4WKVwC">array, pairwise, guide</a> · <a href="https://modal.com/apps/iskandr/main/ap-TSfhGuAVAWwONarImELYcN">cuda_compilers</a> · <a href="https://modal.com/apps/iskandr/main/ap-nNBTXglSE4aELshBaK4LKd">diverse, scientific, bio</a> · <a href="https://modal.com/apps/iskandr/main/ap-XcfZQu06c25UWAQNAZLN3Y">nanogpt</a></p>
+<p>32-core CPU runs · <a href="https://modal.com/apps/iskandr/main/ap-Vsoz4qp3Ike3oXybXeBd6V">array, shape_reuse</a> · <a href="https://modal.com/apps/iskandr/main/ap-MsBZLT1fTaLUHW0Viqenkv">bio, isovar</a> · <a href="https://modal.com/apps/iskandr/main/ap-ozgwatLkTFqJuNxkbA15lD">diverse, guide</a> · <a href="https://modal.com/apps/iskandr/main/ap-nmrvdNSHrnU5lXvI2sqLIl">scientific, trees, pandas</a> · <a href="https://modal.com/apps/iskandr/main/ap-slMRRkMkWkDWCReIENtAMO">nanogpt</a></p>
 <!-- end hardware records -->
 
 <ul>
 <li><a href="../assets/suite-a100.json">NVIDIA A100 results</a></li>
 <li><a href="../assets/suite-cpu32.json">32-core CPU results</a></li>
 <li><a href="../benchmarks-archive/">Earlier hardware baselines</a></li>
-<li><a href="https://github.com/iskandr/parakeet/tree/v1.27.0/benchmarks">Implementation and benchmark registry</a></li>
+<li><a href="https://github.com/iskandr/parakeet/tree/v1.27.1/benchmarks">Implementation and benchmark registry</a></li>
 </ul>
 <p>Run the registered suites on the indicated hardware with the following commands.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>python<span class="w"> </span>-m<span class="w"> </span>benchmarks<span class="w"> </span>--device<span class="w"> </span>cuda<span class="w"> </span>--benchmarks<span class="w"> </span>all<span class="w"> </span>--scale<span class="w"> </span>suite<span class="w"> </span>--clean-cache<span class="w"> </span>--out-dir<span class="w"> </span>results/a100
