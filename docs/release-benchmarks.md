@@ -1137,3 +1137,11 @@ Both implementations gather from the same packed byte buffer with a three-item o
 <!-- measurements packed_sequences -->
 
 <!-- end measurements -->
+
+## 22. One PyTorch function across compilers
+
+The same PyTorch projection, activation and reduction run under three execution modes. A float64 reference checks every output. The CUDA path verifies shared tensor storage, execution on a non-default PyTorch stream, and device residency across each call.
+
+<!-- measurements torch_interop -->
+
+<!-- end measurements -->

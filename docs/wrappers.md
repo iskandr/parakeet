@@ -297,3 +297,11 @@ Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and
 An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as `column == "silver"` match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.
 
 For a small fixed UTF-8 dictionary, calling `column.static_strings()` on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.
+
+### PyTorch inference
+
+A function that accepts dense PyTorch tensors can use `@par.jit` directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.
+
+The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
+
+[PyTorch DLPack interoperability](https://docs.pytorch.org/docs/stable/dlpack.html)

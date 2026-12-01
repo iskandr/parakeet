@@ -56,10 +56,21 @@ SUITES: tuple[str, ...] = (
   "wavefront_stencils",
   "dictionary_columns",
   "packed_sequences",
+  "torch_interop",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="torch_tensor",
+    suite="torch_interop",
+    section=22,
+    title="One PyTorch function across compilers",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("Shared projection", "benchmarks/torch_interop.py", "projection"),),
+    comparator_sources=(SourceRef("torch.compile and eager", "benchmarks/torch_interop.py", "run"),),
+  ),
   BenchmarkSpec(
     id="subbyte_gather",
     suite="packed_sequences",
