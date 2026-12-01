@@ -76,8 +76,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: python -m pip install -e ".[dev]" biotite ase rdkit torch-geometric
-      - run: python -m pytest -q tests/test_atomistic_inputs.py
+      - run: python -m pip install -e ".[dev]" biotite ase rdkit torch-geometric awkward tokenizers biopython
+      - run: python -m pytest -q tests/test_atomistic_inputs.py tests/test_ragged_ecosystem.py
 
   docs:
     runs-on: ubuntu-latest

@@ -145,6 +145,16 @@ class TokenBatch:
   domain: Any = None
 
   @classmethod
+  def from_packed(cls, ids, cu_seqlens, *, special_tokens=None, domain=None):
+    """View an integer token buffer and explicit cumulative row boundaries."""
+    from .sequence_inputs import partition
+
+    ids = np.asarray(ids)
+    if ids.ndim != 1 or ids.dtype.kind not in "iu":
+      raise TypeError("packed token IDs must be a one-dimensional integer buffer")
+    return cls.from_ids(RaggedArray(ids, partition(cu_seqlens, len(ids))), special_tokens=special_tokens, domain=domain)
+
+  @classmethod
   def from_ids(cls, rows, *, special_tokens=None, domain=None):
     """Import dense integer IDs, a RaggedArray, or variable-length tokenizer lists."""
     from operator import index
@@ -167,6 +177,8 @@ class TokenBatch:
       arrays = []
       bounds = np.iinfo(np.int32)
       for row in rows:
+        if type(row).__module__.partition(".")[0] == "tokenizers" and type(row).__name__ == "Encoding":
+          row = row.ids
         arr = np.asarray(row)
         if arr.ndim != 1 or (arr.size and arr.dtype.kind not in "iu"):
           raise TypeError("each tokenizer row must be a sequence of integers")
@@ -178,3 +190,27 @@ class TokenBatch:
     if not all(isinstance(name, str) for name in specials):
       raise TypeError("special-token names must be strings")
     return cls(codes, specials, domain)
+
+
+def rolling_symbol_ids(sequence, k):
+  """Encode each length-k window into a uint64 using the static symbol domain."""
+  size = len(sequence.domain)
+  if size == 0:
+    raise ValueError("rolling windows require a nonempty static domain")
+  width = 1
+  while (1 << width) < size:
+    width += 1
+  if k < 1 or k > 64 // width:
+    raise ValueError("window does not fit in uint64")
+  mask = (~np.uint64(0)) >> np.uint64(64 - width * k)
+  n = len(sequence.codes)
+  result = np.empty(max(0, n - k + 1), dtype=np.uint64)
+  acc = np.uint64(0)
+  for i in range(n):
+    code = sequence.codes[i]
+    if code < 0 or code >= size:
+      raise ValueError("symbol code outside its domain")
+    acc = ((acc << np.uint64(width)) | np.uint64(code)) & mask
+    if i >= k - 1:
+      result[i - k + 1] = acc
+  return result

@@ -92,6 +92,7 @@ def collect(bundles):
       "columnar_inputs",
       "local_containers",
       "atomistic_inputs",
+      "ragged_inputs",
     ):
       for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
         key = raw_key.removesuffix("_gpu")

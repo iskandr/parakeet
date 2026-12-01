@@ -61,10 +61,24 @@ SUITES: tuple[str, ...] = (
   "columnar_inputs",
   "local_containers",
   "atomistic_inputs",
+  "ragged_inputs",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="irregular_events_tokens",
+    suite="ragged_inputs",
+    section=27,
+    title="Irregular event histories and packed token batches",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(
+      SourceRef("Event windows", "benchmarks/ragged_inputs.py", "windowed"),
+      SourceRef("Token counts", "benchmarks/ragged_inputs.py", "token_sum"),
+    ),
+    comparator_sources=(SourceRef("Vectorized event sums", "benchmarks/ragged_inputs.py", "event_ref"),),
+  ),
   BenchmarkSpec(
     id="periodic_atoms_and_molecules",
     suite="atomistic_inputs",

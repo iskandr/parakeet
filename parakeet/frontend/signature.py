@@ -332,6 +332,15 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   if t is str:
     return ("str", value)
   if t is list:
+    if value and type(value[0]).__module__.startswith("biotite.sequence"):
+      from ..sequence_inputs import from_sequence_rows
+
+      if not all(
+        any(c.__name__ == "Sequence" and c.__module__.startswith("biotite.sequence") for c in type(item).__mro__)
+        for item in value
+      ):
+        raise Unsupported("a sequence batch must contain only Biotite sequences")
+      return classify(from_sequence_rows(value), leaves, fixups)
     if value and all(isinstance(s, (str, bytes)) for s in value):
       try:
         raw = [s.encode("ascii") if isinstance(s, str) else s for s in value]
@@ -364,6 +373,14 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       from ..atomistic import from_fingerprint, from_molecules
 
       adapter = from_molecules if base.__name__ == "Mol" else from_fingerprint
+      break
+    if family == "awkward" and base.__name__ == "Array":
+      from ..sequence_inputs import from_awkward as adapter
+
+      break
+    if family == "biotite" and base.__name__ == "Alignment" and base.__module__.startswith("biotite.sequence.align"):
+      from ..sequence_inputs import from_sequence_alignment as adapter
+
       break
     if family == "torch_geometric" and base.__name__ == "Data":
       from ..atomistic import from_graph as adapter
