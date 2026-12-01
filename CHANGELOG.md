@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.2
+
+The compiler can move an independent pointwise recurrence into an outer lane map. Each lane retains its iterative state in registers, including when the initial state is a strided input view.
+
 ## 1.28.1
 
 The nanoGPT suite checks the first training gradient and Adam parameter change against eager PyTorch for every parameter leaf, on the same inputs and device. Timings synchronize the full JAX result.

@@ -34,24 +34,25 @@ and state-space models.
 ## Why passes run in this exact order {#pass-order}
 
 Parakeet's middle end ([`parakeet/transforms/pipeline.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py))
-runs 15 passes in three stages:
+runs 16 passes in three stages:
 
 ```text
  1. loop lift                  (expose maps, scatters and reductions)
  2. dead code                  (cleanup)
  3. normalize                  (canonicalize shapes, simplify trivial maps)
- 4. index network planning     (eliminate independent reduction axes early)
- 5. map distribution           (expose rectangular lane-private array producers)
- 6. vertical fusion            \
- 7. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
- 8. sibling fusion             /
- 9. contraction reassociation  \
-10. monoidal tiling             \
-11. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
-12. chunkwise scan              /
-13. pairwise fold tiling       /
-14. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
-15. tiling                     /
+ 4. pointwise recurrence       (interchange independent lanes with time)
+ 5. index network planning     (eliminate independent reduction axes early)
+ 6. map distribution           (expose rectangular lane-private array producers)
+ 7. vertical fusion            \
+ 8. filter fusion               > Stage 1: Classical fusion (1-to-1 / same-domain merging)
+ 9. sibling fusion             /
+10. contraction reassociation  \
+11. monoidal tiling             \
+12. row pipeline fusion          > Stage 2: Algebraic barrier-breakers (associativity rewrites)
+13. chunkwise scan              /
+14. pairwise fold tiling       /
+15. reduction interchange      \  Stage 3: Classical locality scheduling (cache & GPU blocking)
+16. tiling                     /
 ```
 
 ### Why monoidal laws differ from classical fusion

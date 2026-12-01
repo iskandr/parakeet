@@ -2,7 +2,7 @@
 
 This reference maps each algebraic rewrite to its compiler pass. See
 [Algebraic optimization](algebra.md) for the conceptual walkthrough and
-[why the 15 passes run in order](algebra.md#pass-order), and
+[why the 16 passes run in order](algebra.md#pass-order), and
 [Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
 for Parakeet's background.
 
@@ -13,7 +13,7 @@ for Parakeet's background.
 1. **During [elaboration](internals.md#2-elaboration):** array expressions stay
    *delayed* (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.
-2. **In the middle end:** 15 passes in `parakeet.transforms.pipeline.PASSES`
+2. **In the middle end:** 16 passes in `parakeet.transforms.pipeline.PASSES`
    rewrite the emitted [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
    (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexExpand`,
    `IndexScatter`, `IndexWavefront`) before loop lowering. Inspect what fired
@@ -26,6 +26,16 @@ for Parakeet's background.
 
 See [Algebraic optimization: Stage 1 fusion](algebra.md#stage-1-classical-fusion-eliminating-temporaries)
 for the memory-pass diagram.
+
+### Pointwise recurrence interchange
+
+When a time loop repeatedly maps over the same one-dimensional domain and
+every loop-carried value is read at its own lane, Parakeet can run the time
+loop inside a parallel map. Each lane loads its initial state through the
+original input view and writes its final state once. Coupled states, such as
+the three coordinates of a vectorized Runge–Kutta step, update together.
+The compiler checks the first and subsequent layouts separately. Neighbor
+reads and unproved shape changes retain the source loop.
 
 ### Ordering distributive reductions
 
