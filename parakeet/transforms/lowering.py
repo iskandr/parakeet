@@ -1462,7 +1462,11 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
         if _touches_buf_or_impure(nxt, buf.uid):
           break
         if (
-          isinstance(nxt, ParLoop) and nxt.shared_tile is None and nxt.monoidal_tile is None and nxt.warp_reduce is None
+          isinstance(nxt, ParLoop)
+          and nxt.shared_tile is None
+          and nxt.monoidal_tile is None
+          and nxt.warp_reduce is None
+          and nxt.column_reduce is None
         ):
           hdr_uses = sum(
             1

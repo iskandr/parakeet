@@ -41,6 +41,7 @@ import numpy as np
 
 import parakeet as par
 from benchmarks.training_parity import compare_step, first_step, named_arrays
+from parakeet.tree import tree_map_floating
 
 
 @dataclass(frozen=True)
@@ -248,6 +249,22 @@ def step_batched_compiled(model, m, v, step, tokens, targets, causal, n_head, lr
   return loss_val, model, m, v
 
 
+def _store_leaf(destination, source):
+  destination[...] = source
+  return destination
+
+
+@par.jit
+def step_resident_compiled(model, m, v, step, tokens, targets, causal, n_head):
+  """Keep the caller-owned model and Adam moments at stable device addresses."""
+  loss, grads = _vg_batched(model, tokens, targets, causal, n_head)
+  updated, new_m, new_v = par.optim.adam_step(model, grads, m, v, step)
+  tree_map_floating(_store_leaf, model, updated)
+  tree_map_floating(_store_leaf, m, new_m)
+  tree_map_floating(_store_leaf, v, new_v)
+  return loss
+
+
 @par.jit
 def step_mapped_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_mapped(model, tokens, targets, causal, n_head)
@@ -312,6 +329,11 @@ def bench_parakeet(
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
         return step_batched_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+    elif variant == "resident":
+
+      def run_step(step_idx, cur_model, cur_m, cur_v):
+        loss = step_resident_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+        return loss, cur_model, cur_m, cur_v
     elif variant == "nn_module":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
@@ -728,6 +750,14 @@ def run_benchmark(
             "parakeet_batched_tf32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
               c, ini, tk, tg, cs, variant="batched", backend="cuda", tensor_cores=True, steps=steps
+            ),
+          )
+        )
+        runners.append(
+          (
+            "parakeet_resident_tf32",
+            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
+              c, ini, tk, tg, cs, variant="resident", backend="cuda", tensor_cores=True, steps=steps
             ),
           )
         )

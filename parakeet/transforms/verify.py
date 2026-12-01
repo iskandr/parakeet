@@ -608,6 +608,13 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
     ):
       if e is not None:
         check_expr(e)
+  elif loop.column_reduce is not None and not metal:
+    cp = loop.column_reduce
+    for e in (cp.columns, *cp.reduce.shape):
+      check_expr(e)
+    check_block(cp.before)
+    check_block([cp.reduce])
+    check_block(cp.after)
   elif wp is not None and wp.stages and not metal:
     for e in (*wp.shape, wp.k_dim):
       check_expr(e)
