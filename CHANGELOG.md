@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.30.1
+
+Align numeric Series arithmetic on non-null row labels, including duplicate keys and multi-level indexes. Compare native pandas inputs on both release devices. Static pivot schemas retain named row labels, and nullable categoricals can fill missing codes from their dictionary.
+
 ## 1.30.0
 
 Multiply variable-height matrices in packed rows by shared or per-group weights. The paired benchmark compares a skewed batch with JAX ragged_dot on both release machines and checks all rows against independent float64 products.
