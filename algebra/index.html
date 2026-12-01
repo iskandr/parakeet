@@ -1980,23 +1980,24 @@ and state-space models.</p>
 <hr />
 <h2 id="pass-order">Why passes run in this exact order<a class="headerlink" href="#pass-order" title="Permanent link">&para;</a></h2>
 <p>Parakeet's middle end (<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/pipeline.py"><code>parakeet/transforms/pipeline.py</code></a>)
-runs 16 passes in three stages:</p>
+runs 17 passes in three stages:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a> 1. loop lift                  (expose maps, scatters and reductions)
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a> 2. dead code                  (cleanup)
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a> 3. normalize                  (canonicalize shapes, simplify trivial maps)
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a> 4. pointwise recurrence interchange (interchange independent lanes with time)
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a> 5. index network planning     (eliminate independent reduction axes early)
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a> 6. map distribution           (expose rectangular lane-private array producers)
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a> 7. vertical fusion            \
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a> 8. filter fusion               &gt; Stage 1: Classical fusion (1-to-1 / same-domain merging)
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a> 9. sibling fusion             /
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>10. contraction reassociation  \
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>11. monoidal tiling             \
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>12. row pipeline fusion          &gt; Stage 2: Algebraic barrier-breakers (associativity rewrites)
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>13. chunkwise scan              /
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>14. pairwise fold tiling       /
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>15. reduction interchange      \  Stage 3: Classical locality scheduling (cache &amp; GPU blocking)
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>16. tiling                     /
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a> 7. private workspace tiling   (bound mutable lane-private storage on GPUs)
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a> 8. vertical fusion            \
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a> 9. filter fusion               &gt; Stage 1: Classical fusion (1-to-1 / same-domain merging)
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>10. sibling fusion             /
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>11. contraction reassociation  \
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>12. monoidal tiling             \
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>13. row pipeline fusion          &gt; Stage 2: Algebraic barrier-breakers (associativity rewrites)
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>14. chunkwise scan              /
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>15. pairwise fold tiling       /
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>16. reduction interchange      \  Stage 3: Classical locality scheduling (cache &amp; GPU blocking)
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>17. tiling                     /
 </code></pre></div>
 <h3 id="why-monoidal-laws-differ-from-classical-fusion">Why monoidal laws differ from classical fusion<a class="headerlink" href="#why-monoidal-laws-differ-from-classical-fusion" title="Permanent link">&para;</a></h3>
 <ul>
@@ -2031,6 +2032,7 @@ runs 16 passes in three stages:</p>
    whatever standard contractions and strided reductions remain.</li>
 </ol>
 <hr />
+<p>The private workspace tiling pass can move independent per-lane scratch storage into a bounded outer tile. It interleaves lanes at a common logical scratch index, preserves each lane’s serial recurrence and retains the full traceback where the result requires it.</p>
 <h2 id="what-is-a-monoid">What does "monoidal" mean here?<a class="headerlink" href="#what-is-a-monoid" title="Permanent link">&para;</a></h2>
 <p>You will see the word <strong>monoid</strong> throughout Parakeet's optimizer ("monoidal
 tiling", "rescaled semiring monoids", <code>flash_monoid</code>, <code>monoid_lse</code>). Despite
