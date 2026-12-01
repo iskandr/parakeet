@@ -538,7 +538,12 @@ def fuse_vertical_pair(
         )
       )
       allow_noncontraction_reduce = False
-      if nested_buf_read and not allow_partial and readers.get(buf.uid, 0) == consumer_reads == 1:
+      if (
+        nested_buf_read
+        and not allow_partial
+        and readers.get(buf.uid, 0) == consumer_reads == 1
+        and not (options.tiling and any(isinstance(t, IndexReduce) for t in ir.walk_stmts(prefix)))
+      ):
         sr = _split_single_reduce_map(consumer)
         if sr is not None:
           _, c_red, _ = sr
