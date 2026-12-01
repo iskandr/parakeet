@@ -531,6 +531,83 @@ def _torch_to_cpu(out):
   return out.detach().cpu().numpy()
 
 
+def _jax_comparisons(task, host, device, tensor_cores):
+  import jax
+  import jax.numpy as jnp
+  from jax import lax
+
+  target = jax.devices(device)[0]
+  args = jax.device_put(host, target)
+  jax.block_until_ready(args)
+  with jax.default_matmul_precision("tensorfloat32" if tensor_cores else "highest"):
+    if device == "gpu":
+      baseline = jax.jit(lambda *a: broadcast(jnp, task, a))
+      yield "jax-jit", lambda: baseline(*args), jax.block_until_ready, np.asarray
+
+    if task in ("nn", "rbf"):
+
+      def blocked(x, y, *values):
+        # The query norm cancels in both argmin and row softmax. Batch query rows
+        # to bound the score matrix, keeping the shared reference matrix resident.
+        y_norm = jnp.sum(y * y, axis=1)
+
+        def query_block(q):
+          scores = 2 * jnp.matmul(q, y.T, precision=lax.Precision.HIGHEST) - y_norm
+          if task == "nn":
+            return jnp.argmax(scores, axis=1)
+          return jax.nn.softmax(scores, axis=1) @ values[0]
+
+        return _jax_row_blocks(x, query_block)
+
+      fn = blocked
+      name = "jax-blocked-gemm"
+    elif task == "causal":
+
+      def attention(q, k, v):
+        # JAX SDPA uses (batch, sequence, head, depth).
+        q, k, v = (a.swapaxes(1, 2) for a in (q, k, v))
+        return jax.nn.dot_product_attention(q, k, v, is_causal=True).swapaxes(1, 2)
+
+      fn = attention
+      name = "jax-sdpa"
+    elif task == "cce":
+
+      def loss(x, w, targets):
+        def log_partition(block):
+          return jax.nn.logsumexp(block @ w, axis=1)
+
+        log_z = _jax_row_blocks(x, log_partition)
+        target_scores = jnp.sum(x * w.T[targets], axis=1)
+        return jnp.mean(log_z - target_scores)
+
+      fn = loss
+      name = "jax-blocked-logsumexp"
+    else:
+
+      def histogram(ids, grad, hess):
+        totals = jax.ops.segment_sum(jnp.stack((grad, hess), axis=1), ids, num_segments=256)
+        gl, hl = totals.cumsum(axis=0).T
+        gain = gl**2 / (hl + 1) + (gl[-1] - gl) ** 2 / (hl[-1] - hl + 1)
+        idx = gain.argmax()
+        return jnp.stack((idx, gain[idx]))
+
+      fn = histogram
+      name = "jax-segment-sum"
+    tuned = jax.jit(fn)
+    yield name, lambda: tuned(*args), jax.block_until_ready, np.asarray
+
+
+def _jax_row_blocks(x, fn):
+  import jax
+  import jax.numpy as jnp
+
+  n, d = x.shape
+  rows = min(128, max(1, n))
+  padded = jnp.pad(x, ((0, -n % rows), (0, 0)))
+  result = jax.lax.map(fn, padded.reshape(-1, rows, d))
+  return result.reshape((padded.shape[0], *result.shape[2:]))[:n]
+
+
 def adapters(
   provider: str,
   task: str,
@@ -544,6 +621,11 @@ def adapters(
   if provider == "cpu":
     for name, fn in cpu_adapters(task, host, num_threads, include_loops=include_loops):
       yield name, fn, _noop_sync, np.asarray
+    try:
+      import jax  # noqa: F401
+    except ImportError:
+      return
+    yield from _jax_comparisons(task, host, "cpu", False)
     return
 
   if provider == "array":
@@ -572,15 +654,7 @@ def adapters(
     return
 
   if provider == "jax":
-    import jax
-    import jax.numpy as jnp
-
-    assert jax.devices()[0].platform == "gpu"
-    jax.config.update("jax_default_matmul_precision", "tensorfloat32" if tensor_cores else "highest")
-    jargs = tuple(jax.device_put(a) for a in host)
-    jax.block_until_ready(jargs)
-    fn = jax.jit(lambda *a: broadcast(jnp, task, a))
-    yield "jax-jit", lambda: fn(*jargs), jax.block_until_ready, np.asarray
+    yield from _jax_comparisons(task, host, "gpu", tensor_cores)
     return
 
   import torch

@@ -118,8 +118,8 @@ def _record(arms: dict, name: str, fn, repeats: int, verify=None, sync=None):
     print(f"    {name:42s}  {res['median_ms']:9.3f} ms  (cold {res['first_call_s']:.2f} s)")
     return res["_out"]
   except Exception as exc:  # noqa: BLE001
-    arms[name] = {"skipped": str(exc)}
-    print(f"    {name:42s}  SKIPPED ({exc})")
+    arms[name] = {"error": f"{type(exc).__name__}: {exc}"}
+    print(f"    {name:42s}  FAILED ({exc})")
     return None
 
 

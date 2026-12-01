@@ -13,9 +13,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from benchmarks.harness import system_provenance, write_json
@@ -24,29 +24,27 @@ from benchmarks.registry import BENCHMARKS, BENCHMARKS_BY_ID, SUITES
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _run_step(cmd: list[str], *, env: dict[str, str], label: str) -> int:
-  print(f"\n===== [{label}] {' '.join(cmd)}", flush=True)
-  proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=False)
-  if proc.returncode != 0:
-    print(f"WARNING: [{label}] exited with code {proc.returncode}", flush=True)
-  return int(proc.returncode)
-
-
-def _merge_release_providers(files: list[Path]) -> dict | None:
-  merged: dict | None = None
-  for p in files:
-    if not p.exists():
-      continue
-    d = json.loads(p.read_text(encoding="utf-8"))
-    if merged is None:
-      merged = dict(d)
-      merged["rows"] = list(d.get("rows", []))
-      merged["providers"] = [p.stem]
-    else:
-      merged["rows"].extend(d.get("rows", []))
-      merged["providers"].append(p.stem)
-      merged.setdefault("packages", {}).update(d.get("packages", {}))
+def _merge_release_providers(providers: dict[str, dict]) -> dict:
+  merged = dict(next(iter(providers.values())))
+  merged["rows"] = [row for result in providers.values() for row in result["rows"]]
+  merged["packages"] = {k: v for result in providers.values() for k, v in result.get("packages", {}).items()}
+  merged["providers"] = list(providers)
   return merged
+
+
+def _row_failures(value, path=()):
+  """Keep per-arm errors in the raw output and surface unexpected failures in the run status."""
+  if isinstance(value, list):
+    for i, row in enumerate(value):
+      yield from _row_failures(row, (*path, str(i)))
+  elif isinstance(value, dict):
+    reason = value.get("error")
+    if reason is not None and not str(reason).startswith(("MemoryError:", "OutOfMemoryError:", "BackendUnavailable:")):
+      yield {"path": list(path), "task": value.get("task"), "method": value.get("method"), "error": reason}
+    if "loss_mismatch_vs_ref" in value:
+      yield {"path": list(path), "error": f"initial loss mismatch: {value['loss_mismatch_vs_ref']}"}
+    for key, child in value.items():
+      yield from _row_failures(child, (*path, key))
 
 
 def _expand_requested(raw: str) -> list[str]:
@@ -105,8 +103,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
   selected = _expand_requested(args.benchmarks)
-  out = Path(args.out_dir)
+  out = Path(args.out_dir).resolve()
   out.mkdir(parents=True, exist_ok=True)
+  with tempfile.TemporaryDirectory(dir=out, prefix=".bench-") as tmp:
+    return _run_suites(args, selected, Path(tmp), out)
+
+
+def _run_suites(args, selected, out: Path, destination: Path) -> int:
   py = sys.executable
   is_gpu = args.device == "cuda"
   rep = args.repeats if args.repeats is not None else (11 if is_gpu else 3)
@@ -124,18 +127,39 @@ def main(argv: list[str] | None = None) -> int:
     if not args.clean_cache:
       return base_env
     cdir = out / f"_cache_{tag}"
-    shutil.rmtree(cdir, ignore_errors=True)
     return dict(base_env, PARAKEET_CACHE_DIR=str(cdir))
 
-  stage_files: dict[str, Path] = {}
+  stages = {}
+  failures = {}
+
+  def run_step(cmd, output, *, label, section, env):
+    print(f"\n===== [{label}] {' '.join(cmd)}", flush=True)
+    try:
+      subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
+      data = json.loads(output.read_text(encoding="utf-8"))
+      expected = list if section == "rows" else dict
+      if not isinstance(data, dict) or not isinstance(data.get(section), expected) or not data[section]:
+        raise ValueError(f"expected a nonempty {section} in {output.name}")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+      failure = {"error": str(exc)}
+      if isinstance(exc, subprocess.CalledProcessError):
+        failure["returncode"] = exc.returncode
+      failures[label] = failure
+      write_json(output, {"failure": failure}).replace(destination / output.name)
+      print(f"FAILED [{label}] {exc}", file=sys.stderr, flush=True)
+      return None
+    if errors := list(_row_failures(data)):
+      failures[label] = {"rows": errors}
+      print(f"FAILED [{label}] {len(errors)} benchmark row(s): {errors}", file=sys.stderr, flush=True)
+    output.replace(destination / output.name)
+    return data
 
   if "array" in selected:
     if is_gpu:
-      prov_files = []
+      providers = {}
       for prov in ("array", "torch", "jax", "faiss", "keops"):
         pf = out / f"gpu_array_{prov}.json"
-        prov_files.append(pf)
-        _run_step(
+        result = run_step(
           [
             py,
             "-m",
@@ -148,16 +172,21 @@ def main(argv: list[str] | None = None) -> int:
             "--repeats",
             str(rep),
           ],
+          pf,
+          section="rows",
           env=_stage_env(f"array_{prov}"),
           label=f"array_gpu_{prov}",
         )
-      merged = _merge_release_providers(prov_files)
-      if merged is not None:
-        arr_out = write_json(out / "array_gpu.json", merged)
-        stage_files["array"] = arr_out
+        if result is not None:
+          providers[pf.stem] = result
+      if providers:
+        stages["array"] = _merge_release_providers(providers)
+      write_json(out / "array_gpu.json", stages.get("array", {"failures": dict(failures)})).replace(
+        destination / "array_gpu.json"
+      )
     else:
       arr_out = out / "array_cpu.json"
-      _run_step(
+      result = run_step(
         [
           py,
           "-m",
@@ -172,11 +201,13 @@ def main(argv: list[str] | None = None) -> int:
           "--repeats",
           str(rep),
         ],
+        arr_out,
+        section="rows",
         env=_stage_env("array_cpu"),
         label="array_cpu",
       )
-      if arr_out.exists():
-        stage_files["array"] = arr_out
+      if result is not None:
+        stages["array"] = result
 
   if "diverse" in selected:
     div_out = out / f"diverse_{args.device}.json"
@@ -193,14 +224,14 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if is_gpu:
       cmd.insert(3, "--gpu")
-    _run_step(cmd, env=_stage_env("diverse"), label=f"diverse_{args.device}")
-    if div_out.exists():
-      stage_files["diverse"] = div_out
+    result = run_step(cmd, div_out, section="workloads", env=_stage_env("diverse"), label=f"diverse_{args.device}")
+    if result is not None:
+      stages["diverse"] = result
 
   if "nanogpt" in selected:
     ng_out = out / f"nanogpt_{args.device}.json"
     steps = "15" if is_gpu else "5"
-    _run_step(
+    result = run_step(
       [
         py,
         "-m",
@@ -218,16 +249,18 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         str(ng_out),
       ],
+      ng_out,
+      section="configs",
       env=_stage_env("nanogpt"),
       label=f"nanogpt_{args.device}",
     )
-    if ng_out.exists():
-      stage_files["nanogpt"] = ng_out
+    if result is not None:
+      stages["nanogpt"] = result
 
   if "cuda_compilers" in selected:
     if is_gpu:
       cc_out = out / "cuda_compilers.json"
-      _run_step(
+      result = run_step(
         [
           py,
           "-m",
@@ -242,17 +275,19 @@ def main(argv: list[str] | None = None) -> int:
           "--output",
           str(cc_out),
         ],
+        cc_out,
+        section="configs",
         env=_stage_env("cuda_compilers"),
         label="cuda_compilers",
       )
-      if cc_out.exists():
-        stage_files["cuda_compilers"] = cc_out
+      if result is not None:
+        stages["cuda_compilers"] = result
     else:
       print("Skipping cuda_compilers on CPU (GPU-only benchmark).", flush=True)
 
   if "scientific" in selected:
     sci_out = out / f"scientific_{args.device}.json"
-    _run_step(
+    result = run_step(
       [
         py,
         "-m",
@@ -266,15 +301,17 @@ def main(argv: list[str] | None = None) -> int:
         "--json",
         str(sci_out),
       ],
+      sci_out,
+      section="workloads",
       env=_stage_env("scientific"),
       label=f"scientific_{args.device}",
     )
-    if sci_out.exists():
-      stage_files["scientific"] = sci_out
+    if result is not None:
+      stages["scientific"] = result
 
   if "bio" in selected:
     bio_out = out / f"bio_{args.device}.json"
-    _run_step(
+    result = run_step(
       [
         py,
         "-m",
@@ -287,51 +324,61 @@ def main(argv: list[str] | None = None) -> int:
         "--json",
         str(bio_out),
       ],
+      bio_out,
+      section="workloads",
       env=_stage_env("bio"),
       label=f"bio_{args.device}",
     )
-    if bio_out.exists():
-      stage_files["bio"] = bio_out
+    if result is not None:
+      stages["bio"] = result
 
   if "trees" in selected and not is_gpu:
     tr_out = out / "trees_cpu.json"
-    _run_step(
+    result = run_step(
       [py, "-m", "benchmarks.tree_models", "--threads", str(args.threads), "--repeats", "9", "--json", str(tr_out)],
+      tr_out,
+      section="datasets",
       env=_stage_env("trees"),
       label="trees_cpu",
     )
-    if tr_out.exists():
-      stage_files["trees"] = tr_out
+    if result is not None:
+      stages["trees"] = result
 
   if "pandas" in selected and not is_gpu:
     pd_out = out / "pandas_cpu.json"
-    _run_step(
+    result = run_step(
       [py, "-m", "benchmarks.pandas_suite", "--threads", str(args.threads), "--repeats", "11", "--json", str(pd_out)],
+      pd_out,
+      section="workloads",
       env=_stage_env("pandas"),
       label="pandas_cpu",
     )
-    if pd_out.exists():
-      stage_files["pandas"] = pd_out
+    if result is not None:
+      stages["pandas"] = result
 
   if "isovar" in selected and not is_gpu:
     iso_out = out / "isovar_cpu.json"
-    _run_step(
+    result = run_step(
       [py, "-m", "benchmarks.isovar_bench", "--threads", str(args.threads), "--json", str(iso_out)],
+      iso_out,
+      section="workloads",
       env=_stage_env("isovar"),
       label="isovar_cpu",
     )
-    if iso_out.exists():
-      stage_files["isovar"] = iso_out
+    if result is not None:
+      stages["isovar"] = result
 
   bundle = {
     "mode": "gpu" if is_gpu else "cpu",
     "scale": args.scale,
     "provenance": system_provenance(args.device),
-    "stages": {k: json.loads(p.read_text(encoding="utf-8")) for k, p in stage_files.items()},
+    "stages": stages,
+    "failures": failures,
   }
   bundle_path = write_json(out / f"suite_{args.device}.json", bundle)
-  print(f"\nWrote unified bundle: {bundle_path} (stages: {', '.join(stage_files)})", flush=True)
-  return 0
+  bundle_path = bundle_path.replace(destination / bundle_path.name)
+  print(f"\nWrote unified bundle: {bundle_path} (stages: {', '.join(stages)})", flush=True)
+  return int(bool(failures))
 
 
 if __name__ == "__main__":
