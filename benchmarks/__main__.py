@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
           "benchmarks.nanogpt_bench",
           "--device",
           "cuda",
-          "--compare-compilers",
+          "--compare-cuda-compilers",
           "--configs",
           "medium",
           "--steps",
