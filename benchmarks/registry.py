@@ -58,10 +58,24 @@ SUITES: tuple[str, ...] = (
   "packed_sequences",
   "torch_interop",
   "labeled_arrays",
+  "columnar_inputs",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="sparse_and_alignment",
+    suite="columnar_inputs",
+    section=24,
+    title="Sparse products and alignment coverage",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(
+      SourceRef("CSR row normalization", "parakeet/sparse.py", "normalize_rows"),
+      SourceRef("Aligned-base coverage", "parakeet/alignment.py", "coverage"),
+    ),
+    comparator_sources=(SourceRef("Sparse and columnar references", "benchmarks/columnar_inputs.py", "run"),),
+  ),
   BenchmarkSpec(
     id="named_climate",
     suite="labeled_arrays",

@@ -1210,3 +1210,11 @@ The native xarray and compiled arms multiply fields with reversed spatial dimens
 <!-- measurements labeled_arrays -->
 
 <!-- end measurements -->
+
+## 24. Sparse products and alignment coverage
+
+The sparse workload normalizes the rows of a CSR matrix and applies it to 16 dense feature columns. The coverage workload counts aligned bases in a half-open interval with mapping-quality, flag and reference filters. The Arrow arm includes validation and transfer to the selected device. The resident arms start with buffers on that device. An independent interval oracle checks counts at every position.
+
+<!-- measurements columnar_inputs -->
+
+<!-- end measurements -->
