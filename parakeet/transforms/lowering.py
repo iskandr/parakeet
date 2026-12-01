@@ -153,7 +153,7 @@ def depth(block: list) -> int:
     elif isinstance(s, (ir.IndexFilter, ir.IndexExpand, ir.IndexScan)):
       inner += 1
     elif isinstance(s, ir.IndexWavefront):
-      inner += 2
+      inner += len(s.shape)
     best = max(best, inner)
   return best
 
@@ -214,8 +214,10 @@ def work(defs: dict[int, Expr], block: list, bound: tuple[Var, ...] = ()) -> Exp
       elif isinstance(s, ir.IndexExpand):
         w = imul(known(s.n), imax(iadd(cost(s.count_body), cost(s.emit_body)), 1))
       elif isinstance(s, ir.IndexWavefront):
-        span = imin(known(s.n), imul(Const(2, I), known(s.band))) if s.band is not None else known(s.n)
-        w = imul(imul(known(s.m), span), imax(cost(s.body), 1))
+        dims = [known(d) for d in s.shape]
+        if s.band is not None:
+          dims[-1] = imin(dims[-1], imul(Const(2, I), known(s.band)))
+        w = imul(iprod(dims), imax(cost(s.body), 1))
       elif isinstance(s, ParLoop):
         w = cost(s.body)
       else:
@@ -793,19 +795,103 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
 # ---------------------------------------------------------------------------
 
 
+def lower_stencil(lp: Loops, s: ir.IndexWavefront) -> None:
+  """Visit independent cells by hyperplane and recycle expired planes."""
+  lags = tuple(sum(a * b for a, b in zip(s.normal, d)) for d in s.offsets)
+  pivot = min((i for i, h in enumerate(s.normal) if h), key=lambda i: abs(s.normal[i]))
+  others = tuple(i for i in range(len(s.shape)) if i != pivot)
+  for result, boundary in zip(s.results, s.initial):
+    lp.emit(Assign(result, boundary))
+  nonempty = cmp("gt", s.shape[0], ZERO)
+  for dim in s.shape[1:]:
+    nonempty = ops.land(nonempty, cmp("gt", dim, ZERO))
+  live = lp.sub([])
+  tail = tuple(s.shape[i] for i in others)
+  width = live.tmp(iprod(tail), "plane_width")
+  lo = hi = ZERO
+  for weight, extent in zip(s.normal, s.shape):
+    contribution = imul(Const(weight, I), isub(extent, ONE))
+    if weight < 0:
+      lo = iadd(lo, contribution)
+    else:
+      hi = iadd(hi, contribution)
+  first_plane = live.tmp(lo, "first_plane")
+  span = live.tmp(iadd(isub(hi, first_plane), ONE), "plane_count")
+  slots = live.tmp(imin(Const(1 + max(lags), I), span), "ring_depth")
+  capacity = live.tmp(imul(slots, width), "ring_size")
+  rings = [Var("wf_ring", BufType(v.type)) for v in s.results]
+  for ring in rings:
+    live.emit(Alloc(ring, iadd(capacity, ONE)))
+    lp.owner.owned.append(ring)
+  plane = Var("plane", I)
+  step = live.sub([])
+
+  def plane_base(lag):
+    return step.tmp(imul(ops.imod(isub(plane, Const(lag, I)), slots), width), "plane_base")
+
+  bases = {lag: plane_base(lag) for lag in sorted({0, *lags})}
+  first = s.coords[pivot]
+  axes = tuple(s.coords[i] for i in others)
+  lane = row_major_index(axes, tail)
+  numerator = iadd(plane, first_plane)
+  for i in others:
+    numerator = isub(numerator, imul(Const(s.normal[i], I), s.coords[i]))
+  coefficient = Const(s.normal[pivot], I)
+  first_value = idiv(numerator, coefficient) if coefficient.value != 1 else numerator
+  cell = step.sub([], s.scope)
+  for delta, lag, fields, boundary in zip(s.offsets, lags, s.predecessors, s.boundaries):
+    inside = Const(True, Bool)
+    for coord, dim, distance in zip(s.coords, s.shape, delta):
+      if distance > 0:
+        inside = ops.land(inside, cmp("ge", coord, Const(distance, I)))
+      elif distance < 0:
+        inside = ops.land(inside, cmp("lt", coord, iadd(dim, Const(distance, I))))
+    displacement = row_major_index(tuple(Const(delta[i], I) for i in others), tail)
+    at = iadd(bases[lag], isub(lane, displacement))
+    cell.emit(
+      If(
+        inside,
+        [Assign(v, Load(r, at)) for v, r in zip(fields, rings)],
+        [Assign(v, e) for v, e in zip(fields, boundary)],
+      )
+    )
+  cell.block.extend(s.body)
+  for ring, value in zip(rings, s.next_vals):
+    cell.emit(Store(ring, iadd(bases[0], lane), value))
+  # A signed normal can visit the requested corner before the last plane.
+  corner = cmp("eq", s.coords[0], isub(s.shape[0], ONE))
+  for c, dim in zip(s.coords[1:], s.shape[1:]):
+    corner = ops.land(corner, cmp("eq", c, isub(dim, ONE)))
+  cell.emit(If(corner, [Store(r, capacity, v) for r, v in zip(rings, s.next_vals)], []))
+  valid = ops.land(cmp("ge", first, ZERO), cmp("lt", first, s.shape[pivot]))
+  if abs(coefficient.value) != 1:
+    valid = ops.land(valid, cmp("eq", imul(first, coefficient), numerator))
+  body = [Assign(first, first_value), If(valid, cell.block, [])]
+  lower_map(step, ir.IndexMap(tail, axes, body, s.scope, parallel=True, loc=s.loc))
+  live.emit(ForRange(plane, ZERO, span, ONE, step.block, Scope("loop", lp.owner)))
+  final = capacity
+  for result, ring in zip(s.results, rings):
+    live.emit(Assign(result, Load(ring, final)))
+    live.emit(ir.Release(ring))
+  lp.emit(If(nonempty, live.block, []))
+
+
 def lower_wavefront(lp: Loops, s: ir.IndexWavefront) -> None:
   """Lower 2D anti-diagonal DP over ``(m, n)`` using 3 rolling anti-diagonal
   ring buffers of length ``m`` (O(m) memory, SIMD-vectorizable inner loop)."""
-  m = lp.tmp(s.m, "wf_m")
-  n = lp.tmp(s.n, "wf_n")
+  if not s.legacy_edges:
+    lower_stencil(lp, s)
+    return
+  m = lp.tmp(s.shape[0], "wf_m")
+  n = lp.tmp(s.shape[1], "wf_n")
   k_fields = len(s.results)
   band = lp.tmp(s.band, "wf_band") if s.band is not None else None
 
   # Default outputs when m == 0 or n == 0
-  for rvar, ic in zip(s.results, s.init_corner):
+  for rvar, ic in zip(s.results, s.initial):
     lp.emit(Assign(rvar, cast(ic, rvar.type)))
   if s.track_max and s.max_val is not None:
-    lp.emit(Assign(s.max_val, cast(s.init_corner[0], s.max_val.type)))
+    lp.emit(Assign(s.max_val, cast(s.initial[0], s.max_val.type)))
     lp.emit(Assign(s.best_i, Const(-1, s.best_i.type)))
     lp.emit(Assign(s.best_j, Const(-1, s.best_j.type)))
 
@@ -838,8 +924,8 @@ def lower_wavefront(lp: Loops, s: ir.IndexWavefront) -> None:
 
   inner_blk: list = []
   ib = db.sub(inner_blk)
-  iv = s.i_var
-  jv = s.j_var
+  iv = s.coords[0]
+  jv = s.coords[1]
   ib.emit(Assign(jv, isub(d, iv)))
 
   has_top = cmp("gt", iv, ZERO)
@@ -860,12 +946,12 @@ def lower_wavefront(lp: Loops, s: ir.IndexWavefront) -> None:
     diag_load = Load(rb, iadd(p2_base, safe_im1))
     diag_fallback = ops.select(
       cmp("gt", jv, ZERO),
-      cast(s.init_top[f], ft),
-      ops.select(cmp("gt", iv, ZERO), cast(s.init_left[f], ft), cast(s.init_corner[f], ft)),
+      cast(s.boundaries[0][f], ft),
+      ops.select(cmp("gt", iv, ZERO), cast(s.boundaries[1][f], ft), cast(s.initial[f], ft)),
     )
-    ib.emit(Assign(s.top_vars[f], ops.select(has_top_v, top_load, cast(s.init_top[f], ft))))
-    ib.emit(Assign(s.left_vars[f], ops.select(has_left_v, left_load, cast(s.init_left[f], ft))))
-    ib.emit(Assign(s.diag_vars[f], ops.select(has_diag_v, diag_load, diag_fallback)))
+    ib.emit(Assign(s.predecessors[0][f], ops.select(has_top_v, top_load, cast(s.boundaries[0][f], ft))))
+    ib.emit(Assign(s.predecessors[1][f], ops.select(has_left_v, left_load, cast(s.boundaries[1][f], ft))))
+    ib.emit(Assign(s.predecessors[2][f], ops.select(has_diag_v, diag_load, diag_fallback)))
 
   inner_blk.extend(s.body)
   for f in range(k_fields):

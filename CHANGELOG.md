@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.7
+
+- Generalized wavefront hyperplanes and rolling storage to static causal stencils of arbitrary rank.
+
 ## 1.28.6
 
 Private mutable workspace in independent GPU lanes can be tiled across batches, including traceback tables. PageRank, dynamic time warping and HMM Viterbi now have matched A100 and CPU benchmarks with independent graph, path and score checks.

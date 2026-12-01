@@ -143,9 +143,9 @@ def observe(el, stmt) -> None:
             el.ad_bufs.add(st.buf.uid)
             el.tainted_bufs.setdefault(st.buf.uid, _info(el, "a scan"))
     elif isinstance(s, IndexWavefront):
-      active_wf = any(depends(el, e) for e in (*s.init_top, *s.init_left, *s.init_corner, *s.next_vals)) or any(
-        depends(el, e) for st in walk_stmts(s.body) for e in stmt_exprs(st)
-      )
+      active_wf = any(
+        depends(el, e) for e in (*s.initial, *(e for fields in s.boundaries for e in fields), *s.next_vals)
+      ) or any(depends(el, e) for st in walk_stmts(s.body) for e in stmt_exprs(st))
       if active_wf:
         for rv in (*s.results, *((s.max_val,) if s.max_val is not None else ())):
           if is_float(rv):

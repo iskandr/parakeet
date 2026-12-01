@@ -53,10 +53,21 @@ SUITES: tuple[str, ...] = (
   "cuda_compilers",
   "index_networks",
   "segmented_normalization",
+  "wavefront_stencils",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="causal_stencil",
+    suite="wavefront_stencils",
+    section=19,
+    title="N-dimensional causal wavefronts",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("3D stencil", "benchmarks/wavefront_stencils.py", "sweep"),),
+    comparator_sources=(SourceRef("JAX rolling hyperplanes", "benchmarks/wavefront_stencils.py", "run"),),
+  ),
   BenchmarkSpec(
     id="nested_log_pool",
     suite="segmented_normalization",

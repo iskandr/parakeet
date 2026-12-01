@@ -76,7 +76,16 @@ def collect(bundles):
       task = r["task"]
       w = workload(task, task, ARRAYS[task], shape_text(r["shapes"]))
       add_method(w, device, r["method"], r)
-    for stage in ("diverse", "scientific", "bio", "isovar", "pandas", "index_networks", "segmented_normalization"):
+    for stage in (
+      "diverse",
+      "scientific",
+      "bio",
+      "isovar",
+      "pandas",
+      "index_networks",
+      "segmented_normalization",
+      "wavefront_stencils",
+    ):
       for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
         key = raw_key.removesuffix("_gpu")
         group = key.split("_")[0] if stage == "diverse" else stage
@@ -271,7 +280,14 @@ def render_hardware(bundles):
 def render_guide(bundles):
   gpu, cpu = (b["stages"]["guide"] for b in bundles)
   page = DOCS / "performance.md"
-  text = page.read_text()
+  release = bundles[0]["release"]
+  if bundles[1]["release"] != release or bundles[1]["revision"] != bundles[0]["revision"]:
+    raise ValueError("Both hardware tiers must have the same release and revision")
+  text = re.sub(
+    r"v\d+\.\d+\.\d+(?= A100 and 32-core CPU results| CPU run uses|/benchmarks/(?:run|gpu_showcase)\.py)",
+    release,
+    page.read_text(),
+  )
 
   def table(marker, columns, rows):
     nonlocal text
