@@ -2809,20 +2809,32 @@ def _import_pandas_column(col: Any) -> np.ndarray | MaskedArray | RaggedArray:
   """Import a single pandas 2.x or 3+ Series / column with zero-copy Arrow when available."""
   if hasattr(col, "__arrow_c_array__"):
     return _arrow.from_arrow(col)
+  dtype = getattr(col, "dtype", None)
+  if isinstance(dtype, np.dtype) and dtype.kind in "biuf":
+    return np.asarray(col)
   ext = getattr(col, "array", None)
   if ext is not None:
     if hasattr(ext, "__arrow_c_array__"):
       return _arrow.from_arrow(ext)
-    # pandas 2.x ArrowExtensionArray / ArrowStringArray expose _pa_array (avoiding _data FutureWarning)
-    pa_arr = getattr(ext, "_pa_array", None)
-    if pa_arr is not None and (hasattr(pa_arr, "__arrow_c_array__") or hasattr(pa_arr, "__arrow_c_stream__")):
-      return _arrow.from_arrow(pa_arr)
-    # pandas 2.x nullable BaseMaskedArray (IntegerArray, FloatingArray, BooleanArray)
-    if hasattr(ext, "_mask") and hasattr(ext, "_data"):
-      data = np.asarray(ext._data)
-      valid = ~np.asarray(ext._mask, dtype=np.bool_)
-      if data.dtype.kind in "biuf":
-        return MaskedArray(data, valid) if not bool(valid.all()) else data
+    # ExtensionArray exposes this public conversion even on pandas versions
+    # predating direct Arrow PyCapsules. A missing optional bridge can use
+    # pandas' public nullable-array conversion below.
+    to_arrow = getattr(ext, "__arrow_array__", None)
+    if to_arrow is not None:
+      try:
+        column = to_arrow()
+      except ImportError as error:
+        if error.name != "pyarrow":
+          raise
+      else:
+        return _arrow.from_arrow(column)
+    dtype = getattr(getattr(ext, "dtype", None), "numpy_dtype", None)
+    if dtype is not None and np.dtype(dtype).kind in "biuf":
+      valid = ~np.asarray(ext.isna(), dtype=np.bool_)
+      if valid.all():
+        return ext.to_numpy(dtype=dtype, copy=False)
+      data = ext.to_numpy(dtype=dtype, na_value=0)
+      return MaskedArray(data, valid)
   arr = np.asarray(col)
   if arr.dtype.kind in "biuf":
     return arr

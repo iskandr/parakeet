@@ -25,6 +25,21 @@ ecosystem API using Parakeet's general compile-time records and
 
 ---
 
+### New methods in upstream libraries
+
+A record-backed Python class keeps its methods. When a new method has available
+Python source and composes supported operations, the frontend can inline it.
+Unsupported calls still produce a compile-time diagnostic. Converting an object
+to a wrapper record changes method lookup to that record's type. For example,
+a new pandas method becomes available through the DataFrame wrapper when its
+semantics are implemented there. A pure helper passed to `frame.pipe(fn)` can
+already compose existing DataFrame operations in a compiled call.
+
+Each explicit wrapper publishes `API_BASELINE`, `SUPPORTED_OPERATIONS`, and
+`UNSUPPORTED_OPERATIONS`. The interop CI matrix compares these contracts with
+pandas 2.2 on NumPy 2.0 and pandas 3.x on NumPy 2.x, including Arrow and SciPy
+operations in both environments.
+
 ## How Parakeet tracks upstream library versions {#api-versioning}
 
 External libraries change parameter names, defaults, and internal layouts across
@@ -39,7 +54,7 @@ machinery:
      PyCapsule protocol (`__arrow_c_array__` / `__arrow_c_stream__`), never
      PyArrow C++ headers or pandas `BlockManager` internals.
    * Boundary adapters use capability checks (`hasattr(obj, "__arrow_c_stream__")`,
-     `hasattr(ext, "_mask")`, `hasattr(pd.DataFrame, "from_arrow")`) rather than
+     public ExtensionArray `__arrow_array__`, `isna()`, and `to_numpy()`, `hasattr(pd.DataFrame, "from_arrow")`) rather than
      brittle version-string comparisons.
 2. **One canonical contract per wrapper (`api_info()`):**
    * Every wrapper module exposes `API_BASELINE` and `api_info()` stating its

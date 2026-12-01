@@ -46,15 +46,23 @@ jobs:
         run: python -m pytest -n auto
 
   interop:
-    name: interop (pyarrow, pandas, scipy)
+    name: interop (${{ matrix.family }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: pandas 2.2 / NumPy 2.0
+            requirements: '"numpy==2.0.*" "pandas>=2.2.2,<2.3" "pyarrow>=17,<18" "scipy>=1.13,<1.14"'
+          - family: pandas 3 / NumPy 2
+            requirements: '"numpy>=2,<3" "pandas>=3,<4" "pyarrow>=22" "scipy>=1.16,<2"'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install Parakeet and optional ecosystem libraries
-        run: python -m pip install -e ".[dev]" pyarrow pandas scipy
+        run: python -m pip install -e ".[dev]" ${{ matrix.requirements }}
       - name: Verify lazy SciPy startup and run live interop & API parity tests
         run: |
           python -c "import sys, parakeet; assert 'scipy' not in sys.modules and 'pandas' not in sys.modules and 'pyarrow' not in sys.modules"
