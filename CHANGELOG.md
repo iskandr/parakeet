@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.11
+
+- Added a first-order PyTorch autograd bridge for pure Parakeet functions, including compiled multi-output pullbacks and public DLPack exchange on CUDA.
+
 ## 1.28.10
 
 PyTorch inference functions can pass dense CPU and CUDA tensors directly to the JIT. The optional adapter preserves tensor results, named operation arguments and the active PyTorch CUDA stream.

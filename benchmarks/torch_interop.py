@@ -18,6 +18,60 @@ def _strided_view(x):
   return x.T
 
 
+def hybrid_training(device, repeats):
+  """Differentiate indexed features with duplicate rows using a PyTorch outer loss."""
+
+  @par.torch_op
+  def indexed_gate(x, ids, w):
+    return np.tanh(x[ids] * w)
+
+  def eager(x, ids, w):
+    return torch.tanh(x[ids] * w)
+
+  gen = torch.Generator().manual_seed(151)
+  x = torch.randn((4096, 32), generator=gen).to(device).requires_grad_()
+  ids = torch.randint(4096, (8192,), generator=gen).to(device)
+  w = torch.randn(32, generator=gen).to(device).requires_grad_()
+  dy = torch.randn((8192, 32), generator=gen).to(device)
+
+  def step(op):
+    y = op(x, ids, w)
+    return y.detach(), *torch.autograd.grad(y, (x, w), dy)
+
+  expected = step(eager)
+
+  def check(row):
+    for got, ref in zip(row, expected, strict=True):
+      torch.testing.assert_close(got, ref, rtol=5e-5, atol=5e-4)
+
+  cuda = device == "cuda"
+  if cuda:
+    from parakeet.backends.cuda import CudaDevice
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+      view = par.from_dlpack(x.detach().T)
+      borrowed = torch.from_dlpack(view)
+      assert borrowed.data_ptr() == x.data_ptr() and borrowed.stride() == x.T.stride()
+      dev = CudaDevice.get()
+      before = dev.launches, dev.downloads, dev.uploads
+      result = step(indexed_gate)
+      assert dev.launches >= before[0] + 2 and (dev.downloads, dev.uploads) == before[1:]
+      check(result)
+    torch.cuda.current_stream().wait_stream(stream)
+  arms = {}
+  for label, op in (
+    ("Parakeet (compiled VJP)", indexed_gate),
+    ("PyTorch eager", eager),
+    ("torch.compile", torch.compile(eager, fullgraph=True)),
+  ):
+    arms[label] = time_callable(
+      lambda: step(op), repeats=repeats, sync=torch.cuda.synchronize if cuda else None, check=check
+    )
+  return {"label": "Indexed tanh forward and gradients (8,192 rows × 32 features)", "arms": arms}
+
+
 def run(device, threads, repeats):
   torch.set_num_threads(threads)
   torch.set_float32_matmul_precision("highest")
@@ -78,7 +132,16 @@ def run(device, threads, repeats):
           raise AssertionError("CUDA transposed view lost its shared storage")
         check(pk())
       torch.cuda.current_stream().wait_stream(stream)
-  return {"workloads": {"projection": {"label": "PyTorch linear, tanh and mean (1,024 × 128 × 256)", "arms": arms}}}
+  with par.options(
+    backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
+  ):
+    gradients = hybrid_training(device, repeats)
+  return {
+    "workloads": {
+      "indexed_vjp": gradients,
+      "projection": {"label": "PyTorch linear, tanh and mean (1,024 × 128 × 256)", "arms": arms},
+    }
+  }
 
 
 if __name__ == "__main__":
