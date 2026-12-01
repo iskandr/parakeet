@@ -223,7 +223,12 @@ def render(group, key, w, assets, release):
         check = row.get("first_step", {})
         rms = check.get("model_update_rms")
         outliers = check.get("raw_update_outlier_leaves", [])
-        values.append("—" if rms is None else f"{rms:.2g}" + (f" ({len(outliers)} outlier leaves)" if outliers else ""))
+        values.append(
+          "—"
+          if rms is None
+          else f"{rms:.2g}"
+          + (f" ({len(outliers)} outlier {'leaf' if len(outliers) == 1 else 'leaves'})" if outliers else "")
+        )
       count = w.arms["A100"].get(label, {}).get("launches_per_step")
       values.append("—" if count is None else f"{count:g}")
     if group == "pairwise":
