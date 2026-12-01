@@ -68,3 +68,17 @@ def test_unsupported_table_expression_is_rejected_during_elaboration():
     unknown(frame)
   with pytest.raises(UnsupportedError, match="unsupported column expression syntax"):
     method_call(frame)
+
+
+def test_query_requires_boolean_rows_and_treats_missing_as_false():
+  pd = pytest.importorskip("pandas")
+  from parakeet.errors import UnsupportedError
+
+  @par.jit
+  def query(frame):
+    return frame.query("keep").x.values
+
+  frame = pd.DataFrame({"x": [1, 2, 3], "keep": pd.array([True, None, False], dtype="boolean")})
+  np.testing.assert_array_equal(query(frame), [1])
+  with pytest.raises(UnsupportedError, match="boolean row mask"):
+    query(frame.assign(keep=[1, 0, 1]))

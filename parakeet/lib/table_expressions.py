@@ -5,6 +5,8 @@ import io
 import tokenize
 
 from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
+from ..ndtypes import Bool
+from ..syntax.values import ArrayVal
 from .core import register
 
 
@@ -131,7 +133,7 @@ def _expression(el, frame, expr, assignment):
   return value if name is None else el.call(el.getattr(frame, "_pk_setitem"), [name, value])
 
 
-def register_expressions(frame_type):
+def register_expressions(frame_type, series_type, masked_type):
   @register(frame_type.eval)
   def eval_columns(el, self, expr):
     return _expression(el, self, expr, assignment=True)
@@ -139,4 +141,9 @@ def register_expressions(frame_type):
   @register(frame_type.query)
   def query_columns(el, self, expr):
     mask = _expression(el, self, expr, assignment=False)
+    data = mask.values if isinstance(mask, series_type) else mask
+    if isinstance(data, masked_type):
+      data = data.data
+    if not isinstance(data, ArrayVal) or data.elt is not Bool or data.rank != 1:
+      raise el.error(UnsupportedError, "query requires a one-dimensional boolean row mask")
     return el.subscript(self, mask)

@@ -904,6 +904,89 @@ def _try_collapse_seeded_argreduce(
   return cut, repl
 
 
+def _guarded_fold_ops(body, carried):
+  """Identify one copy of each incoming accumulator on every branch.
+
+  A pair records the accumulator and the associative operator applied so far.
+  An independent value carries no such pair. An incompatible dependency may
+  not feed a predicate or any live accumulator.
+  """
+  invalid = object()
+
+  def dependency(expr, state):
+    if isinstance(expr, Var):
+      return state.get(expr.uid)
+    if isinstance(expr, Prim) and len(expr.args) == 2 and expr.op in _REDUCE_BINOPS:
+      deps = [d for arg in expr.args if (d := dependency(arg, state)) is not None]
+      if not deps:
+        return None
+      if len(deps) == 1 and deps[0] is not invalid:
+        uid, op = deps[0]
+        if op is None or op == expr.op:
+          return uid, expr.op
+      return invalid
+    return invalid if any(state.get(uid) is not None for uid in _used_var_uids_expr(expr)) else None
+
+  def join(a, b):
+    if a == b:
+      return a
+    if a is None or b is None or a is invalid or b is invalid or a[0] != b[0]:
+      return invalid
+    if a[1] is None:
+      return b
+    return a if b[1] is None else invalid
+
+  def walk(block, state):
+    for node in block:
+      if isinstance(node, Assign) and not isinstance(node.var.type, BufType) and is_pure_expr(node.value):
+        state[node.var.uid] = dependency(node.value, state)
+      elif isinstance(node, If) and dependency(node.cond, state) is None and is_pure_expr(node.cond):
+        left, right = walk(node.then, state.copy()), walk(node.orelse, state.copy())
+        if left is None or right is None:
+          return None
+        state = {uid: join(left.get(uid), right.get(uid)) for uid in left.keys() | right.keys()}
+      elif isinstance(node, ir.Check) and all(dependency(e, state) is None for e in ir.stmt_exprs(node)):
+        continue
+      elif not isinstance(node, (Comment, ReleaseScope)):
+        return None
+    return state
+
+  state = walk(body, {v.uid: (v.uid, None) for v in carried})
+  if state is None:
+    return None
+  operators = []
+  for v in carried:
+    d = state.get(v.uid)
+    if d is None or d is invalid or d[0] != v.uid or d[1] is None or _identity_for_op(d[1], v.type) is None:
+      return None
+    operators.append(d[1])
+  return operators
+
+
+def _lift_guarded_folds(loop, owner, body, carried):
+  if not _is_const_int(loop.start, 0) or not any(isinstance(s, If) for s in body):
+    return None
+  operators = _guarded_fold_ops(body, carried)
+  if operators is None:
+    return None
+  index, n = Var("i", I), Var("n_red", I)
+  scope = Scope("reduce", parent=owner)
+  lanes = [Var("contribution", v.type) for v in carried]
+  cl = Cloner({loop.var.uid: index, **{v.uid: lane for v, lane in zip(carried, lanes, strict=True)}})
+  local = [Assign(lane, _identity_for_op(op, lane.type)) for lane, op in zip(lanes, operators, strict=True)]
+  local.extend(_clone_loop_body(body, loop.scope, scope, cl))
+  folds, after = [], []
+  for v, lane, op in zip(carried, lanes, operators, strict=True):
+    a, b, result = (Var(name, v.type) for name in ("left", "right", "reduced"))
+    folds.append(Fold(result, lane, a, b, [], _combine_expr(op, a, b, v.type), v, op))
+    after.append(Assign(v, result))
+  return [
+    Assign(n, imax(ZERO, loop.stop)),
+    IndexReduce((n,), (index,), local, folds, scope, owner, parallel=True),
+    *after,
+  ]
+
+
 def _try_lift_reduce(
   prev_stmts: list[Stmt],
   loop: ForRange,
@@ -952,6 +1035,9 @@ def _try_lift_reduce(
 
   # Strip dead outer assigns from top-level raw_body
   clean_body = _strip_dead_outer_assigns(raw_body, dead_outer_uids)
+  guarded = _lift_guarded_folds(loop, owner, clean_body, live_carried)
+  if guarded is not None:
+    return len(prev_stmts), guarded
 
   # All updates to live_carried must appear at the end of clean_body as top-level Assign(acc, expr)
   # (each live_carried assigned exactly once in clean_body).

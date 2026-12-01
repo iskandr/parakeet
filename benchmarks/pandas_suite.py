@@ -323,7 +323,9 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
       stats["launches_per_sample"] = launches[-repeats:]
       return stats
     except Exception as exc:
-      return {"error": f"{type(exc).__name__}: {exc}"}
+      import traceback
+
+      return {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
 
   threads = threads or os.cpu_count() or 4
   rng = np.random.default_rng(42)

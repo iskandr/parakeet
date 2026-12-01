@@ -444,3 +444,40 @@ print("loop-lift-cuda-ok")
   env = {**os.environ, "PARAKEET_CUDA_SIMULATE": "1"}
   proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, check=False)
   assert proc.returncode == 0 and "loop-lift-cuda-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_guarded_associative_updates_and_coupled_rejection():
+  @par.jit
+  def independent(x, seed):
+    total = seed
+    product = 1
+    for i in range(len(x)):
+      if x[i] > 0:
+        total = total + x[i]
+        if x[i] < 4:
+          product = product * x[i]
+      elif x[i] < -1:
+        total = total + 2 * x[i]
+    return total, product
+
+  @par.jit
+  def coupled(x):
+    total = 1
+    for i in range(len(x)):
+      if total < x[i]:
+        total = total + x[i]
+    return total
+
+  vals = np.array([1, 2, -1, 0, 5, -3, 3], dtype=np.int64)
+  for x in (vals, vals[:0]):
+    assert independent(x, 7) == independent.fn(x, 7)
+    assert coupled(x) == coupled.fn(x)
+  traces = {}
+
+  def record(name, f):
+    if name == "loop lift":
+      traces[f.name] = any(isinstance(s, ir.IndexReduce) for s in ir.walk_stmts(f.body))
+
+  independent.trace_passes(vals, 7, _trace=record)
+  coupled.trace_passes(vals, _trace=record)
+  assert traces == {"independent": True, "coupled": False}

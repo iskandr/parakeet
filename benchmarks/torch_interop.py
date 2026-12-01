@@ -145,10 +145,12 @@ def run(device, threads, repeats):
   cuda = device == "cuda"
   sync = torch.cuda.synchronize if cuda else None
 
-  def check(value):
+  def check(value, arm):
     if not isinstance(value, torch.Tensor) or value.device.type != device or value.dtype != torch.float32:
       raise AssertionError("compiled tensor output has the wrong framework, device or dtype")
-    np.testing.assert_allclose(value.cpu().numpy(), expected, rtol=5e-5, atol=3e-7)
+    np.testing.assert_allclose(
+      value.cpu().numpy(), expected, rtol=5e-5, atol=3e-7, err_msg=f"{arm} projection on {device}"
+    )
 
   optimized = par.jit(projection)
   if cuda:
@@ -177,7 +179,7 @@ def run(device, threads, repeats):
   ):
     compiled = torch.compile(projection, fullgraph=True)
     arms = {
-      label: time_callable(f, repeats=repeats, sync=sync, check=check)
+      label: time_callable(f, repeats=repeats, sync=sync, check=lambda value, arm=label: check(value, arm))
       for label, f in (
         ("Parakeet (native torch.Tensor)", pk),
         ("PyTorch eager", lambda: projection(*args)),
@@ -191,7 +193,7 @@ def run(device, threads, repeats):
         identity = par.jit(_strided_view)(args[0])
         if identity.data_ptr() != args[0].data_ptr() or identity.stride() != args[0].T.stride():
           raise AssertionError("CUDA transposed view lost its shared storage")
-        check(pk())
+        check(pk(), "Parakeet on a secondary CUDA stream")
       torch.cuda.current_stream().wait_stream(stream)
   with par.options(
     backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"

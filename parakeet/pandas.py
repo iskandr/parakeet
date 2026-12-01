@@ -3087,7 +3087,7 @@ def _register_optional_pandas() -> None:
       _source(target, name=f"pandas.{pd_name}")(pk_fn)
 
 
-register_expressions(DataFrame)
+register_expressions(DataFrame, Series, MaskedArray)
 
 
 def api_info() -> dict[str, str]:
