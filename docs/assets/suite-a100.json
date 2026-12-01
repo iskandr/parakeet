@@ -1689,7 +1689,7 @@
           ]
         }
       ],
-      "gpu": "NVIDIA A100 80GB PCIe, 81920 MiB, 620.70.06",
+      "gpu": "NVIDIA A100-SXM4-80GB, 81920 MiB, 620.70.06",
       "providers": [
         "gpu_array_array",
         "gpu_array_torch",
@@ -1699,7 +1699,7 @@
       ]
     },
     "pairwise": {
-      "gpu": "NVIDIA A100 80GB PCIe",
+      "gpu": "NVIDIA A100-SXM4-80GB",
       "total_memory_bytes": 85123137536,
       "cuda_driver_version": 13050,
       "cupy_version": "14.2.0",
@@ -2402,7 +2402,7 @@
     },
     "cuda_compilers": {
       "device": "cuda",
-      "profile": "TargetProfile(kind='cuda', name='NVIDIA A100-SXM4-80GB', num_compute_units=108, vector_width=32, simd_regs=16, l1_bytes=166912, l2_bytes=41943040, tile_bytes=262144, shared_mem_bytes=166912, max_threads_per_block=1024, unified_memory=False, supports_float64=True, compute_capability=(8, 0), matrix_unit=MatrixUnit(kind='wmma', m=16, n=16, k=8, input_dtypes=('float32',), acc_dtypes=('float32',)), prefer_interchange=False, tensor_cores=False)",
+      "profile": "TargetProfile(kind='cuda', name='NVIDIA A100 80GB PCIe', num_compute_units=108, vector_width=32, simd_regs=16, l1_bytes=166912, l2_bytes=41943040, tile_bytes=262144, shared_mem_bytes=166912, max_threads_per_block=1024, unified_memory=False, supports_float64=True, compute_capability=(8, 0), matrix_unit=MatrixUnit(kind='wmma', m=16, n=16, k=8, input_dtypes=('float32',), acc_dtypes=('float32',)), prefer_interchange=False, tensor_cores=False)",
       "steps": 15,
       "configs": {
         "med_B32_T128_C256_L4": {
@@ -4148,7 +4148,7 @@
                     ],
                     "updates_at_worst": [
                       -0.002987802028656006,
-                      -0.002989351749420166
+                      -0.0029892325401306152
                     ]
                   }
                 },
@@ -4287,8 +4287,8 @@
                     "max_formula_error": 4.06299143808353e-09,
                     "max_outside_gradient_envelope": 2.734425997262535e-10,
                     "worst_index": [
-                      3,
-                      54
+                      214,
+                      82
                     ],
                     "gradients_at_worst": [
                       -5.686979420715943e-08,
@@ -4344,8 +4344,8 @@
                     "limit": 0.0001799518830214128
                   },
                   "adam": {
-                    "max_formula_error": 4.031687616135732e-09,
-                    "max_outside_gradient_envelope": 6.116537380751463e-10,
+                    "max_formula_error": 4.0617068666759515e-09,
+                    "max_outside_gradient_envelope": 1.5506356697801704e-09,
                     "worst_index": [
                       100,
                       247
@@ -4549,7 +4549,7 @@
                     "limit": 0.00018014270351083216
                   },
                   "adam": {
-                    "max_formula_error": 5.898169153388186e-08,
+                    "max_formula_error": 5.8982832130179824e-08,
                     "max_outside_gradient_envelope": 5.717728191476437e-08,
                     "worst_index": [
                       236
@@ -4641,8 +4641,8 @@
                     "max_formula_error": 3.930630776156213e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
-                      131,
-                      36
+                      102,
+                      76
                     ],
                     "gradients_at_worst": [
                       -6.934982366146869e-09,
@@ -5083,7 +5083,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.160175019578272e-09,
-                    "max_outside_gradient_envelope": 3.1196017891317596e-09,
+                    "max_outside_gradient_envelope": 2.654678634902985e-09,
                     "worst_index": [
                       136,
                       249
@@ -5251,8 +5251,8 @@
                     "limit": 1.4284550791921377e-06
                   },
                   "update": {
-                    "max_abs": 1.0907649993896484e-05,
-                    "rms": 6.891787052154541e-07,
+                    "max_abs": 1.0848045349121094e-05,
+                    "rms": 6.855445165061395e-07,
                     "reference_rms": 0.0029989041402037073,
                     "limit": 0.00018013424841222244
                   },
@@ -5268,7 +5268,7 @@
                     ],
                     "updates_at_worst": [
                       -0.0029508471488952637,
-                      -0.002939939498901367
+                      -0.0029399991035461426
                     ]
                   }
                 },
@@ -5466,7 +5466,7 @@
                     "limit": 0.00018018935522747561
                   },
                   "adam": {
-                    "max_formula_error": 3.798179701742371e-09,
+                    "max_formula_error": 3.7586305474263115e-09,
                     "max_outside_gradient_envelope": 3.3124378253333864e-09,
                     "worst_index": [
                       170,
@@ -13457,14 +13457,14 @@
                 },
                 "head": {
                   "gradient": {
-                    "max_abs": 8.689705282449722e-06,
-                    "rms": 1.4944972441695608e-06,
+                    "max_abs": 8.716247975826263e-06,
+                    "rms": 1.4945124553000517e-06,
                     "reference_rms": 0.002159091885940771,
                     "limit": 1.7292735087526168e-05
                   },
                   "update": {
-                    "max_abs": 0.005981401074677706,
-                    "rms": 0.00012095431938406922,
+                    "max_abs": 0.005981415510177612,
+                    "rms": 0.00012095401314991968,
                     "reference_rms": 0.002999822587124594,
                     "limit": 0.00018018935522747561
                   },
@@ -13477,11 +13477,11 @@
                     ],
                     "gradients_at_worst": [
                       2.4893670342862606e-06,
-                      -4.537869244813919e-06
+                      -4.547531716525555e-06
                     ],
                     "updates_at_worst": [
                       -0.002987997606396675,
-                      0.0029934034682810307
+                      0.002993417903780937
                     ]
                   }
                 },
@@ -16781,8 +16781,8 @@
                     "limit": 0.00018018674702834208
                   },
                   "adam": {
-                    "max_formula_error": 3.757562373665063e-09,
-                    "max_outside_gradient_envelope": 3.393707646934946e-09,
+                    "max_formula_error": 3.881893375756035e-09,
+                    "max_outside_gradient_envelope": 3.7179596662668957e-09,
                     "worst_index": [
                       34,
                       12
@@ -18380,8 +18380,8 @@
                     "limit": 1.5198895585695174e-05
                   },
                   "adam": {
-                    "max_formula_error": 3.757562373665063e-09,
-                    "max_outside_gradient_envelope": 3.6212331939490527e-09,
+                    "max_formula_error": 3.885159330970639e-09,
+                    "max_outside_gradient_envelope": 3.880817696279987e-09,
                     "worst_index": [
                       51,
                       15
@@ -22565,7 +22565,7 @@
                   },
                   "update": {
                     "max_abs": 6.984919309616089e-10,
-                    "rms": 2.6434866776376947e-10,
+                    "rms": 2.7068127001604116e-10,
                     "reference_rms": 0.0029999838918017105,
                     "limit": 1.5199919459008552e-05
                   },
@@ -22657,8 +22657,8 @@
                     "limit": 1.519905423175983e-05
                   },
                   "adam": {
-                    "max_formula_error": 5.981835048997353e-10,
-                    "max_outside_gradient_envelope": 5.839336852594967e-10,
+                    "max_formula_error": 5.400427245151607e-10,
+                    "max_outside_gradient_envelope": 2.9619766014898907e-10,
                     "worst_index": [
                       18
                     ],
@@ -22745,8 +22745,8 @@
                     "limit": 1.5198954010229916e-05
                   },
                   "adam": {
-                    "max_formula_error": 4.010536880458965e-09,
-                    "max_outside_gradient_envelope": 3.878371512833212e-09,
+                    "max_formula_error": 4.052978863546691e-09,
+                    "max_outside_gradient_envelope": 4.042723656273034e-09,
                     "worst_index": [
                       271,
                       95
@@ -22927,15 +22927,15 @@
                     "max_formula_error": 8.42607222276831e-10,
                     "max_outside_gradient_envelope": 8.397088835897237e-10,
                     "worst_index": [
-                      62
+                      80
                     ],
                     "gradients_at_worst": [
                       -0.0028773099184036255,
                       -0.0028773085214197636
                     ],
                     "updates_at_worst": [
-                      0.002999990014359355,
-                      0.002999989315867424
+                      0.0029924362897872925,
+                      0.002992435125634074
                     ]
                   }
                 },
@@ -23014,7 +23014,7 @@
                     "max_formula_error": 5.190542453313574e-10,
                     "max_outside_gradient_envelope": 4.02340940078294e-10,
                     "worst_index": [
-                      1
+                      22
                     ],
                     "gradients_at_worst": [
                       0.0003627553232945502,
@@ -23034,24 +23034,24 @@
                     "limit": 1.017962213225174e-07
                   },
                   "update": {
-                    "max_abs": 0.0,
-                    "rms": 0.0,
+                    "max_abs": 5.960464477539063e-08,
+                    "rms": 5.268356063861754e-09,
                     "reference_rms": 0.002999447410691212,
                     "limit": 1.519723705345606e-05
                   },
                   "adam": {
-                    "max_formula_error": 5.77728932766447e-08,
+                    "max_formula_error": 5.777289645205602e-08,
                     "max_outside_gradient_envelope": 5.7759244168759105e-08,
                     "worst_index": [
-                      0
+                      84
                     ],
                     "gradients_at_worst": [
                       -0.0004019370535388589,
                       -0.0004019365587737411
                     ],
                     "updates_at_worst": [
-                      0.00299990177154541,
-                      0.00299990177154541
+                      -0.0029999613761901855,
+                      -0.00299990177154541
                     ]
                   }
                 },
@@ -23072,8 +23072,8 @@
                     "max_formula_error": 3.870462465718066e-09,
                     "max_outside_gradient_envelope": 3.839567670749222e-09,
                     "worst_index": [
-                      110,
-                      234
+                      68,
+                      345
                     ],
                     "gradients_at_worst": [
                       -2.1944288164377213e-08,
@@ -23100,7 +23100,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.006390124603604e-09,
-                    "max_outside_gradient_envelope": 3.8781075599111925e-09,
+                    "max_outside_gradient_envelope": 3.756952086670512e-09,
                     "worst_index": [
                       489,
                       11
@@ -23274,7 +23274,7 @@
                   },
                   "update": {
                     "max_abs": 6.984919309616089e-10,
-                    "rms": 2.5372131166168686e-10,
+                    "rms": 2.586805033880399e-10,
                     "reference_rms": 0.00299961325265967,
                     "limit": 1.519806626329835e-05
                   },
@@ -23527,15 +23527,15 @@
                     "max_formula_error": 5.9367668488272823e-08,
                     "max_outside_gradient_envelope": 5.788159751539748e-08,
                     "worst_index": [
-                      49
+                      6
                     ],
                     "gradients_at_worst": [
                       7.069640560075641e-05,
                       7.018899486865848e-05
                     ],
                     "updates_at_worst": [
-                      -0.002999603748321533,
-                      -0.002999544143676758
+                      0.0029984712600708008,
+                      0.0029985904693603516
                     ]
                   }
                 },
@@ -23611,8 +23611,8 @@
                     "limit": 0.00018018799199245427
                   },
                   "adam": {
-                    "max_formula_error": 3.91621005069176e-09,
-                    "max_outside_gradient_envelope": 3.5548662004510068e-09,
+                    "max_formula_error": 3.918186069432755e-09,
+                    "max_outside_gradient_envelope": 3.759403739266726e-09,
                     "worst_index": [
                       58,
                       201
@@ -23641,7 +23641,7 @@
                     "limit": 0.00018018744812275898
                   },
                   "adam": {
-                    "max_formula_error": 4.010536880458965e-09,
+                    "max_formula_error": 4.098478922562321e-09,
                     "max_outside_gradient_envelope": 3.313281357608666e-09,
                     "worst_index": [
                       303,
@@ -23831,7 +23831,7 @@
                     ],
                     "updates_at_worst": [
                       0.0029924362897872925,
-                      0.002994962502270937
+                      0.002994963200762868
                     ]
                   }
                 },
@@ -23907,7 +23907,7 @@
                     "limit": 0.00018017843810430977
                   },
                   "adam": {
-                    "max_formula_error": 5.190542453313574e-10,
+                    "max_formula_error": 5.766508650792423e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       16
@@ -24145,7 +24145,7 @@
                     "limit": 0.0001801968208548474
                   },
                   "adam": {
-                    "max_formula_error": 3.993671352821304e-09,
+                    "max_formula_error": 3.993672246203894e-09,
                     "max_outside_gradient_envelope": 3.921884298221934e-09,
                     "worst_index": [
                       72,
@@ -24176,7 +24176,7 @@
                   },
                   "adam": {
                     "max_formula_error": 5.91210090432337e-10,
-                    "max_outside_gradient_envelope": 0.0,
+                    "max_outside_gradient_envelope": 3.172634160594767e-11,
                     "worst_index": [
                       60
                     ],
@@ -24186,7 +24186,7 @@
                     ],
                     "updates_at_worst": [
                       -0.0029939052183181047,
-                      -0.0029935839120298624
+                      -0.002993583446368575
                     ]
                   }
                 },
@@ -24204,7 +24204,7 @@
                     "limit": 0.00018018303578557138
                   },
                   "adam": {
-                    "max_formula_error": 5.955144570480783e-08,
+                    "max_formula_error": 5.9551439932081784e-08,
                     "max_outside_gradient_envelope": 5.896237080483743e-08,
                     "worst_index": [
                       53
@@ -24415,7 +24415,7 @@
                   },
                   "update": {
                     "max_abs": 5.960464477539063e-08,
-                    "rms": 7.450580596923828e-09,
+                    "rms": 9.125060374972142e-09,
                     "reference_rms": 0.00299967549687845,
                     "limit": 0.000180180529812707
                   },
@@ -24843,7 +24843,7 @@
                     ],
                     "updates_at_worst": [
                       -0.0029748082160949707,
-                      -0.002980470657348633
+                      -0.002980530261993408
                     ]
                   }
                 },
@@ -24959,11 +24959,11 @@
                     ],
                     "gradients_at_worst": [
                       1.6463673091493547e-07,
-                      -1.505486579844728e-07
+                      -1.6462037422115827e-07
                     ],
                     "updates_at_worst": [
                       -0.0028282147832214832,
-                      0.0028131408616900444
+                      0.0028281989507377148
                     ]
                   }
                 },
@@ -25053,7 +25053,7 @@
                     ],
                     "updates_at_worst": [
                       0.002971553010866046,
-                      0.002993370173498988
+                      0.0029933711048215628
                     ]
                   }
                 },
@@ -25225,7 +25225,7 @@
                     "max_formula_error": 6.49106237943925e-10,
                     "max_outside_gradient_envelope": 5.38977501518545e-10,
                     "worst_index": [
-                      464
+                      336
                     ],
                     "gradients_at_worst": [
                       -1.4313554856926203e-06,
@@ -25304,7 +25304,7 @@
                   },
                   "update": {
                     "max_abs": 5.960464477539063e-08,
-                    "rms": 5.268356063861754e-09,
+                    "rms": 7.450580596923828e-09,
                     "reference_rms": 0.00299967549687845,
                     "limit": 1.5198377484392251e-05
                   },
@@ -25397,10 +25397,10 @@
                   },
                   "adam": {
                     "max_formula_error": 3.91621005069176e-09,
-                    "max_outside_gradient_envelope": 3.826193832687924e-09,
+                    "max_outside_gradient_envelope": 3.912136873566313e-09,
                     "worst_index": [
-                      115,
-                      130
+                      70,
+                      366
                     ],
                     "gradients_at_worst": [
                       -8.296046871691942e-08,
@@ -25605,8 +25605,8 @@
                     "limit": 1.519955906948813e-05
                   },
                   "adam": {
-                    "max_formula_error": 5.812828035751949e-10,
-                    "max_outside_gradient_envelope": 5.798377906290897e-10,
+                    "max_formula_error": 6.672089950844617e-10,
+                    "max_outside_gradient_envelope": 6.652884766526757e-10,
                     "worst_index": [
                       80
                     ],
@@ -25666,15 +25666,15 @@
                     "max_formula_error": 5.98415393414202e-08,
                     "max_outside_gradient_envelope": 5.9319204982494905e-08,
                     "worst_index": [
-                      10
+                      64
                     ],
                     "gradients_at_worst": [
                       -5.816357588628307e-05,
                       -5.816359771415591e-05
                     ],
                     "updates_at_worst": [
-                      0.002999424934387207,
-                      0.002999544143676758
+                      0.0029636621475219727,
+                      0.0029637813568115234
                     ]
                   }
                 },
@@ -25750,8 +25750,8 @@
                     "limit": 1.5198756893175608e-05
                   },
                   "adam": {
-                    "max_formula_error": 3.866495047744056e-09,
-                    "max_outside_gradient_envelope": 3.667706189539738e-09,
+                    "max_formula_error": 4.0148135961592946e-09,
+                    "max_outside_gradient_envelope": 3.723730708331263e-09,
                     "worst_index": [
                       110,
                       234
@@ -25848,11 +25848,11 @@
                     ],
                     "gradients_at_worst": [
                       3.771856427192688e-08,
-                      3.748573362827301e-08
+                      3.7456629797816277e-08
                     ],
                     "updates_at_worst": [
                       -0.0023713139817118645,
-                      -0.0023682313039898872
+                      -0.002367843873798847
                     ]
                   }
                 },
@@ -25963,15 +25963,15 @@
                     "max_formula_error": 5.91210090432337e-10,
                     "max_outside_gradient_envelope": 3.872615184259687e-10,
                     "worst_index": [
-                      38
+                      86
                     ],
                     "gradients_at_worst": [
-                      -0.00035065689007751644,
-                      -0.000350656860973686
+                      -2.8542708605527878e-06,
+                      -2.854314516298473e-06
                     ],
                     "updates_at_worst": [
-                      0.002999914111569524,
-                      0.0029999148100614548
+                      0.0029895261395722628,
+                      0.0029895268380641937
                     ]
                   }
                 },
@@ -26405,7 +26405,7 @@
                     "limit": 0.00017995080414097723
                   },
                   "adam": {
-                    "max_formula_error": 3.755388027458506e-09,
+                    "max_formula_error": 4.03699904364882e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       83,
@@ -26670,7 +26670,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.006390124603604e-09,
-                    "max_outside_gradient_envelope": 3.425561828120094e-09,
+                    "max_outside_gradient_envelope": 3.6566424688536103e-09,
                     "worst_index": [
                       139,
                       3
@@ -26907,7 +26907,7 @@
                     "limit": 0.00018019291202098187
                   },
                   "adam": {
-                    "max_formula_error": 3.6943233814971943e-09,
+                    "max_formula_error": 3.789449232270009e-09,
                     "max_outside_gradient_envelope": 3.1725526411681415e-09,
                     "worst_index": [
                       16,
@@ -27058,10 +27058,10 @@
                     "limit": 0.00018019272269218696
                   },
                   "adam": {
-                    "max_formula_error": 5.24242720414958e-10,
+                    "max_formula_error": 5.410662044270931e-10,
                     "max_outside_gradient_envelope": 2.573430531171983e-10,
                     "worst_index": [
-                      92
+                      107
                     ],
                     "gradients_at_worst": [
                       2.1415115043055266e-05,
@@ -27892,7 +27892,7 @@
                     "max_formula_error": 7.656737683117698e-10,
                     "max_outside_gradient_envelope": 7.004483052602817e-10,
                     "worst_index": [
-                      336
+                      464
                     ],
                     "gradients_at_worst": [
                       -4.927162081003189e-06,
@@ -28153,7 +28153,7 @@
                     "limit": 1.5198890165784004e-05
                   },
                   "adam": {
-                    "max_formula_error": 4.075299272956329e-09,
+                    "max_formula_error": 4.0752962740531196e-09,
                     "max_outside_gradient_envelope": 4.06264813457291e-09,
                     "worst_index": [
                       20,
@@ -33083,7 +33083,7 @@
                     "max_formula_error": 6.829975396013821e-10,
                     "max_outside_gradient_envelope": 5.618484718271366e-10,
                     "worst_index": [
-                      83
+                      68
                     ],
                     "gradients_at_worst": [
                       -0.005408938974142075,
@@ -33345,8 +33345,8 @@
                     "limit": 1.5179323585117732e-05
                   },
                   "adam": {
-                    "max_formula_error": 4.031687616135732e-09,
-                    "max_outside_gradient_envelope": 3.371348344591296e-09,
+                    "max_formula_error": 4.108109624180456e-09,
+                    "max_outside_gradient_envelope": 3.439247051213734e-09,
                     "worst_index": [
                       82,
                       190
@@ -33445,7 +33445,7 @@
                     ],
                     "updates_at_worst": [
                       0.002991834655404091,
-                      0.002991835819557309
+                      0.00299183651804924
                     ]
                   }
                 },
@@ -33612,8 +33612,8 @@
                     "max_formula_error": 4.058081348387588e-09,
                     "max_outside_gradient_envelope": 3.9776412168353315e-09,
                     "worst_index": [
-                      85,
-                      144
+                      468,
+                      70
                     ],
                     "gradients_at_worst": [
                       -5.4060365073382854e-09,
@@ -33642,8 +33642,8 @@
                     "max_formula_error": 4.229418381056921e-09,
                     "max_outside_gradient_envelope": 9.102577263990497e-10,
                     "worst_index": [
-                      1,
-                      5
+                      24,
+                      179
                     ],
                     "gradients_at_worst": [
                       -5.911715561524034e-10,
@@ -33732,8 +33732,8 @@
                     "max_formula_error": 3.9976796070533005e-09,
                     "max_outside_gradient_envelope": 3.6955781503554552e-09,
                     "worst_index": [
-                      9,
-                      175
+                      154,
+                      53
                     ],
                     "gradients_at_worst": [
                       -2.054002834483981e-08,
@@ -34026,8 +34026,8 @@
                     "max_formula_error": 4.138938069879472e-09,
                     "max_outside_gradient_envelope": 3.486355090037696e-09,
                     "worst_index": [
-                      83,
-                      49
+                      105,
+                      215
                     ],
                     "gradients_at_worst": [
                       -1.0115400073118508e-08,
@@ -34056,8 +34056,8 @@
                     "max_formula_error": 4.060813510974037e-09,
                     "max_outside_gradient_envelope": 5.189807169084237e-10,
                     "worst_index": [
-                      18,
-                      23
+                      160,
+                      66
                     ],
                     "gradients_at_worst": [
                       -1.2253167369635776e-09,
@@ -34772,7 +34772,7 @@
                   },
                   "adam": {
                     "max_formula_error": 6.524779041713891e-10,
-                    "max_outside_gradient_envelope": 0.0,
+                    "max_outside_gradient_envelope": 5.701450162681754e-12,
                     "worst_index": [
                       62
                     ],
@@ -34889,7 +34889,7 @@
                     "limit": 0.00017995483615514671
                   },
                   "adam": {
-                    "max_formula_error": 4.06299143808353e-09,
+                    "max_formula_error": 4.2039971083311645e-09,
                     "max_outside_gradient_envelope": 2.734425997262535e-10,
                     "worst_index": [
                       3,
@@ -35126,7 +35126,7 @@
                   },
                   "adam": {
                     "max_formula_error": 5.923731431593804e-10,
-                    "max_outside_gradient_envelope": 0.0,
+                    "max_outside_gradient_envelope": 1.7925946014032967e-10,
                     "worst_index": [
                       188
                     ],
@@ -35243,7 +35243,7 @@
                     "limit": 0.00017900442873389625
                   },
                   "adam": {
-                    "max_formula_error": 3.8611406463599784e-09,
+                    "max_formula_error": 3.893252480818843e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       231,
@@ -35333,7 +35333,7 @@
                     "limit": 0.00018016038536281545
                   },
                   "adam": {
-                    "max_formula_error": 3.9976796070533005e-09,
+                    "max_formula_error": 4.009323358554473e-09,
                     "max_outside_gradient_envelope": 3.310677004677437e-09,
                     "worst_index": [
                       54,
@@ -35519,7 +35519,7 @@
                     ],
                     "updates_at_worst": [
                       -0.002981841564178467,
-                      -0.0029773712158203125
+                      -0.0029774904251098633
                     ]
                   }
                 },
@@ -35690,8 +35690,8 @@
                     "max_formula_error": 4.160175019578272e-09,
                     "max_outside_gradient_envelope": 2.6525763213540443e-09,
                     "worst_index": [
-                      149,
-                      14
+                      236,
+                      177
                     ],
                     "gradients_at_worst": [
                       2.814813342411071e-07,
@@ -35757,7 +35757,7 @@
                     ],
                     "updates_at_worst": [
                       -0.002992462832480669,
-                      -0.002992235589772463
+                      -0.0029922351241111755
                     ]
                   }
                 },
@@ -35856,8 +35856,8 @@
                     "limit": 1.4284550791921377e-06
                   },
                   "update": {
-                    "max_abs": 1.0848045349121094e-05,
-                    "rms": 6.854939060069006e-07,
+                    "max_abs": 1.0967254638671875e-05,
+                    "rms": 6.939446929915681e-07,
                     "reference_rms": 0.0029989041402037073,
                     "limit": 0.00018013424841222244
                   },
@@ -35873,7 +35873,7 @@
                     ],
                     "updates_at_worst": [
                       -0.0029508471488952637,
-                      -0.0029399991035461426
+                      -0.002939879894256592
                     ]
                   }
                 },
@@ -37675,7 +37675,7 @@
                     "limit": 0.00018018935522747561
                   },
                   "adam": {
-                    "max_formula_error": 3.7586305474263115e-09,
+                    "max_formula_error": 3.798160672259521e-09,
                     "max_outside_gradient_envelope": 3.3124378253333864e-09,
                     "worst_index": [
                       170,
@@ -40987,8 +40987,8 @@
                     "limit": 0.00018018674702834208
                   },
                   "adam": {
-                    "max_formula_error": 3.757562373665063e-09,
-                    "max_outside_gradient_envelope": 3.393707646934946e-09,
+                    "max_formula_error": 3.879800890716628e-09,
+                    "max_outside_gradient_envelope": 3.7179596662668957e-09,
                     "worst_index": [
                       64,
                       128
@@ -42745,7 +42745,7 @@
                     ],
                     "gradients_at_worst": [
                       0.0004384905914776027,
-                      0.0004384908243082464
+                      0.0004384907952044159
                     ],
                     "updates_at_worst": [
                       -0.0029999613761901855,
@@ -43498,8 +43498,8 @@
                     "limit": 6.229151256740351e-08
                   },
                   "update": {
-                    "max_abs": 0.0,
-                    "rms": 0.0,
+                    "max_abs": 5.960464477539063e-08,
+                    "rms": 3.725290298461914e-09,
                     "reference_rms": 0.002999391394145485,
                     "limit": 1.5196956970727425e-05
                   },
@@ -43507,15 +43507,15 @@
                     "max_formula_error": 5.93536861014099e-08,
                     "max_outside_gradient_envelope": 5.927065406877152e-08,
                     "worst_index": [
-                      0
+                      13
                     ],
                     "gradients_at_worst": [
                       -4.307154449634254e-05,
                       -4.30715226684697e-05
                     ],
                     "updates_at_worst": [
-                      0.0029993057250976562,
-                      0.0029993057250976562
+                      -0.002999603748321533,
+                      -0.002999544143676758
                     ]
                   }
                 },
@@ -43807,7 +43807,7 @@
                     ],
                     "gradients_at_worst": [
                       -4.817250737687573e-05,
-                      -4.817252192879096e-05
+                      -4.817251829081215e-05
                     ],
                     "updates_at_worst": [
                       0.002999424934387207,
@@ -44121,7 +44121,7 @@
                   },
                   "update": {
                     "max_abs": 1.1920928955078125e-07,
-                    "rms": 8.33000234328132e-09,
+                    "rms": 9.125060374972142e-09,
                     "reference_rms": 0.0029992080239857203,
                     "limit": 1.51960401199286e-05
                   },
@@ -45108,7 +45108,7 @@
                     ],
                     "gradients_at_worst": [
                       1.6398480511270463e-06,
-                      1.3353383110370487e-06
+                      1.3353237591218203e-06
                     ],
                     "updates_at_worst": [
                       -0.002981841564178467,
@@ -45404,7 +45404,7 @@
                     ],
                     "gradients_at_worst": [
                       -4.617659215000458e-07,
-                      -4.853072823607363e-07
+                      -4.853091013501398e-07
                     ],
                     "updates_at_worst": [
                       0.0029363632202148438,
@@ -45723,7 +45723,7 @@
                     "limit": 0.0001801524814391432
                   },
                   "adam": {
-                    "max_formula_error": 5.372911392317534e-08,
+                    "max_formula_error": 5.3729116003976146e-08,
                     "max_outside_gradient_envelope": 5.330986816787578e-08,
                     "worst_index": [
                       39
@@ -45782,7 +45782,7 @@
                     "limit": 0.00018018674702834208
                   },
                   "adam": {
-                    "max_formula_error": 3.757562373665063e-09,
+                    "max_formula_error": 3.8722362837896596e-09,
                     "max_outside_gradient_envelope": 3.393707646934946e-09,
                     "worst_index": [
                       34,
@@ -47317,7 +47317,7 @@
                   },
                   "update": {
                     "max_abs": 1.1920928955078125e-07,
-                    "rms": 8.33000234328132e-09,
+                    "rms": 9.125060374972142e-09,
                     "reference_rms": 0.0029992080239857203,
                     "limit": 1.51960401199286e-05
                   },
@@ -47381,8 +47381,8 @@
                     "limit": 1.5198895585695174e-05
                   },
                   "adam": {
-                    "max_formula_error": 3.757562373665063e-09,
-                    "max_outside_gradient_envelope": 3.561081677802558e-09,
+                    "max_formula_error": 3.885159330970639e-09,
+                    "max_outside_gradient_envelope": 3.880817696279987e-09,
                     "worst_index": [
                       51,
                       15
@@ -47584,7 +47584,7 @@
                   },
                   "update": {
                     "max_abs": 1.1920928955078125e-06,
-                    "rms": 1.037745794444093e-07,
+                    "rms": 1.037076928248633e-07,
                     "reference_rms": 0.002999509419827742,
                     "limit": 0.00018017056518966452
                   },
@@ -47938,7 +47938,7 @@
                   },
                   "update": {
                     "max_abs": 1.6987323760986328e-05,
-                    "rms": 1.2651296468942844e-06,
+                    "rms": 1.2651351316119021e-06,
                     "reference_rms": 0.002999045058513869,
                     "limit": 0.00018014270351083216
                   },
@@ -48919,7 +48919,7 @@
                     "limit": 0.0001801524814391432
                   },
                   "adam": {
-                    "max_formula_error": 5.372911392317534e-08,
+                    "max_formula_error": 5.3729116003976146e-08,
                     "max_outside_gradient_envelope": 5.330986816787578e-08,
                     "worst_index": [
                       39
@@ -51416,7 +51416,7 @@
                   },
                   "adam": {
                     "max_formula_error": 6.607512471196175e-10,
-                    "max_outside_gradient_envelope": 5.468734926711294e-10,
+                    "max_outside_gradient_envelope": 4.4502454455905283e-10,
                     "worst_index": [
                       25
                     ],
@@ -51476,15 +51476,15 @@
                     "max_formula_error": 6.249473777017456e-10,
                     "max_outside_gradient_envelope": 6.072623506478414e-10,
                     "worst_index": [
-                      18
+                      88
                     ],
                     "gradients_at_worst": [
                       0.0004170217434875667,
                       0.00041702177259139717
                     ],
                     "updates_at_worst": [
-                      -0.0029999283142387867,
-                      -0.0029999276157468557
+                      -0.0029999539256095886,
+                      -0.0029999532271176577
                     ]
                   }
                 },
@@ -51624,8 +51624,8 @@
                     "max_formula_error": 4.0599880571194624e-09,
                     "max_outside_gradient_envelope": 3.9499780776948434e-09,
                     "worst_index": [
-                      277,
-                      199
+                      209,
+                      115
                     ],
                     "gradients_at_worst": [
                       -1.7636921256780624e-08,
@@ -51830,7 +51830,7 @@
                     "max_formula_error": 5.884990771608256e-10,
                     "max_outside_gradient_envelope": 4.384361081653798e-10,
                     "worst_index": [
-                      358
+                      65
                     ],
                     "gradients_at_worst": [
                       1.6094709280878305e-06,
@@ -51978,8 +51978,8 @@
                     "max_formula_error": 4.171701841609865e-09,
                     "max_outside_gradient_envelope": 3.850329019592508e-09,
                     "worst_index": [
-                      281,
-                      346
+                      120,
+                      3
                     ],
                     "gradients_at_worst": [
                       -1.6476406017318368e-08,
@@ -52006,7 +52006,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.070283676944897e-09,
-                    "max_outside_gradient_envelope": 1.670368802476896e-09,
+                    "max_outside_gradient_envelope": 1.4919693553522295e-09,
                     "worst_index": [
                       215,
                       319
@@ -52068,7 +52068,7 @@
                     "max_formula_error": 6.562130045080494e-10,
                     "max_outside_gradient_envelope": 5.634981656635341e-10,
                     "worst_index": [
-                      514
+                      686
                     ],
                     "gradients_at_worst": [
                       3.4297409001737833e-07,
@@ -52204,8 +52204,8 @@
                     "limit": 6.021180948404365e-08
                   },
                   "update": {
-                    "max_abs": 0.0,
-                    "rms": 0.0,
+                    "max_abs": 5.960464477539063e-08,
+                    "rms": 3.041686791657381e-09,
                     "reference_rms": 0.002999179354505874,
                     "limit": 1.5195896772529371e-05
                   },
@@ -52213,15 +52213,15 @@
                     "max_formula_error": 5.928311778806428e-08,
                     "max_outside_gradient_envelope": 5.9272278676771734e-08,
                     "worst_index": [
-                      0
+                      375
                     ],
                     "gradients_at_worst": [
-                      0.00036166716017760336,
-                      0.00036166730569675565
+                      3.8267025956884027e-05,
+                      3.82668586098589e-05
                     ],
                     "updates_at_worst": [
-                      -0.00299990177154541,
-                      -0.00299990177154541
+                      -0.0029991865158081055,
+                      -0.002999246120452881
                     ]
                   }
                 },
@@ -52272,8 +52272,8 @@
                     "max_formula_error": 4.159616893116558e-09,
                     "max_outside_gradient_envelope": 4.0367242595470976e-09,
                     "worst_index": [
-                      326,
-                      47
+                      633,
+                      156
                     ],
                     "gradients_at_worst": [
                       5.038600647822022e-10,
@@ -52299,7 +52299,7 @@
                     "limit": 1.5040709367751093e-05
                   },
                   "adam": {
-                    "max_formula_error": 4.133820203245514e-09,
+                    "max_formula_error": 4.162915556108621e-09,
                     "max_outside_gradient_envelope": 1.1691852130554792e-09,
                     "worst_index": [
                       46,
@@ -52596,8 +52596,8 @@
                     "max_formula_error": 4.107528877358296e-09,
                     "max_outside_gradient_envelope": 4.005004970025761e-09,
                     "worst_index": [
-                      171,
-                      43
+                      69,
+                      1297
                     ],
                     "gradients_at_worst": [
                       -1.1732481652870774e-09,
@@ -52683,8 +52683,8 @@
                     "limit": 1.5192907339600983e-05
                   },
                   "adam": {
-                    "max_formula_error": 4.016126318659441e-09,
-                    "max_outside_gradient_envelope": 3.8729868231772435e-09,
+                    "max_formula_error": 4.218483177793192e-09,
+                    "max_outside_gradient_envelope": 3.896057891236704e-09,
                     "worst_index": [
                       144,
                       338
@@ -52714,7 +52714,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.18284861478449e-09,
-                    "max_outside_gradient_envelope": 9.36283785311215e-10,
+                    "max_outside_gradient_envelope": 1.677487961038171e-09,
                     "worst_index": [
                       350,
                       131
@@ -52746,8 +52746,8 @@
                     "max_formula_error": 4.154175014831757e-09,
                     "max_outside_gradient_envelope": 3.781320363164392e-09,
                     "worst_index": [
-                      340,
-                      266
+                      372,
+                      2
                     ],
                     "gradients_at_worst": [
                       9.167706593871117e-10,
@@ -53010,8 +53010,8 @@
                     "max_formula_error": 3.949958819228494e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
-                      380,
-                      260
+                      105,
+                      12
                     ],
                     "gradients_at_worst": [
                       -6.648974704148713e-10,
@@ -53243,8 +53243,8 @@
                     "limit": 1.5177833201041872e-05
                   },
                   "adam": {
-                    "max_formula_error": 6.402487056147987e-10,
-                    "max_outside_gradient_envelope": 5.99478681105603e-10,
+                    "max_formula_error": 6.10494505209197e-10,
+                    "max_outside_gradient_envelope": 3.6049767511425745e-10,
                     "worst_index": [
                       29
                     ],
@@ -53283,7 +53283,7 @@
                     ],
                     "updates_at_worst": [
                       0.0026235580444335938,
-                      0.002623319625854492
+                      0.002623438835144043
                     ]
                   }
                 },
@@ -53392,7 +53392,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.096331742559078e-09,
-                    "max_outside_gradient_envelope": 3.8919538833046e-09,
+                    "max_outside_gradient_envelope": 3.826894471453679e-09,
                     "worst_index": [
                       368,
                       21
@@ -53644,7 +53644,7 @@
               31.092
             ],
             "loss0": 4.24783,
-            "loss_end": 4.19065,
+            "loss_end": 4.19068,
             "uploads_per_step": 0.0,
             "downloads_per_step": 1.0,
             "launches_per_step": 307.0,
@@ -54082,7 +54082,7 @@
                   },
                   "adam": {
                     "max_formula_error": 6.349695647750453e-10,
-                    "max_outside_gradient_envelope": 0.0,
+                    "max_outside_gradient_envelope": 8.21132346146003e-11,
                     "worst_index": [
                       137
                     ],
@@ -54317,7 +54317,7 @@
                     "limit": 0.00017876483716674393
                   },
                   "adam": {
-                    "max_formula_error": 4.070283676944897e-09,
+                    "max_formula_error": 4.117535682204854e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       334,
@@ -54642,7 +54642,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.099644511888767e-09,
-                    "max_outside_gradient_envelope": 2.9284020217415496e-09,
+                    "max_outside_gradient_envelope": 2.894508003507129e-09,
                     "worst_index": [
                       109,
                       143
@@ -54968,8 +54968,8 @@
                     "max_formula_error": 4.2084313651123695e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
-                      10,
-                      380
+                      231,
+                      109
                     ],
                     "gradients_at_worst": [
                       7.3641786002554e-09,
@@ -55290,7 +55290,7 @@
                   },
                   "adam": {
                     "max_formula_error": 4.192071452989443e-09,
-                    "max_outside_gradient_envelope": 3.362958230467006e-09,
+                    "max_outside_gradient_envelope": 3.393972226525821e-09,
                     "worst_index": [
                       161,
                       198
@@ -55479,7 +55479,7 @@
                     ],
                     "updates_at_worst": [
                       0.0029860876966267824,
-                      0.002980195451527834
+                      0.002980196615681052
                     ]
                   }
                 },
@@ -55834,7 +55834,7 @@
                     ],
                     "updates_at_worst": [
                       -0.0029947967268526554,
-                      -0.002994373207911849
+                      -0.0029943734407424927
                     ]
                   }
                 },
@@ -60585,259 +60585,259 @@
               15.384
             ],
             "loss0": 4.24783,
-            "loss_end": 4.19068,
+            "loss_end": 4.19067,
             "first_step": {
               "reference": "torch_eager_fp32",
               "leaves": {
                 "blocks.0.b1": {
                   "gradient": {
-                    "max_abs": 2.1976884454488754e-06,
-                    "rms": 6.424036833915399e-07,
+                    "max_abs": 2.1586893126368523e-06,
+                    "rms": 6.434207884743665e-07,
                     "reference_rms": 0.0008724258794279623,
                     "limit": 6.999407035423698e-06
                   },
                   "update": {
-                    "max_abs": 2.187676727771759e-06,
-                    "rms": 8.591623980298962e-08,
+                    "max_abs": 1.9650906324386597e-06,
+                    "rms": 7.988166249873944e-08,
                     "reference_rms": 0.0029998336070979096,
                     "limit": 0.00018019001642587457
                   },
                   "adam": {
-                    "max_formula_error": 6.436776294263535e-10,
-                    "max_outside_gradient_envelope": 4.1363297032318003e-10,
+                    "max_formula_error": 6.879497123878087e-10,
+                    "max_outside_gradient_envelope": 4.233916173386476e-10,
                     "worst_index": [
                       888
                     ],
                     "gradients_at_worst": [
                       2.6236666599288583e-06,
-                      2.1994055714458227e-06
+                      2.236221916973591e-06
                     ],
                     "updates_at_worst": [
                       -0.0029886094853281975,
-                      -0.0029864218086004257
+                      -0.002986644394695759
                     ]
                   }
                 },
                 "blocks.0.b2": {
                   "gradient": {
-                    "max_abs": 5.491077899932861e-06,
-                    "rms": 1.7435495009432876e-06,
+                    "max_abs": 5.366746336221695e-06,
+                    "rms": 1.7393548283716855e-06,
                     "reference_rms": 0.0025797311643665677,
                     "limit": 2.0657849314932543e-05
                   },
                   "update": {
-                    "max_abs": 2.1816231310367584e-07,
-                    "rms": 1.1319949727936017e-08,
+                    "max_abs": 2.0419247448444366e-07,
+                    "rms": 1.0642913062406807e-08,
                     "reference_rms": 0.002999952187263426,
                     "limit": 0.00018019713123580556
                   },
                   "adam": {
                     "max_formula_error": 6.708777470186555e-10,
-                    "max_outside_gradient_envelope": 5.596626165976781e-10,
+                    "max_outside_gradient_envelope": 5.080121982803387e-10,
                     "worst_index": [
                       235
                     ],
                     "gradients_at_worst": [
                       2.5864108465611935e-05,
-                      2.176244743168354e-05
+                      2.1990679670125246e-05
                     ],
                     "updates_at_worst": [
                       -0.002998840296640992,
-                      -0.0029986221343278885
+                      -0.0029986361041665077
                     ]
                   }
                 },
                 "blocks.0.ln1.bias": {
                   "gradient": {
-                    "max_abs": 7.255701348185539e-06,
-                    "rms": 2.2951566044398966e-06,
+                    "max_abs": 7.651862688362598e-06,
+                    "rms": 2.318133133944766e-06,
                     "reference_rms": 0.002681665309029252,
                     "limit": 2.1473322472234017e-05
                   },
                   "update": {
-                    "max_abs": 1.3639917597174644e-05,
-                    "rms": 6.968763397383794e-07,
+                    "max_abs": 1.437612809240818e-05,
+                    "rms": 7.341273079486858e-07,
                     "reference_rms": 0.002999881733101754,
                     "limit": 0.00018019290398610524
                   },
                   "adam": {
-                    "max_formula_error": 6.607512471196175e-10,
-                    "max_outside_gradient_envelope": 5.918087578153652e-10,
+                    "max_formula_error": 6.823673228024962e-10,
+                    "max_outside_gradient_envelope": 6.142356662360016e-10,
                     "worst_index": [
                       25
                     ],
                     "gradients_at_worst": [
                       1.1896227078977972e-06,
-                      2.6288325898349285e-06
+                      2.8117065085098147e-06
                     ],
                     "updates_at_worst": [
                       -0.0029749919194728136,
-                      -0.0029886318370699883
+                      -0.002989368047565222
                     ]
                   }
                 },
                 "blocks.0.ln1.gain": {
                   "gradient": {
-                    "max_abs": 1.522217644378543e-06,
-                    "rms": 2.7718437987436157e-07,
+                    "max_abs": 1.4024990377947688e-06,
+                    "rms": 2.829830569058204e-07,
                     "reference_rms": 0.00030681259265213353,
                     "limit": 2.474500741217068e-06
                   },
                   "update": {
-                    "max_abs": 0.005832314491271973,
-                    "rms": 0.0002976298913655217,
+                    "max_abs": 0.0058394670486450195,
+                    "rms": 0.0002979948000621605,
                     "reference_rms": 0.0029991238538634862,
                     "limit": 0.00018014743123180918
                   },
                   "adam": {
-                    "max_formula_error": 5.898373736787019e-08,
+                    "max_formula_error": 5.899929290606454e-08,
                     "max_outside_gradient_envelope": 5.852564570864652e-08,
                     "worst_index": [
                       166
                     ],
                     "gradients_at_worst": [
                       4.1008752305060625e-07,
-                      -3.015520633198321e-07
+                      -3.2667594496160746e-07
                     ],
                     "updates_at_worst": [
                       -0.002928614616394043,
-                      0.0029036998748779297
+                      0.0029108524322509766
                     ]
                   }
                 },
                 "blocks.0.ln2.bias": {
                   "gradient": {
-                    "max_abs": 1.6324338503181934e-06,
-                    "rms": 5.700372561047927e-07,
+                    "max_abs": 1.6426201909780502e-06,
+                    "rms": 5.700818930604534e-07,
                     "reference_rms": 0.0006757313018785681,
                     "limit": 5.425850415028544e-06
                   },
                   "update": {
-                    "max_abs": 5.159527063369751e-07,
-                    "rms": 2.866495100126506e-08,
+                    "max_abs": 4.023313522338867e-07,
+                    "rms": 2.3624836059440377e-08,
                     "reference_rms": 0.002999800111584408,
                     "limit": 0.00018018800669506447
                   },
                   "adam": {
-                    "max_formula_error": 5.643864581413027e-10,
-                    "max_outside_gradient_envelope": 2.33947675468138e-10,
+                    "max_formula_error": 6.783831465323464e-10,
+                    "max_outside_gradient_envelope": 2.2759206281738886e-10,
                     "worst_index": [
                       144
                     ],
                     "gradients_at_worst": [
                       -3.7094869185239077e-06,
-                      -3.4857657738029957e-06
+                      -3.53259383700788e-06
                     ],
                     "updates_at_worst": [
                       0.0029919343069195747,
-                      0.0029914183542132378
+                      0.002991531975567341
                     ]
                   }
                 },
                 "blocks.0.ln2.gain": {
                   "gradient": {
-                    "max_abs": 1.5919795259833336e-06,
-                    "rms": 3.3017501958564747e-07,
+                    "max_abs": 1.5000696294009686e-06,
+                    "rms": 3.291741124384621e-07,
                     "reference_rms": 0.0003825157573859263,
                     "limit": 3.0801260590874106e-06
                   },
                   "update": {
-                    "max_abs": 1.329183578491211e-05,
-                    "rms": 8.963485077499767e-07,
+                    "max_abs": 1.52587890625e-05,
+                    "rms": 9.712415995679463e-07,
                     "reference_rms": 0.002999386811419015,
                     "limit": 0.0001801632086851409
                   },
                   "adam": {
                     "max_formula_error": 5.988504972161482e-08,
-                    "max_outside_gradient_envelope": 5.9013427231718874e-08,
+                    "max_outside_gradient_envelope": 5.933652917969323e-08,
                     "worst_index": [
                       380
                     ],
                     "gradients_at_worst": [
                       7.511807780247182e-07,
-                      1.1382289812900126e-06
+                      1.2300661182962358e-06
                     ],
                     "updates_at_worst": [
                       -0.0029605627059936523,
-                      -0.0029738545417785645
+                      -0.0029758214950561523
                     ]
                   }
                 },
                 "blocks.0.w1": {
                   "gradient": {
-                    "max_abs": 2.7086352929472923e-06,
-                    "rms": 3.8424580207056614e-07,
+                    "max_abs": 2.7867499738931656e-06,
+                    "rms": 3.8445042984309615e-07,
                     "reference_rms": 0.00047648235483344824,
                     "limit": 3.831858838667586e-06
                   },
                   "update": {
-                    "max_abs": 0.005910061299800873,
-                    "rms": 9.045665732424566e-05,
+                    "max_abs": 0.005909103900194168,
+                    "rms": 8.905280727417334e-05,
                     "reference_rms": 0.0029993764957766244,
                     "limit": 0.00018016258974659746
                   },
                   "adam": {
-                    "max_formula_error": 4.232071283694072e-09,
-                    "max_outside_gradient_envelope": 3.3783969437088668e-09,
+                    "max_formula_error": 4.186001418323565e-09,
+                    "max_outside_gradient_envelope": 3.5797616689502154e-09,
                     "worst_index": [
                       234,
                       1503
                     ],
                     "gradients_at_worst": [
                       6.58154021948576e-07,
-                      -6.560439942404628e-07
+                      -6.421978469006717e-07
                     ],
                     "updates_at_worst": [
                       -0.002955101430416107,
-                      0.0029549598693847656
+                      0.002954002469778061
                     ]
                   }
                 },
                 "blocks.0.w2": {
                   "gradient": {
-                    "max_abs": 3.2624229788780212e-06,
-                    "rms": 3.8272370137950274e-07,
+                    "max_abs": 3.2046809792518616e-06,
+                    "rms": 3.817088717318985e-07,
                     "reference_rms": 0.0004898519289490387,
                     "limit": 3.93881543159231e-06
                   },
                   "update": {
-                    "max_abs": 0.005894545465707779,
-                    "rms": 7.907513206686241e-05,
+                    "max_abs": 0.005892964545637369,
+                    "rms": 7.78512466389314e-05,
                     "reference_rms": 0.00299939157586314,
                     "limit": 0.00018016349455178839
                   },
                   "adam": {
-                    "max_formula_error": 4.100446618100079e-09,
-                    "max_outside_gradient_envelope": 3.435027224902437e-09,
+                    "max_formula_error": 4.037630764019279e-09,
+                    "max_outside_gradient_envelope": 3.4994643658553537e-09,
                     "worst_index": [
-                      1145,
-                      308
+                      1341,
+                      9
                     ],
                     "gradients_at_worst": [
-                      4.934263415634632e-07,
-                      -6.44111423753202e-07
+                      6.332556949928403e-07,
+                      -4.867033567279577e-07
                     ],
                     "updates_at_worst": [
-                      -0.0029404088854789734,
-                      0.0029541365802288055
+                      -0.0029533626511693,
+                      0.002939601894468069
                     ]
                   }
                 },
                 "blocks.0.wk": {
                   "gradient": {
-                    "max_abs": 2.2660515242023394e-07,
-                    "rms": 4.482286595522164e-08,
+                    "max_abs": 2.2819813239038922e-07,
+                    "rms": 4.48337453974649e-08,
                     "reference_rms": 4.5188325167570694e-05,
                     "limit": 3.8150660134056557e-07
                   },
                   "update": {
-                    "max_abs": 0.005047162063419819,
-                    "rms": 7.084587709238523e-05,
+                    "max_abs": 0.0050621433183550835,
+                    "rms": 7.342851121654624e-05,
                     "reference_rms": 0.002995486179984301,
                     "limit": 0.00017992917079905803
                   },
                   "adam": {
-                    "max_formula_error": 4.0059017995114354e-09,
+                    "max_formula_error": 4.129331447524226e-09,
                     "max_outside_gradient_envelope": 1.6779721761367439e-09,
                     "worst_index": [
                       364,
@@ -60845,172 +60845,172 @@
                     ],
                     "gradients_at_worst": [
                       -7.442258720402606e-08,
-                      4.02105797547847e-08
+                      4.150206223130226e-08
                     ],
                     "updates_at_worst": [
                       0.0026446450501680374,
-                      -0.0024025170132517815
+                      -0.002417498268187046
                     ]
                   }
                 },
                 "blocks.0.wo": {
                   "gradient": {
-                    "max_abs": 6.119225872680545e-06,
-                    "rms": 7.468633300375932e-07,
+                    "max_abs": 6.28945417702198e-06,
+                    "rms": 7.485999043201422e-07,
                     "reference_rms": 0.0008564961829836199,
                     "limit": 6.871969463868959e-06
                   },
                   "update": {
-                    "max_abs": 0.00589339341968298,
-                    "rms": 6.228038204167768e-05,
+                    "max_abs": 0.005907166749238968,
+                    "rms": 6.898355823948571e-05,
                     "reference_rms": 0.0029995917144776704,
                     "limit": 0.00018017550286866023
                   },
                   "adam": {
-                    "max_formula_error": 4.088170085445042e-09,
-                    "max_outside_gradient_envelope": 3.941022711298481e-09,
+                    "max_formula_error": 4.0599880571194624e-09,
+                    "max_outside_gradient_envelope": 3.5027237915707943e-09,
                     "worst_index": [
-                      73,
-                      269
+                      185,
+                      352
                     ],
                     "gradients_at_worst": [
-                      -5.304609658196568e-07,
-                      5.770998541265726e-07
+                      -5.586334737017751e-07,
+                      7.385970093309879e-07
                     ],
                     "updates_at_worst": [
-                      0.0029444918036460876,
-                      -0.002948901616036892
+                      0.0029472410678863525,
+                      -0.0029599256813526154
                     ]
                   }
                 },
                 "blocks.0.wq": {
                   "gradient": {
-                    "max_abs": 2.3251050151884556e-07,
-                    "rms": 4.480624197564356e-08,
+                    "max_abs": 2.2420817913371138e-07,
+                    "rms": 4.470481498173986e-08,
                     "reference_rms": 4.518058983645301e-05,
                     "limit": 3.814447186916241e-07
                   },
                   "update": {
-                    "max_abs": 0.005034022033214569,
-                    "rms": 7.164275075566737e-05,
+                    "max_abs": 0.005059557035565376,
+                    "rms": 7.671073206158715e-05,
                     "reference_rms": 0.0029957142330252163,
                     "limit": 0.00017994285398151297
                   },
                   "adam": {
-                    "max_formula_error": 4.122791111109414e-09,
+                    "max_formula_error": 4.0477786799469895e-09,
                     "max_outside_gradient_envelope": 8.345799923543951e-10,
                     "worst_index": [
-                      115,
-                      314
+                      192,
+                      205
                     ],
                     "gradients_at_worst": [
-                      5.856963980477303e-08,
-                      -4.6768036554567516e-08
+                      -5.621086529572494e-08,
+                      5.155789040145464e-08
                     ],
                     "updates_at_worst": [
-                      -0.0025624893605709076,
-                      0.0024715326726436615
+                      0.002546902745962143,
+                      -0.0025126542896032333
                     ]
                   }
                 },
                 "blocks.0.wv": {
                   "gradient": {
-                    "max_abs": 6.256625056266785e-06,
-                    "rms": 7.299893809002493e-07,
+                    "max_abs": 6.030313670635223e-06,
+                    "rms": 7.340156176898132e-07,
                     "reference_rms": 0.0008356610195978455,
                     "limit": 6.705288156782764e-06
                   },
                   "update": {
-                    "max_abs": 0.00593263260088861,
-                    "rms": 9.22726219397089e-05,
+                    "max_abs": 0.005931429099291563,
+                    "rms": 8.62592860227944e-05,
                     "reference_rms": 0.00299957863369005,
                     "limit": 0.00018017471802140298
                   },
                   "adam": {
-                    "max_formula_error": 4.059549180753658e-09,
-                    "max_outside_gradient_envelope": 3.583956032990332e-09,
+                    "max_formula_error": 4.105232822518984e-09,
+                    "max_outside_gradient_envelope": 3.618041231629593e-09,
                     "worst_index": [
                       47,
                       318
                     ],
                     "gradients_at_worst": [
                       -5.996771506033838e-07,
-                      1.6418525774497539e-06
+                      1.53919609147124e-06
                     ],
                     "updates_at_worst": [
                       0.002950793830677867,
-                      -0.002981838770210743
+                      -0.002980635268613696
                     ]
                   }
                 },
                 "blocks.1.b1": {
                   "gradient": {
-                    "max_abs": 1.1757947504520416e-06,
-                    "rms": 3.7532146074517e-07,
+                    "max_abs": 1.1808006092905998e-06,
+                    "rms": 3.7265226044960857e-07,
                     "reference_rms": 0.0005736780701627736,
                     "limit": 4.609424561302188e-06
                   },
                   "update": {
-                    "max_abs": 6.357906386256218e-06,
-                    "rms": 1.8850748574228644e-07,
+                    "max_abs": 6.254296749830246e-06,
+                    "rms": 1.9298465535502385e-07,
                     "reference_rms": 0.002999732874696738,
                     "limit": 0.00018018397248180428
                   },
                   "adam": {
                     "max_formula_error": 6.554633554672895e-10,
-                    "max_outside_gradient_envelope": 2.3216727238623003e-10,
+                    "max_outside_gradient_envelope": 2.267723907961594e-10,
                     "worst_index": [
                       451
                     ],
                     "gradients_at_worst": [
                       1.298047209274955e-06,
-                      1.0141375241801143e-06
+                      1.0177609510719776e-06
                     ],
                     "updates_at_worst": [
                       -0.002977064810693264,
-                      -0.002970706904307008
+                      -0.0029708105139434338
                     ]
                   }
                 },
                 "blocks.1.b2": {
                   "gradient": {
-                    "max_abs": 2.71480530500412e-06,
-                    "rms": 9.863912876408592e-07,
+                    "max_abs": 2.539833076298237e-06,
+                    "rms": 9.841277426123316e-07,
                     "reference_rms": 0.0016027174400196837,
                     "limit": 1.2841739520157469e-05
                   },
                   "update": {
-                    "max_abs": 3.105960786342621e-07,
-                    "rms": 1.9291376196607052e-08,
+                    "max_abs": 3.19676473736763e-07,
+                    "rms": 1.9267834818263216e-08,
                     "reference_rms": 0.0029999079581578035,
                     "limit": 0.00018019447748946822
                   },
                   "adam": {
                     "max_formula_error": 6.658018784737318e-10,
-                    "max_outside_gradient_envelope": 2.909177616687575e-10,
+                    "max_outside_gradient_envelope": 3.7594985501446243e-10,
                     "worst_index": [
                       32
                     ],
                     "gradients_at_worst": [
                       1.01982441265136e-05,
-                      1.140675158239901e-05
+                      1.1446783901192248e-05
                     ],
                     "updates_at_worst": [
                       -0.0029970617033541203,
-                      -0.0029973722994327545
+                      -0.002997381379827857
                     ]
                   }
                 },
                 "blocks.1.ln1.bias": {
                   "gradient": {
-                    "max_abs": 7.324852049350739e-07,
-                    "rms": 2.543588910872022e-07,
+                    "max_abs": 7.199123501777649e-07,
+                    "rms": 2.548597497592069e-07,
                     "reference_rms": 0.00032719173761413997,
                     "limit": 2.6375339009131196e-06
                   },
                   "update": {
-                    "max_abs": 0.00543319690041244,
-                    "rms": 0.00027821393814803704,
+                    "max_abs": 0.005414374638348818,
+                    "rms": 0.00027727369091641547,
                     "reference_rms": 0.0029971026529797403,
                     "limit": 0.00018002615917878443
                   },
@@ -61022,24 +61022,24 @@
                     ],
                     "gradients_at_worst": [
                       -5.226684152148664e-08,
-                      3.4291588235646486e-07
+                      2.7893838705495e-07
                     ],
                     "updates_at_worst": [
                       0.0025182031095027924,
-                      -0.002914993790909648
+                      -0.0028961715288460255
                     ]
                   }
                 },
                 "blocks.1.ln1.gain": {
                   "gradient": {
-                    "max_abs": 5.070323823019862e-07,
-                    "rms": 1.4518221325140418e-07,
+                    "max_abs": 4.992180038243532e-07,
+                    "rms": 1.4498814657946697e-07,
                     "reference_rms": 0.00015033271828510705,
                     "limit": 1.2226617462808565e-06
                   },
                   "update": {
-                    "max_abs": 1.8477439880371094e-06,
-                    "rms": 1.3721345460972458e-07,
+                    "max_abs": 3.039836883544922e-06,
+                    "rms": 1.72063788530119e-07,
                     "reference_rms": 0.0029985978362712102,
                     "limit": 0.00018011587017627262
                   },
@@ -61051,142 +61051,142 @@
                     ],
                     "gradients_at_worst": [
                       6.18705598753877e-07,
-                      6.442678568419069e-07
+                      6.618047336814925e-07
                     ],
                     "updates_at_worst": [
                       -0.002952277660369873,
-                      -0.00295412540435791
+                      -0.002955317497253418
                     ]
                   }
                 },
                 "blocks.1.ln2.bias": {
                   "gradient": {
-                    "max_abs": 8.956994861364365e-07,
-                    "rms": 3.0149334891413305e-07,
+                    "max_abs": 9.350478649139404e-07,
+                    "rms": 3.019115458573482e-07,
                     "reference_rms": 0.0004468786969497324,
                     "limit": 3.5950295755978593e-06
                   },
                   "update": {
-                    "max_abs": 5.977926775813103e-06,
-                    "rms": 3.6069632248562516e-07,
+                    "max_abs": 5.42961061000824e-06,
+                    "rms": 3.3913123412467443e-07,
                     "reference_rms": 0.0029996568644555235,
                     "limit": 0.0001801794118673314
                   },
                   "adam": {
-                    "max_formula_error": 5.92514435519137e-10,
-                    "max_outside_gradient_envelope": 1.0348588479203169e-10,
+                    "max_formula_error": 6.381564564977849e-10,
+                    "max_outside_gradient_envelope": 1.186334142901091e-10,
                     "worst_index": [
                       358
                     ],
                     "gradients_at_worst": [
                       1.6094709280878305e-06,
-                      1.2143573258072138e-06
+                      1.2423843145370483e-06
                     ],
                     "updates_at_worst": [
                       -0.0029814753215759993,
-                      -0.002975497394800186
+                      -0.002976045710965991
                     ]
                   }
                 },
                 "blocks.1.ln2.gain": {
                   "gradient": {
-                    "max_abs": 9.071954991668463e-07,
-                    "rms": 2.1792433865566364e-07,
+                    "max_abs": 9.528303053230047e-07,
+                    "rms": 2.1908759659803385e-07,
                     "reference_rms": 0.0002591779917848969,
                     "limit": 2.0934239342791752e-06
                   },
                   "update": {
-                    "max_abs": 0.002218782901763916,
-                    "rms": 0.00011323857009382827,
+                    "max_abs": 0.0021857023239135742,
+                    "rms": 0.00011154484564218882,
                     "reference_rms": 0.002995189549216423,
                     "limit": 0.00017991137295298538
                   },
                   "adam": {
-                    "max_formula_error": 5.9401712978589954e-08,
+                    "max_formula_error": 5.942278950669955e-08,
                     "max_outside_gradient_envelope": 5.8570611880925244e-08,
                     "worst_index": [
                       315
                     ],
                     "gradients_at_worst": [
                       2.6666384655982256e-09,
-                      1.9045910448767245e-07
+                      1.5419573173858225e-07
                     ],
                     "updates_at_worst": [
                       -0.0006315708160400391,
-                      -0.002850353717803955
+                      -0.0028172731399536133
                     ]
                   }
                 },
                 "blocks.1.w1": {
                   "gradient": {
-                    "max_abs": 1.8945429474115372e-06,
-                    "rms": 2.699287343689401e-07,
+                    "max_abs": 1.9456492736935616e-06,
+                    "rms": 2.6940606611003995e-07,
                     "reference_rms": 0.000329431100927063,
                     "limit": 2.655448807416504e-06
                   },
                   "update": {
-                    "max_abs": 0.005836868658661842,
-                    "rms": 8.393321347928949e-05,
+                    "max_abs": 0.005836309865117073,
+                    "rms": 8.467307920211711e-05,
                     "reference_rms": 0.0029991393792756574,
                     "limit": 0.00018014836275653944
                   },
                   "adam": {
                     "max_formula_error": 4.048240404355696e-09,
-                    "max_outside_gradient_envelope": 3.3230429354394464e-09,
+                    "max_outside_gradient_envelope": 3.41358323118629e-09,
                     "worst_index": [
-                      10,
-                      1516
+                      232,
+                      489
                     ],
                     "gradients_at_worst": [
-                      3.2693787943571806e-07,
-                      -3.9489168557338417e-07
+                      3.2575917430222034e-07,
+                      -3.935492713935673e-07
                     ],
                     "updates_at_worst": [
-                      -0.002910962328314781,
-                      0.002925906330347061
+                      -0.0029106512665748596,
+                      0.0029256585985422134
                     ]
                   }
                 },
                 "blocks.1.w2": {
                   "gradient": {
-                    "max_abs": 1.7487909644842148e-06,
-                    "rms": 2.6477170170408013e-07,
+                    "max_abs": 1.7210259102284908e-06,
+                    "rms": 2.643044567247753e-07,
                     "reference_rms": 0.0003224343439210919,
                     "limit": 2.599474751368735e-06
                   },
                   "update": {
-                    "max_abs": 0.005836537107825279,
-                    "rms": 7.823420314681713e-05,
+                    "max_abs": 0.005840061232447624,
+                    "rms": 7.907325951081351e-05,
                     "reference_rms": 0.002999138722800415,
                     "limit": 0.0001801483233680249
                   },
                   "adam": {
-                    "max_formula_error": 4.0839098877816504e-09,
-                    "max_outside_gradient_envelope": 3.739313944855355e-09,
+                    "max_formula_error": 4.089813279706256e-09,
+                    "max_outside_gradient_envelope": 3.5898512803882177e-09,
                     "worst_index": [
                       1367,
                       354
                     ],
                     "gradients_at_worst": [
                       2.5951885618269444e-07,
-                      -5.652109393849969e-07
+                      -6.069167284294963e-07
                     ],
                     "updates_at_worst": [
                       -0.0028886906802654266,
-                      0.0029478464275598526
+                      0.0029513705521821976
                     ]
                   }
                 },
                 "blocks.1.wk": {
                   "gradient": {
-                    "max_abs": 4.7357389121316373e-08,
-                    "rms": 7.898716318535295e-09,
+                    "max_abs": 4.572939360514283e-08,
+                    "rms": 7.940308248942661e-09,
                     "reference_rms": 7.061740005102909e-06,
                     "limit": 7.649392004082328e-08
                   },
                   "update": {
-                    "max_abs": 0.002914034645073116,
-                    "rms": 4.416299036024448e-05,
+                    "max_abs": 0.002799948095344007,
+                    "rms": 4.5220030094343085e-05,
                     "reference_rms": 0.002975654827590568,
                     "limit": 0.00017873928965543408
                   },
@@ -61199,59 +61199,59 @@
                     ],
                     "gradients_at_worst": [
                       1.2668124327319674e-08,
-                      -7.021071724011563e-09
+                      -5.986294127069414e-09
                     ],
                     "updates_at_worst": [
                       -0.001676555722951889,
-                      0.0012374789221212268
+                      0.001123392372392118
                     ]
                   }
                 },
                 "blocks.1.wo": {
                   "gradient": {
-                    "max_abs": 3.7746503949165344e-06,
-                    "rms": 3.553741448888211e-07,
+                    "max_abs": 3.659632056951523e-06,
+                    "rms": 3.538220572686023e-07,
                     "reference_rms": 0.00041514934831536426,
                     "limit": 3.341194786522914e-06
                   },
                   "update": {
-                    "max_abs": 0.0058706216514110565,
-                    "rms": 9.214001994855284e-05,
+                    "max_abs": 0.005871118977665901,
+                    "rms": 9.075850816859018e-05,
                     "reference_rms": 0.0029992131876111854,
                     "limit": 0.00018015279125667112
                   },
                   "adam": {
                     "max_formula_error": 4.171701841609865e-09,
-                    "max_outside_gradient_envelope": 2.854097925879262e-09,
+                    "max_outside_gradient_envelope": 2.789377132050852e-09,
                     "worst_index": [
                       94,
                       217
                     ],
                     "gradients_at_worst": [
                       -4.241919668857008e-07,
-                      4.876492312178016e-07
+                      4.917819751426578e-07
                     ],
                     "updates_at_worst": [
                       0.002930905669927597,
-                      -0.0029397159814834595
+                      -0.002940213307738304
                     ]
                   }
                 },
                 "blocks.1.wq": {
                   "gradient": {
-                    "max_abs": 4.942194209434092e-08,
-                    "rms": 8.026995471383908e-09,
+                    "max_abs": 5.259244062472135e-08,
+                    "rms": 8.068746225262519e-09,
                     "reference_rms": 6.9514118481856695e-06,
                     "limit": 7.561129478548536e-08
                   },
                   "update": {
-                    "max_abs": 0.0032476335763931274,
-                    "rms": 4.411490177241622e-05,
+                    "max_abs": 0.0032629109919071198,
+                    "rms": 4.334527815401928e-05,
                     "reference_rms": 0.002976080619445732,
                     "limit": 0.00017876483716674393
                   },
                   "adam": {
-                    "max_formula_error": 4.070283676944897e-09,
+                    "max_formula_error": 4.200268553973541e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       165,
@@ -61259,29 +61259,29 @@
                     ],
                     "gradients_at_worst": [
                       1.9771505321841687e-08,
-                      -7.195012585725635e-09
+                      -7.346898200921714e-09
                     ],
                     "updates_at_worst": [
                       -0.0019923262298107147,
-                      0.0012553073465824127
+                      0.001270584762096405
                     ]
                   }
                 },
                 "blocks.1.wv": {
                   "gradient": {
-                    "max_abs": 2.408225554972887e-06,
-                    "rms": 3.408962784983791e-07,
+                    "max_abs": 2.411834429949522e-06,
+                    "rms": 3.389496801660688e-07,
                     "reference_rms": 0.000393982117918759,
                     "limit": 3.1718569433500718e-06
                   },
                   "update": {
-                    "max_abs": 0.0058850012719631195,
-                    "rms": 9.072878495638081e-05,
+                    "max_abs": 0.005883816163986921,
+                    "rms": 8.894376860560785e-05,
                     "reference_rms": 0.002999148054950197,
                     "limit": 0.0001801488832970118
                   },
                   "adam": {
-                    "max_formula_error": 3.985972215920369e-09,
+                    "max_formula_error": 4.043376078399774e-09,
                     "max_outside_gradient_envelope": 3.3867432196361957e-09,
                     "worst_index": [
                       139,
@@ -61289,82 +61289,82 @@
                     ],
                     "gradients_at_worst": [
                       -4.7344292397610843e-07,
-                      5.566325853578746e-07
+                      5.442270776256919e-07
                     ],
                     "updates_at_worst": [
                       0.0029379455372691154,
-                      -0.002947055734694004
+                      -0.002945870626717806
                     ]
                   }
                 },
                 "blocks.2.b1": {
                   "gradient": {
-                    "max_abs": 9.34116542339325e-07,
-                    "rms": 2.774641991596261e-07,
+                    "max_abs": 9.200302883982658e-07,
+                    "rms": 2.7736136970914216e-07,
                     "reference_rms": 0.00042480646017905606,
                     "limit": 3.4184516814324484e-06
                   },
                   "update": {
-                    "max_abs": 2.1668151021003723e-05,
-                    "rms": 6.562798790185271e-07,
+                    "max_abs": 2.4025794118642807e-05,
+                    "rms": 7.334149985223862e-07,
                     "reference_rms": 0.002999504467880211,
                     "limit": 0.00018017026807281268
                   },
                   "adam": {
                     "max_formula_error": 6.562130045080494e-10,
-                    "max_outside_gradient_envelope": 1.2308608559469247e-10,
+                    "max_outside_gradient_envelope": 8.907974271415986e-11,
                     "worst_index": [
                       686
                     ],
                     "gradients_at_worst": [
                       5.615565896732733e-07,
-                      3.9454971556551754e-07
+                      3.8208236219361424e-07
                     ],
                     "updates_at_worst": [
                       -0.0029475116170942783,
-                      -0.0029258434660732746
+                      -0.0029234858229756355
                     ]
                   }
                 },
                 "blocks.2.b2": {
                   "gradient": {
-                    "max_abs": 2.2763197193853557e-06,
-                    "rms": 7.831821704362738e-07,
+                    "max_abs": 2.3051397874951363e-06,
+                    "rms": 7.821503704362864e-07,
                     "reference_rms": 0.0012648700218269666,
                     "limit": 1.0138960174615733e-05
                   },
                   "update": {
-                    "max_abs": 0.00011366303078830242,
-                    "rms": 5.8056361884102015e-06,
+                    "max_abs": 9.773601777851582e-05,
+                    "rms": 4.994507940328282e-06,
                     "reference_rms": 0.0029997252608412257,
                     "limit": 0.00018018351565047354
                   },
                   "adam": {
                     "max_formula_error": 6.190984400480937e-10,
-                    "max_outside_gradient_envelope": 3.605942510732929e-10,
+                    "max_outside_gradient_envelope": 4.172180630493405e-10,
                     "worst_index": [
                       16
                     ],
                     "gradients_at_worst": [
                       -1.0271178325638175e-06,
-                      -2.0039442460983992e-07
+                      -2.2684980649501085e-07
                     ],
                     "updates_at_worst": [
                       0.0029710736125707626,
-                      0.00285741058178246
+                      0.002873337594792247
                     ]
                   }
                 },
                 "blocks.2.ln1.bias": {
                   "gradient": {
-                    "max_abs": 4.4020998757332563e-07,
-                    "rms": 1.5293852548879197e-07,
+                    "max_abs": 4.5342312660068274e-07,
+                    "rms": 1.5205877992493924e-07,
                     "reference_rms": 0.0002255788799376066,
                     "limit": 1.8246310395008528e-06
                   },
                   "update": {
-                    "max_abs": 0.0051556548569351435,
-                    "rms": 0.0002630984597419862,
+                    "max_abs": 0.005255636293441057,
+                    "rms": 0.00026820061788102864,
                     "reference_rms": 0.00299825966381638,
                     "limit": 0.0001800955798289828
                   },
@@ -61376,176 +61376,176 @@
                     ],
                     "gradients_at_worst": [
                       5.1834604164469056e-08,
-                      -7.352355169132352e-08
+                      -1.0574149200692773e-07
                     ],
                     "updates_at_worst": [
                       -0.002514834748581052,
-                      0.0026408201083540916
+                      0.0027408015448600054
                     ]
                   }
                 },
                 "blocks.2.ln1.gain": {
                   "gradient": {
-                    "max_abs": 4.7027424443513155e-07,
-                    "rms": 1.083572627050657e-07,
+                    "max_abs": 4.873145371675491e-07,
+                    "rms": 1.0753496896912975e-07,
                     "reference_rms": 0.0001144381961114752,
                     "limit": 9.355055688918016e-07
                   },
                   "update": {
-                    "max_abs": 9.417533874511719e-06,
-                    "rms": 6.132752671589234e-07,
+                    "max_abs": 9.655952453613281e-06,
+                    "rms": 6.288719623966057e-07,
                     "reference_rms": 0.0029984850256515394,
                     "limit": 0.00018010910153909237
                   },
                   "adam": {
-                    "max_formula_error": 5.9573044470118824e-08,
+                    "max_formula_error": 5.9575170354656676e-08,
                     "max_outside_gradient_envelope": 5.7524330234967613e-08,
                     "worst_index": [
                       171
                     ],
                     "gradients_at_worst": [
                       -3.94876224163454e-07,
-                      -3.4920594771392643e-07
+                      -3.482437023194507e-07
                     ],
                     "updates_at_worst": [
                       0.002925872802734375,
-                      0.0029164552688598633
+                      0.0029162168502807617
                     ]
                   }
                 },
                 "blocks.2.ln2.bias": {
                   "gradient": {
-                    "max_abs": 5.701149348169565e-07,
-                    "rms": 2.1390409906317857e-07,
+                    "max_abs": 5.550391506403685e-07,
+                    "rms": 2.1165123479912182e-07,
                     "reference_rms": 0.00034150627821488927,
                     "limit": 2.752050225719114e-06
                   },
                   "update": {
-                    "max_abs": 2.5476329028606415e-06,
-                    "rms": 1.3291734557698368e-07,
+                    "max_abs": 2.1203886717557907e-06,
+                    "rms": 1.1185367858756411e-07,
                     "reference_rms": 0.0029996374883193666,
                     "limit": 0.00018017824929916198
                   },
                   "adam": {
-                    "max_formula_error": 5.99341998339803e-10,
-                    "max_outside_gradient_envelope": 9.139368472091403e-11,
+                    "max_formula_error": 6.005502154599052e-10,
+                    "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       93
                     ],
                     "gradients_at_worst": [
                       -1.467007678002119e-06,
-                      -1.6788262655609287e-06
+                      -1.639176844037138e-06
                     ],
                     "updates_at_worst": [
                       0.002979688812047243,
-                      0.0029822364449501038
+                      0.002981809200718999
                     ]
                   }
                 },
                 "blocks.2.ln2.gain": {
                   "gradient": {
-                    "max_abs": 6.022310117259622e-07,
-                    "rms": 1.716956436067479e-07,
+                    "max_abs": 6.2301114667207e-07,
+                    "rms": 1.7336559688248134e-07,
                     "reference_rms": 0.00020105904742021824,
                     "limit": 1.628472379361746e-06
                   },
                   "update": {
-                    "max_abs": 1.1086463928222656e-05,
-                    "rms": 5.802769955032436e-07,
+                    "max_abs": 9.775161743164062e-06,
+                    "rms": 5.098523995799587e-07,
                     "reference_rms": 0.002999179354505874,
                     "limit": 0.00018015076127035244
                   },
                   "adam": {
-                    "max_formula_error": 5.9292006143827486e-08,
+                    "max_formula_error": 5.9293823917189875e-08,
                     "max_outside_gradient_envelope": 5.888519939928685e-08,
                     "worst_index": [
                       232
                     ],
                     "gradients_at_worst": [
                       7.894577720435336e-07,
-                      6.068730726838112e-07
+                      6.243280950002372e-07
                     ],
                     "updates_at_worst": [
                       -0.002962470054626465,
-                      -0.002951383590698242
+                      -0.0029526948928833008
                     ]
                   }
                 },
                 "blocks.2.w1": {
                   "gradient": {
-                    "max_abs": 2.4970504455268383e-06,
-                    "rms": 2.226678242091205e-07,
+                    "max_abs": 2.498272806406021e-06,
+                    "rms": 2.2244209808670956e-07,
                     "reference_rms": 0.0002589373838383963,
                     "limit": 2.09149907070717e-06
                   },
                   "update": {
-                    "max_abs": 0.005828572437167168,
-                    "rms": 8.488278607313924e-05,
+                    "max_abs": 0.005807630717754364,
+                    "rms": 8.390983393993218e-05,
                     "reference_rms": 0.0029989058329803215,
                     "limit": 0.0001801343499788193
                   },
                   "adam": {
-                    "max_formula_error": 4.180428583595158e-09,
+                    "max_formula_error": 4.168317339729721e-09,
                     "max_outside_gradient_envelope": 3.2254818837541832e-09,
                     "worst_index": [
-                      60,
-                      637
+                      148,
+                      1474
                     ],
                     "gradients_at_worst": [
-                      4.3005638872273266e-07,
-                      -2.8054637368768454e-07
+                      3.202912921551615e-07,
+                      -2.8544491215143353e-07
                     ],
                     "updates_at_worst": [
-                      -0.002931825816631317,
-                      0.0028967466205358505
+                      -0.0029091723263263702,
+                      0.0028984583914279938
                     ]
                   }
                 },
                 "blocks.2.w2": {
                   "gradient": {
-                    "max_abs": 1.6851845430210233e-06,
-                    "rms": 2.2494425180424782e-07,
+                    "max_abs": 1.687512849457562e-06,
+                    "rms": 2.2490711622981093e-07,
                     "reference_rms": 0.00026124649189144644,
                     "limit": 2.1099719351315714e-06
                   },
                   "update": {
-                    "max_abs": 0.005829347763210535,
-                    "rms": 9.02247621327346e-05,
+                    "max_abs": 0.005829032510519028,
+                    "rms": 8.993226112829952e-05,
                     "reference_rms": 0.002998918518305298,
                     "limit": 0.00018013511109831788
                   },
                   "adam": {
-                    "max_formula_error": 4.089843113480596e-09,
-                    "max_outside_gradient_envelope": 3.0960324221875057e-09,
+                    "max_formula_error": 4.0874845444113794e-09,
+                    "max_outside_gradient_envelope": 3.1539660371240896e-09,
                     "worst_index": [
                       301,
                       276
                     ],
                     "gradients_at_worst": [
                       -2.8793328965548426e-07,
-                      4.1882594814524055e-07
+                      4.169050953350961e-07
                     ],
                     "updates_at_worst": [
                       0.002899305894970894,
-                      -0.002930041868239641
+                      -0.002929726615548134
                     ]
                   }
                 },
                 "blocks.2.wk": {
                   "gradient": {
-                    "max_abs": 5.07261574966833e-08,
-                    "rms": 5.8723361504822786e-09,
+                    "max_abs": 4.8028596211224794e-08,
+                    "rms": 5.896198760032076e-09,
                     "reference_rms": 4.974487685826307e-06,
                     "limit": 5.979590148661046e-08
                   },
                   "update": {
-                    "max_abs": 0.003558308817446232,
-                    "rms": 3.9227150470333014e-05,
+                    "max_abs": 0.0033525219187140465,
+                    "rms": 3.915476488346957e-05,
                     "reference_rms": 0.002968141873550219,
                     "limit": 0.00017828851241301311
                   },
                   "adam": {
-                    "max_formula_error": 4.1424863673859835e-09,
+                    "max_formula_error": 4.133820203245514e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       70,
@@ -61553,201 +61553,201 @@
                     ],
                     "gradients_at_worst": [
                       1.8167497728427406e-08,
-                      -1.1792280929512344e-08
+                      -8.9582954387879e-09
                     ],
                     "updates_at_worst": [
                       -0.001934942789375782,
-                      0.0016233660280704498
+                      0.0014175791293382645
                     ]
                   }
                 },
                 "blocks.2.wo": {
                   "gradient": {
-                    "max_abs": 1.835986040532589e-06,
-                    "rms": 2.48115514415142e-07,
+                    "max_abs": 1.7561251297593117e-06,
+                    "rms": 2.471810317174517e-07,
                     "reference_rms": 0.00028911969025865233,
                     "limit": 2.3329575220692185e-06
                   },
                   "update": {
-                    "max_abs": 0.005796849727630615,
-                    "rms": 7.671121687831634e-05,
+                    "max_abs": 0.0057988655753433704,
+                    "rms": 7.776790606290102e-05,
                     "reference_rms": 0.002998908981619052,
                     "limit": 0.00018013453889714312
                   },
                   "adam": {
-                    "max_formula_error": 4.130739931530736e-09,
-                    "max_outside_gradient_envelope": 2.9284020217415496e-09,
+                    "max_formula_error": 4.124950247694215e-09,
+                    "max_outside_gradient_envelope": 2.894508003507129e-09,
                     "worst_index": [
                       109,
                       143
                     ],
                     "gradients_at_worst": [
                       -2.3285247152671218e-07,
-                      3.6679921322502196e-07
+                      3.7658537621609867e-07
                     ],
                     "updates_at_worst": [
                       0.002876468002796173,
-                      -0.002920381724834442
+                      -0.0029223975725471973
                     ]
                   }
                 },
                 "blocks.2.wq": {
                   "gradient": {
-                    "max_abs": 5.202127795200795e-08,
-                    "rms": 5.963046535258018e-09,
+                    "max_abs": 5.316542228683829e-08,
+                    "rms": 5.960801298545396e-09,
                     "reference_rms": 4.985601589618173e-06,
                     "limit": 5.988481271694538e-08
                   },
                   "update": {
-                    "max_abs": 0.002263510599732399,
-                    "rms": 3.602246758842925e-05,
+                    "max_abs": 0.002414952963590622,
+                    "rms": 3.625207308350668e-05,
                     "reference_rms": 0.002967791593555859,
                     "limit": 0.00017826749561335154
                   },
                   "adam": {
-                    "max_formula_error": 4.120976396498194e-09,
+                    "max_formula_error": 4.0623300018999275e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
-                      264,
-                      382
+                      352,
+                      5
                     ],
                     "gradients_at_worst": [
-                      -3.8749590203224216e-09,
-                      9.055838745553046e-09
+                      -7.423921033478109e-09,
+                      6.100663085817359e-09
                     ],
                     "updates_at_worst": [
-                      0.0008378308266401291,
-                      -0.00142567977309227
+                      0.0012782290577888489,
+                      -0.001136723905801773
                     ]
                   }
                 },
                 "blocks.2.wv": {
                   "gradient": {
-                    "max_abs": 2.117536496371031e-06,
-                    "rms": 2.4842781032182827e-07,
+                    "max_abs": 2.1395389921963215e-06,
+                    "rms": 2.4790509883147756e-07,
                     "reference_rms": 0.00029683731662235837,
                     "limit": 2.3946985329788667e-06
                   },
                   "update": {
-                    "max_abs": 0.005738210631534457,
-                    "rms": 9.160853613587588e-05,
+                    "max_abs": 0.005733544006943703,
+                    "rms": 9.301498715630565e-05,
                     "reference_rms": 0.0029988488624359895,
                     "limit": 0.00018013093174615936
                   },
                   "adam": {
-                    "max_formula_error": 4.320268006188788e-09,
-                    "max_outside_gradient_envelope": 2.864142010366999e-09,
+                    "max_formula_error": 4.192764189222403e-09,
+                    "max_outside_gradient_envelope": 2.9630149466809697e-09,
                     "worst_index": [
-                      48,
-                      358
+                      42,
+                      274
                     ],
                     "gradients_at_worst": [
-                      1.6308149497490376e-07,
-                      -3.291332291155413e-07
+                      2.0457810023799539e-07,
+                      -2.2687891032546759e-07
                     ],
                     "updates_at_worst": [
-                      -0.0028266713488847017,
-                      0.0029115392826497555
+                      -0.0028601903468370438,
+                      0.002873353660106659
                     ]
                   }
                 },
                 "blocks.3.b1": {
                   "gradient": {
-                    "max_abs": 7.733033271506429e-07,
-                    "rms": 2.3913735900304663e-07,
+                    "max_abs": 7.823691703379154e-07,
+                    "rms": 2.392259651755128e-07,
                     "reference_rms": 0.00035727311302799806,
                     "limit": 2.8781849042239844e-06
                   },
                   "update": {
-                    "max_abs": 9.671645238995552e-05,
-                    "rms": 3.1562218815796844e-06,
+                    "max_abs": 9.611062705516815e-05,
+                    "rms": 3.10458977491766e-06,
                     "reference_rms": 0.0029993470777337087,
                     "limit": 0.00018016082466402252
                   },
                   "adam": {
-                    "max_formula_error": 7.215328647058872e-10,
+                    "max_formula_error": 7.336129893668886e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       271
                     ],
                     "gradients_at_worst": [
                       -1.916096152854152e-07,
-                      -5.659749149344862e-07
+                      -5.593537935055792e-07
                     ],
                     "updates_at_worst": [
                       0.002851197961717844,
-                      0.0029479144141077995
+                      0.002947308588773012
                     ]
                   }
                 },
                 "blocks.3.b2": {
                   "gradient": {
-                    "max_abs": 1.6994308680295944e-06,
-                    "rms": 6.31658176847035e-07,
+                    "max_abs": 1.712702214717865e-06,
+                    "rms": 6.308296150257316e-07,
                     "reference_rms": 0.0010274263247741328,
                     "limit": 8.239410598193063e-06
                   },
                   "update": {
-                    "max_abs": 1.5043187886476517e-06,
-                    "rms": 9.908899482125083e-08,
+                    "max_abs": 1.4463439583778381e-06,
+                    "rms": 9.727781656166665e-08,
                     "reference_rms": 0.002999813682221021,
                     "limit": 0.00018018882093326127
                   },
                   "adam": {
-                    "max_formula_error": 6.384076119310411e-10,
-                    "max_outside_gradient_envelope": 3.0552211888884573e-10,
+                    "max_formula_error": 6.556329971117714e-10,
+                    "max_outside_gradient_envelope": 4.1047693846371636e-10,
                     "worst_index": [
                       101
                     ],
                     "gradients_at_worst": [
                       -4.840621841140091e-06,
-                      -3.8915895856916904e-06
+                      -3.921275492757559e-06
                     ],
                     "updates_at_worst": [
                       0.0029938153456896544,
-                      0.0029923110269010067
+                      0.0029923690017312765
                     ]
                   }
                 },
                 "blocks.3.ln1.bias": {
                   "gradient": {
-                    "max_abs": 3.753957571461797e-07,
-                    "rms": 1.1731118885737956e-07,
+                    "max_abs": 3.79732227884233e-07,
+                    "rms": 1.1841528221950174e-07,
                     "reference_rms": 0.0001871886423626331,
                     "limit": 1.517509138901065e-06
                   },
                   "update": {
-                    "max_abs": 7.5802672654390335e-06,
-                    "rms": 3.9029695369664215e-07,
+                    "max_abs": 3.125518560409546e-06,
+                    "rms": 1.689784737693866e-07,
                     "reference_rms": 0.0029988170430521334,
                     "limit": 0.000180129022583128
                   },
                   "adam": {
-                    "max_formula_error": 6.540701344252831e-10,
+                    "max_formula_error": 6.712272014250398e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       96
                     ],
                     "gradients_at_worst": [
                       1.2590498954523355e-07,
-                      1.307380443904549e-07
+                      1.2400778359733522e-07
                     ],
                     "updates_at_worst": [
                       -0.0027792579494416714,
-                      -0.0027868382167071104
+                      -0.002776132430881262
                     ]
                   }
                 },
                 "blocks.3.ln1.gain": {
                   "gradient": {
-                    "max_abs": 3.1013041734695435e-07,
-                    "rms": 8.422314836895206e-08,
+                    "max_abs": 3.0253431759774685e-07,
+                    "rms": 8.408197165326693e-08,
                     "reference_rms": 9.735618233160115e-05,
                     "limit": 7.988494586528092e-07
                   },
                   "update": {
-                    "max_abs": 0.0036599040031433105,
-                    "rms": 0.00018690469725887897,
+                    "max_abs": 0.0036795735359191895,
+                    "rms": 0.0001878289939052187,
                     "reference_rms": 0.0029941015053603966,
                     "limit": 0.0001798460903216238
                   },
@@ -61759,87 +61759,87 @@
                     ],
                     "gradients_at_worst": [
                       -5.555705229198793e-09,
-                      6.289064913289621e-08
+                      6.655136530753225e-08
                     ],
                     "updates_at_worst": [
                       0.0010714530944824219,
-                      -0.0025884509086608887
+                      -0.0026081204414367676
                     ]
                   }
                 },
                 "blocks.3.ln2.bias": {
                   "gradient": {
-                    "max_abs": 6.785558070987463e-07,
-                    "rms": 1.9247273600201967e-07,
+                    "max_abs": 6.860354915261269e-07,
+                    "rms": 1.9110513803561603e-07,
                     "reference_rms": 0.0002744426755450389,
                     "limit": 2.2155414043603114e-06
                   },
                   "update": {
-                    "max_abs": 2.091284841299057e-06,
-                    "rms": 1.2911720612076348e-07,
+                    "max_abs": 2.3711472749710083e-06,
+                    "rms": 1.420545393225135e-07,
                     "reference_rms": 0.0029993128146000676,
                     "limit": 0.00018015876887600405
                   },
                   "adam": {
-                    "max_formula_error": 6.309833523732156e-10,
+                    "max_formula_error": 6.032267116373724e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       320
                     ],
                     "gradients_at_worst": [
                       -8.940987754613161e-07,
-                      -9.549185051582754e-07
+                      -9.636823961045593e-07
                     ],
                     "updates_at_worst": [
                       0.002966817934066057,
-                      0.0029689092189073563
+                      0.002969189081341028
                     ]
                   }
                 },
                 "blocks.3.ln2.gain": {
                   "gradient": {
-                    "max_abs": 6.43398379907012e-07,
-                    "rms": 1.5935160805607617e-07,
+                    "max_abs": 5.948531907051802e-07,
+                    "rms": 1.5768473166591875e-07,
                     "reference_rms": 0.00016744843381103638,
                     "limit": 1.3595874704882911e-06
                   },
                   "update": {
-                    "max_abs": 0.0004216432571411133,
-                    "rms": 2.1904110140114577e-05,
+                    "max_abs": 0.00012421607971191406,
+                    "rms": 7.5296997996636595e-06,
                     "reference_rms": 0.0029981687490056373,
                     "limit": 0.00018009012494033823
                   },
                   "adam": {
-                    "max_formula_error": 5.9175884096953485e-08,
+                    "max_formula_error": 5.79581569816294e-08,
                     "max_outside_gradient_envelope": 5.4998714104671775e-08,
                     "worst_index": [
                       369
                     ],
                     "gradients_at_worst": [
                       -9.149880497716367e-08,
-                      -3.1822310120332986e-08
+                      -6.145455699879676e-08
                     ],
                     "updates_at_worst": [
                       0.0027043819427490234,
-                      0.00228273868560791
+                      0.0025801658630371094
                     ]
                   }
                 },
                 "blocks.3.w1": {
                   "gradient": {
-                    "max_abs": 1.547450665384531e-06,
-                    "rms": 1.9809017676766262e-07,
+                    "max_abs": 1.556298229843378e-06,
+                    "rms": 1.9815350828423197e-07,
                     "reference_rms": 0.00022240463257291662,
                     "limit": 1.799237060583333e-06
                   },
                   "update": {
-                    "max_abs": 0.005829652305692434,
-                    "rms": 8.405231422473602e-05,
+                    "max_abs": 0.005825629225000739,
+                    "rms": 8.446959766973814e-05,
                     "reference_rms": 0.0029987550500772835,
                     "limit": 0.000180125303004637
                   },
                   "adam": {
-                    "max_formula_error": 4.176529071805296e-09,
+                    "max_formula_error": 4.107528877358296e-09,
                     "max_outside_gradient_envelope": 3.6620187381618263e-09,
                     "worst_index": [
                       187,
@@ -61847,54 +61847,54 @@
                     ],
                     "gradients_at_worst": [
                       2.8818612918257713e-07,
-                      -4.201720003038645e-07
+                      -3.967088559875265e-07
                     ],
                     "updates_at_worst": [
                       -0.002899392042309046,
-                      0.0029302602633833885
+                      0.0029262371826916933
                     ]
                   }
                 },
                 "blocks.3.w2": {
                   "gradient": {
-                    "max_abs": 1.5086261555552483e-06,
-                    "rms": 1.926772021808486e-07,
+                    "max_abs": 1.495645847171545e-06,
+                    "rms": 1.926908085705319e-07,
                     "reference_rms": 0.0002199230921036893,
                     "limit": 1.7793847368295144e-06
                   },
                   "update": {
-                    "max_abs": 0.005879715783521533,
-                    "rms": 9.433243713549443e-05,
+                    "max_abs": 0.0058809027541428804,
+                    "rms": 9.46769583036016e-05,
                     "reference_rms": 0.0029987143140033858,
                     "limit": 0.00018012285884020315
                   },
                   "adam": {
-                    "max_formula_error": 4.164091145248544e-09,
-                    "max_outside_gradient_envelope": 3.4502325766370967e-09,
+                    "max_formula_error": 4.189454136035997e-09,
+                    "max_outside_gradient_envelope": 3.4715816892190443e-09,
                     "worst_index": [
                       909,
                       310
                     ],
                     "gradients_at_worst": [
                       -4.146204446442425e-07,
-                      5.944425538473297e-07
+                      6.092473086027894e-07
                     ],
                     "updates_at_worst": [
                       0.00292934849858284,
-                      -0.002950367284938693
+                      -0.0029515542555600405
                     ]
                   }
                 },
                 "blocks.3.wk": {
                   "gradient": {
-                    "max_abs": 2.982324076583609e-08,
-                    "rms": 4.8682977299415475e-09,
+                    "max_abs": 2.923661668319255e-08,
+                    "rms": 4.852904608216338e-09,
                     "reference_rms": 3.976088966669571e-06,
                     "limit": 5.180871173335657e-08
                   },
                   "update": {
-                    "max_abs": 0.0023520905524492264,
-                    "rms": 3.841292905197677e-05,
+                    "max_abs": 0.002283696085214615,
+                    "rms": 3.840838545289988e-05,
                     "reference_rms": 0.002961771929415305,
                     "limit": 0.00017790631576491828
                   },
@@ -61907,59 +61907,59 @@
                     ],
                     "gradients_at_worst": [
                       -4.653117002817453e-09,
-                      8.74341310463933e-09
+                      7.975287985573232e-09
                     ],
                     "updates_at_worst": [
                       0.0009526535868644714,
-                      -0.001399436965584755
+                      -0.0013310424983501434
                     ]
                   }
                 },
                 "blocks.3.wo": {
                   "gradient": {
-                    "max_abs": 1.8703285604715347e-06,
-                    "rms": 2.2142353450817606e-07,
+                    "max_abs": 1.841341145336628e-06,
+                    "rms": 2.210994685789398e-07,
                     "reference_rms": 0.000245514252610202,
                     "limit": 1.984114020881616e-06
                   },
                   "update": {
-                    "max_abs": 0.00575070665217936,
-                    "rms": 8.951507512409568e-05,
+                    "max_abs": 0.0057605470065027475,
+                    "rms": 9.046755878818903e-05,
                     "reference_rms": 0.0029985814679201967,
                     "limit": 0.0001801148880752118
                   },
                   "adam": {
-                    "max_formula_error": 4.172911348496872e-09,
-                    "max_outside_gradient_envelope": 3.336726601185086e-09,
+                    "max_formula_error": 4.016126318659441e-09,
+                    "max_outside_gradient_envelope": 3.5723049327668344e-09,
                     "worst_index": [
                       366,
                       186
                     ],
                     "gradients_at_worst": [
                       -2.5394547265022993e-07,
-                      2.1118466975167394e-07
+                      2.2848689695820212e-07
                     ],
                     "updates_at_worst": [
                       0.002886340022087097,
-                      -0.0028643666300922632
+                      -0.0028742069844156504
                     ]
                   }
                 },
                 "blocks.3.wq": {
                   "gradient": {
-                    "max_abs": 3.196328179910779e-08,
-                    "rms": 4.805350706106144e-09,
+                    "max_abs": 3.196873876731843e-08,
+                    "rms": 4.796037107010549e-09,
                     "reference_rms": 3.936761889440154e-06,
                     "limit": 5.149409511552124e-08
                   },
                   "update": {
-                    "max_abs": 0.0029764585196971893,
-                    "rms": 3.7751553715152e-05,
+                    "max_abs": 0.0030493251979351044,
+                    "rms": 3.763355895589997e-05,
                     "reference_rms": 0.002961420113710694,
                     "limit": 0.00017788520682264164
                   },
                   "adam": {
-                    "max_formula_error": 4.18284861478449e-09,
+                    "max_formula_error": 4.252017627749682e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       190,
@@ -61967,29 +61967,29 @@
                     ],
                     "gradients_at_worst": [
                       8.862798495101742e-09,
-                      -1.0933490557363257e-08
+                      -1.2054897524649277e-08
                     ],
                     "updates_at_worst": [
                       -0.0014095678925514221,
-                      0.0015668906271457672
+                      0.0016397573053836823
                     ]
                   }
                 },
                 "blocks.3.wv": {
                   "gradient": {
-                    "max_abs": 1.965905539691448e-06,
-                    "rms": 2.1454541898852025e-07,
+                    "max_abs": 1.973239704966545e-06,
+                    "rms": 2.1441794367254783e-07,
                     "reference_rms": 0.00024348606074162717,
                     "limit": 1.9678884859330173e-06
                   },
                   "update": {
-                    "max_abs": 0.005796491168439388,
-                    "rms": 9.501817682777919e-05,
+                    "max_abs": 0.005775305675342679,
+                    "rms": 9.275598139296379e-05,
                     "reference_rms": 0.0029985858544630834,
                     "limit": 0.000180115151267785
                   },
                   "adam": {
-                    "max_formula_error": 4.189995501599486e-09,
+                    "max_formula_error": 4.154175014831757e-09,
                     "max_outside_gradient_envelope": 2.796535906058467e-09,
                     "worst_index": [
                       330,
@@ -61997,111 +61997,111 @@
                     ],
                     "gradients_at_worst": [
                       4.043413355248049e-07,
-                      -2.1882442524656653e-07
+                      -1.8699211068451405e-07
                     ],
                     "updates_at_worst": [
                       -0.0029275959823280573,
-                      0.002868895186111331
+                      0.0028477096930146217
                     ]
                   }
                 },
                 "blocks.4.b1": {
                   "gradient": {
-                    "max_abs": 7.709313649684191e-07,
-                    "rms": 2.0406103049308754e-07,
+                    "max_abs": 7.732014637440443e-07,
+                    "rms": 2.0401739431058e-07,
                     "reference_rms": 0.00031942309360391845,
                     "limit": 2.5753847488313473e-06
                   },
                   "update": {
-                    "max_abs": 0.00015914742834866047,
-                    "rms": 4.242655072368876e-06,
+                    "max_abs": 0.00015892856754362583,
+                    "rms": 4.231391285562076e-06,
                     "reference_rms": 0.0029993103680313604,
                     "limit": 0.00018015862208188162
                   },
                   "adam": {
                     "max_formula_error": 6.928139312245563e-10,
-                    "max_outside_gradient_envelope": 0.0,
+                    "max_outside_gradient_envelope": 7.173913329702741e-11,
                     "worst_index": [
                       929
                     ],
                     "gradients_at_worst": [
                       1.3495446182787418e-07,
-                      6.174377631396055e-07
+                      6.145710358396173e-07
                     ],
                     "updates_at_worst": [
                       -0.0027930389624089003,
-                      -0.0029521863907575607
+                      -0.002951967529952526
                     ]
                   }
                 },
                 "blocks.4.b2": {
                   "gradient": {
-                    "max_abs": 1.552049070596695e-06,
-                    "rms": 5.504922451466063e-07,
+                    "max_abs": 1.5505356714129448e-06,
+                    "rms": 5.5046303957304e-07,
                     "reference_rms": 0.0009426144012064631,
                     "limit": 7.560915209651704e-06
                   },
                   "update": {
-                    "max_abs": 7.888884283602238e-05,
-                    "rms": 4.028558885333127e-06,
+                    "max_abs": 7.986859418451786e-05,
+                    "rms": 4.078533331428486e-06,
                     "reference_rms": 0.0029993111411668215,
                     "limit": 0.00018015866847000928
                   },
                   "adam": {
                     "max_formula_error": 5.879770906269677e-10,
-                    "max_outside_gradient_envelope": 4.12879627188778e-10,
+                    "max_outside_gradient_envelope": 1.7521126433397982e-10,
                     "worst_index": [
                       102
                     ],
                     "gradients_at_worst": [
                       -1.4816760085523129e-07,
-                      -2.607994247227907e-07
+                      -2.632150426506996e-07
                     ],
                     "updates_at_worst": [
                       0.002810328034684062,
-                      0.0028892168775200844
+                      0.00289019662886858
                     ]
                   }
                 },
                 "blocks.4.ln1.bias": {
                   "gradient": {
-                    "max_abs": 3.2519164960831404e-07,
-                    "rms": 1.0211018780534222e-07,
+                    "max_abs": 3.281165845692158e-07,
+                    "rms": 1.0226522034723134e-07,
                     "reference_rms": 0.0001591802817942143,
                     "limit": 1.2934422543537143e-06
                   },
                   "update": {
-                    "max_abs": 3.2242387533187866e-06,
-                    "rms": 1.9414065347367816e-07,
+                    "max_abs": 2.61492095887661e-06,
+                    "rms": 1.7086725346205505e-07,
                     "reference_rms": 0.002999176274263636,
                     "limit": 0.00018015057645581818
                   },
                   "adam": {
-                    "max_formula_error": 6.003526061698627e-10,
+                    "max_formula_error": 6.321698707047185e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       298
                     ],
                     "gradients_at_worst": [
                       -6.603648898817482e-07,
-                      -7.124053809093311e-07
+                      -7.019625627435744e-07
                     ],
                     "updates_at_worst": [
                       0.002955248113721609,
-                      0.002958472352474928
+                      0.0029578630346804857
                     ]
                   }
                 },
                 "blocks.4.ln1.gain": {
                   "gradient": {
-                    "max_abs": 2.5721965357661247e-07,
-                    "rms": 7.130105613691433e-08,
+                    "max_abs": 2.5445478968322277e-07,
+                    "rms": 7.139576588390872e-08,
                     "reference_rms": 8.23419897533541e-05,
                     "limit": 6.787359180268328e-07
                   },
                   "update": {
-                    "max_abs": 0.00021648406982421875,
-                    "rms": 1.1059146108710444e-05,
+                    "max_abs": 0.00022071599960327148,
+                    "rms": 1.1273718199232328e-05,
                     "reference_rms": 0.002996878379926227,
                     "limit": 0.00018001270279557362
                   },
@@ -62113,112 +62113,112 @@
                     ],
                     "gradients_at_worst": [
                       1.0878750345000299e-07,
-                      5.3963958634994924e-08
+                      5.338961273082532e-08
                     ],
                     "updates_at_worst": [
                       -0.002747476100921631,
-                      -0.002530992031097412
+                      -0.0025267601013183594
                     ]
                   }
                 },
                 "blocks.4.ln2.bias": {
                   "gradient": {
-                    "max_abs": 4.874891601502895e-07,
-                    "rms": 1.6261654286898292e-07,
+                    "max_abs": 4.865869414061308e-07,
+                    "rms": 1.6277449964859339e-07,
                     "reference_rms": 0.00023697480983530375,
                     "limit": 1.91579847868243e-06
                   },
                   "update": {
-                    "max_abs": 9.634788148105145e-05,
-                    "rms": 6.047495202235409e-06,
+                    "max_abs": 9.685661643743515e-05,
+                    "rms": 6.075943769752519e-06,
                     "reference_rms": 0.00299849233554748,
                     "limit": 0.00018010954013284881
                   },
                   "adam": {
-                    "max_formula_error": 6.659919976614859e-10,
+                    "max_formula_error": 5.910815266060854e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       254
                     ],
                     "gradients_at_worst": [
                       -1.8340506358072162e-07,
-                      -5.004912964068353e-07
+                      -5.049514584243298e-07
                     ],
                     "updates_at_worst": [
                       0.0028448852244764566,
-                      0.002941233105957508
+                      0.002941741840913892
                     ]
                   }
                 },
                 "blocks.4.ln2.gain": {
                   "gradient": {
-                    "max_abs": 5.533220246434212e-07,
-                    "rms": 1.420168291654771e-07,
+                    "max_abs": 5.448819138109684e-07,
+                    "rms": 1.421803388190954e-07,
                     "reference_rms": 0.0001639390148457891,
                     "limit": 1.331512118766313e-06
                   },
                   "update": {
-                    "max_abs": 0.005335092544555664,
-                    "rms": 0.00027227277439540614,
+                    "max_abs": 0.005319952964782715,
+                    "rms": 0.00027150066963977764,
                     "reference_rms": 0.002997291045098303,
                     "limit": 0.0001800374627058982
                   },
                   "adam": {
-                    "max_formula_error": 5.962522494230155e-08,
+                    "max_formula_error": 5.937124739497507e-08,
                     "max_outside_gradient_envelope": 5.6359570353541055e-08,
                     "worst_index": [
                       342
                     ],
                     "gradients_at_worst": [
                       6.575646693818271e-08,
-                      -1.0157054930459708e-07
+                      -9.56133590079844e-08
                     ],
                     "updates_at_worst": [
                       -0.0026040077209472656,
-                      0.0027310848236083984
+                      0.0027159452438354492
                     ]
                   }
                 },
                 "blocks.4.w1": {
                   "gradient": {
-                    "max_abs": 1.521984813734889e-06,
-                    "rms": 1.7714468483180696e-07,
+                    "max_abs": 1.5305704437196255e-06,
+                    "rms": 1.7707020384469572e-07,
                     "reference_rms": 0.0002000725085536019,
                     "limit": 1.6205800684288152e-06
                   },
                   "update": {
-                    "max_abs": 0.005721829831600189,
-                    "rms": 8.926788035940709e-05,
+                    "max_abs": 0.005721030756831169,
+                    "rms": 8.933510686699772e-05,
                     "reference_rms": 0.0029986108370203485,
                     "limit": 0.0001801166502212209
                   },
                   "adam": {
-                    "max_formula_error": 4.136638448882374e-09,
+                    "max_formula_error": 4.217512405285673e-09,
                     "max_outside_gradient_envelope": 3.1281695142201804e-09,
                     "worst_index": [
-                      341,
-                      1153
+                      48,
+                      689
                     ],
                     "gradients_at_worst": [
-                      1.8861464923247695e-07,
-                      -2.259912434965372e-07
+                      2.141387085430324e-07,
+                      -1.9672006601467729e-07
                     ],
                     "updates_at_worst": [
-                      -0.0028489530086517334,
-                      0.002872876822948456
+                      -0.0028661545366048813,
+                      0.002854876220226288
                     ]
                   }
                 },
                 "blocks.4.w2": {
                   "gradient": {
-                    "max_abs": 1.4228862710297108e-06,
-                    "rms": 1.7759867737509117e-07,
+                    "max_abs": 1.421431079506874e-06,
+                    "rms": 1.7761160157364562e-07,
                     "reference_rms": 0.00020522159606869194,
                     "limit": 1.6617727685495355e-06
                   },
                   "update": {
-                    "max_abs": 0.005817076191306114,
-                    "rms": 8.958425831815632e-05,
+                    "max_abs": 0.005816750228404999,
+                    "rms": 8.95692526180278e-05,
                     "reference_rms": 0.0029986477513535208,
                     "limit": 0.00018011886508121125
                   },
@@ -62231,29 +62231,29 @@
                     ],
                     "gradients_at_worst": [
                       -2.705655788304284e-07,
-                      3.8475263863801956e-07
+                      3.830682544503361e-07
                     ],
                     "updates_at_worst": [
                       0.002893073484301567,
-                      -0.002924002707004547
+                      -0.0029236767441034317
                     ]
                   }
                 },
                 "blocks.4.wk": {
                   "gradient": {
-                    "max_abs": 3.0444425647147e-08,
-                    "rms": 4.396829396177917e-09,
+                    "max_abs": 2.905926521634683e-08,
+                    "rms": 4.419754588905857e-09,
                     "reference_rms": 3.5128268246740366e-06,
                     "limit": 4.8102614597392294e-08
                   },
                   "update": {
-                    "max_abs": 0.0022570230066776276,
-                    "rms": 3.4646576190611506e-05,
+                    "max_abs": 0.0022059339098632336,
+                    "rms": 3.512616806211931e-05,
                     "reference_rms": 0.002958352508107677,
                     "limit": 0.0001777011504864606
                   },
                   "adam": {
-                    "max_formula_error": 4.096122311995909e-09,
+                    "max_formula_error": 4.144892388081162e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       199,
@@ -62261,59 +62261,59 @@
                     ],
                     "gradients_at_worst": [
                       8.041411092563067e-09,
-                      -4.4221337702765595e-09
+                      -4.076412096765125e-09
                     ],
                     "updates_at_worst": [
                       -0.0013371589593589306,
-                      0.000919864047318697
+                      0.000868774950504303
                     ]
                   }
                 },
                 "blocks.4.wo": {
                   "gradient": {
-                    "max_abs": 1.2644304661080241e-06,
-                    "rms": 1.8224303737192155e-07,
+                    "max_abs": 1.271764631383121e-06,
+                    "rms": 1.8234110449574545e-07,
                     "reference_rms": 0.00020818256580299154,
                     "limit": 1.6854605264239323e-06
                   },
                   "update": {
-                    "max_abs": 0.0057618096470832825,
-                    "rms": 9.56363774723768e-05,
+                    "max_abs": 0.005757693201303482,
+                    "rms": 9.633479717940084e-05,
                     "reference_rms": 0.002998361286314111,
                     "limit": 0.00018010167717884666
                   },
                   "adam": {
-                    "max_formula_error": 4.18370118496908e-09,
-                    "max_outside_gradient_envelope": 3.249750892865555e-09,
+                    "max_formula_error": 4.1726302565069096e-09,
+                    "max_outside_gradient_envelope": 3.3208493216592416e-09,
                     "worst_index": [
                       136,
                       309
                     ],
                     "gradients_at_worst": [
                       -2.0675179257523268e-07,
-                      2.906526788137853e-07
+                      2.787401172099635e-07
                     ],
                     "updates_at_worst": [
                       0.0028615929186344147,
-                      -0.002900216728448868
+                      -0.0028961002826690674
                     ]
                   }
                 },
                 "blocks.4.wq": {
                   "gradient": {
-                    "max_abs": 3.222976374672726e-08,
-                    "rms": 4.459675212419876e-09,
+                    "max_abs": 3.320474206702784e-08,
+                    "rms": 4.478001996610449e-09,
                     "reference_rms": 3.5130611433362505e-06,
                     "limit": 4.8104489146690005e-08
                   },
                   "update": {
-                    "max_abs": 0.00231364369392395,
-                    "rms": 3.422894210442264e-05,
+                    "max_abs": 0.00234275683760643,
+                    "rms": 3.4217657664485995e-05,
                     "reference_rms": 0.002957610185340614,
                     "limit": 0.00017765661112043683
                   },
                   "adam": {
-                    "max_formula_error": 4.0798919225676356e-09,
+                    "max_formula_error": 4.189823133403381e-09,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       246,
@@ -62321,29 +62321,29 @@
                     ],
                     "gradients_at_worst": [
                       -3.935127779186587e-09,
-                      9.56277546038109e-09
+                      9.941352629994071e-09
                     ],
                     "updates_at_worst": [
                       0.0008471682667732239,
-                      -0.0014664754271507263
+                      -0.0014955885708332062
                     ]
                   }
                 },
                 "blocks.4.wv": {
                   "gradient": {
-                    "max_abs": 1.362961484119296e-06,
-                    "rms": 1.830983868300598e-07,
+                    "max_abs": 1.3640965335071087e-06,
+                    "rms": 1.8295149461532343e-07,
                     "reference_rms": 0.0002070255521509277,
                     "limit": 1.6762044172074218e-06
                   },
                   "update": {
-                    "max_abs": 0.0056748343631625175,
-                    "rms": 8.681894943231432e-05,
+                    "max_abs": 0.005681292153894901,
+                    "rms": 8.65806882971686e-05,
                     "reference_rms": 0.0029984904411342844,
                     "limit": 0.00018010942646805707
                   },
                   "adam": {
-                    "max_formula_error": 4.156629340203166e-09,
+                    "max_formula_error": 4.0132447838049645e-09,
                     "max_outside_gradient_envelope": 2.3878719323036646e-09,
                     "worst_index": [
                       177,
@@ -62351,111 +62351,111 @@
                     ],
                     "gradients_at_worst": [
                       -2.1162486518733203e-07,
-                      1.480593709857203e-07
+                      1.5362547856057063e-07
                     ],
                     "updates_at_worst": [
                       0.002864636480808258,
-                      -0.0028101978823542595
+                      -0.0028166556730866432
                     ]
                   }
                 },
                 "blocks.5.b1": {
                   "gradient": {
-                    "max_abs": 6.419140845537186e-07,
-                    "rms": 1.8515671638315562e-07,
+                    "max_abs": 6.42248778603971e-07,
+                    "rms": 1.8515317004261544e-07,
                     "reference_rms": 0.0002826412040337746,
                     "limit": 2.2811296322701967e-06
                   },
                   "update": {
-                    "max_abs": 0.005162625573575497,
-                    "rms": 0.00013174475300938606,
+                    "max_abs": 0.005161562701687217,
+                    "rms": 0.0001317176991413382,
                     "reference_rms": 0.0029994141951499827,
                     "limit": 0.00018016485170899897
                   },
                   "adam": {
-                    "max_formula_error": 6.818205141104206e-10,
+                    "max_formula_error": 7.209874433589114e-10,
                     "max_outside_gradient_envelope": 1.8438865451858577e-11,
                     "worst_index": [
                       1027
                     ],
                     "gradients_at_worst": [
                       -2.9702641768381e-07,
-                      3.055902197957039e-08
+                      3.050081431865692e-08
                     ],
                     "updates_at_worst": [
                       0.0029022884555161,
-                      -0.0022603371180593967
+                      -0.002259274246171117
                     ]
                   }
                 },
                 "blocks.5.b2": {
                   "gradient": {
-                    "max_abs": 1.6564445104449987e-06,
-                    "rms": 4.870631249297358e-07,
+                    "max_abs": 1.6568810679018497e-06,
+                    "rms": 4.871474080487263e-07,
                     "reference_rms": 0.0008472635499612934,
                     "limit": 6.798108399690347e-06
                   },
                   "update": {
-                    "max_abs": 6.352085620164871e-06,
-                    "rms": 3.264971091796884e-07,
+                    "max_abs": 6.349524483084679e-06,
+                    "rms": 3.263687367769514e-07,
                     "reference_rms": 0.0029998073220903394,
                     "limit": 0.00018018843932542035
                   },
                   "adam": {
-                    "max_formula_error": 6.718582912235149e-10,
+                    "max_formula_error": 6.075348665986191e-10,
                     "max_outside_gradient_envelope": 3.5188673632932654e-10,
                     "worst_index": [
                       288
                     ],
                     "gradients_at_worst": [
                       -2.146378392353654e-06,
-                      -1.4704346540383995e-06
+                      -1.4706238289363682e-06
                     ],
                     "updates_at_worst": [
                       0.0029860876966267824,
-                      0.0029797356110066175
+                      0.0029797381721436977
                     ]
                   }
                 },
                 "blocks.5.ln1.bias": {
                   "gradient": {
-                    "max_abs": 2.87109287455678e-07,
-                    "rms": 9.559008922295676e-08,
+                    "max_abs": 2.8742942959070206e-07,
+                    "rms": 9.558518055880281e-08,
                     "reference_rms": 0.00015194269589106273,
                     "limit": 1.2355415671285019e-06
                   },
                   "update": {
-                    "max_abs": 3.1280796974897385e-06,
-                    "rms": 1.6387399702779757e-07,
+                    "max_abs": 3.098743036389351e-06,
+                    "rms": 1.6241773970463988e-07,
                     "reference_rms": 0.002999167298259121,
                     "limit": 0.00018015003789554726
                   },
                   "adam": {
-                    "max_formula_error": 6.725476803075281e-10,
+                    "max_formula_error": 6.71967984294114e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       146
                     ],
                     "gradients_at_worst": [
                       1.1516260656208033e-06,
-                      1.0261310308123939e-06
+                      1.0271869541611522e-06
                     ],
                     "updates_at_worst": [
                       -0.002974174218252301,
-                      -0.0029710461385548115
+                      -0.002971075475215912
                     ]
                   }
                 },
                 "blocks.5.ln1.gain": {
                   "gradient": {
-                    "max_abs": 3.177992766723037e-07,
-                    "rms": 6.951033206512982e-08,
+                    "max_abs": 3.177847247570753e-07,
+                    "rms": 6.951510447503622e-08,
                     "reference_rms": 8.53135154022109e-05,
                     "limit": 7.025081232176872e-07
                   },
                   "update": {
-                    "max_abs": 0.0013031363487243652,
-                    "rms": 6.661045782737322e-05,
+                    "max_abs": 0.0013129115104675293,
+                    "rms": 6.71074866275996e-05,
                     "reference_rms": 0.0029938410433269632,
                     "limit": 0.00017983046259961778
                   },
@@ -62467,117 +62467,117 @@
                     ],
                     "gradients_at_worst": [
                       5.265491154204938e-09,
-                      3.5311586543684825e-08
+                      3.59909790859092e-08
                     ],
                     "updates_at_worst": [
                       -0.0010347962379455566,
-                      -0.002337932586669922
+                      -0.002347707748413086
                     ]
                   }
                 },
                 "blocks.5.ln2.bias": {
                   "gradient": {
-                    "max_abs": 4.637113306671381e-07,
-                    "rms": 1.4757158830740184e-07,
+                    "max_abs": 4.639805410988629e-07,
+                    "rms": 1.475397889721123e-07,
                     "reference_rms": 0.00023638079105764534,
                     "limit": 1.9110463284611628e-06
                   },
                   "update": {
-                    "max_abs": 0.003132153913611546,
-                    "rms": 0.00015983720872489197,
+                    "max_abs": 0.003132166719296947,
+                    "rms": 0.00015983786230025208,
                     "reference_rms": 0.0029955666402083744,
                     "limit": 0.00017993399841250245
                   },
                   "adam": {
-                    "max_formula_error": 6.195199175711152e-10,
+                    "max_formula_error": 6.456870576404539e-10,
                     "max_outside_gradient_envelope": 0.0,
                     "worst_index": [
                       29
                     ],
                     "gradients_at_worst": [
                       1.2696546036750078e-09,
-                      -1.3575117918662727e-07
+                      -1.35760274133645e-07
                     ],
                     "updates_at_worst": [
                       -0.00033798409276641905,
-                      0.002794169820845127
+                      0.002794182626530528
                     ]
                   }
                 },
                 "blocks.5.ln2.gain": {
                   "gradient": {
-                    "max_abs": 6.11864379607141e-07,
-                    "rms": 1.3438936449337612e-07,
+                    "max_abs": 6.112531991675496e-07,
+                    "rms": 1.344169255806652e-07,
                     "reference_rms": 0.00014625318933065938,
                     "limit": 1.190025514645275e-06
                   },
                   "update": {
-                    "max_abs": 4.0650367736816406e-05,
-                    "rms": 2.0945188646493857e-06,
+                    "max_abs": 3.731250762939453e-05,
+                    "rms": 1.925901826074604e-06,
                     "reference_rms": 0.002998017368405539,
                     "limit": 0.00018008104210433235
                   },
                   "adam": {
-                    "max_formula_error": 5.954203474104608e-08,
+                    "max_formula_error": 5.910591423024733e-08,
                     "max_outside_gradient_envelope": 5.5870719575974725e-08,
                     "worst_index": [
                       240
                     ],
                     "gradients_at_worst": [
                       -6.969276000745595e-08,
-                      -6.191658030729741e-08
+                      -6.2515027821064e-08
                     ],
                     "updates_at_worst": [
                       0.0026235580444335938,
-                      0.0025829076766967773
+                      0.0025862455368041992
                     ]
                   }
                 },
                 "blocks.5.w1": {
                   "gradient": {
-                    "max_abs": 1.4492543414235115e-06,
-                    "rms": 1.6333228620320498e-07,
+                    "max_abs": 1.44855584949255e-06,
+                    "rms": 1.6334052054003654e-07,
                     "reference_rms": 0.00018366518205705862,
                     "limit": 1.489321456456469e-06
                   },
                   "update": {
-                    "max_abs": 0.005757415201514959,
-                    "rms": 8.147341081628518e-05,
+                    "max_abs": 0.0057580252178013325,
+                    "rms": 8.148073354590727e-05,
                     "reference_rms": 0.0029985237145003364,
                     "limit": 0.0001801114228700202
                   },
                   "adam": {
-                    "max_formula_error": 4.270912870325133e-09,
-                    "max_outside_gradient_envelope": 3.5820961431440312e-09,
+                    "max_formula_error": 4.2184084931770616e-09,
+                    "max_outside_gradient_envelope": 3.2558971248264346e-09,
                     "worst_index": [
                       161,
                       1164
                     ],
                     "gradients_at_worst": [
                       -2.3188476916402578e-07,
-                      2.430406311759725e-07
+                      2.4434939405182377e-07
                     ],
                     "updates_at_worst": [
                       0.0028759734705090523,
-                      -0.002881441731005907
+                      -0.00288205174729228
                     ]
                   }
                 },
                 "blocks.5.w2": {
                   "gradient": {
-                    "max_abs": 1.2108939699828625e-06,
-                    "rms": 1.6144232035918818e-07,
+                    "max_abs": 1.210952177643776e-06,
+                    "rms": 1.6143842607857218e-07,
                     "reference_rms": 0.0001889889070985678,
                     "limit": 1.5319112567885424e-06
                   },
                   "update": {
                     "max_abs": 0.005761813372373581,
-                    "rms": 9.007265954964092e-05,
+                    "rms": 9.005718564054648e-05,
                     "reference_rms": 0.0029984937071045026,
                     "limit": 0.00018010962242627016
                   },
                   "adam": {
-                    "max_formula_error": 4.27875784369397e-09,
+                    "max_formula_error": 4.086176640105688e-09,
                     "max_outside_gradient_envelope": 2.906177481391131e-09,
                     "worst_index": [
                       763,
@@ -62595,14 +62595,14 @@
                 },
                 "blocks.5.wk": {
                   "gradient": {
-                    "max_abs": 3.246714186388999e-08,
-                    "rms": 3.832776861109958e-09,
+                    "max_abs": 3.2312527764588594e-08,
+                    "rms": 3.830985913737915e-09,
                     "reference_rms": 3.175992481604763e-06,
                     "limit": 4.540793985283811e-08
                   },
                   "update": {
-                    "max_abs": 0.002145182341337204,
-                    "rms": 3.2013890505950135e-05,
+                    "max_abs": 0.0021459292620420456,
+                    "rms": 3.2020874470051914e-05,
                     "reference_rms": 0.002951452422820045,
                     "limit": 0.0001772871453692027
                   },
@@ -62615,29 +62615,29 @@
                     ],
                     "gradients_at_worst": [
                       -4.106254891667049e-09,
-                      7.360085874097422e-09
+                      7.3675892053870484e-09
                     ],
                     "updates_at_worst": [
                       0.0008732844144105911,
-                      -0.0012718979269266129
+                      -0.0012726448476314545
                     ]
                   }
                 },
                 "blocks.5.wo": {
                   "gradient": {
-                    "max_abs": 1.4379038475453854e-06,
-                    "rms": 1.7169470594304171e-07,
+                    "max_abs": 1.436856109648943e-06,
+                    "rms": 1.7169725240219517e-07,
                     "reference_rms": 0.00019339788980054105,
                     "limit": 1.5671831184043284e-06
                   },
                   "update": {
-                    "max_abs": 0.00579318031668663,
-                    "rms": 9.901388788955032e-05,
+                    "max_abs": 0.005792684853076935,
+                    "rms": 9.900507065430301e-05,
                     "reference_rms": 0.0029982144048063134,
                     "limit": 0.0001800928642883788
                   },
                   "adam": {
-                    "max_formula_error": 4.096331742559078e-09,
+                    "max_formula_error": 4.099126242433637e-09,
                     "max_outside_gradient_envelope": 2.6014132480101093e-09,
                     "worst_index": [
                       176,
@@ -62645,24 +62645,24 @@
                     ],
                     "gradients_at_worst": [
                       6.503687473013997e-07,
-                      -1.7588172340765595e-07
+                      -1.7531419871374965e-07
                     ],
                     "updates_at_worst": [
                       -0.0029545724391937256,
-                      0.0028386078774929047
+                      0.0028381124138832092
                     ]
                   }
                 },
                 "blocks.5.wq": {
                   "gradient": {
-                    "max_abs": 3.329228093207348e-08,
-                    "rms": 4.091484451751393e-09,
+                    "max_abs": 3.3320702641503885e-08,
+                    "rms": 4.086862660866413e-09,
                     "reference_rms": 3.1659563269020156e-06,
                     "limit": 4.5327650615216125e-08
                   },
                   "update": {
-                    "max_abs": 0.002152932807803154,
-                    "rms": 3.395386871864048e-05,
+                    "max_abs": 0.002155536785721779,
+                    "rms": 3.387659686340339e-05,
                     "reference_rms": 0.0029506471683094764,
                     "limit": 0.00017723883009856858
                   },
@@ -62675,29 +62675,29 @@
                     ],
                     "gradients_at_worst": [
                       -1.3076999039185466e-08,
-                      1.7782326722226571e-09
+                      1.7902834770211484e-09
                     ],
                     "updates_at_worst": [
                       0.0017000045627355576,
-                      -0.00045292824506759644
+                      -0.0004555322229862213
                     ]
                   }
                 },
                 "blocks.5.wv": {
                   "gradient": {
-                    "max_abs": 1.689419150352478e-06,
-                    "rms": 1.7846502188855993e-07,
+                    "max_abs": 1.691165380179882e-06,
+                    "rms": 1.7846098479418274e-07,
                     "reference_rms": 0.00020147054230253985,
                     "limit": 1.631764338420319e-06
                   },
                   "update": {
-                    "max_abs": 0.005737096071243286,
-                    "rms": 8.235225648154218e-05,
+                    "max_abs": 0.005738928914070129,
+                    "rms": 8.233114265473217e-05,
                     "reference_rms": 0.002998248450777667,
                     "limit": 0.00018009490704666003
                   },
                   "adam": {
-                    "max_formula_error": 4.197797439080969e-09,
+                    "max_formula_error": 4.085233708608915e-09,
                     "max_outside_gradient_envelope": 3.0628531867867015e-09,
                     "worst_index": [
                       211,
@@ -62705,24 +62705,24 @@
                     ],
                     "gradients_at_worst": [
                       3.4220101952087134e-07,
-                      -1.5879595594014972e-07
+                      -1.6055673768278211e-07
                     ],
                     "updates_at_worst": [
                       -0.002914823591709137,
-                      0.002822272479534149
+                      0.0028241053223609924
                     ]
                   }
                 },
                 "head": {
                   "gradient": {
-                    "max_abs": 1.4835037291049957e-05,
-                    "rms": 1.8777925005317147e-06,
+                    "max_abs": 1.4838296920061111e-05,
+                    "rms": 1.8778585306711673e-06,
                     "reference_rms": 0.0022737444580854505,
                     "limit": 1.8209955664683603e-05
                   },
                   "update": {
                     "max_abs": 0.005974681116640568,
-                    "rms": 0.00010874719323852274,
+                    "rms": 0.0001087471178499675,
                     "reference_rms": 0.0029998136679961285,
                     "limit": 0.0001801888200797677
                   },
@@ -62745,26 +62745,26 @@
                 },
                 "ln_f.bias": {
                   "gradient": {
-                    "max_abs": 1.3147073332220316e-06,
-                    "rms": 3.581275587663984e-07,
+                    "max_abs": 1.3150856830179691e-06,
+                    "rms": 3.5818543715566695e-07,
                     "reference_rms": 0.0006397138007916435,
                     "limit": 5.137710406333148e-06
                   },
                   "update": {
                     "max_abs": 4.4750049710273743e-07,
-                    "rms": 2.439259843656298e-08,
+                    "rms": 2.438440774922833e-08,
                     "reference_rms": 0.0029998228037781327,
                     "limit": 0.00018018936822668797
                   },
                   "adam": {
-                    "max_formula_error": 6.661489940391896e-10,
-                    "max_outside_gradient_envelope": 2.5857181543478824e-10,
+                    "max_formula_error": 5.966010597872884e-10,
+                    "max_outside_gradient_envelope": 1.5565705061698631e-10,
                     "worst_index": [
                       141
                     ],
                     "gradients_at_worst": [
                       5.755551683250815e-06,
-                      5.298970791045576e-06
+                      5.298934411257505e-06
                     ],
                     "updates_at_worst": [
                       -0.0029947967268526554,
@@ -62775,7 +62775,7 @@
                 "ln_f.gain": {
                   "gradient": {
                     "max_abs": 1.3743992894887924e-06,
-                    "rms": 3.4028496573689927e-07,
+                    "rms": 3.403051007701982e-07,
                     "reference_rms": 0.0005927839833799109,
                     "limit": 4.762271867039287e-06
                   },
@@ -62793,7 +62793,7 @@
                     ],
                     "gradients_at_worst": [
                       -4.4249172788113356e-06,
-                      -4.821176844416186e-06
+                      -4.821297807211522e-06
                     ],
                     "updates_at_worst": [
                       0.0029932260513305664,
@@ -62803,31 +62803,31 @@
                 },
                 "wpe": {
                   "gradient": {
-                    "max_abs": 8.677132427692413e-06,
-                    "rms": 6.144074612460917e-07,
+                    "max_abs": 8.761649951338768e-06,
+                    "rms": 6.18798927384345e-07,
                     "reference_rms": 0.0007085282151395558,
                     "limit": 5.688225721116446e-06
                   },
                   "update": {
-                    "max_abs": 0.005940653849393129,
-                    "rms": 8.990980339916155e-05,
+                    "max_abs": 0.00594518706202507,
+                    "rms": 9.297788509098301e-05,
                     "reference_rms": 0.002999555825525994,
                     "limit": 0.00018017334953155965
                   },
                   "adam": {
                     "max_formula_error": 3.989577431872532e-09,
-                    "max_outside_gradient_envelope": 5.985361936069675e-08,
+                    "max_outside_gradient_envelope": 1.1573297383762546e-07,
                     "worst_index": [
-                      16,
-                      74
+                      10,
+                      33
                     ],
                     "gradients_at_worst": [
-                      -9.364157449454069e-07,
-                      1.075095497071743e-06
+                      -2.154432877432555e-06,
+                      7.225607987493277e-07
                     ],
                     "updates_at_worst": [
-                      0.0029683015309274197,
-                      -0.0029723523184657097
+                      0.0029861396178603172,
+                      -0.002959047444164753
                     ]
                   }
                 },
@@ -62845,7 +62845,7 @@
                     "limit": 0.00018019169624055307
                   },
                   "adam": {
-                    "max_formula_error": 3.91092518743294e-09,
+                    "max_formula_error": 3.9108234272527964e-09,
                     "max_outside_gradient_envelope": 3.853529309018333e-09,
                     "worst_index": [
                       11,
@@ -63344,7 +63344,7 @@
                 "blocks.1.ln1.gain": {
                   "gradient": {
                     "max_abs": 5.564070306718349e-07,
-                    "rms": 1.4358099916676947e-07,
+                    "rms": 1.4358096932440842e-07,
                     "reference_rms": 0.00015033271828510705,
                     "limit": 1.2226617462808565e-06
                   },
@@ -63551,13 +63551,13 @@
                 "blocks.1.wq": {
                   "gradient": {
                     "max_abs": 4.8227775550913066e-08,
-                    "rms": 7.613552645734742e-09,
+                    "rms": 7.613553621774679e-09,
                     "reference_rms": 6.9514118481856695e-06,
                     "limit": 7.561129478548536e-08
                   },
                   "update": {
                     "max_abs": 0.003263607621192932,
-                    "rms": 3.978937693270297e-05,
+                    "rms": 3.9789385482795845e-05,
                     "reference_rms": 0.002976080619445732,
                     "limit": 0.00017876483716674393
                   },
@@ -65313,7 +65313,7 @@
                     "limit": 1.5195619269317432e-05
                   },
                   "adam": {
-                    "max_formula_error": 5.897182545717625e-08,
+                    "max_formula_error": 5.8971822467380336e-08,
                     "max_outside_gradient_envelope": 5.895978800844748e-08,
                     "worst_index": [
                       166
@@ -65662,7 +65662,7 @@
                   },
                   "update": {
                     "max_abs": 5.960464477539063e-08,
-                    "rms": 4.3015947132529745e-09,
+                    "rms": 5.268356063861754e-09,
                     "reference_rms": 0.0029985978362712102,
                     "limit": 1.519298918135605e-05
                   },
@@ -67683,7 +67683,7 @@
                     ],
                     "gradients_at_worst": [
                       7.511807780247182e-07,
-                      1.0754447430372238e-06
+                      1.0754301911219954e-06
                     ],
                     "updates_at_worst": [
                       -0.0029605627059936523,
@@ -69041,7 +69041,7 @@
                     ],
                     "gradients_at_worst": [
                       1.0878750345000299e-07,
-                      2.9691364034079015e-08
+                      2.9690454539377242e-08
                     ],
                     "updates_at_worst": [
                       -0.002747476100921631,
@@ -69922,8 +69922,8 @@
                     "limit": 8.13625185304267e-08
                   },
                   "update": {
-                    "max_abs": 5.960464477539063e-08,
-                    "rms": 3.041686791657381e-09,
+                    "max_abs": 0.0,
+                    "rms": 0.0,
                     "reference_rms": 0.0029991238538634862,
                     "limit": 1.5195619269317432e-05
                   },
@@ -69931,15 +69931,15 @@
                     "max_formula_error": 5.8971822467380336e-08,
                     "max_outside_gradient_envelope": 5.895978800844748e-08,
                     "worst_index": [
-                      166
+                      0
                     ],
                     "gradients_at_worst": [
                       4.1008752305060625e-07,
                       4.100693331565708e-07
                     ],
                     "updates_at_worst": [
-                      -0.002928614616394043,
-                      -0.0029285550117492676
+                      0.00299990177154541,
+                      0.00299990177154541
                     ]
                   }
                 },
@@ -70168,8 +70168,8 @@
                     "max_formula_error": 4.1384285356244055e-09,
                     "max_outside_gradient_envelope": 4.020062896285814e-09,
                     "worst_index": [
-                      255,
-                      339
+                      164,
+                      359
                     ],
                     "gradients_at_worst": [
                       1.132139004766941e-08,
@@ -70277,7 +70277,7 @@
                   },
                   "update": {
                     "max_abs": 5.960464477539063e-08,
-                    "rms": 4.3015947132529745e-09,
+                    "rms": 3.041686791657381e-09,
                     "reference_rms": 0.0029985978362712102,
                     "limit": 1.519298918135605e-05
                   },
@@ -70372,8 +70372,8 @@
                     "max_formula_error": 4.265742955481683e-09,
                     "max_outside_gradient_envelope": 4.101580672322136e-09,
                     "worst_index": [
-                      112,
-                      304
+                      265,
+                      518
                     ],
                     "gradients_at_worst": [
                       2.3392203729599714e-09,
@@ -70876,8 +70876,8 @@
                     "max_formula_error": 4.466683032125496e-09,
                     "max_outside_gradient_envelope": 4.348053214350833e-09,
                     "worst_index": [
-                      319,
-                      381
+                      339,
+                      183
                     ],
                     "gradients_at_worst": [
                       -3.4433469409123063e-09,
@@ -71230,8 +71230,8 @@
                     "max_formula_error": 4.170962322486843e-09,
                     "max_outside_gradient_envelope": 4.098241198659258e-09,
                     "worst_index": [
-                      273,
-                      300
+                      200,
+                      259
                     ],
                     "gradients_at_worst": [
                       -1.8098944565281272e-09,
@@ -71355,7 +71355,7 @@
                     ],
                     "updates_at_worst": [
                       -0.002747476100921631,
-                      -0.00274735689163208
+                      -0.0027472972869873047
                     ]
                   }
                 },
@@ -71551,7 +71551,7 @@
                     "limit": 1.4988050926703068e-05
                   },
                   "adam": {
-                    "max_formula_error": 4.057200599788535e-09,
+                    "max_formula_error": 4.1708682063656966e-09,
                     "max_outside_gradient_envelope": 8.564446591155517e-11,
                     "worst_index": [
                       75,
@@ -72292,7 +72292,7 @@
                   },
                   "adam": {
                     "max_formula_error": 5.988504972161482e-08,
-                    "max_outside_gradient_envelope": 5.933652917969323e-08,
+                    "max_outside_gradient_envelope": 5.9013427231718874e-08,
                     "worst_index": [
                       376
                     ],
@@ -72640,7 +72640,7 @@
                   },
                   "update": {
                     "max_abs": 0.0021785497665405273,
-                    "rms": 0.00011118045080052559,
+                    "rms": 0.00011118045096695517,
                     "reference_rms": 0.002995189549216423,
                     "limit": 0.00017991137295298538
                   },
@@ -73289,8 +73289,8 @@
                     "limit": 7.988494586528092e-07
                   },
                   "update": {
-                    "max_abs": 0.003700077533721924,
-                    "rms": 0.00018883919952382511,
+                    "max_abs": 0.0037001371383666992,
+                    "rms": 0.0001888422408818956,
                     "reference_rms": 0.0029941015053603966,
                     "limit": 0.0001798460903216238
                   },
@@ -73306,7 +73306,7 @@
                     ],
                     "updates_at_worst": [
                       0.0010714530944824219,
-                      -0.002628624439239502
+                      -0.0026286840438842773
                     ]
                   }
                 },

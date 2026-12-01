@@ -13,18 +13,20 @@
 <rect x="224.0" y="84.0" width="306.0" height="386.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="224.0" y1="84.0" x2="224.0" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
 <text x="224.0" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
-<line x1="284.9" y1="84.0" x2="284.9" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="284.9" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
-<line x1="330.9" y1="84.0" x2="330.9" y2="470.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="330.9" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
-<line x1="377.0" y1="84.0" x2="377.0" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="377.0" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20</text>
-<line x1="437.9" y1="84.0" x2="437.9" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="437.9" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
-<line x1="483.9" y1="84.0" x2="483.9" y2="470.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="483.9" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100</text>
+<line x1="274.8" y1="84.0" x2="274.8" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="274.8" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
+<line x1="313.2" y1="84.0" x2="313.2" y2="470.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="313.2" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
+<line x1="351.6" y1="84.0" x2="351.6" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="351.6" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20</text>
+<line x1="402.4" y1="84.0" x2="402.4" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="402.4" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
+<line x1="440.8" y1="84.0" x2="440.8" y2="470.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="440.8" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100</text>
+<line x1="479.2" y1="84.0" x2="479.2" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="479.2" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">200</text>
 <line x1="530.0" y1="84.0" x2="530.0" y2="470.0" stroke="#f1f5f9" stroke-width="1"/>
-<text x="530.0" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">200</text>
+<text x="530.0" y="488.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">500</text>
 <text x="377.0" y="506.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <rect x="18" y="87.0" width="192.0" height="18.0" rx="4" fill="#ecfeff"/>
 <text x="26" y="100.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.03em" fill="#0e7490">GPU · NVIDIA A100</text>

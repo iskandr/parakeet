@@ -10,6 +10,7 @@
 <rect x="230.0" y="100.0" width="4.0" height="18.0" rx="3.5" fill="#2563eb" fill-opacity="0.88"/>
 <text x="434.0" y="113.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.8" font-weight="500" fill="#0f172a">0.00432 s</text>
 <rect x="512.0" y="100.0" width="4.0" height="18.0" rx="3.5" fill="#2563eb" fill-opacity="0.88"/>
+<circle cx="516.9" cy="109.0" r="2.3" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="516.0" cy="109.0" r="2.3" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="516.0" cy="109.0" r="2.3" fill="#0f172a" fill-opacity="0.44"/>
 <circle cx="516.0" cy="109.0" r="2.3" fill="#0f172a" fill-opacity="0.44"/>

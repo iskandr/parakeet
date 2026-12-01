@@ -10,17 +10,18 @@
 <text x="301.2" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a">Eager / NumPy / CuPy</text>
 <rect x="274.0" y="84.0" width="256.0" height="458.0" rx="5" fill="#fafbfc" stroke="#e2e8f0" stroke-width="1"/>
 <line x1="274.0" y1="84.0" x2="274.0" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
-<line x1="303.6" y1="84.0" x2="303.6" y2="542.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="303.6" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">1</text>
-<line x1="333.2" y1="84.0" x2="333.2" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
-<line x1="372.4" y1="84.0" x2="372.4" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
-<line x1="402.0" y1="84.0" x2="402.0" y2="542.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="402.0" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">10</text>
-<line x1="431.6" y1="84.0" x2="431.6" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
-<line x1="470.8" y1="84.0" x2="470.8" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
-<line x1="500.4" y1="84.0" x2="500.4" y2="542.0" stroke="#e2e8f0" stroke-width="1"/>
-<text x="500.4" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">100</text>
-<line x1="530.0" y1="84.0" x2="530.0" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="274.0" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">0.5</text>
+<line x1="307.5" y1="84.0" x2="307.5" y2="542.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="341.0" y1="84.0" x2="341.0" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="341.0" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">2</text>
+<line x1="385.3" y1="84.0" x2="385.3" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="385.3" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">5</text>
+<line x1="418.7" y1="84.0" x2="418.7" y2="542.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="452.2" y1="84.0" x2="452.2" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="452.2" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">20</text>
+<line x1="496.5" y1="84.0" x2="496.5" y2="542.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="496.5" y="560.0" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748b">50</text>
+<line x1="530.0" y1="84.0" x2="530.0" y2="542.0" stroke="#e2e8f0" stroke-width="1"/>
 <text x="402.0" y="578.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Latency (ms, log scale, lower is better)</text>
 <rect x="18" y="87.0" width="242.0" height="18.0" rx="4" fill="#ecfeff"/>
 <text x="26" y="100.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.03em" fill="#0e7490">GPU · NVIDIA A100</text>
