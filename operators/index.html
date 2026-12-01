@@ -810,6 +810,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#segmented-log-reductions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Segmented log reductions
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2009,6 +2020,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#segmented-log-reductions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Segmented log reductions
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2350,6 +2372,21 @@ prefix sum of counts.</p>
 of matching pairs (or <code>value_fn(x[i], y[j])</code> payloads) without allocating a dense
 <code>N × M</code> mask.</p>
 <hr />
+<h3 id="segmented-log-reductions">Segmented log reductions<a class="headerlink" href="#segmented-log-reductions" title="Permanent link">&para;</a></h3>
+<p>For a <code>RaggedArray(values, offsets)</code>, <code>par.segmented_logsumexp(r, beta)</code> computes
+<code>log(sum(exp(beta * x))) / beta</code> along each segment. Positive and negative nonzero
+temperatures are supported. Trailing feature dimensions are independent. Pass
+<code>return_weights=True</code> to also receive the normalized weights with the original
+offsets. <code>par.segmented_log_softmax(r)</code> returns log probabilities directly, so
+a finite log probability survives even when exponentiating it would underflow.</p>
+<p>At unit temperature an empty segment has log-sum-exp of negative infinity.
+A negative-infinity score masks that entry in log-softmax. An entirely masked row
+has zero weights and zero input gradient. Host NumPy half-precision inputs use
+Parakeet’s float32 conversion and accumulate in float32.</p>
+<p>For two levels of CSR offsets, <code>par.nested_segmented_logsumexp(values, inner, outer)</code>
+pools values between <code>inner[outer[i]]</code> and <code>inner[outer[i + 1]]</code>. The forward
+reduction reads both endpoints on device. Automatic differentiation computes the
+softmax-weighted adjoint for each input.</p>
 <h2 id="histograms-and-scatter">Histograms and scatter<a class="headerlink" href="#histograms-and-scatter" title="Permanent link">&para;</a></h2>
 <h3 id="scatter_add"><code>par.scatter_add(n, idx, vals, where=None)</code><a class="headerlink" href="#scatter_add" title="Permanent link">&para;</a></h3>
 <p>Accumulate <code>vals[i]</code> into output bin <code>idx[i]</code> of length <code>n</code> (optionally guarded
