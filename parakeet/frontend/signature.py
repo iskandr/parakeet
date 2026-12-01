@@ -66,11 +66,6 @@ class Unsupported(TypeError):
   """Raised by :func:`classify` for values Parakeet cannot accept."""
 
 
-# dtype -> ScalarType for dtypes that can be passed without conversion
-_DIRECT: dict[np.dtype, ScalarType] = {}
-for _name in ("bool int8 int16 int32 int64 uint8 uint16 uint32 uint64 float32 float64").split():
-  _DIRECT[np.dtype(_name)] = ScalarType(_name)
-
 #: Python functions that have a staged implementation (filled in by
 #: :mod:`parakeet.lib`); these must never be compiled from their own source
 STAGED: dict = {}
@@ -119,11 +114,9 @@ def type_value(obj: Any) -> ScalarType | ComplexTypeVal | type | None:
 
 def _convert_array(arr: np.ndarray) -> np.ndarray:
   dt = arr.dtype
-  if dt.name in ("float16", "bfloat16"):
-    return arr.astype(np.float32)
-  if dt.kind in "biuf" and dt.name in ("bool",) + tuple(d.name for d in _DIRECT):
+  if is_supported_dtype(dt.newbyteorder("=")):
     # right dtype but wrong byte order or alignment
-    return np.ascontiguousarray(arr, dtype=dt.newbyteorder("="))
+    return np.require(arr, dtype=dt.newbyteorder("="), requirements=["A", "C"])
   if dt.kind == "f" and dt.itemsize > 8:
     raise Unsupported(
       f"arrays of dtype {dt.name} (extended precision) are not supported; convert with .astype(np.float64)"
@@ -219,7 +212,7 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   t = type(value)
   if getattr(t, "__parakeet_device_array__", False):
     host = value._host
-    elt = _DIRECT.get(host.dtype)
+    elt = from_dtype(host.dtype) if is_supported_dtype(host.dtype) else None
     if elt is None:
       return classify(value.numpy(), leaves, fixups)
     leaves.append(value)
@@ -246,13 +239,13 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
         dt = target_dt
       rec = ComplexArrayRecord(dt, value.ndim)
       return ("rec", rec, classify(rec.values(value), leaves, fixups))
-    elt = _DIRECT.get(value.dtype)
+    elt = from_dtype(value.dtype) if is_supported_dtype(value.dtype) else None
     if elt is None or not value.flags.aligned or not value.dtype.isnative:
       converted = _convert_array(value)
       if fixups is not None:
         fixups.append((value, converted))
       value = converted
-      elt = _DIRECT[value.dtype]
+      elt = from_dtype(value.dtype)
     if not value.flags.c_contiguous:
       itemsize = value.itemsize
       for s in value.strides:
@@ -318,13 +311,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       dt = np.dtype(np.complex64) if value.dtype.itemsize <= 8 else np.dtype(np.complex128)
       rec = ComplexScalarRecord(dt, python_complex=False)
       return ("rec", rec, classify(rec.values(value), leaves, fixups))
-    if value.dtype.name in ("float16", "bfloat16"):
-      leaves.append(np.float32(value))
-      return ("s", Float32)
     if not is_supported_dtype(value.dtype):
       raise Unsupported(f"scalars of type {type(value).__name__} are not supported")
     leaves.append(value)
-    return ("s", _DIRECT[value.dtype])
+    return ("s", from_dtype(value.dtype))
   if isinstance(value, np.ndarray):
     if isinstance(value, np.ma.MaskedArray):
       raise Unsupported("masked arrays are not supported; pass .data and .mask separately")

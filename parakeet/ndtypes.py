@@ -24,6 +24,8 @@ __all__ = [
   "UInt16",
   "UInt32",
   "UInt64",
+  "Float16",
+  "BFloat16",
   "Float32",
   "Float64",
   "WeakBool",
@@ -44,6 +46,8 @@ _C_NAMES = {
   "uint16": "uint16_t",
   "uint32": "uint32_t",
   "uint64": "uint64_t",
+  "float16": "uint16_t",
+  "bfloat16": "uint16_t",
   "float32": "float",
   "float64": "double",
 }
@@ -52,7 +56,7 @@ _C_NAMES = {
 class ScalarType:
   """An element type: one of NumPy's bool/int/uint/float dtypes, maybe weak."""
 
-  __slots__ = ("name", "weak", "dtype", "kind", "bits", "_strong")
+  __slots__ = ("name", "weak", "_dtype", "kind", "bits", "_strong")
   _cache: dict[tuple[str, bool], ScalarType] = {}
 
   def __new__(cls, name: str, weak: bool = False) -> ScalarType:
@@ -66,9 +70,9 @@ class ScalarType:
       self = object.__new__(cls)
       self.name = name
       self.weak = weak
-      self.dtype = np.dtype(name)
-      self.kind = self.dtype.kind  # 'b', 'i', 'u' or 'f'
-      self.bits = self.dtype.itemsize * 8
+      self._dtype = None if name == "bfloat16" else np.dtype(name)
+      self.kind = "f" if self._dtype is None else self._dtype.kind
+      self.bits = 16 if self._dtype is None else self._dtype.itemsize * 8
       cls._cache[key] = self
     return self
 
@@ -78,6 +82,18 @@ class ScalarType:
 
   def __reduce__(self):
     return (ScalarType, (self.name, self.weak))
+
+  @property
+  def dtype(self):
+    if self._dtype is None:
+      from ml_dtypes import bfloat16
+
+      self._dtype = np.dtype(bfloat16)
+    return self._dtype
+
+  @property
+  def low_precision(self):
+    return self.kind == "f" and self.bits == 16
 
   @property
   def strong(self) -> ScalarType:
@@ -142,6 +158,8 @@ UInt8 = ScalarType("uint8")
 UInt16 = ScalarType("uint16")
 UInt32 = ScalarType("uint32")
 UInt64 = ScalarType("uint64")
+Float16 = ScalarType("float16")
+BFloat16 = ScalarType("bfloat16")
 Float32 = ScalarType("float32")
 Float64 = ScalarType("float64")
 WeakBool = ScalarType("bool", weak=True)
@@ -162,8 +180,6 @@ def is_supported_dtype(dtype) -> bool:
 def from_dtype(dtype) -> ScalarType:
   """Convert anything ``np.dtype`` accepts into a (strong) :class:`ScalarType`."""
   dt = np.dtype(dtype)
-  if dt.name == "float16":  # no half-float code generation: widen
-    return Float32
   if dt.name not in _SUPPORTED:
     raise TypeError(f"dtype {dt.name!r} is not supported by Parakeet (supported: {', '.join(sorted(_SUPPORTED))})")
   return ScalarType(dt.name)

@@ -206,7 +206,7 @@ def revenue(tbl):
 
 | Supported in `parakeet.arrow` | Not supported |
 |---|---|
-| Primitives: `b` (`bool`), `c`/`C` (`int8`/`uint8`), `s`/`S`, `i`/`I`, `l`/`L`, `e` (`float16->float32`), `f` (`float32`), `g` (`float64`) | `d:p,s[,w]` (`Decimal128`/`Decimal256`) |
+| Primitives: `b` (`bool`), `c`/`C` (`int8`/`uint8`), `s`/`S`, `i`/`I`, `l`/`L`, `e` (`float16`), `f` (`float32`), `g` (`float64`) | `d:p,s[,w]` (`Decimal128`/`Decimal256`) |
 | Naive temporal types: `tsn:` (zero-copy `int64` ns), `tsu:`, `tsm:`, `tss:`, `tdD`, `tdm` -> `int64` nanoseconds | `ts*:<tz>` / `tt*` / `ti*` timezone-aware timestamps, times, and intervals |
 | Validity bitmaps (LSB-packed) -> `MaskedArray(data, valid)` | `vu`/`vz` (`Utf8View` / `BinaryView`) |
 | `z`/`Z` (`Binary`/`LargeBinary`) & `u`/`U` (`Utf8`/`LargeUtf8`) -> `RaggedArray[uint8]` | `+w:n` (`FixedSizeList`), `+m` (`Map`), `+ud`/`+us` (Unions), `+r` (Run-End Encoded) |
@@ -304,7 +304,7 @@ For a small fixed UTF-8 dictionary, calling `column.static_strings()` on the imp
 
 A function that accepts dense PyTorch tensors can use `@par.jit` directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.
 
-The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
+The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float16, bfloat16 (with `ml_dtypes`), float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
 
 [PyTorch DLPack interoperability](https://docs.pytorch.org/docs/stable/dlpack.html)
 

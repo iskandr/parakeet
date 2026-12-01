@@ -13,7 +13,8 @@
 #define PK_LT_CANDIDATES 8
 
 typedef struct {
-  int m, n, k, trans_a, trans_b, lda, ldb, ldc;
+  int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch;
+  int64_t sa, sb, sc;
 } pk_lt_shape;
 
 typedef struct {
@@ -70,17 +71,23 @@ PK_EXPORT void *pk_lt_create(size_t workspace_bytes) {
 static void choose_algorithm(pk_lt_pool *pool, pk_lt_plan *p, int count,
                              const cublasLtMatmulHeuristicResult_t *candidates,
                              cudaStream_t stream, void *workspace, size_t bytes,
-                             const float *a, const float *b) {
+                             const void *a, const void *b) {
   cudaStreamCaptureStatus capture;
   if (count < 2 || cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
       capture != cudaStreamCaptureStatusNone) return;
-  uint64_t elements = (uint64_t)p->shape.ldc * p->shape.n;
-  if (elements > (128u << 20) / sizeof(float)) return;
-  float *trial = NULL;
+  size_t itemsize = p->shape.storage == 1 ? sizeof(float) : sizeof(uint16_t);
+  uint64_t elements = (uint64_t)(p->shape.n - 1) * p->shape.ldc + p->shape.m;
+  uint64_t capacity = (128u << 20) / itemsize;
+  if (elements > capacity) return;
+  if (p->shape.batch > 1) {
+    if ((uint64_t)p->shape.sc > (capacity-elements)/(p->shape.batch-1)) return;
+    elements += (uint64_t)p->shape.sc * (p->shape.batch-1);
+  }
+  void *trial = NULL;
   cudaEvent_t start = NULL, stop = NULL;
   const float alpha = 1.f, beta = 0.f;
   if (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&stop) != cudaSuccess ||
-      cudaMallocAsync((void **)&trial, elements * sizeof(float), stream) != cudaSuccess) goto done;
+      cudaMallocAsync((void **)&trial, elements * itemsize, stream) != cudaSuccess) goto done;
   float fastest = FLT_MAX;
   for (int i = 0; i < count; ++i) {
     if (candidates[i].state != CUBLAS_STATUS_SUCCESS || candidates[i].workspaceSize > bytes) continue;
@@ -106,8 +113,14 @@ done:
   if (start) cudaEventDestroy(start);
 }
 
+static int set_batch(cublasLtMatrixLayout_t layout, int count, int64_t stride) {
+  if (count == 1) return 0;
+  return cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof(count)) ||
+         cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride));
+}
+
 static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stream,
-                          void *workspace, size_t bytes, const float *a, const float *b) {
+                          void *workspace, size_t bytes, const void *a, const void *b) {
   for (unsigned i = 0; i < pool->used; ++i)
     if (!memcmp(&pool->plans[i].shape, &shape, sizeof(shape))) return &pool->plans[i];
   unsigned slot = pool->used < PK_LT_SLOTS ? pool->used++ : pool->next++ % PK_LT_SLOTS;
@@ -118,12 +131,16 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
   cublasOperation_t tb = shape.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
   cublasLtMatmulHeuristicResult_t candidates[PK_LT_CANDIDATES];
   int count = 0;
-  if (cublasLtMatmulDescCreate(&p->operation, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F) ||
+  cudaDataType_t type = shape.storage == 1 ? CUDA_R_32F : shape.storage == 2 ? CUDA_R_16F : CUDA_R_16BF;
+  cublasComputeType_t compute = shape.storage == 1 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+  if (cublasLtMatmulDescCreate(&p->operation, compute, CUDA_R_32F) ||
       cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ||
       cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) ||
-      cublasLtMatrixLayoutCreate(&p->a, CUDA_R_32F, shape.trans_a ? shape.k : shape.m, shape.trans_a ? shape.m : shape.k, shape.lda) ||
-      cublasLtMatrixLayoutCreate(&p->b, CUDA_R_32F, shape.trans_b ? shape.n : shape.k, shape.trans_b ? shape.k : shape.n, shape.ldb) ||
-      cublasLtMatrixLayoutCreate(&p->c, CUDA_R_32F, shape.m, shape.n, shape.ldc) ||
+      cublasLtMatrixLayoutCreate(&p->a, type, shape.trans_a ? shape.k : shape.m, shape.trans_a ? shape.m : shape.k, shape.lda) ||
+      cublasLtMatrixLayoutCreate(&p->b, type, shape.trans_b ? shape.n : shape.k, shape.trans_b ? shape.k : shape.n, shape.ldb) ||
+      cublasLtMatrixLayoutCreate(&p->c, type, shape.m, shape.n, shape.ldc) ||
+      set_batch(p->a, shape.batch, shape.sa) || set_batch(p->b, shape.batch, shape.sb) ||
+      set_batch(p->c, shape.batch, shape.sc) ||
       cublasLtMatmulAlgoGetHeuristic(pool->handle, p->operation, p->a, p->b, p->c, p->c,
                                     pool->preference, PK_LT_CANDIDATES, candidates, &count) ||
       count == 0 || candidates[0].state != CUBLAS_STATUS_SUCCESS) return p;
@@ -134,10 +151,11 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
 }
 
 PK_EXPORT int pk_lt_gemm(void *state, void *stream, void *workspace, size_t bytes,
-                         int m, int n, int k, int ta, int tb, const float *a, int lda,
-                         const float *b, int ldb, float *c, int ldc) {
+                         int m, int n, int k, int ta, int tb, const void *a, int lda,
+                         const void *b, int ldb, void *c, int ldc, int storage, int batch,
+                         int64_t sa, int64_t sb, int64_t sc) {
   pk_lt_pool *pool = state;
-  pk_lt_shape shape = {m,n,k,ta,tb,lda,ldb,ldc};
+  pk_lt_shape shape = {m,n,k,ta,tb,lda,ldb,ldc,storage,batch,sa,sb,sc};
   pk_lt_plan *p = lookup(pool, shape, (cudaStream_t)stream, workspace, bytes, a, b);
   if (!p->valid) return 0;
   const float alpha = 1.f, beta = 0.f;

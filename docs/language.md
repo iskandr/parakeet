@@ -44,7 +44,7 @@ Parakeet distinguishes two kinds of scalars, matching NumPy 2 (NEP 50) exactly:
   `float32 + float64 -> float64`).
 
 Unsupported or reduced-precision scalar inputs are handled explicitly:
-* **`float16`** inputs are widened to `float32` at the boundary.
+* **`float16`** and **`bfloat16`** arrays retain two-byte storage. Arithmetic rounds to the result dtype. Dot products of two half-precision arrays accumulate in float32, then round once. The bfloat16 NumPy boundary uses the optional `ml_dtypes` package.
 * **`complex64` / `complex128`** lower to unboxed `(re, im)` float views across
   CPU, Metal (`complex64`), and CUDA, and compose with Wirtinger `par.grad` and
   `par.jvp`.

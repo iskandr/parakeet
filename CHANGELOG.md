@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.32.0
+
+Preserve native float16 and bfloat16 tensor storage across the compiler and PyTorch boundary. Accumulate contractions in float32 and round once on output. Use cuBLASLt for eligible affine dense and strided-batch Index contractions on CUDA.
+
 ## 1.31.2
 
 Validate class indices where they are used and retain tensor reductions through the cross-entropy quotient and its pullback. Check data transfers as well as loss and every parameter gradient in the native PyTorch transformer benchmark.

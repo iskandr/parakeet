@@ -10,8 +10,14 @@ import parakeet as par
 from benchmarks.harness import time_callable, write_json
 
 
+def _projection_stages(x, w, b):
+  linear = torch.nn.functional.linear(x, w, b)
+  activation = torch.tanh(linear)
+  return linear, activation, activation.mean(dim=-1)
+
+
 def projection(x, w, b):
-  return torch.tanh(torch.nn.functional.linear(x, w, b)).mean(dim=-1)
+  return _projection_stages(x, w, b)[-1]
 
 
 def _strided_view(x):
@@ -135,7 +141,64 @@ def native_transformer(device, repeats):
   return {"label": "Native PyTorch nanoGPT loss and gradients (16 × 64, width 128, 2 blocks)", "arms": arms}
 
 
-def run(device, threads, repeats):
+def _product(a, b):
+  return a @ b
+
+
+def half_contractions(device, repeats):
+  """Verify the native storage, accumulator and dispatch of dense and batched products."""
+  from parakeet.torch import from_torch, to_torch
+
+  generator = torch.Generator().manual_seed(152)
+  optimized = par.jit(_product)
+  results = {}
+  for dtype in (torch.float16, torch.bfloat16):
+    for label, left, right in (
+      ("dense", (512, 384), (384, 256)),
+      ("batched", (16, 64, 128), (16, 128, 96)),
+    ):
+      # Dyadic inputs make the FP32 sums exact, including across reduction orders.
+      a, b = (torch.randint(-16, 17, shape, generator=generator).to(dtype) / 32 for shape in (left, right))
+      expected = (a.double() @ b.double()).to(dtype).to(device)
+      a, b = a.to(device), b.to(device)
+      for operand in (a, b):
+        alias = to_torch(from_torch(operand))
+        if alias.dtype != dtype or alias.data_ptr() != operand.data_ptr():
+          raise AssertionError(f"{dtype} contraction copied or reinterpreted an input")
+      cuda = device == "cuda"
+      if cuda:
+        from parakeet.backends.cuda import CudaDevice
+
+        dev = CudaDevice.get()
+
+      def native():
+        if cuda:
+          before = dev.lt_calls, dev.uploads, dev.downloads
+        product = optimized(a, b)
+        if cuda and (dev.lt_calls - before[0], dev.uploads - before[1], dev.downloads - before[2]) != (1, 0, 0):
+          raise AssertionError(
+            f"{label} {dtype} requires one resident cuBLASLt contraction: "
+            f"observed {dev.lt_calls - before[0]} calls, "
+            f"{dev.uploads - before[1]} uploads, {dev.downloads - before[2]} downloads"
+          )
+        return product
+
+      arms = {
+        name: time_callable(
+          fn,
+          repeats=repeats,
+          sync=torch.cuda.synchronize if cuda else None,
+          check=lambda out: torch.testing.assert_close(out, expected, rtol=0, atol=0),
+        )
+        for name, fn in (("Parakeet", native), ("PyTorch matmul", lambda: a @ b))
+      }
+      fmt = str(dtype).split(".")[-1]
+      geometry = " × ".join(map(str, (*left, right[-1])))
+      results[f"{label}_{fmt}"] = {"label": f"{fmt} {label} product ({geometry})", "arms": arms}
+  return results
+
+
+def run(device, threads, repeats, *, failure_output=None):
   torch.set_num_threads(threads)
   torch.set_float32_matmul_precision("highest")
   rng = np.random.default_rng(146)
@@ -147,12 +210,48 @@ def run(device, threads, repeats):
   cuda = device == "cuda"
   sync = torch.cuda.synchronize if cuda else None
 
+  # Keep the actual first eager intermediates until its numerical check finishes.
+  # A second eager evaluation can conceal an intermittent backend discrepancy.
+  eager_stages = []
+  checked_eager = False
+
+  def first_eager():
+    if checked_eager:
+      return projection(*args)
+    linear, tanh, result = _projection_stages(*args)
+    eager_stages.extend((linear, tanh))
+    return result
+
   def check(value, arm):
     if not isinstance(value, torch.Tensor) or value.device.type != device or value.dtype != torch.float32:
       raise AssertionError("compiled tensor output has the wrong framework, device or dtype")
-    np.testing.assert_allclose(
-      value.cpu().numpy(), expected, rtol=5e-5, atol=3e-7, err_msg=f"{arm} projection on {device}"
-    )
+    nonlocal checked_eager
+    actual = value.cpu().numpy()
+    if arm == "PyTorch eager":
+      bad = np.flatnonzero(~np.isclose(actual, expected, rtol=5e-5, atol=3e-7))
+      if len(bad) and failure_output is not None:
+        rows = bad[:16]
+        linear, activation = (stage.cpu().numpy()[rows] for stage in eager_stages)
+        # Store the exact failing rows before the runner cleans up its temporary directory.
+        detail = {
+          "error": "eager PyTorch projection differs from float64 reference",
+          "failed_rows": bad.tolist(),
+          "captured_rows": rows.tolist(),
+          "torch": str(torch.__version__),
+          "cpu_capability": torch.backends.cpu.get_cpu_capability(),
+          "threads": torch.get_num_threads(),
+          "input": args[0][rows.tolist()].cpu().tolist(),
+          "weight": args[1].cpu().tolist(),
+          "bias": args[2].cpu().tolist(),
+          "linear": linear.tolist(),
+          "activation": activation.tolist(),
+          "mean": actual[rows].tolist(),
+          "reference": expected[rows].tolist(),
+        }
+        write_json(failure_output, {"workloads": {"projection": {"arms": {arm: detail}}}})
+      checked_eager = True
+      eager_stages.clear()
+    np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=3e-7, err_msg=f"{arm} projection on {device}")
 
   optimized = par.jit(projection)
   if cuda:
@@ -184,7 +283,7 @@ def run(device, threads, repeats):
       label: time_callable(f, repeats=repeats, sync=sync, check=lambda value, arm=label: check(value, arm))
       for label, f in (
         ("Parakeet (native torch.Tensor)", pk),
-        ("PyTorch eager", lambda: projection(*args)),
+        ("PyTorch eager", first_eager),
         ("torch.compile", lambda: compiled(*args)),
       )
     }
@@ -200,10 +299,12 @@ def run(device, threads, repeats):
   with par.options(
     backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
   ):
+    half = half_contractions(device, repeats)
     gradients = hybrid_training(device, repeats)
     transformer = native_transformer(device, repeats)
   return {
     "workloads": {
+      **half,
       "indexed_vjp": gradients,
       "native_nanogpt": transformer,
       "projection": {"label": "PyTorch linear, tanh and mean (1,024 × 128 × 256)", "arms": arms},
@@ -218,4 +319,4 @@ if __name__ == "__main__":
   parser.add_argument("--repeats", type=int, required=True)
   parser.add_argument("--json", type=Path, required=True)
   args = parser.parse_args()
-  write_json(args.json, run(args.device, args.threads, args.repeats))
+  write_json(args.json, run(args.device, args.threads, args.repeats, failure_output=args.json))

@@ -170,10 +170,10 @@ def _emit_fold_step(
 ) -> None:
   """Emit one accumulation step updating ``acc_name`` (and any carried accumulators)."""
   if not f.combine and not f.carries and f.op is not None:
-    if f.op == "add" and f.a.type.kind == "f":
+    if f.op == "add" and f.a.type.kind == "f" and not f.a.type.low_precision:
       out.append(f"{pad}{acc_name} += ({em.ctype(f.a.type)})({val_expr});")
       return
-    if f.op == "mul" and f.a.type.kind == "f":
+    if f.op == "mul" and f.a.type.kind == "f" and not f.a.type.low_precision:
       out.append(f"{pad}{acc_name} *= ({em.ctype(f.a.type)})({val_expr});")
       return
     a_tmp = ir.Var("pk_fa", f.a.type)

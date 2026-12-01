@@ -30,6 +30,8 @@ def from_torch(value):
   if value.requires_grad and torch.is_grad_enabled():
     raise UnsupportedError("direct jit calls require detached parameters or torch.no_grad()")
   if value.dtype not in (
+    torch.float16,
+    torch.bfloat16,
     torch.float32,
     torch.float64,
     torch.int64,
@@ -41,15 +43,23 @@ def from_torch(value):
   ):
     raise UnsupportedError(f"unsupported native tensor dtype {value.dtype}")
   value = value.detach()
+  logical_dtype = None
+  if value.dtype == torch.bfloat16:
+    import ml_dtypes
+
+    # Both NumPy and CuPy can borrow uint16 with the tensor's original strides.
+    logical_dtype = np.dtype(ml_dtypes.bfloat16)
+    value = value.view(torch.uint16)
   if value.device.type == "cpu":
-    return Tensor(value.numpy())
+    array = value.numpy()
+    return Tensor(array.view(logical_dtype) if logical_dtype is not None else array)
   if value.device.type != "cuda":
     raise UnsupportedError(f"unsupported tensor device {value.device.type!r}")
   import cupy as cp
 
   from .backends.cuda import CudaDevice
 
-  return Tensor(TorchCudaBuffer.borrow(cp.from_dlpack(value), CudaDevice.get()))
+  return Tensor(TorchCudaBuffer.borrow(cp.from_dlpack(value), CudaDevice.get(), logical_dtype=logical_dtype))
 
 
 def to_torch(value):
@@ -58,10 +68,17 @@ def to_torch(value):
   if isinstance(value, Tensor):
     value = value.values
   if isinstance(value, DeviceArray):
+    if value.dtype.name == "bfloat16":
+      import cupy as cp
+
+      bits = cp.ndarray(value.shape, dtype=cp.uint16, memptr=value.ensure_device().data, strides=value.strides)
+      return torch.utils.dlpack.from_dlpack(bits).view(torch.bfloat16)
     return torch.utils.dlpack.from_dlpack(value)
   arr = np.asarray(value)
   if not arr.flags.writeable or any(s < 0 for s in arr.strides):
     raise UnsupportedError("PyTorch output requires writable storage and non-negative strides")
+  if arr.dtype.name == "bfloat16":
+    return torch.from_numpy(arr.view(np.uint16)).view(torch.bfloat16)
   return torch.from_numpy(arr)
 
 
@@ -185,14 +202,17 @@ class Tensor:
     values = self.values
     if values.dtype.kind in ("b", "i", "u") and values.dtype != np.int64:
       return Tensor(np.asarray(np.sum(values, axis=dim, dtype=np.int64, keepdims=keepdim)))
-    return Tensor(np.asarray(np.sum(values, axis=dim, keepdims=keepdim)))
+    result = np.asarray(np.sum(values, axis=dim, keepdims=keepdim))
+    if values.dtype.itemsize == 2 and values.dtype.kind == "f":
+      result = result.astype(values.dtype)
+    return Tensor(result)
 
   def mean(self, dim=None, keepdim=False):
     if isinstance(dim, tuple) and len(dim) == 0:
       dim = None
     if self.values.dtype.kind != "f":
       raise TypeError("mean requires floating-point tensor data")
-    return Tensor(np.asarray(np.mean(self.values, axis=dim, keepdims=keepdim)))
+    return Tensor(np.asarray(np.mean(self.values, axis=dim, keepdims=keepdim)).astype(self.values.dtype))
 
   def relu(self):
     return Tensor(np.maximum(self.values, 0))
@@ -227,8 +247,10 @@ def relu(input, inplace=False):
 
 def softmax(input, dim):
   a = input.values
-  e = np.exp(a - np.max(a, axis=dim, keepdims=True))
-  return Tensor(e / np.sum(e, axis=dim, keepdims=True))
+  acc = a.astype(np.float32) if a.dtype.kind == "f" and a.dtype.itemsize == 2 else a
+  e = np.exp(acc - np.max(acc, axis=dim, keepdims=True))
+  result = e / np.sum(e, axis=dim, keepdims=True)
+  return Tensor(result.astype(a.dtype))
 
 
 def add(input, other, *, alpha=1):
