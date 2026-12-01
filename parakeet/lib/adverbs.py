@@ -442,10 +442,17 @@ def _flatten_fold_state(el, v, what: str = "fold", expected_tree=None):
       )
       children = tuple(walk(item, ec, out) for item, ec in zip(node, exp_children))
       return ("tuple", rec, type(node), children)
-    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple of scalar or fixed-size array fields")
+    if (rec := record_type(node)) is not None:
+      vals = rec.values(node)
+      exp_children = (
+        exp[3] if (exp is not None and exp[0] == "tuple" and len(exp[3]) == len(vals)) else (None,) * len(vals)
+      )
+      children = tuple(walk(item, ec, out) for item, ec in zip(vals, exp_children))
+      return ("tuple", rec, rec.cls, children)
+    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple or record of scalar or fixed-size array fields")
 
-  if not isinstance(v, tuple) or not v:
-    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple of scalar fields")
+  if not ((isinstance(v, tuple) and v) or record_type(v) is not None):
+    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple or record of scalar fields")
   flat: list[Expr] = []
   tree = walk(v, expected_tree, flat)
   if not flat:
@@ -521,6 +528,8 @@ def _flatten_emit_output(el, v):
     if isinstance(node, tuple) and node:
       rec = record_type(node)
       return ("tuple", rec, tuple(walk(item) for item in node))
+    if (rec := record_type(node)) is not None:
+      return ("tuple", rec, tuple(walk(item) for item in rec.values(node)))
     raise el.error(
       TypeInferenceError, f"fold projection must return scalars or fixed-size arrays, got {describe(node)}"
     )
@@ -763,13 +772,166 @@ def _functools_reduce(el, f, x, initial=None):  # noqa: D401
   raise el.error(TypeInferenceError, f"reduce() expects an array or tuple, got {describe(x)}")
 
 
+def _flatten_structured_scan_input(el, x):
+  """Flatten a tuple or record of equal-length 1-d arrays into ``(schema_tree, arrays, length)``.
+
+  Returns ``None`` if ``x`` is not a structured container of 1-d arrays.
+  """
+  from ..syntax.records import record_type
+
+  if isinstance(x, ArrayVal):
+    return None
+  if not ((isinstance(x, tuple) and x) or record_type(x) is not None):
+    return None
+  arrays: list[ArrayVal] = []
+
+  def walk(node):
+    if isinstance(node, ArrayVal) and node.rank == 1:
+      idx = len(arrays)
+      arrays.append(_prepare(el, node))
+      return ("leaf", idx, node.elt.strong)
+    if isinstance(node, tuple) and node:
+      rec = record_type(node)
+      return ("tuple", rec, type(node), tuple(walk(item) for item in node))
+    if (rec := record_type(node)) is not None:
+      return ("tuple", rec, rec.cls, tuple(walk(item) for item in rec.values(node)))
+    return None
+
+  def _ok(t) -> bool:
+    if t is None:
+      return False
+    if t[0] == "leaf":
+      return True
+    return all(_ok(ch) for ch in t[3])
+
+  tree = walk(x)
+  if not arrays or not _ok(tree):
+    return None
+  n = el.tmp(arrays[0].shape[0], "n")
+  for arr in arrays[1:]:
+    if not el.dim_equal(n, arr.shape[0]):
+      el.check(
+        cmp("eq", n, arr.shape[0]),
+        "ValueError",
+        "structured scan fields have different lengths ({0} and {1})",
+        n,
+        arr.shape[0],
+      )
+  return tree, arrays, n
+
+
+def _rebuild_structured_scan_tree(tree, items: list):
+  if tree[0] == "leaf":
+    return items[tree[1]]
+  _, rec, _cls, children = tree
+  built = [_rebuild_structured_scan_tree(ch, items) for ch in children]
+  return rec.build(built) if rec else tuple(built)
+
+
+def _scan_structured(el, f, x, init, emit=None):
+  """Structured 1-d scan over a tuple or record of equal-length 1-d arrays.
+
+  Proves combiner associativity with :func:`analyze_combiner_ir`; when every
+  coupled state group is associative, lowers as a parallel 2-pass chunked
+  :class:`~parakeet.syntax.ir.IndexScan` with ``carries``.
+  """
+  from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir
+
+  parsed = _flatten_structured_scan_input(el, x)
+  if parsed is None:
+    return None
+  in_tree, in_arrays, n = parsed
+  if el.tape is not None and not el.tape.muted:
+    raise el.no_derivative("differentiation through a structured scan is not implemented")
+
+  init_flat: list[Expr] | None = None
+  if init is not None:
+    _init_tree, init_flat = _flatten_fold_state(el, init, "scan")
+    if len(init_flat) != len(in_arrays):
+      raise el.error(TypeInferenceError, "scan() init structure must match the scanned state")
+
+  # Infer element & combiner types
+  index = Var("i", I)
+  el.nonneg.add(index.uid)
+  el.upper[index.uid] = n
+  scope = el.new_scope("loop")
+  body: list = []
+  with el.in_block(body, scope, loop=True):
+    elem_vals = [el.tmp(el.elem(arr, (index,)), "sx") for arr in in_arrays]
+  acc_types = [v.type.strong for v in elem_vals]
+  if init_flat is not None:
+    from ..ndtypes import join
+
+    acc_types = [join(t, iv.type).strong for t, iv in zip(acc_types, init_flat, strict=True)]
+
+  left_vars = [Var("sacc", t) for t in acc_types]
+  right_vars = [Var("sx", t) for t in acc_types]
+  combine_block: list = []
+  with el.in_block(combine_block, loop=True):
+    left_obj = _rebuild_structured_scan_tree(in_tree, left_vars)
+    right_obj = _rebuild_structured_scan_tree(in_tree, right_vars)
+    merged_raw = el.call(f, [left_obj, right_obj])
+    _m_tree, merged_flat = _flatten_fold_state(el, merged_raw, "scan")
+    if len(merged_flat) != len(acc_types):
+      raise el.error(TypeInferenceError, "scan() combiner must preserve the state structure")
+    merged_cast = [cast(v, t) for v, t in zip(merged_flat, acc_types, strict=True)]
+
+  laws = analyze_combiner_ir(combine_block, left_vars, right_vars, merged_cast)
+  assoc = bool(laws) and all(law.associative for law in laws)
+  assoc_op = "structured" if assoc else None
+  threads = bool(assoc and el.can_parallel((n,)))
+
+  res_vars = [Var("srun", t) for t in acc_types]
+  out_arrays = [el.alloc_array(t, (n,), label="scan") for t in acc_types]
+  emit_block = [
+    ir.Store(arr.buf, index, cast(rv, t)) for arr, rv, t in zip(out_arrays, res_vars, acc_types, strict=True)
+  ]
+
+  carries = [
+    ir.Carry(
+      res_vars[k],
+      cast(elem_vals[k], acc_types[k]),
+      left_vars[k],
+      right_vars[k],
+      merged_cast[k],
+      None if init_flat is None else cast(init_flat[k], acc_types[k]),
+    )
+    for k in range(1, len(acc_types))
+  ]
+  fold = ir.Fold(
+    res_vars[0],
+    cast(elem_vals[0], acc_types[0]),
+    left_vars[0],
+    right_vars[0],
+    combine_block,
+    merged_cast[0],
+    None if init_flat is None else cast(init_flat[0], acc_types[0]),
+    op=assoc_op,
+    carries=carries,
+  )
+  el.emit(ir.IndexScan(n, index, body, fold, emit_block, scope, threads, el.loc()))
+  for arr in out_arrays:
+    el.record_store(arr)
+  result = _rebuild_structured_scan_tree(in_tree, out_arrays)
+  if emit is not None:
+    return el.call(emit, [result])
+  return result
+
+
 @libfunction("scan")
 def scan(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A002
   """Running fold: ``result[i] = f(result[i - 1], x[i])``.
 
   ``map=g`` folds over ``g(x1[i], ..., xn[i])`` for several arrays, and
-  ``emit=h`` gives ``h`` of each running value instead of the value itself."""
+  ``emit=h`` gives ``h`` of each running value instead of the value itself.
+  Supports scalar, tuple, and dataclass/record states (including ``MaskedArray``)."""
   x, init, fold_axis = _zipped(el, xs, init, map, axis, "scan")
+  ax = _axis_arg(el, fold_axis)
+  if not isinstance(x, ArrayVal) and (ax is None or ax == 0):
+    structured = _scan_structured(el, f, x, init, emit=emit)
+    if structured is not None:
+      return structured
   out = _scan(el, f, x, init, fold_axis)
   return out if emit is None else _MAP.impl(el, emit, out, axis=None)
 
@@ -829,6 +991,7 @@ def scan_axis(el, x: ArrayVal, k: int, combine, init=None) -> ArrayVal:
   finally:
     el.loop_depth -= 1
   out = el.alloc_array(acc_type.strong, x.shape, label="scan")
+  assoc_op = core._associative_op(el, combine, acc_type, x.elt)
   lead = x.shape[:k] + x.shape[k + 1 :]
   n = x.shape[k]
 
@@ -846,7 +1009,9 @@ def scan_axis(el, x: ArrayVal, k: int, combine, init=None) -> ArrayVal:
     with el.in_block(combine_block, loop=True):
       combined = ops.cast(el.as_scalar(combine(a, b), "scan result"), acc_type)
     result = Var("run", acc_type)
-    fold = Fold(result, value, a, b, combine_block, combined, None if init is None else ops.cast(init, acc_type))
+    fold = Fold(
+      result, value, a, b, combine_block, combined, None if init is None else ops.cast(init, acc_type), op=assoc_op
+    )
     emit = [Store(out.buf, el.index_expr(out, full(index)), ops.cast(result, acc_type.strong))]
     el.emit(IndexScan(n, index, body, fold, emit, scope, False, el.loc()))
 

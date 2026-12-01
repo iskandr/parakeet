@@ -376,7 +376,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
         lp.emit(ir.Check(cmp("gt", total, 0), f.empty))
         return
 
-  if _is_parallel(s) and all(f.op is not None for f in folds):
+  if (
+    _is_parallel(s)
+    and all(f.op is not None for f in folds)
+    and (s.where is None or all(f.op != "structured" for f in folds))
+  ):
     nchunks = lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     partials = []
     p_partials: list[list[Var]] = []
@@ -657,49 +661,81 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
   n = lp.tmp(s.n, "n")
   seeded = f.init is not None
   strong = f.a.type.strong
+  p_strongs = [cy.a.type.strong for cy in f.carries]
 
-  def value_at(inner: Loops, at: Expr, acc: Var, emit: bool, join: Expr | None = None, unless: Expr | None = None):
-    """``acc`` = the value at ``at`` (folded onto ``join`` if given, except
-    where ``unless`` holds), from a copy of the body."""
+  def value_at(
+    inner: Loops,
+    at: Expr,
+    acc: Var,
+    pas: list[Var],
+    emit: bool,
+    join: Expr | None = None,
+    p_join: list[Expr] | None = None,
+    unless: Expr | None = None,
+  ):
+    """``(acc, *pas)`` = the value at ``at`` (folded onto ``(join, *p_join)`` if given,
+    except where ``unless`` holds), from a copy of the body."""
     c = Cloner({s.index.uid: at})
     result = c.var(f.result)
+    p_results = [c.var(cy.result) for cy in f.carries]
     inner.block.extend(c.block(s.body))
     x = inner.tmp(c.expr(f.value), "x")
+    pxs = [inner.tmp(c.expr(cy.value), "px") for cy in f.carries]
     if join is None:
       inner.emit(Assign(acc, cast(x, acc.type)))
+      for pa, px in zip(pas, pxs, strict=True):
+        inner.emit(Assign(pa, cast(px, pa.type)))
     else:
-      joined: list = [Assign(acc, join)]
-      step(inner.sub(joined), f, acc, x, scratch)
-      inner.block.extend(joined if unless is None else [If(unless, [Assign(acc, cast(x, acc.type))], joined)])
+      assert p_join is not None
+      joined: list = [Assign(acc, join), *(Assign(pa, pj) for pa, pj in zip(pas, p_join, strict=True))]
+      step(inner.sub(joined), f, acc, x, scratch, pas, pxs)
+      if unless is None:
+        inner.block.extend(joined)
+      else:
+        direct: list = [
+          Assign(acc, cast(x, acc.type)),
+          *(Assign(pa, cast(px, pa.type)) for pa, px in zip(pas, pxs, strict=True)),
+        ]
+        inner.block.append(If(unless, direct, joined))
     if emit:
       inner.emit(Assign(result, acc))
+      for pr, pa in zip(p_results, pas, strict=True):
+        inner.emit(Assign(pr, pa))
       inner.block.extend(c.stmt(t) for t in s.emit)
     inner.owner.owned.extend(c.scope(s.scope).owned)
 
-  def rest(inner: Loops, start: Expr, stop: Expr, acc: Var, emit: bool, fresh: bool) -> None:
-    """Fold (and with ``emit``, emit) the indices ``[start, stop)`` onto ``acc``."""
+  def rest(inner: Loops, start: Expr, stop: Expr, acc: Var, pas: list[Var], emit: bool, fresh: bool) -> None:
+    """Fold (and with ``emit``, emit) the indices ``[start, stop)`` onto ``(acc, *pas)``."""
     c = Cloner() if fresh else None
     index = s.index if c is None else c.var(s.index)
     scope = s.scope if c is None else c.scope(s.scope)
     blk = list(s.body) if c is None else c.block(s.body)
-    step(inner.sub(blk, scope), f, acc, f.value if c is None else c.expr(f.value), scratch)
+    val = f.value if c is None else c.expr(f.value)
+    pvals = [cy.value if c is None else c.expr(cy.value) for cy in f.carries]
+    step(inner.sub(blk, scope), f, acc, val, scratch, pas, pvals)
     if emit:
       result = f.result if c is None else c.var(f.result)
+      p_results = [cy.result if c is None else c.var(cy.result) for cy in f.carries]
       blk.append(Assign(result, acc))
+      for pr, pa in zip(p_results, pas, strict=True):
+        blk.append(Assign(pr, pa))
       blk.extend(s.emit if c is None else [c.stmt(t) for t in s.emit])
     blk.append(ir.ReleaseScope(scope))
     inner.emit(ForRange(index, start, stop, ONE, blk, scope))
 
   if not _is_parallel(s):
     acc = Var("acc", f.a.type)
+    pas = [Var("pacc", cy.a.type) for cy in f.carries]
     if seeded:
       lp.emit(Assign(acc, cast(f.init, acc.type)))
-      rest(lp, ZERO, n, acc, True, False)
+      for cy, pa in zip(f.carries, pas, strict=True):
+        lp.emit(Assign(pa, cast(cy.init, pa.type)))
+      rest(lp, ZERO, n, acc, pas, True, False)
     else:
       head: list = []
-      value_at(lp.sub(head), ZERO, acc, True)
+      value_at(lp.sub(head), ZERO, acc, pas, True)
       lp.emit(If(cmp("gt", n, 0), head, []))
-      rest(lp, ONE, n, acc, True, False)
+      rest(lp, ONE, n, acc, pas, True, False)
     return
 
   if target is not None and target.is_gpu:
@@ -707,12 +743,15 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
 
     def single_scan(inner: Loops, _chunk, start, stop):
       acc = Var("acc", f.a.type)
+      pas = [Var("pacc", cy.a.type) for cy in f.carries]
       if seeded:
         inner.emit(Assign(acc, cast(f.init, acc.type)))
-        rest(inner, start, stop, acc, True, True)
+        for cy, pa in zip(f.carries, pas, strict=True):
+          inner.emit(Assign(pa, cast(cy.init, pa.type)))
+        rest(inner, start, stop, acc, pas, True, True)
       else:
-        value_at(inner, start, acc, True)
-        rest(inner, iadd(start, 1), stop, acc, True, True)
+        value_at(inner, start, acc, pas, True)
+        rest(inner, iadd(start, 1), stop, acc, pas, True, True)
 
     single_run: list = []
     lp.sub(single_run).parallel(n, single_scan, kind="reduce", nchunks=ONE, loc=s.loc, heavy=depth(s.body) > 0)
@@ -724,24 +763,42 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
     carries = Var("carries", BufType(strong))
     mlp.emit(Alloc(carries, nchunks))
     lp.owner.owned.append(carries)
+    p_carries: list[Var] = []
+    for ps in p_strongs:
+      pc = Var("p_carries", BufType(ps))
+      mlp.emit(Alloc(pc, nchunks))
+      lp.owner.owned.append(pc)
+      p_carries.append(pc)
 
     def fold_chunk(inner: Loops, chunk, start, stop):
       acc = Var("acc", f.a.type)
-      value_at(inner, start, acc, False)
-      rest(inner, iadd(start, 1), stop, acc, False, True)
+      pas = [Var("pacc", cy.a.type) for cy in f.carries]
+      value_at(inner, start, acc, pas, False)
+      rest(inner, iadd(start, 1), stop, acc, pas, False, True)
       inner.emit(Store(carries, chunk, cast(acc, strong)))
+      for pc, pa, ps in zip(p_carries, pas, p_strongs, strict=True):
+        inner.emit(Store(pc, chunk, cast(pa, ps)))
 
     mlp.parallel(n, fold_chunk, kind="reduce", nchunks=nchunks, loc=s.loc)
 
     def prefix_carries(inner: Loops, _chunk, start, stop):
       carry, c, total_v = Var("carry", f.a.type), Var("c", I), Var("total", f.a.type)
+      p_carry = [Var("pcarry", cy.a.type) for cy in f.carries]
+      p_total = [Var("ptotal", cy.a.type) for cy in f.carries]
       shift: list = [Assign(total_v, cast(Load(carries, c), total_v.type)), Store(carries, c, cast(carry, strong))]
-      step(inner.sub(shift), f, carry, total_v, scratch)
+      for pc, pt, pcv, ps in zip(p_carries, p_total, p_carry, p_strongs, strict=True):
+        shift.append(Assign(pt, cast(Load(pc, c), pt.type)))
+        shift.append(Store(pc, c, cast(pcv, ps)))
+      step(inner.sub(shift), f, carry, total_v, scratch, p_carry, p_total)
       if seeded:
         inner.emit(Assign(carry, cast(f.init, carry.type)))
+        for cy, pcv in zip(f.carries, p_carry, strict=True):
+          inner.emit(Assign(pcv, cast(cy.init, pcv.type)))
         inner.emit(ForRange(c, start, stop, ONE, shift, Scope("loop")))
       else:
         inner.emit(Assign(carry, cast(Load(carries, start), carry.type)))
+        for pc, pcv in zip(p_carries, p_carry, strict=True):
+          inner.emit(Assign(pcv, cast(Load(pc, start), pcv.type)))
         inner.emit(ForRange(c, iadd(start, 1), stop, ONE, shift, Scope("loop")))
 
     prefix_run: list = []
@@ -750,12 +807,18 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
 
     def scan_chunk(inner: Loops, chunk, start, stop):
       acc = Var("acc", f.a.type)
+      pas = [Var("pacc", cy.a.type) for cy in f.carries]
       before = cast(Load(carries, chunk), acc.type)
-      value_at(inner, start, acc, True, join=before, unless=None if seeded else cmp("eq", chunk, 0))
-      rest(inner, iadd(start, 1), stop, acc, True, False)
+      p_before = [cast(Load(pc, chunk), pa.type) for pc, pa in zip(p_carries, pas, strict=True)]
+      value_at(
+        inner, start, acc, pas, True, join=before, p_join=p_before, unless=None if seeded else cmp("eq", chunk, 0)
+      )
+      rest(inner, iadd(start, 1), stop, acc, pas, True, False)
 
     mlp.parallel(n, scan_chunk, kind="reduce", nchunks=nchunks, loc=s.loc)
     mlp.emit(ir.Release(carries))
+    for pc in p_carries:
+      mlp.emit(ir.Release(pc))
     lp.emit(If(cmp("le", n, Const(GPU_SINGLE_SCAN_MAX, I)), single_blk, multi_blk))
     return
 
@@ -763,35 +826,58 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
   carries = Var("carries", BufType(strong))
   lp.emit(Alloc(carries, nchunks))
   lp.owner.owned.append(carries)  # for the error path; released below
+  p_carries = []
+  for ps in p_strongs:
+    pc = Var("p_carries", BufType(ps))
+    lp.emit(Alloc(pc, nchunks))
+    lp.owner.owned.append(pc)
+    p_carries.append(pc)
 
   def fold_chunk(inner: Loops, chunk, start, stop):
     acc = Var("acc", f.a.type)
-    value_at(inner, start, acc, False)
-    rest(inner, iadd(start, 1), stop, acc, False, True)
+    pas = [Var("pacc", cy.a.type) for cy in f.carries]
+    value_at(inner, start, acc, pas, False)
+    rest(inner, iadd(start, 1), stop, acc, pas, False, True)
     inner.emit(Store(carries, chunk, cast(acc, strong)))
+    for pc, pa, ps in zip(p_carries, pas, p_strongs, strict=True):
+      inner.emit(Store(pc, chunk, cast(pa, ps)))
 
   # neither loop is a map as far as backends are concerned: a chunk is a unit
   lp.parallel(n, fold_chunk, kind="reduce", nchunks=nchunks, loc=s.loc)
   # carries[c] becomes the fold of everything before chunk c
   carry, c, total = Var("carry", f.a.type), Var("c", I), Var("total", f.a.type)
+  p_carry = [Var("pcarry", cy.a.type) for cy in f.carries]
+  p_total = [Var("ptotal", cy.a.type) for cy in f.carries]
   shift: list = [Assign(total, cast(Load(carries, c), total.type)), Store(carries, c, cast(carry, strong))]
-  step(lp.sub(shift), f, carry, total, scratch)
+  for pc, pt, pcv, ps in zip(p_carries, p_total, p_carry, p_strongs, strict=True):
+    shift.append(Assign(pt, cast(Load(pc, c), pt.type)))
+    shift.append(Store(pc, c, cast(pcv, ps)))
+  step(lp.sub(shift), f, carry, total, scratch, p_carry, p_total)
   if seeded:
     lp.emit(Assign(carry, cast(f.init, carry.type)))
+    for cy, pcv in zip(f.carries, p_carry, strict=True):
+      lp.emit(Assign(pcv, cast(cy.init, pcv.type)))
     lp.emit(ForRange(c, ZERO, nchunks, ONE, shift, Scope("loop")))
   else:
-    some = [Assign(carry, cast(Load(carries, ZERO), carry.type)), ForRange(c, ONE, nchunks, ONE, shift, Scope("loop"))]
+    some: list = [Assign(carry, cast(Load(carries, ZERO), carry.type))]
+    for pc, pcv in zip(p_carries, p_carry, strict=True):
+      some.append(Assign(pcv, cast(Load(pc, ZERO), pcv.type)))
+    some.append(ForRange(c, ONE, nchunks, ONE, shift, Scope("loop")))
     lp.emit(If(cmp("gt", nchunks, 0), some, []))
 
   def scan_chunk(inner: Loops, chunk, start, stop):
     acc = Var("acc", f.a.type)
+    pas = [Var("pacc", cy.a.type) for cy in f.carries]
     before = cast(Load(carries, chunk), acc.type)
+    p_before = [cast(Load(pc, chunk), pa.type) for pc, pa in zip(p_carries, pas, strict=True)]
     # without an init the first chunk has nothing before it
-    value_at(inner, start, acc, True, join=before, unless=None if seeded else cmp("eq", chunk, 0))
-    rest(inner, iadd(start, 1), stop, acc, True, False)
+    value_at(inner, start, acc, pas, True, join=before, p_join=p_before, unless=None if seeded else cmp("eq", chunk, 0))
+    rest(inner, iadd(start, 1), stop, acc, pas, True, False)
 
   lp.parallel(n, scan_chunk, kind="reduce", nchunks=nchunks, loc=s.loc)
   lp.emit(ir.Release(carries))
+  for pc in p_carries:
+    lp.emit(ir.Release(pc))
 
 
 # ---------------------------------------------------------------------------

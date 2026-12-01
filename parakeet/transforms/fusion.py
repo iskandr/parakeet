@@ -381,7 +381,7 @@ def match_single_output_scan(
   buffer once at its end.
 
   Returns ``(emit_prefix, buf, index_key, value)`` or ``None``."""
-  if not isinstance(s, IndexScan) or s.scope.owned:
+  if not isinstance(s, IndexScan) or s.scope.owned or s.fold.carries:
     return None
   emit = [t for t in s.emit if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   if not emit or not isinstance(emit[-1], ir.Store):

@@ -461,6 +461,55 @@ before loading values.
 
 ---
 
+## Algebraic property inference & inspection {#algebraic-property-inference}
+
+Rather than hardcoding every associative combiner or distributive semiring,
+Parakeet infers algebraic properties directly over its typed operator IR using
+a finite, non-recursive abstract domain (`parakeet/transforms/algebraic_properties.py`):
+
+* **Stratified value summaries:** every input and output decomposes into
+  `PrimarySummary` (scalar or array leaf), `StaticSummary` (compile-time schema
+  metadata), `TupleSummary`, and `RecordSummary` (covering dataclasses,
+  `MaskedArray`, `RaggedArray`, `Table`, and `DataFrame` records uniformly).
+* **Axis-level `(pointwise_axes, core_axes)` split:** batch and broadcast axes
+  peel off automatically from coupled contraction, scan, stencil, or indirect
+  axes — so laws proven on a small scalar or matrix core lift automatically
+  over arbitrary batch/head/broadcast shapes.
+* **Container transparency & coupled groups:** combiner proofs run on the
+  flattened leaf graph and project back onto tuples and records, yielding the
+  same inferred laws whether arrays arrive as loose variables, tuples,
+  dataclasses, or `MaskedArray` / `DataFrame` columns. Multi-field states are
+  partitioned into minimal coupled groups so an opaque or non-associative field
+  never hides valid sibling laws.
+* **Explicit exactness & refutation:** every certified law records its
+  exactness (`EXACT`, `FP_REASSOC`, `FP_RESCALED`, or `APPROX`) alongside
+  synthesized identities and stability facts; non-associative combiners are
+  refuted immediately with a concrete counterexample witness.
+
+You can inspect what Parakeet infers for **any plain Python function, lambda,
+dataclass combiner, or `DataFrame` transform without triggering native JIT
+compilation**:
+
+```python
+import numpy as np
+import parakeet as par
+
+summary = par.inspect_algebraic_properties(
+    lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b))),
+    1.0,
+    2.0,
+)
+print(summary)
+# [rescaled_monoid] out: associative commutative exactness=fp_rescaled op=logaddexp identity=(-inf,)
+```
+
+Proven laws directly power parallel custom combiners in `par.reduce`,
+`par.fold`, and `par.scan` (including dataclass and `MaskedArray` states) as
+well as Generalized Variable Elimination over inferred semirings such as
+log-space `(logaddexp, +)`.
+
+---
+
 **Next:** [Rewrite rules catalog](rewrites.md) gives the exact pass-by-pass
 reference table. See the [Kernel gallery](gallery.md) for runnable examples of
 every law.

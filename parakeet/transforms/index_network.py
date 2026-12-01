@@ -35,7 +35,8 @@ from math import prod
 
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir, ops
-from ..syntax.clone import subst_expr
+from ..syntax.clone import Cloner, subst_expr
+from .algebraic_properties import infer_semiring_ir
 from .analysis import IndexFacts, is_pure_expr
 from .lowering import row_major_index
 
@@ -419,7 +420,7 @@ def _equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, int]):
   ):
     return None
   fold = red.folds[0]
-  if fold.carries or fold.combine or store.value is not fold.result:
+  if fold.carries or store.value is not fold.result:
     return None
   if not facts.same_expr(store.index, row_major_index(m.index, m.shape)):
     return None
@@ -430,8 +431,8 @@ def _equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, int]):
   if not isinstance(value, ir.Prim) or value.type is not fold.result.type:
     return None
   combine = value.op
-  supported, neutral = _semiring_neutral(fold.op, combine, value.type)
-  if not supported or not _init_matches_neutral(fold.init, neutral):
+  sr = infer_semiring_ir(fold, combine, value.type)
+  if sr is None or not _init_matches_neutral(fold.init, sr.add_identity):
     return None
   terms = list(_terms(value, combine))
   if any(
@@ -681,8 +682,10 @@ def _emit_plan(fn, m, red, store, combine, factors, indexes, dims, original):
     body: list[ir.Stmt] = []
     if contracted:
       acc, other, result = (ir.Var(n, elt) for n in ("acc", "other", "fold"))
-      combined = subst_expr(fold.combined, {fold.a.uid: acc, fold.b.uid: other})
-      step = ir.Fold(result, product, acc, other, [], combined, fold.init, fold.op, fold.empty)
+      cloner = Cloner({fold.a.uid: acc, fold.b.uid: other})
+      comb_block = cloner.block(fold.combine)
+      combined = cloner.expr(fold.combined)
+      step = ir.Fold(result, product, acc, other, comb_block, combined, fold.init, fold.op, fold.empty)
       body.append(
         ir.IndexReduce(
           tuple(dims[i] for i in contracted),

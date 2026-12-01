@@ -1,0 +1,3282 @@
+"""Unified algebraic properties inference and function-level summary layer.
+
+Infers algebraic laws (monoids, rescaled monoids, semidirect updates, carried
+witnesses, masked/option monoids, distributive semirings) and whole-function
+structural summaries over Parakeet's typed operator IR — without invoking
+native code generation or JIT compilation.
+
+Abstract domain
+---------------
+A finite, non-recursive, meta-level abstract domain mirroring Parakeet's value
+universe:
+
+* :class:`PrimarySummary` — a scalar or array leaf with per-axis decomposition
+  into ``pointwise_axes`` (lifted batch/broadcast axes) and ``core_axes``
+  (coupled contraction/scan/stencil/indirect axes), input dependencies,
+  operator kinds, exactness, and numerical stability facts.
+* :class:`StaticSummary` — compile-time static metadata (``None``, column
+  names, dtypes, ``RangeAxis``).
+* :class:`TupleSummary` and :class:`RecordSummary` — finite containers carrying
+  child summaries plus relational :class:`CoupledGroupLaw`s, shared
+  intermediates, and structural invariants (aligned row axes, nullable masks,
+  ragged/CSR segmentation).
+
+Container transparency
+----------------------
+All combiner proofs run on the flattened leaf graph after peeling off
+``pointwise_axes``, then project back onto the container structure. Loose
+variables, tuples, dataclasses, ``MaskedArray``s, and ``DataFrame`` columns
+yield identical inferred laws.
+"""
+
+from __future__ import annotations
+
+import inspect
+import itertools
+import math
+import threading
+import types as pytypes
+from collections import defaultdict
+from dataclasses import dataclass, field
+from enum import Enum
+from fractions import Fraction
+from typing import Any
+
+import numpy as np
+
+from ..ndtypes import Bool, Float32, ScalarType
+from ..syntax import ir, ops
+from ..syntax.records import Record
+from .analysis import IndexFacts, is_pure_expr
+
+# ---------------------------------------------------------------------------
+# Exactness lattice
+# ---------------------------------------------------------------------------
+
+
+class Exactness(Enum):
+  """Precision guarantee under algebraic regrouping (strongest to weakest)."""
+
+  EXACT = "exact"
+  FP_REASSOC = "fp_reassoc"
+  FP_RESCALED = "fp_rescaled"
+  APPROX = "approx"
+
+  @staticmethod
+  def join(*items: Exactness) -> Exactness:
+    order = (Exactness.EXACT, Exactness.FP_REASSOC, Exactness.FP_RESCALED, Exactness.APPROX)
+    rank = {e: i for i, e in enumerate(order)}
+    best = 0
+    for it in items:
+      r = rank[it]
+      if r > best:
+        best = r
+    return order[best]
+
+
+# ---------------------------------------------------------------------------
+# Stratified abstract domain (non-recursive, meta-level)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AxisRole:
+  """Role of a single array axis in a computation."""
+
+  axis: int
+  kind: str  # "pointwise" | "contraction" | "scan" | "stencil" | "indirect" | "broadcast"
+  extent: str | None = None
+  shared_group: str | None = None
+
+
+@dataclass(frozen=True)
+class StabilityFacts:
+  """Numerical stability properties observed on a leaf or combiner."""
+
+  shift_invariant: bool = False
+  needs_wide_accumulator: bool = False
+  division_guarded: bool = False
+
+
+@dataclass(frozen=True)
+class PrimarySummary:
+  """Summary of a scalar or array leaf."""
+
+  path: str
+  dtype: str
+  ndim: int
+  pointwise_axes: tuple[AxisRole, ...] = ()
+  core_axes: tuple[AxisRole, ...] = ()
+  depends_on: frozenset[str] = frozenset()
+  operator_kinds: frozenset[str] = frozenset()
+  exactness: Exactness = Exactness.EXACT
+  stability: StabilityFacts = field(default_factory=StabilityFacts)
+  opaque_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class StaticSummary:
+  """Compile-time static metadata leaf (column names, dtypes, None, etc.)."""
+
+  path: str
+  value: Any
+
+
+@dataclass(frozen=True)
+class CoupledGroupLaw:
+  """Joint algebraic law over a coupled subset of flattened state leaves."""
+
+  leaf_paths: tuple[str, ...]
+  kind: str  # "monoid" | "semidirect" | "rescaled_monoid" | "witnessed_monoid" | "masked_monoid" | "opaque"
+  associative: bool
+  commutative: bool
+  idempotent: bool
+  identity: tuple[Any, ...] | None = None
+  exactness: Exactness = Exactness.APPROX
+  pointwise_axes: tuple[int, ...] = ()
+  core_axes: tuple[int, ...] = ()
+  control_paths: tuple[str, ...] = ()
+  payload_paths: tuple[str, ...] = ()
+  canonical_op: str | None = None
+  proof_method: str = ""
+  stability: StabilityFacts = field(default_factory=StabilityFacts)
+  reason: str | None = None
+  counterexample: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SemiringLaw:
+  """Certified commutative distributive semiring ``(add_op, mul_op)``."""
+
+  add_op: str
+  mul_op: str
+  add_identity: Any
+  mul_identity: Any
+  annihilator: Any
+  left_distributive: bool
+  right_distributive: bool
+  exactness: Exactness
+  proof_method: str
+
+
+@dataclass(frozen=True)
+class SharedIntermediate:
+  """Intermediate buffer or expression shared by multiple sibling output leaves."""
+
+  producer_kind: str
+  consumer_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StructuralInvariant:
+  """Cross-field structural invariant on columnar / nullable / segmented records."""
+
+  kind: str  # "aligned_row_axis" | "nullable_mask" | "ragged_segments" | "csr_segments"
+  fields: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TupleSummary:
+  """Fixed-arity tuple summary with optional relational laws and sharing."""
+
+  path: str
+  items: tuple[ValueSummary, ...]
+  coupled_groups: tuple[CoupledGroupLaw, ...] = ()
+  shared_intermediates: tuple[SharedIntermediate, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecordSummary:
+  """Named record / dataclass / DataFrame / Table / MaskedArray summary."""
+
+  path: str
+  record_type: type
+  fields: dict[str, ValueSummary]
+  coupled_groups: tuple[CoupledGroupLaw, ...] = ()
+  shared_intermediates: tuple[SharedIntermediate, ...] = ()
+  invariants: tuple[StructuralInvariant, ...] = ()
+
+
+ValueSummary = PrimarySummary | StaticSummary | TupleSummary | RecordSummary
+
+
+@dataclass(frozen=True)
+class FunctionAlgebraicSummary:
+  """Top-level algebraic summary returned by :func:`inspect_algebraic_properties`."""
+
+  name: str
+  inputs: TupleSummary
+  output: ValueSummary
+  combiner_laws: tuple[CoupledGroupLaw, ...] = ()
+  semirings: tuple[SemiringLaw, ...] = ()
+  shared_intermediates: tuple[SharedIntermediate, ...] = ()
+  operator_kinds: frozenset[str] = frozenset()
+
+  @property
+  def is_associative(self) -> bool:
+    """True when the function has combiner shape and every coupled state group is proven associative."""
+    return bool(self.combiner_laws) and all(law.associative for law in self.combiner_laws)
+
+  @property
+  def is_commutative(self) -> bool:
+    """True when every coupled state group is proven associative and commutative."""
+    return bool(self.combiner_laws) and all(law.associative and law.commutative for law in self.combiner_laws)
+
+  @property
+  def exactness(self) -> Exactness:
+    if self.combiner_laws:
+      return Exactness.join(*(law.exactness for law in self.combiner_laws))
+    leaves = _collect_primary_summaries(self.output)
+    return Exactness.join(*(lf.exactness for lf in leaves)) if leaves else Exactness.EXACT
+
+  def format(self) -> str:
+    lines = [f"FunctionAlgebraicSummary({self.name})"]
+    if self.operator_kinds:
+      lines.append(f"  operators: {', '.join(sorted(self.operator_kinds))}")
+    lines.append("  output:")
+    _fmt_value_summary(self.output, lines, indent="    ")
+    if self.combiner_laws:
+      lines.append("  combiner_laws:")
+      for law in self.combiner_laws:
+        flags = []
+        if law.associative:
+          flags.append("associative")
+        if law.commutative:
+          flags.append("commutative")
+        if law.idempotent:
+          flags.append("idempotent")
+        if not flags:
+          flags.append("opaque")
+        extra = f" exactness={law.exactness.value}"
+        if law.canonical_op:
+          extra += f" op={law.canonical_op}"
+        if law.identity is not None:
+          extra += f" identity={law.identity}"
+        if law.pointwise_axes or law.core_axes:
+          extra += f" pointwise={law.pointwise_axes} core={law.core_axes}"
+        if law.control_paths:
+          extra += f" control={law.control_paths} payload={law.payload_paths}"
+        if law.reason:
+          extra += f" reason={law.reason!r}"
+        lines.append(f"    [{law.kind}] {', '.join(law.leaf_paths)}: {' '.join(flags)}{extra}")
+    if self.semirings:
+      lines.append("  semirings:")
+      for sr in self.semirings:
+        lines.append(
+          f"    ({sr.add_op}, {sr.mul_op}) add_id={sr.add_identity} mul_id={sr.mul_identity} "
+          f"exactness={sr.exactness.value}"
+        )
+    if self.shared_intermediates:
+      lines.append("  shared_intermediates:")
+      for sh in self.shared_intermediates:
+        lines.append(f"    {sh.producer_kind} -> {', '.join(sh.consumer_paths)}")
+    return "\n".join(lines)
+
+  def __str__(self) -> str:
+    return self.format()
+
+
+def _collect_primary_summaries(node: ValueSummary) -> list[PrimarySummary]:
+  out: list[PrimarySummary] = []
+
+  def walk(v: ValueSummary) -> None:
+    if isinstance(v, PrimarySummary):
+      out.append(v)
+    elif isinstance(v, TupleSummary):
+      for item in v.items:
+        walk(item)
+    elif isinstance(v, RecordSummary):
+      for item in v.fields.values():
+        walk(item)
+
+  walk(node)
+  return out
+
+
+def _fmt_value_summary(v: ValueSummary, lines: list[str], indent: str) -> None:
+  if isinstance(v, StaticSummary):
+    lines.append(f"{indent}{v.path}: Static({v.value!r})")
+  elif isinstance(v, PrimarySummary):
+    pw = tuple(a.axis for a in v.pointwise_axes)
+    cr = tuple(f"{a.axis}:{a.kind}" for a in v.core_axes)
+    deps = ", ".join(sorted(v.depends_on)) if v.depends_on else "const"
+    lines.append(
+      f"{indent}{v.path}: {v.dtype}[ndim={v.ndim}] pointwise={pw} core={cr} deps=({deps}) exactness={v.exactness.value}"
+    )
+  elif isinstance(v, TupleSummary):
+    lines.append(f"{indent}{v.path}: Tuple")
+    for item in v.items:
+      _fmt_value_summary(item, lines, indent + "  ")
+  elif isinstance(v, RecordSummary):
+    inv = f" invariants={[i.kind for i in v.invariants]}" if v.invariants else ""
+    lines.append(f"{indent}{v.path}: Record({v.record_type.__name__}){inv}")
+    for child in v.fields.values():
+      _fmt_value_summary(child, lines, indent + "  ")
+
+
+# ---------------------------------------------------------------------------
+# Canonical symbolic algebra (Poly / Rat / LogRat / MaxSet / MinSet / Piecewise)
+# ---------------------------------------------------------------------------
+
+_MAX_POLY_TERMS = 512
+_MAX_BRANCHES = 32
+
+
+class _SymOverflow(Exception):
+  """Raised when symbolic expansion exceeds safe complexity caps."""
+
+
+@dataclass(frozen=True, order=True)
+class _SymVar:
+  name: str
+
+
+@dataclass(frozen=True)
+class _ExpAtom:
+  """``exp(exponent)`` where ``exponent`` is a canonical ``_Poly`` with zero constant term."""
+
+  exponent: tuple[tuple[tuple[tuple[Any, int], ...], Fraction], ...]
+  base: str = "e"  # "e" or "2"
+
+
+@dataclass(frozen=True)
+class _OpaqueAtom:
+  op: str
+  args: tuple[Any, ...]
+
+
+def _atom_key(atom: Any) -> tuple[int, Any]:
+  if isinstance(atom, _SymVar):
+    return (0, atom.name)
+  if isinstance(atom, _ExpAtom):
+    return (1, atom.base, len(atom.exponent), str(atom.exponent))
+  if isinstance(atom, _MaxSet):
+    return (2, len(atom.terms), str(atom))
+  if isinstance(atom, _MinSet):
+    return (3, len(atom.terms), str(atom))
+  return (4, str(atom))
+
+
+def _norm_monomial(pairs: dict[Any, int]) -> tuple[tuple[Any, int], ...]:
+  items = [(a, p) for a, p in pairs.items() if p != 0]
+  items.sort(key=lambda kv: _atom_key(kv[0]))
+  return tuple(items)
+
+
+class _Poly:
+  """Exact multivariate polynomial over ``Fraction`` with ``exp(u)*exp(v) -> exp(u+v)``."""
+
+  __slots__ = ("terms", "_hash")
+
+  def __init__(self, terms: dict[tuple[tuple[Any, int], ...], Fraction]):
+    cleaned = {m: c for m, c in terms.items() if c != 0}
+    if len(cleaned) > _MAX_POLY_TERMS:
+      raise _SymOverflow
+    self.terms = cleaned
+    self._hash: int | None = None
+
+  @staticmethod
+  def const(val: int | float | Fraction) -> _Poly:
+    if isinstance(val, Fraction):
+      f = val
+    elif isinstance(val, (bool, int)):
+      f = Fraction(int(val))
+    else:
+      if not math.isfinite(val):
+        raise _SymOverflow
+      f = Fraction(val).limit_denominator(10**9)
+    return _Poly({(): f} if f != 0 else {})
+
+  @staticmethod
+  def atom(a: Any) -> _Poly:
+    return _Poly({((a, 1),): Fraction(1)})
+
+  def is_zero(self) -> bool:
+    return not self.terms
+
+  def is_const(self) -> bool:
+    return not self.terms or (len(self.terms) == 1 and () in self.terms)
+
+  def const_val(self) -> Fraction:
+    return self.terms.get((), Fraction(0))
+
+  def canonical_key(self) -> tuple[tuple[tuple[tuple[Any, int], ...], Fraction], ...]:
+    items = list(self.terms.items())
+    items.sort(key=lambda kv: (len(kv[0]), tuple((_atom_key(a), p) for a, p in kv[0])))
+    return tuple(items)
+
+  def __hash__(self) -> int:
+    if self._hash is None:
+      self._hash = hash(self.canonical_key())
+    return self._hash
+
+  def __eq__(self, other: object) -> bool:
+    return isinstance(other, _Poly) and self.terms == other.terms
+
+  def __neg__(self) -> _Poly:
+    return _Poly({m: -c for m, c in self.terms.items()})
+
+  def __add__(self, other: _Poly) -> _Poly:
+    out = dict(self.terms)
+    for m, c in other.terms.items():
+      nc = out.get(m, Fraction(0)) + c
+      if nc == 0:
+        out.pop(m, None)
+      else:
+        out[m] = nc
+    return _Poly(out)
+
+  def __sub__(self, other: _Poly) -> _Poly:
+    return self + (-other)
+
+  def __mul__(self, other: _Poly) -> _Poly:
+    if self.is_zero() or other.is_zero():
+      return _POLY_ZERO
+    out: dict[tuple[tuple[Any, int], ...], Fraction] = {}
+    for m1, c1 in self.terms.items():
+      for m2, c2 in other.terms.items():
+        m = _mul_monomials(m1, m2)
+        nc = out.get(m, Fraction(0)) + c1 * c2
+        if nc == 0:
+          out.pop(m, None)
+        else:
+          out[m] = nc
+        if len(out) > _MAX_POLY_TERMS:
+          raise _SymOverflow
+    return _Poly(out)
+
+  def scale(self, k: Fraction) -> _Poly:
+    if k == 0 or self.is_zero():
+      return _POLY_ZERO
+    return _Poly({m: c * k for m, c in self.terms.items()})
+
+  def __repr__(self) -> str:
+    return f"_Poly({self.terms!r})"
+
+
+_POLY_ZERO = _Poly({})
+_POLY_ONE = _Poly({(): Fraction(1)})
+
+
+def _poly_from_key(key: tuple[tuple[tuple[tuple[Any, int], ...], Fraction], ...]) -> _Poly:
+  return _Poly(dict(key))
+
+
+def _mul_monomials(
+  m1: tuple[tuple[Any, int], ...],
+  m2: tuple[tuple[Any, int], ...],
+) -> tuple[tuple[Any, int], ...]:
+  """Multiply two monomials, combining ``exp(u)^p * exp(v)^q -> exp(p*u + q*v)``."""
+  if not m1:
+    return m2
+  if not m2:
+    return m1
+  acc: dict[Any, int] = {}
+  exp_acc: dict[str, _Poly] = {}
+  for mono in (m1, m2):
+    for atom, power in mono:
+      if isinstance(atom, _ExpAtom):
+        base = atom.base
+        prev = exp_acc.get(base, _POLY_ZERO)
+        exp_acc[base] = prev + _poly_from_key(atom.exponent).scale(Fraction(power))
+      else:
+        acc[atom] = acc.get(atom, 0) + power
+  for base, ep in exp_acc.items():
+    if not ep.is_zero():
+      acc[_ExpAtom(ep.canonical_key(), base)] = 1
+  return _norm_monomial(acc)
+
+
+def _make_exp_poly(ep: _Poly, base: str = "e") -> _Poly:
+  if ep.is_zero():
+    return _POLY_ONE
+  # Factor out constant term only when zero; keep non-zero constants inside ExpAtom so exp(c)*exp(-c) = 1.
+  return _Poly.atom(_ExpAtom(ep.canonical_key(), base))
+
+
+@dataclass(frozen=True)
+class _Rat:
+  """Exact rational expression ``num / den`` over :class:`_Poly`."""
+
+  num: _Poly
+  den: _Poly = _POLY_ONE
+
+  @staticmethod
+  def make(num: _Poly, den: _Poly = _POLY_ONE) -> _Rat:
+    if den.is_zero():
+      raise _SymOverflow
+    if num.is_zero():
+      return _RAT_ZERO
+    if num == den:
+      return _RAT_ONE
+    if den.is_const():
+      return _Rat(num.scale(Fraction(1) / den.const_val()), _POLY_ONE)
+    # Normalize sign/leading coefficient of denominator for canonical hashing
+    d_key = den.canonical_key()
+    lead_c = d_key[0][1]
+    if lead_c != 1:
+      inv = Fraction(1) / lead_c
+      num = num.scale(inv)
+      den = den.scale(inv)
+    # Cancel common single-term (monomial) factors (including ExpAtom cancellation!)
+    if len(num.terms) == 1 and len(den.terms) == 1:
+      (nm, nc) = next(iter(num.terms.items()))
+      (dm, dc) = next(iter(den.terms.items()))
+      if nm == dm:
+        return _Rat(_Poly.const(nc / dc), _POLY_ONE)
+    return _Rat(num, den)
+
+  def is_zero(self) -> bool:
+    return self.num.is_zero()
+
+  def is_poly(self) -> bool:
+    return self.den == _POLY_ONE
+
+  def __neg__(self) -> _Rat:
+    return _Rat(-self.num, self.den)
+
+  def __add__(self, other: _Rat) -> _Rat:
+    if self.den == other.den:
+      return _Rat.make(self.num + other.num, self.den)
+    return _Rat.make(self.num * other.den + other.num * self.den, self.den * other.den)
+
+  def __sub__(self, other: _Rat) -> _Rat:
+    return self + (-other)
+
+  def __mul__(self, other: _Rat) -> _Rat:
+    # Fast exact factor cancellation (crucial for normalized FlashAttention: l12 * (num / l12)!)
+    n1, d1 = self.num, self.den
+    n2, d2 = other.num, other.den
+    if n1 == d2:
+      n1 = d2 = _POLY_ONE
+    if n2 == d1:
+      n2 = d1 = _POLY_ONE
+    return _Rat.make(n1 * n2, d1 * d2)
+
+  def __truediv__(self, other: _Rat) -> _Rat:
+    if other.num.is_zero():
+      raise _SymOverflow
+    return self * _Rat(other.den, other.num)
+
+
+_RAT_ZERO = _Rat(_POLY_ZERO, _POLY_ONE)
+_RAT_ONE = _Rat(_POLY_ONE, _POLY_ONE)
+
+
+def _rat_equal(a: _Rat, b: _Rat) -> bool:
+  if a.num == b.num and a.den == b.den:
+    return True
+  return (a.num * b.den - b.num * a.den).is_zero()
+
+
+@dataclass(frozen=True)
+class _LogRat:
+  """Canonical log-domain value ``log_base(arg)`` where ``arg`` is a :class:`_Rat`."""
+
+  arg: _Rat
+  base: str = "e"
+
+
+@dataclass(frozen=True)
+class _MaxSet:
+  """Associative, commutative, idempotent ``max`` over a canonical frozenset of terms."""
+
+  terms: frozenset[Any]
+
+  @staticmethod
+  def of(*items: Any) -> Any:
+    flat: list[Any] = []
+    for it in items:
+      if isinstance(it, _MaxSet):
+        flat.extend(it.terms)
+      else:
+        flat.append(it)
+    # Deduplicate using exact equality
+    uniq: list[Any] = []
+    for it in flat:
+      if not any(_sym_equal(it, u) for u in uniq):
+        uniq.append(it)
+    if len(uniq) == 1:
+      return uniq[0]
+    return _MaxSet(frozenset(uniq))
+
+
+@dataclass(frozen=True)
+class _MinSet:
+  """Associative, commutative, idempotent ``min`` over a canonical frozenset of terms."""
+
+  terms: frozenset[Any]
+
+  @staticmethod
+  def of(*items: Any) -> Any:
+    flat: list[Any] = []
+    for it in items:
+      if isinstance(it, _MinSet):
+        flat.extend(it.terms)
+      else:
+        flat.append(it)
+    uniq: list[Any] = []
+    for it in flat:
+      if not any(_sym_equal(it, u) for u in uniq):
+        uniq.append(it)
+    if len(uniq) == 1:
+      return uniq[0]
+    return _MinSet(frozenset(uniq))
+
+
+@dataclass(frozen=True)
+class _BoolExpr:
+  """Canonical boolean / comparison expression for piecewise guards."""
+
+  op: str  # "const" | "var" | "not" | "and" | "or" | "xor" | "lt" | "le" | "gt" | "ge" | "eq" | "ne"
+  args: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class _Piecewise:
+  """Conditional expression ``select(cond, then_val, else_val)``."""
+
+  cond: _BoolExpr
+  then_val: Any
+  else_val: Any
+
+
+# ---- Symbolic boolean helpers ----
+
+_BOOL_TRUE = _BoolExpr("const", (True,))
+_BOOL_FALSE = _BoolExpr("const", (False,))
+
+
+def _bool_not(b: _BoolExpr) -> _BoolExpr:
+  if b.op == "const":
+    return _BOOL_FALSE if b.args[0] else _BOOL_TRUE
+  if b.op == "not":
+    return b.args[0]
+  flip = {"lt": "ge", "le": "gt", "gt": "le", "ge": "lt", "eq": "ne", "ne": "eq"}
+  if b.op in flip:
+    return _BoolExpr(flip[b.op], b.args)
+  return _BoolExpr("not", (b,))
+
+
+def _bool_cmp(op: str, a: Any, b: Any) -> _BoolExpr:
+  # Canonicalize `a - b cmp 0` -> `a cmp b` and flip `gt`/`ge` to `lt`/`le` when comparing polynomials
+  if isinstance(a, _Rat) and isinstance(b, _Rat) and a.is_poly() and b.is_poly():
+    diff = a.num - b.num
+    if diff.is_zero():
+      return _BOOL_TRUE if op in ("eq", "le", "ge") else _BOOL_FALSE
+    if diff.is_const():
+      v = diff.const_val()
+      res = {
+        "lt": v < 0,
+        "le": v <= 0,
+        "gt": v > 0,
+        "ge": v >= 0,
+        "eq": v == 0,
+        "ne": v != 0,
+      }[op]
+      return _BOOL_TRUE if res else _BOOL_FALSE
+    # Normalize `(a - b) >= 0` -> `a >= b` for cleaner branch matching (e.g. abs(a - b) with max(a, b))
+    if b.is_zero() and len(a.num.terms) == 2:
+      items = list(a.num.terms.items())
+      (m1, c1), (m2, c2) = items
+      if c1 == 1 and c2 == -1:
+        a, b = _Rat(_Poly({m1: Fraction(1)})), _Rat(_Poly({m2: Fraction(1)}))
+      elif c1 == -1 and c2 == 1:
+        a, b = _Rat(_Poly({m2: Fraction(1)})), _Rat(_Poly({m1: Fraction(1)}))
+  return _BoolExpr(op, (a, b))
+
+
+def _bool_and(a: _BoolExpr, b: _BoolExpr) -> _BoolExpr:
+  if a == _BOOL_FALSE or b == _BOOL_FALSE:
+    return _BOOL_FALSE
+  if a == _BOOL_TRUE:
+    return b
+  if b == _BOOL_TRUE:
+    return a
+  if a == b:
+    return a
+  if a == _bool_not(b):
+    return _BOOL_FALSE
+  return _BoolExpr("and", (a, b))
+
+
+def _bool_or(a: _BoolExpr, b: _BoolExpr) -> _BoolExpr:
+  if a == _BOOL_TRUE or b == _BOOL_TRUE:
+    return _BOOL_TRUE
+  if a == _BOOL_FALSE:
+    return b
+  if b == _BOOL_FALSE:
+    return a
+  if a == b:
+    return a
+  if a == _bool_not(b):
+    return _BOOL_TRUE
+  return _BoolExpr("or", (a, b))
+
+
+def _bool_xor(a: _BoolExpr, b: _BoolExpr) -> _BoolExpr:
+  if a == _BOOL_FALSE:
+    return b
+  if b == _BOOL_FALSE:
+    return a
+  if a == _BOOL_TRUE:
+    return _bool_not(b)
+  if b == _BOOL_TRUE:
+    return _bool_not(a)
+  if a == b:
+    return _BOOL_FALSE
+  return _BoolExpr("xor", (a, b))
+
+
+# ---- Symbolic arithmetic with Piecewise lifting ----
+
+
+def _lift_unary(fn, x: Any, depth: int = 0) -> Any:
+  if isinstance(x, _Piecewise):
+    if depth > 6:
+      raise _SymOverflow
+    return _make_piecewise(x.cond, _lift_unary(fn, x.then_val, depth + 1), _lift_unary(fn, x.else_val, depth + 1))
+  return fn(x)
+
+
+def _simplify_under_guard(e: Any, guard: _BoolExpr) -> Any:
+  """Simplify ``MaxSet`` / ``MinSet`` inside ``e`` when ``guard`` is a direct comparison ``x cmp y``."""
+  if guard.op not in ("lt", "le", "gt", "ge"):
+    return e
+  lhs, rhs = guard.args
+
+  def _matches_log_ratio(t0: Any, t1: Any) -> tuple[Any, Any] | None:
+    """Detect guard ``exp(t0) / exp(t1) >= 1`` (equivalently ``t0 >= t1``) for LogRat terms."""
+    if not (isinstance(lhs, _Rat) and isinstance(rhs, _Rat) and _rat_equal(rhs, _RAT_ONE)):
+      return None
+    try:
+      diff = _sym_sub(t0, t1)
+      if isinstance(diff, _LogRat) and _rat_equal(diff.arg, lhs):
+        return (t0, t1)
+      diff_rev = _sym_sub(t1, t0)
+      if isinstance(diff_rev, _LogRat) and _rat_equal(diff_rev.arg, lhs):
+        return (t1, t0)
+    except _SymOverflow:
+      pass
+    return None
+
+  if isinstance(e, _MaxSet) and len(e.terms) == 2:
+    t0, t1 = tuple(e.terms)
+    if (_sym_equal(t0, lhs) and _sym_equal(t1, rhs)) or (_sym_equal(t0, rhs) and _sym_equal(t1, lhs)):
+      return lhs if guard.op in ("gt", "ge") else rhs
+    # Shift-invariant comparison: guard `lhs >= rhs` implies `t0 >= t1` whenever `t0 - t1 == lhs - rhs`
+    if isinstance(lhs, _Rat) and isinstance(rhs, _Rat) and isinstance(t0, _Rat) and isinstance(t1, _Rat):
+      g_diff = lhs - rhs
+      if _rat_equal(t0 - t1, g_diff):
+        return t0 if guard.op in ("gt", "ge") else t1
+      if _rat_equal(t1 - t0, g_diff):
+        return t1 if guard.op in ("gt", "ge") else t0
+    if (pair := _matches_log_ratio(t0, t1)) is not None:
+      return pair[0] if guard.op in ("gt", "ge") else pair[1]
+  if isinstance(e, _MinSet) and len(e.terms) == 2:
+    t0, t1 = tuple(e.terms)
+    if (_sym_equal(t0, lhs) and _sym_equal(t1, rhs)) or (_sym_equal(t0, rhs) and _sym_equal(t1, lhs)):
+      return lhs if guard.op in ("lt", "le") else rhs
+    if isinstance(lhs, _Rat) and isinstance(rhs, _Rat) and isinstance(t0, _Rat) and isinstance(t1, _Rat):
+      g_diff = lhs - rhs
+      if _rat_equal(t0 - t1, g_diff):
+        return t0 if guard.op in ("lt", "le") else t1
+      if _rat_equal(t1 - t0, g_diff):
+        return t1 if guard.op in ("lt", "le") else t0
+    if (pair := _matches_log_ratio(t0, t1)) is not None:
+      return pair[0] if guard.op in ("lt", "le") else pair[1]
+  return e
+
+
+def _lift_binary(fn, a: Any, b: Any, depth: int = 0) -> Any:
+  if isinstance(a, _Piecewise):
+    if depth > 6:
+      raise _SymOverflow
+    if isinstance(b, _Piecewise) and b.cond == a.cond:
+      return _make_piecewise(
+        a.cond,
+        _lift_binary(fn, a.then_val, b.then_val, depth + 1),
+        _lift_binary(fn, a.else_val, b.else_val, depth + 1),
+      )
+    if isinstance(b, _Piecewise) and b.cond == _bool_not(a.cond):
+      return _make_piecewise(
+        a.cond,
+        _lift_binary(fn, a.then_val, b.else_val, depth + 1),
+        _lift_binary(fn, a.else_val, b.then_val, depth + 1),
+      )
+    return _make_piecewise(
+      a.cond,
+      _lift_binary(fn, a.then_val, _simplify_under_guard(b, a.cond), depth + 1),
+      _lift_binary(fn, a.else_val, _simplify_under_guard(b, _bool_not(a.cond)), depth + 1),
+    )
+  if isinstance(b, _Piecewise):
+    if depth > 6:
+      raise _SymOverflow
+    return _make_piecewise(
+      b.cond,
+      _lift_binary(fn, _simplify_under_guard(a, b.cond), b.then_val, depth + 1),
+      _lift_binary(fn, _simplify_under_guard(a, _bool_not(b.cond)), b.else_val, depth + 1),
+    )
+  return fn(a, b)
+
+
+def _as_bool_expr(c: Any) -> _BoolExpr:
+  """Fold a ``_Piecewise`` of booleans into a single ``_BoolExpr``."""
+  if isinstance(c, _BoolExpr):
+    return c
+  if isinstance(c, _Piecewise):
+    t = _as_bool_expr(c.then_val)
+    f = _as_bool_expr(c.else_val)
+    return _bool_or(_bool_and(c.cond, t), _bool_and(_bool_not(c.cond), f))
+  raise _SymOverflow
+
+
+def _make_piecewise(cond: Any, t: Any, f: Any) -> Any:
+  c = _as_bool_expr(cond)
+  if c == _BOOL_TRUE:
+    return t
+  if c == _BOOL_FALSE:
+    return f
+  if _sym_equal(t, f):
+    return t
+  return _Piecewise(c, t, f)
+
+
+def _as_rat(x: Any) -> _Rat:
+  if isinstance(x, _Rat):
+    return x
+  if isinstance(x, (_MaxSet, _MinSet, _OpaqueAtom)):
+    return _Rat(_Poly.atom(x))
+  raise _SymOverflow
+
+
+def _sym_add(a: Any, b: Any) -> Any:
+  def core(x: Any, y: Any) -> Any:
+    # Log-domain absorption: u + log(R) = log(exp(u) * R)
+    if isinstance(x, _LogRat) and isinstance(y, _Rat) and y.is_poly():
+      return _LogRat(x.arg * _Rat(_make_exp_poly(y.num, x.base)), x.base)
+    if isinstance(y, _LogRat) and isinstance(x, _Rat) and x.is_poly():
+      return _LogRat(y.arg * _Rat(_make_exp_poly(x.num, y.base)), y.base)
+    if isinstance(x, _LogRat) and isinstance(y, _LogRat) and x.base == y.base:
+      return _LogRat(x.arg * y.arg, x.base)
+    # Tropical distributivity: a + max(b, c) = max(a + b, a + c)
+    if isinstance(x, _MaxSet):
+      return _MaxSet.of(*(_sym_add(t, y) for t in x.terms))
+    if isinstance(y, _MaxSet):
+      return _MaxSet.of(*(_sym_add(x, t) for t in y.terms))
+    if isinstance(x, _MinSet):
+      return _MinSet.of(*(_sym_add(t, y) for t in x.terms))
+    if isinstance(y, _MinSet):
+      return _MinSet.of(*(_sym_add(x, t) for t in y.terms))
+    return _as_rat(x) + _as_rat(y)
+
+  return _lift_binary(core, a, b)
+
+
+def _sym_neg(x: Any) -> Any:
+  def core(v: Any) -> Any:
+    if isinstance(v, _MaxSet):
+      return _MinSet.of(*(_sym_neg(t) for t in v.terms))
+    if isinstance(v, _MinSet):
+      return _MaxSet.of(*(_sym_neg(t) for t in v.terms))
+    if isinstance(v, _LogRat):
+      return _LogRat(_RAT_ONE / v.arg, v.base)
+    return -_as_rat(v)
+
+  return _lift_unary(core, x)
+
+
+def _sym_sub(a: Any, b: Any) -> Any:
+  # Keep `m1 - max(m1, m2)` as a polynomial atom difference (for online LSE / FlashAttention exp cancellation)
+  def core(x: Any, y: Any) -> Any:
+    if isinstance(y, (_MaxSet, _MinSet)) and isinstance(x, (_Rat, _MaxSet, _MinSet)):
+      return _as_rat(x) - _as_rat(y)
+    return _sym_add(x, _sym_neg(y))
+
+  return _lift_binary(core, a, b)
+
+
+def _sym_mul(a: Any, b: Any) -> Any:
+  def core(x: Any, y: Any) -> Any:
+    # Handle log2 scaling: log1p(exp2(diff)) * (1 / ln 2) -> base-2 log
+    if isinstance(x, _LogRat) and x.base == "e" and isinstance(y, _Rat) and y.is_poly() and y.num.is_const():
+      val = float(y.num.const_val())
+      if abs(val - (1.0 / math.log(2.0))) < 1e-7:
+        return _LogRat(x.arg, base="2")
+    if isinstance(y, _LogRat) and y.base == "e" and isinstance(x, _Rat) and x.is_poly() and x.num.is_const():
+      val = float(x.num.const_val())
+      if abs(val - (1.0 / math.log(2.0))) < 1e-7:
+        return _LogRat(y.arg, base="2")
+    return _as_rat(x) * _as_rat(y)
+
+  return _lift_binary(core, a, b)
+
+
+def _sym_div(a: Any, b: Any) -> Any:
+  return _lift_binary(lambda x, y: _as_rat(x) / _as_rat(y), a, b)
+
+
+def _sym_exp(x: Any, base: str = "e") -> Any:
+  def core(v: Any) -> Any:
+    if isinstance(v, _LogRat) and v.base == base:
+      return v.arg
+    r = _as_rat(v)
+    if r.is_poly():
+      return _Rat(_make_exp_poly(r.num, base))
+    return _Rat(_Poly.atom(_OpaqueAtom(f"exp_{base}", (r,))))
+
+  return _lift_unary(core, x)
+
+
+def _sym_log(x: Any, base: str = "e") -> Any:
+  def core(v: Any) -> Any:
+    r = _as_rat(v)
+    return _LogRat(r, base)
+
+  return _lift_unary(core, x)
+
+
+def _sym_log1p(x: Any) -> Any:
+  def core(v: Any) -> Any:
+    return _LogRat(_RAT_ONE + _as_rat(v), "e")
+
+  return _lift_unary(core, x)
+
+
+def _sym_abs(x: Any) -> Any:
+  def core(v: Any) -> Any:
+    if isinstance(v, _LogRat):
+      # log(R) >= 0 iff R >= 1 (on positive reals)
+      return _make_piecewise(_bool_cmp("ge", v.arg, _RAT_ONE), v, _LogRat(_RAT_ONE / v.arg, v.base))
+    r = _as_rat(v)
+    return _make_piecewise(_bool_cmp("ge", r, _RAT_ZERO), r, -r)
+
+  return _lift_unary(core, x)
+
+
+def _sym_max(a: Any, b: Any) -> Any:
+  return _lift_binary(lambda x, y: _MaxSet.of(x, y), a, b)
+
+
+def _sym_min(a: Any, b: Any) -> Any:
+  return _lift_binary(lambda x, y: _MinSet.of(x, y), a, b)
+
+
+def _sym_equal(a: Any, b: Any) -> bool:
+  if type(a) is not type(b):
+    # Allow Rat vs MaxSet/MinSet single atom comparison
+    if isinstance(a, _Rat) and isinstance(b, (_MaxSet, _MinSet)):
+      return _rat_equal(a, _Rat(_Poly.atom(b)))
+    if isinstance(b, _Rat) and isinstance(a, (_MaxSet, _MinSet)):
+      return _rat_equal(_Rat(_Poly.atom(a)), b)
+    return False
+  if isinstance(a, _Rat):
+    return _rat_equal(a, b)
+  if isinstance(a, _LogRat):
+    return a.base == b.base and _rat_equal(a.arg, b.arg)
+  if isinstance(a, _MaxSet):
+    if len(a.terms) != len(b.terms):
+      return False
+    return all(any(_sym_equal(x, y) for y in b.terms) for x in a.terms)
+  if isinstance(a, _MinSet):
+    if len(a.terms) != len(b.terms):
+      return False
+    return all(any(_sym_equal(x, y) for y in b.terms) for x in a.terms)
+  if isinstance(a, _BoolExpr):
+    return a == b
+  if isinstance(a, _Piecewise):
+    return a.cond == b.cond and _sym_equal(a.then_val, b.then_val) and _sym_equal(a.else_val, b.else_val)
+  return a == b
+
+
+# ---- World-splitting equality for Piecewise / Boolean / Total-Order expressions ----
+
+
+def _collect_guards(e: Any, bool_vars: set[str], cmp_vars: set[str], zero_guards: set[Any]) -> None:
+  if isinstance(e, _Piecewise):
+    _collect_bool_vars(e.cond, bool_vars, cmp_vars, zero_guards)
+    _collect_guards(e.then_val, bool_vars, cmp_vars, zero_guards)
+    _collect_guards(e.else_val, bool_vars, cmp_vars, zero_guards)
+  elif isinstance(e, _BoolExpr):
+    _collect_bool_vars(e, bool_vars, cmp_vars, zero_guards)
+  elif isinstance(e, (_MaxSet, _MinSet)):
+    for t in e.terms:
+      _collect_guards(t, bool_vars, cmp_vars, zero_guards)
+  elif isinstance(e, _Rat):
+    for m in (*e.num.terms.keys(), *e.den.terms.keys()):
+      for atom, _ in m:
+        if isinstance(atom, (_MaxSet, _MinSet)):
+          _collect_guards(atom, bool_vars, cmp_vars, zero_guards)
+
+
+def _single_var_name(x: Any) -> str | None:
+  if isinstance(x, _Rat) and x.is_poly() and len(x.num.terms) == 1:
+    (m, c) = next(iter(x.num.terms.items()))
+    if c == 1 and len(m) == 1 and m[0][1] == 1 and isinstance(m[0][0], _SymVar):
+      return m[0][0].name
+  return None
+
+
+def _collect_bool_vars(b: _BoolExpr, bool_vars: set[str], cmp_vars: set[str], zero_guards: set[Any]) -> None:
+  if b.op == "var":
+    bool_vars.add(b.args[0])
+  elif b.op in ("not", "and", "or", "xor"):
+    for a in b.args:
+      _collect_bool_vars(a, bool_vars, cmp_vars, zero_guards)
+  elif b.op in ("lt", "le", "gt", "ge", "eq", "ne"):
+    lhs, rhs = b.args
+    ln, rn = _single_var_name(lhs), _single_var_name(rhs)
+    if ln is not None and rn is not None:
+      cmp_vars.add(ln)
+      cmp_vars.add(rn)
+    elif b.op in ("eq", "ne", "gt", "le") and isinstance(rhs, _Rat) and rhs.is_zero():
+      zero_guards.add(lhs)
+    elif b.op in ("eq", "ne", "lt", "ge") and isinstance(lhs, _Rat) and lhs.is_zero():
+      zero_guards.add(rhs)
+    else:
+      # Also collect single vars inside MaxSet/MinSet comparisons (e.g. max(v1, v2) <= v3)
+      for side in (lhs, rhs):
+        for name in _extract_order_var_names(side):
+          cmp_vars.add(name)
+
+
+def _extract_order_var_names(x: Any) -> set[str]:
+  if (n := _single_var_name(x)) is not None:
+    return {n}
+  if isinstance(x, (_MaxSet, _MinSet)):
+    out: set[str] = set()
+    for t in x.terms:
+      out.update(_extract_order_var_names(t))
+    return out
+  if isinstance(x, _Piecewise):
+    return _extract_order_var_names(x.then_val) | _extract_order_var_names(x.else_val)
+  return set()
+
+
+def _weak_orderings(names: list[str]) -> list[dict[str, int]]:
+  """Generate all total weak orderings (rank maps) over ``names`` (<= 3 vars -> <= 13 worlds)."""
+  n = len(names)
+  if n == 0:
+    return [{}]
+  if n == 1:
+    return [{names[0]: 0}]
+  if n == 2:
+    a, b = names
+    return [{a: 0, b: 1}, {a: 1, b: 0}, {a: 0, b: 0}]
+  if n == 3:
+    a, b, c = names
+    worlds: list[dict[str, int]] = []
+    # All surjections onto {0}, {0,1}, {0,1,2} -> 1 + 6 + 6 = 13 weak orderings
+    for ra in range(3):
+      for rb in range(3):
+        for rc in range(3):
+          used = {ra, rb, rc}
+          if used == set(range(len(used))):
+            worlds.append({a: ra, b: rb, c: rc})
+    return worlds
+  return []
+
+
+def _eval_order_rank(x: Any, ranks: dict[str, int]) -> int | None:
+  if (n := _single_var_name(x)) is not None:
+    return ranks.get(n)
+  if isinstance(x, _MaxSet):
+    rs = [_eval_order_rank(t, ranks) for t in x.terms]
+    return max(rs) if all(r is not None for r in rs) else None  # type: ignore[type-var]
+  if isinstance(x, _MinSet):
+    rs = [_eval_order_rank(t, ranks) for t in x.terms]
+    return min(rs) if all(r is not None for r in rs) else None  # type: ignore[type-var]
+  return None
+
+
+def _eval_bool_in_world(
+  b: _BoolExpr,
+  bvals: dict[str, bool],
+  ranks: dict[str, int],
+  nonzero_mode: bool,
+) -> bool | None:
+  if b.op == "const":
+    return bool(b.args[0])
+  if b.op == "var":
+    return bvals.get(b.args[0])
+  if b.op == "not":
+    v = _eval_bool_in_world(b.args[0], bvals, ranks, nonzero_mode)
+    return None if v is None else (not v)
+  if b.op == "and":
+    v0 = _eval_bool_in_world(b.args[0], bvals, ranks, nonzero_mode)
+    if v0 is False:
+      return False
+    v1 = _eval_bool_in_world(b.args[1], bvals, ranks, nonzero_mode)
+    if v1 is False:
+      return False
+    return True if (v0 is True and v1 is True) else None
+  if b.op == "or":
+    v0 = _eval_bool_in_world(b.args[0], bvals, ranks, nonzero_mode)
+    if v0 is True:
+      return True
+    v1 = _eval_bool_in_world(b.args[1], bvals, ranks, nonzero_mode)
+    if v1 is True:
+      return True
+    return False if (v0 is False and v1 is False) else None
+  if b.op == "xor":
+    v0 = _eval_bool_in_world(b.args[0], bvals, ranks, nonzero_mode)
+    v1 = _eval_bool_in_world(b.args[1], bvals, ranks, nonzero_mode)
+    return None if (v0 is None or v1 is None) else (v0 != v1)
+  if b.op in ("lt", "le", "gt", "ge", "eq", "ne"):
+    lhs, rhs = b.args
+    rl, rr = _eval_order_rank(lhs, ranks), _eval_order_rank(rhs, ranks)
+    if rl is not None and rr is not None:
+      return {"lt": rl < rr, "le": rl <= rr, "gt": rl > rr, "ge": rl >= rr, "eq": rl == rr, "ne": rl != rr}[b.op]
+    # Generic positive-count guard (e.g. Welford `n1 + n2 == 0` / `n1 + n2 > 0`)
+    if nonzero_mode and isinstance(rhs, _Rat) and rhs.is_zero() and isinstance(lhs, _Rat) and lhs.is_poly():
+      if all(c > 0 for c in lhs.num.terms.values()):
+        if b.op == "eq":
+          return False
+        if b.op in ("ne", "gt"):
+          return True
+        if b.op in ("le", "lt"):
+          return False
+    if nonzero_mode and isinstance(lhs, _Rat) and lhs.is_zero() and isinstance(rhs, _Rat) and rhs.is_poly():
+      if all(c > 0 for c in rhs.num.terms.values()):
+        if b.op == "eq":
+          return False
+        if b.op in ("ne", "lt"):
+          return True
+        if b.op in ("ge", "gt"):
+          return False
+  return None
+
+
+def _simplify_in_world(e: Any, bvals: dict[str, bool], ranks: dict[str, int], nonzero_mode: bool) -> Any:
+  if isinstance(e, _Piecewise):
+    c = _eval_bool_in_world(e.cond, bvals, ranks, nonzero_mode)
+    if c is True:
+      return _simplify_in_world(e.then_val, bvals, ranks, nonzero_mode)
+    if c is False:
+      return _simplify_in_world(e.else_val, bvals, ranks, nonzero_mode)
+    return _make_piecewise(
+      e.cond,
+      _simplify_in_world(e.then_val, bvals, ranks, nonzero_mode),
+      _simplify_in_world(e.else_val, bvals, ranks, nonzero_mode),
+    )
+  if isinstance(e, _BoolExpr):
+    v = _eval_bool_in_world(e, bvals, ranks, nonzero_mode)
+    if v is not None:
+      return _BOOL_TRUE if v else _BOOL_FALSE
+    return e
+  if isinstance(e, _MaxSet) and ranks:
+    rs = [(t, _eval_order_rank(t, ranks)) for t in e.terms]
+    if all(r is not None for _, r in rs):
+      best_r = max(r for _, r in rs)  # type: ignore[type-var]
+      winners = [t for t, r in rs if r == best_r]
+      # Under a strict winner, collapse to that single variable; on ties, pick canonical min name
+      return winners[0] if len(winners) == 1 else _MaxSet.of(*winners)
+  if isinstance(e, _MinSet) and ranks:
+    rs = [(t, _eval_order_rank(t, ranks)) for t in e.terms]
+    if all(r is not None for _, r in rs):
+      best_r = min(r for _, r in rs)  # type: ignore[type-var]
+      winners = [t for t, r in rs if r == best_r]
+      return winners[0] if len(winners) == 1 else _MinSet.of(*winners)
+  return e
+
+
+def _sym_equiv_all_worlds(lhs_list: list[Any], rhs_list: list[Any]) -> tuple[bool, bool]:
+  """Check exact equivalence of ``lhs_list`` and ``rhs_list`` across all guard worlds.
+
+  Returns ``(proven, used_nonzero_guard)``.
+  """
+  if all(_sym_equal(a, b) for a, b in zip(lhs_list, rhs_list, strict=True)):
+    return True, False
+  bool_vars: set[str] = set()
+  cmp_vars: set[str] = set()
+  zero_guards: set[Any] = set()
+  for x in (*lhs_list, *rhs_list):
+    _collect_guards(x, bool_vars, cmp_vars, zero_guards)
+  if len(bool_vars) > 4 or len(cmp_vars) > 3:
+    return False, False
+  b_names = sorted(bool_vars)
+  c_names = sorted(cmp_vars)
+  b_worlds = [dict(zip(b_names, bits, strict=True)) for bits in itertools.product((False, True), repeat=len(b_names))]
+  c_worlds = _weak_orderings(c_names)
+  if len(b_worlds) * len(c_worlds) > 128:
+    return False, False
+
+  for nonzero_mode in (False, True) if zero_guards else (False,):
+    ok = True
+    for bw in b_worlds:
+      for cw in c_worlds:
+        for a, b in zip(lhs_list, rhs_list, strict=True):
+          sa = _simplify_in_world(a, bw, cw, nonzero_mode)
+          sb = _simplify_in_world(b, bw, cw, nonzero_mode)
+          if not _sym_equal(sa, sb):
+            # In ties (cw gives equal rank to v1 and v2), allow equal-ranked vars to equate
+            if cw and _equal_under_ties(sa, sb, cw):
+              continue
+            ok = False
+            break
+        if not ok:
+          break
+      if not ok:
+        break
+    if ok:
+      return True, nonzero_mode
+  return False, False
+
+
+def _equal_under_ties(a: Any, b: Any, ranks: dict[str, int]) -> bool:
+  ra, rb = _eval_order_rank(a, ranks), _eval_order_rank(b, ranks)
+  return ra is not None and rb is not None and ra == rb
+
+
+# ---------------------------------------------------------------------------
+# IR expression -> Symbolic evaluator (pure scalar + block interpreter)
+# ---------------------------------------------------------------------------
+
+
+def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
+  if isinstance(e, ir.Var):
+    if e.uid not in env:
+      raise _SymOverflow
+    return env[e.uid]
+  if isinstance(e, ir.Const):
+    if e.type is Bool or isinstance(e.value, bool):
+      return _BOOL_TRUE if bool(e.value) else _BOOL_FALSE
+    return _Rat(_Poly.const(e.value))
+  if isinstance(e, ir.Cast):
+    v = _eval_ir_expr_sym(e.arg, env)
+    if e.type is Bool and isinstance(v, _Rat) and v.is_poly() and v.num.is_const():
+      return _BOOL_TRUE if v.num.const_val() != 0 else _BOOL_FALSE
+    return v
+  if isinstance(e, ir.Prim):
+    op = e.op
+    # Short-circuit constant boolean select/and/or before evaluating dead branches
+    if op == "select":
+      cond = _as_bool_expr(_eval_ir_expr_sym(e.args[0], env))
+      if cond == _BOOL_TRUE:
+        return _eval_ir_expr_sym(e.args[1], env)
+      if cond == _BOOL_FALSE:
+        return _eval_ir_expr_sym(e.args[2], env)
+      return _make_piecewise(cond, _eval_ir_expr_sym(e.args[1], env), _eval_ir_expr_sym(e.args[2], env))
+    if op == "and":
+      a0 = _eval_ir_expr_sym(e.args[0], env)
+      if a0 == _BOOL_FALSE:
+        return _BOOL_FALSE
+      a1 = _eval_ir_expr_sym(e.args[1], env)
+      if isinstance(a0, _BoolExpr) and isinstance(a1, _BoolExpr):
+        return _bool_and(a0, a1)
+      return _Rat(_Poly.atom(_OpaqueAtom("bitand", (a0, a1))))
+    if op == "or":
+      a0 = _eval_ir_expr_sym(e.args[0], env)
+      if a0 == _BOOL_TRUE:
+        return _BOOL_TRUE
+      a1 = _eval_ir_expr_sym(e.args[1], env)
+      if isinstance(a0, _BoolExpr) and isinstance(a1, _BoolExpr):
+        return _bool_or(a0, a1)
+      return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1))))
+    args = [_eval_ir_expr_sym(a, env) for a in e.args]
+    if op == "add":
+      return _sym_add(args[0], args[1])
+    if op == "sub":
+      return _sym_sub(args[0], args[1])
+    if op == "mul":
+      return _sym_mul(args[0], args[1])
+    if op == "div":
+      return _sym_div(args[0], args[1])
+    if op == "neg":
+      return _sym_neg(args[0])
+    if op == "pos":
+      return args[0]
+    if op == "exp":
+      return _sym_exp(args[0], "e")
+    if op == "exp2":
+      return _sym_exp(args[0], "2")
+    if op == "log":
+      return _sym_log(args[0], "e")
+    if op == "log2":
+      return _sym_log(args[0], "2")
+    if op == "log1p":
+      return _sym_log1p(args[0])
+    if op == "abs":
+      return _sym_abs(args[0])
+    if op == "max":
+      # When comparing scalar expressions inside logaddexp-style formulas, `select(a>=b, a, b)`
+      # is already emitted by prims._logaddexp; MaxSet preserves tropical distributivity for Kadane & LSE!
+      return _sym_max(args[0], args[1])
+    if op == "min":
+      return _sym_min(args[0], args[1])
+    if op == "pow":
+      base, exp = args
+      if isinstance(exp, _Rat) and exp.is_poly() and exp.num.is_const():
+        ev = exp.num.const_val()
+        if ev == 2:
+          return _sym_mul(base, base)
+        if ev == 3:
+          return _sym_mul(_sym_mul(base, base), base)
+        if ev == 1:
+          return base
+        if ev == 0:
+          return _RAT_ONE
+      raise _SymOverflow
+    if op in ("lt", "le", "gt", "ge", "eq", "ne"):
+      return _lift_binary(lambda x, y: _bool_cmp(op, x, y), args[0], args[1])
+    if op in ("and", "bitand"):
+      if isinstance(args[0], _BoolExpr) and isinstance(args[1], _BoolExpr):
+        return _bool_and(args[0], args[1])
+      return _Rat(_Poly.atom(_OpaqueAtom("bitand", tuple(args))))
+    if op in ("or", "bitor"):
+      if isinstance(args[0], _BoolExpr) and isinstance(args[1], _BoolExpr):
+        return _bool_or(args[0], args[1])
+      return _Rat(_Poly.atom(_OpaqueAtom("bitor", tuple(args))))
+    if op in ("xor", "bitxor"):
+      if isinstance(args[0], _BoolExpr) and isinstance(args[1], _BoolExpr):
+        return _bool_xor(args[0], args[1])
+      return _Rat(_Poly.atom(_OpaqueAtom("bitxor", tuple(args))))
+    if op == "not":
+      if isinstance(args[0], _BoolExpr):
+        return _bool_not(args[0])
+      raise _SymOverflow
+    if op == "select":
+      cond, t, f = args
+      if isinstance(cond, _BoolExpr):
+        return _make_piecewise(cond, t, f)
+      raise _SymOverflow
+    if op in ("isinf", "isnan"):
+      # Finite real-arithmetic algebraic equivalence
+      return _BOOL_FALSE
+    if op == "isfinite":
+      return _BOOL_TRUE
+    if op == "copysign":
+      raise _SymOverflow
+  raise _SymOverflow
+
+
+def _eval_ir_block_sym(block: list[ir.Stmt], env: dict[int, Any], out_exprs: list[ir.Expr]) -> list[Any]:
+  """Symbolically evaluate a pure scalar IR block (Assign + pure If) to canonical expressions."""
+  cur = dict(env)
+
+  def run(stmts: list[ir.Stmt], state: dict[int, Any]) -> dict[int, Any]:
+    for s in stmts:
+      if isinstance(s, ir.Assign):
+        state[s.var.uid] = _eval_ir_expr_sym(s.value, state)
+      elif isinstance(s, ir.If):
+        cond = _as_bool_expr(_eval_ir_expr_sym(s.cond, state))
+        if cond == _BOOL_TRUE:
+          state = run(s.then, state)
+        elif cond == _BOOL_FALSE:
+          state = run(s.orelse, state)
+        else:
+          s_then = run(s.then, dict(state))
+          s_else = run(s.orelse, dict(state))
+          all_keys = set(s_then) | set(s_else)
+          merged: dict[int, Any] = {}
+          for k in all_keys:
+            if k in s_then and k in s_else:
+              merged[k] = _make_piecewise(cond, s_then[k], s_else[k])
+            elif k in s_then:
+              merged[k] = s_then[k]
+            else:
+              merged[k] = s_else[k]
+          state = merged
+      elif isinstance(s, (ir.Comment, ir.Check)):
+        continue
+      else:
+        raise _SymOverflow
+    return state
+
+  final = run(block, cur)
+  return [_eval_ir_expr_sym(e, final) for e in out_exprs]
+
+
+# ---------------------------------------------------------------------------
+# Fast deterministic concrete pre-probe (refutes non-associativity in <0.1 ms)
+# ---------------------------------------------------------------------------
+
+
+def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any]) -> Any:
+  if isinstance(e, ir.Var):
+    return env[e.uid]
+  if isinstance(e, ir.Const):
+    if e.type is Bool:
+      return bool(e.value)
+    return float(e.value) if e.type.kind == "f" else int(e.value)
+  if isinstance(e, ir.Cast):
+    v = _eval_ir_expr_concrete(e.arg, env)
+    if e.type is Bool:
+      return bool(v)
+    return float(v) if e.type.kind == "f" else int(v)
+  if isinstance(e, ir.Prim):
+    op = e.op
+    a = [_eval_ir_expr_concrete(x, env) for x in e.args]
+    if op == "add":
+      return a[0] + a[1]
+    if op == "sub":
+      return a[0] - a[1]
+    if op == "mul":
+      return a[0] * a[1]
+    if op == "div":
+      if a[1] == 0:
+        return math.nan
+      return a[0] / a[1]
+    if op == "floordiv":
+      if a[1] == 0:
+        return 0
+      return a[0] // a[1]
+    if op == "mod":
+      if a[1] == 0:
+        return 0
+      return a[0] % a[1]
+    if op == "pow":
+      return a[0] ** a[1]
+    if op == "neg":
+      return -a[0]
+    if op == "pos":
+      return +a[0]
+    if op == "abs":
+      return abs(a[0])
+    if op == "exp":
+      return math.exp(min(max(float(a[0]), -500.0), 500.0))
+    if op == "exp2":
+      return 2.0 ** min(max(float(a[0]), -500.0), 500.0)
+    if op == "log":
+      return math.log(float(a[0])) if a[0] > 0 else math.nan
+    if op == "log2":
+      return math.log2(float(a[0])) if a[0] > 0 else math.nan
+    if op == "log1p":
+      return math.log1p(float(a[0])) if a[0] > -1 else math.nan
+    if op == "sqrt":
+      return math.sqrt(float(a[0])) if a[0] >= 0 else math.nan
+    if op == "sin":
+      return math.sin(float(a[0]))
+    if op == "cos":
+      return math.cos(float(a[0]))
+    if op == "tanh":
+      return math.tanh(float(a[0]))
+    if op == "max":
+      return a[0] if a[0] >= a[1] else a[1]
+    if op == "min":
+      return a[0] if a[0] <= a[1] else a[1]
+    if op == "lt":
+      return a[0] < a[1]
+    if op == "le":
+      return a[0] <= a[1]
+    if op == "gt":
+      return a[0] > a[1]
+    if op == "ge":
+      return a[0] >= a[1]
+    if op == "eq":
+      return a[0] == a[1]
+    if op == "ne":
+      return a[0] != a[1]
+    if op == "and":
+      return bool(a[0]) and bool(a[1])
+    if op == "or":
+      return bool(a[0]) or bool(a[1])
+    if op == "not":
+      return not bool(a[0])
+    if op == "bitand":
+      return int(a[0]) & int(a[1])
+    if op == "bitor":
+      return int(a[0]) | int(a[1])
+    if op == "bitxor":
+      return int(a[0]) ^ int(a[1])
+    if op == "select":
+      return a[1] if a[0] else a[2]
+    if op == "isinf":
+      return math.isinf(float(a[0]))
+    if op == "isnan":
+      return math.isnan(float(a[0]))
+    if op == "isfinite":
+      return math.isfinite(float(a[0]))
+  raise ValueError(f"unsupported concrete op {e}")
+
+
+def _eval_ir_block_concrete(block: list[ir.Stmt], env: dict[int, Any], out_exprs: list[ir.Expr]) -> list[Any]:
+  cur = dict(env)
+
+  def run(stmts: list[ir.Stmt], state: dict[int, Any]) -> dict[int, Any]:
+    for s in stmts:
+      if isinstance(s, ir.Assign):
+        state[s.var.uid] = _eval_ir_expr_concrete(s.value, state)
+      elif isinstance(s, ir.If):
+        c = _eval_ir_expr_concrete(s.cond, state)
+        state = run(s.then if c else s.orelse, state)
+      elif isinstance(s, (ir.Comment, ir.Check)):
+        continue
+      else:
+        raise ValueError("impure statement")
+    return state
+
+  final = run(block, cur)
+  return [_eval_ir_expr_concrete(e, final) for e in out_exprs]
+
+
+def _concrete_close(a: Any, b: Any, tol: float = 1e-6) -> bool:
+  if isinstance(a, bool) or isinstance(b, bool):
+    return bool(a) is bool(b)
+  if isinstance(a, int) and isinstance(b, int):
+    return a == b
+  fa, fb = float(a), float(b)
+  if math.isnan(fa) or math.isnan(fb):
+    return False
+  if math.isinf(fa) or math.isinf(fb):
+    return fa == fb
+  return abs(fa - fb) <= tol * max(1.0, abs(fa), abs(fb))
+
+
+def _sample_state_triples(types: list[ScalarType]) -> list[tuple[list[Any], list[Any], list[Any]]]:
+  """Deterministic well-conditioned + tie + boolean test triples for fast refutation."""
+  # Keep values positive & moderate so Welford counts / exp / log stay well-defined
+  f_triples = [
+    (1.25, 2.5, 0.75),
+    (0.5, 3.0, 1.5),
+    (2.0, 2.0, 2.0),  # tie test (catches buggy tie-breakers!)
+    (3.5, 1.25, 2.75),
+    (1.0, 0.25, 4.0),
+  ]
+  i_triples = [
+    (2, 5, 3),
+    (7, 1, 4),
+    (3, 3, 3),
+    (1, 6, 2),
+    (4, 2, 5),
+  ]
+  b_triples = [
+    (True, True, True),
+    (False, True, True),
+    (True, False, True),
+    (True, True, False),
+    (False, False, True),
+  ]
+  out: list[tuple[list[Any], list[Any], list[Any]]] = []
+  for t_idx in range(len(f_triples)):
+    x: list[Any] = []
+    y: list[Any] = []
+    z: list[Any] = []
+    for f_idx, tp in enumerate(types):
+      if tp is Bool:
+        a, b, c = b_triples[(t_idx + f_idx) % len(b_triples)]
+      elif tp.kind == "f":
+        base_a, base_b, base_c = f_triples[(t_idx + f_idx) % len(f_triples)]
+        # Offset distinct fields slightly so multi-field bugs don't cancel accidentally
+        off = 0.13 * f_idx if t_idx != 2 else 0.0
+        a, b, c = base_a + off, base_b + 0.5 * off, base_c + 0.25 * off
+      else:
+        base_a, base_b, base_c = i_triples[(t_idx + f_idx) % len(i_triples)]
+        a, b, c = base_a + f_idx, base_b + f_idx, base_c + f_idx
+      x.append(a)
+      y.append(b)
+      z.append(c)
+    out.append((x, y, z))
+  return out
+
+
+def _preprobe_combiner(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+) -> tuple[dict[str, Any] | None, bool, bool]:
+  """Run fast concrete checks on a combiner.
+
+  Returns ``(counterexample_or_None, maybe_commutative, maybe_idempotent)``.
+  """
+  types = [v.type for v in left_vars]
+  triples = _sample_state_triples(types)
+  maybe_comm = True
+  maybe_idem = True
+  try:
+    for x, y, z in triples:
+      env_xy = {v.uid: val for v, val in zip(left_vars, x, strict=True)}
+      env_xy.update({v.uid: val for v, val in zip(right_vars, y, strict=True)})
+      xy = _eval_ir_block_concrete(block, env_xy, out_exprs)
+
+      env_yz = {v.uid: val for v, val in zip(left_vars, y, strict=True)}
+      env_yz.update({v.uid: val for v, val in zip(right_vars, z, strict=True)})
+      yz = _eval_ir_block_concrete(block, env_yz, out_exprs)
+
+      env_l = {v.uid: val for v, val in zip(left_vars, xy, strict=True)}
+      env_l.update({v.uid: val for v, val in zip(right_vars, z, strict=True)})
+      lhs = _eval_ir_block_concrete(block, env_l, out_exprs)
+
+      env_r = {v.uid: val for v, val in zip(left_vars, x, strict=True)}
+      env_r.update({v.uid: val for v, val in zip(right_vars, yz, strict=True)})
+      rhs = _eval_ir_block_concrete(block, env_r, out_exprs)
+
+      if not all(_concrete_close(a, b) for a, b in zip(lhs, rhs, strict=True)):
+        return (
+          {
+            "a": tuple(x) if len(x) > 1 else x[0],
+            "b": tuple(y) if len(y) > 1 else y[0],
+            "c": tuple(z) if len(z) > 1 else z[0],
+            "left": tuple(lhs) if len(lhs) > 1 else lhs[0],
+            "right": tuple(rhs) if len(rhs) > 1 else rhs[0],
+          },
+          False,
+          False,
+        )
+      if maybe_comm:
+        env_yx = {v.uid: val for v, val in zip(left_vars, y, strict=True)}
+        env_yx.update({v.uid: val for v, val in zip(right_vars, x, strict=True)})
+        yx = _eval_ir_block_concrete(block, env_yx, out_exprs)
+        if not all(_concrete_close(a, b) for a, b in zip(xy, yx, strict=True)):
+          maybe_comm = False
+      if maybe_idem:
+        env_xx = {v.uid: val for v, val in zip(left_vars, x, strict=True)}
+        env_xx.update({v.uid: val for v, val in zip(right_vars, x, strict=True)})
+        xx = _eval_ir_block_concrete(block, env_xx, out_exprs)
+        if not all(_concrete_close(a, b) for a, b in zip(xx, x, strict=True)):
+          maybe_idem = False
+  except Exception:  # noqa: BLE001
+    # If concrete eval hits an unsupported op or domain edge, defer to symbolic prover
+    return None, True, True
+  return None, maybe_comm, maybe_idem
+
+
+# ---------------------------------------------------------------------------
+# Combiner IR analyzer (dependency partitioning + symbolic proof + identity)
+# ---------------------------------------------------------------------------
+
+
+def _block_is_pure_scalar(block: list[ir.Stmt]) -> tuple[bool, str | None]:
+  for s in ir.walk_stmts(block):
+    if isinstance(s, (ir.Assign, ir.If, ir.Comment, ir.Check)):
+      if isinstance(s, ir.Assign):
+        if isinstance(s.var.type, ir.BufType):
+          return False, "combiner allocates or mutates a buffer"
+        if not is_pure_expr(s.value):
+          return False, "combiner contains impure expression"
+      elif isinstance(s, ir.If) and not is_pure_expr(s.cond):
+        return False, "combiner condition is impure"
+    else:
+      return False, f"combiner contains unsupported statement {type(s).__name__}"
+  return True, None
+
+
+def _field_dependencies(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+) -> list[set[int]]:
+  """For each output field ``i``, return the set of state field indices it depends on."""
+  var_to_field: dict[int, set[int]] = {}
+  for idx, (lv, rv) in enumerate(zip(left_vars, right_vars, strict=True)):
+    var_to_field[lv.uid] = {idx}
+    var_to_field[rv.uid] = {idx}
+
+  def expr_deps(e: ir.Expr, env: dict[int, set[int]]) -> set[int]:
+    deps: set[int] = set()
+    for v in ir.walk_expr(e):
+      if isinstance(v, ir.Var) and v.uid in env:
+        deps.update(env[v.uid])
+    return deps
+
+  def walk(stmts: list[ir.Stmt], env: dict[int, set[int]], cond_deps: set[int]) -> None:
+    for s in stmts:
+      if isinstance(s, ir.Assign):
+        env[s.var.uid] = cond_deps | expr_deps(s.value, env)
+      elif isinstance(s, ir.If):
+        cdeps = cond_deps | expr_deps(s.cond, env)
+        e1, e2 = dict(env), dict(env)
+        walk(s.then, e1, cdeps)
+        walk(s.orelse, e2, cdeps)
+        for k in set(e1) | set(e2):
+          env[k] = e1.get(k, set()) | e2.get(k, set())
+
+  walk(block, var_to_field, set())
+  return [expr_deps(e, var_to_field) for e in out_exprs]
+
+
+def _partition_coupled_groups(deps: list[set[int]]) -> list[tuple[int, ...]]:
+  """Partition fields into independent connected components of their dependency graph."""
+  n = len(deps)
+  parent = list(range(n))
+
+  def find(x: int) -> int:
+    while parent[x] != x:
+      parent[x] = parent[parent[x]]
+      x = parent[x]
+    return x
+
+  def union(a: int, b: int) -> None:
+    ra, rb = find(a), find(b)
+    if ra != rb:
+      parent[rb] = ra
+
+  for i, ds in enumerate(deps):
+    for j in ds:
+      if 0 <= j < n:
+        union(i, j)
+
+  groups: dict[int, list[int]] = defaultdict(list)
+  for i in range(n):
+    groups[find(i)].append(i)
+  return [tuple(idxs) for _, idxs in sorted(groups.items(), key=lambda kv: kv[1][0])]
+
+
+def _classify_single_primitive(
+  block: list[ir.Stmt],
+  lv: ir.Var,
+  rv: ir.Var,
+  out_expr: ir.Expr,
+) -> tuple[str | None, Exactness]:
+  """Fast path for a single associative primitive ``op(a, b)`` (inlining local Assigns)."""
+  defs: dict[int, ir.Expr] = {}
+  for s in block:
+    if isinstance(s, ir.Assign):
+      defs[s.var.uid] = s.value
+    elif isinstance(s, (ir.Comment, ir.Check)):
+      continue
+    else:
+      return None, Exactness.EXACT
+
+  def _resolve(e: ir.Expr) -> ir.Expr:
+    seen: set[int] = set()
+    while True:
+      if isinstance(e, ir.Cast):
+        e = e.arg
+      elif isinstance(e, ir.Var) and e.uid in defs and e.uid not in seen:
+        seen.add(e.uid)
+        e = defs[e.uid]
+      else:
+        return e
+
+  core = _resolve(out_expr)
+  if isinstance(core, ir.Prim) and core.op in ops.ASSOCIATIVE and len(core.args) == 2:
+    a0 = _resolve(core.args[0])
+    a1 = _resolve(core.args[1])
+    if isinstance(a0, ir.Var) and isinstance(a1, ir.Var) and {a0.uid, a1.uid} == {lv.uid, rv.uid}:
+      ex = Exactness.FP_REASSOC if (lv.type.kind == "f" and core.op in ("add", "mul")) else Exactness.EXACT
+      return core.op, ex
+  return None, Exactness.EXACT
+
+
+_PRIM_IDENTITIES: dict[str, Any] = {
+  "add": 0,
+  "mul": 1,
+  "and": True,
+  "or": False,
+  "bitor": 0,
+  "bitxor": 0,
+  "bitand": -1,
+}
+
+
+def _prim_identity(op: str, tp: ScalarType) -> Any:
+  if op == "min":
+    return float("inf") if tp.kind == "f" else None
+  if op == "max":
+    return float("-inf") if tp.kind == "f" else None
+  val = _PRIM_IDENTITIES.get(op)
+  if val is not None and tp.kind == "f":
+    return float(val)
+  return val
+
+
+def _synthesize_identity(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  canonical_op: str | None,
+) -> tuple[Any, ...] | None:
+  """Attempt to synthesize a two-sided identity element ``e`` with ``F(e, x) == x == F(x, e)``."""
+  k = len(left_vars)
+  if k == 1 and canonical_op in ops.ASSOCIATIVE:
+    ident = _prim_identity(canonical_op, left_vars[0].type)
+    return (ident,) if ident is not None else None
+  if k == 1 and canonical_op in ("logaddexp", "logaddexp2"):
+    return (float("-inf"),)
+
+  # Candidate per-field units for symbolic + concrete identity verification
+  cand_per_field: list[list[Any]] = []
+  for v in left_vars:
+    if v.type is Bool:
+      cand_per_field.append([False, True])
+    elif v.type.kind == "f":
+      cand_per_field.append([0.0, 1.0])
+    else:
+      cand_per_field.append([0, 1])
+
+  if k > 4:
+    return None
+
+  # First filter by concrete evaluation on 2 test points, then confirm symbolically!
+  test_xs = _sample_state_triples([v.type for v in left_vars])[:2]
+  for cand in itertools.product(*cand_per_field):
+    ok_concrete = True
+    try:
+      for x, _, _ in test_xs:
+        env_l = {v.uid: c for v, c in zip(left_vars, cand, strict=True)}
+        env_l.update({v.uid: xv for v, xv in zip(right_vars, x, strict=True)})
+        res_l = _eval_ir_block_concrete(block, env_l, out_exprs)
+
+        env_r = {v.uid: xv for v, xv in zip(left_vars, x, strict=True)}
+        env_r.update({v.uid: c for v, c in zip(right_vars, cand, strict=True)})
+        res_r = _eval_ir_block_concrete(block, env_r, out_exprs)
+
+        if not (
+          all(_concrete_close(a, b) for a, b in zip(res_l, x, strict=True))
+          and all(_concrete_close(a, b) for a, b in zip(res_r, x, strict=True))
+        ):
+          ok_concrete = False
+          break
+    except Exception:  # noqa: BLE001
+      ok_concrete = False
+    if not ok_concrete:
+      continue
+
+    # Confirm symbolically
+    try:
+      sym_x = [
+        _BoolExpr("var", (f"x_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}")))
+        for i, v in enumerate(left_vars)
+      ]
+      sym_e = [(_BOOL_TRUE if c else _BOOL_FALSE) if isinstance(c, bool) else _Rat(_Poly.const(c)) for c in cand]
+      env_l = {v.uid: val for v, val in zip(left_vars, sym_e, strict=True)}
+      env_l.update({v.uid: val for v, val in zip(right_vars, sym_x, strict=True)})
+      res_l = _eval_ir_block_sym(block, env_l, out_exprs)
+
+      env_r = {v.uid: val for v, val in zip(left_vars, sym_x, strict=True)}
+      env_r.update({v.uid: val for v, val in zip(right_vars, sym_e, strict=True)})
+      res_r = _eval_ir_block_sym(block, env_r, out_exprs)
+
+      ok_l, _ = _sym_equiv_all_worlds(res_l, sym_x)
+      ok_r, _ = _sym_equiv_all_worlds(res_r, sym_x)
+      if ok_l and ok_r:
+        return tuple(cand)
+    except _SymOverflow:
+      continue
+  return None
+
+
+def _classify_group_kind(
+  leaf_paths: tuple[str, ...],
+  left_vars: list[ir.Var],
+  deps: list[set[int]],
+  sym_ab: list[Any],
+  commutative: bool,
+  block: list[ir.Stmt],
+  out_exprs: list[ir.Expr],
+) -> tuple[str, tuple[str, ...], tuple[str, ...], str | None, Exactness, StabilityFacts]:
+  """Classify a proven-associative coupled group into its mathematical structure & exactness."""
+  all_exprs = [s.value for s in ir.walk_stmts(block) if isinstance(s, ir.Assign)] + list(out_exprs)
+  ops_used = {e.op for expr in all_exprs for e in ir.walk_expr(expr) if isinstance(e, ir.Prim)}
+  has_float = any(v.type.kind == "f" for v in left_vars)
+  has_exp = bool(ops_used & {"exp", "exp2", "log", "log2", "log1p"})
+  has_cmp = bool(ops_used & {"lt", "le", "gt", "ge", "eq", "ne", "select"})
+  has_div = "div" in ops_used
+  div_guarded = has_div and has_cmp
+
+  # Detect canonical logaddexp / logaddexp2 on a single scalar
+  canonical_op: str | None = "structured"
+  shift_invariant = False
+  if len(sym_ab) == 1 and isinstance(sym_ab[0], _LogRat):
+    lr = sym_ab[0]
+    a_var = _SymVar("a_0")
+    b_var = _SymVar("b_0")
+    target = _Rat(_make_exp_poly(_Poly.atom(a_var), lr.base) + _make_exp_poly(_Poly.atom(b_var), lr.base))
+    if _rat_equal(lr.arg, target):
+      canonical_op = "logaddexp" if lr.base == "e" else "logaddexp2"
+      shift_invariant = True
+
+  # Control vs payload field split: control fields depend ONLY on themselves
+  control_idxs = [i for i, ds in enumerate(deps) if ds == {i}]
+  payload_idxs = [i for i in range(len(leaf_paths)) if i not in control_idxs]
+  control_paths = tuple(leaf_paths[i] for i in control_idxs)
+  payload_paths = tuple(leaf_paths[i] for i in payload_idxs)
+
+  # Identify specialized algebraic structure
+  kind = "monoid"
+  if control_idxs and payload_idxs:
+    if any(left_vars[i].type is Bool for i in control_idxs):
+      kind = "masked_monoid"
+    elif has_exp:
+      kind = "rescaled_monoid"
+      shift_invariant = True
+    elif has_cmp and not (ops_used & {"add", "mul", "div"}):
+      kind = "witnessed_monoid"
+    elif not commutative:
+      kind = "semidirect"
+  elif has_exp and shift_invariant:
+    kind = "rescaled_monoid"
+
+  # Determine exactness
+  if has_exp:
+    exactness = Exactness.FP_RESCALED
+  elif has_float:
+    if not (ops_used & {"add", "sub", "mul", "div", "pow"}):
+      # Pure min/max/select/comparisons over floats -> bit-exact under regrouping!
+      exactness = Exactness.EXACT
+    else:
+      exactness = Exactness.FP_REASSOC
+  else:
+    exactness = Exactness.EXACT
+
+  stability = StabilityFacts(
+    shift_invariant=shift_invariant,
+    needs_wide_accumulator=any(v.type is Float32 for v in left_vars) and ("add" in ops_used or has_exp),
+    division_guarded=div_guarded,
+  )
+  return kind, control_paths, payload_paths, canonical_op, exactness, stability
+
+
+def analyze_combiner_ir(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  *,
+  leaf_paths: tuple[str, ...] | None = None,
+  pointwise_axes: tuple[int, ...] = (),
+  core_axes: tuple[int, ...] = (),
+) -> tuple[CoupledGroupLaw, ...]:
+  """Analyze a binary combiner ``(left_vars, right_vars) -> out_exprs`` in IR.
+
+  Partitions the state into independent coupled field groups and proves
+  associativity, commutativity, idempotency, identity, and exactness per group.
+  """
+  k = len(left_vars)
+  assert len(right_vars) == k and len(out_exprs) == k
+  paths = leaf_paths if leaf_paths is not None else tuple(v.name for v in left_vars)
+
+  pure, impure_reason = _block_is_pure_scalar(block)
+  if not pure:
+    return (
+      CoupledGroupLaw(
+        leaf_paths=paths,
+        kind="opaque",
+        associative=False,
+        commutative=False,
+        idempotent=False,
+        exactness=Exactness.APPROX,
+        pointwise_axes=pointwise_axes,
+        core_axes=core_axes,
+        reason=impure_reason,
+      ),
+    )
+
+  deps = _field_dependencies(block, left_vars, right_vars, out_exprs)
+  groups = _partition_coupled_groups(deps)
+  laws: list[CoupledGroupLaw] = []
+
+  for grp in groups:
+    g_paths = tuple(paths[i] for i in grp)
+    g_left = [left_vars[i] for i in grp]
+    g_right = [right_vars[i] for i in grp]
+    g_outs = [out_exprs[i] for i in grp]
+    # Live-slice `block` to statements needed by this coupled group (including nested If defs/uses)
+    g_live: set[int] = {v.uid for e in g_outs for v in ir.walk_expr(e) if isinstance(v, ir.Var)}
+    g_block: list[ir.Stmt] = []
+    for st in reversed(block):
+      defs_in_st = {v.uid for sub in ir.walk_stmts([st]) for v in ir.stmt_defs(sub)}
+      if defs_in_st & g_live:
+        g_block.append(st)
+        for sub in ir.walk_stmts([st]):
+          for ex in ir.stmt_exprs(sub):
+            for v in ir.walk_expr(ex):
+              if isinstance(v, ir.Var):
+                g_live.add(v.uid)
+    g_block.reverse()
+    idx_map = {old_i: new_i for new_i, old_i in enumerate(grp)}
+    g_deps = [{idx_map[j] for j in deps[old_i] if j in idx_map} for old_i in grp]
+
+    # Fast path: single built-in associative primitive
+    if len(grp) == 1:
+      prim_op, prim_ex = _classify_single_primitive(g_block, g_left[0], g_right[0], g_outs[0])
+      if prim_op is not None:
+        ident = _prim_identity(prim_op, g_left[0].type)
+        laws.append(
+          CoupledGroupLaw(
+            leaf_paths=g_paths,
+            kind="monoid",
+            associative=True,
+            commutative=True,
+            idempotent=prim_op in ("min", "max", "and", "or", "bitand", "bitor"),
+            identity=(ident,) if ident is not None else None,
+            exactness=prim_ex,
+            pointwise_axes=pointwise_axes,
+            core_axes=core_axes,
+            canonical_op=prim_op,
+            proof_method="primitive",
+            stability=StabilityFacts(
+              needs_wide_accumulator=(g_left[0].type is Float32 and prim_op == "add"),
+            ),
+          )
+        )
+        continue
+
+    # 1. Fast concrete counterexample pre-probe
+    ce, maybe_comm, maybe_idem = _preprobe_combiner(g_block, g_left, g_right, g_outs)
+    if ce is not None:
+      laws.append(
+        CoupledGroupLaw(
+          leaf_paths=g_paths,
+          kind="opaque",
+          associative=False,
+          commutative=False,
+          idempotent=False,
+          exactness=Exactness.APPROX,
+          pointwise_axes=pointwise_axes,
+          core_axes=core_axes,
+          proof_method="concrete_refutation",
+          reason="failed associativity on concrete witness",
+          counterexample=ce,
+        )
+      )
+      continue
+
+    # 2. Canonical symbolic proof: F(F(a, b), c) == F(a, F(b, c))
+    try:
+      sym_a = [
+        _BoolExpr("var", (f"a_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"a_{i}")))
+        for i, v in enumerate(g_left)
+      ]
+      sym_b = [
+        _BoolExpr("var", (f"b_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"b_{i}")))
+        for i, v in enumerate(g_left)
+      ]
+      sym_c = [
+        _BoolExpr("var", (f"c_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"c_{i}")))
+        for i, v in enumerate(g_left)
+      ]
+
+      def _eval_sym(xs: list[Any], ys: list[Any]) -> list[Any]:
+        env = {v.uid: val for v, val in zip(g_left, xs, strict=True)}
+        env.update({v.uid: val for v, val in zip(g_right, ys, strict=True)})
+        return _eval_ir_block_sym(g_block, env, g_outs)
+
+      ab = _eval_sym(sym_a, sym_b)
+      bc = _eval_sym(sym_b, sym_c)
+      lhs = _eval_sym(ab, sym_c)
+      rhs = _eval_sym(sym_a, bc)
+
+      assoc, used_nz = _sym_equiv_all_worlds(lhs, rhs)
+      if not assoc:
+        laws.append(
+          CoupledGroupLaw(
+            leaf_paths=g_paths,
+            kind="opaque",
+            associative=False,
+            commutative=False,
+            idempotent=False,
+            exactness=Exactness.APPROX,
+            pointwise_axes=pointwise_axes,
+            core_axes=core_axes,
+            proof_method="symbolic_unproven",
+            reason="not proven associative by canonical symbolic prover",
+          )
+        )
+        continue
+
+      comm = False
+      if maybe_comm:
+        ba = _eval_sym(sym_b, sym_a)
+        comm, _ = _sym_equiv_all_worlds(ab, ba)
+
+      idem = False
+      if maybe_idem:
+        aa = _eval_sym(sym_a, sym_a)
+        idem, _ = _sym_equiv_all_worlds(aa, sym_a)
+
+      kind, ctrl, pay, can_op, ex, stab = _classify_group_kind(g_paths, g_left, g_deps, ab, comm, g_block, g_outs)
+      if used_nz and not stab.division_guarded:
+        stab = StabilityFacts(
+          shift_invariant=stab.shift_invariant,
+          needs_wide_accumulator=stab.needs_wide_accumulator,
+          division_guarded=True,
+        )
+      ident = _synthesize_identity(g_block, g_left, g_right, g_outs, can_op)
+      proof_method = (
+        "logexp_canon"
+        if any(isinstance(x, _LogRat) for x in ab) or kind == "rescaled_monoid"
+        else (
+          "piecewise_canon"
+          if any(isinstance(x, (_Piecewise, _MaxSet, _MinSet, _BoolExpr)) for x in ab)
+          else "rational_canon"
+        )
+      )
+      laws.append(
+        CoupledGroupLaw(
+          leaf_paths=g_paths,
+          kind=kind,
+          associative=True,
+          commutative=comm,
+          idempotent=idem,
+          identity=ident,
+          exactness=ex,
+          pointwise_axes=pointwise_axes,
+          core_axes=core_axes,
+          control_paths=ctrl,
+          payload_paths=pay,
+          canonical_op=can_op,
+          proof_method=proof_method,
+          stability=stab,
+        )
+      )
+    except _SymOverflow:
+      laws.append(
+        CoupledGroupLaw(
+          leaf_paths=g_paths,
+          kind="opaque",
+          associative=False,
+          commutative=False,
+          idempotent=False,
+          exactness=Exactness.APPROX,
+          pointwise_axes=pointwise_axes,
+          core_axes=core_axes,
+          proof_method="symbolic_overflow",
+          reason="symbolic expression outside canonical algebra",
+        )
+      )
+
+  return tuple(laws)
+
+
+# ---------------------------------------------------------------------------
+# Semiring inference (both built-in and custom structured folds like logaddexp)
+# ---------------------------------------------------------------------------
+
+
+def infer_semiring_ir(
+  fold: ir.Fold,
+  combine_op: str,
+  elt: ScalarType,
+) -> SemiringLaw | None:
+  """Infer whether ``(fold, combine_op)`` forms a commutative distributive semiring.
+
+  Covers all standard primitive semirings as well as user-written / staged
+  scalar folds such as log-space ``(logaddexp, +)`` and ``(logaddexp2, +)``.
+  """
+  if fold.carries:
+    return None
+
+  # 1. Fast path for built-in primitive folds
+  if not fold.combine and fold.op in ops.ASSOCIATIVE:
+    law = (fold.op, combine_op)
+    if law == ("add", "mul"):
+      return SemiringLaw(
+        add_op="add",
+        mul_op="mul",
+        add_identity=0.0 if elt.kind == "f" else 0,
+        mul_identity=1.0 if elt.kind == "f" else 1,
+        annihilator=0.0 if elt.kind == "f" else 0,
+        left_distributive=True,
+        right_distributive=True,
+        exactness=Exactness.FP_REASSOC if elt.kind == "f" else Exactness.EXACT,
+        proof_method="primitive",
+      )
+    if law in (("min", "add"), ("max", "add")):
+      if elt.kind != "f":
+        return None
+      inf = float("inf") if fold.op == "min" else float("-inf")
+      return SemiringLaw(
+        add_op=fold.op,
+        mul_op="add",
+        add_identity=inf,
+        mul_identity=0.0,
+        annihilator=inf,
+        left_distributive=True,
+        right_distributive=True,
+        exactness=Exactness.FP_REASSOC,
+        proof_method="primitive",
+      )
+    if law in (("min", "max"), ("max", "min")):
+      if elt.kind not in "iuf":
+        return None
+      add_id = (float("inf") if fold.op == "min" else float("-inf")) if elt.kind == "f" else None
+      mul_id = (float("-inf") if fold.op == "min" else float("inf")) if elt.kind == "f" else None
+      return SemiringLaw(
+        add_op=fold.op,
+        mul_op=combine_op,
+        add_identity=add_id,
+        mul_identity=mul_id,
+        annihilator=add_id,
+        left_distributive=True,
+        right_distributive=True,
+        exactness=Exactness.EXACT,
+        proof_method="primitive",
+      )
+    if law in (("or", "and"), ("bitor", "bitand"), ("xor", "and"), ("bitxor", "bitand")):
+      return SemiringLaw(
+        add_op=fold.op,
+        mul_op=combine_op,
+        add_identity=False if elt is Bool else 0,
+        mul_identity=True if elt is Bool else -1,
+        annihilator=False if elt is Bool else 0,
+        left_distributive=True,
+        right_distributive=True,
+        exactness=Exactness.EXACT,
+        proof_method="primitive",
+      )
+    if law == ("and", "or"):
+      return SemiringLaw(
+        add_op="and",
+        mul_op="or",
+        add_identity=True,
+        mul_identity=False,
+        annihilator=True,
+        left_distributive=True,
+        right_distributive=True,
+        exactness=Exactness.EXACT,
+        proof_method="primitive",
+      )
+    if law == ("bitand", "bitor"):
+      return SemiringLaw(
+        add_op="bitand",
+        mul_op="bitor",
+        add_identity=-1,
+        mul_identity=0,
+        annihilator=-1,
+        left_distributive=True,
+        right_distributive=True,
+        exactness=Exactness.EXACT,
+        proof_method="primitive",
+      )
+    return None
+
+  # 2. General symbolic semiring proof for custom scalar folds (e.g. logaddexp + add!)
+  if combine_op not in ops.ASSOCIATIVE or combine_op not in ("add", "mul", "min", "max"):
+    return None
+  laws = analyze_combiner_ir(fold.combine, [fold.a], [fold.b], [fold.combined])
+  if len(laws) != 1 or not (laws[0].associative and laws[0].commutative):
+    return None
+  add_law = laws[0]
+
+  # Prove left & right distributivity symbolically: mul(add(a, b), c) == add(mul(a, c), mul(b, c))
+  mul_fn = {"add": _sym_add, "mul": _sym_mul, "min": _sym_min, "max": _sym_max}[combine_op]
+  try:
+    sa = _Rat(_Poly.atom(_SymVar("a")))
+    sb = _Rat(_Poly.atom(_SymVar("b")))
+    sc = _Rat(_Poly.atom(_SymVar("c")))
+
+    def eval_add(x: Any, y: Any) -> Any:
+      return _eval_ir_block_sym(fold.combine, {fold.a.uid: x, fold.b.uid: y}, [fold.combined])[0]
+
+    lhs_l = mul_fn(eval_add(sa, sb), sc)
+    rhs_l = eval_add(mul_fn(sa, sc), mul_fn(sb, sc))
+    left_ok, _ = _sym_equiv_all_worlds([lhs_l], [rhs_l])
+
+    lhs_r = mul_fn(sc, eval_add(sa, sb))
+    rhs_r = eval_add(mul_fn(sc, sa), mul_fn(sc, sb))
+    right_ok, _ = _sym_equiv_all_worlds([lhs_r], [rhs_r])
+  except _SymOverflow:
+    return None
+
+  if not (left_ok and right_ok):
+    return None
+
+  add_id = add_law.identity[0] if add_law.identity else None
+  mul_id = _prim_identity(combine_op, elt)
+  return SemiringLaw(
+    add_op=add_law.canonical_op or "structured",
+    mul_op=combine_op,
+    add_identity=add_id,
+    mul_identity=mul_id,
+    annihilator=add_id,
+    left_distributive=True,
+    right_distributive=True,
+    exactness=Exactness.join(add_law.exactness, Exactness.FP_REASSOC if elt.kind == "f" else Exactness.EXACT),
+    proof_method=f"symbolic_distributive({add_law.proof_method})",
+  )
+
+
+# ---------------------------------------------------------------------------
+# Batched / matrix-core algebraic combiner detection (A2 @ A1, A2 @ b1 + b2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _MatTerm:
+  """Recognized linear/bilinear array expression over batch (pointwise) + matrix (core) axes."""
+
+  kind: str  # "matmul" | "matvec" | "add" | "var"
+  args: tuple[Any, ...]
+  pointwise_axes: tuple[int, ...]
+  core_axes: tuple[int, ...]
+
+
+def _match_matrix_ops_in_function(
+  fn: ir.Function,
+  param_paths: dict[int, str],
+) -> dict[int, _MatTerm]:
+  """Recognize batched matmul / matvec / matrix-add patterns in ``fn.body`` for container-transparent matrix laws."""
+  facts = IndexFacts()
+  out: dict[int, _MatTerm] = {}
+  # Track buffer -> input param name or recognized _MatTerm
+  buf_origin: dict[int, Any] = {}
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam) and p.buf.uid in param_paths:
+      buf_origin[p.buf.uid] = param_paths[p.buf.uid]
+
+  def _load_source(expr: ir.Expr, map_idx: tuple[ir.Var, ...], red_idx: tuple[ir.Var, ...]):
+    """Return ``(buf_uid, index_vars)`` if ``expr`` is a strided affine load from a known buffer."""
+    if not isinstance(expr, ir.Load) or not isinstance(expr.buf, ir.Var):
+      return None
+    if expr.buf.uid not in buf_origin:
+      return None
+    # Match which coordinate variables appear in the index expression (in outer-to-inner order)
+    all_coords = {v.uid: v for v in (*map_idx, *red_idx)}
+    used = [v for v in ir.walk_expr(expr.index) if isinstance(v, ir.Var) and v.uid in all_coords]
+    # Deduplicate preserving order
+    seen: set[int] = set()
+    uniq = []
+    for v in used:
+      if v.uid not in seen:
+        seen.add(v.uid)
+        uniq.append(v)
+    return expr.buf.uid, tuple(uniq)
+
+  for stmt in fn.body:
+    if isinstance(stmt, ir.Assign) and isinstance(stmt.value, ir.Var) and stmt.value.uid in buf_origin:
+      buf_origin[stmt.var.uid] = buf_origin[stmt.value.uid]
+      continue
+    if not isinstance(stmt, ir.IndexMap):
+      continue
+    # Inspect single-store IndexMap producing a buffer
+    stores = [s for s in stmt.body if isinstance(s, ir.Store)]
+    if len(stores) != 1 or not isinstance(stores[0].buf, ir.Var):
+      continue
+    st = stores[0]
+    defs = {s.var.uid: s.value for s in stmt.body if isinstance(s, ir.Assign)}
+    reds = [s for s in stmt.body if isinstance(s, ir.IndexReduce)]
+    val = st.value
+    while isinstance(val, ir.Var) and val.uid in defs:
+      val = defs[val.uid]
+
+    # Case A: Batched matmul or matvec: single IndexReduce(add, mul(Load(A), Load(B)))
+    if len(reds) == 1 and len(reds[0].folds) == 1 and len(reds[0].index) == 1:
+      red = reds[0]
+      f = red.folds[0]
+      if f.op == "add" and not f.combine and not f.carries:
+        rdefs = dict(defs)
+        for rs in red.body:
+          if isinstance(rs, ir.Assign):
+            rdefs[rs.var.uid] = rs.value
+        fv = f.value
+        while isinstance(fv, ir.Var) and fv.uid in rdefs:
+          fv = rdefs[fv.uid]
+        if isinstance(fv, ir.Prim) and fv.op == "mul" and len(fv.args) == 2:
+          a_arg, b_arg = fv.args
+          while isinstance(a_arg, ir.Var) and a_arg.uid in rdefs:
+            a_arg = rdefs[a_arg.uid]
+          while isinstance(b_arg, ir.Var) and b_arg.uid in rdefs:
+            b_arg = rdefs[b_arg.uid]
+          la = _load_source(a_arg, stmt.index, red.index)
+          lb = _load_source(b_arg, stmt.index, red.index)
+          if la is not None and lb is not None:
+            k_uid = red.index[0].uid
+            a_buf, a_coords = la
+            b_buf, b_coords = lb
+            a_uids = {v.uid for v in a_coords}
+            b_uids = {v.uid for v in b_coords}
+            rank = len(stmt.index)
+            if k_uid in a_uids and k_uid in b_uids:
+              # Matmul: A[..., i, k] * B[..., k, j] -> out[..., i, j]
+              if rank >= 2:
+                i_uid, j_uid = stmt.index[-2].uid, stmt.index[-1].uid
+                batch_uids = {v.uid for v in stmt.index[:-2]}
+                if (
+                  i_uid in a_uids
+                  and j_uid not in a_uids
+                  and j_uid in b_uids
+                  and i_uid not in b_uids
+                  and (a_uids - {i_uid, k_uid}) <= batch_uids
+                  and (b_uids - {k_uid, j_uid}) <= batch_uids
+                ):
+                  pw = tuple(range(rank - 2))
+                  cr = (rank - 2, rank - 1)
+                  term = _MatTerm("matmul", (buf_origin[a_buf], buf_origin[b_buf]), pw, cr)
+                  if isinstance(val, ir.Var) and val.uid == f.result.uid:
+                    out[st.buf.uid] = term
+                    buf_origin[st.buf.uid] = term
+                    continue
+                  if isinstance(val, ir.Prim) and val.op == "add" and len(val.args) == 2:
+                    x0, x1 = val.args
+                    other = (
+                      x1
+                      if (isinstance(x0, ir.Var) and x0.uid == f.result.uid)
+                      else (x0 if (isinstance(x1, ir.Var) and x1.uid == f.result.uid) else None)
+                    )
+                    if other is not None:
+                      while isinstance(other, ir.Var) and other.uid in defs:
+                        other = defs[other.uid]
+                      lo = _load_source(other, stmt.index, ())
+                      if lo is not None:
+                        add_t = _MatTerm("add", (term, buf_origin[lo[0]]), pw, cr)
+                        out[st.buf.uid] = add_t
+                        buf_origin[st.buf.uid] = add_t
+                        continue
+              # Matvec: A[..., i, k] * b[..., k] -> out[..., i]
+              if rank >= 1:
+                i_uid = stmt.index[-1].uid
+                batch_uids = {v.uid for v in stmt.index[:-1]}
+                if (
+                  i_uid in a_uids
+                  and i_uid not in b_uids
+                  and (a_uids - {i_uid, k_uid}) <= batch_uids
+                  and (b_uids - {k_uid}) <= batch_uids
+                ):
+                  pw = tuple(range(rank - 1))
+                  cr = (rank - 1,)
+                  term = _MatTerm("matvec", (buf_origin[a_buf], buf_origin[b_buf]), pw, cr)
+                  if isinstance(val, ir.Var) and val.uid == f.result.uid:
+                    out[st.buf.uid] = term
+                    buf_origin[st.buf.uid] = term
+                    continue
+                  if isinstance(val, ir.Prim) and val.op == "add" and len(val.args) == 2:
+                    x0, x1 = val.args
+                    other = (
+                      x1
+                      if (isinstance(x0, ir.Var) and x0.uid == f.result.uid)
+                      else (x0 if (isinstance(x1, ir.Var) and x1.uid == f.result.uid) else None)
+                    )
+                    if other is not None:
+                      while isinstance(other, ir.Var) and other.uid in defs:
+                        other = defs[other.uid]
+                      lo = _load_source(other, stmt.index, ())
+                      if lo is not None:
+                        add_t = _MatTerm("add", (term, buf_origin[lo[0]]), pw, cr)
+                        out[st.buf.uid] = add_t
+                        buf_origin[st.buf.uid] = add_t
+                        continue
+
+    # Case B: Pure elementwise matrix/vector addition (e.g. (A2 @ b1) + b2 in a separate IndexMap)
+    if not reds and isinstance(val, ir.Prim) and val.op == "add" and len(val.args) == 2:
+      a_arg, b_arg = val.args
+      while isinstance(a_arg, ir.Var) and a_arg.uid in defs:
+        a_arg = defs[a_arg.uid]
+      while isinstance(b_arg, ir.Var) and b_arg.uid in defs:
+        b_arg = defs[b_arg.uid]
+      la = _load_source(a_arg, stmt.index, ())
+      lb = _load_source(b_arg, stmt.index, ())
+      if la is not None and lb is not None:
+        oa, ob = buf_origin[la[0]], buf_origin[lb[0]]
+        if isinstance(oa, _MatTerm) or isinstance(ob, _MatTerm):
+          ref = oa if isinstance(oa, _MatTerm) else ob
+          term = _MatTerm("add", (oa, ob), ref.pointwise_axes, ref.core_axes)
+          out[st.buf.uid] = term
+          buf_origin[st.buf.uid] = term
+  _ = facts
+  return out
+
+
+def _prove_matrix_combiner_law(
+  left_paths: list[str],
+  right_paths: list[str],
+  out_paths: list[str],
+  out_terms: list[_MatTerm | None],
+  dtypes: list[str],
+) -> tuple[CoupledGroupLaw, ...] | None:
+  """Prove associativity of batched matrix/affine combiners (e.g. ``(A2 @ A1, A2 @ b1 + b2)`` or ``A @ B``)."""
+  if not all(t is not None for t in out_terms):
+    return None
+  # Case 1: Single matrix multiplication (A @ B or B @ A)
+  if len(out_terms) == 1:
+    t = out_terms[0]
+    assert t is not None
+    if t.kind == "matmul" and set(t.args) == {left_paths[0], right_paths[0]}:
+      is_fp = "float" in dtypes[0]
+      return (
+        CoupledGroupLaw(
+          leaf_paths=(out_paths[0],),
+          kind="monoid",
+          associative=True,
+          commutative=False,
+          idempotent=False,
+          identity=None,
+          exactness=Exactness.FP_REASSOC if is_fp else Exactness.EXACT,
+          pointwise_axes=t.pointwise_axes,
+          core_axes=t.core_axes,
+          canonical_op="matmul",
+          proof_method="matrix_ring",
+        ),
+      )
+  # Case 2: Semidirect matrix-vector affine composition: (A2 @ A1, A2 @ b1 + b2) or (A1 @ A2, A1 @ b2 + b1)
+  if len(out_terms) == 2:
+    t0, t1 = out_terms[0], out_terms[1]
+    assert t0 is not None and t1 is not None
+    lA, lb = left_paths[0], left_paths[1]
+    rA, rb = right_paths[0], right_paths[1]
+    # Check both (A2 @ A1, A2 @ b1 + b2) and (A1 @ A2, A1 @ b2 + b1)
+    for m_l, m_r, v_in, v_add in ((rA, lA, lb, rb), (lA, rA, rb, lb)):
+      if t0.kind == "matmul" and t0.args == (m_l, m_r) and t1.kind == "add":
+        add_a, add_b = t1.args
+        mv_part = add_a if isinstance(add_a, _MatTerm) else (add_b if isinstance(add_b, _MatTerm) else None)
+        vec_part = add_b if mv_part is add_a else add_a
+        if mv_part is not None and mv_part.kind == "matvec" and mv_part.args == (m_l, v_in) and vec_part == v_add:
+          is_fp = any("float" in d for d in dtypes)
+          return (
+            CoupledGroupLaw(
+              leaf_paths=(out_paths[0], out_paths[1]),
+              kind="semidirect",
+              associative=True,
+              commutative=False,
+              idempotent=False,
+              identity=None,
+              exactness=Exactness.FP_REASSOC if is_fp else Exactness.EXACT,
+              pointwise_axes=t0.pointwise_axes,
+              core_axes=t0.core_axes,
+              control_paths=(out_paths[0],),
+              payload_paths=(out_paths[1],),
+              canonical_op="affine_matmul",
+              proof_method="matrix_ring",
+            ),
+          )
+  return None
+
+
+# ---------------------------------------------------------------------------
+# Whole-function IR summarizer (Primary | Static | Tuple | Record + AxisRoles)
+# ---------------------------------------------------------------------------
+
+
+def _key_to_input_leaves(
+  names: tuple[str, ...],
+  arg_keys: tuple,
+  params: list,
+) -> tuple[TupleSummary, list[tuple[str, Any, int]]]:
+  """Build input ``ValueSummary`` mirroring ``arg_keys`` and map each runtime leaf to its IR param index."""
+  p_idx = [0]
+  flat_leaves: list[tuple[str, Any, int]] = []  # (path, param_obj, param_index)
+
+  def walk(key: tuple, path: str) -> ValueSummary:
+    tag = key[0]
+    if tag == "s":
+      idx = p_idx[0]
+      p_idx[0] += 1
+      p = params[idx]
+      flat_leaves.append((path, p, idx))
+      return PrimarySummary(path=path, dtype=str(p.type), ndim=0, exactness=Exactness.EXACT)
+    if tag == "a":
+      idx = p_idx[0]
+      p_idx[0] += 1
+      p = params[idx]
+      flat_leaves.append((path, p, idx))
+      rank = len(p.shape)
+      elt = p.buf.type.elt
+      pw = tuple(AxisRole(ax, "pointwise") for ax in range(rank))
+      return PrimarySummary(path=path, dtype=str(elt), ndim=rank, pointwise_axes=pw, exactness=Exactness.EXACT)
+    if tag == "c":
+      return StaticSummary(path=path, value=key[2] if len(key) > 2 else key[1])
+    if tag == "n":
+      return StaticSummary(path=path, value=None)
+    if tag == "t":
+      items = tuple(walk(k, f"{path}[{i}]") for i, k in enumerate(key[1:]))
+      return TupleSummary(path=path, items=items)
+    if tag == "rec":
+      rec: Record = key[1]
+      inner = key[2]
+      inner_keys = inner[1:] if inner[0] == "t" else (inner,)
+      fields_map: dict[str, ValueSummary] = {}
+      for fname, fkey in zip(rec.names, inner_keys, strict=True):
+        fields_map[fname] = walk(fkey, f"{path}.{fname}")
+      invs = _detect_record_invariants(rec.cls, fields_map)
+      return RecordSummary(path=path, record_type=rec.cls, fields=fields_map, invariants=invs)
+    if tag == "r":
+      idx0 = p_idx[0]
+      p_idx[0] += 3
+      items = tuple(PrimarySummary(path=f"{path}.{nm}", dtype="int64", ndim=0) for nm in ("start", "stop", "step"))
+      for off, nm in enumerate(("start", "stop", "step")):
+        flat_leaves.append((f"{path}.{nm}", params[idx0 + off], idx0 + off))
+      return TupleSummary(path=path, items=items)
+    return StaticSummary(path=path, value=key)
+
+  items = tuple(walk(k, name) for name, k in zip(names, arg_keys, strict=True))
+  return TupleSummary(path="args", items=items), flat_leaves
+
+
+def _detect_record_invariants(cls: type, fields: dict[str, ValueSummary]) -> tuple[StructuralInvariant, ...]:
+  """Recognize structural cross-field invariants on columnar / nullable / segmented Parakeet records."""
+  cname = cls.__name__
+  invs: list[StructuralInvariant] = []
+  if cname == "MaskedArray" and "data" in fields and "valid" in fields:
+    invs.append(StructuralInvariant("nullable_mask", ("data", "valid")))
+  elif cname == "RaggedArray" and "values" in fields and "offsets" in fields:
+    invs.append(StructuralInvariant("ragged_segments", ("values", "offsets")))
+  elif cname in ("CompressedMatrix", "CSR", "CSC") and "data" in fields and "indptr" in fields:
+    invs.append(StructuralInvariant("csr_segments", ("data", "indices", "indptr")))
+  elif cname in ("Table", "DataFrame"):
+    # Columns inside Table/DataFrame share row axis 0
+    col_names = tuple(k for k, v in fields.items() if not isinstance(v, StaticSummary))
+    if col_names:
+      invs.append(StructuralInvariant("aligned_row_axis", col_names))
+  return tuple(invs)
+
+
+def _analyze_function_dataflow(
+  fn: ir.Function,
+  input_leaves: list[tuple[str, Any, int]],
+):
+  """Compute per-IR-result dependencies, operator kinds, axis roles, shared buffers, and semirings."""
+  # Map input Var UIDs (scalar var or ArrayParam buf var) -> input leaf path
+  uid_to_in: dict[int, set[str]] = {}
+  param_buf_paths: dict[int, str] = {}
+  for path, p, _ in input_leaves:
+    if isinstance(p, ir.ArrayParam):
+      uid_to_in[p.buf.uid] = {path}
+      param_buf_paths[p.buf.uid] = path
+      for d in p.shape:
+        uid_to_in[d.uid] = {path}
+    elif isinstance(p, ir.Var):
+      uid_to_in[p.uid] = {path}
+
+  uid_ops: dict[int, set[str]] = defaultdict(set)
+  buf_axis_roles: dict[int, tuple[tuple[AxisRole, ...], tuple[AxisRole, ...]]] = {}
+  buf_producer: dict[int, str] = {}
+  buf_exactness: dict[int, Exactness] = {}
+  buf_stability: dict[int, StabilityFacts] = {}
+  all_op_kinds: set[str] = set()
+  semirings: list[SemiringLaw] = []
+
+  def expr_in_deps(e: ir.Expr) -> set[str]:
+    out: set[str] = set()
+    for v in ir.walk_expr(e):
+      if isinstance(v, ir.Var) and v.uid in uid_to_in:
+        out.update(uid_to_in[v.uid])
+    return out
+
+  def expr_ops(e: ir.Expr) -> set[str]:
+    out: set[str] = set()
+    for v in ir.walk_expr(e):
+      if isinstance(v, ir.Var) and v.uid in uid_ops:
+        out.update(uid_ops[v.uid])
+    return out
+
+  def walk_block(stmts: list[ir.Stmt], ambient_ops: set[str], ambient_deps: set[str]) -> None:
+    for s in stmts:
+      if isinstance(s, ir.Assign):
+        uid_to_in[s.var.uid] = uid_to_in.get(s.var.uid, set()) | ambient_deps | expr_in_deps(s.value)
+        uid_ops[s.var.uid] = uid_ops.get(s.var.uid, set()) | ambient_ops | expr_ops(s.value)
+      elif isinstance(s, ir.Alloc):
+        uid_to_in[s.var.uid] = set(ambient_deps) | expr_in_deps(s.count)
+        uid_ops[s.var.uid] = set(ambient_ops)
+      elif isinstance(s, ir.Store):
+        if isinstance(s.buf, ir.Var):
+          uid_to_in.setdefault(s.buf.uid, set()).update(ambient_deps | expr_in_deps(s.value) | expr_in_deps(s.index))
+          uid_ops.setdefault(s.buf.uid, set()).update(ambient_ops | expr_ops(s.value) | expr_ops(s.index))
+      elif isinstance(s, ir.IndexMap):
+        all_op_kinds.add("IndexMap")
+        walk_block(s.body, ambient_ops | {"IndexMap"}, ambient_deps)
+        # Analyze axis roles for stores directly inside this IndexMap
+        has_red = any(isinstance(sub, ir.IndexReduce) for sub in s.body)
+        has_scan = any(isinstance(sub, ir.IndexScan) for sub in s.body)
+        rank = len(s.index)
+        for sub in s.body:
+          if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            buid = sub.buf.uid
+            buf_producer[buid] = (
+              "IndexMap+IndexReduce" if has_red else ("IndexMap+IndexScan" if has_scan else "IndexMap")
+            )
+            if buid not in buf_axis_roles:
+              pw = tuple(AxisRole(i, "pointwise") for i in range(rank))
+              buf_axis_roles[buid] = (pw, ())
+      elif isinstance(s, ir.IndexReduce):
+        all_op_kinds.add("IndexReduce")
+        walk_block(s.body, ambient_ops | {"IndexReduce"}, ambient_deps)
+        for f in s.folds:
+          deps = ambient_deps | expr_in_deps(f.value)
+          for cy in f.carries:
+            deps |= expr_in_deps(cy.value)
+          for t in ir.walk_stmts(s.body):
+            for e in ir.stmt_exprs(t):
+              deps |= expr_in_deps(e)
+          uid_to_in[f.result.uid] = deps
+          uid_ops[f.result.uid] = ambient_ops | {"IndexReduce"}
+          for cy in f.carries:
+            uid_to_in[cy.result.uid] = deps
+            uid_ops[cy.result.uid] = ambient_ops | {"IndexReduce"}
+          # Check for distributive semiring inside this reduction
+          local_defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
+          fv = f.value
+          while isinstance(fv, ir.Var) and fv.uid in local_defs:
+            fv = local_defs[fv.uid]
+          if isinstance(fv, ir.Prim) and len(fv.args) == 2:
+            sr = infer_semiring_ir(f, fv.op, f.result.type)
+            if sr is not None and sr not in semirings:
+              semirings.append(sr)
+      elif isinstance(s, ir.IndexScan):
+        all_op_kinds.add("IndexScan")
+        walk_block(s.body, ambient_ops | {"IndexScan"}, ambient_deps)
+        deps = ambient_deps | expr_in_deps(s.fold.value)
+        for t in ir.walk_stmts(s.body):
+          for e in ir.stmt_exprs(t):
+            deps |= expr_in_deps(e)
+        uid_to_in[s.fold.result.uid] = deps
+        uid_ops[s.fold.result.uid] = ambient_ops | {"IndexScan"}
+        for cy in s.fold.carries:
+          uid_to_in[cy.result.uid] = deps
+          uid_ops[cy.result.uid] = ambient_ops | {"IndexScan"}
+        walk_block(s.emit, ambient_ops | {"IndexScan"}, deps)
+        for sub in s.emit:
+          if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            buf_producer[sub.buf.uid] = "IndexScan"
+            buf_axis_roles[sub.buf.uid] = ((), (AxisRole(0, "scan"),))
+      elif isinstance(s, ir.IndexScatter):
+        all_op_kinds.add("IndexScatter")
+        walk_block(s.body, ambient_ops | {"IndexScatter"}, ambient_deps)
+      elif isinstance(s, ir.IndexFilter):
+        all_op_kinds.add("IndexFilter")
+        walk_block(s.body, ambient_ops | {"IndexFilter"}, ambient_deps)
+        uid_to_in[s.out.uid] = ambient_deps | expr_in_deps(s.keep)
+        uid_ops[s.out.uid] = ambient_ops | {"IndexFilter"}
+        buf_producer[s.out.uid] = "IndexFilter"
+        buf_axis_roles[s.out.uid] = ((), (AxisRole(0, "indirect"),))
+      elif isinstance(s, ir.IndexExpand):
+        all_op_kinds.add("IndexExpand")
+        walk_block(s.count_body, ambient_ops | {"IndexExpand"}, ambient_deps)
+        walk_block(s.emit_body, ambient_ops | {"IndexExpand"}, ambient_deps)
+      elif isinstance(s, ir.IndexWavefront):
+        all_op_kinds.add("IndexWavefront")
+        walk_block(s.body, ambient_ops | {"IndexWavefront"}, ambient_deps)
+      elif isinstance(s, ir.ForRange):
+        all_op_kinds.add("ForRange")
+        walk_block(s.body, ambient_ops | {"ForRange"}, ambient_deps)
+      elif isinstance(s, ir.While):
+        all_op_kinds.add("While")
+        walk_block(s.body, ambient_ops | {"While"}, ambient_deps)
+      elif isinstance(s, ir.If):
+        cdeps = ambient_deps | expr_in_deps(s.cond)
+        walk_block(s.then, ambient_ops, cdeps)
+        walk_block(s.orelse, ambient_ops, cdeps)
+
+  walk_block(fn.body, set(), set())
+
+  # Refine matrix/contraction axis roles using _match_matrix_ops_in_function
+  mat_terms = _match_matrix_ops_in_function(fn, param_buf_paths)
+  for buid, mt in mat_terms.items():
+    pw = tuple(AxisRole(ax, "pointwise") for ax in mt.pointwise_axes)
+    cr = tuple(AxisRole(ax, "contraction") for ax in mt.core_axes)
+    buf_axis_roles[buid] = (pw, cr)
+
+  # Detect shared intermediate buffers consumed by >= 2 outputs
+  buf_readers: dict[int, set[int]] = defaultdict(set)
+  for stmt in fn.body:
+    if isinstance(stmt, ir.IndexMap):
+      stores = [s for s in stmt.body if isinstance(s, ir.Store) and isinstance(s.buf, ir.Var)]
+      written = {st.buf.uid for st in stores}
+      loaded = {
+        e.buf.uid
+        for sub in ir.walk_stmts(stmt.body)
+        for ex in ir.stmt_exprs(sub)
+        for e in ir.walk_expr(ex)
+        if isinstance(e, ir.Load) and isinstance(e.buf, ir.Var) and e.buf.uid in buf_producer
+      }
+      for lbuf in loaded:
+        buf_readers[lbuf].update(written)
+
+  return (
+    uid_to_in,
+    uid_ops,
+    buf_axis_roles,
+    buf_producer,
+    buf_readers,
+    buf_exactness,
+    buf_stability,
+    frozenset(all_op_kinds),
+    tuple(semirings),
+    mat_terms,
+  )
+
+
+def _extract_combiner_from_function(
+  fn: ir.Function,
+  input_leaves: list[tuple[str, Any, int]],
+  output_paths: list[str],
+  mat_terms: dict[int, _MatTerm],
+) -> tuple[CoupledGroupLaw, ...] | None:
+  """Detect combiner shape (``2*k`` matching inputs -> ``k`` outputs) and prove its algebraic laws.
+
+  Container-transparent: works identically whether the ``2*k`` inputs arrived as
+  two records ``(s1, s2)``, two tuples ``((a1, b1), (a2, b2))``, or ``2*k`` loose
+  scalar/array variables!
+  """
+  k = len(fn.results)
+  if k == 0 or len(input_leaves) != 2 * k:
+    return None
+
+  left_params = [p for _, p, _ in input_leaves[:k]]
+  right_params = [p for _, p, _ in input_leaves[k:]]
+  left_paths = [path for path, _, _ in input_leaves[:k]]
+  right_paths = [path for path, _, _ in input_leaves[k:]]
+
+  # Case A: Pure scalar combiner (all k inputs on each side are scalars, all k results are scalars)
+  if (
+    all(isinstance(p, ir.Var) for p in left_params)
+    and all(isinstance(p, ir.Var) for p in right_params)
+    and all(isinstance(r, ir.Expr) for r in fn.results)
+    and all(lp.type.strong is rp.type.strong for lp, rp in zip(left_params, right_params, strict=True))
+    and all(r.type.strong is lp.type.strong for r, lp in zip(fn.results, left_params, strict=True))
+  ):
+    l_vars = list(left_params)
+    r_vars = list(right_params)
+    r_exprs = list(fn.results)
+    # Strip trailing ReleaseScope/Comment/Incref statements
+    body = [s for s in fn.body if not isinstance(s, (ir.ReleaseScope, ir.Comment, ir.Incref, ir.Release))]
+    return analyze_combiner_ir(body, l_vars, r_vars, r_exprs, leaf_paths=tuple(output_paths))
+
+  # Case B: Array-valued combiner (either pointwise-lifted scalar combiner OR batched matrix combiner!)
+  if (
+    all(isinstance(p, ir.ArrayParam) for p in left_params)
+    and all(isinstance(p, ir.ArrayParam) for p in right_params)
+    and all(isinstance(r, ir.ArrayResult) for r in fn.results)
+    and all(
+      lp.buf.type.elt is rp.buf.type.elt and len(lp.shape) == len(rp.shape)
+      for lp, rp in zip(left_params, right_params, strict=True)
+    )
+    and all(
+      r.elt is lp.buf.type.elt and len(r.shape) == len(lp.shape) for r, lp in zip(fn.results, left_params, strict=True)
+    )
+  ):
+    # B1: Check batched matrix / semidirect matrix-vector combiner (e.g. A2 @ A1, A2 @ b1 + b2)
+    out_mat_terms = [mat_terms.get(r.buf.uid) if isinstance(r.buf, ir.Var) else None for r in fn.results]
+    if all(t is not None for t in out_mat_terms):
+      mat_laws = _prove_matrix_combiner_law(
+        left_paths,
+        right_paths,
+        output_paths,
+        out_mat_terms,
+        [str(r.elt) for r in fn.results],
+      )
+      if mat_laws is not None:
+        return mat_laws
+
+    # B2: Peel off pointwise/broadcast axes from elementwise IndexMap(s) to extract the scalar core combiner!
+    return _extract_pointwise_array_combiner(fn, left_params, right_params, output_paths)
+
+  # Case C: Mixed scalar + array state (e.g. FlashState with scalar or lower-rank (m, l) and higher-rank O!)
+  if all(
+    type(lp) is type(rp)
+    and (
+      (isinstance(lp, ir.Var) and lp.type is rp.type)
+      or (isinstance(lp, ir.ArrayParam) and lp.buf.type.elt is rp.buf.type.elt and len(lp.shape) == len(rp.shape))
+    )
+    for lp, rp in zip(left_params, right_params, strict=True)
+  ):
+    return _extract_pointwise_array_combiner(fn, left_params, right_params, output_paths)
+
+  return None
+
+
+def _extract_pointwise_array_combiner(
+  fn: ir.Function,
+  left_params: list,
+  right_params: list,
+  output_paths: list[str],
+) -> tuple[CoupledGroupLaw, ...] | None:
+  """Peel pointwise/broadcast axes from pure IndexMap array computations to prove the scalar core combiner."""
+  k = len(left_params)
+  if len(fn.results) != k:
+    return None
+
+  # Map each input ArrayParam buf UID -> fresh scalar core Var, and ScalarParam var UID -> itself
+  buf_to_core_var: dict[int, ir.Var] = {}
+  left_core: list[ir.Var] = []
+  right_core: list[ir.Var] = []
+  for lp, rp in zip(left_params, right_params, strict=True):
+    if isinstance(lp, ir.Var):
+      left_core.append(lp)
+      right_core.append(rp)
+    elif isinstance(lp, ir.ArrayParam):
+      lv = ir.Var(f"a_{lp.buf.name}", lp.buf.type.elt)
+      rv = ir.Var(f"b_{rp.buf.name}", rp.buf.type.elt)
+      buf_to_core_var[lp.buf.uid] = lv
+      buf_to_core_var[rp.buf.uid] = rv
+      left_core.append(lv)
+      right_core.append(rv)
+    else:
+      return None
+
+  # Inline pure IndexMap bodies (no reductions/scans/scatters/stencils) into a single flat scalar core block!
+  core_block: list[ir.Stmt] = []
+  buf_to_expr: dict[int, ir.Expr] = dict(buf_to_core_var)
+  shared_pw_rank: int | None = None
+
+  def _replace_loads(e: ir.Expr) -> ir.Expr | None:
+    if isinstance(e, ir.Load):
+      if isinstance(e.buf, ir.Var) and e.buf.uid in buf_to_expr:
+        return buf_to_expr[e.buf.uid]
+      return None
+    if isinstance(e, (ir.Var, ir.Const)):
+      return e
+    if isinstance(e, ir.Cast):
+      a = _replace_loads(e.arg)
+      return None if a is None else ir.Cast(a, e.type)
+    if isinstance(e, ir.Prim):
+      new_args = []
+      for arg in e.args:
+        na = _replace_loads(arg)
+        if na is None:
+          return None
+        new_args.append(na)
+      return ir.Prim(e.op, tuple(new_args), e.type)
+    return None
+
+  def _is_pointwise_load(load: ir.Load, map_idx: tuple[ir.Var, ...]) -> bool:
+    """Verify a load is pointwise or broadcast (no stencil offsets or cross-axis shifts)."""
+    if not isinstance(load.buf, ir.Var) or load.buf.uid not in buf_to_expr:
+      return False
+    # Reject non-pointwise stencil arithmetic like `i - 1` or `i + 1` on map index vars
+    idx_uids = {v.uid for v in map_idx}
+    for sub in ir.walk_expr(load.index):
+      if isinstance(sub, ir.Prim) and sub.op in ("sub", "floordiv", "mod"):
+        if any(isinstance(v, ir.Var) and v.uid in idx_uids for v in ir.walk_expr(sub)):
+          return False
+    return True
+
+  for s in fn.body:
+    if isinstance(s, (ir.Alloc, ir.Check, ir.Comment, ir.Incref, ir.Release, ir.ReleaseScope)):
+      continue
+    if isinstance(s, ir.Assign):
+      if isinstance(s.var.type, ir.BufType):
+        if isinstance(s.value, ir.Var) and s.value.uid in buf_to_expr:
+          buf_to_expr[s.var.uid] = buf_to_expr[s.value.uid]
+        continue
+      ne = _replace_loads(s.value)
+      if ne is None:
+        return None
+      core_block.append(ir.Assign(s.var, ne))
+      continue
+    if isinstance(s, ir.IndexMap):
+      # Must be pure pointwise (no nested IndexReduce/IndexScan/ForRange/While)
+      if any(
+        isinstance(sub, (ir.IndexReduce, ir.IndexScan, ir.IndexScatter, ir.IndexFilter, ir.ForRange, ir.While))
+        for sub in ir.walk_stmts(s.body)
+      ):
+        return None
+      rank = len(s.index)
+      shared_pw_rank = rank if shared_pw_rank is None else min(shared_pw_rank, rank)
+      for sub in s.body:
+        if isinstance(sub, (ir.ReleaseScope, ir.Comment, ir.Check)):
+          continue
+        if isinstance(sub, ir.Assign):
+          if isinstance(sub.var.type, ir.BufType):
+            return None
+          for e in ir.walk_expr(sub.value):
+            if isinstance(e, ir.Load) and not _is_pointwise_load(e, s.index):
+              return None
+          ne = _replace_loads(sub.value)
+          if ne is None:
+            return None
+          core_block.append(ir.Assign(sub.var, ne))
+        elif isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+          for e in ir.walk_expr(sub.value):
+            if isinstance(e, ir.Load) and not _is_pointwise_load(e, s.index):
+              return None
+          ne = _replace_loads(sub.value)
+          if ne is None:
+            return None
+          v = ir.Var(f"core_{sub.buf.name}", ne.type)
+          core_block.append(ir.Assign(v, ne))
+          buf_to_expr[sub.buf.uid] = v
+        elif isinstance(sub, ir.If):
+          # Handle pure scalar If inside IndexMap
+          def _rewrite_blk(blk: list[ir.Stmt]) -> list[ir.Stmt] | None:
+            out_b: list[ir.Stmt] = []
+            for st in blk:
+              if isinstance(st, ir.Assign) and not isinstance(st.var.type, ir.BufType):
+                ne2 = _replace_loads(st.value)
+                if ne2 is None:
+                  return None
+                out_b.append(ir.Assign(st.var, ne2))
+              elif isinstance(st, ir.If):
+                nc2 = _replace_loads(st.cond)
+                t2, e2 = _rewrite_blk(st.then), _rewrite_blk(st.orelse)
+                if nc2 is None or t2 is None or e2 is None:
+                  return None
+                out_b.append(ir.If(nc2, t2, e2))
+              elif isinstance(st, (ir.Comment, ir.Check)):
+                continue
+              else:
+                return None
+            return out_b
+
+          nc = _replace_loads(sub.cond)
+          t_b, e_b = _rewrite_blk(sub.then), _rewrite_blk(sub.orelse)
+          if nc is None or t_b is None or e_b is None:
+            return None
+          core_block.append(ir.If(nc, t_b, e_b))
+        else:
+          return None
+      continue
+    return None
+
+  out_exprs: list[ir.Expr] = []
+  for r in fn.results:
+    if isinstance(r, ir.Expr):
+      out_exprs.append(r)
+    elif isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in buf_to_expr:
+      out_exprs.append(buf_to_expr[r.buf.uid])
+    else:
+      return None
+
+  # Backward live-slice so dead stride/count shape computations are dropped before symbolic proof
+  live: set[int] = {v.uid for e in out_exprs for v in ir.walk_expr(e) if isinstance(v, ir.Var)}
+  sliced: list[ir.Stmt] = []
+  for st in reversed(core_block):
+    defs_in_st = {v.uid for sub in ir.walk_stmts([st]) for v in ir.stmt_defs(sub)}
+    if defs_in_st & live:
+      sliced.append(st)
+      for sub in ir.walk_stmts([st]):
+        for ex in ir.stmt_exprs(sub):
+          for v in ir.walk_expr(ex):
+            if isinstance(v, ir.Var):
+              live.add(v.uid)
+  sliced.reverse()
+
+  pw_axes = tuple(range(shared_pw_rank)) if shared_pw_rank else ()
+  return analyze_combiner_ir(
+    sliced,
+    left_core,
+    right_core,
+    out_exprs,
+    leaf_paths=tuple(output_paths),
+    pointwise_axes=pw_axes,
+    core_axes=(),
+  )
+
+
+def summarize_function_ir(
+  fn: ir.Function,
+  names: tuple[str, ...],
+  arg_keys: tuple,
+  result_spec: tuple,
+) -> FunctionAlgebraicSummary:
+  """Build a complete :class:`FunctionAlgebraicSummary` from elaborated operator IR."""
+  inputs_summary, input_leaves = _key_to_input_leaves(names, arg_keys, fn.params)
+  (
+    uid_to_in,
+    uid_ops,
+    buf_axis_roles,
+    buf_producer,
+    buf_readers,
+    _buf_ex,
+    _buf_stab,
+    all_op_kinds,
+    semirings,
+    mat_terms,
+  ) = _analyze_function_dataflow(fn, input_leaves)
+
+  # Build output ValueSummary tree mirroring result_spec
+  r_idx = [0]
+  output_paths: list[str] = []
+  buf_to_out_paths: dict[int, list[str]] = defaultdict(list)
+
+  def walk_res(spec: tuple, path: str) -> ValueSummary:
+    tag = spec[0]
+    if tag == "s":
+      idx = r_idx[0]
+      r_idx[0] += 1
+      res = fn.results[idx]
+      output_paths.append(path)
+      deps = frozenset(uid_to_in.get(res.uid, set())) if isinstance(res, ir.Var) else frozenset()
+      ops_used = frozenset(uid_ops.get(res.uid, set())) if isinstance(res, ir.Var) else frozenset()
+      ex = Exactness.FP_REASSOC if (res.type.kind == "f" and "IndexReduce" in ops_used) else Exactness.EXACT
+      return PrimarySummary(
+        path=path,
+        dtype=str(res.type),
+        ndim=0,
+        depends_on=deps,
+        operator_kinds=ops_used,
+        exactness=ex,
+      )
+    if tag == "a":
+      idx = r_idx[0]
+      r_idx[0] += 1
+      res = fn.results[idx]
+      assert isinstance(res, ir.ArrayResult)
+      output_paths.append(path)
+      buid = res.buf.uid if isinstance(res.buf, ir.Var) else -1
+      buf_to_out_paths[buid].append(path)
+      deps = frozenset(uid_to_in.get(buid, set()))
+      ops_used = frozenset(uid_ops.get(buid, set()))
+      if buid in buf_axis_roles:
+        pw, cr = buf_axis_roles[buid]
+      else:
+        pw, cr = tuple(AxisRole(i, "pointwise") for i in range(len(res.shape))), ()
+      ex = (
+        Exactness.FP_REASSOC if (res.elt.kind == "f" and (ops_used & {"IndexReduce", "IndexScan"})) else Exactness.EXACT
+      )
+      return PrimarySummary(
+        path=path,
+        dtype=str(res.elt),
+        ndim=len(res.shape),
+        pointwise_axes=pw,
+        core_axes=cr,
+        depends_on=deps,
+        operator_kinds=ops_used,
+        exactness=ex,
+      )
+    if tag == "n":
+      return StaticSummary(path=path, value=None)
+    if tag == "static":
+      return StaticSummary(path=path, value=spec[1])
+    if tag == "t":
+      items = tuple(walk_res(ch, f"{path}[{i}]") for i, ch in enumerate(spec[1:]))
+      return TupleSummary(path=path, items=items)
+    if tag == "rec":
+      rec: Record = spec[1]
+      inner = spec[2]
+      inner_specs = inner[1:] if inner[0] == "t" else (inner,)
+      fields_map: dict[str, ValueSummary] = {}
+      for fname, fspec in zip(rec.names, inner_specs, strict=True):
+        fields_map[fname] = walk_res(fspec, f"{path}.{fname}")
+      invs = _detect_record_invariants(rec.cls, fields_map)
+      return RecordSummary(path=path, record_type=rec.cls, fields=fields_map, invariants=invs)
+    if tag == "r":
+      idx0 = r_idx[0]
+      r_idx[0] += 3
+      items = tuple(PrimarySummary(path=f"{path}.{nm}", dtype="int64", ndim=0) for nm in ("start", "stop", "step"))
+      for nm in ("start", "stop", "step"):
+        output_paths.append(f"{path}.{nm}")
+      _ = idx0
+      return TupleSummary(path=path, items=items)
+    return StaticSummary(path=path, value=spec)
+
+  out_summary = walk_res(result_spec, "out")
+
+  # Collect shared intermediates across sibling outputs
+  shared: list[SharedIntermediate] = []
+  for buid, reader_bufs in buf_readers.items():
+    consumers: list[str] = []
+    for rb in sorted(reader_bufs):
+      consumers.extend(buf_to_out_paths.get(rb, ()))
+    if len(consumers) >= 2:
+      shared.append(SharedIntermediate(buf_producer.get(buid, "IndexMap"), tuple(sorted(set(consumers)))))
+
+  # Infer combiner laws if the function has combiner shape (2*k -> k)
+  combiner_laws = _extract_combiner_from_function(fn, input_leaves, output_paths, mat_terms) or ()
+
+  # Project coupled_groups and shared_intermediates onto the root container summary
+  if isinstance(out_summary, TupleSummary) and (combiner_laws or shared):
+    out_summary = TupleSummary(
+      path=out_summary.path,
+      items=out_summary.items,
+      coupled_groups=combiner_laws,
+      shared_intermediates=tuple(shared),
+    )
+  elif isinstance(out_summary, RecordSummary) and (combiner_laws or shared):
+    out_summary = RecordSummary(
+      path=out_summary.path,
+      record_type=out_summary.record_type,
+      fields=out_summary.fields,
+      coupled_groups=combiner_laws,
+      shared_intermediates=tuple(shared),
+      invariants=out_summary.invariants,
+    )
+
+  return FunctionAlgebraicSummary(
+    name=fn.name,
+    inputs=inputs_summary,
+    output=out_summary,
+    combiner_laws=combiner_laws,
+    semirings=semirings,
+    shared_intermediates=tuple(shared),
+    operator_kinds=all_op_kinds,
+  )
+
+
+# ---------------------------------------------------------------------------
+# Public entry point: inspect_algebraic_properties(fn, *args, **kwargs)
+# (Elaborates to typed operator IR ONLY — zero JIT / C / CUDA compilation!)
+# ---------------------------------------------------------------------------
+
+_inspect_lock = threading.RLock()
+
+
+def _unwrap_callable(fn: Any, n_args: int) -> pytypes.FunctionType:
+  """Normalize plain Python functions, lambdas, ``@par.jit`` wrappers, or ufuncs into a FunctionType."""
+  if hasattr(fn, "__parakeet_fn__"):
+    fn = fn.__parakeet_fn__
+  if isinstance(fn, pytypes.FunctionType):
+    return fn
+  if isinstance(fn, pytypes.MethodType):
+    self_obj = fn.__self__
+    underlying = fn.__func__
+    if n_args == 1:
+      return lambda a: underlying(self_obj, a)
+    if n_args == 2:
+      return lambda a, b: underlying(self_obj, a, b)
+    return lambda *xs: underlying(self_obj, *xs)
+  # NumPy ufunc or Parakeet prims.UFunc
+  if callable(fn):
+    if n_args == 1:
+      return lambda a: fn(a)
+    if n_args == 2:
+      return lambda a, b: fn(a, b)
+    if n_args == 3:
+      return lambda a, b, c: fn(a, b, c)
+    return lambda *xs: fn(*xs)
+  raise TypeError(f"inspect_algebraic_properties expects a callable, got {type(fn).__name__}")
+
+
+def _elaborate_no_jit(fn: pytypes.FunctionType, args: tuple, kwargs: dict):
+  """Elaborate ``fn`` on example arguments to typed operator IR without compiling native code."""
+  from ..backends.device import DeviceArray
+  from ..frontend import signature as sig
+  from ..frontend.elab import Elaborator, ElabState, Options, Restart
+
+  bound = inspect.signature(fn).bind(*args, **kwargs)
+  bound.apply_defaults()
+  names = tuple(bound.arguments)
+  values = list(bound.arguments.values())
+
+  leaves: list = []
+  fixups: list = []
+  arg_keys = tuple(sig.classify(v, leaves, fixups) for v in values)
+  fn_key = sig.classify(fn, leaves, fixups)
+  cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+
+  leaf_shapes = {
+    i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+    for i, lv in enumerate(leaves)
+    if isinstance(lv, (np.ndarray, DeviceArray))
+  }
+  options = Options(bounds_check=False, parallel=True, fusion=True, tiling=False, blas=False)
+  state = ElabState()
+
+  def _rewrite_keys(ak, ck, static):
+    if not static:
+      return ak, ck
+    pos = [0]
+    a2 = tuple(sig.with_static_leaves(k, leaves, static, pos) for k in ak)
+    c2 = tuple((n, sig.with_static_leaves(k, leaves, static, pos)) for n, k in ck)
+    return a2, c2
+
+  with _inspect_lock:
+    while True:
+      static = frozenset(state.static_leaves)
+      ak2, ck2 = _rewrite_keys(arg_keys, cell_keys, static)
+      try:
+        elaborated = Elaborator(fn, (names, ak2, ck2), state, options, leaf_shapes=leaf_shapes).run()
+        return elaborated, names, ak2
+      except Restart:
+        state.restarts += 1
+        if state.restarts > 64:
+          raise
+
+
+def inspect_algebraic_properties(fn: Any, *example_args: Any, **example_kwargs: Any) -> FunctionAlgebraicSummary:
+  """Infer algebraic properties and structural summaries for any Python function without JIT compilation.
+
+  Works on plain Python functions, lambdas, ``@par.jit`` callables, NumPy /
+  Parakeet ufuncs, and functions taking or returning scalars, NumPy arrays,
+  tuples, dataclasses, ``MaskedArray``s, ``RaggedArray``s, ``arrow.Table``s,
+  or ``DataFrame``s.
+  """
+  py_fn = _unwrap_callable(fn, len(example_args))
+  elaborated, names, arg_keys = _elaborate_no_jit(py_fn, example_args, example_kwargs)
+  summary = summarize_function_ir(elaborated.function, names, arg_keys, elaborated.result_spec)
+  # Preserve user-facing name for lambdas/ufuncs
+  display_name = getattr(fn, "__name__", summary.name)
+  if display_name and display_name != summary.name:
+    summary = FunctionAlgebraicSummary(
+      name=display_name,
+      inputs=summary.inputs,
+      output=summary.output,
+      combiner_laws=summary.combiner_laws,
+      semirings=summary.semirings,
+      shared_intermediates=summary.shared_intermediates,
+      operator_kinds=summary.operator_kinds,
+    )
+  return summary

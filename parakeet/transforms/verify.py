@@ -427,17 +427,28 @@ def verify(fn: Function, phase: str = "") -> Function:
         f = s.fold
         if f.init is not None:
           check_expr(f.init, visible, f"IndexScan init for {f.result.name}")
+        for cy in f.carries:
+          if cy.init is not None:
+            check_expr(cy.init, visible, f"IndexScan carry init for {cy.result.name}")
         check_scope(s.scope)
         body_vis = set(visible)
         body_vis.add(s.index.uid)
         check_block(s.body, body_vis)
         check_expr(f.value, body_vis, "IndexScan fold value")
+        for cy in f.carries:
+          check_expr(cy.value, body_vis, "IndexScan carry value")
         comb_vis = set(body_vis)
         comb_vis.update((f.a.uid, f.b.uid))
+        for cy in f.carries:
+          comb_vis.update((cy.a.uid, cy.b.uid))
         check_block(f.combine, comb_vis)
         check_expr(f.combined, comb_vis, "IndexScan combiner")
+        for cy in f.carries:
+          check_expr(cy.combined, comb_vis, "IndexScan carry combiner")
         emit_vis = set(body_vis)
         emit_vis.add(f.result.uid)
+        for cy in f.carries:
+          emit_vis.add(cy.result.uid)
         check_block(s.emit, emit_vis)
 
   check_scope(fn.scope)
