@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.31.0
+
+Build typed, shape-checked array expressions and bounded loops directly from Python without parsing the builder source. Lower the same graph into Parakeet or export StableHLO and execute through optional JAX PJRT.
+
 ## 1.30.2
 
 Emit direct PTX for column-tiled multi-axis reductions, including shared accumulator storage, synchronized combines, partitioned domains and atomic epilogues. Compare PTX, NVRTC and JAX on verified projected moments.
