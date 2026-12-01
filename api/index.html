@@ -2702,6 +2702,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#sparse-and-columnar-inputs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sparse and columnar inputs
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4627,6 +4638,17 @@
         
       </ul>
     </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sparse-and-columnar-inputs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sparse and columnar inputs
+      
+    </span>
+  </a>
   
 </li>
         
@@ -8038,7 +8060,11 @@ with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
 
     </div>
 
-</div><h2 id="structured-folds-and-rewrite-inspection">Structured folds and rewrite inspection<a class="headerlink" href="#structured-folds-and-rewrite-inspection" title="Permanent link">&para;</a></h2>
+</div><h3 id="sparse-and-columnar-inputs">Sparse and columnar inputs<a class="headerlink" href="#sparse-and-columnar-inputs" title="Permanent link">&para;</a></h3>
+<p>Pass a SciPy CSR or CSC matrix directly to a compiled function that uses <code>matrix @ rhs</code>. <code>parakeet.from_scipy(matrix)</code> exposes its data, indices and pointers as borrowed arrays. Duplicate entries contribute independently. <code>parakeet.normalize_rows(matrix, target)</code> scales floating CSR data and preserves rows whose sum is zero. In-memory AnnData inputs expose <code>X</code>, <code>obs</code>, <code>var</code>, and their row names. Adapter validation runs at conversion time. Convert once and use <code>parakeet.to_device</code> to reuse the same buffers across GPU calls.</p>
+<p><code>parakeet.from_pysam(records)</code> snapshots records that share a reference header. <code>parakeet.from_alignment_arrow(source)</code> accepts SAM text fields, including Arrow dictionary reference names. For the polars-bio <code>chrom</code> schema, pass <code>position_base=0</code> or <code>position_base=1</code> to match the reader configuration. The resulting positions start at zero. Missing reference or mate positions use −1. A missing template length uses the SAM convention of zero.</p>
+<p><code>parakeet.from_packed_columns(source, references)</code> borrows the numerical fields of a normalized Arrow batch. Supply integer vectors <code>chrom_id, pos, mapq, flag, tlen, rnext, pnext, lengths</code>, a list of uint32 words per row for <code>cigar</code>, and lists of uint8 bytes for <code>seq</code> and <code>qual</code>. Each row's first base occupies the high nibble. <code>parakeet.alignment.coverage</code> counts aligned bases over a half-open interval, and <code>pileup_codes</code> returns a base code or −1 per read.</p>
+<h2 id="structured-folds-and-rewrite-inspection">Structured folds and rewrite inspection<a class="headerlink" href="#structured-folds-and-rewrite-inspection" title="Permanent link">&para;</a></h2>
 
 
 <div class="doc doc-object doc-function">
