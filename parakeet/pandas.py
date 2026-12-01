@@ -36,12 +36,13 @@ import numpy as np
 
 from . import arrow as _arrow
 from .arrow import MaskedArray, Table
-from .encoded import EncodedArray
+from .encoded import EncodedArray, _ragged_matches
 from .index import FrozenHashTable
 from .lib.adverbs import imap as _pimap
 from .lib.adverbs import map as _pmap
 from .lib.adverbs import scan as _pscan
 from .lib.adverbs import scatter_reduce
+from .lib.table_expressions import register_expressions
 from .ragged import RaggedArray
 
 API_BASELINE: dict[str, str] = {
@@ -70,7 +71,7 @@ UNSUPPORTED_OPERATIONS: dict[str, str] = {
   "Arbitrary Python object columns": "Only numeric, bool, naive datetime64/timestamp, MaskedArray, and RaggedArray[uint8] (UTF-8 bytes) columns are supported",
   "Timezone-aware datetime / Period / Timedelta": "Convert timezone-aware timestamps to UTC naive datetime64 or int64 epoch units before @par.jit",
   "String regex & locale collation": "Use s.str.{len,startswith,endswith,contains,lower,upper} or byte-level RaggedArray[uint8] kernels",
-  "Dynamic runtime df.query() / df.eval()": "Write standard Python/NumPy filter expressions (df[(df.price > 50) & df.active])",
+  "Dynamic runtime df.query() / df.eval()": "Column expressions require a compile-time string",
   "Data-dependent output column schemas": "pivot_table() returns a dense PivotTable(index, columns, values) rather than dynamically named DataFrame columns",
   "rolling / expanding custom Python UDFs": "Use rolling(w).{sum,mean,min,max,var,std}(), expanding().{sum,mean,min,max}(), ewm().{mean,var,std}(), or par.imap / par.scan directly",
 }
@@ -2295,6 +2296,15 @@ class DataFrame:
       out = {**out, c2: vals}
     return DataFrame(Table(out))
 
+  def query(self, expr):
+    """Select rows using a static boolean column expression."""
+    return from_pandas(to_pandas(self).query(expr, level=1))
+
+  def eval(self, expr):
+    """Evaluate a static arithmetic expression or functional column assignment."""
+    result = to_pandas(self).eval(expr, level=1)
+    return from_pandas(result) if hasattr(result, "index") else result
+
   def pivot_table(self, values: str, index: str, columns: str, aggfunc="mean"):
     return pivot_table(self, values=values, index=index, columns=columns, aggfunc=aggfunc)
 
@@ -2621,6 +2631,68 @@ class PivotTable:
 def merge(left: DataFrame, right: DataFrame, on: str, how: str = "inner", suffixes=("_x", "_y")) -> DataFrame:
   """Module-level keyed join matching ``pd.merge(left, right, on=..., how='inner')``."""
   return left.merge(right, on=on, how=how, suffixes=suffixes)
+
+
+def _category_mask(raw, category):
+  base = raw.data if isinstance(raw, MaskedArray) else raw
+  mask = _ragged_matches(base, category) if isinstance(base, RaggedArray) else base == category
+  return mask & raw.valid if isinstance(raw, MaskedArray) else mask
+
+
+def _dummy_columns(raw, categories, prefix, sep, drop_first, dtype):
+  if categories is None and isinstance(raw, EncodedArray) and isinstance(raw.domain, tuple):
+    categories = raw.domain
+  if not isinstance(categories, tuple):
+    raise ValueError("get_dummies requires an explicit tuple of categories or a static string dictionary")
+  out = {}
+  for i, category in enumerate(categories):
+    if not isinstance(category, str):
+      raise TypeError("DataFrame column names require static text categories")
+    if not drop_first or i > 0:
+      key = category if prefix is None else prefix + sep + category
+      if key in out:
+        raise ValueError("duplicate dummy column name")
+      mask = _category_mask(raw, category)
+      out = {**out, key: mask if dtype is None else mask.astype(dtype)}
+  return out
+
+
+def get_dummies(
+  data,
+  prefix=None,
+  prefix_sep="_",
+  dummy_na=False,
+  columns=None,
+  sparse=False,
+  drop_first=False,
+  dtype=None,
+  *,
+  categories=None,
+):
+  """Encode known text categories as statically named columns. Unrepresented values have all-zero indicators."""
+  if sparse or dummy_na:
+    raise ValueError("sparse results and non-string null column names are unsupported")
+  if isinstance(data, DataFrame):
+    selected = columns
+    if selected is None:
+      selected = ()
+      for key in data.table.column_names:
+        raw = data.table.columns[key]
+        base = raw.data if isinstance(raw, MaskedArray) else raw
+        if isinstance(base, (EncodedArray, RaggedArray)):
+          selected = (*selected, key)
+    out = {k: v for k, v in data.table.columns.items() if k not in selected}
+    for key in selected:
+      labels = categories[key] if isinstance(categories, dict) else categories
+      label = key if prefix is None else (prefix[key] if isinstance(prefix, dict) else prefix)
+      additions = _dummy_columns(data.table.columns[key], labels, label, prefix_sep, drop_first, dtype)
+      for k, v in additions.items():
+        if k in out:
+          raise ValueError("duplicate dummy column name")
+        out = {**out, k: v}
+    return DataFrame(Table(out))
+  raw = data.values if isinstance(data, Series) else data
+  return DataFrame(Table(_dummy_columns(raw, categories, prefix, prefix_sep, drop_first, dtype)))
 
 
 def pivot_table(data: DataFrame, values: str, index: str, columns: str, aggfunc="mean") -> PivotTable:
@@ -2954,11 +3026,13 @@ def _col_to_pandas_values(v: Any):
   return np.asarray(v)
 
 
-def to_pandas(obj: Series | DataFrame | Table | MaskedArray):
+def to_pandas(obj: Series | DataFrame | Table | MaskedArray | PivotTable):
   """Convert a Parakeet :class:`DataFrame`, :class:`Series`, :class:`Table`, or
   :class:`MaskedArray` to a pandas object (requires ``pandas`` installed)."""
   import pandas as _pd
 
+  if isinstance(obj, PivotTable):
+    return _pd.DataFrame(obj.values, index=_col_to_pandas_values(obj.index), columns=_col_to_pandas_values(obj.columns))
   if isinstance(obj, DataFrame):
     obj = obj.table
   if isinstance(obj, Table):
@@ -2999,6 +3073,7 @@ def _register_optional_pandas() -> None:
     ("concat", concat),
     ("cut", cut),
     ("qcut", qcut),
+    ("get_dummies", get_dummies),
     ("pivot_table", pivot_table),
     ("isna", isna),
     ("isnull", isna),
@@ -3010,6 +3085,9 @@ def _register_optional_pandas() -> None:
     target = getattr(_pd, pd_name, None)
     if target is not None:
       _source(target, name=f"pandas.{pd_name}")(pk_fn)
+
+
+register_expressions(DataFrame, Series, MaskedArray)
 
 
 def api_info() -> dict[str, str]:
@@ -3045,6 +3123,7 @@ __all__ = [
   "concat",
   "cut",
   "from_pandas",
+  "get_dummies",
   "isna",
   "merge",
   "merge_asof",

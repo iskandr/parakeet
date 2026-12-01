@@ -345,7 +345,7 @@ def test_pandas_wild_tutorials_live_parity():
   # Missing attribute on DataFrame gives clean TypeInferenceError
   @par.jit
   def bad_df_attr(d):
-    return d.query("price > 100")
+    return d.no_such_column
 
   with pytest.raises(par.TypeInferenceError, match="DataFrame has no column or attribute"):
     bad_df_attr(df)
