@@ -758,6 +758,7 @@ class ArrayParam:
   shape: tuple[Var, ...]
   strides: tuple[Var, ...] | None  # None: Packed layout, all strides derived from shape
   writes: bool = False  # generated code may store into it
+  disjoint: bool = False  # proven separate from every other marked argument
   stride_axes: tuple[int, ...] | None = None  # axes whose runtime strides appear in ``strides``
 
 
@@ -782,6 +783,10 @@ class Function:
   dim_samples: dict[int, int] = field(default_factory=dict)  # planning estimates, never emitted as constants
   order_guards: list = field(default_factory=list)
   dim_guards: set[tuple] = field(default_factory=set)  # relied-upon (leaf_idx, axis, DimInfo) guards
+
+  @property
+  def disjoint_params(self):
+    return {p.buf.uid for p in self.params if isinstance(p, ArrayParam) and p.disjoint}
 
 
 # --------------------------------------------------------------------------

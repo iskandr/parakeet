@@ -94,7 +94,11 @@ class ArrayMixin:
     if a & b:
       return True
     # two different inputs may overlap in the caller's memory
-    return any(r.scope is None for r in a) and any(r.scope is None for r in b)
+    external_a = [r for r in a if r.scope is None]
+    external_b = [r for r in b if r.scope is None]
+    return bool(external_a and external_b) and any(
+      r.param is None or not r.param.disjoint for r in (*external_a, *external_b)
+    )
 
   def record_store(self, arr: ArrayVal) -> None:
     roots = self.get_roots(arr)

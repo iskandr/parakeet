@@ -824,13 +824,14 @@ class BufferInfo:
   local_allocs: set[int] = field(default_factory=set)
   root_alloc: dict[int, int] = field(default_factory=dict)
   readonly_params: set[int] = field(default_factory=set)
+  disjoint_params: set[int] = field(default_factory=set)
   escapes: set[int] = field(default_factory=set)
   store_counts: dict[int, int] = field(default_factory=dict)
   readers: dict[int, int] = field(default_factory=dict)
 
   @classmethod
   def analyze(cls, fn: ir.Function) -> BufferInfo:
-    info = cls()
+    info = cls(disjoint_params=fn.disjoint_params)
     for p in fn.params:
       if isinstance(p, ir.ArrayParam) and not p.writes:
         info.readonly_params.add(p.buf.uid)
@@ -911,7 +912,7 @@ class BufferInfo:
       return True
     ext1 = [u for u in r1 if u not in self.local_allocs]
     ext2 = [u for u in r2 if u not in self.local_allocs]
-    return bool(ext1 and ext2)
+    return bool(ext1 and ext2) and any(u not in self.disjoint_params for u in (*ext1, *ext2))
 
 
 # ---------------------------------------------------------------------------

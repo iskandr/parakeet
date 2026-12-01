@@ -119,6 +119,7 @@ class Options:
   """Frontend switches (part of every specialization key)."""
 
   bounds_check: bool = True
+  disjoint_inputs: bool = False  # selected by a runtime alias guard after ordinary elaboration
   parallel: bool = True
   fusion: bool = True
   tiling: bool = True
@@ -1020,6 +1021,9 @@ class Elaborator(ArrayMixin):
         cells[cname] = Undefined(cname, "is a closure variable that has not been assigned yet")
       else:
         cells[cname] = self.value_from_key(ckey, "arg", pos, cname)
+    if self.options.disjoint_inputs:
+      for param in self.array_params:
+        param.disjoint = True
     root = PyFunc(fn, cells)
     try:
       result = self.call_user(root, [], {}, None, env=dict(zip(self.arg_keys[0], arg_values)))

@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .backends import blas
-from .backends.device import DeviceArray
+from .backends.device import DeviceArray, NativeDeviceBuffer
 from .config import config, normalize_backend
 from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalError, ParakeetError
 from .frontend import signature as sig
@@ -101,6 +101,39 @@ _PY_EXC = {
 }
 
 
+def _disjoint_arrays(values):
+  """Prove pairwise disjoint byte extents in both host and native device memory."""
+  host_ranges = []
+  device_ranges = []
+  for value in values:
+    if isinstance(value, DeviceArray):
+      if not value.nbytes:
+        continue
+      host_ranges.append((value._addr, value._addr + value.nbytes))
+      buf = value._dev_buf
+      if buf is not None:
+        if isinstance(buf, NativeDeviceBuffer):
+          ptr = buf.ptr
+        elif isinstance(buf, np.ndarray):
+          ptr = buf.ctypes.data
+        else:
+          ptr = getattr(getattr(buf, "data", None), "ptr", None)
+        if ptr is None:
+          return False
+        device_ranges.append((ptr, ptr + value.nbytes))
+    elif isinstance(value, np.ndarray) and value.size:
+      if value.flags.c_contiguous:
+        start = value.ctypes.data
+        host_ranges.append((start, start + value.nbytes))
+      else:
+        host_ranges.append(_byte_bounds(value))
+  for ranges in (host_ranges, device_ranges):
+    ranges.sort()
+    if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
+      return False
+  return True
+
+
 class Specialization:
   """One compiled version of a function for specific argument types."""
 
@@ -120,6 +153,7 @@ class Specialization:
         if isinstance(p, ArrayParam):
           p.writes = True
     self.plan = module.params_plan
+    self.alias_sensitive = False
 
   # ---- introspection ---------------------------------------------------------
 
@@ -156,6 +190,13 @@ class Specialization:
   # ---- calling ---------------------------------------------------------------
 
   def run(self, leaves: list):
+    if self.function.disjoint_params and not _disjoint_arrays(
+      [value for p, value in zip(self.function.params, leaves) if isinstance(p, ArrayParam) and p.disjoint]
+    ):
+      raise ValueError("specialization requires disjoint input buffers")
+    return self._run(leaves)
+
+  def _run(self, leaves: list):
     mod = self.module
     backend = self.backend
     dev = backend._device
@@ -638,7 +679,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
-    result = spec.run(leaves)
+    result = spec._run(leaves)
     for original, converted in fixups:
       if original.flags.writeable:
         np.copyto(original, converted, casting="unsafe")
@@ -698,6 +739,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   def _match(spec: Specialization, leaves: list, fixups: list) -> list | None:
     """Runtime parameter list for ``spec``, or None if a shape guard or a guard
     on a global/closure variable no longer holds."""
+    if spec.alias_sensitive and bool(spec.function.disjoint_params) != _disjoint_arrays(leaves):
+      return None
     if any(not guard.matches(leaves) for guard in spec.function.order_guards):
       return None
     if spec.dim_guards:
@@ -726,7 +769,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       _passed_leaves(k, lv, [0], passed)
     return passed
 
-  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options) -> Specialization:
+  def _elaborate(self, names, arg_keys, cell_keys, leaves, options, state):
     leaf_shapes = (
       {
         i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
@@ -736,13 +779,19 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       if options.shape_specialization
       else None
     )
-    state = ElabState(static_leaves=set(table.static.get(type_key, ())))
     while True:
       static = frozenset(state.static_leaves)
       keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
       try:
         elaborated = Elaborator(self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes).run()
-        break
+        alias_sensitive = sum(isinstance(v, (np.ndarray, DeviceArray)) for v in leaves) > 1 and (
+          elaborated.writes_unknown or any(isinstance(p, ArrayParam) and p.writes for p in elaborated.function.params)
+        )
+        if alias_sensitive and not options.disjoint_inputs and _disjoint_arrays(leaves):
+          options.disjoint_inputs = True
+          state = ElabState(static_leaves=set(static))
+          continue
+        return elaborated, keys, static, alias_sensitive
       except Restart:
         state.restarts += 1
         if state.restarts > MAX_RESTARTS:
@@ -752,6 +801,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       except CompileError as e:
         e.add_note(f"while compiling {self.fn.__qualname__}({', '.join(sig.describe(k) for k in arg_keys)})")
         raise
+
+  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options) -> Specialization:
+    state = ElabState(static_leaves=set(table.static.get(type_key, ())))
+    elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
     from .transforms import pipeline
 
     elaborated.operators = fmt_function(elaborated.function)  # before the passes: the operator level
@@ -761,6 +814,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     pipeline.run(elaborated.function, options, trace)
     module = backend.build(elaborated.function, options.target)
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
+    spec.alias_sensitive = alias_sensitive
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)
@@ -796,31 +850,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       device=backend.device(),
       tensor_cores=config.tensor_cores or config.fast_math,
     )
-    leaf_shapes = (
-      {
-        i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
-        for i, lv in enumerate(leaves)
-        if isinstance(lv, (np.ndarray, DeviceArray))
-      }
-      if options.shape_specialization
-      else None
-    )
-    state = ElabState()
-    while True:
-      static = frozenset(state.static_leaves)
-      keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
-      try:
-        elaborated = Elaborator(self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes).run()
-        break
-      except Restart:
-        state.restarts += 1
-        if state.restarts > MAX_RESTARTS:
-          raise InternalError(
-            f"type inference for {self.fn.__name__} did not converge after {MAX_RESTARTS} attempts"
-          ) from None
-      except CompileError as e:
-        e.add_note(f"while compiling {self.fn.__qualname__}({', '.join(sig.describe(k) for k in arg_keys)})")
-        raise
+    elaborated, _, _, _ = self._elaborate(names, arg_keys, cell_keys, leaves, options, ElabState())
     from .transforms import pipeline
 
     if _trace is not None:

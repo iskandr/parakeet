@@ -41,7 +41,7 @@ import numpy as np
 
 import parakeet as par
 from benchmarks.training_parity import compare_step, first_step, named_arrays
-from parakeet.tree import ravel_tree, tree_map_floating
+from parakeet.tree import ravel_tree
 
 
 @dataclass(frozen=True)
@@ -249,19 +249,11 @@ def step_batched_compiled(model, m, v, step, tokens, targets, causal, n_head, lr
   return loss_val, model, m, v
 
 
-def _store_leaf(destination, source):
-  destination[...] = source
-  return destination
-
-
 @par.jit
 def step_resident_compiled(model, m, v, step, tokens, targets, causal, n_head):
   """Keep the caller-owned model and Adam moments at stable device addresses."""
   loss, grads = _vg_batched(model, tokens, targets, causal, n_head)
-  updated, new_m, new_v = par.optim.adam_step(model, grads, m, v, step)
-  tree_map_floating(_store_leaf, model, updated)
-  tree_map_floating(_store_leaf, m, new_m)
-  tree_map_floating(_store_leaf, v, new_v)
+  par.optim.adam_step_inplace(model, grads, m, v, step)
   return loss
 
 
