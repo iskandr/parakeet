@@ -16,7 +16,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 
-from ..ndtypes import BufType, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir
 from .cfamily import defined_vars
 from .device import KernelPlan
@@ -745,8 +745,8 @@ class PtxEmitter:
     val = self.expr(s.value)
     elt = s.buf.type.elt
     if s.atomic:
-      if s.atomic == "add" and elt.name in ("float32", "float64", "int32", "uint32"):
-        ptx_ty = _PTX_ARITH_TYPE[elt.name]
+      if s.atomic == "add" and elt.name in CUDA_ATOMIC_ADD_TYPES:
+        ptx_ty = "u64" if elt.name in ("int64", "uint64") else _PTX_ARITH_TYPE[elt.name]
         old = self.new_reg(elt)
         self.emit(f"atom.global.add.{ptx_ty} {old}, [{addr}], {val};", defs=(old,), uses=(addr, val), side_effect=True)
         return

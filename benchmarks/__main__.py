@@ -156,11 +156,22 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
         raise ValueError(f"expected a nonempty {section} in {output.name}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
       failure = {"error": str(exc)}
+      report = {"failure": failure}
       if isinstance(exc, subprocess.CalledProcessError):
         failure["returncode"] = exc.returncode
+        # Some workers write valid rows before rejecting the run. Preserve them
+        # as diagnostics without admitting them to the successful stages.
+        try:
+          partial = json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+          partial = None
+        expected = list if section == "rows" else dict
+        if isinstance(partial, dict) and isinstance(partial.get(section), expected):
+          report["partial"] = partial
+          failure["rows"] = list(_row_failures(partial))
       failures[label] = failure
-      write_json(output, {"failure": failure}).replace(destination / output.name)
-      print(f"FAILED [{label}] {exc}", file=sys.stderr, flush=True)
+      write_json(output, report).replace(destination / output.name)
+      print(f"FAILED [{label}] {failure}", file=sys.stderr, flush=True)
       return None
     if errors := list(_row_failures(data)):
       failures[label] = {"rows": errors}

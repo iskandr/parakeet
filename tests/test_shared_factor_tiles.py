@@ -269,3 +269,26 @@ def test_bound_integer_values_and_varying_partitions_have_separate_keys():
   np.testing.assert_array_equal(scale(5), x * 5 + 3)
   np.testing.assert_array_equal(translate(6), x * 2 + 6)
   np.testing.assert_array_equal(affine(x, 4, 5), x * 4 + 5)
+
+
+def test_gpu_lane_order_uses_common_unit_stride():
+  from parakeet.ndtypes import BufType, Float32
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.analysis import IndexFacts
+  from parakeet.transforms.schedule import _coalesce_map
+
+  head, feature, row = (ir.Var(n, ops.I) for n in ("head", "feature", "row"))
+  src, dst = (ir.Var(n, BufType(Float32)) for n in ("src", "dst"))
+  width, rows = ir.Const(64, ops.I), ir.Const(256, ops.I)
+
+  def addr(stride):
+    return ops.iadd(ops.imul(head, width), ops.iadd(feature, ops.imul(row, ir.Const(stride, ops.I))))
+
+  body = [ir.Store(dst, addr(1152), ir.Load(src, addr(384)))]
+  m = ir.IndexMap((ir.Const(6, ops.I), width, rows), (head, feature, row), body, ir.Scope("map"))
+  assert _coalesce_map(m, IndexFacts())
+  assert m.index == (head, row, feature)
+  assert not _coalesce_map(m, IndexFacts())
+  # Conflicting layouts have no unanimously contiguous direction.
+  body.append(ir.Store(dst, ops.iadd(row, ops.imul(feature, rows)), ir.Load(src, addr(384))))
+  assert not _coalesce_map(m, IndexFacts())

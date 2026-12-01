@@ -113,6 +113,15 @@ def test_ptx_atomic_scatter_and_split_reduce(monkeypatch):
     assert plans
     ptx_texts = [emit_ptx_kernel(p) for p in plans]
     assert any(t is not None and "atom.global.add.f32" in t for t in ptx_texts)
+    for dtype in (np.int64, np.uint64):
+      wide = np.full(len(bins), 1 << 32, dtype=dtype)
+      wide[::3] = np.array(-17).astype(dtype)
+      plans = _cuda_plans(scatter_hist, bins, wide)
+      assert any("atom.global.add.u64" in (emit_ptx_kernel(p) or "") for p in plans)
+      expected = np.zeros(256, dtype=dtype)
+      np.add.at(expected, bins, wide)
+      with par.options(backend="cuda", device_threshold=1):
+        np.testing.assert_array_equal(scatter_hist(bins, wide), expected)
     for t in ptx_texts:
       if t is not None:
         verify_ptx(t)
