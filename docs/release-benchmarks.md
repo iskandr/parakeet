@@ -1112,3 +1112,12 @@ Both implementations take the same two offset arrays and packed scores. The time
 | JAX jit (sorted segment reductions) | 0.828 | 5.743 | 0.711 | 0.489 |
 
 <!-- end measurements -->
+
+
+## 19. N-dimensional causal wavefronts
+
+The same scalar recurrence runs on a three-dimensional grid with three predecessor offsets. A serial float64 reference checks the final corner. The JAX comparator operates on whole hyperplanes and retains the previous two planes.
+
+<!-- measurements wavefront_stencils -->
+
+<!-- end measurements -->

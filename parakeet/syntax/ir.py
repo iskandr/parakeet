@@ -495,24 +495,20 @@ class IndexScan(Stmt):
 
 @dataclass(eq=False, slots=True)
 class IndexWavefront(Stmt):
-  """2D anti-diagonal wavefront DP over ``(m, n)`` with causal predecessors
-  ``(i-1, j)`` (top), ``(i, j-1)`` (left), and ``(i-1, j-1)`` (diag),
-  optionally banded to ``|i - j| <= band`` using O(m) rolling anti-diagonal rings."""
+  """Causal recurrence over hyperplanes with statically known predecessor offsets."""
 
-  m: Expr
-  n: Expr
-  i_var: Var
-  j_var: Var
-  top_vars: tuple[Var, ...]
-  left_vars: tuple[Var, ...]
-  diag_vars: tuple[Var, ...]
-  init_top: tuple[Expr, ...]
-  init_left: tuple[Expr, ...]
-  init_corner: tuple[Expr, ...]
+  shape: tuple[Expr, ...]
+  coords: tuple[Var, ...]
+  offsets: tuple[tuple[int, ...], ...]
+  predecessors: tuple[tuple[Var, ...], ...]
+  boundaries: tuple[tuple[Expr, ...], ...]
+  initial: tuple[Expr, ...]
   body: list[Stmt]
   next_vals: tuple[Expr, ...]
   results: tuple[Var, ...]
   scope: Scope
+  normal: tuple[int, ...] = (1, 1)
+  legacy_edges: bool = False
   band: Expr | None = None
   track_max: bool = False
   max_val: Var | None = None
@@ -835,11 +831,9 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     return (s.n, f.value, f.combined) + ((f.init,) if f.init is not None else ())
   if isinstance(s, IndexWavefront):
     return (
-      s.m,
-      s.n,
-      *s.init_top,
-      *s.init_left,
-      *s.init_corner,
+      *s.shape,
+      *(e for boundary in s.boundaries for e in boundary),
+      *s.initial,
       *s.next_vals,
       *(() if s.band is None else (s.band,)),
     )
@@ -884,11 +878,8 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
   if isinstance(s, IndexWavefront):
     extra = (s.max_val, s.best_i, s.best_j) if s.track_max and s.max_val is not None else ()
     return (
-      s.i_var,
-      s.j_var,
-      *s.top_vars,
-      *s.left_vars,
-      *s.diag_vars,
+      *s.coords,
+      *(v for fields in s.predecessors for v in fields),
       *s.results,
       *(v for v in extra if v is not None),
     )
@@ -1053,7 +1044,9 @@ def fmt_block(block: list[Stmt], indent: int = 1) -> list[str]:
           )
     elif isinstance(s, IndexWavefront):
       bstr = "" if s.band is None else f", band={fmt_expr(s.band)}"
-      out.append(f"{pad}wavefront ({s.i_var.name}, {s.j_var.name}) over ({fmt_expr(s.m)}, {fmt_expr(s.n)}{bstr}):")
+      coords = ", ".join(v.name for v in s.coords)
+      shape = ", ".join(map(fmt_expr, s.shape))
+      out.append(f"{pad}wavefront ({coords}) over ({shape}{bstr}) offsets={s.offsets}:")
       out += fmt_block(s.body, indent + 1)
       res_s = ", ".join(v.name for v in s.results)
       nxt_s = ", ".join(fmt_expr(v) for v in s.next_vals)

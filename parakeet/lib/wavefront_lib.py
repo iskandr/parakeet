@@ -6,7 +6,7 @@ import math
 
 from ..errors import TypeInferenceError, UnsupportedError
 from ..ndtypes import Float64, Int64
-from ..syntax import ops
+from ..syntax import ir, ops
 from ..syntax.ir import Assign, Const, Expr, ForRange, If, IndexWavefront, Load, Scope, Store, Var
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, isub
 from ..syntax.records import record_type
@@ -43,7 +43,19 @@ def _flatten_state(el, v, what: str) -> tuple[list[Expr], object]:
 
 
 @libfunction("wavefront")
-def wavefront(el, step_fn, shape, init_top, init_left, *, init_corner=None, band=None, track_max=False):
+def wavefront(
+  el,
+  step_fn,
+  shape,
+  init_top,
+  init_left=None,
+  *,
+  init_corner=None,
+  band=None,
+  track_max=False,
+  offsets=None,
+  normal=None,
+):
   """2D / banded anti-diagonal wavefront dynamic programming (O(M) memory, zero M x N table).
 
   ``step_fn(top, left, diag, i, j) -> next_state`` computes cell ``(i, j)`` from its
@@ -52,6 +64,14 @@ def wavefront(el, step_fn, shape, init_top, init_left, *, init_corner=None, band
   When ``track_max=True``, returns ``(final_state, max_val, best_i, best_j)``.
   """
   sh = el.shape_tuple(shape, "wavefront shape")
+  if offsets is not None:
+    if init_left is not None or init_corner is not None or band is not None or el.static_bool(track_max, "track_max"):
+      raise el.error(UnsupportedError, "wavefront(offsets=...) takes one boundary state for out-of-domain neighbors")
+    return _stencil(el, step_fn, sh, init_top, offsets, normal)
+  if normal is not None:
+    raise el.error(TypeInferenceError, "wavefront normal requires explicit offsets")
+  if init_left is None:
+    raise el.error(TypeInferenceError, "legacy 2D wavefront requires init_left")
   if len(sh) != 2:
     raise el.error(TypeInferenceError, f"wavefront() shape must have 2 dimensions, got {len(sh)}")
   m, n = el.tmp(sh[0], "m"), el.tmp(sh[1], "n")
@@ -100,20 +120,19 @@ def wavefront(el, step_fn, shape, init_top, init_left, *, init_corner=None, band
 
   el.emit(
     IndexWavefront(
-      m,
-      n,
-      i_var,
-      j_var,
-      top_vars,
-      left_vars,
-      diag_vars,
-      tuple(cast(x, field_types[f]) for f, x in enumerate(top_leaves)),
-      tuple(cast(x, field_types[f]) for f, x in enumerate(left_leaves)),
-      tuple(cast(x, field_types[f]) for f, x in enumerate(corner_leaves)),
+      (m, n),
+      (i_var, j_var),
+      ((1, 0), (0, 1), (1, 1)),
+      (top_vars, left_vars, diag_vars),
+      tuple(
+        tuple(cast(x, t) for x, t in zip(fields, field_types)) for fields in (top_leaves, left_leaves, corner_leaves)
+      ),
+      tuple(cast(x, t) for x, t in zip(corner_leaves, field_types)),
       body,
       nxt_cast,
       res_vars,
       wf_scope,
+      legacy_edges=True,
       band=band_e,
       track_max=do_max,
       max_val=max_var,
@@ -126,6 +145,80 @@ def wavefront(el, step_fn, shape, init_top, init_left, *, init_corner=None, band
   if do_max:
     return (final_state, max_var, best_i, best_j)
   return final_state
+
+
+def _schedule_normal(el, deltas, rank, requested):
+  """Find an integer separating normal. Verify every lag before accepting it."""
+  if requested is not None:
+    if not isinstance(requested, tuple) or len(requested) != rank:
+      raise el.error(TypeInferenceError, "wavefront normal must have one integer per dimension")
+    h = [el.static_int(x, "wavefront normal") for x in requested]
+  else:
+    h = [1] * rank
+    for _ in range(256):
+      violated = next((d for d in deltas if sum(a * b for a, b in zip(h, d)) <= 0), None)
+      if violated is None:
+        break
+      h = [a + b for a, b in zip(h, violated)]
+  if any(sum(a * b for a, b in zip(h, d)) <= 0 for d in deltas):
+    raise el.error(UnsupportedError, "wavefront needs a normal with positive lag for every offset")
+  gcd = math.gcd(*h)
+  return tuple(n // gcd for n in h)
+
+
+def _stencil(el, step, shape, boundary, offsets, normal):
+  rank = len(shape)
+  if rank < 2 or not isinstance(offsets, tuple) or not offsets:
+    raise el.error(TypeInferenceError, "wavefront offsets require a nonempty static tuple on a rank >= 2 domain")
+  deltas = []
+  for offset in offsets:
+    if not isinstance(offset, tuple) or len(offset) != rank:
+      raise el.error(TypeInferenceError, f"wavefront offsets must have {rank} components")
+    delta = tuple(el.static_int(x, "wavefront offset") for x in offset)
+    if not any(delta):
+      raise el.error(UnsupportedError, "wavefront offsets must be nonzero")
+    deltas.append(delta)
+  normal = _schedule_normal(el, deltas, rank, normal)
+  dims = el.check_dims(shape)
+  fields, rebuild = _flatten_state(el, boundary, "wavefront boundary")
+  coords = tuple(Var("wf_coord", I) for _ in dims)
+  for coord, dim in zip(coords, dims):
+    el.nonneg.add(coord.uid)
+    el.upper[coord.uid] = dim
+  predecessors = tuple(tuple(Var("wf_prev", e.type.strong) for e in fields) for _ in deltas)
+  scope = el.new_scope("wavefront")
+  body = []
+  with el.in_block(body, scope, loop=True):
+    value = el.call(step, [tuple(rebuild(pred) for pred in predecessors), coords])
+    nxt, _ = _flatten_state(el, value, "wavefront step")
+    if len(nxt) != len(fields):
+      raise el.error(TypeInferenceError, "wavefront step must return one value for every boundary state field")
+
+  expressions = [e for stmt in ir.walk_stmts(body) for e in ir.stmt_exprs(stmt)]
+  if any(not isinstance(stmt, (Assign, If, ir.Check, ir.Comment)) for stmt in ir.walk_stmts(body)) or any(
+    isinstance(x, ir.RtCall) and not x.pure for e in (*expressions, *nxt) for x in ir.walk_expr(e)
+  ):
+    raise el.error(UnsupportedError, "wavefront step must be a pure scalar computation")
+  results = tuple(Var("wf_result", e.type.strong) for e in fields)
+  el.mutables.update(v.uid for v in results)
+  init = tuple(cast(e, v.type) for e, v in zip(fields, results))
+  el.emit(
+    IndexWavefront(
+      dims,
+      coords,
+      tuple(deltas),
+      predecessors,
+      (init,) * len(deltas),
+      init,
+      body,
+      tuple(cast(e, v.type) for e, v in zip(nxt, results)),
+      results,
+      scope,
+      normal=normal,
+      loc=el.loc(),
+    )
+  )
+  return rebuild(results)
 
 
 @libfunction("batched_wavefront")

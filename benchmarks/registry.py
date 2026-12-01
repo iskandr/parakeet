@@ -53,10 +53,21 @@ SUITES: tuple[str, ...] = (
   "cuda_compilers",
   "index_networks",
   "segmented_normalization",
+  "wavefront_stencils",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="causal_stencil",
+    suite="wavefront_stencils",
+    section=19,
+    title="N-dimensional causal wavefronts",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("3D stencil", "benchmarks/wavefront_stencils.py", "sweep"),),
+    comparator_sources=(SourceRef("JAX rolling hyperplanes", "benchmarks/wavefront_stencils.py", "run"),),
+  ),
   BenchmarkSpec(
     id="nested_log_pool",
     suite="segmented_normalization",
@@ -263,7 +274,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     ),
     comparator_sources=(
       SourceRef("SciPy sparse / Numba / PyTorch / JAX harness", "benchmarks/diverse_suite.py", "bench_pagerank"),
-      SourceRef("Resident CUDA inputs and independent references", "benchmarks/graph_sequence_gpu.py", "run_graph_sequence"),
+      SourceRef(
+        "Resident CUDA inputs and independent references", "benchmarks/graph_sequence_gpu.py", "run_graph_sequence"
+      ),
     ),
   ),
   BenchmarkSpec(

@@ -76,7 +76,16 @@ def collect(bundles):
       task = r["task"]
       w = workload(task, task, ARRAYS[task], shape_text(r["shapes"]))
       add_method(w, device, r["method"], r)
-    for stage in ("diverse", "scientific", "bio", "isovar", "pandas", "index_networks", "segmented_normalization"):
+    for stage in (
+      "diverse",
+      "scientific",
+      "bio",
+      "isovar",
+      "pandas",
+      "index_networks",
+      "segmented_normalization",
+      "wavefront_stencils",
+    ):
       for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
         key = raw_key.removesuffix("_gpu")
         group = key.split("_")[0] if stage == "diverse" else stage
