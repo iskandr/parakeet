@@ -59,6 +59,73 @@ def cases():
   )
 
 
+@par.jit
+def projected_moments(a, b):
+  return (a * b).sum(axis=(0, 1)), (b * b).sum(axis=(0, 1))
+
+
+def measure_projected_moments(device, threads, repeats):
+  import jax
+
+  cuda = device == "cuda"
+  rng = np.random.default_rng(104)
+  host = tuple(rng.integers(-8, 9, (31, 127, 129)).astype(np.float32) / 16 for _ in range(2))
+  a, b = (x.astype(np.float64) for x in host)
+  expected = ((a * b).sum(axis=(0, 1)), (b * b).sum(axis=(0, 1)))
+
+  def check(out):
+    for observed, reference in zip(out, expected, strict=True):
+      np.testing.assert_array_equal(np.asarray(observed), reference)
+
+  sync = None
+  if cuda:
+    import cupy
+
+    from parakeet.backends.cuda import CudaDevice
+
+    gpu = CudaDevice.get()
+    sync = cupy.cuda.runtime.deviceSynchronize
+  inputs = tuple(par.to_device(x, backend="cuda") for x in host) if cuda else host
+  arms = {}
+  for mode in ("ptx", "nvrtc") if cuda else ("cpu",):
+    launches = []
+    with par.options(
+      backend="cuda" if cuda else "multicore",
+      num_threads=threads,
+      device_threshold=1,
+      device_fallback="error",
+      cuda_compiler=mode if cuda else "nvrtc",
+    ):
+
+      def compute():
+        before = gpu.launches if cuda else 0
+        out = projected_moments(*inputs)
+        if cuda:
+          launches.append(gpu.launches - before)
+          if launches[-1] <= 0:
+            raise AssertionError("projected moment kernel did not launch on CUDA")
+        return out
+
+      if mode == "ptx":
+        previous = gpu.driver.ptx_compiled_count, gpu.driver.nvrtc_compiled_count
+      stats = time_callable(compute, repeats=repeats, sync=sync, check=check)
+      if mode == "ptx":
+        spec = projected_moments.specialize(*inputs)
+        assert any(k.loop.column_reduce for k in spec.module.kernels)
+        direct = gpu.driver.ptx_compiled_count - previous[0]
+        if direct <= 0 or gpu.driver.nvrtc_compiled_count != previous[1]:
+          raise AssertionError("expected direct PTX for the complete projected reduction")
+        stats["ptx_kernels"] = direct
+      if cuda:
+        stats["launches_per_sample"] = launches[-repeats:]
+      arms["Parakeet (" + mode.upper() + ")"] = stats
+  target = jax.devices("gpu" if cuda else "cpu")[0]
+  args = jax.device_put(host, target)
+  alternative = jax.jit(projected_moments.fn)
+  arms["JAX jit"] = time_callable(lambda: jax.block_until_ready(alternative(*args)), repeats=repeats, check=check)
+  return {"label": "Two projected moments (31 × 127 × 129)", "arms": arms}
+
+
 def run(device, threads, repeats):
   import jax
   import jax.numpy as jnp
@@ -125,6 +192,7 @@ def run(device, threads, repeats):
         lambda: jax.block_until_ready(run_jax(*args)), repeats=repeats, check=check
       )
     workloads[fn.fn.__name__] = {"label": title, "arms": arms}
+  workloads["projected_moments"] = measure_projected_moments(device, threads, repeats)
   return {"workloads": workloads}
 
 

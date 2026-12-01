@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.30.2
+
+Emit direct PTX for column-tiled multi-axis reductions, including shared accumulator storage, synchronized combines, partitioned domains and atomic epilogues. Compare PTX, NVRTC and JAX on verified projected moments.
+
 ## 1.30.1
 
 Align numeric Series arithmetic on non-null row labels, including duplicate keys and multi-level indexes. Compare native pandas inputs on both release devices. Static pivot schemas retain named row labels, and nullable categoricals can fill missing codes from their dictionary.

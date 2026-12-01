@@ -1343,11 +1343,15 @@ def _generate_matrix_unit_kernel(
   )
 
 
+def column_reduce_geometry(plan):
+  return (32 if plan.partitions > 1 else 4), 256
+
+
 def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
   """Neighboring lanes own adjacent outputs. Other lanes partition the fold."""
   plan = loop.column_reduce
   red = plan.reduce
-  cols, threads = (32 if plan.partitions > 1 else 4), 256
+  cols, threads = column_reduce_geometry(plan)
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
   params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]

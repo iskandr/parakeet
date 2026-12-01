@@ -56,6 +56,14 @@ def test_projected_folds_keep_multiple_accumulators_and_column_tails(monkeypatch
   with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     spec = projected_moments.specialize(a, b)
     assert any(k.loop.column_reduce for k in spec.module.kernels)
+    from parakeet.backends.ptx import emit_ptx_kernel, verify_ptx
+
+    for kernel in spec.module.kernels:
+      if kernel.loop.column_reduce:
+        source = emit_ptx_kernel(kernel.device)
+        assert source and "bar.sync" in source and "ld.shared" in source
+        verify_ptx(source)
+
     result = projected_moments(a, b)
   for actual, expected in zip(result, projected_moments.fn(a, b), strict=True):
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
@@ -167,6 +175,14 @@ def test_partitioned_shared_output_traversal(monkeypatch, rows):
   with par.options(backend="cuda", device_threshold=1):
     spec = derivative.specialize(a, b)
     assert any(k.loop.column_reduce and k.loop.column_reduce.partitions > 1 for k in spec.module.kernels)
+    from parakeet.backends.ptx import emit_ptx_kernel, verify_ptx
+
+    for kernel in spec.module.kernels:
+      if kernel.loop.column_reduce:
+        source = emit_ptx_kernel(kernel.device)
+        assert source and "bar.sync" in source and "ld.shared" in source
+        verify_ptx(source)
+
     actual = derivative(a, b)
   for got, ref in zip(actual, derivative.fn(a, b), strict=True):
     np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
