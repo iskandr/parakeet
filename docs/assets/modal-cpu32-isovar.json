@@ -1,4 +1,5 @@
 {
+  "device": "cpu",
   "machine": "x86_64",
   "threads": 32,
   "repeats": 11,
@@ -11,69 +12,87 @@
       "label": "Isovar RNA-seq Variant Assembly & Translation (2,000 loci, 100,000 reads)",
       "arms": {
         "Parakeet (par.parfor, 32T)": {
-          "first_call_s": 1.7689,
-          "median_ms": 4.0054,
-          "iqr_ms": 0.3725,
+          "first_call_s": 1.8326,
+          "median_ms": 3.8138,
+          "iqr_ms": 0.3993,
           "samples_ms": [
-            3.6689,
-            3.7572,
-            3.7642,
-            3.865,
-            3.9532,
-            4.0054,
-            4.0524,
-            4.0648,
-            4.1366,
-            4.2598,
-            4.3663
+            3.5885,
+            3.6071,
+            3.6436,
+            3.7888,
+            3.7914,
+            3.8138,
+            3.8337,
+            3.8518,
+            4.0429,
+            4.409,
+            4.5217
           ]
         },
         "Parakeet (1T)": {
           "first_call_s": 0.0277,
-          "median_ms": 25.6974,
-          "iqr_ms": 0.3949,
+          "median_ms": 25.2363,
+          "iqr_ms": 0.2884,
           "samples_ms": [
-            25.2677,
-            25.4311,
-            25.6974,
-            25.826,
-            25.9786
+            25.0379,
+            25.079,
+            25.2363,
+            25.3675,
+            25.3743
           ]
         },
         "Numba (parallel, 32T)": {
-          "first_call_s": 13.4298,
-          "median_ms": 12.4909,
-          "iqr_ms": 1.2256,
+          "first_call_s": 13.9354,
+          "median_ms": 12.281,
+          "iqr_ms": 0.9956,
           "samples_ms": [
-            11.6637,
-            12.4909,
-            12.8893
+            11.7681,
+            12.281,
+            12.7638
           ]
         },
         "isovar (openvax Python)": {
-          "first_call_s": 16.2389,
-          "median_ms": 16170.1841,
-          "iqr_ms": 461.3829,
+          "first_call_s": 16.0961,
+          "median_ms": 15740.5241,
+          "iqr_ms": 151.8862,
           "samples_ms": [
-            15810.8661,
-            16170.1841,
-            16272.2489
+            15710.3542,
+            15740.5241,
+            15862.2404
           ],
           "assembled_contigs": 69220
         },
-        "Python (pure reference)": {
-          "first_call_s": 2.54,
-          "median_ms": 2479.8813,
-          "iqr_ms": 303.6686,
+        "Parakeet (joint pipeline)": {
+          "first_call_s": 1.3702,
+          "median_ms": 5.0489,
+          "iqr_ms": 0.3399,
           "samples_ms": [
-            2436.4481,
-            2479.8813,
-            2740.1167
+            5.8159,
+            5.1016,
+            5.2103,
+            5.0128,
+            5.1601,
+            5.0489,
+            4.9805,
+            5.0699,
+            4.8202,
+            4.6757,
+            4.7119
+          ]
+        },
+        "Python (pure reference)": {
+          "first_call_s": 2.5043,
+          "median_ms": 2502.5584,
+          "iqr_ms": 24.6578,
+          "samples_ms": [
+            2485.1677,
+            2502.5584,
+            2509.8255
           ]
         }
       }
     }
   },
-  "release": "v1.29.6",
-  "revision": "cee21106c36a0b7391131386697de84188586a39"
+  "release": "v1.29.7",
+  "revision": "e1f9a1e0a055ea9f522cddf45733060abca3d776"
 }

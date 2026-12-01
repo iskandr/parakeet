@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.29.7
+
+Run the complete somatic-variant assembly and translation pipeline on A100 and 32-core CPU. General private workspace tiling now recognizes exact extents computed from multiple lane-independent integer parameters.
+
 ## 1.29.6
 
 Linearize the scalar body of an IndexWavefront recurrence and carry its tangent on the same hyperplanes. Benchmark the complete value and directional derivative on CPU and CUDA.

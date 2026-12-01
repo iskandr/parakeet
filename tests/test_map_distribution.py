@@ -218,3 +218,16 @@ def test_private_buffer_from_previous_iteration_cannot_share_its_storage():
   body = [ir.Alloc(data, ops.ONE), ir.Assign(previous, data)]
   m = ir.IndexMap((ops.ONE,), (i,), [ir.ForRange(j, ops.ZERO, ops.ONE, ops.ONE, body, loop)], scope)
   assert lift_private_storage(m, owner, 1024, set(), set()) is None
+
+
+def test_exact_runtime_product_bounds_private_storage():
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.private_storage import _bound
+
+  x, y = ir.Var("x", ops.I), ir.Var("y", ops.I)
+  product = ops.imul(x, y)
+  for upper in (False, True):
+    assert ir.same(_bound(product, {}, set(), set(), upper), product)
+  # A lane-dependent signed interval needs both signs considered. It cannot
+  # use the product of two interval endpoints as a bound.
+  assert _bound(product, {x.uid: (ir.Const(-3, ops.I), ir.Const(2, ops.I))}, {x.uid}, set(), True) is None

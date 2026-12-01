@@ -433,9 +433,8 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     suite="isovar",
     section=13,
     title="OpenVax Isovar RNA-seq variant assembly & translation",
-    supports_gpu=False,
+    supports_gpu=True,
     supports_cpu=True,
-    cpu_only_reason="Multi-contig greedy overlap string assembly uses variable-length per-locus contig buffers on CPU.",
     parakeet_sources=(
       SourceRef("partition / assemble / translate", "examples/isovar_assembly.py", "run_isovar_parakeet"),
     ),
