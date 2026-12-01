@@ -196,22 +196,19 @@ class Specialization:
       raise ValueError("specialization requires disjoint input buffers")
     return self._run(leaves)
 
-  def _run(self, leaves: list):
-    mod = self.module
-    backend = self.backend
-    dev = backend._device
-    ia: list[int] = backend.header()
-    ia[5] = _next_rng_key()
+  def _arguments(self, leaves, scalar_slots=None):
+    dev = self.backend._device
+    ia: list[int] = self.backend.header()
     fa: list[float] = []
     arrays: list[np.ndarray] = []
     input_das: list[DeviceArray | None] = []
     pinned: list[tuple[DeviceArray, bool]] = []
     keep_on_device = False
-    it = iter(leaves)
-    for entry in self.plan:
-      v = next(it)
+    for index, (entry, v) in enumerate(zip(self.plan, leaves, strict=True)):
       if entry[0] == "s":
         kind = entry[1].kind
+        if scalar_slots is not None:
+          scalar_slots[index] = (kind, len(fa) if kind == "f" else len(ia))
         if kind == "f":
           fa.append(float(v))
         elif kind == "b":
@@ -244,9 +241,23 @@ class Specialization:
           ia += [arr.strides[ax] // itemsize for ax in stride_axes]
         else:
           ia += [ptr, arr.nbytes, 0, *arr.shape]
-    n = len(ia)
-    ia_c = (ctypes.c_int64 * n)(*ia)
-    fa_c = (ctypes.c_double * (len(fa) or 1))(*fa)
+    return (
+      (ctypes.c_int64 * len(ia))(*ia),
+      (ctypes.c_double * (len(fa) or 1))(*fa),
+      arrays,
+      input_das,
+      pinned,
+      keep_on_device,
+    )
+
+  def _run(self, leaves):
+    return self._invoke(*self._arguments(leaves))
+
+  def _invoke(self, ia_c, fa_c, arrays, input_das, pinned, keep_on_device):
+    mod = self.module
+    backend = self.backend
+    dev = backend._device
+    ia_c[5] = _next_rng_key()
     io = (ctypes.c_int64 * mod.n_io)()
     fo = (ctypes.c_double * mod.n_fo)()
     eo = (ctypes.c_int64 * 5)()
@@ -857,6 +868,69 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       _trace("before passes", elaborated.function)
     pipeline.run(elaborated.function, options, _trace)
     return elaborated.function
+
+  def bind(self, *args, varying=(), **kwargs):
+    """Bind one compiled call to its current array buffers and captures.
+
+    The returned callable accepts positional replacements for the named runtime
+    scalars in ``varying``. Array contents stay live, including in-place writes.
+    The binding snapshots the container structure and backend options.
+    """
+    backend_name = kwargs.pop("_backend", None)
+    names, _ = self._bind(args, kwargs)
+    spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
+    if fixups:
+      raise ValueError("binding requires directly representable input buffers")
+    if isinstance(varying, str):
+      varying = (varying,)
+    varying = tuple(varying)
+    if len(set(varying)) != len(varying) or any(name not in names for name in varying):
+      raise ValueError("varying must name distinct parameters")
+    slots = {}
+    keys = {}
+    offset = 0
+    for name, key in zip(names, spec.keys[0], strict=True):
+      if name in varying:
+        if key[0] != "s":
+          raise TypeError(f"bound parameter {name!r} must be a runtime scalar")
+        keys[name] = (key, offset)
+      offset += sig.count_leaves(key)
+    if any(isinstance(v, DeviceArray) and v._device is not spec.backend._device for v in leaves):
+      raise ValueError("bound device arrays must reside on the selected backend")
+    # Private ndarray views retain the original storage and keep their own shape
+    # and strides. DeviceArray owners retain both host and device allocations.
+    fixed = [v.view() if isinstance(v, np.ndarray) else v for v in leaves]
+    ints, floats, arrays, das, pinned, keep = spec._arguments(fixed, slots)
+    dynamic = [(name, keys[name][0], *slots[keys[name][1]]) for name in varying]
+    writable = [
+      v._host if isinstance(v, DeviceArray) else v
+      for entry, v in zip(spec.plan, leaves, strict=True)
+      if entry[0] != "s" and entry[-1].writes
+    ]
+    layouts = [(v, v.shape, v.strides, v.dtype) for v in leaves if isinstance(v, DeviceArray)]
+
+    def bound(*values):
+      if len(values) != len(dynamic):
+        raise TypeError(f"bound call expects {len(dynamic)} scalar arguments")
+      if any(not a.flags.writeable for a in writable):
+        raise ValueError("assignment destination is read-only")
+      if any(v.shape != shape or v.strides != stride or v.dtype != dt for v, shape, stride, dt in layouts):
+        raise ValueError("a bound device array changed its layout")
+      # Each invocation owns its scalar buffers so concurrent calls cannot
+      # overwrite a running call's arguments or random number key.
+      ia = type(ints).from_buffer_copy(ints)
+      fa = type(floats).from_buffer_copy(floats)
+      for value, (name, key, kind, pos) in zip(values, dynamic, strict=True):
+        flat = []
+        if sig.classify(value, flat) != key:
+          raise TypeError(f"bound parameter {name!r} changed scalar type")
+        if kind == "f":
+          fa[pos] = float(flat[0])
+        else:
+          ia[pos] = int(flat[0])
+      return spec._invoke(ia, fa, arrays, das, pinned, keep)
+
+    return bound
 
   def specialize(self, *args, **kwargs) -> Specialization:
     """Compile (without running) for the given example arguments."""

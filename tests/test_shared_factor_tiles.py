@@ -187,3 +187,24 @@ def test_dynamic_cuda_divmod_full_signed_domain(monkeypatch):
     actual = divmod_arrays(x.copy(), y.copy())
     for v, ref in zip(actual, (x // y, x % y), strict=True):
       np.testing.assert_array_equal(v, ref)
+
+
+def test_bound_runtime_scalars_and_live_buffers():
+  @par.jit
+  def accumulate(model, step, factor):
+    model["w"][:] = model["w"] * factor + step
+    return model["w"].sum()
+
+  w = np.array([1.0, 2.0])
+  model = {"w": w}
+  with par.options(backend="c"):
+    fn = accumulate.bind(model, 1, 1.0, varying=("factor", "step"))
+    model["w"] = np.array([-100.0])
+    assert fn(2.0, 3) == 12.0
+    assert fn(1.0, -2) == 8.0
+    np.testing.assert_array_equal(w, [3.0, 5.0])
+    with pytest.raises(TypeError, match="scalar type"):
+      fn(1, 2)
+    w.flags.writeable = False
+    with pytest.raises(ValueError, match="read-only"):
+      fn(1.0, 2)

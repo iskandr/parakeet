@@ -344,9 +344,15 @@ def bench_parakeet(
       def run_step(step_idx, cur_model, cur_m, cur_v):
         return packed_step(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
     elif variant == "resident":
+      bound_step = None
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
-        loss = step_resident_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+        nonlocal bound_step
+        if bound_step is None:
+          bound_step = step_resident_compiled.bind(
+            cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads, varying=("step",)
+          )
+        loss = bound_step(step_idx)
         return loss, cur_model, cur_m, cur_v
     elif variant == "nn_module":
 
