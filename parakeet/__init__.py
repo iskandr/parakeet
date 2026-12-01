@@ -148,6 +148,25 @@ from .sparse import AnnotatedMatrix, CompressedMatrix, from_anndata, from_scipy,
 from .spatial import BlockMask
 from .target import MatrixUnit
 from .torch import torch_op
+from .transforms.algebraic_graph import (
+  AlgebraicGraph,
+  CondExpr,
+  CoordNode,
+  EqualReduction,
+  ExpandExpr,
+  Extent,
+  InputNode,
+  LoopExpr,
+  MapExpr,
+  Normalized,
+  OpaqueOp,
+  RecurrenceExpr,
+  ReduceExpr,
+  ScatterExpr,
+  SegmentedAxis,
+  Separable,
+  SharedInputs,
+)
 from .transforms.algebraic_properties import (
   AxisRole,
   CoupledGroupLaw,
@@ -262,6 +281,9 @@ __all__ = [
   "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
   "from_dlpack",
   "torch_op",
+  "AlgebraicGraph", "CondExpr", "CoordNode", "EqualReduction", "ExpandExpr", "Extent", "InputNode", "LoopExpr",
+  "MapExpr", "Normalized", "OpaqueOp", "RecurrenceExpr", "ReduceExpr", "ScatterExpr", "SegmentedAxis", "Separable",
+  "SharedInputs",
   "AxisRole", "CoupledGroupLaw", "Exactness", "FunctionAlgebraicSummary", "PrimarySummary", "RecordSummary",
   "SemiringLaw", "SharedIntermediate", "StabilityFacts", "StaticSummary", "StructuralInvariant", "TupleSummary",
   "inspect_algebraic_properties",

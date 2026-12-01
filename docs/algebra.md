@@ -461,34 +461,39 @@ before loading values.
 
 ---
 
-## Algebraic property inference & inspection {#algebraic-property-inference}
+## Algebraic property inference & core `AlgebraicGraph` {#algebraic-property-inference}
 
-Rather than hardcoding every associative combiner or distributive semiring,
-Parakeet infers algebraic properties directly over its typed operator IR using
-a finite, non-recursive abstract domain (`parakeet/transforms/algebraic_properties.py`):
+Rather than hardcoding every associative combiner, semiring, or cross-statement
+fusion rule as isolated pass-local heuristics, Parakeet lifts its typed
+`Index*` operator IR into a single finite, non-recursive **core algebraic graph**
+(`AlgebraicGraph` in `parakeet/transforms/algebraic_graph.py`) paired with
+symbolic property inference (`parakeet/transforms/algebraic_properties.py`):
 
+* **Core operator DAG (`AlgExpr`):** aligns directly with Parakeet's `Index*`
+  operators — `InputNode`, `CoordNode` (first-class coordinates for index-only
+  expressions like `imap(lambda i: i * i, (N,))` and masks), `MapExpr`,
+  `ReduceExpr`, `ScatterExpr`, `ExpandExpr` (unifying `IndexExpand` and
+  `IndexFilter`), `RecurrenceExpr` (unifying 1D `IndexScan`, order-$k$ IIR, and
+  multi-D `IndexWavefront` over acyclic offset cones), plus `CondExpr`,
+  `LoopExpr`, and `OpaqueOp`.
 * **Stratified value summaries:** every input and output decomposes into
-  `PrimarySummary` (scalar or array leaf), `StaticSummary` (compile-time schema
-  metadata), `TupleSummary`, and `RecordSummary` (covering dataclasses,
-  `MaskedArray`, `RaggedArray`, `Table`, and `DataFrame` records uniformly).
-* **Axis-level `(pointwise_axes, core_axes)` split:** batch and broadcast axes
-  peel off automatically from coupled contraction, scan, stencil, or indirect
-  axes — so laws proven on a small scalar or matrix core lift automatically
-  over arbitrary batch/head/broadcast shapes.
-* **Container transparency & coupled groups:** combiner proofs run on the
-  flattened leaf graph and project back onto tuples and records, yielding the
-  same inferred laws whether arrays arrive as loose variables, tuples,
-  dataclasses, or `MaskedArray` / `DataFrame` columns. Multi-field states are
-  partitioned into minimal coupled groups so an opaque or non-associative field
-  never hides valid sibling laws.
+  `PrimarySummary` (scalar or array leaf with `(pointwise_axes, core_axes)`
+  partitioning), `StaticSummary`, `TupleSummary`, and `RecordSummary` (covering
+  dataclasses, `MaskedArray`, `RaggedArray`, `Table`, and `DataFrame` records
+  uniformly with full container transparency).
+* **Cross-statement & cross-output relations (`AlgebraicRelation`):**
+  forward propagation tracks `SharedInputs` (overlapping producers across
+  multi-input reductions and scans), `EqualReduction` (`X.sum(0).sum() == X.sum(1).sum()`),
+  `Normalized` (`P = X / X.sum(axis=1)[:, None]` and `softmax`), and `Separable`
+  outer products/sums.
 * **Explicit exactness & refutation:** every certified law records its
-  exactness (`EXACT`, `FP_REASSOC`, `FP_RESCALED`, or `APPROX`) alongside
-  synthesized identities and stability facts; non-associative combiners are
-  refuted immediately with a concrete counterexample witness.
+  exactness (`EXACT`, `FP_REASSOC`, `FP_RESCALED`, or `APPROX`), synthesized
+  identity, and stability facts; non-associative combiners are refuted with a
+  concrete counterexample witness.
 
-You can inspect what Parakeet infers for **any plain Python function, lambda,
-dataclass combiner, or `DataFrame` transform without triggering native JIT
-compilation**:
+You can inspect the inferred summary, laws, and `AlgebraicGraph` for **any plain
+Python function, lambda, dataclass combiner, or `DataFrame` transform without
+triggering native JIT compilation**:
 
 ```python
 import numpy as np
@@ -503,10 +508,17 @@ print(summary)
 # [rescaled_monoid] out: associative commutative exactness=fp_rescaled op=logaddexp identity=(-inf,)
 ```
 
-Proven laws directly power parallel custom combiners in `par.reduce`,
-`par.fold`, and `par.scan` (including dataclass and `MaskedArray` states) as
-well as Generalized Variable Elimination over inferred semirings such as
-log-space `(logaddexp, +)`.
+Proven laws and `AlgebraicGraph` relations directly power:
+
+* parallel custom combiners in `par.reduce`, `par.fold`, and `par.scan`
+  (including dataclass and `MaskedArray` states),
+* Generalized Variable Elimination over inferred semirings such as log-space
+  `(logaddexp, +)`,
+* cross-statement **contraction-marginal** (`(A @ B).sum(0) -> A.sum(0) @ B`)
+  and **contraction-scan** (`cumsum(A @ B, 0) -> cumsum(A, 0) @ B`) pushdown,
+* **single-pass dual-marginal fusion** (`X.sum(0), X.sum(1)` in one row-major
+  strip pass), **terminal scan elimination** (`cumsum(x)[-1] -> sum(x)`), and
+  **equal total-reduction deduplication**.
 
 ---
 

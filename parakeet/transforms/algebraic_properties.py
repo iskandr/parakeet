@@ -211,6 +211,7 @@ class FunctionAlgebraicSummary:
   semirings: tuple[SemiringLaw, ...] = ()
   shared_intermediates: tuple[SharedIntermediate, ...] = ()
   operator_kinds: frozenset[str] = frozenset()
+  graph: Any = None  # AlgebraicGraph lifted from the operator IR
 
   @property
   def is_associative(self) -> bool:
@@ -270,6 +271,12 @@ class FunctionAlgebraicSummary:
       lines.append("  shared_intermediates:")
       for sh in self.shared_intermediates:
         lines.append(f"    {sh.producer_kind} -> {', '.join(sh.consumer_paths)}")
+    if self.graph is not None and getattr(self.graph, "relations", ()):
+      lines.append("  relations:")
+      from .algebraic_graph import _fmt_relation
+
+      for rel in self.graph.relations:
+        lines.append(f"    {_fmt_relation(rel)}")
     return "\n".join(lines)
 
   def __str__(self) -> str:
@@ -3165,6 +3172,16 @@ def summarize_function_ir(
       invariants=out_summary.invariants,
     )
 
+  from .algebraic_graph import lift_algebraic_graph
+
+  out_paths_by_uid: dict[int, str] = {}
+  for res_item, opath in zip(fn.results, output_paths, strict=False):
+    if isinstance(res_item, ir.ArrayResult) and isinstance(res_item.buf, ir.Var):
+      out_paths_by_uid[res_item.buf.uid] = opath
+    elif isinstance(res_item, ir.Var):
+      out_paths_by_uid[res_item.uid] = opath
+  alg_graph = lift_algebraic_graph(fn, input_leaves, out_paths_by_uid)
+
   return FunctionAlgebraicSummary(
     name=fn.name,
     inputs=inputs_summary,
@@ -3173,6 +3190,7 @@ def summarize_function_ir(
     semirings=semirings,
     shared_intermediates=tuple(shared),
     operator_kinds=all_op_kinds,
+    graph=alg_graph,
   )
 
 
@@ -3278,5 +3296,6 @@ def inspect_algebraic_properties(fn: Any, *example_args: Any, **example_kwargs: 
       semirings=summary.semirings,
       shared_intermediates=summary.shared_intermediates,
       operator_kinds=summary.operator_kinds,
+      graph=summary.graph,
     )
   return summary
