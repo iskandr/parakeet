@@ -850,7 +850,11 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
     minimum = 120_000.0
 
     def native_query():
-      return frame.query("salary >= @minimum and active").eval("salary * (dept + 1)").to_numpy()
+      return (
+        frame.query("salary >= @minimum and active", local_dict={"minimum": minimum})
+        .eval("salary * (dept + 1)")
+        .to_numpy()
+      )
 
     expected = native_query()
     frame_labels = pd.DataFrame(

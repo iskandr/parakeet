@@ -49,3 +49,22 @@ def test_static_dummies_preserve_order_nulls_and_unused_categories():
   )
   expected = pd.get_dummies(data, columns=["region"], dtype=np.int16)
   pd.testing.assert_frame_equal(to_pandas(encode(data)), expected)
+
+
+def test_unsupported_table_expression_is_rejected_during_elaboration():
+  from parakeet.pandas import DataFrame
+  from parakeet.errors import UnsupportedError, TypeInferenceError
+
+  @par.jit
+  def unknown(frame):
+    return frame.query("missing > 0")
+
+  @par.jit
+  def method_call(frame):
+    return frame.eval("x.sort_values()")
+
+  frame = DataFrame.from_dict({"x": np.arange(4)})
+  with pytest.raises(TypeInferenceError, match="unknown column"):
+    unknown(frame)
+  with pytest.raises(UnsupportedError, match="unsupported column expression syntax"):
+    method_call(frame)
