@@ -40,7 +40,7 @@ runs 16 passes in three stages:
  1. loop lift                  (expose maps, scatters and reductions)
  2. dead code                  (cleanup)
  3. normalize                  (canonicalize shapes, simplify trivial maps)
- 4. pointwise recurrence       (interchange independent lanes with time)
+ 4. pointwise recurrence interchange (interchange independent lanes with time)
  5. index network planning     (eliminate independent reduction axes early)
  6. map distribution           (expose rectangular lane-private array producers)
  7. vertical fusion            \
