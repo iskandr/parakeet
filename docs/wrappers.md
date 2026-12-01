@@ -305,3 +305,18 @@ A function that accepts dense PyTorch tensors can use `@par.jit` directly. CPU i
 The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
 
 [PyTorch DLPack interoperability](https://docs.pytorch.org/docs/stable/dlpack.html)
+
+### PyTorch autograd
+
+Decorate a pure array function with `@par.torch_op` to use it inside a PyTorch model. The body uses Parakeet or NumPy operations. PyTorch controls the outer loss and optimizer. Parakeet compiles the forward function and its vector-Jacobian product. Integer index tensors can accompany differentiable inputs.
+
+```python
+@par.torch_op
+def weighted_gate(x, row_ids, weight):
+    return np.tanh(x[row_ids] * weight)
+
+loss = weighted_gate(x, row_ids, weight).sum()
+loss.backward()
+```
+
+The bridge takes positional tensors on one CPU or CUDA device and returns a tensor or a flat tuple of tensors. It implements first-order gradients. Under autocast, half and bfloat16 arguments compute in float32. The CUDA path exchanges storage on PyTorch’s active stream. `par.from_dlpack(x)` borrows a CPU NumPy view or a CUDA DeviceArray. CUDA DeviceArray instances implement both DLPack export methods.

@@ -6,54 +6,15 @@ from typing import Any
 import numpy as np
 
 from .backends.device import DeviceArray
+from .dlpack import CudaDLPackBuffer
 from .errors import UnsupportedError
 
 API_BASELINE = {"library": "PyTorch 2", "semantics": "dense CPU and CUDA tensors, explicit functional operations"}
 
 
-class TorchCudaBuffer(DeviceArray):
-  """A PyTorch allocation borrowed through DLPack with a host address for the native ABI."""
-
+class TorchCudaBuffer(CudaDLPackBuffer):
   __slots__ = ()
   __parakeet_torch_cuda__ = True
-
-  @classmethod
-  def borrow(cls, data, device):
-    import cupy as cp
-
-    if data.device.id != cp.cuda.runtime.getDevice():
-      raise UnsupportedError("CUDA tensor must belong to the current device")
-    if any(stride < 0 for stride in data.strides):
-      raise UnsupportedError("negative-stride tensor views cannot be exported to PyTorch")
-    span = int(data.itemsize + sum((n - 1) * stride for n, stride in zip(data.shape, data.strides))) if data.size else 0
-    shadow = np.empty(span, dtype=np.uint8)
-    host = np.ndarray(data.shape, dtype=data.dtype, buffer=shadow, strides=data.strides)
-    return cls._view(host, device, cp.ndarray(span, dtype=cp.uint8, memptr=data.data))
-
-  @classmethod
-  def _view(cls, host, device, bytes_):
-    obj = object.__new__(cls)
-    obj._host, obj._device, obj._dev_buf = host, device, bytes_
-    obj._addr, obj._nbytes, obj._dirty = host.ctypes.data, bytes_.nbytes, True
-    return obj
-
-  def view(self, host):
-    import cupy as cp
-
-    off = host.ctypes.data - self._addr
-    if any(stride < 0 for stride in host.strides):
-      raise UnsupportedError("negative-stride tensor views cannot be exported to PyTorch")
-    span = int(host.itemsize + sum((n - 1) * s for n, s in zip(host.shape, host.strides))) if host.size else 0
-    if span and not (0 <= off <= self._nbytes - span):
-      raise ValueError("tensor view exceeds its imported storage")
-    data = cp.ndarray(span, dtype=cp.uint8, memptr=self.ensure_device().data + (off if span else 0))
-    return type(self)._view(host, self._device, data)
-
-  def sync_host(self):
-    if self._nbytes:
-      self._device.download(self.ensure_device(), self._addr, self._nbytes)
-      self._device.downloads += 1
-    return self._host
 
 
 def from_torch(value):
@@ -93,13 +54,7 @@ def to_torch(value):
   if isinstance(value, Tensor):
     value = value.values
   if isinstance(value, DeviceArray):
-    import cupy as cp
-
-    if value.device != "cuda":
-      raise UnsupportedError("PyTorch GPU output requires the CUDA backend")
-    buf = value.ensure_device()
-    data = cp.ndarray(value.shape, dtype=value.dtype, memptr=buf.data, strides=value.strides)
-    return torch.utils.dlpack.from_dlpack(data)
+    return torch.utils.dlpack.from_dlpack(value)
   arr = np.asarray(value)
   if not arr.flags.writeable or any(s < 0 for s in arr.strides):
     raise UnsupportedError("PyTorch output requires writable storage and non-negative strides")
@@ -403,3 +358,65 @@ def _register_optional_torch():
     register(getattr(torch, name), name="torch." + name)(unary(name))
   for fn in (linear, relu, softmax, layer_norm, embedding):
     source(getattr(torch.nn.functional, fn.__name__), name="torch.nn.functional." + fn.__name__)(fn)
+
+
+def torch_op(fn):
+  """Use a pure Parakeet array function as a first-order PyTorch autograd operation.
+
+  Accepts positional tensor inputs on one device and returns a tensor or a flat
+  tuple of tensors. During autocast, half and bfloat16 inputs compute in float32.
+  """
+  from contextlib import nullcontext
+  from functools import wraps
+
+  import torch
+  from torch.autograd.function import once_differentiable
+
+  from .api import jit
+  from .lib.adverbs import _vjp_apply_staged
+
+  primal = fn.fn if isinstance(fn, jit) else fn
+  forward = jit(primal)
+
+  @jit
+  def pullback(inputs, cotangent):
+    _, grads = _vjp_apply_staged(primal, inputs, cotangent)
+    return grads
+
+  class Operation(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *inputs):
+      device = inputs[0].device
+      amp = torch.is_autocast_enabled(device.type)
+      primals = tuple(x.float() if amp and x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs)
+      ctx.save_for_backward(*primals)
+      ctx.backend = "cuda" if device.type == "cuda" else "multicore"
+      with torch_stream() if device.type == "cuda" else nullcontext():
+        arrays = tuple(from_torch(x).values for x in primals)
+        spec, leaves, _ = forward._prepare(arrays, {}, ctx.backend)
+        if any(entry[-1].writes for entry in spec.plan if entry[0] != "s"):
+          raise UnsupportedError("torch_op requires a function with read-only inputs")
+        result = spec.run(leaves)
+        ctx.multiple = isinstance(result, tuple)
+        outputs = tuple(to_torch(y) for y in result) if ctx.multiple else (to_torch(result),)
+        ctx.mark_non_differentiable(*(y for y in outputs if not y.is_floating_point()))
+        return outputs if ctx.multiple else outputs[0]
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *cotangents):
+      with torch_stream() if ctx.backend == "cuda" else nullcontext():
+        arrays = tuple(from_torch(x.detach()).values for x in ctx.saved_tensors)
+        cts = tuple(from_torch(x.detach()).values for x in cotangents)
+        grads = pullback(arrays, cts if ctx.multiple else cts[0], _backend=ctx.backend)
+        return tuple(to_torch(g) if need else None for g, need in zip(grads, ctx.needs_input_grad))
+
+  @wraps(primal)
+  def apply(*inputs):
+    if not inputs or any(not isinstance(x, torch.Tensor) for x in inputs):
+      raise TypeError("torch_op expects positional tensor inputs")
+    if any(x.device != inputs[0].device for x in inputs):
+      raise ValueError("torch_op inputs must be on the same device")
+    return Operation.apply(*inputs)
+
+  return apply

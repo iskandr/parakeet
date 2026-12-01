@@ -40,6 +40,7 @@ from .api import (
 )
 from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
 from .config import config, options
+from .dlpack import from_dlpack
 from .dsl import RewriteReport, show_rewrite
 from .encoded import EncodedArray, SymbolArray, TokenBatch, from_biotite_sequence
 from .errors import (
@@ -132,6 +133,7 @@ from .packed import BitPackedArray, PackedRows, packed_hamming, packed_tanimoto,
 from .ragged import RaggedArray
 from .spatial import BlockMask
 from .target import MatrixUnit
+from .torch import torch_op
 from .transforms.verify import TargetHullViolation, check_target_hull, verify, verify_target_hull
 from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
@@ -226,6 +228,8 @@ def clear_cache() -> int:
 
 
 __all__ = [
+  "from_dlpack",
+  "torch_op",
     "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
