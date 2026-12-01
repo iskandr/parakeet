@@ -35,6 +35,67 @@ def event_ref(xp, ts, ids, vals, ptr, rows, code, horizon):
   return xp.bincount(rows, weights=xp.where(selected, vals, 0.0), minlength=len(ptr) - 1)
 
 
+def measure_grouped(device, repeats):
+  import jax
+  from jax import lax
+
+  rng = np.random.default_rng(152)
+  sizes = rng.integers(0, 65, size=32, dtype=np.int32)
+  sizes[[0, 1, 15, 31]] = [0, 1, 512, 0]
+  offsets = np.concatenate((np.zeros(1, dtype=np.int32), np.cumsum(sizes, dtype=np.int32)))
+  values = rng.standard_normal((offsets[-1], 128), dtype=np.float32)
+  weights = rng.standard_normal((len(sizes), 128, 64), dtype=np.float32)
+  expected = np.concatenate(
+    [
+      values[a:b].astype(np.float64) @ w.astype(np.float64)
+      for a, b, w in zip(offsets[:-1], offsets[1:], weights, strict=True)
+    ]
+  )
+  cuda = device == "cuda"
+  jdev = jax.devices("gpu" if cuda else "cpu")[0]
+  jargs = [jax.device_put(a, jdev) for a in (values, weights, sizes)]
+  jax_fn = jax.jit(lambda lhs, rhs, lengths: lax.ragged_dot(lhs, rhs, lengths, precision=lax.Precision.HIGHEST))
+  batch = par.RaggedArray(values, offsets)
+  sync = None
+  if cuda:
+    import cupy as cp
+
+    from parakeet.backends.cuda import CudaDevice
+
+    batch, weights = par.to_device((batch, weights), backend="cuda")
+    sync = cp.cuda.runtime.deviceSynchronize
+
+  launches = []
+
+  def product():
+    before = CudaDevice.get().launches if cuda else 0
+    result = par.grouped_matmul(batch, weights)
+    if cuda:
+      launches.append(CudaDevice.get().launches - before)
+      if launches[-1] <= 0:
+        raise AssertionError("grouped product did not launch on CUDA")
+    return result
+
+  def check_array(actual):
+    np.testing.assert_allclose(np.asarray(actual), expected, rtol=2e-5, atol=3e-5)
+
+  def check_packed(result):
+    np.testing.assert_array_equal(np.asarray(result.offsets), offsets)
+    check_array(result.values)
+
+  pk = time_callable(product, repeats=repeats, sync=sync, check=check_packed)
+  if cuda:
+    pk["launches_per_call"] = launches
+  return {
+    "label": "Packed grouped products (32 groups, 128 × 64 weights)",
+    "group_sizes": sizes.tolist(),
+    "arms": {
+      "Parakeet": pk,
+      "JAX ragged_dot": time_callable(lambda: jax_fn(*jargs).block_until_ready(), repeats=repeats, check=check_array),
+    },
+  }
+
+
 def run(device, threads, repeats):
   rng = np.random.default_rng(150)
   lengths = rng.integers(0, 65, 8192)
@@ -84,6 +145,7 @@ def run(device, threads, repeats):
     args = [xp.asarray(a) for a in (ts, ids, vals, ptr, rows)]
     return {
       "workloads": {
+        "grouped_products": measure_grouped(device, repeats),
         "histories": {
           "label": "Windowed event sums (8,192 histories)",
           "arms": {
