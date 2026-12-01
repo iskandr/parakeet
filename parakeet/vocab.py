@@ -117,6 +117,14 @@ class Alphabet:
     out = self.lut[arr]
     return out.astype(dtype) if dtype is not None else out
 
+  def tag(self, codes):
+    """Attach the positional alphabet to existing integer codes without copying."""
+    from .encoded import SymbolArray
+
+    if self._has_custom_mapping:
+      raise ValueError("tag requires a positional alphabet")
+    return SymbolArray(codes, tuple(self.symbols), None, "u")
+
   def decode(self, codes, *, unknown_char: str = "?") -> str:
     """Decode a 1D integer code array back into a Python string."""
     if self._has_custom_mapping:

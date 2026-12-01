@@ -21,6 +21,7 @@ from ..ndtypes import (
   Float32,
   Float64,
   ScalarType,
+  StaticInt,
   WeakBool,
   WeakFloat,
   WeakInt,
@@ -277,6 +278,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   if t is complex:
     rec = ComplexScalarRecord(np.dtype(np.complex128), python_complex=True)
     return ("rec", rec, classify((float(value.real), float(value.imag)), leaves, fixups))
+  if t is StaticInt:
+    if not _INT64_MIN <= value <= _INT64_MAX:
+      raise Unsupported(f"static integer {value} does not fit in 64 bits")
+    return ("literal_int", int(value))
   if t is int:
     if not _INT64_MIN <= value <= _INT64_MAX:
       raise Unsupported(f"integer {value} does not fit in 64 bits")
@@ -328,14 +333,12 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
         raw = [s.encode("ascii") if isinstance(s, str) else s for s in value]
       except UnicodeEncodeError as e:
         raise Unsupported(f"string sequence arguments must be ASCII: {e}") from None
-      lens = {len(b) for b in raw}
-      if len(lens) == 1:
-        seq_len = next(iter(lens))
-        arr = np.frombuffer(b"".join(raw), dtype=np.uint8).reshape(len(raw), seq_len).copy()
-        return classify(arr, leaves, fixups)
       from ..ragged import RaggedArray
 
-      rag = RaggedArray.from_sequences([np.frombuffer(b, dtype=np.uint8).copy() for b in raw])
+      offsets = np.empty(len(raw) + 1, dtype=np.int64)
+      offsets[0] = 0
+      np.cumsum([len(b) for b in raw], out=offsets[1:])
+      rag = RaggedArray(np.frombuffer(b"".join(raw), dtype=np.uint8).copy(), offsets)
       return classify(rag, leaves, fixups)
     try:
       arr = np.asarray(value)
@@ -344,6 +347,14 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     if arr.size == 0 and arr.dtype == np.float64 and arr.ndim == 1:
       arr = np.empty(0, dtype=np.float64)
     return classify(arr, leaves, fixups)
+  # Biotite stores integer alphabet indices. Keep the original symbol order in
+  # the key before generic record and NumPy protocols can erase the encoding.
+  if any(
+    base.__name__ == "Sequence" and base.__module__.split(".")[:2] == ["biotite", "sequence"] for base in t.__mro__
+  ):
+    from ..encoded import from_biotite_sequence
+
+    return classify(from_biotite_sequence(value), leaves, fixups)
   if record := record_type(value):
     active_recs = _active.__dict__.setdefault("records", set())
     oid = id(value)

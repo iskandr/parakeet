@@ -207,3 +207,7 @@ def resolve_ufunc(
   ins = tuple(from_dtype(d) for d in resolved[: ufunc.nin])
   outs = tuple(from_dtype(d) for d in resolved[ufunc.nin :])
   return ins, outs
+
+
+class StaticInt(int):
+  """An explicit integer specialization parameter supplied at the Python boundary."""

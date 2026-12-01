@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.9
+
+Compiled code can index sub-byte buffers, compare alphabet-tagged symbols, and consume dense or ragged token IDs. Raw string batches share a ragged representation across row lengths. Multi-output maps discover rectangular output dimensions at runtime when necessary.
+
 ## 1.28.8
 
 Integer dictionary columns retain their ordered domains and row validity at the JIT boundary. Arrow arrays and pandas categoricals support compiled label comparison, round trips and chunked input.

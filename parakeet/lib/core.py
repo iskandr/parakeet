@@ -481,11 +481,6 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
             tuple_specs.append(("s", slot.type.strong))
           elif isinstance(slot, ArrayVal):
             slot_inner = [outer_expr(el, d, inner_vars) for d in slot.shape]
-            if any(d is None for d in slot_inner):
-              raise el.error(
-                UnsupportedError,
-                f"multi-output {what} requires array outputs whose shapes do not vary per element",
-              )
             tuple_specs.append(("a", slot.elt, tuple(slot_inner)))
           else:
             raise el.error(
@@ -516,38 +511,7 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
     el.loop_depth -= 1
 
   if is_tuple:
-    outs: list[ArrayVal] = []
-    pinned_specs: list[tuple] = []
-    for k_slot, spec in enumerate(tuple_specs):
-      if spec[0] == "s":
-        outs.append(el.alloc_array(spec[1], shape, label=f"out{k_slot}"))
-        pinned_specs.append(spec)
-      else:
-        in_sh = tuple(el.tmp(d, "n") for d in spec[2])
-        outs.append(el.alloc_array(spec[1], shape + in_sh, label=f"out{k_slot}"))
-        pinned_specs.append(("a", spec[1], in_sh))
-
-    def tuple_body(idx):
-      res = fn(tuple(idx))
-      for out_j, spec_j, val_j in zip(outs, pinned_specs, res):
-        if spec_j[0] == "s":
-          pos = el.tmp(el.index_expr(out_j, idx), "pos")
-          el.emit(Store(out_j.buf, pos, cast(el.as_scalar(val_j, f"result of {what}"), spec_j[1])))
-        else:
-          sub = el.as_array(val_j)
-          for d, expect in zip(sub.shape, spec_j[2]):
-            if not el.dim_equal(d, expect):
-              el.check(
-                cmp("eq", d, expect),
-                "ValueError",
-                f"the function passed to {what} returned arrays of different shapes ({{0}} vs {{1}})",
-                d,
-                expect,
-              )
-          el.store_array(sub_view(el, out_j, idx), sub)
-
-    el.loop_nest(shape, tuple_body)
-    return tuple(outs)
+    return _tuple_map(el, shape, fn, tuple_specs, what)
 
   if isinstance(r, Expr):
 
@@ -620,6 +584,72 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
 
   outer_blk.append(If(cmp("gt", total, 0), some, none))
   return target
+
+
+def _tuple_map(el, shape, fn, specs, what):
+  """Stack tuple outputs, using the first lane once to discover dependent dimensions."""
+
+  def allocate(first=None):
+    arrays = []
+    for slot, spec in enumerate(specs):
+      trailing = spec[2] if spec[0] == "a" else ()
+      if any(dim is None for dim in trailing):
+        trailing = tuple(
+          dim if dim is not None else (ZERO if first is None else el.as_array(first[slot]).shape[axis])
+          for axis, dim in enumerate(trailing)
+        )
+      arrays.append(el.alloc_array(spec[1], shape + tuple(trailing), label=f"out{slot}"))
+    return tuple(arrays)
+
+  def store(outs, idx, values):
+    for out, spec, value in zip(outs, specs, values):
+      if spec[0] == "s":
+        pos = el.tmp(el.index_expr(out, idx), "pos")
+        el.emit(Store(out.buf, pos, cast(el.as_scalar(value, f"result of {what}"), spec[1])))
+      else:
+        sub = el.as_array(value)
+        for actual, expected in zip(sub.shape, out.shape[len(shape) :]):
+          if not el.dim_equal(actual, expected):
+            el.check(
+              cmp("eq", actual, expected),
+              "ValueError",
+              f"the function passed to {what} returned arrays of different shapes ({{0}} vs {{1}})",
+              actual,
+              expected,
+            )
+        el.store_array(sub_view(el, out, idx), sub)
+
+  if all(spec[0] == "s" or all(dim is not None for dim in spec[2]) for spec in specs):
+    outs = allocate()
+    el.loop_nest(shape, lambda idx: store(outs, idx, fn(tuple(idx))))
+    return outs
+
+  from ..syntax.ir import If
+
+  targets = tuple(
+    el.make_target(("a", spec[1], len(shape) + (len(spec[2]) if spec[0] == "a" else 0)), None, "out", el.scope)
+    for spec in specs
+  )
+  total = el.tmp(ops.iprod(shape), "total")
+  some, none = [], []
+  with el.in_block(some):
+    idx0 = el.unravel(ZERO, shape)
+    first = fn(idx0)
+    outs = allocate(first)
+    store(outs, idx0, first)
+
+    def rest(flat):
+      idx = el.unravel(ops.iadd(flat[0], 1), shape)
+      store(outs, idx, fn(idx))
+
+    el.index_map((el.tmp(ops.isub(total, 1), "rest"),), rest, ordered=not el.can_parallel(shape))
+    for target, out in zip(targets, outs):
+      el.assign_target(target, out)
+  with el.in_block(none):
+    for target, empty in zip(targets, allocate()):
+      el.assign_target(target, empty)
+  el.emit(If(cmp("gt", total, 0), some, none))
+  return targets
 
 
 def sub_view(el, arr: ArrayVal, idx) -> ArrayVal:

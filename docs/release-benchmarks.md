@@ -1129,3 +1129,11 @@ Native-input timings include the pandas or Arrow adapter and any host-to-device 
 <!-- measurements dictionary_columns -->
 
 <!-- end measurements -->
+
+## 21. Sub-byte sequence indexing
+
+Both implementations gather from the same packed byte buffer with a three-item offset. An independent reference unpacks the bytes and checks every output code.
+
+<!-- measurements packed_sequences -->
+
+<!-- end measurements -->
