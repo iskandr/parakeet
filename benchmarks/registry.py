@@ -70,14 +70,18 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     id="irregular_events_tokens",
     suite="ragged_inputs",
     section=27,
-    title="Irregular event histories and packed token batches",
+    title="Irregular histories, packed tokens and grouped products",
     supports_gpu=True,
     supports_cpu=True,
     parakeet_sources=(
       SourceRef("Event windows", "benchmarks/ragged_inputs.py", "windowed"),
       SourceRef("Token counts", "benchmarks/ragged_inputs.py", "token_sum"),
+      SourceRef("Grouped products", "parakeet/lib/ragged_lib.py", "grouped_matmul"),
     ),
-    comparator_sources=(SourceRef("Vectorized event sums", "benchmarks/ragged_inputs.py", "event_ref"),),
+    comparator_sources=(
+      SourceRef("Vectorized event sums", "benchmarks/ragged_inputs.py", "event_ref"),
+      SourceRef("JAX ragged dot", "benchmarks/ragged_inputs.py", "measure_grouped"),
+    ),
   ),
   BenchmarkSpec(
     id="periodic_atoms_and_molecules",
