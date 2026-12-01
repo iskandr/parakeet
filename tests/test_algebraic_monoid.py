@@ -599,3 +599,44 @@ print("cce-par-cuda-sim-ok")
   env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
   proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, check=False)
   assert proc.returncode == 0 and "cce-par-cuda-sim-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_cpu_blas_tiled_monoid_lse_for_all_cce_variants():
+  from examples.algebraic_gallery import cross_entropy_helpers, cross_entropy_numpy, cross_entropy_par
+  from parakeet.backends import blas
+
+  if not blas.available():
+    pytest.skip("CPU BLAS unavailable")
+
+  rng = np.random.default_rng(135)
+  h = rng.standard_normal((96, 24)).astype(np.float32) * np.float32(0.25)
+  w = rng.standard_normal((24, 80)).astype(np.float32) * np.float32(0.25)
+  tgt = rng.integers(0, 80, size=96, dtype=np.int64)
+  tgt_neg = tgt.copy()
+  tgt_neg[0] = -1
+
+  with parakeet.options(backend="multicore", blas=True, verify=True):
+    for fn in (cross_entropy_numpy, cross_entropy_helpers, cross_entropy_par):
+      rep = parakeet.show_rewrite(fn, h, w, tgt)
+      assert "monoid_lse" in rep.monoidal_plans
+      spec = fn.specialize(h, w, tgt)
+      assert "@gemm(" in str(spec.ir)
+      # Matches NumPy float64 reference, including negative target indices
+      ref = float(fn.fn(h, w, tgt_neg))
+      got = float(fn(h, w, tgt_neg))
+      np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+      # Out-of-range targets still raise IndexError
+      bad = tgt.copy()
+      bad[2] = 999
+      with pytest.raises(IndexError):
+        fn(h, w, bad)
+
+    # Also verify autodiff under CPU BLAS-tiled monoid_lse matches blas=False
+    vg = parakeet.value_and_grad(cross_entropy_numpy, wrt=(0, 1))
+    lv_blas, (dh_blas, dw_blas) = vg(h, w, tgt)
+
+  with parakeet.options(backend="multicore", blas=False, verify=True):
+    lv_ref, (dh_ref, dw_ref) = vg(h, w, tgt)
+  np.testing.assert_allclose(float(lv_blas), float(lv_ref), rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(dh_blas, dh_ref, rtol=1e-4, atol=1e-4)
+  np.testing.assert_allclose(dw_blas, dw_ref, rtol=1e-4, atol=1e-4)

@@ -185,7 +185,10 @@ class HostEmitter(CFamilyEmitter):
     )
     if any(a.type.kind != "f" for a in accs) or not simple:
       return None
-    return f"#pragma omp simd reduction({'+' if op == 'add' else '*'}:{', '.join(a.name for a in accs)})"
+    sym = {"add": "+", "mul": "*", "max": "max", "min": "min"}.get(op)
+    if sym is None:
+      return None
+    return f"#pragma omp simd reduction({sym}:{', '.join(a.name for a in accs)})"
 
   def rtcall(self, e: ir.RtCall) -> str:
     args = ", ".join(self.expr(a) for a in e.args)

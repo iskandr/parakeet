@@ -247,10 +247,72 @@ def _analyze_red_contraction(
   return score_op, k_dim, q_stage, k_stage, fold.result, assign_map, order_map
 
 
+def _match_gemm_score_contraction(s: Stmt, idx: int) -> _ScoreContraction | None:
+  """Recognize an eager CPU BLAS ``@gemm`` call as a 2D score contraction so downstream
+  Cut Cross-Entropy / LogSumExp chains fuse into bounded-memory BLAS-tiled monoids
+  instead of materializing an ``M x N`` logits matrix."""
+  if not (isinstance(s, Assign) and isinstance(s.value, ir.RtCall) and s.value.name == "gemm"):
+    return None
+  args = s.value.args
+  if len(args) != 14:
+    return None
+  _dbl, out_buf, out_off, a_buf, a_off, lda, ta_e, b_buf, b_off, ldb, tb_e, m_dim, n_dim, k_dim = args
+  if not (
+    isinstance(out_buf, Var)
+    and isinstance(out_buf.type, BufType)
+    and isinstance(a_buf, Var)
+    and isinstance(a_buf.type, BufType)
+    and isinstance(b_buf, Var)
+    and isinstance(b_buf.type, BufType)
+    and isinstance(out_off, Const)
+    and int(out_off.value) == 0
+    and isinstance(ta_e, Const)
+    and int(ta_e.value) in (0, 1)
+    and isinstance(tb_e, Const)
+    and int(tb_e.value) in (0, 1)
+  ):
+    return None
+  elt = out_buf.type.elt
+  if a_buf.type.elt is not elt or b_buf.type.elt is not elt or elt.name not in ("float32", "float64"):
+    return None
+  i_v, j_v, k_v = Var("gi", I), Var("gj", I), Var("gk", I)
+  a_idx = ops.iadd(a_off, ops.iadd(ops.imul(k_v, lda), i_v) if int(ta_e.value) else ops.iadd(ops.imul(i_v, lda), k_v))
+  b_idx = ops.iadd(b_off, ops.iadd(ops.imul(j_v, ldb), k_v) if int(tb_e.value) else ops.iadd(ops.imul(k_v, ldb), j_v))
+  q_stage = TileStage(Var("st_q", BufType(elt)), (m_dim, k_dim), (i_v, k_v), [], Load(a_buf, a_idx), Scope("stage"))
+  k_stage = TileStage(Var("st_k", BufType(elt)), (n_dim, k_dim), (j_v, k_v), [], Load(b_buf, b_idx), Scope("stage"))
+  stub_map = IndexMap((m_dim, n_dim), (i_v, j_v), [], Scope("map"), ordered=False, parallel=True, loc=None)
+  return _ScoreContraction(
+    stmt=stub_map,
+    stmt_idx=idx,
+    out_buf=out_buf,
+    batch_shape=(),
+    batch_index=(),
+    m_dim=m_dim,
+    n_dim=n_dim,
+    k_dim=k_dim,
+    i_var=i_v,
+    j_var=j_v,
+    elt=elt,
+    score_op="dot",
+    q_stage=q_stage,
+    k_stage=k_stage,
+    score_scale=None,
+    bias_stage=None,
+    mask_cond=None,
+    mask_buf=None,
+    mask_index=None,
+    mask_fill=None,
+    pre_checks=[],
+  )
+
+
 def _match_score_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _ScoreContraction | None:
   """Recognize an ``IndexMap`` over ``(*batch, M, N)`` computing a 1D contraction
   (dot product or squared distance), optional 3D IPA squared-distance bias,
   optional additive pair bias ``B(i, j)``, optional scale, and optional mask."""
+  gemm_sc = _match_gemm_score_contraction(s, idx)
+  if gemm_sc is not None:
+    return gemm_sc
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) < 2 or s.scope.owned:
     return None
   body = [
@@ -2031,6 +2093,95 @@ def _match_cce_out_map(
   return None
 
 
+def _symbolic_linear_coeff(e: Expr, target: Var, facts: IndexFacts) -> Expr | None:
+  """Return symbolic coefficient ``c`` of ``target`` in ``e`` if ``e`` is affine in ``target``, else ``None``."""
+  if not _expr_uses_uids(e, {target.uid}):
+    return ZERO
+  if isinstance(e, Var):
+    return ONE if e.uid == target.uid else ZERO
+  if isinstance(e, Prim) and e.op == "add" and len(e.args) == 2:
+    c0 = _symbolic_linear_coeff(e.args[0], target, facts)
+    c1 = _symbolic_linear_coeff(e.args[1], target, facts)
+    if c0 is None or c1 is None:
+      return None
+    if c0 is ZERO:
+      return c1
+    if c1 is ZERO:
+      return c0
+    return ops.iadd(c0, c1)
+  if isinstance(e, Prim) and e.op == "sub" and len(e.args) == 2:
+    c0 = _symbolic_linear_coeff(e.args[0], target, facts)
+    c1 = _symbolic_linear_coeff(e.args[1], target, facts)
+    if c0 is None or c1 is None:
+      return None
+    if c1 is ZERO:
+      return c0
+    return ops.isub(c0, c1)
+  if isinstance(e, Prim) and e.op == "mul" and len(e.args) == 2:
+    a, b = e.args
+    ua = _expr_uses_uids(a, {target.uid})
+    ub = _expr_uses_uids(b, {target.uid})
+    if ua and ub:
+      return None
+    if ua:
+      ca = _symbolic_linear_coeff(a, target, facts)
+      return None if ca is None else (b if ca is ONE else ops.imul(ca, b))
+    cb = _symbolic_linear_coeff(b, target, facts)
+    return None if cb is None else (a if cb is ONE else ops.imul(a, cb))
+  return None
+
+
+def _extract_dense_2d_blas(
+  stage: TileStage,
+  facts: IndexFacts,
+  *,
+  transpose_semantic: bool,
+) -> tuple[Var, Expr, Expr, int] | None:
+  """Extract ``(buf, base_off, ld, trans)`` for a pure dense 2D matrix load stage."""
+  if len(stage.index) != 2:
+    return None
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in stage.body):
+    return None
+  vals = {t.var.uid: t.value for t in stage.body if isinstance(t, Assign)}
+  val = _resolve_local(stage.value, vals)
+  if not isinstance(val, Load) or val.buf.type.elt.name not in ("float32", "float64"):
+    return None
+  r_v, c_v = stage.index
+  idx_uids = {r_v.uid, c_v.uid}
+  sf = facts.fork()
+  for t in stage.body:
+    sf.record_stmt(t)
+  idx = _resolve_local(val.index, vals)
+  sr_e = _symbolic_linear_coeff(idx, r_v, sf)
+  sc_e = _symbolic_linear_coeff(idx, c_v, sf)
+  if sr_e is None or sc_e is None or sr_e is ZERO or sc_e is ZERO:
+    return None
+  if _expr_uses_uids(sr_e, idx_uids) or _expr_uses_uids(sc_e, idx_uids):
+    return None
+  # Compute base = idx with r_v=0, c_v=0
+  base = Cloner({r_v.uid: ZERO, c_v.uid: ZERO}).expr(idx)
+  if _expr_uses_uids(base, idx_uids):
+    return None
+  recon = ops.iadd(base, ops.iadd(ops.imul(r_v, sr_e), ops.imul(c_v, sc_e)))
+  if not sf.same_expr(idx, recon):
+    return None
+  r_unit = sf.same_expr(sr_e, ONE)
+  c_unit = sf.same_expr(sc_e, ONE)
+  if not transpose_semantic:
+    # H(i, k): ta=0 => row-major (M, K) with stride_k==1, lda=stride_i; ta=1 => (K, M) with stride_i==1, lda=stride_k
+    if c_unit:
+      return val.buf, base, sr_e, 0
+    if r_unit:
+      return val.buf, base, sc_e, 1
+  else:
+    # W(j, k) representing B[k, j]: tb=0 => row-major (K, N) with stride_j==1, ldb=stride_k; tb=1 => (N, K) with stride_k==1, ldb=stride_j
+    if r_unit:
+      return val.buf, base, sc_e, 0
+    if c_unit:
+      return val.buf, base, sr_e, 1
+  return None
+
+
 def _build_monoid_lse_tile(
   sc: _ScoreContraction,
   out_buf: Var,
@@ -2041,6 +2192,8 @@ def _build_monoid_lse_tile(
   idx_j: Expr | None,
   mode: str,
   facts: IndexFacts,
+  *,
+  cpu_blas: bool = False,
 ) -> IndexTile:
   """Build ONE :class:`IndexTile` with 1-pass online ``(m, l)`` (+ optional
   target dot product ``picked``) CPU fallback AND :class:`MonoidalTilePlan`
@@ -2271,6 +2424,30 @@ def _build_monoid_lse_tile(
       lse_stages["xk"] = xk_st
       aux_exprs["ipa_gamma"] = cast(sc.ipa_gamma, elt)
       aux_exprs["ipa_c_dim"] = sc.ipa_c_dim
+    if (
+      cpu_blas
+      and elt.name in ("float32", "float64")
+      and sc.score_op == "dot"
+      and not sc.batch_shape
+      and bias_st is None
+      and mask_cond is None
+      and sc.mask_buf is None
+      and xq_st is None
+    ):
+      ha = _extract_dense_2d_blas(h_st, facts, transpose_semantic=False)
+      wb = _extract_dense_2d_blas(w_st, facts, transpose_semantic=True)
+      if ha is not None and wb is not None:
+        a_buf, a_off, lda, ta = ha
+        b_buf, b_off, ldb, tb = wb
+        aux_exprs["_cpu_blas"] = Const(1, I)
+        aux_exprs["_a_buf"] = a_buf
+        aux_exprs["_a_off"] = a_off
+        aux_exprs["_lda"] = lda
+        aux_exprs["_ta"] = Const(ta, I)
+        aux_exprs["_b_buf"] = b_buf
+        aux_exprs["_b_off"] = b_off
+        aux_exprs["_ldb"] = ldb
+        aux_exprs["_tb"] = Const(tb, I)
     gpu_plan = MonoidalTilePlan(
       kind="monoid_lse",
       elt=elt,
@@ -2320,7 +2497,13 @@ def _buf_read_counts(stmts: list[Stmt], uids: set[int]) -> dict[int, int]:
 
 
 def _fuse_block(
-  block: list[Stmt], facts: IndexFacts, binfo: BufferInfo, gone: set[int], owner: Scope, target=None
+  block: list[Stmt],
+  facts: IndexFacts,
+  binfo: BufferInfo,
+  gone: set[int],
+  owner: Scope,
+  target=None,
+  cpu_blas: bool = False,
 ) -> tuple[list[Stmt], bool]:
   """Walk ``block`` looking for 2-level FlashAttention / pairwise-monoid and
   Cut Cross-Entropy / pairwise-LogSumExp chains."""
@@ -2331,7 +2514,7 @@ def _fuse_block(
       sub_facts.activate_nonempty(s.shape)
     sub_owner = s.scope if hasattr(s, "scope") and isinstance(s.scope, Scope) else owner
     for b in ir.sub_blocks(s):
-      b[:], c = _fuse_block(b, sub_facts, binfo, gone, sub_owner, target)
+      b[:], c = _fuse_block(b, sub_facts, binfo, gone, sub_owner, target, cpu_blas=cpu_blas)
       changed |= c
 
   # Collect top-level IndexMap positions and scan for chains
@@ -2633,7 +2816,16 @@ def _fuse_block(
                     out_map = block[p1b]
                     assert isinstance(out_map, IndexMap)
                     tile = _build_monoid_lse_tile(
-                      sc, out_buf, None if m_dead else m_buf, s_buf, out_map.index, idx_prefix, idx_j, mode, f_after_z
+                      sc,
+                      out_buf,
+                      None if m_dead else m_buf,
+                      s_buf,
+                      out_map.index,
+                      idx_prefix,
+                      idx_j,
+                      mode,
+                      f_after_z,
+                      cpu_blas=cpu_blas,
                     )
                     out.append(tile)
                     gone.update(dead_uids)
@@ -2698,6 +2890,7 @@ def _fuse_block(
                               idx_j,
                               "picked_minus_m",
                               f_post,
+                              cpu_blas=cpu_blas,
                             )
                             out.append(tile)
                             gone.update(dead_uids)
@@ -2728,7 +2921,9 @@ def _fuse_block(
                   out.append(chk)
                 out_map = block[p2]
                 assert isinstance(out_map, IndexMap)
-                tile = _build_monoid_lse_tile(sc, out_buf, m_buf, s_buf, out_map.index, idx_prefix, idx_j, mode, f2)
+                tile = _build_monoid_lse_tile(
+                  sc, out_buf, m_buf, s_buf, out_map.index, idx_prefix, idx_j, mode, f2, cpu_blas=cpu_blas
+                )
                 out.append(tile)
                 gone.update(dead_uids)
                 walk_facts = f2
@@ -2764,7 +2959,16 @@ def _fuse_block(
                       out_map = block[p2b]
                       assert isinstance(out_map, IndexMap)
                       tile = _build_monoid_lse_tile(
-                        sc, out_buf, m_buf, s_only, out_map.index, idx_prefix, idx_j, "picked_minus_lse", f_after_s
+                        sc,
+                        out_buf,
+                        m_buf,
+                        s_only,
+                        out_map.index,
+                        idx_prefix,
+                        idx_j,
+                        "picked_minus_lse",
+                        f_after_s,
+                        cpu_blas=cpu_blas,
                       )
                       out.append(tile)
                       gone.update(dead_uids)
@@ -3275,11 +3479,12 @@ def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
   if not options.fusion or not options.tiling:
     return
   target = getattr(options, "target", None)
+  cpu_blas = bool(getattr(options, "blas", False) and not (target is not None and target.is_gpu))
   for _ in range(4):
     gone: set[int] = set()
     binfo = BufferInfo.analyze(fn)
     facts = IndexFacts.from_function(fn)
-    fn.body[:], changed = _fuse_block(fn.body, facts, binfo, gone, fn.scope, target)
+    fn.body[:], changed = _fuse_block(fn.body, facts, binfo, gone, fn.scope, target, cpu_blas=cpu_blas)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
     if not changed:
