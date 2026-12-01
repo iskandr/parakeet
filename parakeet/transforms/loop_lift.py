@@ -1380,6 +1380,100 @@ def _try_lift_doall(
   return [*prefix, imap]
 
 
+_NON_TRAPPING_HOIST_OPS = frozenset(
+  {
+    "add",
+    "sub",
+    "mul",
+    "neg",
+    "min",
+    "max",
+    "select",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "and",
+    "or",
+    "not",
+    "band",
+    "bor",
+    "bxor",
+    "bnot",
+    "shl",
+    "shr",
+  }
+)
+
+
+def _is_pure_scalar_expr(e: Expr, *, allow_trapping: bool) -> bool:
+  for sub in ir.walk_expr(e):
+    if isinstance(sub, (Const, Var, ir.Cast)):
+      continue
+    if isinstance(sub, Prim):
+      if allow_trapping or sub.op in _NON_TRAPPING_HOIST_OPS:
+        continue
+    return False
+  return True
+
+
+def _try_collapse_nested_map(outer: IndexMap, owner: Scope) -> list[Stmt] | None:
+  """Collapse rectangular ``IndexMap(outer) -> IndexMap(inner)`` into one multi-D ``IndexMap``.
+
+  When a row-parallel ``par.parfor`` (or lifted DOALL loop) wraps an independent inner loop
+  whose trip count does not depend on the outer index (e.g., ``jacobi_par``), collapsing the
+  nest exposes the full 2D/ND iteration space to GPU coalesced thread grids and CPU SIMD.
+  """
+  if outer.ordered or outer.scope.owned:
+    return None
+  raw = [t for t in outer.body if not (isinstance(t, ReleaseScope) and t.scope is outer.scope)]
+  if not raw or not isinstance(raw[-1], IndexMap):
+    return None
+  inner = raw[-1]
+  if inner.ordered or inner.scope.parent is not outer.scope:
+    return None
+  prefix = raw[:-1]
+
+  dep_uids: set[int] = {v.uid for v in outer.index}
+  hoisted: list[Stmt] = []
+  pushed: list[Stmt] = []
+  for t in prefix:
+    if isinstance(t, Comment):
+      hoisted.append(t)
+      continue
+    if not isinstance(t, Assign) or isinstance(t.var.type, BufType):
+      return None
+    uses = {sub.uid for sub in ir.walk_expr(t.value) if isinstance(sub, Var)}
+    if uses & dep_uids:
+      if not _is_pure_scalar_expr(t.value, allow_trapping=True):
+        return None
+      dep_uids.add(t.var.uid)
+      pushed.append(t)
+    else:
+      if not _is_pure_scalar_expr(t.value, allow_trapping=False):
+        return None
+      hoisted.append(t)
+
+  # Inner shape must be invariant in outer.index (rectangular iteration space)
+  for d in inner.shape:
+    if any(isinstance(sub, Var) and sub.uid in dep_uids for sub in ir.walk_expr(d)):
+      return None
+
+  inner.scope.parent = owner
+  collapsed = IndexMap(
+    shape=(*outer.shape, *inner.shape),
+    index=(*outer.index, *inner.index),
+    body=[*pushed, *inner.body],
+    scope=inner.scope,
+    ordered=False,
+    parallel=outer.parallel,
+    loc=outer.loc,
+  )
+  return [*hoisted, collapsed]
+
+
 # ---------------------------------------------------------------------------
 # Bottom-up block driver
 # ---------------------------------------------------------------------------
@@ -1425,7 +1519,12 @@ def _lift_block(
       s.body = _lift_block(
         s.body, fn, s.scope, sub_vars, set(), buffers, alloc_map, facts.fork(), in_parallel or s.parallel
       )
-      out.append(s)
+      collapsed = _try_collapse_nested_map(s, owner)
+      if collapsed is not None:
+        out.extend(collapsed)
+        cur_vars.update(_assigned_vars(collapsed))
+      else:
+        out.append(s)
       continue
 
     if isinstance(s, ForRange):
@@ -1456,6 +1555,10 @@ def _lift_block(
       # 3. DOALL independent parallel loop
       doall = _try_lift_doall(s, owner, cur_vars, live_after, buffers, facts, in_parallel)
       if doall is not None:
+        if isinstance(doall[-1], IndexMap):
+          collapsed = _try_collapse_nested_map(doall[-1], owner)
+          if collapsed is not None:
+            doall = [*doall[:-1], *collapsed]
         out.extend(doall)
         cur_vars.update(_assigned_vars(doall))
         continue

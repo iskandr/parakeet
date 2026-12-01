@@ -308,3 +308,126 @@ def test_gpu_lane_order_uses_common_unit_stride():
   # Conflicting layouts have no unanimously contiguous direction.
   body.append(ir.Store(dst, ops.iadd(row, ops.imul(feature, rows)), ir.Load(src, addr(384))))
   assert not _coalesce_map(m, IndexFacts())
+
+
+@par.jit
+def _interleaved_qkv_bwd(x, dq, dk, dv, wq, wk, wv):
+  dx_v = dv @ wv.T
+  dwv = x.T @ dv
+  dx_k = dk @ wk.T
+  dwk = x.T @ dk
+  dx_q = dq @ wq.T
+  dwq = x.T @ dq
+  dx = dx_v + dx_k + dx_q
+  return dx, dwq, dwk, dwv
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
+def test_interleaved_shared_factors_and_virtual_k_sum_fusion(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  rng = np.random.default_rng(208)
+  x = rng.standard_normal((48, 32)).astype(np.float32)
+  dq, dk, dv = (rng.standard_normal((48, 32)).astype(np.float32) for _ in range(3))
+  wq, wk, wv = (rng.standard_normal((32, 32)).astype(np.float32) for _ in range(3))
+
+  tiles = []
+
+  def trace(stage, fn_ir):
+    if stage == "tiling":
+      tiles.extend(t for t in fn_ir.body if isinstance(t, ir.IndexTile))
+
+  with par.options(backend="cuda", tensor_cores=False, verify=True, device_threshold=1):
+    _interleaved_qkv_bwd.trace_passes(x, dq, dk, dv, wq, wk, wv, _backend="cuda", _trace=trace)
+    # 6 contractions collapse to 2 tiled GEMMs: 1 virtual-K sum (dx) + 1 virtual-N sibling group (dwq, dwk, dwv)
+    assert len(tiles) == 2
+    got = _interleaved_qkv_bwd(x, dq, dk, dv, wq, wk, wv)
+  ref = _interleaved_qkv_bwd.fn(x, dq, dk, dv, wq, wk, wv)
+  for g, r in zip(got, ref, strict=True):
+    np.testing.assert_allclose(g, r, rtol=1e-4, atol=2e-4)
+
+
+@par.jit
+def _linear_tanh_row_mean(x, w, b):
+  return np.tanh(x @ w.T + b).mean(axis=-1)
+
+
+def test_contraction_not_inlined_into_row_reduce(monkeypatch):
+  rng = np.random.default_rng(146)
+  x = rng.standard_normal((64, 32)).astype(np.float32)
+  w = rng.standard_normal((48, 32)).astype(np.float32) / np.float32(8)
+  b = rng.standard_normal(48).astype(np.float32)
+  ref = np.tanh(x.astype(np.float64) @ w.T + b).mean(axis=-1)
+
+  # On CPU, the contraction hits BLAS @gemm (or IndexTile when blas=False) rather than inlining into the 1D row mean.
+  tiles_cpu = []
+  has_gemm = []
+
+  def trace_cpu(stage, fn_ir):
+    if stage == "tiling":
+      tiles_cpu.extend(t for t in ir.walk_stmts(fn_ir.body) if isinstance(t, ir.IndexTile))
+      has_gemm.extend(
+        e
+        for s in ir.walk_stmts(fn_ir.body)
+        for expr in ir.stmt_exprs(s)
+        for e in ir.walk_expr(expr)
+        if isinstance(e, ir.RtCall) and e.name == "gemm"
+      )
+
+  with par.options(backend="multicore", verify=True):
+    _linear_tanh_row_mean.trace_passes(x, w, b, _backend="multicore", _trace=trace_cpu)
+    assert len(tiles_cpu) >= 1 or len(has_gemm) >= 1
+    got_cpu = _linear_tanh_row_mean(x, w, b)
+  np.testing.assert_allclose(got_cpu, ref, rtol=5e-5, atol=3e-7)
+
+  if sys.platform != "win32":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    with par.options(backend="cuda", verify=True, device_threshold=1):
+      spec = _linear_tanh_row_mean.specialize(x, w, b, _backend="cuda")
+      assert any(k.device and k.device.extra.get("tiled", {}).get("bm", 0) >= 32 for k in spec.module.kernels)
+      got_cuda = _linear_tanh_row_mean(x, w, b)
+    np.testing.assert_allclose(got_cuda, ref, rtol=5e-5, atol=3e-7)
+
+
+@par.jit
+def _jacobi_parfor_2d(grid, steps):
+  h, w = grid.shape
+  u = grid.copy()
+  nxt = grid.copy()
+  q = np.float64(0.25)
+  for _ in range(steps):
+
+    def _row(i):
+      r = i + 1
+      for j in range(1, w - 1):
+        nxt[r, j] = q * (u[r - 1, j] + u[r + 1, j] + u[r, j - 1] + u[r, j + 1])
+
+    par.parfor(_row, h - 2)
+    u, nxt = nxt, u
+  return u
+
+
+def test_parfor_inner_doall_collapses_to_2d_index_map(monkeypatch):
+  rng = np.random.default_rng(17)
+  grid = rng.uniform(0.0, 1.0, (32, 32)).astype(np.float64)
+  u = grid.copy()
+  nxt = grid.copy()
+  for _ in range(4):
+    nxt[1:-1, 1:-1] = 0.25 * (u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:])
+    u, nxt = nxt, u
+
+  maps_after_lift = []
+
+  def trace(stage, fn_ir):
+    if stage == "loop lift":
+      maps_after_lift.extend(s for s in ir.walk_stmts(fn_ir.body) if isinstance(s, ir.IndexMap) and len(s.shape) == 2)
+
+  with par.options(backend="multicore", verify=True):
+    _jacobi_parfor_2d.trace_passes(grid, 4, _backend="multicore", _trace=trace)
+    # Both initial copy and collapsed 2D stencil IndexMap must be 2D!
+    assert len(maps_after_lift) >= 2
+    np.testing.assert_allclose(_jacobi_parfor_2d(grid, 4), u, rtol=1e-12, atol=1e-12)
+
+  if sys.platform != "win32":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    with par.options(backend="cuda", verify=True, device_threshold=1):
+      np.testing.assert_allclose(_jacobi_parfor_2d(grid, 4), u, rtol=1e-12, atol=1e-12)
