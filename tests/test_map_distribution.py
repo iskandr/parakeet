@@ -168,3 +168,53 @@ def test_private_recurrence_workspace(tmp_path):
     PARAKEET_CUDA_SIMULATE="1",
   )
   assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _check_conditional_private_buffers():
+  from benchmarks.bio_head_to_head import _batched_gotoh_naive, _batched_myers, batched_kabsch_rmsd
+  from benchmarks.bio_inputs import edit_rows
+  from parakeet.backends.cuda import CudaDevice
+
+  rng = np.random.default_rng(163)
+  a, b = rng.integers(65, 69, (2, 3, 5), dtype=np.uint8)
+  points = rng.normal(size=(3, 5, 3))
+  ref = rng.normal(size=(5, 3))
+  for fn, args in (
+    (_batched_myers, (a, b)),
+    (_batched_gotoh_naive, (a, b)),
+    (edit_rows, (["", "AC", "AAA"], ["A", "AG", ""])),
+    (batched_kabsch_rmsd, (points, ref)),
+  ):
+    expected = fn(*args, _backend="c")
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
+      before = CudaDevice.get().launches
+      result = fn(*args)
+      assert CudaDevice.get().launches > before
+      np.testing.assert_allclose(result, expected, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires a POSIX C++ toolchain")
+def test_conditional_lane_storage_offsets(tmp_path):
+  from tests.test_backends import run_script
+
+  proc = run_script(
+    tmp_path,
+    "from tests.test_map_distribution import _check_conditional_private_buffers\n_check_conditional_private_buffers()",
+    PARAKEET_CUDA_SIMULATE="1",
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_private_buffer_from_previous_iteration_cannot_share_its_storage():
+  from parakeet.ndtypes import BufType
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.private_storage import lift_private_storage
+
+  owner = ir.Scope("function")
+  scope = ir.Scope("map", owner)
+  loop = ir.Scope("loop", scope)
+  data, previous = (ir.Var(name, BufType(ops.I)) for name in ("data", "previous"))
+  i, j = (ir.Var(name, ops.I) for name in ("i", "j"))
+  body = [ir.Alloc(data, ops.ONE), ir.Assign(previous, data)]
+  m = ir.IndexMap((ops.ONE,), (i,), [ir.ForRange(j, ops.ZERO, ops.ONE, ops.ONE, body, loop)], scope)
+  assert lift_private_storage(m, owner, 1024, set(), set()) is None

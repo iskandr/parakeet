@@ -8,7 +8,7 @@ backends print.
 
 from __future__ import annotations
 
-from ..ndtypes import Bool, BufType, Int64
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Int64
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner
 from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
@@ -1235,7 +1235,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   """Lower an :class:`~parakeet.syntax.ir.IndexScatter` (``ReduceByIndex``).
 
   On CUDA targets, associative ``add`` scatters for native atomic element types
-  (``float32``, ``float64``, ``int32``, ``uint32``) lower directly to a single
+  (32- and 64-bit floats and integers) lower directly to a single
   parallel loop using hardware ``atomicAdd`` with zero scratch memory.
   Otherwise, when ``s.parallel`` is True and ``s.op`` is associative with an
   identity (``add``, ``mul``, ``min``, ``max``), small-to-medium destinations
@@ -1261,12 +1261,11 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     body.append(ir.ReleaseScope(cl.scope(s.scope)))
     return body
 
-  atomic_types = {"float32", "float64", "int32", "uint32"}
   if (
     target is not None
     and target.kind == "cuda"
     and _is_parallel(s)
-    and all(u.op == "add" and u.buf.type.elt.name in atomic_types for u in s.updates)
+    and all(u.op == "add" and u.buf.type.elt.name in CUDA_ATOMIC_ADD_TYPES for u in s.updates)
   ):
     cl = Cloner()
     indices = tuple(cl.var(v) for v in s.index)

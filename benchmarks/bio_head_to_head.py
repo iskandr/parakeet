@@ -24,6 +24,7 @@ import time
 import numpy as np
 
 import parakeet as par
+from benchmarks import bio_inputs as inputs
 from examples.bio_algorithms import (
   batched_kabsch_rmsd,
   batched_kabsch_rmsd_comp,
@@ -141,18 +142,24 @@ def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
   }
 
 
+def longread_dataset(fasta_path):
+  if fasta_path and pathlib.Path(fasta_path).exists():
+    _, seqs = load_fasta(pathlib.Path(fasta_path))
+    ds_name = pathlib.Path(fasta_path).name
+  else:
+    _, seqs = make_synthetic_isoforms(np.random.default_rng(0))
+    ds_name = "synthetic_30_isoforms"
+  idx = build_unitig_sshash_index(seqs, k=15, m=9)
+  reads_rag, _, _ = simulate_long_reads(seqs, n_reads=1200, sub_rate=0.015, indel_rate=0.005, seed=7)
+  return idx, reads_rag, ds_name
+
+
 def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
-  rng = np.random.default_rng(0)
-  alph = np.frombuffer(b"ACGT", dtype=np.uint8)
   results: dict[str, dict] = {}
 
   # 1. Myers bit-vector edit distance (1,000 pairs x 256 bp)
   n_ed, L_ed = 1000, 256
-  pats = alph[rng.integers(0, 4, size=(n_ed, L_ed))]
-  txts = pats.copy()
-  # Introduce ~10% edits
-  mut_mask = rng.random(txts.shape) < 0.10
-  txts[mut_mask] = alph[rng.integers(0, 4, size=int(mut_mask.sum()))]
+  pats, txts = inputs.paired_sequences(n_ed, L_ed, 0.10, 156)
   pat_strs = [bytes(p).decode("ascii") for p in pats]
   txt_strs = [bytes(t).decode("ascii") for t in txts]
 
@@ -250,14 +257,25 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
   except ImportError:
     pass
+  import pandas as pd
+
+  ps, ts = (pd.Series(v, dtype="string[pyarrow]") for v in (pat_strs, txt_strs))
+  ed_arms["Parakeet (list[str] to result)"] = _bench(
+    lambda: inputs.edit_rows(pat_strs, txt_strs, _backend="multicore"),
+    repeats,
+    check=lambda y: np.testing.assert_array_equal(y, ref_ed),
+  )
+  ed_arms["Parakeet (pandas Arrow strings to result)"] = _bench(
+    lambda: inputs.edit_series(ps, ts, _backend="multicore"),
+    repeats,
+    check=lambda y: np.testing.assert_array_equal(y, ref_ed),
+  )
+
   results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
 
   # 2. Affine-gap Gotoh global alignment (200 pairs x 128 bp)
   n_al, L_al = 200, 128
-  sa = alph[rng.integers(0, 4, size=(n_al, L_al))]
-  sb = sa.copy()
-  mm = rng.random(sb.shape) < 0.12
-  sb[mm] = alph[rng.integers(0, 4, size=int(mm.sum()))]
+  sa, sb = inputs.paired_sequences(n_al, L_al, 0.12, 260)
   sa_strs = [bytes(s).decode("ascii") for s in sa]
   sb_strs = [bytes(s).decode("ascii") for s in sb]
 
@@ -380,12 +398,20 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
   except ImportError:
     pass
-  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh + traceback (200 × 128 bp)", "arms": gotoh_arms}
+  import biotite.sequence as seq
+
+  native_a, native_b = ([seq.NucleotideSequence(v) for v in group] for group in (sa_strs, sb_strs))
+  gotoh_arms["Parakeet (Biotite sequences to score)"] = _bench(
+    lambda: inputs.gotoh_symbols(native_a, native_b, _backend="multicore"),
+    repeats,
+    check=lambda y: np.testing.assert_array_equal(y, ref_gotoh),
+  )
+
+  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh_arms}
 
   # 3. 2048-bit Morgan fingerprint Tanimoto 1-NN (256 queries x 8,192 library compounds)
-  nq, nl, nwords = 256, 8192, 32
-  q_fp = rng.integers(0, 1 << 63, size=(nq, nwords), dtype=np.uint64)
-  l_fp = rng.integers(0, 1 << 63, size=(nl, nwords), dtype=np.uint64)
+  q_fp, l_fp = inputs.fingerprints()
+  nwords = q_fp.shape[1]
   ref_tan_box: list[np.ndarray] = []
   tan_arms: dict[str, dict] = {}
   tan_arms["Parakeet (tiled, multicore)"] = _bench(
@@ -478,9 +504,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
 
   # 4. Batched Kabsch 3D protein superposition & RMSD (2,000 structures x 128 residues)
-  nb_k, nr_k = 2000, 128
-  Q_ref = rng.standard_normal((nr_k, 3))
-  P_batch = Q_ref[None, :, :] + 0.4 * rng.standard_normal((nb_k, nr_k, 3))
+  P_batch, Q_ref = inputs.structure_inputs()
 
   def _np_kabsch_batch():
     mu_q = Q_ref.mean(axis=0)
@@ -547,14 +571,15 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     kabsch_arms["PyTorch (batched SVD)"] = _bench(_torch_kabsch, repeats, check=_chk_rmsd)
   except ImportError:
     pass
+  stack, reference = inputs.structure(P_batch), inputs.structure(Q_ref)
+  kabsch_arms["Parakeet (Biotite structures to result)"] = _bench(
+    lambda: inputs.structure_rmsd(stack, reference, _backend="multicore"), repeats, check=_chk_rmsd
+  )
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
 
   # 5. Single-pass 6-channel BAM pileup (2,000,000 alignments -> 100,000 bp contig)
-  n_pile, contig_len = 2_000_000, 100_000
-  pos = rng.integers(0, contig_len, size=n_pile, dtype=np.int64)
-  bases = rng.integers(0, 4, size=n_pile, dtype=np.int64)
-  phred = rng.integers(10, 42, size=n_pile, dtype=np.int64)
-  is_rev = rng.integers(0, 2, size=n_pile, dtype=np.int64)
+  contig_len = inputs.PILEUP_CONTIG_LEN
+  pos, bases, phred, is_rev = inputs.pileup_inputs()
 
   def _np_pileup():
     return (
@@ -649,74 +674,32 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
 
   # 6. Rob Patro SSHash + Spearfish long-read RNA alignment (1,200 reads, ~3 Mbp)
-  if fasta_path and pathlib.Path(fasta_path).exists():
-    _, seqs = load_fasta(pathlib.Path(fasta_path))
-    ds_name = pathlib.Path(fasta_path).name
-  else:
-    _, seqs = make_synthetic_isoforms(rng)
-    ds_name = "synthetic_30_isoforms"
-  idx = build_unitig_sshash_index(seqs, k=15, m=9)
-  reads_rag, _, _ = simulate_long_reads(seqs, n_reads=1200, sub_rate=0.015, indel_rate=0.005, seed=7)
+  idx, reads_rag, ds_name = longread_dataset(fasta_path)
   mbp = len(reads_rag.values) / 1e6
 
-  def _run_patro(backend):
-    return stream_map_long_reads(
-      reads_rag,
-      idx["u_vals"],
-      idx["u_offs"],
-      idx["p_tx"],
-      idx["p_pos"],
-      idx["p_offs"],
-      idx["min_table"],
-      idx["b_offs"],
-      idx["b_uid"],
-      idx["b_mpos"],
-      idx["n_tx"],
-      _backend=backend,
-    )
+  from benchmarks.bio_inputs import ascii_to_two_bit, longread_arguments, numba_unitig_mapper
 
+  args = longread_arguments(idx)
+  matched = numba_unitig_mapper(idx)
+  expected = matched(reads_rag)
+
+  def check_map(out):
+    for observed, reference in zip(out, expected, strict=True):
+      np.testing.assert_array_equal(observed, reference)
+
+  def run_patro(reads, backend):
+    return stream_map_long_reads(reads, *args, _backend=backend)
+
+  symbols = np.frombuffer(b"ACGT", np.uint8)
+  text_reads = [bytes(symbols[row]).decode("ascii") for row in reads_rag]
   patro_arms = {
-    "Parakeet (multicore)": _bench(lambda: _run_patro("multicore"), repeats),
-    "Parakeet (c, 1T)": _bench(lambda: _run_patro("c"), repeats),
+    "Parakeet (packed, multicore)": _bench(lambda: run_patro(reads_rag, "multicore"), repeats, check=check_map),
+    "Parakeet (packed, 1T)": _bench(lambda: run_patro(reads_rag, "c"), repeats, check=check_map),
+    "Parakeet (list[str] to result)": _bench(
+      lambda: run_patro(ascii_to_two_bit(text_reads), "multicore"), repeats, check=check_map
+    ),
+    "Numba (same unitig scoring, parallel)": _bench(lambda: matched(reads_rag), repeats, check=check_map),
   }
-  try:
-    import tempfile
-    from concurrent.futures import ThreadPoolExecutor
-
-    import mappy as mp
-
-    base_lut = np.frombuffer(b"ACGT", dtype=np.uint8)
-    offs = reads_rag.offsets
-    vals = reads_rag.values
-    read_strs = [bytes(base_lut[vals[offs[i] : offs[i + 1]]]).decode("ascii") for i in range(len(offs) - 1)]
-    with tempfile.NamedTemporaryFile("w", suffix=".fa", delete=False) as tf:
-      for ti, s in enumerate(seqs):
-        tf.write(f">tx_{ti}\n{s.decode('ascii')}\n")
-      fa_tmp = tf.name
-    try:
-      n_thr = max(1, int(os.environ.get("PARAKEET_NUM_THREADS") or os.cpu_count() or 4))
-      aligner = mp.Aligner(fa_tmp, preset="map-ont", n_threads=n_thr)
-      assert aligner is not None
-
-      def _mappy_1t():
-        return [next(aligner.map(r), None) for r in read_strs]
-
-      def _mappy_mt():
-        chunk = (len(read_strs) + n_thr - 1) // n_thr
-
-        def _worker(lo):
-          buf = mp.ThreadBuffer()
-          return [next(aligner.map(r, buf=buf), None) for r in read_strs[lo : lo + chunk]]
-
-        with ThreadPoolExecutor(max_workers=n_thr) as ex:
-          return list(ex.map(_worker, range(0, len(read_strs), chunk)))
-
-      patro_arms["minimap2 (mappy, multithreaded)"] = _bench(_mappy_mt, repeats)
-      patro_arms["minimap2 (mappy, 1T)"] = _bench(_mappy_1t, repeats)
-    finally:
-      pathlib.Path(fa_tmp).unlink(missing_ok=True)
-  except ImportError:
-    pass
   for arm in patro_arms.values():
     arm["mbp_per_s"] = round(mbp / (arm["median_ms"] / 1e3), 1)
   results["patro_longread_rna"] = {
@@ -727,10 +710,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   }
 
   # 7. Protein backbone Ramachandran dihedral angles (500 proteins x 256 residues)
-  n_prot, n_res = 500, 256
-  bb_N = rng.standard_normal((n_prot, n_res, 3))
-  bb_CA = bb_N + np.array([1.46, 0.0, 0.0]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
-  bb_C = bb_CA + np.array([0.52, 1.38, 0.25]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
+  bb_N, bb_CA, bb_C = inputs.backbones()
 
   def _np_dihedral(p0, p1, p2, p3):
     b1 = p1 - p0
@@ -739,7 +719,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     n1 = np.cross(b1, b2)
     n2 = np.cross(b2, b3)
     u2 = b2 / np.linalg.norm(b2, axis=-1, keepdims=True)
-    m1 = np.cross(n1, u2)
+    m1 = np.cross(u2, n1)
     return np.arctan2(np.sum(m1 * n2, axis=-1), np.sum(n1 * n2, axis=-1))
 
   def _np_ramachandran():
@@ -780,12 +760,12 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       _biotite_dih,
       repeats,
       check=lambda out: (
-        np.testing.assert_allclose(np.abs(out[0]), np.abs(ref_phi), rtol=1e-4, atol=1e-4),
-        np.testing.assert_allclose(np.abs(out[1]), np.abs(ref_psi), rtol=1e-4, atol=1e-4),
+        np.testing.assert_allclose(np.sin((out[0] - ref_phi) / 2), 0, atol=5e-5),
+        np.testing.assert_allclose(np.sin((out[1] - ref_psi) / 2), 0, atol=5e-5),
       ),
     )
   except Exception as exc:
-    print(f"  [skip Biotite dihedral: {exc}]", flush=True)
+    dih_arms["Biotite (dihedral)"] = {"error": f"{type(exc).__name__}: {exc}"}
   try:
     import numba
 
@@ -819,9 +799,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
             n2z = b2x * b3y - b2y * b3x
             inv_b2 = 1.0 / np.sqrt(b2x * b2x + b2y * b2y + b2z * b2z)
             u2x, u2y, u2z = b2x * inv_b2, b2y * inv_b2, b2z * inv_b2
-            m1x = n1y * u2z - n1z * u2y
-            m1y = n1z * u2x - n1x * u2z
-            m1z = n1x * u2y - n1y * u2x
+            m1x = n1z * u2y - n1y * u2z
+            m1y = n1x * u2z - n1z * u2x
+            m1z = n1y * u2x - n1x * u2y
             ang = np.arctan2(m1x * n2x + m1y * n2y + m1z * n2z, n1x * n2x + n1y * n2y + n1z * n2z)
             if which == 0:
               phi[b, r] = ang
@@ -843,7 +823,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
         n1 = torch.linalg.cross(b1, b2, dim=-1)
         n2 = torch.linalg.cross(b2, b3, dim=-1)
         u2 = b2 / torch.linalg.norm(b2, dim=-1, keepdim=True)
-        m1 = torch.linalg.cross(n1, u2, dim=-1)
+        m1 = torch.linalg.cross(u2, n1, dim=-1)
         return torch.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
 
       return _d(Ct[:, :-1], Nt[:, 1:], CAt[:, 1:], Ct[:, 1:]).numpy(), _d(
@@ -853,12 +833,16 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     dih_arms["PyTorch (vectorized)"] = _bench(_torch_dih, repeats, check=_chk_dih)
   except ImportError:
     pass
+  backbone = inputs.structure(np.stack((bb_N, bb_CA, bb_C), axis=2).reshape(len(bb_N), -1, 3))
+  dih_arms["Parakeet (Biotite backbone to result)"] = _bench(
+    lambda: inputs.angles_atoms(backbone, _backend="multicore"), repeats, check=_chk_dih
+  )
   results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
   print("  finished ramachandran_500x256", flush=True)
 
   # 8. Protein C-alpha contact map (4,096 CA atoms, d < 8.0 A)
   n_ca = 4096
-  ca_coords = rng.uniform(0.0, 60.0, size=(n_ca, 3))
+  ca_coords = inputs.contact_input()
   ref_src_box: list[tuple[np.ndarray, np.ndarray]] = []
 
   def _chk_contacts(out):
@@ -911,12 +895,12 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
     def _chk_bt_cm(adj):
       row_ids = np.arange(n_ca)[:, None]
-      n_pairs = int(np.sum((adj >= 0) & (adj > row_ids)))
-      assert abs(n_pairs - len(ref_src_box[0][0])) <= 1  # <= vs < boundary tolerance
+      keep = adj > row_ids
+      _chk_contacts((np.broadcast_to(row_ids, adj.shape)[keep], adj[keep]))
 
     cm_arms["Biotite (CellList)"] = _bench(_biotite_contacts, repeats, check=_chk_bt_cm)
   except Exception as exc:
-    print(f"  [skip Biotite CellList: {exc}]", flush=True)
+    cm_arms["Biotite (CellList)"] = {"error": f"{type(exc).__name__}: {exc}"}
   try:
     import numba
 
@@ -968,24 +952,17 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
   except ImportError:
     pass
+  ca_table = inputs.structure(ca_coords)
+  cm_arms["Parakeet (Biotite atoms to result)"] = _bench(
+    lambda: inputs.contact_atoms(ca_table, 8.0, _backend="multicore"), repeats, check=_chk_contacts
+  )
   results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
   print("  finished contact_map_4096", flush=True)
 
   # 9. FASTQ quality filter + canonical 21-mer counting (50,000 variable-length reads, ~7.5 Mbp)
-  n_fq = 50_000
-  fq_lens = rng.integers(100, 201, size=n_fq, dtype=np.int64)
-  fq_offs = np.zeros(n_fq + 1, dtype=np.int64)
-  fq_offs[1:] = np.cumsum(fq_lens)
-  fq_tot = int(fq_offs[n_fq])
-  fq_bases = alph[rng.integers(0, 4, size=fq_tot)]
-  # 80% high-quality reads (Phred 26..40), 20% low-quality reads (Phred 10..22)
-  fq_quals = np.empty(fq_tot, dtype=np.uint8)
-  high_q = rng.random(n_fq) < 0.80
-  fq_quals[:] = rng.integers(26, 41, size=fq_tot, dtype=np.uint8)
-  for ri in np.nonzero(~high_q)[0]:
-    fq_quals[fq_offs[ri] : fq_offs[ri + 1]] = rng.integers(10, 23, size=int(fq_lens[ri]), dtype=np.uint8)
-  reads_fq = par.RaggedArray(fq_bases, fq_offs)
-  quals_fq = par.RaggedArray(fq_quals, fq_offs)
+  reads_fq, quals_fq = inputs.fastq_dataset()
+  n_fq = len(reads_fq)
+  fq_bases, fq_offs, fq_quals = reads_fq.values, reads_fq.offsets, quals_fq.values
 
   ref_fq_box: list[tuple[int, int]] = []
   fq_arms: dict[str, dict] = {
@@ -1065,23 +1042,20 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     pass
   try:
     import biotite.sequence as bseq
+    from biotite.sequence.align import KmerAlphabet
 
-    # Biotite NucleotideSequence + KmerAlphabet (k=15; k=21 exceeds int32 4^21 alphabet limit, so measure exact 2-bit k-mer pipeline)
-    # Use a 2,000-read slice scaled? No, never extrapolate! Run full 50k reads with Biotite reverse-complement + quality check if fast,
-    # or exact Biotite KmerAlphabet(k=15) is a different k -> skip if k=21 unsupported, use Biotite exact k=21 via KmerTable?
-    # Check Biotite KmerAlphabet(alph, k=21) -> raises OverflowError/ValueError if > int64; test cleanly!
     _b_alph = bseq.NucleotideSequence.alphabet_unambiguous
-    _ka21 = bseq.align.KmerAlphabet(_b_alph, 21)
+    _ka21 = KmerAlphabet(_b_alph, 21)
     # Build sequences once outside timer
     _fq_bseqs = [
       bseq.NucleotideSequence(bytes(fq_bases[fq_offs[i] : fq_offs[i + 1]]).decode("ascii")) for i in range(n_fq)
     ]
-    _fq_qmeans = np.array([float(np.mean(fq_quals[fq_offs[i] : fq_offs[i + 1]])) for i in range(n_fq)])
 
     def _biotite_kmers():
       all_k = []
+      qmeans = np.add.reduceat(fq_quals, fq_offs[:-1], dtype=np.int64) / np.diff(fq_offs)
       for i in range(n_fq):
-        if _fq_qmeans[i] >= 25.0:
+        if qmeans[i] >= 25.0:
           s = _fq_bseqs[i]
           f = _ka21.create_kmers(s.code)
           r = _ka21.create_kmers(s.reverse().complement().code)[::-1]
@@ -1096,7 +1070,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       check=lambda out: _assert_eq(out, ref_fq_box[0]),
     )
   except Exception as exc:
-    print(f"  [skip Biotite KmerAlphabet: {exc}]", flush=True)
+    fq_arms["Biotite (KmerAlphabet)"] = {"error": f"{type(exc).__name__}: {exc}"}
+  text_pairs = inputs.fastq_text(reads_fq, quals_fq)
+  fq_arms["Parakeet (FASTQ text pairs to result)"] = _bench(
+    lambda: inputs.fastq_pairs(text_pairs), repeats, check=lambda out: _assert_eq(out, ref_fq_box[0])
+  )
   results["fastq_kmers_50k"] = {"label": "FASTQ Q25 filter + canonical 21-mers (50k reads)", "arms": fq_arms}
   print("  finished fastq_kmers_50k", flush=True)
 
@@ -1195,62 +1173,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
           _run_salmon, 5, warmup=1, check=lambda est: _chk_em(est, min_r=0.98)
         )
   except Exception as exc:
-    print(f"  [skip salmon quant: {exc}]", flush=True)
-  try:
-    import tempfile
-    from concurrent.futures import ThreadPoolExecutor
-
-    import mappy as mp
-
-    sr_strs = [bytes(sr_reads[i]).decode("ascii") for i in range(sr_reads.shape[0])]
-    with tempfile.NamedTemporaryFile("w", suffix=".fa", delete=False) as tf:
-      for ti, s in enumerate(tx_seqs):
-        tf.write(f">tx_{ti}\n{s.decode('ascii')}\n")
-      fa_sr = tf.name
-    try:
-      n_thr = max(1, int(os.environ.get("PARAKEET_NUM_THREADS") or os.cpu_count() or 4))
-      aligner_sr = mp.Aligner(fa_sr, preset="sr", n_threads=n_thr)
-      assert aligner_sr is not None
-
-      def _mappy_sr_em():
-        chunk = (len(sr_strs) + n_thr - 1) // n_thr
-
-        def _worker(lo):
-          buf = mp.ThreadBuffer()
-          ec: dict[tuple[int, ...], int] = {}
-          for r in sr_strs[lo : lo + chunk]:
-            hits = tuple(sorted({int(h.ctg.split("_")[1]) for h in aligner_sr.map(r, buf=buf)}))
-            if hits:
-              ec[hits] = ec.get(hits, 0) + 1
-          return ec
-
-        with ThreadPoolExecutor(max_workers=n_thr) as ex:
-          parts = list(ex.map(_worker, range(0, len(sr_strs), chunk)))
-        merged: dict[tuple[int, ...], float] = {}
-        for part in parts:
-          for k_ec, w in part.items():
-            merged[k_ec] = merged.get(k_ec, 0.0) + float(w)
-        alpha = np.full(len(tx_seqs), float(len(sr_strs)) / len(tx_seqs), dtype=np.float64)
-        eff = kidx["eff_lens"]
-        for _ in range(50):
-          theta = alpha / eff
-          nxt = np.zeros_like(alpha)
-          for k_ec, w in merged.items():
-            denom = sum(theta[t] for t in k_ec)
-            if denom > 0.0:
-              inv_d = w / denom
-              for t in k_ec:
-                nxt[t] += theta[t] * inv_d
-          alpha = nxt
-        return alpha
-
-      quant_arms["minimap2 (mappy, multithreaded) + EM"] = _bench(
-        _mappy_sr_em, 5, warmup=1, check=lambda est: _chk_em(est, min_r=0.98)
-      )
-    finally:
-      pathlib.Path(fa_sr).unlink(missing_ok=True)
-  except Exception as exc:
-    print(f"  [skip minimap2 SR+EM: {exc}]", flush=True)
+    quant_arms["salmon quant (C++ CLI, multithreaded)"] = {"error": f"{type(exc).__name__}: {exc}"}
   try:
     import numba
 
@@ -1378,13 +1301,22 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
         alpha = nxt
       return alpha
 
+    expected_em = rnaseq_quant_kmer_em_rolling(sr_reads, kidx["ht"], _po, _pt, _el, kidx["n_tx"], _backend="multicore")
     quant_arms["Numba (parallel EC + EM)"] = _bench(
       lambda: _nb_rnaseq_em(sr_reads, _ht_k, _ht_v, _ht_ek, _po, _pt, _el, kidx["n_tx"], _nb_lut2),
       repeats,
-      check=_chk_em,
+      check=lambda out: np.testing.assert_allclose(out, expected_em, rtol=1e-8, atol=1e-8),
     )
-  except Exception as exc:
-    print(f"  [skip Numba RNA-seq EM: {exc}]", flush=True)
+  except ImportError:
+    raise RuntimeError("RNA quantification requires its matched Numba baseline") from None
+  text_sr = [bytes(row).decode("ascii") for row in sr_reads]
+  quant_arms["Parakeet (list[str] to abundance)"] = _bench(
+    lambda: inputs.quant_rows(
+      text_sr, sr_reads.shape[1], kidx["ht"], _po, _pt, _el, kidx["n_tx"], _backend="multicore"
+    ),
+    repeats,
+    check=lambda out: np.testing.assert_allclose(out, expected_em, rtol=1e-8, atol=1e-8),
+  )
   results["rnaseq_quant_100k"] = {
     "label": "RNA-seq transcript quantification (100k reads × 120 isoforms)",
     "arms": quant_arms,
@@ -1406,7 +1338,7 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
   workloads = report["workloads"]
   panels = [
     ("edit_distance_1000x256", "Edit distance (1,000 × 256 bp)"),
-    ("gotoh_align_200x128", "Affine-gap Gotoh (200 × 128 bp)"),
+    ("gotoh_align_200x128", "Affine-gap Gotoh scores (200 × 128 bp)"),
     ("tanimoto_256x8192", "2048-bit Tanimoto 1-NN (256 × 8,192)"),
     ("kabsch_rmsd_2000x128", "Batched Kabsch 3D RMSD (2,000 × 128)"),
     ("bam_pileup_2m", "6-channel BAM pileup (2M reads)"),
@@ -1519,7 +1451,7 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
   }
 
 
-def run_gpu(repeats: int = 11) -> dict:
+def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   """Run GPU-natural data-parallel bioinformatics workloads on NVIDIA CUDA at exact CPU-matched shapes."""
   import cupy as cp
 
@@ -1527,12 +1459,29 @@ def run_gpu(repeats: int = 11) -> dict:
   par.config.device_threshold = 1
   par.config.tensor_cores = True
   cp_sync = cp.cuda.Stream.null.synchronize
-  rng = np.random.default_rng(42)
   results: dict[str, dict] = {}
 
   def _try_arm(arms: dict, name: str, fn, *, sync, check=None):
     try:
-      arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
+      if name.startswith("Parakeet"):
+        from parakeet.backends.cuda import CudaDevice
+
+        device = CudaDevice.get()
+        launches = []
+
+        def measured():
+          before = device.launches
+          result = fn()
+          delta = device.launches - before
+          if delta <= 0:
+            raise RuntimeError("the explicit CUDA arm issued no CUDA kernel")
+          launches.append(delta)
+          return result
+
+        arms[name] = _bench_gpu(measured, repeats, sync=sync, check=check)
+        arms[name]["launches_per_sample"] = launches[-repeats:]
+      else:
+        arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
     except Exception as exc:  # noqa: BLE001
       arms[name] = {"error": f"{type(exc).__name__}: {exc}"}
       print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)
@@ -1555,12 +1504,11 @@ def run_gpu(repeats: int = 11) -> dict:
     _jax.config.update("jax_enable_x64", True)
     if any(d.platform == "gpu" for d in _jax.devices()):
       jax, jnp = _jax, _jnp
-  except Exception:  # noqa: BLE001
+  except ImportError:
     pass
 
   # 1. Myers 64-bit Edit Distance (1,000 x 256 bp)
-  pats = rng.integers(0, 4, size=(1000, 256), dtype=np.uint8)
-  txts = rng.integers(0, 4, size=(1000, 256), dtype=np.uint8)
+  pats, txts = inputs.paired_sequences(1000, 256, 0.10, 156)
   ref_ed = _batched_myers(pats, txts, _backend="multicore")
   d_pats, d_txts = par.to_device(pats, backend="cuda"), par.to_device(txts, backend="cuda")
   ed_arms: dict[str, dict] = {}
@@ -1571,11 +1519,45 @@ def run_gpu(repeats: int = 11) -> dict:
     sync=cp_sync,
     check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_ed),
   )
+  import pandas as pd
+  from biotite.sequence import NucleotideSequence
+
+  def texts(rows):
+    return [bytes(row).decode("ascii") for row in rows]
+
+  def gpu(inputs_):
+    return tuple(par.to_device(x, backend="cuda") for x in inputs_)
+
+  def native_arm(arms, name, call, reference):
+    _try_arm(
+      arms,
+      "Parakeet (" + name + ")",
+      call,
+      sync=cp_sync,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), reference, rtol=1e-7, atol=1e-8),
+    )
+
+  text_a, text_b = texts(pats), texts(txts)
+  series_a, series_b = (pd.Series(rows, dtype="string[pyarrow]") for rows in (text_a, text_b))
+  native_arm(ed_arms, "list[str] to result", lambda: inputs.edit_rows(text_a, text_b, _backend="cuda"), ref_ed)
+  native_arm(
+    ed_arms, "pandas Arrow strings to result", lambda: inputs.edit_series(series_a, series_b, _backend="cuda"), ref_ed
+  )
+
+  sa, sb = inputs.paired_sequences(200, 128, 0.12, 260)
+  da, db = gpu((sa, sb))
+  native_a, native_b = ([NucleotideSequence(v) for v in texts(group)] for group in (sa, sb))
+  scores = _batched_gotoh_naive(sa, sb, _backend="multicore")
+  gotoh = {}
+  native_arm(gotoh, "score-only, CUDA", lambda: _batched_gotoh_naive(da, db, _backend="cuda"), scores)
+  native_arm(
+    gotoh, "Biotite sequences to score", lambda: inputs.gotoh_symbols(native_a, native_b, _backend="cuda"), scores
+  )
+  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh}
   results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
 
   # 2. 2048-bit Tanimoto 1-NN (256 x 8,192 compounds)
-  q_fp = rng.integers(0, 1 << 63, size=(256, 32), dtype=np.uint64)
-  lib_fp = rng.integers(0, 1 << 63, size=(8192, 32), dtype=np.uint64)
+  q_fp, lib_fp = inputs.fingerprints()
   ref_tan_idx = np.asarray(tanimoto_nearest_hit(q_fp, lib_fp, _backend="multicore"))
   d_qfp, d_lfp = par.to_device(q_fp, backend="cuda"), par.to_device(lib_fp, backend="cuda")
   tan_arms: dict[str, dict] = {}
@@ -1609,8 +1591,7 @@ def run_gpu(repeats: int = 11) -> dict:
   results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
 
   # 3. Batched Kabsch 3D RMSD (2,000 x 128 CA atoms)
-  q_ref = rng.standard_normal((128, 3)).astype(np.float64)
-  p_batch = rng.standard_normal((2000, 128, 3)).astype(np.float64)
+  p_batch, q_ref = inputs.structure_inputs()
   ref_kabsch = batched_kabsch_rmsd(p_batch, q_ref, _backend="multicore")
   d_pb, d_qr = par.to_device(p_batch, backend="cuda"), par.to_device(q_ref, backend="cuda")
   kabsch_arms: dict[str, dict] = {}
@@ -1625,6 +1606,10 @@ def run_gpu(repeats: int = 11) -> dict:
       sync=cp_sync,
       check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_kabsch, atol=1e-5, rtol=1e-5),
     )
+  stack, reference = inputs.structure(p_batch), inputs.structure(q_ref)
+  native_arm(
+    kabsch_arms, "Biotite atoms to result", lambda: inputs.structure_rmsd(stack, reference, _backend="cuda"), ref_kabsch
+  )
   if torch is not None:
     tp, tq = torch.as_tensor(p_batch, device="cuda"), torch.as_tensor(q_ref, device="cuda")
 
@@ -1649,11 +1634,8 @@ def run_gpu(repeats: int = 11) -> dict:
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
 
   # 4. 6-channel BAM pileup (2,000,000 alignments)
-  contig_len = 50_000
-  ref_pos = rng.integers(0, contig_len, size=2_000_000, dtype=np.int64)
-  base_code = rng.integers(0, 4, size=2_000_000, dtype=np.int64)
-  phred_q = rng.integers(10, 41, size=2_000_000, dtype=np.int64)
-  is_rev = rng.integers(0, 2, size=2_000_000, dtype=np.int64)
+  contig_len = inputs.PILEUP_CONTIG_LEN
+  ref_pos, base_code, phred_q, is_rev = inputs.pileup_inputs()
   ref_pile = single_pass_pileup(ref_pos, base_code, phred_q, is_rev, contig_len, _backend="multicore")
   d_pile = tuple(par.to_device(x, backend="cuda") for x in (ref_pos, base_code, phred_q, is_rev))
   pile_arms: dict[str, dict] = {}
@@ -1687,10 +1669,7 @@ def run_gpu(repeats: int = 11) -> dict:
   results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
 
   # 5. Backbone Ramachandran Dihedrals (500 proteins x 256 residues)
-  n_prot, n_res = 500, 256
-  bb_N = rng.standard_normal((n_prot, n_res, 3))
-  bb_CA = bb_N + np.array([1.46, 0.0, 0.0]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
-  bb_C = bb_CA + np.array([0.52, 1.38, 0.25]) + 0.15 * rng.standard_normal((n_prot, n_res, 3))
+  bb_N, bb_CA, bb_C = inputs.backbones()
   ref_phi, ref_psi = dihedral_backbone_comp(bb_N, bb_CA, bb_C, _backend="multicore")
   d_bb = tuple(par.to_device(x, backend="cuda") for x in (bb_N, bb_CA, bb_C))
   dih_arms: dict[str, dict] = {}
@@ -1709,6 +1688,10 @@ def run_gpu(repeats: int = 11) -> dict:
         np.testing.assert_allclose(np.asarray(out[1]), ref_psi, atol=1e-6, rtol=1e-6),
       ),
     )
+  stack_bb = inputs.structure(np.stack((bb_N, bb_CA, bb_C), axis=2).reshape(len(bb_N), -1, 3))
+  native_arm(
+    dih_arms, "Biotite atoms to result", lambda: inputs.angles_atoms(stack_bb, _backend="cuda"), (ref_phi, ref_psi)
+  )
   if torch is not None:
     tN, tCA, tC = (torch.as_tensor(x, device="cuda") for x in (bb_N, bb_CA, bb_C))
 
@@ -1719,7 +1702,7 @@ def run_gpu(repeats: int = 11) -> dict:
       n1 = torch.linalg.cross(b1, b2, dim=-1)
       n2 = torch.linalg.cross(b2, b3, dim=-1)
       u2 = b2 / torch.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
-      m1 = torch.linalg.cross(n1, u2, dim=-1)
+      m1 = torch.linalg.cross(u2, n1, dim=-1)
       x = (n1 * n2).sum(dim=-1)
       y = (m1 * n2).sum(dim=-1)
       return torch.atan2(y, x)
@@ -1750,7 +1733,7 @@ def run_gpu(repeats: int = 11) -> dict:
       n1 = jnp.cross(b1, b2, axis=-1)
       n2 = jnp.cross(b2, b3, axis=-1)
       u2 = b2 / jnp.sqrt(jnp.sum(b2 * b2, axis=-1, keepdims=True))
-      m1 = jnp.cross(n1, u2, axis=-1)
+      m1 = jnp.cross(u2, n1, axis=-1)
       x = jnp.sum(n1 * n2, axis=-1)
       y = jnp.sum(m1 * n2, axis=-1)
       return jnp.arctan2(y, x)
@@ -1774,7 +1757,7 @@ def run_gpu(repeats: int = 11) -> dict:
   results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
 
   # 6. C-alpha Contact Map (4,096 atoms, d < 8 A)
-  coords = rng.uniform(0.0, 60.0, size=(4096, 3)).astype(np.float64)
+  coords = inputs.contact_input()
   cutoff = 8.0
   ref_ci, ref_cj = contact_map_comp(coords, cutoff, _backend="multicore")
   ref_edges = (np.asarray(ref_ci), np.asarray(ref_cj))
@@ -1791,6 +1774,14 @@ def run_gpu(repeats: int = 11) -> dict:
       sync=cp_sync,
       check=lambda out: assert_contact_edges(out, ref_edges, len(coords)),
     )
+  atoms = inputs.structure(coords)
+  _try_arm(
+    cm_arms,
+    "Parakeet (Biotite atoms to result)",
+    lambda: inputs.contact_atoms(atoms, cutoff, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: assert_contact_edges(out, ref_edges, len(coords)),
+  )
   if torch is not None:
     tc = torch.as_tensor(coords, device="cuda")
 
@@ -1807,6 +1798,72 @@ def run_gpu(repeats: int = 11) -> dict:
       check=lambda out: assert_contact_edges((out[0].cpu().numpy(), out[1].cpu().numpy()), ref_edges, len(coords)),
     )
   results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
+
+  reads, quals = inputs.fastq_dataset()
+  pairs = inputs.fastq_text(reads, quals)
+  expected = fastq_kmers_rolling(reads, quals, 25.0, 21, _backend="multicore")
+  device_reads = par.RaggedArray(*gpu((reads.values, reads.offsets)))
+  device_quals = par.RaggedArray(*gpu((quals.values, quals.offsets)))
+  fastq = {}
+  native_arm(
+    fastq,
+    "rolling parfor",
+    lambda: fastq_kmers_rolling(device_reads, device_quals, 25.0, 21, _backend="cuda"),
+    expected,
+  )
+  native_arm(fastq, "FASTQ text pairs to result", lambda: inputs.fastq_pairs(pairs, "cuda"), expected)
+  results["fastq_kmers_50k"] = {"label": "FASTQ Q25 filter + canonical 21-mers (50k reads)", "arms": fastq}
+
+  idx, long_reads, ds_name = longread_dataset(fasta_path)
+  args = inputs.longread_arguments(idx)
+  expected_long = inputs.numba_unitig_mapper(idx)(long_reads)
+
+  def check_long(out):
+    for observed, reference in zip(out, expected_long, strict=True):
+      np.testing.assert_array_equal(np.asarray(observed), reference)
+
+  long_text = [bytes(np.frombuffer(b"ACGT", np.uint8)[row]).decode("ascii") for row in long_reads]
+  long_arms = {}
+  # Both start at the host and include boundary transfers. The first uses existing numeric codes.
+  _try_arm(
+    long_arms,
+    "Parakeet (packed input to result)",
+    lambda: stream_map_long_reads(long_reads, *args, _backend="cuda"),
+    sync=cp_sync,
+    check=check_long,
+  )
+  _try_arm(
+    long_arms,
+    "Parakeet (list[str] to result)",
+    lambda: stream_map_long_reads(inputs.ascii_to_two_bit(long_text, _backend="cuda"), *args, _backend="cuda"),
+    sync=cp_sync,
+    check=check_long,
+  )
+  results["patro_longread_rna"] = {"label": "SSHash + delta-map long-read RNA", "dataset": ds_name, "arms": long_arms}
+
+  tx, sr, truth = make_rnaseq_dataset(n_genes=40, isoforms_per_gene=3, n_reads=100_000, read_len=100, seed=7)
+  kidx = build_kmer_tx_index(tx, k=21)
+  quant_args = tuple(kidx[key] for key in ("ht", "post_offs", "post_tx", "eff_lens", "n_tx"))
+  abundances = rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="multicore")
+  assert np.corrcoef(truth, abundances)[0, 1] >= 0.985
+  seq_text = texts(sr)
+  quant = {}
+  native_arm(
+    quant,
+    "packed input to abundance",
+    lambda: rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="cuda"),
+    abundances,
+  )
+  native_arm(
+    quant,
+    "list[str] to abundance",
+    lambda: inputs.quant_rows(seq_text, sr.shape[1], *quant_args, _backend="cuda"),
+    abundances,
+  )
+  results["rnaseq_quant_100k"] = {
+    "label": "RNA-seq transcript quantification (100k reads × 120 isoforms)",
+    "arms": quant,
+  }
 
   dev_name = str(cp.cuda.runtime.getDeviceProperties(0)["name"].decode("utf-8", errors="replace"))
   return {
@@ -1861,7 +1918,11 @@ def main():
     except ImportError:
       pass
 
-  report = run_gpu(repeats=args.repeats) if args.device == "cuda" else run_all(args.fasta, repeats=args.repeats)
+  report = (
+    run_gpu(repeats=args.repeats, fasta_path=args.fasta)
+    if args.device == "cuda"
+    else run_all(args.fasta, repeats=args.repeats)
+  )
   print(
     f"\nMachine: {report['machine']} | device={args.device} | Python {report['python']} | Parakeet {report['parakeet']}\n"
   )
@@ -1881,6 +1942,14 @@ def main():
     p = pathlib.Path(args.svg)
     write_svg(report, p)
     print(f"Wrote SVG  -> {p}")
+  failures = [
+    f"{workload} / {name}: {arm['error']}"
+    for workload, w in report["workloads"].items()
+    for name, arm in w["arms"].items()
+    if "error" in arm
+  ]
+  if failures:
+    raise SystemExit("\n".join(failures))
 
 
 if __name__ == "__main__":

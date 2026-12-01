@@ -74,7 +74,21 @@ def run_suite(mode: str = "gpu", threads: int = 24, benchmarks: str = "", scale:
   )
   if is_gpu:
     _run(
-      [py, "-m", "pip", "install", "-q", "faiss-gpu-cu12", "pykeops", "rdkit", "xarray", "pandas", "pyarrow"],
+      [
+        py,
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "faiss-gpu-cu12",
+        "pykeops",
+        "rdkit",
+        "xarray",
+        "pandas",
+        "pyarrow",
+        "biotite",
+        "numba",
+      ],
       cwd=repo,
       env=env,
       label="install_gpu_baselines",

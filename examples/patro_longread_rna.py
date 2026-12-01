@@ -222,6 +222,109 @@ def _splitmix64(x):
   return h ^ (h >> np.uint64(31))
 
 
+def score_unitig_read(
+  read, u_vals, u_offs, p_tx, p_pos, p_offs, min_table, b_offs, b_uid, b_mpos, n_tx, k, m, delta_frac
+):
+  """Score one read using minimizer buckets, unitig extension and transcript chaining."""
+  mmask = (np.uint64(1) << np.uint64(2 * m)) - np.uint64(1)
+
+  rlen = len(read)
+  scores = np.zeros(n_tx, dtype=np.int64)
+  last_diag = np.full(n_tx, -1_000_000_000, dtype=np.int64)
+  last_rpos = np.full(n_tx, -1_000_000_000, dtype=np.int64)
+  n_ext = 0
+  n_probe = 0
+  rpos = 0
+
+  while rpos <= rlen - k:
+    # Find m-mer minimizer inside read[rpos : rpos + k]
+    best_h = ~np.uint64(0)
+    best_off = 0
+    mv = np.uint64(0)
+    for j in range(k):
+      mv = ((mv << np.uint64(2)) | np.uint64(read[rpos + j])) & mmask
+      if j >= m - 1:
+        h = _splitmix64(mv)
+        if h < best_h:
+          best_h = h
+          best_off = j - (m - 1)
+
+    # Single FrozenHashTable probe for this anchor
+    n_probe += 1
+    bid = np.int64(min_table.get(np.int64(best_h), -1))
+    if bid < 0:
+      rpos += 1
+      continue
+
+    # Verify exact k-mer match against the small minimizer bucket
+    matched_uid = -1
+    matched_upos = -1
+    for bi in range(b_offs[bid], b_offs[bid + 1]):
+      uid = b_uid[bi]
+      u_start = u_offs[uid]
+      u_len = u_offs[uid + 1] - u_start
+      upos = b_mpos[bi] - best_off
+      if upos < 0 or upos + k > u_len:
+        continue
+      ok = True
+      for t in range(k):
+        if read[rpos + t] != u_vals[u_start + upos + t]:
+          ok = False
+          break
+      if ok:
+        matched_uid, matched_upos = uid, upos
+        break
+
+    if matched_uid < 0:
+      rpos += 1
+      continue
+
+    # SSHash fast path: extend match along unitig with zero hash lookups
+    u_start = u_offs[matched_uid]
+    u_len = u_offs[matched_uid + 1] - u_start
+    mem_len = k
+    while (rpos + mem_len) < rlen and (matched_upos + mem_len) < u_len:
+      if read[rpos + mem_len] == u_vals[u_start + matched_upos + mem_len]:
+        mem_len += 1
+        n_ext += 1
+      else:
+        break
+
+    # Project unitig MEM anchor to all transcripts sharing matched_uid (Spearfish core-graph sharing)
+    for pi in range(p_offs[matched_uid], p_offs[matched_uid + 1]):
+      tid = p_tx[pi]
+      diag = (p_pos[pi] + matched_upos) - rpos
+      if last_rpos[tid] < -1000:
+        scores[tid] = mem_len
+      else:
+        pen = min(abs(diag - last_diag[tid]), 250)
+        if mem_len > pen:
+          scores[tid] += mem_len - pen
+      last_diag[tid] = diag
+      last_rpos[tid] = rpos + mem_len
+
+    # Jump past mismatch or unitig boundary (avoids k-1 wasted probes across an error base)
+    if (rpos + mem_len) < rlen and (matched_upos + mem_len) < u_len:
+      rpos += mem_len + 1
+    else:
+      rpos += mem_len - k + (2 if mem_len == k else 1)
+
+  # Delta-mapping: keep isoforms within delta_frac of the top score
+  top_t = np.argmax(scores)
+  top_s = scores[top_t]
+  cc = 0
+  if top_s > 0:
+    min_keep = top_s - int(float(top_s) * delta_frac)
+    for t in range(n_tx):
+      if scores[t] >= min_keep:
+        cc += 1
+      else:
+        scores[t] = 0
+  else:
+    top_t = -1
+  return top_t, top_s, cc, n_ext, n_probe, scores
+
+
 @par.jit
 def stream_map_long_reads(
   reads_ragged,
@@ -251,104 +354,11 @@ def stream_map_long_reads(
   where ``tx_compat_matrix[r, t]`` holds the compatibility weight (``> 0`` iff isoform ``t``
   is within the delta window for read ``r``).
   """
-  mmask = (np.uint64(1) << np.uint64(2 * m)) - np.uint64(1)
 
   def map_read(read):
-    rlen = len(read)
-    scores = np.zeros(n_tx, dtype=np.int64)
-    last_diag = np.full(n_tx, -1_000_000_000, dtype=np.int64)
-    last_rpos = np.full(n_tx, -1_000_000_000, dtype=np.int64)
-    n_ext = 0
-    n_probe = 0
-    rpos = 0
-
-    while rpos <= rlen - k:
-      # Find m-mer minimizer inside read[rpos : rpos + k]
-      best_h = ~np.uint64(0)
-      best_off = 0
-      mv = np.uint64(0)
-      for j in range(k):
-        mv = ((mv << np.uint64(2)) | np.uint64(read[rpos + j])) & mmask
-        if j >= m - 1:
-          h = _splitmix64(mv)
-          if h < best_h:
-            best_h = h
-            best_off = j - (m - 1)
-
-      # Single FrozenHashTable probe for this anchor
-      n_probe += 1
-      bid = min_table.get(np.int64(best_h), -1)
-      if bid < 0:
-        rpos += 1
-        continue
-
-      # Verify exact k-mer match against the small minimizer bucket
-      matched_uid = -1
-      matched_upos = -1
-      for bi in range(b_offs[bid], b_offs[bid + 1]):
-        uid = b_uid[bi]
-        u_start = u_offs[uid]
-        u_len = u_offs[uid + 1] - u_start
-        upos = b_mpos[bi] - best_off
-        if upos < 0 or upos + k > u_len:
-          continue
-        ok = True
-        for t in range(k):
-          if read[rpos + t] != u_vals[u_start + upos + t]:
-            ok = False
-            break
-        if ok:
-          matched_uid, matched_upos = uid, upos
-          break
-
-      if matched_uid < 0:
-        rpos += 1
-        continue
-
-      # SSHash fast path: extend match along unitig with zero hash lookups
-      u_start = u_offs[matched_uid]
-      u_len = u_offs[matched_uid + 1] - u_start
-      mem_len = k
-      while (rpos + mem_len) < rlen and (matched_upos + mem_len) < u_len:
-        if read[rpos + mem_len] == u_vals[u_start + matched_upos + mem_len]:
-          mem_len += 1
-          n_ext += 1
-        else:
-          break
-
-      # Project unitig MEM anchor to all transcripts sharing matched_uid (Spearfish core-graph sharing)
-      for pi in range(p_offs[matched_uid], p_offs[matched_uid + 1]):
-        tid = p_tx[pi]
-        diag = (p_pos[pi] + matched_upos) - rpos
-        if last_rpos[tid] < -1000:
-          scores[tid] = mem_len
-        else:
-          pen = min(abs(diag - last_diag[tid]), 250)
-          if mem_len > pen:
-            scores[tid] += mem_len - pen
-        last_diag[tid] = diag
-        last_rpos[tid] = rpos + mem_len
-
-      # Jump past mismatch or unitig boundary (avoids k-1 wasted probes across an error base)
-      if (rpos + mem_len) < rlen and (matched_upos + mem_len) < u_len:
-        rpos += mem_len + 1
-      else:
-        rpos += mem_len - k + (2 if mem_len == k else 1)
-
-    # Delta-mapping: keep isoforms within delta_frac of the top score
-    top_t = np.argmax(scores)
-    top_s = scores[top_t]
-    cc = 0
-    if top_s > 0:
-      min_keep = top_s - int(float(top_s) * delta_frac)
-      for t in range(n_tx):
-        if scores[t] >= min_keep:
-          cc += 1
-        else:
-          scores[t] = 0
-    else:
-      top_t = -1
-    return top_t, top_s, cc, n_ext, n_probe, scores
+    return score_unitig_read(
+      read, u_vals, u_offs, p_tx, p_pos, p_offs, min_table, b_offs, b_uid, b_mpos, n_tx, k, m, delta_frac
+    )
 
   best_tx, best_score, compat_counts, ext_counts, probe_counts, tx_scores = par.map(map_read, reads_ragged)
   return best_tx, best_score, compat_counts, np.sum(ext_counts), np.sum(probe_counts), tx_scores

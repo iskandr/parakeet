@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..ndtypes import Bool
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
@@ -232,64 +234,73 @@ class AffineInlineBufferLoad(Cloner):
       return ir.RtCall(e.name, tuple(self.expr(a) for a in e.args), e.type, e.pure)
     return super().expr(e)
 
+  def _at(self, dest, rewrite, *args):
+    """Emit producer statements in the block where the rewritten expression executes."""
+    outer, self.pending = self.pending, dest
+    try:
+      return rewrite(*args)
+    finally:
+      self.pending = outer
+
+  def _fold(self, f, body, outer):
+    combine = self.block(f.combine)
+    return replace(
+      f,
+      result=self.var(f.result),
+      a=self.var(f.a),
+      b=self.var(f.b),
+      value=self._at(body, self.expr, f.value),
+      combine=combine,
+      combined=self._at(combine, self.expr, f.combined),
+      init=None if f.init is None else self._at(outer, self.expr, f.init),
+      carries=[
+        replace(
+          c,
+          result=self.var(c.result),
+          a=self.var(c.a),
+          b=self.var(c.b),
+          value=self._at(body, self.expr, c.value),
+          combined=self._at(combine, self.expr, c.combined),
+        )
+        for c in f.carries
+      ],
+    )
+
   def block(self, stmts: list) -> list:
     out: list = []
     saved_facts = self.facts
     self.facts = saved_facts.fork()
     for s in stmts:
-      if isinstance(s, IndexReduce):
-        sub_facts = self.facts.fork()
+      if isinstance(s, (IndexMap, IndexReduce)):
+        shape = tuple(self._at(out, self.expr, d) for d in s.shape)
+        parent = self.facts
+        self.facts = parent.fork()
         for v, d in zip(s.index, s.shape):
-          sub_facts.bind_index(v, d)
-        prev_facts = self.facts
-        self.facts = sub_facts
-        new_body = self.block(s.body)
-        self.pending = []
-        new_folds = [self.fold(f) for f in s.folds]
-        if self.pending:
-          new_body.extend(self.pending)
-          self.pending = []
-        self.facts = prev_facts
-        out.append(
-          IndexReduce(
-            tuple(self.expr(d) for d in s.shape),
-            tuple(self.var(v) for v in s.index),
-            new_body,
-            new_folds,
-            self.scope(s.scope),
-            s.home,
-            s.parallel,
-            s.loc,
-            self.block(s.pre),
-            None if s.where is None else self.expr(s.where),
+          self.facts.bind_index(v, d)
+        index = tuple(self.var(v) for v in s.index)
+        if isinstance(s, IndexReduce):
+          pre = self.block(s.pre)
+          where = None if s.where is None else self._at(pre, self.expr, s.where)
+          body = self.block(s.body)
+          folds = [self._fold(f, body, out) for f in s.folds]
+          ns = replace(
+            s, shape=shape, index=index, pre=pre, where=where, body=body, folds=folds, scope=self.scope(s.scope)
           )
-        )
-        continue
-      if isinstance(s, IndexMap):
-        sub_facts = self.facts.fork()
-        for v, d in zip(s.index, s.shape):
-          sub_facts.bind_index(v, d)
-        prev_facts = self.facts
-        self.facts = sub_facts
-        new_body = self.block(s.body)
-        self.facts = prev_facts
-        out.append(
-          IndexMap(
-            tuple(self.expr(d) for d in s.shape),
-            tuple(self.var(v) for v in s.index),
-            new_body,
-            self.scope(s.scope),
-            s.ordered,
-            s.parallel,
-            s.loc,
-          )
-        )
-        continue
-      self.pending = []
-      ns = self.stmt(s)
-      if self.pending:
-        out.extend(self.pending)
-        self.pending = []
+        else:
+          ns = replace(s, shape=shape, index=index, body=self.block(s.body), scope=self.scope(s.scope))
+        self.facts = parent
+      elif isinstance(s, ir.If):
+        ns = ir.If(self._at(out, self.expr, s.cond), self.block(s.then), self.block(s.orelse))
+      elif isinstance(s, (ir.ForRange, ir.While, ir.ParLoop)):
+        header = self._at(out, self.stmt, replace(s, body=[]))
+        ns = replace(header, body=self.block(s.body))
+      elif ir.sub_blocks(s) and uses([s], {self.buf.uid}):
+        # Each operator defines where its result expressions execute. An operator
+        # without an insertion rule must retain the producer buffer.
+        self.ok = False
+        ns = s
+      else:
+        ns = self._at(out, self.stmt, s)
       self.facts.record_stmt(ns)
       out.append(ns)
     self.facts = saved_facts
@@ -623,11 +634,9 @@ def fuse_vertical_pair(
         subst = {v.uid: v for v in defined([consumer]).values()}
         aff = AffineInlineBufferLoad(producer, prefix, value, buf, c_facts, subst)
         new_body = aff.block(consumer.body)
-        aff.pending = []
-        new_folds = [aff.fold(f) for f in consumer.folds]
-        if aff.pending:
-          new_body.extend(aff.pending)
-        if aff.ok and aff.replaced == consumer_reads:
+        init_prefix = []
+        new_folds = [aff._fold(f, new_body, init_prefix) for f in consumer.folds]
+        if aff.ok and not init_prefix and aff.replaced == consumer_reads:
           consumer.body[:] = new_body
           consumer.folds[:] = new_folds
           return consumer, buf.uid

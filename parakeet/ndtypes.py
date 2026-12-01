@@ -211,3 +211,7 @@ def resolve_ufunc(
 
 class StaticInt(int):
   """An explicit integer specialization parameter supplied at the Python boundary."""
+
+
+# Element types supported by the native CUDA scatter-add path and its CPU mirror.
+CUDA_ATOMIC_ADD_TYPES = frozenset(("float32", "float64", "int32", "uint32", "int64", "uint64"))

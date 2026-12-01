@@ -24,7 +24,7 @@ import numpy as np
 
 from ..config import config
 from ..errors import BackendUnavailable, InternalError
-from ..ndtypes import BufType, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir
 from ..target import MatrixUnit, TargetProfile
 from . import runtime_c, toolchain
@@ -501,8 +501,13 @@ class CudaEmitter(CFamilyEmitter):
     out.append(f"{pad}if (!({self.expr(s.cond)})) {{ pk_fail(pk_flag, pk_info, {eid}, {', '.join(args)}); return; }}")
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
-    if s.atomic == "add" and s.buf.type.elt.name in ("float32", "float64", "int32", "uint32"):
-      out.append(f"{pad}atomicAdd(&{self.data(s.buf)}[{self.expr(s.index)}], {value});")
+    if s.atomic == "add" and s.buf.type.elt.name in CUDA_ATOMIC_ADD_TYPES:
+      ptr = f"&{self.data(s.buf)}[{self.expr(s.index)}]"
+      if s.buf.type.elt.name in ("int64", "uint64"):
+        # CUDA exposes the 64-bit integer overload on unsigned long long.
+        ptr = f"(unsigned long long*)({ptr})"
+        value = f"(unsigned long long)({value})"
+      out.append(f"{pad}atomicAdd({ptr}, {value});")
       return
     super().atomic_store(s, ct, value, out, pad)
 

@@ -329,6 +329,27 @@ def private_workspace(fn, options):
     for s in block:
       if isinstance(s, ir.IndexMap) and not s.ordered and s.parallel and s.scope.owned:
         tiled = _bounded_distribution(s, owner, info, set(), budget, private=True)
+        if tiled is None:
+          from .private_storage import lift_private_storage
+
+          inside = {id(node) for node in ir.walk_stmts([s])}
+          outside = set()
+          for st in ir.walk_stmts(fn.body):
+            if id(st) not in inside:
+              outside.update(v.uid for v in ir.stmt_defs(st))
+              outside.update(v.uid for e in ir.stmt_exprs(st) for v in ir.walk_expr(e) if isinstance(v, ir.Var))
+          for param in fn.params:
+            bindings = (
+              (param.buf, param.offset, *param.shape, *(param.strides or ()))
+              if isinstance(param, ir.ArrayParam)
+              else (param,)
+            )
+            outside.update(v.uid for v in bindings if isinstance(v, ir.Var))
+          for res in fn.results:
+            fields = (res.buf, res.offset, *res.shape, *res.strides) if isinstance(res, ir.ArrayResult) else (res,)
+            outside.update(v.uid for e in fields for v in ir.walk_expr(e) if isinstance(v, ir.Var))
+          shape_vars = {d.uid for p in fn.params if isinstance(p, ir.ArrayParam) for d in p.shape}
+          tiled = lift_private_storage(s, owner, budget, outside, shape_vars)
         if tiled is not None:
           result.extend(tiled)
           continue
