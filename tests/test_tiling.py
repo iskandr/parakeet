@@ -157,6 +157,7 @@ def test_passes_can_be_skipped_by_name():
     "loop lift",
     "dead code",
     "normalize",
+    "map distribution",
     "vertical fusion",
     "filter fusion",
     "sibling fusion",

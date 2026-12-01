@@ -17,6 +17,7 @@ from . import (
   fusion,
   loop_lift,
   lowering,
+  map_distribution,
   monoid_tile,
   normalize,
   pairwise_fold,
@@ -28,10 +29,7 @@ from . import (
 )
 from .verify import verify, verify_schedule, verify_target_hull
 
-PASSES: list[tuple[str, object]] = [
-  ("loop lift", loop_lift.lift_loops),
-  ("dead code", simplify.dead_code),
-  ("normalize", normalize.normalize),
+FUSION_PASSES = [
   ("vertical fusion", fusion.fuse_vertical),
   ("filter fusion", fusion.fuse_filters),
   ("sibling fusion", fusion.fuse_siblings),
@@ -40,6 +38,19 @@ PASSES: list[tuple[str, object]] = [
   ("row pipeline fusion", fusion.fuse_row_pipelines),
   ("chunkwise scan", tile_scan.tile_scans),
   ("pairwise fold tiling", pairwise_fold.tile_pairwise_folds),
+]
+
+
+def _distribute_maps(fn, options):
+  map_distribution.distribute_maps(fn, options, FUSION_PASSES)
+
+
+PASSES: list[tuple[str, object]] = [
+  ("loop lift", loop_lift.lift_loops),
+  ("dead code", simplify.dead_code),
+  ("normalize", normalize.normalize),
+  ("map distribution", _distribute_maps),
+  *FUSION_PASSES,
   ("reduction interchange", tiling.interchange),
   ("tiling", tiling.tiling),
 ]

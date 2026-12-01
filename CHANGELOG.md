@@ -19,6 +19,9 @@ target boundaries.
   stores, dynamic heap allocations, refcount operations, runtime buffer
   selection, nested multi-chunk `ParLoop`s, and impure host-only `RtCall`s.
   Violations report exact `SourceLocation` frames and remediation hints.
+- Independent rectangular GPU maps can now distribute lane-private arrays across
+  their consumers before fusion. CUDA can stream the RBF comprehension and
+  nested-map causal attention without allocating a score matrix per lane.
 - **Fail-fast default for explicit GPU backends (`config.py`, `api.py`):**
   Changed `config.device_fallback` default from `"warn"` to `"error"` so
   explicit `backend="cuda"` / `"metal"` / `"gpu"` calls fail fast at compile

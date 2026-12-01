@@ -28,7 +28,7 @@ rescaled-monoid reductions over tiles:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir, ops
@@ -814,6 +814,8 @@ def _match_row_sum_exp_score_mod_map(
   m_dim: Expr,
   n_dim: Expr,
   facts: IndexFacts,
+  *,
+  plain_only: bool = False,
 ) -> Var | None:
   """Match ``l_buf[b.., i] = reduce_j(add, exp(score_mod(in_buf[b.., i, j]) - m_buf[b.., i]))``."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
@@ -860,6 +862,8 @@ def _match_row_sum_exp_score_mod_map(
     return None
   expected_r = row_major_index((*row_idx, red.index[0]), (*batch_shape, m_dim, n_dim))
   inner_uids = {v.uid for v in (*s.index, *red.index)} | set(vals)
+  if plain_only and not isinstance(lhs, Load):
+    return None
   ok, *_ = _extract_buf_score_mod(lhs, in_buf, expected_r, f_facts, inner_uids)
   if not ok:
     return None
@@ -877,6 +881,8 @@ def _match_ew_softmax_prob_map(
   m_dim: Expr,
   n_dim: Expr,
   facts: IndexFacts,
+  *,
+  plain_only: bool = False,
 ) -> Var | None:
   """Match ``p_buf[b.., i, j] = exp(score_mod(in_buf[b.., i, j]) - m_buf[b.., i]) / l_buf[b.., i]``."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
@@ -915,6 +921,8 @@ def _match_ew_softmax_prob_map(
   if not (isinstance(rhs, Load) and rhs.buf is m_buf and f_facts.same_expr(rhs.index, row_idx)):
     return None
   inner_uids = {v.uid for v in s.index} | set(vals)
+  if plain_only and not isinstance(lhs, Load):
+    return None
   ok, *_ = _extract_buf_score_mod(lhs, in_buf, full_idx, f_facts, inner_uids)
   return st.buf if ok else None
 
@@ -2387,20 +2395,21 @@ def _fuse_block(
                   fused_done = True
 
       # --- Try Pattern 1A-train: S -> M=max(score_mod(S)) -> L=sum(exp(score_mod(S)-M)) -> P=exp(..)/L -> O=P@V ---
-      if not fused_done and sc.score_scale is None and sc.mask_fill is None and sc.bias_stage is None:
+      if not fused_done:
         tf = walk_facts.fork()
         th1: list[Stmt] = []
         tp1 = _scan_to_next_map(j, tf, th1)
         if tp1 is not None:
           ms = _match_row_max_score_mod_map(block[tp1], sc.out_buf, sc.batch_shape, sc.m_dim, sc.n_dim, tf)
-          if ms is not None:
+          modified = sc.score_scale is not None or sc.mask_fill is not None or sc.bias_stage is not None
+          if ms is not None and (not modified or all(x is None for x in ms[1:7])):
             m_buf_t, t_scale, t_mc, t_mb, t_mi, t_mf, t_bias_e, t_ridx, t_jvar = ms
             th2: list[Stmt] = []
             tf2 = tf.fork()
             tp2 = _scan_to_next_map(tp1 + 1, tf2, th2)
             if tp2 is not None:
               l_buf_t = _match_row_sum_exp_score_mod_map(
-                block[tp2], sc.out_buf, m_buf_t, sc.batch_shape, sc.m_dim, sc.n_dim, tf2
+                block[tp2], sc.out_buf, m_buf_t, sc.batch_shape, sc.m_dim, sc.n_dim, tf2, plain_only=modified
               )
               if l_buf_t is not None:
                 th3: list[Stmt] = []
@@ -2408,7 +2417,15 @@ def _fuse_block(
                 tp3 = _scan_to_next_map(tp2 + 1, tf3, th3)
                 if tp3 is not None:
                   p_buf_t = _match_ew_softmax_prob_map(
-                    block[tp3], sc.out_buf, m_buf_t, l_buf_t, sc.batch_shape, sc.m_dim, sc.n_dim, tf3
+                    block[tp3],
+                    sc.out_buf,
+                    m_buf_t,
+                    l_buf_t,
+                    sc.batch_shape,
+                    sc.m_dim,
+                    sc.n_dim,
+                    tf3,
+                    plain_only=modified,
                   )
                   if p_buf_t is not None and p_buf_t.uid in binfo.local_allocs and p_buf_t.uid not in binfo.escapes:
                     th4: list[Stmt] = []
@@ -2434,28 +2451,19 @@ def _fuse_block(
                             t_bias_st = _build_stage(
                               r_cl.expr(t_bias_e), (sc.i_var, sc.j_var), (sc.m_dim, sc.n_dim), {}, {}, "bias"
                             )
-                          sc_mod = _ScoreContraction(
-                            stmt_idx=sc.stmt_idx,
-                            stmt=sc.stmt,
-                            out_buf=sc.out_buf,
-                            elt=sc.elt,
-                            batch_shape=sc.batch_shape,
-                            batch_index=sc.batch_index,
-                            m_dim=sc.m_dim,
-                            n_dim=sc.n_dim,
-                            k_dim=sc.k_dim,
-                            i_var=sc.i_var,
-                            j_var=sc.j_var,
-                            q_stage=sc.q_stage,
-                            k_stage=sc.k_stage,
-                            score_op=sc.score_op,
-                            score_scale=t_scale,
-                            mask_cond=None if t_mc is None else r_cl.expr(t_mc),
-                            mask_buf=t_mb,
-                            mask_index=None if t_mi is None else r_cl.expr(t_mi),
-                            mask_fill=t_mf,
-                            pre_checks=sc.pre_checks,
-                            bias_stage=t_bias_st,
+                          sc_mod = (
+                            sc
+                            if modified
+                            else replace(
+                              sc,
+                              score_scale=t_scale,
+                              mask_cond=None if t_mc is None else r_cl.expr(t_mc),
+                              mask_buf=t_mb,
+                              mask_index=None if t_mi is None else r_cl.expr(t_mi),
+                              mask_fill=t_mf,
+                              pre_checks=sc.pre_checks,
+                              bias_stage=t_bias_st,
+                            )
                           )
                           for h_st in th1 + th2 + th3 + th4:
                             if isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids:
