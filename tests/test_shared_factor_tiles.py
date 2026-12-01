@@ -247,3 +247,25 @@ def test_dense_epilogue_schedule_depends_on_work(monkeypatch):
       assert split is expected
       if size == 8:
         np.testing.assert_allclose(bound(), np.tanh(x @ w + b))
+
+
+def test_bound_integer_values_and_varying_partitions_have_separate_keys():
+  @par.jit
+  def pick(x, axis, offset):
+    return x.sum(axis=axis) + offset
+
+  x = np.arange(12).reshape(3, 4)
+  rows = pick.bind(x, 1, 2, varying="offset")
+  columns = pick.bind(x, 0, 2, varying="offset")
+  np.testing.assert_array_equal(rows(5), x.sum(axis=1) + 5)
+  np.testing.assert_array_equal(columns(-1), x.sum(axis=0) - 1)
+
+  @par.jit
+  def affine(x, multiplier, bias):
+    return x * multiplier + bias
+
+  scale = affine.bind(x, 2, 3, varying="multiplier")
+  translate = affine.bind(x, 2, 3, varying="bias")
+  np.testing.assert_array_equal(scale(5), x * 5 + 3)
+  np.testing.assert_array_equal(translate(6), x * 2 + 6)
+  np.testing.assert_array_equal(affine(x, 4, 5), x * 4 + 5)

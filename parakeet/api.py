@@ -696,7 +696,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         np.copyto(original, converted, casting="unsafe")
     return result
 
-  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None, *, bound_shapes=False):
+  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None, *, bound_varying=None):
     names, values = self._bind(args, kwargs)
     leaves: list = []
     fixups: list = []
@@ -724,16 +724,25 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     fallback_key = config.device_fallback if backend.device_kind is not None else None
     variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
     initial_static = frozenset()
-    if bound_shapes:
+    if bound_varying is not None:
       # The bound ABI owns its layouts for its entire lifetime. Reuse the
       # existing exact-dimension keys so all Index operators see these facts.
-      variant += ("bound_shapes",)
+      variant += ("bound", tuple(sorted(bound_varying)))
       initial_static = frozenset(
         (i, axis)
         for i, leaf in enumerate(leaves)
         if isinstance(leaf, (np.ndarray, DeviceArray))
         for axis in range(len(leaf.shape))
       )
+      # A fixed integer argument (axis, group size, etc.) is as stable as the
+      # shape of a bound buffer. Key its value using the existing scalar ABI.
+      offset = 0
+      fixed_integers = set()
+      for name, key, value in zip(names, arg_keys, values, strict=True):
+        if name not in bound_varying and key[0] == "s" and isinstance(value, (int, np.integer, np.bool_)):
+          fixed_integers.add(offset)
+        offset += sig.count_leaves(key)
+      initial_static = initial_static.union(fixed_integers)
     type_key = (variant, arg_keys, cell_keys)
     static = table.static.get(type_key, initial_static)
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
@@ -886,18 +895,18 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     The returned callable accepts positional replacements for the named runtime
     scalars in ``varying``. Array contents stay live, including in-place writes.
     The binding snapshots the container structure and backend options, and compiles
-    using the fixed array dimensions.
+    using the fixed array dimensions and fixed integer arguments.
     """
     backend_name = kwargs.pop("_backend", None)
     names, _ = self._bind(args, kwargs)
-    spec, leaves, fixups = self._prepare(args, kwargs, backend_name, bound_shapes=True)
-    if fixups:
-      raise ValueError("binding requires directly representable input buffers")
     if isinstance(varying, str):
       varying = (varying,)
     varying = tuple(varying)
     if len(set(varying)) != len(varying) or any(name not in names for name in varying):
       raise ValueError("varying must name distinct parameters")
+    spec, leaves, fixups = self._prepare(args, kwargs, backend_name, bound_varying=varying)
+    if fixups:
+      raise ValueError("binding requires directly representable input buffers")
     slots = {}
     keys = {}
     offset = 0
