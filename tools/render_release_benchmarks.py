@@ -42,6 +42,7 @@ def method_label(key):
       .replace("torch_compile", "torch.compile")
       .replace("torch_eager", "PyTorch eager")
       .replace("jax_jit", "JAX jit")
+      .replace("jax_tuned", "JAX tuned (QKV + SDPA)")
       .replace("nn_module", "nn.Module")
       .replace("batched", "functional")
       .replace("_", " ")
@@ -114,6 +115,8 @@ def status(row):
   if not row:
     return "—"
   if row.get("samples_ms"):
+    if row.get("first_step", {}).get("error"):
+      return "Failed first-step check"
     if "loss_mismatch_vs_ref" in row:
       return f"{row['median_ms']:,.3f} (initial loss differs by {row['loss_mismatch_vs_ref']:g})"
     return f"{row['median_ms']:,.3f}"
@@ -206,12 +209,28 @@ def render(group, key, w, assets, release):
 
   devices = [d for d in DEVICES if w.arms[d]]
   header = ["Implementation", *(f"{d} median (ms)" for d in devices), *(f"{d} first call (s)" for d in devices)]
+  if group == "nanogpt" and any(row.get("first_step") for d in devices for row in w.arms[d].values()):
+    header.extend(f"{d} update RMS" for d in devices)
+    header.append("A100 launches/step")
   if group == "pairwise":
     header.extend(["Temporary global storage (KiB)", "Shared score tile (KiB/block)"])
   lines.extend(["| " + " | ".join(header) + " |", "|---" + "|---:" * (len(header) - 1) + "|"])
   for label in dict.fromkeys(label for d in devices for label in w.arms[d]):
     rows = [w.arms[d].get(label, {}) for d in devices]
     values = [status(row) for row in rows] + [first_call(row) for row in rows]
+    if group == "nanogpt" and "A100 launches/step" in header:
+      for row in rows:
+        check = row.get("first_step", {})
+        rms = check.get("model_update_rms")
+        outliers = check.get("raw_update_outlier_leaves", [])
+        values.append(
+          "—"
+          if rms is None
+          else f"{rms:.2g}"
+          + (f" ({len(outliers)} outlier {'leaf' if len(outliers) == 1 else 'leaves'})" if outliers else "")
+        )
+      count = w.arms["A100"].get(label, {}).get("launches_per_step")
+      values.append("—" if count is None else f"{count:g}")
     if group == "pairwise":
       scratch = rows[0].get("ir_scratch", [])
       for shared in (False, True):

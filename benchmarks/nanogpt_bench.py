@@ -40,6 +40,7 @@ from pathlib import Path
 import numpy as np
 
 import parakeet as par
+from benchmarks.training_parity import compare_step, first_step, named_arrays
 
 
 @dataclass(frozen=True)
@@ -291,7 +292,7 @@ def bench_parakeet(
   opts = dict(
     backend=backend,
     device_threshold=1,
-    device_fallback="silent",
+    device_fallback="error",
     verify=False,
     tensor_cores=tensor_cores,
     cuda_compiler=cuda_compiler,
@@ -333,6 +334,15 @@ def bench_parakeet(
     sync()
     compile_s = time.perf_counter() - t_compile
 
+    def audit_tree(tree):
+      if variant == "nn_module":
+        return _model_to_pytree(_nn_module_weights(tree))
+      return _model_to_pytree(tree)
+
+    # Adam starts from zero moments. m1 / (1 - beta1) is the actual gradient
+    # consumed in the timed update, including compiler transformations.
+    snapshot = first_step(_model_to_pytree(initial), audit_tree(model), audit_tree(m), gradient_scale=0.1)
+
     for s in (2, 3):
       loss_end, model, m, v = run_step(s, model, m, v)
     sync()
@@ -358,6 +368,9 @@ def bench_parakeet(
       out["ptx_kernels"] = getattr(drv, "ptx_compiled_count", 0)
       out["nvrtc_kernels"] = getattr(drv, "nvrtc_compiled_count", 0)
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
+      if out["launches_per_step"] <= 0:
+        raise AssertionError("CUDA training produced no device launches")
+    out["_step"] = snapshot
     return out
 
 
@@ -473,6 +486,12 @@ def bench_torch(
   sync()
   compile_s = time.perf_counter() - t_compile
 
+  originals = dict(named_arrays(_model_to_pytree(initial)))
+  snapshot = {
+    name: (p.grad.detach().cpu().numpy().copy(), p.detach().cpu().numpy() - originals[name])
+    for name, p in model.named_parameters()
+  }
+
   for _ in range(2):
     loss_end = one_step()
   sync()
@@ -484,7 +503,7 @@ def bench_torch(
     sync()
     times_ms.append((time.perf_counter() - t0) * 1e3)
 
-  return _summarize_times(times_ms, compile_s, loss0, float(loss_end.item()))
+  return dict(_summarize_times(times_ms, compile_s, loss0, float(loss_end.item())), _step=snapshot)
 
 
 # ---------------------------------------------------------------------------
@@ -492,20 +511,44 @@ def bench_torch(
 # ---------------------------------------------------------------------------
 
 
+def _nn_module_weights(model):
+  return NanoGPT(
+    model.wte.weight,
+    model.wpe.weight,
+    tuple(
+      Block(
+        b.ln1,
+        b.attn.wq.weight,
+        b.attn.wk.weight,
+        b.attn.wv.weight,
+        b.attn.wo.weight,
+        b.ln2,
+        b.mlp.fc1.weight,
+        b.mlp.fc1.bias,
+        b.mlp.fc2.weight,
+        b.mlp.fc2.bias,
+      )
+      for b in model.blocks
+    ),
+    model.ln_f,
+    model.head.weight,
+  )
+
+
 def _model_to_pytree(model: NanoGPT) -> dict:
   return {
     "wte": model.wte,
     "wpe": model.wpe,
-    "ln_f": (model.ln_f.gain, model.ln_f.bias),
+    "ln_f": {"gain": model.ln_f.gain, "bias": model.ln_f.bias},
     "head": model.head,
     "blocks": tuple(
       {
-        "ln1": (b.ln1.gain, b.ln1.bias),
+        "ln1": {"gain": b.ln1.gain, "bias": b.ln1.bias},
         "wq": b.wq,
         "wk": b.wk,
         "wv": b.wv,
         "wo": b.wo,
-        "ln2": (b.ln2.gain, b.ln2.bias),
+        "ln2": {"gain": b.ln2.gain, "bias": b.ln2.bias},
         "w1": b.w1,
         "b1": b.b1,
         "w2": b.w2,
@@ -524,6 +567,7 @@ def bench_jax(
   causal: np.ndarray,
   *,
   tf32: bool = False,
+  tuned: bool = False,
   steps: int = 20,
 ) -> dict:
   import jax
@@ -534,7 +578,7 @@ def bench_jax(
   scale = jnp.float32(head_dim**-0.5)
 
   def layer_norm(x, params):
-    gain, bias = params
+    gain, bias = params["gain"], params["bias"]
     mu = jnp.mean(x, axis=2, keepdims=True)
     var = jnp.mean((x - mu) ** 2, axis=2, keepdims=True)
     return (x - mu) / jnp.sqrt(var + jnp.float32(1e-5)) * gain + bias
@@ -543,12 +587,19 @@ def bench_jax(
     x = params["wte"][tok] + params["wpe"]
     for b in params["blocks"]:
       nx = layer_norm(x, b["ln1"])
-      q = (nx @ b["wq"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
-      k = (nx @ b["wk"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
-      v = (nx @ b["wv"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
-      scores = jnp.where(mask, (q @ k.transpose(0, 1, 3, 2)) * scale, jnp.float32(-1e9))
-      weights = jax.nn.softmax(scores, axis=-1)
-      attn = (weights @ v).transpose(0, 2, 1, 3).reshape(cfg.batch, cfg.context, cfg.width) @ b["wo"]
+      if tuned:
+        # Concatenating the three projections exposes one larger GEMM to XLA.
+        qkv = nx @ jnp.concatenate((b["wq"], b["wk"], b["wv"]), axis=1)
+        q, k, v = (t.reshape(cfg.batch, cfg.context, cfg.heads, head_dim) for t in jnp.split(qkv, 3, axis=-1))
+        context = jax.nn.dot_product_attention(q, k, v, is_causal=True)
+        attn = context.reshape(cfg.batch, cfg.context, cfg.width) @ b["wo"]
+      else:
+        q = (nx @ b["wq"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
+        k = (nx @ b["wk"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
+        v = (nx @ b["wv"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
+        scores = jnp.where(mask, (q @ k.transpose(0, 1, 3, 2)) * scale, jnp.float32(-1e9))
+        weights = jax.nn.softmax(scores, axis=-1)
+        attn = (weights @ v).transpose(0, 2, 1, 3).reshape(cfg.batch, cfg.context, cfg.width) @ b["wo"]
       x = x + attn
       h = jnp.tanh(layer_norm(x, b["ln2"]) @ b["w1"] + b["b1"])
       x = x + h @ b["w2"] + b["b2"]
@@ -559,7 +610,6 @@ def bench_jax(
     picked = shifted[jnp.arange(logits.shape[0]), tgt.reshape(-1)]
     return -jnp.mean(picked - lse)
 
-  @jax.jit
   def train_step(params, m, v, tok, tgt, mask, step):
     lv, grads = jax.value_and_grad(loss_fn)(params, tok, tgt, mask)
     lr = jnp.float32(3e-3)
@@ -577,8 +627,9 @@ def bench_jax(
     )
     return lv, params, m, v
 
+  train_step = jax.jit(train_step, donate_argnums=(0, 1, 2) if tuned else ())
   pytree = _model_to_pytree(initial)
-  params = jax.device_put(pytree)
+  params = jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), pytree) if tuned else jax.device_put(pytree)
   m = jax.device_put(jax.tree_util.tree_map(np.zeros_like, pytree))
   v = jax.device_put(jax.tree_util.tree_map(np.zeros_like, pytree))
   tok = jax.device_put(tokens)
@@ -587,21 +638,23 @@ def bench_jax(
 
   t_compile = time.perf_counter()
   loss0, params, m, v = train_step(params, m, v, tok, tgt, mask, jnp.int32(1))
-  jax.block_until_ready(loss0)
+  jax.block_until_ready((loss0, params, m, v))
   compile_s = time.perf_counter() - t_compile
+
+  snapshot = first_step(pytree, params, m, gradient_scale=1.0 - np.float32(0.9))
 
   for s in (2, 3):
     loss_end, params, m, v = train_step(params, m, v, tok, tgt, mask, jnp.int32(s))
-  jax.block_until_ready(loss_end)
+  jax.block_until_ready((loss_end, params, m, v))
 
   times_ms = []
   for s in range(4, 4 + steps):
     t0 = time.perf_counter()
     loss_end, params, m, v = train_step(params, m, v, tok, tgt, mask, jnp.int32(s))
-    jax.block_until_ready(loss_end)
+    jax.block_until_ready((loss_end, params, m, v))
     times_ms.append((time.perf_counter() - t0) * 1e3)
 
-  return _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
+  return dict(_summarize_times(times_ms, compile_s, float(loss0), float(loss_end)), _step=snapshot)
 
 
 # ---------------------------------------------------------------------------
@@ -774,12 +827,34 @@ def run_benchmark(
         )
       )
 
+    for tf32 in (False, True) if device == "cuda" else (False,):
+      precision = "tf32" if tf32 else "fp32"
+      runners.append(
+        (
+          f"jax_tuned_{precision}",
+          lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal, tc=tf32: bench_jax(
+            c, ini, tk, tg, cs, tf32=tc, tuned=True, steps=steps
+          ),
+        )
+      )
+
     print(f"\n=== {cfg.name} ===", flush=True)
     row = {}
+    reference = None
     ref_loss0 = None
+    # The eager autograd reference runs once, on the same device and batch.
+    # All other snapshots are released immediately after checking that arm.
+    runners.sort(key=lambda item: item[0] != "torch_eager_fp32")
     for label, fn in runners:
       try:
         res = fn()
+        snapshot = res.pop("_step")
+        if label == "torch_eager_fp32":
+          reference = snapshot
+        if reference is None:
+          raise ValueError("missing Torch first-step reference")
+        res["first_step"] = compare_step(reference, snapshot, tf32="tf32" in label)
+        del snapshot
         if ref_loss0 is None:
           ref_loss0 = res["loss0"]
         elif abs(res["loss0"] - ref_loss0) > 1e-2:
