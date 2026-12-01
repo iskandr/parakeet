@@ -1023,6 +1023,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="9. Streaming I/O, BGZF inflate, and compiler scope">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#alphabet-tagged-and-packed-sequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alphabet-tagged and packed sequences
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -1699,6 +1716,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="9. Streaming I/O, BGZF inflate, and compiler scope">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#alphabet-tagged-and-packed-sequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alphabet-tagged and packed sequences
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -2311,6 +2345,10 @@ work overlaps cleanly with compute:</p>
   has a serial 32 KiB sliding-window dependency with no data parallelism; feed
   decompressed <code>uint8</code> slabs from <code>isa-l</code>/<code>libdeflate</code>/<code>zstd</code> into Parakeet.</li>
 </ul>
+<h3 id="alphabet-tagged-and-packed-sequences">Alphabet-tagged and packed sequences<a class="headerlink" href="#alphabet-tagged-and-packed-sequences" title="Permanent link">&para;</a></h3>
+<p>Pass a Biotite letter sequence directly or call <code>alphabet.tag(codes)</code> to attach the ordered symbol domain to an existing buffer. A scalar comparison such as <code>seq[i] == "G"</code> uses that alphabet's index. Equivalent ordered alphabets and physical layouts share compiled code. Raw lists of strings use ASCII bytes and a common ragged row layout for rectangular and variable-length inputs. Use <code>rows[i, j]</code> for a scalar column in one row. Code that requires a rectangular ndarray and its shape can pass an explicitly packed two-dimensional uint8 array. A mapped array result with inconsistent row widths raises a shape error. Use <code>par.TokenBatch.from_ids(rows, special_tokens={"bos": 1})</code> for tokenized input. Ragged token batches expose flat IDs and row offsets for embedding gathers.</p>
+<p><code>par.BitPackedArray(words, n_items, bit_width, order="msb", item_offset=0)</code> views unsigned 1-, 2- or 4-bit items. The order is within each storage word. Specify byte words when importing byte-oriented formats. Logical lengths and offsets exclude padding. <code>PackedRows</code> uses row offsets in logical items. <code>packed_hamming</code> and <code>packed_tanimoto</code> count aligned word interiors by popcount. <code>rolling_codes</code> accepts windows of up to 64 bits. <code>reverse_complement_words</code> returns LSB-first uint64 words with zero padding and an explicit complement XOR mask.</p>
+<p>An alphabet ordered ACGT uses XOR 3 for complementation. The packed DNA payload of UCSC twoBit uses the order TCAG, highest pair first, and XOR 2. Its N blocks and masked blocks require separate handling. BAM sequence bytes use the high nibble first and the domain <code>=ACMGRSVTWYHKDBN</code>. <a href="https://genome.ucsc.edu/FAQ/FAQformat.html#format7">UCSC twoBit format</a> · <a href="https://samtools.github.io/hts-specs/">SAM and BAM specifications</a>.</p>
 
 
 
