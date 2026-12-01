@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from ..config import config
 from ..syntax import ir
 from . import (
+  algebraic_rewrites,
   fusion,
   index_network,
   loop_lift,
@@ -85,6 +86,8 @@ def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
     return feats.has_loops
   if name == "pointwise recurrence interchange":
     return feats.has_loops and feats.has_maps
+  if name == "algebraic graph rewrites":
+    return bool(options.fusion) and (feats.has_reduces or feats.has_scans)
   if name == "index network planning":
     return bool(options.fusion) and (feats.has_reduces or (bool(options.blas) and feats.has_gemm))
   if name == "map distribution":
@@ -112,7 +115,14 @@ def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
 
 # Passes that can introduce new operator kinds requiring an updated IRFeatures scan.
 _REFRESH_AFTER = frozenset(
-  {"loop lift", "map distribution", "private workspace tiling", "index network planning", "chunkwise scan"}
+  {
+    "loop lift",
+    "algebraic graph rewrites",
+    "map distribution",
+    "private workspace tiling",
+    "index network planning",
+    "chunkwise scan",
+  }
 )
 
 
@@ -137,6 +147,7 @@ PASSES: list[tuple[str, object]] = [
   ("dead code", simplify.dead_code),
   ("normalize", normalize.normalize),
   ("pointwise recurrence interchange", recurrence.interchange_recurrences),
+  ("algebraic graph rewrites", algebraic_rewrites.rewrite_algebraic_graph),
   ("index network planning", index_network.plan_index_networks),
   ("map distribution", _distribute_maps),
   ("private workspace tiling", map_distribution.private_workspace),
