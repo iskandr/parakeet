@@ -144,3 +144,52 @@ def test_second_directional_derivative_of_wavefront():
   expected = (compiled(x + eps) - compiled(x - eps)) / (2 * eps)
   assert abs(expected) > 1e-4
   np.testing.assert_allclose(second, expected, rtol=2e-5, atol=1e-7)
+
+
+def nested_stencil(x):
+  table = np.empty_like(x)
+  for i in range(x.shape[0]):
+    for j in range(x.shape[1]):
+      for k in range(x.shape[2]):
+        a = table[i - 2, j, k] if i >= 2 else 0.25
+        b = table[i, j - 1, k] if j > 0 else 0.25
+        c = table[i - 1, j, k - 2] if i > 0 and k >= 2 else 0.25
+        table[i, j, k] = x[i, j, k] + (a + 2 * b + c) * 0.125
+  return table[-1, -1, -1]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_nested_loop_dependences_schedule_and_preserve_empty_error(backend, monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  x = np.arange(120, dtype="d").reshape(4, 5, 6) / 19
+  with par.options(backend=backend, device_threshold=1, verify=True):
+    kernel = par.jit(nested_stencil)
+    spec = kernel.specialize(x)
+    assert "wf_ring" in spec.ir
+    np.testing.assert_allclose(kernel(x), reference(x))
+    with pytest.raises(IndexError):
+      kernel(x[:0])
+
+
+def test_retain_materialized_or_periodic_tables():
+  @par.jit
+  def full(x):
+    table = np.empty_like(x)
+    for i in range(x.shape[0]):
+      for j in range(x.shape[1]):
+        v = table[i - 1, j] if i else 0.0
+        table[i, j] = x[i, j] + 0.5 * v
+    return table
+
+  @par.jit
+  def periodic(x):
+    table = np.zeros_like(x)
+    for i in range(x.shape[0]):
+      for j in range(x.shape[1]):
+        table[i, j] = table[i, j - 1] + x[i, j]
+    return table[-1, -1]
+
+  x = np.arange(20, dtype="d").reshape(4, 5)
+  for f in (full, periodic):
+    assert "wf_ring" not in f.specialize(x).ir
+    np.testing.assert_allclose(f(x), f.fn(x))

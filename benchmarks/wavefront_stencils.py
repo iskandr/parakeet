@@ -20,6 +20,19 @@ def sweep(x):
 
 
 @par.jit
+def nested_sweep(x):
+  table = np.empty_like(x)
+  for i in range(x.shape[0]):
+    for j in range(x.shape[1]):
+      for k in range(x.shape[2]):
+        a = table[i - 1, j, k] if i > 0 else 0.25
+        b = table[i, j - 1, k] if j > 0 else 0.25
+        c = table[i, j, k - 2] if k > 1 else 0.25
+        table[i, j, k] = 0.4 * x[i, j, k] + 0.3 * a + 0.2 * b + 0.1 * c
+  return table[-1, -1, -1]
+
+
+@par.jit
 def sweep_jvp(x, dx):
   return par.jvp(sweep, (x,), (dx,))
 
@@ -82,6 +95,9 @@ def run(device, threads, repeats):
       return stats
 
     pk = time_parakeet(lambda: sweep(inp), check)
+    pk_loops = time_parakeet(lambda: nested_sweep(inp), check)
+    if "wf_ring" not in nested_sweep.specialize(inp).ir:
+      raise AssertionError("nested stencil loops retained the full state table")
     pk_jvp = time_parakeet(lambda: sweep_jvp(inp, dinp), check_pair)
 
   @jax.jit
@@ -118,7 +134,11 @@ def run(device, threads, repeats):
       },
       "causal_3d": {
         "label": "3D causal stencil (48 × 64 × 80)",
-        "arms": {"Parakeet": pk, "JAX jit (rolling hyperplanes)": alt},
+        "arms": {
+          "Parakeet (explicit wavefront)": pk,
+          "Parakeet (nested loops)": pk_loops,
+          "JAX jit (rolling hyperplanes)": alt,
+        },
       },
     }
   }
