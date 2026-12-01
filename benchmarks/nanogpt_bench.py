@@ -89,6 +89,15 @@ class Block:
   def attention_batched(self, x, causal, n_head):
     batch, seq, width = x.shape
     head_dim = width // n_head
+    if causal is None:
+      # Same optimizer parameters as the shared-expression arm. This layout
+      # exposes a single projection and the causal predicate to both compilers.
+      qkv = x @ np.concatenate((self.wq, self.wk, self.wv), axis=1)
+      q = qkv[:, :, :width].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
+      k = qkv[:, :, width : 2 * width].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
+      v = qkv[:, :, 2 * width :].reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
+      context = par.nn.scaled_dot_product_attention(q, k, v, causal=True)
+      return context.transpose((0, 2, 1, 3)).reshape((batch, seq, width)) @ self.wo
     q = (x @ self.wq).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     k = (x @ self.wk).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
     v = (x @ self.wv).reshape((batch, seq, n_head, head_dim)).transpose((0, 2, 1, 3))
@@ -343,7 +352,9 @@ def bench_parakeet(
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
         return packed_step(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
-    elif variant == "resident":
+    elif variant in ("resident", "tuned"):
+      if variant == "tuned":
+        cas = None
       bound_step = None
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
@@ -816,6 +827,14 @@ def run_benchmark(
         )
         runners.append(
           (
+            "parakeet_tuned_tf32",
+            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
+              c, ini, tk, tg, cs, variant="tuned", backend="cuda", tensor_cores=True, steps=steps
+            ),
+          )
+        )
+        runners.append(
+          (
             "parakeet_nn_module_tf32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
               c, ini, tk, tg, cs, variant="nn_module", backend="cuda", tensor_cores=True, steps=steps
@@ -930,9 +949,7 @@ def run_benchmark(
     runners.sort(key=lambda item: item[0] != "torch_eager_fp32")
     candidate_step = None
     if paired_training:
-      runners = [
-        pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_resident_tf32", "jax_tuned_tf32")
-      ]
+      runners = [pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_tuned_tf32", "jax_tuned_tf32")]
     for label, fn in runners:
       try:
         res = fn()
@@ -942,12 +959,12 @@ def run_benchmark(
         if reference is None:
           raise ValueError("missing Torch first-step reference")
         res["first_step"] = compare_step(reference, snapshot, tf32="tf32" in label)
-        if paired_training and label == "parakeet_resident_tf32":
+        if label == "parakeet_tuned_tf32":
           candidate_step = snapshot
-        elif paired_training and label == "jax_tuned_tf32" and candidate_step is not None:
+        elif label == "jax_tuned_tf32" and candidate_step is not None:
           pair = compare_step(snapshot, candidate_step, tf32=True)
           pair["reference"] = "jax_tuned_tf32"
-          row["parakeet_resident_tf32"]["first_step_vs_tuned"] = pair
+          row["parakeet_tuned_tf32"]["first_step_vs_tuned"] = pair
           candidate_step = None
         del snapshot
         if ref_loss0 is None:
@@ -973,7 +990,7 @@ def training_failures(results, baseline):
   failures = []
   for cfg in DEFAULT_CONFIGS.values():
     row = results.get("configs", {}).get(cfg.name, {})
-    candidate = row.get("parakeet_resident_tf32", {})
+    candidate = row.get("parakeet_tuned_tf32", {})
     reference = row.get("jax_tuned_tf32", {})
     for name, arm in (("Parakeet", candidate), ("JAX", reference)):
       parity = arm.get("first_step", {})
