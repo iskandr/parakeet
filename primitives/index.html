@@ -2115,7 +2115,7 @@ special arity or ragged variants.</p>
 <td>2-D <code>(m, n)</code> anti-diagonal DP, optional <code>band</code>, multi-field state</td>
 <td>Any <code>k</code> buffers</td>
 <td>Parallel along anti-diagonals in <code>O(m)</code> rolling rings (not yet 2-D cache-tiled)</td>
-<td><strong>Irreducible class (currently 2-D).</strong> Multi-axis causal DP (<code>(i-1,j)</code>, <code>(i,j-1)</code>, <code>(i-1,j-1)</code>)</td>
+<td><strong>Irreducible class (N-dimensional).</strong> Multi-axis causal DP (<code>(i-1,j)</code>, <code>(i,j-1)</code>, <code>(i-1,j-1)</code>)</td>
 </tr>
 <tr>
 <td><a href="#expand"><code>IndexExpand</code></a></td>
@@ -2185,8 +2185,7 @@ Parakeet keeps <code>IndexTile</code> explicit in the IR for two reasons:</p>
   nothing from tiling.</li>
 <li><strong>Irregular data-dependent inner loads:</strong> indirect gathers (<code>A[idx[i], k]</code>)
   that break rectangular tile bounds.</li>
-<li><strong>2-D wavefront DP (<code>IndexWavefront</code>):</strong> currently uses 1-D rolling
-  anti-diagonal rings rather than 2-D cache-blocked diamond tiles.</li>
+<li><strong>Wavefront DP (<code>IndexWavefront</code>)</strong> uses rolling hyperplanes.</li>
 <li><strong>Unrelated sibling reductions inside one <code>IndexMap</code></strong> that do not match a
   monoidal or row-pipeline pattern.</li>
 </ul>
@@ -2260,10 +2259,13 @@ Parakeet keeps <code>IndexTile</code> explicit in the IR for two reasons:</p>
 </figure>
 <h3 id="wavefront">7. <code>IndexWavefront</code>: anti-diagonal hyperplane recurrences<a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Dependence &amp; shape:</strong> multi-axis causal recurrence where cell <code>(i, j)</code> reads <code>(i−1, j)</code>, <code>(i, j−1)</code>, and <code>(i−1, j−1)</code>. Sweeps anti-diagonals <code>d = i + j</code> sequentially while running all cells on each diagonal in parallel in a <code>3</code>-slot rolling ring buffer (<code>O(M)</code> RAM instead of <code>O(M · N)</code>).</li>
-<li><strong>Capabilities today:</strong> multi-field tuple / <code>NamedTuple</code> states (e.g. 3-state affine-gap Gotoh), custom semirings, diagonal banding (<code>|i − j| ≤ band</code>), batched variable-length grids, and <code>O(√M · N)</code> checkpointed AD (<code>par.soft_align</code>).</li>
-<li><strong>N-D generalization (<a href="https://github.com/iskandr/parakeet/issues/116">Issue #116</a>):</strong> the same geometry extends directly to rank <code>k ≥ 2</code> and any causal offset cone <code>Δ ∈ ℕᵏ \ {0}</code>, running every <code>(k − 1)</code>-D hyperplane <code>i₀ + … + iₖ₋₁ = d</code> in parallel with <code>O(w · ∏_{j&gt;0} Nⱼ)</code> rolling slices (3D MSA, 3D/4D Gauss-Seidel PDEs).</li>
-<li><strong>Triggers:</strong> <a href="../operators/#wavefront"><code>par.wavefront</code></a>, <a href="../operators/#batched_wavefront"><code>par.batched_wavefront</code></a>, <a href="../operators/#soft_align"><code>par.soft_align</code></a>.</li>
+<li>The operator holds the grid shape, coordinate variables, predecessor offsets, schedule normal and scalar state fields. Cells on one hyperplane execute independently.</li>
+<li>
+<p>A ring of planes retains the preceding states needed for the next update. Static signed offsets support skewed sweeps. The legacy banded 2D schedule bounds its iteration range on each diagonal.</p>
+</li>
+<li>
+<p><strong>Triggers:</strong> <a href="../operators/#wavefront"><code>par.wavefront</code></a>, <a href="../operators/#batched_wavefront"><code>par.batched_wavefront</code></a>, <a href="../operators/#soft_align"><code>par.soft_align</code></a>.</p>
+</li>
 </ul>
 <figure>
   <img alt="IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies" src="../assets/op-index-wavefront.svg" />

@@ -866,15 +866,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2d-dynamic-programming-wavefront-recurrences" class="md-nav__link">
+  <a href="#dynamic-programming-and-wavefront-recurrences" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2D dynamic programming &amp; wavefront recurrences
+        Dynamic programming and wavefront recurrences
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="2D dynamic programming &amp; wavefront recurrences">
+    <nav class="md-nav" aria-label="Dynamic programming and wavefront recurrences">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2076,15 +2076,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2d-dynamic-programming-wavefront-recurrences" class="md-nav__link">
+  <a href="#dynamic-programming-and-wavefront-recurrences" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2D dynamic programming &amp; wavefront recurrences
+        Dynamic programming and wavefront recurrences
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="2D dynamic programming &amp; wavefront recurrences">
+    <nav class="md-nav" aria-label="Dynamic programming and wavefront recurrences">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2257,7 +2257,7 @@ compiling callable arguments):</p>
 <td><a href="#scatter_add"><code>par.scatter_add</code></a>, <a href="#scatter_reduce"><code>par.scatter_reduce</code></a></td>
 </tr>
 <tr>
-<td>2D / banded dynamic programming</td>
+<td>Causal stencil and banded dynamic programming</td>
 <td><a href="#wavefront"><code>par.wavefront</code></a>, <a href="#batched_wavefront"><code>par.batched_wavefront</code></a>, <a href="#soft_align"><code>par.soft_align</code></a></td>
 </tr>
 <tr>
@@ -2408,7 +2408,7 @@ Also triggered by <code>np.{add,multiply,minimum,maximum}.at</code>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">group_max</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"max"</span><span class="p">,</span> <span class="n">where</span><span class="o">=</span><span class="n">valid</span><span class="p">)</span>
 </code></pre></div>
 <hr />
-<h2 id="2d-dynamic-programming-wavefront-recurrences">2D dynamic programming &amp; wavefront recurrences<a class="headerlink" href="#2d-dynamic-programming-wavefront-recurrences" title="Permanent link">&para;</a></h2>
+<h2 id="dynamic-programming-and-wavefront-recurrences">Dynamic programming and wavefront recurrences<a class="headerlink" href="#dynamic-programming-and-wavefront-recurrences" title="Permanent link">&para;</a></h2>
 <h3 id="wavefront"><code>par.wavefront(step_fn, shape, init_top, init_left, *, init_corner=None, band=None, track_max=False)</code><a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
 <p>Execute a 2D or diagonally banded dynamic programming recurrence along parallel
 anti-diagonals <code>i + j = d</code> in <code>O(M)</code> rolling memory (never allocating the full
@@ -2416,13 +2416,25 @@ anti-diagonals <code>i + j = d</code> in <code>O(M)</code> rolling memory (never
 neighbors <code>(i−1, j)</code>, <code>(i, j−1)</code>, and <code>(i−1, j−1)</code> and returns the next scalar,
 tuple, or <code>NamedTuple</code> state (e.g. 3-state Gotoh affine-gap alignment or custom
 semiring recurrences).</p>
-<p><strong>Dimensionality &amp; generalization:</strong> <code>par.wavefront</code> currently handles <strong>2D</strong>
-grids (<code>len(shape) == 2</code>) with the 3-neighbor stencil <code>(top, left, diag)</code>.
-Mathematically, the exact same schedule generalizes to <strong>3D, 4D, and N-D
-hyperplanes</strong> (<code>i₀ + i₁ + … + iₖ₋₁ = d</code>) and arbitrary causal offset cones
-(such as 3D multiple-sequence alignment or 3D/4D Gauss-Seidel PDE sweeps);
-see <a href="../primitives/#wavefront">Operators &amp; compilation walkthrough</a> and the
-generalization roadmap in <a href="https://github.com/iskandr/parakeet/issues/116">Issue #116</a>.</p>
+<p>For a grid of rank two or higher, use <code>par.wavefront(step, shape, boundary, offsets=...)</code>.
+The step receives a tuple of predecessor states and a tuple of coordinates.
+Predecessor number <code>k</code> is at <code>coord - offsets[k]</code>. Positions outside the
+grid supply the boundary state. The result is the state at the last corner,
+or the boundary when any dimension is empty.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">sweep</span><span class="p">(</span><span class="n">x</span><span class="p">):</span>
+<a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">step</span><span class="p">(</span><span class="n">neighbors</span><span class="p">,</span> <span class="n">coord</span><span class="p">):</span>
+<a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a>        <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">c</span> <span class="o">=</span> <span class="n">neighbors</span>
+<a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>        <span class="k">return</span> <span class="n">x</span><span class="p">[</span><span class="n">coord</span><span class="p">]</span> <span class="o">+</span> <span class="mf">0.125</span> <span class="o">*</span> <span class="p">(</span><span class="n">a</span> <span class="o">+</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">b</span> <span class="o">+</span> <span class="n">c</span><span class="p">)</span>
+<a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>    <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">wavefront</span><span class="p">(</span><span class="n">step</span><span class="p">,</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span>
+<a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a>                         <span class="n">offsets</span><span class="o">=</span><span class="p">((</span><span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">)))</span>
+</code></pre></div>
+<p>The compiler checks that each offset has a positive dot product with the
+hyperplane normal. For a skewed dependence cone, callers can supply an integer
+<code>normal=</code> explicitly. Each hyperplane runs as an independent map. Rolling
+storage holds at most one more plane than the largest predecessor lag.
+Automatic conversion of nested loops and checkpointed differentiation of
+general steps are tracked in <a href="https://github.com/iskandr/parakeet/issues/116">issue #116</a>.</p>
 <h3 id="batched_wavefront"><code>par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)</code><a class="headerlink" href="#batched_wavefront" title="Permanent link">&para;</a></h3>
 <p>Run <a href="#wavefront"><code>par.wavefront</code></a> independently across a batch of <code>B</code>
 variable-length pairs in parallel (one thread/lane per batch item on CPU, CUDA,
