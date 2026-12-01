@@ -1,8 +1,16 @@
+import sys
+
 import numpy as np
 import pytest
 
 import parakeet as par
 from parakeet.syntax import ir
+
+
+BACKENDS = (
+  "c",
+  pytest.param("cuda", marks=pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")),
+)
 
 
 @par.jit
@@ -27,7 +35,7 @@ def reference(x):
 
 
 @pytest.mark.parametrize("shape", [(4, 5, 6), (1, 2, 3), (3, 0, 2)])
-@pytest.mark.parametrize("backend", ["c", "cuda"])
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_stencil_wraparound_empty_and_hyperplane_parallelism(monkeypatch, shape, backend):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   x = np.random.default_rng(315).normal(size=shape)
@@ -65,7 +73,7 @@ def reverse_axis(x):
   return par.wavefront(step, x.shape, 0.0, offsets=((0, -1, 0, 0), (1, 0, 0, 1)), normal=(0, -2, 0, 3))
 
 
-@pytest.mark.parametrize("backend", ["c", "cuda"])
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_skewed_stencils_and_early_corner(monkeypatch, backend):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   with par.options(backend=backend, device_threshold=1):
