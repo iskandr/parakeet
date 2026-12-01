@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from .. import prims
 from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
 from ..ndtypes import Float32, Float64, Int64
@@ -13,7 +15,7 @@ from ..syntax.ir import Assign, Const, Expr, ForRange, If, Load, Store, Var
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imax, imin, isub
 from ..syntax.records import record_type
 from ..syntax.values import ArrayVal, describe
-from .adverbs import libfunction
+from .adverbs import imap, libfunction
 
 _OP_ALIASES = {
   "add": "add",
@@ -130,6 +132,44 @@ def segment_ids(el, offsets, total_len=None):
 
   el.index_map((n_seg,), fill_seg, ordered=False)
   return out
+
+
+def _grouped_rows(values, offsets, weights):
+  from_rows = values.shape[0]
+  width = weights.shape[2]
+
+  def element(pos):
+    row, col = pos
+    group = np.searchsorted(offsets, row, side="right") - 1
+    return np.dot(values[row], weights[group, :, col])
+
+  return imap(element, (from_rows, width))
+
+
+@libfunction("grouped_matmul")
+def grouped_matmul(el, batch, weights):
+  """Multiply packed variable-height matrices by one shared or one per-group matrix.
+
+  Input rows have shape (total_rows, K). Weights have shape (K, N) or
+  (groups, K, N). Empty groups are valid and keep their positions in offsets.
+  """
+  from .numpy_lib import matmul
+
+  r = _require_ragged(el, batch, "grouped_matmul")
+  values = el.as_array(r.values, "grouped_matmul values")
+  weights = el.as_array(weights, "grouped_matmul weights")
+  if values.rank != 2 or weights.rank not in (2, 3):
+    raise el.error(TypeInferenceError, "grouped_matmul needs rank-two values and rank-two or rank-three weights")
+  offsets = check_ragged_offsets(el, r.offsets, values.shape[0])
+  if weights.rank == 2:
+    result = matmul(el, values, weights)
+  else:
+    el.check(
+      cmp("eq", weights.shape[0], isub(offsets.shape[0], ONE)), "ValueError", "grouped_matmul group counts differ"
+    )
+    el.check(cmp("eq", weights.shape[1], values.shape[1]), "ValueError", "grouped_matmul inner dimensions differ")
+    result = el.call(_grouped_rows, [values, offsets, weights])
+  return RaggedArray(result, offsets)
 
 
 # ---------------------------------------------------------------------------

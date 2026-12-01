@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.30.0
+
+Multiply variable-height matrices in packed rows by shared or per-group weights. The paired benchmark compares a skewed batch with JAX ragged_dot on both release machines and checks all rows against independent float64 products.
+
 ## 1.29.7
 
 Run the complete somatic-variant assembly and translation pipeline on A100 and 32-core CPU. General private workspace tiling now recognizes exact extents computed from multiple lane-independent integer parameters.

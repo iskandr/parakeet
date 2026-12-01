@@ -101,6 +101,7 @@ from .lib.pure import pmap1 as _pmap1
 from .lib.pure import pmap2 as _pmap2
 from .lib.pure import pmap2_trim as _pmap2_trim
 from .lib.ragged_lib import (
+  grouped_matmul,
   nested_segmented_logsumexp,
   partition_by_size,
   ragged_partition,
@@ -257,7 +258,7 @@ __all__ = [
     "linear_transpose", "linearize", "map", "morton_order", "nn", "numpy", "optim",
     "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
     "pmap2_trim", "popcount", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
-    "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
+    "grouped_matmul", "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
     "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
     "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
     "varlen_flash_attention", "verify", "verify_target_hull", "vjp", "vjp_for", "wavefront",
