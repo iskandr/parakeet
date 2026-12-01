@@ -26,6 +26,7 @@ import inspect
 import mmap
 import operator
 import types as pytypes
+from collections import defaultdict
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from typing import Any
 
@@ -106,6 +107,7 @@ from ..syntax.values import (
 )
 from ..target import TargetProfile
 from ..transforms import autodiff as _autodiff
+from . import byte_keys, local_groups, local_sets
 from .arrays import ArrayMixin, LiveRoots, Restart
 from .signature import CODE_FUNCTIONS, STAGED, Key, Ref, Unsupported, classify, type_value, with_static_leaves
 from .source import FunctionSource, assigned_names, get_source
@@ -287,6 +289,7 @@ class Elaborator(ArrayMixin):
     self.facts: dict[int, int] = {}
     self.upper: dict[int, Expr] = {}
     self.stores: list = []
+    self.frozen_posting_roots: set[Root] = set()
     self.writes_unknown = False
     self.journal: list | None = None
     self.targets: dict[int, TargetInfo] = {}
@@ -715,6 +718,8 @@ class Elaborator(ArrayMixin):
       self.param_origin[v.uid] = (source, pos[0])
       pos[0] += 1
       return v
+    if tag == "literal_int":
+      return Const(key[1], WeakInt)
     if tag == "c":
       pos[0] += 1
       return Const(key[2], key[1])
@@ -1041,6 +1046,17 @@ class Elaborator(ArrayMixin):
 
   def export(self, v) -> tuple:
     """Turn the function's result into IR results plus a decoding spec."""
+    if isinstance(v, local_groups.GroupMap):
+      raise self.error(UnsupportedError, "returning a mutable defaultdict is unsupported")
+    if isinstance(v, local_sets.LocalSet):
+      raise self.error(
+        UnsupportedError, "returning a mutable set is unsupported; return sorted(s) or np.array(sorted(s))"
+      )
+    if isinstance(v, byte_keys.ByteRows):
+      return ("byte_rows", self.export((v.ids, v.arena, v.offsets)))
+    if isinstance(v, local_sets.SortedRows):
+      return ("sorted_rows", v.tuple_keys, self.export(v.columns))
+
     if isinstance(v, VecVal):
       return self.export(self.vec_to_array(v))
     if isinstance(v, FixedListVal):
@@ -1321,6 +1337,22 @@ class Elaborator(ArrayMixin):
       return self.call_user(fn, args, kwargs, node)
     from .. import lib
 
+    if fn is defaultdict:
+      if len(args) != 1 or kwargs:
+        raise self.error(UnsupportedError, "defaultdict requires one supported factory", node)
+      factory = args[0]
+      if isinstance(factory, TypeVal) and factory.type in (WeakInt, WeakFloat):
+        factory = int if factory.type is WeakInt else float
+      if factory not in (list, set, int, float):
+        raise self.error(UnsupportedError, "defaultdict factory must be list, set, int or float", node)
+      return local_groups.GroupMap(self, node, factory)
+    if fn is set:
+      if len(args) > 1 or kwargs:
+        raise self.error(TypeInferenceError, "set() takes at most one iterable", node)
+      value = local_sets.new(self, node)
+      if args:
+        local_sets.mutate(self, value, "update", args[0])
+      return value
     if fn is RaggedArray:
       if len(args) + len(kwargs) != 2:
         raise self.error(TypeInferenceError, "RaggedArray() expects (values, offsets)", node)
@@ -1401,6 +1433,52 @@ class Elaborator(ArrayMixin):
         raise self.error(TypeInferenceError, f"{fn.__name__}() expects an integer, got {describe(val)}", node)
       return cast(val, WeakInt)
     if isinstance(fn, BoundMethod):
+      if isinstance(fn.obj, local_groups.BucketWriter):
+        if len(args) != 1 or kwargs:
+          raise self.error(TypeInferenceError, "defaultdict bucket mutation expects one argument", node)
+        bucket = fn.obj
+        if fn.name == "update":
+          n, getter = self.iter_source(args[0])
+          i = Var("bucket_item", I)
+          sc = Scope("loop")
+          body = []
+          with self.in_block(body, sc, loop=True):
+            local_groups.add(self, bucket.groups, bucket.key, getter(i))
+            self.emit(ReleaseScope(sc))
+          self.emit(ForRange(i, ZERO, n, ONE, body, sc))
+        else:
+          local_groups.add(self, bucket.groups, bucket.key, args[0])
+        return None
+      if isinstance(fn.obj, local_groups.GroupMap):
+        if fn.name == "items" and not args and not kwargs:
+          return local_groups.Items(local_groups.freeze(self, fn.obj))
+        if fn.name == "keys" and not args and not kwargs:
+          entries = local_groups.freeze(self, fn.obj)
+          cols = tuple(self.as_concrete(self.getitem(col, entries.permutation)) for col in entries.keys)
+          if entries.tuple_keys == "bytes":
+            return byte_keys.ByteRows(cols[0], entries.byte_arena, entries.byte_offsets)
+          return local_sets.SortedRows(cols, entries.tuple_keys)
+        if fn.name == "get" and len(args) == 2 and not kwargs:
+          entries, row = local_groups.lookup(self, fn.obj, args[0])
+          default = args[1]
+          if fn.obj.factory in (int, float):
+            return local_sets._call(self, local_groups._get_scalar, entries.values, row, default)
+          if isinstance(default, (ListVal, tuple)) and not (default.items if isinstance(default, ListVal) else default):
+            # A missing empty bucket is the zero-width slice at offset 0.
+            first = self.tmp(ops.imax(row, ZERO), "bucket_first")
+            last = self.tmp(ops.imax(iadd(row, ONE), ZERO), "bucket_last")
+            return self.getitem(
+              entries.values, slice(self.elem(entries.offsets, (first,)), self.elem(entries.offsets, (last,)))
+            )
+          return local_sets._call(self, local_groups._get, entries.offsets, entries.values, row, default)
+        raise self.error(
+          UnsupportedError, "defaultdict.get requires an explicit array default of the bucket type", node
+        )
+      if isinstance(fn.obj, local_sets.LocalSet):
+        if len(args) != 1 or kwargs:
+          raise self.error(TypeInferenceError, f"set.{fn.name} expects one argument", node)
+        local_sets.mutate(self, fn.obj, fn.name, args[0])
+        return None
       if isinstance(fn.obj, str):
         _s_args = []
         for a in args:
@@ -1860,6 +1938,14 @@ class Elaborator(ArrayMixin):
         self.bind(target.id, self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs))
     elif isinstance(target, ast.Subscript):
       obj = self.eval(target.value)
+      if isinstance(obj, local_groups.GroupMap):
+        if obj.factory not in (int, float) or op != "add":
+          raise self.error(UnsupportedError, "scalar defaultdict updates require += with int or float factory", node)
+        key = self.eval_index(target.slice)
+        value = self.as_scalar(self.eval(node.value))
+        value = cast(value, Float64 if obj.factory is float else value.type.strong)
+        local_groups.add(self, obj, key, value)
+        return False
       if isinstance(obj, ComplexArray):
         from ..lib import complex_lib
 
@@ -3212,6 +3298,25 @@ class Elaborator(ArrayMixin):
     return self._finish_loop(ctx, node, [])
 
   def _exec_for_iterable(self, node: ast.For, it) -> bool:
+    def iterated_sets(source):
+      if isinstance(source, local_sets.LocalSet):
+        yield source
+      elif isinstance(source, (EnumerateVal, BatchedVal)):
+        yield from iterated_sets(source.item)
+      elif isinstance(source, (ZipVal, ChainVal, ProductVal)):
+        for item in source.items:
+          yield from iterated_sets(item)
+
+    guarded = [value for value in set(iterated_sets(it)) if not value.iterating]
+    for value in guarded:
+      value.iterating = True
+    try:
+      return self._exec_for_iterable_body(node, it)
+    finally:
+      for value in guarded:
+        value.iterating = False
+
+  def _exec_for_iterable_body(self, node, it):
     tuple_domain = isinstance(it, tuple)
     if tuple_domain and (not it or not _loop_transfers(node.body)):
       return self._unrolled_for(node, it)
@@ -3294,6 +3399,17 @@ class Elaborator(ArrayMixin):
 
   def iter_source(self, v, node=None, end_checks=None):
     """``(length, getter)`` for a value being iterated at run time."""
+    if isinstance(v, (local_groups.GroupMap, local_groups.Items)):
+      en = local_groups.freeze(self, v) if isinstance(v, local_groups.GroupMap) else v.entries
+      if isinstance(v, local_groups.Items):
+        return en.permutation.shape[0], lambda i: (en.key_at(self, i), en.bucket(self, self.elem(en.permutation, (i,))))
+      return en.permutation.shape[0], lambda i: en.key_at(self, i)
+    if isinstance(v, local_sets.LocalSet):
+      v = local_sets.sorted_rows(self, v)
+    if isinstance(v, byte_keys.ByteRows):
+      return v.ids.shape[0], lambda i: v.at(self, i)
+    if isinstance(v, local_sets.SortedRows):
+      return v.columns[0].shape[0], lambda i: v.at(self, i)
     if isinstance(v, ListVal):
       return self.iter_source(tuple(v.items), node, end_checks)
     if isinstance(v, (VecVal, FixedListVal)):
@@ -4138,6 +4254,20 @@ class Elaborator(ArrayMixin):
     return self.subscript(obj, index, node)
 
   def subscript(self, obj, index, node=None):
+    if isinstance(obj, local_groups.GroupMap):
+      parent = self.node_stack[-2] if len(self.node_stack) > 1 else None
+      if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in ("append", "add", "update"):
+        call = self.node_stack[-3] if len(self.node_stack) > 2 else None
+        if not isinstance(call, ast.Call) or call.func is not parent:
+          raise self.error(
+            UnsupportedError, "mutating an aliased defaultdict bucket is unsupported; call the method directly", node
+          )
+        return local_groups.BucketWriter(obj, index)
+      entries, row = local_groups.lookup(self, obj, index)
+      self.check(cmp("ge", row, ZERO), "KeyError", "missing key would mutate a frozen defaultdict")
+      return entries.bucket(self, row)
+    if isinstance(obj, (local_sets.SortedRows, byte_keys.ByteRows)):
+      return obj.at(self, index)
     if isinstance(obj, ArrayVal):
       if isinstance(index, tuple):
         index = tuple(self._index_item(x) for x in index)
@@ -4263,6 +4393,11 @@ class Elaborator(ArrayMixin):
     return ZERO
 
   def _ragged_getitem(self, r: RaggedArray, index, node=None):
+    if isinstance(index, tuple):
+      if not index or not isinstance(index[0], Expr):
+        raise self.error(UnsupportedError, "ragged multi-axis indexing requires a scalar row index", node)
+      row = self._ragged_getitem(r, index[0], node)
+      return row if len(index) == 1 else self.subscript(row, index[1] if len(index) == 2 else index[1:], node)
     offsets = r.offsets
     if self.options.bounds_check:
       self.check(cmp("ge", offsets.shape[0], ONE), "ValueError", "RaggedArray offsets must have length >= 1")
@@ -4352,6 +4487,19 @@ class Elaborator(ArrayMixin):
   def getattr(self, obj, name: str, node=None):
     from .. import lib
 
+    if isinstance(obj, local_groups.GroupMap):
+      if name in ("items", "keys", "get"):
+        return BoundMethod(obj, name)
+      raise self.error(UnsupportedError, f"defaultdict.{name} is unsupported", node)
+    if isinstance(obj, local_groups.BucketWriter):
+      methods = ("add", "update") if obj.groups.factory is set else ("append",)
+      if name not in methods:
+        raise self.error(UnsupportedError, f"unsupported defaultdict bucket method {name}", node)
+      return BoundMethod(obj, name)
+    if isinstance(obj, local_sets.LocalSet):
+      if name in ("add", "discard", "update"):
+        return BoundMethod(obj, name)
+      raise self.error(UnsupportedError, f"set.{name} is unsupported in compiled code", node)
     if isinstance(obj, (np.ufunc, prims.UFunc)) and name == "at":
       uf_name = obj.name if isinstance(obj, prims.UFunc) else obj.__name__
       from ..lib.adverbs import LibFunction
@@ -4478,6 +4626,12 @@ class Elaborator(ArrayMixin):
         return BoundMethod(obj, name)
     if record is not None and record.cls is not dict:
       raw_attr = inspect.getattr_static(record.cls, name, _MISSING)
+      if raw_attr is _MISSING and not name.startswith("__"):
+        method_source = getattr(record.cls, "__parakeet_method_source__", None)
+        if method_source is not None:
+          upstream = inspect.getattr_static(method_source(obj), name, _MISSING)
+          if isinstance(upstream, (pytypes.FunctionType, property, staticmethod)):
+            raw_attr = upstream
       if isinstance(raw_attr, property) and raw_attr.fget is not None:
         return self.call_user(self.lift(raw_attr.fget), [obj], {}, node)
       if isinstance(raw_attr, staticmethod):
@@ -4678,6 +4832,8 @@ class Elaborator(ArrayMixin):
     raise self.error(TypeInferenceError, f"unsupported {what}: {describe(v)}")
 
   def apply_ufunc(self, uf: prims.UFunc, args: list, python: bool = False, symbol: str = ""):
+    if uf.nin == 1 and (method := self._record_dunder(args[0], "__parakeet_unary__")) is not None:
+      return self.call_user(PyFunc(method, {}), [args[0], uf], {}, None)
     if any(isinstance(a, (ComplexArray, ComplexScalar)) for a in args):
       from ..lib import complex_lib
 
@@ -4752,6 +4908,8 @@ class Elaborator(ArrayMixin):
 
   def truth(self, v, node=None) -> Expr:
     """Python truthiness as a boolean expression."""
+    if isinstance(v, local_sets.LocalSet):
+      return cmp("ne", local_sets.length(self, v), ZERO)
     if isinstance(v, Expr):
       if v.type.kind == "b":
         return v
@@ -5956,6 +6114,9 @@ class Elaborator(ArrayMixin):
 
   def as_array(self, v, what: str = "value") -> ArrayVal:
     from .. import lib
+
+    if isinstance(v, local_sets.SortedRows):
+      return lib.numpy_lib.stack(self, v.columns, axis=1) if v.tuple_keys else v.columns[0]
 
     if isinstance(v, ArrayVal):
       return v

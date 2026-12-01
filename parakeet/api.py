@@ -154,6 +154,7 @@ class Specialization:
           p.writes = True
     self.plan = module.params_plan
     self.alias_sensitive = False
+    self.torch_cuda = False
 
   # ---- introspection ---------------------------------------------------------
 
@@ -253,7 +254,15 @@ class Specialization:
   def _run(self, leaves):
     return self._invoke(*self._arguments(leaves))
 
-  def _invoke(self, ia_c, fa_c, arrays, input_das, pinned, keep_on_device):
+  def _invoke(self, *prepared):
+    if self.torch_cuda:
+      from .torch import torch_stream
+
+      with torch_stream():
+        return self._launch(*prepared)
+    return self._launch(*prepared)
+
+  def _launch(self, ia_c, fa_c, arrays, input_das, pinned, keep_on_device):
     mod = self.module
     backend = self.backend
     dev = backend._device
@@ -320,10 +329,23 @@ class Specialization:
         weakref.finalize(mem, _safe_decref, self.module.decref, ref)
       arr = np.asarray(mem)
       if promote_dev is not None:
+        if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
+          return input_das[ref].view(arr)
         return promote_dev.promote(arr)
       return arr
+    if tag == "byte_rows":
+      ids, arena, offsets = (
+        np.asarray(a) for a in self._decode(spec[1], results, io, fo, arrays, promote_dev, input_das)
+      )
+      return [arena[offsets[i] : offsets[i + 1]].tobytes() for i in ids]
+    if tag == "sorted_rows":
+      cols = self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das)
+      cols = tuple(np.asarray(c) for c in cols)
+      return list(zip(*cols, strict=True)) if spec[1] else list(cols[0])
     if tag == "rec":
-      return spec[1].build(self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das))
+      record = spec[1].build(self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das))
+      unwrap = getattr(type(record), "__parakeet_result__", None)
+      return record if unwrap is None else unwrap(record)
     if tag == "t":
       return tuple(self._decode(s, results, io, fo, arrays, promote_dev, input_das) for s in spec[1:])
     if tag == "n":
@@ -432,6 +454,14 @@ class Backend:
 
 _backends: dict[str, Backend] = {}
 _backend_lock = threading.RLock()
+
+
+def _backend_for_leaves(selected, leaves):
+  if any(isinstance(v, DeviceArray) and getattr(v, "__parakeet_cuda_buffer__", False) for v in leaves):
+    if normalize_backend(selected) not in ("auto", "cuda"):
+      raise ValueError("CUDA tensor inputs require a CUDA execution backend")
+    selected = "cuda"
+  return get_backend(selected)
 
 
 def get_backend(name: str | None = None) -> Backend:
@@ -710,7 +740,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     table = _tables.get(code)
     if table is None:
       table = _tables.setdefault(code, _Table())
-    backend = get_backend(backend_name or self.backend)
+    backend = _backend_for_leaves(backend_name or self.backend or config.backend, leaves)
+    torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in leaves if isinstance(v, DeviceArray))
     options = self._options()
     options.parallel = backend.parallel
     options.blas = options.blas and backend.device_kind is None and blas.available()
@@ -743,6 +774,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           fixed_integers.add(offset)
         offset += sig.count_leaves(key)
       initial_static = initial_static.union(fixed_integers)
+    variant += (torch_cuda,)
     type_key = (variant, arg_keys, cell_keys)
     static = table.static.get(type_key, initial_static)
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
@@ -846,6 +878,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     module = backend.build(elaborated.function, options.target)
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
     spec.alias_sensitive = alias_sensitive
+    spec.torch_cuda = type_key[0][-1]
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)
@@ -871,7 +904,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
-    backend = get_backend(_backend or self.backend)
+    backend = _backend_for_leaves(_backend or self.backend or config.backend, leaves)
     options = self._options()
     options.parallel = backend.parallel
     options.blas = options.blas and backend.device_kind is None and blas.available()

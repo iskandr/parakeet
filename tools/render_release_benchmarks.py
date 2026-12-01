@@ -76,7 +76,23 @@ def collect(bundles):
       task = r["task"]
       w = workload(task, task, ARRAYS[task], shape_text(r["shapes"]))
       add_method(w, device, r["method"], r)
-    for stage in ("diverse", "scientific", "bio", "isovar", "pandas", "index_networks"):
+    for stage in (
+      "diverse",
+      "scientific",
+      "bio",
+      "isovar",
+      "pandas",
+      "index_networks",
+      "segmented_normalization",
+      "wavefront_stencils",
+      "dictionary_columns",
+      "packed_sequences",
+      "torch_interop",
+      "labeled_arrays",
+      "columnar_inputs",
+      "local_containers",
+      "atomistic_inputs",
+    ):
       for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
         key = raw_key.removesuffix("_gpu")
         group = key.split("_")[0] if stage == "diverse" else stage
@@ -223,7 +239,12 @@ def render(group, key, w, assets, release):
         check = row.get("first_step", {})
         rms = check.get("model_update_rms")
         outliers = check.get("raw_update_outlier_leaves", [])
-        values.append("—" if rms is None else f"{rms:.2g}" + (f" ({len(outliers)} outlier leaves)" if outliers else ""))
+        values.append(
+          "—"
+          if rms is None
+          else f"{rms:.2g}"
+          + (f" ({len(outliers)} outlier {'leaf' if len(outliers) == 1 else 'leaves'})" if outliers else "")
+        )
       count = w.arms["A100"].get(label, {}).get("launches_per_step")
       values.append("—" if count is None else f"{count:g}")
     if group == "pairwise":
@@ -266,7 +287,14 @@ def render_hardware(bundles):
 def render_guide(bundles):
   gpu, cpu = (b["stages"]["guide"] for b in bundles)
   page = DOCS / "performance.md"
-  text = page.read_text()
+  release = bundles[0]["release"]
+  if bundles[1]["release"] != release or bundles[1]["revision"] != bundles[0]["revision"]:
+    raise ValueError("Both hardware tiers must have the same release and revision")
+  text = re.sub(
+    r"v\d+\.\d+\.\d+(?= A100 and 32-core CPU results| CPU run uses|/benchmarks/(?:run|gpu_showcase)\.py)",
+    release,
+    page.read_text(),
+  )
 
   def table(marker, columns, rows):
     nonlocal text

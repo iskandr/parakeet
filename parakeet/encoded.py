@@ -1,0 +1,180 @@
+"""Integer codes with an explicit domain and optional row validity."""
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from .ragged import RaggedArray
+
+
+def _ragged_matches(domain, label):
+  if isinstance(label, str):
+    label = label.encode("utf-8")
+  result = np.zeros(len(domain.offsets) - 1, dtype=np.bool_)
+  for i in range(len(result)):
+    start, end = domain.offsets[i], domain.offsets[i + 1]
+    if end - start == len(label):
+      match = True
+      for j in range(len(label)):
+        if domain.values[start + j] != label[j]:
+          match = False
+      result[i] = match
+  return result
+
+
+def _static_matches(codes, domain, label):
+  hits = np.zeros(codes.shape, dtype=np.bool_)
+  for i, symbol in enumerate(domain):
+    if symbol == label:
+      hits = hits | (codes == i)
+  return hits
+
+
+@dataclass(frozen=True, eq=False)
+class EncodedArray:
+  """A dictionary column. String tuples are static, array dictionaries are runtime inputs."""
+
+  __parakeet_record__ = True
+
+  codes: Any
+  domain: Any
+  valid: Any = None
+  value_format: str = ""
+  ordered: bool = False
+
+  def __len__(self):
+    return len(self.codes)
+
+  def __eq__(self, label):
+    if self.value_format in ("z", "Z") and isinstance(label, str):
+      return np.zeros(self.codes.shape, dtype=np.bool_)
+    if isinstance(self.domain, tuple):
+      hits = _static_matches(self.codes, self.domain, label)
+    else:
+      matches = _ragged_matches(self.domain, label) if isinstance(self.domain, RaggedArray) else self.domain == label
+      if len(matches) == 0:
+        return np.zeros(self.codes.shape, dtype=np.bool_)
+      index = self.codes if self.valid is None else np.where(self.valid, self.codes, 0)
+      hits = matches[index]
+    return hits if self.valid is None else hits & self.valid
+
+  def __ne__(self, label):
+    return np.logical_not(self == label)
+
+  def __getitem__(self, index):
+    if isinstance(index, slice) or isinstance(index, np.ndarray):
+      valid = None if self.valid is None else self.valid[index]
+      return EncodedArray(self.codes[index], self.domain, valid, self.value_format, self.ordered)
+    if self.valid is not None and not self.valid[index]:
+      return None
+    return self.domain[self.codes[index]]
+
+  def isna(self):
+    return np.zeros(self.codes.shape, dtype=np.bool_) if self.valid is None else np.logical_not(self.valid)
+
+  def static_strings(self):
+    """Specialize on the UTF-8 dictionary and keep the original index buffers."""
+    if self.value_format not in ("u", "U"):
+      raise TypeError("static_strings requires a UTF-8 dictionary")
+    domain = self.domain
+    if not isinstance(domain, tuple):
+      domain = tuple(bytes(domain[i]).decode("utf-8") for i in range(len(domain)))
+    return EncodedArray(self.codes, domain, self.valid, self.value_format, self.ordered)
+
+  def __arrow_c_array__(self, requested_schema=None):
+    from .arrow import to_arrow
+
+    return to_arrow(self, requested_schema=requested_schema)
+
+
+@dataclass(frozen=True, eq=False)
+class EncodedSymbol:
+  """A scalar index into a static label domain."""
+
+  __parakeet_record__ = True
+  code: Any
+  domain: tuple
+
+  def __eq__(self, label):
+    found = False
+    for i, symbol in enumerate(self.domain):
+      if symbol == label:
+        found = found or self.code == i
+    return found
+
+  def __ne__(self, label):
+    return not (self == label)
+
+  def decode(self):
+    return self.domain[int(self.code)]
+
+
+@dataclass(frozen=True, eq=False)
+class SymbolArray(EncodedArray):
+  """Non-null integer codes whose ordered labels participate in specialization."""
+
+  __parakeet_record__ = True
+
+  def __getitem__(self, index):
+    if isinstance(self.codes, RaggedArray):
+      return SymbolArray(self.codes[index], self.domain, None, self.value_format, self.ordered)
+    return EncodedSymbol(self.codes[index], self.domain)
+
+  def __eq__(self, label):
+    if isinstance(self.codes, RaggedArray):
+      return RaggedArray(_static_matches(self.codes.values, self.domain, label), self.codes.offsets)
+    return _static_matches(self.codes, self.domain, label)
+
+
+def from_biotite_sequence(sequence):
+  """View a Biotite letter sequence using its public code array and ordered alphabet."""
+  symbols = tuple(sequence.get_alphabet().get_symbols())
+  if not all(isinstance(s, str) for s in symbols):
+    raise TypeError("only string labels can form a static symbol domain")
+  return SymbolArray(sequence.code, symbols, None, "u")
+
+
+@dataclass(frozen=True)
+class TokenBatch:
+  """Integer token IDs in dense or packed rows, with statically named special IDs."""
+
+  __parakeet_record__ = True
+  codes: Any
+  special_tokens: dict
+  domain: Any = None
+
+  @classmethod
+  def from_ids(cls, rows, *, special_tokens=None, domain=None):
+    """Import dense integer IDs, a RaggedArray, or variable-length tokenizer lists."""
+    from operator import index
+
+    from .ndtypes import StaticInt
+
+    def check(values):
+      if not np.issubdtype(values.dtype, np.integer) or values.ndim not in (1, 2):
+        raise TypeError("token IDs must be one- or two-dimensional integer arrays")
+      return values
+
+    if isinstance(rows, RaggedArray):
+      check(rows.values)
+      if rows.values.ndim != 1:
+        raise ValueError("packed token values must be one-dimensional")
+      codes = rows
+    elif isinstance(rows, np.ndarray):
+      codes = check(rows)
+    else:
+      arrays = []
+      bounds = np.iinfo(np.int32)
+      for row in rows:
+        arr = np.asarray(row)
+        if arr.ndim != 1 or (arr.size and arr.dtype.kind not in "iu"):
+          raise TypeError("each tokenizer row must be a sequence of integers")
+        if arr.size and (arr.min() < bounds.min or arr.max() > bounds.max):
+          raise ValueError("token ID outside int32 range")
+        arrays.append(arr)
+      codes = RaggedArray.from_sequences(arrays, dtype=np.int32)
+    specials = {k: StaticInt(index(v)) for k, v in sorted((special_tokens or {}).items())}
+    if not all(isinstance(name, str) for name in specials):
+      raise TypeError("special-token names must be strings")
+    return cls(codes, specials, domain)

@@ -22,6 +22,7 @@ import numpy as _np
 
 from . import arrow, dsl, errors, frontend, lib, ndtypes, nn, numpy, optim, pandas, prims, syntax, transforms
 from ._version import __version__
+from .alignment import AlignmentBatch, from_alignment_arrow, from_packed_columns, from_pysam
 from .api import (
   DeviceArray,
   Specialization,
@@ -39,8 +40,11 @@ from .api import (
   typed_repr,
 )
 from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
+from .atomistic import AtomTable, MolGraph, Neighbors, from_atoms, from_fingerprint, from_graph, from_molecules
 from .config import config, options
+from .dlpack import from_dlpack
 from .dsl import RewriteReport, show_rewrite
+from .encoded import EncodedArray, SymbolArray, TokenBatch, from_biotite_sequence
 from .errors import (
   BackendError,
   BackendUnavailable,
@@ -97,10 +101,13 @@ from .lib.pure import pmap1 as _pmap1
 from .lib.pure import pmap2 as _pmap2
 from .lib.pure import pmap2_trim as _pmap2_trim
 from .lib.ragged_lib import (
+  nested_segmented_logsumexp,
   partition_by_size,
   ragged_partition,
   segment_ids,
   segmented_histogram2d,
+  segmented_log_softmax,
+  segmented_logsumexp,
   segmented_map,
   segmented_parfor,
   segmented_reduce,
@@ -118,14 +125,18 @@ from .ndtypes import (
   Int16,
   Int32,
   Int64,
+  StaticInt,
   UInt8,
   UInt16,
   UInt32,
   UInt64,
 )
+from .packed import BitPackedArray, PackedRows, packed_hamming, packed_tanimoto, reverse_complement_words, rolling_codes
 from .ragged import RaggedArray
+from .sparse import AnnotatedMatrix, CompressedMatrix, from_anndata, from_scipy, normalize_rows
 from .spatial import BlockMask
 from .target import MatrixUnit
+from .torch import torch_op
 from .transforms.verify import TargetHullViolation, check_target_hull, verify, verify_target_hull
 from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
@@ -220,7 +231,11 @@ def clear_cache() -> int:
 
 
 __all__ = [
-    "Alphabet", "BackendError", "BackendUnavailable", "BlockMask", "CompileError", "DeviceArray", "FallbackWarning",
+  "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
+  "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
+  "from_dlpack",
+  "torch_op",
+    "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
@@ -231,7 +246,7 @@ __all__ = [
     "linear_transpose", "linearize", "map", "morton_order", "nn", "numpy", "optim",
     "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
     "pmap2_trim", "popcount", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
-    "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax",
+    "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
     "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
     "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
     "varlen_flash_attention", "verify", "verify_target_hull", "vjp", "vjp_for", "wavefront",

@@ -20,7 +20,7 @@ import parakeet as par
 | Running prefix sum or recurrence | [`par.scan`](#scan) |
 | Boolean compaction or 1-to-K ragged expansion | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce), [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs) |
 | Histograms and indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce) |
-| 2D / banded dynamic programming | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) |
+| Causal stencil and banded dynamic programming | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) |
 | Side-effecting parallel loops | [`par.parfor`](#parfor) |
 
 For differentiation (`par.grad`, `par.jvp`, `par.hvp`), see
@@ -183,6 +183,25 @@ of matching pairs (or `value_fn(x[i], y[j])` payloads) without allocating a dens
 
 ---
 
+### Segmented log reductions
+
+For a `RaggedArray(values, offsets)`, `par.segmented_logsumexp(r, beta)` computes
+`log(sum(exp(beta * x))) / beta` along each segment. Positive and negative nonzero
+temperatures are supported. Trailing feature dimensions are independent. Pass
+`return_weights=True` to also receive the normalized weights with the original
+offsets. `par.segmented_log_softmax(r)` returns log probabilities directly, so
+a finite log probability survives even when exponentiating it would underflow.
+
+At unit temperature an empty segment has log-sum-exp of negative infinity.
+A negative-infinity score masks that entry in log-softmax. An entirely masked row
+has zero weights and zero input gradient. Host NumPy half-precision inputs use
+Parakeet’s float32 conversion and accumulate in float32.
+
+For two levels of CSR offsets, `par.nested_segmented_logsumexp(values, inner, outer)`
+pools values between `inner[outer[i]]` and `inner[outer[i + 1]]`. The forward
+reduction reads both endpoints on device. Automatic differentiation computes the
+softmax-weighted adjoint for each input.
+
 ## Histograms and scatter
 
 ### `par.scatter_add(n, idx, vals, where=None)` {#scatter_add}
@@ -214,7 +233,7 @@ group_max = par.scatter_reduce(n_groups, keys, vals, op="max", where=valid)
 
 ---
 
-## 2D dynamic programming & wavefront recurrences
+## Dynamic programming and wavefront recurrences
 
 ### `par.wavefront(step_fn, shape, init_top, init_left, *, init_corner=None, band=None, track_max=False)` {#wavefront}
 
@@ -225,13 +244,28 @@ neighbors `(i−1, j)`, `(i, j−1)`, and `(i−1, j−1)` and returns the next 
 tuple, or `NamedTuple` state (e.g. 3-state Gotoh affine-gap alignment or custom
 semiring recurrences).
 
-**Dimensionality & generalization:** `par.wavefront` currently handles **2D**
-grids (`len(shape) == 2`) with the 3-neighbor stencil `(top, left, diag)`.
-Mathematically, the exact same schedule generalizes to **3D, 4D, and N-D
-hyperplanes** (`i₀ + i₁ + … + iₖ₋₁ = d`) and arbitrary causal offset cones
-(such as 3D multiple-sequence alignment or 3D/4D Gauss-Seidel PDE sweeps);
-see [Operators & compilation walkthrough](primitives.md#wavefront) and the
-generalization roadmap in [Issue #116](https://github.com/iskandr/parakeet/issues/116).
+For a grid of rank two or higher, use `par.wavefront(step, shape, boundary, offsets=...)`.
+The step receives a tuple of predecessor states and a tuple of coordinates.
+Predecessor number `k` is at `coord - offsets[k]`. Positions outside the
+grid supply the boundary state. The result is the state at the last corner,
+or the boundary when any dimension is empty.
+
+```python
+@par.jit
+def sweep(x):
+    def step(neighbors, coord):
+        a, b, c = neighbors
+        return x[coord] + 0.125 * (a + 2 * b + c)
+    return par.wavefront(step, x.shape, 0.0,
+                         offsets=((2, 0, 0), (0, 1, 0), (1, 0, 2)))
+```
+
+The compiler checks that each offset has a positive dot product with the
+hyperplane normal. For a skewed dependence cone, callers can supply an integer
+`normal=` explicitly. Each hyperplane runs as an independent map. Rolling
+storage holds at most one more plane than the largest predecessor lag.
+Automatic conversion of nested loops and checkpointed differentiation of
+general steps are tracked in [issue #116](https://github.com/iskandr/parakeet/issues/116).
 
 ### `par.batched_wavefront(step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False)` {#batched_wavefront}
 

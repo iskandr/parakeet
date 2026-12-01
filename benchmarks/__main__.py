@@ -92,6 +92,11 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--scale", choices=("default", "suite"), default="suite")
   ap.add_argument("--repeats", type=int, default=None, help="Override timed replicate count")
   ap.add_argument("--threads", type=int, default=int(os.environ.get("PARAKEET_CPU_THREADS", str(os.cpu_count() or 8))))
+  ap.add_argument(
+    "--training-baseline",
+    type=Path,
+    help="Require matching updates, fewer launches and faster A100 steps than same-run tuned JAX, using the specified prior suite bundle",
+  )
   ap.add_argument("--out-dir", default="/tmp/parakeet-benchmarks")
   ap.add_argument(
     "--clean-cache", action="store_true", help="Clear per-stage PARAKEET_CACHE_DIR for cold compile stats"
@@ -103,6 +108,15 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
   selected = _expand_requested(args.benchmarks)
+  if args.training_baseline:
+    if args.device != "cuda" or "nanogpt" not in selected:
+      ap.error("--training-baseline requires the CUDA nanoGPT suite")
+    try:
+      args.training_baseline = json.loads(args.training_baseline.read_text())["stages"]["nanogpt"]
+      if not isinstance(args.training_baseline["configs"], dict):
+        raise ValueError("expected training configurations")
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+      ap.error(f"invalid training baseline: {exc}")
   out = Path(args.out_dir).resolve()
   out.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(dir=out, prefix=".bench-") as tmp:
@@ -255,6 +269,16 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
       label=f"nanogpt_{args.device}",
     )
     if result is not None:
+      if args.training_baseline is not None:
+        from benchmarks.nanogpt_bench import training_failures
+
+        problems = training_failures(result, args.training_baseline)
+        result["training_failures"] = problems
+        write_json(ng_out, result).replace(destination / ng_out.name)
+        if problems:
+          failures[f"nanogpt_{args.device}"] = {**failures.get(f"nanogpt_{args.device}", {}), "training": problems}
+          for problem in problems:
+            print(f"FAILED [training] {problem}", file=sys.stderr, flush=True)
       stages["nanogpt"] = result
 
   if "cuda_compilers" in selected:
@@ -368,13 +392,26 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     if result is not None:
       stages["isovar"] = result
 
-  if "index_networks" in selected:
-    output = out / f"index_networks_{args.device}.json"
+  for suite in (
+    "index_networks",
+    "segmented_normalization",
+    "wavefront_stencils",
+    "dictionary_columns",
+    "packed_sequences",
+    "torch_interop",
+    "labeled_arrays",
+    "columnar_inputs",
+    "local_containers",
+    "atomistic_inputs",
+  ):
+    if suite not in selected:
+      continue
+    output = out / f"{suite}_{args.device}.json"
     result = run_step(
       [
         py,
         "-m",
-        "benchmarks.index_networks",
+        f"benchmarks.{suite}",
         "--device",
         args.device,
         "--threads",
@@ -386,11 +423,11 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
       ],
       output,
       section="workloads",
-      label=f"index_networks_{args.device}",
-      env=_stage_env("index_networks"),
+      label=f"{suite}_{args.device}",
+      env=_stage_env(suite),
     )
     if result is not None:
-      stages["index_networks"] = result
+      stages[suite] = result
 
   bundle = {
     "mode": "gpu" if is_gpu else "cpu",

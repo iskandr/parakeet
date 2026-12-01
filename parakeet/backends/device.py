@@ -352,6 +352,19 @@ class DeviceArray:
       da.ensure_device()
     return da
 
+  def _dlpack_view(self):
+    if self.device != "cuda":
+      raise BufferError("DLPack export requires a CUDA DeviceArray")
+    import cupy as cp
+
+    return cp.ndarray(self.shape, dtype=self.dtype, memptr=self.ensure_device().data, strides=self.strides)
+
+  def __dlpack_device__(self):
+    return self._dlpack_view().__dlpack_device__()
+
+  def __dlpack__(self, stream=None, **kwargs):
+    return self._dlpack_view().__dlpack__(stream=stream, **kwargs)
+
   def __array__(self, dtype=None, copy=None):
     arr = self.sync_host()
     if dtype is not None:

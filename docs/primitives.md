@@ -86,7 +86,7 @@ special arity or ragged variants.
 | [`IndexReduce`](#reduce-and-fold) | Arbitrary N-D, multi-`Fold`, multi-`Carry`, optional `where` | Any `k` buffers / ragged slices | K-tiled, `2×4` register-jammed, L1-strip interchanged, GPU shared-memory & warp-reduced | **Irreducible.** Collapses N-D box to scalar/tuple state in `O(1)` registers |
 | [`IndexScan`](#scan) | 1-D prefix (`n`); nests inside `IndexMap` for N-D axes | Any `k` buffers / ragged slices | 3-stage parallel chunk scan; affine/bilinear loops tiled into chunked GEMMs | **Irreducible.** Linear `0..i` prefix chain |
 | [`IndexScatter`](#scatter) | Arbitrary N-D source `shape`, multi-channel (`+`, `*`, `min`, `max`, `=`), optional `where` | Any `k` buffers / ragged slices | Thread-privatized partial buffers on CPU/GPU when `dest_size` fits budget; sequential fallback otherwise | **Irreducible.** Irregular colliding writes (and exact AD adjoint of gather `x[idx]`) |
-| [`IndexWavefront`](#wavefront) | 2-D `(m, n)` anti-diagonal DP, optional `band`, multi-field state | Any `k` buffers | Parallel along anti-diagonals in `O(m)` rolling rings (not yet 2-D cache-tiled) | **Irreducible class (currently 2-D).** Multi-axis causal DP (`(i-1,j)`, `(i,j-1)`, `(i-1,j-1)`) |
+| [`IndexWavefront`](#wavefront) | 2-D `(m, n)` anti-diagonal DP, optional `band`, multi-field state | Any `k` buffers | Parallel along anti-diagonals in `O(m)` rolling rings (not yet 2-D cache-tiled) | **Irreducible class (N-dimensional).** Multi-axis causal DP (`(i-1,j)`, `(i,j-1)`, `(i-1,j-1)`) |
 | [`IndexExpand`](#expand) | 1-D outer domain `n`, multi-output flat CSR `RaggedArray` | Any `k` buffers; primary producer/consumer of `RaggedArray` | Two-pass parallel count -> prefix sum -> parallel fill | **Irreducible for 1-to-K ragged output.** Variable-length compaction (`flatmap`, 1-clause ragged comprehensions; 2-clause read-to-k-mer comprehensions use an equivalent `IndexMap` + `cumsum` + `IndexMap` expansion) |
 | [`IndexFilter`](#filter-and-expand) | 1-D (`[0, n)`) boolean predicate -> `int64` indices + `count` | Any `k` buffers | Two-pass parallel chunk count + prefix-sum compaction | **`0/1` shortcut of `IndexExpand`.** Kept explicit so `Filter ∘ Filter -> p ∧ q` and `Filter ∘ Reduce -> IndexReduce(where=...)` fire cheaply |
 | [`IndexTile`](#tile) | Arbitrary N-D blocking (`tile_shape` with `None` for untiled axes) + `TileStage` scratch | Any `k` staged operands/prologues, any rank | *Is* the tiling representation (`level = "cache" | "shared" | "register"`) | **Derived locality schedule** over `IndexMap` + `IndexReduce` (carries GPU `SharedTilePlan` / `MonoidalTilePlan` metadata for CUDA/Metal codegen) |
@@ -138,8 +138,7 @@ Parakeet keeps `IndexTile` explicit in the IR for two reasons:
   nothing from tiling.
 * **Irregular data-dependent inner loads:** indirect gathers (`A[idx[i], k]`)
   that break rectangular tile bounds.
-* **2-D wavefront DP (`IndexWavefront`):** currently uses 1-D rolling
-  anti-diagonal rings rather than 2-D cache-blocked diamond tiles.
+* **Wavefront DP (`IndexWavefront`)** uses rolling hyperplanes.
 * **Unrelated sibling reductions inside one `IndexMap`** that do not match a
   monoidal or row-pipeline pattern.
 
@@ -215,9 +214,9 @@ Parakeet keeps `IndexTile` explicit in the IR for two reasons:
 
 ### 7. `IndexWavefront`: anti-diagonal hyperplane recurrences {#wavefront}
 
-* **Dependence & shape:** multi-axis causal recurrence where cell `(i, j)` reads `(i−1, j)`, `(i, j−1)`, and `(i−1, j−1)`. Sweeps anti-diagonals `d = i + j` sequentially while running all cells on each diagonal in parallel in a `3`-slot rolling ring buffer (`O(M)` RAM instead of `O(M · N)`).
-* **Capabilities today:** multi-field tuple / `NamedTuple` states (e.g. 3-state affine-gap Gotoh), custom semirings, diagonal banding (`|i − j| ≤ band`), batched variable-length grids, and `O(√M · N)` checkpointed AD (`par.soft_align`).
-* **N-D generalization ([Issue #116](https://github.com/iskandr/parakeet/issues/116)):** the same geometry extends directly to rank `k ≥ 2` and any causal offset cone `Δ ∈ ℕᵏ \ {0}`, running every `(k − 1)`-D hyperplane `i₀ + … + iₖ₋₁ = d` in parallel with `O(w · ∏_{j>0} Nⱼ)` rolling slices (3D MSA, 3D/4D Gauss-Seidel PDEs).
+* The operator holds the grid shape, coordinate variables, predecessor offsets, schedule normal and scalar state fields. Cells on one hyperplane execute independently.
+* A ring of planes retains the preceding states needed for the next update. Static signed offsets support skewed sweeps. The legacy banded 2D schedule bounds its iteration range on each diagonal.
+
 * **Triggers:** [`par.wavefront`](operators.md#wavefront), [`par.batched_wavefront`](operators.md#batched_wavefront), [`par.soft_align`](operators.md#soft_align).
 
 <figure markdown="span">

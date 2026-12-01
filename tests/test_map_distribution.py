@@ -88,3 +88,83 @@ def test_distributed_maps_cuda_sim(tmp_path):
 @pytest.mark.skipif(par.available_backends().get("cuda") != "ok", reason="CUDA device required")
 def test_distributed_maps_cuda_device():
   _check_cuda()
+
+
+def _check_partial_tiles():
+  from benchmarks.scientific_suite import nbody_comp
+  from examples.algebraic_gallery import cross_entropy_par
+  from parakeet.backends.cuda import CudaDevice
+  from parakeet.transforms import map_distribution
+
+  rng = np.random.default_rng(1631)
+  pos = rng.normal(size=(7, 3)).astype("f")
+  mass = rng.uniform(size=7).astype("f")
+  delta = pos[None, :, :] - pos[:, None, :]
+  radius2 = np.sum(delta**2, axis=-1) + 0.1
+  force = (delta * (mass / (radius2 * np.sqrt(radius2)))[:, :, None]).sum(1)
+  w = rng.normal(size=(3, 11)).astype("f")
+  labels = np.array([0, -1, 2, 3, 4, 6, 5])
+  logits = pos @ w
+  ce = np.mean(np.logaddexp.reduce(logits, axis=1) - logits[np.arange(len(labels)), labels])
+  with pytest.MonkeyPatch.context() as patch, par.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    implement = map_distribution._bounded_distribution
+    patch.setattr(
+      map_distribution, "_bounded_distribution", lambda *args, **kwargs: implement(*args[:-1], 80, **kwargs)
+    )
+    for fn, args, expected in [
+      (cross_entropy_par, (pos, w, labels), ce),
+      (nbody_comp, (pos, mass, np.float32(0.1)), force),
+    ]:
+      before = CudaDevice.get().launches
+      result = fn(*args)
+      np.testing.assert_allclose(result, expected, rtol=2e-4, atol=1e-5)
+      assert CudaDevice.get().launches - before >= 2
+    labels[-1] = w.shape[1]
+    with pytest.raises(IndexError):
+      cross_entropy_par(pos, w, labels)
+    assert nbody_comp(pos[:0], mass[:0], np.float32(0.1)).shape == (0, 3)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires a POSIX C++ toolchain")
+def test_bounded_workspace_and_data_dependent_checks(tmp_path):
+  from tests.test_backends import run_script
+
+  proc = run_script(
+    tmp_path,
+    "from tests.test_map_distribution import _check_partial_tiles\n_check_partial_tiles()",
+    PARAKEET_CUDA_SIMULATE="1",
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _check_private_recurrence_workspace():
+  from benchmarks.diverse_suite import numpy_viterbi
+  from benchmarks.graph_sequence_gpu import _numpy_dtw
+  from examples.diverse_algorithms import dtw_batch_par, viterbi_batch_par
+  from parakeet.backends.cuda import CudaDevice
+
+  rng = np.random.default_rng(176)
+  dtw = rng.normal(size=(5, 7)), rng.normal(size=(5, 7))
+  hmm = rng.normal(size=3), rng.normal(size=(3, 3)), rng.normal(size=(5, 7, 3))
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
+    for fn, args, expected in [
+      (dtw_batch_par, dtw, (_numpy_dtw(*dtw),)),
+      (viterbi_batch_par, hmm, numpy_viterbi(*hmm)),
+    ]:
+      before = CudaDevice.get().launches
+      value = fn(*args)
+      assert CudaDevice.get().launches > before
+      for actual, ref in zip(value if isinstance(value, tuple) else (value,), expected, strict=True):
+        np.testing.assert_allclose(actual, ref, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires a POSIX C++ toolchain")
+def test_private_recurrence_workspace(tmp_path):
+  from tests.test_backends import run_script
+
+  proc = run_script(
+    tmp_path,
+    "from tests.test_map_distribution import _check_private_recurrence_workspace\n_check_private_recurrence_workspace()",
+    PARAKEET_CUDA_SIMULATE="1",
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -430,80 +430,173 @@ def segmented_scan(el, op, ragged, *, exclusive=False, init=None):
 # ---------------------------------------------------------------------------
 
 
-@libfunction("segmented_softmax")
-def segmented_softmax(el, ragged):
-  """Numerically stable per-segment softmax over a :class:`RaggedArray`."""
-  r = _require_ragged(el, ragged, "segmented_softmax")
-  vals = r.values
+def _segment_bounds(el, offsets, row, inner=None):
+  start = el.tmp(cast(el.elem(offsets, (row,)), I), "start")
+  stop = el.tmp(cast(el.elem(offsets, (iadd(row, ONE),)), I), "stop")
+  if inner is not None:
+    start = el.tmp(cast(el.elem(inner, (start,)), I), "inner_start")
+    stop = el.tmp(cast(el.elem(inner, (stop,)), I), "inner_stop")
+  return start, stop
+
+
+def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=None):
+  """Online max and scaled mass for each segment and trailing coordinate."""
   if not isinstance(vals, ArrayVal) or vals.rank < 1:
-    raise el.error(TypeInferenceError, f"segmented_softmax() expects array values, got {describe(vals)}")
+    raise el.error(TypeInferenceError, "segmented normalization expects array values of rank >= 1")
   if vals.elt.kind != "f":
     vals = el.cast_array(vals, Float32)
-  vals = el.as_concrete(vals)
-  offsets = check_ragged_offsets(el, r.offsets, vals.shape[0])
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   elt = vals.elt
   trailing = vals.shape[1:]
-
   tape = el.tape
-  record_ad = tape is not None and not tape.muted and tape.is_active(el, vals)
-  out = el.alloc_array(elt, vals.shape, zero=True, label="seg_sm")
+  active = tape is not None and not tape.muted and tape.is_active(el, vals)
+  if active:
+    vals = el.as_concrete(vals)
+  dense = el.alloc_array(elt, (n_seg, *trailing), label="seg_lse") if mode == "lse" else None
+  logp = el.alloc_array(elt, vals.shape, zero=True, label="seg_logp") if mode == "log_softmax" else None
+  weights = (
+    el.alloc_array(elt, vals.shape, zero=True, label="seg_p") if with_weights or active or mode == "softmax" else None
+  )
+  zero, one = Const(0.0, elt), Const(1.0, elt)
+  neg_inf = Const(-math.inf, elt)
 
-  def run_seg(idx):
-    b = idx[0]
-    t_idx = idx[1:]
-    s = el.tmp(cast(el.elem(offsets, (b,)), I), "s")
-    e = el.tmp(cast(el.elem(offsets, (iadd(b, ONE),)), I), "e")
-    then_blk: list = []
-    neg_inf_c = Const(-math.inf, elt)
-    zero_c = Const(0.0, elt)
-    with el.in_block(then_blk):
-      # Online (m, l) pass (guarded against -inf - (-inf) -> NaN)
-      m = Var("m", elt)
-      l_sum = Var("l", elt)
-      el.mutables.update((m.uid, l_sum.uid))
-      el.emit(Assign(m, neg_inf_c))
-      el.emit(Assign(l_sum, zero_c))
-      k1 = Var("k1", I)
-      el.nonneg.add(k1.uid)
-      sc1 = el.new_scope("loop")
-      b1: list = []
-      with el.in_block(b1, sc1, loop=True):
-        xk = el.tmp(el.elem(vals, (k1, *t_idx)), "x")
-        m_new = el.tmp(ops.prim("max", (m, xk), elt), "mn")
-        scale_old = ops.select(
-          cmp("gt", m, neg_inf_c), ops.prim("exp", (ops.prim("sub", (m, m_new), elt),), elt), zero_c
-        )
-        term = ops.select(cmp("gt", xk, neg_inf_c), ops.prim("exp", (ops.prim("sub", (xk, m_new), elt),), elt), zero_c)
-        el.emit(Assign(l_sum, ops.prim("add", (ops.prim("mul", (l_sum, scale_old), elt), term), elt)))
-        el.emit(Assign(m, m_new))
-      el.emit(ForRange(k1, s, e, ONE, b1, sc1))
-      inv_l = el.tmp(
-        ops.select(cmp("gt", l_sum, zero_c), ops.prim("div", (Const(1.0, elt), l_sum), elt), zero_c), "inv_l"
-      )
-      k2 = Var("k2", I)
-      el.nonneg.add(k2.uid)
-      sc2 = el.new_scope("loop")
-      b2: list = []
-      with el.in_block(b2, sc2, loop=True):
-        xk = el.tmp(el.elem(vals, (k2, *t_idx)), "x")
-        num = ops.select(cmp("gt", xk, neg_inf_c), ops.prim("exp", (ops.prim("sub", (xk, m), elt),), elt), zero_c)
-        p = ops.prim("mul", (num, inv_l), elt)
-        el.emit(Store(out.buf, el.index_expr(out, (k2, *t_idx)), p))
-      el.emit(ForRange(k2, s, e, ONE, b2, sc2))
-    el.emit(If(cmp("lt", s, e), then_blk, []))
+  def mass(x, maximum):
+    # Equal infinities form tied maxima. Negative infinity is a masked entry.
+    return ops.select(
+      cmp("eq", x, neg_inf),
+      zero,
+      ops.select(cmp("eq", x, maximum), one, ops.prim("exp", (ops.prim("sub", (x, maximum), elt),), elt)),
+    )
 
-  saved_tape = el.tape
-  if record_ad:
-    el.tape = None
+  def run(idx):
+    start, stop = _segment_bounds(el, offsets, idx[0], inner)
+    tail = idx[1:]
+    maximum, total = Var("maximum", elt), Var("mass", elt)
+    el.mutables.update((maximum.uid, total.uid))
+    el.emit(Assign(maximum, neg_inf))
+    el.emit(Assign(total, zero))
+
+    def accumulate(k):
+      x = el.tmp(el.elem(vals, (k, *tail)), "score")
+      new = el.tmp(ops.prim("max", (maximum, x), elt), "new_max")
+      el.emit(Assign(total, ops.prim("add", (ops.prim("mul", (total, mass(maximum, new)), elt), mass(x, new)), elt)))
+      el.emit(Assign(maximum, new))
+
+    el.for_range(start, stop, accumulate)
+    log_mass = el.tmp(ops.prim("log", (total,), elt), "log_mass") if dense is not None or logp is not None else None
+    if dense is not None:
+      el.emit(Store(dense.buf, el.index_expr(dense, idx), ops.prim("add", (maximum, log_mass), elt)))
+    if weights is not None or logp is not None:
+
+      def normalize(k):
+        at = (k, *tail)
+        x = el.tmp(el.elem(vals, at), "score")
+        if weights is not None:
+          val = ops.select(cmp("eq", total, zero), zero, ops.prim("div", (mass(x, maximum), total), elt))
+          el.emit(Store(weights.buf, el.index_expr(weights, at), val))
+        if logp is not None:
+          shift = ops.select(cmp("eq", x, maximum), zero, ops.prim("sub", (x, maximum), elt))
+          val = ops.select(cmp("eq", total, zero), neg_inf, ops.prim("sub", (shift, log_mass), elt))
+          el.emit(Store(logp.buf, el.index_expr(logp, at), val))
+
+      el.for_range(start, stop, normalize)
+
   try:
-    el.index_map((n_seg, *trailing), run_seg, ordered=False)
+    if active:
+      el.tape = None
+    el.index_map((n_seg, *trailing), run, ordered=False)
   finally:
-    el.tape = saved_tape
+    el.tape = tape
+  if active:
+    if dense is not None:
+      _record_ad_node(tape, el, "segmented_logsumexp", [vals], dense, (offsets, inner, weights, "lse"))
+    if logp is not None:
+      _record_ad_node(tape, el, "segmented_log_softmax", [vals], logp, (offsets, inner, weights, "log_softmax"))
+    if mode == "softmax" or with_weights:
+      _record_ad_node(tape, el, "segmented_softmax", [vals], weights, (offsets, weights))
+  return dense, weights, logp
 
-  if record_ad:
-    _record_ad_node(tape, el, "segmented_softmax", [vals], out, (offsets, out))
-  return RaggedArray(out, offsets)
+
+@libfunction("segmented_softmax")
+def segmented_softmax(el, ragged):
+  """Numerically stable per-segment softmax over a RaggedArray."""
+  r = _require_ragged(el, ragged, "segmented_softmax")
+  offsets = check_ragged_offsets(el, r.offsets, _leading_dim(el, r.values))
+  _, p, _ = _normalize_segments(el, r.values, offsets, "softmax")
+  return RaggedArray(p, offsets)
+
+
+@libfunction("segmented_logsumexp")
+def segmented_logsumexp(el, ragged, beta=1.0, *, return_weights=False):
+  """Compute log(sum(exp(beta * values))) / beta per CSR segment."""
+  r = _require_ragged(el, ragged, "segmented_logsumexp")
+  offsets = check_ragged_offsets(el, r.offsets, _leading_dim(el, r.values))
+  flag = return_weights if isinstance(return_weights, bool) else el.static_bool(return_weights, "return_weights")
+  beta = Const(float(beta), Float32) if isinstance(beta, (int, float)) else el.as_scalar(beta, "beta")
+  el.check(cmp("ne", beta, Const(0, beta.type)), "ValueError", "segmented_logsumexp requires nonzero beta")
+  scaled = r.values if isinstance(beta, Const) and beta.value == 1 else el.apply_ufunc(prims.multiply, [r.values, beta])
+  lse, p, _ = _normalize_segments(el, scaled, offsets, "lse", with_weights=flag)
+  result = lse if isinstance(beta, Const) and beta.value == 1 else el.apply_ufunc(prims.divide, [lse, beta])
+  return (result, RaggedArray(p, offsets)) if flag else result
+
+
+@libfunction("segmented_log_softmax")
+def segmented_log_softmax(el, ragged):
+  """Compute per-segment log probabilities directly in log space."""
+  r = _require_ragged(el, ragged, "segmented_log_softmax")
+  offsets = check_ragged_offsets(el, r.offsets, _leading_dim(el, r.values))
+  _, _, logp = _normalize_segments(el, r.values, offsets, "log_softmax")
+  return RaggedArray(logp, offsets)
+
+
+@libfunction("nested_segmented_logsumexp")
+def nested_segmented_logsumexp(el, values, inner_offsets, outer_offsets):
+  """Pool two CSR levels by composing their endpoints in the reduction kernel."""
+  vals = el.as_array(values, "values")
+  inner = check_ragged_offsets(el, inner_offsets, vals.shape[0])
+  outer = check_ragged_offsets(el, outer_offsets, isub(inner.shape[0], ONE))
+  return _normalize_segments(el, vals, outer, "lse", inner=inner)[0]
+
+
+def _segmented_log_vjp(tape, el, node, g):
+  (vals,) = node.inputs
+  offsets, inner, p, mode = node.info
+  tape.stale(el, node, vals)
+  g = el.as_concrete(g)
+  elt = vals.elt
+  out = el.alloc_array(elt, vals.shape, zero=True, label="d_seg_log")
+
+  def backward(idx):
+    start, stop = _segment_bounds(el, offsets, idx[0], inner)
+    if mode == "log_softmax":
+      total = Var("sum_g", elt)
+      el.mutables.add(total.uid)
+      el.emit(Assign(total, Const(0.0, elt)))
+
+      def add(k):
+        at = (k, *idx[1:])
+        # A negative-infinity score is an explicit mask. Its log probability
+        # is constant, even when every score in the segment is masked.
+        masked = cmp("eq", el.elem(vals, at), Const(-math.inf, elt))
+        v = ops.select(masked, Const(0.0, elt), cast(el.elem(g, at), elt))
+        el.emit(Assign(total, ops.prim("add", (total, v), elt)))
+
+      el.for_range(start, stop, add)
+
+    def scatter(k):
+      at = (k, *idx[1:])
+      weight = el.elem(p, at)
+      if mode == "log_softmax":
+        diff = ops.prim("sub", (cast(el.elem(g, at), elt), ops.prim("mul", (weight, total), elt)), elt)
+        grad = ops.select(cmp("eq", el.elem(vals, at), Const(-math.inf, elt)), Const(0.0, elt), diff)
+      else:
+        grad = ops.prim("mul", (weight, cast(el.elem(g, idx), elt)), elt)
+      el.emit(Store(out.buf, el.index_expr(out, at), grad))
+
+    el.for_range(start, stop, scatter)
+
+  el.index_map((isub(offsets.shape[0], ONE), *vals.shape[1:]), backward, ordered=False)
+  tape.add(el, vals, out)
 
 
 def _segmented_softmax_vjp(tape, el, node, g: ArrayVal) -> None:

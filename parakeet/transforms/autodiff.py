@@ -143,9 +143,9 @@ def observe(el, stmt) -> None:
             el.ad_bufs.add(st.buf.uid)
             el.tainted_bufs.setdefault(st.buf.uid, _info(el, "a scan"))
     elif isinstance(s, IndexWavefront):
-      active_wf = any(depends(el, e) for e in (*s.init_top, *s.init_left, *s.init_corner, *s.next_vals)) or any(
-        depends(el, e) for st in walk_stmts(s.body) for e in stmt_exprs(st)
-      )
+      active_wf = any(
+        depends(el, e) for e in (*s.initial, *(e for fields in s.boundaries for e in fields), *s.next_vals)
+      ) or any(depends(el, e) for st in walk_stmts(s.body) for e in stmt_exprs(st))
       if active_wf:
         for rv in (*s.results, *((s.max_val,) if s.max_val is not None else ())):
           if is_float(rv):
@@ -1837,6 +1837,12 @@ def _segmented_reduce_ad(tape: Tape, el, node: Node, g) -> None:
   _segmented_reduce_vjp(tape, el, node, g)
 
 
+def _segmented_log_ad(tape: Tape, el, node: Node, g) -> None:
+  from ..lib.ragged_lib import _segmented_log_vjp
+
+  _segmented_log_vjp(tape, el, node, g)
+
+
 def _segmented_softmax_ad(tape: Tape, el, node: Node, g) -> None:
   from ..lib.ragged_lib import _segmented_softmax_vjp
 
@@ -1910,6 +1916,8 @@ _BACKWARD = {
   "algebraic_vjp": _algebraic_vjp,
   "segmented_reduce": _segmented_reduce_ad,
   "segmented_softmax": _segmented_softmax_ad,
+  "segmented_log_softmax": _segmented_log_ad,
+  "segmented_logsumexp": _segmented_log_ad,
   "varlen_flash_attention": _varlen_flash_attention_ad,
   "block_sparse_attention": _block_sparse_attention_ad,
   "soft_align": _soft_align_ad,
@@ -1943,6 +1951,14 @@ def _wrt_leaf(el, tape: Tape, v, what: str, *, in_record: bool = False):
     vals_in, vals_holder = _wrt_leaf(el, tape, v.values, what, in_record=True)
     return RaggedArray(vals_in, v.offsets), RaggedArray(vals_holder, _StaticLeaf(v.offsets))
   if record := record_type(v):
+    active = getattr(record.cls, "__parakeet_ad_fields__", None)
+    if active is not None:
+      fields = record.values(v)
+      parts = [
+        _wrt_leaf(el, tape, value, what, in_record=True) if name in active else (value, _StaticLeaf(value))
+        for name, value in zip(record.names, fields, strict=True)
+      ]
+      return record.build(a for a, _ in parts), record.build(h for _, h in parts)
     values, holders = _wrt_leaf(el, tape, record.values(v), what, in_record=True)
     return record.build(values), record.build(holders)
   if isinstance(v, tuple):

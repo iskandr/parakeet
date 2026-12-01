@@ -4,6 +4,69 @@
 
 CUDA can tile sibling reductions that share a scalar factor over a virtual concatenation of their output axes. Each interval reads its own operand and writes directly to its destination.
 
+Independent Adam updates share a launch across parameter-tree leaves. The compiler fuses backward elementwise work with reductions and can use cuBLAS for eligible affine contractions. Bound calls specialize fixed shapes and integer operands. Strided subspaces with affine reshapes preserve their layout during reverse differentiation.
+
+## 1.28.16
+
+- Adapt ASE and Biotite coordinate and annotation arrays, RDKit molecules and fingerprints, and homogeneous PyG graphs at the JIT boundary. Compile supported pure-Python container methods against the array record.
+- Construct directed periodic neighbor lists with integer image shifts and differentiate a pair energy over a fixed neighbor list. Benchmark neighbor construction, forces, equivariant vectors, message aggregation and fingerprint similarity on CPU and CUDA.
+
+## 1.28.15
+
+- Preserve native datetime coordinates through xarray selection, named reductions and gradients. Added descending and partial ISO ranges, nearest lookup, cumulative sums, argmin/argmax and joint multi-axis coarsening.
+
+## 1.28.14
+
+- Compile local integer, tuple and byte-slice sets and write-then-read posting indexes. Preserve independent live CUDA buffers across host library calls.
+
+## 1.28.13
+
+- Added native compressed sparse and AnnData inputs, normalized Arrow alignment batches and pysam snapshots. Compiled operations include sparse products, row normalization, coverage and pileup.
+
+## 1.28.12
+
+- Added native eager xarray inputs, named-axis arithmetic and reductions, positional and coordinate selection, rolling and coarsened statistics, and metadata-preserving gradients.
+
+## 1.28.11
+
+- Added a first-order PyTorch autograd bridge for pure Parakeet functions, including compiled multi-output pullbacks and public DLPack exchange on CUDA.
+
+## 1.28.10
+
+PyTorch inference functions can pass dense CPU and CUDA tensors directly to the JIT. The optional adapter preserves tensor results, named operation arguments and the active PyTorch CUDA stream.
+
+## 1.28.9
+
+Compiled code can index sub-byte buffers, compare alphabet-tagged symbols, and consume dense or ragged token IDs. Raw string batches share a ragged representation across row lengths. Multi-output maps discover rectangular output dimensions at runtime when necessary.
+
+## 1.28.8
+
+Integer dictionary columns retain their ordered domains and row validity at the JIT boundary. Arrow arrays and pandas categoricals support compiled label comparison, round trips and chunked input.
+
+## 1.28.7
+
+- Generalized wavefront hyperplanes and rolling storage to static causal stencils of arbitrary rank.
+
+## 1.28.6
+
+Private mutable workspace in independent GPU lanes can be tiled across batches, including traceback tables. PageRank, dynamic time warping and HMM Viterbi now have matched A100 and CPU benchmarks with independent graph, path and score checks.
+
+## 1.28.5
+
+Explicit wrappers publish supported and unsupported operation inventories. Pandas nullable imports use public extension-array APIs, and CI exercises the same wrapper contracts against two generations of upstream dependencies.
+
+## 1.28.4
+
+GPU map distribution can retain lane-dependent checks and tile private intermediates to a bounded workspace. This extends CUDA coverage to mapped cross-entropy and the N-body comprehension.
+
+## 1.28.3
+
+Ragged values now support temperature-scaled segmented log-sum-exp, optional weights, and log-softmax with differentiated reductions. Nested pooling composes CSR offsets directly in the kernel.
+
+## 1.28.2
+
+The compiler can move an independent pointwise recurrence into an outer lane map. Each lane retains its iterative state in registers, including when the initial state is a strided input view.
+
 ## 1.28.1
 
 The nanoGPT suite checks the first training gradient and Adam parameter change against eager PyTorch for every parameter leaf, on the same inputs and device. Timings synchronize the full JAX result.

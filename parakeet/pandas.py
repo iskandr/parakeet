@@ -36,6 +36,7 @@ import numpy as np
 
 from . import arrow as _arrow
 from .arrow import MaskedArray, Table
+from .encoded import EncodedArray
 from .index import FrozenHashTable
 from .lib.adverbs import imap as _pimap
 from .lib.adverbs import map as _pmap
@@ -60,7 +61,7 @@ SUPPORTED_OPERATIONS: dict[str, str] = {
   "DataFrame column & row ops": "df['col'], df.col, df[['a', 'b']], df[mask], df['new'] = expr, df.loc[...], df.iloc[...], shape, copy(), head(), tail(), select(), assign(k=val_or_fn), pipe(), apply(axis=0|1), describe(), corr(), reset_index(), drop(), drop_duplicates(), rename(), dropna(), fillna(), sort_values(), nlargest(), nsmallest(), len(df), 'col' in df, iter(df)",
   "DataFrame GroupBy aggregations": "df.groupby(key_or_keys, n_groups=None, as_index=True) (numeric or string keys, single or multi-key) with sum()/mean()/min()/max()/prod()/count()/size()/var()/std()/first()/last()/nunique()/agg()/transform()/apply(); pivot_table()",
   "Joins & concatenation": "df.merge(right, on=..., how='left'|'inner') & pd.merge(...) (numeric or string keys), merge_asof(left, right, on=...), df.join_lookup(key_col, index, default=0), pd.concat(objs)",
-  "pandas / Arrow interop": "Direct pd.DataFrame/pd.Series args & pd.* module calls in @par.jit, from_pandas(), to_pandas(), __arrow_c_array__, __arrow_c_stream__",
+  "pandas / Arrow interop": "Direct pd.Categorical/pd.DataFrame/pd.Series args & pd.* module calls in @par.jit, from_pandas(), to_pandas(), __arrow_c_array__, __arrow_c_stream__",
 }
 
 UNSUPPORTED_OPERATIONS: dict[str, str] = {
@@ -956,6 +957,8 @@ class Series:
     return self[start if start > 0 else 0 :]
 
   def isna(self):
+    if isinstance(self.values, EncodedArray):
+      return Series(self.values.isna(), self.name)
     if isinstance(self.values, MaskedArray):
       return Series(self.values.isna(), self.name)
     if isinstance(self.values, RaggedArray):
@@ -968,6 +971,8 @@ class Series:
     return self.isna()
 
   def notna(self):
+    if isinstance(self.values, EncodedArray):
+      return Series(np.logical_not(self.values.isna()), self.name)
     if isinstance(self.values, MaskedArray):
       return Series(self.values.notna(), self.name)
     if isinstance(self.values, RaggedArray):
@@ -2805,24 +2810,54 @@ def _is_missing_scalar(item: Any) -> bool:
   return type(item).__name__ == "NAType"
 
 
-def _import_pandas_column(col: Any) -> np.ndarray | MaskedArray | RaggedArray:
+def _import_pandas_column(col: Any) -> np.ndarray | MaskedArray | RaggedArray | EncodedArray:
   """Import a single pandas 2.x or 3+ Series / column with zero-copy Arrow when available."""
+  dtype = getattr(col, "dtype", None)
+  if type(dtype).__name__ == "CategoricalDtype":
+    categorical = getattr(col, "array", col)
+    codes = np.asarray(categorical.codes)
+    domain = _import_pandas_column(np.asarray(categorical.categories))
+    if isinstance(domain, RaggedArray):
+      if len(categorical.categories) and all(isinstance(v, bytes) for v in categorical.categories):
+        value_format = "Z"
+      elif all(isinstance(v, str) for v in categorical.categories):
+        value_format = "U"
+      else:
+        raise TypeError("mixed binary and UTF-8 categorical labels require explicit conversion")
+    elif isinstance(domain, np.ndarray) and domain.dtype in _arrow.DTYPE_TO_ARROW:
+      value_format = _arrow.DTYPE_TO_ARROW[domain.dtype].decode("ascii")
+    else:
+      raise TypeError("categorical labels must be numeric, UTF-8 or binary")
+    valid = codes >= 0
+    return EncodedArray(codes, domain, None if valid.all() else valid, value_format, bool(categorical.ordered))
   if hasattr(col, "__arrow_c_array__"):
     return _arrow.from_arrow(col)
+  dtype = getattr(col, "dtype", None)
+  if isinstance(dtype, np.dtype) and dtype.kind in "biuf":
+    return np.asarray(col)
   ext = getattr(col, "array", None)
   if ext is not None:
     if hasattr(ext, "__arrow_c_array__"):
       return _arrow.from_arrow(ext)
-    # pandas 2.x ArrowExtensionArray / ArrowStringArray expose _pa_array (avoiding _data FutureWarning)
-    pa_arr = getattr(ext, "_pa_array", None)
-    if pa_arr is not None and (hasattr(pa_arr, "__arrow_c_array__") or hasattr(pa_arr, "__arrow_c_stream__")):
-      return _arrow.from_arrow(pa_arr)
-    # pandas 2.x nullable BaseMaskedArray (IntegerArray, FloatingArray, BooleanArray)
-    if hasattr(ext, "_mask") and hasattr(ext, "_data"):
-      data = np.asarray(ext._data)
-      valid = ~np.asarray(ext._mask, dtype=np.bool_)
-      if data.dtype.kind in "biuf":
-        return MaskedArray(data, valid) if not bool(valid.all()) else data
+    # ExtensionArray exposes this public conversion even on pandas versions
+    # predating direct Arrow PyCapsules. A missing optional bridge can use
+    # pandas' public nullable-array conversion below.
+    to_arrow = getattr(ext, "__arrow_array__", None)
+    if to_arrow is not None:
+      try:
+        column = to_arrow()
+      except ImportError as error:
+        if error.name != "pyarrow":
+          raise
+      else:
+        return _arrow.from_arrow(column)
+    dtype = getattr(getattr(ext, "dtype", None), "numpy_dtype", None)
+    if dtype is not None and np.dtype(dtype).kind in "biuf":
+      valid = ~np.asarray(ext.isna(), dtype=np.bool_)
+      if valid.all():
+        return ext.to_numpy(dtype=dtype, copy=False)
+      data = ext.to_numpy(dtype=dtype, na_value=0)
+      return MaskedArray(data, valid)
   arr = np.asarray(col)
   if arr.dtype.kind in "biuf":
     return arr
@@ -2865,6 +2900,13 @@ def from_pandas(obj: Any) -> Series | DataFrame:
     return obj
   if isinstance(obj, Table):
     return DataFrame(obj)
+  # pandas' Arrow exporter can normalize distinct Python str and bytes
+  # categories to the same binary label. Inspect categorical domains while
+  # their original label types and ordering are still available.
+  if type(getattr(obj, "dtype", None)).__name__ == "CategoricalDtype":
+    return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""))
+  if hasattr(obj, "columns") and any(type(dt).__name__ == "CategoricalDtype" for dt in obj.dtypes):
+    return DataFrame(Table({str(c): _import_pandas_column(obj[c]) for c in obj.columns}))
   if hasattr(obj, "__arrow_c_stream__") or hasattr(obj, "__arrow_c_array__"):
     imported = _arrow.from_arrow(obj)
     if isinstance(imported, Table):
@@ -2880,6 +2922,16 @@ def from_pandas(obj: Any) -> Series | DataFrame:
 
 
 def _col_to_pandas_values(v: Any):
+  if isinstance(v, EncodedArray):
+    import pandas as pd
+
+    if isinstance(v.domain, RaggedArray):
+      values = [bytes(v.domain[i]) for i in range(len(v.domain))]
+      categories = [s.decode("utf-8") for s in values] if v.value_format in ("u", "U") else values
+    else:
+      categories = v.domain
+    codes = v.codes if v.valid is None else np.where(v.valid, v.codes.astype(np.int64), -1)
+    return pd.Categorical.from_codes(codes, categories=categories, ordered=v.ordered)
   if isinstance(v, MaskedArray):
     valid = np.asarray(v.valid, dtype=bool)
     if isinstance(v.data, RaggedArray):

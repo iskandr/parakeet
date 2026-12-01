@@ -337,6 +337,15 @@ API_BASELINE: dict[str, str] = {
 }
 
 
+SUPPORTED_OPERATIONS = {
+  "special": sorted(_SPECIAL_FUNCS),
+  "linalg": list(_LINALG_NAMES),
+  "spatial.distance": ["cdist", "pdist"],
+  "signal": ["lfilter"],
+}
+UNSUPPORTED_OPERATIONS = UNSUPPORTED_SUBMODULES
+
+
 def api_info() -> dict[str, str]:
   """Return the SciPy API baseline and compatibility contract."""
   return dict(API_BASELINE)
@@ -344,12 +353,7 @@ def api_info() -> dict[str, str]:
 
 def supported() -> dict[str, list[str]]:
   """Return every compiled SciPy function grouped by submodule."""
-  return {
-    "special": sorted(_SPECIAL_FUNCS),
-    "linalg": list(_LINALG_NAMES),
-    "spatial.distance": ["cdist", "pdist"],
-    "signal": ["lfilter"],
-  }
+  return {group: list(names) for group, names in SUPPORTED_OPERATIONS.items()}
 
 
 def unsupported_submodules() -> dict[str, str]:
@@ -359,6 +363,8 @@ def unsupported_submodules() -> dict[str, str]:
 
 __all__ = [
   "API_BASELINE",
+  "SUPPORTED_OPERATIONS",
+  "UNSUPPORTED_OPERATIONS",
   "UNSUPPORTED_SUBMODULES",
   "api_info",
   "linalg",

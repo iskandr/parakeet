@@ -102,6 +102,8 @@ class ArrayMixin:
 
   def record_store(self, arr: ArrayVal) -> None:
     roots = self.get_roots(arr)
+    if roots and self.frozen_posting_roots.intersection(roots):
+      raise self.error(UnsupportedError, "mutating an aliased defaultdict bucket is unsupported")
     self.stores.append(roots)
     if roots is None:
       self.writes_unknown = True

@@ -349,19 +349,32 @@ def verify(fn: Function, phase: str = "") -> Function:
         for buf, _ in s.values:
           visible.add(buf.uid)
       elif isinstance(s, IndexWavefront):
-        if not _is_int(s.m.type) or not _is_int(s.n.type):
-          _fail(fn, phase, "IndexWavefront dimensions must be integers")
-        check_expr(s.m, visible, "IndexWavefront m")
-        check_expr(s.n, visible, "IndexWavefront n")
+        rank = len(s.shape)
+        if rank < 2 or len(s.coords) != rank or not all(_is_int(d.type) for d in s.shape):
+          _fail(fn, phase, "IndexWavefront needs matching integer dimensions and coordinates")
+        if (
+          len(s.normal) != rank
+          or not s.offsets
+          or any(len(delta) != rank or sum(a * b for a, b in zip(s.normal, delta)) <= 0 for delta in s.offsets)
+        ):
+          _fail(fn, phase, "IndexWavefront predecessor offsets must precede the current hyperplane")
+        if len(s.predecessors) != len(s.offsets) or len(s.boundaries) != len(s.offsets):
+          _fail(fn, phase, "IndexWavefront must have a predecessor and boundary per offset")
+        fields = len(s.results)
+        if any(len(group) != fields for group in (*s.predecessors, *s.boundaries, s.next_vals, s.initial)):
+          _fail(fn, phase, "IndexWavefront state field counts differ")
+        for d in s.shape:
+          check_expr(d, visible, "IndexWavefront dimension")
         if s.band is not None:
           if not _is_int(s.band.type):
             _fail(fn, phase, "IndexWavefront band must be integer")
           check_expr(s.band, visible, "IndexWavefront band")
-        for e in (*s.init_top, *s.init_left, *s.init_corner):
+        for e in (*s.initial, *(e for fields in s.boundaries for e in fields)):
           check_expr(e, visible, "IndexWavefront init")
         check_scope(s.scope)
         body_vis = set(visible)
-        body_vis.update(v.uid for v in (s.i_var, s.j_var, *s.top_vars, *s.left_vars, *s.diag_vars))
+        body_vis.update(v.uid for v in s.coords)
+        body_vis.update(v.uid for fields in s.predecessors for v in fields)
         check_block(s.body, body_vis)
         for e in s.next_vals:
           check_expr(e, body_vis, "IndexWavefront next_val")

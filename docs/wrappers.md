@@ -25,6 +25,21 @@ ecosystem API using Parakeet's general compile-time records and
 
 ---
 
+### New methods in upstream libraries
+
+A record-backed Python class keeps its methods. When a new method has available
+Python source and composes supported operations, the frontend can inline it.
+Unsupported calls still produce a compile-time diagnostic. Converting an object
+to a wrapper record changes method lookup to that record's type. For example,
+a new pandas method becomes available through the DataFrame wrapper when its
+semantics are implemented there. A pure helper passed to `frame.pipe(fn)` can
+already compose existing DataFrame operations in a compiled call.
+
+Each explicit wrapper publishes `API_BASELINE`, `SUPPORTED_OPERATIONS`, and
+`UNSUPPORTED_OPERATIONS`. The interop CI matrix compares these contracts with
+pandas 2.2 on NumPy 2.0 and pandas 3.x on NumPy 2.x, including Arrow and SciPy
+operations in both environments.
+
 ## How Parakeet tracks upstream library versions {#api-versioning}
 
 External libraries change parameter names, defaults, and internal layouts across
@@ -39,7 +54,7 @@ machinery:
      PyCapsule protocol (`__arrow_c_array__` / `__arrow_c_stream__`), never
      PyArrow C++ headers or pandas `BlockManager` internals.
    * Boundary adapters use capability checks (`hasattr(obj, "__arrow_c_stream__")`,
-     `hasattr(ext, "_mask")`, `hasattr(pd.DataFrame, "from_arrow")`) rather than
+     public ExtensionArray `__arrow_array__`, `isna()`, and `to_numpy()`, `hasattr(pd.DataFrame, "from_arrow")`) rather than
      brittle version-string comparisons.
 2. **One canonical contract per wrapper (`api_info()`):**
    * Every wrapper module exposes `API_BASELINE` and `api_info()` stating its
@@ -276,3 +291,38 @@ Inspect live via `par.pandas.api_info()`, `par.pandas.supported()`, and
 ---
 
 **See also:** [Porting code to Parakeet](porting.md) · [Supported functions](supported.md) · [Tabular / pandas benchmarks](release-benchmarks.md#tabular-pandas-and-idiomatic-python-styles) · [Python subset, types & OOP](language.md)
+
+### Dictionary columns
+
+An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as `column == "silver"` match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.
+
+For a small fixed UTF-8 dictionary, calling `column.static_strings()` on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.
+
+### PyTorch inference
+
+A function that accepts dense PyTorch tensors can use `@par.jit` directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.
+
+The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or `torch.no_grad()` for this inference boundary.
+
+[PyTorch DLPack interoperability](https://docs.pytorch.org/docs/stable/dlpack.html)
+
+### PyTorch autograd
+
+Decorate a pure array function with `@par.torch_op` to use it inside a PyTorch model. The body uses Parakeet or NumPy operations. PyTorch controls the outer loss and optimizer. Parakeet compiles the forward function and its vector-Jacobian product. Integer index tensors can accompany differentiable inputs.
+
+```python
+@par.torch_op
+def weighted_gate(x, row_ids, weight):
+    return np.tanh(x[row_ids] * weight)
+
+loss = weighted_gate(x, row_ids, weight).sum()
+loss.backward()
+```
+
+The bridge takes positional tensors on one CPU or CUDA device and returns a tensor or a flat tuple of tensors. It implements first-order gradients. Under autocast, half and bfloat16 arguments compute in float32. The CUDA path exchanges storage on PyTorch’s active stream. `par.from_dlpack(x)` borrows a CPU NumPy view or a CUDA DeviceArray. CUDA DeviceArray instances implement both DLPack export methods.
+
+### xarray
+
+A compiled function can accept eager xarray DataArray and Dataset objects. Dimension names and variable schemas specialize the function. Numerical payloads and coordinate buffers stay runtime inputs. Operations include named broadcasting, transpose, reductions, integer or slice `isel`, monotonic numeric `sel`, differences, shifts, and single-axis rolling and coarsened statistics. Reductions retain unconsumed coordinates. Reverse-mode derivatives preserve coordinates and differentiate data fields.
+
+Shared labeled axes must have equal lengths and matching numeric coordinates. Align unequal indexes in xarray before calling the compiled function. The adapter accepts numeric dimension or scalar coordinates, scalar attributes, and NumPy or CUDA data. Coordinate-based selection requires an increasing index. Use `xarray.apply_ufunc` per chunk for Dask arrays.

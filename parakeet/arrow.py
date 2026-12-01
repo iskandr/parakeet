@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 
+from .encoded import EncodedArray
 from .ragged import RaggedArray
 
 # ---------------------------------------------------------------------------
@@ -271,6 +272,7 @@ SUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
   "u/U (Utf8 / LargeUtf8 -> RaggedArray[uint8])",
   "+l/+L (List / LargeList -> RaggedArray)",
   "+s (Struct / RecordBatch / Table -> Table)",
+  "Integer dictionary indices with numeric, UTF-8 or binary values -> EncodedArray",
 )
 
 UNSUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
@@ -282,7 +284,6 @@ UNSUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
   "+ud:/+us: (Dense / Sparse Unions)",
   "+r (Run-End Encoded)",
   "nullable +s (Struct with top-level null bitmap)",
-  "dictionary-encoded arrays",
 )
 
 
@@ -707,11 +708,29 @@ def _extract_validity(arr: ArrowArray, owner: object) -> np.ndarray | None:
   return valid
 
 
+def _dictionary_schema(sch):
+  fmt = sch.dictionary.contents.format
+  if sch.format not in (b"c", b"C", b"s", b"S", b"i", b"I", b"l", b"L"):
+    raise TypeError("Arrow dictionary indices must be integers")
+  if fmt not in (*DTYPE_TO_ARROW.values(), b"u", b"U", b"z", b"Z") or sch.dictionary.contents.dictionary:
+    raise NotImplementedError(f"unsupported Arrow dictionary value format {fmt!r}")
+  index_schema = ArrowSchema.from_buffer_copy(sch)
+  index_schema.dictionary = ctypes.POINTER(ArrowSchema)()
+  return index_schema, fmt.decode("ascii")
+
+
 def _empty_from_schema(sch: ArrowSchema) -> Any:
   """Construct an empty Parakeet value matching an ``ArrowSchema`` (e.g. for 0-batch streams)."""
   fmt = sch.format or b""
   if sch.dictionary:
-    raise NotImplementedError("Arrow dictionary-encoded arrays are not yet supported; decode to dense values first")
+    index_schema, value_format = _dictionary_schema(sch)
+    return EncodedArray(
+      _empty_from_schema(index_schema),
+      _empty_from_schema(sch.dictionary.contents),
+      None,
+      value_format,
+      bool(sch.flags & 1),
+    )
   if fmt in ARROW_TO_DTYPE:
     dt = ARROW_TO_DTYPE[fmt]
     return np.empty(0, dtype=np.float32 if dt == np.dtype(np.float16) else dt)
@@ -742,7 +761,18 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
 def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
   fmt = sch.format or b""
   if sch.dictionary:
-    raise NotImplementedError("Arrow dictionary-encoded arrays are not yet supported; decode to dense values first")
+    if not arr.dictionary:
+      raise ValueError("Arrow dictionary schema has no corresponding dictionary array")
+    index_schema, value_format = _dictionary_schema(sch)
+    indices = _import_array_node(index_schema, arr, owner)
+    domain = _import_array_node(sch.dictionary.contents, arr.dictionary.contents, owner)
+    if isinstance(domain, MaskedArray):
+      raise NotImplementedError("nullable dictionary values require explicit decoding")
+    codes, valid = (indices.data, indices.valid) if isinstance(indices, MaskedArray) else (indices, None)
+    live = codes if valid is None else codes[valid]
+    if live.size and (live.min() < 0 or live.max() >= len(domain)):
+      raise ValueError("Arrow dictionary index out of bounds")
+    return EncodedArray(codes, domain, valid, value_format, bool(sch.flags & 1))
   length = int(arr.length)
   offset = int(arr.offset)
 
@@ -845,10 +875,57 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
   )
 
 
+def _concat_encoded(cols):
+  first = cols[0]
+
+  def dictionary_keys(col):
+    if isinstance(col.domain, RaggedArray):
+      return [bytes(col.domain[i]) for i in range(len(col.domain))]
+    return [v.tobytes() for v in col.domain]
+
+  domains = [dictionary_keys(c) for c in cols]
+  if any(c.value_format != first.value_format or c.ordered != first.ordered for c in cols):
+    raise ValueError("incompatible dictionary column schemas")
+  valid = (
+    None
+    if all(c.valid is None for c in cols)
+    else np.concatenate([np.ones(len(c), dtype=np.bool_) if c.valid is None else c.valid for c in cols])
+  )
+  if all(d == domains[0] for d in domains[1:]):
+    return EncodedArray(np.concatenate([c.codes for c in cols]), first.domain, valid, first.value_format, first.ordered)
+  if first.ordered:
+    raise ValueError("cannot concatenate ordered chunks with different dictionaries")
+  positions = {}
+  values = []
+  chunks = []
+  for col, domain in zip(cols, domains):
+    remap = np.empty(len(domain), dtype=np.int64)
+    for i, key in enumerate(domain):
+      if key not in positions:
+        positions[key] = len(values)
+        values.append(col.domain[i])
+      remap[i] = positions[key]
+    indices = np.zeros(len(col), dtype=np.int64)
+    if col.valid is None:
+      indices[:] = remap[col.codes]
+    else:
+      indices[col.valid] = remap[col.codes[col.valid]]
+    chunks.append(indices)
+  combined = (
+    RaggedArray.from_sequences(values, dtype=np.uint8)
+    if isinstance(first.domain, RaggedArray)
+    else np.asarray(values, dtype=first.domain.dtype)
+  )
+  dtype = first.codes.dtype if len(values) - 1 <= np.iinfo(first.codes.dtype).max else np.int64
+  return EncodedArray(np.concatenate(chunks).astype(dtype, copy=False), combined, valid, first.value_format, False)
+
+
 def _concat_columns(cols: list[Any]) -> Any:
   if len(cols) == 1:
     return cols[0]
   first = cols[0]
+  if isinstance(first, EncodedArray):
+    return _concat_encoded(cols)
   if isinstance(first, MaskedArray) or any(isinstance(c, MaskedArray) for c in cols):
     norm = [c if isinstance(c, MaskedArray) else MaskedArray.from_array(c) for c in cols]
     return MaskedArray(_concat_columns([c.data for c in norm]), np.concatenate([c.valid for c in norm], axis=0))
@@ -963,9 +1040,68 @@ def from_arrow(obj: Any) -> np.ndarray | RaggedArray | MaskedArray | Table:
 # ---------------------------------------------------------------------------
 
 
+def _validate_dictionary(col, *, check_bounds):
+  codes = col.codes
+  if not isinstance(codes, np.ndarray) or codes.ndim != 1 or codes.dtype.kind not in "iu":
+    raise TypeError("Arrow dictionary indices must be a one-dimensional integer array")
+  if col.valid is not None and (
+    not isinstance(col.valid, np.ndarray) or col.valid.dtype != np.bool_ or col.valid.shape != codes.shape
+  ):
+    raise ValueError("dictionary validity must be a boolean array matching the indices")
+  domain = col.domain
+  if isinstance(domain, tuple):
+    if col.value_format not in ("u", "U") or not all(isinstance(s, str) for s in domain):
+      raise TypeError("static Arrow dictionaries require UTF-8 string labels")
+  elif isinstance(domain, RaggedArray):
+    if col.value_format not in ("u", "U", "z", "Z") or domain.values.dtype != np.uint8 or domain.values.ndim != 1:
+      raise TypeError("binary and UTF-8 dictionary values require ragged bytes")
+  elif not isinstance(domain, np.ndarray) or domain.ndim != 1 or domain.dtype not in DTYPE_TO_ARROW:
+    raise TypeError("numeric dictionaries require a supported one-dimensional numeric array")
+  elif col.value_format and col.value_format.encode("ascii") != DTYPE_TO_ARROW[domain.dtype]:
+    raise ValueError("dictionary value format disagrees with the numeric dtype")
+  if check_bounds:
+    live = codes if col.valid is None else codes[col.valid]
+    if live.size and (live.min() < 0 or live.max() >= len(domain)):
+      raise ValueError("Arrow dictionary index out of bounds")
+
+
+def _dictionary_values(col):
+  if not isinstance(col.domain, tuple):
+    return col.domain
+  if col.value_format not in ("u", "U"):
+    raise TypeError("static dictionary export requires string labels")
+  labels = [np.frombuffer(v.encode("utf-8"), dtype=np.uint8) for v in col.domain]
+  domain = RaggedArray.from_sequences(labels, dtype=np.uint8)
+  offsets = domain.offsets.astype(np.int32) if col.value_format == "u" else domain.offsets
+  return RaggedArray(domain.values, offsets)
+
+
+def _attach_dictionary(parent, child):
+  parent.dictionary = ctypes.pointer(child)
+  with _EXPORT_LOCK:
+    state = _EXPORT_REGISTRY[int(parent.private_data)]
+    state["children"] = (*state.get("children", ()), child)
+
+
+def _dictionary_format(sch, obj):
+  if obj.value_format in ("u", "U", "z", "Z"):
+    # Slicing and concatenation may widen the offsets to 64 bits.
+    fmt = obj.value_format.lower() if sch.format == b"z" else obj.value_format.upper()
+    sch.format = fmt.encode("ascii")
+
+
 def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False) -> ArrowSchema:
   """Populate an ``ArrowSchema`` alone (zero buffer work, e.g. for stream ``get_schema``)."""
   sch = ArrowSchema()
+
+  if isinstance(obj, EncodedArray):
+    _validate_dictionary(obj, check_bounds=False)
+    sch = _build_export_schema(obj.codes, name=name, nullable=nullable or obj.valid is not None)
+    domain = _build_export_schema(_dictionary_values(obj))
+    _dictionary_format(domain, obj)
+    _attach_dictionary(sch, domain)
+    sch.flags |= int(obj.ordered)
+    return sch
 
   if isinstance(obj, MaskedArray):
     return _build_export_schema(obj.data, name=name, nullable=True)
@@ -1027,6 +1163,17 @@ def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -
   """Populate an ``(ArrowSchema, ArrowArray)`` pair with token-managed lifetime."""
   sch = ArrowSchema()
   arr = ArrowArray()
+
+  if isinstance(obj, EncodedArray):
+    _validate_dictionary(obj, check_bounds=True)
+    codes = obj.codes if obj.valid is None else MaskedArray(obj.codes, obj.valid)
+    parent_s, parent_a = _build_export_pair(codes, name=name, nullable=nullable)
+    child_s, child_a = _build_export_pair(_dictionary_values(obj))
+    _dictionary_format(child_s, obj)
+    _attach_dictionary(parent_s, child_s)
+    _attach_dictionary(parent_a, child_a)
+    parent_s.flags |= int(obj.ordered)
+    return parent_s, parent_a
 
   if isinstance(obj, MaskedArray):
     valid = np.ascontiguousarray(obj.valid, dtype=np.bool_)
@@ -1237,6 +1384,10 @@ API_BASELINE: dict[str, str] = {
 }
 
 
+SUPPORTED_OPERATIONS = SUPPORTED_ARROW_FORMATS
+UNSUPPORTED_OPERATIONS = UNSUPPORTED_ARROW_FORMATS
+
+
 def api_info() -> dict[str, str]:
   """Return the Apache Arrow C Data Interface baseline and compatibility contract."""
   return dict(API_BASELINE)
@@ -1254,6 +1405,8 @@ def unsupported() -> tuple[str, ...]:
 
 __all__ = [
   "API_BASELINE",
+  "SUPPORTED_OPERATIONS",
+  "UNSUPPORTED_OPERATIONS",
   "ARROW_TO_DTYPE",
   "DTYPE_TO_ARROW",
   "SUPPORTED_ARROW_FORMATS",

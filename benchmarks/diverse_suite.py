@@ -135,6 +135,70 @@ def _try_import(mod: str):
 # ---------------------------------------------------------------------------
 
 
+def dtw_inputs():
+  rng = np.random.default_rng(4)
+  b_size, t_len = 1000, 128
+  xs = np.cumsum(rng.standard_normal((b_size, t_len)) * 0.1, axis=1)
+  ys = np.cumsum(rng.standard_normal((b_size, t_len)) * 0.1, axis=1)
+  return xs, ys
+
+
+def viterbi_inputs():
+  rng = np.random.default_rng(5)
+  b_size, t_len, k = 2000, 128, 16
+  init = rng.uniform(0.1, 1.0, size=k)
+  log_init = np.log(init / init.sum())
+  tr = rng.uniform(0.1, 1.0, size=(k, k))
+  log_trans = np.log(tr / tr.sum(axis=1, keepdims=True))
+  log_emit = rng.standard_normal((b_size, t_len, k))
+  return log_init, log_trans, log_emit
+
+
+def numpy_viterbi(log_init, log_trans, log_emit):
+  b_size, t_len, k = log_emit.shape
+  dp = log_init[None, :] + log_emit[:, 0, :]
+  bp = np.empty((b_size, t_len, k), dtype=np.int64)
+  bp[:, 0, :] = 0
+  for t in range(1, t_len):
+    sc = dp[:, :, None] + log_trans[None, :, :]
+    bp[:, t, :] = np.argmax(sc, axis=1)
+    dp = np.max(sc, axis=1) + log_emit[:, t, :]
+  scores = np.max(dp, axis=1)
+  paths = np.empty((b_size, t_len), dtype=np.int64)
+  paths[:, -1] = np.argmax(dp, axis=1)
+  ar = np.arange(b_size)
+  for t in range(t_len - 1, 0, -1):
+    paths[:, t - 1] = bp[ar, t, paths[:, t]]
+  return paths, scores
+
+
+def jax_viterbi(li, lt, le):
+  import jax
+  import jax.numpy as jnp
+
+  b_size = le.shape[0]
+
+  def _fwd(dp_prev, emit_t):
+    sc = dp_prev[:, :, None] + lt[None, :, :]
+    bp_t = jnp.argmax(sc, axis=1)
+    dp_next = jnp.max(sc, axis=1) + emit_t
+    return dp_next, bp_t
+
+  dp0 = li[None, :] + le[:, 0, :]
+  # Scan over time dimension (transpose le[:, 1:] to (T-1, B, K))
+  dp_final, bps = jax.lax.scan(_fwd, dp0, jnp.swapaxes(le[:, 1:, :], 0, 1))
+  scores = jnp.max(dp_final, axis=1)
+  last = jnp.argmax(dp_final, axis=1)
+
+  def _bwd(cur, bp_t):
+    nxt = bp_t[jnp.arange(b_size), cur]
+    return nxt, nxt
+
+  _, rev_prev = jax.lax.scan(_bwd, last, bps, reverse=True)
+  paths = jnp.concatenate([rev_prev.T, last[:, None]], axis=1)
+  return paths, scores
+
+
 def bench_pagerank(repeats: int) -> dict:
   print("\n[1/7] Sparse Graph PageRank (100,000 nodes, 2,000,000 edges, 25 iters)")
   n_nodes, avg_deg, n_iters, damping = 100_000, 20, 25, 0.85
@@ -739,10 +803,8 @@ def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
 
 def bench_dtw(repeats: int) -> dict:
   print("\n[5/7] Batched Dynamic Time Warping (1,000 pairs x length 128)")
-  rng = np.random.default_rng(4)
-  b_size, t_len = 1000, 128
-  xs = np.cumsum(rng.standard_normal((b_size, t_len)) * 0.1, axis=1)
-  ys = np.cumsum(rng.standard_normal((b_size, t_len)) * 0.1, axis=1)
+  xs, ys = dtw_inputs()
+  b_size, t_len = xs.shape
 
   arms: dict = {}
   ref = _record(arms, "Parakeet (par.parfor)", lambda: dtw_batch_par(xs, ys), repeats)
@@ -854,30 +916,9 @@ def bench_dtw(repeats: int) -> dict:
 
 def bench_viterbi(repeats: int) -> dict:
   print("\n[6/7] Batched HMM Viterbi Decoding (2,000 seqs x 128 steps x 16 states)")
-  rng = np.random.default_rng(5)
-  b_size, t_len, k = 2000, 128, 16
-  init = rng.uniform(0.1, 1.0, size=k)
-  log_init = np.log(init / init.sum())
-  tr = rng.uniform(0.1, 1.0, size=(k, k))
-  log_trans = np.log(tr / tr.sum(axis=1, keepdims=True))
-  log_emit = rng.standard_normal((b_size, t_len, k))
-
-  def _np_viterbi():
-    dp = log_init[None, :] + log_emit[:, 0, :]
-    bp = np.empty((b_size, t_len, k), dtype=np.int64)
-    bp[:, 0, :] = 0
-    for t in range(1, t_len):
-      sc = dp[:, :, None] + log_trans[None, :, :]
-      bp[:, t, :] = np.argmax(sc, axis=1)
-      dp = np.max(sc, axis=1) + log_emit[:, t, :]
-    scores = np.max(dp, axis=1)
-    paths = np.empty((b_size, t_len), dtype=np.int64)
-    paths[:, -1] = np.argmax(dp, axis=1)
-    ar = np.arange(b_size)
-    for t in range(t_len - 1, 0, -1):
-      paths[:, t - 1] = bp[ar, t, paths[:, t]]
-    return paths, scores
-
+  log_init, log_trans, log_emit = viterbi_inputs()
+  b_size, t_len, k = log_emit.shape
+  _np_viterbi = lambda: numpy_viterbi(log_init, log_trans, log_emit)  # noqa: E731
   ref_paths, ref_scores = _np_viterbi()
 
   def _verify(out):
@@ -975,27 +1016,7 @@ def bench_viterbi(repeats: int) -> dict:
     j_lt = jnp.asarray(log_trans)
     j_le = jnp.asarray(log_emit)
 
-    @jax.jit
-    def _jax_viterbi(li, lt, le):
-      def _fwd(dp_prev, emit_t):
-        sc = dp_prev[:, :, None] + lt[None, :, :]
-        bp_t = jnp.argmax(sc, axis=1)
-        dp_next = jnp.max(sc, axis=1) + emit_t
-        return dp_next, bp_t
-
-      dp0 = li[None, :] + le[:, 0, :]
-      # Scan over time dimension (transpose le[:, 1:] to (T-1, B, K))
-      dp_final, bps = jax.lax.scan(_fwd, dp0, jnp.swapaxes(le[:, 1:, :], 0, 1))
-      scores = jnp.max(dp_final, axis=1)
-      last = jnp.argmax(dp_final, axis=1)
-
-      def _bwd(cur, bp_t):
-        nxt = bp_t[jnp.arange(b_size), cur]
-        return nxt, nxt
-
-      _, rev_prev = jax.lax.scan(_bwd, last, bps, reverse=True)
-      paths = jnp.concatenate([rev_prev.T, last[:, None]], axis=1)
-      return paths, scores
+    _jax_viterbi = jax.jit(jax_viterbi)
 
     def _run_jax_vit():
       p, s = _jax_viterbi(j_li, j_lt, j_le)
@@ -1567,6 +1588,9 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     lr_key = "logreg_suite_gpu" if scale == "suite" else "logreg_200k_gpu"
     workloads[lr_key] = {"label": f"L2 Logistic Regression ({n_lr:,} × {d_lr}, {st_lr} steps, GPU)", "arms": arms_lr}
 
+  from benchmarks.graph_sequence_gpu import run_graph_sequence
+
+  workloads.update(run_graph_sequence(repeats))
   return {
     "machine": {"gpu": gpu_name, "cpu": platform.processor(), "cores": os.cpu_count()},
     "scale": scale,

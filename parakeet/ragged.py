@@ -108,6 +108,11 @@ class RaggedArray:
     return self.num_segments
 
   def __getitem__(self, idx):
+    if isinstance(idx, tuple):
+      if not idx or not isinstance(idx[0], (int, np.integer)):
+        raise IndexError("ragged multi-axis indexing requires a scalar row index")
+      row = self[idx[0]]
+      return row if len(idx) == 1 else row[idx[1] if len(idx) == 2 else idx[1:]]
     off = (
       self.offsets.numpy()
       if getattr(type(self.offsets), "__parakeet_device_array__", False)

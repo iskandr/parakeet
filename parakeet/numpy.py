@@ -121,6 +121,15 @@ API_BASELINE: dict[str, str] = {
 }
 
 
+SUPPORTED_OPERATIONS = {
+  "ufuncs": list(_UFUNC_NAMES),
+  "functions": list(_FUNC_NAMES),
+  "linalg": list(_LINALG_NAMES),
+  "random": list(_RANDOM_NAMES),
+}
+UNSUPPORTED_OPERATIONS = {**UNSUPPORTED_SUBMODULES, **UNSUPPORTED_KWARGS}
+
+
 def api_info() -> dict[str, str]:
   """Return the NumPy API baseline and cross-version compatibility contract."""
   return dict(API_BASELINE)
@@ -128,12 +137,7 @@ def api_info() -> dict[str, str]:
 
 def supported() -> dict[str, list[str]]:
   """Return every compiled NumPy ufunc, function, ``linalg``, and ``random`` entry."""
-  return {
-    "ufuncs": list(_UFUNC_NAMES),
-    "functions": list(_FUNC_NAMES),
-    "linalg": list(_LINALG_NAMES),
-    "random": list(_RANDOM_NAMES),
-  }
+  return {group: list(names) for group, names in SUPPORTED_OPERATIONS.items()}
 
 
 def unsupported_kwargs() -> dict[str, str]:
@@ -152,6 +156,8 @@ __all__ = sorted(
     *_UFUNC_NAMES,
     *_FUNC_NAMES,
     "API_BASELINE",
+    "SUPPORTED_OPERATIONS",
+    "UNSUPPORTED_OPERATIONS",
     "UNSUPPORTED_KWARGS",
     "UNSUPPORTED_SUBMODULES",
     "api_info",

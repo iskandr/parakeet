@@ -124,8 +124,6 @@ class HostEmitter(CFamilyEmitter):
   def _emit_host_sync(self, stmts: list[ir.Stmt], out: list[str], pad: str, local_defs: set[int]) -> bool:
     """Emit per-buffer ``PK_DEV_SYNC_READ`` / ``PK_DEV_SYNC_WRITE`` for outer
     buffers touched by ``stmts``.  Returns True if handled (or no sync needed)."""
-    has_gemm = False
-    rt_bufs: dict[int, ir.Var] = {}
     writes: dict[int, ir.Var] = {}
     reads: dict[int, ir.Var] = {}
     for st in stmts:
@@ -135,16 +133,12 @@ class HostEmitter(CFamilyEmitter):
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Load) and x.buf.uid not in local_defs:
             reads[x.buf.uid] = x.buf
-          elif isinstance(x, ir.RtCall) and not x.pure and x.args and x.name in ("gemm", "argsort"):
-            has_gemm = True
-            for a in x.args:
-              if isinstance(a, ir.Var) and isinstance(a.type, BufType) and a.uid not in local_defs:
-                rt_bufs[a.uid] = a
-    if has_gemm:
-      out.append(f"{pad}PK_DEV_SYNC(rt);")
-      for b in {**writes, **rt_bufs}.values():
-        out.append(f"{pad}{b.name}->flags &= ~PK_UNTOUCHED;")
-      return True
+          elif isinstance(x, ir.RtCall) and not x.pure:
+            # An opaque host operation can read or modify its buffer arguments.
+            # A full flush can discard unrelated device-only temporaries.
+            for arg in x.args:
+              if isinstance(arg, ir.Var) and isinstance(arg.type, BufType) and arg.uid not in local_defs:
+                writes[arg.uid] = arg
     for uid, b in reads.items():
       if uid not in writes:
         out.append(f"{pad}PK_DEV_SYNC_READ(rt, {b.name});")
@@ -507,34 +501,10 @@ class HostEmitter(CFamilyEmitter):
     if self.device is not None and not self.nesting:
       # run on the CPU: sync only the specific buffers this loop touches
       inner_stmts = list(ir.walk_stmts(s.body))
-      stored = {x.buf.uid for x in inner_stmts if isinstance(x, ir.Store)}
-      loaded = {
-        x.buf.uid for st in inner_stmts for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, ir.Load)
-      }
-      rt_buf_uids: set[int] = set()
-      has_gemm = False
-      for st in inner_stmts:
-        for e in ir.stmt_exprs(st):
-          for x in ir.walk_expr(e):
-            if isinstance(x, ir.RtCall) and not x.pure and x.args and x.name in ("gemm", "argsort"):
-              has_gemm = True
-              for a in x.args:
-                if isinstance(a, ir.Var) and isinstance(a.type, BufType):
-                  rt_buf_uids.add(a.uid)
-      if has_gemm:
-        sync = "PK_DEV_SYNC(rt); " + "".join(
-          f"{v.name}->flags &= ~PK_UNTOUCHED; " for v in free if v.uid in stored or v.uid in rt_buf_uids
-        )
-      else:
-        parts = []
-        for v in free:
-          if not isinstance(v.type, BufType):
-            continue
-          if v.uid in stored:
-            parts.append(f"PK_DEV_SYNC_WRITE(rt, {v.name}); {v.name}->flags &= ~PK_UNTOUCHED; ")
-          elif v.uid in loaded:
-            parts.append(f"PK_DEV_SYNC_READ(rt, {v.name}); ")
-        sync = "".join(parts)
+      local_defs = set(defined_vars(s.body, into_parloops=True)) - {v.uid for v in free}
+      prep = []
+      self._emit_host_sync(inner_stmts, prep, "", local_defs)
+      sync = " ".join(prep)
     if on_device:
       host_prep = "".join(
         f"pk_ensure_host(rt, {v.name}); c.{name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; "

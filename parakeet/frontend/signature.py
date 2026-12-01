@@ -21,6 +21,7 @@ from ..ndtypes import (
   Float32,
   Float64,
   ScalarType,
+  StaticInt,
   WeakBool,
   WeakFloat,
   WeakInt,
@@ -277,6 +278,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   if t is complex:
     rec = ComplexScalarRecord(np.dtype(np.complex128), python_complex=True)
     return ("rec", rec, classify((float(value.real), float(value.imag)), leaves, fixups))
+  if t is StaticInt:
+    if not _INT64_MIN <= value <= _INT64_MAX:
+      raise Unsupported(f"static integer {value} does not fit in 64 bits")
+    return ("literal_int", int(value))
   if t is int:
     if not _INT64_MIN <= value <= _INT64_MAX:
       raise Unsupported(f"integer {value} does not fit in 64 bits")
@@ -304,6 +309,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("t", *[classify(v, leaves, fixups) for v in value])
   if value is None:
     return _NONE_KEY
+  if isinstance(value, np.datetime64):
+    from ..labeled_time import timestamp
+
+    return classify(timestamp(value), leaves, fixups)
   if isinstance(value, np.generic):
     if isinstance(value, np.complexfloating):
       dt = np.dtype(np.complex64) if value.dtype.itemsize <= 8 else np.dtype(np.complex128)
@@ -328,14 +337,12 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
         raw = [s.encode("ascii") if isinstance(s, str) else s for s in value]
       except UnicodeEncodeError as e:
         raise Unsupported(f"string sequence arguments must be ASCII: {e}") from None
-      lens = {len(b) for b in raw}
-      if len(lens) == 1:
-        seq_len = next(iter(lens))
-        arr = np.frombuffer(b"".join(raw), dtype=np.uint8).reshape(len(raw), seq_len).copy()
-        return classify(arr, leaves, fixups)
       from ..ragged import RaggedArray
 
-      rag = RaggedArray.from_sequences([np.frombuffer(b, dtype=np.uint8).copy() for b in raw])
+      offsets = np.empty(len(raw) + 1, dtype=np.int64)
+      offsets[0] = 0
+      np.cumsum([len(b) for b in raw], out=offsets[1:])
+      rag = RaggedArray(np.frombuffer(b"".join(raw), dtype=np.uint8).copy(), offsets)
       return classify(rag, leaves, fixups)
     try:
       arr = np.asarray(value)
@@ -344,6 +351,52 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     if arr.size == 0 and arr.dtype == np.float64 and arr.ndim == 1:
       arr = np.empty(0, dtype=np.float64)
     return classify(arr, leaves, fixups)
+  adapter = None
+  for base in t.__mro__:
+    family = base.__module__.partition(".")[0]
+    if (family == "ase" and base.__name__ == "Atoms") or (
+      family == "biotite" and base.__name__ in ("AtomArray", "AtomArrayStack")
+    ):
+      from ..atomistic import from_atoms as adapter
+
+      break
+    if family == "rdkit" and base.__name__ in ("Mol", "ExplicitBitVect"):
+      from ..atomistic import from_fingerprint, from_molecules
+
+      adapter = from_molecules if base.__name__ == "Mol" else from_fingerprint
+      break
+    if family == "torch_geometric" and base.__name__ == "Data":
+      from ..atomistic import from_graph as adapter
+
+      break
+  if adapter is not None:
+    return classify(adapter(value), leaves, fixups)
+  # Biotite stores integer alphabet indices. Keep the original symbol order in
+  # the key before generic record and NumPy protocols can erase the encoding.
+  if any(
+    base.__name__ == "Sequence" and base.__module__.split(".")[:2] == ["biotite", "sequence"] for base in t.__mro__
+  ):
+    from ..encoded import from_biotite_sequence
+
+    return classify(from_biotite_sequence(value), leaves, fixups)
+  if any(
+    base.__module__.startswith("scipy.sparse.") and base.__name__ in ("spmatrix", "sparray") for base in t.__mro__
+  ):
+    from ..sparse import from_scipy
+
+    return classify(from_scipy(value), leaves, fixups)
+  if any(base.__module__.partition(".")[0] == "anndata" and base.__name__ == "AnnData" for base in t.__mro__):
+    from ..sparse import from_anndata
+
+    return classify(from_anndata(value), leaves, fixups)
+  if any(base.__module__.startswith("xarray.") and base.__name__ in ("DataArray", "Dataset") for base in t.__mro__):
+    from ..xarray import from_xarray
+
+    return classify(from_xarray(value), leaves, fixups)
+  if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
+    from ..torch import from_torch
+
+    return classify(from_torch(value), leaves, fixups)
   if record := record_type(value):
     active_recs = _active.__dict__.setdefault("records", set())
     oid = id(value)
@@ -428,11 +481,11 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("o", Ref(value))
   # Direct pandas DataFrame / Series ingestion (pandas 2.x and 3+, zero eager pandas import)
   mod = getattr(t, "__module__", "") or ""
-  if (mod == "pandas" or mod.startswith("pandas.")) and t.__name__ in ("DataFrame", "Series"):
-    from ..pandas import from_pandas
+  if (mod == "pandas" or mod.startswith("pandas.")) and t.__name__ in ("DataFrame", "Series", "Categorical"):
+    from ..pandas import _import_pandas_column, from_pandas
 
     try:
-      converted = from_pandas(value)
+      converted = _import_pandas_column(value) if t.__name__ == "Categorical" else from_pandas(value)
     except Exception as e:  # noqa: BLE001
       raise Unsupported(f"could not import pandas {t.__name__}: {e}") from None
     return classify(converted, leaves, fixups)
