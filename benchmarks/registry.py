@@ -263,7 +263,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     ),
     comparator_sources=(
       SourceRef("SciPy sparse / Numba / PyTorch / JAX harness", "benchmarks/diverse_suite.py", "bench_pagerank"),
-      SourceRef("Resident CUDA inputs and independent references", "benchmarks/graph_sequence_gpu.py", "run_graph_sequence"),
+      SourceRef(
+        "Resident CUDA inputs and independent references", "benchmarks/graph_sequence_gpu.py", "run_graph_sequence"
+      ),
     ),
   ),
   BenchmarkSpec(
