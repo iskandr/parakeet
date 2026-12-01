@@ -176,7 +176,15 @@ def half_contractions(device, repeats):
           before = dev.lt_calls, dev.uploads, dev.downloads
         product = optimized(a, b)
         if cuda and (dev.lt_calls - before[0], dev.uploads - before[1], dev.downloads - before[2]) != (1, 0, 0):
+          spec = optimized.specialize(a, b)
+          metadata = [k.device.extra.get("tiled", {}) if k.device else {} for k in spec.module.kernels]
+          native_desc = getattr(spec.module, "_cu_descs", None)
+          descriptors = (
+            [(d.dense_gemm, d.is_tiled, d.has_errors, d.n_dims) for d in native_desc[0]] if native_desc else []
+          )
           raise AssertionError(
+            f"CUDA native runtime={dev._native is not None}, Lt loaded={getattr(dev._native, 'lt', None) is not None}, "
+            f"planned storage={[m.get('gemm_storage') for m in metadata]}, descriptors={descriptors}. "
             f"{label} {dtype} requires one resident cuBLASLt contraction: "
             f"observed {dev.lt_calls - before[0]} calls, "
             f"{dev.uploads - before[1]} uploads, {dev.downloads - before[2]} downloads"
