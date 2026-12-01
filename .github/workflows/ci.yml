@@ -68,6 +68,17 @@ jobs:
           python -c "import sys, parakeet; assert 'scipy' not in sys.modules and 'pandas' not in sys.modules and 'pyarrow' not in sys.modules"
           python -m pytest -v tests/test_arrow_and_wrappers.py tests/test_wrapper_interop.py tests/test_encoded_columns.py tests/test_idiomatic_benchmarks.py
 
+  atomistic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e ".[dev]" biotite ase rdkit torch-geometric
+      - run: python -m pytest -q tests/test_atomistic_inputs.py
+
   docs:
     runs-on: ubuntu-latest
     steps:

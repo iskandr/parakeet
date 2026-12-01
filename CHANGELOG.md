@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.28.16
+
+- Adapt ASE and Biotite coordinate and annotation arrays, RDKit molecules and fingerprints, and homogeneous PyG graphs at the JIT boundary. Compile supported pure-Python container methods against the array record.
+- Construct directed periodic neighbor lists with integer image shifts and differentiate a pair energy over a fixed neighbor list. Benchmark neighbor construction, forces, equivariant vectors, message aggregation and fingerprint similarity on CPU and CUDA.
+
 ## 1.28.15
 
 - Preserve native datetime coordinates through xarray selection, named reductions and gradients. Added descending and partial ISO ranges, nearest lookup, cumulative sums, argmin/argmax and joint multi-axis coarsening.

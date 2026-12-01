@@ -60,10 +60,24 @@ SUITES: tuple[str, ...] = (
   "labeled_arrays",
   "columnar_inputs",
   "local_containers",
+  "atomistic_inputs",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="periodic_atoms_and_molecules",
+    suite="atomistic_inputs",
+    section=26,
+    title="Periodic atomistic and molecular workloads",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(
+      SourceRef("Periodic image enumeration", "parakeet/atomistic.py", "periodic_neighbors"),
+      SourceRef("Lennard-Jones energy", "parakeet/atomistic.py", "pair_energy"),
+    ),
+    comparator_sources=(SourceRef("Vectorized and RDKit comparisons", "benchmarks/atomistic_inputs.py", "run"),),
+  ),
   BenchmarkSpec(
     id="local_postings",
     suite="local_containers",

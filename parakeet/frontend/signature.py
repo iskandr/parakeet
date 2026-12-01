@@ -351,6 +351,26 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     if arr.size == 0 and arr.dtype == np.float64 and arr.ndim == 1:
       arr = np.empty(0, dtype=np.float64)
     return classify(arr, leaves, fixups)
+  adapter = None
+  for base in t.__mro__:
+    family = base.__module__.partition(".")[0]
+    if (family == "ase" and base.__name__ == "Atoms") or (
+      family == "biotite" and base.__name__ in ("AtomArray", "AtomArrayStack")
+    ):
+      from ..atomistic import from_atoms as adapter
+
+      break
+    if family == "rdkit" and base.__name__ in ("Mol", "ExplicitBitVect"):
+      from ..atomistic import from_fingerprint, from_molecules
+
+      adapter = from_molecules if base.__name__ == "Mol" else from_fingerprint
+      break
+    if family == "torch_geometric" and base.__name__ == "Data":
+      from ..atomistic import from_graph as adapter
+
+      break
+  if adapter is not None:
+    return classify(adapter(value), leaves, fixups)
   # Biotite stores integer alphabet indices. Keep the original symbol order in
   # the key before generic record and NumPy protocols can erase the encoding.
   if any(

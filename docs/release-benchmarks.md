@@ -1256,3 +1256,9 @@ Each arm builds a deduplicated index over 32,768 key-value pairs, answers 16,384
 
 <!-- measurements local_containers -->
 <!-- end measurements -->
+
+## 26. Periodic atomistic and molecular workloads
+
+Both devices construct the directed periodic neighbor list of a perturbed argon lattice. The comparison uses the minimum image for this cubic benchmark cell and cutoff. Focal correctness tests also compare every image against ASE in a skewed cell. Force measurements include the energy and its coordinate gradient on a fixed neighbor list. Fingerprint measurements include separate resident and SMILES-to-similarity timings. [Implementation and reference arms](https://github.com/iskandr/parakeet/blob/v1.28.16/benchmarks/atomistic_inputs.py)
+
+<!-- measurements atomistic_inputs -->

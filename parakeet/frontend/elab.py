@@ -4622,6 +4622,12 @@ class Elaborator(ArrayMixin):
         return BoundMethod(obj, name)
     if record is not None and record.cls is not dict:
       raw_attr = inspect.getattr_static(record.cls, name, _MISSING)
+      if raw_attr is _MISSING and not name.startswith("__"):
+        method_source = getattr(record.cls, "__parakeet_method_source__", None)
+        if method_source is not None:
+          upstream = inspect.getattr_static(method_source(obj), name, _MISSING)
+          if isinstance(upstream, (pytypes.FunctionType, property, staticmethod)):
+            raw_attr = upstream
       if isinstance(raw_attr, property) and raw_attr.fget is not None:
         return self.call_user(self.lift(raw_attr.fget), [obj], {}, node)
       if isinstance(raw_attr, staticmethod):
