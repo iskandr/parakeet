@@ -14,12 +14,13 @@ from __future__ import annotations
 import math
 import re
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
-from ..syntax import ir
+from ..syntax import ir, ops
 from .cfamily import defined_vars
 from .device import KernelPlan
+from .tiled_gpu import column_reduce_geometry
 
 # ---------------------------------------------------------------------------
 # Types, errors, and structured PTX instruction representation
@@ -118,6 +119,7 @@ class PtxEntry:
   params: list[tuple[str, str]]  # (ptx_param_type, param_name)
   reg_types: dict[str, str] = field(default_factory=dict)  # reg_name -> .pred/.b16/.b32/.b64/.f32/.f64
   insts: list[PtxInst] = field(default_factory=list)
+  declarations: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1101,114 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
   return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts)
 
 
+def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
+  """Emit the existing column tile's lane mapping, fold body and block reduction."""
+  cp = plan.loop.column_reduce
+  red = cp.reduce
+  if any(isinstance(stmt, ir.Check) for stmt in ir.walk_stmts([*cp.before, *red.body])):
+    raise PtxUnsupported("a failing lane cannot exit before a block barrier")
+  columns, threads = column_reduce_geometry(cp)
+  lanes = threads // columns
+  em = PtxEmitter()
+  params, _, _ = em.load_params(plan.scalars, plan.bufs)
+
+  def coordinate(name):
+    var = ir.Var(name, ops.I)
+    narrow = em.new_b32()
+    reg = em.ensure_var_reg(var)
+    em.emit(f"mov.u32 {narrow}, %{name}.x;", defs=(narrow,))
+    em.emit(f"cvt.u64.u32 {reg}, {narrow};", defs=(reg,), uses=(narrow,))
+    return var
+
+  tid, block = coordinate("tid"), coordinate("ctaid")
+  column = ops.iadd(ops.imul(ops.idiv(block, cp.partitions), columns), ops.imod(tid, columns))
+  em.stmt(ir.Assign(cp.column_index, column))
+  live = ops.cmp("lt", cp.column_index, cp.columns)
+  accumulators = [ir.Var("partial", f.a.type) for f in red.folds]
+  body = [*red.body]
+  for acc, fold in zip(accumulators, red.folds, strict=True):
+    em.emit_const_into(em.ensure_var_reg(acc), 0 if fold.op == "add" else 1, acc.type)
+    body.append(ir.Assign(acc, ops.prim(fold.op, (acc, ops.cast(fold.value, acc.type)), acc.type)))
+
+  lane = ops.idiv(tid, columns)
+  if cp.partitions > 1:
+    flat = ir.Var("flat", ops.I)
+    start = ops.iadd(ops.imul(ops.imod(block, cp.partitions), lanes), lane)
+    size = ops.ONE
+    for dimension in red.shape:
+      size = ops.imul(size, dimension)
+    coord = flat
+    assign = []
+    for index, extent in reversed(list(zip(red.index[1:], red.shape[1:], strict=True))):
+      divisor = ops.imax(extent, 1)
+      assign.append(ir.Assign(index, ops.imod(coord, divisor)))
+      quotient = ir.Var("quotient", ops.I)
+      assign.append(ir.Assign(quotient, ops.idiv(coord, divisor)))
+      coord = quotient
+    assign.append(ir.Assign(red.index[0], coord))
+    body = [ir.ForRange(flat, start, size, ir.Const(lanes * cp.partitions, ops.I), [*assign, *body], red.scope)]
+  else:
+    for axis in reversed(range(len(red.index))):
+      inner = axis == len(red.index) - 1
+      body = [
+        ir.ForRange(
+          red.index[axis],
+          lane if inner else ops.ZERO,
+          red.shape[axis],
+          ir.Const(lanes if inner else 1, ops.I),
+          body,
+          red.scope,
+        )
+      ]
+  em.stmt(ir.If(live, [*cp.before, *body], []))
+
+  def addresses():
+    for i, acc in enumerate(accumulators):
+      ty = _PTX_ARITH_TYPE[acc.type.name]
+      step = em.expr(ops.imul(tid, acc.type.itemsize))
+      addr = em.new_b64()
+      base = em.new_b64()
+      em.emit(f"mov.u64 {base}, scratch_{i};", defs=(base,))
+      em.emit(f"add.u64 {addr}, {base}, {step};", defs=(addr,), uses=(base, step))
+      yield ty, addr, acc
+
+  workspace = list(addresses())
+  for ty, addr, acc in workspace:
+    reg = em.ensure_var_reg(acc)
+    em.emit(f"st.shared.{ty} [{addr}], {reg};", uses=(addr, reg), side_effect=True)
+  em.emit("bar.sync 0;", side_effect=True)
+  delta = threads // 2
+  while delta >= columns:
+    skip = em.new_label("L_reduce_next")
+    outside = em.expr(ops.cmp("ge", tid, ir.Const(delta, ops.I)))
+    em.emit(f"@{outside} bra {skip};", uses=(outside,), side_effect=True)
+    for (ty, addr, acc), fold in zip(workspace, red.folds, strict=True):
+      rhs = em.new_reg(acc.type)
+      em.emit(f"ld.shared.{ty} {rhs}, [{addr}+{delta * acc.type.itemsize}];", defs=(rhs,), uses=(addr,))
+      reg = em.ensure_var_reg(acc)
+      value = em.emit_combine(fold.op, reg, rhs, acc.type)
+      em.emit_mov(reg, value, acc.type)
+      em.emit(f"st.shared.{ty} [{addr}], {reg};", uses=(addr, reg), side_effect=True)
+    em.emit_label(skip)
+    em.emit("bar.sync 0;", side_effect=True)
+    delta //= 2
+
+  epilogue = []
+  for acc, fold in zip(accumulators, red.folds, strict=True):
+    value = acc if fold.init is None else ops.prim(fold.op, (ops.cast(fold.init, acc.type), acc), acc.type)
+    epilogue.append(ir.Assign(fold.result, value))
+  epilogue.extend(replace(s, atomic="add") if cp.partitions > 1 and isinstance(s, ir.Store) else s for s in cp.after)
+  em.stmt(ir.If(ops.cmp("lt", tid, ir.Const(columns, ops.I)), [ir.If(live, epilogue, [])], []))
+  em.emit("ret;", side_effect=True)
+  if em.errors != plan.errors:
+    raise PtxUnsupported("error ID mismatch with CUDA plan")
+  scratch = [
+    f".shared .align {a.type.itemsize} .b8 scratch_{i}[{threads * a.type.itemsize}];"
+    for i, a in enumerate(accumulators)
+  ]
+  return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch)
+
+
 def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
   loop = plan.loop
   wplan = loop.warp_reduce
@@ -1392,13 +1502,17 @@ def ptx_tidy(entry: PtxEntry) -> PtxEntry:
     live_regs.update(ins.defs)
     live_regs.update(ins.uses)
   reg_types = {r: t for r, t in entry.reg_types.items() if r in live_regs}
-  return PtxEntry(name=entry.name, params=entry.params, reg_types=reg_types, insts=insts)
+  return PtxEntry(
+    name=entry.name, params=entry.params, reg_types=reg_types, insts=insts, declarations=entry.declarations
+  )
 
 
 def format_ptx_entry(entry: PtxEntry) -> str:
   """Serialize one :class:`PtxEntry` to a ``.visible .entry`` PTX block."""
   param_lines = [f"  .param {pty} {pname}" for pty, pname in entry.params]
   lines = [f".visible .entry {entry.name}(", ",\n".join(param_lines), ")", "{"]
+
+  lines.extend(f"  {decl}" for decl in entry.declarations)
 
   # Group declared registers by PTX type for compact declarations
   by_type: dict[str, list[str]] = {}
@@ -1428,8 +1542,8 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel") -> str 
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
   try:
     if plan.loop.column_reduce is not None:
-      return None
-    if plan.loop.warp_reduce is not None:
+      entry = _emit_column_reduce_entry(plan, entry_name)
+    elif plan.loop.warp_reduce is not None:
       entry = _emit_warp_reduce_entry(plan, entry_name)
     elif plan.loop.shared_tile is None and plan.loop.monoidal_tile is None:
       entry = _emit_plain_parloop_entry(plan, entry_name)

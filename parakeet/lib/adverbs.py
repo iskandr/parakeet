@@ -264,7 +264,33 @@ def _reduce(el, f, x, init, axis, what: str):
 
   ax = _axis_arg(el, axis)
   if isinstance(ax, tuple):
-    raise el.error(StaticValueError, f"{what}() takes a single axis (or None)")
+    if isinstance(init, ArrayVal):
+      raise el.error(StaticValueError, f"{what}() with tuple axis requires a scalar init")
+    axes = tuple(norm_axis(el, a, x.rank) for a in ax)
+    if len(set(axes)) != len(axes):
+      raise el.error(ValueError, f"duplicate value in '{what}' axis")
+    if not axes:
+      return x
+    if len(axes) == x.rank:
+      x = _prepare(el, x)
+      return reduce_values(el, x.shape, lambda idx: el.tmp(el.elem(x, idx), "x"), combine, init, what)
+    keep = tuple(i for i in range(x.rank) if i not in axes)
+    out_shape = tuple(x.shape[i] for i in keep)
+    red_shape = tuple(x.shape[i] for i in axes)
+    x = _prepare(el, x)
+
+    def at_out(oidx):
+      def at_red(ridx):
+        full = [None] * x.rank
+        for p, v in zip(keep, oidx, strict=True):
+          full[p] = v
+        for p, v in zip(axes, ridx, strict=True):
+          full[p] = v
+        return el.tmp(el.elem(x, tuple(full)), "x")
+
+      return reduce_values(el, red_shape, at_red, combine, init, what)
+
+    return build_map(el, out_shape, at_out, what)
   tape = el.tape
   if tape is not None and not tape.muted and isinstance(f, prims.UFunc) and f.name in ("add", "mul", "min", "max"):
     if (init is None or isinstance(init, Expr)) and (

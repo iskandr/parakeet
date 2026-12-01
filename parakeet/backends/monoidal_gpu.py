@@ -1616,6 +1616,8 @@ def _generate_monoid_lse(
     lines.append(f"    {em.data(plan.out_bufs['l'])}[pk_row_flat] = pk_sh_l[pk_r];")
   if "out" in plan.out_bufs and has_target:
     lines.append(f"    {em.data(plan.out_bufs['out'])}[pk_row_flat] = pk_sh_pick[pk_r] - pk_lse;")
+  if "lse_sub_picked" in plan.out_bufs and has_target:
+    lines.append(f"    {em.data(plan.out_bufs['lse_sub_picked'])}[pk_row_flat] = pk_lse - pk_sh_pick[pk_r];")
   if "picked_sub_m" in plan.out_bufs and has_target:
     lines.append(f"    {em.data(plan.out_bufs['picked_sub_m'])}[pk_row_flat] = pk_sh_pick[pk_r] - pk_sh_m[pk_r];")
   if "lse" in plan.out_bufs:
@@ -3351,6 +3353,8 @@ def _generate_monoid_lse_matrix_unit(
       lines.append(f"      {em.data(plan.out_bufs['l'])}[pk_rf] = pk_sh_l[pk_tid];")
     if "out" in plan.out_bufs and has_target:
       lines.append(f"      {em.data(plan.out_bufs['out'])}[pk_rf] = pk_sh_pick[pk_tid] - pk_lse;")
+    if "lse_sub_picked" in plan.out_bufs and has_target:
+      lines.append(f"      {em.data(plan.out_bufs['lse_sub_picked'])}[pk_rf] = pk_lse - pk_sh_pick[pk_tid];")
     if "picked_sub_m" in plan.out_bufs and has_target:
       lines.append(f"      {em.data(plan.out_bufs['picked_sub_m'])}[pk_rf] = pk_sh_pick[pk_tid] - pk_sh_m[pk_tid];")
     if "lse" in plan.out_bufs:
@@ -3594,6 +3598,8 @@ def _generate_monoid_lse_matrix_unit(
     lines.append(f"    {em.data(plan.out_bufs['l'])}[pk_row_flat] = pk_sh_l[pk_r];")
   if "out" in plan.out_bufs and has_target:
     lines.append(f"    {em.data(plan.out_bufs['out'])}[pk_row_flat] = pk_sh_pick[pk_r] - pk_lse;")
+  if "lse_sub_picked" in plan.out_bufs and has_target:
+    lines.append(f"    {em.data(plan.out_bufs['lse_sub_picked'])}[pk_row_flat] = pk_lse - pk_sh_pick[pk_r];")
   if "picked_sub_m" in plan.out_bufs and has_target:
     lines.append(f"    {em.data(plan.out_bufs['picked_sub_m'])}[pk_row_flat] = pk_sh_pick[pk_r] - pk_sh_m[pk_r];")
   if "lse" in plan.out_bufs:

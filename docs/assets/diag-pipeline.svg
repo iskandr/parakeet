@@ -34,8 +34,8 @@
 <rect x="344.0" y="66.0" width="156.0" height="88.0" rx="7" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.2"/>
 <text x="422.0" y="88.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#245744">3. Operator Algebra</text>
 <line x1="354.0" y1="96.0" x2="490.0" y2="96.0" stroke="#86c5a8" stroke-opacity="0.7" stroke-width="1"/>
-<text x="422.0" y="114.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#475569">7 index primitives</text>
-<text x="422.0" y="129.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#475569">12 rewrite passes</text>
+<text x="422.0" y="114.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#475569">Index* operator IR</text>
+<text x="422.0" y="129.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#475569">Algebraic rewrite passes</text>
 <text x="422.0" y="144.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#475569">Fusion &amp; monoidal tiling</text>
 <rect x="522.0" y="66.0" width="138.0" height="88.0" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
 <text x="591.0" y="88.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">4. Lowered Loop IR</text>

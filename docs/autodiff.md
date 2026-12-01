@@ -208,7 +208,7 @@ UnsupportedError: cannot differentiate through cumprod() (line 12): its derivati
 
 Parakeet has no separate "backward runtime". Both forward-mode (`par.jvp`) and
 reverse-mode (`par.grad` / `par.vjp`) emit the same core `Index*` IR operators
-as normal forward code, so derivatives flow through the full 12-pass
+as normal forward code, so derivatives flow through the full algebraic
 optimization pipeline (fusion, cache tiling, vectorization, OpenMP / CUDA /
 Metal codegen):
 

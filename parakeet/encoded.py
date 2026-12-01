@@ -73,6 +73,60 @@ class EncodedArray:
   def isna(self):
     return np.zeros(self.codes.shape, dtype=np.bool_) if self.valid is None else np.logical_not(self.valid)
 
+  def with_category(self, label):
+    """Extend a host dictionary before compilation. Existing codes keep their meaning."""
+    domain = self.domain
+    if isinstance(domain, tuple):
+      if not isinstance(label, str):
+        raise TypeError("static string categories require text")
+      if label in domain:
+        return self
+      updated = (*domain, label)
+    elif isinstance(domain, RaggedArray):
+      text = self.value_format in ("u", "U")
+      if not isinstance(label, str if text else bytes):
+        raise TypeError("category type must match the string dictionary")
+      if np.any(_ragged_matches(domain, label)):
+        return self
+      addition = np.frombuffer(label.encode("utf8") if text else label, dtype=np.uint8)
+      vals = np.concatenate((domain.values, addition))
+      updated = RaggedArray(vals, np.append(domain.offsets.astype(np.int64), np.int64(len(vals))))
+    else:
+      if np.any(domain == label):
+        return self
+      value = np.asarray([label], dtype=domain.dtype)
+      if value[0].item() != label:
+        raise ValueError("new category cannot be represented by the dictionary dtype")
+      updated = np.concatenate((domain, value))
+    codes = self.codes
+    if len(domain) > np.iinfo(codes.dtype).max:
+      codes = codes.astype(np.promote_types(codes.dtype, np.min_scalar_type(len(domain))))
+    return EncodedArray(codes, updated, self.valid, self.value_format, self.ordered)
+
+  def fillna(self, label):
+    """Replace missing codes with the code of an existing dictionary label."""
+    if self.value_format in ("z", "Z") and isinstance(label, str):
+      raise TypeError("cannot fill a binary dictionary with a text category")
+    if self.value_format in ("u", "U") and isinstance(label, bytes):
+      raise TypeError("cannot fill a text dictionary with a binary category")
+    if isinstance(self.domain, tuple):
+      found = -1
+      for i, symbol in enumerate(self.domain):
+        if symbol == label:
+          found = i
+    else:
+      matches = _ragged_matches(self.domain, label) if isinstance(self.domain, RaggedArray) else self.domain == label
+      found = -1
+      for i in range(len(matches)):
+        if matches[i]:
+          found = i
+    if found < 0:
+      raise TypeError("cannot fill a categorical column with a new category")
+    if self.valid is None:
+      return self
+    filled = np.where(self.valid, self.codes, found).astype(self.codes.dtype)
+    return EncodedArray(filled, self.domain, None, self.value_format, self.ordered)
+
   def static_strings(self):
     """Specialize on the UTF-8 dictionary and keep the original index buffers."""
     if self.value_format not in ("u", "U"):

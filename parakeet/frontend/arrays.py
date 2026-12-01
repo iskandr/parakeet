@@ -204,18 +204,36 @@ class ArrayMixin:
 
   # ------------------------------------------------------------- consumption
 
-  def conflict(self, arr: ArrayVal, why: str = "") -> None:
+  def conflict(self, arr: ArrayVal, why: str = "", *, defer: bool = False) -> None:
     origin = arr.origin
     if origin is None:
       raise InternalError(f"delayed array without origin cannot be made eager ({why})")
     key = id(origin)
     self.state.keep.append(origin)
-    if key not in self.state.eager:
-      self.state.eager.add(key)
-    elif key not in self.state.strict:
-      self.state.strict.add(key)
-    else:
-      raise InternalError(f"could not resolve evaluation order of an array expression ({why})")
+    deferred_keys = getattr(self, "_deferred_keys", None)
+    already_deferred = deferred_keys is not None and key in deferred_keys
+    if not already_deferred:
+      if key in self.state.synthetic_origins:
+        # Synthetic origins (e.g. backward tape nodes) never pass through elab.eval(),
+        # so adding them only to state.eager would guarantee a wasted restart before
+        # promoting to state.strict. Promote straight to strict.
+        if key not in self.state.strict:
+          self.state.eager.add(key)
+          self.state.strict.add(key)
+        else:
+          raise InternalError(f"could not resolve evaluation order of an array expression ({why})")
+      elif key not in self.state.eager:
+        self.state.eager.add(key)
+      elif key not in self.state.strict:
+        self.state.strict.add(key)
+      else:
+        raise InternalError(f"could not resolve evaluation order of an array expression ({why})")
+    if defer and getattr(self, "_deferred_count", 0) < 64:
+      self._deferred_restart = why
+      self._deferred_count = getattr(self, "_deferred_count", 0) + 1
+      if deferred_keys is not None:
+        deferred_keys.add(key)
+      return
     raise Restart(why)
 
   def check_fresh(self, arr: ArrayVal) -> None:
@@ -241,7 +259,11 @@ class ArrayMixin:
       or (arr.reads is not None and len(arr.reads) > 3)
       or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
     ):
-      self.conflict(arr, "evaluated more than once")
+      # Batch pure multi-use discoveries across the whole function in one pass
+      # when safe (not inside a speculative journal rollback and bounded cost),
+      # avoiding O(K^2) restarts on deep multi-layer models.
+      can_defer = self.journal is None and arr.cost <= 64 and arr.uses <= 8
+      self.conflict(arr, "evaluated more than once", defer=can_defer)
 
   def as_concrete(self, arr: ArrayVal) -> ArrayVal:
     if arr.buf is not None:

@@ -52,6 +52,8 @@ def _dtype(el, dtype, default: ScalarType) -> ScalarType:
 
 
 def _float_type(elt: ScalarType) -> ScalarType:
+  if elt.low_precision:
+    return Float32
   return elt if elt.kind == "f" else Float64
 
 
@@ -821,6 +823,8 @@ def _tri(el, m, k, lower: bool):
 
 
 def _sum_type(elt: ScalarType) -> ScalarType:
+  if elt.low_precision:
+    return Float32
   if elt.kind in "bi" and elt.bits < 64:
     return Int64
   if elt.kind == "u" and elt.bits < 64:
@@ -1807,6 +1811,13 @@ def matmul(el, a, b, what: str = "matmul"):
     if what == "dot":
       return el.apply_ufunc(UF["mul"], [a, b])
     raise el.error(TypeInferenceError, "matmul: input operands must be arrays, not scalars (use * instead)")
+  if a.elt.low_precision or b.elt.low_precision:
+    result_type = join(a.elt, b.elt)
+    acc_type = Float32 if result_type.low_precision else result_type
+    result = matmul(el, el.cast_array(a, acc_type), el.cast_array(b, acc_type), what)
+    if isinstance(result, ArrayVal):
+      return el.cast_array(result, result_type)
+    return cast(result, result_type)
   if a.rank > 2 or b.rank > 2:
     return _stacked_matmul(el, a, b, what)
   a = el.as_concrete(a) if a.buf is None and a.cost > 2 else a
@@ -2050,7 +2061,7 @@ def vdot(el, a, b):
   if complex_lib.is_complex(a) or complex_lib.is_complex(b):
     return complex_lib.complex_vdot(el, a, b)
   a, b = _arr(el, a), _arr(el, b)
-  return _dot1(el, el.flat_view(a) if a.rank != 1 else a, el.flat_view(b) if b.rank != 1 else b)
+  return matmul(el, el.flat_view(a) if a.rank != 1 else a, el.flat_view(b) if b.rank != 1 else b, "vdot")
 
 
 @register(np.inner)

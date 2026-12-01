@@ -44,7 +44,7 @@ Parakeet distinguishes two kinds of scalars, matching NumPy 2 (NEP 50) exactly:
   `float32 + float64 -> float64`).
 
 Unsupported or reduced-precision scalar inputs are handled explicitly:
-* **`float16`** inputs are widened to `float32` at the boundary.
+* **`float16`** and **`bfloat16`** arrays retain two-byte storage. Arithmetic rounds to the result dtype. Dot products of two half-precision arrays accumulate in float32, then round once. The bfloat16 NumPy boundary uses the optional `ml_dtypes` package.
 * **`complex64` / `complex128`** lower to unboxed `(re, im)` float views across
   CPU, Metal (`complex64`), and CUDA, and compose with Wirtinger `par.grad` and
   `par.jvp`.
@@ -346,3 +346,24 @@ falling back or producing undefined behavior:
 ---
 
 **See also:** [Data-parallel operators](operators.md) · [Automatic differentiation](autodiff.md) · [Supported functions](supported.md) · [Errors & debugging](debugging.md)
+
+## Typed array programs
+
+Use `parakeet.dsl.program` when Python should construct a graph once, including in an interactive session where the builder has no retrievable source. Each input has a concrete shape and dtype. The builder checks broadcast extents, contraction dimensions and reduction axes. A bounded loop requires its body to preserve the state signature.
+
+```python
+import numpy as np
+import parakeet.dsl as dsl
+
+@dsl.program(dsl.TensorSpec((32, 8)), dsl.TensorSpec((8, 8)))
+def advance(rows, weights):
+    return dsl.for_loop(4, lambda i, state, w: (state @ w).tanh(), rows, weights)
+
+rows = np.ones((32, 8), dtype=np.float32)
+weights = np.eye(8, dtype=np.float32)
+native = advance(rows, weights)
+portable_ir = advance.stablehlo()
+portable = advance(rows, weights, backend="stablehlo")
+```
+
+The native path uses Parakeet's array operations and Index transformations. The StableHLO path uses optional JAX for lowering and PJRT execution. Contractions request the highest operand precision so float32 inputs retain their precision on accelerators. JAX device placement controls the execution device. Enable JAX 64-bit types before running programs with 64-bit operands. Graphs can return a tensor or a flat tuple of tensors. A scalar int32 input can supply a loop bound at runtime.

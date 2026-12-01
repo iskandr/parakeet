@@ -328,6 +328,8 @@ class Specialization:
       if kind == 0:
         weakref.finalize(mem, _safe_decref, self.module.decref, ref)
       arr = np.asarray(mem)
+      if arr.dtype != elt.dtype:
+        arr = arr.view(elt.dtype)
       if promote_dev is not None:
         if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
           return input_das[ref].view(arr)
@@ -416,7 +418,7 @@ class Backend:
     return self._device
 
   def cache_key(self) -> tuple:
-    return (self.parallel, self.device_kind)
+    return (self.parallel, self.device_kind, config.cuda_compiler if self.device_kind == "cuda" else None)
 
   def header(self) -> list[int]:
     rt = self.runtime()
@@ -537,7 +539,7 @@ def to_device(value, backend: str | None = None):
         return x
       x = x.numpy()
     if isinstance(x, np.ndarray):
-      arr = np.ascontiguousarray(x)
+      arr = x if x.flags.c_contiguous else np.ascontiguousarray(x)
       da = DeviceArray(arr, dev)
       da.ensure_device()
       return da

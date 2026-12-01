@@ -465,7 +465,7 @@ static void* pk_pool_blas(pk_pool* pool) {
 /* The optional toolkit shim is compiled against the installed NVIDIA headers. */
 static void* (*pk_lt_create_cb)(size_t);
 static void (*pk_lt_destroy_cb)(void*);
-static int (*pk_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const float*,int,const float*,int,float*,int);
+static int (*pk_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const void*,int,const void*,int,void*,int,int,int,int64_t,int64_t,int64_t);
 #define PK_LT_WORKSPACE (32u * 1024u * 1024u)
 
 PK_EXPORT void pk_cu_set_lt(void* create, void* destroy, void* gemm) {
@@ -1577,7 +1577,8 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
   if (!kd->dense_gemm || kd->has_errors || m < 1 || n < 1 || k < 1 ||
       m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || batch < 1 || batch > INT32_MAX) return 0;
   const int64_t rows[] = {m,k,m}, cols[] = {k,n,n};
-  float* ptr[3];
+  void* ptr[3];
+  const int itemsize = kd->dense_gemm == 1 ? 4 : 2;
   int ld[3], trans[3];
   int64_t batch_stride[3] = {0,0,0};
   int rank = kd->n_dims;
@@ -1603,15 +1604,15 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
       inner *= dims[d];
     }
     int b = kd->gemm_bufs[i];
-    if (off < 0 || rs < 1 || cs < 1 || rs > INT32_MAX || cs > INT32_MAX || off >= sizes[b]/4 ||
-        (rows[i]-1)*rs + (cols[i]-1)*cs >= sizes[b]/4-off) return 0;
+    if (off < 0 || rs < 1 || cs < 1 || rs > INT32_MAX || cs > INT32_MAX || off >= sizes[b]/itemsize ||
+        (rows[i]-1)*rs + (cols[i]-1)*cs >= sizes[b]/itemsize-off) return 0;
     int64_t matrix_end = (rows[i]-1)*rs + (cols[i]-1)*cs;
-    if (batch > 1 && batch_stride[i] > (sizes[b]/4 - 1 - off - matrix_end)/(batch-1)) return 0;
+    if (batch > 1 && batch_stride[i] > (sizes[b]/itemsize - 1 - off - matrix_end)/(batch-1)) return 0;
     if (i == 2 && batch > 1 && batch_stride[i] <= matrix_end) return 0;
     if (cs == 1 && rs >= cols[i]) { ld[i] = (int)rs; trans[i] = 0; }
     else if (i < 2 && rs == 1 && cs >= rows[i]) { ld[i] = (int)cs; trans[i] = 1; }
     else return 0;
-    ptr[i] = (float*)(uintptr_t)(buffers[b] + (uint64_t)off * 4);
+    ptr[i] = (void*)(uintptr_t)(buffers[b] + (uint64_t)off * itemsize);
     if ((uintptr_t)ptr[i] & 15) return 0;
   }
   if (batch > 1 && !trans[0] && !batch_stride[1] && batch_stride[0] == m*ld[0] &&
@@ -1620,19 +1621,20 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
     m *= batch;
     batch = 1;
   }
-  if (batch > 1 && (!batch_stride[0] || !batch_stride[1])) return 0;
-  if (batch == 1) {
+  if (batch == 1 || kd->dense_gemm != 1) {
     void* lt = pk_pool_lt(rt->pool);
     if (lt) {
       pk_cu_submit_pending_graph(rt);
       if (pk_lt_gemm_cb(lt, rt->pool->stream, (void*)(uintptr_t)rt->pool->lt_workspace, PK_LT_WORKSPACE,
-                        (int)n, (int)m, (int)k, trans[1], trans[0], ptr[1], ld[1], ptr[0], ld[0], ptr[2], ld[2])) {
+                        (int)n, (int)m, (int)k, trans[1], trans[0], ptr[1], ld[1], ptr[0], ld[0], ptr[2], ld[2], kd->dense_gemm, (int)batch,
+                        batch_stride[1], batch_stride[0], batch_stride[2])) {
         rt->lt_calls++;
         rt->vendor_calls++;
         return 1;
       }
     }
   }
+  if (kd->dense_gemm != 1 || (batch > 1 && (!batch_stride[0] || !batch_stride[1]))) return 0;
   void* h = pk_pool_blas(rt->pool);
   if (!h || (batch > 1 && !pk_blas.strided)) return 0;
   pk_cu_submit_pending_graph(rt);
@@ -1922,7 +1924,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     for (int d = 0; d < kd->n_dims - 2; ++d) batch *= dims[d];
     int64_t M = dims[kd->n_dims - 2];
     int64_t N = dims[kd->n_dims - 1];
-    int64_t K = kd->split_k_enabled
+    int64_t K = (kd->split_k_enabled || kd->dense_gemm)
                     ? (kd->split_k_dim_is_var ? *(int64_t*)(raw + kd->split_k_dim_val) : kd->split_k_dim_val)
                     : 0;
     if (pk_dense_gemm(rt, kd, raw, dptrs, sizes, dims, batch, M, N, K)) return 0;
@@ -2139,19 +2141,15 @@ class _CBlockOwner(NativeDeviceBuffer):
 @lru_cache(maxsize=1)
 def _load_cublas_lt():
   if not sys.platform.startswith("linux"):
-    return None
-  from ..errors import CCompilerError
+    raise OSError("cuBLASLt native dispatch requires Linux")
 
   toolkit = Path(os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda")
   include, library = toolkit / "include", toolkit / "lib64"
   if not (include / "cublasLt.h").is_file() or not (library / "libcublasLt.so").is_file():
-    return None
+    raise FileNotFoundError(f"cuBLASLt headers or shared library missing from {toolkit}")
   flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt", "-lcudart")
-  try:
-    source = Path(__file__).with_name("cublas_lt.c").read_text()
-    return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
-  except (OSError, CCompilerError):
-    return None
+  source = Path(__file__).with_name("cublas_lt.c").read_text()
+  return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
 
 
 class NativeCudaRuntime:
@@ -2169,7 +2167,13 @@ class NativeCudaRuntime:
     lib.pk_cu_init_graph_custom.argtypes = [ctypes.c_void_p] * 9
     if init_driver and lib.pk_cu_init() != 0:
       raise RuntimeError("libcuda.so.1 driver symbols unavailable")
-    self.lt = _load_cublas_lt()
+    from ..errors import CCompilerError
+
+    self.lt_error = None
+    try:
+      self.lt = _load_cublas_lt()
+    except (OSError, CCompilerError) as exc:
+      self.lt, self.lt_error = None, str(exc)
     if self.lt is not None:
       lib.pk_cu_set_lt.argtypes = [ctypes.c_void_p] * 3
       lib.pk_cu_set_lt.restype = None

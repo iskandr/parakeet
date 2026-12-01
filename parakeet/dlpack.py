@@ -13,7 +13,7 @@ class CudaDLPackBuffer(DeviceArray):
   __parakeet_cuda_buffer__ = True
 
   @classmethod
-  def borrow(cls, data, device):
+  def borrow(cls, data, device, *, logical_dtype=None):
     import cupy as cp
 
     if data.device.id != cp.cuda.runtime.getDevice():
@@ -22,7 +22,10 @@ class CudaDLPackBuffer(DeviceArray):
       raise UnsupportedError("negative-stride tensor views are not supported by this boundary")
     span = int(data.itemsize + sum((n - 1) * stride for n, stride in zip(data.shape, data.strides))) if data.size else 0
     shadow = np.empty(span, dtype=np.uint8)
-    host = np.ndarray(data.shape, dtype=data.dtype, buffer=shadow, strides=data.strides)
+    dtype = data.dtype if logical_dtype is None else np.dtype(logical_dtype)
+    if dtype.itemsize != data.itemsize:
+      raise ValueError("logical tensor dtype must match the storage width")
+    host = np.ndarray(data.shape, dtype=dtype, buffer=shadow, strides=data.strides)
     return cls._view(host, device, cp.ndarray(span, dtype=cp.uint8, memptr=data.data))
 
   @classmethod

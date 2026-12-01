@@ -387,3 +387,20 @@ def test_ptx_real_gpu_differential_parity_and_cu_module_load():
     mod_h, funcs = native.load_ptx_module(minimal_ptx, ["pk_noop"])
     assert mod_h and funcs["pk_noop"]
     native.unload_module(mod_h)
+
+
+@_SKIP_WIN32_SIM
+def test_cuda_compiler_modes_isolate_specializations(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def scale(x):
+    return x * 3
+
+  x = np.arange(3, dtype=np.float32)
+  seen = []
+  for mode in ("ptx", "nvrtc", "nvcc", "ptx"):
+    with par.options(backend="cuda", cuda_compiler=mode):
+      seen.append(scale.specialize(x))
+  assert seen[0] is seen[-1]
+  assert len({id(spec) for spec in seen}) == 3

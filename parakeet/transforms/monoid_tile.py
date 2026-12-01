@@ -1887,11 +1887,15 @@ def _match_cce_out_map(
   n_dim: Expr,
   elt: ScalarType,
   facts: IndexFacts,
+  *,
+  fused_sub_m: bool = False,
 ) -> tuple[Var, Var | None, list[Stmt], Expr | None, str] | None:
   """Match the final Cut Cross-Entropy / LogSumExp consumer ``IndexMap(*batch, M)``:
 
-  * ``sum_exp = reduce(add, exp(z_buf[b.., i, j]))`` (with optional ``s_buf`` store)
-  * ``out[b.., i] = z_buf[b.., i, idx_j] - log(sum_exp)`` (mode ``"picked_minus_lse"``)
+  * ``sum_exp = reduce(add, exp(z_buf[b.., i, j]))`` (or ``exp(S[b.., i, j] - m_buf[b.., i])``
+    when ``fused_sub_m=True``)
+  * ``out[b.., i] = picked - log(sum_exp)`` (mode ``"picked_minus_lse"``),
+    ``out[b.., i] = log(sum_exp) - picked`` (mode ``"lse_minus_picked"``),
     OR ``out[b.., i] = log(sum_exp) + m_buf[b.., i]`` (mode ``"lse"``).
 
   Returns ``(out_buf, s_buf, idx_prefix_stmts, idx_j_expr, mode)``."""
@@ -1926,21 +1930,37 @@ def _match_cce_out_map(
       vals[t.var.uid] = t.value
   fv = _resolve_local(f.value, vals)
   expected_r = row_major_index((*s.index, red.index[0]), (*batch_shape, m_dim, n_dim))
-  if not (
-    isinstance(fv, Prim)
-    and fv.op == "exp"
-    and len(fv.args) == 1
-    and isinstance(fv.args[0], Load)
-    and fv.args[0].buf is z_buf
-    and f_facts.same_expr(fv.args[0].index, expected_r)
-  ):
+  row_flat = row_major_index(s.index, (*batch_shape, m_dim))
+
+  def _is_m_load(ex: Expr) -> bool:
+    return m_buf is not None and isinstance(ex, Load) and ex.buf is m_buf and f_facts.same_expr(ex.index, row_flat)
+
+  def _unwrap_shifted(ex: Expr) -> Load | None:
+    if fused_sub_m:
+      if (
+        isinstance(ex, Prim)
+        and ex.op == "sub"
+        and len(ex.args) == 2
+        and isinstance(ex.args[0], Load)
+        and ex.args[0].buf is z_buf
+        and _is_m_load(ex.args[1])
+      ):
+        return ex.args[0]
+      return None
+    if isinstance(ex, Load) and ex.buf is z_buf:
+      return ex
+    return None
+
+  if not (isinstance(fv, Prim) and fv.op == "exp" and len(fv.args) == 1):
+    return None
+  exp_load = _unwrap_shifted(fv.args[0])
+  if exp_load is None or not f_facts.same_expr(exp_load.index, expected_r):
     return None
 
   after = body[r_pos + 1 :]
   stores = [t for t in after if isinstance(t, Store)]
   if not (1 <= len(stores) <= 2) or any(not isinstance(t, (Assign, Store, Check, ir.Comment)) for t in after):
     return None
-  row_flat = row_major_index(s.index, (*batch_shape, m_dim))
   s_buf: Var | None = None
   out_st: Store | None = None
   for st in stores:
@@ -1962,46 +1982,50 @@ def _match_cce_out_map(
       a_vals[t.var.uid] = t.value
   ov = _resolve_local(out_st.value, a_vals)
 
-  # Mode 1: z_buf[row_i * N + idx_j] - log(f.result)
+  def _is_log_sum(ex: Expr) -> bool:
+    return isinstance(ex, Prim) and ex.op == "log" and len(ex.args) == 1 and ex.args[0] is f.result
+
+  def _match_picked_load(ex: Expr) -> Expr | None:
+    ld = _unwrap_shifted(ex)
+    if ld is None or len(batch_shape) != 0:
+      return None
+    if isinstance(ld.index, Prim) and ld.index.op == "add" and len(ld.index.args) == 2:
+      p0, p1 = ld.index.args
+      if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
+        i_used = _expr_uses_uids(p0.args[0], {s.index[0].uid})
+        if i_used and not _expr_uses_uids(p1, {red.index[0].uid}):
+          return p1
+    return None
+
+  def _clean_prefix() -> list[Stmt]:
+    dropped: set[int] = {z_buf.uid}
+    if m_buf is not None:
+      dropped.add(m_buf.uid)
+    kept: list[Stmt] = []
+    for t in body[:r_pos]:
+      if isinstance(t, Assign):
+        if _expr_uses_uids(t.value, dropped):
+          dropped.add(t.var.uid)
+          continue
+        kept.append(t)
+      elif isinstance(t, Check):
+        if _expr_uses_uids(t.cond, dropped):
+          continue
+        kept.append(t)
+    return kept
+
+  # Mode 1: picked - log(f.result)  OR  log(f.result) - picked
   if isinstance(ov, Prim) and ov.op == "sub" and len(ov.args) == 2:
     lhs, rhs = ov.args
-    if (
-      isinstance(rhs, Prim)
-      and rhs.op == "log"
-      and len(rhs.args) == 1
-      and rhs.args[0] is f.result
-      and isinstance(lhs, Load)
-      and lhs.buf is z_buf
-    ):
-      # Verify lhs.index == row_flat * N + idx_j (with optional bmul*i == i when dim == M!)
-      # Decompose lhs.index relative to (*batch, M, N)
-      if len(batch_shape) == 0:
-        # 2D: i_row * N + idx_j
-        if isinstance(lhs.index, Prim) and lhs.index.op == "add" and len(lhs.index.args) == 2:
-          p0, p1 = lhs.index.args
-          row_mul = p0
-          idx_j = p1
-          # Check row_mul is (i * N) or (i_89 * N) where i_89 = i * bmul
-          if isinstance(row_mul, Prim) and row_mul.op == "mul" and len(row_mul.args) == 2:
-            if f_facts.same_expr(row_mul.args[1], n_dim):
-              i_row = row_mul.args[0]
-              # Allow i_row == s.index[0] or i_row == s.index[0] * bmul (from np.arange(M) broadcast)
-              i_used = _expr_uses_uids(i_row, {s.index[0].uid})
-              if i_used and not _expr_uses_uids(idx_j, {red.index[0].uid}):
-                prefix = [t for t in body[:r_pos] if isinstance(t, (Assign, Check))]
-                return out_st.buf, s_buf, prefix, idx_j, "picked_minus_lse"
+    if _is_log_sum(rhs) and (idx_j := _match_picked_load(lhs)) is not None:
+      return out_st.buf, s_buf, _clean_prefix(), idx_j, "picked_minus_lse"
+    if _is_log_sum(lhs) and (idx_j := _match_picked_load(rhs)) is not None:
+      return out_st.buf, s_buf, _clean_prefix(), idx_j, "lse_minus_picked"
 
   # Mode 2: log(f.result) + m_buf[row_flat] (or m_buf + log(f.result))
   if m_buf is not None and isinstance(ov, Prim) and ov.op == "add" and len(ov.args) == 2:
     a, b = ov.args
-
-    def is_log(ex):
-      return isinstance(ex, Prim) and ex.op == "log" and len(ex.args) == 1 and ex.args[0] is f.result
-
-    def is_m(ex):
-      return isinstance(ex, Load) and ex.buf is m_buf and f_facts.same_expr(ex.index, row_flat)
-
-    if (is_log(a) and is_m(b)) or (is_log(b) and is_m(a)):
+    if (_is_log_sum(a) and _is_m_load(b)) or (_is_log_sum(b) and _is_m_load(a)):
       return out_st.buf, s_buf, [], None, "lse"
 
   return None
@@ -2086,72 +2110,130 @@ def _build_monoid_lse_tile(
   j_blk: list[Stmt] = []
   k_lp = Var("lk", I)
   s_acc = Var("ls_acc", elt)
-  j_blk.append(Assign(s_acc, zero_c))
-  k_blk: list[Stmt] = []
-  hv = _inline_stage(h_st, (i_var, k_lp), k_blk)
-  wv = _inline_stage(w_st, (j_lp, k_lp), k_blk)
-  if sc.score_op == "sqdist":
-    diff = Var("ldiff", elt)
-    k_blk.append(Assign(diff, ops.prim("sub", (hv, wv), elt)))
-    term: Expr = ops.prim("mul", (diff, diff), elt)
-  else:
-    term = ops.prim("mul", (hv, wv), elt)
-  k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, term), elt)))
-  j_blk.append(ForRange(k_lp, ZERO, sc.k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [s_acc])))
 
-  s_val: Expr = s_acc
-  if sc.score_scale is not None:
-    s_val = ops.prim("mul", (s_val, cast(sc.score_scale, elt)), elt)
-  if xq_st is not None and xk_st is not None and sc.ipa_c_dim is not None and sc.ipa_gamma is not None:
-    c_lp = Var("fc", I)
-    sq_acc = Var("fsq_acc", elt)
-    j_blk.append(Assign(sq_acc, zero_c))
-    c_blk: list[Stmt] = []
-    xqv = _inline_stage(xq_st, (i_var, c_lp), c_blk)
-    xkv = _inline_stage(xk_st, (j_lp, c_lp), c_blk)
-    cdf = Var("fcdf", elt)
-    c_blk.append(Assign(cdf, ops.prim("sub", (xqv, xkv), elt)))
-    c_blk.append(Assign(sq_acc, ops.prim("add", (sq_acc, ops.prim("mul", (cdf, cdf), elt)), elt)))
-    j_blk.append(ForRange(c_lp, ZERO, sc.ipa_c_dim, ONE, c_blk, Scope("loop"), simd=True, reduction=("add", [sq_acc])))
-    s_val = ops.prim("sub", (s_val, ops.prim("mul", (cast(sc.ipa_gamma, elt), sq_acc), elt)), elt)
-  if bias_st is not None:
-    bv = _inline_stage(bias_st, (i_var, j_lp), j_blk)
-    s_val = ops.prim("add", (s_val, cast(bv, elt)), elt)
-  if sc.mask_fill is not None and (mask_cond is not None or sc.mask_buf is not None):
-    c_cl = Cloner({i_m.uid: i_var, j_m.uid: j_lp})
-    if sc.mask_buf is not None and mask_index is not None:
-      cond_at: Expr = Load(sc.mask_buf, c_cl.expr(mask_index))
-    else:
-      assert mask_cond is not None
-      cond_at = c_cl.expr(mask_cond)
-    s_val = ops.select(cond_at, s_val, cast(sc.mask_fill, elt))
-  s_cur = Var("ls_cur", elt)
-  j_blk.append(Assign(s_cur, s_val))
+  # Check if w_st is contiguous along j (dim 0) rather than k (dim 1), e.g. W[k, j]
+  # in cross_entropy_par. In that case, walking j outer / k inner causes 100% cache misses
+  # and kills SIMD. Interchanging to a 32-element stack-tiled j0 -> k -> jj loop gives
+  # unit-stride SIMD loads of W[k, j0 + jj] with 32x reuse of H[i, k] in 128 bytes of stack!
+  def _w_unit_j_not_k() -> bool:
+    if sc.score_op != "dot" or len(w_st.index) != 2:
+      return False
+    w_facts = facts.fork()
+    for t in w_st.body:
+      w_facts.record_stmt(t)
+    loads = [
+      x
+      for e in (w_st.value, *(ex for t in w_st.body for ex in ir.stmt_exprs(t)))
+      for x in ir.walk_expr(e)
+      if isinstance(x, Load)
+    ]
+    if not loads:
+      return False
+    unit_j = any(w_facts.axis_stride(ld.index, w_st.index[0]) == 1 for ld in loads)
+    unit_k = any(w_facts.axis_stride(ld.index, w_st.index[1]) == 1 for ld in loads)
+    return unit_j and not unit_k
 
-  m_new = Var("lm_new", elt)
-  is_first = cmp("eq", j_lp, ZERO)
-  j_blk.append(Assign(m_new, ops.select(is_first, s_cur, ops.prim("max", (m_acc, s_cur), elt))))
-  j_blk.append(
-    Assign(
-      l_acc,
-      ops.select(
-        is_first,
-        one_c,
-        ops.prim(
-          "add",
-          (
-            ops.prim("mul", (l_acc, ops.prim("exp", (ops.prim("sub", (m_acc, m_new), elt),), elt)), elt),
-            ops.prim("exp", (ops.prim("sub", (s_cur, m_new), elt),), elt),
+  def _emit_post_score(s_val_in: Expr, j_coord: Expr, dst_blk: list[Stmt]) -> None:
+    s_val: Expr = s_val_in
+    if sc.score_scale is not None:
+      s_val = ops.prim("mul", (s_val, cast(sc.score_scale, elt)), elt)
+    if xq_st is not None and xk_st is not None and sc.ipa_c_dim is not None and sc.ipa_gamma is not None:
+      c_lp = Var("fc", I)
+      sq_acc = Var("fsq_acc", elt)
+      dst_blk.append(Assign(sq_acc, zero_c))
+      c_blk: list[Stmt] = []
+      xqv = _inline_stage(xq_st, (i_var, c_lp), c_blk)
+      xkv = _inline_stage(xk_st, (j_coord, c_lp), c_blk)
+      cdf = Var("fcdf", elt)
+      c_blk.append(Assign(cdf, ops.prim("sub", (xqv, xkv), elt)))
+      c_blk.append(Assign(sq_acc, ops.prim("add", (sq_acc, ops.prim("mul", (cdf, cdf), elt)), elt)))
+      dst_blk.append(
+        ForRange(c_lp, ZERO, sc.ipa_c_dim, ONE, c_blk, Scope("loop"), simd=True, reduction=("add", [sq_acc]))
+      )
+      s_val = ops.prim("sub", (s_val, ops.prim("mul", (cast(sc.ipa_gamma, elt), sq_acc), elt)), elt)
+    if bias_st is not None:
+      bv = _inline_stage(bias_st, (i_var, j_coord), dst_blk)
+      s_val = ops.prim("add", (s_val, cast(bv, elt)), elt)
+    if sc.mask_fill is not None and (mask_cond is not None or sc.mask_buf is not None):
+      c_cl = Cloner({i_m.uid: i_var, j_m.uid: j_coord})
+      if sc.mask_buf is not None and mask_index is not None:
+        cond_at: Expr = Load(sc.mask_buf, c_cl.expr(mask_index))
+      else:
+        assert mask_cond is not None
+        cond_at = c_cl.expr(mask_cond)
+      s_val = ops.select(cond_at, s_val, cast(sc.mask_fill, elt))
+    s_cur = Var("ls_cur", elt)
+    dst_blk.append(Assign(s_cur, s_val))
+
+    m_new = Var("lm_new", elt)
+    is_first = cmp("eq", j_coord, ZERO)
+    dst_blk.append(Assign(m_new, ops.select(is_first, s_cur, ops.prim("max", (m_acc, s_cur), elt))))
+    dst_blk.append(
+      Assign(
+        l_acc,
+        ops.select(
+          is_first,
+          one_c,
+          ops.prim(
+            "add",
+            (
+              ops.prim("mul", (l_acc, ops.prim("exp", (ops.prim("sub", (m_acc, m_new), elt),), elt)), elt),
+              ops.prim("exp", (ops.prim("sub", (s_cur, m_new), elt),), elt),
+            ),
+            elt,
           ),
-          elt,
         ),
-      ),
+      )
     )
-  )
-  j_blk.append(Assign(m_acc, m_new))
-  if tgt_var is not None:
-    j_blk.append(Assign(picked_acc, ops.select(cmp("eq", j_lp, tgt_var), s_cur, picked_acc)))
-  body.append(ForRange(j_lp, ZERO, sc.n_dim, ONE, j_blk, Scope("loop")))
+    dst_blk.append(Assign(m_acc, m_new))
+    if tgt_var is not None:
+      dst_blk.append(Assign(picked_acc, ops.select(cmp("eq", j_coord, tgt_var), s_cur, picked_acc)))
+
+  if _w_unit_j_not_k():
+    bj = 64
+    bj_c = Const(bj, I)
+    s_tile = Var("ls_tile", BufType(elt))
+    body.append(ir.Alloc(s_tile, bj_c, zero=False, stack=True))
+    j0 = Var("lj0", I)
+    jlen = Var("ljlen", I)
+    jj_z = Var("ljjz", I)
+    jj_k = Var("ljjk", I)
+    jj_u = Var("ljju", I)
+    tile_blk: list[Stmt] = [Assign(jlen, ops.imin(bj_c, ops.isub(sc.n_dim, j0)))]
+    tile_blk.append(ForRange(jj_z, ZERO, jlen, ONE, [Store(s_tile, jj_z, zero_c)], Scope("loop"), simd=True))
+    k_outer_blk: list[Stmt] = []
+    hv_val = _inline_stage(h_st, (i_var, k_lp), k_outer_blk)
+    h_reg = Var("lh_reg", elt)
+    k_outer_blk.append(Assign(h_reg, hv_val))
+    jj_blk: list[Stmt] = []
+    j_cur_k = ops.iadd(j0, jj_k)
+    wv_val = _inline_stage(w_st, (j_cur_k, k_lp), jj_blk)
+    jj_blk.append(
+      Store(s_tile, jj_k, ops.prim("add", (Load(s_tile, jj_k), ops.prim("mul", (h_reg, wv_val), elt)), elt))
+    )
+    k_outer_blk.append(ForRange(jj_k, ZERO, jlen, ONE, jj_blk, Scope("loop"), simd=True))
+    tile_blk.append(ForRange(k_lp, ZERO, sc.k_dim, ONE, k_outer_blk, Scope("loop")))
+    upd_blk: list[Stmt] = []
+    j_cur_u = Var("lj_u", I)
+    upd_blk.append(Assign(j_cur_u, ops.iadd(j0, jj_u)))
+    _emit_post_score(Load(s_tile, jj_u), j_cur_u, upd_blk)
+    tile_blk.append(ForRange(jj_u, ZERO, jlen, ONE, upd_blk, Scope("loop")))
+    body.append(ForRange(j0, ZERO, sc.n_dim, bj_c, tile_blk, Scope("loop")))
+  else:
+    j_blk.append(Assign(s_acc, zero_c))
+    k_blk: list[Stmt] = []
+    hv = _inline_stage(h_st, (i_var, k_lp), k_blk)
+    wv = _inline_stage(w_st, (j_lp, k_lp), k_blk)
+    if sc.score_op == "sqdist":
+      diff = Var("ldiff", elt)
+      k_blk.append(Assign(diff, ops.prim("sub", (hv, wv), elt)))
+      term: Expr = ops.prim("mul", (diff, diff), elt)
+    else:
+      term = ops.prim("mul", (hv, wv), elt)
+    k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, term), elt)))
+    j_blk.append(ForRange(k_lp, ZERO, sc.k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [s_acc])))
+    _emit_post_score(s_acc, j_lp, j_blk)
+    body.append(ForRange(j_lp, ZERO, sc.n_dim, ONE, j_blk, Scope("loop")))
 
   lse_expr = ops.prim("add", (m_acc, ops.prim("log", (l_acc,), elt)), elt)
   out_bufs: dict[str, Var] = {}
@@ -2165,6 +2247,10 @@ def _build_monoid_lse_tile(
     # (picked - m) - log(l) == picked - (m + log(l))
     body.append(Store(out_buf, row_flat, ops.prim("sub", (picked_acc, lse_expr), elt)))
     out_bufs["out"] = out_buf
+  elif mode == "lse_minus_picked" and tgt_var is not None:
+    # log(l) - (picked - m) == (m + log(l)) - picked
+    body.append(Store(out_buf, row_flat, ops.prim("sub", (lse_expr, picked_acc), elt)))
+    out_bufs["lse_sub_picked"] = out_buf
   elif mode == "picked_minus_m" and tgt_var is not None:
     # Training form where picked = z[i, y_i] = logit[i, y_i] - m_i is stored alongside m_i and l_i!
     body.append(Store(out_buf, row_flat, ops.prim("sub", (picked_acc, m_acc), elt)))
@@ -2510,7 +2596,7 @@ def _fuse_block(
           if m_only is not None:
             m_buf = m_only
             c_stmts.append(block[p1])
-            p1b = _scan_to_next_map(p1 + 1, f_after_z, hoist_m)
+            p1b = _scan_to_next_map(p1 + 1, f_after_z, hoist_m, skip_independent_of={sc.out_buf.uid, m_buf.uid})
             if p1b is not None:
               zb = _match_ew_row_transform_map(
                 block[p1b], sc.out_buf, m_buf, sc.batch_shape, sc.m_dim, sc.n_dim, f_after_z, "sub"
@@ -2520,6 +2606,41 @@ def _fuse_block(
                 z_pos = p1b
                 c_stmts.append(block[p1b])
               else:
+                # Direct fused CCE form (e.g. par.map(row_loss, h, targets)):
+                # S -> M -> out = log(sum(exp(S - M))) - (S[i, tgt[i]] - M[i]) (no 2D Z buffer!).
+                m_direct = _match_cce_out_map(
+                  block[p1b], sc.out_buf, m_buf, sc.batch_shape, sc.m_dim, sc.n_dim, sc.elt, f_after_z, fused_sub_m=True
+                )
+                if m_direct is not None:
+                  out_buf, s_buf, idx_prefix, idx_j, mode = m_direct
+                  c_stmts.append(block[p1b])
+                  dead_uids = {sc.out_buf.uid}
+                  in_chain = _buf_read_counts(c_stmts, dead_uids)
+                  m_dead = (
+                    m_buf.uid in binfo.local_allocs
+                    and m_buf.uid not in binfo.escapes
+                    and binfo.readers.get(m_buf.uid, 0) == _buf_read_counts(c_stmts, {m_buf.uid})[m_buf.uid]
+                  )
+                  if m_dead:
+                    dead_uids.add(m_buf.uid)
+                  if binfo.readers.get(sc.out_buf.uid, 0) == in_chain[sc.out_buf.uid]:
+                    for h_st in hoist_before + hoist_m:
+                      if isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids:
+                        continue
+                      out.append(h_st)
+                    for chk in sc.pre_checks:
+                      out.append(chk)
+                    out_map = block[p1b]
+                    assert isinstance(out_map, IndexMap)
+                    tile = _build_monoid_lse_tile(
+                      sc, out_buf, None if m_dead else m_buf, s_buf, out_map.index, idx_prefix, idx_j, mode, f_after_z
+                    )
+                    out.append(tile)
+                    gone.update(dead_uids)
+                    walk_facts = f_after_z
+                    k = p1b + 1
+                    changed = True
+                    continue
                 # Training order: S -> M -> S_exp=sum(exp(S-M)) -> Z=S-M -> Picked=Z[i, tgt[i]]
                 s_exp_buf = _match_row_sum_exp_score_mod_map(
                   block[p1b], sc.out_buf, m_buf, sc.batch_shape, sc.m_dim, sc.n_dim, f_after_z

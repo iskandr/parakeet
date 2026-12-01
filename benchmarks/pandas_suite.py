@@ -274,6 +274,17 @@ def indicator_frame(frame):
   return encoded.region_east.values, encoded.region_west.values, encoded.region_central.values
 
 
+@par.jit
+def aligned_difference(left, right):
+  result = left - right
+  return result.index.levels[0], result.values.fillna(np.nan)
+
+
+@par.jit
+def range_difference(left, right):
+  return (left - right).values.fillna(np.nan)
+
+
 def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> dict:
   from benchmarks.harness import time_callable
 
@@ -869,6 +880,40 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     indicators = native_dummies()
     with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
+      keys = np.arange(4096, dtype=np.int64)
+      left = pd.Series(rng.normal(size=len(keys)), index=rng.permutation(keys * 2), name="reading")
+      right = pd.Series(rng.normal(size=len(keys)), index=rng.permutation(keys + 1024), name="reading")
+      aligned = left - right
+
+      def check_aligned(actual):
+        np.testing.assert_array_equal(actual[0], aligned.index)
+        np.testing.assert_allclose(actual[1], aligned.values, equal_nan=True)
+
+      workloads["index_alignment"] = {
+        "label": "Outer alignment of shuffled Series (4,096 rows per side)",
+        "arms": {
+          "Parakeet (native pandas inputs)": _pk_bench(
+            lambda: aligned_difference(left, right), repeats, check=check_aligned
+          ),
+          "pandas (eager)": _bench(lambda: left - right, repeats),
+        },
+      }
+      short = pd.Series(rng.standard_normal(64_000), name="x")
+      long = pd.Series(rng.standard_normal(96_000), name="x")
+      expected_range = (short - long).to_numpy()
+
+      def check_ranges(actual):
+        np.testing.assert_allclose(actual, expected_range, equal_nan=True)
+
+      workloads["range_alignment"] = {
+        "label": "Outer alignment of default ranges (64k and 96k rows)",
+        "arms": {
+          "Parakeet (native pandas inputs)": _pk_bench(
+            lambda: range_difference(short, long), repeats, check=check_ranges
+          ),
+          "pandas (eager)": _bench(lambda: short - long, repeats),
+        },
+      }
       workloads["query_eval"] = {
         "label": "Static query and column arithmetic (500k rows)",
         "arms": {

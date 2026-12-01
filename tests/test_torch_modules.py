@@ -98,3 +98,28 @@ def test_vjp_of_lazy_outputs_including_zero_dimensional_loss():
   _, backward = par.vjp(pair, x)
   (grad,) = backward((np.asarray(2.0), np.asarray(3.0)))
   np.testing.assert_allclose(grad, 2 / len(x) + 6 * x)
+
+
+@pytest.mark.parametrize("targets", [[-100, 2, 1, -100], [-100] * 4, []])
+def test_cross_entropy_keeps_ignored_classes_out_of_the_gradient(targets):
+  class Loss(torch.nn.Module):
+    def forward(self, scores, classes):
+      return torch.nn.functional.cross_entropy(scores, classes)
+
+  x = torch.linspace(-1, 1, len(targets) * 3).reshape(len(targets), 3).requires_grad_()
+  y = torch.tensor(targets, dtype=torch.int64)
+  mod = Loss()
+  actual, expected = par.jit(mod)(x, y), mod(x, y)
+  torch.testing.assert_close(actual, expected, equal_nan=True)
+  torch.testing.assert_close(torch.autograd.grad(actual, x)[0], torch.autograd.grad(expected, x)[0])
+
+
+def test_cross_entropy_rejects_nonignored_out_of_bounds_labels():
+  @par.jit
+  def loss(x, y):
+    return torch.nn.functional.cross_entropy(x, y)
+
+  with torch.no_grad():
+    for bad in (-1, 4):
+      with pytest.raises(ValueError, match="target out of range"):
+        loss(torch.ones(2, 4), torch.tensor([bad, -100]))

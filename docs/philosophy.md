@@ -14,7 +14,7 @@ dependence analysis.
 Parakeet bridges that gap with one guiding idea: **keep array programs in
 algebraic operator form (data-parallel "adverbs" such as map, reduce, and scan
 over explicit index spaces) all the way through optimization.** That single
-design choice unifies five principles:
+design choice unifies the core principles of the compiler:
 
 1. **Specialize on types, values, and shape buckets at call time.** Python
    functions act as templates specialized on argument dtypes, array ranks,
@@ -92,3 +92,8 @@ dedicated reference pages so they stay in sync with the codebase:
   cuBLAS; tile sizes are chosen analytically from `TargetProfile` rather than
   online autotuning; chunkwise `TileScan` covers affine and bilinear
   recurrences rather than arbitrary scans.
+
+---
+
+**Next:** [Compiler pipeline](internals.md) walks through specialization,
+elaboration, middle-end passes, lowering, and code generation end to end.

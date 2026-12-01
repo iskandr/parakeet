@@ -2,7 +2,7 @@
 
 This reference maps each algebraic rewrite to its compiler pass. See
 [Algebraic optimization](algebra.md) for the conceptual walkthrough and
-[why the 16 passes run in order](algebra.md#pass-order), and
+[why passes run in phase order](algebra.md#pass-order), and
 [Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
 for Parakeet's background.
 
@@ -13,7 +13,7 @@ for Parakeet's background.
 1. **During [elaboration](internals.md#2-elaboration):** array expressions stay
    *delayed* (lazy index-to-value expressions without a materialized buffer),
    so simple producer-consumer chains fuse on construction.
-2. **In the middle end:** 16 passes in `parakeet.transforms.pipeline.PASSES`
+2. **In the middle end:** the passes in `parakeet.transforms.pipeline.PASSES`
    rewrite the emitted [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
    (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexExpand`,
    `IndexScatter`, `IndexWavefront`) before loop lowering. Inspect what fired
@@ -165,6 +165,6 @@ selects values and adjoints by `c`.
 
 ---
 
-**Next:** [Compiler architecture](internals.md) walks through specialization,
-elaboration, all 12 middle-end passes, lowered loop IR, and C/Metal/CUDA
-codegen.
+**Next:** [Supported functions](supported.md) lists the complete API and wrapper
+coverage, or return to [Compiler pipeline](internals.md) for the end-to-end
+execution walkthrough.

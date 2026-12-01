@@ -555,3 +555,47 @@ print("finite-fill-ok")
   env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
   proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, check=False)
   assert proc.returncode == 0 and "finite-fill-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_cross_entropy_par_fuses_to_monoid_lse_cpu_and_cuda_sim(tmp_path):
+  """par.map(row_loss, h, targets) must fuse to the same 1-pass monoid_lse tile as NumPy CCE."""
+  from examples.algebraic_gallery import cross_entropy_numpy, cross_entropy_par
+
+  rng = np.random.default_rng(77)
+  h = rng.standard_normal((32, 24)).astype(np.float32)
+  w = rng.standard_normal((24, 96)).astype(np.float32)
+  tgt = rng.integers(0, 96, size=32, dtype=np.int64)
+
+  with parakeet.options(backend="c", blas=False, verify=True):
+    rep = parakeet.show_rewrite(cross_entropy_par, h, w, tgt)
+    assert "monoid_lse" in rep.monoidal_plans
+    assert rep.after_tiles >= 1
+    ref = cross_entropy_numpy(h, w, tgt)
+    got = cross_entropy_par(h, w, tgt)
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+  if sys.platform == "win32":
+    return
+
+  # Also verify under simulated CUDA codegen (exercising lse_sub_picked GPU epilogue)!
+  code = """
+import numpy as np, parakeet as par
+from examples.algebraic_gallery import cross_entropy_numpy, cross_entropy_par
+
+rng = np.random.default_rng(77)
+h = rng.standard_normal((32, 24)).astype(np.float32)
+w = rng.standard_normal((24, 96)).astype(np.float32)
+tgt = rng.integers(0, 96, size=32, dtype=np.int64)
+with par.options(backend="cuda", blas=False, device_threshold=1, device_fallback="error", verify=True):
+    rep = par.show_rewrite(cross_entropy_par, h, w, tgt)
+    assert "monoid_lse" in rep.monoidal_plans, rep
+    got = cross_entropy_par(h, w, tgt)
+ref = cross_entropy_numpy(h, w, tgt, _backend="c")
+np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+print("cce-par-cuda-sim-ok")
+"""
+  script = tmp_path / "run_cce_par_sim.py"
+  script.write_text(code)
+  env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
+  proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, check=False)
+  assert proc.returncode == 0 and "cce-par-cuda-sim-ok" in proc.stdout, proc.stdout + proc.stderr

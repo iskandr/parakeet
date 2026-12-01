@@ -128,21 +128,23 @@ def collect(bundles):
   return groups
 
 
-def status(row):
+def status(row, *, other_ran: bool = False, is_parakeet: bool = False):
   if not row:
-    return "—"
+    return "Not run on this backend" if (other_ran and is_parakeet) else "—"
   if row.get("samples_ms"):
     if row.get("first_step", {}).get("error"):
-      return "Failed first-step check"
+      err = str(row["first_step"]["error"]).splitlines()[0].replace("|", " / ")[:100]
+      return f"Failed first-step check ({err})"
     if "loss_mismatch_vs_ref" in row:
       return f"{row['median_ms']:,.3f} (initial loss differs by {row['loss_mismatch_vs_ref']:g})"
     return f"{row['median_ms']:,.3f}"
   reason = str(row.get("error") or row.get("skipped") or row.get("unsupported") or "No samples")
+  first_line = reason.splitlines()[0].replace("|", " / ")
   if "MemoryError" in reason or "out of memory" in reason.lower():
     return "Memory limit"
   if "BackendUnavailable" in reason or row.get("unsupported"):
-    return "Unsupported"
-  return reason.splitlines()[0].replace("|", " / ")[:100]
+    return f"Failed ({first_line[:110]})"
+  return f"Failed ({first_line[:110]})"
 
 
 def first_call(row):
@@ -234,7 +236,9 @@ def render(group, key, w, assets, release):
   lines.extend(["| " + " | ".join(header) + " |", "|---" + "|---:" * (len(header) - 1) + "|"])
   for label in dict.fromkeys(label for d in devices for label in w.arms[d]):
     rows = [w.arms[d].get(label, {}) for d in devices]
-    values = [status(row) for row in rows] + [first_call(row) for row in rows]
+    is_pk = label.lower().startswith("parakeet")
+    any_ran = any(bool(r.get("samples_ms")) for r in rows)
+    values = [status(row, other_ran=any_ran, is_parakeet=is_pk) for row in rows] + [first_call(row) for row in rows]
     if group == "nanogpt" and "A100 launches/step" in header:
       for row in rows:
         check = row.get("first_step", {})
@@ -254,6 +258,51 @@ def render(group, key, w, assets, release):
         size = sum(item["bytes"] for item in scratch if item["shared_score_tile"] == shared)
         values.append(f"{size / 1024:,.1f}")
     lines.append("| " + " | ".join([label.replace("|", " / "), *values]) + " |")
+  return "\n".join(lines)
+
+
+def render_failure_summary(bundles):
+  """Render an explicit cross-backend failure and parity audit table."""
+  from benchmarks.__main__ import cross_backend_audit
+
+  audit = cross_backend_audit(dict(zip(DEVICES, bundles, strict=True)))
+  failures = audit["arm_failures"]
+  gaps = audit["cross_backend_gaps"]
+  lines = ["### Backend failure & cross-backend parity audit", ""]
+  if not failures:
+    lines.append("Parakeet and comparator arm failures (excluding expected baseline OOMs): **0**.")
+  else:
+    lines.extend(
+      [
+        f"Recorded **{len(failures)}** arm failure(s):",
+        "",
+        "| Backend | Stage / path | Arm | Error |",
+        "|---|---|---|---|",
+      ]
+    )
+    for item in failures:
+      path = " / ".join(str(p) for p in item.get("path", ()))
+      arm = str(item.get("method") or "—").replace("|", " / ")
+      err = str(item.get("error", "")).splitlines()[0].replace("|", " / ")[:140]
+      lines.append(f"| {item['device']} | `{path}` | {arm} | {err} |")
+  lines.append("")
+  if not gaps:
+    lines.append("Cross-backend Parakeet parity gaps (succeeded on one backend, failed/missing on another): **0**.")
+  else:
+    lines.extend(
+      [
+        f"Cross-backend Parakeet coverage gaps (**{len(gaps)}** arm(s) succeeded on one backend and failed or did not run on another):",
+        "",
+        "| Stage | Workload | Parakeet arm | Succeeded on | Failed / missing on | Reason |",
+        "|---|---|---|---|---|---|",
+      ]
+    )
+    for g in gaps:
+      ok = ", ".join(g["succeeded_on"])
+      reason = str(g["reason"]).replace("|", " / ")[:120]
+      lines.append(
+        f"| `{g['stage']}` | `{g['workload']}` | {g['arm']} | {ok} | {g['failed_or_missing_on']} | {reason} |"
+      )
   return "\n".join(lines)
 
 
@@ -282,7 +331,7 @@ def render_hardware(bundles):
     if links:
       jobs.append(f"{device} runs · " + " · ".join(links))
   blocks.insert(1, "")
-  return "\n".join(blocks) + "\n\n" + "\n\n".join(jobs)
+  return "\n".join(blocks) + "\n\n" + "\n\n".join(jobs) + "\n\n" + render_failure_summary(bundles)
 
 
 def render_guide(bundles):

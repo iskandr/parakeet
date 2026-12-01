@@ -169,6 +169,74 @@ PK_INLINE uint16_t pk_f32_to_bf16(float f) {
 }
 #endif
 
+/* Binary16 uses raw storage at the ABI. The portable path rounds ties to even. */
+PK_INLINE float pk_f16_to_f32(uint16_t h) {
+#if defined(__METAL_VERSION__)
+  return (float)as_type<half>(h);
+#elif defined(__CUDA_ARCH__)
+  float result;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(h));
+  return result;
+#else
+  uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 31u, frac = h & 1023u, bits;
+  if (exp == 0 && frac != 0) {
+    int shift = pk_clz_u32(frac) - 21;
+    bits = ((uint32_t)(113 - shift) << 23) | ((frac << (shift + 13)) & 0x7fffffu);
+  } else {
+    bits = ((exp == 31 ? 255u : exp == 0 ? 0u : exp + 112u) << 23) | (frac << 13);
+  }
+  bits |= sign;
+  float result;
+  memcpy(&result, &bits, sizeof(result));
+  return result;
+#endif
+}
+
+PK_INLINE uint16_t pk_f32_to_f16(float value) {
+#if defined(__METAL_VERSION__)
+  return as_type<ushort>((half)value);
+#elif defined(__CUDA_ARCH__)
+  uint16_t result;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(result) : "f"(value));
+  return result;
+#else
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  uint32_t sign = (bits >> 16) & 0x8000u, frac = bits & 0x7fffffu;
+  int exp = (int)((bits >> 23) & 255u) - 127;
+  if (exp == 128 && frac) return (uint16_t)(sign | 0x7e00u | (frac >> 13));
+  if (exp > 15) return (uint16_t)(sign | 0x7c00u);
+  if (exp < -25) return (uint16_t)sign;
+  int shift = 13 + (exp < -14 ? -14 - exp : 0);
+  uint32_t mant = 0x800000u | frac;
+  uint32_t rounded = (mant + ((1u << (shift-1)) - 1u) + ((mant >> shift) & 1u)) >> shift;
+  return (uint16_t)(sign | ((exp >= -14 ? (uint32_t)(exp + 14) << 10 : 0u) + rounded));
+#endif
+}
+
+#if !defined(__METAL_VERSION__)
+PK_INLINE uint16_t pk_f64_to_low(double value, int mant_bits, int bias) {
+  uint64_t bits;
+#if defined(__CUDA_ARCH__)
+  bits = (uint64_t)__double_as_longlong(value);
+#else
+  memcpy(&bits, &value, sizeof(bits));
+#endif
+  uint32_t sign = (uint32_t)(bits >> 48) & 0x8000u;
+  uint64_t frac = bits & ((UINT64_C(1) << 52) - 1);
+  uint32_t inf = (uint32_t)(2*bias+1) << mant_bits;
+  int exp = (int)((bits >> 52) & 2047u) - 1023;
+  if (exp == 1024 && frac) return (uint16_t)(sign | inf | (1u << (mant_bits-1)) | (frac >> (52-mant_bits)));
+  if (exp > bias) return (uint16_t)(sign | inf);
+  int shift = 52 - mant_bits + (exp < 1-bias ? 1-bias-exp : 0);
+  if (shift > 53) return (uint16_t)sign;
+  uint64_t mant = (UINT64_C(1) << 52) | frac;
+  uint64_t rounded = (mant + ((UINT64_C(1) << (shift-1)) - 1) + ((mant >> shift) & 1u)) >> shift;
+  return (uint16_t)(sign | ((exp >= 1-bias ? (uint32_t)(exp+bias-1) << mant_bits : 0u) + rounded));
+}
+#endif
+
 PK_INLINE uint8_t pk_bswap_u8(uint8_t x) { return x; }
 PK_INLINE uint16_t pk_bswap_u16(uint16_t x) { return (uint16_t)((x >> 8) | (x << 8)); }
 PK_INLINE uint32_t pk_bswap_u32(uint32_t x) {

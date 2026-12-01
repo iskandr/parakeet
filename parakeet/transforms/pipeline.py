@@ -11,6 +11,8 @@ runs.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from ..config import config
 from ..syntax import ir
 from . import (
@@ -31,6 +33,88 @@ from . import (
   tiling,
 )
 from .verify import verify, verify_schedule, verify_target_hull
+
+
+@dataclass(slots=True)
+class IRFeatures:
+  """Lightweight single-pass IR inventory used for demand-driven pass gating.
+
+  Skipping a pass whose required IR constructs are completely absent is a
+  guaranteed semantic no-op that avoids rebuilding full-function analyses
+  (``BufferInfo`` / ``IndexFacts``) on large unrolled models.
+  """
+
+  has_loops: bool = False
+  has_maps: bool = False
+  has_reduces: bool = False
+  has_filters: bool = False
+  has_scans: bool = False
+  has_scatters: bool = False
+  has_nested_owned_map: bool = False
+  has_ordered_carry: bool = False
+  has_gemm: bool = False
+
+  @classmethod
+  def scan(cls, fn: ir.Function) -> IRFeatures:
+    f = cls()
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, (ir.ForRange, ir.While)):
+        f.has_loops = True
+      elif isinstance(s, ir.IndexMap):
+        f.has_maps = True
+        if s.scope.owned and not s.ordered:
+          f.has_nested_owned_map = True
+      elif isinstance(s, ir.IndexReduce):
+        f.has_reduces = True
+        if not f.has_ordered_carry and any(fld.carries for fld in s.folds):
+          f.has_ordered_carry = True
+      elif isinstance(s, ir.IndexFilter):
+        f.has_filters = True
+      elif isinstance(s, ir.IndexScan):
+        f.has_scans = True
+      elif isinstance(s, ir.IndexScatter):
+        f.has_scatters = True
+      elif isinstance(s, ir.Assign) and isinstance(s.value, ir.RtCall) and s.value.name == "gemm":
+        f.has_gemm = True
+    return f
+
+
+def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
+  is_gpu = bool(getattr(options.target, "is_gpu", False))
+  if name == "loop lift":
+    return feats.has_loops
+  if name == "pointwise recurrence interchange":
+    return feats.has_loops and feats.has_maps
+  if name == "index network planning":
+    return bool(options.fusion) and (feats.has_reduces or (bool(options.blas) and feats.has_gemm))
+  if name == "map distribution":
+    return bool(options.fusion) and feats.has_nested_owned_map
+  if name == "private workspace tiling":
+    return is_gpu and feats.has_nested_owned_map
+  if name == "vertical fusion":
+    return bool(options.fusion) and (
+      feats.has_maps or feats.has_scans or feats.has_reduces or feats.has_filters or feats.has_scatters
+    )
+  if name == "filter fusion":
+    return bool(options.fusion) and feats.has_filters
+  if name == "sibling fusion":
+    return bool(options.fusion) and (feats.has_maps or feats.has_reduces or feats.has_scatters)
+  if name in ("contraction reassociation", "monoidal tiling", "row pipeline fusion"):
+    return bool(options.fusion) and feats.has_reduces
+  if name == "chunkwise scan":
+    return bool(options.tiling) and (feats.has_scans or feats.has_loops)
+  if name == "pairwise fold tiling":
+    return bool(options.tiling) and feats.has_ordered_carry
+  if name in ("projected reduction tiling", "reduction interchange", "shared-factor tiling", "tiling"):
+    return bool(options.tiling) and feats.has_reduces
+  return True
+
+
+# Passes that can introduce new operator kinds requiring an updated IRFeatures scan.
+_REFRESH_AFTER = frozenset(
+  {"loop lift", "map distribution", "private workspace tiling", "index network planning", "chunkwise scan"}
+)
+
 
 FUSION_PASSES = [
   ("vertical fusion", fusion.fuse_vertical),
@@ -70,11 +154,15 @@ def run(fn: ir.Function, options, trace=None) -> None:
   if check:
     verify(fn, "before passes")
   off = set(getattr(options, "skip", ()))
+  feats = IRFeatures.scan(fn)
   for name, apply in PASSES:
     if name not in off:
-      apply(fn, options)  # type: ignore[operator]
-      if check:
-        verify(fn, f"after {name}")
+      if _pass_needed(name, feats, options):
+        apply(fn, options)  # type: ignore[operator]
+        if name in _REFRESH_AFTER:
+          feats = IRFeatures.scan(fn)
+        if check:
+          verify(fn, f"after {name}")
       if trace is not None:
         trace(name, fn)
   schedule.schedule_ops(fn, options)

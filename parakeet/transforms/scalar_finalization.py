@@ -1,4 +1,4 @@
-"""Place the final folds and their scalar consumers in the kernel that writes a rank-zero result."""
+"""Schedule scalar tensor writes and their final reductions on CUDA."""
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -14,10 +14,15 @@ class Finalization:
 
 
 def plan_scalar_results(fn):
-  """Find closed, single-definition scalar computations consumed by a rank-zero array store."""
+  """Find device-backed scalar expressions that feed a singleton array store."""
   outputs = {
     r.buf.uid for r in fn.results if isinstance(r, ir.ArrayResult) and not r.shape and isinstance(r.buf, ir.Var)
   }
+  # The scalar adjoint of a tensor operation may live in an internal singleton
+  # rather than a function result. Its producer and consumers share device storage.
+  outputs.update(
+    s.var.uid for s in fn.body if isinstance(s, ir.Alloc) and isinstance(s.count, ir.Const) and s.count.value == 1
+  )
   if not outputs:
     return {}
   definitions = Counter()
@@ -56,6 +61,11 @@ def plan_scalar_results(fn):
       and isinstance(s.index, ir.Const)
       and s.index.value == 0
     ):
+      if any(isinstance(node, ir.Load) for node in ir.walk_expr(s.value)) and all(
+        isinstance(node, (ir.Const, ir.Var, ir.Load, ir.Cast, ir.Prim)) for node in ir.walk_expr(s.value)
+      ):
+        locations[id(s)] = Finalization()
+        continue
       producers = {}
       work = [s.value]
       has_fold = False
