@@ -656,6 +656,36 @@ class ArrayMixin:
     """1-d C-order view of ``arr`` (copying only if it is strided)."""
     return self.reshape(arr, (self.tmp(iprod(arr.shape), "size"),), checked=True)
 
+  def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...]):
+    """Prove that a reshaped block of adjacent axes has an affine address.
+
+    Unchanged leading and trailing dimensions may have arbitrary strides.
+    Within the block, increasing the last logical index must advance by a
+    constant physical stride, including across each old axis boundary.
+    """
+    left = 0
+    while left < min(arr.rank, len(shape)) and self.dim_equal(arr.shape[left], shape[left]):
+      left += 1
+    old_end, new_end = arr.rank, len(shape)
+    while min(old_end, new_end) > left and self.dim_equal(arr.shape[old_end - 1], shape[new_end - 1]):
+      old_end -= 1
+      new_end -= 1
+    step, expected = ONE, None
+    for axis in reversed(range(left, old_end)):
+      dim = arr.shape[axis]
+      if isinstance(dim, Const) and dim.value == 1:
+        continue
+      stride = arr.strides[axis]
+      if expected is None:
+        step = stride
+      else:
+        actual = self.pure_defs.get(stride.uid, stride) if isinstance(stride, Var) else stride
+        if not self.dim_equal(stride, expected) and not same(actual, expected):
+          return None
+      expected = imul(stride, dim)
+    middle = self.c_strides(shape[left:new_end])
+    return (*arr.strides[:left], *(self.tmp(imul(s, step), "stride") for s in middle), *arr.strides[old_end:])
+
   def reshape(self, arr: ArrayVal, shape: Sequence[Expr], checked: bool = False) -> ArrayVal:
     shape = list(shape)
     arr = self.settle(arr)
@@ -697,21 +727,17 @@ class ArrayMixin:
     shape_t = tuple(self.tmp(d, "dim") for d in shape)
     if len(shape_t) == arr.rank and all(self.dim_equal(a, b) for a, b in zip(shape_t, arr.shape)):
       return arr
-    if arr.buf is not None and not arr.contig and self.tape is not None and not self.tape.muted:
-      if self.tape.is_active(self, arr):
-        arr = self.materialize(arr)  # then the reshaped array is a view again
-    if arr.buf is not None and arr.contig:
-      out = ArrayVal(
-                arr.elt, shape_t, buf=arr.buf, offset=arr.offset,
-                strides=self.c_strides(shape_t), roots=arr.roots, contig=True,
-            )  # fmt: skip
-      out.inj = arr.inj
-      return out
-    if arr.rank <= 1 and len(shape_t) >= 1 and arr.buf is not None:
-      # a strided 1-d (or 0-d) source: scale the C strides of the new shape
-      base = arr.strides[0] if arr.rank == 1 else ZERO
-      strides = tuple(self.tmp(imul(s, base), "stride") for s in self.c_strides(shape_t))
-      return ArrayVal(arr.elt, shape_t, buf=arr.buf, offset=arr.offset, strides=strides, roots=arr.roots)
+    if arr.buf is not None:
+      strides = self.c_strides(shape_t) if arr.contig else self.reshape_view_strides(arr, shape_t)
+      if strides is None and self.tape is not None and not self.tape.muted and self.tape.is_active(self, arr):
+        arr = self.materialize(arr)
+        strides = self.c_strides(shape_t)
+      if strides is not None:
+        out = ArrayVal(
+          arr.elt, shape_t, buf=arr.buf, offset=arr.offset, strides=strides, roots=arr.roots, contig=arr.contig
+        )
+        out.inj = arr.inj
+        return out
     # general case: index arithmetic over the source (copies when stored into)
     self.consume(arr)
     src_shape = arr.shape
@@ -949,6 +975,8 @@ class ArrayMixin:
       else:
         neg = Const(-1, I)
         start = isub(dim, 1) if sl.start is None else self._slice_bound(sl.start, dim, neg, False)
+        if sl.start is None and sl.stop is None and step.value == -1:
+          return self.tmp(start, "start"), step, dim
         stop = neg if sl.stop is None else self._slice_bound(sl.stop, dim, neg, False)
         span = idiv(iadd(isub(start, stop), -step.value - 1), -step.value)
         length = self.tmp(imax(span, 0), "len")
