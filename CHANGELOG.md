@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.28.14
+
+- Compile local integer, tuple and byte-slice sets and write-then-read posting indexes. Preserve independent live CUDA buffers across host library calls.
+
 ## 1.28.13
 
 - Added native compressed sparse and AnnData inputs, normalized Arrow alignment batches and pysam snapshots. Compiled operations include sparse products, row normalization, coverage and pileup.

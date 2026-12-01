@@ -37,11 +37,17 @@ from .numpy_lib import matmul
 def contains(el, container, item):
   """``item in container`` for tuples, lists, sets, dicts, records, strings, and arrays."""
   from ..errors import TypeInferenceError
+  from ..frontend import local_groups, local_sets
   from ..index import FrozenHashTable, SortedIndex
   from ..ndtypes import WeakBool
   from ..syntax import ir, ops
   from ..syntax.values import ArrayVal, ListVal, RangeVal, describe
 
+  if isinstance(container, local_groups.GroupMap):
+    _, row = local_groups.lookup(el, container, item)
+    return ops.cmp("ge", row, ops.ZERO)
+  if isinstance(container, local_sets.LocalSet):
+    return local_sets.contains(el, container, item)
   if isinstance(container, SortedIndex):
     return index_lib._sorted_index_contains(el, container, item)
   if isinstance(container, FrozenHashTable):
@@ -93,12 +99,6 @@ def contains(el, container, item):
     return acc
   if isinstance(container, RangeVal):
     container = el.range_array(container)
-  from ..index import FrozenHashTable, SortedIndex
-
-  if isinstance(container, SortedIndex):
-    return index_lib._sorted_index_contains(el, container, item)
-  if isinstance(container, FrozenHashTable):
-    return index_lib._hashtable_contains(el, container, item)
   if isinstance(container, ArrayVal):
     from ..prims import UFUNCS
 

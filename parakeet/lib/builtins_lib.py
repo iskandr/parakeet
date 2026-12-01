@@ -15,6 +15,7 @@ import numpy as np
 
 from .. import prims
 from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
+from ..frontend import byte_keys, local_groups, local_sets
 from ..index import FrozenHashTable, SortedIndex
 from ..ndtypes import Bool, WeakBool, WeakFloat, WeakInt
 from ..ragged import RaggedArray
@@ -44,6 +45,14 @@ UF = prims.UFUNCS
 
 @register(len)
 def _len(el, x):
+  if isinstance(x, local_groups.GroupMap):
+    return local_groups.freeze(el, x).permutation.shape[0]
+  if isinstance(x, local_sets.LocalSet):
+    return local_sets.length(el, x)
+  if isinstance(x, byte_keys.ByteRows):
+    return x.ids.shape[0]
+  if isinstance(x, local_sets.SortedRows):
+    return x.columns[0].shape[0]
   if isinstance(x, ArrayVal):
     if x.rank == 0:
       raise el.error(TypeInferenceError, "len() of a 0-d array")
@@ -491,6 +500,8 @@ def _all(el, x):
 @register(sorted)
 def _sorted(el, x, *, reverse=False):
   rev = reverse if isinstance(reverse, bool) else el.static_bool(reverse, "reverse")
+  if isinstance(x, local_sets.LocalSet):
+    return local_sets.sorted_rows(el, x, rev)
   if isinstance(x, dict):
     return ListVal(builtins.sorted(x.keys(), reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
   if isinstance(x, (set, frozenset)):
