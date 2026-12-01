@@ -33,8 +33,18 @@ def _ref_dihedral_np(p0, p1, p2, p3):
   n1 = np.cross(b1, b2)
   n2 = np.cross(b2, b3)
   u2 = b2 / np.linalg.norm(b2, axis=-1, keepdims=True)
-  m1 = np.cross(n1, u2)
+  m1 = np.cross(u2, n1)
   return np.arctan2(np.sum(m1 * n2, axis=-1), np.sum(n1 * n2, axis=-1))
+
+
+def test_signed_dihedral_reflects_handedness():
+  from examples.bio_extended import _dihedral_scalar, _dihedral_vec_np
+
+  points = np.array([[0.0, 1, 0], [0, 0, 0], [1, 0, 0], [1, 0, 1]])
+  for z in (-1, 1):
+    points[-1, -1] = z
+    np.testing.assert_allclose(_dihedral_scalar(*points), z * np.pi / 2)
+    np.testing.assert_allclose(_dihedral_vec_np(*points), z * np.pi / 2)
 
 
 def test_ramachandran_dihedrals_all_styles():

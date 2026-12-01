@@ -407,7 +407,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     check=lambda y: np.testing.assert_array_equal(y, ref_gotoh),
   )
 
-  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh + traceback (200 × 128 bp)", "arms": gotoh_arms}
+  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh_arms}
 
   # 3. 2048-bit Morgan fingerprint Tanimoto 1-NN (256 queries x 8,192 library compounds)
   q_fp, l_fp = inputs.fingerprints()
@@ -719,7 +719,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     n1 = np.cross(b1, b2)
     n2 = np.cross(b2, b3)
     u2 = b2 / np.linalg.norm(b2, axis=-1, keepdims=True)
-    m1 = np.cross(n1, u2)
+    m1 = np.cross(u2, n1)
     return np.arctan2(np.sum(m1 * n2, axis=-1), np.sum(n1 * n2, axis=-1))
 
   def _np_ramachandran():
@@ -760,8 +760,8 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       _biotite_dih,
       repeats,
       check=lambda out: (
-        np.testing.assert_allclose(np.abs(out[0]), np.abs(ref_phi), rtol=1e-4, atol=1e-4),
-        np.testing.assert_allclose(np.abs(out[1]), np.abs(ref_psi), rtol=1e-4, atol=1e-4),
+        np.testing.assert_allclose(np.sin((out[0] - ref_phi) / 2), 0, atol=5e-5),
+        np.testing.assert_allclose(np.sin((out[1] - ref_psi) / 2), 0, atol=5e-5),
       ),
     )
   except Exception as exc:
@@ -799,9 +799,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
             n2z = b2x * b3y - b2y * b3x
             inv_b2 = 1.0 / np.sqrt(b2x * b2x + b2y * b2y + b2z * b2z)
             u2x, u2y, u2z = b2x * inv_b2, b2y * inv_b2, b2z * inv_b2
-            m1x = n1y * u2z - n1z * u2y
-            m1y = n1z * u2x - n1x * u2z
-            m1z = n1x * u2y - n1y * u2x
+            m1x = n1z * u2y - n1y * u2z
+            m1y = n1x * u2z - n1z * u2x
+            m1z = n1y * u2x - n1x * u2y
             ang = np.arctan2(m1x * n2x + m1y * n2y + m1z * n2z, n1x * n2x + n1y * n2y + n1z * n2z)
             if which == 0:
               phi[b, r] = ang
@@ -823,7 +823,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
         n1 = torch.linalg.cross(b1, b2, dim=-1)
         n2 = torch.linalg.cross(b2, b3, dim=-1)
         u2 = b2 / torch.linalg.norm(b2, dim=-1, keepdim=True)
-        m1 = torch.linalg.cross(n1, u2, dim=-1)
+        m1 = torch.linalg.cross(u2, n1, dim=-1)
         return torch.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
 
       return _d(Ct[:, :-1], Nt[:, 1:], CAt[:, 1:], Ct[:, 1:]).numpy(), _d(
@@ -1338,7 +1338,7 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
   workloads = report["workloads"]
   panels = [
     ("edit_distance_1000x256", "Edit distance (1,000 × 256 bp)"),
-    ("gotoh_align_200x128", "Affine-gap Gotoh (200 × 128 bp)"),
+    ("gotoh_align_200x128", "Affine-gap Gotoh scores (200 × 128 bp)"),
     ("tanimoto_256x8192", "2048-bit Tanimoto 1-NN (256 × 8,192)"),
     ("kabsch_rmsd_2000x128", "Batched Kabsch 3D RMSD (2,000 × 128)"),
     ("bam_pileup_2m", "6-channel BAM pileup (2M reads)"),
@@ -1553,7 +1553,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   native_arm(
     gotoh, "Biotite sequences to score", lambda: inputs.gotoh_symbols(native_a, native_b, _backend="cuda"), scores
   )
-  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh (200 × 128 bp)", "arms": gotoh}
+  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh}
   results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
 
   # 2. 2048-bit Tanimoto 1-NN (256 x 8,192 compounds)
@@ -1702,7 +1702,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       n1 = torch.linalg.cross(b1, b2, dim=-1)
       n2 = torch.linalg.cross(b2, b3, dim=-1)
       u2 = b2 / torch.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
-      m1 = torch.linalg.cross(n1, u2, dim=-1)
+      m1 = torch.linalg.cross(u2, n1, dim=-1)
       x = (n1 * n2).sum(dim=-1)
       y = (m1 * n2).sum(dim=-1)
       return torch.atan2(y, x)
@@ -1733,7 +1733,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       n1 = jnp.cross(b1, b2, axis=-1)
       n2 = jnp.cross(b2, b3, axis=-1)
       u2 = b2 / jnp.sqrt(jnp.sum(b2 * b2, axis=-1, keepdims=True))
-      m1 = jnp.cross(n1, u2, axis=-1)
+      m1 = jnp.cross(u2, n1, axis=-1)
       x = jnp.sum(n1 * n2, axis=-1)
       y = jnp.sum(m1 * n2, axis=-1)
       return jnp.arctan2(y, x)
