@@ -1000,7 +1000,7 @@ def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
   parser.add_argument("--configs", nargs="+", choices=tuple(DEFAULT_CONFIGS), default=["small", "medium"])
-  parser.add_argument("--steps", type=int, default=20)
+  parser.add_argument("--steps", type=int, help="Timed steps (default 20, or the published count for --training-gate)")
   parser.add_argument("--no-mapped", action="store_true", help="Skip the per-sequence par.map variant")
   parser.add_argument("--no-host-adam", action="store_true", help="Skip the plain-Python Adam variant")
   parser.add_argument(
@@ -1024,7 +1024,7 @@ def main(argv=None):
   results = run_benchmark(
     list(DEFAULT_CONFIGS) if baseline is not None else args.configs,
     device=args.device,
-    steps=args.steps,
+    steps=args.steps if args.steps is not None else (baseline["steps"] if baseline is not None else 20),
     include_mapped=not args.no_mapped,
     include_host_adam=not args.no_host_adam,
     compare_cuda_compilers=args.compare_cuda_compilers,

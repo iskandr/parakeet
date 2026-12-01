@@ -696,7 +696,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         np.copyto(original, converted, casting="unsafe")
     return result
 
-  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None):
+  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None, *, bound_shapes=False):
     names, values = self._bind(args, kwargs)
     leaves: list = []
     fixups: list = []
@@ -723,8 +723,19 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
     fallback_key = config.device_fallback if backend.device_kind is not None else None
     variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
+    initial_static = frozenset()
+    if bound_shapes:
+      # The bound ABI owns its layouts for its entire lifetime. Reuse the
+      # existing exact-dimension keys so all Index operators see these facts.
+      variant += ("bound_shapes",)
+      initial_static = frozenset(
+        (i, axis)
+        for i, leaf in enumerate(leaves)
+        if isinstance(leaf, (np.ndarray, DeviceArray))
+        for axis in range(len(leaf.shape))
+      )
     type_key = (variant, arg_keys, cell_keys)
-    static = table.static.get(type_key, frozenset())
+    static = table.static.get(type_key, initial_static)
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
     candidates = table.specs.get(full_key)
     if candidates:
@@ -734,13 +745,13 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           return spec, passed, fixups
     with _compile_lock:
       # another thread may have compiled this specialization while we waited
-      static = table.static.get(type_key, frozenset())
+      static = table.static.get(type_key, initial_static)
       full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
       for spec in table.specs.get(full_key, ()):
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
           return spec, passed, fixups
-      spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options)
+      spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static)
     passed = self._match(spec, leaves, fixups)
     if passed is None:
       raise InternalError(f"freshly compiled specialization of {self.fn.__name__} does not match its arguments")
@@ -813,8 +824,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         e.add_note(f"while compiling {self.fn.__qualname__}({', '.join(sig.describe(k) for k in arg_keys)})")
         raise
 
-  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options) -> Specialization:
-    state = ElabState(static_leaves=set(table.static.get(type_key, ())))
+  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static) -> Specialization:
+    state = ElabState(static_leaves=set(static))
     elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
     from .transforms import pipeline
 
@@ -874,11 +885,12 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
     The returned callable accepts positional replacements for the named runtime
     scalars in ``varying``. Array contents stay live, including in-place writes.
-    The binding snapshots the container structure and backend options.
+    The binding snapshots the container structure and backend options, and compiles
+    using the fixed array dimensions.
     """
     backend_name = kwargs.pop("_backend", None)
     names, _ = self._bind(args, kwargs)
-    spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
+    spec, leaves, fixups = self._prepare(args, kwargs, backend_name, bound_shapes=True)
     if fixups:
       raise ValueError("binding requires directly representable input buffers")
     if isinstance(varying, str):

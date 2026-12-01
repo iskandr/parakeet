@@ -208,3 +208,18 @@ def test_bound_runtime_scalars_and_live_buffers():
     w.flags.writeable = False
     with pytest.raises(ValueError, match="read-only"):
       fn(1.0, 2)
+
+
+def test_bound_dimensions_are_isolated_from_polymorphic_calls():
+  @par.jit
+  def last_column(x):
+    return x[:, x.shape[1] - 1] + x.shape[0]
+
+  for shape in [(2, 7), (4, 2), (2, 7)]:
+    a = np.arange(np.prod(shape)).reshape(shape)
+    view = last_column.bind(a)
+    expected = a[:, -1] + shape[0]
+    np.testing.assert_array_equal(view(), expected)
+    np.testing.assert_array_equal(last_column(a), expected)
+    a[:, -1] += 3
+    np.testing.assert_array_equal(view(), expected + 3)
