@@ -1042,7 +1042,7 @@ First-call measurements include setup and execution. The shape sweep below runs 
 
 The first 32-core projection run on this revision exceeded the FP64 reference tolerance on a subset of its 1,024 rows. A fresh allocation passed with the same revision, seed and tolerances. In a separate ten-call diagnostic, the largest absolute discrepancy across Parakeet, eager PyTorch and compiled PyTorch was 6.9 × 10⁻⁸. The CPU bundle retains the rejected run and its mismatch coordinates. The intermittent discrepancy remains unexplained.
 
-Each worker checked out the measured v1.29.0 candidate commit listed below. Each CPU worker had its affinity restricted to 32 logical CPUs. GPU timings use hardware CUDA with synchronized measurements. The raw bundles include per-stage hardware and software provenance, input shapes and the observations for each implementation. Every suite bundle was checked for failed jobs and numerical mismatches. A memory limit or unsupported operation appears in its table row. An em dash means the harness did not report that measurement.
+Each worker checked out the measured v1.29.1 candidate commit listed below. Each CPU worker had its affinity restricted to 32 logical CPUs. GPU timings use hardware CUDA with synchronized measurements. The raw bundles include per-stage hardware and software provenance, input shapes and the observations for each implementation. Every suite bundle was checked for failed jobs and numerical mismatches. A memory limit or unsupported operation appears in its table row. An em dash means the harness did not report that measurement.
 
 <!-- hardware records -->
 
@@ -1062,7 +1062,7 @@ A100 runs · [array, pairwise, guide](https://modal.com/apps/iskandr/main/ap-cTO
 - [NVIDIA A100 results](assets/suite-a100.json)
 - [32-core CPU results](assets/suite-cpu32.json)
 - [Earlier hardware baselines](benchmarks-archive.md)
-- [Implementation and benchmark registry](https://github.com/iskandr/parakeet/tree/v1.29.0/benchmarks)
+- [Implementation and benchmark registry](https://github.com/iskandr/parakeet/tree/v1.29.1/benchmarks)
 
 Run the registered suites on the indicated hardware with the following commands.
 
