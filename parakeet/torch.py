@@ -5,9 +5,12 @@ from typing import Any
 
 import numpy as np
 
+from . import nn as _nn
 from .backends.device import DeviceArray
 from .dlpack import CudaDLPackBuffer
 from .errors import UnsupportedError
+from .lib.adverbs import stop_gradient
+from .scipy import erf as _erf
 
 API_BASELINE = {"library": "PyTorch 2", "semantics": "dense CPU and CUDA tensors, explicit functional operations"}
 
@@ -101,6 +104,8 @@ class Tensor:
     return len(self.values)
 
   def __getitem__(self, key):
+    if isinstance(key, Tensor):
+      return Tensor(np.asarray(self.values[key.values]))
     return Tensor(np.asarray(self.values[key]))
 
   def __add__(self, other):
@@ -120,6 +125,9 @@ class Tensor:
 
   def __rmul__(self, other):
     return Tensor(_other(self.values, other) * self.values)
+
+  def __pow__(self, other):
+    return Tensor(self.values ** _other(self.values, other))
 
   def __neg__(self):
     return Tensor(-self.values)
@@ -151,7 +159,7 @@ class Tensor:
     return Tensor(np.expand_dims(self.values, axis=dim))
 
   def detach(self):
-    return self
+    return Tensor(stop_gradient(self.values))
 
   def size(self, dim=None):
     return self.shape if dim is None else self.shape[dim]
@@ -304,6 +312,88 @@ def permute(input, dims):
   return input.permute(dims)
 
 
+def log_softmax(input, dim, _stacklevel=3, dtype=None):
+  if dtype is not None:
+    raise ValueError("log_softmax dtype override is unsupported")
+  x = input.values
+  shifted = x - np.max(x, axis=dim, keepdims=True)
+  return Tensor(shifted - np.log(np.sum(np.exp(shifted), axis=dim, keepdims=True)))
+
+
+def silu(input, inplace=False):
+  if inplace:
+    raise ValueError("inplace SiLU is unsupported")
+  x = input.values
+  return Tensor(x / (1 + np.exp(-x)))
+
+
+def gelu(input, approximate="none"):
+  x = input.values
+  if approximate == "tanh":
+    return Tensor(_nn.gelu(x))
+  if approximate != "none":
+    raise ValueError("unknown GELU approximation")
+  return Tensor(0.5 * x * (1 + _erf(x * 0.7071067811865476)))
+
+
+def dropout(input, p=0.5, training=True, inplace=False):
+  if p < 0 or p > 1:
+    raise ValueError("dropout probability must be in [0, 1]")
+  if inplace or (training and 0 < p < 1):
+    raise ValueError("compiled dropout requires inference or a deterministic probability")
+  if training and p == 1:
+    return Tensor(np.zeros_like(input.values))
+  return input
+
+
+def scaled_dot_product_attention(
+  query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
+):
+  if dropout_p != 0 or enable_gqa:
+    raise ValueError("stochastic or grouped-query attention is unsupported")
+  if is_causal and attn_mask is not None:
+    raise ValueError("causal attention takes no additional mask")
+  q, k, v = query.values, key.values, value.values
+  scaled = np.matmul(q, np.swapaxes(k, -1, -2)) * (q.shape[-1] ** -0.5 if scale is None else scale)
+  if is_causal:
+    allowed = np.arange(k.shape[-2])[None, :] <= np.arange(q.shape[-2])[:, None]
+    scaled = np.where(allowed, scaled, -np.inf)
+  elif attn_mask is not None:
+    m = attn_mask.values
+    if m.dtype == np.bool_:
+      scaled = np.where(m, scaled, -np.inf)
+    else:
+      scaled = scaled + m
+  peak = np.max(scaled, axis=-1, keepdims=True)
+  e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
+  total = np.sum(e, axis=-1, keepdims=True)
+  return Tensor(np.matmul(e / np.where(total == 0, 1, total), v))
+
+
+def cross_entropy(
+  input, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean", label_smoothing=0.0
+):
+  if weight is not None or size_average is not None or reduce is not None or label_smoothing != 0:
+    raise ValueError("weighted, smoothed and legacy cross-entropy options are unsupported")
+  x, labels = input.values, target.values
+  if x.ndim != 2 or labels.ndim != 1 or labels.dtype != np.int64 or len(labels) != len(x):
+    raise ValueError("cross_entropy expects (N,C) logits and (N,) int64 class indices")
+  keep = labels != ignore_index
+  if np.any(keep & ((labels < 0) | (labels >= x.shape[1]))):
+    raise ValueError("cross_entropy target out of range")
+  shifted = x - np.max(x, axis=1, keepdims=True)
+  picked = shifted[np.arange(x.shape[0]), np.where(keep, labels, 0)]
+  losses = np.where(keep, np.log(np.sum(np.exp(shifted), axis=1)) - picked, 0)
+  if reduction == "none":
+    return Tensor(losses)
+  if reduction == "sum":
+    return Tensor(np.asarray(np.sum(losses)))
+  if reduction != "mean":
+    raise ValueError("unknown cross_entropy reduction")
+  count = np.sum(keep)
+  return Tensor(np.asarray(np.sum(losses) / np.asarray(count, dtype=x.dtype)))
+
+
 def _register_optional_torch():
   import torch
 
@@ -356,7 +446,19 @@ def _register_optional_torch():
 
   for name in ("sin", "cos", "log", "log1p", "expm1", "sqrt", "floor", "ceil", "abs", "isnan", "isfinite"):
     register(getattr(torch, name), name="torch." + name)(unary(name))
-  for fn in (linear, relu, softmax, layer_norm, embedding):
+  for fn in (
+    linear,
+    relu,
+    softmax,
+    layer_norm,
+    embedding,
+    gelu,
+    silu,
+    log_softmax,
+    dropout,
+    cross_entropy,
+    scaled_dot_product_attention,
+  ):
     source(getattr(torch.nn.functional, fn.__name__), name="torch.nn.functional." + fn.__name__)(fn)
 
 
@@ -376,7 +478,7 @@ def torch_op(fn):
   from .lib.adverbs import _vjp_apply_staged
 
   primal = fn.fn if isinstance(fn, jit) else fn
-  forward = jit(primal)
+  forward = fn if isinstance(fn, jit) else jit(primal)
 
   @jit
   def pullback(inputs, cotangent):

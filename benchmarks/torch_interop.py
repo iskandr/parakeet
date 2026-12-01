@@ -72,6 +72,56 @@ def hybrid_training(device, repeats):
   return {"label": "Indexed tanh forward and gradients (8,192 rows × 32 features)", "arms": arms}
 
 
+def native_transformer(device, repeats):
+  """Differentiate the same native nanoGPT module in all three frameworks' arms."""
+  from benchmarks.nanogpt_bench import DEFAULT_CONFIGS, init_gpt, torch_model
+
+  cfg = DEFAULT_CONFIGS["small"]
+  model = torch_model(cfg, init_gpt(cfg), torch.device(device), use_sdpa=True)
+  rng = torch.Generator().manual_seed(603)
+  tokens, targets = (torch.randint(cfg.vocab, (cfg.batch, cfg.context), generator=rng).to(device) for _ in range(2))
+  mask = torch.ones(cfg.context, cfg.context, device=device, dtype=torch.bool).tril()
+  parameters = tuple(model.parameters())
+
+  def step(call):
+    loss = call(tokens, targets, mask)
+    return loss.detach(), *torch.autograd.grad(loss, parameters)
+
+  expected = step(model)
+
+  def check(out):
+    for actual, ref in zip(out, expected, strict=True):
+      torch.testing.assert_close(actual, ref, rtol=1e-4, atol=3e-6)
+
+  compiled = par.jit(model)
+  if device == "cuda":
+    from parakeet.backends.cuda import CudaDevice
+
+    dev = CudaDevice.get()
+
+    def pk_step():
+      before = dev.launches, dev.uploads
+      result = step(compiled)
+      if dev.launches <= before[0] or dev.uploads != before[1]:
+        raise AssertionError("native CUDA module must launch and use its resident parameter storage")
+      return result
+  else:
+
+    def pk_step():
+      return step(compiled)
+
+  inductor = torch.compile(model, fullgraph=True)
+  arms = {
+    name: time_callable(call, repeats=repeats, sync=torch.cuda.synchronize if device == "cuda" else None, check=check)
+    for name, call in (
+      ("Parakeet (native module)", pk_step),
+      ("PyTorch eager", lambda: step(model)),
+      ("torch.compile", lambda: step(inductor)),
+    )
+  }
+  return {"label": "Native PyTorch nanoGPT loss and gradients (16 × 64, width 128, 2 blocks)", "arms": arms}
+
+
 def run(device, threads, repeats):
   torch.set_num_threads(threads)
   torch.set_float32_matmul_precision("highest")
@@ -136,9 +186,11 @@ def run(device, threads, repeats):
     backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
   ):
     gradients = hybrid_training(device, repeats)
+    transformer = native_transformer(device, repeats)
   return {
     "workloads": {
       "indexed_vjp": gradients,
+      "native_nanogpt": transformer,
       "projection": {"label": "PyTorch linear, tanh and mean (1,024 × 128 × 256)", "arms": arms},
     }
   }

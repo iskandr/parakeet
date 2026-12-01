@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.29.3
+
+- Compile native PyTorch module forward methods and differentiate them with respect to current parameters, including tied weights. The paired benchmark runs the same two-block nanoGPT module in Parakeet, PyTorch eager and torch.compile and compares every gradient.
+- Record active lazy array outputs before seeding a VJP, including zero-dimensional results such as a mean loss.
+
 ## 1.29.2
 
 - Measure native sequence, string-column and structure inputs alongside prepacked biological data on CUDA and CPU. Compare unitig mapping to a Numba implementation of the same scoring algorithm and verify all six outputs.

@@ -410,6 +410,10 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     from ..xarray import from_xarray
 
     return classify(from_xarray(value), leaves, fixups)
+  if any(base.__name__ == "Module" and base.__module__ == "torch.nn.modules.module" for base in t.__mro__):
+    from ..torch_modules import from_module
+
+    return classify(from_module(value), leaves, fixups)
   if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
     from ..torch import from_torch
 
