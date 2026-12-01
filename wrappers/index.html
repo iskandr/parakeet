@@ -788,6 +788,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#pytorch-inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch inference
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1742,6 +1753,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#pytorch-inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch inference
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2195,6 +2217,10 @@ and the <a href="../porting/#porting-pandas-code">Porting code to Parakeet</a> g
 <h3 id="dictionary-columns">Dictionary columns<a class="headerlink" href="#dictionary-columns" title="Permanent link">&para;</a></h3>
 <p>An Arrow dictionary array or a pandas Categorical enters a compiled function as an integer code buffer, its dictionary and an optional validity mask. Comparisons such as <code>column == "silver"</code> match the label in its dictionary. Missing rows compare unequal. UTF-8, binary and fixed-width numeric labels round trip through Arrow. Ordered chunks must agree on their dictionaries. Unordered chunks with different dictionaries are remapped on import.</p>
 <p>For a small fixed UTF-8 dictionary, calling <code>column.static_strings()</code> on the imported column makes the ordered labels part of the compilation key. The dynamic form passes dictionary contents at runtime and can reuse code when labels change.</p>
+<h3 id="pytorch-inference">PyTorch inference<a class="headerlink" href="#pytorch-inference" title="Permanent link">&para;</a></h3>
+<p>A function that accepts dense PyTorch tensors can use <code>@par.jit</code> directly. CPU inputs retain NumPy-compatible strides and storage. CUDA inputs on the active device use DLPack and run on the current PyTorch stream. Tensor operations return PyTorch tensors. Pure shape and view operations retain shared input storage when the output is representable by PyTorch.</p>
+<p>The adapter covers same-dtype arithmetic, matrix multiplication, transpose and reshape, reductions, common floating-point functions, linear projections, embeddings, softmax and layer normalization. Supported input dtypes include float32, float64, bool, uint8 and signed integers through int64. Mixed tensor arithmetic, half-precision storage, lazy conjugate tensors and sparse layouts require explicit conversion. Use detached parameters or <code>torch.no_grad()</code> for this inference boundary.</p>
+<p><a href="https://docs.pytorch.org/docs/stable/dlpack.html">PyTorch DLPack interoperability</a></p>
 
 
 
