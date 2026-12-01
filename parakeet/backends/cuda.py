@@ -31,6 +31,7 @@ from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, PkCuKDesc, try_load_native_cuda_rt
 from .device import (
+  SYNTHETIC_BASE,
   BoundPins,
   DeviceArray,
   DeviceBase,
@@ -1585,6 +1586,25 @@ class CudaDevice(DeviceBase):
       self._state.err_bufs = bufs
     return bufs
 
+  def _launch(self, kernel, ctx_addr, total, nchunks):
+    if kernel != -6:
+      return super()._launch(kernel, ctx_addr, total, nchunks)
+    # The native dispatcher is handing off a live, possibly arena-backed
+    # temporary. Take an independent device copy before native pool reuse.
+    try:
+      cp = self.driver.cp
+      result = self.driver.empty(nchunks)
+      stream = cp.cuda.get_current_stream()
+      cp.cuda.runtime.memcpyAsync(result.data.ptr, total, nchunks, cp.cuda.runtime.memcpyDeviceToDevice, stream.ptr)
+      stream.synchronize()
+      entry = _Resident(ctx_addr, nchunks, result)
+      entry.dirty = True
+      self._state.cache[ctx_addr] = entry
+      return 0
+    except BaseException as exc:
+      self._state.stack[-1].pending = exc
+      return -1
+
   def begin_call(self, spec, arrays, pinned=None):
     token = super().begin_call(spec, arrays, pinned)
     if self._native is not None and len(self._state.stack) == 1:
@@ -1757,6 +1777,8 @@ class CudaDevice(DeviceBase):
       return self.driver.zeros(nbytes, np.uint8)
     if untouched == 2:
       return self.driver.empty(nbytes)
+    if addr >= SYNTHETIC_BASE:
+      raise RuntimeError("device-only scratch has no resident copy")
     return self.driver.to_device(self._host(addr, nbytes))
 
   def download(self, dev, addr: int, nbytes: int) -> None:
