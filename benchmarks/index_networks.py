@@ -26,6 +26,11 @@ def bottleneck(a, b, terminal):
   return np.min(np.maximum(np.maximum(a[:, :, None], b[None, :, :]), terminal[None, None, :]), axis=(1, 2))
 
 
+@par.jit
+def projections(x, a, b, c):
+  return x @ a, x @ b, x @ c
+
+
 def cases():
   rng = np.random.default_rng(173)
   matrices = tuple(rng.normal(0, 1 / 32, size=(1024, 1024)).astype("f") for _ in range(4))
@@ -43,6 +48,14 @@ def cases():
     "Minimum bottleneck cost (512 × 256 × 384)",
     (a, b, z),
     np.minimum.reduce(np.maximum(a, np.minimum.reduce(np.maximum(b, z), axis=1)), axis=1),
+  )
+  weights = tuple(rng.normal(0, 1 / 16, size=(256, n)).astype("f") for n in (256, 193, 128))
+  x = rng.normal(size=(4096, 256)).astype("f")
+  yield (
+    projections,
+    "Shared input projections (4,096 rows, widths 256 / 193 / 128)",
+    (x, *weights),
+    tuple(x @ w for w in weights),
   )
 
 
@@ -63,16 +76,25 @@ def run(device, threads, repeats):
   for fn, title, host, expected in cases():
     inputs = tuple(par.to_device(a, backend="cuda") for a in host) if cuda else host
     arms = {}
-    check = lambda out: np.testing.assert_allclose(np.asarray(out), expected, rtol=2e-4, atol=2e-5)  # noqa: E731
+
+    def check(out):
+      pairs = zip(out, expected, strict=True) if isinstance(expected, tuple) else [(out, expected)]
+      for got, ref in pairs:
+        np.testing.assert_allclose(np.asarray(got), ref, rtol=2e-4, atol=2e-5)
+
     for planned in (True, False):
       label = "Parakeet (planned)" if planned else "Parakeet (source order)"
+      if fn is projections:
+        label = "Parakeet (shared tile)" if planned else "Parakeet (separate projections)"
       try:
         with par.options(
           backend="cuda" if cuda else "multicore",
           num_threads=threads,
           device_fallback="error",
           device_threshold=1,
-          skip_transforms=() if planned else ("index network planning", "contraction reassociation"),
+          skip_transforms=()
+          if planned
+          else ("index network planning", "contraction reassociation", "shared-factor tiling"),
         ):
           before = CudaDevice.get().launches if cuda else 0
           result = time_callable(lambda: fn(*inputs), repeats=repeats, sync=sync, check=check)
@@ -88,6 +110,12 @@ def run(device, threads, repeats):
     jax.block_until_ready(args)
     if fn is chain:
       run_jax = jax.jit(lambda a, b, c, d, v: a @ (b @ (c @ (d @ v))))
+    elif fn is projections:
+      run_jax = jax.jit(
+        lambda x, a, b, c: jnp.split(
+          x @ jnp.concatenate((a, b, c), axis=1), (a.shape[1], a.shape[1] + b.shape[1]), axis=1
+        )
+      )
     elif fn is reachable:
       run_jax = jax.jit(lambda a, b, z: jnp.any(a & jnp.any(b & z, axis=1), axis=1))
     else:

@@ -17,6 +17,7 @@ register-blocked GPU kernel supporting:
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from ..ndtypes import BufType, Float32, ScalarType
 from ..syntax import ir
@@ -412,6 +413,39 @@ def _extract_unit_stride_load(st: ir.TileStage, fast_var: ir.Var) -> tuple[ir.Va
   return val.buf, prep_stmts, raw_idx
 
 
+def _partitioned_load(em, stage, fast):
+  """Return a pointer choice and the interval boundaries a vector must avoid."""
+  if stage.body or not isinstance(stage.value, ir.Prim) or stage.value.op != "select":
+    return None
+  edges = []
+
+  def pointer(value):
+    if isinstance(value, ir.Load):
+      load = _extract_unit_stride_load(replace(stage, value=value), fast)
+      return None if load is None else f"(&{em.data(value.buf)}[{em.expr(value.index)}])"
+    if not isinstance(value, ir.Prim) or value.op != "select":
+      return None
+    pred, yes, no = value.args
+    if any(isinstance(e, (ir.Load, ir.RtCall)) for e in ir.walk_expr(pred)):
+      return None
+    if any(v is fast for v in ir.walk_expr(pred)):
+      if (
+        not isinstance(pred, ir.Prim)
+        or pred.op != "lt"
+        or pred.args[0] is not fast
+        or any(v is fast for v in ir.walk_expr(pred.args[1]))
+      ):
+        return None
+      edges.append(em.expr(pred.args[1]))
+    left, right = pointer(yes), pointer(no)
+    if left is None or right is None:
+      return None
+    return f"({em.expr(pred)} ? {left} : {right})"
+
+  addr = pointer(stage.value)
+  return (addr, edges) if addr is not None else None
+
+
 def _emit_cuda_wmma_stage_load(
   em: CFamilyEmitter,
   st: ir.TileStage,
@@ -517,6 +551,39 @@ def _emit_cuda_wmma_stage_load(
     lines.append(f"{pad}    for (int pk_v = 0; pk_v < 4; ++pk_v) pk_sp[pk_v] = 0.0f;")
     lines.append(f"{pad}  }}")
     lines.append(f"{pad}}}")
+    return
+
+  # A contiguous vector can span two logical operands when widths are not
+  # multiples of four. Only that vector (and unaligned or outer tails) needs
+  # scalar loads. Selecting addresses permits the async path on every other tile.
+  partition = _partitioned_load(em, st, fast_var)
+  if partition is not None and fast_dim % 4 == 0:
+    addr, edges = partition
+    chunks = fast_dim // 4
+    slow, fast = slow_var.name, fast_var.name
+    whole = [f"({slow} < {slow_lim})", f"({fast} + 3 < {fast_lim})"]
+    whole.extend(f"({fast} >= ({edge}) || {fast} + 3 < ({edge}))" for edge in edges)
+    lines.extend(
+      [
+        f"{pad}for (int pk_chunk = pk_tid; pk_chunk < {slow_dim * chunks}; pk_chunk += {threads}) {{",
+        f"{pad}  const int pk_ts = pk_chunk / {chunks}, pk_tf = 4 * (pk_chunk % {chunks});",
+        f"{pad}  const long long {slow} = {slow_base} + pk_ts, {fast} = {fast_base} + pk_tf;",
+        f"{pad}  float* pk_dst = &{_sh_elem('pk_ts', 'pk_tf')};",
+        f"{pad}  if ({' && '.join(whole)}) {{",
+        f"{pad}    const float* pk_src = {addr};",
+        f"{pad}    if (((unsigned long long)pk_src & 15ULL) == 0ULL) {{",
+        f"{pad}      pk_cp_async_16(pk_dst, pk_src);",
+        f"{pad}      continue;",
+        f"{pad}    }}",
+        f"{pad}  }}",
+        f"{pad}  #pragma unroll",
+        f"{pad}  for (int pk_v = 0; pk_v < 4; ++pk_v) {{",
+        f"{pad}    const long long {fast} = {fast_base} + pk_tf + pk_v;",
+        f"{pad}    pk_dst[pk_v] = {slow} < {slow_lim} && {fast} < {fast_lim} ? {em.expr(st.value)} : 0.0f;",
+        f"{pad}  }}",
+        f"{pad}}}",
+      ]
+    )
     return
 
   fast_shift = fast_dim.bit_length() - 1
