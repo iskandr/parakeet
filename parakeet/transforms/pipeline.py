@@ -24,6 +24,7 @@ from . import (
   pairwise_fold,
   reassociate,
   schedule,
+  shared_factors,
   simplify,
   tile_scan,
   tiling,
@@ -54,6 +55,7 @@ PASSES: list[tuple[str, object]] = [
   ("map distribution", _distribute_maps),
   *FUSION_PASSES,
   ("reduction interchange", tiling.interchange),
+  ("shared-factor tiling", shared_factors.fuse_shared_factors),
   ("tiling", tiling.tiling),
 ]
 

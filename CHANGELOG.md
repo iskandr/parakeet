@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.29.0
+
+CUDA can tile sibling reductions that share a scalar factor over a virtual concatenation of their output axes. Each interval reads its own operand and writes directly to its destination.
+
 ## 1.28.1
 
 The nanoGPT suite checks the first training gradient and Adam parameter change against eager PyTorch for every parameter leaf, on the same inputs and device. Timings synchronize the full JAX result.

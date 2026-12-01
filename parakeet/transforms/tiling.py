@@ -82,7 +82,15 @@ def match(s: ir.Stmt, defs: dict[int, Expr], min_rank: int = 2) -> Shape | None:
     return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   where = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
-  if len(where) != 1 or not all(isinstance(t, STRAIGHT) for k, t in enumerate(body) if k != where[0]):
+
+  def store_choice(t):
+    return isinstance(t, Store) or (
+      isinstance(t, If) and len(t.then) == len(t.orelse) == 1 and store_choice(t.then[0]) and store_choice(t.orelse[0])
+    )
+
+  if len(where) != 1 or not all(
+    isinstance(t, STRAIGHT) or (k > where[0] and store_choice(t)) for k, t in enumerate(body) if k != where[0]
+  ):
     return None
   red = body[where[0]]
   if red.where is not None:
