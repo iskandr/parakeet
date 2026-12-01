@@ -20,6 +20,8 @@ from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from .cfamily import Unsupported, defined_vars, used_vars
 
+SYNTHETIC_BASE = 0xD000000000000000
+
 DEVICE_FN = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
 
 _CTYPES = {
@@ -61,9 +63,21 @@ def merge_regions(spans: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], 
   regions: list[tuple[int, int]] = []
   where: list[tuple[int, int]] = [(0, 0)] * len(spans)
   order = sorted((i for i, (_, n) in enumerate(spans) if n > 0), key=lambda i: spans[i])
+  synthetic = {}
   lo = hi = -1
   for i in order:
     addr, n = spans[i]
+    if addr >= SYNTHETIC_BASE:
+      # Device-only allocation keys are identities. Neighboring keys do not
+      # describe contiguous bytes even when their numeric ranges intersect.
+      if addr not in synthetic:
+        synthetic[addr] = len(regions)
+        regions.append((addr, n))
+      r = synthetic[addr]
+      if regions[r][1] != n:
+        raise ValueError("inconsistent size for one device-only allocation")
+      where[i] = (r, 0)
+      continue
     if regions and addr < hi:
       hi = max(hi, addr + n)
       regions[-1] = (lo, hi - lo)
@@ -518,7 +532,11 @@ class DeviceBase:
       hit = cache.get(addr)
       if hit is None or hit.nbytes != nbytes:
         end = addr + nbytes
-        for other in [e for e in cache.values() if e.addr < end and addr < e.addr + e.nbytes]:
+        for other in [
+          e
+          for e in cache.values()
+          if e.addr < SYNTHETIC_BASE and addr < SYNTHETIC_BASE and e.addr < end and addr < e.addr + e.nbytes
+        ]:
           self._retire(other, True)
         # Fresh pk_alloc buffers (untouched != 0) cannot overlap live pinned host arrays
         if untouched[r] == 0:
@@ -555,14 +573,15 @@ class DeviceBase:
 
   def _retire(self, entry: _Resident, download: bool) -> None:
     self._state.cache.pop(entry.addr, None)
-    if download and entry.dirty and entry.addr < 0xD000000000000000:
+    if download and entry.dirty and entry.addr < SYNTHETIC_BASE:
       self.download(entry.dev, entry.addr, entry.nbytes)
       self.downloads += 1
 
   def flush(self, mid_call: bool = True) -> None:
     """Bring the host up to date and forget non-persistent buffers on the device."""
     for entry in list(self._state.cache.values()):
-      self._retire(entry, True)
+      if not mid_call or entry.addr < SYNTHETIC_BASE:
+        self._retire(entry, True)
     if mid_call:
       for da in self._state.pinned.values():
         if da._dirty and da._dev_buf is not None:

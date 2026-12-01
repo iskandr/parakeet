@@ -1077,7 +1077,7 @@ static CUresult pk_cu_emit_kernel(
   return 0;
 }
 
-static void pk_cu_flush_to_host_internal(pk_cu_rt* rt, int include_pinned) {
+static int pk_cu_flush_to_host_internal(pk_cu_rt* rt, int include_pinned) {
   pk_cu_submit_pending_graph(rt);
   for (int k = 0; k < rt->n_used; ++k) {
     pk_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
@@ -1089,6 +1089,14 @@ static void pk_cu_flush_to_host_internal(pk_cu_rt* rt, int include_pinned) {
         e->dirty = 0;
       }
       continue;
+    }
+    if (e->host_addr >= PK_SYNTH_BASE) {
+      /* A host barrier cannot invalidate live GPU-only scratch. When switching
+         dispatchers, transfer its contents before releasing the native slot. */
+      if (include_pinned) continue;
+      if (e->dptr && e->nbytes > 0 &&
+          rt->py_fallback(-6, (void*)(uintptr_t)e->host_addr, (int64_t)e->dptr, e->nbytes) != 0)
+        return 0;
     }
     if (e->dirty && e->dptr && e->nbytes > 0 && e->host_addr < PK_SYNTH_BASE) {
       pk_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
@@ -1102,6 +1110,7 @@ static void pk_cu_flush_to_host_internal(pk_cu_rt* rt, int include_pinned) {
     e->from_arena = 0;
     e->occupied = 2;
   }
+  return 1;
 }
 
 PK_EXPORT int32_t pk_cu_init(void) {
@@ -1467,7 +1476,7 @@ static int32_t pk_cu_fallback_with_flush(
     return rt->py_fallback(-1, ctx, 0, 0);
   }
   if (!rt->py_cache_nonempty) {
-    pk_cu_flush_to_host_internal(rt, 0);
+    if (!pk_cu_flush_to_host_internal(rt, 0)) return 0;
     rt->py_cache_nonempty = 1;
   }
   return rt->py_fallback(kernel, ctx, total, nchunks);
