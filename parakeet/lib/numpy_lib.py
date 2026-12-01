@@ -319,6 +319,10 @@ def identity(el, n, dtype=None):
   compat_defaults={"device": (None, "cpu"), "like": (None,)},
 )
 def array(el, obj, dtype=None, copy=None, order=None, ndmin=0):
+  from ..frontend.local_sets import SortedRows
+
+  if isinstance(obj, SortedRows):
+    obj = el.as_array(obj)
   from ..syntax.records import ComplexArray, ComplexScalar
   from . import complex_lib
 

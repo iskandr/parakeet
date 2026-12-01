@@ -377,6 +377,7 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     "torch_interop",
     "labeled_arrays",
     "columnar_inputs",
+    "local_containers",
   ):
     if suite not in selected:
       continue

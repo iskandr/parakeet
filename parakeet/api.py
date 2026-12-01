@@ -281,6 +281,15 @@ class Specialization:
           return input_das[ref].view(arr)
         return promote_dev.promote(arr)
       return arr
+    if tag == "byte_rows":
+      ids, arena, offsets = (
+        np.asarray(a) for a in self._decode(spec[1], results, io, fo, arrays, promote_dev, input_das)
+      )
+      return [arena[offsets[i] : offsets[i + 1]].tobytes() for i in ids]
+    if tag == "sorted_rows":
+      cols = self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das)
+      cols = tuple(np.asarray(c) for c in cols)
+      return list(zip(*cols, strict=True)) if spec[1] else list(cols[0])
     if tag == "rec":
       record = spec[1].build(self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das))
       unwrap = getattr(type(record), "__parakeet_result__", None)

@@ -59,10 +59,21 @@ SUITES: tuple[str, ...] = (
   "torch_interop",
   "labeled_arrays",
   "columnar_inputs",
+  "local_containers",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="local_postings",
+    suite="local_containers",
+    section=25,
+    title="Typed postings and parallel lookups",
+    supports_gpu=True,
+    supports_cpu=True,
+    parakeet_sources=(SourceRef("Compiled postings", "benchmarks/local_containers.py", "grouped_queries"),),
+    comparator_sources=(SourceRef("Vectorized grouping", "benchmarks/local_containers.py", "vectorized"),),
+  ),
   BenchmarkSpec(
     id="sparse_and_alignment",
     suite="columnar_inputs",

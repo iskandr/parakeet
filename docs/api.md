@@ -165,3 +165,9 @@ tables and the cross-version API compatibility policy.
 ::: parakeet.testing
     options:
       members: [check, same, expect, eq]
+
+### Local sets and grouped lookup
+
+Inside a compiled function, `set()` accepts homogeneous integer or boolean keys, fixed tuples of such scalars, and one-dimensional uint8 slices. Byte keys snapshot their contents. Use `add`, `update`, `discard`, membership, iteration, `len`, or `sorted`. Return `sorted(s)` for a Python list or `np.array(sorted(s))` for numeric arrays. Iteration order is unspecified. A set mutated from another parallel iteration or while iterating raises a compile-time error.
+
+`collections.defaultdict(list)` and `defaultdict(set)` build posting lists with `d[key].append(value)`, `d[key].add(value)` and `d[key].update(values)`. The first read freezes the index. Iterating `d.items()` then gives insertion-ordered keys and slices of the grouped values. Lists preserve insertion order, and set buckets remove duplicates. Use `d.get(key, ())` for an empty posting list on a miss. Direct lookup of a missing key raises `KeyError` at this read-only stage. Scalar factories `int` and `float` support accumulation with `+=`. The compiler diagnoses interleaved build and lookup in the same loop, aliased bucket writes and returning a raw mutable container.
