@@ -1262,3 +1262,9 @@ Each arm builds a deduplicated index over 32,768 key-value pairs, answers 16,384
 Both devices construct the directed periodic neighbor list of a perturbed argon lattice. The comparison uses the minimum image for this cubic benchmark cell and cutoff. Focal correctness tests also compare every image against ASE in a skewed cell. Force measurements include the energy and its coordinate gradient on a fixed neighbor list. Fingerprint measurements include separate resident and SMILES-to-similarity timings. [Implementation and reference arms](https://github.com/iskandr/parakeet/blob/v1.28.16/benchmarks/atomistic_inputs.py)
 
 <!-- measurements atomistic_inputs -->
+
+## 27. Irregular event histories and packed tokens
+
+Each implementation sums events with a matching code in the last 50 ticks of each history and counts non-padding tokens in each row of a separate packed batch. The timed inputs are resident and include empty rows. A row-by-row host calculation checks every output. [Workloads and references](https://github.com/iskandr/parakeet/blob/v1.29.1/benchmarks/ragged_inputs.py)
+
+<!-- measurements ragged_inputs -->

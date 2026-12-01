@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.29.1
+
+- Borrow sliced Awkward numeric and record buffers through two ragged levels. Accept native tokenizer encodings and explicit cumulative token boundaries.
+- Read FASTA and FASTQ sequence batches, preserve Biotite alignments and ordered symbol domains, and represent half-open intervals and timestamped event histories. Rolling integer windows derive their bit width from the sequence alphabet.
+
 ## 1.29.0
 
 CUDA can tile sibling reductions that share a scalar factor over a virtual concatenation of their output axes. Each interval reads its own operand and writes directly to its destination.

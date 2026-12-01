@@ -44,7 +44,7 @@ from .atomistic import AtomTable, MolGraph, Neighbors, from_atoms, from_fingerpr
 from .config import config, options
 from .dlpack import from_dlpack
 from .dsl import RewriteReport, show_rewrite
-from .encoded import EncodedArray, SymbolArray, TokenBatch, from_biotite_sequence
+from .encoded import EncodedArray, SymbolArray, TokenBatch, from_biotite_sequence, rolling_symbol_ids
 from .errors import (
   BackendError,
   BackendUnavailable,
@@ -133,6 +133,16 @@ from .ndtypes import (
 )
 from .packed import BitPackedArray, PackedRows, packed_hamming, packed_tanimoto, reverse_complement_words, rolling_codes
 from .ragged import RaggedArray
+from .sequence_inputs import (
+  EventStream,
+  Intervals,
+  SequenceAlignment,
+  SequenceReads,
+  from_awkward,
+  from_sequence_alignment,
+  from_sequence_rows,
+  read_sequences,
+)
 from .sparse import AnnotatedMatrix, CompressedMatrix, from_anndata, from_scipy, normalize_rows
 from .spatial import BlockMask
 from .target import MatrixUnit
@@ -231,11 +241,12 @@ def clear_cache() -> int:
 
 
 __all__ = [
+  "EventStream", "Intervals", "SequenceAlignment", "SequenceReads", "from_awkward", "from_sequence_alignment", "from_sequence_rows", "read_sequences",
   "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
   "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
   "from_dlpack",
   "torch_op",
-    "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "from_biotite_sequence", "FallbackWarning",
+    "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
