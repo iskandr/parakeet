@@ -504,6 +504,19 @@ class IndexFacts:
         return self.affine(e.args[0], budget - 1).mul(self.affine(e.args[1], budget - 1))
     return AffineExpr.factor(("o", self._struct_key(e, budget)))
 
+  def axis_stride(self, index: Expr, axis: Var) -> int | None:
+    """Constant change in an address for a unit step along an iteration axis."""
+    coefficient = 0
+    factor = ("v", axis.uid)
+    for term, scale in self.affine(index).terms:
+      if any(k == "o" and _key_mentions_uid(payload, axis.uid) for k, payload in term):
+        return None
+      if factor in term:
+        if term != (factor,):
+          return None
+        coefficient += scale
+    return coefficient
+
   def _struct_key(self, e: Expr, budget: int = 20) -> object:
     if isinstance(e, Var):
       self.vars_by_uid[e.uid] = e

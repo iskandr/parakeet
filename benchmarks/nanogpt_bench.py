@@ -551,7 +551,13 @@ def bench_torch(
   mask = torch.tensor(causal, device=device, dtype=torch.bool)
   opt = torch.optim.Adam(model.parameters(), lr=3e-3, betas=(0.9, 0.99), eps=1e-8)
 
-  forward_fn = torch.compile(model) if compiled else model
+  if compiled:
+    # Each arm constructs an independently configured module. A previous arm's
+    # Dynamo guards can otherwise exhaust its compile limit and run the last arm eagerly.
+    torch.compiler.reset()
+    forward_fn = torch.compile(model, fullgraph=True)
+  else:
+    forward_fn = model
 
   def one_step():
     opt.zero_grad(set_to_none=True)
