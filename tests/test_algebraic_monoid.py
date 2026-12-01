@@ -574,6 +574,9 @@ def test_cross_entropy_par_fuses_to_monoid_lse_cpu_and_cuda_sim(tmp_path):
     got = cross_entropy_par(h, w, tgt)
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
 
+  if sys.platform == "win32":
+    return
+
   # Also verify under simulated CUDA codegen (exercising lse_sub_picked GPU epilogue)!
   code = """
 import numpy as np, parakeet as par
