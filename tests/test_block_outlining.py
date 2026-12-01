@@ -1,0 +1,62 @@
+"""Tests for homogeneous repeated-block outlining (#213)."""
+
+from __future__ import annotations
+
+import numpy as np
+import parakeet as par
+from examples.nanogpt_functional import init_params, loss
+
+
+def test_deep_transformer_outlining_scales_o1_and_matches_gradients():
+  rng = np.random.default_rng(7)
+  tokens = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  targets = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  mask = np.tril(np.ones((8, 8), dtype=np.bool_))
+
+  jloss = par.jit(loss)
+  p6 = init_params(32, 8, 16, 6, rng)
+  p12 = init_params(32, 8, 16, 12, rng)
+
+  spec6 = jloss.specialize(p6, tokens, targets, mask)
+  spec12 = jloss.specialize(p12, tokens, targets, mask)
+
+  # Repeated Transformer layers outline into a single shared sub-function
+  assert spec6.ir.count("def sub_") >= 1
+  assert spec6.ir.count("call_sub[") >= 4
+  assert spec12.ir.count("def sub_") == spec6.ir.count("def sub_")
+  assert spec12.ir.count("call_sub[") >= 10
+
+  # O(1) IR growth from L=6 to L=12 (only extra CallSub lines, not unrolled layer bodies)
+  ir6_lines = spec6.ir.count("\n")
+  ir12_lines = spec12.ir.count("\n")
+  assert ir12_lines - ir6_lines < 200
+
+  # Exact forward + VJP gradient parity against un-outlined execution
+  v_out, g_out = par.value_and_grad(loss)(p6, tokens, targets, mask)
+  with par.options(skip_transforms=("block outlining",)):
+    v_ref, g_ref = par.value_and_grad(loss)(p6, tokens, targets, mask)
+  np.testing.assert_allclose(v_out, v_ref, rtol=1e-5, atol=1e-5)
+  for k in ("wte", "wpe", "gf", "bf", "head"):
+    np.testing.assert_allclose(g_out[k], g_ref[k], rtol=1e-4, atol=1e-5)
+  for i in range(6):
+    for k in g_out["blocks"][i]:
+      np.testing.assert_allclose(g_out["blocks"][i][k], g_ref["blocks"][i][k], rtol=1e-4, atol=1e-5)
+
+
+def test_algebraic_graph_lifts_outlined_subfunctions():
+  from parakeet.transforms.algebraic_graph import lift_algebraic_graph
+  from parakeet.transforms.algebraic_properties import _elaborate_no_jit
+  from parakeet.transforms.outline import outline_repeated_blocks
+
+  rng = np.random.default_rng(11)
+  tokens = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  targets = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  mask = np.tril(np.ones((8, 8), dtype=np.bool_))
+  p6 = init_params(32, 8, 16, 6, rng)
+
+  el, arg_names, arg_keys = _elaborate_no_jit(loss, (p6, tokens, targets, mask), {})
+  assert outline_repeated_blocks(el.function)
+  assert len(el.function.subfunctions) >= 1
+  leaves = [(f"p_{i}", p, 0) for i, p in enumerate(el.function.params)]
+  graph = lift_algebraic_graph(el.function, leaves, {})
+  assert any(k.startswith("sub_") for k in graph.nodes)

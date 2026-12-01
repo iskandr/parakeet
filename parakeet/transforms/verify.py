@@ -102,6 +102,10 @@ def verify(fn: Function, phase: str = "") -> Function:
         allocated_bufs.add(st.buf.uid)
     elif isinstance(s, Assign) and isinstance(s.var.type, BufType):
       allocated_bufs.add(s.var.uid)
+    elif isinstance(s, ir.CallSub):
+      for v in s.outs:
+        if isinstance(v.type, BufType):
+          allocated_bufs.add(v.uid)
 
   def check_scope(scope: ir.Scope) -> None:
     """Verify every buffer owned by ``scope`` is a ``BufType`` allocated in ``fn``."""
@@ -166,6 +170,18 @@ def verify(fn: Function, phase: str = "") -> Function:
         check_expr(s.cond, visible, "Check condition")
         for arg in s.args:
           check_expr(arg, visible, "Check argument")
+      elif isinstance(s, ir.CallSub):
+        if not (0 <= s.sub_idx < len(fn.subfunctions)):
+          _fail(fn, phase, f"CallSub references invalid subfunction index {s.sub_idx}")
+        sub = fn.subfunctions[s.sub_idx]
+        if len(s.args) != len(sub.params):
+          _fail(fn, phase, f"CallSub[{s.sub_idx}] expects {len(sub.params)} args, got {len(s.args)}")
+        if len(s.outs) != len(sub.results):
+          _fail(fn, phase, f"CallSub[{s.sub_idx}] expects {len(sub.results)} outs, got {len(s.outs)}")
+        for arg in s.args:
+          check_expr(arg, visible, f"CallSub[{s.sub_idx}] argument")
+        for out in s.outs:
+          visible.add(out.uid)
       elif isinstance(s, If):
         if not isinstance(s.cond.type, ScalarType):
           _fail(fn, phase, f"If condition has non-scalar type {s.cond.type}")
@@ -464,6 +480,8 @@ def verify(fn: Function, phase: str = "") -> Function:
         check_expr(d, visible, "returned array shape")
       for st in r.strides:
         check_expr(st, visible, "returned array stride")
+  for idx, sub in enumerate(fn.subfunctions):
+    verify(sub, f"{phase} [sub_{idx}]")
   return fn
 
 

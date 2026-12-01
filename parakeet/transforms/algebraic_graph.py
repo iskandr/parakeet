@@ -844,6 +844,24 @@ def lift_algebraic_graph(
         uid_to_inputs[s.offsets.uid] = ct
         emitted_ids.append(nid)
 
+      elif isinstance(s, ir.CallSub):
+        trans: set[str] = set()
+        for a in s.args:
+          at, _ = _expr_sources(a)
+          trans.update(at)
+        out_uid = s.outs[0].uid if s.outs else None
+        nid = fresh_id(f"sub_{s.sub_idx}", out_uid)
+        nodes[nid] = OpaqueOp(
+          node_id=nid,
+          name=f"sub_{s.sub_idx}",
+          sources=tuple(sorted(trans)),
+          pure=True,
+        )
+        for v in s.outs:
+          uid_to_node[v.uid] = nid
+          uid_to_inputs[v.uid] = trans
+        emitted_ids.append(nid)
+
       elif isinstance(s, ir.If):
         ct, _ = _expr_sources(s.cond)
         t_ids = _walk_top(s.then)

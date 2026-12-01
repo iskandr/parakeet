@@ -24,6 +24,7 @@ from . import (
   map_distribution,
   monoid_tile,
   normalize,
+  outline,
   pairwise_fold,
   reassociate,
   recurrence,
@@ -165,6 +166,12 @@ def run(fn: ir.Function, options, trace=None) -> None:
   if check:
     verify(fn, "before passes")
   off = set(getattr(options, "skip", ()))
+  if "block outlining" not in off and not getattr(fn, "_is_subfunction", False):
+    if outline.outline_repeated_blocks(fn):
+      if check:
+        verify(fn, "after block outlining")
+      for sub in fn.subfunctions:
+        run(sub, options)
   feats = IRFeatures.scan(fn)
   for name, apply in PASSES:
     if name not in off:
