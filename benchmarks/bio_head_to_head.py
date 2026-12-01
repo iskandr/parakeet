@@ -1410,9 +1410,10 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
     ("tanimoto_256x8192", "2048-bit Tanimoto 1-NN (256 × 8,192)"),
     ("kabsch_rmsd_2000x128", "Batched Kabsch 3D RMSD (2,000 × 128)"),
     ("bam_pileup_2m", "6-channel BAM pileup (2M reads)"),
-    ("patro_longread_rna", workloads["patro_longread_rna"].get("label", "SSHash + delta-map RNA")),
+    ("patro_longread_rna", workloads.get("patro_longread_rna", {}).get("label", "SSHash + delta-map RNA")),
   ]
 
+  panels = [(key, title) for key, title in panels if key in workloads]
   W, H = 960, 560
   cols, rows = 2, 3
   pad_x, pad_y = 24, 58
@@ -1443,7 +1444,9 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
     x0 = pad_x + col * (cell_w + 24)
     y0 = pad_y + row * cell_h
     wdata = workloads[key]
-    arms = list(wdata["arms"].items())
+    arms = [(name, arm) for name, arm in wdata["arms"].items() if arm.get("samples_ms")]
+    if not arms:
+      continue
     max_med = max(a["median_ms"] for _, a in arms)
     all_s = [s for _, a in arms for s in a["samples_ms"]]
     max_val = max(max_med * 1.18, float(np.percentile(all_s, 92)), 1e-3)
@@ -1531,6 +1534,7 @@ def run_gpu(repeats: int = 11) -> dict:
     try:
       arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
     except Exception as exc:  # noqa: BLE001
+      arms[name] = {"error": f"{type(exc).__name__}: {exc}"}
       print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)
 
   torch = None
@@ -1773,7 +1777,7 @@ def run_gpu(repeats: int = 11) -> dict:
   coords = rng.uniform(0.0, 60.0, size=(4096, 3)).astype(np.float64)
   cutoff = 8.0
   ref_ci, ref_cj = contact_map_comp(coords, cutoff, _backend="multicore")
-  ref_n_contacts = int(len(ref_ci))
+  ref_edges = (np.asarray(ref_ci), np.asarray(ref_cj))
   d_coords = par.to_device(coords, backend="cuda")
   cm_arms: dict[str, dict] = {}
   for label, fn in (
@@ -1785,7 +1789,7 @@ def run_gpu(repeats: int = 11) -> dict:
       label,
       lambda f=fn: f(d_coords, cutoff, _backend="cuda"),
       sync=cp_sync,
-      check=lambda out: assert_contact_count(out, ref_n_contacts),
+      check=lambda out: assert_contact_edges(out, ref_edges, len(coords)),
     )
   if torch is not None:
     tc = torch.as_tensor(coords, device="cuda")
@@ -1800,7 +1804,7 @@ def run_gpu(repeats: int = 11) -> dict:
       "PyTorch (cdist + nonzero)",
       _tc_cm,
       sync=torch.cuda.synchronize,
-      check=lambda out: assert_contact_count((out[0].cpu().numpy(), out[1].cpu().numpy()), ref_n_contacts),
+      check=lambda out: assert_contact_edges((out[0].cpu().numpy(), out[1].cpu().numpy()), ref_edges, len(coords)),
     )
   results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
 
@@ -1816,9 +1820,19 @@ def run_gpu(repeats: int = 11) -> dict:
   }
 
 
-def assert_contact_count(out, expected: int) -> None:
-  n_got = int(np.asarray(out[0]).shape[0])
-  assert n_got == expected, f"contact count mismatch: {n_got} != {expected}"
+def assert_contact_edges(out, reference, n_atoms: int) -> None:
+  """Compare every edge, accounting for directed CSR vs. upper-triangle COO."""
+  i, j = reference
+  if isinstance(out, par.RaggedArray):
+    offsets, dst = np.asarray(out.offsets), np.asarray(out.values)
+    np.testing.assert_equal(offsets.shape, (n_atoms + 1,))
+    np.testing.assert_equal(offsets[[0, -1]], [0, len(dst)])
+    src = np.repeat(np.arange(n_atoms), np.diff(offsets))
+    i, j = np.concatenate((i, j)), np.concatenate((j, i))
+  else:
+    src, dst = (np.asarray(col) for col in out)
+  edges = np.ravel_multi_index((src, dst), (n_atoms, n_atoms))
+  np.testing.assert_array_equal(np.sort(edges), np.sort(i * n_atoms + j))
 
 
 def main():
@@ -1854,6 +1868,8 @@ def main():
   for _key, w in report["workloads"].items():
     print(f"=== {w['label']} ===")
     for name, s in w["arms"].items():
+      if "median_ms" not in s:
+        continue
       extra = f"  ({s['mbp_per_s']} Mbp/s)" if "mbp_per_s" in s else ""
       print(f"  {name:32s}: median={s['median_ms']:8.3f} ms   IQR={s['iqr_ms']:6.3f} ms{extra}")
   if args.json:
