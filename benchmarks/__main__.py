@@ -415,14 +415,24 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
     if result is not None:
       stages["pandas"] = result
 
-  if "isovar" in selected and not is_gpu:
-    iso_out = out / "isovar_cpu.json"
+  if "isovar" in selected:
+    iso_out = out / f"isovar_{args.device}.json"
     result = run_step(
-      [py, "-m", "benchmarks.isovar_bench", "--threads", str(args.threads), "--json", str(iso_out)],
+      [
+        py,
+        "-m",
+        "benchmarks.isovar_bench",
+        "--device",
+        args.device,
+        "--threads",
+        str(args.threads),
+        "--json",
+        str(iso_out),
+      ],
       iso_out,
       section="workloads",
       env=_stage_env("isovar"),
-      label="isovar_cpu",
+      label=f"isovar_{args.device}",
     )
     if result is not None:
       stages["isovar"] = result

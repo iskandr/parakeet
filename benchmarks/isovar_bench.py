@@ -525,28 +525,57 @@ def _build_real_isovar_bench(data: dict, pk_ref: dict):
   return _run_isovar
 
 
-def main(argv=None):
-  parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--loci", type=int, default=2000)
-  parser.add_argument("--reads-per-locus", type=int, default=50)
-  parser.add_argument("--read-len", type=int, default=75)
-  parser.add_argument("--threads", type=int, default=os.cpu_count() or 8)
-  parser.add_argument("--repeats", type=int, default=11)
-  parser.add_argument("--json", type=Path, default=None)
-  cli = parser.parse_args(argv)
+def _check_python_result(actual, ref):
+  counts = np.asarray(actual["n_contigs"])
+  np.testing.assert_array_equal(actual["allele_class"], ref["allele_class"])
+  np.testing.assert_array_equal(counts, ref["n_contigs"])
+  for i, n in enumerate(counts):
+    np.testing.assert_array_equal(actual["contig_support"][i, :n], ref["contig_support"][i][:n])
+    assert [decode_peptide(actual["peptides"][i, j], int(actual["peptide_len"][i, j])) for j in range(n)] == list(
+      ref["peptides"][i]
+    )
 
-  n_reads = cli.loci * cli.reads_per_locus
-  print(
-    f"Isovar RNA-seq Assembly & Translation Benchmark: "
-    f"{cli.loci:,} somatic variants x {cli.reads_per_locus} reads ({n_reads:,} reads, {cli.read_len} bp, {cli.threads}T)"
-  )
-  data = make_synthetic_isovar_dataset(
-    n_loci=cli.loci,
-    reads_per_locus=cli.reads_per_locus,
-    read_len=cli.read_len,
-    seed=42,
-  )
 
+def _joint_arm(data, cli, reference):
+
+  from benchmarks.harness import time_callable
+
+  cuda = cli.device == "cuda"
+  sync = None
+  if cuda:
+    import cupy as cp
+
+    from parakeet.backends.cuda import CudaDevice
+
+    gpu = CudaDevice.get()
+    sync = cp.cuda.Stream.null.synchronize
+  kernel = par.jit(run_isovar_parakeet)
+  launches = []
+
+  def run():
+    before = gpu.launches if cuda else 0
+    output = kernel(data)
+    if cuda:
+      launches.append(gpu.launches - before)
+      if not launches[-1]:
+        raise AssertionError("CUDA pipeline issued no kernel")
+    return output
+
+  with par.options(
+    backend="cuda" if cuda else "multicore", num_threads=cli.threads, device_fallback="error", device_threshold=1
+  ):
+    stats = time_callable(
+      run,
+      repeats=cli.repeats,
+      sync=sync,
+      check=lambda out: _check_python_result(out, reference),
+    )
+  if launches:
+    stats["launches_per_sample"] = launches[-cli.repeats :]
+  return stats
+
+
+def _cpu_arms(data, cli):
   arms: dict[str, dict] = {}
   with par.options(backend="threads", num_threads=cli.threads):
     res_par = _time_fn(lambda: run_isovar_parakeet(data), cli.repeats)
@@ -574,7 +603,7 @@ def main(argv=None):
     np.testing.assert_array_equal(out_nb["allele_class"], pk_ref["allele_class"])
     np.testing.assert_array_equal(out_nb["n_contigs"], pk_ref["n_contigs"])
     np.testing.assert_array_equal(out_nb["contig_support"], pk_ref["contig_support"])
-    for loc in range(min(32, cli.loci)):
+    for loc in range(cli.loci):
       for c in range(int(pk_ref["n_contigs"][loc])):
         assert decode_peptide(out_nb["peptides"][loc, c], int(out_nb["peptide_len"][loc, c])) == decode_peptide(
           pk_ref["peptides"][loc, c], int(pk_ref["peptide_len"][loc, c])
@@ -583,7 +612,7 @@ def main(argv=None):
     print(
       f"  Numba (parallel, {cli.threads}T):       {res_nb['median_ms']:9.3f} ms  (cold {res_nb['first_call_s']:.2f}s)"
     )
-  except Exception as exc:  # noqa: BLE001
+  except ImportError as exc:
     arms["Numba (parallel)"] = {"skipped": str(exc)}
     print(f"  Numba SKIPPED: {exc}")
 
@@ -597,7 +626,7 @@ def main(argv=None):
       f"  isovar (openvax Python):       {res_iso['median_ms']:9.3f} ms  "
       f"(cold {res_iso['first_call_s']:.2f}s, {n_iso} contigs)"
     )
-  except Exception as exc:  # noqa: BLE001
+  except ImportError as exc:
     arms["isovar (openvax Python)"] = {"skipped": str(exc)}
     print(f"  isovar SKIPPED: {exc}")
 
@@ -606,10 +635,45 @@ def main(argv=None):
   res_py = _time_fn(lambda: run_isovar_python(data), min(cli.repeats, 3))
   out_py = res_py.pop("_out")
   np.testing.assert_array_equal(out_py["n_contigs"], pk_ref["n_contigs"])
+  _check_python_result(pk_ref, out_py)
+  arms["Parakeet (joint pipeline)"] = _joint_arm(data, cli, out_py)
   arms["Python (pure reference)"] = res_py
   print(f"  Python (pure reference):       {res_py['median_ms']:9.3f} ms  (cold {res_py['first_call_s']:.2f}s)")
 
+  return arms
+
+
+def main(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--loci", type=int, default=2000)
+  parser.add_argument("--reads-per-locus", type=int, default=50)
+  parser.add_argument("--read-len", type=int, default=75)
+  parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+  parser.add_argument("--threads", type=int, default=os.cpu_count() or 8)
+  parser.add_argument("--repeats", type=int, default=11)
+  parser.add_argument("--json", type=Path, default=None)
+  cli = parser.parse_args(argv)
+
+  n_reads = cli.loci * cli.reads_per_locus
+  print(
+    f"Isovar RNA-seq Assembly & Translation Benchmark: "
+    f"{cli.loci:,} somatic variants x {cli.reads_per_locus} reads ({n_reads:,} reads, {cli.read_len} bp, {cli.threads}T)"
+  )
+  data = make_synthetic_isovar_dataset(
+    n_loci=cli.loci,
+    reads_per_locus=cli.reads_per_locus,
+    read_len=cli.read_len,
+    seed=42,
+  )
+
+  if cli.device == "cuda":
+    from examples.isovar_assembly import run_isovar_python
+
+    arms = {"Parakeet (joint pipeline)": _joint_arm(data, cli, run_isovar_python(data))}
+  else:
+    arms = _cpu_arms(data, cli)
   payload = {
+    "device": cli.device,
     "machine": platform.machine(),
     "threads": cli.threads,
     "repeats": cli.repeats,

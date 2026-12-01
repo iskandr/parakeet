@@ -47,7 +47,12 @@ def _bound(expr, ranges, locals_, shape_vars, upper):
   if op == "mul":
     if any(isinstance(v, ir.Const) and v.value >= 0 for v in expr.args):
       return ops.imul(lo, hi)
-    lows = [_bound(x, ranges, locals_, shape_vars, False) for x in expr.args]
+    other = [_bound(x, ranges, locals_, shape_vars, not upper) for x in expr.args]
+    lows, highs = (other, (lo, hi)) if upper else ((lo, hi), other)
+    # Exact lane-independent factors give the actual extent for either sign.
+    # A product of one-sided bounds still needs a sign proof.
+    if all(l is not None and h is not None and ir.same(l, h) for l, h in zip(lows, highs, strict=True)):
+      return ops.imul(lo, hi)
     if all(isinstance(v, ir.Const) and v.value >= 0 for v in lows):
       return ops.imul(lo, hi)
   return None
