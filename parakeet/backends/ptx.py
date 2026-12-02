@@ -1,12 +1,14 @@
 """Direct PTX 7.8 emitter, dead-register tidy pass, and offline static verifier.
 
 Bypasses NVRTC for plain ``ir.ParLoop`` kernels (maps, broadcasts, transposes,
-gathers, Adam updates, atomic split-reductions) and ``WarpRowReducePlan``
-kernels (coalesced warp-shuffle row reductions such as LayerNorm).  Kernels
-that use unsupported operations (e.g. libm ``exp``/``log``/``tanh``/``erf``,
-8/16-bit integer arithmetic, stack buffers, or tiled/monoidal shared-memory
-schedules) raise :class:`PtxUnsupported` and return ``None`` so ``CuPyDriver``
-routes them cleanly through NVRTC.
+gathers, Adam updates, atomic split-reductions, activations, softmax),
+``WarpRowReducePlan`` kernels (coalesced warp-shuffle row reductions such as
+LayerNorm and softmax), and ``ColumnReducePlan`` kernels, including ``float16``
+and ``bfloat16`` storage and inline ``float32`` ``exp``/``exp2``/``log``/``log2``/``tanh``.
+Kernels that use unsupported operations (e.g. ``float64`` transcendentals,
+trig/erf, 8/16-bit integer arithmetic, stack buffers, or tiled/monoidal
+shared-memory schedules) raise :class:`PtxUnsupported` and return ``None`` so
+``CuPyDriver`` routes them cleanly through NVRTC.
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ import math
 import re
 import struct
 from dataclasses import dataclass, field, replace
+
+import numpy as np
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir, ops
@@ -42,6 +46,8 @@ _SCALAR_REG_CLASS: dict[str, tuple[str, str, int]] = {
   "uint32": (".b32", "%r", 4),
   "int64": (".b64", "%rd", 8),
   "uint64": (".b64", "%rd", 8),
+  "float16": (".f32", "%f", 2),
+  "bfloat16": (".f32", "%f", 2),
   "float32": (".f32", "%f", 4),
   "float64": (".f64", "%fd", 8),
 }
@@ -52,6 +58,8 @@ _PTX_ARITH_TYPE: dict[str, str] = {
   "uint32": "u32",
   "int64": "s64",
   "uint64": "u64",
+  "float16": "f32",
+  "bfloat16": "f32",
   "float32": "f32",
   "float64": "f64",
 }
@@ -62,6 +70,8 @@ _PTX_PARAM_TYPE: dict[str, str] = {
   "uint32": ".u32",
   "int64": ".s64",
   "uint64": ".u64",
+  "float16": ".u16",
+  "bfloat16": ".u16",
   "float32": ".f32",
   "float64": ".f64",
 }
@@ -72,6 +82,61 @@ _BIT_TYPE: dict[str, str] = {
   "int64": "b64",
   "uint64": "b64",
 }
+
+# Float32 inline-math minimax / Cody-Waite constants (verified <= 1-3 ULP vs libm)
+_LN2_HI_F32 = 0.693145751953125  # 0x3f317200 (8 trailing zero bits -> exact k*LN2_HI for |k| < 256)
+_LN2_LO_F32 = float(np.float32(math.log(2.0) - _LN2_HI_F32))  # 0x35bfbe8e
+_LOG2E_F32 = float(np.float32(1.0 / math.log(2.0)))  # 0x3fb8aa3b
+_EXP_OVF_F32 = 88.72283935546875  # 0x42b17218 -> expf overflows to +inf
+_EXP_UDF_F32 = -103.97208404541016  # 0xc2cff1b5 -> expf underflows to 0.0
+# Minimax poly for exp(r) = 1 + r + r^2*(c2 + r*(c3 + r*(c4 + r*(c5 + r*c6)))) on [-ln(2)/2, ln(2)/2]
+_EXP_COEFFS_F32 = (
+  0.5,
+  0.16666598618030548,
+  0.04166650399565697,
+  0.008359869010746479,
+  0.0013929592678323388,
+)
+# Minimax poly for 2^r = 1 + r*(c1 + r*(c2 + r*(c3 + r*(c4 + r*(c5 + r*c6))))) on [-0.5, 0.5]
+_EXP2_COEFFS_F32 = (
+  0.6931471824645996,
+  0.24022650718688965,
+  0.05550367385149002,
+  0.009618068113923073,
+  0.0013385678175836802,
+  0.00015457012341357768,
+)
+# Series for ln((1+s)/(1-s)) = 2*s + s*z*(c1 + z*(c2 + z*(c3 + z*c4))), z=s^2, |s| <= (sqrt(2)-1)/(sqrt(2)+1)
+_LOG_COEFFS_F32 = (
+  0.6666666865348816,
+  0.4000000059604645,
+  0.2857142984867096,
+  0.22494949400424957,
+)
+# Minimax odd poly for tanh(a) = a + a*z*(c1 + z*(c2 + z*(c3 + z*(c4 + z*c5)))), z=a^2, a in [0, 0.55]
+_TANH_COEFFS_F32 = (
+  -0.3333333134651184,
+  0.13333159685134888,
+  -0.0539158470928669,
+  0.021340250968933105,
+  -0.006658222060650587,
+)
+_TANH_SMALL_THRESH_F32 = 0.55
+_TANH_SAT_THRESH_F32 = 9.02
+
+
+def _arch_supports_bf16_cvt(arch: str) -> bool:
+  m = re.match(r"^sm_(\d+)", arch.strip().lower())
+  return m is not None and int(m.group(1)) >= 80
+
+
+def _round_bf16_as_f32(val: float) -> float:
+  u = struct.unpack(">I", struct.pack(">f", float(val)))[0]
+  if (u & 0x7FFFFFFF) > 0x7F800000:
+    h = ((u >> 16) | 0x0040) & 0xFFFF
+  else:
+    h = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+  return struct.unpack(">f", struct.pack(">I", h << 16))[0]
 
 
 def _f32_hex(val: float) -> str:
@@ -85,6 +150,10 @@ def _f64_hex(val: float) -> str:
 
 
 def _const_literal(val, t: ScalarType) -> str:
+  if t.name == "float16":
+    return _f32_hex(float(np.float16(val)))
+  if t.name == "bfloat16":
+    return _f32_hex(_round_bf16_as_f32(float(val)))
   if t.name == "float32":
     return _f32_hex(float(val))
   if t.name == "float64":
@@ -130,7 +199,9 @@ class PtxEntry:
 class PtxEmitter:
   """Lowers Parakeet loop IR into virtual-register PTX 7.8 instructions."""
 
-  def __init__(self) -> None:
+  def __init__(self, *, arch: str = "sm_80") -> None:
+    self.arch = arch
+    self._has_bf16_cvt = _arch_supports_bf16_cvt(arch)
     self._counters: dict[str, int] = {"%p": 0, "%h": 0, "%r": 0, "%rd": 0, "%f": 0, "%fd": 0}
     self._label_id = 0
     self.reg_types: dict[str, str] = {}
@@ -140,6 +211,7 @@ class PtxEmitter:
     self.errors: list[ir.ErrorInfo] = []
     self._error_ids: dict[ir.ErrorInfo, int] = {}
     self._loop_stack: list[tuple[str, str]] = []  # (continue_label, break_label)
+    self._packed_low: dict[str, tuple[str, str]] = {}  # f32_reg -> (low_type_name, b16_reg)
     self.flag_reg: str = ""
     self.info_reg: str = ""
 
@@ -210,7 +282,7 @@ class PtxEmitter:
       z = self.new_b32()
       self.emit(f"mov.u32 {z}, 0;", defs=(z,))
       self.emit(f"setp.ne.u32 {reg}, {z}, 0;", defs=(reg,), uses=(z,))
-    elif t.name == "float32":
+    elif t.name in ("float16", "bfloat16", "float32"):
       self.emit(f"mov.f32 {reg}, {_f32_hex(0.0)};", defs=(reg,))
     elif t.name == "float64":
       self.emit(f"mov.f64 {reg}, {_f64_hex(0.0)};", defs=(reg,))
@@ -243,12 +315,75 @@ class PtxEmitter:
       self.emit(f"mov.b32 {dst}, {src};", defs=(dst,), uses=(src,))
     elif t.name in ("int64", "uint64"):
       self.emit(f"mov.b64 {dst}, {src};", defs=(dst,), uses=(src,))
-    elif t.name == "float32":
+    elif t.name in ("float16", "bfloat16", "float32"):
       self.emit(f"mov.f32 {dst}, {src};", defs=(dst,), uses=(src,))
     elif t.name == "float64":
       self.emit(f"mov.f64 {dst}, {src};", defs=(dst,), uses=(src,))
     else:
       raise PtxUnsupported(f"unsupported mov for {t.name}")
+
+  def _unpack_low_precision(self, reg_b16: str, t: ScalarType) -> str:
+    """Convert raw 16-bit ``float16`` or ``bfloat16`` storage in ``.b16`` to ``.f32``."""
+    if t.name == "float16":
+      dst = self.new_f32()
+      self.emit(f"cvt.f32.f16 {dst}, {reg_b16};", defs=(dst,), uses=(reg_b16,))
+      return dst
+    if t.name == "bfloat16":
+      u32 = self.new_b32()
+      sh = self.new_b32()
+      dst = self.new_f32()
+      self.emit(f"cvt.u32.u16 {u32}, {reg_b16};", defs=(u32,), uses=(reg_b16,))
+      self.emit(f"shl.b32 {sh}, {u32}, 16;", defs=(sh,), uses=(u32,))
+      self.emit(f"mov.b32 {dst}, {sh};", defs=(dst,), uses=(sh,))
+      return dst
+    raise PtxUnsupported(f"unsupported low-precision unpack for {t.name}")
+
+  def _pack_low_precision(self, reg_f32: str, t: ScalarType) -> str:
+    """Convert ``.f32`` register to raw 16-bit ``float16`` or ``bfloat16`` in ``.b16``."""
+    cached = self._packed_low.get(reg_f32)
+    if cached is not None and cached[0] == t.name:
+      return cached[1]
+    if t.name == "float16":
+      dst = self.new_b16()
+      self.emit(f"cvt.rn.f16.f32 {dst}, {reg_f32};", defs=(dst,), uses=(reg_f32,))
+      return dst
+    if t.name == "bfloat16":
+      if self._has_bf16_cvt:
+        dst = self.new_b16()
+        self.emit(f"cvt.rn.bf16.f32 {dst}, {reg_f32};", defs=(dst,), uses=(reg_f32,))
+        return dst
+      # Portable IEEE round-to-nearest-even bit-rounding fallback for < sm_80
+      u = self.new_b32()
+      abs_u = self.new_b32()
+      p_nan = self.new_pred()
+      hi = self.new_b32()
+      nan_h = self.new_b32()
+      lsb = self.new_b32()
+      bias = self.new_b32()
+      rnd = self.new_b32()
+      norm_h = self.new_b32()
+      res32 = self.new_b32()
+      dst = self.new_b16()
+      self.emit(f"mov.b32 {u}, {reg_f32};", defs=(u,), uses=(reg_f32,))
+      self.emit(f"and.b32 {abs_u}, {u}, 0x7fffffff;", defs=(abs_u,), uses=(u,))
+      self.emit(f"setp.gt.u32 {p_nan}, {abs_u}, 0x7f800000;", defs=(p_nan,), uses=(abs_u,))
+      self.emit(f"shr.u32 {hi}, {u}, 16;", defs=(hi,), uses=(u,))
+      self.emit(f"or.b32 {nan_h}, {hi}, 0x0040;", defs=(nan_h,), uses=(hi,))
+      self.emit(f"and.b32 {lsb}, {hi}, 1;", defs=(lsb,), uses=(hi,))
+      self.emit(f"add.u32 {bias}, {lsb}, 0x7fff;", defs=(bias,), uses=(lsb,))
+      self.emit(f"add.u32 {rnd}, {u}, {bias};", defs=(rnd,), uses=(u, bias))
+      self.emit(f"shr.u32 {norm_h}, {rnd}, 16;", defs=(norm_h,), uses=(rnd,))
+      self.emit(f"selp.u32 {res32}, {nan_h}, {norm_h}, {p_nan};", defs=(res32,), uses=(nan_h, norm_h, p_nan))
+      self.emit(f"cvt.u16.u32 {dst}, {res32};", defs=(dst,), uses=(res32,))
+      return dst
+    raise PtxUnsupported(f"unsupported low-precision pack for {t.name}")
+
+  def _round_low_precision(self, reg_f32: str, t: ScalarType) -> str:
+    """Round an ``.f32`` value to ``float16`` or ``bfloat16`` precision and widen back to ``.f32``."""
+    packed = self._pack_low_precision(reg_f32, t)
+    unpacked = self._unpack_low_precision(packed, t)
+    self._packed_low[unpacked] = (t.name, packed)
+    return unpacked
 
   def ensure_var_reg(self, v: ir.Var) -> str:
     reg = self.var_regs.get(v.uid)
@@ -324,6 +459,10 @@ class PtxEmitter:
       self.emit(f"ld.global.u8 {tmp}, [{addr}];", defs=(tmp,), uses=(addr,))
       self.emit(f"setp.ne.u16 {dst}, {tmp}, 0;", defs=(dst,), uses=(tmp,))
       return dst
+    if elt.low_precision:
+      tmp = self.new_b16()
+      self.emit(f"ld.global.u16 {tmp}, [{addr}];", defs=(tmp,), uses=(addr,))
+      return self._unpack_low_precision(tmp, elt)
     ptx_ty = _PTX_ARITH_TYPE.get(elt.name)
     if ptx_ty is None:
       raise PtxUnsupported(f"unsupported load type {elt.name}")
@@ -332,8 +471,9 @@ class PtxEmitter:
     return dst
 
   def _emit_cast(self, e: ir.Cast) -> str:
-    src_t, dst_t = e.arg.type, e.type
-    x = self.expr(e.arg)
+    return self._emit_cast_reg(self.expr(e.arg), e.arg.type, e.type)
+
+  def _emit_cast_reg(self, x: str, src_t: ScalarType, dst_t: ScalarType) -> str:
     if src_t.name == dst_t.name:
       return x
     if src_t.name not in _SCALAR_REG_CLASS or dst_t.name not in _SCALAR_REG_CLASS:
@@ -346,7 +486,7 @@ class PtxEmitter:
         self.emit(f"setp.ne.u32 {dst}, {x}, 0;", defs=(dst,), uses=(x,))
       elif src_t.name in ("int64", "uint64"):
         self.emit(f"setp.ne.u64 {dst}, {x}, 0;", defs=(dst,), uses=(x,))
-      elif src_t.name == "float32":
+      elif src_t.name in ("float16", "bfloat16", "float32"):
         self.emit(f"setp.neu.f32 {dst}, {x}, {_f32_hex(0.0)};", defs=(dst,), uses=(x,))
       elif src_t.name == "float64":
         self.emit(f"setp.neu.f64 {dst}, {x}, {_f64_hex(0.0)};", defs=(dst,), uses=(x,))
@@ -365,31 +505,49 @@ class PtxEmitter:
     if src_t.kind == "f" and dst_t.kind in "iu":
       raise PtxUnsupported(f"float-to-int cast {src_t.name} -> {dst_t.name} uses NVRTC helper")
 
-    dst = self.new_reg(dst_t)
+    # float64 -> float16/bfloat16 uses pk_f64_to_low in NVRTC to avoid double rounding
+    if src_t.name == "float64" and dst_t.low_precision:
+      raise PtxUnsupported(f"cast {src_t.name} -> {dst_t.name} uses NVRTC single-rounding helper")
+
+    # float16/bfloat16 -> float32 (already held in exact .f32 register)
+    if src_t.low_precision and dst_t.name == "float32":
+      return x
+
+    # float32/float16/bfloat16 -> float16/bfloat16
+    if src_t.kind == "f" and dst_t.low_precision:
+      return self._round_low_precision(x, dst_t)
+
     s_ty = _PTX_ARITH_TYPE[src_t.name]
     d_ty = _PTX_ARITH_TYPE[dst_t.name]
 
     # Same-width integer reinterpret
     if src_t.kind in "iu" and dst_t.kind in "iu" and src_t.itemsize == dst_t.itemsize:
+      dst = self.new_reg(dst_t)
       bty = "b32" if dst_t.itemsize == 4 else "b64"
       self.emit(f"mov.{bty} {dst}, {x};", defs=(dst,), uses=(x,))
       return dst
 
     # int -> int widening/narrowing
     if src_t.kind in "iu" and dst_t.kind in "iu":
+      dst = self.new_reg(dst_t)
       self.emit(f"cvt.{d_ty}.{s_ty} {dst}, {x};", defs=(dst,), uses=(x,))
       return dst
 
-    # int -> float
+    # int -> float (including low-precision)
     if src_t.kind in "iu" and dst_t.kind == "f":
+      dst = self.new_reg(dst_t)
       self.emit(f"cvt.rn.{d_ty}.{s_ty} {dst}, {x};", defs=(dst,), uses=(x,))
+      if dst_t.low_precision:
+        return self._round_low_precision(dst, dst_t)
       return dst
 
-    # float <-> float
-    if src_t.name == "float32" and dst_t.name == "float64":
+    # float <-> float64
+    if src_t.name in ("float16", "bfloat16", "float32") and dst_t.name == "float64":
+      dst = self.new_reg(dst_t)
       self.emit(f"cvt.f64.f32 {dst}, {x};", defs=(dst,), uses=(x,))
       return dst
     if src_t.name == "float64" and dst_t.name == "float32":
+      dst = self.new_reg(dst_t)
       self.emit(f"cvt.rn.f32.f64 {dst}, {x};", defs=(dst,), uses=(x,))
       return dst
 
@@ -467,7 +625,7 @@ class PtxEmitter:
       abs_r = self.new_reg(at)
       dst = self.new_pred()
       aty = _PTX_ARITH_TYPE[at.name]
-      inf_lit = _f32_hex(math.inf) if at.name == "float32" else _f64_hex(math.inf)
+      inf_lit = _f64_hex(math.inf) if at.name == "float64" else _f32_hex(math.inf)
       cmp_op = "eq" if op == "isinf" else "lt"
       self.emit(f"abs.{aty} {abs_r}, {a};", defs=(abs_r,), uses=(a,))
       self.emit(f"setp.{cmp_op}.{aty} {dst}, {abs_r}, {inf_lit};", defs=(dst,), uses=(abs_r,))
@@ -475,7 +633,7 @@ class PtxEmitter:
     if op == "signbit":
       a = self.expr(e.args[0])
       dst = self.new_pred()
-      if at.name == "float32":
+      if at.name != "float64":
         bits = self.new_b32()
         self.emit(f"mov.b32 {bits}, {a};", defs=(bits,), uses=(a,))
         self.emit(f"setp.lt.s32 {dst}, {bits}, 0;", defs=(dst,), uses=(bits,))
@@ -491,34 +649,243 @@ class PtxEmitter:
       return self._emit_int_prim(op, e.args, t)
     raise PtxUnsupported(f"unsupported prim {op} on {t.name}")
 
+  def _emit_scale_pow2_f32(self, p: str, k: str) -> str:
+    """Compute ``p * 2^k`` via split ``2^k1 * 2^k2`` using ``ex2.approx.ftz.f32``."""
+    k_half = self.new_f32()
+    k1 = self.new_f32()
+    k2 = self.new_f32()
+    s1 = self.new_f32()
+    s2 = self.new_f32()
+    m1 = self.new_f32()
+    res = self.new_f32()
+    self.emit(f"mul.f32 {k_half}, {k}, {_f32_hex(0.5)};", defs=(k_half,), uses=(k,))
+    self.emit(f"cvt.rni.f32.f32 {k1}, {k_half};", defs=(k1,), uses=(k_half,))
+    self.emit(f"sub.f32 {k2}, {k}, {k1};", defs=(k2,), uses=(k, k1))
+    self.emit(f"ex2.approx.ftz.f32 {s1}, {k1};", defs=(s1,), uses=(k1,))
+    self.emit(f"ex2.approx.ftz.f32 {s2}, {k2};", defs=(s2,), uses=(k2,))
+    self.emit(f"mul.f32 {m1}, {p}, {s1};", defs=(m1,), uses=(p, s1))
+    self.emit(f"mul.f32 {res}, {m1}, {s2};", defs=(res,), uses=(m1, s2))
+    return res
+
+  def _emit_exp_f32(self, x: str) -> str:
+    """Inline float32 ``exp(x)`` via Cody-Waite reduction + degree-6 minimax poly."""
+    kf = self.new_f32()
+    k = self.new_f32()
+    neg_k = self.new_f32()
+    r1 = self.new_f32()
+    r = self.new_f32()
+    self.emit(f"mul.f32 {kf}, {x}, {_f32_hex(_LOG2E_F32)};", defs=(kf,), uses=(x,))
+    self.emit(f"cvt.rni.f32.f32 {k}, {kf};", defs=(k,), uses=(kf,))
+    self.emit(f"neg.f32 {neg_k}, {k};", defs=(neg_k,), uses=(k,))
+    self.emit(f"fma.rn.f32 {r1}, {neg_k}, {_f32_hex(_LN2_HI_F32)}, {x};", defs=(r1,), uses=(neg_k, x))
+    self.emit(f"fma.rn.f32 {r}, {neg_k}, {_f32_hex(_LN2_LO_F32)}, {r1};", defs=(r,), uses=(neg_k, r1))
+
+    p = self.new_f32()
+    self.emit(f"mov.f32 {p}, {_f32_hex(_EXP_COEFFS_F32[4])};", defs=(p,))
+    for coeff in (_EXP_COEFFS_F32[3], _EXP_COEFFS_F32[2], _EXP_COEFFS_F32[1], _EXP_COEFFS_F32[0], 1.0, 1.0):
+      nxt = self.new_f32()
+      self.emit(f"fma.rn.f32 {nxt}, {p}, {r}, {_f32_hex(coeff)};", defs=(nxt,), uses=(p, r))
+      p = nxt
+
+    res = self._emit_scale_pow2_f32(p, k)
+    p_ovf = self.new_pred()
+    p_udf = self.new_pred()
+    r_ovf = self.new_f32()
+    dst = self.new_f32()
+    self.emit(f"setp.ge.f32 {p_ovf}, {x}, {_f32_hex(_EXP_OVF_F32)};", defs=(p_ovf,), uses=(x,))
+    self.emit(f"selp.f32 {r_ovf}, {_f32_hex(math.inf)}, {res}, {p_ovf};", defs=(r_ovf,), uses=(res, p_ovf))
+    self.emit(f"setp.le.f32 {p_udf}, {x}, {_f32_hex(_EXP_UDF_F32)};", defs=(p_udf,), uses=(x,))
+    self.emit(f"selp.f32 {dst}, {_f32_hex(0.0)}, {r_ovf}, {p_udf};", defs=(dst,), uses=(r_ovf, p_udf))
+    return dst
+
+  def _emit_exp2_f32(self, x: str) -> str:
+    """Inline float32 ``exp2(x)`` via integer/fractional split + degree-6 minimax poly."""
+    k = self.new_f32()
+    r = self.new_f32()
+    self.emit(f"cvt.rni.f32.f32 {k}, {x};", defs=(k,), uses=(x,))
+    self.emit(f"sub.f32 {r}, {x}, {k};", defs=(r,), uses=(x, k))
+
+    p = self.new_f32()
+    self.emit(f"mov.f32 {p}, {_f32_hex(_EXP2_COEFFS_F32[5])};", defs=(p,))
+    for coeff in (
+      _EXP2_COEFFS_F32[4],
+      _EXP2_COEFFS_F32[3],
+      _EXP2_COEFFS_F32[2],
+      _EXP2_COEFFS_F32[1],
+      _EXP2_COEFFS_F32[0],
+      1.0,
+    ):
+      nxt = self.new_f32()
+      self.emit(f"fma.rn.f32 {nxt}, {p}, {r}, {_f32_hex(coeff)};", defs=(nxt,), uses=(p, r))
+      p = nxt
+
+    res = self._emit_scale_pow2_f32(p, k)
+    p_ovf = self.new_pred()
+    p_udf = self.new_pred()
+    r_ovf = self.new_f32()
+    dst = self.new_f32()
+    self.emit(f"setp.ge.f32 {p_ovf}, {x}, {_f32_hex(128.0)};", defs=(p_ovf,), uses=(x,))
+    self.emit(f"selp.f32 {r_ovf}, {_f32_hex(math.inf)}, {res}, {p_ovf};", defs=(r_ovf,), uses=(res, p_ovf))
+    self.emit(f"setp.le.f32 {p_udf}, {x}, {_f32_hex(-150.0)};", defs=(p_udf,), uses=(x,))
+    self.emit(f"selp.f32 {dst}, {_f32_hex(0.0)}, {r_ovf}, {p_udf};", defs=(dst,), uses=(r_ovf, p_udf))
+    return dst
+
+  def _emit_log_common_f32(self, x: str) -> tuple[str, str]:
+    """Decompose ``x > 0`` into ``(e_f, ln_m)`` where ``x = 2^e * m``, ``m in [sqrt(0.5), sqrt(2)]``."""
+    p_sub = self.new_pred()
+    x_scaled = self.new_f32()
+    x_norm = self.new_f32()
+    bias = self.new_b32()
+    self.emit(f"setp.lt.f32 {p_sub}, {x}, 0f00800000;", defs=(p_sub,), uses=(x,))
+    self.emit(f"mul.f32 {x_scaled}, {x}, {_f32_hex(16777216.0)};", defs=(x_scaled,), uses=(x,))
+    self.emit(f"selp.f32 {x_norm}, {x_scaled}, {x}, {p_sub};", defs=(x_norm,), uses=(x_scaled, x, p_sub))
+    self.emit(f"selp.s32 {bias}, 151, 127, {p_sub};", defs=(bias,), uses=(p_sub,))
+
+    u = self.new_b32()
+    u_adj = self.new_b32()
+    e_raw = self.new_b32()
+    e_i = self.new_b32()
+    e_f = self.new_f32()
+    m_lo = self.new_b32()
+    m_bits = self.new_b32()
+    m = self.new_f32()
+    self.emit(f"mov.b32 {u}, {x_norm};", defs=(u,), uses=(x_norm,))
+    self.emit(f"add.u32 {u_adj}, {u}, 0x004afb0d;", defs=(u_adj,), uses=(u,))
+    self.emit(f"shr.u32 {e_raw}, {u_adj}, 23;", defs=(e_raw,), uses=(u_adj,))
+    self.emit(f"sub.s32 {e_i}, {e_raw}, {bias};", defs=(e_i,), uses=(e_raw, bias))
+    self.emit(f"cvt.rn.f32.s32 {e_f}, {e_i};", defs=(e_f,), uses=(e_i,))
+    self.emit(f"and.b32 {m_lo}, {u_adj}, 0x007fffff;", defs=(m_lo,), uses=(u_adj,))
+    self.emit(f"add.u32 {m_bits}, {m_lo}, 0x3f3504f3;", defs=(m_bits,), uses=(m_lo,))
+    self.emit(f"mov.b32 {m}, {m_bits};", defs=(m,), uses=(m_bits,))
+
+    num = self.new_f32()
+    den = self.new_f32()
+    s = self.new_f32()
+    z = self.new_f32()
+    sz = self.new_f32()
+    two_s = self.new_f32()
+    self.emit(f"sub.f32 {num}, {m}, {_f32_hex(1.0)};", defs=(num,), uses=(m,))
+    self.emit(f"add.f32 {den}, {m}, {_f32_hex(1.0)};", defs=(den,), uses=(m,))
+    self.emit(f"div.rn.f32 {s}, {num}, {den};", defs=(s,), uses=(num, den))
+    self.emit(f"mul.f32 {z}, {s}, {s};", defs=(z,), uses=(s,))
+    p = self.new_f32()
+    self.emit(f"mov.f32 {p}, {_f32_hex(_LOG_COEFFS_F32[3])};", defs=(p,))
+    for coeff in (_LOG_COEFFS_F32[2], _LOG_COEFFS_F32[1], _LOG_COEFFS_F32[0]):
+      nxt = self.new_f32()
+      self.emit(f"fma.rn.f32 {nxt}, {p}, {z}, {_f32_hex(coeff)};", defs=(nxt,), uses=(p, z))
+      p = nxt
+    self.emit(f"mul.f32 {sz}, {s}, {z};", defs=(sz,), uses=(s, z))
+    self.emit(f"add.f32 {two_s}, {s}, {s};", defs=(two_s,), uses=(s,))
+    ln_m = self.new_f32()
+    self.emit(f"fma.rn.f32 {ln_m}, {sz}, {p}, {two_s};", defs=(ln_m,), uses=(sz, p, two_s))
+    return e_f, ln_m
+
+  def _emit_log_specials_f32(self, x: str, res: str) -> str:
+    p_inf = self.new_pred()
+    p_zero = self.new_pred()
+    p_bad = self.new_pred()
+    r1 = self.new_f32()
+    r2 = self.new_f32()
+    dst = self.new_f32()
+    self.emit(f"setp.eq.f32 {p_inf}, {x}, {_f32_hex(math.inf)};", defs=(p_inf,), uses=(x,))
+    self.emit(f"selp.f32 {r1}, {_f32_hex(math.inf)}, {res}, {p_inf};", defs=(r1,), uses=(res, p_inf))
+    self.emit(f"setp.eq.f32 {p_zero}, {x}, {_f32_hex(0.0)};", defs=(p_zero,), uses=(x,))
+    self.emit(f"selp.f32 {r2}, {_f32_hex(-math.inf)}, {r1}, {p_zero};", defs=(r2,), uses=(r1, p_zero))
+    self.emit(f"setp.ltu.f32 {p_bad}, {x}, {_f32_hex(0.0)};", defs=(p_bad,), uses=(x,))
+    self.emit(f"selp.f32 {dst}, 0f7FC00000, {r2}, {p_bad};", defs=(dst,), uses=(r2, p_bad))
+    return dst
+
+  def _emit_log_f32(self, x: str) -> str:
+    """Inline float32 ``log(x)`` via exponent/mantissa extraction + odd rational series."""
+    e_f, ln_m = self._emit_log_common_f32(x)
+    t1 = self.new_f32()
+    res = self.new_f32()
+    self.emit(f"fma.rn.f32 {t1}, {e_f}, {_f32_hex(_LN2_LO_F32)}, {ln_m};", defs=(t1,), uses=(e_f, ln_m))
+    self.emit(f"fma.rn.f32 {res}, {e_f}, {_f32_hex(_LN2_HI_F32)}, {t1};", defs=(res,), uses=(e_f, t1))
+    return self._emit_log_specials_f32(x, res)
+
+  def _emit_log2_f32(self, x: str) -> str:
+    """Inline float32 ``log2(x)`` via exponent/mantissa extraction + odd rational series."""
+    e_f, ln_m = self._emit_log_common_f32(x)
+    res = self.new_f32()
+    self.emit(f"fma.rn.f32 {res}, {ln_m}, {_f32_hex(_LOG2E_F32)}, {e_f};", defs=(res,), uses=(ln_m, e_f))
+    return self._emit_log_specials_f32(x, res)
+
+  def _emit_tanh_f32(self, x: str) -> str:
+    """Inline float32 ``tanh(x)`` with odd small-|x| minimax poly and saturation."""
+    a = self.new_f32()
+    self.emit(f"abs.f32 {a}, {x};", defs=(a,), uses=(x,))
+
+    z = self.new_f32()
+    az = self.new_f32()
+    self.emit(f"mul.f32 {z}, {a}, {a};", defs=(z,), uses=(a,))
+    p = self.new_f32()
+    self.emit(f"mov.f32 {p}, {_f32_hex(_TANH_COEFFS_F32[4])};", defs=(p,))
+    for coeff in (_TANH_COEFFS_F32[3], _TANH_COEFFS_F32[2], _TANH_COEFFS_F32[1], _TANH_COEFFS_F32[0]):
+      nxt = self.new_f32()
+      self.emit(f"fma.rn.f32 {nxt}, {p}, {z}, {_f32_hex(coeff)};", defs=(nxt,), uses=(p, z))
+      p = nxt
+    self.emit(f"mul.f32 {az}, {a}, {z};", defs=(az,), uses=(a, z))
+    small = self.new_f32()
+    self.emit(f"fma.rn.f32 {small}, {az}, {p}, {a};", defs=(small,), uses=(az, p, a))
+
+    neg2a = self.new_f32()
+    self.emit(f"mul.f32 {neg2a}, {a}, {_f32_hex(-2.0)};", defs=(neg2a,), uses=(a,))
+    t = self._emit_exp_f32(neg2a)
+    two_t = self.new_f32()
+    one_p_t = self.new_f32()
+    frac = self.new_f32()
+    med = self.new_f32()
+    self.emit(f"add.f32 {two_t}, {t}, {t};", defs=(two_t,), uses=(t,))
+    self.emit(f"add.f32 {one_p_t}, {t}, {_f32_hex(1.0)};", defs=(one_p_t,), uses=(t,))
+    self.emit(f"div.rn.f32 {frac}, {two_t}, {one_p_t};", defs=(frac,), uses=(two_t, one_p_t))
+    self.emit(f"sub.f32 {med}, {_f32_hex(1.0)}, {frac};", defs=(med,), uses=(frac,))
+
+    p_small = self.new_pred()
+    p_sat = self.new_pred()
+    mag1 = self.new_f32()
+    mag = self.new_f32()
+    self.emit(f"setp.lt.f32 {p_small}, {a}, {_f32_hex(_TANH_SMALL_THRESH_F32)};", defs=(p_small,), uses=(a,))
+    self.emit(f"selp.f32 {mag1}, {small}, {med}, {p_small};", defs=(mag1,), uses=(small, med, p_small))
+    self.emit(f"setp.ge.f32 {p_sat}, {a}, {_f32_hex(_TANH_SAT_THRESH_F32)};", defs=(p_sat,), uses=(a,))
+    self.emit(f"selp.f32 {mag}, {_f32_hex(1.0)}, {mag1}, {p_sat};", defs=(mag,), uses=(mag1, p_sat))
+
+    x_bits = self.new_b32()
+    sign_bits = self.new_b32()
+    mag_bits = self.new_b32()
+    out_bits = self.new_b32()
+    dst = self.new_f32()
+    self.emit(f"mov.b32 {x_bits}, {x};", defs=(x_bits,), uses=(x,))
+    self.emit(f"and.b32 {sign_bits}, {x_bits}, 0x80000000;", defs=(sign_bits,), uses=(x_bits,))
+    self.emit(f"mov.b32 {mag_bits}, {mag};", defs=(mag_bits,), uses=(mag,))
+    self.emit(f"or.b32 {out_bits}, {mag_bits}, {sign_bits};", defs=(out_bits,), uses=(mag_bits, sign_bits))
+    self.emit(f"mov.b32 {dst}, {out_bits};", defs=(dst,), uses=(out_bits,))
+    return dst
+
   def _emit_float_prim(self, op: str, args: tuple[ir.Expr, ...], t: ScalarType) -> str:
     ty = _PTX_ARITH_TYPE[t.name]
+    needs_low_round = t.low_precision and op not in ("neg", "abs", "min", "max")
     if op in ("add", "sub", "mul"):
       a, b = self.expr(args[0]), self.expr(args[1])
       dst = self.new_reg(t)
       self.emit(f"{op}.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
-      return dst
-    if op == "div":
+    elif op == "div":
       a, b = self.expr(args[0]), self.expr(args[1])
       dst = self.new_reg(t)
       self.emit(f"div.rn.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
-      return dst
-    if op == "neg":
+    elif op == "neg":
       a = self.expr(args[0])
       dst = self.new_reg(t)
       self.emit(f"neg.{ty} {dst}, {a};", defs=(dst,), uses=(a,))
-      return dst
-    if op == "abs":
+    elif op == "abs":
       a = self.expr(args[0])
       dst = self.new_reg(t)
       self.emit(f"abs.{ty} {dst}, {a};", defs=(dst,), uses=(a,))
-      return dst
-    if op == "sqrt":
+    elif op == "sqrt":
       a = self.expr(args[0])
       dst = self.new_reg(t)
       self.emit(f"sqrt.rn.{ty} {dst}, {a};", defs=(dst,), uses=(a,))
-      return dst
-    if op in ("min", "max"):
+    elif op in ("min", "max"):
       # Exact NaN-propagating semantics matching pk_min_float32/pk_max_float32:
       # (a != a) ? a : ((b != b) ? b : (a < b ? a : b))
       a, b = self.expr(args[0]), self.expr(args[1])
@@ -531,8 +898,23 @@ class PtxEmitter:
       self.emit(f"selp.{ty} {t2}, {b}, {t1}, {p_bn};", defs=(t2,), uses=(b, t1, p_bn))
       self.emit(f"setp.neu.{ty} {p_an}, {a}, {a};", defs=(p_an,), uses=(a,))
       self.emit(f"selp.{ty} {dst}, {a}, {t2}, {p_an};", defs=(dst,), uses=(a, t2, p_an))
-      return dst
-    raise PtxUnsupported(f"float op {op} falls back to NVRTC")
+    elif op in ("exp", "exp2", "log", "log2", "tanh") and t.name != "float64":
+      a = self.expr(args[0])
+      if op == "exp":
+        dst = self._emit_exp_f32(a)
+      elif op == "exp2":
+        dst = self._emit_exp2_f32(a)
+      elif op == "log":
+        dst = self._emit_log_f32(a)
+      elif op == "log2":
+        dst = self._emit_log2_f32(a)
+      else:
+        dst = self._emit_tanh_f32(a)
+    else:
+      raise PtxUnsupported(f"float op {op} on {t.name} falls back to NVRTC")
+    if needs_low_round:
+      return self._round_low_precision(dst, t)
+    return dst
 
   def _emit_int_prim(self, op: str, args: tuple[ir.Expr, ...], t: ScalarType) -> str:
     ty = _PTX_ARITH_TYPE[t.name]
@@ -744,15 +1126,31 @@ class PtxEmitter:
 
   def _emit_store(self, s: ir.Store) -> None:
     addr = self._elem_addr(s.buf, s.index)
-    val = self.expr(s.value)
     elt = s.buf.type.elt
     if s.atomic:
+      val = self.expr(s.value)
+      if s.value.type.name != elt.name:
+        val = self._emit_cast_reg(val, s.value.type, elt)
       if s.atomic == "add" and elt.name in CUDA_ATOMIC_ADD_TYPES:
         ptx_ty = "u64" if elt.name in ("int64", "uint64") else _PTX_ARITH_TYPE[elt.name]
         old = self.new_reg(elt)
         self.emit(f"atom.global.add.{ptx_ty} {old}, [{addr}], {val};", defs=(old,), uses=(addr, val), side_effect=True)
         return
       raise PtxUnsupported(f"unsupported atomic store {s.atomic} on {elt.name}")
+    if elt.low_precision:
+      # Avoid redundant f32 -> low -> f32 -> low round-trip when storing a cast from f32
+      if isinstance(s.value, ir.Cast) and s.value.type.name == elt.name and s.value.arg.type.name == "float32":
+        val = self.expr(s.value.arg)
+      else:
+        val = self.expr(s.value)
+        if s.value.type.name != elt.name:
+          val = self._emit_cast_reg(val, s.value.type, elt)
+      packed = self._pack_low_precision(val, elt)
+      self.emit(f"st.global.u16 [{addr}], {packed};", uses=(addr, packed), side_effect=True)
+      return
+    val = self.expr(s.value)
+    if s.value.type.name != elt.name:
+      val = self._emit_cast_reg(val, s.value.type, elt)
     if elt.name == "bool":
       tmp = self.new_b16()
       self.emit(f"selp.u16 {tmp}, 1, 0, {val};", defs=(tmp,), uses=(val,))
@@ -911,6 +1309,11 @@ class PtxEmitter:
         tmp = self.new_b16()
         self.emit(f"ld.param.u8 {tmp}, [{pname}];", defs=(tmp,))
         self.emit(f"setp.ne.u16 {reg}, {tmp}, 0;", defs=(reg,), uses=(tmp,))
+      elif v.type.low_precision:
+        tmp = self.new_b16()
+        self.emit(f"ld.param.u16 {tmp}, [{pname}];", defs=(tmp,))
+        unpacked = self._unpack_low_precision(tmp, v.type)
+        self.emit_mov(reg, unpacked, v.type)
       else:
         pty = _PTX_ARITH_TYPE[v.type.name]
         self.emit(f"ld.param.{pty} {reg}, [{pname}];", defs=(reg,))
@@ -928,19 +1331,19 @@ class PtxEmitter:
     return params, total_r, csize_r
 
   def emit_shfl_down(self, src: str, delta: int, t: ScalarType) -> str:
+    if t.name in ("float16", "bfloat16", "float32"):
+      r_in, r_out = self.new_b32(), self.new_b32()
+      dst = self.new_f32()
+      self.emit(f"mov.b32 {r_in}, {src};", defs=(r_in,), uses=(src,))
+      self.emit(
+        f"shfl.sync.down.b32 {r_out}, {r_in}, {delta}, 31, 0xffffffff;",
+        defs=(r_out,),
+        uses=(r_in,),
+        side_effect=True,
+      )
+      self.emit(f"mov.b32 {dst}, {r_out};", defs=(dst,), uses=(r_out,))
+      return dst
     if t.itemsize == 4:
-      if t.name == "float32":
-        r_in, r_out = self.new_b32(), self.new_b32()
-        dst = self.new_f32()
-        self.emit(f"mov.b32 {r_in}, {src};", defs=(r_in,), uses=(src,))
-        self.emit(
-          f"shfl.sync.down.b32 {r_out}, {r_in}, {delta}, 31, 0xffffffff;",
-          defs=(r_out,),
-          uses=(r_in,),
-          side_effect=True,
-        )
-        self.emit(f"mov.b32 {dst}, {r_out};", defs=(dst,), uses=(r_out,))
-        return dst
       dst = self.new_reg(t)
       self.emit(
         f"shfl.sync.down.b32 {dst}, {src}, {delta}, 31, 0xffffffff;",
@@ -971,19 +1374,19 @@ class PtxEmitter:
     raise PtxUnsupported(f"shfl_down unsupported for {t.name}")
 
   def emit_shfl_bcast(self, src: str, src_lane: int, t: ScalarType) -> str:
+    if t.name in ("float16", "bfloat16", "float32"):
+      r_in, r_out = self.new_b32(), self.new_b32()
+      dst = self.new_f32()
+      self.emit(f"mov.b32 {r_in}, {src};", defs=(r_in,), uses=(src,))
+      self.emit(
+        f"shfl.sync.idx.b32 {r_out}, {r_in}, {src_lane}, 31, 0xffffffff;",
+        defs=(r_out,),
+        uses=(r_in,),
+        side_effect=True,
+      )
+      self.emit(f"mov.b32 {dst}, {r_out};", defs=(dst,), uses=(r_out,))
+      return dst
     if t.itemsize == 4:
-      if t.name == "float32":
-        r_in, r_out = self.new_b32(), self.new_b32()
-        dst = self.new_f32()
-        self.emit(f"mov.b32 {r_in}, {src};", defs=(r_in,), uses=(src,))
-        self.emit(
-          f"shfl.sync.idx.b32 {r_out}, {r_in}, {src_lane}, 31, 0xffffffff;",
-          defs=(r_out,),
-          uses=(r_in,),
-          side_effect=True,
-        )
-        self.emit(f"mov.b32 {dst}, {r_out};", defs=(dst,), uses=(r_out,))
-        return dst
       dst = self.new_reg(t)
       self.emit(
         f"shfl.sync.idx.b32 {dst}, {src}, {src_lane}, 31, 0xffffffff;",
@@ -1049,12 +1452,12 @@ class PtxEmitter:
 # ---------------------------------------------------------------------------
 
 
-def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
+def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
   loop = plan.loop
   if loop.shared_tile is not None or loop.monoidal_tile is not None or loop.warp_reduce is not None:
     raise PtxUnsupported("specialized tiled/monoidal/warp loop")
 
-  em = PtxEmitter()
+  em = PtxEmitter(arch=arch)
   params, total_r, csize_r = em.load_params(plan.scalars, plan.bufs)
 
   # chunk = (long long)blockIdx.x * blockDim.x + threadIdx.x
@@ -1101,7 +1504,7 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
   return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts)
 
 
-def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
+def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
   """Emit the existing column tile's lane mapping, fold body and block reduction."""
   cp = plan.loop.column_reduce
   red = cp.reduce
@@ -1109,7 +1512,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
     raise PtxUnsupported("a failing lane cannot exit before a block barrier")
   columns, threads = column_reduce_geometry(cp)
   lanes = threads // columns
-  em = PtxEmitter()
+  em = PtxEmitter(arch=arch)
   params, _, _ = em.load_params(plan.scalars, plan.bufs)
 
   def coordinate(name):
@@ -1165,15 +1568,16 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
   def addresses():
     for i, acc in enumerate(accumulators):
       ty = _PTX_ARITH_TYPE[acc.type.name]
-      step = em.expr(ops.imul(tid, acc.type.itemsize))
+      slot_size = 4 if acc.type.low_precision else acc.type.itemsize
+      step = em.expr(ops.imul(tid, slot_size))
       addr = em.new_b64()
       base = em.new_b64()
       em.emit(f"mov.u64 {base}, scratch_{i};", defs=(base,))
       em.emit(f"add.u64 {addr}, {base}, {step};", defs=(addr,), uses=(base, step))
-      yield ty, addr, acc
+      yield ty, slot_size, addr, acc
 
   workspace = list(addresses())
-  for ty, addr, acc in workspace:
+  for ty, _slot_size, addr, acc in workspace:
     reg = em.ensure_var_reg(acc)
     em.emit(f"st.shared.{ty} [{addr}], {reg};", uses=(addr, reg), side_effect=True)
   em.emit("bar.sync 0;", side_effect=True)
@@ -1182,9 +1586,9 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
     skip = em.new_label("L_reduce_next")
     outside = em.expr(ops.cmp("ge", tid, ir.Const(delta, ops.I)))
     em.emit(f"@{outside} bra {skip};", uses=(outside,), side_effect=True)
-    for (ty, addr, acc), fold in zip(workspace, red.folds, strict=True):
+    for (ty, slot_size, addr, acc), fold in zip(workspace, red.folds, strict=True):
       rhs = em.new_reg(acc.type)
-      em.emit(f"ld.shared.{ty} {rhs}, [{addr}+{delta * acc.type.itemsize}];", defs=(rhs,), uses=(addr,))
+      em.emit(f"ld.shared.{ty} {rhs}, [{addr}+{delta * slot_size}];", defs=(rhs,), uses=(addr,))
       reg = em.ensure_var_reg(acc)
       value = em.emit_combine(fold.op, reg, rhs, acc.type)
       em.emit_mov(reg, value, acc.type)
@@ -1203,19 +1607,19 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
   if em.errors != plan.errors:
     raise PtxUnsupported("error ID mismatch with CUDA plan")
   scratch = [
-    f".shared .align {a.type.itemsize} .b8 scratch_{i}[{threads * a.type.itemsize}];"
+    f".shared .align {4 if a.type.low_precision else a.type.itemsize} .b8 scratch_{i}[{threads * (4 if a.type.low_precision else a.type.itemsize)}];"
     for i, a in enumerate(accumulators)
   ]
   return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch)
 
 
-def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str) -> PtxEntry:
+def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
   loop = plan.loop
   wplan = loop.warp_reduce
   if wplan is None or not wplan.stages:
     raise PtxUnsupported("missing warp_reduce plan")
 
-  em = PtxEmitter()
+  em = PtxEmitter(arch=arch)
   params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
 
   r_cta, r_tid = em.new_b32(), em.new_b32()
@@ -1538,15 +1942,15 @@ def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str
   return header + "\n\n".join(entry_bodies) + "\n"
 
 
-def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel") -> str | None:
+def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel", arch: str = "sm_80") -> str | None:
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
   try:
     if plan.loop.column_reduce is not None:
-      entry = _emit_column_reduce_entry(plan, entry_name)
+      entry = _emit_column_reduce_entry(plan, entry_name, arch=arch)
     elif plan.loop.warp_reduce is not None:
-      entry = _emit_warp_reduce_entry(plan, entry_name)
+      entry = _emit_warp_reduce_entry(plan, entry_name, arch=arch)
     elif plan.loop.shared_tile is None and plan.loop.monoidal_tile is None:
-      entry = _emit_plain_parloop_entry(plan, entry_name)
+      entry = _emit_plain_parloop_entry(plan, entry_name, arch=arch)
     else:
       return None
   except PtxUnsupported:
@@ -1556,7 +1960,7 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel") -> str 
 
 def emit_ptx_kernel(plan: KernelPlan, entry_name: str = "pk_kernel", arch: str = "sm_80") -> str | None:
   """Emit a complete standalone PTX 7.8 module for ``plan``, or ``None`` if unsupported."""
-  body = emit_ptx_entry_body(plan, entry_name=entry_name)
+  body = emit_ptx_entry_body(plan, entry_name=entry_name, arch=arch)
   if body is None:
     return None
   return bundle_ptx_module([body], arch=arch)
@@ -1596,7 +2000,12 @@ def ptx_check(ptx_source: str) -> list[str]:
   lines = [ln.strip() for ln in ptx_source.splitlines()]
 
   has_ver = any(ln.startswith(".version ") for ln in lines)
-  has_tgt = any(ln.startswith(".target ") for ln in lines)
+  target_arch = ""
+  for ln in lines:
+    if ln.startswith(".target "):
+      target_arch = ln.split(None, 1)[1].strip()
+      break
+  has_tgt = bool(target_arch)
   has_addr = any(ln == ".address_size 64" for ln in lines)
   if not has_ver:
     errors.append("missing .version directive")
@@ -1687,8 +2096,12 @@ def ptx_check(ptx_source: str) -> list[str]:
       op_tok = inst.split()[1] if inst.startswith("@") else inst.split()[0]
       if op_tok in ("mul.s32", "mul.u32", "mul.s64", "mul.u64"):
         errors.append(f"{entry_name}: integer mul requires .lo/.hi/.wide: {inst}")
-      if op_tok in ("div.f32", "div.f64", "sqrt.f32", "sqrt.f64"):
+      if op_tok in ("div.f32", "div.f64", "sqrt.f32", "sqrt.f64", "fma.f32", "fma.f64"):
         errors.append(f"{entry_name}: float {op_tok} requires rounding mode (.rn/.approx): {inst}")
+      if op_tok == "ex2.f32":
+        errors.append(f"{entry_name}: ex2.f32 requires .approx modifier: {inst}")
+      if ".bf16." in op_tok and target_arch and not _arch_supports_bf16_cvt(target_arch):
+        errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
       if op_tok.startswith(("and.", "or.", "xor.", "not.")):
         suffix = op_tok.split(".")[-1]
         if suffix not in ("pred", "b16", "b32", "b64"):
