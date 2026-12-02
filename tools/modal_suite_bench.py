@@ -44,6 +44,7 @@ gpu_image = (
     "scipy",
     "threadpoolctl",
   )
+  .pip_install("xgboost")
   .add_local_dir(REPO, remote_path="/opt/parakeet", ignore=IGNORE)
 )
 

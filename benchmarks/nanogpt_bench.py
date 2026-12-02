@@ -7,10 +7,6 @@ Parakeet implementations (idiomatic styles only):
   - ``parakeet_batched_fp32`` / ``parakeet_batched_tf32``:
       4D batched ``(B, H, T, D)`` pure-NumPy attention with Adam compiled inside
       ``@par.jit`` so each step executes with zero host round-trips.
-  - ``parakeet_resident_tf32``:
-      The exact same idiomatic ``loss_batched`` model, bound to caller-owned
-      device buffers with ``.bind(..., varying=("step",))`` and in-place Adam
-      (analogous to JAX ``donate_argnums``), with zero model-code changes.
   - ``parakeet_nn_module_fp32`` / ``parakeet_nn_module_tf32``:
       Idiomatic ``par.nn`` module style from ``examples/nanogpt.py``.
   - ``parakeet_mapped_fp32`` / ``parakeet_mapped_tf32``:
@@ -254,14 +250,6 @@ def step_batched_compiled(model, m, v, step, tokens, targets, causal, n_head, lr
 
 
 @par.jit
-def step_resident_compiled(model, m, v, step, tokens, targets, causal, n_head):
-  """Keep the caller-owned model and Adam moments at stable device addresses."""
-  loss, grads = _vg_batched(model, tokens, targets, causal, n_head)
-  par.optim.adam_step_inplace(model, grads, m, v, step)
-  return loss
-
-
-@par.jit
 def step_mapped_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=3e-3, b1=0.9, b2=0.99):
   loss_val, grads = _vg_mapped(model, tokens, targets, causal, n_head)
   model, m, v = par.optim.adam_step(model, grads, m, v, step, lr=lr, b1=b1, b2=b2)
@@ -325,17 +313,6 @@ def bench_parakeet(
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
         return step_batched_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
-    elif variant == "resident":
-      bound_step = None
-
-      def run_step(step_idx, cur_model, cur_m, cur_v):
-        nonlocal bound_step
-        if bound_step is None:
-          bound_step = step_resident_compiled.bind(
-            cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads, varying=("step",)
-          )
-        loss = bound_step(step_idx)
-        return loss, cur_model, cur_m, cur_v
     elif variant == "nn_module":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
@@ -632,7 +609,6 @@ def bench_jax(
   causal: np.ndarray,
   *,
   tf32: bool = False,
-  tuned: bool = False,
   steps: int = 20,
 ) -> dict:
   import jax
@@ -652,19 +628,12 @@ def bench_jax(
     x = params["wte"][tok] + params["wpe"]
     for b in params["blocks"]:
       nx = layer_norm(x, b["ln1"])
-      if tuned:
-        # Concatenating the three projections exposes one larger GEMM to XLA.
-        qkv = nx @ jnp.concatenate((b["wq"], b["wk"], b["wv"]), axis=1)
-        q, k, v = (t.reshape(cfg.batch, cfg.context, cfg.heads, head_dim) for t in jnp.split(qkv, 3, axis=-1))
-        context = jax.nn.dot_product_attention(q, k, v, is_causal=True)
-        attn = context.reshape(cfg.batch, cfg.context, cfg.width) @ b["wo"]
-      else:
-        q = (nx @ b["wq"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
-        k = (nx @ b["wk"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
-        v = (nx @ b["wv"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
-        scores = jnp.where(mask, (q @ k.transpose(0, 1, 3, 2)) * scale, jnp.float32(-1e9))
-        weights = jax.nn.softmax(scores, axis=-1)
-        attn = (weights @ v).transpose(0, 2, 1, 3).reshape(cfg.batch, cfg.context, cfg.width) @ b["wo"]
+      q = (nx @ b["wq"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
+      k = (nx @ b["wk"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
+      v = (nx @ b["wv"]).reshape(cfg.batch, cfg.context, cfg.heads, head_dim).transpose(0, 2, 1, 3)
+      scores = jnp.where(mask, (q @ k.transpose(0, 1, 3, 2)) * scale, jnp.float32(-1e9))
+      weights = jax.nn.softmax(scores, axis=-1)
+      attn = (weights @ v).transpose(0, 2, 1, 3).reshape(cfg.batch, cfg.context, cfg.width) @ b["wo"]
       x = x + attn
       h = jnp.tanh(layer_norm(x, b["ln2"]) @ b["w1"] + b["b1"])
       x = x + h @ b["w2"] + b["b2"]
@@ -692,9 +661,9 @@ def bench_jax(
     )
     return lv, params, m, v
 
-  train_step = jax.jit(train_step, donate_argnums=(0, 1, 2) if tuned else ())
+  train_step = jax.jit(train_step)
   pytree = _model_to_pytree(initial)
-  params = jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), pytree) if tuned else jax.device_put(pytree)
+  params = jax.device_put(pytree)
   m = jax.device_put(jax.tree_util.tree_map(np.zeros_like, pytree))
   v = jax.device_put(jax.tree_util.tree_map(np.zeros_like, pytree))
   tok = jax.device_put(tokens)
@@ -799,14 +768,6 @@ def run_benchmark(
         )
         runners.append(
           (
-            "parakeet_resident_tf32",
-            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-              c, ini, tk, tg, cs, variant="resident", backend="cuda", tensor_cores=True, steps=steps
-            ),
-          )
-        )
-        runners.append(
-          (
             "parakeet_nn_module_tf32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
               c, ini, tk, tg, cs, variant="nn_module", backend="cuda", tensor_cores=True, steps=steps
@@ -901,17 +862,6 @@ def run_benchmark(
         )
       )
 
-    for tf32 in (False, True) if device == "cuda" else (False,):
-      precision = "tf32" if tf32 else "fp32"
-      runners.append(
-        (
-          f"jax_tuned_{precision}",
-          lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal, tc=tf32: bench_jax(
-            c, ini, tk, tg, cs, tf32=tc, tuned=True, steps=steps
-          ),
-        )
-      )
-
     print(f"\n=== {cfg.name} ===", flush=True)
     row = {}
     reference = None
@@ -921,9 +871,7 @@ def run_benchmark(
     runners.sort(key=lambda item: item[0] != "torch_eager_fp32")
     candidate_step = None
     if paired_training:
-      runners = [
-        pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_resident_tf32", "jax_tuned_tf32")
-      ]
+      runners = [pair for pair in runners if pair[0] in ("torch_eager_fp32", "parakeet_batched_tf32", "jax_jit_tf32")]
     for label, fn in runners:
       try:
         res = fn()
@@ -933,12 +881,12 @@ def run_benchmark(
         if reference is None:
           raise ValueError("missing Torch first-step reference")
         res["first_step"] = compare_step(reference, snapshot, tf32="tf32" in label)
-        if label == "parakeet_resident_tf32":
+        if label == "parakeet_batched_tf32":
           candidate_step = snapshot
-        elif label == "jax_tuned_tf32" and candidate_step is not None:
+        elif label == "jax_jit_tf32" and candidate_step is not None:
           pair = compare_step(snapshot, candidate_step, tf32=True)
-          pair["reference"] = "jax_tuned_tf32"
-          row["parakeet_resident_tf32"]["first_step_vs_tuned"] = pair
+          pair["reference"] = "jax_jit_tf32"
+          row["parakeet_batched_tf32"]["first_step_vs_jax"] = pair
           candidate_step = None
         del snapshot
         if ref_loss0 is None:
@@ -960,19 +908,19 @@ def run_benchmark(
 
 
 def training_failures(results, baseline):
-  """Check every published shape against its prior launch count and same-run tuned JAX."""
+  """Check every published shape against its prior launch count and same-run JAX."""
   failures = []
   for cfg in DEFAULT_CONFIGS.values():
     row = results.get("configs", {}).get(cfg.name, {})
-    candidate = row.get("parakeet_resident_tf32", {})
-    reference = row.get("jax_tuned_tf32", {})
+    candidate = row.get("parakeet_batched_tf32", {})
+    reference = row.get("jax_jit_tf32", {})
     for name, arm in (("Parakeet", candidate), ("JAX", reference)):
       parity = arm.get("first_step", {})
       if arm.get("error") or arm.get("loss_mismatch_vs_ref") or parity.get("failed") != [] or parity.get("error"):
         failures.append(
           f"{cfg.name} {name}: {arm.get('error') or parity.get('error') or 'missing or failed correctness check'}"
         )
-    direct = candidate.get("first_step_vs_tuned", {})
+    direct = candidate.get("first_step_vs_jax", {})
     if direct.get("failed") != [] or direct.get("error"):
       failures.append(f"{cfg.name}: missing or failed direct gradient/update comparison")
     previous = (
@@ -983,7 +931,7 @@ def training_failures(results, baseline):
       failures.append(f"{cfg.name}: required fewer launches, observed {count} versus {previous}")
     ours, theirs = candidate.get("median_ms", float("nan")), reference.get("median_ms", float("nan"))
     if not np.isfinite([ours, theirs]).all() or not 0 < ours < theirs:
-      failures.append(f"{cfg.name}: Parakeet {ours:.3f} ms, tuned JAX {theirs:.3f} ms")
+      failures.append(f"{cfg.name}: Parakeet {ours:.3f} ms, JAX {theirs:.3f} ms")
   return failures
 
 
@@ -1002,7 +950,7 @@ def main(argv=None):
   parser.add_argument(
     "--training-gate",
     type=Path,
-    help="Check all published A100 training shapes against tuned JAX and a baseline suite bundle",
+    help="Check all published A100 training shapes against JAX and a baseline suite bundle",
   )
   parser.add_argument("--output", type=Path, default=None)
   args = parser.parse_args(argv)

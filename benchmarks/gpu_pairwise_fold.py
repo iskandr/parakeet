@@ -43,19 +43,37 @@ def allocations(fn, arrays):
     return e
 
   sizes = []
-  for s in ir.walk_stmts(lowered.body):
-    if isinstance(s, ir.Alloc) and s.var.uid not in roots:
-      count = constant(facts.resolve(s.count))
-      if not isinstance(count, ir.Const):
-        raise AssertionError(f"Unresolved size for {s.var}: {ir.fmt_expr(count)}")
-      sizes.append(
-        dict(
-          buffer=s.var.name,
-          dtype=s.var.type.elt.name,
-          bytes=count.value * s.var.type.elt.itemsize,
-          shared_score_tile=s.var.uid in shared,
+
+  def visit(block):
+    for s in block:
+      if isinstance(s, ir.Alloc) and s.var.uid not in roots:
+        count = constant(facts.resolve(s.count))
+        if not isinstance(count, ir.Const):
+          raise AssertionError(f"Unresolved size for {s.var}: {ir.fmt_expr(count)}")
+        sizes.append(
+          dict(
+            buffer=s.var.name,
+            dtype=s.var.type.elt.name,
+            bytes=count.value * s.var.type.elt.itemsize,
+            shared_score_tile=s.var.uid in shared,
+          )
         )
-      )
+      if isinstance(s, ir.ForRange):
+        uid = s.var.uid
+        prev = facts.defs.get(uid)
+        facts.defs[uid] = constant(facts.resolve(s.start))
+        try:
+          visit(s.body)
+        finally:
+          if prev is None:
+            facts.defs.pop(uid, None)
+          else:
+            facts.defs[uid] = prev
+      else:
+        for b in ir.sub_blocks(s):
+          visit(b)
+
+  visit(lowered.body)
   return sizes
 
 
