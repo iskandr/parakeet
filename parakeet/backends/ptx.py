@@ -1652,7 +1652,9 @@ class PtxEmitter:
         self.emit(f"not.pred {p_not_an}, {p_an};", defs=(p_not_an,), uses=(p_an,))
         self.emit(f"and.pred {p_b_only_nan}, {p_bn}, {p_not_an};", defs=(p_b_only_nan,), uses=(p_bn, p_not_an))
         self.emit(f"and.pred {p_nan_tie}, {p_both_nan}, {p_idx_lt};", defs=(p_nan_tie,), uses=(p_both_nan, p_idx_lt))
-        self.emit(f"or.pred {p_nan_win}, {p_b_only_nan}, {p_nan_tie};", defs=(p_nan_win,), uses=(p_b_only_nan, p_nan_tie))
+        self.emit(
+          f"or.pred {p_nan_win}, {p_b_only_nan}, {p_nan_tie};", defs=(p_nan_win,), uses=(p_b_only_nan, p_nan_tie)
+        )
         self.emit(f"setp.{cmp_op}.{ty} {p_strict}, {b_v}, {a_v};", defs=(p_strict,), uses=(b_v, a_v))
         self.emit(f"setp.eq.{ty} {p_eq}, {b_v}, {a_v};", defs=(p_eq,), uses=(b_v, a_v))
         self.emit(f"and.pred {p_eq_tie}, {p_eq}, {p_idx_lt};", defs=(p_eq_tie,), uses=(p_eq, p_idx_lt))
@@ -1823,9 +1825,7 @@ def _ptx_is_trivial_init(f: ir.Fold, info: FoldMonoidInfo) -> bool:
   return id_c is not None and f.init.value == id_c.value
 
 
-def _emit_ptx_unravel(
-  em: PtxEmitter, flat_r: str, indices: tuple[ir.Var, ...], shape: tuple[ir.Expr, ...]
-) -> None:
+def _emit_ptx_unravel(em: PtxEmitter, flat_r: str, indices: tuple[ir.Var, ...], shape: tuple[ir.Expr, ...]) -> None:
   """Unravel 64-bit ``flat_r`` into row-major coordinates ``indices`` over ``shape``."""
   if len(indices) == 1:
     idx0_r = em.ensure_var_reg(indices[0])
@@ -2441,9 +2441,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
                 em.emit_mov(ar, ov, st_t)
               em.emit(f"bra {l_sd};", side_effect=True)
               em.emit_label(l_sc)
-              out_regs = em.emit_fold_combine_regs(
-                f, info, acc_regs[fi], shfl_regs[fi], index_tiebreak=not is_ordered
-              )
+              out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], shfl_regs[fi], index_tiebreak=not is_ordered)
               for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
                 em.emit_mov(ar, nr, st_t)
               em.emit_label(l_sd)

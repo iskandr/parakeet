@@ -126,7 +126,9 @@ def _make_welford_fold(x_val: ir.Expr, t=Float32) -> tuple[ir.Fold, ir.Var, ir.V
         "add",
         (
           ops.prim("add", (m2a, m2b), t),
-          ops.prim("div", (ops.prim("mul", (ops.prim("mul", (delta, delta), t), ops.prim("mul", (ca, cb), t)), t), ct), t),
+          ops.prim(
+            "div", (ops.prim("mul", (ops.prim("mul", (delta, delta), t), ops.prim("mul", (ca, cb), t)), t), ct), t
+          ),
         ),
         t,
       ),
@@ -442,7 +444,9 @@ def test_scalar_finalization_general_monoids_ir():
   # 1. Bitwise XOR reduction into singleton output
   out_xor = ir.Var("out_xor", BufType(Int64))
   xa, xb, xr = ir.Var("a", Int64), ir.Var("b", Int64), ir.Var("r", Int64)
-  f_xor = ir.Fold(xr, ir.Load(xi_buf, iv), xa, xb, [], ops.prim("bitxor", (xa, xb), Int64), ir.Const(0, Int64), "bitxor")
+  f_xor = ir.Fold(
+    xr, ir.Load(xi_buf, iv), xa, xb, [], ops.prim("bitxor", (xa, xb), Int64), ir.Const(0, Int64), "bitxor"
+  )
   r_xor = ir.IndexReduce((n,), (iv,), [], [f_xor], ir.Scope("r"), ir.Scope("fn"), parallel=True)
   st_xor = ir.Store(out_xor, ZERO, xr)
   fn_xor = ir.Function(
@@ -642,7 +646,9 @@ def test_warp_reduce_general_monoids_cuda_and_ptx(monkeypatch):
     )
     wp2 = tiling.extract_warp_row_pipeline_plan(m_map2, {}, _cuda_target())
     assert wp2 is not None
-    loop2 = ir.ParLoop(n2_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl2"), warp_reduce=wp2)
+    loop2 = ir.ParLoop(
+      n2_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl2"), warp_reduce=wp2
+    )
     plan2 = planner.generate(loop2, [n2_v, k2_v, x2_b, ol_b])
     ptx2 = emit_ptx_kernel(plan2)
     assert ptx2 is not None and "shfl.sync.down.b32" in ptx2
@@ -682,7 +688,9 @@ def test_warp_reduce_general_monoids_cuda_and_ptx(monkeypatch):
     )
     wp3 = tiling.extract_warp_row_pipeline_plan(m_map3, {}, _cuda_target())
     assert wp3 is not None
-    loop3 = ir.ParLoop(n3_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl3"), warp_reduce=wp3)
+    loop3 = ir.ParLoop(
+      n3_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl3"), warp_reduce=wp3
+    )
     plan3 = planner.generate(loop3, [n3_v, k3_v, a3_b, b3_b, oa_b, ob_b])
     ptx3 = emit_ptx_kernel(plan3)
     assert ptx3 is not None and "shfl.sync.down.b32" in ptx3
@@ -725,7 +733,9 @@ def test_warp_reduce_general_monoids_cuda_and_ptx(monkeypatch):
     )
     wp64 = tiling.extract_warp_row_pipeline_plan(map64, {}, _cuda_target())
     assert wp64 is not None
-    loop64 = ir.ParLoop(n2_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl64"), warp_reduce=wp64)
+    loop64 = ir.ParLoop(
+      n2_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl64"), warp_reduce=wp64
+    )
     plan64 = planner.generate(loop64, [n2_v, k2_v, x64_b, o64_b])
     assert emit_ptx_kernel(plan64) is None  # clean fallback because float64 exp is unsupported in PTX!
     _ = a_u, b_u, r_u
@@ -827,9 +837,7 @@ def test_flattened_multiaxis_groupnorm_and_2d_layernorm(monkeypatch):
     ref_g = (xg - xg.mean(axis=(2, 3, 4), keepdims=True)) / np.sqrt(
       xg.var(axis=(2, 3, 4), keepdims=True) + np.float32(1e-5)
     )
-    ref_l = (xl - xl.mean(axis=(2, 3), keepdims=True)) / np.sqrt(
-      xl.var(axis=(2, 3), keepdims=True) + np.float32(1e-5)
-    )
+    ref_l = (xl - xl.mean(axis=(2, 3), keepdims=True)) / np.sqrt(xl.var(axis=(2, 3), keepdims=True) + np.float32(1e-5))
     np.testing.assert_allclose(out_g, ref_g, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(out_l, ref_l, rtol=1e-4, atol=1e-4)
 
@@ -936,20 +944,104 @@ def test_atomic_scatter_ops_cuda_sim_and_ptx(monkeypatch):
     bins = rng.integers(0, M, size=N, dtype=np.int64)
 
     cases = [
-      ("min", Int32, np.int32, "atom.global.min.s32", np.full(M, np.iinfo(np.int32).max, dtype=np.int32), lambda a, b: np.minimum(a, b)),
-      ("max", Int32, np.int32, "atom.global.max.s32", np.full(M, np.iinfo(np.int32).min, dtype=np.int32), lambda a, b: np.maximum(a, b)),
-      ("min", Int64, np.int64, "atom.global.min.s64", np.full(M, np.iinfo(np.int64).max, dtype=np.int64), lambda a, b: np.minimum(a, b)),
+      (
+        "min",
+        Int32,
+        np.int32,
+        "atom.global.min.s32",
+        np.full(M, np.iinfo(np.int32).max, dtype=np.int32),
+        lambda a, b: np.minimum(a, b),
+      ),
+      (
+        "max",
+        Int32,
+        np.int32,
+        "atom.global.max.s32",
+        np.full(M, np.iinfo(np.int32).min, dtype=np.int32),
+        lambda a, b: np.maximum(a, b),
+      ),
+      (
+        "min",
+        Int64,
+        np.int64,
+        "atom.global.min.s64",
+        np.full(M, np.iinfo(np.int64).max, dtype=np.int64),
+        lambda a, b: np.minimum(a, b),
+      ),
       ("max", UInt64, np.uint64, "atom.global.max.u64", np.zeros(M, dtype=np.uint64), lambda a, b: np.maximum(a, b)),
-      ("bitand", Int32, np.int32, "atom.global.and.b32", np.full(M, -1, dtype=np.int32), lambda a, b: np.bitwise_and(a, b)),
-      ("bitor", UInt32, np.uint32, "atom.global.or.b32", np.zeros(M, dtype=np.uint32), lambda a, b: np.bitwise_or(a, b)),
-      ("bitxor", Int64, np.int64, "atom.global.xor.b64", np.zeros(M, dtype=np.int64), lambda a, b: np.bitwise_xor(a, b)),
-      ("and", UInt64, np.uint64, "atom.global.and.b64", np.full(M, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64), lambda a, b: np.bitwise_and(a, b)),
+      (
+        "bitand",
+        Int32,
+        np.int32,
+        "atom.global.and.b32",
+        np.full(M, -1, dtype=np.int32),
+        lambda a, b: np.bitwise_and(a, b),
+      ),
+      (
+        "bitor",
+        UInt32,
+        np.uint32,
+        "atom.global.or.b32",
+        np.zeros(M, dtype=np.uint32),
+        lambda a, b: np.bitwise_or(a, b),
+      ),
+      (
+        "bitxor",
+        Int64,
+        np.int64,
+        "atom.global.xor.b64",
+        np.zeros(M, dtype=np.int64),
+        lambda a, b: np.bitwise_xor(a, b),
+      ),
+      (
+        "and",
+        UInt64,
+        np.uint64,
+        "atom.global.and.b64",
+        np.full(M, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64),
+        lambda a, b: np.bitwise_and(a, b),
+      ),
       ("or", Int64, np.int64, "atom.global.or.b64", np.zeros(M, dtype=np.int64), lambda a, b: np.bitwise_or(a, b)),
-      ("xor", UInt32, np.uint32, "atom.global.xor.b32", np.zeros(M, dtype=np.uint32), lambda a, b: np.bitwise_xor(a, b)),
-      ("min", Float32, np.float32, "atom.global.cas.b32", np.full(M, np.inf, dtype=np.float32), lambda a, b: np.minimum(a, b)),
-      ("max", Float32, np.float32, "atom.global.cas.b32", np.full(M, -np.inf, dtype=np.float32), lambda a, b: np.maximum(a, b)),
-      ("min", Float64, np.float64, "atom.global.cas.b64", np.full(M, np.inf, dtype=np.float64), lambda a, b: np.minimum(a, b)),
-      ("max", Float64, np.float64, "atom.global.cas.b64", np.full(M, -np.inf, dtype=np.float64), lambda a, b: np.maximum(a, b)),
+      (
+        "xor",
+        UInt32,
+        np.uint32,
+        "atom.global.xor.b32",
+        np.zeros(M, dtype=np.uint32),
+        lambda a, b: np.bitwise_xor(a, b),
+      ),
+      (
+        "min",
+        Float32,
+        np.float32,
+        "atom.global.cas.b32",
+        np.full(M, np.inf, dtype=np.float32),
+        lambda a, b: np.minimum(a, b),
+      ),
+      (
+        "max",
+        Float32,
+        np.float32,
+        "atom.global.cas.b32",
+        np.full(M, -np.inf, dtype=np.float32),
+        lambda a, b: np.maximum(a, b),
+      ),
+      (
+        "min",
+        Float64,
+        np.float64,
+        "atom.global.cas.b64",
+        np.full(M, np.inf, dtype=np.float64),
+        lambda a, b: np.minimum(a, b),
+      ),
+      (
+        "max",
+        Float64,
+        np.float64,
+        "atom.global.cas.b64",
+        np.full(M, -np.inf, dtype=np.float64),
+        lambda a, b: np.maximum(a, b),
+      ),
       ("mul", Float32, np.float32, "atom.global.cas.b32", np.ones(M, dtype=np.float32), lambda a, b: a * b),
       ("mul", Float64, np.float64, "atom.global.cas.b64", np.ones(M, dtype=np.float64), lambda a, b: a * b),
       ("mul", Int32, np.int32, "atom.global.cas.b32", np.ones(M, dtype=np.int32), lambda a, b: a * b),
@@ -958,9 +1050,7 @@ def test_atomic_scatter_ops_cuda_sim_and_ptx(monkeypatch):
     for op, stype, np_dtype, expected_ptx, init_out, ref_comb in cases:
       if stype.kind == "f":
         vals = (
-          rng.uniform(0.95, 1.05, size=N).astype(np_dtype)
-          if op == "mul"
-          else rng.standard_normal(N).astype(np_dtype)
+          rng.uniform(0.95, 1.05, size=N).astype(np_dtype) if op == "mul" else rng.standard_normal(N).astype(np_dtype)
         )
       elif stype.kind == "u":
         vals = rng.integers(1, 1 << 20, size=N, dtype=np_dtype)
@@ -996,7 +1086,9 @@ def test_atomic_scatter_ops_cuda_sim_and_ptx(monkeypatch):
       verify_ptx(ptx)
 
       # CUDA simulator execution parity
-      got = _run_sim_plan(plan, {}, {bins_b.name: bins, vals_b.name: vals, out_b.name: init_out.copy()}, grid=N)[out_b.name]
+      got = _run_sim_plan(plan, {}, {bins_b.name: bins, vals_b.name: vals, out_b.name: init_out.copy()}, grid=N)[
+        out_b.name
+      ]
       ref = init_out.copy()
       for b_idx, v in zip(bins, vals, strict=True):
         ref[b_idx] = ref_comb(ref[b_idx], v)
@@ -1021,7 +1113,9 @@ def test_atomic_scatter_ops_cuda_sim_and_ptx(monkeypatch):
     em_ptx.emit("ret;", side_effect=True)
     from parakeet.backends.ptx import PtxEntry, bundle_ptx_module, format_ptx_entry, ptx_tidy
 
-    ptx_txt = bundle_ptx_module([format_ptx_entry(ptx_tidy(PtxEntry("pk_mcas", params, em_ptx.reg_types, em_ptx.insts)))])
+    ptx_txt = bundle_ptx_module(
+      [format_ptx_entry(ptx_tidy(PtxEntry("pk_mcas", params, em_ptx.reg_types, em_ptx.insts)))]
+    )
     assert "atom.global.cas.b32" in ptx_txt
     verify_ptx(ptx_txt)
     _ = CUDA_PRELUDE, emit_cuda_atomic_store
@@ -1051,7 +1145,9 @@ def test_nanogpt_direct_ptx_coverage_preserved(monkeypatch):
     unique = {}
     for p in plans:
       unique.setdefault(_canonicalize_cuda_kernel(p.source), p)
-    ptx_count = sum(1 for idx, p in enumerate(unique.values()) if emit_ptx_entry_body(p, entry_name=f"pk_n_{idx}") is not None)
+    ptx_count = sum(
+      1 for idx, p in enumerate(unique.values()) if emit_ptx_entry_body(p, entry_name=f"pk_n_{idx}") is not None
+    )
     coverage = ptx_count / len(unique)
     assert coverage >= 0.932, f"nanoGPT Direct PTX coverage regressed: {ptx_count}/{len(unique)} = {coverage:.3%}"
   finally:

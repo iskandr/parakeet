@@ -1476,19 +1476,16 @@ def generate_warp_reduce_cuda_kernel(
   plan = loop.warp_reduce
   if plan is None or not plan.stages:
     return None
-  if (
-    (plan.epilogue is not None and len(plan.epilogue.index) > 1)
+  if (plan.epilogue is not None and len(plan.epilogue.index) > 1) or any(
+    len(st.reduce.index) > 1
     or any(
-      len(st.reduce.index) > 1
-      or any(
-        f.op not in ("add", "mul", "max", "min")
-        or f.combine
-        or f.carries
-        or f.a.type.name not in ("float32", "float64", "int32", "int64")
-        for f in st.reduce.folds
-      )
-      for st in plan.stages
+      f.op not in ("add", "mul", "max", "min")
+      or f.combine
+      or f.carries
+      or f.a.type.name not in ("float32", "float64", "int32", "int64")
+      for f in st.reduce.folds
     )
+    for st in plan.stages
   ):
     from .monoid_reduce_gpu import generate_warp_reduce_cuda_kernel_general
 
