@@ -1578,6 +1578,12 @@ class CudaDevice(DeviceBase):
     self.profile = self.driver.profile
     self.simulated = simulate
     self._err_cap = 256
+    self._cuda_graphs_enabled = os.environ.get("PARAKEET_CUDA_GRAPHS", "1").strip().lower() not in (
+      "",
+      "0",
+      "false",
+      "no",
+    )
     self._native = None if simulate else try_load_native_cuda_rt()
     self.arena_hits = 0
     self.graph_launches = 0
@@ -1670,10 +1676,7 @@ class CudaDevice(DeviceBase):
         else:
           key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
           call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
-        graph_env = os.environ.get("PARAKEET_CUDA_GRAPHS", "1").strip().lower()
-        graph_enabled = (
-          1 if (getattr(spec.module, "graph_safe", False) and graph_env not in ("", "0", "false", "no")) else 0
-        )
+        graph_enabled = 1 if (self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
         lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         pin_das = []
@@ -1707,6 +1710,30 @@ class CudaDevice(DeviceBase):
           return DeviceArray(arr, self, owner, dirty=bool(dirty.value))
     return super().promote(arr)
 
+  def _end_call_bufs(self, n_pin: int):
+    """Per-host-thread reusable ctypes output buffers for native ``end_call``."""
+    st = self._state
+    bufs = getattr(st, "end_call_bufs", None)
+    need = max(n_pin, 1)
+    if bufs is None:
+      cap = max(need, 64)
+      out_dirty = (ctypes.c_int32 * cap)()
+      out_inval = (ctypes.c_int32 * cap)()
+      out_stats = (ctypes.c_int64 * 7)()
+      p1_stats = (ctypes.c_int64 * 4)()
+      out_err_count = ctypes.c_int32(0)
+      out_err_count_ref = ctypes.byref(out_err_count)
+      out_err_kernels = (ctypes.c_int32 * self._err_cap)()
+      bufs = [cap, out_dirty, out_inval, out_stats, p1_stats, out_err_count, out_err_count_ref, out_err_kernels]
+      st.end_call_bufs = bufs
+    elif need > bufs[0]:
+      cap = max(need, bufs[0] * 2)
+      bufs[0] = cap
+      bufs[1] = (ctypes.c_int32 * cap)()
+      bufs[2] = (ctypes.c_int32 * cap)()
+    bufs[5].value = 0
+    return bufs
+
   def end_call(self, token):
     if getattr(self._state, "native_token", None) is token:
       self._state.native_token = None
@@ -1714,15 +1741,10 @@ class CudaDevice(DeviceBase):
       self._state.native_pinned = ()
       self._state.native_descs = None
       n_pin = len(pin_das)
-      out_dirty = (ctypes.c_int32 * max(n_pin, 1))()
-      out_inval = (ctypes.c_int32 * max(n_pin, 1))()
-      out_stats = (ctypes.c_int64 * 7)()
-      out_err_count = ctypes.c_int32(0)
-      out_err_kernels = (ctypes.c_int32 * self._err_cap)()
-      self._native.lib.pk_cu_end_call(
-        out_dirty, out_inval, n_pin, out_stats, ctypes.byref(out_err_count), out_err_kernels
+      _, out_dirty, out_inval, out_stats, p1_stats, out_err_count, out_err_count_ref, out_err_kernels = (
+        self._end_call_bufs(n_pin)
       )
-      p1_stats = (ctypes.c_int64 * 4)()
+      self._native.lib.pk_cu_end_call(out_dirty, out_inval, n_pin, out_stats, out_err_count_ref, out_err_kernels)
       self._native.lib.pk_cu_get_phase1_stats(p1_stats)
       self.vendor_calls += self._native.lib.pk_cu_vendor_calls()
       self.lt_calls += self._native.lib.pk_cu_lt_calls()
@@ -1756,7 +1778,7 @@ class CudaDevice(DeviceBase):
   def _check_pending_errors(self) -> None:
     pending = self._state.pending_checks
     if self._native is not None and getattr(self._state, "native_token", None) is not None and self._state.stack:
-      out_err_kernels = (ctypes.c_int32 * self._err_cap)()
+      out_err_kernels = self._end_call_bufs(1)[7]
       n_c_err = int(self._native.lib.pk_cu_drain_pending_errs(out_err_kernels, self._err_cap))
       if n_c_err > 0:
         ks = self._state.stack[-1].spec.module.kernels

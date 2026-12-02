@@ -2,25 +2,116 @@
 
 from __future__ import annotations
 
+import sys
+from collections import deque
 from math import prod
 
 import numpy as np
 
-from .backends.device import DeviceArray
+from .backends.device import DeviceArray, NativeDeviceBuffer
 from .errors import UnsupportedError
+
+_POOL_MAX_BYTES = 64 * 1024 * 1024
+_POOL_MIN_BUCKET = 64
+_POOL_MAX_PER_BUCKET = 64
+_EMPTY_SHADOW = np.empty(0, dtype=np.uint8)
+_SHADOW_POOL: dict[int, deque[np.ndarray]] = {}
+_getrefcount = sys.getrefcount
+
+
+def _acquire_shadow(span: int) -> tuple[np.ndarray, _PooledShadow | None]:
+  if span <= 0:
+    return _EMPTY_SHADOW, None
+  if span > _POOL_MAX_BYTES:
+    return np.empty(span, dtype=np.uint8), None
+  bucket = _POOL_MIN_BUCKET if span <= _POOL_MIN_BUCKET else (1 << (span - 1).bit_length())
+  q = _SHADOW_POOL.get(bucket)
+  if q is not None:
+    try:
+      buf = q.pop()
+    except IndexError:
+      buf = np.empty(bucket, dtype=np.uint8)
+  else:
+    buf = np.empty(bucket, dtype=np.uint8)
+  return buf, _PooledShadow(buf, bucket)
+
+
+class _PooledShadow:
+  """Reference-counted owner that recycles a virtual host shadow buffer to the pool."""
+
+  __slots__ = ("buf", "bucket")
+
+  def __init__(self, buf: np.ndarray, bucket: int) -> None:
+    self.buf = buf
+    self.bucket = bucket
+
+  def __del__(self) -> None:
+    pool = _SHADOW_POOL
+    if pool is None:
+      return
+    buf = self.buf
+    # Return to pool only if no external NumPy view (e.g. np.asarray(da)) still references buf.
+    # Inside __del__, refcount == 2 means only `self.buf` and the local `buf` hold references.
+    try:
+      if _getrefcount(buf) <= 3:
+        # Check exact count without holding extra local ref: self.buf + getrefcount arg = 2.
+        del buf
+        if _getrefcount(self.buf) == 2:
+          q = pool.get(self.bucket)
+          if q is None:
+            q = pool.setdefault(self.bucket, deque(maxlen=_POOL_MAX_PER_BUCKET))
+          q.append(self.buf)
+    except Exception:  # noqa: BLE001 - interpreter shutdown
+      pass
+
+
+class _BorrowedCudaBuffer(NativeDeviceBuffer):
+  """Zero-CuPy borrowed CUDA device pointer that materializes a CuPy view lazily."""
+
+  __slots__ = ("_device_id", "_nbytes", "_owner", "_ptr")
+
+  def __init__(self, ptr: int, nbytes: int, owner, device_id: int | None = None) -> None:
+    self._ptr = ptr
+    self._nbytes = nbytes
+    self._owner = owner
+    self._device_id = device_id
+
+  @property
+  def ptr(self) -> int:
+    return self._ptr
+
+  def materialize(self, device, nbytes: int):
+    cp = getattr(getattr(device, "driver", None), "cp", None)
+    if cp is None:
+      import cupy as cp
+
+    size = nbytes if nbytes > 0 else self._nbytes
+    if size > 0:
+      umem = cp.cuda.UnownedMemory(self._ptr, size, owner=self._owner)
+      return cp.ndarray(size, dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(umem, 0))
+    return cp.empty(0, dtype=cp.uint8)
 
 
 class CudaDLPackBuffer(DeviceArray):
-  """A borrowed CUDA allocation paired with a demand-paged virtual host shadow.
+  """A borrowed CUDA allocation paired with a pooled virtual host shadow.
 
-  Using a real virtual ``np.empty(span)`` buffer guarantees a valid positive
-  48-bit host address (safe if a small loop below ``device_threshold`` syncs
-  back to CPU, and round-tripping cleanly through signed ``int64_t`` return
-  descriptors) without faulting physical RAM unless host sync actually runs.
+  Pooling power-of-2 virtual ``np.empty(bucket)`` shadow buffers avoids
+  per-call Linux ``mmap``/``munmap`` syscalls and TLB shootdowns while
+  guaranteeing a valid positive 48-bit host address (safe if a small loop
+  below ``device_threshold`` syncs back to CPU, and round-tripping cleanly
+  through signed ``int64_t`` return descriptors).
   """
 
-  __slots__ = ("_shadow",)
+  __slots__ = ("_shadow", "_shadow_owner")
   __parakeet_cuda_buffer__ = True
+
+  def __del__(self) -> None:
+    owner = getattr(self, "_shadow_owner", None)
+    if owner is not None:
+      # Release host/shadow views before dropping the owner so refcount drops cleanly for pooling.
+      self._host = None
+      self._shadow = None
+      self._shadow_owner = None
 
   @classmethod
   def _make_view(
@@ -33,9 +124,10 @@ class CudaDLPackBuffer(DeviceArray):
     bytes_,
     shadow: np.ndarray | None = None,
     offset: int = 0,
+    shadow_owner: _PooledShadow | None = None,
   ):
     if shadow is None:
-      shadow = np.empty(span, dtype=np.uint8)
+      shadow, shadow_owner = _acquire_shadow(span)
     host = np.ndarray(shape, dtype=dtype, buffer=shadow, offset=offset, strides=strides)
     obj = object.__new__(cls)
     obj._host = host
@@ -44,6 +136,7 @@ class CudaDLPackBuffer(DeviceArray):
     obj._addr = host.ctypes.data
     obj._nbytes = span
     obj._shadow = shadow
+    obj._shadow_owner = shadow_owner
     obj._dirty = True
     return obj
 
@@ -74,27 +167,22 @@ class CudaDLPackBuffer(DeviceArray):
     owner,
     device_id: int | None = None,
   ):
-    """Borrow a CUDA tensor directly from ``data_ptr()`` without DLPack capsule overhead."""
-    import cupy as cp
-
-    if device_id is not None and device_id != cp.cuda.runtime.getDevice():
-      raise UnsupportedError("CUDA tensor must belong to the current device")
+    """Borrow a CUDA tensor directly from ``data_ptr()`` without DLPack or CuPy overhead."""
+    if device_id is not None:
+      cp = getattr(getattr(device, "driver", None), "cp", None)
+      if cp is None:
+        import cupy as cp
+      if device_id != cp.cuda.runtime.getDevice():
+        raise UnsupportedError("CUDA tensor must belong to the current device")
     if any(stride < 0 for stride in strides):
       raise UnsupportedError("negative-stride tensor views are not supported by this boundary")
     size = prod(shape) if shape else 1
     span = int(dtype.itemsize + sum((n - 1) * stride for n, stride in zip(shape, strides))) if size else 0
-    if span > 0:
-      umem = cp.cuda.UnownedMemory(ptr, span, owner=owner)
-      memptr = cp.cuda.MemoryPointer(umem, 0)
-      bytes_buf = cp.ndarray(span, dtype=cp.uint8, memptr=memptr)
-    else:
-      bytes_buf = cp.empty(0, dtype=cp.uint8)
-    return cls._make_view(shape, strides, dtype, span, device, bytes_buf)
+    dev_buf = _BorrowedCudaBuffer(ptr if span > 0 else 0, span, owner, device_id=device_id)
+    return cls._make_view(shape, strides, dtype, span, device, dev_buf)
 
   def view_meta(self, addr: int, shape: tuple[int, ...], strides: tuple[int, ...], dtype: np.dtype):
     """Create a zero-allocation borrowed GPU view from decoded output metadata."""
-    import cupy as cp
-
     off = addr - self._addr
     if any(stride < 0 for stride in strides):
       raise UnsupportedError("negative-stride tensor views are not supported by this boundary")
@@ -102,14 +190,28 @@ class CudaDLPackBuffer(DeviceArray):
     span = int(dtype.itemsize + sum((n - 1) * s for n, s in zip(shape, strides))) if size else 0
     if span and not (0 <= off <= self._nbytes - span):
       raise ValueError("tensor view exceeds its imported storage")
-    data = (
-      cp.ndarray(span, dtype=cp.uint8, memptr=self.ensure_device().data + (off if span else 0))
-      if span
-      else cp.empty(0, dtype=cp.uint8)
-    )
+    buf = self._dev_buf
+    if isinstance(buf, _BorrowedCudaBuffer):
+      data = _BorrowedCudaBuffer(buf._ptr + (off if span else 0) if span else 0, span, buf._owner, buf._device_id)
+    else:
+      import cupy as cp
+
+      data = (
+        cp.ndarray(span, dtype=cp.uint8, memptr=self.ensure_device().data + (off if span else 0))
+        if span
+        else cp.empty(0, dtype=cp.uint8)
+      )
     base_off = self._addr - self._shadow.ctypes.data
     return type(self)._make_view(
-      shape, strides, dtype, span, self._device, data, shadow=self._shadow, offset=base_off + (off if span else 0)
+      shape,
+      strides,
+      dtype,
+      span,
+      self._device,
+      data,
+      shadow=self._shadow,
+      offset=base_off + (off if span else 0),
+      shadow_owner=self._shadow_owner,
     )
 
   def view(self, host: np.ndarray):

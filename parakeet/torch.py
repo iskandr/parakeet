@@ -1,5 +1,6 @@
 """Optional PyTorch tensor adapter. Arguments, dimensions and operation names follow PyTorch."""
 
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +11,7 @@ from .backends.device import DeviceArray
 from .dlpack import CudaDLPackBuffer
 from .errors import UnsupportedError
 from .lib.adverbs import map as _map
+from .lib.adverbs import scatter_add as _scatter_add
 from .lib.adverbs import stop_gradient
 from .scipy import erf as _erf
 
@@ -106,21 +108,65 @@ def to_torch(value):
 
 
 _STREAM_CACHE: dict[int, Any] = {}
+_STREAM_STATE = threading.local()
+_TORCH_CURRENT_STREAM = None
+
+
+def torch_stream_active() -> bool:
+  """Return True if this thread is already inside a :func:`torch_stream` context."""
+  return getattr(_STREAM_STATE, "depth", 0) > 0
+
+
+class _TorchStreamGuard:
+  """Re-entrant context manager binding CuPy to PyTorch's active CUDA stream."""
+
+  __slots__ = ("_active", "_prev_ptr", "_prev_stream", "_stream")
+
+  def __enter__(self):
+    global _TORCH_CURRENT_STREAM
+    get_stream = _TORCH_CURRENT_STREAM
+    if get_stream is None:
+      import torch
+
+      get_stream = _TORCH_CURRENT_STREAM = torch.cuda.current_stream
+    ptr = int(get_stream().cuda_stream)
+    st = _STREAM_STATE
+    depth = getattr(st, "depth", 0)
+    if depth > 0 and st.ptr == ptr:
+      st.depth = depth + 1
+      self._active = False
+      return st.stream
+    stream = _STREAM_CACHE.get(ptr)
+    if stream is None:
+      if len(_STREAM_CACHE) > 64:
+        _STREAM_CACHE.clear()
+      import cupy as cp
+
+      stream = cp.cuda.ExternalStream(ptr)
+      _STREAM_CACHE[ptr] = stream
+    stream.__enter__()
+    self._prev_ptr = getattr(st, "ptr", 0)
+    self._prev_stream = getattr(st, "stream", None)
+    st.depth = depth + 1
+    st.ptr = ptr
+    st.stream = stream
+    self._stream = stream
+    self._active = True
+    return stream
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    st = _STREAM_STATE
+    st.depth -= 1
+    if self._active:
+      st.ptr = self._prev_ptr
+      st.stream = self._prev_stream
+      return self._stream.__exit__(exc_type, exc_val, exc_tb)
+    return False
 
 
 def torch_stream():
   """Run the compiled driver and export its outputs on the caller's active stream."""
-  import cupy as cp
-  import torch
-
-  ptr = int(torch.cuda.current_stream().cuda_stream)
-  stream = _STREAM_CACHE.get(ptr)
-  if stream is None:
-    if len(_STREAM_CACHE) > 64:
-      _STREAM_CACHE.clear()
-    stream = cp.cuda.ExternalStream(ptr)
-    _STREAM_CACHE[ptr] = stream
-  return stream
+  return _TorchStreamGuard()
 
 
 def _other(x, other):
@@ -385,6 +431,84 @@ class Tensor:
   def half(self):
     return Tensor(self.values.astype(np.float16))
 
+  def bfloat16(self):
+    import ml_dtypes
+
+    return Tensor(self.values.astype(np.dtype(ml_dtypes.bfloat16)))
+
+  def int(self):
+    return Tensor(self.values.astype(np.int32))
+
+  def long(self):
+    return Tensor(self.values.astype(np.int64))
+
+  def bool(self):
+    return Tensor(self.values.astype(np.bool_))
+
+  def to(self, *args, **kwargs):
+    dtype = kwargs.get("dtype")
+    if dtype is None and args:
+      first = args[0]
+      if isinstance(first, Tensor):
+        return Tensor(self.values.astype(first.values.dtype))
+      np_dt = _torch_to_np_dtype(first)
+      if np_dt is not None:
+        dtype = np_dt
+      else:
+        import torch
+
+        if first == torch.bfloat16:
+          return self.bfloat16()
+    if dtype is not None:
+      import torch
+
+      if dtype == torch.bfloat16:
+        return self.bfloat16()
+      np_dt = _torch_to_np_dtype(dtype)
+      if np_dt is None:
+        np_dt = np.dtype(dtype)
+      return Tensor(self.values.astype(np_dt))
+    return Tensor(self.values.copy()) if kwargs.get("copy") else self
+
+  def div(self, other, *, rounding_mode=None):
+    return div(self, other, rounding_mode=rounding_mode)
+
+  def pow(self, exponent):
+    return pow(self, exponent)
+
+  def maximum(self, other):
+    return maximum(self, other)
+
+  def minimum(self, other):
+    return minimum(self, other)
+
+  def cumsum(self, dim, dtype=None):
+    return cumsum(self, dim, dtype=dtype)
+
+  def mm(self, mat2):
+    return mm(self, mat2)
+
+  def bmm(self, mat2):
+    return bmm(self, mat2)
+
+  def mv(self, vec):
+    return mv(self, vec)
+
+  def dot(self, tensor):
+    return dot(self, tensor)
+
+  def gather(self, dim, index):
+    return gather(self, dim, index)
+
+  def index_select(self, dim, index):
+    return index_select(self, dim, index)
+
+  def scatter_add(self, dim, index, src):
+    return scatter_add(self, dim, index, src)
+
+  def index_add(self, dim, index, source, *, alpha=1):
+    return index_add(self, dim, index, source, alpha=alpha)
+
   def chunk(self, chunks, dim=0):
     return chunk(self, chunks, dim=dim)
 
@@ -425,6 +549,219 @@ def mul(input, other):
 
 def matmul(input, other):
   return input @ other
+
+
+def div(input, other, *, rounding_mode=None):
+  a = input.values
+  b = _other(a, other)
+  if rounding_mode is None:
+    if a.dtype.kind == "f":
+      return Tensor(a / b)
+    af = a.astype(np.float32)
+    bf = b.astype(np.float32) if isinstance(other, Tensor) else np.float32(b)
+    return Tensor(af / bf)
+  if rounding_mode == "floor":
+    return Tensor(np.floor_divide(a, b).astype(a.dtype))
+  if rounding_mode == "trunc":
+    if a.dtype.kind == "f":
+      return Tensor(np.trunc(a / b).astype(a.dtype))
+    q = np.floor_divide(np.abs(a), np.abs(b))
+    same_sign = (a >= 0) == (b >= 0)
+    return Tensor(np.where(same_sign, q, -q).astype(a.dtype))
+  raise ValueError(f"unsupported rounding_mode {rounding_mode!r}")
+
+
+def pow(input, exponent):  # noqa: A001
+  if isinstance(input, Tensor):
+    return Tensor(input.values ** _other(input.values, exponent))
+  return Tensor(input**exponent.values)
+
+
+def maximum(input, other):
+  return Tensor(np.maximum(input.values, _other(input.values, other)))
+
+
+def minimum(input, other):
+  return Tensor(np.minimum(input.values, _other(input.values, other)))
+
+
+def cumsum(input, dim, *, dtype=None):
+  a = input.values
+  if dtype is None:
+    if a.dtype.kind in ("b", "i", "u") and a.dtype != np.int64:
+      return Tensor(np.cumsum(a.astype(np.int64), axis=dim))
+    return Tensor(np.cumsum(a, axis=dim))
+  return Tensor(np.cumsum(a.astype(dtype), axis=dim))
+
+
+def mm(input, mat2):
+  if input.ndim != 2 or mat2.ndim != 2:
+    raise ValueError("mm expects 2D matrices")
+  return input @ mat2
+
+
+def bmm(input, mat2):
+  if input.ndim != 3 or mat2.ndim != 3:
+    raise ValueError("bmm expects 3D tensors")
+  return input @ mat2
+
+
+def mv(input, vec):
+  if input.ndim != 2 or vec.ndim != 1:
+    raise ValueError("mv expects a 2D matrix and 1D vector")
+  return input @ vec
+
+
+def dot(input, tensor):
+  if input.ndim != 1 or tensor.ndim != 1:
+    raise ValueError("dot expects 1D tensors")
+  return Tensor(np.asarray(np.dot(input.values, _other(input.values, tensor))))
+
+
+def mse_loss(input, target, size_average=None, reduce=None, reduction="mean"):
+  if size_average is not None or reduce is not None:
+    raise ValueError("legacy size_average and reduce arguments are unsupported")
+  diff = input.values - _other(input.values, target)
+  sq = diff * diff
+  if reduction == "none":
+    return Tensor(sq)
+  if reduction == "sum":
+    return Tensor(np.asarray(np.sum(sq)).astype(input.values.dtype))
+  if reduction == "mean":
+    return Tensor(np.asarray(np.mean(sq)).astype(input.values.dtype))
+  raise ValueError(f"unknown mse_loss reduction {reduction!r}")
+
+
+def pad(input, pad, mode="constant", value=None):
+  if mode != "constant":
+    raise ValueError(f"F.pad currently supports mode='constant', got {mode!r}")
+  a = input.values
+  nd = a.ndim
+  if len(pad) % 2 != 0 or len(pad) // 2 > nd:
+    raise ValueError("pad length must be even and at most 2 * input.ndim")
+  k = len(pad) // 2
+  out_shape = ()
+  src_slices = ()
+  dst_slices = ()
+  for ax in range(nd):
+    n = a.shape[ax]
+    rev = nd - 1 - ax
+    if rev < k:
+      pl = pad[2 * rev]
+      pr = pad[2 * rev + 1]
+      out_n = n + pl + pr
+      if out_n < 0:
+        raise ValueError("padded dimension cannot be negative")
+      src_lo = -pl if pl < 0 else 0
+      src_hi = n + pr if pr < 0 else n
+      dst_lo = pl if pl > 0 else 0
+      dst_hi = dst_lo + (src_hi - src_lo)
+      out_shape = out_shape + (out_n,)
+      src_slices = src_slices + (slice(src_lo, src_hi),)
+      dst_slices = dst_slices + (slice(dst_lo, dst_hi),)
+    else:
+      out_shape = out_shape + (n,)
+      src_slices = src_slices + (slice(None),)
+      dst_slices = dst_slices + (slice(None),)
+  fill_val = 0 if value is None else value
+  if fill_val == 0:
+    out = np.zeros(out_shape, dtype=a.dtype)
+  else:
+    out = np.full(out_shape, fill_val, dtype=a.dtype)
+  out[dst_slices] = a[src_slices]
+  return Tensor(out)
+
+
+def gather(input, dim, index):
+  a = input.values
+  idx = index.values
+  if a.ndim != idx.ndim:
+    raise ValueError("gather requires input and index to have the same number of dimensions")
+  d = dim if dim >= 0 else a.ndim + dim
+  coords = ()
+  for k in range(a.ndim):
+    if k == d:
+      coords = coords + (idx,)
+    else:
+      sh = ()
+      for m in range(a.ndim):
+        sh = sh + (idx.shape[k] if m == k else 1,)
+      coords = coords + (np.arange(idx.shape[k]).reshape(sh),)
+  return Tensor(a[coords])
+
+
+def index_select(input, dim, index):
+  a = input.values
+  idx = index.values
+  if idx.ndim > 1:
+    raise ValueError("index_select expects a 1D index tensor")
+  if idx.ndim == 0:
+    idx = idx.reshape((1,))
+  d = dim if dim >= 0 else a.ndim + dim
+  sl = ()
+  for k in range(a.ndim):
+    sl = sl + (idx if k == d else slice(None),)
+  return Tensor(a[sl])
+
+
+def scatter_add(input, dim, index, src):
+  a = input.values
+  idx = index.values
+  s = _other(a, src)
+  if a.ndim != idx.ndim or a.ndim != s.ndim:
+    raise ValueError("scatter_add requires input, index, and src to have the same rank")
+  d = dim if dim >= 0 else a.ndim + dim
+  s_sl = ()
+  for k in range(a.ndim):
+    s_sl = s_sl + (slice(0, idx.shape[k]),)
+  s_sub = s[s_sl]
+  strides = ()
+  for k in range(a.ndim):
+    st = 1
+    for m in range(k + 1, a.ndim):
+      st = st * a.shape[m]
+    strides = strides + (st,)
+  flat_idx = idx * strides[d]
+  for k in range(a.ndim):
+    if k != d:
+      sh = ()
+      for m in range(a.ndim):
+        sh = sh + (idx.shape[k] if m == k else 1,)
+      flat_idx = flat_idx + np.arange(idx.shape[k]).reshape(sh) * strides[k]
+  delta = _scatter_add(a.size, flat_idx.reshape((-1,)), s_sub.reshape((-1,))).reshape(a.shape)
+  return Tensor(a + delta)
+
+
+def index_add(input, dim, index, source, *, alpha=1):
+  a = input.values
+  idx = index.values
+  s = _other(a, source)
+  if idx.ndim != 1:
+    raise ValueError("index_add expects a 1D index tensor")
+  if a.ndim != s.ndim:
+    raise ValueError("index_add requires input and source to have the same rank")
+  d = dim if dim >= 0 else a.ndim + dim
+  if alpha != 1:
+    s = s * alpha
+  idx_sh = ()
+  for m in range(a.ndim):
+    idx_sh = idx_sh + (idx.shape[0] if m == d else 1,)
+  idx_b = np.broadcast_to(idx.reshape(idx_sh), s.shape)
+  strides = ()
+  for k in range(a.ndim):
+    st = 1
+    for m in range(k + 1, a.ndim):
+      st = st * a.shape[m]
+    strides = strides + (st,)
+  flat_idx = idx_b * strides[d]
+  for k in range(a.ndim):
+    if k != d:
+      sh = ()
+      for m in range(a.ndim):
+        sh = sh + (s.shape[k] if m == k else 1,)
+      flat_idx = flat_idx + np.arange(s.shape[k]).reshape(sh) * strides[k]
+  delta = _scatter_add(a.size, flat_idx.reshape((-1,)), s.reshape((-1,))).reshape(a.shape)
+  return Tensor(a + delta)
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
@@ -698,20 +1035,33 @@ def scaled_dot_product_attention(
   if is_causal and attn_mask is not None:
     raise ValueError("causal attention takes no additional mask")
   q, k, v = query.values, key.values, value.values
-  scaled = np.matmul(q, np.swapaxes(k, -1, -2)) * (q.shape[-1] ** -0.5 if scale is None else scale)
+  if scale is None:
+    sc = np.float32(q.shape[-1] ** -0.5) if q.dtype == np.float32 else (q.shape[-1] ** -0.5)
+  else:
+    sc = scale
+  scaled = np.matmul(q, np.swapaxes(k, -1, -2)) * sc
   if is_causal:
     allowed = np.arange(k.shape[-2])[None, :] <= np.arange(q.shape[-2])[:, None]
     scaled = np.where(allowed, scaled, -np.inf)
-  elif attn_mask is not None:
-    m = attn_mask.values
-    if m.dtype == np.bool_:
-      scaled = np.where(m, scaled, -np.inf)
-    else:
-      scaled = scaled + m
+    peak = np.max(scaled, axis=-1, keepdims=True)
+    e = np.exp(scaled - peak)
+    return Tensor(np.matmul(e / np.sum(e, axis=-1, keepdims=True), v).copy())
+  if attn_mask is None:
+    peak = np.max(scaled, axis=-1, keepdims=True)
+    e = np.exp(scaled - peak)
+    return Tensor(np.matmul(e / np.sum(e, axis=-1, keepdims=True), v).copy())
+  m = attn_mask.values
+  if m.dtype == np.bool_:
+    scaled = np.where(m, scaled, -np.inf)
+    peak = np.max(scaled, axis=-1, keepdims=True)
+    e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
+    total = np.sum(e, axis=-1, keepdims=True)
+    return Tensor(np.matmul(e / np.where(total == 0, 1, total), v).copy())
+  scaled = scaled + m
   peak = np.max(scaled, axis=-1, keepdims=True)
   e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
   total = np.sum(e, axis=-1, keepdims=True)
-  return Tensor(np.matmul(e / np.where(total == 0, 1, total), v))
+  return Tensor(np.matmul(e / np.where(total == 0, 1, total), v).copy())
 
 
 def _class_index(label, classes, ignored):
@@ -733,8 +1083,10 @@ def cross_entropy(
   keep = labels != ignore_index
   indices = _map(_class_index, labels, x.shape[1], ignore_index)
   shifted = x - np.max(x, axis=1, keepdims=True)
+  log_denom = np.log(np.sum(np.exp(shifted), axis=1))
   picked = shifted[np.arange(x.shape[0]), indices]
-  losses = np.where(keep, np.log(np.sum(np.exp(shifted), axis=1)) - picked, 0)
+  neg_losses = picked - log_denom
+  losses = np.where(keep, -neg_losses, 0)
   if reduction == "none":
     return Tensor(losses)
   if reduction == "sum":
@@ -750,8 +1102,315 @@ def cross_entropy(
 def _register_optional_torch():
   import torch
 
+  from . import prims as _prims
   from .lib.core import register, source
-  from .syntax.values import PyFunc
+  from .ndtypes import BFloat16, Bool, Float16, Float32, Float64, Int8, Int16, Int32, Int64, UInt8
+  from .syntax import ops as _ops
+  from .syntax.ir import Const
+  from .syntax.values import FixedListVal, ListVal, PyFunc, TypeVal
+
+  _UF = _prims.UFUNCS
+
+  torch_elt_map = {
+    torch.float16: Float16,
+    torch.bfloat16: BFloat16,
+    torch.float32: Float32,
+    torch.float64: Float64,
+    torch.int8: Int8,
+    torch.int16: Int16,
+    torch.int32: Int32,
+    torch.int64: Int64,
+    torch.uint8: UInt8,
+    torch.bool: Bool,
+  }
+
+  def resolve_elt(el, dtype, default):
+    if dtype is None:
+      return default
+    if isinstance(dtype, TypeVal):
+      return dtype.type.strong
+    if dtype in torch_elt_map:
+      return torch_elt_map[dtype]
+    raise el.error(UnsupportedError, f"unsupported torch dtype {dtype!r}")
+
+  def check_creation_kwargs(el, name, out=None, requires_grad=False):
+    if out is not None:
+      raise el.error(UnsupportedError, f"torch.{name}(out=...) is unsupported")
+    if requires_grad is not False and el.static_bool(requires_grad, "requires_grad"):
+      raise el.error(UnsupportedError, f"torch.{name}(requires_grad=True) is unsupported inside compiled code")
+
+  def parse_size(el, args, size_kw, name):
+    if size_kw is not None:
+      if args:
+        raise el.error(TypeError, f"torch.{name}() received both positional size and size= keyword")
+      raw = size_kw
+    elif len(args) == 1 and isinstance(args[0], (tuple, list, ListVal, FixedListVal)):
+      raw = args[0]
+    else:
+      raw = tuple(args)
+    return el.check_dims(el.shape_tuple(raw, f"size for torch.{name}"))
+
+  def make_factory(name, np_fn):
+    def lower(el, *args, size=None, out=None, dtype=None, layout=None, device=None, requires_grad=False):
+      _ = (layout, device)
+      check_creation_kwargs(el, name, out=out, requires_grad=requires_grad)
+      dims = parse_size(el, args, size, name)
+      elt = resolve_elt(el, dtype, Float32)
+      return Tensor(el.call(np_fn, [dims, el.type_val(elt)]))
+
+    return lower
+
+  for name, np_fn in (("zeros", np.zeros), ("ones", np.ones), ("empty", np.empty)):
+    register(getattr(torch, name), name="torch." + name)(make_factory(name, np_fn))
+
+  @register(torch.full, name="torch.full")
+  def _full(el, size, fill_value, *, out=None, dtype=None, layout=None, device=None, requires_grad=False):
+    _ = (layout, device)
+    check_creation_kwargs(el, "full", out=out, requires_grad=requires_grad)
+    dims = el.check_dims(el.shape_tuple(size, "size for torch.full"))
+    fv = el.as_scalar(fill_value, "fill_value")
+    if dtype is None:
+      default_elt = Bool if fv.type.kind == "b" else (Float32 if fv.type.kind == "f" else Int64)
+    else:
+      default_elt = Float32
+    elt = resolve_elt(el, dtype, default_elt)
+    return Tensor(el.call(np.full, [dims, fv, el.type_val(elt)]))
+
+  @register(torch.arange, name="torch.arange")
+  def _arange(
+    el, *args, start=None, end=None, step=None, out=None, dtype=None, layout=None, device=None, requires_grad=False
+  ):
+    _ = (layout, device)
+    check_creation_kwargs(el, "arange", out=out, requires_grad=requires_grad)
+    if len(args) == 1:
+      if end is None and start is None:
+        start_v, end_v, step_v = Const(0, Int64), args[0], Const(1, Int64) if step is None else step
+      elif end is not None and start is None:
+        start_v, end_v, step_v = args[0], end, Const(1, Int64) if step is None else step
+      else:
+        raise el.error(TypeError, "torch.arange() got conflicting positional and keyword bounds")
+    elif len(args) == 2:
+      start_v, end_v, step_v = args[0], args[1], Const(1, Int64) if step is None else step
+    elif len(args) == 3:
+      start_v, end_v, step_v = args[0], args[1], args[2]
+    elif len(args) == 0 and end is not None:
+      start_v = Const(0, Int64) if start is None else start
+      end_v = end
+      step_v = Const(1, Int64) if step is None else step
+    else:
+      raise el.error(TypeError, "torch.arange() expects (end), (start, end), or (start, end, step)")
+    parts = [el.as_scalar(v, "arange argument") for v in (start_v, end_v, step_v)]
+    default_elt = Float32 if any(p.type.kind == "f" for p in parts) else Int64
+    elt = resolve_elt(el, dtype, default_elt)
+    return Tensor(el.call(np.arange, [parts[0], parts[1], parts[2], el.type_val(elt)]))
+
+  @register(torch.linspace, name="torch.linspace")
+  def _linspace(el, start, end, steps, *, out=None, dtype=None, layout=None, device=None, requires_grad=False):
+    _ = (layout, device)
+    check_creation_kwargs(el, "linspace", out=out, requires_grad=requires_grad)
+    elt = resolve_elt(el, dtype, Float32)
+    arr = el.call(np.linspace, [start, end, steps])
+    return Tensor(el.cast_array(arr, elt))
+
+  def make_like(name, np_fn):
+    def lower(el, input, *, dtype=None, layout=None, device=None, requires_grad=False, memory_format=None):
+      _ = (layout, device, memory_format)
+      check_creation_kwargs(el, name, requires_grad=requires_grad)
+      elt = resolve_elt(el, dtype, input.values.elt)
+      return Tensor(el.call(np_fn, [input.values, el.type_val(elt)]))
+
+    return lower
+
+  for name, np_fn in (("zeros_like", np.zeros_like), ("ones_like", np.ones_like), ("empty_like", np.empty_like)):
+    register(getattr(torch, name), name="torch." + name)(make_like(name, np_fn))
+
+  def _cumsum_lower(el, input, dim, *, dtype=None, out=None):
+    if out is not None:
+      raise el.error(UnsupportedError, "torch.cumsum(out=...) is unsupported")
+    a = input.values
+    if dtype is None:
+      target_elt = Int64 if (a.elt.kind in ("b", "i", "u") and a.elt is not Int64) else a.elt
+    else:
+      target_elt = resolve_elt(el, dtype, a.elt)
+    src = el.cast_array(a, target_elt) if a.elt is not target_elt else a
+    return Tensor(el.call(np.cumsum, [src, dim]))
+
+  register(torch.cumsum, name="torch.cumsum")(_cumsum_lower)
+  register(Tensor.cumsum, name="Tensor.cumsum")(_cumsum_lower)
+
+  @register(Tensor.bfloat16, name="Tensor.bfloat16")
+  def _tensor_bfloat16(el, self):
+    return Tensor(el.cast_array(self.values, BFloat16))
+
+  @register(Tensor.to, name="Tensor.to")
+  def _tensor_to(el, self, *args, dtype=None, device=None, non_blocking=False, copy=False, memory_format=None):
+    _ = (device, non_blocking, memory_format)
+    target_elt = None
+    if dtype is not None:
+      target_elt = resolve_elt(el, dtype, None)
+    elif args:
+      first = args[0]
+      if isinstance(first, Tensor):
+        target_elt = first.values.elt
+      elif isinstance(first, TypeVal) or first in torch_elt_map:
+        target_elt = resolve_elt(el, first, None)
+      elif isinstance(first, torch.dtype):
+        raise el.error(UnsupportedError, f"unsupported torch dtype {first!r}")
+    want_copy = copy is not False and el.static_bool(copy, "copy")
+    if target_elt is None or target_elt is self.values.elt:
+      return Tensor(el.call(np.copy, [self.values])) if want_copy else self
+    return Tensor(el.cast_array(self.values, target_elt))
+
+  @register(torch.nn.functional.pad, name="torch.nn.functional.pad")
+  def _pad_lower(el, input, pad, mode="constant", value=None):
+    if mode != "constant":
+      raise el.error(ValueError, f"F.pad currently supports mode='constant', got {mode!r}")
+    a = input.values
+    nd = a.rank
+    pad_vals = tuple(el.as_index(v, "pad") for v in (pad if isinstance(pad, tuple) else el.shape_tuple(pad, "pad")))
+    if len(pad_vals) % 2 != 0 or len(pad_vals) // 2 > nd:
+      raise el.error(ValueError, "pad length must be even and at most 2 * input.ndim")
+    k = len(pad_vals) // 2
+    out_shape = []
+    src_slices = []
+    dst_slices = []
+    for ax in range(nd):
+      n = a.shape[ax]
+      rev = nd - 1 - ax
+      if rev < k:
+        pl = pad_vals[2 * rev]
+        pr = pad_vals[2 * rev + 1]
+        out_n = el.tmp(_ops.iadd(_ops.iadd(n, pl), pr), "pad_n")
+        el.check(_ops.cmp("ge", out_n, _ops.ZERO), "ValueError", "padded dimension cannot be negative")
+        src_lo = el.tmp(_ops.select(_ops.cmp("lt", pl, _ops.ZERO), _ops.isub(_ops.ZERO, pl), _ops.ZERO), "src_lo")
+        src_hi = el.tmp(_ops.select(_ops.cmp("lt", pr, _ops.ZERO), _ops.iadd(n, pr), n), "src_hi")
+        dst_lo = el.tmp(_ops.select(_ops.cmp("gt", pl, _ops.ZERO), pl, _ops.ZERO), "dst_lo")
+        dst_hi = el.tmp(_ops.iadd(dst_lo, _ops.isub(src_hi, src_lo)), "dst_hi")
+        out_shape.append(out_n)
+        src_slices.append(slice(src_lo, src_hi, None))
+        dst_slices.append(slice(dst_lo, dst_hi, None))
+      else:
+        out_shape.append(n)
+        src_slices.append(slice(None, None, None))
+        dst_slices.append(slice(None, None, None))
+    if value is None or value == 0 or (isinstance(value, Const) and value.value == 0):
+      out = el.call(np.zeros, [tuple(out_shape), el.type_val(a.elt)])
+    else:
+      out = el.call(np.full, [tuple(out_shape), value, el.type_val(a.elt)])
+    el.setitem(out, tuple(dst_slices), el.getitem(a, tuple(src_slices)))
+    return Tensor(out)
+
+  def _gather_lower(el, input, dim, index):
+    a = input.values
+    idx = index.values
+    if a.rank != idx.rank:
+      raise el.error(ValueError, "gather requires input and index to have the same number of dimensions")
+    d = el.static_int(dim, "dim")
+    if d < 0:
+      d += a.rank
+    if not (0 <= d < a.rank):
+      raise el.error(IndexError, f"gather dim {dim} out of range for rank {a.rank}")
+    coords = []
+    for k in range(a.rank):
+      if k == d:
+        coords.append(idx)
+      else:
+        ar = el.call(np.arange, [idx.shape[k]])
+        sh = tuple(idx.shape[k] if m == k else _ops.ONE for m in range(a.rank))
+        coords.append(el.reshape(ar, sh))
+    return Tensor(el.getitem(a, tuple(coords)))
+
+  register(torch.gather, name="torch.gather")(_gather_lower)
+  register(Tensor.gather, name="Tensor.gather")(_gather_lower)
+
+  def _index_select_lower(el, input, dim, index):
+    a = input.values
+    idx = index.values
+    if idx.rank > 1:
+      raise el.error(ValueError, "index_select expects a 1D index tensor")
+    if idx.rank == 0:
+      idx = el.reshape(idx, (_ops.ONE,))
+    d = el.static_int(dim, "dim")
+    if d < 0:
+      d += a.rank
+    if not (0 <= d < a.rank):
+      raise el.error(IndexError, f"index_select dim {dim} out of range for rank {a.rank}")
+    sl = tuple(idx if k == d else slice(None, None, None) for k in range(a.rank))
+    return Tensor(el.getitem(a, sl))
+
+  register(torch.index_select, name="torch.index_select")(_index_select_lower)
+  register(Tensor.index_select, name="Tensor.index_select")(_index_select_lower)
+
+  def _scatter_add_core(el, a, d, idx, s_sub):
+    strides = [_ops.ONE] * a.rank
+    for k in range(a.rank - 2, -1, -1):
+      strides[k] = el.tmp(_ops.imul(strides[k + 1], a.shape[k + 1]), "st")
+    flat_idx = el.apply_ufunc(_UF["mul"], [idx, strides[d]])
+    for k in range(a.rank):
+      if k != d:
+        ar = el.call(np.arange, [idx.shape[k]])
+        sh = tuple(idx.shape[k] if m == k else _ops.ONE for m in range(a.rank))
+        term = el.apply_ufunc(_UF["mul"], [el.reshape(ar, sh), strides[k]])
+        flat_idx = el.apply_ufunc(_UF["add"], [flat_idx, term])
+    n_total = el.tmp(_ops.iprod(a.shape), "n")
+    n_idx = el.tmp(_ops.iprod(idx.shape), "ni")
+    delta = _scatter_add.impl(el, n_total, el.reshape(flat_idx, (n_idx,)), el.reshape(s_sub, (n_idx,)))
+    delta = el.reshape(delta, a.shape)
+    return Tensor(el.apply_ufunc(_UF["add"], [a, delta]))
+
+  def _scatter_add_lower(el, input, dim, index, src):
+    a = input.values
+    idx = index.values
+    s = src.values
+    if a.elt is not s.elt:
+      raise el.error(TypeError, "mixed tensor dtypes require an explicit cast")
+    if a.rank != idx.rank or a.rank != s.rank:
+      raise el.error(ValueError, "scatter_add requires input, index, and src to have the same rank")
+    d = el.static_int(dim, "dim")
+    if d < 0:
+      d += a.rank
+    if not (0 <= d < a.rank):
+      raise el.error(IndexError, f"scatter_add dim {dim} out of range for rank {a.rank}")
+    s_sl = tuple(slice(_ops.ZERO, idx.shape[k], None) for k in range(a.rank))
+    s_sub = el.getitem(s, s_sl)
+    return _scatter_add_core(el, a, d, idx, s_sub)
+
+  register(torch.scatter_add, name="torch.scatter_add")(_scatter_add_lower)
+  register(Tensor.scatter_add, name="Tensor.scatter_add")(_scatter_add_lower)
+
+  def _index_add_lower(el, input, dim, index, source, *, alpha=1):
+    a = input.values
+    idx = index.values
+    s = source.values
+    if a.elt is not s.elt:
+      raise el.error(TypeError, "mixed tensor dtypes require an explicit cast")
+    if idx.rank != 1:
+      raise el.error(ValueError, "index_add expects a 1D index tensor")
+    if a.rank != s.rank:
+      raise el.error(ValueError, "index_add requires input and source to have the same rank")
+    d = el.static_int(dim, "dim")
+    if d < 0:
+      d += a.rank
+    if not (0 <= d < a.rank):
+      raise el.error(IndexError, f"index_add dim {dim} out of range for rank {a.rank}")
+    el.check(
+      _ops.cmp("eq", s.shape[d], idx.shape[0]), "ValueError", "index_add source length along dim must match index"
+    )
+    for k in range(a.rank):
+      if k != d:
+        el.check(
+          _ops.cmp("eq", s.shape[k], a.shape[k]),
+          "ValueError",
+          "index_add source shape must match input shape outside dim",
+        )
+    if alpha != 1 and not (isinstance(alpha, Const) and alpha.value == 1):
+      s = el.apply_ufunc(_UF["mul"], [s, el.as_scalar(alpha, "alpha")])
+    idx_sh = tuple(idx.shape[0] if m == d else _ops.ONE for m in range(a.rank))
+    idx_b = el.call(np.broadcast_to, [el.reshape(idx, idx_sh), s.shape])
+    return _scatter_add_core(el, a, d, idx_b, s)
+
+  register(torch.index_add, name="torch.index_add")(_index_add_lower)
+  register(Tensor.index_add, name="Tensor.index_add")(_index_add_lower)
 
   def register_method(target, method, name):
     def lower(el, input, *args, **kwargs):
@@ -763,7 +1422,15 @@ def _register_optional_torch():
     ("add", add),
     ("sub", sub),
     ("mul", mul),
+    ("div", div),
+    ("pow", pow),
+    ("maximum", maximum),
+    ("minimum", minimum),
     ("matmul", matmul),
+    ("mm", mm),
+    ("bmm", bmm),
+    ("mv", mv),
+    ("dot", dot),
     ("sum", Tensor.sum),
     ("mean", Tensor.mean),
     ("transpose", Tensor.transpose),
@@ -830,6 +1497,7 @@ def _register_optional_torch():
     log_softmax,
     dropout,
     cross_entropy,
+    mse_loss,
     scaled_dot_product_attention,
   ):
     if hasattr(torch.nn.functional, fn.__name__):
@@ -849,15 +1517,74 @@ def torch_op(fn):
   from torch.autograd.function import once_differentiable
 
   from .api import jit
+  from .config import config
+  from .frontend import signature as _sig
   from .lib.adverbs import _vjp_apply_staged
+  from .transforms.vjp_split import compile_split_vjp
 
   primal = fn.fn if isinstance(fn, jit) else fn
   forward = fn if isinstance(fn, jit) else jit(primal)
+  split_cache: dict[tuple, list] = {}
+  split_failed: set[tuple] = set()
 
   @jit
   def pullback(inputs, cotangent):
     _, grads = _vjp_apply_staged(primal, inputs, cotangent)
     return grads
+
+  def _lookup_split(arrays, backend):
+    leaves: list = []
+    fixups: list = []
+    try:
+      arg_keys = tuple(_sig.classify(v, leaves, fixups) for v in arrays)
+    except _sig.Unsupported:
+      return None, None
+    if fixups:
+      return None, None
+    cfg_gen = config.__dict__.get("_gen", 0)
+    key = (cfg_gen, backend, arg_keys)
+    if key in split_failed:
+      return None, None
+    candidates = split_cache.get(key)
+    if candidates:
+      for split in candidates:
+        passed = forward._match(split.fwd_spec, leaves, [])
+        if passed is not None:
+          bwd_guards = split.bwd_spec.dim_guards
+          if bwd_guards:
+            ok = True
+            for leaf_idx, axis, req in bwd_guards:
+              if leaf_idx < len(leaves):
+                lv = leaves[leaf_idx]
+                sh = lv._host.shape if isinstance(lv, DeviceArray) else lv.shape
+                if not req.matches(int(sh[axis])):
+                  ok = False
+                  break
+            if not ok:
+              continue
+          return split, passed
+    built = compile_split_vjp(forward, arrays, backend)
+    if built is None:
+      split_failed.add(key)
+      return None, None
+    split, passed = built
+    split_cache.setdefault(key, []).insert(0, split)
+    return split, passed
+
+  def _run_nograd(inputs):
+    device = inputs[0].device
+    amp = torch.is_autocast_enabled(device.type)
+    primals = tuple(x.float() if amp and x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs)
+    backend = "cuda" if device.type == "cuda" else "multicore"
+    with torch_stream() if device.type == "cuda" else nullcontext():
+      arrays = tuple(from_torch(x).values for x in primals)
+      spec, leaves, _ = forward._prepare(arrays, {}, backend)
+      if any(entry[-1].writes for entry in spec.plan if entry[0] != "s"):
+        raise UnsupportedError("torch_op requires a function with read-only inputs")
+      result = spec.run(leaves)
+      if isinstance(result, tuple):
+        return tuple(to_torch(y) for y in result)
+      return to_torch(result)
 
   class Operation(torch.autograd.Function):
     @staticmethod
@@ -865,10 +1592,26 @@ def torch_op(fn):
       device = inputs[0].device
       amp = torch.is_autocast_enabled(device.type)
       primals = tuple(x.float() if amp and x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs)
-      ctx.save_for_backward(*primals)
       ctx.backend = "cuda" if device.type == "cuda" else "multicore"
       with torch_stream() if device.type == "cuda" else nullcontext():
-        arrays = tuple(from_torch(x).values for x in primals)
+        arrays = tuple(from_torch(x.detach()).values for x in primals)
+        split, passed = _lookup_split(arrays, ctx.backend)
+        if split is not None:
+          raw_out, saved_bufs, saved_scalars = split.fwd_spec.run(passed)
+          ctx.split = split
+          ctx.n_primals = len(primals)
+          ctx.saved_scalars = saved_scalars
+          ctx.multiple = split.multiple
+          outputs = tuple(to_torch(y) for y in raw_out) if split.multiple else (to_torch(raw_out),)
+          res_tensors = tuple(to_torch(b) for b in saved_bufs)
+          out_saved = [outputs[idx] for kind, idx in split.res_sources if kind == "out"]
+          ctx.out_save_map = tuple((kind, idx) for kind, idx in split.res_sources)
+          ctx.save_for_backward(*primals, *res_tensors, *out_saved)
+          ctx.mark_non_differentiable(*(y for y in outputs if not y.is_floating_point()))
+          return outputs if split.multiple else outputs[0]
+
+        ctx.split = None
+        ctx.save_for_backward(*primals)
         spec, leaves, _ = forward._prepare(arrays, {}, ctx.backend)
         if any(entry[-1].writes for entry in spec.plan if entry[0] != "s"):
           raise UnsupportedError("torch_op requires a function with read-only inputs")
@@ -882,6 +1625,31 @@ def torch_op(fn):
     @once_differentiable
     def backward(ctx, *cotangents):
       with torch_stream() if ctx.backend == "cuda" else nullcontext():
+        split = ctx.split
+        if split is not None:
+          saved = ctx.saved_tensors
+          n_p = ctx.n_primals
+          n_r = split.n_saved_bufs
+          primal_tensors = saved[:n_p]
+          res_tensors = saved[n_p : n_p + n_r]
+          out_tensors = saved[n_p + n_r :]
+          bwd_leaves = [from_torch(x.detach()).values for x in primal_tensors]
+          out_pos = 0
+          for kind, idx in split.res_sources:
+            if kind == "res":
+              bwd_leaves.append(from_torch(res_tensors[idx].detach()).values)
+            else:
+              bwd_leaves.append(from_torch(out_tensors[out_pos].detach()).values)
+              out_pos += 1
+          bwd_leaves.extend(ctx.saved_scalars)
+          for out_i in split.ct_out_indices:
+            ct = cotangents[out_i]
+            if not ct.is_contiguous():
+              ct = ct.contiguous()
+            bwd_leaves.append(from_torch(ct.detach()).values)
+          grads = split.bwd_spec.run(bwd_leaves)
+          return tuple(to_torch(g) if need else None for g, need in zip(grads, ctx.needs_input_grad))
+
         arrays = tuple(from_torch(x.detach()).values for x in ctx.saved_tensors)
         cts = tuple(from_torch(x.detach()).values for x in cotangents)
         grads = pullback(arrays, cts if ctx.multiple else cts[0], _backend=ctx.backend)
@@ -893,6 +1661,8 @@ def torch_op(fn):
       raise TypeError("torch_op expects positional tensor inputs")
     if any(x.device != inputs[0].device for x in inputs):
       raise ValueError("torch_op inputs must be on the same device")
+    if not torch.is_grad_enabled() or not any(x.requires_grad for x in inputs):
+      return _run_nograd(inputs)
     return Operation.apply(*inputs)
 
   return apply

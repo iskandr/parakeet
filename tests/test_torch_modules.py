@@ -198,6 +198,15 @@ def test_cuda_dlpack_buffer_view_uses_signed_int64_host_address():
   assert buf._host.ctypes.data == buf._addr
   assert buf._nbytes == 64 * 32 * 4
 
+  # Verify shadow pooling reuses virtual address after release and never collides across live buffers.
+  buf2 = CudaDLPackBuffer._make_view((64, 32), (128, 4), np.dtype(np.float32), 64 * 32 * 4, device=None, bytes_=None)
+  assert buf2._addr != buf._addr
+  addr1 = buf._addr
+  del buf
+  buf3 = CudaDLPackBuffer._make_view((64, 32), (128, 4), np.dtype(np.float32), 64 * 32 * 4, device=None, bytes_=None)
+  assert buf3._addr == addr1
+  del buf2, buf3
+
 
 def test_tensor_expand_right_alignment():
   import numpy as np
@@ -232,3 +241,83 @@ def test_tensor_expand_right_alignment():
     pt_eager.expand(8)
   with pytest.raises(ValueError, match="target size"):
     pt_eager.expand(3, 5, 8)
+
+
+def test_native_nanogpt_flash_attention_monoid_tile_and_nograd_bypass():
+  from benchmarks.nanogpt_bench import DEFAULT_CONFIGS, init_gpt, torch_model
+  from parakeet.syntax import ir
+
+  cfg = DEFAULT_CONFIGS["small"]
+  model = torch_model(cfg, init_gpt(cfg), torch.device("cpu"), use_sdpa=True)
+  tok = torch.randint(cfg.vocab, (cfg.batch, cfg.context))
+  tgt = torch.randint(cfg.vocab, (cfg.batch, cfg.context))
+  mask = torch.ones(cfg.context, cfg.context, dtype=torch.bool).tril()
+  compiled = par.jit(model)
+
+  def _monoidal_kinds(fn):
+    kinds = [
+      st.monoidal_tile.kind
+      for st in ir.walk_stmts(fn.body)
+      if isinstance(st, ir.ParLoop) and st.monoidal_tile is not None
+    ]
+    for sf in fn.subfunctions:
+      kinds.extend(
+        st.monoidal_tile.kind
+        for st in ir.walk_stmts(sf.body)
+        if isinstance(st, ir.ParLoop) and st.monoidal_tile is not None
+      )
+    return kinds
+
+  with torch.no_grad():
+    inf_out = compiled(tok, tgt, mask)
+    assert not inf_out.requires_grad
+    torch.testing.assert_close(inf_out, model(tok, tgt, mask), rtol=1e-4, atol=3e-6)
+
+  out = compiled(tok, tgt, mask)
+  assert out.requires_grad
+  ref = model(tok, tgt, mask)
+  torch.testing.assert_close(out, ref, rtol=1e-4, atol=3e-6)
+  for g, rg in zip(
+    torch.autograd.grad(out, tuple(model.parameters())),
+    torch.autograd.grad(ref, tuple(model.parameters())),
+    strict=True,
+  ):
+    torch.testing.assert_close(g, rg, rtol=1e-4, atol=3e-6)
+
+  # Confirm SplitVJP compiled both forward FlashAttention and backward FlashAttention + CCE.
+  op_cache = next(c.cell_contents for c in compiled.__closure__ if isinstance(c.cell_contents, dict))
+  op = next(iter(op_cache.values()))
+  split = None
+  for cell in op.__closure__:
+    val = cell.cell_contents
+    if isinstance(val, type) and issubclass(val, torch.autograd.Function):
+      for fc in val.forward.__closure__:
+        if callable(fc.cell_contents) and fc.cell_contents.__name__ == "_lookup_split":
+          for sc in fc.cell_contents.__closure__:
+            if isinstance(sc.cell_contents, dict) and sc.cell_contents:
+              split = next(iter(sc.cell_contents.values()))[0]
+  assert split is not None
+  fwd_kinds = _monoidal_kinds(split.fwd_spec.function)
+  bwd_kinds = _monoidal_kinds(split.bwd_spec.function)
+  assert "flash_monoid" in fwd_kinds, fwd_kinds
+  assert "flash_monoid_bwd" in bwd_kinds, bwd_kinds
+  assert "cce_bwd" in bwd_kinds, bwd_kinds
+
+
+def test_compile_module_layout_cache_invalidation_on_attr_change():
+  class Toggle(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.w = torch.nn.Parameter(torch.ones(3, 3))
+      self.scale = 1.0
+
+    def forward(self, x):
+      return (x @ self.w) * self.scale
+
+  mod = Toggle()
+  compiled = par.jit(mod)
+  x = torch.randn(2, 3)
+  with torch.no_grad():
+    torch.testing.assert_close(compiled(x), mod(x))
+    mod.scale = 3.0
+    torch.testing.assert_close(compiled(x), mod(x))

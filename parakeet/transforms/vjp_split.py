@@ -1,0 +1,640 @@
+"""Split a reverse-mode VJP into residual-saving forward and backward specializations.
+
+PyTorch's ``torch.autograd.Function`` invokes ``forward`` and ``backward`` as two
+separate calls. Rather than recomputing the entire forward pass inside
+``backward``, this module elaborates the tape once (running Law 2
+:mod:`~parakeet.transforms.algebraic_vjp` first so O(N^2) intermediates like
+attention scores/probabilities and O(BT*V) logits are dropped), then partitions
+the IR into:
+
+* ``fwd_spec``: executes forward once (with Law 1 FlashAttention / CCE fusion)
+  and returns ``(outputs, *saved_bufs, *saved_scalars)``;
+* ``bwd_spec``: takes ``(*primals, *saved_bufs, *saved_scalars, *cotangents)``
+  and executes only the backward kernels.
+
+If any invariant cannot be proven statically (e.g. a live buffer allocated
+inside dynamic control flow), :func:`compile_split_vjp` returns ``None`` and
+``torch_op`` falls back cleanly to the joint staged VJP.
+"""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+
+from .. import api as _api
+from ..frontend import signature as _sig
+from ..frontend.arrays import Restart
+from ..frontend.elab import Elaborated, Elaborator, ElabState, Options, _sanitize
+from ..frontend.source import get_source
+from ..ndtypes import BufType, ScalarType
+from ..syntax import ir
+from ..syntax.ir import (
+  Alloc,
+  ArrayParam,
+  ArrayResult,
+  Assign,
+  Cast,
+  Const,
+  Expr,
+  Function,
+  Incref,
+  IndexExpand,
+  IndexFilter,
+  IndexReduce,
+  IndexScatter,
+  IndexTile,
+  Load,
+  Null,
+  Prim,
+  Release,
+  ReleaseScope,
+  RtCall,
+  Scope,
+  Stmt,
+  Store,
+  Var,
+)
+from ..syntax.ops import ONE, ZERO, I, cmp
+from ..syntax.values import ArrayVal, PyFunc, Undefined
+from . import autodiff as _ad
+from . import pipeline as _pipeline
+from .jvp import flatten_tree, unflatten_tree, zero_like_leaf
+
+
+@dataclass
+class SplitVJP:
+  fwd_spec: _api.Specialization
+  bwd_spec: _api.Specialization
+  multiple: bool
+  n_outputs: int
+  res_sources: tuple[tuple[str, int], ...]  # ("out", out_idx) | ("res", res_idx)
+  n_saved_bufs: int
+  n_saved_scalars: int
+  ct_out_indices: tuple[int, ...]
+  ct_dtypes: tuple[ScalarType, ...]
+
+
+def _collect_expr_vars(e: Expr, out: dict[int, Var]) -> None:
+  for node in ir.walk_expr(e):
+    if isinstance(node, Var):
+      out[node.uid] = node
+
+
+def _collect_monoidal_used(mp: ir.MonoidalTilePlan, out: dict[int, Var]) -> None:
+  bound: set[int] = {v.uid for v in mp.batch_index}
+  if mp.mask_index_vars is not None:
+    bound.update(v.uid for v in mp.mask_index_vars)
+  if mp.tile_origin_vars is not None:
+    bound.update(v.uid for v in mp.tile_origin_vars)
+  exprs: list[Expr] = [*mp.batch_shape, mp.m_dim, mp.n_dim, mp.k_dim]
+  if mp.d_dim is not None:
+    exprs.append(mp.d_dim)
+  for e_opt in (mp.score_scale, mp.mask_cond, mp.mask_index, mp.mask_fill, mp.tile_false_guard, mp.tile_true_guard):
+    if e_opt is not None:
+      exprs.append(e_opt)
+  exprs.extend(mp.aux_exprs.values())
+  for e in exprs:
+    for node in ir.walk_expr(e):
+      if isinstance(node, Var) and node.uid not in bound:
+        out[node.uid] = node
+  if mp.mask_buf is not None:
+    out[mp.mask_buf.uid] = mp.mask_buf
+  for b in mp.out_bufs.values():
+    out[b.uid] = b
+  for st in mp.stages.values():
+    st_def: set[int] = {v.uid for v in st.index}
+    for sub in ir.walk_stmts(st.body):
+      for dv in ir.stmt_defs(sub):
+        st_def.add(dv.uid)
+    for sub in ir.walk_stmts(st.body):
+      for e in ir.stmt_exprs(sub):
+        for node in ir.walk_expr(e):
+          if isinstance(node, Var) and node.uid not in st_def and node.uid not in bound:
+            out[node.uid] = node
+    for node in ir.walk_expr(st.value):
+      if isinstance(node, Var) and node.uid not in st_def and node.uid not in bound:
+        out[node.uid] = node
+
+
+def _collect_used_vars(stmts: list[Stmt], results: list) -> dict[int, Var]:
+  used: dict[int, Var] = {}
+  for s in ir.walk_stmts(stmts):
+    for e in ir.stmt_exprs(s):
+      _collect_expr_vars(e, used)
+    if isinstance(s, IndexTile) and s.monoidal_tile is not None:
+      _collect_monoidal_used(s.monoidal_tile, used)
+    elif isinstance(s, Release):
+      used[s.var.uid] = s.var
+  for r in results:
+    if isinstance(r, ArrayResult):
+      used[r.buf.uid] = r.buf
+      _collect_expr_vars(r.offset, used)
+      for e in (*r.shape, *r.strides):
+        _collect_expr_vars(e, used)
+    else:
+      _collect_expr_vars(r, used)
+  return used
+
+
+def _collect_defined_uids(stmts: list[Stmt]) -> set[int]:
+  out: set[int] = set()
+  for s in ir.walk_stmts(stmts):
+    for v in ir.stmt_defs(s):
+      out.add(v.uid)
+  return out
+
+
+def _collect_written_buf_uids(stmts: list[Stmt]) -> set[int]:
+  written: set[int] = set()
+  for s in ir.walk_stmts(stmts):
+    if isinstance(s, Store):
+      written.add(s.buf.uid)
+    elif isinstance(s, IndexScatter):
+      for u in s.updates:
+        written.add(u.buf.uid)
+    elif isinstance(s, IndexTile) and s.monoidal_tile is not None:
+      for b in s.monoidal_tile.out_bufs.values():
+        written.add(b.uid)
+    elif isinstance(s, Assign) and isinstance(s.value, RtCall) and not s.value.pure:
+      if s.value.name == "gemm" and len(s.value.args) > 1:
+        out_arg = s.value.args[1]
+        if isinstance(out_arg, Var) and isinstance(out_arg.type, BufType):
+          written.add(out_arg.uid)
+      else:
+        for a in s.value.args:
+          if isinstance(a, Var) and isinstance(a.type, BufType):
+            written.add(a.uid)
+  return written
+
+
+def _collect_alloc_buf_uids(stmts: list[Stmt]) -> set[int]:
+  out: set[int] = set()
+  for s in ir.walk_stmts(stmts):
+    if isinstance(s, Alloc):
+      out.add(s.var.uid)
+    elif isinstance(s, IndexFilter):
+      out.add(s.out.uid)
+    elif isinstance(s, IndexExpand):
+      out.add(s.offsets.uid)
+      for buf, _ in s.values:
+        out.add(buf.uid)
+    elif isinstance(s, IndexTile):
+      for st in s.stages:
+        out.add(st.buf.uid)
+  return out
+
+
+def _rebind_fn_scope(stmts: list[Stmt], old_scope: Scope, new_scope: Scope) -> None:
+  for s in ir.walk_stmts(stmts):
+    if isinstance(s, ReleaseScope) and s.scope is old_scope:
+      s.scope = new_scope
+    elif isinstance(s, IndexReduce) and s.home is old_scope:
+      s.home = new_scope
+    sc = getattr(s, "scope", None)
+    if isinstance(sc, Scope) and sc.parent is old_scope:
+      sc.parent = new_scope
+    if isinstance(s, IndexTile):
+      for st in s.stages:
+        if st.scope.parent is old_scope:
+          st.scope.parent = new_scope
+
+
+def _is_pure_scalar_expr(e: Expr) -> bool:
+  for node in ir.walk_expr(e):
+    if isinstance(node, (Load, Null)):
+      return False
+    if isinstance(node, RtCall) and not node.pure:
+      return False
+    if isinstance(node, Var) and isinstance(node.type, BufType):
+      return False
+    if not isinstance(node, (Var, Const, Prim, Cast, RtCall)):
+      return False
+  return True
+
+
+def _param_var_uids(params: list) -> set[int]:
+  uids: set[int] = set()
+  for p in params:
+    if isinstance(p, ArrayParam):
+      uids.add(p.buf.uid)
+      uids.add(p.offset.uid)
+      for v in p.shape:
+        uids.add(v.uid)
+      if p.strides is not None:
+        for v in p.strides:
+          uids.add(v.uid)
+    else:
+      uids.add(p.uid)
+  return uids
+
+
+def _copy_param(p):
+  if isinstance(p, ArrayParam):
+    return ArrayParam(
+      p.buf,
+      p.offset,
+      p.shape,
+      p.strides,
+      writes=False,
+      disjoint=p.disjoint,
+      stride_axes=p.stride_axes,
+    )
+  return p
+
+
+def _elaborate_split(
+  primal,
+  names: tuple[str, ...],
+  arg_keys: tuple,
+  cell_keys: tuple,
+  leaves: list,
+  options: Options,
+  static: frozenset[int],
+):
+  """Elaborate ``primal`` with a tape and partition into ``(fwd_elab, bwd_elab, meta)``."""
+  leaf_shapes = (
+    {
+      i: (lv._host.shape if isinstance(lv, _api.DeviceArray) else lv.shape)
+      for i, lv in enumerate(leaves)
+      if hasattr(lv, "shape")
+    }
+    if options.shape_specialization
+    else None
+  )
+  state = ElabState(static_leaves=set(static))
+  for _ in range(_api.MAX_RESTARTS):
+    cur_static = frozenset(state.static_leaves)
+    keys = _api._rewrite_keys(arg_keys, cell_keys, leaves, cur_static)
+    try:
+      return _elaborate_split_once(primal, (names, *keys), state, options, leaf_shapes, cur_static, keys)
+    except Restart:
+      state.restarts += 1
+  return None
+
+
+def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, leaf_shapes, cur_static, keys):
+  Var._counter = 0
+  el = Elaborator(primal, arg_keys, state, options, leaf_shapes=leaf_shapes)
+  src = get_source(primal)
+  pos = [0]
+  arg_values = [el.value_from_key(k, "arg", pos, n) for k, n in zip(arg_keys[1], arg_keys[0])]
+  el.n_arg_leaves = pos[0]
+  cells = {}
+  for cname, ckey in arg_keys[2]:
+    if ckey == ("unbound",):
+      cells[cname] = Undefined(cname, "is a closure variable that has not been assigned yet")
+    else:
+      cells[cname] = el.value_from_key(ckey, "arg", pos, cname)
+  if options.disjoint_inputs:
+    for param in el.array_params:
+      param.disjoint = True
+  primal_params = list(el.params)
+  root = PyFunc(primal, cells)
+  el._deferred_restart = None
+  el._deferred_count = 0
+  el._deferred_keys = set()
+
+  tape = _ad.Tape(el, outer=None)
+  el.ad_live += 1
+  try:
+    holders = []
+    bound_args = []
+    for a in arg_values:
+      ba, h = _ad._wrt_leaf(el, tape, a, "vjp", in_record=True)
+      bound_args.append(ba)
+      holders.append(h)
+    el.tape = tape
+    try:
+      out = el.call_user(root, [], {}, None, env=dict(zip(arg_keys[0], bound_args)))
+      out_leaves, out_spec = flatten_tree(out)
+      for leaf in out_leaves:
+        if isinstance(leaf, ArrayVal) and leaf.buf is None:
+          tape.is_active(el, leaf)
+    finally:
+      el.tape = None
+
+    if el._deferred_restart is not None:
+      raise Restart(el._deferred_restart)
+    if el.writes_unknown or any(_sig.count_leaves(im.type_key) > 0 for im in el.implicits):
+      return None
+    if any(isinstance(p, ArrayParam) and p.writes for p in primal_params):
+      return None
+
+    # Validate flat single-tensor or tuple-of-tensors output (same contract as torch_op).
+    multiple = isinstance(out, tuple)
+    out_items = list(out) if multiple else [out]
+    if not all(isinstance(item, ArrayVal) for item in out_items):
+      return None
+    concrete_outs: list[ArrayVal] = [el.as_concrete(item) for item in out_items]
+
+    split_idx = len(el.body_block)
+
+    # Create contiguous cotangent parameters for each floating-point output leaf.
+    ct_params: list[ArrayParam] = []
+    ct_out_indices: list[int] = []
+    ct_dtypes: list[ScalarType] = []
+    seed_leaves: list = []
+    ct_idx = 0
+    for idx, ol in enumerate(out_leaves):
+      if isinstance(ol, ArrayVal) and ol.elt.kind == "f":
+        c_buf = Var(f"ct{ct_idx}", BufType(ol.elt))
+        c_off = Var(f"ct{ct_idx}_off", I)
+        c_shape = tuple(Var(f"ct{ct_idx}_n{k}", I) for k in range(ol.rank))
+        el.nonneg.update(v.uid for v in c_shape)
+        el.nonneg.add(c_off.uid)
+        c_strides = el.c_strides(c_shape)
+        ct_p = ArrayParam(c_buf, c_off, c_shape, None)
+        ct_params.append(ct_p)
+        ct_out_indices.append(idx)
+        ct_dtypes.append(ol.elt)
+        for d1, d2 in zip(ol.shape, c_shape):
+          el.check(cmp("eq", d1, d2), "ValueError", "vjp: cotangent shape does not match output shape")
+        c_arr = ArrayVal(ol.elt, c_shape, buf=c_buf, offset=c_off, strides=c_strides, contig=True)
+        seed_leaves.append(c_arr)
+        ct_idx += 1
+      elif isinstance(ol, ArrayVal):
+        seed_leaves.append(zero_like_leaf(el, ol))
+      else:
+        return None
+    if not ct_params:
+      return None
+
+    seed_tree = unflatten_tree(seed_leaves, out_spec)
+    tape.backward(el, out, seed_tree)
+    grads = tuple(_ad._adjoint(el, h, a) for h, a in zip(holders, bound_args))
+    if primal.__code__.co_flags & inspect.CO_VARARGS:
+      grads = (*grads[:-1], *grads[-1])
+    if el._deferred_restart is not None:
+      raise Restart(el._deferred_restart)
+    if any(_sig.count_leaves(im.type_key) > 0 for im in el.implicits):
+      return None
+
+    # Export grad results into bwd_results (emits any materializations/Increfs into el.body_block[split_idx:]).
+    el.results = []
+    grad_spec = el.export(grads)
+    bwd_results = list(el.results)
+  finally:
+    el.ad_live -= 1
+    el.tape = None
+    if not el.ad_live:
+      el.ad_vars.clear()
+      el.ad_bufs.clear()
+      el.tainted_vars.clear()
+      el.tainted_bufs.clear()
+      if not el.jvp_live:
+        el.defs.clear()
+
+  fwd_raw = el.body_block[:split_idx]
+  bwd_body = el.body_block[split_idx:]
+  orig_owned = list(el.fn_scope.owned)
+
+  # Map top-level definitions in entry_block + fwd_raw for dependency tracing.
+  top_assigns: dict[int, tuple[int, Assign]] = {}
+  top_allocs: dict[int, Alloc] = {}
+  all_fwd_prefix = el.entry_block + fwd_raw
+  for order_i, st in enumerate(all_fwd_prefix):
+    if isinstance(st, Assign):
+      if st.var.uid in top_assigns:
+        # Re-assigned top-level variable (mutable): disallow pure hoisting.
+        top_assigns[st.var.uid] = (-1, st)
+      else:
+        top_assigns[st.var.uid] = (order_i, st)
+    elif isinstance(st, Alloc):
+      top_allocs[st.var.uid] = st
+
+  primal_param_uids = _param_var_uids(primal_params)
+  ct_param_uids = _param_var_uids(ct_params)
+  bwd_def_uids = _collect_defined_uids(bwd_body)
+  bwd_used = _collect_used_vars(bwd_body, bwd_results)
+  bwd_written_bufs = _collect_written_buf_uids(bwd_body)
+
+  # Identify all variables used in backward that come from forward (not params, not defined in bwd).
+  need_from_fwd = {
+    uid: var
+    for uid, var in bwd_used.items()
+    if uid not in bwd_def_uids and uid not in primal_param_uids and uid not in ct_param_uids
+  }
+
+  # Any forward buffer that is written by backward cannot be safely shared as a read-only residual.
+  if any(uid in bwd_written_bufs for uid, v in need_from_fwd.items() if isinstance(v.type, BufType)):
+    return None
+
+  # Check whether any output buffer is already an exact full-span contiguous buffer we can reuse.
+  out_buf_map: dict[int, int] = {}
+  for o_idx, c_out in enumerate(concrete_outs):
+    alloc = top_allocs.get(c_out.buf.uid)
+    if (
+      alloc is not None
+      and c_out.contig
+      and isinstance(c_out.offset, Const)
+      and int(c_out.offset.value) == 0
+      and c_out.buf.uid not in out_buf_map
+    ):
+      out_buf_map[c_out.buf.uid] = o_idx
+
+  # Separate live buffers vs live scalars.
+  live_bufs: list[Var] = []
+  live_scalars: list[Var] = []
+  for uid in sorted(need_from_fwd):
+    v = need_from_fwd[uid]
+    if isinstance(v.type, BufType):
+      if uid not in top_allocs:
+        # Allocated inside a nested loop/branch or non-Alloc producer -> fall back safely.
+        return None
+      # Verify the buffer is owned by fn_scope (not freed early by a nested ReleaseScope).
+      if not any(ov.uid == uid for ov in orig_owned):
+        return None
+      live_bufs.append(v)
+    else:
+      live_scalars.append(v)
+
+  # Any live buffer that overlaps with a non-full-contiguous output buffer falls back safely
+  # (avoids duplicate address promotion on CUDA native output handoff).
+  out_all_buf_uids = {c_out.buf.uid for c_out in concrete_outs}
+  for bv in live_bufs:
+    if bv.uid in out_all_buf_uids and bv.uid not in out_buf_map:
+      return None
+
+  # Partition live scalars into hoistable pure scalar chains (recomputed from primal_params) vs saved_scalars.
+  pure_hoist: dict[int, tuple[int, Assign]] = {}
+  saved_scalars: list[Var] = []
+
+  def try_hoist(v: Var, visiting: set[int]) -> bool:
+    if v.uid in primal_param_uids or v.uid in pure_hoist:
+      return True
+    if v.uid in visiting:
+      return False
+    entry = top_assigns.get(v.uid)
+    if entry is None or entry[0] < 0:
+      return False
+    order_i, st = entry
+    if not _is_pure_scalar_expr(st.value):
+      return False
+    visiting.add(v.uid)
+    deps: dict[int, Var] = {}
+    _collect_expr_vars(st.value, deps)
+    ok = all(try_hoist(dv, visiting) for dv in deps.values())
+    visiting.discard(v.uid)
+    if ok:
+      pure_hoist[v.uid] = (order_i, st)
+    return ok
+
+  for sv in live_scalars:
+    if not try_hoist(sv, set()):
+      saved_scalars.append(sv)
+
+  # Build fwd_ir: returns (outputs, *saved_bufs, *saved_scalars).
+  fwd_body = list(el.entry_block) + list(fwd_raw)
+  fwd_results: list = []
+  out_res_specs: list = []
+  for c_out in concrete_outs:
+    fwd_body.append(Incref(c_out.buf))
+    fwd_results.append(ArrayResult(c_out.buf, c_out.offset, c_out.shape, c_out.strides, c_out.elt))
+    out_res_specs.append(("a", c_out.elt, c_out.rank))
+
+  res_sources: list[tuple[str, int]] = []
+  saved_buf_params: list[ArrayParam] = []
+  saved_buf_specs: list = []
+  res_idx = 0
+  for bi, bv in enumerate(live_bufs):
+    alloc = top_allocs[bv.uid]
+    if bv.uid in out_buf_map:
+      # Reuse output tensor directly instead of returning the same buffer twice!
+      res_sources.append(("out", out_buf_map[bv.uid]))
+      c_out = concrete_outs[out_buf_map[bv.uid]]
+      rb_off = Var(f"res{bi}_off", I)
+      rb_shape = tuple(Var(f"res{bi}_n{k}", I) for k in range(c_out.rank))
+      saved_buf_params.append(ArrayParam(bv, rb_off, rb_shape, None))
+    else:
+      res_sources.append(("res", res_idx))
+      res_idx += 1
+      fwd_body.append(Incref(bv))
+      fwd_results.append(ArrayResult(bv, ZERO, (alloc.count,), (ONE,), bv.type.elt))
+      saved_buf_specs.append(("a", bv.type.elt, 1))
+      rb_off = Var(f"res{bi}_off", I)
+      rb_n = Var(f"res{bi}_n0", I)
+      saved_buf_params.append(ArrayParam(bv, rb_off, (rb_n,), None))
+
+  saved_scalar_specs: list = []
+  for sv in saved_scalars:
+    fwd_results.append(sv)
+    saved_scalar_specs.append(("s", sv.type))
+
+  out_spec_tuple = ("t", *out_res_specs) if multiple else out_res_specs[0]
+  fwd_result_spec = ("t", out_spec_tuple, ("t", *saved_buf_specs), ("t", *saved_scalar_specs))
+
+  # Partition scope ownership cleanly between fwd_ir and bwd_ir.
+  fwd_alloc_uids = _collect_alloc_buf_uids(fwd_body)
+  bwd_alloc_uids = _collect_alloc_buf_uids(bwd_body)
+  fwd_scope = el.fn_scope
+  fwd_scope.owned = [v for v in orig_owned if v.uid in fwd_alloc_uids]
+
+  bwd_scope = Scope("fn")
+  bwd_scope.owned = [v for v in orig_owned if v.uid in bwd_alloc_uids]
+  _rebind_fn_scope(bwd_body, fwd_scope, bwd_scope)
+
+  hoisted_assigns = [Assign(st.var, st.value) for _, st in sorted(pure_hoist.values(), key=lambda x: x[0])]
+  bwd_full_body = hoisted_assigns + bwd_body
+  bwd_params = [_copy_param(p) for p in primal_params] + saved_buf_params + list(saved_scalars) + ct_params
+
+  fwd_fn = Function(
+    _sanitize(primal.__name__) + "_vjp_fwd",
+    primal_params,
+    fwd_body,
+    fwd_results,
+    fwd_scope,
+    src.location(),
+    dim_facts=dict(el.dim_facts),
+    dim_samples=dict(el.dim_samples),
+  )
+  bwd_fn = Function(
+    _sanitize(primal.__name__) + "_vjp_bwd",
+    bwd_params,
+    bwd_full_body,
+    bwd_results,
+    bwd_scope,
+    src.location(),
+    dim_facts=dict(el.dim_facts),
+    dim_samples=dict(el.dim_samples),
+  )
+
+  fwd_elab = Elaborated(fwd_fn, fwd_result_spec, list(el.implicits), False)
+  bwd_elab = Elaborated(bwd_fn, grad_spec, [], False)
+  meta = (
+    multiple,
+    len(concrete_outs),
+    tuple(res_sources),
+    res_idx,
+    len(saved_scalars),
+    tuple(ct_out_indices),
+    tuple(ct_dtypes),
+    cur_static,
+    keys,
+  )
+  return fwd_elab, bwd_elab, meta
+
+
+def compile_split_vjp(
+  forward_jit: _api.jit,
+  arrays: tuple,
+  backend_name: str,
+) -> tuple[SplitVJP, list] | None:
+  """Compile a residual-saving ``(fwd_spec, bwd_spec)`` pair for ``forward_jit(*arrays)``.
+
+  Returns ``(SplitVJP, passed_leaves)`` on success, or ``None`` if the function
+  uses constructs requiring fallback to the joint VJP.
+  """
+  primal = forward_jit.fn
+  names, values = forward_jit._bind(arrays, {})
+  leaves: list = []
+  fixups: list = []
+  try:
+    arg_keys = tuple(_sig.classify(v, leaves, fixups) for v in values)
+    fn_key = _sig.classify(primal, leaves, fixups)
+  except _sig.Unsupported:
+    return None
+  if fixups:
+    return None
+  cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+  backend = _api._backend_for_leaves(backend_name or forward_jit.backend or _api.config.backend, leaves)
+  torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in leaves if isinstance(v, _api.DeviceArray))
+  options = forward_jit._build_options(backend)
+  options_bwd = forward_jit._build_options(backend)
+  if sum(isinstance(v, (object,)) and hasattr(v, "shape") for v in leaves) > 1 and _api._disjoint_arrays(leaves):
+    options.disjoint_inputs = False
+
+  built = _elaborate_split(primal, names, arg_keys, cell_keys, leaves, options, frozenset())
+  if built is None:
+    return None
+  fwd_elab, bwd_elab, meta = built
+  multiple, n_outputs, res_sources, n_saved_bufs, n_saved_scalars, ct_out_indices, ct_dtypes, _static, keys = meta
+
+  try:
+    _pipeline.run(fwd_elab.function, options)
+    _pipeline.run(bwd_elab.function, options_bwd)
+    fwd_mod = backend.build(fwd_elab.function, options.target)
+    bwd_mod = backend.build(bwd_elab.function, options_bwd.target)
+  except Exception:  # noqa: BLE001 - fall back cleanly to joint VJP on any split-pipeline edge case
+    return None
+
+  fwd_spec = _api.Specialization(primal.__name__ + "_fwd", keys, fwd_elab, fwd_mod, backend, None)
+  fwd_spec.torch_cuda = torch_cuda
+  bwd_spec = _api.Specialization(primal.__name__ + "_bwd", ((), ()), bwd_elab, bwd_mod, backend, None)
+  bwd_spec.torch_cuda = torch_cuda
+
+  passed = forward_jit._match(fwd_spec, leaves, [])
+  if passed is None:
+    return None
+  split = SplitVJP(
+    fwd_spec=fwd_spec,
+    bwd_spec=bwd_spec,
+    multiple=multiple,
+    n_outputs=n_outputs,
+    res_sources=res_sources,
+    n_saved_bufs=n_saved_bufs,
+    n_saved_scalars=n_saved_scalars,
+    ct_out_indices=ct_out_indices,
+    ct_dtypes=ct_dtypes,
+  )
+  return split, passed
