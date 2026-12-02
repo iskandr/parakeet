@@ -5297,7 +5297,7 @@
 <!-- end measurements -->
 
 <h2 id="linear-cross-entropy">5. Linear cross-entropy<a class="headerlink" href="#linear-cross-entropy" title="Permanent link">&para;</a></h2>
-<p>The loss combines a linear projection, log-sum-exp reduction and target-class lookup. A dense float32 logit matrix at this shape occupies 4.3 GB. The mapped form tiles its private row workspace on CUDA and checks the gathered class indices inside each tile. In the v1.28.4 measurement this form launched 625 kernels for the published A100 shape.</p>
+<p>The loss combines a linear projection, log-sum-exp reduction and target-class lookup. A dense float32 logit matrix at this shape occupies 4.3 GB. The mapped form tiles its private row workspace on CUDA and checks the gathered class indices inside each tile.</p>
 <p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.41.1/examples/algebraic_gallery.py#L617"><code>cross_entropy_numpy</code> / <code>helpers</code> / <code>par</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.41.1/benchmarks/release_comparison.py#L534"><code>benchmarks/release_comparison.py</code></a></p>
 <!-- measurements cce -->
 
@@ -5973,7 +5973,7 @@
 <!-- end measurements -->
 
 <h2 id="lorenz-63-rk4-chaotic-ode-ensemble">9. Lorenz-63 RK4 chaotic ODE ensemble<a class="headerlink" href="#lorenz-63-rk4-chaotic-ode-ensemble" title="Permanent link">&para;</a></h2>
-<p>This benchmark integrates 2 million trajectories for 500 fourth-order Runge–Kutta steps. Parakeet moves the time loop inside the independent trajectory map so each lane carries its own state in registers. In v1.28.2, the NumPy expression and explicit parallel loop finished within 1% of each other on both machines.</p>
+<p>This benchmark integrates 2 million trajectories for 500 fourth-order Runge–Kutta steps. Parakeet moves the time loop inside the independent trajectory map so each lane carries its own state in registers, so the NumPy expression and explicit parallel loop compile to virtually identical kernels on both devices.</p>
 <p><em>Source:</em> Parakeet <a href="https://github.com/iskandr/parakeet/blob/v1.41.1/examples/diverse_algorithms.py#L548"><code>lorenz_rk4_par</code> / <code>lorenz_rk4_numpy</code></a> · Comparators <a href="https://github.com/iskandr/parakeet/blob/v1.41.1/benchmarks/diverse_suite.py#L1011"><code>bench_lorenz</code></a></p>
 <!-- measurements lorenz -->
 
