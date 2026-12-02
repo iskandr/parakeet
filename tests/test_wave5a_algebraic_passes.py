@@ -317,30 +317,31 @@ def test_fusion_two_pass_to_one_pass_monoids():
   w = rng.uniform(0.1, 2.0, size=256).astype(np.float64)
 
   cases = [
-    (lse_2pass, (x,), float(np.logaddexp.reduce(x))),
-    (weighted_lse, (x, w), float(np.max(x) + np.log(np.sum(w * np.exp(x - np.max(x)))))),
-    (softmin_2pass, (x,), float(np.min(x) - np.log(np.sum(np.exp(np.min(x) - x))))),
-    (var_2pass, (x,), float(np.var(x))),
-    (np_var_1d, (x,), float(np.var(x))),
-    (lp_norm_2, (x,), float(np.linalg.norm(x, ord=2))),
-    (lp_norm_3, (x,), float(np.linalg.norm(x, ord=3))),
+    (lse_2pass, (x,), float(np.logaddexp.reduce(x)), False),
+    (weighted_lse, (x, w), float(np.max(x) + np.log(np.sum(w * np.exp(x - np.max(x))))), True),
+    (softmin_2pass, (x,), float(np.min(x) - np.log(np.sum(np.exp(np.min(x) - x)))), False),
+    (var_2pass, (x,), float(np.var(x)), False),
+    (np_var_1d, (x,), float(np.var(x)), False),
+    (lp_norm_2, (x,), float(np.linalg.norm(x, ord=2)), False),
+    (lp_norm_3, (x,), float(np.linalg.norm(x, ord=3)), False),
   ]
 
-  for jfn, args, ref in cases:
-    n_reds, has_carry = _inspect_pass(
-      jfn,
-      args,
-      "sibling fusion",
-      lambda fn: (
-        sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
-        any(f.carries for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce) for f in s.folds),
-      ),
-    )
-    assert n_reds == 1, f"{jfn.fn.__name__} expected 1 fused IndexReduce, got {n_reds}"
-    assert has_carry, f"{jfn.fn.__name__} did not emit coupled Fold+Carry"
-    with par.options(verify=True):
-      got = jfn(*args)
-    np.testing.assert_allclose(got, ref, rtol=1e-9, atol=1e-9)
+  for jfn, args, ref, needs_fast_math in cases:
+    with par.options(fast_math=needs_fast_math):
+      n_reds, has_carry = _inspect_pass(
+        jfn,
+        args,
+        "sibling fusion",
+        lambda fn: (
+          sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+          any(f.carries for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce) for f in s.folds),
+        ),
+      )
+      assert n_reds == 1, f"{jfn.fn.__name__} expected 1 fused IndexReduce, got {n_reds}"
+      assert has_carry, f"{jfn.fn.__name__} did not emit coupled Fold+Carry"
+      with par.options(verify=True, fast_math=needs_fast_math):
+        got = jfn(*args)
+      np.testing.assert_allclose(got, ref, rtol=1e-9, atol=1e-9)
 
 
 def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
@@ -393,23 +394,75 @@ def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
     assert np.isnan(lp_norm_abs(x_inf))
     np.testing.assert_allclose(lp_norm_abs(x_mixed_zero), 3.0, rtol=1e-12)
 
-  # Weighted Lp-norm preserves IEEE NaN from w * 0.0 (w in {nan, inf, -inf}) across scalar & parallel chunks
+  # Issue #260 regression 1: signed integer square / abs wraparound must NOT be treated as provably nonnegative
+  @par.jit
+  def squared_int(x):
+    a = (x * x).astype(np.float64)
+    return np.sum((a / np.max(a)) ** 2)
+
+  @par.jit
+  def abs_int32(x):
+    a = np.abs(x).astype(np.float64)
+    return np.sum((a / np.max(a)) ** 2)
+
+  i_wrap = np.array([50000, 0, 1], dtype=np.int32)
+  i_min = np.array([np.int32(-2147483648), 0, 1], dtype=np.int32)
+  with par.options(verify=True):
+    n_reds_sqint = _inspect_pass(
+      squared_int,
+      (i_wrap,),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_sqint == 2, "signed int32 x*x wraps negative and must not fuse as nonnegative Lp"
+    np.testing.assert_allclose(squared_int(i_wrap), squared_int.fn(i_wrap), rtol=1e-12, atol=1e-12)
+
+    n_reds_absint = _inspect_pass(
+      abs_int32,
+      (i_min,),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_absint == 2, "signed int32 abs(INT32_MIN) wraps negative and must not fuse as nonnegative Lp"
+    np.testing.assert_allclose(abs_int32(i_min), abs_int32.fn(i_min), rtol=1e-12, atol=1e-12)
+
+  # Issue #260 regression 2: unrestricted weighted Lp must NOT overflow at local max under default fast_math=False
+  x_ovf = np.array([1.0, 1.0, 2.0], dtype=np.float64)
+  w_ovf = np.array([1e308, 1e308, 1.0], dtype=np.float64)
+  with par.options(verify=True, fast_math=False):
+    n_reds_wlp_default = _inspect_pass(
+      weighted_lp,
+      (x_ovf, w_ovf),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_wlp_default == 2
+    got_ovf = weighted_lp(x_ovf, w_ovf)
+    ref_ovf = weighted_lp.fn(x_ovf, w_ovf)
+    assert np.isfinite(got_ovf)
+    np.testing.assert_allclose(got_ovf, ref_ovf, rtol=1e-12)
+
+  # Weighted Lp-norm: fuses to 1 pass under fast_math=True on finite inputs, and under default
+  # fast_math=False preserves IEEE NaN from w * 0.0 (w in {nan, inf, -inf}) across scalar & parallel chunks.
   x_z1 = np.array([0.0, 1.0], dtype=np.float64)
   w_fin = np.array([3.5, 2.0], dtype=np.float64)
-  n_reds_wlp = _inspect_pass(
-    weighted_lp,
-    (x_z1, w_fin),
-    "sibling fusion",
-    lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
-  )
-  assert n_reds_wlp == 1
-
   rng = np.random.default_rng(2026)
   x_long_z = np.concatenate([np.zeros(1024, dtype=np.float64), rng.uniform(0.5, 2.0, size=1024)])
   w_long_fin = rng.uniform(0.5, 2.0, size=2048).astype(np.float64)
   ref_long_fin = float(np.sum(w_long_fin * ((np.abs(x_long_z) / np.max(np.abs(x_long_z))) ** 2)))
 
-  with par.options(verify=True):
+  with par.options(verify=True, fast_math=True):
+    n_reds_wlp = _inspect_pass(
+      weighted_lp,
+      (x_z1, w_fin),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_wlp == 1
+    np.testing.assert_allclose(weighted_lp(x_z1, w_fin), 2.0, rtol=1e-12)
+    np.testing.assert_allclose(weighted_lp(x_long_z, w_long_fin), ref_long_fin, rtol=1e-10, atol=1e-10)
+
+  with par.options(verify=True, fast_math=False):
     np.testing.assert_allclose(weighted_lp(x_z1, w_fin), 2.0, rtol=1e-12)
     np.testing.assert_allclose(weighted_lp(x_long_z, w_long_fin), ref_long_fin, rtol=1e-10, atol=1e-10)
     for bad_w in (np.nan, np.inf, -np.inf):
@@ -452,16 +505,25 @@ def test_fusion_lse_and_softmin_masked_inf_scalar_and_parallel():
   ref_wlse_long = float(m_ref_long + np.log(np.sum(w_long * np.exp(x_long_masked - m_ref_long))))
   ref_ulse_long = float(m_ref_long + np.log(np.sum(np.exp(x_long_masked - m_ref_long))))
 
-  with par.options(verify=True):
-    # Scalar small inputs
+  # Weighted LSE under default fast_math=False (exact IEEE masked -inf & large-weight overflow safety)
+  with par.options(verify=True, fast_math=False):
     np.testing.assert_allclose(weighted_lse(x_masked, w_small), 0.0, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(unweighted_lse(x_masked), 0.0, rtol=1e-12, atol=1e-12)
     assert np.isnan(weighted_lse(x_all_neginf, w_small))
-    assert np.isnan(unweighted_lse(x_all_neginf))
-    # Parallel chunked inputs
     np.testing.assert_allclose(weighted_lse(x_long_masked, w_long), ref_wlse_long, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(unweighted_lse(x_long_masked), ref_ulse_long, rtol=1e-10, atol=1e-10)
     assert np.isnan(weighted_lse(x_long_all_neginf, w_long))
+
+    x_wlse_ovf = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    w_wlse_ovf = np.array([1e308, 1e308, 1.0], dtype=np.float64)
+    got_wlse_ovf = weighted_lse(x_wlse_ovf, w_wlse_ovf)
+    ref_wlse_ovf = float(np.max(x_wlse_ovf) + np.log(np.sum(w_wlse_ovf * np.exp(x_wlse_ovf - np.max(x_wlse_ovf)))))
+    assert np.isfinite(got_wlse_ovf)
+    np.testing.assert_allclose(got_wlse_ovf, ref_wlse_ovf, rtol=1e-12)
+
+  with par.options(verify=True):
+    # Unweighted LSE (always fused)
+    np.testing.assert_allclose(unweighted_lse(x_masked), 0.0, rtol=1e-12, atol=1e-12)
+    assert np.isnan(unweighted_lse(x_all_neginf))
+    np.testing.assert_allclose(unweighted_lse(x_long_masked), ref_ulse_long, rtol=1e-10, atol=1e-10)
     assert np.isnan(unweighted_lse(x_long_all_neginf))
     # Softmin dual with +inf masked prefix (scalar & parallel)
     x_posinf_masked = np.array([np.inf, np.inf, 0.0], dtype=np.float64)

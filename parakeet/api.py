@@ -1366,8 +1366,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       elaborated._operators_thunk = None
       print(elaborated.operators)
     trace = (lambda name, fn: print(f"--- after {name} ---\n{fmt_function(fn)}")) if config.print_ir else None
-    timings: dict[str, float] = {}
-    pipeline.run(elaborated.function, options, trace, timings=timings)
+    pipeline.run(elaborated.function, options, trace)
+    timings = getattr(elaborated.function, "_compile_timings", None) or {}
     t_pipe = time.perf_counter()
     module = backend.build(elaborated.function, options.target)
     t_build = time.perf_counter()
