@@ -1446,6 +1446,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1411" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.41.1
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1410" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3024,6 +3035,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1411" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.41.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1410" class="md-nav__link">
@@ -4632,6 +4654,10 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1411">1.41.1<a class="headerlink" href="#1411" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Fix <code>warp_reduce</code> <code>pk_K</code> use-before-definition when loop-lifted <code>k_dim</code> is defined in <code>stage[0].before</code>:</strong> Emits <code>stage[0].before</code> before evaluating <code>k_dim</code> and empty-reduction checks in both CUDA C++ (<code>tiled_gpu.py</code>) and Direct PTX (<code>ptx.py</code>), fixing <code>nbody_4096</code> (<code>par.parfor</code>) CUDA compilation caught during live A100 benchmarking.</li>
+</ul>
 <h2 id="1410">1.41.0<a class="headerlink" href="#1410" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>General symbolic homomorphisms, custom pairwise distributivity &amp; multi-tensor GVE pushdown (#247, #244):</strong> Adds <code>HomomorphismLaw</code>, <code>infer_homomorphism_ir</code>, and <code>infer_general_distributivity_ir</code> to symbolically prove cross-monoid homomorphisms (<code>exp: (+)-&gt;(*)</code>, <code>neg: (min)&lt;-&gt;(max)</code>, <code>not: (or)&lt;-&gt;(and)</code>, <code>1/y: (*)-&gt;(*)</code>) and arbitrary pure pairwise distributivity with zero hardcoded operator lists; unifies cross-statement multi-tensor pushdown over arbitrary ranks/combiners (including mixed-rank custom <code>logaddexp</code>, tropical, bottleneck, and Boolean semirings) into <code>index_network</code> GVE; lowers custom <code>par.reduce(fn, arr, axis=k)</code> to <code>IndexMap(IndexReduce)</code> and hoists loop-invariant <code>Check</code>s so default <code>bounds_check=True</code> participates in GVE.</li>
