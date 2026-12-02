@@ -887,6 +887,15 @@ def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
             reads.add(x.buf.uid)
           elif isinstance(x, Var) and isinstance(x.type, ir.BufType):
             reads.add(x.uid)
+    elif isinstance(s, ir.CallSub):
+      for v in s.outs:
+        if isinstance(v.type, ir.BufType):
+          writes.add(v.uid)
+      for a in s.args:
+        for x in ir.walk_expr(a):
+          if isinstance(x, Var) and isinstance(x.type, ir.BufType):
+            reads.add(x.uid)
+            writes.add(x.uid)
     else:
       for e in ir.stmt_exprs(s):
         for x in ir.walk_expr(e):
@@ -964,6 +973,19 @@ class BufferInfo:
         continue
       elif isinstance(s, ir.Incref) and isinstance(s.buf, Var):
         info.escapes.add(s.buf.uid)
+      elif isinstance(s, ir.CallSub):
+        for v in s.outs:
+          if isinstance(v.type, ir.BufType):
+            info.local_allocs.add(v.uid)
+            info.root_alloc[v.uid] = v.uid
+            info.store_counts[v.uid] = info.store_counts.get(v.uid, 0) + 1
+            info.escapes.add(v.uid)
+        for a in s.args:
+          if isinstance(a, Var) and isinstance(a.type, ir.BufType):
+            info.store_counts[a.uid] = info.store_counts.get(a.uid, 0) + 1
+            info.escapes.add(a.uid)
+        note_expr(s.args)
+        continue
       note_expr(ir.stmt_exprs(s))
 
     for r in fn.results:

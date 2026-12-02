@@ -293,6 +293,8 @@ class CFamilyEmitter:
         self.release(v, out, pad)
     elif isinstance(s, ir.ParLoop):
       self.par_loop(s, out, indent)
+    elif isinstance(s, ir.CallSub):
+      self.call_sub(s, out, pad)
     else:
       raise InternalError(f"cannot emit statement {s!r}")
 

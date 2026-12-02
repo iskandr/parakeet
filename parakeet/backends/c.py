@@ -44,10 +44,14 @@ class HostEmitter(CFamilyEmitter):
     self.label_used = False
     self.stack_bufs: dict[int, int] = {
       t.var.uid: int(t.count.value)
-      for t in ir.walk_stmts(fn.body)
+      for blk in (fn.body, *(sub.body for sub in fn.subfunctions))
+      for t in ir.walk_stmts(blk)
       if isinstance(t, ir.Alloc) and t.stack and isinstance(t.count, ir.Const)
     }
     self.dev_only_bufs: dict[int, int] = {}
+    self._sub_dev_slots: list[dict[int, int]] = []
+    self._total_dev_slots: int = 0
+    self._in_subfunction: bool = False
     self.graph_safe: bool = False
 
   # ---- statements ----------------------------------------------------------
@@ -92,9 +96,11 @@ class HostEmitter(CFamilyEmitter):
     self.label_used = True
     slot_id = self.dev_only_bufs.get(s.var.uid)
     if slot_id is not None and not self.nesting:
-      out.append(f"{pad}if (rt->device) {{")
+      cond = "rt->device && pk_slot_base >= 0" if self._in_subfunction else "rt->device"
+      slot_expr = f"pk_slot_base + {slot_id}" if self._in_subfunction else str(slot_id)
+      out.append(f"{pad}if ({cond}) {{")
       out.append(
-        f"{pad}  if (PK_UNLIKELY(!pk_alloc_dev_slot(rt, &{name}_s, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_id}))) goto {self.fail_label};"
+        f"{pad}  if (PK_UNLIKELY(!pk_alloc_dev_slot(rt, &{name}_s, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_expr}))) goto {self.fail_label};"
       )
       out.append(f"{pad}  {name} = &{name}_s; {name}_d = NULL;")
       out.append(f"{pad}}} else {{")
@@ -152,7 +158,10 @@ class HostEmitter(CFamilyEmitter):
     # syncs only the specific buffers it reads/writes (keeping all other live
     # tensors resident on the GPU).
     if (
-      self.device is not None and not self.nesting and not self._host_sync_suppressed and not isinstance(s, ir.ParLoop)
+      self.device is not None
+      and not self.nesting
+      and not self._host_sync_suppressed
+      and not isinstance(s, (ir.ParLoop, ir.CallSub))
     ):
       pad = "  " * indent
       if isinstance(s, (ir.ForRange, ir.While)):
@@ -563,59 +572,93 @@ class HostEmitter(CFamilyEmitter):
             return True
       return False
 
-    self.graph_safe = not _has_unsafe_ctrl(fn.body)
+    self.graph_safe = not _has_unsafe_ctrl(fn.body) and all(not _has_unsafe_ctrl(sub.body) for sub in fn.subfunctions)
 
     dev_name = getattr(getattr(self.device, "device", None), "name", None) or getattr(self.device, "name", None)
     if self.device is None or dev_name != "cuda":
       return
-    # Exclude buffers that escape, are copied, or are touched directly on host outside ParLoop
-    excluded: set[int] = set()
-    for r in fn.results:
-      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
-        excluded.add(r.buf.uid)
-      elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
-        excluded.add(r.uid)
+
+    def _collect_excluded(target_fn: ir.Function) -> set[int]:
+      excl: set[int] = set()
+      for r in target_fn.results:
+        if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+          excl.add(r.buf.uid)
+        elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+          excl.add(r.uid)
+      for s in ir.walk_stmts(target_fn.body):
+        if isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
+          excl.add(s.buf.uid)
+        elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+          excl.add(s.var.uid)
+          if isinstance(s.value, ir.Var):
+            excl.add(s.value.uid)
+
+      def _mark_host_touches(stmts: list[ir.Stmt]) -> None:
+        for st in stmts:
+          if isinstance(st, ir.ParLoop):
+            if not self.device.eligible(st):
+              for sub_s in ir.walk_stmts(st.body):
+                if isinstance(sub_s, ir.Store):
+                  excl.add(sub_s.buf.uid)
+                for e in ir.stmt_exprs(sub_s):
+                  for x in ir.walk_expr(e):
+                    if isinstance(x, ir.Load):
+                      excl.add(x.buf.uid)
+                    elif isinstance(x, ir.Var) and isinstance(x.type, BufType):
+                      excl.add(x.uid)
+            continue
+          if isinstance(st, ir.CallSub):
+            continue
+          if isinstance(st, ir.Store):
+            excl.add(st.buf.uid)
+          for e in ir.stmt_exprs(st):
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Load):
+                excl.add(x.buf.uid)
+              elif isinstance(x, ir.RtCall) and not x.pure:
+                for a in x.args:
+                  if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                    excl.add(a.uid)
+          if isinstance(st, ir.If):
+            _mark_host_touches(st.then)
+            _mark_host_touches(st.orelse)
+          elif isinstance(st, (ir.ForRange, ir.While)):
+            _mark_host_touches(st.body)
+
+      _mark_host_touches(target_fn.body)
+      return excl
+
+    # Analyze each subfunction's host-touched params and local non-escaping dev-only slots
+    sub_param_host_touched: list[set[int]] = []
+    self._sub_dev_slots = []
+    for sub in fn.subfunctions:
+      sub_excl = _collect_excluded(sub)
+      touched_idx = {i for i, p in enumerate(sub.params) if isinstance(p, ir.Var) and p.uid in sub_excl}
+      sub_param_host_touched.append(touched_idx)
+      sub_seen: dict[int, int] = {}
+      for s in ir.walk_stmts(sub.body):
+        if isinstance(s, ir.Alloc):
+          sub_seen[s.var.uid] = sub_seen.get(s.var.uid, 0) + 1
+      local_slots: dict[int, int] = {}
+      lslot = 0
+      for st in sub.body:
+        if (
+          isinstance(st, ir.Alloc) and not st.stack and st.var.uid not in sub_excl and sub_seen.get(st.var.uid, 0) == 1
+        ):
+          local_slots[st.var.uid] = lslot
+          lslot += 1
+      self._sub_dev_slots.append(local_slots)
+
+    # Exclude caller buffers that escape, are host-touched directly, or passed to a host-touched subfunction param
+    excluded = _collect_excluded(fn)
     for s in ir.walk_stmts(fn.body):
-      if isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
-        excluded.add(s.buf.uid)
-      elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
-        excluded.add(s.var.uid)
-        if isinstance(s.value, ir.Var):
-          excluded.add(s.value.uid)
+      if isinstance(s, ir.CallSub):
+        touched = sub_param_host_touched[s.sub_idx]
+        for i, a in enumerate(s.args):
+          if i in touched and isinstance(a, ir.Var) and isinstance(a.type, BufType):
+            excluded.add(a.uid)
 
-    def _mark_host_touches(stmts: list[ir.Stmt]) -> None:
-      for st in stmts:
-        if isinstance(st, ir.ParLoop):
-          if not self.device.eligible(st):
-            for sub in ir.walk_stmts(st.body):
-              if isinstance(sub, ir.Store):
-                excluded.add(sub.buf.uid)
-              for e in ir.stmt_exprs(sub):
-                for x in ir.walk_expr(e):
-                  if isinstance(x, ir.Load):
-                    excluded.add(x.buf.uid)
-                  elif isinstance(x, ir.Var) and isinstance(x.type, BufType):
-                    excluded.add(x.uid)
-          continue
-        if isinstance(st, ir.Store):
-          excluded.add(st.buf.uid)
-        for e in ir.stmt_exprs(st):
-          for x in ir.walk_expr(e):
-            if isinstance(x, ir.Load):
-              excluded.add(x.buf.uid)
-            elif isinstance(x, ir.RtCall) and not x.pure:
-              for a in x.args:
-                if isinstance(a, ir.Var) and isinstance(a.type, BufType):
-                  excluded.add(a.uid)
-        if isinstance(st, ir.If):
-          _mark_host_touches(st.then)
-          _mark_host_touches(st.orelse)
-        elif isinstance(st, (ir.ForRange, ir.While)):
-          _mark_host_touches(st.body)
-
-    _mark_host_touches(fn.body)
-
-    # Assign contiguous slot IDs (0..N-1) to eligible single-execution Alloc statements (outside loops)
+    # Assign contiguous slot IDs (0..N-1) to eligible single-execution Alloc statements and CallSub sites
     slot = 0
     seen_alloc: dict[int, int] = {}
     for s in ir.walk_stmts(fn.body):
@@ -629,20 +672,106 @@ class HostEmitter(CFamilyEmitter):
           if not st.stack and st.var.uid not in excluded and seen_alloc.get(st.var.uid, 0) == 1 and slot < 2048:
             self.dev_only_bufs[st.var.uid] = slot
             slot += 1
+        elif isinstance(st, ir.CallSub):
+          n_local = len(self._sub_dev_slots[st.sub_idx])
+          if n_local > 0 and slot + n_local <= 2048:
+            st.slot_base = slot
+            slot += n_local
+          else:
+            st.slot_base = -1
         elif isinstance(st, ir.If):
           _collect_dev_allocs(st.then)
           _collect_dev_allocs(st.orelse)
 
     _collect_dev_allocs(fn.body)
+    self._total_dev_slots = slot
+
+  def call_sub(self, s: ir.CallSub, out: list[str], pad: str) -> None:
+    self.label_used = True
+    args = ["rt", str(s.slot_base)]
+    for a in s.args:
+      args.append(self.expr(a))
+    for v in s.outs:
+      args.append(f"&{v.name}")
+    out.append(f"{pad}if (PK_UNLIKELY(pk_sub_{s.sub_idx}({', '.join(args)}))) goto {self.fail_label};")
+    for v in s.outs:
+      if isinstance(v.type, BufType):
+        ct = self.ctype(v.type.elt)
+        out.append(f"{pad}{v.name}_d = ({ct}*)({v.name} ? {v.name}->data : NULL);")
+
+  def _emit_subfunction(self, sub_idx: int, sub: ir.Function) -> None:
+    saved_fail = self.fail_label
+    saved_in_sub = self._in_subfunction
+    saved_dev = self.dev_only_bufs
+    self.fail_label = f"pk_fail_sub_{sub_idx}"
+    self._in_subfunction = True
+    self.dev_only_bufs = self._sub_dev_slots[sub_idx] if sub_idx < len(self._sub_dev_slots) else {}
+    try:
+      sig_params = ["pk_call* rt", "int32_t pk_slot_base"]
+      param_uids: set[int] = set()
+      head: list[str] = []
+      for p in sub.params:
+        assert isinstance(p, ir.Var)
+        param_uids.add(p.uid)
+        if isinstance(p.type, BufType):
+          ct = self.ctype(p.type.elt)
+          sig_params.append(f"pk_buf* {p.name}")
+          head.append(f"  {ct}* {p.name}_d = ({ct}*)({p.name} ? {p.name}->data : NULL);")
+        else:
+          sig_params.append(f"{self.ctype(p.type)} {p.name}")
+      for k, r in enumerate(sub.results):
+        assert isinstance(r, ir.Var)
+        if isinstance(r.type, BufType):
+          sig_params.append(f"pk_buf** pk_out_{k}")
+        else:
+          sig_params.append(f"{self.ctype(r.type)}* pk_out_{k}")
+
+      for uid, v in sorted(defined_vars(sub.body).items()):
+        if uid not in param_uids:
+          self.declare(v, head)
+
+      body: list[str] = []
+      self.block(sub.body, body, 1)
+
+      tail: list[str] = []
+      tail.append(f"  if (PK_UNLIKELY(rt->err_code)) goto {self.fail_label};")
+      for k, r in enumerate(sub.results):
+        assert isinstance(r, ir.Var)
+        tail.append(f"  *pk_out_{k} = {r.name};")
+      for v in sub.scope.owned:
+        self.release(v, tail, "  ")
+      tail.append("  return 0;")
+      tail.append(f"{self.fail_label}:")
+      for v in owned_vars(sub.body, sub.scope):
+        self.release(v, tail, "  ")
+      tail.append("  return 1;")
+
+      fn_src = [
+        f"static int32_t pk_sub_{sub_idx}({', '.join(sig_params)}) {{",
+        "  (void)pk_slot_base;",
+        *head,
+        *body,
+        *tail,
+        "}",
+      ]
+      self.functions.append("\n".join(fn_src))
+    finally:
+      self.fail_label = saved_fail
+      self._in_subfunction = saved_in_sub
+      self.dev_only_bufs = saved_dev
 
   def module(self) -> str:
     fn = self.fn
     self._analyze_device_temps()
     # which nchunks variables belong to which loop (for heavy / device hints)
-    for s in ir.walk_stmts(fn.body):
-      if isinstance(s, ir.ParLoop) and isinstance(s.nchunks, ir.Var):
-        on_device = self.device is not None and self.device.eligible(s)
-        self.loop_info[s.nchunks.uid] = (s.heavy, on_device)
+    for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
+      for s in ir.walk_stmts(blk):
+        if isinstance(s, ir.ParLoop) and isinstance(s.nchunks, ir.Var):
+          on_device = self.device is not None and self.device.eligible(s)
+          self.loop_info[s.nchunks.uid] = (s.heavy, on_device)
+
+    for sub_idx, sub in enumerate(fn.subfunctions):
+      self._emit_subfunction(sub_idx, sub)
 
     body: list[str] = []
     self.fail_label = "pk_fail_0"
@@ -768,4 +897,4 @@ class CModule:
     self.kernels = emitter.kernels
     self.device = device
     self.graph_safe = emitter.graph_safe
-    self.n_dev_slots = len(emitter.dev_only_bufs)
+    self.n_dev_slots = emitter._total_dev_slots or len(emitter.dev_only_bufs)

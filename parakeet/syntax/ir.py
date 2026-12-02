@@ -742,6 +742,16 @@ class Comment(Stmt):
   text: str
 
 
+@dataclass(eq=False, slots=True)
+class CallSub(Stmt):
+  """Invoke an outlined sub-function ``fn.subfunctions[sub_idx]`` with ``args``, writing ``outs``."""
+
+  sub_idx: int
+  args: tuple[Expr, ...]
+  outs: tuple[Var, ...]
+  slot_base: int = -1
+
+
 # --------------------------------------------------------------------------
 # function-level containers
 # --------------------------------------------------------------------------
@@ -781,6 +791,7 @@ class Function:
   dim_samples: dict[int, int] = field(default_factory=dict)  # planning estimates, never emitted as constants
   order_guards: list = field(default_factory=list)
   dim_guards: set[tuple] = field(default_factory=set)  # relied-upon (leaf_idx, axis, DimInfo) guards
+  subfunctions: list[Function] = field(default_factory=list)
 
   @property
   def disjoint_params(self):
@@ -826,6 +837,8 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     return (s.total, s.nchunks)
   if isinstance(s, Check):
     return (s.cond, *s.args)
+  if isinstance(s, CallSub):
+    return s.args
   if isinstance(s, IndexMap):
     return s.shape
   if isinstance(s, IndexScatter):
@@ -880,6 +893,8 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
     return (s.var,)
   if isinstance(s, Release):
     return (s.var,)
+  if isinstance(s, CallSub):
+    return s.outs
   if isinstance(s, ParLoop):
     return (s.chunk, s.start, s.stop)
   if isinstance(s, IndexMap):
@@ -1088,6 +1103,10 @@ def fmt_block(block: list[Stmt], indent: int = 1) -> list[str]:
         out.append(f"{pad}    {u.buf.name}[{fmt_expr(s.target)}] {u.op}= {fmt_expr(u.value)}{guard}")
     elif isinstance(s, Check):
       out.append(f"{pad}check {fmt_expr(s.cond)}  # else {s.err.exc}: {s.err.fmt}")
+    elif isinstance(s, CallSub):
+      lhs = ", ".join(v.name for v in s.outs)
+      rhs = ", ".join(fmt_expr(a) for a in s.args)
+      out.append(f"{pad}{lhs} = call_sub[{s.sub_idx}]({rhs})" if lhs else f"{pad}call_sub[{s.sub_idx}]({rhs})")
     elif isinstance(s, Comment):
       out.append(f"{pad}# {s.text}")
     else:  # pragma: no cover
@@ -1096,13 +1115,21 @@ def fmt_block(block: list[Stmt], indent: int = 1) -> list[str]:
 
 
 def fmt_function(fn: Function) -> str:
+  lines: list[str] = []
+  for idx, sub in enumerate(fn.subfunctions):
+    sub_params = ", ".join(f"{p.name}: {p.type}" for p in sub.params)
+    lines.append(f"def sub_{idx}({sub_params}):")
+    lines += fmt_block(sub.body)
+    sub_res = ", ".join(fmt_expr(r) for r in sub.results) if sub.results else "None"
+    lines.append(f"    return {sub_res}")
+    lines.append("")
   params = []
   for p in fn.params:
     if isinstance(p, ArrayParam):
       params.append(f"{p.buf.name}: array[{p.buf.type.elt}, {len(p.shape)}d]")
     else:
       params.append(f"{p.name}: {p.type}")
-  lines = [f"def {fn.name}({', '.join(params)}):"]
+  lines.append(f"def {fn.name}({', '.join(params)}):")
   lines += fmt_block(fn.body)
   res = []
   for r in fn.results:

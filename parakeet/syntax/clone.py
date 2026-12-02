@@ -129,6 +129,8 @@ class Cloner:
       return ir.ReleaseScope(self.scope(s.scope))
     if isinstance(s, ir.Check):
       return ir.Check(x(s.cond), s.err, tuple(x(a) for a in s.args))
+    if isinstance(s, ir.CallSub):
+      return ir.CallSub(s.sub_idx, tuple(x(a) for a in s.args), tuple(self.var(v) for v in s.outs), s.slot_base)
     if isinstance(s, ir.ParLoop):
       return ir.ParLoop(
         x(s.total), x(s.nchunks), self.var(s.chunk), self.var(s.start), self.var(s.stop), b(s.body),
