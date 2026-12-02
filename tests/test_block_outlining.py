@@ -60,3 +60,48 @@ def test_algebraic_graph_lifts_outlined_subfunctions():
   leaves = [(f"p_{i}", p, 0) for i, p in enumerate(el.function.params)]
   graph = lift_algebraic_graph(el.function, leaves, {})
   assert any(k.startswith("sub_") for k in graph.nodes)
+
+
+def test_wavefront_distinct_boundaries_get_distinct_outlining_keys():
+  from parakeet.ndtypes import Int64
+  from parakeet.syntax import ir
+  from parakeet.transforms.outline import _canonical_slice
+
+  def _make_wf(boundary_const: int):
+    sc = ir.Scope("loop")
+    n = ir.Var("n", Int64)
+    i, j = ir.Var("i", Int64), ir.Var("j", Int64)
+    p0 = ir.Var("p0", Int64)
+    res = ir.Var("res", Int64)
+    wf = ir.IndexWavefront(
+      shape=(n, n),
+      coords=(i, j),
+      offsets=((1, 0),),
+      predecessors=((p0,),),
+      boundaries=((ir.Const(boundary_const, Int64),),),
+      initial=(ir.Const(0, Int64),),
+      body=[],
+      next_vals=(p0,),
+      results=(res,),
+      scope=sc,
+    )
+    return wf, {i.uid, j.uid, p0.uid, res.uid}, [res]
+
+  wf0, defs0, esc0 = _make_wf(0)
+  wf1, defs1, esc1 = _make_wf(1)
+  k0, _ = _canonical_slice([wf0], defs0, esc0, [])
+  k1, _ = _canonical_slice([wf1], defs1, esc1, [])
+  assert k0 != k1
+
+
+def test_index_network_plan_handles_outlined_subfunction_without_dim_facts():
+  from parakeet.ndtypes import Int64
+  from parakeet.syntax import ir
+  from parakeet.transforms.index_network import _plan
+
+  n = ir.Var("n", Int64)
+  sub = ir.Function(name="sub_0", params=[], body=[], results=[], scope=ir.Scope("fn"))
+  sub.dim_samples[n.uid] = 64
+  # Outlined subfunctions carry dim_samples without dim_facts; _plan must decline
+  # gracefully instead of raising KeyError.
+  assert _plan(sub, [(0, 1), (1, 2), (2, 3)], [n, n, n, n], [0, 3], None) is None

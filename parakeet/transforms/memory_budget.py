@@ -203,6 +203,125 @@ _ASSOC_NUMPY_COMBINERS = {
 _SUMMARY_CACHE: dict[tuple, Any] = {}
 
 
+def _expr_uses_tainted_value(e: ir.Expr, tainted: set[int]) -> bool:
+  """True if ``e`` uses any uid in ``tainted`` as a data value (ignoring ``Load.index``)."""
+  stack = [e]
+  while stack:
+    cur = stack.pop()
+    if isinstance(cur, ir.Var):
+      if cur.uid in tainted:
+        return True
+    elif isinstance(cur, ir.Load):
+      # The address computation in cur.index is structural indexing, not a data value.
+      continue
+    elif isinstance(cur, (ir.Prim, ir.RtCall)):
+      stack.extend(cur.args)
+    elif isinstance(cur, ir.Cast):
+      stack.append(cur.arg)
+  return False
+
+
+def _uses_leading_extent_or_coord_as_value(fn: ir.Function, slice_mask: list[bool]) -> bool:
+  """True if the sliced leading extent ``N`` or axis-0 coordinate flows into any data value or branch.
+
+  Prevents chunked streaming from silently altering functions like ``x + x.shape[0]``,
+  ``x.mean()``, or ``x + np.arange(len(x))`` that depend on full ``N`` or global row index.
+  """
+  tainted: set[int] = set()
+  n0_uids: set[int] = set()
+  for idx, p in enumerate(fn.params):
+    if idx < len(slice_mask) and slice_mask[idx] and isinstance(p, ir.ArrayParam) and p.shape:
+      tainted.add(p.shape[0].uid)
+      n0_uids.add(p.shape[0].uid)
+  if not tainted:
+    return False
+
+  def _scan_block(stmts: list[ir.Stmt], cur_tainted: set[int]) -> bool:
+    for s in stmts:
+      if isinstance(s, ir.Assign):
+        if _expr_uses_tainted_value(s.value, cur_tainted):
+          cur_tainted.add(s.var.uid)
+          if isinstance(s.value, ir.Var) and s.value.uid in n0_uids:
+            n0_uids.add(s.var.uid)
+      elif isinstance(s, ir.Store):
+        if _expr_uses_tainted_value(s.value, cur_tainted):
+          return True
+      elif isinstance(s, ir.If):
+        if _expr_uses_tainted_value(s.cond, cur_tainted):
+          return True
+        if _scan_block(s.then, set(cur_tainted)) or _scan_block(s.orelse, set(cur_tainted)):
+          return True
+      elif isinstance(s, ir.IndexMap):
+        inner_tainted = set(cur_tainted)
+        if s.shape and isinstance(s.shape[0], ir.Var) and s.shape[0].uid in n0_uids:
+          inner_tainted.add(s.index[0].uid)
+        if _scan_block(s.body, inner_tainted):
+          return True
+      elif isinstance(s, ir.IndexReduce):
+        inner_tainted = set(cur_tainted)
+        for d, v in zip(s.shape, s.index):
+          if isinstance(d, ir.Var) and d.uid in n0_uids:
+            inner_tainted.add(v.uid)
+        if _scan_block(s.pre, inner_tainted):
+          return True
+        if s.where is not None and _expr_uses_tainted_value(s.where, inner_tainted):
+          return True
+        if _scan_block(s.body, inner_tainted):
+          return True
+        for f in s.folds:
+          for e in (f.value, f.init, f.combined):
+            if e is not None and _expr_uses_tainted_value(e, inner_tainted):
+              return True
+          if _scan_block(f.combine, inner_tainted):
+            return True
+          for c in f.carries:
+            for e in (c.value, c.init, c.combined):
+              if e is not None and _expr_uses_tainted_value(e, inner_tainted):
+                return True
+      elif isinstance(s, ir.IndexScan):
+        inner_tainted = set(cur_tainted)
+        if isinstance(s.n, ir.Var) and s.n.uid in n0_uids:
+          inner_tainted.add(s.index.uid)
+        if _scan_block(s.body, inner_tainted):
+          return True
+        f = s.fold
+        for e in (f.value, f.init, f.combined):
+          if e is not None and _expr_uses_tainted_value(e, inner_tainted):
+            return True
+        if _scan_block(f.combine, inner_tainted) or _scan_block(s.emit, inner_tainted):
+          return True
+      elif isinstance(s, ir.IndexScatter):
+        if _scan_block(s.body, set(cur_tainted)):
+          return True
+        if s.where is not None and _expr_uses_tainted_value(s.where, cur_tainted):
+          return True
+        for u in s.updates:
+          if _expr_uses_tainted_value(u.value, cur_tainted):
+            return True
+      elif isinstance(s, ir.IndexFilter):
+        if _scan_block(s.body, set(cur_tainted)) or _expr_uses_tainted_value(s.keep, cur_tainted):
+          return True
+      elif isinstance(s, ir.IndexExpand):
+        if _scan_block(s.count_body, set(cur_tainted)) or _expr_uses_tainted_value(s.count, cur_tainted):
+          return True
+        if _scan_block(s.emit_body, set(cur_tainted)):
+          return True
+        for _, val in s.values:
+          if _expr_uses_tainted_value(val, cur_tainted):
+            return True
+      elif isinstance(s, (ir.ForRange, ir.While)):
+        if _scan_block(s.body, set(cur_tainted)):
+          return True
+    return False
+
+  if _scan_block(fn.body, tainted):
+    return True
+  for r in fn.results:
+    if isinstance(r, ir.Expr) and _expr_uses_tainted_value(r, tainted):
+      return True
+  return False
+
+
 def _is_axis0_row_independent(fn: ir.Function, slice_mask: list[bool]) -> bool:
   """Sound static check: output row ``i`` depends exclusively on sliced inputs' row ``i``.
 
@@ -443,8 +562,16 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
   n0, slice_mask = stream_info
 
   summary, elab_fn = _cached_algebraic_summary(jfn.fn, args, slice_mask)
-  if summary is None:
+  if summary is None or elab_fn is None:
     raise _budget_error(jfn.fn.__name__, report, budget, "algebraic streamability could not be proven")
+
+  if _uses_leading_extent_or_coord_as_value(elab_fn, slice_mask):
+    raise _budget_error(
+      jfn.fn.__name__,
+      report,
+      budget,
+      "computation depends on the full leading extent or global row index and cannot be chunk-streamed",
+    )
 
   from .algebraic_graph import RecurrenceExpr, ReduceExpr
   from .algebraic_properties import PrimarySummary
@@ -453,9 +580,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
   mode: str | None = None
   combine_op: str | None = None
 
-  # Mode 1: Pointwise / row-independent along axis 0 on primary output (e.g. maps, X @ W, softmax, batched ops)
-  if (isinstance(summary.output, PrimarySummary) and 0 in summary.output.pointwise_axes) or (
-    elab_fn is not None and _is_axis0_row_independent(elab_fn, slice_mask)
+  # Mode 1: Pointwise / row-independent along axis 0 (single array or flat tuple of aligned arrays)
+  if (isinstance(summary.output, PrimarySummary) and 0 in summary.output.pointwise_axes) or _is_axis0_row_independent(
+    elab_fn, slice_mask
   ):
     mode = "map"
   elif summary.graph is not None and len(summary.graph.outputs) == 1:
@@ -510,14 +637,22 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
 
   if mode == "map":
     out_arr = None
+    out_tuple: list[np.ndarray] | None = None
     for start in range(0, n0, chunk_rows):
       stop = min(start + chunk_rows, n0)
       part = _run_chunk_direct(jfn, _slice_args(args, slice_mask, start, stop), backend_name)
-      part_np = np.asarray(part)
-      if out_arr is None:
-        out_arr = np.empty((n0, *part_np.shape[1:]), dtype=part_np.dtype)
-      out_arr[start:stop] = part_np
-    return out_arr
+      if isinstance(part, tuple):
+        leaves_part = [np.asarray(p) for p in part]
+        if out_tuple is None:
+          out_tuple = [np.empty((n0, *lp.shape[1:]), dtype=lp.dtype) for lp in leaves_part]
+        for dst, lp in zip(out_tuple, leaves_part, strict=True):
+          dst[start:stop] = lp
+      else:
+        part_np = np.asarray(part)
+        if out_arr is None:
+          out_arr = np.empty((n0, *part_np.shape[1:]), dtype=part_np.dtype)
+        out_arr[start:stop] = part_np
+    return tuple(out_tuple) if out_tuple is not None else out_arr
 
   if mode == "reduce":
     combiner = _ASSOC_NUMPY_COMBINERS[combine_op]  # type: ignore[index]

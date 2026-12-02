@@ -930,3 +930,328 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
   assert h2 in d3  # WAR on Y1 waits on join C (which read Y1)!
   assert h3 in d4  # Saturated kernel waits on frontier!
   assert par_nodes >= 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dlopen-based mock CUDA driver requires POSIX")
+def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
+  """Verify two critical CUDA Graph DAG safety properties (#220 review fixes):
+  1. A 65-way join (exceeding the 64-entry stack fast-path) preserves ALL 65 producer edges.
+  2. Capturing two independent branches on disjoint buffers then replaying with aliased
+     buffers invalidates the stale concurrent graph and falls back to ordered eager launches.
+  """
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_uint64),
+      ("nbytes", ctypes.c_int64),
+      ("refcnt", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class Ctx2(ctypes.Structure):
+    _fields_ = [("b0", ctypes.c_void_p), ("b1", ctypes.c_void_p)]
+
+  class Ctx66(ctypes.Structure):
+    _fields_ = [(f"b{i}", ctypes.c_void_p) for i in range(66)]
+
+  class KernelNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("func", ctypes.c_void_p),
+      ("gridDimX", ctypes.c_uint32),
+      ("gridDimY", ctypes.c_uint32),
+      ("gridDimZ", ctypes.c_uint32),
+      ("blockDimX", ctypes.c_uint32),
+      ("blockDimY", ctypes.c_uint32),
+      ("blockDimZ", ctypes.c_uint32),
+      ("sharedMemBytes", ctypes.c_uint32),
+      ("kernelParams", ctypes.POINTER(ctypes.c_void_p)),
+      ("extra", ctypes.c_void_p),
+      ("kern", ctypes.c_void_p),
+      ("ctx", ctypes.c_void_p),
+    ]
+
+  class MemsetNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("dst", ctypes.c_uint64),
+      ("pitch", ctypes.c_size_t),
+      ("value", ctypes.c_uint32),
+      ("elementSize", ctypes.c_uint32),
+      ("width", ctypes.c_size_t),
+      ("height", ctypes.c_size_t),
+    ]
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+  dispatch = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(
+    rt.dispatch_address
+  )
+
+  next_h = [1000]
+  next_dptr = [0xA0000000]
+  dag_nodes: list[tuple[int, int, tuple[int, ...]]] = []
+  eager_launches: list[int] = []
+  graph_launches: list[int] = []
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.POINTER(KernelNodeParams),
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.POINTER(MemsetNodeParams),
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(KernelNodeParams))
+  G_SET_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(MemsetNodeParams), ctypes.c_void_p
+  )
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  @LAUNCH_T
+  def mock_launch(fn, *_a):
+    eager_launches.append(int(fn))
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, nbytes):
+    dptr = next_dptr[0]
+    next_dptr[0] += ((nbytes + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
+    out_p[0] = dptr
+    return 0
+
+  @FREE_T
+  def mock_free(_d):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(*_a):
+    return 0
+
+  @HTOD_T
+  def mock_htod(*_a):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(*_a):
+    return 0
+
+  @SYNC_T
+  def mock_sync(_s):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_g[0] = h
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(_g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, _g, deps, ndeps, params):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    dep_list = tuple(int(deps[i]) for i in range(ndeps)) if deps and ndeps > 0 else ()
+    dag_nodes.append((h, int(params.contents.func), dep_list))
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, _g, deps, ndeps, _params, _ctx):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, _g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_e[0] = h
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(_e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(e, _s):
+    graph_launches.append(int(e))
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(*_a):
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(*_a):
+    return 0
+
+  @FB_T
+  def mock_fb(*_a):
+    raise AssertionError("unexpected Python fallback in wide-join / aliased-replay test")
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.pk_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+
+  # --- Part 1: 65-way join ---
+  # desc 0: writer reading X -> writing Y_i; desc 1: 65-way join reading Y_0..Y_64 -> writing Z
+  descs = (PkCuKDesc * 2)()
+  descs[0].cu_fn = 0x9000
+  descs[0].is_map = 1
+  descs[0].block_threads = 256
+  descs[0].n_bufs = 2
+  descs[0].buf_offsets[0] = Ctx2.b0.offset
+  descs[0].buf_offsets[1] = Ctx2.b1.offset
+  descs[0].buf_written[0] = 0
+  descs[0].buf_written[1] = 1
+
+  descs[1].cu_fn = 0x9100
+  descs[1].is_map = 1
+  descs[1].block_threads = 256
+  descs[1].n_bufs = 66
+  for i in range(66):
+    descs[1].buf_offsets[i] = getattr(Ctx66, f"b{i}").offset
+    descs[1].buf_written[i] = 1 if i == 65 else 0
+
+  host_x = (ctypes.c_uint8 * 256)()
+  host_ys = [(ctypes.c_uint8 * 256)() for _ in range(65)]
+  host_z = (ctypes.c_uint8 * 256)()
+
+  def run_65_way():
+    dag_nodes.clear()
+    lib.pk_cu_begin_call(
+      0x6565, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0x6500000000000065, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_x), 0x10000000, 256, 0, 0)
+    for i, hy in enumerate(host_ys):
+      lib.pk_cu_add_pinned(ctypes.addressof(hy), 0x20000000 + i * 0x10000, 256, i + 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_z), 0x30000000, 256, 66, 0)
+
+    bx = Buf(ctypes.addressof(host_x), 256, 1, 0)
+    bys = [Buf(ctypes.addressof(hy), 256, 1, 0) for hy in host_ys]
+    bz = Buf(ctypes.addressof(host_z), 256, 1, 0)
+
+    for by in bys:
+      c = Ctx2(ctypes.addressof(bx), ctypes.addressof(by))
+      assert dispatch(0, ctypes.addressof(c), 256, 1) == 0
+    cj = Ctx66(*[ctypes.addressof(by) for by in bys], ctypes.addressof(bz))
+    assert dispatch(1, ctypes.addressof(cj), 256, 1) == 0
+
+    out_dirty = (ctypes.c_int32 * 67)()
+    out_inval = (ctypes.c_int32 * 67)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 67, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+  run_65_way()  # Step 1: arena warm
+  run_65_way()  # Step 2: graph capture
+  assert len(dag_nodes) == 66
+  writer_handles = {h for h, _, _ in dag_nodes[:65]}
+  _, _, join_deps = dag_nodes[65]
+  assert len(join_deps) == 65
+  assert set(join_deps) == writer_handles
+
+  # --- Part 2: Disjoint capture followed by aliased replay ---
+  host_a = (ctypes.c_uint8 * 256)()
+  host_b1 = (ctypes.c_uint8 * 256)()
+  host_b2 = (ctypes.c_uint8 * 256)()
+
+  def run_two_branch(b1_dptr: int, b2_dptr: int):
+    dag_nodes.clear()
+    eager_launches.clear()
+    graph_launches.clear()
+    lib.pk_cu_begin_call(
+      0xA11A, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0xA11A000000000002, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_a), 0x40000000, 256, 0, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_b1), b1_dptr, 256, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_b2), b2_dptr, 256, 2, 0)
+
+    ba = Buf(ctypes.addressof(host_a), 256, 1, 0)
+    bb1 = Buf(ctypes.addressof(host_b1), 256, 1, 0)
+    bb2 = Buf(ctypes.addressof(host_b2), 256, 1, 0)
+
+    c0 = Ctx2(ctypes.addressof(ba), ctypes.addressof(bb1))
+    assert dispatch(0, ctypes.addressof(c0), 256, 1) == 0
+    c1 = Ctx2(ctypes.addressof(ba), ctypes.addressof(bb2))
+    assert dispatch(0, ctypes.addressof(c1), 256, 1) == 0
+
+    out_dirty = (ctypes.c_int32 * 3)()
+    out_inval = (ctypes.c_int32 * 3)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 3, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+  run_two_branch(0x50000000, 0x60000000)  # Step 1: warm
+  run_two_branch(0x50000000, 0x60000000)  # Step 2: capture concurrent DAG (0 deps each)
+  assert len(dag_nodes) == 2 and dag_nodes[0][2] == () and dag_nodes[1][2] == ()
+  assert len(graph_launches) == 1
+
+  # Step 3: replay with rotating DISJOINT pointers -> fast graph replay succeeds!
+  run_two_branch(0x51000000, 0x61000000)
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
+
+  # Step 4: replay with OVERLAPPING pointers (b2 aliases b1!) -> MUST abort stale concurrent graph and run eagerly!
+  run_two_branch(0x51000000, 0x51000000)
+  assert len(graph_launches) == 0
+  assert len(eager_launches) == 2
