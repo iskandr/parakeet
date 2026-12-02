@@ -42,6 +42,17 @@ def _flatten_state(el, v, what: str) -> tuple[list[Expr], object]:
   raise el.error(TypeInferenceError, f"{what} must be a scalar or tuple/record of scalars, got {describe(v)}")
 
 
+def _emit_wavefront(el, wf: IndexWavefront) -> None:
+  tape = el.tape
+  if tape is not None and not tape.muted:
+    from ..transforms.wavefront_ad import is_wavefront_active, record_wavefront
+
+    if is_wavefront_active(el, wf):
+      record_wavefront(tape, el, wf)
+      return
+  el.emit(wf)
+
+
 @libfunction("wavefront")
 def wavefront(
   el,
@@ -100,12 +111,18 @@ def wavefront(
 
   wf_scope = el.new_scope("wavefront")
   body: list = []
-  with el.in_block(body, wf_scope, loop=True):
-    nxt = el.call(step_fn, [rebuild(top_vars), rebuild(left_vars), rebuild(diag_vars), i_var, j_var])
-    nxt_leaves, _ = _flatten_state(el, nxt, "wavefront step_fn")
-    if len(nxt_leaves) != k_fields:
-      raise el.error(TypeInferenceError, f"wavefront step_fn returned {len(nxt_leaves)} fields, expected {k_fields}")
-    nxt_cast = tuple(cast(v, field_types[f]) for f, v in enumerate(nxt_leaves))
+  saved_tape = el.tape
+  if saved_tape is not None and not saved_tape.muted:
+    el.tape = None
+  try:
+    with el.in_block(body, wf_scope, loop=True):
+      nxt = el.call(step_fn, [rebuild(top_vars), rebuild(left_vars), rebuild(diag_vars), i_var, j_var])
+      nxt_leaves, _ = _flatten_state(el, nxt, "wavefront step_fn")
+      if len(nxt_leaves) != k_fields:
+        raise el.error(TypeInferenceError, f"wavefront step_fn returned {len(nxt_leaves)} fields, expected {k_fields}")
+      nxt_cast = tuple(cast(v, field_types[f]) for f, v in enumerate(nxt_leaves))
+  finally:
+    el.tape = saved_tape
 
   res_vars = tuple(Var(f"wf_res{f}", field_types[f]) for f in range(k_fields))
   for rv in res_vars:
@@ -118,7 +135,8 @@ def wavefront(
     best_j = Var("wf_bj", Int64)
     el.mutables.update((max_var.uid, best_i.uid, best_j.uid))
 
-  el.emit(
+  _emit_wavefront(
+    el,
     IndexWavefront(
       (m, n),
       (i_var, j_var),
@@ -139,7 +157,7 @@ def wavefront(
       best_i=best_i,
       best_j=best_j,
       loc=el.loc(),
-    )
+    ),
   )
   final_state = rebuild(res_vars)
   if do_max:
@@ -188,11 +206,17 @@ def _stencil(el, step, shape, boundary, offsets, normal):
   predecessors = tuple(tuple(Var("wf_prev", e.type.strong) for e in fields) for _ in deltas)
   scope = el.new_scope("wavefront")
   body = []
-  with el.in_block(body, scope, loop=True):
-    value = el.call(step, [tuple(rebuild(pred) for pred in predecessors), coords])
-    nxt, _ = _flatten_state(el, value, "wavefront step")
-    if len(nxt) != len(fields):
-      raise el.error(TypeInferenceError, "wavefront step must return one value for every boundary state field")
+  saved_tape = el.tape
+  if saved_tape is not None and not saved_tape.muted:
+    el.tape = None
+  try:
+    with el.in_block(body, scope, loop=True):
+      value = el.call(step, [tuple(rebuild(pred) for pred in predecessors), coords])
+      nxt, _ = _flatten_state(el, value, "wavefront step")
+      if len(nxt) != len(fields):
+        raise el.error(TypeInferenceError, "wavefront step must return one value for every boundary state field")
+  finally:
+    el.tape = saved_tape
 
   expressions = [e for stmt in ir.walk_stmts(body) for e in ir.stmt_exprs(stmt)]
   if any(not isinstance(stmt, (Assign, If, ir.Check, ir.Comment)) for stmt in ir.walk_stmts(body)) or any(
@@ -202,7 +226,8 @@ def _stencil(el, step, shape, boundary, offsets, normal):
   results = tuple(Var("wf_result", e.type.strong) for e in fields)
   el.mutables.update(v.uid for v in results)
   init = tuple(cast(e, v.type) for e, v in zip(fields, results))
-  el.emit(
+  _emit_wavefront(
+    el,
     IndexWavefront(
       dims,
       coords,
@@ -216,7 +241,7 @@ def _stencil(el, step, shape, boundary, offsets, normal):
       scope,
       normal=normal,
       loc=el.loc(),
-    )
+    ),
   )
   return rebuild(results)
 
