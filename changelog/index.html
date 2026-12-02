@@ -1446,6 +1446,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1400" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.40.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1391" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3002,6 +3013,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1400" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.40.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1391" class="md-nav__link">
@@ -4588,6 +4610,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1400">1.40.0<a class="headerlink" href="#1400" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Zero-<code>mmap</code> PyTorch CUDA boundary, FlashAttention/CCE + <code>SplitVJP</code>, and complete core <code>torch.*</code> ops (#238, #146, #224):</strong> Power-of-2 bucketed host shadow pool, zero-CuPy <code>_BorrowedCudaBuffer</code>, O(1) <code>__dlpack_device__</code>, cached <code>_ModulePlan</code>, <code>no_grad</code> autograd bypass, FlashAttention + CCE monoidal tiling on <code>TorchNanoGPT</code> forward and backward, residual-saving <code>SplitVJP</code> (zero forward recomputation in <code>backward</code>), plus creation, linear-algebra, scatter/gather, and dtype-cast <code>torch.*</code> ops.</li>
+<li><strong>32.6× faster deep-model <code>value_and_grad</code> elaboration (#230, #226):</strong> O(1) undo-log <code>save_facts</code>/<code>restore_facts</code>/<code>trial</code>, deferred <code>check_fresh</code> batching, associative <code>reduce_values</code> fast path, lazy <code>Specialization.operators</code>, post-outline verification, and <code>-O0</code> wide dispatch-only <code>pk_entry</code>.</li>
+<li><strong>DAG-aware CUDA Graph arena packing &amp; persistent replay telemetry (#237, #225):</strong> Step-1 logical dependency tracking keeps independent branches on disjoint arena offsets while preserving full arena reuse on sequential chains; persists <code>dag_parallel_nodes</code> across replays; bumps <code>PK_MAX_SEGS=64</code>.</li>
+<li><strong>Direct PTX math &amp; half precision (#231, #104):</strong> Native <code>float16</code>/<code>bfloat16</code> load/store/cast/reduction and 1–3 ULP inline <code>exp</code>/<code>exp2</code>/<code>log</code>/<code>log2</code>/<code>tanh</code> in <code>ptx.py</code> (100% direct PTX coverage on non-tiled nanoGPT kernels).</li>
+<li><strong><code>cublasLt</code> <code>+ bias</code> epilogue &amp; generalized <code>par.ragged_matmul</code> (#232, #152):</strong> Fuses 1D column bias into <code>cublasLt</code> for <code>fp16</code>/<code>bf16</code>/<code>fp32</code> linear layers and generalizes <code>par.ragged_matmul</code> / <code>grouped_matmul</code> across 2D shared and 3D per-group weights with VJP and CUDA support.</li>
+<li><strong>Checkpointed $O(\sqrt{T})$ N-D <code>IndexWavefront</code> VJP &amp; 2D causal DP loop lifting (#236, #116):</strong> Reverse-mode AD with hyperplane checkpointing, race-free pull-based adjoint rings, singular-partial zero-NaN guards, and automatic 2D DP <code>for</code>-loop lifting.</li>
+<li><strong>Expanded <code>@par.dsl.program</code> typed array DSL (#234, #34):</strong> Adds <code>float16</code>/<code>bfloat16</code>, <code>astype</code>, <code>einsum</code>, <code>gather</code>, <code>scatter_add</code>, <code>cond</code>, <code>scan</code>, <code>logsumexp</code>, <code>softmax</code>, and elementwise math across native Parakeet and StableHLO.</li>
+<li><strong>Complete documentation overhaul &amp; <code>Specialization.algebra</code> / <code>Specialization.footprint</code> (#233):</strong> Modern 6-tab docs site, new <code>docs/pytorch.md</code>, <code>AlgebraicGraph</code>-centered compiler docs, grouped benchmark ToCs, and lazy per-specialization <code>spec.algebra</code> &amp; <code>spec.footprint</code>.</li>
+<li><strong>Core correctness &amp; memory-safety fixes (#228, #229, #222, #223):</strong> Wavefront JVP inactive-field NaN fix, lossless pandas <code>Int64</code> &gt;$2^{53}$ round-trip, <code>float16</code>/<code>bfloat16</code> <code>sort</code>/<code>argsort</code>/<code>unique</code>, empty-axis &amp; 0-D <code>initial=</code> reductions, right-aligned <code>Tensor.expand()</code>, <code>DeviceArray._nbytes</code> sync fix, &gt;512-node CUDA Graph bitmask, <code>graph_safe</code> &amp; <code>If</code>-branch arena guard, strict VRAM streaming &amp; algebraic rewrite guards, and outlining non-SSA/scope/error-leak fixes.</li>
+</ul>
 <h2 id="1391">1.39.1<a class="headerlink" href="#1391" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Stabilize outlining, VRAM streaming, and CUDA Graph DAGs:</strong> Harden <code>outline_repeated_blocks</code> buffer-alias escape analysis, <code>vram_budget_bytes</code> chunk-slicing guards (protecting leading-extent and global-coordinate dependencies), and concurrent CUDA Graph DAG RAW/WAR/WAW hazard tracking.</li>
