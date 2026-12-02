@@ -28,7 +28,7 @@ Apple Metal, and NVIDIA CUDA — with composable autodiff and zero-copy device i
 </div>
 <div class="pk-example" markdown>
 
-=== "NumPy Pairwise Search"
+=== "NumPy"
 
     ```python
     import numpy as np
@@ -37,13 +37,13 @@ Apple Metal, and NVIDIA CUDA — with composable autodiff and zero-copy device i
     @par.jit
     def nearest_neighbor(queries, refs):
       delta = queries[:, None, :] - refs[None, :, :]
-      return np.argmin(np.sum(delta ** 2, axis=2), axis=1)
+      return np.argmin(np.sum(delta**2, axis=2), axis=1)
     ```
 
     Streams L1/SRAM tiles on CPU, Metal, and CUDA without allocating the
     `N × M` distance matrix, preserving NumPy's exact first-index tie rule.
 
-=== "PyTorch `nn.Module`"
+=== "PyTorch"
 
     ```python
     import torch
@@ -53,22 +53,21 @@ Apple Metal, and NVIDIA CUDA — with composable autodiff and zero-copy device i
       def __init__(self, d):
         super().__init__()
         self.norm = torch.nn.RMSNorm(d)
-        self.proj = torch.nn.ModuleDict({"q": torch.nn.Linear(d, d)})
+        self.q = torch.nn.Linear(d, d)
 
       def forward(self, x):
-        q = self.proj["q"]
-        h = q(self.norm(x))
+        h = self.q(self.norm(x))
         return torch.einsum("bd,bd->b", h, x)
 
     compiled = par.jit(Block(256).cuda())
     loss = compiled(torch.randn(64, 256, device="cuda")).sum()
-    loss.backward()  # zero-copy CUDA tensors + compiled VJP
+    loss.backward()  # zero-copy CUDA + compiled VJP
     ```
 
     Borrows CUDA pointers directly on PyTorch's active stream and integrates
     with `torch.autograd` and standard PyTorch optimizers.
 
-=== "pandas `DataFrame`"
+=== "pandas"
 
     ```python
     import pandas as pd
@@ -76,9 +75,9 @@ Apple Metal, and NVIDIA CUDA — with composable autodiff and zero-copy device i
 
     @par.jit
     def summarize_orders(df, min_qty=2):
-      kept = df.query("qty >= @min_qty and region in ('US', 'EU')")
+      kept = df.query("qty >= @min_qty and region == 'US'")
       kept["rev"] = kept.price * kept.qty
-      return kept.groupby("region")["rev"].agg(["sum", "mean", "count"])
+      return kept.groupby("region")["rev"].agg(["sum", "mean"])
     ```
 
     Compiles static `df.query(...)` expressions and multi-channel
