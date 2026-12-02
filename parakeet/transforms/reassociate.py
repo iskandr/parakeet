@@ -63,7 +63,8 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import I, cast, cmp, iadd, imul, iprod
-from .analysis import BufferInfo, IndexFacts, is_pure_expr
+from .algebraic_properties import Exactness, SemiringLaw, folds_equivalent_ir, infer_semiring_ir
+from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .lowering import row_major_index
 from .monoid_tile import (
   _inline_stage,
@@ -77,10 +78,34 @@ from .monoid_tile import (
   _ScoreContraction,
 )
 
+_SEMIRING_CACHE: dict[object, SemiringLaw | None] = {}
+_DOT_SEMIRING_F32 = SemiringLaw(
+  add_op="add",
+  mul_op="mul",
+  add_identity=0.0,
+  mul_identity=1.0,
+  annihilator=0.0,
+  left_distributive=True,
+  right_distributive=True,
+  exactness=Exactness.FP_REASSOC,
+  proof_method="primitive",
+)
+
+
+def _infer_semiring_cached(fold: Fold, mul_op: str, elt: ScalarType) -> SemiringLaw | None:
+  if not fold.combine and not fold.carries and fold.op in ops.ASSOCIATIVE:
+    key: object = ("prim", fold.op, mul_op, elt.strong.name)
+    if key in _SEMIRING_CACHE:
+      return _SEMIRING_CACHE[key]
+    res = infer_semiring_ir(fold, mul_op, elt)
+    _SEMIRING_CACHE[key] = res
+    return res
+  return infer_semiring_ir(fold, mul_op, elt)
+
 
 @dataclass
 class _BilinearContraction:
-  """A dense row-major contraction ``Y[batch..., r, c] = [scale *] sum_k A(r, k) * B(c, k)``."""
+  """A dense row-major semiring contraction ``Y[batch..., r, c] = [scale *] (+) _k A(r, k) (*) B(c, k)``."""
 
   stmt_idx: int
   stmt: IndexMap
@@ -97,32 +122,202 @@ class _BilinearContraction:
   b_stage: TileStage  # indexed by (i1, k)
   scale: Expr | None
   pre_checks: list[Check]
+  semiring: SemiringLaw | None = None
+  fold_template: Fold | None = None
+
+
+def _is_standard_dot(sr: SemiringLaw | None) -> bool:
+  return sr is None or (sr.add_op == "add" and sr.mul_op == "mul")
+
+
+def _semirings_compatible(prod: _BilinearContraction, cons_sr: SemiringLaw | None, cons_fold: Fold | None) -> bool:
+  if _is_standard_dot(prod.semiring) and _is_standard_dot(cons_sr):
+    return True
+  if prod.semiring is None or cons_sr is None:
+    return False
+  if prod.semiring.mul_op != cons_sr.mul_op or prod.semiring.add_op != cons_sr.add_op:
+    return False
+  if prod.fold_template is not None and cons_fold is not None:
+    if prod.fold_template.combine or cons_fold.combine:
+      ok, _ = folds_equivalent_ir(prod.fold_template, cons_fold, prod.elt)
+      return ok
+  return True
+
+
+def _live_slice_assigns(assigns: list[Assign], root: Expr) -> list[Stmt]:
+  live: set[int] = {v.uid for v in ir.walk_expr(root) if isinstance(v, Var)}
+  kept: list[Stmt] = []
+  for st in reversed(assigns):
+    if st.var.uid in live:
+      kept.append(st)
+      for v in ir.walk_expr(st.value):
+        if isinstance(v, Var):
+          live.add(v.uid)
+  kept.reverse()
+  return kept
+
+
+def _extract_reduce_semiring_stages(
+  s: IndexMap,
+  red: IndexReduce,
+  before_assigns: list[Assign],
+) -> tuple[TileStage, TileStage, SemiringLaw, Fold, ScalarType] | None:
+  """Extract separable ``(a_stage, b_stage, semiring, fold, elt)`` from a 1D ``IndexReduce``
+  inside a rank >= 2 ``IndexMap`` using ``infer_semiring_ir``."""
+  if red.where is not None or red.scope.owned or len(red.shape) != 1 or len(red.folds) != 1:
+    return None
+  fold = red.folds[0]
+  if fold.carries:
+    return None
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in red.body):
+    return None
+  elt = fold.a.type
+  red_assigns = [t for t in red.body if isinstance(t, Assign)]
+  all_assigns = [*before_assigns, *red_assigns]
+  val_map = {t.var.uid: t.value for t in all_assigns}
+  fval = _resolve_local(fold.value, val_map)
+  if not (isinstance(fval, Prim) and len(fval.args) == 2 and fval.op in ops.ASSOCIATIVE):
+    return None
+  mul_op = fval.op
+  sr = _infer_semiring_cached(fold, mul_op, elt)
+  if sr is None or not (sr.left_distributive and sr.right_distributive):
+    return None
+
+  i_var, j_var = s.index[-2], s.index[-1]
+  k_var = red.index[0]
+  e0, e1 = fval.args
+  if not (is_pure_expr(e0) and is_pure_expr(e1)):
+    return None
+
+  def _trans_uids(expr: Expr) -> set[int]:
+    uids = {v.uid for v in ir.walk_expr(expr) if isinstance(v, Var)}
+    # Close over before_assigns + red_assigns
+    for st in reversed(all_assigns):
+      if st.var.uid in uids:
+        uids.update(v.uid for v in ir.walk_expr(st.value) if isinstance(v, Var))
+    return uids
+
+  u0 = _trans_uids(e0)
+  u1 = _trans_uids(e1)
+  if j_var.uid not in u0 and i_var.uid not in u1:
+    a_expr, b_expr = e0, e1
+  elif i_var.uid not in u0 and j_var.uid not in u1:
+    a_expr, b_expr = e1, e0
+  else:
+    return None
+
+  def _make_stage(expr: Expr, p_var: Var, p_dim: Expr, prefix: str) -> TileStage:
+    # Rebuild self-contained stage body using fresh (p_new, k_new) coordinates
+    pi, pk = Var(f"{prefix}_i", I), Var(f"{prefix}_k", I)
+    sliced = _live_slice_assigns(all_assigns, expr)
+    cl = Cloner({p_var.uid: pi, k_var.uid: pk})
+    st_body = cl.block(sliced)
+    st_val = cl.expr(expr)
+    return TileStage(
+      buf=Var(f"{prefix}_buf", BufType(elt)),
+      shape=(p_dim, red.shape[0]),
+      index=(pi, pk),
+      body=st_body,
+      value=st_val,
+      scope=Scope("stage"),
+    )
+
+  a_stage = _make_stage(a_expr, i_var, s.shape[-2], "sra")
+  b_stage = _make_stage(b_expr, j_var, s.shape[-1], "srb")
+  return a_stage, b_stage, sr, fold, elt
+
+
+def _extract_semiring_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _BilinearContraction | None:
+  """Extract any associative distributive semiring contraction from ``IndexMap`` ``s``."""
+  if not isinstance(s, IndexMap) or s.ordered or len(s.shape) < 2 or s.scope.owned:
+    return None
+  body = [
+    t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope) and not isinstance(t, ir.Comment)
+  ]
+  reds = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
+  if len(reds) != 1:
+    return None
+  r_pos = reds[0]
+  before, red, after = body[:r_pos], body[r_pos], body[r_pos + 1 :]
+  assert isinstance(red, IndexReduce)
+  if any(not isinstance(t, (Assign, Check)) for t in before):
+    return None
+  stores = [t for t in after if isinstance(t, Store)]
+  if len(stores) != 1 or any(not isinstance(t, (Assign, Store)) for t in after):
+    return None
+  store = stores[0]
+  if store.atomic is not None:
+    return None
+  after_map = {t.var.uid: t.value for t in after if isinstance(t, Assign)}
+  st_val = _resolve_local(store.value, after_map)
+  if not (isinstance(st_val, Var) and st_val.uid == red.folds[0].result.uid):
+    return None
+
+  local_facts = facts.fork()
+  for t in (*before, *after):
+    local_facts.record_stmt(t)
+  if not local_facts.same_expr(store.index, row_major_index(s.index, s.shape)):
+    return None
+
+  extracted = _extract_reduce_semiring_stages(s, red, [t for t in before if isinstance(t, Assign)])
+  if extracted is None:
+    return None
+  a_stage, b_stage, sr, fold, elt = extracted
+  if store.buf.type.elt is not elt:
+    return None
+  return _BilinearContraction(
+    stmt_idx=idx,
+    stmt=s,
+    out_buf=store.buf,
+    elt=elt,
+    batch_shape=s.shape[:-2],
+    batch_index=s.index[:-2],
+    dim0=s.shape[-2],
+    dim1=s.shape[-1],
+    k_dim=red.shape[0],
+    i0=s.index[-2],
+    i1=s.index[-1],
+    a_stage=a_stage,
+    b_stage=b_stage,
+    scale=None,
+    pre_checks=[t for t in before if isinstance(t, Check)],
+    semiring=sr,
+    fold_template=fold,
+  )
 
 
 def _extract_bilinear(s: Stmt, idx: int, facts: IndexFacts) -> _BilinearContraction | None:
-  """Extract a pure dot-product contraction (no mask) from ``IndexMap`` ``s``."""
+  """Extract a pure dot-product or general associative semiring contraction (no mask/bias)."""
   sc = _match_score_contraction(s, idx, facts)
-  if sc is None or sc.score_op != "dot":
+  if sc is not None and sc.score_op == "dot":
+    if (
+      sc.mask_cond is None
+      and sc.mask_buf is None
+      and sc.mask_fill is None
+      and sc.bias_stage is None
+      and sc.ipa_xq_stage is None
+    ):
+      return _BilinearContraction(
+        stmt_idx=sc.stmt_idx,
+        stmt=sc.stmt,
+        out_buf=sc.out_buf,
+        elt=sc.elt,
+        batch_shape=sc.batch_shape,
+        batch_index=sc.batch_index,
+        dim0=sc.m_dim,
+        dim1=sc.n_dim,
+        k_dim=sc.k_dim,
+        i0=sc.i_var,
+        i1=sc.j_var,
+        a_stage=sc.q_stage,
+        b_stage=sc.k_stage,
+        scale=sc.score_scale,
+        pre_checks=sc.pre_checks,
+        semiring=_DOT_SEMIRING_F32,
+        fold_template=None,
+      )
     return None
-  if sc.mask_cond is not None or sc.mask_buf is not None or sc.mask_fill is not None:
-    return None
-  return _BilinearContraction(
-    stmt_idx=sc.stmt_idx,
-    stmt=sc.stmt,
-    out_buf=sc.out_buf,
-    elt=sc.elt,
-    batch_shape=sc.batch_shape,
-    batch_index=sc.batch_index,
-    dim0=sc.m_dim,
-    dim1=sc.n_dim,
-    k_dim=sc.k_dim,
-    i0=sc.i_var,
-    i1=sc.j_var,
-    a_stage=sc.q_stage,
-    b_stage=sc.k_stage,
-    scale=sc.score_scale,
-    pre_checks=sc.pre_checks,
-  )
+  return _extract_semiring_contraction(s, idx, facts)
 
 
 def _match_stage_direct_load(
@@ -200,6 +395,44 @@ def _eval_static_cost(expr: Expr) -> int | None:
   return None
 
 
+def _clone_fold_for_semiring(
+  prod_expr: Expr,
+  elt: ScalarType,
+  semiring: SemiringLaw | None,
+  fold_template: Fold | None,
+) -> tuple[Var, Fold]:
+  res = Var("rred", elt)
+  if fold_template is not None and not _is_standard_dot(semiring):
+    a_v, b_v = Var("ra", elt), Var("rb_f", elt)
+    cl = Cloner({fold_template.a.uid: a_v, fold_template.b.uid: b_v})
+    comb_blk = cl.block(fold_template.combine)
+    comb_e = cl.expr(fold_template.combined)
+    init_e = cl.expr(fold_template.init) if fold_template.init is not None else None
+    return res, Fold(
+      result=res,
+      value=prod_expr,
+      a=a_v,
+      b=b_v,
+      combine=comb_blk,
+      combined=comb_e,
+      init=init_e,
+      op=fold_template.op,
+      empty=fold_template.empty,
+    )
+  a_v, b_v = Var("ra", elt), Var("rb_f", elt)
+  zero_v: object = False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0)
+  return res, Fold(
+    result=res,
+    value=prod_expr,
+    a=a_v,
+    b=b_v,
+    combine=[],
+    combined=ops.prim("add", (a_v, b_v), elt),
+    init=Const(zero_v, elt),
+    op="add",
+  )
+
+
 def _emit_contraction_map(
   out_buf: Var,
   elt: ScalarType,
@@ -216,9 +449,12 @@ def _emit_contraction_map(
   mask_index: Expr | None = None,
   mask_fill: Expr | None = None,
   mask_vars: tuple[Var, Var] | None = None,
+  bias_stage: TileStage | None = None,
+  semiring: SemiringLaw | None = None,
+  fold_template: Fold | None = None,
   loc=None,
 ) -> IndexMap:
-  """Build a clean ``IndexMap`` computing ``out[batch..., i, j] = [mod(]sum_k lhs(i,k)*rhs(j,k)[)]``."""
+  """Build a clean ``IndexMap`` computing ``out[batch..., i, j] = [mod(](+)_k lhs(i,k) (*) rhs(j,k)[)]``."""
   b_vars = tuple(Var("rb", I) for _ in batch_shape)
   i_var = Var("ri", I)
   j_var = Var("rj", I)
@@ -227,23 +463,13 @@ def _emit_contraction_map(
   lhs_st = _rebind_stage_batch(lhs_stage, batch_index, b_vars)
   rhs_st = _rebind_stage_batch(rhs_stage, batch_index, b_vars)
 
+  mul_op = semiring.mul_op if semiring is not None else "mul"
   r_body: list[Stmt] = []
   lv = _inline_stage(lhs_st, (i_var, k_var), r_body)
   rv = _inline_stage(rhs_st, (j_var, k_var), r_body)
   prod = Var("rx", elt)
-  r_body.append(Assign(prod, ops.prim("mul", (lv, rv), elt)))
-  a_v, b_v = Var("ra", elt), Var("rb_f", elt)
-  res = Var("rred", elt)
-  fold = Fold(
-    result=res,
-    value=prod,
-    a=a_v,
-    b=b_v,
-    combine=[],
-    combined=ops.prim("add", (a_v, b_v), elt),
-    init=Const(0.0, elt),
-    op="add",
-  )
+  r_body.append(Assign(prod, ops.prim(mul_op, (lv, rv), elt)))
+  res, fold = _clone_fold_for_semiring(prod, elt, semiring, fold_template)
   scope = Scope("loop")
   red = IndexReduce(
     shape=(k_dim,),
@@ -255,9 +481,14 @@ def _emit_contraction_map(
     parallel=False,
     loc=loc,
   )
+  m_body: list[Stmt] = [red]
   val: Expr = res
   if scale is not None:
     val = ops.prim("mul", (val, cast(scale, elt)), elt)
+  if bias_stage is not None:
+    bias_st = _rebind_stage_batch(bias_stage, batch_index, b_vars)
+    bv = _inline_stage(bias_st, (i_var, j_var), m_body)
+    val = ops.prim("add", (val, cast(bv, elt)), elt)
   if mask_fill is not None and (mask_cond is not None or mask_buf is not None):
     subst = {a.uid: b for a, b in zip(batch_index, b_vars)}
     if mask_vars is not None:
@@ -274,7 +505,7 @@ def _emit_contraction_map(
   shape = (*batch_shape, dim0, dim1)
   idx = (*b_vars, i_var, j_var)
   out_pos = row_major_index(idx, shape)
-  m_body: list[Stmt] = [red, Store(out_buf, out_pos, val), ReleaseScope(scope)]
+  m_body.extend([Store(out_buf, out_pos, val), ReleaseScope(scope)])
   return IndexMap(shape=shape, index=idx, body=m_body, scope=scope, parallel=True, loc=loc)
 
 
@@ -323,21 +554,26 @@ def _analyze_chain(
   cons_a_stage: TileStage,
   cons_b_stage: TileStage,
   facts: IndexFacts,
+  *,
+  cons_semiring: SemiringLaw | None = None,
+  cons_fold_template: Fold | None = None,
 ):
   """Analyze ``prod -> cons`` where ``cons`` reads ``prod.out_buf`` in one operand.
 
   Returns a dict describing the three operands ``(U, V, W)`` and exact sizes
   ``(U_dim, K_dim, R_dim, P_dim)`` so::
 
-      Original:     T[u, k] = sum_r U(u, r) * V(k, r)
-                    Y[p, u] (or Y[u, p]) = sum_k W(p, k) * T[u, k]
-      Reassociated: M[p, r] = sum_k W(p, k) * V(k, r)
-                    Y[p, u] (or Y[u, p]) = sum_r M[p, r] * U(u, r)
+      Original:     T[u, k] = (+)_r U(u, r) (*) V(k, r)
+                    Y[p, u] (or Y[u, p]) = (+)_k W(p, k) (*) T[u, k]
+      Reassociated: M[p, r] = (+)_k W(p, k) (*) V(k, r)
+                    Y[p, u] (or Y[u, p]) = (+)_r M[p, r] (*) U(u, r)
 
-  Returns ``None`` if ``prod`` and ``cons`` do not form a valid bilinear chain.
+  Returns ``None`` if ``prod`` and ``cons`` do not form a valid semiring contraction chain.
   """
   t_buf = prod.out_buf
   if prod.elt is not cons_a_stage.buf.type.elt or prod.scale is not None:
+    return None
+  if not _semirings_compatible(prod, cons_semiring, cons_fold_template):
     return None
   # Check which operand of cons reads t_buf (and the other must NOT)
   a_match = _match_stage_direct_load(
@@ -404,6 +640,8 @@ def _analyze_chain(
     "batch_index": cons_batch_index,
     "prod_batch_shape": prod.batch_shape,
     "elt": prod.elt,
+    "semiring": prod.semiring,
+    "fold_template": prod.fold_template if prod.fold_template is not None else cons_fold_template,
   }
 
 
@@ -428,6 +666,8 @@ def _build_reassoc_pair(
   cons_mask_fill: Expr | None,
   cons_mask_vars: tuple[Var, Var] | None,
   owner: Scope | None,
+  *,
+  bias_stage: TileStage | None = None,
   loc=None,
 ) -> list[Stmt]:
   """Emit ``M = contract(W, V); Y = contract(M, U); release(M)``."""
@@ -435,6 +675,8 @@ def _build_reassoc_pair(
   b_shape: tuple[Expr, ...] = info["batch_shape"]
   b_idx: tuple[Var, ...] = info["batch_index"]
   p_dim, r_dim, u_dim, k_dim = info["p_dim"], info["r_dim"], info["u_dim"], info["k_dim"]
+  semiring: SemiringLaw | None = info.get("semiring")
+  fold_template: Fold | None = info.get("fold_template")
 
   m_buf = Var("reassoc_m", BufType(elt))
   if owner is not None:
@@ -462,13 +704,15 @@ def _build_reassoc_pair(
     k_dim=k_dim,
     lhs_stage=info["w_stage"],
     rhs_stage=v_t,
+    semiring=semiring,
+    fold_template=fold_template,
     loc=loc,
   )
 
   m_stage = _make_buf_stage(m_buf, b_shape, b_idx, p_dim, r_dim, transposed=False, prefix="rm")
   u_stage = info["u_stage"]
   if info["t_is_lhs"]:
-    # Y[u, p] = sum_r U(u, r) * M(p, r)
+    # Y[u, p] = (+)_r U(u, r) (*) M(p, r)
     y_map = _emit_contraction_map(
       out_buf=y_buf,
       elt=elt,
@@ -485,10 +729,13 @@ def _build_reassoc_pair(
       mask_index=cons_mask_index,
       mask_fill=cons_mask_fill,
       mask_vars=cons_mask_vars,
+      bias_stage=bias_stage,
+      semiring=semiring,
+      fold_template=fold_template,
       loc=loc,
     )
   else:
-    # Y[p, u] = sum_r M(p, r) * U(u, r)
+    # Y[p, u] = (+)_r M(p, r) (*) U(u, r)
     y_map = _emit_contraction_map(
       out_buf=y_buf,
       elt=elt,
@@ -505,6 +752,9 @@ def _build_reassoc_pair(
       mask_index=cons_mask_index,
       mask_fill=cons_mask_fill,
       mask_vars=cons_mask_vars,
+      bias_stage=bias_stage,
+      semiring=semiring,
+      fold_template=fold_template,
       loc=loc,
     )
   return [m_alloc, m_map, y_map, Release(m_buf)]
@@ -617,6 +867,70 @@ def _match_softmax_chain(
   return None
 
 
+def _match_attention_chain_defuse(
+  stmts: list[Stmt],
+  s_idx: int,
+  s_out_buf: Var,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+  *,
+  forbidden_reads: set[int] = frozenset(),
+) -> tuple[Var, int, list[_BilinearContraction], set[int]] | None:
+  """Generalized def-use matcher from score buffer ``s_out_buf`` across arbitrary
+  non-interfering elementwise/rowwise nonlinearities (softmax, sigmoid, ReLU^2,
+  tanh softcap, ALiBi bias, RoPE sum, etc.) to a downstream contraction ``O = P @ V``.
+
+  Returns ``(p_buf, o_idx, mid_contractions, chain_bufs)`` or ``None``.
+  """
+  score_shape = (*batch_shape, m_dim, n_dim)
+  row_shape = (*batch_shape, m_dim)
+  reachable: set[int] = {s_out_buf.uid}
+  score_like: dict[int, Var] = {s_out_buf.uid: s_out_buf}
+  mid_contractions: list[_BilinearContraction] = []
+  f = facts.fork()
+  limit = min(len(stmts), s_idx + 64)
+  for j in range(s_idx + 1, limit):
+    st = stmts[j]
+    f.record_stmt(st)
+    if isinstance(st, IndexMap):
+      bc = _extract_bilinear(st, j, f)
+      if bc is not None:
+        # Check if this contraction consumes any score-shaped buffer in our def-use chain
+        for p_uid, p_var in score_like.items():
+          if _stage_uses_buf(bc.a_stage, p_uid) or _stage_uses_buf(bc.b_stage, p_uid):
+            return p_var, j, mid_contractions, reachable
+        # Independent contraction (e.g. V = C_kv @ W_uv or S_pe = Q_pe @ K_pe.T)
+        mid_contractions.append(bc)
+        continue
+      if st.ordered or st.scope.owned:
+        break
+      st_reads, st_writes = buffer_accesses(st.body)
+      if st_reads & reachable:
+        if st_reads & forbidden_reads:
+          return None
+        # Must be pure elementwise or rowwise nonlinearity (no loops/scatters/filters/expands)
+        if any(
+          isinstance(sub, (ir.ForRange, ir.While, ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.IndexScan))
+          for sub in ir.walk_stmts(st.body)
+        ):
+          return None
+        is_score_sh = f.same_shape(st.shape, score_shape)
+        is_row_sh = f.same_shape(st.shape, row_shape)
+        if not (is_score_sh or is_row_sh):
+          return None
+        reachable |= st_writes
+        if is_score_sh:
+          for sub in ir.walk_stmts(st.body):
+            if isinstance(sub, Store):
+              score_like[sub.buf.uid] = sub.buf
+      continue
+    if not _is_cheap_pure_prelude(st):
+      break
+  return None
+
+
 def _try_mla_absorb_at(
   stmts: list[Stmt],
   s_idx: int,
@@ -626,48 +940,58 @@ def _try_mla_absorb_at(
   owner: Scope,
   contractions: dict[int, _BilinearContraction],
 ) -> tuple[int, int, list[Stmt]] | None:
-  """Match MLA attention block ``[K = C@W_uk] -> S = Q@K^T -> softmax -> [V = C@W_uv] -> O = P@V``.
+  """Match MLA attention block ``[K = C@W_uk] -> S = Q@K^T -> nonlin(S) -> [V = C@W_uv] -> O = P@V``.
 
+  Supports softmax MLA (fast path) as well as generalized non-interfering elementwise/rowwise
+  nonlinearities (sigmoid, ReLU^2, tanh softcap, ALiBi, RoPE) via def-use analysis.
   Reassociates K-projection into Q (``Q_abs = Q @ W_uk^T; S = Q_abs @ C^T``)
   and/or V-projection after attention (``O_lat = P @ C; O = O_lat @ W_uv``)
   guarded by the exact FLOP cost model so Law 1 (``monoidal tiling``) fuses
   the absorbed branch directly into FlashAttention/FlashDecoding over ``C``.
   """
-  if sc.score_op != "dot":
+  if sc.score_op != "dot" or sc.ipa_xq_stage is not None:
     return None
-  sm = _match_softmax_chain(stmts, s_idx + 1, sc, facts)
-  if sm is None:
-    return None
-  p_buf, sm_end_idx = sm
-  # Scan forward past softmax to find O = P @ V (skipping an optional V = C @ W_uv contraction!)
+
   o_idx: int | None = None
-  v_prod: _BilinearContraction | None = None
-  for j in range(sm_end_idx + 1, len(stmts)):
-    st = stmts[j]
-    if isinstance(st, IndexMap):
-      bc = _extract_bilinear(st, j, facts)
-      if bc is not None and (_stage_uses_buf(bc.a_stage, p_buf.uid) or _stage_uses_buf(bc.b_stage, p_buf.uid)):
-        o_idx = j
+  p_buf: Var | None = None
+  mid_contractions: list[_BilinearContraction] = []
+  chain_bufs: set[int] = {sc.out_buf.uid}
+
+  # Fast path: standard softmax chain (preserves exact existing MLA speed & behavior)
+  sm = _match_softmax_chain(stmts, s_idx + 1, sc, facts)
+  if sm is not None:
+    p_buf, sm_end_idx = sm
+    chain_bufs.add(p_buf.uid)
+    for j in range(sm_end_idx + 1, len(stmts)):
+      st = stmts[j]
+      if isinstance(st, IndexMap):
+        bc = _extract_bilinear(st, j, facts)
+        if bc is not None and (_stage_uses_buf(bc.a_stage, p_buf.uid) or _stage_uses_buf(bc.b_stage, p_buf.uid)):
+          o_idx = j
+          break
+        if bc is not None:
+          mid_contractions.append(bc)
+          continue
+        continue
+      if not _is_cheap_pure_prelude(st):
         break
-      if bc is not None and v_prod is None:
-        v_prod = bc
-        continue
-      if not _expr_uses_buf(None, p_buf.uid):
-        # Allow a pure transpose map (like V.T.copy()) before O
-        continue
-    if not _is_cheap_pure_prelude(st):
-      break
-  if o_idx is None:
+  else:
+    # Generalized def-use path across arbitrary non-interfering elementwise/rowwise nonlinearities
+    defuse = _match_attention_chain_defuse(stmts, s_idx, sc.out_buf, sc.batch_shape, sc.m_dim, sc.n_dim, facts)
+    if defuse is not None:
+      p_buf, o_idx, mid_contractions, chain_bufs = defuse
+
+  if o_idx is None or p_buf is None:
     return None
   o_bc = _extract_bilinear(stmts[o_idx], o_idx, facts)
-  if o_bc is None:
+  if o_bc is None or not _is_standard_dot(o_bc.semiring):
     return None
 
   # Find K producer (before s_idx) if S reads a contraction output buffer
   k_prod: _BilinearContraction | None = None
   k_info: dict | None = None
   for p_uid, cand in contractions.items():
-    if cand.stmt_idx >= s_idx:
+    if cand.stmt_idx >= s_idx or not _is_standard_dot(cand.semiring):
       continue
     if _stage_uses_buf(sc.q_stage, p_uid) or _stage_uses_buf(sc.k_stage, p_uid):
       info = _analyze_chain(
@@ -686,14 +1010,12 @@ def _try_mla_absorb_at(
         k_info = info
         break
 
-  # Find V producer (before o_idx, could be before s_idx or between sm_end_idx and o_idx!)
+  # Find V producer (before o_idx, could be before s_idx or between s_idx and o_idx!)
   v_info: dict | None = None
-  cand_v_list = list(contractions.values())
-  if v_prod is not None:
-    cand_v_list.append(v_prod)
+  cand_v_list = [*contractions.values(), *mid_contractions]
   v_prod_matched: _BilinearContraction | None = None
   for cand in cand_v_list:
-    if cand.stmt_idx >= o_idx or cand.stmt_idx == s_idx:
+    if cand.stmt_idx >= o_idx or cand.stmt_idx == s_idx or not _is_standard_dot(cand.semiring):
       continue
     if k_prod is not None and cand.stmt_idx == k_prod.stmt_idx:
       continue
@@ -726,8 +1048,6 @@ def _try_mla_absorb_at(
     start_idx = v_prod_matched.stmt_idx
   span_set = set(range(start_idx, o_idx + 1))
 
-  # Collect any allocs/assigns of intermediate buffers inside [start_idx .. o_idx]
-  # Keep o_bc.out_buf's Alloc OUTSIDE the If (so both branches write into o_bc.out_buf)!
   o_buf_uid = o_bc.out_buf.uid
   k_uid = k_prod.out_buf.uid if k_prod is not None else -1
   v_uid = v_prod_matched.out_buf.uid if v_prod_matched is not None else -1
@@ -737,35 +1057,30 @@ def _try_mla_absorb_at(
   if v_prod_matched is not None:
     skip_in_abs.add(v_prod_matched.stmt_idx)
 
-  # Make sure no other statement in [start_idx .. o_idx] writes to external live buffers
-  # (only K, V, S, softmax temps, O, or hoisted transpose helpers).
   hoisted_before: list[Stmt] = []
   inner_orig: list[Stmt] = []
   inner_abs: list[Stmt] = []
+  protected_uids = {k_uid, v_uid, sc.out_buf.uid, p_buf.uid} | chain_bufs
 
-  # Any statement in [start_idx .. o_idx] that defines a scalar/buffer used OUTSIDE [start_idx .. o_idx]
-  # (such as o_bc.out_buf's Alloc or transpose maps like bt_21/bt_39) must be hoisted before the If!
   def _hoist_needed(idx_s: int, st: Stmt) -> bool:
     if isinstance(st, Alloc) and st.var.uid == o_buf_uid:
       return True
     if idx_s in skip_in_abs:
       return False
-    # Check if st defines a var used outside span_set, or is a pure transpose/setup used by k_info/v_info
     if isinstance(st, (Assign, Check)):
       return True
-    if isinstance(st, Alloc) and st.var.uid not in (k_uid, v_uid, sc.out_buf.uid, p_buf.uid):
-      # Intermediate softmax buffer (like arr_113) vs independent buffer (like bt_39)
+    if isinstance(st, Alloc) and st.var.uid not in protected_uids:
       if _buf_used_outside(stmts, st.var.uid, span_set):
         return True
-      # If it's used by k_info or v_info stages, hoist it before the If!
       for inf in (k_info, v_info):
         if inf is not None:
           if any(_stage_uses_buf(inf[key], st.var.uid) for key in ("u_stage", "v_stage", "w_stage")):
             return True
+      if sc.bias_stage is not None and _stage_uses_buf(sc.bias_stage, st.var.uid):
+        return True
     if isinstance(st, IndexMap):
-      # If this map computes a buffer used by k_info/v_info (e.g. bt_39 = w_uv.T), hoist it!
-      written = {t.buf.uid for t in st.body if isinstance(t, Store)}
-      if written & {k_uid, v_uid, sc.out_buf.uid, p_buf.uid}:
+      written = {t.buf.uid for t in ir.walk_stmts(st.body) if isinstance(t, Store)}
+      if written & protected_uids:
         return False
       for w_uid in written:
         if _buf_used_outside(stmts, w_uid, span_set):
@@ -773,21 +1088,20 @@ def _try_mla_absorb_at(
         for inf in (k_info, v_info):
           if inf is not None and any(_stage_uses_buf(inf[key], w_uid) for key in ("u_stage", "v_stage", "w_stage")):
             return True
+        if sc.bias_stage is not None and _stage_uses_buf(sc.bias_stage, w_uid):
+          return True
     return False
 
-  # Build hoisted_before, inner_orig, inner_abs
   hoisted_indices: set[int] = set()
   for idx_s in range(start_idx, o_idx + 1):
     if _hoist_needed(idx_s, stmts[idx_s]):
       hoisted_indices.add(idx_s)
-      hoisted_before.append(stmts[idx_s])
 
-  # Ensure any Alloc for a hoisted buffer is also hoisted
   hoisted_bufs: set[int] = set()
   for idx_s in hoisted_indices:
     st = stmts[idx_s]
     if isinstance(st, IndexMap):
-      for t in st.body:
+      for t in ir.walk_stmts(st.body):
         if isinstance(t, Store):
           hoisted_bufs.add(t.buf.uid)
   for idx_s in range(start_idx, o_idx + 1):
@@ -795,11 +1109,8 @@ def _try_mla_absorb_at(
       st = stmts[idx_s]
       if isinstance(st, Alloc) and st.var.uid in hoisted_bufs:
         hoisted_indices.add(idx_s)
-  # Rebuild hoisted_before in original order
   hoisted_before = [stmts[idx_s] for idx_s in range(start_idx, o_idx + 1) if idx_s in hoisted_indices]
 
-  # Verify no statement in [start_idx..o_idx] outside hoisted_indices defines a buffer used after o_idx
-  # (other than o_buf_uid, which was hoisted)
   for idx_s in range(start_idx, o_idx + 1):
     if idx_s in hoisted_indices:
       continue
@@ -808,13 +1119,10 @@ def _try_mla_absorb_at(
       if _buf_used_outside(stmts, st.var.uid, span_set):
         return None
 
-  # Build original branch
   for idx_s in range(start_idx, o_idx + 1):
     if idx_s not in hoisted_indices:
       inner_orig.append(stmts[idx_s])
 
-  # Build absorbed branch (defer owner.owned registration until after optional branch clone;
-  # defer Release(m_buf) to the end of the branch so S -> softmax -> O_lat stay adjacent for Law 1!)
   deferred_releases: list[Stmt] = []
   for idx_s in range(start_idx, o_idx + 1):
     if idx_s in hoisted_indices:
@@ -838,6 +1146,7 @@ def _try_mla_absorb_at(
           sc.mask_fill,
           (sc.i_var, sc.j_var),
           None,
+          bias_stage=sc.bias_stage,
           loc=sc.stmt.loc,
         )
         for ps in pair_k:
@@ -873,7 +1182,6 @@ def _try_mla_absorb_at(
     inner_abs.append(st)
   inner_abs.extend(deferred_releases)
 
-  # Total cost comparison across absorbed K and/or V contractions
   orig_total: Expr | None = None
   abs_total: Expr | None = None
   for inf in (k_info, v_info):
@@ -893,17 +1201,548 @@ def _try_mla_absorb_at(
       return start_idx, o_idx + 1, [*hoisted_before, *inner_abs]
     return None
 
-  # Dynamic runtime cost selection: If(abs_cost < orig_cost, absorbed, original)
-  # Clone inner_abs so SSA vars/scopes are completely disjoint from inner_orig!
-  # Note: keep shared buffer vars (like sc.out_buf, p_buf, o_bc.out_buf, hoisted bufs) un-cloned!
-  # Easiest: allocate fresh intermediate buffers inside inner_abs via Cloner on inner_abs!
   inner_abs_cloned = _clone_stmt_list(inner_abs)
-  # Ensure any newly cloned Alloc vars are owned by owner
   for s_c in inner_abs_cloned:
     if isinstance(s_c, Alloc) and s_c.var not in owner.owned:
       owner.owned.append(s_c.var)
   cond = cmp("lt", abs_total, orig_total)
   return start_idx, o_idx + 1, [*hoisted_before, If(cond, inner_abs_cloned, inner_orig)]
+
+
+def _build_epilogue_reassoc_stmts(
+  s_map: IndexMap,
+  red_pos: int,
+  k_info: dict,
+  owner: Scope | None,
+) -> list[Stmt]:
+  """Reassociate a single ``IndexReduce`` inside ``s_map`` (preserving arbitrary epilogue
+  and sibling reductions such as sigmoid, ReLU^2, tanh softcap, ALiBi, or RoPE ``Q_pe @ K_pe.T``)."""
+  elt: ScalarType = k_info["elt"]
+  b_shape: tuple[Expr, ...] = k_info["batch_shape"]
+  b_idx: tuple[Var, ...] = k_info["batch_index"]
+  p_dim, r_dim, k_dim = k_info["p_dim"], k_info["r_dim"], k_info["k_dim"]
+  semiring: SemiringLaw | None = k_info.get("semiring")
+  fold_template: Fold | None = k_info.get("fold_template")
+
+  m_buf = Var("reassoc_m", BufType(elt))
+  if owner is not None:
+    owner.owned.append(m_buf)
+  m_alloc = Alloc(m_buf, iprod((*b_shape, p_dim, r_dim)), zero=False)
+
+  v_st: TileStage = k_info["v_stage"]
+  v_t = TileStage(
+    buf=Var("rvt", BufType(elt)),
+    shape=(r_dim, k_dim),
+    index=(v_st.index[1], v_st.index[0]),
+    body=v_st.body,
+    value=v_st.value,
+    scope=v_st.scope,
+  )
+  m_map = _emit_contraction_map(
+    out_buf=m_buf,
+    elt=elt,
+    batch_shape=b_shape,
+    batch_index=b_idx,
+    dim0=p_dim,
+    dim1=r_dim,
+    k_dim=k_dim,
+    lhs_stage=k_info["w_stage"],
+    rhs_stage=v_t,
+    semiring=semiring,
+    fold_template=fold_template,
+    loc=s_map.loc,
+  )
+
+  # Clone s_map, replacing ONLY s_map.body[red_pos] with the reassociated IndexReduce over r_dim
+  cl = Cloner()
+  new_map = cl.stmt(s_map)
+  assert isinstance(new_map, IndexMap)
+  old_red = new_map.body[red_pos]
+  assert isinstance(old_red, IndexReduce)
+  new_b_vars = new_map.index[:-2]
+  new_i_var = new_map.index[-2]
+  new_j_var = new_map.index[-1]
+  k_new = Var("rk_abs", I)
+
+  m_stage = _make_buf_stage(m_buf, b_shape, b_idx, p_dim, r_dim, transposed=False, prefix="rm")
+  m_st = _rebind_stage_batch(m_stage, b_idx, new_b_vars)
+  u_st = _rebind_stage_batch(k_info["u_stage"], b_idx, new_b_vars)
+
+  r_body: list[Stmt] = []
+  if k_info["t_is_lhs"]:
+    lv = _inline_stage(u_st, (new_i_var, k_new), r_body)
+    rv = _inline_stage(m_st, (new_j_var, k_new), r_body)
+  else:
+    lv = _inline_stage(m_st, (new_i_var, k_new), r_body)
+    rv = _inline_stage(u_st, (new_j_var, k_new), r_body)
+  mul_op = semiring.mul_op if semiring is not None else "mul"
+  prod = Var("rx_abs", elt)
+  r_body.append(Assign(prod, ops.prim(mul_op, (lv, rv), elt)))
+  _, new_fold = _clone_fold_for_semiring(prod, elt, semiring, fold_template)
+  # Preserve exact result Var so the rest of new_map.body (epilogue / sibling reduce) uses it directly!
+  new_fold.result = old_red.folds[0].result
+  new_red = IndexReduce(
+    shape=(r_dim,),
+    index=(k_new,),
+    body=r_body,
+    folds=[new_fold],
+    scope=Scope("loop"),
+    home=new_map.scope,
+    parallel=False,
+    loc=old_red.loc,
+  )
+  new_map.body[red_pos] = new_red
+  return [m_alloc, m_map, new_map, Release(m_buf)]
+
+
+def _try_epilogue_mla_absorb_at(
+  stmts: list[Stmt],
+  s_idx: int,
+  s_map: IndexMap,
+  facts: IndexFacts,
+  owner: Scope,
+  contractions: dict[int, _BilinearContraction],
+) -> tuple[int, int, list[Stmt]] | None:
+  """Absorb low-rank K-projection (and optional downstream V-projection) into an attention
+  score ``IndexMap`` with fused elementwise/multi-reduce epilogues (sigmoid, ReLU^2,
+  tanh softcap, ALiBi, or decoupled RoPE ``Q_nope @ K_nope.T + Q_pe @ K_pe.T``)."""
+  if s_map.ordered or len(s_map.shape) < 2 or s_map.scope.owned:
+    return None
+  clean_body = [
+    (pos, t)
+    for pos, t in enumerate(s_map.body)
+    if not (isinstance(t, ReleaseScope) and t.scope is s_map.scope) and not isinstance(t, ir.Comment)
+  ]
+  reds = [(pos, t) for pos, t in clean_body if isinstance(t, IndexReduce)]
+  stores = [t for _, t in clean_body if isinstance(t, Store)]
+  if not reds or len(stores) != 1 or stores[0].atomic is not None:
+    return None
+  s_out_buf = stores[0].buf
+
+  # Reject if s_map contains nested loops/scatters/filters/expands
+  if any(
+    isinstance(sub, (ir.ForRange, ir.While, ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.IndexScan, IndexMap))
+    for _, t in clean_body
+    for sub in ir.walk_stmts([t])
+  ):
+    return None
+
+  batch_shape = s_map.shape[:-2]
+  batch_index = s_map.index[:-2]
+  m_dim, n_dim = s_map.shape[-2], s_map.shape[-1]
+
+  # Find a top-level IndexReduce consuming a single-use contraction K = C_kv @ W_uk
+  matched_red_pos: int | None = None
+  k_prod: _BilinearContraction | None = None
+  k_info: dict | None = None
+
+  for red_pos, red in reds:
+    assert isinstance(red, IndexReduce)
+    before_assigns = [t for pos, t in clean_body if pos < red_pos and isinstance(t, Assign)]
+    extracted = _extract_reduce_semiring_stages(s_map, red, before_assigns)
+    if extracted is None:
+      continue
+    a_st, b_st, sr, fold, elt = extracted
+    for p_uid, cand in contractions.items():
+      if cand.stmt_idx >= s_idx:
+        continue
+      if not (_stage_uses_buf(a_st, p_uid) or _stage_uses_buf(b_st, p_uid)):
+        continue
+      # Verify p_uid is not read by any other statement in s_map.body outside red
+      other_stmts = [t for pos, t in clean_body if pos != red_pos]
+      if any(_stmt_uses_uid(ot, p_uid) for ot in other_stmts):
+        continue
+      if _buf_used_outside(stmts, p_uid, {cand.stmt_idx, s_idx}):
+        continue
+      info = _analyze_chain(
+        cand,
+        batch_shape,
+        batch_index,
+        m_dim,
+        n_dim,
+        red.shape[0],
+        a_st,
+        b_st,
+        facts,
+        cons_semiring=sr,
+        cons_fold_template=fold,
+      )
+      if info is not None:
+        matched_red_pos = red_pos
+        k_prod = cand
+        k_info = info
+        break
+    if k_info is not None:
+      break
+
+  if k_info is None or k_prod is None or matched_red_pos is None:
+    return None
+
+  # Also check if a downstream O = P @ V contraction has an unabsorbed V = C_kv @ W_uv
+  v_prod_matched: _BilinearContraction | None = None
+  v_info: dict | None = None
+  o_idx: int | None = None
+  o_bc: _BilinearContraction | None = None
+  chain_bufs: set[int] = {s_out_buf.uid}
+
+  defuse = _match_attention_chain_defuse(
+    stmts, s_idx, s_out_buf, batch_shape, m_dim, n_dim, facts, forbidden_reads={k_prod.out_buf.uid}
+  )
+  if defuse is not None:
+    _, cand_o_idx, mid_contractions, cbufs = defuse
+    cand_o_bc = _extract_bilinear(stmts[cand_o_idx], cand_o_idx, facts)
+    if cand_o_bc is not None and _is_standard_dot(cand_o_bc.semiring):
+      for cand in [*contractions.values(), *mid_contractions]:
+        if cand.stmt_idx >= cand_o_idx or cand.stmt_idx in (s_idx, k_prod.stmt_idx):
+          continue
+        if not _is_standard_dot(cand.semiring):
+          continue
+        p_uid = cand.out_buf.uid
+        if _stage_uses_buf(cand_o_bc.a_stage, p_uid) or _stage_uses_buf(cand_o_bc.b_stage, p_uid):
+          vinf = _analyze_chain(
+            cand,
+            cand_o_bc.batch_shape,
+            cand_o_bc.batch_index,
+            cand_o_bc.dim0,
+            cand_o_bc.dim1,
+            cand_o_bc.k_dim,
+            cand_o_bc.a_stage,
+            cand_o_bc.b_stage,
+            facts,
+          )
+          if vinf is not None and not _buf_used_outside(stmts, p_uid, {cand.stmt_idx, cand_o_idx}):
+            v_prod_matched = cand
+            v_info = vinf
+            o_idx = cand_o_idx
+            o_bc = cand_o_bc
+            chain_bufs = cbufs
+            break
+
+  end_stmt_idx = o_idx if (v_info is not None and o_idx is not None) else s_idx
+  start_idx = k_prod.stmt_idx
+  if v_prod_matched is not None and v_prod_matched.stmt_idx < start_idx:
+    start_idx = v_prod_matched.stmt_idx
+  span_set = set(range(start_idx, end_stmt_idx + 1))
+
+  k_uid = k_prod.out_buf.uid
+  v_uid = v_prod_matched.out_buf.uid if v_prod_matched is not None else -1
+  out_buf_uid = o_bc.out_buf.uid if (v_info is not None and o_bc is not None) else s_out_buf.uid
+  skip_in_abs = {k_prod.stmt_idx, s_idx}
+  if v_prod_matched is not None and o_idx is not None:
+    skip_in_abs.update((v_prod_matched.stmt_idx, o_idx))
+  protected_uids = {k_uid, v_uid} | (chain_bufs if v_info is not None else set())
+
+  hoisted_indices: set[int] = set()
+  for idx_s in range(start_idx, end_stmt_idx + 1):
+    st = stmts[idx_s]
+    if isinstance(st, Alloc) and st.var.uid == out_buf_uid:
+      hoisted_indices.add(idx_s)
+      continue
+    if idx_s in skip_in_abs:
+      continue
+    if isinstance(st, (Assign, Check)):
+      hoisted_indices.add(idx_s)
+      continue
+    if isinstance(st, Alloc) and st.var.uid not in protected_uids:
+      if _buf_used_outside(stmts, st.var.uid, span_set) or any(
+        inf is not None and any(_stage_uses_buf(inf[key], st.var.uid) for key in ("u_stage", "v_stage", "w_stage"))
+        for inf in (k_info, v_info)
+      ):
+        hoisted_indices.add(idx_s)
+    elif isinstance(st, IndexMap):
+      written = {t.buf.uid for t in ir.walk_stmts(st.body) if isinstance(t, Store)}
+      if not (written & protected_uids):
+        if any(
+          _buf_used_outside(stmts, wu, span_set)
+          or any(
+            inf is not None and any(_stage_uses_buf(inf[key], wu) for key in ("u_stage", "v_stage", "w_stage"))
+            for inf in (k_info, v_info)
+          )
+          for wu in written
+        ):
+          hoisted_indices.add(idx_s)
+
+  hoisted_bufs: set[int] = set()
+  for idx_s in hoisted_indices:
+    st = stmts[idx_s]
+    if isinstance(st, IndexMap):
+      for t in ir.walk_stmts(st.body):
+        if isinstance(t, Store):
+          hoisted_bufs.add(t.buf.uid)
+  for idx_s in range(start_idx, end_stmt_idx + 1):
+    if idx_s not in hoisted_indices:
+      st = stmts[idx_s]
+      if isinstance(st, Alloc) and st.var.uid in hoisted_bufs:
+        hoisted_indices.add(idx_s)
+
+  # Ensure no non-hoisted Alloc in span escapes outside span_set
+  for idx_s in range(start_idx, end_stmt_idx + 1):
+    if idx_s in hoisted_indices:
+      continue
+    st = stmts[idx_s]
+    if isinstance(st, Alloc) and st.var.uid != out_buf_uid and _buf_used_outside(stmts, st.var.uid, span_set):
+      return None
+
+  hoisted_before = [stmts[idx_s] for idx_s in range(start_idx, end_stmt_idx + 1) if idx_s in hoisted_indices]
+  inner_orig = [stmts[idx_s] for idx_s in range(start_idx, end_stmt_idx + 1) if idx_s not in hoisted_indices]
+
+  inner_abs: list[Stmt] = []
+  deferred_releases: list[Stmt] = []
+  for idx_s in range(start_idx, end_stmt_idx + 1):
+    if idx_s in hoisted_indices:
+      continue
+    st = stmts[idx_s]
+    if idx_s == k_prod.stmt_idx or (isinstance(st, Alloc) and st.var.uid == k_uid):
+      continue
+    if v_prod_matched is not None and (
+      idx_s == v_prod_matched.stmt_idx or (isinstance(st, Alloc) and st.var.uid == v_uid)
+    ):
+      continue
+    if idx_s == s_idx:
+      for ps in _build_epilogue_reassoc_stmts(s_map, matched_red_pos, k_info, None):
+        if isinstance(ps, Release):
+          deferred_releases.append(ps)
+        else:
+          inner_abs.append(ps)
+      continue
+    if o_idx is not None and idx_s == o_idx and v_info is not None and o_bc is not None:
+      for ps in _build_reassoc_pair(
+        v_info, o_bc.out_buf, o_bc.scale, None, None, None, None, None, None, loc=o_bc.stmt.loc
+      ):
+        if isinstance(ps, Release):
+          deferred_releases.append(ps)
+        else:
+          inner_abs.append(ps)
+      continue
+    inner_abs.append(st)
+  inner_abs.extend(deferred_releases)
+
+  orig_total, abs_total = _reassoc_cost_exprs(k_info)
+  if v_info is not None:
+    vo, vr = _reassoc_cost_exprs(v_info)
+    orig_total = iadd(orig_total, vo)
+    abs_total = iadd(abs_total, vr)
+
+  s_orig = _eval_static_cost(orig_total)
+  s_abs = _eval_static_cost(abs_total)
+  if s_orig is not None and s_abs is not None:
+    if s_abs < s_orig:
+      for s_c in inner_abs:
+        if isinstance(s_c, Alloc) and s_c.var not in owner.owned:
+          owner.owned.append(s_c.var)
+      return start_idx, end_stmt_idx + 1, [*hoisted_before, *inner_abs]
+    return None
+
+  inner_abs_cloned = _clone_stmt_list(inner_abs)
+  for s_c in inner_abs_cloned:
+    if isinstance(s_c, Alloc) and s_c.var not in owner.owned:
+      owner.owned.append(s_c.var)
+  cond = cmp("lt", abs_total, orig_total)
+  return start_idx, end_stmt_idx + 1, [*hoisted_before, If(cond, inner_abs_cloned, inner_orig)]
+
+
+def _try_3d_semiring_chain_at(
+  stmts: list[Stmt],
+  c_idx: int,
+  cons_map: IndexMap,
+  facts: IndexFacts,
+  owner: Scope,
+) -> tuple[int, int, list[Stmt]] | None:
+  """Reassociate a vertically-fused 3D broadcast semiring chain:
+
+      map(M, R) { [if N > 0:] red(K, A(i, k) (*) B(k, r)); map(N) { tmp[i, r, j] = red (*) C(r, j) } }
+      map(M, N) { red(R, tmp[i, r, j]); out[i, j] = red2 }
+
+  into ``M[j, k] = (+)_r C(r, j) (*) B(k, r); out[i, j] = (+)_k A(i, k) (*) M[j, k]``,
+  eliminating the O(M * R * N) 3D temporary buffer.
+  """
+  if cons_map.ordered or len(cons_map.shape) != 2 or cons_map.scope.owned:
+    return None
+  c_body = [
+    t
+    for t in cons_map.body
+    if not (isinstance(t, ReleaseScope) and t.scope is cons_map.scope) and not isinstance(t, ir.Comment)
+  ]
+  c_reds = [k for k, t in enumerate(c_body) if isinstance(t, IndexReduce)]
+  if len(c_reds) != 1:
+    return None
+  c_red = c_body[c_reds[0]]
+  assert isinstance(c_red, IndexReduce)
+  c_before = c_body[: c_reds[0]]
+  c_after = c_body[c_reds[0] + 1 :]
+  c_stores = [t for t in c_after if isinstance(t, Store)]
+  if len(c_stores) != 1 or c_stores[0].atomic is not None:
+    return None
+  if c_red.where is not None or c_red.scope.owned or len(c_red.shape) != 1 or len(c_red.folds) != 1:
+    return None
+  c_fold = c_red.folds[0]
+  if c_fold.carries:
+    return None
+  c_after_map = {t.var.uid: t.value for t in c_after if isinstance(t, Assign)}
+  if not (
+    isinstance(_resolve_local(c_stores[0].value, c_after_map), Var)
+    and _resolve_local(c_stores[0].value, c_after_map).uid == c_fold.result.uid
+  ):
+    return None
+
+  c_defs = {t.var.uid: t.value for t in (*c_before, *c_red.body) if isinstance(t, Assign)}
+  c_val = _resolve_local(c_fold.value, c_defs)
+  if not isinstance(c_val, Load):
+    return None
+  tmp_buf = c_val.buf
+  m_dim, n_dim = cons_map.shape
+  r_dim = c_red.shape[0]
+  ci, cj = cons_map.index
+  cr = c_red.index[0]
+
+  c_facts = facts.fork()
+  for t in (*c_before, *c_red.body, *c_after):
+    c_facts.record_stmt(t)
+  if not c_facts.same_expr(c_stores[0].index, row_major_index((ci, cj), (m_dim, n_dim))):
+    return None
+  if not c_facts.same_expr(c_val.index, row_major_index((ci, cr, cj), (m_dim, r_dim, n_dim))):
+    return None
+
+  # Locate producer IndexMap writing tmp_buf
+  p_idx: int | None = None
+  for k in range(c_idx - 1, -1, -1):
+    st = stmts[k]
+    if isinstance(st, IndexMap) and any(
+      isinstance(sub, Store) and sub.buf.uid == tmp_buf.uid for sub in ir.walk_stmts(st.body)
+    ):
+      p_idx = k
+      break
+  if p_idx is None or _buf_used_outside(stmts, tmp_buf.uid, {p_idx, c_idx}):
+    return None
+  prod_map = stmts[p_idx]
+  assert isinstance(prod_map, IndexMap)
+  if prod_map.ordered or len(prod_map.shape) != 2 or prod_map.scope.owned:
+    return None
+  if not (facts.same_expr(prod_map.shape[0], m_dim) and facts.same_expr(prod_map.shape[1], r_dim)):
+    return None
+
+  p_body = [
+    t
+    for t in prod_map.body
+    if not (isinstance(t, ReleaseScope) and t.scope is prod_map.scope) and not isinstance(t, ir.Comment)
+  ]
+  # Unwrap optional `if (N > 0): ...` guard inserted by vertical fusion
+  if len(p_body) == 1 and isinstance(p_body[0], If) and not p_body[0].orelse:
+    p_body = [t for t in p_body[0].then if not isinstance(t, ir.Comment)]
+  if len(p_body) < 2 or not isinstance(p_body[-1], IndexMap):
+    return None
+  inner_n_map = p_body[-1]
+  p_reds = [k for k, t in enumerate(p_body[:-1]) if isinstance(t, IndexReduce)]
+  if len(p_reds) != 1 or len(inner_n_map.shape) != 1 or not facts.same_expr(inner_n_map.shape[0], n_dim):
+    return None
+  p_red = p_body[p_reds[0]]
+  assert isinstance(p_red, IndexReduce)
+  p_before = [t for t in p_body[: p_reds[0]] if isinstance(t, Assign)]
+
+  extracted = _extract_reduce_semiring_stages(prod_map, p_red, p_before)
+  if extracted is None:
+    return None
+  u_stage, v_stage, sr, p_fold, elt = extracted
+  # Verify consumer fold uses the exact same semiring
+  c_sr = _infer_semiring_cached(c_fold, sr.mul_op, elt)
+  if c_sr is None or c_sr.add_op != sr.add_op or c_sr.mul_op != sr.mul_op:
+    return None
+  if p_fold.combine or c_fold.combine:
+    ok, _ = folds_equivalent_ir(p_fold, c_fold, elt)
+    if not ok:
+      return None
+
+  # Verify inner_n_map stores `p_red.result (*) C(r, j)` into `tmp_buf[i, r, j]`
+  in_body = [
+    t
+    for t in inner_n_map.body
+    if not (isinstance(t, ReleaseScope) and t.scope is inner_n_map.scope) and not isinstance(t, ir.Comment)
+  ]
+  in_stores = [t for t in in_body if isinstance(t, Store)]
+  if len(in_stores) != 1 or in_stores[0].buf.uid != tmp_buf.uid or in_stores[0].atomic is not None:
+    return None
+  in_defs = {t.var.uid: t.value for t in in_body if isinstance(t, Assign)}
+  in_val = _resolve_local(in_stores[0].value, in_defs)
+  if not (isinstance(in_val, Prim) and in_val.op == sr.mul_op and len(in_val.args) == 2):
+    return None
+  pi, pr = prod_map.index
+  pj = inner_n_map.index[0]
+  p_facts = facts.fork()
+  for t in (*p_before, *in_body):
+    p_facts.record_stmt(t)
+  if not p_facts.same_expr(in_stores[0].index, row_major_index((pi, pr, pj), (m_dim, r_dim, n_dim))):
+    return None
+
+  e0, e1 = in_val.args
+  if isinstance(e0, Var) and e0.uid == p_fold.result.uid:
+    c_expr = e1
+  elif isinstance(e1, Var) and e1.uid == p_fold.result.uid:
+    c_expr = e0
+  else:
+    return None
+  if not is_pure_expr(c_expr) or any(isinstance(v, Var) and v.uid == pi.uid for v in ir.walk_expr(c_expr)):
+    return None
+
+  # Build W stage indexed by (j, r)
+  wj, wr = Var("sw_j", I), Var("sw_r", I)
+  w_cl = Cloner({pj.uid: wj, pr.uid: wr})
+  w_stage = TileStage(
+    buf=Var("sw_buf", BufType(elt)),
+    shape=(n_dim, r_dim),
+    index=(wj, wr),
+    body=[],
+    value=w_cl.expr(c_expr),
+    scope=Scope("stage"),
+  )
+
+  # Assemble chain info: Original T[m, r] = U(m, k) (*) V(r, k); Y[m, n] = T[m, r] (*) W(n, r)
+  info = {
+    "t_is_lhs": True,
+    "u_stage": u_stage,  # (m, k)
+    "v_stage": v_stage,  # (r, k)
+    "w_stage": w_stage,  # (n, r)
+    "u_dim": m_dim,
+    "k_dim": r_dim,
+    "r_dim": p_red.shape[0],
+    "p_dim": n_dim,
+    "batch_shape": (),
+    "batch_index": (),
+    "prod_batch_shape": (),
+    "elt": elt,
+    "semiring": sr,
+    "fold_template": p_fold,
+  }
+  orig_c, reassoc_c = _reassoc_cost_exprs(info)
+  s_orig = _eval_static_cost(orig_c)
+  s_reassoc = _eval_static_cost(reassoc_c)
+  if s_orig is not None and s_reassoc is not None and s_reassoc >= s_orig:
+    return None
+
+  # Drop tmp_buf's Alloc (which precedes p_idx) if we statically reassociate, or move inside orig_body
+  start_idx = p_idx
+  alloc_idx = next(
+    (k for k in range(p_idx - 1, -1, -1) if isinstance(stmts[k], Alloc) and stmts[k].var.uid == tmp_buf.uid),
+    None,
+  )
+  if alloc_idx is not None:
+    start_idx = alloc_idx
+  end_idx = c_idx + 1
+  hoisted: list[Stmt] = []
+  orig_body: list[Stmt] = []
+  for k in range(start_idx, end_idx):
+    st = stmts[k]
+    if k in (p_idx, c_idx) or (isinstance(st, Alloc) and st.var.uid == tmp_buf.uid):
+      orig_body.append(st)
+    else:
+      hoisted.append(st)
+
+  reassoc_body = _build_reassoc_pair(info, c_stores[0].buf, None, None, None, None, None, None, owner, loc=cons_map.loc)
+  if s_orig is not None and s_reassoc is not None:
+    if tmp_buf in owner.owned:
+      owner.owned.remove(tmp_buf)
+    return start_idx, end_idx, [*hoisted, *reassoc_body]
+  cond = cmp("lt", reassoc_c, orig_c)
+  return start_idx, end_idx, [*hoisted, If(cond, reassoc_body, orig_body)]
 
 
 def _try_general_chain_at(
@@ -914,9 +1753,14 @@ def _try_general_chain_at(
   owner: Scope,
   contractions: dict[int, _BilinearContraction],
 ) -> tuple[int, int, list[Stmt]] | None:
-  """Rewrite a general 2-contraction chain ``T = U @ V^T; Y = W @ T^T`` when cheaper."""
+  """Rewrite a general 2-contraction semiring chain ``T = U (*) V^T; Y = W (*) T^T`` when cheaper."""
   for p_uid, prod in contractions.items():
     if prod.stmt_idx >= c_idx:
+      continue
+    # Do not double-wrap non-dot factor buffers already planned by index_network with OrderGuard
+    if prod.out_buf.name.startswith("factor_") and not (
+      prod.semiring.add_op == "add" and prod.semiring.mul_op == "mul"
+    ):
       continue
     if not (_stage_uses_buf(cons.a_stage, p_uid) or _stage_uses_buf(cons.b_stage, p_uid)):
       continue
@@ -930,6 +1774,8 @@ def _try_general_chain_at(
       cons.a_stage,
       cons.b_stage,
       facts,
+      cons_semiring=cons.semiring,
+      cons_fold_template=cons.fold_template,
     )
     if info is None:
       continue
@@ -1007,7 +1853,7 @@ def _reassociate_block(
     else:
       out_stmts.append(s)
 
-  # Scan block for MLA attention absorption first (so K+V absorb together), then general chains
+  # Scan block for MLA attention absorption first (so K+V absorb together), then general semiring chains
   work = out_stmts
   changed = True
   while changed:
@@ -1018,7 +1864,7 @@ def _reassociate_block(
       f.record_stmt(s)
       if not isinstance(s, IndexMap):
         continue
-      # 1. Try MLA attention absorption anchored at score contraction S
+      # 1. Try MLA attention absorption anchored at score contraction S (softmax + def-use nonlinearities)
       sc = _match_score_contraction(s, idx, f)
       if sc is not None:
         mla = _try_mla_absorb_at(work, idx, sc, f, binfo, owner, contractions)
@@ -1027,11 +1873,14 @@ def _reassociate_block(
           work = work[:lo] + repl + work[hi:]
           changed = True
           break
-      # 2. Try general 2-contraction chain (LoRA, MLP, Kronecker)
+      # 2. Try general 2-contraction semiring chain (LoRA, MLP, tropical, boolean, log-semiring)
       bc = _extract_bilinear(s, idx, f)
       if bc is not None:
-        feeds_softmax = sc is not None and _match_softmax_chain(work, idx + 1, sc, f) is not None
-        if not feeds_softmax:
+        feeds_attn = sc is not None and (
+          _match_softmax_chain(work, idx + 1, sc, f) is not None
+          or _match_attention_chain_defuse(work, idx, sc.out_buf, sc.batch_shape, sc.m_dim, sc.n_dim, f) is not None
+        )
+        if not feeds_attn:
           gen = _try_general_chain_at(work, idx, bc, f, owner, contractions)
           if gen is not None:
             lo, hi, repl = gen
@@ -1039,6 +1888,22 @@ def _reassociate_block(
             changed = True
             break
         contractions[bc.out_buf.uid] = bc
+        continue
+      # 3. Try fused-epilogue / multi-reduce MLA absorption (sigmoid, ReLU^2, tanh softcap, ALiBi, RoPE)
+      if contractions:
+        ep_mla = _try_epilogue_mla_absorb_at(work, idx, s, f, owner, contractions)
+        if ep_mla is not None:
+          lo, hi, repl = ep_mla
+          work = work[:lo] + repl + work[hi:]
+          changed = True
+          break
+      # 4. Try vertically-fused 3D broadcast semiring chain (tropical min/+, max/+, boolean or/and)
+      sem3 = _try_3d_semiring_chain_at(work, idx, s, f, owner)
+      if sem3 is not None:
+        lo, hi, repl = sem3
+        work = work[:lo] + repl + work[hi:]
+        changed = True
+        break
   return work
 
 

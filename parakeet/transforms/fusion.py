@@ -20,12 +20,14 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 from ..ndtypes import Bool
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Assign, Const, Expr, IndexFilter, IndexMap, IndexReduce, IndexScan, IndexScatter, Var
+from .algebraic_properties import CoupledGroupLaw, _prim_identity, analyze_combiner_ir, infer_homomorphism_ir
 from .analysis import (
   _EXPENSIVE_PRIMS,
   CHEAP_FUSE_COST,
@@ -38,6 +40,9 @@ from .analysis import (
 )
 from .normalize import split_invariant_map, squeeze_unit_map
 from .simplify import drop_buffers, has_effects
+
+_FOLD_LAW_CACHE: dict[object, tuple[CoupledGroupLaw, ...]] = {}
+_FOLD_CACHE_LIMIT = 2048
 
 
 def resolved(e: Expr, defs: dict[int, Expr], budget: int = 20) -> Expr:
@@ -1569,6 +1574,104 @@ def fuse_filters(fn: ir.Function, options) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _combiner_struct_key(
+  block: list[ir.Stmt],
+  left_vars: list[Var],
+  right_vars: list[Var],
+  out_exprs: list[Expr],
+) -> object:
+  vmap: dict[int, object] = {}
+  for i, v in enumerate(left_vars):
+    vmap[v.uid] = ("L", i, v.type.strong.name)
+  for i, v in enumerate(right_vars):
+    vmap[v.uid] = ("R", i, v.type.strong.name)
+  nxt = [0]
+
+  def _ek(e: Expr) -> object:
+    if isinstance(e, Var):
+      return vmap.get(e.uid, ("F", e.uid, e.type.strong.name))
+    if isinstance(e, Const):
+      val = e.value
+      if isinstance(val, float) and math.isnan(val):
+        return ("C", "nan", e.type.strong.name)
+      return ("C", val, e.type.strong.name)
+    if isinstance(e, ir.Cast):
+      return ("Cast", e.type.strong.name, _ek(e.arg))
+    if isinstance(e, ir.Prim):
+      return ("P", e.op, e.type.strong.name, tuple(_ek(a) for a in e.args))
+    return ("O", type(e).__name__, id(e))
+
+  def _bk(stmts: list[ir.Stmt]) -> tuple:
+    items: list[object] = []
+    for st in stmts:
+      if isinstance(st, Assign):
+        rhs = _ek(st.value)
+        slot = vmap.get(st.var.uid)
+        if slot is None:
+          slot = ("T", nxt[0], st.var.type.strong.name)
+          nxt[0] += 1
+          vmap[st.var.uid] = slot
+        items.append(("A", slot, rhs))
+      elif isinstance(st, ir.If):
+        items.append(("I", _ek(st.cond), _bk(st.then), _bk(st.orelse)))
+      elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
+        continue
+      else:
+        items.append(("X", type(st).__name__))
+    return tuple(items)
+
+  return (tuple(v.type.strong.name for v in left_vars), _bk(block), tuple(_ek(e) for e in out_exprs))
+
+
+def _analyze_combiner_cached(
+  block: list[ir.Stmt],
+  left_vars: list[Var],
+  right_vars: list[Var],
+  out_exprs: list[Expr],
+) -> tuple[CoupledGroupLaw, ...]:
+  ck = _combiner_struct_key(block, left_vars, right_vars, out_exprs)
+  hit = _FOLD_LAW_CACHE.get(ck)
+  if hit is not None:
+    return hit
+  laws = analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
+  if len(_FOLD_LAW_CACHE) >= _FOLD_CACHE_LIMIT:
+    _FOLD_LAW_CACHE.clear()
+  _FOLD_LAW_CACHE[ck] = laws
+  return laws
+
+
+def _fold_is_associative(f: ir.Fold) -> bool:
+  """Certify whether ``f`` (primitive or coupled ``Fold`` + ``Carry``) is associative."""
+  if f.op in ops.ASSOCIATIVE and not f.combine and not f.carries:
+    return True
+  left_vars = [f.a, *(c.a for c in f.carries)]
+  right_vars = [f.b, *(c.b for c in f.carries)]
+  outs = [f.combined, *(c.combined for c in f.carries)]
+  laws = _analyze_combiner_cached(f.combine, left_vars, right_vars, outs)
+  return bool(laws) and all(law.associative for law in laws)
+
+
+def _fold_init_is_exact_identity(f: ir.Fold) -> bool:
+  """True if ``f`` has no carries and ``f.init`` equals its proven monoid identity."""
+  if f.carries or not isinstance(f.init, Const):
+    return False
+  ident_val: object = None
+  if f.op in ops.ASSOCIATIVE and not f.combine:
+    ident_val = _prim_identity(f.op, f.a.type)
+  else:
+    laws = _analyze_combiner_cached(f.combine, [f.a], [f.b], [f.combined])
+    if len(laws) == 1 and laws[0].associative and laws[0].identity is not None:
+      ident_val = laws[0].identity[0]
+  if ident_val is None:
+    return False
+  ev = f.init.value
+  if isinstance(ev, float) and isinstance(ident_val, float):
+    if math.isnan(ev) or math.isnan(ident_val):
+      return False
+    return ev == ident_val
+  return ev == ident_val
+
+
 def simd_op(r: IndexReduce) -> str | None:
   """The operation a backend may vectorise the fold by, if there is one."""
   op = r.folds[0].op
@@ -1576,17 +1679,34 @@ def simd_op(r: IndexReduce) -> str | None:
 
 
 def compatible(a: IndexReduce, b: IndexReduce, defs: dict[int, Expr] | IndexFacts) -> bool:
-  """True if two ``IndexReduce`` statements can safely share one loop."""
+  """True if two ``IndexReduce`` statements can safely share one loop.
+
+  Allows mixing compatible associative siblings such as ``(add, max)`` or
+  ``(sum, max, min)`` while preserving parallelism and empty-input semantics.
+  """
   if len(a.shape) != len(b.shape) or a.parallel != b.parallel or a.where is not None or b.where is not None:
-    return False
-  if (a.folds[0].init is None) != (b.folds[0].init is None):
     return False
   if has_effects(a.body) or has_effects(b.body):
     return False
-  # do not trade a vectorised loop for a fused one that is not
-  if simd_op(a) != simd_op(b):
+  if not same_shape(a.shape, b.shape, defs):
     return False
-  return same_shape(a.shape, b.shape, defs)
+  # Preserve parallel eligibility: do not merge an associative reduction with a non-associative one
+  a_assoc = all(f.op is not None for f in a.folds)
+  b_assoc = all(f.op is not None for f in b.folds)
+  if a_assoc != b_assoc:
+    return False
+  a_seeded = a.folds[0].init is not None
+  b_seeded = b.folds[0].init is not None
+  if a_seeded != b_seeded:
+    # Seeded (e.g. sum with init=0.0) + unseeded (e.g. max with empty=ValueError) can fuse
+    # into one unseeded pass iff every seeded fold starts from its exact algebraic identity
+    # and the unseeded side already raises on empty input.
+    seeded_r, unseeded_r = (a, b) if a_seeded else (b, a)
+    if not any(f.empty is not None for f in unseeded_r.folds):
+      return False
+    if not all(_fold_init_is_exact_identity(f) for f in seeded_r.folds):
+      return False
+  return True
 
 
 def absorb(a: IndexReduce, b: IndexReduce) -> None:
@@ -1594,7 +1714,16 @@ def absorb(a: IndexReduce, b: IndexReduce) -> None:
   cloner = Cloner({v.uid: v for v in defined([b]).values()})  # same names...
   cloner.m.update({v.uid: i for v, i in zip(b.index, a.index)})  # ...but the index of ``a``
   a.body.extend(cloner.stmt(t) for t in b.body)
-  a.folds.extend(cloner.fold(f) for f in b.folds)
+  cloned_folds = [cloner.fold(f) for f in b.folds]
+  a_seeded = a.folds[0].init is not None
+  b_seeded = cloned_folds[0].init is not None
+  if a_seeded != b_seeded:
+    # Normalize all folds to unseeded (lowering requires all folds to agree on init is None)
+    for f in a.folds:
+      f.init = None
+    for f in cloned_folds:
+      f.init = None
+  a.folds.extend(cloned_folds)
   a.scope.owned.extend(cloner.scope(b.scope).owned)
 
 
@@ -1632,13 +1761,188 @@ def _alpha_expr_key(e: Expr, idx_slots: dict[int, int], facts: IndexFacts) -> ob
   return ("?", id(e))
 
 
-def fuse_online_logsumexp(a: IndexReduce, b: IndexReduce, facts: IndexFacts) -> IndexReduce | None:
-  """Fuse adjacent ``m = max(x)`` followed by ``s = sum(exp(x - m))`` over the
-  same index space into ONE single-pass associative monoidal :class:`IndexReduce`
-  using :class:`~parakeet.syntax.ir.Carry`:
+def _expr_uses_uid(e: Expr, uid: int) -> bool:
+  return any(isinstance(x, Var) and x.uid == uid for x in ir.walk_expr(e))
 
-      (m_a, s_a) (+) (m_b, s_b) = (m_new, s_a * exp(m_a - m_new) + s_b * exp(m_b - m_new))
-      where m_new = max(m_a, m_b).
+
+def _match_weighted_factor(v: Expr, m_uid: int) -> tuple[Expr | None, Expr]:
+  """Split ``w * core(m)`` or ``core(m) * w`` into ``(w, core)`` where ``w`` is independent of ``m_uid``."""
+  if isinstance(v, ir.Prim) and v.op == "mul" and len(v.args) == 2:
+    lhs, rhs = v.args
+    l_uses = _expr_uses_uid(lhs, m_uid)
+    r_uses = _expr_uses_uid(rhs, m_uid)
+    if r_uses and not l_uses:
+      return lhs, rhs
+    if l_uses and not r_uses:
+      return rhs, lhs
+  return None, v
+
+
+def _match_power_of_ratio(expr: Expr, m_uid: int) -> tuple[Expr, float | Expr, bool] | None:
+  """Match ``(y / m) ** p`` or ``(y / m) * (y / m)`` returning ``(y, p_val_or_expr, is_even_int)``."""
+  # Case 1: (y / m) * (y / m)
+  if isinstance(expr, ir.Prim) and expr.op == "mul" and len(expr.args) == 2:
+    a0, a1 = expr.args
+    if (
+      isinstance(a0, ir.Prim)
+      and a0.op == "div"
+      and len(a0.args) == 2
+      and isinstance(a0.args[1], Var)
+      and a0.args[1].uid == m_uid
+      and isinstance(a1, ir.Prim)
+      and a1.op == "div"
+      and len(a1.args) == 2
+      and isinstance(a1.args[1], Var)
+      and a1.args[1].uid == m_uid
+      and ir.same(a0.args[0], a1.args[0])
+    ):
+      return a0.args[0], 2.0, True
+  # Case 2: pow(y / m, p)
+  if isinstance(expr, ir.Prim) and expr.op == "pow" and len(expr.args) == 2:
+    base, exp_e = expr.args
+    if (
+      isinstance(base, ir.Prim)
+      and base.op == "div"
+      and len(base.args) == 2
+      and isinstance(base.args[1], Var)
+      and base.args[1].uid == m_uid
+      and not _expr_uses_uid(exp_e, m_uid)
+    ):
+      if isinstance(exp_e, Const) and not isinstance(exp_e.value, bool):
+        pv = float(exp_e.value)
+        if math.isfinite(pv) and pv > 0.0:
+          is_even = pv == int(pv) and int(pv) % 2 == 0
+          return base.args[0], pv, is_even
+  return None
+
+
+def _match_div_by_total(
+  e: Expr, sum_uid: int, total_expr: Expr, facts: IndexFacts, scalar_defs: dict[int, Expr] | None = None
+) -> bool:
+  """True if ``e`` equals ``sum_uid / cast(total_expr, t)``."""
+  if isinstance(e, ir.Prim) and e.op == "div" and len(e.args) == 2:
+    num, den = e.args
+    if isinstance(num, Var) and num.uid == sum_uid:
+      den_u = den.arg if isinstance(den, ir.Cast) else den
+      if facts.same_expr(den_u, total_expr):
+        return True
+      for dmap in (scalar_defs, facts.defs):
+        if dmap is not None and isinstance(den, Var) and den.uid in dmap:
+          dv = dmap[den.uid]
+          dv_u = dv.arg if isinstance(dv, ir.Cast) else dv
+          if facts.same_expr(dv_u, total_expr):
+            return True
+  return False
+
+
+def _match_centered_sq(
+  expr: Expr,
+  sum_uid: int,
+  total_expr: Expr,
+  facts: IndexFacts,
+  local_defs: dict[int, Expr],
+  scalar_defs: dict[int, Expr] | None = None,
+) -> Expr | None:
+  """Match ``(x - mu) * (x - mu)`` or ``pow(x - mu, 2)`` where ``mu == sum_uid / total_expr``."""
+
+  def _extract_x_minus_mu(sub_e: Expr) -> Expr | None:
+    if not (isinstance(sub_e, ir.Prim) and sub_e.op == "sub" and len(sub_e.args) == 2):
+      return None
+    lhs, rhs = sub_e.args
+    rhs_r = _resolve_local_expr(rhs, local_defs)
+    if _match_div_by_total(rhs_r, sum_uid, total_expr, facts, scalar_defs):
+      return lhs
+    lhs_r = _resolve_local_expr(lhs, local_defs)
+    if _match_div_by_total(lhs_r, sum_uid, total_expr, facts, scalar_defs):
+      return rhs
+    return None
+
+  if isinstance(expr, ir.Prim) and expr.op == "mul" and len(expr.args) == 2:
+    x0 = _extract_x_minus_mu(expr.args[0])
+    x1 = _extract_x_minus_mu(expr.args[1])
+    if x0 is not None and x1 is not None and ir.same(x0, x1):
+      return x0
+  if isinstance(expr, ir.Prim) and expr.op == "pow" and len(expr.args) == 2:
+    base, exp_e = expr.args
+    if isinstance(exp_e, Const) and not isinstance(exp_e.value, bool) and float(exp_e.value) == 2.0:
+      return _extract_x_minus_mu(base)
+  return None
+
+
+def _pow_expr(u: Expr, p: float, t) -> Expr:
+  if p == 1.0:
+    return u
+  if p == 2.0:
+    return ops.prim("mul", (u, u), t)
+  if p == 3.0:
+    return ops.prim("mul", (ops.prim("mul", (u, u), t), u), t)
+  return ops.prim("pow", (u, Const(p, t)), t)
+
+
+def _is_provably_nonneg(expr: Expr, idx_slots: dict[int, int], facts: IndexFacts) -> bool:
+  """Return True iff ``expr`` is provably ``>= 0`` (or NaN) for all inputs."""
+  if isinstance(expr, Const):
+    v = expr.value
+    if isinstance(v, bool):
+      return True
+    if isinstance(v, (int, float)):
+      fv = float(v)
+      return not math.isnan(fv) and (fv > 0.0 or (fv == 0.0 and math.copysign(1.0, fv) > 0.0))
+    return False
+  if isinstance(expr, ir.Cast):
+    return _is_provably_nonneg(expr.arg, idx_slots, facts)
+  if isinstance(expr, ir.Prim):
+    op = expr.op
+    args = expr.args
+    if op in ("abs", "sqrt", "exp", "exp2") and len(args) == 1:
+      return True
+    if op == "mul" and len(args) == 2:
+      if _alpha_expr_key(args[0], idx_slots, facts) == _alpha_expr_key(args[1], idx_slots, facts):
+        return True
+      return _is_provably_nonneg(args[0], idx_slots, facts) and _is_provably_nonneg(args[1], idx_slots, facts)
+    if op == "pow" and len(args) == 2:
+      if isinstance(args[1], Const) and not isinstance(args[1].value, bool):
+        pv = float(args[1].value)
+        if math.isfinite(pv) and pv == int(pv) and int(pv) % 2 == 0 and pv > 0.0:
+          return True
+      return _is_provably_nonneg(args[0], idx_slots, facts)
+    if op in ("add", "min") and len(args) == 2:
+      return _is_provably_nonneg(args[0], idx_slots, facts) and _is_provably_nonneg(args[1], idx_slots, facts)
+    if op == "max" and len(args) == 2:
+      return _is_provably_nonneg(args[0], idx_slots, facts) or _is_provably_nonneg(args[1], idx_slots, facts)
+    if op == "select" and len(args) == 3:
+      return _is_provably_nonneg(args[1], idx_slots, facts) and _is_provably_nonneg(args[2], idx_slots, facts)
+  return False
+
+
+def _prove_neg_min_max_hom(t) -> bool:
+  """Prove ``neg`` is a homomorphism ``(min) -> (max)`` via ``infer_homomorphism_ir``."""
+  ax, bx = Var("ha", t), Var("hb", t)
+  ay, by = Var("hc", t), Var("hd", t)
+  f_min = ir.Fold(Var("rmin", t), ax, ax, bx, [], ops.prim("min", (ax, bx), t), op="min")
+  f_max = ir.Fold(Var("rmax", t), ay, ay, by, [], ops.prim("max", (ay, by), t), op="max")
+  xv = Var("hx", t)
+  hom = infer_homomorphism_ir(ops.prim("neg", (xv,), t), xv, f_min, f_max, t, t)
+  return hom is not None
+
+
+def fuse_two_pass_monoid(
+  a: IndexReduce,
+  b: IndexReduce,
+  facts: IndexFacts,
+  between: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+  scalar_defs: dict[int, Expr] | None = None,
+) -> list[ir.Stmt] | None:
+  """General 2-pass-to-1-pass rescaled / semidirect monoid fusion certified via
+  :mod:`parakeet.transforms.algebraic_properties`.
+
+  Fuses:
+  - Online LSE: ``m = max(x)`` + ``s = sum(exp(x - m))``
+  - Weighted LSE: ``m = max(x)`` + ``s = sum(w * exp(x - m))``
+  - Softmin (unweighted & weighted): ``m = min(x)`` + ``s = sum([w *] exp(m - x))``
+  - Rescaled Lp-norm: ``m = max(|x|)`` + ``s = sum([w *] (|x| / m) ** p)``
+  - 2-pass variance / centered sum-of-squares: ``s = sum(x); mu = s / N; m2 = sum((x - mu)^2)``
+    into Chan's single-pass parallel Welford monoid ``(count, mean, m2)``.
   """
   if len(a.folds) != 1 or len(b.folds) != 1:
     return None
@@ -1649,58 +1953,247 @@ def fuse_online_logsumexp(a: IndexReduce, b: IndexReduce, facts: IndexFacts) -> 
   if has_effects(a.body) or has_effects(b.body) or a.scope.owned or b.scope.owned:
     return None
   f1, f2 = a.folds[0], b.folds[0]
-  if f1.op != "max" or f1.init is not None or f1.combine or f1.carries or f1.a.type.kind != "f":
+  if f1.combine or f1.carries or f2.combine or f2.carries:
     return None
-  if (
-    f2.op != "add"
-    or f2.combine
-    or f2.carries
-    or f2.a.type is not f1.a.type
-    or not (isinstance(f2.init, Const) and f2.init.value == 0.0)
-  ):
+  if f1.a.type.kind != "f" or f2.a.type is not f1.a.type:
     return None
-
-  a_locals = {t.var.uid: t.value for t in a.body if isinstance(t, Assign)}
-  b_locals = {t.var.uid: t.value for t in b.body if isinstance(t, Assign)}
-  v1 = _resolve_local_expr(f1.value, a_locals)
-  v2 = _resolve_local_expr(f2.value, b_locals)
-  # Match v2 == exp(x2 - f1.result)
-  if not (isinstance(v2, ir.Prim) and v2.op == "exp" and len(v2.args) == 1):
-    return None
-  sub_expr = v2.args[0]
-  if not (isinstance(sub_expr, ir.Prim) and sub_expr.op == "sub" and len(sub_expr.args) == 2):
-    return None
-  x2, sub_rhs = sub_expr.args
-  if sub_rhs is not f1.result:
-    return None
-
-  idx_a = {v.uid: k for k, v in enumerate(a.index)}
-  idx_b = {v.uid: k for k, v in enumerate(b.index)}
-  if _alpha_expr_key(v1, idx_a, facts) != _alpha_expr_key(x2, idx_b, facts):
+  if f2.op != "add" or not (isinstance(f2.init, Const) and f2.init.value == 0.0):
     return None
 
   t = f1.a.type
-  ma, mb = Var("ma", t), Var("mb", t)
-  sa, sb = Var("sa", t), Var("sb", t)
-  mnew = Var("mnew", t)
-  comb_stmts: list[ir.Stmt] = [Assign(mnew, ops.prim("max", (ma, mb), t))]
-  scale_a = ops.prim("mul", (sa, ops.prim("exp", (ops.prim("sub", (ma, mnew), t),), t)), t)
-  scale_b = ops.prim("mul", (sb, ops.prim("exp", (ops.prim("sub", (mb, mnew), t),), t)), t)
-  snew = ops.prim("add", (scale_a, scale_b), t)
-  carry = ir.Carry(f2.result, Const(1.0, t), sa, sb, snew)
-  fused_fold = ir.Fold(
-    result=f1.result,
-    value=f1.value,
-    a=ma,
-    b=mb,
-    combine=comb_stmts,
-    combined=mnew,
-    init=None,
-    op="online_lse",
-    empty=f1.empty,
-    carries=[carry],
-  )
-  return IndexReduce(a.shape, a.index, list(a.body), [fused_fold], a.scope, a.home, a.parallel, a.loc)
+  a_locals = {st.var.uid: st.value for st in a.body if isinstance(st, Assign)}
+  b_locals = {st.var.uid: st.value for st in b.body if isinstance(st, Assign)}
+  between_locals = {st.var.uid: st.value for st in between if isinstance(st, Assign)}
+  b_all_locals = {**between_locals, **b_locals}
+  v1 = _resolve_local_expr(f1.value, a_locals)
+  v2 = _resolve_local_expr(f2.value, b_locals)
+  idx_a = {v.uid: k for k, v in enumerate(a.index)}
+  idx_b = {v.uid: k for k, v in enumerate(b.index)}
+
+  def _clone_weight(w_expr: Expr | None) -> tuple[list[ir.Stmt], Expr]:
+    if w_expr is None:
+      return [], Const(1.0, t)
+    cl = Cloner({v.uid: u for v, u in zip(b.index, a.index, strict=True)})
+    wv = Var("w_val", t)
+    return [Assign(wv, ops.cast(cl.expr(w_expr), t))], wv
+
+  # --- Case 1: Exponential rescaled monoid (online LSE, weighted LSE, softmin) ---
+  if not between and f1.op in ("max", "min") and f1.init is None:
+    w_expr, core = _match_weighted_factor(v2, f1.result.uid)
+    if isinstance(core, ir.Prim) and core.op == "exp" and len(core.args) == 1:
+      sub_e = core.args[0]
+      if isinstance(sub_e, ir.Prim) and sub_e.op == "sub" and len(sub_e.args) == 2:
+        lhs_s, rhs_s = sub_e.args
+        is_max = f1.op == "max"
+        x2 = lhs_s if (is_max and rhs_s is f1.result) else (rhs_s if (not is_max and lhs_s is f1.result) else None)
+        if x2 is not None and _alpha_expr_key(v1, idx_a, facts) == _alpha_expr_key(x2, idx_b, facts):
+          ma, mb = Var("ma", t), Var("mb", t)
+          sa, sb = Var("sa", t), Var("sb", t)
+          mnew = Var("mnew", t)
+          comb_stmts: list[ir.Stmt] = [Assign(mnew, ops.prim(f1.op, (ma, mb), t))]
+          da = ops.prim("sub", (ma, mnew), t) if is_max else ops.prim("sub", (mnew, ma), t)
+          db = ops.prim("sub", (mb, mnew), t) if is_max else ops.prim("sub", (mnew, mb), t)
+          scale_a = ops.prim("mul", (sa, ops.prim("exp", (da,), t)), t)
+          scale_b = ops.prim("mul", (sb, ops.prim("exp", (db,), t)), t)
+          snew = ops.prim("add", (scale_a, scale_b), t)
+          laws = _analyze_combiner_cached(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])
+          certified = len(laws) == 1 and laws[0].associative and laws[0].kind == "rescaled_monoid"
+          dlaws: tuple[CoupledGroupLaw, ...] = ()
+          if not certified and not is_max:
+            # Certify softmin via order-reversing isomorphism `neg: (min) -> (max)` + dual max-LSE law
+            dma, dmb = Var("dma", t), Var("dmb", t)
+            dsa, dsb = Var("dsa", t), Var("dsb", t)
+            dmnew = Var("dmnew", t)
+            dsnew = ops.prim(
+              "add",
+              (
+                ops.prim("mul", (dsa, ops.prim("exp", (ops.prim("sub", (dma, dmnew), t),), t)), t),
+                ops.prim("mul", (dsb, ops.prim("exp", (ops.prim("sub", (dmb, dmnew), t),), t)), t),
+              ),
+              t,
+            )
+            dlaws = _analyze_combiner_cached(
+              [Assign(dmnew, ops.prim("max", (dma, dmb), t))], [dma, dsa], [dmb, dsb], [dmnew, dsnew]
+            )
+            certified = (
+              len(dlaws) == 1
+              and dlaws[0].associative
+              and dlaws[0].kind == "rescaled_monoid"
+              and _prove_neg_min_max_hom(t)
+            )
+          if certified:
+            # Guard +/-inf extreme merges (e.g. (-inf, -inf) -> (-inf, 0.0)) so a masked
+            # prefix or all-(-inf) parallel chunk never computes (-inf - -inf = NaN) and
+            # poisons later finite merges, while still matching two-pass NaN on all-inf input.
+            ext_c = Const(-math.inf if is_max else math.inf, t)
+            neg_inf_c = Const(-math.inf, t)
+            both_ext = Var("mext", Bool)
+            g_comb_stmts: list[ir.Stmt] = [
+              Assign(mnew, ops.prim(f1.op, (ma, mb), t)),
+              Assign(both_ext, ops.cmp("eq", mnew, ext_c)),
+            ]
+            g_da = ops.select(both_ext, neg_inf_c, da)
+            g_db = ops.select(both_ext, neg_inf_c, db)
+            g_snew = ops.prim(
+              "add",
+              (
+                ops.prim("mul", (sa, ops.prim("exp", (g_da,), t)), t),
+                ops.prim("mul", (sb, ops.prim("exp", (g_db,), t)), t),
+              ),
+              t,
+            )
+            cert_laws = laws if (len(laws) == 1 and laws[0].associative) else dlaws
+            _FOLD_LAW_CACHE[_combiner_struct_key(g_comb_stmts, [ma, sa], [mb, sb], [mnew, g_snew])] = cert_laws
+            extra_body, w_val = _clone_weight(w_expr)
+            s_raw = Var("lse_s_raw", t)
+            carry = ir.Carry(s_raw, w_val, sa, sb, g_snew)
+            op_tag = "online_lse" if (is_max and w_expr is None) else "structured"
+            fused_fold = ir.Fold(
+              result=f1.result,
+              value=f1.value,
+              a=ma,
+              b=mb,
+              combine=g_comb_stmts,
+              combined=mnew,
+              init=None,
+              op=op_tag,
+              empty=f1.empty,
+              carries=[carry],
+            )
+            nan_fix = Assign(
+              f2.result,
+              ops.select(ops.prim("isinf", (f1.result,), Bool), Const(math.nan, t), s_raw),
+            )
+            return [
+              IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
+              nan_fix,
+            ]
+
+  # --- Case 2: Rescaled Lp-norm: m = max(|x|) + s = sum([w *] (|x| / m) ** p) ---
+  if not between and f1.op == "max" and f1.init is None:
+    w_expr, core = _match_weighted_factor(v2, f1.result.uid)
+    lp_hit = _match_power_of_ratio(core, f1.result.uid)
+    if lp_hit is not None:
+      y2, p_val, is_even = lp_hit
+      assert isinstance(p_val, float)
+      v1_matches = _alpha_expr_key(v1, idx_a, facts) == _alpha_expr_key(y2, idx_b, facts)
+      if not v1_matches and is_even and isinstance(v1, ir.Prim) and v1.op == "abs" and len(v1.args) == 1:
+        v1_matches = _alpha_expr_key(v1.args[0], idx_a, facts) == _alpha_expr_key(y2, idx_b, facts)
+      if v1_matches and _is_provably_nonneg(v1, idx_a, facts):
+        ma, mb = Var("ma", t), Var("mb", t)
+        sa, sb = Var("sa", t), Var("sb", t)
+        mnew = Var("mnew", t)
+        is_zero = Var("mzero", Bool)
+        safe_m = Var("msafe", t)
+        zero_c = Const(0.0, t)
+        one_c = Const(1.0, t)
+        # Prove rational rescaled monoid associativity on integer p (or p=2 prototype for general positive p)
+        proof_p = p_val if p_val in (1.0, 2.0, 3.0) else 2.0
+        p_ma, p_mb = Var("pma", t), Var("pmb", t)
+        p_sa, p_sb = Var("psa", t), Var("psb", t)
+        p_mnew = Var("pmnew", t)
+        p_ra = _pow_expr(ops.prim("div", (p_ma, p_mnew), t), proof_p, t)
+        p_rb = _pow_expr(ops.prim("div", (p_mb, p_mnew), t), proof_p, t)
+        p_snew = ops.prim("add", (ops.prim("mul", (p_sa, p_ra), t), ops.prim("mul", (p_sb, p_rb), t)), t)
+        laws = _analyze_combiner_cached(
+          [Assign(p_mnew, ops.prim("max", (p_ma, p_mb), t))], [p_ma, p_sa], [p_mb, p_sb], [p_mnew, p_snew]
+        )
+        if len(laws) == 1 and laws[0].associative:
+          comb_stmts = [
+            Assign(mnew, ops.prim("max", (ma, mb), t)),
+            Assign(is_zero, ops.cmp("eq", mnew, zero_c)),
+            Assign(safe_m, ops.select(is_zero, one_c, mnew)),
+          ]
+          ra = _pow_expr(ops.prim("div", (ma, safe_m), t), p_val, t)
+          rb = _pow_expr(ops.prim("div", (mb, safe_m), t), p_val, t)
+          # Note: when is_zero holds (ma == mb == 0), safe_m == 1 so ra == rb == 0,
+          # keeping sa * 0.0 + sb * 0.0 so IEEE NaN (e.g. from inf * 0.0 or NaN * 0.0)
+          # propagates cleanly across both scalar steps and parallel chunk merges.
+          snew = ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t)
+          _FOLD_LAW_CACHE[_combiner_struct_key(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])] = laws
+          extra_body, w_val = _clone_weight(w_expr)
+          zero_elem = zero_c if w_expr is None else ops.prim("mul", (w_val, zero_c), t)
+          elem_s = ops.select(ops.cmp("eq", f1.value, zero_c), zero_elem, w_val)
+          s_raw = Var("lp_s_raw", t)
+          carry = ir.Carry(s_raw, elem_s, sa, sb, snew)
+          fused_fold = ir.Fold(
+            result=f1.result,
+            value=f1.value,
+            a=ma,
+            b=mb,
+            combine=comb_stmts,
+            combined=mnew,
+            init=None,
+            op="structured",
+            empty=f1.empty,
+            carries=[carry],
+          )
+          bad_m = ops.prim("or", (ops.cmp("eq", f1.result, zero_c), ops.prim("isinf", (f1.result,), Bool)), Bool)
+          nan_fix = Assign(f2.result, ops.select(bad_m, Const(math.nan, t), s_raw))
+          return [
+            IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
+            nan_fix,
+          ]
+
+  # --- Case 3: 2-pass variance / centered sum-of-squares -> single-pass Welford (count, mean, m2) ---
+  if f1.op == "add" and isinstance(f1.init, Const) and f1.init.value == 0.0:
+    total_expr = ops.iprod(a.shape)
+    x2 = _match_centered_sq(v2, f1.result.uid, total_expr, facts, b_all_locals, scalar_defs)
+    if x2 is not None and _alpha_expr_key(v1, idx_a, facts) == _alpha_expr_key(x2, idx_b, facts):
+      na, ma, m2a = Var("wna", t), Var("wma", t), Var("wm2a", t)
+      nb, mb, m2b = Var("wnb", t), Var("wmb", t), Var("wm2b", t)
+      nnew = Var("wnnew", t)
+      delta = Var("wdelta", t)
+      mnew = ops.prim("add", (ma, ops.prim("div", (ops.prim("mul", (delta, nb), t), nnew), t)), t)
+      m2_term = ops.prim(
+        "div",
+        (ops.prim("mul", (ops.prim("mul", (delta, delta), t), ops.prim("mul", (na, nb), t)), t), nnew),
+        t,
+      )
+      m2new = ops.prim("add", (ops.prim("add", (m2a, m2b), t), m2_term), t)
+      comb_stmts = [
+        Assign(nnew, ops.prim("add", (na, nb), t)),
+        Assign(delta, ops.prim("sub", (mb, ma), t)),
+      ]
+      laws = _analyze_combiner_cached(comb_stmts, [na, ma, m2a], [nb, mb, m2b], [nnew, mnew, m2new])
+      if len(laws) == 1 and laws[0].associative:
+        n_res = Var("wf_n", t)
+        m_res = Var("wf_mean", t)
+        zero_c = Const(0.0, t)
+        one_c = Const(1.0, t)
+        wf_fold = ir.Fold(
+          result=n_res,
+          value=one_c,
+          a=na,
+          b=nb,
+          combine=comb_stmts,
+          combined=nnew,
+          init=None,
+          op="structured",
+          carries=[
+            ir.Carry(m_res, f1.value, ma, mb, mnew),
+            ir.Carry(f2.result, zero_c, m2a, m2b, m2new),
+          ],
+        )
+        wf_red = IndexReduce(a.shape, a.index, list(a.body), [wf_fold], a.scope, a.home, a.parallel, a.loc)
+        return [
+          ir.If(
+            ops.cmp("gt", total_expr, ops.ZERO),
+            [wf_red, Assign(f1.result, ops.prim("mul", (n_res, m_res), t))],
+            [Assign(f1.result, zero_c), Assign(f2.result, zero_c)],
+          )
+        ]
+
+  return None
+
+
+def fuse_online_logsumexp(a: IndexReduce, b: IndexReduce, facts: IndexFacts) -> IndexReduce | None:
+  """Fuse 2-pass rescaled reductions (online LSE, weighted LSE, softmin, rescaled Lp-norm)
+  into a single-pass associative monoidal :class:`IndexReduce`."""
+  res = fuse_two_pass_monoid(a, b, facts)
+  if res is not None and len(res) == 1 and isinstance(res[0], IndexReduce):
+    return res[0]
+  return None
 
 
 def contains_reduce(s: IndexMap) -> bool:
@@ -2061,7 +2554,12 @@ def _scatter_siblings(block, k, s, facts, allocs, out):
 
 
 def fuse_block(
-  block: list, defs: dict[int, Expr] | IndexFacts, allocs: set[int] | BufferInfo, max_bufs: int = 20
+  block: list,
+  defs: dict[int, Expr] | IndexFacts,
+  allocs: set[int] | BufferInfo,
+  max_bufs: int = 20,
+  *,
+  allow_two_pass: bool = True,
 ) -> list:
   """Walk ``block`` merging adjacent compatible reductions and maps."""
   facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
@@ -2073,7 +2571,7 @@ def fuse_block(
       if isinstance(s, (IndexMap, IndexReduce)):
         sub_facts.activate_nonempty(s.shape)
       for b in subs:
-        b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs)
+        b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs, allow_two_pass=allow_two_pass)
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
@@ -2087,9 +2585,10 @@ def fuse_block(
     if isinstance(s, IndexReduce):
       # ``s`` may sink past independent scalar definitions (hoisted before ``s``)
       # and step past pure scalar post-processing of its own results (sunk after ``s``)
-      # to fuse with an independent sibling reduction.
+      # to fuse with an independent sibling reduction or a 2-pass rescaled/semidirect monoid.
       sunk: list = []
       sunk_defs: set[int] = {v.uid for f in s.folds for v in (f.result, *(c.result for c in f.carries))}
+      replaced_stmts: list[ir.Stmt] | None = None
       while True:
         hoist: list = []
         sink_more: list = []
@@ -2107,6 +2606,14 @@ def fuse_block(
             else:
               step_facts.record_stmt(t)
               hoist.append(t)
+          elif (
+            isinstance(t, ir.Check)
+            and not uses([t], sink_more_defs)
+            and not has_effects(s.body)
+            and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+          ):
+            step_facts.record_stmt(t)
+            hoist.append(t)
           else:
             break
           j += 1
@@ -2120,16 +2627,40 @@ def fuse_block(
             absorb(s, nxt)
             k = j + 1
             continue
-          # Online monoidal fusion: m = max(x); s = sum(exp(x - m)) -> 1-pass (m, s) monoid
-          if not sink_more and (online := fuse_online_logsumexp(s, nxt, step_facts)) is not None:
+          # General 2-pass-to-1-pass rescaled / semidirect monoid fusion
+          # (online LSE, weighted LSE, softmin, rescaled Lp-norm, 2-pass variance -> Welford)
+          if allow_two_pass:
+            scalar_ctx = {
+              st.var.uid: st.value
+              for st in (*out, *hoist, *sink_more)
+              if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType)
+            }
+            fused = fuse_two_pass_monoid(s, nxt, step_facts, between=sink_more, scalar_defs=scalar_ctx)
+          else:
+            fused = None
+          if fused is not None:
             out.extend(hoist)
             walk_facts = step_facts
-            s = online
-            sunk_defs = sunk_defs | {v.uid for f in s.folds for v in (f.result, *(c.result for c in f.carries))}
+            sunk.extend(sink_more)
             k = j + 1
-            continue
+            if isinstance(fused[0], IndexReduce) and all(
+              isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) for st in fused[1:]
+            ):
+              s = fused[0]
+              sunk = [*fused[1:], *sunk]
+              sunk_defs = (
+                sunk_defs
+                | {v.uid for f in s.folds for v in (f.result, *(c.result for c in f.carries))}
+                | {st.var.uid for st in fused[1:] if isinstance(st, Assign)}
+              )
+              continue
+            replaced_stmts = fused
+            break
         break
-      out.append(s)
+      if replaced_stmts is not None:
+        out.extend(replaced_stmts)
+      else:
+        out.append(s)
       out.extend(sunk)
       continue
     if isinstance(s, IndexMap):
@@ -2587,10 +3118,18 @@ def _row_major_expr(index: tuple[Var, ...], shape: tuple[Expr, ...]) -> Expr:
   return acc
 
 
-def _match_row_pipeline(s: IndexMap, facts: IndexFacts) -> tuple[Expr, bool] | None:
-  """If ``s`` is a non-contraction ``IndexMap(S)`` with 1+ sequential 1-D
-  associative ``IndexReduce((K,))`` stages and an optional trailing 1-D
-  ``IndexMap((K,))`` epilogue, return ``(K, has_epilogue)``."""
+def _is_pure_row_stmt(t: ir.Stmt) -> bool:
+  if isinstance(t, (Assign, ir.Comment)):
+    return True
+  if isinstance(t, ir.If):
+    return all(isinstance(sub, (Assign, ir.If, ir.Comment, ir.ReleaseScope)) for sub in ir.walk_stmts([t]))
+  return False
+
+
+def _match_row_pipeline(s: IndexMap, facts: IndexFacts) -> tuple[tuple[Expr, ...], bool] | None:
+  """If ``s`` is a non-contraction ``IndexMap(S)`` with 1+ sequential associative
+  ``IndexReduce(K_shape)`` stages (1D or multi-axis, primitive or coupled ``Fold``+``Carry``)
+  and an optional trailing ``IndexMap(K_shape)`` epilogue, return ``(K_shape, has_epilogue)``."""
   if not isinstance(s, IndexMap) or not s.parallel or s.ordered or s.scope.owned:
     return None
   if getattr(s, "monoidal", None) is not None:
@@ -2599,17 +3138,16 @@ def _match_row_pipeline(s: IndexMap, facts: IndexFacts) -> tuple[Expr, bool] | N
   if not body:
     return None
   has_ep = False
+  ep_shape: tuple[Expr, ...] | None = None
   if isinstance(body[-1], IndexMap):
     ep = body[-1]
-    if ep.ordered or ep.scope.owned or len(ep.shape) != 1:
+    if ep.ordered or ep.scope.owned or not ep.shape:
       return None
     if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(ep.body)):
       return None
     has_ep = True
-    ep_k = ep.shape[0]
+    ep_shape = ep.shape
     body = body[:-1]
-  else:
-    ep_k = None
 
   red_pos = [i for i, t in enumerate(body) if isinstance(t, IndexReduce)]
   if not red_pos:
@@ -2617,37 +3155,35 @@ def _match_row_pipeline(s: IndexMap, facts: IndexFacts) -> tuple[Expr, bool] | N
   lfacts = facts.fork()
   for t in body:
     lfacts.record_stmt(t)
-  k_dim: Expr | None = None
+  k_shape: tuple[Expr, ...] | None = None
   prev = 0
   for idx_i, pos in enumerate(red_pos):
     red = body[pos]
     assert isinstance(red, IndexReduce)
-    if red.scope.owned or red.where is not None or len(red.shape) != 1 or not red.folds:
+    if red.scope.owned or red.where is not None or not red.shape or not red.folds:
       return None
-    if not all(f.op in ("add", "mul", "max", "min") and not f.combine and not f.carries for f in red.folds):
-      return None
-    if not all(f.a.type.name in ("float32", "float64", "int32", "int64") for f in red.folds):
+    if not all(_fold_is_associative(f) for f in red.folds):
       return None
     if _looks_like_contraction(s, red):
       return None
-    if k_dim is None:
-      k_dim = red.shape[0]
-    elif not lfacts.same_expr(k_dim, red.shape[0]):
+    if k_shape is None:
+      k_shape = red.shape
+    elif not lfacts.same_shape(k_shape, red.shape):
       return None
     before = body[prev:pos] if idx_i == 0 else []
     nxt_p = red_pos[idx_i + 1] if idx_i + 1 < len(red_pos) else len(body)
     after = body[pos + 1 : nxt_p]
     prev = nxt_p
-    if not all(isinstance(t, (Assign, ir.Comment)) for t in (*before, *red.body)):
+    if not all(_is_pure_row_stmt(t) for t in (*before, *red.body)):
       return None
     if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(after)):
       return None
     if any(isinstance(t, (ir.Store, ir.IndexScatter)) for t in ir.walk_stmts(before)):
       return None
-  assert k_dim is not None
-  if has_ep and ep_k is not None and not lfacts.same_expr(k_dim, ep_k):
+  assert k_shape is not None
+  if has_ep and ep_shape is not None and not lfacts.same_shape(k_shape, ep_shape):
     return None
-  return k_dim, has_ep
+  return k_shape, has_ep
 
 
 def _row_local_stores(s: IndexMap, facts: IndexFacts, local_allocs: set[int]) -> dict[int, ir.Store] | None:
@@ -2759,7 +3295,8 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
 
     rp_s = _match_row_pipeline(s, walk_facts)
     if rp_s is not None:
-      k_dim, has_ep = rp_s
+      k_shape, has_ep = rp_s
+      k_rank = len(k_shape)
       if not has_ep:
         # Step over hoistable statements to inspect the immediately following operator
         s_reads, s_writes = buffer_accesses(s.body)
@@ -2803,13 +3340,12 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
             and not buffers_may_alias(s_writes - shared_uids, nxt_r, binfo)
             and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body))
           ):
-            # Rule B: Row-Pipeline(S; K) + Row-Reduce(S; K) -> Multi-stage Row-Pipeline(S; K)
+            # Rule B: Row-Pipeline(S; K...) + Row-Reduce/Pipeline(S; K...) -> Multi-stage Row-Pipeline(S; K...)
             rp_nxt = _match_row_pipeline(nxt, step_facts)
             if (
               rp_nxt is not None
-              and not rp_nxt[1]
               and step_facts.same_shape(s.shape, nxt.shape)
-              and step_facts.same_expr(k_dim, rp_nxt[0])
+              and step_facts.same_shape(k_shape, rp_nxt[0])
             ):
               nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
               cl = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)})
@@ -2832,20 +3368,21 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
                 changed = True
                 continue
 
-            # Rule C: Row-Pipeline(S; K) + Pure Map(*S, K) -> Row-Pipeline(S; K) with trailing epilogue
+            # Rule C: Row-Pipeline(S; K...) + Pure Map(*S, *K...) -> Row-Pipeline(S; K...) with trailing epilogue
             if (
               not contains_reduce(nxt)
-              and len(nxt.shape) == len(s.shape) + 1
-              and step_facts.same_shape(nxt.shape[:-1], s.shape)
-              and step_facts.same_expr(nxt.shape[-1], k_dim)
+              and len(nxt.shape) == len(s.shape) + k_rank
+              and step_facts.same_shape(nxt.shape[: len(s.shape)], s.shape)
+              and step_facts.same_shape(nxt.shape[len(s.shape) :], k_shape)
               and not any(
                 isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(nxt.body)
               )
             ):
               nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
-              ep_k = Var(nxt.index[-1].name, nxt.index[-1].type)
-              subst: dict[int, Expr] = {v.uid: u for v, u in zip(nxt.index[:-1], s.index)}
-              subst[nxt.index[-1].uid] = ep_k
+              ep_vars = tuple(Var(v.name, v.type) for v in nxt.index[len(s.shape) :])
+              subst: dict[int, Expr] = {v.uid: u for v, u in zip(nxt.index[: len(s.shape)], s.index)}
+              for v, ev in zip(nxt.index[len(s.shape) :], ep_vars):
+                subst[v.uid] = ev
               cl = Cloner(subst)
               for v in defined(nxt_body).values():
                 cl.var(v)
@@ -2860,7 +3397,7 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
                 new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone)
                 ep_scope = ir.Scope("loop")
                 ep_map = IndexMap(
-                  (k_dim,), (ep_k,), ep_rew + [ir.ReleaseScope(ep_scope)], ep_scope, False, False, nxt.loc
+                  k_shape, ep_vars, ep_rew + [ir.ReleaseScope(ep_scope)], ep_scope, False, False, nxt.loc
                 )
                 s.body[:] = new_s_body + [ep_map, ir.ReleaseScope(s.scope)]
                 out.extend(hoist)
@@ -2870,7 +3407,7 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
                 changed = True
                 continue
 
-    # Case 2: Pure single-output Map -> downstream Row-Pipeline (Rule A: (S)->(S;K), Rule D: (*S,K)->(S;K))
+    # Case 2: Pure single-output Map -> downstream Row-Pipeline (Rule A: (S)->(S;K...), Rule D: (*S,*K...)->(S;K...))
     m_s = match_single_output_map(s, walk_facts, binfo.local_allocs, binfo.store_counts)
     if (
       m_s is not None
@@ -2900,8 +3437,8 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
             ):
               rp_t = _match_row_pipeline(t, scan_facts)
               if rp_t is not None:
-                tk_dim, _ = rp_t
-                # Rule A: Pure row map (S) -> Row-Pipeline (S; K) (e.g. inv_std -> LN bwd)
+                tk_shape, _ = rp_t
+                # Rule A: Pure row map (S) -> Row-Pipeline (S; K...) (e.g. inv_std -> LN bwd)
                 if scan_facts.same_shape(s.shape, t.shape):
                   t_body = [st for st in t.body if not (isinstance(st, ir.ReleaseScope) and st.scope is t.scope)]
                   rm_key = scan_facts.expr_key(_row_major_expr(t.index, t.shape))
@@ -2917,11 +3454,11 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
                     gone.add(s_buf.uid)
                     changed = True
                     fused_into_rp = True
-                # Rule D: Cheap arithmetic (*S, K) map -> Row-Pipeline (S; K) (e.g. (dQ+dK+dV)*g1 -> LN1 bwd)
+                # Rule D: Cheap arithmetic (*S, *K...) map -> Row-Pipeline (S; K...)
                 elif (
-                  len(s.shape) == len(t.shape) + 1
-                  and scan_facts.same_shape(s.shape[:-1], t.shape)
-                  and scan_facts.same_expr(s.shape[-1], tk_dim)
+                  len(s.shape) == len(t.shape) + len(tk_shape)
+                  and scan_facts.same_shape(s.shape[: len(t.shape)], t.shape)
+                  and scan_facts.same_shape(s.shape[len(t.shape) :], tk_shape)
                   and op_cost(prefix) + expr_cost(s_val) <= 32
                   and not any(
                     isinstance(x, ir.Prim) and x.op in _EXPENSIVE_PRIMS
@@ -2982,11 +3519,13 @@ def fuse_row_pipelines(fn: ir.Function, options) -> None:
       break
     any_changed = True
   if any_changed:
-    # One sibling cleanup pass merges adjacent reductions newly unblocked (e.g. LN1 d_b1 + d_g1)
-    max_bufs = 96 if (target is not None and target.kind == "cuda") else 20
+    # One sibling cleanup pass merges adjacent reductions newly unblocked (e.g. LN1 d_b1 + d_g1).
+    # Keep CUDA warp-reduce row pipelines in multi-stage primitive form so WarpRowReducePlan matches.
+    is_cuda = target is not None and target.kind == "cuda"
+    max_bufs = 96 if is_cuda else 20
     binfo = BufferInfo.analyze(fn)
     facts = IndexFacts.from_function(fn)
-    fn.body[:] = fuse_block(fn.body, facts, binfo, max_bufs=max_bufs)
+    fn.body[:] = fuse_block(fn.body, facts, binfo, max_bufs=max_bufs, allow_two_pass=not is_cuda)
 
 
 __all__ = [
@@ -3009,6 +3548,7 @@ __all__ = [
   "fuse_online_logsumexp",
   "fuse_row_pipelines",
   "fuse_siblings",
+  "fuse_two_pass_monoid",
   "fuse_vertical",
   "fuse_vertical_pair",
   "record_check_equality",
