@@ -967,8 +967,26 @@ def _scan_structured(el, f, x, init, emit=None):
   return result
 
 
-@libfunction("scan")
-def scan(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A002
+def _has_tensor_expr(obj) -> bool:
+  from ..array_program import TensorExpr
+
+  if isinstance(obj, TensorExpr):
+    return True
+  if isinstance(obj, tuple):
+    return any(_has_tensor_expr(x) for x in obj)
+  return False
+
+
+class _ScanFunction(LibFunction):
+  def __call__(self, *args, **kwargs):
+    if any(_has_tensor_expr(a) for a in args) or any(_has_tensor_expr(v) for v in kwargs.values()):
+      from ..array_program import scan as _array_program_scan
+
+      return _array_program_scan(*args, **kwargs)
+    return super().__call__(*args, **kwargs)
+
+
+def _scan_entry(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A002
   """Running fold: ``result[i] = f(result[i - 1], x[i])``.
 
   ``map=g`` folds over ``g(x1[i], ..., xn[i])`` for several arrays, and
@@ -982,6 +1000,9 @@ def scan(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A002
       return structured
   out = _scan(el, f, x, init, fold_axis)
   return out if emit is None else _MAP.impl(el, emit, out, axis=None)
+
+
+scan = _ScanFunction("scan", _scan_entry)
 
 
 def _scan(el, f, x, init, axis):
@@ -1278,6 +1299,10 @@ def _scatter_add_impl(
 
 class _ScatterAddFunction(LibFunction):
   def __call__(self, *args, **kwargs):
+    if any(_has_tensor_expr(a) for a in args) or any(_has_tensor_expr(v) for v in kwargs.values()):
+      from ..array_program import scatter_add as _array_program_scatter_add
+
+      return _array_program_scatter_add(*args, **kwargs)
     # Support 2-arg Python generator/iterable form outside @par.jit:
     # par.scatter_add(n, ((idx[i], vals[i]) for i in range(N) if ...))
     if len(args) == 2 and "values" not in kwargs and not isinstance(args[1], np.ndarray):

@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import numpy as _np
 
 from . import api, config, prims
-from .array_program import TensorSpec, for_loop, program
+from .array_program import TensorSpec, cond, einsum, for_loop, gather, program
 from .index import FrozenHashTable, SortedIndex
 from .lib.adverbs import (
   _DSL_MAX,
@@ -147,6 +147,7 @@ empty = _np.empty
 arange = _np.arange
 
 # Compact scalar dtype constructors (usable as casts and NamedTuple annotations)
+f16 = float16 = _np.float16
 f32 = float32 = _np.float32
 f64 = float64 = _np.float64
 i32 = int32 = _np.int32
@@ -356,7 +357,10 @@ def show_rewrite(fn, *args, backend: str | None = None, blas: bool = False, **op
 
 __all__ = [
   "TensorSpec",
+  "cond",
+  "einsum",
   "for_loop",
+  "gather",
   "program",
   "BlockMask",
   "FrozenHashTable",
@@ -390,6 +394,7 @@ __all__ = [
   "div",
   "empty",
   "exp",
+  "f16",
   "f32",
   "f32_to_bf16",
   "f64",
@@ -398,6 +403,7 @@ __all__ = [
   "filter_reduce",
   "fixed_list",
   "flatmap",
+  "float16",
   "float32",
   "float64",
   "fold",
