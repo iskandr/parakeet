@@ -314,10 +314,11 @@ class Specialization:
 
   def _invoke(self, *prepared):
     if self.torch_cuda:
-      from .torch import torch_stream
+      from .torch import torch_stream, torch_stream_active
 
-      with torch_stream():
-        return self._launch(*prepared)
+      if not torch_stream_active():
+        with torch_stream():
+          return self._launch(*prepared)
     return self._launch(*prepared)
 
   def _launch(self, ia_c, fa_c, arrays, input_das, pinned, keep_on_device):
@@ -744,6 +745,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     functools.update_wrapper(self, fn)
     self._signature: inspect.Signature | None = None
     self._simple: tuple | None = None
+    self._variant_cache: tuple | None = None
     code = fn.__code__
     simple = not (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)) and not code.co_kwonlyargcount
     self._names = code.co_varnames[: code.co_argcount] if simple else None
@@ -786,6 +788,18 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       shape_specialization=config.shape_specialization,
     )
 
+  def _build_options(self, backend: Backend) -> Options:
+    options = self._options()
+    options.parallel = backend.parallel
+    options.blas = options.blas and backend.device_kind is None and blas.available()
+    options.target = TargetProfile.for_device(
+      backend.device_kind,
+      options.tile_bytes,
+      device=backend.device(),
+      tensor_cores=config.tensor_cores or config.fast_math,
+    )
+    return options
+
   # ---- calling -------------------------------------------------------------------
 
   def __call__(self, *args, **kwargs):
@@ -820,23 +834,24 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       table = _tables.setdefault(code, _Table())
     backend = _backend_for_leaves(backend_name or self.backend or config.backend, leaves)
     torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in leaves if isinstance(v, DeviceArray))
-    options = self._options()
-    options.parallel = backend.parallel
-    options.blas = options.blas and backend.device_kind is None and blas.available()
-    options.target = TargetProfile.for_device(
-      backend.device_kind,
-      options.tile_bytes,
-      device=backend.device(),
-      tensor_cores=config.tensor_cores or config.fast_math,
-    )
-    toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
-    fallback_key = config.device_fallback if backend.device_kind is not None else None
-    variant = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
+    cfg_gen = config.__dict__.get("_gen", 0)
+    vkey = (cfg_gen, backend, names, torch_cuda)
+    vcached = self._variant_cache
+    if vcached is not None and vcached[0] == vkey:
+      variant_base, variant_full = vcached[1], vcached[2]
+      options = None
+    else:
+      options = self._build_options(backend)
+      toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
+      fallback_key = config.device_fallback if backend.device_kind is not None else None
+      variant_base = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
+      variant_full = (*variant_base, torch_cuda)
+      self._variant_cache = (vkey, variant_base, variant_full)
     initial_static = frozenset()
     if bound_varying is not None:
       # The bound ABI owns its layouts for its entire lifetime. Reuse the
       # existing exact-dimension keys so all Index operators see these facts.
-      variant += ("bound", tuple(sorted(bound_varying)))
+      variant = (*variant_base, "bound", tuple(sorted(bound_varying)), torch_cuda)
       initial_static = frozenset(
         (i, axis)
         for i, leaf in enumerate(leaves)
@@ -852,7 +867,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           fixed_integers.add(offset)
         offset += sig.count_leaves(key)
       initial_static = initial_static.union(fixed_integers)
-    variant += (torch_cuda,)
+    else:
+      variant = variant_full
     type_key = (variant, arg_keys, cell_keys)
     static = table.static.get(type_key, initial_static)
     full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
@@ -870,6 +886,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
           return spec, passed, fixups
+      if options is None:
+        options = self._build_options(backend)
       spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static)
     passed = self._match(spec, leaves, fixups)
     if passed is None:

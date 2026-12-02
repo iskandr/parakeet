@@ -3797,6 +3797,8 @@ class Elaborator(ArrayMixin):
         n = span if step.value == 1 else ops.idiv(iadd(span, step.value - 1), step)
       else:
         n = ops.idiv(iadd(isub(start, stop), -step.value - 1), -step.value)
+      if (isinstance(n, Var) and n.uid in self.nonneg) or (isinstance(n, Const) and n.value >= 0):
+        return n
       length = self.tmp(ops.imax(n, 0), "n")
     else:
       step = self.tmp(step)

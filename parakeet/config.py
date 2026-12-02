@@ -149,6 +149,7 @@ class Config:
     if name == "tile_bytes":
       value = max(1024, int(value))
     object.__setattr__(self, name, value)
+    object.__setattr__(self, "_gen", self.__dict__.get("_gen", 0) + 1)
 
   def as_dict(self) -> dict:
     return {f.name: getattr(self, f.name) for f in fields(self)}

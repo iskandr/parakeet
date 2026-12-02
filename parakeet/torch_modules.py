@@ -89,57 +89,140 @@ def _static(value):
   )
 
 
-def _layout(module, leaves, active):
+_GLOBAL_HOOK_NAMES = (
+  "_global_forward_hooks",
+  "_global_forward_pre_hooks",
+  "_global_backward_hooks",
+  "_global_backward_pre_hooks",
+)
+_LOCAL_HOOK_NAMES = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+_MISSING = object()
+
+
+def _check_global_hooks(nn_module):
+  for name in _GLOBAL_HOOK_NAMES:
+    if getattr(nn_module, name, None):
+      raise UnsupportedError("torch module hooks cannot execute inside compiled forward")
+
+
+@dataclass(frozen=True)
+class _ModulePlan:
+  layout: object
+  count: int
+  submods: tuple
+  leaf_sources: tuple
+
+
+def _extract_from_plan(plan: _ModulePlan, tensors: list, tensor_cls: type) -> bool:
+  for m, m_type, dict_len, p_keys, b_keys, mod_items, static_checks, none_params, none_bufs in plan.submods:
+    if m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks:
+      raise UnsupportedError("torch module hooks cannot execute inside compiled forward")
+    d = m.__dict__
+    if type(m) is not m_type or len(d) != dict_len:
+      return False
+    params = m._parameters
+    bufs = m._buffers
+    if tuple(params.keys()) != p_keys or tuple(bufs.keys()) != b_keys:
+      return False
+    mods = m._modules
+    if len(mods) != len(mod_items):
+      return False
+    for (mk, mv), (ck, cv) in zip(mod_items, mods.items()):
+      if ck != mk or cv is not mv:
+        return False
+    for k, vt, val in static_checks:
+      cur = d.get(k, _MISSING)
+      if type(cur) is not vt or cur != val:
+        return False
+    for k in none_params:
+      if params.get(k) is not None:
+        return False
+    for k in none_bufs:
+      if bufs.get(k) is not None:
+        return False
+  for container, key in plan.leaf_sources:
+    v = container.get(key)
+    if v is None or not isinstance(v, tensor_cls):
+      return False
+    tensors.append(v)
+  return True
+
+
+def _layout(module, leaves, active, *, check_global=True, plan_submods=None, plan_seen=None, plan_leaves=None):
   import torch
   from torch.nn.modules import module as nn_module
 
   if id(module) in active:
     raise UnsupportedError("cyclic torch.nn.Module hierarchy")
-  if any(
-    getattr(module, name, None)
-    for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
-  ) or any(
-    getattr(nn_module, name, None)
-    for name in (
-      "_global_forward_hooks",
-      "_global_forward_pre_hooks",
-      "_global_backward_hooks",
-      "_global_backward_pre_hooks",
-    )
-  ):
+  if check_global:
+    _check_global_hooks(nn_module)
+  if any(getattr(module, name, None) for name in _LOCAL_HOOK_NAMES):
     raise UnsupportedError("torch module hooks cannot execute inside compiled forward")
   active.add(id(module))
   try:
+    rec_plan = plan_submods is not None and plan_leaves is not None
+    if rec_plan and id(module) not in plan_seen:
+      plan_seen.add(id(module))
+      d = module.__dict__
+      if all(name in d for name in _LOCAL_HOOK_NAMES):
+        static_checks = tuple(
+          (k, type(v), v) for k, v in d.items() if not k.startswith("_") and not isinstance(v, torch.Tensor)
+        )
+        none_params = tuple(k for k, v in module._parameters.items() if v is None)
+        none_bufs = tuple(k for k, v in module._buffers.items() if v is None)
+        plan_submods.append(
+          (
+            module,
+            type(module),
+            len(d),
+            tuple(module._parameters.keys()),
+            tuple(module._buffers.keys()),
+            tuple(module._modules.items()),
+            static_checks,
+            none_params,
+            none_bufs,
+          )
+        )
+      else:
+        plan_submods.append(None)
+
     if type(module) is torch.nn.ParameterList:
       param_leaves = []
-      for p in module._parameters.values():
+      for k, p in module._parameters.items():
         if p is None:
           param_leaves.append(None)
         else:
           param_leaves.append(len(leaves))
           leaves.append(p)
+          if rec_plan:
+            plan_leaves.append((module._parameters, k))
       return tuple(param_leaves)
     if type(module) is torch.nn.ParameterDict:
       pkeys = tuple(module._parameters.keys())
       pvals = []
-      for p in module._parameters.values():
+      for k, p in module._parameters.items():
         if p is None:
           pvals.append(None)
         else:
           pvals.append(len(leaves))
           leaves.append(p)
+          if rec_plan:
+            plan_leaves.append((module._parameters, k))
       return _DictState(pkeys, tuple(pvals))
 
     # remove_duplicate=False preserves all names including tied parameters.
     # Autograd accumulates the adjoints when a tensor appears at multiple inputs.
     children = {}
     constants = []
-    for key, value in vars(module).items():
+    d = vars(module)
+    for key, value in d.items():
       if key.startswith("_"):
         continue
       if isinstance(value, torch.Tensor):
         children[key] = len(leaves)
         leaves.append(value)
+        if rec_plan:
+          plan_leaves.append((d, key))
       elif _static(value):
         constants.append((key, value))
       else:
@@ -149,7 +232,22 @@ def _layout(module, leaves, active):
         children[key] = None if value is None else len(leaves)
         if value is not None:
           leaves.append(value)
-    modules = {k: None if v is None else _layout(v, leaves, active) for k, v in module._modules.items()}
+          if rec_plan:
+            plan_leaves.append((values, key))
+    modules = {
+      k: None
+      if v is None
+      else _layout(
+        v,
+        leaves,
+        active,
+        check_global=False,
+        plan_submods=plan_submods,
+        plan_seen=plan_seen,
+        plan_leaves=plan_leaves,
+      )
+      for k, v in module._modules.items()
+    }
     if type(module) is torch.nn.ModuleList:
       return tuple(modules.values())
     if type(module) is torch.nn.ModuleDict:
@@ -217,24 +315,51 @@ def compile_module(module, **options):
   tuples of static values).
   """
   import torch
+  from torch.nn.modules import module as nn_module
 
   options_key = tuple(sorted(options.items()))
+  default_backend = options.get("backend")
+  tensor_cls = torch.Tensor
+  cached_plan: _ModulePlan | None = None
+  op_cache: dict[tuple, object] = {}
 
   @functools.wraps(module.forward)
   def apply(*args, **kwargs):
-    backend = kwargs.pop("_backend", options.get("backend"))
+    nonlocal cached_plan
+    backend = kwargs.pop("_backend", default_backend) if kwargs else default_backend
     if backend == "python":
       return module(*args, **kwargs)
     if "forward" in vars(module):
       raise UnsupportedError("instance-level torch forward replacement is unsupported")
+    _check_global_hooks(nn_module)
     tensors = []
-    layout = _layout(module, tensors, set())
-    count = len(tensors)
+    if cached_plan is not None and _extract_from_plan(cached_plan, tensors, tensor_cls):
+      layout = cached_plan.layout
+      count = cached_plan.count
+    else:
+      tensors.clear()
+      plan_submods: list = []
+      plan_leaves: list = []
+      layout = _layout(
+        module,
+        tensors,
+        set(),
+        check_global=False,
+        plan_submods=plan_submods,
+        plan_seen=set(),
+        plan_leaves=plan_leaves,
+      )
+      count = len(tensors)
+      if all(item is not None for item in plan_submods):
+        cached_plan = _ModulePlan(layout, count, tuple(plan_submods), tuple(plan_leaves))
+      else:
+        cached_plan = None
+      op_cache.clear()
 
     pos_spec = []
     dyn_idx = 0
     for arg in args:
-      if isinstance(arg, torch.Tensor):
+      if isinstance(arg, tensor_cls):
         pos_spec.append(("t", dyn_idx, None))
         tensors.append(arg)
         dyn_idx += 1
@@ -246,23 +371,29 @@ def compile_module(module, **options):
         )
 
     kw_spec = []
-    for name, val in kwargs.items():
-      if isinstance(val, torch.Tensor):
-        kw_spec.append((name, ("t", dyn_idx, None)))
-        tensors.append(val)
-        dyn_idx += 1
-      elif _static(val):
-        kw_spec.append((name, ("s", -1, val)))
-      else:
-        raise UnsupportedError(
-          f"compiled torch modules require tensor or static keyword arguments, got {name}={type(val).__qualname__}"
-        )
+    if kwargs:
+      for name, val in kwargs.items():
+        if isinstance(val, tensor_cls):
+          kw_spec.append((name, ("t", dyn_idx, None)))
+          tensors.append(val)
+          dyn_idx += 1
+        elif _static(val):
+          kw_spec.append((name, ("s", -1, val)))
+        else:
+          raise UnsupportedError(
+            f"compiled torch modules require tensor or static keyword arguments, got {name}={type(val).__qualname__}"
+          )
 
     if not tensors:
       raise UnsupportedError("compiled torch modules require at least one tensor parameter or argument")
     device = tensors[0].device.type
     if backend not in (None, "auto", "cuda" if device == "cuda" else "multicore"):
       raise UnsupportedError(f"torch module backend {backend!r} does not match the {device} tensor backend")
-    return _operation(layout, count, tuple(pos_spec), tuple(kw_spec), options_key)(*tensors)
+    call_key = (tuple(pos_spec), tuple(kw_spec))
+    op = op_cache.get(call_key)
+    if op is None:
+      op = _operation(layout, count, call_key[0], call_key[1], options_key)
+      op_cache[call_key] = op
+    return op(*tensors)
 
   return apply

@@ -1144,6 +1144,72 @@ def _match_cce_picked_map(
   return None
 
 
+def _match_cce_picked_reduce(
+  s: Stmt,
+  z_buf: Var,
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+  forbidden_bufs: set[int],
+) -> tuple[int, Var, list[Stmt], Expr] | None:
+  """Match ``IndexReduce(M,)`` whose body contains a single ``v = z_buf[i, idx_j]``
+  load (produced when vertical fusion merges ``picked = z[arange(M), tgt]`` into
+  a downstream reduction such as ``sum(picked - log(s_exp))``)."""
+  if not isinstance(s, IndexReduce) or len(s.shape) != 1 or s.where is not None or s.pre or s.scope.owned:
+    return None
+  if not facts.same_shape(s.shape, (m_dim,)):
+    return None
+  if _buf_read_counts([s], {z_buf.uid})[z_buf.uid] != 1:
+    return None
+  f_facts = facts.fork()
+  vals: dict[int, Expr] = {}
+  load_pos: int | None = None
+  load_var: Var | None = None
+  load_expr: Load | None = None
+  for idx, t in enumerate(s.body):
+    if isinstance(t, (ir.Comment, ReleaseScope)):
+      continue
+    if not isinstance(t, (Assign, Check)):
+      return None
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      if isinstance(t.value, Load) and t.value.buf is z_buf:
+        load_pos = idx
+        load_var = t.var
+        load_expr = t.value
+        break
+      vals[t.var.uid] = t.value
+  if load_pos is None or load_var is None or load_expr is None:
+    return None
+  if not (isinstance(load_expr.index, Prim) and load_expr.index.op == "add" and len(load_expr.index.args) == 2):
+    return None
+  p0, p1 = load_expr.index.args
+  if not (isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim)):
+    return None
+  row_res = _resolve_local(p0.args[0], vals)
+  while isinstance(row_res, ir.Cast):
+    row_res = row_res.arg
+  if not f_facts.same_expr(row_res, s.index[0]):
+    return None
+  need_uids: set[int] = {v.uid for v in ir.walk_expr(p0.args[0]) if isinstance(v, Var)} | {
+    v.uid for v in ir.walk_expr(p1) if isinstance(v, Var)
+  }
+  rev_prefix: list[Stmt] = []
+  for t in reversed(s.body[:load_pos]):
+    if isinstance(t, Assign) and t.var.uid in need_uids:
+      rev_prefix.append(t)
+      need_uids.update(v.uid for v in ir.walk_expr(t.value) if isinstance(v, Var))
+    elif isinstance(t, Check):
+      c_uids = {v.uid for e in ir.stmt_exprs(t) for v in ir.walk_expr(e) if isinstance(v, Var)}
+      if c_uids & need_uids:
+        rev_prefix.append(t)
+        need_uids.update(c_uids)
+  prefix = list(reversed(rev_prefix))
+  if any(v > 0 for v in _buf_read_counts(prefix, forbidden_bufs).values()):
+    return None
+  return load_pos, load_var, prefix, p1
+
+
 def _match_cce_gather_only_out_map(
   s: Stmt,
   z_buf: Var,
@@ -2898,6 +2964,74 @@ def _fuse_block(
                             k = p_after
                             changed = True
                             continue
+                      else:
+                        # Vertical fusion may have merged ``picked = Z[arange(M), tgt]``
+                        # directly into the downstream 1D reduction ``sum(picked - log(s_exp))``.
+                        hoist_red: list[Stmt] = []
+                        f_red = f_z.fork()
+                        p_red: int | None = None
+                        pos_r = p1c + 1
+                        while pos_r < n:
+                          tr = block[pos_r]
+                          if isinstance(tr, (ir.Comment, ir.Alloc, Check)) or (
+                            isinstance(tr, Assign) and not isinstance(tr.var.type, BufType) and is_pure_expr(tr.value)
+                          ):
+                            f_red.record_stmt(tr)
+                            hoist_red.append(tr)
+                            pos_r += 1
+                            continue
+                          if isinstance(tr, IndexReduce):
+                            p_red = pos_r
+                          break
+                        if p_red is not None:
+                          red = block[p_red]
+                          assert isinstance(red, IndexReduce)
+                          pk_r = _match_cce_picked_reduce(
+                            red,
+                            zb2,
+                            sc.m_dim,
+                            sc.n_dim,
+                            f_red,
+                            {sc.out_buf.uid, m_buf.uid, s_exp_buf.uid, zb2.uid},
+                          )
+                          if pk_r is not None:
+                            load_pos, load_var, idx_prefix, idx_j = pk_r
+                            dead_uids = {sc.out_buf.uid, zb2.uid}
+                            t_stmts = [block[k], block[p1], block[p1b], block[p1c], red]
+                            in_chain = _buf_read_counts(t_stmts, dead_uids)
+                            if _buf_read_counts([red], {sc.out_buf.uid})[sc.out_buf.uid] == 0 and all(
+                              binfo.readers.get(u, 0) == in_chain[u] for u in dead_uids
+                            ):
+                              pk_buf = Var("cce_pk", BufType(sc.elt))
+                              owner.owned.append(pk_buf)
+                              for h_st in hoist_before + hoist_m + hoist_z + hoist_red:
+                                if isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids:
+                                  continue
+                                out.append(h_st)
+                              for chk in sc.pre_checks:
+                                out.append(chk)
+                              out.append(ir.Alloc(pk_buf, sc.m_dim, zero=False))
+                              tile = _build_monoid_lse_tile(
+                                sc,
+                                pk_buf,
+                                m_buf,
+                                s_exp_buf,
+                                red.index,
+                                idx_prefix,
+                                idx_j,
+                                "picked_minus_m",
+                                f_red,
+                                cpu_blas=cpu_blas,
+                              )
+                              out.append(tile)
+                              new_body = list(red.body)
+                              new_body[load_pos] = Assign(load_var, Load(pk_buf, red.index[0]))
+                              out.append(replace(red, body=new_body))
+                              gone.update(dead_uids)
+                              walk_facts = f_red
+                              k = p_red + 1
+                              changed = True
+                              continue
 
         if (
           z_buf is not None and z_pos is not None and z_buf.uid in binfo.local_allocs and z_buf.uid not in binfo.escapes

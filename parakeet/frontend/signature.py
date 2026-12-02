@@ -302,6 +302,12 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("t", *[classify(v, leaves, fixups) for v in value])
   if value is None:
     return _NONE_KEY
+  if (t.__name__ == "Tensor" and t.__module__ == "torch") or (
+    t.__name__ == "Parameter" and t.__module__ == "torch.nn.parameter"
+  ):
+    from ..torch import from_torch
+
+    return classify(from_torch(value), leaves, fixups)
   if isinstance(value, np.datetime64):
     from ..labeled_time import timestamp
 

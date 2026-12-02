@@ -83,6 +83,8 @@ class TargetProfile:
     return max(256, min(8192, self.num_compute_units * 32))
 
   def with_options(self, tile_bytes: int, tensor_cores: bool = False) -> TargetProfile:
+    if self.tile_bytes == tile_bytes and self.tensor_cores == tensor_cores:
+      return self
     return replace(self, tile_bytes=tile_bytes, tensor_cores=tensor_cores)
 
   @classmethod
