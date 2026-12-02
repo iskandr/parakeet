@@ -343,6 +343,106 @@ def test_fusion_two_pass_to_one_pass_monoids():
     np.testing.assert_allclose(got, ref, rtol=1e-9, atol=1e-9)
 
 
+def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
+  """Rescaled Lp fusion rejects signed max(x) and preserves exact IEEE NaN on 0/0."""
+
+  @par.jit
+  def ratio_signed(x):
+    m = np.max(x)
+    y = x / m
+    return np.sum(y * y)
+
+  @par.jit
+  def lp_norm_abs(x):
+    a = np.abs(x)
+    m = np.max(a)
+    return m * np.sqrt(np.sum((a / m) ** 2))
+
+  # Raw signed x must NOT fuse as rescaled Lp-norm (keeps 2-pass semantics)
+  x_neg = np.array([-2.0, -1.0], dtype=np.float64)
+  x_mix = np.array([-2.0, 1.0], dtype=np.float64)
+  n_reds_signed = _inspect_pass(
+    ratio_signed,
+    (x_neg,),
+    "sibling fusion",
+    lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+  )
+  assert n_reds_signed == 2
+  with par.options(verify=True):
+    np.testing.assert_allclose(ratio_signed(x_neg), 5.0, rtol=1e-12)
+    np.testing.assert_allclose(ratio_signed(x_mix), 5.0, rtol=1e-12)
+
+  # Provably nonnegative abs(x) DOES fuse, AND matches NumPy NaN on all-zeros & +inf
+  x_zero = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+  x_mixed_zero = np.array([0.0, 3.0, 0.0], dtype=np.float64)
+  x_inf = np.array([np.inf, 1.0], dtype=np.float64)
+  n_reds_abs = _inspect_pass(
+    lp_norm_abs,
+    (x_mixed_zero,),
+    "sibling fusion",
+    lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+  )
+  assert n_reds_abs == 1
+  with par.options(verify=True):
+    assert np.isnan(lp_norm_abs(x_zero))
+    assert np.isnan(lp_norm_abs(x_inf))
+    np.testing.assert_allclose(lp_norm_abs(x_mixed_zero), 3.0, rtol=1e-12)
+
+
+def test_fusion_lse_and_softmin_masked_inf_scalar_and_parallel():
+  """Weighted/unweighted LSE and softmin handle -inf/+inf prefixes across scalar and parallel chunks."""
+
+  @par.jit
+  def weighted_lse(x, w):
+    m = np.max(x)
+    return m + np.log(np.sum(w * np.exp(x - m)))
+
+  @par.jit
+  def unweighted_lse(x):
+    m = np.max(x)
+    return m + np.log(np.sum(np.exp(x - m)))
+
+  @par.jit
+  def softmin_2pass(x):
+    m = np.min(x)
+    return m - np.log(np.sum(np.exp(m - x)))
+
+  x_masked = np.array([-np.inf, -np.inf, 0.0], dtype=np.float64)
+  w_small = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+  x_all_neginf = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+
+  # Long prefix (N = 2048) where first 1024 elements are -inf, spanning multiple parallel chunks
+  rng = np.random.default_rng(2025)
+  x_long_masked = np.concatenate([np.full(1024, -np.inf, dtype=np.float64), rng.standard_normal(1024)])
+  w_long = rng.uniform(0.5, 2.0, size=2048).astype(np.float64)
+  x_long_all_neginf = np.full(2048, -np.inf, dtype=np.float64)
+
+  m_ref_long = float(np.max(x_long_masked))
+  ref_wlse_long = float(m_ref_long + np.log(np.sum(w_long * np.exp(x_long_masked - m_ref_long))))
+  ref_ulse_long = float(m_ref_long + np.log(np.sum(np.exp(x_long_masked - m_ref_long))))
+
+  with par.options(verify=True):
+    # Scalar small inputs
+    np.testing.assert_allclose(weighted_lse(x_masked, w_small), 0.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(unweighted_lse(x_masked), 0.0, rtol=1e-12, atol=1e-12)
+    assert np.isnan(weighted_lse(x_all_neginf, w_small))
+    assert np.isnan(unweighted_lse(x_all_neginf))
+    # Parallel chunked inputs
+    np.testing.assert_allclose(weighted_lse(x_long_masked, w_long), ref_wlse_long, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(unweighted_lse(x_long_masked), ref_ulse_long, rtol=1e-10, atol=1e-10)
+    assert np.isnan(weighted_lse(x_long_all_neginf, w_long))
+    assert np.isnan(unweighted_lse(x_long_all_neginf))
+    # Softmin dual with +inf masked prefix (scalar & parallel)
+    x_posinf_masked = np.array([np.inf, np.inf, 0.0], dtype=np.float64)
+    x_all_posinf = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+    x_long_posinf = np.concatenate([np.full(1024, np.inf, dtype=np.float64), rng.standard_normal(1024)])
+    ms_ref = float(np.min(x_long_posinf))
+    ref_sm_long = float(ms_ref - np.log(np.sum(np.exp(ms_ref - x_long_posinf))))
+    np.testing.assert_allclose(softmin_2pass(x_posinf_masked), 0.0, rtol=1e-12, atol=1e-12)
+    assert np.isnan(softmin_2pass(x_all_posinf))
+    np.testing.assert_allclose(softmin_2pass(x_long_posinf), ref_sm_long, rtol=1e-10, atol=1e-10)
+
+
 def test_fusion_broadened_sibling_reductions():
   """Mixed associative sibling reductions (add, max, min) fuse into a single IndexReduce."""
 

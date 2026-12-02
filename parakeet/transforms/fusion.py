@@ -1879,6 +1879,42 @@ def _pow_expr(u: Expr, p: float, t) -> Expr:
   return ops.prim("pow", (u, Const(p, t)), t)
 
 
+def _is_provably_nonneg(expr: Expr, idx_slots: dict[int, int], facts: IndexFacts) -> bool:
+  """Return True iff ``expr`` is provably ``>= 0`` (or NaN) for all inputs."""
+  if isinstance(expr, Const):
+    v = expr.value
+    if isinstance(v, bool):
+      return True
+    if isinstance(v, (int, float)):
+      fv = float(v)
+      return not math.isnan(fv) and (fv > 0.0 or (fv == 0.0 and math.copysign(1.0, fv) > 0.0))
+    return False
+  if isinstance(expr, ir.Cast):
+    return _is_provably_nonneg(expr.arg, idx_slots, facts)
+  if isinstance(expr, ir.Prim):
+    op = expr.op
+    args = expr.args
+    if op in ("abs", "sqrt", "exp", "exp2") and len(args) == 1:
+      return True
+    if op == "mul" and len(args) == 2:
+      if _alpha_expr_key(args[0], idx_slots, facts) == _alpha_expr_key(args[1], idx_slots, facts):
+        return True
+      return _is_provably_nonneg(args[0], idx_slots, facts) and _is_provably_nonneg(args[1], idx_slots, facts)
+    if op == "pow" and len(args) == 2:
+      if isinstance(args[1], Const) and not isinstance(args[1].value, bool):
+        pv = float(args[1].value)
+        if math.isfinite(pv) and pv == int(pv) and int(pv) % 2 == 0 and pv > 0.0:
+          return True
+      return _is_provably_nonneg(args[0], idx_slots, facts)
+    if op in ("add", "min") and len(args) == 2:
+      return _is_provably_nonneg(args[0], idx_slots, facts) and _is_provably_nonneg(args[1], idx_slots, facts)
+    if op == "max" and len(args) == 2:
+      return _is_provably_nonneg(args[0], idx_slots, facts) or _is_provably_nonneg(args[1], idx_slots, facts)
+    if op == "select" and len(args) == 3:
+      return _is_provably_nonneg(args[1], idx_slots, facts) and _is_provably_nonneg(args[2], idx_slots, facts)
+  return False
+
+
 def _prove_neg_min_max_hom(t) -> bool:
   """Prove ``neg`` is a homomorphism ``(min) -> (max)`` via ``infer_homomorphism_ir``."""
   ax, bx = Var("ha", t), Var("hb", t)
@@ -1938,7 +1974,8 @@ def fuse_two_pass_monoid(
     if w_expr is None:
       return [], Const(1.0, t)
     cl = Cloner({v.uid: u for v, u in zip(b.index, a.index, strict=True)})
-    return [], ops.cast(cl.expr(w_expr), t)
+    wv = Var("w_val", t)
+    return [Assign(wv, ops.cast(cl.expr(w_expr), t))], wv
 
   # --- Case 1: Exponential rescaled monoid (online LSE, weighted LSE, softmin) ---
   if not between and f1.op in ("max", "min") and f1.init is None:
@@ -1961,6 +1998,7 @@ def fuse_two_pass_monoid(
           snew = ops.prim("add", (scale_a, scale_b), t)
           laws = _analyze_combiner_cached(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])
           certified = len(laws) == 1 and laws[0].associative and laws[0].kind == "rescaled_monoid"
+          dlaws: tuple[CoupledGroupLaw, ...] = ()
           if not certified and not is_max:
             # Certify softmin via order-reversing isomorphism `neg: (min) -> (max)` + dual max-LSE law
             dma, dmb = Var("dma", t), Var("dmb", t)
@@ -1984,23 +2022,51 @@ def fuse_two_pass_monoid(
               and _prove_neg_min_max_hom(t)
             )
           if certified:
+            # Guard +/-inf extreme merges (e.g. (-inf, -inf) -> (-inf, 0.0)) so a masked
+            # prefix or all-(-inf) parallel chunk never computes (-inf - -inf = NaN) and
+            # poisons later finite merges, while still matching two-pass NaN on all-inf input.
+            ext_c = Const(-math.inf if is_max else math.inf, t)
+            neg_inf_c = Const(-math.inf, t)
+            both_ext = Var("mext", Bool)
+            g_comb_stmts: list[ir.Stmt] = [
+              Assign(mnew, ops.prim(f1.op, (ma, mb), t)),
+              Assign(both_ext, ops.cmp("eq", mnew, ext_c)),
+            ]
+            g_da = ops.select(both_ext, neg_inf_c, da)
+            g_db = ops.select(both_ext, neg_inf_c, db)
+            g_snew = ops.prim(
+              "add",
+              (
+                ops.prim("mul", (sa, ops.prim("exp", (g_da,), t)), t),
+                ops.prim("mul", (sb, ops.prim("exp", (g_db,), t)), t),
+              ),
+              t,
+            )
+            cert_laws = laws if (len(laws) == 1 and laws[0].associative) else dlaws
+            _FOLD_LAW_CACHE[_combiner_struct_key(g_comb_stmts, [ma, sa], [mb, sb], [mnew, g_snew])] = cert_laws
             extra_body, w_val = _clone_weight(w_expr)
-            carry = ir.Carry(f2.result, w_val, sa, sb, snew)
+            s_raw = Var("lse_s_raw", t)
+            carry = ir.Carry(s_raw, w_val, sa, sb, g_snew)
             op_tag = "online_lse" if (is_max and w_expr is None) else "structured"
             fused_fold = ir.Fold(
               result=f1.result,
               value=f1.value,
               a=ma,
               b=mb,
-              combine=comb_stmts,
+              combine=g_comb_stmts,
               combined=mnew,
               init=None,
               op=op_tag,
               empty=f1.empty,
               carries=[carry],
             )
+            nan_fix = Assign(
+              f2.result,
+              ops.select(ops.prim("isinf", (f1.result,), Bool), Const(math.nan, t), s_raw),
+            )
             return [
-              IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc)
+              IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
+              nan_fix,
             ]
 
   # --- Case 2: Rescaled Lp-norm: m = max(|x|) + s = sum([w *] (|x| / m) ** p) ---
@@ -2013,11 +2079,11 @@ def fuse_two_pass_monoid(
       v1_matches = _alpha_expr_key(v1, idx_a, facts) == _alpha_expr_key(y2, idx_b, facts)
       if not v1_matches and is_even and isinstance(v1, ir.Prim) and v1.op == "abs" and len(v1.args) == 1:
         v1_matches = _alpha_expr_key(v1.args[0], idx_a, facts) == _alpha_expr_key(y2, idx_b, facts)
-      if v1_matches:
+      if v1_matches and _is_provably_nonneg(v1, idx_a, facts):
         ma, mb = Var("ma", t), Var("mb", t)
         sa, sb = Var("sa", t), Var("sb", t)
         mnew = Var("mnew", t)
-        nz = Var("mnz", Bool)
+        is_zero = Var("mzero", Bool)
         safe_m = Var("msafe", t)
         zero_c = Const(0.0, t)
         one_c = Const(1.0, t)
@@ -2035,17 +2101,19 @@ def fuse_two_pass_monoid(
         if len(laws) == 1 and laws[0].associative:
           comb_stmts = [
             Assign(mnew, ops.prim("max", (ma, mb), t)),
-            Assign(nz, ops.cmp("gt", mnew, zero_c)),
-            Assign(safe_m, ops.select(nz, mnew, one_c)),
+            Assign(is_zero, ops.cmp("eq", mnew, zero_c)),
+            Assign(safe_m, ops.select(is_zero, one_c, mnew)),
           ]
           ra = _pow_expr(ops.prim("div", (ma, safe_m), t), p_val, t)
           rb = _pow_expr(ops.prim("div", (mb, safe_m), t), p_val, t)
           snew = ops.select(
-            nz, ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t), zero_c
+            is_zero, zero_c, ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t)
           )
+          _FOLD_LAW_CACHE[_combiner_struct_key(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])] = laws
           extra_body, w_val = _clone_weight(w_expr)
-          elem_s = ops.select(ops.cmp("gt", f1.value, zero_c), w_val, zero_c)
-          carry = ir.Carry(f2.result, elem_s, sa, sb, snew)
+          elem_s = ops.select(ops.cmp("eq", f1.value, zero_c), zero_c, w_val)
+          s_raw = Var("lp_s_raw", t)
+          carry = ir.Carry(s_raw, elem_s, sa, sb, snew)
           fused_fold = ir.Fold(
             result=f1.result,
             value=f1.value,
@@ -2058,8 +2126,11 @@ def fuse_two_pass_monoid(
             empty=f1.empty,
             carries=[carry],
           )
+          bad_m = ops.prim("or", (ops.cmp("eq", f1.result, zero_c), ops.prim("isinf", (f1.result,), Bool)), Bool)
+          nan_fix = Assign(f2.result, ops.select(bad_m, Const(math.nan, t), s_raw))
           return [
-            IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc)
+            IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
+            nan_fix,
           ]
 
   # --- Case 3: 2-pass variance / centered sum-of-squares -> single-pass Welford (count, mean, m2) ---
@@ -2570,9 +2641,16 @@ def fuse_block(
             walk_facts = step_facts
             sunk.extend(sink_more)
             k = j + 1
-            if len(fused) == 1 and isinstance(fused[0], IndexReduce):
+            if isinstance(fused[0], IndexReduce) and all(
+              isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) for st in fused[1:]
+            ):
               s = fused[0]
-              sunk_defs = sunk_defs | {v.uid for f in s.folds for v in (f.result, *(c.result for c in f.carries))}
+              sunk = [*fused[1:], *sunk]
+              sunk_defs = (
+                sunk_defs
+                | {v.uid for f in s.folds for v in (f.result, *(c.result for c in f.carries))}
+                | {st.var.uid for st in fused[1:] if isinstance(st, Assign)}
+              )
               continue
             replaced_stmts = fused
             break
