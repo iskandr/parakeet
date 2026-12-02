@@ -36,7 +36,7 @@ from math import prod
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, subst_expr
-from .algebraic_properties import folds_equivalent_ir, infer_semiring_ir
+from .algebraic_properties import analyze_combiner_ir, folds_equivalent_ir, infer_semiring_ir
 from .analysis import IndexFacts, is_pure_expr
 from .lowering import row_major_index
 
@@ -264,34 +264,37 @@ def _plan(fn, factors, dimensions, outputs, original, *, ordered=False, widths=(
 # ---------------------------------------------------------------------------
 
 
-def _semiring_neutral(fold_op: str | None, combine_op: str, elt: ScalarType) -> tuple[bool, object]:
-  """Return ``(supported, neutral_init)`` for a commutative distributive pair ``(fold_op, combine_op)``.
+def _score_only_fold(fold: ir.Fold) -> ir.Fold | None:
+  """Extract the carry-free primary score fold by live-slicing ``fold.combine``.
 
-  ``neutral_init`` is the identity value accepted for ``fold.init`` (in addition
-  to ``None`` for empty-checked reductions).
+  Returns ``None`` if the primary score update depends on any carried variable.
   """
-  law = (fold_op, combine_op)
-  if law == ("add", "mul"):
-    return True, 0
-  if law in (("min", "add"), ("max", "add")):
-    # Floating-point tropical (min-plus / max-plus) distributes cleanly without
-    # integer wraparound overflow.
-    if elt.kind == "f":
-      return True, (float("inf") if fold_op == "min" else float("-inf"))
-    return False, None
-  if law in (("min", "max"), ("max", "min")):
-    if elt.kind in "iuf":
-      if elt.kind == "f":
-        return True, (float("inf") if fold_op == "min" else float("-inf"))
-      return True, None
-    return False, None
-  if law in (("or", "and"), ("bitor", "bitand"), ("xor", "and"), ("bitxor", "bitand")):
-    return True, 0
-  if law == ("and", "or"):
-    return True, True
-  if law == ("bitand", "bitor"):
-    return True, -1
-  return False, None
+  carry_uids = {v.uid for c in fold.carries for v in (c.a, c.b)}
+  if not fold.combine:
+    if any(isinstance(v, ir.Var) and v.uid in carry_uids for v in ir.walk_expr(fold.combined)):
+      return None
+    return ir.Fold(
+      fold.result, fold.value, fold.a, fold.b, [], fold.combined, fold.init, fold.op, fold.empty, carries=[]
+    )
+  live: set[int] = {v.uid for v in ir.walk_expr(fold.combined) if isinstance(v, ir.Var)}
+  if live & carry_uids:
+    return None
+  sliced: list[ir.Stmt] = []
+  for st in reversed(fold.combine):
+    defs_in_st = {v.uid for sub in ir.walk_stmts([st]) for v in ir.stmt_defs(sub)}
+    if defs_in_st & live:
+      sliced.append(st)
+      for sub in ir.walk_stmts([st]):
+        for ex in ir.stmt_exprs(sub):
+          for v in ir.walk_expr(ex):
+            if isinstance(v, ir.Var):
+              live.add(v.uid)
+  if live & carry_uids:
+    return None
+  sliced.reverse()
+  return ir.Fold(
+    fold.result, fold.value, fold.a, fold.b, sliced, fold.combined, fold.init, fold.op, fold.empty, carries=[]
+  )
 
 
 def _init_matches_neutral(init: ir.Expr | None, neutral: object) -> bool:
@@ -520,7 +523,7 @@ def _semimodule_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int,
   ordered_stores: list[ir.Store] = []
   for fold in red.folds:
     st = store_by_result.get(fold.result.uid)
-    if st is None or fold.carries or fold.combine:
+    if st is None or fold.carries:
       return None
     ordered_stores.append(st)
 
@@ -530,14 +533,14 @@ def _semimodule_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int,
 
   base_fold = red.folds[0]
   elt = base_fold.result.type
-  if any(f.op != base_fold.op or f.result.type is not elt for f in red.folds):
+  if any(f.result.type is not elt or not folds_equivalent_ir(f, base_fold, elt)[0] for f in red.folds[1:]):
     return None
   val0 = _inline_pure_defs(base_fold.value, defs)
   if not isinstance(val0, ir.Prim) or val0.type is not elt:
     return None
   combine = val0.op
-  supported, neutral = _semiring_neutral(base_fold.op, combine, elt)
-  if not supported or any(not _init_matches_neutral(f.init, neutral) for f in red.folds):
+  sr = infer_semiring_ir(base_fold, combine, elt)
+  if sr is None or any(not _init_matches_neutral(f.init, sr.add_identity) for f in red.folds):
     return None
 
   out_bufs = {st.buf.uid for st in ordered_stores}
@@ -603,13 +606,15 @@ class _CarriedEq:
   red: ir.IndexReduce
   stores: list[ir.Store]
   fold: ir.Fold
+  score_fold: ir.Fold
   combine: str
   terms: list[ir.Expr]
   witness_axes: Axes  # reduction axes referenced by carries (must stay in the final carried reduction)
 
 
 def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, int]) -> _CarriedEq | None:
-  """Recognize a carried witness fold (e.g. argmin/argmax over a distributive score network)."""
+  """Recognize a carried witness fold whose coupled combiner is proven associative
+  and idempotent (selective) over a distributive score semiring."""
   if not isinstance(m, ir.IndexMap) or m.ordered or m.warp_reduce or m.scope.owned:
     return None
   reductions = [s for s in m.body if isinstance(s, ir.IndexReduce)]
@@ -620,7 +625,7 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
   if red.where is not None or red.pre or red.scope.owned or len(red.folds) != 1 or len(red.index) < 2:
     return None
   fold = red.folds[0]
-  if not fold.carries or fold.combine or fold.op not in ("min", "max"):
+  if not fold.carries:
     return None
   expected_idx = row_major_index(m.index, m.shape)
   allowed_vals = {fold.result.uid, *(c.result.uid for c in fold.carries)}
@@ -640,8 +645,24 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
   if not isinstance(value, ir.Prim) or value.type is not fold.result.type:
     return None
   combine = value.op
-  supported, neutral = _semiring_neutral(fold.op, combine, value.type)
-  if not supported or not _init_matches_neutral(fold.init, neutral):
+
+  # Prove the coupled carried combiner is associative and idempotent, and that the primary
+  # score field is an independent control field (never depends on carried witness values).
+  left_vars = [fold.a, *(c.a for c in fold.carries)]
+  right_vars = [fold.b, *(c.b for c in fold.carries)]
+  out_exprs = [fold.combined, *(c.combined for c in fold.carries)]
+  leaf_paths = ("score", *(f"carry_{i}" for i in range(len(fold.carries))))
+  laws = analyze_combiner_ir(fold.combine, left_vars, right_vars, out_exprs, leaf_paths=leaf_paths)
+  if not laws or any(not (law.associative and law.idempotent) for law in laws):
+    return None
+  score_law = next((law for law in laws if "score" in law.leaf_paths), None)
+  if score_law is None or (len(score_law.leaf_paths) > 1 and "score" not in score_law.control_paths):
+    return None
+  score_fold = _score_only_fold(fold)
+  if score_fold is None:
+    return None
+  sr = infer_semiring_ir(score_fold, combine, value.type)
+  if sr is None or not _init_matches_neutral(fold.init, sr.add_identity):
     return None
   out_bufs = {st.buf.uid for st in stores}
   terms = list(_terms(value, combine))
@@ -665,7 +686,7 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
   red_axis_set = set(range(len(m.index), len(indexes)))
   if not (witness_axes & red_axis_set) or red_axis_set <= witness_axes:
     return None
-  return _CarriedEq(m, red, stores, fold, combine, terms, frozenset(witness_axes))
+  return _CarriedEq(m, red, stores, fold, score_fold, combine, terms, frozenset(witness_axes))
 
 
 # ---------------------------------------------------------------------------
@@ -1159,11 +1180,8 @@ def _emit_semimodule_plan(fn, eq: _SemimoduleEq):
       results = []
       for idx_f, prod_expr in enumerate(products):
         ref_fold = folds[idx_f] if is_vec else folds[0]
-        acc, other, result = (ir.Var(n, elt) for n in ("acc", "other", "fold"))
-        combined = subst_expr(ref_fold.combined, {ref_fold.a.uid: acc, ref_fold.b.uid: other})
-        step_folds.append(
-          ir.Fold(result, prod_expr, acc, other, [], combined, ref_fold.init, ref_fold.op, ref_fold.empty)
-        )
+        result = ir.Var("fold", elt)
+        step_folds.append(_clone_fold_spec(ref_fold, result, prod_expr, ref_fold.init, ref_fold.empty))
         results.append(result)
       body.append(
         ir.IndexReduce(
@@ -1270,9 +1288,8 @@ def _emit_carried_plan(fn, eq: _CarriedEq):
   sub_prod = sub_exprs[0]
   for nxt in sub_exprs[1:]:
     sub_prod = ops.prim(combine, (sub_prod, nxt), elt)
-  acc, other, result = (ir.Var(n, elt) for n in ("acc", "other", "fold"))
-  combined = subst_expr(fold.combined, {fold.a.uid: acc, fold.b.uid: other})
-  sub_fold = ir.Fold(result, sub_prod, acc, other, [], combined, fold.init, fold.op, fold.empty)
+  result = ir.Var("fold", elt)
+  sub_fold = _clone_fold_spec(eq.score_fold, result, sub_prod, fold.init, fold.empty)
   sub_red = ir.IndexReduce(
     tuple(dims[i] for i in sub_contract),
     tuple(sub_new[i] for i in sub_contract),
@@ -1337,8 +1354,10 @@ def _emit_carried_plan(fn, eq: _CarriedEq):
   for c, ca, cb, _, _ in new_carries:
     c_subst_base[c.a.uid] = ca
     c_subst_base[c.b.uid] = cb
+  fin_cloner = Cloner(c_subst_base)
+  fin_combine = fin_cloner.block(fold.combine)
   ir_carries = [
-    ir.Carry(c_res, c_val, c_acc, c_other, subst_expr(c.combined, c_subst_base))
+    ir.Carry(c_res, c_val, c_acc, c_other, fin_cloner.expr(c.combined))
     for c, c_acc, c_other, c_res, c_val in new_carries
   ]
   fin_fold = ir.Fold(
@@ -1346,8 +1365,8 @@ def _emit_carried_plan(fn, eq: _CarriedEq):
     fin_prod,
     f_acc,
     f_other,
-    [],
-    subst_expr(fold.combined, c_subst_base),
+    fin_combine,
+    fin_cloner.expr(fold.combined),
     fold.init,
     fold.op,
     fold.empty,
@@ -1555,14 +1574,14 @@ def _group_sibling_semimodules(
   unifying them into one multi-field semimodule plan so the shared scalar
   network is planned and contracted once rather than ``p`` times.
   """
-  # Bucket by (combine, fold_op, elt_name, map_rank, red_rank).
+  # Bucket by (combine, elt_name, map_rank, red_rank); exact combiner equivalence checked pairwise.
   buckets: dict[tuple, list[tuple[int, tuple]]] = {}
   for pos, eq in equations.values():
     m, red, store, combine, terms = eq
     if len(terms) < 3:
       continue
     fold = red.folds[0]
-    sig = (combine, fold.op, fold.result.type.name, len(m.shape), len(red.shape))
+    sig = (combine, fold.result.type.name, len(m.shape), len(red.shape))
     buckets.setdefault(sig, []).append((pos, eq))
 
   groups: list[tuple[list[int], _SemimoduleEq]] = []
@@ -1584,8 +1603,10 @@ def _group_sibling_semimodules(
         if pos1 in used:
           continue
         m1, red1, st1, _, terms1 = eq1
-        if all(facts.same_expr(a, b) for a, b in zip(m0.shape, m1.shape, strict=True)) and all(
-          facts.same_expr(a, b) for a, b in zip(red0.shape, red1.shape, strict=True)
+        if (
+          folds_equivalent_ir(red0.folds[0], red1.folds[0], red0.folds[0].result.type)[0]
+          and all(facts.same_expr(a, b) for a, b in zip(m0.shape, m1.shape, strict=True))
+          and all(facts.same_expr(a, b) for a, b in zip(red0.shape, red1.shape, strict=True))
         ):
           subst = {v.uid: w for v, w in zip(m1.index + red1.index, target_idx, strict=True)}
           group_pos.append(pos1)
@@ -1774,6 +1795,7 @@ def _index_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> No
 
 
 def plan_index_networks(fn: ir.Function, options) -> None:
+  fn._blas_enabled = bool(getattr(options, "blas", False))
   if not options.fusion:
     return
   # Fast bail-out when the function has neither reductions nor BLAS gemm calls.
