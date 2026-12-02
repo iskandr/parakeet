@@ -1221,10 +1221,13 @@ def _try_tile_index_scan(
   if same_types and not comb_uses_body:
     laws = analyze_combiner_ir(f.combine, all_left, all_right, all_out)
     if bool(laws) and all(law.associative for law in laws):
-      # On GPU, standalone parallel IndexScan with fold.op already uses GPU-resident
-      # 1-launch / 3-launch lowering in lower_scan (zero host-device transfers).
-      if is_gpu and not batch_shape and s.parallel and f.op is not None:
-        return None
+      # Standalone 1D primitive associative IndexScan (e.g. cumsum/cumprod/bitxor with
+      # no carries/combine block) is already lowered into an optimal 3-stage parallel
+      # chunk scan by lowering.lower_scan on both CPU and GPU (and on GPU, lower_scan
+      # also runs structured parallel IndexScan with zero host-device transfers).
+      if not batch_shape and s.parallel and f.op is not None:
+        if is_gpu or (f.op in ops.ASSOCIATIVE and not f.carries and not f.combine):
+          return None
       op_name = f.op
       if op_name is None:
         can = laws[0].canonical_op if len(laws) == 1 else None

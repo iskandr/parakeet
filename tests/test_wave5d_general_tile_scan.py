@@ -160,8 +160,22 @@ def test_index_scan_associative_ir_and_accuracy():
     for T in (213, 64, 17):
       x = rng.standard_normal(T).astype(dtype)
       if T == 213 and dtype is np.float32:
-        tiled_add, dump = _inspect_after_tile_scan(
+        # Standalone primitive 1D associative IndexScan stays native parallel IndexScan for lower_scan
+        native_add, dump = _inspect_after_tile_scan(
           _iscan_add,
+          (x,),
+          lambda f: (
+            not _has_alloc_prefix(f, "ts_")
+            and any(isinstance(s, ir.IndexScan) and s.parallel and s.fold.op == "add" for s in ir.walk_stmts(f.body))
+          ),
+          blas=False,
+          verify=True,
+        )
+        assert native_add, f"Expected native parallel IndexScan for standalone primitive add:\n{dump}"
+
+        # Custom associative IndexScan (logaddexp) is tiled into chunked parallel scan + inter-chunk IndexScan
+        tiled_lae, dump_lae = _inspect_after_tile_scan(
+          _iscan_logaddexp,
           (x,),
           lambda f: (
             _has_parallel_chunk_scan(f, "ts_chS")
@@ -170,12 +184,7 @@ def test_index_scan_associative_ir_and_accuracy():
           blas=False,
           verify=True,
         )
-        assert tiled_add, f"Expected chunked parallel scan + inter-chunk IndexScan:\n{dump}"
-
-        tiled_lae, dump_lae = _inspect_after_tile_scan(
-          _iscan_logaddexp, (x,), lambda f: _has_parallel_chunk_scan(f, "ts_chS"), blas=False, verify=True
-        )
-        assert tiled_lae, f"Expected tiled logaddexp IndexScan:\n{dump_lae}"
+        assert tiled_lae, f"Expected tiled logaddexp IndexScan with inter-chunk IndexScan:\n{dump_lae}"
 
       with pk.options(blas=False, verify=True):
         np.testing.assert_allclose(_iscan_add(x), np.cumsum(x), rtol=rtol, atol=rtol)
@@ -197,14 +206,21 @@ def test_index_scan_associative_ir_and_accuracy():
   with pk.options(blas=False, verify=True):
     np.testing.assert_allclose(_iscan_custom_poly(small), np.cumprod(1.0 + small) - 1.0, rtol=1e-10, atol=1e-10)
 
-  # Bitwise integer scans (xor, or, and)
+  # Bitwise integer scans (xor, or, and): standalone primitive stays native parallel IndexScan
   for idtype in (np.int32, np.int64):
     xi = rng.integers(0, 1024, size=175, dtype=idtype)
     if idtype is np.int32:
-      tiled_xor, dump_x = _inspect_after_tile_scan(
-        _iscan_bitxor, (xi,), lambda f: _has_parallel_chunk_scan(f, "ts_chS"), blas=False, verify=True
+      native_xor, dump_x = _inspect_after_tile_scan(
+        _iscan_bitxor,
+        (xi,),
+        lambda f: (
+          not _has_alloc_prefix(f, "ts_")
+          and any(isinstance(s, ir.IndexScan) and s.parallel and s.fold.op == "bitxor" for s in ir.walk_stmts(f.body))
+        ),
+        blas=False,
+        verify=True,
       )
-      assert tiled_xor, f"Expected tiled bitwise_xor IndexScan:\n{dump_x}"
+      assert native_xor, f"Expected native parallel IndexScan for standalone primitive bitxor:\n{dump_x}"
     with pk.options(blas=False, verify=True):
       np.testing.assert_array_equal(_iscan_bitxor(xi), np.bitwise_xor.accumulate(xi))
       np.testing.assert_array_equal(_iscan_bitor(xi), np.bitwise_or.accumulate(xi))
