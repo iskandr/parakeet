@@ -640,7 +640,7 @@ def dw_gemm(x, dy):
 rng = np.random.default_rng(77)
 x = rng.standard_normal((512, 64)).astype(np.float32)
 dy = rng.standard_normal((512, 64)).astype(np.float32)
-with parakeet.options(device_threshold=1, blas=False, tensor_cores=True):
+with parakeet.options(device_threshold=1, blas=True, tensor_cores=True):
     spec = dw_gemm.specialize(x, dy)
     dense = [k.device.extra["tiled"]["dense_gemm"] for k in spec.module.kernels
              if k.device and k.device.extra.get("tiled", {}).get("dense_gemm")]

@@ -1797,7 +1797,7 @@ def get_tiled_meta(spec):
   assert len(metas) == 1, metas
   return metas[0]
 
-with par.options(device_threshold=1, blas=False, tensor_cores=True):
+with par.options(device_threshold=1, blas=True, tensor_cores=True):
   for dt_name, dt in (("float16", np.float16), ("float32", np.float32)):
     x = np.ones((32, 64), dtype=dt)
     w = np.ones((48, 64), dtype=dt)
@@ -2183,13 +2183,13 @@ x = np.ones((32, 64), dtype=np.float32)
 w = np.ones((48, 64), dtype=np.float32)
 b = np.ones((48,), dtype=np.float32)
 
-with par.options(device_threshold=1, blas=False, tensor_cores=False):
+with par.options(device_threshold=1, blas=True, tensor_cores=False):
   m_exact, d_exact = get_meta_and_desc(linear_bias.specialize(x, w, b))
   assert m_exact.get("gemm_storage") == "float32_exact", m_exact
   assert d_exact.dense_gemm == 4, d_exact.dense_gemm
   assert d_exact.gemm_has_bias == 1
 
-with par.options(device_threshold=1, blas=False, tensor_cores=True):
+with par.options(device_threshold=1, blas=True, tensor_cores=True):
   m_tf32, d_tf32 = get_meta_and_desc(linear_bias.specialize(x, w, b))
   assert m_tf32.get("gemm_storage") == "float32", m_tf32
   assert d_tf32.dense_gemm == 1, d_tf32.dense_gemm
@@ -2198,7 +2198,7 @@ with par.options(device_threshold=1, blas=False, tensor_cores=True):
 xh = np.ones((32, 64), dtype=np.float16)
 wh = np.ones((48, 64), dtype=np.float16)
 bh = np.ones((48,), dtype=np.float16)
-with par.options(device_threshold=1, blas=False, tensor_cores=False):
+with par.options(device_threshold=1, blas=True, tensor_cores=False):
   m_f16, d_f16 = get_meta_and_desc(linear_bias.specialize(xh, wh, bh))
   assert m_f16.get("gemm_storage") == "float16", m_f16
   assert d_f16.dense_gemm == 2, d_f16.dense_gemm

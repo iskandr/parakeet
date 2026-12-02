@@ -81,8 +81,10 @@ def _match_gemm_epilogue(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[i
   return False, None
 
 
-def attach_low_precision_gemm(kernel, *, tensor_cores: bool = False):
+def attach_low_precision_gemm(kernel, *, tensor_cores: bool = False, blas: bool = True):
   """Describe a direct half-storage (or bias-epilogue) contraction with a float32 accumulator."""
+  if not blas:
+    return
   from ..ndtypes import Float32
   from ..transforms.contraction_layout import match_matrix_unit_plan
 

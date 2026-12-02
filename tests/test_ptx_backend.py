@@ -1620,17 +1620,27 @@ def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
     ]
 
     with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=False, tensor_cores=False):
+      from dataclasses import replace
+
+      dev = CudaDevice.get()
+      sm80_prof = dev.profile
+      pre_ampere_prof = replace(sm80_prof, compute_capability=(7, 5), matrix_unit=None)
       for fn, args, rtol, atol in cases:
+        is_f16 = any(a.dtype == np.float16 for a in args)
+        # On sm_80+, float16 contractions use native mma.sync.m16n8k16 Tensor Cores (NVRTC);
+        # simulate pre-Ampere (sm_75, no matrix unit) to verify direct SIMT PTX float16 execution.
+        dev.profile = pre_ampere_prof if is_f16 else sm80_prof
         before = len(executed_ptx)
         got = fn(*args)
         assert len(executed_ptx) == before + 1, f"expected PTX SharedTilePlan execution for {fn.fn.__name__}"
-        if any(a.dtype == np.float16 for a in args):
+        if is_f16:
           ref_args = tuple(a.astype(np.float32) for a in args)
           ref = fn.fn(*ref_args).astype(np.float16)
           np.testing.assert_allclose(got.astype(np.float32), ref.astype(np.float32), rtol=rtol, atol=atol)
         else:
           ref = fn.fn(*args)
           np.testing.assert_allclose(got, ref, rtol=rtol, atol=atol)
+      dev.profile = sm80_prof
   finally:
     CudaDevice._instance = None
 
