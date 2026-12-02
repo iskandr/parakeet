@@ -58,35 +58,35 @@ expected = my_fn(x, y, _backend="python")
 actual = my_fn(x, y)
 ```
 
-### 2. Inspect algebraic properties, rewrites & memory footprint
+### 2. Inspect a specialization: algebra, footprint, IR & code
+
+Because types, layouts, memory footprints, and algebraic laws are all inferred
+per specialization, inspect them directly on `spec = my_fn.specialize(x, y)`:
 
 ```python
 import parakeet as par
 
-# Inspect inferred algebraic laws and AlgebraicGraph (no native JIT required)
-print(par.inspect_algebraic_properties(my_fn, x, y))
+spec = my_fn.specialize(x, y)
+print(spec.algebra)             # inferred algebraic laws & AlgebraicGraph
+print(spec.footprint.format())  # peak live input + intermediate buffer bytes
+print(spec.operators)           # Index* operator IR before middle-end passes
+print(spec.ir)                  # lowered loop IR after all passes
+print(spec.source)              # generated host C source
+print(spec.kernels)             # generated CUDA / Metal kernels (empty on CPU)
 
 # See which algebraic rewrites & monoidal tiles triggered
 print(par.show_rewrite(my_fn, x, y).summary())
-
-# Check peak live input + intermediate buffer bytes
-print(par.estimate_memory_footprint(my_fn, x, y).format())
 ```
 
-### 3. Inspect IR & generated code
-
-```python
-spec = my_fn.specialize(x, y)
-print(spec.operators)  # Index* operator IR before middle-end passes
-print(spec.ir)         # Lowered loop IR after all passes
-print(spec.source)     # Generated host C source
-print(spec.kernels)    # Generated CUDA / Metal kernels (empty on CPU)
-```
+Convenience standalone wrappers (which avoid compiling native C/CUDA code when
+you only want algebraic laws or an offline footprint estimate):
+`par.inspect_algebraic_properties(fn, x, y)` and
+`par.estimate_memory_footprint(fn, x, y)`.
 
 Set `PARAKEET_PRINT_OPERATORS=1`, `PARAKEET_PRINT_IR=1`, or
 `PARAKEET_PRINT_CODE=1` to dump IR or generated C globally.
 
-### 4. Verify IR invariants & bisect passes
+### 3. Verify IR invariants & bisect passes
 
 `PARAKEET_VERIFY=1` (enabled by default via `par.config.verify = True`) runs
 `par.verify` before passes, after every middle-end pass, and after lowering.

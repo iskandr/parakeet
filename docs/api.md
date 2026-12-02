@@ -19,7 +19,7 @@ submodules.
 
 ::: parakeet.Specialization
     options:
-      members: [operators, ir, source, kernels, signature]
+      members: [operators, ir, algebra, footprint, source, kernels, signature]
 
 ---
 
@@ -86,6 +86,12 @@ submodules.
 ---
 
 ## Algebraic inspection & rewrites
+
+Algebraic properties and peak memory footprints are inferred per specialization
+on [`Specialization.algebra`](#parakeet.Specialization.algebra) and
+[`Specialization.footprint`](#parakeet.Specialization.footprint). The functions
+below provide thin standalone convenience wrappers (without native compilation
+for `inspect_algebraic_properties`):
 
 ::: parakeet.inspect_algebraic_properties
 

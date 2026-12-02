@@ -1,10 +1,14 @@
 # Language, types & OOP
 
-Parakeet compiles a statically typed numerical subset of Python without type
-annotations. Every runtime value has a concrete scalar dtype or array rank known
-at compile time, while structural Python abstractions — classes, dataclasses,
-tuples, fixed-key dicts, slices, closures, and functions — dissolve completely
-during compilation.
+This page defines Parakeet's compiled core language: which Python values,
+scalar/array types, containers, classes, and control-flow constructs compile,
+and how call-time specialization turns untyped Python functions into typed
+native kernels.
+
+Every runtime value has a concrete scalar dtype or array rank known at
+specialization time, while structural Python abstractions — classes,
+dataclasses, tuples, fixed-key dicts, slices, closures, and functions —
+dissolve completely during compilation.
 
 ---
 
@@ -149,4 +153,6 @@ from **dynamic runtime extents**:
 
 ---
 
-**See also:** [Data-parallel operators](operators.md) · [Errors & debugging](debugging.md) · [Supported functions](supported.md)
+**Next:** [Data-parallel operators](operators.md) covers Parakeet's complete
+user-facing operator set and how each operator maps onto the compiler's
+index-space IR primitives.

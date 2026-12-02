@@ -155,6 +155,9 @@ class Specialization:
     self.plan = module.params_plan
     self.alias_sensitive = False
     self.torch_cuda = False
+    self._algebra_source = None
+    self._algebra_cache = None
+    self._footprint_cache = None
 
   # ---- introspection ---------------------------------------------------------
 
@@ -174,6 +177,52 @@ class Specialization:
       self.elaborated.operators = ops_text
       self.elaborated._operators_thunk = None
     return ops_text
+
+  @property
+  def algebra(self):
+    """Inferred algebraic properties and ``AlgebraicGraph`` for this specialization.
+
+    Inferred lazily for the specialized argument types, ranks, and layouts
+    (matching :func:`parakeet.inspect_algebraic_properties`) and cached on this
+    :class:`Specialization`.
+    """
+    if self._algebra_cache is None:
+      from .transforms.algebraic_properties import _inspect_lock, summarize_function_ir
+
+      if self._algebra_source is not None:
+        fn, names, options, leaf_shapes = self._algebra_source
+        with _inspect_lock:
+          state = ElabState()
+          while True:
+            try:
+              elab = Elaborator(fn, (names, *self.keys), state, options, leaf_shapes=leaf_shapes).run()
+              break
+            except Restart:
+              state.restarts += 1
+              if state.restarts > MAX_RESTARTS:
+                raise
+        op_fn = elab.function
+        result_spec = elab.result_spec
+      else:
+        names = tuple(f"arg{i}" for i in range(len(self.keys[0])))
+        op_fn = self.function
+        result_spec = self.result_spec
+      self._algebra_cache = summarize_function_ir(op_fn, names, self.keys[0], result_spec)
+    return self._algebra_cache
+
+  @property
+  def footprint(self):
+    """Estimated peak live memory footprint (inputs + intermediates) for this specialization.
+
+    Computed lazily via :func:`parakeet.transforms.memory_budget.estimate_peak_footprint`
+    using the specialization's sampled dimensions and cached on this
+    :class:`Specialization`.
+    """
+    if self._footprint_cache is None:
+      from .transforms.memory_budget import estimate_peak_footprint
+
+      self._footprint_cache = estimate_peak_footprint(self.function)
+    return self._footprint_cache
 
   @property
   def source(self) -> str:
@@ -920,6 +969,15 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static) -> Specialization:
     state = ElabState(static_leaves=set(static))
     elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
+    leaf_shapes = (
+      {
+        i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+        for i, lv in enumerate(leaves)
+        if isinstance(lv, (np.ndarray, DeviceArray))
+      }
+      if options.shape_specialization
+      else None
+    )
     from .transforms import pipeline
 
     if config.print_operators or config.print_ir:
@@ -932,6 +990,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
     spec.alias_sensitive = alias_sensitive
     spec.torch_cuda = type_key[0][-1]
+    spec._algebra_source = (self.fn, names, options, leaf_shapes)
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)

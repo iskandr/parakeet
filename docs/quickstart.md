@@ -1,7 +1,8 @@
 # Quickstart
 
-Get from install to compiled NumPy, algebraic inspection, GPU residency,
-automatic differentiation, and PyTorch `nn.Module` compilation in five minutes.
+This page gets you from install to compiled NumPy, specialization introspection
+(`spec.algebra`, `spec.footprint`, `spec.ir`), GPU residency, automatic
+differentiation, and native PyTorch `nn.Module` compilation in five minutes.
 
 ## 1. Install and check backends
 
@@ -80,28 +81,27 @@ pipeline — helper functions inline automatically without `@par.jit`:
 
 ---
 
-## 3. Inspect IR, rewrites, and inferred algebra
+## 3. Inspect a specialization: algebra, footprint, IR & code
 
-You can inspect what Parakeet proved and generated without guessing:
+Because Parakeet compiles per specialization — inferring types, ranks, layouts,
+and algebraic laws together for a given set of argument types — everything
+about a compiled kernel lives on its `Specialization` object:
 
 ```python
-# 1. Inspect algebraic laws & AlgebraicGraph (no native JIT required)
-summary = par.inspect_algebraic_properties(
-  lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b))),
-  1.0,
-  2.0,
-)
-print(summary)
-
-# 2. See which algebraic rewrites fired on a compiled kernel
-print(par.show_rewrite(nearest_numpy, q, r).summary())
-
-# 3. Inspect operator IR, lowered loop IR, C source, and GPU kernels
 spec = rms.specialize(x)
-print(spec.operators)  # coordinate-driven Index* IR before optimization
-print(spec.ir)         # lowered loop IR after all passes
-print(spec.source)     # generated host C source
+print(spec.algebra)             # inferred algebraic laws & AlgebraicGraph
+print(spec.footprint.format())  # estimated peak live input + intermediate bytes
+print(spec.operators)           # coordinate-driven Index* IR before optimization
+print(spec.ir)                  # lowered loop IR after all passes
+print(spec.source)              # generated host C source
+
+# See which algebraic rewrites fired on a kernel
+print(par.show_rewrite(nearest_numpy, q, r).summary())
 ```
+
+*(Need to inspect algebraic properties on a plain Python function without
+compiling native code? Call the convenience wrapper
+`par.inspect_algebraic_properties(fn, *args)`.)*
 
 ---
 
@@ -181,10 +181,9 @@ out.square().mean().backward()  # populates model parameters' .grad
 
 ---
 
-## Where to go next
+---
 
-* **[Language, types & OOP](language.md)** — scalar/container types, specialization, and semantic boundaries.
-* **[Data-parallel operators](operators.md)** — `map`, `reduce`, `fold`, `scan`, `scatter_reduce`, `wavefront`, and typed array programs.
-* **[PyTorch & autograd](pytorch.md)** — full guide to `par.jit(torch.nn.Module)` and `@par.torch_op`.
-* **[Backends, GPUs & VRAM streaming](backends.md)** — CUDA PTX, `cublasLt`, CUDA Graph DAGs, and `vram_budget_bytes`.
-* **[Errors & debugging](debugging.md)** — run uncompiled via `_backend="python"` or bisect passes with `par.find_broken_transform`.
+**Next:** [Language, types & OOP](language.md) defines the compiled core
+language — values, types, containers, control flow, and specialization rules.
+*(Jump directly to [PyTorch & autograd](pytorch.md) or
+[Backends, GPUs & VRAM streaming](backends.md) if you already have a model.)*

@@ -172,12 +172,12 @@ device pointers zero-copy directly on PyTorch's active stream (see
 ## VRAM footprint estimation & out-of-core streaming {#vram-budget-streaming}
 
 Estimate peak live memory (inputs plus sweep-line peak intermediate buffers)
-before executing a function using
-[`par.estimate_memory_footprint`](api.md#parakeet.estimate_memory_footprint):
+directly on a specialization via `spec.footprint` (or via the standalone helper
+[`par.estimate_memory_footprint`](api.md#parakeet.estimate_memory_footprint)):
 
 ```python
-report = par.estimate_memory_footprint(my_kernel, x, y, backend="cuda")
-print(report.format())
+spec = my_kernel.specialize(x, y, _backend="cuda")
+print(spec.footprint.format())
 # FootprintReport(peak=512.00 MiB, inputs=256.00 MiB, peak_temps=256.00 MiB)
 #   input        x: 128.00 MiB (134,217,728 bytes)
 #   ...

@@ -1,12 +1,12 @@
 # Algebraic graph & optimization
 
-Parakeet does not optimize programs by matching hardcoded neural-network layer
-names ("FuseAttention", "FuseCrossEntropy"). Instead, it lifts its
-coordinate-driven [`Index*` IR](primitives.md) into a unified, finite
-**`AlgebraicGraph`**, infers mathematical properties symbolically, and applies
-structure-driven rewrites that accelerate attention, Cut Cross-Entropy, GBDT
-histograms, 1-NN, Gaussian RBF, IIR filters, and state-space models with the
-exact same passes.
+This page explains how Parakeet infers mathematical properties **per
+specialization** (alongside types, ranks, shapes, and layouts), lifts its
+coordinate-driven [`Index*` IR](primitives.md) into a unified
+**`AlgebraicGraph`**, and applies structure-driven rewrites — accelerating
+attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF, IIR filters,
+and state-space models with the exact same general passes rather than hardcoded
+layer names.
 
 ---
 
@@ -14,7 +14,7 @@ exact same passes.
 
 Defined in `parakeet/transforms/algebraic_graph.py`, `AlgebraicGraph` provides a
 single finite, non-recursive DAG shared by optimization passes, VRAM streaming,
-and [`par.inspect_algebraic_properties`](api.md#parakeet.inspect_algebraic_properties):
+and `Specialization.algebra`:
 
 ### Operator nodes (`AlgExpr`)
 
@@ -45,7 +45,13 @@ statement and helper boundaries:
 
 ---
 
-## 2. Symbolic algebraic property inference
+## 2. Per-specialization algebraic property inference (`spec.algebra`)
+
+Algebraic properties in Python are **never inferred on an untyped function in
+the abstract** — `a + b` means exact integer addition on `int64`, floating-point
+reassociative addition on `float32`, or elementwise array addition on `2D`
+tensors. Parakeet therefore infers algebraic laws **per specialization**,
+alongside types, ranks, symbolic shapes, and memory layouts.
 
 `parakeet/transforms/algebraic_properties.py` analyzes arbitrary scalar and
 structured combiners — including user lambdas, `@dataclass` states, and
@@ -65,19 +71,37 @@ structured combiners — including user lambdas, `@dataclass` states, and
   `RecordSummary` (full container transparency for dataclasses, `MaskedArray`,
   `RaggedArray`, and `DataFrame` records).
 
-Inspect any plain Python function without triggering native JIT compilation:
+Inspect inferred laws and the `AlgebraicGraph` directly on any compiled
+[`Specialization`](api.md#parakeet.Specialization) via `spec.algebra` (lazily
+computed and cached):
 
 ```python
 import numpy as np
 import parakeet as par
 
+
+@par.jit
+def smooth_max(a, b):
+  return np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b)))
+
+
+spec = smooth_max.specialize(1.0, 2.0)
+print(spec.algebra)
+# [rescaled_monoid] out: associative commutative exactness=fp_rescaled op=logaddexp identity=(-inf,)
+print(spec.algebra.graph.format())
+```
+
+For quick exploration on a plain Python function or lambda **without compiling
+native C/CUDA code**, [`par.inspect_algebraic_properties(fn, *args)`](api.md#parakeet.inspect_algebraic_properties)
+provides a thin convenience wrapper over the exact same per-specialization
+elaborator:
+
+```python
 summary = par.inspect_algebraic_properties(
   lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b))),
   1.0,
   2.0,
 )
-print(summary)
-# [rescaled_monoid] out: associative commutative exactness=fp_rescaled op=logaddexp identity=(-inf,)
 ```
 
 Proven laws directly unlock parallel execution for custom `par.reduce` /

@@ -1,9 +1,10 @@
 # Automatic differentiation
 
-Parakeet differentiates functions directly at the `Index*` operator level — not
-via a separate backward runtime — so forward passes, VJPs, JVPs, and higher-order
-derivatives all share the same fusion, algebraic rematerialization, outlining,
-and CPU/GPU tiling pipeline.
+This page covers Parakeet's composable forward-, reverse-, and higher-order
+differentiation APIs. Because Parakeet differentiates directly at the `Index*`
+operator level — not via a separate backward runtime — forward passes, VJPs,
+JVPs, and Hessians all flow through the same fusion, algebraic
+rematerialization, outlining, and CPU/GPU tiling pipeline.
 
 ## Forward mode vs. reverse mode
 
@@ -166,4 +167,6 @@ time.
 
 ---
 
-**See also:** [PyTorch & autograd](pytorch.md) · [Train nanoGPT](gallery/nanogpt.md) · [Algebraic optimization](algebra.md)
+**Next:** [Backends, GPUs & VRAM streaming](backends.md) explains how the same
+compiled forward and backward IR executes across multi-core CPU, Apple Metal,
+and NVIDIA CUDA.

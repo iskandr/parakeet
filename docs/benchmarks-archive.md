@@ -4,6 +4,12 @@ Earlier measurements from **24-core AMD EPYC 7B13**, **NVIDIA L4 + 4-thread
 CPU**, and **Apple M1 Pro (10 cores)** are preserved here for longitudinal
 comparison alongside the current [Benchmarks](release-benchmarks.md) page.
 
+## Contents
+
+* [24-core AMD EPYC 7B13](#24-core-amd-epyc-7b13)
+* [NVIDIA L4 &amp; 4-thread CPU](#nvidia-l4-4-thread-cpu)
+* [Bioinformatics (Apple M1 Pro, 10 cores)](#bioinformatics-apple-m1-pro-10-cores)
+
 ## 24-core AMD EPYC 7B13
 
 <figure markdown="span">

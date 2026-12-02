@@ -1,8 +1,9 @@
 # Compiler pipeline
 
-Parakeet compiles a decorated Python function (or `torch.nn.Module`) through a
-linear pipeline from Python AST to multi-core CPU, Apple Metal, and NVIDIA CUDA
-code.
+This page traces the end-to-end compilation pipeline — from call-time
+specialization and staged elaboration through repeated-block outlining,
+`AlgebraicGraph` optimization, loop lowering, VRAM budget streaming, and
+multi-target C, Apple Metal, and NVIDIA CUDA code generation.
 
 ```mermaid
 flowchart LR
@@ -106,8 +107,10 @@ refcounting applies only to escaping results).
 
 ```python
 spec = rms.specialize(np.ones(1024, dtype=np.float64))
-print(spec.operators)  # pre-pass Index* operator IR
-print(spec.ir)         # lowered loop IR after all passes
+print(spec.algebra)             # inferred algebraic laws & AlgebraicGraph
+print(spec.footprint.format())  # estimated peak live memory footprint
+print(spec.operators)           # pre-pass Index* operator IR
+print(spec.ir)                  # lowered loop IR after all passes
 ```
 
 Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb)`.

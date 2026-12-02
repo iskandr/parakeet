@@ -119,11 +119,11 @@ SciPy, xarray, and `RaggedArray` — or write explicit operators (`par.map`,
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Algebraic Graph Optimization &amp; Tiling</strong> <span class="pk-pill">Algebra</span></div>
 
-Lifts index-space IR into a unified **`AlgebraicGraph`** with symbolic property
-inference (`par.inspect_algebraic_properties`), Generalized Variable
-Elimination (GVE), cross-statement contraction-marginal and contraction-scan
-pushdown, rescaled-monoid FlashAttention / Cut Cross-Entropy tiling, and
-chunkwise State-Space Duality (Mamba-2).
+Infers algebraic properties per specialization (`spec.algebra`) over a unified
+**`AlgebraicGraph`**, driving Generalized Variable Elimination (GVE),
+cross-statement contraction-marginal and contraction-scan pushdown,
+rescaled-monoid FlashAttention / Cut Cross-Entropy tiling, and chunkwise
+State-Space Duality (Mamba-2).
 
 [Algebraic optimization](algebra.md) · [Rewrite catalog](rewrites.md) · [Index-space IR](primitives.md)
 </div>

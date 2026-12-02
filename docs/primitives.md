@@ -1,8 +1,12 @@
 # Index-space IR & tiling
 
-During [elaboration](internals.md#2-elaboration), Parakeet lowers NumPy
-expressions, comprehensions, PyTorch modules, pandas tables, and `par.*`
-operators onto a compact, **coordinate-driven** `Index*` IR core.
+This page introduces Parakeet's internal IR: **7 core coordinate-driven
+`Index*` primitives** (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`,
+`IndexExpand`, `IndexScatter`, `IndexWavefront`), plus the optimizer-emitted
+locality schedule (`IndexTile`) and outlined reusable blocks (`CallSub`). Every
+NumPy expression, comprehension, PyTorch module, pandas query, and
+[user-facing operator](operators.md) lowers onto these 7 primitives during
+[elaboration](internals.md#2-elaboration).
 
 ## What the `Index` prefix means {#what-the-index-prefix-means}
 
@@ -157,22 +161,26 @@ unique block** rather than once per layer.
 
 ## Inspecting your own functions {#inspecting-your-own-functions}
 
+Every artifact of a compiled specialization lives on `spec = fn.specialize(*args)`:
+
 ```python
 import parakeet as par
 
-# 1. Algebraic laws, AlgebraicGraph & rewrite summary
-print(par.inspect_algebraic_properties(fn, *args))
-print(par.show_rewrite(fn, *args).summary())
-
-# 2. Pre-pass Index* IR, lowered loop IR, host C, and GPU kernels
 spec = fn.specialize(*args)
-print(spec.operators)
-print(spec.ir)
-print(spec.source)
-print(spec.kernels)
+print(spec.algebra)             # inferred algebraic laws & AlgebraicGraph
+print(spec.footprint.format())  # peak live input + intermediate memory
+print(spec.operators)           # pre-pass Index* operator IR
+print(spec.ir)                  # lowered loop IR
+print(spec.source)              # host C source
+print(spec.kernels)             # CUDA / Metal kernels
+
+# Summary of which algebraic rewrites fired
+print(par.show_rewrite(fn, *args).summary())
 ```
 
 ---
 
-**Next:** [Algebraic graph & optimization](algebra.md) explains `AlgebraicGraph`,
-property inference, GVE, cross-statement rewrites, and monoidal tiling.
+**Next:** [Algebraic graph & optimization](algebra.md) explains how Parakeet
+infers algebraic properties per specialization (`spec.algebra`), lifts `Index*`
+IR into `AlgebraicGraph`, and runs GVE, cross-statement pushdown, and monoidal
+tiling.

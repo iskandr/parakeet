@@ -1,22 +1,24 @@
 # Data-parallel operators
 
-Parakeet's top-level data-parallel operators work **both** inside `@par.jit`
-(fusing seamlessly with NumPy and Python code) **and** directly from ordinary
-Python (compiling callable arguments on demand).
+This page covers the complete set of user-facing data-parallel operators on the
+top-level `parakeet` module and shows how every one of them lowers onto
+Parakeet's 7 core index-space IR primitives. Every operator works **both**
+inside `@par.jit` (fusing seamlessly with NumPy and Python code) **and**
+directly from ordinary Python (compiling callable arguments on demand).
 
-## Operator selector
+## Complete operator set & IR mapping
 
-| Goal | Operator(s) |
-|---|---|
-| Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap) |
-| Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) |
-| Associative reductions & multi-field folds | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold) |
-| Prefix scans & recurrences | [`par.scan`](#scan) |
-| Filtering, ragged expansion & segmented ops | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce), [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) |
-| Histograms & indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce) |
-| General N-D causal stencils & DP | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) |
-| Side-effecting parallel loops | [`par.parfor`](#parfor) |
-| Source-independent typed array graphs & StableHLO | [`par.dsl.program`](#typed-array-programs) |
+| Goal | User-facing operator(s) | Lowered `Index*` primitive |
+|---|---|---|
+| Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap), [`par.parfor`](#parfor) | [`IndexMap`](primitives.md#map) |
+| Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) | [`IndexMap`](primitives.md#map) (tiles with `IndexReduce`) |
+| Associative reductions & multi-field folds | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), `par.topk`, `par.topk_fold` | [`IndexReduce`](primitives.md#reduce-and-fold) |
+| Prefix scans & recurrences | [`par.scan`](#scan) | [`IndexScan`](primitives.md#scan) |
+| Boolean compaction & guarded reduction | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`IndexFilter`](primitives.md#filter-and-expand) |
+| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`IndexExpand`](primitives.md#expand) (+ `IndexMap`/`IndexReduce`) |
+| Histograms & indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), `par.segmented_histogram2d` | [`IndexScatter`](primitives.md#scatter) |
+| General N-D causal stencils & DP | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`IndexWavefront`](primitives.md#wavefront) |
+| Source-independent typed graphs & StableHLO | [`par.dsl.program`](#typed-array-programs) | Lowered to `Index*` IR or StableHLO |
 
 ---
 
@@ -270,4 +272,7 @@ runtime scalar `int32` bound and requires a shape-preserving carry state.
 
 ---
 
-**See also:** [Language, types & OOP](language.md) · [Index-space IR & tiling](primitives.md) · [Kernel gallery](gallery.md)
+**Next:** [Automatic differentiation](autodiff.md) shows how `par.grad`,
+`par.jvp`, `par.vjp`, and `par.hvp` differentiate through all of these
+operators — or jump to [Index-space IR & tiling](primitives.md) to see the 7
+underlying `Index*` primitives directly.

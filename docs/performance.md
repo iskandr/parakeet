@@ -120,14 +120,15 @@ import parakeet as par
 # 1. Inspect hardware profile used by the tile & schedule planner
 print(par.target_profile())
 
-# 2. Estimate peak live input + intermediate buffer bytes before running
-print(par.estimate_memory_footprint(my_fn, x, y, backend="cuda").format())
+# 2. Estimate peak live input + intermediate buffer bytes & inspect inferred algebra
+spec = my_fn.specialize(x, y, _backend="cuda")
+print(spec.footprint.format())
+print(spec.algebra)
 
 # 3. Verify which algebraic rewrites & monoidal tiles triggered
 print(par.show_rewrite(my_fn, x, y).summary())
 
-# 4. Inspect lowered loops, host C, and generated CUDA/Metal kernels
-spec = my_fn.specialize(x, y)
+# 4. Inspect lowered loops and generated CUDA/Metal kernels
 print(spec.ir)
 print(spec.kernels)
 ```
