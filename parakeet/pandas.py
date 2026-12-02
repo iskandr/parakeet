@@ -1713,10 +1713,26 @@ class Series:
 
   def __eq__(self, other):
     rhs = self._comparison_rhs(other)
+    if isinstance(self.values, RaggedArray) and isinstance(rhs, (str, bytes)):
+      return Series(_ragged_matches(self.values, rhs), self.name, self.index)
+    if (
+      isinstance(self.values, MaskedArray)
+      and isinstance(self.values.data, RaggedArray)
+      and isinstance(rhs, (str, bytes))
+    ):
+      return Series(MaskedArray(_ragged_matches(self.values.data, rhs), self.values.valid), self.name, self.index)
     return Series(self.values == rhs, self.name, self.index)
 
   def __ne__(self, other):
     rhs = self._comparison_rhs(other)
+    if isinstance(self.values, RaggedArray) and isinstance(rhs, (str, bytes)):
+      return Series(~_ragged_matches(self.values, rhs), self.name, self.index)
+    if (
+      isinstance(self.values, MaskedArray)
+      and isinstance(self.values.data, RaggedArray)
+      and isinstance(rhs, (str, bytes))
+    ):
+      return Series(MaskedArray(~_ragged_matches(self.values.data, rhs), self.values.valid), self.name, self.index)
     return Series(self.values != rhs, self.name, self.index)
 
   def __arrow_c_array__(self, requested_schema=None):

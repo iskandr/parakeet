@@ -1,6 +1,7 @@
 """One PyTorch projection function under eager, torch.compile and Parakeet."""
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,111 @@ import torch
 
 import parakeet as par
 from benchmarks.harness import time_callable, write_json
+
+# Verified across IEEE-754 float32 GEMM summation orders (PyTorch eager, NumPy
+# BLAS, forward/reverse K, 4/8-way split-K, random K): per-element linear error
+# is ~2e-6 and averaging 256 tanh outputs reduces the max abs error across all
+# 1,024 rows to ~2.8e-8 (~6.9e-8 sequential sum) -- >10x below atol=3e-7 even
+# on near-zero rows (min |expected| = 1.08e-4). Keep this strict so any >3e-7
+# discrepancy captures a genuine precision, BLAS, or threading bug.
+_PROJECTION_RTOL = 5e-5
+_PROJECTION_ATOL = 3e-7
+_DIAGNOSTIC_ENV_PREFIXES = (
+  "OPENBLAS_",
+  "MKL_",
+  "OMP_",
+  "ONEDNN_",
+  "DNNL_",
+  "MKLDNN_",
+  "GOMP_",
+  "KMP_",
+  "TORCH_",
+  "PARAKEET_",
+  "BLIS_",
+  "VECLIB_",
+  "GOTO_",
+)
+
+
+def _parakeet_blas_info():
+  from parakeet.backends import blas
+
+  hit = blas.find()
+  if hit is None:
+    return None
+  sgemm, dgemm, ilp64, library = hit
+  return {
+    "sgemm_addr": hex(sgemm),
+    "dgemm_addr": hex(dgemm),
+    "ilp64": bool(ilp64),
+    "library": library,
+  }
+
+
+def _blas_env_vars():
+  return {k: v for k, v in sorted(os.environ.items()) if k.startswith(_DIAGNOSTIC_ENV_PREFIXES)}
+
+
+def _runtime_diagnostics(device, requested_threads):
+  return {
+    "device": device,
+    "requested_threads": requested_threads,
+    "threads": torch.get_num_threads(),
+    "torch": str(torch.__version__),
+    "torch_config": torch.__config__.show(),
+    "float32_matmul_precision": torch.get_float32_matmul_precision(),
+    "cpu_capability": torch.backends.cpu.get_cpu_capability(),
+    "parakeet_blas": _parakeet_blas_info(),
+    "env": _blas_env_vars(),
+  }
+
+
+def _capture_projection_failure(
+  arm,
+  device,
+  requested_threads,
+  actual,
+  expected,
+  args,
+  *,
+  rtol=_PROJECTION_RTOL,
+  atol=_PROJECTION_ATOL,
+  stages=None,
+  intermediates_source=None,
+):
+  bad = np.flatnonzero(~np.isclose(actual, expected, rtol=rtol, atol=atol))
+  if not len(bad):
+    return None
+  rows = bad[:16]
+  abs_err = np.abs(actual - expected)
+  with np.errstate(divide="ignore", invalid="ignore"):
+    rel_err = np.where(expected != 0, abs_err / np.abs(expected), np.inf)
+  first_row = int(rows[0])
+  detail = {
+    "error": f"{arm} projection differs from float64 reference on {device}",
+    "arm": arm,
+    **_runtime_diagnostics(device, requested_threads),
+    "tolerance": {"rtol": rtol, "atol": atol},
+    "failed_rows": bad.tolist(),
+    "captured_rows": rows.tolist(),
+    "max_abs_error": float(np.max(abs_err)),
+    "max_rel_error": float(np.max(rel_err)),
+    "first_failed_row": first_row,
+    "first_failed_abs_error": float(abs_err[first_row]),
+    "first_failed_rel_error": float(rel_err[first_row]),
+    "input": args[0][rows.tolist()].cpu().tolist(),
+    "weight": args[1].cpu().tolist(),
+    "bias": args[2].cpu().tolist(),
+    "mean": actual[rows].tolist(),
+    "reference": expected[rows].tolist(),
+  }
+  if stages is not None:
+    linear, activation = (stage.cpu().numpy()[rows] for stage in stages)
+    detail["linear"] = linear.tolist()
+    detail["activation"] = activation.tolist()
+    if intermediates_source is not None:
+      detail["intermediates_source"] = intermediates_source
+  return detail
 
 
 def _projection_stages(x, w, b):
@@ -235,31 +341,48 @@ def run(device, threads, repeats, *, failure_output=None):
       raise AssertionError("compiled tensor output has the wrong framework, device or dtype")
     nonlocal checked_eager
     actual = value.cpu().numpy()
-    if arm == "PyTorch eager":
-      bad = np.flatnonzero(~np.isclose(actual, expected, rtol=5e-5, atol=3e-7))
-      if len(bad) and failure_output is not None:
-        rows = bad[:16]
-        linear, activation = (stage.cpu().numpy()[rows] for stage in eager_stages)
-        # Store the exact failing rows before the runner cleans up its temporary directory.
-        detail = {
-          "error": "eager PyTorch projection differs from float64 reference",
-          "failed_rows": bad.tolist(),
-          "captured_rows": rows.tolist(),
-          "torch": str(torch.__version__),
-          "cpu_capability": torch.backends.cpu.get_cpu_capability(),
-          "threads": torch.get_num_threads(),
-          "input": args[0][rows.tolist()].cpu().tolist(),
-          "weight": args[1].cpu().tolist(),
-          "bias": args[2].cpu().tolist(),
-          "linear": linear.tolist(),
-          "activation": activation.tolist(),
-          "mean": actual[rows].tolist(),
-          "reference": expected[rows].tolist(),
-        }
+    bad = np.flatnonzero(~np.isclose(actual, expected, rtol=_PROJECTION_RTOL, atol=_PROJECTION_ATOL))
+    if len(bad) and failure_output is not None:
+      stages = None
+      intermediates_source = None
+      if arm == "PyTorch eager" and eager_stages:
+        stages = tuple(eager_stages)
+        intermediates_source = "same_call"
+      else:
+        try:
+          if arm.startswith("Parakeet"):
+            linear, activation, _ = par.jit(_projection_stages)(*args)
+          elif arm == "torch.compile":
+            linear, activation, _ = torch.compile(_projection_stages, fullgraph=True)(*args)
+          else:
+            linear, activation, _ = _projection_stages(*args)
+          stages = (linear, activation)
+          intermediates_source = "recomputed_stages"
+        except Exception:  # noqa: BLE001
+          stages = None
+      # Store the exact failing rows and BLAS/oneDNN config before the runner cleans up.
+      detail = _capture_projection_failure(
+        arm,
+        device,
+        threads,
+        actual,
+        expected,
+        args,
+        stages=stages,
+        intermediates_source=intermediates_source,
+      )
+      if detail is not None:
         write_json(failure_output, {"workloads": {"projection": {"arms": {arm: detail}}}})
+    if arm == "PyTorch eager":
       checked_eager = True
       eager_stages.clear()
-    np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=3e-7, err_msg=f"{arm} projection on {device}")
+    np.testing.assert_allclose(
+      actual,
+      expected,
+      rtol=_PROJECTION_RTOL,
+      atol=_PROJECTION_ATOL,
+      err_msg=f"{arm} projection on {device}",
+    )
 
   optimized = par.jit(projection)
   if cuda:
