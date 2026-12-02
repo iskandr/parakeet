@@ -633,3 +633,300 @@ print("OK")
   )
   assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
   assert "OK" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dlopen-based mock CUDA driver requires POSIX")
+def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
+  """Verify exact RAW/WAR/WAW CUDA Graph DAG construction (#215):
+  - Two independent branches reading shared X and writing disjoint Y1, Y2 run concurrently (0 deps each).
+  - A diamond join kernel reading Y1 and Y2 and writing Z depends on BOTH branch nodes.
+  - A subsequent write to Y1 (WAR) depends on the join kernel.
+  - An SM-saturated kernel (grid_x >= sm_count * 4) serializes against the full frontier.
+  """
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_uint64),
+      ("nbytes", ctypes.c_int64),
+      ("refcnt", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class Ctx3(ctypes.Structure):
+    _fields_ = [("b0", ctypes.c_void_p), ("b1", ctypes.c_void_p), ("b2", ctypes.c_void_p)]
+
+  class KernelNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("func", ctypes.c_void_p),
+      ("gridDimX", ctypes.c_uint32),
+      ("gridDimY", ctypes.c_uint32),
+      ("gridDimZ", ctypes.c_uint32),
+      ("blockDimX", ctypes.c_uint32),
+      ("blockDimY", ctypes.c_uint32),
+      ("blockDimZ", ctypes.c_uint32),
+      ("sharedMemBytes", ctypes.c_uint32),
+      ("kernelParams", ctypes.POINTER(ctypes.c_void_p)),
+      ("extra", ctypes.c_void_p),
+      ("kern", ctypes.c_void_p),
+      ("ctx", ctypes.c_void_p),
+    ]
+
+  class MemsetNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("dst", ctypes.c_uint64),
+      ("pitch", ctypes.c_size_t),
+      ("value", ctypes.c_uint32),
+      ("elementSize", ctypes.c_uint32),
+      ("width", ctypes.c_size_t),
+      ("height", ctypes.c_size_t),
+    ]
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+  dispatch = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(
+    rt.dispatch_address
+  )
+
+  next_h = [100]
+  next_dptr = [0x90000000]
+  dag_nodes: list[tuple[int, int, tuple[int, ...]]] = []  # (handle, func, dep_handles)
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.POINTER(KernelNodeParams),
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.POINTER(MemsetNodeParams),
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(KernelNodeParams))
+  G_SET_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(MemsetNodeParams), ctypes.c_void_p
+  )
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  @LAUNCH_T
+  def mock_launch(*_a):
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, nbytes):
+    dptr = next_dptr[0]
+    next_dptr[0] += ((nbytes + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
+    out_p[0] = dptr
+    return 0
+
+  @FREE_T
+  def mock_free(_d):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(*_a):
+    return 0
+
+  @HTOD_T
+  def mock_htod(*_a):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(*_a):
+    return 0
+
+  @SYNC_T
+  def mock_sync(_s):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_g[0] = h
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(_g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, _g, deps, ndeps, params):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    dep_list = tuple(int(deps[i]) for i in range(ndeps)) if deps and ndeps > 0 else ()
+    dag_nodes.append((h, int(params.contents.func), dep_list))
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, _g, deps, ndeps, _params, _ctx):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, _g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_e[0] = h
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(_e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(_e, _s):
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(*_a):
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(*_a):
+    return 0
+
+  @FB_T
+  def mock_fb(*_a):
+    raise AssertionError("unexpected Python fallback in DAG test")
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.pk_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+
+  # 5 descriptors:
+  # 0: branch A reads X -> writes Y1
+  # 1: branch B reads X -> writes Y2 (disjoint output, shared read-only X -> CONCURRENT with 0!)
+  # 2: join C reads Y1, Y2 -> writes Z (depends on BOTH 0 and 1!)
+  # 3: overwrite Y1 (WAR on join C!)
+  # 4: saturated kernel reads Z -> writes W (grid_x >= sm_count * 4 -> barrier!)
+  descs = (PkCuKDesc * 5)()
+  for idx in range(5):
+    d = descs[idx]
+    d.cu_fn = 0x8000 + idx * 0x10
+    d.is_map = 1
+    d.block_threads = 256
+    d.n_scalars = 0
+    if idx == 2:
+      d.n_bufs = 3
+      d.buf_offsets[0] = Ctx3.b0.offset
+      d.buf_offsets[1] = Ctx3.b1.offset
+      d.buf_offsets[2] = Ctx3.b2.offset
+      d.buf_written[0] = 0
+      d.buf_written[1] = 0
+      d.buf_written[2] = 1
+    else:
+      d.n_bufs = 2
+      d.buf_offsets[0] = Ctx3.b0.offset
+      d.buf_offsets[1] = Ctx3.b1.offset
+      d.buf_written[0] = 0
+      d.buf_written[1] = 1
+
+  host_x = (ctypes.c_uint8 * 4096)()
+  host_y1 = (ctypes.c_uint8 * 4096)()
+  host_y2 = (ctypes.c_uint8 * 4096)()
+  host_z = (ctypes.c_uint8 * 4096)()
+  host_w = (ctypes.c_uint8 * 4096)()
+
+  def run_once():
+    dag_nodes.clear()
+    lib.pk_cu_begin_call(
+      0xBEEF, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 5, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0xDA60000000000215, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_x), 0x10000000, 4096, 0, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_y1), 0x20000000, 4096, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_y2), 0x30000000, 4096, 2, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_z), 0x40000000, 4096, 3, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_w), 0x50000000, 4096, 4, 0)
+
+    bx = Buf(ctypes.addressof(host_x), 4096, 1, 0)
+    by1 = Buf(ctypes.addressof(host_y1), 4096, 1, 0)
+    by2 = Buf(ctypes.addressof(host_y2), 4096, 1, 0)
+    bz = Buf(ctypes.addressof(host_z), 4096, 1, 0)
+    bw = Buf(ctypes.addressof(host_w), 4096, 1, 0)
+
+    # Small grids (4 blocks << 108*4 = 432) for branches + join + WAR
+    c0 = Ctx3(ctypes.addressof(bx), ctypes.addressof(by1), 0)
+    assert dispatch(0, ctypes.addressof(c0), 1024, 4) == 0
+    c1 = Ctx3(ctypes.addressof(bx), ctypes.addressof(by2), 0)
+    assert dispatch(1, ctypes.addressof(c1), 1024, 4) == 0
+    c2 = Ctx3(ctypes.addressof(by1), ctypes.addressof(by2), ctypes.addressof(bz))
+    assert dispatch(2, ctypes.addressof(c2), 1024, 4) == 0
+    c3 = Ctx3(ctypes.addressof(bx), ctypes.addressof(by1), 0)
+    assert dispatch(3, ctypes.addressof(c3), 1024, 4) == 0
+    # Saturated grid (200000 / 256 = 782 blocks >= 432) -> serializes against frontier!
+    c4 = Ctx3(ctypes.addressof(bz), ctypes.addressof(bw), 0)
+    assert dispatch(4, ctypes.addressof(c4), 200000, 782) == 0
+
+    out_dirty = (ctypes.c_int32 * 5)()
+    out_inval = (ctypes.c_int32 * 5)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 5, out_stats, ctypes.byref(out_err_n), out_err_k)
+    return int(lib.pk_cu_dag_parallel_nodes())
+
+  # Step 1: warms arena; Step 2: records DAG graph!
+  run_once()
+  par_nodes = run_once()
+  assert len(dag_nodes) == 5
+  (h0, _, d0), (h1, _, d1), (h2, _, d2), (h3, _, d3), (h4, _, d4) = dag_nodes
+  assert d0 == ()  # Root branch A
+  assert d1 == ()  # Independent branch B runs CONCURRENTLY with A (shared read-only X)!
+  assert set(d2) == {h0, h1}  # Diamond join C waits on BOTH A and B!
+  assert h2 in d3  # WAR on Y1 waits on join C (which read Y1)!
+  assert h3 in d4  # Saturated kernel waits on frontier!
+  assert par_nodes >= 1

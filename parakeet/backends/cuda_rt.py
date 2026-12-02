@@ -230,6 +230,11 @@ typedef struct {
   int32_t n_bufs;
   int32_t scalar_nbytes;
   uint64_t last_dptrs[PK_MAX_BUFS];
+  int64_t last_sizes[PK_MAX_BUFS];
+  uint8_t buf_written[PK_MAX_BUFS];
+  uint8_t is_saturated;
+  uint8_t has_errors;
+  uint8_t has_successor;
   uint8_t last_scalars[PK_MAX_SCALAR_BYTES];
   int64_t last_total;
   int64_t last_csize;
@@ -351,6 +356,7 @@ typedef struct {
   int64_t arena_hits;
   int64_t graph_launches;
   int64_t graph_param_updates;
+  int64_t graph_dag_parallel_nodes;
   int64_t splitk_lockfree_launches;
   int64_t vendor_calls, lt_calls;
   int32_t g_abort_site;
@@ -897,6 +903,96 @@ static int pk_cu_submit_pending_graph(pk_cu_rt* rt) {
   return 0;
 }
 
+#define PK_MAX_DAG_DEPS 64
+
+static int pk_cu_dag_enabled(void) {
+  const char* env = getenv("PARAKEET_CUDA_GRAPH_DAG");
+  if (!env || !env[0]) return 1;
+  return !(env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F');
+}
+
+static int pk_ranges_overlap(uint64_t a, int64_t sa, uint64_t b, int64_t sb) {
+  if (sa <= 0 || sb <= 0) return a == b;
+  uint64_t ua = a, ub = b;
+  uint64_t ea = ua + (uint64_t)sa;
+  uint64_t eb = ub + (uint64_t)sb;
+  return (ua < eb && ub < ea) ? 1 : 0;
+}
+
+/* Compute exact race-free RAW/WAR/WAW dependencies in ``seg`` for a new graph node.
+   Falls back to full frontier barrier when SM-saturated or segment is very large. */
+static size_t pk_cu_compute_graph_deps(
+    pk_cu_rt* rt, pk_gseg* seg,
+    const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs,
+    int has_errors, CUdeviceptr flag_ptr, int is_saturated,
+    CUgraphNode* out_deps, int32_t* dep_indices) {
+  if (seg->n_nodes <= 0) return 0;
+
+  int use_dag = pk_cu_dag_enabled() && n_bufs > 0 && n_bufs <= PK_MAX_BUFS && seg->n_nodes <= 512 &&
+                !is_saturated && !seg->nodes[seg->n_nodes - 1].is_saturated;
+
+  size_t n_deps = 0;
+  if (use_dag) {
+    for (int32_t j = seg->n_nodes - 1; j >= 0; --j) {
+      pk_gnode* prev = &seg->nodes[j];
+      int conflict = 0;
+      if (has_errors && prev->has_errors && flag_ptr != 0 && flag_ptr == prev->last_flag_ptr) {
+        conflict = 1;
+      }
+      if (!conflict) {
+        for (int a = 0; a < n_bufs && !conflict; ++a) {
+          uint64_t pa = (uint64_t)dptrs[a];
+          int64_t sa = sizes[a];
+          int wa = written[a];
+          for (int b = 0; b < prev->n_bufs; ++b) {
+            if (!wa && !prev->buf_written[b]) continue; /* RAR: concurrent reads are safe */
+            if (pk_ranges_overlap(pa, sa, prev->last_dptrs[b], prev->last_sizes[b])) {
+              conflict = 1;
+              break;
+            }
+          }
+        }
+      }
+      if (conflict) {
+        if (n_deps < PK_MAX_DAG_DEPS) {
+          out_deps[n_deps] = prev->node;
+          dep_indices[n_deps] = j;
+          n_deps++;
+        } else {
+          use_dag = 0;
+          break;
+        }
+      }
+    }
+    if (use_dag) {
+      for (size_t k = 0; k < n_deps; ++k) seg->nodes[dep_indices[k]].has_successor = 1;
+      if (n_deps == 0 || (n_deps == 1 && out_deps[0] != seg->nodes[seg->n_nodes - 1].node)) {
+        rt->graph_dag_parallel_nodes++;
+      }
+      return n_deps;
+    }
+  }
+
+  /* Conservative barrier: depend on every current DAG sink (no outgoing edge yet). */
+  n_deps = 0;
+  for (int32_t j = 0; j < seg->n_nodes; ++j) {
+    if (!seg->nodes[j].has_successor) {
+      if (n_deps < PK_MAX_DAG_DEPS) {
+        out_deps[n_deps] = seg->nodes[j].node;
+        dep_indices[n_deps] = j;
+        n_deps++;
+      }
+    }
+  }
+  if (n_deps == 0 && rt->prev_node) {
+    out_deps[0] = rt->prev_node;
+    n_deps = 1;
+  } else {
+    for (size_t k = 0; k < n_deps; ++k) seg->nodes[dep_indices[k]].has_successor = 1;
+  }
+  return n_deps;
+}
+
 static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) {
   if (rt->gmode == 0 || !rt->gplan) {
     return g_drv.memset_async(dst, 0, nbytes, rt->stream);
@@ -923,9 +1019,14 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
         return g_drv.memset_async(dst, 0, nbytes, rt->stream);
       }
     }
+    CUdeviceptr mdptr[1] = { dst };
+    int64_t msize[1] = { (int64_t)nbytes };
+    uint8_t mwr[1] = { 1 };
+    CUgraphNode deps[PK_MAX_DAG_DEPS];
+    int32_t dep_idx[PK_MAX_DAG_DEPS];
+    size_t n_deps = pk_cu_compute_graph_deps(rt, seg, mdptr, msize, mwr, 1, 0, 0, 0, deps, dep_idx);
     CUgraphNode node = NULL;
-    CUresult rc = g_drv.graph_add_memset(
-        &node, seg->graph, rt->prev_node ? &rt->prev_node : NULL, rt->prev_node ? 1u : 0u, &mp, ctx);
+    CUresult rc = g_drv.graph_add_memset(&node, seg->graph, n_deps ? deps : NULL, n_deps, &mp, ctx);
     if (rc != 0) {
       pk_cu_abort_graph(rt);
       return g_drv.memset_async(dst, 0, nbytes, rt->stream);
@@ -937,6 +1038,13 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
     }
     gn->node = node;
     gn->kind = 1;
+    gn->n_bufs = 1;
+    gn->last_dptrs[0] = (uint64_t)dst;
+    gn->last_sizes[0] = (int64_t)nbytes;
+    gn->buf_written[0] = 1;
+    gn->is_saturated = 0;
+    gn->has_errors = 0;
+    gn->has_successor = 0;
     gn->last_memset_dst = dst;
     gn->last_memset_bytes = nbytes;
     rt->prev_node = node;
@@ -971,9 +1079,9 @@ static CUresult pk_cu_emit_kernel(
     pk_cu_rt* rt, int32_t kernel_idx, void* cu_fn, unsigned int grid_x, unsigned int block_x,
     unsigned int smem_bytes,
     void** kargs, int64_t k_total, int64_t k_csize,
-    CUdeviceptr flag_ptr, CUdeviceptr info_ptr,
+    CUdeviceptr flag_ptr, CUdeviceptr info_ptr, int has_errors,
     const uint8_t* scalar_buf, int32_t scalar_nbytes,
-    const CUdeviceptr* dptrs, int32_t n_bufs) {
+    const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs) {
   if (rt->gmode == 0 || !rt->gplan) {
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
   }
@@ -1002,9 +1110,13 @@ static CUresult pk_cu_emit_kernel(
         return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
       }
     }
+    int is_sat = (rt->sm_count > 0 && grid_x >= (unsigned int)(rt->sm_count * 4)) ? 1 : 0;
+    CUgraphNode deps[PK_MAX_DAG_DEPS];
+    int32_t dep_idx[PK_MAX_DAG_DEPS];
+    size_t n_deps = pk_cu_compute_graph_deps(
+        rt, seg, dptrs, sizes, written, n_bufs, has_errors, flag_ptr, is_sat, deps, dep_idx);
     CUgraphNode node = NULL;
-    CUresult rc = g_drv.graph_add_kernel(
-        &node, seg->graph, rt->prev_node ? &rt->prev_node : NULL, rt->prev_node ? 1u : 0u, &kp);
+    CUresult rc = g_drv.graph_add_kernel(&node, seg->graph, n_deps ? deps : NULL, n_deps, &kp);
     if (rc != 0) {
       pk_cu_abort_graph(rt);
       return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
@@ -1022,11 +1134,18 @@ static CUresult pk_cu_emit_kernel(
     gn->block_x = block_x;
     gn->shared_mem_bytes = smem_bytes;
     gn->n_bufs = n_bufs;
+    gn->is_saturated = (uint8_t)is_sat;
+    gn->has_errors = (uint8_t)(has_errors ? 1 : 0);
+    gn->has_successor = 0;
     gn->last_total = k_total;
     gn->last_csize = k_csize;
     gn->last_flag_ptr = flag_ptr;
     gn->last_info_ptr = info_ptr;
-    if (n_bufs > 0) memcpy(gn->last_dptrs, dptrs, (size_t)n_bufs * sizeof(uint64_t));
+    if (n_bufs > 0) {
+      memcpy(gn->last_dptrs, dptrs, (size_t)n_bufs * sizeof(uint64_t));
+      memcpy(gn->last_sizes, sizes, (size_t)n_bufs * sizeof(int64_t));
+      memcpy(gn->buf_written, written, (size_t)n_bufs * sizeof(uint8_t));
+    }
     gn->scalar_nbytes = scalar_nbytes;
     if (scalar_nbytes > 0) memcpy(gn->last_scalars, scalar_buf, (size_t)scalar_nbytes);
     rt->prev_node = node;
@@ -1293,6 +1412,7 @@ PK_EXPORT void pk_cu_begin_call(
   rt->fallback_rc = 0;
   rt->arena_hits = 0;
   rt->graph_launches = 0;
+  rt->graph_dag_parallel_nodes = 0;
   rt->graph_param_updates = 0;
   rt->splitk_lockfree_launches = 0;
   rt->vendor_calls = rt->lt_calls = 0;
@@ -1569,6 +1689,8 @@ static void pk_select_tiled_variant(
 PK_EXPORT int64_t pk_cu_lt_calls(void) { return t_rt.lt_calls; }
 
 PK_EXPORT int64_t pk_cu_vendor_calls(void) { return t_rt.vendor_calls; }
+
+PK_EXPORT int64_t pk_cu_dag_parallel_nodes(void) { return t_rt.graph_dag_parallel_nodes; }
 
 /* Evaluate the proven affine address maps for A[M,K], B[K,N], C[M,N].
    Row-major C is column-major C^T = B^T A^T in the BLAS ABI. */
@@ -2010,9 +2132,12 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     kargs[pos++] = &dptrs[i];
   }
 
+  uint8_t buf_wr[PK_MAX_BUFS];
+  for (int i = 0; i < n_bufs; ++i) buf_wr[i] = (uint8_t)(kd->buf_written[i] ? 1 : 0);
+
   CUresult rc = pk_cu_emit_kernel(
       rt, kernel, launch_fn, (unsigned int)grid, (unsigned int)block, (unsigned int)(smem_bytes > 0 ? smem_bytes : 0), kargs,
-      k_total, k_csize, flag_ptr, info_ptr, scalar_snap, scalar_nbytes, dptrs, n_bufs);
+      k_total, k_csize, flag_ptr, info_ptr, kd->has_errors, scalar_snap, scalar_nbytes, dptrs, sizes, buf_wr, n_bufs);
   if (rc != 0) {
     return pk_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 8, (int)rc);
   }
@@ -2021,10 +2146,13 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
   if (use_lockfree_sk) {
     /* Reduce [sk, numel] workspace -> orig_out[numel] with zero atomics */
     CUdeviceptr red_dptrs[2] = { lf_orig_out, rt->pool->sk_ws_dptr };
+    int64_t red_sizes[2] = { lf_numel * 4, lf_sk * lf_numel * 4 };
+    uint8_t red_wr[2] = { 1, 0 };
     void* rargs[4] = { &red_dptrs[0], &red_dptrs[1], &lf_numel, &lf_sk };
     unsigned int rgrid = (unsigned int)((lf_numel + 255) / 256);
     CUresult rrc = pk_cu_emit_kernel(
-        rt, -1, rt->splitk_reduce_fn, rgrid, 256u, 0u, rargs, lf_numel, lf_sk, 0, 0, NULL, 0, red_dptrs, 2);
+        rt, -1, rt->splitk_reduce_fn, rgrid, 256u, 0u, rargs, lf_numel, lf_sk, 0, 0, 0, NULL, 0,
+        red_dptrs, red_sizes, red_wr, 2);
     if (rrc != 0) {
       return pk_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 9, (int)rrc);
     }
@@ -2227,6 +2355,8 @@ class NativeCudaRuntime:
     lib.pk_cu_get_graph_diag.argtypes = [ctypes.POINTER(ctypes.c_int32)]
     lib.pk_cu_vendor_calls.restype = ctypes.c_int64
     lib.pk_cu_vendor_calls.argtypes = []
+    lib.pk_cu_dag_parallel_nodes.restype = ctypes.c_int64
+    lib.pk_cu_dag_parallel_nodes.argtypes = []
     lib.pk_cu_end_call.restype = None
     lib.pk_cu_end_call.argtypes = [
       ctypes.POINTER(ctypes.c_int32),
