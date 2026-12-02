@@ -1,56 +1,57 @@
-# Backends and GPUs
+# Backends, GPUs & VRAM streaming
 
 Every backend runs the same compiled host C program; backends differ only in
-how parallel loops execute.
+how parallel loops, matrix contractions, and device memory execute.
 
-| `backend` | Parallel loops run on | Notes |
+| `backend` | Parallel loops execute on | Notes |
 |---|---|---|
-| `"auto"` | Best available multi-core CPU strategy | Default (same as `"multicore"`) |
+| `"auto"` | Best multi-core CPU strategy | Default (alias `"multicore"`) |
 | `"c"` | Calling thread (sequential) | Zero threading overhead |
-| `"threads"` | Parakeet's persistent thread pool | POSIX; fork-safe; no extra runtime library |
+| `"threads"` | Parakeet's persistent thread pool | POSIX; fork-safe; zero extra runtime dependency |
 | `"gcd"` | Grand Central Dispatch | macOS |
-| `"openmp"` | Compiler's OpenMP runtime | Requires `libgomp` / `libomp` (`brew install libomp` on macOS) |
-| `"metal"` / `"mps"` | Apple GPU | `pip install "parakeet[metal]"` |
+| `"openmp"` | Compiler's OpenMP runtime | Requires `libgomp` / `libomp` |
+| `"metal"` / `"mps"` | Apple Silicon GPU | `pip install "parakeet[metal]"` |
 | `"cuda"` | NVIDIA GPU | `pip install "parakeet[cuda12]"` (CuPy) |
-| `"gpu"` | Auto-selects `"metal"` on macOS, `"cuda"` elsewhere | Portable GPU shorthand |
+| `"gpu"` | `"metal"` on macOS, `"cuda"` elsewhere | Portable GPU shorthand |
 | `"python"` | Uncompiled Python | Runs the original function for debugging |
 
-Check what works on your machine at any time:
+Inspect available backends and hardware profile:
 
 ```python
-parakeet.available_backends()
-# {'python': 'ok', 'c': 'ok', 'threads': 'ok', 'gcd': 'ok', 'openmp': 'ok', 'metal': 'ok',
-#  'cuda': 'unavailable: the CUDA backend needs CuPy, which is not installed. ...'}
+import parakeet as par
+
+print(par.available_backends())
+print(par.target_profile())
 ```
 
-Unavailable backends fail immediately when selected with install instructions,
-never later with a linker error.
+Backend selection follows strict precedence: **per-call `_backend=`** >
+**per-function `@par.jit(backend=...)`** > **scoped `par.options(...)` / global
+`par.config.backend`**.
 
-Backend selection follows strict precedence: **per-call `_backend=` >
-per-function `@par.jit(backend=...)` > scoped [`par.options(...)`](api.md#parakeet.options)
-/ global `par.config.backend`**. A function pinned with `@par.jit(backend="cuda")`
-is not overridden by `par.config.backend` or `par.options(backend=...)`; pass
-`_backend=...` at the call site to override a pinned function.
+---
 
 ## Multi-core CPU
 
-* **Outermost parallelism:** [`par.map`](operators.md#map),
-  [`par.allpairs`](operators.md#allpairs), [`par.imap`](operators.md#imap),
-  [`par.parfor`](operators.md#parfor), array expressions, comprehensions, and
-  associative reductions split across `config.num_threads` threads (default:
-  all cores). Nested parallel ops run sequentially inside each worker.
-* **Grain threshold:** Cheap loops run on the calling thread unless they have at
-  least `2 * config.parallel_grain` iterations (default `8,192` per chunk).
-  Loops containing inner loops always split.
-* **Threads & processes:** Compiled functions release the GIL and are safe to
-  call concurrently from Python threads. With `multiprocessing`, use `"threads"`
-  (fork-safe) or set start method `"spawn"` when using `"openmp"` or `"gcd"`.
+* **Outermost parallelism & SIMD:** array expressions, comprehensions,
+  `par.map`, `par.allpairs`, `par.imap`, `par.parfor`, and associative
+  reductions split across `config.num_threads` threads (default: all cores)
+  when loop length reaches `2 * config.parallel_grain` (default `8,192` per
+  chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
+* **BLAS & cache tiling:** standalone floating-point `a @ b` and BLAS-tiled
+  monoidal log-sum-exp call NumPy's BLAS directly when `config.blas = True`.
+  Fused contractions and custom semirings tile to `config.tile_bytes` (default
+  half of per-core L2) with `2×4` register micro-tiles.
+* **GIL-free concurrency:** compiled functions release the Python GIL and are
+  safe to call concurrently from Python threads. With `multiprocessing`, use
+  `"threads"` (fork-safe) or `"spawn"` for `"openmp"` / `"gcd"`.
+
+---
 
 ## Apple GPUs (Metal)
 
 ```python
 @par.jit(backend="metal")
-def blur_energy(img):
+def laplacian_energy(img):
   lap = (
     img[1:-1, 1:-1] * 4
     - img[:-2, 1:-1]
@@ -61,100 +62,95 @@ def blur_energy(img):
   return lap ** 2
 ```
 
-Eligible parallel loops compile to Metal Shading Language (MSL) compute kernels,
-using Apple Silicon's `simdgroup_matrix` FP32 hardware units automatically on
-tiled contractions.
+Eligible parallel loops compile to Metal Shading Language (MSL) compute kernels
+and automatically use Apple Silicon's exact IEEE FP32 `simdgroup_matrix`
+hardware units for tiled contractions and monoidal attention/cross-entropy. On
+unified memory, Metal shares buffers with zero host-device copies.
 
 !!! warning "Apple GPUs have no hardware `float64`"
-    With explicit `backend="metal"`, loops touching `float64` data fail fast at
-    compile time with `BackendUnavailable` during target-hull verification
-    (before Metal kernel codegen runs). Pass `float32` arrays and `np.float32`
-    scalars to run on Metal (Python float literals like `x * 2.0` preserve
-    `float32` via NEP 50), or opt into CPU fallback with
-    `par.options(device_fallback="warn")`.
+    Under explicit `backend="metal"`, loops touching `float64` fail fast at
+    compile time with `BackendUnavailable` during target-hull verification. Pass
+    `float32` arrays (Python float literals like `x * 2.0` preserve `float32`
+    under NEP 50), or opt into CPU fallback via `par.options(device_fallback="warn")`.
 
-Loops also fail target-hull verification on GPU backends if they allocate
-dynamic heap arrays per iteration, select between buffers dynamically inside a
-parallel loop, call host-only runtime functions, exceed Metal's 28-buffer limit,
-or call libm functions Metal lacks (`lgamma`, `erfc`, `tgamma`). Control
-fallback behavior with `config.device_fallback`: `"error"` (default: fail fast
-on explicit `"metal"` / `"cuda"` / `"gpu"` backends), `"warn"` (run
-unsupported loops on CPU with a `FallbackWarning`), or `"silent"` (run on CPU
-quietly). Default `backend="auto"` runs on CPU and never triggers GPU fallback
-errors. Runtime errors inside GPU kernels (`IndexError`, `AssertionError`) still
-raise normal Python exceptions.
+---
 
 ## NVIDIA GPUs (CUDA)
 
 ```python
 @par.jit(backend="cuda")
-def distances(X, C):
+def pairwise_sqdist(X, C):
   return par.allpairs(lambda a, b: np.sum((a - b) ** 2), X, C)
 ```
 
-Kernels are zero-header CUDA C++ (TF32 Tensor Cores use inline PTX
-`mma.sync.aligned.m16n8k8` with register-direct epilogues, avoiding `#include
-<mma.h>`) and compiled CUBIN binaries are cached persistently on disk under
-`config.cache_dir`. Select the CUDA kernel compiler via `config.cuda_compiler`
-(`PARAKEET_CUDA_COMPILER`):
+All scalar dtypes are supported (`float16`, `bfloat16`, `float32`, `float64`,
+complex, and integers).
 
-* **`"nvrtc"` (default):** compiles via NVRTC with LLVM IR optimizations and
-  caches CUBINs on disk. Requires only an NVIDIA driver and matching CuPy wheel.
-* **`"ptx"`:** emits PTX 7.8 directly from Parakeet's lowered parallel loop IR
-  ([`ParLoop`](internals.md#lowered-ir)) for elementwise, loop, atomic, and
-  warp-reduce kernels (loaded through the CUDA driver JIT), falling back to
-  NVRTC for tiled GEMMs and libm ops.
+### Kernel compilers (`config.cuda_compiler`)
+
+Select the CUDA kernel compiler via `par.config.cuda_compiler` or
+`PARAKEET_CUDA_COMPILER`:
+
+* **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
+  compiled CUBIN binaries persistently under `config.cache_dir`.
+* **`"ptx"`:** emits PTX 7.8 directly from lowered `ParLoop` IR for
+  elementwise, loop, atomic, warp-reduce, and column-tiled multi-axis reduction
+  kernels (loaded through the CUDA driver JIT), falling back cleanly to NVRTC
+  for tiled GEMMs and libm transcendentals.
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
 
-All dtypes including `float64` are supported. Enable TF32 Tensor Cores on
-`sm_80+` GPUs with `par.config.tensor_cores = True` (or
-`PARAKEET_TENSOR_CORES=1`).
+### Tensor Cores & `cublasLt` (`fp16` / `bf16` / TF32)
 
-*(TPUs are not supported: TPUs require XLA whole-program static-shape graphs,
-whereas Parakeet generates scalar C/MSL/CUDA kernels.)*
+* **`cublasLt` dense & strided-batch contractions:** eligible affine dense and
+  strided-batch contractions dispatch to `cublasLt` on CUDA, preserving native
+  2-byte `float16` and `bfloat16` storage with `float32` accumulation and
+  single rounding on output.
+* **TF32 WMMA Tensor Cores:** enable on `sm_80+` GPUs with
+  `par.config.tensor_cores = True` (or `PARAKEET_TENSOR_CORES=1`). Fused tiled
+  contractions and monoidal FlashAttention kernels emit inline PTX
+  `mma.sync.aligned.m16n8k8` with register-direct epilogues (zero `#include <mma.h>`).
 
-??? note "CI simulator and GPU test validation"
-    In CI (no NVIDIA hardware), `PARAKEET_CUDA_SIMULATE=1` compiles generated
-    CUDA kernels as host C++ and executes their thread grids on CPU.
+### CUDA Graph capture & concurrent DAG scheduling
 
-    Full physical-GPU runs (L4, A10, A100, T4) validate the test suite,
-    examples, and [benchmarks](release-benchmarks.md) with strict device
-    dispatch. To run tests on your own GPU:
+Repeated calls with resident device buffers automatically capture and replay
+CUDA Graphs (`PARAKEET_CUDA_GRAPHS=1`, enabled by default) to eliminate host
+launch overhead.
+
+Within each captured graph segment, Parakeet performs **buffer-level RAW / WAR /
+WAW hazard analysis** to construct a true **concurrent CUDA Graph DAG** rather
+than a serial launch chain: independent kernels touching disjoint device
+buffers execute concurrently on the GPU. Control DAG construction with
+`PARAKEET_CUDA_GRAPH_DAG` (enabled by default; set `PARAKEET_CUDA_GRAPH_DAG=0`
+for strictly linear graph edges).
+
+### Target-hull checks & CI simulator
+
+Before GPU codegen, `par.verify_target_hull` checks GPU constraints (such as no
+dynamic per-thread heap allocation or Metal's 28-buffer limit). Configure
+fallback behavior with `config.device_fallback`: `"error"` (default on explicit
+GPU backends), `"warn"` (CPU fallback + `FallbackWarning`), or `"silent"`.
+
+??? note "CPU simulator & GPU test validation"
+    In CI without NVIDIA hardware, `PARAKEET_CUDA_SIMULATE=1` compiles
+    generated CUDA kernels as host C++ and executes their thread grids on CPU.
+    To run the full test suite on a local CUDA GPU:
 
     ```bash
     PARAKEET_TEST_BACKENDS=cuda PARAKEET_DEVICE_THRESHOLD=1 pytest
     ```
 
-    Or launch on Colab via `tools/colab_job.py`:
+*(TPUs are not supported directly; for XLA/PJRT export of statically shaped
+graphs, see [Typed array programs & StableHLO](operators.md#typed-array-programs).)*
 
-    ```bash
-    pip install runplz google-colab-cli
-    runplz colab tools/colab_job.py   # T4; set PARAKEET_COLAB_GPU=A100 for A100
-    ```
+---
 
-## Device residency and data movement
+## Device residency and data movement {#device-residency-and-data-movement}
 
-Within a single `@par.jit` call, **arrays stay on the GPU across consecutive
-kernels**:
-
-1. The first GPU kernel touching an input uploads it; outputs allocated by the
-   compiled function are created directly on the device (and on Apple Silicon
-   unified memory, Metal shares buffers with zero copies).
-2. Later GPU kernels reuse resident buffers without copying back to the host.
-3. Temporary device buffers freed before the host touches them are never
-   downloaded.
-4. Only host-side loops, CPU fallbacks, BLAS calls, or returning to Python pull
-   modified buffers back to host memory.
-
-**Dispatch threshold:** A parallel loop goes to the GPU when it has at least
-`1,024` elements and `elements × estimated_inner_iters >= config.device_threshold`
-(default `32,768`). Tiny loops or low-parallelism outer loops stay on CPU where
-launch overhead would dominate.
-
-**Reusing inputs across calls:** Wrap arrays with `par.to_device` to avoid
-re-uploading inputs on every call, and call `par.to_host` when Python needs the
-result:
+Within one `@par.jit` call, arrays remain resident on the GPU across
+consecutive kernels; temporary buffers freed before host access are never
+downloaded. To avoid re-uploading inputs across repeated calls, stage arrays
+once with [`par.to_device`](api.md#parakeet.to_device):
 
 ```python
 x_dev = par.to_device(x, backend="cuda")
@@ -163,6 +159,52 @@ with par.options(backend="cuda"):
 y_np = par.to_host(y_dev)
 ```
 
+For PyTorch CUDA tensors, `par.jit(model)` and `@par.torch_op` borrow CUDA
+device pointers zero-copy directly on PyTorch's active stream (see
+[PyTorch & autograd](pytorch.md)).
+
+**Dispatch threshold:** parallel loops dispatch to GPU when they have at least
+`1,024` elements and `elements × estimated_inner_iters >= config.device_threshold`
+(default `32,768`).
+
 ---
 
-**See also:** [Performance & tuning](performance.md) · [Configuration reference](configuration.md) · [GPU benchmarks (NVIDIA A100)](release-benchmarks.md#gpu-workloads-nvidia-a100) · [Errors & debugging](debugging.md)
+## VRAM footprint estimation & out-of-core streaming {#vram-budget-streaming}
+
+Estimate peak live memory (inputs plus sweep-line peak intermediate buffers)
+before executing a function using
+[`par.estimate_memory_footprint`](api.md#parakeet.estimate_memory_footprint):
+
+```python
+report = par.estimate_memory_footprint(my_kernel, x, y, backend="cuda")
+print(report.format())
+# FootprintReport(peak=512.00 MiB, inputs=256.00 MiB, peak_temps=256.00 MiB)
+#   input        x: 128.00 MiB (134,217,728 bytes)
+#   ...
+```
+
+To enforce a hard working-set ceiling (on GPU or CPU), set
+`par.config.vram_budget_bytes` (or `PARAKEET_VRAM_BUDGET_BYTES`):
+
+```python
+with par.options(backend="cuda", vram_budget_bytes=256 * 1024 * 1024):
+  out = my_kernel(huge_x)
+```
+
+When estimated peak bytes exceed `vram_budget_bytes`:
+
+1. **Automatic algebraic chunked streaming:** using proven laws from
+   `AlgebraicGraph` and `algebraic_properties`, Parakeet automatically
+   strip-mines **elementwise maps**, **associative reductions** (`+`, `*`,
+   `min`, `max`, `logaddexp`, bitwise), and **associative prefix scans** along
+   axis 0 into chunks that fit within the budget, transferring and combining
+   partial states cleanly (while refusing to slice functions whose values depend
+   on the full leading extent `len(x)` or global row coordinate `arange(len(x))`).
+2. **Diagnostic `MemoryError`:** if a working set is genuinely unstreamable
+   within `vram_budget_bytes`, Parakeet raises an informative `MemoryError`
+   listing the top offending buffers instead of failing mid-run with an opaque
+   driver OOM.
+
+---
+
+**See also:** [Performance & tuning](performance.md) · [PyTorch & autograd](pytorch.md) · [Configuration reference](configuration.md) · [GPU benchmarks (NVIDIA A100)](release-benchmarks.md#gpu-workloads-nvidia-a100)

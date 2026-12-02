@@ -1,52 +1,56 @@
 # Automatic differentiation
 
-Parakeet differentiates functions directly at the operator level, so derivatives
-go through the same fusion, cache/GPU tiling, and parallel code generation as
-the forward pass.
+Parakeet differentiates functions directly at the `Index*` operator level — not
+via a separate backward runtime — so forward passes, VJPs, JVPs, and higher-order
+derivatives all share the same fusion, algebraic rematerialization, outlining,
+and CPU/GPU tiling pipeline.
 
 ## Forward mode vs. reverse mode
 
-For a function `f: Rⁿ → Rᵐ` with Jacobian `J` (shape `m × n`), choose the mode
-that matches your input/output shape:
+For `f: Rⁿ → Rᵐ` with Jacobian `J` (`m × n`):
 
-* **Reverse mode (`par.grad`, `par.vjp`, `par.jacrev`)** computes a
-  vector-Jacobian product `uᵀ · J` in cost proportional to **outputs `m`**. Use
-  it when `n ≫ m` (scalar training losses, inverse problems).
-* **Forward mode (`par.jvp`, `par.jacfwd`)** computes a Jacobian-vector product
-  `J · v` in cost proportional to **inputs `n`** with **`O(1)` extra memory**
-  and no backward tape, even through long loops. Use it when `m ≫ n`, for
-  directional derivatives, or inside forward-over-reverse `par.hvp`.
+* **Reverse mode (`par.grad`, `par.vjp`, `par.jacrev`)** computes `uᵀ · J` in
+  cost proportional to **outputs `m`**. Best when `n ≫ m` (scalar losses,
+  training loops, inverse problems).
+* **Forward mode (`par.jvp`, `par.linearize`, `par.jacfwd`)** computes `J · v`
+  in cost proportional to **inputs `n`** with **`O(1)` extra memory** and no
+  backward tape — including through long loops and N-D wavefronts.
 
 <figure markdown="span">
   ![Forward-mode JVP vs reverse-mode VJP](assets/diag-autodiff-modes.svg)
   <figcaption><strong>Figure 1.</strong> Forward-mode JVP propagates tangents in one O(1)-memory pass (best when outputs m &gt;&gt; inputs n); reverse-mode VJP pulls cotangents back from scalar losses (best when inputs n &gt;&gt; outputs m).</figcaption>
 </figure>
 
-The two modes are exact linear transposes of one another for any input `x`,
-tangent `v`, and cotangent `u`:
+The two modes are exact linear transposes of each other:
 
 <div class="pk-eq">
 ⟨ jvp(f, x, v), u ⟩  =  ⟨ v, vjp(f, x)(u) ⟩
 </div>
 
-## API overview
+---
+
+## API summary
 
 | API | Mode | What it computes |
 |---|---|---|
 | `par.grad(f, wrt=0)` | Reverse | Gradient of a scalar loss by position (`0`) or parameter name (`"w"`) |
 | `par.value_and_grad(f, wrt=0)` | Reverse | Forward scalar value and gradient in one compiled call |
 | `par.vjp(f, *primals)` | Reverse | `(y, pullback)` for array, tuple, record, or `RaggedArray` outputs |
-| `par.jvp(f, primals, tangents)` | Forward | Directional derivative `(f(*primals), J · tangents)` in one forward pass |
+| `par.jvp(f, primals, tangents)` | Forward | Directional derivative `(f(*primals), J · tangents)` in one pass |
 | `par.linearize(f, *primals)` | Forward | Forward value `y` plus reusable linear map `v -> J · v` |
 | `par.linear_transpose(L, *example_inputs)` | Transpose | Exact linear adjoint `u -> Lᵀ(u)` of a linear function `L` |
-| `par.hvp(f, primals, tangents)` | Fwd-over-rev | Hessian-vector product `H(x) · v` |
+| `par.hvp(f, primals, tangents)` | Fwd-over-rev | Hessian-vector product `H(x) · v` in one fused pass |
 | `par.jacfwd(f)` / `par.jacrev(f)` | Fwd / Rev | Full Jacobian (`jacfwd` for `n ≤ m`, `jacrev` for `m < n`) |
 | `par.hessian(f, argnum=0)` | Fwd-over-rev | Full Hessian matrix |
 | `@par.checkpoint` | Memory | Recompute a block during backprop instead of saving intermediates |
-| `@par.jit(jvp=..., vjp=...)` | Custom | Attach flat forward or closure-style reverse rules directly |
-| `@par.jvp_for(fn)` / `@par.vjp_for(fn)` | Custom | Register custom rules on an existing function |
+| `@par.jit(jvp=..., vjp=...)` | Custom | Attach custom forward or reverse rules directly |
+| `@par.jvp_for(fn)` / `@par.vjp_for(fn)` | Custom | Register custom AD rules on an existing function |
+| `par.stop_gradient(x)` | Control | Zero-copy detach from forward and reverse AD |
+| `@par.torch_op` | PyTorch | Expose any pure Parakeet function as a `torch.autograd.Function` |
 
-## Reverse-mode gradients (`grad` and `value_and_grad`)
+---
+
+## Reverse, forward & higher-order examples
 
 ```python
 import numpy as np
@@ -57,181 +61,109 @@ def loss(w, b, x, y):
   return np.mean((np.tanh(x @ w + b) - y) ** 2)
 
 
-g = par.grad(loss)(w, b, x, y)  # d loss / d w
-value, g = par.value_and_grad(loss, wrt="w")(w, b, x, y)  # by parameter name
-gw, gb = par.grad(loss, wrt=("w", "b"))(x=x, y=y, w=w, b=b)  # keyword args work too
+# Reverse mode by position or parameter name
+gw = par.grad(loss)(w, b, x, y)
+val, (gw, gb) = par.value_and_grad(loss, wrt=("w", "b"))(w, b, x, y)
+
+# Forward mode (O(1) extra memory) and general multi-output VJP
+y, dy = par.jvp(lambda w_: np.tanh(x @ w_), (w,), (vw,))
+y, pullback = par.vjp(lambda w_: np.tanh(x @ w_), w)
+(gw_from_vjp,) = pullback(u)
+
+# Forward-over-reverse Hessian-vector product
+hv = par.hvp(lambda w_: loss(w_, b, x, y), w, vw)
 ```
 
-Differentiated arguments may be floats, float/complex arrays,
-[`RaggedArray`](primitives.md#expand)s (variable-length sequences packed as
-flat values + CSR offsets), or nested tuples, `NamedTuple`s, fixed-key dicts,
-`@dataclass` records, and
-[`par.nn.Module`](language.md#objects-parnnmodule-and-records) instances
-(discrete fields like `int`, `bool`, or `str` pass through as zero-tangent
-leaves):
+Differentiated inputs may be floats, float/complex arrays (Wirtinger
+derivatives), `RaggedArray`s, or arbitrarily nested tuples, `NamedTuple`s,
+fixed-key dicts, `@dataclass`es, plain Python classes, and `par.nn.Module`
+trees (integer/boolean/string fields pass through as zero-tangent leaves).
 
-```python
-def mlp(params, x, y):
-  (w1, b1), (w2, b2) = params
-  h = np.tanh(x @ w1 + b1)
-  return np.mean((h @ w2 + b2 - y) ** 2)
-
-
-(gw1, gb1), (gw2, gb2) = par.grad(mlp)(params, x, y)
-```
-
-Calling `par.grad` inside `@par.jit` compiles the entire training loop into one
-native function (see [Train nanoGPT](gallery/nanogpt.md) and
-[`examples/convnet.py`](https://github.com/iskandr/parakeet/blob/master/examples/convnet.py)):
+Calling `par.grad` inside `@par.jit` compiles forward pass, backward pass, and
+optimizer updates into one native binary:
 
 ```python
 @par.jit
-def descend(w, b, x, y, rate, steps):
+def train_steps(w, b, x, y, lr, steps):
   for _ in range(steps):
     gw, gb = par.grad(loss, wrt=("w", "b"))(w, b, x, y)
-    w = w - rate * gw
-    b = b - rate * gb
+    w = w - lr * gw
+    b = b - lr * gb
   return w, b
 ```
 
-## Forward mode (`jvp`), general `vjp`, and higher-order AD
+---
 
-```python
-def f(x, w):
-  z = np.tanh(x @ w)
-  return z, np.sum(z * z, axis=1)
+## Supported ops, loops & wavefront JVP
 
-
-# Forward-mode JVP (O(1) extra memory, single forward pass)
-(y1, y2), (dy1, dy2) = par.jvp(f, (x, w), (vx, vw))
-
-# General non-scalar VJP
-(y1, y2), pullback = par.vjp(f, x, w)
-gx, gw = pullback((u1, u2))
-```
-
-`par.hvp` computes Hessian-vector products via **forward-over-reverse**
-(`jvp(grad(f))`) in one fused pass, including through checkpointed loops,
-LayerNorm, and tiled attention (recomputing score tiles on the fly without
-allocating `T × T` matrices):
-
-```python
-def objective(w, x):
-  h = np.tanh(x @ w)
-  return np.sum(h * h * h)
-
-
-hv = par.hvp(lambda w_: objective(w_, x), w, v)  # H(w) · v
-H = par.hessian(lambda w_: objective(w_, x))(w)  # full Hessian
-J_fwd = par.jacfwd(lambda w_: np.tanh(x @ w_))(w)
-J_rev = par.jacrev(lambda w_: np.tanh(x @ w_))(w)
-```
-
-Nested reverse-over-reverse (`par.grad(par.grad(...))`) also works through
-element-wise ops, reductions, matmuls, views, `stack`/`concatenate`, `cumsum`,
-gather/scatter-add, and scalar `par.map`.
-
-## Supported operations
-
-| Category | Supported operations |
+| Category | Support |
 |---|---|
-| Arithmetic & math | `+ - * / **`, `exp`, `tanh`, `maximum`, `where`, `abs`, `clip`, … with broadcasting (ties in `min`/`max`/`abs`/`topk` split derivatives equally) |
-| Reductions | `sum`, `mean`, `var`, `std`, `max`, `min`, `prod` (zero-safe), `linalg.norm`, `par.reduce` (including arbitrary user folds) |
-| Linear algebra | `@`, `dot`, `matmul` (vectors, matrices, batches), `einsum`; `linalg.det`, `inv`, `solve`, `cholesky` (rev + fwd), `eigh`, `eigvalsh`, `svd`, `pinv` (rev) |
-| Scans, sort & select | `cumsum`, `par.scan`, `sort`, `par.topk`, `par.topk_fold` |
-| Views, gather & scatter | Slicing, `.T`, `reshape`, `transpose`, gather `x[idx]`, `FrozenHashTable.get`, `SortedIndex.get`, `np.add.at`, `out[idx[i]] += v`, `par.scatter_add` |
-| Array building & operators | `concatenate`, `stack`, comprehensions, `par.map`, `par.allpairs`, `par.imap`, `par.fold`, `par.wavefront`, `par.soft_align` |
-| Containers | Nested tuples, `NamedTuple`, fixed string-key dicts, `@dataclass`, `RaggedArray` |
-
-## Loops and branches
-
-| Construct | Reverse-mode strategy | Forward-mode strategy |
-|---|---|---|
-| Small static `for` (`≤ 32` iters or heterogeneous tuple) | Unrolled onto tape (zero checkpoint cost) | Unrolled in single forward pass |
-| Long or runtime-bound `for` (`range(n)`, 10k+ iters) | `O(√T)` checkpointed reverse loop (constant IR size) | Single forward pass, `O(1)` memory |
-| Data-dependent `while` loop | Fixed-slot stride-doubling checkpointed reverse (`O(log T)` slots) | Single forward pass, `O(1)` memory |
-| Custom `par.reduce` / 1-D `par.scan` | `O(√N)` checkpointed reverse / direct reverse scan | Single forward pass |
-| Runtime `if` / `else` | Evaluates both pure branches and selects (guard-only `raise` skips unselected side) | Selects tangent alongside value |
-
-Loops not touching differentiated state are left untouched. Loops with `break`,
-`continue`, or early `return` over differentiated state, as well as runtime
-`if` branches containing array stores, `return`, `break`, or `raise`, fail
-loudly at compile time.
-
-## Custom rules, `stop_gradient`, and `checkpoint`
-
-* **`@par.jit(jvp=..., vjp=...)`** attaches custom rules with plain flat
-  signatures:
-  - `jvp(*primals, *tangents) -> (output, d_output)`
-  - `vjp(*primals) -> (output, pullback)` where `pullback(d_output) -> d_inputs`
-    (or pass a `(fwd, bwd)` tuple for explicit residuals)
-
-  ```python
-  def smooth_relu_jvp(x, dx):
-    return np.maximum(x, 0.0), dx / (1.0 + np.exp(-x))
-
-
-  def smooth_relu_vjp(x):
-    return np.maximum(x, 0.0), lambda dy: dy / (1.0 + np.exp(-x))
-
-
-  @par.jit(jvp=smooth_relu_jvp, vjp=smooth_relu_vjp)
-  def smooth_relu(x):
-    return np.maximum(x, 0.0)
-  ```
-
-* **`@par.jvp_for(fn)` / `@par.vjp_for(fn)`** register rules on an existing
-  function (JAX-style `@par.custom_jvp` / `@par.custom_vjp` remain as aliases).
-* **`par.stop_gradient(x)`** detaches any scalar, array, record, or
-  `RaggedArray` from both forward and reverse AD with zero copy.
-* **`@par.checkpoint`** discards forward intermediates for a block and
-  rematerializes them during backprop, composing automatically with
-  [algebraic rematerialization](algebra.md#algebraic-rematerialization)
-  for attention, linear cross-entropy, softmax, and LayerNorm / RMSNorm.
-
-## In-place stores and fail-loud guarantees
-
-Slice assignments, indexed updates, and in-place additions (`out[:3] = ...`,
-`out += bias`, `np.add.at`) are differentiated accurately. Overwriting a buffer
-that an earlier backward rule still requires (`y = np.tanh(h); h[0] = 5.0`) is
-detected and refused at compile time.
-
-Parakeet never silently drops gradients. Any unsupported operation on the
-differentiated path (such as `np.cumprod`, `np.convolve`, or arbitrary indexed
-overwrites `out[idx] = v`) raises an `UnsupportedError` naming the line:
-
-```text
-UnsupportedError: cannot differentiate through cumprod() (line 12): its derivative is not implemented
-```
-
-## How gradients compile to core `Index*` operators
-
-Parakeet has no separate "backward runtime". Both forward-mode (`par.jvp`) and
-reverse-mode (`par.grad` / `par.vjp`) emit the same core `Index*` IR operators
-as normal forward code, so derivatives flow through the full algebraic
-optimization pipeline (fusion, cache tiling, vectorization, OpenMP / CUDA /
-Metal codegen):
-
-| Forward operation | Reverse-mode gradient IR |
-|---|---|
-| Elementwise ops, views, broadcasts, `par.map` | `IndexMap` (fuses directly with surrounding backward math) |
-| Reductions (`sum`, `mean`, `max`, `min`, `prod`) & `matmul` | `IndexMap` + `IndexReduce` (matmuls reuse tiled GEMM / BLAS) |
-| Gather `x[idx]` / `par.topk` / `FrozenHashTable.get` | `IndexScatter` (thread-privatized on CPU/GPU; exact linear transpose of gather) |
-| Scatter-add (`np.add.at`, `par.scatter_add`) | `IndexMap` gather (transpose of scatter-add) |
-| `cumsum` / 1-D `par.scan` / `par.fold` | Reverse `IndexScan` (`cumsum`) / reverse `ForRange` (direct for `scan`, `O(√N)`-checkpointed for `fold`) |
-| Attention, IPA attention, Cut Cross-Entropy | `IndexTile` with `MonoidalTilePlan` (`flash_monoid_bwd` / `cce_bwd`, zero `O(T²)` saved tensors) |
-
-For the longer-term roadmap to unify reverse and forward AD further via
-post-elaboration IR-level JVP + linear-IR transpose over the 8 core `Index*`
-operators, see [Issue #133](https://github.com/iskandr/parakeet/issues/133).
-
-Implementation modules:
-[`ad_builders.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/ad_builders.py),
-[`autodiff.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/autodiff.py),
-[`ad_loops.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/ad_loops.py),
-[`jvp.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/jvp.py),
-[`algebraic_vjp.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/algebraic_vjp.py).
+| Arithmetic & math | All ufuncs, broadcasting, `where`, `clip`, `abs` (ties in `min`/`max`/`abs`/`topk` split derivatives equally) |
+| Reductions & scans | `sum`, `mean`, `var`, `std`, `max`, `min`, `prod` (zero-safe), `cumsum`, `par.reduce`, `par.fold`, `par.scan`, `segmented_logsumexp`, `nested_segmented_logsumexp` |
+| Linear algebra | `@`, `dot`, `matmul`, `einsum`; `det`, `inv`, `solve`, `cholesky` (rev + fwd); `eigh`, `eigvalsh`, `svd`, `pinv` (rev) |
+| Views, gather & scatter | Slicing, `.T`, `reshape`, `transpose`, gather `x[idx]` (adjoint is `IndexScatter`), `par.scatter_add` (adjoint is gather), `sort`, `par.topk` |
+| Wavefronts & DP | **Wavefront JVP:** `par.jvp` linearizes the scalar body of `IndexWavefront` and carries tangents on the same parallel hyperplanes on CPU & CUDA. `par.soft_align` provides `O(√M · N)` checkpointed reverse AD. |
+| Loops & branches | Small static `for` unrolls; long/dynamic `for` uses `O(√T)` checkpointed reverse (constant IR size); `while` uses `O(log T)` stride-doubling checkpoints; pure runtime `if`/`else` selects values and adjoints |
 
 ---
 
-**See also:** [Train nanoGPT](gallery/nanogpt.md) · [Python subset, types & OOP](language.md) · [Algebraic optimization (Compiler)](algebra.md) · [API reference](api.md)
+## Algebraic rematerialization & `@par.checkpoint`
+
+Rather than saving quadratic forward tapes, Parakeet's algebraic VJP rules save
+compact sufficient statistics and recompute score tiles on-chip:
+
+* **Attention (`flash_monoid_bwd`):** saves `(Q, K, V, O, lse)` (`O(T · D)`),
+  recomputing `P = exp(S − lse)` tile-by-tile (and composes with `par.hvp`).
+* **Cut Cross-Entropy (`cce_bwd`):** saves `(H, W, targets, lse)`, avoiding the
+  `M × V` logit tape.
+* **LayerNorm / RMSNorm & softmax:** collapse backward graphs into a single pass.
+* **`@par.checkpoint`:** decorate any helper block to recompute its forward
+  intermediates during reverse AD instead of storing them.
+
+See [Algebraic rematerialization](algebra.md#algebraic-rematerialization) for
+details.
+
+---
+
+## Custom AD rules & PyTorch `torch_op`
+
+Attach custom JVP or VJP rules directly on `@par.jit` (or register them on an
+existing function with `@par.jvp_for(fn)` / `@par.vjp_for(fn)`):
+
+```python
+def smooth_relu_jvp(x, dx):
+  return np.maximum(x, 0.0), dx / (1.0 + np.exp(-x))
+
+
+def smooth_relu_vjp(x):
+  return np.maximum(x, 0.0), lambda dy: dy / (1.0 + np.exp(-x))
+
+
+@par.jit(jvp=smooth_relu_jvp, vjp=smooth_relu_vjp)
+def smooth_relu(x):
+  return np.maximum(x, 0.0)
+```
+
+To embed a pure Parakeet/NumPy function inside a PyTorch autograd graph (CPU or
+CUDA, with zero-copy stream sharing and autocast support), decorate it with
+[`@par.torch_op`](pytorch.md#custom-autograd-ops-with-partorch_op):
+
+```python
+@par.torch_op
+def gated_gather(table, row_ids, weight):
+  return np.tanh(table[row_ids] * weight)
+```
+
+---
+
+## Fail-loud guarantees
+
+Parakeet never silently drops gradients. In-place overwrites of tensors still
+required by an earlier backward rule, unsupported ops (`np.cumprod`,
+`np.convolve`, arbitrary indexed overwrites `out[idx] = v`), or `break`/`continue`
+over differentiated state raise a source-located `UnsupportedError` at compile
+time.
+
+---
+
+**See also:** [PyTorch & autograd](pytorch.md) · [Train nanoGPT](gallery/nanogpt.md) · [Algebraic optimization](algebra.md)

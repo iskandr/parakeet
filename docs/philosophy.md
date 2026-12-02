@@ -2,45 +2,46 @@
 
 ## Why Parakeet is built this way
 
-Numerical Python sits between two worlds. **NumPy** gives concise, readable
-code and fast C/Fortran kernels for individual operations, but composing
-expressions allocates temporary arrays and sweeps DRAM on every step, and any
-algorithm that does not fit a built-in ufunc falls back to slow CPython loops.
-**C/CUDA compilers** generate fast scalar loops, but once array code is
-flattened into imperative `for`-loops, high-level structure (independence,
-associativity, data reuse) is lost and must be painfully recovered by
-dependence analysis.
+Numerical Python sits between two worlds. **NumPy** gives concise code and fast
+kernels for individual calls, but composing expressions allocates temporary
+arrays and sweeps DRAM on every step, and anything outside built-in ufuncs falls
+back to slow CPython loops. **C/CUDA compilers** emit fast scalar loops, but
+once array expressions are flattened into imperative `for` loops, high-level
+mathematical structure (independence, associativity, distributivity, reuse) is
+lost and must be painfully recovered by dependence analysis.
 
 Parakeet bridges that gap with one guiding idea: **keep array programs in
-algebraic operator form (data-parallel "adverbs" such as map, reduce, and scan
-over explicit index spaces) all the way through optimization.** That single
-design choice unifies the core principles of the compiler:
+algebraic operator form (`Index*` primitives + `AlgebraicGraph`) all the way
+through optimization and differentiation.**
 
-1. **Specialize on types, values, and shape buckets at call time.** Python
+1. **Specialize on types, layouts, and shape buckets at call time.** Python
    functions act as templates specialized on argument dtypes, array ranks,
-   layouts, and container structure. Compile-time parameters (`axis=`, tuple
-   length, size-1 broadcast dimensions) specialize automatically, and tiled GPU
-   schedules propagate power-of-2 shape buckets and divisibility so aligned
-   sizes share one branchless binary.
-2. **Normalize everything into coordinate-driven primitives.** NumPy
-   expressions, comprehensions, matrix products, `einsum`, and `par.*` calls
+   layouts, and container schemas. Static parameters (`axis=`, tuple length,
+   size-1 broadcast axes) specialize automatically, while finite power-of-2
+   shape buckets let aligned dimensions share one branchless tiled binary.
+2. **Normalize everything into coordinate-driven `Index*` primitives.** NumPy,
+   comprehensions, PyTorch `nn.Module`s, pandas `DataFrame`s, and `par.*` calls
    all indexify into coordinate-driven primitives (`IndexMap`, `IndexReduce`,
-   `IndexScan`, `IndexFilter`, `IndexExpand`, `IndexScatter`, `IndexWavefront`),
-   turning broadcasts, transposes, and slices into plain index arithmetic
-   ([Operators & compilation walkthrough](primitives.md)).
-3. **Fuse algebraically before lowering to loops.** Vertical, nested, filter,
-   sibling, and online fusion operate directly on the operator IR with explicit
-   alias, single-use cost, and associativity guards
-   ([Rewrite rules catalog](rewrites.md)).
-4. **Tile for cache and GPU shared memory from one IR.** Reduction interchange,
-   [`IndexTile`](primitives.md#tile) cache/register blocking, GPU SRAM staging,
-   hardware matrix units (Metal `simdgroup_matrix`, CUDA TF32 WMMA), and
-   Parakeet's [algebraic rewrites](algebra.md) all run on the same operator IR
-   before codegen.
+   `IndexScan`, `IndexFilter`, `IndexExpand`, `IndexScatter`, `IndexWavefront`,
+   `IndexTile`, `CallSub`), collapsing broadcasts, transposes, and slices into
+   plain index arithmetic.
+3. **Reason algebraically via `AlgebraicGraph` before lowering.** Symbolic
+   property inference, Generalized Variable Elimination (GVE), cross-statement
+   contraction-marginal / contraction-scan pushdown, classical fusion, rescaled
+   monoidal tiling (FlashAttention, Cut Cross-Entropy, RBF), and chunkwise
+   State-Space Duality all operate on the operator IR with explicit soundness
+   guards.
+4. **Scale to deep models and real GPU hierarchies.** Repeated homogeneous
+   blocks outline into `CallSub` for $O(1)$ compile time in depth; CUDA combines
+   NVRTC, Direct PTX (`cuda_compiler="ptx"`), `cublasLt` (`fp16`/`bf16`/FP32),
+   TF32 WMMA, **Concurrent CUDA Graph DAGs**, and automatic
+   `vram_budget_bytes` out-of-core streaming.
 5. **Inspectable, fail-loud compilation.** Unsupported constructs raise a
    source-located `CompileError` instead of silently falling back; every pass
-   is verified by `par.verify` and inspectable via `par.show_rewrite`,
-   `f.specialize()`, and `par.find_broken_transform`.
+   is verified by `par.verify` and inspectable via
+   `par.inspect_algebraic_properties`, `par.show_rewrite`,
+   `par.estimate_memory_footprint`, `f.specialize()`, and
+   `par.find_broken_transform`.
 
 ---
 
@@ -61,39 +62,38 @@ in [PyData '13](https://vimeo.com/73895275) talks, and in the NYU PhD theses of
 
 Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that keeps
 that high-level operator-IR architecture while adding strict alias and bounds
-checking, Apple Metal and NVIDIA CUDA backends, composable automatic
-differentiation, and [algebraic monoidal tiling](algebra.md).
+checking, `AlgebraicGraph` property inference and GVE, composable automatic
+differentiation, Apple Metal and NVIDIA CUDA backends (with `cublasLt`, Direct
+PTX, and Concurrent CUDA Graph DAGs), native PyTorch/pandas/Arrow interop, and
+bounded-VRAM algebraic streaming.
 
 ---
 
 ## Current boundaries
 
-Parakeet compiles a statically typed numerical subset of Python rather than all
-of CPython or SciPy. Canonical, up-to-date feature tables live on their
-dedicated reference pages so they stay in sync with the codebase:
+Canonical feature tables live on their dedicated pages so they stay in sync
+with the codebase:
 
-* **Python language, types, and rank/shape rules:** see
-  [The compiled language](language.md) (scalar/array types, compile-time dicts
-  and sets, `RaggedArray`, `par.nn.Module` / `@dataclass` records, control flow,
-  and unsupported constructs).
-* **Wrapped libraries (`numpy`, `scipy`, `arrow`, `pandas`):** see
-  [Library wrappers & Arrow / pandas](wrappers.md) and the auto-generated
-  [Supported functions](supported.md) reference.
-* **Automatic differentiation:** reverse mode (`grad`, `vjp`, `jacrev`),
-  forward mode (`jvp`, `linearize`, `jacfwd`), higher-order AD (`hvp`,
+* **Python language, types & OOP:** see [Language, types & OOP](language.md).
+* **Ecosystem adapters (`numpy`, `scipy`, `arrow`, `pandas`, `torch`, `xarray`):**
+  see [PyTorch & autograd](pytorch.md), [pandas, Arrow & SciPy](wrappers.md),
+  and the auto-generated [Supported functions](supported.md) reference.
+* **Automatic differentiation:** reverse (`grad`, `vjp`, `jacrev`), forward
+  (`jvp`, `linearize`, `jacfwd`, wavefront JVP), higher-order (`hvp`,
   `hessian`), checkpointed loops, and algebraic rematerialization (see
   [Automatic differentiation](autodiff.md)). Refused loudly: `break`/`continue`
   over differentiated state, runtime `if` branches with array stores or exits,
   `cumprod`, `convolve`, arbitrary indexed overwrites (`out[idx] = v`), and
   reverse-over-reverse through non-scalar `par.map` bodies.
-* **GPUs & locality:** Apple Metal lacks hardware `float64` (falls back to CPU
-  with a warning); parallel bodies that dynamically allocate arrays per thread
-  run on CPU; standalone GPU GEMMs use Parakeet's tiled kernels rather than
-  cuBLAS; tile sizes are chosen analytically from `TargetProfile` rather than
-  online autotuning; chunkwise `TileScan` covers affine and bilinear
-  recurrences rather than arbitrary scans.
+* **GPUs & scheduling:** Apple Metal lacks hardware `float64` (fails fast at
+  compile time under `device_fallback="error"` or warns with CPU fallback);
+  parallel bodies that dynamically allocate heap arrays per thread stay on CPU;
+  tile sizes are chosen analytically from `TargetProfile` rather than online
+  autotuning; chunkwise `TileScan` covers affine and bilinear recurrences rather
+  than arbitrary nonlinear scans.
 
 ---
 
 **Next:** [Compiler pipeline](internals.md) walks through specialization,
-elaboration, middle-end passes, lowering, and code generation end to end.
+elaboration, block outlining, algebraic optimization, VRAM streaming, lowering,
+and multi-target codegen.
