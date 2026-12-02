@@ -2247,6 +2247,9 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
   tile_loop: ForRange | None = None
   tile_acc: Var | None = None
   base_var: Var | None = None
+  base_assign: Assign | None = None
+  acc_alloc: Alloc | None = None
+  par_loop: ParLoop | None = None
   if (
     len(work_stmts) == 4
     and isinstance(work_stmts[0], Assign)
@@ -2258,11 +2261,13 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     and work_stmts[3].var is work_stmts[1].var
   ):
     parallel = True
-    tile_acc = work_stmts[1].var
-    pl = work_stmts[2]
-    pbody = [t for t in pl.body if not isinstance(t, ir.ReleaseScope)]
+    acc_alloc = work_stmts[1]
+    tile_acc = acc_alloc.var
+    par_loop = work_stmts[2]
+    pbody = [t for t in par_loop.body if not isinstance(t, ir.ReleaseScope)]
     if len(pbody) == 2 and isinstance(pbody[0], Assign) and isinstance(pbody[1], ForRange):
-      base_var = pbody[0].var
+      base_assign = pbody[0]
+      base_var = base_assign.var
       tile_loop = pbody[1]
   elif (
     len(work_stmts) == 3
@@ -2271,17 +2276,39 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     and isinstance(work_stmts[2], ir.Release)
     and work_stmts[2].var is work_stmts[0].var
   ):
-    tile_acc = work_stmts[0].var
+    acc_alloc = work_stmts[0]
+    tile_acc = acc_alloc.var
     tile_loop = work_stmts[1]
     base_var = None
   else:
     return None
 
-  if tile_acc is None or tile_loop is None:
+  if tile_acc is None or tile_loop is None or acc_alloc is None:
     return None
   elt = tile_acc.type.elt
   if elt.name not in ("float32", "float64"):
     return None
+
+  def _is_zero_one_loop(lp: ForRange) -> bool:
+    return isinstance(lp.start, Const) and lp.start.value == 0 and isinstance(lp.step, Const) and lp.step.value == 1
+
+  facts = blas_ctx.facts
+  if not (isinstance(tile_loop.step, Const) and tile_loop.step.value == 1):
+    return None
+  if parallel:
+    assert par_loop is not None and base_assign is not None
+    if not (
+      facts.same_expr(par_loop.total, total_e)
+      and par_loop.nchunks is work_stmts[0].var
+      and tile_loop.start is par_loop.start
+      and tile_loop.stop is par_loop.stop
+    ):
+      return None
+  else:
+    if not (
+      isinstance(tile_loop.start, Const) and tile_loop.start.value == 0 and facts.same_expr(tile_loop.stop, total_e)
+    ):
+      return None
 
   # Extract prefix assigns + 3 ForRange loops (init, k-sweep, epilogue) from tile_loop.body
   tbody = tile_loop.body
@@ -2296,23 +2323,36 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     and all(isinstance(t, Assign) for t in prefix)
   ):
     return None
-  if not (
-    isinstance(k_loop.start, Const)
-    and k_loop.start.value == 0
-    and isinstance(k_loop.step, Const)
-    and k_loop.step.value == 1
-  ):
+  if not (_is_zero_one_loop(init_loop) and _is_zero_one_loop(k_loop) and _is_zero_one_loop(ep_loop)):
     return None
   if len(k_loop.body) != 1 or not isinstance(k_loop.body[0], ForRange):
     return None
   step_loop = k_loop.body[0]
+  if not _is_zero_one_loop(step_loop):
+    return None
+
+  def _is_acc_lane_index(idx: Expr, t_var: Var) -> bool:
+    expected = iadd(base_var, t_var) if base_var is not None else t_var
+    lf = facts.fork()
+    lf.note_var(t_var)
+    if base_var is not None:
+      lf.note_var(base_var)
+    for x in ir.walk_expr(idx):
+      if isinstance(x, Var):
+        lf.note_var(x)
+    return lf.same_expr(idx, expected)
 
   # Verify init_loop zeros tile_acc[base + t_init]
   if len(init_loop.body) != 1 or not isinstance(init_loop.body[0], Store):
     return None
   init_st = init_loop.body[0]
   init_val = init_st.value.arg if isinstance(init_st.value, ir.Cast) else init_st.value
-  if init_st.buf is not tile_acc or not (isinstance(init_val, Const) and float(init_val.value) == 0.0):
+  if (
+    init_st.buf is not tile_acc
+    or init_st.atomic is not None
+    or not _is_acc_lane_index(init_st.index, init_loop.var)
+    or not (isinstance(init_val, Const) and float(init_val.value) == 0.0)
+  ):
     return None
 
   # Recover (j0, tile_len, ncols, tile_width, tile_idx, lead_shape, lead_vars) from prefix
@@ -2327,7 +2367,22 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
   if not (isinstance(tlen_def, ir.Prim) and tlen_def.op == "min" and len(tlen_def.args) == 2):
     return None
   tile_width, rem_e = tlen_def.args
-  if not (isinstance(tile_width, Const) and isinstance(rem_e, ir.Prim) and rem_e.op == "sub" and len(rem_e.args) == 2):
+  if not (
+    isinstance(tile_width, Const)
+    and int(tile_width.value) > 0
+    and isinstance(rem_e, ir.Prim)
+    and rem_e.op == "sub"
+    and len(rem_e.args) == 2
+  ):
+    return None
+  if parallel:
+    assert par_loop is not None and base_assign is not None
+    if not (
+      facts.same_expr(acc_alloc.count, imul(par_loop.nchunks, tile_width))
+      and facts.same_expr(base_assign.value, imul(par_loop.chunk, tile_width))
+    ):
+      return None
+  elif not facts.same_expr(acc_alloc.count, tile_width):
     return None
   ncols, j0_var = rem_e.args
   if not isinstance(j0_var, Var):
@@ -2339,7 +2394,6 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     return None
   tile_idx_e = j0_def.args[0]
 
-  facts = blas_ctx.facts
   tw_val = int(tile_width.value)
   ntiles_expected = idiv(iadd(ncols, Const(tw_val - 1, I)), tile_width)
 
@@ -2439,7 +2493,12 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     return None
   acc_store = step_loop.body[-1]
   step_assigns = step_loop.body[:-1]
-  if acc_store.buf is not tile_acc or any(not isinstance(t, (Assign, ir.Comment)) for t in step_assigns):
+  if (
+    acc_store.buf is not tile_acc
+    or acc_store.atomic is not None
+    or not _is_acc_lane_index(acc_store.index, step_loop.var)
+    or any(not isinstance(t, (Assign, ir.Comment)) for t in step_assigns)
+  ):
     return None
   upd = acc_store.value.arg if isinstance(acc_store.value, ir.Cast) else acc_store.value
   if not (isinstance(upd, ir.Prim) and upd.op == "add" and len(upd.args) == 2):
@@ -2447,9 +2506,9 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
   u0, u1 = upd.args
   u0_raw = u0.arg if isinstance(u0, ir.Cast) else u0
   u1_raw = u1.arg if isinstance(u1, ir.Cast) else u1
-  if isinstance(u0_raw, Load) and u0_raw.buf is tile_acc:
+  if isinstance(u0_raw, Load) and u0_raw.buf is tile_acc and _is_acc_lane_index(u0_raw.index, step_loop.var):
     prod_expr = u1
-  elif isinstance(u1_raw, Load) and u1_raw.buf is tile_acc:
+  elif isinstance(u1_raw, Load) and u1_raw.buf is tile_acc and _is_acc_lane_index(u1_raw.index, step_loop.var):
     prod_expr = u0
   else:
     return None
@@ -2460,7 +2519,7 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
   for idx_e, st in enumerate(ep_loop.body):
     if isinstance(st, Assign):
       rhs_raw = st.value.arg if isinstance(st.value, ir.Cast) else st.value
-      if isinstance(rhs_raw, Load) and rhs_raw.buf is tile_acc:
+      if isinstance(rhs_raw, Load) and rhs_raw.buf is tile_acc and _is_acc_lane_index(rhs_raw.index, ep_loop.var):
         f_res = st.var
         ep_pos = idx_e
         break

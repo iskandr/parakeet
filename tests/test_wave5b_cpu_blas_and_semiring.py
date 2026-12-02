@@ -422,6 +422,98 @@ def test_cpu_blas_never_emitted_on_gpu_target(monkeypatch):
     np.testing.assert_allclose(_mm(a, b), a @ b, rtol=1e-3, atol=1e-3)
 
 
+def test_interchanged_gemm_rejects_mutated_accumulator_addressing():
+  """_match_gemm_interchanged_if must verify accumulator lane addressing and loop bounds/steps;
+  mutating init store, update store, update load, epilogue read, or loop step must return None."""
+  import copy
+
+  from parakeet.transforms import lowering
+  from parakeet.transforms.analysis import BufferInfo, IndexFacts
+
+  rng = np.random.default_rng(79)
+  at = rng.standard_normal((32, 64)).astype(np.float64)
+  b = rng.standard_normal((32, 48)).astype(np.float64)
+
+  captured: list[ir.Function] = []
+
+  def _capture_schedule(stage, fn_ir):
+    if stage == "schedule":
+      captured.append(copy.deepcopy(fn_ir))
+
+  with par.options(backend="multicore", blas=True, verify=True):
+    _mm_at_b.trace_passes(at, b, _backend="multicore", _trace=_capture_schedule)
+
+  assert len(captured) == 1
+  base_fn = captured[0]
+
+  def _find_interchanged_if(fn_ir: ir.Function) -> ir.If:
+    ifs = [st for st in fn_ir.body if isinstance(st, ir.If)]
+    assert len(ifs) == 1
+    return ifs[0]
+
+  def _run_matcher(fn_ir: ir.Function):
+    ctx = lowering._BlasCtx(True, BufferInfo.analyze(fn_ir), IndexFacts.from_function(fn_ir))
+    return lowering._match_gemm_interchanged_if(_find_interchanged_if(fn_ir), lowering.pure_defs(fn_ir.body), ctx)
+
+  # Baseline: unmutated interchanged A.T @ B matches cleanly
+  assert _run_matcher(copy.deepcopy(base_fn)) is not None
+
+  def _get_loops(fn_ir: ir.Function):
+    if_st = _find_interchanged_if(fn_ir)
+    pl = if_st.then[2]
+    assert isinstance(pl, ir.ParLoop)
+    tile_loop = [t for t in pl.body if isinstance(t, ir.ForRange)][0]
+    init_loop, k_loop, ep_loop = tile_loop.body[-3], tile_loop.body[-2], tile_loop.body[-1]
+    step_loop = k_loop.body[0]
+    return init_loop, k_loop, step_loop, ep_loop
+
+  # 1. Mutate update store index: tile_acc[base + t] -> tile_acc[0]
+  fn_upd_st = copy.deepcopy(base_fn)
+  _, _, step_lp, _ = _get_loops(fn_upd_st)
+  orig_st = step_lp.body[-1]
+  step_lp.body[-1] = ir.Store(orig_st.buf, ops.ZERO, orig_st.value, orig_st.atomic)
+  assert _run_matcher(fn_upd_st) is None
+
+  # 2. Mutate update load index: tile_acc[base + t] -> tile_acc[0]
+  fn_upd_ld = copy.deepcopy(base_fn)
+  _, _, step_lp, _ = _get_loops(fn_upd_ld)
+  orig_st = step_lp.body[-1]
+  upd = orig_st.value
+  assert isinstance(upd, ir.Prim) and upd.op == "add"
+  bad_args = tuple(
+    ir.Load(arg.buf, ops.ZERO) if isinstance(arg, ir.Load) and arg.buf is orig_st.buf else arg for arg in upd.args
+  )
+  step_lp.body[-1] = ir.Store(orig_st.buf, orig_st.index, ir.Prim("add", bad_args, upd.type), orig_st.atomic)
+  assert _run_matcher(fn_upd_ld) is None
+
+  # 3. Mutate init store index: tile_acc[base + t] -> tile_acc[0]
+  fn_init = copy.deepcopy(base_fn)
+  init_lp, _, _, _ = _get_loops(fn_init)
+  ist = init_lp.body[0]
+  init_lp.body[0] = ir.Store(ist.buf, ops.ZERO, ist.value, ist.atomic)
+  assert _run_matcher(fn_init) is None
+
+  # 4. Mutate epilogue read index: tile_acc[base + t] -> tile_acc[0]
+  fn_ep = copy.deepcopy(base_fn)
+  _, _, _, ep_lp = _get_loops(fn_ep)
+  est = ep_lp.body[0]
+  assert isinstance(est, ir.Assign) and isinstance(est.value, ir.Load)
+  ep_lp.body[0] = ir.Assign(est.var, ir.Load(est.value.buf, ops.ZERO))
+  assert _run_matcher(fn_ep) is None
+
+  # 5. Mutate step_loop step from 1 to 2
+  fn_step = copy.deepcopy(base_fn)
+  _, _, step_lp, _ = _get_loops(fn_step)
+  step_lp.step = ir.Const(2, ops.I)
+  assert _run_matcher(fn_step) is None
+
+  # 6. Mutate init_loop start from 0 to 1
+  fn_start = copy.deepcopy(base_fn)
+  init_lp, _, _, _ = _get_loops(fn_start)
+  init_lp.start = ops.ONE
+  assert _run_matcher(fn_start) is None
+
+
 # ---------------------------------------------------------------------------
 # 2. index_network.py semiring inference & generalized carried-witness tests
 # ---------------------------------------------------------------------------
