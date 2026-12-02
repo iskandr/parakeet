@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import re
+import struct
 import sys
 
 import numpy as np
 import pytest
 
 _SKIP_WIN32_SIM = pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++")
+_SKIP_NON_POSIX = pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX")
 
 import parakeet as par
 from parakeet.backends.cuda import _canonicalize_cuda_kernel
@@ -204,9 +208,21 @@ def test_ptx_fallback_on_libm_and_tiled_gemm(monkeypatch):
     assert tanh64_plans and emit_ptx_kernel(tanh64_plans[0]) is None
 
     a = np.ones((128, 128), dtype=np.float32)
+    # Default SIMT SharedTilePlan emits direct PTX
     mm_plans = _cuda_plans(matmul_f32, a, a)
     assert mm_plans and any(p.loop.shared_tile is not None for p in mm_plans)
-    assert all(emit_ptx_kernel(p) is None for p in mm_plans if p.loop.shared_tile is not None)
+    for p in mm_plans:
+      if p.loop.shared_tile is not None:
+        ptx = emit_ptx_kernel(p)
+        assert ptx is not None
+        verify_ptx(ptx)
+
+    # WMMA tensor-core SharedTilePlan cleanly falls back to NVRTC (returns None)
+    mm_wmma_plans = _cuda_plans(matmul_f32, a, a, tensor_cores=True)
+    assert mm_wmma_plans and any(p.extra.get("tiled", {}).get("matrix_unit") == "wmma" for p in mm_wmma_plans)
+    assert all(
+      emit_ptx_kernel(p) is None for p in mm_wmma_plans if p.extra.get("tiled", {}).get("matrix_unit") == "wmma"
+    )
   finally:
     CudaDevice._instance = None
 
@@ -777,6 +793,21 @@ def test_ptx_check_catches_invalid_ptx():
   assert any("requires .target sm_80" in e for e in errs_bf16)
   assert any("requires rounding mode" in e for e in errs_bf16)
   assert any("requires .approx" in e for e in errs_bf16)
+
+  bad_smem = """
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .entry k(.param .s64 p0)
+{
+  .shared .align 12 .b8 pk_smem[65536];
+  ret;
+}
+"""
+  errs_smem = ptx_check(bad_smem)
+  assert any("non-power-of-two .shared alignment" in e for e in errs_smem)
+  assert any("static shared memory" in e for e in errs_smem)
+
   with pytest.raises(PtxCheckError):
     verify_ptx(bad_op)
 
@@ -800,6 +831,7 @@ def test_ptx_nanogpt_coverage_and_bundled_module(monkeypatch):
     def compiled_vg(m, t, y, c):
       return nanogpt.loss_and_grad(m, t, y, c)
 
+    # With tensor_cores=True, WMMA kernels stay on NVRTC while all non-tiled kernels emit PTX
     plans = _cuda_plans(compiled_vg, model, tok, tgt, cas, tensor_cores=True)
     unique_by_canon = {}
     for p in plans:
@@ -814,6 +846,23 @@ def test_ptx_nanogpt_coverage_and_bundled_module(monkeypatch):
     assert len(bodies) >= 0.50 * len(unique_by_canon), (len(bodies), len(unique_by_canon))
     bundled = bundle_ptx_module(bodies, arch="sm_80")
     verify_ptx(bundled)
+
+    # With tensor_cores=False (default), SIMT SharedTilePlan GEMMs also emit direct PTX (>90% coverage)
+    CudaDevice._instance = None
+    plans_simt = _cuda_plans(compiled_vg, model, tok, tgt, cas, tensor_cores=False)
+    unique_simt = {}
+    for p in plans_simt:
+      unique_simt.setdefault(_canonicalize_cuda_kernel(p.source), p)
+    simt_bodies = []
+    for idx, p in enumerate(unique_simt.values()):
+      body = emit_ptx_entry_body(p, entry_name=f"pk_simt_{idx}")
+      if body is not None:
+        simt_bodies.append(body)
+    assert len(simt_bodies) >= 0.90 * len(unique_simt), (len(simt_bodies), len(unique_simt))
+    bundled_simt = bundle_ptx_module(simt_bodies, arch="sm_80")
+    verify_ptx(bundled_simt)
+    assert ".shared .align 16 .b8 pk_smem[" in bundled_simt
+    assert "fma.rn.f32" in bundled_simt
   finally:
     CudaDevice._instance = None
 
@@ -844,8 +893,8 @@ def test_ptx_real_gpu_differential_parity_and_cu_module_load():
   from parakeet.backends.cuda_rt import try_load_native_cuda_rt
 
   @par.jit
-  def ptx_suite(x, y, bins, a, b, h):
-    # Element-wise + sqrt + exp/log/tanh/softmax + float16 + warp LayerNorm + row max + atomic scatter + integer div/mod
+  def ptx_suite(x, y, bins, a, b, h, ma, mb, mbias):
+    # Element-wise + sqrt + exp/log/tanh/softmax + float16 + warp LayerNorm + row max + atomic scatter + integer div/mod + SharedTilePlan GEMM
     mu = np.mean(x, axis=1, keepdims=True)
     var = np.mean((x - mu) ** np.float32(2.0), axis=1, keepdims=True)
     ln = (x - mu) / np.sqrt(var + np.float32(1e-5))
@@ -855,7 +904,8 @@ def test_ptx_real_gpu_differential_parity_and_cu_module_load():
     rmax = np.max(x, axis=1)
     hist = par.scatter_add(64, bins, y)
     q = (a // b) + (a % b) + ((a & b) ^ (a | np.int64(5)))
-    return ln, rmax, hist, q, sm, act, h_out
+    gemm_out = np.tanh(ma @ mb + mbias)
+    return ln, rmax, hist, q, sm, act, h_out, gemm_out
 
   rng = np.random.default_rng(7)
   x = rng.standard_normal((128, 128)).astype(np.float32)
@@ -864,20 +914,23 @@ def test_ptx_real_gpu_differential_parity_and_cu_module_load():
   a = rng.integers(-500, 500, size=4096, dtype=np.int64)
   b = rng.integers(1, 37, size=4096, dtype=np.int64) * rng.choice(np.array([-1, 1], dtype=np.int64), size=4096)
   h = rng.standard_normal(4096).astype(np.float16)
+  ma = rng.standard_normal((71, 53)).astype(np.float32) * np.float32(0.1)
+  mb = rng.standard_normal((53, 67)).astype(np.float32) * np.float32(0.1)
+  mbias = rng.standard_normal(67).astype(np.float32) * np.float32(0.1)
 
   # Run with direct PTX enabled
   _reset_cuda_backend()
   with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=False, cuda_compiler="ptx"):
-    out_ptx = ptx_suite(x, y, bins, a, b, h)
+    out_ptx = ptx_suite(x, y, bins, a, b, h, ma, mb, mbias)
     dev_ptx = CudaDevice.get()
     assert dev_ptx.driver.last_ptx_error is None, dev_ptx.driver.last_ptx_error
-    assert dev_ptx.driver.ptx_compiled_count >= 5
+    assert dev_ptx.driver.ptx_compiled_count >= 6
 
   # Run with NVRTC only (differential reference)
   _reset_cuda_backend()
   par.api._tables.pop(ptx_suite.fn.__code__, None)
   with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=False, cuda_compiler="nvrtc"):
-    out_nvrtc = ptx_suite(x, y, bins, a, b, h)
+    out_nvrtc = ptx_suite(x, y, bins, a, b, h, ma, mb, mbias)
 
   np.testing.assert_allclose(out_ptx[0], out_nvrtc[0], rtol=1e-5, atol=1e-5)
   np.testing.assert_allclose(out_ptx[1], out_nvrtc[1], rtol=1e-5, atol=1e-5)
@@ -886,6 +939,7 @@ def test_ptx_real_gpu_differential_parity_and_cu_module_load():
   np.testing.assert_allclose(out_ptx[4], out_nvrtc[4], rtol=1e-5, atol=1e-6)
   np.testing.assert_allclose(out_ptx[5], out_nvrtc[5], rtol=1e-5, atol=1e-6)
   np.testing.assert_allclose(out_ptx[6].astype(np.float32), out_nvrtc[6].astype(np.float32), rtol=1e-3, atol=1e-3)
+  np.testing.assert_allclose(out_ptx[7], out_nvrtc[7], rtol=1e-5, atol=1e-5)
 
   # Verify native cuModuleLoadDataEx / cuModuleGetFunction / cuModuleUnload directly
   native = try_load_native_cuda_rt()
@@ -913,3 +967,862 @@ def test_cuda_compiler_modes_isolate_specializations(monkeypatch):
       seen.append(scale.specialize(x))
   assert seen[0] is seen[-1]
   assert len({id(spec) for spec in seen}) == 3
+
+
+# ---------------------------------------------------------------------------
+# Direct PTX 7.8 execution verifier and SharedTilePlan tests
+# ---------------------------------------------------------------------------
+
+
+def _ptx_s64(v: int) -> int:
+  v &= 0xFFFFFFFFFFFFFFFF
+  return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+
+def _ptx_s32(v: int) -> int:
+  v &= 0xFFFFFFFF
+  return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _ptx_trunc_divmod(a: int, b: int) -> tuple[int, int]:
+  q = abs(a) // abs(b)
+  if (a < 0) ^ (b < 0):
+    q = -q
+  return q, a - q * b
+
+
+def _f32_to_u32(x: float) -> int:
+  return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def _u32_to_f32(u: int) -> float:
+  return struct.unpack("<f", struct.pack("<I", u & 0xFFFFFFFF))[0]
+
+
+def _f32_to_bf16_u16(x: float) -> int:
+  u = _f32_to_u32(x)
+  if (u & 0x7FFFFFFF) > 0x7F800000:
+    return ((u >> 16) | 0x0040) & 0xFFFF
+  return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def _parse_ptx_entry(ptx_source: str):
+  """Parse a single-entry PTX module into (params, reg_types, smem_size, labels, insts)."""
+  params: list[tuple[str, str]] = []
+  reg_types: dict[str, str] = {}
+  shared_sizes: dict[str, int] = {}
+  labels: dict[str, int] = {}
+  insts: list[tuple[tuple[str, bool] | None, str, tuple[str, ...]]] = []
+
+  lines = [ln.strip() for ln in ptx_source.splitlines()]
+  i = 0
+  while i < len(lines) and not lines[i].startswith(".visible .entry"):
+    i += 1
+  assert i < len(lines), "missing .visible .entry"
+  while i < len(lines):
+    for m in re.finditer(r"\.param\s+(\.[a-z0-9]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)", lines[i]):
+      params.append((m.group(1), m.group(2)))
+    if ")" in lines[i]:
+      i += 1
+      break
+    i += 1
+  while i < len(lines) and lines[i] != "{":
+    i += 1
+  i += 1
+  while i < len(lines) and lines[i] != "}":
+    ln = lines[i]
+    i += 1
+    if not ln or ln.startswith("//"):
+      continue
+    if ln.startswith(".reg "):
+      m = re.match(r"^\.reg\s+(\.[a-z0-9]+)\s+([^;]+);$", ln)
+      assert m, ln
+      for tok in m.group(2).split(","):
+        reg_types[tok.strip()] = m.group(1)
+    elif ln.startswith(".shared "):
+      m = re.match(r"^\.shared\s+(?:\.align\s+\d+\s+)?\.b8\s+([a-zA-Z_][a-zA-Z0-9_]*)\[(\d+)\];$", ln)
+      assert m, ln
+      shared_sizes[m.group(1)] = int(m.group(2))
+    elif ln.endswith(":"):
+      labels[ln[:-1]] = len(insts)
+    else:
+      assert ln.endswith(";"), ln
+      body = ln[:-1].strip()
+      pred: tuple[str, bool] | None = None
+      if body.startswith("@"):
+        ptok, body = body.split(None, 1)
+        if ptok.startswith("@!"):
+          pred = (ptok[2:], True)
+        else:
+          pred = (ptok[1:], False)
+      parts = body.split(None, 1)
+      op = parts[0]
+      args = tuple(a.strip() for a in parts[1].split(",")) if len(parts) > 1 else ()
+      insts.append((pred, op, args))
+  return params, reg_types, shared_sizes, labels, insts
+
+
+def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) -> None:
+  """Execute an emitted PTX 7.8 kernel across ``grid`` CTAs x ``block`` threads.
+
+  Enforces strict byte-level bounds checking on both global buffers and static
+  shared memory, and strict lock-step CTA barrier verification on ``bar.sync 0``.
+  """
+  params, reg_types, shared_sizes, labels, insts = _parse_ptx_entry(ptx_source)
+  assert len(params) == len(raw_args), (len(params), len(raw_args))
+
+  # Map each ndarray buffer to a distinct 1 TiB virtual address region for strict OOB checks
+  param_vals: dict[str, object] = {}
+  buf_views: list[memoryview] = []
+  for (pty, pname), val in zip(params, raw_args, strict=True):
+    if isinstance(val, np.ndarray):
+      buf_id = len(buf_views)
+      buf_views.append(memoryview(val.view(np.uint8).ravel()))
+      param_vals[pname] = (buf_id + 1) << 40
+    elif pty == ".f32":
+      param_vals[pname] = float(np.float32(val))
+    elif pty == ".f64":
+      param_vals[pname] = float(val)
+    elif pty == ".u16":
+      if isinstance(val, np.floating):
+        param_vals[pname] = int(np.asarray(val, dtype=np.float16).view(np.uint16))
+      else:
+        param_vals[pname] = int(val) & 0xFFFF
+    else:
+      param_vals[pname] = int(val)
+
+  shared_bases: dict[str, int] = {}
+  total_smem = 0
+  for sym, sz in shared_sizes.items():
+    shared_bases[sym] = total_smem
+    total_smem += sz
+
+  def parse_imm(tok: str):
+    if tok.startswith("0f"):
+      return _u32_to_f32(int(tok[2:], 16))
+    if tok.startswith("0d"):
+      return struct.unpack("<d", struct.pack("<Q", int(tok[2:], 16)))[0]
+    if tok.startswith("0x") or tok.startswith("0X"):
+      return int(tok, 16)
+    if tok.endswith("U"):
+      return int(tok[:-1])
+    return int(tok)
+
+  def parse_mem(tok: str, regs: dict[str, object]) -> int:
+    assert tok.startswith("[") and tok.endswith("]"), tok
+    inner = tok[1:-1].strip()
+    if "+" in inner:
+      base_tok, off_tok = inner.split("+", 1)
+      return int(regs[base_tok.strip()]) + int(off_tok.strip())
+    return int(regs[inner])
+
+  def g_read(addr: int, nbytes: int) -> bytes:
+    buf_id = (addr >> 40) - 1
+    off = addr & ((1 << 40) - 1)
+    assert 0 <= buf_id < len(buf_views), f"invalid global address {addr:#x}"
+    mv = buf_views[buf_id]
+    assert 0 <= off and off + nbytes <= len(mv), (
+      f"global OOB read: buf={buf_id}, off={off}, size={nbytes}, len={len(mv)}"
+    )
+    return mv[off : off + nbytes].tobytes()
+
+  def g_write(addr: int, data: bytes) -> None:
+    buf_id = (addr >> 40) - 1
+    off = addr & ((1 << 40) - 1)
+    assert 0 <= buf_id < len(buf_views), f"invalid global address {addr:#x}"
+    mv = buf_views[buf_id]
+    assert 0 <= off and off + len(data) <= len(mv), (
+      f"global OOB write: buf={buf_id}, off={off}, size={len(data)}, len={len(mv)}"
+    )
+    mv[off : off + len(data)] = data
+
+  def load_typed(raw: bytes, ty: str):
+    if ty == "f32":
+      return struct.unpack("<f", raw)[0]
+    if ty == "f64":
+      return struct.unpack("<d", raw)[0]
+    if ty == "u16":
+      return struct.unpack("<H", raw)[0]
+    if ty == "u8":
+      return raw[0]
+    if ty == "s32":
+      return struct.unpack("<i", raw)[0]
+    if ty == "u32":
+      return struct.unpack("<I", raw)[0]
+    if ty == "s64":
+      return struct.unpack("<q", raw)[0]
+    if ty == "u64":
+      return struct.unpack("<Q", raw)[0]
+    raise AssertionError(f"unsupported load type {ty}")
+
+  def store_typed(val, ty: str) -> bytes:
+    if ty == "f32":
+      return struct.pack("<f", float(val))
+    if ty == "f64":
+      return struct.pack("<d", float(val))
+    if ty == "u16":
+      return struct.pack("<H", int(val) & 0xFFFF)
+    if ty == "u8":
+      return bytes([int(val) & 0xFF])
+    if ty == "s32":
+      return struct.pack("<i", _ptx_s32(int(val)))
+    if ty == "u32":
+      return struct.pack("<I", int(val) & 0xFFFFFFFF)
+    if ty == "s64":
+      return struct.pack("<q", _ptx_s64(int(val)))
+    if ty == "u64":
+      return struct.pack("<Q", int(val) & 0xFFFFFFFFFFFFFFFF)
+    raise AssertionError(f"unsupported store type {ty}")
+
+  ty_size = {"u8": 1, "u16": 2, "s32": 4, "u32": 4, "f32": 4, "s64": 8, "u64": 8, "f64": 8}
+
+  for cta in range(grid):
+    smem = bytearray(total_smem)
+    pcs = [0] * block
+    states: list[dict[str, object]] = [{"%ctaid.x": cta, "%ntid.x": block, "%tid.x": tid} for tid in range(block)]
+
+    while True:
+      stopped_at_bar = 0
+      finished = 0
+      for tid in range(block):
+        pc = pcs[tid]
+        regs = states[tid]
+        while True:
+          pred, op, args = insts[pc]
+          pc += 1
+          if pred is not None:
+            pname, negated = pred
+            cond = bool(regs[pname])
+            if negated:
+              cond = not cond
+            if not cond:
+              continue
+
+          if op == "ret":
+            finished += 1
+            pcs[tid] = pc
+            break
+          if op == "bar.sync":
+            stopped_at_bar += 1
+            pcs[tid] = pc
+            break
+          if op == "bra":
+            pc = labels[args[0]]
+            continue
+
+          def val(tok: str):
+            return regs[tok] if tok.startswith("%") else parse_imm(tok)
+
+          if op.startswith("ld.param."):
+            pname = args[1][1:-1].strip()
+            regs[args[0]] = param_vals[pname]
+          elif op.startswith("mov."):
+            mty = op.split(".")[1]
+            dst, src = args[0], args[1]
+            if src in shared_bases:
+              regs[dst] = shared_bases[src]
+            elif mty == "b32":
+              sv = val(src)
+              if reg_types.get(dst) == ".f32" and not isinstance(sv, float):
+                regs[dst] = _u32_to_f32(int(sv))
+              elif reg_types.get(dst) != ".f32" and isinstance(sv, float):
+                regs[dst] = _f32_to_u32(sv)
+              else:
+                regs[dst] = sv
+            else:
+              regs[dst] = val(src)
+          elif op.startswith("ld.global."):
+            ty = op.split(".")[2]
+            addr = parse_mem(args[1], regs)
+            regs[args[0]] = load_typed(g_read(addr, ty_size[ty]), ty)
+          elif op.startswith("st.global."):
+            ty = op.split(".")[2]
+            addr = parse_mem(args[0], regs)
+            g_write(addr, store_typed(val(args[1]), ty))
+          elif op.startswith("ld.shared."):
+            ty = op.split(".")[2]
+            addr = parse_mem(args[1], regs)
+            nb = ty_size[ty]
+            assert 0 <= addr and addr + nb <= len(smem), f"shared OOB read: {addr}+{nb} > {len(smem)}"
+            regs[args[0]] = load_typed(bytes(smem[addr : addr + nb]), ty)
+          elif op.startswith("st.shared."):
+            ty = op.split(".")[2]
+            addr = parse_mem(args[0], regs)
+            data = store_typed(val(args[1]), ty)
+            assert 0 <= addr and addr + len(data) <= len(smem), f"shared OOB write: {addr}+{len(data)} > {len(smem)}"
+            smem[addr : addr + len(data)] = data
+          elif op == "fma.rn.f32":
+            a, b, c = float(val(args[1])), float(val(args[2])), float(val(args[3]))
+            regs[args[0]] = float(np.float32(np.float64(a) * np.float64(b) + np.float64(c)))
+          elif op == "fma.rn.f64":
+            regs[args[0]] = float(val(args[1])) * float(val(args[2])) + float(val(args[3]))
+          elif op.startswith("add."):
+            ty = op.split(".")[1]
+            a, b = val(args[1]), val(args[2])
+            if ty == "f32":
+              regs[args[0]] = float(np.float32(np.float32(a) + np.float32(b)))
+            elif ty == "f64":
+              regs[args[0]] = float(a) + float(b)
+            elif ty == "s64":
+              regs[args[0]] = _ptx_s64(int(a) + int(b))
+            elif ty == "u64":
+              regs[args[0]] = (int(a) + int(b)) & 0xFFFFFFFFFFFFFFFF
+            elif ty == "s32":
+              regs[args[0]] = _ptx_s32(int(a) + int(b))
+            elif ty == "u32":
+              regs[args[0]] = (int(a) + int(b)) & 0xFFFFFFFF
+            else:
+              raise AssertionError(op)
+          elif op.startswith("sub."):
+            ty = op.split(".")[1]
+            a, b = val(args[1]), val(args[2])
+            if ty == "f32":
+              regs[args[0]] = float(np.float32(np.float32(a) - np.float32(b)))
+            elif ty == "f64":
+              regs[args[0]] = float(a) - float(b)
+            elif ty == "s64":
+              regs[args[0]] = _ptx_s64(int(a) - int(b))
+            elif ty == "s32":
+              regs[args[0]] = _ptx_s32(int(a) - int(b))
+            else:
+              raise AssertionError(op)
+          elif op == "mul.f32":
+            regs[args[0]] = float(np.float32(np.float32(val(args[1])) * np.float32(val(args[2]))))
+          elif op == "mul.f64":
+            regs[args[0]] = float(val(args[1])) * float(val(args[2]))
+          elif op == "mul.lo.s64":
+            regs[args[0]] = _ptx_s64(int(val(args[1])) * int(val(args[2])))
+          elif op == "mul.lo.s32":
+            regs[args[0]] = _ptx_s32(int(val(args[1])) * int(val(args[2])))
+          elif op == "div.s64":
+            q, _ = _ptx_trunc_divmod(_ptx_s64(int(val(args[1]))), _ptx_s64(int(val(args[2]))))
+            regs[args[0]] = _ptx_s64(q)
+          elif op == "rem.s64":
+            _, r = _ptx_trunc_divmod(_ptx_s64(int(val(args[1]))), _ptx_s64(int(val(args[2]))))
+            regs[args[0]] = _ptx_s64(r)
+          elif op == "div.rn.f32":
+            with np.errstate(all="ignore"):
+              regs[args[0]] = float(np.float32(np.float32(val(args[1])) / np.float32(val(args[2]))))
+          elif op == "div.rn.f64":
+            regs[args[0]] = float(val(args[1])) / float(val(args[2]))
+          elif op == "sqrt.rn.f32":
+            regs[args[0]] = float(np.sqrt(np.float32(val(args[1]))))
+          elif op == "ex2.approx.ftz.f32":
+            with np.errstate(all="ignore"):
+              regs[args[0]] = float(np.exp2(np.float32(val(args[1]))))
+          elif op == "neg.f32":
+            regs[args[0]] = float(-np.float32(val(args[1])))
+          elif op == "abs.f32":
+            regs[args[0]] = float(np.abs(np.float32(val(args[1]))))
+          elif op == "min.s64":
+            regs[args[0]] = min(_ptx_s64(int(val(args[1]))), _ptx_s64(int(val(args[2]))))
+          elif op == "max.s64":
+            regs[args[0]] = max(_ptx_s64(int(val(args[1]))), _ptx_s64(int(val(args[2]))))
+          elif op == "shl.b64":
+            regs[args[0]] = (int(val(args[1])) << int(val(args[2]))) & 0xFFFFFFFFFFFFFFFF
+          elif op == "shl.b32":
+            regs[args[0]] = (int(val(args[1])) << int(val(args[2]))) & 0xFFFFFFFF
+          elif op == "shr.s64":
+            regs[args[0]] = _ptx_s64(int(val(args[1]))) >> int(val(args[2]))
+          elif op == "shr.u64":
+            regs[args[0]] = (int(val(args[1])) & 0xFFFFFFFFFFFFFFFF) >> int(val(args[2]))
+          elif op == "shr.u32":
+            regs[args[0]] = (int(val(args[1])) & 0xFFFFFFFF) >> int(val(args[2]))
+          elif op == "and.b64":
+            regs[args[0]] = (int(val(args[1])) & int(val(args[2]))) & 0xFFFFFFFFFFFFFFFF
+          elif op == "and.b32":
+            regs[args[0]] = (int(val(args[1])) & int(val(args[2]))) & 0xFFFFFFFF
+          elif op == "or.b32":
+            regs[args[0]] = (int(val(args[1])) | int(val(args[2]))) & 0xFFFFFFFF
+          elif op == "and.pred":
+            regs[args[0]] = bool(val(args[1])) and bool(val(args[2]))
+          elif op == "or.pred":
+            regs[args[0]] = bool(val(args[1])) or bool(val(args[2]))
+          elif op == "not.pred":
+            regs[args[0]] = not bool(val(args[1]))
+          elif op.startswith("setp."):
+            _, cmp_op, ty = op.split(".")
+            a, b = val(args[1]), val(args[2])
+            if ty in ("f32", "f64"):
+              fa, fb = float(a), float(b)
+              nan = np.isnan(fa) or np.isnan(fb)
+              if cmp_op == "eq":
+                res = (not nan) and fa == fb
+              elif cmp_op == "ne":
+                res = (not nan) and fa != fb
+              elif cmp_op == "neu":
+                res = nan or fa != fb
+              elif cmp_op == "lt":
+                res = (not nan) and fa < fb
+              elif cmp_op == "ltu":
+                res = nan or fa < fb
+              elif cmp_op == "le":
+                res = (not nan) and fa <= fb
+              elif cmp_op == "gt":
+                res = (not nan) and fa > fb
+              elif cmp_op == "ge":
+                res = (not nan) and fa >= fb
+              else:
+                raise AssertionError(op)
+            else:
+              ia = (
+                _ptx_s64(int(a)) if ty == "s64" else (_ptx_s32(int(a)) if ty == "s32" else int(a) & 0xFFFFFFFFFFFFFFFF)
+              )
+              ib = (
+                _ptx_s64(int(b)) if ty == "s64" else (_ptx_s32(int(b)) if ty == "s32" else int(b) & 0xFFFFFFFFFFFFFFFF)
+              )
+              res = {
+                "eq": ia == ib,
+                "ne": ia != ib,
+                "lt": ia < ib,
+                "le": ia <= ib,
+                "gt": ia > ib,
+                "ge": ia >= ib,
+              }[cmp_op]
+            regs[args[0]] = res
+          elif op.startswith("selp."):
+            regs[args[0]] = val(args[1]) if bool(val(args[3])) else val(args[2])
+          elif op == "cvt.u64.u32":
+            regs[args[0]] = int(val(args[1])) & 0xFFFFFFFF
+          elif op == "cvt.s64.s32":
+            regs[args[0]] = _ptx_s32(int(val(args[1])))
+          elif op == "cvt.u32.u16":
+            regs[args[0]] = int(val(args[1])) & 0xFFFF
+          elif op == "cvt.u16.u32":
+            regs[args[0]] = int(val(args[1])) & 0xFFFF
+          elif op == "cvt.f32.f16":
+            regs[args[0]] = float(np.uint16(int(val(args[1])) & 0xFFFF).view(np.float16).astype(np.float32))
+          elif op == "cvt.rn.f16.f32":
+            with np.errstate(all="ignore"):
+              regs[args[0]] = int(np.float32(val(args[1])).astype(np.float16).view(np.uint16))
+          elif op == "cvt.rn.bf16.f32":
+            regs[args[0]] = _f32_to_bf16_u16(float(val(args[1])))
+          elif op == "cvt.rni.f32.f32":
+            regs[args[0]] = float(np.rint(np.float32(val(args[1]))))
+          elif op == "cvt.rn.f32.s32":
+            regs[args[0]] = float(np.float32(_ptx_s32(int(val(args[1])))))
+          elif op == "cvt.f64.f32":
+            regs[args[0]] = float(np.float32(val(args[1])))
+          elif op == "cvt.rn.f32.f64":
+            regs[args[0]] = float(np.float32(val(args[1])))
+          else:
+            raise AssertionError(f"PTX VM unsupported instruction: {op} {args}")
+
+      if finished == block:
+        break
+      assert stopped_at_bar == block, f"CTA barrier divergence: bar={stopped_at_bar}, ret={finished}, block={block}"
+
+
+def _assert_ptx_param_abi(ptx_source: str, plan) -> None:
+  """Verify the emitted PTX .param signature matches cuda.py launch descriptor ABI."""
+  from parakeet.backends.ptx import _PTX_PARAM_TYPE
+
+  params, _, _, _, _ = _parse_ptx_entry(ptx_source)
+  expected_types = [
+    ".s64",
+    ".s64",
+    *[_PTX_PARAM_TYPE[v.type.name] for v in plan.scalars],
+    ".u64",
+    ".u64",
+    *[".u64" for _ in plan.bufs],
+  ]
+  assert [pty for pty, _ in params] == expected_types
+
+
+@_SKIP_NON_POSIX
+def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
+  """Verify Direct PTX emission, static validation, ABI layout, and exact PTX VM execution
+  across 2D, transposed, fused-epilogue, batched 3D, float16, and non-multiple-of-tile GEMMs."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from parakeet.backends.cuda import CudaDevice, SimulatorDriver
+
+  orig_compile = SimulatorDriver.compile
+  orig_launch = SimulatorDriver.launch
+  executed_ptx: list[str] = []
+
+  def ptx_intercept_compile(self, plan, source=None):
+    if plan.loop.shared_tile is not None and emit_ptx_kernel(plan) is not None:
+      return object()
+    return orig_compile(self, plan, source=source)
+
+  def ptx_intercept_launch(self, kernel, plan, n, args, *, block_threads=None, shared_mem=0):
+    if plan.loop.shared_tile is not None:
+      ptx = emit_ptx_kernel(plan)
+      assert ptx is not None, "expected direct PTX for SIMT SharedTilePlan"
+      verify_ptx(ptx)
+      _assert_ptx_param_abi(ptx, plan)
+      assert ".shared .align 16 .b8 pk_smem[" in ptx
+      assert "st.shared." in ptx
+      assert "ld.shared." in ptx
+      assert "bar.sync 0;" in ptx
+      assert "fma.rn.f32" in ptx or "fma.rn.f64" in ptx
+      tiled_meta = plan.extra["tiled"]
+      thr = int(block_threads if block_threads is not None else tiled_meta["threads"])
+      _execute_ptx_kernel(ptx, args, grid=int(n), block=thr)
+      executed_ptx.append(ptx)
+      return
+    return orig_launch(self, kernel, plan, n, args, block_threads=block_threads, shared_mem=shared_mem)
+
+  monkeypatch.setattr(SimulatorDriver, "compile", ptx_intercept_compile)
+  monkeypatch.setattr(SimulatorDriver, "launch", ptx_intercept_launch)
+  CudaDevice._instance = None
+  try:
+
+    @par.jit
+    def gemm_2d(a, b):
+      return a @ b
+
+    @par.jit
+    def gemm_nt(a, b):
+      return a @ b.T
+
+    @par.jit
+    def gemm_tn(a, b):
+      return a.T @ b
+
+    @par.jit
+    def gemm_bias_relu(a, b, bias):
+      return np.maximum(a @ b + bias, np.float32(0.0))
+
+    @par.jit
+    def gemm_tanh(a, b):
+      return np.tanh(a @ b)
+
+    @par.jit
+    def gemm_bias_gelu(a, b, bias):
+      return par.nn.gelu(a @ b + bias)
+
+    @par.jit
+    def gemm_f16_bias(a, b, bias):
+      return a @ b + bias
+
+    rng = np.random.default_rng(42)
+
+    cases = [
+      # Standard 2D float32 (tile-multiple, multi-CTA + multi-K non-multiple-of-tile, small tail, and K=0)
+      (
+        gemm_2d,
+        (
+          rng.standard_normal((64, 32)).astype(np.float32) * 0.2,
+          rng.standard_normal((32, 64)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      (
+        gemm_2d,
+        (
+          rng.standard_normal((67, 35)).astype(np.float32) * 0.2,
+          rng.standard_normal((35, 65)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      (
+        gemm_2d,
+        (
+          rng.standard_normal((19, 13)).astype(np.float32) * 0.2,
+          rng.standard_normal((13, 23)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      (gemm_2d, (np.zeros((17, 0), dtype=np.float32), np.zeros((0, 19), dtype=np.float32)), 1e-5, 1e-5),
+      # Transposed operands (A @ B.T, A.T @ B) with non-multiple-of-tile shapes
+      (
+        gemm_nt,
+        (
+          rng.standard_normal((23, 19)).astype(np.float32) * 0.2,
+          rng.standard_normal((21, 19)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      (
+        gemm_tn,
+        (
+          rng.standard_normal((19, 23)).astype(np.float32) * 0.2,
+          rng.standard_normal((19, 21)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      # Fused epilogues: bias + ReLU, tanh, bias + GELU
+      (
+        gemm_bias_relu,
+        (
+          rng.standard_normal((23, 19)).astype(np.float32) * 0.2,
+          rng.standard_normal((19, 25)).astype(np.float32) * 0.2,
+          rng.standard_normal(25).astype(np.float32) * 0.1,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      (
+        gemm_tanh,
+        (
+          rng.standard_normal((19, 17)).astype(np.float32) * 0.2,
+          rng.standard_normal((17, 21)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      (
+        gemm_bias_gelu,
+        (
+          rng.standard_normal((17, 15)).astype(np.float32) * 0.2,
+          rng.standard_normal((15, 19)).astype(np.float32) * 0.2,
+          rng.standard_normal(19).astype(np.float32) * 0.1,
+        ),
+        1e-4,
+        1e-4,
+      ),
+      # Batched 3D GEMM with non-multiple-of-tile dimensions
+      (
+        gemm_2d,
+        (
+          rng.standard_normal((3, 19, 17)).astype(np.float32) * 0.2,
+          rng.standard_normal((3, 17, 21)).astype(np.float32) * 0.2,
+        ),
+        1e-5,
+        1e-5,
+      ),
+      # float16 storage with float32 accumulation (pure & fused bias)
+      (
+        gemm_2d,
+        (
+          rng.standard_normal((21, 35)).astype(np.float16) * np.float16(0.2),
+          rng.standard_normal((35, 19)).astype(np.float16) * np.float16(0.2),
+        ),
+        5e-3,
+        5e-3,
+      ),
+      (
+        gemm_f16_bias,
+        (
+          rng.standard_normal((19, 17)).astype(np.float16) * np.float16(0.2),
+          rng.standard_normal((17, 23)).astype(np.float16) * np.float16(0.2),
+          rng.standard_normal(23).astype(np.float16) * np.float16(0.1),
+        ),
+        5e-3,
+        5e-3,
+      ),
+      # float64 GEMM (fma.rn.f64)
+      (
+        gemm_2d,
+        (
+          rng.standard_normal((19, 17)).astype(np.float64) * 0.2,
+          rng.standard_normal((17, 21)).astype(np.float64) * 0.2,
+        ),
+        1e-12,
+        1e-12,
+      ),
+    ]
+
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=False, tensor_cores=False):
+      for fn, args, rtol, atol in cases:
+        before = len(executed_ptx)
+        got = fn(*args)
+        assert len(executed_ptx) == before + 1, f"expected PTX SharedTilePlan execution for {fn.fn.__name__}"
+        if any(a.dtype == np.float16 for a in args):
+          ref_args = tuple(a.astype(np.float32) for a in args)
+          ref = fn.fn(*ref_args).astype(np.float16)
+          np.testing.assert_allclose(got.astype(np.float32), ref.astype(np.float32), rtol=rtol, atol=atol)
+        else:
+          ref = fn.fn(*args)
+          np.testing.assert_allclose(got, ref, rtol=rtol, atol=atol)
+  finally:
+    CudaDevice._instance = None
+
+
+def test_ptx_shared_tile_bfloat16_sm80_and_sm75():
+  """Verify bfloat16 SharedTilePlan emission and numerical execution on both sm_80 and sm_75."""
+  from parakeet.backends.device import KernelPlan
+  from parakeet.ndtypes import BFloat16, BufType, Float32, Int64
+  from parakeet.syntax import ir
+
+  m_v, n_v, k_v = ir.Var("M", Int64), ir.Var("N", Int64), ir.Var("K", Int64)
+  i_v, j_v, kk_v = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("k", Int64)
+  ri_v, rk_v = ir.Var("ri", Int64), ir.Var("rk", Int64)
+  cj_v, ck_v = ir.Var("cj", Int64), ir.Var("ck", Int64)
+  a_buf = ir.Var("a", BufType(BFloat16))
+  b_buf = ir.Var("b", BufType(BFloat16))
+  c_buf = ir.Var("c", BufType(BFloat16))
+  sh_a = ir.Var("sh_a", BufType(Float32))
+  sh_b = ir.Var("sh_b", BufType(Float32))
+  sv_a, sv_b = ir.Var("sv_a", Float32), ir.Var("sv_b", Float32)
+  acc_a, acc_b, res_v = ir.Var("acc_a", Float32), ir.Var("acc_b", Float32), ir.Var("res", Float32)
+  prod_v = ir.Var("prod", Float32)
+
+  a_idx = ir.Prim("add", (ir.Prim("mul", (ri_v, k_v), Int64), rk_v), Int64)
+  b_idx = ir.Prim("add", (ir.Prim("mul", (ck_v, n_v), Int64), cj_v), Int64)
+  c_idx = ir.Prim("add", (ir.Prim("mul", (i_v, n_v), Int64), j_v), Int64)
+
+  st_a = ir.TileStage(
+    buf=sh_a,
+    shape=(m_v, k_v),
+    index=(ri_v, rk_v),
+    body=[],
+    value=ir.Cast(ir.Load(a_buf, a_idx), Float32),
+    scope=ir.Scope("sa"),
+  )
+  st_b = ir.TileStage(
+    buf=sh_b,
+    shape=(n_v, k_v),
+    index=(cj_v, ck_v),
+    body=[],
+    value=ir.Cast(ir.Load(b_buf, b_idx), Float32),
+    scope=ir.Scope("sb"),
+  )
+  fold = ir.Fold(
+    result=res_v,
+    value=prod_v,
+    a=acc_a,
+    b=acc_b,
+    combine=[],
+    combined=ir.Prim("add", (acc_a, acc_b), Float32),
+    init=ir.Const(0.0, Float32),
+    op="add",
+  )
+  par_scope = ir.Scope("par")
+  red = ir.IndexReduce(shape=(k_v,), index=(kk_v,), body=[], folds=[fold], scope=ir.Scope("red"), home=par_scope)
+  stplan = ir.SharedTilePlan(
+    shape=(m_v, n_v),
+    index=(i_v, j_v),
+    before=[],
+    reduce=red,
+    after=[ir.Store(c_buf, c_idx, ir.Cast(res_v, BFloat16))],
+    stages=[st_a, st_b],
+    stage_sides=("row", "col"),
+    stage_vars=(sv_a, sv_b),
+    mixed_body=[ir.Assign(prod_v, ir.Prim("mul", (sv_a, sv_b), Float32))],
+    mixed_folds=[fold],
+  )
+  loop = ir.ParLoop(
+    total=ir.Prim("mul", (m_v, n_v), Int64),
+    nchunks=ir.Const(1, Int64),
+    chunk=ir.Var("c", Int64),
+    start=ir.Var("s", Int64),
+    stop=ir.Var("e", Int64),
+    body=[],
+    scope=par_scope,
+    shared_tile=stplan,
+  )
+  plan = KernelPlan(
+    loop=loop,
+    scalars=[m_v, n_v, k_v],
+    bufs=[a_buf, b_buf, c_buf],
+    written={c_buf.uid},
+    errors=[],
+    source="",
+    extra={
+      "tiled": {"bm": 64, "bn": 64, "bk": 16, "tm": 4, "tn": 4, "threads": 256, "shape": [("v", "M"), ("v", "N")]}
+    },
+  )
+
+  rng = np.random.default_rng(99)
+  m_dim, n_dim, k_dim = 19, 17, 23
+  a_f32 = (rng.standard_normal((m_dim, k_dim)) * 0.25).astype(np.float32)
+  b_f32 = (rng.standard_normal((k_dim, n_dim)) * 0.25).astype(np.float32)
+  a_u16 = np.array([[_f32_to_bf16_u16(float(x)) for x in row] for row in a_f32], dtype=np.uint16)
+  b_u16 = np.array([[_f32_to_bf16_u16(float(x)) for x in row] for row in b_f32], dtype=np.uint16)
+  a_bf_f32 = (a_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+  b_bf_f32 = (b_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+  ref_f32 = a_bf_f32 @ b_bf_f32
+  ref_u16 = np.array([[_f32_to_bf16_u16(float(x)) for x in row] for row in ref_f32], dtype=np.uint16)
+
+  for arch, expect_bf16_cvt in (("sm_80", True), ("sm_75", False)):
+    ptx = emit_ptx_kernel(plan, arch=arch)
+    assert ptx is not None
+    verify_ptx(ptx)
+    _assert_ptx_param_abi(ptx, plan)
+    assert ".shared .align 16 .b8 pk_smem[" in ptx
+    assert "bar.sync 0;" in ptx
+    assert "fma.rn.f32" in ptx
+    assert "ld.global.u16" in ptx
+    assert "st.global.u16" in ptx
+    assert ("cvt.rn.bf16.f32" in ptx) is expect_bf16_cvt
+
+    c_u16 = np.zeros((m_dim, n_dim), dtype=np.uint16)
+    flag = np.zeros(1, dtype=np.int32)
+    info = np.zeros(4, dtype=np.int64)
+    _execute_ptx_kernel(
+      ptx, [m_dim * n_dim, 1, m_dim, n_dim, k_dim, flag, info, a_u16, b_u16, c_u16], grid=1, block=256
+    )
+    got_f32 = (c_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    ref_out_f32 = (ref_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    np.testing.assert_allclose(got_f32, ref_out_f32, rtol=1e-2, atol=1e-2)
+
+
+@_SKIP_NON_POSIX
+def test_ptx_shared_tile_clean_fallbacks(monkeypatch):
+  """Verify SharedTilePlan cleanly declines (returns None) for unsupported schedules/limits."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from dataclasses import replace
+
+  from parakeet.backends.cuda import CudaDevice
+  from parakeet.syntax import ir
+
+  CudaDevice._instance = None
+  try:
+
+    @par.jit
+    def mm_plain(a, b):
+      return a @ b
+
+    @par.jit
+    def mm_sin_epilogue(a, b):
+      return np.sin(a @ b)
+
+    a = np.ones((64, 64), dtype=np.float32)
+    # 1. Baseline SIMT plan emits PTX
+    plans = _cuda_plans(mm_plain, a, a, tensor_cores=False)
+    tiled_plan = next(p for p in plans if p.loop.shared_tile is not None)
+    assert emit_ptx_kernel(tiled_plan) is not None
+
+    # 2. WMMA / matrix_unit plan declines
+    wmma_plans = _cuda_plans(mm_plain, a, a, tensor_cores=True)
+    wmma_plan = next(p for p in wmma_plans if p.extra.get("tiled", {}).get("matrix_unit") == "wmma")
+    assert emit_ptx_kernel(wmma_plan) is None
+
+    # 3. row_fold declines
+    dummy_rf = ir.TileRowFold(
+      scores=ir.Var("sc", tiled_plan.bufs[0].type),
+      origin=(ir.Var("r0", ir.Const(0, tiled_plan.scalars[0].type).type), ir.Var("c0", tiled_plan.scalars[0].type)),
+      width=ir.Var("w", tiled_plan.scalars[0].type),
+      rows=ir.IndexMap(shape=(), index=(), body=[], scope=ir.Scope("rf")),
+      tile_config=(64, 64, 16, 4, 4),
+    )
+    rf_plan = replace(
+      tiled_plan, loop=replace(tiled_plan.loop, shared_tile=replace(tiled_plan.loop.shared_tile, row_fold=dummy_rf))
+    )
+    assert emit_ptx_kernel(rf_plan) is None
+
+    # 4. pre_checks declines
+    dummy_chk = ir.Check(
+      cond=ir.Const(True, tiled_plan.scalars[0].type),
+      err=ir.ErrorInfo("ValueError", "bad"),
+      args=(),
+    )
+    pc_plan = replace(
+      tiled_plan,
+      loop=replace(tiled_plan.loop, shared_tile=replace(tiled_plan.loop.shared_tile, pre_checks=[dummy_chk])),
+    )
+    assert emit_ptx_kernel(pc_plan) is None
+
+    # 5. split_k declines
+    sk_extra = dict(tiled_plan.extra)
+    sk_extra["tiled"] = {**tiled_plan.extra["tiled"], "split_k": {"k_dim": ("c", 64), "out_buf_idx": 2}}
+    assert emit_ptx_kernel(replace(tiled_plan, extra=sk_extra)) is None
+
+    # 6. Shared memory > 48 KiB static limit declines
+    big_extra = dict(tiled_plan.extra)
+    big_extra["tiled"] = {**tiled_plan.extra["tiled"], "bm": 128, "bn": 128, "bk": 64, "tm": 8, "tn": 8}
+    assert emit_ptx_kernel(replace(tiled_plan, extra=big_extra)) is None
+
+    # 7. Unsupported op in epilogue (sin) declines
+    sin_plans = _cuda_plans(mm_sin_epilogue, a, a, tensor_cores=False)
+    sin_tiled = [p for p in sin_plans if p.loop.shared_tile is not None]
+    assert sin_tiled and all(emit_ptx_kernel(p) is None for p in sin_tiled)
+  finally:
+    CudaDevice._instance = None

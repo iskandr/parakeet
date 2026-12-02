@@ -3,12 +3,16 @@
 Bypasses NVRTC for plain ``ir.ParLoop`` kernels (maps, broadcasts, transposes,
 gathers, Adam updates, atomic split-reductions, activations, softmax),
 ``WarpRowReducePlan`` kernels (coalesced warp-shuffle row reductions such as
-LayerNorm and softmax), and ``ColumnReducePlan`` kernels, including ``float16``
-and ``bfloat16`` storage and inline ``float32`` ``exp``/``exp2``/``log``/``log2``/``tanh``.
-Kernels that use unsupported operations (e.g. ``float64`` transcendentals,
-trig/erf, 8/16-bit integer arithmetic, stack buffers, or tiled/monoidal
-shared-memory schedules) raise :class:`PtxUnsupported` and return ``None`` so
-``CuPyDriver`` routes them cleanly through NVRTC.
+LayerNorm and softmax), ``ColumnReducePlan`` kernels, and SIMT
+``SharedTilePlan`` kernels (2D/batched GEMMs and fused contractions with
+register micro-tile FMA loops and cooperative shared-memory tiling), including
+``float16`` and ``bfloat16`` storage and inline ``float32``
+``exp``/``exp2``/``log``/``log2``/``tanh``. Kernels that use unsupported
+operations (e.g. ``float64`` transcendentals, trig/erf, 8/16-bit integer
+arithmetic, stack buffers, WMMA tensor-core / split-K / ``row_fold`` /
+``pre_checks`` schedules, or ``MonoidalTilePlan`` kernels) raise
+:class:`PtxUnsupported` and return ``None`` so ``CuPyDriver`` routes them
+cleanly through NVRTC.
 """
 
 from __future__ import annotations
@@ -22,9 +26,18 @@ import numpy as np
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir, ops
-from .cfamily import defined_vars
+from .cfamily import defined_vars, used_vars
 from .device import KernelPlan
-from .tiled_gpu import column_reduce_geometry
+from .tiled_gpu import (
+  BLOCK_THREADS,
+  NTX,
+  NTY,
+  _collect_epilogue_before,
+  _stage_prefers_dim0_fast,
+  column_reduce_geometry,
+)
+
+_MAX_STATIC_SMEM_BYTES = 48 * 1024  # 48 KiB standard CUDA static shared-memory limit per CTA
 
 # ---------------------------------------------------------------------------
 # Types, errors, and structured PTX instruction representation
@@ -1446,9 +1459,46 @@ class PtxEmitter:
       return dst
     raise PtxUnsupported(f"unsupported warp-reduce combine op {op}")
 
+  def emit_shared_store(self, addr: str, val_reg: str, elt: ScalarType, offset: int = 0) -> None:
+    """Emit a ``st.shared.*`` store of ``val_reg`` (scalar of type ``elt``) to ``[addr+offset]``."""
+    addr_expr = f"{addr}+{offset}" if offset > 0 else addr
+    if elt.name == "bool":
+      tmp = self.new_b16()
+      self.emit(f"selp.u16 {tmp}, 1, 0, {val_reg};", defs=(tmp,), uses=(val_reg,))
+      self.emit(f"st.shared.u8 [{addr_expr}], {tmp};", uses=(addr, tmp), side_effect=True)
+      return
+    if elt.low_precision:
+      packed = self._pack_low_precision(val_reg, elt)
+      self.emit(f"st.shared.u16 [{addr_expr}], {packed};", uses=(addr, packed), side_effect=True)
+      return
+    ptx_ty = _PTX_ARITH_TYPE.get(elt.name)
+    if ptx_ty is None:
+      raise PtxUnsupported(f"unsupported shared store type {elt.name}")
+    self.emit(f"st.shared.{ptx_ty} [{addr_expr}], {val_reg};", uses=(addr, val_reg), side_effect=True)
+
+  def emit_shared_load(self, addr: str, elt: ScalarType, offset: int = 0) -> str:
+    """Emit a ``ld.shared.*`` load of type ``elt`` from ``[addr+offset]``."""
+    addr_expr = f"{addr}+{offset}" if offset > 0 else addr
+    if elt.name == "bool":
+      tmp = self.new_b16()
+      dst = self.new_pred()
+      self.emit(f"ld.shared.u8 {tmp}, [{addr_expr}];", defs=(tmp,), uses=(addr,))
+      self.emit(f"setp.ne.u16 {dst}, {tmp}, 0;", defs=(dst,), uses=(tmp,))
+      return dst
+    if elt.low_precision:
+      tmp = self.new_b16()
+      self.emit(f"ld.shared.u16 {tmp}, [{addr_expr}];", defs=(tmp,), uses=(addr,))
+      return self._unpack_low_precision(tmp, elt)
+    ptx_ty = _PTX_ARITH_TYPE.get(elt.name)
+    if ptx_ty is None:
+      raise PtxUnsupported(f"unsupported shared load type {elt.name}")
+    dst = self.new_reg(elt)
+    self.emit(f"ld.shared.{ptx_ty} {dst}, [{addr_expr}];", defs=(dst,), uses=(addr,))
+    return dst
+
 
 # ---------------------------------------------------------------------------
-# Entry generators (plain ParLoop and WarpRowReducePlan)
+# Entry generators (plain ParLoop, ColumnReduce, WarpRowReduce, SharedTile)
 # ---------------------------------------------------------------------------
 
 
@@ -1877,6 +1927,819 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts)
 
 
+def _has_control_flow(stmts: list[ir.Stmt]) -> bool:
+  return any(isinstance(s, (ir.If, ir.ForRange, ir.While)) for s in stmts)
+
+
+def _prepare_scoped_locals(em: PtxEmitter, stmts: list[ir.Stmt], skip_uids: set[int]) -> None:
+  """Bind fresh virtual registers for block-scoped local scalars (zero-initialized if control flow exists)."""
+  locs = defined_vars(stmts, into_parloops=True)
+  need_zero = _has_control_flow(stmts)
+  for uid, v in sorted(locs.items()):
+    if uid in skip_uids:
+      continue
+    if isinstance(v.type, BufType):
+      raise PtxUnsupported("local buffer inside shared_tile kernel")
+    em.var_regs.pop(uid, None)
+    if need_zero:
+      r = em.ensure_var_reg(v)
+      em.emit_zero_reg(r, v.type)
+
+
+def _match_fma_stage_mul(stplan: ir.SharedTilePlan) -> tuple[int, int] | None:
+  """If ``stplan`` is a pure single-fold float32/float64 ``acc += sv_a * sv_b`` contraction,
+  return ``(stage_idx_a, stage_idx_b)`` so the micro-tile emits direct ``fma.rn.{f32,f64}``."""
+  if stplan.has_mixed_loads or len(stplan.mixed_folds) != 1:
+    return None
+  f = stplan.mixed_folds[0]
+  if f.op != "add" or f.combine or f.carries or f.init is None:
+    return None
+  if f.a.type.name not in ("float32", "float64"):
+    return None
+  defs: dict[int, ir.Expr] = {}
+  for s in stplan.mixed_body:
+    if isinstance(s, ir.Comment):
+      continue
+    if not isinstance(s, ir.Assign):
+      return None
+    defs[s.var.uid] = s.value
+
+  def unwrap(e: ir.Expr, depth: int = 8) -> ir.Expr:
+    while depth > 0:
+      if isinstance(e, ir.Cast) and e.type == f.a.type:
+        if e.arg.type == f.a.type or (e.arg.type.low_precision and f.a.type.name == "float32"):
+          e = e.arg
+        else:
+          break
+      elif isinstance(e, ir.Var) and e.uid in defs:
+        e = defs[e.uid]
+      else:
+        break
+      depth -= 1
+    return e
+
+  val = unwrap(f.value)
+  if not isinstance(val, ir.Prim) or val.op != "mul" or len(val.args) != 2 or val.type != f.a.type:
+    return None
+  a = unwrap(val.args[0])
+  b = unwrap(val.args[1])
+  if not (isinstance(a, ir.Var) and isinstance(b, ir.Var)):
+    return None
+  sv_by_uid = {sv.uid: idx for idx, sv in enumerate(stplan.stage_vars)}
+  idx_a = sv_by_uid.get(a.uid)
+  idx_b = sv_by_uid.get(b.uid)
+  if idx_a is None or idx_b is None:
+    return None
+  for idx in (idx_a, idx_b):
+    sv_t = stplan.stage_vars[idx].type
+    if sv_t != f.a.type and not (sv_t.low_precision and f.a.type.name == "float32"):
+      return None
+  return idx_a, idx_b
+
+
+def _emit_shared_tile_fold_step(
+  em: PtxEmitter,
+  f: ir.Fold,
+  acc_r: str,
+  pacc_rs: list[str],
+  val_r: str,
+  pval_rs: list[str],
+  p_first_k: str | None,
+  base_skip: set[int],
+) -> None:
+  """Emit one accumulation step updating ``acc_r`` (and any carried ``pacc_rs``)."""
+  acc_t = f.a.type
+  if not f.combine and not f.carries and f.op is not None:
+    comb = em.emit_combine(f.op, acc_r, val_r, acc_t)
+    if acc_t.low_precision and f.op in ("add", "mul"):
+      comb = em._round_low_precision(comb, acc_t)
+    if p_first_k is not None:
+      ty = _PTX_ARITH_TYPE[acc_t.name]
+      sel = em.new_reg(acc_t)
+      em.emit(f"selp.{ty} {sel}, {val_r}, {comb}, {p_first_k};", defs=(sel,), uses=(val_r, comb, p_first_k))
+      em.emit_mov(acc_r, sel, acc_t)
+    else:
+      em.emit_mov(acc_r, comb, acc_t)
+    return
+
+  def _emit_combine_body() -> None:
+    a_copy = em.new_reg(f.a.type)
+    em.emit_mov(a_copy, acc_r, f.a.type)
+    em.var_regs[f.a.uid] = a_copy
+    em.var_regs[f.b.uid] = val_r
+    skip = base_skip | {f.a.uid, f.b.uid}
+    for c, pacc, pval in zip(f.carries, pacc_rs, pval_rs, strict=True):
+      ca_copy = em.new_reg(c.a.type)
+      em.emit_mov(ca_copy, pacc, c.a.type)
+      em.var_regs[c.a.uid] = ca_copy
+      em.var_regs[c.b.uid] = pval
+      skip.add(c.a.uid)
+      skip.add(c.b.uid)
+    _prepare_scoped_locals(em, f.combine, skip)
+    em.block(f.combine)
+    new_acc = em.expr(f.combined)
+    if f.combined.type.name != acc_t.name:
+      new_acc = em._emit_cast_reg(new_acc, f.combined.type, acc_t)
+    new_paccs = []
+    for c in f.carries:
+      nc = em.expr(c.combined)
+      if c.combined.type.name != c.a.type.name:
+        nc = em._emit_cast_reg(nc, c.combined.type, c.a.type)
+      new_paccs.append(nc)
+    em.emit_mov(acc_r, new_acc, acc_t)
+    for c, pacc, nc in zip(f.carries, pacc_rs, new_paccs, strict=True):
+      em.emit_mov(pacc, nc, c.a.type)
+
+  if p_first_k is not None:
+    l_comb = em.new_label("L_fold_comb")
+    l_done = em.new_label("L_fold_done")
+    em.emit(f"@!{p_first_k} bra {l_comb};", uses=(p_first_k,), side_effect=True)
+    em.emit_mov(acc_r, val_r, acc_t)
+    for c, pacc, pval in zip(f.carries, pacc_rs, pval_rs, strict=True):
+      em.emit_mov(pacc, pval, c.a.type)
+    em.emit(f"bra {l_done};", side_effect=True)
+    em.emit_label(l_comb)
+    _emit_combine_body()
+    em.emit_label(l_done)
+  else:
+    _emit_combine_body()
+
+
+def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
+  """Emit direct PTX 7.8 for a SIMT ``SharedTilePlan`` block-tiled contraction kernel."""
+  stplan = plan.loop.shared_tile
+  tiled_meta = plan.extra.get("tiled")
+  if stplan is None or tiled_meta is None:
+    raise PtxUnsupported("missing shared_tile plan or tiled launch metadata")
+
+  # Cleanly decline features that belong on NVRTC (WMMA, split-K, row_fold, pre_checks, dynamic SMEM)
+  if tiled_meta.get("matrix_unit") is not None:
+    raise PtxUnsupported("WMMA/matrix-unit tiled plan uses NVRTC")
+  if tiled_meta.get("split_k") is not None:
+    raise PtxUnsupported("split-K tiled plan uses NVRTC")
+  if tiled_meta.get("variants"):
+    raise PtxUnsupported("multi-variant tiled plan uses NVRTC")
+  if int(tiled_meta.get("dynamic_smem_bytes", 0)) > 0:
+    raise PtxUnsupported("dynamic shared memory uses NVRTC")
+  if stplan.row_fold is not None:
+    raise PtxUnsupported("row_fold tiled plan uses NVRTC")
+  if stplan.pre_checks:
+    raise PtxUnsupported("pre_checks tiled plan uses NVRTC")
+  if len(stplan.shape) < 2 or len(stplan.index) != len(stplan.shape):
+    raise PtxUnsupported("invalid shared_tile shape/index rank")
+  if len(stplan.reduce.shape) != 1 or len(stplan.reduce.index) != 1:
+    raise PtxUnsupported("shared_tile requires 1D reduction axis")
+  if len(stplan.stages) != len(stplan.stage_sides) or len(stplan.stages) != len(stplan.stage_vars):
+    raise PtxUnsupported("inconsistent shared_tile stages")
+  if any(v.type.name != "int64" for v in (*stplan.index, *stplan.reduce.index)):
+    raise PtxUnsupported("non-int64 shared_tile loop index")
+
+  bm = int(tiled_meta.get("bm", 0))
+  bn = int(tiled_meta.get("bn", 0))
+  bk = int(tiled_meta.get("bk", 0))
+  tm = int(tiled_meta.get("tm", 0))
+  tn = int(tiled_meta.get("tn", 0))
+  threads = int(tiled_meta.get("threads", 0))
+  if (
+    threads != BLOCK_THREADS
+    or bm <= 0
+    or bn <= 0
+    or bk <= 0
+    or tm <= 0
+    or tn <= 0
+    or (bm & (bm - 1)) != 0
+    or (bn & (bn - 1)) != 0
+    or (bk & (bk - 1)) != 0
+    or bm != tm * NTY
+    or bn != tn * NTX
+  ):
+    raise PtxUnsupported(f"unsupported shared_tile geometry ({bm}, {bn}, {bk}, {tm}, {tn}, threads={threads})")
+
+  # Reject ir.Check inside stage loads / mixed body / fold combine to prevent barrier deadlocks
+  pre_barrier_stmts: list[ir.Stmt] = [*stplan.mixed_body]
+  for st in stplan.stages:
+    pre_barrier_stmts.extend(st.body)
+  for f in stplan.mixed_folds:
+    pre_barrier_stmts.extend(f.combine)
+  if any(isinstance(s, ir.Check) for s in ir.walk_stmts(pre_barrier_stmts)):
+    raise PtxUnsupported("a failing check before bar.sync could deadlock")
+
+  # Compute 16-byte-aligned static shared-memory layout for pk_smem
+  pad_k = bk + 1
+  stage_layout: list[tuple[int, int, int, ScalarType]] = []  # (byte_offset, itemsize, shift, elt)
+  smem_offset = 0
+  for st, side in zip(stplan.stages, stplan.stage_sides, strict=True):
+    if side in ("row", "col"):
+      if len(st.index) != 2 or any(v.type.name != "int64" for v in st.index):
+        raise PtxUnsupported(f"invalid {side} stage indices")
+      num_elts = (bm if side == "row" else bn) * pad_k
+    elif side == "k":
+      if len(st.index) != 1 or st.index[0].type.name != "int64":
+        raise PtxUnsupported("invalid k stage index")
+      num_elts = bk
+    else:
+      raise PtxUnsupported(f"unsupported stage side {side!r}")
+    elt = st.buf.type.elt
+    info = _SCALAR_REG_CLASS.get(elt.name)
+    if info is None:
+      raise PtxUnsupported(f"unsupported stage element type {elt.name}")
+    itemsize = info[2]
+    shift = itemsize.bit_length() - 1
+    stage_layout.append((smem_offset, itemsize, shift, elt))
+    smem_offset = (smem_offset + num_elts * itemsize + 15) & ~15
+
+  if smem_offset > _MAX_STATIC_SMEM_BYTES:
+    raise PtxUnsupported(f"shared memory {smem_offset} bytes exceeds static limit {_MAX_STATIC_SMEM_BYTES}")
+
+  bm_shift = bm.bit_length() - 1
+  bn_shift = bn.bit_length() - 1
+  bk_shift = bk.bit_length() - 1
+
+  em = PtxEmitter(arch=arch)
+  params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
+
+  # Block / thread coordinates: 16 x 16 = 256 threads per CTA
+  r_cta, r_tid = em.new_b32(), em.new_b32()
+  blk_r, tid_r = em.new_b64(), em.new_b64()
+  tx_r, ty_r = em.new_b64(), em.new_b64()
+  em.emit(f"mov.u32 {r_cta}, %ctaid.x;", defs=(r_cta,))
+  em.emit(f"mov.u32 {r_tid}, %tid.x;", defs=(r_tid,))
+  em.emit(f"cvt.u64.u32 {blk_r}, {r_cta};", defs=(blk_r,), uses=(r_cta,))
+  em.emit(f"cvt.u64.u32 {tid_r}, {r_tid};", defs=(tid_r,), uses=(r_tid,))
+  em.emit(f"and.b64 {tx_r}, {tid_r}, {NTX - 1};", defs=(tx_r,), uses=(tid_r,))
+  em.emit(f"shr.u64 {ty_r}, {tid_r}, 4;", defs=(ty_r,), uses=(tid_r,))
+
+  # Shape dimensions & block unraveling (arbitrary batch rank >= 0)
+  m_r = em._to_i64(em.expr(stplan.shape[-2]), stplan.shape[-2].type)
+  n_r = em._to_i64(em.expr(stplan.shape[-1]), stplan.shape[-1].type)
+  k_r = em._to_i64(em.expr(stplan.reduce.shape[0]), stplan.reduce.shape[0].type)
+
+  n_pad, nb_n = em.new_b64(), em.new_b64()
+  m_pad, nb_m = em.new_b64(), em.new_b64()
+  blk_n, rem0, blk_m = em.new_b64(), em.new_b64(), em.new_b64()
+  em.emit(f"add.s64 {n_pad}, {n_r}, {bn - 1};", defs=(n_pad,), uses=(n_r,))
+  em.emit(f"shr.s64 {nb_n}, {n_pad}, {bn_shift};", defs=(nb_n,), uses=(n_pad,))
+  em.emit(f"add.s64 {m_pad}, {m_r}, {bm - 1};", defs=(m_pad,), uses=(m_r,))
+  em.emit(f"shr.s64 {nb_m}, {m_pad}, {bm_shift};", defs=(nb_m,), uses=(m_pad,))
+  em.emit(f"rem.s64 {blk_n}, {blk_r}, {nb_n};", defs=(blk_n,), uses=(blk_r, nb_n))
+  em.emit(f"div.s64 {rem0}, {blk_r}, {nb_n};", defs=(rem0,), uses=(blk_r, nb_n))
+  em.emit(f"rem.s64 {blk_m}, {rem0}, {nb_m};", defs=(blk_m,), uses=(rem0, nb_m))
+
+  if len(stplan.shape) > 2:
+    bflat = em.new_b64()
+    em.emit(f"div.s64 {bflat}, {rem0}, {nb_m};", defs=(bflat,), uses=(rem0, nb_m))
+    batch_dims = stplan.shape[:-2]
+    batch_vars = stplan.index[:-2]
+    for b_idx in range(len(batch_dims) - 1, 0, -1):
+      d_r = em._to_i64(em.expr(batch_dims[b_idx]), batch_dims[b_idx].type)
+      bv_r = em.ensure_var_reg(batch_vars[b_idx])
+      next_bflat = em.new_b64()
+      em.emit(f"rem.s64 {bv_r}, {bflat}, {d_r};", defs=(bv_r,), uses=(bflat, d_r))
+      em.emit(f"div.s64 {next_bflat}, {bflat}, {d_r};", defs=(next_bflat,), uses=(bflat, d_r))
+      bflat = next_bflat
+    bv0_r = em.ensure_var_reg(batch_vars[0])
+    em.emit(f"mov.b64 {bv0_r}, {bflat};", defs=(bv0_r,), uses=(bflat,))
+
+  i0_r, j0_r = em.new_b64(), em.new_b64()
+  em.emit(f"shl.b64 {i0_r}, {blk_m}, {bm_shift};", defs=(i0_r,), uses=(blk_m,))
+  em.emit(f"shl.b64 {j0_r}, {blk_n}, {bn_shift};", defs=(j0_r,), uses=(blk_n,))
+
+  # Uniform empty-reduction check (deadlock-free across the entire CTA)
+  empty_err = next((f.empty for f in stplan.mixed_folds if f.init is None and f.empty is not None), None)
+  if empty_err is not None:
+    eid = em.error_id(empty_err)
+    p_kpos = em.new_pred()
+    p_mpos, p_npos, p_mnpos = em.new_pred(), em.new_pred(), em.new_pred()
+    p_t0, p_do_fail = em.new_pred(), em.new_pred()
+    l_k_ok = em.new_label("L_st_k_ok")
+    l_empty_ret = em.new_label("L_st_empty_ret")
+    em.emit(f"setp.gt.s64 {p_kpos}, {k_r}, 0;", defs=(p_kpos,), uses=(k_r,))
+    em.emit(f"@{p_kpos} bra {l_k_ok};", uses=(p_kpos,), side_effect=True)
+    em.emit(f"setp.gt.s64 {p_mpos}, {m_r}, 0;", defs=(p_mpos,), uses=(m_r,))
+    em.emit(f"setp.gt.s64 {p_npos}, {n_r}, 0;", defs=(p_npos,), uses=(n_r,))
+    em.emit(f"and.pred {p_mnpos}, {p_mpos}, {p_npos};", defs=(p_mnpos,), uses=(p_mpos, p_npos))
+    em.emit(f"setp.eq.u32 {p_t0}, {r_tid}, 0;", defs=(p_t0,), uses=(r_tid,))
+    em.emit(f"and.pred {p_do_fail}, {p_mnpos}, {p_t0};", defs=(p_do_fail,), uses=(p_mnpos, p_t0))
+    em.emit(f"@!{p_do_fail} bra {l_empty_ret};", uses=(p_do_fail,), side_effect=True)
+    em._emit_fail_body(eid, [], l_empty_ret)
+    em.emit_label(l_k_ok)
+
+  # Shared-memory base addresses and loop-invariant row/col tile base pointers
+  sh_bases: list[str] = []
+  sh_row_bases: dict[int, list[str]] = {}
+  sh_col_bases: dict[int, list[str]] = {}
+  if smem_offset > 0:
+    smem_base = em.new_b64()
+    em.emit(f"mov.u64 {smem_base}, pk_smem;", defs=(smem_base,))
+    for s_idx, ((s_off, itemsize, _shift, _elt), side) in enumerate(zip(stage_layout, stplan.stage_sides, strict=True)):
+      if s_off == 0:
+        base_r = smem_base
+      else:
+        base_r = em.new_b64()
+        em.emit(f"add.u64 {base_r}, {smem_base}, {s_off};", defs=(base_r,), uses=(smem_base,))
+      sh_bases.append(base_r)
+      row_stride_bytes = pad_k * itemsize
+      if side == "row":
+        bases_m: list[str] = []
+        for mi in range(tm):
+          if mi == 0:
+            row_r = ty_r
+          else:
+            row_r = em.new_b64()
+            em.emit(f"add.s64 {row_r}, {ty_r}, {mi * NTY};", defs=(row_r,), uses=(ty_r,))
+          off_r = em.new_b64()
+          addr_r = em.new_b64()
+          em.emit(f"mul.lo.s64 {off_r}, {row_r}, {row_stride_bytes};", defs=(off_r,), uses=(row_r,))
+          em.emit(f"add.u64 {addr_r}, {base_r}, {off_r};", defs=(addr_r,), uses=(base_r, off_r))
+          bases_m.append(addr_r)
+        sh_row_bases[s_idx] = bases_m
+      elif side == "col":
+        bases_n: list[str] = []
+        for nj in range(tn):
+          if nj == 0:
+            col_r = tx_r
+          else:
+            col_r = em.new_b64()
+            em.emit(f"add.s64 {col_r}, {tx_r}, {nj * NTX};", defs=(col_r,), uses=(tx_r,))
+          off_r = em.new_b64()
+          addr_r = em.new_b64()
+          em.emit(f"mul.lo.s64 {off_r}, {col_r}, {row_stride_bytes};", defs=(off_r,), uses=(col_r,))
+          em.emit(f"add.u64 {addr_r}, {base_r}, {off_r};", defs=(addr_r,), uses=(base_r, off_r))
+          bases_n.append(addr_r)
+        sh_col_bases[s_idx] = bases_n
+
+  # Register accumulators for TM x TN micro-tile across all folds (and any carries)
+  acc_regs: list[list[list[str]]] = []
+  pacc_regs: list[list[list[list[str]]]] = []
+  for f in stplan.mixed_folds:
+    init_r: str | None = None
+    if f.init is not None:
+      init_r = em.expr(f.init)
+      if f.init.type.name != f.a.type.name:
+        init_r = em._emit_cast_reg(init_r, f.init.type, f.a.type)
+    f_acc: list[list[str]] = []
+    f_pacc: list[list[list[str]]] = [[[] for _ in range(tn)] for _ in range(tm)]
+    for mi in range(tm):
+      row_acc: list[str] = []
+      for nj in range(tn):
+        ar = em.new_reg(f.a.type)
+        if init_r is not None:
+          em.emit_mov(ar, init_r, f.a.type)
+        else:
+          em.emit_zero_reg(ar, f.a.type)
+        row_acc.append(ar)
+        for c in f.carries:
+          pr = em.new_reg(c.a.type)
+          em.emit_zero_reg(pr, c.a.type)
+          f_pacc[mi][nj].append(pr)
+      f_acc.append(row_acc)
+    acc_regs.append(f_acc)
+    pacc_regs.append(f_pacc)
+
+  # Inspect which coordinate vars mixed_body / mixed_folds reference
+  mixed_used = used_vars(stplan.mixed_body)
+  for f in stplan.mixed_folds:
+    for e in (f.value, *(c.value for c in f.carries)):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Var):
+          mixed_used[x.uid] = x
+  i_var, j_var = stplan.index[-2], stplan.index[-1]
+  k_var = stplan.reduce.index[0]
+  mixed_uses_i = i_var.uid in mixed_used
+  mixed_uses_j = j_var.uid in mixed_used
+  mixed_uses_k = k_var.uid in mixed_used
+  base_skip: set[int] = {v.uid for v in plan.scalars} | {v.uid for v in stplan.index[:-2]}
+  stage_var_uids = {sv.uid for sv in stplan.stage_vars}
+
+  # Shape-divisibility facts for interior tile fast path
+  m_div_bm = isinstance(stplan.shape[-2], ir.Const) and int(stplan.shape[-2].value) % bm == 0
+  n_div_bn = isinstance(stplan.shape[-1], ir.Const) and int(stplan.shape[-1].value) % bn == 0
+  k_div_bk = isinstance(stplan.reduce.shape[0], ir.Const) and int(stplan.reduce.shape[0].value) % bk == 0
+  if stplan.dim_hints is not None:
+    mh, nh, kh = stplan.dim_hints
+    m_div_bm = m_div_bm or mh.divisible_by(bm)
+    n_div_bn = n_div_bn or nh.divisible_by(bn)
+    k_div_bk = k_div_bk or kh.divisible_by(bk)
+
+  fma_pair = _match_fma_stage_mul(stplan)
+  has_unseeded = any(f.init is None for f in stplan.mixed_folds)
+
+  # Precompute thread's micro-tile (i, j) coordinates once (reused in mixed_body and epilogue)
+  i_tile_regs: list[str] = []
+  for mi in range(tm):
+    ir_reg = em.new_b64()
+    if mi == 0:
+      em.emit(f"add.s64 {ir_reg}, {i0_r}, {ty_r};", defs=(ir_reg,), uses=(i0_r, ty_r))
+    else:
+      t = em.new_b64()
+      em.emit(f"add.s64 {t}, {ty_r}, {mi * NTY};", defs=(t,), uses=(ty_r,))
+      em.emit(f"add.s64 {ir_reg}, {i0_r}, {t};", defs=(ir_reg,), uses=(i0_r, t))
+    i_tile_regs.append(ir_reg)
+
+  j_tile_regs: list[str] = []
+  for nj in range(tn):
+    jr_reg = em.new_b64()
+    if nj == 0:
+      em.emit(f"add.s64 {jr_reg}, {j0_r}, {tx_r};", defs=(jr_reg,), uses=(j0_r, tx_r))
+    else:
+      t = em.new_b64()
+      em.emit(f"add.s64 {t}, {tx_r}, {nj * NTX};", defs=(t,), uses=(tx_r,))
+      em.emit(f"add.s64 {jr_reg}, {j0_r}, {t};", defs=(jr_reg,), uses=(j0_r, t))
+    j_tile_regs.append(jr_reg)
+
+  # Main K-tile loop: for (pk_k0 = 0; pk_k0 < pk_K; pk_k0 += bk)
+  k0_r = em.new_b64()
+  em.emit(f"mov.s64 {k0_r}, 0;", defs=(k0_r,))
+  l_k0_head = em.new_label("L_k0_head")
+  l_k0_end = em.new_label("L_k0_end")
+  em.emit_label(l_k0_head)
+  p_k0_done = em.new_pred()
+  em.emit(f"setp.ge.s64 {p_k0_done}, {k0_r}, {k_r};", defs=(p_k0_done,), uses=(k0_r, k_r))
+  em.emit(f"@{p_k0_done} bra {l_k0_end};", uses=(p_k0_done,), side_effect=True)
+
+  # Phase 1: cooperative load of all staged operands / prologues into pk_smem
+  for s_idx, (st, side) in enumerate(zip(stplan.stages, stplan.stage_sides, strict=True)):
+    _s_off, itemsize, item_shift, elt = stage_layout[s_idx]
+    sh_base = sh_bases[s_idx]
+    if side in ("row", "col"):
+      dim_mn = bm if side == "row" else bn
+      dim_shift = bm_shift if side == "row" else bn_shift
+      base_mn = i0_r if side == "row" else j0_r
+      lim_mn = m_r if side == "row" else n_r
+      mn_full = m_div_bm if side == "row" else n_div_bn
+      total_elts = dim_mn * bk
+      d0_fast = _stage_prefers_dim0_fast(st)
+
+      use_loop = total_elts != BLOCK_THREADS
+      if use_loop:
+        idx_r = em.new_b64()
+        em.emit(f"mov.b64 {idx_r}, {tid_r};", defs=(idx_r,), uses=(tid_r,))
+        l_st_h = em.new_label("L_st_head")
+        l_st_e = em.new_label("L_st_end")
+        em.emit_label(l_st_h)
+        p_st_done = em.new_pred()
+        em.emit(f"setp.ge.s64 {p_st_done}, {idx_r}, {total_elts};", defs=(p_st_done,), uses=(idx_r,))
+        em.emit(f"@{p_st_done} bra {l_st_e};", uses=(p_st_done,), side_effect=True)
+      else:
+        idx_r = tid_r
+
+      tmn_r, tk_loc_r = em.new_b64(), em.new_b64()
+      if d0_fast:
+        em.emit(f"shr.s64 {tk_loc_r}, {idx_r}, {dim_shift};", defs=(tk_loc_r,), uses=(idx_r,))
+        em.emit(f"and.b64 {tmn_r}, {idx_r}, {dim_mn - 1};", defs=(tmn_r,), uses=(idx_r,))
+      else:
+        em.emit(f"shr.s64 {tmn_r}, {idx_r}, {bk_shift};", defs=(tmn_r,), uses=(idx_r,))
+        em.emit(f"and.b64 {tk_loc_r}, {idx_r}, {bk - 1};", defs=(tk_loc_r,), uses=(idx_r,))
+
+      v_mn_r, v_k_r = em.new_b64(), em.new_b64()
+      em.emit(f"add.s64 {v_mn_r}, {base_mn}, {tmn_r};", defs=(v_mn_r,), uses=(base_mn, tmn_r))
+      em.emit(f"add.s64 {v_k_r}, {k0_r}, {tk_loc_r};", defs=(v_k_r,), uses=(k0_r, tk_loc_r))
+      em.var_regs[st.index[0].uid] = v_mn_r
+      em.var_regs[st.index[1].uid] = v_k_r
+
+      sh_row_off = em.new_b64()
+      sh_eidx = em.new_b64()
+      em.emit(f"mul.lo.s64 {sh_row_off}, {tmn_r}, {pad_k};", defs=(sh_row_off,), uses=(tmn_r,))
+      em.emit(f"add.s64 {sh_eidx}, {sh_row_off}, {tk_loc_r};", defs=(sh_eidx,), uses=(sh_row_off, tk_loc_r))
+      if itemsize > 1:
+        sh_boff = em.new_b64()
+        em.emit(f"shl.b64 {sh_boff}, {sh_eidx}, {item_shift};", defs=(sh_boff,), uses=(sh_eidx,))
+      else:
+        sh_boff = sh_eidx
+      sh_addr = em.new_b64()
+      em.emit(f"add.u64 {sh_addr}, {sh_base}, {sh_boff};", defs=(sh_addr,), uses=(sh_base, sh_boff))
+
+      st_skip = base_skip | {st.index[0].uid, st.index[1].uid}
+      if mn_full and k_div_bk:
+        _prepare_scoped_locals(em, st.body, st_skip)
+        em.block(st.body)
+        val_r = em.expr(st.value)
+        if st.value.type.name != elt.name:
+          val_r = em._emit_cast_reg(val_r, st.value.type, elt)
+        em.emit_shared_store(sh_addr, val_r, elt)
+      else:
+        if not mn_full and not k_div_bk:
+          p_mn, p_k, p_in = em.new_pred(), em.new_pred(), em.new_pred()
+          em.emit(f"setp.lt.s64 {p_mn}, {v_mn_r}, {lim_mn};", defs=(p_mn,), uses=(v_mn_r, lim_mn))
+          em.emit(f"setp.lt.s64 {p_k}, {v_k_r}, {k_r};", defs=(p_k,), uses=(v_k_r, k_r))
+          em.emit(f"and.pred {p_in}, {p_mn}, {p_k};", defs=(p_in,), uses=(p_mn, p_k))
+        elif not mn_full:
+          p_in = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_in}, {v_mn_r}, {lim_mn};", defs=(p_in,), uses=(v_mn_r, lim_mn))
+        else:
+          p_in = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_in}, {v_k_r}, {k_r};", defs=(p_in,), uses=(v_k_r, k_r))
+        l_oob = em.new_label("L_st_oob")
+        l_done = em.new_label("L_st_done")
+        em.emit(f"@!{p_in} bra {l_oob};", uses=(p_in,), side_effect=True)
+        _prepare_scoped_locals(em, st.body, st_skip)
+        em.block(st.body)
+        val_r = em.expr(st.value)
+        if st.value.type.name != elt.name:
+          val_r = em._emit_cast_reg(val_r, st.value.type, elt)
+        em.emit_shared_store(sh_addr, val_r, elt)
+        em.emit(f"bra {l_done};", side_effect=True)
+        em.emit_label(l_oob)
+        z_r = em.new_reg(elt)
+        em.emit_zero_reg(z_r, elt)
+        em.emit_shared_store(sh_addr, z_r, elt)
+        em.emit_label(l_done)
+
+      if use_loop:
+        em.emit(f"add.s64 {idx_r}, {idx_r}, {BLOCK_THREADS};", defs=(idx_r,), uses=(idx_r,))
+        em.emit(f"bra {l_st_h};", side_effect=True)
+        em.emit_label(l_st_e)
+    else:
+      # side == "k": 1D stage of length bk loaded by threads tid < bk
+      p_tlt = em.new_pred()
+      l_ks_done = em.new_label("L_ks_done")
+      em.emit(f"setp.lt.s64 {p_tlt}, {tid_r}, {bk};", defs=(p_tlt,), uses=(tid_r,))
+      em.emit(f"@!{p_tlt} bra {l_ks_done};", uses=(p_tlt,), side_effect=True)
+      v_k_r = em.new_b64()
+      em.emit(f"add.s64 {v_k_r}, {k0_r}, {tid_r};", defs=(v_k_r,), uses=(k0_r, tid_r))
+      em.var_regs[st.index[0].uid] = v_k_r
+      if itemsize > 1:
+        sh_boff = em.new_b64()
+        em.emit(f"shl.b64 {sh_boff}, {tid_r}, {item_shift};", defs=(sh_boff,), uses=(tid_r,))
+      else:
+        sh_boff = tid_r
+      sh_addr = em.new_b64()
+      em.emit(f"add.u64 {sh_addr}, {sh_base}, {sh_boff};", defs=(sh_addr,), uses=(sh_base, sh_boff))
+      st_skip = base_skip | {st.index[0].uid}
+      if k_div_bk:
+        _prepare_scoped_locals(em, st.body, st_skip)
+        em.block(st.body)
+        val_r = em.expr(st.value)
+        if st.value.type.name != elt.name:
+          val_r = em._emit_cast_reg(val_r, st.value.type, elt)
+        em.emit_shared_store(sh_addr, val_r, elt)
+      else:
+        p_in = em.new_pred()
+        l_oob = em.new_label("L_ks_oob")
+        l_fin = em.new_label("L_ks_fin")
+        em.emit(f"setp.lt.s64 {p_in}, {v_k_r}, {k_r};", defs=(p_in,), uses=(v_k_r, k_r))
+        em.emit(f"@!{p_in} bra {l_oob};", uses=(p_in,), side_effect=True)
+        _prepare_scoped_locals(em, st.body, st_skip)
+        em.block(st.body)
+        val_r = em.expr(st.value)
+        if st.value.type.name != elt.name:
+          val_r = em._emit_cast_reg(val_r, st.value.type, elt)
+        em.emit_shared_store(sh_addr, val_r, elt)
+        em.emit(f"bra {l_fin};", side_effect=True)
+        em.emit_label(l_oob)
+        z_r = em.new_reg(elt)
+        em.emit_zero_reg(z_r, elt)
+        em.emit_shared_store(sh_addr, z_r, elt)
+        em.emit_label(l_fin)
+      em.emit_label(l_ks_done)
+
+  em.emit("bar.sync 0;", side_effect=True)
+
+  # Phase 2: register-blocked TM x TN micro-tile compute over staged BK tile
+  def _emit_tk_step(tk_const: int | None, tk_reg: str | None) -> None:
+    row_vals: dict[int, list[str]] = {}
+    col_vals: dict[int, list[str]] = {}
+    k_vals: dict[int, str] = {}
+
+    if tk_const is not None:
+      for s_idx, ((_off, itemsize, _shift, elt), side) in enumerate(zip(stage_layout, stplan.stage_sides, strict=True)):
+        boff = tk_const * itemsize
+        if side == "row":
+          row_vals[s_idx] = [em.emit_shared_load(sh_row_bases[s_idx][mi], elt, offset=boff) for mi in range(tm)]
+        elif side == "col":
+          col_vals[s_idx] = [em.emit_shared_load(sh_col_bases[s_idx][nj], elt, offset=boff) for nj in range(tn)]
+        else:
+          k_vals[s_idx] = em.emit_shared_load(sh_bases[s_idx], elt, offset=boff)
+    else:
+      assert tk_reg is not None
+      tk_bytes_by_shift: dict[int, str] = {}
+      for s_idx, ((_off, itemsize, item_shift, elt), side) in enumerate(
+        zip(stage_layout, stplan.stage_sides, strict=True)
+      ):
+        if itemsize == 1:
+          tk_boff = tk_reg
+        else:
+          tk_boff = tk_bytes_by_shift.get(item_shift)
+          if tk_boff is None:
+            tk_boff = em.new_b64()
+            em.emit(f"shl.b64 {tk_boff}, {tk_reg}, {item_shift};", defs=(tk_boff,), uses=(tk_reg,))
+            tk_bytes_by_shift[item_shift] = tk_boff
+        if side == "row":
+          vals_m: list[str] = []
+          for mi in range(tm):
+            addr_r = em.new_b64()
+            em.emit(
+              f"add.u64 {addr_r}, {sh_row_bases[s_idx][mi]}, {tk_boff};",
+              defs=(addr_r,),
+              uses=(sh_row_bases[s_idx][mi], tk_boff),
+            )
+            vals_m.append(em.emit_shared_load(addr_r, elt))
+          row_vals[s_idx] = vals_m
+        elif side == "col":
+          vals_n: list[str] = []
+          for nj in range(tn):
+            addr_r = em.new_b64()
+            em.emit(
+              f"add.u64 {addr_r}, {sh_col_bases[s_idx][nj]}, {tk_boff};",
+              defs=(addr_r,),
+              uses=(sh_col_bases[s_idx][nj], tk_boff),
+            )
+            vals_n.append(em.emit_shared_load(addr_r, elt))
+          col_vals[s_idx] = vals_n
+        else:
+          addr_r = em.new_b64()
+          em.emit(f"add.u64 {addr_r}, {sh_bases[s_idx]}, {tk_boff};", defs=(addr_r,), uses=(sh_bases[s_idx], tk_boff))
+          k_vals[s_idx] = em.emit_shared_load(addr_r, elt)
+
+    def _stage_val(s_idx: int, mi: int, nj: int) -> str:
+      side = stplan.stage_sides[s_idx]
+      if side == "row":
+        return row_vals[s_idx][mi]
+      if side == "col":
+        return col_vals[s_idx][nj]
+      return k_vals[s_idx]
+
+    if fma_pair is not None:
+      idx_a, idx_b = fma_pair
+      fma_ty = _PTX_ARITH_TYPE[stplan.mixed_folds[0].a.type.name]
+      for mi in range(tm):
+        for nj in range(tn):
+          ra = _stage_val(idx_a, mi, nj)
+          rb = _stage_val(idx_b, mi, nj)
+          acc = acc_regs[0][mi][nj]
+          em.emit(f"fma.rn.{fma_ty} {acc}, {ra}, {rb}, {acc};", defs=(acc,), uses=(ra, rb, acc))
+      return
+
+    # General mixed_body + mixed_folds path
+    if mixed_uses_k:
+      kv_r = em.new_b64()
+      if tk_const is not None:
+        if tk_const == 0:
+          em.emit(f"mov.b64 {kv_r}, {k0_r};", defs=(kv_r,), uses=(k0_r,))
+        else:
+          em.emit(f"add.s64 {kv_r}, {k0_r}, {tk_const};", defs=(kv_r,), uses=(k0_r,))
+      else:
+        assert tk_reg is not None
+        em.emit(f"add.s64 {kv_r}, {k0_r}, {tk_reg};", defs=(kv_r,), uses=(k0_r, tk_reg))
+      em.var_regs[k_var.uid] = kv_r
+
+    p_first_k: str | None = None
+    if has_unseeded:
+      p_k0z = em.new_pred()
+      em.emit(f"setp.eq.s64 {p_k0z}, {k0_r}, 0;", defs=(p_k0z,), uses=(k0_r,))
+      if tk_const is not None:
+        if tk_const == 0:
+          p_first_k = p_k0z
+        else:
+          p_first_k = None
+      else:
+        assert tk_reg is not None
+        p_tkz = em.new_pred()
+        p_first_k = em.new_pred()
+        em.emit(f"setp.eq.s64 {p_tkz}, {tk_reg}, 0;", defs=(p_tkz,), uses=(tk_reg,))
+        em.emit(f"and.pred {p_first_k}, {p_k0z}, {p_tkz};", defs=(p_first_k,), uses=(p_k0z, p_tkz))
+
+    mx_skip = base_skip | stage_var_uids | {i_var.uid, j_var.uid, k_var.uid}
+    for mi in range(tm):
+      for nj in range(tn):
+        if stplan.has_mixed_loads or mixed_uses_i:
+          em.var_regs[i_var.uid] = i_tile_regs[mi]
+        if stplan.has_mixed_loads or mixed_uses_j:
+          em.var_regs[j_var.uid] = j_tile_regs[nj]
+        l_mx_skip: str | None = None
+        if stplan.has_mixed_loads:
+          p_mi, p_nj, p_mn = em.new_pred(), em.new_pred(), em.new_pred()
+          em.emit(f"setp.lt.s64 {p_mi}, {i_tile_regs[mi]}, {m_r};", defs=(p_mi,), uses=(i_tile_regs[mi], m_r))
+          em.emit(f"setp.lt.s64 {p_nj}, {j_tile_regs[nj]}, {n_r};", defs=(p_nj,), uses=(j_tile_regs[nj], n_r))
+          em.emit(f"and.pred {p_mn}, {p_mi}, {p_nj};", defs=(p_mn,), uses=(p_mi, p_nj))
+          l_mx_skip = em.new_label("L_mx_skip")
+          em.emit(f"@!{p_mn} bra {l_mx_skip};", uses=(p_mn,), side_effect=True)
+        for s_idx, sv in enumerate(stplan.stage_vars):
+          em.var_regs[sv.uid] = _stage_val(s_idx, mi, nj)
+        _prepare_scoped_locals(em, stplan.mixed_body, mx_skip)
+        em.block(stplan.mixed_body)
+        for f_idx, f in enumerate(stplan.mixed_folds):
+          acc_r = acc_regs[f_idx][mi][nj]
+          if (
+            f.op == "add"
+            and not f.combine
+            and not f.carries
+            and f.init is not None
+            and f.a.type.name in ("float32", "float64")
+            and isinstance(f.value, ir.Prim)
+            and f.value.op == "mul"
+            and len(f.value.args) == 2
+            and f.value.type == f.a.type
+          ):
+            ra = em.expr(f.value.args[0])
+            rb = em.expr(f.value.args[1])
+            fma_ty = _PTX_ARITH_TYPE[f.a.type.name]
+            em.emit(f"fma.rn.{fma_ty} {acc_r}, {ra}, {rb}, {acc_r};", defs=(acc_r,), uses=(ra, rb, acc_r))
+            continue
+          val_r = em.expr(f.value)
+          if f.value.type.name != f.a.type.name:
+            val_r = em._emit_cast_reg(val_r, f.value.type, f.a.type)
+          pval_rs = []
+          for c in f.carries:
+            pv = em.expr(c.value)
+            if c.value.type.name != c.a.type.name:
+              pv = em._emit_cast_reg(pv, c.value.type, c.a.type)
+            pval_rs.append(pv)
+          _emit_shared_tile_fold_step(
+            em,
+            f,
+            acc_r,
+            pacc_regs[f_idx][mi][nj],
+            val_r,
+            pval_rs,
+            p_first_k if f.init is None else None,
+            base_skip,
+          )
+        if l_mx_skip is not None:
+          em.emit_label(l_mx_skip)
+
+  if k_div_bk and fma_pair is not None and bk <= 32:
+    for tk_const in range(bk):
+      _emit_tk_step(tk_const, None)
+  else:
+    if k_div_bk:
+      klim_r = em.new_b64()
+      em.emit(f"mov.s64 {klim_r}, {bk};", defs=(klim_r,))
+    else:
+      rem_k = em.new_b64()
+      klim_r = em.new_b64()
+      em.emit(f"sub.s64 {rem_k}, {k_r}, {k0_r};", defs=(rem_k,), uses=(k_r, k0_r))
+      em.emit(f"min.s64 {klim_r}, {rem_k}, {bk};", defs=(klim_r,), uses=(rem_k,))
+    tk_r = em.new_b64()
+    em.emit(f"mov.s64 {tk_r}, 0;", defs=(tk_r,))
+    l_tk_head = em.new_label("L_tk_head")
+    l_tk_end = em.new_label("L_tk_end")
+    em.emit_label(l_tk_head)
+    p_tk_done = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_tk_done}, {tk_r}, {klim_r};", defs=(p_tk_done,), uses=(tk_r, klim_r))
+    em.emit(f"@{p_tk_done} bra {l_tk_end};", uses=(p_tk_done,), side_effect=True)
+    _emit_tk_step(None, tk_r)
+    em.emit(f"add.s64 {tk_r}, {tk_r}, 1;", defs=(tk_r,), uses=(tk_r,))
+    em.emit(f"bra {l_tk_head};", side_effect=True)
+    em.emit_label(l_tk_end)
+
+  em.emit("bar.sync 0;", side_effect=True)
+  em.emit(f"add.s64 {k0_r}, {k0_r}, {bk};", defs=(k0_r,), uses=(k0_r,))
+  em.emit(f"bra {l_k0_head};", side_effect=True)
+  em.emit_label(l_k0_end)
+
+  # Epilogue: bind fold results + needed setup from stplan.before, run stplan.after
+  epilogue_before = _collect_epilogue_before(stplan.before, stplan.after)
+  epilogue_stmts = epilogue_before + stplan.after
+  fold_result_uids = {f.result.uid for f in stplan.mixed_folds} | {
+    c.result.uid for f in stplan.mixed_folds for c in f.carries
+  }
+  ep_skip = base_skip | fold_result_uids | {i_var.uid, j_var.uid}
+  simt_ep_full = m_div_bm and n_div_bn
+
+  for mi in range(tm):
+    for nj in range(tn):
+      ir_reg = i_tile_regs[mi]
+      jr_reg = j_tile_regs[nj]
+      em.var_regs[i_var.uid] = ir_reg
+      em.var_regs[j_var.uid] = jr_reg
+      l_ep_skip: str | None = None
+      if not simt_ep_full:
+        if not m_div_bm and not n_div_bn:
+          p_mi, p_nj, p_in = em.new_pred(), em.new_pred(), em.new_pred()
+          em.emit(f"setp.lt.s64 {p_mi}, {ir_reg}, {m_r};", defs=(p_mi,), uses=(ir_reg, m_r))
+          em.emit(f"setp.lt.s64 {p_nj}, {jr_reg}, {n_r};", defs=(p_nj,), uses=(jr_reg, n_r))
+          em.emit(f"and.pred {p_in}, {p_mi}, {p_nj};", defs=(p_in,), uses=(p_mi, p_nj))
+        elif not m_div_bm:
+          p_in = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_in}, {ir_reg}, {m_r};", defs=(p_in,), uses=(ir_reg, m_r))
+        else:
+          p_in = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_in}, {jr_reg}, {n_r};", defs=(p_in,), uses=(jr_reg, n_r))
+        l_ep_skip = em.new_label("L_ep_skip")
+        em.emit(f"@!{p_in} bra {l_ep_skip};", uses=(p_in,), side_effect=True)
+      for f_idx, f in enumerate(stplan.mixed_folds):
+        ar = acc_regs[f_idx][mi][nj]
+        if f.result.type.name != f.a.type.name:
+          ar = em._emit_cast_reg(ar, f.a.type, f.result.type)
+        em.var_regs[f.result.uid] = ar
+        for c_idx, c in enumerate(f.carries):
+          pr = pacc_regs[f_idx][mi][nj][c_idx]
+          if c.result.type.name != c.a.type.name:
+            pr = em._emit_cast_reg(pr, c.a.type, c.result.type)
+          em.var_regs[c.result.uid] = pr
+      _prepare_scoped_locals(em, epilogue_stmts, ep_skip)
+      em.block(epilogue_stmts)
+      if l_ep_skip is not None:
+        em.emit_label(l_ep_skip)
+
+  em.emit("ret;", side_effect=True)
+  if em.errors != plan.errors:
+    raise PtxUnsupported("error ID mismatch with CUDA plan")
+  decls = [f".shared .align 16 .b8 pk_smem[{smem_offset}];"] if smem_offset > 0 else []
+  return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts, declarations=decls)
+
+
 # ---------------------------------------------------------------------------
 # PtxTidy: use-count dead-register pruning (fixed-point)
 # ---------------------------------------------------------------------------
@@ -1949,7 +2812,9 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel", arch: s
       entry = _emit_column_reduce_entry(plan, entry_name, arch=arch)
     elif plan.loop.warp_reduce is not None:
       entry = _emit_warp_reduce_entry(plan, entry_name, arch=arch)
-    elif plan.loop.shared_tile is None and plan.loop.monoidal_tile is None:
+    elif plan.loop.shared_tile is not None:
+      entry = _emit_shared_tile_entry(plan, entry_name, arch=arch)
+    elif plan.loop.monoidal_tile is None:
       entry = _emit_plain_parloop_entry(plan, entry_name, arch=arch)
     else:
       return None
@@ -1988,6 +2853,9 @@ _SPECIAL_REGS = frozenset(
 _REG_RE = re.compile(r"%[a-zA-Z_][a-zA-Z0-9_.]*")
 _PARAM_DECL_RE = re.compile(r"\.param\s+(\.[a-z0-9]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)")
 _REG_DECL_RE = re.compile(r"^\.reg\s+(\.[a-z0-9]+)\s+([^;]+);$")
+_SHARED_DECL_RE = re.compile(
+  r"^\.shared\s+(?:\.align\s+(\d+)\s+)?(\.[a-z0-9]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\[(\d+)\])?;$"
+)
 _LD_PARAM_RE = re.compile(r"ld\.param\.[a-z0-9]+\s+%[a-zA-Z0-9_]+,\s*\[([a-zA-Z_][a-zA-Z0-9_]*)\]")
 _BRA_RE = re.compile(r"\bbra\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;")
 _LABEL_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*):$")
@@ -2045,6 +2913,7 @@ def ptx_check(ptx_source: str) -> list[str]:
     i += 1
 
     declared_regs: dict[str, str] = {}
+    declared_shared: dict[str, int] = {}
     defined_labels: set[str] = set()
     used_labels: list[str] = []
     entry_insts: list[str] = []
@@ -2067,6 +2936,31 @@ def ptx_check(ptx_source: str) -> list[str]:
             rname = rtok.strip()
             if rname:
               declared_regs[rname] = rty
+        elif body_ln.startswith(".shared"):
+          sm = _SHARED_DECL_RE.match(body_ln)
+          if not sm:
+            errors.append(f"{entry_name}: invalid .shared declaration: {body_ln}")
+          else:
+            align_s, elem_ty, sym, count_s = sm.groups()
+            if align_s is not None:
+              align = int(align_s)
+              if align <= 0 or (align & (align - 1)) != 0:
+                errors.append(f"{entry_name}: non-power-of-two .shared alignment {align}: {body_ln}")
+            elem_bytes = {
+              ".b8": 1,
+              ".u8": 1,
+              ".s8": 1,
+              ".b16": 2,
+              ".u16": 2,
+              ".b32": 4,
+              ".f32": 4,
+              ".b64": 8,
+              ".f64": 8,
+            }.get(elem_ty, 1)
+            nbytes = (int(count_s) if count_s is not None else 1) * elem_bytes
+            if nbytes <= 0:
+              errors.append(f"{entry_name}: invalid .shared size {nbytes}: {body_ln}")
+            declared_shared[sym] = nbytes
         else:
           lm = _LABEL_RE.match(body_ln)
           if lm:
@@ -2076,6 +2970,9 @@ def ptx_check(ptx_source: str) -> list[str]:
       i += 1
     if depth != 0:
       errors.append(f"{entry_name}: unbalanced braces")
+    total_shared = sum(declared_shared.values())
+    if total_shared > _MAX_STATIC_SMEM_BYTES:
+      errors.append(f"{entry_name}: static shared memory {total_shared} exceeds {_MAX_STATIC_SMEM_BYTES} bytes")
 
     for inst in entry_insts:
       if not inst.endswith(";"):
