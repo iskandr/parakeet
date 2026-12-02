@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass, field
 
 from ..config import config
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
+from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from . import toolchain
 from .cfamily import CFamilyEmitter, defined_vars, owned_vars
@@ -135,8 +135,9 @@ class HostEmitter(CFamilyEmitter):
     out.append(f"{pad}{name}_d = ({ct}*){name}->data;")
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
-    if s.atomic == "add" and s.buf.type.elt.name in CUDA_ATOMIC_ADD_TYPES:
-      out.append(f"{pad}pk_atomic_add_{s.buf.type.elt.name}(&{self.data(s.buf)}[{self.expr(s.index)}], {value});")
+    from .monoid_reduce_gpu import emit_host_atomic_store
+
+    if emit_host_atomic_store(self, s, ct, value, out, pad):
       return
     super().atomic_store(s, ct, value, out, pad)
 

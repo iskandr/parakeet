@@ -1560,14 +1560,13 @@ PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   """Lower an :class:`~parakeet.syntax.ir.IndexScatter` (``ReduceByIndex``).
 
-  On CUDA targets, associative ``add`` scatters for native atomic element types
-  (32- and 64-bit floats and integers) lower directly to a single
-  parallel loop using hardware ``atomicAdd`` with zero scratch memory.
-  Otherwise, when ``s.parallel`` is True and ``s.op`` is associative with an
-  identity (``add``, ``mul``, ``min``, ``max``), small-to-medium destinations
-  (``<= PRIVATIZE_MAX``) run in parallel via thread-privatized partial buffers
-  combined into ``s.buf``. Larger or sequential scatters lower to a tight
-  sequential loop nest."""
+  On CUDA targets, associative scatters with supported GPU atomic ops
+  (``add``, ``min``, ``max``, ``mul`` on 32/64-bit floats/integers, and
+  bitwise ``and``/``or``/``xor``/``bitand``/``bitor``/``bitxor`` on 32/64-bit
+  integers) lower directly to a single parallel loop using hardware atomics /
+  ``atomicCAS`` loops with zero scratch memory. Order-dependent ``assign``
+  updates or unsupported ops/dtypes fall back cleanly to privatized or
+  sequential loops."""
   shape = tuple(lp.tmp(d, "sn") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
   dests = [u.buf for u in s.updates]
@@ -1582,16 +1581,25 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
       val = cast(cl.expr(u.value), elt)
       if not atomic and u.op != "assign":
         val = ops.prim(u.op, (Load(dst, pos), val), elt)
-      stores.append(Store(dst, pos, val, atomic="add" if atomic else None))
+      stores.append(Store(dst, pos, val, atomic=u.op if atomic else None))
     body.extend(stores if s.where is None else [If(cl.expr(s.where), stores, [])])
     body.append(ir.ReleaseScope(cl.scope(s.scope)))
     return body
+
+  def _cuda_atomic_supported(u: ir.ScatterUpdate) -> bool:
+    ename = u.buf.type.elt.name
+    if u.op in ("add", "min", "max", "mul"):
+      return ename in CUDA_ATOMIC_ADD_TYPES
+    if u.op in ("and", "or", "xor", "bitand", "bitor", "bitxor"):
+      return ename in ("int32", "uint32", "int64", "uint64")
+    return False
 
   if (
     target is not None
     and target.kind == "cuda"
     and _is_parallel(s)
-    and all(u.op == "add" and u.buf.type.elt.name in CUDA_ATOMIC_ADD_TYPES for u in s.updates)
+    and bool(s.updates)
+    and all(_cuda_atomic_supported(u) for u in s.updates)
   ):
     cl = Cloner()
     indices = tuple(cl.var(v) for v in s.index)

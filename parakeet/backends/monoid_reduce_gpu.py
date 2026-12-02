@@ -117,6 +117,62 @@ def emit_cuda_atomic_store(
   return False
 
 
+def emit_host_atomic_store(
+  em: CFamilyEmitter,
+  s: ir.Store,
+  ct: str,
+  value: str,
+  out: list[str],
+  pad: str,
+) -> bool:
+  """Emit a portable CPU host-fallback atomic store for ``s.atomic`` (for CModule host fallback)."""
+  op = canonical_atomic_op(s.atomic)
+  elt = s.buf.type.elt
+  ename = elt.name
+  if op is None:
+    return False
+  ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
+  if op == "add" and ename in CUDA_ATOMIC_ADD_TYPES:
+    out.append(f"{pad}pk_atomic_add_{ename}({ptr}, {value});")
+    return True
+  valid = (op in ("min", "max", "mul") and ename in CUDA_ATOMIC_CAS_TYPES) or (
+    op in ("bitand", "bitor", "bitxor") and ename in CUDA_ATOMIC_INT_TYPES
+  )
+  if not valid:
+    return False
+  is_32 = elt.itemsize == 4
+  bits_ty = "uint32_t" if is_32 else "uint64_t"
+  nbytes = 4 if is_32 else 8
+  v_old = ir.Var("pk_haold", elt)
+  v_rhs = ir.Var("pk_harhs", elt)
+  comb_e = em.expr(ir.Prim(op, (v_old, v_rhs), elt))
+  out.append(f"{pad}{{")
+  out.append(f"{pad}  {bits_ty}* pk_ap = ({bits_ty}*)({ptr});")
+  out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
+  out.append(f"{pad}  {bits_ty} pk_old_b, pk_new_b;")
+  out.append(f"{pad}  do {{")
+  out.append(f"{pad}    pk_old_b = *(volatile {bits_ty}*)pk_ap;")
+  out.append(f"{pad}    {ct} {v_old.name};")
+  out.append(f"{pad}    memcpy(&{v_old.name}, &pk_old_b, {nbytes});")
+  out.append(f"{pad}    {ct} pk_anew = ({ct})({comb_e});")
+  out.append(f"{pad}    memcpy(&pk_new_b, &pk_anew, {nbytes});")
+  out.append(f"{pad}    if (pk_new_b == pk_old_b) break;")
+  out.append("#if defined(_MSC_VER) && !defined(__clang__)")
+  if is_32:
+    out.append(
+      f"{pad}  }} while (_InterlockedCompareExchange((volatile long*)pk_ap, (long)pk_new_b, (long)pk_old_b) != (long)pk_old_b);"
+    )
+  else:
+    out.append(
+      f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)pk_ap, (__int64)pk_new_b, (__int64)pk_old_b) != (__int64)pk_old_b);"
+    )
+  out.append("#else")
+  out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(pk_ap, pk_old_b, pk_new_b));")
+  out.append("#endif")
+  out.append(f"{pad}}}")
+  return True
+
+
 def emit_cuda_atomic_cas_monoid(
   em: CFamilyEmitter,
   buf: ir.Var,
@@ -346,7 +402,7 @@ def generate_column_reduce_cuda_kernel_general(
       ct = em.ctype(st_t)
       av = ir.Var(f"acc_{fi}_{si}", st_t)
       sh = f"partial_{fi}_{si}"
-      if info.has_safe_identity and not has_unseeded:
+      if info.has_safe_identity:
         init_lit = _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
       else:
         init_lit = _c_zero_literal(em, st_t)
@@ -624,7 +680,7 @@ def generate_warp_reduce_cuda_kernel_general(
       for ci, st_t in enumerate(st_types):
         ct = em.ctype(st_t)
         av = ir.Var(f"pk_acc_{si}_{fi}_{ci}", st_t)
-        if info.has_safe_identity and not has_unseeded:
+        if info.has_safe_identity:
           init_lit = _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
         else:
           init_lit = _c_zero_literal(em, st_t)
@@ -936,7 +992,7 @@ def generate_warp_reduce_metal_kernel(
         av = ir.Var(f"pk_acc_{si}_{fi}_{ci}", st_t)
         init_lit = (
           _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
-          if info.has_safe_identity and not has_unseeded
+          if info.has_safe_identity
           else _c_zero_literal(em, st_t)
         )
         lines.append(f"  {ct} {av.name} = {init_lit};")

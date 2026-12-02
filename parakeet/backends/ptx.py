@@ -1906,7 +1906,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     f_regs: list[str] = []
     for st_t in st_types:
       r = em.new_reg(st_t)
-      if info.has_safe_identity and not has_unseeded:
+      if info.has_safe_identity:
         id_c = fold_identity(info.primitive_op, st_t)
         assert id_c is not None
         em.emit_const_into(r, id_c.value, st_t)
@@ -2286,7 +2286,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       f_regs: list[str] = []
       for st_t in st_types:
         ar = em.new_reg(st_t)
-        if info.has_safe_identity and not has_unseeded:
+        if info.has_safe_identity:
           id_c = fold_identity(info.primitive_op, st_t)
           assert id_c is not None
           em.emit_const_into(ar, id_c.value, st_t)

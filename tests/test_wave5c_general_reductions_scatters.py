@@ -1152,3 +1152,279 @@ def test_nanogpt_direct_ptx_coverage_preserved(monkeypatch):
     assert coverage >= 0.932, f"nanoGPT Direct PTX coverage regressed: {ptx_count}/{len(unique)} = {coverage:.3%}"
   finally:
     _reset_cuda_backend()
+
+
+@_SKIP_NON_POSIX
+def test_mixed_seeded_and_unseeded_warp_and_column_reduce(monkeypatch):
+  """Regression test for mixed seeded (mul) + unseeded (Welford) folds in one IndexReduce
+  at both K=21 (< warp width) and K=64 (> warp width) across CUDA C++, Direct PTX, and Metal."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from parakeet.backends.cuda import CudaDevice
+
+  _reset_cuda_backend()
+  try:
+    planner = CudaPlanner(CudaDevice.get(), _cuda_target())
+    rng = np.random.default_rng(2025)
+
+    for K, use_twos in ((21, True), (64, False)):
+      N = 8
+      x_np = (
+        np.full((N, K), 2.0, dtype=np.float32) if use_twos else rng.uniform(0.95, 1.05, size=(N, K)).astype(np.float32)
+      )
+      out_prod = np.zeros(N, dtype=np.float32)
+      out_mean = np.zeros(N, dtype=np.float32)
+      out_var = np.zeros(N, dtype=np.float32)
+
+      n_v, k_v = ir.Var("N", I), ir.Var("K", I)
+      x_b = ir.Var("x", BufType(Float32))
+      op_b = ir.Var("op", BufType(Float32))
+      om_b = ir.Var("om", BufType(Float32))
+      ov_b = ir.Var("ov", BufType(Float32))
+      ri, ki = ir.Var("i", I), ir.Var("k", I)
+      xv = ir.Var("xv", Float32)
+
+      pa, pb, p_res = ir.Var("pa", Float32), ir.Var("pb", Float32), ir.Var("p_res", Float32)
+      prod_f = ir.Fold(p_res, xv, pa, pb, [], ops.prim("mul", (pa, pb), Float32), init=ir.Const(1.0, Float32), op="mul")
+      wf_f, c_res, u_res, m2_res = _make_welford_fold(xv)
+      red = ir.IndexReduce(
+        (k_v,),
+        (ki,),
+        [ir.Assign(xv, ir.Load(x_b, iadd(imul(ri, k_v), ki)))],
+        [prod_f, wf_f],
+        ir.Scope("r"),
+        ir.Scope("fn"),
+      )
+      m_map = ir.IndexMap(
+        (n_v,),
+        (ri,),
+        [
+          red,
+          ir.Store(op_b, ri, p_res),
+          ir.Store(om_b, ri, u_res),
+          ir.Store(ov_b, ri, ops.prim("div", (m2_res, c_res), Float32)),
+        ],
+        ir.Scope("m"),
+        parallel=True,
+      )
+
+      # 1. CUDA C++ simulator + Direct PTX warp_reduce
+      wp = tiling.extract_warp_row_pipeline_plan(m_map, {}, _cuda_target())
+      assert wp is not None
+      loop = ir.ParLoop(n_v, ONE, ir.Var("ch", I), ir.Var("st", I), ir.Var("sp", I), [], ir.Scope("pl"), warp_reduce=wp)
+      plan = planner.generate(loop, [n_v, k_v, x_b, op_b, om_b, ov_b])
+      ptx = emit_ptx_kernel(plan)
+      assert ptx is not None and "shfl.sync.down.b32" in ptx
+      # Product accumulator must be initialized to 1.0 (0f3F800000), never 0.0!
+      assert "0f3F800000" in ptx
+      verify_ptx(ptx)
+
+      res = _run_sim_plan(
+        plan,
+        {n_v.name: N, k_v.name: K},
+        {x_b.name: x_np.ravel(), op_b.name: out_prod, om_b.name: out_mean, ov_b.name: out_var},
+        grid=N,
+      )
+      ref_prod = np.prod(x_np, axis=1)
+      if use_twos:
+        np.testing.assert_allclose(res[op_b.name], np.full(N, 2.0**K, dtype=np.float32), rtol=1e-5)
+      else:
+        np.testing.assert_allclose(res[op_b.name], ref_prod, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(res[om_b.name], x_np.mean(axis=1), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(res[ov_b.name], x_np.var(axis=1), rtol=1e-5, atol=1e-5)
+
+      # 2. Metal simdgroup codegen must also initialize product accumulator to 1.0, never 0
+      wp_m = tiling.extract_warp_row_pipeline_plan(m_map, {}, _metal_target())
+      assert wp_m is not None
+      loop_m = ir.ParLoop(
+        n_v, ONE, ir.Var("chm", I), ir.Var("stm", I), ir.Var("spm", I), [], ir.Scope("plm"), warp_reduce=wp_m
+      )
+      metal_kp = generate_warp_reduce_metal_kernel(
+        loop_m, [n_v, k_v, x_b, op_b, om_b, ov_b], MetalEmitter(), METAL_PRELUDE
+      )
+      assert metal_kp is not None
+      import re
+
+      assert re.search(r"float pk_acc_0_0_0_\d+ = (?:1(?:\.0f?)?|\(float\)1);", metal_kp.source), metal_kp.source
+      assert not re.search(r"float pk_acc_0_0_0_\d+ = \(float\)0;", metal_kp.source)
+
+    # 3. Also test mixed (mul, Welford) in column_reduce (CUDA C++ simulator + Direct PTX)
+    B, T, C = 3, 7, 8  # B*T = 21 (< 64 lanes/col -> tests empty column lanes too!)
+    xc = np.full((B, T, C), 2.0, dtype=np.float32)
+    b_v, t_v, c_v = ir.Var("B", I), ir.Var("T", I), ir.Var("C", I)
+    x_cb = ir.Var("xc", BufType(Float32))
+    op_cb, om_cb = ir.Var("opc", BufType(Float32)), ir.Var("omc", BufType(Float32))
+    bi, ti, ci = ir.Var("b", I), ir.Var("t", I), ir.Var("c", I)
+    xcv = ir.Var("xcv", Float32)
+    pa2, pb2, p_res2 = ir.Var("pa2", Float32), ir.Var("pb2", Float32), ir.Var("p_res2", Float32)
+    prod_f2 = ir.Fold(
+      p_res2, xcv, pa2, pb2, [], ops.prim("mul", (pa2, pb2), Float32), init=ir.Const(1.0, Float32), op="mul"
+    )
+    wf_f2, _c2, u_res2, _m2 = _make_welford_fold(xcv)
+    red_c = ir.IndexReduce(
+      (b_v, t_v),
+      (bi, ti),
+      [ir.Assign(xcv, ir.Load(x_cb, iadd(imul(iadd(imul(bi, t_v), ti), c_v), ci)))],
+      [prod_f2, wf_f2],
+      ir.Scope("rc"),
+      ir.Scope("fn"),
+    )
+    m_col = ir.IndexMap(
+      (c_v,),
+      (ci,),
+      [red_c, ir.Store(op_cb, ci, p_res2), ir.Store(om_cb, ci, u_res2)],
+      ir.Scope("mc"),
+      parallel=True,
+    )
+    cp = tiling._column_reduce_plan(m_col, target=_cuda_target())
+    assert cp is not None
+    loop_c = ir.ParLoop(
+      c_v, ONE, ir.Var("chc", I), ir.Var("stc", I), ir.Var("spc", I), [], ir.Scope("plc"), column_reduce=cp
+    )
+    plan_c = planner.generate(loop_c, [b_v, t_v, c_v, x_cb, op_cb, om_cb])
+    ptx_c = emit_ptx_kernel(plan_c)
+    assert ptx_c is not None and "0f3F800000" in ptx_c
+    verify_ptx(ptx_c)
+    res_c = _run_sim_plan(
+      plan_c,
+      {b_v.name: B, t_v.name: T, c_v.name: C},
+      {x_cb.name: xc.ravel(), op_cb.name: np.zeros(C, dtype=np.float32), om_cb.name: np.zeros(C, dtype=np.float32)},
+      grid=C,
+    )
+    np.testing.assert_allclose(res_c[op_cb.name], np.full(C, 2.0**21, dtype=np.float32), rtol=1e-5)
+    np.testing.assert_allclose(res_c[om_cb.name], np.full(C, 2.0, dtype=np.float32), rtol=1e-5)
+  finally:
+    _reset_cuda_backend()
+
+
+@_SKIP_NON_POSIX
+def test_lower_scatter_end_to_end_gpu_atomics_and_assign_fallback(monkeypatch):
+  """Verify lowering.lower_scatter emits GPU atomic Stores end-to-end from par.scatter_reduce
+  and IndexScatter IR with repeated destination indices, while assign falls back safely."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from parakeet.backends.cuda import CudaDevice
+
+  _reset_cuda_backend()
+  try:
+    rng = np.random.default_rng(77)
+    N, M = 512, 16
+    # Heavily repeated destination indices to stress concurrent atomic updates
+    idx = rng.integers(0, M, size=N, dtype=np.int64)
+    vals_f32 = rng.standard_normal(N).astype(np.float32)
+    vals_mul = rng.uniform(0.95, 1.05, size=N).astype(np.float32)
+    vals_i64 = rng.integers(-1000, 1000, size=N, dtype=np.int64)
+
+    # 1. End-to-end @par.jit par.scatter_reduce on CUDA simulator for max, min, mul
+    @par.jit
+    def sc_max_f32(bins, vals):
+      return par.scatter_reduce(16, bins, vals, op="max")
+
+    @par.jit
+    def sc_min_i64(bins, vals):
+      return par.scatter_reduce(16, bins, vals, op="min")
+
+    @par.jit
+    def sc_mul_f32(bins, vals):
+      return par.scatter_reduce(16, bins, vals, op="mul")
+
+    with par.options(backend="cuda", device_threshold=1, verify=True):
+      got_max = np.asarray(sc_max_f32(idx, vals_f32))
+      got_min = np.asarray(sc_min_i64(idx, vals_i64))
+      got_mul = np.asarray(sc_mul_f32(idx, vals_mul))
+
+    ref_max = np.full(M, -np.inf, dtype=np.float32)
+    np.maximum.at(ref_max, idx, vals_f32)
+    ref_min = np.full(M, np.iinfo(np.int64).max, dtype=np.int64)
+    np.minimum.at(ref_min, idx, vals_i64)
+    ref_mul = np.ones(M, dtype=np.float32)
+    np.multiply.at(ref_mul, idx, vals_mul)
+
+    np.testing.assert_allclose(got_max, ref_max, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(got_min, ref_min)
+    np.testing.assert_allclose(got_mul, ref_mul, rtol=1e-4, atol=1e-4)
+
+    # Verify the compiled CUDA plans genuinely used Store(..., atomic=op) AND emitted Direct PTX!
+    for fn_jit, a, b, exp_op, exp_ptx in (
+      (sc_max_f32, idx, vals_f32, "max", "atom.global.cas.b32"),
+      (sc_min_i64, idx, vals_i64, "min", "atom.global.min.s64"),
+      (sc_mul_f32, idx, vals_mul, "mul", "atom.global.cas.b32"),
+    ):
+      plans = _cuda_plans(fn_jit, a, b)
+      atomic_stores = [
+        st for p in plans for st in ir.walk_stmts(p.loop.body) if isinstance(st, ir.Store) and st.atomic == exp_op
+      ]
+      assert atomic_stores, f"expected Store(atomic={exp_op!r}) from lower_scatter for {fn_jit}"
+      ptx_texts = [emit_ptx_kernel(p) for p in plans]
+      assert any(t is not None and exp_ptx in t for t in ptx_texts)
+      for t in ptx_texts:
+        if t is not None:
+          verify_ptx(t)
+
+    # 2. Direct IndexScatter -> lower_scatter for bitwise bitand/bitor/bitxor on CUDA simulator + PTX
+    planner = CudaPlanner(CudaDevice.get(), _cuda_target())
+    for bit_op, init_val, ref_fn, exp_ptx in (
+      ("bitand", -1, np.bitwise_and, "atom.global.and.b64"),
+      ("bitor", 0, np.bitwise_or, "atom.global.or.b64"),
+      ("bitxor", 0, np.bitwise_xor, "atom.global.xor.b64"),
+    ):
+      idx_b = ir.Var("idx", BufType(Int64))
+      val_b = ir.Var("val", BufType(Int64))
+      out_b = ir.Var("out", BufType(Int64))
+      iv = ir.Var("i", I)
+      sc_stmt = ir.IndexScatter(
+        (ir.Const(N, I),),
+        (iv,),
+        [],
+        ir.Const(M, I),
+        ir.Load(idx_b, iv),
+        [ir.ScatterUpdate(out_b, ir.Load(val_b, iv), bit_op)],
+        ir.Scope("sc"),
+        parallel=True,
+      )
+      fn = ir.Function(f"sc_{bit_op}", [idx_b, val_b, out_b], [sc_stmt], [], ir.Scope("fn"))
+      schedule.schedule_ops(fn, SimpleNamespace(parallel=True, target=_cuda_target()))
+      lowering.lower(fn, target=_cuda_target())
+      verify(fn, f"after lower_scatter {bit_op}")
+
+      par_loops = [s for s in ir.walk_stmts(fn.body) if isinstance(s, ir.ParLoop)]
+      assert len(par_loops) == 1
+      stores = [s for s in ir.walk_stmts(par_loops[0].body) if isinstance(s, ir.Store)]
+      assert len(stores) == 1 and stores[0].atomic == bit_op
+
+      plan = planner.generate(par_loops[0], [idx_b, val_b, out_b])
+      ptx = emit_ptx_kernel(plan)
+      assert ptx is not None and exp_ptx in ptx
+      verify_ptx(ptx)
+
+      bit_vals = rng.integers(0, 1 << 24, size=N, dtype=np.int64)
+      init_arr = np.full(M, init_val, dtype=np.int64)
+      got = _run_sim_plan(plan, {}, {idx_b.name: idx, val_b.name: bit_vals, out_b.name: init_arr.copy()}, grid=N)[
+        out_b.name
+      ]
+      ref = init_arr.copy()
+      for b_idx, v in zip(idx, bit_vals, strict=True):
+        ref[b_idx] = ref_fn(ref[b_idx], v)
+      np.testing.assert_array_equal(got, ref)
+
+    # 3. Order-dependent op="assign" MUST NOT become a parallel atomic Store (no silent data race!)
+    idx_b = ir.Var("idx_a", BufType(Int64))
+    val_b = ir.Var("val_a", BufType(Float32))
+    out_b = ir.Var("out_a", BufType(Float32))
+    iv = ir.Var("ia", I)
+    sc_assign = ir.IndexScatter(
+      (ir.Const(N, I),),
+      (iv,),
+      [],
+      ir.Const(M, I),
+      ir.Load(idx_b, iv),
+      [ir.ScatterUpdate(out_b, ir.Load(val_b, iv), "assign")],
+      ir.Scope("sca"),
+      parallel=True,
+    )
+    fn_a = ir.Function("sc_assign", [idx_b, val_b, out_b], [sc_assign], [], ir.Scope("fn"))
+    schedule.schedule_ops(fn_a, SimpleNamespace(parallel=True, target=_cuda_target()))
+    lowering.lower(fn_a, target=_cuda_target())
+    verify(fn_a, "after lower_scatter assign")
+    assert not any(isinstance(s, ir.ParLoop) for s in ir.walk_stmts(fn_a.body))
+    assert not any(isinstance(s, ir.Store) and s.atomic is not None for s in ir.walk_stmts(fn_a.body))
+  finally:
+    _reset_cuda_backend()
