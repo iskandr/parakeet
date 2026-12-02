@@ -194,12 +194,23 @@ def moments(x):
 @jit
 def chained(x):
   m = np.sum(x) / len(x)
-  return np.sum((x - m) ** 2)  # needs the first result: cannot be fused with it
+  return np.sum((x - m) ** 2)  # fuses to single-pass parallel Welford monoid
 
 
 @jit
 def mixed(x):
-  return np.sum(x), np.max(x)  # fusing would cost the sum its vector loop
+  return np.sum(x), np.max(x)  # compatible associative siblings fuse into one pass
+
+
+@jit
+def chained_non_monoid(x):
+  m = np.sum(x) / len(x)
+  return np.sum(np.sin(x - m))  # depends on mean via non-rescalable sin: must stay 2 passes
+
+
+@jit
+def mismatched_domain(x):
+  return np.sum(x), np.max(x[1:])  # mismatched reduction domains: must stay 2 passes
 
 
 def n_loops(spec):
@@ -220,10 +231,16 @@ def test_sibling_reductions_share_a_loop():
 
 def test_reductions_that_must_not_be_fused_are_not():
   x = np.random.default_rng(8).random(1000)
+  # Algebraic 2-pass variance -> Welford and compatible (sum, max) siblings fuse to 1 loop
   np.testing.assert_allclose(chained(x), ((x - x.mean()) ** 2).sum())
-  assert n_loops(chained.specialize(x)) == 2
+  assert n_loops(chained.specialize(x)) == 1
   np.testing.assert_allclose(mixed(x), (x.sum(), x.max()))
-  assert n_loops(mixed.specialize(x)) == 2
+  assert n_loops(mixed.specialize(x)) == 1
+  # Genuinely non-fusible 2-pass reductions must remain 2 separate loops
+  np.testing.assert_allclose(chained_non_monoid(x), np.sin(x - x.mean()).sum())
+  assert n_loops(chained_non_monoid.specialize(x)) == 2
+  np.testing.assert_allclose(mismatched_domain(x), (x.sum(), x[1:].max()))
+  assert n_loops(mismatched_domain.specialize(x)) == 2
 
 
 @jit
