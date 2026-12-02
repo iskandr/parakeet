@@ -1230,7 +1230,10 @@ static int64_t pk_cu_compute_graph_deps(
                 seg->n_nodes < (PK_ANC_WORDS * 64) && !is_saturated;
 
   if (use_dag) {
+    uint64_t covered[PK_ANC_WORDS];
+    memset(covered, 0, sizeof(covered));
     for (int32_t j = seg->n_nodes - 1; j >= 0; --j) {
+      if (covered[j >> 6] & (UINT64_C(1) << (j & 63))) continue;
       pk_gnode* prev = &seg->nodes[j];
       int conflict = 0;
       if (has_errors && prev->has_errors && flag_ptr != 0 && flag_ptr == prev->last_flag_ptr) {
@@ -1253,6 +1256,10 @@ static int64_t pk_cu_compute_graph_deps(
       if (conflict) {
         if (!pk_cu_dep_push(deps_p, idx_p, &cap, &n_deps, stack_deps, stack_idx, prev->node, j)) {
           return -1;
+        }
+        covered[j >> 6] |= (UINT64_C(1) << (j & 63));
+        for (int w = 0; w < PK_ANC_WORDS; ++w) {
+          covered[w] |= prev->anc[w];
         }
       }
     }

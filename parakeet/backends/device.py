@@ -430,10 +430,14 @@ class BoundPins(list):
   def __init__(self, pinned, spec, arrays):
     super().__init__(pinned)
     self.arrays = tuple(da for da, _ in pinned)
-    self.graph_key = (
-      hash((id(spec), len(pinned), tuple((a.shape, a.strides) for a in arrays))) & 0xFFFFFFFFFFFFFFFF
-    ) or 1
+    self.base_key = (id(spec), len(pinned), tuple((a.shape, a.strides) for a in arrays))
+    self.graph_key = (hash(self.base_key) & 0xFFFFFFFFFFFFFFFF) or 1
     self.descriptor = None
+
+  def key_for(self, ctrl_scalars=()) -> int:
+    if not ctrl_scalars:
+      return self.graph_key
+    return (hash((self.base_key, ctrl_scalars)) & 0xFFFFFFFFFFFFFFFF) or 1
 
   def native_addresses(self):
     previous = self.descriptor
@@ -485,6 +489,7 @@ class DeviceBase:
     spec,
     arrays,
     pinned: list[tuple[DeviceArray, bool]] | None = None,
+    ctrl_scalars: tuple = (),
   ):
     token = _Token(spec)
     self._state.stack.append(token)

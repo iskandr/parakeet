@@ -1634,14 +1634,32 @@ class CudaDevice(DeviceBase):
       self._state.stack[-1].pending = exc
       return -1
 
-  def begin_call(self, spec, arrays, pinned=None):
+  @staticmethod
+  def _call_key(spec, arrays, pinned=None, ctrl_scalars=()) -> int:
+    if isinstance(pinned, BoundPins):
+      return pinned.key_for(ctrl_scalars)
+    key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
+    if ctrl_scalars:
+      key_sig = (key_sig, ctrl_scalars)
+    return (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
+
+  @property
+  def _last_call_key(self) -> int:
+    return getattr(self._state, "last_call_key", 0)
+
+  def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
     if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
       plans = [k.device for k in spec.module.kernels if k.device is not None]
       if any(p.compiled is None and "gemm_storage" in p.extra.get("tiled", {}) for p in plans):
         # The native dispatcher needs compiled descriptors on the first call too.
         # Prepare before pinning to keep the call stack intact on compiler errors.
         self.driver.compile_module(plans)
-    token = super().begin_call(spec, arrays, pinned)
+    token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
+    if len(self._state.stack) == 1 and (self._native is not None or self.simulated):
+      call_key = self._call_key(spec, arrays, pinned, ctrl_scalars)
+      self._state.last_call_key = call_key
+    else:
+      call_key = 0
     if self._native is not None and len(self._state.stack) == 1:
       descs = getattr(spec.module, "_cu_descs", None)
       if descs is None:
@@ -1675,11 +1693,6 @@ class CudaDevice(DeviceBase):
           int(err_infos.data.ptr),
           self._err_cap,
         )
-        if isinstance(pinned, BoundPins):
-          call_key = pinned.graph_key
-        else:
-          key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
-          call_key = (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1
         graph_enabled = 1 if (self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
         lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)

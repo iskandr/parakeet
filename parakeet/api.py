@@ -8,6 +8,7 @@ import functools
 import inspect
 import linecache
 import os
+import struct
 import threading
 import types as pytypes
 import warnings
@@ -385,7 +386,16 @@ class Specialization:
     io = self._io_type()
     fo = self._fo_type()
     eo = self._eo_type()
-    token = backend.begin_call(self, arrays, pinned)
+    ia_slots = mod.ctrl_ia_slots
+    fa_slots = mod.ctrl_fa_slots
+    if ia_slots or fa_slots:
+      ctrl_scalars = (
+        *(ia_c[i] for i in ia_slots),
+        *(struct.pack("<d", fa_c[i]) for i in fa_slots),
+      )
+    else:
+      ctrl_scalars = ()
+    token = backend.begin_call(self, arrays, pinned, ctrl_scalars)
     decoded = None
     try:
       status = mod.entry(ia_c, fa_c, io, fo, eo)
@@ -559,11 +569,11 @@ class Backend:
       planner.report_fallbacks(function.name)
     return module
 
-  def begin_call(self, spec: Specialization, arrays, pinned=None):
+  def begin_call(self, spec: Specialization, arrays, pinned=None, ctrl_scalars=()):
     dev = self._device
     if dev is None:
       return None
-    return dev.begin_call(spec, arrays, pinned)
+    return dev.begin_call(spec, arrays, pinned, ctrl_scalars)
 
   def end_call(self, token):
     if token is None:
