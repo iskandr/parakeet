@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -16,7 +16,7 @@
         <link rel="prev" href="../performance/">
       
       
-        <link rel="next" href="../gallery/">
+        <link rel="next" href="../porting/">
       
       
         
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -270,11 +266,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -513,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -590,62 +592,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -653,7 +599,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -773,10 +719,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#run-time-errors" class="md-nav__link">
+  <a href="#runtime-errors" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Run-time errors
+        Runtime errors
       
     </span>
   </a>
@@ -784,13 +730,52 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#debugging-toolkit" class="md-nav__link">
+  <a href="#debugging-inspection-workflow" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Debugging toolkit
+        Debugging &amp; inspection workflow
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Debugging &amp; inspection workflow">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-compare-against-uncompiled-python" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Compare against uncompiled Python
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-inspect-a-specialization-algebra-footprint-ir-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Inspect a specialization: algebra, footprint, IR &amp; code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-verify-ir-invariants-bisect-passes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Verify IR invariants &amp; bisect passes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -798,6 +783,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -840,7 +853,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -856,11 +869,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1218,7 +1287,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1504,10 +1573,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#run-time-errors" class="md-nav__link">
+  <a href="#runtime-errors" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Run-time errors
+        Runtime errors
       
     </span>
   </a>
@@ -1515,13 +1584,52 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#debugging-toolkit" class="md-nav__link">
+  <a href="#debugging-inspection-workflow" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Debugging toolkit
+        Debugging &amp; inspection workflow
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Debugging &amp; inspection workflow">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-compare-against-uncompiled-python" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Compare against uncompiled Python
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-inspect-a-specialization-algebra-footprint-ir-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Inspect a specialization: algebra, footprint, IR &amp; code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-verify-ir-invariants-bisect-passes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Verify IR invariants &amp; bisect passes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1594,13 +1702,13 @@
 
 
 <h1 id="errors-and-debugging">Errors and debugging<a class="headerlink" href="#errors-and-debugging" title="Permanent link">&para;</a></h1>
-<p>Parakeet fails loudly on unsupported Python features at compile time and raises
-standard Python exceptions with source locations at runtime. This page covers
-compile-time errors, runtime exceptions, and tools for inspecting compiled IR
-and generated code.</p>
+<p>Parakeet fails loudly on unsupported constructs at compile time and raises
+standard Python exceptions with source locations at runtime — even from inside
+parallel CPU loops and GPU kernels.</p>
 <h2 id="compile-time-errors">Compile-time errors<a class="headerlink" href="#compile-time-errors" title="Permanent link">&para;</a></h2>
-<p>Anything outside Parakeet's supported subset fails at specialization time as a
-subclass of <code>parakeet.CompileError</code>:</p>
+<p>Anything outside Parakeet's compiled subset raises a subclass of
+<code>parakeet.CompileError</code> with the exact source line, caret, and inlined call
+chain (also accessible programmatically via <code>err.location</code> and <code>err.call_chain</code>):</p>
 <table>
 <thead>
 <tr>
@@ -1611,20 +1719,22 @@ subclass of <code>parakeet.CompileError</code>:</p>
 <tbody>
 <tr>
 <td><code>UnsupportedError</code></td>
-<td>Python or NumPy feature outside the compiled subset</td>
+<td>Python, NumPy, or library feature outside the compiled subset</td>
 </tr>
 <tr>
 <td><code>TypeInferenceError</code> (also <code>TypeError</code>)</td>
-<td>Incompatible types or invalid argument signature</td>
+<td>Incompatible types across branches or invalid argument signature</td>
 </tr>
 <tr>
 <td><code>StaticValueError</code> (also <code>ValueError</code>)</td>
-<td>A compile-time constant (<code>axis</code>, <code>dtype</code>, <code>shape</code> length) is dynamic or invalid</td>
+<td>A compile-time parameter (<code>axis</code>, <code>dtype</code>, <code>shape</code> length, dict key) is dynamic or invalid</td>
+</tr>
+<tr>
+<td><code>BackendUnavailable</code></td>
+<td>Requested backend is unavailable or a loop violates the GPU target semantic hull</td>
 </tr>
 </tbody>
 </table>
-<p>Errors report the exact source line, caret, and inlined call chain
-(programmatically accessible via <code>err.location</code> and <code>err.call_chain</code>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>parakeet.errors.TypeInferenceError: indices must be a scalar, got str 'a'
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>  File "model.py", line 15, in helper
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    return v[k] * 2
@@ -1634,19 +1744,9 @@ subclass of <code>parakeet.CompileError</code>:</p>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    total += helper(x, "a")
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>             ^^^^^^^^^^^^^^
 </code></pre></div>
-<h2 id="run-time-errors">Run-time errors<a class="headerlink" href="#run-time-errors" title="Permanent link">&para;</a></h2>
-<p>Compiled code raises standard Python exceptions with the failing source line,
-even from inside parallel CPU loops and GPU kernels (freeing any temporary
-allocations first):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">third</span><span class="p">(</span><span class="n">x</span><span class="p">):</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>  <span class="k">return</span> <span class="n">x</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="n">third</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="mi">2</span><span class="p">))</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="c1"># IndexError: index 2 is out of bounds for axis 0 with size 2</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="c1">#   raised by compiled code at demo.py:5 (in third)</span>
-</code></pre></div>
+<h2 id="runtime-errors">Runtime errors<a class="headerlink" href="#runtime-errors" title="Permanent link">&para;</a></h2>
+<p>Compiled CPU and GPU code frees temporary buffers and raises normal Python
+exceptions pointing to the failing line:</p>
 <table>
 <thead>
 <tr>
@@ -1656,15 +1756,15 @@ allocations first):</p>
 </thead>
 <tbody>
 <tr>
-<td>Out-of-bounds index</td>
+<td>Out-of-bounds array index</td>
 <td><code>IndexError</code></td>
 </tr>
 <tr>
-<td>Broadcast mismatch, bad <code>reshape</code>, ragged <code>map</code> output, empty unseeded reduction, writing to a read-only array</td>
+<td>Broadcast mismatch, bad <code>reshape</code>, ragged <code>map</code> output, empty unseeded reduction, writing to read-only array</td>
 <td><code>ValueError</code></td>
 </tr>
 <tr>
-<td>Scalar <code>//</code>, <code>%</code>, or <code>/</code> by zero on Python numbers</td>
+<td>Scalar <code>/</code>, <code>//</code>, <code>%</code> by zero on Python numbers</td>
 <td><code>ZeroDivisionError</code></td>
 </tr>
 <tr>
@@ -1672,65 +1772,62 @@ allocations first):</p>
 <td><code>AssertionError</code></td>
 </tr>
 <tr>
-<td>Out of memory</td>
+<td>Allocation failure or unstreamable <code>vram_budget_bytes</code> overflow</td>
 <td><code>MemoryError</code></td>
 </tr>
 </tbody>
 </table>
-<p>NumPy <em>array</em> division matches NumPy: integer division by zero yields <code>0</code>, and
-float division by zero yields <code>inf</code> / <code>nan</code>.</p>
-<h2 id="debugging-toolkit">Debugging toolkit<a class="headerlink" href="#debugging-toolkit" title="Permanent link">&para;</a></h2>
-<table>
-<thead>
-<tr>
-<th>Tool</th>
-<th>What it does</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>f(x, _backend="python")</code></td>
-<td>Run the original Python function uncompiled to separate an algorithm bug from a compiler issue</td>
-</tr>
-<tr>
-<td><code>par.show_rewrite(f, *args)</code></td>
-<td>Report which algebraic laws fired and operator counts before/after optimization</td>
-</tr>
-<tr>
-<td><code>par.inspect_algebraic_properties(f, *args)</code></td>
-<td>Inspect inferred algebraic laws, exactness, axis roles, and counterexamples on any plain Python function without JIT compilation</td>
-</tr>
-<tr>
-<td><code>f.specialize(*args)</code></td>
-<td>Compile without running; returns a <a href="../api/"><code>Specialization</code></a> with <code>.operators</code>, <code>.ir</code>, <code>.source</code>, <code>.kernels</code>, <code>.signature</code></td>
-</tr>
-<tr>
-<td><code>f.inspect(*args)</code></td>
-<td>Print the lowered loop IR</td>
-</tr>
-<tr>
-<td><code>@par.jit(fusion=False)</code></td>
-<td>Disable fusion to isolate whether an issue is fusion-related</td>
-</tr>
-<tr>
-<td><code>par.config.print_ir = True</code> / <code>print_code = True</code></td>
-<td>Print lowered IR or generated C for every specialization (also <code>PARAKEET_PRINT_IR=1</code>)</td>
-</tr>
-<tr>
-<td><code>par.find_broken_transform(fn, inputs)</code></td>
-<td>Enable fusion, each middle-end pass, C optimization, threads, and GPU one at a time and report the first pass that diverges from Python (or <code>expected</code>)</td>
-</tr>
-<tr>
-<td><code>par.clear_cache()</code></td>
-<td>Delete disk-cached compiled modules (keyed by generated source + compiler, so never required for correctness)</td>
-</tr>
-</tbody>
-</table>
-<p>If you ever hit an <code>InternalError</code> or <code>CCompilerError</code>, the exception message
-includes the saved path to the generated source; please attach it to a GitHub
-issue.</p>
+<p><em>(NumPy array division matches NumPy: integer division by zero yields <code>0</code>, float
+division by zero yields <code>inf</code>/<code>nan</code>.)</em></p>
 <hr />
-<p><strong>See also:</strong> <a href="../language/">Python subset, types &amp; OOP</a> · <a href="../configuration/">Configuration reference</a> · <a href="../primitives/#inspecting-your-own-functions">Operators &amp; tiling (Compiler)</a> · <a href="../internals/">Compiler pipeline</a></p>
+<h2 id="debugging-inspection-workflow">Debugging &amp; inspection workflow<a class="headerlink" href="#debugging-inspection-workflow" title="Permanent link">&para;</a></h2>
+<h3 id="1-compare-against-uncompiled-python">1. Compare against uncompiled Python<a class="headerlink" href="#1-compare-against-uncompiled-python" title="Permanent link">&para;</a></h3>
+<p>Run any <code>@par.jit</code> function directly in CPython with <code>_backend="python"</code> to
+separate an algorithm bug from a compilation issue:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">expected</span> <span class="o">=</span> <span class="n">my_fn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">_backend</span><span class="o">=</span><span class="s2">"python"</span><span class="p">)</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">actual</span> <span class="o">=</span> <span class="n">my_fn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+</code></pre></div>
+<h3 id="2-inspect-a-specialization-algebra-footprint-ir-code">2. Inspect a specialization: algebra, footprint, IR &amp; code<a class="headerlink" href="#2-inspect-a-specialization-algebra-footprint-ir-code" title="Permanent link">&para;</a></h3>
+<p>Because types, layouts, memory footprints, and algebraic laws are all inferred
+per specialization, inspect them directly on <code>spec = my_fn.specialize(x, y)</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">my_fn</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">algebra</span><span class="p">)</span>             <span class="c1"># inferred algebraic laws &amp; AlgebraicGraph</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>  <span class="c1"># peak live input + intermediate buffer bytes</span>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">operators</span><span class="p">)</span>           <span class="c1"># Index* operator IR before middle-end passes</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>                  <span class="c1"># lowered loop IR after all passes</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">source</span><span class="p">)</span>              <span class="c1"># generated host C source</span>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">kernels</span><span class="p">)</span>             <span class="c1"># generated CUDA / Metal kernels (empty on CPU)</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="c1"># See which algebraic rewrites &amp; monoidal tiles triggered</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">show_rewrite</span><span class="p">(</span><span class="n">my_fn</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
+</code></pre></div>
+<p>Convenience standalone wrappers (which avoid compiling native C/CUDA code when
+you only want algebraic laws or an offline footprint estimate):
+<code>par.inspect_algebraic_properties(fn, x, y)</code> and
+<code>par.estimate_memory_footprint(fn, x, y)</code>.</p>
+<p>Set <code>PARAKEET_PRINT_OPERATORS=1</code>, <code>PARAKEET_PRINT_IR=1</code>, or
+<code>PARAKEET_PRINT_CODE=1</code> to dump IR or generated C globally.</p>
+<h3 id="3-verify-ir-invariants-bisect-passes">3. Verify IR invariants &amp; bisect passes<a class="headerlink" href="#3-verify-ir-invariants-bisect-passes" title="Permanent link">&para;</a></h3>
+<p><code>PARAKEET_VERIFY=1</code> (enabled by default via <code>par.config.verify = True</code>) runs
+<code>par.verify</code> before passes, after every middle-end pass, and after lowering.</p>
+<p>To isolate a suspicious optimization pass, disable individual passes with
+<code>par.options(skip_transforms=...)</code> or bisect automatically with
+<a href="../api/#parakeet.find_broken_transform"><code>par.find_broken_transform</code></a>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Temporarily skip specific middle-end passes (see parakeet.transforms.pipeline.names())</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">skip_transforms</span><span class="o">=</span><span class="p">(</span><span class="s2">"monoidal tiling"</span><span class="p">,</span> <span class="s2">"algebraic graph rewrites"</span><span class="p">)):</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">my_fn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
+<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="c1"># Automatically enable fusion, each pass, C optimization, threads, and GPU one by one</span>
+<a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="c1"># and report the first stage whose output diverges from Python (or `expected`)</span>
+<a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">find_broken_transform</span><span class="p">(</span><span class="n">my_fn</span><span class="p">,</span> <span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)))</span>
+</code></pre></div>
+<p>If you ever encounter an <code>InternalError</code> or <code>CCompilerError</code>, the error message
+includes the saved path to the generated source file — please attach it when
+opening a GitHub issue.</p>
+<hr />
+<p><strong>See also:</strong> <a href="../configuration/">Configuration reference</a> · <a href="../internals/">Compiler pipeline</a> · <a href="../rewrites/">Rewrite rules catalog</a></p>
 
 
 
@@ -1748,6 +1845,8 @@ issue.</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1783,13 +1882,13 @@ issue.</p>
         
         
           
-          <a href="../gallery/" class="md-footer__link md-footer__link--next" aria-label="Next: Kernel gallery">
+          <a href="../porting/" class="md-footer__link md-footer__link--next" aria-label="Next: Porting code to Parakeet">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Kernel gallery
+                Porting code to Parakeet
               </div>
             </div>
             <div class="md-footer__button md-icon">
@@ -1826,7 +1925,7 @@ issue.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

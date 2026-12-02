@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -755,7 +729,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -771,11 +745,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1133,7 +1163,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1390,10 +1420,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#behaviour-changes" class="md-nav__link">
+  <a href="#behavioral-differences" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Behaviour changes
+        Behavioral differences
       
     </span>
   </a>
@@ -1471,10 +1501,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#behaviour-changes" class="md-nav__link">
+  <a href="#behavioral-differences" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Behaviour changes
+        Behavioral differences
       
     </span>
   </a>
@@ -1550,92 +1580,69 @@
 
 
 <h1 id="migrating-from-parakeet-0x">Migrating from Parakeet 0.x<a class="headerlink" href="#migrating-from-parakeet-0x" title="Permanent link">&para;</a></h1>
-<p>Parakeet 1.x is a rewrite for Python 3.11+. The decorator and the operators keep
-their names, and most 0.x programs run after the usual Python 2 → 3 changes
-(<code>xrange</code> → <code>range</code>, <code>/</code> → <code>//</code> for integer division, <code>print(...)</code>).</p>
+<p>Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2. Core
+decorators (<code>@par.jit</code>), operators (<code>map</code>, <code>reduce</code>, <code>scan</code>, <code>allpairs</code>), and
+diagnostics retain their names, and most 0.x programs run after standard Python
+2 → 3 updates (<code>xrange</code> → <code>range</code>, <code>/</code> → <code>//</code> for integer division).</p>
 <table>
 <thead>
 <tr>
-<th>0.x</th>
-<th>1.x</th>
+<th>Parakeet 0.x</th>
+<th>Parakeet 1.x</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>Python 2.7, <code>dsltools</code>, <code>appdirs</code></td>
-<td>Python 3.11+, NumPy 2, nothing else</td>
+<td>Python 3.11+, NumPy 2, zero other hard dependencies</td>
 </tr>
 <tr>
 <td><code>config.backend = "openmp"</code></td>
-<td>still works; default is <code>"auto"</code>, which needs no OpenMP</td>
+<td>Still works; default <code>"auto"</code> needs no OpenMP</td>
 </tr>
 <tr>
 <td><code>"llvm"</code> backend</td>
-<td>removed</td>
+<td>Removed (replaced by host C, Metal, NVRTC, Direct PTX)</td>
 </tr>
 <tr>
 <td><code>"interp"</code> backend</td>
-<td><code>"python"</code> (runs the original function)</td>
+<td><code>"python"</code> (runs original function uncompiled)</td>
 </tr>
 <tr>
 <td><code>"cuda"</code> via PyCUDA + <code>nvcc</code></td>
-<td><code>"cuda"</code> via CuPy, no toolkit install; new <code>"metal"</code> backend</td>
+<td><code>"cuda"</code> via CuPy + zero-header NVRTC / Direct PTX / <code>cublasLt</code>; new <code>"metal"</code> backend</td>
 </tr>
 <tr>
-<td><code>f(x, _backend="c")</code></td>
-<td>unchanged; also <code>@jit(backend="c")</code></td>
-</tr>
-<tr>
-<td><code>@macro</code></td>
-<td>still there, with a different contract: the function gets the compiler and the compile-time <em>values</em> of its arguments instead of syntax nodes (this is how <code>map</code>, <code>reduce</code> and the NumPy functions are defined). <code>@typed_macro</code> and <code>@staged_macro</code> are gone; arguments such as <code>axis</code> are specialised automatically</td>
+<td><code>@macro</code>, <code>@typed_macro</code>, <code>@staged_macro</code></td>
+<td><code>@macro</code> receives <code>(elab, *compile_time_values)</code>; static params like <code>axis</code> specialize automatically</td>
 </tr>
 <tr>
 <td><code>parakeet.testing_helpers</code></td>
-<td><code>parakeet.testing</code> (the old name still imports)</td>
+<td><code>parakeet.testing</code></td>
 </tr>
 <tr>
-<td><code>config.opt_fusion</code>, <code>config.print_specialized_function</code>, <code>config.print_generated_code</code></td>
-<td>still accepted, as aliases of <code>fusion</code>, <code>print_ir</code> and <code>print_code</code>; the other <code>opt_*</code> flags are gone (see <a href="../configuration/">Configuration</a>)</td>
+<td><code>config.opt_fusion</code>, <code>print_specialized_function</code>, <code>print_generated_code</code>, <code>opt_verify</code>, <code>compiler_path</code></td>
+<td>Still accepted as aliases of <code>fusion</code>, <code>print_ir</code>, <code>print_code</code>, <code>verify</code>, <code>cc</code></td>
 </tr>
 <tr>
-<td><code>parakeet.prims.add</code>, <code>parakeet.ndtypes.Int64</code>, <code>Float64</code>, ...</td>
-<td>unchanged</td>
-</tr>
-<tr>
-<td>tuple parameters <code>def f((a, b))</code></td>
-<td>not valid Python 3; unpack in the body</td>
-</tr>
-<tr>
-<td><code>typed_repr(f, args)</code>, <code>specialize(f, args)</code>, <code>run_python_fn(f, args)</code></td>
-<td>unchanged (also <code>f.specialize(*args).ir</code>)</td>
-</tr>
-<tr>
-<td><code>find_broken_transform(fn, inputs, expected)</code></td>
-<td>unchanged in spirit: it switches fusion, tiling, the C optimizer and parallel loops on one at a time and names the first that changes the result</td>
-</tr>
-<tr>
-<td><code>parakeet.frontend</code>, <code>parakeet.syntax</code>, <code>parakeet.transforms</code>, <code>parakeet.lib</code></td>
-<td>the same packages, with new contents: the staged interpreter, the loop IR, and tiling / differentiation</td>
-</tr>
-<tr>
-<td><code>parakeet.rank</code>, <code>size</code>, <code>shape</code>, <code>erf</code>, <code>norm</code>, ...</td>
-<td>unchanged</td>
+<td><code>typed_repr</code>, <code>specialize</code>, <code>run_python_fn</code>, <code>find_broken_transform</code></td>
+<td>Still supported (plus <code>f.specialize(*args)</code>, <code>par.show_rewrite</code>, <code>par.inspect_algebraic_properties</code>)</td>
 </tr>
 </tbody>
 </table>
-<h2 id="behaviour-changes">Behaviour changes<a class="headerlink" href="#behaviour-changes" title="Permanent link">&para;</a></h2>
+<h2 id="behavioral-differences">Behavioral differences<a class="headerlink" href="#behavioral-differences" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Result types follow NumPy 2.</strong> In 0.x <code>bool + bool</code> gave an integer and
-  integer <code>power</code> gave a float; now both give what NumPy gives. Python scalars
-  no longer upcast <code>float32</code> arrays.</li>
-<li><strong>Bounds are checked</strong> by default. Programs that silently read out of bounds
-  under 0.x now raise <code>IndexError</code>.</li>
-<li><strong><code>np.array(x)</code> copies</strong>, <code>x += 1</code> updates in place, views alias: as in NumPy.</li>
-<li><strong>Globals are read at call time</strong> rather than captured at first compilation.</li>
-<li><code>parakeet.reduce</code> is parallel only for combiners known to be associative;
-  0.x assumed associativity for any function.</li>
-<li><code>imap(f, shape)</code> passes <code>f</code> a tuple whenever <code>shape</code> is a tuple, including
-  one-element tuples.</li>
+<li><strong>NumPy 2 (NEP 50) types:</strong> Python scalars no longer upcast <code>float32</code> arrays;
+  <code>bool + bool</code> and integer <code>**</code> match NumPy 2.</li>
+<li><strong>Bounds checking on by default:</strong> out-of-bounds accesses raise <code>IndexError</code>
+  (disable with <code>bounds_check=False</code>).</li>
+<li><strong>True NumPy views &amp; live globals:</strong> slicing aliases caller memory, in-place
+  updates mutate caller arrays, and globals are read on every call.</li>
+<li><strong>Proven-associativity reductions:</strong> <code>par.reduce</code> parallelizes only when
+  associativity is proven by algebraic property inference; non-associative
+  combiners run strictly left-to-right.</li>
+<li><strong><code>imap(f, shape)</code>:</strong> unpacks multi-axis coordinates when <code>f</code> accepts
+  <code>len(shape)</code> arguments, or passes a tuple when <code>f</code> takes a single argument.</li>
 </ul>
 
 
@@ -1654,6 +1661,8 @@ their names, and most 0.x programs run after the usual Python 2 → 3 changes
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1732,7 +1741,7 @@ their names, and most 0.x programs run after the usual Python 2 → 3 changes
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

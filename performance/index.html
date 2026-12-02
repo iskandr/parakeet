@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -270,11 +266,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -513,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -590,62 +592,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -653,7 +599,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -734,10 +680,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#where-parakeet-wins-vs-where-it-doesnt" class="md-nav__link">
+  <a href="#where-parakeet-excels-vs-where-to-watch-out" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Where Parakeet wins vs. where it doesn't
+        Where Parakeet excels vs. where to watch out
       
     </span>
   </a>
@@ -778,10 +724,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#practical-tuning-checklist" class="md-nav__link">
+  <a href="#tuning-checklist" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Practical tuning checklist
+        Tuning checklist
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#inspecting-performance-memory-footprint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inspecting performance &amp; memory footprint
       
     </span>
   </a>
@@ -812,6 +769,34 @@
     
   
     Errors & debugging
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
   
 
     
@@ -862,7 +847,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -878,11 +863,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1240,7 +1281,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1515,10 +1556,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#where-parakeet-wins-vs-where-it-doesnt" class="md-nav__link">
+  <a href="#where-parakeet-excels-vs-where-to-watch-out" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Where Parakeet wins vs. where it doesn't
+        Where Parakeet excels vs. where to watch out
       
     </span>
   </a>
@@ -1559,10 +1600,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#practical-tuning-checklist" class="md-nav__link">
+  <a href="#tuning-checklist" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Practical tuning checklist
+        Tuning checklist
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#inspecting-performance-memory-footprint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inspecting performance &amp; memory footprint
       
     </span>
   </a>
@@ -1642,33 +1694,33 @@
 <p class="admonition-title">Cross-library benchmarks</p>
 <p>For head-to-head comparisons against PyTorch, <code>torch.compile</code>, JAX, Numba,
 CuPy, Faiss, PyKeOps, XGBoost, LightGBM, RDKit, Biopython, <code>parasail</code>,
-<code>rapidfuzz</code>, and <code>edlib</code>, see the <a href="../release-benchmarks/">v1.31.2 A100 and 32-core CPU results</a>.
-Results from earlier hardware are in the <a href="../benchmarks-archive/">benchmark archive</a>.</p>
+<code>rapidfuzz</code>, and <code>edlib</code>, see the <a href="../release-benchmarks/">release benchmarks</a>.
+Earlier hardware baselines live in the <a href="../benchmarks-archive/">benchmark archive</a>.</p>
 </div>
-<h2 id="where-parakeet-wins-vs-where-it-doesnt">Where Parakeet wins vs. where it doesn't<a class="headerlink" href="#where-parakeet-wins-vs-where-it-doesnt" title="Permanent link">&para;</a></h2>
+<h2 id="where-parakeet-excels-vs-where-to-watch-out">Where Parakeet excels vs. where to watch out<a class="headerlink" href="#where-parakeet-excels-vs-where-to-watch-out" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
 <th>Parakeet excels at</th>
-<th>Specialist libraries still lead on</th>
+<th>Where overhead can dominate</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Multi-step array expressions (eliminates temporaries, single pass over RAM)</td>
-<td>Large standalone GPU GEMMs (use cuBLAS; on CPU, Parakeet already calls NumPy's BLAS)</td>
-</tr>
-<tr>
-<td>Pairwise kernels, attention, cross-entropy, 1-NN (<code>O(N²)</code> buffers tiled away)</td>
-<td>Single-threaded transcendentals (<code>np.tanh</code>, <code>np.exp</code>: NumPy uses SIMD; Parakeet wins once multi-core kicks in)</td>
-</tr>
-<tr>
-<td>Algorithms that would otherwise need a Python loop (stencils, Julia set, DP, bit-parallel bio kernels)</td>
+<td>Multi-step array expressions (eliminates temporaries, single pass over DRAM)</td>
 <td>Tiny inputs (~10–100 elements), where native call marshalling outweighs work</td>
 </tr>
 <tr>
-<td>Multi-core CPU scaling &amp; GIL-free concurrency</td>
-<td>Memory-bound GPU loops that copy host arrays back and forth on every call (use <code>par.to_device</code>)</td>
+<td>Pairwise search, attention, Cut Cross-Entropy, RBF (<code>O(N²)</code> buffers tiled away)</td>
+<td>Unpinned GPU calls that copy host NumPy arrays on every invocation (use <code>par.to_device</code> or zero-copy PyTorch CUDA tensors)</td>
+</tr>
+<tr>
+<td>Custom loops, stencils, DP wavefronts, bit-parallel bio &amp; tabular pipelines</td>
+<td>Single-threaded scalar transcendentals (<code>np.exp</code>, <code>np.tanh</code>: NumPy uses SIMD; Parakeet wins once multi-core or fusion kicks in)</td>
+</tr>
+<tr>
+<td>Deep homogeneous models (repeated blocks outline into <code>CallSub</code> for <code>O(1)</code> compile time)</td>
+<td>Unfused Python loops calling <code>@par.jit</code> per iteration instead of putting the loop inside <code>@par.jit</code></td>
 </tr>
 </tbody>
 </table>
@@ -1825,7 +1877,7 @@ include transfers for host-array arguments.
 <h2 id="tiling">Cache and register tiling<a class="headerlink" href="#tiling" title="Permanent link">&para;</a></h2>
 <p>Any 2D+ map wrapping a reduction (<code>a @ b</code>, <code>allpairs</code>, <code>einsum</code>, tropical
 products) sweeps through the second operand on every row if run naively,
-thrashing L1/L2 cache. Parakeet automatically tiles the inner dimension to fit
+thrashing L1/L2 cache. Parakeet tiles the inner dimension to fit
 <code>config.tile_bytes</code> (default half of per-core L2) and jams <code>2×4</code> register
 micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).</p>
 <p>For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured the best of five warmed calls. Parakeet used <code>blas=False</code> for both schedules.</p>
@@ -1860,33 +1912,53 @@ micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).</p>
 <!-- end CPU tiling -->
 
 <p>Disable tiling with <code>@par.jit(tiling=False)</code> or <code>par.config.tiling = False</code>. On
-CPU, standalone float <code>a @ b</code> calls NumPy's BLAS directly by default
-(<code>config.blas = True</code>).</p>
-<h2 id="practical-tuning-checklist">Practical tuning checklist<a class="headerlink" href="#practical-tuning-checklist" title="Permanent link">&para;</a></h2>
+CPU, standalone float <code>a @ b</code> calls NumPy's BLAS by default (<code>config.blas = True</code>).</p>
+<hr />
+<h2 id="tuning-checklist">Tuning checklist<a class="headerlink" href="#tuning-checklist" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Keep arrays contiguous:</strong> <a href="../internals/#1-specialization">specializations</a>
-  track C-contiguity; unit-stride arrays vectorize cleanly on CPU and coalesce
-  on GPU.</li>
-<li><strong>Keep GPU arrays resident:</strong> wrap repeated GPU inputs with
-  <a href="../backends/#device-residency-and-data-movement"><code>par.to_device</code></a> so you do
-  not pay host-to-device transfers on every call.</li>
-<li><strong>Use <code>float32</code> on Apple Metal:</strong> Metal has no hardware <code>float64</code> and falls
-  back to CPU for double-precision loops.</li>
-<li><strong>Enable Tensor Cores on NVIDIA <code>sm_80+</code>:</strong> set <code>par.config.tensor_cores = True</code>
-  (or <code>PARAKEET_TENSOR_CORES=1</code>) for TF32 WMMA matmuls and training steps.</li>
-<li><strong>Prefer expressions / operators over raw <code>for</code> loops:</strong> NumPy expressions,
-  comprehensions, <a href="../operators/#map"><code>par.map</code></a>,
-  <a href="../operators/#fold"><code>par.fold</code></a>, and
-  <a href="../operators/#scatter_add"><code>par.scatter_add</code></a> parallelize automatically;
-  arbitrary sequential <code>for</code> loops do not (except recognized
-  <a href="../algebra/#chunkwise-state-space-duality">chunkwise affine/bilinear recurrences</a>
-  and canonical <code>out[idx[i]] += v</code> <a href="../primitives/#scatter">scatter accumulations</a>).</li>
-<li><strong>Inline across helpers:</strong> put the outer workflow inside one <code>@par.jit</code>
-  function so fusion crosses helper boundaries automatically.</li>
-<li><strong>Drop checks when verified:</strong> <code>@par.jit(bounds_check=False)</code> eliminates
-  bounds checks in tight indexed loops; <code>par.config.fast_math = True</code> enables
+<li><strong>Keep GPU arrays resident:</strong> stage repeated inputs with
+  <a href="../backends/#device-residency-and-data-movement"><code>par.to_device</code></a> (or pass
+  PyTorch CUDA tensors directly to <code>par.jit(model)</code> / <code>@par.torch_op</code>).
+  Resident calls automatically capture and replay <strong>Concurrent CUDA Graph DAGs</strong>.</li>
+<li><strong>Leverage repeated-block outlining for deep models:</strong> stacked homogeneous
+  layers (such as <code>L</code>-layer Transformers or ResNets) outline automatically into
+  shared <code>CallSub</code> sub-functions before optimization, keeping middle-end passes,
+  lowering, and native C/CUDA compile times <strong>$O(1)$ in model depth <code>L</code></strong>.</li>
+<li><strong>Enable Tensor Cores &amp; half precision on NVIDIA <code>sm_80+</code>:</strong> set
+  <code>par.config.tensor_cores = True</code> (or <code>PARAKEET_TENSOR_CORES=1</code>) for TF32 WMMA
+  fused contractions, and pass <code>float16</code>/<code>bfloat16</code> inputs to engage <code>cublasLt</code>
+  with float32 accumulation.</li>
+<li><strong>Set a VRAM budget for out-of-core workloads:</strong> configure
+  <code>par.config.vram_budget_bytes</code> to automatically stream large maps, associative
+  reductions, and scans in bounded chunks (see
+  <a href="../backends/#vram-budget-streaming">VRAM footprint &amp; streaming</a>).</li>
+<li><strong>Keep arrays C-contiguous:</strong> specializations track contiguity; unit-stride
+  arrays vectorize cleanly on CPU and coalesce on GPU.</li>
+<li><strong>Compile the outer workflow:</strong> put helper calls and training steps inside a
+  single <code>@par.jit</code> function so fusion, algebraic rewrites, and CUDA Graph
+  capture span the whole step.</li>
+<li><strong>Drop runtime checks once verified:</strong> <code>@par.jit(bounds_check=False)</code> removes
+  bounds checks in tight loops; <code>par.config.fast_math = True</code> enables
   <code>-ffast-math</code> when exact IEEE rounding is not required.</li>
 </ul>
+<h2 id="inspecting-performance-memory-footprint">Inspecting performance &amp; memory footprint<a class="headerlink" href="#inspecting-performance-memory-footprint" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="c1"># 1. Inspect hardware profile used by the tile &amp; schedule planner</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">target_profile</span><span class="p">())</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="c1"># 2. Estimate peak live input + intermediate buffer bytes &amp; inspect inferred algebra</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">my_fn</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">_backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">algebra</span><span class="p">)</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="c1"># 3. Verify which algebraic rewrites &amp; monoidal tiles triggered</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">show_rewrite</span><span class="p">(</span><span class="n">my_fn</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="c1"># 4. Inspect lowered loops and generated CUDA/Metal kernels</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">kernels</span><span class="p">)</span>
+</code></pre></div>
 
 
 
@@ -1904,6 +1976,8 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS directly by default
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1922,7 +1996,7 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS directly by default
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../backends/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Backends &amp; GPUs">
+          <a href="../backends/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Backends, GPUs &amp; VRAM streaming">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1932,7 +2006,7 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS directly by default
                 Previous
               </span>
               <div class="md-ellipsis">
-                Backends & GPUs
+                Backends, GPUs & VRAM streaming
               </div>
             </div>
           </a>
@@ -1982,7 +2056,7 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS directly by default
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

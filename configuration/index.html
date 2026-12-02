@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -755,7 +729,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -771,11 +745,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1133,7 +1163,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1311,6 +1341,24 @@
         
       
       
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
       <a href="./" class="md-nav__link md-nav__link--active">
         
   
@@ -1327,6 +1375,47 @@
   
 
       </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#parakeetconfig-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        parakeet.config fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#runtime-cuda-environment-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Runtime &amp; CUDA environment variables
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
       
     </li>
   
@@ -1416,6 +1505,36 @@
     
   
   
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#parakeetconfig-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        parakeet.config fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#runtime-cuda-environment-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Runtime &amp; CUDA environment variables
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
 </nav>
                   </div>
                 </div>
@@ -1483,10 +1602,11 @@
 
 
 <h1 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h1>
-<p>Settings live on <code>parakeet.config</code>. Change them process-wide via assignment,
-temporarily with <code>with parakeet.options(...):</code>, per function with <code>@par.jit(...)</code>,
-or before import via <code>PARAKEET_*</code> environment variables. Misspelled attribute
-names raise <code>AttributeError</code> listing valid settings.</p>
+<p>Settings live on <code>parakeet.config</code>. Override them process-wide via attribute
+assignment, temporarily via <code>with parakeet.options(...):</code>, per function via
+<code>@par.jit(...)</code>, or before import via <code>PARAKEET_*</code> environment variables.
+Misspelled attribute names raise <code>AttributeError</code> listing every valid setting.</p>
+<h2 id="parakeetconfig-fields"><code>parakeet.config</code> fields<a class="headerlink" href="#parakeetconfig-fields" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
@@ -1501,7 +1621,7 @@ names raise <code>AttributeError</code> listing valid settings.</p>
 <td><code>backend</code></td>
 <td><code>"auto"</code></td>
 <td><code>PARAKEET_BACKEND</code></td>
-<td>Execution backend (<code>"auto"</code>, <code>"c"</code>, <code>"threads"</code>, <code>"openmp"</code>, <code>"gcd"</code>, <code>"metal"</code>, <code>"cuda"</code>, <code>"gpu"</code>, <code>"python"</code>; see <a href="../backends/">Backends</a>)</td>
+<td>Execution backend (<code>"auto"</code>, <code>"c"</code>, <code>"multicore"</code>, <code>"threads"</code>, <code>"openmp"</code>, <code>"gcd"</code>, <code>"metal"</code>, <code>"mps"</code>, <code>"cuda"</code>, <code>"gpu"</code>, <code>"python"</code>)</td>
 </tr>
 <tr>
 <td><code>bounds_check</code></td>
@@ -1519,31 +1639,31 @@ names raise <code>AttributeError</code> listing valid settings.</p>
 <td><code>tiling</code></td>
 <td><code>True</code></td>
 <td><code>PARAKEET_TILING</code></td>
-<td>Tile matmul-shaped loops for cache/SRAM locality (see <a href="../performance/#tiling">Performance</a>)</td>
+<td>Tile matmul-shaped loops for cache/SRAM locality (<a href="../performance/#tiling">Performance</a>)</td>
 </tr>
 <tr>
 <td><code>tile_bytes</code></td>
 <td>half of L2</td>
 <td><code>PARAKEET_TILE_BYTES</code></td>
-<td>Target operand bytes per CPU tile</td>
+<td>Target operand bytes per CPU tile (<code>≥ 1024</code>)</td>
 </tr>
 <tr>
-<td><code>shape_specialization</code></td>
-<td><code>True</code></td>
-<td><code>PARAKEET_SHAPE_SPECIALIZATION</code></td>
-<td>Specialize tiled/GPU schedules on finite power-of-2 shape buckets and divisibility</td>
+<td><code>vram_budget_bytes</code></td>
+<td><code>0</code> (unbounded)</td>
+<td><code>PARAKEET_VRAM_BUDGET_BYTES</code></td>
+<td>Working-set memory ceiling in bytes; automatically streams algebraically streamable maps, associative reductions, and scans in bounded chunks and raises <code>MemoryError</code> on unstreamable overflows (<a href="../backends/#vram-budget-streaming">VRAM streaming</a>)</td>
 </tr>
 <tr>
 <td><code>skip_transforms</code></td>
 <td><code>()</code></td>
 <td><code>PARAKEET_SKIP_TRANSFORMS</code></td>
-<td>Middle-end passes to omit (comma-separated in env; see <code>parakeet.transforms.pipeline.names()</code>: <code>"dead code"</code>, <code>"normalize"</code>, <code>"vertical fusion"</code>, <code>"filter fusion"</code>, <code>"sibling fusion"</code>, <code>"contraction reassociation"</code>, <code>"monoidal tiling"</code>, <code>"row pipeline fusion"</code>, <code>"chunkwise scan"</code>, <code>"pairwise fold tiling"</code>, <code>"reduction interchange"</code>, <code>"tiling"</code>)</td>
+<td>Middle-end passes to omit (comma-separated in env; inspect live names via <code>parakeet.transforms.pipeline.names()</code>, plus <code>"block outlining"</code>)</td>
 </tr>
 <tr>
 <td><code>blas</code></td>
 <td><code>True</code></td>
 <td><code>PARAKEET_BLAS</code></td>
-<td>Call NumPy's BLAS for standalone CPU float <code>a @ b</code> (on Windows, <code>PARAKEET_BLAS=force</code> opts in)</td>
+<td>Call NumPy's BLAS for eligible CPU float matrix products (on Windows, <code>PARAKEET_BLAS=force</code> opts in)</td>
 </tr>
 <tr>
 <td><code>num_threads</code></td>
@@ -1573,19 +1693,25 @@ names raise <code>AttributeError</code> listing valid settings.</p>
 <td><code>device_fallback</code></td>
 <td><code>"error"</code></td>
 <td><code>PARAKEET_DEVICE_FALLBACK</code></td>
-<td>Action when a loop violates the requested GPU target's semantic hull: <code>"error"</code> (fail fast at compile time), <code>"warn"</code> (CPU fallback + <code>FallbackWarning</code>), or <code>"silent"</code> (CPU fallback)</td>
+<td>Action on GPU semantic-hull violation: <code>"error"</code> (fail fast at compile time), <code>"warn"</code> (CPU fallback + <code>FallbackWarning</code>), or <code>"silent"</code></td>
 </tr>
 <tr>
 <td><code>tensor_cores</code></td>
 <td><code>False</code></td>
 <td><code>PARAKEET_TENSOR_CORES</code></td>
-<td>Enable TF32 Tensor Cores (inline PTX <code>mma.sync</code>) on CUDA <code>sm_80+</code> (Metal FP32 <code>simdgroup_matrix</code> is exact IEEE FP32 and always enabled)</td>
+<td>Enable TF32 Tensor Cores (inline PTX <code>mma.sync</code>) on CUDA <code>sm_80+</code> (Metal FP32 <code>simdgroup_matrix</code> is IEEE FP32 and enabled automatically)</td>
 </tr>
 <tr>
 <td><code>cuda_compiler</code></td>
 <td><code>"nvrtc"</code></td>
-<td><code>PARAKEET_CUDA_COMPILER</code></td>
-<td>CUDA kernel compiler: <code>"nvrtc"</code> (default, zero-header NVRTC + CUBIN cache), <code>"ptx"</code> (direct PTX 7.8 + NVRTC fallback), or <code>"nvcc"</code> (<code>nvcc --cubin -O3</code>)</td>
+<td><code>PARAKEET_CUDA_COMPILER</code> (or <code>PARAKEET_CUDA_PTX=1</code>)</td>
+<td>CUDA kernel compiler: <code>"nvrtc"</code> (default, zero-header NVRTC + CUBIN cache), <code>"ptx"</code> (Direct PTX 7.8 + NVRTC fallback), or <code>"nvcc"</code> (<code>nvcc --cubin -O3</code>)</td>
+</tr>
+<tr>
+<td><code>shape_specialization</code></td>
+<td><code>True</code></td>
+<td><code>PARAKEET_SHAPE_SPECIALIZATION</code></td>
+<td>Specialize tiled/GPU schedules on finite power-of-2 shape buckets and divisibility</td>
 </tr>
 <tr>
 <td><code>cc</code></td>
@@ -1615,7 +1741,7 @@ names raise <code>AttributeError</code> listing valid settings.</p>
 <td><code>cache_dir</code></td>
 <td>per-user cache</td>
 <td><code>PARAKEET_CACHE_DIR</code></td>
-<td>Directory for cached compiled modules</td>
+<td>Directory for cached compiled binaries and CUBINs</td>
 </tr>
 <tr>
 <td><code>print_operators</code></td>
@@ -1639,15 +1765,45 @@ names raise <code>AttributeError</code> listing valid settings.</p>
 <td><code>verify</code></td>
 <td><code>True</code></td>
 <td><code>PARAKEET_VERIFY</code></td>
-<td>Run <code>parakeet.verify</code> before passes, after each pass, and after lowering (0.x alias: <code>opt_verify</code>)</td>
+<td>Run <code>parakeet.verify</code> before passes, after every pass, and after lowering (0.x alias: <code>opt_verify</code>)</td>
 </tr>
 </tbody>
 </table>
-<p><code>PARAKEET_CUDA_SIMULATE=1</code> routes <code>backend="cuda"</code> through the CPU simulator
-(see <a href="../backends/#nvidia-gpus-cuda">Backends</a>).</p>
+<h2 id="runtime-cuda-environment-variables">Runtime &amp; CUDA environment variables<a class="headerlink" href="#runtime-cuda-environment-variables" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Environment variable</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PARAKEET_CUDA_GRAPHS</code></td>
+<td><code>"1"</code></td>
+<td>Enable CUDA Graph capture &amp; replay on resident CUDA calls</td>
+</tr>
+<tr>
+<td><code>PARAKEET_CUDA_GRAPH_DAG</code></td>
+<td><code>"1"</code></td>
+<td>Schedule concurrent CUDA Graph DAGs via buffer-level RAW/WAR/WAW hazard analysis (<code>0</code> forces strictly linear edges)</td>
+</tr>
+<tr>
+<td><code>PARAKEET_CUDA_SIMULATE</code></td>
+<td><code>"0"</code></td>
+<td>Route <code>backend="cuda"</code> through the host C++ CPU simulator for CI without an NVIDIA GPU</td>
+</tr>
+<tr>
+<td><code>PARAKEET_TEST_BACKENDS</code></td>
+<td>auto</td>
+<td>Comma-separated backend filter used by <code>parakeet.testing</code></td>
+</tr>
+</tbody>
+</table>
 <p>Default cache locations: <code>~/Library/Caches/parakeet</code> (macOS),
 <code>$XDG_CACHE_HOME/parakeet</code> or <code>~/.cache/parakeet</code> (Linux),
-<code>%LOCALAPPDATA%\parakeet\Cache</code> (Windows).</p>
+<code>%LOCALAPPDATA%\parakeet\Cache</code> (Windows). Clear anytime with <code>par.clear_cache()</code>.</p>
 
 
 
@@ -1665,6 +1821,8 @@ names raise <code>AttributeError</code> listing valid settings.</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1743,7 +1901,7 @@ names raise <code>AttributeError</code> listing valid settings.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

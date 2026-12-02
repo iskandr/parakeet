@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -755,7 +729,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -771,11 +745,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1218,7 +1248,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1595,44 +1625,45 @@
 
 <h1 id="design-boundaries-and-history">Design, boundaries, and history<a class="headerlink" href="#design-boundaries-and-history" title="Permanent link">&para;</a></h1>
 <h2 id="why-parakeet-is-built-this-way">Why Parakeet is built this way<a class="headerlink" href="#why-parakeet-is-built-this-way" title="Permanent link">&para;</a></h2>
-<p>Numerical Python sits between two worlds. <strong>NumPy</strong> gives concise, readable
-code and fast C/Fortran kernels for individual operations, but composing
-expressions allocates temporary arrays and sweeps DRAM on every step, and any
-algorithm that does not fit a built-in ufunc falls back to slow CPython loops.
-<strong>C/CUDA compilers</strong> generate fast scalar loops, but once array code is
-flattened into imperative <code>for</code>-loops, high-level structure (independence,
-associativity, data reuse) is lost and must be painfully recovered by
-dependence analysis.</p>
+<p>Numerical Python sits between two worlds. <strong>NumPy</strong> gives concise code and fast
+kernels for individual calls, but composing expressions allocates temporary
+arrays and sweeps DRAM on every step, and anything outside built-in ufuncs falls
+back to slow CPython loops. <strong>C/CUDA compilers</strong> emit fast scalar loops, but
+once array expressions are flattened into imperative <code>for</code> loops, high-level
+mathematical structure (independence, associativity, distributivity, reuse) is
+lost and must be painfully recovered by dependence analysis.</p>
 <p>Parakeet bridges that gap with one guiding idea: <strong>keep array programs in
-algebraic operator form (data-parallel "adverbs" such as map, reduce, and scan
-over explicit index spaces) all the way through optimization.</strong> That single
-design choice unifies the core principles of the compiler:</p>
+algebraic operator form (<code>Index*</code> primitives + <code>AlgebraicGraph</code>) all the way
+through optimization and differentiation.</strong></p>
 <ol>
-<li><strong>Specialize on types, values, and shape buckets at call time.</strong> Python
+<li><strong>Specialize on types, layouts, and shape buckets at call time.</strong> Python
    functions act as templates specialized on argument dtypes, array ranks,
-   layouts, and container structure. Compile-time parameters (<code>axis=</code>, tuple
-   length, size-1 broadcast dimensions) specialize automatically, and tiled GPU
-   schedules propagate power-of-2 shape buckets and divisibility so aligned
-   sizes share one branchless binary.</li>
-<li><strong>Normalize everything into coordinate-driven primitives.</strong> NumPy
-   expressions, comprehensions, matrix products, <code>einsum</code>, and <code>par.*</code> calls
+   layouts, and container schemas. Static parameters (<code>axis=</code>, tuple length,
+   size-1 broadcast axes) specialize automatically, while finite power-of-2
+   shape buckets let aligned dimensions share one branchless tiled binary.</li>
+<li><strong>Normalize everything into coordinate-driven <code>Index*</code> primitives.</strong> NumPy,
+   comprehensions, PyTorch <code>nn.Module</code>s, pandas <code>DataFrame</code>s, and <code>par.*</code> calls
    all indexify into coordinate-driven primitives (<code>IndexMap</code>, <code>IndexReduce</code>,
-   <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>),
-   turning broadcasts, transposes, and slices into plain index arithmetic
-   (<a href="../primitives/">Operators &amp; compilation walkthrough</a>).</li>
-<li><strong>Fuse algebraically before lowering to loops.</strong> Vertical, nested, filter,
-   sibling, and online fusion operate directly on the operator IR with explicit
-   alias, single-use cost, and associativity guards
-   (<a href="../rewrites/">Rewrite rules catalog</a>).</li>
-<li><strong>Tile for cache and GPU shared memory from one IR.</strong> Reduction interchange,
-   <a href="../primitives/#tile"><code>IndexTile</code></a> cache/register blocking, GPU SRAM staging,
-   hardware matrix units (Metal <code>simdgroup_matrix</code>, CUDA TF32 WMMA), and
-   Parakeet's <a href="../algebra/">algebraic rewrites</a> all run on the same operator IR
-   before codegen.</li>
+   <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>,
+   <code>IndexTile</code>, <code>CallSub</code>), collapsing broadcasts, transposes, and slices into
+   plain index arithmetic.</li>
+<li><strong>Reason algebraically via <code>AlgebraicGraph</code> before lowering.</strong> Symbolic
+   property inference, Generalized Variable Elimination (GVE), cross-statement
+   contraction-marginal / contraction-scan pushdown, classical fusion, rescaled
+   monoidal tiling (FlashAttention, Cut Cross-Entropy, RBF), and chunkwise
+   State-Space Duality all operate on the operator IR with explicit soundness
+   guards.</li>
+<li><strong>Scale to deep models and real GPU hierarchies.</strong> Repeated homogeneous
+   blocks outline into <code>CallSub</code> for $O(1)$ compile time in depth; CUDA combines
+   NVRTC, Direct PTX (<code>cuda_compiler="ptx"</code>), <code>cublasLt</code> (<code>fp16</code>/<code>bf16</code>/FP32),
+   TF32 WMMA, <strong>Concurrent CUDA Graph DAGs</strong>, and automatic
+   <code>vram_budget_bytes</code> out-of-core streaming.</li>
 <li><strong>Inspectable, fail-loud compilation.</strong> Unsupported constructs raise a
    source-located <code>CompileError</code> instead of silently falling back; every pass
-   is verified by <code>par.verify</code> and inspectable via <code>par.show_rewrite</code>,
-   <code>f.specialize()</code>, and <code>par.find_broken_transform</code>.</li>
+   is verified by <code>par.verify</code> and inspectable via
+   <code>par.inspect_algebraic_properties</code>, <code>par.show_rewrite</code>,
+   <code>par.estimate_memory_footprint</code>, <code>f.specialize()</code>, and
+   <code>par.find_broken_transform</code>.</li>
 </ol>
 <hr />
 <h2 id="origins-and-research-lineage">Origins<a class="headerlink" href="#origins-and-research-lineage" title="Permanent link">&para;</a></h2>
@@ -1650,38 +1681,37 @@ in <a href="https://vimeo.com/73895275">PyData '13</a> talks, and in the NYU PhD
 <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>.</p>
 <p>Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that keeps
 that high-level operator-IR architecture while adding strict alias and bounds
-checking, Apple Metal and NVIDIA CUDA backends, composable automatic
-differentiation, and <a href="../algebra/">algebraic monoidal tiling</a>.</p>
+checking, <code>AlgebraicGraph</code> property inference and GVE, composable automatic
+differentiation, Apple Metal and NVIDIA CUDA backends (with <code>cublasLt</code>, Direct
+PTX, and Concurrent CUDA Graph DAGs), native PyTorch/pandas/Arrow interop, and
+bounded-VRAM algebraic streaming.</p>
 <hr />
 <h2 id="current-boundaries">Current boundaries<a class="headerlink" href="#current-boundaries" title="Permanent link">&para;</a></h2>
-<p>Parakeet compiles a statically typed numerical subset of Python rather than all
-of CPython or SciPy. Canonical, up-to-date feature tables live on their
-dedicated reference pages so they stay in sync with the codebase:</p>
+<p>Canonical feature tables live on their dedicated pages so they stay in sync
+with the codebase:</p>
 <ul>
-<li><strong>Python language, types, and rank/shape rules:</strong> see
-  <a href="../language/">The compiled language</a> (scalar/array types, compile-time dicts
-  and sets, <code>RaggedArray</code>, <code>par.nn.Module</code> / <code>@dataclass</code> records, control flow,
-  and unsupported constructs).</li>
-<li><strong>Wrapped libraries (<code>numpy</code>, <code>scipy</code>, <code>arrow</code>, <code>pandas</code>):</strong> see
-  <a href="../wrappers/">Library wrappers &amp; Arrow / pandas</a> and the auto-generated
-  <a href="../supported/">Supported functions</a> reference.</li>
-<li><strong>Automatic differentiation:</strong> reverse mode (<code>grad</code>, <code>vjp</code>, <code>jacrev</code>),
-  forward mode (<code>jvp</code>, <code>linearize</code>, <code>jacfwd</code>), higher-order AD (<code>hvp</code>,
+<li><strong>Python language, types &amp; OOP:</strong> see <a href="../language/">Language, types &amp; OOP</a>.</li>
+<li><strong>Ecosystem adapters (<code>numpy</code>, <code>scipy</code>, <code>arrow</code>, <code>pandas</code>, <code>torch</code>, <code>xarray</code>):</strong>
+  see <a href="../pytorch/">PyTorch &amp; autograd</a>, <a href="../wrappers/">pandas, Arrow &amp; SciPy</a>,
+  and the auto-generated <a href="../supported/">Supported functions</a> reference.</li>
+<li><strong>Automatic differentiation:</strong> reverse (<code>grad</code>, <code>vjp</code>, <code>jacrev</code>), forward
+  (<code>jvp</code>, <code>linearize</code>, <code>jacfwd</code>, wavefront JVP), higher-order (<code>hvp</code>,
   <code>hessian</code>), checkpointed loops, and algebraic rematerialization (see
   <a href="../autodiff/">Automatic differentiation</a>). Refused loudly: <code>break</code>/<code>continue</code>
   over differentiated state, runtime <code>if</code> branches with array stores or exits,
   <code>cumprod</code>, <code>convolve</code>, arbitrary indexed overwrites (<code>out[idx] = v</code>), and
   reverse-over-reverse through non-scalar <code>par.map</code> bodies.</li>
-<li><strong>GPUs &amp; locality:</strong> Apple Metal lacks hardware <code>float64</code> (falls back to CPU
-  with a warning); parallel bodies that dynamically allocate arrays per thread
-  run on CPU; standalone GPU GEMMs use Parakeet's tiled kernels rather than
-  cuBLAS; tile sizes are chosen analytically from <code>TargetProfile</code> rather than
-  online autotuning; chunkwise <code>TileScan</code> covers affine and bilinear
-  recurrences rather than arbitrary scans.</li>
+<li><strong>GPUs &amp; scheduling:</strong> Apple Metal lacks hardware <code>float64</code> (fails fast at
+  compile time under <code>device_fallback="error"</code> or warns with CPU fallback);
+  parallel bodies that dynamically allocate heap arrays per thread stay on CPU;
+  tile sizes are chosen analytically from <code>TargetProfile</code> rather than online
+  autotuning; chunkwise <code>TileScan</code> covers affine and bilinear recurrences rather
+  than arbitrary nonlinear scans.</li>
 </ul>
 <hr />
 <p><strong>Next:</strong> <a href="../internals/">Compiler pipeline</a> walks through specialization,
-elaboration, middle-end passes, lowering, and code generation end to end.</p>
+elaboration, block outlining, algebraic optimization, VRAM streaming, lowering,
+and multi-target codegen.</p>
 
 
 
@@ -1699,6 +1729,8 @@ elaboration, middle-end passes, lowering, and code generation end to end.</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1777,7 +1809,7 @@ elaboration, middle-end passes, lowering, and code generation end to end.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

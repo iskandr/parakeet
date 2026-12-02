@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href="../.." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -270,11 +266,11 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="../" class="md-tabs__link">
+        <a href="../../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -760,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -776,11 +750,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -877,10 +907,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#how-parnnmodule-compiles-python-objects" class="md-nav__link">
+  <a href="#why-deep-transformers-compile-in-o1-time-ir-size" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How par.nn.Module compiles Python objects
+        Why deep Transformers compile in $O(1)$ time &amp; IR size
       
     </span>
   </a>
@@ -911,10 +941,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#fusing-the-optimizer-step-on-gpu" class="md-nav__link">
+  <a href="#fusing-forward-backward-and-adam-on-gpu" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Fusing the optimizer step on GPU
+        Fusing forward, backward, and Adam on GPU
       
     </span>
   </a>
@@ -1235,7 +1265,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1510,10 +1540,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#how-parnnmodule-compiles-python-objects" class="md-nav__link">
+  <a href="#why-deep-transformers-compile-in-o1-time-ir-size" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How par.nn.Module compiles Python objects
+        Why deep Transformers compile in $O(1)$ time &amp; IR size
       
     </span>
   </a>
@@ -1544,10 +1574,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#fusing-the-optimizer-step-on-gpu" class="md-nav__link">
+  <a href="#fusing-forward-backward-and-adam-on-gpu" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Fusing the optimizer step on GPU
+        Fusing forward, backward, and Adam on GPU
       
     </span>
   </a>
@@ -1602,10 +1632,10 @@
     
     
       <li class="md-path__item">
-        <a href="../" class="md-path__link">
+        <a href="../../pytorch/" class="md-path__link">
           
   <span class="md-ellipsis">
-    Examples
+    Ecosystem
   </span>
 
         </a>
@@ -1628,48 +1658,48 @@
 
 
 <h1 id="train-nanogpt-in-parakeet">Train nanoGPT in Parakeet<a class="headerlink" href="#train-nanogpt-in-parakeet" title="Permanent link">&para;</a></h1>
-<p>This character-level GPT learns to predict the next character in a short passage.
-For the fragment <code>para</code>, one training sequence has inputs <code>p a r</code> and targets
-<code>a r a</code>. A lower-triangular causal mask ensures position <code>t</code> only attends to
-positions <code>0..t</code> while computing every position's logits in parallel.</p>
-<p>Below we show <strong>two complete implementations</strong> of the exact same model:</p>
+<p>This character-level GPT predicts the next character in a passage using a
+lower-triangular causal mask. Below are <strong>two complete Parakeet
+implementations</strong> — plus direct native <strong><code>par.jit(torch.nn.Module)</code></strong> execution
+of the exact same PyTorch model:</p>
 <ol>
-<li><strong>Pythonic objects with <code>par.nn</code> and <code>par.optim</code></strong>
+<li><strong>Pure-NumPy objects with <code>par.nn</code> and <code>par.optim</code></strong>
    (<a href="https://github.com/iskandr/parakeet/blob/master/examples/nanogpt.py"><code>examples/nanogpt.py</code></a>):
-   a normal Python class inheriting from <code>par.nn.Module</code> with a standard
-   <code>__init__</code>, <code>par.nn.TransformerBlock</code>, <code>par.nn.cross_entropy</code>,
-   <code>par.optim.Adam</code>, and <code>par.Vocab.from_text</code>.</li>
+   a standard Python class inheriting from <code>par.nn.Module</code> with
+   <code>par.nn.TransformerBlock</code>, <code>par.nn.cross_entropy</code>, <code>par.optim.Adam</code>, and
+   <code>par.Vocab.from_text</code>.</li>
 <li><strong>Minimalist functional from scratch</strong>
    (<a href="https://github.com/iskandr/parakeet/blob/master/examples/nanogpt_functional.py"><code>examples/nanogpt_functional.py</code></a>):
-   plain dicts and tuples of NumPy arrays with every layer (layer norm, softmax,
-   multi-head attention, cross-entropy, and Adam) written inline in raw NumPy,
-   with no <code>par.nn</code> or <code>par.optim</code> helpers at all.</li>
+   plain dicts and tuples of NumPy arrays with every layer written inline in raw
+   NumPy.</li>
+<li><strong>Native PyTorch module (<code>par.jit(torch_model)</code>)</strong>:
+   pass an unmodified <code>torch.nn.Module</code> GPT directly to <code>par.jit</code> (see
+   <a href="../../pytorch/">PyTorch &amp; autograd</a> and
+   <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py"><code>benchmarks/nanogpt_bench.py</code></a>).</li>
 </ol>
-<p>Run either version directly from a checkout:</p>
+<p>Run either standalone example from a checkout:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>python<span class="w"> </span>-m<span class="w"> </span>examples.nanogpt
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>python<span class="w"> </span>-m<span class="w"> </span>examples.nanogpt_functional
 </code></pre></div>
 <hr />
-<h2 id="how-parnnmodule-compiles-python-objects">How <code>par.nn.Module</code> compiles Python objects<a class="headerlink" href="#how-parnnmodule-compiles-python-objects" title="Permanent link">&para;</a></h2>
-<p>Parakeet does not require external <code>init()</code> factories or manual dataclass
-unpacking to compile neural networks. Any class inheriting from <code>par.nn.Module</code>
-(or setting <code>__parakeet_record__ = True</code>) is lowered at <code>@par.jit</code> and
-<code>par.value_and_grad</code> boundaries into a flat compile-time record of its
-<code>self.__dict__</code> attributes:</p>
+<h2 id="why-deep-transformers-compile-in-o1-time-ir-size">Why deep Transformers compile in $O(1)$ time &amp; IR size<a class="headerlink" href="#why-deep-transformers-compile-in-o1-time-ir-size" title="Permanent link">&para;</a></h2>
+<p>Two architectural features keep deep nanoGPT models fast to compile and fast to
+run:</p>
 <ul>
-<li><strong>Array attributes</strong> (<code>weight</code>, <code>bias</code>, <code>gain</code>, <code>wpe</code>) become native typed
-  array parameters that receive gradients under <code>par.value_and_grad</code>, transfer
-  cleanly with <code>par.to_device</code>, and update via <code>par.tree_map_arrays</code> /
-  <code>par.optim</code>.</li>
-<li><strong>Static attributes</strong> (<code>heads</code>, <code>eps</code>, <code>activation</code>) become compile-time
-  constants, using zero runtime memory and remaining untouched by optimizers.</li>
-<li><strong>Methods</strong> (<code>__call__</code>, helper methods) inline completely during elaboration
-  with zero <code>PyObject</code> overhead.</li>
+<li><strong>Homogeneous repeated-block outlining (<code>CallSub</code>):</strong> an <code>L</code>-layer
+  Transformer elaborates to <code>L</code> structurally identical forward blocks and <code>L</code>
+  identical reverse-mode VJP blocks. Parakeet's <code>outline_repeated_blocks</code> pass
+  automatically outlines each equivalence class into a single shared <code>CallSub</code>
+  sub-function before optimization, so middle-end passes, lowering, C
+  compilation, and CUDA kernel generation scale <strong>$O(1)$ in model depth
+  <code>L</code></strong> (whether <code>L=4</code> or <code>L=24</code>+) rather than $O(L)$.</li>
+<li><strong>Automatic algebraic optimization:</strong> because every layer in <code>par.nn</code> is
+  plain NumPy under the hood, Parakeet automatically triggers monoidal
+  FlashAttention tiling (<code>flash_monoid</code>), Cut Cross-Entropy (<code>monoid_lse</code>),
+  algebraic rematerialization (<code>flash_monoid_bwd</code> / <code>cce_bwd</code>), <code>cublasLt</code> /
+  TF32 WMMA contractions, and <strong>Concurrent CUDA Graph DAGs</strong> for resident
+  training steps.</li>
 </ul>
-<p>Because every layer in <code>par.nn</code> (<code>Linear</code>, <code>LayerNorm</code>, <code>Embedding</code>, <code>MLP</code>,
-<code>CausalSelfAttention</code>, <code>TransformerBlock</code>) is just plain NumPy under the hood,
-Parakeet's monoidal FlashAttention tiling, warp-row LayerNorm reduction, and
-rematerialized AD trigger automatically on both versions.</p>
 <hr />
 <h2 id="model-definition">Model definition<a class="headerlink" href="#model-definition" title="Permanent link">&para;</a></h2>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:2"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">With <code>par.nn</code> and <code>par.optim</code></label><label for="__tabbed_1_2">Minimalist functional from scratch</label></div>
@@ -1800,9 +1830,8 @@ rematerialized AD trigger automatically on both versions.</p>
 </div>
 <hr />
 <h2 id="tokenization-and-training-loop">Tokenization and training loop<a class="headerlink" href="#tokenization-and-training-loop" title="Permanent link">&para;</a></h2>
-<p><code>par.Vocab.from_text(TEXT)</code> builds a character vocabulary backed by a 256-entry
-lookup table (see <a href="../../language/#strings-alphabets-and-tokenization">The compiled language</a>)
-and encodes text into a 1D <code>int64</code> token array:</p>
+<p><code>par.Vocab.from_text(TEXT)</code> builds a 256-entry lookup table and encodes text
+into <code>int64</code> token IDs:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">TEXT</span> <span class="o">=</span> <span class="p">(</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>  <span class="s2">"parakeet compiles numerical python. it fuses array expressions into loops, "</span>
 <a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="s2">"runs them on every core, and now differentiates them too. "</span>
@@ -1842,10 +1871,9 @@ and encodes text into a 1D <code>int64</code> token array:</p>
 <a id="__codelineno-3-37" name="__codelineno-3-37" href="#__codelineno-3-37"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">"__main__"</span><span class="p">:</span>
 <a id="__codelineno-3-38" name="__codelineno-3-38" href="#__codelineno-3-38"></a>  <span class="n">main</span><span class="p">(</span><span class="n">verbose</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 </code></pre></div>
-<h3 id="fusing-the-optimizer-step-on-gpu">Fusing the optimizer step on GPU<a class="headerlink" href="#fusing-the-optimizer-step-on-gpu" title="Permanent link">&para;</a></h3>
-<p>For GPU training, wrap <code>par.value_and_grad(loss)</code> and <code>par.optim.adam_step</code> in
-one <code>@par.jit</code> function and keep <code>(model, m, v)</code> resident on the device with
-<code>par.to_device</code>:</p>
+<h3 id="fusing-forward-backward-and-adam-on-gpu">Fusing forward, backward, and Adam on GPU<a class="headerlink" href="#fusing-forward-backward-and-adam-on-gpu" title="Permanent link">&para;</a></h3>
+<p>Wrap <code>par.value_and_grad(loss)</code> and <code>par.optim.adam_step</code> in one <code>@par.jit</code>
+function and keep <code>(model, m, v)</code> resident with <code>par.to_device</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">m</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">adam_init</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">model</span><span class="p">,</span> <span class="n">m</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">to_device</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span> <span class="k">for</span> <span class="n">x</span> <span class="ow">in</span> <span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">m</span><span class="p">,</span> <span class="n">v</span><span class="p">))</span>
 <a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
@@ -1856,10 +1884,11 @@ one <code>@par.jit</code> function and keep <code>(model, m, v)</code> resident 
 <a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>  <span class="n">model</span><span class="p">,</span> <span class="n">m</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">adam_step</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">grads</span><span class="p">,</span> <span class="n">m</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">step</span><span class="p">,</span> <span class="n">lr</span><span class="o">=</span><span class="mf">3e-3</span><span class="p">)</span>
 <a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>  <span class="k">return</span> <span class="n">value</span><span class="p">,</span> <span class="n">model</span><span class="p">,</span> <span class="n">m</span><span class="p">,</span> <span class="n">v</span>
 </code></pre></div>
-<p>That compiles forward, backward, and Adam into a single zero-round-trip device
-step, matching <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py"><code>benchmarks/nanogpt_bench.py</code></a>.
-See the <a href="../../release-benchmarks/#end-to-end-nanogpt-training-nvidia-a100">nanoGPT GPU benchmarks</a>
-for timings against PyTorch (<code>eager</code>, <code>SDPA</code>, <code>torch.compile</code>) and JAX.</p>
+<p>The entire step — forward pass, rematerialized backward pass, and horizontally
+batched Adam parameter updates — captures into a single zero-round-trip CUDA
+Graph DAG. See <a href="../../release-benchmarks/#end-to-end-nanogpt-training-nvidia-a100">nanoGPT benchmarks</a>
+for A100 and 32-core CPU timings against PyTorch (<code>eager</code>, <code>torch.compile</code>) and
+JAX.</p>
 
 
 
@@ -1877,6 +1906,8 @@ for timings against PyTorch (<code>eager</code>, <code>SDPA</code>, <code>torch.
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1955,7 +1986,7 @@ for timings against PyTorch (<code>eager</code>, <code>SDPA</code>, <code>torch.
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>

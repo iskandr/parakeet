@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#compiler-architecture" class="md-skip">
+        <a href="#compiler-pipeline" class="md-skip">
           Skip to content
         </a>
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -755,7 +729,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -771,11 +745,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1149,7 +1179,18 @@
   <a href="#2-elaboration" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Elaboration
+        2. Elaboration &amp; autodiff
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-block-outlining" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Repeated-block outlining (CallSub)
       
     </span>
   </a>
@@ -1160,7 +1201,7 @@
   <a href="#3-middle-end-passes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Middle-end passes
+        4. Middle-end passes
       
     </span>
   </a>
@@ -1171,7 +1212,7 @@
   <a href="#lowered-ir" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Lowered IR (spec.operators and spec.ir)
+        5. Lowered IR &amp; target-hull verification
       
     </span>
   </a>
@@ -1179,10 +1220,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-backends-and-calling-convention" class="md-nav__link">
+  <a href="#6-vram-budget-streaming-multi-target-codegen" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Backends and calling convention
+        6. VRAM budget streaming &amp; multi-target codegen
       
     </span>
   </a>
@@ -1240,7 +1281,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1529,7 +1570,18 @@
   <a href="#2-elaboration" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Elaboration
+        2. Elaboration &amp; autodiff
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-block-outlining" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Repeated-block outlining (CallSub)
       
     </span>
   </a>
@@ -1540,7 +1592,7 @@
   <a href="#3-middle-end-passes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Middle-end passes
+        4. Middle-end passes
       
     </span>
   </a>
@@ -1551,7 +1603,7 @@
   <a href="#lowered-ir" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Lowered IR (spec.operators and spec.ir)
+        5. Lowered IR &amp; target-hull verification
       
     </span>
   </a>
@@ -1559,10 +1611,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-backends-and-calling-convention" class="md-nav__link">
+  <a href="#6-vram-budget-streaming-multi-target-codegen" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Backends and calling convention
+        6. VRAM budget streaming &amp; multi-target codegen
       
     </span>
   </a>
@@ -1637,10 +1689,18 @@
   
 
 
-<h1 id="compiler-architecture">Compiler architecture<a class="headerlink" href="#compiler-architecture" title="Permanent link">&para;</a></h1>
-<p>Parakeet compiles a decorated Python function through a linear sequence of
-stages: <strong>specialization</strong>, <strong>elaboration</strong>, <strong>algebraic middle-end passes</strong>,
-<strong>loop lowering</strong>, and <strong>multi-target codegen</strong>.</p>
+<h1 id="compiler-pipeline">Compiler pipeline<a class="headerlink" href="#compiler-pipeline" title="Permanent link">&para;</a></h1>
+<p>This page traces the end-to-end compilation pipeline — from call-time
+specialization and staged elaboration through repeated-block outlining,
+<code>AlgebraicGraph</code> optimization, loop lowering, VRAM budget streaming, and
+multi-target C, Apple Metal, and NVIDIA CUDA code generation.</p>
+<pre class="mermaid"><code>flowchart LR
+  A["1. Specialization\n(types, layout, shape buckets)"] --&gt; B["2. Elaboration &amp; AD\n(staged AST -&gt; Index* IR)"]
+  B --&gt; C["3. Repeated-Block Outlining\n(CallSub: O(1) in depth L)"]
+  C --&gt; D["4. AlgebraicGraph &amp; Rewrites\n(property inference, GVE, pushdown)"]
+  D --&gt; E["5. Fusion &amp; Monoidal Tiling\n(vertical/sibling, Flash, CCE, SSD)"]
+  E --&gt; F["6. Schedule, Lowering &amp; Hull\n(IndexTile -&gt; ParLoop, target hull)"]
+  F --&gt; G["7. VRAM Streaming &amp; Codegen\n(vram_budget_bytes -&gt; C / Metal / CUDA / PTX / Graph DAG)"]</code></pre>
 <figure>
   <img alt="Parakeet compiler pipeline from Python source through operator algebra and loop IR to C, CUDA, and Metal" src="../assets/diag-pipeline.svg" />
 <br />
@@ -1649,53 +1709,48 @@ stages: <strong>specialization</strong>, <strong>elaboration</strong>, <strong>a
 <figure>
   <img alt="Worked graphical abstract: exact 1-NN from broadcasted Python through two-tier specialization, semantic operator IR, algebraic fusion and online monoid tiling to a single-pass CUDA kernel" src="../assets/parakeet-compiler-pipeline.svg" />
 <br />
-<figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier type/layout/shape cache key, semantic operator IR, producer-consumer fusion + online monoid tiling + decoupled <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
+<figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier specialization key, semantic operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
 </figure>
+<hr />
 <h2 id="1-specialization">1. Specialization<a class="headerlink" href="#1-specialization" title="Permanent link">&para;</a></h2>
-<p>Calling a <code>@par.jit</code> function classifies its arguments (array dtype, rank,
-<code>LayoutKey</code> lattice (<code>Packed(order)</code>, <code>UnitAxis(axis)</code>, or <code>Strided</code>), scalar
-types, container structure, and callable identity) into a <strong>type key</strong>. Each
-distinct key compiles to one cached native specialization.
-Globals and closed-over variables are classified the same way on every call and
-passed as hidden arguments so compiled code never reads stale values.</p>
-<p>When a tiled or GPU kernel queries shape divisibility or bucket bounds (for
-example, aligned 16-byte vector loads or tile multiples), Parakeet guards only
-those queried dimensions via a finite power-of-2 lattice (<code>DimInfo(lo, hi, align)</code>),
-so aligned sizes like <code>128, 256, 512, 1024, 4096</code> share one fast-path binary.</p>
-<h2 id="2-elaboration">2. Elaboration<a class="headerlink" href="#2-elaboration" title="Permanent link">&para;</a></h2>
-<p>The frontend (<code>parakeet/frontend/</code>) is a <strong>staged interpreter</strong> that walks the
-Python AST with compile-time values and emits IR only for runtime work:</p>
+<p>Calling <code>@par.jit</code> classifies arguments — array dtype, rank, <code>LayoutKey</code>
+(<code>Packed</code>, <code>UnitAxis</code>, <code>Strided</code>), scalar types, container schemas, and callable
+identities — into a <strong>type key</strong>. Globals and closures are classified on every
+call and passed as hidden arguments. When a tiled/GPU schedule queries
+alignment or bucket bounds, Parakeet guards only queried dimensions via a finite
+power-of-2 lattice (<code>DimInfo(lo, hi, align)</code>) so aligned sizes share one
+branchless binary.</p>
+<h2 id="2-elaboration">2. Elaboration &amp; autodiff<a class="headerlink" href="#2-elaboration" title="Permanent link">&para;</a></h2>
+<p>The frontend (<code>parakeet/frontend/</code>) is a <strong>staged interpreter</strong> walking the
+Python AST with compile-time values:</p>
 <ul>
-<li><strong>Scalars</strong> become typed SSA expressions.</li>
-<li><strong>Compile-time structures</strong> (tuples, <code>NamedTuple</code>s, fixed-key dicts,
-  <code>@dataclass</code>es, slices, functions, dtypes) dissolve completely; helper calls
-  inline with zero Python frame or object overhead.</li>
-<li><strong>Arrays</strong> are either <em>concrete</em> (buffer pointer, offset, shape, strides, so
-  views are pure integer arithmetic) or <em>delayed</em> (an index-to-value function
-  that fuses into its consumer before any middle-end pass runs).</li>
+<li><strong>Compile-time structures</strong> (tuples, classes, <code>@dataclass</code>, <code>par.nn.Module</code>,
+  fixed-key dicts, <code>DataFrame</code>s, closures, helper calls) dissolve completely.</li>
+<li><strong>Arrays</strong> are either <em>concrete</em> (buffer pointer, offset, shape, strides) or
+  <em>delayed</em> (index-to-value closures that fuse on construction).</li>
+<li><strong>Automatic restarts</strong> handle loop type widening, eager materialization of
+  multi-use or aliased delayed arrays (batched to minimize restart count), and
+  on-demand value specialization (<code>axis=</code>, <code>keepdims=</code>, size-1 axes).</li>
+<li><strong>Autodiff (<code>autodiff.py</code>, <code>jvp.py</code>, <code>algebraic_vjp.py</code>, <code>wavefront_ad.py</code>)</strong>
+  runs during elaboration and emits adjoints as ordinary <code>Index*</code> operators,
+  applying <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>
+  before any middle-end pass runs.</li>
 </ul>
-<p>Three events trigger an automatic elaboration restart with refined information:</p>
-<ol>
-<li><strong>Loop type promotion:</strong> a loop-carried variable widens (<code>x = 0</code> then
-   <code>x += 0.5</code> restarts with <code>x: float64</code>).</li>
-<li><strong>Eager materialization:</strong> an expensive delayed array is read more than once,
-   read inside a loop, or invalidated by an aliasing store.</li>
-<li><strong>Value specialization:</strong> a compile-time parameter (<code>axis=</code>, <code>keepdims=</code>,
-   tuple length, or size-1 broadcast axis) is needed from a function argument.</li>
-</ol>
-<p><strong>Automatic differentiation</strong> (<code>autodiff.py</code>, <code>jvp.py</code>, <code>algebraic_vjp.py</code>)
-runs during elaboration: forward mode propagates symbolic tangents alongside
-primals, while reverse mode records operators on an algebraic tape, applies
-<a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>,
-and emits adjoint operators back into the same pipeline.</p>
-<h2 id="3-middle-end-passes">3. Middle-end passes<a class="headerlink" href="#3-middle-end-passes" title="Permanent link">&para;</a></h2>
-<p><code>parakeet/transforms/pipeline.py</code> runs its middle-end passes over the
-<a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a>
-(inspect the live list via <code>parakeet.transforms.pipeline.names()</code>). When
-<code>config.verify</code> is enabled, <code>parakeet.verify</code> checks types, scoping, and buffer
-ownership after every pass; individual passes can be disabled via
-<code>config.skip_transforms</code>. Inspect which passes fired on your function with
-<a href="../primitives/#inspecting-your-own-functions"><code>par.show_rewrite</code></a>.</p>
+<h2 id="3-block-outlining">3. Repeated-block outlining (<code>CallSub</code>)<a class="headerlink" href="#3-block-outlining" title="Permanent link">&para;</a></h2>
+<p>Deep models (<code>L</code>-layer Transformers, ResNets, stacked MLPs) elaborate to <code>L</code>
+structurally identical forward blocks and <code>L</code> identical reverse-mode VJP blocks.
+Before the middle-end passes run, <code>outline_repeated_blocks</code>
+(<code>parakeet/transforms/outline.py</code>) fingerprints contiguous top-level slices,
+verifies live-in / live-out buffer safety, and outlines each equivalence class
+into a single sub-function invoked via <code>CallSub</code>. Each unique sub-function is
+optimized and lowered once, making compile time and IR size <strong>$O(1)$ in model
+depth <code>L</code></strong>.</p>
+<h2 id="3-middle-end-passes">4. Middle-end passes<a class="headerlink" href="#3-middle-end-passes" title="Permanent link">&para;</a></h2>
+<p><code>parakeet/transforms/pipeline.py</code> runs demand-driven passes gated by a single
+<code>IRFeatures</code> scan (skipping passes whose required IR nodes are absent). Inspect
+the live pass order via <code>parakeet.transforms.pipeline.names()</code> and disable
+individual passes via <code>config.skip_transforms</code>. When <code>config.verify</code> is enabled,
+<code>par.verify</code> checks types, scoping, and buffer ownership after every pass.</p>
 <table>
 <thead>
 <tr>
@@ -1707,6 +1762,12 @@ ownership after every pass; individual passes can be disabled via
 </thead>
 <tbody>
 <tr>
+<td><strong>Outlining</strong></td>
+<td><code>block outlining</code></td>
+<td><code>outline.py</code></td>
+<td>Outline repeated homogeneous layer blocks into <code>CallSub</code> sub-functions</td>
+</tr>
+<tr>
 <td><strong>Canonicalization &amp; lifting</strong></td>
 <td><code>loop lift</code></td>
 <td><code>loop_lift.py</code></td>
@@ -1716,13 +1777,13 @@ ownership after every pass; individual passes can be disabled via
 <td></td>
 <td><code>dead code</code></td>
 <td><code>simplify.py</code></td>
-<td>Drop pure unused operators and allocations to a fixed point</td>
+<td>Eliminate unused pure operators and allocations to a fixed point</td>
 </tr>
 <tr>
 <td></td>
 <td><code>normalize</code></td>
 <td><code>normalize.py</code></td>
-<td>Squeeze unit <code>keepdims</code> map axes and hoist row-invariant inner reductions</td>
+<td>Squeeze unit <code>keepdims</code> axes and hoist row-invariant reductions</td>
 </tr>
 <tr>
 <td></td>
@@ -1731,64 +1792,70 @@ ownership after every pass; individual passes can be disabled via
 <td>Interchange independent lane maps outside scalar time recurrences</td>
 </tr>
 <tr>
+<td><strong>Algebraic graph &amp; GVE</strong></td>
+<td><code>algebraic graph rewrites</code></td>
+<td><code>algebraic_rewrites.py</code></td>
+<td>Cross-statement contraction-marginal &amp; contraction-scan pushdown, terminal scan elimination, dual-marginal fusion, equal total-reduction dedup</td>
+</tr>
+<tr>
 <td></td>
 <td><code>index network planning</code></td>
 <td><code>index_network.py</code></td>
-<td>Choose contraction/elimination order over distributive index networks by shape and payload cost</td>
+<td>Generalized Variable Elimination (GVE) over distributive &amp; inferred log-space semirings</td>
 </tr>
 <tr>
 <td></td>
 <td><code>map distribution</code> / <code>private workspace tiling</code></td>
 <td><code>map_distribution.py</code></td>
-<td>Distribute rectangular lane-private maps and bound mutable GPU scratch storage</td>
+<td>Distribute lane-private maps and bound mutable per-lane GPU scratch</td>
 </tr>
 <tr>
 <td><strong>Classical fusion</strong></td>
 <td><code>vertical fusion</code></td>
 <td><code>fusion.py</code></td>
-<td>Fuse <code>Map→Map</code> (incl. affine views/epilogues), <code>Scan→Map</code>, <code>Map→Reduce/Filter/Scatter</code>, and flatten nested maps</td>
+<td>Fuse <code>Map→Map</code>, <code>Scan→Map</code>, <code>Map→Reduce/Filter/Scatter</code>, and flatten nested maps</td>
 </tr>
 <tr>
 <td></td>
 <td><code>filter fusion</code></td>
 <td><code>fusion.py</code></td>
-<td>Merge adjacent <code>IndexFilter</code>s and fold <code>Filter→Reduce</code> into zero-alloc guarded <code>IndexReduce</code></td>
+<td>Merge adjacent filters and fold <code>Filter→Reduce</code> into guarded <code>IndexReduce</code></td>
 </tr>
 <tr>
 <td></td>
 <td><code>sibling fusion</code></td>
 <td><code>fusion.py</code></td>
-<td>Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online <code>logsumexp</code></td>
+<td>Merge sibling maps, reductions, same-key scatters, and online <code>logsumexp</code></td>
 </tr>
 <tr>
-<td><strong>Algebraic restructuring</strong></td>
+<td><strong>Algebraic barrier-breakers</strong></td>
 <td><code>contraction reassociation</code></td>
 <td><code>reassociate.py</code></td>
-<td>Reorder chained bilinear contractions by FLOP cost (incl. latent-attention absorption)</td>
+<td>Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption)</td>
 </tr>
 <tr>
 <td></td>
 <td><code>monoidal tiling</code></td>
 <td><code>monoid_tile.py</code></td>
-<td>Tile <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid</a> reductions (attention, Split-K, CCE, RBF) with <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-interval mask pruning</a></td>
+<td>Rescaled-monoid tiling (FlashAttention, Cut Cross-Entropy, RBF, CPU BLAS-tiled <code>monoid_lse</code>) + affine mask pruning</td>
 </tr>
 <tr>
 <td></td>
 <td><code>row pipeline fusion</code></td>
 <td><code>fusion.py</code></td>
-<td>Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines</td>
+<td>Collapse multi-stage per-row reduction + normalization chains into single-pass GPU warp pipelines</td>
 </tr>
 <tr>
 <td></td>
 <td><code>chunkwise scan</code></td>
 <td><code>tile_scan.py</code></td>
-<td>Rewrite affine and bilinear matrix-state <code>for</code> loops into parallel chunkwise scans</td>
+<td>Rewrite affine and bilinear matrix-state loops into parallel chunkwise scans</td>
 </tr>
 <tr>
 <td></td>
 <td><code>pairwise fold tiling</code></td>
 <td><code>pairwise_fold.py</code></td>
-<td>Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN)</td>
+<td>Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (1-NN)</td>
 </tr>
 <tr>
 <td><strong>Locality &amp; scheduling</strong></td>
@@ -1818,90 +1885,46 @@ ownership after every pass; individual passes can be disabled via
 <td></td>
 <td><code>schedule</code></td>
 <td><code>schedule.py</code></td>
-<td>Attach target-specific execution schedules (<code>OpSchedule</code>) cleanly decoupled from operator semantics</td>
+<td>Attach target-specific <code>OpSchedule</code> metadata cleanly decoupled from operator semantics</td>
 </tr>
 </tbody>
 </table>
-<p>After scheduling, <strong>lowering</strong> (<code>lowering.py</code>) turns all operator statements
-into scalar <code>ForRange</code> loops and the single parallel loop construct, <code>ParLoop</code>,
-and <code>verify_target_hull</code> (<code>verify.py</code>) checks GPU target constraints before code
-generation.</p>
-<h2 id="lowered-ir">4. Lowered IR (<code>spec.operators</code> and <code>spec.ir</code>)<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
-<p>Underneath the algebraic passes lies a typed, explicit-offset SSA IR with
-scoped static memory management (buffers free on scope exit; refcounting is
-used only when a buffer escapes).</p>
-<p>Inspect both the pre-pass operator IR and post-lowering loop IR on any
-<code>@par.jit</code> function:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">rms</span><span class="p">(</span><span class="n">x</span><span class="p">):</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">x</span><span class="p">))</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">rms</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">1024</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">operators</span><span class="p">)</span>  <span class="c1"># operator IR before middle-end passes</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>  <span class="c1"># lowered loop IR after all passes + lowering</span>
+<h2 id="lowered-ir">5. Lowered IR &amp; target-hull verification<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
+<p>Lowering (<code>lowering.py</code>) turns all operator statements into scalar <code>ForRange</code>
+loops and one parallel loop construct, <code>ParLoop</code>, followed by
+<code>verify_target_hull</code> (<code>verify.py</code>) to reject GPU-incompatible loops before
+codegen. Memory management is statically scoped (buffers free on scope exit;
+refcounting applies only to escaping results).</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">rms</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">1024</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">algebra</span><span class="p">)</span>             <span class="c1"># inferred algebraic laws &amp; AlgebraicGraph</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>  <span class="c1"># estimated peak live memory footprint</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">operators</span><span class="p">)</span>           <span class="c1"># pre-pass Index* operator IR</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>                  <span class="c1"># lowered loop IR after all passes</span>
 </code></pre></div>
-<p>Example lowered IR for <code>rms(x)</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>def rms(x_1: array[float64, 1d]):
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    nchunks_9: int64? = @num_chunks(x_n0_3, True)
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    partials_10 = alloc(float64, nchunks_9)
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    parallel[reduce] for chunk_11, (start_12, stop_13) in chunks(x_n0_3, n=nchunks_9):
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>        x_15: float64 = (x_1[(x_off_2 + start_12)] * x_1[(x_off_2 + start_12)])
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>        acc_14: float64 = x_15
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>        for i_16 in range((start_12 + 1), stop_13, 1):  # simd
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>            x_17: float64 = (x_1[(x_off_2 + i_16)] * x_1[(x_off_2 + i_16)])
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>            acc_14: float64 = (acc_14 + x_17)
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>        partials_10[chunk_11] = acc_14
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    acc_8: float64 = 0.0
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    for i_18 in range(0, nchunks_9, 1):
-<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>        acc_8: float64 = (acc_8 + partials_10[i_18])
-<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    res_20: float64 = sqrt((acc_8 / float64(x_n0_3)))
-<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>    return res_20
-</code></pre></div>
-<p>To trace every pass that modifies a function, pass a callback to <code>trace_passes</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">parakeet.syntax</span><span class="w"> </span><span class="kn">import</span> <span class="n">ir</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">prev</span> <span class="o">=</span> <span class="kc">None</span>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">on_pass</span><span class="p">(</span><span class="n">stage</span><span class="p">,</span> <span class="n">fn</span><span class="p">):</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>  <span class="k">global</span> <span class="n">prev</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">text</span> <span class="o">=</span> <span class="n">ir</span><span class="o">.</span><span class="n">fmt_function</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="k">if</span> <span class="n">text</span> <span class="o">!=</span> <span class="n">prev</span><span class="p">:</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"=== </span><span class="si">{</span><span class="n">stage</span><span class="si">}</span><span class="s2"> ===</span><span class="se">\n</span><span class="si">{</span><span class="n">text</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">prev</span> <span class="o">=</span> <span class="n">text</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>
-<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>
-<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a><span class="n">rms</span><span class="o">.</span><span class="n">trace_passes</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">1024</span><span class="p">),</span> <span class="n">_trace</span><span class="o">=</span><span class="n">on_pass</span><span class="p">)</span>
-</code></pre></div>
-<h2 id="5-backends-and-calling-convention">5. Backends and calling convention<a class="headerlink" href="#5-backends-and-calling-convention" title="Permanent link">&para;</a></h2>
-<p>All targets share one C-family scalar emitter (<code>backends/cfamily.py</code>) and one
-set of scalar math helpers (NumPy floor division/modulo, NaN-propagating
-min/max, RNG) so CPU, Metal, and CUDA agree bit-for-bit on integer results.</p>
+<p>Trace every pass that modifies a function with <code>fn.trace_passes(*args, _trace=cb)</code>.</p>
+<h2 id="6-vram-budget-streaming-multi-target-codegen">6. VRAM budget streaming &amp; multi-target codegen<a class="headerlink" href="#6-vram-budget-streaming-multi-target-codegen" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Host C (<code>backends/c.py</code>):</strong> outlines each <code>ParLoop</code> into a function taking
-  a context struct (alpha-identical bodies deduplicate) and dispatches through a
-  runtime function pointer (thread pool, OpenMP, GCD, or sequential), so one
-  compiled library serves every CPU backend.</li>
-<li><strong>GPU kernels (<code>backends/metal.py</code>, <code>cuda.py</code>, <code>tiled_gpu.py</code>, <code>monoidal_gpu.py</code>):</strong>
-  eligible <code>ParLoop</code>s and <a href="../primitives/#tile"><code>IndexTile</code></a> plans emit MSL or
-  CUDA kernels. On CUDA, alpha-canonical kernel deduplication collapses
-  structurally identical kernels across repeated layers (such as transformer
-  blocks) into one NVRTC compile. Arrays remain device-resident across
-  consecutive GPU kernels and across calls via
-  <a href="../backends/#device-residency-and-data-movement"><code>par.to_device</code></a>.</li>
-<li><strong>Calling convention:</strong> entry points receive flat 64-bit slots (scalars, plus
-  pointer, offset, shape, and strides per array). Newly allocated outputs wrap
-  into NumPy arrays without copying using a finalizer that releases the native
-  buffer; returned input views alias caller memory directly.</li>
+<li><strong>VRAM budget streaming (<code>memory_budget.py</code>):</strong> estimates peak live input +
+  intermediate bytes via sweep-line analysis (<code>par.estimate_memory_footprint</code>).
+  When <code>config.vram_budget_bytes &gt; 0</code> is exceeded, algebraically streamable
+  maps, associative reductions, and scans automatically execute in bounded
+  axis-0 chunks.</li>
+<li><strong>Shared C-family scalar core (<code>backends/cfamily.py</code>):</strong> CPU, Metal, and CUDA
+  share identical scalar math helpers (NumPy floor div/mod, NaN-propagating
+  min/max, counter-based RNG).</li>
+<li><strong>Host C (<code>backends/c.py</code>):</strong> outlines each <code>ParLoop</code> into a context-struct
+  worker (deduplicating alpha-identical bodies) dispatched via function pointer
+  (threads, OpenMP, GCD, or sequential).</li>
+<li><strong>Metal &amp; CUDA (<code>metal.py</code>, <code>cuda.py</code>, <code>ptx.py</code>, <code>cublas_lt.c</code>, <code>cuda_rt.py</code>):</strong>
+  emits MSL (<code>simdgroup_matrix</code>) or CUDA (NVRTC, Direct PTX 7.8, <code>nvcc</code>),
+  dispatches eligible affine dense/strided-batch contractions to <code>cublasLt</code>
+  (<code>fp16</code>/<code>bf16</code>/FP32), emits inline PTX TF32 WMMA when <code>tensor_cores=True</code>,
+  and captures resident calls into <strong>Concurrent CUDA Graph DAGs</strong> scheduled via
+  buffer-level RAW/WAR/WAW hazard analysis.</li>
 </ul>
 <hr />
-<p><strong>Next:</strong> <a href="../primitives/">Index-space IR &amp; tiling</a> introduces the
-coordinate-driven <code>Index*</code> operators that flow through this pipeline.</p>
+<p><strong>Next:</strong> <a href="../primitives/">Index-space IR &amp; tiling</a> catalogs the core <code>Index*</code>
+and <code>CallSub</code> IR nodes.</p>
 
 
 
@@ -1919,6 +1942,8 @@ coordinate-driven <code>Index*</code> operators that flow through this pipeline.
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1997,7 +2022,7 @@ coordinate-driven <code>Index*</code> operators that flow through this pipeline.
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

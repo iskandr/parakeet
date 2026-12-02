@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -755,7 +729,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -771,11 +745,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1138,7 +1168,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1219,10 +1249,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#where-rewrites-run" class="md-nav__link">
+  <a href="#outlining-canonicalization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Where rewrites run
+        Outlining &amp; canonicalization
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#algebraic-graph-contraction-planning" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Algebraic graph &amp; contraction planning
       
     </span>
   </a>
@@ -1233,79 +1274,18 @@
   <a href="#fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Fusion rules
+        Classical fusion
       
     </span>
   </a>
-  
-    <nav class="md-nav" aria-label="Fusion rules">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#pointwise-recurrence-interchange" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Pointwise recurrence interchange
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#ordering-distributive-reductions" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Ordering distributive reductions
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#distributing-a-rectangular-map" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Distributing a rectangular map
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#producer-consumer-vertical-fusion" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Producer-consumer (vertical) fusion
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#nested-and-sibling-horizontal-fusion" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Nested and sibling (horizontal) fusion
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
         <li class="md-nav__item">
-  <a href="#tiling-locality-and-shape-specialization" class="md-nav__link">
+  <a href="#algebraic-tiling-scans-locality" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tiling, locality, and shape specialization
+        Algebraic tiling, scans &amp; locality
       
     </span>
   </a>
@@ -1565,10 +1545,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#where-rewrites-run" class="md-nav__link">
+  <a href="#outlining-canonicalization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Where rewrites run
+        Outlining &amp; canonicalization
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#algebraic-graph-contraction-planning" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Algebraic graph &amp; contraction planning
       
     </span>
   </a>
@@ -1579,79 +1570,18 @@
   <a href="#fusion" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Fusion rules
+        Classical fusion
       
     </span>
   </a>
-  
-    <nav class="md-nav" aria-label="Fusion rules">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#pointwise-recurrence-interchange" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Pointwise recurrence interchange
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#ordering-distributive-reductions" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Ordering distributive reductions
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#distributing-a-rectangular-map" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Distributing a rectangular map
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#producer-consumer-vertical-fusion" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Producer-consumer (vertical) fusion
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#nested-and-sibling-horizontal-fusion" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Nested and sibling (horizontal) fusion
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
         <li class="md-nav__item">
-  <a href="#tiling-locality-and-shape-specialization" class="md-nav__link">
+  <a href="#algebraic-tiling-scans-locality" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tiling, locality, and shape specialization
+        Algebraic tiling, scans &amp; locality
       
     </span>
   </a>
@@ -1738,214 +1668,204 @@
 
 
 <h1 id="rewrite-rules-catalog">Rewrite rules catalog<a class="headerlink" href="#rewrite-rules-catalog" title="Permanent link">&para;</a></h1>
-<p>This reference maps each algebraic rewrite to its compiler pass. See
-<a href="../algebra/">Algebraic optimization</a> for the conceptual walkthrough and
-<a href="../algebra/#pass-order">why passes run in phase order</a>, and
-<a href="../philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
-for Parakeet's background.</p>
+<p>A scannable reference of every rewrite pass in
+<code>parakeet/transforms/pipeline.py</code>, its triggering pattern, and the soundness
+guards that keep transformations semantics-preserving. Inspect which rewrites
+fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</p>
 <hr />
-<h2 id="where-rewrites-run">Where rewrites run<a class="headerlink" href="#where-rewrites-run" title="Permanent link">&para;</a></h2>
-<ol>
-<li><strong>During <a href="../internals/#2-elaboration">elaboration</a>:</strong> array expressions stay
-   <em>delayed</em> (lazy index-to-value expressions without a materialized buffer),
-   so simple producer-consumer chains fuse on construction.</li>
-<li><strong>In the middle end:</strong> the passes in <code>parakeet.transforms.pipeline.PASSES</code>
-   rewrite the emitted <a href="../primitives/#what-the-index-prefix-means">coordinate-driven operator IR</a>
-   (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>,
-   <code>IndexScatter</code>, <code>IndexWavefront</code>) before loop lowering. Inspect what fired
-   on any function with
-   <a href="../primitives/#inspecting-your-own-functions"><code>par.show_rewrite(fn, *args).summary()</code></a>.</li>
-</ol>
-<hr />
-<h2 id="fusion">Fusion rules<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
-<p>See <a href="../algebra/#stage-1-classical-fusion-eliminating-temporaries">Algebraic optimization: Stage 1 fusion</a>
-for the memory-pass diagram.</p>
-<h3 id="pointwise-recurrence-interchange">Pointwise recurrence interchange<a class="headerlink" href="#pointwise-recurrence-interchange" title="Permanent link">&para;</a></h3>
-<p>When a time loop repeatedly maps over the same one-dimensional domain and
-every loop-carried value is read at its own lane, Parakeet can run the time
-loop inside a parallel map. Each lane loads its initial state through the
-original input view and writes its final state once. Coupled states, such as
-the three coordinates of a vectorized Runge–Kutta step, update together.
-The compiler checks the first and subsequent layouts separately. Neighbor
-reads and unproved shape changes retain the source loop.</p>
-<h3 id="ordering-distributive-reductions">Ordering distributive reductions<a class="headerlink" href="#ordering-distributive-reductions" title="Permanent link">&para;</a></h3>
-<p>For a pure map of reductions, the compiler identifies which free and reduced
-indices each factor reads. A partial result keeps an index only while another
-factor or the final output needs it. For example, in
-<code>any(A[i,j] &amp; B[j,k] &amp; C[k])</code>, the compiler can reduce <code>B[j,k] &amp; C[k]</code> over
-<code>k</code> once per <code>j</code>, then combine the result with each row of <code>A</code>. This rule also
-covers sum-product expressions with computed factors, integer min-max and
-max-min folds, and chains of singly consumed matrix products.</p>
-<p>The planner minimizes scalar iteration count and breaks ties by intermediate
-size. It searches all binary partitions through eight commuting factors and
-uses ordered interval dynamic programming for longer products and BLAS calls.
-Networks above 32 factors retain their original schedule. A specialization
-can serve other shapes that choose the same order. Empty dimensions retain
-the source schedule. The pass preserves shape checks and shared results.
-Disable it with <code>skip_transforms=("index network planning",)</code>.</p>
-<h3 id="distributing-a-rectangular-map">Distributing a rectangular map<a class="headerlink" href="#distributing-a-rectangular-map" title="Permanent link">&para;</a></h3>
-<p>An independent map can contain several operations on a private array of length
-<code>K</code>. For a lane <code>i</code>, the compiler expresses element <code>j</code> at the flat index
-<code>i * K + j</code> and exposes each producer and consumer as a separate map. A scalar
-reduction result that crosses between maps needs one element per lane. Fusion
-can then consume the intermediate arrays and choose a streaming tile.</p>
-<p>The GPU pass requires a lane-invariant allocation size and preserves zero-trip
-shape checks. It commits the transformation when fusion removes the expanded
-arrays or proves the surviving ones have the same element count as an output.
-The same rule applies to comprehensions and nested <code>par.map</code> calls after
-lowering to the operator IR.</p>
-<h3 id="producer-consumer-vertical-fusion">Producer-consumer (vertical) fusion<a class="headerlink" href="#producer-consumer-vertical-fusion" title="Permanent link">&para;</a></h3>
+<h2 id="outlining-canonicalization">Outlining &amp; canonicalization<a class="headerlink" href="#outlining-canonicalization" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
-<th>Before (separate passes)</th>
-<th>After (1 pass, 0 temporaries)</th>
-<th>Example</th>
+<th>Pass</th>
+<th>Triggering pattern</th>
+<th>Transformation</th>
+<th>Soundness guards</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>Map(g, Map(f, X))</code></td>
-<td><code>Map(g ∘ f, X)</code> (with affine inversion for transpose/slices)</td>
-<td><code>np.tanh(x * a) + b</code></td>
+<td><strong>Repeated-block outlining</strong> (<code>outline.py</code>)</td>
+<td>≥2 structurally identical contiguous top-level slices (e.g. stacked Transformer blocks &amp; VJP slices)</td>
+<td>Extracts one shared sub-function invoked via <code>CallSub</code> ($O(1)$ IR &amp; compile time in depth)</td>
+<td>No control-flow escapes (<code>Break</code>/<code>Continue</code>), no external <code>Incref</code>/<code>Release</code>, transitive alias closure on escaping buffers, no nested-only var escaping slice</td>
 </tr>
 <tr>
-<td><code>Reduce(g, +, Map(f, X))</code></td>
-<td><code>Reduce(g ∘ f, +, X)</code></td>
-<td><code>np.sum(x * x)</code></td>
+<td><strong>Loop lift</strong> (<code>loop_lift.py</code>)</td>
+<td>Canonical <code>for</code> loops computing elementwise writes, reductions, or <code>out[idx[i]] += v</code> scatters</td>
+<td>Lifts to <code>IndexMap</code>, <code>IndexReduce</code>, or <code>IndexScatter</code></td>
+<td>Proves loop-independent bounds, pure RHS, no cross-iteration aliasing on output buffer</td>
 </tr>
 <tr>
-<td><code>Scatter(+, idx, Map(f, X))</code></td>
-<td><code>IndexScatter(+, idx, f)</code></td>
-<td><code>np.bincount(idx, weights=w * s)</code></td>
+<td><strong>Normalize</strong> (<code>normalize.py</code>)</td>
+<td>Size-1 <code>keepdims</code> map axes; row-invariant inner reductions inside outer maps</td>
+<td>Squeezes unit axes and hoists invariant reductions outside the inner axis</td>
+<td>Preserves broadcast/empty-axis checks and purity</td>
 </tr>
 <tr>
-<td><code>Map(g, Scan(f, +, X))</code></td>
-<td><code>IndexScan(f, +, emit=g)</code> (fused into scan's emit block)</td>
-<td><code>np.cumsum(x) * 2 + 1</code></td>
-</tr>
-<tr>
-<td><code>Reduce(g, +, Filter(p, X))</code></td>
-<td><code>IndexReduce(g, +, where=p, X)</code> (guarded loop, no index buffer)</td>
-<td><code>np.sum(x[x &gt; 0])</code></td>
-</tr>
-<tr>
-<td><code>Filter(q, Filter(p, X))</code></td>
-<td><code>IndexFilter(p ∧ q, X)</code> (single short-circuit compaction)</td>
-<td><code>x[x &gt; 0][x[x &gt; 0] &lt; 1]</code></td>
+<td><strong>Pointwise recurrence interchange</strong> (<code>recurrence.py</code>)</td>
+<td>Time <code>for</code> loop repeatedly mapping over a 1D domain where each lane reads only its own index</td>
+<td>Moves time loop inside one parallel <code>IndexMap</code> (state stays in lane registers)</td>
+<td>Rejects neighbor reads, unproved shape changes, and aliasing writes</td>
 </tr>
 </tbody>
 </table>
-<p><strong>Safety guards:</strong></p>
-<ul>
-<li><strong>Alias safety:</strong> every delayed array snapshots the store counter; a
-  potentially aliasing store before consumption restarts elaboration with that
-  array materialized eagerly.</li>
-<li><strong>Multi-use duplication guard:</strong> an expensive delayed array fuses at most
-  once so repeated uses or loop bodies never recompute it.</li>
-<li><strong>Empty-mask semantics:</strong> filter-reduce requires single use of compacted
-  indices and an explicit identity <code>init</code> (so <code>np.min(x[mask])</code> still raises
-  <code>ValueError</code> on an empty mask).</li>
-</ul>
-<h3 id="nested-and-sibling-horizontal-fusion">Nested and sibling (horizontal) fusion<a class="headerlink" href="#nested-and-sibling-horizontal-fusion" title="Permanent link">&para;</a></h3>
+<hr />
+<h2 id="algebraic-graph-contraction-planning">Algebraic graph &amp; contraction planning<a class="headerlink" href="#algebraic-graph-contraction-planning" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
-<th>Before (separate or nested passes)</th>
-<th>After (merged operator)</th>
-<th>Example</th>
+<th>Pass</th>
+<th>Triggering pattern</th>
+<th>Transformation</th>
+<th>Soundness guards</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Nested independent maps</td>
-<td>Single flattened N-D <code>IndexMap</code></td>
-<td><code>[[f(x, y) for y in Y] for x in X]</code></td>
+<td><strong>Contraction-marginal pushdown</strong> (<code>algebraic_rewrites.py</code>)</td>
+<td><code>Y = A @ B</code> followed by <code>Y.sum(axis=0\|1\|None)</code></td>
+<td>Rewrites to <code>A.sum(0) @ B</code>, <code>A @ B.sum(1)</code>, or <code>A.sum(0) @ B.sum(1)</code> ($O(MNK) \to O(MK + NK)$)</td>
+<td><code>Y</code> must be freshly allocated, pure, single-use (dead everywhere outside producer/consumer), unmutated between statements, identity <code>init = 0</code>; empty-axis guard prevents <code>0 * inf</code> / <code>0 * nan</code> mismatch</td>
 </tr>
 <tr>
-<td>Sibling maps over same domain</td>
-<td>Multi-output <code>IndexMap</code> (one pass)</td>
-<td><code>a, b = np.sin(x), np.cos(x)</code></td>
+<td><strong>Contraction-scan pushdown</strong> (<code>algebraic_rewrites.py</code>)</td>
+<td><code>Y = A @ B</code> followed by <code>np.cumsum(Y, axis=0\|1)</code></td>
+<td>Rewrites to <code>np.cumsum(A, 0) @ B</code> or <code>A @ np.cumsum(B, 1)</code></td>
+<td>Single-use dead <code>Y</code>, unmutated operands, pure factors, identity <code>init = 0</code></td>
 </tr>
 <tr>
-<td>Sibling reductions over same domain</td>
-<td>Multi-fold <code>IndexReduce</code> (one pass)</td>
-<td><code>lo, hi = np.min(x), np.max(x)</code></td>
+<td><strong>Terminal scan elimination</strong> (<code>algebraic_rewrites.py</code>)</td>
+<td><code>s = scan(⊕, x)</code> whose only live use is <code>s[-1]</code> (<code>n - 1</code>)</td>
+<td>Replaces <code>IndexScan</code> + $O(N)$ buffer with single-pass <code>IndexReduce</code></td>
+<td><code>s</code> freshly allocated and dead everywhere else; preserves <code>IndexError</code> on empty input when <code>init is None</code></td>
 </tr>
 <tr>
-<td>Sibling scatters on same <code>idx</code></td>
-<td>Multi-channel <code>IndexScatter</code></td>
-<td><code>par.scatter_add(B, idx, g)</code> + <code>h</code></td>
+<td><strong>Equal total-reduction dedup</strong> (<code>algebraic_rewrites.py</code>)</td>
+<td><code>a = X.sum(0); b = X.sum(1); a.sum(), b.sum()</code></td>
+<td>Reuses first scalar total instead of reducing twice</td>
+<td>Identical root 2D buffer (unmutated between reads), matching result dtype and associative <code>add</code></td>
 </tr>
 <tr>
-<td>Two-pass <code>max</code> + <code>sum(exp(x - m))</code></td>
-<td>Single-pass online <code>(m, s)</code> carry fold</td>
-<td><code>logsumexp</code> / <code>softmax</code></td>
+<td><strong>Single-pass dual-marginal fusion</strong> (<code>algebraic_rewrites.py</code>)</td>
+<td><code>a = f(i, j).sum(0)</code> and <code>b = f(i, j).sum(1)</code> over the same pure 2D expression <code>f</code></td>
+<td>Fuses into one cache-friendly row-major strip pass (<code>DUAL_MARGINAL_STRIP = 64</code>)</td>
+<td>Pure <code>f</code>, identical shapes, no intervening mutation of any buffer read by <code>f</code>, matching associative op and identity <code>init</code></td>
+</tr>
+<tr>
+<td><strong>Index network planning / GVE</strong> (<code>index_network.py</code>)</td>
+<td>Distributive <code>IndexMap(IndexReduce(...))</code> over ≥2 factors (<code>(+,*)</code>, tropical <code>(min/max,+)</code>, Boolean, <code>GF(2)</code>, inferred <code>(logaddexp,+)</code>)</td>
+<td>Chooses minimum-cost variable elimination order via exact partition search, interval DP, or greedy hypergraph planner</td>
+<td>Preserves shape checks, shared results, non-empty dimensions (<code>empty</code> dims retain source schedule to avoid <code>0 * inf</code>), and purity</td>
+</tr>
+<tr>
+<td><strong>Contraction reassociation</strong> (<code>reassociate.py</code>)</td>
+<td>Chained bilinear contractions <code>(A @ B) @ C</code> (including latent attention <code>Q @ (C_kv @ W_uk)ᵀ</code>)</td>
+<td>Emits runtime shape-guarded branch selecting lower-FLOP parenthesization</td>
+<td>Pure operands, no intervening mutation, associative distributive arithmetic</td>
 </tr>
 </tbody>
 </table>
-<p>On CUDA, independent contiguous elementwise maps of differing sizes (such as
-updating dozens of parameter tensors in an Adam step) also batch horizontally
-into one disjoint-union kernel to cut launch overhead.</p>
 <hr />
-<h2 id="tiling-locality-and-shape-specialization">Tiling, locality, and shape specialization<a class="headerlink" href="#tiling-locality-and-shape-specialization" title="Permanent link">&para;</a></h2>
-<ul>
-<li><strong>Generalized <code>IndexTile</code> + <code>TileStage</code>:</strong> blocks any rank <code>&gt;= 2</code>
-  <a href="../primitives/#map"><code>IndexMap</code></a> wrapping one
-  <a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a> (arbitrary folds, structured
-  <code>Carry</code> states, and prologues/epilogues) into explicit on-chip tile buffers
-  (<code>TileStage</code>), driving CPU L1/L2 cache tiles, <code>2×4</code> register jamming, GPU
-  <code>__shared__</code> / <code>threadgroup</code> staging, Metal <code>simdgroup_matrix</code>, and CUDA TF32
-  <code>mma.sync</code> from one IR.</li>
-<li><strong>Target-aware reduction interchange:</strong> guided by <code>TargetProfile</code> (L1/L2
-  cache size, GPU shared memory, warp width). On CPU, strided associative inner
-  reductions (<code>np.sum(X, axis=0)</code>) hoist outside L1-sized output strips; on
-  GPU, interchange is skipped so warps stay coalesced across columns. Stencils
-  are left untiled.</li>
-<li><strong>Associativity &amp; linear algebra:</strong> reductions parallelize and vectorize only
-  when the combiner is provably associative (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>and</code>,
-  <code>or</code>, <code>&amp;</code>, <code>|</code>, <code>^</code>); arbitrary user folds keep strict left-to-right order.
-  <code>a @ b</code> lowers to <code>Map(Reduce(+))</code> so prologues and epilogues fuse, while
-  standalone CPU float <code>a @ b</code> dispatches to NumPy's <code>cblas_?gemm</code> unless
-  <code>config.blas = False</code>.</li>
-<li><strong>Value &amp; shape-bucket specialization:</strong> size-1 broadcast dimensions are
-  static constants, compile-time arguments (<code>axis</code>, <code>keepdims</code>, tuple lengths)
-  specialize automatically, and tiled/GPU passes propagate power-of-2 shape
-  buckets and divisibility (<code>DimInfo(lo, hi, align)</code>) so aligned sizes
-  (<code>128, 256, 512, 1024, 4096</code>) share one branchless fast-path binary.</li>
-</ul>
-<p>Scalar algebraic simplifications (<code>x + 0</code>, <code>x * 1</code>, <code>x ** 2 → x * x</code>, zero-copy
-view arithmetic, and redundant broadcast/bounds check elimination) happen on
-the fly during IR construction, delegating low-level CSE, LICM, unrolling, and
-SIMD codegen to <code>clang</code>/<code>gcc</code>/NVRTC/Metal.</p>
+<h2 id="fusion">Classical fusion<a class="headerlink" href="#fusion" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Pass</th>
+<th>Triggering pattern</th>
+<th>Transformation</th>
+<th>Soundness guards</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Map distribution &amp; private workspace</strong> (<code>map_distribution.py</code>)</td>
+<td>Independent <code>IndexMap</code> allocating lane-private scratch arrays</td>
+<td>Distributes rectangular scratch into outer maps or interleaves bounded GPU workspace tiles</td>
+<td>Lane-invariant allocation size; preserves zero-trip checks; commits only when fusion eliminates or bounds intermediates</td>
+</tr>
+<tr>
+<td><strong>Vertical fusion</strong> (<code>fusion.py</code>)</td>
+<td><code>Map→Map</code> (incl. affine views/transposes), <code>Map→Reduce</code>, <code>Map→Filter</code>, <code>Map→Scatter</code>, <code>Scan→Map</code>, nested independent maps</td>
+<td>Single-pass fused operator with zero intermediate allocation</td>
+<td><strong>Alias safety</strong> (store-counter check prevents fusing past aliasing mutations), <strong>single-use cost guard</strong> (never duplicates expensive producers), pure body</td>
+</tr>
+<tr>
+<td><strong>Filter fusion</strong> (<code>fusion.py</code>)</td>
+<td><code>Filter→Filter</code> (<code>x[p][q]</code>); <code>Filter→Reduce</code> (<code>np.sum(x[x &gt; 0])</code>)</td>
+<td><code>IndexFilter(p ∧ q)</code>; zero-alloc guarded <code>IndexReduce(where=p)</code></td>
+<td>Single use of compacted indices; <strong>non-identity <code>init</code> guard</strong> requires explicit identity <code>init</code> so empty <code>np.min(x[mask])</code> still raises <code>ValueError</code></td>
+</tr>
+<tr>
+<td><strong>Sibling fusion</strong> (<code>fusion.py</code>)</td>
+<td>Adjacent maps, reductions, or scatters over the same domain/index; two-pass <code>max</code> + <code>sum(exp(x - m))</code></td>
+<td>Multi-output <code>IndexMap</code>, multi-fold <code>IndexReduce</code>, multi-channel <code>IndexScatter</code>, online <code>(m, s)</code> fold; CUDA disjoint-union batching</td>
+<td>Proven equal symbolic extents (<code>IndexFacts</code>), no intervening mutation of shared inputs, pure bodies</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="algebraic-tiling-scans-locality">Algebraic tiling, scans &amp; locality<a class="headerlink" href="#algebraic-tiling-scans-locality" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Pass</th>
+<th>Triggering pattern</th>
+<th>Transformation</th>
+<th>Soundness guards</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Monoidal tiling</strong> (<code>monoid_tile.py</code>)</td>
+<td>Row-normalized contractions (<code>softmax(Q @ Kᵀ) @ V</code>, <code>logsumexp(H @ W)</code>, Gaussian RBF, causal/window masks)</td>
+<td>Single-pass <code>IndexTile</code> with <code>MonoidalTilePlan</code> (<code>flash_monoid</code>, <code>monoid_lse</code>, CPU BLAS-tiled <code>monoid_lse</code>) + <code>TileInterval</code> mask pruning</td>
+<td>Verified associative rescaled monoid <code>(m, l, o)</code>, no intermediate reuse outside consumer, pure mask predicate</td>
+</tr>
+<tr>
+<td><strong>Row pipeline fusion</strong> (<code>fusion.py</code>)</td>
+<td>Multi-stage per-row reduction + normalization chains (LayerNorm, RMSNorm)</td>
+<td>Single-pass GPU warp-row pipeline</td>
+<td>Matching row extents, pure elementwise stages</td>
+</tr>
+<tr>
+<td><strong>Chunkwise scan</strong> (<code>tile_scan.py</code>)</td>
+<td>Affine (<code>s = a*s + b</code>) or bilinear matrix-state <code>for t:</code> loops</td>
+<td>Division-free <code>C = 64</code> chunkwise GEMMs + parallel inter-chunk <code>IndexScan</code></td>
+<td>Exact affine/bilinear form verified on loop body; zero-safe decay products (no division by <code>cumprod(a)</code>)</td>
+</tr>
+<tr>
+<td><strong>Pairwise fold tiling</strong> (<code>pairwise_fold.py</code>)</td>
+<td><code>IndexMap</code> wrapping ordered <code>IndexReduce</code> (<code>argmin</code>, <code>par.fold</code>, <code>topk_fold</code>) over pairwise scores</td>
+<td>Blocked L1/SRAM score tiles merged strictly left-to-right</td>
+<td>Preserves exact left-to-right tie-breaking and NaN semantics</td>
+</tr>
+<tr>
+<td><strong>Projected / interchanged / shared-factor / general tiling</strong> (<code>tiling.py</code>, <code>shared_factors.py</code>)</td>
+<td>Rank <code>≥ 2</code> map wrapping reduction (<code>@</code>, <code>einsum</code>, tropical); strided CPU <code>sum(axis=0)</code>; sibling contractions sharing a factor</td>
+<td><code>IndexTile</code> + <code>TileStage</code> (CPU L1/L2 + <code>2×4</code> register tiles, CPU BLAS, CUDA <code>cublasLt</code> / TF32 WMMA, Metal <code>simdgroup_matrix</code>)</td>
+<td>Associative combiner, no unhoistable checks or indirect gathers breaking tile bounds, disjoint output buffers</td>
+</tr>
+</tbody>
+</table>
 <hr />
 <h2 id="operator-differentiation-rules">Operator differentiation rules<a class="headerlink" href="#operator-differentiation-rules" title="Permanent link">&para;</a></h2>
-<p><code>par.grad</code> attaches one reverse rule per algebraic operator (rather than
-differentiating flattened loops). See <a href="../autodiff/">Automatic differentiation</a>
-and <a href="../algebra/#algebraic-rematerialization">Algebraic rematerialization</a>.</p>
+<p><code>par.grad</code> / <code>par.jvp</code> emit adjoints directly as <code>Index*</code> operators:</p>
 <table>
 <thead>
 <tr>
 <th>Forward operator</th>
-<th>Reverse adjoint given output cotangent <code>ȳ</code></th>
+<th>Reverse adjoint (<code>ȳ</code>)</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>Map(f, X)</code> (elementwise)</td>
+<td><code>Map(f, X)</code></td>
 <td><code>Map((∂f/∂x) * ȳ, X)</code> (summed over broadcast axes)</td>
 </tr>
 <tr>
-<td><code>Reduce(+, X)</code></td>
-<td><code>broadcast(ȳ, X.shape)</code></td>
-</tr>
-<tr>
-<td><code>Reduce(max, X)</code></td>
-<td><code>ȳ * (X == result) / tie_count</code></td>
-</tr>
-<tr>
-<td><code>Reduce(*, X)</code></td>
-<td><code>zero_safe(ȳ * result / X)</code></td>
+<td><code>Reduce(+, X)</code> / <code>Reduce(max, X)</code> / <code>Reduce(*, X)</code></td>
+<td><code>broadcast(ȳ)</code> / <code>ȳ * (X == res) / tie_count</code> / zero-safe <code>ȳ * res / X</code></td>
 </tr>
 <tr>
 <td><code>Scan(+, X)</code></td>
@@ -1956,27 +1876,21 @@ and <a href="../algebra/#algebraic-rematerialization">Algebraic rematerializatio
 <td><code>ȳ @ B.T</code>, <code>A.T @ ȳ</code></td>
 </tr>
 <tr>
-<td><code>X[idx]</code> (gather)</td>
-<td><code>par.scatter_add(len(X), idx, ȳ)</code></td>
+<td>Gather <code>X[idx]</code> ↔ <code>par.scatter_add(n, idx, v)</code></td>
+<td>Exact linear transpose (<code>IndexScatter</code> ↔ <code>IndexMap</code> gather)</td>
 </tr>
 <tr>
-<td><code>par.scatter_add(n, idx, v)</code></td>
-<td><code>ȳ[idx]</code> (gather)</td>
+<td>Attention / Cut Cross-Entropy / LayerNorm</td>
+<td>Algebraic rematerialization (<code>flash_monoid_bwd</code>, <code>cce_bwd</code>) saving only <code>O(T · D)</code> statistics</td>
 </tr>
 <tr>
-<td><code>np.sort(X)</code></td>
-<td><code>scatter(ȳ, inverse_permutation)</code></td>
+<td><code>IndexWavefront</code></td>
+<td>Forward-mode JVP linearized onto the same parallel hyperplanes (<code>wavefront_ad.py</code>)</td>
 </tr>
 </tbody>
 </table>
-<p>Arbitrary non-elementary reductions use <code>O(√N)</code> checkpointed reverse replay,
-general <code>par.map</code> bodies differentiate per element with thread-privatized
-adjoints, and runtime <code>if c: A else: B</code> evaluates both pure branches and
-selects values and adjoints by <code>c</code>.</p>
 <hr />
-<p><strong>Next:</strong> <a href="../supported/">Supported functions</a> lists the complete API and wrapper
-coverage, or return to <a href="../internals/">Compiler pipeline</a> for the end-to-end
-execution walkthrough.</p>
+<p><strong>See also:</strong> <a href="../algebra/">Algebraic graph &amp; optimization</a> · <a href="../internals/">Compiler pipeline</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
 
 
 
@@ -1994,6 +1908,8 @@ execution walkthrough.</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -2012,7 +1928,7 @@ execution walkthrough.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../algebra/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Algebraic optimization">
+          <a href="../algebra/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Algebraic graph &amp; optimization">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2022,7 +1938,7 @@ execution walkthrough.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Algebraic optimization
+                Algebraic graph & optimization
               </div>
             </div>
           </a>
@@ -2072,7 +1988,7 @@ execution walkthrough.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

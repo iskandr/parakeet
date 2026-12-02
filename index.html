@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Compile numerical Python and NumPy into fused native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.">
+        <meta name="description" content="Algebraic runtime compiler for NumPy, PyTorch, and pandas — fused native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -92,7 +92,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href="." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -207,14 +209,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="gallery/" class="md-tabs__link">
+        <a href="pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -343,7 +339,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -454,10 +456,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#example-nearest-neighbor" class="md-nav__link">
+  <a href="#what-parakeet-v139-gives-you" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Example: nearest neighbor
+        What Parakeet v1.39+ gives you
       
     </span>
   </a>
@@ -465,65 +467,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#install" class="md-nav__link">
+  <a href="#choose-your-starting-point" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Install
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#what-it-looks-like" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        What it looks like
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#what-parakeet-gives-you" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        What Parakeet gives you
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#recurring-styles" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Recurring styles
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#origins" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Origins
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#documentation-map" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Documentation map
+        Choose your starting point
       
     </span>
   </a>
@@ -632,7 +579,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -709,62 +656,6 @@
   
   
     <li class="md-nav__item">
-      <a href="wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="backends/" class="md-nav__link">
         
   
@@ -772,7 +663,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -842,6 +733,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -879,7 +798,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -895,11 +814,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1257,7 +1232,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1534,10 +1509,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#example-nearest-neighbor" class="md-nav__link">
+  <a href="#what-parakeet-v139-gives-you" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Example: nearest neighbor
+        What Parakeet v1.39+ gives you
       
     </span>
   </a>
@@ -1545,65 +1520,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#install" class="md-nav__link">
+  <a href="#choose-your-starting-point" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Install
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#what-it-looks-like" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        What it looks like
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#what-parakeet-gives-you" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        What Parakeet gives you
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#recurring-styles" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Recurring styles
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#origins" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Origins
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#documentation-map" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Documentation map
+        Choose your starting point
       
     </span>
   </a>
@@ -1645,205 +1565,154 @@
 <div class="pk-intro">
 <div class="pk-identity">
 <h1 id="_1"><img alt="Parakeet" class="pk-wordmark" height="520" src="assets/logo.png" width="1746" /><a class="headerlink" href="#_1" title="Permanent link">&para;</a></h1>
-<p class="pk-lead">A data-parallel compiler for numerical Python.</p>
-<p>Write ordinary NumPy, Python comprehensions, loops, or explicit data-parallel
-operators (<a href="operators/#map"><code>par.map</code></a>, <a href="operators/#reduce"><code>par.reduce</code></a>,
-<a href="operators/#fold"><code>par.fold</code></a>, <a href="operators/#scan"><code>par.scan</code></a>,
-<a href="operators/#allpairs"><code>par.allpairs</code></a>). On the first call, Parakeet
-<a href="internals/#1-specialization">specializes</a> your function for its input types
-and ranks, <a href="algebra/">fuses and tiles</a> the array math algebraically, and
-compiles native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.</p>
+<p class="pk-lead">Algebraic runtime compiler for numerical Python.</p>
+<p class="pk-sub">
+Compile idiomatic NumPy, PyTorch <code>nn.Module</code>s, pandas <code>DataFrame</code>s,
+and data-parallel Python into fused, tiled native code for multi-core CPUs,
+Apple Metal, and NVIDIA CUDA — with composable autodiff and zero-copy device interop.
+</p>
+<div class="pk-actions">
 <p><a class="md-button md-button--primary" href="quickstart/">Get started</a>
-<a class="md-button" href="gallery/">Explore the gallery</a></p>
+<a class="md-button" href="pytorch/">PyTorch guide</a>
+<a class="md-button" href="release-benchmarks/">Benchmarks</a></p>
+</div>
 </div>
 <div class="pk-example">
-<h2 id="example-nearest-neighbor">Example: nearest neighbor<a class="headerlink" href="#example-nearest-neighbor" title="Permanent link">&para;</a></h2>
+<div class="tabbed-set tabbed-alternate" data-tabs="1:3"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><input id="__tabbed_1_3" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">NumPy Pairwise Search</label><label for="__tabbed_1_2">PyTorch <code>nn.Module</code></label><label for="__tabbed_1_3">pandas <code>DataFrame</code></label></div>
+<div class="tabbed-content">
+<div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">nearest_numpy</span><span class="p">(</span><span class="n">queries</span><span class="p">,</span> <span class="n">references</span><span class="p">):</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>  <span class="n">delta</span> <span class="o">=</span> <span class="n">queries</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">references</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>  <span class="n">d2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="mi">2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">d2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="k">def</span><span class="w"> </span><span class="nf">nearest_neighbor</span><span class="p">(</span><span class="n">queries</span><span class="p">,</span> <span class="n">refs</span><span class="p">):</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>  <span class="n">delta</span> <span class="o">=</span> <span class="n">queries</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">refs</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="mi">2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">),</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
 </code></pre></div>
-<p>Parakeet streams distances a tile at a time on both CPU and GPU, keeping only
-the winning index per tile rather than allocating the <code>N × M</code> distance matrix.
-Ties preserve NumPy's exact first-index rule.</p>
-<p><a href="release-benchmarks/#overview">Compare timings, scaling, and memory</a></p>
+<p>Streams L1/SRAM tiles on CPU, Metal, and CUDA without allocating the
+<code>N × M</code> distance matrix, preserving NumPy's exact first-index tie rule.</p>
+</div>
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="k">class</span><span class="w"> </span><span class="nc">Block</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">d</span><span class="p">):</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">norm</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">RMSNorm</span><span class="p">(</span><span class="n">d</span><span class="p">)</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">proj</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">ModuleDict</span><span class="p">({</span><span class="s2">"q"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">d</span><span class="p">)})</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>  <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">[</span><span class="s2">"q"</span><span class="p">](</span><span class="bp">self</span><span class="o">.</span><span class="n">norm</span><span class="p">(</span><span class="n">x</span><span class="p">))</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">"bd,bd-&gt;b"</span><span class="p">,</span> <span class="n">h</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="n">compiled</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">Block</span><span class="p">(</span><span class="mi">256</span><span class="p">)</span><span class="o">.</span><span class="n">cuda</span><span class="p">())</span>
+<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="n">loss</span> <span class="o">=</span> <span class="n">compiled</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">64</span><span class="p">,</span> <span class="mi">256</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">))</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+<a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>  <span class="c1"># zero-copy CUDA tensors + compiled VJP</span>
+</code></pre></div>
+<p>Borrows CUDA pointers directly on PyTorch's active stream and integrates
+with <code>torch.autograd</code> and standard PyTorch optimizers.</p>
+</div>
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pd</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="k">def</span><span class="w"> </span><span class="nf">summarize_orders</span><span class="p">(</span><span class="n">df</span><span class="p">,</span> <span class="n">min_qty</span><span class="o">=</span><span class="mi">2</span><span class="p">):</span>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>  <span class="n">kept</span> <span class="o">=</span> <span class="n">df</span><span class="o">.</span><span class="n">query</span><span class="p">(</span><span class="s2">"qty &gt;= @min_qty and region in ('US', 'EU')"</span><span class="p">)</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>  <span class="n">kept</span><span class="p">[</span><span class="s2">"rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">kept</span><span class="o">.</span><span class="n">price</span> <span class="o">*</span> <span class="n">kept</span><span class="o">.</span><span class="n">qty</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="k">return</span> <span class="n">kept</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"region"</span><span class="p">)[</span><span class="s2">"rev"</span><span class="p">]</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="s2">"sum"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">])</span>
+</code></pre></div>
+<p>Compiles static <code>df.query(...)</code> expressions and multi-channel
+<code>groupby().agg(...)</code> into a single parallel native pass over Arrow columns.</p>
 </div>
 </div>
-<h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>parakeet
+</div>
+</div>
+</div>
+<div class="pk-install">
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>pip<span class="w"> </span>install<span class="w"> </span>parakeet<span class="w">              </span><span class="c1"># Multi-core CPU (Python 3.11+, NumPy 2, C compiler)</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"parakeet[cuda12]"</span><span class="w">    </span><span class="c1"># + NVIDIA CUDA (NVRTC, Direct PTX, cublasLt, CUDA Graphs)</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"parakeet[metal]"</span><span class="w">     </span><span class="c1"># + Apple Silicon Metal (MSL + simdgroup_matrix)</span>
 </code></pre></div>
-<p>Requires Python 3.11+, NumPy 2, and a system C compiler. For GPU backends,
-install <code>parakeet[metal]</code> on Apple Silicon or <code>parakeet[cuda12]</code> with an NVIDIA
-GPU. This documentation site tracks the latest <code>master</code> branch automatically;
-to install unreleased features directly from GitHub, run
-<code>python -m pip install git+https://github.com/iskandr/parakeet.git</code>.</p>
-<h2 id="what-it-looks-like">What it looks like<a class="headerlink" href="#what-it-looks-like" title="Permanent link">&para;</a></h2>
-<p>Wrap a short Python function with <a href="api/#parakeet.jit"><code>@par.jit</code></a> and call it like normal Python.
-Parakeet compiles the types on the first call and runs native code after that.</p>
-<p><strong>Fused array math.</strong> Instead of allocating temporary arrays for <code>x * a</code>, <code>tanh(...)</code>, and <code>+ b</code>, Parakeet fuses the expression into one parallel pass over memory:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">affine_tanh</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">):</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">a</span><span class="p">)</span> <span class="o">+</span> <span class="n">b</span>
-</code></pre></div>
-<p><strong>Pairwise search without an <code>N × M</code> matrix.</strong> Even though this looks like 3D NumPy broadcasting, Parakeet streams tiles through cache or GPU shared memory and keeps only the winning index per query:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">nearest</span><span class="p">(</span><span class="n">queries</span><span class="p">,</span> <span class="n">refs</span><span class="p">):</span>
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">((</span><span class="n">queries</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">refs</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:])</span> <span class="o">**</span> <span class="mi">2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">),</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-</code></pre></div>
-<p><strong>Comprehensions over variable-length sequences.</strong> Filter a <a href="primitives/#expand"><code>RaggedArray</code></a> of DNA reads by Phred quality (or extract k-mers with a nested <code>for</code>) in parallel with plain Python comprehensions:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">keep_high_q</span><span class="p">(</span><span class="n">reads</span><span class="p">,</span> <span class="n">quals</span><span class="p">,</span> <span class="n">min_q</span><span class="o">=</span><span class="mf">25.0</span><span class="p">):</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  <span class="k">return</span> <span class="p">[</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span><span class="p">,</span> <span class="n">q</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">reads</span><span class="p">,</span> <span class="n">quals</span><span class="p">)</span> <span class="k">if</span> <span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">q</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="n">min_q</span><span class="p">]</span>
-</code></pre></div>
-<p><strong>Automatic differentiation.</strong> <a href="api/#parakeet.grad"><code>par.grad</code></a> and <a href="api/#parakeet.value_and_grad"><code>par.value_and_grad</code></a> differentiate straight through NumPy ops, loops, and plain Python classes / <a href="api/#parakeet.nn.Module"><code>par.nn.Module</code></a> objects:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">grad_w</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span><span class="k">lambda</span> <span class="n">w</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">((</span><span class="n">x</span> <span class="o">@</span> <span class="n">w</span> <span class="o">-</span> <span class="n">y</span><span class="p">)</span> <span class="o">**</span> <span class="mi">2</span><span class="p">))(</span><span class="n">w</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
-</code></pre></div>
-<p><strong>Direct <code>pandas</code> DataFrames.</strong> Pass a real <code>pandas.DataFrame</code> or <code>pandas.Series</code> straight into <a href="api/#parakeet.jit"><code>@par.jit</code></a> to run multi-core filtering, joins, rolling windows, and fused grouped aggregations (<a href="wrappers/#4-pandas-parakeetpandas"><code>parakeet.pandas</code></a>):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">dept_stats</span><span class="p">(</span><span class="n">df</span><span class="p">):</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>  <span class="k">return</span> <span class="n">df</span><span class="p">[</span><span class="n">df</span><span class="p">[</span><span class="s2">"active"</span><span class="p">]]</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"dept"</span><span class="p">)[</span><span class="s2">"salary"</span><span class="p">]</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="s2">"mean"</span><span class="p">,</span> <span class="s2">"std"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">])</span>
-</code></pre></div>
-<p><strong>Plain Python loops that parallelize automatically.</strong> Linear recurrences like an exponential moving average are rewritten into parallel chunk scans across CPU cores:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">ema</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.1</span><span class="p">):</span>
-<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty_like</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>  <span class="n">s</span> <span class="o">=</span> <span class="n">x</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>  <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">x</span><span class="p">)):</span>
-<a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">s</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">*</span> <span class="n">s</span> <span class="o">+</span> <span class="n">alpha</span> <span class="o">*</span> <span class="n">x</span><span class="p">[</span><span class="n">t</span><span class="p">]</span>
-<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>    <span class="n">out</span><span class="p">[</span><span class="n">t</span><span class="p">]</span> <span class="o">=</span> <span class="n">s</span>
-<a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>  <span class="k">return</span> <span class="n">out</span>
-</code></pre></div>
-<p><strong>Run the same function on Apple Metal or NVIDIA CUDA.</strong> Move arrays once with <a href="api/#parakeet.to_device"><code>par.to_device</code></a> and run the exact same <a href="api/#parakeet.jit"><code>@par.jit</code></a> function under <a href="api/#parakeet.options"><code>par.options(backend="cuda")</code></a> (or <code>"metal"</code>):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">x_gpu</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">to_device</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>  <span class="c1"># or "metal" on Apple Silicon</span>
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">):</span>
-<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>  <span class="n">y_gpu</span> <span class="o">=</span> <span class="n">affine_tanh</span><span class="p">(</span><span class="n">x_gpu</span><span class="p">,</span> <span class="n">a_gpu</span><span class="p">,</span> <span class="n">b_gpu</span><span class="p">)</span>
-</code></pre></div>
-<h2 id="what-parakeet-gives-you">What Parakeet gives you<a class="headerlink" href="#what-parakeet-gives-you" title="Permanent link">&para;</a></h2>
+<p>Core <code>parakeet</code> has <strong>zero non-NumPy runtime dependencies</strong>. Optional PyTorch,
+pandas, Apache Arrow, SciPy, and xarray adapters activate automatically when
+those libraries are imported.</p>
+</div>
+<h2 id="what-parakeet-v139-gives-you">What Parakeet v1.39+ gives you<a class="headerlink" href="#what-parakeet-v139-gives-you" title="Permanent link">&para;</a></h2>
 <div class="pk-prim-grid">
 <div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Idiomatic Python &amp; NumPy</strong></div>
-<p>Write NumPy expressions, comprehensions, explicit loops, ordinary Python classes
-(<a href="api/#parakeet.nn.Module"><code>par.nn.Module</code></a> / <code>@dataclass</code>), <code>pandas</code> DataFrames,
-or explicit operators (<a href="operators/#map"><code>par.map</code></a>,
-<a href="operators/#fold"><code>par.fold</code></a>, <a href="operators/#scan"><code>par.scan</code></a>,
-<a href="operators/#scatter_add"><code>par.scatter_add</code></a>,
-<a href="operators/#wavefront"><code>par.wavefront</code></a>). Unsupported constructs fail loudly
-with your exact source line.</p>
-<p><a href="language/">Compiled language</a> · <a href="operators/">Operators</a></p>
+<div class="pk-prim-head"><strong>Idiomatic Python, NumPy &amp; PyTorch</strong> <span class="pk-pill">Surface</span></div>
+<p>Compile NumPy broadcasting, comprehensions, loops, plain Python classes
+(<code>@dataclass</code>, <code>par.nn.Module</code>), native <strong><code>par.jit(torch.nn.Module)</code></strong>,
+<code>pandas.DataFrame</code> (<code>query</code>/<code>eval</code>/<code>groupby</code>/<code>merge_asof</code>), Apache Arrow,
+SciPy, xarray, and <code>RaggedArray</code> — or write explicit operators (<code>par.map</code>,
+<code>par.reduce</code>, <code>par.fold</code>, <code>par.scan</code>, <code>par.scatter_reduce</code>, <code>par.wavefront</code>).</p>
+<p><a href="language/">Language &amp; OOP</a> · <a href="pytorch/">PyTorch guide</a> · <a href="wrappers/">pandas &amp; Arrow</a></p>
 </div>
 <div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Automatic Fusion &amp; Tiling</strong></div>
-<p>Chained array expressions, boolean filters, same-key histograms, matrix
-products, pairwise distances, and online softmax attention fuse and tile into
-cache or GPU shared memory without materializing giant intermediates.</p>
-<p><a href="primitives/">How Parakeet optimizes</a> · <a href="algebra/">Algebraic optimization</a></p>
+<div class="pk-prim-head"><strong>Algebraic Graph Optimization &amp; Tiling</strong> <span class="pk-pill">Algebra</span></div>
+<p>Infers algebraic properties per specialization (<code>spec.algebra</code>) over a unified
+<strong><code>AlgebraicGraph</code></strong>, driving Generalized Variable Elimination (GVE),
+cross-statement contraction-marginal and contraction-scan pushdown,
+rescaled-monoid FlashAttention / Cut Cross-Entropy tiling, and chunkwise
+State-Space Duality (Mamba-2).</p>
+<p><a href="algebra/">Algebraic optimization</a> · <a href="rewrites/">Rewrite catalog</a> · <a href="primitives/">Index-space IR</a></p>
 </div>
 <div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Composable Gradients</strong></div>
-<p><a href="api/#parakeet.grad"><code>par.grad</code></a>,
-<a href="api/#parakeet.value_and_grad"><code>par.value_and_grad</code></a>,
-<a href="api/#parakeet.jvp"><code>par.jvp</code></a>, <a href="api/#parakeet.vjp"><code>par.vjp</code></a>, and
-<a href="api/#parakeet.hvp"><code>par.hvp</code></a> differentiate directly through loops, arrays,
-and <a href="api/#parakeet.nn.Module"><code>par.nn.Module</code></a> parameters, so forward pass,
-backward pass, and optimizer compile into one native step.</p>
-<p><a href="autodiff/">Automatic differentiation</a></p>
+<div class="pk-prim-head"><strong>Composable Autodiff &amp; Deep-Model Outlining</strong> <span class="pk-pill">Autodiff</span></div>
+<p>Reverse (<code>grad</code>, <code>value_and_grad</code>, <code>vjp</code>, <code>jacrev</code>), forward (<code>jvp</code>, <code>linearize</code>,
+<code>jacfwd</code>), and higher-order (<code>hvp</code>, <code>hessian</code>) AD emit the same <code>Index*</code> IR,
+with algebraic rematerialization and <code>O(√T)</code> checkpointed loops. Repeated layers
+outline automatically into <code>CallSub</code>, keeping compile time and IR size <strong>$O(1)$
+in model depth</strong>.</p>
+<p><a href="autodiff/">Automatic differentiation</a> · <a href="internals/">Compiler pipeline</a></p>
 </div>
 <div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Multi-core CPU, Metal &amp; CUDA</strong></div>
-<p>One Python function compiles to sequential C, multi-core threads, OpenMP, GCD,
-Apple Metal, or NVIDIA CUDA (with TF32 Tensor Cores). Keep arrays resident on
-device across calls with
-<a href="api/#parakeet.to_device"><code>par.to_device</code></a>.</p>
-<p><a href="backends/">Backends and GPUs</a> · <a href="release-benchmarks/">Benchmarks</a></p>
+<div class="pk-prim-head"><strong>Multi-Core CPU, Metal &amp; NVIDIA CUDA</strong> <span class="pk-pill">Targets</span></div>
+<p>Compiles one Python function to multi-core CPU (BLAS + SIMD + cache tiling),
+Apple Metal (<code>simdgroup_matrix</code>), or NVIDIA CUDA: zero-header NVRTC, Direct
+PTX (<code>cuda_compiler="ptx"</code>), <code>cublasLt</code> <code>fp16</code>/<code>bf16</code>, TF32 WMMA, <strong>Concurrent
+CUDA Graph DAGs</strong>, and automatic <strong><code>vram_budget_bytes</code> out-of-core streaming</strong>.</p>
+<p><a href="backends/">Backends &amp; VRAM streaming</a> · <a href="performance/">Performance</a> · <a href="release-benchmarks/">Benchmarks</a></p>
 </div>
 </div>
-<h2 id="recurring-styles">Recurring styles<a class="headerlink" href="#recurring-styles" title="Permanent link">&para;</a></h2>
-<p>Throughout the docs and <a href="gallery/">gallery</a>, examples use consistent suffixes
-so you can recognize each style at a glance:</p>
-<ul>
-<li><code>*_numpy</code>: NumPy broadcasting and array expressions</li>
-<li><code>*_comp</code>: Python comprehensions</li>
-<li><code>*_loop</code>: explicit Python <code>for</code> loops</li>
-<li><code>*_par</code>: explicit Parakeet operators (<a href="operators/#map"><code>par.map</code></a>,
-  <a href="operators/#allpairs"><code>par.allpairs</code></a>, <a href="operators/#fold"><code>par.fold</code></a>,
-  <a href="operators/#imap"><code>par.imap</code></a>, <a href="operators/#scatter_add"><code>par.scatter_add</code></a>,
-  <a href="operators/#scan"><code>par.scan</code></a>)</li>
-<li><code>*_helpers</code>: wrapped <a href="api/#parakeet.nn"><code>par.nn</code></a> / <a href="api/#parakeet.optim"><code>par.optim</code></a> helpers where applicable</li>
-<li><code>*_pandas</code> / <code>*_scipy</code>: tabular <a href="wrappers/#4-pandas-parakeetpandas"><code>parakeet.pandas</code></a> and <a href="wrappers/#2-scipy-parakeetscipy"><code>parakeet.scipy</code></a> wrappers</li>
-</ul>
-<p>For elementwise work like <code>tanh(x * alpha) + beta</code>, <code>_numpy</code>, <code>_comp</code>, and
-<code>_par</code> compile to the same single-pass parallel loop with zero temporary
-arrays; <code>_loop</code> compiles to a single sequential C loop:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanh_rescale_numpy</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">beta</span><span class="o">=</span><span class="mf">0.3</span><span class="p">):</span>
-<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span>
-<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>
-<a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>
-<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanh_rescale_comp</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">beta</span><span class="o">=</span><span class="mf">0.3</span><span class="p">):</span>
-<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">xi</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span> <span class="k">for</span> <span class="n">xi</span> <span class="ow">in</span> <span class="n">x</span><span class="p">])</span>
-<a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a>
-<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a>
-<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanh_rescale_loop</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">beta</span><span class="o">=</span><span class="mf">0.3</span><span class="p">):</span>
-<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a>  <span class="n">y</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty_like</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-<a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a>  <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">x</span><span class="p">)):</span>
-<a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a>    <span class="n">y</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span>
-<a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a>  <span class="k">return</span> <span class="n">y</span>
-<a id="__codelineno-9-17" name="__codelineno-9-17" href="#__codelineno-9-17"></a>
-<a id="__codelineno-9-18" name="__codelineno-9-18" href="#__codelineno-9-18"></a>
-<a id="__codelineno-9-19" name="__codelineno-9-19" href="#__codelineno-9-19"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-9-20" name="__codelineno-9-20" href="#__codelineno-9-20"></a><span class="k">def</span><span class="w"> </span><span class="nf">tanh_rescale_par</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">beta</span><span class="o">=</span><span class="mf">0.3</span><span class="p">):</span>
-<a id="__codelineno-9-21" name="__codelineno-9-21" href="#__codelineno-9-21"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="k">lambda</span> <span class="n">xi</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">tanh</span><span class="p">(</span><span class="n">xi</span> <span class="o">*</span> <span class="n">alpha</span><span class="p">)</span> <span class="o">+</span> <span class="n">beta</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
-</code></pre></div>
-<h2 id="origins">Origins<a class="headerlink" href="#origins" title="Permanent link">&para;</a></h2>
-<p>Parakeet grew out of compiler research at NYU (Courant Institute), first
-presented at USENIX HotPar '12 and formalized in the PhD theses of Eric
-Hielscher (2013) and Alex Rubinsteyn (2014). See
-<a href="philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>
-for papers, talks, and lineage.</p>
-<h2 id="documentation-map">Documentation map<a class="headerlink" href="#documentation-map" title="Permanent link">&para;</a></h2>
+<h2 id="choose-your-starting-point">Choose your starting point<a class="headerlink" href="#choose-your-starting-point" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
-<th>Section</th>
-<th>What is inside</th>
+<th>If you are coming from...</th>
+<th>What works out of the box</th>
 <th>Start here</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><strong><a href="quickstart/">Guide</a></strong> (how to use Parakeet)</td>
-<td>Quickstart, Python subset &amp; OOP, operators, autodiff, pandas/Arrow/SciPy wrappers, porting guide, GPUs, tuning, debugging</td>
-<td><a href="quickstart/">Quickstart</a> · <a href="porting/">Porting code</a> · <a href="language/">Python subset &amp; OOP</a></td>
+<td><strong>NumPy / SciPy / Numba</strong></td>
+<td>Broadcast fusion, tiled pairwise search, multi-core CPU &amp; GPU with <code>@par.jit</code></td>
+<td><a href="quickstart/">Quickstart</a> · <a href="porting/">Porting guide</a></td>
 </tr>
 <tr>
-<td><strong><a href="gallery/">Examples</a></strong></td>
-<td>Multi-style kernel gallery, nanoGPT training, bioinformatics &amp; structural biology, diverse algorithms</td>
-<td><a href="gallery/">Kernel gallery</a> · <a href="gallery/nanogpt/">Train nanoGPT</a> · <a href="bioinformatics/">Bioinformatics</a></td>
+<td><strong>PyTorch training &amp; inference</strong></td>
+<td><code>par.jit(model)</code> with zero-copy CUDA tensors, autograd VJP, <code>par.torch_op</code>, <code>RMSNorm</code>, <code>ModuleDict</code>, <code>einsum</code></td>
+<td><a href="pytorch/">PyTorch &amp; autograd</a> · <a href="gallery/nanogpt/">Train nanoGPT</a></td>
 </tr>
 <tr>
-<td><strong><a href="release-benchmarks/">Benchmarks</a></strong></td>
-<td>Release timings, first-call measurements and raw samples on NVIDIA A100 and 32-core CPU</td>
-<td><a href="release-benchmarks/">Release benchmarks</a></td>
+<td><strong>pandas, Arrow &amp; bioinformatics</strong></td>
+<td>Native <code>DataFrame.query</code>/<code>groupby</code>/<code>merge_asof</code>, Arrow PyCapsules, <code>RaggedArray</code>, <code>Alphabet</code>, <code>BitPackedArray</code></td>
+<td><a href="wrappers/">pandas, Arrow &amp; SciPy</a> · <a href="bioinformatics/">Bioinformatics</a></td>
 </tr>
 <tr>
-<td><strong><a href="philosophy/">Compiler</a></strong></td>
-<td>Design boundaries, pipeline architecture, coordinate-driven <code>Index*</code> IR, algebraic rewrites &amp; tiling</td>
-<td><a href="philosophy/">Design &amp; boundaries</a> · <a href="internals/">Compiler pipeline</a> · <a href="algebra/">Algebraic optimization</a></td>
-</tr>
-<tr>
-<td><strong><a href="api/">Reference</a></strong></td>
-<td>Public API, supported NumPy/SciPy/pandas functions, config options, migration, changelog</td>
-<td><a href="api/">API</a> · <a href="supported/">Supported functions</a> · <a href="changelog/">Changelog</a></td>
+<td><strong>Compiler internals &amp; benchmarks</strong></td>
+<td><code>AlgebraicGraph</code>, <code>Index*</code> IR, GVE, monoidal tiling, CUDA Graph DAGs, A100 &amp; 32-core CPU benchmarks</td>
+<td><a href="internals/">Compiler pipeline</a> · <a href="algebra/">Algebraic optimization</a> · <a href="release-benchmarks/">Release benchmarks</a></td>
 </tr>
 </tbody>
 </table>
+<hr />
+<p><em>Origins:</em> Parakeet grew out of compiler research at NYU's Courant Institute
+(USENIX HotPar '12; PhD theses of Eric Hielscher, 2013, and Alex Rubinsteyn,
+2014). See <a href="philosophy/#origins-and-research-lineage">Design, boundaries, and history</a>.</p>
 
 
 
@@ -1866,6 +1735,8 @@ for papers, talks, and lineage.</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1930,7 +1801,7 @@ for papers, talks, and lineage.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": ".", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": ".", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="assets/javascripts/bundle.a5f9d56c.min.js"></script>

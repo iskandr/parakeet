@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#index-space-ir-compilation-walkthrough" class="md-skip">
+        <a href="#index-space-ir-tiling" class="md-skip">
           Skip to content
         </a>
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -268,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -755,7 +729,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -771,11 +745,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1163,21 +1193,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#why-compile-through-an-operator-algebra" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Why compile through an operator algebra?
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#what-the-index-prefix-means" class="md-nav__link">
     <span class="md-ellipsis">
       
-        What does the Index prefix mean?
+        What the Index prefix means
       
     </span>
   </a>
@@ -1188,49 +1207,10 @@
   <a href="#why-this-set" class="md-nav__link">
     <span class="md-ellipsis">
       
-        A minimal, fundamental operator basis
+        The operator basis
       
     </span>
   </a>
-  
-    <nav class="md-nav" aria-label="A minimal, fundamental operator basis">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#generality-ragged-inputs-and-tiling-at-a-glance" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Generality, ragged inputs, and tiling at a glance
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#why-tiling-has-its-own-ir-node-indextile" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Why tiling has its own IR node (IndexTile)
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#when-parakeet-can-and-cannot-tile" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        When Parakeet can (and cannot) tile
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1238,19 +1218,19 @@
   <a href="#the-eight-operators" class="md-nav__link">
     <span class="md-ellipsis">
       
-        The Index* operators: traversal, generation, and contours
+        Core IR nodes
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="The Index* operators: traversal, generation, and contours">
+    <nav class="md-nav" aria-label="Core IR nodes">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#map" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. IndexMap: independent N-D grid
+        IndexMap
       
     </span>
   </a>
@@ -1261,7 +1241,7 @@
   <a href="#reduce-and-fold" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. IndexReduce: N-D axis collapse, multi-Carry folds &amp; guarded reductions
+        IndexReduce
       
     </span>
   </a>
@@ -1272,7 +1252,7 @@
   <a href="#scan" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. IndexScan: running prefixes &amp; recurrences
+        IndexScan
       
     </span>
   </a>
@@ -1283,7 +1263,7 @@
   <a href="#filter-and-expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. IndexFilter: 0/1 boolean compaction shortcut
+        IndexFilter
       
     </span>
   </a>
@@ -1294,7 +1274,7 @@
   <a href="#expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. IndexExpand: two-pass 1-to-K ragged emission
+        IndexExpand
       
     </span>
   </a>
@@ -1305,7 +1285,7 @@
   <a href="#scatter" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. IndexScatter: N-D data-dependent indexed accumulation
+        IndexScatter
       
     </span>
   </a>
@@ -1316,7 +1296,7 @@
   <a href="#wavefront" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. IndexWavefront: anti-diagonal hyperplane recurrences
+        IndexWavefront
       
     </span>
   </a>
@@ -1327,35 +1307,7 @@
   <a href="#tile" class="md-nav__link">
     <span class="md-ellipsis">
       
-        8. IndexTile: optimizer-emitted composable N-D blocking
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#worked-end-to-end-compilation-walkthroughs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Worked compilation walkthroughs
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Worked compilation walkthroughs">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#walkthrough-attention" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        1. Causal self-attention (O(T²) NumPy → O(T) tiled kernel)
+        IndexTile
       
     </span>
   </a>
@@ -1363,21 +1315,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#walkthrough-1nn" class="md-nav__link">
+  <a href="#callsub" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Exact 1-NN (broadcasting NumPy → tiled pairwise fold)
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#walkthrough-filter" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        3. Boolean masking → zero-allocation FilterReduce
+        CallSub
       
     </span>
   </a>
@@ -1423,7 +1364,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1698,21 +1639,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#why-compile-through-an-operator-algebra" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Why compile through an operator algebra?
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#what-the-index-prefix-means" class="md-nav__link">
     <span class="md-ellipsis">
       
-        What does the Index prefix mean?
+        What the Index prefix means
       
     </span>
   </a>
@@ -1723,49 +1653,10 @@
   <a href="#why-this-set" class="md-nav__link">
     <span class="md-ellipsis">
       
-        A minimal, fundamental operator basis
+        The operator basis
       
     </span>
   </a>
-  
-    <nav class="md-nav" aria-label="A minimal, fundamental operator basis">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#generality-ragged-inputs-and-tiling-at-a-glance" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Generality, ragged inputs, and tiling at a glance
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#why-tiling-has-its-own-ir-node-indextile" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Why tiling has its own IR node (IndexTile)
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#when-parakeet-can-and-cannot-tile" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        When Parakeet can (and cannot) tile
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1773,19 +1664,19 @@
   <a href="#the-eight-operators" class="md-nav__link">
     <span class="md-ellipsis">
       
-        The Index* operators: traversal, generation, and contours
+        Core IR nodes
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="The Index* operators: traversal, generation, and contours">
+    <nav class="md-nav" aria-label="Core IR nodes">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#map" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. IndexMap: independent N-D grid
+        IndexMap
       
     </span>
   </a>
@@ -1796,7 +1687,7 @@
   <a href="#reduce-and-fold" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. IndexReduce: N-D axis collapse, multi-Carry folds &amp; guarded reductions
+        IndexReduce
       
     </span>
   </a>
@@ -1807,7 +1698,7 @@
   <a href="#scan" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. IndexScan: running prefixes &amp; recurrences
+        IndexScan
       
     </span>
   </a>
@@ -1818,7 +1709,7 @@
   <a href="#filter-and-expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. IndexFilter: 0/1 boolean compaction shortcut
+        IndexFilter
       
     </span>
   </a>
@@ -1829,7 +1720,7 @@
   <a href="#expand" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. IndexExpand: two-pass 1-to-K ragged emission
+        IndexExpand
       
     </span>
   </a>
@@ -1840,7 +1731,7 @@
   <a href="#scatter" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. IndexScatter: N-D data-dependent indexed accumulation
+        IndexScatter
       
     </span>
   </a>
@@ -1851,7 +1742,7 @@
   <a href="#wavefront" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. IndexWavefront: anti-diagonal hyperplane recurrences
+        IndexWavefront
       
     </span>
   </a>
@@ -1862,35 +1753,7 @@
   <a href="#tile" class="md-nav__link">
     <span class="md-ellipsis">
       
-        8. IndexTile: optimizer-emitted composable N-D blocking
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#worked-end-to-end-compilation-walkthroughs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Worked compilation walkthroughs
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Worked compilation walkthroughs">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#walkthrough-attention" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        1. Causal self-attention (O(T²) NumPy → O(T) tiled kernel)
+        IndexTile
       
     </span>
   </a>
@@ -1898,21 +1761,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#walkthrough-1nn" class="md-nav__link">
+  <a href="#callsub" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Exact 1-NN (broadcasting NumPy → tiled pairwise fold)
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#walkthrough-filter" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        3. Boolean masking → zero-allocation FilterReduce
+        CallSub
       
     </span>
   </a>
@@ -2003,408 +1855,212 @@
   
 
 
-<h1 id="index-space-ir-compilation-walkthrough">Index-space IR &amp; compilation walkthrough<a class="headerlink" href="#index-space-ir-compilation-walkthrough" title="Permanent link">&para;</a></h1>
-<p>How Parakeet lowers Python, NumPy, and the user-facing <a href="../operators/"><code>par.*</code> operators</a>
-onto a small, coordinate-driven <code>Index*</code> IR core, and how real kernels compile
-end to end.</p>
-<p><strong>On this page:</strong>
-<a href="#why-compile-through-an-operator-algebra">Why an operator algebra</a> ·
-<a href="#what-the-index-prefix-means">What <code>Index</code> means</a> ·
-<a href="#why-this-set">The operator basis</a> ·
-<a href="#the-eight-operators">Operators &amp; dependence contours</a> ·
-<a href="#worked-end-to-end-compilation-walkthroughs">Worked walkthroughs</a> ·
-<a href="#inspecting-your-own-functions">Inspecting your own functions</a></p>
-<h2 id="why-compile-through-an-operator-algebra">Why compile through an operator algebra?<a class="headerlink" href="#why-compile-through-an-operator-algebra" title="Permanent link">&para;</a></h2>
-<p>NumPy is fast on a single call, but composing operations hits two walls:</p>
-<ul>
-<li><strong>Wasted memory traffic:</strong> <code>np.tanh(x * a) + b</code> sweeps RAM three times and
-  allocates two temporaries; four lines of attention allocate three <code>O(T²)</code>
-  matrices.</li>
-<li><strong>Slow custom loops:</strong> anything outside a built-in ufunc (pairwise search,
-  custom folds, dynamic programming, tree splits) either blows up memory via
-  broadcasting or drops into CPython.</li>
-</ul>
-<p>Traditional compilers flatten array code into C <code>for</code>-loops and then try to
-recover parallelism and cache reuse via fragile dependence analysis. Parakeet
-takes the opposite approach: it keeps array programs in <strong>algebraic operator
-form</strong> until the final lowering step, so fusion, tiling, and differentiation
-stay small, sound algebraic rewrites.</p>
-<hr />
-<h2 id="what-the-index-prefix-means">What does the <code>Index</code> prefix mean?<a class="headerlink" href="#what-the-index-prefix-means" title="Permanent link">&para;</a></h2>
-<p>At the Python surface, operators are <strong>array-driven</strong>: <code>par.map(f, X)</code> iterates
-over <code>X</code>, <code>X[:, None] - Y[None, :]</code> broadcasts shapes, <code>X.T</code> permutes axes, and
-<code>X[::2]</code> strides. Optimizing array-driven nodes directly would require a
-combinatorial explosion of fusion rules (<code>Map ∘ Transpose</code>, <code>Reduce ∘ Broadcast</code>,
-<code>Map ∘ Slice</code>, …).</p>
-<p>During <a href="../internals/#2-elaboration">elaboration</a>, Parakeet <strong>indexifies</strong> every
-array expression into a <strong>coordinate-driven</strong> <code>Index*</code> primitive:</p>
-<ul>
-<li><strong>No input array operands:</strong> an <code>Index*</code> node takes only an integer
-  coordinate box <code>shape = (N₀, N₁, …)</code> and a body parameterized by integer
-  indices <code>(i, j, …)</code> that read whatever buffers they need (<code>A[i, k]</code>, <code>B[k, j]</code>).</li>
-<li><strong>Views vanish:</strong> broadcasting, transposes, slices, comprehensions, and
-  <code>allpairs</code> collapse into plain integer index arithmetic before any optimizer
-  pass runs.</li>
-</ul>
+<h1 id="index-space-ir-tiling">Index-space IR &amp; tiling<a class="headerlink" href="#index-space-ir-tiling" title="Permanent link">&para;</a></h1>
+<p>This page introduces Parakeet's internal IR: <strong>7 core coordinate-driven
+<code>Index*</code> primitives</strong> (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>, <code>IndexFilter</code>,
+<code>IndexExpand</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>), plus the optimizer-emitted
+locality schedule (<code>IndexTile</code>) and outlined reusable blocks (<code>CallSub</code>). Every
+NumPy expression, comprehension, PyTorch module, pandas query, and
+<a href="../operators/">user-facing operator</a> lowers onto these 7 primitives during
+<a href="../internals/#2-elaboration">elaboration</a>.</p>
+<h2 id="what-the-index-prefix-means">What the <code>Index</code> prefix means<a class="headerlink" href="#what-the-index-prefix-means" title="Permanent link">&para;</a></h2>
+<p>At the Python surface, operations are <em>array-driven</em> (<code>X[:, None] - Y[None, :]</code>,
+<code>X.T</code>, <code>X[::2]</code>). Optimizing array-driven nodes directly causes a combinatorial
+explosion of rules (<code>Map ∘ Transpose</code>, <code>Reduce ∘ Broadcast</code>, …).</p>
+<p>Parakeet <strong>indexifies</strong> every expression into a coordinate-driven <code>Index*</code>
+operator that takes only an integer coordinate box <code>shape = (N₀, N₁, …)</code> and a
+body parameterized by integer indices <code>(i, j, …)</code>. Views, broadcasts,
+transposes, slices, and ragged CSR accesses collapse into plain integer address
+arithmetic before optimization begins.</p>
 <figure>
   <img alt="Indexification collapses diverse array-driven Python and NumPy operations into coordinate-driven IndexMap and IndexReduce primitives" src="../assets/diag-indexification.svg" />
 <br />
 <figcaption><strong>Figure 1.</strong> Indexification normalizes broadcasting, transposes, slices, comprehensions, and explicit <code>par.*</code> calls into coordinate-driven <code>IndexMap</code> and <code>IndexReduce</code> primitives.</figcaption>
 </figure>
-<p>One fusion rule (<code>IndexMap</code> into <code>IndexReduce</code>) then handles <code>np.sum(x * x)</code>,
-<code>np.sum(x.T[::2])</code>, <code>a @ b.T</code>, <code>np.einsum</code>, and broadcasting 1-NN with zero
-special cases.</p>
 <hr />
-<h2 id="why-this-set">A minimal, fundamental operator basis<a class="headerlink" href="#why-this-set" title="Permanent link">&para;</a></h2>
-<p>The Python surface exposes many convenience operators (<code>par.map</code>, <code>par.imap</code>,
-<code>par.allpairs</code>, <code>par.outer_map</code>, <code>par.reduce</code>, <code>par.fold</code>, <code>par.scan</code>,
-<code>par.filter</code>, <code>par.flatmap</code>, <code>par.wavefront</code>, and more — see
-<a href="../operators/">Data-parallel operators</a>), plus NumPy and comprehensions.
-During elaboration, all of them indexify onto a compact internal <code>Index*</code> IR
-organized by <strong>data-dependence topology</strong> and <strong>output cardinality</strong>: a small
-core of irreducible dependence primitives (<code>IndexMap</code>, <code>IndexReduce</code>,
-<code>IndexScan</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>, <code>IndexExpand</code>), a <code>0/1</code> boolean
-compaction shortcut (<code>IndexFilter</code>), and an optimizer-derived blocking schedule
-(<code>IndexTile</code>).</p>
+<h2 id="why-this-set">The operator basis<a class="headerlink" href="#why-this-set" title="Permanent link">&para;</a></h2>
+<p>The IR is organized by <strong>data-dependence topology</strong> and <strong>output cardinality</strong>:
+irreducible dependence primitives (<code>IndexMap</code>, <code>IndexReduce</code>, <code>IndexScan</code>,
+<code>IndexScatter</code>, <code>IndexWavefront</code>, <code>IndexExpand</code>), the <code>0/1</code> boolean compaction
+shortcut (<code>IndexFilter</code>), the optimizer-emitted locality schedule (<code>IndexTile</code>),
+and outlined reusable blocks (<code>CallSub</code>).</p>
 <figure>
   <img alt="Parakeet index-space operator basis: irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule" src="../assets/diag-operator-basis.svg" />
 <br />
-<figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: irreducible dependence patterns (green &amp; blue), the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code> (amber).</figcaption>
+<figcaption><strong>Figure 2.</strong> Parakeet's index-space operator basis: irreducible dependence patterns, the <code>0/1</code> boolean shortcut <code>IndexFilter</code>, and the optimizer-derived blocking schedule <code>IndexTile</code>.</figcaption>
 </figure>
-<h3 id="generality-ragged-inputs-and-tiling-at-a-glance">Generality, ragged inputs, and tiling at a glance<a class="headerlink" href="#generality-ragged-inputs-and-tiling-at-a-glance" title="Permanent link">&para;</a></h3>
-<p>Because Parakeet indexifies array expressions during elaboration, <strong>none of the
-<code>Index*</code> IR operators take array operands directly</strong>. Each operator takes only an
-integer index box <code>shape</code> and a body that reads arbitrary <code>k</code> buffers (and
-ragged CSR slices <code>offsets[i]..offsets[i+1]</code>) via <code>Load(buf, addr)</code>. As a
-result, multi-input and ragged computations work inside every operator with no
-special arity or ragged variants.</p>
 <table>
 <thead>
 <tr>
-<th>Operator</th>
-<th>Dimensionality</th>
-<th><code>k</code> inputs / ragged inputs</th>
-<th>Tiling &amp; blocking</th>
-<th>Basis role</th>
+<th>IR Node</th>
+<th>Domain &amp; Cardinality</th>
+<th>Execution &amp; Tiling</th>
+<th>Role</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href="#map"><code>IndexMap</code></a></td>
-<td>Arbitrary N-D (<code>shape = (N₀, N₁, …)</code>)</td>
-<td>Any <code>k</code> buffers, any rank, ragged CSR indexing</td>
-<td>Wrapped in <code>IndexTile</code> when enclosing a reduction or pairwise fold</td>
-<td><strong>Irreducible.</strong> Pure 0-dependency 1-to-1 grid</td>
+<td>Arbitrary N-D box, <code>1-to-1</code> independent</td>
+<td>Parallel grid; wrapped in <code>IndexTile</code> when enclosing reductions</td>
+<td>Irreducible 0-dependency grid</td>
 </tr>
 <tr>
 <td><a href="#reduce-and-fold"><code>IndexReduce</code></a></td>
-<td>Arbitrary N-D, multi-<code>Fold</code>, multi-<code>Carry</code>, optional <code>where</code></td>
-<td>Any <code>k</code> buffers / ragged slices</td>
-<td>K-tiled, <code>2×4</code> register-jammed, L1-strip interchanged, GPU shared-memory &amp; warp-reduced</td>
-<td><strong>Irreducible.</strong> Collapses N-D box to scalar/tuple state in <code>O(1)</code> registers</td>
+<td>Arbitrary N-D box → scalar/tuple <code>Fold</code> + <code>Carry</code>, optional <code>where</code></td>
+<td><code>O(log K)</code> parallel tree (associative) or ordered left-to-right <code>Carry</code></td>
+<td>Irreducible axis collapse</td>
 </tr>
 <tr>
 <td><a href="#scan"><code>IndexScan</code></a></td>
-<td>1-D prefix (<code>n</code>); nests inside <code>IndexMap</code> for N-D axes</td>
-<td>Any <code>k</code> buffers / ragged slices</td>
-<td>3-stage parallel chunk scan; affine/bilinear loops tiled into chunked GEMMs</td>
-<td><strong>Irreducible.</strong> Linear <code>0..i</code> prefix chain</td>
-</tr>
-<tr>
-<td><a href="#scatter"><code>IndexScatter</code></a></td>
-<td>Arbitrary N-D source <code>shape</code>, multi-channel (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>=</code>), optional <code>where</code></td>
-<td>Any <code>k</code> buffers / ragged slices</td>
-<td>Thread-privatized partial buffers on CPU/GPU when <code>dest_size</code> fits budget; sequential fallback otherwise</td>
-<td><strong>Irreducible.</strong> Irregular colliding writes (and exact AD adjoint of gather <code>x[idx]</code>)</td>
-</tr>
-<tr>
-<td><a href="#wavefront"><code>IndexWavefront</code></a></td>
-<td>N-D causal hyperplane DP, optional <code>band</code>, multi-field state</td>
-<td>Any <code>k</code> buffers</td>
-<td>Parallel along causal hyperplanes in rolling ring storage</td>
-<td><strong>Irreducible class (N-dimensional).</strong> Multi-axis causal DP over affine predecessor offsets</td>
-</tr>
-<tr>
-<td><a href="#expand"><code>IndexExpand</code></a></td>
-<td>1-D outer domain <code>n</code>, multi-output flat CSR <code>RaggedArray</code></td>
-<td>Any <code>k</code> buffers; primary producer/consumer of <code>RaggedArray</code></td>
-<td>Two-pass parallel count -&gt; prefix sum -&gt; parallel fill</td>
-<td><strong>Irreducible for 1-to-K ragged output.</strong> Variable-length compaction (<code>flatmap</code>, 1-clause ragged comprehensions; 2-clause read-to-k-mer comprehensions use an equivalent <code>IndexMap</code> + <code>cumsum</code> + <code>IndexMap</code> expansion)</td>
+<td>1-D causal prefix + fused <code>emit</code> (nests in <code>IndexMap</code> for N-D)</td>
+<td>3-stage parallel chunk scan or chunkwise GEMM duality</td>
+<td>Irreducible prefix recurrence</td>
 </tr>
 <tr>
 <td><a href="#filter-and-expand"><code>IndexFilter</code></a></td>
-<td>1-D (<code>[0, n)</code>) boolean predicate -&gt; <code>int64</code> indices + <code>count</code></td>
-<td>Any <code>k</code> buffers</td>
-<td>Two-pass parallel chunk count + prefix-sum compaction</td>
-<td><strong><code>0/1</code> shortcut of <code>IndexExpand</code>.</strong> Kept explicit so <code>Filter ∘ Filter -&gt; p ∧ q</code> and <code>Filter ∘ Reduce -&gt; IndexReduce(where=...)</code> fire cheaply</td>
+<td>1-D boolean predicate → compacted <code>int64</code> indices + count</td>
+<td>Two-pass count + prefix sum; folds into <code>IndexReduce(where=)</code></td>
+<td><code>0/1</code> shortcut of <code>IndexExpand</code></td>
+</tr>
+<tr>
+<td><a href="#expand"><code>IndexExpand</code></a></td>
+<td>1-D outer domain → <code>1-to-K</code> flat <code>RaggedArray</code> + CSR offsets</td>
+<td>Lock-free two-pass count → prefix sum → parallel emit</td>
+<td>Irreducible ragged expansion</td>
+</tr>
+<tr>
+<td><a href="#scatter"><code>IndexScatter</code></a></td>
+<td>N-D source → data-dependent destination bins (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>=</code>)</td>
+<td>Thread-privatized CPU partials or GPU atomics; AD adjoint of gather</td>
+<td>Irreducible irregular accumulation</td>
+</tr>
+<tr>
+<td><a href="#wavefront"><code>IndexWavefront</code></a></td>
+<td>N-D causal grid with static predecessor <code>offsets</code> &amp; hyperplane <code>normal</code></td>
+<td>Parallel per hyperplane in bounded rolling ring planes</td>
+<td>Irreducible N-D causal stencil/DP</td>
 </tr>
 <tr>
 <td><a href="#tile"><code>IndexTile</code></a></td>
-<td>Arbitrary N-D blocking (<code>tile_shape</code> with <code>None</code> for untiled axes) + <code>TileStage</code> scratch</td>
-<td>Any <code>k</code> staged operands/prologues, any rank</td>
-<td><em>Is</em> the tiling representation (<code>level = "cache" | "shared" | "register"</code>)</td>
-<td><strong>Derived locality schedule</strong> over <code>IndexMap</code> + <code>IndexReduce</code> (carries GPU <code>SharedTilePlan</code> / <code>MonoidalTilePlan</code> metadata for CUDA/Metal codegen)</td>
+<td>N-D blocking (<code>tile_shape</code>) + on-chip <code>TileStage</code> scratch</td>
+<td>CPU L1/L2 + <code>2×4</code> register tiles; Metal/CUDA shared memory + matrix units</td>
+<td>Derived composable locality schedule</td>
+</tr>
+<tr>
+<td><a href="#callsub"><code>CallSub</code></a></td>
+<td>Outlined homogeneous sub-function call</td>
+<td>Optimized &amp; compiled once; invoked across repeated layers</td>
+<td>$O(1)$ deep-model IR &amp; compile scaling</td>
 </tr>
 </tbody>
 </table>
-<h3 id="why-tiling-has-its-own-ir-node-indextile">Why tiling has its own IR node (<code>IndexTile</code>)<a class="headerlink" href="#why-tiling-has-its-own-ir-node-indextile" title="Permanent link">&para;</a></h3>
-<p>Tiling is a <strong>schedule</strong>, not a new mathematical operation: every <code>IndexTile</code>
-computes the exact same values as its untiled <code>IndexMap</code> / <code>IndexReduce</code> body.
-Parakeet keeps <code>IndexTile</code> explicit in the IR for two reasons:</p>
-<ol>
-<li><strong>Scratch staging (<code>TileStage</code>):</strong> Tiling pays off by loading a reused tile
-   of inputs (or a fused prologue like <code>relu(A[i, k])</code>) once into CPU L1 cache
-   or GPU <code>__shared__</code> / <code>threadgroup</code> memory and reusing it across all <code>(i, j)</code>
-   in the tile. A plain strip-mined loop has no structured place to hoist that
-   cooperative tile load and barrier.</li>
-<li><strong>Multi-level composition:</strong> Because <code>IndexTile.body</code> holds ordinary
-   operator IR, cache blocking (<code>level="cache"</code>), GPU shared memory
-   (<code>level="shared"</code>), and register jamming (<code>level="register"</code>) nest cleanly
-   before lowering to loops.</li>
-</ol>
-<h3 id="when-parakeet-can-and-cannot-tile">When Parakeet can (and cannot) tile<a class="headerlink" href="#when-parakeet-can-and-cannot-tile" title="Permanent link">&para;</a></h3>
-<p><strong>Parakeet can tile:</strong></p>
-<ul>
-<li><strong>Map-of-reduction (<code>tiling.py</code>):</strong> any <code>IndexMap</code> of rank <code>&gt;= 2</code> wrapping
-  one <code>IndexReduce</code> (any reduction rank, any number of folds, straight-line
-  prologue/epilogue) where operands have reusable indices (<code>A[i, k]</code>
-  independent of <code>j</code>, <code>B[k, j]</code> independent of <code>i</code>, or <code>k</code>-only vectors) above
-  <code>MIN_STATIC_SIZE = 256</code> (or dynamic sizes). Also <strong>reduction interchange</strong>
-  when the inner reduction is strided and the outer map's last axis is
-  unit-stride (<code>np.sum(X, axis=0)</code>).</li>
-<li><strong>Ordered pairwise folds (<code>pairwise_fold.py</code>):</strong> <code>IndexMap</code> wrapping an
-  ordered <code>IndexReduce</code> (<code>argmin</code>, <code>topk_fold</code>, <code>par.fold</code>) over an inner score
-  map, tiled into <code>(query_strip, ref_tile)</code> blocks merged strictly
-  left-to-right with zero <code>Q × R</code> allocation.</li>
-<li><strong>Rescaled-monoid reductions (<code>monoid_tile.py</code>):</strong> multi-pass row
-  normalizations (<code>max</code> -&gt; <code>exp(x - max)</code> -&gt; <code>sum</code> -&gt; weighted sum, such as
-  attention, Gaussian RBF, LogSumExp, and linear cross-entropy) merged via an
-  associative <code>(m, l, O)</code> monoid in one SRAM pass.</li>
-<li><strong>Chunkwise scans (<code>tile_scan.py</code>):</strong> affine (<code>s = a*s + b</code>) and bilinear
-  matrix-state recurrences split into parallel chunks.</li>
-</ul>
-<p><strong>Parakeet cannot tile (today):</strong></p>
-<ul>
-<li><strong>Non-associative or impure reductions:</strong> arbitrary user <code>par.reduce</code> whose
-  combiner is not proved associative, or bodies with array stores / unhoistable
-  checks inside the reduction.</li>
-<li><strong>Zero-reuse elementwise maps:</strong> pure 1-to-1 <code>IndexMap</code>s (<code>y = a + b</code>) gain
-  nothing from tiling.</li>
-<li><strong>Irregular data-dependent inner loads:</strong> indirect gathers (<code>A[idx[i], k]</code>)
-  that break rectangular tile bounds.</li>
-<li><strong>Wavefront DP (<code>IndexWavefront</code>)</strong> uses rolling hyperplanes.</li>
-<li><strong>Unrelated sibling reductions inside one <code>IndexMap</code></strong> that do not match a
-  monoidal or row-pipeline pattern.</li>
-</ul>
 <hr />
-<h2 id="the-eight-operators">The <code>Index*</code> operators: traversal, generation, and contours<a class="headerlink" href="#the-eight-operators" title="Permanent link">&para;</a></h2>
-<h3 id="map">1. <code>IndexMap</code>: independent N-D grid<a class="headerlink" href="#map" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> <code>0</code> inter-cell dependencies; arbitrary N-D <code>1-to-1</code> output grid (all coordinates sit on wave <code>t = 0</code>).</li>
-<li><strong>Rewrites unlocked:</strong> vertical chain fusion (<code>np.tanh(x * a) + b</code>), sibling merging (<code>sin(x), cos(x)</code>), nested map flattening, and CUDA horizontal batching.</li>
-<li><strong>Triggers:</strong> NumPy ufuncs, broadcasting, slices, <code>np.where</code>, comprehensions, <code>@</code> / <code>einsum</code> outer grid, <a href="../operators/#map"><code>par.map</code></a>, <a href="../operators/#imap"><code>par.imap</code></a>, <a href="../operators/#allpairs"><code>par.allpairs</code></a>, <a href="../operators/#outer_map"><code>par.outer_map</code></a>, <a href="../operators/#parfor"><code>par.parfor</code></a>.</li>
-</ul>
+<h2 id="the-eight-operators">Core IR nodes<a class="headerlink" href="#the-eight-operators" title="Permanent link">&para;</a></h2>
+<h3 id="map"><code>IndexMap</code><a class="headerlink" href="#map" title="Permanent link">&para;</a></h3>
+<p>Zero inter-cell dependencies; every coordinate sits on wave <code>t = 0</code>. Triggers on
+ufuncs, broadcasting, slices, <code>np.where</code>, comprehensions, <code>par.map</code>, <code>par.imap</code>,
+<code>par.allpairs</code>, <code>par.outer_map</code>, and <code>par.parfor</code>.</p>
 <figure>
   <img alt="IndexMap traversal and generation contour: independent parallel N-D grid" src="../assets/op-index-map.svg" />
 <br />
-<figcaption><strong>Figure 3.</strong> <code>IndexMap</code>: every coordinate <code>(i, j)</code> sits on the same parallel wave (<code>t = 0</code>) and generates <code>out[i, j]</code> independently.</figcaption>
+<figcaption><strong>Figure 3.</strong> <code>IndexMap</code>: every coordinate <code>(i, j)</code> executes independently on wave <code>t = 0</code>.</figcaption>
 </figure>
-<h3 id="reduce-and-fold">2. <code>IndexReduce</code>: N-D axis collapse, multi-<code>Carry</code> folds &amp; guarded reductions<a class="headerlink" href="#reduce-and-fold" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> collapses an arbitrary N-D box into one or more scalar accumulators (<code>folds</code>), each optionally carrying extra <a href="../algebra/#what-is-a-monoid">monoid</a> state fields (<code>Carry</code>) and an optional <code>where</code> predicate guard.</li>
-<li><strong>Execution:</strong> associative combiners (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, bitwise) run as an <code>O(log K)</code> parallel tree; ordered <code>Carry</code> folds (<code>argmin</code>, Welford variance, <a href="../operators/#fold"><code>par.fold</code></a>) stream in <code>O(1)</code> registers and merge strictly left-to-right to keep exact tie and NaN semantics.</li>
-<li><strong>Triggers:</strong> <code>sum</code>, <code>prod</code>, <code>min</code>, <code>max</code>, <code>mean</code>, <code>var</code>, <code>argmin</code>, <code>argmax</code>, inner dot of <code>@</code> / <code>einsum</code>, <a href="../operators/#reduce"><code>par.reduce</code></a>, <a href="../operators/#ireduce"><code>par.ireduce</code></a>, <a href="../operators/#fold"><code>par.fold</code></a>, <code>par.topk_fold</code>.</li>
-</ul>
+<h3 id="reduce-and-fold"><code>IndexReduce</code><a class="headerlink" href="#reduce-and-fold" title="Permanent link">&para;</a></h3>
+<p>Collapses an N-D coordinate box into one or more scalar accumulators (<code>folds</code>)
+with optional <code>Carry</code> state fields and optional <code>where</code> predicate guard.
+Associative combiners (built-in or proven by
+<a href="../algebra/#algebraic-property-inference">algebraic property inference</a>) run as
+parallel trees; ordered <code>Carry</code> folds (<code>argmin</code>, <code>par.fold</code>, <code>topk_fold</code>) merge
+strictly left-to-right to preserve exact tie and NaN rules.</p>
 <figure>
   <img alt="IndexReduce traversal contour: parallel binary reduction tree vs ordered left-to-right carry" src="../assets/op-index-reduce.svg" />
 <br />
-<figcaption><strong>Figure 4.</strong> <code>IndexReduce</code>: associative combiners collapse in an <code>O(log K)</code> parallel tree (left), while ordered <code>Carry</code> folds merge left-to-right to preserve exact tie and NaN semantics (right).</figcaption>
+<figcaption><strong>Figure 4.</strong> <code>IndexReduce</code>: parallel tree reduction for associative combiners vs. ordered left-to-right <code>Carry</code> merges.</figcaption>
 </figure>
-<h3 id="scan">3. <code>IndexScan</code>: running prefixes &amp; recurrences<a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> 1D causal prefix chain <code>y[i] = x₀ ⊕ … ⊕ xᵢ</code> with a fused <code>emit</code> block (<code>np.cumsum(x) * 2 + 1</code> in one pass); multi-axis scans compose cleanly by nesting <code>IndexScan</code> inside an outer <code>IndexMap</code>.</li>
-<li><strong>Execution:</strong> associative combiners run a 3-stage parallel chunk scan (local scan → chunk-totals scan → parallel offset add); affine and bilinear <code>for t:</code> loops rewrite via <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</li>
-<li><strong>Triggers:</strong> <code>np.cumsum</code>, <code>np.cumprod</code>, affine/bilinear <code>for t in range(T):</code> loops, <a href="../operators/#scan"><code>par.scan</code></a>.</li>
-</ul>
+<h3 id="scan"><code>IndexScan</code><a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
+<p>1-D causal prefix <code>y[i] = x₀ ⊕ … ⊕ xᵢ</code> with a fused <code>emit</code> block. Associative
+combiners execute via a 3-stage parallel chunk scan; affine and bilinear <code>for</code>
+loops rewrite via <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</p>
 <figure>
   <img alt="IndexScan traversal contour: causal prefix chain and 3-stage parallel chunk scan" src="../assets/op-index-scan.svg" />
 <br />
-<figcaption><strong>Figure 5.</strong> <code>IndexScan</code>: logical left-to-right prefix dependence executes via a 3-stage parallel chunk scan (or chunked GEMMs via chunkwise state-space duality for affine/bilinear recurrences).</figcaption>
+<figcaption><strong>Figure 5.</strong> <code>IndexScan</code>: logical prefix dependence lowered to a 3-stage parallel chunk scan or chunked GEMMs.</figcaption>
 </figure>
-<h3 id="filter-and-expand">4. <code>IndexFilter</code>: <code>0/1</code> boolean compaction shortcut<a class="headerlink" href="#filter-and-expand" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> <code>0/1</code> specialization of <code>IndexExpand</code> that evaluates <code>pred(i) ∈ {0, 1}</code> in parallel, prefix-sums kept counts, and compacts matching indices in order (<code>K ≤ N</code>).</li>
-<li><strong>Rewrites unlocked:</strong> merges chained filters (<code>Filter ∘ Filter → p ∧ q</code>) and folds <code>Filter ∘ Reduce</code> (<code>np.sum(x[x &gt; 0])</code>) directly into a zero-allocation guarded <code>IndexReduce(where=...)</code>.</li>
-<li><strong>Triggers:</strong> boolean masks <code>x[mask]</code>, <code>np.nonzero</code>, <code>np.flatnonzero</code>, <a href="../operators/#filter"><code>par.filter</code></a>, <a href="../operators/#filter_reduce"><code>par.filter_reduce</code></a>, <code>par.split_bytes</code>.</li>
-</ul>
+<h3 id="filter-and-expand"><code>IndexFilter</code><a class="headerlink" href="#filter-and-expand" title="Permanent link">&para;</a></h3>
+<p><code>0/1</code> specialization of <code>IndexExpand</code> kept explicit so <code>Filter ∘ Filter → p ∧ q</code>
+and <code>Filter ∘ Reduce → IndexReduce(where=...)</code> fire with zero intermediate
+allocation.</p>
 <figure>
   <img alt="IndexFilter traversal contour: boolean mask compacted in order via prefix offsets" src="../assets/op-index-filter.svg" />
 <br />
-<figcaption><strong>Figure 6.</strong> <code>IndexFilter</code>: evaluates <code>pred(i)</code> in parallel, computes compacted offsets via prefix sum, and writes only kept items in order.</figcaption>
+<figcaption><strong>Figure 6.</strong> <code>IndexFilter</code>: parallel predicate count, prefix offsets, and compacted emission.</figcaption>
 </figure>
-<h3 id="expand">5. <code>IndexExpand</code>: two-pass <code>1-to-K</code> ragged emission<a class="headerlink" href="#expand" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> lock-free variable-length <code>1-to-K</code> fan-out (generalizing <code>IndexFilter</code> to any <code>cᵢ ≥ 0</code>) emitting one or more flat arrays paired with CSR <code>offsets</code> as a <code>RaggedArray(values, offsets)</code>.</li>
-<li><strong>Execution:</strong> Pass 1 evaluates <code>count_fn(i)</code> in parallel and exclusive-scans CSR <code>offsets</code>; Pass 2 evaluates <code>emit_fn(i, k)</code> for <code>0 ≤ k &lt; cᵢ</code> in parallel with zero locks or dynamic reallocation.</li>
-<li><strong>Triggers:</strong> <a href="../operators/#flatmap"><code>par.flatmap</code></a>, <a href="../operators/#filter_pairs"><code>par.filter_pairs</code></a>, CIGAR expansion, sparse pair emission.</li>
-</ul>
+<h3 id="expand"><code>IndexExpand</code><a class="headerlink" href="#expand" title="Permanent link">&para;</a></h3>
+<p>Lock-free two-pass <code>1-to-K</code> ragged expansion (<code>count_fn</code> → exclusive prefix sum
+→ parallel <code>emit_fn</code>) powering <code>par.flatmap</code>, <code>par.filter_pairs</code>, ragged
+comprehensions, and <code>RaggedArray</code> gathers.</p>
 <figure>
   <img alt="IndexExpand traversal contour: count, prefix offsets, and parallel 1-to-K ragged emission" src="../assets/op-index-expand.svg" />
 <br />
-<figcaption><strong>Figure 7.</strong> <code>IndexExpand</code>: two-pass lock-free 1-to-K expansion (count → CSR prefix offsets → parallel emit into <code>RaggedArray</code>).</figcaption>
+<figcaption><strong>Figure 7.</strong> <code>IndexExpand</code>: lock-free two-pass 1-to-K expansion into <code>RaggedArray</code>.</figcaption>
 </figure>
-<h3 id="scatter">6. <code>IndexScatter</code>: N-D data-dependent indexed accumulation<a class="headerlink" href="#scatter" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> arbitrary N-D input domain folding one or more channels (<code>updates</code>) into data-dependent bins <code>buf[target] ⊕= val</code> via an associative combiner (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>assign</code>), with optional <code>where</code> guard.</li>
-<li><strong>Rewrites unlocked:</strong> algebraic transpose (adjoint) of gather <code>x[idx]</code> under <a href="../autodiff/"><code>par.grad</code></a>; sibling scatters sharing <code>target</code> fuse into one pass, lowering to thread-privatized histograms on CPU and parallel <code>atomicAdd</code> on CUDA.</li>
-<li><strong>Triggers:</strong> <code>np.bincount</code>, <code>np.add.at</code>, canonical <code>out[idx[i]] += v</code> loops, inverted <code>[np.sum(v[idx == b]) for b in range(n)]</code>, <a href="../operators/#scatter_add"><code>par.scatter_add</code></a>, <code>par.segmented_histogram2d</code>.</li>
-</ul>
+<h3 id="scatter"><code>IndexScatter</code><a class="headerlink" href="#scatter" title="Permanent link">&para;</a></h3>
+<p>Multi-channel associative scatter (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>=</code>) with optional
+<code>where</code> guard. Exact AD adjoint of gather <code>x[idx]</code>; sibling scatters sharing
+<code>target</code> fuse into one thread-privatized CPU pass or atomic CUDA kernel.</p>
 <figure>
   <img alt="IndexScatter traversal contour: irregular crossing writes folding into shared destination bins" src="../assets/op-index-scatter.svg" />
 <br />
-<figcaption><strong>Figure 8.</strong> <code>IndexScatter</code>: irregular data-dependent writes collide on target bins and fold via an associative <code>⊕</code> (privatized on CPU, atomic on GPU).</figcaption>
+<figcaption><strong>Figure 8.</strong> <code>IndexScatter</code>: colliding writes fold associatively via privatized CPU buffers or GPU atomics.</figcaption>
 </figure>
-<h3 id="wavefront">7. <code>IndexWavefront</code>: anti-diagonal hyperplane recurrences<a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
-<ul>
-<li>The operator holds the grid shape, coordinate variables, predecessor offsets, schedule normal and scalar state fields. Cells on one hyperplane execute independently.</li>
-<li>
-<p>A ring of planes retains the preceding states needed for the next update. Static signed offsets support skewed sweeps. The legacy banded 2D schedule bounds its iteration range on each diagonal.</p>
-</li>
-<li>
-<p><strong>Triggers:</strong> <a href="../operators/#wavefront"><code>par.wavefront</code></a>, <a href="../operators/#batched_wavefront"><code>par.batched_wavefront</code></a>, <a href="../operators/#soft_align"><code>par.soft_align</code></a>.</p>
-</li>
-</ul>
+<h3 id="wavefront"><code>IndexWavefront</code><a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
+<p>General N-D causal hyperplane recurrence parameterized by static predecessor
+<code>offsets</code> and hyperplane <code>normal</code>. Cells on each hyperplane run in parallel
+while a rolling ring buffer holds at most one more plane than the largest
+predecessor lag. Supports forward-mode linearization (<code>par.jvp</code>) on CPU and CUDA.</p>
 <figure>
   <img alt="IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies" src="../assets/op-index-wavefront.svg" />
 <br />
-<figcaption><strong>Figure 9.</strong> <code>IndexWavefront</code>: sweeps diagonal contours <code>d = i + j</code> sequentially while running all cells on each diagonal in parallel using a 3-slot rolling ring buffer.</figcaption>
+<figcaption><strong>Figure 9.</strong> <code>IndexWavefront</code>: parallel hyperplane sweep in bounded rolling storage.</figcaption>
 </figure>
-<h3 id="tile">8. <code>IndexTile</code>: optimizer-emitted composable N-D blocking<a class="headerlink" href="#tile" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Dependence &amp; shape:</strong> never written by users; partitions an arbitrary N-D index space into blocks (<code>tile_shape</code>), staging input slices into explicit on-chip <code>TileStage</code> buffers (<code>cache</code>, <code>shared</code>, or <code>register</code>) and nesting ordinary operator IR (including inner <code>IndexTile</code>s).</li>
-<li><strong>Targets unified:</strong> drives CPU L1/L2 cache blocking and <code>2×4</code> register jamming, Apple Metal <code>threadgroup</code> + <code>simdgroup_matrix</code> tiles, and NVIDIA CUDA <code>__shared__</code> double-buffered <code>cp.async</code> + TF32 <code>mma.sync</code> kernels from one IR (following <a href="https://cs.nyu.edu/media/publications/eric_h.pdf">Hielscher 2013</a>).</li>
-<li><strong>Triggers:</strong> automatic on <code>IndexMap</code> wrapping <code>IndexReduce</code> (<code>@</code>, <code>einsum</code>, tropical products, 1-NN, attention, linear cross-entropy, RBF).</li>
-</ul>
+<h3 id="tile"><code>IndexTile</code><a class="headerlink" href="#tile" title="Permanent link">&para;</a></h3>
+<p>Optimizer-emitted composable N-D blocking schedule (<code>level = "cache" | "shared"
+| "register"</code>) with explicit <code>TileStage</code> scratch buffers. Drives CPU L1/L2
+blocking + <code>2×4</code> register jamming, Metal <code>threadgroup</code> + <code>simdgroup_matrix</code>,
+and CUDA <code>__shared__</code> + TF32 <code>mma.sync</code> from one unified IR node.</p>
 <figure>
   <img alt="IndexTile traversal contour: coarse parallel output tiles with blocked K-strip SRAM staging" src="../assets/op-index-tile.svg" />
 <br />
-<figcaption><strong>Figure 10.</strong> <code>IndexTile</code>: partitions outputs into parallel tiles and streams K-strips through fast on-chip L1 cache or GPU shared memory.</figcaption>
+<figcaption><strong>Figure 10.</strong> <code>IndexTile</code>: parallel output tiles streaming K-strips through on-chip cache or GPU shared memory.</figcaption>
 </figure>
-<hr />
-<h2 id="worked-end-to-end-compilation-walkthroughs">Worked compilation walkthroughs<a class="headerlink" href="#worked-end-to-end-compilation-walkthroughs" title="Permanent link">&para;</a></h2>
-<p>Each walkthrough below starts from ordinary Python/NumPy and shows the exact
-compiled schedule Parakeet produces. (See <a href="../algebra/">Algebraic optimization</a>
-for the fusion and tiling diagrams, and <a href="../internals/#lowered-ir">Compiler architecture: Lowered IR</a>
-for raw SSA loop IR.)</p>
-<h3 id="walkthrough-attention">1. Causal self-attention (<code>O(T²)</code> NumPy → <code>O(T)</code> tiled kernel)<a class="headerlink" href="#walkthrough-attention" title="Permanent link">&para;</a></h3>
-<p>Start from four lines of ordinary NumPy:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">causal_attention</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">):</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>  <span class="n">causal</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">imap</span><span class="p">(</span><span class="k">lambda</span> <span class="n">i</span><span class="p">,</span> <span class="n">j</span><span class="p">:</span> <span class="n">i</span> <span class="o">&gt;=</span> <span class="n">j</span><span class="p">,</span> <span class="p">(</span><span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">k</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>  <span class="n">s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">causal</span><span class="p">,</span> <span class="p">(</span><span class="n">q</span> <span class="o">@</span> <span class="n">k</span><span class="o">.</span><span class="n">T</span><span class="p">)</span> <span class="o">*</span> <span class="mf">0.125</span><span class="p">,</span> <span class="o">-</span><span class="mf">1e9</span><span class="p">)</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>  <span class="n">e</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">s</span> <span class="o">-</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">s</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdims</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>  <span class="k">return</span> <span class="p">(</span><span class="n">e</span> <span class="o">/</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">e</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdims</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span> <span class="o">@</span> <span class="n">v</span>
-</code></pre></div>
-<p>Three general passes transform this function:</p>
-<ol>
-<li><strong>Indexification &amp; delayed fusion</strong> fold <code>causal</code>, <code>* 0.125</code>, and <code>np.where</code>
-   directly into <code>Q @ K.T</code> (so no <code>T × T</code> boolean mask is ever allocated),
-   leaving three <code>O(T²)</code> float buffers (<code>scores</code>, <code>exp_s</code>, <code>weights</code>).</li>
-<li><strong><code>normalize</code></strong> hoists <code>row_max</code> and <code>row_sum</code> out of the column loop so
-   each row reduction runs once instead of <code>T</code> times.</li>
-<li><strong><a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a> + <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-interval mask pruning</a></strong>
-   recognize the softmax-weighted contraction as an associative rescaled
-   <a href="../algebra/#what-is-a-monoid">monoid</a> <code>(m, l, o)</code> and drop all three
-   <code>O(T²)</code> buffers. <code>TileInterval</code> proves upper-triangular tiles
-   (<code>j0 &gt; i0 + BM - 1</code>) are fully masked and skips loading them, while interior
-   tiles run branchless.</li>
-</ol>
-<p><strong>Naive execution</strong> runs 4 separate passes and allocates three <code>O(T²)</code> buffers
-(<code>scores</code>, <code>exp_s</code>, <code>weights</code>). <strong>After monoidal tiling + mask pruning</strong>,
-Parakeet runs a single parallel tiled pass with zero <code>O(T²)</code> buffers:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">out</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">((</span><span class="n">T</span><span class="p">,</span> <span class="n">D</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">for</span> <span class="n">i0</span> <span class="ow">in</span> <span class="n">parallel_range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">BM</span><span class="p">):</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>  <span class="n">Q_tile</span> <span class="o">=</span> <span class="n">stage</span><span class="p">(</span><span class="n">q</span><span class="p">[</span><span class="n">i0</span> <span class="p">:</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span><span class="p">])</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>  <span class="n">m</span><span class="p">,</span> <span class="n">l</span><span class="p">,</span> <span class="n">o</span> <span class="o">=</span> <span class="n">fill</span><span class="p">(</span><span class="o">-</span><span class="n">inf</span><span class="p">),</span> <span class="n">fill</span><span class="p">(</span><span class="mf">0.0</span><span class="p">),</span> <span class="n">zeros</span><span class="p">((</span><span class="n">BM</span><span class="p">,</span> <span class="n">D</span><span class="p">))</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>  <span class="k">for</span> <span class="n">j0</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">BN</span><span class="p">):</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="k">if</span> <span class="n">j0</span> <span class="o">&gt;</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>  <span class="c1"># affine mask pruning: skip upper triangle</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>      <span class="k">continue</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">K_tile</span> <span class="o">=</span> <span class="n">stage</span><span class="p">(</span><span class="n">k</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">])</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="n">V_tile</span> <span class="o">=</span> <span class="n">stage</span><span class="p">(</span><span class="n">v</span><span class="p">[</span><span class="n">j0</span> <span class="p">:</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span><span class="p">])</span>
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    <span class="n">full</span> <span class="o">=</span> <span class="n">j0</span> <span class="o">+</span> <span class="n">BN</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">&lt;=</span> <span class="n">i0</span>  <span class="c1"># interior -&gt; branchless</span>
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    <span class="n">m</span><span class="p">,</span> <span class="n">l</span><span class="p">,</span> <span class="n">o</span> <span class="o">=</span> <span class="n">monoid_step</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">l</span><span class="p">,</span> <span class="n">o</span><span class="p">,</span> <span class="n">Q_tile</span><span class="p">,</span> <span class="n">K_tile</span><span class="p">,</span> <span class="n">V_tile</span><span class="p">,</span> <span class="n">full</span><span class="p">)</span>
-<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>
-<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>  <span class="n">out</span><span class="p">[</span><span class="n">i0</span> <span class="p">:</span> <span class="n">i0</span> <span class="o">+</span> <span class="n">BM</span><span class="p">]</span> <span class="o">=</span> <span class="n">o</span> <span class="o">/</span> <span class="n">l</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span>
-</code></pre></div>
-<p>Verify what fired with <code>par.show_rewrite(causal_attention, q, k, v).summary()</code>
-(see <a href="../rewrites/">Rewrite rules catalog</a>):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>Parakeet Algebraic Rewrite Report for `causal_attention`
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>  Laws triggered : Rescaled Semiring Monoid Tile Fusion, Affine Tile-Interval Mask Pruning
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>  Monoidal plans : flash_monoid
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>  Operators      : IndexMap 5 -&gt; 1 | IndexTile 1 | IndexScatter 0 -&gt; 0 | Carry folds 0
-</code></pre></div>
-<hr />
-<h3 id="walkthrough-1nn">2. Exact 1-NN (broadcasting NumPy → tiled pairwise fold)<a class="headerlink" href="#walkthrough-1nn" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">nearest</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">):</span>
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="n">delta</span> <span class="o">=</span> <span class="n">x</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">-</span> <span class="n">y</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="p">:]</span>
-<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>  <span class="n">d2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">delta</span> <span class="o">**</span> <span class="mi">2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">d2</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-</code></pre></div>
-<p><a href="#what-the-index-prefix-means">Indexification</a> turns the 3D broadcast <code>delta</code>
-and squared sum <code>d2</code> directly into index expressions inside <code>argmin</code>, eliminating
-both the <code>(Q, R, D)</code> difference tensor and <code>(Q, R)</code> distance matrix.
-<strong><a href="../algebra/#ordered-pairwise-folds-and-privatized-scatter">Ordered pairwise fold tiling</a></strong>
-then blocks the search into <code>16 × 128</code> L1/SRAM score tiles merged strictly
-left-to-right so ties and NaNs keep NumPy's exact first-index rule:</p>
-<p>Naive NumPy allocates <code>(Q, R, D)</code> and <code>(Q, R)</code> buffers. Parakeet compiles the
-same expression into an <code>8 KiB</code> L1 (or <code>16 KiB</code> GPU SRAM) tiled fold:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">out</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="n">Q</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">for</span> <span class="n">q0</span> <span class="ow">in</span> <span class="n">parallel_range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">Q</span><span class="p">,</span> <span class="mi">16</span><span class="p">):</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  <span class="n">best_d</span><span class="p">,</span> <span class="n">best_j</span> <span class="o">=</span> <span class="n">fill</span><span class="p">(</span><span class="o">+</span><span class="n">inf</span><span class="p">),</span> <span class="n">zeros</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>  <span class="k">for</span> <span class="n">r0</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">R</span><span class="p">,</span> <span class="mi">128</span><span class="p">):</span>  <span class="c1"># ordered in r0</span>
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="n">tile</span> <span class="o">=</span> <span class="n">microtile_2x4</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">q0</span> <span class="p">:</span> <span class="n">q0</span> <span class="o">+</span> <span class="mi">16</span><span class="p">],</span> <span class="n">y</span><span class="p">[</span><span class="n">r0</span> <span class="p">:</span> <span class="n">r0</span> <span class="o">+</span> <span class="mi">128</span><span class="p">])</span>
-<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>    <span class="n">best_d</span><span class="p">,</span> <span class="n">best_j</span> <span class="o">=</span> <span class="n">merge_ordered</span><span class="p">(</span><span class="n">best_d</span><span class="p">,</span> <span class="n">best_j</span><span class="p">,</span> <span class="n">tile</span><span class="p">,</span> <span class="n">r0</span><span class="p">)</span>
-<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>  <span class="n">out</span><span class="p">[</span><span class="n">q0</span> <span class="p">:</span> <span class="n">q0</span> <span class="o">+</span> <span class="mi">16</span><span class="p">]</span> <span class="o">=</span> <span class="n">best_j</span>
-</code></pre></div>
-<p>On CUDA and Metal, the same pass emits a 2-stage schedule: Stage 1 computes
-<code>16 KiB</code> shared-memory tiles and writes <code>O(Q · #tiles)</code> partial winners; Stage 2
-merges partial winners in global reference order.</p>
-<hr />
-<h3 id="walkthrough-filter">3. Boolean masking → zero-allocation <code>FilterReduce</code><a class="headerlink" href="#walkthrough-filter" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">pos_sum</span><span class="p">(</span><span class="n">x</span><span class="p">):</span>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">x</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">])</span>
-</code></pre></div>
-<p>Because the compacted index array has no other consumer and <code>add</code> has identity
-<code>0.0</code>, <strong><code>filter fusion</code></strong> collapses <code>IndexFilter</code> + <code>IndexReduce</code> into a single
-guarded parallel reduction with zero allocation and no gather bounds check:</p>
-<p>Instead of allocating a compacted index list and reading <code>x</code> twice, Parakeet
-emits one guarded parallel reduction:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">partials</span> <span class="o">=</span> <span class="n">parallel_chunks</span><span class="p">(</span><span class="n">N</span><span class="p">)</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">for</span> <span class="n">chunk</span> <span class="ow">in</span> <span class="n">partials</span><span class="p">:</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>  <span class="n">acc</span> <span class="o">=</span> <span class="mf">0.0</span>
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>  <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">chunk</span><span class="p">:</span>
-<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="k">if</span> <span class="n">x</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">:</span>
-<a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>      <span class="n">acc</span> <span class="o">+=</span> <span class="n">x</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
-<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="n">total</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">partials</span><span class="p">)</span>
-</code></pre></div>
+<h3 id="callsub"><code>CallSub</code><a class="headerlink" href="#callsub" title="Permanent link">&para;</a></h3>
+<p>Invocation of an outlined homogeneous sub-function created by
+<code>outline_repeated_blocks</code> (<code>outline.py</code>). Encapsulates repeated deep-model
+blocks (such as Transformer layers and their reverse-mode VJP slices) so every
+middle-end pass, lowering step, and native compiler invocation runs <strong>once per
+unique block</strong> rather than once per layer.</p>
 <hr />
 <h2 id="inspecting-your-own-functions">Inspecting your own functions<a class="headerlink" href="#inspecting-your-own-functions" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
-<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="c1"># 1. Summary of algebraic laws triggered and operator counts</span>
-<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">show_rewrite</span><span class="p">(</span><span class="n">causal_attention</span><span class="p">,</span> <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">)</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
-<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>
-<a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a><span class="c1"># 2. Generated C and GPU kernel source</span>
-<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">causal_attention</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">)</span>
-<a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">source</span><span class="p">)</span>  <span class="c1"># host C</span>
-<a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">kernels</span><span class="p">)</span>  <span class="c1"># CUDA or Metal kernels</span>
+<p>Every artifact of a compiled specialization lives on <code>spec = fn.specialize(*args)</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">fn</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">)</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">algebra</span><span class="p">)</span>             <span class="c1"># inferred algebraic laws &amp; AlgebraicGraph</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>  <span class="c1"># peak live input + intermediate memory</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">operators</span><span class="p">)</span>           <span class="c1"># pre-pass Index* operator IR</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>                  <span class="c1"># lowered loop IR</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">source</span><span class="p">)</span>              <span class="c1"># host C source</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">kernels</span><span class="p">)</span>             <span class="c1"># CUDA / Metal kernels</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="c1"># Summary of which algebraic rewrites fired</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">show_rewrite</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">)</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
 </code></pre></div>
-<p><strong>Next:</strong> <a href="../algebra/">Algebraic optimization</a> explains the algebraic rewrites
-that eliminate <code>O(N²)</code> memory, reorder contraction networks, parallelize <code>O(T)</code>
-recurrences, and rematerialize gradients without quadratic tapes.</p>
+<hr />
+<p><strong>Next:</strong> <a href="../algebra/">Algebraic graph &amp; optimization</a> explains how Parakeet
+infers algebraic properties per specialization (<code>spec.algebra</code>), lifts <code>Index*</code>
+IR into <code>AlgebraicGraph</code>, and runs GVE, cross-statement pushdown, and monoidal
+tiling.</p>
 
 
 
@@ -2422,6 +2078,8 @@ recurrences, and rematerialize gradients without quadratic tapes.</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -2457,13 +2115,13 @@ recurrences, and rematerialize gradients without quadratic tapes.</p>
         
         
           
-          <a href="../algebra/" class="md-footer__link md-footer__link--next" aria-label="Next: Algebraic optimization">
+          <a href="../algebra/" class="md-footer__link md-footer__link--next" aria-label="Next: Algebraic graph &amp; optimization">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Algebraic optimization
+                Algebraic graph & optimization
               </div>
             </div>
             <div class="md-footer__button md-icon">
@@ -2500,7 +2158,7 @@ recurrences, and rematerialize gradients without quadratic tapes.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

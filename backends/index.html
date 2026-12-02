@@ -6,14 +6,14 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/backends/">
       
       
-        <link rel="prev" href="../porting/">
+        <link rel="prev" href="../autodiff/">
       
       
         <link rel="next" href="../performance/">
@@ -27,7 +27,7 @@
     
     
       
-        <title>Backends & GPUs - Parakeet</title>
+        <title>Backends, GPUs & VRAM streaming - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#backends-and-gpus" class="md-skip">
+        <a href="#backends-gpus-vram-streaming" class="md-skip">
           Skip to content
         </a>
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -116,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Backends & GPUs
+              Backends, GPUs & VRAM streaming
             
           </span>
         </div>
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -270,11 +266,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -513,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -587,62 +589,6 @@
                 
   
   
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
     
   
   
@@ -662,7 +608,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -680,7 +626,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -736,6 +682,56 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="NVIDIA GPUs (CUDA)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#kernel-compilers-configcuda_compiler" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Kernel compilers (config.cuda_compiler)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tensor-cores-cublaslt-fp16-bf16-tf32" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tensor Cores &amp; cublasLt (fp16 / bf16 / TF32)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cuda-graph-capture-concurrent-dag-scheduling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CUDA Graph capture &amp; concurrent DAG scheduling
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#target-hull-checks-ci-simulator" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Target-hull checks &amp; CI simulator
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -743,6 +739,17 @@
     <span class="md-ellipsis">
       
         Device residency and data movement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#vram-budget-streaming" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        VRAM footprint estimation &amp; out-of-core streaming
       
     </span>
   </a>
@@ -814,6 +821,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -851,7 +886,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -867,11 +902,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1229,7 +1320,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1534,6 +1625,56 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="NVIDIA GPUs (CUDA)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#kernel-compilers-configcuda_compiler" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Kernel compilers (config.cuda_compiler)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tensor-cores-cublaslt-fp16-bf16-tf32" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tensor Cores &amp; cublasLt (fp16 / bf16 / TF32)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cuda-graph-capture-concurrent-dag-scheduling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CUDA Graph capture &amp; concurrent DAG scheduling
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#target-hull-checks-ci-simulator" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Target-hull checks &amp; CI simulator
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1541,6 +1682,17 @@
     <span class="md-ellipsis">
       
         Device residency and data movement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#vram-budget-streaming" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        VRAM footprint estimation &amp; out-of-core streaming
       
     </span>
   </a>
@@ -1615,22 +1767,22 @@
   
 
 
-<h1 id="backends-and-gpus">Backends and GPUs<a class="headerlink" href="#backends-and-gpus" title="Permanent link">&para;</a></h1>
+<h1 id="backends-gpus-vram-streaming">Backends, GPUs &amp; VRAM streaming<a class="headerlink" href="#backends-gpus-vram-streaming" title="Permanent link">&para;</a></h1>
 <p>Every backend runs the same compiled host C program; backends differ only in
-how parallel loops execute.</p>
+how parallel loops, matrix contractions, and device memory execute.</p>
 <table>
 <thead>
 <tr>
 <th><code>backend</code></th>
-<th>Parallel loops run on</th>
+<th>Parallel loops execute on</th>
 <th>Notes</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><code>"auto"</code></td>
-<td>Best available multi-core CPU strategy</td>
-<td>Default (same as <code>"multicore"</code>)</td>
+<td>Best multi-core CPU strategy</td>
+<td>Default (alias <code>"multicore"</code>)</td>
 </tr>
 <tr>
 <td><code>"c"</code></td>
@@ -1640,7 +1792,7 @@ how parallel loops execute.</p>
 <tr>
 <td><code>"threads"</code></td>
 <td>Parakeet's persistent thread pool</td>
-<td>POSIX; fork-safe; no extra runtime library</td>
+<td>POSIX; fork-safe; zero extra runtime dependency</td>
 </tr>
 <tr>
 <td><code>"gcd"</code></td>
@@ -1650,11 +1802,11 @@ how parallel loops execute.</p>
 <tr>
 <td><code>"openmp"</code></td>
 <td>Compiler's OpenMP runtime</td>
-<td>Requires <code>libgomp</code> / <code>libomp</code> (<code>brew install libomp</code> on macOS)</td>
+<td>Requires <code>libgomp</code> / <code>libomp</code></td>
 </tr>
 <tr>
 <td><code>"metal"</code> / <code>"mps"</code></td>
-<td>Apple GPU</td>
+<td>Apple Silicon GPU</td>
 <td><code>pip install "parakeet[metal]"</code></td>
 </tr>
 <tr>
@@ -1664,7 +1816,7 @@ how parallel loops execute.</p>
 </tr>
 <tr>
 <td><code>"gpu"</code></td>
-<td>Auto-selects <code>"metal"</code> on macOS, <code>"cuda"</code> elsewhere</td>
+<td><code>"metal"</code> on macOS, <code>"cuda"</code> elsewhere</td>
 <td>Portable GPU shorthand</td>
 </tr>
 <tr>
@@ -1674,35 +1826,35 @@ how parallel loops execute.</p>
 </tr>
 </tbody>
 </table>
-<p>Check what works on your machine at any time:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">parakeet</span><span class="o">.</span><span class="n">available_backends</span><span class="p">()</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="c1"># {'python': 'ok', 'c': 'ok', 'threads': 'ok', 'gcd': 'ok', 'openmp': 'ok', 'metal': 'ok',</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="c1">#  'cuda': 'unavailable: the CUDA backend needs CuPy, which is not installed. ...'}</span>
+<p>Inspect available backends and hardware profile:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">available_backends</span><span class="p">())</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">target_profile</span><span class="p">())</span>
 </code></pre></div>
-<p>Unavailable backends fail immediately when selected with install instructions,
-never later with a linker error.</p>
-<p>Backend selection follows strict precedence: <strong>per-call <code>_backend=</code> &gt;
-per-function <code>@par.jit(backend=...)</code> &gt; scoped <a href="../api/#parakeet.options"><code>par.options(...)</code></a>
-/ global <code>par.config.backend</code></strong>. A function pinned with <code>@par.jit(backend="cuda")</code>
-is not overridden by <code>par.config.backend</code> or <code>par.options(backend=...)</code>; pass
-<code>_backend=...</code> at the call site to override a pinned function.</p>
+<p>Backend selection follows strict precedence: <strong>per-call <code>_backend=</code></strong> &gt;
+<strong>per-function <code>@par.jit(backend=...)</code></strong> &gt; <strong>scoped <code>par.options(...)</code> / global
+<code>par.config.backend</code></strong>.</p>
+<hr />
 <h2 id="multi-core-cpu">Multi-core CPU<a class="headerlink" href="#multi-core-cpu" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Outermost parallelism:</strong> <a href="../operators/#map"><code>par.map</code></a>,
-  <a href="../operators/#allpairs"><code>par.allpairs</code></a>, <a href="../operators/#imap"><code>par.imap</code></a>,
-  <a href="../operators/#parfor"><code>par.parfor</code></a>, array expressions, comprehensions, and
-  associative reductions split across <code>config.num_threads</code> threads (default:
-  all cores). Nested parallel ops run sequentially inside each worker.</li>
-<li><strong>Grain threshold:</strong> Cheap loops run on the calling thread unless they have at
-  least <code>2 * config.parallel_grain</code> iterations (default <code>8,192</code> per chunk).
-  Loops containing inner loops always split.</li>
-<li><strong>Threads &amp; processes:</strong> Compiled functions release the GIL and are safe to
-  call concurrently from Python threads. With <code>multiprocessing</code>, use <code>"threads"</code>
-  (fork-safe) or set start method <code>"spawn"</code> when using <code>"openmp"</code> or <code>"gcd"</code>.</li>
+<li><strong>Outermost parallelism &amp; SIMD:</strong> array expressions, comprehensions,
+  <code>par.map</code>, <code>par.allpairs</code>, <code>par.imap</code>, <code>par.parfor</code>, and associative
+  reductions split across <code>config.num_threads</code> threads (default: all cores)
+  when loop length reaches <code>2 * config.parallel_grain</code> (default <code>8,192</code> per
+  chunk). Inner loops emit vectorizable SIMD pragmas (<code>#pragma omp simd</code>).</li>
+<li><strong>BLAS &amp; cache tiling:</strong> standalone floating-point <code>a @ b</code> and BLAS-tiled
+  monoidal log-sum-exp call NumPy's BLAS directly when <code>config.blas = True</code>.
+  Fused contractions and custom semirings tile to <code>config.tile_bytes</code> (default
+  half of per-core L2) with <code>2×4</code> register micro-tiles.</li>
+<li><strong>GIL-free concurrency:</strong> compiled functions release the Python GIL and are
+  safe to call concurrently from Python threads. With <code>multiprocessing</code>, use
+  <code>"threads"</code> (fork-safe) or <code>"spawn"</code> for <code>"openmp"</code> / <code>"gcd"</code>.</li>
 </ul>
+<hr />
 <h2 id="apple-gpus-metal">Apple GPUs (Metal)<a class="headerlink" href="#apple-gpus-metal" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"metal"</span><span class="p">)</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">blur_energy</span><span class="p">(</span><span class="n">img</span><span class="p">):</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">laplacian_energy</span><span class="p">(</span><span class="n">img</span><span class="p">):</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>  <span class="n">lap</span> <span class="o">=</span> <span class="p">(</span>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">img</span><span class="p">[</span><span class="mi">1</span><span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="mi">4</span>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="o">-</span> <span class="n">img</span><span class="p">[:</span><span class="o">-</span><span class="mi">2</span><span class="p">,</span> <span class="mi">1</span><span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
@@ -1712,94 +1864,123 @@ is not overridden by <code>par.config.backend</code> or <code>par.options(backen
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>  <span class="p">)</span>
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>  <span class="k">return</span> <span class="n">lap</span> <span class="o">**</span> <span class="mi">2</span>
 </code></pre></div>
-<p>Eligible parallel loops compile to Metal Shading Language (MSL) compute kernels,
-using Apple Silicon's <code>simdgroup_matrix</code> FP32 hardware units automatically on
-tiled contractions.</p>
+<p>Eligible parallel loops compile to Metal Shading Language (MSL) compute kernels
+and automatically use Apple Silicon's exact IEEE FP32 <code>simdgroup_matrix</code>
+hardware units for tiled contractions and monoidal attention/cross-entropy. On
+unified memory, Metal shares buffers with zero host-device copies.</p>
 <div class="admonition warning">
 <p class="admonition-title">Apple GPUs have no hardware <code>float64</code></p>
-<p>With explicit <code>backend="metal"</code>, loops touching <code>float64</code> data fail fast at
-compile time with <code>BackendUnavailable</code> during target-hull verification
-(before Metal kernel codegen runs). Pass <code>float32</code> arrays and <code>np.float32</code>
-scalars to run on Metal (Python float literals like <code>x * 2.0</code> preserve
-<code>float32</code> via NEP 50), or opt into CPU fallback with
-<code>par.options(device_fallback="warn")</code>.</p>
+<p>Under explicit <code>backend="metal"</code>, loops touching <code>float64</code> fail fast at
+compile time with <code>BackendUnavailable</code> during target-hull verification. Pass
+<code>float32</code> arrays (Python float literals like <code>x * 2.0</code> preserve <code>float32</code>
+under NEP 50), or opt into CPU fallback via <code>par.options(device_fallback="warn")</code>.</p>
 </div>
-<p>Loops also fail target-hull verification on GPU backends if they allocate
-dynamic heap arrays per iteration, select between buffers dynamically inside a
-parallel loop, call host-only runtime functions, exceed Metal's 28-buffer limit,
-or call libm functions Metal lacks (<code>lgamma</code>, <code>erfc</code>, <code>tgamma</code>). Control
-fallback behavior with <code>config.device_fallback</code>: <code>"error"</code> (default: fail fast
-on explicit <code>"metal"</code> / <code>"cuda"</code> / <code>"gpu"</code> backends), <code>"warn"</code> (run
-unsupported loops on CPU with a <code>FallbackWarning</code>), or <code>"silent"</code> (run on CPU
-quietly). Default <code>backend="auto"</code> runs on CPU and never triggers GPU fallback
-errors. Runtime errors inside GPU kernels (<code>IndexError</code>, <code>AssertionError</code>) still
-raise normal Python exceptions.</p>
+<hr />
 <h2 id="nvidia-gpus-cuda">NVIDIA GPUs (CUDA)<a class="headerlink" href="#nvidia-gpus-cuda" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">distances</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="n">C</span><span class="p">):</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">pairwise_sqdist</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="n">C</span><span class="p">):</span>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">allpairs</span><span class="p">(</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">((</span><span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">**</span> <span class="mi">2</span><span class="p">),</span> <span class="n">X</span><span class="p">,</span> <span class="n">C</span><span class="p">)</span>
 </code></pre></div>
-<p>Kernels are zero-header CUDA C++ (TF32 Tensor Cores use inline PTX
-<code>mma.sync.aligned.m16n8k8</code> with register-direct epilogues, avoiding <code>#include
-&lt;mma.h&gt;</code>) and compiled CUBIN binaries are cached persistently on disk under
-<code>config.cache_dir</code>. Select the CUDA kernel compiler via <code>config.cuda_compiler</code>
-(<code>PARAKEET_CUDA_COMPILER</code>):</p>
+<p>All scalar dtypes are supported (<code>float16</code>, <code>bfloat16</code>, <code>float32</code>, <code>float64</code>,
+complex, and integers).</p>
+<h3 id="kernel-compilers-configcuda_compiler">Kernel compilers (<code>config.cuda_compiler</code>)<a class="headerlink" href="#kernel-compilers-configcuda_compiler" title="Permanent link">&para;</a></h3>
+<p>Select the CUDA kernel compiler via <code>par.config.cuda_compiler</code> or
+<code>PARAKEET_CUDA_COMPILER</code>:</p>
 <ul>
-<li><strong><code>"nvrtc"</code> (default):</strong> compiles via NVRTC with LLVM IR optimizations and
-  caches CUBINs on disk. Requires only an NVIDIA driver and matching CuPy wheel.</li>
-<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from Parakeet's lowered parallel loop IR
-  (<a href="../internals/#lowered-ir"><code>ParLoop</code></a>) for elementwise, loop, atomic, and
-  warp-reduce kernels (loaded through the CUDA driver JIT), falling back to
-  NVRTC for tiled GEMMs and libm ops.</li>
+<li><strong><code>"nvrtc"</code> (default):</strong> compiles zero-header CUDA C++ via NVRTC and caches
+  compiled CUBIN binaries persistently under <code>config.cache_dir</code>.</li>
+<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from lowered <code>ParLoop</code> IR for
+  elementwise, loop, atomic, warp-reduce, and column-tiled multi-axis reduction
+  kernels (loaded through the CUDA driver JIT), falling back cleanly to NVRTC
+  for tiled GEMMs and libm transcendentals.</li>
 <li><strong><code>"nvcc"</code>:</strong> compiles via standalone <code>nvcc --cubin -O3</code> when installed on
   <code>PATH</code>.</li>
 </ul>
-<p>All dtypes including <code>float64</code> are supported. Enable TF32 Tensor Cores on
-<code>sm_80+</code> GPUs with <code>par.config.tensor_cores = True</code> (or
-<code>PARAKEET_TENSOR_CORES=1</code>).</p>
-<p><em>(TPUs are not supported: TPUs require XLA whole-program static-shape graphs,
-whereas Parakeet generates scalar C/MSL/CUDA kernels.)</em></p>
+<h3 id="tensor-cores-cublaslt-fp16-bf16-tf32">Tensor Cores &amp; <code>cublasLt</code> (<code>fp16</code> / <code>bf16</code> / TF32)<a class="headerlink" href="#tensor-cores-cublaslt-fp16-bf16-tf32" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong><code>cublasLt</code> dense &amp; strided-batch contractions:</strong> eligible affine dense and
+  strided-batch contractions dispatch to <code>cublasLt</code> on CUDA, preserving native
+  2-byte <code>float16</code> and <code>bfloat16</code> storage with <code>float32</code> accumulation and
+  single rounding on output.</li>
+<li><strong>TF32 WMMA Tensor Cores:</strong> enable on <code>sm_80+</code> GPUs with
+  <code>par.config.tensor_cores = True</code> (or <code>PARAKEET_TENSOR_CORES=1</code>). Fused tiled
+  contractions and monoidal FlashAttention kernels emit inline PTX
+  <code>mma.sync.aligned.m16n8k8</code> with register-direct epilogues (zero <code>#include &lt;mma.h&gt;</code>).</li>
+</ul>
+<h3 id="cuda-graph-capture-concurrent-dag-scheduling">CUDA Graph capture &amp; concurrent DAG scheduling<a class="headerlink" href="#cuda-graph-capture-concurrent-dag-scheduling" title="Permanent link">&para;</a></h3>
+<p>Repeated calls with resident device buffers automatically capture and replay
+CUDA Graphs (<code>PARAKEET_CUDA_GRAPHS=1</code>, enabled by default) to eliminate host
+launch overhead.</p>
+<p>Within each captured graph segment, Parakeet performs <strong>buffer-level RAW / WAR /
+WAW hazard analysis</strong> to construct a true <strong>concurrent CUDA Graph DAG</strong> rather
+than a serial launch chain: independent kernels touching disjoint device
+buffers execute concurrently on the GPU. Control DAG construction with
+<code>PARAKEET_CUDA_GRAPH_DAG</code> (enabled by default; set <code>PARAKEET_CUDA_GRAPH_DAG=0</code>
+for strictly linear graph edges).</p>
+<h3 id="target-hull-checks-ci-simulator">Target-hull checks &amp; CI simulator<a class="headerlink" href="#target-hull-checks-ci-simulator" title="Permanent link">&para;</a></h3>
+<p>Before GPU codegen, <code>par.verify_target_hull</code> checks GPU constraints (such as no
+dynamic per-thread heap allocation or Metal's 28-buffer limit). Configure
+fallback behavior with <code>config.device_fallback</code>: <code>"error"</code> (default on explicit
+GPU backends), <code>"warn"</code> (CPU fallback + <code>FallbackWarning</code>), or <code>"silent"</code>.</p>
 <details class="note">
-<summary>CI simulator and GPU test validation</summary>
-<p>In CI (no NVIDIA hardware), <code>PARAKEET_CUDA_SIMULATE=1</code> compiles generated
-CUDA kernels as host C++ and executes their thread grids on CPU.</p>
-<p>Full physical-GPU runs (L4, A10, A100, T4) validate the test suite,
-examples, and <a href="../release-benchmarks/">benchmarks</a> with strict device
-dispatch. To run tests on your own GPU:</p>
+<summary>CPU simulator &amp; GPU test validation</summary>
+<p>In CI without NVIDIA hardware, <code>PARAKEET_CUDA_SIMULATE=1</code> compiles
+generated CUDA kernels as host C++ and executes their thread grids on CPU.
+To run the full test suite on a local CUDA GPU:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nv">PARAKEET_TEST_BACKENDS</span><span class="o">=</span>cuda<span class="w"> </span><span class="nv">PARAKEET_DEVICE_THRESHOLD</span><span class="o">=</span><span class="m">1</span><span class="w"> </span>pytest
 </code></pre></div>
-<p>Or launch on Colab via <code>tools/colab_job.py</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>pip<span class="w"> </span>install<span class="w"> </span>runplz<span class="w"> </span>google-colab-cli
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>runplz<span class="w"> </span>colab<span class="w"> </span>tools/colab_job.py<span class="w">   </span><span class="c1"># T4; set PARAKEET_COLAB_GPU=A100 for A100</span>
-</code></pre></div>
 </details>
-<h2 id="device-residency-and-data-movement">Device residency and data movement<a class="headerlink" href="#device-residency-and-data-movement" title="Permanent link">&para;</a></h2>
-<p>Within a single <code>@par.jit</code> call, <strong>arrays stay on the GPU across consecutive
-kernels</strong>:</p>
-<ol>
-<li>The first GPU kernel touching an input uploads it; outputs allocated by the
-   compiled function are created directly on the device (and on Apple Silicon
-   unified memory, Metal shares buffers with zero copies).</li>
-<li>Later GPU kernels reuse resident buffers without copying back to the host.</li>
-<li>Temporary device buffers freed before the host touches them are never
-   downloaded.</li>
-<li>Only host-side loops, CPU fallbacks, BLAS calls, or returning to Python pull
-   modified buffers back to host memory.</li>
-</ol>
-<p><strong>Dispatch threshold:</strong> A parallel loop goes to the GPU when it has at least
-<code>1,024</code> elements and <code>elements × estimated_inner_iters &gt;= config.device_threshold</code>
-(default <code>32,768</code>). Tiny loops or low-parallelism outer loops stay on CPU where
-launch overhead would dominate.</p>
-<p><strong>Reusing inputs across calls:</strong> Wrap arrays with <code>par.to_device</code> to avoid
-re-uploading inputs on every call, and call <code>par.to_host</code> when Python needs the
-result:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">x_dev</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">to_device</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">):</span>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>  <span class="n">y_dev</span> <span class="o">=</span> <span class="n">my_kernel</span><span class="p">(</span><span class="n">x_dev</span><span class="p">)</span>
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="n">y_np</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">to_host</span><span class="p">(</span><span class="n">y_dev</span><span class="p">)</span>
-</code></pre></div>
+<p><em>(TPUs are not supported directly; for XLA/PJRT export of statically shaped
+graphs, see <a href="../operators/#typed-array-programs">Typed array programs &amp; StableHLO</a>.)</em></p>
 <hr />
-<p><strong>See also:</strong> <a href="../performance/">Performance &amp; tuning</a> · <a href="../configuration/">Configuration reference</a> · <a href="../release-benchmarks/#gpu-workloads-nvidia-a100">GPU benchmarks (NVIDIA A100)</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
+<h2 id="device-residency-and-data-movement">Device residency and data movement<a class="headerlink" href="#device-residency-and-data-movement" title="Permanent link">&para;</a></h2>
+<p>Within one <code>@par.jit</code> call, arrays remain resident on the GPU across
+consecutive kernels; temporary buffers freed before host access are never
+downloaded. To avoid re-uploading inputs across repeated calls, stage arrays
+once with <a href="../api/#parakeet.to_device"><code>par.to_device</code></a>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">x_dev</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">to_device</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">):</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  <span class="n">y_dev</span> <span class="o">=</span> <span class="n">my_kernel</span><span class="p">(</span><span class="n">x_dev</span><span class="p">)</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">y_np</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">to_host</span><span class="p">(</span><span class="n">y_dev</span><span class="p">)</span>
+</code></pre></div>
+<p>For PyTorch CUDA tensors, <code>par.jit(model)</code> and <code>@par.torch_op</code> borrow CUDA
+device pointers zero-copy directly on PyTorch's active stream (see
+<a href="../pytorch/">PyTorch &amp; autograd</a>).</p>
+<p><strong>Dispatch threshold:</strong> parallel loops dispatch to GPU when they have at least
+<code>1,024</code> elements and <code>elements × estimated_inner_iters &gt;= config.device_threshold</code>
+(default <code>32,768</code>).</p>
+<hr />
+<h2 id="vram-budget-streaming">VRAM footprint estimation &amp; out-of-core streaming<a class="headerlink" href="#vram-budget-streaming" title="Permanent link">&para;</a></h2>
+<p>Estimate peak live memory (inputs plus sweep-line peak intermediate buffers)
+directly on a specialization via <code>spec.footprint</code> (or via the standalone helper
+<a href="../api/#parakeet.estimate_memory_footprint"><code>par.estimate_memory_footprint</code></a>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">my_kernel</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">_backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="c1"># FootprintReport(peak=512.00 MiB, inputs=256.00 MiB, peak_temps=256.00 MiB)</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="c1">#   input        x: 128.00 MiB (134,217,728 bytes)</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="c1">#   ...</span>
+</code></pre></div>
+<p>To enforce a hard working-set ceiling (on GPU or CPU), set
+<code>par.config.vram_budget_bytes</code> (or <code>PARAKEET_VRAM_BUDGET_BYTES</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">,</span> <span class="n">vram_budget_bytes</span><span class="o">=</span><span class="mi">256</span> <span class="o">*</span> <span class="mi">1024</span> <span class="o">*</span> <span class="mi">1024</span><span class="p">):</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">my_kernel</span><span class="p">(</span><span class="n">huge_x</span><span class="p">)</span>
+</code></pre></div>
+<p>When estimated peak bytes exceed <code>vram_budget_bytes</code>:</p>
+<ol>
+<li><strong>Automatic algebraic chunked streaming:</strong> using proven laws from
+   <code>AlgebraicGraph</code> and <code>algebraic_properties</code>, Parakeet automatically
+   strip-mines <strong>elementwise maps</strong>, <strong>associative reductions</strong> (<code>+</code>, <code>*</code>,
+   <code>min</code>, <code>max</code>, <code>logaddexp</code>, bitwise), and <strong>associative prefix scans</strong> along
+   axis 0 into chunks that fit within the budget, transferring and combining
+   partial states cleanly (while refusing to slice functions whose values depend
+   on the full leading extent <code>len(x)</code> or global row coordinate <code>arange(len(x))</code>).</li>
+<li><strong>Diagnostic <code>MemoryError</code>:</strong> if a working set is genuinely unstreamable
+   within <code>vram_budget_bytes</code>, Parakeet raises an informative <code>MemoryError</code>
+   listing the top offending buffers instead of failing mid-run with an opaque
+   driver OOM.</li>
+</ol>
+<hr />
+<p><strong>See also:</strong> <a href="../performance/">Performance &amp; tuning</a> · <a href="../pytorch/">PyTorch &amp; autograd</a> · <a href="../configuration/">Configuration reference</a> · <a href="../release-benchmarks/#gpu-workloads-nvidia-a100">GPU benchmarks (NVIDIA A100)</a></p>
 
 
 
@@ -1817,6 +1998,8 @@ result:</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -1835,7 +2018,7 @@ result:</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../porting/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Porting code to Parakeet">
+          <a href="../autodiff/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Automatic differentiation">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1845,7 +2028,7 @@ result:</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Porting code to Parakeet
+                Automatic differentiation
               </div>
             </div>
           </a>
@@ -1895,7 +2078,7 @@ result:</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

@@ -6,17 +6,17 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/porting/">
       
       
-        <link rel="prev" href="../wrappers/">
+        <link rel="prev" href="../debugging/">
       
       
-        <link rel="next" href="../backends/">
+        <link rel="next" href="../pytorch/">
       
       
         
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -270,11 +266,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -513,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -590,14 +592,70 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
+      <a href="../backends/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    Library wrappers (pandas, Arrow, SciPy)
+    Backends, GPUs & VRAM streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../debugging/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors & debugging
   
 
     
@@ -678,10 +736,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#quick-mental-model" class="md-nav__link">
+  <a href="#porting-numpy-scipy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Quick mental model
+        Porting NumPy &amp; SciPy
       
     </span>
   </a>
@@ -689,38 +747,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#porting-pandas-code" class="md-nav__link">
+  <a href="#porting-pytorch" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Porting pandas code
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Porting pandas code">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#common-pandas-patterns-and-exact-rewrites" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Common pandas patterns and exact rewrites
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#porting-numpy-and-scipy-code" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Porting NumPy and SciPy code
+        Porting PyTorch
       
     </span>
   </a>
@@ -728,10 +758,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#porting-numba-code" class="md-nav__link">
+  <a href="#porting-pandas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Porting Numba code
+        Porting pandas
       
     </span>
   </a>
@@ -739,32 +769,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#porting-pytorch-and-jax-code" class="md-nav__link">
+  <a href="#porting-numba" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Porting PyTorch and JAX code
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#porting-plain-python-classes-and-structs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Porting plain Python classes and structs
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#troubleshooting-compiler-errors" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Troubleshooting compiler errors
+        Porting Numba
       
     </span>
   </a>
@@ -775,90 +783,6 @@
   
 </nav>
       
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../backends/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Backends & GPUs
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance & tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../debugging/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Errors & debugging
-  
-
-    
-  </span>
-  
-  
-
-      </a>
     </li>
   
 
@@ -901,7 +825,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -917,11 +841,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1279,7 +1259,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1554,10 +1534,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#quick-mental-model" class="md-nav__link">
+  <a href="#porting-numpy-scipy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Quick mental model
+        Porting NumPy &amp; SciPy
       
     </span>
   </a>
@@ -1565,38 +1545,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#porting-pandas-code" class="md-nav__link">
+  <a href="#porting-pytorch" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Porting pandas code
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Porting pandas code">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#common-pandas-patterns-and-exact-rewrites" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Common pandas patterns and exact rewrites
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#porting-numpy-and-scipy-code" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Porting NumPy and SciPy code
+        Porting PyTorch
       
     </span>
   </a>
@@ -1604,10 +1556,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#porting-numba-code" class="md-nav__link">
+  <a href="#porting-pandas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Porting Numba code
+        Porting pandas
       
     </span>
   </a>
@@ -1615,32 +1567,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#porting-pytorch-and-jax-code" class="md-nav__link">
+  <a href="#porting-numba" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Porting PyTorch and JAX code
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#porting-plain-python-classes-and-structs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Porting plain Python classes and structs
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#troubleshooting-compiler-errors" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Troubleshooting compiler errors
+        Porting Numba
       
     </span>
   </a>
@@ -1716,309 +1646,185 @@
 
 
 <h1 id="porting-code-to-parakeet">Porting code to Parakeet<a class="headerlink" href="#porting-code-to-parakeet" title="Permanent link">&para;</a></h1>
-<p>Most Python numerical, scientific, and tabular code runs inside <code>@par.jit</code> with
-very few edits. This guide shows what compiles directly, where Parakeet's
-compile-time boundary sits, and the smallest idiomatic rewrite whenever code
-crosses that boundary.</p>
-<p><strong>On this page:</strong>
-<a href="#quick-mental-model">Quick mental model</a> ·
-<a href="#porting-pandas-code">Porting pandas code</a> ·
-<a href="#porting-numpy-and-scipy-code">Porting NumPy and SciPy code</a> ·
-<a href="#porting-numba-code">Porting Numba code</a> ·
-<a href="#porting-pytorch-and-jax-code">Porting PyTorch and JAX code</a> ·
-<a href="#porting-plain-python-classes-and-structs">Porting plain Python classes and structs</a> ·
-<a href="#troubleshooting-compiler-errors">Troubleshooting compiler errors</a></p>
-<hr />
-<h2 id="quick-mental-model">Quick mental model<a class="headerlink" href="#quick-mental-model" title="Permanent link">&para;</a></h2>
-<p>Parakeet compiles a Python function once per argument <code>(rank, dtype, record schema)</code>
-and lowers every operation into a small coordinate-driven <code>Index*</code> IR.
-Four properties follow from that design:</p>
+<p>Most numerical Python, NumPy, PyTorch, pandas, and Numba code compiles with
+minimal changes. Four principles cover almost every difference:</p>
 <ol>
-<li><strong>Static types and schemas, dynamic shapes:</strong> Array lengths can vary freely
-   across calls without recompiling. Column names, field names, and dtypes must
-   be known at compile time.</li>
-<li><strong>Functional value semantics on objects and tables:</strong> Assigning <code>obj.x = v</code>,
-   <code>d["k"] = v</code>, or <code>df["col"] = expr</code> rebinds the local variable inside
-   <code>@par.jit</code> cleanly while leaving the caller's Python object untouched.
-   Always return the updated object or array.</li>
-<li><strong>Pure Python abstractions disappear at compile time:</strong> Ordinary Python
-   classes, <code>SimpleNamespace</code>, <code>@dataclass</code>, <code>parakeet.pandas</code> tables,
-   closures, and comprehensions inline completely with zero <code>PyObject</code> overhead.</li>
-<li><strong>General protocols instead of library sidecars:</strong> Parakeet recognizes
-   standard Python/NumPy/Arrow protocols (<code>__array__</code>, <code>__getattr__</code>,
-   <code>__arrow_c_stream__</code>, lazy <code>scipy.*</code> and <code>pandas.*</code> callables), so idiomatic
-   code usually works without rewriting to custom Parakeet APIs.</li>
+<li><strong>Static schemas &amp; ranks, dynamic lengths:</strong> array lengths vary freely
+   without recompiling; array <code>ndim</code>, dtypes, column names, and record fields
+   must be statically known.</li>
+<li><strong>Functional value semantics on objects and tables:</strong> <code>obj.x = v</code>,
+   <code>d["k"] = v</code>, and <code>df["col"] = expr</code> rebind locally inside <code>@par.jit</code> without
+   mutating caller-owned Python objects. Always return the updated object/frame.</li>
+<li><strong>Pure abstractions vanish at compile time:</strong> plain Python classes,
+   <code>@dataclass</code>, <code>par.nn.Module</code>, <code>DataFrame</code>s, and closures inline with zero
+   <code>PyObject</code> overhead.</li>
+<li><strong>Compile the outer unit:</strong> decorate the enclosing step/function so fusion,
+   algebraic rewrites, and GPU residency span helper boundaries.</li>
 </ol>
 <hr />
-<h2 id="porting-pandas-code">Porting pandas code<a class="headerlink" href="#porting-pandas-code" title="Permanent link">&para;</a></h2>
-<p>Real <code>pandas.DataFrame</code> and <code>pandas.Series</code> arguments cross <code>@par.jit</code>
-automatically (zero-copy via Arrow PyCapsules on pandas 3+, and via Arrow /
-ExtensionArray / NumPy adapters on pandas 2.x). Most "10 Minutes to pandas" and
-Kaggle-style pipelines compile unchanged:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pd</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">sales_summary</span><span class="p">(</span><span class="n">orders</span><span class="p">,</span> <span class="n">rates</span><span class="p">):</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>  <span class="c1"># Attribute &amp; bracket access, functional column assignment, NumPy ufuncs on Series</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>  <span class="n">orders</span><span class="p">[</span><span class="s2">"rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">orders</span><span class="o">.</span><span class="n">price</span> <span class="o">*</span> <span class="n">orders</span><span class="o">.</span><span class="n">qty</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>  <span class="n">orders</span><span class="p">[</span><span class="s2">"log_rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">orders</span><span class="o">.</span><span class="n">rev</span><span class="p">)</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>  <span class="c1"># String-key merge and string-key groupby with built-in callables</span>
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>  <span class="n">joined</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">orders</span><span class="p">,</span> <span class="n">rates</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"country"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"inner"</span><span class="p">)</span>
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>  <span class="n">joined</span><span class="p">[</span><span class="s2">"usd_rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">rev</span> <span class="o">*</span> <span class="n">joined</span><span class="o">.</span><span class="n">fx_rate</span>
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>  <span class="n">by_country</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"country"</span><span class="p">)</span><span class="o">.</span><span class="n">usd_rev</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="nb">len</span><span class="p">,</span> <span class="nb">min</span><span class="p">,</span> <span class="nb">max</span><span class="p">])</span>
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>
-<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>  <span class="c1"># Calendar extraction on naive datetime64 / Arrow timestamps</span>
-<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>  <span class="n">months</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">ts</span><span class="o">.</span><span class="n">dt</span><span class="o">.</span><span class="n">month</span>
-<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>  <span class="k">return</span> <span class="n">by_country</span><span class="p">,</span> <span class="n">months</span>
-</code></pre></div>
-<h3 id="common-pandas-patterns-and-exact-rewrites">Common pandas patterns and exact rewrites<a class="headerlink" href="#common-pandas-patterns-and-exact-rewrites" title="Permanent link">&para;</a></h3>
-<table>
-<thead>
-<tr>
-<th>Pattern in existing pandas code</th>
-<th>Status in Parakeet</th>
-<th>Idiomatic Parakeet form</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>df.col</code>, <code>df["col"]</code>, <code>df[["a", "b"]]</code>, <code>df[mask]</code>, <code>df.loc[mask, "col"]</code>, <code>df.iloc[:10]</code></td>
-<td>Works directly</td>
-<td>Unchanged</td>
-</tr>
-<tr>
-<td><code>df["new"] = df.a * df.b</code>, <code>df.assign(new=lambda d: d.a * d.b)</code></td>
-<td>Works directly (returns locally updated <code>df</code>)</td>
-<td>Return <code>df</code> (caller's Python frame is not mutated in place)</td>
-</tr>
-<tr>
-<td><code>np.log(df.price)</code>, <code>np.where(df.price &gt; 100, df.rev, 0.0)</code></td>
-<td>Works directly via <code>__array__</code> protocol</td>
-<td>Unchanged</td>
-</tr>
-<tr>
-<td><code>pd.merge</code>, <code>pd.concat</code>, <code>pd.merge_asof</code>, <code>pd.cut</code>, <code>pd.qcut</code>, <code>pd.isna</code>, <code>pd.notna</code></td>
-<td>Works directly (auto-registered when <code>pandas</code> is imported)</td>
-<td>Unchanged</td>
-</tr>
-<tr>
-<td><code>df.groupby("country")</code> (numeric or string keys, single or multi-key)</td>
-<td>Works directly (lexicographic string factorization)</td>
-<td>Unchanged</td>
-</tr>
-<tr>
-<td><code>df.groupby("k").col.agg([len, min, max])</code>, <code>.size()</code>, <code>.count()</code>, <code>.first()</code>, <code>.last()</code>, <code>.nunique()</code>, <code>.transform()</code>, <code>.apply()</code></td>
-<td>Works directly</td>
-<td>Unchanged</td>
-</tr>
-<tr>
-<td><code>df.ts.dt.{year,month,day,dayofweek,dayofyear,quarter,hour,minute,second,is_leap_year}</code></td>
-<td>Works directly on naive <code>datetime64</code> / Arrow timestamps</td>
-<td>Convert timezone-aware timestamps to UTC naive before <code>@par.jit</code></td>
-</tr>
-<tr>
-<td><code>df.apply(fn, axis=0)</code> and <code>df.apply(fn, axis=1)</code></td>
-<td>Works directly (compiled column loop / parallel row <code>IndexMap</code>)</td>
-<td>Return uniform scalar or array type per column/row</td>
-</tr>
-<tr>
-<td><code>df.sort_values(..., inplace=True)</code></td>
-<td>Rejected (<code>inplace=True</code> violates Copy-on-Write)</td>
-<td><code>df = df.sort_values(...)</code> and return <code>df</code></td>
-</tr>
-<tr>
-<td><code>df.query("price &gt; 100 and active")</code></td>
-<td>Dynamic string-eval DSL is not supported</td>
-<td><code>df[(df.price &gt; 100.0) &amp; df.active]</code></td>
-</tr>
-<tr>
-<td><code>pd.pivot_table(df, values="v", index="r", columns="c")</code></td>
-<td>Returns dense <code>PivotTable(index, columns, values)</code> instead of dynamically named columns</td>
-<td>Read <code>piv.index</code>, <code>piv.columns</code>, and 2D matrix <code>piv.values</code></td>
-</tr>
-<tr>
-<td><code>df["price"].fillna("Unknown")</code> (mixing float and string in one column)</td>
-<td>Static column dtypes cannot mix float and string</td>
-<td>Keep numeric sentinel or mask (<code>df["price"].fillna(0.0)</code> or <code>MaskedArray</code>)</td>
-</tr>
-<tr>
-<td>Automatic <code>Index</code> / <code>MultiIndex</code> alignment on <code>s1 + s2</code></td>
-<td>Tables are positional (<code>0..N-1</code>)</td>
-<td>Join explicitly with <code>pd.merge(df1, df2, on="key")</code></td>
-</tr>
-</tbody>
-</table>
-<hr />
-<h2 id="porting-numpy-and-scipy-code">Porting NumPy and SciPy code<a class="headerlink" href="#porting-numpy-and-scipy-code" title="Permanent link">&para;</a></h2>
+<h2 id="porting-numpy-scipy">Porting NumPy &amp; SciPy<a class="headerlink" href="#porting-numpy-scipy" title="Permanent link">&para;</a></h2>
 <p>Standard NumPy broadcasting, slicing, ufuncs, <code>np.einsum</code>, <code>np.linalg</code>,
-<code>np.unique(..., return_inverse=True)</code>, <code>np.searchsorted</code>, and <code>scipy.{special,linalg,spatial.distance,signal}</code>
-compile directly. A few habits unlock much better fusion and memory scaling:</p>
-<ol>
-<li><strong>Keep broadcasting expressions natural:</strong> Write <code>np.argmin(np.sum((q[:, None, :] - r[None, :, :]) ** 2, axis=2), axis=1)</code>
-   or <code>scipy.spatial.distance.cdist(q, r)</code> directly. Parakeet's pairwise fold
-   and monoidal tiling avoid materializing the <code>Q x R</code> intermediate matrix.</li>
-<li><strong>Avoid <code>out=</code> and <code>where=</code> kwargs on ufuncs:</strong> Write <code>y = np.where(mask, np.exp(x), 0.0)</code> instead of <code>np.exp(x, out=y, where=mask)</code>.</li>
-<li><strong>Replace Python lists of variable-length arrays/strings with <code>par.RaggedArray</code>:</strong>
-   Pass <code>list[str]</code> directly (auto-packed into <code>RaggedArray[uint8]</code>), or pack
-   ragged numeric rows via <code>par.RaggedArray.from_sequences(rows)</code>. Then filter
-   or transform with standard list comprehensions: <code>[r for r, q in zip(reads, quals) if np.mean(q) &gt;= 25.0]</code>.</li>
-<li><strong>Replace <code>np.random.default_rng()</code> inside <code>@par.jit</code> with <code>np.random.*</code>:</strong>
-   Use <code>np.random.randn(...)</code>, <code>np.random.uniform(...)</code>, or <code>np.random.randint(...)</code>
-   (or pass pre-generated noise arrays in from Python).</li>
-</ol>
-<hr />
-<h2 id="porting-numba-code">Porting Numba code<a class="headerlink" href="#porting-numba-code" title="Permanent link">&para;</a></h2>
-<p>Numba code often relies on explicit <code>for i in prange(n):</code> loops and manual
-temporary buffers because Numba's array fusion is narrower. When porting from
-Numba:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># Numba style:</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="c1"># @njit(parallel=True)</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="c1"># def hist_sum(keys, vals, n_bins):</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="c1">#   out = np.zeros(n_bins)</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="c1">#   for i in range(len(keys)):</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="c1">#     out[keys[i]] += vals[i]</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="c1">#   return out</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="c1"># Parakeet style (parallel thread-privatized IndexScatter on CPU and GPU):</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="k">def</span><span class="w"> </span><span class="nf">hist_sum</span><span class="p">(</span><span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">n_bins</span><span class="p">):</span>
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_bins</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"add"</span><span class="p">)</span>
-</code></pre></div>
-<ul>
-<li><strong><code>for i in prange(n):</code></strong> -&gt; <code>for i in par.parfor(n):</code> for explicit parallel
-  loops, or a comprehension <code>[f(i) for i in range(n)]</code> / <code>par.map(f, x)</code> for
-  pure elementwise transforms.</li>
-<li><strong>Manual prefix sums / EMA loops:</strong> Plain sequential <code>for t in range(n): s = a * s + b * x[t]</code>
-  recurrences are detected automatically and rewritten into parallel chunk scans.</li>
-<li><strong>Manual histogram loops with race conditions:</strong> Use <code>par.scatter_reduce(n, idx, vals, op="add"|"min"|"max"|"mul")</code>
-  or <code>np.add.at(out, idx, vals)</code> so Parakeet emits thread-privatized CPU buffers
-  or GPU atomics automatically.</li>
-<li><strong>No <code>nopython=True</code> or type signatures needed:</strong> <code>@par.jit</code> never falls back
-  silently to Python objects and specializes automatically per <code>(rank, dtype)</code>.</li>
-</ul>
-<hr />
-<h2 id="porting-pytorch-and-jax-code">Porting PyTorch and JAX code<a class="headerlink" href="#porting-pytorch-and-jax-code" title="Permanent link">&para;</a></h2>
-<p>Parakeet compiles functional NumPy code with automatic differentiation and GPU
-execution:</p>
+<code>np.unique(..., return_inverse=True)</code>, <code>np.searchsorted</code>, and
+<code>scipy.{special,linalg,spatial.distance,signal}</code> compile directly.</p>
 <table>
 <thead>
 <tr>
-<th>PyTorch / JAX idiom</th>
-<th>Parakeet equivalent</th>
+<th>Before (NumPy / SciPy idiom)</th>
+<th>After (Parakeet)</th>
+<th>Why</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>jax.jit(fn)</code></td>
-<td><code>@par.jit</code></td>
+<td><code>np.exp(x, out=y, where=m)</code></td>
+<td><code>y = np.where(m, np.exp(x), y)</code></td>
+<td>Ufunc <code>out=</code>/<code>where=</code> kwargs are unsupported; <code>np.where</code> fuses cleanly</td>
 </tr>
 <tr>
-<td><code>jax.grad(fn)</code> / <code>jax.value_and_grad(fn)</code></td>
-<td><code>par.grad(fn)</code> / <code>par.value_and_grad(fn)</code></td>
+<td><code>np.squeeze(x)</code></td>
+<td><code>np.squeeze(x, axis=1)</code></td>
+<td>Output rank (<code>ndim</code>) must be statically known</td>
 </tr>
 <tr>
-<td><code>jax.vmap(fn)</code></td>
-<td><code>par.map(fn, xs)</code></td>
+<td><code>list[np.ndarray]</code> of variable lengths</td>
+<td><code>par.RaggedArray.from_sequences(rows)</code> (or pass <code>list[str]</code> directly)</td>
+<td>Packs variable-length rows into CSR <code>RaggedArray</code> for parallel <code>IndexExpand</code></td>
 </tr>
 <tr>
-<td><code>jax.lax.scan(step, init, xs)</code></td>
-<td>Plain Python <code>for</code> loop (or <code>par.scan(op, xs, init=...)</code> for associative binary prefix scans)</td>
+<td><code>rng = np.random.default_rng(); rng.normal(...)</code></td>
+<td><code>np.random.randn(...)</code> inside <code>@par.jit</code> (or pass pre-generated noise)</td>
+<td>Compiled kernels use Parakeet's parallel counter-based RNG (<code>par.seed(...)</code>)</td>
 </tr>
 <tr>
-<td><code>torch.nn.Module</code> / Flax module</td>
-<td><code>par.nn.Module</code>, <code>@dataclass</code>, or a plain Python class (see below)</td>
-</tr>
-<tr>
-<td><code>x.to("cuda")</code> / <code>jax.device_put(x)</code></td>
-<td><code>x_gpu = par.to_device(x, backend="cuda")</code> (or <code>"metal"</code> on Apple Silicon)</td>
-</tr>
-<tr>
-<td>Running a compiled kernel on GPU</td>
-<td><code>with par.options(backend="cuda"): out = fn(x_gpu)</code></td>
+<td>Manual tiled distance loops</td>
+<td>Natural <code>np.argmin(np.sum((q[:, None] - r[None, :]) ** 2, axis=2), axis=1)</code> or <code>scipy.spatial.distance.cdist</code></td>
+<td>Pairwise fold &amp; monoidal tiling eliminate the <code>Q × R</code> buffer automatically</td>
 </tr>
 </tbody>
 </table>
-<blockquote>
-<p><strong>GPU tip:</strong> Keep inputs and outputs resident on GPU across iterations inside
-<code>with par.options(backend="cuda"):</code> and convert back once at the end with
-<code>par.to_host(out)</code> so host-device transfers do not dominate timing.</p>
-</blockquote>
 <hr />
-<h2 id="porting-plain-python-classes-and-structs">Porting plain Python classes and structs<a class="headerlink" href="#porting-plain-python-classes-and-structs" title="Permanent link">&para;</a></h2>
-<p>You do not need <code>@par.record</code> or <code>@dataclass</code> to pass structured state into
-<code>@par.jit</code> or differentiate through it with <code>par.grad</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="k">class</span><span class="w"> </span><span class="nc">LinearModel</span><span class="p">:</span>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">b</span><span class="p">):</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">w</span> <span class="o">=</span> <span class="n">w</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">b</span> <span class="o">=</span> <span class="n">b</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>  <span class="k">def</span><span class="w"> </span><span class="nf">predict</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="k">return</span> <span class="n">x</span> <span class="o">@</span> <span class="bp">self</span><span class="o">.</span><span class="n">w</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">b</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>
-<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>
-<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a><span class="k">class</span><span class="w"> </span><span class="nc">ResidualLinear</span><span class="p">(</span><span class="n">LinearModel</span><span class="p">):</span>
-<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>  <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">skip</span><span class="o">=</span><span class="mf">0.5</span><span class="p">):</span>
-<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>    <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">w</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span>
-<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">skip</span> <span class="o">=</span> <span class="n">skip</span>
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>  <span class="k">def</span><span class="w"> </span><span class="nf">predict</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
-<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>    <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">predict</span><span class="p">(</span><span class="n">x</span><span class="p">)</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">skip</span> <span class="o">*</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>
-<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>
-<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a><span class="n">model</span> <span class="o">=</span> <span class="n">ResidualLinear</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mf">1.0</span><span class="p">,</span> <span class="o">-</span><span class="mf">2.0</span><span class="p">]),</span> <span class="mf">0.5</span><span class="p">)</span>
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>
-<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>
-<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
-<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a><span class="k">def</span><span class="w"> </span><span class="nf">loss</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">):</span>
-<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>  <span class="n">err</span> <span class="o">=</span> <span class="n">m</span><span class="o">.</span><span class="n">predict</span><span class="p">(</span><span class="n">x</span><span class="p">)</span> <span class="o">-</span> <span class="n">y</span>
-<a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">err</span> <span class="o">*</span> <span class="n">err</span><span class="p">)</span>
-<a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a>
-<a id="__codelineno-2-31" name="__codelineno-2-31" href="#__codelineno-2-31"></a>
-<a id="__codelineno-2-32" name="__codelineno-2-32" href="#__codelineno-2-32"></a><span class="n">grads</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span><span class="n">loss</span><span class="p">)(</span><span class="n">model</span><span class="p">,</span> <span class="n">X</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+<h2 id="porting-pytorch">Porting PyTorch<a class="headerlink" href="#porting-pytorch" title="Permanent link">&para;</a></h2>
+<p>You no longer need to rewrite a <code>torch.nn.Module</code> into NumPy to compile it with
+Parakeet. Pass the module directly to <code>par.jit(model)</code> or wrap custom kernels
+with <code>@par.torch_op</code>:</p>
+<table>
+<thead>
+<tr>
+<th>PyTorch pattern</th>
+<th>Parakeet pattern</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>torch.compile(model)</code></td>
+<td><code>compiled = par.jit(model)</code> — compiles forward &amp; autograd VJP with zero-copy CUDA tensors on PyTorch's active stream</td>
+</tr>
+<tr>
+<td>Custom fused op inside a PyTorch model</td>
+<td><code>@par.torch_op</code> on a pure Parakeet/NumPy function (first-order autograd + autocast)</td>
+</tr>
+<tr>
+<td>Pure NumPy/Parakeet training loop (no PyTorch dependency)</td>
+<td><code>par.nn.Module</code> + <code>par.value_and_grad</code> + <code>par.optim.Adam</code> + <code>par.to_device(..., backend="cuda")</code></td>
+</tr>
+<tr>
+<td><code>torch.nn.Dropout(p=0.1)</code> during training</td>
+<td>Set <code>model.eval()</code> or <code>p=0.0</code> (stochastic dropout inside compiled forward raises <code>UnsupportedError</code>)</td>
+</tr>
+<tr>
+<td>In-place parameter mutation inside <code>forward</code></td>
+<td>Return tensors functionally; let the PyTorch optimizer update parameters after <code>loss.backward()</code></td>
+</tr>
+</tbody>
+</table>
+<p>See the dedicated <a href="../pytorch/">PyTorch &amp; autograd guide</a> for the full list of
+supported modules, functional ops, and zero-copy CUDA stream semantics.</p>
+<hr />
+<h2 id="porting-pandas">Porting pandas<a class="headerlink" href="#porting-pandas" title="Permanent link">&para;</a></h2>
+<p>Real <code>pandas.DataFrame</code> and <code>pandas.Series</code> inputs cross <code>@par.jit</code>
+automatically (zero-copy via Arrow PyCapsules on pandas 3+, and via Arrow /
+ExtensionArray / NumPy adapters on pandas 2.x).</p>
+<table>
+<thead>
+<tr>
+<th>Before (pandas idiom)</th>
+<th>After (Parakeet)</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>df.query("qty &gt;= @n and tag in ('a', 'b')")</code></td>
+<td>Works directly!</td>
+<td>Static <code>query</code> / <code>eval</code> expressions support <code>@local</code>, <code>in</code>/<code>not in</code>, and <code>abs</code>, <code>sqrt</code>, <code>exp</code>, <code>log</code>, <code>minimum</code>, <code>maximum</code>, <code>where</code></td>
+</tr>
+<tr>
+<td><code>df.sort_values("x", inplace=True)</code></td>
+<td><code>df = df.sort_values("x"); return df</code></td>
+<td>Copy-on-Write semantics; apply returned columns host-side with <code>parakeet.pandas.update_inplace(orig, res)</code></td>
+</tr>
+<tr>
+<td><code>df["c"] = df.a * df.b</code></td>
+<td>Works directly (return <code>df</code>)</td>
+<td>Functional local rebind</td>
+</tr>
+<tr>
+<td><code>s1 + s2</code> on indexed <code>Series</code></td>
+<td>Works directly!</td>
+<td>Preserves row labels (<code>RowLabels</code>) and outer-aligns non-null numeric/string/multi-level indexes; matching default ranges take the fast dense path</td>
+</tr>
+<tr>
+<td><code>df.groupby("k")["v"].agg(["sum", "mean", "count"])</code></td>
+<td>Works directly!</td>
+<td>Fuses into a single multi-channel <code>IndexScatter</code></td>
+</tr>
+<tr>
+<td><code>df["x"].fillna("unknown")</code> on float column</td>
+<td>Keep numeric sentinel (<code>fillna(0.0)</code>) or nullable <code>MaskedArray</code></td>
+<td>Column dtypes are static</td>
+</tr>
+<tr>
+<td>Timezone-aware timestamps (<code>ts.dt.month</code>)</td>
+<td>Convert to UTC naive timestamps before <code>@par.jit</code></td>
+<td>Naive <code>datetime64</code> / Arrow timestamps compile directly to integer calendar math</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="porting-numba">Porting Numba<a class="headerlink" href="#porting-numba" title="Permanent link">&para;</a></h2>
+<p>Numba code often drops into explicit <code>for i in prange(n):</code> loops and manual
+scratch buffers because Numba's array fusion is narrower.</p>
+<div class="tabbed-set tabbed-alternate" data-tabs="1:2"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">Before (Numba)</label><label for="__tabbed_1_2">After (Parakeet)</label></div>
+<div class="tabbed-content">
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nd">@njit</span><span class="p">(</span><span class="n">parallel</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">hist_sum</span><span class="p">(</span><span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">n_bins</span><span class="p">):</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">n_bins</span><span class="p">)</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>  <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">keys</span><span class="p">)):</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">out</span><span class="p">[</span><span class="n">keys</span><span class="p">[</span><span class="n">i</span><span class="p">]]</span> <span class="o">+=</span> <span class="n">vals</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>  <span class="k">return</span> <span class="n">out</span>
 </code></pre></div>
+</div>
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">hist_sum</span><span class="p">(</span><span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">n_bins</span><span class="p">):</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_bins</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"add"</span><span class="p">)</span>
+</code></pre></div>
+</div>
+</div>
+</div>
 <ul>
-<li><strong>What works automatically:</strong> Plain user-defined classes (with or without
-  <code>__slots__</code>, private <code>__name</code> mangling, class constants, <code>@property</code>,
-  <code>@staticmethod</code>, <code>@classmethod</code>, <code>__call__</code>, operator dunders, <code>super()</code>),
-  <code>types.SimpleNamespace</code>, <code>@dataclass</code>, <code>NamedTuple</code>, and fixed-key <code>dict</code>s.</li>
-<li><strong>Custom array-like wrappers:</strong> Define <code>def __array__(self, dtype=None): ...</code>
-  on a <code>@par.record</code> class and it works directly inside every NumPy ufunc and
-  <code>np.where</code>. Define <code>__getattr__</code> for dynamic compile-time attribute lookup
-  and <code>_pk_setitem(self, key, value)</code> for functional <code>obj[key] = value</code>
-  rebinding.</li>
-<li><strong>What fails cleanly:</strong> Cyclic object graphs (<code>TypeError</code>), C-extension /
-  stdlib stateful objects (<code>re.Pattern</code>, <code>threading.Lock</code>, <code>sqlite3.Connection</code>,
-  open files), and in-place mutation of caller-owned objects.</li>
+<li>Replace <code>for i in prange(n):</code> with NumPy expressions, comprehensions,
+  <code>par.map(f, x)</code>, or explicit <code>par.parfor(f, n)</code>.</li>
+<li>Plain <code>for t in range(T): s = a * s + b * x[t]</code> recurrences parallelize
+  automatically via chunkwise scans — no manual prefix-sum rewrite needed.</li>
+<li>Use <code>par.scatter_reduce</code> or <code>np.add.at</code> for race-free thread-privatized CPU
+  histograms and atomic CUDA scatters.</li>
+<li>No <code>nopython=True</code> flag or manual type signatures are needed: <code>@par.jit</code> never
+  silently falls back to Python objects.</li>
 </ul>
 <hr />
-<h2 id="troubleshooting-compiler-errors">Troubleshooting compiler errors<a class="headerlink" href="#troubleshooting-compiler-errors" title="Permanent link">&para;</a></h2>
-<p>Parakeet raises three main compile-time error types:</p>
-<ul>
-<li><strong><code>StaticValueError</code>:</strong> A value that affects output schema, axis, or array
-  rank (such as <code>axis=k</code>, a dictionary key, or a column name) depends on runtime
-  array data. Pass it as a Python scalar/string argument or constant.</li>
-<li><strong><code>TypeInferenceError</code>:</strong> Incompatible types across <code>if</code>/<code>else</code> branches,
-  missing record/DataFrame column, or unsupported operand type. Make both
-  branches produce the same dtype/rank (for example, <code>0.0</code> vs. <code>0</code> is promoted,
-  but returning a scalar in one branch and a 1D array in the other is not).</li>
-<li><strong><code>UnsupportedError</code>:</strong> A dynamic Python feature (such as recursion,
-  <code>try</code>/<code>except</code>, generator <code>yield</code>, or <code>df.query(...)</code>) that cannot lower to
-  static kernels. Replace recursion with a <code>for</code>/<code>while</code> loop and string-eval
-  DSLs with direct Python expressions.</li>
-</ul>
-<p>To inspect what Parakeet fused and lowered for your ported function, run
-<code>fn.inspect(*args)</code> or <code>par.show_rewrite(fn, *args)</code>, or see
-<a href="../debugging/">Errors &amp; debugging</a>.</p>
-<hr />
-<p><strong>See also:</strong> <a href="../wrappers/">Library wrappers (pandas, Arrow, SciPy)</a> · <a href="../language/">Python subset, types &amp; OOP</a> · <a href="../performance/">Performance &amp; tuning</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
+<p><strong>See also:</strong> <a href="../pytorch/">PyTorch &amp; autograd</a> · <a href="../wrappers/">pandas, Arrow, SciPy &amp; xarray</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
 
 
 
@@ -2036,6 +1842,8 @@ execution:</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -2054,7 +1862,7 @@ execution:</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../wrappers/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Library wrappers (pandas, Arrow, SciPy)">
+          <a href="../debugging/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Errors &amp; debugging">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2064,20 +1872,20 @@ execution:</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Library wrappers (pandas, Arrow, SciPy)
+                Errors & debugging
               </div>
             </div>
           </a>
         
         
           
-          <a href="../backends/" class="md-footer__link md-footer__link--next" aria-label="Next: Backends &amp; GPUs">
+          <a href="../pytorch/" class="md-footer__link md-footer__link--next" aria-label="Next: PyTorch &amp; autograd">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Backends & GPUs
+                PyTorch & autograd
               </div>
             </div>
             <div class="md-footer__button md-icon">
@@ -2114,7 +1922,7 @@ execution:</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>

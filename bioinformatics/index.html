@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs">
+        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -94,7 +94,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
       
@@ -209,14 +211,8 @@
     
   </nav>
   
-</header>
     
-    <div class="md-container" data-md-component="container">
       
-      
-        
-          
-            
 <nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
   <div class="md-grid">
     <ul class="md-tabs__list">
@@ -270,11 +266,11 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="../gallery/" class="md-tabs__link">
+        <a href="../pytorch/" class="md-tabs__link">
           
   
   
-  Examples
+  Ecosystem
 
         </a>
       </li>
@@ -345,7 +341,13 @@
     </ul>
   </div>
 </nav>
-          
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
         
       
       <main class="md-main" data-md-component="main">
@@ -508,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Python subset, types & OOP
+    Language, types & OOP
   
 
     
@@ -585,62 +587,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Library wrappers (pandas, Arrow, SciPy)
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -648,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends & GPUs
+    Backends, GPUs & VRAM streaming
   
 
     
@@ -718,6 +664,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -760,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Examples
+    Ecosystem
   
 
     
@@ -776,11 +750,67 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Examples
+    Ecosystem
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -905,10 +935,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#categorical-encoding-for-sequences-and-tokens" class="md-nav__link">
+  <a href="#sequence-representations-packed-domains" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Categorical encoding for sequences and tokens
+        Sequence representations &amp; packed domains
       
     </span>
   </a>
@@ -916,21 +946,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#how-parakeet-compiles-bio-workloads" class="md-nav__link">
+  <a href="#1-fastq-2-bit-canonical-k-mers-read-qc" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How Parakeet compiles bio workloads
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#1-fastq-2-bit-canonical-k-mers-and-read-qc" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        1. FASTQ 2-bit canonical k-mers and read QC
+        1. FASTQ 2-bit canonical k-mers &amp; read QC
       
     </span>
   </a>
@@ -971,10 +990,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-banded-smith-waterman-and-dna-state-space-scan" class="md-nav__link">
+  <a href="#5-banded-smithwaterman-dna-state-space-scan" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Banded Smith-Waterman and DNA state-space scan
+        5. Banded Smith–Waterman &amp; DNA state-space scan
       
     </span>
   </a>
@@ -982,10 +1001,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#6-classic-sequence-structural-algorithms" class="md-nav__link">
+  <a href="#6-classic-algorithms-sshash-rna-openvax-isovar" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. Classic sequence &amp; structural algorithms
+        6. Classic algorithms, SSHash RNA &amp; OpenVax Isovar
       
     </span>
   </a>
@@ -993,52 +1012,13 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#7-long-read-rna-alignment-quantification" class="md-nav__link">
+  <a href="#7-streaming-io-block-parallel-bgzf-inflate" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. Long-read RNA alignment &amp; quantification
+        7. Streaming I/O &amp; block-parallel BGZF inflate
       
     </span>
   </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#8-rna-seq-variant-assembly-mutant-peptide-translation-openvax-isovar" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        8. RNA-seq variant assembly &amp; mutant peptide translation (OpenVax Isovar)
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#9-streaming-io-bgzf-inflate-and-compiler-scope" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        9. Streaming I/O, BGZF inflate, and compiler scope
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="9. Streaming I/O, BGZF inflate, and compiler scope">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#alphabet-tagged-and-packed-sequences" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Alphabet-tagged and packed sequences
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1323,7 +1303,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Algebraic graph & optimization
   
 
     
@@ -1598,10 +1578,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#categorical-encoding-for-sequences-and-tokens" class="md-nav__link">
+  <a href="#sequence-representations-packed-domains" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Categorical encoding for sequences and tokens
+        Sequence representations &amp; packed domains
       
     </span>
   </a>
@@ -1609,21 +1589,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#how-parakeet-compiles-bio-workloads" class="md-nav__link">
+  <a href="#1-fastq-2-bit-canonical-k-mers-read-qc" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How Parakeet compiles bio workloads
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#1-fastq-2-bit-canonical-k-mers-and-read-qc" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        1. FASTQ 2-bit canonical k-mers and read QC
+        1. FASTQ 2-bit canonical k-mers &amp; read QC
       
     </span>
   </a>
@@ -1664,10 +1633,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-banded-smith-waterman-and-dna-state-space-scan" class="md-nav__link">
+  <a href="#5-banded-smithwaterman-dna-state-space-scan" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Banded Smith-Waterman and DNA state-space scan
+        5. Banded Smith–Waterman &amp; DNA state-space scan
       
     </span>
   </a>
@@ -1675,10 +1644,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#6-classic-sequence-structural-algorithms" class="md-nav__link">
+  <a href="#6-classic-algorithms-sshash-rna-openvax-isovar" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. Classic sequence &amp; structural algorithms
+        6. Classic algorithms, SSHash RNA &amp; OpenVax Isovar
       
     </span>
   </a>
@@ -1686,52 +1655,13 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#7-long-read-rna-alignment-quantification" class="md-nav__link">
+  <a href="#7-streaming-io-block-parallel-bgzf-inflate" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. Long-read RNA alignment &amp; quantification
+        7. Streaming I/O &amp; block-parallel BGZF inflate
       
     </span>
   </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#8-rna-seq-variant-assembly-mutant-peptide-translation-openvax-isovar" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        8. RNA-seq variant assembly &amp; mutant peptide translation (OpenVax Isovar)
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#9-streaming-io-bgzf-inflate-and-compiler-scope" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        9. Streaming I/O, BGZF inflate, and compiler scope
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="9. Streaming I/O, BGZF inflate, and compiler scope">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#alphabet-tagged-and-packed-sequences" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Alphabet-tagged and packed sequences
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1778,10 +1708,10 @@
     
     
       <li class="md-path__item">
-        <a href="../gallery/" class="md-path__link">
+        <a href="../pytorch/" class="md-path__link">
           
   <span class="md-ellipsis">
-    Examples
+    Ecosystem
   </span>
 
         </a>
@@ -1804,35 +1734,52 @@
 
 
 <h1 id="bioinformatics-structural-biology">Bioinformatics &amp; structural biology<a class="headerlink" href="#bioinformatics-structural-biology" title="Permanent link">&para;</a></h1>
-<p>Genomics, cheminformatics, and structural biology are full of kernels that do
-not fit standard dense GEMM libraries: byte-level FASTQ parsing, 2-bit k-mer
-packing, multi-channel pileups, 2048-bit fingerprint screening, 3D protein
-message passing, and banded dynamic programming. Parakeet compiles all of them
-directly from concise Python and NumPy into multi-core CPU and GPU code.</p>
-<p>Every snippet below is included verbatim from
-<a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py"><code>examples/bio_gallery.py</code></a>.
-Run the examples or benchmarks from a checkout:</p>
+<p>Genomics, cheminformatics, and structural biology are full of kernels outside
+dense GEMM libraries: byte-level FASTQ parsing, 2-bit k-mer packing,
+multi-channel pileups, 2048-bit fingerprint screening, 3D protein message
+passing, and banded dynamic programming. Parakeet compiles them directly from
+concise Python and NumPy into multi-core CPU and GPU code.</p>
+<p>Snippets below are included verbatim from
+<a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py"><code>examples/bio_gallery.py</code></a>
+and <a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py"><code>examples/isovar_assembly.py</code></a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>python<span class="w"> </span>-m<span class="w"> </span>examples.bio_gallery
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>python<span class="w"> </span>benchmarks/bio_workloads.py
 </code></pre></div>
-<h2 id="categorical-encoding-for-sequences-and-tokens">Categorical encoding for sequences and tokens<a class="headerlink" href="#categorical-encoding-for-sequences-and-tokens" title="Permanent link">&para;</a></h2>
-<p>Working with character sequences in compiled code (whether DNA bases (<code>ACGT</code>),
-amino acids, GC indicator masks, or text tokens for a language model) comes down
-to the same operation: mapping ASCII bytes to compact integer codes through a
-256-entry lookup table.</p>
-<p>Rather than defining an <code>IntEnum</code> and a separate dict mapping characters to
-enum members, Parakeet provides two lightweight categorical encoders:</p>
-<ul>
-<li><strong><code>par.Alphabet("ACGT")</code></strong> maps ASCII characters to <code>uint8</code> codes <code>0..3</code>
-  (case-insensitive by default), and <strong><code>par.Alphabet.mask("GC")</code></strong> builds a
-  0/1 indicator table. Both work outside <code>@par.jit</code> (<code>DNA.encode(reads)</code>) and
-  inside <code>@par.jit</code> (<code>DNA[seq]</code>, <code>GC[seq]</code>), compiling to a single L1-resident
-  256-byte gather.</li>
-<li><strong><code>par.Vocab.from_text(text)</code></strong> builds the same 256-entry LUT from a text
-  corpus for language-model tokenization (<code>vocab.encode(text)</code> /
-  <code>vocab.decode(ids)</code>), as shown in <a href="../gallery/nanogpt/">Train nanoGPT</a>.</li>
-</ul>
-<h2 id="how-parakeet-compiles-bio-workloads">How Parakeet compiles bio workloads<a class="headerlink" href="#how-parakeet-compiles-bio-workloads" title="Permanent link">&para;</a></h2>
+<h2 id="sequence-representations-packed-domains">Sequence representations &amp; packed domains<a class="headerlink" href="#sequence-representations-packed-domains" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Primitive</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>par.Alphabet("ACGT")</code> / <code>par.Alphabet.mask("GC")</code></td>
+<td>256-entry L1-resident LUT (<code>DNA[seq]</code>, <code>GC[seq]</code>, <code>alphabet.tag(codes)</code> -&gt; <code>SymbolArray</code>)</td>
+</tr>
+<tr>
+<td><code>par.RaggedArray[uint8]</code></td>
+<td>Variable-length <code>list[str]</code> / FASTQ reads / Biotite sequences packed as flat bytes + CSR offsets</td>
+</tr>
+<tr>
+<td><code>par.BitPackedArray</code> / <code>PackedRows</code></td>
+<td>1-, 2-, or 4-bit views (<code>packed_hamming</code>, <code>packed_tanimoto</code>, <code>rolling_codes</code>, <code>reverse_complement_words</code>)</td>
+</tr>
+<tr>
+<td><code>par.TokenBatch.from_ids(rows)</code></td>
+<td>Dense or ragged token batches for sequence models</td>
+</tr>
+<tr>
+<td><code>par.from_pysam</code> / <code>par.from_alignment_arrow</code> / <code>par.from_packed_columns</code></td>
+<td>Alignment snapshots, coverage, and pileup codes</td>
+</tr>
+<tr>
+<td><code>par.from_atoms</code> / <code>par.from_molecules</code> / <code>par.from_fingerprint</code></td>
+<td>ASE, Biotite, and RDKit structural &amp; cheminformatics inputs</td>
+</tr>
+</tbody>
+</table>
 <table>
 <thead>
 <tr>
@@ -1844,39 +1791,33 @@ enum members, Parakeet provides two lightweight categorical encoders:</p>
 <tbody>
 <tr>
 <td>FASTQ k-mers &amp; read QC</td>
-<td>Multi-output <a href="../operators/#map"><code>par.map</code></a> + <code>par.Alphabet</code> LUT</td>
-<td>Manual <code>parfor</code>, scratch buffers, and ASCII bit-twiddling</td>
+<td>Multi-output <code>par.map</code> + <code>par.Alphabet</code> LUT</td>
+<td>Manual <code>parfor</code>, scratch buffers, ASCII bit-twiddling</td>
 </tr>
 <tr>
 <td>Multi-channel BAM pileup</td>
-<td>Keyed <a href="../primitives/#scatter"><code>IndexScatter</code></a> fusion</td>
-<td>Redundant passes over alignment positions (<code>6 → 1</code>)</td>
+<td>Keyed <code>IndexScatter</code> sibling fusion</td>
+<td>Redundant passes over alignment positions</td>
 </tr>
 <tr>
 <td>2048-bit Tanimoto screening</td>
-<td><code>par.popcount</code> + <a href="../operators/#allpairs"><code>par.allpairs</code></a> + ordered <a href="../operators/#fold"><code>par.fold</code></a></td>
+<td><code>par.popcount</code> + <code>par.allpairs</code> + ordered <code>par.fold</code></td>
 <td><code>O(N · M)</code> similarity matrix allocation</td>
 </tr>
 <tr>
 <td>3D protein RBF message passing</td>
-<td><a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a> + <a href="../autodiff/"><code>par.grad</code></a></td>
+<td><a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a> + <code>par.grad</code></td>
 <td><code>O(N²)</code> pairwise distance &amp; weight matrices</td>
 </tr>
 <tr>
-<td>Banded Smith-Waterman &amp; DNA SSM</td>
-<td>Two-row banded DP + <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space scan</a></td>
-<td>Python DP interpreter overhead &amp; serial scan bottlenecks</td>
+<td>Banded Smith–Waterman &amp; DNA SSM</td>
+<td>Rolling-row DP + <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space scan</a></td>
+<td>Python DP overhead &amp; serial scan bottlenecks</td>
 </tr>
 </tbody>
 </table>
 <hr />
-<h2 id="1-fastq-2-bit-canonical-k-mers-and-read-qc">1. FASTQ 2-bit canonical k-mers and read QC<a class="headerlink" href="#1-fastq-2-bit-canonical-k-mers-and-read-qc" title="Permanent link">&para;</a></h2>
-<p>Parakeet accepts <code>list[str]</code> directly (packing fixed-length strings into 2D
-<code>uint8</code> or variable-length strings into a <a href="../primitives/#expand"><code>RaggedArray</code></a>
-of flat <code>uint8</code> bytes plus CSR row offsets), compiles
-<a href="../language/#strings-alphabets-and-tokenization"><code>DNA[seq]</code> and <code>GC[seq]</code></a> to
-256-byte LUT gathers, and unboxes multi-output <a href="../operators/#map"><code>par.map</code></a>
-tuples into one parallel pass:</p>
+<h2 id="1-fastq-2-bit-canonical-k-mers-read-qc">1. FASTQ 2-bit canonical k-mers &amp; read QC<a class="headerlink" href="#1-fastq-2-bit-canonical-k-mers-read-qc" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">)</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">A</span><span class="p">,</span> <span class="n">C</span><span class="p">,</span> <span class="n">G</span><span class="p">,</span> <span class="n">T</span> <span class="o">=</span> <span class="p">(</span><span class="n">DNA</span><span class="o">.</span><span class="n">code</span><span class="p">(</span><span class="n">b</span><span class="p">)</span> <span class="k">for</span> <span class="n">b</span> <span class="ow">in</span> <span class="s2">"ACGT"</span><span class="p">)</span>
@@ -1910,11 +1851,8 @@ tuples into one parallel pass:</p>
 <a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="n">encode_read</span><span class="p">,</span> <span class="n">reads</span><span class="p">,</span> <span class="n">quals</span><span class="p">)</span>
 </code></pre></div>
 <h2 id="2-single-pass-multi-channel-alignment-pileup">2. Single-pass multi-channel alignment pileup<a class="headerlink" href="#2-single-pass-multi-channel-alignment-pileup" title="Permanent link">&para;</a></h2>
-<p>You can write a 6-channel pileup either as six declarative <code>par.scatter_add</code>
-calls (which scatter fusion merges into one thread-privatized pass,
-<code>IndexScatter: 6 → 1</code>), or as the naive single <code>for</code> loop most people write
-first (<code>pileup_loop</code>). Both compile cleanly to native code without Python
-interpreter overhead:</p>
+<p>Six declarative <code>par.scatter_add</code> calls fuse automatically into one
+thread-privatized pass (<code>IndexScatter</code> sibling fusion):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">single_pass_pileup</span><span class="p">(</span><span class="n">ref_pos</span><span class="p">,</span> <span class="n">base_code</span><span class="p">,</span> <span class="n">phred_q</span><span class="p">,</span> <span class="n">is_rev</span><span class="p">,</span> <span class="n">contig_len</span><span class="p">):</span>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="sd">"""Accumulate A/C/G/T counts, quality sums, and reverse-strand counts across</span>
@@ -1954,18 +1892,8 @@ interpreter overhead:</p>
 <a id="__codelineno-2-37" name="__codelineno-2-37" href="#__codelineno-2-37"></a>  <span class="k">return</span> <span class="n">cnt_a</span><span class="p">,</span> <span class="n">cnt_c</span><span class="p">,</span> <span class="n">cnt_g</span><span class="p">,</span> <span class="n">cnt_t</span><span class="p">,</span> <span class="n">qual_sum</span><span class="p">,</span> <span class="n">rev_cnt</span>
 </code></pre></div>
 <h2 id="3-2048-bit-morgan-fingerprint-tanimoto-screening">3. 2048-bit Morgan fingerprint Tanimoto screening<a class="headerlink" href="#3-2048-bit-morgan-fingerprint-tanimoto-screening" title="Permanent link">&para;</a></h2>
-<p>Three ways to express exact Tanimoto 1-NN over 2048-bit fingerprints, from the
-most naive broadcasting expression to packed 64-bit POPCNT:</p>
-<ul>
-<li><strong><code>tanimoto_nearest_hit</code></strong> (fastest): <code>par.popcount</code> + <code>par.allpairs</code> +
-  ordered <code>par.fold</code> over packed <code>(N, 32)</code> <code>uint64</code> words with zero <code>N × M</code>
-  materialization.</li>
-<li><strong><code>tanimoto_nearest_hit_numpy</code></strong> (most idiomatic): five lines of plain NumPy
-  broadcasting <code>(q[:, None, :] &amp; lib[None, :, :]).sum(-1)</code> over unpacked bit
-  arrays, zero bit-packing required.</li>
-<li><strong><code>tanimoto_nearest_hit_loop</code></strong> (naive nested loop): straightforward triple
-  <code>for</code> loop over queries, library compounds, and 64-bit words.</li>
-</ul>
+<p>Shown across packed 64-bit <code>par.popcount</code> + <code>par.allpairs</code> + <code>par.fold</code>, plain
+NumPy broadcasting, and explicit triple loops:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">BestHit</span><span class="p">(</span><span class="n">NamedTuple</span><span class="p">):</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>  <span class="n">sim</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span>
 <a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>  <span class="n">index</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span>
@@ -2027,10 +1955,8 @@ most naive broadcasting expression to packed 64-bit POPCNT:</p>
 <a id="__codelineno-3-59" name="__codelineno-3-59" href="#__codelineno-3-59"></a>  <span class="k">return</span> <span class="n">out</span>
 </code></pre></div>
 <h2 id="4-3d-protein-coordinate-rbf-message-passing">4. 3D protein coordinate RBF message passing<a class="headerlink" href="#4-3d-protein-coordinate-rbf-message-passing" title="Permanent link">&para;</a></h2>
-<p>Pairwise radial-basis-function smoothing over 3D residue coordinates <code>(N, 3)</code>
-uses the same <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid tiling</a>
-as softmax attention, with zero <code>O(N²)</code> buffers and direct differentiation through
-<a href="../autodiff/"><code>par.grad</code></a>:</p>
+<p>Uses the same <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid tiling</a> as
+FlashAttention with zero <code>O(N²)</code> buffers and full <code>par.grad</code> support:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">protein_rbf_message_passing</span><span class="p">(</span><span class="n">coords</span><span class="p">,</span> <span class="n">features</span><span class="p">,</span> <span class="n">neg_inv_2sigma2</span><span class="p">):</span>
 <a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="sd">"""3D radial-basis-function message passing over residue coordinates (N, 3).</span>
@@ -2051,10 +1977,7 @@ as softmax attention, with zero <code>O(N²)</code> buffers and direct different
 <a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>
 <a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a><span class="n">protein_coord_grad</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span><span class="n">protein_rbf_loss</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
 </code></pre></div>
-<h2 id="5-banded-smith-waterman-and-dna-state-space-scan">5. Banded Smith-Waterman and DNA state-space scan<a class="headerlink" href="#5-banded-smith-waterman-and-dna-state-space-scan" title="Permanent link">&para;</a></h2>
-<p>Two-row banded Smith-Waterman stays in <code>O(M)</code> L1 scratch, while 1D DNA
-exponential recurrences rewrite automatically into
-<a href="../algebra/#chunkwise-state-space-duality">chunkwise parallel scans</a>:</p>
+<h2 id="5-banded-smithwaterman-dna-state-space-scan">5. Banded Smith–Waterman &amp; DNA state-space scan<a class="headerlink" href="#5-banded-smithwaterman-dna-state-space-scan" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">banded_smith_waterman</span><span class="p">(</span><span class="n">seq_a</span><span class="p">,</span> <span class="n">seq_b</span><span class="p">,</span> <span class="n">match_score</span><span class="p">,</span> <span class="n">mismatch_pen</span><span class="p">,</span> <span class="n">gap_pen</span><span class="p">,</span> <span class="n">band_width</span><span class="p">):</span>
 <a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="sd">"""Banded Smith-Waterman local alignment score over sequences.</span>
@@ -2093,140 +2016,25 @@ exponential recurrences rewrite automatically into
 <a id="__codelineno-5-36" name="__codelineno-5-36" href="#__codelineno-5-36"></a>  <span class="k">return</span> <span class="n">out</span>
 </code></pre></div>
 <hr />
-<h2 id="6-classic-sequence-structural-algorithms">6. Classic sequence &amp; structural algorithms<a class="headerlink" href="#6-classic-sequence-structural-algorithms" title="Permanent link">&para;</a></h2>
-<p><a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py"><code>examples/bio_algorithms.py</code></a>
-implements seven textbook algorithms in compiled Python/NumPy
-(<a href="../release-benchmarks/#bioinformatics-and-structural-biology-32-core-cpu">see head-to-head timings</a>):</p>
-<table>
-<thead>
-<tr>
-<th>Algorithm</th>
-<th>Functions (idiomatic / optimized)</th>
-<th>Key Parakeet mechanisms</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>3-state affine-gap Gotoh</td>
-<td><code>gotoh_score_naive</code>, <code>gotoh_global_align</code></td>
-<td>Two-row score-only DP vs. full traceback tables &amp; local growable CIGAR lists</td>
-</tr>
-<tr>
-<td>Levenshtein edit distance</td>
-<td><code>edit_distance_dp</code>, <code>myers_edit_distance</code></td>
-<td>Naive 2-row Wagner–Fischer DP vs. 64-bit multi-word Myers bit-vector (<code>Pv</code>, <code>Mv</code>, <code>Peq</code>)</td>
-</tr>
-<tr>
-<td><code>O(N)</code> monotone-deque minimizer sketch</td>
-<td><code>minimizer_sketch</code></td>
-<td><code>par.Alphabet("ACGT", unknown=4)</code>, SplitMix64 hash, circular monotone deque</td>
-</tr>
-<tr>
-<td>FM-index / BWT backward search</td>
-<td><code>build_fm_index</code>, <code>fm_backward_search_batch</code></td>
-<td>Sampled <code>Occ</code> checkpoints + parallel <code>RaggedArray[uint8]</code> batch queries</td>
-</tr>
-<tr>
-<td>Parallel CIGAR expansion</td>
-<td><code>expand_cigar</code></td>
-<td>One-line <code>par.flatmap</code> (<code>IndexExpand</code>)</td>
-</tr>
-<tr>
-<td>Profile HMM Viterbi + Forward-Backward</td>
-<td><code>hmm_viterbi_and_posterior</code></td>
-<td>Log-space decoding and posterior probabilities</td>
-</tr>
-<tr>
-<td>Kabsch 3D superposition &amp; RMSD</td>
-<td><code>batched_kabsch_rmsd_loop</code>, <code>batched_kabsch_rmsd_comp</code>, <code>batched_kabsch_rmsd</code></td>
-<td>Naive loop, list comprehension, and <code>par.map</code> over compiled <code>np.linalg.svd</code> + <code>det</code></td>
-</tr>
-</tbody>
-</table>
-<p><a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py"><code>examples/bio_extended.py</code></a>
-adds four more workloads written in multiple Parakeet coding styles (including
-ragged read comprehensions, nested read-to-k-mer flatmaps, filtered triangular
-pair comprehensions, and 3D spatial cell lists):</p>
-<table>
-<thead>
-<tr>
-<th>Algorithm</th>
-<th>Parakeet styles</th>
-<th>Comparators benchmarked</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Backbone Ramachandran dihedrals (<code>phi</code>/<code>psi</code>)</td>
-<td><code>dihedral_backbone_comp</code>, <code>_par</code>, <code>_numpy</code>, <code>_loop</code></td>
-<td><code>Numba</code>, <code>PyTorch</code>, <code>NumPy</code></td>
-</tr>
-<tr>
-<td>C-alpha contact map (<code>d &lt; 8 Å</code>)</td>
-<td><code>contact_map_cell_list</code>, <code>contact_map_comp</code>, <code>contact_map_filter_pairs</code>, <code>_loop</code></td>
-<td><code>SciPy</code> (<code>cKDTree</code>, <code>cdist</code>), <code>Biotite</code> (<code>CellList</code>), <code>Numba</code></td>
-</tr>
-<tr>
-<td>FASTQ Q25 filter + canonical 21-mers</td>
-<td><code>fastq_kmers_rolling</code>, <code>fastq_kmers_comp</code>, <code>_loop</code></td>
-<td><code>Numba</code>, <code>Biotite</code> (<code>KmerAlphabet</code>)</td>
-</tr>
-<tr>
-<td>RNA-seq transcript quantification (EM)</td>
-<td><code>rnaseq_quant_kmer_em_rolling</code>, <code>rnaseq_quant_kmer_em</code></td>
-<td><code>salmon quant</code> (CLI), <code>minimap2</code> (<code>mappy</code>) + EM</td>
-</tr>
-</tbody>
-</table>
-<hr />
-<h2 id="7-long-read-rna-alignment-quantification">7. Long-read RNA alignment &amp; quantification<a class="headerlink" href="#7-long-read-rna-alignment-quantification" title="Permanent link">&para;</a></h2>
-<p>Inspired by <a href="https://www.cs.umd.edu/~rob/">Rob Patro</a>'s
-<a href="https://combine-lab.github.io/">COMBINE lab</a> tools (SSHash, Piscem, Spearfish,
-and Oarfish), <a href="https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py"><code>examples/patro_longread_rna.py</code></a>
-implements a full long-read RNA aligner and isoform quantifier in ~250 lines of
-compiled Python/NumPy:</p>
-<ol>
-<li><strong>Unitig collapse + SSHash minimizer index (<code>build_unitig_sshash_index</code>):</strong>
-   collapses isoforms into maximal shared unitigs in CSR arrays with a
-   <code>FrozenHashTable</code> (Parakeet's immutable, compiled open-addressing hash table)
-   mapping sparse minimizers to unitig buckets.</li>
-<li><strong>Streaming unitig contiguity + Spearfish delta-mapping (<code>stream_map_long_reads</code>):</strong>
-   extends Maximal Exact Matches along unitigs in <code>O(1)</code>/base (skipping hash
-   lookups), projects anchors to isoforms via CSR postings, chains co-linear
-   diagonals, and keeps competitive isoforms within <code>delta_frac</code>.</li>
-<li><strong>Oarfish-style coverage-aware EM (<code>oarfish_em_quantify</code>):</strong> compiled EM
-   over compatibility sets weighted by alignment score and effective length.</li>
-</ol>
-<p>On 80 human Ensembl cDNA isoforms (<code>TP53</code>, <code>PKM</code>, <code>MAPT</code>, <code>ACTB</code>; 225,539 raw
-bp), unitig collapse shrinks the reference <strong>9.7×</strong> (<code>23,247</code> bp across 231
-unitigs), the SSHash fast path skips hash probes on <strong>92.2%</strong> of bases,
-multicore mapping sustains <strong>548.6 Mbp/s</strong> on Apple M1 Pro, and Oarfish EM
-reaches <strong>Pearson r = 0.965</strong> against ground truth.</p>
-<hr />
-<h2 id="8-rna-seq-variant-assembly-mutant-peptide-translation-openvax-isovar">8. RNA-seq variant assembly &amp; mutant peptide translation (OpenVax Isovar)<a class="headerlink" href="#8-rna-seq-variant-assembly-mutant-peptide-translation-openvax-isovar" title="Permanent link">&para;</a></h2>
-<p>Inspired by <a href="https://github.com/openvax/isovar"><code>openvax/isovar</code></a> (used in
-cancer neoantigen pipelines such as Vaxrank to reconstruct mutant protein
-sequences directly from tumor RNA-seq reads),
-<a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py"><code>examples/isovar_assembly.py</code></a>
-compiles all three core stages across all somatic variants in parallel:</p>
-<ol>
-<li><strong><code>partition_allele_reads</code>:</strong> filters overlapping reads by MAPQ and per-base
-   Phred quality over the variant span, classifies each read as <code>REF</code>, <code>ALT</code>, or
-   <code>OTHER</code> (handling SNVs, insertions, and deletions), and extracts
-   <code>(prefix, allele, suffix)</code> spans.</li>
-<li><strong><code>assemble_variant_sequences</code>:</strong> runs anchored exact-overlap consensus
-   assembly per locus in L1-sized per-locus coverage scratch (preserving phased
-   co-occurring variants and alternative splice junctions as separate ranked
-   contigs), then applies monotonic outward <code>trim_by_coverage(min_coverage)</code>.</li>
-<li><strong><code>translate_variant_sequences</code>:</strong> aligns each assembled contig to its
-   transcript reading frame (<code>frame_offset in {0, 1, 2}</code>), translates codons
-   through a compiled 64-entry NCBI genetic code table (<code>CODON_LUT</code>), and stops
-   at the first in-frame stop codon.</li>
-</ol>
-<p>The release benchmark measures partitioning, assembly and translation on 2,000
-synthetic loci with 50 reads each (100,000 reads of 75 bases). It includes the
-32-thread and single-threaded Parakeet implementations, Numba, pure Python,
-and upstream Isovar. <a href="../release-benchmarks/#bioinformatics-and-structural-biology-32-core-cpu">Timings and comparison methods</a>.</p>
+<h2 id="6-classic-algorithms-sshash-rna-openvax-isovar">6. Classic algorithms, SSHash RNA &amp; OpenVax Isovar<a class="headerlink" href="#6-classic-algorithms-sshash-rna-openvax-isovar" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Classic sequence &amp; structural algorithms</strong>
+  (<a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py"><code>examples/bio_algorithms.py</code></a>,
+  <a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py"><code>examples/bio_extended.py</code></a>):
+  3-state Gotoh affine-gap alignment, 64-bit Myers bit-vector edit distance,
+  <code>O(N)</code> monotone-deque minimizers, FM-index/BWT backward search, <code>par.flatmap</code>
+  CIGAR expansion, profile HMM Viterbi &amp; Forward–Backward, batched Kabsch 3D
+  RMSD, Ramachandran dihedrals, C-alpha contact maps, and RNA-seq EM.</li>
+<li><strong>Long-read RNA alignment &amp; quantification</strong>
+  (<a href="https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py"><code>examples/patro_longread_rna.py</code></a>):
+  SSHash unitig minimizer index (<code>FrozenHashTable</code>), streaming <code>O(1)</code>/base
+  unitig extension, Spearfish delta-mapping, and Oarfish-style EM.</li>
+<li><strong>Somatic variant assembly &amp; mutant peptide translation</strong>
+  (<a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py"><code>examples/isovar_assembly.py</code></a>):
+  inspired by <a href="https://github.com/openvax/isovar"><code>openvax/isovar</code></a>, runs read
+  partitioning, anchored consensus assembly, and frame-aligned codon translation
+  across CPU and CUDA:</li>
+</ul>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">translate_variant_sequences</span><span class="p">(</span>
 <a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>  <span class="n">n_contigs</span><span class="p">,</span>
@@ -2318,37 +2126,19 @@ and upstream Isovar. <a href="../release-benchmarks/#bioinformatics-and-structur
 <a id="__codelineno-6-89" name="__codelineno-6-89" href="#__codelineno-6-89"></a>  <span class="k">return</span> <span class="n">peptides</span><span class="p">,</span> <span class="n">peptide_len</span><span class="p">,</span> <span class="n">mut_aa_idx</span><span class="p">,</span> <span class="n">hit_stop</span>
 </code></pre></div>
 <hr />
-<h2 id="9-streaming-io-bgzf-inflate-and-compiler-scope">9. Streaming I/O, BGZF inflate, and compiler scope<a class="headerlink" href="#9-streaming-io-bgzf-inflate-and-compiler-scope" title="Permanent link">&para;</a></h2>
-<p>Parakeet intentionally keeps file descriptors, container framing, and streaming
-I/O syscalls outside <code>@par.jit</code> so compiled kernels stay small, portable, and
-GPU-safe. Because compiled functions <strong>release the Python GIL</strong>, disk/codec
-work overlaps cleanly with compute:</p>
-<ul>
-<li><strong>Double-buffered I/O + compute:</strong> a background reader thread decompresses
-  slabs (<code>isal</code>, <code>zlib-ng</code>, <code>libdeflate</code>, or <code>pysam</code>) into pinned <code>uint8</code> /
-  <code>RaggedArray</code> buffers while Parakeet processes the previous slab across CPU
-  cores or on GPU (reserve 1–2 CPU cores for the reader on CPU-only hosts via
-  <code>PARAKEET_NUM_THREADS</code>).</li>
-<li><strong>Block-parallel BGZF inflate fits inside <code>@par.jit</code>:</strong> because BGZF splits
-  <code>.bam</code> / <code>.fastq.gz</code> files into independent <code>≤ 64 KiB</code> blocks with known
-  uncompressed sizes, <a href="https://github.com/iskandr/parakeet/blob/master/examples/bgzf_and_streaming_io.py"><code>examples/bgzf_and_streaming_io.py</code></a>
-  compiles a full RFC-1951 DEFLATE inflater across all blocks in parallel. On
-  20,000 FASTQ reads (6.31 MB raw, 97 blocks, Apple M1 Pro):</li>
-<li><strong>Raw inflate:</strong> single-threaded Python <code>gzip</code> reaches <code>226 MB/s</code> (faster
-    than 1-thread Parakeet BGZF at <code>203 MB/s</code>); spreading BGZF blocks across 10
-    CPU cores in Parakeet reaches <code>1,579 MB/s</code> (multi-threaded native codecs
-    such as <code>pigz</code>/<code>bgzip</code>/<code>isal</code> were not benchmarked here).</li>
-<li><strong>Decompress + FASTQ QC:</strong> sequential 1-thread <code>gzip</code> + QC (<code>168 MB/s</code>),
-    overlapped double-buffered <code>zlib</code> + QC (<code>341 MB/s</code>), and 10-core Parakeet
-    BGZF + QC (<code>906 MB/s</code>).</li>
-<li><strong>Use native codecs for single-stream <code>gzip</code>/<code>zstd</code>:</strong> single-stream DEFLATE
-  has a serial 32 KiB sliding-window dependency with no data parallelism; feed
-  decompressed <code>uint8</code> slabs from <code>isa-l</code>/<code>libdeflate</code>/<code>zstd</code> into Parakeet.</li>
-</ul>
-<h3 id="alphabet-tagged-and-packed-sequences">Alphabet-tagged and packed sequences<a class="headerlink" href="#alphabet-tagged-and-packed-sequences" title="Permanent link">&para;</a></h3>
-<p>Pass a Biotite letter sequence directly or call <code>alphabet.tag(codes)</code> to attach the ordered symbol domain to an existing buffer. A scalar comparison such as <code>seq[i] == "G"</code> uses that alphabet's index. Equivalent ordered alphabets and physical layouts share compiled code. Raw lists of strings use ASCII bytes and a common ragged row layout for rectangular and variable-length inputs. Use <code>rows[i, j]</code> for a scalar column in one row. Code that requires a rectangular ndarray and its shape can pass an explicitly packed two-dimensional uint8 array. A mapped array result with inconsistent row widths raises a shape error. Use <code>par.TokenBatch.from_ids(rows, special_tokens={"bos": 1})</code> for tokenized input. Ragged token batches expose flat IDs and row offsets for embedding gathers.</p>
-<p><code>par.BitPackedArray(words, n_items, bit_width, order="msb", item_offset=0)</code> views unsigned 1-, 2- or 4-bit items. The order is within each storage word. Specify byte words when importing byte-oriented formats. Logical lengths and offsets exclude padding. <code>PackedRows</code> uses row offsets in logical items. <code>packed_hamming</code> and <code>packed_tanimoto</code> count aligned word interiors by popcount. <code>rolling_codes</code> accepts windows of up to 64 bits. <code>reverse_complement_words</code> returns LSB-first uint64 words with zero padding and an explicit complement XOR mask.</p>
-<p>An alphabet ordered ACGT uses XOR 3 for complementation. The packed DNA payload of UCSC twoBit uses the order TCAG, highest pair first, and XOR 2. Its N blocks and masked blocks require separate handling. BAM sequence bytes use the high nibble first and the domain <code>=ACMGRSVTWYHKDBN</code>. <a href="https://genome.ucsc.edu/FAQ/FAQformat.html#format7">UCSC twoBit format</a> · <a href="https://samtools.github.io/hts-specs/">SAM and BAM specifications</a>.</p>
+<h2 id="7-streaming-io-block-parallel-bgzf-inflate">7. Streaming I/O &amp; block-parallel BGZF inflate<a class="headerlink" href="#7-streaming-io-block-parallel-bgzf-inflate" title="Permanent link">&para;</a></h2>
+<p>File descriptors and streaming codecs stay outside <code>@par.jit</code> so kernels remain
+portable and GPU-safe. Because compiled functions release the Python GIL,
+background decompression (<code>isal</code>, <code>libdeflate</code>, <code>pysam</code>, <code>zstd</code>) overlaps
+cleanly with multi-core CPU or GPU compute. For block-independent BGZF
+(<code>.bam</code> / <code>.fastq.gz</code>),
+<a href="https://github.com/iskandr/parakeet/blob/master/examples/bgzf_and_streaming_io.py"><code>examples/bgzf_and_streaming_io.py</code></a>
+compiles RFC-1951 DEFLATE inflation directly in parallel across blocks.</p>
+<p><em>Packed format notes:</em> <code>ACGT</code> uses XOR <code>3</code> for complementation; UCSC twoBit
+uses <code>TCAG</code> (MSB pair first, XOR <code>2</code>); BAM sequence bytes pack high nibble
+first over <code>=ACMGRSVTWYHKDBN</code>.</p>
+<hr />
+<p><strong>See also:</strong> <a href="../release-benchmarks/#bioinformatics-and-structural-biology-32-core-cpu">Bioinformatics benchmarks</a> · <a href="../wrappers/">pandas, Arrow &amp; atomistic interop</a> · <a href="../operators/">Data-parallel operators</a></p>
 
 
 
@@ -2366,6 +2156,8 @@ work overlaps cleanly with compute:</p>
             </div>
           
           
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
 <script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
         </div>
         
@@ -2444,7 +2236,7 @@ work overlaps cleanly with compute:</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
