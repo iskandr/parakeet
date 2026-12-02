@@ -94,18 +94,22 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under `config.cache_dir`.
 * **`"ptx"`:** emits PTX 7.8 directly from lowered `ParLoop` IR for
-  elementwise, loop, atomic, warp-reduce, and column-tiled multi-axis reduction
-  kernels (loaded through the CUDA driver JIT), falling back cleanly to NVRTC
-  for tiled GEMMs and libm transcendentals.
+  elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
+  inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT `SharedTilePlan`
+  GEMM/contraction kernels (loaded through the CUDA driver JIT — 93.2% of FP32
+  nanoGPT kernels), falling back cleanly to NVRTC for WMMA Tensor Core and
+  `MonoidalTilePlan` kernels.
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
 
 ### Tensor Cores & `cublasLt` (`fp16` / `bf16` / TF32)
 
-* **`cublasLt` dense & strided-batch contractions:** eligible affine dense and
-  strided-batch contractions dispatch to `cublasLt` on CUDA, preserving native
-  2-byte `float16` and `bfloat16` storage with `float32` accumulation and
-  single rounding on output.
+* **`cublasLt` dense, strided-batch & fused-bias contractions:** eligible affine
+  dense and strided-batch contractions (including `+ bias` linear epilogues)
+  dispatch to `cublasLt` on CUDA, preserving native 2-byte `float16` and
+  `bfloat16` storage with `float32` accumulation, exact `CUBLAS_COMPUTE_32F`
+  when `tensor_cores=False`, and `CUBLAS_COMPUTE_32F_FAST_TF32` when
+  `tensor_cores=True`.
 * **TF32 WMMA Tensor Cores:** enable on `sm_80+` GPUs with
   `par.config.tensor_cores = True` (or `PARAKEET_TENSOR_CORES=1`). Fused tiled
   contractions and monoidal FlashAttention kernels emit inline PTX
@@ -118,11 +122,14 @@ CUDA Graphs (`PARAKEET_CUDA_GRAPHS=1`, enabled by default) to eliminate host
 launch overhead.
 
 Within each captured graph segment, Parakeet performs **buffer-level RAW / WAR /
-WAW hazard analysis** to construct a true **concurrent CUDA Graph DAG** rather
-than a serial launch chain: independent kernels touching disjoint device
-buffers execute concurrently on the GPU. Control DAG construction with
-`PARAKEET_CUDA_GRAPH_DAG` (enabled by default; set `PARAKEET_CUDA_GRAPH_DAG=0`
-for strictly linear graph edges).
+WAW hazard analysis with transitive reduction** to construct a minimal
+**concurrent CUDA Graph DAG** rather than a serial launch chain: independent
+kernels touching disjoint device buffers execute concurrently on the GPU while
+sequential chains keep only minimal direct edges. Control-affecting scalar
+parameters (such as `n_heads` or loop bounds) are hashed into the graph cache
+key while non-control scalars (such as optimizer step counters) update in place
+across replays. Control DAG construction with `PARAKEET_CUDA_GRAPH_DAG` (enabled
+by default; set `PARAKEET_CUDA_GRAPH_DAG=0` for strictly linear graph edges).
 
 ### Target-hull checks & CI simulator
 

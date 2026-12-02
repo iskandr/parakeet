@@ -13,8 +13,8 @@ layer names.
 ## 1. Core `AlgebraicGraph` (`AlgExpr` + `AlgebraicRelation`) {#algebraic-property-inference}
 
 Defined in `parakeet/transforms/algebraic_graph.py`, `AlgebraicGraph` provides a
-single finite, non-recursive DAG shared by optimization passes, VRAM streaming,
-and `Specialization.algebra`:
+single finite, non-recursive DAG used by `Specialization.algebra`, VRAM
+streaming (`memory_budget.py`), and algebraic analysis:
 
 ### Operator nodes (`AlgExpr`)
 
@@ -59,9 +59,14 @@ structured combiners — including user lambdas, `@dataclass` states, and
 
 * **Associativity, commutativity & identity synthesis** (`CoupledGroupLaw`),
   including rescaled monoids like `logaddexp`.
-* **Distributivity & semirings** (`SemiringLaw`), covering arithmetic `(+, *)`,
-  tropical `(min, +)` / `(max, +)`, Boolean `(or, and)`, bitwise `GF(2)`
-  `(xor, and)`, and **inferred log-space `(logaddexp, +)`**.
+* **Distributivity, semirings & homomorphisms** (`SemiringLaw`, `HomomorphismLaw`):
+  symbolically proves arbitrary pure binary distributivity
+  $h(a \oplus b, c) = h(a, c) \oplus h(b, c)$ (covering arithmetic `(+, *)`,
+  tropical `(min, +)` / `(max, +)`, bottleneck `(min, max)`, Boolean `(or, and)`,
+  bitwise `GF(2)`, **inferred log-space `(logaddexp, +)`**, and custom pairwise
+  expressions `h(x, y)`) as well as cross-monoid homomorphisms
+  $f(a \oplus_{\text{in}} b) = f(a) \oplus_{\text{out}} f(b)$ (e.g.
+  `neg: (min) ↔ (max)`, `not: (or) ↔ (and)`, `exp: (+) → (*)` under `fast_math`).
 * **Explicit exactness & counterexamples:** every certified law records its
   exactness level (`EXACT`, `FP_REASSOC`, `FP_RESCALED`, or `APPROX`) plus
   stability facts; non-associative combiners are refuted with a concrete
@@ -148,7 +153,7 @@ tiling:
 
 | Rewrite | Transformation | Complexity / Memory Win |
 |---|---|---|
-| **Contraction-marginal pushdown** | `Y = A @ B; Y.sum(0)` → `A.sum(0) @ B`<br>`Y = A @ B; Y.sum(1)` → `A @ B.sum(1)`<br>`Y = A @ B; Y.sum()` → `A.sum(0) @ B.sum(1)` | $O(MNK) \to O(MK + NK)$, eliminates $M \times N$ buffer |
+| **General contraction & homomorphism pushdown** | Lifts single-use producer-consumer `IndexReduce` chains (arbitrary rank, arbitrary tensor count, any symbolically proven semiring or homomorphism — e.g. `(A @ B).sum(0)`, `min_plus(X, Y).min(1)`, `(-min_plus(X, Y)).max(1)`, 3-tensor mixed-rank custom `logaddexp`) into `index_network` GVE | Eliminates $O(MN)$ / $O(IJM)$ intermediates and chooses optimal multi-tensor elimination trees |
 | **Contraction-scan pushdown** | `Y = A @ B; np.cumsum(Y, axis=0)` → `np.cumsum(A, 0) @ B` (and `axis=1`) | Eliminates extra $M \times N$ scan pass and buffer |
 | **Single-pass dual-marginal fusion** | `a = f(i, j).sum(0); b = f(i, j).sum(1)` | One cache-friendly row-major strip pass evaluating `f(i, j)` once |
 | **Terminal scan elimination** | `s = scan(⊕, x); s[-1]` → `reduce(⊕, x)` | Drops $O(N)$ scan buffer; 2-pass scan → 1-pass reduction |

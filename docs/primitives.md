@@ -128,9 +128,12 @@ Multi-channel associative scatter (`+`, `*`, `min`, `max`, `=`) with optional
 ### `IndexWavefront` {#wavefront}
 
 General N-D causal hyperplane recurrence parameterized by static predecessor
-`offsets` and hyperplane `normal`. Cells on each hyperplane run in parallel
-while a rolling ring buffer holds at most one more plane than the largest
-predecessor lag. Supports forward-mode linearization (`par.jvp`) on CPU and CUDA.
+`offsets` and hyperplane `normal`. Large 2D and N-D causal sweeps automatically
+use **macro-tile hyperplane blocking** (reducing parallel barriers by 32×–64×
+while improving cache locality inside each tile) and bounded rolling ring
+storage. Supports both forward-mode linearization (`par.jvp`) and **$O(\sqrt{T})$
+checkpointed reverse-mode AD** (`par.grad` / `par.value_and_grad` / `par.vjp`)
+on CPU and CUDA.
 
 <figure markdown="span">
   ![IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies](assets/op-index-wavefront.svg)
