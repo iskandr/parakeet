@@ -31,17 +31,18 @@ DEFAULT_CUDA_TESTS = (
   "tests/test_gpu_residency_scans.py",
   "tests/test_monoidal_matrix_units.py",
   "tests/test_ptx_backend.py",
+  "tests/test_wave5e_fp16_mma_and_cp_async.py",
 )
 
 gpu_image = (
   modal.Image.from_registry("nvidia/cuda:12.6.3-devel-ubuntu24.04", add_python="3.12")
   .apt_install("gcc", "g++", "git")
-  .pip_install("numpy>=2.2", "cupy-cuda12x", "pytest")
+  .pip_install("numpy>=2.2", "cupy-cuda12x", "ml_dtypes", "pytest")
   .add_local_dir(REPO, remote_path="/opt/parakeet", ignore=IGNORE)
 )
 
 
-@app.function(image=gpu_image, gpu=["A100-80GB", "A100-40GB", "L4"], cpu=8, memory=32768, timeout=900)
+@app.function(image=gpu_image, gpu=["A100-80GB", "A100-40GB"], cpu=8, memory=32768, timeout=900)
 def run_cuda_pytest(test_targets: list[str]) -> int:
   env = dict(os.environ, PYTHONPATH="/opt/parakeet", PARAKEET_CUDA_SIMULATE="0")
   subprocess.run(["nvidia-smi"], check=False)

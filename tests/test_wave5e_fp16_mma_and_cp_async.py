@@ -1122,3 +1122,36 @@ def test_physical_sm80_cp_async_simt_and_blas_control():
       assert dev.vendor_calls == v0 and dev.lt_calls == l0
   finally:
     _reset_cuda_backend()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX toolchain")
+def test_cuda_blas_toggle_same_jitted_function_and_compile_phases(monkeypatch):
+  """Toggling par.options(blas=...) on the same @par.jit function compiles distinct CUDA specs,
+  and every specialization exposes per-phase compile timings."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  _reset_cuda_backend()
+  try:
+
+    @par.jit(backend="cuda")
+    def same_mm(a, b):
+      return a @ b
+
+    rng = np.random.default_rng(99)
+    a16 = (rng.standard_normal((128, 64)) * 0.2).astype(np.float16)
+    b16 = (rng.standard_normal((64, 128)) * 0.2).astype(np.float16)
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", blas=True):
+      s_on = same_mm.specialize(a16, b16)
+      m_on = s_on.module.kernels[0].device.extra["tiled"]
+      assert m_on.get("dense_gemm") is not None
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", blas=False):
+      s_off = same_mm.specialize(a16, b16)
+      m_off = s_off.module.kernels[0].device.extra["tiled"]
+      assert "dense_gemm" not in m_off and m_off["matrix_unit"] == "wmma"
+    assert s_on is not s_off
+    for spec in (s_on, s_off):
+      phases = spec.compile_phases_ms
+      for k in ("elaborate_ms", "middle_end_ms", "lower_ms", "build_ms", "total_compile_ms"):
+        assert k in phases and phases[k] >= 0.0
+      assert phases["ir_stmts_before"] > 0 and phases["ir_stmts_after"] > 0
+  finally:
+    _reset_cuda_backend()

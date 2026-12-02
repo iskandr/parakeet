@@ -360,6 +360,16 @@ def bench_parakeet(
       times_ms.append((time.perf_counter() - t0) * 1e3)
 
     out = _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
+    step_fn_map = {
+      "batched": step_batched_compiled,
+      "nn_module": step_nn_module_compiled,
+      "mapped": step_mapped_compiled,
+    }
+    step_fn = step_fn_map.get(variant)
+    if step_fn is not None and step_fn.specializations:
+      phases = getattr(step_fn.specializations[0], "compile_phases_ms", None)
+      if phases:
+        out["compile_phases_ms"] = dict(phases)
     if dev is not None and before is not None:
       u0, d0, l0, vendor_start = before
       out["uploads_per_step"] = round((dev.uploads - u0) / steps, 2)

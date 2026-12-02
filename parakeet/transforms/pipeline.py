@@ -11,6 +11,7 @@ runs.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from ..config import config
@@ -160,8 +161,11 @@ PASSES: list[tuple[str, object]] = [
 ]
 
 
-def run(fn: ir.Function, options, trace=None) -> None:
+def run(fn: ir.Function, options, trace=None, timings: dict[str, float] | None = None) -> None:
   """Optimize and lower ``fn`` in place; ``trace(name, fn)`` is told after every pass."""
+  t_mid0 = time.perf_counter() if timings is not None else 0.0
+  if timings is not None:
+    timings["ir_stmts_before"] = sum(1 for _ in ir.walk_stmts(fn.body))
   check = config.verify
   off = set(getattr(options, "skip", ()))
   outlined = False
@@ -188,11 +192,17 @@ def run(fn: ir.Function, options, trace=None) -> None:
     verify_schedule(fn, "after schedule")
   if trace is not None:
     trace("schedule", fn)
+  t_low0 = time.perf_counter() if timings is not None else 0.0
+  if timings is not None:
+    timings["middle_end_ms"] = round((t_low0 - t_mid0) * 1e3, 3)
   target = getattr(options, "target", None)
   lowering.lower(fn, target=target, tiling=bool(getattr(options, "tiling", True)))
   if check:
     verify(fn, "after lowering")
   verify_target_hull(fn, target)
+  if timings is not None:
+    timings["lower_ms"] = round((time.perf_counter() - t_low0) * 1e3, 3)
+    timings["ir_stmts_after"] = sum(1 for _ in ir.walk_stmts(fn.body))
 
 
 def names() -> list[str]:

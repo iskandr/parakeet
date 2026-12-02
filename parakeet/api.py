@@ -10,6 +10,7 @@ import linecache
 import os
 import struct
 import threading
+import time
 import types as pytypes
 import warnings
 import weakref
@@ -545,7 +546,12 @@ class Backend:
     return self._device
 
   def cache_key(self) -> tuple:
-    return (self.parallel, self.device_kind, config.cuda_compiler if self.device_kind == "cuda" else None)
+    return (
+      self.parallel,
+      self.device_kind,
+      config.cuda_compiler if self.device_kind == "cuda" else None,
+      bool(config.blas) if self.device_kind == "cuda" else None,
+    )
 
   def header(self) -> list[int]:
     rt = self.runtime()
@@ -1340,8 +1346,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         raise
 
   def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static) -> Specialization:
+    t_start = time.perf_counter()
     state = ElabState(static_leaves=set(static))
     elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
+    t_elab = time.perf_counter()
     leaf_shapes = (
       {
         i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
@@ -1358,12 +1366,24 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       elaborated._operators_thunk = None
       print(elaborated.operators)
     trace = (lambda name, fn: print(f"--- after {name} ---\n{fmt_function(fn)}")) if config.print_ir else None
-    pipeline.run(elaborated.function, options, trace)
+    timings: dict[str, float] = {}
+    pipeline.run(elaborated.function, options, trace, timings=timings)
+    t_pipe = time.perf_counter()
     module = backend.build(elaborated.function, options.target)
+    t_build = time.perf_counter()
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
     spec.alias_sensitive = alias_sensitive
     spec.torch_cuda = type_key[0][-1]
     spec._algebra_source = (self.fn, names, options, leaf_shapes)
+    spec.compile_phases_ms = {
+      "elaborate_ms": round((t_elab - t_start) * 1e3, 3),
+      "middle_end_ms": timings.get("middle_end_ms", 0.0),
+      "lower_ms": timings.get("lower_ms", 0.0),
+      "build_ms": round((t_build - t_pipe) * 1e3, 3),
+      "total_compile_ms": round((t_build - t_start) * 1e3, 3),
+      "ir_stmts_before": int(timings.get("ir_stmts_before", 0)),
+      "ir_stmts_after": int(timings.get("ir_stmts_after", 0)),
+    }
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)
