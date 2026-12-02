@@ -191,11 +191,17 @@ def render(group, key, w, assets, release):
     lines.extend([w.subtitle, ""])
   series = []
   for device in DEVICES:
-    arms = []
+    timed_arms = []
+    failed_arms = []
     for label, row in w.arms[device].items():
-      if samples := row.get("samples_ms"):
-        arms.append((label, samples, *figures._classify_arm_color(label)))
-    series.append(sorted(arms, key=lambda arm: median(arm[1])))
+      color, is_pk = figures._classify_arm_color(label)
+      if row.get("samples_ms") and not row.get("error") and not row.get("first_step", {}).get("error"):
+        timed_arms.append((label, row["samples_ms"], color, is_pk))
+      else:
+        failed_arms.append((label, status(row), color, is_pk))
+    timed_arms.sort(key=lambda arm: median(arm[1]))
+    failed_arms.sort(key=lambda arm: arm[0])
+    series.append([*timed_arms, *failed_arms])
 
   if any(series):
     name = figure_path(group, key)
@@ -204,8 +210,9 @@ def render(group, key, w, assets, release):
       device = DEVICES[0 if is_gpu else 1]
       field_name = "compile_s" if is_gpu else "first_call_s"
       rows = [
-        (label, w.arms[device][label][field_name], samples, color, pk)
+        (label, w.arms[device][label].get(field_name), samples, color, pk)
         for label, samples, color, pk in series[0 if is_gpu else 1]
+        if isinstance(samples, str) or field_name in w.arms[device][label]
       ]
       svg = figures._make_compiler_two_panel_svg(
         title=title,

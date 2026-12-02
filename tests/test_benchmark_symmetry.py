@@ -152,7 +152,43 @@ def test_array_suite_json_parakeet_symmetry():
   assert set(gpu_ng) == set(cpu_ng) and len(gpu_ng) >= 2
   for cfg_name in gpu_ng:
     assert "parakeet_batched_fp32" in gpu_ng[cfg_name]
+    assert "parakeet_nn_module_fp32" in gpu_ng[cfg_name]
+    assert "parakeet_batched_tf32" in gpu_ng[cfg_name]
+    assert "parakeet_nn_module_tf32" in gpu_ng[cfg_name]
     assert "parakeet_batched_fp32" in cpu_ng[cfg_name]
     assert "parakeet_nn_module_fp32" in cpu_ng[cfg_name]
     assert "torch_compile_fp32" in gpu_ng[cfg_name] and "torch_compile_fp32" in cpu_ng[cfg_name]
     assert "jax_jit_fp32" in gpu_ng[cfg_name] and "jax_jit_fp32" in cpu_ng[cfg_name]
+
+
+def test_benchmark_svgs_render_failures_and_ooms_visibly():
+  """SVG plot helpers never hide failed or OOM arms."""
+  svg = gen_benchmark_figures._make_combined_gpu_cpu_dot_svg(
+    title="Failure visibility test",
+    subtitle="Both OOM and hard failure rows must appear in the chart",
+    gpu_arms=[
+      ("Parakeet (FP32)", [1.2, 1.3], "#0d9488", True),
+      ("Comparator OOM", "Memory limit", "#2563eb", False),
+      ("Comparator Broken", "Failed (RuntimeError: boom)", "#64748b", False),
+    ],
+    cpu_arms=[
+      ("Parakeet (FP32)", [8.5, 8.7], "#0d9488", True),
+    ],
+    footer="test",
+  )
+  assert "Failed / OOM" in svg
+  assert "Comparator OOM" in svg and "Memory limit" in svg and ">OOM<" in svg
+  assert "Comparator Broken" in svg and "Failed (RuntimeError: boom)" in svg and ">FAILED<" in svg
+
+  two_panel = gen_benchmark_figures._make_compiler_two_panel_svg(
+    title="Two-panel failure test",
+    subtitle="Keep failed arms visible in two-panel plots",
+    footer="test",
+    rows=[
+      ("Parakeet (NVRTC)", 2.1, [1.5, 1.6], "#0d9488", True),
+      ("Broken Compiler", None, "Failed (compile crash)", "#2563eb", False),
+      ("OOM Compiler", None, "Memory limit", "#64748b", False),
+    ],
+  )
+  assert "Broken Compiler" in two_panel and ">FAILED<" in two_panel
+  assert "OOM Compiler" in two_panel and ">OOM<" in two_panel
