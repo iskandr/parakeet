@@ -977,7 +977,7 @@ def vertical_block(
   return out, changed
 
 
-def fuse_vertical(fn: ir.Function, options) -> None:
+def fuse_vertical(fn: ir.Function, options, ctx=None) -> None:
   """Vertical fusion across operator statements: CombineNestedMaps, affine
   Map->Map (including epilogues, transposes, stencils, and cheap multi-consumer
   fusion), Map->Filter, Scan->Map, and Map->Reduce."""
@@ -985,11 +985,14 @@ def fuse_vertical(fn: ir.Function, options) -> None:
     return
   for _ in range(4):
     gone: set[int] = set()
-    binfo = BufferInfo.analyze(fn)
-    facts = IndexFacts.from_function(fn)
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:], changed = vertical_block(fn.body, binfo, facts, gone, options)
+    had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
+    if (changed or had_gone) and ctx is not None:
+      ctx.notify_block_changed()
     if not changed:
       break
 
@@ -1554,17 +1557,20 @@ def filter_block(
   return out, changed
 
 
-def fuse_filters(fn: ir.Function, options) -> None:
+def fuse_filters(fn: ir.Function, options, ctx=None) -> None:
   """Filter deduplication, Filter-Filter, and FilterReduce fusion."""
   if not options.fusion:
     return
   for _ in range(4):
     gone: set[int] = set()
-    binfo = BufferInfo.analyze(fn)
-    facts = IndexFacts.from_function(fn)
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:], changed = filter_block(fn.body, binfo.readers, facts.defs, binfo.local_allocs, gone)
+    had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
+    if (changed or had_gone) and ctx is not None:
+      ctx.notify_block_changed()
     if not changed:
       break
 
@@ -1633,11 +1639,7 @@ def _analyze_combiner_cached(
   hit = _FOLD_LAW_CACHE.get(ck)
   if hit is not None:
     return hit
-  laws = analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
-  if len(_FOLD_LAW_CACHE) >= _FOLD_CACHE_LIMIT:
-    _FOLD_LAW_CACHE.clear()
-  _FOLD_LAW_CACHE[ck] = laws
-  return laws
+  return analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
 
 
 def _fold_is_associative(f: ir.Fold) -> bool:
@@ -3185,21 +3187,37 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
   return out
 
 
-def fuse_siblings(fn: ir.Function, options) -> None:
+def _fn_stmt_sig(fn: ir.Function) -> tuple[tuple[int, int], ...]:
+  return tuple(
+    (
+      id(s),
+      len(s.folds) if isinstance(s, IndexReduce) else (len(s.updates) if isinstance(s, IndexScatter) else 0),
+    )
+    for s in ir.walk_stmts(fn.body)
+  )
+
+
+def fuse_siblings(fn: ir.Function, options, ctx=None) -> None:
   """Sibling fusion of adjacent reductions and independent maps."""
   if not options.fusion:
     return
   target = getattr(options, "target", None)
   max_bufs = 96 if (target is not None and target.kind == "cuda") else 20
-  binfo = BufferInfo.analyze(fn)
-  facts = IndexFacts.from_function(fn)
+  before = _fn_stmt_sig(fn) if ctx is not None else ()
+  binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   fn.body[:] = fuse_block(
     fn.body, facts, binfo, max_bufs=max_bufs, fast_math=bool(getattr(options, "fast_math", False))
   )
+  if ctx is not None and _fn_stmt_sig(fn) != before:
+    ctx.notify_block_changed()
   if target is not None and target.kind == "cuda":
-    binfo2 = BufferInfo.analyze(fn)
-    facts2 = IndexFacts.from_function(fn)
+    before2 = _fn_stmt_sig(fn) if ctx is not None else ()
+    binfo2 = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts2 = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:] = _batch_maps_block(fn.body, facts2, binfo2, max_maps=12, max_bufs=96)
+    if ctx is not None and _fn_stmt_sig(fn) != before2:
+      ctx.notify_block_changed()
 
 
 # ---------------------------------------------------------------------------
@@ -3921,7 +3939,7 @@ def _row_pipeline_block(
   return out, changed
 
 
-def fuse_row_pipelines(fn: ir.Function, options) -> None:
+def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
   """Fuse sequential 1-D row reductions and their trailing row epilogues /
   leading row prologues (LayerNorm fwd/bwd, RMSNorm, Softmax) into single
   multi-stage row-pipeline ``IndexMap``s.  Runs after ``monoidal tiling`` so
@@ -3935,11 +3953,14 @@ def fuse_row_pipelines(fn: ir.Function, options) -> None:
   any_changed = False
   for _ in range(6):
     gone: set[int] = set()
-    binfo = BufferInfo.analyze(fn)
-    facts = IndexFacts.from_function(fn)
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:], changed = _row_pipeline_block(fn.body, binfo, facts, gone, is_gpu=is_gpu)
+    had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
+    if (changed or had_gone) and ctx is not None:
+      ctx.notify_block_changed()
     if not changed:
       break
     any_changed = True
@@ -3948,8 +3969,9 @@ def fuse_row_pipelines(fn: ir.Function, options) -> None:
     # Keep CUDA warp-reduce row pipelines in multi-stage primitive form so WarpRowReducePlan matches.
     is_cuda = target is not None and target.kind == "cuda"
     max_bufs = 96 if is_cuda else 20
-    binfo = BufferInfo.analyze(fn)
-    facts = IndexFacts.from_function(fn)
+    before = _fn_stmt_sig(fn) if ctx is not None else ()
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:] = fuse_block(
       fn.body,
       facts,
@@ -3958,6 +3980,8 @@ def fuse_row_pipelines(fn: ir.Function, options) -> None:
       allow_two_pass=not is_cuda,
       fast_math=bool(getattr(options, "fast_math", False)),
     )
+    if ctx is not None and _fn_stmt_sig(fn) != before:
+      ctx.notify_block_changed()
 
 
 __all__ = [

@@ -258,17 +258,20 @@ def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int
   return out, changed
 
 
-def dead_code(fn: ir.Function, options) -> None:
+def dead_code(fn: ir.Function, options, ctx=None) -> None:
   """Remove dead operators and allocations nobody reads."""
   gone: set[int] = set()
   for _ in range(8):  # removing one dead operator can make its producers dead too
-    live = read_vars(fn)
+    live = ctx.def_use.live_vars() if ctx is not None else read_vars(fn)
     allocs, read_bufs, stored_bufs = buffer_liveness(fn)
     dead_bufs = allocs - read_bufs
     fn.body[:], changed = sweep(fn.body, live, dead_bufs, stored_bufs, gone)
+    had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone)
       gone.clear()
+    if (changed or had_gone) and ctx is not None:
+      ctx.notify_block_changed()
     if not changed:
       break
 

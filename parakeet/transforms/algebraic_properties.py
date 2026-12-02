@@ -31,6 +31,7 @@ yield identical inferred laws.
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import itertools
 import math
@@ -1973,6 +1974,145 @@ def _classify_group_kind(
   return kind, control_paths, payload_paths, canonical_op, exactness, stability
 
 
+# ---------------------------------------------------------------------------
+# Canonical structural combiner IR key & law cache
+# ---------------------------------------------------------------------------
+
+_GLOBAL_COMBINER_LAW_CACHE: dict[object, tuple[CoupledGroupLaw, ...]] = {}
+_GLOBAL_COMBINER_LAW_CACHE_LOCK = threading.Lock()
+_GLOBAL_COMBINER_LAW_CACHE_LIMIT = 4096
+
+# Active (law_cache_dict, stats_dict) bound by AnalysisContext.activate().
+_ACTIVE_LAW_CACHE: contextvars.ContextVar[
+  tuple[dict[object, tuple[CoupledGroupLaw, ...]], dict[str, int] | None] | None
+] = contextvars.ContextVar("parakeet_active_law_cache", default=None)
+
+
+def _type_canon_key(tp: Any) -> str:
+  strong = getattr(tp, "strong", None)
+  if strong is not None:
+    return strong.name
+  return str(tp)
+
+
+def combiner_canonical_key(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+) -> tuple:
+  """Pure, deterministic, alpha-canonical structural key for a combiner IR.
+
+  Keyed strictly by canonicalized combiner statements, operand/output structure,
+  and scalar dtypes — independent of variable UIDs or names — so structurally
+  identical ``Fold`` combiners across passes, blocks, and model layers hit the
+  same cache entry in O(1).
+  """
+  vmap: dict[int, tuple] = {}
+  for i, v in enumerate(left_vars):
+    vmap[v.uid] = ("L", i, _type_canon_key(v.type))
+  for i, v in enumerate(right_vars):
+    vmap[v.uid] = ("R", i, _type_canon_key(v.type))
+  next_local = [0]
+  next_free = [0]
+
+  def _ek(e: ir.Expr) -> tuple:
+    if isinstance(e, ir.Var):
+      slot = vmap.get(e.uid)
+      if slot is None:
+        slot = ("F", next_free[0], _type_canon_key(e.type))
+        next_free[0] += 1
+        vmap[e.uid] = slot
+      return slot
+    if isinstance(e, ir.Const):
+      v = e.value
+      tname = _type_canon_key(e.type)
+      if isinstance(v, bool):
+        return ("C", "bool", v, tname)
+      if isinstance(v, float):
+        if math.isnan(v):
+          return ("C", "float", "nan", tname)
+        if v == 0.0:
+          return ("C", "float", "-0.0" if math.copysign(1.0, v) < 0 else "0.0", tname)
+        return ("C", "float", v, tname)
+      return ("C", type(v).__name__, v, tname)
+    if isinstance(e, ir.Cast):
+      return ("Cast", _type_canon_key(e.type), _ek(e.arg))
+    if isinstance(e, ir.Prim):
+      return ("P", e.op, _type_canon_key(e.type), tuple(_ek(a) for a in e.args))
+    if isinstance(e, ir.Load):
+      return ("Load", _type_canon_key(e.type), _ek(e.buf), _ek(e.index))
+    if isinstance(e, ir.RtCall):
+      return ("Rt", e.name, e.pure, _type_canon_key(e.type), tuple(_ek(a) for a in e.args))
+    if isinstance(e, ir.Null):
+      return ("Null", _type_canon_key(e.type))
+    return ("O", type(e).__name__, id(e))
+
+  def _bk(stmts: list[ir.Stmt]) -> tuple:
+    items: list[tuple] = []
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        rhs = _ek(st.value)
+        slot = vmap.get(st.var.uid)
+        if slot is None:
+          slot = ("T", next_local[0], _type_canon_key(st.var.type))
+          next_local[0] += 1
+          vmap[st.var.uid] = slot
+        items.append(("A", slot, rhs))
+      elif isinstance(st, ir.If):
+        items.append(("I", _ek(st.cond), _bk(st.then), _bk(st.orelse)))
+      elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
+        continue
+      else:
+        items.append(("X", type(st).__name__))
+    return tuple(items)
+
+  return (
+    tuple(_type_canon_key(v.type) for v in left_vars),
+    tuple(_type_canon_key(v.type) for v in right_vars),
+    _bk(block),
+    tuple(_ek(e) for e in out_exprs),
+  )
+
+
+def fold_canonical_key(fold: ir.Fold) -> tuple:
+  """Canonical structural cache key for an ``ir.Fold`` (including its carries)."""
+  left_vars = [fold.a, *(c.a for c in fold.carries)]
+  right_vars = [fold.b, *(c.b for c in fold.carries)]
+  out_exprs = [fold.combined, *(c.combined for c in fold.carries)]
+  return combiner_canonical_key(fold.combine, left_vars, right_vars, out_exprs)
+
+
+def _project_cached_laws(
+  canon_laws: tuple[CoupledGroupLaw, ...],
+  paths: tuple[str, ...],
+  pointwise_axes: tuple[int, ...],
+  core_axes: tuple[int, ...],
+) -> tuple[CoupledGroupLaw, ...]:
+  path_map = {f"__L{i}__": p for i, p in enumerate(paths)}
+  return tuple(
+    CoupledGroupLaw(
+      leaf_paths=tuple(path_map.get(lp, lp) for lp in law.leaf_paths),
+      kind=law.kind,
+      associative=law.associative,
+      commutative=law.commutative,
+      idempotent=law.idempotent,
+      identity=law.identity,
+      exactness=law.exactness,
+      pointwise_axes=pointwise_axes,
+      core_axes=core_axes,
+      control_paths=tuple(path_map.get(cp, cp) for cp in law.control_paths),
+      payload_paths=tuple(path_map.get(pp, pp) for pp in law.payload_paths),
+      canonical_op=law.canonical_op,
+      proof_method=law.proof_method,
+      stability=law.stability,
+      reason=law.reason,
+      counterexample=law.counterexample,
+    )
+    for law in canon_laws
+  )
+
+
 def analyze_combiner_ir(
   block: list[ir.Stmt],
   left_vars: list[ir.Var],
@@ -1982,15 +2122,87 @@ def analyze_combiner_ir(
   leaf_paths: tuple[str, ...] | None = None,
   pointwise_axes: tuple[int, ...] = (),
   core_axes: tuple[int, ...] = (),
+  law_cache: dict[object, tuple[CoupledGroupLaw, ...]] | None = None,
+  use_cache: bool = True,
 ) -> tuple[CoupledGroupLaw, ...]:
   """Analyze a binary combiner ``(left_vars, right_vars) -> out_exprs`` in IR.
 
   Partitions the state into independent coupled field groups and proves
   associativity, commutativity, idempotency, identity, and exactness per group.
+  Uses structural canonical-IR caching so repeated identical combiners across
+  passes and layers are resolved in O(1).
   """
   k = len(left_vars)
   assert len(right_vars) == k and len(out_exprs) == k
   paths = leaf_paths if leaf_paths is not None else tuple(v.name for v in left_vars)
+
+  if not use_cache:
+    return _analyze_combiner_ir_uncached(
+      block,
+      left_vars,
+      right_vars,
+      out_exprs,
+      paths=paths,
+      pointwise_axes=pointwise_axes,
+      core_axes=core_axes,
+    )
+
+  ck = combiner_canonical_key(block, left_vars, right_vars, out_exprs)
+  active = _ACTIVE_LAW_CACHE.get() if law_cache is None else (law_cache, None)
+  if active is not None:
+    cache_dict, stats = active
+    cached = cache_dict.get(ck)
+    if cached is not None:
+      if stats is not None:
+        stats["law_cache_hits"] = stats.get("law_cache_hits", 0) + 1
+      return _project_cached_laws(cached, paths, pointwise_axes, core_axes)
+    if stats is not None:
+      stats["law_cache_misses"] = stats.get("law_cache_misses", 0) + 1
+    canon_paths = tuple(f"__L{i}__" for i in range(k))
+    canon_laws = _analyze_combiner_ir_uncached(
+      block,
+      left_vars,
+      right_vars,
+      out_exprs,
+      paths=canon_paths,
+      pointwise_axes=(),
+      core_axes=(),
+    )
+    cache_dict[ck] = canon_laws
+    return _project_cached_laws(canon_laws, paths, pointwise_axes, core_axes)
+
+  with _GLOBAL_COMBINER_LAW_CACHE_LOCK:
+    cached = _GLOBAL_COMBINER_LAW_CACHE.get(ck)
+  if cached is not None:
+    return _project_cached_laws(cached, paths, pointwise_axes, core_axes)
+
+  canon_paths = tuple(f"__L{i}__" for i in range(k))
+  canon_laws = _analyze_combiner_ir_uncached(
+    block,
+    left_vars,
+    right_vars,
+    out_exprs,
+    paths=canon_paths,
+    pointwise_axes=(),
+    core_axes=(),
+  )
+  with _GLOBAL_COMBINER_LAW_CACHE_LOCK:
+    if len(_GLOBAL_COMBINER_LAW_CACHE) >= _GLOBAL_COMBINER_LAW_CACHE_LIMIT:
+      _GLOBAL_COMBINER_LAW_CACHE.clear()
+    _GLOBAL_COMBINER_LAW_CACHE[ck] = canon_laws
+  return _project_cached_laws(canon_laws, paths, pointwise_axes, core_axes)
+
+
+def _analyze_combiner_ir_uncached(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  *,
+  paths: tuple[str, ...],
+  pointwise_axes: tuple[int, ...] = (),
+  core_axes: tuple[int, ...] = (),
+) -> tuple[CoupledGroupLaw, ...]:
 
   pure, impure_reason = _block_is_pure_scalar(block)
   if not pure:

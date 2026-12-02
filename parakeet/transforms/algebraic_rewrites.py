@@ -783,7 +783,7 @@ def _count_buf_loads(expr: ir.Expr, buf_uid: int) -> int:
   )
 
 
-def _push_general_contractions(fn: ir.Function, options=None) -> bool:
+def _push_general_contractions(fn: ir.Function, options=None, ctx=None) -> bool:
   """General cross-statement multi-tensor pushdown & GVE lifting.
 
   Walks root consumers in reverse and recursively pulls in arbitrarily deep chains of
@@ -793,7 +793,7 @@ def _push_general_contractions(fn: ir.Function, options=None) -> bool:
   a single zero-hardcoded-operator mechanism).
   """
   fast_math = bool(getattr(options, "fast_math", False))
-  facts = IndexFacts.from_function(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   allocated = _allocated_bufs(fn)
 
   producers: dict[int, _ReductionProducer] = {}
@@ -1792,7 +1792,7 @@ def _fuse_dual_marginals(fn: ir.Function) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def rewrite_algebraic_graph(fn: ir.Function, options) -> None:
+def rewrite_algebraic_graph(fn: ir.Function, options, ctx=None) -> None:
   """Run cross-statement algebraic rewrites to a fixed point."""
   if not getattr(options, "fusion", True):
     return
@@ -1801,19 +1801,33 @@ def rewrite_algebraic_graph(fn: ir.Function, options) -> None:
     changed = False
     if _push_homomorphisms(fn, options):
       changed = True
+      if ctx is not None:
+        ctx.notify_block_changed()
     if _flatten_nested_reduces(fn):
       changed = True
-    if _push_general_contractions(fn, options):
+      if ctx is not None:
+        ctx.notify_block_changed()
+    if _push_general_contractions(fn, options, ctx=ctx):
       changed = True
+      if ctx is not None:
+        ctx.notify_block_changed()
     if _push_contraction_scans(fn):
       changed = True
+      if ctx is not None:
+        ctx.notify_block_changed()
     if _eliminate_terminal_scan(fn):
       changed = True
+      if ctx is not None:
+        ctx.notify_block_changed()
     if _deduplicate_equal_total_reductions(fn):
       changed = True
+      if ctx is not None:
+        ctx.notify_block_changed()
     # Strip-based 2D dual-marginal fusion improves CPU L2 reuse, whereas GPU
     # native reductions already saturate all SMs at full 2D parallelism.
     if not is_gpu and _fuse_dual_marginals(fn):
       changed = True
+      if ctx is not None:
+        ctx.notify_block_changed()
     if not changed:
       break

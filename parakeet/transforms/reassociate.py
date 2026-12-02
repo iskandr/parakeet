@@ -1864,31 +1864,30 @@ def _reassociate_block(
   facts: IndexFacts,
   binfo: BufferInfo,
   owner: Scope,
+  changed_flag: list[bool] | None = None,
 ) -> list[Stmt]:
   # First recurse into nested control flow
   out_stmts: list[Stmt] = []
   for s in stmts:
     if isinstance(s, If):
-      out_stmts.append(
-        If(
-          s.cond,
-          _reassociate_block(s.then, facts.fork(), binfo, owner),
-          _reassociate_block(s.orelse, facts.fork(), binfo, owner),
-        )
-      )
+      sub_ch = [False]
+      new_then = _reassociate_block(s.then, facts.fork(), binfo, owner, sub_ch)
+      new_else = _reassociate_block(s.orelse, facts.fork(), binfo, owner, sub_ch)
+      if sub_ch[0]:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        out_stmts.append(If(s.cond, new_then, new_else))
+      else:
+        out_stmts.append(s)
     elif isinstance(s, ir.ForRange):
-      out_stmts.append(
-        ir.ForRange(
-          s.var,
-          s.start,
-          s.stop,
-          s.step,
-          _reassociate_block(s.body, facts.fork(), binfo, owner),
-          s.scope,
-          s.simd,
-          s.reduction,
-        )
-      )
+      sub_ch = [False]
+      new_body = _reassociate_block(s.body, facts.fork(), binfo, owner, sub_ch)
+      if sub_ch[0]:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        out_stmts.append(ir.ForRange(s.var, s.start, s.stop, s.step, new_body, s.scope, s.simd, s.reduction))
+      else:
+        out_stmts.append(s)
     else:
       out_stmts.append(s)
 
@@ -1911,6 +1910,8 @@ def _reassociate_block(
           lo, hi, repl = mla
           work = work[:lo] + repl + work[hi:]
           changed = True
+          if changed_flag is not None:
+            changed_flag[0] = True
           break
       # 2. Try general 2-contraction semiring chain (LoRA, MLP, tropical, boolean, log-semiring)
       bc = _extract_bilinear(s, idx, f)
@@ -1925,6 +1926,8 @@ def _reassociate_block(
             lo, hi, repl = gen
             work = work[:lo] + repl + work[hi:]
             changed = True
+            if changed_flag is not None:
+              changed_flag[0] = True
             break
         contractions[bc.out_buf.uid] = bc
         continue
@@ -1935,6 +1938,8 @@ def _reassociate_block(
           lo, hi, repl = ep_mla
           work = work[:lo] + repl + work[hi:]
           changed = True
+          if changed_flag is not None:
+            changed_flag[0] = True
           break
       # 4. Try vertically-fused 3D broadcast semiring chain (tropical min/+, max/+, boolean or/and)
       sem3 = _try_3d_semiring_chain_at(work, idx, s, f, owner)
@@ -1942,17 +1947,22 @@ def _reassociate_block(
         lo, hi, repl = sem3
         work = work[:lo] + repl + work[hi:]
         changed = True
+        if changed_flag is not None:
+          changed_flag[0] = True
         break
   return work
 
 
-def reassociate_contractions(fn: ir.Function, options) -> None:
+def reassociate_contractions(fn: ir.Function, options, ctx=None) -> None:
   """Law 3 pass: cost-model-driven contraction reassociation & MLA weight absorption."""
   if not options.fusion:
     return
-  facts = IndexFacts.from_function(fn)
-  binfo = BufferInfo.analyze(fn)
-  fn.body = _reassociate_block(fn.body, facts, binfo, fn.scope)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  changed_flag = [False]
+  fn.body = _reassociate_block(fn.body, facts, binfo, fn.scope, changed_flag)
+  if changed_flag[0] and ctx is not None:
+    ctx.notify_block_changed()
 
 
 __all__ = ["reassociate_contractions"]

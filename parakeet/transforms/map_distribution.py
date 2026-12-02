@@ -318,13 +318,15 @@ def _bounded_distribution(m, owner, info, promoted, budget, *, private=False):
   return [ir.Assign(tilesize, step), ir.ForRange(origin, ops.ZERO, m.shape[0], tilesize, body, scope)]
 
 
-def private_workspace(fn, options):
+def private_workspace(fn, options, ctx=None):
   if not options.tiling or not getattr(options.target, "is_gpu", False):
     return
-  info = BufferInfo.analyze(fn)
+  info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   budget = max(options.target.tile_bytes, options.target.l2_bytes)
+  changed = False
 
   def visit(block, owner):
+    nonlocal changed
     result = []
     for s in block:
       if isinstance(s, ir.IndexMap) and not s.ordered and s.parallel and s.scope.owned:
@@ -352,6 +354,7 @@ def private_workspace(fn, options):
           tiled = lift_private_storage(s, owner, budget, outside, shape_vars, info=info)
         if tiled is not None:
           result.extend(tiled)
+          changed = True
           continue
       # An enclosing map already binds GPU lanes; inner host launches would
       # violate the device hull. Only hoist at a host-controlled boundary.
@@ -362,10 +365,12 @@ def private_workspace(fn, options):
     block[:] = result
 
   visit(fn.body, fn.scope)
+  if changed and ctx is not None:
+    ctx.notify_block_changed()
 
 
-def _expand(fn, bounded=frozenset(), budget=0):
-  info = BufferInfo.analyze(fn)
+def _expand(fn, bounded=frozenset(), budget=0, binfo=None):
+  info = BufferInfo.analyze(fn) if binfo is None else binfo
   promoted = set()
 
   def run(block, owner):
@@ -386,7 +391,7 @@ def _expand(fn, bounded=frozenset(), budget=0):
   return promoted
 
 
-def distribute_maps(fn, options, fusion_passes):
+def distribute_maps(fn, options, fusion_passes, ctx=None):
   if not options.fusion:
     return
   is_gpu = bool(getattr(options.target, "is_gpu", False))
@@ -414,9 +419,12 @@ def distribute_maps(fn, options, fusion_passes):
     and stmt.var.uid in promoted
     and not any(facts.same_expr(stmt.count, size) for size in outputs)
   }
+  binfo = ctx.buffer_info if ctx is not None else None
   if not is_gpu:
     if surviving:
       return
-    _expand(fn)
+    if _expand(fn, binfo=binfo) and ctx is not None:
+      ctx.notify_block_changed()
     return
-  _expand(fn, surviving, max(options.target.tile_bytes, options.target.l2_bytes))
+  if _expand(fn, surviving, max(options.target.tile_bytes, options.target.l2_bytes), binfo=binfo) and ctx is not None:
+    ctx.notify_block_changed()

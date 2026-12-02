@@ -659,13 +659,17 @@ def hoist_invariant_checks(fn: ir.Function) -> None:
   fn.body[:] = walk(fn.body, facts)
 
 
-def normalize(fn: ir.Function, options) -> None:
+def normalize(fn: ir.Function, options, ctx=None) -> None:
   """Pre-fusion canonicalization: hoist invariant checks, squeeze unit map axes,
   and split reductions out of invariant map axes."""
   if not options.fusion:
     return
   for _ in range(3):
-    fn.body[:], changed = normalize_block(fn.body, IndexFacts.from_function(fn), BufferInfo.analyze(fn))
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    fn.body[:], changed = normalize_block(fn.body, facts, binfo)
+    if changed and ctx is not None:
+      ctx.notify_block_changed()
     if not changed:
       break
 
