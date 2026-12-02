@@ -307,7 +307,10 @@ def _extract_semiring_affine(expr: Expr, state_uid: int, elt: ScalarType) -> tup
         return ("add", "mul", a, zero_c)
 
   # 2. Tropical affine: max(a + s, b) or min(a + s, b)
-  if expr.op in ("max", "min") and len(expr.args) == 2 and (elt.is_float or elt.is_int):
+  # Restricted to floating-point dtypes because fixed-width wrapping integer
+  # addition does not preserve order across overflow (INT_MAX + 1 -> INT_MIN),
+  # so '+' does not distribute over max/min on modular integers.
+  if expr.op in ("max", "min") and len(expr.args) == 2 and elt.is_float:
     trop_add = expr.op
     zero_c = _zero_const(elt)
 

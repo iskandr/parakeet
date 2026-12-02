@@ -447,7 +447,8 @@ def test_for_range_associative_and_tropical_affine():
   np.testing.assert_array_equal(xo, ref_x)
   assert int(xf) == int(ref_x[-1])
 
-  # Tropical max-plus and min-plus (float32, float64, int32) + exclusive + batched
+  # Tropical max-plus and min-plus (float32, float64) + exclusive + batched
+  # (Also verify integer tropical stays sequential so wrapping int32 overflow is exact!)
   for dtype, rtol in ((np.float32, 1e-5), (np.float64, 1e-12), (np.int32, 0)):
     if dtype is np.int32:
       a = rng.integers(-5, 3, size=T, dtype=dtype)
@@ -466,6 +467,11 @@ def test_for_range_associative_and_tropical_affine():
         _loop_tropical_min, (a, b, s0_lo), lambda f: _has_parallel_chunk_scan(f, "ts_chA"), blas=False, verify=True
       )
       assert ok_tn, f"Expected tiled tropical min-plus ForRange:\n{dump_tn}"
+    elif dtype is np.int32:
+      tiled_int_trop, dump_it = _inspect_after_tile_scan(
+        _loop_tropical_max, (a, b, s0_hi), lambda f: _has_alloc_prefix(f, "ts_"), blas=False, verify=True
+      )
+      assert not tiled_int_trop, f"Wrapping integer tropical scan must NOT be chunk-tiled:\n{dump_it}"
 
     ref_max, ref_ex, ref_min = np.empty(T, dtype), np.empty(T, dtype), np.empty(T, dtype)
     sm, se, sn = s0_hi, s0_hi, s0_lo
@@ -492,6 +498,42 @@ def test_for_range_associative_and_tropical_affine():
       np.testing.assert_allclose(fe, se, rtol=rtol, atol=rtol)
       np.testing.assert_allclose(on, ref_min, rtol=rtol, atol=rtol)
       np.testing.assert_allclose(fn, sn, rtol=rtol, atol=rtol)
+
+  # Regression test: wrapping int32 overflow in max(a[t] + s, b[t]) must match sequential exactly
+  a_ov = np.zeros(129, dtype=np.int32)
+  b_ov = np.zeros_like(a_ov)
+  b_ov[0] = 5
+  a_ov[1] = 1
+  s0_ov = np.int32(2147483647)  # INT32_MAX
+  ref_ov = np.empty_like(b_ov)
+  with np.errstate(over="ignore"):
+    s_ov = s0_ov
+    for t in range(len(a_ov)):
+      s_ov = max(np.int32(a_ov[t] + s_ov), b_ov[t])
+      ref_ov[t] = s_ov
+  with pk.options(blas=False, verify=True):
+    got_ov, fin_ov = _loop_tropical_max(a_ov, b_ov, s0_ov)
+  np.testing.assert_array_equal(got_ov, ref_ov)
+  assert int(got_ov[64]) == 0 and int(fin_ov) == 0
+
+  # Float32 tropical affine with -inf / +inf initial states (no unexpected NaN)
+  a_inf = rng.uniform(-0.5, 0.2, size=140).astype(np.float32)
+  b_inf = rng.standard_normal(140).astype(np.float32)
+  ref_max_inf = np.empty(140, dtype=np.float32)
+  ref_min_inf = np.empty(140, dtype=np.float32)
+  sm_i, sn_i = np.float32(-np.inf), np.float32(np.inf)
+  for t in range(140):
+    sm_i = np.maximum(np.float32(a_inf[t] + sm_i), b_inf[t])
+    sn_i = np.minimum(np.float32(a_inf[t] + sn_i), b_inf[t])
+    ref_max_inf[t] = sm_i
+    ref_min_inf[t] = sn_i
+  with pk.options(blas=False, verify=True):
+    om_i, fm_i = _loop_tropical_max(a_inf, b_inf, np.float32(-np.inf))
+    on_i, fn_i = _loop_tropical_min(a_inf, b_inf, np.float32(np.inf))
+  np.testing.assert_allclose(om_i, ref_max_inf, rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(fm_i, sm_i, rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(on_i, ref_min_inf, rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(fn_i, sn_i, rtol=1e-5, atol=1e-5)
 
   # Batched 2D tropical affine
   a2 = rng.uniform(-0.8, 0.2, size=(5, 180)).astype(np.float32)
