@@ -967,9 +967,13 @@ def lower_stencil(lp: Loops, s: ir.IndexWavefront) -> None:
   lp.emit(If(nonempty, live.block, []))
 
 
-def lower_wavefront(lp: Loops, s: ir.IndexWavefront) -> None:
-  """Lower 2D anti-diagonal DP over ``(m, n)`` using 3 rolling anti-diagonal
-  ring buffers of length ``m`` (O(m) memory, SIMD-vectorizable inner loop)."""
+def lower_wavefront(lp: Loops, s: ir.IndexWavefront, target=None, *, tiling: bool = True) -> None:
+  """Lower an ``IndexWavefront`` via macro-tile hyperplane blocking when legal,
+  falling back to unblocked anti-diagonal / hyperplane lowering otherwise."""
+  from .wavefront_blocking import lower_blocked_wavefront
+
+  if lower_blocked_wavefront(lp, s, target=target, tiling=tiling):
+    return
   if not s.legacy_edges:
     lower_stencil(lp, s)
     return
@@ -1660,7 +1664,9 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 # ---------------------------------------------------------------------------
 
 
-def lower_block(block: list, defs: dict[int, Expr], owner: Scope, target=None, scalar_results=None) -> list:
+def lower_block(
+  block: list, defs: dict[int, Expr], owner: Scope, target=None, scalar_results=None, *, tiling: bool = True
+) -> list:
   """``owner`` is the scope whose release covers buffers allocated in ``block``."""
   out: list = []
   for s in block:
@@ -1677,46 +1683,46 @@ def lower_block(block: list, defs: dict[int, Expr], owner: Scope, target=None, s
       lower_tile(Loops(out, defs, owner), s, defs, owner, target)
       continue
     if isinstance(s, ir.IndexScatter):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
       lower_scatter(Loops(out, defs, owner), s, target)
       continue
     if isinstance(s, ir.IndexReduce):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
-      s.pre[:] = lower_block(s.pre, defs, s.scope, target)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      s.pre[:] = lower_block(s.pre, defs, s.scope, target, tiling=tiling)
       scratch = [Scope("fold") for _ in s.folds]
       for f, sc in zip(s.folds, scratch):
-        f.combine[:] = lower_block(f.combine, defs, sc, target)
+        f.combine[:] = lower_block(f.combine, defs, sc, target, tiling=tiling)
       lower_reduce(Loops(out, defs, owner), s, scratch, final)
       continue
     if isinstance(s, ir.IndexMap):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
       lower_map(Loops(out, defs, owner), s)
       continue
     if isinstance(s, ir.IndexFilter):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
       lower_filter(Loops(out, defs, owner), s)
       continue
     if isinstance(s, ir.IndexExpand):
-      s.count_body[:] = lower_block(s.count_body, defs, s.count_scope, target)
-      s.emit_body[:] = lower_block(s.emit_body, defs, s.emit_scope, target)
+      s.count_body[:] = lower_block(s.count_body, defs, s.count_scope, target, tiling=tiling)
+      s.emit_body[:] = lower_block(s.emit_body, defs, s.emit_scope, target, tiling=tiling)
       lower_expand(Loops(out, defs, owner), s, target)
       continue
     if isinstance(s, ir.IndexScan):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
-      s.emit[:] = lower_block(s.emit, defs, s.scope, target)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      s.emit[:] = lower_block(s.emit, defs, s.scope, target, tiling=tiling)
       scratch = Scope("fold")
-      s.fold.combine[:] = lower_block(s.fold.combine, defs, scratch, target)
+      s.fold.combine[:] = lower_block(s.fold.combine, defs, scratch, target, tiling=tiling)
       lower_scan(Loops(out, defs, owner), s, scratch, target)
       continue
     if isinstance(s, ir.IndexWavefront):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
-      lower_wavefront(Loops(out, defs, owner), s)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      lower_wavefront(Loops(out, defs, owner), s, target=target, tiling=tiling)
       continue
     if isinstance(s, If):
-      s.then[:] = lower_block(s.then, defs, owner, target)
-      s.orelse[:] = lower_block(s.orelse, defs, owner, target)
+      s.then[:] = lower_block(s.then, defs, owner, target, tiling=tiling)
+      s.orelse[:] = lower_block(s.orelse, defs, owner, target, tiling=tiling)
     elif isinstance(s, (ForRange, While, ParLoop)):
-      s.body[:] = lower_block(s.body, defs, s.scope, target)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
     out.append(s)
   return out
 
@@ -1910,12 +1916,12 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
   walk_block(fn.body)
 
 
-def lower(fn: ir.Function, target=None) -> None:
+def lower(fn: ir.Function, target=None, *, tiling: bool = True) -> None:
   """Replace every operator statement of ``fn`` by loops."""
   from .scalar_finalization import plan_scalar_results
 
   sinks = plan_scalar_results(fn) if target is not None and target.kind == "cuda" else None
-  fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks)
+  fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling)
   if target is not None and target.is_gpu:
     sink_gpu_scalar_loads(fn, target)
 
