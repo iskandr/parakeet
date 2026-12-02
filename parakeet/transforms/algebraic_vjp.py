@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir, ops
@@ -53,10 +54,11 @@ from ..syntax.ir import (
   TileStage,
   Var,
 )
-from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul
+from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul, iprod
 from ..syntax.values import CHEAP_COST, ArrayVal
 from .ad_builders import emit_row_dot, emit_stage_axpy, emit_stage_axpy_pair, emit_stage_dot
 from .analysis import IndexFacts, TileInterval, tile_predicate_guards
+from .derivatives import backprop as sym_backprop
 from .lowering import row_major_index
 
 # ---------------------------------------------------------------------------
@@ -68,7 +70,7 @@ def _probe_ew(el, node) -> tuple[str | None, Expr | None, list[Var]]:
   """Probe a tape ``elementwise`` node's scalar function with dummy variables.
   Returns ``(op_kind, result_expr, probes)`` where ``op_kind`` is one of
   ``"add"``, ``"sub"``, ``"mul"``, ``"div"``, ``"exp"``, ``"log"``, ``"sqrt"``,
-  ``"pow2"``, ``"select"``, or ``None``."""
+  ``"rsqrt"``, ``"pow2"``, ``"pow_neg_half"``, ``"select"``, or ``None``."""
   if node.kind != "elementwise":
     return None, None, []
   _active, fn, _elt, _cost = node.info
@@ -81,13 +83,18 @@ def _probe_ew(el, node) -> tuple[str | None, Expr | None, list[Var]]:
   if not isinstance(res, Prim):
     return None, res, probes
   op = res.op
-  if op in ("add", "sub", "mul", "div", "exp", "log", "sqrt", "select"):
+  if op in ("add", "sub", "mul", "div", "exp", "log", "sqrt", "rsqrt", "select"):
     return op, res, probes
   if op == "pow" and len(res.args) == 2:
-    if (isinstance(res.args[1], Const) and float(res.args[1].value) == 2.0) or (
-      len(node.inputs) == 2 and isinstance(node.inputs[1], Const) and float(node.inputs[1].value) == 2.0
-    ):
-      return "pow2", res, probes
+    exp_arg = res.args[1]
+    inp_exp = node.inputs[1] if len(node.inputs) == 2 else None
+    for cand in (exp_arg, inp_exp):
+      if isinstance(cand, Const):
+        v = float(cand.value)
+        if v == 2.0:
+          return "pow2", res, probes
+        if v == -0.5:
+          return "pow_neg_half", res, probes
   return None, res, probes
 
 
@@ -123,6 +130,24 @@ def _axis_int(el, axis, rank: int) -> int | None:
   if isinstance(axis, tuple) and len(axis) == 1 and isinstance(axis[0], Const):
     a = int(axis[0].value)
     return a + rank if a < 0 else a
+  return None
+
+
+def _axes_tuple(axis, rank: int) -> tuple[int, ...] | None:
+  """Normalize a static integer or tuple of static integer axes into sorted unique ``[0, rank)``."""
+  if isinstance(axis, Const):
+    a = int(axis.value)
+    a = a + rank if a < 0 else a
+    return (a,) if 0 <= a < rank else None
+  if isinstance(axis, tuple) and axis and all(isinstance(x, Const) for x in axis):
+    out: list[int] = []
+    for x in axis:
+      a = int(x.value)
+      a = a + rank if a < 0 else a
+      if not (0 <= a < rank) or a in out:
+        return None
+      out.append(a)
+    return tuple(sorted(out))
   return None
 
 
@@ -309,28 +334,37 @@ def _bwd_softmax(tape, el, node, g: ArrayVal) -> None:
 
 
 def _bwd_norm(tape, el, node, g: ArrayVal) -> None:
-  """Single-pass closed-form LayerNorm / RMSNorm VJP avoiding the 9-node variance chain."""
+  """Invariance-driven single-pass closed-form normalization VJP (LayerNorm,
+  RMSNorm, GroupNorm, InstanceNorm, and rsqrt-based norms) over arbitrary axes."""
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
   from .autodiff import UF
 
   (x_val,) = node.inputs
-  std_val, x_hat, ax, is_layernorm = node.info[1]
-  tape.stale(el, node, std_val)
+  info_tup = node.info[1]
+  if len(info_tup) == 4:
+    scale_val, x_hat, ax_spec, is_layernorm = info_tup
+    is_inv_std = False
+  else:
+    scale_val, x_hat, ax_spec, is_layernorm, is_inv_std = info_tup
+  axes: tuple[int, ...] = (ax_spec,) if isinstance(ax_spec, int) else tuple(ax_spec)
+  tape.stale(el, node, scale_val)
   tape.stale(el, node, x_hat)
   elt = x_val.elt
   if g.buf is None and g.cost > CHEAP_COST:
     g = el.as_concrete(g)
   if x_hat.buf is None:
     x_hat = el.as_concrete(x_hat)
-  inv_n = el.tmp(ops.prim("div", (Const(1.0, elt), cast(x_val.shape[ax], elt)), elt), "inv_n")
-  inv_std = el.apply_ufunc(UF["div"], [Const(1.0, elt), std_val])
+  n_elems = iprod(tuple(x_val.shape[a] for a in axes))
+  inv_n = el.tmp(ops.prim("div", (Const(1.0, elt), cast(n_elems, elt)), elt), "inv_n")
+  inv_std = scale_val if is_inv_std else el.apply_ufunc(UF["div"], [Const(1.0, elt), scale_val])
+  ax_arg = Const(axes[0], I) if len(axes) == 1 else tuple(Const(a, I) for a in axes)
   gx = el.apply_ufunc(UF["mul"], [g, x_hat])
-  gx_sum = reduce_plain(el, "add", gx, Const(ax, I), Const(0, elt), "sum", True)
+  gx_sum = reduce_plain(el, "add", gx, ax_arg, Const(0, elt), "sum", True)
   if isinstance(gx_sum, ArrayVal) and gx_sum.buf is None:
     gx_sum = el.as_concrete(gx_sum)
   gx_mean = el.apply_ufunc(UF["mul"], [gx_sum, inv_n])
   if is_layernorm:
-    g_sum = reduce_plain(el, "add", g, Const(ax, I), Const(0, elt), "sum", True)
+    g_sum = reduce_plain(el, "add", g, ax_arg, Const(0, elt), "sum", True)
     if isinstance(g_sum, ArrayVal) and g_sum.buf is None:
       g_sum = el.as_concrete(g_sum)
     g_mean = el.apply_ufunc(UF["mul"], [g_sum, inv_n])
@@ -1298,6 +1332,1116 @@ def _bwd_cce(tape, el, node, g: ArrayVal) -> None:
     tape.add(el, w_arr, dw_arr)
 
 
+# ---------------------------------------------------------------------------
+# General Ephemeral-Pairwise Rematerialized VJP (Law 2 Generalization)
+# ---------------------------------------------------------------------------
+
+
+def _stage_from_any_broadcast(
+  el, arr: ArrayVal, batch_vars: tuple[Var, ...], batch_shape: tuple[Expr, ...], prefix: str
+) -> TileStage:
+  """Build a 2D ``TileStage`` indexed by ``(r, c)`` over any broadcastable array of rank ``0..len(batch)+2``."""
+  if arr.rank >= 2:
+    return _stage_from_broadcast_array(el, arr, batch_vars, batch_shape, prefix)
+  r_var = Var(f"{prefix}_r", I)
+  c_var = Var(f"{prefix}_c", I)
+  if arr.rank == 1:
+    dim = arr.shape[0]
+    if isinstance(dim, Const) and int(dim.value) == 1:
+      c_coord: Expr = ZERO
+    elif isinstance(dim, Const) and int(dim.value) > 1:
+      c_coord = c_var
+    else:
+      c_coord = ops.select(cmp("eq", dim, ONE), ZERO, c_var)
+    coords: tuple[Expr, ...] = (c_coord,)
+    st_shape: tuple[Expr, ...] = (ONE, arr.shape[0])
+  else:
+    coords = ()
+    st_shape = (ONE, ONE)
+  st_body: list[Stmt] = []
+  st_scope = Scope("stage")
+  with el.in_block(st_body, st_scope, loop=True):
+    val = el.elem(arr, coords)
+  return TileStage(Var(f"st_{prefix}", BufType(arr.elt)), st_shape, (r_var, c_var), st_body, val, st_scope)
+
+
+@dataclass
+class _PairwiseScoreSpec:
+  """Matched pairwise score producer ``S_0(*batch, M, N) = reduce_k phi(Q[b.., i, k], K[b.., j, k])``."""
+
+  kind: str  # "dot" | "pairwise_reduce"
+  q_view: ArrayVal  # (*batch, M, K)
+  k_view: ArrayVal  # (*batch, N, K)
+  q_orig: ArrayVal
+  k_orig: ArrayVal
+  k_transposed: bool
+  s0_val: ArrayVal  # (*batch, M, N)
+  node_idxs: list[int]
+  feature_ew_nodes: list  # ordered elementwise nodes computing phi(q_k, k_k) for "pairwise_reduce"
+  q_exp_val: ArrayVal | None = None
+  k_exp_val: ArrayVal | None = None
+
+
+def _is_pure_scalar_ew_node(el, nd) -> bool:
+  """Return True if tape ``elementwise`` node ``nd`` has a pure scalar function."""
+  if nd.kind != "elementwise":
+    return False
+  _active, fn, _elt, _cost = nd.info
+  probes = [Var("ep", x.elt if isinstance(x, ArrayVal) else x.type) for x in nd.inputs]
+  try:
+    with el.trial():
+      res = fn(*probes)
+    return isinstance(res, Expr) and not isinstance(res.type, BufType)
+  except Exception:  # noqa: BLE001
+    return False
+
+
+def _match_pairwise_score_producer(el, nodes, prod_by_id, prod_by_buf, idx: int) -> _PairwiseScoreSpec | None:
+  """Match either 2D/batched matmul OR general pairwise feature reduction
+  ``reduce('add', axis=-1, phi(Q_exp(*batch, M, 1, K), K_exp(*batch, 1, N, K)))``."""
+  mm = _match_batched_matmul(el, nodes, prod_by_id, idx)
+  if mm is not None:
+    q_view, kt_view, mm_idxs = mm
+    mm_first = nodes[mm_idxs[0]]
+    q_orig, kt_orig = mm_first.inputs[0], mm_first.inputs[1]
+    if not (isinstance(q_orig, ArrayVal) and isinstance(kt_orig, ArrayVal)):
+      return None
+    perm = tuple(range(kt_view.rank - 2)) + (kt_view.rank - 1, kt_view.rank - 2)
+    k_view = el.transpose(kt_view, perm)
+    if q_view.rank != k_view.rank or q_view.rank < 2:
+      return None
+    return _PairwiseScoreSpec(
+      kind="dot",
+      q_view=q_view,
+      k_view=k_view,
+      q_orig=q_orig,
+      k_orig=kt_orig,
+      k_transposed=True,
+      s0_val=nodes[idx].out,
+      node_idxs=mm_idxs,
+      feature_ew_nodes=[],
+    )
+
+  nd = nodes[idx]
+  if nd.kind != "reduce":
+    return None
+  r_op, r_ax, r_kd, r_act_a, r_act_i = nd.info
+  if r_op != "add" or r_kd or not r_act_a or r_act_i:
+    return None
+  feat_val = nd.inputs[0]
+  if not isinstance(feat_val, ArrayVal) or feat_val.rank < 3:
+    return None
+  ax = _axis_int(el, r_ax, feat_val.rank)
+  if ax != feat_val.rank - 1:
+    return None
+
+  # Walk backward through pure elementwise DAG on shape (*batch, M, N, K) to locate (q_exp, k_exp)
+  feat_idx = prod_by_id.get(id(feat_val))
+  if feat_idx is None:
+    return None
+  ew_set: set[int] = set()
+  q_exp: ArrayVal | None = None
+  k_exp: ArrayVal | None = None
+  stack = [feat_idx]
+  while stack:
+    ci = stack.pop()
+    if ci in ew_set:
+      continue
+    cnd = nodes[ci]
+    if not _is_pure_scalar_ew_node(el, cnd):
+      return None
+    if not isinstance(cnd.out, ArrayVal) or cnd.out.rank != feat_val.rank:
+      return None
+    ew_set.add(ci)
+    for inp in cnd.inputs:
+      if isinstance(inp, ArrayVal):
+        pi = prod_by_id.get(id(inp))
+        if (
+          pi is not None
+          and nodes[pi].kind == "elementwise"
+          and isinstance(nodes[pi].out, ArrayVal)
+          and nodes[pi].out.rank == feat_val.rank
+        ):
+          stack.append(pi)
+          continue
+        # Leaf array: must be either q_exp (shape[-2]==1) or k_exp (shape[-3]==1)
+        if inp.rank != feat_val.rank or inp.buf is None or inp.strides is None:
+          return None
+        is_q = isinstance(inp.shape[-2], Const) and int(inp.shape[-2].value) == 1
+        is_k = isinstance(inp.shape[-3], Const) and int(inp.shape[-3].value) == 1
+        if is_q and not is_k:
+          if q_exp is not None and not _same_val(q_exp, inp):
+            return None
+          q_exp = inp
+        elif is_k and not is_q:
+          if k_exp is not None and not _same_val(k_exp, inp):
+            return None
+          k_exp = inp
+        else:
+          return None
+      elif not isinstance(inp, Expr):
+        return None
+  if q_exp is None or k_exp is None or len(ew_set) > 12:
+    return None
+
+  q_view = ArrayVal(
+    q_exp.elt,
+    (*q_exp.shape[:-2], q_exp.shape[-1]),
+    buf=q_exp.buf,
+    offset=q_exp.offset,
+    strides=(*q_exp.strides[:-2], q_exp.strides[-1]),
+    roots=q_exp.roots,
+    contig=False,
+  )
+  q_view.inj = q_exp.inj
+  k_view = ArrayVal(
+    k_exp.elt,
+    (*k_exp.shape[:-3], k_exp.shape[-2], k_exp.shape[-1]),
+    buf=k_exp.buf,
+    offset=k_exp.offset,
+    strides=(*k_exp.strides[:-3], k_exp.strides[-2], k_exp.strides[-1]),
+    roots=k_exp.roots,
+    contig=False,
+  )
+  k_view.inj = k_exp.inj
+  ordered_ew = sorted(ew_set)
+  return _PairwiseScoreSpec(
+    kind="pairwise_reduce",
+    q_view=q_view,
+    k_view=k_view,
+    q_orig=q_exp,
+    k_orig=k_exp,
+    k_transposed=False,
+    s0_val=nd.out,
+    node_idxs=[*ordered_ew, idx],
+    feature_ew_nodes=[nodes[i] for i in ordered_ew],
+    q_exp_val=q_exp,
+    k_exp_val=k_exp,
+  )
+
+
+def _trace_score_ew_dag(
+  el,
+  nodes,
+  prod_by_id,
+  prod_by_buf,
+  end_val: ArrayVal,
+) -> tuple[_PairwiseScoreSpec, list[int], list, list] | None:
+  """Trace backwards from ``end_val`` (*batch, M, N) through 0+ pure scalar ``elementwise`` /
+  ``alias`` nodes to a unique :class:`_PairwiseScoreSpec` producer ``S_0``.
+  Returns ``(spec, ew_node_idxs, ew_nodes_topo, ext_inputs)`` or ``None``."""
+  start_idx = prod_by_id.get(id(end_val))
+  if start_idx is None and end_val.buf is not None:
+    start_idx = prod_by_buf.get(end_val.buf.uid)
+  if start_idx is None:
+    return None
+  real_start = _unwrap_alias(start_idx, nodes, prod_by_id)
+  alias_trail: list[int] = [start_idx] if start_idx != real_start else []
+
+  # Fast check: end_val is S_0 directly
+  direct = _match_pairwise_score_producer(el, nodes, prod_by_id, prod_by_buf, real_start)
+  if direct is not None:
+    return direct, alias_trail, [], []
+
+  # Walk backward through pure elementwise DAG of rank == end_val.rank
+  rank = end_val.rank
+  visited: set[int] = set()
+  ew_idxs: set[int] = set()
+  ext_inputs: list = []
+  ext_seen: set[int] = set()
+  found_spec: _PairwiseScoreSpec | None = None
+  found_s0_idx: int | None = None
+
+  def _add_ext(obj) -> None:
+    if id(obj) not in ext_seen:
+      ext_seen.add(id(obj))
+      ext_inputs.append(obj)
+
+  stack = [real_start]
+  while stack:
+    ci = stack.pop()
+    if ci in visited:
+      continue
+    visited.add(ci)
+    cnd = nodes[ci]
+    if cnd.kind == "alias":
+      ew_idxs.add(ci)
+      inp = cnd.inputs[0]
+      pi = prod_by_id.get(id(inp))
+      if pi is None and isinstance(inp, ArrayVal) and inp.buf is not None:
+        pi = prod_by_buf.get(inp.buf.uid)
+      if pi is None:
+        return None
+      stack.append(pi)
+      continue
+    if not _is_pure_scalar_ew_node(el, cnd):
+      return None
+    if not isinstance(cnd.out, ArrayVal) or cnd.out.rank != rank:
+      return None
+    ew_idxs.add(ci)
+    for inp in cnd.inputs:
+      if isinstance(inp, ArrayVal):
+        pi = prod_by_id.get(id(inp))
+        if pi is None and inp.buf is not None:
+          pi = prod_by_buf.get(inp.buf.uid)
+        if pi is not None:
+          pi_real = _unwrap_alias(pi, nodes, prod_by_id)
+          if found_s0_idx is not None and pi_real == found_s0_idx:
+            if pi != pi_real:
+              ew_idxs.add(pi)
+            continue
+          cand_spec = _match_pairwise_score_producer(el, nodes, prod_by_id, prod_by_buf, pi_real)
+          if cand_spec is not None:
+            if found_spec is not None and found_s0_idx != pi_real:
+              return None
+            found_spec = cand_spec
+            found_s0_idx = pi_real
+            if pi != pi_real:
+              ew_idxs.add(pi)
+            continue
+          if (
+            nodes[pi_real].kind == "elementwise"
+            and isinstance(nodes[pi_real].out, ArrayVal)
+            and nodes[pi_real].out.rank == rank
+            and not (isinstance(nodes[pi_real].out.shape[-1], Const) and int(nodes[pi_real].out.shape[-1].value) == 1)
+          ):
+            stack.append(pi)
+            continue
+        # External broadcastable ArrayVal input (e.g. mask, ALiBi bias, norm_q, norm_k)
+        if inp.rank > rank:
+          return None
+        _add_ext(inp)
+      elif isinstance(inp, Expr):
+        _add_ext(inp)
+      else:
+        return None
+
+  if found_spec is None or len(ew_idxs) > 24:
+    return None
+  all_ew_idxs = sorted(ew_idxs | set(alias_trail))
+  ew_nodes_topo = [nodes[i] for i in all_ew_idxs if nodes[i].kind == "elementwise"]
+  return found_spec, all_ew_idxs, ew_nodes_topo, ext_inputs
+
+
+def _replay_and_backprop_scalar_dag(
+  el,
+  ew_nodes: list,
+  seed_env: dict[int, Var],  # id(val) -> scalar leaf Var
+  seed_vals: list[tuple[Any, Var]],  # (val_obj, leaf Var) for _same_val fallback
+  leaf_tags: dict[int, str],  # leaf_var.uid -> tag key
+  dst_blk: list[Stmt],
+  scope: Scope,
+  elt: ScalarType,
+  seed_cotangent_fn: Callable[[Expr], Expr],
+) -> tuple[Expr, dict[str, Expr]]:
+  """Replay a topological list of pure scalar ``elementwise`` tape nodes in ``dst_blk``
+  and differentiate backwards to every tagged leaf via Parakeet's own :func:`derivatives.backprop`."""
+  env: dict[int, Expr] = dict(seed_env)
+  local_defs: dict[int, Expr] = {}
+
+  def _lookup(inp):
+    if id(inp) in env:
+      return env[id(inp)]
+    for obj, lv in seed_vals:
+      if _same_val(obj, inp):
+        return lv
+    return inp
+
+  with el.in_block(dst_blk, scope, loop=True):
+    last_v: Expr | None = None
+    for nd in ew_nodes:
+      _act, fn, _elt, _cost = nd.info
+      args = [_lookup(inp) for inp in nd.inputs]
+      n_before = len(dst_blk)
+      res_e = fn(*args)
+      for st in dst_blk[n_before:]:
+        if isinstance(st, Assign):
+          local_defs[st.var.uid] = st.value
+      out_v = Var("ep_v", res_e.type)
+      dst_blk.append(Assign(out_v, res_e))
+      local_defs[out_v.uid] = res_e
+      env[id(nd.out)] = out_v
+      last_v = out_v
+
+    if last_v is None:
+      # Empty chain: first seed var is the final value
+      last_v = next(iter(seed_env.values()))
+
+    cot = seed_cotangent_fn(last_v)
+    tag_parts: dict[str, list[Expr]] = {tag: [] for tag in leaf_tags.values()}
+
+    def _on_var(v: Var, adj: Expr):
+      tag = leaf_tags.get(v.uid)
+      if tag is not None:
+        tag_parts[tag].append(adj)
+        return None
+      return local_defs.get(v.uid)
+
+    sym_backprop(el, last_v, cot, _on_var, lambda _ld, _adj: None)
+
+  adjs: dict[str, Expr] = {}
+  for tag, parts in tag_parts.items():
+    if not parts:
+      adjs[tag] = Const(0.0, elt)
+    else:
+      acc = cast(parts[0], elt)
+      for p in parts[1:]:
+        acc = ops.prim("add", (acc, cast(p, elt)), elt)
+      adjs[tag] = acc
+  return last_v, adjs
+
+
+def _emit_pairwise_score_fwd_and_bwd(
+  el,
+  spec: _PairwiseScoreSpec,
+  q_st: TileStage,
+  k_st: TileStage,
+  i_lp: Var,
+  j_lp: Var,
+  k_dim: Expr,
+  elt: ScalarType,
+  i_blk: list[Stmt],
+  scope: Scope,
+) -> Var:
+  """Emit the forward scalar score ``s_0(i, j)`` into ``i_blk``."""
+  if spec.kind == "dot":
+    return emit_stage_dot(i_blk, k_dim, q_st, i_lp, k_st, j_lp, elt, "eps", _inline_stage)
+  zero_c = Const(0.0, elt)
+  s_acc = Var("eps", elt)
+  el.mutables.add(s_acc.uid)
+  i_blk.append(Assign(s_acc, zero_c))
+  k_lp = Var("epk", I)
+  k_blk: list[Stmt] = []
+  qv = _inline_stage(q_st, (i_lp, k_lp), k_blk)
+  kv = _inline_stage(k_st, (j_lp, k_lp), k_blk)
+  ql = Var("epql", qv.type)
+  kl = Var("epkl", kv.type)
+  k_blk.append(Assign(ql, qv))
+  k_blk.append(Assign(kl, kv))
+  assert spec.q_exp_val is not None and spec.k_exp_val is not None
+  env: dict[int, Expr] = {id(spec.q_exp_val): ql, id(spec.k_exp_val): kl}
+  with el.in_block(k_blk, scope, loop=True):
+    last_e: Expr = zero_c
+    for nd in spec.feature_ew_nodes:
+      _act, fn, _elt, _cost = nd.info
+      args = []
+      for inp in nd.inputs:
+        if id(inp) in env:
+          args.append(env[id(inp)])
+        elif _same_val(inp, spec.q_exp_val):
+          args.append(ql)
+        elif _same_val(inp, spec.k_exp_val):
+          args.append(kl)
+        else:
+          args.append(inp)
+      r = fn(*args)
+      rv = Var("epft", r.type)
+      k_blk.append(Assign(rv, r))
+      env[id(nd.out)] = rv
+      last_e = rv
+  k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, cast(last_e, elt)), elt)))
+  i_blk.append(ForRange(k_lp, ZERO, k_dim, ONE, k_blk, Scope("loop"), simd=True, reduction=("add", [s_acc])))
+  return s_acc
+
+
+def _emit_pairwise_score_grad_accum(
+  el,
+  spec: _PairwiseScoreSpec,
+  q_st: TileStage,
+  k_st: TileStage,
+  dq_arr: ArrayVal | None,
+  dk_arr: ArrayVal | None,
+  row_i: Expr,
+  row_j: Expr,
+  i_lp: Var,
+  j_lp: Var,
+  k_dim: Expr,
+  ds0: Var,
+  elt: ScalarType,
+  active_q: bool,
+  active_k: bool,
+  i_blk: list[Stmt],
+  scope: Scope,
+) -> None:
+  """Accumulate ``dS_0`` back into ``dq_arr[row_i, :]`` and ``dk_arr[row_j, :]``
+  using Parakeet's own :func:`derivatives.backprop` on the pairwise feature kernel."""
+  if not (active_q or active_k):
+    return
+  if spec.kind == "dot":
+    assert dq_arr is not None and dk_arr is not None
+    emit_stage_axpy_pair(
+      i_blk,
+      k_dim,
+      dq_arr,
+      row_i,
+      dk_arr,
+      row_j,
+      q_st,
+      i_lp,
+      k_st,
+      j_lp,
+      ds0,
+      elt,
+      "epdk",
+      active_q,
+      active_k,
+      _inline_stage,
+    )
+    return
+  assert spec.q_exp_val is not None and spec.k_exp_val is not None
+  dq_base = Var("epdq_b", I)
+  dk_base = Var("epdk_b", I)
+  if active_q:
+    i_blk.append(Assign(dq_base, imul(row_i, k_dim)))
+  if active_k:
+    i_blk.append(Assign(dk_base, imul(row_j, k_dim)))
+  k_lp = Var("epbk", I)
+  k_blk: list[Stmt] = []
+  qv = _inline_stage(q_st, (i_lp, k_lp), k_blk)
+  kv = _inline_stage(k_st, (j_lp, k_lp), k_blk)
+  ql = Var("epbql", qv.type)
+  kl = Var("epbkl", kv.type)
+  k_blk.append(Assign(ql, qv))
+  k_blk.append(Assign(kl, kv))
+  _, fadjs = _replay_and_backprop_scalar_dag(
+    el,
+    spec.feature_ew_nodes,
+    {id(spec.q_exp_val): ql, id(spec.k_exp_val): kl},
+    [(spec.q_exp_val, ql), (spec.k_exp_val, kl)],
+    {ql.uid: "q", kl.uid: "k"},
+    k_blk,
+    scope,
+    elt,
+    lambda _last: ds0,
+  )
+  if active_q and dq_arr is not None:
+    qpos = iadd(dq_base, k_lp)
+    k_blk.append(Store(dq_arr.buf, qpos, ops.prim("add", (Load(dq_arr.buf, qpos), cast(fadjs["q"], elt)), elt)))
+  if active_k and dk_arr is not None:
+    kpos = iadd(dk_base, k_lp)
+    k_blk.append(Store(dk_arr.buf, kpos, ops.prim("add", (Load(dk_arr.buf, kpos), cast(fadjs["k"], elt)), elt)))
+  i_blk.append(ForRange(k_lp, ZERO, k_dim, ONE, k_blk, Scope("loop"), simd=True))
+
+
+def _alloc_ext_grad_targets(
+  el, ext_inputs: list, ext_active: list[bool], batch_shape: tuple[Expr, ...], m_dim: Expr, n_dim: Expr, elt: ScalarType
+):
+  """Allocate race-free gradient accumulators for active external inputs in ``ew_nodes``."""
+  targets: list[tuple[str, ArrayVal | None, bool, bool]] = []  # (kind, buf_arr, bcast_m, bcast_n)
+  for ext, act in zip(ext_inputs, ext_active):
+    if not act:
+      targets.append(("none", None, False, False))
+    elif isinstance(ext, ArrayVal):
+      bcast_m = ext.rank < 2 or (isinstance(ext.shape[-2], Const) and int(ext.shape[-2].value) == 1)
+      bcast_n = ext.rank < 1 or (isinstance(ext.shape[-1], Const) and int(ext.shape[-1].value) == 1)
+      em = ONE if bcast_m else m_dim
+      en = ONE if bcast_n else n_dim
+      arr = el.alloc_array(elt, (*batch_shape, em, en), zero=True, label="dep_ext")
+      targets.append(("arr", arr, bcast_m, bcast_n))
+    else:
+      sc_shape = batch_shape if batch_shape else (ONE,)
+      arr = el.alloc_array(elt, sc_shape, zero=True, label="dep_sc")
+      targets.append(("scalar", arr, True, True))
+  return targets
+
+
+def _accum_ext_grads_in_loop(
+  i_blk: list[Stmt],
+  ext_targets: list[tuple[str, ArrayVal | None, bool, bool]],
+  adjs: dict[str, Expr],
+  b_vars: tuple[Var, ...],
+  batch_shape: tuple[Expr, ...],
+  i_lp: Var,
+  j_lp: Var,
+  m_dim: Expr,
+  n_dim: Expr,
+  elt: ScalarType,
+) -> None:
+  for idx_e, (kind, arr, bcast_m, bcast_n) in enumerate(ext_targets):
+    if kind == "none" or arr is None:
+      continue
+    adj_e = cast(adjs.get(f"ext_{idx_e}", Const(0.0, elt)), elt)
+    if kind == "arr":
+      em = ONE if bcast_m else m_dim
+      en = ONE if bcast_n else n_dim
+      r_c: Expr = ZERO if bcast_m else i_lp
+      c_c: Expr = ZERO if bcast_n else j_lp
+      pos = row_major_index((*b_vars, r_c, c_c), (*batch_shape, em, en))
+      i_blk.append(Store(arr.buf, pos, ops.prim("add", (Load(arr.buf, pos), adj_e), elt)))
+    else:
+      pos = row_major_index(b_vars, batch_shape) if batch_shape else ZERO
+      i_blk.append(Store(arr.buf, pos, ops.prim("add", (Load(arr.buf, pos), adj_e), elt)))
+
+
+def _push_ext_grads_to_tape(
+  tape, el, ext_inputs: list, ext_targets: list[tuple[str, ArrayVal | None, bool, bool]]
+) -> None:
+  from ..lib.numpy_lib import _reduce_prim as reduce_plain
+
+  for ext, (kind, arr, _bm, _bn) in zip(ext_inputs, ext_targets):
+    if kind == "none" or arr is None:
+      continue
+    el.record_store(arr)
+    if kind == "arr":
+      tape.add(el, ext, _reduce_broadcast_grad(el, arr, ext))
+    else:
+      tot = reduce_plain(el, "add", arr, None, Const(0, arr.elt), "sum", False)
+      tape.add(el, ext, tot)
+
+
+def _bwd_ephemeral_pairwise_attn(tape, el, node, g: ArrayVal) -> None:
+  """General ephemeral-pairwise tile-rematerialized VJP for attention / kernel smoothing
+  (softcap, sigmoid, RBF, L1, cosine, Cauchy, ALiBi, arbitrary masks): saves ZERO ``O(M*N)``
+  forward tensors and differentiates the score transform & feature kernel via Parakeet's AD."""
+  (
+    spec,
+    ew_nodes,
+    ext_inputs,
+    ext_active,
+    v_view,
+    o_out,
+    m_flat,
+    l_flat,
+    is_softmax,
+    active_q,
+    active_k,
+    active_v,
+  ) = node.info[1]
+  stale_arrs = (spec.q_view, spec.k_view, v_view) + ((o_out, m_flat, l_flat) if is_softmax else ())
+  for arr in stale_arrs:
+    if arr is not None:
+      tape.stale(el, node, arr)
+  for ext in ext_inputs:
+    if isinstance(ext, ArrayVal):
+      tape.stale(el, node, ext)
+
+  elt: ScalarType = spec.q_view.elt
+  if g.buf is None or not g.contig:
+    g = el.as_concrete(g)
+  if is_softmax:
+    if o_out.buf is None:
+      o_out = el.as_concrete(o_out)
+    if m_flat.buf is None or not m_flat.contig:
+      m_flat = el.as_concrete(m_flat)
+    if l_flat.buf is None or not l_flat.contig:
+      l_flat = el.as_concrete(l_flat)
+
+  batch_shape = spec.q_view.shape[:-2]
+  m_dim, k_dim = spec.q_view.shape[-2], spec.q_view.shape[-1]
+  n_dim, d_dim = spec.k_view.shape[-2], v_view.shape[-1]
+
+  d_arr = emit_row_dot(el, g, o_out) if is_softmax else None
+  dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="ep_dq")
+  dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="ep_dk")
+  dv_arr = el.alloc_array(elt, (*batch_shape, n_dim, d_dim), zero=True, label="ep_dv")
+  ext_targets = _alloc_ext_grad_targets(el, ext_inputs, ext_active, batch_shape, m_dim, n_dim, elt)
+
+  tile_shape_all = (*batch_shape, n_dim) if batch_shape else (n_dim,)
+  t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), None) if batch_shape else (n_dim,)
+  origin = tuple(Var("epo", I) for _ in tile_shape_all)
+  extent = tuple(Var("epe", I) for _ in tile_shape_all)
+  b_vars = origin[:-1] if batch_shape else ()
+
+  q_st = _stage_from_array(el, spec.q_view, b_vars, "epq")
+  k_st = _stage_from_array(el, spec.k_view, b_vars, "epk")
+  v_st = _stage_from_array(el, v_view, b_vars, "epv")
+  do_st = _stage_from_array(el, g, b_vars, "epdo")
+  ext_stages: list[TileStage | None] = [
+    _stage_from_any_broadcast(el, ext, b_vars, batch_shape, f"epx{idx_e}") if isinstance(ext, ArrayVal) else None
+    for idx_e, ext in enumerate(ext_inputs)
+  ]
+
+  body: list[Stmt] = []
+  scope = Scope("loop")
+  j_lp = Var("epj", I)
+  j_blk: list[Stmt] = []
+  i_lp = Var("epi", I)
+  i_blk: list[Stmt] = []
+
+  s0_acc = _emit_pairwise_score_fwd_and_bwd(el, spec, q_st, k_st, i_lp, j_lp, k_dim, elt, i_blk, scope)
+  s0_leaf = Var("eps0", elt)
+  i_blk.append(Assign(s0_leaf, s0_acc))
+
+  seed_env: dict[int, Var] = {id(spec.s0_val): s0_leaf}
+  seed_vals: list[tuple[Any, Var]] = [(spec.s0_val, s0_leaf)]
+  leaf_tags: dict[int, str] = {s0_leaf.uid: "s0"}
+  for idx_e, (ext, st_e) in enumerate(zip(ext_inputs, ext_stages)):
+    if st_e is not None:
+      ev = _inline_stage(st_e, (i_lp, j_lp), i_blk)
+      lv = Var(f"epxl{idx_e}", ev.type)
+      i_blk.append(Assign(lv, ev))
+    else:
+      lv = Var(f"epxl{idx_e}", ext.type)
+      i_blk.append(Assign(lv, ext))
+    seed_env[id(ext)] = lv
+    seed_vals.append((ext, lv))
+    leaf_tags[lv.uid] = f"ext_{idx_e}"
+
+  row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
+  row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
+  dp_acc = emit_stage_dot(i_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, "epdp", _inline_stage)
+  p_box: list[Var] = []
+
+  def _seed_cot(s_eff: Expr) -> Expr:
+    if is_softmax:
+      assert d_arr is not None
+      lse_i = ops.prim(
+        "add",
+        (
+          Load(m_flat.buf, iadd(m_flat.offset, row_i)),
+          ops.prim("log", (Load(l_flat.buf, iadd(l_flat.offset, row_i)),), elt),
+        ),
+        elt,
+      )
+      d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
+      p_v = Var("epp", elt)
+      i_blk.append(Assign(p_v, ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)))
+      p_box.append(p_v)
+      return ops.prim("mul", (p_v, ops.prim("sub", (dp_acc, d_i), elt)), elt)
+    p_v = Var("epp", elt)
+    i_blk.append(Assign(p_v, cast(s_eff, elt)))
+    p_box.append(p_v)
+    return dp_acc
+
+  _, adjs = _replay_and_backprop_scalar_dag(el, ew_nodes, seed_env, seed_vals, leaf_tags, i_blk, scope, elt, _seed_cot)
+  p_ij = p_box[0]
+  ds0_v = Var("epds0", elt)
+  i_blk.append(Assign(ds0_v, cast(adjs["s0"], elt)))
+
+  if active_v:
+    emit_stage_axpy(i_blk, d_dim, dv_arr, row_j, do_st, i_lp, p_ij, elt, "epdv", _inline_stage)
+  _emit_pairwise_score_grad_accum(
+    el, spec, q_st, k_st, dq_arr, dk_arr, row_i, row_j, i_lp, j_lp, k_dim, ds0_v, elt, active_q, active_k, i_blk, scope
+  )
+  _accum_ext_grads_in_loop(i_blk, ext_targets, adjs, b_vars, batch_shape, i_lp, j_lp, m_dim, n_dim, elt)
+
+  j_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, i_blk, Scope("loop")))
+  body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
+  body.append(ReleaseScope(scope))
+
+  el.emit(
+    IndexTile(
+      shape=tile_shape_all,
+      tile_shape=t_shape,
+      origin=origin,
+      extent=extent,
+      stages=[],
+      body=body,
+      scope=scope,
+      level="shared",
+      parallel=True,
+      loc=el.loc(),
+      monoidal_tile=None,
+    )
+  )
+  el.record_store(dq_arr)
+  el.record_store(dk_arr)
+  el.record_store(dv_arr)
+
+  if active_q:
+    tape.add(el, spec.q_view, _reduce_broadcast_grad(el, dq_arr, spec.q_view))
+  if active_k:
+    if spec.k_transposed:
+      perm = tuple(range(len(batch_shape))) + (len(batch_shape) + 1, len(batch_shape))
+      tape.add(el, el.transpose(spec.k_view, perm), el.transpose(dk_arr, perm))
+    else:
+      tape.add(el, spec.k_view, _reduce_broadcast_grad(el, dk_arr, spec.k_view))
+  if active_v:
+    tape.add(el, v_view, dv_arr)
+  _push_ext_grads_to_tape(tape, el, ext_inputs, ext_targets)
+
+
+class _EphemeralRowSummaryGroup:
+  """Shared coordinator for multi-summary ephemeral pairwise row-reduction VJPs
+  (e.g. z-loss CCE ``lse + picked``, label-smoothed CCE ``lse + picked + row_sum``,
+  general LSE / weighted LSE)."""
+
+  def __init__(
+    self,
+    *,
+    spec: _PairwiseScoreSpec,
+    ew_nodes: list,
+    ext_inputs: list,
+    ext_active: list[bool],
+    m_out: ArrayVal | None,
+    s_out: ArrayVal | None,
+    target_arr: ArrayVal | None,
+    active_q: bool,
+    active_k: bool,
+    flush_role: str,
+  ) -> None:
+    self.spec = spec
+    self.ew_nodes = ew_nodes
+    self.ext_inputs = ext_inputs
+    self.ext_active = ext_active
+    self.m_out = m_out
+    self.s_out = s_out
+    self.target_arr = target_arr
+    self.active_q = active_q
+    self.active_k = active_k
+    self.flush_role = flush_role
+    self.grads: dict[str, ArrayVal] = {}
+    self.flushed = False
+
+
+def _bwd_ephemeral_row_summary_member(tape, el, node, g: ArrayVal) -> None:
+  """Stash cotangent for one ``O(M)`` summary output; on the earliest live boundary node,
+  run ONE tile-rematerialized pass over ``(j, i)`` combining all summary gradients."""
+  group: _EphemeralRowSummaryGroup
+  role: str
+  group, role = node.info[1]
+  if isinstance(g, ArrayVal):
+    if g.buf is None or not g.contig:
+      g = el.as_concrete(g)
+  else:
+    g = el.as_concrete(el.broadcast_to(el.as_array(g), (*group.spec.q_view.shape[:-1],)))
+  if role in group.grads:
+    from .autodiff import UF
+
+    group.grads[role] = el.as_concrete(el.apply_ufunc(UF["add"], [group.grads[role], g]))
+  else:
+    group.grads[role] = g
+  if role != group.flush_role or group.flushed:
+    return
+  group.flushed = True
+
+  spec = group.spec
+  for arr in (spec.q_view, spec.k_view, group.m_out, group.s_out, group.target_arr):
+    if arr is not None:
+      tape.stale(el, node, arr)
+  for ext in group.ext_inputs:
+    if isinstance(ext, ArrayVal):
+      tape.stale(el, node, ext)
+
+  elt: ScalarType = spec.q_view.elt
+  batch_shape = spec.q_view.shape[:-2]
+  m_dim, k_dim = spec.q_view.shape[-2], spec.q_view.shape[-1]
+  n_dim = spec.k_view.shape[-2]
+
+  m_flat: ArrayVal | None = None
+  s_flat: ArrayVal | None = None
+  if "lse" in group.grads:
+    assert group.m_out is not None and group.s_out is not None
+    m_flat = el.reshape(group.m_out, (*batch_shape, m_dim), checked=False)
+    if m_flat.buf is None or not m_flat.contig:
+      m_flat = el.as_concrete(m_flat)
+    s_flat = el.reshape(group.s_out, (*batch_shape, m_dim), checked=False)
+    if s_flat.buf is None or not s_flat.contig:
+      s_flat = el.as_concrete(s_flat)
+  tgt_arr = group.target_arr
+  if "picked" in group.grads and tgt_arr is not None:
+    if tgt_arr.buf is None or not tgt_arr.contig:
+      tgt_arr = el.as_concrete(tgt_arr)
+
+  g_lse = group.grads.get("lse")
+  g_picked = group.grads.get("picked")
+  g_row_sum = group.grads.get("row_sum")
+  if g_lse is not None:
+    g_lse = el.reshape(g_lse, (*batch_shape, m_dim), checked=False)
+    if g_lse.buf is None or not g_lse.contig:
+      g_lse = el.as_concrete(g_lse)
+  if g_picked is not None:
+    g_picked = el.reshape(g_picked, (*batch_shape, m_dim), checked=False)
+    if g_picked.buf is None or not g_picked.contig:
+      g_picked = el.as_concrete(g_picked)
+  if g_row_sum is not None:
+    g_row_sum = el.reshape(g_row_sum, (*batch_shape, m_dim), checked=False)
+    if g_row_sum.buf is None or not g_row_sum.contig:
+      g_row_sum = el.as_concrete(g_row_sum)
+
+  dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="er_dq")
+  dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="er_dk")
+  ext_targets = _alloc_ext_grad_targets(el, group.ext_inputs, group.ext_active, batch_shape, m_dim, n_dim, elt)
+
+  tile_shape_all = (*batch_shape, n_dim) if batch_shape else (n_dim,)
+  t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), None) if batch_shape else (n_dim,)
+  origin = tuple(Var("ero", I) for _ in tile_shape_all)
+  extent = tuple(Var("ere", I) for _ in tile_shape_all)
+  b_vars = origin[:-1] if batch_shape else ()
+
+  q_st = _stage_from_array(el, spec.q_view, b_vars, "erq")
+  k_st = _stage_from_array(el, spec.k_view, b_vars, "erk")
+  ext_stages: list[TileStage | None] = [
+    _stage_from_any_broadcast(el, ext, b_vars, batch_shape, f"erx{idx_e}") if isinstance(ext, ArrayVal) else None
+    for idx_e, ext in enumerate(group.ext_inputs)
+  ]
+
+  body: list[Stmt] = []
+  scope = Scope("loop")
+  zero_c = Const(0.0, elt)
+  j_lp = Var("erj", I)
+  j_blk: list[Stmt] = []
+  i_lp = Var("eri", I)
+  i_blk: list[Stmt] = []
+
+  s0_acc = _emit_pairwise_score_fwd_and_bwd(el, spec, q_st, k_st, i_lp, j_lp, k_dim, elt, i_blk, scope)
+  s0_leaf = Var("ers0", elt)
+  i_blk.append(Assign(s0_leaf, s0_acc))
+
+  seed_env: dict[int, Var] = {id(spec.s0_val): s0_leaf}
+  seed_vals: list[tuple[Any, Var]] = [(spec.s0_val, s0_leaf)]
+  leaf_tags: dict[int, str] = {s0_leaf.uid: "s0"}
+  for idx_e, (ext, st_e) in enumerate(zip(group.ext_inputs, ext_stages)):
+    if st_e is not None:
+      ev = _inline_stage(st_e, (i_lp, j_lp), i_blk)
+      lv = Var(f"erxl{idx_e}", ev.type)
+      i_blk.append(Assign(lv, ev))
+    else:
+      lv = Var(f"erxl{idx_e}", ext.type)
+      i_blk.append(Assign(lv, ext))
+    seed_env[id(ext)] = lv
+    seed_vals.append((ext, lv))
+    leaf_tags[lv.uid] = f"ext_{idx_e}"
+
+  row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
+  row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
+
+  def _seed_cot(s_eff: Expr) -> Expr:
+    ds_tot: Expr | None = None
+    if g_lse is not None and m_flat is not None and s_flat is not None:
+      lse_i = ops.prim(
+        "add",
+        (
+          Load(m_flat.buf, iadd(m_flat.offset, row_i)),
+          ops.prim("log", (Load(s_flat.buf, iadd(s_flat.offset, row_i)),), elt),
+        ),
+        elt,
+      )
+      p_ij = ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)
+      gl_i = Load(g_lse.buf, iadd(g_lse.offset, row_i))
+      ds_tot = ops.prim("mul", (gl_i, p_ij), elt)
+    if g_picked is not None and tgt_arr is not None:
+      t_raw = Var("ert_r", I)
+      i_blk.append(Assign(t_raw, cast(Load(tgt_arr.buf, iadd(tgt_arr.offset, row_i)), I)))
+      t_i = Var("ert", I)
+      i_blk.append(Assign(t_i, ops.select(cmp("lt", t_raw, ZERO), iadd(t_raw, n_dim), t_raw)))
+      gp_i = Load(g_picked.buf, iadd(g_picked.offset, row_i))
+      pk_term = ops.select(cmp("eq", j_lp, t_i), gp_i, zero_c)
+      ds_tot = pk_term if ds_tot is None else ops.prim("add", (ds_tot, pk_term), elt)
+    if g_row_sum is not None:
+      gr_i = Load(g_row_sum.buf, iadd(g_row_sum.offset, row_i))
+      ds_tot = gr_i if ds_tot is None else ops.prim("add", (ds_tot, gr_i), elt)
+    return zero_c if ds_tot is None else ds_tot
+
+  _, adjs = _replay_and_backprop_scalar_dag(
+    el, group.ew_nodes, seed_env, seed_vals, leaf_tags, i_blk, scope, elt, _seed_cot
+  )
+  ds0_v = Var("erds0", elt)
+  i_blk.append(Assign(ds0_v, cast(adjs["s0"], elt)))
+
+  _emit_pairwise_score_grad_accum(
+    el,
+    spec,
+    q_st,
+    k_st,
+    dq_arr,
+    dk_arr,
+    row_i,
+    row_j,
+    i_lp,
+    j_lp,
+    k_dim,
+    ds0_v,
+    elt,
+    group.active_q,
+    group.active_k,
+    i_blk,
+    scope,
+  )
+  _accum_ext_grads_in_loop(i_blk, ext_targets, adjs, b_vars, batch_shape, i_lp, j_lp, m_dim, n_dim, elt)
+
+  j_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, i_blk, Scope("loop")))
+  body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
+  body.append(ReleaseScope(scope))
+
+  el.emit(
+    IndexTile(
+      shape=tile_shape_all,
+      tile_shape=t_shape,
+      origin=origin,
+      extent=extent,
+      stages=[],
+      body=body,
+      scope=scope,
+      level="shared",
+      parallel=True,
+      loc=el.loc(),
+      monoidal_tile=None,
+    )
+  )
+  el.record_store(dq_arr)
+  el.record_store(dk_arr)
+
+  if group.active_q:
+    tape.add(el, spec.q_view, _reduce_broadcast_grad(el, dq_arr, spec.q_view))
+  if group.active_k:
+    if spec.k_transposed:
+      perm = tuple(range(len(batch_shape))) + (len(batch_shape) + 1, len(batch_shape))
+      tape.add(el, el.transpose(spec.k_view, perm), el.transpose(dk_arr, perm))
+    else:
+      tape.add(el, spec.k_view, _reduce_broadcast_grad(el, dk_arr, spec.k_view))
+  _push_ext_grads_to_tape(tape, el, group.ext_inputs, ext_targets)
+
+
+def _match_invariant_norm(el, nodes, prod_by_id, end_idx: int):
+  """Invariance-driven normalization matcher covering LayerNorm, RMSNorm, GroupNorm,
+  InstanceNorm, and ``rsqrt`` / ``1 / sqrt`` / ``pow(-0.5)`` variants over arbitrary axes.
+
+  Returns ``(x_val, scale_val, x_hat, axes, is_shift_invariant, is_inv_std, sub_idxs, start_tick)`` or ``None``."""
+  nd = nodes[end_idx]
+  op_out, _, _ = _probe_ew(el, nd)
+  if op_out not in ("div", "mul") or len(nd.inputs) != 2:
+    return None
+
+  def _extract_v_eps_from_scale(scale_val, expect_inv: bool):
+    """Given ``std = sqrt(v_eps)`` (expect_inv=False) or ``inv_std = rsqrt(v_eps) | 1/sqrt(v_eps) | v_eps**-0.5``
+    (expect_inv=True), return ``(v_eps_val, extra_scale_idxs)`` or ``None``."""
+    if not isinstance(scale_val, ArrayVal):
+      return None
+    s_idx = prod_by_id.get(id(scale_val))
+    if s_idx is None:
+      return None
+    op_s, _, _ = _probe_ew(el, nodes[s_idx])
+    if not expect_inv:
+      if op_s == "sqrt" and len(nodes[s_idx].inputs) == 1:
+        return nodes[s_idx].inputs[0], [s_idx]
+      return None
+    # expect_inv == True: rsqrt(v_eps) | pow(v_eps, -0.5) | div(1.0, sqrt(v_eps))
+    if op_s == "rsqrt" and len(nodes[s_idx].inputs) == 1:
+      return nodes[s_idx].inputs[0], [s_idx]
+    if op_s == "pow_neg_half" and len(nodes[s_idx].inputs) == 2:
+      return nodes[s_idx].inputs[0], [s_idx]
+    if op_s == "div" and len(nodes[s_idx].inputs) == 2:
+      c_one, denom_v = nodes[s_idx].inputs
+      if isinstance(c_one, Const) and float(c_one.value) == 1.0 and isinstance(denom_v, ArrayVal):
+        sq_i = prod_by_id.get(id(denom_v))
+        if sq_i is not None:
+          op_sq, _, _ = _probe_ew(el, nodes[sq_i])
+          if op_sq == "sqrt" and len(nodes[sq_i].inputs) == 1:
+            return nodes[sq_i].inputs[0], [sq_i, s_idx]
+    return None
+
+  num_val = None
+  scale_val = None
+  is_inv_std = False
+  v_eps_val = None
+  scale_idxs: list[int] = []
+  if op_out == "div":
+    a, b = nd.inputs
+    got = _extract_v_eps_from_scale(b, expect_inv=False)
+    if got is None:
+      return None
+    num_val, scale_val, is_inv_std = a, b, False
+    v_eps_val, scale_idxs = got
+  else:
+    # mul: either num * inv_std or inv_std * num
+    a, b = nd.inputs
+    got_b = _extract_v_eps_from_scale(b, expect_inv=True)
+    if got_b is not None:
+      num_val, scale_val, is_inv_std = a, b, True
+      v_eps_val, scale_idxs = got_b
+    else:
+      got_a = _extract_v_eps_from_scale(a, expect_inv=True)
+      if got_a is None:
+        return None
+      num_val, scale_val, is_inv_std = b, a, True
+      v_eps_val, scale_idxs = got_a
+
+  add_eps_idx = prod_by_id.get(id(v_eps_val))
+  if add_eps_idx is None:
+    return None
+  op_ae, _, _ = _probe_ew(el, nodes[add_eps_idx])
+  if op_ae != "add" or len(nodes[add_eps_idx].inputs) != 2:
+    return None
+  ae0, ae1 = nodes[add_eps_idx].inputs
+  if isinstance(ae0, ArrayVal) and isinstance(ae1, Expr) and not isinstance(ae1, ArrayVal):
+    var_val = ae0
+  elif isinstance(ae1, ArrayVal) and isinstance(ae0, Expr) and not isinstance(ae0, ArrayVal):
+    var_val = ae1
+  else:
+    return None
+
+  var_idx = prod_by_id.get(id(var_val))
+  if var_idx is None:
+    return None
+  op_vd, _, _ = _probe_ew(el, nodes[var_idx])
+  if op_vd not in ("div", "mul") or len(nodes[var_idx].inputs) != 2:
+    return None
+  v0, v1 = nodes[var_idx].inputs
+  if isinstance(v0, ArrayVal) and not isinstance(v1, ArrayVal):
+    vsum_val = v0
+  elif op_vd == "mul" and isinstance(v1, ArrayVal) and not isinstance(v0, ArrayVal):
+    vsum_val = v1
+  else:
+    return None
+  vsum_idx = prod_by_id.get(id(vsum_val))
+  if vsum_idx is None or nodes[vsum_idx].kind != "reduce":
+    return None
+  vs_op, vs_ax, vs_kd, vs_act_a, vs_act_i = nodes[vsum_idx].info
+  if vs_op != "add" or not vs_kd or not vs_act_a or vs_act_i:
+    return None
+
+  sq_val = nodes[vsum_idx].inputs[0]
+  sq_idx = prod_by_id.get(id(sq_val))
+  if sq_idx is None:
+    return None
+  op_p2, _, _ = _probe_ew(el, nodes[sq_idx])
+  if op_p2 == "pow2":
+    base_val = nodes[sq_idx].inputs[0]
+  elif (
+    op_p2 == "mul" and len(nodes[sq_idx].inputs) == 2 and _same_val(nodes[sq_idx].inputs[0], nodes[sq_idx].inputs[1])
+  ):
+    base_val = nodes[sq_idx].inputs[0]
+  else:
+    return None
+
+  # Case A: Scale-only invariant (RMSNorm, GroupRMSNorm, rsqrt RMSNorm)
+  if _same_val(base_val, num_val) and isinstance(num_val, ArrayVal):
+    axes = _axes_tuple(vs_ax, num_val.rank)
+    if axes is None:
+      return None
+    sub = list({sq_idx, vsum_idx, var_idx, add_eps_idx, *scale_idxs, end_idx})
+    return num_val, scale_val, nd.out, axes, False, is_inv_std, sub, nodes[sq_idx].tick
+
+  # Case B: Shift + Scale invariant (LayerNorm, GroupNorm, InstanceNorm, rsqrt LayerNorm)
+  num_idx = prod_by_id.get(id(num_val))
+  base_idx = prod_by_id.get(id(base_val))
+  if num_idx is None or base_idx is None:
+    return None
+  op_n, _, _ = _probe_ew(el, nodes[num_idx])
+  op_b, _, _ = _probe_ew(el, nodes[base_idx])
+  if op_n != "sub" or op_b != "sub":
+    return None
+  x1, mu1 = nodes[num_idx].inputs
+  x2, mu2 = nodes[base_idx].inputs
+  if not (_same_val(x1, x2) and _same_val(mu1, mu2) and isinstance(x1, ArrayVal)):
+    return None
+  mu_idx = prod_by_id.get(id(mu1))
+  if mu_idx is None:
+    return None
+  op_md, _, _ = _probe_ew(el, nodes[mu_idx])
+  if op_md not in ("div", "mul") or len(nodes[mu_idx].inputs) != 2:
+    return None
+  m0, m1 = nodes[mu_idx].inputs
+  if isinstance(m0, ArrayVal) and not isinstance(m1, ArrayVal):
+    msum_val = m0
+  elif op_md == "mul" and isinstance(m1, ArrayVal) and not isinstance(m0, ArrayVal):
+    msum_val = m1
+  else:
+    return None
+  msum_idx = prod_by_id.get(id(msum_val))
+  if msum_idx is None or nodes[msum_idx].kind != "reduce":
+    return None
+  ms_op, ms_ax, ms_kd, ms_act_a, ms_act_i = nodes[msum_idx].info
+  if ms_op != "add" or not ms_kd or not ms_act_a or ms_act_i or not _same_val(nodes[msum_idx].inputs[0], x1):
+    return None
+  axes = _axes_tuple(vs_ax, x1.rank)
+  if axes is None or _axes_tuple(ms_ax, x1.rank) != axes:
+    return None
+  sub = list({msum_idx, mu_idx, base_idx, num_idx, sq_idx, vsum_idx, var_idx, add_eps_idx, *scale_idxs, end_idx})
+  return x1, scale_val, nd.out, axes, True, is_inv_std, sub, nodes[msum_idx].tick
+
+
 def run_algebraic_vjp(tape, el, node, g) -> None:
   """Dispatch an ``algebraic_vjp`` tape node to its attached Law 2 backward handler."""
   handler = node.info[0]
@@ -1344,10 +2488,24 @@ ALGEBRAIC_AD_RULES: tuple[AlgebraicADRule, ...] = (
   ),
   AlgebraicADRule(
     name="layernorm_rmsnorm",
-    description="Single-pass closed-form LayerNorm / RMSNorm VJP, JVP, and HVP",
+    description="Invariance-driven single-pass normalization VJP (LayerNorm, RMSNorm, GroupNorm, InstanceNorm, rsqrt)",
     vjp_handler=_bwd_norm,
     jvp_supported=True,
     hvp_supported=True,
+  ),
+  AlgebraicADRule(
+    name="ephemeral_pairwise_attention",
+    description="General zero-O(M*N) tile-rematerialized VJP for arbitrary score transforms & pairwise kernels",
+    vjp_handler=_bwd_ephemeral_pairwise_attn,
+    jvp_supported=False,
+    hvp_supported=False,
+  ),
+  AlgebraicADRule(
+    name="ephemeral_pairwise_row_summaries",
+    description="General zero-O(M*N) tile-rematerialized VJP for multi-summary row reductions (z-loss / label-smoothed CCE, LSE)",
+    vjp_handler=_bwd_ephemeral_row_summary_member,
+    jvp_supported=False,
+    hvp_supported=False,
   ),
 )
 
@@ -1684,6 +2842,343 @@ def optimize_tape(tape, el, out) -> None:
     replaced.update(all_idxs)
     replacements[idx] = rep
 
+  # --- Pass 2B: General Ephemeral-Pairwise Attention VJP (Softcap, Sigmoid, RBF, L1, Cosine, Cauchy) ---
+  has_active_jvp = el.jvp is not None and not el.jvp.muted
+  if not has_active_jvp:
+    for idx in range(n):
+      if idx in replaced:
+        continue
+      pv = _match_batched_matmul(el, nodes, prod_by_id, idx)
+      if pv is None:
+        continue
+      p_cand, v_view, pv_idxs = pv
+      p_node_idx = prod_by_id.get(id(p_cand))
+      if p_node_idx is None and p_cand.buf is not None:
+        p_node_idx = prod_by_buf.get(p_cand.buf.uid)
+      if p_node_idx is None or p_node_idx in replaced:
+        continue
+
+      is_softmax = False
+      m_flat = None
+      l_flat = None
+      sm_idxs: list[int] = []
+      sm = _match_softmax_chain(el, nodes, prod_by_id, p_node_idx)
+      if sm is not None:
+        s_in, n_max, n_sum, _p_out, sm_ax, sm_idxs = sm
+        if sm_ax != s_in.rank - 1:
+          continue
+        traced = _trace_score_ew_dag(el, nodes, prod_by_id, prod_by_buf, s_in)
+        if traced is None:
+          continue
+        is_softmax = True
+        m_out, l_out = n_max.out, n_sum.out
+        m_flat = el.reshape(m_out, m_out.shape[:-1], checked=False)
+        l_flat = el.reshape(l_out, l_out.shape[:-1], checked=False)
+      else:
+        # Direct weight attention: P = f_ew(S_0) -> P @ V (e.g. sigmoid(Q@K^T) @ V, exp(-gamma*d2) @ V)
+        traced = _trace_score_ew_dag(el, nodes, prod_by_id, prod_by_buf, p_cand)
+        if traced is None or not traced[2]:
+          continue
+
+      spec, ew_idxs, ew_nodes_topo, ext_inputs = traced
+      if spec.q_view.rank != v_view.rank:
+        continue
+      pv_first = nodes[pv_idxs[0]]
+      v_orig = pv_first.inputs[1]
+      if not isinstance(v_orig, ArrayVal):
+        continue
+      all_idxs = list(set(spec.node_idxs) | set(ew_idxs) | set(sm_idxs) | set(pv_idxs))
+      if not _internal_ok(all_idxs, idx):
+        continue
+      act_q = tape.is_active(el, spec.q_orig)
+      act_k = tape.is_active(el, spec.k_orig)
+      act_v = tape.is_active(el, v_orig)
+      ext_active = [tape.is_active(el, ext) for ext in ext_inputs]
+      if not (act_q or act_k or act_v or any(ext_active)):
+        continue
+
+      o_node = nodes[idx]
+      rep_inps = (spec.q_orig, spec.k_orig, v_orig, *(ext for ext, a in zip(ext_inputs, ext_active) if a))
+      rep = Node(
+        "algebraic_vjp",
+        rep_inps,
+        (
+          _bwd_ephemeral_pairwise_attn,
+          (
+            spec,
+            ew_nodes_topo,
+            ext_inputs,
+            ext_active,
+            v_view,
+            o_node.out,
+            m_flat,
+            l_flat,
+            is_softmax,
+            act_q,
+            act_k,
+            act_v,
+          ),
+        ),
+      )
+      rep.out = o_node.out
+      rep.holder = o_node.holder
+      rep.tick = o_node.tick
+      rep.origin = o_node.origin
+      replaced.update(all_idxs)
+      replacements[idx] = rep
+
+  # --- Pass 2C: General Ephemeral-Pairwise Multi-Summary Row-Reduction VJP (Z-loss / Label-Smoothed CCE, LSE) ---
+  if not has_active_jvp:
+    # Compute nodes reachable backward from out_leaves (including through scalar el.defs such as np.mean)
+    prod_by_var_uid: dict[int, int] = {nd.out.uid: i for i, nd in enumerate(nodes) if isinstance(nd.out, Var)}
+    live_to_out: set[int] = set(out_idxs)
+    seen_sc: set[int] = set()
+    sc_stack: list[Expr] = [ol for ol in out_leaves if isinstance(ol, Expr)]
+    while sc_stack:
+      e_cur = sc_stack.pop()
+      for x in ir.walk_expr(e_cur):
+        if isinstance(x, Var) and x.uid not in seen_sc:
+          seen_sc.add(x.uid)
+          if x.uid in prod_by_var_uid:
+            live_to_out.add(prod_by_var_uid[x.uid])
+          if x.uid in el.defs:
+            sc_stack.append(el.defs[x.uid])
+    bfs = list(live_to_out)
+    while bfs:
+      cur = bfs.pop()
+      for inp in nodes[cur].inputs:
+        p = prod_by_id.get(id(inp))
+        if p is None and isinstance(inp, ArrayVal) and inp.buf is not None:
+          p = prod_by_buf.get(inp.buf.uid)
+        elif p is None and isinstance(inp, Var):
+          p = prod_by_var_uid.get(inp.uid)
+        if p is not None and p < cur and p not in live_to_out:
+          live_to_out.add(p)
+          bfs.append(p)
+
+    for s0_idx in range(n):
+      if s0_idx in replaced:
+        continue
+      spec = _match_pairwise_score_producer(el, nodes, prod_by_id, prod_by_buf, s0_idx)
+      if spec is None:
+        continue
+      if s0_idx in out_idxs or any(u in replaced for u in spec.node_idxs):
+        continue
+
+      # Walk forward along any single-consumer pure pointwise (*batch, M, N) chain from s0_idx
+      s_cur_idx = s0_idx
+      ew_idxs: list[int] = []
+      ew_nodes_topo: list = []
+      ext_inputs: list = []
+      ext_seen: set[int] = set()
+      while len(consumers[s_cur_idx]) == 1 and s_cur_idx not in out_idxs:
+        nxt_i = next(iter(consumers[s_cur_idx]))
+        if nxt_i in replaced:
+          break
+        nxt_nd = nodes[nxt_i]
+        if nxt_nd.kind == "alias":
+          ew_idxs.append(nxt_i)
+          s_cur_idx = nxt_i
+          continue
+        if (
+          _is_pure_scalar_ew_node(el, nxt_nd)
+          and isinstance(nxt_nd.out, ArrayVal)
+          and nxt_nd.out.rank == spec.s0_val.rank
+          and not (isinstance(nxt_nd.out.shape[-1], Const) and int(nxt_nd.out.shape[-1].value) == 1)
+        ):
+          # Ensure no other input is a different O(M*N) computed tensor we don't own
+          ok_ext = True
+          cur_out = nodes[s_cur_idx].out
+          for inp in nxt_nd.inputs:
+            if _same_val(inp, cur_out):
+              continue
+            if isinstance(inp, ArrayVal):
+              if inp.rank > spec.s0_val.rank:
+                ok_ext = False
+                break
+            elif not isinstance(inp, Expr):
+              ok_ext = False
+              break
+          if not ok_ext:
+            break
+          for inp in nxt_nd.inputs:
+            if not _same_val(inp, cur_out) and id(inp) not in ext_seen:
+              ext_seen.add(id(inp))
+              ext_inputs.append(inp)
+          ew_idxs.append(nxt_i)
+          ew_nodes_topo.append(nxt_nd)
+          s_cur_idx = nxt_i
+          continue
+        break
+
+      if s_cur_idx in out_idxs or not consumers[s_cur_idx]:
+        continue
+      s_final_val = nodes[s_cur_idx].out
+      if not isinstance(s_final_val, ArrayVal):
+        continue
+      s_rank = s_final_val.rank
+
+      # Classify EVERY consumer of s_cur_idx into row summaries: LSE chain, target gather, or row sum!
+      s_cons = sorted(consumers[s_cur_idx])
+      cluster_internal: set[int] = set(spec.node_idxs) | set(ew_idxs)
+      boundaries: list[tuple[int, str]] = []
+      m_out_arr: ArrayVal | None = None
+      s_out_arr: ArrayVal | None = None
+      target_arr: ArrayVal | None = None
+      used_cons: set[int] = set()
+
+      # 1. Try to find LSE chain consuming s_cur_idx: m=max -> z=S-m -> e=exp(z) -> s=sum(e) -> log_s=log(s) -> lse=m+log_s
+      lse_m_idx: int | None = None
+      lse_z_idx: int | None = None
+      for ci in s_cons:
+        if ci in replaced:
+          continue
+        cnd = nodes[ci]
+        if cnd.kind == "reduce":
+          op, ax, kd, act_a, act_i = cnd.info
+          if op == "max" and kd and act_a and not act_i and _axis_int(el, ax, s_rank) == s_rank - 1:
+            lse_m_idx = ci
+            break
+      if lse_m_idx is not None:
+        # Find z = S_final - m
+        for ci in s_cons:
+          if ci == lse_m_idx or ci in replaced:
+            continue
+          op_z, _, _ = _probe_ew(el, nodes[ci])
+          if op_z == "sub" and len(nodes[ci].inputs) == 2:
+            z0, z1 = nodes[ci].inputs
+            p1 = prod_by_id.get(id(z1))
+            if p1 is None and isinstance(z1, ArrayVal) and z1.buf is not None:
+              p1 = prod_by_buf.get(z1.buf.uid)
+            if _same_val(z0, s_final_val) and p1 == lse_m_idx:
+              lse_z_idx = ci
+              break
+        if lse_z_idx is not None and len(consumers[lse_z_idx]) == 1:
+          e_i = next(iter(consumers[lse_z_idx]))
+          op_e, _, _ = _probe_ew(el, nodes[e_i])
+          if op_e == "exp" and len(nodes[e_i].inputs) == 1 and len(consumers[e_i]) == 1:
+            s_i = next(iter(consumers[e_i]))
+            if nodes[s_i].kind == "reduce":
+              sop, sax, _skd, sact_a, sact_i = nodes[s_i].info
+              if (
+                sop == "add"
+                and sact_a
+                and not sact_i
+                and _axis_int(el, sax, s_rank) == s_rank - 1
+                and len(consumers[s_i]) == 1
+              ):
+                log_i = next(iter(consumers[s_i]))
+                op_lg, _, _ = _probe_ew(el, nodes[log_i])
+                if op_lg == "log" and len(nodes[log_i].inputs) == 1 and len(consumers[log_i]) == 1:
+                  add_i = next(iter(consumers[log_i]))
+                  op_ad, _, _ = _probe_ew(el, nodes[add_i])
+                  if op_ad == "add" and len(nodes[add_i].inputs) == 2:
+                    a0, a1 = nodes[add_i].inputs
+                    pa0 = prod_by_id.get(id(a0))
+                    if pa0 is None and isinstance(a0, ArrayVal) and a0.buf is not None:
+                      pa0 = prod_by_buf.get(a0.buf.uid)
+                    pa1 = prod_by_id.get(id(a1))
+                    if pa1 is None and isinstance(a1, ArrayVal) and a1.buf is not None:
+                      pa1 = prod_by_buf.get(a1.buf.uid)
+                    if {pa0, pa1} == {lse_m_idx, log_i}:
+                      lse_nodes = {lse_m_idx, lse_z_idx, e_i, s_i, log_i, add_i}
+                      if not (lse_nodes & replaced) and consumers[lse_m_idx] == {lse_z_idx, add_i}:
+                        cluster_internal.update(lse_nodes - {add_i})
+                        boundaries.append((add_i, "lse"))
+                        m_out_arr = nodes[lse_m_idx].out
+                        s_out_arr = nodes[s_i].out
+                        used_cons.update({lse_m_idx, lse_z_idx})
+
+      # 2. Match remaining consumers of s_cur_idx: target gather and/or row_sum
+      all_cons_matched = True
+      for ci in s_cons:
+        if ci in used_cons:
+          continue
+        if ci in replaced:
+          all_cons_matched = False
+          break
+        cnd = nodes[ci]
+        if cnd.kind == "gather" and s_rank == 2 and target_arr is None:
+          g_shape, _src_index, idx_arrays = cnd.info
+          if (
+            len(g_shape) == 1
+            and len(idx_arrays) in (1, 2)
+            and isinstance(idx_arrays[-1], ArrayVal)
+            and idx_arrays[-1].rank == 1
+          ):
+            # Follow optional single trailing alias on gather output
+            pk_out = ci
+            if len(consumers[ci]) == 1:
+              al_i = next(iter(consumers[ci]))
+              if nodes[al_i].kind == "alias" and al_i not in replaced and ci not in out_idxs:
+                cluster_internal.add(ci)
+                pk_out = al_i
+            boundaries.append((pk_out, "picked"))
+            target_arr = idx_arrays[-1]
+            used_cons.add(ci)
+            continue
+        if cnd.kind == "reduce":
+          rop, rax, _rkd, ract_a, ract_i = cnd.info
+          if rop == "add" and ract_a and not ract_i and _axis_int(el, rax, s_rank) == s_rank - 1:
+            boundaries.append((ci, "row_sum"))
+            used_cons.add(ci)
+            continue
+        all_cons_matched = False
+        break
+
+      if not all_cons_matched or not boundaries:
+        continue
+      # Only fire if we actually eliminate a nontrivial O(M*N) summary (LSE or multi-summary or ew_nodes)
+      roles = {r for _, r in boundaries}
+      if "lse" not in roles and len(boundaries) < 2 and not ew_nodes_topo:
+        continue
+
+      boundary_idxs = {b_idx for b_idx, _ in boundaries}
+      cluster_all = cluster_internal | boundary_idxs
+      if cluster_all & replaced:
+        continue
+      # Verify NO internal node escapes cluster_all or is a graph output
+      internal_ok = True
+      for u in cluster_internal:
+        if u in out_idxs or not (consumers[u] <= cluster_all):
+          internal_ok = False
+          break
+      if not internal_ok:
+        continue
+
+      live_b = [(b_idx, role) for b_idx, role in boundaries if b_idx in live_to_out]
+      if not live_b:
+        continue
+      act_q = tape.is_active(el, spec.q_orig)
+      act_k = tape.is_active(el, spec.k_orig)
+      ext_active = [tape.is_active(el, ext) for ext in ext_inputs]
+      if not (act_q or act_k or any(ext_active)):
+        continue
+
+      flush_idx, flush_role = min(live_b, key=lambda pair: pair[0])
+      group = _EphemeralRowSummaryGroup(
+        spec=spec,
+        ew_nodes=ew_nodes_topo,
+        ext_inputs=ext_inputs,
+        ext_active=ext_active,
+        m_out=m_out_arr,
+        s_out=s_out_arr,
+        target_arr=target_arr,
+        active_q=act_q,
+        active_k=act_k,
+        flush_role=flush_role,
+      )
+      rep_inps = (spec.q_orig, spec.k_orig, *(ext for ext, a in zip(ext_inputs, ext_active) if a))
+      for b_idx, role in boundaries:
+        bnd = nodes[b_idx]
+        rep = Node("algebraic_vjp", rep_inps, (_bwd_ephemeral_row_summary_member, (group, role)))
+        rep.out = bnd.out
+        rep.holder = bnd.holder
+        rep.tick = bnd.tick
+        rep.origin = bnd.origin
+        replacements[b_idx] = rep
+      replaced.update(cluster_all)
+
   # --- Pass 3: Standalone Softmax VJP ---
   for idx in range(n):
     if idx in replaced:
@@ -1703,114 +3198,21 @@ def optimize_tape(tape, el, out) -> None:
     replaced.update(sm_idxs)
     replacements[idx] = rep
 
-  # --- Pass 4: 1-Pass LayerNorm / RMSNorm VJP ---
+  # --- Pass 4: Invariance-Driven Normalization VJP (LayerNorm, RMSNorm, GroupNorm, InstanceNorm, rsqrt) ---
   for idx in range(n):
     if idx in replaced:
       continue
-    nd = nodes[idx]
-    op_div, _, _ = _probe_ew(el, nd)
-    if op_div != "div" or len(nd.inputs) != 2:
+    nm = _match_invariant_norm(el, nodes, prod_by_id, idx)
+    if nm is None:
       continue
-    num_val, std_val = nd.inputs
-    std_idx = prod_by_id.get(id(std_val))
-    if std_idx is None:
-      continue
-    op_sq, _, _ = _probe_ew(el, nodes[std_idx])
-    if op_sq != "sqrt" or len(nodes[std_idx].inputs) != 1:
-      continue
-    add_eps_val = nodes[std_idx].inputs[0]
-    add_eps_idx = prod_by_id.get(id(add_eps_val))
-    if add_eps_idx is None:
-      continue
-    op_ae, _, _ = _probe_ew(el, nodes[add_eps_idx])
-    if op_ae != "add" or len(nodes[add_eps_idx].inputs) != 2:
-      continue
-    var_val = (
-      nodes[add_eps_idx].inputs[0]
-      if isinstance(nodes[add_eps_idx].inputs[0], ArrayVal)
-      else nodes[add_eps_idx].inputs[1]
-    )
-    var_idx = prod_by_id.get(id(var_val))
-    if var_idx is None:
-      continue
-    # var = sum(sq, ax, kd=True) / N (or * (1/N))
-    op_vd, _, _ = _probe_ew(el, nodes[var_idx])
-    if op_vd not in ("div", "mul") or len(nodes[var_idx].inputs) != 2:
-      continue
-    vsum_val = nodes[var_idx].inputs[0]
-    vsum_idx = prod_by_id.get(id(vsum_val))
-    if vsum_idx is None or nodes[vsum_idx].kind != "reduce":
-      continue
-    vs_op, vs_ax, vs_kd, vs_act_a, vs_act_i = nodes[vsum_idx].info
-    if vs_op != "add" or not vs_kd or not vs_act_a or vs_act_i:
-      continue
-    sq_val = nodes[vsum_idx].inputs[0]
-    sq_idx = prod_by_id.get(id(sq_val))
-    if sq_idx is None:
-      continue
-    op_p2, _, _ = _probe_ew(el, nodes[sq_idx])
-    if op_p2 == "pow2":
-      base_val = nodes[sq_idx].inputs[0]
-    elif (
-      op_p2 == "mul" and len(nodes[sq_idx].inputs) == 2 and _same_val(nodes[sq_idx].inputs[0], nodes[sq_idx].inputs[1])
-    ):
-      base_val = nodes[sq_idx].inputs[0]
-    else:
-      continue
-
-    # Case A: RMSNorm (base_val == num_val == x_val)
-    if _same_val(base_val, num_val) and isinstance(num_val, ArrayVal):
-      ax = _axis_int(el, vs_ax, num_val.rank)
-      if ax is None:
-        continue
-      sub = [sq_idx, vsum_idx, var_idx, add_eps_idx, std_idx, idx]
-      if not _internal_ok(sub, idx):
-        continue
-      rep = Node("algebraic_vjp", (num_val,), (_bwd_norm, (std_val, nd.out, ax, False)))
-      rep.out = nd.out
-      rep.holder = nd.holder
-      rep.tick = nodes[sq_idx].tick
-      rep.origin = nd.origin
-      replaced.update(sub)
-      replacements[idx] = rep
-      continue
-
-    # Case B: LayerNorm (num_val = x - mu, base_val = x - mu, mu = sum(x, ax, kd=True) / N)
-    num_idx = prod_by_id.get(id(num_val))
-    base_idx = prod_by_id.get(id(base_val))
-    if num_idx is None or base_idx is None:
-      continue
-    op_n, _, _ = _probe_ew(el, nodes[num_idx])
-    op_b, _, _ = _probe_ew(el, nodes[base_idx])
-    if op_n != "sub" or op_b != "sub":
-      continue
-    x1, mu1 = nodes[num_idx].inputs
-    x2, mu2 = nodes[base_idx].inputs
-    if not (_same_val(x1, x2) and _same_val(mu1, mu2) and isinstance(x1, ArrayVal)):
-      continue
-    mu_idx = prod_by_id.get(id(mu1))
-    if mu_idx is None:
-      continue
-    op_md, _, _ = _probe_ew(el, nodes[mu_idx])
-    if op_md not in ("div", "mul"):
-      continue
-    msum_val = nodes[mu_idx].inputs[0]
-    msum_idx = prod_by_id.get(id(msum_val))
-    if msum_idx is None or nodes[msum_idx].kind != "reduce":
-      continue
-    ms_op, ms_ax, ms_kd, ms_act_a, ms_act_i = nodes[msum_idx].info
-    if ms_op != "add" or not ms_kd or not ms_act_a or ms_act_i or not _same_val(nodes[msum_idx].inputs[0], x1):
-      continue
-    ax = _axis_int(el, vs_ax, x1.rank)
-    if ax is None or _axis_int(el, ms_ax, x1.rank) != ax:
-      continue
-    sub = list({msum_idx, mu_idx, base_idx, num_idx, sq_idx, vsum_idx, var_idx, add_eps_idx, std_idx, idx})
+    x_val, scale_val, x_hat, axes, is_shift_inv, is_inv_std, sub, start_tick = nm
     if not _internal_ok(sub, idx):
       continue
-    rep = Node("algebraic_vjp", (x1,), (_bwd_norm, (std_val, nd.out, ax, True)))
+    nd = nodes[idx]
+    rep = Node("algebraic_vjp", (x_val,), (_bwd_norm, (scale_val, x_hat, axes, is_shift_inv, is_inv_std)))
     rep.out = nd.out
     rep.holder = nd.holder
-    rep.tick = nodes[msum_idx].tick
+    rep.tick = start_tick
     rep.origin = nd.origin
     replaced.update(sub)
     replacements[idx] = rep
