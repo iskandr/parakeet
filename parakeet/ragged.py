@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .syntax.records import record_type
+
+if TYPE_CHECKING:
+  from .lib.ragged_lib import grouped_matmul, ragged_matmul
 
 
 def _leading_len(v: Any) -> int:
@@ -216,3 +219,16 @@ class RaggedArray:
     if isinstance(res, RaggedArray):
       return res
     raise TypeError(f"Arrow array did not produce a RaggedArray (got {type(res).__name__})")
+
+
+__all__ = ["RaggedArray", "grouped_matmul", "ragged_matmul"]
+
+
+def __getattr__(name: str):
+  if name in ("grouped_matmul", "ragged_matmul"):
+    from .lib import ragged_lib
+
+    obj = getattr(ragged_lib, name)
+    globals()[name] = obj
+    return obj
+  raise AttributeError(f"module 'parakeet.ragged' has no attribute {name!r}")

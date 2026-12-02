@@ -71,7 +71,9 @@ from .lib.adverbs import (
 )
 from .lib.expand_lib import filter_pairs, flatmap
 from .lib.ragged_lib import (
+  grouped_matmul,
   nested_segmented_logsumexp,
+  ragged_matmul,
   segment_ids,
   segmented_log_softmax,
   segmented_logsumexp,
@@ -403,6 +405,7 @@ __all__ = [
   "fold",
   "full",
   "grad",
+  "grouped_matmul",
   "hessian",
   "hvp",
   "i32",
@@ -443,6 +446,7 @@ __all__ = [
   "pow",
   "prims",
   "prod",
+  "ragged_matmul",
   "reduce",
   "rotl",
   "rotr",

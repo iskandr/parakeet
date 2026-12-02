@@ -1627,3 +1627,346 @@ print("BRANCH_OK")
   )
   assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
   assert "BRANCH_OK" in proc.stdout
+
+
+def test_dense_gemm_bias_epilogue_plans(tmp_path):
+  """Verify attach_low_precision_gemm matches x @ w.T + b for fp16/bf16/fp32 and rejects row/nonlinear epilogues."""
+  script = tmp_path / "check_gemm_bias_plans.py"
+  script.write_text(
+    """
+import numpy as np
+import parakeet as par
+from parakeet.backends.dense_layout import attach_low_precision_gemm
+from parakeet.backends.device import KernelPlan
+from parakeet.ndtypes import BFloat16, BufType, Float32
+from parakeet.syntax import ir
+from parakeet.syntax.ops import I
+
+@par.jit(backend="cuda")
+def linear_bias(x, w, b):
+  return x @ w.T + b
+
+@par.jit(backend="cuda")
+def linear_bias_rev(x, w, b):
+  return b + x @ w.T
+
+@par.jit(backend="cuda")
+def linear_f32_acc_bias(x, w, b):
+  return (x.astype(np.float32) @ w.T.astype(np.float32) + b.astype(np.float32)).astype(np.float16)
+
+@par.jit(backend="cuda")
+def linear_batched_bias(x, w, b):
+  return x @ w + b
+
+@par.jit(backend="cuda")
+def linear_nonlinear(x, w, b):
+  return np.tanh(x @ w.T + b)
+
+def get_tiled_meta(spec):
+  metas = [k.device.extra["tiled"] for k in spec.module.kernels if k.device and k.device.extra.get("tiled")]
+  assert len(metas) == 1, metas
+  return metas[0]
+
+with par.options(device_threshold=1, blas=False, tensor_cores=True):
+  for dt_name, dt in (("float16", np.float16), ("float32", np.float32)):
+    x = np.ones((32, 64), dtype=dt)
+    w = np.ones((48, 64), dtype=dt)
+    b = np.ones((48,), dtype=dt)
+
+    m1 = get_tiled_meta(linear_bias.specialize(x, w, b))
+    assert m1.get("dense_gemm") is not None and m1.get("gemm_storage") == dt_name
+    assert m1.get("gemm_bias") is not None
+    bias_buf, (bias_off, bias_stride) = m1["gemm_bias"]
+    assert bias_buf >= 0 and bias_stride == ("c", 1)
+
+    m2 = get_tiled_meta(linear_bias_rev.specialize(x, w, b))
+    assert m2.get("dense_gemm") is not None and m2.get("gemm_bias") is not None and m2.get("gemm_storage") == dt_name
+
+    # Row-broadcast (M, 1) bias MUST be rejected (not column-broadcast N)
+    m_row = get_tiled_meta(linear_bias.specialize(x, w, np.ones((32, 1), dtype=dt)))
+    assert "dense_gemm" not in m_row and "gemm_bias" not in m_row
+
+    # Nonlinear epilogue MUST be rejected
+    m_nl = get_tiled_meta(linear_nonlinear.specialize(x, w, b))
+    assert "dense_gemm" not in m_nl and "gemm_bias" not in m_nl
+
+  # Float32-accumulated bias cast to float16
+  xh = np.ones((32, 64), dtype=np.float16)
+  wh = np.ones((48, 64), dtype=np.float16)
+  bh = np.ones((48,), dtype=np.float16)
+  m_acc = get_tiled_meta(linear_f32_acc_bias.specialize(xh, wh, bh))
+  assert m_acc.get("dense_gemm") is not None and m_acc.get("gemm_bias") is not None and m_acc.get("gemm_storage") == "float16"
+
+  # 3D batched fp16 GEMM + 1D column bias
+  m_bat = get_tiled_meta(
+    linear_batched_bias.specialize(np.ones((4, 32, 64), np.float16), np.ones((4, 64, 48), np.float16), bh)
+  )
+  assert m_bat.get("dense_gemm") is not None and m_bat.get("gemm_bias") is not None and m_bat.get("gemm_storage") == "float16"
+
+  # Optional full ml_dtypes.bfloat16 specialization when available
+  try:
+    import ml_dtypes
+    bf = ml_dtypes.bfloat16
+    m_bf = get_tiled_meta(
+      linear_bias.specialize(np.ones((32, 64), bf), np.ones((48, 64), bf), np.ones((48,), bf))
+    )
+    assert m_bf.get("dense_gemm") is not None and m_bf.get("gemm_bias") is not None and m_bf.get("gemm_storage") == "bfloat16"
+  except ImportError:
+    pass
+
+# Always verify BFloat16 attach_low_precision_gemm directly on a BFloat16 SharedTilePlan IR
+m_v, n_v, k_v = ir.Var("m", I), ir.Var("n", I), ir.Var("k", I)
+a_buf = ir.Var("a", BufType(BFloat16))
+b_buf = ir.Var("b", BufType(BFloat16))
+bias_buf = ir.Var("bias", BufType(BFloat16))
+out_buf = ir.Var("out", BufType(BFloat16))
+i_v, j_v = ir.Var("i", I), ir.Var("j", I)
+si, sk1, sj, sk2 = ir.Var("si", I), ir.Var("sk1", I), ir.Var("sj", I), ir.Var("sk2", I)
+sh_a, sh_b = ir.Var("sh_a", BufType(Float32)), ir.Var("sh_b", BufType(Float32))
+sv_a, sv_b = ir.Var("sv_a", Float32), ir.Var("sv_b", Float32)
+r_v = ir.Var("r", I)
+acc_a, acc_b, acc_res = ir.Var("acc", Float32), ir.Var("val", Float32), ir.Var("res", Float32)
+scope = ir.Scope("bf16")
+fold = ir.Fold(
+  result=acc_res,
+  value=ir.Prim("mul", (sv_a, sv_b), Float32),
+  a=acc_a,
+  b=acc_b,
+  combine=[],
+  combined=ir.Prim("add", (acc_a, acc_b), Float32),
+  init=ir.Const(0.0, Float32),
+  op="add",
+)
+red = ir.IndexReduce(shape=(k_v,), index=(r_v,), body=[], folds=[fold], scope=scope, home=scope)
+st_row = ir.TileStage(
+  buf=sh_a,
+  shape=(m_v, k_v),
+  index=(si, sk1),
+  body=[],
+  value=ir.Cast(ir.Load(a_buf, ir.Prim("add", (ir.Prim("mul", (si, k_v), I), sk1), I)), Float32),
+  scope=scope,
+)
+st_col = ir.TileStage(
+  buf=sh_b,
+  shape=(n_v, k_v),
+  index=(sj, sk2),
+  body=[],
+  value=ir.Cast(ir.Load(b_buf, ir.Prim("add", (ir.Prim("mul", (sj, k_v), I), sk2), I)), Float32),
+  scope=scope,
+)
+store_bf16 = ir.Store(
+  out_buf,
+  ir.Prim("add", (ir.Prim("mul", (i_v, n_v), I), j_v), I),
+  ir.Prim("add", (ir.Cast(acc_res, BFloat16), ir.Load(bias_buf, j_v)), BFloat16),
+)
+plan = ir.SharedTilePlan(
+  shape=(m_v, n_v),
+  index=(i_v, j_v),
+  before=[],
+  reduce=red,
+  after=[store_bf16],
+  stages=[st_row, st_col],
+  stage_sides=("row", "col"),
+  stage_vars=(sv_a, sv_b),
+  mixed_body=[],
+  mixed_folds=[fold],
+  has_mixed_loads=False,
+)
+loop = ir.ParLoop(
+  total=ir.Const(1, I),
+  nchunks=ir.Const(1, I),
+  chunk=ir.Var("c", I),
+  start=ir.Var("s", I),
+  stop=ir.Var("e", I),
+  body=[],
+  scope=scope,
+  shared_tile=plan,
+)
+kp = KernelPlan(loop=loop, source="", scalars=[m_v, n_v, k_v], bufs=[a_buf, b_buf, bias_buf, out_buf], errors=[], written={out_buf.uid}, extra={"tiled": {}})
+attach_low_precision_gemm(kp)
+tm = kp.extra["tiled"]
+assert tm["gemm_storage"] == "bfloat16"
+assert tm["dense_gemm"][0] == [0, 1, 3]
+assert tm["gemm_bias"] == (2, (("c", 0), ("c", 1)))
+print("gemm-bias-plans-ok")
+"""
+  )
+  env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
+  proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+  assert proc.returncode == 0 and "gemm-bias-plans-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_native_cuda_rt_lt_bias_dispatch(tmp_path):
+  """Verify pk_dense_gemm passes the validated 16-byte-aligned bias pointer into pk_lt_gemm_cb."""
+  script = tmp_path / "check_native_lt_bias.py"
+  script.write_text(
+    """
+import ctypes
+from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+class Buf(ctypes.Structure):
+  _fields_ = [("data", ctypes.c_void_p), ("nbytes", ctypes.c_int64), ("refcount", ctypes.c_int64), ("flags", ctypes.c_int64)]
+
+class Ctx(ctypes.Structure):
+  _fields_ = [
+    ("b0", ctypes.c_void_p),
+    ("b1", ctypes.c_void_p),
+    ("b2", ctypes.c_void_p),
+    ("b3", ctypes.c_void_p),
+    ("boff", ctypes.c_int64),
+    ("bstride", ctypes.c_int64),
+  ]
+
+rt = NativeCudaRuntime(init_driver=False)
+lib = rt.lib
+if rt.lt is not None:
+  # Real cuBLASLt already registered in this process; skip mock hook
+  print("lt-bias-dispatch-ok")
+  raise SystemExit(0)
+
+MEM_ALLOC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+MEM_FREE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)
+H2D = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+D2H = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p)
+MEMSET = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p)
+LAUNCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
+SYNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+FB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+LT_CREATE = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_size_t)
+LT_DESTROY = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+LT_GEMM = ctypes.CFUNCTYPE(
+  ctypes.c_int,
+  ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+  ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+  ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+  ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+)
+
+next_ptr = [0x80000000]
+launches = []
+lt_calls = []
+
+def _alloc(out, sz):
+  out[0] = next_ptr[0]
+  next_ptr[0] += ((sz + 4095) // 4096) * 4096
+  return 0
+
+def _launch(fn, gx, gy, gz, bx, by, bz, sm, stream, params, extra):
+  launches.append(fn)
+  return 0
+
+def _lt_gemm(state, stream, ws, ws_bytes, m, n, k, ta, tb, a, lda, b, ldb, c, ldc, storage, batch, sa, sb, sc, bias):
+  lt_calls.append((m, n, k, ta, tb, storage, batch, bias))
+  return 1
+
+cb_alloc = MEM_ALLOC(_alloc)
+cb_free = MEM_FREE(lambda p: 0)
+cb_h2d = H2D(lambda d, h, n, s: 0)
+cb_d2h = D2H(lambda h, d, n, s: 0)
+cb_ms = MEMSET(lambda d, v, n, s: 0)
+cb_launch = LAUNCH(_launch)
+cb_sync = SYNC(lambda s: 0)
+cb_fb = FB(lambda k, c, t, nc: 0)
+cb_lt_create = LT_CREATE(lambda ws: 0xDEADBEEF)
+cb_lt_destroy = LT_DESTROY(lambda st: None)
+cb_lt_gemm = LT_GEMM(_lt_gemm)
+
+assert lib.pk_cu_init_custom(
+  ctypes.cast(cb_launch, ctypes.c_void_p),
+  ctypes.cast(cb_alloc, ctypes.c_void_p),
+  ctypes.cast(cb_free, ctypes.c_void_p),
+  ctypes.cast(cb_ms, ctypes.c_void_p),
+  ctypes.cast(cb_h2d, ctypes.c_void_p),
+  ctypes.cast(cb_d2h, ctypes.c_void_p),
+  ctypes.cast(cb_sync, ctypes.c_void_p),
+) == 0
+lib.pk_cu_set_lt.argtypes = [ctypes.c_void_p] * 3
+lib.pk_cu_set_lt.restype = None
+lib.pk_cu_set_lt(
+  ctypes.cast(cb_lt_create, ctypes.c_void_p),
+  ctypes.cast(cb_lt_destroy, ctypes.c_void_p),
+  ctypes.cast(cb_lt_gemm, ctypes.c_void_p),
+)
+dispatch = lib.pk_cu_dispatch
+dispatch.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
+dispatch.restype = ctypes.c_int32
+
+M, N, K = 32, 48, 64
+descs = (PkCuKDesc * 1)()
+kd = descs[0]
+kd.cu_fn = 0x1234
+kd.is_tiled = 1
+kd.block_threads = 128
+kd.bm = 64
+kd.bn = 64
+kd.n_dims = 2
+kd.dim_is_var[0], kd.dim_val[0] = 0, M
+kd.dim_is_var[1], kd.dim_val[1] = 0, N
+kd.split_k_dim_is_var, kd.split_k_dim_val = 0, K
+kd.n_bufs = 4
+kd.buf_offsets[0] = Ctx.b0.offset
+kd.buf_offsets[1] = Ctx.b1.offset
+kd.buf_offsets[2] = Ctx.b2.offset
+kd.buf_offsets[3] = Ctx.b3.offset
+kd.buf_written[3] = 1
+kd.dense_gemm = 3  # bfloat16 (2 bytes)
+kd.gemm_bufs[0], kd.gemm_bufs[1], kd.gemm_bufs[2] = 0, 1, 3
+# Layouts: A[M, K] row-major (off=0, rs=K, cs=1), B[K, N] col-major (off=0, rs=1, cs=K), C[M, N] row-major (off=0, rs=N, cs=1)
+stride_slots = 9  # PK_MAX_DIMS + 1
+kd.gemm_layout[0 * stride_slots + 1], kd.gemm_layout[0 * stride_slots + 2] = K, 1
+kd.gemm_layout[1 * stride_slots + 1], kd.gemm_layout[1 * stride_slots + 2] = 1, K
+kd.gemm_layout[2 * stride_slots + 1], kd.gemm_layout[2 * stride_slots + 2] = N, 1
+kd.gemm_has_bias = 1
+kd.gemm_bias_buf = 2
+kd.gemm_bias_dynamic[0] = 1
+kd.gemm_bias_layout[0] = 1
+kd.gemm_bias_factors[0][0] = Ctx.boff.offset
+kd.gemm_bias_dynamic[1] = 1
+kd.gemm_bias_layout[1] = 1
+kd.gemm_bias_factors[1][0] = Ctx.bstride.offset
+
+host_a = (ctypes.c_uint8 * (M * K * 2))()
+host_b = (ctypes.c_uint8 * (N * K * 2))()
+host_bias = (ctypes.c_uint8 * ((N + 16) * 2))()
+host_c = (ctypes.c_uint8 * (M * N * 2))()
+ba = Buf(ctypes.addressof(host_a), len(host_a), 1, 0)
+bb = Buf(ctypes.addressof(host_b), len(host_b), 1, 0)
+bbias = Buf(ctypes.addressof(host_bias), len(host_bias), 1, 0)
+bc = Buf(ctypes.addressof(host_c), len(host_c), 1, 0)
+
+def run_once(boff, bstride):
+  launches.clear()
+  lt_calls.clear()
+  lib.pk_cu_begin_call(0x5000, 80, ctypes.cast(cb_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_a), 0x10000000, len(host_a), 0, 0)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_b), 0x20000000, len(host_b), 1, 0)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_bias), 0x30000000, len(host_bias), 2, 0)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_c), 0x40000000, len(host_c), 3, 0)
+  ctx = Ctx(ctypes.addressof(ba), ctypes.addressof(bb), ctypes.addressof(bbias), ctypes.addressof(bc), boff, bstride)
+  assert dispatch(0, ctypes.addressof(ctx), M * N, 1) == 0
+  out_dirty = (ctypes.c_int32 * 4)()
+  out_inval = (ctypes.c_int32 * 4)()
+  out_stats = (ctypes.c_int64 * 7)()
+  out_err_n = ctypes.c_int32(0)
+  out_err_k = (ctypes.c_int32 * 16)()
+  lib.pk_cu_end_call(out_dirty, out_inval, 4, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+# 1. Valid 16-byte aligned bias (boff=8 elements * 2 bytes = +16 bytes) -> hits pk_lt_gemm_cb with exact bias ptr!
+run_once(8, 1)
+assert len(lt_calls) == 1 and len(launches) == 0
+assert lt_calls[0] == (N, M, K, 1, 0, 3, 1, 0x30000000 + 16)
+
+# 2. Unaligned bias (boff=1 element * 2 bytes = +2 bytes) -> falls back to kernel launch!
+run_once(1, 1)
+assert len(lt_calls) == 0 and len(launches) == 1
+
+# 3. Strided bias (bstride=2 != 1) -> falls back to kernel launch!
+run_once(0, 2)
+assert len(lt_calls) == 0 and len(launches) == 1
+
+print("lt-bias-dispatch-ok")
+"""
+  )
+  proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
+  assert proc.returncode == 0 and "lt-bias-dispatch-ok" in proc.stdout, proc.stdout + proc.stderr
