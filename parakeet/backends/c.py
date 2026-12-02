@@ -72,6 +72,8 @@ class HostEmitter(CFamilyEmitter):
     self._total_dev_slots: int = 0
     self._in_subfunction: bool = False
     self.graph_safe: bool = False
+    self.ctrl_ia_slots: tuple[int, ...] = ()
+    self.ctrl_fa_slots: tuple[int, ...] = ()
 
   # ---- statements ----------------------------------------------------------
 
@@ -558,45 +560,119 @@ class HostEmitter(CFamilyEmitter):
   def _analyze_device_temps(self) -> None:
     """Identify top-level non-escaping CUDA temporaries eligible for stack-allocated
     ``PK_DEV_ONLY`` slots (zero host ``posix_memalign``/``free``) and check whether
-    the function's ``ParLoop`` sequence is statically graph-safe."""
+    the function's ``ParLoop`` sequence is statically graph-safe.
+
+    Distinguishes truly memory-dependent control flow (``ir.Load`` / impure
+    ``ir.RtCall`` / ``ir.While`` -> ``graph_safe = False``) from scalar/offset
+    input parameter control flow (``ctrl_ia_slots`` / ``ctrl_fa_slots`` hashed
+    into the CUDA Graph & arena ``call_key`` so graph capture remains 100% sound
+    without disabling graphs when constant control scalars like ``n_heads`` are
+    passed)."""
     fn = self.fn
-    # Track host scalar variables derived from runtime scalar parameters, array offsets,
-    # or buffer loads (data-dependent control flow) across fn.body and all subfunctions.
-    data_vars: set[int] = set()
+    # Map each scalar input parameter and ArrayParam.offset to its ABI slot in ia/fa.
+    i_pos, f_pos = HEADER_SLOTS, 0
+    param_taint: dict[int, set[tuple[str, int]]] = {}
     for p in fn.params:
       if isinstance(p, ir.ArrayParam):
-        data_vars.add(p.offset.uid)
+        param_taint[p.offset.uid] = {("i", i_pos + 2)}
+        i_pos += 3 + len(p.shape) + (len(p.strides) if p.strides is not None else 0)
       elif isinstance(p, ir.Var) and not isinstance(p.type, BufType):
-        data_vars.add(p.uid)
+        if p.type.kind == "f":
+          param_taint[p.uid] = {("f", f_pos)}
+          f_pos += 1
+        else:
+          param_taint[p.uid] = {("i", i_pos)}
+          i_pos += 1
 
-    def _is_data_dep(expr: ir.Expr) -> bool:
+    mem_dep_vars: set[int] = set()
+
+    def _is_mem_dep(expr: ir.Expr) -> bool:
       return any(
         isinstance(x, ir.Load)
-        or (isinstance(x, ir.Var) and x.uid in data_vars)
+        or (isinstance(x, ir.Var) and x.uid in mem_dep_vars)
         or (isinstance(x, ir.RtCall) and not x.pure and x.name != "num_chunks")
         for x in ir.walk_expr(expr)
       )
+
+    def _param_deps(expr: ir.Expr) -> set[tuple[str, int]]:
+      out: set[tuple[str, int]] = set()
+      for x in ir.walk_expr(expr):
+        if isinstance(x, ir.Var):
+          t = param_taint.get(x.uid)
+          if t:
+            out.update(t)
+      return out
+
+    def _add_taint(uid: int, is_mem: bool, pdeps: set[tuple[str, int]] | frozenset[tuple[str, int]]) -> bool:
+      dirty = False
+      if is_mem and uid not in mem_dep_vars:
+        mem_dep_vars.add(uid)
+        dirty = True
+      if pdeps:
+        cur = param_taint.get(uid)
+        if cur is None:
+          param_taint[uid] = set(pdeps)
+          dirty = True
+        elif not pdeps.issubset(cur):
+          cur.update(pdeps)
+          dirty = True
+      return dirty
+
+    def _prop_stmts(stmts: list[ir.Stmt], ctx_mem: bool, ctx_params: frozenset[tuple[str, int]]) -> bool:
+      dirty = False
+      for st in stmts:
+        if isinstance(st, ir.ParLoop):
+          continue
+        if isinstance(st, ir.Assign):
+          m = ctx_mem or _is_mem_dep(st.value)
+          vp = _param_deps(st.value)
+          p = (ctx_params | vp) if (ctx_params and vp) else (vp or ctx_params)
+          if _add_taint(st.var.uid, m, p):
+            dirty = True
+        elif isinstance(st, ir.CallSub):
+          sub = fn.subfunctions[st.sub_idx]
+          for a, sp in zip(st.args, sub.params):
+            if isinstance(sp, ir.Var):
+              m = ctx_mem or _is_mem_dep(a)
+              ap = _param_deps(a)
+              p = (ctx_params | ap) if (ctx_params and ap) else (ap or ctx_params)
+              if _add_taint(sp.uid, m, p):
+                dirty = True
+          for out_v, sr in zip(st.outs, sub.results):
+            if isinstance(sr, ir.Var):
+              m = ctx_mem or (sr.uid in mem_dep_vars)
+              sr_p = param_taint.get(sr.uid)
+              p = (ctx_params | sr_p) if (ctx_params and sr_p) else (sr_p or ctx_params)
+              if _add_taint(out_v.uid, m, p):
+                dirty = True
+        elif isinstance(st, ir.If):
+          c_mem = ctx_mem or _is_mem_dep(st.cond)
+          c_p = _param_deps(st.cond)
+          c_params = (ctx_params | c_p) if c_p else ctx_params
+          if _prop_stmts(st.then, c_mem, c_params):
+            dirty = True
+          if _prop_stmts(st.orelse, c_mem, c_params):
+            dirty = True
+        elif isinstance(st, ir.ForRange):
+          l_mem = ctx_mem or _is_mem_dep(st.start) or _is_mem_dep(st.stop) or _is_mem_dep(st.step)
+          l_p = _param_deps(st.start) | _param_deps(st.stop) | _param_deps(st.step)
+          l_params = (ctx_params | l_p) if l_p else ctx_params
+          if _add_taint(st.var.uid, l_mem, l_params):
+            dirty = True
+          if _prop_stmts(st.body, l_mem, l_params):
+            dirty = True
+        elif isinstance(st, ir.While):
+          if _prop_stmts(st.body, True, ctx_params):
+            dirty = True
+      return dirty
 
     all_bodies = [fn.body, *(sub.body for sub in fn.subfunctions)]
     changed = True
     while changed:
       changed = False
       for blk in all_bodies:
-        for st in ir.walk_stmts(blk):
-          if isinstance(st, ir.Assign):
-            if st.var.uid not in data_vars and _is_data_dep(st.value):
-              data_vars.add(st.var.uid)
-              changed = True
-          elif isinstance(st, ir.CallSub):
-            sub = fn.subfunctions[st.sub_idx]
-            for a, sp in zip(st.args, sub.params):
-              if isinstance(sp, ir.Var) and sp.uid not in data_vars and _is_data_dep(a):
-                data_vars.add(sp.uid)
-                changed = True
-            for out_v, sr in zip(st.outs, sub.results):
-              if isinstance(sr, ir.Var) and sr.uid in data_vars and out_v.uid not in data_vars:
-                data_vars.add(out_v.uid)
-                changed = True
+        if _prop_stmts(blk, False, frozenset()):
+          changed = True
 
     def _stmt_has_dev_effect(st: ir.Stmt) -> bool:
       if isinstance(st, (ir.ParLoop, ir.Alloc, ir.Store)):
@@ -608,33 +684,68 @@ class HostEmitter(CFamilyEmitter):
       return False
 
     sub_has_effect = [any(_stmt_has_dev_effect(s) for s in ir.walk_stmts(sub.body)) for sub in fn.subfunctions]
+    eff_changed = True
+    while eff_changed:
+      eff_changed = False
+      for idx, sub in enumerate(fn.subfunctions):
+        if sub_has_effect[idx]:
+          continue
+        for s in ir.walk_stmts(sub.body):
+          if isinstance(s, ir.CallSub) and sub_has_effect[s.sub_idx]:
+            sub_has_effect[idx] = True
+            eff_changed = True
+            break
 
-    def _has_dev_effect(stmts: list[ir.Stmt]) -> bool:
+    def _has_dev_effect(stmts: list[ir.Stmt], *, count_loop_ctrl: bool = False) -> bool:
       for sub_s in ir.walk_stmts(stmts):
         if _stmt_has_dev_effect(sub_s):
+          return True
+        if count_loop_ctrl and isinstance(sub_s, (ir.Break, ir.Continue)):
           return True
         if isinstance(sub_s, ir.CallSub) and sub_has_effect[sub_s.sub_idx]:
           return True
       return False
 
-    def _has_unsafe_ctrl(stmts: list[ir.Stmt]) -> bool:
+    ctrl_slots: set[tuple[str, int]] = set()
+
+    def _check_ctrl(stmts: list[ir.Stmt], *, in_dev_loop: bool = False) -> bool:
       for st in stmts:
         if isinstance(st, ir.While):
           if _has_dev_effect(st.body):
             return True
         elif isinstance(st, ir.ForRange):
-          if _has_dev_effect(st.body) and (_is_data_dep(st.start) or _is_data_dep(st.stop) or _is_data_dep(st.step)):
-            return True
-          if _has_unsafe_ctrl(st.body):
+          body_has_eff = _has_dev_effect(st.body)
+          if body_has_eff:
+            if _is_mem_dep(st.start) or _is_mem_dep(st.stop) or _is_mem_dep(st.step):
+              return True
+            ctrl_slots.update(_param_deps(st.start))
+            ctrl_slots.update(_param_deps(st.stop))
+            ctrl_slots.update(_param_deps(st.step))
+          if _check_ctrl(st.body, in_dev_loop=in_dev_loop or body_has_eff):
             return True
         elif isinstance(st, ir.If):
-          if _has_dev_effect(st.then + st.orelse) and _is_data_dep(st.cond):
+          if _has_dev_effect(st.then + st.orelse, count_loop_ctrl=in_dev_loop):
+            if _is_mem_dep(st.cond):
+              return True
+            ctrl_slots.update(_param_deps(st.cond))
+          if _check_ctrl(st.then, in_dev_loop=in_dev_loop) or _check_ctrl(st.orelse, in_dev_loop=in_dev_loop):
             return True
-          if _has_unsafe_ctrl(st.then) or _has_unsafe_ctrl(st.orelse):
-            return True
+        elif isinstance(st, ir.ParLoop):
+          ctrl_slots.update(_param_deps(st.total))
+          if st.work is not None:
+            ctrl_slots.update(_param_deps(st.work))
+        elif isinstance(st, ir.Alloc):
+          ctrl_slots.update(_param_deps(st.count))
       return False
 
-    self.graph_safe = not _has_unsafe_ctrl(fn.body) and all(not _has_unsafe_ctrl(sub.body) for sub in fn.subfunctions)
+    unsafe = _check_ctrl(fn.body) or any(_check_ctrl(sub.body) for sub in fn.subfunctions)
+    self.graph_safe = not unsafe
+    if self.graph_safe:
+      self.ctrl_ia_slots = tuple(sorted(slot for kind, slot in ctrl_slots if kind == "i"))
+      self.ctrl_fa_slots = tuple(sorted(slot for kind, slot in ctrl_slots if kind == "f"))
+    else:
+      self.ctrl_ia_slots = ()
+      self.ctrl_fa_slots = ()
 
     dev_name = getattr(getattr(self.device, "device", None), "name", None) or getattr(self.device, "name", None)
     if self.device is None or dev_name != "cuda":
@@ -742,7 +853,7 @@ class HostEmitter(CFamilyEmitter):
           else:
             st.slot_base = -1
         elif isinstance(st, ir.If):
-          if self.graph_safe and not _is_data_dep(st.cond):
+          if self.graph_safe and not _is_mem_dep(st.cond):
             _collect_dev_allocs(st.then)
             _collect_dev_allocs(st.orelse)
 
@@ -1005,4 +1116,6 @@ class CModule:
     self.kernels = emitter.kernels
     self.device = device
     self.graph_safe = emitter.graph_safe
+    self.ctrl_ia_slots = emitter.ctrl_ia_slots
+    self.ctrl_fa_slots = emitter.ctrl_fa_slots
     self.n_dev_slots = emitter._total_dev_slots or len(emitter.dev_only_bufs)

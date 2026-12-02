@@ -1586,12 +1586,20 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
-def test_cuda_graph_safe_rejects_runtime_scalar_if_branch(tmp_path):
-  """A function branching on a runtime scalar flag over two temporaries must not be graph_safe
-  and must produce exact results across alternating flag values."""
+def test_cuda_graph_safe_control_scalar_keys_and_mem_dep_rejection(tmp_path):
+  """Verify Issue #239 control-scalar graph cache keys and memory-dependent rejection:
+  1. Runtime scalar If-branch (flag) & ForRange bound (n_steps) stay graph_safe=True,
+     record ONLY the control-affecting scalar slots (not arithmetic-only scalars like scale),
+     produce distinct call_keys when control scalars change, and share the same call_key
+     when non-control scalars change (both regular @jit and .bind() BoundPins).
+  2. Truly memory-dependent control flow (if x[0] > 0:) and While loops remain graph_safe=False.
+  3. nanoGPT functional loss & value_and_grad have graph_safe=True.
+  """
   code = """
 import numpy as np
 import parakeet as par
+from parakeet.backends.cuda import CudaDevice
+import examples.nanogpt_functional as ngf
 
 @par.jit(backend="cuda")
 def branched(x, flag):
@@ -1613,17 +1621,130 @@ def branched_cpu(x, flag):
     y = t + np.float32(5.0)
   return y + x
 
+@par.jit(backend="cuda")
+def stepped(x, n_steps, scale):
+  y = x
+  for _ in range(n_steps):
+    y = y * scale + np.float32(0.25)
+  return y
+
+@par.jit(backend="c")
+def stepped_cpu(x, n_steps, scale):
+  y = x
+  for _ in range(n_steps):
+    y = y * scale + np.float32(0.25)
+  return y
+
+@par.jit(backend="cuda")
+def mem_branched(x):
+  if x[0] > np.float32(0.0):
+    t = x * np.float32(2.0) + np.float32(1.0)
+    y = t * t
+  else:
+    t = x - np.float32(3.0)
+    y = t + np.float32(5.0)
+  return y + x
+
+@par.jit(backend="c")
+def mem_branched_cpu(x):
+  if x[0] > np.float32(0.0):
+    t = x * np.float32(2.0) + np.float32(1.0)
+    y = t * t
+  else:
+    t = x - np.float32(3.0)
+    y = t + np.float32(5.0)
+  return y + x
+
+@par.jit(backend="cuda")
+def while_looped(x, limit):
+  y = x
+  i = 0
+  while i < limit:
+    y = y + np.float32(1.0)
+    i = i + 1
+  return y
+
 rng = np.random.default_rng(42)
 x = rng.standard_normal(4096).astype(np.float32)
+dev = CudaDevice.get()
 
+# 1. Runtime scalar If-branch: graph_safe=True with flag keyed in ctrl_ia_slots
 r_true_g = branched(x, True)
+k_true1 = dev._last_call_key
 r_false_g = branched(x, False)
+k_false = dev._last_call_key
 r_true2_g = branched(x, True)
-spec = branched.specializations[0]
-assert spec.module.graph_safe is False, "runtime scalar if-branch must NOT be graph_safe"
+k_true2 = dev._last_call_key
+
+spec_b = branched.specializations[0]
+assert spec_b.module.graph_safe is True, "scalar-flag if-branch should stay graph_safe with ctrl_ia_slots"
+assert len(spec_b.module.ctrl_ia_slots) == 1 and spec_b.module.ctrl_fa_slots == ()
+assert k_true1 != k_false, "different flag values must map to distinct graph call_keys"
+assert k_true1 == k_true2, "identical flag values must hit the same graph call_key"
 np.testing.assert_allclose(np.asarray(r_true_g), np.asarray(branched_cpu(x, True)), rtol=1e-5, atol=1e-5)
 np.testing.assert_allclose(np.asarray(r_false_g), np.asarray(branched_cpu(x, False)), rtol=1e-5, atol=1e-5)
 np.testing.assert_allclose(np.asarray(r_true2_g), np.asarray(branched_cpu(x, True)), rtol=1e-5, atol=1e-5)
+
+# 2. Runtime scalar ForRange bound + non-control float scalar
+s2a = stepped(x, 2, np.float32(1.5))
+k_s2a = dev._last_call_key
+s2b = stepped(x, 2, np.float32(0.75))
+k_s2b = dev._last_call_key
+s4 = stepped(x, 4, np.float32(1.5))
+k_s4 = dev._last_call_key
+
+spec_s = stepped.specializations[0]
+assert spec_s.module.graph_safe is True
+assert len(spec_s.module.ctrl_ia_slots) == 1 and spec_s.module.ctrl_fa_slots == ()
+assert k_s2a == k_s2b, "changing non-control scalar (scale) must reuse the exact same call_key"
+assert k_s2a != k_s4, "changing ForRange bound (n_steps) must produce a distinct call_key"
+np.testing.assert_allclose(np.asarray(s2a), np.asarray(stepped_cpu(x, 2, np.float32(1.5))), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(s2b), np.asarray(stepped_cpu(x, 2, np.float32(0.75))), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(s4), np.asarray(stepped_cpu(x, 4, np.float32(1.5))), rtol=1e-5, atol=1e-5)
+
+# 3. BoundPins (jit.bind): varying control scalar vs varying non-control scalar
+bound_flag = branched.bind(x, True, varying=("flag",))
+bf_t1 = bound_flag(True)
+kb_t1 = dev._last_call_key
+bf_f = bound_flag(False)
+kb_f = dev._last_call_key
+bf_t2 = bound_flag(True)
+kb_t2 = dev._last_call_key
+assert kb_t1 != kb_f and kb_t1 == kb_t2
+np.testing.assert_allclose(np.asarray(bf_t1), np.asarray(branched_cpu(x, True)), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(bf_f), np.asarray(branched_cpu(x, False)), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(bf_t2), np.asarray(branched_cpu(x, True)), rtol=1e-5, atol=1e-5)
+
+bound_scale = stepped.bind(x, 2, np.float32(1.5), varying=("scale",))
+bound_scale(np.float32(1.5))
+kbs_1 = dev._last_call_key
+bound_scale(np.float32(0.5))
+kbs_2 = dev._last_call_key
+assert kbs_1 == kbs_2, "BoundPins with varying non-control scalar must keep identical call_key"
+
+# 4. Truly memory-dependent If-branch and While loop MUST stay graph_safe=False
+x_pos = x.copy()
+x_pos[0] = np.float32(1.0)
+x_neg = x.copy()
+x_neg[0] = np.float32(-1.0)
+np.testing.assert_allclose(np.asarray(mem_branched(x_pos)), np.asarray(mem_branched_cpu(x_pos)), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(mem_branched(x_neg)), np.asarray(mem_branched_cpu(x_neg)), rtol=1e-5, atol=1e-5)
+assert mem_branched.specializations[0].module.graph_safe is False, "memory-dependent if-branch must NOT be graph_safe"
+assert while_looped.specialize(x, 3).module.graph_safe is False, "while loop with dev effects must NOT be graph_safe"
+
+# 5. nanoGPT functional loss & value_and_grad must have graph_safe=True
+params = ngf.init_params(32, 32, 32, 2, rng)
+tokens = rng.integers(0, 32, size=(4, 32), dtype=np.int64)
+targets = rng.integers(0, 32, size=(4, 32), dtype=np.int64)
+idx = np.arange(32)
+mask = idx[:, None] >= idx[None, :]
+with par.options(backend="cuda", tensor_cores=True, device_threshold=1):
+  assert par.jit(ngf.loss, backend="cuda").specialize(params, tokens, targets, mask).module.graph_safe is True
+  @par.jit(backend="cuda")
+  def ngf_vg(p, tok, tgt, msk):
+    return ngf.loss_and_grad(p, tok, tgt, msk)
+  assert ngf_vg.specialize(params, tokens, targets, mask).module.graph_safe is True
+
 print("BRANCH_OK")
 """
   script = tmp_path / "sim_branch.py"
@@ -2482,3 +2603,328 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
   assert par_sat_s2 == 2
   par_sat_s3 = run_sat_check()  # Step 3: replay preserves count
   assert par_sat_s3 == 2 and len(graph_launches) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_cuda_graph_dag_transitive_reduction():
+  """Verify Issue #239 transitive reduction in pk_cu_compute_graph_deps:
+  1. A 190-node sequential wavefront chain on the same buffer emits 189 total edges
+     (1 direct dep per node) instead of 190 * 189 / 2 = 17,955 redundant edges.
+  2. A parallel 8-branch + join + 5-step sequential tail emits exact minimal edges:
+     0 deps for each parallel branch, 8 deps for the join, and 1 dep per tail step.
+  """
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_uint64),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class Ctx1(ctypes.Structure):
+    _fields_ = [("b0", ctypes.c_void_p)]
+
+  class Ctx2(ctypes.Structure):
+    _fields_ = [("b0", ctypes.c_void_p), ("b1", ctypes.c_void_p)]
+
+  class Ctx9(ctypes.Structure):
+    _fields_ = [(f"b{i}", ctypes.c_void_p) for i in range(9)]
+
+  class KernelNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("func", ctypes.c_void_p),
+      ("gridDimX", ctypes.c_uint32),
+      ("gridDimY", ctypes.c_uint32),
+      ("gridDimZ", ctypes.c_uint32),
+      ("blockDimX", ctypes.c_uint32),
+      ("blockDimY", ctypes.c_uint32),
+      ("blockDimZ", ctypes.c_uint32),
+      ("sharedMemBytes", ctypes.c_uint32),
+      ("kernelParams", ctypes.POINTER(ctypes.c_void_p)),
+      ("extra", ctypes.c_void_p),
+      ("kern", ctypes.c_void_p),
+      ("ctx", ctypes.c_void_p),
+    ]
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+  dispatch = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(
+    rt.dispatch_address
+  )
+
+  next_dptr = [0x10000000]
+  next_h = [3000]
+  dag_nodes: list[tuple[int, tuple[int, ...]]] = []
+  eager_launches: list[int] = []
+  graph_launches: list[int] = []
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.POINTER(KernelNodeParams),
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(KernelNodeParams))
+  G_SET_M_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  @LAUNCH_T
+  def mock_launch(fn, *_a):
+    eager_launches.append(int(fn))
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, nbytes):
+    dptr = next_dptr[0]
+    next_dptr[0] += ((nbytes + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
+    out_p[0] = dptr
+    return 0
+
+  @FREE_T
+  def mock_free(_d):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(*_a):
+    return 0
+
+  @HTOD_T
+  def mock_htod(*_a):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(*_a):
+    return 0
+
+  @SYNC_T
+  def mock_sync(_s):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_g[0] = h
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(_g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, _g, deps, ndeps, _params):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    dep_list = tuple(int(deps[i]) for i in range(ndeps)) if deps and ndeps > 0 else ()
+    dag_nodes.append((h, dep_list))
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, _g, _deps, _ndeps, _params, _ctx):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, _g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_e[0] = h
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(_e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(e, _s):
+    graph_launches.append(int(e))
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(*_a):
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(*_a):
+    return 0
+
+  @FB_T
+  def mock_fb(*_a):
+    raise AssertionError("unexpected Python fallback in transitive reduction test")
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.pk_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+
+  # desc 0: in-place read/write single buffer (wavefront stencil step)
+  # desc 1: branch (read X -> write Y_i)
+  # desc 2: 8-way join (read Y_0..Y_7 -> write Z)
+  descs = (PkCuKDesc * 3)()
+  descs[0].cu_fn = 0xC000
+  descs[0].is_map = 1
+  descs[0].block_threads = 256
+  descs[0].n_bufs = 1
+  descs[0].buf_offsets[0] = Ctx1.b0.offset
+  descs[0].buf_written[0] = 1
+
+  descs[1].cu_fn = 0xC010
+  descs[1].is_map = 1
+  descs[1].block_threads = 256
+  descs[1].n_bufs = 2
+  descs[1].buf_offsets[0] = Ctx2.b0.offset
+  descs[1].buf_offsets[1] = Ctx2.b1.offset
+  descs[1].buf_written[0] = 0
+  descs[1].buf_written[1] = 1
+
+  descs[2].cu_fn = 0xC020
+  descs[2].is_map = 1
+  descs[2].block_threads = 256
+  descs[2].n_bufs = 9
+  for i in range(9):
+    descs[2].buf_offsets[i] = getattr(Ctx9, f"b{i}").offset
+    descs[2].buf_written[i] = 1 if i == 8 else 0
+
+  # --- Part 1: 190-step wavefront chain on one buffer -> 189 edges (1 dep per node) ---
+  host_wf = (ctypes.c_uint8 * 4096)()
+
+  def run_wavefront_190():
+    dag_nodes.clear()
+    eager_launches.clear()
+    graph_launches.clear()
+    lib.pk_cu_begin_call(
+      0x2391, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 3, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0x2390000000000001, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_wf), 0x40000000, 4096, 0, 0)
+    bwf = Buf(ctypes.addressof(host_wf), 4096, 1, 0)
+    c = Ctx1(ctypes.addressof(bwf))
+    for _ in range(190):
+      assert dispatch(0, ctypes.addressof(c), 1024, 4) == 0
+    out_dirty = (ctypes.c_int32 * 1)()
+    out_inval = (ctypes.c_int32 * 1)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 1, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+  run_wavefront_190()  # Step 1: warm
+  run_wavefront_190()  # Step 2: capture
+  assert len(dag_nodes) == 190
+  assert dag_nodes[0][1] == ()
+  for i in range(1, 190):
+    assert dag_nodes[i][1] == (dag_nodes[i - 1][0],), f"node {i} had redundant deps {dag_nodes[i][1]}"
+  total_edges = sum(len(deps) for _, deps in dag_nodes)
+  assert total_edges == 189, f"expected 189 minimal chain edges, got {total_edges}"
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
+
+  run_wavefront_190()  # Step 3: replay
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
+
+  # --- Part 2: Parallel 8-branch + join + 5-step sequential tail ---
+  host_x = (ctypes.c_uint8 * 4096)()
+  host_ys = [(ctypes.c_uint8 * 4096)() for _ in range(8)]
+  host_z = (ctypes.c_uint8 * 4096)()
+
+  def run_diamond_8():
+    dag_nodes.clear()
+    eager_launches.clear()
+    graph_launches.clear()
+    lib.pk_cu_begin_call(
+      0x2392, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 3, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0x2390000000000002, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_x), 0x50000000, 4096, 0, 0)
+    for b in range(8):
+      lib.pk_cu_add_pinned(ctypes.addressof(host_ys[b]), 0x51000000 + b * 0x10000, 4096, b + 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_z), 0x52000000, 4096, 9, 0)
+
+    bx = Buf(ctypes.addressof(host_x), 4096, 1, 0)
+    bys = [Buf(ctypes.addressof(hy), 4096, 1, 0) for hy in host_ys]
+    bz = Buf(ctypes.addressof(host_z), 4096, 1, 0)
+
+    for by in bys:
+      cb = Ctx2(ctypes.addressof(bx), ctypes.addressof(by))
+      assert dispatch(1, ctypes.addressof(cb), 1024, 4) == 0
+    cj = Ctx9(*[ctypes.addressof(by) for by in bys], ctypes.addressof(bz))
+    assert dispatch(2, ctypes.addressof(cj), 1024, 4) == 0
+    cz = Ctx1(ctypes.addressof(bz))
+    for _ in range(5):
+      assert dispatch(0, ctypes.addressof(cz), 1024, 4) == 0
+
+    out_dirty = (ctypes.c_int32 * 10)()
+    out_inval = (ctypes.c_int32 * 10)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 10, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+  run_diamond_8()  # Step 1: warm
+  run_diamond_8()  # Step 2: capture
+  assert len(dag_nodes) == 14
+  for b in range(8):
+    assert dag_nodes[b][1] == (), f"branch {b} should have 0 deps, got {dag_nodes[b][1]}"
+  branch_handles = {dag_nodes[b][0] for b in range(8)}
+  join_h, join_deps = dag_nodes[8]
+  assert len(join_deps) == 8 and set(join_deps) == branch_handles
+  for t in range(9, 14):
+    assert dag_nodes[t][1] == (dag_nodes[t - 1][0],), f"tail node {t} had redundant deps {dag_nodes[t][1]}"
+  assert sum(len(deps) for _, deps in dag_nodes) == 8 + 5
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
