@@ -349,7 +349,7 @@ def private_workspace(fn, options):
             fields = (res.buf, res.offset, *res.shape, *res.strides) if isinstance(res, ir.ArrayResult) else (res,)
             outside.update(v.uid for e in fields for v in ir.walk_expr(e) if isinstance(v, ir.Var))
           shape_vars = {d.uid for p in fn.params if isinstance(p, ir.ArrayParam) for d in p.shape}
-          tiled = lift_private_storage(s, owner, budget, outside, shape_vars)
+          tiled = lift_private_storage(s, owner, budget, outside, shape_vars, info=info)
         if tiled is not None:
           result.extend(tiled)
           continue

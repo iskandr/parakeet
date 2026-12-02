@@ -4,9 +4,364 @@ from ..ndtypes import BufType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 
+_UNIFORM_SAFE_OPS = frozenset(
+  {
+    "add",
+    "sub",
+    "mul",
+    "min",
+    "max",
+    "select",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "and",
+    "or",
+    "not",
+    "neg",
+    "abs",
+    "bitand",
+    "bitor",
+    "bitxor",
+    "invert",
+    "lshift",
+    "rshift",
+  }
+)
+
 
 class _CannotLift(Exception):
   pass
+
+
+def _uniform_expr(expr, uniform, locals_):
+  """Exact lane-independent expression (no loads, calls, or trapping ops), or None."""
+  if isinstance(expr, ir.Const):
+    return expr
+  if isinstance(expr, ir.Var):
+    if expr.uid in uniform:
+      return uniform[expr.uid]
+    if expr.uid in locals_:
+      return None
+    return expr
+  if isinstance(expr, ir.Cast):
+    arg = _uniform_expr(expr.arg, uniform, locals_)
+    return None if arg is None else ops.cast(arg, expr.type)
+  if isinstance(expr, ir.Prim):
+    if expr.op in _UNIFORM_SAFE_OPS:
+      args = tuple(_uniform_expr(a, uniform, locals_) for a in expr.args)
+      if any(a is None for a in args):
+        return None
+      return ops.prim(expr.op, args, expr.type)
+    if expr.op in ("floordiv", "mod") and len(expr.args) == 2:
+      a, b = expr.args
+      if isinstance(b, ir.Const) and b.value > 0:
+        ua = _uniform_expr(a, uniform, locals_)
+        if ua is not None:
+          return ops.prim(expr.op, (ua, b), expr.type)
+  return None
+
+
+def _is_total_prepass_expr(expr, locals_, pure_vars):
+  """True iff ``expr`` uses only outer/pure vars and total, trap-free scalar ops."""
+  for x in ir.walk_expr(expr):
+    if isinstance(x, ir.Var):
+      if isinstance(x.type, BufType):
+        return False
+      if x.uid in locals_ and x.uid not in pure_vars:
+        return False
+    elif isinstance(x, ir.Prim):
+      if x.op in _UNIFORM_SAFE_OPS:
+        continue
+      if x.op in ("floordiv", "mod") and len(x.args) == 2 and isinstance(x.args[1], ir.Const) and x.args[1].value > 0:
+        continue
+      return False
+    elif isinstance(x, (ir.Const, ir.Cast)):
+      continue
+    else:
+      return False
+  return True
+
+
+def _expr_is_prepass_pure(expr, locals_, pure_vars, is_load_safe):
+  """True iff ``expr`` can be evaluated without side effects in a pre-pass."""
+  for x in ir.walk_expr(expr):
+    if isinstance(x, ir.Var):
+      if x.uid in locals_ and x.uid not in pure_vars:
+        return False
+    elif isinstance(x, ir.Load):
+      if not is_load_safe(x.buf):
+        return False
+    elif isinstance(x, ir.RtCall):
+      if not x.pure:
+        return False
+    elif isinstance(x, ir.Null):
+      return False
+  return True
+
+
+def _expr_vars(expr):
+  return {x.uid for x in ir.walk_expr(expr) if isinstance(x, ir.Var) and not isinstance(x.type, BufType)}
+
+
+def _outer_written_buffers(m, private_uids):
+  written = set()
+  has_unknown_write = False
+  for s in ir.walk_stmts(m.body):
+    if isinstance(s, ir.Store):
+      if s.buf.uid not in private_uids:
+        written.add(s.buf.uid)
+    elif isinstance(s, ir.IndexScatter):
+      for u in s.updates:
+        if u.buf.uid not in private_uids:
+          written.add(u.buf.uid)
+    elif isinstance(s, ir.CallSub):
+      has_unknown_write = True
+  return written, has_unknown_write
+
+
+def _resolve_scalar_def(expr, scalar_defs, var_version):
+  if isinstance(expr, ir.Var) and expr.uid in scalar_defs:
+    val, snap = scalar_defs[expr.uid]
+    if all(var_version.get(uid, 0) == ver for uid, ver in snap.items()):
+      return val
+  return expr
+
+
+def _peel_pos_const_scale(expr, scalar_defs, var_version, depth=6):
+  """Factor out positive integer constant multipliers: ``c * inner`` -> ``(c, inner)``."""
+  scale = 1
+  cur = expr
+  for _ in range(depth):
+    resolved = _resolve_scalar_def(cur, scalar_defs, var_version)
+    if isinstance(resolved, ir.Prim) and resolved.op == "mul" and len(resolved.args) == 2:
+      a, b = resolved.args
+      if isinstance(a, ir.Const) and a.type.is_int and a.value > 0:
+        if resolved is cur or isinstance(b, (ir.Var, ir.Const)):
+          scale *= int(a.value)
+          cur = b
+          continue
+      if isinstance(b, ir.Const) and b.type.is_int and b.value > 0:
+        if resolved is cur or isinstance(a, (ir.Var, ir.Const)):
+          scale *= int(b.value)
+          cur = a
+          continue
+    break
+  return scale, cur
+
+
+def _expr_key(expr, scalar_defs, var_version, depth=6):
+  """Version-aware structural key for deduplicating identical lane-varying counts."""
+  if isinstance(expr, ir.Const):
+    return ("c", expr.type.name, expr.value)
+  if isinstance(expr, ir.Var):
+    if depth > 0 and expr.uid in scalar_defs:
+      val, snap = scalar_defs[expr.uid]
+      if all(var_version.get(uid, 0) == ver for uid, ver in snap.items()):
+        return _expr_key(val, scalar_defs, var_version, depth - 1)
+    return ("v", expr.uid, var_version.get(expr.uid, 0))
+  if isinstance(expr, ir.Cast):
+    return ("cast", expr.type.name, _expr_key(expr.arg, scalar_defs, var_version, depth - 1))
+  if isinstance(expr, ir.Load):
+    return ("load", expr.buf.uid, _expr_key(expr.index, scalar_defs, var_version, depth - 1))
+  if isinstance(expr, ir.Prim):
+    return ("p", expr.op, expr.type.name, tuple(_expr_key(a, scalar_defs, var_version, depth - 1) for a in expr.args))
+  if isinstance(expr, ir.RtCall):
+    return (
+      "rt",
+      expr.name,
+      expr.type.name,
+      tuple(_expr_key(a, scalar_defs, var_version, depth - 1) for a in expr.args),
+    )
+  return ("other", id(expr))
+
+
+def _prune_shadow(block, live_out, has_live_after):
+  """Backward dead-code pruning for the pre-pass shadow block.
+
+  Keeps all statements contributing to ``live_out`` as well as any ``ir.Check``
+  preceding kept work along the same control path.
+  """
+  live = set(live_out)
+  kept = []
+  active = has_live_after
+  for s in reversed(block):
+    if isinstance(s, ir.Assign):
+      if s.var.uid in live:
+        kept.append(s)
+        live.discard(s.var.uid)
+        live.update(_expr_vars(s.value))
+        active = True
+    elif isinstance(s, ir.Check):
+      if active:
+        kept.append(s)
+        live.update(_expr_vars(s.cond))
+        for a in s.args:
+          live.update(_expr_vars(a))
+    elif isinstance(s, ir.If):
+      p_then, l_then, a_then = _prune_shadow(s.then, live, active)
+      p_else, l_else, a_else = _prune_shadow(s.orelse, live, active)
+      if p_then or p_else:
+        kept.append(ir.If(s.cond, p_then, p_else))
+        live = l_then | l_else | _expr_vars(s.cond)
+        active = True
+      else:
+        active = active or a_then or a_else
+  kept.reverse()
+  return kept, live, active
+
+
+def _build_prepass(m, owner, allocs, static_sizes, uniform_sizes, private, info):
+  """Build a single ``IndexReduce(max)`` pre-pass for lane-varying allocations.
+
+  Returns ``(pre_reduce_or_None, runtime_sizes_dict)``. Allocations whose count
+  cannot be safely computed in a pure pre-pass fall back to ``static_sizes``
+  (raising ``_CannotLift`` if no static bound exists either).
+  """
+  varying_uids = [uid for uid in allocs if uid not in uniform_sizes]
+  if not varying_uids:
+    return None, {}
+
+  local = defined(m.body) | {v.uid: v for v in m.index}
+  outer_written, has_unknown_write = _outer_written_buffers(m, private)
+
+  def is_load_safe(buf):
+    if buf.uid in local or buf.uid in outer_written or has_unknown_write:
+      return False
+    if info is not None:
+      return not info.may_alias({buf.uid}, outer_written)
+    return not outer_written
+
+  slots = []
+  slot_by_key = {}
+  alloc_slot = {}
+  branch_counter = [0]
+
+  def record_alloc(uid, count, path_id, scalar_defs, var_version, out_block):
+    scale, base = _peel_pos_const_scale(count, scalar_defs, var_version)
+    key = (path_id, _expr_key(base, scalar_defs, var_version))
+    if key in slot_by_key:
+      slot_idx = slot_by_key[key]
+    else:
+      slot_idx = len(slots)
+      slot_var = ir.Var("workspace_lane_size", ops.I)
+      slots.append(slot_var)
+      slot_by_key[key] = slot_idx
+      val = base if base.type is ops.I else ops.cast(base, ops.I)
+      out_block.append(ir.Assign(slot_var, ops.imax(slot_var, val)))
+    alloc_slot[uid] = (slot_idx, scale)
+
+  def walk_shadow(block, pure_vars, scalar_defs, var_version, path_id, had_dropped_check):
+    out = []
+
+    def can_eval(expr):
+      if had_dropped_check:
+        return _is_total_prepass_expr(expr, local, pure_vars)
+      return _expr_is_prepass_pure(expr, local, pure_vars, is_load_safe)
+
+    for s in block:
+      if isinstance(s, ir.Assign):
+        if isinstance(s.var.type, BufType):
+          continue
+        ok = can_eval(s.value)
+        snap = {uid: var_version.get(uid, 0) for uid in _expr_vars(s.value)} if ok else None
+        var_version[s.var.uid] = var_version.get(s.var.uid, 0) + 1
+        if ok:
+          out.append(s)
+          pure_vars.add(s.var.uid)
+          scalar_defs[s.var.uid] = (s.value, snap)
+        else:
+          pure_vars.discard(s.var.uid)
+          scalar_defs.pop(s.var.uid, None)
+      elif isinstance(s, ir.Check):
+        if all(can_eval(e) for e in (s.cond, *s.args)):
+          out.append(s)
+        else:
+          had_dropped_check = True
+      elif isinstance(s, ir.Alloc):
+        if s.var.uid in varying_uids and can_eval(s.count):
+          record_alloc(s.var.uid, s.count, path_id, scalar_defs, var_version, out)
+      elif isinstance(s, ir.If):
+        if can_eval(s.cond):
+          bid = branch_counter[0]
+          branch_counter[0] += 1
+          then_pure, else_pure = set(pure_vars), set(pure_vars)
+          then_defs, else_defs = dict(scalar_defs), dict(scalar_defs)
+          then_ver, else_ver = dict(var_version), dict(var_version)
+          then_out, then_drop = walk_shadow(
+            s.then, then_pure, then_defs, then_ver, (*path_id, (bid, 0)), had_dropped_check
+          )
+          else_out, else_drop = walk_shadow(
+            s.orelse, else_pure, else_defs, else_ver, (*path_id, (bid, 1)), had_dropped_check
+          )
+          out.append(ir.If(s.cond, then_out, else_out))
+          assigned = set(defined(s.then)) | set(defined(s.orelse))
+          pure_vars.clear()
+          pure_vars.update(then_pure & else_pure)
+          for uid in assigned:
+            var_version[uid] = max(then_ver.get(uid, 0), else_ver.get(uid, 0)) + 1
+            scalar_defs.pop(uid, None)
+          if then_drop or else_drop:
+            had_dropped_check = True
+        else:
+          for uid in defined([s]):
+            pure_vars.discard(uid)
+            scalar_defs.pop(uid, None)
+            var_version[uid] = var_version.get(uid, 0) + 1
+          if any(isinstance(t, ir.Check) for t in ir.walk_stmts([s])):
+            had_dropped_check = True
+      else:
+        # Loop or nested operator: invalidate loop-modified vars FIRST so any
+        # loop-carried variable is rejected; a varying Alloc inside whose count
+        # is a total pure expression of strictly loop-invariant pre-loop vars
+        # can still be recorded safely before the loop.
+        loop_defs = set(defined([s]))
+        for uid in loop_defs:
+          pure_vars.discard(uid)
+          scalar_defs.pop(uid, None)
+          var_version[uid] = var_version.get(uid, 0) + 1
+        for inner in ir.walk_stmts([s]):
+          if isinstance(inner, ir.Alloc) and inner.var.uid in varying_uids:
+            if _is_total_prepass_expr(inner.count, local, pure_vars):
+              record_alloc(inner.var.uid, inner.count, path_id, scalar_defs, var_version, out)
+        if any(isinstance(t, ir.Check) for t in ir.walk_stmts([s])):
+          had_dropped_check = True
+    return out, had_dropped_check
+
+  shadow, _ = walk_shadow(m.body, {m.index[0].uid}, {}, {}, (), False)
+
+  # Ensure every varying alloc either has a pre-pass slot or a valid static bound.
+  for uid in varying_uids:
+    if uid not in alloc_slot and static_sizes[uid] is None:
+      raise _CannotLift
+
+  if not alloc_slot:
+    return None, {}
+
+  pruned, _, _ = _prune_shadow(shadow, {s.uid for s in slots}, False)
+  pre_stmts = [*(ir.Assign(slot, ops.ZERO) for slot in slots), *pruned]
+  pre_idx = ir.Var("workspace_lane", ops.I)
+  pre_scope = ir.Scope("loop", owner)
+  pre_cl = Cloner({m.index[0].uid: pre_idx}, home=pre_scope)
+  pre_body = pre_cl.block(pre_stmts)
+
+  folds = []
+  max_vars = []
+  for slot in slots:
+    res = ir.Var("workspace_max", ops.I)
+    a, b = ir.Var("a", ops.I), ir.Var("b", ops.I)
+    folds.append(ir.Fold(res, pre_cl.expr(slot), a, b, [], ops.imax(a, b), init=ops.ZERO, op="max"))
+    max_vars.append(res)
+
+  pre_reduce = ir.IndexReduce((m.shape[0],), (pre_idx,), pre_body, folds, pre_scope, owner, parallel=True, loc=m.loc)
+  runtime_sizes = {}
+  for uid, (slot_idx, scale) in alloc_slot.items():
+    mv = max_vars[slot_idx]
+    runtime_sizes[uid] = mv if scale == 1 else ops.imul(ir.Const(scale, ops.I), mv)
+  return pre_reduce, runtime_sizes
 
 
 def _bound(expr, ranges, locals_, shape_vars, upper):
@@ -60,43 +415,63 @@ def _bound(expr, ranges, locals_, shape_vars, upper):
 
 def _layout(m, shape_vars):
   local = defined(m.body) | {v.uid: v for v in m.index}
-  sizes, allocations, aliases = {}, {}, {}
+  static_sizes, uniform_sizes, allocations, aliases = {}, {}, {}, {}
   repeated = set()
 
-  def walk(block, ranges, in_loop=False):
+  def walk(block, ranges, uniform, in_loop=False):
     for s in block:
       if isinstance(s, ir.Assign):
         if isinstance(s.var.type, BufType):
           if not isinstance(s.value, (ir.Var, ir.Null)):
             raise _CannotLift
           aliases.setdefault(s.var.uid, []).append(s.value)
-        elif s.var.type.is_int:
-          ranges[s.var.uid] = tuple(_bound(s.value, ranges, local, shape_vars, up) for up in (False, True))
+        else:
+          if s.var.type.is_int:
+            ranges[s.var.uid] = tuple(_bound(s.value, ranges, local, shape_vars, up) for up in (False, True))
+          u = _uniform_expr(s.value, uniform, local)
+          if u is not None:
+            uniform[s.var.uid] = u
+          else:
+            uniform.pop(s.var.uid, None)
       elif isinstance(s, ir.Alloc):
-        size = _bound(s.count, ranges, local, shape_vars, True)
-        if size is None or s.var.uid in allocations:
+        if s.var.uid in allocations:
           raise _CannotLift
         allocations[s.var.uid] = s.var
-        sizes[s.var.uid] = ops.imax(ops.ZERO, size)
+        u = _uniform_expr(s.count, uniform, local)
+        if u is not None:
+          u_i = u if u.type is ops.I else ops.cast(u, ops.I)
+          uniform_sizes[s.var.uid] = ops.imax(ops.ZERO, u_i)
+        size = _bound(s.count, ranges, local, shape_vars, True)
+        if size is None:
+          static_sizes[s.var.uid] = None
+        else:
+          size_i = size if size.type is ops.I else ops.cast(size, ops.I)
+          static_sizes[s.var.uid] = ops.imax(ops.ZERO, size_i)
         if in_loop:
           repeated.add(s.var.uid)
       branches = ir.sub_blocks(s)
       if isinstance(s, ir.If):
-        paths = [walk(child, ranges.copy(), in_loop) for child in branches]
+        paths = [walk(child, ranges.copy(), uniform.copy(), in_loop) for child in branches]
         for uid in set().union(*(defined(child) for child in branches)):
           bounds = []
           for side, merge in ((0, ops.imin), (1, ops.imax)):
-            a, b = (r.get(uid, (None, None))[side] for r in paths)
+            a, b = (r.get(uid, (None, None))[side] for r, _ in paths)
             bounds.append(None if a is None or b is None else a if ir.same(a, b) else merge(a, b))
           ranges[uid] = tuple(bounds)
+          u_then, u_else = (u_map.get(uid) for _, u_map in paths)
+          if u_then is not None and u_else is not None and ir.same(u_then, u_else):
+            uniform[uid] = u_then
+          else:
+            uniform.pop(uid, None)
       else:
         for child in branches:
           for uid in defined(child):
             ranges.pop(uid, None)
-          walk(child, ranges.copy(), True)
-    return ranges
+            uniform.pop(uid, None)
+          walk(child, ranges.copy(), uniform.copy(), True)
+    return ranges, uniform
 
-  walk(m.body, {})
+  walk(m.body, {}, {})
   private = allocations.keys() | aliases.keys()
   if not allocations or allocations.keys() & aliases.keys():
     raise _CannotLift
@@ -104,7 +479,7 @@ def _layout(m, shape_vars):
   for sources in aliases.values():
     if any(isinstance(v, ir.Var) and (v.uid not in private or v.uid in repeated) for v in sources):
       raise _CannotLift
-  return allocations, sizes, aliases
+  return allocations, static_sizes, uniform_sizes, aliases
 
 
 class _ScratchCloner(Cloner):
@@ -159,12 +534,12 @@ class _ScratchCloner(Cloner):
     return super().stmt(s)
 
 
-def lift_private_storage(m, owner, budget, outside, shape_vars):
+def lift_private_storage(m, owner, budget, outside, shape_vars, info=None):
   """Preserve run-time array swaps as scalar offset assignments within each lane."""
   if len(m.index) != 1:
     return None
   try:
-    allocs, sizes, aliases = _layout(m, shape_vars)
+    allocs, static_sizes, uniform_sizes, aliases = _layout(m, shape_vars)
     private = allocs.keys() | aliases.keys()
     if defined(m.body).keys() & outside:
       return None
@@ -173,16 +548,40 @@ def lift_private_storage(m, owner, budget, outside, shape_vars):
       v.uid not in private for s in ir.walk_stmts(m.body) if isinstance(s, ir.ReleaseScope) for v in s.scope.owned
     ):
       return None
+    pre_reduce, runtime_sizes = _build_prepass(m, owner, allocs, static_sizes, uniform_sizes, private, info)
+    sizes = {}
+    for uid in allocs:
+      if uid in uniform_sizes:
+        sizes[uid] = uniform_sizes[uid]
+      elif uid in runtime_sizes:
+        sizes[uid] = runtime_sizes[uid]
+      elif static_sizes[uid] is not None:
+        sizes[uid] = static_sizes[uid]
+      else:
+        raise _CannotLift
+    preamble = []
+    if pre_reduce is not None:
+      preamble.append(pre_reduce)
     tile, start, extent, lane = (ir.Var(n, ops.I) for n in ("workspace_tile", "origin", "extent", "lane"))
     scope = ir.Scope("loop", owner)
     map_scope = ir.Scope("map", scope)
     totals, buffers, bases = {}, {}, {}
     for uid, var in allocs.items():
       elt = var.type.elt
-      bases[uid] = totals.get(elt, ops.ZERO)
-      totals[elt] = ops.iadd(bases[uid], sizes[uid])
+      base = totals.get(elt, ops.ZERO)
+      if not ir.is_trivial(base):
+        base_var = ir.Var("workspace_base", ops.I)
+        preamble.append(ir.Assign(base_var, base))
+        base = base_var
+      bases[uid] = base
+      totals[elt] = ops.iadd(base, sizes[uid])
       if elt not in buffers:
         buffers[elt] = ir.Var("scratch", BufType(elt))
+    for elt, total in list(totals.items()):
+      if not ir.is_trivial(total):
+        total_var = ir.Var("workspace_stride", ops.I)
+        preamble.append(ir.Assign(total_var, total))
+        totals[elt] = total_var
     for uid in aliases:
       bases[uid] = ir.Var("scratch_offset", ops.I)
     cl = _ScratchCloner({m.index[0].uid: ops.iadd(start, lane)}, map_scope, buffers, bases, extent, lane)
@@ -198,6 +597,6 @@ def lift_private_storage(m, owner, budget, outside, shape_vars):
       (ir.IndexMap((extent,), (lane,), body, map_scope, parallel=True, loc=m.loc), ir.ReleaseScope(scope))
     )
     step = ops.imax(ops.ONE, ops.idiv(ir.Const(budget, ops.I), ops.imax(ops.ONE, footprint)))
-    return [ir.Assign(tile, step), ir.ForRange(start, ops.ZERO, m.shape[0], tile, tile_body, scope)]
+    return [*preamble, ir.Assign(tile, step), ir.ForRange(start, ops.ZERO, m.shape[0], tile, tile_body, scope)]
   except _CannotLift:
     return None
