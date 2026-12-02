@@ -280,11 +280,21 @@ sliding-window attention drops automatically from $O(N^2)$ to $O(N \cdot W)$.
 
 * **Floating-point reassociation:** parallel reductions, rescaled-monoid tiling,
   GVE/reassociation, chunkwise scans, and CUDA atomics assume real-arithmetic
-  associativity (last-ULP differences, matching NumPy pairwise summation and
-  cuBLAS). Opting into `config.tensor_cores = True` uses TF32 on CUDA `sm_80+`.
-* **Exact order where required:** `par.fold` and `argmin`/`argmax` always
-  preserve exact left-to-right tie and NaN order; unproven user reducers run
-  sequentially.
+  associativity. On well-conditioned inputs this yields last-ULP differences
+  matching NumPy pairwise summation and cuBLAS; on **ill-conditioned
+  catastrophic cancellation** (for example summing `[1e308, -1e308, 1.0]`,
+  where `(1e308 + (-1e308)) + 1.0 == 1.0` while `1e308 + ((-1e308) + 1.0) == 0.0`),
+  reassociation can differ by the cancelled magnitude. Arbitrary-weight
+  single-pass rescaled fusion (`w * (|x| / max(|x|))**p`, `w * exp(x - max(x))`)
+  is therefore gated on `fast_math=True` so large weights cannot spuriously
+  overflow before rescaling under default options. Opting into
+  `config.tensor_cores = True` uses TF32 on CUDA `sm_80+`.
+* **Exact order where required:** `argmin`/`argmax` always preserve exact
+  left-to-right tie and NaN order, and unproven user reducers run sequentially.
+  Note that `par.fold` with a proven associative combiner can regroup across
+  threads under `backend="multicore"`; pass `backend="c"` (serial C execution)
+  when strict left-to-right floating-point evaluation order is required on
+  ill-conditioned sums.
 * **Pure parallel bodies:** functions passed to `par.map`/`reduce`/`fold`/`scan`
   must not mutate shared external arrays.
 

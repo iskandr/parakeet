@@ -317,30 +317,31 @@ def test_fusion_two_pass_to_one_pass_monoids():
   w = rng.uniform(0.1, 2.0, size=256).astype(np.float64)
 
   cases = [
-    (lse_2pass, (x,), float(np.logaddexp.reduce(x))),
-    (weighted_lse, (x, w), float(np.max(x) + np.log(np.sum(w * np.exp(x - np.max(x)))))),
-    (softmin_2pass, (x,), float(np.min(x) - np.log(np.sum(np.exp(np.min(x) - x))))),
-    (var_2pass, (x,), float(np.var(x))),
-    (np_var_1d, (x,), float(np.var(x))),
-    (lp_norm_2, (x,), float(np.linalg.norm(x, ord=2))),
-    (lp_norm_3, (x,), float(np.linalg.norm(x, ord=3))),
+    (lse_2pass, (x,), float(np.logaddexp.reduce(x)), False),
+    (weighted_lse, (x, w), float(np.max(x) + np.log(np.sum(w * np.exp(x - np.max(x))))), True),
+    (softmin_2pass, (x,), float(np.min(x) - np.log(np.sum(np.exp(np.min(x) - x)))), False),
+    (var_2pass, (x,), float(np.var(x)), False),
+    (np_var_1d, (x,), float(np.var(x)), False),
+    (lp_norm_2, (x,), float(np.linalg.norm(x, ord=2)), False),
+    (lp_norm_3, (x,), float(np.linalg.norm(x, ord=3)), False),
   ]
 
-  for jfn, args, ref in cases:
-    n_reds, has_carry = _inspect_pass(
-      jfn,
-      args,
-      "sibling fusion",
-      lambda fn: (
-        sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
-        any(f.carries for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce) for f in s.folds),
-      ),
-    )
-    assert n_reds == 1, f"{jfn.fn.__name__} expected 1 fused IndexReduce, got {n_reds}"
-    assert has_carry, f"{jfn.fn.__name__} did not emit coupled Fold+Carry"
-    with par.options(verify=True):
-      got = jfn(*args)
-    np.testing.assert_allclose(got, ref, rtol=1e-9, atol=1e-9)
+  for jfn, args, ref, needs_fast_math in cases:
+    with par.options(fast_math=needs_fast_math):
+      n_reds, has_carry = _inspect_pass(
+        jfn,
+        args,
+        "sibling fusion",
+        lambda fn: (
+          sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+          any(f.carries for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce) for f in s.folds),
+        ),
+      )
+      assert n_reds == 1, f"{jfn.fn.__name__} expected 1 fused IndexReduce, got {n_reds}"
+      assert has_carry, f"{jfn.fn.__name__} did not emit coupled Fold+Carry"
+      with par.options(verify=True, fast_math=needs_fast_math):
+        got = jfn(*args)
+      np.testing.assert_allclose(got, ref, rtol=1e-9, atol=1e-9)
 
 
 def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
@@ -393,23 +394,113 @@ def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
     assert np.isnan(lp_norm_abs(x_inf))
     np.testing.assert_allclose(lp_norm_abs(x_mixed_zero), 3.0, rtol=1e-12)
 
-  # Weighted Lp-norm preserves IEEE NaN from w * 0.0 (w in {nan, inf, -inf}) across scalar & parallel chunks
+  # Singleton [np.nan] must propagate NaN on unweighted Lp, LSE, and softmin (no combine step!)
+  @par.jit
+  def lp_sum_only(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 2)
+
+  @par.jit
+  def exp_sum_only(x):
+    return np.sum(np.exp(x - np.max(x)))
+
+  @par.jit
+  def softmin_sum_only(x):
+    return np.sum(np.exp(np.min(x) - x))
+
+  x_nan1 = np.array([np.nan], dtype=np.float64)
+  with par.options(verify=True):
+    assert np.isnan(lp_sum_only(x_nan1))
+    assert np.isnan(lp_norm_abs(x_nan1))
+    assert np.isnan(exp_sum_only(x_nan1))
+    assert np.isnan(softmin_sum_only(x_nan1))
+
+  # Fractional unweighted Lp (0 < p < 1) must NOT drift on extreme underflow under default fast_math=False
+  @par.jit
+  def frac_lp(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 0.0001)
+
+  x_underflow = np.array([1e-200, 1.0, 1e200], dtype=np.float64)
+  with par.options(verify=True, fast_math=False):
+    n_reds_frac = _inspect_pass(
+      frac_lp,
+      (x_underflow,),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_frac == 2
+    np.testing.assert_allclose(frac_lp(x_underflow), frac_lp.fn(x_underflow), rtol=1e-12, atol=1e-12)
+
+  # Issue #260 regression 1: signed integer square / abs wraparound must NOT be treated as provably nonnegative
+  @par.jit
+  def squared_int(x):
+    a = (x * x).astype(np.float64)
+    return np.sum((a / np.max(a)) ** 2)
+
+  @par.jit
+  def abs_int32(x):
+    a = np.abs(x).astype(np.float64)
+    return np.sum((a / np.max(a)) ** 2)
+
+  i_wrap = np.array([50000, 0, 1], dtype=np.int32)
+  i_min = np.array([np.int32(-2147483648), 0, 1], dtype=np.int32)
+  with par.options(verify=True):
+    n_reds_sqint = _inspect_pass(
+      squared_int,
+      (i_wrap,),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_sqint == 2, "signed int32 x*x wraps negative and must not fuse as nonnegative Lp"
+    np.testing.assert_allclose(squared_int(i_wrap), squared_int.fn(i_wrap), rtol=1e-12, atol=1e-12)
+
+    n_reds_absint = _inspect_pass(
+      abs_int32,
+      (i_min,),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_absint == 2, "signed int32 abs(INT32_MIN) wraps negative and must not fuse as nonnegative Lp"
+    np.testing.assert_allclose(abs_int32(i_min), abs_int32.fn(i_min), rtol=1e-12, atol=1e-12)
+
+  # Issue #260 regression 2: unrestricted weighted Lp must NOT overflow at local max under default fast_math=False
+  x_ovf = np.array([1.0, 1.0, 2.0], dtype=np.float64)
+  w_ovf = np.array([1e308, 1e308, 1.0], dtype=np.float64)
+  with par.options(verify=True, fast_math=False):
+    n_reds_wlp_default = _inspect_pass(
+      weighted_lp,
+      (x_ovf, w_ovf),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_wlp_default == 2
+    got_ovf = weighted_lp(x_ovf, w_ovf)
+    ref_ovf = weighted_lp.fn(x_ovf, w_ovf)
+    assert np.isfinite(got_ovf)
+    np.testing.assert_allclose(got_ovf, ref_ovf, rtol=1e-12)
+
+  # Weighted Lp-norm: fuses to 1 pass under fast_math=True on finite inputs, and under default
+  # fast_math=False preserves IEEE NaN from w * 0.0 (w in {nan, inf, -inf}) across scalar & parallel chunks.
   x_z1 = np.array([0.0, 1.0], dtype=np.float64)
   w_fin = np.array([3.5, 2.0], dtype=np.float64)
-  n_reds_wlp = _inspect_pass(
-    weighted_lp,
-    (x_z1, w_fin),
-    "sibling fusion",
-    lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
-  )
-  assert n_reds_wlp == 1
-
   rng = np.random.default_rng(2026)
   x_long_z = np.concatenate([np.zeros(1024, dtype=np.float64), rng.uniform(0.5, 2.0, size=1024)])
   w_long_fin = rng.uniform(0.5, 2.0, size=2048).astype(np.float64)
   ref_long_fin = float(np.sum(w_long_fin * ((np.abs(x_long_z) / np.max(np.abs(x_long_z))) ** 2)))
 
-  with par.options(verify=True):
+  with par.options(verify=True, fast_math=True):
+    n_reds_wlp = _inspect_pass(
+      weighted_lp,
+      (x_z1, w_fin),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_wlp == 1
+    np.testing.assert_allclose(weighted_lp(x_z1, w_fin), 2.0, rtol=1e-12)
+    np.testing.assert_allclose(weighted_lp(x_long_z, w_long_fin), ref_long_fin, rtol=1e-10, atol=1e-10)
+
+  with par.options(verify=True, fast_math=False):
     np.testing.assert_allclose(weighted_lp(x_z1, w_fin), 2.0, rtol=1e-12)
     np.testing.assert_allclose(weighted_lp(x_long_z, w_long_fin), ref_long_fin, rtol=1e-10, atol=1e-10)
     for bad_w in (np.nan, np.inf, -np.inf):
@@ -452,16 +543,25 @@ def test_fusion_lse_and_softmin_masked_inf_scalar_and_parallel():
   ref_wlse_long = float(m_ref_long + np.log(np.sum(w_long * np.exp(x_long_masked - m_ref_long))))
   ref_ulse_long = float(m_ref_long + np.log(np.sum(np.exp(x_long_masked - m_ref_long))))
 
-  with par.options(verify=True):
-    # Scalar small inputs
+  # Weighted LSE under default fast_math=False (exact IEEE masked -inf & large-weight overflow safety)
+  with par.options(verify=True, fast_math=False):
     np.testing.assert_allclose(weighted_lse(x_masked, w_small), 0.0, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(unweighted_lse(x_masked), 0.0, rtol=1e-12, atol=1e-12)
     assert np.isnan(weighted_lse(x_all_neginf, w_small))
-    assert np.isnan(unweighted_lse(x_all_neginf))
-    # Parallel chunked inputs
     np.testing.assert_allclose(weighted_lse(x_long_masked, w_long), ref_wlse_long, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(unweighted_lse(x_long_masked), ref_ulse_long, rtol=1e-10, atol=1e-10)
     assert np.isnan(weighted_lse(x_long_all_neginf, w_long))
+
+    x_wlse_ovf = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    w_wlse_ovf = np.array([1e308, 1e308, 1.0], dtype=np.float64)
+    got_wlse_ovf = weighted_lse(x_wlse_ovf, w_wlse_ovf)
+    ref_wlse_ovf = float(np.max(x_wlse_ovf) + np.log(np.sum(w_wlse_ovf * np.exp(x_wlse_ovf - np.max(x_wlse_ovf)))))
+    assert np.isfinite(got_wlse_ovf)
+    np.testing.assert_allclose(got_wlse_ovf, ref_wlse_ovf, rtol=1e-12)
+
+  with par.options(verify=True):
+    # Unweighted LSE (always fused)
+    np.testing.assert_allclose(unweighted_lse(x_masked), 0.0, rtol=1e-12, atol=1e-12)
+    assert np.isnan(unweighted_lse(x_all_neginf))
+    np.testing.assert_allclose(unweighted_lse(x_long_masked), ref_ulse_long, rtol=1e-10, atol=1e-10)
     assert np.isnan(unweighted_lse(x_long_all_neginf))
     # Softmin dual with +inf masked prefix (scalar & parallel)
     x_posinf_masked = np.array([np.inf, np.inf, 0.0], dtype=np.float64)
@@ -903,3 +1003,150 @@ def test_memory_budget_rejects_partial_coupled_state():
   with par.options(vram_budget_bytes=8192):
     with pytest.raises(MemoryError, match=r"vram_budget_bytes="):
       welford_mean_only(x)
+
+
+def test_reassociate_hoist_preserves_aliases_filter_and_callsub():
+  """_hoist_preserves_deps must respect BufferInfo aliases (Store(source)->Load(alias)),
+  IndexFilter.out definitions, and CallSub.outs definitions (PR #261 review regressions)."""
+  import copy
+
+  from parakeet.backends.c import CModule
+  from parakeet.ndtypes import Bool, BufType, Int64
+  from parakeet.syntax import ops
+  from parakeet.transforms import lowering, reassociate
+  from parakeet.transforms.verify import verify
+
+  @par.jit
+  def _mla_base(q, c_kv, w_uk, w_uv):
+    k = c_kv @ w_uk
+    v = c_kv @ w_uv
+    s = q @ k.T
+    m = np.max(s, axis=-1, keepdims=True)
+    e = np.exp(s - m)
+    p = e / np.sum(e, axis=-1, keepdims=True)
+    return p @ v
+
+  rng = np.random.default_rng(261)
+  q = rng.standard_normal((2, 16)).astype(np.float64)
+  c_kv = rng.standard_normal((64, 4)).astype(np.float64)
+  w_uk = rng.standard_normal((4, 16)).astype(np.float64)
+  w_uv = rng.standard_normal((4, 16)).astype(np.float64)
+
+  # Capture verified IR right before contraction reassociation
+  captured: list[ir.Function] = []
+
+  def _trace(stage, fn_ir):
+    if stage == "shared-factor tiling" or stage == "before passes":
+      pass
+    if stage == "algebraic graph rewrites":
+      captured.append(copy.deepcopy(fn_ir))
+
+  with par.options(blas=False, verify=True):
+    _mla_base.trace_passes(q, c_kv, w_uk, w_uv, _trace=_trace)
+  assert captured, "failed to capture pre-reassociation MLA IR"
+  base_fn = captured[-1]
+
+  # Locate insertion slot strictly between MLA producer k = c_kv @ w_uk and score s = q @ k.T
+  map_positions = [i for i, st in enumerate(base_fn.body) if isinstance(st, ir.IndexMap)]
+  assert len(map_positions) >= 6
+  ins_pos = map_positions[-6] + 1
+
+  opts = type("Opts", (), {"fusion": True, "tiling": True, "target": None})()
+
+  # --- Case 1: Aliased buffer Store(source, 0, 1) -> Load(alias, 0) compiled & executed ---
+  def _build_aliased_fn():
+    fn = copy.deepcopy(base_fn)
+    src = ir.Var("src_alias", BufType(Int64))
+    alias = ir.Var("alias_buf", BufType(Int64))
+    item = ir.Var("item_val", Int64)
+    z0 = ir.Const(0, Int64)
+    c1 = ir.Const(1, Int64)
+    # Allocate & zero-initialize before the candidate span; mutate & read via alias inside span
+    pre = [ir.Alloc(src, c1), ir.Store(src, z0, z0), ir.Assign(alias, src)]
+    mid = [ir.Store(src, z0, c1), ir.Assign(item, ir.Load(alias, z0))]
+    fn.scope.owned.append(src)
+    fn.body = [*pre, *fn.body[:ins_pos], *mid, *fn.body[ins_pos:], ir.Release(src)]
+    fn.results = [*fn.results, item]
+    verify(fn, "aliased test input")
+    return fn
+
+  fn_off = _build_aliased_fn()
+  fn_on = _build_aliased_fn()
+  reassociate.reassociate_contractions(fn_on, opts)
+  verify(fn_on, "after reassociation (aliased)")
+
+  # Lower & compile both with CModule and execute to compare scalar result (must both be 1)
+  def _exec_item(fn_ir):
+    import ctypes
+
+    lowering.lower(fn_ir, target=None, tiling=False)
+    verify(fn_ir, "after lowering")
+    backend = par.api.get_backend("c")
+    mod = CModule(fn_ir, None)
+    arrs = [q, c_kv, w_uk, w_uv]
+    ia = list(backend.header())
+    for a in arrs:
+      ia += [a.ctypes.data, a.nbytes, 0, *a.shape]
+    ia_arr = (ctypes.c_int64 * max(len(ia), mod.n_ia))(*ia)
+    fa_arr = (ctypes.c_double * max(1, mod.n_fa))()
+    out_i = (ctypes.c_int64 * mod.n_io)()
+    out_f = (ctypes.c_double * mod.n_fo)()
+    eo = (ctypes.c_int64 * 5)()
+    rc = mod.entry(ia_arr, fa_arr, out_i, out_f, eo)
+    assert rc == 0, f"compiled call failed with rc={rc}, eo={list(eo)}"
+    val = int(out_i[mod.n_io - 1])
+    if out_i[0]:
+      mod.decref(ctypes.c_void_p(out_i[0]))
+    return val
+
+  res_off = _exec_item(fn_off)
+  res_on = _exec_item(fn_on)
+  assert res_off == 1 and res_on == 1, f"aliased store/load drifted: off={res_off}, on={res_on}"
+
+  # --- Case 2: Intervening IndexFilter with consumer reading only filter.out ---
+  fn_filt = copy.deepcopy(base_fn)
+  f_idx = ir.Var("fi", Int64)
+  f_out = ir.Var("selected", BufType(Int64))
+  f_cnt = ir.Var("sel_cnt", Int64)
+  f_item = ir.Var("f_item", Int64)
+  z0 = ir.Const(0, Int64)
+  c1 = ir.Const(1, Int64)
+  flt = ir.IndexFilter(
+    n=c1,
+    index=f_idx,
+    body=[],
+    keep=ops.cmp("eq", f_idx, z0),
+    out=f_out,
+    count=f_cnt,
+    scope=ir.Scope("loop"),
+  )
+  fn_filt.scope.owned.append(f_out)
+  fn_filt.body = [
+    *fn_filt.body[:ins_pos],
+    flt,
+    ir.Assign(f_item, ir.Load(f_out, z0)),
+    *fn_filt.body[ins_pos:],
+    ir.Release(f_out),
+  ]
+  fn_filt.results = [*fn_filt.results, f_item]
+  verify(fn_filt, "filter test input")
+  reassociate.reassociate_contractions(fn_filt, opts)
+  verify(fn_filt, "after reassociation (IndexFilter)")
+
+  # --- Case 3: Intervening empty outlined CallSub(0, (), ()) ---
+  fn_sub = copy.deepcopy(base_fn)
+  empty_sub = ir.Function(
+    name="_empty_sub",
+    params=[],
+    body=[],
+    results=[],
+    scope=ir.Scope("function"),
+  )
+  empty_sub._is_subfunction = True
+  fn_sub.subfunctions = [*fn_sub.subfunctions, empty_sub]
+  sub_idx = len(fn_sub.subfunctions) - 1
+  fn_sub.body = [*fn_sub.body[:ins_pos], ir.CallSub(sub_idx, (), ()), *fn_sub.body[ins_pos:]]
+  verify(fn_sub, "CallSub test input")
+  reassociate.reassociate_contractions(fn_sub, opts)
+  verify(fn_sub, "after reassociation (CallSub)")
+  assert Bool is not None

@@ -1880,7 +1880,14 @@ def _pow_expr(u: Expr, p: float, t) -> Expr:
 
 
 def _is_provably_nonneg(expr: Expr, idx_slots: dict[int, int], facts: IndexFacts) -> bool:
-  """Return True iff ``expr`` is provably ``>= 0`` (or NaN) for all inputs."""
+  """Return True iff ``expr`` is provably ``>= 0`` (or NaN) for all inputs.
+
+  Guards against signed two's-complement wraparound (e.g. ``int32(50000) * int32(50000)``
+  or ``abs(INT32_MIN)`` wrapping negative before widening to float).
+  """
+  t = expr.type
+  if getattr(t, "kind", None) == "u" or t is Bool:
+    return True
   if isinstance(expr, Const):
     v = expr.value
     if isinstance(v, bool):
@@ -1890,28 +1897,63 @@ def _is_provably_nonneg(expr: Expr, idx_slots: dict[int, int], facts: IndexFacts
       return not math.isnan(fv) and (fv > 0.0 or (fv == 0.0 and math.copysign(1.0, fv) > 0.0))
     return False
   if isinstance(expr, ir.Cast):
+    # Only propagate nonnegativity into float or unsigned targets; narrowing into a
+    # signed integer can overflow negative.
+    if getattr(t, "kind", None) not in ("f", "u"):
+      return False
     return _is_provably_nonneg(expr.arg, idx_slots, facts)
   if isinstance(expr, ir.Prim):
     op = expr.op
     args = expr.args
-    if op in ("abs", "sqrt", "exp", "exp2") and len(args) == 1:
-      return True
+    nonwrapping = getattr(t, "kind", None) in ("f", "u")
+    if op in ("sqrt", "exp", "exp2") and len(args) == 1:
+      return nonwrapping
+    if op == "abs" and len(args) == 1:
+      # Signed int abs(INT_MIN) wraps negative in two's complement.
+      return nonwrapping and getattr(args[0].type, "kind", None) in ("f", "u")
     if op == "mul" and len(args) == 2:
+      if not nonwrapping:
+        return False
       if _alpha_expr_key(args[0], idx_slots, facts) == _alpha_expr_key(args[1], idx_slots, facts):
         return True
       return _is_provably_nonneg(args[0], idx_slots, facts) and _is_provably_nonneg(args[1], idx_slots, facts)
     if op == "pow" and len(args) == 2:
+      if not nonwrapping:
+        return False
       if isinstance(args[1], Const) and not isinstance(args[1].value, bool):
         pv = float(args[1].value)
         if math.isfinite(pv) and pv == int(pv) and int(pv) % 2 == 0 and pv > 0.0:
           return True
       return _is_provably_nonneg(args[0], idx_slots, facts)
-    if op in ("add", "min") and len(args) == 2:
+    if op == "add" and len(args) == 2:
+      return (
+        nonwrapping
+        and _is_provably_nonneg(args[0], idx_slots, facts)
+        and _is_provably_nonneg(args[1], idx_slots, facts)
+      )
+    if op == "min" and len(args) == 2:
       return _is_provably_nonneg(args[0], idx_slots, facts) and _is_provably_nonneg(args[1], idx_slots, facts)
     if op == "max" and len(args) == 2:
       return _is_provably_nonneg(args[0], idx_slots, facts) or _is_provably_nonneg(args[1], idx_slots, facts)
     if op == "select" and len(args) == 3:
       return _is_provably_nonneg(args[1], idx_slots, facts) and _is_provably_nonneg(args[2], idx_slots, facts)
+  return False
+
+
+def _is_weight_overflow_safe(w_expr: Expr | None, fast_math: bool) -> bool:
+  """Return True iff single-pass weighted rescaled accumulation cannot spuriously
+  overflow before rescaling to the global maximum.
+
+  Unweighted rescaled terms live in ``[0, 1]`` and are safe under default options.
+  Arbitrary runtime weight arrays (e.g. ``[1e308, 1e308, 1.0]``) can overflow a
+  local partial sum before rescaling by the global maximum and therefore require
+  ``fast_math=True`` (unless ``w_expr`` is a constant with ``|w| <= 1``).
+  """
+  if w_expr is None or fast_math:
+    return True
+  if isinstance(w_expr, Const) and not isinstance(w_expr.value, bool):
+    fv = float(w_expr.value)
+    return math.isfinite(fv) and abs(fv) <= 1.0
   return False
 
 
@@ -1932,6 +1974,8 @@ def fuse_two_pass_monoid(
   facts: IndexFacts,
   between: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
   scalar_defs: dict[int, Expr] | None = None,
+  *,
+  fast_math: bool = False,
 ) -> list[ir.Stmt] | None:
   """General 2-pass-to-1-pass rescaled / semidirect monoid fusion certified via
   :mod:`parakeet.transforms.algebraic_properties`.
@@ -1980,7 +2024,12 @@ def fuse_two_pass_monoid(
   # --- Case 1: Exponential rescaled monoid (online LSE, weighted LSE, softmin) ---
   if not between and f1.op in ("max", "min") and f1.init is None:
     w_expr, core = _match_weighted_factor(v2, f1.result.uid)
-    if isinstance(core, ir.Prim) and core.op == "exp" and len(core.args) == 1:
+    if (
+      _is_weight_overflow_safe(w_expr, fast_math)
+      and isinstance(core, ir.Prim)
+      and core.op == "exp"
+      and len(core.args) == 1
+    ):
       sub_e = core.args[0]
       if isinstance(sub_e, ir.Prim) and sub_e.op == "sub" and len(sub_e.args) == 2:
         lhs_s, rhs_s = sub_e.args
@@ -2060,9 +2109,14 @@ def fuse_two_pass_monoid(
               empty=f1.empty,
               carries=[carry],
             )
+            bad_ext = ops.prim(
+              "or",
+              (ops.prim("isinf", (f1.result,), Bool), ops.cmp("ne", f1.result, f1.result)),
+              Bool,
+            )
             nan_fix = Assign(
               f2.result,
-              ops.select(ops.prim("isinf", (f1.result,), Bool), Const(math.nan, t), s_raw),
+              ops.select(bad_ext, Const(math.nan, t), s_raw),
             )
             return [
               IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
@@ -2072,7 +2126,12 @@ def fuse_two_pass_monoid(
   # --- Case 2: Rescaled Lp-norm: m = max(|x|) + s = sum([w *] (|x| / m) ** p) ---
   if not between and f1.op == "max" and f1.init is None:
     w_expr, core = _match_weighted_factor(v2, f1.result.uid)
-    lp_hit = _match_power_of_ratio(core, f1.result.uid)
+    lp_hit = _match_power_of_ratio(core, f1.result.uid) if _is_weight_overflow_safe(w_expr, fast_math) else None
+    if lp_hit is not None:
+      y2, p_val, is_even = lp_hit
+      assert isinstance(p_val, float)
+      if p_val < 1.0 and not fast_math:
+        lp_hit = None
     if lp_hit is not None:
       y2, p_val, is_even = lp_hit
       assert isinstance(p_val, float)
@@ -2128,7 +2187,14 @@ def fuse_two_pass_monoid(
             empty=f1.empty,
             carries=[carry],
           )
-          bad_m = ops.prim("or", (ops.cmp("eq", f1.result, zero_c), ops.prim("isinf", (f1.result,), Bool)), Bool)
+          bad_m = ops.prim(
+            "or",
+            (
+              ops.prim("or", (ops.cmp("eq", f1.result, zero_c), ops.prim("isinf", (f1.result,), Bool)), Bool),
+              ops.cmp("ne", f1.result, f1.result),
+            ),
+            Bool,
+          )
           nan_fix = Assign(f2.result, ops.select(bad_m, Const(math.nan, t), s_raw))
           return [
             IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
@@ -2560,6 +2626,7 @@ def fuse_block(
   max_bufs: int = 20,
   *,
   allow_two_pass: bool = True,
+  fast_math: bool = False,
 ) -> list:
   """Walk ``block`` merging adjacent compatible reductions and maps."""
   facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
@@ -2571,7 +2638,7 @@ def fuse_block(
       if isinstance(s, (IndexMap, IndexReduce)):
         sub_facts.activate_nonempty(s.shape)
       for b in subs:
-        b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs, allow_two_pass=allow_two_pass)
+        b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs, allow_two_pass=allow_two_pass, fast_math=fast_math)
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
@@ -2635,7 +2702,9 @@ def fuse_block(
               for st in (*out, *hoist, *sink_more)
               if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType)
             }
-            fused = fuse_two_pass_monoid(s, nxt, step_facts, between=sink_more, scalar_defs=scalar_ctx)
+            fused = fuse_two_pass_monoid(
+              s, nxt, step_facts, between=sink_more, scalar_defs=scalar_ctx, fast_math=fast_math
+            )
           else:
             fused = None
           if fused is not None:
@@ -3099,7 +3168,9 @@ def fuse_siblings(fn: ir.Function, options) -> None:
   max_bufs = 96 if (target is not None and target.kind == "cuda") else 20
   binfo = BufferInfo.analyze(fn)
   facts = IndexFacts.from_function(fn)
-  fn.body[:] = fuse_block(fn.body, facts, binfo, max_bufs=max_bufs)
+  fn.body[:] = fuse_block(
+    fn.body, facts, binfo, max_bufs=max_bufs, fast_math=bool(getattr(options, "fast_math", False))
+  )
   if target is not None and target.kind == "cuda":
     binfo2 = BufferInfo.analyze(fn)
     facts2 = IndexFacts.from_function(fn)
@@ -3525,7 +3596,14 @@ def fuse_row_pipelines(fn: ir.Function, options) -> None:
     max_bufs = 96 if is_cuda else 20
     binfo = BufferInfo.analyze(fn)
     facts = IndexFacts.from_function(fn)
-    fn.body[:] = fuse_block(fn.body, facts, binfo, max_bufs=max_bufs, allow_two_pass=not is_cuda)
+    fn.body[:] = fuse_block(
+      fn.body,
+      facts,
+      binfo,
+      max_bufs=max_bufs,
+      allow_two_pass=not is_cuda,
+      fast_math=bool(getattr(options, "fast_math", False)),
+    )
 
 
 __all__ = [
