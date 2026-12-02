@@ -36,7 +36,7 @@ from math import prod
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, subst_expr
-from .algebraic_properties import infer_semiring_ir
+from .algebraic_properties import folds_equivalent_ir, infer_semiring_ir
 from .analysis import IndexFacts, is_pure_expr
 from .lowering import row_major_index
 
@@ -349,6 +349,34 @@ def _expr_key(expr: ir.Expr) -> object:
   return ("o", id(expr))
 
 
+def _collapse_invariant_factors(
+  factors: list[ir.Expr],
+  axes: list[Axes],
+  combine: str,
+  elt: ScalarType,
+) -> tuple[list[ir.Expr], list[Axes]]:
+  """Attach 0-axis constant/loop-invariant terms (e.g. ``+ 0.5`` or ``* c``) onto an existing
+  non-empty factor so GVE sees clean hyperedges over the active index axes."""
+  inv_exprs: list[ir.Expr] = []
+  active_f: list[ir.Expr] = []
+  active_a: list[Axes] = []
+  for f, ax in zip(factors, axes, strict=True):
+    if not ax:
+      inv_exprs.append(f)
+    else:
+      active_f.append(f)
+      active_a.append(ax)
+  if not inv_exprs or not active_f:
+    return factors, axes
+  # Attach invariant terms to the smallest-scope active factor so extra scalar ops run as few times as possible
+  best_idx = min(range(len(active_a)), key=lambda i: (len(active_a[i]), i))
+  acc = active_f[best_idx]
+  for inv in inv_exprs:
+    acc = ops.prim(combine, (acc, inv), elt)
+  active_f[best_idx] = acc
+  return active_f, active_a
+
+
 def _group_same_scope_factors(
   factors: list[ir.Expr],
   axes: list[Axes],
@@ -360,6 +388,7 @@ def _group_same_scope_factors(
   Shrinks the hypergraph before DP and prevents redundant temporary buffers
   when several terms live on identical coordinates (e.g. ``f(A[i,j]) * g(B[i,j])``).
   """
+  factors, axes = _collapse_invariant_factors(factors, axes, combine, elt)
   grouped: dict[Axes, list[ir.Expr]] = {}
   order: list[Axes] = []
   for expr, ax in zip(factors, axes, strict=True):
@@ -442,6 +471,11 @@ def _equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, int]):
     for term in terms
   ):
     return None
+  # Collapse 0-axis invariant terms (e.g. `+ 0.5` in shifted_add or `* c` in scaled_mul)
+  # onto an active factor so cross-statement hypergraph lifting sees clean factor arities.
+  axes_by_var = {v.uid: i for i, v in enumerate(m.index + red.index)}
+  raw_axes = [_expr_axes(t, axes_by_var) for t in terms]
+  terms, _ = _collapse_invariant_factors(terms, raw_axes, combine, value.type)
   return m, red, store, combine, terms
 
 
@@ -639,53 +673,265 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
 # ---------------------------------------------------------------------------
 
 
-def _emit_plan(fn, m, red, store, combine, factors, indexes, dims, original):
-  fold = red.folds[0]
+def _clone_fold_spec(
+  fold: ir.Fold,
+  result: ir.Var,
+  val: ir.Expr,
+  init: ir.Expr | None,
+  empty: ir.ErrorInfo | None,
+) -> ir.Fold:
   elt = fold.result.type
+  acc, other = ir.Var("acc", elt), ir.Var("other", elt)
+  cloner = Cloner({fold.a.uid: acc, fold.b.uid: other})
+  comb_block = cloner.block(fold.combine)
+  combined = cloner.expr(fold.combined)
+  return ir.Fold(result, val, acc, other, comb_block, combined, init, fold.op, empty)
+
+
+def _eval_dim_sizes(fn: ir.Function, dims: list[ir.Expr]) -> tuple[int, ...] | None:
+  observed: list[int] = []
+  for extent in dims:
+    if isinstance(extent, ir.Const):
+      observed.append(int(extent.value))
+    elif isinstance(extent, ir.Var) and extent.uid in fn.dim_samples:
+      observed.append(int(fn.dim_samples[extent.uid]))
+    else:
+      return None
+  return tuple(observed)
+
+
+def _original_tree_cost(network: Network, sizes: tuple[int, ...], original: Tree) -> tuple[int, int]:
+  def rec(t: Tree) -> tuple[int, int, int, Axes, int]:
+    if isinstance(t, int):
+      return 1 << t, 0, 0, network.factors[t], network.factor_width(t)
+    lm, lc, lp, la, lw = rec(t[0])
+    rm, rc, rp, ra, rw = rec(t[1])
+    mask = lm | rm
+    keep = network.boundary(mask)
+    out_w = max(lw, rw)
+    step_cost, temp_vol = _step_score(la, ra, keep, lw, rw, out_w, sizes, mask == (1 << len(network.factors)) - 1)
+    return mask, lc + rc + step_cost, max(lp, rp, temp_vol), keep, out_w
+
+  _, c, p, _, _ = rec(original)
+  return c, p
+
+
+def plan_and_emit_unified(
+  fn: ir.Function,
+  out_shape: tuple[ir.Expr, ...],
+  out_index: tuple[ir.Var, ...],
+  red_shape: tuple[ir.Expr, ...],
+  red_index: tuple[ir.Var, ...],
+  fold: ir.Fold,
+  combine: str,
+  factors: list[ir.Expr],
+  original: Tree | None,
+  out_target: ir.Var,
+  loc: object,
+  *,
+  epilogue=None,
+  pre_checks: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+  unary_buf_names: tuple[str, ...] | None = None,
+) -> list[ir.Stmt] | None:
+  """Plan and emit a general distributive contraction network (2+ factors, arbitrary rank,
+  0D scalar or N-D array output, primitive or custom ``fold.combine``).
+
+  Combines:
+  1. **Unary private-axis pre-elimination** (eliminating reduction axes private to one factor,
+     handling 2-tensor marginals such as ``(A @ B).sum(0|1|None)``, ``min_plus.min(1)``,
+     ``bottleneck.min(1)``, ``or_and.any(1)``, etc. as well as multi-tensor networks).
+  2. **Binary GVE DP tree planning** (for 3+ factors, choosing minimum roofline-weighted work +
+     traffic + peak footprint tree).
+  3. **Exact empty-axis & empty-output guards** (preserving ``0 * inf`` / ``(-inf) + (+inf)``
+     and empty-reduction ``ValueError`` semantics).
+  """
+  elt = fold.result.type
+  indexes = list(out_index + red_index)
+  dims = list(out_shape + red_shape)
   axes_by_var = {v.uid: i for i, v in enumerate(indexes)}
   raw_axes = [_expr_axes(term, axes_by_var) for term in factors]
   if original is None:
-    factors, axes = _group_same_scope_factors(factors, raw_axes, combine, elt)
+    factors, axes = _group_same_scope_factors(list(factors), raw_axes, combine, elt)
   else:
-    axes = raw_axes
-  if frozenset().union(*axes) != frozenset(range(len(indexes))):
+    factors = list(factors)
+    axes = list(raw_axes)
+  if not factors or frozenset().union(*axes) != frozenset(range(len(indexes))):
     return None
-  output = tuple(range(len(m.index)))
-  tree = _plan(fn, axes, dims, output, original)
-  if tree is None:
-    return None
-  emitted: list[ir.Stmt] = []
-  network = Network(tuple(axes), frozenset(output))
 
-  def emit(t: Tree):
-    if isinstance(t, int):
-      return 1 << t, factors[t], axes[t], None
-    left_mask, a, ax, a_buf = emit(t[0])
-    right_mask, b, bx, b_buf = emit(t[1])
-    mask = left_mask | right_mask
-    root = t is tree
-    keep = tuple(sorted(network.boundary(mask)))
-    contracted = tuple(sorted((ax | bx).difference(keep)))
-    # On-chip lazy fusion: if an internal node contracts zero axes, inline the
-    # pointwise combination directly into its parent instead of materializing an
-    # outer-product temporary buffer.
-    if not contracted and not root:
-      combined_expr = ops.prim(combine, (a, b), elt)
-      # Note: any child buffers (a_buf, b_buf) remain live until consumed at a materialized ancestor.
-      return mask, combined_expr, frozenset(keep), (a_buf, b_buf)
+  output = tuple(range(len(out_index)))
+  output_set = frozenset(output)
+  sizes = _eval_dim_sizes(fn, dims)
 
+  # Phase A: Check for unary private reduction axes on individual factors
+  unary_plans: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
+  for idx_f, ax in enumerate(axes):
+    other_axes = output_set.union(*(axes[j] for j in range(len(axes)) if j != idx_f))
+    priv = ax - other_axes
+    if priv:
+      keep_e = tuple(sorted(ax - priv))
+      elim_e = tuple(sorted(priv))
+      unary_plans.append((idx_f, keep_e, elim_e))
+
+  phase_a_profitable = False
+  if unary_plans:
+    if sizes is not None and 0 not in sizes:
+      # Compare total work after unary pre-elimination against original work
+      unary_work = sum(prod(sizes[a] for a in axes[e]) for e, _, _ in unary_plans)
+      reduced_axes = list(axes)
+      for e, keep_e, _ in unary_plans:
+        reduced_axes[e] = frozenset(keep_e)
+      rem_union = frozenset().union(*reduced_axes)
+      rem_work = prod(sizes[a] for a in rem_union)
+      if original is not None:
+        orig_net = Network(tuple(axes), output_set)
+        orig_c, _ = _original_tree_cost(orig_net, sizes, original)
+        # Convert unary + rem_work into the same work-scaled metric (traffic-inclusive conservative check)
+        new_work_scaled = (unary_work + rem_work) * _TRAFFIC_DEN
+        # Strict work improvement (or equal work when eliminating a larger intermediate)
+        orig_flat_work = orig_c
+        phase_a_profitable = new_work_scaled < orig_flat_work
+      else:
+        flat_work = prod(sizes)
+        phase_a_profitable = (unary_work + rem_work) < flat_work
+    elif len(factors) == 2:
+      # Symbolic / observed-zero case for 2-factor marginal pushdown (e.g. M=0 empty tests):
+      # asymptotically O(MK + NK) < O(MNK) unless eliminated or remaining axes are constant 1.
+      phase_a_profitable = all(
+        not all(isinstance(dims[a], ir.Const) and int(dims[a].value) == 1 for a in elim_e)
+        for _, _, elim_e in unary_plans
+      )
+
+  core_stmts: list[ir.Stmt] = []
+  unary_temp_bufs: list[ir.Var] = []
+  phase_a_fired = False
+
+  if phase_a_profitable:
+    phase_a_fired = True
+    for e, keep_e, elim_e in unary_plans:
+      keep_shape = tuple(dims[a] for a in keep_e)
+      elim_shape = tuple(dims[a] for a in elim_e)
+      if not keep_e:
+        # Scalar pre-reduction over elim_e
+        e_new = {a: ir.Var("coord", ops.I) for a in elim_e}
+        e_subst = {indexes[a].uid: v for a, v in e_new.items()}
+        u_res = ir.Var("marg_s", elt)
+        u_fold = _clone_fold_spec(fold, u_res, subst_expr(factors[e], e_subst), fold.init, fold.empty)
+        core_stmts.append(
+          ir.IndexReduce(
+            elim_shape,
+            tuple(e_new[a] for a in elim_e),
+            [],
+            [u_fold],
+            ir.Scope("loop", fn.scope),
+            fn.scope,
+            loc=loc,
+          )
+        )
+        factors[e] = u_res
+        axes[e] = frozenset()
+      else:
+        buf_name = unary_buf_names[e] if (unary_buf_names and e < len(unary_buf_names)) else "factor"
+        u_buf = ir.Var(buf_name, BufType(elt))
+        fn.scope.owned.append(u_buf)
+        unary_temp_bufs.append(u_buf)
+        core_stmts.append(ir.Alloc(u_buf, ops.iprod(keep_shape), False))
+        u_scope = ir.Scope("loop", fn.scope)
+        active_e = (*keep_e, *elim_e)
+        e_new = {a: ir.Var("coord", ops.I) for a in active_e}
+        e_subst = {indexes[a].uid: v for a, v in e_new.items()}
+        u_res = ir.Var("fold", elt)
+        u_fold = _clone_fold_spec(fold, u_res, subst_expr(factors[e], e_subst), fold.init, fold.empty)
+        k_indices = tuple(e_new[a] for a in keep_e)
+        core_stmts.append(
+          ir.IndexMap(
+            keep_shape,
+            k_indices,
+            [
+              ir.IndexReduce(
+                elim_shape,
+                tuple(e_new[a] for a in elim_e),
+                [],
+                [u_fold],
+                ir.Scope("loop", u_scope),
+                u_scope,
+                loc=loc,
+              ),
+              ir.Store(u_buf, row_major_index(k_indices, keep_shape), u_res),
+              ir.ReleaseScope(u_scope),
+            ],
+            u_scope,
+            loc=loc,
+          )
+        )
+        factors[e] = ir.Load(u_buf, row_major_index(tuple(indexes[a] for a in keep_e), keep_shape))
+        axes[e] = frozenset(keep_e)
+
+  # Empty-axis guard expression for Phase A unary pre-elimination with neutral init:
+  # Using inline `select(any_red_dim_zero, init, val)` on the root store keeps all
+  # IndexMaps top-level in `fn.body` (enabling downstream fusion & monoidal tiling)
+  # while remaining 100% immune to `0.0 * inf = nan` when an eliminated axis is empty.
+  all_red_dims = tuple(dims[i] for i in range(len(out_index), len(indexes)))
+  root_empty_cond: ir.Expr | None = None
+  if phase_a_fired and fold.init is not None:
+    zero_checks = [ops.cmp("eq", d, ops.ZERO) for d in all_red_dims if not (isinstance(d, ir.Const) and d.value > 0)]
+    if zero_checks:
+      root_empty_cond = zero_checks[0]
+      for zc in zero_checks[1:]:
+        root_empty_cond = ops.prim("or", (root_empty_cond, zc), root_empty_cond.type)
+
+  # Helper to emit the final root output (either IndexMap + Store for N-D or top-level IndexReduce/Assign for 0D)
+  def _emit_root_combine(
+    root_expr: ir.Expr,
+    contracted: tuple[int, ...],
+    keep: tuple[int, ...],
+    child_bufs,
+  ) -> None:
+    def _finalize_val(v: ir.Expr) -> ir.Expr:
+      if root_empty_cond is not None and fold.init is not None:
+        v = ops.prim("select", (root_empty_cond, fold.init, v), elt)
+      if epilogue is not None:
+        v = epilogue(v)
+      return v
+
+    if not keep:
+      # 0D scalar output (top-level IndexReduce or direct Assign)
+      if contracted:
+        c_new = {i: ir.Var("coord", ops.I) for i in contracted}
+        c_subst = {indexes[i].uid: v for i, v in c_new.items()}
+        c_val = subst_expr(root_expr, c_subst)
+        need_post = epilogue is not None or root_empty_cond is not None
+        raw_res = ir.Var("tot_raw", elt) if need_post else out_target
+        r_fold = _clone_fold_spec(fold, raw_res, c_val, fold.init, fold.empty)
+        core_stmts.append(
+          ir.IndexReduce(
+            tuple(dims[i] for i in contracted),
+            tuple(c_new[i] for i in contracted),
+            [],
+            [r_fold],
+            ir.Scope("loop", fn.scope),
+            fn.scope,
+            True,
+            loc=loc,
+          )
+        )
+        if need_post:
+          core_stmts.append(ir.Assign(out_target, _finalize_val(raw_res)))
+      else:
+        core_stmts.append(ir.Assign(out_target, _finalize_val(root_expr)))
+      for rbuf in _flatten_bufs(child_bufs):
+        core_stmts.append(ir.Release(rbuf))
+      return
+
+    # N-D array output (IndexMap -> optional IndexReduce -> Store)
     scope = ir.Scope("loop", fn.scope)
     active = (*keep, *contracted)
     new = {i: ir.Var("coord", ops.I) for i in active}
     subst = {indexes[i].uid: v for i, v in new.items()}
-    product = ops.prim(combine, (subst_expr(a, subst), subst_expr(b, subst)), elt)
+    prod_val = subst_expr(root_expr, subst)
     body: list[ir.Stmt] = []
     if contracted:
-      acc, other, result = (ir.Var(n, elt) for n in ("acc", "other", "fold"))
-      cloner = Cloner({fold.a.uid: acc, fold.b.uid: other})
-      comb_block = cloner.block(fold.combine)
-      combined = cloner.expr(fold.combined)
-      step = ir.Fold(result, product, acc, other, comb_block, combined, fold.init, fold.op, fold.empty)
+      result = ir.Var("fold", elt)
+      step = _clone_fold_spec(fold, result, prod_val, fold.init, fold.empty)
       body.append(
         ir.IndexReduce(
           tuple(dims[i] for i in contracted),
@@ -694,24 +940,141 @@ def _emit_plan(fn, m, red, store, combine, factors, indexes, dims, original):
           [step],
           ir.Scope("loop", scope),
           scope,
-          loc=red.loc,
+          loc=loc,
         )
       )
-      product = result
+      prod_val = result
+    prod_val = _finalize_val(prod_val)
     shape = tuple(dims[i] for i in keep)
     indices = tuple(new[i] for i in keep)
-    buf = store.buf if root else ir.Var("factor", BufType(elt))
-    if not root:
-      emitted.append(ir.Alloc(buf, ops.iprod(shape), False))
-      fn.scope.owned.append(buf)
-    body.extend([ir.Store(buf, row_major_index(indices, shape), product), ir.ReleaseScope(scope)])
-    emitted.append(ir.IndexMap(shape, indices, body, scope, loc=m.loc))
-    for release_buf in _flatten_bufs(a_buf, b_buf):
-      emitted.append(ir.Release(release_buf))
-    return mask, ir.Load(buf, row_major_index(tuple(indexes[i] for i in keep), shape)), frozenset(keep), buf
+    body.extend([ir.Store(out_target, row_major_index(indices, shape), prod_val), ir.ReleaseScope(scope)])
+    core_stmts.append(ir.IndexMap(shape, indices, body, scope, loc=loc))
+    for rbuf in _flatten_bufs(child_bufs):
+      core_stmts.append(ir.Release(rbuf))
 
-  emit(tree)
-  return emitted
+  # Phase B: Binary GVE DP for 3+ factors, or direct remaining contraction when Phase A fired
+  # Collapse any newly-empty scalar factors from Phase A onto remaining factors before DP
+  rem_factors, rem_axes = _collapse_invariant_factors(factors, axes, combine, elt)
+
+  tree: Tree | None = None
+  if len(rem_factors) >= 3:
+    tree = _plan(fn, rem_axes, dims, output, None if phase_a_fired else original)
+
+  if tree is not None:
+    network = Network(tuple(rem_axes), output_set)
+
+    def emit(t: Tree):
+      if isinstance(t, int):
+        return 1 << t, rem_factors[t], rem_axes[t], None
+      left_mask, a, ax, a_buf = emit(t[0])
+      right_mask, b, bx, b_buf = emit(t[1])
+      mask = left_mask | right_mask
+      root = t is tree
+      keep = tuple(sorted(network.boundary(mask)))
+      contracted = tuple(sorted((ax | bx).difference(keep)))
+      if not contracted and not root:
+        combined_expr = ops.prim(combine, (a, b), elt)
+        return mask, combined_expr, frozenset(keep), (a_buf, b_buf)
+      if root:
+        _emit_root_combine(ops.prim(combine, (a, b), elt), contracted, keep, (a_buf, b_buf))
+        return mask, None, frozenset(keep), None
+
+      scope = ir.Scope("loop", fn.scope)
+      active = (*keep, *contracted)
+      new = {i: ir.Var("coord", ops.I) for i in active}
+      subst = {indexes[i].uid: v for i, v in new.items()}
+      product = ops.prim(combine, (subst_expr(a, subst), subst_expr(b, subst)), elt)
+      body: list[ir.Stmt] = []
+      if contracted:
+        result = ir.Var("fold", elt)
+        step = _clone_fold_spec(fold, result, product, fold.init, fold.empty)
+        body.append(
+          ir.IndexReduce(
+            tuple(dims[i] for i in contracted),
+            tuple(new[i] for i in contracted),
+            [],
+            [step],
+            ir.Scope("loop", scope),
+            scope,
+            loc=loc,
+          )
+        )
+        product = result
+      if not keep:
+        # Scalar intermediate (contracted everything, 0 kept axes)
+        s_var = ir.Var("factor_s", elt)
+        if contracted:
+          step_s = _clone_fold_spec(
+            fold, s_var, subst_expr(ops.prim(combine, (a, b), elt), subst), fold.init, fold.empty
+          )
+          core_stmts.append(
+            ir.IndexReduce(
+              tuple(dims[i] for i in contracted),
+              tuple(new[i] for i in contracted),
+              [],
+              [step_s],
+              ir.Scope("loop", fn.scope),
+              fn.scope,
+              loc=loc,
+            )
+          )
+        else:
+          core_stmts.append(ir.Assign(s_var, product))
+        for release_buf in _flatten_bufs(a_buf, b_buf):
+          core_stmts.append(ir.Release(release_buf))
+        return mask, s_var, frozenset(), None
+
+      shape = tuple(dims[i] for i in keep)
+      indices = tuple(new[i] for i in keep)
+      buf = ir.Var("factor", BufType(elt))
+      core_stmts.append(ir.Alloc(buf, ops.iprod(shape), False))
+      fn.scope.owned.append(buf)
+      body.extend([ir.Store(buf, row_major_index(indices, shape), product), ir.ReleaseScope(scope)])
+      core_stmts.append(ir.IndexMap(shape, indices, body, scope, loc=loc))
+      for release_buf in _flatten_bufs(a_buf, b_buf):
+        core_stmts.append(ir.Release(release_buf))
+      return mask, ir.Load(buf, row_major_index(tuple(indexes[i] for i in keep), shape)), frozenset(keep), buf
+
+    emit(tree)
+  elif phase_a_fired:
+    # Emit direct final contraction over remaining reduction axes
+    combined_all = rem_factors[0]
+    for nxt in rem_factors[1:]:
+      combined_all = ops.prim(combine, (combined_all, nxt), elt)
+    rem_red = tuple(sorted(frozenset().union(*rem_axes) - output_set))
+    _emit_root_combine(combined_all, rem_red, output, None)
+  else:
+    return None
+
+  for ubuf in unary_temp_bufs:
+    core_stmts.append(ir.Release(ubuf))
+
+  # Phase C: Empty-output soundness guard (for init=None reductions with ValueError on empty)
+  final_stmts: list[ir.Stmt] = list(pre_checks)
+  if fold.init is None and out_shape and not all(isinstance(d, ir.Const) and d.value > 0 for d in out_shape):
+    # Guard by prod(out_shape) > 0 so an empty output domain never spuriously raises on an empty reduction axis.
+    final_stmts.append(ir.If(ops.cmp("gt", ops.iprod(out_shape), ops.ZERO), core_stmts, []))
+  else:
+    final_stmts.extend(core_stmts)
+  return final_stmts
+
+
+def _emit_plan(fn, m, red, store, combine, factors, indexes, dims, original):
+  fold = red.folds[0]
+  out_rank = len(m.index)
+  return plan_and_emit_unified(
+    fn,
+    tuple(dims[:out_rank]),
+    tuple(indexes[:out_rank]),
+    tuple(dims[out_rank:]),
+    tuple(indexes[out_rank:]),
+    fold,
+    combine,
+    factors,
+    original,
+    store.buf,
+    m.loc,
+  )
 
 
 def _flatten_bufs(*items):
@@ -1055,6 +1418,17 @@ def _reference_counts(fn: ir.Function) -> Counter[int]:
   return uses
 
 
+def _is_pure_region_stmt(s: ir.Stmt) -> bool:
+  """True for effect-free bookkeeping / check statements that may sit inside a contraction region."""
+  if isinstance(s, (ir.Check, ir.Assign, ir.Comment, ir.Incref)):
+    return all(not isinstance(v, (ir.Load, ir.RtCall)) for expr in ir.stmt_exprs(s) for v in ir.walk_expr(expr))
+  if isinstance(s, ir.If) and not s.orelse:
+    if any(isinstance(v, (ir.Load, ir.RtCall)) for v in ir.walk_expr(s.cond)):
+      return False
+    return all(_is_pure_region_stmt(sub) for sub in s.then)
+  return False
+
+
 def _blas_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> None:
   """Recover indexed factors from effect-free regions of the CPU BLAS ABI."""
   replacement: dict[int, list[ir.Stmt]] = {}
@@ -1141,9 +1515,7 @@ def _blas_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> Non
           MatrixView(b, bo, ldb, tb, k, n),
         )
         continue
-    if isinstance(s, (ir.Check, ir.Assign, ir.Comment, ir.Incref)) and all(
-      not isinstance(v, (ir.Load, ir.RtCall)) for expr in ir.stmt_exprs(s) for v in ir.walk_expr(expr)
-    ):
+    if _is_pure_region_stmt(s):
       continue
     flush()
   flush()
@@ -1311,9 +1683,9 @@ def _index_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> No
           if (
             ppos < pos
             and pc == combine
-            and pr.folds[0].op == fold.op
             and len(pt) == 2
             and ps.value.type is fold.result.type
+            and folds_equivalent_ir(pr.folds[0], fold, fold.result.type)[0]
           ):
             coords = _coordinates(term.index, pm.shape, indexes, dims, facts)
             if coords is not None:
@@ -1328,7 +1700,11 @@ def _index_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> No
       if len(terms) == 2:
         original = tuple(visit(term) for term in terms)
         if not consumed:
-          continue
+          if len(red.index) < 2:
+            continue
+          # Single-statement 2-factor multi-axis reduction (e.g. flattened nested reduction):
+          # allow unary private-axis elimination via plan_and_emit_unified!
+          original = None
       else:
         original = None
         factors = list(terms)
@@ -1388,9 +1764,7 @@ def _index_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> No
         and all(isinstance(st, (ir.Store, ir.ReleaseScope)) for st in s.body)
       ):
         continue
-    if isinstance(s, (ir.Check, ir.Assign, ir.Comment, ir.Incref)) and all(
-      not isinstance(v, (ir.Load, ir.RtCall)) for expr in ir.stmt_exprs(s) for v in ir.walk_expr(expr)
-    ):
+    if _is_pure_region_stmt(s):
       continue
     flush()
   flush()

@@ -160,6 +160,17 @@ class SemiringLaw:
 
 
 @dataclass(frozen=True)
+class HomomorphismLaw:
+  """Certified algebraic homomorphism ``f(a ⊕_in b) == f(a) ⊕_out f(b)``."""
+
+  in_op: str
+  out_op: str
+  preserves_identity: bool
+  exactness: Exactness
+  proof_method: str
+
+
+@dataclass(frozen=True)
 class SharedIntermediate:
   """Intermediate buffer or expression shared by multiple sibling output leaves."""
 
@@ -914,6 +925,25 @@ def _sym_mul(a: Any, b: Any) -> Any:
       val = float(x.num.const_val())
       if abs(val - (1.0 / math.log(2.0))) < 1e-7:
         return _LogRat(y.arg, base="2")
+    # Constant scaling over MaxSet/MinSet: c > 0 preserves order, c < 0 flips max <-> min.
+    if isinstance(x, _Rat) and x.is_poly() and x.num.is_const() and isinstance(y, (_MaxSet, _MinSet)):
+      cv = x.num.const_val()
+      if cv == 0:
+        return _RAT_ZERO
+      if cv > 0:
+        cls = _MaxSet if isinstance(y, _MaxSet) else _MinSet
+        return cls.of(*(_sym_mul(x, t) for t in y.terms))
+      cls = _MinSet if isinstance(y, _MaxSet) else _MaxSet
+      return cls.of(*(_sym_mul(x, t) for t in y.terms))
+    if isinstance(y, _Rat) and y.is_poly() and y.num.is_const() and isinstance(x, (_MaxSet, _MinSet)):
+      cv = y.num.const_val()
+      if cv == 0:
+        return _RAT_ZERO
+      if cv > 0:
+        cls = _MaxSet if isinstance(x, _MaxSet) else _MinSet
+        return cls.of(*(_sym_mul(t, y) for t in x.terms))
+      cls = _MinSet if isinstance(x, _MaxSet) else _MaxSet
+      return cls.of(*(_sym_mul(t, y) for t in x.terms))
     return _as_rat(x) * _as_rat(y)
 
   return _lift_binary(core, a, b)
@@ -938,6 +968,12 @@ def _sym_exp(x: Any, base: str = "e") -> Any:
 def _sym_log(x: Any, base: str = "e") -> Any:
   def core(v: Any) -> Any:
     r = _as_rat(v)
+    if _rat_equal(r, _RAT_ONE):
+      return _RAT_ZERO
+    if r.is_poly() and len(r.num.terms) == 1:
+      (m, c) = next(iter(r.num.terms.items()))
+      if c == 1 and len(m) == 1 and m[0][1] == 1 and isinstance(m[0][0], _ExpAtom) and m[0][0].base == base:
+        return _Rat(_poly_from_key(m[0][0].exponent))
     return _LogRat(r, base)
 
   return _lift_unary(core, x)
@@ -945,7 +981,10 @@ def _sym_log(x: Any, base: str = "e") -> Any:
 
 def _sym_log1p(x: Any) -> Any:
   def core(v: Any) -> Any:
-    return _LogRat(_RAT_ONE + _as_rat(v), "e")
+    r = _as_rat(v)
+    if r.is_zero():
+      return _RAT_ZERO
+    return _LogRat(_RAT_ONE + r, "e")
 
   return _lift_unary(core, x)
 
@@ -1007,6 +1046,8 @@ def _collect_guards(e: Any, bool_vars: set[str], cmp_vars: set[str], zero_guards
   elif isinstance(e, _BoolExpr):
     _collect_bool_vars(e, bool_vars, cmp_vars, zero_guards)
   elif isinstance(e, (_MaxSet, _MinSet)):
+    for name in _extract_order_var_names(e):
+      cmp_vars.add(name)
     for t in e.terms:
       _collect_guards(t, bool_vars, cmp_vars, zero_guards)
   elif isinstance(e, _Rat):
@@ -1172,18 +1213,22 @@ def _simplify_in_world(e: Any, bvals: dict[str, bool], ranks: dict[str, int], no
       return _BOOL_TRUE if v else _BOOL_FALSE
     return e
   if isinstance(e, _MaxSet) and ranks:
-    rs = [(t, _eval_order_rank(t, ranks)) for t in e.terms]
+    sim_terms = [_simplify_in_world(t, bvals, ranks, nonzero_mode) for t in e.terms]
+    rs = [(t, _eval_order_rank(t, ranks)) for t in sim_terms]
     if all(r is not None for _, r in rs):
       best_r = max(r for _, r in rs)  # type: ignore[type-var]
       winners = [t for t, r in rs if r == best_r]
-      # Under a strict winner, collapse to that single variable; on ties, pick canonical min name
+      # Under a strict winner, collapse to that single variable; on ties, pick canonical set
       return winners[0] if len(winners) == 1 else _MaxSet.of(*winners)
+    return _MaxSet.of(*sim_terms)
   if isinstance(e, _MinSet) and ranks:
-    rs = [(t, _eval_order_rank(t, ranks)) for t in e.terms]
+    sim_terms = [_simplify_in_world(t, bvals, ranks, nonzero_mode) for t in e.terms]
+    rs = [(t, _eval_order_rank(t, ranks)) for t in sim_terms]
     if all(r is not None for _, r in rs):
       best_r = min(r for _, r in rs)  # type: ignore[type-var]
       winners = [t for t, r in rs if r == best_r]
       return winners[0] if len(winners) == 1 else _MinSet.of(*winners)
+    return _MinSet.of(*sim_terms)
   return e
 
 
@@ -2141,24 +2186,533 @@ def analyze_combiner_ir(
 
 
 # ---------------------------------------------------------------------------
-# Semiring inference (both built-in and custom structured folds like logaddexp)
+# General symbolic homomorphism, monoid equivalence & distributivity inference
+# ---------------------------------------------------------------------------
+
+_BITWISE_OPS = frozenset({"bitand", "bitor", "bitxor", "bitnot", "and", "or", "xor", "not"})
+_ORDER_OPS = frozenset({"min", "max", "lt", "le", "gt", "ge"})
+_WRAP_ARITH_OPS = frozenset({"add", "sub", "mul", "neg"})
+
+
+def _sym_var_for_type(name: str, tp: ScalarType) -> Any:
+  return _BoolExpr("var", (name,)) if tp is Bool else _Rat(_Poly.atom(_SymVar(name)))
+
+
+def _sym_const_for_type(val: Any, tp: ScalarType) -> Any:
+  if tp is Bool or isinstance(val, bool):
+    return _BOOL_TRUE if bool(val) else _BOOL_FALSE
+  return _Rat(_Poly.const(val))
+
+
+def _is_lossless_sym_cast(src: ScalarType, dst: ScalarType) -> bool:
+  if src.strong is dst.strong:
+    return True
+  if src is Bool or dst is Bool:
+    return False
+  if src.kind == dst.kind:
+    return dst.bits >= src.bits
+  if src.kind == "u" and dst.kind == "i":
+    return dst.bits > src.bits
+  if src.kind in ("i", "u") and dst.kind == "f":
+    return (dst.bits == 32 and src.bits <= 16) or (dst.bits == 64 and src.bits <= 32)
+  return False
+
+
+def _expr_struct_key(e: ir.Expr) -> object:
+  if isinstance(e, ir.Const):
+    return ("c", e.value, e.type.name)
+  if isinstance(e, ir.Var):
+    return ("v", e.uid)
+  if isinstance(e, ir.Load):
+    return ("l", e.buf.uid if isinstance(e.buf, ir.Var) else id(e.buf), _expr_struct_key(e.index))
+  if isinstance(e, ir.Cast):
+    return ("cast", e.type.name, _expr_struct_key(e.arg))
+  if isinstance(e, ir.Prim):
+    return ("p", e.op, e.type.name, tuple(_expr_struct_key(a) for a in e.args))
+  if isinstance(e, ir.RtCall):
+    return ("rt", e.name, e.type.name, tuple(_expr_struct_key(a) for a in e.args))
+  return ("o", id(e))
+
+
+def _live_slice_block(block: list[ir.Stmt], roots: list[ir.Expr]) -> list[ir.Stmt]:
+  live: set[int] = {v.uid for e in roots for v in ir.walk_expr(e) if isinstance(v, ir.Var)}
+  sliced: list[ir.Stmt] = []
+  for st in reversed(block):
+    defs_in_st = {v.uid for sub in ir.walk_stmts([st]) for v in ir.stmt_defs(sub)}
+    if defs_in_st & live:
+      sliced.append(st)
+      for sub in ir.walk_stmts([st]):
+        for ex in ir.stmt_exprs(sub):
+          for v in ir.walk_expr(ex):
+            if isinstance(v, ir.Var):
+              live.add(v.uid)
+  sliced.reverse()
+  return sliced
+
+
+def _abstract_invariant_exprs(
+  f_expr: ir.Expr,
+  x_var: ir.Var,
+  body_stmts: list[ir.Stmt],
+) -> tuple[list[ir.Stmt], ir.Expr, list[ir.Var]] | None:
+  """Live-slice ``body_stmts`` for ``f_expr`` and abstract loop-invariant loads/free vars
+  into fresh symbolic parameter ``ir.Var``s. Returns ``None`` if impure or data-dependent."""
+  live = _live_slice_block(body_stmts, [f_expr])
+  pure, _ = _block_is_pure_scalar(live)
+  if not pure or not is_pure_expr(f_expr):
+    return None
+
+  local_defs: set[int] = set()
+  dep_uids: set[int] = {x_var.uid}
+
+  def _uses_dep(e: ir.Expr) -> bool:
+    return any(isinstance(v, ir.Var) and v.uid in dep_uids for v in ir.walk_expr(e))
+
+  def _track(stmts: list[ir.Stmt], cond_dep: bool) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        local_defs.add(st.var.uid)
+        if cond_dep or _uses_dep(st.value):
+          dep_uids.add(st.var.uid)
+      elif isinstance(st, ir.If):
+        cdep = cond_dep or _uses_dep(st.cond)
+        _track(st.then, cdep)
+        _track(st.orelse, cdep)
+
+  _track(live, False)
+
+  param_map: dict[object, ir.Var] = {}
+  params: list[ir.Var] = []
+
+  def _get_param(e: ir.Expr) -> ir.Var:
+    key = _expr_struct_key(e)
+    pv = param_map.get(key)
+    if pv is None:
+      pv = ir.Var(f"p_{len(params)}", e.type)
+      param_map[key] = pv
+      params.append(pv)
+    return pv
+
+  def _rewrite_expr(e: ir.Expr) -> ir.Expr:
+    if isinstance(e, ir.Const):
+      return e
+    if isinstance(e, ir.Var):
+      if e.uid == x_var.uid or e.uid in local_defs:
+        return e
+      return _get_param(e)
+    if isinstance(e, ir.Load):
+      if _uses_dep(e.index) or (isinstance(e.buf, ir.Var) and e.buf.uid in dep_uids):
+        raise _SymOverflow
+      return _get_param(e)
+    if isinstance(e, ir.RtCall):
+      if not e.pure or any(_uses_dep(a) for a in e.args):
+        raise _SymOverflow
+      return _get_param(e)
+    if isinstance(e, ir.Cast):
+      if not _is_lossless_sym_cast(e.arg.type, e.type):
+        raise _SymOverflow
+      return ir.Cast(_rewrite_expr(e.arg), e.type)
+    if isinstance(e, ir.Prim):
+      return ir.Prim(e.op, tuple(_rewrite_expr(a) for a in e.args), e.type)
+    raise _SymOverflow
+
+  def _rewrite_block(stmts: list[ir.Stmt]) -> list[ir.Stmt]:
+    out: list[ir.Stmt] = []
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        out.append(ir.Assign(st.var, _rewrite_expr(st.value)))
+      elif isinstance(st, ir.If):
+        out.append(ir.If(_rewrite_expr(st.cond), _rewrite_block(st.then), _rewrite_block(st.orelse)))
+      elif isinstance(st, (ir.Comment, ir.Check)):
+        continue
+      else:
+        raise _SymOverflow
+    return out
+
+  try:
+    abs_stmts = _rewrite_block(live)
+    abs_f = _rewrite_expr(f_expr)
+  except _SymOverflow:
+    return None
+  return abs_stmts, abs_f, params
+
+
+def _collect_block_ops(stmts: list[ir.Stmt], exprs: list[ir.Expr]) -> set[str]:
+  ops_set: set[str] = set()
+  all_e = [e for st in ir.walk_stmts(stmts) for e in ir.stmt_exprs(st)] + list(exprs)
+  for ex in all_e:
+    for node in ir.walk_expr(ex):
+      if isinstance(node, ir.Prim):
+        ops_set.add(node.op)
+  return ops_set
+
+
+def _eval_bitwise_expr_as_bool(e: ir.Expr, env: dict[int, _BoolExpr]) -> _BoolExpr:
+  if isinstance(e, ir.Var):
+    if e.uid not in env:
+      raise _SymOverflow
+    return env[e.uid]
+  if isinstance(e, ir.Const):
+    if isinstance(e.value, bool):
+      return _BOOL_TRUE if e.value else _BOOL_FALSE
+    if isinstance(e.value, int) and e.value in (0, -1):
+      return _BOOL_FALSE if e.value == 0 else _BOOL_TRUE
+    raise _SymOverflow
+  if isinstance(e, ir.Cast):
+    if not _is_lossless_sym_cast(e.arg.type, e.type):
+      raise _SymOverflow
+    return _eval_bitwise_expr_as_bool(e.arg, env)
+  if isinstance(e, ir.Prim):
+    op = e.op
+    if op in ("and", "bitand"):
+      return _bool_and(_eval_bitwise_expr_as_bool(e.args[0], env), _eval_bitwise_expr_as_bool(e.args[1], env))
+    if op in ("or", "bitor"):
+      return _bool_or(_eval_bitwise_expr_as_bool(e.args[0], env), _eval_bitwise_expr_as_bool(e.args[1], env))
+    if op in ("xor", "bitxor"):
+      return _bool_xor(_eval_bitwise_expr_as_bool(e.args[0], env), _eval_bitwise_expr_as_bool(e.args[1], env))
+    if op in ("not", "bitnot"):
+      return _bool_not(_eval_bitwise_expr_as_bool(e.args[0], env))
+  raise _SymOverflow
+
+
+def _eval_bitwise_block_as_bool(
+  block: list[ir.Stmt],
+  env: dict[int, _BoolExpr],
+  out_exprs: list[ir.Expr],
+) -> list[_BoolExpr]:
+  cur = dict(env)
+  for st in block:
+    if isinstance(st, ir.Assign):
+      cur[st.var.uid] = _eval_bitwise_expr_as_bool(st.value, cur)
+    elif isinstance(st, (ir.Comment, ir.Check)):
+      continue
+    else:
+      raise _SymOverflow
+  return [_eval_bitwise_expr_as_bool(e, cur) for e in out_exprs]
+
+
+def _fold_canonical_name(fold: ir.Fold, law: CoupledGroupLaw) -> str:
+  if law.canonical_op and law.canonical_op != "structured":
+    return law.canonical_op
+  if fold.op and fold.op != "structured":
+    return fold.op
+  return "structured"
+
+
+def folds_equivalent_ir(
+  fold_1: ir.Fold,
+  fold_2: ir.Fold,
+  elt: ScalarType,
+) -> tuple[bool, CoupledGroupLaw | None]:
+  """Prove whether two scalar folds define mathematically equivalent commutative monoids."""
+  if fold_1.carries or fold_2.carries:
+    return False, None
+  if fold_1.result.type is not elt or fold_2.result.type is not elt:
+    return False, None
+
+  laws_1 = analyze_combiner_ir(fold_1.combine, [fold_1.a], [fold_1.b], [fold_1.combined])
+  if len(laws_1) != 1 or not (laws_1[0].associative and laws_1[0].commutative):
+    return False, None
+  law_1 = laws_1[0]
+
+  # Fast path for identical primitive combiners
+  if (
+    not fold_1.combine
+    and not fold_2.combine
+    and fold_1.op is not None
+    and fold_1.op == fold_2.op
+    and fold_1.op in ops.ASSOCIATIVE
+    and law_1.canonical_op == fold_1.op
+  ):
+    laws_2 = analyze_combiner_ir(fold_2.combine, [fold_2.a], [fold_2.b], [fold_2.combined])
+    if len(laws_2) == 1 and laws_2[0].associative and laws_2[0].commutative and laws_2[0].canonical_op == fold_1.op:
+      return True, law_1
+
+  laws_2 = analyze_combiner_ir(fold_2.combine, [fold_2.a], [fold_2.b], [fold_2.combined])
+  if len(laws_2) != 1 or not (laws_2[0].associative and laws_2[0].commutative):
+    return False, None
+
+  try:
+    sa = _sym_var_for_type("a", elt)
+    sb = _sym_var_for_type("b", elt)
+    e1 = _eval_ir_block_sym(fold_1.combine, {fold_1.a.uid: sa, fold_1.b.uid: sb}, [fold_1.combined])[0]
+    e2 = _eval_ir_block_sym(fold_2.combine, {fold_2.a.uid: sa, fold_2.b.uid: sb}, [fold_2.combined])[0]
+    ok, _ = _sym_equiv_all_worlds([e1], [e2])
+    if ok:
+      return True, law_1
+  except _SymOverflow:
+    pass
+  return False, None
+
+
+def infer_homomorphism_ir(
+  f_expr: ir.Expr,
+  x_var: ir.Var,
+  fold_in: ir.Fold,
+  fold_out: ir.Fold,
+  elt_in: ScalarType,
+  elt_out: ScalarType,
+  body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+) -> HomomorphismLaw | None:
+  """Symbolically prove whether ``f(a ⊕_in b) == f(a) ⊕_out f(b)`` for any pure ``f``
+  and any two proven associative folds ``fold_in`` and ``fold_out`` (primitive or custom).
+
+  Extra loop-invariant variables/loads referenced by ``f_expr`` are modeled as
+  free symbolic parameters so distributivity laws such as ``f(y; x) = x * y``,
+  ``f(y; x, c) = x + y + c``, or ``f(y; x) = max(x, y)`` are proved uniformly
+  alongside cross-monoid homomorphisms like ``exp: (+) -> (*)``, ``neg: (min) -> (max)``,
+  ``not: (or) -> (and)``, and ``1 / y: (*) -> (*)``.
+  """
+  if fold_in.carries or fold_out.carries:
+    return None
+
+  in_laws = analyze_combiner_ir(fold_in.combine, [fold_in.a], [fold_in.b], [fold_in.combined])
+  out_laws = analyze_combiner_ir(fold_out.combine, [fold_out.a], [fold_out.b], [fold_out.combined])
+  if len(in_laws) != 1 or not in_laws[0].associative:
+    return None
+  if len(out_laws) != 1 or not out_laws[0].associative:
+    return None
+  in_law, out_law = in_laws[0], out_laws[0]
+
+  prepared = _abstract_invariant_exprs(f_expr, x_var, list(body_stmts))
+  if prepared is None:
+    return None
+  abs_stmts, abs_f, params = prepared
+
+  f_ops = _collect_block_ops(abs_stmts, [abs_f])
+  in_ops = _collect_block_ops(fold_in.combine, [fold_in.combined])
+  out_ops = _collect_block_ops(fold_out.combine, [fold_out.combined])
+
+  # Fixed-width integer wraparound soundness: order ops (min/max) do not distribute over
+  # wrapping integer arithmetic (add/sub/mul/neg) modulo 2^W.
+  if (elt_in.kind in ("i", "u") or elt_out.kind in ("i", "u")) and (
+    ((in_ops | out_ops) & _ORDER_OPS) and (f_ops & _WRAP_ARITH_OPS)
+  ):
+    return None
+
+  proven = False
+  proof_method = "symbolic_homomorphism"
+  used_bitwise = False
+
+  try:
+    sa = _sym_var_for_type("a", elt_in)
+    sb = _sym_var_for_type("b", elt_in)
+    param_sym_env = {pv.uid: _sym_var_for_type(pv.name, pv.type) for pv in params}
+
+    def _eval_f(xv: Any) -> Any:
+      env = dict(param_sym_env)
+      env[x_var.uid] = xv
+      return _eval_ir_block_sym(abs_stmts, env, [abs_f])[0]
+
+    def _eval_in(u: Any, v: Any) -> Any:
+      return _eval_ir_block_sym(fold_in.combine, {fold_in.a.uid: u, fold_in.b.uid: v}, [fold_in.combined])[0]
+
+    def _eval_out(u: Any, v: Any) -> Any:
+      return _eval_ir_block_sym(fold_out.combine, {fold_out.a.uid: u, fold_out.b.uid: v}, [fold_out.combined])[0]
+
+    lhs = _eval_f(_eval_in(sa, sb))
+    rhs = _eval_out(_eval_f(sa), _eval_f(sb))
+    proven, _ = _sym_equiv_all_worlds([lhs], [rhs])
+    if proven:
+      if any(isinstance(x, _LogRat) for x in (lhs, rhs)):
+        proof_method = "symbolic_homomorphism(logexp_canon)"
+      elif any(isinstance(x, (_Piecewise, _MaxSet, _MinSet, _BoolExpr)) for x in (lhs, rhs)):
+        proof_method = "symbolic_homomorphism(piecewise_canon)"
+      else:
+        proof_method = "symbolic_homomorphism(rational_canon)"
+  except _SymOverflow:
+    proven = False
+
+  # Bit-slice boolean equivalence for pure bitwise integer expressions (bitand/bitor/bitxor/bitnot)
+  if not proven and elt_in.kind in ("i", "u") and elt_out.kind in ("i", "u"):
+    all_ops = f_ops | in_ops | out_ops
+    if all_ops and all_ops <= _BITWISE_OPS:
+      try:
+        ba = _BoolExpr("var", ("a",))
+        bb = _BoolExpr("var", ("b",))
+        p_benv = {pv.uid: _BoolExpr("var", (pv.name,)) for pv in params}
+
+        def _eval_fb(xv: _BoolExpr) -> _BoolExpr:
+          env = dict(p_benv)
+          env[x_var.uid] = xv
+          return _eval_bitwise_block_as_bool(abs_stmts, env, [abs_f])[0]
+
+        in_b = _eval_bitwise_block_as_bool(fold_in.combine, {fold_in.a.uid: ba, fold_in.b.uid: bb}, [fold_in.combined])[
+          0
+        ]
+        lhs_b = _eval_fb(in_b)
+        rhs_b = _eval_bitwise_block_as_bool(
+          fold_out.combine,
+          {fold_out.a.uid: _eval_fb(ba), fold_out.b.uid: _eval_fb(bb)},
+          [fold_out.combined],
+        )[0]
+        proven, _ = _sym_equiv_all_worlds([lhs_b], [rhs_b])
+        if proven:
+          used_bitwise = True
+          proof_method = "symbolic_homomorphism(bitwise_canon)"
+      except _SymOverflow:
+        proven = False
+
+  if not proven:
+    return None
+
+  # Check identity preservation: f(e_in) == e_out when both monoid identities are known.
+  preserves_identity = False
+  if in_law.identity is not None and out_law.identity is not None:
+    e_in = in_law.identity[0]
+    e_out = out_law.identity[0]
+    in_finite = not (isinstance(e_in, float) and not math.isfinite(e_in))
+    out_finite = not (isinstance(e_out, float) and not math.isfinite(e_out))
+    if used_bitwise:
+      try:
+        p_benv = {pv.uid: _BoolExpr("var", (pv.name,)) for pv in params}
+        env = dict(p_benv)
+        env[x_var.uid] = _BOOL_FALSE if e_in == 0 else _BOOL_TRUE
+        fe_b = _eval_bitwise_block_as_bool(abs_stmts, env, [abs_f])[0]
+        target_b = _BOOL_FALSE if e_out == 0 else _BOOL_TRUE
+        preserves_identity, _ = _sym_equiv_all_worlds([fe_b], [target_b])
+      except _SymOverflow:
+        preserves_identity = False
+    elif in_finite and out_finite:
+      try:
+        param_sym_env = {pv.uid: _sym_var_for_type(pv.name, pv.type) for pv in params}
+        env = dict(param_sym_env)
+        env[x_var.uid] = _sym_const_for_type(e_in, elt_in)
+        fe = _eval_ir_block_sym(abs_stmts, env, [abs_f])[0]
+        preserves_identity, _ = _sym_equiv_all_worlds([fe], [_sym_const_for_type(e_out, elt_out)])
+      except _SymOverflow:
+        preserves_identity = False
+    else:
+      # Non-finite identity (±inf for min/max/logaddexp): probe across positive, negative, and zero finite params
+      sample_sets = (
+        (1.5, 1, True),
+        (-2.5, -2, False),
+        (0.0, 0, True),
+      )
+      ok_all = True
+      try:
+        for fval, ival, bval in sample_sets:
+          c_env: dict[int, Any] = {x_var.uid: e_in}
+          for pv in params:
+            if pv.type is Bool:
+              c_env[pv.uid] = bval
+            elif pv.type.kind == "f":
+              c_env[pv.uid] = fval
+            else:
+              c_env[pv.uid] = ival
+          res = _eval_ir_block_concrete(abs_stmts, c_env, [abs_f])[0]
+          if not _concrete_close(res, e_out):
+            ok_all = False
+            break
+      except Exception:  # noqa: BLE001
+        ok_all = False
+      preserves_identity = ok_all
+
+  # Determine exactness of the homomorphism law
+  exactness = Exactness.join(in_law.exactness, out_law.exactness)
+  if f_ops & {"exp", "exp2", "log", "log2", "log1p"}:
+    exactness = Exactness.join(exactness, Exactness.FP_RESCALED)
+  elif elt_in.kind == "f" or elt_out.kind == "f":
+    if f_ops & {"add", "sub", "mul", "div", "pow"}:
+      exactness = Exactness.join(exactness, Exactness.FP_REASSOC)
+
+  return HomomorphismLaw(
+    in_op=_fold_canonical_name(fold_in, in_law),
+    out_op=_fold_canonical_name(fold_out, out_law),
+    preserves_identity=preserves_identity,
+    exactness=exactness,
+    proof_method=proof_method,
+  )
+
+
+def infer_general_distributivity_ir(
+  fold: ir.Fold,
+  combine_expr: ir.Expr,
+  lhs_var: ir.Var,
+  rhs_var: ir.Var,
+  elt: ScalarType,
+  body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+) -> SemiringLaw | None:
+  """Symbolically prove left and right distributivity of an arbitrary pure binary expression
+  ``combine_expr(lhs_var, rhs_var)`` over any proven commutative monoid ``fold``."""
+  if fold.carries:
+    return None
+  add_laws = analyze_combiner_ir(fold.combine, [fold.a], [fold.b], [fold.combined])
+  if len(add_laws) != 1 or not (add_laws[0].associative and add_laws[0].commutative):
+    return None
+  add_law = add_laws[0]
+
+  left_hom = infer_homomorphism_ir(combine_expr, lhs_var, fold, fold, elt, elt, body_stmts=body_stmts)
+  if left_hom is None:
+    return None
+  right_hom = infer_homomorphism_ir(combine_expr, rhs_var, fold, fold, elt, elt, body_stmts=body_stmts)
+  if right_hom is None:
+    return None
+
+  mul_op = "custom"
+  if (
+    not body_stmts
+    and isinstance(combine_expr, ir.Prim)
+    and len(combine_expr.args) == 2
+    and isinstance(combine_expr.args[0], ir.Var)
+    and isinstance(combine_expr.args[1], ir.Var)
+    and {combine_expr.args[0].uid, combine_expr.args[1].uid} == {lhs_var.uid, rhs_var.uid}
+  ):
+    mul_op = combine_expr.op
+
+  add_id = add_law.identity[0] if add_law.identity else None
+  mul_id = _prim_identity(mul_op, elt) if mul_op != "custom" else None
+  annihilator = add_id if (left_hom.preserves_identity and right_hom.preserves_identity) else None
+  exactness = Exactness.join(add_law.exactness, left_hom.exactness, right_hom.exactness)
+  return SemiringLaw(
+    add_op=_fold_canonical_name(fold, add_law),
+    mul_op=mul_op,
+    add_identity=add_id,
+    mul_identity=mul_id,
+    annihilator=annihilator,
+    left_distributive=True,
+    right_distributive=True,
+    exactness=exactness,
+    proof_method=f"symbolic_distributive({add_law.proof_method})",
+  )
+
+
+# ---------------------------------------------------------------------------
+# Semiring inference (both built-in and custom structured folds / combiners)
 # ---------------------------------------------------------------------------
 
 
 def infer_semiring_ir(
   fold: ir.Fold,
-  combine_op: str,
-  elt: ScalarType,
+  combine_op: str | None = None,
+  elt: ScalarType | None = None,
+  *,
+  combine_expr: ir.Expr | None = None,
+  lhs_var: ir.Var | None = None,
+  rhs_var: ir.Var | None = None,
+  body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
 ) -> SemiringLaw | None:
-  """Infer whether ``(fold, combine_op)`` forms a commutative distributive semiring.
+  """Infer whether ``(fold, combine_op)`` or ``(fold, combine_expr)`` forms a commutative
+  distributive semiring.
 
-  Covers all standard primitive semirings as well as user-written / staged
-  scalar folds such as log-space ``(logaddexp, +)`` and ``(logaddexp2, +)``.
+  Accepts either a primitive ``combine_op`` name OR an arbitrary pure binary IR expression
+  ``combine_expr`` with ``(lhs_var, rhs_var)`` (zero hardcoded operator limitations).
   """
   if fold.carries:
     return None
+  if elt is None:
+    elt = fold.result.type
 
-  # 1. Fast path for built-in primitive folds
+  # General expression mode: prove distributivity of an arbitrary pure binary expression
+  if combine_expr is not None:
+    if lhs_var is None or rhs_var is None:
+      return None
+    return infer_general_distributivity_ir(fold, combine_expr, lhs_var, rhs_var, elt, body_stmts=body_stmts)
+
+  if combine_op is None:
+    return None
+
+  # 1. Memoized fast path for built-in primitive (fold.op, combine_op) pairs
   if not fold.combine and fold.op in ops.ASSOCIATIVE:
     law = (fold.op, combine_op)
     if law == ("add", "mul"):
@@ -2242,50 +2796,11 @@ def infer_semiring_ir(
       )
     return None
 
-  # 2. General symbolic semiring proof for custom scalar folds (e.g. logaddexp + add!)
-  if combine_op not in ops.ASSOCIATIVE or combine_op not in ("add", "mul", "min", "max"):
+  # 2. General symbolic distributivity proof for custom folds (zero hardcoded operator lists!)
+  if combine_op not in ops.ASSOCIATIVE:
     return None
-  laws = analyze_combiner_ir(fold.combine, [fold.a], [fold.b], [fold.combined])
-  if len(laws) != 1 or not (laws[0].associative and laws[0].commutative):
-    return None
-  add_law = laws[0]
-
-  # Prove left & right distributivity symbolically: mul(add(a, b), c) == add(mul(a, c), mul(b, c))
-  mul_fn = {"add": _sym_add, "mul": _sym_mul, "min": _sym_min, "max": _sym_max}[combine_op]
-  try:
-    sa = _Rat(_Poly.atom(_SymVar("a")))
-    sb = _Rat(_Poly.atom(_SymVar("b")))
-    sc = _Rat(_Poly.atom(_SymVar("c")))
-
-    def eval_add(x: Any, y: Any) -> Any:
-      return _eval_ir_block_sym(fold.combine, {fold.a.uid: x, fold.b.uid: y}, [fold.combined])[0]
-
-    lhs_l = mul_fn(eval_add(sa, sb), sc)
-    rhs_l = eval_add(mul_fn(sa, sc), mul_fn(sb, sc))
-    left_ok, _ = _sym_equiv_all_worlds([lhs_l], [rhs_l])
-
-    lhs_r = mul_fn(sc, eval_add(sa, sb))
-    rhs_r = eval_add(mul_fn(sc, sa), mul_fn(sc, sb))
-    right_ok, _ = _sym_equiv_all_worlds([lhs_r], [rhs_r])
-  except _SymOverflow:
-    return None
-
-  if not (left_ok and right_ok):
-    return None
-
-  add_id = add_law.identity[0] if add_law.identity else None
-  mul_id = _prim_identity(combine_op, elt)
-  return SemiringLaw(
-    add_op=add_law.canonical_op or "structured",
-    mul_op=combine_op,
-    add_identity=add_id,
-    mul_identity=mul_id,
-    annihilator=add_id,
-    left_distributive=True,
-    right_distributive=True,
-    exactness=Exactness.join(add_law.exactness, Exactness.FP_REASSOC if elt.kind == "f" else Exactness.EXACT),
-    proof_method=f"symbolic_distributive({add_law.proof_method})",
-  )
+  lx, ry = ir.Var("lx", elt), ir.Var("ry", elt)
+  return infer_general_distributivity_ir(fold, ops.prim(combine_op, (lx, ry), elt), lx, ry, elt)
 
 
 # ---------------------------------------------------------------------------

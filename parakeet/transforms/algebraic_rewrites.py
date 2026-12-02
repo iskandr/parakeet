@@ -27,9 +27,24 @@ import numpy as np
 
 from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir, ops
-from ..syntax.clone import subst_expr
+from ..syntax.clone import Cloner, subst_expr
 from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imin, imul, isub
+from .algebraic_properties import (
+  Exactness,
+  analyze_combiner_ir,
+  folds_equivalent_ir,
+  infer_homomorphism_ir,
+  infer_semiring_ir,
+)
 from .analysis import IndexFacts, is_pure_expr
+from .index_network import (
+  _collapse_invariant_factors,
+  _coordinates,
+  _expr_axes,
+  _init_matches_neutral,
+  _terms,
+  plan_and_emit_unified,
+)
 from .lowering import row_major_index
 
 DUAL_MARGINAL_STRIP = 64
@@ -51,7 +66,10 @@ def _inline_local(e: ir.Expr, defs: dict[int, ir.Expr], seen: frozenset[int] = f
   if isinstance(e, ir.Const):
     return e
   if isinstance(e, ir.Cast):
-    return ir.Cast(_inline_local(e.arg, defs, seen), e.type)
+    inner = _inline_local(e.arg, defs, seen)
+    if inner.type.strong is e.type.strong and inner.type.kind in ("i", "u"):
+      return inner
+    return ir.Cast(inner, e.type)
   if isinstance(e, ir.Prim):
     return ir.Prim(e.op, tuple(_inline_local(a, defs, seen) for a in e.args), e.type)
   if isinstance(e, ir.Load):
@@ -192,7 +210,855 @@ def _drop_dead_alloc(fn: ir.Function, buf_uid: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. Cross-statement contraction-marginal & contraction-scan pushdown
+# 1. General cross-monoid homomorphism pushdown, nested-reduce flattening,
+#    and cross-statement multi-tensor GVE pushdown (zero hardcoded operators)
+# ---------------------------------------------------------------------------
+
+
+def _make_prim_fold(op: str, elt: ScalarType) -> ir.Fold:
+  a, b, r = ir.Var("ha", elt), ir.Var("hb", elt), ir.Var("hr", elt)
+  return ir.Fold(r, a, a, b, [], ops.prim(op, (a, b), elt), None, op, None)
+
+
+def _clone_fold_with_value(
+  template: ir.Fold,
+  res: ir.Var,
+  val: ir.Expr,
+  init: ir.Expr | None,
+  empty: ir.ErrorInfo | None,
+) -> ir.Fold:
+  elt = template.result.type
+  a, b = ir.Var("acc", elt), ir.Var("x", elt)
+  cloner = Cloner({template.a.uid: a, template.b.uid: b})
+  return ir.Fold(
+    res, val, a, b, cloner.block(template.combine), cloner.expr(template.combined), init, template.op, empty
+  )
+
+
+def _collect_producer_folds(fn: ir.Function) -> dict[int, ir.Fold]:
+  """Map buffer UID -> single scalar Fold for IndexMap(IndexReduce) producers in ``fn.body``."""
+  out: dict[int, ir.Fold] = {}
+  for s in fn.body:
+    if not isinstance(s, ir.IndexMap) or s.ordered or s.scope.owned:
+      continue
+    stores = [t for t in s.body if isinstance(t, ir.Store)]
+    reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
+    if len(stores) != 1 or len(reds) != 1:
+      continue
+    st, red = stores[0], reds[0]
+    if not isinstance(st.buf, ir.Var) or st.atomic or len(red.folds) != 1 or red.folds[0].carries:
+      continue
+    if st.value is red.folds[0].result:
+      out[st.buf.uid] = red.folds[0]
+  return out
+
+
+def _extract_unary_hom_wrapper(val: ir.Expr) -> tuple[ir.Expr, ir.Var, ir.Expr] | None:
+  """Extract ``(f_expr, y_var, inner_expr)`` from a unary wrapper such as ``-x``, ``not x``,
+  ``exp(x)``, ``exp2(x)``, or ``1.0 / x``."""
+  if isinstance(val, ir.Prim):
+    if len(val.args) == 1 and val.op in ("neg", "not", "exp", "exp2"):
+      arg = val.args[0]
+      if is_pure_expr(arg):
+        y = ir.Var("h_y", arg.type)
+        return ops.prim(val.op, (y,), val.type), y, arg
+    if (
+      val.op == "div"
+      and len(val.args) == 2
+      and isinstance(val.args[0], ir.Const)
+      and not isinstance(val.args[0].value, bool)
+      and val.args[0].value == 1
+      and is_pure_expr(val.args[1])
+    ):
+      arg = val.args[1]
+      y = ir.Var("h_y", arg.type)
+      return ops.prim("div", (val.args[0], y), val.type), y, arg
+  return None
+
+
+def _rewrite_reduce_homomorphism(
+  red: ir.IndexReduce,
+  enclosing_defs: dict[int, ir.Expr],
+  producer_folds: dict[int, ir.Fold],
+  fast_math: bool,
+) -> tuple[ir.IndexReduce, ir.Assign] | None:
+  """If ``red`` computes ``⊕_out f(inner)`` and ``f`` is proven homomorphic from a
+  cheaper/producer-matching monoid ``⊕_in`` to ``⊕_out`` (respecting exactness & empty-axis
+  soundness), rewrite to ``⊕_in inner`` followed by ``res_out = f(res_in)``."""
+  if red.where is not None or red.pre or red.scope.owned or len(red.folds) != 1:
+    return None
+  fold_out = red.folds[0]
+  if fold_out.carries:
+    return None
+
+  # Collect pure defs and any single nested IndexReduce inside red.body
+  local_defs = dict(enclosing_defs)
+  nested_folds: dict[int, ir.Fold] = {}
+  for st in red.body:
+    if isinstance(st, ir.Assign):
+      if not is_pure_expr(st.value):
+        return None
+      local_defs[st.var.uid] = st.value
+    elif isinstance(st, ir.IndexReduce) and len(st.folds) == 1 and not st.folds[0].carries:
+      nested_folds[st.folds[0].result.uid] = st.folds[0]
+    elif not isinstance(st, (ir.Comment, ir.ReleaseScope)):
+      return None
+
+  val = _inline_local(fold_out.value, local_defs)
+  wrapped = _extract_unary_hom_wrapper(val)
+  if wrapped is None:
+    return None
+  f_expr, y_var, inner_expr = wrapped
+  elt_in = inner_expr.type
+  elt_out = fold_out.result.type
+
+  # Build candidate inner monoids: producer-guided first (zero hardcoding!), then exact / fast_math standalone duals
+  candidates: list[tuple[ir.Fold, bool]] = []  # (fold_in, is_producer_guided)
+  if isinstance(inner_expr, ir.Load) and isinstance(inner_expr.buf, ir.Var) and inner_expr.buf.uid in producer_folds:
+    candidates.append((producer_folds[inner_expr.buf.uid], True))
+  elif isinstance(inner_expr, ir.Var) and inner_expr.uid in nested_folds:
+    candidates.append((nested_folds[inner_expr.uid], True))
+
+  # Standalone exact/cost-reducing candidate duals (only ops that strictly reduce per-element work or flip to dual)
+  if isinstance(f_expr, ir.Prim):
+    if f_expr.op in ("exp", "exp2") and fast_math:
+      candidates.append((_make_prim_fold("add", elt_in), False))
+    elif f_expr.op == "neg" and elt_in.kind == "f":
+      for cand_op in ("min", "max"):
+        if fold_out.op != cand_op:
+          candidates.append((_make_prim_fold(cand_op, elt_in), False))
+    elif f_expr.op == "not" and elt_in is Bool:
+      for cand_op in ("or", "and"):
+        if fold_out.op != cand_op:
+          candidates.append((_make_prim_fold(cand_op, elt_in), False))
+
+  out_laws = analyze_combiner_ir(fold_out.combine, [fold_out.a], [fold_out.b], [fold_out.combined])
+  if len(out_laws) != 1 or not out_laws[0].associative:
+    return None
+  out_law = out_laws[0]
+
+  for fold_in, is_prod_guided in candidates:
+    if fold_in.result.type is not elt_in:
+      continue
+    hom = infer_homomorphism_ir(f_expr, y_var, fold_in, fold_out, elt_in, elt_out)
+    if hom is None:
+      continue
+    # Exactness soundness gating:
+    # - Exactness.EXACT (e.g. -min(x) == max(-x), ~any(x) == all(~x)): always sound (IEEE-754 / bool bit-exact)
+    # - Exactness.FP_REASSOC (e.g. -sum(x) == sum(-x)): sound when producer-guided
+    # - Exactness.FP_RESCALED (e.g. prod(exp(x)) == exp(sum(x))): requires fast_math (overflow/underflow differences)
+    if hom.exactness == Exactness.APPROX:
+      continue
+    if hom.exactness == Exactness.FP_RESCALED and not fast_math:
+      continue
+    if hom.exactness == Exactness.FP_REASSOC and not is_prod_guided:
+      continue
+
+    in_laws = analyze_combiner_ir(fold_in.combine, [fold_in.a], [fold_in.b], [fold_in.combined])
+    if len(in_laws) != 1 or not in_laws[0].associative:
+      continue
+    in_law = in_laws[0]
+
+    # Empty-axis / identity soundness
+    if fold_out.init is None:
+      new_init: ir.Expr | None = None
+      new_empty = fold_out.empty
+    else:
+      out_id = out_law.identity[0] if out_law.identity else None
+      if not _init_matches_neutral(fold_out.init, out_id):
+        continue
+      if not hom.preserves_identity or in_law.identity is None:
+        continue
+      new_init = ir.Const(in_law.identity[0], elt_in)
+      new_empty = None
+
+    # Rewrite: reduce inner_expr under fold_in, then apply f_expr once outside the reduction!
+    res_in = ir.Var("hom_red", elt_in)
+    inner_var = ir.Var("hom_x", elt_in)
+    new_body: list[ir.Stmt] = []
+    # Keep nested IndexReduces (if any) and pure assignments needed by inner_expr
+    needed_uids = {v.uid for v in ir.walk_expr(inner_expr) if isinstance(v, ir.Var)}
+    for st in red.body:
+      if isinstance(st, ir.IndexReduce) and st.folds[0].result.uid in needed_uids:
+        new_body.append(st)
+      elif isinstance(st, ir.Comment):
+        new_body.append(st)
+    new_body.append(ir.Assign(inner_var, inner_expr))
+    new_fold = _clone_fold_with_value(fold_in, res_in, inner_var, new_init, new_empty)
+    new_red = ir.IndexReduce(
+      red.shape,
+      red.index,
+      new_body,
+      [new_fold],
+      red.scope,
+      red.home,
+      red.parallel,
+      red.loc,
+      red.pre,
+      red.where,
+      red.schedule,
+    )
+    post_assign = ir.Assign(fold_out.result, subst_expr(f_expr, {y_var.uid: res_in}))
+    return new_red, post_assign
+  return None
+
+
+def _push_homomorphisms(fn: ir.Function, options) -> bool:
+  """Push proven unary homomorphisms out of reductions: ``⊕_out f(x) -> f(⊕_in x)``."""
+  fast_math = bool(getattr(options, "fast_math", False))
+  producer_folds = _collect_producer_folds(fn)
+
+  for idx, s in enumerate(fn.body):
+    if isinstance(s, ir.IndexReduce):
+      res = _rewrite_reduce_homomorphism(s, {}, producer_folds, fast_math)
+      if res is not None:
+        new_red, post_assign = res
+        fn.body[idx : idx + 1] = [new_red, post_assign]
+        return True
+    elif isinstance(s, ir.IndexMap) and not s.ordered and not s.scope.owned:
+      m_defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign) and is_pure_expr(t.value)}
+      for r_idx, sub in enumerate(s.body):
+        if isinstance(sub, ir.IndexReduce):
+          res = _rewrite_reduce_homomorphism(sub, m_defs, producer_folds, fast_math)
+          if res is not None:
+            new_red, post_assign = res
+            s.body[r_idx : r_idx + 1] = [new_red, post_assign]
+            return True
+  return False
+
+
+def _try_flatten_reduce(red: ir.IndexReduce) -> ir.IndexReduce | None:
+  """Flatten a nested ``IndexReduce(⊕_1)`` inside ``IndexReduce(⊕_2)`` when ``⊕_1 ≡ ⊕_2``
+  and the outer body is proven homomorphic/distributive over ``⊕_1``."""
+  if red.where is not None or red.pre or red.scope.owned or len(red.folds) != 1:
+    return None
+  fold_out = red.folds[0]
+  if fold_out.carries:
+    return None
+
+  inner_pos: int | None = None
+  for k, st in enumerate(red.body):
+    if isinstance(st, ir.IndexReduce):
+      if inner_pos is not None:
+        return None
+      inner_pos = k
+    elif isinstance(st, ir.Assign):
+      if not is_pure_expr(st.value):
+        return None
+    elif not isinstance(st, (ir.Comment, ir.ReleaseScope)):
+      return None
+  if inner_pos is None:
+    return None
+
+  inner = red.body[inner_pos]
+  assert isinstance(inner, ir.IndexReduce)
+  if inner.where is not None or inner.pre or inner.scope.owned or len(inner.folds) != 1:
+    return None
+  fold_in = inner.folds[0]
+  if fold_in.carries:
+    return None
+
+  # Rectangular nesting check: inner.shape must not depend on outer reduction indices
+  outer_idx_uids = {v.uid for v in red.index}
+  if any(_expr_uses_uids(d, outer_idx_uids) for d in inner.shape):
+    return None
+
+  elt = fold_out.result.type
+  equiv, monoid_law = folds_equivalent_ir(fold_in, fold_out, elt)
+  if not equiv or monoid_law is None:
+    return None
+
+  # Build outer expression in terms of r_in = fold_in.result
+  r_in = fold_in.result
+  outer_defs = {st.var.uid: st.value for st in red.body if isinstance(st, ir.Assign)}
+  val_out = _inline_local(fold_out.value, outer_defs)
+  if not _expr_uses_uids(val_out, {r_in.uid}):
+    return None
+
+  hom = infer_homomorphism_ir(val_out, r_in, fold_in, fold_out, elt, elt)
+  if hom is None:
+    return None
+
+  # Empty-axis / neutral init soundness:
+  # - Both init is None (both raise ValueError on empty): flattened product shape raises identically.
+  # - Both neutral init and hom.preserves_identity: flattened product shape returns neutral init identically.
+  id_val = monoid_law.identity[0] if monoid_law.identity else None
+  if not (_init_matches_neutral(fold_in.init, id_val) and _init_matches_neutral(fold_out.init, id_val)):
+    return None
+  if (fold_in.init is None) != (fold_out.init is None):
+    return None
+  if fold_in.init is not None and not hom.preserves_identity:
+    return None
+
+  # Flatten inner into outer!
+  new_body: list[ir.Stmt] = []
+  for k, st in enumerate(red.body):
+    if k == inner_pos:
+      for ist in inner.body:
+        if not isinstance(ist, ir.ReleaseScope):
+          new_body.append(ist)
+      new_body.append(ir.Assign(r_in, fold_in.value))
+    else:
+      new_body.append(st)
+
+  return ir.IndexReduce(
+    (*red.shape, *inner.shape),
+    (*red.index, *inner.index),
+    new_body,
+    [fold_out],
+    red.scope,
+    red.home,
+    red.parallel,
+    red.loc,
+    red.pre,
+    red.where,
+    red.schedule,
+  )
+
+
+def _flatten_nested_reduces(fn: ir.Function) -> bool:
+  """Flatten nested distributive ``IndexReduce`` pairs into unified multi-axis hypergraphs."""
+  for idx, s in enumerate(fn.body):
+    if isinstance(s, ir.IndexReduce):
+      flat = _try_flatten_reduce(s)
+      if flat is not None:
+        fn.body[idx] = flat
+        return True
+    elif isinstance(s, ir.IndexMap) and not s.ordered and not s.scope.owned:
+      for r_idx, sub in enumerate(s.body):
+        if isinstance(sub, ir.IndexReduce):
+          flat = _try_flatten_reduce(sub)
+          if flat is not None:
+            s.body[r_idx] = flat
+            return True
+  return False
+
+
+@dataclass
+class _ReductionProducer:
+  stmt_idx: int
+  out_buf: ir.Var
+  shape: tuple[ir.Expr, ...]
+  index: tuple[ir.Var, ...]
+  red_shape: tuple[ir.Expr, ...]
+  red_index: tuple[ir.Var, ...]
+  fold: ir.Fold
+  val_expr: ir.Expr
+  epilogue_expr: ir.Expr | None  # optional pure post-reduction epilogue on fold.result (not yet pushed)
+  loc: object
+
+
+def _match_reduction_producer(
+  stmt_idx: int,
+  s: ir.Stmt,
+  allocated: set[int],
+  facts: IndexFacts,
+) -> _ReductionProducer | None:
+  """Match any rank >= 1 ``S[coords] = ep(⊕_r body(coords, r))`` into a freshly allocated buffer."""
+  if not isinstance(s, ir.IndexMap) or s.ordered or not s.shape or s.scope.owned:
+    return None
+  stores = [t for t in s.body if isinstance(t, ir.Store)]
+  reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
+  if len(stores) != 1 or len(reds) != 1:
+    return None
+  st, red = stores[0], reds[0]
+  if not isinstance(st.buf, ir.Var) or st.buf.uid not in allocated or st.atomic:
+    return None
+  if not red.shape or len(red.folds) != 1 or red.where is not None or red.pre or red.scope.owned:
+    return None
+  fold = red.folds[0]
+  if fold.carries:
+    return None
+  if not facts.same_expr(st.index, row_major_index(s.index, s.shape)):
+    return None
+  red_pos = s.body.index(red)
+  pre_defs: dict[int, ir.Expr] = {}
+  post_defs: dict[int, ir.Expr] = {}
+  for k, t in enumerate(s.body):
+    if isinstance(t, ir.Assign):
+      if t.var.uid in pre_defs or t.var.uid in post_defs or not is_pure_expr(t.value):
+        return None
+      if k < red_pos:
+        pre_defs[t.var.uid] = t.value
+      else:
+        post_defs[t.var.uid] = t.value
+    elif t is not red and t is not st and not isinstance(t, (ir.Comment, ir.ReleaseScope)):
+      return None
+  red_defs = dict(pre_defs)
+  for t in red.body:
+    if isinstance(t, ir.Assign):
+      if t.var.uid in red_defs or not is_pure_expr(t.value):
+        return None
+      red_defs[t.var.uid] = t.value
+    elif not isinstance(t, (ir.Comment, ir.ReleaseScope)):
+      return None
+  val = _inline_local(fold.value, red_defs)
+  if not is_pure_expr(val) or _expr_uses_uids(val, {st.buf.uid}):
+    return None
+
+  # Handle post-reduction epilogue on the producer store:
+  # - Same-monoid homomorphism (e.g. `lse_k(A+B) + w[j,m]`): push inside `val` immediately.
+  # - Otherwise keep as `epilogue_expr` (e.g. `neg(min_k(X+Y))`) so cross-monoid consumers
+  #   like `max_j S[i,j]` can prove `ep: (min)->(max)` and pull `ep` out to the final store!
+  epilogue_expr: ir.Expr | None = None
+  if st.value is not fold.result:
+    ep = _inline_local(st.value, {**pre_defs, **post_defs})
+    if (
+      not is_pure_expr(ep)
+      or not _expr_uses_uids(ep, {fold.result.uid})
+      or _expr_uses_uids(ep, {st.buf.uid, *(v.uid for v in red.index)})
+    ):
+      return None
+    elt = fold.result.type
+    ep_hom = infer_homomorphism_ir(ep, fold.result, fold, fold, elt, ep.type) if ep.type is elt else None
+    if ep_hom is not None and (fold.init is None or ep_hom.preserves_identity):
+      val = subst_expr(ep, {fold.result.uid: val})
+    elif not _expr_uses_uids(ep, {v.uid for v in s.index}):
+      # Index-independent unary post-epilogue (candidate cross-monoid homomorphism!)
+      epilogue_expr = ep
+    else:
+      return None
+
+  return _ReductionProducer(
+    stmt_idx=stmt_idx,
+    out_buf=st.buf,
+    shape=s.shape,
+    index=s.index,
+    red_shape=red.shape,
+    red_index=red.index,
+    fold=fold,
+    val_expr=val,
+    epilogue_expr=epilogue_expr,
+    loc=s.loc,
+  )
+
+
+@dataclass
+class _ReductionConsumer:
+  stmt_idx: int
+  out_target: ir.Var  # BufType var if out_shape non-empty, else scalar result var
+  out_shape: tuple[ir.Expr, ...]
+  out_index: tuple[ir.Var, ...]
+  red_shape: tuple[ir.Expr, ...]
+  red_index: tuple[ir.Var, ...]
+  fold: ir.Fold
+  val_expr: ir.Expr
+  epilogue_expr: ir.Expr | None  # optional pure expression in terms of fold.result
+  loc: object
+
+
+def _match_any_reduction_consumer(
+  stmt_idx: int,
+  s: ir.Stmt,
+  facts: IndexFacts,
+) -> _ReductionConsumer | None:
+  """Match any ``IndexMap(IndexReduce)`` (with optional pure post-reduction epilogue) or
+  top-level ``IndexReduce`` that may consume upstream reduction buffers."""
+  if isinstance(s, ir.IndexMap) and not s.ordered and not s.scope.owned:
+    stores = [t for t in s.body if isinstance(t, ir.Store)]
+    reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
+    if len(stores) != 1 or len(reds) != 1:
+      return None
+    st, red = stores[0], reds[0]
+    if not isinstance(st.buf, ir.Var) or st.atomic:
+      return None
+    if not red.shape or len(red.folds) != 1 or red.where is not None or red.pre or red.scope.owned:
+      return None
+    fold = red.folds[0]
+    if fold.carries:
+      return None
+    if not facts.same_expr(st.index, row_major_index(s.index, s.shape)):
+      return None
+
+    red_pos = s.body.index(red)
+    pre_defs: dict[int, ir.Expr] = {}
+    post_defs: dict[int, ir.Expr] = {}
+    for k, t in enumerate(s.body):
+      if isinstance(t, ir.Assign):
+        if not is_pure_expr(t.value):
+          return None
+        if k < red_pos:
+          pre_defs[t.var.uid] = t.value
+        else:
+          post_defs[t.var.uid] = t.value
+      elif t is not red and t is not st and not isinstance(t, (ir.Comment, ir.ReleaseScope)):
+        return None
+    red_defs = dict(pre_defs)
+    for t in red.body:
+      if isinstance(t, ir.Assign):
+        if not is_pure_expr(t.value):
+          return None
+        red_defs[t.var.uid] = t.value
+      elif not isinstance(t, (ir.Comment, ir.ReleaseScope)):
+        return None
+    val = _inline_local(fold.value, red_defs)
+    if not is_pure_expr(val) or _expr_uses_uids(val, {st.buf.uid}):
+      return None
+
+    epilogue_expr: ir.Expr | None = None
+    if st.value is not fold.result:
+      ep = _inline_local(st.value, {**pre_defs, **post_defs})
+      if (
+        not is_pure_expr(ep)
+        or not _expr_uses_uids(ep, {fold.result.uid})
+        or _expr_uses_uids(ep, {st.buf.uid, *(v.uid for v in red.index), *(v.uid for v in s.index)})
+      ):
+        return None
+      epilogue_expr = ep
+
+    return _ReductionConsumer(
+      stmt_idx=stmt_idx,
+      out_target=st.buf,
+      out_shape=s.shape,
+      out_index=s.index,
+      red_shape=red.shape,
+      red_index=red.index,
+      fold=fold,
+      val_expr=val,
+      epilogue_expr=epilogue_expr,
+      loc=s.loc,
+    )
+
+  if (
+    isinstance(s, ir.IndexReduce)
+    and s.shape
+    and len(s.folds) == 1
+    and s.where is None
+    and not s.pre
+    and not s.scope.owned
+  ):
+    fold = s.folds[0]
+    if fold.carries:
+      return None
+    defs: dict[int, ir.Expr] = {}
+    for t in s.body:
+      if isinstance(t, ir.Assign):
+        if not is_pure_expr(t.value):
+          return None
+        defs[t.var.uid] = t.value
+      elif not isinstance(t, (ir.Comment, ir.ReleaseScope)):
+        return None
+    val = _inline_local(fold.value, defs)
+    if not is_pure_expr(val):
+      return None
+    return _ReductionConsumer(
+      stmt_idx=stmt_idx,
+      out_target=fold.result,
+      out_shape=(),
+      out_index=(),
+      red_shape=s.shape,
+      red_index=s.index,
+      fold=fold,
+      val_expr=val,
+      epilogue_expr=None,
+      loc=s.loc,
+    )
+  return None
+
+
+def _replace_buf_loads(expr: ir.Expr, buf_uid: int, replacement: ir.Expr) -> ir.Expr:
+  if isinstance(expr, ir.Load) and isinstance(expr.buf, ir.Var) and expr.buf.uid == buf_uid:
+    return replacement
+  if isinstance(expr, ir.Prim):
+    return ops.prim(expr.op, tuple(_replace_buf_loads(a, buf_uid, replacement) for a in expr.args), expr.type)
+  if isinstance(expr, ir.Cast):
+    return ir.Cast(_replace_buf_loads(expr.arg, buf_uid, replacement), expr.type)
+  if isinstance(expr, ir.Load):
+    return ir.Load(expr.buf, _replace_buf_loads(expr.index, buf_uid, replacement))
+  return expr
+
+
+def _build_left_tree(indices: list[int]):
+  tree: object = indices[0]
+  for idx in indices[1:]:
+    tree = (tree, idx)
+  return tree
+
+
+def _count_buf_loads(expr: ir.Expr, buf_uid: int) -> int:
+  return sum(
+    1
+    for node in ir.walk_expr(expr)
+    if isinstance(node, ir.Load) and isinstance(node.buf, ir.Var) and node.buf.uid == buf_uid
+  )
+
+
+def _push_general_contractions(fn: ir.Function, options=None) -> bool:
+  """General cross-statement multi-tensor pushdown & GVE lifting.
+
+  Walks root consumers in reverse and recursively pulls in arbitrarily deep chains of
+  single-use upstream reduction producers into ONE unified hypergraph before calling
+  GVE planning (so 2-tensor marginals, cross-monoid homomorphisms like ``(-min_plus).max(1)``,
+  3-tensor mixed-rank custom ``lse``, and 5-tensor chains are all globally optimized through
+  a single zero-hardcoded-operator mechanism).
+  """
+  fast_math = bool(getattr(options, "fast_math", False))
+  facts = IndexFacts.from_function(fn)
+  allocated = _allocated_bufs(fn)
+
+  producers: dict[int, _ReductionProducer] = {}
+  for idx, s in enumerate(fn.body):
+    p = _match_reduction_producer(idx, s, allocated, facts)
+    if p is not None and p.out_buf.uid not in producers:
+      producers[p.out_buf.uid] = p
+  if not producers:
+    return False
+
+  # Walk root consumers in reverse order so multi-step chains (e.g. A @ B @ C @ D @ v)
+  # are collected from the final consumer into one global GVE tree!
+  for c_idx in range(len(fn.body) - 1, -1, -1):
+    cons = _match_any_reduction_consumer(c_idx, fn.body[c_idx], facts)
+    if cons is None:
+      continue
+    elt = cons.fold.result.type
+    # Quick skip if consumer expression references no known producer buffer
+    if not any(
+      isinstance(node, ir.Load) and isinstance(node.buf, ir.Var) and node.buf.uid in producers
+      for node in ir.walk_expr(cons.val_expr)
+    ):
+      continue
+
+    c_laws = analyze_combiner_ir(cons.fold.combine, [cons.fold.a], [cons.fold.b], [cons.fold.combined])
+    if len(c_laws) != 1 or not (c_laws[0].associative and c_laws[0].commutative):
+      continue
+    monoid_law = c_laws[0]
+    id_val = monoid_law.identity[0] if monoid_law.identity else None
+    if not _init_matches_neutral(cons.fold.init, id_val):
+      continue
+
+    all_indexes: list[ir.Var] = list(cons.out_index + cons.red_index)
+    all_dims: list[ir.Expr] = list(cons.out_shape + cons.red_shape)
+    factors: list[ir.Expr] = []
+    consumed: list[tuple[int, int]] = []  # (prod_stmt_idx, prod_buf_uid)
+    consumed_uids: set[int] = set()
+    pre_checks: list[ir.Stmt] = []
+    combine_box: list[str | None] = [None]
+    # Track effective monoid fold and any cross-monoid epilogue pulled from a producer store
+    active_fold_box: list[ir.Fold] = [cons.fold]
+    active_elt_box: list[ScalarType] = [elt]
+    cross_epilogue_box: list[tuple[ir.Expr, int] | None] = [None]
+
+    def _can_inline_producer(
+      prod: _ReductionProducer, term: ir.Load, consumer_stmt_idx: int, parent_expr: ir.Expr
+    ) -> bool:
+      if prod.stmt_idx >= consumer_stmt_idx or prod.out_buf.uid in consumed_uids:
+        return False
+      if _count_buf_loads(parent_expr, prod.out_buf.uid) != 1:
+        return False
+      ignore = {c_idx, prod.stmt_idx, *(pi for pi, _ in consumed)}
+      if prod.out_buf.uid in _live_buf_uses(fn, ignore):
+        return False
+      # Check no intervening mutation between prod and consumer_stmt_idx
+      prod_bound = {v.uid for v in (*prod.index, *prod.red_index)}
+      prod_reads = _expr_free_uids(prod.val_expr, prod_bound) | {prod.out_buf.uid}
+      for d in (*prod.shape, *prod.red_shape):
+        prod_reads |= _expr_free_uids(d, prod_bound)
+      if _stmts_mutate_any(fn, fn.body[prod.stmt_idx + 1 : consumer_stmt_idx], prod_reads):
+        return False
+
+      # Case 1: Cross-monoid producer epilogue (e.g. S = -min_plus(X, Y); S.max(axis=1))
+      # Only allowed when consumer is a direct 1-factor marginal Load(S, ...) and no other producer was consumed yet.
+      if prod.epilogue_expr is not None:
+        if consumed or parent_expr is not term:
+          return False
+        p_elt = prod.fold.result.type
+        p_laws = analyze_combiner_ir(prod.fold.combine, [prod.fold.a], [prod.fold.b], [prod.fold.combined])
+        if len(p_laws) != 1 or not (p_laws[0].associative and p_laws[0].commutative):
+          return False
+        p_id = p_laws[0].identity[0] if p_laws[0].identity else None
+        if not _init_matches_neutral(prod.fold.init, p_id):
+          return False
+        hom_cross = infer_homomorphism_ir(prod.epilogue_expr, prod.fold.result, prod.fold, cons.fold, p_elt, elt)
+        if hom_cross is None:
+          return False
+        if hom_cross.exactness == Exactness.APPROX or (hom_cross.exactness == Exactness.FP_RESCALED and not fast_math):
+          return False
+        if cons.fold.init is not None and not (hom_cross.preserves_identity and p_id is not None):
+          return False
+        if prod.fold.empty is None and cons.fold.empty is not None:
+          return False
+        return True
+
+      # Case 2: Standard equivalent commutative monoid producer
+      cur_fold = active_fold_box[0]
+      cur_elt = active_elt_box[0]
+      if prod.fold.result.type is not cur_elt:
+        return False
+      equiv, cur_law = folds_equivalent_ir(prod.fold, cur_fold, cur_elt)
+      if not equiv or cur_law is None:
+        return False
+      cur_id = cur_law.identity[0] if cur_law.identity else None
+      x_var = ir.Var("s_val", cur_elt)
+      f_expr = _replace_buf_loads(parent_expr, prod.out_buf.uid, x_var)
+      hom = infer_homomorphism_ir(f_expr, x_var, prod.fold, cur_fold, cur_elt, cur_elt)
+      if hom is None:
+        return False
+      if not _init_matches_neutral(prod.fold.init, cur_id):
+        return False
+      if prod.fold.init is not None and not hom.preserves_identity:
+        return False
+      if prod.fold.empty is None and cur_fold.empty is not None:
+        return False
+      return True
+
+    def visit_term(term: ir.Expr, consumer_stmt_idx: int, parent_expr: ir.Expr):
+      if isinstance(term, ir.Load) and isinstance(term.buf, ir.Var) and term.buf.uid in producers:
+        prod = producers[term.buf.uid]
+        if len(consumed) < 31 and _can_inline_producer(prod, term, consumer_stmt_idx, parent_expr):
+          coords = _coordinates(term.index, prod.shape, all_indexes, all_dims, facts)
+          if coords is not None:
+            pr_new = tuple(ir.Var("pk", I) for _ in prod.red_index)
+            p_subst = {v.uid: w for v, w in zip(prod.index, coords, strict=True)}
+            for old_r, new_r in zip(prod.red_index, pr_new, strict=True):
+              p_subst[old_r.uid] = new_r
+            p_val_sub = subst_expr(prod.val_expr, p_subst)
+            target_fold = prod.fold if prod.epilogue_expr is not None else active_fold_box[0]
+            target_elt = prod.fold.result.type if prod.epilogue_expr is not None else active_elt_box[0]
+            if isinstance(p_val_sub, ir.Prim) and p_val_sub.type is target_elt:
+              cand_comb = p_val_sub.op
+              if combine_box[0] is None:
+                if infer_semiring_ir(target_fold, cand_comb, target_elt) is not None:
+                  combine_box[0] = cand_comb
+              if combine_box[0] == cand_comb:
+                raw_p_terms = list(_terms(p_val_sub, cand_comb))
+                if all(t.type is target_elt and is_pure_expr(t) for t in raw_p_terms):
+                  cand_indexes = [*all_indexes, *pr_new]
+                  cand_axes_map = {v.uid: i for i, v in enumerate(cand_indexes)}
+                  raw_p_axes = [_expr_axes(t, cand_axes_map) for t in raw_p_terms]
+                  p_terms, _ = _collapse_invariant_factors(raw_p_terms, raw_p_axes, cand_comb, target_elt)
+                  if len(p_terms) >= 2:
+                    if prod.epilogue_expr is not None:
+                      # Switch unified reduction into producer's monoid and lift producer epilogue to root!
+                      p_laws = analyze_combiner_ir(
+                        prod.fold.combine, [prod.fold.a], [prod.fold.b], [prod.fold.combined]
+                      )
+                      p_id = p_laws[0].identity[0] if p_laws[0].identity else None
+                      new_init = None if cons.fold.init is None else ir.Const(p_id, target_elt)
+                      new_empty = cons.fold.empty if cons.fold.init is None else None
+                      active_fold_box[0] = _clone_fold_with_value(
+                        prod.fold, ir.Var("cross_r", target_elt), prod.fold.value, new_init, new_empty
+                      )
+                      active_elt_box[0] = target_elt
+                      cross_epilogue_box[0] = (prod.epilogue_expr, prod.fold.result.uid)
+                    consumed.append((prod.stmt_idx, prod.out_buf.uid))
+                    consumed_uids.add(prod.out_buf.uid)
+                    if prod.fold.empty is not None and active_fold_box[0].empty is None:
+                      pre_checks.append(
+                        ir.If(
+                          cmp("gt", ops.iprod(prod.shape), ZERO),
+                          [ir.Check(cmp("gt", ops.iprod(prod.red_shape), ZERO), prod.fold.empty, ())],
+                          [],
+                        )
+                      )
+                    all_indexes.extend(pr_new)
+                    all_dims.extend(prod.red_shape)
+                    sub_trees = [visit_term(pt, prod.stmt_idx, p_val_sub) for pt in p_terms]
+                    return _build_left_tree(sub_trees)
+      factors.append(term)
+      return len(factors) - 1
+
+    # Dispatch based on whether consumer body is a direct Load (marginal) or a distributive combine expression
+    if isinstance(cons.val_expr, ir.Load):
+      orig_tree = visit_term(cons.val_expr, c_idx, cons.val_expr)
+    elif isinstance(cons.val_expr, ir.Prim) and cons.val_expr.type is elt:
+      c_op = cons.val_expr.op
+      if infer_semiring_ir(cons.fold, c_op, elt) is None:
+        continue
+      combine_box[0] = c_op
+      raw_c_terms = list(_terms(cons.val_expr, c_op))
+      if any(t.type is not elt or not is_pure_expr(t) for t in raw_c_terms):
+        continue
+      c_axes_map = {v.uid: i for i, v in enumerate(all_indexes)}
+      raw_c_axes = [_expr_axes(t, c_axes_map) for t in raw_c_terms]
+      inv_c = [t for t, ax in zip(raw_c_terms, raw_c_axes, strict=True) if not ax]
+      act_c = [t for t, ax in zip(raw_c_terms, raw_c_axes, strict=True) if ax]
+      if not act_c:
+        continue
+      if inv_c:
+        non_prod = [
+          i
+          for i, t in enumerate(act_c)
+          if not (isinstance(t, ir.Load) and isinstance(t.buf, ir.Var) and t.buf.uid in producers)
+        ]
+        target_i = non_prod[0] if non_prod else 0
+        for ic in inv_c:
+          act_c[target_i] = ops.prim(c_op, (act_c[target_i], ic), elt)
+      c_subtrees = [visit_term(t, c_idx, cons.val_expr) for t in act_c]
+      orig_tree = _build_left_tree(c_subtrees)
+    else:
+      continue
+
+    combine = combine_box[0]
+    if not consumed or combine is None:
+      continue
+
+    # Defer pure 2D/batched (+, *) matmul-into-matmul chains (e.g. A @ B @ C or DeepSeek MLA
+    # Q @ (C_kv @ W_uk)^T -> softmax -> P @ (C_kv @ W_uv)) to `index_network` and Law 3
+    # `reassociate` so runtime-cost-guarded MLA absorption composes with Law 1 FlashAttention.
+    if (
+      active_fold_box[0].op == "add"
+      and not active_fold_box[0].combine
+      and combine == "mul"
+      and cross_epilogue_box[0] is None
+      and len(factors) >= 3
+      and len(cons.out_shape) >= 2
+      and len(cons.red_shape) == 1
+      and all(len(producers[uid].shape) >= 2 and len(producers[uid].red_shape) == 1 for _, uid in consumed)
+    ):
+      continue
+
+    epilogue_fn = None
+    cross_ep = cross_epilogue_box[0]
+    if cross_ep is not None and cons.epilogue_expr is not None:
+      ce_t, ce_u = cross_ep
+      ep_t, ep_u = cons.epilogue_expr, cons.fold.result.uid
+
+      def epilogue_fn(r, _ct=ce_t, _cu=ce_u, _et=ep_t, _eu=ep_u):
+        return subst_expr(_et, {_eu: subst_expr(_ct, {_cu: r})})
+    elif cross_ep is not None:
+      ce_t, ce_u = cross_ep
+
+      def epilogue_fn(r, _ct=ce_t, _cu=ce_u):
+        return subst_expr(_ct, {_cu: r})
+    elif cons.epilogue_expr is not None:
+      ep_t, ep_u = cons.epilogue_expr, cons.fold.result.uid
+
+      def epilogue_fn(r, _et=ep_t, _eu=ep_u):
+        return subst_expr(_et, {_eu: r})
+
+    out_rank = len(cons.out_index)
+    unary_names = ("marg_a", "marg_b") if len(factors) == 2 else None
+    new_stmts = plan_and_emit_unified(
+      fn,
+      tuple(all_dims[:out_rank]),
+      tuple(all_indexes[:out_rank]),
+      tuple(all_dims[out_rank:]),
+      tuple(all_indexes[out_rank:]),
+      active_fold_box[0],
+      combine,
+      factors,
+      orig_tree,
+      cons.out_target,
+      cons.loc,
+      epilogue=epilogue_fn,
+      pre_checks=pre_checks,
+      unary_buf_names=unary_names,
+    )
+    if new_stmts is None:
+      continue
+
+    # Splice: replace consumer c_idx with new_stmts and remove all consumed producers + their dead allocs
+    fn.body[c_idx : c_idx + 1] = new_stmts
+    for p_idx, _ in sorted(consumed, key=lambda x: x[0], reverse=True):
+      del fn.body[p_idx]
+    for _, buf_uid in consumed:
+      _drop_dead_alloc(fn, buf_uid)
+    return True
+  return False
+
+
+# ---------------------------------------------------------------------------
+# 2. Cross-statement contraction-scan pushdown: cumsum(A @ B, axis=0|1)
 # ---------------------------------------------------------------------------
 
 
@@ -233,7 +1099,6 @@ def _match_2d_matmul(stmt_idx: int, s: ir.Stmt, allocated: set[int], facts: Inde
     return None
   if not facts.same_expr(st.index, row_major_index(s.index, s.shape)):
     return None
-  # Inline local definitions from map & reduce bodies
   defs = {t.var.uid: t.value for t in [*s.body, *red.body] if isinstance(t, ir.Assign)}
   if any(not is_pure_expr(v) for v in defs.values()):
     return None
@@ -245,14 +1110,12 @@ def _match_2d_matmul(stmt_idx: int, s: ir.Stmt, allocated: set[int], facts: Inde
   k_var = red.index[0]
   if not (is_pure_expr(lhs) and is_pure_expr(rhs)):
     return None
-  # Check that one factor is independent of j and the other is independent of i
   if not _expr_uses_uids(lhs, {j_var.uid}) and not _expr_uses_uids(rhs, {i_var.uid}):
     a_expr, b_expr = lhs, rhs
   elif not _expr_uses_uids(rhs, {j_var.uid}) and not _expr_uses_uids(lhs, {i_var.uid}):
     a_expr, b_expr = rhs, lhs
   else:
     return None
-  # Ensure neither factor reads out_buf itself
   if _expr_uses_uids(a_expr, {st.buf.uid}) or _expr_uses_uids(b_expr, {st.buf.uid}):
     return None
   return _MatMul2D(
@@ -272,72 +1135,6 @@ def _match_2d_matmul(stmt_idx: int, s: ir.Stmt, allocated: set[int], facts: Inde
   )
 
 
-def _match_2d_buf_marginal(
-  s: ir.Stmt,
-  src_buf: ir.Var,
-  m_dim: ir.Expr,
-  n_dim: ir.Expr,
-  facts: IndexFacts,
-) -> tuple[str, ir.Var, ir.Expr] | None:
-  """Match ``out[j] = sum_i Y[i, j]`` (``axis0``), ``out[i] = sum_j Y[i, j]`` (``axis1``),
-  or ``out = sum_{i,j} Y[i, j]`` (``all``).
-
-  Returns ``(kind, out_target, init)`` where ``out_target`` is output buffer (for axis0/1) or scalar Var (for all).
-  """
-  # Case 1: 1D marginal (IndexMap wrapping 1D IndexReduce)
-  if isinstance(s, ir.IndexMap) and not s.ordered and len(s.shape) == 1 and not s.scope.owned:
-    stores = [t for t in s.body if isinstance(t, ir.Store)]
-    reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
-    if len(stores) != 1 or len(reds) != 1:
-      return None
-    st, red = stores[0], reds[0]
-    if not isinstance(st.buf, ir.Var) or st.atomic or len(red.shape) != 1 or len(red.folds) != 1:
-      return None
-    if red.where is not None or red.pre or red.scope.owned:
-      return None
-    f = red.folds[0]
-    if f.op != "add" or f.combine or f.carries or st.value is not f.result:
-      return None
-    if not facts.same_expr(st.index, s.index[0]):
-      return None
-    defs = {t.var.uid: t.value for t in [*s.body, *red.body] if isinstance(t, ir.Assign)}
-    fv = _inline_local(f.value, defs)
-    if not isinstance(fv, ir.Load) or not isinstance(fv.buf, ir.Var) or fv.buf.uid != src_buf.uid:
-      return None
-    # axis=0: map over j in N, reduce over i in M, load Y[i * N + j]
-    if (
-      facts.same_expr(s.shape[0], n_dim)
-      and facts.same_expr(red.shape[0], m_dim)
-      and facts.same_expr(fv.index, row_major_index((red.index[0], s.index[0]), (m_dim, n_dim)))
-    ):
-      return ("axis0", st.buf, f.init if f.init is not None else ir.Const(0.0, f.result.type))
-    # axis=1: map over i in M, reduce over j in N, load Y[i * N + j]
-    if (
-      facts.same_expr(s.shape[0], m_dim)
-      and facts.same_expr(red.shape[0], n_dim)
-      and facts.same_expr(fv.index, row_major_index((s.index[0], red.index[0]), (m_dim, n_dim)))
-    ):
-      return ("axis1", st.buf, f.init if f.init is not None else ir.Const(0.0, f.result.type))
-    return None
-
-  # Case 2: Total sum (top-level 2D IndexReduce over (M, N))
-  if isinstance(s, ir.IndexReduce) and len(s.shape) == 2 and len(s.folds) == 1 and s.where is None and not s.pre:
-    f = s.folds[0]
-    if f.op != "add" or f.combine or f.carries:
-      return None
-    defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
-    fv = _inline_local(f.value, defs)
-    if not isinstance(fv, ir.Load) or not isinstance(fv.buf, ir.Var) or fv.buf.uid != src_buf.uid:
-      return None
-    if (
-      facts.same_expr(s.shape[0], m_dim)
-      and facts.same_expr(s.shape[1], n_dim)
-      and facts.same_expr(fv.index, row_major_index(s.index, (m_dim, n_dim)))
-    ):
-      return ("all", f.result, f.init if f.init is not None else ir.Const(0.0, f.result.type))
-  return None
-
-
 def _make_add_fold(val: ir.Expr, elt: ScalarType, init: ir.Expr) -> tuple[ir.Var, ir.Fold]:
   acc, other, res = ir.Var("acc", elt), ir.Var("x", elt), ir.Var("red", elt)
   return res, ir.Fold(res, val, acc, other, [], ops.prim("add", (acc, other), elt), init, "add", None)
@@ -345,184 +1142,6 @@ def _make_add_fold(val: ir.Expr, elt: ScalarType, init: ir.Expr) -> tuple[ir.Var
 
 def _allocated_bufs(fn: ir.Function) -> set[int]:
   return {s.var.uid for s in fn.body if isinstance(s, ir.Alloc)}
-
-
-def _push_contraction_marginals(fn: ir.Function) -> bool:
-  """Rewrite ``Y = A @ B; Y.sum(axis=0|1|None)`` into factored :math:`O(MK + NK)` contractions."""
-  facts = IndexFacts()
-  for s in fn.body:
-    facts.record_stmt(s)
-  allocated = _allocated_bufs(fn)
-
-  for idx, s in enumerate(fn.body):
-    mm = _match_2d_matmul(idx, s, allocated, facts)
-    if mm is None:
-      continue
-    # Find single downstream marginal consumer of mm.out_buf
-    for c_idx in range(idx + 1, len(fn.body)):
-      matched = _match_2d_buf_marginal(fn.body[c_idx], mm.out_buf, mm.m_dim, mm.n_dim, facts)
-      if matched is None:
-        continue
-      # Verify mm.out_buf is dead everywhere outside (idx, c_idx)
-      live_elsewhere = _live_buf_uses(fn, {idx, c_idx})
-      if mm.out_buf.uid in live_elsewhere:
-        break
-      # Verify no intervening statement mutates any input buffer/variable read by mm
-      mm_bound = {mm.i_var.uid, mm.j_var.uid, mm.k_var.uid}
-      mm_reads = (
-        _expr_free_uids(mm.a_expr, mm_bound)
-        | _expr_free_uids(mm.b_expr, mm_bound)
-        | _expr_free_uids(mm.m_dim, mm_bound)
-        | _expr_free_uids(mm.n_dim, mm_bound)
-        | _expr_free_uids(mm.k_dim, mm_bound)
-        | {mm.out_buf.uid}
-      )
-      if _stmts_mutate_any(fn, fn.body[idx + 1 : c_idx], mm_reads):
-        continue
-      kind, out_target, init_expr = matched
-      elt = mm.elt
-      zero = ir.Const(0.0 if elt.kind == "f" else 0, elt)
-      new_stmts: list[ir.Stmt] = []
-
-      if kind == "axis0":
-        # u[k] = sum_i a_expr(i, k);  out[j] = select(M == 0, init, sum_k u[k] * b_expr(j, k))
-        u_buf = ir.Var("marg_a", BufType(elt))
-        fn.scope.owned.append(u_buf)
-        new_stmts.append(ir.Alloc(u_buf, mm.k_dim, False))
-        # Stage 1: u[k]
-        s1 = ir.Scope("loop", fn.scope)
-        k1, i1 = ir.Var("k", I), ir.Var("i", I)
-        a_sub = subst_expr(mm.a_expr, {mm.i_var.uid: i1, mm.k_var.uid: k1})
-        u_res, u_fold = _make_add_fold(a_sub, elt, zero)
-        new_stmts.append(
-          ir.IndexMap(
-            (mm.k_dim,),
-            (k1,),
-            [
-              ir.IndexReduce((mm.m_dim,), (i1,), [], [u_fold], ir.Scope("loop", s1), s1, loc=mm.loc),
-              ir.Store(u_buf, k1, u_res),
-              ir.ReleaseScope(s1),
-            ],
-            s1,
-            loc=mm.loc,
-          )
-        )
-        # Stage 2: out[j] = select(M == 0, init_expr, sum_k u[k] * b_expr(j, k))
-        s2 = ir.Scope("loop", fn.scope)
-        j2, k2 = ir.Var("j", I), ir.Var("k", I)
-        b_sub = subst_expr(mm.b_expr, {mm.j_var.uid: j2, mm.k_var.uid: k2})
-        prod = ops.prim("mul", (ir.Load(u_buf, k2), b_sub), elt)
-        o_res, o_fold = _make_add_fold(prod, elt, init_expr)
-        o_val = ops.prim("select", (cmp("eq", mm.m_dim, ZERO), init_expr, o_res), elt)
-        new_stmts.append(
-          ir.IndexMap(
-            (mm.n_dim,),
-            (j2,),
-            [
-              ir.IndexReduce((mm.k_dim,), (k2,), [], [o_fold], ir.Scope("loop", s2), s2, loc=mm.loc),
-              ir.Store(out_target, j2, o_val),
-              ir.ReleaseScope(s2),
-            ],
-            s2,
-            loc=mm.loc,
-          )
-        )
-        new_stmts.append(ir.Release(u_buf))
-
-      elif kind == "axis1":
-        # v[k] = sum_j b_expr(j, k);  out[i] = select(N == 0, init, sum_k a_expr(i, k) * v[k])
-        v_buf = ir.Var("marg_b", BufType(elt))
-        fn.scope.owned.append(v_buf)
-        new_stmts.append(ir.Alloc(v_buf, mm.k_dim, False))
-        # Stage 1: v[k]
-        s1 = ir.Scope("loop", fn.scope)
-        k1, j1 = ir.Var("k", I), ir.Var("j", I)
-        b_sub = subst_expr(mm.b_expr, {mm.j_var.uid: j1, mm.k_var.uid: k1})
-        v_res, v_fold = _make_add_fold(b_sub, elt, zero)
-        new_stmts.append(
-          ir.IndexMap(
-            (mm.k_dim,),
-            (k1,),
-            [
-              ir.IndexReduce((mm.n_dim,), (j1,), [], [v_fold], ir.Scope("loop", s1), s1, loc=mm.loc),
-              ir.Store(v_buf, k1, v_res),
-              ir.ReleaseScope(s1),
-            ],
-            s1,
-            loc=mm.loc,
-          )
-        )
-        # Stage 2: out[i] = select(N == 0, init_expr, sum_k a_expr(i, k) * v[k])
-        s2 = ir.Scope("loop", fn.scope)
-        i2, k2 = ir.Var("i", I), ir.Var("k", I)
-        a_sub = subst_expr(mm.a_expr, {mm.i_var.uid: i2, mm.k_var.uid: k2})
-        prod = ops.prim("mul", (a_sub, ir.Load(v_buf, k2)), elt)
-        o_res, o_fold = _make_add_fold(prod, elt, init_expr)
-        o_val = ops.prim("select", (cmp("eq", mm.n_dim, ZERO), init_expr, o_res), elt)
-        new_stmts.append(
-          ir.IndexMap(
-            (mm.m_dim,),
-            (i2,),
-            [
-              ir.IndexReduce((mm.k_dim,), (k2,), [], [o_fold], ir.Scope("loop", s2), s2, loc=mm.loc),
-              ir.Store(out_target, i2, o_val),
-              ir.ReleaseScope(s2),
-            ],
-            s2,
-            loc=mm.loc,
-          )
-        )
-        new_stmts.append(ir.Release(v_buf))
-
-      else:  # kind == "all"
-        # u[k] = sum_i a_expr(i, k); v[k] = sum_j b_expr(j, k); out = select(M==0 or N==0, init, sum_k u[k]*v[k])
-        u_buf = ir.Var("marg_a", BufType(elt))
-        v_buf = ir.Var("marg_b", BufType(elt))
-        fn.scope.owned.extend([u_buf, v_buf])
-        new_stmts.extend([ir.Alloc(u_buf, mm.k_dim, False), ir.Alloc(v_buf, mm.k_dim, False)])
-        s1 = ir.Scope("loop", fn.scope)
-        k1, i1, j1 = ir.Var("k", I), ir.Var("i", I), ir.Var("j", I)
-        a_sub = subst_expr(mm.a_expr, {mm.i_var.uid: i1, mm.k_var.uid: k1})
-        b_sub = subst_expr(mm.b_expr, {mm.j_var.uid: j1, mm.k_var.uid: k1})
-        u_res, u_fold = _make_add_fold(a_sub, elt, zero)
-        v_res, v_fold = _make_add_fold(b_sub, elt, zero)
-        new_stmts.append(
-          ir.IndexMap(
-            (mm.k_dim,),
-            (k1,),
-            [
-              ir.IndexReduce((mm.m_dim,), (i1,), [], [u_fold], ir.Scope("loop", s1), s1, loc=mm.loc),
-              ir.IndexReduce((mm.n_dim,), (j1,), [], [v_fold], ir.Scope("loop", s1), s1, loc=mm.loc),
-              ir.Store(u_buf, k1, u_res),
-              ir.Store(v_buf, k1, v_res),
-              ir.ReleaseScope(s1),
-            ],
-            s1,
-            loc=mm.loc,
-          )
-        )
-        k2 = ir.Var("k", I)
-        prod = ops.prim("mul", (ir.Load(u_buf, k2), ir.Load(v_buf, k2)), elt)
-        acc, other, tot_raw = ir.Var("acc", elt), ir.Var("x", elt), ir.Var("tot_raw", elt)
-        tot_fold = ir.Fold(tot_raw, prod, acc, other, [], ops.prim("add", (acc, other), elt), init_expr, "add", None)
-        new_stmts.append(
-          ir.IndexReduce((mm.k_dim,), (k2,), [], [tot_fold], ir.Scope("loop", fn.scope), fn.scope, True, loc=mm.loc)
-        )
-        empty_cond = ops.prim("or", (cmp("eq", mm.m_dim, ZERO), cmp("eq", mm.n_dim, ZERO)), Bool)
-        new_stmts.append(ir.Assign(out_target, ops.prim("select", (empty_cond, init_expr, tot_raw), elt)))
-        new_stmts.extend([ir.Release(u_buf), ir.Release(v_buf)])
-
-      # Splice: replace consumer c_idx with new_stmts and remove dead matmul idx
-      fn.body[c_idx : c_idx + 1] = new_stmts
-      del fn.body[idx]
-      _drop_dead_alloc(fn, mm.out_buf.uid)
-      return True
-  return False
-
-
-# ---------------------------------------------------------------------------
-# 2. Cross-statement contraction-scan pushdown: cumsum(A @ B, axis=0|1)
-# ---------------------------------------------------------------------------
 
 
 def _match_2d_buf_cumsum(
@@ -1180,7 +1799,11 @@ def rewrite_algebraic_graph(fn: ir.Function, options) -> None:
   is_gpu = bool(getattr(getattr(options, "target", None), "is_gpu", False))
   for _ in range(8):
     changed = False
-    if _push_contraction_marginals(fn):
+    if _push_homomorphisms(fn, options):
+      changed = True
+    if _flatten_nested_reduces(fn):
+      changed = True
+    if _push_general_contractions(fn, options):
       changed = True
     if _push_contraction_scans(fn):
       changed = True
