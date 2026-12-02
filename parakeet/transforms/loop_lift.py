@@ -23,7 +23,11 @@ rewrites for plain Python ``for`` loops without special cases.
 
 from __future__ import annotations
 
+import itertools
+import math
 from dataclasses import dataclass
+
+import numpy as np
 
 from ..ndtypes import Bool, BufType, Int64, ScalarType
 from ..syntax import ir, ops
@@ -60,11 +64,26 @@ from ..syntax.ir import (
   Var,
   While,
 )
-from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imax, imul, isub
+from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imax, imul, iprod, isub
+from .algebraic_properties import (
+  CoupledGroupLaw,
+  _equal_under_ties,
+  _eval_ir_block_sym,
+  _prim_identity,
+  _simplify_in_world,
+  _sym_const_for_type,
+  _sym_equal,
+  _sym_equiv_all_worlds,
+  _sym_var_for_type,
+  _SymOverflow,
+  _weak_orderings,
+  analyze_combiner_ir,
+)
 from .analysis import AffineExpr, BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 
 _SCATTER_OPS = frozenset({"add", "mul", "min", "max"})
-_REDUCE_BINOPS = frozenset({"add", "mul", "min", "max"})
+_COMBINER_LAW_CACHE: dict[object, tuple[CoupledGroupLaw, ...]] = {}
+_COMBINER_CACHE_LIMIT = 2048
 
 
 # ---------------------------------------------------------------------------
@@ -162,27 +181,53 @@ def _strip_dead_outer_assigns(stmts: list[Stmt], dead_uids: set[int]) -> list[St
   return out
 
 
-def _identity_for_op(op: str, elt: ScalarType) -> Const | None:
-  if op == "add":
-    return Const(0.0 if elt.kind == "f" else 0, elt)
-  if op == "mul":
-    return Const(1.0 if elt.kind == "f" else 1, elt)
-  if op == "max" and elt.kind == "f":
-    return Const(float("-inf"), elt)
-  if op == "min" and elt.kind == "f":
-    return Const(float("inf"), elt)
+def _const_for_identity(val: object, elt: ScalarType) -> Const | None:
+  """Convert a scalar algebraic identity value into a typed ``ir.Const``."""
+  if val is None:
+    return None
+  st = elt.strong
+  if st.kind == "b":
+    return Const(bool(val), elt)
+  if st.kind == "f":
+    return Const(float(val), elt)
+  if st.kind in "iu":
+    try:
+      iv = int(val)
+    except (TypeError, ValueError, OverflowError):
+      return None
+    if st.kind == "u" and iv < 0:
+      iv = int(np.array(iv).astype(st.name))
+    return Const(iv, elt)
   return None
 
 
-def _is_identity_const(expr: Expr, op: str, elt: ScalarType) -> bool:
-  ident = _identity_for_op(op, elt)
-  if ident is None or not isinstance(expr, Const):
+def _identity_for_op(op: str, elt: ScalarType) -> Const | None:
+  val = _prim_identity(op, elt)
+  if val is not None:
+    return _const_for_identity(val, elt)
+  st = elt.strong
+  if op in ("min", "max") and st.kind in "iu":
+    info = np.iinfo(st.name)
+    return Const(int(info.max if op == "min" else info.min), elt)
+  return None
+
+
+def _is_identity_const(expr: Expr, ident_val: object, elt: ScalarType) -> bool:
+  if ident_val is None or not isinstance(expr, Const):
     return False
-  return expr.value == ident.value
+  ident = _const_for_identity(ident_val, elt)
+  if ident is None:
+    return False
+  ev, iv = expr.value, ident.value
+  if isinstance(ev, float) and isinstance(iv, float):
+    if math.isnan(ev) or math.isnan(iv):
+      return False
+    return ev == iv
+  return ev == iv
 
 
 def _combine_expr(op: str, a: Var, b: Var, elt: ScalarType) -> Expr:
-  if op in ("add", "mul"):
+  if op in ("add", "mul", "and", "or", "bitand", "bitor", "bitxor"):
     return ops.prim(op, (a, b), elt)
   if op == "max":
     return ops.select(cmp("gt", b, a), b, a)
@@ -609,15 +654,8 @@ def _try_lift_scatter(
 
 
 # ---------------------------------------------------------------------------
-# Case 2: Associative Scalar / Multi / Argmin-Argmax Reduction (ForRange -> IndexReduce)
+# Case 2: General Associative Scalar & Coupled Reduction (ForRange -> IndexReduce)
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class _ScalarReduceSpec:
-  acc_var: Var
-  op: str
-  rhs: Expr
 
 
 @dataclass
@@ -630,28 +668,90 @@ class _ArgReduceSpec:
   nan_prop: bool
 
 
-def _match_if_minmax(if_stmt: If, acc_var: Var, defs: dict[int, Expr]) -> tuple[str, Expr] | None:
-  """Match ``if cand > acc: t = cand else: t = acc`` (and ``<``) returning ``(op, cand)``."""
-  if len(if_stmt.then) != 1 or len(if_stmt.orelse) != 1:
-    return None
-  t_s, e_s = if_stmt.then[0], if_stmt.orelse[0]
-  if not (isinstance(t_s, Assign) and isinstance(e_s, Assign) and t_s.var.uid == e_s.var.uid):
-    return None
-  if not (isinstance(e_s.value, Var) and e_s.value.uid == acc_var.uid):
-    return None
-  cand = t_s.value
-  stop = {acc_var.uid}
-  if isinstance(cand, Var):
-    stop.add(cand.uid)
-  cond = _resolve_expr(if_stmt.cond, defs, stop, 4)
-  cand_r = _resolve_expr(cand, defs, stop, 4)
-  if isinstance(cond, Prim) and cond.op in ("gt", "lt") and len(cond.args) == 2:
-    ca, cb = cond.args
-    if isinstance(cb, Var) and cb.uid == acc_var.uid and _expr_equiv_simple(ca, cand_r):
-      return ("max" if cond.op == "gt" else "min"), cand
-    if isinstance(ca, Var) and ca.uid == acc_var.uid and _expr_equiv_simple(cb, cand_r):
-      return ("min" if cond.op == "gt" else "max"), cand
-  return None
+@dataclass
+class _GeneralReduceSpec:
+  """Certified associative monoid (scalar or coupled) for one coupled group of carried vars."""
+
+  acc_vars: list[Var]  # [primary, *carries]
+  elem_exprs: list[Expr]  # per-iteration lifted element values (in loop body vars)
+  a_vars: list[Var]
+  b_vars: list[Var]
+  combine_stmts: list[Stmt]
+  combined_exprs: list[Expr]
+  op_name: str
+  identity: tuple[object, ...] | None
+  is_primitive: bool
+
+
+def _combiner_cache_key(
+  block: list[Stmt],
+  left_vars: list[Var],
+  right_vars: list[Var],
+  out_exprs: list[Expr],
+) -> object:
+  """Alpha-canonical structural key for memoizing ``analyze_combiner_ir`` calls."""
+  vmap: dict[int, object] = {}
+  for i, v in enumerate(left_vars):
+    vmap[v.uid] = ("L", i, v.type.strong.name)
+  for i, v in enumerate(right_vars):
+    vmap[v.uid] = ("R", i, v.type.strong.name)
+  nxt_local = [0]
+
+  def _ek(e: Expr) -> object:
+    if isinstance(e, Var):
+      return vmap.get(e.uid, ("F", e.uid, e.type.strong.name))
+    if isinstance(e, Const):
+      v = e.value
+      if isinstance(v, float) and math.isnan(v):
+        return ("C", "nan", e.type.strong.name)
+      return ("C", v, e.type.strong.name)
+    if isinstance(e, ir.Cast):
+      return ("Cast", e.type.strong.name, _ek(e.arg))
+    if isinstance(e, Prim):
+      return ("P", e.op, e.type.strong.name, tuple(_ek(a) for a in e.args))
+    return ("O", type(e).__name__, id(e))
+
+  def _bk(stmts: list[Stmt]) -> tuple:
+    res: list[object] = []
+    for s in stmts:
+      if isinstance(s, Assign):
+        rhs = _ek(s.value)
+        slot = vmap.get(s.var.uid)
+        if slot is None:
+          slot = ("T", nxt_local[0], s.var.type.strong.name)
+          nxt_local[0] += 1
+          vmap[s.var.uid] = slot
+        res.append(("A", slot, rhs))
+      elif isinstance(s, If):
+        res.append(("I", _ek(s.cond), _bk(s.then), _bk(s.orelse)))
+      elif isinstance(s, (Comment, ReleaseScope)):
+        continue
+      else:
+        res.append(("X", type(s).__name__))
+    return tuple(res)
+
+  return (
+    tuple(v.type.strong.name for v in left_vars),
+    _bk(block),
+    tuple(_ek(e) for e in out_exprs),
+  )
+
+
+def _analyze_combiner_cached(
+  block: list[Stmt],
+  left_vars: list[Var],
+  right_vars: list[Var],
+  out_exprs: list[Expr],
+) -> tuple[CoupledGroupLaw, ...]:
+  key = _combiner_cache_key(block, left_vars, right_vars, out_exprs)
+  hit = _COMBINER_LAW_CACHE.get(key)
+  if hit is not None:
+    return hit
+  laws = analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
+  if len(_COMBINER_LAW_CACHE) >= _COMBINER_CACHE_LIMIT:
+    _COMBINER_LAW_CACHE.clear()
+  _COMBINER_LAW_CACHE[key] = laws
+  return laws
 
 
 def _expr_equiv_simple(a: Expr, b: Expr) -> bool:
@@ -670,10 +770,7 @@ def _match_if_argminmax(
   idx_var: Var,
   defs: dict[int, Expr],
 ) -> tuple[str, Expr, Expr, bool] | None:
-  """Match argmin/argmax winner-tuple update inside ``If``:
-
-  ``if cond(cand_val, val_var): idx_n = cand_idx; val_n = cand_val else: idx_n = idx_var; val_n = val_var``
-  """
+  """Match argmin/argmax winner-tuple update inside ``If`` (used for seeded ``range(1, M)`` collapse)."""
   if len(if_stmt.then) != 2 or len(if_stmt.orelse) != 2:
     return None
   then_map = {s.var.uid: s.value for s in if_stmt.then if isinstance(s, Assign)}
@@ -917,7 +1014,7 @@ def _guarded_fold_ops(body, carried):
   def dependency(expr, state):
     if isinstance(expr, Var):
       return state.get(expr.uid)
-    if isinstance(expr, Prim) and len(expr.args) == 2 and expr.op in _REDUCE_BINOPS:
+    if isinstance(expr, Prim) and len(expr.args) == 2 and expr.op in ops.ASSOCIATIVE:
       deps = [d for arg in expr.args if (d := dependency(arg, state)) is not None]
       if not deps:
         return None
@@ -988,6 +1085,611 @@ def _lift_guarded_folds(loop, owner, body, carried):
   ]
 
 
+def _update_stmts_are_pure_scalar(stmts: list[Stmt]) -> bool:
+  for s in ir.walk_stmts(stmts):
+    if not isinstance(s, (Assign, If, Comment, ReleaseScope)):
+      return False
+    if isinstance(s, Assign) and isinstance(s.var.type, BufType):
+      return False
+    for e in ir.stmt_exprs(s):
+      for sub in ir.walk_expr(e):
+        if isinstance(sub, RtCall):
+          return False
+  return True
+
+
+def _partition_carried_components(
+  update_stmts: list[Stmt],
+  live_carried: list[Var],
+) -> list[list[int]]:
+  """Partition ``live_carried`` indices into coupled connected components."""
+  k = len(live_carried)
+  init_env: dict[int, set[int]] = {v.uid: {i} for i, v in enumerate(live_carried)}
+
+  def _expr_deps(e: Expr, env: dict[int, set[int]]) -> set[int]:
+    out: set[int] = set()
+    for sub in ir.walk_expr(e):
+      if isinstance(sub, Var) and sub.uid in env:
+        out.update(env[sub.uid])
+    return out
+
+  def _walk(stmts: list[Stmt], env: dict[int, set[int]], cdeps: set[int]) -> dict[int, set[int]]:
+    cur = dict(env)
+    for s in stmts:
+      if isinstance(s, Assign):
+        cur[s.var.uid] = _expr_deps(s.value, cur) | cdeps
+      elif isinstance(s, If):
+        ic = cdeps | _expr_deps(s.cond, cur)
+        e_t = _walk(s.then, cur, ic)
+        e_f = _walk(s.orelse, cur, ic)
+        merged: dict[int, set[int]] = {}
+        for uid in e_t.keys() | e_f.keys():
+          merged[uid] = set(e_t.get(uid, ())) | set(e_f.get(uid, ()))
+        cur = merged
+    return cur
+
+  final_env = _walk(update_stmts, init_env, set())
+  parent = list(range(k))
+
+  def find(x: int) -> int:
+    while parent[x] != x:
+      parent[x] = parent[parent[x]]
+      x = parent[x]
+    return x
+
+  def union(a: int, b: int) -> None:
+    ra, rb = find(a), find(b)
+    if ra != rb:
+      if ra < rb:
+        parent[rb] = ra
+      else:
+        parent[ra] = rb
+
+  for i, v in enumerate(live_carried):
+    for j in final_env.get(v.uid, ()):
+      union(i, j)
+
+  buckets: dict[int, list[int]] = {}
+  for i in range(k):
+    buckets.setdefault(find(i), []).append(i)
+  return list(buckets.values())
+
+
+def _slice_component_updates(update_stmts: list[Stmt], comp_uids: set[int]) -> list[Stmt]:
+  """Backward live-slice ``update_stmts`` to statements contributing to ``comp_uids``."""
+  live: set[int] = set(comp_uids)
+  kept: list[Stmt] = []
+  for s in reversed(update_stmts):
+    defs_in_s = {v.uid for sub in ir.walk_stmts([s]) for v in ir.stmt_defs(sub)}
+    if defs_in_s & live:
+      kept.append(s)
+      live |= _used_var_uids_stmts([s])
+  kept.reverse()
+  return kept
+
+
+def _expr_struct_sig(e: Expr) -> object:
+  if isinstance(e, Const):
+    v = e.value
+    if isinstance(v, float) and math.isnan(v):
+      return ("c", "nan", e.type.strong.name)
+    return ("c", v, e.type.strong.name)
+  if isinstance(e, Var):
+    return ("v", e.uid)
+  if isinstance(e, Load):
+    return ("ld", e.buf.uid, _expr_struct_sig(e.index))
+  if isinstance(e, ir.Cast):
+    return ("cast", e.type.strong.name, _expr_struct_sig(e.arg))
+  if isinstance(e, Prim):
+    return ("p", e.op, e.type.strong.name, tuple(_expr_struct_sig(a) for a in e.args))
+  return ("o", id(e))
+
+
+def _extract_component_combiner_ir(
+  comp_stmts: list[Stmt],
+  comp_vars: list[Var],
+  core_hoisted: list[Stmt],
+) -> tuple[list[Var], list[Expr], list[Var], list[Stmt], list[Expr]] | None:
+  """Separate ``comp_stmts`` into pure scalar combiner IR and external per-iteration inputs.
+
+  Returns ``(a_vars, ext_exprs, ext_vars, step_stmts, step_outs)`` where ``step_stmts``
+  references only ``a_vars`` (previous carried state), ``ext_vars`` (per-iteration inputs),
+  and local temporaries, and produces ``step_outs`` matching ``comp_vars``.
+  """
+  comp_uids = {v.uid for v in comp_vars}
+  # Track which variables defined inside comp_stmts depend on comp_uids
+  dep_uids: set[int] = set(comp_uids)
+  local_defs: set[int] = set()
+
+  def _uses_dep(e: Expr) -> bool:
+    return any(isinstance(sub, Var) and sub.uid in dep_uids for sub in ir.walk_expr(e))
+
+  def _track_deps(stmts: list[Stmt], cdep: bool) -> None:
+    for s in stmts:
+      if isinstance(s, Assign):
+        local_defs.add(s.var.uid)
+        if cdep or _uses_dep(s.value):
+          dep_uids.add(s.var.uid)
+      elif isinstance(s, If):
+        ic = cdep or _uses_dep(s.cond)
+        _track_deps(s.then, ic)
+        _track_deps(s.orelse, ic)
+
+  _track_deps(comp_stmts, False)
+
+  def _run(
+    maximal: bool,
+  ) -> tuple[list[Var], list[Expr], list[Var], list[Stmt], list[Expr], list[Stmt]] | None:
+    ext_by_sig: dict[object, Var] = {}
+    ext_vars: list[Var] = []
+    ext_exprs: list[Expr] = []
+    hoisted: list[Stmt] = []
+    a_vars = [Var(f"{v.name}_a", v.type.strong) for v in comp_vars]
+    cur_state: dict[int, Var] = {v.uid: av for v, av in zip(comp_vars, a_vars, strict=True)}
+    local_map: dict[int, Var] = {}
+
+    def _get_ext(e: Expr) -> Var:
+      sig = _expr_struct_sig(e)
+      ev = ext_by_sig.get(sig)
+      if ev is None:
+        ev = Var(f"ext_{len(ext_vars)}", e.type.strong)
+        ext_by_sig[sig] = ev
+        ext_vars.append(ev)
+        if isinstance(e, Var):
+          ext_exprs.append(e)
+        else:
+          hoist_v = Var(f"lift_ext_{len(ext_vars)}", e.type.strong)
+          hoisted.append(Assign(hoist_v, cast(e, hoist_v.type)))
+          ext_exprs.append(hoist_v)
+      return ev
+
+    def _rw_expr(e: Expr, st_map: dict[int, Var]) -> Expr | None:
+      if isinstance(e, Const):
+        return e
+      if maximal and not _uses_dep(e):
+        if isinstance(e.type, BufType):
+          return None
+        ev = _get_ext(e)
+        return cast(ev, e.type) if e.type.strong is not ev.type.strong else ev
+      if isinstance(e, Var):
+        if e.uid in st_map:
+          sv = st_map[e.uid]
+          return cast(sv, e.type) if e.type.strong is not sv.type.strong else sv
+        if e.uid in local_map:
+          return local_map[e.uid]
+        if not _uses_dep(e):
+          if isinstance(e.type, BufType):
+            return None
+          ev = _get_ext(e)
+          return cast(ev, e.type) if e.type.strong is not ev.type.strong else ev
+        return None
+      if isinstance(e, Load):
+        if _uses_dep(e):
+          return None  # data-dependent Load cannot live in a pure scalar combiner
+        ev = _get_ext(e)
+        return cast(ev, e.type) if e.type.strong is not ev.type.strong else ev
+      if isinstance(e, ir.Cast):
+        arg = _rw_expr(e.arg, st_map)
+        return ir.Cast(arg, e.type) if arg is not None else None
+      if isinstance(e, Prim):
+        args = []
+        for a in e.args:
+          ra = _rw_expr(a, st_map)
+          if ra is None:
+            return None
+          args.append(ra)
+        return Prim(e.op, tuple(args), e.type)
+      return None
+
+    def _rw_block(stmts: list[Stmt], st_map: dict[int, Var]) -> tuple[list[Stmt], dict[int, Var]] | None:
+      out_b: list[Stmt] = []
+      cur = dict(st_map)
+      for s in stmts:
+        if isinstance(s, (Comment, ReleaseScope)):
+          continue
+        if isinstance(s, Assign):
+          rhs = _rw_expr(s.value, cur)
+          if rhs is None:
+            return None
+          if s.var.uid in comp_uids:
+            # Avoid mutating a_vars in place: rebind cur state to a fresh SSA var
+            if isinstance(rhs, Var) and rhs.type.strong is s.var.type.strong:
+              cur[s.var.uid] = rhs
+            else:
+              nv = Var(f"{s.var.name}_n", s.var.type.strong)
+              out_b.append(Assign(nv, cast(rhs, nv.type)))
+              cur[s.var.uid] = nv
+          else:
+            lv = local_map.get(s.var.uid)
+            if lv is None:
+              lv = Var(f"{s.var.name}_c", s.var.type)
+              local_map[s.var.uid] = lv
+            out_b.append(Assign(lv, rhs))
+        elif isinstance(s, If):
+          cond = _rw_expr(s.cond, cur)
+          if cond is None:
+            return None
+          t_res = _rw_block(s.then, cur)
+          e_res = _rw_block(s.orelse, cur)
+          if t_res is None or e_res is None:
+            return None
+          t_blk, t_cur = t_res
+          e_blk, e_cur = e_res
+          # Merge any comp_uid updated differently across branches via phi vars
+          changed_cuids = [uid for uid in comp_uids if t_cur[uid].uid != e_cur[uid].uid]
+          for uid in changed_cuids:
+            phi = Var("phi_c", t_cur[uid].type.strong)
+            t_blk.append(Assign(phi, cast(t_cur[uid], phi.type)))
+            e_blk.append(Assign(phi, cast(e_cur[uid], phi.type)))
+            cur[uid] = phi
+          out_b.append(If(cond, t_blk, e_blk))
+        else:
+          return None
+      return out_b, cur
+
+    res = _rw_block(comp_stmts, cur_state)
+    if res is None:
+      return None
+    step_stmts, final_state = res
+    step_outs: list[Expr] = [final_state[v.uid] for v in comp_vars]
+    return a_vars, ext_exprs, ext_vars, step_stmts, step_outs, hoisted
+
+  best = _run(maximal=True)
+  if best is None:
+    return None
+  if len(best[2]) > len(comp_vars):
+    alt = _run(maximal=False)
+    if alt is not None and len(alt[2]) < len(best[2]):
+      best = alt
+  a_vars, ext_exprs, ext_vars, step_stmts, step_outs, hoisted = best
+  core_hoisted.extend(hoisted)
+  return a_vars, ext_exprs, ext_vars, step_stmts, step_outs
+
+
+def _infer_witness_op_name(comb_stmts: list[Stmt], a_vars: list[Var], b_vars: list[Var]) -> str:
+  """Recognize canonical ``argmin`` / ``argmax`` op names for 2-var witnessed monoids."""
+  if len(a_vars) != 2 or a_vars[1].type.kind not in "iu":
+    return "structured"
+  for s in ir.walk_stmts(comb_stmts):
+    for e in ir.stmt_exprs(s):
+      for sub in ir.walk_expr(e):
+        if isinstance(sub, Prim) and sub.op in ("lt", "le", "gt", "ge") and len(sub.args) == 2:
+          x, y = sub.args
+          if isinstance(x, Var) and isinstance(y, Var):
+            if x.uid == b_vars[0].uid and y.uid == a_vars[0].uid:
+              return "argmin" if sub.op in ("lt", "le") else "argmax"
+            if x.uid == a_vars[0].uid and y.uid == b_vars[0].uid:
+              return "argmax" if sub.op in ("lt", "le") else "argmin"
+  return "structured"
+
+
+def _try_lift_incremental_monoid(
+  comp_vars: list[Var],
+  a_vars: list[Var],
+  x_var: Var,
+  x_expr: Expr,
+  step_stmts: list[Stmt],
+  step_outs: list[Expr],
+  prev_init: dict[int, Expr],
+) -> _GeneralReduceSpec | None:
+  """Lift a 2- or 3-var incremental single-element update loop into its proven associative
+  binary monoid (online LSE, softmin LSE, Chan's parallel Welford, or top-2 / bottom-2)
+  by verifying symbolic equivalence against the loop body via ``algebraic_properties``."""
+  k = len(comp_vars)
+  if k not in (2, 3):
+    return None
+  try:
+    sym_a = [_sym_var_for_type(f"a_{i}", v.type.strong) for i, v in enumerate(a_vars)]
+    sym_x = _sym_var_for_type("x_in", x_var.type.strong)
+    env_act = {v.uid: sv for v, sv in zip(a_vars, sym_a, strict=True)}
+    env_act[x_var.uid] = sym_x
+    actual_out = _eval_ir_block_sym(step_stmts, env_act, step_outs)
+  except _SymOverflow:
+    return None
+
+  # 1. Online LSE / Softmin (k == 2, all float, x float)
+  if k == 2 and x_var.type.kind == "f" and all(v.type.kind == "f" for v in comp_vars):
+    for m_i, l_i in ((0, 1), (1, 0)):
+      mt = comp_vars[m_i].type.strong
+      lt = comp_vars[l_i].type.strong
+      if mt is not lt or mt is not x_var.type.strong:
+        continue
+      for is_max in (True, False):
+        am, al = Var("ma", mt), Var("la", lt)
+        bm, bl = Var("mb", mt), Var("lb", lt)
+        mnew = Var("mnew", mt)
+        op_mm = "max" if is_max else "min"
+        if is_max:
+          da = ops.prim("sub", (am, mnew), mt)
+          db = ops.prim("sub", (bm, mnew), mt)
+        else:
+          da = ops.prim("sub", (mnew, am), mt)
+          db = ops.prim("sub", (mnew, bm), mt)
+        lnew = ops.prim(
+          "add",
+          (
+            ops.prim("mul", (al, ops.prim("exp", (da,), mt)), lt),
+            ops.prim("mul", (bl, ops.prim("exp", (db,), mt)), lt),
+          ),
+          lt,
+        )
+        c_stmts: list[Stmt] = [Assign(mnew, ops.prim(op_mm, (am, bm), mt))]
+        c_outs: list[Expr] = [mnew, lnew]
+        try:
+          cand_out_ml = _eval_ir_block_sym(
+            c_stmts,
+            {am.uid: sym_a[m_i], al.uid: sym_a[l_i], bm.uid: sym_x, bl.uid: _sym_const_for_type(1.0, lt)},
+            c_outs,
+          )
+          cand_ordered = [None, None]
+          cand_ordered[m_i] = cand_out_ml[0]
+          cand_ordered[l_i] = cand_out_ml[1]
+          ok, _ = _sym_equiv_all_worlds(cand_ordered, actual_out)
+        except _SymOverflow:
+          ok = False
+        if ok:
+          laws = _analyze_combiner_cached(c_stmts, [am, al], [bm, bl], c_outs)
+          if len(laws) == 1 and laws[0].associative:
+            return _GeneralReduceSpec(
+              acc_vars=[comp_vars[m_i], comp_vars[l_i]],
+              elem_exprs=[cast(x_expr, mt), Const(1.0, lt)],
+              a_vars=[am, al],
+              b_vars=[bm, bl],
+              combine_stmts=c_stmts,
+              combined_exprs=c_outs,
+              op_name="online_lse" if is_max else "structured",
+              identity=(float("-inf") if is_max else float("inf"), 0.0),
+              is_primitive=False,
+            )
+
+  # 2. Chan's Parallel Welford (k == 3: count, mean, m2)
+  if k == 3 and x_var.type.kind == "f":
+    for n_i, m_i, m2_i in itertools.permutations((0, 1, 2)):
+      nt = comp_vars[n_i].type.strong
+      mt = comp_vars[m_i].type.strong
+      m2t = comp_vars[m2_i].type.strong
+      if mt.kind != "f" or m2t is not mt or mt is not x_var.type.strong or nt.kind not in ("f", "i", "u"):
+        continue
+      an, am, am2 = Var("na", nt), Var("ma", mt), Var("m2a", m2t)
+      bn, bm, bm2 = Var("nb", nt), Var("mb", mt), Var("m2b", m2t)
+      nnew = Var("nnew", nt)
+      delta = Var("wdelta", mt)
+      an_f = cast(an, mt) if nt is not mt else an
+      bn_f = cast(bn, mt) if nt is not mt else bn
+      nnew_f = cast(nnew, mt) if nt is not mt else nnew
+      mnew = ops.prim("add", (am, ops.prim("div", (ops.prim("mul", (delta, bn_f), mt), nnew_f), mt)), mt)
+      m2_term = ops.prim(
+        "div",
+        (ops.prim("mul", (ops.prim("mul", (delta, delta), mt), ops.prim("mul", (an_f, bn_f), mt)), mt), nnew_f),
+        mt,
+      )
+      m2new = ops.prim("add", (ops.prim("add", (am2, bm2), m2t), m2_term), m2t)
+      c_stmts = [
+        Assign(nnew, ops.prim("add", (an, bn), nt)),
+        Assign(delta, ops.prim("sub", (bm, am), mt)),
+      ]
+      c_outs = [nnew, mnew, m2new]
+      one_n = Const(1.0 if nt.kind == "f" else 1, nt)
+      try:
+        cand_w = _eval_ir_block_sym(
+          c_stmts,
+          {
+            an.uid: sym_a[n_i],
+            am.uid: sym_a[m_i],
+            am2.uid: sym_a[m2_i],
+            bn.uid: _sym_const_for_type(1.0 if nt.kind == "f" else 1, nt),
+            bm.uid: sym_x,
+            bm2.uid: _sym_const_for_type(0.0, m2t),
+          },
+          c_outs,
+        )
+        cand_ordered = [None, None, None]
+        cand_ordered[n_i] = cand_w[0]
+        cand_ordered[m_i] = cand_w[1]
+        cand_ordered[m2_i] = cand_w[2]
+        ok, _ = _sym_equiv_all_worlds(cand_ordered, actual_out)
+      except _SymOverflow:
+        ok = False
+      if ok:
+        laws = _analyze_combiner_cached(c_stmts, [an, am, am2], [bn, bm, bm2], c_outs)
+        if len(laws) == 1 and laws[0].associative:
+          zero_n = 0.0 if nt.kind == "f" else 0
+          return _GeneralReduceSpec(
+            acc_vars=[comp_vars[n_i], comp_vars[m_i], comp_vars[m2_i]],
+            elem_exprs=[one_n, cast(x_expr, mt), Const(0.0, m2t)],
+            a_vars=[an, am, am2],
+            b_vars=[bn, bm, bm2],
+            combine_stmts=c_stmts,
+            combined_exprs=c_outs,
+            op_name="structured",
+            identity=(zero_n, 0.0, 0.0),
+            is_primitive=False,
+          )
+
+  # 3. Top-2 / Bottom-2 (k == 2, matching scalar type, ordered invariant a_top1 >= a_top2)
+  if k == 2 and comp_vars[0].type.strong is comp_vars[1].type.strong and comp_vars[0].type.strong is x_var.type.strong:
+    elt = comp_vars[0].type.strong
+    if elt.kind in ("f", "i", "u"):
+      for t1_i, t2_i in ((0, 1), (1, 0)):
+        init1 = prev_init.get(comp_vars[t1_i].uid)
+        init2 = prev_init.get(comp_vars[t2_i].uid)
+        for is_max in (True, False):
+          # Soundness: incremental top-2/bottom-2 matches the associative monoid iff initial top1 >= top2 (or <=)
+          if isinstance(init1, Const) and isinstance(init2, Const):
+            if is_max and float(init1.value) < float(init2.value):
+              continue
+            if not is_max and float(init1.value) > float(init2.value):
+              continue
+          elif not (isinstance(init1, Var) and isinstance(init2, Var) and init1.uid == init2.uid):
+            continue
+          ident_c = _identity_for_op("max" if is_max else "min", elt)
+          if ident_c is None:
+            continue
+          a1, a2 = Var("t1_a", elt), Var("t2_a", elt)
+          b1, b2 = Var("t1_b", elt), Var("t2_b", elt)
+          op_hi = "max" if is_max else "min"
+          op_lo = "min" if is_max else "max"
+          step_t1 = ops.prim(op_hi, (a1, b1), elt)
+          step_t2 = ops.prim(op_hi, (ops.prim(op_lo, (a1, b1), elt), a2), elt)
+          try:
+            cand_pair = _eval_ir_block_sym(
+              [], {a1.uid: sym_a[t1_i], a2.uid: sym_a[t2_i], b1.uid: sym_x}, [step_t1, step_t2]
+            )
+          except _SymOverflow:
+            continue
+          # Verify equivalence across all weak orderings of (a_0, a_1, x_in) satisfying a_{t1} >= a_{t2} (or <=)
+          n1, n2 = f"a_{t1_i}", f"a_{t2_i}"
+          worlds = _weak_orderings([n1, n2, "x_in"])
+          matched = True
+          for w in worlds:
+            if is_max and w[n1] < w[n2]:
+              continue
+            if not is_max and w[n1] > w[n2]:
+              continue
+            s_act1 = _simplify_in_world(actual_out[t1_i], {}, w, False)
+            s_act2 = _simplify_in_world(actual_out[t2_i], {}, w, False)
+            s_cnd1 = _simplify_in_world(cand_pair[0], {}, w, False)
+            s_cnd2 = _simplify_in_world(cand_pair[1], {}, w, False)
+            ok1 = _sym_equal(s_act1, s_cnd1) or _equal_under_ties(s_act1, s_cnd1, w)
+            ok2 = _sym_equal(s_act2, s_cnd2) or _equal_under_ties(s_act2, s_cnd2, w)
+            if not (ok1 and ok2):
+              matched = False
+              break
+          if matched:
+            m1_v = Var("t1_m", elt)
+            lo_v = Var("t_lo", elt)
+            m2_e = ops.prim(op_hi, (lo_v, ops.prim(op_hi, (a2, b2), elt)), elt)
+            c_stmts = [
+              Assign(m1_v, ops.prim(op_hi, (a1, b1), elt)),
+              Assign(lo_v, ops.prim(op_lo, (a1, b1), elt)),
+            ]
+            return _GeneralReduceSpec(
+              acc_vars=[comp_vars[t1_i], comp_vars[t2_i]],
+              elem_exprs=[cast(x_expr, elt), ident_c],
+              a_vars=[a1, a2],
+              b_vars=[b1, b2],
+              combine_stmts=c_stmts,
+              combined_exprs=[m1_v, m2_e],
+              op_name="structured",
+              identity=(ident_c.value, ident_c.value),
+              is_primitive=False,
+            )
+  return None
+
+
+def _analyze_component_reduce(
+  comp_vars: list[Var],
+  comp_stmts: list[Stmt],
+  core_hoisted: list[Stmt],
+  prev_init: dict[int, Expr],
+) -> _GeneralReduceSpec | None:
+  """Prove associativity of one coupled component via ``analyze_combiner_ir`` (or incremental lift)."""
+  extracted = _extract_component_combiner_ir(comp_stmts, comp_vars, core_hoisted)
+  if extracted is None:
+    return None
+  a_vars, ext_exprs, ext_vars, step_stmts, step_outs = extracted
+  k = len(comp_vars)
+
+  # Path A: Direct binary combiner F(a_0..a_{k-1}, b_0..b_{k-1}) -> out_0..out_{k-1}
+  if len(ext_vars) == k and k <= 4:
+    for perm in itertools.permutations(range(k)):
+      if not all(ext_vars[perm[i]].type.strong is a_vars[i].type.strong for i in range(k)):
+        continue
+      b_vars = [ext_vars[perm[i]] for i in range(k)]
+      elem_ordered = [ext_exprs[perm[i]] for i in range(k)]
+      laws = _analyze_combiner_cached(step_stmts, a_vars, b_vars, step_outs)
+      if len(laws) == 1 and laws[0].associative:
+        law = laws[0]
+        # Canonicalize single primitive ops (add/mul/min/max/and/or/bitand/bitor/bitxor)
+        if k == 1 and law.proof_method == "primitive" and law.canonical_op in ops.ASSOCIATIVE:
+          op_c = law.canonical_op
+          assert op_c is not None
+          elt = a_vars[0].type.strong
+          na, nb = Var(f"{comp_vars[0].name}_a", elt), Var(f"{comp_vars[0].name}_b", elt)
+          return _GeneralReduceSpec(
+            acc_vars=list(comp_vars),
+            elem_exprs=[cast(elem_ordered[0], elt)],
+            a_vars=[na],
+            b_vars=[nb],
+            combine_stmts=[],
+            combined_exprs=[_combine_expr(op_c, na, nb, elt)],
+            op_name=op_c,
+            identity=law.identity,
+            is_primitive=True,
+          )
+        # Reorder witnessed_monoid (argmin/argmax) so value is primary Fold and index is Carry
+        order = list(range(k))
+        if k == 2 and law.kind == "witnessed_monoid" and a_vars[0].type.kind in "iu" and a_vars[1].type.kind == "f":
+          order = [1, 0]
+        o_acc = [comp_vars[i] for i in order]
+        o_elem = [elem_ordered[i] for i in order]
+        o_a = [a_vars[i] for i in order]
+        o_b = [b_vars[i] for i in order]
+        o_out = [step_outs[i] for i in order]
+        o_id = tuple(law.identity[i] for i in order) if law.identity is not None else None
+
+        op_name = "structured"
+        if k == 1 and law.canonical_op and law.canonical_op != "structured":
+          op_name = law.canonical_op
+        elif law.kind == "witnessed_monoid":
+          op_name = _infer_witness_op_name(step_stmts, o_a, o_b)
+        elif law.kind == "rescaled_monoid" and k == 2:
+          op_name = "online_lse"
+
+        # Ensure non-primitive single-var folds have non-empty combine so lowering uses step()
+        comb_blk = list(step_stmts)
+        comb_outs = list(o_out)
+        if k == 1 and not comb_blk and op_name not in ops.ASSOCIATIVE:
+          tmp_r = Var(f"{o_acc[0].name}_c", o_a[0].type)
+          comb_blk = [Assign(tmp_r, cast(comb_outs[0], tmp_r.type))]
+          comb_outs = [tmp_r]
+        return _GeneralReduceSpec(
+          acc_vars=o_acc,
+          elem_exprs=[cast(e, v.type.strong) for e, v in zip(o_elem, o_a, strict=True)],
+          a_vars=o_a,
+          b_vars=o_b,
+          combine_stmts=comb_blk,
+          combined_exprs=comb_outs,
+          op_name=op_name,
+          identity=o_id,
+          is_primitive=False,
+        )
+
+  # Path B: Incremental single-element monoid lifting (Welford, online LSE, top-2 / bottom-2)
+  if len(ext_vars) == 1 and k in (2, 3):
+    return _try_lift_incremental_monoid(comp_vars, a_vars, ext_vars[0], ext_exprs[0], step_stmts, step_outs, prev_init)
+  return None
+
+
+def _emit_post_merge(spec: _GeneralReduceSpec, res_vars: list[Var], prev_init: dict[int, Expr]) -> list[Stmt]:
+  """Merge pre-loop carried state ``spec.acc_vars`` with ``res_vars`` using ``spec``'s combiner."""
+  # Skip combine when every pre-loop seed matches the proven algebraic identity!
+  if spec.identity is not None and len(spec.identity) == len(spec.acc_vars):
+    if all(
+      v.uid in prev_init and _is_identity_const(prev_init[v.uid], id_v, v.type.strong)
+      for v, id_v in zip(spec.acc_vars, spec.identity, strict=True)
+    ):
+      return [Assign(v, cast(rv, v.type)) for v, rv in zip(spec.acc_vars, res_vars, strict=True)]
+
+  subst: dict[int, Expr] = {}
+  for av, acc_v in zip(spec.a_vars, spec.acc_vars, strict=True):
+    subst[av.uid] = cast(acc_v, av.type)
+  for bv, rv in zip(spec.b_vars, res_vars, strict=True):
+    subst[bv.uid] = cast(rv, bv.type)
+  cl = Cloner(subst)
+  stmts: list[Stmt] = cl.block(spec.combine_stmts)
+  next_vals = [cl.expr(e) for e in spec.combined_exprs]
+  if len(spec.acc_vars) > 1:
+    saved = [Var(f"{v.name}_m", v.type) for v in spec.acc_vars]
+    for sv, nv in zip(saved, next_vals, strict=True):
+      stmts.append(Assign(sv, cast(nv, sv.type)))
+    for v, sv in zip(spec.acc_vars, saved, strict=True):
+      stmts.append(Assign(v, sv))
+  else:
+    stmts.append(Assign(spec.acc_vars[0], cast(next_vals[0], spec.acc_vars[0].type)))
+  return stmts
+
+
 def _try_lift_reduce(
   prev_stmts: list[Stmt],
   loop: ForRange,
@@ -996,7 +1698,11 @@ def _try_lift_reduce(
   live_after: set[int],
   facts: IndexFacts,
 ) -> tuple[int, list[Stmt]] | None:
-  """Lift an associative scalar / multi-accumulator / argmin-argmax ``ForRange`` to :class:`IndexReduce`.
+  """Lift any associative scalar or coupled ``ForRange`` reduction to :class:`IndexReduce`.
+
+  Uses ``analyze_combiner_ir`` from :mod:`parakeet.transforms.algebraic_properties` to
+  certify arbitrary associative scalar and coupled combiners (including bitwise ops,
+  ``logaddexp``, argmin/argmax, online LSE, Welford, top-2, and custom associative monoids).
 
   Returns ``(keep_prev_count, replacement_stmts)`` where ``prev_stmts[:keep_prev_count]`` is kept
   and ``prev_stmts[keep_prev_count:] + [loop]`` is replaced by ``replacement_stmts``.
@@ -1040,195 +1746,81 @@ def _try_lift_reduce(
   if guarded is not None:
     return len(prev_stmts), guarded
 
-  # All updates to live_carried must appear at the end of clean_body as top-level Assign(acc, expr)
-  # (each live_carried assigned exactly once in clean_body).
-  top_updates: dict[int, tuple[int, Assign]] = {}
-  for idx_s, s in enumerate(clean_body):
-    if isinstance(s, Assign) and s.var.uid in carried_uids:
-      if s.var.uid in top_updates:
-        return None
-      top_updates[s.var.uid] = (idx_s, s)
-  if set(top_updates) != carried_uids:
+  # Special case: seeded `range(1, M)` argmin/argmax collapse (e.g. `nearest_loop`)
+  if _is_const_int(loop.start, 1) and len(live_carried) == 2:
+    top_updates: dict[int, tuple[int, Assign]] = {}
+    ok_top = True
+    for idx_s, s in enumerate(clean_body):
+      if isinstance(s, Assign) and s.var.uid in carried_uids:
+        if s.var.uid in top_updates:
+          ok_top = False
+          break
+        top_updates[s.var.uid] = (idx_s, s)
+    if ok_top and set(top_updates) == carried_uids:
+      non_upd = [s for idx_s, s in enumerate(clean_body) if idx_s not in {p for p, _ in top_updates.values()}]
+      defs = _local_def_map(non_upd)
+      if_stmts = [(idx_s, s) for idx_s, s in enumerate(clean_body) if isinstance(s, If)]
+      if len(if_stmts) == 1:
+        if_idx, if_stmt = if_stmts[0]
+        if_targets = {s.var.uid for s in if_stmt.then if isinstance(s, Assign)}
+        v0, v1 = live_carried[0], live_carried[1]
+        u0 = _resolve_expr(top_updates[v0.uid][1].value, defs, if_targets, 4)
+        u1 = _resolve_expr(top_updates[v1.uid][1].value, defs, if_targets, 4)
+        if isinstance(u0, Var) and isinstance(u1, Var) and {u0.uid, u1.uid} == if_targets:
+          carried_dep_1: set[int] = set(carried_uids)
+          ch = True
+          while ch:
+            ch = False
+            for s in non_upd:
+              if _used_var_uids_stmts([s]) & carried_dep_1:
+                for v in ir.stmt_defs(s):
+                  if v.uid not in carried_dep_1:
+                    carried_dep_1.add(v.uid)
+                    ch = True
+          for vv, iv_cand in ((v0, v1), (v1, v0)):
+            if iv_cand.type.kind not in "iu":
+              continue
+            m = _match_if_argminmax(if_stmt, vv, iv_cand, defs)
+            if m is not None:
+              op_arg, cand_val, cand_idx, nan_prop = m
+              core_arg = [
+                s
+                for idx_s, s in enumerate(clean_body)
+                if idx_s != if_idx
+                and idx_s not in {p for p, _ in top_updates.values()}
+                and not (isinstance(s, Assign) and (_used_var_uids_expr(s.value) & (carried_dep_1 | if_targets)))
+              ]
+              if not (_used_var_uids_stmts(core_arg) & (carried_dep_1 | if_targets)) and not (
+                (_used_var_uids_expr(cand_val) | _used_var_uids_expr(cand_idx)) & (carried_dep_1 | if_targets)
+              ):
+                spec_arg = _ArgReduceSpec(vv, iv_cand, op_arg, cand_val, cand_idx, nan_prop)
+                collapsed = _try_collapse_seeded_argreduce(prev_stmts, loop, spec_arg, core_arg, defs, owner, facts)
+                if collapsed is not None:
+                  return collapsed
     return None
-  # Ensure no nested assignment to carried_uids inside If/sub-blocks
-  for s in clean_body:
-    if isinstance(s, Assign) and s.var.uid in carried_uids:
-      continue
-    if any(isinstance(sub, Assign) and sub.var.uid in carried_uids for sub in ir.walk_stmts([s])):
-      return None
 
-  # Build local definition map and transitive carried-state dependence closure so coupled
-  # recurrences (like Lorenz RK4 `x2 = x + 0.5*dt*k1; x += ...`) are never mis-lifted!
-  non_upd = [s for idx_s, s in enumerate(clean_body) if idx_s not in {p for p, _ in top_updates.values()}]
-  defs = _local_def_map(non_upd)
-  carried_dep: set[int] = set(carried_uids)
-  changed = True
-  while changed:
-    changed = False
-    for s in non_upd:
-      if _used_var_uids_stmts([s]) & carried_dep:
-        for v in ir.stmt_defs(s):
-          if v.uid not in carried_dep:
-            carried_dep.add(v.uid)
-            changed = True
-
-  # Pattern 1: Argmin / Argmax winner tuple (2 live carried scalars updated by one If)
-  if len(live_carried) == 2:
-    if_stmts = [(idx_s, s) for idx_s, s in enumerate(clean_body) if isinstance(s, If)]
-    if len(if_stmts) == 1:
-      if_idx, if_stmt = if_stmts[0]
-      if_targets = {s.var.uid for s in if_stmt.then if isinstance(s, Assign)}
-      v0, v1 = live_carried[0], live_carried[1]
-      # Verify both carried assigns pull directly from the two If targets
-      u0 = _resolve_expr(top_updates[v0.uid][1].value, defs, if_targets, 4)
-      u1 = _resolve_expr(top_updates[v1.uid][1].value, defs, if_targets, 4)
-      if isinstance(u0, Var) and isinstance(u1, Var) and {u0.uid, u1.uid} == if_targets:
-        # Try both (val, idx) orientations
-        arg_match: _ArgReduceSpec | None = None
-        for vv, iv_cand in ((v0, v1), (v1, v0)):
-          if iv_cand.type.kind not in "iu":
-            continue
-          m = _match_if_argminmax(if_stmt, vv, iv_cand, defs)
-          if m is not None:
-            op, cand_val, cand_idx, nan_prop = m
-            # Core body = everything before the If and without carried-dependent statements
-            core = [
-              s
-              for idx_s, s in enumerate(clean_body)
-              if idx_s != if_idx
-              and idx_s not in {p for p, _ in top_updates.values()}
-              and not (isinstance(s, Assign) and (_used_var_uids_expr(s.value) & (carried_dep | if_targets)))
-            ]
-            if _used_var_uids_stmts(core) & (carried_dep | if_targets):
-              continue
-            if _used_var_uids_expr(cand_val) & (carried_dep | if_targets) or _used_var_uids_expr(cand_idx) & (
-              carried_dep | if_targets
-            ):
-              continue
-            arg_match = _ArgReduceSpec(vv, iv_cand, op, cand_val, cand_idx, nan_prop)
-            break
-        if arg_match is not None:
-          # Try collapsing seeded `range(1, M)` with j=0 seed immediately before loop!
-          collapsed = _try_collapse_seeded_argreduce(prev_stmts, loop, arg_match, core, defs, owner, facts)
-          if collapsed is not None:
-            return collapsed
-          # Otherwise lift `for j in range(start, stop)` directly if start == 0
-          if _is_const_int(loop.start, 0):
-            iv = Var(loop.var.name, I)
-            sc = Scope("reduce", parent=owner)
-            cl = Cloner({loop.var.uid: iv})
-            new_body = _clone_loop_body(core, loop.scope, sc, cl)
-            elt = arg_match.val_var.type
-            best_a, cand_b = Var("best", elt), Var("x", elt)
-            where_a, idx_b = Var("where", Int64), Var("idx", Int64)
-            cmp_op = "lt" if arg_match.op == "argmin" else "gt"
-            better = ops.prim(cmp_op, (cand_b, best_a), Bool)
-            if elt.kind == "f" and arg_match.nan_prop:
-              better = ops.land(
-                ops.lor(better, ops.prim("isnan", (cand_b,), Bool)), ops.lnot(ops.prim("isnan", (best_a,), Bool))
-              )
-            take = Var("take", Bool)
-            best_res = Var("best", elt)
-            arg_res = Var("arg", Int64)
-            empty = ErrorInfo("ValueError", f"attempt to get {arg_match.op} of an empty sequence", None)
-            fold = Fold(
-              best_res,
-              cl.expr(arg_match.cand_val),
-              best_a,
-              cand_b,
-              [Assign(take, better)],
-              ops.select(take, cand_b, best_a),
-              init=None,
-              op=arg_match.op,
-              empty=empty,
-              carries=[
-                Carry(
-                  arg_res,
-                  cast(cl.expr(arg_match.cand_idx), Int64),
-                  where_a,
-                  idx_b,
-                  ops.select(take, idx_b, where_a),
-                )
-              ],
-            )
-            # Merge with pre-loop initial seed inside `if stop > 0:` so stop == 0 keeps initial values
-            m_better = ops.prim(cmp_op, (best_res, arg_match.val_var), Bool)
-            if elt.kind == "f" and arg_match.nan_prop:
-              m_better = ops.land(
-                ops.lor(m_better, ops.prim("isnan", (best_res,), Bool)),
-                ops.lnot(ops.prim("isnan", (arg_match.val_var,), Bool)),
-              )
-            m_take = Var("take_m", Bool)
-            guard_body = [
-              IndexReduce((loop.stop,), (iv,), new_body, [fold], sc, owner, False, None),
-              Assign(m_take, m_better),
-              Assign(arg_match.val_var, ops.select(m_take, best_res, arg_match.val_var)),
-              Assign(arg_match.idx_var, ops.select(m_take, cast(arg_res, arg_match.idx_var.type), arg_match.idx_var)),
-            ]
-            return len(prev_stmts), [If(cmp("gt", loop.stop, ZERO), guard_body, [])]
-
-  # Pattern 2: Standard scalar / multi-accumulator monoids (`add`, `mul`, `min`, `max`)
   if not _is_const_int(loop.start, 0):
     return None
-  specs: list[_ScalarReduceSpec] = []
-  consumed_ifs: set[int] = set()
-  consumed_if_vars: set[int] = set()
 
-  for acc in live_carried:
-    _, upd = top_updates[acc.uid]
-    # Check binary op: acc = op(acc, rhs) or op(rhs, acc)
-    r_val = _resolve_expr(upd.value, defs, carried_uids, 4)
-    if isinstance(r_val, Prim) and r_val.op in _REDUCE_BINOPS and len(r_val.args) == 2:
-      x, y = r_val.args
-      if isinstance(x, Var) and x.uid == acc.uid and not (_used_var_uids_expr(y) & carried_dep):
-        specs.append(_ScalarReduceSpec(acc, r_val.op, y))
-        continue
-      if isinstance(y, Var) and y.uid == acc.uid and not (_used_var_uids_expr(x) & carried_dep):
-        specs.append(_ScalarReduceSpec(acc, r_val.op, x))
-        continue
-    # Check `if cand > acc: m_n = cand else: m_n = acc; acc = m_n`
-    matched_if = False
-    for idx_s, s in enumerate(clean_body):
-      if isinstance(s, If) and len(s.then) == 1 and isinstance(s.then[0], Assign):
-        t_uid = s.then[0].var.uid
-        u_r = _resolve_expr(upd.value, defs, {t_uid}, 4)
-        if isinstance(u_r, Var) and u_r.uid == t_uid:
-          mm = _match_if_minmax(s, acc, defs)
-          if mm is not None:
-            op, cand = mm
-            if not (_used_var_uids_expr(cand) & carried_dep):
-              specs.append(_ScalarReduceSpec(acc, op, cand))
-              consumed_ifs.add(idx_s)
-              consumed_if_vars.add(t_uid)
-              matched_if = True
-              break
-    if not matched_if:
-      return None
-
-  # Core body = statements not computing or depending on carried state
-  upd_indices = {p for p, _ in top_updates.values()} | consumed_ifs
-  drop_uids = carried_dep | consumed_if_vars
+  # Partition clean_body into carried-independent core_body and carried-dependent update_stmts
+  carried_dep: set[int] = set(carried_uids)
   core_body: list[Stmt] = []
-  for idx_s, s in enumerate(clean_body):
-    if idx_s in upd_indices:
-      continue
-    if isinstance(s, Assign) and (_used_var_uids_expr(s.value) & drop_uids):
-      continue
-    core_body.append(s)
+  update_stmts: list[Stmt] = []
+  for s in clean_body:
+    s_defs = {v.uid for sub in ir.walk_stmts([s]) for v in ir.stmt_defs(sub)}
+    s_uses = _used_var_uids_stmts([s])
+    if (s_defs & carried_uids) or (s_uses & carried_dep):
+      update_stmts.append(s)
+      carried_dep.update(s_defs)
+    else:
+      core_body.append(s)
 
-  if _used_var_uids_stmts(core_body) & drop_uids:
+  if not update_stmts or not _update_stmts_are_pure_scalar(update_stmts):
     return None
-  if any(_used_var_uids_expr(sp.rhs) & drop_uids for sp in specs):
+  if _used_var_uids_stmts(core_body) & carried_dep:
     return None
 
-  # Build IndexReduce with one Fold per accumulator
-  n = Var("n_red", I)
-  iv = Var(loop.var.name, I)
-  sc = Scope("reduce", parent=owner)
-  cl = Cloner({loop.var.uid: iv})
-  new_body = _clone_loop_body(core_body, loop.scope, sc, cl)
-
-  # Check if preceding statements initialize acc to the monoid identity so we avoid a redundant post-combine
+  # Collect pre-loop initial scalar definitions for identity detection and top-2 ordering guard
   prev_init: dict[int, Expr] = {}
   for s in reversed(prev_stmts):
     if isinstance(s, Assign) and s.var.uid in carried_uids and s.var.uid not in prev_init:
@@ -1238,25 +1830,69 @@ def _try_lift_reduce(
     else:
       break
 
-  folds: list[Fold] = []
-  post_assigns: list[Stmt] = []
-  for sp in specs:
-    elt = sp.acc_var.type
-    ident = _identity_for_op(sp.op, elt)
-    if ident is None:
+  # Partition live_carried into coupled connected components and certify each via analyze_combiner_ir
+  comps = _partition_carried_components(update_stmts, live_carried)
+  core_hoisted: list[Stmt] = []
+  specs: list[_GeneralReduceSpec] = []
+  for comp in comps:
+    comp_vars = [live_carried[i] for i in comp]
+    comp_stmts = _slice_component_updates(update_stmts, {v.uid for v in comp_vars})
+    spec = _analyze_component_reduce(comp_vars, comp_stmts, core_hoisted, prev_init)
+    if spec is None:
       return None
-    a_v = Var(f"{sp.acc_var.name}_a", elt)
-    b_v = Var(f"{sp.acc_var.name}_b", elt)
-    res_v = Var(f"{sp.acc_var.name}_red", elt)
-    comb = _combine_expr(sp.op, a_v, b_v, elt)
-    folds.append(Fold(res_v, cl.expr(sp.rhs), a_v, b_v, [], comb, init=ident, op=sp.op))
-    if sp.acc_var.uid in prev_init and _is_identity_const(prev_init[sp.acc_var.uid], sp.op, elt):
-      post_assigns.append(Assign(sp.acc_var, res_v))
-    else:
-      post_assigns.append(Assign(sp.acc_var, _combine_expr(sp.op, sp.acc_var, res_v, elt)))
+    specs.append(spec)
 
-  red = IndexReduce((n,), (iv,), new_body, folds, sc, owner, False, None)
-  return len(prev_stmts), [Assign(n, imax(loop.stop, ZERO)), red, *post_assigns]
+  full_core = [*core_body, *core_hoisted]
+  iv = Var(loop.var.name, I)
+  sc = Scope("reduce", parent=owner)
+  cl = Cloner({loop.var.uid: iv})
+  new_body = _clone_loop_body(full_core, loop.scope, sc, cl)
+
+  # Lowering requires all folds in one IndexReduce to agree on seeded vs unseeded,
+  # and folds with carries must be unseeded (init=None) guarded by `stop > 0`.
+  all_seeded = all(
+    len(sp.acc_vars) == 1
+    and sp.identity is not None
+    and _const_for_identity(sp.identity[0], sp.a_vars[0].type) is not None
+    for sp in specs
+  )
+
+  folds: list[Fold] = []
+  post_stmts: list[Stmt] = []
+  for sp in specs:
+    res_vars = [Var(f"{v.name}_red", av.type) for v, av in zip(sp.acc_vars, sp.a_vars, strict=True)]
+    elem_cloned = [cl.expr(e) for e in sp.elem_exprs]
+    carries = [
+      Carry(res_vars[j], elem_cloned[j], sp.a_vars[j], sp.b_vars[j], sp.combined_exprs[j])
+      for j in range(1, len(sp.acc_vars))
+    ]
+    init_c = _const_for_identity(sp.identity[0], sp.a_vars[0].type) if all_seeded and sp.identity is not None else None
+    empty_err = None
+    if not all_seeded and sp.op_name in ("argmin", "argmax"):
+      empty_err = ErrorInfo("ValueError", f"attempt to get {sp.op_name} of an empty sequence", None)
+    folds.append(
+      Fold(
+        result=res_vars[0],
+        value=elem_cloned[0],
+        a=sp.a_vars[0],
+        b=sp.b_vars[0],
+        combine=sp.combine_stmts,
+        combined=sp.combined_exprs[0],
+        init=init_c,
+        op=sp.op_name,
+        empty=empty_err,
+        carries=carries,
+      )
+    )
+    post_stmts.extend(_emit_post_merge(sp, res_vars, prev_init))
+
+  if all_seeded:
+    n = Var("n_red", I)
+    red = IndexReduce((n,), (iv,), new_body, folds, sc, owner, False, None)
+    return len(prev_stmts), [Assign(n, imax(loop.stop, ZERO)), red, *post_stmts]
+
+  red = IndexReduce((loop.stop,), (iv,), new_body, folds, sc, owner, False, None)
+  return len(prev_stmts), [If(cmp("gt", loop.stop, ZERO), [red, *post_stmts], [])]
 
 
 # ---------------------------------------------------------------------------
@@ -1562,30 +2198,125 @@ def _unwrap_neg_guard(
   return expr
 
 
-def _replace_buf_loads_expr(expr: Expr, buf_uid: int, repl: Expr) -> Expr:
-  if isinstance(expr, Load) and expr.buf.uid == buf_uid:
-    return repl
+def _replace_buf_loads_map_expr(expr: Expr, repl_by_buf: dict[int, Expr]) -> Expr:
+  if isinstance(expr, Load) and expr.buf.uid in repl_by_buf:
+    return repl_by_buf[expr.buf.uid]
   if isinstance(expr, Prim):
-    args = tuple(_replace_buf_loads_expr(a, buf_uid, repl) for a in expr.args)
+    args = tuple(_replace_buf_loads_map_expr(a, repl_by_buf) for a in expr.args)
     return expr if all(x is y for x, y in zip(args, expr.args)) else Prim(expr.op, args, expr.type)
   if isinstance(expr, ir.Cast):
-    arg = _replace_buf_loads_expr(expr.arg, buf_uid, repl)
+    arg = _replace_buf_loads_map_expr(expr.arg, repl_by_buf)
     return expr if arg is expr.arg else ir.Cast(arg, expr.type)
   return expr
 
 
 class _WavefrontBodyCloner(Cloner):
-  """Clone a 2D DP inner loop body while replacing causal ``Load(dp_buf, ...)`` with predecessor vars."""
+  """Clone an N-D multi-buffer DP body replacing DP ``Load``s with predecessor / intra-cell vars."""
 
-  def __init__(self, subst: dict[int, Expr], dp_uid: int, load_map: dict[int, Var]):
+  def __init__(self, subst: dict[int, Expr], dp_uids: set[int], load_map: dict[int, Var]):
     super().__init__(subst)
-    self._dp_uid = dp_uid
+    self._dp_uids = dp_uids
     self._load_map = load_map
 
   def expr(self, e: Expr) -> Expr:
-    if isinstance(e, Load) and e.buf.uid == self._dp_uid:
+    if isinstance(e, Load) and e.buf.uid in self._dp_uids:
       return self._load_map[id(e)]
     return super().expr(e)
+
+
+def _nd_row_major(coords: tuple[Expr, ...], dims: tuple[Expr, ...]) -> Expr:
+  acc: Expr = coords[0]
+  for c, d in zip(coords[1:], dims[1:], strict=True):
+    acc = iadd(imul(acc, d), c)
+  return acc
+
+
+def _match_const_fill_map(
+  prev_out: list[Stmt],
+  alloc_idx: int,
+  dp_buf: Var,
+  total_count: Expr,
+  facts: IndexFacts,
+) -> tuple[int, Expr] | None:
+  """Match a single pure constant-fill ``IndexMap`` initializing ``dp_buf`` (e.g. ``np.full``)."""
+  found: tuple[int, Expr] | None = None
+  for idx in range(alloc_idx + 1, len(prev_out)):
+    s = prev_out[idx]
+    _, w = buffer_accesses([s])
+    if dp_buf.uid not in w:
+      continue
+    if found is not None or not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+      return None
+    clean = [t for t in s.body if not isinstance(t, (Comment, ReleaseScope))]
+    if any(not isinstance(t, (Assign, Store)) for t in clean):
+      return None
+    stores = [t for t in clean if isinstance(t, Store)]
+    if len(stores) != 1 or stores[0].buf.uid != dp_buf.uid or stores[0].atomic is not None:
+      return None
+    if not facts.same_expr(iprod(s.shape), total_count):
+      return None
+    lfacts = facts.fork()
+    for t in clean:
+      lfacts.record_stmt(t)
+    if not lfacts.same_expr(stores[0].index, _nd_row_major(s.index, s.shape)):
+      return None
+    defs = _local_def_map(clean)
+    val = _resolve_expr(stores[0].value, defs, set(), 8)
+    idx_uids = {v.uid for v in s.index}
+    if any(isinstance(sub, (Load, RtCall)) for sub in ir.walk_expr(val)):
+      return None
+    if _used_var_uids_expr(val) & (idx_uids | set(defs)):
+      return None
+    found = (idx, cast(val, dp_buf.type.elt))
+  return found
+
+
+def _decompose_nd_offset(
+  diff: AffineExpr,
+  stride_polys: list[AffineExpr],
+  k_bounds: list[int],
+  cand_cache: dict[AffineExpr, tuple[int, ...]] | None,
+) -> tuple[int, ...] | None:
+  """Recover causal offset ``(d_0, ..., d_{rank-1})`` with ``0 <= d_r <= k_bounds[r]`` from ``diff``."""
+  if diff.is_const() == 0:
+    return (0,) * len(k_bounds)
+  if cand_cache is not None:
+    return cand_cache.get(diff)
+  # Symbolic monomial peeling for high-rank / large-radius stencils
+  rem = diff
+  rank = len(k_bounds)
+  out = [0] * rank
+  for r in range(rank):
+    sp = stride_polys[r]
+    sp_c = sp.is_const()
+    if sp_c is not None and sp_c > 0:
+      rem_c = rem.is_const()
+      if rem_c is None:
+        return None
+      q = rem_c // sp_c
+      if q < 0 or q > k_bounds[r]:
+        return None
+      out[r] = q
+      rem = rem.add(sp, -q)
+    else:
+      # Pick a monomial in sp that does not appear in any later stride_poly
+      later_mons = {m for sp2 in stride_polys[r + 1 :] for m, _ in sp2.terms}
+      pivot = next(((m, c) for m, c in sp.terms if m not in later_mons and c > 0), None)
+      if pivot is None:
+        return None
+      pm, pc = pivot
+      rem_dict = dict(rem.terms)
+      rc = rem_dict.get(pm, 0)
+      if rc < 0 or rc % pc != 0:
+        return None
+      q = rc // pc
+      if q < 0 or q > k_bounds[r]:
+        return None
+      out[r] = q
+      rem = rem.add(sp, -q)
+  if rem.is_const() != 0:
+    return None
+  return tuple(out)
 
 
 def _try_lift_wavefront(
@@ -1600,51 +2331,68 @@ def _try_lift_wavefront(
   alloc_map: dict[int, Alloc],
   facts: IndexFacts,
   in_parallel: bool,
-) -> tuple[int, list[Stmt]] | None:
-  """Lift a canonical 2D causal DP loop into ``IndexWavefront`` with O(min(M, N)) memory.
+) -> tuple[list[int], list[Stmt]] | None:
+  """Lift a canonical N-D (rank ``d >= 2``), single- or multi-buffer causal DP loop
+  (e.g. 2D/3D DP or affine-gap Gotoh ``(H, E, F)``) into :class:`IndexWavefront`.
 
   Matches::
 
-    dp = np.zeros((M, N), dtype=...)
-    for i in range(k_i, M):
-      for j in range(k_j, N):
-        dp[i, j] = f(dp[i - di, j - dj], ...)   # 0 <= di <= k_i, 0 <= dj <= k_j, (di, dj) != (0, 0)
-    ... dp[M - 1, N - 1] ...                    # sole non-escaping read of dp
+    dp_0 = np.zeros(dims)  # or np.full(dims, c_0)
+    ...
+    for i_0 in range(k_0, D_0):
+      ...
+      for i_{d-1} in range(k_{d-1}, D_{d-1}):
+        dp_f[i_0, ..., i_{d-1}] = step(dp_g[i_0 - d_0, ..., i_{d-1} - d_{d-1}], ...)
+    ... dp_f[D_0 - 1, ..., D_{d-1} - 1] ...
   """
   if in_parallel or outer.scope.owned:
     return None
-  k_i = _const_pos_int(outer.start)
-  if k_i is None or k_i > 4 or not _is_const_int(outer.step, 1):
-    return None
-  outer_clean = [s for s in outer.body if not isinstance(s, (Comment, ReleaseScope))]
-  if not outer_clean or not isinstance(outer_clean[-1], ForRange):
-    return None
+
+  # Collect maximal nested ForRange chain [loop_0, ..., loop_{d-1}] (d >= 2)
+  loops: list[ForRange] = []
+  k_bounds: list[int] = []
   hoisted_pre: list[Stmt] = []
-  for pre in outer_clean[:-1]:
-    if not isinstance(pre, Assign) or isinstance(pre.var.type, BufType):
+  loop_var_uids: set[int] = set()
+  cur_loop: ForRange = outer
+  while True:
+    kr = _const_pos_int(cur_loop.start)
+    if kr is None or not _is_const_int(cur_loop.step, 1) or cur_loop.scope.owned:
       return None
-    if pre.var.uid in outer_vars or outer.var.uid in _used_var_uids_expr(pre.value):
+    if loop_var_uids & _used_var_uids_expr(cur_loop.stop):
       return None
-    if not _is_pure_scalar_expr(pre.value, allow_trapping=False):
+    loops.append(cur_loop)
+    k_bounds.append(kr)
+    loop_var_uids.add(cur_loop.var.uid)
+    clean_cur = [s for s in cur_loop.body if not isinstance(s, (Comment, ReleaseScope))]
+    if not clean_cur:
       return None
-    hoisted_pre.append(pre)
-  inner = outer_clean[-1]
-  k_j = _const_pos_int(inner.start)
-  if k_j is None or k_j > 4 or not _is_const_int(inner.step, 1) or inner.scope.owned:
-    return None
-  if outer.var.uid in _used_var_uids_expr(inner.stop):
+    if isinstance(clean_cur[-1], ForRange):
+      # Intermediate nesting level: allow only pure loop-invariant scalar prelude
+      for pre in clean_cur[:-1]:
+        if not isinstance(pre, Assign) or isinstance(pre.var.type, BufType):
+          return None
+        if pre.var.uid in outer_vars or (loop_var_uids & _used_var_uids_expr(pre.value)):
+          return None
+        if not _is_pure_scalar_expr(pre.value, allow_trapping=False):
+          return None
+        hoisted_pre.append(pre)
+      cur_loop = clean_cur[-1]
+      continue
+    inner_clean = clean_cur
+    break
+
+  rank = len(loops)
+  if rank < 2 or _has_forbidden_control(inner_clean):
     return None
 
-  inner_clean = [s for s in inner.body if not isinstance(s, (Comment, ReleaseScope))]
-  if not inner_clean or _has_forbidden_control(inner_clean):
-    return None
-
-  # Inner body must be pure scalar (Assign, If, Check) plus exactly one top-level Store
+  # Inner body must be pure scalar (Assign, If, Check) plus 1+ top-level Stores to distinct DP buffers
   stores: list[tuple[int, Store]] = []
+  seen_store_bufs: set[int] = set()
   for idx_s, s in enumerate(inner_clean):
     if isinstance(s, Store):
-      if s.atomic is not None:
+      if s.atomic is not None or not isinstance(s.buf.type, BufType) or s.buf.uid in seen_store_bufs:
         return None
+      seen_store_bufs.add(s.buf.uid)
       stores.append((idx_s, s))
     elif isinstance(s, (Assign, Check)):
       continue
@@ -1654,110 +2402,156 @@ def _try_lift_wavefront(
           return None
     else:
       return None
-  if len(stores) != 1:
+  if not stores:
     return None
-  store_pos, dp_store = stores[0]
-  dp_buf = dp_store.buf
-  if not isinstance(dp_buf.type, BufType):
-    return None
+
+  dp_bufs = [st.buf for _, st in stores]
+  dp_uids = {b.uid for b in dp_bufs}
+  buf_to_field = {b.uid: f for f, b in enumerate(dp_bufs)}
+  store_pos_by_uid = {st.buf.uid: pos for pos, st in stores}
 
   # Reject any outer variable mutation inside inner body
   for s in ir.walk_stmts(inner_clean):
     if isinstance(s, Assign) and s.var.uid in outer_vars:
       return None
-  # No reads of dp_buf after the single store within the same iteration
-  if any(
-    isinstance(sub, Load) and sub.buf.uid == dp_buf.uid
-    for s in inner_clean[store_pos + 1 :]
-    for e in ir.stmt_exprs(s)
-    for sub in ir.walk_expr(e)
-  ):
-    return None
 
-  # Target buffer must be a zero-initialized local Alloc owned by `owner` and located in `prev_out`
-  dp_alloc = alloc_map.get(dp_buf.uid)
-  if dp_alloc is None or not dp_alloc.zero or dp_buf not in owner.owned:
-    return None
-  alloc_idx = next((idx for idx, s in enumerate(prev_out) if s is dp_alloc), None)
-  if alloc_idx is None:
-    return None
-
-  # dp_buf must not escape in fn.results or alias any other buffer read in the loop
-  for r in fn.results:
-    if isinstance(r, Expr) and dp_buf.uid in _used_var_uids_expr(r):
-      return None
-    if isinstance(r, ir.ArrayResult) and r.buf.uid == dp_buf.uid:
-      return None
-  inner_reads, _ = buffer_accesses(inner_clean)
-  other_reads = inner_reads - {dp_buf.uid}
-  if buffers.may_alias(other_reads, {dp_buf.uid}):
-    return None
-
-  # Verify dp_alloc has count == M * N and dp_store writes to i * N + j
-  m_dim, n_dim = outer.stop, inner.stop
+  # Validate every DP buffer: local Alloc in prev_out (zeroed or constant-filled), non-escaping, non-aliasing
+  dims = tuple(lp.stop for lp in loops)
+  total_count = iprod(dims)
   facts_local = facts.fork()
   for pre in hoisted_pre:
     facts_local.record_stmt(pre)
-  facts_local.vars_by_uid[outer.var.uid] = outer.var
-  facts_local.vars_by_uid[inner.var.uid] = inner.var
-  if not facts_local.same_expr(dp_alloc.count, imul(m_dim, n_dim)):
+  for lp in loops:
+    facts_local.vars_by_uid[lp.var.uid] = lp.var
+
+  dp_allocs: list[Alloc] = []
+  drop_prev_indices: list[int] = []
+  allowed_init_ids: set[int] = set()
+  init_exprs: list[Expr] = []
+
+  for dp_buf in dp_bufs:
+    dp_alloc = alloc_map.get(dp_buf.uid)
+    if dp_alloc is None or dp_buf not in owner.owned:
+      return None
+    alloc_idx = next((idx for idx, s in enumerate(prev_out) if s is dp_alloc), None)
+    if alloc_idx is None:
+      return None
+    if not facts_local.same_expr(dp_alloc.count, total_count):
+      return None
+    for r in fn.results:
+      if isinstance(r, Expr) and dp_buf.uid in _used_var_uids_expr(r):
+        return None
+      if isinstance(r, ir.ArrayResult) and r.buf.uid == dp_buf.uid:
+        return None
+    elt = dp_buf.type.elt
+    if dp_alloc.zero:
+      zval: object = False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0)
+      init_exprs.append(Const(zval, elt))
+      drop_prev_indices.append(alloc_idx)
+      allowed_init_ids.add(id(dp_alloc))
+    else:
+      fill_hit = _match_const_fill_map(prev_out, alloc_idx, dp_buf, total_count, facts_local)
+      if fill_hit is None:
+        return None
+      fill_idx, fill_val = fill_hit
+      init_exprs.append(fill_val)
+      drop_prev_indices.extend((alloc_idx, fill_idx))
+      allowed_init_ids.add(id(dp_alloc))
+      allowed_init_ids.update(id(sub) for sub in ir.walk_stmts([prev_out[fill_idx]]))
+    dp_allocs.append(dp_alloc)
+
+  inner_reads, _ = buffer_accesses(inner_clean)
+  other_reads = inner_reads - dp_uids
+  if buffers.may_alias(other_reads, dp_uids):
     return None
+
+  # Verify every Store writes to exact row-major cell (i_0, ..., i_{d-1})
   defs = _local_def_map(inner_clean)
-  stop_uids = {outer.var.uid, inner.var.uid}
-  lower_bounds = {outer.var.uid: k_i, inner.var.uid: k_j}
+  stop_uids = set(loop_var_uids)
+  lower_bounds = {lp.var.uid: kr for lp, kr in zip(loops, k_bounds, strict=True)}
+  expected_store = _nd_row_major(tuple(lp.var for lp in loops), dims)
+  store_poly = facts_local.affine(expected_store)
 
-  store_idx_u = _unwrap_neg_guard(dp_store.index, defs, stop_uids, lower_bounds, facts_local)
-  expected_store = iadd(imul(outer.var, n_dim), inner.var)
-  if not facts_local.same_expr(store_idx_u, expected_store):
+  for _, dp_store in stores:
+    store_idx_u = _unwrap_neg_guard(dp_store.index, defs, stop_uids, lower_bounds, facts_local)
+    if not facts_local.same_expr(store_idx_u, expected_store):
+      return None
+
+  # Build per-axis stride polynomials and optional fast lookup table for offset decomposition
+  strides: list[Expr] = [ONE] * rank
+  for r in range(rank - 2, -1, -1):
+    strides[r] = imul(dims[r + 1], strides[r + 1])
+  stride_polys = [facts_local.affine(st_e) for st_e in strides]
+  total_offs = 1
+  for kr in k_bounds:
+    total_offs *= kr + 1
+  cand_cache: dict[AffineExpr, tuple[int, ...]] | None = None
+  if total_offs <= 512:
+    cand_cache = {}
+    for off in itertools.product(*(range(kr + 1) for kr in k_bounds)):
+      if not any(off):
+        continue
+      poly = AffineExpr(())
+      for d_r, sp in zip(off, stride_polys, strict=True):
+        if d_r:
+          poly = poly.add(sp, d_r)
+      cand_cache[poly] = off
+
+  # Match every Load(dp_buf, ...) in inner_clean to either:
+  # - a strictly causal offset (d_0, ..., d_{d-1}) != (0, ..., 0), OR
+  # - an intra-cell (0, ..., 0) read of a DP buffer already stored strictly earlier in inner_clean!
+  causal_load_offsets: dict[int, tuple[tuple[int, ...], int]] = {}
+  same_cell_loads: dict[int, int] = {}  # id(load) -> field_idx
+  for idx_s, s in enumerate(inner_clean):
+    for sub_s in ir.walk_stmts([s]):
+      for e in ir.stmt_exprs(sub_s):
+        for sub in ir.walk_expr(e):
+          if isinstance(sub, Load) and sub.buf.uid in dp_uids:
+            f_idx = buf_to_field[sub.buf.uid]
+            idx_u = _unwrap_neg_guard(sub.index, defs, stop_uids, lower_bounds, facts_local)
+            diff = store_poly.add(facts_local.affine(idx_u), -1)
+            off = _decompose_nd_offset(diff, stride_polys, k_bounds, cand_cache)
+            if off is None:
+              return None
+            if not any(off):
+              # Same-cell read is legal iff sub.buf was stored strictly before statement idx_s
+              if store_pos_by_uid[sub.buf.uid] >= idx_s:
+                return None
+              same_cell_loads[id(sub)] = f_idx
+            else:
+              # Causal load after storing the same buffer in this iteration is still legal only if strictly causal,
+              # because in a wavefront it reads the previous cell, NOT the newly stored current cell.
+              causal_load_offsets[id(sub)] = (off, f_idx)
+
+  if not causal_load_offsets:
     return None
-  store_poly = facts_local.affine(store_idx_u)
 
-  # Match every Load(dp_buf, ...) inside inner_clean to a causal offset (di, dj)
-  cand_polys = {
-    (di, dj): facts_local.affine(iadd(imul(Const(di, I), n_dim), Const(dj, I)))
-    for di in range(k_i + 1)
-    for dj in range(k_j + 1)
-    if (di, dj) != (0, 0)
-  }
-  load_offsets: dict[int, tuple[int, int]] = {}
-  for s in ir.walk_stmts(inner_clean):
-    for e in ir.stmt_exprs(s):
-      for sub in ir.walk_expr(e):
-        if isinstance(sub, Load) and sub.buf.uid == dp_buf.uid:
-          idx_u = _unwrap_neg_guard(sub.index, defs, stop_uids, lower_bounds, facts_local)
-          diff = store_poly.add(facts_local.affine(idx_u), -1)
-          hit = next((off for off, poly in cand_polys.items() if diff == poly), None)
-          if hit is None:
-            return None
-          load_offsets[id(sub)] = hit
-  if not load_offsets:
-    return None
-
-  # Ensure dp_buf is NEVER referenced anywhere in fn.body outside dp_alloc, outer, and
-  # top-level post_stmts Assigns reading exclusively dp[M - 1, N - 1]
+  # Ensure no dp_buf is referenced anywhere in fn.body outside its alloc/init, outer, and post_stmts
   outer_ids = {id(s) for s in ir.walk_stmts([outer])}
   post_ids = {id(s) for s in post_stmts}
   for s in ir.walk_stmts(fn.body):
-    if s is dp_alloc or id(s) in outer_ids or id(s) in post_ids:
+    if id(s) in allowed_init_ids or id(s) in outer_ids or id(s) in post_ids:
       continue
-    if any(v.uid == dp_buf.uid for v in ir.stmt_defs(s)):
+    if any(v.uid in dp_uids for v in ir.stmt_defs(s)):
       return None
-    if isinstance(s, (Store, Incref, ir.Release)) and getattr(s, "buf", getattr(s, "var", None)) is dp_buf:
-      return None
+    if isinstance(s, (Store, Incref, ir.Release)):
+      tgt = getattr(s, "buf", getattr(s, "var", None))
+      if isinstance(tgt, Var) and tgt.uid in dp_uids:
+        return None
     for e in ir.stmt_exprs(s):
       if any(
-        isinstance(sub, (Var, Load)) and (sub.uid if isinstance(sub, Var) else sub.buf.uid) == dp_buf.uid
+        (isinstance(sub, Var) and sub.uid in dp_uids) or (isinstance(sub, Load) and sub.buf.uid in dp_uids)
         for sub in ir.walk_expr(e)
       ):
         return None
 
-  # Validate post_stmts: every reference to dp_buf must be a Load at (M - 1) * N + (N - 1)
+  # Validate post_stmts: every reference to any dp_buf must be a Load at corner (D_0 - 1, ..., D_{d-1} - 1)
   post_defs = _local_def_map(post_stmts)
-  corner_expr = iadd(imul(isub(m_dim, ONE), n_dim), isub(n_dim, ONE))
+  corner_expr = _nd_row_major(tuple(isub(d, ONE) for d in dims), dims)
   post_load_stmts: list[int] = []
   for p_idx, s in enumerate(post_stmts):
     mentions_dp = any(
-      (isinstance(sub, Var) and sub.uid == dp_buf.uid) or (isinstance(sub, Load) and sub.buf.uid == dp_buf.uid)
+      (isinstance(sub, Var) and sub.uid in dp_uids) or (isinstance(sub, Load) and sub.buf.uid in dp_uids)
       for st in ir.walk_stmts([s])
       for e in ir.stmt_exprs(st)
       for sub in ir.walk_expr(e)
@@ -1766,67 +2560,84 @@ def _try_lift_wavefront(
       continue
     if not isinstance(s, Assign) or isinstance(s.var.type, BufType):
       return None
-    if isinstance(s.value, Var) and s.value.uid == dp_buf.uid:
+    if isinstance(s.value, Var) and s.value.uid in dp_uids:
       return None
     for sub in ir.walk_expr(s.value):
-      if isinstance(sub, Load) and sub.buf.uid == dp_buf.uid:
-        idx_u = _unwrap_neg_guard(sub.index, post_defs, set(), {}, facts_local, allow_dim_minus_one=(m_dim, n_dim))
+      if isinstance(sub, Load) and sub.buf.uid in dp_uids:
+        idx_u = _unwrap_neg_guard(sub.index, post_defs, set(), {}, facts_local, allow_dim_minus_one=dims)
         if not facts_local.same_expr(idx_u, corner_expr):
           return None
     post_load_stmts.append(p_idx)
   if not post_load_stmts:
     return None
 
-  # Build IndexWavefront over shifted domain (max(M - k_i, 0), max(N - k_j, 0))
-  elt = dp_buf.type.elt
-  offsets = tuple(sorted(set(load_offsets.values())))
+  # Build IndexWavefront over shifted domain (max(D_0 - k_0, 0), ..., max(D_{d-1} - k_{d-1}, 0))
+  n_fields = len(dp_bufs)
+  elts = tuple(b.type.elt for b in dp_bufs)
+  offsets = tuple(sorted({off for off, _ in causal_load_offsets.values()}))
   offset_to_k = {off: k for k, off in enumerate(offsets)}
-  wi = Var("wf_i", I)
-  wj = Var("wf_j", I)
-  wf_m = Var("wf_m", I)
-  wf_n = Var("wf_n", I)
-  wf_res = Var("wf_res", elt)
-  pred_vars = tuple((Var(f"wf_p{k}", elt),) for k in range(len(offsets)))
-  load_map = {lid: pred_vars[offset_to_k[off]][0] for lid, off in load_offsets.items()}
+  w_coords = tuple(Var(f"wf_c{r}", I) for r in range(rank))
+  wf_dims = tuple(Var(f"wf_d{r}", I) for r in range(rank))
+  wf_results = tuple(Var(f"wf_res{f}", elts[f]) for f in range(n_fields))
+  pred_vars = tuple(tuple(Var(f"wf_p{k}_f{f}", elts[f]) for f in range(n_fields)) for k in range(len(offsets)))
+  cur_field_vars = tuple(Var(f"wf_cur{f}", elts[f]) for f in range(n_fields))
+
+  load_map: dict[int, Var] = {}
+  for lid, (off, f_idx) in causal_load_offsets.items():
+    load_map[lid] = pred_vars[offset_to_k[off]][f_idx]
+  for lid, f_idx in same_cell_loads.items():
+    load_map[lid] = cur_field_vars[f_idx]
 
   wf_scope = Scope("wavefront", parent=owner)
-  cl = _WavefrontBodyCloner(
-    {outer.var.uid: iadd(wi, outer.start), inner.var.uid: iadd(wj, inner.start)},
-    dp_buf.uid,
-    load_map,
-  )
-  body_without_store = [s for idx_s, s in enumerate(inner_clean) if idx_s != store_pos]
-  wf_body = _clone_loop_body(body_without_store, inner.scope, wf_scope, cl)
-  next_val = cast(cl.expr(dp_store.value), elt)
+  coord_subst = {lp.var.uid: iadd(wc, lp.start) for lp, wc in zip(loops, w_coords, strict=True)}
+  cl = _WavefrontBodyCloner(coord_subst, dp_uids, load_map)
+  cl.scopes[id(loops[-1].scope)] = wf_scope
 
-  zero_val: object = False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0)
-  zero_c = Const(zero_val, elt)
+  store_pos_set = {pos: f for f, (pos, _) in enumerate(stores)}
+  wf_body: list[Stmt] = []
+  next_vals_list: list[Expr | None] = [None] * n_fields
+  for idx_s, s in enumerate(inner_clean):
+    if idx_s in store_pos_set:
+      f_idx = store_pos_set[idx_s]
+      assert isinstance(s, Store)
+      val_c = cast(cl.expr(s.value), elts[f_idx])
+      wf_body.append(Assign(cur_field_vars[f_idx], val_c))
+      next_vals_list[f_idx] = cur_field_vars[f_idx]
+    else:
+      wf_body.append(cl.stmt(s))
+
+  next_vals = tuple(nv for nv in next_vals_list if nv is not None)
+  assert len(next_vals) == n_fields
+  init_tuple = tuple(init_exprs)
+
   wf = IndexWavefront(
-    shape=(wf_m, wf_n),
-    coords=(wi, wj),
+    shape=wf_dims,
+    coords=w_coords,
     offsets=offsets,
     predecessors=pred_vars,
-    boundaries=((zero_c,),) * len(offsets),
-    initial=(zero_c,),
+    boundaries=(init_tuple,) * len(offsets),
+    initial=init_tuple,
     body=wf_body,
-    next_vals=(next_val,),
-    results=(wf_res,),
+    next_vals=next_vals,
+    results=wf_results,
     scope=wf_scope,
-    normal=(1, 1),
+    normal=(1,) * rank,
     loc=None,
   )
 
-  # Replace matched post-loop Loads with wf_res and eliminate the dead O(M * N) dp_buf allocation
+  # Replace matched post-loop Loads with wf_results and eliminate dead DP buffer allocations
+  repl_by_buf: dict[int, Expr] = {b.uid: wf_results[f] for f, b in enumerate(dp_bufs)}
   for p_idx in post_load_stmts:
     orig = post_stmts[p_idx]
     assert isinstance(orig, Assign)
-    post_stmts[p_idx] = Assign(orig.var, _replace_buf_loads_expr(orig.value, dp_buf.uid, wf_res))
-  owner.owned.remove(dp_buf)
+    post_stmts[p_idx] = Assign(orig.var, _replace_buf_loads_map_expr(orig.value, repl_by_buf))
+  for dp_buf in dp_bufs:
+    owner.owned.remove(dp_buf)
 
-  return alloc_idx, [
+  dim_assigns = [Assign(wd, imax(isub(d, lp.start), ZERO)) for wd, d, lp in zip(wf_dims, dims, loops, strict=True)]
+  return sorted(set(drop_prev_indices), reverse=True), [
     *hoisted_pre,
-    Assign(wf_m, imax(isub(m_dim, outer.start), ZERO)),
-    Assign(wf_n, imax(isub(n_dim, inner.start), ZERO)),
+    *dim_assigns,
     wf,
   ]
 
@@ -1920,14 +2731,15 @@ def _lift_block(
         cur_vars.update(_assigned_vars(doall))
         continue
 
-      # 4. Canonical 2D causal DP nest -> IndexWavefront
+      # 4. Canonical N-D single- or multi-buffer causal DP nest -> IndexWavefront
       post_slice = stmts[k + 1 :]
       wf_res = _try_lift_wavefront(
         s, out, post_slice, fn, owner, cur_vars, live_after, buffers, alloc_map, facts, in_parallel
       )
       if wf_res is not None:
-        alloc_idx, repl = wf_res
-        del out[alloc_idx]
+        drop_indices, repl = wf_res
+        for d_idx in drop_indices:
+          del out[d_idx]
         stmts[k + 1 :] = post_slice
         out.extend(repl)
         cur_vars.update(_assigned_vars(repl))
