@@ -37,10 +37,14 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   reductions split across `config.num_threads` threads (default: all cores)
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
-* **BLAS & cache tiling:** standalone floating-point `a @ b` and BLAS-tiled
-  monoidal log-sum-exp call NumPy's BLAS directly when `config.blas = True`.
-  Fused contractions and custom semirings tile to `config.tile_bytes` (default
-  half of per-core L2) with `2×4` register micro-tiles.
+* **BLAS & cache tiling:** `a @ b` stays as pure `IndexMap(IndexReduce)`
+  through all middle-end passes (unlocking CPU algebraic pushdown, contraction
+  reassociation, and fusion) and lowers dense `(+, *)` contractions (2D,
+  transposed, matvec, batched, fused epilogues) plus BLAS-tiled monoidal
+  log-sum-exp to NumPy's `cblas_?gemm` in CPU backend lowering when
+  `config.blas = True`. Custom semirings and `blas=False` contractions tile to
+  `config.tile_bytes` (default half of per-core L2) with `2×4` register
+  micro-tiles.
 * **GIL-free concurrency:** compiled functions release the Python GIL and are
   safe to call concurrently from Python threads. With `multiprocessing`, use
   `"threads"` (fork-safe) or `"spawn"` for `"openmp"` / `"gcd"`.
@@ -102,18 +106,31 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
 
-### Tensor Cores & `cublasLt` (`fp16` / `bf16` / TF32)
+### Tensor Cores, `cp.async` SIMT tiling & `cublasLt` (`fp16` / `bf16` / TF32)
 
-* **`cublasLt` dense, strided-batch & fused-bias contractions:** eligible affine
-  dense and strided-batch contractions (including `+ bias` linear epilogues)
-  dispatch to `cublasLt` on CUDA, preserving native 2-byte `float16` and
-  `bfloat16` storage with `float32` accumulation, exact `CUBLAS_COMPUTE_32F`
-  when `tensor_cores=False`, and `CUBLAS_COMPUTE_32F_FAST_TF32` when
-  `tensor_cores=True`.
+* **`cublasLt` dense, strided-batch & fused-bias contractions:** when
+  `config.blas = True` (default), eligible affine dense and strided-batch
+  contractions (including `+ bias` linear epilogues) dispatch to `cublasLt` on
+  CUDA, preserving native 2-byte `float16` and `bfloat16` storage with `float32`
+  accumulation, exact `CUBLAS_COMPUTE_32F` when `tensor_cores=False`, and
+  `CUBLAS_COMPUTE_32F_FAST_TF32` when `tensor_cores=True`. Setting
+  `par.options(blas=False)` bypasses `cublasLt` and runs Parakeet's own native
+  Tensor Core or SIMT tiled kernels.
+* **Native `fp16` / `bf16` Tensor Cores (`sm_80+`):** `float16` and `bfloat16`
+  contractions with arbitrary fused prologues/epilogues (`tanh(A @ B + bias)`,
+  `gelu(A @ B)`, `relu(A) @ B`) automatically emit inline PTX
+  `ldmatrix.sync.aligned.m8n8.x4.shared.b16` +
+  `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` with XOR-swizzled shared
+  memory and 3-stage `cp.async.cg` pipelining (even with `tensor_cores=False`,
+  since IEEE `fp16`/`bf16` multiply with `fp32` accumulate is exact).
 * **TF32 WMMA Tensor Cores:** enable on `sm_80+` GPUs with
-  `par.config.tensor_cores = True` (or `PARAKEET_TENSOR_CORES=1`). Fused tiled
+  `par.config.tensor_cores = True` (or `PARAKEET_TENSOR_CORES=1`). Fused FP32
   contractions and monoidal FlashAttention kernels emit inline PTX
   `mma.sync.aligned.m16n8k8` with register-direct epilogues (zero `#include <mma.h>`).
+* **Generic `cp.async` SIMT tiling:** all non-MMA tiled contractions (`FP32`
+  GEMM, pairwise `sqdist`, tropical `min_plus`, custom semirings) emit
+  multi-stage `cp.async` software-pipelined shared memory with `8×8` register
+  micro-tiling on `sm_80+`.
 
 ### CUDA Graph capture & concurrent DAG scheduling
 
