@@ -201,3 +201,225 @@ def test_lazy_specialization_operators_and_wide_pk_entry_pragma():
   # Ensure pragma wraps only pk_entry (after all pk_sub_* definitions)
   assert spec6.source.index("pk_sub_0(") < spec6.source.index("#pragma clang optimize off")
   assert spec6.source.index("#pragma clang optimize off") < spec6.source.index("PK_EXPORT int32_t pk_entry(")
+
+
+def test_outlining_rejects_non_ssa_outer_var_reassignment():
+  """_slice_live_io must reject slices that reassign an outer variable defined before start."""
+  from parakeet.ndtypes import Int64
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.outline import _slice_live_io
+
+  fn_scope = ir.Scope("function")
+  x = ir.Var("x", Int64)
+  y = ir.Var("y", Int64)
+  body = [
+    ir.Assign(x, ir.Const(10, Int64)),
+    # Slice [1:3] reads outer x and reassigns x (non-SSA)
+    ir.Assign(x, ops.iadd(x, ir.Const(1, Int64))),
+    ir.Assign(y, ops.imul(x, ir.Const(2, Int64))),
+  ]
+  fn = ir.Function("non_ssa", [], body, [y], fn_scope)
+  assert _slice_live_io(fn, 1, 3, set()) is None
+
+  # Reassignment of a function parameter inside a slice must also be rejected
+  p = ir.Var("p", Int64)
+  z = ir.Var("z", Int64)
+  fn2 = ir.Function(
+    "non_ssa_param",
+    [p],
+    [ir.Assign(p, ops.iadd(p, ir.Const(1, Int64))), ir.Assign(z, p)],
+    [z],
+    ir.Scope("function"),
+  )
+  assert _slice_live_io(fn2, 0, 2, set()) is None
+
+
+def test_outlining_reparents_all_nested_scopes_and_releases_escaping_on_error():
+  """Outlining must recursively re-parent nested scopes (If, ForRange, IndexExpand, IndexReduce.home),
+  and HostEmitter must release locally allocated escaping BufType results on pk_fail_sub_*."""
+  from parakeet.backends.c import HostEmitter
+  from parakeet.ndtypes import Bool, BufType, Float32, Int64
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.outline import outline_repeated_blocks
+
+  fn_scope = ir.Scope("function")
+  n = ir.Var("n", Int64)
+  flag = ir.Var("flag", Bool)
+  x_buf = ir.Var("x", BufType(Float32))
+  x_off = ir.Var("x_off", Int64)
+  body: list[ir.Stmt] = []
+  last_buf = x_buf
+
+  # Build 4 identical repeated blocks (>=25 stmts each, total >= 100 >= 80) containing nested If -> ForRange,
+  # IndexMap -> IndexReduce (testing home + nested scope), and IndexExpand (count_scope + emit_scope)
+  for rep in range(4):
+    out_buf = ir.Var(f"out_{rep}", BufType(Float32))
+    tmp_buf = ir.Var(f"tmp_{rep}", BufType(Float32))
+    fn_scope.owned.extend([out_buf, tmp_buf])
+    body.append(ir.Alloc(tmp_buf, n, False))
+    body.append(ir.Alloc(out_buf, n, False))
+    # Pad with pure scalar assigns so each block >= 24 stmts
+    acc_v = ir.Var(f"c_{rep}_0", Int64)
+    body.append(ir.Assign(acc_v, ops.iadd(n, ir.Const(0, Int64))))
+    for k in range(1, 20):
+      nxt_v = ir.Var(f"c_{rep}_{k}", Int64)
+      body.append(ir.Assign(nxt_v, ops.iadd(acc_v, ir.Const(0, Int64))))
+      acc_v = nxt_v
+
+    # Nested If -> ForRange (parent is fn_scope!)
+    for_sc = ir.Scope("loop", fn_scope)
+    fi = ir.Var(f"fi_{rep}", Int64)
+    body.append(
+      ir.If(
+        flag,
+        [
+          ir.ForRange(
+            fi, ir.Const(0, Int64), n, ir.Const(1, Int64), [ir.Store(tmp_buf, fi, ir.Load(last_buf, fi))], for_sc
+          )
+        ],
+        [
+          ir.ForRange(
+            ir.Var(f"fj_{rep}", Int64),
+            ir.Const(0, Int64),
+            n,
+            ir.Const(1, Int64),
+            [ir.Store(tmp_buf, ir.Const(0, Int64), ir.Const(0.0, Float32))],
+            ir.Scope("loop", fn_scope),
+          )
+        ],
+      )
+    )
+
+    # IndexMap -> nested IndexReduce (checks both nested scope parent AND red.home)
+    map_sc = ir.Scope("loop", fn_scope)
+    mi = ir.Var(f"mi_{rep}", Int64)
+    ri = ir.Var(f"ri_{rep}", Int64)
+    r_res = ir.Var(f"rres_{rep}", Float32)
+    r_a, r_b = ir.Var(f"ra_{rep}", Float32), ir.Var(f"rb_{rep}", Float32)
+    red_sc = ir.Scope("loop", map_sc)
+    red = ir.IndexReduce(
+      (n,),
+      (ri,),
+      [],
+      [
+        ir.Fold(
+          r_res,
+          ir.Load(tmp_buf, ri),
+          r_a,
+          r_b,
+          [],
+          ops.prim("add", (r_a, r_b), Float32),
+          ir.Const(0.0, Float32),
+          "add",
+          None,
+        )
+      ],
+      red_sc,
+      map_sc,
+    )
+    body.append(ir.IndexMap((n,), (mi,), [red, ir.Store(out_buf, mi, r_res), ir.ReleaseScope(map_sc)], map_sc))
+
+    # IndexExpand with count_scope and emit_scope (both parented at fn_scope!)
+    ex_i = ir.Var(f"exi_{rep}", Int64)
+    ex_e = ir.Var(f"exe_{rep}", Int64)
+    ex_off = ir.Var(f"exoff_{rep}", BufType(Int64))
+    ex_val = ir.Var(f"exval_{rep}", BufType(Float32))
+    ex_tot = ir.Var(f"extot_{rep}", Int64)
+    fn_scope.owned.extend([ex_off, ex_val])
+    ex_c_sc = ir.Scope("loop", fn_scope)
+    ex_e_sc = ir.Scope("loop", fn_scope)
+    body.append(
+      ir.IndexExpand(
+        n,
+        ex_i,
+        [],
+        ir.Const(1, Int64),
+        ex_e,
+        [],
+        [(ex_val, ir.Load(out_buf, ex_e))],
+        ex_off,
+        ex_tot,
+        ex_c_sc,
+        ex_e_sc,
+      )
+    )
+    last_buf = out_buf
+
+  fn = ir.Function(
+    "nested_scopes",
+    [ir.ArrayParam(x_buf, x_off, (n,), None), flag],
+    body,
+    [ir.ArrayResult(last_buf, ir.Const(0, Int64), (n,), (ir.Const(1, Int64),), Float32)],
+    fn_scope,
+  )
+
+  assert outline_repeated_blocks(fn) is True
+  assert len(fn.subfunctions) == 1
+  sub = fn.subfunctions[0]
+
+  # Collect ALL scopes inside sub.body and verify none point to fn_scope (or any outer scope)
+  outer_scopes = {id(fn.scope)}
+  for st in ir.walk_stmts(fn.body):
+    for attr in ("scope", "count_scope", "emit_scope", "home"):
+      sc = getattr(st, attr, None)
+      if isinstance(sc, ir.Scope):
+        outer_scopes.add(id(sc))
+
+  checked_scopes = 0
+  for st in ir.walk_stmts(sub.body):
+    for attr in ("scope", "count_scope", "emit_scope", "home"):
+      sc = getattr(st, attr, None)
+      if isinstance(sc, ir.Scope):
+        checked_scopes += 1
+        cur = sc
+        while cur is not None:
+          assert id(cur) not in outer_scopes, f"cloned {attr} still points to outer scope!"
+          if cur.parent is None:
+            assert cur is sub.scope
+            assert cur.depth == 0
+          else:
+            assert cur.depth == cur.parent.depth + 1
+          cur = cur.parent
+  assert checked_scopes >= 5
+
+  # Verify HostEmitter releases locally allocated escaping BufType results on pk_fail_sub_0 error path
+  sub_escaping_bufs = [r for r in sub.results if isinstance(r, ir.Var) and isinstance(r.type, BufType)]
+  assert len(sub_escaping_bufs) >= 1
+  # Build a minimal lowered-IR subfunction for HostEmitter to emit C for
+  lo_fn_sc = ir.Scope("function")
+  lo_sub_sc = ir.Scope("function")
+  p_in = ir.Var("pin", BufType(Float32))
+  p_n = ir.Var("pn", Int64)
+  r_esc = ir.Var("resc", BufType(Float32))
+  r_loc = ir.Var("rloc", BufType(Float32))
+  lo_sub_sc.owned.append(r_loc)
+  lo_sub = ir.Function(
+    "sub_0",
+    [p_in, p_n],
+    [
+      ir.Alloc(r_esc, p_n, False),
+      ir.Alloc(r_loc, p_n, False),
+      ir.Check(ops.cmp("gt", p_n, ir.Const(0, Int64)), ir.ErrorInfo("ValueError", "bad n"), ()),
+    ],
+    [r_esc, p_in],  # r_esc is locally allocated (MUST release on error); p_in is a param (MUST NOT release!)
+    lo_sub_sc,
+  )
+  caller_out = ir.Var("cout", BufType(Float32))
+  caller_passthru = ir.Var("cpass", BufType(Float32))
+  lo_fn_sc.owned.append(caller_out)
+  lo_in = ir.Var("xin", BufType(Float32))
+  lo_off = ir.Var("xoff", Int64)
+  lo_n = ir.Var("xn", Int64)
+  lo_fn = ir.Function(
+    "caller",
+    [ir.ArrayParam(lo_in, lo_off, (lo_n,), None)],
+    [ir.CallSub(0, (lo_in, lo_n), (caller_out, caller_passthru))],
+    [ir.ArrayResult(caller_out, ir.Const(0, Int64), (lo_n,), (ir.Const(1, Int64),), Float32)],
+    lo_fn_sc,
+    subfunctions=[lo_sub],
+  )
+  c_src = HostEmitter(lo_fn).module()
+  fail_block = c_src.split("pk_fail_sub_0:")[1].split("}")[0]
+  assert f"pk_release(&{r_esc.name});" in fail_block, fail_block
+  assert f"pk_release(&{r_loc.name});" in fail_block, fail_block
+  assert f"pk_release(&{p_in.name});" not in fail_block, fail_block

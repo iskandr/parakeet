@@ -772,6 +772,20 @@ static int pk_tbl_has_overlap(pk_cu_rt* rt, uint64_t addr, int64_t nbytes) {
   return 0;
 }
 
+static int pk_tbl_dptr_overlaps_live(pk_cu_rt* rt, CUdeviceptr dptr, int64_t nbytes) {
+  if (nbytes <= 0 || !dptr) return 0;
+  uint64_t addr = (uint64_t)dptr;
+  uint64_t end = addr + (uint64_t)nbytes;
+  for (int k = 0; k < rt->n_used; ++k) {
+    pk_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
+    if (e->occupied == 1 && !e->invalidated && e->dptr && e->nbytes > 0) {
+      uint64_t ea = (uint64_t)e->dptr;
+      if (ea < end && addr < ea + (uint64_t)e->nbytes) return 1;
+    }
+  }
+  return 0;
+}
+
 /* ---- CUDA Graph segment helpers ----------------------------------------- */
 
 static void pk_cu_replay_nodes_eager(pk_cu_rt* rt, pk_gseg* seg, int32_t n_prefix) {
@@ -949,6 +963,14 @@ static int pk_cu_dep_push(
 }
 
 static void pk_cu_record_ancestors(pk_gseg* seg, pk_gnode* gn, int32_t cur_idx, const int32_t* dep_idx, size_t n_deps) {
+  if (cur_idx >= PK_ANC_WORDS * 64) {
+    /* Nodes >= PK_ANC_WORDS * 64 always use the conservative full-frontier barrier
+       (use_dag == 0), so they are strictly serialized after every prior node. */
+    for (int w = 0; w < PK_ANC_WORDS; ++w) {
+      gn->anc[w] = ~UINT64_C(0);
+    }
+    return;
+  }
   memset(gn->anc, 0, sizeof(gn->anc));
   for (size_t k = 0; k < n_deps; ++k) {
     int32_t d = dep_idx[k];
@@ -960,8 +982,7 @@ static void pk_cu_record_ancestors(pk_gseg* seg, pk_gnode* gn, int32_t cur_idx, 
     }
   }
   /* Mark segment as having concurrent DAG branches if any prior node is not an ancestor. */
-  int32_t check_limit = cur_idx < (PK_ANC_WORDS * 64) ? cur_idx : (PK_ANC_WORDS * 64);
-  for (int32_t j = 0; j < check_limit; ++j) {
+  for (int32_t j = 0; j < cur_idx; ++j) {
     if (!(gn->anc[j >> 6] & (UINT64_C(1) << (j & 63)))) {
       seg->has_dag_parallel = 1;
       break;
@@ -974,10 +995,10 @@ static int pk_cu_replay_has_new_conflict(
     const pk_gseg* seg, int32_t cur_idx,
     const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs,
     int has_errors, CUdeviceptr flag_ptr) {
-  if (!seg->has_dag_parallel || cur_idx <= 0) return 0;
+  if (!seg->has_dag_parallel || cur_idx <= 0 || cur_idx >= PK_ANC_WORDS * 64) return 0;
   const pk_gnode* cur = &seg->nodes[cur_idx];
   for (int32_t j = 0; j < cur_idx; ++j) {
-    if (j < PK_ANC_WORDS * 64 && (cur->anc[j >> 6] & (UINT64_C(1) << (j & 63)))) {
+    if (cur->anc[j >> 6] & (UINT64_C(1) << (j & 63))) {
       continue; /* j is guaranteed to precede cur_idx in the captured graph */
     }
     const pk_gnode* prev = &seg->nodes[j];
@@ -1553,7 +1574,7 @@ PK_EXPORT void pk_cu_begin_call_ex(uint64_t call_key, int32_t graph_enabled, voi
   rt->call_key = call_key;
   rt->graph_enabled = graph_enabled ? 1 : 0;
   rt->splitk_reduce_fn = splitk_reduce_fn;
-  if (rt->pool && call_key) {
+  if (rt->pool && call_key && rt->graph_enabled) {
     rt->arena_plan = pk_pool_get_arena_plan(rt->pool, call_key);
     if (rt->arena_plan && rt->arena_plan->state == 0) {
       rt->arena_plan->n_slots = 0;
@@ -2111,11 +2132,19 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
       if (is_dev_only && rt->arena_plan && rt->arena_plan->state == 1 && rt->pool && rt->pool->arena_dptr &&
           dev_slot >= 0 && dev_slot < rt->arena_plan->n_slots &&
           rt->arena_plan->slot_off[dev_slot] >= 0 && sizes[i] <= rt->arena_plan->slot_nbytes[dev_slot]) {
-        dptr = rt->pool->arena_dptr + (CUdeviceptr)rt->arena_plan->slot_off[dev_slot];
-        cap = sizes[i];
-        from_arena = 1;
-        rt->arena_hits++;
-      } else {
+        CUdeviceptr cand = rt->pool->arena_dptr + (CUdeviceptr)rt->arena_plan->slot_off[dev_slot];
+        if (!pk_tbl_dptr_overlaps_live(rt, cand, sizes[i])) {
+          dptr = cand;
+          cap = sizes[i];
+          from_arena = 1;
+          rt->arena_hits++;
+        } else {
+          /* Live overlap with another active buffer: invalidate stale arena plan and fall back to pool */
+          rt->arena_plan->state = 0;
+          if (rt->gmode != 0) pk_cu_abort_graph(rt);
+        }
+      }
+      if (!from_arena) {
         if (is_dev_only && rt->arena_plan && rt->arena_plan->state == 1 &&
             dev_slot >= 0 && dev_slot < PK_MAX_SLOTS && sizes[i] > rt->arena_plan->slot_nbytes[dev_slot]) {
           /* Shape grew beyond packed arena: re-record next step */

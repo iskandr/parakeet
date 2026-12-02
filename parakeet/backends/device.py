@@ -336,8 +336,8 @@ class DeviceArray:
 
   def sync_host(self) -> np.ndarray:
     """Bring the host backing array up to date if the device copy is newer."""
-    if self._dirty and self._dev_buf is not None and self._host.nbytes > 0:
-      self._device.download(self.ensure_device(), self._host_addr, self._host.nbytes)
+    if self._dirty and self._dev_buf is not None and self._nbytes > 0:
+      self._device.download(self.ensure_device(), self._host_addr, self._nbytes)
       self._device.downloads += 1
       self._dirty = False
     return self._host
@@ -345,7 +345,7 @@ class DeviceArray:
   def ensure_device(self) -> Any:
     """Ensure a device buffer exists for this array, uploading once if needed."""
     if self._dev_buf is None:
-      nbytes = self._host.nbytes
+      nbytes = self._nbytes
       self._dev_buf = self._device.upload(self._host_addr, nbytes, external=True, untouched=0)
       if nbytes > 0:
         self._device.uploads += 1

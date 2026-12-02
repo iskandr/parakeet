@@ -20,9 +20,12 @@ operator IR before loop lowering:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-from ..ndtypes import BufType, ScalarType
+import numpy as np
+
+from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import subst_expr
 from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imin, imul, isub
@@ -58,6 +61,98 @@ def _inline_local(e: ir.Expr, defs: dict[int, ir.Expr], seen: frozenset[int] = f
 
 def _expr_uses_uids(e: ir.Expr, uids: set[int]) -> bool:
   return any(isinstance(v, ir.Var) and v.uid in uids for v in ir.walk_expr(e))
+
+
+def _expr_free_uids(e: ir.Expr, bound: set[int]) -> set[int]:
+  return {v.uid for v in ir.walk_expr(e) if isinstance(v, ir.Var) and v.uid not in bound}
+
+
+def _is_exact_identity(expr: ir.Expr | None, op: str) -> bool:
+  """True iff ``expr`` is None or a constant equal to the exact algebraic identity of ``op``."""
+  if expr is None:
+    return True
+  if not isinstance(expr, ir.Const):
+    return False
+  v = expr.value
+  if op == "add":
+    return not isinstance(v, bool) and v == 0
+  if op == "mul":
+    return not isinstance(v, bool) and v == 1
+  if op == "max":
+    if isinstance(v, bool):
+      return v is False
+    if isinstance(v, (float, np.floating)):
+      return math.isinf(float(v)) and float(v) < 0
+    if isinstance(v, int):
+      t = expr.type
+      if getattr(t, "kind", "") == "u":
+        return v == 0
+      if getattr(t, "kind", "") == "i":
+        return v == -(1 << (t.itemsize * 8 - 1))
+    return False
+  if op == "min":
+    if isinstance(v, bool):
+      return v is True
+    if isinstance(v, (float, np.floating)):
+      return math.isinf(float(v)) and float(v) > 0
+    if isinstance(v, int):
+      t = expr.type
+      if getattr(t, "kind", "") == "u":
+        return v == (1 << (t.itemsize * 8)) - 1
+      if getattr(t, "kind", "") == "i":
+        return v == (1 << (t.itemsize * 8 - 1)) - 1
+    return False
+  return False
+
+
+def _stmts_mutate_any(fn: ir.Function, stmts: list[ir.Stmt], tracked_uids: set[int]) -> bool:
+  """Conservatively True if any statement in ``stmts`` may mutate a buffer or variable in ``tracked_uids``."""
+  if not stmts or not tracked_uids:
+    return False
+  alias_uids = set(tracked_uids)
+  # Non-disjoint ArrayParams may alias one another at runtime; track writes to any of them if one is tracked
+  non_disjoint_params = {p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam) and not p.disjoint}
+  if alias_uids & non_disjoint_params:
+    alias_uids |= non_disjoint_params
+
+  for st in ir.walk_stmts(stmts):
+    if isinstance(st, ir.Assign):
+      if st.var.uid in alias_uids:
+        return True
+      if isinstance(st.var.type, BufType) and _expr_uses_uids(st.value, alias_uids):
+        alias_uids.add(st.var.uid)
+    elif isinstance(st, ir.Store):
+      if isinstance(st.buf, ir.Var) and st.buf.uid in alias_uids:
+        return True
+    elif isinstance(st, ir.Release):
+      if st.var.uid in alias_uids:
+        return True
+    elif isinstance(st, ir.IndexScatter):
+      if any(isinstance(u.buf, ir.Var) and u.buf.uid in alias_uids for u in st.updates):
+        return True
+    elif isinstance(st, ir.IndexFilter):
+      if st.out.uid in alias_uids or st.count.uid in alias_uids:
+        return True
+    elif isinstance(st, ir.IndexExpand):
+      if any(buf.uid in alias_uids for buf, _ in st.values):
+        return True
+    elif isinstance(st, ir.IndexWavefront):
+      if any(r.uid in alias_uids for r in st.results):
+        return True
+    elif isinstance(st, ir.IndexTile):
+      if any(stage.buf.uid in alias_uids for stage in st.stages):
+        return True
+    elif isinstance(st, ir.CallSub):
+      if any(v.uid in alias_uids for v in st.outs):
+        return True
+      if any(_expr_uses_uids(a, alias_uids) for a in st.args):
+        return True
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.RtCall) and not x.pure:
+          if any(_expr_uses_uids(a, alias_uids) for a in x.args):
+            return True
+  return False
 
 
 def _live_buf_uses(fn: ir.Function, ignore_stmt_indices: set[int]) -> set[int]:
@@ -272,13 +367,25 @@ def _push_contraction_marginals(fn: ir.Function) -> bool:
       live_elsewhere = _live_buf_uses(fn, {idx, c_idx})
       if mm.out_buf.uid in live_elsewhere:
         break
+      # Verify no intervening statement mutates any input buffer/variable read by mm
+      mm_bound = {mm.i_var.uid, mm.j_var.uid, mm.k_var.uid}
+      mm_reads = (
+        _expr_free_uids(mm.a_expr, mm_bound)
+        | _expr_free_uids(mm.b_expr, mm_bound)
+        | _expr_free_uids(mm.m_dim, mm_bound)
+        | _expr_free_uids(mm.n_dim, mm_bound)
+        | _expr_free_uids(mm.k_dim, mm_bound)
+        | {mm.out_buf.uid}
+      )
+      if _stmts_mutate_any(fn, fn.body[idx + 1 : c_idx], mm_reads):
+        continue
       kind, out_target, init_expr = matched
       elt = mm.elt
       zero = ir.Const(0.0 if elt.kind == "f" else 0, elt)
       new_stmts: list[ir.Stmt] = []
 
       if kind == "axis0":
-        # u[k] = sum_i a_expr(i, k);  out[j] = sum_k u[k] * b_expr(j, k)
+        # u[k] = sum_i a_expr(i, k);  out[j] = select(M == 0, init, sum_k u[k] * b_expr(j, k))
         u_buf = ir.Var("marg_a", BufType(elt))
         fn.scope.owned.append(u_buf)
         new_stmts.append(ir.Alloc(u_buf, mm.k_dim, False))
@@ -300,19 +407,20 @@ def _push_contraction_marginals(fn: ir.Function) -> bool:
             loc=mm.loc,
           )
         )
-        # Stage 2: out[j] = sum_k u[k] * b_expr(j, k)
+        # Stage 2: out[j] = select(M == 0, init_expr, sum_k u[k] * b_expr(j, k))
         s2 = ir.Scope("loop", fn.scope)
         j2, k2 = ir.Var("j", I), ir.Var("k", I)
         b_sub = subst_expr(mm.b_expr, {mm.j_var.uid: j2, mm.k_var.uid: k2})
         prod = ops.prim("mul", (ir.Load(u_buf, k2), b_sub), elt)
         o_res, o_fold = _make_add_fold(prod, elt, init_expr)
+        o_val = ops.prim("select", (cmp("eq", mm.m_dim, ZERO), init_expr, o_res), elt)
         new_stmts.append(
           ir.IndexMap(
             (mm.n_dim,),
             (j2,),
             [
               ir.IndexReduce((mm.k_dim,), (k2,), [], [o_fold], ir.Scope("loop", s2), s2, loc=mm.loc),
-              ir.Store(out_target, j2, o_res),
+              ir.Store(out_target, j2, o_val),
               ir.ReleaseScope(s2),
             ],
             s2,
@@ -322,7 +430,7 @@ def _push_contraction_marginals(fn: ir.Function) -> bool:
         new_stmts.append(ir.Release(u_buf))
 
       elif kind == "axis1":
-        # v[k] = sum_j b_expr(j, k);  out[i] = sum_k a_expr(i, k) * v[k]
+        # v[k] = sum_j b_expr(j, k);  out[i] = select(N == 0, init, sum_k a_expr(i, k) * v[k])
         v_buf = ir.Var("marg_b", BufType(elt))
         fn.scope.owned.append(v_buf)
         new_stmts.append(ir.Alloc(v_buf, mm.k_dim, False))
@@ -344,19 +452,20 @@ def _push_contraction_marginals(fn: ir.Function) -> bool:
             loc=mm.loc,
           )
         )
-        # Stage 2: out[i] = sum_k a_expr(i, k) * v[k]
+        # Stage 2: out[i] = select(N == 0, init_expr, sum_k a_expr(i, k) * v[k])
         s2 = ir.Scope("loop", fn.scope)
         i2, k2 = ir.Var("i", I), ir.Var("k", I)
         a_sub = subst_expr(mm.a_expr, {mm.i_var.uid: i2, mm.k_var.uid: k2})
         prod = ops.prim("mul", (a_sub, ir.Load(v_buf, k2)), elt)
         o_res, o_fold = _make_add_fold(prod, elt, init_expr)
+        o_val = ops.prim("select", (cmp("eq", mm.n_dim, ZERO), init_expr, o_res), elt)
         new_stmts.append(
           ir.IndexMap(
             (mm.m_dim,),
             (i2,),
             [
               ir.IndexReduce((mm.k_dim,), (k2,), [], [o_fold], ir.Scope("loop", s2), s2, loc=mm.loc),
-              ir.Store(out_target, i2, o_res),
+              ir.Store(out_target, i2, o_val),
               ir.ReleaseScope(s2),
             ],
             s2,
@@ -366,7 +475,7 @@ def _push_contraction_marginals(fn: ir.Function) -> bool:
         new_stmts.append(ir.Release(v_buf))
 
       else:  # kind == "all"
-        # u[k] = sum_i a_expr(i, k); v[k] = sum_j b_expr(j, k); out = sum_k u[k] * v[k]
+        # u[k] = sum_i a_expr(i, k); v[k] = sum_j b_expr(j, k); out = select(M==0 or N==0, init, sum_k u[k]*v[k])
         u_buf = ir.Var("marg_a", BufType(elt))
         v_buf = ir.Var("marg_b", BufType(elt))
         fn.scope.owned.extend([u_buf, v_buf])
@@ -394,11 +503,13 @@ def _push_contraction_marginals(fn: ir.Function) -> bool:
         )
         k2 = ir.Var("k", I)
         prod = ops.prim("mul", (ir.Load(u_buf, k2), ir.Load(v_buf, k2)), elt)
-        acc, other = ir.Var("acc", elt), ir.Var("x", elt)
-        tot_fold = ir.Fold(out_target, prod, acc, other, [], ops.prim("add", (acc, other), elt), init_expr, "add", None)
+        acc, other, tot_raw = ir.Var("acc", elt), ir.Var("x", elt), ir.Var("tot_raw", elt)
+        tot_fold = ir.Fold(tot_raw, prod, acc, other, [], ops.prim("add", (acc, other), elt), init_expr, "add", None)
         new_stmts.append(
           ir.IndexReduce((mm.k_dim,), (k2,), [], [tot_fold], ir.Scope("loop", fn.scope), fn.scope, True, loc=mm.loc)
         )
+        empty_cond = ops.prim("or", (cmp("eq", mm.m_dim, ZERO), cmp("eq", mm.n_dim, ZERO)), Bool)
+        new_stmts.append(ir.Assign(out_target, ops.prim("select", (empty_cond, init_expr, tot_raw), elt)))
         new_stmts.extend([ir.Release(u_buf), ir.Release(v_buf)])
 
       # Splice: replace consumer c_idx with new_stmts and remove dead matmul idx
@@ -476,6 +587,17 @@ def _push_contraction_scans(fn: ir.Function) -> bool:
       live_elsewhere = _live_buf_uses(fn, {idx, c_idx})
       if mm.out_buf.uid in live_elsewhere:
         break
+      mm_bound = {mm.i_var.uid, mm.j_var.uid, mm.k_var.uid}
+      mm_reads = (
+        _expr_free_uids(mm.a_expr, mm_bound)
+        | _expr_free_uids(mm.b_expr, mm_bound)
+        | _expr_free_uids(mm.m_dim, mm_bound)
+        | _expr_free_uids(mm.n_dim, mm_bound)
+        | _expr_free_uids(mm.k_dim, mm_bound)
+        | {mm.out_buf.uid}
+      )
+      if _stmts_mutate_any(fn, fn.body[idx + 1 : c_idx], mm_reads):
+        continue
       kind, out_buf = matched
       elt = mm.elt
       zero = ir.Const(0.0 if elt.kind == "f" else 0, elt)
@@ -594,8 +716,12 @@ def _is_last_index(idx_expr: ir.Expr, n_expr: ir.Expr, defs: dict[int, ir.Expr],
       # Case A: literal `-1` -> `t_br = add(-1, n)` == `n - 1`
       if ops.is_const(cond.args[0], -1) and facts.same_expr(t_br, isub(n_expr, ONE)):
         return True
-      # Case B: `i = n - 1` -> `f_br = sub(n, 1)`
-      if facts.same_expr(f_br, isub(n_expr, ONE)):
+      # Case B: `i = n - 1` -> `select(lt(n - 1, 0), add(n - 1, n), n - 1)`
+      if (
+        facts.same_expr(f_br, isub(n_expr, ONE))
+        and facts.same_expr(cond.args[0], f_br)
+        and facts.same_expr(t_br, iadd(f_br, n_expr))
+      ):
         return True
   return facts.same_expr(e, isub(n_expr, ONE))
 
@@ -638,6 +764,21 @@ def _eliminate_terminal_scan(fn: ir.Function) -> bool:
     if buf.uid in live_elsewhere:
       continue
 
+    # Verify no intervening statement between scan and reader mutates any scan input
+    scan_bound = {s.index.uid, f.a.uid, f.b.uid, f.result.uid}
+    for sub_s in ir.walk_stmts(s.body + f.combine):
+      for dv in ir.stmt_defs(sub_s):
+        scan_bound.add(dv.uid)
+    scan_reads: set[int] = {buf.uid} | _expr_free_uids(s.n, scan_bound) | _expr_free_uids(f.value, scan_bound)
+    if f.init is not None:
+      scan_reads |= _expr_free_uids(f.init, scan_bound)
+    scan_reads |= _expr_free_uids(f.combined, scan_bound)
+    for sub_s in ir.walk_stmts(s.body + f.combine):
+      for e in ir.stmt_exprs(sub_s):
+        scan_reads |= _expr_free_uids(e, scan_bound)
+    if _stmts_mutate_any(fn, fn.body[idx + 1 : reader_idx], scan_reads):
+      continue
+
     read_stmt = fn.body[reader_idx]
     assert isinstance(read_stmt, ir.Assign)
     # Build direct IndexReduce writing into read_stmt.var
@@ -672,20 +813,32 @@ def _deduplicate_equal_total_reductions(fn: ir.Function) -> bool:
   for s in fn.body:
     facts.record_stmt(s)
 
-  # Track 1D add-marginals: buf_uid -> (src_buf_uid, m_dim, n_dim, axis_elim)
-  marginals: dict[int, tuple[int, ir.Expr, ir.Expr, int]] = {}
-  # Track 2D buffer shapes from ArrayParams or 2D IndexMaps
-  buf_2d_shape: dict[int, tuple[ir.Expr, ir.Expr]] = {}
+  # Track 2D buffer layouts: uid -> (m_dim, n_dim, offset_expr, row_stride_expr, col_stride_expr)
+  buf_2d_info: dict[int, tuple[ir.Expr, ir.Expr, ir.Expr, ir.Expr, ir.Expr]] = {}
   for p in fn.params:
     if isinstance(p, ir.ArrayParam) and len(p.shape) == 2:
-      buf_2d_shape[p.buf.uid] = (p.shape[0], p.shape[1])
+      if p.strides is not None:
+        buf_2d_info[p.buf.uid] = (p.shape[0], p.shape[1], p.offset, p.strides[0], p.strides[1])
+      else:
+        buf_2d_info[p.buf.uid] = (p.shape[0], p.shape[1], p.offset, p.shape[1], ONE)
   for s in fn.body:
-    if isinstance(s, ir.IndexMap) and len(s.shape) == 2:
+    if isinstance(s, ir.IndexMap) and not s.ordered and len(s.shape) == 2:
       for sub in s.body:
-        if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
-          buf_2d_shape[sub.buf.uid] = (s.shape[0], s.shape[1])
+        if (
+          isinstance(sub, ir.Store)
+          and isinstance(sub.buf, ir.Var)
+          and not sub.atomic
+          and facts.same_expr(sub.index, row_major_index(s.index, s.shape))
+        ):
+          buf_2d_info[sub.buf.uid] = (s.shape[0], s.shape[1], ZERO, s.shape[1], ONE)
 
-  for s in fn.body:
+  def _idx_2d(info: tuple[ir.Expr, ir.Expr, ir.Expr, ir.Expr, ir.Expr], i_e: ir.Expr, j_e: ir.Expr) -> ir.Expr:
+    _, _, off, s0, s1 = info
+    return iadd(off, iadd(imul(i_e, s0), imul(j_e, s1)))
+
+  # Track 1D add-marginals: buf_uid -> (stmt_idx, src_buf_uid, m_dim, n_dim, axis_elim)
+  marginals: dict[int, tuple[int, int, ir.Expr, ir.Expr, int]] = {}
+  for m_idx, s in enumerate(fn.body):
     if not isinstance(s, ir.IndexMap) or s.ordered or len(s.shape) != 1 or s.scope.owned:
       continue
     stores = [t for t in s.body if isinstance(t, ir.Store)]
@@ -693,45 +846,79 @@ def _deduplicate_equal_total_reductions(fn: ir.Function) -> bool:
     if len(stores) != 1 or len(reds) != 1:
       continue
     st, red = stores[0], reds[0]
-    if not isinstance(st.buf, ir.Var) or len(red.shape) != 1 or len(red.folds) != 1:
+    if not isinstance(st.buf, ir.Var) or st.atomic or len(red.shape) != 1 or len(red.folds) != 1:
+      continue
+    if red.where is not None or red.pre or red.scope.owned:
+      continue
+    if not facts.same_expr(st.index, s.index[0]):
       continue
     f = red.folds[0]
     if f.op != "add" or f.combine or f.carries or st.value is not f.result:
       continue
+    if not _is_exact_identity(f.init, "add"):
+      continue
     defs = {t.var.uid: t.value for t in [*s.body, *red.body] if isinstance(t, ir.Assign)}
     fv = _inline_local(f.value, defs)
-    if not isinstance(fv, ir.Load) or not isinstance(fv.buf, ir.Var) or fv.buf.uid not in buf_2d_shape:
+    if not isinstance(fv, ir.Load) or not isinstance(fv.buf, ir.Var) or fv.buf.uid not in buf_2d_info:
       continue
-    m_d, n_d = buf_2d_shape[fv.buf.uid]
-    # Note: input arrays may have a non-zero offset `X_off`; check `same_expr` with or without offset
-    if facts.same_expr(s.shape[0], n_d) and facts.same_expr(red.shape[0], m_d):
-      marginals[st.buf.uid] = (fv.buf.uid, m_d, n_d, 0)
-    elif facts.same_expr(s.shape[0], m_d) and facts.same_expr(red.shape[0], n_d):
-      marginals[st.buf.uid] = (fv.buf.uid, m_d, n_d, 1)
+    info = buf_2d_info[fv.buf.uid]
+    m_d, n_d = info[0], info[1]
+    if (
+      facts.same_expr(s.shape[0], n_d)
+      and facts.same_expr(red.shape[0], m_d)
+      and facts.same_expr(fv.index, _idx_2d(info, red.index[0], s.index[0]))
+    ):
+      marginals[st.buf.uid] = (m_idx, fv.buf.uid, m_d, n_d, 0)
+    elif (
+      facts.same_expr(s.shape[0], m_d)
+      and facts.same_expr(red.shape[0], n_d)
+      and facts.same_expr(fv.index, _idx_2d(info, s.index[0], red.index[0]))
+    ):
+      marginals[st.buf.uid] = (m_idx, fv.buf.uid, m_d, n_d, 1)
 
   if len(marginals) < 2:
     return False
 
   # Find top-level 1D sum reductions over these marginals
-  seen_total: dict[int, ir.Var] = {}  # src_2d_buf_uid -> first total scalar result Var
+  # src_2d_buf_uid -> (first_marg_idx, first_total_idx, first_total_var, outer_init_val)
+  seen_total: dict[int, tuple[int, int, ir.Var, object]] = {}
   for idx, s in enumerate(fn.body):
-    if not isinstance(s, ir.IndexReduce) or len(s.shape) != 1 or len(s.folds) != 1 or s.where is not None:
+    if not isinstance(s, ir.IndexReduce) or len(s.shape) != 1 or len(s.folds) != 1 or s.where is not None or s.pre:
       continue
     f = s.folds[0]
     if f.op != "add" or f.combine or f.carries:
       continue
+    if f.init is not None and not isinstance(f.init, ir.Const):
+      continue
+    outer_init_val = 0 if f.init is None else f.init.value
     defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
     fv = _inline_local(f.value, defs)
     if not isinstance(fv, ir.Load) or not isinstance(fv.buf, ir.Var) or fv.buf.uid not in marginals:
       continue
-    src_uid, m_d, n_d, ax = marginals[fv.buf.uid]
+    if not facts.same_expr(fv.index, s.index[0]):
+      continue
+    marg_idx, src_uid, m_d, n_d, ax = marginals[fv.buf.uid]
+    if marg_idx >= idx:
+      continue
     expected_len = n_d if ax == 0 else m_d
     if not facts.same_expr(s.shape[0], expected_len):
       continue
-    if src_uid in seen_total and seen_total[src_uid].type is f.result.type:
-      fn.body[idx] = ir.Assign(f.result, seen_total[src_uid])
-      return True
-    seen_total[src_uid] = f.result
+    # Ensure the marginal buffer wasn't mutated between its creation and this total reduction
+    if _stmts_mutate_any(fn, fn.body[marg_idx + 1 : idx], {fv.buf.uid}):
+      continue
+    prev = seen_total.get(src_uid)
+    if prev is not None:
+      prev_marg_idx, prev_total_idx, prev_var, prev_init_val = prev
+      lo_m, hi_m = min(prev_marg_idx, marg_idx), max(prev_marg_idx, marg_idx)
+      if (
+        prev_var.type is f.result.type
+        and prev_init_val == outer_init_val
+        and not _stmts_mutate_any(fn, fn.body[lo_m + 1 : hi_m], {src_uid})
+        and not _stmts_mutate_any(fn, fn.body[prev_total_idx + 1 : idx], {prev_var.uid})
+      ):
+        fn.body[idx] = ir.Assign(f.result, prev_var)
+        return True
+    seen_total[src_uid] = (marg_idx, idx, f.result, outer_init_val)
   return False
 
 
@@ -770,7 +957,7 @@ def _match_general_marginal(stmt_idx: int, s: ir.Stmt, facts: IndexFacts) -> _Ma
   f = red.folds[0]
   if f.op not in ("add", "max", "min", "mul") or f.combine or f.carries or st.value is not f.result:
     return None
-  if f.init is None or not isinstance(f.init, ir.Const):
+  if f.init is None or not _is_exact_identity(f.init, f.op):
     return None
   if not facts.same_expr(st.index, s.index[0]):
     return None

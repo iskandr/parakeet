@@ -560,32 +560,75 @@ class HostEmitter(CFamilyEmitter):
     ``PK_DEV_ONLY`` slots (zero host ``posix_memalign``/``free``) and check whether
     the function's ``ParLoop`` sequence is statically graph-safe."""
     fn = self.fn
-    # Track host scalar variables derived from buffer loads (data-dependent control flow).
+    # Track host scalar variables derived from runtime scalar parameters, array offsets,
+    # or buffer loads (data-dependent control flow) across fn.body and all subfunctions.
     data_vars: set[int] = set()
-    for st in ir.walk_stmts(fn.body):
-      if isinstance(st, ir.Assign):
-        for x in ir.walk_expr(st.value):
-          if isinstance(x, ir.Load) or (isinstance(x, ir.Var) and x.uid in data_vars):
-            data_vars.add(st.var.uid)
-            break
+    for p in fn.params:
+      if isinstance(p, ir.ArrayParam):
+        data_vars.add(p.offset.uid)
+      elif isinstance(p, ir.Var) and not isinstance(p.type, BufType):
+        data_vars.add(p.uid)
 
     def _is_data_dep(expr: ir.Expr) -> bool:
-      return any(isinstance(x, ir.Load) or (isinstance(x, ir.Var) and x.uid in data_vars) for x in ir.walk_expr(expr))
+      return any(
+        isinstance(x, ir.Load)
+        or (isinstance(x, ir.Var) and x.uid in data_vars)
+        or (isinstance(x, ir.RtCall) and not x.pure and x.name != "num_chunks")
+        for x in ir.walk_expr(expr)
+      )
+
+    all_bodies = [fn.body, *(sub.body for sub in fn.subfunctions)]
+    changed = True
+    while changed:
+      changed = False
+      for blk in all_bodies:
+        for st in ir.walk_stmts(blk):
+          if isinstance(st, ir.Assign):
+            if st.var.uid not in data_vars and _is_data_dep(st.value):
+              data_vars.add(st.var.uid)
+              changed = True
+          elif isinstance(st, ir.CallSub):
+            sub = fn.subfunctions[st.sub_idx]
+            for a, sp in zip(st.args, sub.params):
+              if isinstance(sp, ir.Var) and sp.uid not in data_vars and _is_data_dep(a):
+                data_vars.add(sp.uid)
+                changed = True
+            for out_v, sr in zip(st.outs, sub.results):
+              if isinstance(sr, ir.Var) and sr.uid in data_vars and out_v.uid not in data_vars:
+                data_vars.add(out_v.uid)
+                changed = True
+
+    def _stmt_has_dev_effect(st: ir.Stmt) -> bool:
+      if isinstance(st, (ir.ParLoop, ir.Alloc, ir.Store)):
+        return True
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Load):
+            return True
+      return False
+
+    sub_has_effect = [any(_stmt_has_dev_effect(s) for s in ir.walk_stmts(sub.body)) for sub in fn.subfunctions]
+
+    def _has_dev_effect(stmts: list[ir.Stmt]) -> bool:
+      for sub_s in ir.walk_stmts(stmts):
+        if _stmt_has_dev_effect(sub_s):
+          return True
+        if isinstance(sub_s, ir.CallSub) and sub_has_effect[sub_s.sub_idx]:
+          return True
+      return False
 
     def _has_unsafe_ctrl(stmts: list[ir.Stmt]) -> bool:
       for st in stmts:
         if isinstance(st, ir.While):
-          if any(isinstance(sub, ir.ParLoop) for sub in ir.walk_stmts(st.body)):
+          if _has_dev_effect(st.body):
             return True
         elif isinstance(st, ir.ForRange):
-          has_pl = any(isinstance(sub, ir.ParLoop) for sub in ir.walk_stmts(st.body))
-          if has_pl and (_is_data_dep(st.start) or _is_data_dep(st.stop) or _is_data_dep(st.step)):
+          if _has_dev_effect(st.body) and (_is_data_dep(st.start) or _is_data_dep(st.stop) or _is_data_dep(st.step)):
             return True
           if _has_unsafe_ctrl(st.body):
             return True
         elif isinstance(st, ir.If):
-          has_pl = any(isinstance(sub, ir.ParLoop) for sub in ir.walk_stmts(st.then + st.orelse))
-          if has_pl and _is_data_dep(st.cond):
+          if _has_dev_effect(st.then + st.orelse) and _is_data_dep(st.cond):
             return True
           if _has_unsafe_ctrl(st.then) or _has_unsafe_ctrl(st.orelse):
             return True
@@ -699,8 +742,9 @@ class HostEmitter(CFamilyEmitter):
           else:
             st.slot_base = -1
         elif isinstance(st, ir.If):
-          _collect_dev_allocs(st.then)
-          _collect_dev_allocs(st.orelse)
+          if self.graph_safe and not _is_data_dep(st.cond):
+            _collect_dev_allocs(st.then)
+            _collect_dev_allocs(st.orelse)
 
     _collect_dev_allocs(fn.body)
     self._total_dev_slots = slot
@@ -761,8 +805,28 @@ class HostEmitter(CFamilyEmitter):
         self.release(v, tail, "  ")
       tail.append("  return 0;")
       tail.append(f"{self.fail_label}:")
-      for v in owned_vars(sub.body, sub.scope):
+      fail_owned = owned_vars(sub.body, sub.scope)
+      released_uids = {v.uid for v in fail_owned}
+      for v in fail_owned:
         self.release(v, tail, "  ")
+      # Release locally allocated escaping BufType results on error (caller never receives them).
+      local_alloc_uids: set[int] = set()
+      for st in ir.walk_stmts(sub.body):
+        if isinstance(st, ir.Alloc) and not st.stack:
+          local_alloc_uids.add(st.var.uid)
+        elif isinstance(st, ir.CallSub):
+          for ov in st.outs:
+            if isinstance(ov.type, BufType):
+              local_alloc_uids.add(ov.uid)
+      for r in sub.results:
+        if (
+          isinstance(r, ir.Var)
+          and isinstance(r.type, BufType)
+          and r.uid in local_alloc_uids
+          and r.uid not in released_uids
+        ):
+          self.release(r, tail, "  ")
+          released_uids.add(r.uid)
       tail.append("  return 1;")
 
       fn_src = [

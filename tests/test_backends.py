@@ -1031,3 +1031,83 @@ print("fusion-sim-ok")
 """
   proc = run_script(tmp_path, code, PARAKEET_CUDA_SIMULATE="1")
   assert proc.returncode == 0 and "fusion-sim-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_device_array_strided_and_broadcast_transfer_nbytes():
+  """DeviceArray.sync_host() and ensure_device() must transfer _nbytes (actual storage span),
+  not _host.nbytes, for gap-strided and 0-stride broadcast views."""
+  import ctypes
+
+  from parakeet.dlpack import CudaDLPackBuffer
+
+  class _FakeDevice:
+    name = "fake"
+
+    def __init__(self):
+      self.uploads = 0
+      self.downloads = 0
+      self.upload_calls = []
+      self.download_calls = []
+
+    def upload(self, addr, nbytes, external=False, untouched=0):
+      self.upload_calls.append((addr, nbytes))
+      buf = bytearray(nbytes)
+      if nbytes > 0:
+        ctypes.memmove((ctypes.c_uint8 * nbytes).from_buffer(buf), addr, nbytes)
+      return buf
+
+    def download(self, dev, addr, nbytes):
+      self.download_calls.append((addr, nbytes))
+      assert len(dev) == nbytes, f"download size mismatch: dev has {len(dev)} bytes, requested {nbytes}"
+      if nbytes > 0:
+        ctypes.memmove(addr, (ctypes.c_uint8 * nbytes).from_buffer(dev), nbytes)
+
+  # 1. Gap-strided view [:, ::2]: _nbytes > _host.nbytes
+  base = np.arange(24, dtype=np.float32).reshape(4, 6)
+  strided = base[:, ::2]
+  expected_span = int(strided.itemsize + sum((n - 1) * s for n, s in zip(strided.shape, strided.strides)))
+  assert expected_span > strided.nbytes
+
+  dev = _FakeDevice()
+  src_bytes = bytearray(base.tobytes()[:expected_span])
+  buf = CudaDLPackBuffer._make_view(strided.shape, strided.strides, strided.dtype, expected_span, dev, src_bytes)
+  assert buf._nbytes == expected_span and buf._host.nbytes < expected_span
+  got = buf.sync_host()
+  assert dev.download_calls == [(buf._host_addr, expected_span)]
+  np.testing.assert_array_equal(got, strided)
+
+  # Re-upload from host after dropping device buffer
+  buf._dev_buf = None
+  uploaded = buf.ensure_device()
+  assert dev.upload_calls == [(buf._host_addr, expected_span)]
+  assert len(uploaded) == expected_span
+
+  # 2. 0-stride broadcast view: _nbytes < _host.nbytes
+  row = np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float32)
+  bcast = np.broadcast_to(row, (100, 4))
+  bcast_span = int(bcast.itemsize + sum((n - 1) * s for n, s in zip(bcast.shape, bcast.strides)))
+  assert bcast_span == 16 and bcast.nbytes == 1600
+
+  dev2 = _FakeDevice()
+  bcast_bytes = bytearray(row.tobytes())
+  buf2 = CudaDLPackBuffer._make_view(bcast.shape, bcast.strides, bcast.dtype, bcast_span, dev2, bcast_bytes)
+  assert buf2._nbytes == bcast_span and buf2._host.nbytes == 1600
+  got2 = buf2.sync_host()
+  assert dev2.download_calls == [(buf2._host_addr, bcast_span)]
+  np.testing.assert_array_equal(got2, bcast)
+
+  buf2._dev_buf = None
+  uploaded2 = buf2.ensure_device()
+  assert dev2.upload_calls == [(buf2._host_addr, bcast_span)]
+  assert len(uploaded2) == bcast_span
+
+  # 3. Empty view (_nbytes == 0)
+  dev3 = _FakeDevice()
+  buf3 = CudaDLPackBuffer._make_view((0, 4), (16, 4), np.dtype(np.float32), 0, dev3, bytearray())
+  got3 = buf3.sync_host()
+  assert got3.shape == (0, 4)
+  assert dev3.download_calls == []
+  buf3._dev_buf = None
+  buf3.ensure_device()
+  assert dev3.upload_calls == [(buf3._host_addr, 0)]
+  assert dev3.uploads == 0

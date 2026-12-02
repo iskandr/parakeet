@@ -128,12 +128,29 @@ def _compute_last_use(fn: ir.Function) -> dict[int, int]:
   return last_use
 
 
+def _compute_first_def(fn: ir.Function) -> dict[int, int]:
+  """Single O(N) pass mapping each variable uid to its first defining statement index (-1 for params)."""
+  first_def: dict[int, int] = {}
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam):
+      for v in (p.buf, p.offset, *p.shape, *(p.strides or ())):
+        first_def.setdefault(v.uid, -1)
+    elif isinstance(p, ir.Var):
+      first_def.setdefault(p.uid, -1)
+  for idx, top_stmt in enumerate(fn.body):
+    for s in ir.walk_stmts([top_stmt]):
+      for v in ir.stmt_defs(s):
+        first_def.setdefault(v.uid, idx)
+  return first_def
+
+
 def _slice_live_io(
   fn: ir.Function,
   start: int,
   end: int,
   fn_owned: set[int],
   last_use: dict[int, int] | None = None,
+  first_def: dict[int, int] | None = None,
 ) -> tuple[list[ir.Var], list[ir.Var], set[int], dict[int, ir.Var]] | None:
   """Compute ``(escaping_vars, local_owned_vars, defined_uids, var_by_uid)`` for ``fn.body[start:end]`` in O(slice_len)."""
   stmts = fn.body[start:end]
@@ -141,6 +158,8 @@ def _slice_live_io(
     return None
   if last_use is None:
     last_use = _compute_last_use(fn)
+  if first_def is None:
+    first_def = _compute_first_def(fn)
 
   # Collect every variable defined anywhere in the slice
   defined_order: list[ir.Var] = []
@@ -153,6 +172,11 @@ def _slice_live_io(
         defined_order.append(v)
     if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var):
       buf_aliases[s.var.uid].add(s.value.uid)
+
+  # Reject non-SSA slices that reassign a variable already defined before ``start`` (or in fn.params).
+  # Treating such a variable as a local would leave reads before the reassignment uninitialized.
+  if any(first_def.get(u, start) < start for u in defined_by_uid):
+    return None
 
   # Top-level defined variables (only these can be live-out after the slice)
   top_defs: list[ir.Var] = []
@@ -519,10 +543,11 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
 
     fn_owned = {v.uid for v in fn.scope.owned}
     last_use = _compute_last_use(fn)
+    first_def = _compute_first_def(fn)
     groups: dict[tuple, list[tuple[int, int, list[ir.Var], list[ir.Var], list[ir.Var]]]] = defaultdict(list)
 
     for start, end in spans:
-      io = _slice_live_io(fn, start, end, fn_owned, last_use)
+      io = _slice_live_io(fn, start, end, fn_owned, last_use, first_def)
       if io is None:
         continue
       escaping, local_owned, defined_uids, _ = io
@@ -550,13 +575,48 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
     sub_scope = ir.Scope("function")
     sub_params = [ir.Var(v.name.rsplit("_", 1)[0], v.type) for v in free0]
     subst: dict[int, ir.Expr] = {v.uid: p for v, p in zip(free0, sub_params, strict=True)}
-    cloner = clone.Cloner(subst=subst, home=sub_scope)
+    cloner = clone.Cloner(subst=subst, home=None)
     sub_body = cloner.block(fn.body[s0:e0])
-    # Re-parent top-level child scopes to sub_scope
-    for st in sub_body:
-      sc = getattr(st, "scope", None)
-      if isinstance(sc, ir.Scope) and sc.parent is fn.scope:
-        sc.parent = sub_scope
+    # Re-parent ALL nested scopes & home pointers recursively so nothing points back to fn.scope
+    scope_map: dict[int, ir.Scope] = dict(cloner.scopes)
+    scope_map[id(fn.scope)] = sub_scope
+    cloned_scopes: list[ir.Scope] = []
+    seen_sc: set[int] = set()
+
+    def _collect_scope(sc: ir.Scope | None) -> None:
+      if isinstance(sc, ir.Scope) and id(sc) not in seen_sc:
+        seen_sc.add(id(sc))
+        cloned_scopes.append(sc)
+
+    for sc in cloner.scopes.values():
+      _collect_scope(sc)
+    for st in ir.walk_stmts(sub_body):
+      for attr in ("scope", "count_scope", "emit_scope", "home"):
+        sc = getattr(st, attr, None)
+        if isinstance(sc, ir.Scope):
+          mapped = scope_map.get(id(sc))
+          if mapped is not None:
+            setattr(st, attr, mapped)
+            sc = mapped
+          _collect_scope(sc)
+      if isinstance(st, ir.IndexTile):
+        for stage in st.stages:
+          _collect_scope(stage.scope)
+
+    for sc in cloned_scopes:
+      if sc.parent is not None and id(sc.parent) in scope_map:
+        sc.parent = scope_map[id(sc.parent)]
+
+    def _fix_depth(sc: ir.Scope) -> int:
+      if sc.parent is None:
+        sc.depth = 0
+      else:
+        sc.depth = _fix_depth(sc.parent) + 1
+      return sc.depth
+
+    for sc in cloned_scopes:
+      _fix_depth(sc)
+
     sub_results = [cloner.var(v) for v in esc0]
     sub_scope.owned = [cloner.var(v) for v in own0]
 
