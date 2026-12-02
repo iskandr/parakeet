@@ -697,10 +697,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#tensor-cores-cublaslt-fp16-bf16-tf32" class="md-nav__link">
+  <a href="#tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tensor Cores &amp; cublasLt (fp16 / bf16 / TF32)
+        Tensor Cores, cp.async SIMT tiling &amp; cublasLt (fp16 / bf16 / TF32)
       
     </span>
   </a>
@@ -1640,10 +1640,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#tensor-cores-cublaslt-fp16-bf16-tf32" class="md-nav__link">
+  <a href="#tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tensor Cores &amp; cublasLt (fp16 / bf16 / TF32)
+        Tensor Cores, cp.async SIMT tiling &amp; cublasLt (fp16 / bf16 / TF32)
       
     </span>
   </a>
@@ -1843,10 +1843,14 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   reductions split across <code>config.num_threads</code> threads (default: all cores)
   when loop length reaches <code>2 * config.parallel_grain</code> (default <code>8,192</code> per
   chunk). Inner loops emit vectorizable SIMD pragmas (<code>#pragma omp simd</code>).</li>
-<li><strong>BLAS &amp; cache tiling:</strong> standalone floating-point <code>a @ b</code> and BLAS-tiled
-  monoidal log-sum-exp call NumPy's BLAS directly when <code>config.blas = True</code>.
-  Fused contractions and custom semirings tile to <code>config.tile_bytes</code> (default
-  half of per-core L2) with <code>2×4</code> register micro-tiles.</li>
+<li><strong>BLAS &amp; cache tiling:</strong> <code>a @ b</code> stays as pure <code>IndexMap(IndexReduce)</code>
+  through all middle-end passes (unlocking CPU algebraic pushdown, contraction
+  reassociation, and fusion) and lowers dense <code>(+, *)</code> contractions (2D,
+  transposed, matvec, batched, fused epilogues) plus BLAS-tiled monoidal
+  log-sum-exp to NumPy's <code>cblas_?gemm</code> in CPU backend lowering when
+  <code>config.blas = True</code>. Custom semirings and <code>blas=False</code> contractions tile to
+  <code>config.tile_bytes</code> (default half of per-core L2) with <code>2×4</code> register
+  micro-tiles.</li>
 <li><strong>GIL-free concurrency:</strong> compiled functions release the Python GIL and are
   safe to call concurrently from Python threads. With <code>multiprocessing</code>, use
   <code>"threads"</code> (fork-safe) or <code>"spawn"</code> for <code>"openmp"</code> / <code>"gcd"</code>.</li>
@@ -1898,18 +1902,31 @@ complex, and integers).</p>
 <li><strong><code>"nvcc"</code>:</strong> compiles via standalone <code>nvcc --cubin -O3</code> when installed on
   <code>PATH</code>.</li>
 </ul>
-<h3 id="tensor-cores-cublaslt-fp16-bf16-tf32">Tensor Cores &amp; <code>cublasLt</code> (<code>fp16</code> / <code>bf16</code> / TF32)<a class="headerlink" href="#tensor-cores-cublaslt-fp16-bf16-tf32" title="Permanent link">&para;</a></h3>
+<h3 id="tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32">Tensor Cores, <code>cp.async</code> SIMT tiling &amp; <code>cublasLt</code> (<code>fp16</code> / <code>bf16</code> / TF32)<a class="headerlink" href="#tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong><code>cublasLt</code> dense, strided-batch &amp; fused-bias contractions:</strong> eligible affine
-  dense and strided-batch contractions (including <code>+ bias</code> linear epilogues)
-  dispatch to <code>cublasLt</code> on CUDA, preserving native 2-byte <code>float16</code> and
-  <code>bfloat16</code> storage with <code>float32</code> accumulation, exact <code>CUBLAS_COMPUTE_32F</code>
-  when <code>tensor_cores=False</code>, and <code>CUBLAS_COMPUTE_32F_FAST_TF32</code> when
-  <code>tensor_cores=True</code>.</li>
+<li><strong><code>cublasLt</code> dense, strided-batch &amp; fused-bias contractions:</strong> when
+  <code>config.blas = True</code> (default), eligible affine dense and strided-batch
+  contractions (including <code>+ bias</code> linear epilogues) dispatch to <code>cublasLt</code> on
+  CUDA, preserving native 2-byte <code>float16</code> and <code>bfloat16</code> storage with <code>float32</code>
+  accumulation, exact <code>CUBLAS_COMPUTE_32F</code> when <code>tensor_cores=False</code>, and
+  <code>CUBLAS_COMPUTE_32F_FAST_TF32</code> when <code>tensor_cores=True</code>. Setting
+  <code>par.options(blas=False)</code> bypasses <code>cublasLt</code> and runs Parakeet's own native
+  Tensor Core or SIMT tiled kernels.</li>
+<li><strong>Native <code>fp16</code> / <code>bf16</code> Tensor Cores (<code>sm_80+</code>):</strong> <code>float16</code> and <code>bfloat16</code>
+  contractions with arbitrary fused prologues/epilogues (<code>tanh(A @ B + bias)</code>,
+  <code>gelu(A @ B)</code>, <code>relu(A) @ B</code>) automatically emit inline PTX
+  <code>ldmatrix.sync.aligned.m8n8.x4.shared.b16</code> +
+  <code>mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}</code> with XOR-swizzled shared
+  memory and 3-stage <code>cp.async.cg</code> pipelining (even with <code>tensor_cores=False</code>,
+  since IEEE <code>fp16</code>/<code>bf16</code> multiply with <code>fp32</code> accumulate is exact).</li>
 <li><strong>TF32 WMMA Tensor Cores:</strong> enable on <code>sm_80+</code> GPUs with
-  <code>par.config.tensor_cores = True</code> (or <code>PARAKEET_TENSOR_CORES=1</code>). Fused tiled
+  <code>par.config.tensor_cores = True</code> (or <code>PARAKEET_TENSOR_CORES=1</code>). Fused FP32
   contractions and monoidal FlashAttention kernels emit inline PTX
   <code>mma.sync.aligned.m16n8k8</code> with register-direct epilogues (zero <code>#include &lt;mma.h&gt;</code>).</li>
+<li><strong>Generic <code>cp.async</code> SIMT tiling:</strong> all non-MMA tiled contractions (<code>FP32</code>
+  GEMM, pairwise <code>sqdist</code>, tropical <code>min_plus</code>, custom semirings) emit
+  multi-stage <code>cp.async</code> software-pipelined shared memory with <code>8×8</code> register
+  micro-tiling on <code>sm_80+</code>.</li>
 </ul>
 <h3 id="cuda-graph-capture-concurrent-dag-scheduling">CUDA Graph capture &amp; concurrent DAG scheduling<a class="headerlink" href="#cuda-graph-capture-concurrent-dag-scheduling" title="Permanent link">&para;</a></h3>
 <p>Repeated calls with resident device buffers automatically capture and replay

@@ -1446,6 +1446,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1420" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.42.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1411" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3035,6 +3046,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1420" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.42.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1411" class="md-nav__link">
@@ -4654,6 +4676,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1420">1.42.0<a class="headerlink" href="#1420" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Wave 5A — Unified algebraic inference across middle-end transforms (#259, #261, #248, #260):</strong> Wires <code>algebraic_properties</code> (<code>analyze_combiner_ir</code>, <code>infer_semiring_ir</code>, <code>infer_homomorphism_ir</code>, <code>CoupledGroupLaw</code>) into <code>loop_lift.py</code> (arbitrary proven associative scalar/coupled reductions + multi-field N-D wavefronts), <code>fusion.py</code> (general 2-pass-to-1-pass rescaled/semidirect fusion for online LSE, softmin, Welford variance, and <code>p &gt;= 1</code> rescaled Lp-norm with exact IEEE <code>0/0</code>/<code>±inf</code>/<code>NaN</code> guards, broadened sibling fusion, and multi-axis associative row pipelines), <code>reassociate.py</code> (arbitrary associative distributive <code>SemiringLaw</code> chains + def-use MLA absorption across nonlinearities with alias-aware <code>_hoist_preserves_deps</code> RAW/WAR/WAW checks), and <code>memory_budget.py</code> (compiled <code>CoupledGroupLaw</code> chunk merges, non-0 axes, multi-output tuples, and batched 2D scans).</li>
+<li><strong>Wave 5B — CPU BLAS lowering moved out of frontend &amp; semiring inference in <code>index_network.py</code> (#257, #249):</strong> Keeps <code>a @ b</code> as pure <code>IndexMap(IndexReduce)</code> through all middle-end passes on CPU (unlocking CPU algebraic pushdown, contraction reassociation, and fusion) and lowers dense <code>(+, *)</code> contractions (2D, transposed, matvec, batched, fused epilogue) to <code>cblas_?gemm</code> in CPU <code>lowering.py</code> with verified accumulator lane/bound checks; replaces duplicated <code>_semiring_neutral</code> in <code>index_network.py</code> with <code>infer_semiring_ir</code> and generalizes <code>_carried_equation</code> to arbitrary associative+idempotent selective combiners.</li>
+<li><strong>Wave 5C — Generalized <code>Fold</code>+<code>Carry</code> parallel reductions &amp; GPU atomic scatters (#254, #250):</strong> Generalizes <code>tiling.py</code> (<code>should_split_gpu_reduce</code>, <code>_column_reduce_plan</code>, <code>extract_warp_row_pipeline_plan</code>), <code>schedule.py</code> SIMD hints, <code>scalar_finalization.py</code>, CUDA C++ (<code>monoid_reduce_gpu.py</code>), Metal (<code>simd_shuffle_down</code>), and Direct PTX (<code>ptx.py</code>) to arbitrary proven associative register-tuple <code>Fold</code>+<code>Carry</code> monoids (Welford, <code>online_lse</code>, <code>argmin</code>/<code>argmax</code>, bitwise, custom combiners) and multi-axis inner reductions (GroupNorm, 2D LayerNorm); wires <code>lowering.lower_scatter</code> to GPU <code>min</code>/<code>max</code>/<code>mul</code>/<code>bitand</code>/<code>bitor</code>/<code>bitxor</code> hardware/CAS atomics while preserving ordered fallback for <code>assign</code>.</li>
+<li><strong>Wave 5D — Generalized chunkwise parallel scan tiling (#255, #251):</strong> Unifies <code>ir.IndexScan</code> and <code>ir.ForRange</code> chunkwise parallel scan tiling in <code>tile_scan.py</code> via <code>analyze_combiner_ir</code> and <code>_prove_matrix_combiner_law</code> (covering custom associative scans, floating-point tropical <code>(max/min, +)</code> affine recurrences, coupled k-state linear SSM/IIR/Kalman filters, vector-gated GLA, matrix-state recurrences, and <code>float16</code>/<code>bfloat16</code> + vector-gated Mamba-2 SSD).</li>
+<li><strong>Wave 5E — Native <code>fp16</code>/<code>bf16</code> Tensor Core <code>mma.sync.m16n8k16</code>, generic <code>cp.async</code> <code>8×8</code> SIMT tiling &amp; CUDA <code>blas=False</code> gate (#256, #152):</strong> Adds native Ampere+ (<code>sm_80+</code>) <code>ldmatrix.sync.aligned.m8n8.x4.shared.b16</code> + <code>mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}</code> kernels with XOR-swizzled SMEM, 3-stage <code>cp.async.cg</code>, odd-tail masking, and arbitrary fused prologues/epilogues (<code>tanh</code>/<code>gelu</code>/<code>relu</code>) enabled automatically for <code>fp16</code>/<code>bf16</code> even with <code>tensor_cores=False</code>; upgrades the generic SIMT <code>SharedTilePlan</code> emitter (<code>A @ B</code>, <code>sqdist</code>, tropical <code>min_plus</code>, custom semirings) to multi-stage <code>cp.async</code> with <code>8×8</code> register micro-tiling; gates CUDA <code>cublasLt</code> (<code>dense_gemm</code>) on <code>options.blas</code> and includes <code>config.blas</code> in CUDA <code>Backend.cache_key()</code>.</li>
+<li><strong>Wave 5F — Generalized monoidal tiling &amp; ephemeral-pairwise tile-rematerialized VJP (#258, #252):</strong> Generalizes <code>pairwise_fold.py</code> to arbitrary batch+row ranks and seeded associative folds, extends <code>monoid_tile.py</code> to general pairwise score producers/post-transforms/masks and streaming monoids, and adds multi-tile race-free ephemeral-pairwise VJP (softcap/sigmoid/RBF/L1 attention, z-loss/label-smoothed CCE with exact identity-row gather verification) and invariance-driven GroupNorm/InstanceNorm/<code>rsqrt</code> norm VJP in <code>algebraic_vjp.py</code>.</li>
+<li><strong>Per-phase compile telemetry &amp; benchmark parity:</strong> Records <code>Specialization.compile_phases_ms</code> (<code>elaborate_ms</code>, <code>middle_end_ms</code>, <code>lower_ms</code>, <code>build_ms</code>, IR statement counts) across specializations and <code>benchmarks/nanogpt_bench.py</code>, and enables both <code>parakeet_nn_module_fp32</code> and <code>parakeet_nn_module_tf32</code> on CUDA.</li>
+</ul>
 <h2 id="1411">1.41.1<a class="headerlink" href="#1411" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Fix <code>warp_reduce</code> <code>pk_K</code> use-before-definition when loop-lifted <code>k_dim</code> is defined in <code>stage[0].before</code>:</strong> Emits <code>stage[0].before</code> before evaluating <code>k_dim</code> and empty-reduction checks in both CUDA C++ (<code>tiled_gpu.py</code>) and Direct PTX (<code>ptx.py</code>), fixing <code>nbody_4096</code> (<code>par.parfor</code>) CUDA compilation caught during live A100 benchmarking.</li>
