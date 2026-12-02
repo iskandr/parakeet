@@ -197,3 +197,38 @@ def test_cuda_dlpack_buffer_view_uses_signed_int64_host_address():
   assert buf._host.strides == (128, 4)
   assert buf._host.ctypes.data == buf._addr
   assert buf._nbytes == 64 * 32 * 4
+
+
+def test_tensor_expand_right_alignment():
+  import numpy as np
+  import parakeet.torch as ptorch
+
+  class ExpandMod(torch.nn.Module):
+    def forward(self, x):
+      return x.expand(3, 4, -1), x.expand(3, -1, 8), x.expand((3, 4, -1))
+
+  x = torch.arange(32, dtype=torch.float32).reshape(4, 8).requires_grad_()
+  x_ref = x.detach().clone().requires_grad_()
+  mod = ExpandMod()
+  compiled = par.jit(mod)
+
+  got = compiled(x)
+  ref = mod(x_ref)
+  for a, b in zip(got, ref, strict=True):
+    torch.testing.assert_close(a, b)
+
+  g_got = torch.autograd.grad(sum(t.sum() for t in got), x)[0]
+  g_ref = torch.autograd.grad(sum(t.sum() for t in ref), x_ref)[0]
+  torch.testing.assert_close(g_got, g_ref)
+
+  # Eager parakeet.torch.Tensor and invalid expand error cases
+  pt_eager = ptorch.Tensor(np.arange(32, dtype=np.float32).reshape(4, 8))
+  np.testing.assert_array_equal(pt_eager.expand(3, 4, -1).values, x_ref.detach().expand(3, 4, -1).numpy())
+  np.testing.assert_array_equal(pt_eager.expand(3, -1, 8).values, x_ref.detach().expand(3, -1, 8).numpy())
+
+  with pytest.raises(ValueError, match="prepended"):
+    pt_eager.expand(-1, 4, 8)
+  with pytest.raises(ValueError, match="ndim"):
+    pt_eager.expand(8)
+  with pytest.raises(ValueError, match="target size"):
+    pt_eager.expand(3, 5, 8)

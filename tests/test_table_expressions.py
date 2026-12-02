@@ -522,3 +522,32 @@ def test_eval_column_named_like_math_helper_and_rejects_unknown_calls():
     nested_list_in(frame)
   with pytest.raises(UnsupportedError, match="membership test requires"):
     scalar_in(frame)
+
+
+def test_nullable_integer_series_roundtrip_preserves_int64_precision():
+  pd = pytest.importorskip("pandas")
+  import parakeet.pandas as ppd
+
+  big = pd.Series([9007199254740993, pd.NA], dtype="Int64", name="big")
+  rt = to_pandas(ppd.from_pandas(big))
+  pd.testing.assert_series_equal(rt, big)
+  assert int(rt.iloc[0]) == 9007199254740993
+  assert pd.isna(rt.iloc[1])
+
+  labeled = pd.Series([9007199254740993, pd.NA], index=["a", "b"], dtype="Int64", name="big")
+  pd.testing.assert_series_equal(to_pandas(ppd.from_pandas(labeled)), labeled)
+
+  @par.jit
+  def inc(s):
+    return s + 1
+
+  inc_rt = to_pandas(inc(big))
+  pd.testing.assert_series_equal(inc_rt, big + 1)
+  assert int(inc_rt.iloc[0]) == 9007199254740994
+  assert pd.isna(inc_rt.iloc[1])
+
+  u64 = pd.Series([18446744073709551615, pd.NA], dtype="UInt64")
+  pd.testing.assert_series_equal(to_pandas(ppd.from_pandas(u64)), u64)
+
+  b_ser = pd.Series([True, pd.NA], dtype="boolean")
+  pd.testing.assert_series_equal(to_pandas(ppd.from_pandas(b_ser)), b_ser)

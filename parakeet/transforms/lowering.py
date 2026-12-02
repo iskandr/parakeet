@@ -452,7 +452,8 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
   else:
     check_not_empty()
     first(lp, s, lp.unravel(ZERO, shape), accs, p_accs)
-    lp.chunk(shape, s.index, ONE, total, steps(lp, accs, p_accs), s.scope, hint(s, accs))
+    if shape:
+      lp.chunk(shape, s.index, ONE, total, steps(lp, accs, p_accs), s.scope, hint(s, accs))
   for f, acc, pas in zip(folds, accs, p_accs):
     lp.emit(Assign(f.result, acc))
     for cy, pa in zip(f.carries, pas):

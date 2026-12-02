@@ -283,9 +283,25 @@ class Tensor:
     return Tensor(a.reshape(a.shape[:s] + (mid,) + a.shape[e + 1 :]))
 
   def expand(self, *sizes):
-    dims = sizes[0] if len(sizes) == 1 and isinstance(sizes[0], tuple) else sizes
+    dims = sizes[0] if len(sizes) == 1 and isinstance(sizes[0], (tuple, list)) else sizes
     a = self.values
-    target = tuple(a.shape[i] if d == -1 else d for i, d in enumerate(dims))
+    pad = len(dims) - a.ndim
+    if pad < 0:
+      raise ValueError("expand: number of sizes must be >= tensor ndim")
+    target = ()
+    for i, d in enumerate(dims):
+      if i < pad:
+        if d == -1:
+          raise ValueError("expand: cannot use -1 for a newly prepended dimension")
+        target = target + (d,)
+      else:
+        src_dim = a.shape[i - pad]
+        if d == -1:
+          target = target + (src_dim,)
+        else:
+          if src_dim != 1 and src_dim != d:
+            raise ValueError("expand: target size must match existing size or expand from size 1")
+          target = target + (d,)
     return Tensor(np.broadcast_to(a, target))
 
   def masked_fill(self, mask, value):
