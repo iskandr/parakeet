@@ -1499,7 +1499,6 @@ def generate_warp_reduce_cuda_kernel(
       k_unroll_iters = kh.exact // 32
 
   lines.append(f"  const long long pk_N = (long long)({em.expr(plan.shape[-1])});")
-  lines.append(f"  const long long pk_K = (long long)({em.expr(plan.k_dim)});")
   lines.append("  const long long pk_nb_n = (pk_N + 7LL) / 8LL;")
   lines.append("  const long long pk_blk_n = pk_blk % pk_nb_n;")
   lines.append(f"  const long long {plan.index[-1].name} = pk_blk_n * 8LL + pk_wid;")
@@ -1515,6 +1514,17 @@ def generate_warp_reduce_cuda_kernel(
       lines.append(f"  pk_rem = pk_rem / (long long)({d_e});")
     lines.append(f"  const long long {plan.index[0].name} = pk_rem;")
 
+  declared_uids: set[int] = {v.uid for v in plan.index}
+  written: set[int] = set()
+
+  # Emit stage-0 prelude before evaluating pk_K: lifted reductions may define k_dim in stage[0].before.
+  if plan.stages and plan.stages[0].before:
+    _emit_decl_locals(em, plan.stages[0].before, declared_uids, lines, "  ")
+    em.block(plan.stages[0].before, lines, 1)
+    declared_uids |= set(defined_vars(plan.stages[0].before))
+
+  lines.append(f"  const long long pk_K = (long long)({em.expr(plan.k_dim)});")
+
   # Empty-reduction check for unseeded folds (e.g. np.max on 0-length axis)
   empty_errs = [f.empty for st in plan.stages for f in st.reduce.folds if f.empty is not None]
   if empty_errs and not k_nonempty:
@@ -1524,13 +1534,10 @@ def generate_warp_reduce_cuda_kernel(
     lines.append("    return;")
     lines.append("  }")
 
-  declared_uids: set[int] = {v.uid for v in plan.index}
-  written: set[int] = set()
-
   for si, stage in enumerate(plan.stages):
     red = stage.reduce
     folds = red.folds
-    if stage.before:
+    if si > 0 and stage.before:
       _emit_decl_locals(em, stage.before, declared_uids, lines, "  ")
       em.block(stage.before, lines, 1)
       declared_uids |= set(defined_vars(stage.before))

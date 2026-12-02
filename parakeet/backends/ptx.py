@@ -1698,7 +1698,6 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       k_unroll_iters = kh.exact // 32
 
   n_r = em._to_i64(em.expr(wplan.shape[-1]), wplan.shape[-1].type)
-  k_r = em._to_i64(em.expr(wplan.k_dim), wplan.k_dim.type)
 
   # pk_nb_n = (pk_N + 7) / 8; pk_blk_n = pk_blk % pk_nb_n; idx[-1] = pk_blk_n * 8 + pk_wid
   n_p7, nb_n = em.new_b64(), em.new_b64()
@@ -1731,6 +1730,25 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     idx0_r = em.ensure_var_reg(wplan.index[0])
     em.emit(f"mov.b64 {idx0_r}, {rem_r};", defs=(idx0_r,), uses=(rem_r,))
 
+  declared_uids: set[int] = {v.uid for v in wplan.index}
+
+  def _init_locals(stmts: list[ir.Stmt], extra_skip: set[int] = frozenset()) -> None:
+    for uid, v in sorted(defined_vars(stmts, into_parloops=True).items()):
+      if uid in declared_uids or uid in extra_skip:
+        continue
+      if isinstance(v.type, BufType):
+        raise PtxUnsupported("local buffer in warp_reduce")
+      r = em.ensure_var_reg(v)
+      em.emit_zero_reg(r, v.type)
+
+  # Emit stage-0 prelude before evaluating k_dim: lifted reductions may define k_dim in stage[0].before.
+  if wplan.stages and wplan.stages[0].before:
+    _init_locals(wplan.stages[0].before)
+    em.block(wplan.stages[0].before)
+    declared_uids |= set(defined_vars(wplan.stages[0].before))
+
+  k_r = em._to_i64(em.expr(wplan.k_dim), wplan.k_dim.type)
+
   empty_errs = [f.empty for st in wplan.stages for f in st.reduce.folds if f.empty is not None]
   if empty_errs and not k_nonempty:
     eid = em.error_id(empty_errs[0])
@@ -1745,21 +1763,10 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em._emit_fail_body(eid, [], l_empty_ret)
     em.emit_label(l_nonempty)
 
-  declared_uids: set[int] = {v.uid for v in wplan.index}
-
-  def _init_locals(stmts: list[ir.Stmt], extra_skip: set[int] = frozenset()) -> None:
-    for uid, v in sorted(defined_vars(stmts, into_parloops=True).items()):
-      if uid in declared_uids or uid in extra_skip:
-        continue
-      if isinstance(v.type, BufType):
-        raise PtxUnsupported("local buffer in warp_reduce")
-      r = em.ensure_var_reg(v)
-      em.emit_zero_reg(r, v.type)
-
-  for stage in wplan.stages:
+  for si, stage in enumerate(wplan.stages):
     red = stage.reduce
     folds = red.folds
-    if stage.before:
+    if si > 0 and stage.before:
       _init_locals(stage.before)
       em.block(stage.before)
       declared_uids |= set(defined_vars(stage.before))

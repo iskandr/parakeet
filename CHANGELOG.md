@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.41.1
+
+- **Fix `warp_reduce` `pk_K` use-before-definition when loop-lifted `k_dim` is defined in `stage[0].before`:** Emits `stage[0].before` before evaluating `k_dim` and empty-reduction checks in both CUDA C++ (`tiled_gpu.py`) and Direct PTX (`ptx.py`), fixing `nbody_4096` (`par.parfor`) CUDA compilation caught during live A100 benchmarking.
+
 ## 1.41.0
 
 - **General symbolic homomorphisms, custom pairwise distributivity & multi-tensor GVE pushdown (#247, #244):** Adds `HomomorphismLaw`, `infer_homomorphism_ir`, and `infer_general_distributivity_ir` to symbolically prove cross-monoid homomorphisms (`exp: (+)->(*)`, `neg: (min)<->(max)`, `not: (or)<->(and)`, `1/y: (*)->(*)`) and arbitrary pure pairwise distributivity with zero hardcoded operator lists; unifies cross-statement multi-tensor pushdown over arbitrary ranks/combiners (including mixed-rank custom `logaddexp`, tropical, bottleneck, and Boolean semirings) into `index_network` GVE; lowers custom `par.reduce(fn, arr, axis=k)` to `IndexMap(IndexReduce)` and hoists loop-invariant `Check`s so default `bounds_check=True` participates in GVE.

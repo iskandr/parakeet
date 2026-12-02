@@ -1826,3 +1826,35 @@ def test_ptx_shared_tile_clean_fallbacks(monkeypatch):
     assert sin_tiled and all(emit_ptx_kernel(p) is None for p in sin_tiled)
   finally:
     CudaDevice._instance = None
+
+
+@_SKIP_NON_POSIX
+def test_warp_reduce_stage0_before_defines_k_dim(monkeypatch):
+  """Stage-0 prelude must emit before pk_K so loop-lifted k_dim vars are in scope (CUDA C++ & PTX)."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from benchmarks.scientific_suite import nbody_par
+  from parakeet.backends.cuda import CudaDevice
+
+  rng = np.random.default_rng(7)
+  pos = rng.normal(size=(64, 3)).astype(np.float64)
+  mass = rng.uniform(0.5, 2.0, size=(64,)).astype(np.float64)
+  CudaDevice._instance = None
+  par.api._backends.pop("cuda", None)
+  try:
+    with par.options(device_threshold=1, device_fallback="error"):
+      fn_cu = par.jit(nbody_par, backend="cuda")
+      fn_c = par.jit(nbody_par, backend="c")
+      out_cu = np.asarray(fn_cu(pos, mass, 1e-4))
+      out_c = np.asarray(fn_c(pos, mass, 1e-4))
+      np.testing.assert_allclose(out_cu, out_c, rtol=1e-5, atol=1e-5)
+      spec = fn_cu.specialize(pos, mass, 1e-4)
+      plans = [k.device for k in spec.module.kernels if k.device is not None]
+      warp_plans = [p for p in plans if p.loop.warp_reduce is not None]
+      assert warp_plans
+      for p in warp_plans:
+        ptx = emit_ptx_kernel(p)
+        assert ptx is not None
+        verify_ptx(ptx)
+  finally:
+    CudaDevice._instance = None
+    par.api._backends.pop("cuda", None)
