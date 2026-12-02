@@ -187,13 +187,13 @@ def test_module_static_kwargs_moduledict_and_modern_ops():
   torch.testing.assert_close(gn_mod(xg), mod.gn(xg), rtol=1e-4, atol=1e-5)
 
 
-def test_lazy_host_view_metadata_zero_allocation():
+def test_cuda_dlpack_buffer_view_uses_signed_int64_host_address():
   import numpy as np
-  from parakeet.dlpack import _LazyHostView
+  from parakeet.dlpack import CudaDLPackBuffer
 
-  v = _LazyHostView((1024, 1024), (4096, 4), np.dtype(np.float32), 4 * 1024 * 1024, 0xD400000000000000)
-  assert v.shape == (1024, 1024)
-  assert v.strides == (4096, 4)
-  assert v.nbytes == 4 * 1024 * 1024
-  assert v.flags.c_contiguous is True
-  assert v.ctypes.data == 0xD400000000000000
+  buf = CudaDLPackBuffer._make_view((64, 32), (128, 4), np.dtype(np.float32), 64 * 32 * 4, device=None, bytes_=None)
+  assert 0 < buf._addr < (1 << 63)
+  assert buf._host.shape == (64, 32)
+  assert buf._host.strides == (128, 4)
+  assert buf._host.ctypes.data == buf._addr
+  assert buf._nbytes == 64 * 32 * 4

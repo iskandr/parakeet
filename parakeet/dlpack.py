@@ -2,83 +2,50 @@
 
 from __future__ import annotations
 
-import itertools
 from math import prod
 
 import numpy as np
 
-from .backends.device import SYNTHETIC_BASE, DeviceArray
+from .backends.device import DeviceArray
 from .errors import UnsupportedError
-
-# Separate synthetic key range for borrowed GPU tensors so they never collide with
-# host virtual addresses or DeviceBase's internal scratch allocation keys.
-_BORROW_KEY_BASE = SYNTHETIC_BASE + 0x04000000
-_BORROW_KEY_STEP = 1 << 32  # 4 GiB spacing so view offsets stay strictly non-overlapping
-_borrow_keys = itertools.count(1)
-
-
-class _LazyFlags:
-  __slots__ = ("writeable", "c_contiguous")
-
-  def __init__(self, writeable: bool, c_contiguous: bool) -> None:
-    self.writeable = writeable
-    self.c_contiguous = c_contiguous
-
-
-class _LazyCtypes:
-  __slots__ = ("data",)
-
-  def __init__(self, data: int) -> None:
-    self.data = data
-
-
-class _LazyHostView:
-  """Zero-byte metadata proxy for a borrowed GPU tensor.
-
-  Eliminates allocating a multi-megabyte host shadow ``np.empty(span)`` on every
-  CUDA interop call. A real NumPy shadow buffer is allocated lazily only if
-  :meth:`CudaDLPackBuffer.sync_host` is explicitly invoked.
-  """
-
-  __slots__ = ("shape", "strides", "dtype", "itemsize", "size", "nbytes", "ndim", "flags", "ctypes")
-
-  def __init__(
-    self,
-    shape: tuple[int, ...],
-    strides: tuple[int, ...],
-    dtype: np.dtype,
-    nbytes: int,
-    addr: int,
-    writeable: bool = True,
-  ) -> None:
-    self.shape = shape
-    self.strides = strides
-    self.dtype = dtype
-    self.itemsize = dtype.itemsize
-    self.size = prod(shape) if shape else 1
-    self.nbytes = nbytes
-    self.ndim = len(shape)
-    c_contig = _is_c_contiguous(shape, strides, dtype.itemsize)
-    self.flags = _LazyFlags(writeable, c_contig)
-    self.ctypes = _LazyCtypes(addr)
-
-
-def _is_c_contiguous(shape: tuple[int, ...], strides: tuple[int, ...], itemsize: int) -> bool:
-  if not shape or prod(shape) == 0:
-    return True
-  expected = itemsize
-  for dim, st in zip(reversed(shape), reversed(strides), strict=True):
-    if dim > 1 and st != expected:
-      return False
-    expected *= dim
-  return True
 
 
 class CudaDLPackBuffer(DeviceArray):
-  """A borrowed CUDA allocation with a lazy host shadow and synthetic device key."""
+  """A borrowed CUDA allocation paired with a demand-paged virtual host shadow.
 
-  __slots__ = ("_span", "_materialized_host")
+  Using a real virtual ``np.empty(span)`` buffer guarantees a valid positive
+  48-bit host address (safe if a small loop below ``device_threshold`` syncs
+  back to CPU, and round-tripping cleanly through signed ``int64_t`` return
+  descriptors) without faulting physical RAM unless host sync actually runs.
+  """
+
+  __slots__ = ("_shadow",)
   __parakeet_cuda_buffer__ = True
+
+  @classmethod
+  def _make_view(
+    cls,
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    dtype: np.dtype,
+    span: int,
+    device,
+    bytes_,
+    shadow: np.ndarray | None = None,
+    offset: int = 0,
+  ):
+    if shadow is None:
+      shadow = np.empty(span, dtype=np.uint8)
+    host = np.ndarray(shape, dtype=dtype, buffer=shadow, offset=offset, strides=strides)
+    obj = object.__new__(cls)
+    obj._host = host
+    obj._device = device
+    obj._dev_buf = bytes_
+    obj._addr = host.ctypes.data
+    obj._nbytes = span
+    obj._shadow = shadow
+    obj._dirty = True
+    return obj
 
   @classmethod
   def borrow(cls, data, device, *, logical_dtype=None):
@@ -93,7 +60,7 @@ class CudaDLPackBuffer(DeviceArray):
     if dtype.itemsize != data.itemsize:
       raise ValueError("logical tensor dtype must match the storage width")
     bytes_buf = cp.ndarray(span, dtype=cp.uint8, memptr=data.data)
-    return cls._lazy_view(tuple(data.shape), tuple(data.strides), dtype, span, device, bytes_buf)
+    return cls._make_view(tuple(data.shape), tuple(data.strides), dtype, span, device, bytes_buf)
 
   @classmethod
   def borrow_ptr(
@@ -122,32 +89,7 @@ class CudaDLPackBuffer(DeviceArray):
       bytes_buf = cp.ndarray(span, dtype=cp.uint8, memptr=memptr)
     else:
       bytes_buf = cp.empty(0, dtype=cp.uint8)
-    return cls._lazy_view(shape, strides, dtype, span, device, bytes_buf)
-
-  @classmethod
-  def _lazy_view(
-    cls,
-    shape: tuple[int, ...],
-    strides: tuple[int, ...],
-    dtype: np.dtype,
-    span: int,
-    device,
-    bytes_,
-    *,
-    addr: int | None = None,
-  ):
-    key = (_BORROW_KEY_BASE + next(_borrow_keys) * _BORROW_KEY_STEP) if addr is None else addr
-    proxy = _LazyHostView(shape, strides, dtype, span, key)
-    obj = object.__new__(cls)
-    obj._host = proxy
-    obj._device = device
-    obj._dev_buf = bytes_
-    obj._addr = key
-    obj._nbytes = span
-    obj._span = span
-    obj._dirty = True
-    obj._materialized_host = None
-    return obj
+    return cls._make_view(shape, strides, dtype, span, device, bytes_buf)
 
   def view_meta(self, addr: int, shape: tuple[int, ...], strides: tuple[int, ...], dtype: np.dtype):
     """Create a zero-allocation borrowed GPU view from decoded output metadata."""
@@ -165,21 +107,13 @@ class CudaDLPackBuffer(DeviceArray):
       if span
       else cp.empty(0, dtype=cp.uint8)
     )
-    return type(self)._lazy_view(shape, strides, dtype, span, self._device, data, addr=addr)
+    base_off = self._addr - self._shadow.ctypes.data
+    return type(self)._make_view(
+      shape, strides, dtype, span, self._device, data, shadow=self._shadow, offset=base_off + (off if span else 0)
+    )
 
   def view(self, host: np.ndarray):
     return self.view_meta(host.ctypes.data, tuple(host.shape), tuple(host.strides), host.dtype)
-
-  def sync_host(self) -> np.ndarray:
-    if self._materialized_host is None:
-      shadow = np.empty(self._nbytes, dtype=np.uint8)
-      self._materialized_host = np.ndarray(
-        self._host.shape, dtype=self._host.dtype, buffer=shadow, strides=self._host.strides
-      )
-    if self._nbytes:
-      self._device.download(self.ensure_device(), self._materialized_host.ctypes.data, self._nbytes)
-      self._device.downloads += 1
-    return self._materialized_host
 
 
 def from_dlpack(value):

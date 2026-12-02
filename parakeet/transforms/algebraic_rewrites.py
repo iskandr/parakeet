@@ -987,6 +987,7 @@ def rewrite_algebraic_graph(fn: ir.Function, options) -> None:
   """Run cross-statement algebraic rewrites to a fixed point."""
   if not getattr(options, "fusion", True):
     return
+  is_gpu = bool(getattr(getattr(options, "target", None), "is_gpu", False))
   for _ in range(8):
     changed = False
     if _push_contraction_marginals(fn):
@@ -997,7 +998,9 @@ def rewrite_algebraic_graph(fn: ir.Function, options) -> None:
       changed = True
     if _deduplicate_equal_total_reductions(fn):
       changed = True
-    if _fuse_dual_marginals(fn):
+    # Strip-based 2D dual-marginal fusion improves CPU L2 reuse, whereas GPU
+    # native reductions already saturate all SMs at full 2D parallelism.
+    if not is_gpu and _fuse_dual_marginals(fn):
       changed = True
     if not changed:
       break

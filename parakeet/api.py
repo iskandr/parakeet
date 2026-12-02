@@ -270,6 +270,12 @@ class Specialization:
     backend = self.backend
     dev = backend._device
     ia_c[5] = _next_rng_key()
+    if pinned:
+      # Inputs already live on the GPU: mark device state live so any CPU
+      # fallback syncs dirty external buffers before host reads/writes, and keep
+      # small GPU-eligible loops resident instead of bouncing over PCIe.
+      ia_c[4] = 1
+      ia_c[10] = 1
     io = (ctypes.c_int64 * mod.n_io)()
     fo = (ctypes.c_double * mod.n_fo)()
     eo = (ctypes.c_int64 * 5)()

@@ -92,3 +92,16 @@ def test_wavefront_distinct_boundaries_get_distinct_outlining_keys():
   k0, _ = _canonical_slice([wf0], defs0, esc0, [])
   k1, _ = _canonical_slice([wf1], defs1, esc1, [])
   assert k0 != k1
+
+
+def test_index_network_plan_handles_outlined_subfunction_without_dim_facts():
+  from parakeet.ndtypes import Int64
+  from parakeet.syntax import ir
+  from parakeet.transforms.index_network import _plan
+
+  n = ir.Var("n", Int64)
+  sub = ir.Function(name="sub_0", params=[], body=[], results=[], scope=ir.Scope("fn"))
+  sub.dim_samples[n.uid] = 64
+  # Outlined subfunctions carry dim_samples without dim_facts; _plan must decline
+  # gracefully instead of raising KeyError.
+  assert _plan(sub, [(0, 1), (1, 2), (2, 3)], [n, n, n, n], [0, 3], None) is None
