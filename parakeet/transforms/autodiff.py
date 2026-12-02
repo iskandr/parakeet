@@ -1040,7 +1040,15 @@ class Tape:
         g = holder.total(el)
       else:
         g = node.g
-      if g is None and node.kind not in ("store", "store_element", "custom_vjp", "checkpoint", "rev_for", "rev_while"):
+      if g is None and node.kind not in (
+        "store",
+        "store_element",
+        "custom_vjp",
+        "checkpoint",
+        "rev_for",
+        "rev_while",
+        "wavefront",
+      ):
         continue
       el.node_stack.append(node.origin)
       try:
@@ -1870,6 +1878,12 @@ def _soft_align_ad(tape: Tape, el, node: Node, g) -> None:
   _soft_align_vjp(tape, el, node, g)
 
 
+def _wavefront_ad(tape: Tape, el, node: Node, g) -> None:
+  from .wavefront_ad import adjoint_wavefront
+
+  adjoint_wavefront(tape, el, node, g)
+
+
 def _custom_vjp_ad(tape: Tape, el, node: Node, g) -> None:
   from .ad_loops import backward_custom_vjp
 
@@ -1924,6 +1938,7 @@ _BACKWARD = {
   "varlen_flash_attention": _varlen_flash_attention_ad,
   "block_sparse_attention": _block_sparse_attention_ad,
   "soft_align": _soft_align_ad,
+  "wavefront": _wavefront_ad,
   "custom_vjp": _custom_vjp_ad,
   "checkpoint": _checkpoint_ad,
   "rev_for": _rev_for_ad,

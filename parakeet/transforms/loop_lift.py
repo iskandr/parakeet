@@ -48,6 +48,7 @@ from ..syntax.ir import (
   IndexReduce,
   IndexScan,
   IndexScatter,
+  IndexWavefront,
   Load,
   Prim,
   ReleaseScope,
@@ -59,7 +60,7 @@ from ..syntax.ir import (
   Var,
   While,
 )
-from ..syntax.ops import ZERO, I, cast, cmp, iadd, imax, isub
+from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imax, imul, isub
 from .analysis import AffineExpr, BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 
 _SCATTER_OPS = frozenset({"add", "mul", "min", "max"})
@@ -1475,6 +1476,362 @@ def _try_collapse_nested_map(outer: IndexMap, owner: Scope) -> list[Stmt] | None
 
 
 # ---------------------------------------------------------------------------
+# Case 4: Canonical 2D Causal DP Loop (nested ForRange -> IndexWavefront)
+# ---------------------------------------------------------------------------
+
+
+def _const_pos_int(expr: Expr) -> int | None:
+  if isinstance(expr, Const) and not isinstance(expr.value, bool) and int(expr.value) >= 1:
+    return int(expr.value)
+  return None
+
+
+def _unwrap_neg_guard(
+  expr: Expr,
+  defs: dict[int, Expr],
+  stop_uids: set[int],
+  lower_bounds: dict[int, int],
+  facts: IndexFacts,
+  *,
+  allow_dim_minus_one: tuple[Expr, ...] = (),
+  depth: int = 12,
+) -> Expr:
+  """Resolve ``expr`` through ``defs``, stripping Python negative-index ``select(x < 0, x + D, x)``
+  guards whenever ``x >= 0`` is guaranteed by loop lower bounds or a guarded ``D - 1`` check."""
+  if depth <= 0:
+    return expr
+  if isinstance(expr, Var):
+    if expr.uid in stop_uids:
+      return expr
+    rhs = defs.get(expr.uid)
+    if rhs is not None:
+      return _unwrap_neg_guard(
+        rhs, defs, stop_uids, lower_bounds, facts, allow_dim_minus_one=allow_dim_minus_one, depth=depth - 1
+      )
+    return expr
+  if isinstance(expr, Prim) and expr.op == "select" and len(expr.args) == 3:
+    cond, t_br, f_br = expr.args
+    cond_r = _unwrap_neg_guard(
+      cond, defs, stop_uids, lower_bounds, facts, allow_dim_minus_one=allow_dim_minus_one, depth=depth - 1
+    )
+    f_r = _unwrap_neg_guard(
+      f_br, defs, stop_uids, lower_bounds, facts, allow_dim_minus_one=allow_dim_minus_one, depth=depth - 1
+    )
+    t_r = _unwrap_neg_guard(
+      t_br, defs, stop_uids, lower_bounds, facts, allow_dim_minus_one=allow_dim_minus_one, depth=depth - 1
+    )
+    if (
+      isinstance(cond_r, Prim)
+      and cond_r.op == "lt"
+      and len(cond_r.args) == 2
+      and _is_const_int(cond_r.args[1], 0)
+      and facts.same_expr(cond_r.args[0], f_r)
+      and isinstance(t_r, Prim)
+      and t_r.op == "add"
+      and len(t_r.args) == 2
+      and (facts.same_expr(t_r.args[0], f_r) or facts.same_expr(t_r.args[1], f_r))
+    ):
+      # Check if f_r is `v - d` with `0 <= d <= lower_bounds[v]`
+      f_poly = facts.affine(f_r)
+      for uid, lb in lower_bounds.items():
+        v = facts.vars_by_uid.get(uid)
+        if v is None:
+          continue
+        diff = facts.affine(v).add(f_poly, -1).is_const()
+        if diff is not None and 0 <= diff <= lb:
+          return f_r
+      # Or `dim - 1` when guarded by a preceding bounds check `0 <= wrapped < dim`
+      for dim in allow_dim_minus_one:
+        if facts.same_expr(f_r, isub(dim, ONE)):
+          return f_r
+  if isinstance(expr, Prim):
+    new_args = tuple(
+      _unwrap_neg_guard(
+        a, defs, stop_uids, lower_bounds, facts, allow_dim_minus_one=allow_dim_minus_one, depth=depth - 1
+      )
+      for a in expr.args
+    )
+    if any(na is not a for na, a in zip(new_args, expr.args)):
+      return Prim(expr.op, new_args, expr.type)
+  if isinstance(expr, ir.Cast):
+    new_arg = _unwrap_neg_guard(
+      expr.arg, defs, stop_uids, lower_bounds, facts, allow_dim_minus_one=allow_dim_minus_one, depth=depth - 1
+    )
+    if new_arg is not expr.arg:
+      return ir.Cast(new_arg, expr.type)
+  return expr
+
+
+def _replace_buf_loads_expr(expr: Expr, buf_uid: int, repl: Expr) -> Expr:
+  if isinstance(expr, Load) and expr.buf.uid == buf_uid:
+    return repl
+  if isinstance(expr, Prim):
+    args = tuple(_replace_buf_loads_expr(a, buf_uid, repl) for a in expr.args)
+    return expr if all(x is y for x, y in zip(args, expr.args)) else Prim(expr.op, args, expr.type)
+  if isinstance(expr, ir.Cast):
+    arg = _replace_buf_loads_expr(expr.arg, buf_uid, repl)
+    return expr if arg is expr.arg else ir.Cast(arg, expr.type)
+  return expr
+
+
+class _WavefrontBodyCloner(Cloner):
+  """Clone a 2D DP inner loop body while replacing causal ``Load(dp_buf, ...)`` with predecessor vars."""
+
+  def __init__(self, subst: dict[int, Expr], dp_uid: int, load_map: dict[int, Var]):
+    super().__init__(subst)
+    self._dp_uid = dp_uid
+    self._load_map = load_map
+
+  def expr(self, e: Expr) -> Expr:
+    if isinstance(e, Load) and e.buf.uid == self._dp_uid:
+      return self._load_map[id(e)]
+    return super().expr(e)
+
+
+def _try_lift_wavefront(
+  outer: ForRange,
+  prev_out: list[Stmt],
+  post_stmts: list[Stmt],
+  fn: ir.Function,
+  owner: Scope,
+  outer_vars: dict[int, Var],
+  live_after: set[int],
+  buffers: BufferInfo,
+  alloc_map: dict[int, Alloc],
+  facts: IndexFacts,
+  in_parallel: bool,
+) -> tuple[int, list[Stmt]] | None:
+  """Lift a canonical 2D causal DP loop into ``IndexWavefront`` with O(min(M, N)) memory.
+
+  Matches::
+
+    dp = np.zeros((M, N), dtype=...)
+    for i in range(k_i, M):
+      for j in range(k_j, N):
+        dp[i, j] = f(dp[i - di, j - dj], ...)   # 0 <= di <= k_i, 0 <= dj <= k_j, (di, dj) != (0, 0)
+    ... dp[M - 1, N - 1] ...                    # sole non-escaping read of dp
+  """
+  if in_parallel or outer.scope.owned:
+    return None
+  k_i = _const_pos_int(outer.start)
+  if k_i is None or k_i > 4 or not _is_const_int(outer.step, 1):
+    return None
+  outer_clean = [s for s in outer.body if not isinstance(s, (Comment, ReleaseScope))]
+  if not outer_clean or not isinstance(outer_clean[-1], ForRange):
+    return None
+  hoisted_pre: list[Stmt] = []
+  for pre in outer_clean[:-1]:
+    if not isinstance(pre, Assign) or isinstance(pre.var.type, BufType):
+      return None
+    if pre.var.uid in outer_vars or outer.var.uid in _used_var_uids_expr(pre.value):
+      return None
+    if not _is_pure_scalar_expr(pre.value, allow_trapping=False):
+      return None
+    hoisted_pre.append(pre)
+  inner = outer_clean[-1]
+  k_j = _const_pos_int(inner.start)
+  if k_j is None or k_j > 4 or not _is_const_int(inner.step, 1) or inner.scope.owned:
+    return None
+  if outer.var.uid in _used_var_uids_expr(inner.stop):
+    return None
+
+  inner_clean = [s for s in inner.body if not isinstance(s, (Comment, ReleaseScope))]
+  if not inner_clean or _has_forbidden_control(inner_clean):
+    return None
+
+  # Inner body must be pure scalar (Assign, If, Check) plus exactly one top-level Store
+  stores: list[tuple[int, Store]] = []
+  for idx_s, s in enumerate(inner_clean):
+    if isinstance(s, Store):
+      if s.atomic is not None:
+        return None
+      stores.append((idx_s, s))
+    elif isinstance(s, (Assign, Check)):
+      continue
+    elif isinstance(s, If):
+      for sub in ir.walk_stmts([s]):
+        if not isinstance(sub, (Assign, If, Check, Comment, ReleaseScope)):
+          return None
+    else:
+      return None
+  if len(stores) != 1:
+    return None
+  store_pos, dp_store = stores[0]
+  dp_buf = dp_store.buf
+  if not isinstance(dp_buf.type, BufType):
+    return None
+
+  # Reject any outer variable mutation inside inner body
+  for s in ir.walk_stmts(inner_clean):
+    if isinstance(s, Assign) and s.var.uid in outer_vars:
+      return None
+  # No reads of dp_buf after the single store within the same iteration
+  if any(
+    isinstance(sub, Load) and sub.buf.uid == dp_buf.uid
+    for s in inner_clean[store_pos + 1 :]
+    for e in ir.stmt_exprs(s)
+    for sub in ir.walk_expr(e)
+  ):
+    return None
+
+  # Target buffer must be a zero-initialized local Alloc owned by `owner` and located in `prev_out`
+  dp_alloc = alloc_map.get(dp_buf.uid)
+  if dp_alloc is None or not dp_alloc.zero or dp_buf not in owner.owned:
+    return None
+  alloc_idx = next((idx for idx, s in enumerate(prev_out) if s is dp_alloc), None)
+  if alloc_idx is None:
+    return None
+
+  # dp_buf must not escape in fn.results or alias any other buffer read in the loop
+  for r in fn.results:
+    if isinstance(r, Expr) and dp_buf.uid in _used_var_uids_expr(r):
+      return None
+    if isinstance(r, ir.ArrayResult) and r.buf.uid == dp_buf.uid:
+      return None
+  inner_reads, _ = buffer_accesses(inner_clean)
+  other_reads = inner_reads - {dp_buf.uid}
+  if buffers.may_alias(other_reads, {dp_buf.uid}):
+    return None
+
+  # Verify dp_alloc has count == M * N and dp_store writes to i * N + j
+  m_dim, n_dim = outer.stop, inner.stop
+  facts_local = facts.fork()
+  for pre in hoisted_pre:
+    facts_local.record_stmt(pre)
+  facts_local.vars_by_uid[outer.var.uid] = outer.var
+  facts_local.vars_by_uid[inner.var.uid] = inner.var
+  if not facts_local.same_expr(dp_alloc.count, imul(m_dim, n_dim)):
+    return None
+  defs = _local_def_map(inner_clean)
+  stop_uids = {outer.var.uid, inner.var.uid}
+  lower_bounds = {outer.var.uid: k_i, inner.var.uid: k_j}
+
+  store_idx_u = _unwrap_neg_guard(dp_store.index, defs, stop_uids, lower_bounds, facts_local)
+  expected_store = iadd(imul(outer.var, n_dim), inner.var)
+  if not facts_local.same_expr(store_idx_u, expected_store):
+    return None
+  store_poly = facts_local.affine(store_idx_u)
+
+  # Match every Load(dp_buf, ...) inside inner_clean to a causal offset (di, dj)
+  cand_polys = {
+    (di, dj): facts_local.affine(iadd(imul(Const(di, I), n_dim), Const(dj, I)))
+    for di in range(k_i + 1)
+    for dj in range(k_j + 1)
+    if (di, dj) != (0, 0)
+  }
+  load_offsets: dict[int, tuple[int, int]] = {}
+  for s in ir.walk_stmts(inner_clean):
+    for e in ir.stmt_exprs(s):
+      for sub in ir.walk_expr(e):
+        if isinstance(sub, Load) and sub.buf.uid == dp_buf.uid:
+          idx_u = _unwrap_neg_guard(sub.index, defs, stop_uids, lower_bounds, facts_local)
+          diff = store_poly.add(facts_local.affine(idx_u), -1)
+          hit = next((off for off, poly in cand_polys.items() if diff == poly), None)
+          if hit is None:
+            return None
+          load_offsets[id(sub)] = hit
+  if not load_offsets:
+    return None
+
+  # Ensure dp_buf is NEVER referenced anywhere in fn.body outside dp_alloc, outer, and
+  # top-level post_stmts Assigns reading exclusively dp[M - 1, N - 1]
+  outer_ids = {id(s) for s in ir.walk_stmts([outer])}
+  post_ids = {id(s) for s in post_stmts}
+  for s in ir.walk_stmts(fn.body):
+    if s is dp_alloc or id(s) in outer_ids or id(s) in post_ids:
+      continue
+    if any(v.uid == dp_buf.uid for v in ir.stmt_defs(s)):
+      return None
+    if isinstance(s, (Store, Incref, ir.Release)) and getattr(s, "buf", getattr(s, "var", None)) is dp_buf:
+      return None
+    for e in ir.stmt_exprs(s):
+      if any(
+        isinstance(sub, (Var, Load)) and (sub.uid if isinstance(sub, Var) else sub.buf.uid) == dp_buf.uid
+        for sub in ir.walk_expr(e)
+      ):
+        return None
+
+  # Validate post_stmts: every reference to dp_buf must be a Load at (M - 1) * N + (N - 1)
+  post_defs = _local_def_map(post_stmts)
+  corner_expr = iadd(imul(isub(m_dim, ONE), n_dim), isub(n_dim, ONE))
+  post_load_stmts: list[int] = []
+  for p_idx, s in enumerate(post_stmts):
+    mentions_dp = any(
+      (isinstance(sub, Var) and sub.uid == dp_buf.uid) or (isinstance(sub, Load) and sub.buf.uid == dp_buf.uid)
+      for st in ir.walk_stmts([s])
+      for e in ir.stmt_exprs(st)
+      for sub in ir.walk_expr(e)
+    )
+    if not mentions_dp:
+      continue
+    if not isinstance(s, Assign) or isinstance(s.var.type, BufType):
+      return None
+    if isinstance(s.value, Var) and s.value.uid == dp_buf.uid:
+      return None
+    for sub in ir.walk_expr(s.value):
+      if isinstance(sub, Load) and sub.buf.uid == dp_buf.uid:
+        idx_u = _unwrap_neg_guard(sub.index, post_defs, set(), {}, facts_local, allow_dim_minus_one=(m_dim, n_dim))
+        if not facts_local.same_expr(idx_u, corner_expr):
+          return None
+    post_load_stmts.append(p_idx)
+  if not post_load_stmts:
+    return None
+
+  # Build IndexWavefront over shifted domain (max(M - k_i, 0), max(N - k_j, 0))
+  elt = dp_buf.type.elt
+  offsets = tuple(sorted(set(load_offsets.values())))
+  offset_to_k = {off: k for k, off in enumerate(offsets)}
+  wi = Var("wf_i", I)
+  wj = Var("wf_j", I)
+  wf_m = Var("wf_m", I)
+  wf_n = Var("wf_n", I)
+  wf_res = Var("wf_res", elt)
+  pred_vars = tuple((Var(f"wf_p{k}", elt),) for k in range(len(offsets)))
+  load_map = {lid: pred_vars[offset_to_k[off]][0] for lid, off in load_offsets.items()}
+
+  wf_scope = Scope("wavefront", parent=owner)
+  cl = _WavefrontBodyCloner(
+    {outer.var.uid: iadd(wi, outer.start), inner.var.uid: iadd(wj, inner.start)},
+    dp_buf.uid,
+    load_map,
+  )
+  body_without_store = [s for idx_s, s in enumerate(inner_clean) if idx_s != store_pos]
+  wf_body = _clone_loop_body(body_without_store, inner.scope, wf_scope, cl)
+  next_val = cast(cl.expr(dp_store.value), elt)
+
+  zero_val: object = False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0)
+  zero_c = Const(zero_val, elt)
+  wf = IndexWavefront(
+    shape=(wf_m, wf_n),
+    coords=(wi, wj),
+    offsets=offsets,
+    predecessors=pred_vars,
+    boundaries=((zero_c,),) * len(offsets),
+    initial=(zero_c,),
+    body=wf_body,
+    next_vals=(next_val,),
+    results=(wf_res,),
+    scope=wf_scope,
+    normal=(1, 1),
+    loc=None,
+  )
+
+  # Replace matched post-loop Loads with wf_res and eliminate the dead O(M * N) dp_buf allocation
+  for p_idx in post_load_stmts:
+    orig = post_stmts[p_idx]
+    assert isinstance(orig, Assign)
+    post_stmts[p_idx] = Assign(orig.var, _replace_buf_loads_expr(orig.value, dp_buf.uid, wf_res))
+  owner.owned.remove(dp_buf)
+
+  return alloc_idx, [
+    *hoisted_pre,
+    Assign(wf_m, imax(isub(m_dim, outer.start), ZERO)),
+    Assign(wf_n, imax(isub(n_dim, inner.start), ZERO)),
+    wf,
+  ]
+
+
+# ---------------------------------------------------------------------------
 # Bottom-up block driver
 # ---------------------------------------------------------------------------
 
@@ -1561,6 +1918,19 @@ def _lift_block(
             doall = [*doall[:-1], *collapsed]
         out.extend(doall)
         cur_vars.update(_assigned_vars(doall))
+        continue
+
+      # 4. Canonical 2D causal DP nest -> IndexWavefront
+      post_slice = stmts[k + 1 :]
+      wf_res = _try_lift_wavefront(
+        s, out, post_slice, fn, owner, cur_vars, live_after, buffers, alloc_map, facts, in_parallel
+      )
+      if wf_res is not None:
+        alloc_idx, repl = wf_res
+        del out[alloc_idx]
+        stmts[k + 1 :] = post_slice
+        out.extend(repl)
+        cur_vars.update(_assigned_vars(repl))
         continue
 
       out.append(s)

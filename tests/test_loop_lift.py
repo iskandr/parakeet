@@ -481,3 +481,101 @@ def test_guarded_associative_updates_and_coupled_rejection():
   independent.trace_passes(vals, 7, _trace=record)
   coupled.trace_passes(vals, _trace=record)
   assert traces == {"independent": True, "coupled": False}
+
+
+# ---------------------------------------------------------------------------
+# 5. Canonical 2D causal DP loop lifting (nested ForRange -> IndexWavefront)
+# ---------------------------------------------------------------------------
+
+
+def test_2d_causal_dp_loop_lifting_and_soundness_guards(monkeypatch):
+  import os
+
+  if os.name == "posix":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def dp_2d(x):
+    m, n = x.shape
+    dp = np.zeros((m, n), dtype=np.float64)
+    for i in range(1, m):
+      for j in range(1, n):
+        v = x[i, j] + 0.3 * dp[i - 1, j] + 0.2 * dp[i, j - 1] + 0.1 * dp[i - 1, j - 1]
+        if v > 0.0:
+          v = np.tanh(v)
+        dp[i, j] = v
+    return dp[m - 1, n - 1]
+
+  @par.jit
+  def dp_2d_padded(x):
+    m, n = x.shape
+    dp = np.zeros((m + 1, n + 1), dtype=np.float64)
+    for i in range(1, m + 1):
+      for j in range(1, n + 1):
+        dp[i, j] = x[i - 1, j - 1] + 0.25 * dp[i - 1, j] + 0.2 * dp[i, j - 1] + 0.15 * dp[i - 1, j - 1]
+    return dp[m, n]
+
+  @par.jit
+  def dp_escaping(x):
+    m, n = x.shape
+    dp = np.zeros((m, n), dtype=np.float64)
+    for i in range(1, m):
+      for j in range(1, n):
+        dp[i, j] = x[i, j] + 0.3 * dp[i - 1, j] + 0.2 * dp[i, j - 1]
+    return dp
+
+  @par.jit
+  def dp_nonzero_border(x):
+    m, n = x.shape
+    dp = np.zeros((m, n), dtype=np.float64)
+    for j in range(n):
+      dp[0, j] = 1.0
+    for i in range(1, m):
+      for j in range(1, n):
+        dp[i, j] = x[i, j] + 0.3 * dp[i - 1, j] + 0.2 * dp[i, j - 1]
+    return dp[m - 1, n - 1]
+
+  @par.jit
+  def dp_interior_read(x):
+    m, n = x.shape
+    dp = np.zeros((m, n), dtype=np.float64)
+    for i in range(1, m):
+      for j in range(1, n):
+        dp[i, j] = x[i, j] + 0.3 * dp[i - 1, j] + 0.2 * dp[i, j - 1]
+    return dp[m - 2, n - 1]
+
+  rng = np.random.default_rng(11605)
+  x = rng.normal(size=(8, 9))
+  x_tiny = rng.normal(size=(1, 5))
+
+  lifted = {}
+
+  def check_wf(name, f):
+    if name == "loop lift":
+      lifted[f.name] = any(isinstance(s, ir.IndexWavefront) for s in ir.walk_stmts(f.body))
+
+  for fn in (dp_2d, dp_2d_padded, dp_escaping, dp_nonzero_border, dp_interior_read):
+    fn.trace_passes(x, _trace=check_wf)
+
+  assert lifted == {
+    "dp_2d": True,
+    "dp_2d_padded": True,
+    "dp_escaping": False,
+    "dp_nonzero_border": False,
+    "dp_interior_read": False,
+  }
+
+  backends = ("c", "multicore", "cuda") if os.name == "posix" else ("c", "multicore")
+  for backend in backends:
+    opts = {"backend": backend, "device_threshold": 1, "verify": True}
+    if backend == "cuda":
+      opts["device_fallback"] = "error"
+    with par.options(**opts):
+      np.testing.assert_allclose(dp_2d(x), dp_2d.fn(x), rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(dp_2d(x_tiny), dp_2d.fn(x_tiny), rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(dp_2d_padded(x), dp_2d_padded.fn(x), rtol=1e-12, atol=1e-12)
+
+  with par.options(verify=True):
+    np.testing.assert_allclose(dp_escaping(x), dp_escaping.fn(x), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dp_nonzero_border(x), dp_nonzero_border.fn(x), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dp_interior_read(x), dp_interior_read.fn(x), rtol=1e-12, atol=1e-12)
