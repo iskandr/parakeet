@@ -228,6 +228,10 @@ class IndexFacts:
     for p in fn.params:
       if isinstance(p, Var):
         vmap[p.uid] = p
+        entry = fn.dim_facts.get(p.uid)
+        if entry is not None:
+          leaf_idx, axis, info = entry
+          dfacts[p.uid] = (info, frozenset({(leaf_idx, axis, info)}))
       else:
         vmap[p.offset.uid] = p.offset
         if p.strides is None:
@@ -242,6 +246,7 @@ class IndexFacts:
         if p.strides:
           for st in p.strides:
             vmap[st.uid] = st
+    subfns = getattr(fn, "subfunctions", ())
     for s in ir.walk_stmts(fn.body):
       for v in ir.stmt_defs(s):
         vmap[v.uid] = v
@@ -249,10 +254,40 @@ class IndexFacts:
         uid = s.var.uid
         counts[uid] = counts.get(uid, 0) + 1
         values[uid] = s.value
+      elif isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(subfns):
+        sub = subfns[s.sub_idx]
+        summary = getattr(sub, "_outline_summary", None)
+        if summary is not None and summary.out_exprs:
+          from ..syntax.clone import subst_expr
+
+          amap = {p.uid: a for p, a in zip(sub.params, s.args) if isinstance(p, Var)}
+          for out_v, oe in zip(s.outs, summary.out_exprs):
+            if oe is not None and not isinstance(out_v.type, ir.BufType) and out_v.type.kind in "iu":
+              uid = out_v.uid
+              counts[uid] = counts.get(uid, 0) + 1
+              values[uid] = subst_expr(oe, amap)
     pure = {u: values[u] for u, c in counts.items() if c == 1 and is_pure_expr(values[u])}
+    param_defs = getattr(fn, "_param_defs", None)
+    if param_defs:
+      for u, expr in param_defs.items():
+        if u not in counts and is_pure_expr(expr):
+          pure[u] = expr
     facts = cls(pure, vmap, dim_facts=dfacts, used_guards=fn.dim_guards)
+    param_eqs = getattr(fn, "_param_eqs", None)
+    if param_eqs:
+      for lhs, rhs in param_eqs:
+        facts.record_equality(lhs, rhs)
     for s in fn.body:
       facts.record_stmt(s)
+      if isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(subfns):
+        sub = subfns[s.sub_idx]
+        summary = getattr(sub, "_outline_summary", None)
+        if summary is not None and summary.check_conds:
+          from ..syntax.clone import subst_expr
+
+          amap = {p.uid: a for p, a in zip(sub.params, s.args) if isinstance(p, Var)}
+          for cond in summary.check_conds:
+            facts.record_stmt(ir.Check(subst_expr(cond, amap), ir.ErrorInfo("ValueError", ""), ()))
     return facts
 
   def fork(self) -> IndexFacts:
@@ -974,16 +1009,30 @@ class BufferInfo:
       elif isinstance(s, ir.Incref) and isinstance(s.buf, Var):
         info.escapes.add(s.buf.uid)
       elif isinstance(s, ir.CallSub):
-        for v in s.outs:
+        subfns = getattr(fn, "subfunctions", ())
+        summary = getattr(subfns[s.sub_idx], "_outline_summary", None) if 0 <= s.sub_idx < len(subfns) else None
+        for out_i, v in enumerate(s.outs):
           if isinstance(v.type, ir.BufType):
-            info.local_allocs.add(v.uid)
-            info.root_alloc[v.uid] = v.uid
-            info.store_counts[v.uid] = info.store_counts.get(v.uid, 0) + 1
-            info.escapes.add(v.uid)
-        for a in s.args:
+            if summary is not None and out_i in summary.passthru_outs:
+              src_arg = s.args[summary.passthru_outs[out_i]]
+              if isinstance(src_arg, Var):
+                root = info.root_alloc.get(src_arg.uid)
+                if root is not None:
+                  info.root_alloc[v.uid] = root
+              info.escapes.add(v.uid)
+            else:
+              info.local_allocs.add(v.uid)
+              info.root_alloc[v.uid] = v.uid
+              info.store_counts[v.uid] = info.store_counts.get(v.uid, 0) + 1
+              if summary is None:
+                info.escapes.add(v.uid)
+        for arg_i, a in enumerate(s.args):
           if isinstance(a, Var) and isinstance(a.type, ir.BufType):
-            info.store_counts[a.uid] = info.store_counts.get(a.uid, 0) + 1
-            info.escapes.add(a.uid)
+            if summary is None or arg_i in summary.written_param_indices:
+              info.store_counts[a.uid] = info.store_counts.get(a.uid, 0) + 1
+              info.escapes.add(a.uid)
+            elif arg_i in summary.escaped_param_indices:
+              info.escapes.add(a.uid)
         note_expr(s.args)
         continue
       note_expr(ir.stmt_exprs(s))

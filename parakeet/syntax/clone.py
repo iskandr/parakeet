@@ -101,6 +101,37 @@ class Cloner:
       self.scope(st.scope),
     )
 
+  def monoidal_tile_plan(self, mp: ir.MonoidalTilePlan) -> ir.MonoidalTilePlan:
+    x = self.expr
+    return ir.MonoidalTilePlan(
+      kind=mp.kind,
+      elt=mp.elt,
+      batch_shape=tuple(x(d) for d in mp.batch_shape),
+      batch_index=tuple(self.var(v) for v in mp.batch_index),
+      m_dim=x(mp.m_dim),
+      n_dim=x(mp.n_dim),
+      k_dim=x(mp.k_dim),
+      d_dim=None if mp.d_dim is None else x(mp.d_dim),
+      stages={k: self.tile_stage(st) for k, st in mp.stages.items()},
+      score_op=mp.score_op,
+      score_scale=None if mp.score_scale is None else x(mp.score_scale),
+      mask_cond=None if mp.mask_cond is None else x(mp.mask_cond),
+      mask_index_vars=None
+      if mp.mask_index_vars is None
+      else (self.var(mp.mask_index_vars[0]), self.var(mp.mask_index_vars[1])),
+      mask_buf=None if mp.mask_buf is None else x(mp.mask_buf),  # type: ignore[arg-type]
+      mask_index=None if mp.mask_index is None else x(mp.mask_index),
+      mask_fill=None if mp.mask_fill is None else x(mp.mask_fill),
+      tile_false_guard=None if mp.tile_false_guard is None else x(mp.tile_false_guard),
+      tile_true_guard=None if mp.tile_true_guard is None else x(mp.tile_true_guard),
+      tile_origin_vars=None
+      if mp.tile_origin_vars is None
+      else (self.var(mp.tile_origin_vars[0]), self.var(mp.tile_origin_vars[1])),
+      out_bufs={k: x(v) for k, v in mp.out_bufs.items()},  # type: ignore[misc]
+      aux_exprs={k: x(e) for k, e in mp.aux_exprs.items()},
+      split_k=mp.split_k,
+    )
+
   def stmt(self, s: ir.Stmt) -> ir.Stmt:
     x, b = self.expr, lambda blk: [self.stmt(t) for t in blk]
     if isinstance(s, ir.Assign):
@@ -153,6 +184,7 @@ class Cloner:
         s.level,
         s.parallel,
         s.loc,
+        monoidal_tile=None if s.monoidal_tile is None else self.monoidal_tile_plan(s.monoidal_tile),
       )
     if isinstance(s, ir.IndexReduce):
       return ir.IndexReduce(
