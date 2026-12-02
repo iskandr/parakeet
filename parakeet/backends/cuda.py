@@ -24,7 +24,7 @@ import numpy as np
 
 from ..config import config
 from ..errors import BackendUnavailable, InternalError
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
+from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from ..target import MatrixUnit, TargetProfile
 from . import runtime_c, toolchain
@@ -260,8 +260,9 @@ struct pk_dim3 { unsigned int x, y, z; };
 /* not thread_local: a process may load thousands of kernels, and there are only a few
    hundred thread-local slots.  The simulator runs one launch at a time instead. */
 static pk_dim3 blockIdx, blockDim, threadIdx;
-static inline int atomicCAS(int* p, int compare, int value) {
-  int old = *p;
+template <typename T>
+static inline T atomicCAS(T* p, T compare, T value) {
+  T old = *p;
   if (old == compare) *p = value;
   return old;
 }
@@ -269,6 +270,36 @@ template <typename T>
 static inline T atomicAdd(T* p, T value) {
   T old = *p;
   *p = old + value;
+  return old;
+}
+template <typename T>
+static inline T atomicMin(T* p, T value) {
+  T old = *p;
+  if (value < old) *p = value;
+  return old;
+}
+template <typename T>
+static inline T atomicMax(T* p, T value) {
+  T old = *p;
+  if (value > old) *p = value;
+  return old;
+}
+template <typename T>
+static inline T atomicAnd(T* p, T value) {
+  T old = *p;
+  *p = old & value;
+  return old;
+}
+template <typename T>
+static inline T atomicOr(T* p, T value) {
+  T old = *p;
+  *p = old | value;
+  return old;
+}
+template <typename T>
+static inline T atomicXor(T* p, T value) {
+  T old = *p;
+  *p = old ^ value;
   return old;
 }
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
@@ -299,9 +330,10 @@ struct pk_dim3 { unsigned int x, y, z; };
 static pk_dim3 blockIdx, blockDim;
 static thread_local pk_dim3 threadIdx;
 static std::mutex pk_atomic_mtx;
-static inline int atomicCAS(int* p, int compare, int value) {
+template <typename T>
+static inline T atomicCAS(T* p, T compare, T value) {
   std::lock_guard<std::mutex> lk(pk_atomic_mtx);
-  int old = *p;
+  T old = *p;
   if (old == compare) *p = value;
   return old;
 }
@@ -310,6 +342,41 @@ static inline T atomicAdd(T* p, T value) {
   std::lock_guard<std::mutex> lk(pk_atomic_mtx);
   T old = *p;
   *p = old + value;
+  return old;
+}
+template <typename T>
+static inline T atomicMin(T* p, T value) {
+  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  T old = *p;
+  if (value < old) *p = value;
+  return old;
+}
+template <typename T>
+static inline T atomicMax(T* p, T value) {
+  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  T old = *p;
+  if (value > old) *p = value;
+  return old;
+}
+template <typename T>
+static inline T atomicAnd(T* p, T value) {
+  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  T old = *p;
+  *p = old & value;
+  return old;
+}
+template <typename T>
+static inline T atomicOr(T* p, T value) {
+  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  T old = *p;
+  *p = old | value;
+  return old;
+}
+template <typename T>
+static inline T atomicXor(T* p, T value) {
+  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  T old = *p;
+  *p = old ^ value;
   return old;
 }
 struct pk_sim_barrier_t {
@@ -503,13 +570,9 @@ class CudaEmitter(CFamilyEmitter):
     out.append(f"{pad}if (!({self.expr(s.cond)})) {{ pk_fail(pk_flag, pk_info, {eid}, {', '.join(args)}); return; }}")
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
-    if s.atomic == "add" and s.buf.type.elt.name in CUDA_ATOMIC_ADD_TYPES:
-      ptr = f"&{self.data(s.buf)}[{self.expr(s.index)}]"
-      if s.buf.type.elt.name in ("int64", "uint64"):
-        # CUDA exposes the 64-bit integer overload on unsigned long long.
-        ptr = f"(unsigned long long*)({ptr})"
-        value = f"(unsigned long long)({value})"
-      out.append(f"{pad}atomicAdd({ptr}, {value});")
+    from .monoid_reduce_gpu import emit_cuda_atomic_store
+
+    if emit_cuda_atomic_store(self, s, ct, value, out, pad):
       return
     super().atomic_store(s, ct, value, out, pad)
 

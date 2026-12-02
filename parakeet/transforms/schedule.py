@@ -18,13 +18,16 @@ trees without committing to flat parallelization flags.  Right before lowering,
 
 from __future__ import annotations
 
-from ..syntax import ir
+from ..syntax import ir, ops
 from ..syntax.ir import AxisBinding, OpSchedule
+from .algebraic_properties import analyze_combiner_ir
 from .analysis import IndexFacts
 from .lowering import depth as loop_depth
 from .lowering import identity as fold_identity
 
 TINY_PARALLEL_THRESHOLD = 64
+
+SIMD_REDUCE_OPS = ops.ASSOCIATIVE  # add, mul, min, max, and, or, bitand, bitor, bitxor
 
 SCHEDULABLE_OPERATORS = (
   ir.IndexMap,
@@ -35,6 +38,18 @@ SCHEDULABLE_OPERATORS = (
   ir.IndexTile,
   ir.IndexScatter,
 )
+
+
+def _simd_reduce_op(f: ir.Fold) -> str | None:
+  """Return the SIMD-vectorizable associative primitive op for ``f``, or ``None``."""
+  if f.carries:
+    return None
+  if not f.combine:
+    return f.op if f.op in SIMD_REDUCE_OPS else None
+  laws = analyze_combiner_ir(f.combine, [f.a], [f.b], [f.combined])
+  if len(laws) == 1 and laws[0].associative and laws[0].canonical_op in SIMD_REDUCE_OPS:
+    return laws[0].canonical_op
+  return None
 
 
 def _shape_upper_bound(shape: tuple[ir.Expr, ...], facts: IndexFacts) -> int | None:
@@ -227,12 +242,7 @@ def _schedule_stmt(
 
   if isinstance(s, ir.IndexReduce):
     assoc = all(f.op is not None for f in s.folds)
-    vec = (
-      s.where is None
-      and bool(s.folds)
-      and s.folds[0].op in ("add", "mul")
-      and all(f.op == s.folds[0].op and not f.combine and not f.carries for f in s.folds)
-    )
+    vec = s.where is None and bool(s.folds) and all(_simd_reduce_op(f) is not None for f in s.folds)
     heavy = loop_depth(s.body) > 0
     sched = _decide_general(
       s.shape,

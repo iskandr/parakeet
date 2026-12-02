@@ -603,7 +603,14 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
         add("nested_parloop", "it contains a nested parallel loop inside a GPU kernel")
       elif isinstance(s, Store) and s.atomic is not None:
         elt = s.buf.type.elt.name
-        if metal or s.atomic != "add" or elt not in CUDA_ATOMIC_ADD_TYPES:
+        cuda_ok = not metal and (
+          (s.atomic in ("add", "min", "max", "mul") and elt in CUDA_ATOMIC_ADD_TYPES)
+          or (
+            s.atomic in ("and", "or", "xor", "bitand", "bitor", "bitxor")
+            and elt in ("int32", "uint32", "int64", "uint64")
+          )
+        )
+        if not cuda_ok:
           add(f"atomic:{s.atomic}", f"atomic {s.atomic} stores on {elt} are not supported in {label} kernels")
       for v in ir.stmt_defs(s):
         check_type(v.type)

@@ -1,0 +1,1183 @@
+"""Generalized GPU reduction and atomic scatter emitters for arbitrary ``Fold``+``Carry`` monoids.
+
+Provides:
+- Generalized CUDA C++ column-reduction and warp-row-pipeline kernel emitters
+  (supporting bitwise ops, ``min``/``max``, ``argmin``/``argmax`` with exact
+  index-ordered tie-breaking, arbitrary register-tuple ``Fold``+``Carry``
+  monoids such as ``online_lse`` and Welford, and flattened multi-axis inner
+  reductions such as GroupNorm / 2-D LayerNorm).
+- Metal simdgroup row-pipeline kernel emitter (``simd_shuffle_down`` /
+  ``simd_broadcast``) for Apple Silicon GPUs.
+- Generalized CUDA C++ atomic store emitter supporting ``add``, ``min``,
+  ``max``, ``mul``, ``and``/``bitand``, ``or``/``bitor``, ``xor``/``bitxor``
+  (native hardware atomics for 32/64-bit integers and ``atomicCAS`` loops for
+  float32/float64 ``min``/``max``/``mul`` and integer ``mul``), plus a helper
+  for custom scalar associative monoid ``atomicCAS`` updates.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
+from ..syntax import ir
+from ..syntax.clone import Cloner
+from ..transforms.lowering import identity as fold_identity
+from ..transforms.tiling import FoldMonoidInfo, analyze_fold_monoid
+from .cfamily import CFamilyEmitter, defined_vars
+from .device import KernelPlan, Unsupported
+
+CUDA_ATOMIC_INT_TYPES = frozenset(("int32", "uint32", "int64", "uint64"))
+CUDA_ATOMIC_CAS_TYPES = frozenset(("float32", "float64", "int32", "uint32", "int64", "uint64"))
+
+_ATOMIC_OP_ALIAS = {
+  "add": "add",
+  "min": "min",
+  "max": "max",
+  "mul": "mul",
+  "and": "bitand",
+  "bitand": "bitand",
+  "or": "bitor",
+  "bitor": "bitor",
+  "xor": "bitxor",
+  "bitxor": "bitxor",
+}
+
+CUDA_ATOMIC_OPS = frozenset(_ATOMIC_OP_ALIAS)
+
+
+def canonical_atomic_op(op: str | None) -> str | None:
+  if op is None:
+    return None
+  return _ATOMIC_OP_ALIAS.get(op)
+
+
+def emit_cuda_atomic_store(
+  em: CFamilyEmitter,
+  s: ir.Store,
+  ct: str,
+  value: str,
+  out: list[str],
+  pad: str,
+) -> bool:
+  """Emit a CUDA atomic store for ``s.atomic``; returns True if emitted, False to fall back."""
+  op = canonical_atomic_op(s.atomic)
+  elt = s.buf.type.elt
+  ename = elt.name
+  if op is None:
+    return False
+  ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
+
+  if op == "add" and ename in CUDA_ATOMIC_ADD_TYPES:
+    if ename in ("int64", "uint64"):
+      out.append(f"{pad}atomicAdd((unsigned long long*)({ptr}), (unsigned long long)({value}));")
+    else:
+      out.append(f"{pad}atomicAdd({ptr}, {value});")
+    return True
+
+  if op in ("min", "max") and ename in CUDA_ATOMIC_INT_TYPES:
+    fn = "atomicMin" if op == "min" else "atomicMax"
+    if ename == "int64":
+      out.append(f"{pad}{fn}((long long*)({ptr}), (long long)({value}));")
+    elif ename == "uint64":
+      out.append(f"{pad}{fn}((unsigned long long*)({ptr}), (unsigned long long)({value}));")
+    else:
+      out.append(f"{pad}{fn}({ptr}, {value});")
+    return True
+
+  if op in ("bitand", "bitor", "bitxor") and ename in CUDA_ATOMIC_INT_TYPES:
+    fn = {"bitand": "atomicAnd", "bitor": "atomicOr", "bitxor": "atomicXor"}[op]
+    if ename in ("int64", "uint64"):
+      out.append(f"{pad}{fn}((unsigned long long*)({ptr}), (unsigned long long)({value}));")
+    else:
+      out.append(f"{pad}{fn}({ptr}, {value});")
+    return True
+
+  if op in ("min", "max", "mul") and ename in CUDA_ATOMIC_CAS_TYPES:
+    bits_ty = "unsigned int" if elt.itemsize == 4 else "unsigned long long"
+    v_old = ir.Var("pk_aold", elt)
+    v_rhs = ir.Var("pk_arhs", elt)
+    comb_e = em.expr(ir.Prim(op, (v_old, v_rhs), elt))
+    out.append(f"{pad}{{")
+    out.append(f"{pad}  {bits_ty}* pk_aptr = ({bits_ty}*)({ptr});")
+    out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
+    out.append(f"{pad}  {bits_ty} pk_old_b = *pk_aptr, pk_ass_b;")
+    out.append(f"{pad}  do {{")
+    out.append(f"{pad}    pk_ass_b = pk_old_b;")
+    out.append(f"{pad}    union {{ {ct} v; {bits_ty} b; }} pk_u_in, pk_u_out;")
+    out.append(f"{pad}    pk_u_in.b = pk_ass_b;")
+    out.append(f"{pad}    const {ct} {v_old.name} = pk_u_in.v;")
+    out.append(f"{pad}    pk_u_out.v = ({ct})({comb_e});")
+    out.append(f"{pad}    if (pk_u_out.b == pk_ass_b) break;")
+    out.append(f"{pad}    pk_old_b = atomicCAS(pk_aptr, pk_ass_b, pk_u_out.b);")
+    out.append(f"{pad}  }} while (pk_old_b != pk_ass_b);")
+    out.append(f"{pad}}}")
+    return True
+
+  return False
+
+
+def emit_host_atomic_store(
+  em: CFamilyEmitter,
+  s: ir.Store,
+  ct: str,
+  value: str,
+  out: list[str],
+  pad: str,
+) -> bool:
+  """Emit a portable CPU host-fallback atomic store for ``s.atomic`` (for CModule host fallback)."""
+  op = canonical_atomic_op(s.atomic)
+  elt = s.buf.type.elt
+  ename = elt.name
+  if op is None:
+    return False
+  ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
+  if op == "add" and ename in CUDA_ATOMIC_ADD_TYPES:
+    out.append(f"{pad}pk_atomic_add_{ename}({ptr}, {value});")
+    return True
+  valid = (op in ("min", "max", "mul") and ename in CUDA_ATOMIC_CAS_TYPES) or (
+    op in ("bitand", "bitor", "bitxor") and ename in CUDA_ATOMIC_INT_TYPES
+  )
+  if not valid:
+    return False
+  is_32 = elt.itemsize == 4
+  bits_ty = "uint32_t" if is_32 else "uint64_t"
+  nbytes = 4 if is_32 else 8
+  v_old = ir.Var("pk_haold", elt)
+  v_rhs = ir.Var("pk_harhs", elt)
+  comb_e = em.expr(ir.Prim(op, (v_old, v_rhs), elt))
+  out.append(f"{pad}{{")
+  out.append(f"{pad}  {bits_ty}* pk_ap = ({bits_ty}*)({ptr});")
+  out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
+  out.append(f"{pad}  {bits_ty} pk_old_b, pk_new_b;")
+  out.append(f"{pad}  do {{")
+  out.append(f"{pad}    pk_old_b = *(volatile {bits_ty}*)pk_ap;")
+  out.append(f"{pad}    {ct} {v_old.name};")
+  out.append(f"{pad}    memcpy(&{v_old.name}, &pk_old_b, {nbytes});")
+  out.append(f"{pad}    {ct} pk_anew = ({ct})({comb_e});")
+  out.append(f"{pad}    memcpy(&pk_new_b, &pk_anew, {nbytes});")
+  out.append(f"{pad}    if (pk_new_b == pk_old_b) break;")
+  out.append("#if defined(_MSC_VER) && !defined(__clang__)")
+  if is_32:
+    out.append(
+      f"{pad}  }} while (_InterlockedCompareExchange((volatile long*)pk_ap, (long)pk_new_b, (long)pk_old_b) != (long)pk_old_b);"
+    )
+  else:
+    out.append(
+      f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)pk_ap, (__int64)pk_new_b, (__int64)pk_old_b) != (__int64)pk_old_b);"
+    )
+  out.append("#else")
+  out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(pk_ap, pk_old_b, pk_new_b));")
+  out.append("#endif")
+  out.append(f"{pad}}}")
+  return True
+
+
+def emit_cuda_atomic_cas_monoid(
+  em: CFamilyEmitter,
+  buf: ir.Var,
+  index: ir.Expr,
+  val_expr: ir.Expr,
+  fold: ir.Fold,
+  out: list[str],
+  pad: str,
+) -> bool:
+  """Emit a CUDA ``atomicCAS`` update loop for a single-register associative ``Fold``."""
+  info = analyze_fold_monoid(fold)
+  elt = buf.type.elt
+  if not info.associative or fold.carries or elt.name not in CUDA_ATOMIC_CAS_TYPES:
+    return False
+  ct = em.ctype(elt)
+  bits_ty = "unsigned int" if elt.itemsize == 4 else "unsigned long long"
+  ptr = f"&{em.data(buf)}[{em.expr(index)}]"
+  v_old = ir.Var("pk_mold", elt)
+  v_rhs = ir.Var("pk_mrhs", elt)
+  out.append(f"{pad}{{")
+  out.append(f"{pad}  {bits_ty}* pk_aptr = ({bits_ty}*)({ptr});")
+  out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({em.expr(val_expr)});")
+  out.append(f"{pad}  {bits_ty} pk_old_b = *pk_aptr, pk_ass_b;")
+  out.append(f"{pad}  do {{")
+  out.append(f"{pad}    pk_ass_b = pk_old_b;")
+  out.append(f"{pad}    union {{ {ct} v; {bits_ty} b; }} pk_u_in, pk_u_out;")
+  out.append(f"{pad}    pk_u_in.b = pk_ass_b;")
+  out.append(f"{pad}    {ct} {v_old.name} = pk_u_in.v;")
+  _emit_c_fold_combine(em, fold, info, [v_old], [v_rhs], out, pad + "    ")
+  out.append(f"{pad}    pk_u_out.v = {v_old.name};")
+  out.append(f"{pad}    if (pk_u_out.b == pk_ass_b) break;")
+  out.append(f"{pad}    pk_old_b = atomicCAS(pk_aptr, pk_ass_b, pk_u_out.b);")
+  out.append(f"{pad}  }} while (pk_old_b != pk_ass_b);")
+  out.append(f"{pad}}}")
+  return True
+
+
+# ---------------------------------------------------------------------------
+# Shared C++/Metal monoid emission helpers
+# ---------------------------------------------------------------------------
+
+
+def _c_zero_literal(em: CFamilyEmitter, t: ScalarType) -> str:
+  if t.name == "bool":
+    return "false"
+  return f"({em.ctype(t)})0"
+
+
+def _c_identity_literal(em: CFamilyEmitter, op: str, t: ScalarType) -> str:
+  c = fold_identity(op, t)
+  assert c is not None
+  return em.expr(c)
+
+
+def _is_trivial_init(f: ir.Fold, info: FoldMonoidInfo) -> bool:
+  if not info.has_safe_identity or f.init is None or not isinstance(f.init, ir.Const):
+    return False
+  id_c = fold_identity(info.primitive_op, f.a.type)
+  return id_c is not None and f.init.value == id_c.value
+
+
+def _emit_c_decl_locals_simple(
+  em: CFamilyEmitter,
+  stmts: list[ir.Stmt],
+  declared: set[int],
+  lines: list[str],
+  pad: str,
+) -> None:
+  for uid, v in sorted(defined_vars(stmts, into_parloops=True).items()):
+    if uid in declared:
+      continue
+    if isinstance(v.type, BufType):
+      raise Unsupported("local buffer inside GPU reduction kernel")
+    ct = em.ctype(v.type)
+    lines.append(f"{pad}{ct} {v.name} = {_c_zero_literal(em, v.type)};")
+
+
+def _emit_c_fold_combine(
+  em: CFamilyEmitter,
+  f: ir.Fold,
+  info: FoldMonoidInfo,
+  acc_vars: list[ir.Var],
+  rhs_vars: list[ir.Var],
+  lines: list[str],
+  pad: str,
+  *,
+  index_tiebreak: bool = False,
+) -> None:
+  """Emit C++/Metal code updating ``acc_vars`` with ``combine(acc_vars, rhs_vars)``."""
+  if info.primitive_op is not None and not f.combine and not f.carries:
+    av, rv = acc_vars[0], rhs_vars[0]
+    comb = em.expr(ir.Prim(info.primitive_op, (av, rv), f.a.type))
+    lines.append(f"{pad}{av.name} = {comb};")
+    return
+
+  if index_tiebreak and info.is_witnessed_arg and len(acc_vars) == 2:
+    av, ai = acc_vars[0], acc_vars[1]
+    bv, bi = rhs_vars[0], rhs_vars[1]
+    cmp_sym = "<" if f.op == "argmin" else ">"
+    if f.a.type.kind == "f":
+      cond = (
+        f"((isnan({bv.name}) && (!isnan({av.name}) || {bi.name} < {ai.name})) || "
+        f"(!isnan({av.name}) && !isnan({bv.name}) && "
+        f"({bv.name} {cmp_sym} {av.name} || ({bv.name} == {av.name} && {bi.name} < {ai.name}))))"
+      )
+    else:
+      cond = f"({bv.name} {cmp_sym} {av.name} || ({bv.name} == {av.name} && {bi.name} < {ai.name}))"
+    lines.append(f"{pad}if ({cond}) {{ {av.name} = {bv.name}; {ai.name} = {bi.name}; }}")
+    return
+
+  subst: dict[int, ir.Expr] = {f.a.uid: acc_vars[0], f.b.uid: rhs_vars[0]}
+  for ci, cy in enumerate(f.carries):
+    subst[cy.a.uid] = acc_vars[1 + ci]
+    subst[cy.b.uid] = rhs_vars[1 + ci]
+  cl = Cloner(subst)
+  c_block = cl.block(f.combine)
+  out_exprs = [cl.expr(f.combined), *(cl.expr(cy.combined) for cy in f.carries)]
+  lines.append(f"{pad}{{")
+  inner_pad = pad + "  "
+  param_uids = {v.uid for v in (*acc_vars, *rhs_vars)}
+  _emit_c_decl_locals_simple(em, c_block, param_uids, lines, inner_pad)
+  em.block(c_block, lines, len(inner_pad) // 2)
+  if len(acc_vars) > 1:
+    tmp_names: list[str] = []
+    for si, (av, oe) in enumerate(zip(acc_vars, out_exprs, strict=True)):
+      ct = em.ctype(av.type)
+      tn = f"pk_nxt_{si}"
+      lines.append(f"{inner_pad}const {ct} {tn} = ({ct})({em.expr(oe)});")
+      tmp_names.append(tn)
+    for av, tn in zip(acc_vars, tmp_names, strict=True):
+      lines.append(f"{inner_pad}{av.name} = {tn};")
+  else:
+    av = acc_vars[0]
+    ct = em.ctype(av.type)
+    lines.append(f"{inner_pad}{av.name} = ({ct})({em.expr(out_exprs[0])});")
+  lines.append(f"{pad}}}")
+
+
+def _emit_c_unravel_coords(
+  em: CFamilyEmitter,
+  flat_name: str,
+  indices: tuple[ir.Var, ...],
+  shape: tuple[ir.Expr, ...],
+  lines: list[str],
+  pad: str,
+) -> None:
+  """Unravel ``flat_name`` into row-major coordinates ``indices`` over ``shape``."""
+  if len(indices) == 1:
+    lines.append(f"{pad}const long long {indices[0].name} = {flat_name};")
+    return
+  dims = [em.expr(d) for d in shape]
+  lines.append(f"{pad}long long pk_coord = {flat_name};")
+  for axis in reversed(range(1, len(indices))):
+    stride = f"(({dims[axis]}) > 0 ? ({dims[axis]}) : 1LL)"
+    lines.append(f"{pad}const long long {indices[axis].name} = pk_coord % {stride};")
+    lines.append(f"{pad}pk_coord /= {stride};")
+  lines.append(f"{pad}const long long {indices[0].name} = pk_coord;")
+
+
+# ---------------------------------------------------------------------------
+# Generalized CUDA C++ ColumnReduce kernel
+# ---------------------------------------------------------------------------
+
+
+def generate_column_reduce_cuda_kernel_general(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  column_reduce_geometry,
+  emit_decl_locals,
+) -> KernelPlan:
+  """Generalized CUDA column-reduce kernel supporting primitive associative ops,
+  bitwise ops, ``min``/``max``, ``argmin``/``argmax``, and arbitrary ``Fold``+``Carry``
+  monoids."""
+  plan = loop.column_reduce
+  assert plan is not None
+  red = plan.reduce
+  folds = red.folds
+  infos = [analyze_fold_monoid(f) for f in folds]
+  has_unseeded = any(not info.has_safe_identity for info in infos)
+
+  cols, threads = column_reduce_geometry(plan)
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  for v in free:
+    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+  for f in folds:
+    em.ctype(f.a.type)
+    for cy in f.carries:
+      em.ctype(cy.a.type)
+
+  params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
+  params += ["int* pk_flag", "long long* pk_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
+  col = plan.column_index
+  lines = [
+    prelude,
+    'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {",
+    "  const int tid = threadIdx.x;",
+    f"  const long long {col.name} = ((long long)blockIdx.x / {plan.partitions}) * {cols} + tid % {cols};",
+    f"  const bool live = {col.name} < {em.expr(plan.columns)};",
+  ]
+
+  # Block-uniform empty-reduction check BEFORE any __syncthreads()
+  empty_errs = [f.empty for f in folds if f.empty is not None]
+  if empty_errs:
+    eid = em.error_id(empty_errs[0])
+    dims_chk = [em.expr(size) for size in red.shape]
+    count_chk = " * ".join(f"(long long)({size})" for size in dims_chk)
+    lines.append(f"  if (({count_chk}) <= 0LL) {{")
+    lines.append(f"    if (tid == 0 && live) pk_fail(pk_flag, pk_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
+    lines.append("    return;")
+    lines.append("  }")
+
+  declared = {col.uid}
+  emit_decl_locals(em, plan.before, declared, lines, "  ")
+  declared |= set(defined_vars(plan.before))
+
+  # State accumulators and shared memory arrays: acc_vars[fi] = [main, *carries]
+  acc_vars: list[list[ir.Var]] = []
+  sh_names: list[list[str]] = []
+  for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+    st_types = [f.a.type, *(cy.a.type for cy in f.carries)]
+    f_accs: list[ir.Var] = []
+    f_sh: list[str] = []
+    for si, st_t in enumerate(st_types):
+      ct = em.ctype(st_t)
+      av = ir.Var(f"acc_{fi}_{si}", st_t)
+      sh = f"partial_{fi}_{si}"
+      if info.has_safe_identity:
+        init_lit = _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
+      else:
+        init_lit = _c_zero_literal(em, st_t)
+      lines.append(f"  {ct} {av.name} = {init_lit};")
+      lines.append(f"  __shared__ {ct} {sh}[{threads}];")
+      f_accs.append(av)
+      f_sh.append(sh)
+    acc_vars.append(f_accs)
+    sh_names.append(f_sh)
+
+  if has_unseeded:
+    lines.append("  int pk_has = 0;")
+    lines.append(f"  __shared__ int pk_sh_has[{threads}];")
+
+  lines.append("  if (live) {")
+  em.block(plan.before, lines, 2)
+  if plan.partitions > 1:
+    dims = [em.expr(size) for size in red.shape]
+    count = " * ".join(f"({size})" for size in dims)
+    group = threads // cols
+    lines.append(
+      f"    for (long long flat = (blockIdx.x % {plan.partitions}) * {group} + tid / {cols}; "
+      f"flat < {count}; flat += {group * plan.partitions}) {{"
+    )
+    _emit_c_unravel_coords(em, "flat", red.index, red.shape, lines, "      ")
+    indent = 3
+  else:
+    for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
+      inner = axis == len(red.index) - 1
+      begin = f"tid / {cols}" if inner else "0"
+      step = threads // cols if inner else 1
+      pad_l = "  " * (2 + axis)
+      lines.append(
+        f"{pad_l}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+      )
+    indent = 2 + len(red.index)
+  pad = "  " * indent
+  emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
+  em.block(red.body, lines, indent)
+
+  for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+    st_exprs = [f.value, *(cy.value for cy in f.carries)]
+    f_accs = acc_vars[fi]
+    rhs_vars: list[ir.Var] = []
+    for si, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+      ct = em.ctype(av.type)
+      rv = ir.Var(f"pk_cv_{fi}_{si}", av.type)
+      lines.append(f"{pad}const {ct} {rv.name} = ({ct})({em.expr(se)});")
+      rhs_vars.append(rv)
+    if not has_unseeded or info.has_safe_identity:
+      _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad)
+    else:
+      lines.append(f"{pad}if (!pk_has) {{")
+      for av, rv in zip(f_accs, rhs_vars, strict=True):
+        lines.append(f"{pad}  {av.name} = {rv.name};")
+      lines.append(f"{pad}}} else {{")
+      _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad + "  ")
+      lines.append(f"{pad}}}")
+  if has_unseeded:
+    lines.append(f"{pad}pk_has = 1;")
+
+  for depth in reversed(range(1, indent)):
+    lines.append("  " * depth + "}")
+
+  for fi, f_accs in enumerate(acc_vars):
+    for si, av in enumerate(f_accs):
+      lines.append(f"  {sh_names[fi][si]}[tid] = {av.name};")
+  if has_unseeded:
+    lines.append("  pk_sh_has[tid] = pk_has;")
+
+  lines.extend(
+    (
+      "  __syncthreads();",
+      "  #pragma unroll",
+      f"  for (int delta = {threads // 2}; delta >= {cols}; delta /= 2) {{",
+      "    if (tid < delta) {",
+    )
+  )
+  if has_unseeded:
+    lines.append("      const int pk_ohas = pk_sh_has[tid + delta];")
+    lines.append("      if (pk_ohas) {")
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      f_accs = acc_vars[fi]
+      o_vars: list[ir.Var] = []
+      for si, av in enumerate(f_accs):
+        ct = em.ctype(av.type)
+        ov = ir.Var(f"pk_co_{fi}_{si}", av.type)
+        lines.append(f"        const {ct} {ov.name} = {sh_names[fi][si]}[tid + delta];")
+        o_vars.append(ov)
+      if info.has_safe_identity:
+        _emit_c_fold_combine(em, f, info, f_accs, o_vars, lines, "        ")
+      else:
+        lines.append("        if (!pk_has) {")
+        for av, ov in zip(f_accs, o_vars, strict=True):
+          lines.append(f"          {av.name} = {ov.name};")
+        lines.append("        } else {")
+        _emit_c_fold_combine(em, f, info, f_accs, o_vars, lines, "          ", index_tiebreak=True)
+        lines.append("        }")
+      for si, av in enumerate(f_accs):
+        lines.append(f"        {sh_names[fi][si]}[tid] = {av.name};")
+    lines.append("        pk_has = 1;")
+    lines.append("        pk_sh_has[tid] = 1;")
+    lines.append("      }")
+  else:
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      f_accs = acc_vars[fi]
+      o_vars = []
+      for si, av in enumerate(f_accs):
+        ct = em.ctype(av.type)
+        ov = ir.Var(f"pk_co_{fi}_{si}", av.type)
+        lines.append(f"      const {ct} {ov.name} = {sh_names[fi][si]}[tid + delta];")
+        o_vars.append(ov)
+      _emit_c_fold_combine(em, f, info, f_accs, o_vars, lines, "      ")
+      for si, av in enumerate(f_accs):
+        lines.append(f"      {sh_names[fi][si]}[tid] = {av.name};")
+  lines.extend(("    }", "    __syncthreads();", "  }", f"  if (tid < {cols} && live) {{"))
+
+  for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+    f_accs = acc_vars[fi]
+    if f.init is not None and not _is_trivial_init(f, info):
+      init_vars: list[ir.Var] = []
+      iv0 = ir.Var(f"pk_ci_{fi}_0", f.a.type)
+      lines.append(f"    {em.ctype(f.a.type)} {iv0.name} = ({em.ctype(f.a.type)})({em.expr(f.init)});")
+      init_vars.append(iv0)
+      for ci, cy in enumerate(f.carries):
+        ivc = ir.Var(f"pk_ci_{fi}_{1 + ci}", cy.a.type)
+        ci_lit = em.expr(cy.init) if cy.init is not None else _c_zero_literal(em, cy.a.type)
+        lines.append(f"    {em.ctype(cy.a.type)} {ivc.name} = ({em.ctype(cy.a.type)})({ci_lit});")
+        init_vars.append(ivc)
+      if has_unseeded:
+        lines.append("    if (pk_has) {")
+        _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "      ")
+        lines.append("    }")
+      else:
+        _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "    ")
+      for av, iv in zip(f_accs, init_vars, strict=True):
+        lines.append(f"    {av.name} = {iv.name};")
+    lines.append(f"    const {em.ctype(f.result.type)} {f.result.name} = ({em.ctype(f.result.type)}){f_accs[0].name};")
+    declared.add(f.result.uid)
+    for ci, cy in enumerate(f.carries):
+      ct = em.ctype(cy.result.type)
+      lines.append(f"    const {ct} {cy.result.name} = ({ct}){f_accs[1 + ci].name};")
+      declared.add(cy.result.uid)
+
+  emit_decl_locals(em, plan.after, declared, lines, "    ")
+  epilogue = (
+    [replace(t, atomic="add") if isinstance(t, ir.Store) else t for t in plan.after]
+    if plan.partitions > 1
+    else plan.after
+  )
+  em.block(epilogue, lines, 2)
+  lines.extend(("  }", "}"))
+  dim = ("c", int(plan.columns.value)) if isinstance(plan.columns, ir.Const) else ("v", plan.columns.name)
+  meta = {
+    "bm": 1,
+    "bn": cols,
+    "bk": threads // cols,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", plan.partitions), dim],
+    "column_reduce": True,
+  }
+  written = {s.buf.uid for s in (*red.body, *plan.after) if isinstance(s, ir.Store)}
+  return KernelPlan(loop, "\n".join(lines), scalars, bufs, em.errors, written, extra={"tiled": meta})
+
+
+# ---------------------------------------------------------------------------
+# Generalized CUDA C++ WarpRowReduce kernel
+# ---------------------------------------------------------------------------
+
+
+def generate_warp_reduce_cuda_kernel_general(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  emit_decl_locals,
+) -> KernelPlan | None:
+  """Generate a CUDA 1-warp-per-row coalesced row-pipeline kernel supporting
+  arbitrary associative ``Fold``+``Carry`` monoids and flattened multi-axis
+  inner reductions."""
+  plan = loop.warp_reduce
+  if plan is None or not plan.stages:
+    return None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+
+  for v in free:
+    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+  for e in (*plan.shape, plan.k_dim):
+    for x in ir.walk_expr(e):
+      if isinstance(x.type, ScalarType):
+        em.ctype(x.type)
+  for st in plan.stages:
+    for f in st.reduce.folds:
+      em.ctype(f.a.type)
+      for cy in f.carries:
+        em.ctype(cy.a.type)
+
+  lines: list[str] = [prelude]
+  params = ["long long pk_total", "long long pk_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* pk_flag", "long long* pk_info"]
+  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+  lines.append('extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {")
+  lines.append("  const long long pk_blk = (long long)blockIdx.x;")
+  lines.append("  const long long pk_tid = (long long)threadIdx.x;")
+  lines.append("  const long long pk_wid = pk_tid >> 5;")
+  lines.append("  const int pk_lane = (int)(pk_tid & 31LL);")
+
+  n_div_8 = False
+  k_nonempty = False
+  k_unroll_iters = 0
+  if plan.dim_hints is not None:
+    nh, kh = plan.dim_hints
+    n_div_8 = nh.divisible_by(8)
+    k_nonempty = kh.lo >= 1
+    if kh.exact is not None and 32 <= kh.exact <= 256 and kh.exact % 32 == 0:
+      k_unroll_iters = kh.exact // 32
+
+  lines.append(f"  const long long pk_N = (long long)({em.expr(plan.shape[-1])});")
+  lines.append("  const long long pk_nb_n = (pk_N + 7LL) / 8LL;")
+  lines.append("  const long long pk_blk_n = pk_blk % pk_nb_n;")
+  lines.append(f"  const long long {plan.index[-1].name} = pk_blk_n * 8LL + pk_wid;")
+  if not n_div_8:
+    lines.append(f"  if ({plan.index[-1].name} >= pk_N) return;")
+
+  if len(plan.shape) >= 2:
+    lines.append("  long long pk_rem = pk_blk / pk_nb_n;")
+    for ax in range(len(plan.shape) - 2, 0, -1):
+      d_e = em.expr(plan.shape[ax])
+      iv = plan.index[ax]
+      lines.append(f"  const long long {iv.name} = pk_rem % (long long)({d_e});")
+      lines.append(f"  pk_rem = pk_rem / (long long)({d_e});")
+    lines.append(f"  const long long {plan.index[0].name} = pk_rem;")
+
+  declared_uids: set[int] = {v.uid for v in plan.index}
+  written: set[int] = set()
+
+  # CRITICAL (v1.41.1): emit stage-0 prelude BEFORE evaluating pk_K and empty-reduction check!
+  if plan.stages and plan.stages[0].before:
+    emit_decl_locals(em, plan.stages[0].before, declared_uids, lines, "  ")
+    em.block(plan.stages[0].before, lines, 1)
+    declared_uids |= set(defined_vars(plan.stages[0].before))
+
+  lines.append(f"  const long long pk_K = (long long)({em.expr(plan.k_dim)});")
+
+  empty_errs = [f.empty for st in plan.stages for f in st.reduce.folds if f.empty is not None]
+  if empty_errs and not k_nonempty:
+    eid = em.error_id(empty_errs[0])
+    lines.append("  if (pk_K <= 0LL) {")
+    lines.append(f"    if (pk_lane == 0) pk_fail(pk_flag, pk_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
+    lines.append("    return;")
+    lines.append("  }")
+
+  for si, stage in enumerate(plan.stages):
+    red = stage.reduce
+    folds = red.folds
+    infos = [analyze_fold_monoid(f) for f in folds]
+    is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
+    has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
+    multi_axis = len(red.index) > 1
+
+    if si > 0 and stage.before:
+      emit_decl_locals(em, stage.before, declared_uids, lines, "  ")
+      em.block(stage.before, lines, 1)
+      declared_uids |= set(defined_vars(stage.before))
+
+    acc_vars: list[list[ir.Var]] = []
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      st_types = [f.a.type, *(cy.a.type for cy in f.carries)]
+      f_accs: list[ir.Var] = []
+      for ci, st_t in enumerate(st_types):
+        ct = em.ctype(st_t)
+        av = ir.Var(f"pk_acc_{si}_{fi}_{ci}", st_t)
+        if info.has_safe_identity:
+          init_lit = _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
+        else:
+          init_lit = _c_zero_literal(em, st_t)
+        lines.append(f"  {ct} {av.name} = {init_lit};")
+        f_accs.append(av)
+      acc_vars.append(f_accs)
+
+    has_name = f"pk_has_{si}"
+    if has_unseeded:
+      lines.append(f"  int {has_name} = 0;")
+
+    # Inner reduction loop (coalesced stride-32 for commutative/argmin/argmax, contiguous chunks for ordered)
+    if is_ordered:
+      lines.append(f"  const long long pk_ch_{si} = (pk_K + 31LL) / 32LL;")
+      lines.append(f"  const long long pk_ks_{si} = (long long)pk_lane * pk_ch_{si};")
+      lines.append(
+        f"  const long long pk_ke_{si} = (pk_ks_{si} + pk_ch_{si}) < pk_K ? (pk_ks_{si} + pk_ch_{si}) : pk_K;"
+      )
+      if multi_axis:
+        lines.append(f"  for (long long pk_flat = pk_ks_{si}; pk_flat < pk_ke_{si}; ++pk_flat) {{")
+        _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+      else:
+        k_var = red.index[0]
+        lines.append(f"  for (long long {k_var.name} = pk_ks_{si}; {k_var.name} < pk_ke_{si}; ++{k_var.name}) {{")
+    elif not multi_axis and k_unroll_iters > 0:
+      k_var = red.index[0]
+      lines.append("  #pragma unroll")
+      lines.append(f"  for (int pk_ki = 0; pk_ki < {k_unroll_iters}; ++pk_ki) {{")
+      lines.append(f"    const long long {k_var.name} = (long long)pk_ki * 32LL + (long long)pk_lane;")
+    elif multi_axis:
+      lines.append("  for (long long pk_flat = (long long)pk_lane; pk_flat < pk_K; pk_flat += 32LL) {")
+      _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+    else:
+      k_var = red.index[0]
+      lines.append(f"  for (long long {k_var.name} = (long long)pk_lane; {k_var.name} < pk_K; {k_var.name} += 32LL) {{")
+
+    emit_decl_locals(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
+    em.block(red.body, lines, 2)
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      f_accs = acc_vars[fi]
+      st_exprs = [f.value, *(cy.value for cy in f.carries)]
+      rhs_vars: list[ir.Var] = []
+      for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+        ct = em.ctype(av.type)
+        rv = ir.Var(f"pk_val_{si}_{fi}_{ci}", av.type)
+        lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
+        rhs_vars.append(rv)
+      if not has_unseeded or info.has_safe_identity:
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "    ")
+      else:
+        lines.append(f"    if (!{has_name}) {{")
+        for av, rv in zip(f_accs, rhs_vars, strict=True):
+          lines.append(f"      {av.name} = {rv.name};")
+        lines.append("    } else {")
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "      ")
+        lines.append("    }")
+    if has_unseeded:
+      lines.append(f"    {has_name} = 1;")
+    lines.append("  }")
+
+    # 5-step warp shuffle reduction (all shfl_down execute warp-uniformly outside branches!)
+    lines.append("  #pragma unroll")
+    if is_ordered:
+      lines.append("  for (int pk_off = 1; pk_off < 32; pk_off <<= 1) {")
+    else:
+      lines.append("  for (int pk_off = 16; pk_off > 0; pk_off >>= 1) {")
+    if has_unseeded:
+      lines.append(f"    const int pk_ohas_raw = pk_shfl_down({has_name}, pk_off);")
+      lines.append("    const int pk_ohas = (pk_lane + pk_off < 32) ? pk_ohas_raw : 0;")
+    shfl_vars: list[list[ir.Var]] = []
+    for fi, f_accs in enumerate(acc_vars):
+      f_ov: list[ir.Var] = []
+      for ci, av in enumerate(f_accs):
+        ct = em.ctype(av.type)
+        ov = ir.Var(f"pk_o_{si}_{fi}_{ci}", av.type)
+        if av.type.name == "bool":
+          lines.append(f"    const {ct} {ov.name} = (pk_shfl_down((int)({av.name}), pk_off) != 0);")
+        else:
+          lines.append(f"    const {ct} {ov.name} = pk_shfl_down({av.name}, pk_off);")
+        f_ov.append(ov)
+      shfl_vars.append(f_ov)
+    if has_unseeded:
+      lines.append("    if (pk_ohas) {")
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        f_accs = acc_vars[fi]
+        f_ov = shfl_vars[fi]
+        if info.has_safe_identity:
+          _emit_c_fold_combine(em, f, info, f_accs, f_ov, lines, "      ")
+        else:
+          lines.append(f"      if (!{has_name}) {{")
+          for av, ov in zip(f_accs, f_ov, strict=True):
+            lines.append(f"        {av.name} = {ov.name};")
+          lines.append("      } else {")
+          _emit_c_fold_combine(em, f, info, f_accs, f_ov, lines, "        ", index_tiebreak=not is_ordered)
+          lines.append("      }")
+      lines.append(f"      {has_name} = 1;")
+      lines.append("    }")
+    else:
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        _emit_c_fold_combine(em, f, info, acc_vars[fi], shfl_vars[fi], lines, "    ")
+    lines.append("  }")
+
+    # Declare broadcast vars at warp scope
+    bcast_uids = {bv.uid for bv in stage.broadcast_vars}
+    for bv in stage.broadcast_vars:
+      if bv.uid not in declared_uids:
+        ct = em.ctype(bv.type)
+        lines.append(f"  {ct} {bv.name} = {_c_zero_literal(em, bv.type)};")
+        declared_uids.add(bv.uid)
+
+    # Lane 0 applies any non-identity init and runs stage.after
+    lines.append("  if (pk_lane == 0) {")
+    fold_res_uids: set[int] = set()
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      f_accs = acc_vars[fi]
+      if f.init is not None and not _is_trivial_init(f, info):
+        init_vars: list[ir.Var] = []
+        iv0 = ir.Var(f"pk_init_{si}_{fi}_0", f.a.type)
+        lines.append(f"    {em.ctype(f.a.type)} {iv0.name} = ({em.ctype(f.a.type)})({em.expr(f.init)});")
+        init_vars.append(iv0)
+        for ci, cy in enumerate(f.carries):
+          ivc = ir.Var(f"pk_init_{si}_{fi}_{1 + ci}", cy.a.type)
+          ci_lit = em.expr(cy.init) if cy.init is not None else _c_zero_literal(em, cy.a.type)
+          lines.append(f"    {em.ctype(cy.a.type)} {ivc.name} = ({em.ctype(cy.a.type)})({ci_lit});")
+          init_vars.append(ivc)
+        if has_unseeded:
+          lines.append(f"    if ({has_name}) {{")
+          _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "      ")
+          lines.append("    }")
+        else:
+          _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "    ")
+        for av, iv in zip(f_accs, init_vars, strict=True):
+          lines.append(f"    {av.name} = {iv.name};")
+
+      res_vars = [f.result, *(cy.result for cy in f.carries)]
+      for rv, av in zip(res_vars, f_accs, strict=True):
+        ct = em.ctype(rv.type)
+        if rv.uid in bcast_uids:
+          lines.append(f"    {rv.name} = ({ct}){av.name};")
+        else:
+          lines.append(f"    const {ct} {rv.name} = ({ct}){av.name};")
+        fold_res_uids.add(rv.uid)
+
+    emit_decl_locals(em, stage.after, declared_uids | fold_res_uids, lines, "    ")
+    em.block(stage.after, lines, 2)
+    lines.append("  }")
+    for bv in stage.broadcast_vars:
+      if bv.type.name == "bool":
+        lines.append(f"  {bv.name} = (pk_shfl_bcast((int)({bv.name}), 0) != 0);")
+      else:
+        lines.append(f"  {bv.name} = pk_shfl_bcast({bv.name}, 0);")
+    written |= {s.buf.uid for s in ir.walk_stmts(stage.after) if isinstance(s, ir.Store)}
+
+  # Optional trailing coalesced row epilogue over pk_K (1-D or multi-axis)
+  if plan.epilogue is not None:
+    ep = plan.epilogue
+    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+    if len(ep.index) > 1:
+      lines.append("  for (long long pk_flat = (long long)pk_lane; pk_flat < pk_K; pk_flat += 32LL) {")
+      _emit_c_unravel_coords(em, "pk_flat", ep.index, ep.shape, lines, "    ")
+    elif k_unroll_iters > 0:
+      ep_k = ep.index[0]
+      lines.append("  #pragma unroll")
+      lines.append(f"  for (int pk_ki = 0; pk_ki < {k_unroll_iters}; ++pk_ki) {{")
+      lines.append(f"    const long long {ep_k.name} = (long long)pk_ki * 32LL + (long long)pk_lane;")
+    else:
+      ep_k = ep.index[0]
+      lines.append(f"  for (long long {ep_k.name} = (long long)pk_lane; {ep_k.name} < pk_K; {ep_k.name} += 32LL) {{")
+    emit_decl_locals(em, ep_body, declared_uids | {v.uid for v in ep.index}, lines, "    ")
+    em.block(ep_body, lines, 2)
+    lines.append("  }")
+    written |= {s.buf.uid for s in ir.walk_stmts(ep_body) if isinstance(s, ir.Store)}
+
+  lines.append("}")
+
+  raw_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in plan.shape]
+  shape_meta = [("c", 1), raw_meta[0]] if len(raw_meta) == 1 else raw_meta
+  tiled_info: dict = {
+    "bm": 1,
+    "bn": 8,
+    "bk": 32,
+    "tm": 1,
+    "tn": 1,
+    "threads": 256,
+    "warp_reduce": True,
+    "shape": shape_meta,
+  }
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": tiled_info},
+  )
+
+
+# ---------------------------------------------------------------------------
+# Metal simdgroup row-pipeline emitter (simd_shuffle_down / simd_broadcast)
+# ---------------------------------------------------------------------------
+
+
+def generate_warp_reduce_metal_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  *,
+  max_buffers: int = 28,
+) -> KernelPlan | None:
+  """Generate a Metal Shading Language 1-simdgroup-per-row (32-lane) coalesced
+  row-pipeline kernel using ``simd_shuffle_down`` and ``simd_broadcast``."""
+  plan = loop.warp_reduce
+  if plan is None or not plan.stages:
+    return None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  if len(bufs) > max_buffers:
+    return None
+
+  for v in free:
+    t = v.type.elt if isinstance(v.type, BufType) else v.type
+    if t.name == "float64":
+      return None
+    em.ctype(t)
+  for st in plan.stages:
+    for f in st.reduce.folds:
+      for t in (f.a.type, *(cy.a.type for cy in f.carries)):
+        if t.name == "float64":
+          return None
+        em.ctype(t)
+
+  scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
+  lines: list[str] = [prelude, "struct pk_args {", "  long total;", "  long csize;"]
+  for v in scalars:
+    lines.append(f"  {em.ctype(v.type)} {v.name};")
+  lines.append("};")
+  params = [
+    "constant pk_args& pk_a [[buffer(0)]]",
+    "device atomic_int* pk_flag [[buffer(1)]]",
+    "device long* pk_info [[buffer(2)]]",
+  ]
+  for k, v in enumerate(bufs):
+    params.append(f"device {em.ctype(v.type.elt)}* {v.name}_d [[buffer({k + 3})]]")
+  params.extend(
+    (
+      "uint3 pk_tgp [[threadgroup_position_in_grid]]",
+      "uint pk_lane [[thread_index_in_simdgroup]]",
+      "uint pk_wid [[simdgroup_index_in_threadgroup]]",
+    )
+  )
+  lines.append("kernel void pk_kernel(" + ",\n    ".join(params) + ") {")
+  for v in scalars:
+    lines.append(f"  const {em.ctype(v.type)} {v.name} = pk_a.{v.name};")
+  lines.append("  const long pk_blk = (long)pk_tgp.x;")
+  lines.append(f"  const long pk_N = (long)({em.expr(plan.shape[-1])});")
+  lines.append("  const long pk_nb_n = (pk_N + 7L) / 8L;")
+  lines.append("  const long pk_blk_n = pk_blk % pk_nb_n;")
+  lines.append(f"  const long {plan.index[-1].name} = pk_blk_n * 8L + (long)pk_wid;")
+  lines.append(f"  if ({plan.index[-1].name} >= pk_N) return;")
+
+  if len(plan.shape) >= 2:
+    lines.append("  long pk_rem = pk_blk / pk_nb_n;")
+    for ax in range(len(plan.shape) - 2, 0, -1):
+      d_e = em.expr(plan.shape[ax])
+      iv = plan.index[ax]
+      lines.append(f"  const long {iv.name} = pk_rem % (long)({d_e});")
+      lines.append(f"  pk_rem = pk_rem / (long)({d_e});")
+    lines.append(f"  const long {plan.index[0].name} = pk_rem;")
+
+  declared_uids: set[int] = {v.uid for v in plan.index}
+  written: set[int] = set()
+
+  if plan.stages and plan.stages[0].before:
+    _emit_c_decl_locals_simple(em, plan.stages[0].before, declared_uids, lines, "  ")
+    em.block(plan.stages[0].before, lines, 1)
+    declared_uids |= set(defined_vars(plan.stages[0].before))
+
+  lines.append(f"  const long pk_K = (long)({em.expr(plan.k_dim)});")
+  empty_errs = [f.empty for st in plan.stages for f in st.reduce.folds if f.empty is not None]
+  if empty_errs:
+    eid = em.error_id(empty_errs[0])
+    lines.append("  if (pk_K <= 0L) {")
+    lines.append(f"    if (pk_lane == 0u) pk_fail(pk_flag, pk_info, {eid}, 0L, 0L, 0L, 0L);")
+    lines.append("    return;")
+    lines.append("  }")
+
+  for si, stage in enumerate(plan.stages):
+    red = stage.reduce
+    folds = red.folds
+    infos = [analyze_fold_monoid(f) for f in folds]
+    is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
+    has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
+    multi_axis = len(red.index) > 1
+
+    if si > 0 and stage.before:
+      _emit_c_decl_locals_simple(em, stage.before, declared_uids, lines, "  ")
+      em.block(stage.before, lines, 1)
+      declared_uids |= set(defined_vars(stage.before))
+
+    acc_vars: list[list[ir.Var]] = []
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      st_types = [f.a.type, *(cy.a.type for cy in f.carries)]
+      f_accs: list[ir.Var] = []
+      for ci, st_t in enumerate(st_types):
+        ct = em.ctype(st_t)
+        av = ir.Var(f"pk_acc_{si}_{fi}_{ci}", st_t)
+        init_lit = (
+          _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
+          if info.has_safe_identity
+          else _c_zero_literal(em, st_t)
+        )
+        lines.append(f"  {ct} {av.name} = {init_lit};")
+        f_accs.append(av)
+      acc_vars.append(f_accs)
+
+    has_name = f"pk_has_{si}"
+    if has_unseeded:
+      lines.append(f"  int {has_name} = 0;")
+
+    if is_ordered:
+      lines.append(f"  const long pk_ch_{si} = (pk_K + 31L) / 32L;")
+      lines.append(f"  const long pk_ks_{si} = (long)pk_lane * pk_ch_{si};")
+      lines.append(f"  const long pk_ke_{si} = (pk_ks_{si} + pk_ch_{si}) < pk_K ? (pk_ks_{si} + pk_ch_{si}) : pk_K;")
+      if multi_axis:
+        lines.append(f"  for (long pk_flat = pk_ks_{si}; pk_flat < pk_ke_{si}; ++pk_flat) {{")
+        _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+      else:
+        lines.append(
+          f"  for (long {red.index[0].name} = pk_ks_{si}; {red.index[0].name} < pk_ke_{si}; ++{red.index[0].name}) {{"
+        )
+    elif multi_axis:
+      lines.append("  for (long pk_flat = (long)pk_lane; pk_flat < pk_K; pk_flat += 32L) {")
+      _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+    else:
+      k_var = red.index[0]
+      lines.append(f"  for (long {k_var.name} = (long)pk_lane; {k_var.name} < pk_K; {k_var.name} += 32L) {{")
+
+    _emit_c_decl_locals_simple(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
+    em.block(red.body, lines, 2)
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      f_accs = acc_vars[fi]
+      st_exprs = [f.value, *(cy.value for cy in f.carries)]
+      rhs_vars: list[ir.Var] = []
+      for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+        ct = em.ctype(av.type)
+        rv = ir.Var(f"pk_val_{si}_{fi}_{ci}", av.type)
+        lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
+        rhs_vars.append(rv)
+      if not has_unseeded or info.has_safe_identity:
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "    ")
+      else:
+        lines.append(f"    if (!{has_name}) {{")
+        for av, rv in zip(f_accs, rhs_vars, strict=True):
+          lines.append(f"      {av.name} = {rv.name};")
+        lines.append("    } else {")
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "      ")
+        lines.append("    }")
+    if has_unseeded:
+      lines.append(f"    {has_name} = 1;")
+    lines.append("  }")
+
+    if is_ordered:
+      lines.append("  for (ushort pk_off = 1; pk_off < 32; pk_off <<= 1) {")
+    else:
+      lines.append("  for (ushort pk_off = 16; pk_off > 0; pk_off >>= 1) {")
+    if has_unseeded:
+      lines.append(f"    const int pk_ohas_raw = simd_shuffle_down({has_name}, pk_off);")
+      lines.append("    const int pk_ohas = (pk_lane + pk_off < 32u) ? pk_ohas_raw : 0;")
+    shfl_vars: list[list[ir.Var]] = []
+    for fi, f_accs in enumerate(acc_vars):
+      f_ov: list[ir.Var] = []
+      for ci, av in enumerate(f_accs):
+        ct = em.ctype(av.type)
+        ov = ir.Var(f"pk_o_{si}_{fi}_{ci}", av.type)
+        if av.type.name == "bool":
+          lines.append(f"    const {ct} {ov.name} = (simd_shuffle_down((int)({av.name}), pk_off) != 0);")
+        else:
+          lines.append(f"    const {ct} {ov.name} = simd_shuffle_down({av.name}, pk_off);")
+        f_ov.append(ov)
+      shfl_vars.append(f_ov)
+    if has_unseeded:
+      lines.append("    if (pk_ohas) {")
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        f_accs = acc_vars[fi]
+        f_ov = shfl_vars[fi]
+        if info.has_safe_identity:
+          _emit_c_fold_combine(em, f, info, f_accs, f_ov, lines, "      ")
+        else:
+          lines.append(f"      if (!{has_name}) {{")
+          for av, ov in zip(f_accs, f_ov, strict=True):
+            lines.append(f"        {av.name} = {ov.name};")
+          lines.append("      } else {")
+          _emit_c_fold_combine(em, f, info, f_accs, f_ov, lines, "        ", index_tiebreak=not is_ordered)
+          lines.append("      }")
+      lines.append(f"      {has_name} = 1;")
+      lines.append("    }")
+    else:
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        _emit_c_fold_combine(em, f, info, acc_vars[fi], shfl_vars[fi], lines, "    ")
+    lines.append("  }")
+
+    bcast_uids = {bv.uid for bv in stage.broadcast_vars}
+    for bv in stage.broadcast_vars:
+      if bv.uid not in declared_uids:
+        ct = em.ctype(bv.type)
+        lines.append(f"  {ct} {bv.name} = {_c_zero_literal(em, bv.type)};")
+        declared_uids.add(bv.uid)
+
+    lines.append("  if (pk_lane == 0u) {")
+    fold_res_uids: set[int] = set()
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      f_accs = acc_vars[fi]
+      if f.init is not None and not _is_trivial_init(f, info):
+        init_vars: list[ir.Var] = []
+        iv0 = ir.Var(f"pk_init_{si}_{fi}_0", f.a.type)
+        lines.append(f"    {em.ctype(f.a.type)} {iv0.name} = ({em.ctype(f.a.type)})({em.expr(f.init)});")
+        init_vars.append(iv0)
+        for ci, cy in enumerate(f.carries):
+          ivc = ir.Var(f"pk_init_{si}_{fi}_{1 + ci}", cy.a.type)
+          ci_lit = em.expr(cy.init) if cy.init is not None else _c_zero_literal(em, cy.a.type)
+          lines.append(f"    {em.ctype(cy.a.type)} {ivc.name} = ({em.ctype(cy.a.type)})({ci_lit});")
+          init_vars.append(ivc)
+        if has_unseeded:
+          lines.append(f"    if ({has_name}) {{")
+          _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "      ")
+          lines.append("    }")
+        else:
+          _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "    ")
+        for av, iv in zip(f_accs, init_vars, strict=True):
+          lines.append(f"    {av.name} = {iv.name};")
+      res_vars = [f.result, *(cy.result for cy in f.carries)]
+      for rv, av in zip(res_vars, f_accs, strict=True):
+        ct = em.ctype(rv.type)
+        if rv.uid in bcast_uids:
+          lines.append(f"    {rv.name} = ({ct}){av.name};")
+        else:
+          lines.append(f"    const {ct} {rv.name} = ({ct}){av.name};")
+        fold_res_uids.add(rv.uid)
+    _emit_c_decl_locals_simple(em, stage.after, declared_uids | fold_res_uids, lines, "    ")
+    em.block(stage.after, lines, 2)
+    lines.append("  }")
+    for bv in stage.broadcast_vars:
+      if bv.type.name == "bool":
+        lines.append(f"  {bv.name} = (simd_broadcast((int)({bv.name}), 0u) != 0);")
+      else:
+        lines.append(f"  {bv.name} = simd_broadcast({bv.name}, 0u);")
+    written |= {s.buf.uid for s in ir.walk_stmts(stage.after) if isinstance(s, ir.Store)}
+
+  if plan.epilogue is not None:
+    ep = plan.epilogue
+    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+    if len(ep.index) > 1:
+      lines.append("  for (long pk_flat = (long)pk_lane; pk_flat < pk_K; pk_flat += 32L) {")
+      _emit_c_unravel_coords(em, "pk_flat", ep.index, ep.shape, lines, "    ")
+    else:
+      ep_k = ep.index[0]
+      lines.append(f"  for (long {ep_k.name} = (long)pk_lane; {ep_k.name} < pk_K; {ep_k.name} += 32L) {{")
+    _emit_c_decl_locals_simple(em, ep_body, declared_uids | {v.uid for v in ep.index}, lines, "    ")
+    em.block(ep_body, lines, 2)
+    lines.append("  }")
+    written |= {s.buf.uid for s in ir.walk_stmts(ep_body) if isinstance(s, ir.Store)}
+
+  lines.append("}")
+  raw_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in plan.shape]
+  shape_meta = [("c", 1), raw_meta[0]] if len(raw_meta) == 1 else raw_meta
+  tiled_info: dict = {
+    "bm": 1,
+    "bn": 8,
+    "bk": 32,
+    "tm": 1,
+    "tn": 1,
+    "threads": 256,
+    "warp_reduce": True,
+    "shape": shape_meta,
+  }
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": tiled_info},
+  )
+
+
+__all__ = [
+  "CUDA_ATOMIC_CAS_TYPES",
+  "CUDA_ATOMIC_INT_TYPES",
+  "CUDA_ATOMIC_OPS",
+  "canonical_atomic_op",
+  "emit_cuda_atomic_cas_monoid",
+  "emit_cuda_atomic_store",
+  "generate_column_reduce_cuda_kernel_general",
+  "generate_warp_reduce_cuda_kernel_general",
+  "generate_warp_reduce_metal_kernel",
+]

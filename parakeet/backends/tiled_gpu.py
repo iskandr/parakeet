@@ -1622,6 +1622,19 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
   """Neighboring lanes own adjacent outputs. Other lanes partition the fold."""
   plan = loop.column_reduce
   red = plan.reduce
+  if any(
+    f.op not in ("add", "mul")
+    or f.combine
+    or f.carries
+    or f.empty is not None
+    or f.a.type.name not in ("float32", "float64", "int32", "int64")
+    for f in red.folds
+  ):
+    from .monoid_reduce_gpu import generate_column_reduce_cuda_kernel_general
+
+    return generate_column_reduce_cuda_kernel_general(
+      loop, free, em, prelude, column_reduce_geometry, _emit_decl_locals
+    )
   cols, threads = column_reduce_geometry(plan)
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
@@ -1734,6 +1747,20 @@ def generate_warp_reduce_cuda_kernel(
   plan = loop.warp_reduce
   if plan is None or not plan.stages:
     return None
+  if (plan.epilogue is not None and len(plan.epilogue.index) > 1) or any(
+    len(st.reduce.index) > 1
+    or any(
+      f.op not in ("add", "mul", "max", "min")
+      or f.combine
+      or f.carries
+      or f.a.type.name not in ("float32", "float64", "int32", "int64")
+      for f in st.reduce.folds
+    )
+    for st in plan.stages
+  ):
+    from .monoid_reduce_gpu import generate_warp_reduce_cuda_kernel_general
+
+    return generate_warp_reduce_cuda_kernel_general(loop, free, em, prelude, _emit_decl_locals)
 
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
