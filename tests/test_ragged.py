@@ -372,3 +372,208 @@ def test_ragged_and_varlen_attention_on_gpu(backend):
   np.testing.assert_allclose(red_h, np.array([1.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float32), rtol=1e-5, atol=1e-5)
   ref = _ref_varlen_attn(q, k, v, cu, causal=True)
   np.testing.assert_allclose(out_h, ref, rtol=1e-4, atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 6. Ragged / variable-size grouped GEMM (ragged_matmul & grouped_matmul)
+# ---------------------------------------------------------------------------
+
+
+def test_ragged_matmul_exports():
+  from parakeet.ragged import grouped_matmul as rag_grouped_matmul
+  from parakeet.ragged import ragged_matmul as rag_ragged_matmul
+
+  assert pk.ragged_matmul is rag_ragged_matmul is pk.ragged.ragged_matmul is dsl.ragged_matmul
+  assert pk.grouped_matmul is rag_grouped_matmul is pk.ragged.grouped_matmul is dsl.grouped_matmul
+  assert "ragged_matmul" in pk.__all__
+  assert "grouped_matmul" in pk.__all__
+
+
+@pytest.mark.parametrize("weight_rank", [2, 3])
+@pytest.mark.parametrize("bias_mode", [None, "1d", "2d"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.float16])
+def test_ragged_matmul_shared_and_per_group_with_bias(weight_rank, bias_mode, dtype):
+  rng = np.random.default_rng(1520 + weight_rank * 10)
+  offsets = np.array([0, 0, 3, 3, 9, 10, 10], dtype=np.int64)
+  groups, d_in, d_out = len(offsets) - 1, 8, 5
+  x = (rng.integers(-8, 9, size=(int(offsets[-1]), d_in)) / 4).astype(dtype)
+  rag = RaggedArray(x, offsets)
+  if weight_rank == 2:
+    w = (rng.integers(-8, 9, size=(d_in, d_out)) / 4).astype(dtype)
+  else:
+    w = (rng.integers(-8, 9, size=(groups, d_in, d_out)) / 4).astype(dtype)
+  if bias_mode is None:
+    b = None
+  elif bias_mode == "1d":
+    b = (rng.integers(-8, 9, size=(d_out,)) / 4).astype(dtype)
+  else:
+    b = (rng.integers(-8, 9, size=(groups, d_out)) / 4).astype(dtype)
+
+  out = pk.ragged_matmul(rag, w, bias=b)
+  assert isinstance(out, RaggedArray)
+  assert out.values.dtype == np.dtype(dtype)
+  np.testing.assert_array_equal(out.offsets, offsets)
+  tol = 1e-2 if dtype is np.float16 else 1e-5
+  for g in range(groups):
+    wg = w if weight_rank == 2 else w[g]
+    expected = rag[g].astype(np.float64) @ wg.astype(np.float64)
+    if b is not None:
+      expected = expected + (b if bias_mode == "1d" else b[g]).astype(np.float64)
+    np.testing.assert_allclose(out[g].astype(np.float64), expected, rtol=tol, atol=tol)
+
+  # Also check grouped_matmul parity with bias=
+  out_gm = pk.ragged.grouped_matmul(rag, w, bias=b)
+  np.testing.assert_array_equal(out_gm.values, out.values)
+
+
+def test_ragged_matmul_empty_and_validation():
+  # All-empty segments and 0-segment RaggedArray
+  empty_segs = RaggedArray(np.empty((0, 4), dtype=np.float32), np.array([0, 0, 0], dtype=np.int64))
+  w2 = np.ones((4, 3), dtype=np.float32)
+  w3 = np.ones((2, 4, 3), dtype=np.float32)
+  b1 = np.ones((3,), dtype=np.float32)
+  b2 = np.ones((2, 3), dtype=np.float32)
+  for w, b in ((w2, None), (w2, b1), (w2, b2), (w3, None), (w3, b1), (w3, b2)):
+    res = pk.ragged_matmul(empty_segs, w, bias=b)
+    assert res.values.shape == (0, 3)
+    np.testing.assert_array_equal(res.offsets, empty_segs.offsets)
+
+  zero_seg = RaggedArray(np.empty((0, 4), dtype=np.float32), np.array([0], dtype=np.int64))
+  res0 = pk.ragged_matmul(zero_seg, np.ones((0, 4, 3), dtype=np.float32), bias=np.ones((0, 3), dtype=np.float32))
+  assert res0.values.shape == (0, 3)
+
+  # Shape mismatch checks
+  rag = RaggedArray(np.ones((3, 4), dtype=np.float32), np.array([0, 1, 3], dtype=np.int64))
+  with pytest.raises(ValueError, match="inner dimensions"):
+    pk.ragged_matmul(rag, np.ones((5, 3), dtype=np.float32))
+  with pytest.raises(ValueError, match="bias width"):
+    pk.ragged_matmul(rag, w2, bias=np.ones((4,), dtype=np.float32))
+  with pytest.raises(ValueError, match="bias group counts"):
+    pk.ragged_matmul(rag, w3, bias=np.ones((3, 3), dtype=np.float32))
+  with pytest.raises(ValueError, match="bias width"):
+    pk.ragged_matmul(rag, w3, bias=np.ones((2, 4), dtype=np.float32))
+
+
+def test_ragged_matmul_bfloat16():
+  bf16 = pytest.importorskip("ml_dtypes").bfloat16
+  rng = np.random.default_rng(1521)
+  offsets = np.array([0, 0, 4, 4, 11], dtype=np.int64)
+  x = (rng.integers(-16, 17, size=(11, 32)) / 16).astype(bf16)
+  w2 = (rng.integers(-16, 17, size=(32, 7)) / 16).astype(bf16)
+  w3 = (rng.integers(-16, 17, size=(4, 32, 7)) / 16).astype(bf16)
+  b1 = (rng.integers(-16, 17, size=(7,)) / 16).astype(bf16)
+  b2 = (rng.integers(-16, 17, size=(4, 7)) / 16).astype(bf16)
+  rag = RaggedArray(x, offsets)
+
+  out2 = pk.ragged_matmul(rag, w2, bias=b1)
+  assert out2.values.dtype == np.dtype(bf16)
+  ref2 = (x.astype(np.float32) @ w2.astype(np.float32)).astype(bf16).astype(np.float32) + b1.astype(np.float32)
+  np.testing.assert_allclose(out2.values.astype(np.float32), ref2.astype(bf16).astype(np.float32), rtol=1e-2, atol=1e-2)
+
+  out3 = pk.ragged_matmul(rag, w3, bias=b2)
+  assert out3.values.dtype == np.dtype(bf16)
+  for g in range(4):
+    ref_g = (rag[g].astype(np.float32) @ w3[g].astype(np.float32)).astype(bf16).astype(np.float32) + b2[g].astype(
+      np.float32
+    )
+    np.testing.assert_allclose(out3[g].astype(np.float32), ref_g.astype(bf16).astype(np.float32), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("weight_rank", [2, 3])
+@pytest.mark.parametrize("bias_mode", ["1d", "2d"])
+def test_ragged_matmul_vjp_gradients(weight_rank, bias_mode):
+  rng = np.random.default_rng(1522 + weight_rank * 3)
+  offsets = np.array([0, 2, 2, 5, 6], dtype=np.int64)
+  groups, d_in, d_out = len(offsets) - 1, 4, 3
+  vals = rng.standard_normal((int(offsets[-1]), d_in)).astype(np.float64)
+  w = (
+    rng.standard_normal((d_in, d_out)).astype(np.float64)
+    if weight_rank == 2
+    else rng.standard_normal((groups, d_in, d_out)).astype(np.float64)
+  )
+  b = (
+    rng.standard_normal((d_out,)).astype(np.float64)
+    if bias_mode == "1d"
+    else rng.standard_normal((groups, d_out)).astype(np.float64)
+  )
+  cot = rng.standard_normal((int(offsets[-1]), d_out)).astype(np.float64)
+  rag = RaggedArray(vals, offsets)
+
+  def loss(r, weight, bias):
+    return np.sum(pk.ragged_matmul(r, weight, bias=bias).values * cot)
+
+  dr, dw, db = pk.grad(loss, argnum=(0, 1, 2))(rag, w, b)
+  assert isinstance(dr, RaggedArray)
+  np.testing.assert_array_equal(dr.offsets, offsets)
+
+  ref_dx = np.zeros_like(vals)
+  ref_dw = np.zeros_like(w)
+  ref_db = np.zeros_like(b)
+  for g in range(groups):
+    s, e = int(offsets[g]), int(offsets[g + 1])
+    if s == e:
+      continue
+    wg = w if weight_rank == 2 else w[g]
+    ref_dx[s:e] = cot[s:e] @ wg.T
+    if weight_rank == 2:
+      ref_dw += vals[s:e].T @ cot[s:e]
+    else:
+      ref_dw[g] = vals[s:e].T @ cot[s:e]
+    if bias_mode == "1d":
+      ref_db += cot[s:e].sum(axis=0)
+    else:
+      ref_db[g] = cot[s:e].sum(axis=0)
+
+  np.testing.assert_allclose(dr.values, ref_dx, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(dw, ref_dw, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(db, ref_db, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the CUDA simulator requires a POSIX C++ toolchain")
+def test_ragged_matmul_cuda_zero_fallback(tmp_path):
+  import subprocess
+  import sys
+
+  script = tmp_path / "ragged_cuda_check.py"
+  script.write_text(
+    """
+import numpy as np
+import parakeet as pk
+from parakeet import RaggedArray
+
+@pk.jit(backend="cuda")
+def run_shared_bias(rag, w, b):
+  return pk.ragged_matmul(rag, w, bias=b)
+
+@pk.jit(backend="cuda")
+def run_grouped_bias(rag, w, b):
+  return pk.ragged_matmul(rag, w, bias=b)
+
+rng = np.random.default_rng(1523)
+offsets = np.array([0, 0, 4, 4, 12, 16, 16], dtype=np.int64)
+for dt in (np.float32, np.float64, np.float16):
+  x = (rng.integers(-8, 9, size=(16, 16)) / 4).astype(dt)
+  w2 = (rng.integers(-8, 9, size=(16, 16)) / 4).astype(dt)
+  w3 = (rng.integers(-8, 9, size=(6, 16, 16)) / 4).astype(dt)
+  b1 = (rng.integers(-8, 9, size=(16,)) / 4).astype(dt)
+  b2 = (rng.integers(-8, 9, size=(6, 16)) / 4).astype(dt)
+  rag = RaggedArray(x, offsets)
+  with pk.options(device_threshold=1, device_fallback="error", blas=False, tensor_cores=True):
+    out2 = run_shared_bias(rag, w2, b1)
+    out3 = run_grouped_bias(rag, w3, b2)
+    out3_1d = run_grouped_bias(rag, w3, b1)
+    if dt is np.float16:
+      spec = run_shared_bias.specialize(rag, w2, b1)
+      metas = [k.device.extra.get("tiled", {}) for k in spec.module.kernels if k.device]
+      assert any(m.get("dense_gemm") and m.get("gemm_bias") and m.get("gemm_storage") == "float16" for m in metas), metas
+  tol = 1e-2 if dt is np.float16 else 1e-5
+  np.testing.assert_allclose(out2.values.astype(np.float64), x.astype(np.float64) @ w2.astype(np.float64) + b1.astype(np.float64), rtol=tol, atol=tol)
+  for g in range(6):
+    np.testing.assert_allclose(out3[g].astype(np.float64), rag[g].astype(np.float64) @ w3[g].astype(np.float64) + b2[g].astype(np.float64), rtol=tol, atol=tol)
+    np.testing.assert_allclose(out3_1d[g].astype(np.float64), rag[g].astype(np.float64) @ w3[g].astype(np.float64) + b1.astype(np.float64), rtol=tol, atol=tol)
+print("ragged-cuda-ok")
+"""
+  )
+  env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
+  proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+  assert proc.returncode == 0 and "ragged-cuda-ok" in proc.stdout, proc.stdout + proc.stderr

@@ -179,6 +179,10 @@ typedef struct {
   uint8_t gemm_dynamic[3*(PK_MAX_DIMS+1)];
   int64_t gemm_layout[3*(PK_MAX_DIMS+1)];
   int32_t gemm_factors[3*(PK_MAX_DIMS+1)][3];
+  int32_t gemm_has_bias, gemm_bias_buf;
+  uint8_t gemm_bias_dynamic[2];
+  int64_t gemm_bias_layout[2];
+  int32_t gemm_bias_factors[2][3];
   int32_t n_variants;
   void* var_fn[PK_MAX_VARIANTS];
   int32_t var_bm[PK_MAX_VARIANTS];
@@ -475,7 +479,7 @@ static void* pk_pool_blas(pk_pool* pool) {
 /* The optional toolkit shim is compiled against the installed NVIDIA headers. */
 static void* (*pk_lt_create_cb)(size_t);
 static void (*pk_lt_destroy_cb)(void*);
-static int (*pk_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const void*,int,const void*,int,void*,int,int,int,int64_t,int64_t,int64_t);
+static int (*pk_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const void*,int,const void*,int,void*,int,int,int,int64_t,int64_t,int64_t,const void*);
 #define PK_LT_WORKSPACE (32u * 1024u * 1024u)
 
 PK_EXPORT void pk_cu_set_lt(void* create, void* destroy, void* gemm) {
@@ -1886,26 +1890,45 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
     ptr[i] = (void*)(uintptr_t)(buffers[b] + (uint64_t)off * itemsize);
     if ((uintptr_t)ptr[i] & 15) return 0;
   }
+  const void* bias_ptr = NULL;
+  if (kd->gemm_has_bias) {
+    int64_t bl[2];
+    for (int j = 0; j < 2; ++j) {
+      int64_t v = kd->gemm_bias_layout[j];
+      for (int f = 0; f < kd->gemm_bias_dynamic[j]; ++f) {
+        int64_t factor = *(int64_t*)(raw + kd->gemm_bias_factors[j][f]);
+        if (factor < 0 || (factor && v > INT64_MAX/factor)) return 0;
+        v *= factor;
+      }
+      bl[j] = v;
+    }
+    int64_t boff = bl[0], bstride = bl[1];
+    int bb = kd->gemm_bias_buf;
+    if (bb < 0 || bb >= kd->n_bufs || bb == kd->gemm_bufs[2] || bstride != 1 ||
+        boff < 0 || boff >= sizes[bb]/itemsize || n > sizes[bb]/itemsize - boff) return 0;
+    bias_ptr = (const void*)(uintptr_t)(buffers[bb] + (uint64_t)boff * itemsize);
+    if ((uintptr_t)bias_ptr & 15) return 0;
+  }
   if (batch > 1 && !trans[0] && !batch_stride[1] && batch_stride[0] == m*ld[0] &&
       batch_stride[2] == m*ld[2] && m <= INT32_MAX/batch) {
     /* The same right factor applies to every adjacent row across batch axes. */
     m *= batch;
     batch = 1;
   }
-  if (batch == 1 || kd->dense_gemm != 1) {
+  if (batch == 1 || kd->dense_gemm != 1 || bias_ptr != NULL) {
     void* lt = pk_pool_lt(rt->pool);
     if (lt) {
       pk_cu_submit_pending_graph(rt);
       if (pk_lt_gemm_cb(lt, rt->pool->stream, (void*)(uintptr_t)rt->pool->lt_workspace, PK_LT_WORKSPACE,
                         (int)n, (int)m, (int)k, trans[1], trans[0], ptr[1], ld[1], ptr[0], ld[0], ptr[2], ld[2], kd->dense_gemm, (int)batch,
-                        batch_stride[1], batch_stride[0], batch_stride[2])) {
+                        batch_stride[1], batch_stride[0], batch_stride[2], bias_ptr)) {
         rt->lt_calls++;
         rt->vendor_calls++;
         return 1;
       }
     }
   }
-  if (kd->dense_gemm != 1 || (batch > 1 && (!batch_stride[0] || !batch_stride[1]))) return 0;
+  if (bias_ptr != NULL || kd->dense_gemm != 1 || (batch > 1 && (!batch_stride[0] || !batch_stride[1]))) return 0;
   void* h = pk_pool_blas(rt->pool);
   if (!h || (batch > 1 && !pk_blas.strided)) return 0;
   pk_cu_submit_pending_graph(rt);
@@ -2381,6 +2404,11 @@ class PkCuKDesc(ctypes.Structure):
     ("gemm_dynamic", ctypes.c_uint8 * (3 * (MAX_TILED_DIMS + 1))),
     ("gemm_layout", ctypes.c_int64 * (3 * (MAX_TILED_DIMS + 1))),
     ("gemm_factors", (ctypes.c_int32 * 3) * (3 * (MAX_TILED_DIMS + 1))),
+    ("gemm_has_bias", ctypes.c_int32),
+    ("gemm_bias_buf", ctypes.c_int32),
+    ("gemm_bias_dynamic", ctypes.c_uint8 * 2),
+    ("gemm_bias_layout", ctypes.c_int64 * 2),
+    ("gemm_bias_factors", (ctypes.c_int32 * 3) * 2),
     ("n_variants", ctypes.c_int32),
     ("var_fn", ctypes.c_void_p * MAX_VARIANTS),
     ("var_bm", ctypes.c_int32 * MAX_VARIANTS),

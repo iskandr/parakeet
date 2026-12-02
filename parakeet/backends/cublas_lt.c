@@ -13,7 +13,7 @@
 #define PK_LT_CANDIDATES 8
 
 typedef struct {
-  int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch;
+  int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch, has_bias, _pad;
   int64_t sa, sb, sc;
 } pk_lt_shape;
 
@@ -120,7 +120,8 @@ static int set_batch(cublasLtMatrixLayout_t layout, int count, int64_t stride) {
 }
 
 static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stream,
-                          void *workspace, size_t bytes, const void *a, const void *b) {
+                          void *workspace, size_t bytes, const void *a, const void *b,
+                          const void *bias) {
   for (unsigned i = 0; i < pool->used; ++i)
     if (!memcmp(&pool->plans[i].shape, &shape, sizeof(shape))) return &pool->plans[i];
   unsigned slot = pool->used < PK_LT_SLOTS ? pool->used++ : pool->next++ % PK_LT_SLOTS;
@@ -135,8 +136,16 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
   cublasComputeType_t compute = shape.storage == 1 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
   if (cublasLtMatmulDescCreate(&p->operation, compute, CUDA_R_32F) ||
       cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ||
-      cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) ||
-      cublasLtMatrixLayoutCreate(&p->a, type, shape.trans_a ? shape.k : shape.m, shape.trans_a ? shape.m : shape.k, shape.lda) ||
+      cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)))
+    return p;
+  if (shape.has_bias) {
+    cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    if (cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)) ||
+        cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &type, sizeof(type)) ||
+        cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)))
+      return p;
+  }
+  if (cublasLtMatrixLayoutCreate(&p->a, type, shape.trans_a ? shape.k : shape.m, shape.trans_a ? shape.m : shape.k, shape.lda) ||
       cublasLtMatrixLayoutCreate(&p->b, type, shape.trans_b ? shape.n : shape.k, shape.trans_b ? shape.k : shape.n, shape.ldb) ||
       cublasLtMatrixLayoutCreate(&p->c, type, shape.m, shape.n, shape.ldc) ||
       set_batch(p->a, shape.batch, shape.sa) || set_batch(p->b, shape.batch, shape.sb) ||
@@ -153,11 +162,29 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
 PK_EXPORT int pk_lt_gemm(void *state, void *stream, void *workspace, size_t bytes,
                          int m, int n, int k, int ta, int tb, const void *a, int lda,
                          const void *b, int ldb, void *c, int ldc, int storage, int batch,
-                         int64_t sa, int64_t sb, int64_t sc) {
+                         int64_t sa, int64_t sb, int64_t sc, const void *bias) {
   pk_lt_pool *pool = state;
-  pk_lt_shape shape = {m,n,k,ta,tb,lda,ldb,ldc,storage,batch,sa,sb,sc};
-  pk_lt_plan *p = lookup(pool, shape, (cudaStream_t)stream, workspace, bytes, a, b);
+  pk_lt_shape shape;
+  memset(&shape, 0, sizeof(shape));
+  shape.m = m;
+  shape.n = n;
+  shape.k = k;
+  shape.trans_a = ta;
+  shape.trans_b = tb;
+  shape.lda = lda;
+  shape.ldb = ldb;
+  shape.ldc = ldc;
+  shape.storage = storage;
+  shape.batch = batch;
+  shape.has_bias = bias != NULL;
+  shape.sa = sa;
+  shape.sb = sb;
+  shape.sc = sc;
+  pk_lt_plan *p = lookup(pool, shape, (cudaStream_t)stream, workspace, bytes, a, b, bias);
   if (!p->valid) return 0;
+  if (bias != NULL &&
+      cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)))
+    return 0;
   const float alpha = 1.f, beta = 0.f;
   cublasStatus_t rc = cublasLtMatmul(pool->handle, p->operation, &alpha, a, p->a, b, p->b, &beta,
                                     c, p->c, c, p->c, &p->algorithm, workspace, bytes, (cudaStream_t)stream);

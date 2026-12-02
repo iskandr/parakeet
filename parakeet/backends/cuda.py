@@ -1513,6 +1513,17 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
             d.gemm_dynamic[slot] = len(factors)
             for j, name in enumerate(factors):
               d.gemm_factors[slot][j] = getattr(cls, name).offset
+        gemm_bias = tiled_meta.get("gemm_bias")
+        if gemm_bias is not None:
+          bias_buf_idx, bias_terms = gemm_bias
+          d.gemm_has_bias = 1
+          d.gemm_bias_buf = bias_buf_idx
+          for component, (kind, value) in enumerate(bias_terms):
+            scale, factors = (1, (value,)) if kind == "v" else value if kind == "product" else (value, ())
+            d.gemm_bias_layout[component] = scale
+            d.gemm_bias_dynamic[component] = len(factors)
+            for j, name in enumerate(factors):
+              d.gemm_bias_factors[component][j] = getattr(cls, name).offset
       variants = tiled_meta.get("variants", ())
       nv = 0
       for v in variants[:MAX_VARIANTS]:

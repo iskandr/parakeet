@@ -146,30 +146,103 @@ def _grouped_rows(values, offsets, weights):
   return imap(element, (from_rows, width))
 
 
-@libfunction("grouped_matmul")
-def grouped_matmul(el, batch, weights):
-  """Multiply packed variable-height matrices by one shared or one per-group matrix.
+def _grouped_rows_bias1d(values, offsets, weights, bias):
+  from_rows = values.shape[0]
+  width = weights.shape[2]
 
-  Input rows have shape (total_rows, K). Weights have shape (K, N) or
-  (groups, K, N). Empty groups are valid and keep their positions in offsets.
-  """
+  def element(pos):
+    row, col = pos
+    group = np.searchsorted(offsets, row, side="right") - 1
+    return np.dot(values[row], weights[group, :, col]) + bias[col]
+
+  return imap(element, (from_rows, width))
+
+
+def _grouped_rows_bias2d(values, offsets, weights, bias):
+  from_rows = values.shape[0]
+  width = weights.shape[2]
+
+  def element(pos):
+    row, col = pos
+    group = np.searchsorted(offsets, row, side="right") - 1
+    return np.dot(values[row], weights[group, :, col]) + bias[group, col]
+
+  return imap(element, (from_rows, width))
+
+
+def _add_grouped_bias(values, offsets, bias):
+  from_rows = values.shape[0]
+  width = values.shape[1]
+
+  def element(pos):
+    row, col = pos
+    group = np.searchsorted(offsets, row, side="right") - 1
+    return values[row, col] + bias[group, col]
+
+  return imap(element, (from_rows, width))
+
+
+def _grouped_matmul_impl(el, batch, weights, bias, name: str):
   from .numpy_lib import matmul
 
-  r = _require_ragged(el, batch, "grouped_matmul")
-  values = el.as_array(r.values, "grouped_matmul values")
-  weights = el.as_array(weights, "grouped_matmul weights")
+  r = _require_ragged(el, batch, name)
+  values = el.as_array(r.values, f"{name} values")
+  weights = el.as_array(weights, f"{name} weights")
   if values.rank != 2 or weights.rank not in (2, 3):
-    raise el.error(TypeInferenceError, "grouped_matmul needs rank-two values and rank-two or rank-three weights")
+    raise el.error(TypeInferenceError, f"{name} needs rank-two values and rank-two or rank-three weights")
   offsets = check_ragged_offsets(el, r.offsets, values.shape[0])
+  n_groups = isub(offsets.shape[0], ONE)
+  out_cols = weights.shape[1] if weights.rank == 2 else weights.shape[2]
+  if bias is not None:
+    bias = el.as_array(bias, f"{name} bias")
+    if bias.rank not in (1, 2):
+      raise el.error(TypeInferenceError, f"{name} bias must be rank-one or rank-two")
+    if bias.rank == 1:
+      el.check(cmp("eq", bias.shape[0], out_cols), "ValueError", f"{name} bias width differs")
+    else:
+      el.check(cmp("eq", bias.shape[0], n_groups), "ValueError", f"{name} bias group counts differ")
+      el.check(cmp("eq", bias.shape[1], out_cols), "ValueError", f"{name} bias width differs")
   if weights.rank == 2:
+    el.check(cmp("eq", weights.shape[0], values.shape[1]), "ValueError", f"{name} inner dimensions differ")
     result = matmul(el, values, weights)
+    if bias is not None:
+      if bias.rank == 1:
+        result = el.apply_ufunc(prims.add, [result, bias])
+      else:
+        result = el.call(_add_grouped_bias, [result, offsets, bias])
   else:
-    el.check(
-      cmp("eq", weights.shape[0], isub(offsets.shape[0], ONE)), "ValueError", "grouped_matmul group counts differ"
-    )
-    el.check(cmp("eq", weights.shape[1], values.shape[1]), "ValueError", "grouped_matmul inner dimensions differ")
-    result = el.call(_grouped_rows, [values, offsets, weights])
+    el.check(cmp("eq", weights.shape[0], n_groups), "ValueError", f"{name} group counts differ")
+    el.check(cmp("eq", weights.shape[1], values.shape[1]), "ValueError", f"{name} inner dimensions differ")
+    if bias is None:
+      result = el.call(_grouped_rows, [values, offsets, weights])
+    elif bias.rank == 1:
+      result = el.call(_grouped_rows_bias1d, [values, offsets, weights, bias])
+    else:
+      result = el.call(_grouped_rows_bias2d, [values, offsets, weights, bias])
   return RaggedArray(result, offsets)
+
+
+@libfunction("grouped_matmul")
+def grouped_matmul(el, batch, weights, bias=None):
+  """Multiply packed variable-height matrices by one shared or one per-group matrix.
+
+  Input rows have shape ``(total_rows, D)``. Weights have shape ``(D, K)`` or
+  ``(groups, D, K)``. Optional ``bias`` has shape ``(K,)`` or ``(groups, K)``.
+  Empty groups are valid and keep their positions in offsets.
+  """
+  return _grouped_matmul_impl(el, batch, weights, bias, name="grouped_matmul")
+
+
+@libfunction("ragged_matmul")
+def ragged_matmul(el, rag, weight, bias=None):
+  """Ragged grouped GEMM over a :class:`~parakeet.RaggedArray` with zero padding waste.
+
+  When ``weight`` is 2D ``(D, K)``, runs a single dense GEMM ``rag.values @ weight``
+  (plus optional 1D ``(K,)`` or per-group 2D ``(G, K)`` bias). When ``weight`` is
+  3D ``(G, D, K)``, computes each segment ``g``'s ``rag[g] @ weight[g]`` (plus
+  optional ``bias``) in a packed kernel returning ``RaggedArray(out, rag.offsets)``.
+  """
+  return _grouped_matmul_impl(el, rag, weight, bias, name="ragged_matmul")
 
 
 # ---------------------------------------------------------------------------
