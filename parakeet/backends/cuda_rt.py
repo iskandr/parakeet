@@ -2071,7 +2071,8 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
       m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || batch < 1 || batch > INT32_MAX) return 0;
   const int64_t rows[] = {m,k,m}, cols[] = {k,n,n};
   void* ptr[3];
-  const int itemsize = kd->dense_gemm == 1 ? 4 : 2;
+  /* dense_gemm storage codes: 1=float32(TF32), 2=float16, 3=bfloat16, 4=float32_exact. */
+  const int itemsize = (kd->dense_gemm == 1 || kd->dense_gemm == 4) ? 4 : 2;
   int ld[3], trans[3];
   int64_t batch_stride[3] = {0,0,0};
   int rank = kd->n_dims;
@@ -2133,6 +2134,9 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
     m *= batch;
     batch = 1;
   }
+  /* Route f16/bf16/f32_exact (dense_gemm != 1), single-batch, or bias epilogue
+     to cuBLASLt. pk_pool_blas enables CUBLAS_TF32_TENSOR_OP_MATH, so it is
+     strictly reserved for dense_gemm == 1 (TF32) without bias. */
   if (batch == 1 || kd->dense_gemm != 1 || bias_ptr != NULL) {
     void* lt = pk_pool_lt(rt->pool);
     if (lt) {

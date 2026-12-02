@@ -75,7 +75,8 @@ static void choose_algorithm(pk_lt_pool *pool, pk_lt_plan *p, int count,
   enum cudaStreamCaptureStatus capture;
   if (count < 2 || cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
       capture != cudaStreamCaptureStatusNone) return;
-  size_t itemsize = p->shape.storage == 1 ? sizeof(float) : sizeof(uint16_t);
+  /* storage: 1=float32(TF32), 2=float16, 3=bfloat16, 4=float32_exact */
+  size_t itemsize = (p->shape.storage == 1 || p->shape.storage == 4) ? sizeof(float) : sizeof(uint16_t);
   uint64_t elements = (uint64_t)(p->shape.n - 1) * p->shape.ldc + p->shape.m;
   uint64_t capacity = (128u << 20) / itemsize;
   if (elements > capacity) return;
@@ -132,7 +133,8 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
   cublasOperation_t tb = shape.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
   cublasLtMatmulHeuristicResult_t candidates[PK_LT_CANDIDATES];
   int count = 0;
-  cudaDataType_t type = shape.storage == 1 ? CUDA_R_32F : shape.storage == 2 ? CUDA_R_16F : CUDA_R_16BF;
+  /* storage: 1=float32(TF32), 2=float16, 3=bfloat16, 4=float32_exact */
+  cudaDataType_t type = (shape.storage == 1 || shape.storage == 4) ? CUDA_R_32F : shape.storage == 2 ? CUDA_R_16F : CUDA_R_16BF;
   cublasComputeType_t compute = shape.storage == 1 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
   if (cublasLtMatmulDescCreate(&p->operation, compute, CUDA_R_32F) ||
       cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ||

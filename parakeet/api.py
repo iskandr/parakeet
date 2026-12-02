@@ -23,14 +23,56 @@ from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalE
 from .frontend import signature as sig
 from .frontend.arrays import Restart
 from .frontend.elab import Elaborated, Elaborator, ElabState, Options
-from .ndtypes import ScalarType
+from .ndtypes import ScalarType, StaticInt
 from .syntax.ir import ArrayParam, fmt_function
-from .syntax.records import record_type
+from .syntax.records import invalidate_record_cache, record_type
 from .target import TargetProfile
 
 MAX_RESTARTS = 500
 _U64 = 2**64
 _I63 = 2**63
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+_UNBOUND = object()
+_TORCH_STREAM_FNS: tuple | None = None
+
+_IMMUTABLE_EXACT_TYPES = frozenset(
+  (
+    int,
+    float,
+    bool,
+    str,
+    type(None),
+    type(Ellipsis),
+    complex,
+    StaticInt,
+    frozenset,
+    pytypes.ModuleType,
+    pytypes.BuiltinFunctionType,
+    np.ufunc,
+    np.dtype,
+    type,
+  )
+)
+
+
+def _is_immutable_implicit(obj, depth: int = 0) -> bool:
+  """True iff ``obj``'s ``sig.classify`` result and runtime leaves are
+  guaranteed invariant for as long as ``getter() is obj``."""
+  t = type(obj)
+  if t in _IMMUTABLE_EXACT_TYPES:
+    return True
+  if t is pytypes.FunctionType:
+    return obj.__closure__ is None
+  if isinstance(obj, np.generic):
+    return True
+  if getattr(t, "__parakeet_lib_fn__", False):
+    return True
+  if isinstance(obj, jit):
+    return obj.__parakeet_fn__.__closure__ is None
+  if t is tuple and depth < 4:
+    return all(_is_immutable_implicit(x, depth + 1) for x in obj)
+  return False
+
 
 try:
   _byte_bounds = np.lib.array_utils.byte_bounds
@@ -153,6 +195,10 @@ class Specialization:
         if isinstance(p, ArrayParam):
           p.writes = True
     self.plan = module.params_plan
+    self._has_writes = any(entry[-1].writes for entry in self.plan if entry[0] != "s")
+    self._io_type = ctypes.c_int64 * module.n_io
+    self._fo_type = ctypes.c_double * module.n_fo
+    self._eo_type = ctypes.c_int64 * 5
     self.alias_sensitive = False
     self.torch_cuda = False
     self._algebra_source = None
@@ -314,10 +360,14 @@ class Specialization:
 
   def _invoke(self, *prepared):
     if self.torch_cuda:
-      from .torch import torch_stream, torch_stream_active
+      global _TORCH_STREAM_FNS
+      fns = _TORCH_STREAM_FNS
+      if fns is None:
+        from .torch import torch_stream, torch_stream_active
 
-      if not torch_stream_active():
-        with torch_stream():
+        fns = _TORCH_STREAM_FNS = (torch_stream, torch_stream_active)
+      if not fns[1]():
+        with fns[0]():
           return self._launch(*prepared)
     return self._launch(*prepared)
 
@@ -332,9 +382,9 @@ class Specialization:
       # small GPU-eligible loops resident instead of bouncing over PCIe.
       ia_c[4] = 1
       ia_c[10] = 1
-    io = (ctypes.c_int64 * mod.n_io)()
-    fo = (ctypes.c_double * mod.n_fo)()
-    eo = (ctypes.c_int64 * 5)()
+    io = self._io_type()
+    fo = self._fo_type()
+    eo = self._eo_type()
     token = backend.begin_call(self, arrays, pinned)
     decoded = None
     try:
@@ -746,9 +796,20 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     self._signature: inspect.Signature | None = None
     self._simple: tuple | None = None
     self._variant_cache: tuple | None = None
+    self._closure_cells = fn.__closure__
+    self._closure_cache: tuple | None = None
+    self._mru: tuple | None = None
     code = fn.__code__
+    self._code = code
     simple = not (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)) and not code.co_kwonlyargcount
     self._names = code.co_varnames[: code.co_argcount] if simple else None
+    varargs_simple = (
+      bool(code.co_flags & inspect.CO_VARARGS)
+      and not (code.co_flags & inspect.CO_VARKEYWORDS)
+      and not code.co_kwonlyargcount
+    )
+    self._varargs_n = code.co_argcount if varargs_simple else -1
+    self._varargs_names = code.co_varnames[: code.co_argcount + 1] if varargs_simple else None
 
   def __repr__(self) -> str:
     return f"<parakeet.jit {self.fn.__module__}.{self.fn.__qualname__}>"
@@ -767,6 +828,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     names = self._names
     if names is not None and not kwargs and len(args) == len(names):
       return names, list(args)
+    vnames = self._varargs_names
+    if vnames is not None and not kwargs and len(args) >= self._varargs_n:
+      n = self._varargs_n
+      return (vnames, [args]) if n == 0 else (vnames, [*args[:n], args[n:]])
     if self._signature is None:
       self._signature = inspect.signature(self.fn)
     try:
@@ -802,8 +867,217 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
   # ---- calling -------------------------------------------------------------------
 
+  def _check_mru(self, mru: tuple, args: tuple, backend_name: str | None) -> tuple | None:
+    (
+      cfg_gen,
+      eff_backend_name,
+      table,
+      spec,
+      arg_checks,
+      closure_checks,
+      implicit_checks,
+      arg_pass_mask,
+      tail_passed,
+      all_leaves_tail,
+      check_alias,
+      disjoint_req,
+      order_guards,
+    ) = mru
+    if config.__dict__.get("_gen", 0) != cfg_gen:
+      return None
+    if (backend_name or self.backend or config.backend) != eff_backend_name:
+      return None
+    if _tables.get(self._code) is not table:
+      return None
+    if len(args) != len(arg_checks):
+      return None
+    for arg, chk in zip(args, arg_checks):
+      (
+        is_array,
+        is_da,
+        exp_type,
+        exp_dtype,
+        layout_kind,
+        exp_ndim,
+        exp_unit_dims,
+        static_dims,
+        dguards,
+        static_val,
+      ) = chk
+      if type(arg) is not exp_type:
+        return None
+      if is_array:
+        arr = arg._host if is_da else arg
+        if arr.dtype != exp_dtype:
+          return None
+        flags = arr.flags
+        if not is_da and not flags.aligned:
+          return None
+        if layout_kind == 0:
+          if not flags.c_contiguous:
+            return None
+        else:
+          if flags.c_contiguous or not flags.f_contiguous:
+            return None
+          if not is_da:
+            itemsize = exp_dtype.itemsize
+            for s in arr.strides:
+              if s % itemsize:
+                return None
+        shape = arr.shape
+        if len(shape) != exp_ndim:
+          return None
+        if exp_unit_dims is None:
+          if 1 in shape:
+            return None
+        elif tuple(d == 1 for d in shape) != exp_unit_dims:
+          return None
+        if static_dims:
+          for ax, dim_val in static_dims:
+            if shape[ax] != dim_val:
+              return None
+        if dguards:
+          for ax, req in dguards:
+            if not req.matches(int(shape[ax])):
+              return None
+      else:
+        if exp_type is int and not (_INT64_MIN <= arg <= _INT64_MAX):
+          return None
+        if static_val is not _UNBOUND and arg != static_val:
+          return None
+    if closure_checks:
+      for cell, expected in closure_checks:
+        try:
+          val = cell.cell_contents
+        except ValueError:
+          val = _UNBOUND
+        if val is not expected:
+          return None
+    if implicit_checks:
+      try:
+        for getter, expected in implicit_checks:
+          if getter() is not expected:
+            return None
+      except Exception:  # noqa: BLE001
+        return None
+    if check_alias or order_guards:
+      all_leaves = [*args, *all_leaves_tail] if all_leaves_tail else list(args)
+      if check_alias and disjoint_req != _disjoint_arrays(all_leaves):
+        return None
+      if order_guards and any(not g.matches(all_leaves) for g in order_guards):
+        return None
+    if arg_pass_mask is None:
+      passed = [*args, *tail_passed] if tail_passed else list(args)
+    else:
+      passed = [a for a, keep in zip(args, arg_pass_mask) if keep]
+      if tail_passed:
+        passed.extend(tail_passed)
+    return spec, passed, ()
+
+  def _install_mru(
+    self,
+    cfg_gen: int,
+    eff_backend_name: str,
+    table: _Table,
+    spec: Specialization,
+    args: tuple,
+    leaves: list,
+    passed: list,
+    static: frozenset[int],
+  ) -> None:
+    if not ((self._names is not None and len(args) == len(self._names)) or self._varargs_n == 0):
+      return
+    cells = self._closure_cells
+    if cells is None:
+      closure_checks = ()
+    else:
+      cc = self._closure_cache
+      if cc is None:
+        return
+      closure_checks = tuple(zip(cells, cc[0], strict=True))
+    implicit_checks_list = []
+    for imp in spec.implicits:
+      fast = imp._fast
+      if fast is None:
+        return
+      implicit_checks_list.append((imp.getter, fast[0]))
+    if any(leaf_idx >= len(args) for leaf_idx, _, _ in spec.dim_guards):
+      return
+    arg_checks = []
+    pass_flags = []
+    has_dropped_scalar = False
+    for i, arg in enumerate(args):
+      t = type(arg)
+      if t is np.ndarray or getattr(t, "__parakeet_device_array__", False):
+        is_da = t is not np.ndarray
+        arr = arg._host if is_da else arg
+        dt = arr.dtype
+        if dt not in sig._DTYPE_TO_ELT:
+          return
+        flags = arr.flags
+        if not is_da and not flags.aligned:
+          return
+        if flags.c_contiguous:
+          layout_kind = 0
+        elif flags.f_contiguous:
+          layout_kind = 1
+        else:
+          return
+        shape = arr.shape
+        ndim = len(shape)
+        unit_dims = None if (1 not in shape) else tuple(d == 1 for d in shape)
+        static_dims = tuple((ax, shape[ax]) for ax in range(ndim) if (i, ax) in static)
+        dguards = tuple((ax, req) for leaf_idx, ax, req in spec.dim_guards if leaf_idx == i)
+        arg_checks.append((True, is_da, t, dt, layout_kind, ndim, unit_dims, static_dims, dguards, _UNBOUND))
+        pass_flags.append(True)
+      elif t in (int, float, bool):
+        is_static = i in static
+        arg_checks.append((False, False, t, None, 0, 0, None, (), (), arg if is_static else _UNBOUND))
+        pass_flags.append(not is_static)
+        if is_static:
+          has_dropped_scalar = True
+      else:
+        return
+    n_arg_passed = sum(pass_flags) if has_dropped_scalar else len(args)
+    self._mru = (
+      cfg_gen,
+      eff_backend_name,
+      table,
+      spec,
+      tuple(arg_checks),
+      closure_checks,
+      tuple(implicit_checks_list),
+      tuple(pass_flags) if has_dropped_scalar else None,
+      tuple(passed[n_arg_passed:]),
+      tuple(leaves[len(args) :]),
+      spec.alias_sensitive,
+      bool(spec.function.disjoint_params),
+      tuple(spec.function.order_guards),
+    )
+
   def __call__(self, *args, **kwargs):
-    backend_name = kwargs.pop("_backend", None) if kwargs else None
+    if not kwargs:
+      backend_name = self.backend or config.backend
+      if config.vram_budget_bytes <= 0:
+        mru = self._mru
+        if mru is not None:
+          hit = self._check_mru(mru, args, backend_name)
+          if hit is not None:
+            return hit[0]._run(hit[1])
+      if backend_name == "python" or normalize_backend(backend_name) == "python":
+        return self.fn(*args)
+      if config.vram_budget_bytes > 0:
+        from .transforms.memory_budget import run_with_vram_budget
+
+        return run_with_vram_budget(self, args, backend_name)
+      spec, leaves, fixups = self._prepare(args, {}, backend_name)
+      result = spec._run(leaves)
+      if fixups:
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+      return result
+    backend_name = kwargs.pop("_backend", None)
     backend_name = backend_name or self.backend or config.backend
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
@@ -813,26 +1087,77 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       return run_with_vram_budget(self, args, backend_name)
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
     result = spec._run(leaves)
-    for original, converted in fixups:
-      if original.flags.writeable:
-        np.copyto(original, converted, casting="unsafe")
+    if fixups:
+      for original, converted in fixups:
+        if original.flags.writeable:
+          np.copyto(original, converted, casting="unsafe")
     return result
 
   def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None, *, bound_varying=None):
+    if not kwargs and bound_varying is None:
+      mru = self._mru
+      if mru is not None:
+        hit = self._check_mru(mru, args, backend_name)
+        if hit is not None:
+          return hit
     names, values = self._bind(args, kwargs)
     leaves: list = []
     fixups: list = []
     try:
       arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
-      fn_key = sig.classify(self.fn, leaves, fixups)
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
-    cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
-    code = self.fn.__code__
+    cells = self._closure_cells
+    if cells is None:
+      cell_keys = ()
+    else:
+      cc = self._closure_cache
+      if cc is not None:
+        c_objs, c_keys, c_leaves = cc
+        ok = True
+        for cell, expected in zip(cells, c_objs):
+          try:
+            val = cell.cell_contents
+          except ValueError:
+            val = _UNBOUND
+          if val is not expected:
+            ok = False
+            break
+        if ok:
+          cell_keys = c_keys
+          if c_leaves:
+            leaves.extend(c_leaves)
+        else:
+          cc = None
+      if cc is None:
+        fn_leaf_start = len(leaves)
+        fn_fixup_start = len(fixups)
+        try:
+          fn_key = sig.classify(self.fn, leaves, fixups)
+        except sig.Unsupported as e:
+          raise TypeError(f"{self.fn.__name__}(): {e}") from None
+        cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+        if len(fixups) == fn_fixup_start and isinstance(fn_key[3], tuple):
+          cur_objs = []
+          all_imm = True
+          for cell in cells:
+            try:
+              val = cell.cell_contents
+            except ValueError:
+              val = _UNBOUND
+            else:
+              if not _is_immutable_implicit(val):
+                all_imm = False
+                break
+            cur_objs.append(val)
+          if all_imm:
+            self._closure_cache = (tuple(cur_objs), cell_keys, tuple(leaves[fn_leaf_start:]))
+    code = self._code
     table = _tables.get(code)
     if table is None:
       table = _tables.setdefault(code, _Table())
-    backend = _backend_for_leaves(backend_name or self.backend or config.backend, leaves)
+    eff_backend_name = backend_name or self.backend or config.backend
+    backend = _backend_for_leaves(eff_backend_name, leaves)
     torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in leaves if isinstance(v, DeviceArray))
     cfg_gen = config.__dict__.get("_gen", 0)
     vkey = (cfg_gen, backend, names, torch_cuda)
@@ -877,6 +1202,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       for spec in candidates:
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
+          if not kwargs and bound_varying is None and not fixups:
+            self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
           return spec, passed, fixups
     with _compile_lock:
       # another thread may have compiled this specialization while we waited
@@ -885,13 +1212,18 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       for spec in table.specs.get(full_key, ()):
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
+          if not kwargs and bound_varying is None and not fixups:
+            self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
           return spec, passed, fixups
       if options is None:
         options = self._build_options(backend)
       spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static)
+      static = table.static.get(type_key, static)
     passed = self._match(spec, leaves, fixups)
     if passed is None:
       raise InternalError(f"freshly compiled specialization of {self.fn.__name__} does not match its arguments")
+    if not kwargs and bound_varying is None and not fixups:
+      self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
     return spec, passed, fixups
 
   @staticmethod
@@ -917,15 +1249,27 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     for imp in spec.implicits:
       try:
         obj = imp.getter()
-        lv: list = []
-        k = sig.classify(obj, lv, fixups)
       except Exception:  # noqa: BLE001 - a vanished global is just a failed guard
+        return None
+      fast = imp._fast
+      if fast is not None and obj is fast[0]:
+        if fast[1]:
+          passed.extend(fast[1])
+        continue
+      try:
+        lv: list = []
+        fixup_n = len(fixups)
+        k = sig.classify(obj, lv, fixups)
+      except Exception:  # noqa: BLE001
         return None
       if imp.static:
         k = sig.with_static_leaves(k, lv, imp.static)
       if k != imp.type_key:
         return None
+      out_start = len(passed)
       _passed_leaves(k, lv, [0], passed)
+      if len(fixups) == fixup_n and _is_immutable_implicit(obj):
+        imp._fast = (obj, tuple(passed[out_start:]))
     return passed
 
   def _elaborate(self, names, arg_keys, cell_keys, leaves, options, state):
@@ -1242,6 +1586,7 @@ def record(cls):
   framework namespaces.
   """
   cls.__parakeet_record__ = True
+  invalidate_record_cache(cls)
   return cls
 
 

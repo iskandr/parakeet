@@ -81,7 +81,7 @@ def _match_gemm_epilogue(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[i
   return False, None
 
 
-def attach_low_precision_gemm(kernel):
+def attach_low_precision_gemm(kernel, *, tensor_cores: bool = False):
   """Describe a direct half-storage (or bias-epilogue) contraction with a float32 accumulator."""
   from ..ndtypes import Float32
   from ..transforms.contraction_layout import match_matrix_unit_plan
@@ -153,7 +153,7 @@ def attach_low_precision_gemm(kernel):
   if any(layout is None for layout in layouts):
     return
   meta["dense_gemm"] = ([kernel.bufs.index(v) for v in (*operands, output.buf)], layouts)
-  meta["gemm_storage"] = dtype.name
+  meta["gemm_storage"] = ("float32" if tensor_cores else "float32_exact") if dtype == Float32 else dtype.name
   meta["gemm_k"] = ("c", int(k.value)) if isinstance(k, ir.Const) else ("v", k.name)
   if bias_desc is not None:
     meta["gemm_bias"] = bias_desc

@@ -13,15 +13,26 @@ import functools
 import mmap
 import threading
 import types as pytypes
+import weakref
 from typing import Any
 
 import numpy as np
 
 from ..ndtypes import (
+  Bool,
+  Float16,
   Float32,
   Float64,
+  Int8,
+  Int16,
+  Int32,
+  Int64,
   ScalarType,
   StaticInt,
+  UInt8,
+  UInt16,
+  UInt32,
+  UInt64,
   WeakBool,
   WeakFloat,
   WeakInt,
@@ -134,6 +145,118 @@ def _convert_array(arr: np.ndarray) -> np.ndarray:
 
 _C_ORDERS = tuple(tuple(range(r)) for r in range(16))
 _F_ORDERS = tuple(tuple(range(r - 1, -1, -1)) for r in range(16))
+_C_LAYOUTS = tuple(("P", o) for o in _C_ORDERS)
+_F_LAYOUTS = tuple(("P", o) for o in _F_ORDERS)
+_ALL_FALSE = tuple((False,) * r for r in range(16))
+
+# Native NumPy dtype -> (ScalarType, itemsize). Only native, non-structured
+# scalar dtypes are stored here (NumPy dtype equality/hash distinguishes
+# byteorder, so non-native dtypes miss and fall back to conversion).
+_DTYPE_TO_ELT: dict[np.dtype, tuple[ScalarType, int]] = {
+  np.dtype(np.bool_): (Bool, 1),
+  np.dtype(np.int8): (Int8, 1),
+  np.dtype(np.int16): (Int16, 2),
+  np.dtype(np.int32): (Int32, 4),
+  np.dtype(np.int64): (Int64, 8),
+  np.dtype(np.uint8): (UInt8, 1),
+  np.dtype(np.uint16): (UInt16, 2),
+  np.dtype(np.uint32): (UInt32, 4),
+  np.dtype(np.uint64): (UInt64, 8),
+  np.dtype(np.float16): (Float16, 2),
+  np.dtype(np.float32): (Float32, 4),
+  np.dtype(np.float64): (Float64, 8),
+}
+
+
+def _lookup_dtype_elt(dt: np.dtype) -> ScalarType | None:
+  info = _DTYPE_TO_ELT.get(dt)
+  if info is not None:
+    return info[0]
+  if is_supported_dtype(dt):
+    elt = from_dtype(dt)
+    _DTYPE_TO_ELT[dt] = (elt, dt.itemsize)
+    return elt
+  return None
+
+
+_ADAPTER_CACHE: dict[int, tuple[weakref.ref, Any]] = {}
+
+
+def _resolve_adapter(t: type):
+  for base in t.__mro__:
+    family = base.__module__.partition(".")[0]
+    if (family == "ase" and base.__name__ == "Atoms") or (
+      family == "biotite" and base.__name__ in ("AtomArray", "AtomArrayStack")
+    ):
+      from ..atomistic import from_atoms
+
+      return from_atoms
+    if family == "rdkit" and base.__name__ in ("Mol", "ExplicitBitVect"):
+      from ..atomistic import from_fingerprint, from_molecules
+
+      return from_molecules if base.__name__ == "Mol" else from_fingerprint
+    if family == "awkward" and base.__name__ == "Array":
+      from ..sequence_inputs import from_awkward
+
+      return from_awkward
+    if family == "biotite" and base.__name__ == "Alignment" and base.__module__.startswith("biotite.sequence.align"):
+      from ..sequence_inputs import from_sequence_alignment
+
+      return from_sequence_alignment
+    if family == "torch_geometric" and base.__name__ == "Data":
+      from ..atomistic import from_graph
+
+      return from_graph
+  # Biotite stores integer alphabet indices. Keep the original symbol order in
+  # the key before generic record and NumPy protocols can erase the encoding.
+  if any(
+    base.__name__ == "Sequence" and base.__module__.split(".")[:2] == ["biotite", "sequence"] for base in t.__mro__
+  ):
+    from ..encoded import from_biotite_sequence
+
+    return from_biotite_sequence
+  if any(
+    base.__module__.startswith("scipy.sparse.") and base.__name__ in ("spmatrix", "sparray") for base in t.__mro__
+  ):
+    from ..sparse import from_scipy
+
+    return from_scipy
+  if any(base.__module__.partition(".")[0] == "anndata" and base.__name__ == "AnnData" for base in t.__mro__):
+    from ..sparse import from_anndata
+
+    return from_anndata
+  if any(base.__module__.startswith("xarray.") and base.__name__ in ("DataArray", "Dataset") for base in t.__mro__):
+    from ..xarray import from_xarray
+
+    return from_xarray
+  if any(base.__name__ == "Module" and base.__module__ == "torch.nn.modules.module" for base in t.__mro__):
+    from ..torch_modules import from_module
+
+    return from_module
+  if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
+    from ..torch import from_torch
+
+    return from_torch
+  return None
+
+
+def _adapter_for_type(t: type):
+  cid = id(t)
+  entry = _ADAPTER_CACHE.get(cid)
+  if entry is not None and entry[0]() is t:
+    return entry[1]
+  adapter = _resolve_adapter(t)
+
+  def _cleanup(ref, _cid=cid):
+    cur = _ADAPTER_CACHE.get(_cid)
+    if cur is not None and cur[0] is ref:
+      _ADAPTER_CACHE.pop(_cid, None)
+
+  try:
+    _ADAPTER_CACHE[cid] = (weakref.ref(t, _cleanup), adapter)
+  except TypeError:
+    pass
+  return adapter
 
 
 def classify_layout(arr: np.ndarray) -> tuple:
@@ -148,10 +271,11 @@ def classify_layout(arr: np.ndarray) -> tuple:
   - ``("S",)``: general discontiguous layout; all strides passed at runtime.
   """
   ndim = arr.ndim
-  if arr.flags.c_contiguous:
-    return ("P", _C_ORDERS[ndim] if ndim < 16 else tuple(range(ndim)))
-  if arr.flags.f_contiguous:
-    return ("P", _F_ORDERS[ndim] if ndim < 16 else tuple(range(ndim - 1, -1, -1)))
+  flags = arr.flags
+  if flags.c_contiguous:
+    return _C_LAYOUTS[ndim] if ndim < 16 else ("P", tuple(range(ndim)))
+  if flags.f_contiguous:
+    return _F_LAYOUTS[ndim] if ndim < 16 else ("P", tuple(range(ndim - 1, -1, -1)))
 
   shape = arr.shape
   strides = arr.strides
@@ -202,6 +326,33 @@ def describe_layout(layout, rank: int) -> str:
   return ", strided"
 
 
+def _classify_function(value: pytypes.FunctionType, leaves: list, fixups: list | None) -> Key:
+  if value in STAGED:
+    return ("o", Ref(value))
+  code = value.__code__
+  cells = value.__closure__
+  if not cells:
+    return ("fn", code, id(value.__globals__), Ref(value))
+  if code not in CODE_FUNCTIONS:
+    CODE_FUNCTIONS[code] = value
+  active = _active.__dict__.setdefault("functions", set())
+  if id(value) in active:  # a closure that (indirectly) refers to itself
+    return ("fn", code, id(value.__globals__), Ref(value))
+  active.add(id(value))
+  try:
+    cell_keys = []
+    for name, cell in zip(code.co_freevars, cells):
+      try:
+        contents = cell.cell_contents
+      except ValueError:
+        cell_keys.append((name, ("unbound",)))
+        continue
+      cell_keys.append((name, classify(contents, leaves, fixups)))
+  finally:
+    active.discard(id(value))
+  return ("fn", code, id(value.__globals__), tuple(cell_keys))
+
+
 def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   """Return the type key of ``value`` and append its runtime leaves to ``leaves``.
 
@@ -210,26 +361,46 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   mutations back.
   """
   t = type(value)
-  if getattr(t, "__parakeet_device_array__", False):
-    host = value._host
-    elt = from_dtype(host.dtype) if is_supported_dtype(host.dtype) else None
-    if elt is None:
-      return classify(value.numpy(), leaves, fixups)
-    leaves.append(value)
-    shape = host.shape
-    return (
-      "a",
-      elt,
-      len(shape),
-      classify_layout(host),
-      tuple([d == 1 for d in shape]),
-    )
   if t is np.ndarray:
-    if value.dtype.names is not None:
-      rec = StructuredRecord(value.dtype, value.dtype.names, value.ndim)
+    dt = value.dtype
+    info = _DTYPE_TO_ELT.get(dt)
+    if info is not None:
+      elt, itemsize = info
+      flags = value.flags
+      if flags.aligned:
+        if flags.c_contiguous:
+          leaves.append(value)
+          shape = value.shape
+          ndim = len(shape)
+          return (
+            "a",
+            elt,
+            ndim,
+            _C_LAYOUTS[ndim] if ndim < 16 else ("P", tuple(range(ndim))),
+            _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
+          )
+        for s in value.strides:
+          if s % itemsize:
+            # e.g. a field of a structured array: copy into a regular layout
+            converted = np.ascontiguousarray(value)
+            if fixups is not None:
+              fixups.append((value, converted))
+            value = converted
+            break
+        leaves.append(value)
+        shape = value.shape
+        ndim = len(shape)
+        return (
+          "a",
+          elt,
+          ndim,
+          classify_layout(value),
+          _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
+        )
+    if dt.names is not None:
+      rec = StructuredRecord(dt, dt.names, value.ndim)
       return ("rec", rec, classify(rec.values(value), leaves, fixups))
-    if value.dtype.kind == "c":
-      dt = value.dtype
+    if dt.kind == "c":
       if dt.name not in ("complex64", "complex128") or not dt.isnative or not value.flags.aligned:
         target_dt = np.dtype(np.complex64) if dt.itemsize <= 8 else np.dtype(np.complex128)
         converted = np.ascontiguousarray(value, dtype=target_dt)
@@ -239,13 +410,13 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
         dt = target_dt
       rec = ComplexArrayRecord(dt, value.ndim)
       return ("rec", rec, classify(rec.values(value), leaves, fixups))
-    elt = from_dtype(value.dtype) if is_supported_dtype(value.dtype) else None
-    if elt is None or not value.flags.aligned or not value.dtype.isnative:
+    elt = _lookup_dtype_elt(dt)
+    if elt is None or not value.flags.aligned or not dt.isnative:
       converted = _convert_array(value)
       if fixups is not None:
         fixups.append((value, converted))
       value = converted
-      elt = from_dtype(value.dtype)
+      elt = _lookup_dtype_elt(value.dtype)
     if not value.flags.c_contiguous:
       itemsize = value.itemsize
       for s in value.strides:
@@ -258,23 +429,33 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
           break
     leaves.append(value)
     shape = value.shape
+    ndim = len(shape)
     return (
       "a",
       elt,
-      len(shape),
+      ndim,
       classify_layout(value),
-      tuple([d == 1 for d in shape]),
+      _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
+    )
+  if getattr(t, "__parakeet_device_array__", False):
+    host = value._host
+    info = _DTYPE_TO_ELT.get(host.dtype)
+    elt = info[0] if info is not None else _lookup_dtype_elt(host.dtype)
+    if elt is None:
+      return classify(value.numpy(), leaves, fixups)
+    leaves.append(value)
+    shape = host.shape
+    ndim = len(shape)
+    return (
+      "a",
+      elt,
+      ndim,
+      _C_LAYOUTS[ndim] if (ndim < 16 and host.flags.c_contiguous) else classify_layout(host),
+      _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
     )
   if t is float:
     leaves.append(value)
     return _WEAK_FLOAT
-  if t is complex:
-    rec = ComplexScalarRecord(np.dtype(np.complex128), python_complex=True)
-    return ("rec", rec, classify((float(value.real), float(value.imag)), leaves, fixups))
-  if t is StaticInt:
-    if not _INT64_MIN <= value <= _INT64_MAX:
-      raise Unsupported(f"static integer {value} does not fit in 64 bits")
-    return ("literal_int", int(value))
   if t is int:
     if not _INT64_MIN <= value <= _INT64_MAX:
       raise Unsupported(f"integer {value} does not fit in 64 bits")
@@ -283,6 +464,34 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   if t is bool:
     leaves.append(value)
     return _WEAK_BOOL
+  if value is None:
+    return _NONE_KEY
+  if t is tuple:
+    return ("t", *[classify(v, leaves, fixups) for v in value])
+  if t is str:
+    return ("str", value)
+  if t is pytypes.FunctionType:
+    if hasattr(value, "__parakeet_fn__"):
+      return classify(value.__parakeet_fn__, leaves, fixups)
+    return _classify_function(value, leaves, fixups)
+  if t is pytypes.ModuleType or t is pytypes.BuiltinFunctionType or t is np.ufunc:
+    if hasattr(value, "__parakeet_fn__"):
+      return classify(value.__parakeet_fn__, leaves, fixups)
+    return ("o", Ref(value))
+  if t is type:
+    tv = type_value(value)
+    if tv is not None:
+      return ("ty", tv)
+    if hasattr(value, "__parakeet_fn__"):
+      return classify(value.__parakeet_fn__, leaves, fixups)
+    return ("o", Ref(value))
+  if t is complex:
+    rec = ComplexScalarRecord(np.dtype(np.complex128), python_complex=True)
+    return ("rec", rec, classify((float(value.real), float(value.imag)), leaves, fixups))
+  if t is StaticInt:
+    if not _INT64_MIN <= value <= _INT64_MAX:
+      raise Unsupported(f"static integer {value} does not fit in 64 bits")
+    return ("literal_int", int(value))
   if isinstance(value, int):  # covers IntEnum / IntFlag as well as int subclasses
     iv = int(value)
     if not _INT64_MIN <= iv <= _INT64_MAX:
@@ -298,10 +507,6 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     if arr.dtype.kind not in "biuf" and arr.dtype.names is None:
       arr = np.frombuffer(mv, dtype=np.uint8)
     return classify(arr, leaves, fixups)
-  if t is tuple:
-    return ("t", *[classify(v, leaves, fixups) for v in value])
-  if value is None:
-    return _NONE_KEY
   if (t.__name__ == "Tensor" and t.__module__ == "torch") or (
     t.__name__ == "Parameter" and t.__module__ == "torch.nn.parameter"
   ):
@@ -313,20 +518,24 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
 
     return classify(timestamp(value), leaves, fixups)
   if isinstance(value, np.generic):
+    dt = value.dtype
+    info = _DTYPE_TO_ELT.get(dt)
+    if info is not None:
+      leaves.append(value)
+      return ("s", info[0])
     if isinstance(value, np.complexfloating):
-      dt = np.dtype(np.complex64) if value.dtype.itemsize <= 8 else np.dtype(np.complex128)
-      rec = ComplexScalarRecord(dt, python_complex=False)
+      cdt = np.dtype(np.complex64) if dt.itemsize <= 8 else np.dtype(np.complex128)
+      rec = ComplexScalarRecord(cdt, python_complex=False)
       return ("rec", rec, classify(rec.values(value), leaves, fixups))
-    if not is_supported_dtype(value.dtype):
+    elt = _lookup_dtype_elt(dt)
+    if elt is None:
       raise Unsupported(f"scalars of type {type(value).__name__} are not supported")
     leaves.append(value)
-    return ("s", from_dtype(value.dtype))
+    return ("s", elt)
   if isinstance(value, np.ndarray):
     if isinstance(value, np.ma.MaskedArray):
       raise Unsupported("masked arrays are not supported; pass .data and .mask separately")
     return classify(np.asarray(value), leaves, fixups)
-  if t is str:
-    return ("str", value)
   if t is list:
     if value and type(value[0]).__module__.startswith("biotite.sequence"):
       from ..sequence_inputs import from_sequence_rows
@@ -356,64 +565,9 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     if arr.size == 0 and arr.dtype == np.float64 and arr.ndim == 1:
       arr = np.empty(0, dtype=np.float64)
     return classify(arr, leaves, fixups)
-  adapter = None
-  for base in t.__mro__:
-    family = base.__module__.partition(".")[0]
-    if (family == "ase" and base.__name__ == "Atoms") or (
-      family == "biotite" and base.__name__ in ("AtomArray", "AtomArrayStack")
-    ):
-      from ..atomistic import from_atoms as adapter
-
-      break
-    if family == "rdkit" and base.__name__ in ("Mol", "ExplicitBitVect"):
-      from ..atomistic import from_fingerprint, from_molecules
-
-      adapter = from_molecules if base.__name__ == "Mol" else from_fingerprint
-      break
-    if family == "awkward" and base.__name__ == "Array":
-      from ..sequence_inputs import from_awkward as adapter
-
-      break
-    if family == "biotite" and base.__name__ == "Alignment" and base.__module__.startswith("biotite.sequence.align"):
-      from ..sequence_inputs import from_sequence_alignment as adapter
-
-      break
-    if family == "torch_geometric" and base.__name__ == "Data":
-      from ..atomistic import from_graph as adapter
-
-      break
+  adapter = _adapter_for_type(t)
   if adapter is not None:
     return classify(adapter(value), leaves, fixups)
-  # Biotite stores integer alphabet indices. Keep the original symbol order in
-  # the key before generic record and NumPy protocols can erase the encoding.
-  if any(
-    base.__name__ == "Sequence" and base.__module__.split(".")[:2] == ["biotite", "sequence"] for base in t.__mro__
-  ):
-    from ..encoded import from_biotite_sequence
-
-    return classify(from_biotite_sequence(value), leaves, fixups)
-  if any(
-    base.__module__.startswith("scipy.sparse.") and base.__name__ in ("spmatrix", "sparray") for base in t.__mro__
-  ):
-    from ..sparse import from_scipy
-
-    return classify(from_scipy(value), leaves, fixups)
-  if any(base.__module__.partition(".")[0] == "anndata" and base.__name__ == "AnnData" for base in t.__mro__):
-    from ..sparse import from_anndata
-
-    return classify(from_anndata(value), leaves, fixups)
-  if any(base.__module__.startswith("xarray.") and base.__name__ in ("DataArray", "Dataset") for base in t.__mro__):
-    from ..xarray import from_xarray
-
-    return classify(from_xarray(value), leaves, fixups)
-  if any(base.__name__ == "Module" and base.__module__ == "torch.nn.modules.module" for base in t.__mro__):
-    from ..torch_modules import from_module
-
-    return classify(from_module(value), leaves, fixups)
-  if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
-    from ..torch import from_torch
-
-    return classify(from_torch(value), leaves, fixups)
   if record := record_type(value):
     active_recs = _active.__dict__.setdefault("records", set())
     oid = id(value)
@@ -452,31 +606,6 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return ("ty", tv)
   if hasattr(value, "__parakeet_fn__"):  # a @jit wrapper: use the wrapped function
     return classify(value.__parakeet_fn__, leaves, fixups)
-  if t is pytypes.FunctionType:
-    if value in STAGED:
-      return ("o", Ref(value))
-    code = value.__code__
-    cells = value.__closure__
-    if not cells:
-      return ("fn", code, id(value.__globals__), Ref(value))
-    if code not in CODE_FUNCTIONS:
-      CODE_FUNCTIONS[code] = value
-    active = _active.__dict__.setdefault("functions", set())
-    if id(value) in active:  # a closure that (indirectly) refers to itself
-      return ("fn", code, id(value.__globals__), Ref(value))
-    active.add(id(value))
-    try:
-      cell_keys = []
-      for name, cell in zip(code.co_freevars, cells):
-        try:
-          contents = cell.cell_contents
-        except ValueError:
-          cell_keys.append((name, ("unbound",)))
-          continue
-        cell_keys.append((name, classify(contents, leaves, fixups)))
-    finally:
-      active.discard(id(value))
-    return ("fn", code, id(value.__globals__), tuple(cell_keys))
   if isinstance(value, functools.partial):
     return (
       "partial",
