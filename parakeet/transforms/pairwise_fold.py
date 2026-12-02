@@ -9,14 +9,66 @@ from dataclasses import dataclass
 
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
-from ..syntax.ops import ZERO, I, cmp, iadd, imul
+from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imod, imul, iprod
 from ..target import choose_tile_config
 from . import lowering, tiling
+from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
 from .analysis import BufferInfo, buffer_accesses, is_pure_expr
 from .tiling import UNROLL_I, UNROLL_J
 
 ROWS = 16
 COLUMNS = 128
+
+_KNOWN_ASSOC_OPS = frozenset({"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax"})
+
+
+def _fold_associative_laws(fold: ir.Fold) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
+  """Verify associativity of ``fold`` via :func:`analyze_combiner_ir` and known monoids."""
+  fields = (fold, *fold.carries)
+  laws: tuple[CoupledGroupLaw, ...] = ()
+  try:
+    laws = analyze_combiner_ir(
+      fold.combine,
+      [f.a for f in fields],
+      [f.b for f in fields],
+      [f.combined for f in fields],
+    )
+  except Exception:  # noqa: BLE001
+    laws = ()
+  if laws and all(law.associative for law in laws):
+    return True, laws
+  if fold.op in _KNOWN_ASSOC_OPS:
+    return True, laws
+  # Preserve large trusted structured monoids (e.g. top-k with K>=8) whose combiner
+  # exceeds symbolic expansion caps; frontends only tag op="structured" on monoids.
+  if fold.op == "structured" and fold.carries:
+    return True, laws
+  return False, laws
+
+
+def _unravel_exprs(
+  flat: ir.Expr, shape: tuple[ir.Expr, ...], targets: tuple[ir.Var, ...]
+) -> tuple[dict[int, ir.Expr], list[ir.Stmt]]:
+  """Map ``targets`` to row-major coordinates of ``flat`` within ``shape``."""
+  if len(shape) == 1:
+    return {targets[0].uid: flat}, []
+  strides: list[ir.Expr] = [ONE] * len(shape)
+  for k in range(len(shape) - 2, -1, -1):
+    strides[k] = imul(strides[k + 1], shape[k + 1])
+  mapping: dict[int, ir.Expr] = {}
+  stmts: list[ir.Stmt] = []
+  rem: ir.Expr = flat
+  for k, (_dim, stride, tgt) in enumerate(zip(shape, strides, targets)):
+    coord = ir.Var(f"ref_c{k}", I)
+    if k == len(shape) - 1:
+      stmts.append(ir.Assign(coord, rem))
+    else:
+      stmts.append(ir.Assign(coord, idiv(rem, stride)))
+      next_rem = ir.Var(f"ref_rem{k}", I)
+      stmts.append(ir.Assign(next_rem, imod(rem, stride)))
+      rem = next_rem
+    mapping[tgt.uid] = coord
+  return mapping, stmts
 
 
 def _depends(exprs, ids):
@@ -74,9 +126,9 @@ class ScoreProgram:
     return body, cloner.fold(fold)
 
 
-def _match(rows, info):
+def _match(rows, info, *, only_uncarried: bool = False):
   """Find a rectangular, single-use score and a regroupable row reduction."""
-  if len(rows.shape) != 1 or rows.ordered or rows.scope.owned:
+  if len(rows.shape) < 1 or rows.ordered or rows.scope.owned:
     return None
   parts = _split(
     [s for s in rows.body if not (isinstance(s, ir.ReleaseScope) and s.scope is rows.scope)], ir.IndexReduce
@@ -84,14 +136,25 @@ def _match(rows, info):
   if parts is None:
     return None
   before, refs, outputs = parts
-  if len(refs.shape) != 1 or refs.pre or refs.where is not None or refs.scope.owned or len(refs.folds) != 1:
+  if len(refs.shape) < 1 or refs.pre or refs.where is not None or refs.scope.owned or len(refs.folds) != 1:
     return None
   fold = refs.folds[0]
+  if only_uncarried and fold.carries:
+    return None
   scalar_merge = all(isinstance(s, ir.If) or _scalar_code([s]) for s in ir.walk_stmts(fold.combine))
-  if not fold.carries and fold.op != "structured":
+  if not scalar_merge:
     return None
-  if not fold.op or fold.init is not None or fold.empty is None or not scalar_merge:
+  is_assoc, _laws = _fold_associative_laws(fold)
+  if not is_assoc:
     return None
+  fields = (fold, *fold.carries)
+  seeded = fold.init is not None
+  if seeded:
+    if any(f.init is None for f in fields):
+      return None
+  else:
+    if fold.empty is None or any(f.init is not None for f in fields):
+      return None
   score = _split(refs.body, ir.IndexReduce)
   if score is None:
     return None
@@ -107,7 +170,8 @@ def _match(rows, info):
   # Hoist only uniform shape checks. Keep row-offset definitions in the point program.
   row_defs = [s for s in before if isinstance(s, ir.Assign)]
   checks = [s for s in before if not isinstance(s, ir.Assign)]
-  row_ids = {rows.index[0].uid, *defined(row_defs)}
+  row_ids = {v.uid for v in rows.index} | set(defined(row_defs))
+  ref_ids = {v.uid for v in refs.index}
   if (
     not _scalar_code(row_defs)
     or _depends(refs.shape, row_ids)
@@ -129,13 +193,13 @@ def _match(rows, info):
   if info.may_alias(reads, writes):
     return None
   points = set(defined(refs.body))
-  if _depends(features.shape, row_ids | {refs.index[0].uid} | set(defined(pre))):
+  if _depends(features.shape, row_ids | ref_ids | set(defined(pre))):
     return None
   # The tile merge can depend on the query, but has no distinguished reference.
-  merge_exprs = [e for stmt in ir.walk_stmts(fold.combine) for e in ir.stmt_exprs(stmt)] + [
-    f.combined for f in (fold, *fold.carries)
-  ]
-  if _depends(merge_exprs, points | {refs.index[0].uid}):
+  merge_exprs = [e for stmt in ir.walk_stmts(fold.combine) for e in ir.stmt_exprs(stmt)] + [f.combined for f in fields]
+  if _depends(merge_exprs, points | ref_ids):
+    return None
+  if seeded and _depends([f.init for f in fields], points | ref_ids):
     return None
   if not all(is_pure_expr(e) for s in ir.walk_stmts([refs, *outputs]) for e in ir.stmt_exprs(s)):
     return None
@@ -153,21 +217,42 @@ def _match(rows, info):
 
 def _tile(rows, refs, fold, row_defs, checks, outputs, program):
   """Build CPU cache/register-tiled ``IndexTile`` over query strips and reference column blocks."""
-  row, col = rows.index[0], refs.index[0]
+  batch_shape = rows.shape[:-1]
+  batch_idx = rows.index[:-1]
+  row = rows.index[-1]
+  b_origins = tuple(ir.Var(f"batch_base_{k}", I) for k in range(len(batch_shape)))
+  b_extents = tuple(ir.Var(f"batch_count_{k}", I) for k in range(len(batch_shape)))
+  batch_map = {bv.uid: bo for bv, bo in zip(batch_idx, b_origins)}
   base, height = ir.Var("query_base", I), ir.Var("query_count", I)
   scope = ir.Scope("loop")
   fields = [fold, *fold.carries]
+  seeded = fold.init is not None
   scores = ir.Var("score_tile", ir.BufType(program.value.type.strong))
   states = [ir.Var("row_summary", ir.BufType(f.result.type.strong)) for f in fields]
   scope.owned.extend([scores, *states])
-  body = [*checks, ir.Check(cmp("gt", refs.shape[0], ZERO), fold.empty)]
+  body = list(checks)
+  if len(refs.shape) == 1:
+    total_refs: ir.Expr = refs.shape[0]
+  else:
+    total_refs = ir.Var("ref_total", I)
+    body.append(ir.Assign(total_refs, iprod(refs.shape)))
+  if not seeded:
+    body.append(ir.Check(cmp("gt", total_refs, ZERO), fold.empty))
   body += [ir.Alloc(scores, ir.Const(ROWS * COLUMNS, I)), *(ir.Alloc(s, ir.Const(ROWS, I)) for s in states)]
+
+  if seeded:
+    r_init = ir.Var("r_init", I)
+    init_cl = Cloner({**batch_map, row.uid: iadd(base, r_init)})
+    init_body = init_cl.block(row_defs)
+    for buf, f in zip(states, fields):
+      init_body.append(ir.Store(buf, r_init, ops.cast(init_cl.expr(f.init), f.result.type.strong)))
+    body.append(ir.IndexMap((height,), (r_init,), init_body, ir.Scope("loop"), parallel=False))
 
   tile = ir.Var("ref_tile", I)
   offset, width = ir.Var("ref_base", I), ir.Var("ref_count", I)
   ref_body = [
     ir.Assign(offset, imul(tile, COLUMNS)),
-    ir.Assign(width, ops.imin(COLUMNS, ops.isub(refs.shape[0], offset))),
+    ir.Assign(width, ops.imin(COLUMNS, ops.isub(total_refs, offset))),
   ]
   # The existing register tile schedule jams the feature folds for adjacent pairs.
   axes = (height, width)
@@ -175,8 +260,9 @@ def _tile(rows, refs, fold, row_defs, checks, outputs, program):
   extent = tuple(ir.Var("micro_count", I) for _ in axes)
   index = tuple(ir.Var("point", I) for _ in axes)
   r, j = (iadd(o, i) for o, i in zip(origin, index))
-  cl = Cloner({row.uid: iadd(base, r), col.uid: iadd(offset, j)}, home=scope)
-  point = cl.block([*row_defs, *program.body])
+  ref_map_pt, ref_stmts_pt = _unravel_exprs(iadd(offset, j), refs.shape, refs.index)
+  cl = Cloner({**batch_map, row.uid: iadd(base, r), **ref_map_pt}, home=scope)
+  point = [*ref_stmts_pt, *cl.block([*row_defs, *program.body])]
   point.append(ir.Store(scores, iadd(imul(r, COLUMNS), j), cl.expr(program.value)))
   point_map = ir.IndexMap(extent, index, point, ir.Scope("loop"), parallel=False)
   ref_body.append(
@@ -194,9 +280,22 @@ def _tile(rows, refs, fold, row_defs, checks, outputs, program):
   )
 
   r, j = ir.Var("r", I), ir.Var("j", I)
-  row_cl = Cloner({row.uid: iadd(base, r), col.uid: iadd(offset, j)})
+  ref_map_row, ref_stmts_row = _unravel_exprs(iadd(offset, j), refs.shape, refs.index)
+  row_cl = Cloner({**batch_map, row.uid: iadd(base, r), **ref_map_row})
   update = row_cl.block(row_defs)
   lift, partial = program.tile_fold(fold, row_cl, ir.Load(scores, iadd(imul(r, COLUMNS), j)))
+  partial.init = None
+  partial.empty = None
+  for cy in partial.carries:
+    cy.init = None
+  if ref_stmts_row and (
+    program.lift is not None
+    or _depends(
+      [partial.value, *(c.value for c in partial.carries)],
+      {v.uid for v in ref_map_row.values() if isinstance(v, ir.Var)},
+    )
+  ):
+    lift = [*ref_stmts_row, *lift]
   update.append(ir.IndexReduce((width,), (j,), lift, [partial], ir.Scope("loop"), scope))
   pieces = [p.result for p in (partial, *partial.carries)]
   previous = [ir.Var("previous", f.a.type) for f in fields]
@@ -206,24 +305,44 @@ def _tile(rows, refs, fold, row_defs, checks, outputs, program):
     bindings.update({f.a.uid: a, f.b.uid: b})
   combine = Cloner(bindings)
   merge.extend(combine.block(fold.combine))
-  merge.extend(ir.Store(buf, r, combine.expr(f.combined)) for buf, f in zip(states, fields))
-  first = [ir.Store(buf, r, v) for buf, v in zip(states, pieces)]
-  update.append(ir.If(cmp("eq", tile, ZERO), first, merge))
+  merge.extend(
+    ir.Store(buf, r, ops.cast(combine.expr(f.combined), f.result.type.strong)) for buf, f in zip(states, fields)
+  )
+  if seeded:
+    update.extend(merge)
+  else:
+    first = [ir.Store(buf, r, ops.cast(v, f.result.type.strong)) for buf, f, v in zip(states, fields, pieces)]
+    update.append(ir.If(cmp("eq", tile, ZERO), first, merge))
   ref_body.append(ir.IndexMap((height,), (r,), update, ir.Scope("loop"), parallel=False))
 
-  blocks = iadd(ops.idiv(refs.shape[0], COLUMNS), ops.cast(cmp("ne", ops.imod(refs.shape[0], COLUMNS), ZERO), I))
+  blocks = iadd(ops.idiv(total_refs, COLUMNS), ops.cast(cmp("ne", ops.imod(total_refs, COLUMNS), ZERO), I))
   body.append(ir.IndexMap((blocks,), (tile,), ref_body, ir.Scope("loop"), ordered=True, parallel=False))
   r = ir.Var("r", I)
-  out = Cloner({row.uid: iadd(base, r), **{f.result.uid: ir.Load(buf, r) for f, buf in zip(fields, states)}})
+  out = Cloner(
+    {**batch_map, row.uid: iadd(base, r), **{f.result.uid: ir.Load(buf, r) for f, buf in zip(fields, states)}}
+  )
   body.append(ir.IndexMap((height,), (r,), out.block([*row_defs, *outputs]), ir.Scope("loop"), parallel=False))
+  tile_shape = (*(ONE,) * len(batch_shape), ir.Const(ROWS, I))
   return ir.IndexTile(
-    rows.shape, (ir.Const(ROWS, I),), (base,), (height,), [], body, scope, parallel=rows.parallel, loc=rows.loc
+    rows.shape,
+    tile_shape,
+    (*b_origins, base),
+    (*b_extents, height),
+    [],
+    body,
+    scope,
+    parallel=rows.parallel,
+    loc=rows.loc,
   )
 
 
 def _gpu_tiles(rows, refs, fold, row_defs, checks, outputs, program, owner, target):
   """Produce one structured partial per rectangular score tile, then reduce its rows in reference order."""
-  if not rows.parallel:
+  if not rows.parallel or len(rows.shape) != 1 or len(refs.shape) != 1:
+    return None
+  seeded = fold.init is not None
+  if seeded and fold.carries:
+    # Seeded multi-field folds lower cleanly without GPU shared-tile packing.
     return None
   row, col = rows.index[0], refs.index[0]
   prefix = []
@@ -274,7 +393,10 @@ def _gpu_tiles(rows, refs, fold, row_defs, checks, outputs, program, owner, targ
     slot_cursor[t] = slot + 1
     field_slots.append((buf, gsize, slot))
   owner.owned.extend(states)
-  prefix.append(ir.If(cmp("gt", nq, ZERO), [*checks, ir.Check(cmp("gt", nr, ZERO), fold.empty)], []))
+  if not seeded:
+    prefix.append(ir.If(cmp("gt", nq, ZERO), [*checks, ir.Check(cmp("gt", nr, ZERO), fold.empty)], []))
+  elif checks:
+    prefix.append(ir.If(cmp("gt", nq, ZERO), list(checks), []))
   prefix.extend(ir.Alloc(buf, cnt) for buf, cnt in zip(states, state_counts))
 
   q0, j0 = ir.Var("query_base", I), ir.Var("ref_base", I)
@@ -294,7 +416,10 @@ def _gpu_tiles(rows, refs, fold, row_defs, checks, outputs, program, owner, targ
   row_copy = Cloner({row.uid: q, col.uid: ref}, home=tile_scope)
   row_body = row_copy.block(row_defs)
   lift, local = program.tile_fold(fold, row_copy, ir.Load(scores, iadd(imul(r, bn), j)))
+  local.init = None
   local.empty = None  # Every dispatched reference tile has positive width.
+  for cy in local.carries:
+    cy.init = None
   row_body.append(ir.IndexReduce((width,), (j,), lift, [local], ir.Scope("loop"), tile_scope))
   dest = iadd(imul(q, blocks), ops.idiv(j0, bn))
   for (buf, gsize, slot), f in zip(field_slots, (local, *local.carries)):
@@ -327,15 +452,15 @@ def _gpu_tiles(rows, refs, fold, row_defs, checks, outputs, program, owner, targ
   for f, (buf, gsize, slot) in zip((final, *final.carries), field_slots):
     idx_e = at if gsize == 1 else iadd(imul(at, gsize), slot)
     f.value = ir.Load(buf, idx_e)
-  final.empty = None  # Checked before the first stage.
+  final.empty = None  # Checked before the first stage (or seeded).
   merge_body.append(ir.IndexReduce((blocks,), (tile_id,), [], [final], ir.Scope("loop"), rows.scope))
   merge_body.extend(merge_copy.block(outputs))
   merge = ir.IndexMap((nq,), (row,), merge_body, rows.scope, loc=rows.loc)
   return [*prefix, tile, merge, *(ir.Release(buf) for buf in states)]
 
 
-def tile_pairwise_folds(fn, options):
-  """Rewrite pairwise query-vs-reference structured folds into tiled CPU or GPU schedules."""
+def tile_pairwise_folds(fn, options, *, only_uncarried: bool = False):
+  """Rewrite pairwise query-vs-reference associative folds into tiled CPU or GPU schedules."""
   if not (options.tiling and options.fusion):
     return
   info = BufferInfo.analyze(fn)
@@ -344,7 +469,7 @@ def tile_pairwise_folds(fn, options):
     """Recursively replace matched pairwise ``IndexMap`` nodes within ``block``."""
     out = []
     for s in block:
-      match = _match(s, info) if isinstance(s, ir.IndexMap) else None
+      match = _match(s, info, only_uncarried=only_uncarried) if isinstance(s, ir.IndexMap) else None
       if match is not None:
         if not options.target.is_gpu:
           out.append(_tile(s, *match))

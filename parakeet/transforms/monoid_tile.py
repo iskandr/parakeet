@@ -54,6 +54,7 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imod, imul, iprod
+from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
 from .analysis import BufferInfo, IndexFacts, TileInterval, is_pure_expr, tile_predicate_guards
 from .lowering import row_major_index
 from .simplify import drop_buffers
@@ -1104,6 +1105,70 @@ def _match_ew_row_transform_map(
   return st.buf
 
 
+def _is_identity_row_index(
+  expr: Expr,
+  row_var: Var,
+  m_dim: Expr,
+  vals: dict[int, Expr],
+  facts: IndexFacts,
+  _depth: int = 0,
+) -> bool:
+  """Return True iff ``expr`` is provably identical to ``row_var`` (for ``0 <= row_var < m_dim``).
+
+  Allows ``Cast``, trivial ``+ 0`` / ``* 1``, and negative-index wraparound
+  ``select(lt(x, 0), add(x, m_dim), x)`` when ``x`` itself resolves to ``row_var``.
+  Explicitly rejects any memory ``Load`` (e.g. ``rows[i]``), offsets, or permutations.
+  """
+  if _depth > 16:
+    return False
+  cur = _resolve_local(expr, vals)
+  while True:
+    if facts.same_expr(cur, row_var):
+      return True
+    if isinstance(cur, ir.Cast):
+      cur = _resolve_local(cur.arg, vals)
+      continue
+    if isinstance(cur, Prim) and cur.op == "add" and len(cur.args) == 2:
+      a0, a1 = cur.args
+      if isinstance(a0, Const) and int(a0.value) == 0:
+        cur = _resolve_local(a1, vals)
+        continue
+      if isinstance(a1, Const) and int(a1.value) == 0:
+        cur = _resolve_local(a0, vals)
+        continue
+      return False
+    if isinstance(cur, Prim) and cur.op == "mul" and len(cur.args) == 2:
+      a0, a1 = cur.args
+      if isinstance(a0, Const) and int(a0.value) == 1:
+        cur = _resolve_local(a1, vals)
+        continue
+      if isinstance(a1, Const) and int(a1.value) == 1:
+        cur = _resolve_local(a0, vals)
+        continue
+      return False
+    if isinstance(cur, Prim) and cur.op == "select" and len(cur.args) == 3:
+      cond, t_br, f_br = cur.args
+      cond_r = _resolve_local(cond, vals)
+      if (
+        isinstance(cond_r, Prim)
+        and cond_r.op == "lt"
+        and len(cond_r.args) == 2
+        and isinstance(cond_r.args[1], Const)
+        and int(cond_r.args[1].value) == 0
+        and _is_identity_row_index(cond_r.args[0], row_var, m_dim, vals, facts, _depth + 1)
+        and _is_identity_row_index(f_br, row_var, m_dim, vals, facts, _depth + 1)
+      ):
+        t_r = _resolve_local(t_br, vals)
+        if isinstance(t_r, Prim) and t_r.op == "add" and len(t_r.args) == 2:
+          ta0, ta1 = t_r.args
+          if (_is_identity_row_index(ta0, row_var, m_dim, vals, facts, _depth + 1) and facts.same_expr(ta1, m_dim)) or (
+            _is_identity_row_index(ta1, row_var, m_dim, vals, facts, _depth + 1) and facts.same_expr(ta0, m_dim)
+          ):
+            return True
+      return False
+    return False
+
+
 def _match_cce_picked_map(
   s: Stmt,
   z_buf: Var,
@@ -1138,7 +1203,7 @@ def _match_cce_picked_map(
   if isinstance(ov.index, Prim) and ov.index.op == "add" and len(ov.index.args) == 2:
     p0, p1 = ov.index.args
     if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
-      if _expr_uses_uids(p0.args[0], {s.index[0].uid}):
+      if _is_identity_row_index(p0.args[0], s.index[0], m_dim, vals, f_facts):
         prefix = [t for t in body if isinstance(t, (Assign, Check))]
         return st.buf, prefix, p1
   return None
@@ -1186,10 +1251,7 @@ def _match_cce_picked_reduce(
   p0, p1 = load_expr.index.args
   if not (isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim)):
     return None
-  row_res = _resolve_local(p0.args[0], vals)
-  while isinstance(row_res, ir.Cast):
-    row_res = row_res.arg
-  if not f_facts.same_expr(row_res, s.index[0]):
+  if not _is_identity_row_index(p0.args[0], s.index[0], m_dim, vals, f_facts):
     return None
   need_uids: set[int] = {v.uid for v in ir.walk_expr(p0.args[0]) if isinstance(v, Var)} | {
     v.uid for v in ir.walk_expr(p1) if isinstance(v, Var)
@@ -1258,7 +1320,7 @@ def _match_cce_gather_only_out_map(
   if isinstance(lhs.index, Prim) and lhs.index.op == "add" and len(lhs.index.args) == 2:
     p0, p1 = lhs.index.args
     if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
-      if _expr_uses_uids(p0.args[0], {s.index[0].uid}):
+      if _is_identity_row_index(p0.args[0], s.index[0], m_dim, vals, f_facts):
         prefix = [t for t in body if isinstance(t, (Assign, Check))]
         return st.buf, prefix, p1
   return None
@@ -2120,8 +2182,9 @@ def _match_cce_out_map(
     if isinstance(ld.index, Prim) and ld.index.op == "add" and len(ld.index.args) == 2:
       p0, p1 = ld.index.args
       if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
-        i_used = _expr_uses_uids(p0.args[0], {s.index[0].uid})
-        if i_used and not _expr_uses_uids(p1, {red.index[0].uid}):
+        if _is_identity_row_index(p0.args[0], s.index[0], m_dim, a_vals, f_facts) and not _expr_uses_uids(
+          p1, {red.index[0].uid}
+        ):
           return p1
     return None
 
@@ -2560,6 +2623,1881 @@ def _buf_read_counts(stmts: list[Stmt], uids: set[int]) -> dict[int, int]:
         if isinstance(x, Var) and x.uid in counts:
           counts[x.uid] += 1
   return counts
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: Generalized Pairwise Score Producer + Streaming Associative Monoids
+# ---------------------------------------------------------------------------
+
+_GENERAL_ASSOC_OPS = frozenset(
+  {"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax"}
+)
+
+
+def _is_general_associative_fold(fold: ir.Fold) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
+  """Check associativity of ``fold`` via :func:`analyze_combiner_ir` and known monoids."""
+  fields = (fold, *fold.carries)
+  laws: tuple[CoupledGroupLaw, ...] = ()
+  try:
+    laws = analyze_combiner_ir(
+      fold.combine,
+      [f.a for f in fields],
+      [f.b for f in fields],
+      [f.combined for f in fields],
+    )
+  except Exception:  # noqa: BLE001
+    laws = ()
+  if laws and all(law.associative for law in laws):
+    return True, laws
+  if fold.op in _GENERAL_ASSOC_OPS:
+    return True, laws
+  if fold.op == "structured" and fold.carries:
+    return True, laws
+  return False, laws
+
+
+def _replace_buf_loads_expr(e: Expr, target_buf: Var, repl: Expr) -> Expr:
+  if isinstance(e, Load):
+    if e.buf.uid == target_buf.uid:
+      return repl
+    return Load(e.buf, _replace_buf_loads_expr(e.index, target_buf, repl))
+  if isinstance(e, Prim):
+    return Prim(e.op, tuple(_replace_buf_loads_expr(a, target_buf, repl) for a in e.args), e.type)
+  if isinstance(e, ir.Cast):
+    return ir.Cast(_replace_buf_loads_expr(e.arg, target_buf, repl), e.type)
+  if isinstance(e, ir.RtCall):
+    return ir.RtCall(e.name, tuple(_replace_buf_loads_expr(a, target_buf, repl) for a in e.args), e.type, e.pure)
+  return e
+
+
+def _replace_buf_loads_stmt(s: Stmt, target_buf: Var, repl: Expr) -> Stmt:
+  if isinstance(s, Assign):
+    return Assign(s.var, _replace_buf_loads_expr(s.value, target_buf, repl))
+  if isinstance(s, Store):
+    return Store(
+      s.buf,
+      _replace_buf_loads_expr(s.index, target_buf, repl),
+      _replace_buf_loads_expr(s.value, target_buf, repl),
+      s.atomic,
+    )
+  if isinstance(s, Check):
+    return Check(
+      _replace_buf_loads_expr(s.cond, target_buf, repl),
+      s.err,
+      tuple(_replace_buf_loads_expr(a, target_buf, repl) for a in s.args),
+    )
+  if isinstance(s, If):
+    return If(
+      _replace_buf_loads_expr(s.cond, target_buf, repl),
+      [_replace_buf_loads_stmt(t, target_buf, repl) for t in s.then],
+      [_replace_buf_loads_stmt(t, target_buf, repl) for t in s.orelse],
+    )
+  if isinstance(s, ForRange):
+    return replace(
+      s,
+      start=_replace_buf_loads_expr(s.start, target_buf, repl),
+      stop=_replace_buf_loads_expr(s.stop, target_buf, repl),
+      step=_replace_buf_loads_expr(s.step, target_buf, repl),
+      body=[_replace_buf_loads_stmt(t, target_buf, repl) for t in s.body],
+    )
+  if isinstance(s, IndexReduce):
+    new_folds: list[ir.Fold] = []
+    for f in s.folds:
+      new_carries = [
+        ir.Carry(
+          c.result,
+          _replace_buf_loads_expr(c.value, target_buf, repl),
+          c.a,
+          c.b,
+          _replace_buf_loads_expr(c.combined, target_buf, repl),
+          None if c.init is None else _replace_buf_loads_expr(c.init, target_buf, repl),
+        )
+        for c in f.carries
+      ]
+      new_folds.append(
+        ir.Fold(
+          f.result,
+          _replace_buf_loads_expr(f.value, target_buf, repl),
+          f.a,
+          f.b,
+          [_replace_buf_loads_stmt(t, target_buf, repl) for t in f.combine],
+          _replace_buf_loads_expr(f.combined, target_buf, repl),
+          None if f.init is None else _replace_buf_loads_expr(f.init, target_buf, repl),
+          f.op,
+          f.empty,
+          new_carries,
+        )
+      )
+    return replace(
+      s,
+      body=[_replace_buf_loads_stmt(t, target_buf, repl) for t in s.body],
+      pre=[_replace_buf_loads_stmt(t, target_buf, repl) for t in s.pre],
+      where=None if s.where is None else _replace_buf_loads_expr(s.where, target_buf, repl),
+      folds=new_folds,
+    )
+  return s
+
+
+def _all_buf_loads_at(stmts: list[Stmt], target_buf: Var, expected_idx: Expr, facts: IndexFacts) -> bool:
+  """Return True if ``stmts`` reads ``target_buf`` at least once and EVERY load uses ``expected_idx``."""
+  saw = False
+  f = facts.fork()
+  vals: dict[int, Expr] = {}
+  for s in ir.walk_stmts(stmts):
+    f.record_stmt(s)
+    if isinstance(s, Assign):
+      vals[s.var.uid] = s.value
+    for e in ir.stmt_exprs(s):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Load) and x.buf.uid == target_buf.uid:
+          saw = True
+          if not f.same_expr(_resolve_local(x.index, vals), expected_idx):
+            return False
+  return saw
+
+
+@dataclass
+class _GeneralScoreProducer:
+  """Arbitrary pure pairwise score producer ``S[b..., i, j]`` composed from a
+  feature-contraction ``IndexMap`` (or ``@gemm``) plus 0+ chained pointwise
+  ``(*batch, M, N)`` transforms (softcap, bias, mask, sigmoid, RBF, L1, cosine, Cauchy)."""
+
+  out_buf: Var
+  elt: ScalarType
+  batch_shape: tuple[Expr, ...]
+  batch_index: tuple[Var, ...]
+  m_dim: Expr
+  n_dim: Expr
+  i_var: Var
+  j_var: Var
+  body_stmts: list[Stmt]
+  value_expr: Expr
+  pre_checks: list[Check]
+  matched_stmts: list[Stmt]
+  dead_uids: set[int]
+  parallel: bool
+  loc: object
+  is_dot_contraction: bool = False
+
+  def emit_score(
+    self,
+    b_vars: tuple[Expr, ...],
+    i_expr: Expr,
+    j_expr: Expr,
+    dst_blk: list[Stmt],
+    home_scope: Scope,
+  ) -> Expr:
+    subst: dict[int, Expr] = {a.uid: b for a, b in zip(self.batch_index, b_vars)}
+    subst[self.i_var.uid] = i_expr
+    subst[self.j_var.uid] = j_expr
+    cl = Cloner(subst, home=home_scope)
+    dst_blk.extend(cl.block(self.body_stmts))
+    return cl.expr(self.value_expr)
+
+
+def _is_pure_general_score_body(stmts: list[Stmt], index_uids: set[int]) -> bool:
+  """Verify ``stmts`` contains only pure scalar code and pure feature ``IndexReduce``s."""
+  for s in stmts:
+    if isinstance(s, (ir.Comment, ReleaseScope)):
+      continue
+    if isinstance(s, Assign):
+      if isinstance(s.var.type, BufType) or not is_pure_expr(s.value):
+        return False
+    elif isinstance(s, Check):
+      if any(_expr_uses_uids(e, index_uids) for e in (s.cond, *s.args)):
+        return False
+      if any(isinstance(v, (Load, ir.RtCall)) for e in (s.cond, *s.args) for v in ir.walk_expr(e)):
+        return False
+    elif isinstance(s, If):
+      if not is_pure_expr(s.cond):
+        return False
+      if not _is_pure_general_score_body(s.then, index_uids) or not _is_pure_general_score_body(s.orelse, index_uids):
+        return False
+    elif isinstance(s, IndexReduce):
+      if s.scope.owned or s.where is not None or s.pre:
+        return False
+      if any(_expr_uses_uids(d, index_uids) for d in s.shape):
+        return False
+      if any(f.combine or f.carries or not f.op for f in s.folds):
+        return False
+      if not _is_pure_general_score_body(s.body, index_uids | {v.uid for v in s.index}):
+        return False
+      if not all(is_pure_expr(f.value) and (f.init is None or is_pure_expr(f.init)) for f in s.folds):
+        return False
+    else:
+      return False
+  return True
+
+
+def _has_dot_contraction_reduce(body: list[Stmt], i_var: Var, j_var: Var) -> bool:
+  """Return True if ``body`` contains an inner bilinear dot-product contraction
+  ``sum_k A(i, k) * B(j, k)`` (eligible for BLAS / 2D shared-factor GEMM tiling)."""
+  vals: dict[int, Expr] = {}
+  for t in body:
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+    elif isinstance(t, IndexReduce) and len(t.shape) == 1 and len(t.folds) == 1:
+      f = t.folds[0]
+      if f.op != "add" or f.combine or f.carries:
+        continue
+      r_vals = dict(vals)
+      for rt in t.body:
+        if isinstance(rt, Assign):
+          r_vals[rt.var.uid] = rt.value
+      fv = _resolve_local(f.value, r_vals)
+      if isinstance(fv, Prim) and fv.op == "mul" and len(fv.args) == 2:
+        k_uid = t.index[0].uid
+        u0 = {v.uid for v in ir.walk_expr(fv.args[0]) if isinstance(v, Var)}
+        u1 = {v.uid for v in ir.walk_expr(fv.args[1]) if isinstance(v, Var)}
+        for u_set in (u0, u1):
+          work = list(u_set)
+          while work:
+            u = work.pop()
+            if u in r_vals:
+              for nv in ir.walk_expr(r_vals[u]):
+                if isinstance(nv, Var) and nv.uid not in u_set:
+                  u_set.add(nv.uid)
+                  work.append(nv.uid)
+        if k_uid in u0 and k_uid in u1:
+          if (i_var.uid in u0 and j_var.uid not in u0 and j_var.uid in u1 and i_var.uid not in u1) or (
+            j_var.uid in u0 and i_var.uid not in u0 and i_var.uid in u1 and j_var.uid not in u1
+          ):
+            return True
+  return False
+
+
+def _match_general_score_producer(
+  block: list[Stmt],
+  k: int,
+  facts: IndexFacts,
+  binfo: BufferInfo,
+) -> tuple[_GeneralScoreProducer, int, list[Stmt], IndexFacts] | None:
+  """Match a general pairwise score producer ``(*batch, M, N)`` and compose any
+  single-consumer pointwise ``(*batch, M, N)`` transform chain onto it."""
+  s = block[k]
+  gsc: _GeneralScoreProducer | None = None
+  gemm_sc = _match_gemm_score_contraction(s, k)
+  if gemm_sc is not None and gemm_sc.out_buf.uid in binfo.local_allocs and gemm_sc.out_buf.uid not in binfo.escapes:
+    i_v, j_v = gemm_sc.i_var, gemm_sc.j_var
+    k_v = Var("gsk", I)
+    acc_a, acc_b, res_v = Var("gsa", gemm_sc.elt), Var("gsb", gemm_sc.elt), Var("gsr", gemm_sc.elt)
+    r_body: list[Stmt] = []
+    qa = _inline_stage(gemm_sc.q_stage, (i_v, k_v), r_body)
+    kb = _inline_stage(gemm_sc.k_stage, (j_v, k_v), r_body)
+    prod = Var("gsp", gemm_sc.elt)
+    r_body.append(Assign(prod, ops.prim("mul", (qa, kb), gemm_sc.elt)))
+    red = IndexReduce(
+      (gemm_sc.k_dim,),
+      (k_v,),
+      r_body,
+      [
+        ir.Fold(
+          res_v,
+          prod,
+          acc_a,
+          acc_b,
+          [],
+          ops.prim("add", (acc_a, acc_b), gemm_sc.elt),
+          Const(0.0, gemm_sc.elt),
+          "add",
+          None,
+          [],
+        )
+      ],
+      Scope("loop"),
+      Scope("loop"),
+    )
+    gsc = _GeneralScoreProducer(
+      out_buf=gemm_sc.out_buf,
+      elt=gemm_sc.elt,
+      batch_shape=(),
+      batch_index=(),
+      m_dim=gemm_sc.m_dim,
+      n_dim=gemm_sc.n_dim,
+      i_var=i_v,
+      j_var=j_v,
+      body_stmts=[red],
+      value_expr=res_v,
+      pre_checks=[],
+      matched_stmts=[s],
+      dead_uids={gemm_sc.out_buf.uid},
+      parallel=True,
+      loc=None,
+      is_dot_contraction=True,
+    )
+  elif isinstance(s, IndexMap) and not s.ordered and len(s.shape) >= 2 and not s.scope.owned:
+    body = [
+      t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope) and not isinstance(t, ir.Comment)
+    ]
+    stores = [t for t in body if isinstance(t, Store)]
+    if len(stores) == 1 and stores[0] is body[-1] and stores[0].atomic is None:
+      st = stores[0]
+      if st.buf.uid in binfo.local_allocs and st.buf.uid not in binfo.escapes and st.buf.type.elt.kind == "f":
+        # Require at least one inner IndexReduce so we only tile genuine pairwise contractions.
+        has_red = any(isinstance(t, IndexReduce) for t in body[:-1])
+        idx_uids = {v.uid for v in s.index}
+        if has_red and _is_pure_general_score_body(body[:-1], idx_uids) and is_pure_expr(st.value):
+          lf = facts.fork()
+          for t in body[:-1]:
+            lf.record_stmt(t)
+          if lf.same_expr(st.index, row_major_index(s.index, s.shape)):
+            pre_checks = [t for t in body[:-1] if isinstance(t, Check)]
+            pure_body = [t for t in body[:-1] if not isinstance(t, Check)]
+            is_dot = _has_dot_contraction_reduce(pure_body, s.index[-2], s.index[-1])
+            gsc = _GeneralScoreProducer(
+              out_buf=st.buf,
+              elt=st.buf.type.elt,
+              batch_shape=s.shape[:-2],
+              batch_index=s.index[:-2],
+              m_dim=s.shape[-2],
+              n_dim=s.shape[-1],
+              i_var=s.index[-2],
+              j_var=s.index[-1],
+              body_stmts=pure_body,
+              value_expr=st.value,
+              pre_checks=pre_checks,
+              matched_stmts=[s],
+              dead_uids={st.buf.uid},
+              parallel=s.parallel,
+              loc=s.loc,
+              is_dot_contraction=is_dot,
+            )
+  if gsc is None:
+    return None
+
+  # Chain any subsequent single-consumer pure pointwise (*batch, M, N) maps onto gsc
+  step_facts = facts.fork()
+  hoisted: list[Stmt] = []
+  pos = k + 1
+  n = len(block)
+  full_shape = (*gsc.batch_shape, gsc.m_dim, gsc.n_dim)
+  while pos < n:
+    cand_facts = step_facts.fork()
+    cand_hoist: list[Stmt] = []
+    scan = pos
+    while scan < n:
+      t = block[scan]
+      if isinstance(t, (ir.Comment, ir.Alloc, Check)):
+        cand_facts.record_stmt(t)
+        cand_hoist.append(t)
+        scan += 1
+        continue
+      if isinstance(t, Assign) and not isinstance(t.var.type, BufType) and is_pure_expr(t.value):
+        cand_facts.record_stmt(t)
+        cand_hoist.append(t)
+        scan += 1
+        continue
+      break
+    if scan >= n or not isinstance(block[scan], IndexMap):
+      break
+    nxt = block[scan]
+    assert isinstance(nxt, IndexMap)
+    if nxt.ordered or nxt.scope.owned or not cand_facts.same_shape(nxt.shape, full_shape):
+      break
+    nbody = [
+      t
+      for t in nxt.body
+      if not (isinstance(t, ReleaseScope) and t.scope is nxt.scope) and not isinstance(t, ir.Comment)
+    ]
+    nstores = [t for t in nbody if isinstance(t, Store)]
+    if len(nstores) != 1 or nstores[0] is not nbody[-1] or nstores[0].atomic is not None:
+      break
+    nst = nstores[0]
+    if nst.buf.uid not in binfo.local_allocs or nst.buf.uid in binfo.escapes or nst.buf.type.elt.kind != "f":
+      break
+    if any(isinstance(t, IndexReduce) for t in nbody[:-1]):
+      break
+    n_idx_uids = {v.uid for v in nxt.index}
+    if not _is_pure_general_score_body(nbody[:-1], n_idx_uids) or not is_pure_expr(nst.value):
+      break
+    # Verify nxt reads gsc.out_buf exclusively at row_major_index and no other statement reads gsc.out_buf
+    exp_idx = row_major_index(nxt.index, nxt.shape)
+    nf = cand_facts.fork()
+    for t in nbody[:-1]:
+      nf.record_stmt(t)
+    if not nf.same_expr(nst.index, exp_idx):
+      break
+    if not _all_buf_loads_at(nbody, gsc.out_buf, exp_idx, cand_facts):
+      break
+    if binfo.readers.get(gsc.out_buf.uid, 0) != _buf_read_counts([nxt], {gsc.out_buf.uid})[gsc.out_buf.uid]:
+      break
+    # Also ensure cand_hoist doesn't read gsc.out_buf
+    if _buf_read_counts(cand_hoist, {gsc.out_buf.uid})[gsc.out_buf.uid] != 0:
+      break
+
+    # Compose nxt onto gsc!
+    prev_val_var = Var("gsc_s", gsc.elt)
+    sub_map: dict[int, Expr] = {a.uid: b for a, b in zip(nxt.index[:-2], gsc.batch_index)}
+    sub_map[nxt.index[-2].uid] = gsc.i_var
+    sub_map[nxt.index[-1].uid] = gsc.j_var
+    cl_n = Cloner(sub_map)
+    n_pre_checks = [t for t in nbody[:-1] if isinstance(t, Check)]
+    n_pure = [t for t in nbody[:-1] if not isinstance(t, Check)]
+    rewritten_stmts = [_replace_buf_loads_stmt(cl_n.stmt(t), gsc.out_buf, prev_val_var) for t in n_pure]
+    rewritten_val = _replace_buf_loads_expr(cl_n.expr(nst.value), gsc.out_buf, prev_val_var)
+    gsc = _GeneralScoreProducer(
+      out_buf=nst.buf,
+      elt=nst.buf.type.elt,
+      batch_shape=gsc.batch_shape,
+      batch_index=gsc.batch_index,
+      m_dim=gsc.m_dim,
+      n_dim=gsc.n_dim,
+      i_var=gsc.i_var,
+      j_var=gsc.j_var,
+      body_stmts=[*gsc.body_stmts, Assign(prev_val_var, gsc.value_expr), *rewritten_stmts],
+      value_expr=rewritten_val,
+      pre_checks=[*gsc.pre_checks, *n_pre_checks],
+      matched_stmts=[*gsc.matched_stmts, nxt],
+      dead_uids=gsc.dead_uids | {nst.buf.uid},
+      parallel=gsc.parallel or nxt.parallel,
+      loc=gsc.loc or nxt.loc,
+    )
+    hoisted.extend(cand_hoist)
+    step_facts = cand_facts
+    pos = scan + 1
+
+  return gsc, pos, hoisted, step_facts
+
+
+def _build_general_softmax_attn_tile(
+  gsc: _GeneralScoreProducer,
+  o_buf: Var,
+  d_dim: Expr,
+  v_stage: TileStage,
+  v_batch: tuple[Var, ...],
+  m_buf: Var | None,
+  l_buf: Var | None,
+) -> IndexTile:
+  """Build a portable CPU/GPU streaming 1-pass online ``(m, l, O)`` ``IndexTile``
+  (``monoidal_tile=None``) for arbitrary pairwise score producers & post-score transforms."""
+  elt = gsc.elt
+  shape = (*gsc.batch_shape, gsc.m_dim)
+  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
+  origin = tuple(Var("gfo", I) for _ in shape)
+  extent = tuple(Var("gfe", I) for _ in shape)
+  b_vars = origin[:-1]
+  i_var = origin[-1]
+  v_st = _rebind_stage_batch(v_stage, v_batch, b_vars)
+
+  body: list[Stmt] = []
+  scope = Scope("loop")
+  row_flat = row_major_index((*b_vars, i_var), shape)
+  o_row_base = Var("gfo_base", I)
+  body.append(Assign(o_row_base, imul(row_flat, d_dim)))
+
+  zero_c = Const(0.0, elt)
+  one_c = Const(1.0, elt)
+  d0 = Var("gfd0", I)
+  body.append(ForRange(d0, ZERO, d_dim, ONE, [Store(o_buf, iadd(o_row_base, d0), zero_c)], Scope("loop"), simd=True))
+
+  m_acc = Var("gfm_acc", elt)
+  l_acc = Var("gfl_acc", elt)
+  body.append(Assign(m_acc, Const(float("-inf"), elt)))
+  body.append(Assign(l_acc, zero_c))
+
+  j_lp = Var("gfj", I)
+  j_blk: list[Stmt] = []
+  s_val = gsc.emit_score(b_vars, i_var, j_lp, j_blk, scope)
+  s_cur = Var("gfs_cur", elt)
+  j_blk.append(Assign(s_cur, s_val))
+
+  m_new = Var("gfm_new", elt)
+  alpha = Var("gfalpha", elt)
+  beta = Var("gfbeta", elt)
+  is_first = cmp("eq", j_lp, ZERO)
+  j_blk.append(Assign(m_new, ops.select(is_first, s_cur, ops.prim("max", (m_acc, s_cur), elt))))
+  j_blk.append(
+    Assign(alpha, ops.select(is_first, zero_c, ops.prim("exp", (ops.prim("sub", (m_acc, m_new), elt),), elt)))
+  )
+  j_blk.append(Assign(beta, ops.select(is_first, one_c, ops.prim("exp", (ops.prim("sub", (s_cur, m_new), elt),), elt))))
+  j_blk.append(Assign(l_acc, ops.prim("add", (ops.prim("mul", (l_acc, alpha), elt), beta), elt)))
+  j_blk.append(Assign(m_acc, m_new))
+
+  d_lp = Var("gfd", I)
+  d_blk: list[Stmt] = []
+  vv = _inline_stage(v_st, (j_lp, d_lp), d_blk)
+  o_pos = iadd(o_row_base, d_lp)
+  d_blk.append(
+    Store(
+      o_buf,
+      o_pos,
+      ops.prim("add", (ops.prim("mul", (Load(o_buf, o_pos), alpha), elt), ops.prim("mul", (beta, vv), elt)), elt),
+    )
+  )
+  j_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True))
+  body.append(ForRange(j_lp, ZERO, gsc.n_dim, ONE, j_blk, Scope("loop")))
+
+  inv_l = Var("gfinv_l", elt)
+  body.append(Assign(inv_l, ops.prim("div", (one_c, l_acc), elt)))
+  d_end = Var("gfd_end", I)
+  end_pos = iadd(o_row_base, d_end)
+  body.append(
+    ForRange(
+      d_end,
+      ZERO,
+      d_dim,
+      ONE,
+      [Store(o_buf, end_pos, ops.prim("mul", (Load(o_buf, end_pos), inv_l), elt))],
+      Scope("loop"),
+      simd=True,
+    )
+  )
+  if m_buf is not None:
+    body.append(Store(m_buf, row_flat, m_acc))
+  if l_buf is not None:
+    body.append(Store(l_buf, row_flat, l_acc))
+  body.append(ReleaseScope(scope))
+
+  return IndexTile(
+    shape=shape,
+    tile_shape=tile_shape,
+    origin=origin,
+    extent=extent,
+    stages=[],
+    body=body,
+    scope=scope,
+    level="shared",
+    parallel=gsc.parallel,
+    loc=gsc.loc,
+    monoidal_tile=None,
+  )
+
+
+def _build_general_direct_attn_tile(
+  gsc: _GeneralScoreProducer,
+  o_buf: Var,
+  d_dim: Expr,
+  v_stage: TileStage,
+  v_batch: tuple[Var, ...],
+) -> IndexTile:
+  """Build a portable streaming ``O[b.., i, d] = sum_j W(i, j) * V[b.., j, d]`` ``IndexTile``
+  (e.g. sigmoid attention, unnormalized RBF / Cauchy kernel smoothing) with zero ``O(M*N)`` HBM."""
+  elt = gsc.elt
+  shape = (*gsc.batch_shape, gsc.m_dim)
+  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
+  origin = tuple(Var("gdo", I) for _ in shape)
+  extent = tuple(Var("gde", I) for _ in shape)
+  b_vars = origin[:-1]
+  i_var = origin[-1]
+  v_st = _rebind_stage_batch(v_stage, v_batch, b_vars)
+
+  body: list[Stmt] = []
+  scope = Scope("loop")
+  row_flat = row_major_index((*b_vars, i_var), shape)
+  o_row_base = Var("gdo_base", I)
+  body.append(Assign(o_row_base, imul(row_flat, d_dim)))
+
+  zero_c = Const(0.0, elt)
+  d0 = Var("gdd0", I)
+  body.append(ForRange(d0, ZERO, d_dim, ONE, [Store(o_buf, iadd(o_row_base, d0), zero_c)], Scope("loop"), simd=True))
+
+  j_lp = Var("gdj", I)
+  j_blk: list[Stmt] = []
+  w_val = gsc.emit_score(b_vars, i_var, j_lp, j_blk, scope)
+  w_cur = Var("gdw_cur", elt)
+  j_blk.append(Assign(w_cur, w_val))
+
+  d_lp = Var("gdd", I)
+  d_blk: list[Stmt] = []
+  vv = _inline_stage(v_st, (j_lp, d_lp), d_blk)
+  o_pos = iadd(o_row_base, d_lp)
+  d_blk.append(Store(o_buf, o_pos, ops.prim("add", (Load(o_buf, o_pos), ops.prim("mul", (w_cur, vv), elt)), elt)))
+  j_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True))
+  body.append(ForRange(j_lp, ZERO, gsc.n_dim, ONE, j_blk, Scope("loop")))
+  body.append(ReleaseScope(scope))
+
+  return IndexTile(
+    shape=shape,
+    tile_shape=tile_shape,
+    origin=origin,
+    extent=extent,
+    stages=[],
+    body=body,
+    scope=scope,
+    level="shared",
+    parallel=gsc.parallel,
+    loc=gsc.loc,
+    monoidal_tile=None,
+  )
+
+
+def _match_single_map_lse(
+  s: Stmt,
+  in_buf: Var,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+) -> tuple[Var, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
+  """Match a single vertically-fused ``IndexMap(*batch, M)`` doing:
+  ``m = reduce_j(max, S[b.., i, j]); l = reduce_j(add, [w *] exp(S[b.., i, j] - m)); out[b.., i] = m + log(l)``."""
+  if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+    return None
+  if facts.same_shape(s.shape, (*batch_shape, m_dim)):
+    row_idx = s.index
+  elif (
+    len(s.shape) == len(batch_shape) + 2
+    and facts.same_shape(s.shape[:-1], (*batch_shape, m_dim))
+    and isinstance(s.shape[-1], Const)
+    and s.shape[-1].value == 1
+  ):
+    row_idx = s.index[:-1]
+  else:
+    return None
+  body = _unwrap_nonempty_if(s.body, n_dim, facts)
+  reds = [i for i, t in enumerate(body) if isinstance(t, IndexReduce)]
+  stores = [t for t in body if isinstance(t, Store)]
+  if (
+    len(reds) != 2
+    or len(stores) != 1
+    or any(not isinstance(t, (Assign, IndexReduce, Store, Check, ir.Comment)) for t in body)
+  ):
+    return None
+  r1, r2 = body[reds[0]], body[reds[1]]
+  st = stores[0]
+  assert isinstance(r1, IndexReduce) and isinstance(r2, IndexReduce)
+  if (
+    st.atomic is not None
+    or len(r1.shape) != 1
+    or len(r2.shape) != 1
+    or not facts.same_expr(r1.shape[0], n_dim)
+    or not facts.same_expr(r2.shape[0], n_dim)
+    or len(r1.folds) != 1
+    or len(r2.folds) != 1
+  ):
+    return None
+  f1, f2 = r1.folds[0], r2.folds[0]
+  if f1.op != "max" or f1.init is not None or f1.combine or f1.carries:
+    return None
+  if f2.op != "add" or f2.combine or f2.carries or not (isinstance(f2.init, Const) and float(f2.init.value) == 0.0):
+    return None
+
+  f_facts = facts.fork()
+  vals: dict[int, Expr] = {}
+  for t in body + r1.body + r2.body:
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+  expected_r1 = row_major_index((*row_idx, r1.index[0]), (*batch_shape, m_dim, n_dim))
+  expected_r2 = row_major_index((*row_idx, r2.index[0]), (*batch_shape, m_dim, n_dim))
+  row_flat = row_major_index(row_idx, (*batch_shape, m_dim))
+
+  v1 = _resolve_local(f1.value, vals)
+  if not (isinstance(v1, Load) and v1.buf is in_buf and f_facts.same_expr(v1.index, expected_r1)):
+    return None
+
+  def _is_exp_sub_m(ex: Expr) -> bool:
+    if not (isinstance(ex, Prim) and ex.op == "exp" and len(ex.args) == 1):
+      return False
+    sub_e = ex.args[0]
+    if not (isinstance(sub_e, Prim) and sub_e.op == "sub" and len(sub_e.args) == 2):
+      return False
+    ld, rhs = sub_e.args
+    return rhs is f1.result and isinstance(ld, Load) and ld.buf is in_buf and f_facts.same_expr(ld.index, expected_r2)
+
+  v2 = _resolve_local(f2.value, vals)
+  w_expr: Expr | None = None
+  if _is_exp_sub_m(v2):
+    w_expr = None
+  elif isinstance(v2, Prim) and v2.op == "mul" and len(v2.args) == 2:
+    a, b = v2.args
+    if _is_exp_sub_m(a) and is_pure_expr(b) and not _expr_uses_uids(b, {in_buf.uid}):
+      w_expr = b
+    elif _is_exp_sub_m(b) and is_pure_expr(a) and not _expr_uses_uids(a, {in_buf.uid}):
+      w_expr = a
+    else:
+      return None
+  else:
+    return None
+
+  if not f_facts.same_expr(st.index, row_flat):
+    return None
+  ov = _resolve_local(st.value, vals)
+  if not (isinstance(ov, Prim) and ov.op == "add" and len(ov.args) == 2):
+    return None
+  oa, ob = ov.args
+  is_lse = (oa is f1.result and isinstance(ob, Prim) and ob.op == "log" and ob.args == (f2.result,)) or (
+    ob is f1.result and isinstance(oa, Prim) and oa.op == "log" and oa.args == (f2.result,)
+  )
+  if not is_lse:
+    return None
+  w_prefix: list[Stmt] = []
+  if w_expr is not None:
+    for t in body[: reds[1]] + r2.body:
+      if isinstance(t, Assign) and not _expr_uses_uids(t.value, {in_buf.uid, f1.result.uid}):
+        w_prefix.append(t)
+  return st.buf, w_prefix, w_expr, row_idx, r2.index[0]
+
+
+def _match_row_weighted_sum_exp_map(
+  s: Stmt,
+  in_buf: Var,
+  m_buf: Var | None,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+  *,
+  fused_sub_m: bool,
+) -> tuple[Var, Var | None, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
+  """Match ``out[b.., i] = [m + log(] reduce_j(add, [w_expr *] exp(in_buf[b..,i,j] [- m_buf[b..,i]])) [)]``.
+  Returns ``(out_buf, s_buf_or_None, weight_prefix_stmts, weight_expr_or_None, row_idx, j_var)`` or ``None``."""
+  if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+    return None
+  if facts.same_shape(s.shape, (*batch_shape, m_dim)):
+    row_idx = s.index
+  elif (
+    len(s.shape) == len(batch_shape) + 2
+    and facts.same_shape(s.shape[:-1], (*batch_shape, m_dim))
+    and isinstance(s.shape[-1], Const)
+    and s.shape[-1].value == 1
+  ):
+    row_idx = s.index[:-1]
+  else:
+    return None
+  body = _unwrap_nonempty_if(s.body, n_dim, facts)
+  reds = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
+  if len(reds) != 1:
+    return None
+  r_pos = reds[0]
+  red = body[r_pos]
+  assert isinstance(red, IndexReduce)
+  if len(red.shape) != 1 or not facts.same_expr(red.shape[0], n_dim) or len(red.folds) != 1:
+    return None
+  f = red.folds[0]
+  if f.op != "add" or f.combine or f.carries or not (isinstance(f.init, Const) and float(f.init.value) == 0.0):
+    return None
+
+  f_facts = facts.fork()
+  vals: dict[int, Expr] = {}
+  for t in body[:r_pos] + red.body:
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+  fv = _resolve_local(f.value, vals)
+  expected_r = row_major_index((*row_idx, red.index[0]), (*batch_shape, m_dim, n_dim))
+  row_flat = row_major_index(row_idx, (*batch_shape, m_dim))
+
+  def _is_exp_score(ex: Expr) -> bool:
+    if not (isinstance(ex, Prim) and ex.op == "exp" and len(ex.args) == 1):
+      return False
+    inner = ex.args[0]
+    if fused_sub_m:
+      if not (isinstance(inner, Prim) and inner.op == "sub" and len(inner.args) == 2):
+        return False
+      ld, ml = inner.args
+      return (
+        isinstance(ld, Load)
+        and ld.buf is in_buf
+        and f_facts.same_expr(ld.index, expected_r)
+        and m_buf is not None
+        and isinstance(ml, Load)
+        and ml.buf is m_buf
+        and f_facts.same_expr(ml.index, row_flat)
+      )
+    return isinstance(inner, Load) and inner.buf is in_buf and f_facts.same_expr(inner.index, expected_r)
+
+  weight_expr: Expr | None = None
+  if _is_exp_score(fv):
+    weight_expr = None
+  elif isinstance(fv, Prim) and fv.op == "mul" and len(fv.args) == 2:
+    a, b = fv.args
+    if _is_exp_score(a) and is_pure_expr(b) and not _expr_uses_uids(b, {in_buf.uid}):
+      weight_expr = b
+    elif _is_exp_score(b) and is_pure_expr(a) and not _expr_uses_uids(a, {in_buf.uid}):
+      weight_expr = a
+    else:
+      return None
+  else:
+    return None
+
+  after = body[r_pos + 1 :]
+  stores = [t for t in after if isinstance(t, Store)]
+  if not (1 <= len(stores) <= 2) or any(not isinstance(t, (Assign, Store, ir.Comment)) for t in after):
+    return None
+  s_buf: Var | None = None
+  lse_buf: Var | None = None
+  a_vals = dict(vals)
+  for t in after:
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      a_vals[t.var.uid] = t.value
+  for st in stores:
+    if st.atomic is not None or not f_facts.same_expr(st.index, row_flat):
+      return None
+    ov = _resolve_local(st.value, a_vals)
+    if ov is f.result:
+      s_buf = st.buf
+    elif (
+      m_buf is not None
+      and isinstance(ov, Prim)
+      and ov.op == "add"
+      and len(ov.args) == 2
+      and (
+        (
+          isinstance(ov.args[0], Prim)
+          and ov.args[0].op == "log"
+          and ov.args[0].args == (f.result,)
+          and isinstance(ov.args[1], Load)
+          and ov.args[1].buf is m_buf
+          and f_facts.same_expr(ov.args[1].index, row_flat)
+        )
+        or (
+          isinstance(ov.args[1], Prim)
+          and ov.args[1].op == "log"
+          and ov.args[1].args == (f.result,)
+          and isinstance(ov.args[0], Load)
+          and ov.args[0].buf is m_buf
+          and f_facts.same_expr(ov.args[0].index, row_flat)
+        )
+      )
+    ):
+      lse_buf = st.buf
+    else:
+      return None
+  if s_buf is None and lse_buf is None:
+    return None
+  # Collect pure prefix assigns needed for weight_expr (excluding in_buf / m_buf loads)
+  w_prefix: list[Stmt] = []
+  if weight_expr is not None:
+    for t in body[:r_pos] + red.body:
+      if isinstance(t, Assign) and not _expr_uses_uids(t.value, {in_buf.uid} | ({m_buf.uid} if m_buf else set())):
+        w_prefix.append(t)
+  return (
+    lse_buf if lse_buf is not None else s_buf,
+    (s_buf if lse_buf is not None else None),
+    w_prefix,
+    weight_expr,
+    row_idx,
+    red.index[0],
+  )
+
+
+def _build_general_lse_cluster_tile(
+  gsc: _GeneralScoreProducer,
+  *,
+  m_buf: Var | None,
+  s_buf: Var | None,
+  lse_buf: Var | None,
+  picked_buf: Var | None,
+  picked_shifted: bool,
+  picked_out_index: tuple[Var, ...] | None,
+  picked_prefix: list[Stmt],
+  picked_idx_j: Expr | None,
+  row_sum_buf: Var | None,
+  row_sum_scale: Expr | None,
+  weight_prefix: list[Stmt],
+  weight_expr: Expr | None,
+  weight_row_idx: tuple[Var, ...] | None,
+  weight_j_var: Var | None,
+) -> IndexTile:
+  """Build ONE portable streaming ``IndexTile`` computing any subset of online LSE
+  (optionally weighted), ``m``, ``l = sum(w * exp(S - m))``, target gather ``picked``,
+  and ``row_sum / row_mean`` in a single pass over ``j in [0, N)`` with zero ``O(M*N)`` HBM."""
+  elt = gsc.elt
+  shape = (*gsc.batch_shape, gsc.m_dim)
+  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
+  origin = tuple(Var("glo", I) for _ in shape)
+  extent = tuple(Var("gle", I) for _ in shape)
+  b_vars = origin[:-1]
+  i_var = origin[-1]
+
+  body: list[Stmt] = []
+  scope = Scope("loop")
+  row_flat = row_major_index((*b_vars, i_var), shape)
+  zero_c = Const(0.0, elt)
+  one_c = Const(1.0, elt)
+
+  tgt_var: Var | None = None
+  if picked_buf is not None and picked_idx_j is not None and picked_out_index is not None:
+    p_cl = Cloner({v.uid: o for v, o in zip(picked_out_index, origin)})
+    for v in defined(picked_prefix).values():
+      p_cl.var(v)
+    for st in picked_prefix:
+      body.append(p_cl.stmt(st))
+    tgt_var = Var("gltgt", I)
+    body.append(Assign(tgt_var, p_cl.expr(picked_idx_j)))
+
+  need_lse = any(x is not None for x in (m_buf, s_buf, lse_buf)) or (picked_buf is not None and picked_shifted)
+  m_acc = Var("glm_acc", elt)
+  l_acc = Var("gll_acc", elt)
+  picked_acc = Var("glpick_acc", elt)
+  sum_acc = Var("glsum_acc", elt)
+  if need_lse:
+    body.append(Assign(m_acc, Const(float("-inf"), elt)))
+    body.append(Assign(l_acc, zero_c))
+  if tgt_var is not None:
+    body.append(Assign(picked_acc, zero_c))
+  if row_sum_buf is not None:
+    body.append(Assign(sum_acc, zero_c))
+
+  j_lp = Var("glj", I)
+  j_blk: list[Stmt] = []
+  s_val = gsc.emit_score(b_vars, i_var, j_lp, j_blk, scope)
+  s_cur = Var("gls_cur", elt)
+  j_blk.append(Assign(s_cur, s_val))
+
+  if need_lse:
+    if weight_expr is not None and weight_row_idx is not None and weight_j_var is not None:
+      w_sub = {v.uid: o for v, o in zip(weight_row_idx, origin)}
+      w_sub[weight_j_var.uid] = j_lp
+      w_cl = Cloner(w_sub)
+      for v in defined(weight_prefix).values():
+        w_cl.var(v)
+      j_blk.extend(w_cl.stmt(t) for t in weight_prefix)
+      w_cur: Expr = cast(w_cl.expr(weight_expr), elt)
+    else:
+      w_cur = one_c
+    m_new = Var("glm_new", elt)
+    is_first = cmp("eq", j_lp, ZERO)
+    j_blk.append(Assign(m_new, ops.select(is_first, s_cur, ops.prim("max", (m_acc, s_cur), elt))))
+    j_blk.append(
+      Assign(
+        l_acc,
+        ops.select(
+          is_first,
+          w_cur,
+          ops.prim(
+            "add",
+            (
+              ops.prim("mul", (l_acc, ops.prim("exp", (ops.prim("sub", (m_acc, m_new), elt),), elt)), elt),
+              ops.prim("mul", (w_cur, ops.prim("exp", (ops.prim("sub", (s_cur, m_new), elt),), elt)), elt),
+            ),
+            elt,
+          ),
+        ),
+      )
+    )
+    j_blk.append(Assign(m_acc, m_new))
+
+  if tgt_var is not None:
+    j_blk.append(Assign(picked_acc, ops.select(cmp("eq", j_lp, tgt_var), s_cur, picked_acc)))
+  if row_sum_buf is not None:
+    j_blk.append(Assign(sum_acc, ops.prim("add", (sum_acc, s_cur), elt)))
+
+  body.append(ForRange(j_lp, ZERO, gsc.n_dim, ONE, j_blk, Scope("loop")))
+
+  if m_buf is not None:
+    body.append(Store(m_buf, row_flat, m_acc))
+  if s_buf is not None:
+    body.append(Store(s_buf, row_flat, l_acc))
+  if lse_buf is not None:
+    body.append(Store(lse_buf, row_flat, ops.prim("add", (m_acc, ops.prim("log", (l_acc,), elt)), elt)))
+  if picked_buf is not None and tgt_var is not None:
+    pv = ops.prim("sub", (picked_acc, m_acc), elt) if picked_shifted else picked_acc
+    body.append(Store(picked_buf, row_flat, pv))
+  if row_sum_buf is not None:
+    sv = ops.prim("mul", (sum_acc, cast(row_sum_scale, elt)), elt) if row_sum_scale is not None else sum_acc
+    body.append(Store(row_sum_buf, row_flat, sv))
+  body.append(ReleaseScope(scope))
+
+  return IndexTile(
+    shape=shape,
+    tile_shape=tile_shape,
+    origin=origin,
+    extent=extent,
+    stages=[],
+    body=body,
+    scope=scope,
+    level="shared",
+    parallel=gsc.parallel,
+    loc=gsc.loc,
+    monoidal_tile=None,
+  )
+
+
+def _try_fuse_general_row_monoid(
+  gsc: _GeneralScoreProducer,
+  consumer: Stmt,
+  facts: IndexFacts,
+  binfo: BufferInfo,
+) -> Stmt | None:
+  """Fuse ``gsc`` into a general associative row reduction ``IndexMap(*batch, M)``
+  (or ``If(N > 0, [IndexMap(*batch, M)], [empty_map])`` from ``dsl.fold``) proven
+  associative by :func:`analyze_combiner_ir`."""
+  if isinstance(consumer, If) and len(consumer.then) == 1 and isinstance(consumer.then[0], IndexMap):
+    inner = _try_fuse_general_row_monoid(gsc, consumer.then[0], facts, binfo)
+    if inner is not None and _buf_read_counts(consumer.orelse, {gsc.out_buf.uid})[gsc.out_buf.uid] == 0:
+      return If(consumer.cond, [inner], consumer.orelse)
+    return None
+  if not isinstance(consumer, IndexMap) or consumer.ordered or consumer.scope.owned:
+    return None
+  row_shape = (*gsc.batch_shape, gsc.m_dim)
+  if facts.same_shape(consumer.shape, row_shape):
+    row_idx = consumer.index
+  elif (
+    len(consumer.shape) == len(row_shape) + 1
+    and facts.same_shape(consumer.shape[:-1], row_shape)
+    and isinstance(consumer.shape[-1], Const)
+    and consumer.shape[-1].value == 1
+  ):
+    row_idx = consumer.index[:-1]
+  else:
+    return None
+  # Check that ALL readers of gsc.out_buf live inside consumer
+  if binfo.readers.get(gsc.out_buf.uid, 0) != _buf_read_counts([consumer], {gsc.out_buf.uid})[gsc.out_buf.uid]:
+    return None
+  body = [
+    t
+    for t in consumer.body
+    if not (isinstance(t, ReleaseScope) and t.scope is consumer.scope) and not isinstance(t, ir.Comment)
+  ]
+  unwrapped_if: If | None = None
+  if len(body) == 1 and isinstance(body[0], If) and not body[0].orelse:
+    unwrapped_if = body[0]
+    inner_body = [t for t in unwrapped_if.then if not isinstance(t, (ir.Comment, ReleaseScope))]
+  else:
+    inner_body = body
+  reds = [i for i, t in enumerate(inner_body) if isinstance(t, IndexReduce)]
+  if len(reds) != 1:
+    return None
+  r_pos = reds[0]
+  red = inner_body[r_pos]
+  assert isinstance(red, IndexReduce)
+  if (
+    len(red.shape) != 1
+    or not facts.same_expr(red.shape[0], gsc.n_dim)
+    or red.where is not None
+    or red.pre
+    or red.scope.owned
+  ):
+    return None
+  if not red.folds:
+    return None
+  # Do not inline a dot-product GEMM contraction (X @ W^T) into a plain scalar
+  # row sum/mean: downstream BLAS @gemm (CPU) and 2D shared-factor GEMM tiling (CUDA)
+  # are strictly superior to serial per-row recomputation of the contraction.
+  if (
+    gsc.is_dot_contraction
+    and len(red.folds) == 1
+    and red.folds[0].op == "add"
+    and not red.folds[0].combine
+    and not red.folds[0].carries
+  ):
+    return None
+  for fld in red.folds:
+    ok_assoc, _ = _is_general_associative_fold(fld)
+    if not ok_assoc:
+      return None
+  # Verify gsc.out_buf is ONLY loaded inside red at row_major_index((*row_idx, red.index[0]), (*row_shape, n_dim))
+  outside_red = inner_body[:r_pos] + inner_body[r_pos + 1 :]
+  if _buf_read_counts(outside_red, {gsc.out_buf.uid})[gsc.out_buf.uid] != 0:
+    return None
+  exp_idx = row_major_index((*row_idx, red.index[0]), (*row_shape, gsc.n_dim))
+  f_check = facts.fork()
+  for t in inner_body[:r_pos]:
+    f_check.record_stmt(t)
+  if not _all_buf_loads_at([red], gsc.out_buf, exp_idx, f_check):
+    return None
+
+  # Build portable streaming IndexTile(*batch, M) with gsc inlined inside red!
+  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(row_shape)
+  origin = tuple(Var("gmo", I) for _ in row_shape)
+  extent = tuple(Var("gme", I) for _ in row_shape)
+  b_vars = origin[:-1]
+  i_var = origin[-1]
+  scope = Scope("loop")
+
+  sub_c: dict[int, Expr] = {a.uid: b for a, b in zip(row_idx, origin)}
+  if len(consumer.index) == len(row_idx) + 1:
+    sub_c[consumer.index[-1].uid] = ZERO
+  cl = Cloner(sub_c, home=scope)
+
+  def _rewrite_stmts(stmts_in: list[Stmt]) -> list[Stmt]:
+    res: list[Stmt] = []
+    for t in stmts_in:
+      if t is red:
+        new_j = cl.var(red.index[0])
+        score_stmts: list[Stmt] = []
+        s_val = gsc.emit_score(b_vars, i_var, new_j, score_stmts, scope)
+        s_var = Var("gms_cur", gsc.elt)
+        score_stmts.append(Assign(s_var, s_val))
+        cloned_red = cl.stmt(red)
+        assert isinstance(cloned_red, IndexReduce)
+        rewritten_red = _replace_buf_loads_stmt(cloned_red, gsc.out_buf, s_var)
+        assert isinstance(rewritten_red, IndexReduce)
+        rewritten_red = replace(rewritten_red, body=[*score_stmts, *rewritten_red.body], home=scope)
+        res.append(rewritten_red)
+      else:
+        res.append(cl.stmt(t))
+    return res
+
+  if unwrapped_if is not None:
+    tile_body: list[Stmt] = [If(cl.expr(unwrapped_if.cond), _rewrite_stmts(inner_body), []), ReleaseScope(scope)]
+  else:
+    tile_body = [*_rewrite_stmts(inner_body), ReleaseScope(scope)]
+
+  return IndexTile(
+    shape=row_shape,
+    tile_shape=tile_shape,
+    origin=origin,
+    extent=extent,
+    stages=[],
+    body=tile_body,
+    scope=scope,
+    level="shared",
+    parallel=consumer.parallel or gsc.parallel,
+    loc=consumer.loc or gsc.loc,
+    monoidal_tile=None,
+  )
+
+
+def _compose_score_expr_onto_gsc(
+  gsc: _GeneralScoreProducer,
+  expr: Expr,
+  prefix_stmts: list[Stmt],
+  src_row_idx: tuple[Var, ...],
+  src_j_var: Var,
+) -> _GeneralScoreProducer:
+  """Compose a pure scalar transform ``expr`` (reading ``gsc.out_buf`` at ``(src_row_idx, src_j_var)``)
+  onto ``gsc``, returning an updated :class:`_GeneralScoreProducer`."""
+  prev_v = Var("gsc_m", gsc.elt)
+  sub: dict[int, Expr] = {a.uid: b for a, b in zip(src_row_idx[:-1], gsc.batch_index)}
+  sub[src_row_idx[-1].uid] = gsc.i_var
+  sub[src_j_var.uid] = gsc.j_var
+  cl = Cloner(sub)
+  rewritten_stmts = [_replace_buf_loads_stmt(cl.stmt(t), gsc.out_buf, prev_v) for t in prefix_stmts]
+  rewritten_val = _replace_buf_loads_expr(cl.expr(expr), gsc.out_buf, prev_v)
+  return replace(
+    gsc,
+    body_stmts=[*gsc.body_stmts, Assign(prev_v, gsc.value_expr), *rewritten_stmts],
+    value_expr=rewritten_val,
+  )
+
+
+def _match_general_row_max_mod(
+  s: Stmt,
+  in_buf: Var,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+) -> tuple[Var, Expr, list[Stmt], tuple[Var, ...], Var] | None:
+  """Match ``m_buf[b.., i] = reduce_j(max, F(in_buf[b.., i, j]))`` for ANY pure scalar ``F``."""
+  if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+    return None
+  if facts.same_shape(s.shape, (*batch_shape, m_dim)):
+    row_idx = s.index
+  elif (
+    len(s.shape) == len(batch_shape) + 2
+    and facts.same_shape(s.shape[:-1], (*batch_shape, m_dim))
+    and isinstance(s.shape[-1], Const)
+    and s.shape[-1].value == 1
+  ):
+    row_idx = s.index[:-1]
+  else:
+    return None
+  body = _unwrap_nonempty_if(s.body, n_dim, facts)
+  reds = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
+  stores = [t for t in body if isinstance(t, Store)]
+  if (
+    len(reds) != 1
+    or len(stores) != 1
+    or any(not isinstance(t, (Assign, IndexReduce, Store, Check, ir.Comment)) for t in body)
+  ):
+    return None
+  red = body[reds[0]]
+  st = stores[0]
+  assert isinstance(red, IndexReduce)
+  if len(red.shape) != 1 or not facts.same_expr(red.shape[0], n_dim) or len(red.folds) != 1 or st.atomic is not None:
+    return None
+  f = red.folds[0]
+  if f.op != "max" or f.init is not None or f.combine or f.carries:
+    return None
+  expected_r = row_major_index((*row_idx, red.index[0]), (*batch_shape, m_dim, n_dim))
+  row_flat = row_major_index(row_idx, (*batch_shape, m_dim))
+  if not _all_buf_loads_at(body[: reds[0]] + [red], in_buf, expected_r, facts):
+    return None
+  f_facts = facts.fork()
+  vals: dict[int, Expr] = {}
+  for t in body + red.body:
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+  if _resolve_local(st.value, vals) is not f.result or not f_facts.same_expr(st.index, row_flat):
+    return None
+  fv = _resolve_local(f.value, vals)
+  if not is_pure_expr(fv):
+    return None
+  return st.buf, fv, [], row_idx, red.index[0]
+
+
+def _match_general_row_sum_exp_mod(
+  s: Stmt,
+  in_buf: Var,
+  m_buf: Var,
+  ref_mod_expr: Expr,
+  ref_row_idx: tuple[Var, ...],
+  ref_j_var: Var,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+) -> Var | None:
+  """Match ``l_buf[b.., i] = reduce_j(add, exp(F(in_buf[b.., i, j]) - m_buf[b.., i]))``
+  verifying ``F`` matches ``ref_mod_expr``."""
+  if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+    return None
+  if facts.same_shape(s.shape, (*batch_shape, m_dim)):
+    row_idx = s.index
+  elif (
+    len(s.shape) == len(batch_shape) + 2
+    and facts.same_shape(s.shape[:-1], (*batch_shape, m_dim))
+    and isinstance(s.shape[-1], Const)
+    and s.shape[-1].value == 1
+  ):
+    row_idx = s.index[:-1]
+  else:
+    return None
+  body = _unwrap_nonempty_if(s.body, n_dim, facts)
+  reds = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
+  stores = [t for t in body if isinstance(t, Store)]
+  if len(reds) != 1 or len(stores) != 1:
+    return None
+  red = body[reds[0]]
+  st = stores[0]
+  assert isinstance(red, IndexReduce)
+  if len(red.shape) != 1 or not facts.same_expr(red.shape[0], n_dim) or len(red.folds) != 1 or st.atomic is not None:
+    return None
+  f = red.folds[0]
+  if f.op != "add" or f.combine or f.carries or not (isinstance(f.init, Const) and float(f.init.value) == 0.0):
+    return None
+  f_facts = facts.fork()
+  vals: dict[int, Expr] = {}
+  for t in body + red.body:
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+  fv = _resolve_local(f.value, vals)
+  if not (isinstance(fv, Prim) and fv.op == "exp" and len(fv.args) == 1):
+    return None
+  sub_e = fv.args[0]
+  if not (isinstance(sub_e, Prim) and sub_e.op == "sub" and len(sub_e.args) == 2):
+    return None
+  lhs, rhs = sub_e.args
+  row_flat = row_major_index(row_idx, (*batch_shape, m_dim))
+  if not (isinstance(rhs, Load) and rhs.buf is m_buf and f_facts.same_expr(rhs.index, row_flat)):
+    return None
+  if _resolve_local(st.value, vals) is not f.result or not f_facts.same_expr(st.index, row_flat):
+    return None
+  expected_r = row_major_index((*row_idx, red.index[0]), (*batch_shape, m_dim, n_dim))
+  if not _all_buf_loads_at(body[: reds[0]] + [red], in_buf, expected_r, facts):
+    return None
+  # Check lhs matches ref_mod_expr under index renaming (with in_buf loads canonicalized)
+  sentinel = Var("s_canon", in_buf.type.elt)
+  cl_ref = Cloner({a.uid: b for a, b in zip(ref_row_idx, row_idx)} | {ref_j_var.uid: red.index[0]})
+  lhs_c = _replace_buf_loads_expr(lhs, in_buf, sentinel)
+  ref_c = _replace_buf_loads_expr(cl_ref.expr(ref_mod_expr), in_buf, sentinel)
+  if not ir.same(lhs_c, ref_c):
+    return None
+  return st.buf
+
+
+def _match_general_ew_softmax_prob_mod(
+  s: Stmt,
+  in_buf: Var,
+  m_buf: Var,
+  l_buf: Var,
+  ref_mod_expr: Expr,
+  ref_row_idx: tuple[Var, ...],
+  ref_j_var: Var,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  facts: IndexFacts,
+) -> Var | None:
+  """Match ``p_buf[b.., i, j] = exp(F(in_buf[b.., i, j]) - m_buf[b.., i]) / l_buf[b.., i]``."""
+  if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+    return None
+  if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
+    return None
+  body = [t for t in s.body if not isinstance(t, (ir.Comment, ReleaseScope))]
+  stores = [t for t in body if isinstance(t, Store)]
+  if len(stores) != 1 or any(not isinstance(t, (Assign, Store)) for t in body):
+    return None
+  st = stores[0]
+  if st.atomic is not None:
+    return None
+  f_facts = facts.fork()
+  vals: dict[int, Expr] = {}
+  for t in body:
+    f_facts.record_stmt(t)
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+  full_idx = row_major_index(s.index, (*batch_shape, m_dim, n_dim))
+  row_idx = row_major_index(s.index[:-1], (*batch_shape, m_dim))
+  if not f_facts.same_expr(st.index, full_idx):
+    return None
+  sv = _resolve_local(st.value, vals)
+  if not (isinstance(sv, Prim) and sv.op == "div" and len(sv.args) == 2):
+    return None
+  num, den = sv.args
+  if not (isinstance(den, Load) and den.buf is l_buf and f_facts.same_expr(den.index, row_idx)):
+    return None
+  if not (isinstance(num, Prim) and num.op == "exp" and len(num.args) == 1):
+    return None
+  sub_e = num.args[0]
+  if not (isinstance(sub_e, Prim) and sub_e.op == "sub" and len(sub_e.args) == 2):
+    return None
+  lhs, rhs = sub_e.args
+  if not (isinstance(rhs, Load) and rhs.buf is m_buf and f_facts.same_expr(rhs.index, row_idx)):
+    return None
+  if not _all_buf_loads_at(body, in_buf, full_idx, facts):
+    return None
+  sentinel = Var("s_canon", in_buf.type.elt)
+  cl_ref = Cloner({a.uid: b for a, b in zip(ref_row_idx, s.index[:-1])} | {ref_j_var.uid: s.index[-1]})
+  lhs_c = _replace_buf_loads_expr(lhs, in_buf, sentinel)
+  ref_c = _replace_buf_loads_expr(cl_ref.expr(ref_mod_expr), in_buf, sentinel)
+  if not ir.same(lhs_c, ref_c):
+    return None
+  return st.buf
+
+
+def _match_general_value_contraction(
+  s: Stmt,
+  in_buf: Var,
+  batch_shape: tuple[Expr, ...],
+  m_dim: Expr,
+  n_dim: Expr,
+  elt: ScalarType,
+  facts: IndexFacts,
+) -> tuple[Var, Expr, TileStage, tuple[Var, ...], Expr | None, tuple[Var, ...], Var] | None:
+  """Match ``O[b.., i, d] = reduce_j(add, F(in_buf[b.., i, j]) * V[b.., j, d])`` where ``F``
+  is any pure scalar transform (e.g. sigmoid, exp, Cauchy) independent of ``d``."""
+  if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 2 or s.scope.owned:
+    return None
+  if not facts.same_shape(s.shape[:-1], (*batch_shape, m_dim)):
+    return None
+  body = [t for t in s.body if not isinstance(t, (ir.Comment, ReleaseScope))]
+  reds = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
+  if len(reds) != 1:
+    return None
+  r_pos = reds[0]
+  red = body[r_pos]
+  assert isinstance(red, IndexReduce)
+  if len(red.shape) != 1 or not facts.same_expr(red.shape[0], n_dim) or len(red.folds) != 1 or red.where is not None:
+    return None
+  fold = red.folds[0]
+  if (
+    fold.op != "add"
+    or fold.combine
+    or fold.carries
+    or fold.a.type is not elt
+    or not (isinstance(fold.init, Const) and float(fold.init.value) == 0.0)
+  ):
+    return None
+  before = body[:r_pos]
+  after = body[r_pos + 1 :]
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in before + red.body):
+    return None
+  stores = [t for t in after if isinstance(t, Store)]
+  if len(stores) != 1 or any(not isinstance(t, (Assign, Store, ir.Comment)) for t in after):
+    return None
+  st = stores[0]
+  if st.atomic is not None or st.buf.type.elt is not elt:
+    return None
+  local_facts = facts.fork()
+  all_assigns = [t for t in before + red.body + after if isinstance(t, Assign)]
+  assign_map = {t.var.uid: t for t in all_assigns}
+  order_map = {t.var.uid: k for k, t in enumerate(all_assigns)}
+  vals = {t.var.uid: t.value for t in all_assigns}
+  for t in all_assigns:
+    local_facts.record_stmt(t)
+  expected_o = row_major_index(s.index, s.shape)
+  if not local_facts.same_expr(st.index, expected_o) or _resolve_local(st.value, vals) is not fold.result:
+    return None
+  fv = _resolve_local(fold.value, vals)
+  if not (isinstance(fv, Prim) and fv.op == "mul" and len(fv.args) == 2):
+    return None
+  i_var, d_var = s.index[-2], s.index[-1]
+  j_var = red.index[0]
+  expected_p = row_major_index((*s.index[:-1], j_var), (*batch_shape, m_dim, n_dim))
+  if not _all_buf_loads_at(before + [red], in_buf, expected_p, facts):
+    return None
+  a, b = fv.args
+  ua = _expr_uses_uids(a, {in_buf.uid})
+  ub = _expr_uses_uids(b, {in_buf.uid})
+  if ua and not ub:
+    w_expr, v_expr = a, b
+  elif ub and not ua:
+    w_expr, v_expr = b, a
+  else:
+    return None
+  if not is_pure_expr(w_expr) or _expr_uses_uids(w_expr, {d_var.uid}):
+    return None
+  if not is_pure_expr(v_expr) or _expr_uses_uids(v_expr, {i_var.uid}):
+    return None
+  d_dim = s.shape[-1]
+  v_stage = _build_stage(v_expr, (j_var, d_var), (n_dim, d_dim), assign_map, order_map, "v")
+  is_plain = isinstance(w_expr, Load) and w_expr.buf is in_buf
+  return st.buf, d_dim, v_stage, s.index[:-2], (None if is_plain else w_expr), s.index[:-1], j_var
+
+
+def _try_fuse_general_chain(
+  block: list[Stmt],
+  k: int,
+  walk_facts: IndexFacts,
+  binfo: BufferInfo,
+  owner: Scope,
+) -> tuple[list[Stmt], set[int], int, IndexFacts] | None:
+  """Tier 2 generalized monoidal tiling for non-dot/non-sqdist score producers,
+  arbitrary pointwise post-score transforms (softcap, bias, mask, sigmoid, L1,
+  cosine, Cauchy, RBF), weighted LSE, multi-summary CCE clusters, and general
+  associative row monoids verified by :func:`analyze_combiner_ir`."""
+  prod = _match_general_score_producer(block, k, walk_facts, binfo)
+  if prod is None:
+    return None
+  gsc, pos, hoist_prod, facts0 = prod
+  n = len(block)
+
+  def _scan_next(p: int, f: IndexFacts, hoist: list[Stmt], skip_indep: set[int] | None = None) -> int | None:
+    while p < n:
+      t = block[p]
+      if isinstance(t, (ir.Comment, ir.Alloc, Check)):
+        f.record_stmt(t)
+        hoist.append(t)
+        p += 1
+        continue
+      if isinstance(t, Assign) and not isinstance(t.var.type, BufType) and is_pure_expr(t.value):
+        f.record_stmt(t)
+        hoist.append(t)
+        p += 1
+        continue
+      if isinstance(t, IndexMap):
+        if skip_indep is not None and all(v == 0 for v in _buf_read_counts([t], skip_indep).values()):
+          hoist.append(t)
+          p += 1
+          continue
+        return p
+      if isinstance(t, If):
+        return p
+      return None
+    return None
+
+  def _emit_clean_hoist(hoists: list[Stmt], dead: set[int]) -> list[Stmt]:
+    res: list[Stmt] = []
+    for h_st in hoists:
+      if isinstance(h_st, (ir.Alloc, ir.Release)) and h_st.var.uid in dead:
+        continue
+      res.append(h_st)
+    res.extend(gsc.pre_checks)
+    return res
+
+  # --- Consumer 1: General Softmax @ V Attention ---
+  f1 = facts0.fork()
+  h1: list[Stmt] = []
+  p1 = _scan_next(pos, f1, h1)
+  if p1 is not None and isinstance(block[p1], IndexMap):
+    m_buf: Var | None = None
+    e_buf: Var | None = None
+    e_pos: int | None = None
+    hm: list[Stmt] = []
+    f_ae = f1.fork()
+    c_stmts = list(gsc.matched_stmts)
+
+    m_exp = _match_row_max_transform_map(
+      block[p1], gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f1, want_exp=True
+    )
+    if m_exp is not None:
+      e_buf, m_buf, _ = m_exp
+      e_pos = p1
+      c_stmts.append(block[p1])
+    else:
+      m_only = _match_row_reduce_map(block[p1], gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f1, want_op="max")
+      if m_only is not None:
+        m_buf = m_only
+        c_stmts.append(block[p1])
+        p1b = _scan_next(p1 + 1, f_ae, hm)
+        if p1b is not None and isinstance(block[p1b], IndexMap):
+          eb = _match_ew_row_transform_map(
+            block[p1b], gsc.out_buf, m_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f_ae, "exp_sub"
+          )
+          if eb is not None:
+            e_buf = eb
+            e_pos = p1b
+            c_stmts.append(block[p1b])
+
+    if e_buf is not None and e_pos is not None and e_buf.uid in binfo.local_allocs and e_buf.uid not in binfo.escapes:
+      h2: list[Stmt] = []
+      f2 = f_ae.fork()
+      p2 = _scan_next(e_pos + 1, f2, h2)
+      l_buf: Var | None = None
+      p_buf: Var | None = None
+      p_pos: int | None = None
+      hl: list[Stmt] = []
+      f_ap = f2.fork()
+      if p2 is not None and isinstance(block[p2], IndexMap):
+        m_div = _match_row_sum_div_map(block[p2], e_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f2)
+        if m_div is not None:
+          p_buf, l_buf = m_div
+          p_pos = p2
+          c_stmts.append(block[p2])
+        else:
+          l_only = _match_row_reduce_map(block[p2], e_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f2, want_op="add")
+          if l_only is not None:
+            l_buf = l_only
+            c_stmts.append(block[p2])
+            p2b = _scan_next(p2 + 1, f_ap, hl)
+            if p2b is not None and isinstance(block[p2b], IndexMap):
+              pb = _match_ew_row_transform_map(
+                block[p2b], e_buf, l_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f_ap, "div"
+              )
+              if pb is not None:
+                p_buf = pb
+                p_pos = p2b
+                c_stmts.append(block[p2b])
+
+      if p_buf is not None and p_pos is not None and p_buf.uid in binfo.local_allocs and p_buf.uid not in binfo.escapes:
+        h3: list[Stmt] = []
+        f3 = f_ap.fork()
+        p3 = _scan_next(p_pos + 1, f3, h3, skip_indep={gsc.out_buf.uid, e_buf.uid, p_buf.uid})
+        if p3 is not None and isinstance(block[p3], IndexMap):
+          m_val = _match_value_contraction(block[p3], p_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, gsc.elt, f3)
+          if m_val is not None:
+            o_buf, d_dim, v_stage, v_batch = m_val
+            c_stmts.append(block[p3])
+            dead = gsc.dead_uids | {e_buf.uid, p_buf.uid}
+            in_chain = _buf_read_counts(c_stmts, dead)
+            if all(binfo.readers.get(u, 0) == in_chain[u] for u in dead):
+              # Drop m_buf / l_buf if dead too
+              m_keep = m_buf
+              if m_buf is not None and m_buf.uid in binfo.local_allocs and m_buf.uid not in binfo.escapes:
+                if binfo.readers.get(m_buf.uid, 0) == _buf_read_counts(c_stmts, {m_buf.uid})[m_buf.uid]:
+                  dead.add(m_buf.uid)
+                  m_keep = None
+              l_keep = l_buf
+              if l_buf is not None and l_buf.uid in binfo.local_allocs and l_buf.uid not in binfo.escapes:
+                if binfo.readers.get(l_buf.uid, 0) == _buf_read_counts(c_stmts, {l_buf.uid})[l_buf.uid]:
+                  dead.add(l_buf.uid)
+                  l_keep = None
+              emitted = _emit_clean_hoist(hoist_prod + h1 + hm + h2 + hl + h3, dead)
+              emitted.append(_build_general_softmax_attn_tile(gsc, o_buf, d_dim, v_stage, v_batch, m_keep, l_keep))
+              return emitted, dead, p3 + 1, f3
+
+    # Also check training form with arbitrary fused score transform F(S):
+    # S -> M=max(F(S)) -> L=sum(exp(F(S)-M)) -> P=exp(F(S)-M)/L -> O=P@V
+    if e_buf is None:
+      g_max = _match_general_row_max_mod(block[p1], gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, f1)
+      if g_max is not None:
+        m_buf_t, mod_expr, mod_pre, mod_ridx, mod_jvar = g_max
+        ft2 = f1.fork()
+        ht2: list[Stmt] = []
+        tp2 = _scan_next(p1 + 1, ft2, ht2)
+        if tp2 is not None and isinstance(block[tp2], IndexMap):
+          l_buf_t = _match_general_row_sum_exp_mod(
+            block[tp2], gsc.out_buf, m_buf_t, mod_expr, mod_ridx, mod_jvar, gsc.batch_shape, gsc.m_dim, gsc.n_dim, ft2
+          )
+          if l_buf_t is not None:
+            ft3 = ft2.fork()
+            ht3: list[Stmt] = []
+            tp3 = _scan_next(tp2 + 1, ft3, ht3)
+            if tp3 is not None and isinstance(block[tp3], IndexMap):
+              p_buf_t = _match_general_ew_softmax_prob_mod(
+                block[tp3],
+                gsc.out_buf,
+                m_buf_t,
+                l_buf_t,
+                mod_expr,
+                mod_ridx,
+                mod_jvar,
+                gsc.batch_shape,
+                gsc.m_dim,
+                gsc.n_dim,
+                ft3,
+              )
+              if p_buf_t is not None and p_buf_t.uid in binfo.local_allocs and p_buf_t.uid not in binfo.escapes:
+                ft4 = ft3.fork()
+                ht4: list[Stmt] = []
+                tp4 = _scan_next(tp3 + 1, ft4, ht4, skip_indep={gsc.out_buf.uid, p_buf_t.uid})
+                if tp4 is not None and isinstance(block[tp4], IndexMap):
+                  m_val = _match_value_contraction(
+                    block[tp4], p_buf_t, gsc.batch_shape, gsc.m_dim, gsc.n_dim, gsc.elt, ft4
+                  )
+                  if m_val is not None:
+                    o_buf, d_dim, v_stage, v_batch = m_val
+                    t_stmts = [*gsc.matched_stmts, block[p1], block[tp2], block[tp3], block[tp4]]
+                    dead = gsc.dead_uids | {p_buf_t.uid}
+                    in_chain = _buf_read_counts(t_stmts, dead)
+                    if all(binfo.readers.get(u, 0) == in_chain[u] for u in dead):
+                      gsc_eff = (
+                        gsc
+                        if isinstance(mod_expr, Load) and mod_expr.buf is gsc.out_buf
+                        else _compose_score_expr_onto_gsc(gsc, mod_expr, mod_pre, mod_ridx, mod_jvar)
+                      )
+                      emitted = _emit_clean_hoist(hoist_prod + h1 + ht2 + ht3 + ht4, dead)
+                      emitted.append(
+                        _build_general_softmax_attn_tile(gsc_eff, o_buf, d_dim, v_stage, v_batch, m_buf_t, l_buf_t)
+                      )
+                      return emitted, dead, tp4 + 1, ft4
+
+  # --- Consumer 2: Direct Weight @ V (e.g. sigmoid(Q@K^T) @ V, exp(-gamma*d2) @ V, cauchy @ V) ---
+  f_dir = facts0.fork()
+  h_dir: list[Stmt] = []
+  p_dir = _scan_next(pos, f_dir, h_dir, skip_indep={gsc.out_buf.uid})
+  if p_dir is not None and isinstance(block[p_dir], IndexMap):
+    m_val_g = _match_general_value_contraction(
+      block[p_dir], gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, gsc.elt, f_dir
+    )
+    if m_val_g is not None:
+      o_buf, d_dim, v_stage, v_batch, w_mod_expr, w_ridx, w_jvar = m_val_g
+      c_stmts = [*gsc.matched_stmts, block[p_dir]]
+      dead = set(gsc.dead_uids)
+      in_chain = _buf_read_counts(c_stmts, dead)
+      if all(binfo.readers.get(u, 0) == in_chain[u] for u in dead):
+        gsc_eff = gsc if w_mod_expr is None else _compose_score_expr_onto_gsc(gsc, w_mod_expr, [], w_ridx, w_jvar)
+        emitted = _emit_clean_hoist(hoist_prod + h_dir, dead)
+        emitted.append(_build_general_direct_attn_tile(gsc_eff, o_buf, d_dim, v_stage, v_batch))
+        return emitted, dead, p_dir + 1, f_dir
+
+  # --- Consumer 3: General Online LSE / Weighted LSE / Multi-Summary Row Cluster ---
+  # Collect a contiguous window of row summaries reading gsc.out_buf (and optional dead Z = S - M).
+  fl = facts0.fork()
+  hl_all: list[Stmt] = []
+  cl_stmts = list(gsc.matched_stmts)
+  m_buf_c: Var | None = None
+  z_buf_c: Var | None = None
+  s_buf_c: Var | None = None
+  lse_buf_c: Var | None = None
+  picked_buf_c: Var | None = None
+  picked_shifted_c = False
+  picked_idx_vars: tuple[Var, ...] | None = None
+  picked_prefix_c: list[Stmt] = []
+  picked_j_c: Expr | None = None
+  picked_red_patch: tuple[IndexReduce, int, Var] | None = None
+  row_sum_buf_c: Var | None = None
+  row_sum_scale_c: Expr | None = None
+  w_prefix_c: list[Stmt] = []
+  w_expr_c: Expr | None = None
+  w_row_idx_c: tuple[Var, ...] | None = None
+  w_j_var_c: Var | None = None
+
+  cur_p = pos
+  last_matched_p: int | None = None
+  seen_any_lse = False
+  post_hoist_pending: list[Stmt] = []
+  post_after_tile: list[Stmt] = []
+  while cur_p < n and cur_p - pos <= 48:
+    t = block[cur_p]
+    if isinstance(t, (ir.Comment, ir.Alloc, Check)):
+      fl.record_stmt(t)
+      post_hoist_pending.append(t)
+      cur_p += 1
+      continue
+    if isinstance(t, Assign) and not isinstance(t.var.type, BufType) and is_pure_expr(t.value):
+      fl.record_stmt(t)
+      post_hoist_pending.append(t)
+      cur_p += 1
+      continue
+    if isinstance(t, IndexReduce):
+      # Vertical fusion may merge picked = S[arange(M), tgt] directly into a trailing 1D loss IndexReduce!
+      if seen_any_lse and picked_buf_c is None and len(gsc.batch_shape) == 0:
+        forb = {gsc.out_buf.uid} | {b.uid for b in (m_buf_c, s_buf_c, z_buf_c, lse_buf_c) if b is not None}
+        pk_src_r = None
+        pk_r = _match_cce_picked_reduce(t, gsc.out_buf, gsc.m_dim, gsc.n_dim, fl, forb)
+        if pk_r is not None:
+          pk_src_r = False
+        elif z_buf_c is not None:
+          pk_r = _match_cce_picked_reduce(t, z_buf_c, gsc.m_dim, gsc.n_dim, fl, forb)
+          if pk_r is not None:
+            pk_src_r = True
+        if pk_r is not None and pk_src_r is not None:
+          load_pos_r, load_var_r, idx_pref_r, idx_j_r = pk_r
+          pk_buf_new = Var("gl_pk", BufType(gsc.elt))
+          picked_buf_c = pk_buf_new
+          picked_shifted_c = pk_src_r
+          picked_idx_vars = t.index
+          picked_prefix_c = idx_pref_r
+          picked_j_c = idx_j_r
+          picked_red_patch = (t, load_pos_r, load_var_r)
+          hl_all.extend(post_hoist_pending)
+          post_hoist_pending = []
+          cl_stmts.append(t)
+          last_matched_p = cur_p
+          cur_p += 1
+          dead_try = set(gsc.dead_uids) | ({z_buf_c.uid} if z_buf_c is not None else set())
+          if all(binfo.readers.get(u, 0) == _buf_read_counts(cl_stmts, dead_try)[u] for u in dead_try):
+            owner.owned.append(pk_buf_new)
+            m_keep_c = m_buf_c
+            if m_buf_c is not None and m_buf_c.uid in binfo.local_allocs and m_buf_c.uid not in binfo.escapes:
+              if binfo.readers.get(m_buf_c.uid, 0) == _buf_read_counts(cl_stmts, {m_buf_c.uid})[m_buf_c.uid]:
+                dead_try.add(m_buf_c.uid)
+                m_keep_c = None
+            emitted = _emit_clean_hoist(hoist_prod + hl_all, dead_try)
+            emitted.append(ir.Alloc(pk_buf_new, gsc.m_dim, zero=False))
+            emitted.append(
+              _build_general_lse_cluster_tile(
+                gsc,
+                m_buf=m_keep_c,
+                s_buf=s_buf_c,
+                lse_buf=lse_buf_c,
+                picked_buf=picked_buf_c,
+                picked_shifted=picked_shifted_c,
+                picked_out_index=picked_idx_vars,
+                picked_prefix=picked_prefix_c,
+                picked_idx_j=picked_j_c,
+                row_sum_buf=row_sum_buf_c,
+                row_sum_scale=row_sum_scale_c,
+                weight_prefix=w_prefix_c,
+                weight_expr=w_expr_c,
+                weight_row_idx=w_row_idx_c,
+                weight_j_var=w_j_var_c,
+              )
+            )
+            emitted.extend(post_after_tile)
+            red_orig, lp_r, lv_r = picked_red_patch
+            new_rbody = list(red_orig.body)
+            new_rbody[lp_r] = Assign(lv_r, Load(pk_buf_new, red_orig.index[0]))
+            emitted.append(replace(red_orig, body=new_rbody))
+            return emitted, dead_try, last_matched_p + 1, fl
+      break
+    if not isinstance(t, IndexMap):
+      break
+    watch_uids = {gsc.out_buf.uid} | ({z_buf_c.uid} if z_buf_c is not None else set())
+    if all(v == 0 for v in _buf_read_counts([t], watch_uids).values()):
+      # Independent map: hoist before tile if it doesn't depend on tile outputs, else defer after tile!
+      written_so_far = {b.uid for b in (m_buf_c, s_buf_c, lse_buf_c, picked_buf_c, row_sum_buf_c) if b is not None}
+      if all(v == 0 for v in _buf_read_counts([t], written_so_far).values()):
+        post_hoist_pending.append(t)
+      else:
+        post_after_tile.append(t)
+      cur_p += 1
+      continue
+
+    matched_here = False
+    # 3-single: Vertically-fused 1-map LSE (max + sum([w *] exp(S - m)) + m + log(l))
+    if m_buf_c is None and z_buf_c is None and s_buf_c is None and lse_buf_c is None:
+      sm1 = _match_single_map_lse(t, gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl)
+      if sm1 is not None:
+        lse_buf_c, w_prefix_c, w_expr_c, w_row_idx_c, w_j_var_c = sm1
+        seen_any_lse = True
+        matched_here = True
+    # 3a. M + Z = S - M (fused) or standalone M = max(S)
+    if not matched_here and m_buf_c is None and z_buf_c is None:
+      m_sub = _match_row_max_transform_map(t, gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, want_exp=False)
+      if m_sub is not None:
+        z_buf_c, m_buf_c, _ = m_sub
+        seen_any_lse = True
+        matched_here = True
+      else:
+        m_only = _match_row_reduce_map(t, gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, want_op="max")
+        if m_only is not None:
+          m_buf_c = m_only
+          seen_any_lse = True
+          matched_here = True
+    # 3b. Z = S - M (unfused)
+    if not matched_here and m_buf_c is not None and z_buf_c is None:
+      zb = _match_ew_row_transform_map(t, gsc.out_buf, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, "sub")
+      if zb is not None and zb.uid in binfo.local_allocs and zb.uid not in binfo.escapes:
+        z_buf_c = zb
+        matched_here = True
+    # 3c. Weighted or unweighted sum(exp(S - M)) / lse = M + log(sum(w * exp(S - M)))
+    if not matched_here and s_buf_c is None and lse_buf_c is None:
+      if z_buf_c is not None:
+        wm = _match_row_weighted_sum_exp_map(
+          t, z_buf_c, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fused_sub_m=False
+        )
+      elif m_buf_c is not None:
+        wm = _match_row_weighted_sum_exp_map(
+          t, gsc.out_buf, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fused_sub_m=True
+        )
+      else:
+        wm = None
+      if wm is not None:
+        out_b, opt_sb, wp, we, wri, wjv = wm
+        if opt_sb is not None:
+          lse_buf_c, s_buf_c = out_b, opt_sb
+        elif m_buf_c is not None and _buf_read_counts([t], {m_buf_c.uid})[m_buf_c.uid] > (1 if z_buf_c is None else 0):
+          lse_buf_c = out_b
+        else:
+          # Check if out_b stored log(sum)+m vs sum
+          has_log = any(
+            isinstance(ex, Prim) and ex.op == "log"
+            for st_ in ir.walk_stmts([t])
+            for root_e in ir.stmt_exprs(st_)
+            for ex in ir.walk_expr(root_e)
+          )
+          if has_log:
+            lse_buf_c = out_b
+          else:
+            s_buf_c = out_b
+        w_prefix_c, w_expr_c, w_row_idx_c, w_j_var_c = wp, we, wri, wjv
+        seen_any_lse = True
+        matched_here = True
+    # 3d. Picked target gather S[i, tgt[i]] or Z[i, tgt[i]]
+    if not matched_here and picked_buf_c is None and len(gsc.batch_shape) == 0:
+      pk_src = None
+      pk_m = _match_cce_picked_map(t, gsc.out_buf, gsc.m_dim, gsc.n_dim, fl)
+      if pk_m is not None:
+        pk_src = False
+      elif z_buf_c is not None:
+        pk_m = _match_cce_picked_map(t, z_buf_c, gsc.m_dim, gsc.n_dim, fl)
+        if pk_m is not None:
+          pk_src = True
+      if pk_m is not None and pk_src is not None:
+        picked_buf_c, picked_prefix_c, picked_j_c = pk_m
+        picked_shifted_c = pk_src
+        picked_idx_vars = t.index
+        matched_here = True
+    # 3e. Row sum of S (e.g. label-smoothed CCE `mean(logits, axis=1)`)
+    if not matched_here and row_sum_buf_c is None:
+      rs_only = _match_row_reduce_map(t, gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, want_op="add")
+      if rs_only is not None:
+        row_sum_buf_c = rs_only
+        row_sum_scale_c = None
+        matched_here = True
+
+    if not matched_here:
+      break
+    hl_all.extend(post_hoist_pending)
+    post_hoist_pending = []
+    cl_stmts.append(t)
+    last_matched_p = cur_p
+    cur_p += 1
+    # Check if all dead buffers (gsc.out_buf and z_buf_c) are now completely consumed!
+    dead_try = set(gsc.dead_uids) | ({z_buf_c.uid} if z_buf_c is not None else set())
+    if seen_any_lse and all(binfo.readers.get(u, 0) == _buf_read_counts(cl_stmts, dead_try)[u] for u in dead_try):
+      # Check if m_buf_c is also dead (only read inside cl_stmts)
+      m_keep_c = m_buf_c
+      if m_buf_c is not None and m_buf_c.uid in binfo.local_allocs and m_buf_c.uid not in binfo.escapes:
+        if binfo.readers.get(m_buf_c.uid, 0) == _buf_read_counts(cl_stmts, {m_buf_c.uid})[m_buf_c.uid]:
+          dead_try.add(m_buf_c.uid)
+          m_keep_c = None
+      emitted = _emit_clean_hoist(hoist_prod + hl_all, dead_try)
+      emitted.append(
+        _build_general_lse_cluster_tile(
+          gsc,
+          m_buf=m_keep_c,
+          s_buf=s_buf_c,
+          lse_buf=lse_buf_c,
+          picked_buf=picked_buf_c,
+          picked_shifted=picked_shifted_c,
+          picked_out_index=picked_idx_vars,
+          picked_prefix=picked_prefix_c,
+          picked_idx_j=picked_j_c,
+          row_sum_buf=row_sum_buf_c,
+          row_sum_scale=row_sum_scale_c,
+          weight_prefix=w_prefix_c,
+          weight_expr=w_expr_c,
+          weight_row_idx=w_row_idx_c,
+          weight_j_var=w_j_var_c,
+        )
+      )
+      emitted.extend(post_after_tile)
+      return emitted, dead_try, last_matched_p + 1, fl
+
+  # --- Consumer 4: General Associative Row Monoid (sum, max, min, logaddexp, Welford, argmin) ---
+  f_rm = facts0.fork()
+  h_rm: list[Stmt] = []
+  p_rm = _scan_next(pos, f_rm, h_rm)
+  if p_rm is not None:
+    fused_rm = _try_fuse_general_row_monoid(gsc, block[p_rm], f_rm, binfo)
+    if fused_rm is not None:
+      dead = set(gsc.dead_uids)
+      emitted = _emit_clean_hoist(hoist_prod + h_rm, dead)
+      emitted.append(fused_rm)
+      return emitted, dead, p_rm + 1, f_rm
+
+  return None
 
 
 def _fuse_block(
@@ -3111,6 +5049,17 @@ def _fuse_block(
                       changed = True
                       continue
 
+    # --- Tier 2: Generalized score-producer + streaming associative monoids ---
+    gen = _try_fuse_general_chain(block, k, walk_facts, binfo, owner)
+    if gen is not None:
+      emitted_g, dead_g, next_k, next_facts = gen
+      out.extend(emitted_g)
+      gone.update(dead_g)
+      walk_facts = next_facts
+      k = next_k
+      changed = True
+      continue
+
     out.append(s)
     k += 1
   return out, changed
@@ -3649,6 +5598,12 @@ def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
     fn.body[:] = out
     if gone_jvp:
       drop_buffers(fn, gone_jvp, drop_allocs=True)
+  # Third sweep: tile already-fused nested pairwise folds without carries
+  # (e.g. pairwise logaddexp or scalar sum_j exp(-||x-y||^2)) that pipeline's
+  # carry-only gate would otherwise skip.
+  from . import pairwise_fold
+
+  pairwise_fold.tile_pairwise_folds(fn, options, only_uncarried=True)
 
 
 __all__ = ["fuse_monoidal_tiles"]
