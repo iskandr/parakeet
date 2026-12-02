@@ -62,7 +62,8 @@ CUDA_RT_SOURCE = r"""
 #define PK_TBL_MASK (PK_TBL_CAP - 1)
 #define PK_MAX_SLOTS 2048
 #define PK_MAX_PLANS 16
-#define PK_MAX_SEGS 8
+#define PK_MAX_SEGS 64
+#define PK_SAT_SM_MULT 8
 #define PK_MAX_SCALAR_BYTES (PK_MAX_SCALARS * 8)
 #define PK_DEV_ONLY_FLAG 16
 #define PK_SYNTH_BASE UINT64_C(0xD000000000000000)
@@ -195,6 +196,7 @@ typedef struct {
 typedef struct {
   uint64_t host_addr;
   uint64_t dptr;
+  uint64_t logical_id;
   int64_t nbytes;
   int64_t cap;
   int32_t pinned;
@@ -224,6 +226,30 @@ typedef struct {
 } pk_arena_plan;
 
 #define PK_ANC_WORDS 8
+#define PK_DAG_MAX_OPS (PK_ANC_WORDS * 64)
+
+typedef struct {
+  uint64_t key;    /* device ptr for pinned buffers, unique logical_id for non-pinned */
+  int64_t size;    /* nbytes for pinned buffers, 0 for non-pinned */
+  uint8_t pinned;
+  uint8_t written;
+} pk_s1_ref;
+
+typedef struct {
+  int32_t enabled;
+  int32_t overflow;
+  int32_t n_ops;
+  int32_t last_barrier;
+  uint64_t op_anc[PK_DAG_MAX_OPS][PK_ANC_WORDS];
+  uint64_t slot_uses[PK_MAX_SLOTS][PK_ANC_WORDS];
+  int32_t op_ref_off[PK_DAG_MAX_OPS];
+  int32_t op_ref_cnt[PK_DAG_MAX_OPS];
+  uint8_t op_has_errors[PK_DAG_MAX_OPS];
+  CUdeviceptr op_flag_ptr[PK_DAG_MAX_OPS];
+  pk_s1_ref* refs;
+  int32_t n_refs;
+  int32_t cap_refs;
+} pk_step1_dag;
 
 typedef struct {
   CUgraphNode node;
@@ -258,6 +284,7 @@ typedef struct {
   int32_t n_nodes;
   int32_t cap_nodes;
   int32_t has_dag_parallel;
+  int32_t dag_parallel_nodes;
 } pk_gseg;
 
 typedef struct {
@@ -319,6 +346,7 @@ typedef struct {
   int32_t n_arena_plans;
   pk_gplan* gplans[PK_MAX_PLANS];
   int32_t n_gplans;
+  pk_step1_dag* s1_dag;
 } pk_pool;
 
 typedef struct {
@@ -338,6 +366,8 @@ typedef struct {
   int32_t graph_enabled;
   void* splitk_reduce_fn;
   pk_arena_plan* arena_plan;
+  pk_step1_dag* s1_dag;
+  uint64_t next_logical_id;
   int32_t op_idx;
   pk_gplan* gplan;
   int32_t gmode; /* 0=off, 1=recording, 2=replaying */
@@ -421,6 +451,8 @@ static void pk_gplan_clear_cuda(pk_gplan* gp) {
     gp->segs[s].nodes = NULL;
     gp->segs[s].n_nodes = 0;
     gp->segs[s].cap_nodes = 0;
+    gp->segs[s].has_dag_parallel = 0;
+    gp->segs[s].dag_parallel_nodes = 0;
   }
   gp->n_segs = 0;
 }
@@ -534,6 +566,10 @@ static void pk_pool_destroy(void* ptr) {
     free(pool->gplans[i]);
   }
   for (int i = 0; i < pool->n_arena_plans; ++i) free(pool->arena_plans[i]);
+  if (pool->s1_dag) {
+    free(pool->s1_dag->refs);
+    free(pool->s1_dag);
+  }
   free(pool);
 }
 
@@ -655,8 +691,153 @@ static int pk_pool_ensure_sk_ws(pk_pool* pool, int64_t need_bytes) {
   return 1;
 }
 
-/* Greedy first-fit interval coloring (256-byte aligned) over recorded slot lifetimes */
-static void pk_arena_pack_plan(pk_pool* pool, pk_arena_plan* p, int32_t max_op) {
+static int pk_cu_dag_enabled(void) {
+  const char* env = getenv("PARAKEET_CUDA_GRAPH_DAG");
+  if (!env || !env[0]) return 1;
+  return !(env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F');
+}
+
+static int pk_ranges_overlap(uint64_t a, int64_t sa, uint64_t b, int64_t sb) {
+  if (sa <= 0 || sb <= 0) return a == b;
+  uint64_t ua = a, ub = b;
+  uint64_t ea = ua + (uint64_t)sa;
+  uint64_t eb = ub + (uint64_t)sb;
+  return (ua < eb && ub < ea) ? 1 : 0;
+}
+
+static pk_step1_dag* pk_pool_get_s1_dag(pk_pool* pool) {
+  if (!pool) return NULL;
+  if (!pool->s1_dag) {
+    pool->s1_dag = (pk_step1_dag*)calloc(1, sizeof(pk_step1_dag));
+  }
+  return pool->s1_dag;
+}
+
+static void pk_s1_dag_reset(pk_step1_dag* d) {
+  if (!d) return;
+  d->enabled = 0;
+  d->overflow = 0;
+  d->n_ops = 0;
+  d->last_barrier = 0;
+  d->n_refs = 0;
+}
+
+static void pk_s1_dag_advance_empty(pk_step1_dag* d, int32_t target_op) {
+  while (d->n_ops < target_op && d->n_ops < PK_DAG_MAX_OPS) {
+    int32_t k = d->n_ops++;
+    memset(d->op_anc[k], 0, sizeof(d->op_anc[k]));
+    d->op_ref_off[k] = d->n_refs;
+    d->op_ref_cnt[k] = 0;
+    d->op_has_errors[k] = 0;
+    d->op_flag_ptr[k] = 0;
+  }
+}
+
+static void pk_s1_dag_barrier(pk_cu_rt* rt) {
+  pk_step1_dag* d = rt->s1_dag;
+  if (!d || !d->enabled || d->overflow) return;
+  if (rt->op_idx > PK_DAG_MAX_OPS) {
+    d->overflow = 1;
+    return;
+  }
+  if (rt->op_idx > d->n_ops) pk_s1_dag_advance_empty(d, rt->op_idx);
+  d->last_barrier = d->n_ops;
+}
+
+static void pk_s1_dag_record_op(
+    pk_cu_rt* rt, int32_t op, int is_barrier, int has_errors, CUdeviceptr flag_ptr,
+    const pk_s1_ref* refs, int32_t n_refs) {
+  pk_step1_dag* d = rt->s1_dag;
+  if (!d || !d->enabled || d->overflow) return;
+  if (op < 0 || op >= PK_DAG_MAX_OPS) {
+    d->overflow = 1;
+    return;
+  }
+  pk_s1_dag_advance_empty(d, op);
+  if (d->n_ops != op) {
+    d->overflow = 1;
+    return;
+  }
+  if (n_refs > 0) {
+    if (d->n_refs + n_refs > d->cap_refs) {
+      int32_t ncap = d->cap_refs ? d->cap_refs * 2 : 256;
+      while (ncap < d->n_refs + n_refs) ncap *= 2;
+      pk_s1_ref* nr = (pk_s1_ref*)realloc(d->refs, (size_t)ncap * sizeof(pk_s1_ref));
+      if (!nr) {
+        d->overflow = 1;
+        return;
+      }
+      d->refs = nr;
+      d->cap_refs = ncap;
+    }
+    memcpy(d->refs + d->n_refs, refs, (size_t)n_refs * sizeof(pk_s1_ref));
+  }
+  int32_t cur_off = d->n_refs;
+  d->n_refs += n_refs;
+  d->op_ref_off[op] = cur_off;
+  d->op_ref_cnt[op] = n_refs;
+  d->op_has_errors[op] = (uint8_t)(has_errors ? 1 : 0);
+  d->op_flag_ptr[op] = flag_ptr;
+  memset(d->op_anc[op], 0, sizeof(d->op_anc[op]));
+  d->n_ops = op + 1;
+
+  if (is_barrier) {
+    for (int32_t b = 0; b < op; ++b) {
+      d->op_anc[op][b >> 6] |= (UINT64_C(1) << (b & 63));
+    }
+    return;
+  }
+
+  int32_t lb = d->last_barrier;
+  if (lb > op) lb = op;
+  for (int32_t b = 0; b < lb; ++b) {
+    d->op_anc[op][b >> 6] |= (UINT64_C(1) << (b & 63));
+  }
+
+  const pk_s1_ref* cur_refs = d->refs + cur_off;
+  for (int32_t j = op - 1; j >= lb; --j) {
+    if (d->op_anc[op][j >> 6] & (UINT64_C(1) << (j & 63))) {
+      continue; /* j and all its ancestors are already recorded in op_anc[op] */
+    }
+    int conflict = 0;
+    if (has_errors && d->op_has_errors[j] && flag_ptr != 0 && flag_ptr == d->op_flag_ptr[j]) {
+      conflict = 1;
+    }
+    if (!conflict) {
+      const pk_s1_ref* prev_refs = d->refs + d->op_ref_off[j];
+      int32_t prev_cnt = d->op_ref_cnt[j];
+      for (int32_t a = 0; a < n_refs && !conflict; ++a) {
+        const pk_s1_ref* ra = &cur_refs[a];
+        for (int32_t b = 0; b < prev_cnt; ++b) {
+          const pk_s1_ref* rb = &prev_refs[b];
+          if (!ra->written && !rb->written) continue; /* RAR: concurrent reads are safe */
+          if (ra->pinned != rb->pinned) continue;
+          if (ra->pinned) {
+            if (pk_ranges_overlap(ra->key, ra->size, rb->key, rb->size)) {
+              conflict = 1;
+              break;
+            }
+          } else if (ra->key == rb->key) {
+            conflict = 1;
+            break;
+          }
+        }
+      }
+    }
+    if (conflict) {
+      d->op_anc[op][j >> 6] |= (UINT64_C(1) << (j & 63));
+      for (int w = 0; w < PK_ANC_WORDS; ++w) {
+        d->op_anc[op][w] |= d->op_anc[j][w];
+      }
+    }
+  }
+}
+
+/* Greedy first-fit interval coloring (256-byte aligned) over recorded slot lifetimes.
+   When DAG concurrency is enabled (s1_dag active and <= 512 ops), two slots may share
+   an arena offset ONLY if host liveness is disjoint AND every op that touched the
+   earlier slot is a transitive DAG ancestor of the later slot's first-use op. */
+static void pk_arena_pack_plan(pk_pool* pool, pk_arena_plan* p, int32_t max_op, const pk_step1_dag* s1_dag) {
   int32_t active[PK_MAX_SLOTS];
   int32_t n_act = 0;
   for (int32_t s = 0; s < p->n_slots; ++s) {
@@ -690,6 +871,7 @@ static void pk_arena_pack_plan(pk_pool* pool, pk_arena_plan* p, int32_t max_op) 
     active[j + 1] = key;
   }
 
+  int use_dag_pack = (s1_dag && s1_dag->enabled && !s1_dag->overflow && max_op <= PK_DAG_MAX_OPS) ? 1 : 0;
   int64_t total = 0;
   int64_t occ_lo[PK_MAX_SLOTS];
   int64_t occ_hi[PK_MAX_SLOTS];
@@ -697,10 +879,24 @@ static void pk_arena_pack_plan(pk_pool* pool, pk_arena_plan* p, int32_t max_op) 
     int32_t s = active[idx];
     int64_t sz = (p->slot_nbytes[s] + 255LL) & ~255LL;
     int32_t n_occ = 0;
+    int32_t f_op = p->first_use[s] - 1;
     for (int32_t prev = 0; prev < idx; ++prev) {
       int32_t ps = active[prev];
       if (p->slot_off[ps] < 0) continue;
-      if (p->first_use[ps] <= p->last_use[s] && p->first_use[s] <= p->last_use[ps]) {
+      int conflict = (p->first_use[ps] <= p->last_use[s] && p->first_use[s] <= p->last_use[ps]) ? 1 : 0;
+      if (!conflict && use_dag_pack) {
+        if (f_op < 0 || f_op >= s1_dag->n_ops || f_op >= PK_DAG_MAX_OPS) {
+          conflict = 1;
+        } else {
+          for (int w = 0; w < PK_ANC_WORDS; ++w) {
+            if ((s1_dag->slot_uses[ps][w] & ~s1_dag->op_anc[f_op][w]) != 0) {
+              conflict = 1;
+              break;
+            }
+          }
+        }
+      }
+      if (conflict) {
         int64_t lo = p->slot_off[ps];
         int64_t hi = lo + ((p->slot_nbytes[ps] + 255LL) & ~255LL);
         /* Keep occ sorted by lo */
@@ -844,6 +1040,10 @@ static void pk_cu_abort_graph_at(pk_cu_rt* rt, int32_t site, int32_t rc) {
   }
   if (rt->gplan && rt->cur_seg_idx < PK_MAX_SEGS) {
     pk_gseg* seg = &rt->gplan->segs[rt->cur_seg_idx];
+    if (rt->gmode == 1 && seg->dag_parallel_nodes > 0) {
+      rt->graph_dag_parallel_nodes -= seg->dag_parallel_nodes;
+      if (rt->graph_dag_parallel_nodes < 0) rt->graph_dag_parallel_nodes = 0;
+    }
     int32_t n_pending = (rt->gmode == 1) ? seg->n_nodes : ((rt->gmode == 2) ? rt->cur_node_idx : 0);
     if (n_pending > 0) {
       pk_cu_replay_nodes_eager(rt, seg, n_pending);
@@ -917,6 +1117,7 @@ static int pk_cu_submit_pending_graph(pk_cu_rt* rt) {
       return -1;
     }
     rt->graph_launches++;
+    rt->graph_dag_parallel_nodes += seg->dag_parallel_nodes;
     rt->cur_seg_idx++;
     rt->cur_node_idx = 0;
     rt->prev_node = NULL;
@@ -926,20 +1127,6 @@ static int pk_cu_submit_pending_graph(pk_cu_rt* rt) {
 }
 
 #define PK_STACK_DAG_DEPS 64
-
-static int pk_cu_dag_enabled(void) {
-  const char* env = getenv("PARAKEET_CUDA_GRAPH_DAG");
-  if (!env || !env[0]) return 1;
-  return !(env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F');
-}
-
-static int pk_ranges_overlap(uint64_t a, int64_t sa, uint64_t b, int64_t sb) {
-  if (sa <= 0 || sb <= 0) return a == b;
-  uint64_t ua = a, ub = b;
-  uint64_t ea = ua + (uint64_t)sa;
-  uint64_t eb = ub + (uint64_t)sb;
-  return (ua < eb && ub < ea) ? 1 : 0;
-}
 
 static int pk_cu_dep_push(
     CUgraphNode** deps_p, int32_t** idx_p, size_t* cap_p, size_t* n_p,
@@ -1040,8 +1227,7 @@ static int64_t pk_cu_compute_graph_deps(
   size_t cap = PK_STACK_DAG_DEPS;
   size_t n_deps = 0;
   int use_dag = pk_cu_dag_enabled() && n_bufs > 0 && n_bufs <= PK_MAX_BUFS &&
-                seg->n_nodes < (PK_ANC_WORDS * 64) &&
-                !is_saturated && !seg->nodes[seg->n_nodes - 1].is_saturated;
+                seg->n_nodes < (PK_ANC_WORDS * 64) && !is_saturated;
 
   if (use_dag) {
     for (int32_t j = seg->n_nodes - 1; j >= 0; --j) {
@@ -1071,8 +1257,17 @@ static int64_t pk_cu_compute_graph_deps(
       }
     }
     for (size_t k = 0; k < n_deps; ++k) seg->nodes[(*idx_p)[k]].has_successor = 1;
-    if (n_deps == 0 || (n_deps == 1 && (*deps_p)[0] != seg->nodes[seg->n_nodes - 1].node)) {
+    int depends_on_prev = 0;
+    CUgraphNode last_node = seg->nodes[seg->n_nodes - 1].node;
+    for (size_t k = 0; k < n_deps; ++k) {
+      if ((*deps_p)[k] == last_node) {
+        depends_on_prev = 1;
+        break;
+      }
+    }
+    if (!depends_on_prev) {
       rt->graph_dag_parallel_nodes++;
+      seg->dag_parallel_nodes++;
     }
     return (int64_t)n_deps;
   }
@@ -1116,6 +1311,7 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
   if (rt->gmode == 1) {
     if (!seg->graph) {
       seg->has_dag_parallel = 0;
+      seg->dag_parallel_nodes = 0;
       if (g_drv.graph_create(&seg->graph, 0) != 0) {
         pk_cu_abort_graph(rt);
         return g_drv.memset_async(dst, 0, nbytes, rt->stream);
@@ -1234,12 +1430,13 @@ static CUresult pk_cu_emit_kernel(
   if (rt->gmode == 1) {
     if (!seg->graph) {
       seg->has_dag_parallel = 0;
+      seg->dag_parallel_nodes = 0;
       if (g_drv.graph_create(&seg->graph, 0) != 0) {
         pk_cu_abort_graph(rt);
         return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
       }
     }
-    int is_sat = (rt->sm_count > 0 && grid_x >= (unsigned int)(rt->sm_count * 4)) ? 1 : 0;
+    int is_sat = (rt->sm_count > 0 && grid_x >= (unsigned int)(rt->sm_count * PK_SAT_SM_MULT)) ? 1 : 0;
     CUgraphNode stack_deps[PK_STACK_DAG_DEPS];
     int32_t stack_idx[PK_STACK_DAG_DEPS];
     CUgraphNode* deps = stack_deps;
@@ -1544,6 +1741,8 @@ PK_EXPORT void pk_cu_begin_call(
   rt->graph_enabled = 0;
   rt->splitk_reduce_fn = NULL;
   rt->arena_plan = NULL;
+  rt->s1_dag = NULL;
+  rt->next_logical_id = 1;
   rt->op_idx = 0;
   rt->gplan = NULL;
   rt->gmode = 0;
@@ -1585,6 +1784,13 @@ PK_EXPORT void pk_cu_begin_call_ex(uint64_t call_key, int32_t graph_enabled, voi
       memset(rt->arena_plan->slot_seen, 0, sizeof(rt->arena_plan->slot_seen));
       memset(rt->arena_plan->slot_forgotten, 0, sizeof(rt->arena_plan->slot_forgotten));
       memset(rt->arena_plan->slot_nbytes, 0, sizeof(rt->arena_plan->slot_nbytes));
+      if (pk_cu_dag_enabled()) {
+        rt->s1_dag = pk_pool_get_s1_dag(rt->pool);
+        if (rt->s1_dag) {
+          pk_s1_dag_reset(rt->s1_dag);
+          rt->s1_dag->enabled = 1;
+        }
+      }
     }
     if (rt->graph_enabled && g_drv.has_graphs && rt->arena_plan && rt->arena_plan->state == 1) {
       rt->gplan = pk_pool_get_gplan(rt->pool, call_key);
@@ -1605,6 +1811,7 @@ PK_EXPORT void pk_cu_add_pinned(
   pk_tbl_entry* e = pk_tbl_insert(&t_rt, host_addr);
   if (!e) return;
   e->dptr = dptr;
+  e->logical_id = 0;
   e->nbytes = nbytes;
   e->cap = nbytes;
   e->pinned = 1;
@@ -1683,8 +1890,9 @@ PK_EXPORT void pk_cu_end_call(
   }
   /* Pack learned GPU scratch arena after Step 1 */
   if (rt->arena_plan && rt->arena_plan->state == 0 && !rt->py_cache_nonempty && rt->op_idx > 0 && rt->pool) {
-    pk_arena_pack_plan(rt->pool, rt->arena_plan, rt->op_idx);
+    pk_arena_pack_plan(rt->pool, rt->arena_plan, rt->op_idx, rt->s1_dag);
   }
+  if (rt->s1_dag) rt->s1_dag->enabled = 0;
   for (int k = 0; k < rt->n_used; ++k) {
     pk_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
     if (e->occupied != 1) {
@@ -1728,6 +1936,7 @@ PK_EXPORT void pk_cu_end_call(
 static int pk_cu_check_errs_inline(pk_cu_rt* rt) {
   if (rt->pending_err_count <= 0) return 0;
   pk_cu_submit_pending_graph(rt);
+  pk_s1_dag_barrier(rt);
   int32_t flags[PK_MAX_ERR_SLOTS];
   pk_sync_and_dtoh(rt, flags, rt->err_flags_dptr, (size_t)rt->pending_err_count * sizeof(int32_t));
   for (int i = 0; i < rt->pending_err_count; ++i) {
@@ -1845,8 +2054,17 @@ PK_EXPORT int64_t pk_cu_vendor_calls(void) { return t_rt.vendor_calls; }
 
 PK_EXPORT int64_t pk_cu_dag_parallel_nodes(void) { return t_rt.graph_dag_parallel_nodes; }
 
+PK_EXPORT int64_t pk_cu_arena_plan_bytes(void) {
+  return t_rt.arena_plan ? t_rt.arena_plan->total_bytes : 0;
+}
+
 /* Evaluate the proven affine address maps for A[M,K], B[K,N], C[M,N].
-   Row-major C is column-major C^T = B^T A^T in the BLAS ABI. */
+   Row-major C is column-major C^T = B^T A^T in the BLAS ABI.
+   Note: cuBLASLt and cuBLAS share per-pool workspace/handle state and are
+   dispatched eagerly after flushing the current CUDA Graph segment rather than
+   via cuStreamBeginCapture/cuGraphAddChildGraphNode (avoiding concurrent
+   workspace races across parallel branches). Custom CUDA kernels, including
+   tiled_gpu GEMMs (e.g. blas=False), run directly inside the concurrent DAG. */
 static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
                          CUdeviceptr* buffers, int64_t* sizes, const int64_t* dims, int64_t batch, int64_t m, int64_t n, int64_t k) {
   if (!kd->dense_gemm || kd->has_errors || m < 1 || n < 1 || k < 1 ||
@@ -1978,6 +2196,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
       uint64_t new_host = (uint64_t)total;
       int64_t nbytes = nchunks;
       pk_cu_submit_pending_graph(rt);
+      pk_s1_dag_barrier(rt);
       pk_tbl_entry* e = pk_tbl_find(rt, old_synth);
       if (e && !e->pinned) {
         if (e->dirty && e->dptr && e->nbytes > 0) {
@@ -1988,6 +2207,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
         }
         if (!e->from_arena) {
           CUdeviceptr dptr = e->dptr;
+          uint64_t old_lid = e->logical_id;
           int64_t cap = e->cap;
           int64_t enb = e->nbytes;
           e->dptr = 0;
@@ -1995,6 +2215,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
           pk_tbl_entry* ne = pk_tbl_insert(rt, new_host);
           if (ne) {
             ne->dptr = dptr;
+            ne->logical_id = old_lid;
             ne->nbytes = enb;
             ne->cap = cap;
             ne->pinned = 0;
@@ -2017,6 +2238,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     if (kernel == -3 || kernel == -4) {
       /* Segment boundary: submit pending CUDA graph before reading/invalidating on host */
       pk_cu_submit_pending_graph(rt);
+      pk_s1_dag_barrier(rt);
       if (rt->pending_err_count > 0 && pk_cu_check_errs_inline(rt)) {
         return rt->py_fallback(-1, ctx, 0, 0);
       }
@@ -2055,6 +2277,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
       return 0;
     }
     /* kernel == -1: full flush */
+    pk_s1_dag_barrier(rt);
     pk_cu_flush_to_host_internal(rt, 1);
     return rt->py_fallback(kernel, ctx, total, nchunks);
   }
@@ -2125,6 +2348,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
   }
 
   /* Acquire GPU pointers for every buffer */
+  pk_s1_ref s1_refs[PK_MAX_BUFS + 1];
   for (int i = 0; i < n_bufs; ++i) {
     int64_t fl = orig_flags[i];
     int w = kd->buf_written[i];
@@ -2137,9 +2361,20 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
         rt->arena_plan->last_use[dev_slot] = rt->op_idx;
         rt->arena_plan->slot_nbytes[dev_slot] = sizes[i];
         if (dev_slot + 1 > rt->arena_plan->n_slots) rt->arena_plan->n_slots = dev_slot + 1;
+        if (rt->s1_dag && rt->s1_dag->enabled) {
+          memset(rt->s1_dag->slot_uses[dev_slot], 0, sizeof(rt->s1_dag->slot_uses[dev_slot]));
+        }
       } else {
         rt->arena_plan->last_use[dev_slot] = rt->op_idx;
         if (sizes[i] > rt->arena_plan->slot_nbytes[dev_slot]) rt->arena_plan->slot_nbytes[dev_slot] = sizes[i];
+      }
+      if (rt->s1_dag && rt->s1_dag->enabled && !rt->s1_dag->overflow) {
+        int32_t op0 = rt->op_idx - 1;
+        if (op0 >= 0 && op0 < PK_DAG_MAX_OPS) {
+          rt->s1_dag->slot_uses[dev_slot][op0 >> 6] |= (UINT64_C(1) << (op0 & 63));
+        } else {
+          rt->s1_dag->overflow = 1;
+        }
       }
     }
 
@@ -2148,6 +2383,16 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     if (e) {
       if (w) e->dirty = 1;
       dptrs[i] = e->dptr;
+      if (e->pinned) {
+        s1_refs[i].key = (uint64_t)e->dptr;
+        s1_refs[i].size = e->nbytes;
+        s1_refs[i].pinned = 1;
+      } else {
+        s1_refs[i].key = e->logical_id;
+        s1_refs[i].size = 0;
+        s1_refs[i].pinned = 0;
+      }
+      s1_refs[i].written = (uint8_t)(w ? 1 : 0);
     } else {
       CUdeviceptr dptr = 0;
       int64_t cap = 0;
@@ -2192,6 +2437,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
         return pk_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 7, 0);
       }
       ne->dptr = dptr;
+      ne->logical_id = rt->next_logical_id++;
       ne->nbytes = sizes[i];
       ne->cap = cap;
       ne->pinned = 0;
@@ -2200,6 +2446,10 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
       ne->pin_idx = -1;
       ne->from_arena = from_arena;
       dptrs[i] = dptr;
+      s1_refs[i].key = ne->logical_id;
+      s1_refs[i].size = 0;
+      s1_refs[i].pinned = 0;
+      s1_refs[i].written = (uint8_t)((w || (fl & 4)) ? 1 : 0);
     }
   }
 
@@ -2229,7 +2479,13 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
     int64_t K = (kd->split_k_enabled || kd->dense_gemm)
                     ? (kd->split_k_dim_is_var ? *(int64_t*)(raw + kd->split_k_dim_val) : kd->split_k_dim_val)
                     : 0;
-    if (pk_dense_gemm(rt, kd, raw, dptrs, sizes, dims, batch, M, N, K)) return 0;
+    if (pk_dense_gemm(rt, kd, raw, dptrs, sizes, dims, batch, M, N, K)) {
+      if (rt->s1_dag && rt->s1_dag->enabled && !rt->s1_dag->overflow) {
+        pk_s1_dag_record_op(rt, rt->op_idx - 1, 1, 0, 0, s1_refs, n_bufs);
+        pk_s1_dag_barrier(rt);
+      }
+      return 0;
+    }
     int ob = kd->split_k_out_buf;
     int64_t ob_nbytes = (ob >= 0 && ob < n_bufs) ? sizes[ob] : 0;
     int64_t ob_flags = (ob >= 0 && ob < n_bufs) ? orig_flags[ob] : 0;
@@ -2314,6 +2570,21 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
 
   uint8_t buf_wr[PK_MAX_BUFS];
   for (int i = 0; i < n_bufs; ++i) buf_wr[i] = (uint8_t)(kd->buf_written[i] ? 1 : 0);
+
+  if (rt->s1_dag && rt->s1_dag->enabled && !rt->s1_dag->overflow) {
+    int32_t s1_n_refs = n_bufs;
+    if (use_lockfree_sk && rt->pool && rt->pool->sk_ws_dptr) {
+      s1_refs[s1_n_refs].key = (uint64_t)rt->pool->sk_ws_dptr;
+      s1_refs[s1_n_refs].size = lf_sk * lf_numel * 4;
+      s1_refs[s1_n_refs].pinned = 1;
+      s1_refs[s1_n_refs].written = 1;
+      s1_n_refs++;
+    }
+    unsigned int sat_lim = (rt->sm_count > 0) ? (unsigned int)(rt->sm_count * PK_SAT_SM_MULT) : 0u;
+    unsigned int rgrid_chk = use_lockfree_sk ? (unsigned int)((lf_numel + 255) / 256) : 0u;
+    int s1_sat = (sat_lim > 0u && ((unsigned int)grid >= sat_lim || (use_lockfree_sk && rgrid_chk >= sat_lim))) ? 1 : 0;
+    pk_s1_dag_record_op(rt, rt->op_idx - 1, s1_sat, kd->has_errors, flag_ptr, s1_refs, s1_n_refs);
+  }
 
   CUresult rc = pk_cu_emit_kernel(
       rt, kernel, launch_fn, (unsigned int)grid, (unsigned int)block, (unsigned int)(smem_bytes > 0 ? smem_bytes : 0), kargs,
@@ -2542,6 +2813,8 @@ class NativeCudaRuntime:
     lib.pk_cu_vendor_calls.argtypes = []
     lib.pk_cu_dag_parallel_nodes.restype = ctypes.c_int64
     lib.pk_cu_dag_parallel_nodes.argtypes = []
+    lib.pk_cu_arena_plan_bytes.restype = ctypes.c_int64
+    lib.pk_cu_arena_plan_bytes.argtypes = []
     lib.pk_cu_end_call.restype = None
     lib.pk_cu_end_call.argtypes = [
       ctypes.POINTER(ctypes.c_int32),
