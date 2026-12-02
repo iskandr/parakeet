@@ -1629,6 +1629,7 @@ print("BRANCH_OK")
   assert "BRANCH_OK" in proc.stdout
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the CUDA simulator requires a POSIX C++ toolchain")
 def test_dense_gemm_bias_epilogue_plans(tmp_path):
   """Verify attach_low_precision_gemm matches x @ w.T + b for fp16/bf16/fp32 and rejects row/nonlinear epilogues."""
   script = tmp_path / "check_gemm_bias_plans.py"
@@ -1796,7 +1797,7 @@ print("gemm-bias-plans-ok")
   assert proc.returncode == 0 and "gemm-bias-plans-ok" in proc.stdout, proc.stdout + proc.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+@pytest.mark.skipif(os.name != "posix", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_native_cuda_rt_lt_bias_dispatch(tmp_path):
   """Verify pk_dense_gemm passes the validated 16-byte-aligned bias pointer into pk_lt_gemm_cb."""
   script = tmp_path / "check_native_lt_bias.py"

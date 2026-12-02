@@ -529,6 +529,7 @@ def test_ragged_matmul_vjp_gradients(weight_rank, bias_mode):
   np.testing.assert_allclose(db, ref_db, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the CUDA simulator requires a POSIX C++ toolchain")
 def test_ragged_matmul_cuda_zero_fallback(tmp_path):
   import subprocess
   import sys
