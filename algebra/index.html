@@ -2273,11 +2273,21 @@ sliding-window attention drops automatically from $O(N^2)$ to $O(N \cdot W)$.</p
 <ul>
 <li><strong>Floating-point reassociation:</strong> parallel reductions, rescaled-monoid tiling,
   GVE/reassociation, chunkwise scans, and CUDA atomics assume real-arithmetic
-  associativity (last-ULP differences, matching NumPy pairwise summation and
-  cuBLAS). Opting into <code>config.tensor_cores = True</code> uses TF32 on CUDA <code>sm_80+</code>.</li>
-<li><strong>Exact order where required:</strong> <code>par.fold</code> and <code>argmin</code>/<code>argmax</code> always
-  preserve exact left-to-right tie and NaN order; unproven user reducers run
-  sequentially.</li>
+  associativity. On well-conditioned inputs this yields last-ULP differences
+  matching NumPy pairwise summation and cuBLAS; on <strong>ill-conditioned
+  catastrophic cancellation</strong> (for example summing <code>[1e308, -1e308, 1.0]</code>,
+  where <code>(1e308 + (-1e308)) + 1.0 == 1.0</code> while <code>1e308 + ((-1e308) + 1.0) == 0.0</code>),
+  reassociation can differ by the cancelled magnitude. Arbitrary-weight
+  single-pass rescaled fusion (<code>w * (|x| / max(|x|))**p</code>, <code>w * exp(x - max(x))</code>)
+  is therefore gated on <code>fast_math=True</code> so large weights cannot spuriously
+  overflow before rescaling under default options. Opting into
+  <code>config.tensor_cores = True</code> uses TF32 on CUDA <code>sm_80+</code>.</li>
+<li><strong>Exact order where required:</strong> <code>argmin</code>/<code>argmax</code> always preserve exact
+  left-to-right tie and NaN order, and unproven user reducers run sequentially.
+  Note that <code>par.fold</code> with a proven associative combiner can regroup across
+  threads under <code>backend="multicore"</code>; pass <code>backend="c"</code> (serial C execution)
+  when strict left-to-right floating-point evaluation order is required on
+  ill-conditioned sums.</li>
 <li><strong>Pure parallel bodies:</strong> functions passed to <code>par.map</code>/<code>reduce</code>/<code>fold</code>/<code>scan</code>
   must not mutate shared external arrays.</li>
 </ul>
