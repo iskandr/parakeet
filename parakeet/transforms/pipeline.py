@@ -189,7 +189,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
   if trace is not None:
     trace("schedule", fn)
   target = getattr(options, "target", None)
-  lowering.lower(fn, target=target)
+  lowering.lower(fn, target=target, tiling=bool(getattr(options, "tiling", True)))
   if check:
     verify(fn, "after lowering")
   verify_target_hull(fn, target)

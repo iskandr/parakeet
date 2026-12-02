@@ -6,10 +6,11 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..errors import UnsupportedError
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, Float32, Float64, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Float64, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, subst_expr
 from ..syntax.ir import (
+  Alloc,
   Assign,
   Cast,
   Check,
@@ -27,6 +28,7 @@ from ..syntax.ir import (
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, isub
 from .derivatives import _USES_RESULT, is_float, partials, pushforward
+from .wavefront_blocking import WavefrontBlockPlan, plan_wavefront_blocking
 
 # Ops whose partial derivative can divide by zero / evaluate to +-inf or NaN at
 # boundary points (e.g. sqrt(0.0), log(0.0), x / 0.0). Guarding `adj * p` with
@@ -446,6 +448,11 @@ def record_wavefront(tape, el, wf: IndexWavefront) -> None:
   if el.jvp is not None and not el.jvp.muted:
     raise el.error(UnsupportedError, "forward-over-reverse HVP through a wavefront recurrence is not yet supported")
 
+  block_plan = plan_wavefront_blocking(wf, target=el.options.target, tiling=el.options.tiling, for_vjp=True)
+  if block_plan is not None:
+    _record_wavefront_blocked_2d(tape, el, wf, block_plan)
+    return
+
   k_fields = len(wf.results)
   with tape.computing(el):
     geom = _plan_geom(el, wf)
@@ -823,6 +830,10 @@ def _block_defined_uids(trace: list[tuple]) -> set[int]:
 
 def adjoint_wavefront(tape, el, node, _g) -> None:
   """Checkpointed reverse-hyperplane VJP for general 2D and N-D ``IndexWavefront``."""
+  if isinstance(node.info, tuple) and len(node.info) == 7 and node.info[0] == "blocked2d":
+    _adjoint_wavefront_blocked_2d(tape, el, node, _g)
+    return
+
   from .autodiff import _tainted, depends
 
   wf, holders, geom, ckpt_bufs = node.info
@@ -1127,6 +1138,1145 @@ def adjoint_wavefront(tape, el, node, _g) -> None:
     el.block[insert_pos:insert_pos] = alloc_blk
 
   # Accumulate collected input adjoints back onto the tape
+  for uid, d_arr in d_bufs.items():
+    el.record_store(d_arr)
+    root = active_roots[uid]
+    out_arr = d_arr if d_arr.elt is root.arr.elt else el.cast_array(d_arr, root.arr.elt)
+    tape.add(el, root.arr, out_arr)
+
+  for orig_v, d_arr in d_free.values():
+    el.record_store(d_arr)
+    tape.push(el, orig_v, cast(Load(d_arr.buf, ZERO), orig_v.type))
+
+  for f, d_arr in d_bnd.items():
+    el.record_store(d_arr)
+    for k in range(n_offsets):
+      if depends(el, wf.boundaries[k][f]):
+        tape.push(el, wf.boundaries[k][f], cast(Load(d_arr.buf, Const(k, I)), wf.boundaries[k][f].type))
+    if depends(el, wf.initial[f]):
+      tape.push(el, wf.initial[f], cast(Load(d_arr.buf, Const(n_offsets, I)), wf.initial[f].type))
+
+
+# ---------------------------------------------------------------------------
+# Blocked 2D macro-tile checkpointed VJP (forward + reverse macro-diagonals)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _Blocked2DGeom:
+  m: Expr
+  n: Expr
+  m_m1: Expr
+  n_m1: Expr
+  nonempty: Expr
+  t0: Expr
+  t1: Expr
+  t0_m1: Expr
+  t1_m1: Expr
+  num_td: Expr
+  stride: Expr
+  n_segs: Expr
+  n_ckpts: Expr
+  r0_n: Expr
+  r1_m: Expr
+
+
+def _plan_blocked_2d_geom(el, wf: IndexWavefront, plan: WavefrontBlockPlan) -> _Blocked2DGeom:
+  b0, b1 = plan.tile_shape
+  r0, r1 = plan.max_lags
+  m = el.tmp(wf.shape[0], "wfb_m")
+  n = el.tmp(wf.shape[1], "wfb_n")
+  m_m1 = el.tmp(isub(m, ONE), "wfb_mm1")
+  n_m1 = el.tmp(isub(n, ONE), "wfb_nm1")
+  nonempty = el.tmp(ops.land(cmp("gt", m, ZERO), cmp("gt", n, ZERO)), "wfb_ne")
+  safe_m = el.tmp(imax(m, ONE), "wfb_sm")
+  safe_n = el.tmp(imax(n, ONE), "wfb_sn")
+  t0 = el.tmp(idiv(iadd(safe_m, Const(b0 - 1, I)), Const(b0, I)), "wfb_t0")
+  t1 = el.tmp(idiv(iadd(safe_n, Const(b1 - 1, I)), Const(b1, I)), "wfb_t1")
+  t0_m1 = el.tmp(isub(t0, ONE), "wfb_t0m1")
+  t1_m1 = el.tmp(isub(t1, ONE), "wfb_t1m1")
+  num_td = el.tmp(iadd(t0_m1, t1), "wfb_ntd")
+  stride = el.tmp(imax(Const(2, I), _isqrt_ir(el, num_td)), "wfb_stride")
+  n_segs = el.tmp(idiv(isub(iadd(num_td, stride), ONE), stride), "wfb_nsegs")
+  n_ckpts = el.tmp(imax(isub(n_segs, ONE), ZERO), "wfb_nckpts")
+  r0_n = el.tmp(imul(Const(r0, I), safe_n), "wfb_r0n") if r0 > 0 else ZERO
+  r1_m = el.tmp(imul(Const(r1, I), safe_m), "wfb_r1m") if r1 > 0 else ZERO
+  return _Blocked2DGeom(
+    m=m,
+    n=n,
+    m_m1=m_m1,
+    n_m1=n_m1,
+    nonempty=nonempty,
+    t0=t0,
+    t1=t1,
+    t0_m1=t0_m1,
+    t1_m1=t1_m1,
+    num_td=num_td,
+    stride=stride,
+    n_segs=n_segs,
+    n_ckpts=n_ckpts,
+    r0_n=r0_n,
+    r1_m=r1_m,
+  )
+
+
+def _emit_blocked_2d_fwd_tile(
+  el,
+  wf: IndexWavefront,
+  plan: WavefrontBlockPlan,
+  g: _Blocked2DGeom,
+  td: Expr,
+  ti_lo: Expr,
+  idx: Var,
+  h_bufs: list[Var],
+  v_bufs: list[Var],
+  h_cur_base: Expr,
+  h_p1_base: Expr,
+  h_p2_base: Expr,
+  v_cur_base: Expr,
+  v_p1_base: Expr,
+  *,
+  ckpt_h_bufs: list[Var] | None = None,
+  ckpt_v_bufs: list[Var] | None = None,
+  save_ck_h: Expr | None = None,
+  save_ck_v: Expr | None = None,
+  ck_h_base: Expr | None = None,
+  ck_v_base: Expr | None = None,
+  res_bufs: list[Var] | None = None,
+  res_idx: Expr | None = None,
+  prefix: str = "bf",
+) -> None:
+  """Execute one 2D macro-tile in row-major order, reading/writing H and V halo strips."""
+  k_fields = len(wf.results)
+  b0, b1 = plan.tile_shape
+  r0, r1 = plan.max_lags
+  sweep_dir = plan.sweep_dir
+  sweep_offsets = plan.sweep_offsets
+
+  # Branchless 1D row-buffer + register-carry fast path when r0 <= 1, r1 <= 1 and
+  # boundaries are compatible (eliminates per-cell modulo & boundary selects).
+  can_reg_carry = (
+    r0 <= 1
+    and r1 <= 1
+    and (
+      (wf.legacy_edges and sweep_dir > 0 and sweep_offsets == ((1, 0), (0, 1), (1, 1)))
+      or (not wf.legacy_edges and all(b == wf.boundaries[0] for b in wf.boundaries[1:]))
+    )
+  )
+  if can_reg_carry:
+    top_bnd = [
+      el.tmp(cast(wf.boundaries[0][f], wf.results[f].type.strong), f"{prefix}_tbnd{f}") for f in range(k_fields)
+    ]
+    left_bnd = [
+      el.tmp(
+        cast(wf.boundaries[1][f] if wf.legacy_edges else wf.boundaries[0][f], wf.results[f].type.strong),
+        f"{prefix}_lbnd{f}",
+      )
+      for f in range(k_fields)
+    ]
+    corner_bnd = [
+      el.tmp(
+        cast(wf.initial[f] if wf.legacy_edges else wf.boundaries[0][f], wf.results[f].type.strong), f"{prefix}_cbnd{f}"
+      )
+      for f in range(k_fields)
+    ]
+
+    row_bufs = [Var(f"{prefix}_rb{f}", BufType(r.type.strong)) for f, r in enumerate(wf.results)] if r0 > 0 else []
+    for rb in row_bufs:
+      el.emit(Alloc(rb, Const(b1, I), zero=False, stack=True))
+
+    ti = el.tmp(iadd(ti_lo, idx), f"{prefix}_ti")
+    tj = el.tmp(isub(td, ti), f"{prefix}_tj")
+    q0_lo = el.tmp(imul(ti, Const(b0, I)), f"{prefix}_q0l")
+    q1_lo = el.tmp(imul(tj, Const(b1, I)), f"{prefix}_q1l")
+    tile_h = el.tmp(imin(Const(b0, I), isub(g.m, q0_lo)), f"{prefix}_th")
+    tile_w = el.tmp(imin(Const(b1, I), isub(g.n, q1_lo)), f"{prefix}_tw")
+
+    nw_regs = [Var(f"{prefix}_nw{f}", r.type.strong) for f, r in enumerate(wf.results)] if (r0 > 0 and r1 > 0) else []
+    left_regs = [Var(f"{prefix}_lr{f}", r.type.strong) for f, r in enumerate(wf.results)] if r1 > 0 else []
+    diag_regs = [Var(f"{prefix}_dr{f}", r.type.strong) for f, r in enumerate(wf.results)] if (r0 > 0 and r1 > 0) else []
+    prev_wests = (
+      [Var(f"{prefix}_pw{f}", r.type.strong) for f, r in enumerate(wf.results)] if (r0 > 0 and r1 > 0) else []
+    )
+    first_vals = (
+      [Var(f"{prefix}_fv{f}", r.type.strong) for f, r in enumerate(wf.results)] if (r0 == 0 and sweep_dir < 0) else []
+    )
+    for v in (*nw_regs, *left_regs, *diag_regs, *prev_wests, *first_vals):
+      el.mutables.add(v.uid)
+
+    if r0 > 0:
+      north_blk: list[Stmt] = []
+      with el.in_block(north_blk):
+        h_n_base = el.tmp(iadd(h_p1_base, q1_lo), f"{prefix}_hnb")
+
+        def ld_north(lu1: Var) -> None:
+          src = iadd(h_n_base, lu1)
+          for f in range(k_fields):
+            el.emit(Store(row_bufs[f], lu1, Load(h_bufs[f], src)))
+
+        el.for_range(ZERO, tile_w, ld_north, simd=True, name=f"{prefix}_nu")
+        if r1 > 0:
+          h_nw_idx = el.tmp(iadd(h_p2_base, isub(q1_lo, ONE)), f"{prefix}_hnwi")
+          for f in range(k_fields):
+            el.emit(Assign(nw_regs[f], ops.select(cmp("gt", tj, ZERO), Load(h_bufs[f], h_nw_idx), left_bnd[f])))
+
+      top_init_blk: list[Stmt] = []
+      with el.in_block(top_init_blk):
+
+        def fill_top(fu1: Var) -> None:
+          for f in range(k_fields):
+            el.emit(Store(row_bufs[f], fu1, top_bnd[f]))
+
+        el.for_range(ZERO, tile_w, fill_top, simd=True, name=f"{prefix}_fu")
+        if r1 > 0:
+          for f in range(k_fields):
+            el.emit(Assign(nw_regs[f], ops.select(cmp("gt", tj, ZERO), top_bnd[f], corner_bnd[f])))
+
+      el.emit(If(cmp("gt", ti, ZERO), north_blk, top_init_blk))
+
+    def reg_row_step(u0: Var) -> None:
+      q0 = el.tmp(iadd(q0_lo, u0), f"{prefix}_q0")
+      c0 = el.tmp(q0 if sweep_dir > 0 else isub(g.m_m1, q0), f"{prefix}_c0")
+      if r1 > 0:
+        v_read_idx = el.tmp(iadd(v_p1_base, q0), f"{prefix}_vr")
+        has_west = el.tmp(cmp("gt", tj, ZERO), f"{prefix}_hw")
+        for f in range(k_fields):
+          el.emit(Assign(left_regs[f], ops.select(has_west, Load(v_bufs[f], v_read_idx), left_bnd[f])))
+          if r0 > 0:
+            el.emit(Assign(prev_wests[f], left_regs[f]))
+            el.emit(Assign(diag_regs[f], nw_regs[f]))
+
+      def reg_col_step(u1: Var) -> None:
+        q1 = el.tmp(iadd(q1_lo, u1), f"{prefix}_q1")
+        c1 = el.tmp(q1 if sweep_dir > 0 else isub(g.n_m1, q1), f"{prefix}_c1")
+        top_regs = [el.tmp(Load(row_bufs[f], u1), f"{prefix}_tr{f}") for f in range(k_fields)] if r0 > 0 else []
+        preds_rc: list[tuple[Var, ...]] = []
+        for m0, m1 in sweep_offsets:
+          if m0 == 1 and m1 == 0:
+            preds_rc.append(tuple(top_regs))
+          elif m0 == 0 and m1 == 1:
+            preds_rc.append(tuple(left_regs))
+          else:
+            preds_rc.append(tuple(diag_regs))
+        vals = _clone_and_eval_step(el, wf, (c0, c1), tuple(preds_rc))
+        for f, v in enumerate(vals):
+          if r0 > 0:
+            el.emit(Store(row_bufs[f], u1, v))
+          if r0 > 0 and r1 > 0:
+            el.emit(Assign(diag_regs[f], top_regs[f]))
+          if r1 > 0:
+            el.emit(Assign(left_regs[f], v))
+        if r0 == 0 and sweep_dir < 0:
+          el.emit(If(cmp("eq", u1, ZERO), [Assign(first_vals[f], vals[f]) for f in range(k_fields)], []))
+
+      el.for_range(ZERO, tile_w, reg_col_step, simd=(r1 == 0), name=f"{prefix}_u1")
+
+      if res_bufs is not None and res_idx is not None and sweep_dir < 0:
+        is_rc = ops.land(ops.land(cmp("eq", ti, ZERO), cmp("eq", tj, ZERO)), cmp("eq", u0, ZERO))
+        rev_vals = [Load(row_bufs[f], ZERO) for f in range(k_fields)] if r0 > 0 else first_vals
+        el.emit(If(is_rc, [Store(res_bufs[f], res_idx, rev_vals[f]) for f in range(k_fields)], []))
+
+      if r1 > 0:
+        east_blk: list[Stmt] = []
+        with el.in_block(east_blk):
+          v_write_idx = el.tmp(iadd(v_cur_base, q0), f"{prefix}_vw")
+          for f in range(k_fields):
+            el.emit(Store(v_bufs[f], v_write_idx, left_regs[f]))
+          if ckpt_v_bufs is not None and save_ck_v is not None and ck_v_base is not None:
+            ckv_idx = iadd(ck_v_base, q0)
+            el.emit(If(save_ck_v, [Store(ckpt_v_bufs[f], ckv_idx, left_regs[f]) for f in range(k_fields)], []))
+        el.emit(If(cmp("lt", tj, g.t1_m1), east_blk, []))
+        if r0 > 0:
+          for f in range(k_fields):
+            el.emit(Assign(nw_regs[f], prev_wests[f]))
+
+    el.for_range(ZERO, tile_h, reg_row_step, simd=False, name=f"{prefix}_u0")
+
+    if r0 > 0:
+      south_blk: list[Stmt] = []
+      with el.in_block(south_blk):
+        h_dst_base = el.tmp(iadd(h_cur_base, q1_lo), f"{prefix}_hdb")
+
+        def st_south(su1: Var) -> None:
+          dst = iadd(h_dst_base, su1)
+          for f in range(k_fields):
+            el.emit(Store(h_bufs[f], dst, Load(row_bufs[f], su1)))
+
+        el.for_range(ZERO, tile_w, st_south, simd=True, name=f"{prefix}_su")
+        if ckpt_h_bufs is not None and save_ck_h is not None and ck_h_base is not None:
+          ckh_blk: list[Stmt] = []
+          with el.in_block(ckh_blk):
+            ckh_dst = el.tmp(iadd(ck_h_base, q1_lo), f"{prefix}_ckhb")
+
+            def st_ckh(cu1: Var) -> None:
+              dst = iadd(ckh_dst, cu1)
+              for f in range(k_fields):
+                el.emit(Store(ckpt_h_bufs[f], dst, Load(row_bufs[f], cu1)))
+
+            el.for_range(ZERO, tile_w, st_ckh, simd=True, name=f"{prefix}_cu")
+          el.emit(If(save_ck_h, ckh_blk, []))
+      el.emit(If(cmp("lt", ti, g.t0_m1), south_blk, []))
+
+    if res_bufs is not None and res_idx is not None and sweep_dir > 0:
+      is_fc = ops.land(cmp("eq", ti, g.t0_m1), cmp("eq", tj, g.t1_m1))
+      last_vals = [Load(row_bufs[f], isub(tile_w, ONE)) for f in range(k_fields)] if r0 > 0 else left_regs
+      el.emit(If(is_fc, [Store(res_bufs[f], res_idx, last_vals[f]) for f in range(k_fields)], []))
+    return
+
+  d_buf = r0 + 1
+  w_buf = b1 + r1
+  tile_buf_size = d_buf * w_buf
+  distinct_m0 = sorted({m0 for m0, _ in sweep_offsets})
+
+  tile_bufs = [Var(f"{prefix}_tb{f}", BufType(r.type.strong)) for f, r in enumerate(wf.results)]
+  for tb in tile_bufs:
+    el.emit(Alloc(tb, Const(tile_buf_size, I), zero=True, stack=True))
+
+  ti = el.tmp(iadd(ti_lo, idx), f"{prefix}_ti")
+  tj = el.tmp(isub(td, ti), f"{prefix}_tj")
+  q0_lo = el.tmp(imul(ti, Const(b0, I)), f"{prefix}_q0l")
+  q1_lo = el.tmp(imul(tj, Const(b1, I)), f"{prefix}_q1l")
+  tile_h = el.tmp(imin(Const(b0, I), isub(g.m, q0_lo)), f"{prefix}_th")
+  tile_w = el.tmp(imin(Const(b1, I), isub(g.n, q1_lo)), f"{prefix}_tw")
+
+  # 1. Load North (and NW) halos into tile_bufs[0..r0-1]
+  if r0 > 0:
+    north_blk: list[Stmt] = []
+    with el.in_block(north_blk):
+      for r in range(r0):
+        slot_off = Const(r * w_buf, I)
+        h_n_base = el.tmp(iadd(iadd(h_p1_base, imul(Const(r, I), g.n)), q1_lo), f"{prefix}_hnb{r}")
+
+        def load_north(lu1: Var, _r=r, _base=h_n_base) -> None:
+          dst = iadd(Const(_r * w_buf + r1, I), lu1)
+          src = iadd(_base, lu1)
+          for f in range(k_fields):
+            el.emit(Store(tile_bufs[f], dst, Load(h_bufs[f], src)))
+
+        el.for_range(ZERO, tile_w, load_north, simd=True, name=f"{prefix}_nu{r}")
+        if r1 > 0:
+          nw_blk: list[Stmt] = []
+          with el.in_block(nw_blk):
+            h_nw_base = el.tmp(
+              iadd(iadd(h_p2_base, imul(Const(r, I), g.n)), isub(q1_lo, Const(r1, I))), f"{prefix}_hnwb{r}"
+            )
+            for c in range(r1):
+              for f in range(k_fields):
+                el.emit(Store(tile_bufs[f], iadd(slot_off, Const(c, I)), Load(h_bufs[f], iadd(h_nw_base, Const(c, I)))))
+          el.emit(If(cmp("gt", tj, ZERO), nw_blk, []))
+    el.emit(If(cmp("gt", ti, ZERO), north_blk, []))
+
+  # 2. Sequential row-major sweep u0 in [0, tile_h), u1 in [0, tile_w)
+  def row_step(u0: Var) -> None:
+    q0 = el.tmp(iadd(q0_lo, u0), f"{prefix}_q0")
+    c0 = el.tmp(q0 if sweep_dir > 0 else isub(g.m_m1, q0), f"{prefix}_c0")
+    u0_plus_r0 = el.tmp(iadd(u0, Const(r0, I)), f"{prefix}_u0r") if r0 > 0 else ZERO
+    cur_row_off = (
+      el.tmp(imul(ops.imod(u0_plus_r0, Const(d_buf, I)), Const(w_buf, I)), f"{prefix}_cro") if r0 > 0 else ZERO
+    )
+    pred_row_off: dict[int, Expr] = {}
+    for m0 in distinct_m0:
+      if m0 == 0:
+        pred_row_off[0] = cur_row_off
+      else:
+        pred_row_off[m0] = el.tmp(
+          imul(ops.imod(isub(u0_plus_r0, Const(m0, I)), Const(d_buf, I)), Const(w_buf, I)),
+          f"{prefix}_pro{m0}",
+        )
+
+    if r1 > 0:
+      west_blk: list[Stmt] = []
+      with el.in_block(west_blk):
+        v_read_row = el.tmp(iadd(v_p1_base, imul(q0, Const(r1, I))), f"{prefix}_vr")
+        for c in range(r1):
+          for f in range(k_fields):
+            el.emit(Store(tile_bufs[f], iadd(cur_row_off, Const(c, I)), Load(v_bufs[f], iadd(v_read_row, Const(c, I)))))
+      el.emit(If(cmp("gt", tj, ZERO), west_blk, []))
+
+    row_ok = {m0: el.tmp(cmp("ge", q0, Const(m0, I)), f"{prefix}_rok{m0}") for m0 in distinct_m0 if m0 > 0}
+
+    def col_step(u1: Var) -> None:
+      q1 = el.tmp(iadd(q1_lo, u1), f"{prefix}_q1")
+      c1 = el.tmp(q1 if sweep_dir > 0 else isub(g.n_m1, q1), f"{prefix}_c1")
+      coords = (c0, c1)
+      preds: list[tuple[Var, ...]] = []
+      for k, (m0, m1) in enumerate(sweep_offsets):
+        cond_parts: list[Expr] = []
+        if m0 > 0:
+          cond_parts.append(row_ok[m0])
+        if m1 > 0:
+          cond_parts.append(cmp("ge", q1, Const(m1, I)))
+        in_k = el.tmp(
+          cond_parts[0] if len(cond_parts) == 1 else ops.land(cond_parts[0], cond_parts[1]), f"{prefix}_in{k}"
+        )
+        col_shift = r1 - m1
+        col_idx = iadd(u1, Const(col_shift, I)) if col_shift != 0 else u1
+        load_at = iadd(pred_row_off[m0], col_idx)
+        pvars = tuple(Var(f"{prefix}_p{k}_{f}", wf.results[f].type.strong) for f in range(k_fields))
+        for f, pv in enumerate(pvars):
+          el.emit(Assign(pv, ops.select(in_k, Load(tile_bufs[f], load_at), _boundary_expr(wf, coords, k, f))))
+        preds.append(pvars)
+
+      vals = _clone_and_eval_step(el, wf, coords, tuple(preds))
+      cur_col_idx = iadd(u1, Const(r1, I)) if r1 > 0 else u1
+      cur_at = el.tmp(iadd(cur_row_off, cur_col_idx), f"{prefix}_sat")
+      for f, v in enumerate(vals):
+        el.emit(Store(tile_bufs[f], cur_at, v))
+
+    el.for_range(ZERO, tile_w, col_step, simd=(r1 == 0), name=f"{prefix}_u1")
+
+    # Reverse-sweep corner capture at (ti=0, tj=0, u0=0, u1=0)
+    if res_bufs is not None and res_idx is not None and sweep_dir < 0:
+      is_rc = ops.land(ops.land(cmp("eq", ti, ZERO), cmp("eq", tj, ZERO)), cmp("eq", u0, ZERO))
+      rev_at = iadd(cur_row_off, Const(r1, I))
+      el.emit(If(is_rc, [Store(res_bufs[f], res_idx, Load(tile_bufs[f], rev_at)) for f in range(k_fields)], []))
+
+    # Save West->East halo for row u0 (and optional V checkpoint)
+    if r1 > 0:
+      east_blk: list[Stmt] = []
+      with el.in_block(east_blk):
+        v_write_row = el.tmp(iadd(v_cur_base, imul(q0, Const(r1, I))), f"{prefix}_vw")
+        for c in range(r1):
+          for f in range(k_fields):
+            val_e = Load(tile_bufs[f], iadd(cur_row_off, Const(b1 + c, I)))
+            el.emit(Store(v_bufs[f], iadd(v_write_row, Const(c, I)), val_e))
+        if ckpt_v_bufs is not None and save_ck_v is not None and ck_v_base is not None:
+          ckv_blk: list[Stmt] = []
+          with el.in_block(ckv_blk):
+            ckv_row = el.tmp(iadd(ck_v_base, imul(q0, Const(r1, I))), f"{prefix}_ckvw")
+            for c in range(r1):
+              for f in range(k_fields):
+                val_e = Load(tile_bufs[f], iadd(cur_row_off, Const(b1 + c, I)))
+                el.emit(Store(ckpt_v_bufs[f], iadd(ckv_row, Const(c, I)), val_e))
+          el.emit(If(save_ck_v, ckv_blk, []))
+      el.emit(If(cmp("lt", tj, g.t1_m1), east_blk, []))
+
+  el.for_range(ZERO, tile_h, row_step, simd=False, name=f"{prefix}_u0")
+
+  # 3. Save bottom r0 rows to H (and optional H checkpoint)
+  if r0 > 0:
+    south_blk: list[Stmt] = []
+    with el.in_block(south_blk):
+      for r in range(r0):
+        src_slot = (b0 + r) % d_buf
+        src_base = Const(src_slot * w_buf + r1, I)
+        h_dst_base = el.tmp(iadd(iadd(h_cur_base, imul(Const(r, I), g.n)), q1_lo), f"{prefix}_hdb{r}")
+
+        def store_south(su1: Var, _src=src_base, _dst=h_dst_base) -> None:
+          for f in range(k_fields):
+            el.emit(Store(h_bufs[f], iadd(_dst, su1), Load(tile_bufs[f], iadd(_src, su1))))
+
+        el.for_range(ZERO, tile_w, store_south, simd=True, name=f"{prefix}_su{r}")
+        if ckpt_h_bufs is not None and save_ck_h is not None and ck_h_base is not None:
+          ckh_blk: list[Stmt] = []
+          with el.in_block(ckh_blk):
+            ckh_dst = el.tmp(iadd(iadd(ck_h_base, imul(Const(r, I), g.n)), q1_lo), f"{prefix}_ckhb{r}")
+
+            def store_ckh(cu1: Var, _src=src_base, _dst=ckh_dst) -> None:
+              for f in range(k_fields):
+                el.emit(Store(ckpt_h_bufs[f], iadd(_dst, cu1), Load(tile_bufs[f], iadd(_src, cu1))))
+
+            el.for_range(ZERO, tile_w, store_ckh, simd=True, name=f"{prefix}_cu{r}")
+          el.emit(If(save_ck_h, ckh_blk, []))
+    el.emit(If(cmp("lt", ti, g.t0_m1), south_blk, []))
+
+  # 4. Forward-sweep corner capture at (ti = t0 - 1, tj = t1 - 1)
+  if res_bufs is not None and res_idx is not None and sweep_dir > 0:
+    is_fc = ops.land(cmp("eq", ti, g.t0_m1), cmp("eq", tj, g.t1_m1))
+    last_slot = ops.imod(iadd(isub(tile_h, ONE), Const(r0, I)), Const(d_buf, I)) if r0 > 0 else ZERO
+    last_at = iadd(imul(last_slot, Const(w_buf, I)), iadd(Const(r1, I), isub(tile_w, ONE)))
+    el.emit(If(is_fc, [Store(res_bufs[f], res_idx, Load(tile_bufs[f], last_at)) for f in range(k_fields)], []))
+
+
+def _record_wavefront_blocked_2d(tape, el, wf: IndexWavefront, plan: WavefrontBlockPlan) -> None:
+  """Blocked 2D macro-tile forward pass with ``O(sqrt(T0 + T1))`` boundary strip checkpoints."""
+  from .autodiff import Node, ScalarAdj
+
+  r0, r1 = plan.max_lags
+  with tape.computing(el):
+    g = _plan_blocked_2d_geom(el, wf, plan)
+    for r, init_e in zip(wf.results, wf.initial):
+      el.emit(Assign(r, cast(init_e, r.type)))
+
+    ckpt_h: list[Any] = []
+    ckpt_v: list[Any] = []
+    if r0 > 0:
+      ck_h_len = el.tmp(imax(imul(imul(g.n_ckpts, Const(2, I)), g.r0_n), ONE), "wfb_ckhl")
+      ckpt_h = [
+        el.alloc_array(r.type.strong, (ck_h_len,), zero=False, label=f"wfb_ckh{f}") for f, r in enumerate(wf.results)
+      ]
+    if r1 > 0:
+      ck_v_len = el.tmp(imax(imul(g.n_ckpts, g.r1_m), ONE), "wfb_ckvl")
+      ckpt_v = [
+        el.alloc_array(r.type.strong, (ck_v_len,), zero=False, label=f"wfb_ckv{f}") for f, r in enumerate(wf.results)
+      ]
+
+    ne_blk: list[Stmt] = []
+    ne_scope = el.new_scope("if")
+    with el.in_block(ne_blk, ne_scope):
+      h_data_len = (
+        el.tmp(ops.select(cmp("gt", g.t0, ONE), imul(Const(3, I), g.r0_n), ZERO), "wfb_hl") if r0 > 0 else ZERO
+      )
+      v_data_len = (
+        el.tmp(ops.select(cmp("gt", g.t1, ONE), imul(Const(2, I), g.r1_m), ZERO), "wfb_vl") if r1 > 0 else ZERO
+      )
+      res_in_h = r0 > 0
+      res_idx = h_data_len if res_in_h else v_data_len
+
+      h_arrs = (
+        [
+          el.alloc_array(r.type.strong, (iadd(h_data_len, ONE),), zero=False, label=f"wfb_h{f}")
+          for f, r in enumerate(wf.results)
+        ]
+        if r0 > 0
+        else []
+      )
+      v_arrs = (
+        [
+          el.alloc_array(
+            r.type.strong,
+            (iadd(v_data_len, ONE) if not res_in_h else imax(v_data_len, ONE),),
+            zero=False,
+            label=f"wfb_v{f}",
+          )
+          for f, r in enumerate(wf.results)
+        ]
+        if r1 > 0
+        else []
+      )
+      h_bufs = [a.buf for a in h_arrs]
+      v_bufs = [a.buf for a in v_arrs]
+      res_bufs = h_bufs if res_in_h else v_bufs
+      ckpt_h_bufs = [a.buf for a in ckpt_h] if r0 > 0 else None
+      ckpt_v_bufs = [a.buf for a in ckpt_v] if r1 > 0 else None
+
+      def fwd_macro_diag(td: Var) -> None:
+        ti_lo = el.tmp(imax(ZERO, isub(td, g.t1_m1)), "wfb_tilo")
+        ti_hi = el.tmp(imin(g.t0, iadd(td, ONE)), "wfb_tihi")
+        ntiles = el.tmp(isub(ti_hi, ti_lo), "wfb_nt")
+        if r0 > 0:
+          h_cur = el.tmp(imul(ops.imod(td, Const(3, I)), g.r0_n), "wfb_hc")
+          h_p1 = el.tmp(imul(ops.imod(iadd(td, Const(2, I)), Const(3, I)), g.r0_n), "wfb_hp1")
+          h_p2 = el.tmp(imul(ops.imod(iadd(td, ONE), Const(3, I)), g.r0_n), "wfb_hp2")
+        else:
+          h_cur = h_p1 = h_p2 = ZERO
+        if r1 > 0:
+          v_cur = el.tmp(imul(ops.imod(td, Const(2, I)), g.r1_m), "wfb_vc")
+          v_p1 = el.tmp(imul(ops.imod(iadd(td, ONE), Const(2, I)), g.r1_m), "wfb_vp1")
+        else:
+          v_cur = v_p1 = ZERO
+
+        rem = el.tmp(ops.imod(td, g.stride), "wfb_rem")
+        ck_idx = el.tmp(idiv(td, g.stride), "wfb_cki")
+        in_ck = cmp("lt", ck_idx, g.n_ckpts)
+        save_h0 = el.tmp(ops.land(cmp("eq", rem, isub(g.stride, Const(2, I))), in_ck), "wfb_sh0")
+        save_h1 = el.tmp(ops.land(cmp("eq", rem, isub(g.stride, ONE)), in_ck), "wfb_sh1")
+        save_h = el.tmp(ops.lor(save_h0, save_h1), "wfb_sh")
+        ck_h_base = (
+          el.tmp(
+            ops.select(
+              save_h,
+              imul(iadd(imul(ck_idx, Const(2, I)), ops.select(save_h1, ONE, ZERO)), g.r0_n),
+              ZERO,
+            ),
+            "wfb_ckhb",
+          )
+          if r0 > 0
+          else ZERO
+        )
+        ck_v_base = el.tmp(ops.select(save_h1, imul(ck_idx, g.r1_m), ZERO), "wfb_ckvb") if r1 > 0 else ZERO
+
+        def fwd_tile(axes: tuple[Var, ...]) -> None:
+          _emit_blocked_2d_fwd_tile(
+            el,
+            wf,
+            plan,
+            g,
+            td,
+            ti_lo,
+            axes[0],
+            h_bufs,
+            v_bufs,
+            h_cur,
+            h_p1,
+            h_p2,
+            v_cur,
+            v_p1,
+            ckpt_h_bufs=ckpt_h_bufs,
+            ckpt_v_bufs=ckpt_v_bufs,
+            save_ck_h=save_h,
+            save_ck_v=save_h1,
+            ck_h_base=ck_h_base,
+            ck_v_base=ck_v_base,
+            res_bufs=res_bufs,
+            res_idx=res_idx,
+            prefix="bf",
+          )
+
+        el.index_map((ntiles,), fwd_tile, ordered=False)
+
+      el.for_range(ZERO, g.num_td, fwd_macro_diag, name="wfb_td")
+      for f, r in enumerate(wf.results):
+        el.emit(Assign(r, cast(Load(res_bufs[f], res_idx), r.type)))
+      el.emit(ReleaseScope(ne_scope))
+
+    el.emit(If(g.nonempty, ne_blk, []))
+    for ck in (*ckpt_h, *ckpt_v):
+      el.record_store(ck)
+
+  node = Node("wavefront", (), None)
+  tape.record(el, node)
+  holders: list[Any] = []
+  for r in wf.results:
+    if is_float(r):
+      h = tape.scalars[r.uid] = ScalarAdj(tape, r, node)
+      el.ad_vars.add(r.uid)
+      el.tainted_vars.pop(r.uid, None)
+      holders.append(h)
+    else:
+      holders.append(None)
+  node.info = ("blocked2d", wf, holders, plan, g, ckpt_h, ckpt_v)
+
+
+def _adjoint_wavefront_blocked_2d(tape, el, node, _g) -> None:
+  """Blocked 2D macro-tile checkpointed reverse-mode VJP."""
+  from .autodiff import _tainted, depends
+
+  _, wf, holders, plan, g, ckpt_h, ckpt_v = node.info
+  tape.stale(el, node)
+
+  k_fields = len(wf.results)
+  n_offsets = len(wf.offsets)
+  b0, b1 = plan.tile_shape
+  r0, r1 = plan.max_lags
+  sweep_dir = plan.sweep_dir
+  sweep_offsets = plan.sweep_offsets
+  full_w = b1 + r1
+  full_elems = (b0 + r0) * full_w
+
+  g_results: list[Expr | None] = []
+  seed_fields: set[int] = set()
+  for f, h in enumerate(holders):
+    gv = None if h is None else h.total(el)
+    if gv is not None and isinstance(gv, Const) and gv.value == 0.0:
+      gv = None
+    if gv is not None:
+      gv = el.tmp(cast(gv, wf.results[f].type.strong), f"wfb_gr{f}")
+      seed_fields.add(f)
+    g_results.append(gv)
+
+  live_fields = _live_wavefront_fields(wf, seed_fields)
+  if not live_fields:
+    return
+  live_sorted = sorted(live_fields)
+
+  outer_scope = el.scope
+  alloc_blk: list[Stmt] = []
+  d_bufs: dict[int, Any] = {}
+  active_roots: dict[int, Any] = {}
+  d_free: dict[int, tuple[Var, Any]] = {}
+
+  def get_d_buf(buf: Var):
+    uid = buf.uid
+    if uid in d_bufs:
+      return d_bufs[uid], active_roots[uid]
+    if uid in el.tainted_bufs:
+      raise _tainted(el, el.tainted_bufs[uid])
+    root = tape.find_root(uid)
+    if root is None:
+      return None, None
+    acc_elt = _atomic_elt(root.arr.elt)
+    with el.in_block(alloc_blk, outer_scope):
+      d_arr = el.alloc_array(acc_elt, root.arr.shape, zero=True, label="wfb_din")
+    d_bufs[uid] = d_arr
+    active_roots[uid] = root
+    return d_arr, root
+
+  def get_d_free(v: Var):
+    uid = v.uid
+    if uid in d_free:
+      return d_free[uid][1]
+    acc_elt = _atomic_elt(v.type.strong)
+    with el.in_block(alloc_blk, outer_scope):
+      d_arr = el.alloc_array(acc_elt, (ONE,), zero=True, label="wfb_dfree")
+    d_free[uid] = (v, d_arr)
+    return d_arr
+
+  d_bnd: dict[int, Any] = {}
+  for f in live_sorted:
+    has_bnd_dep = depends(el, wf.initial[f]) or any(depends(el, wf.boundaries[k][f]) for k in range(n_offsets))
+    if has_bnd_dep:
+      acc_elt = _atomic_elt(wf.results[f].type.strong)
+      d_bnd[f] = el.alloc_array(acc_elt, (Const(n_offsets + 1, I),), zero=True, label=f"wfb_dbnd{f}")
+
+  insert_pos = len(el.block)
+
+  bwd_empty: list[Stmt] = []
+  with el.in_block(bwd_empty):
+    for f in live_sorted:
+      if f in d_bnd and g_results[f] is not None:
+        el.emit(Store(d_bnd[f].buf, Const(n_offsets, I), cast(g_results[f], d_bnd[f].elt)))
+
+  bwd_live: list[Stmt] = []
+  bwd_scope = el.new_scope("if")
+  with el.in_block(bwd_live, bwd_scope):
+    # Segment forward-replay halo windows:
+    # h_win[f]: (stride + 1) * r0_n (slots 0=td0-2, 1=td0-1, 2..stride=td0..td0+stride-2)
+    # v_win[f]: stride * r1_m (slots 0=td0-1, 1..stride-1=td0..td0+stride-2)
+    h_win = (
+      [
+        el.alloc_array(r.type.strong, (imax(imul(iadd(g.stride, ONE), g.r0_n), ONE),), zero=False, label=f"wfb_hw{f}")
+        for f, r in enumerate(wf.results)
+      ]
+      if r0 > 0
+      else []
+    )
+    v_win = (
+      [
+        el.alloc_array(r.type.strong, (imax(imul(g.stride, g.r1_m), ONE),), zero=False, label=f"wfb_vw{f}")
+        for f, r in enumerate(wf.results)
+      ]
+      if r1 > 0
+      else []
+    )
+    h_win_bufs = [w.buf for w in h_win]
+    v_win_bufs = [w.buf for w in v_win]
+
+    # Pull-based cross-tile adjoint strips for live fields
+    dh_buf: dict[int, Var] = {}
+    dv_buf: dict[int, Var] = {}
+    dc_buf: dict[int, Var] = {}
+    r0_r1 = r0 * r1
+    dc_plane = el.tmp(imul(g.t1, Const(r0_r1, I)), "wfb_dcp") if (r0 > 0 and r1 > 0) else ZERO
+    for f in live_sorted:
+      ft = wf.results[f].type.strong
+      if r0 > 0:
+        dh_buf[f] = el.alloc_array(ft, (imax(imul(Const(2, I), g.r0_n), ONE),), zero=False, label=f"wfb_dh{f}").buf
+      if r1 > 0:
+        dv_buf[f] = el.alloc_array(ft, (imax(imul(Const(2, I), g.r1_m), ONE),), zero=False, label=f"wfb_dv{f}").buf
+      if r0 > 0 and r1 > 0:
+        dc_buf[f] = el.alloc_array(ft, (imax(imul(Const(3, I), dc_plane), ONE),), zero=False, label=f"wfb_dc{f}").buf
+
+    clean_body = _clean_wf_body(wf)
+
+    def seg_body(seg_rev: Var) -> None:
+      seg = el.tmp(isub(isub(g.n_segs, ONE), seg_rev), "wfb_seg")
+      seg_start = el.tmp(imul(seg, g.stride), "wfb_s0")
+      seg_len = el.tmp(imin(g.stride, isub(g.num_td, seg_start)), "wfb_slen")
+
+      # 1. Restore checkpoint (seg - 1) into h_win[0..1] and v_win[0]
+      load_ck_blk: list[Stmt] = []
+      with el.in_block(load_ck_blk):
+        seg_m1 = el.tmp(isub(seg, ONE), "wfb_sm1")
+        if r0 > 0:
+          ck_h_cnt = el.tmp(imul(Const(2, I), g.r0_n), "wfb_ckhc")
+          ck_h_off = el.tmp(imul(seg_m1, ck_h_cnt), "wfb_ckho")
+
+          def copy_ckh(idx: tuple[Var, ...]) -> None:
+            pos = idx[0]
+            for f in range(k_fields):
+              el.emit(Store(h_win_bufs[f], pos, Load(ckpt_h[f].buf, iadd(ck_h_off, pos))))
+
+          el.index_map((ck_h_cnt,), copy_ckh, ordered=False)
+        if r1 > 0:
+          ck_v_off = el.tmp(imul(seg_m1, g.r1_m), "wfb_ckvo")
+
+          def copy_ckv(idx: tuple[Var, ...]) -> None:
+            pos = idx[0]
+            for f in range(k_fields):
+              el.emit(Store(v_win_bufs[f], pos, Load(ckpt_v[f].buf, iadd(ck_v_off, pos))))
+
+          el.index_map((g.r1_m,), copy_ckv, ordered=False)
+      el.emit(If(cmp("gt", seg, ZERO), load_ck_blk, []))
+
+      # 2. Short forward replay ru = 0 .. seg_len - 2 into h_win[2 + ru] and v_win[1 + ru]
+      replay_len = el.tmp(imax(isub(seg_len, ONE), ZERO), "wfb_rlen")
+
+      def replay_diag(ru: Var) -> None:
+        td = el.tmp(iadd(seg_start, ru), "wfb_rtd")
+        ti_lo = el.tmp(imax(ZERO, isub(td, g.t1_m1)), "wfb_rtilo")
+        ti_hi = el.tmp(imin(g.t0, iadd(td, ONE)), "wfb_rtihi")
+        ntiles = el.tmp(isub(ti_hi, ti_lo), "wfb_rnt")
+        h_cur = el.tmp(imul(iadd(ru, Const(2, I)), g.r0_n), "wfb_rhc") if r0 > 0 else ZERO
+        h_p1 = el.tmp(imul(iadd(ru, ONE), g.r0_n), "wfb_rhp1") if r0 > 0 else ZERO
+        h_p2 = el.tmp(imul(ru, g.r0_n), "wfb_rhp2") if r0 > 0 else ZERO
+        v_cur = el.tmp(imul(iadd(ru, ONE), g.r1_m), "wfb_rvc") if r1 > 0 else ZERO
+        v_p1 = el.tmp(imul(ru, g.r1_m), "wfb_rvp1") if r1 > 0 else ZERO
+
+        def replay_tile(axes: tuple[Var, ...]) -> None:
+          _emit_blocked_2d_fwd_tile(
+            el, wf, plan, g, td, ti_lo, axes[0], h_win_bufs, v_win_bufs, h_cur, h_p1, h_p2, v_cur, v_p1, prefix="br"
+          )
+
+        el.index_map((ntiles,), replay_tile, ordered=False)
+
+      el.for_range(ZERO, replay_len, replay_diag, name="wfb_ru")
+
+      # 3. Reverse sweep bu = seg_len - 1 down to 0 over parallel macro-diagonals
+      def back_diag(bu_rev: Var) -> None:
+        bu = el.tmp(isub(isub(seg_len, ONE), bu_rev), "wfb_bu")
+        td = el.tmp(iadd(seg_start, bu), "wfb_btd")
+        ti_lo = el.tmp(imax(ZERO, isub(td, g.t1_m1)), "wfb_btilo")
+        ti_hi = el.tmp(imin(g.t0, iadd(td, ONE)), "wfb_btihi")
+        ntiles = el.tmp(isub(ti_hi, ti_lo), "wfb_bnt")
+
+        h_p1 = el.tmp(imul(iadd(bu, ONE), g.r0_n), "wfb_bhp1") if r0 > 0 else ZERO
+        h_p2 = el.tmp(imul(bu, g.r0_n), "wfb_bhp2") if r0 > 0 else ZERO
+        v_p1 = el.tmp(imul(bu, g.r1_m), "wfb_bvp1") if r1 > 0 else ZERO
+
+        dh_w = el.tmp(imul(ops.imod(td, Const(2, I)), g.r0_n), "wfb_dhw") if r0 > 0 else ZERO
+        dh_r = el.tmp(imul(ops.imod(iadd(td, ONE), Const(2, I)), g.r0_n), "wfb_dhr") if r0 > 0 else ZERO
+        dv_w = el.tmp(imul(ops.imod(td, Const(2, I)), g.r1_m), "wfb_dvw") if r1 > 0 else ZERO
+        dv_r = el.tmp(imul(ops.imod(iadd(td, ONE), Const(2, I)), g.r1_m), "wfb_dvr") if r1 > 0 else ZERO
+        dc_w = el.tmp(imul(ops.imod(td, Const(3, I)), dc_plane), "wfb_dcw") if (r0 > 0 and r1 > 0) else ZERO
+        dc_r = (
+          el.tmp(imul(ops.imod(iadd(td, Const(2, I)), Const(3, I)), dc_plane), "wfb_dcr")
+          if (r0 > 0 and r1 > 0)
+          else ZERO
+        )
+
+        def back_tile(axes: tuple[Var, ...]) -> None:
+          primal = [Var(f"bb_pr{f}", BufType(r.type.strong)) for f, r in enumerate(wf.results)]
+          for pb in primal:
+            el.emit(Alloc(pb, Const(full_elems, I), zero=True, stack=True))
+          adj_tile = {f: Var(f"bb_aj{f}", BufType(wf.results[f].type.strong)) for f in live_sorted}
+          for ab in adj_tile.values():
+            el.emit(Alloc(ab, Const(full_elems, I), zero=True, stack=True))
+
+          ti = el.tmp(iadd(ti_lo, axes[0]), "bb_ti")
+          tj = el.tmp(isub(td, ti), "bb_tj")
+          q0_lo = el.tmp(imul(ti, Const(b0, I)), "bb_q0l")
+          q1_lo = el.tmp(imul(tj, Const(b1, I)), "bb_q1l")
+          tile_h = el.tmp(imin(Const(b0, I), isub(g.m, q0_lo)), "bb_th")
+          tile_w = el.tmp(imin(Const(b1, I), isub(g.n, q1_lo)), "bb_tw")
+
+          # (a) Load North, NW, and West primal halos into primal[f]
+          if r0 > 0:
+            n_blk: list[Stmt] = []
+            with el.in_block(n_blk):
+              for r in range(r0):
+                h_nb = el.tmp(iadd(iadd(h_p1, imul(Const(r, I), g.n)), q1_lo), f"bb_hnb{r}")
+
+                def ld_n(lu1: Var, _r=r, _nb=h_nb) -> None:
+                  dst = iadd(Const(_r * full_w + r1, I), lu1)
+                  src = iadd(_nb, lu1)
+                  for f in range(k_fields):
+                    el.emit(Store(primal[f], dst, Load(h_win_bufs[f], src)))
+
+                el.for_range(ZERO, tile_w, ld_n, simd=True, name=f"bb_nu{r}")
+                if r1 > 0:
+                  nw_blk: list[Stmt] = []
+                  with el.in_block(nw_blk):
+                    h_nwb = el.tmp(iadd(iadd(h_p2, imul(Const(r, I), g.n)), isub(q1_lo, Const(r1, I))), f"bb_nwb{r}")
+                    for c in range(r1):
+                      for f in range(k_fields):
+                        el.emit(
+                          Store(primal[f], Const(r * full_w + c, I), Load(h_win_bufs[f], iadd(h_nwb, Const(c, I))))
+                        )
+                  el.emit(If(cmp("gt", tj, ZERO), nw_blk, []))
+            el.emit(If(cmp("gt", ti, ZERO), n_blk, []))
+
+          if r1 > 0:
+            w_blk: list[Stmt] = []
+            with el.in_block(w_blk):
+
+              def ld_w(lu0: Var) -> None:
+                v_rr = el.tmp(iadd(v_p1, imul(iadd(q0_lo, lu0), Const(r1, I))), "bb_vrr")
+                dst_row = imul(iadd(Const(r0, I), lu0), Const(full_w, I))
+                for c in range(r1):
+                  for f in range(k_fields):
+                    el.emit(Store(primal[f], iadd(dst_row, Const(c, I)), Load(v_win_bufs[f], iadd(v_rr, Const(c, I)))))
+
+              el.for_range(ZERO, tile_h, ld_w, simd=False, name="bb_wu")
+            el.emit(If(cmp("gt", tj, ZERO), w_blk, []))
+
+          # (b) Local forward replay of the tile into primal[f]
+          def fwd_u0(u0: Var) -> None:
+            q0 = el.tmp(iadd(q0_lo, u0), "bb_fq0")
+            c0 = el.tmp(q0 if sweep_dir > 0 else isub(g.m_m1, q0), "bb_fc0")
+            cur_row = el.tmp(imul(iadd(Const(r0, I), u0), Const(full_w, I)), "bb_fcr")
+
+            def fwd_u1(u1: Var) -> None:
+              q1 = el.tmp(iadd(q1_lo, u1), "bb_fq1")
+              c1 = el.tmp(q1 if sweep_dir > 0 else isub(g.n_m1, q1), "bb_fc1")
+              coords = (c0, c1)
+              preds: list[tuple[Var, ...]] = []
+              for k, (m0, m1) in enumerate(sweep_offsets):
+                cond_parts: list[Expr] = []
+                if m0 > 0:
+                  cond_parts.append(cmp("ge", q0, Const(m0, I)))
+                if m1 > 0:
+                  cond_parts.append(cmp("ge", q1, Const(m1, I)))
+                in_k = el.tmp(
+                  cond_parts[0] if len(cond_parts) == 1 else ops.land(cond_parts[0], cond_parts[1]), f"bb_fin{k}"
+                )
+                p_row = imul(iadd(Const(r0 - m0, I), u0), Const(full_w, I))
+                p_col = iadd(Const(r1 - m1, I), u1)
+                load_at = iadd(p_row, p_col)
+                pvars = tuple(Var(f"bb_fp{k}_{f}", wf.results[f].type.strong) for f in range(k_fields))
+                for f, pv in enumerate(pvars):
+                  el.emit(Assign(pv, ops.select(in_k, Load(primal[f], load_at), _boundary_expr(wf, coords, k, f))))
+                preds.append(pvars)
+
+              vals = _clone_and_eval_step(el, wf, coords, tuple(preds))
+              dst = iadd(cur_row, iadd(Const(r1, I), u1))
+              for f, v in enumerate(vals):
+                el.emit(Store(primal[f], dst, v))
+
+            el.for_range(ZERO, tile_w, fwd_u1, simd=False, name="bb_fu1")
+
+          el.for_range(ZERO, tile_h, fwd_u0, simd=False, name="bb_fu0")
+
+          # (c) Seed adj_tile[f] from corner + South, East, SE incoming adjoints
+          if sweep_dir > 0:
+            is_corner = ops.land(cmp("eq", ti, g.t0_m1), cmp("eq", tj, g.t1_m1))
+            corner_at = iadd(
+              imul(iadd(Const(r0, I), isub(tile_h, ONE)), Const(full_w, I)), iadd(Const(r1, I), isub(tile_w, ONE))
+            )
+          else:
+            is_corner = ops.land(cmp("eq", ti, ZERO), cmp("eq", tj, ZERO))
+            corner_at = Const(r0 * full_w + r1, I)
+          seed_stmts = [Store(adj_tile[f], corner_at, g_results[f]) for f in live_sorted if g_results[f] is not None]
+          if seed_stmts:
+            el.emit(If(is_corner, seed_stmts, []))
+
+          if r0 > 0:
+            s_blk: list[Stmt] = []
+            with el.in_block(s_blk):
+              for r in range(r0):
+                dh_sb = el.tmp(iadd(iadd(dh_r, imul(Const(r, I), g.n)), q1_lo), f"bb_dhs{r}")
+
+                def add_south(su1: Var, _r=r, _sb=dh_sb) -> None:
+                  dst = iadd(Const((b0 + _r) * full_w + r1, I), su1)
+                  src = iadd(_sb, su1)
+                  for f in live_sorted:
+                    ft = wf.results[f].type.strong
+                    el.emit(
+                      Store(adj_tile[f], dst, ops.prim("add", (Load(adj_tile[f], dst), Load(dh_buf[f], src)), ft))
+                    )
+
+                el.for_range(ZERO, tile_w, add_south, simd=True, name=f"bb_asu{r}")
+            el.emit(If(cmp("lt", ti, g.t0_m1), s_blk, []))
+
+          if r1 > 0:
+            e_blk: list[Stmt] = []
+            with el.in_block(e_blk):
+
+              def add_east(eu0: Var) -> None:
+                dv_er = el.tmp(iadd(dv_r, imul(iadd(q0_lo, eu0), Const(r1, I))), "bb_dve")
+                dst_row = imul(iadd(Const(r0, I), eu0), Const(full_w, I))
+                for c in range(r1):
+                  dst = iadd(dst_row, Const(b1 + c, I))
+                  src = iadd(dv_er, Const(c, I))
+                  for f in live_sorted:
+                    ft = wf.results[f].type.strong
+                    el.emit(
+                      Store(adj_tile[f], dst, ops.prim("add", (Load(adj_tile[f], dst), Load(dv_buf[f], src)), ft))
+                    )
+
+              el.for_range(ZERO, tile_h, add_east, simd=False, name="bb_aeu")
+            el.emit(If(cmp("lt", tj, g.t1_m1), e_blk, []))
+
+          if r0 > 0 and r1 > 0:
+            se_blk: list[Stmt] = []
+            with el.in_block(se_blk):
+              dc_sb = el.tmp(iadd(dc_r, imul(iadd(tj, ONE), Const(r0_r1, I))), "bb_dcse")
+              for r in range(r0):
+                for c in range(r1):
+                  dst = Const((b0 + r) * full_w + (b1 + c), I)
+                  src = iadd(dc_sb, Const(r * r1 + c, I))
+                  for f in live_sorted:
+                    ft = wf.results[f].type.strong
+                    el.emit(
+                      Store(adj_tile[f], dst, ops.prim("add", (Load(adj_tile[f], dst), Load(dc_buf[f], src)), ft))
+                    )
+            el.emit(If(ops.land(cmp("lt", ti, g.t0_m1), cmp("lt", tj, g.t1_m1)), se_blk, []))
+
+          # (d) Local reverse sweep u0 = tile_h - 1 .. 0, u1 = tile_w - 1 .. 0
+          def rev_u0(u0_rev: Var) -> None:
+            u0 = el.tmp(isub(isub(tile_h, ONE), u0_rev), "bb_u0")
+            q0 = el.tmp(iadd(q0_lo, u0), "bb_q0")
+            c0 = el.tmp(q0 if sweep_dir > 0 else isub(g.m_m1, q0), "bb_c0")
+            cur_row = el.tmp(imul(iadd(Const(r0, I), u0), Const(full_w, I)), "bb_bcr")
+
+            def rev_u1(u1_rev: Var) -> None:
+              u1 = el.tmp(isub(isub(tile_w, ONE), u1_rev), "bb_u1")
+              q1 = el.tmp(iadd(q1_lo, u1), "bb_q1")
+              c1 = el.tmp(q1 if sweep_dir > 0 else isub(g.n_m1, q1), "bb_c1")
+              coords = (c0, c1)
+
+              cur_at = el.tmp(iadd(cur_row, iadd(Const(r1, I), u1)), "bb_cat")
+              g_cells = {f: el.tmp(Load(adj_tile[f], cur_at), f"bb_gc{f}") for f in live_sorted}
+
+              preds: list[tuple[Var, ...]] = []
+              pred_insides: list[Expr] = []
+              pred_ats: list[Expr] = []
+              for k, (m0, m1) in enumerate(sweep_offsets):
+                cond_parts: list[Expr] = []
+                if m0 > 0:
+                  cond_parts.append(cmp("ge", q0, Const(m0, I)))
+                if m1 > 0:
+                  cond_parts.append(cmp("ge", q1, Const(m1, I)))
+                in_k = el.tmp(
+                  cond_parts[0] if len(cond_parts) == 1 else ops.land(cond_parts[0], cond_parts[1]), f"bb_bin{k}"
+                )
+                pred_insides.append(in_k)
+                p_at = el.tmp(
+                  iadd(imul(iadd(Const(r0 - m0, I), u0), Const(full_w, I)), iadd(Const(r1 - m1, I), u1)), f"bb_pat{k}"
+                )
+                pred_ats.append(p_at)
+                pvars = tuple(Var(f"bb_bp{k}_{f}", wf.results[f].type.strong) for f in range(k_fields))
+                for f, pv in enumerate(pvars):
+                  el.emit(Assign(pv, ops.select(in_k, Load(primal[f], p_at), _boundary_expr(wf, coords, k, f))))
+                preds.append(pvars)
+
+              # SSA forward replay + exact reverse pass for this cell
+              env: dict[int, Var] = {}
+              local_uids: set[int] = set()
+              var_objs: dict[int, Var] = {}
+              for orig_c, new_c in zip(wf.coords, coords):
+                if isinstance(new_c, Var):
+                  env[orig_c.uid] = new_c
+                else:
+                  cv = Var("bb_cc", I)
+                  el.emit(Assign(cv, new_c))
+                  env[orig_c.uid] = cv
+              for orig_grp, new_grp in zip(wf.predecessors, preds):
+                for ov, nv in zip(orig_grp, new_grp):
+                  env[ov.uid] = nv
+                  local_uids.add(nv.uid)
+                  var_objs[nv.uid] = nv
+
+              fwd_ir, trace, end_env = _ssa_forward_block(el, clean_body, env)
+              el.block.extend(fwd_ir)
+              local_uids.update(_block_defined_uids(trace))
+
+              local_adj: dict[int, Expr] = {}
+
+              def on_outer_var(v: Var, contrib: Expr) -> None:
+                if not is_float(v) or not depends(el, v):
+                  return
+                d_arr = get_d_free(v)
+                el.emit(Store(d_arr.buf, ZERO, cast(contrib, d_arr.elt), atomic="add"))
+
+              def on_load(ld: Load, contrib: Expr) -> None:
+                if not is_float(ld) or ld.buf.uid not in el.ad_bufs:
+                  return
+                d_arr, root = get_d_buf(ld.buf)
+                if d_arr is None:
+                  return
+                pos = isub(ld.index, root.arr.offset)
+                el.emit(Store(d_arr.buf, pos, cast(contrib, d_arr.elt), atomic="add"))
+
+              def add_cell_var(v: Var, contrib: Expr) -> None:
+                if not is_float(v):
+                  return
+                if v.uid not in local_uids:
+                  on_outer_var(v, contrib)
+                  return
+                var_objs[v.uid] = v
+                prev = local_adj.get(v.uid)
+                c = cast(contrib, v.type)
+                local_adj[v.uid] = c if prev is None else el.tmp(ops.prim("add", (prev, c), v.type), "bb_da")
+
+              for f in live_sorted:
+                nv_ssa = subst_expr(wf.next_vals[f], end_env)
+                _backprop_scalar_expr(el, nv_ssa, None, g_cells[f], add_cell_var, on_load)
+
+              _reverse_ssa_trace(el, trace, local_adj, var_objs, local_uids, on_outer_var, on_load)
+
+              # Accumulate predecessor adjoints into stack-local adj_tile (in-bounds) or d_bnd (OOB)
+              for k in range(n_offsets):
+                in_stmts: list[Stmt] = []
+                oob_stmts: list[Stmt] = []
+                for f in live_sorted:
+                  ft = wf.results[f].type.strong
+                  gp = local_adj.get(preds[k][f].uid)
+                  if gp is None:
+                    continue
+                  in_stmts.append(
+                    Store(
+                      adj_tile[f],
+                      pred_ats[k],
+                      ops.prim("add", (Load(adj_tile[f], pred_ats[k]), cast(gp, ft)), ft),
+                    )
+                  )
+                  if f in d_bnd:
+                    d_arr = d_bnd[f]
+                    gp_c = cast(gp, d_arr.elt)
+                    if wf.legacy_edges and k == 2:
+                      b0_s = [Store(d_arr.buf, ZERO, gp_c, atomic="add")] if depends(el, wf.boundaries[0][f]) else []
+                      b1_s = [Store(d_arr.buf, ONE, gp_c, atomic="add")] if depends(el, wf.boundaries[1][f]) else []
+                      bi_s = (
+                        [Store(d_arr.buf, Const(n_offsets, I), gp_c, atomic="add")]
+                        if depends(el, wf.initial[f])
+                        else []
+                      )
+                      inner_if = [If(cmp("gt", coords[0], ZERO), b1_s, bi_s)] if (b1_s or bi_s) else []
+                      if b0_s or inner_if:
+                        oob_stmts.append(If(cmp("gt", coords[1], ZERO), b0_s, inner_if))
+                    elif depends(el, wf.boundaries[k][f]):
+                      oob_stmts.append(Store(d_arr.buf, Const(k, I), gp_c, atomic="add"))
+                if in_stmts or oob_stmts:
+                  el.emit(If(pred_insides[k], in_stmts, oob_stmts))
+
+            el.for_range(ZERO, tile_w, rev_u1, simd=False, name="bb_ru1")
+
+          el.for_range(ZERO, tile_h, rev_u0, simd=False, name="bb_ru0")
+
+          # (e) Export outgoing adjoint halos from adj_tile[f]
+          if r0 > 0:
+            ex_n_blk: list[Stmt] = []
+            with el.in_block(ex_n_blk):
+              for r in range(r0):
+                dh_nb = el.tmp(iadd(iadd(dh_w, imul(Const(r, I), g.n)), q1_lo), f"bb_exn{r}")
+
+                def st_n(nu1: Var, _r=r, _nb=dh_nb) -> None:
+                  src = iadd(Const(_r * full_w + r1, I), nu1)
+                  dst = iadd(_nb, nu1)
+                  for f in live_sorted:
+                    el.emit(Store(dh_buf[f], dst, Load(adj_tile[f], src)))
+
+                el.for_range(ZERO, tile_w, st_n, simd=True, name=f"bb_enu{r}")
+                if r1 > 0:
+                  ex_nw_blk: list[Stmt] = []
+                  with el.in_block(ex_nw_blk):
+                    dc_nwb = el.tmp(iadd(dc_w, imul(tj, Const(r0_r1, I))), f"bb_exnw{r}")
+                    for c in range(r1):
+                      src = Const(r * full_w + c, I)
+                      dst = iadd(dc_nwb, Const(r * r1 + c, I))
+                      for f in live_sorted:
+                        el.emit(Store(dc_buf[f], dst, Load(adj_tile[f], src)))
+                  el.emit(If(cmp("gt", tj, ZERO), ex_nw_blk, []))
+            el.emit(If(cmp("gt", ti, ZERO), ex_n_blk, []))
+
+          if r1 > 0:
+            ex_w_blk: list[Stmt] = []
+            with el.in_block(ex_w_blk):
+
+              def st_w(wu0: Var) -> None:
+                dv_wr = el.tmp(iadd(dv_w, imul(iadd(q0_lo, wu0), Const(r1, I))), "bb_exw")
+                src_row = imul(iadd(Const(r0, I), wu0), Const(full_w, I))
+                for c in range(r1):
+                  src = iadd(src_row, Const(c, I))
+                  dst = iadd(dv_wr, Const(c, I))
+                  for f in live_sorted:
+                    el.emit(Store(dv_buf[f], dst, Load(adj_tile[f], src)))
+
+              el.for_range(ZERO, tile_h, st_w, simd=False, name="bb_ewu")
+            el.emit(If(cmp("gt", tj, ZERO), ex_w_blk, []))
+
+        el.index_map((ntiles,), back_tile, ordered=False)
+
+      el.for_range(ZERO, seg_len, back_diag, name="wfb_bu_rev")
+
+    el.for_range(ZERO, g.n_segs, seg_body, name="wfb_seg_rev")
+    el.emit(ReleaseScope(bwd_scope))
+
+  el.emit(If(g.nonempty, bwd_live, bwd_empty))
+  if alloc_blk:
+    el.block[insert_pos:insert_pos] = alloc_blk
+
   for uid, d_arr in d_bufs.items():
     el.record_store(d_arr)
     root = active_roots[uid]
