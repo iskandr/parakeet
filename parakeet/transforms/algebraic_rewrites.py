@@ -817,10 +817,13 @@ def _deduplicate_equal_total_reductions(fn: ir.Function) -> bool:
   buf_2d_info: dict[int, tuple[ir.Expr, ir.Expr, ir.Expr, ir.Expr, ir.Expr]] = {}
   for p in fn.params:
     if isinstance(p, ir.ArrayParam) and len(p.shape) == 2:
-      if p.strides is not None:
-        buf_2d_info[p.buf.uid] = (p.shape[0], p.shape[1], p.offset, p.strides[0], p.strides[1])
-      else:
+      if p.strides is None:
         buf_2d_info[p.buf.uid] = (p.shape[0], p.shape[1], p.offset, p.shape[1], ONE)
+      elif p.stride_axes is not None and len(p.stride_axes) == len(p.strides):
+        by_ax = dict(zip(p.stride_axes, p.strides))
+        buf_2d_info[p.buf.uid] = (p.shape[0], p.shape[1], p.offset, by_ax.get(0, ONE), by_ax.get(1, ONE))
+      elif len(p.strides) == 2:
+        buf_2d_info[p.buf.uid] = (p.shape[0], p.shape[1], p.offset, p.strides[0], p.strides[1])
   for s in fn.body:
     if isinstance(s, ir.IndexMap) and not s.ordered and len(s.shape) == 2:
       for sub in s.body:

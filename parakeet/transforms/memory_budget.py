@@ -613,10 +613,16 @@ def _init_axis0_context(
   n0_uids: set[int] = set()
   for idx, p in enumerate(fn.params):
     if idx < len(slice_mask) and slice_mask[idx] and isinstance(p, ir.ArrayParam) and len(p.shape) >= 1:
-      if p.strides is not None:
+      if p.strides is None:
+        stride_factors = _shape_row_stride_factors(p.shape, scalar_defs)
+      elif p.stride_axes is not None and len(p.stride_axes) == len(p.strides):
+        by_ax = dict(zip(p.stride_axes, p.strides))
+        s0 = by_ax.get(0)
+        stride_factors = () if s0 is None else _mul_factors(_resolve_scalar_expr(s0, scalar_defs))
+      elif len(p.strides) >= 1:
         stride_factors = _mul_factors(_resolve_scalar_expr(p.strides[0], scalar_defs))
       else:
-        stride_factors = _shape_row_stride_factors(p.shape, scalar_defs)
+        continue
       aligned[p.buf.uid] = _AlignedBufInfo(
         rank=len(p.shape),
         base_offset_uid=p.offset.uid,

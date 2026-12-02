@@ -528,3 +528,17 @@ def test_algebraic_rewrites_soundness_dedup_init_mutation_empty_and_select():
   v_chk = np.array([1.0, 2.0, 4.0, 8.0], dtype=np.float64)
   assert conditional_scan_index(v_chk, -1) == 1.0
   assert conditional_scan_index(v_chk, 1) == 15.0
+
+  # Unit-axis strided ArrayParam (len(p.strides) == 1 with stride_axes=(0,)) must not crash dedup
+  X_wide = rng.normal(size=(8, 12)).astype(np.float64)
+  X_unit_inner = X_wide[:, :6]  # inner-unit strided view: layout U(1), len(strides) == 1
+
+  @par.jit
+  def dual_totals(x):
+    a = x.sum(axis=0)
+    b = x.sum(axis=1)
+    return a.sum(), b.sum()
+
+  g0, g1 = dual_totals(X_unit_inner)
+  np.testing.assert_allclose(g0, X_unit_inner.sum(), rtol=1e-12)
+  np.testing.assert_allclose(g1, X_unit_inner.sum(), rtol=1e-12)
