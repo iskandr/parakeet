@@ -1110,7 +1110,7 @@ def _try_mla_absorb_at(
       st = stmts[idx_s]
       if isinstance(st, Alloc) and st.var.uid in hoisted_bufs:
         hoisted_indices.add(idx_s)
-  if not _hoist_preserves_deps(stmts, start_idx, o_idx, hoisted_indices):
+  if not _hoist_preserves_deps(stmts, start_idx, o_idx, hoisted_indices, binfo):
     return None
   hoisted_before = [stmts[idx_s] for idx_s in range(start_idx, o_idx + 1) if idx_s in hoisted_indices]
 
@@ -1303,6 +1303,7 @@ def _try_epilogue_mla_absorb_at(
   s_idx: int,
   s_map: IndexMap,
   facts: IndexFacts,
+  binfo: BufferInfo,
   owner: Scope,
   contractions: dict[int, _BilinearContraction],
 ) -> tuple[int, int, list[Stmt]] | None:
@@ -1486,7 +1487,7 @@ def _try_epilogue_mla_absorb_at(
     if isinstance(st, Alloc) and st.var.uid != out_buf_uid and _buf_used_outside(stmts, st.var.uid, span_set):
       return None
 
-  if not _hoist_preserves_deps(stmts, start_idx, end_stmt_idx, hoisted_indices):
+  if not _hoist_preserves_deps(stmts, start_idx, end_stmt_idx, hoisted_indices, binfo):
     return None
 
   hoisted_before = [stmts[idx_s] for idx_s in range(start_idx, end_stmt_idx + 1) if idx_s in hoisted_indices]
@@ -1826,53 +1827,33 @@ def _try_general_chain_at(
   return None
 
 
-def _stmt_defs_and_writes(st: Stmt) -> tuple[set[int], set[int]]:
-  """Return ``(defined_var_uids, written_buf_uids)`` for a statement and its nested sub-blocks."""
-  d: set[int] = set()
-  w: set[int] = set()
-  for t in ir.walk_stmts([st]):
-    if isinstance(t, (Assign, Alloc)):
-      d.add(t.var.uid)
-    elif isinstance(t, IndexReduce):
-      for fld in t.folds:
-        d.add(fld.result.uid)
-        for cy in fld.carries:
-          d.add(cy.result.uid)
-    elif isinstance(t, ir.IndexScan):
-      d.add(t.fold.result.uid)
-      for cy in t.fold.carries:
-        d.add(cy.result.uid)
-    elif isinstance(t, ir.IndexFilter):
-      d.add(t.count.uid)
-    elif isinstance(t, ir.IndexExpand):
-      d.add(t.total.uid)
-    elif isinstance(t, Store):
-      w.add(t.buf.uid)
-    elif isinstance(t, ir.CallSub):
-      d.update(v.uid for v in t.results)
-  _, writes = buffer_accesses([st])
-  w.update(writes)
-  return d, w
-
-
-def _hoist_preserves_deps(stmts: list[Stmt], start_idx: int, end_idx: int, hoisted_indices: set[int]) -> bool:
+def _hoist_preserves_deps(
+  stmts: list[Stmt],
+  start_idx: int,
+  end_idx: int,
+  hoisted_indices: set[int],
+  binfo: BufferInfo,
+) -> bool:
   """Return True iff hoisting ``hoisted_indices`` ahead of non-hoisted statements in
-  ``[start_idx, end_idx]`` preserves all SSA variable and buffer RAW/WAR/WAW dependencies."""
+  ``[start_idx, end_idx]`` preserves all SSA variable definitions (via ``ir.stmt_defs``)
+  and alias-aware buffer RAW/WAR/WAW dependencies (via ``BufferInfo.may_alias``)."""
   inner_defs: set[int] = set()
   inner_writes: set[int] = set()
   inner_reads: set[int] = set()
   for idx_s in range(start_idx, end_idx + 1):
     st = stmts[idx_s]
     if idx_s not in hoisted_indices:
-      d, w = _stmt_defs_and_writes(st)
-      r, _ = buffer_accesses([st])
-      inner_defs.update(d)
-      inner_writes.update(w)
+      for t in ir.walk_stmts([st]):
+        inner_defs.update(v.uid for v in ir.stmt_defs(t))
+      r, w = buffer_accesses([st])
       inner_reads.update(r)
+      inner_writes.update(w)
     elif inner_defs or inner_writes or inner_reads:
       h_reads, h_writes = buffer_accesses([st])
       if (
-        (inner_defs and uses([st], inner_defs)) or (h_reads & inner_writes) or (h_writes & (inner_reads | inner_writes))
+        (inner_defs and uses([st], inner_defs))
+        or binfo.may_alias(h_reads, inner_writes)
+        or binfo.may_alias(h_writes, inner_reads | inner_writes)
       ):
         return False
   return True
@@ -1949,7 +1930,7 @@ def _reassociate_block(
         continue
       # 3. Try fused-epilogue / multi-reduce MLA absorption (sigmoid, ReLU^2, tanh softcap, ALiBi, RoPE)
       if contractions:
-        ep_mla = _try_epilogue_mla_absorb_at(work, idx, s, f, owner, contractions)
+        ep_mla = _try_epilogue_mla_absorb_at(work, idx, s, f, binfo, owner, contractions)
         if ep_mla is not None:
           lo, hi, repl = ep_mla
           work = work[:lo] + repl + work[hi:]

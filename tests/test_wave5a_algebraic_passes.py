@@ -1003,3 +1003,150 @@ def test_memory_budget_rejects_partial_coupled_state():
   with par.options(vram_budget_bytes=8192):
     with pytest.raises(MemoryError, match=r"vram_budget_bytes="):
       welford_mean_only(x)
+
+
+def test_reassociate_hoist_preserves_aliases_filter_and_callsub():
+  """_hoist_preserves_deps must respect BufferInfo aliases (Store(source)->Load(alias)),
+  IndexFilter.out definitions, and CallSub.outs definitions (PR #261 review regressions)."""
+  import copy
+
+  from parakeet.backends.c import CModule
+  from parakeet.ndtypes import Bool, BufType, Int64
+  from parakeet.syntax import ops
+  from parakeet.transforms import lowering, reassociate
+  from parakeet.transforms.verify import verify
+
+  @par.jit
+  def _mla_base(q, c_kv, w_uk, w_uv):
+    k = c_kv @ w_uk
+    v = c_kv @ w_uv
+    s = q @ k.T
+    m = np.max(s, axis=-1, keepdims=True)
+    e = np.exp(s - m)
+    p = e / np.sum(e, axis=-1, keepdims=True)
+    return p @ v
+
+  rng = np.random.default_rng(261)
+  q = rng.standard_normal((2, 16)).astype(np.float64)
+  c_kv = rng.standard_normal((64, 4)).astype(np.float64)
+  w_uk = rng.standard_normal((4, 16)).astype(np.float64)
+  w_uv = rng.standard_normal((4, 16)).astype(np.float64)
+
+  # Capture verified IR right before contraction reassociation
+  captured: list[ir.Function] = []
+
+  def _trace(stage, fn_ir):
+    if stage == "shared-factor tiling" or stage == "before passes":
+      pass
+    if stage == "algebraic graph rewrites":
+      captured.append(copy.deepcopy(fn_ir))
+
+  with par.options(blas=False, verify=True):
+    _mla_base.trace_passes(q, c_kv, w_uk, w_uv, _trace=_trace)
+  assert captured, "failed to capture pre-reassociation MLA IR"
+  base_fn = captured[-1]
+
+  # Locate insertion slot strictly between MLA producer k = c_kv @ w_uk and score s = q @ k.T
+  map_positions = [i for i, st in enumerate(base_fn.body) if isinstance(st, ir.IndexMap)]
+  assert len(map_positions) >= 6
+  ins_pos = map_positions[-6] + 1
+
+  opts = type("Opts", (), {"fusion": True, "tiling": True, "target": None})()
+
+  # --- Case 1: Aliased buffer Store(source, 0, 1) -> Load(alias, 0) compiled & executed ---
+  def _build_aliased_fn():
+    fn = copy.deepcopy(base_fn)
+    src = ir.Var("src_alias", BufType(Int64))
+    alias = ir.Var("alias_buf", BufType(Int64))
+    item = ir.Var("item_val", Int64)
+    z0 = ir.Const(0, Int64)
+    c1 = ir.Const(1, Int64)
+    # Allocate & zero-initialize before the candidate span; mutate & read via alias inside span
+    pre = [ir.Alloc(src, c1), ir.Store(src, z0, z0), ir.Assign(alias, src)]
+    mid = [ir.Store(src, z0, c1), ir.Assign(item, ir.Load(alias, z0))]
+    fn.scope.owned.append(src)
+    fn.body = [*pre, *fn.body[:ins_pos], *mid, *fn.body[ins_pos:], ir.Release(src)]
+    fn.results = [*fn.results, item]
+    verify(fn, "aliased test input")
+    return fn
+
+  fn_off = _build_aliased_fn()
+  fn_on = _build_aliased_fn()
+  reassociate.reassociate_contractions(fn_on, opts)
+  verify(fn_on, "after reassociation (aliased)")
+
+  # Lower & compile both with CModule and execute to compare scalar result (must both be 1)
+  def _exec_item(fn_ir):
+    import ctypes
+
+    lowering.lower(fn_ir, target=None, tiling=False)
+    verify(fn_ir, "after lowering")
+    backend = par.api.get_backend("c")
+    mod = CModule(fn_ir, None)
+    arrs = [q, c_kv, w_uk, w_uv]
+    ia = list(backend.header())
+    for a in arrs:
+      ia += [a.ctypes.data, a.nbytes, 0, *a.shape]
+    ia_arr = (ctypes.c_int64 * max(len(ia), mod.n_ia))(*ia)
+    fa_arr = (ctypes.c_double * max(1, mod.n_fa))()
+    out_i = (ctypes.c_int64 * mod.n_io)()
+    out_f = (ctypes.c_double * mod.n_fo)()
+    eo = (ctypes.c_int64 * 5)()
+    rc = mod.entry(ia_arr, fa_arr, out_i, out_f, eo)
+    assert rc == 0, f"compiled call failed with rc={rc}, eo={list(eo)}"
+    val = int(out_i[mod.n_io - 1])
+    if out_i[0]:
+      mod.decref(ctypes.c_void_p(out_i[0]))
+    return val
+
+  res_off = _exec_item(fn_off)
+  res_on = _exec_item(fn_on)
+  assert res_off == 1 and res_on == 1, f"aliased store/load drifted: off={res_off}, on={res_on}"
+
+  # --- Case 2: Intervening IndexFilter with consumer reading only filter.out ---
+  fn_filt = copy.deepcopy(base_fn)
+  f_idx = ir.Var("fi", Int64)
+  f_out = ir.Var("selected", BufType(Int64))
+  f_cnt = ir.Var("sel_cnt", Int64)
+  f_item = ir.Var("f_item", Int64)
+  z0 = ir.Const(0, Int64)
+  c1 = ir.Const(1, Int64)
+  flt = ir.IndexFilter(
+    n=c1,
+    index=f_idx,
+    body=[],
+    keep=ops.cmp("eq", f_idx, z0),
+    out=f_out,
+    count=f_cnt,
+    scope=ir.Scope("loop"),
+  )
+  fn_filt.scope.owned.append(f_out)
+  fn_filt.body = [
+    *fn_filt.body[:ins_pos],
+    flt,
+    ir.Assign(f_item, ir.Load(f_out, z0)),
+    *fn_filt.body[ins_pos:],
+    ir.Release(f_out),
+  ]
+  fn_filt.results = [*fn_filt.results, f_item]
+  verify(fn_filt, "filter test input")
+  reassociate.reassociate_contractions(fn_filt, opts)
+  verify(fn_filt, "after reassociation (IndexFilter)")
+
+  # --- Case 3: Intervening empty outlined CallSub(0, (), ()) ---
+  fn_sub = copy.deepcopy(base_fn)
+  empty_sub = ir.Function(
+    name="_empty_sub",
+    params=[],
+    body=[],
+    results=[],
+    scope=ir.Scope("function"),
+  )
+  empty_sub._is_subfunction = True
+  fn_sub.subfunctions = [*fn_sub.subfunctions, empty_sub]
+  sub_idx = len(fn_sub.subfunctions) - 1
+  fn_sub.body = [*fn_sub.body[:ins_pos], ir.CallSub(sub_idx, (), ()), *fn_sub.body[ins_pos:]]
+  verify(fn_sub, "CallSub test input")
+  reassociate.reassociate_contractions(fn_sub, opts)
+  verify(fn_sub, "after reassociation (CallSub)")
+  assert Bool is not None
