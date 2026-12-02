@@ -765,3 +765,360 @@ def test_cuda_sim_generic_cp_async_8x8_simt_contractions(monkeypatch):
       np.testing.assert_array_equal(z, np.zeros((128, 128), np.float32))
   finally:
     _reset_cuda_backend()
+
+
+# ---------------------------------------------------------------------------
+# 5. Physical sm_80+ CUDA GPU tests (skipped cleanly when no physical sm_80+ GPU)
+# ---------------------------------------------------------------------------
+
+
+def _has_real_cuda_sm80() -> bool:
+  if os.environ.get("PARAKEET_CUDA_SIMULATE", "").strip().lower() not in ("", "0", "false", "no"):
+    return False
+  try:
+    import cupy
+
+    if cupy.cuda.runtime.getDeviceCount() < 1:
+      return False
+    props = cupy.cuda.runtime.getDeviceProperties(0)
+    return (int(props.get("major", 0)), int(props.get("minor", 0))) >= (8, 0)
+  except Exception:  # noqa: BLE001
+    return False
+
+
+_SKIP_NO_SM80 = pytest.mark.skipif(not _has_real_cuda_sm80(), reason="requires physical CUDA sm_80+ GPU")
+
+
+def _get_physical_sm80_device() -> CudaDevice:
+  _reset_cuda_backend()
+  dev = CudaDevice.get()
+  assert not dev.simulated, "physical GPU test must not run on CUDA simulator"
+  assert not isinstance(dev.driver, SimulatorDriver), "physical GPU test must use CuPyDriver"
+  assert dev.profile.compute_capability >= (8, 0), f"expected sm_80+, got {dev.profile.compute_capability}"
+  return dev
+
+
+@_SKIP_NO_SM80
+def test_physical_sm80_native_fp16_and_bf16_mma_execution():
+  """Execute native fp16 and bf16 mma.sync.aligned.m16n8k16 on a physical sm_80+ GPU
+  with blas=False across aligned & odd-tail shapes, NN/NT/TN/TT, fused epilogues,
+  and fused prologues."""
+  _reset_cuda_backend()
+  try:
+    dev = _get_physical_sm80_device()
+
+    @par.jit(backend="cuda")
+    def gpu_mm_nn(a, b):
+      return a @ b
+
+    @par.jit(backend="cuda")
+    def gpu_mm_nt(a, b):
+      return a @ b.T
+
+    @par.jit(backend="cuda")
+    def gpu_mm_tn(a, b):
+      return a.T @ b
+
+    @par.jit(backend="cuda")
+    def gpu_mm_tt(a, b):
+      return a.T @ b.T
+
+    @par.jit(backend="cuda")
+    def gpu_tanh_bias(a, b, bias):
+      return np.tanh(a @ b + bias)
+
+    @par.jit(backend="cuda")
+    def gpu_gelu(a, b):
+      return par.nn.gelu(a @ b)
+
+    @par.jit(backend="cuda")
+    def gpu_relu_pro(a, b):
+      return np.maximum(a, np.float16(0.0)) @ b
+
+    rng = np.random.default_rng(5152)
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", tensor_cores=False, blas=False):
+      vendor0 = dev.vendor_calls
+      lt0 = dev.lt_calls
+
+      # 1. Native FP16 on aligned (128x128x64, 256x256x128) and odd-tail (131x137x67) shapes
+      for M, N, K in ((128, 128, 64), (131, 137, 67), (256, 256, 128)):
+        A = (rng.standard_normal((M, K)) * 0.2).astype(np.float16)
+        B = (rng.standard_normal((K, N)) * 0.2).astype(np.float16)
+        bias = (rng.standard_normal((1, N)) * 0.1).astype(np.float16)
+        ref_f32 = A.astype(np.float32) @ B.astype(np.float32)
+        ref_f16 = ref_f32.astype(np.float16).astype(np.float32)
+
+        np.testing.assert_allclose(np.asarray(gpu_mm_nn(A, B)).astype(np.float32), ref_f16, atol=1e-2, rtol=1e-2)
+        np.testing.assert_allclose(
+          np.asarray(gpu_mm_nt(A, np.ascontiguousarray(B.T))).astype(np.float32), ref_f16, atol=1e-2, rtol=1e-2
+        )
+        np.testing.assert_allclose(
+          np.asarray(gpu_mm_tn(np.ascontiguousarray(A.T), B)).astype(np.float32), ref_f16, atol=1e-2, rtol=1e-2
+        )
+        np.testing.assert_allclose(
+          np.asarray(gpu_mm_tt(np.ascontiguousarray(A.T), np.ascontiguousarray(B.T))).astype(np.float32),
+          ref_f16,
+          atol=1e-2,
+          rtol=1e-2,
+        )
+
+        ref_tb = np.tanh((ref_f32.astype(np.float16) + bias).astype(np.float32)).astype(np.float16).astype(np.float32)
+        np.testing.assert_allclose(
+          np.asarray(gpu_tanh_bias(A, B, bias)).astype(np.float32), ref_tb, atol=1e-2, rtol=1e-2
+        )
+        ref_g = par.nn.gelu(ref_f32.astype(np.float16).astype(np.float32)).astype(np.float16).astype(np.float32)
+        np.testing.assert_allclose(np.asarray(gpu_gelu(A, B)).astype(np.float32), ref_g, atol=1e-2, rtol=1e-2)
+        ref_rp = (
+          (np.maximum(A, np.float16(0.0)).astype(np.float32) @ B.astype(np.float32))
+          .astype(np.float16)
+          .astype(np.float32)
+        )
+        np.testing.assert_allclose(np.asarray(gpu_relu_pro(A, B)).astype(np.float32), ref_rp, atol=1e-2, rtol=1e-2)
+
+      # Verify every FP16 kernel used native m16n8k16 MMA (and zero cublasLt / cuBLAS calls!)
+      assert dev.vendor_calls == vendor0 and dev.lt_calls == lt0
+      A_chk = np.ones((128, 64), dtype=np.float16)
+      B_chk = np.ones((64, 128), dtype=np.float16)
+      bias_chk = np.ones((1, 128), dtype=np.float16)
+      for fn, args in (
+        (gpu_mm_nn, (A_chk, B_chk)),
+        (gpu_tanh_bias, (A_chk, B_chk, bias_chk)),
+        (gpu_gelu, (A_chk, B_chk)),
+        (gpu_relu_pro, (A_chk, B_chk)),
+      ):
+        kp = fn.specialize(*args).module.kernels[0].device
+        tm = kp.extra["tiled"]
+        assert "dense_gemm" not in tm
+        assert tm["matrix_unit"] == "wmma"
+        assert tm["mma_dtype"] == "float16"
+        assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in kp.source
+
+      # 2. Native BF16 via direct CuPyDriver NVRTC execution (always runs even without ml_dtypes/torch)
+      cp = dev.driver.cp
+      for M, N, K in ((128, 128, 64), (131, 137, 67)):
+        A_u16 = _f32_to_bf16_u16(rng.standard_normal((M, K)).astype(np.float32) * 0.2)
+        B_u16 = _f32_to_bf16_u16(rng.standard_normal((K, N)).astype(np.float32) * 0.2)
+        ref_f32 = _bf16_u16_to_f32(A_u16) @ _bf16_u16_to_f32(B_u16)
+        for a_trans, b_trans, fused_tanh in (
+          (False, False, False),
+          (False, True, False),
+          (True, False, False),
+          (True, True, False),
+          (False, False, True),
+        ):
+          loop, free = _build_low_precision_gemm_loop(BFloat16, a_trans=a_trans, b_trans=b_trans, fused_tanh=fused_tanh)
+          kp = generate_tiled_gpu_kernel(
+            loop, free, "cuda", CudaEmitter(), PRELUDE, profile=dev.profile, allow_blas=False
+          )
+          assert kp is not None
+          assert "dense_gemm" not in kp.extra["tiled"]
+          assert kp.extra["tiled"]["mma_dtype"] == "bfloat16"
+          assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in kp.source
+
+          cu_fn = dev.driver.compile(kp, allow_ptx=False)
+          a_dev = cp.asarray(np.ascontiguousarray(A_u16.T) if a_trans else np.ascontiguousarray(A_u16))
+          b_dev = cp.asarray(np.ascontiguousarray(B_u16.T) if b_trans else np.ascontiguousarray(B_u16))
+          c_dev = cp.zeros((M, N), dtype=np.uint16)
+          flag_dev = cp.zeros(1, dtype=np.int32)
+          info_dev = cp.zeros(4, dtype=np.int64)
+          bm, bn = kp.extra["tiled"]["bm"], kp.extra["tiled"]["bn"]
+          n_blocks = ((M + bm - 1) // bm) * ((N + bn - 1) // bn)
+          dev.driver.launch(
+            cu_fn,
+            kp,
+            n_blocks,
+            [
+              np.int64(M * N),
+              np.int64(1),
+              np.int64(M),
+              np.int64(N),
+              np.int64(K),
+              flag_dev,
+              info_dev,
+              a_dev,
+              b_dev,
+              c_dev,
+            ],
+          )
+          cp.cuda.runtime.deviceSynchronize()
+          assert int(flag_dev.get()[0]) == 0
+          want = np.tanh(ref_f32) if fused_tanh else ref_f32
+          want_bf = _bf16_u16_to_f32(_f32_to_bf16_u16(want))
+          np.testing.assert_allclose(_bf16_u16_to_f32(c_dev.get()), want_bf, atol=2e-2, rtol=2e-2)
+
+      # 3. Full @par.jit BF16 execution when ml_dtypes or torch is available
+      bf16_dtype = None
+      try:
+        import ml_dtypes
+
+        bf16_dtype = ml_dtypes.bfloat16
+      except ImportError:
+        pass
+      if bf16_dtype is not None:
+        for M, N, K in ((128, 128, 64), (131, 137, 67)):
+          A_bf = (rng.standard_normal((M, K)) * 0.2).astype(bf16_dtype)
+          B_bf = (rng.standard_normal((K, N)) * 0.2).astype(bf16_dtype)
+          ref_bf_f32 = A_bf.astype(np.float32) @ B_bf.astype(np.float32)
+          np.testing.assert_allclose(
+            np.asarray(gpu_mm_nn(A_bf, B_bf)).astype(np.float32),
+            ref_bf_f32.astype(bf16_dtype).astype(np.float32),
+            atol=2e-2,
+            rtol=2e-2,
+          )
+          np.testing.assert_allclose(
+            np.asarray(gpu_mm_nt(A_bf, np.ascontiguousarray(B_bf.T))).astype(np.float32),
+            ref_bf_f32.astype(bf16_dtype).astype(np.float32),
+            atol=2e-2,
+            rtol=2e-2,
+          )
+          np.testing.assert_allclose(
+            np.asarray(gpu_mm_tn(np.ascontiguousarray(A_bf.T), B_bf)).astype(np.float32),
+            ref_bf_f32.astype(bf16_dtype).astype(np.float32),
+            atol=2e-2,
+            rtol=2e-2,
+          )
+          np.testing.assert_allclose(
+            np.asarray(gpu_mm_tt(np.ascontiguousarray(A_bf.T), np.ascontiguousarray(B_bf.T))).astype(np.float32),
+            ref_bf_f32.astype(bf16_dtype).astype(np.float32),
+            atol=2e-2,
+            rtol=2e-2,
+          )
+          ref_g_bf = par.nn.gelu(ref_bf_f32.astype(bf16_dtype).astype(np.float32)).astype(bf16_dtype).astype(np.float32)
+          np.testing.assert_allclose(
+            np.asarray(gpu_gelu(A_bf, B_bf)).astype(np.float32), ref_g_bf, atol=2e-2, rtol=2e-2
+          )
+        kp_bf = gpu_gelu.specialize(A_bf, B_bf).module.kernels[0].device
+        assert kp_bf.extra["tiled"]["mma_dtype"] == "bfloat16"
+        assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in kp_bf.source
+        assert "dense_gemm" not in kp_bf.extra["tiled"]
+      else:
+        try:
+          import torch
+
+          A_t = torch.randn((128, 64), device="cuda", dtype=torch.bfloat16) * 0.2
+          B_t = torch.randn((64, 128), device="cuda", dtype=torch.bfloat16) * 0.2
+          got_t = gpu_gelu(A_t, B_t)
+          ref_t = torch.nn.functional.gelu(A_t.float() @ B_t.float(), approximate="tanh").to(torch.bfloat16).float()
+          np.testing.assert_allclose(
+            got_t.float().cpu().numpy() if hasattr(got_t, "cpu") else np.asarray(got_t).astype(np.float32),
+            ref_t.cpu().numpy(),
+            atol=2e-2,
+            rtol=2e-2,
+          )
+        except ImportError:
+          pass
+  finally:
+    _reset_cuda_backend()
+
+
+@_SKIP_NO_SM80
+def test_physical_sm80_cp_async_simt_and_blas_control():
+  """Execute generic cp.async 8x8 SIMT SharedTilePlan (FP32 GEMM, sqdist, min_plus)
+  and verify blas=True vs blas=False control on a physical sm_80+ GPU."""
+  _reset_cuda_backend()
+  try:
+    dev = _get_physical_sm80_device()
+
+    @par.jit(backend="cuda")
+    def gpu_simt_mm_nn(a, b):
+      return a @ b
+
+    @par.jit(backend="cuda")
+    def gpu_simt_mm_nt(a, b):
+      return a @ b.T
+
+    @par.jit(backend="cuda")
+    def gpu_simt_mm_tn(a, b):
+      return a.T @ b
+
+    @par.jit(backend="cuda")
+    def gpu_simt_mm_tt(a, b):
+      return a.T @ b.T
+
+    @par.jit(backend="cuda")
+    def gpu_simt_sqdist(x, y):
+      return np.sum((x[:, None, :] - y[None, :, :]) ** 2, axis=2)
+
+    @par.jit(backend="cuda")
+    def gpu_simt_min_plus(a, b):
+      return np.min(a[:, None, :] + b.T[None, :, :], axis=2)
+
+    rng = np.random.default_rng(5153)
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", tensor_cores=False, blas=False):
+      for M, N, K in ((256, 256, 64), (131, 137, 67)):
+        A = (rng.standard_normal((M, K)) * 0.2).astype(np.float32)
+        B = (rng.standard_normal((K, N)) * 0.2).astype(np.float32)
+        Y = (rng.standard_normal((N, K)) * 0.2).astype(np.float32)
+
+        np.testing.assert_allclose(np.asarray(gpu_simt_mm_nn(A, B)), A @ B, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(
+          np.asarray(gpu_simt_mm_nt(A, np.ascontiguousarray(B.T))), A @ B, atol=1e-4, rtol=1e-4
+        )
+        np.testing.assert_allclose(
+          np.asarray(gpu_simt_mm_tn(np.ascontiguousarray(A.T), B)), A @ B, atol=1e-4, rtol=1e-4
+        )
+        np.testing.assert_allclose(
+          np.asarray(gpu_simt_mm_tt(np.ascontiguousarray(A.T), np.ascontiguousarray(B.T))), A @ B, atol=1e-4, rtol=1e-4
+        )
+        np.testing.assert_allclose(
+          np.asarray(gpu_simt_sqdist(A, Y)), np.sum((A[:, None, :] - Y[None, :, :]) ** 2, axis=2), atol=1e-4, rtol=1e-4
+        )
+        np.testing.assert_allclose(
+          np.asarray(gpu_simt_min_plus(A, B)), np.min(A[:, None, :] + B.T[None, :, :], axis=2), atol=1e-4, rtol=1e-4
+        )
+
+      # Verify 8x8 + cp.async kernel selection on real A100
+      A_c = np.ones((256, 64), dtype=np.float32)
+      B_c = np.ones((64, 256), dtype=np.float32)
+      Y_c = np.ones((256, 64), dtype=np.float32)
+      for fn, args in ((gpu_simt_mm_nn, (A_c, B_c)), (gpu_simt_sqdist, (A_c, Y_c)), (gpu_simt_min_plus, (A_c, B_c))):
+        kp = fn.specialize(*args).module.kernels[0].device
+        tm = kp.extra["tiled"]
+        assert "dense_gemm" not in tm
+        assert (tm["bm"], tm["bn"], tm["bk"], tm["tm"], tm["tn"]) == (128, 128, 16, 8, 8)
+        assert tm.get("cp_async_stages", 0) >= 2
+        assert "pk_cp_async_16(" in kp.source or "cp.async.ca.shared.global" in kp.source
+
+    # blas=True vs blas=False control on physical A100
+    @par.jit(backend="cuda")
+    def gpu_blas_on_f16(a, b):
+      return a @ b
+
+    @par.jit(backend="cuda")
+    def gpu_blas_off_f16(a, b):
+      return a @ b
+
+    @par.jit(backend="cuda")
+    def gpu_blas_on_f32(a, b):
+      return a @ b
+
+    @par.jit(backend="cuda")
+    def gpu_blas_off_f32(a, b):
+      return a @ b
+
+    A16 = (rng.standard_normal((128, 64)) * 0.2).astype(np.float16)
+    B16 = (rng.standard_normal((64, 128)) * 0.2).astype(np.float16)
+    A32 = (rng.standard_normal((128, 64)) * 0.2).astype(np.float32)
+    B32 = (rng.standard_normal((64, 128)) * 0.2).astype(np.float32)
+    ref16 = (A16.astype(np.float32) @ B16.astype(np.float32)).astype(np.float16).astype(np.float32)
+    ref32 = A32 @ B32
+
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", tensor_cores=True, blas=True):
+      m16_on = gpu_blas_on_f16.specialize(A16, B16).module.kernels[0].device.extra["tiled"]
+      m32_on = gpu_blas_on_f32.specialize(A32, B32).module.kernels[0].device.extra["tiled"]
+      assert m16_on.get("dense_gemm") is not None and m16_on.get("gemm_storage") == "float16"
+      assert m32_on.get("dense_gemm") is not None
+      np.testing.assert_allclose(np.asarray(gpu_blas_on_f16(A16, B16)).astype(np.float32), ref16, atol=1e-2, rtol=1e-2)
+      np.testing.assert_allclose(np.asarray(gpu_blas_on_f32(A32, B32)), ref32, atol=2e-2, rtol=1e-2)
+
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", tensor_cores=False, blas=False):
+      m16_off = gpu_blas_off_f16.specialize(A16, B16).module.kernels[0].device.extra["tiled"]
+      m32_off = gpu_blas_off_f32.specialize(A32, B32).module.kernels[0].device.extra["tiled"]
+      assert "dense_gemm" not in m16_off and m16_off["mma_dtype"] == "float16"
+      assert "dense_gemm" not in m32_off and "matrix_unit" not in m32_off
+      v0, l0 = dev.vendor_calls, dev.lt_calls
+      np.testing.assert_allclose(np.asarray(gpu_blas_off_f16(A16, B16)).astype(np.float32), ref16, atol=1e-2, rtol=1e-2)
+      np.testing.assert_allclose(np.asarray(gpu_blas_off_f32(A32, B32)), ref32, atol=1e-4, rtol=1e-4)
+      assert dev.vendor_calls == v0 and dev.lt_calls == l0
+  finally:
+    _reset_cuda_backend()
