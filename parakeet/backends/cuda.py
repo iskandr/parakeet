@@ -1588,10 +1588,12 @@ class CudaDevice(DeviceBase):
     self.arena_hits = 0
     self.graph_launches = 0
     self.graph_param_updates = 0
+    self.dag_parallel_nodes = 0
     self.splitk_lockfree_launches = 0
     self.vendor_calls = 0
     self.lt_calls = 0
     self._last_phase1_stats = (0, 0, 0, 0)
+    self._last_dag_parallel_nodes = 0
     super().__init__()
     self._py_callback_addr = self.callback_address
     if self._native is not None:
@@ -1748,6 +1750,9 @@ class CudaDevice(DeviceBase):
       self._native.lib.pk_cu_get_phase1_stats(p1_stats)
       self.vendor_calls += self._native.lib.pk_cu_vendor_calls()
       self.lt_calls += self._native.lib.pk_cu_lt_calls()
+      dag_par = int(self._native.lib.pk_cu_dag_parallel_nodes())
+      self.dag_parallel_nodes += dag_par
+      self._last_dag_parallel_nodes = dag_par
       self.arena_hits += int(p1_stats[0])
       self.graph_launches += int(p1_stats[1])
       self.graph_param_updates += int(p1_stats[2])
