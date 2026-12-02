@@ -757,6 +757,14 @@ def run_benchmark(
           ),
         )
       )
+      runners.append(
+        (
+          "parakeet_nn_module_fp32",
+          lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
+            c, ini, tk, tg, cs, variant="nn_module", backend=pk_backend, tensor_cores=False, steps=steps
+          ),
+        )
+      )
       if device == "cuda":
         runners.append(
           (
@@ -771,15 +779,6 @@ def run_benchmark(
             "parakeet_nn_module_tf32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
               c, ini, tk, tg, cs, variant="nn_module", backend="cuda", tensor_cores=True, steps=steps
-            ),
-          )
-        )
-      else:
-        runners.append(
-          (
-            "parakeet_nn_module_fp32",
-            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-              c, ini, tk, tg, cs, variant="nn_module", backend=pk_backend, tensor_cores=False, steps=steps
             ),
           )
         )

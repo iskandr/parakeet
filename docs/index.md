@@ -101,7 +101,7 @@ those libraries are imported.
 
 </div>
 
-## What Parakeet v1.39+ gives you
+## What Parakeet gives you
 
 <div class="pk-prim-grid" markdown>
 

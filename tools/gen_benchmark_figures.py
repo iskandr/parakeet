@@ -2436,9 +2436,10 @@ def _make_a100_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
 
     def _ng_arms(cfg_d: dict):
       spec = [
-        ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PAR_MAIN, True),
-        ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PAR_ALT, True),
-        ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PAR_ALT, True),
+        ("parakeet_batched_tf32", "Parakeet (NumPy functional, TF32)", PAR_MAIN, True),
+        ("parakeet_nn_module_tf32", "Parakeet (par.nn.Module, TF32)", PAR_ALT, True),
+        ("parakeet_batched_fp32", "Parakeet (NumPy functional, FP32)", PAR_ALT, True),
+        ("parakeet_nn_module_fp32", "Parakeet (par.nn.Module, FP32)", PAR_ALT, True),
         ("parakeet_host_adam_fp32", "Parakeet (host Adam, FP32)", PAR_LEGACY, True),
         ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
         ("torch_compile_fp32", "torch.compile (FP32)", BASE_BLUE, False),
@@ -2805,9 +2806,10 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
     cfgs = json.loads(ng_path.read_text())["configs"]
     ng_footer = "Source: docs/assets/colab-a100-nanogpt.json · NVIDIA A100-SXM4-40GB, cold cache"
     ng_spec = [
-      ("parakeet_batched_tf32", "Parakeet (functional, TF32)", PAR_MAIN, True),
-      ("parakeet_nn_module_tf32", "Parakeet (nn.Module, TF32)", PAR_ALT, True),
-      ("parakeet_batched_fp32", "Parakeet (functional, FP32)", PAR_ALT, True),
+      ("parakeet_batched_tf32", "Parakeet (NumPy functional, TF32)", PAR_MAIN, True),
+      ("parakeet_nn_module_tf32", "Parakeet (par.nn.Module, TF32)", PAR_ALT, True),
+      ("parakeet_batched_fp32", "Parakeet (NumPy functional, FP32)", PAR_ALT, True),
+      ("parakeet_nn_module_fp32", "Parakeet (par.nn.Module, FP32)", PAR_ALT, True),
       ("torch_eager_fp32", "PyTorch (eager, FP32)", BASE_SLATE, False),
       ("torch_compile_tf32", "torch.compile (TF32)", BASE_BLUE, False),
       ("torch_sdpa_compile_tf32", "torch.compile (SDPA, TF32)", BASE_BLUE, False),
@@ -3252,17 +3254,18 @@ def _make_unified_suite_svgs(out_dir: Path) -> list[tuple[str, str]]:
       ("JAX (jit, TF32)", "jax_jit_tf32", BASE_PURPLE, False),
       ("torch.compile (FP32)", "torch_compile_fp32", BASE_BLUE, False),
       ("JAX (jit, FP32)", "jax_jit_fp32", BASE_PURPLE, False),
-      ("Parakeet (functional, TF32)", "parakeet_batched_tf32", PAR_MAIN, True),
-      ("Parakeet (nn.Module, TF32)", "parakeet_nn_module_tf32", PAR_ALT, True),
+      ("Parakeet (NumPy functional, TF32)", "parakeet_batched_tf32", PAR_MAIN, True),
+      ("Parakeet (par.nn.Module, TF32)", "parakeet_nn_module_tf32", PAR_ALT, True),
       ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
-      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PAR_LEGACY, True),
+      ("Parakeet (NumPy functional, FP32)", "parakeet_batched_fp32", PAR_LEGACY, True),
+      ("Parakeet (par.nn.Module, FP32)", "parakeet_nn_module_fp32", PAR_ALT, True),
     ]
     ng_cpu_spec = [
       ("torch.compile (FP32)", "torch_compile_fp32", BASE_BLUE, False),
       ("JAX (jit, FP32)", "jax_jit_fp32", BASE_PURPLE, False),
       ("PyTorch (eager, FP32)", "torch_eager_fp32", BASE_SLATE, False),
-      ("Parakeet (functional, FP32)", "parakeet_batched_fp32", PAR_MAIN, True),
-      ("Parakeet (nn.Module, FP32)", "parakeet_nn_module_fp32", PAR_ALT, True),
+      ("Parakeet (NumPy functional, FP32)", "parakeet_batched_fp32", PAR_MAIN, True),
+      ("Parakeet (par.nn.Module, FP32)", "parakeet_nn_module_fp32", PAR_ALT, True),
     ]
     for cfg_key, fname, title, sub in [
       (
