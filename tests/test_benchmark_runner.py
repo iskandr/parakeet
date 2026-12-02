@@ -175,3 +175,45 @@ def test_torch_interop_diagnostic_capture_covers_all_arms(tmp_path, monkeypatch,
     assert captured["env"]["OMP_NUM_THREADS"] == "4"
     assert isinstance(captured["torch_config"], str) and captured["torch_config"]
     assert "linear" in captured and "activation" in captured
+
+
+def test_pairwise_fold_allocations_resolves_for_range_strip():
+  import numpy as np
+
+  from benchmarks.gpu_pairwise_fold import allocations
+  from parakeet.ndtypes import BufType, Float32, Int64
+  from parakeet.syntax import ir, ops
+
+  root = ir.Scope("fn")
+  loop_scope = ir.Scope("for", parent=root)
+  n_dim = ir.Var("n", Int64)
+  m_dim = ir.Var("m", Int64)
+  x_param = ir.ArrayParam(ir.Var("x_buf", BufType(Float32)), ir.Var("x_off", Int64), (n_dim, m_dim), None)
+  origin = ir.Var("workspace_origin", Int64)
+  strip_buf = ir.Var("arr", BufType(Float32))
+  strip_len = ops.prim("min", (ir.Const(10190, Int64), ops.prim("sub", (n_dim, origin), Int64)), Int64)
+  strip_count = ops.prim("mul", (strip_len, m_dim), Int64)
+  loop = ir.ForRange(
+    var=origin,
+    start=ir.Const(0, Int64),
+    stop=n_dim,
+    step=ir.Const(10190, Int64),
+    body=[ir.Alloc(strip_buf, strip_count)],
+    scope=loop_scope,
+  )
+  fn_ir = ir.Function(name="strip_test", params=[x_param], body=[loop], results=[], scope=root)
+
+  class _DummyFn:
+    def trace_passes(self, *arrays, _backend="cuda"):
+      return fn_ir
+
+  # N < strip: first iteration allocates full N * M float32 elements.
+  small = allocations(_DummyFn(), (np.empty((1024, 1024), dtype=np.float32),))
+  assert len(small) == 1
+  assert small[0]["bytes"] == 1024 * 1024 * 4
+  assert small[0]["dtype"] == "float32"
+
+  # N > strip: first iteration allocates peak strip * M float32 elements.
+  large = allocations(_DummyFn(), (np.empty((20000, 128), dtype=np.float32),))
+  assert len(large) == 1
+  assert large[0]["bytes"] == 10190 * 128 * 4
