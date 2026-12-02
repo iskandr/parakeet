@@ -419,11 +419,15 @@ def test_attach_low_precision_gemm_respects_blas_flag():
   loop, free = _build_low_precision_gemm_loop(BFloat16)
   scalars = free[:3]
   bufs = free[3:]
-  kp_off = KernelPlan(loop=loop, source="", scalars=scalars, bufs=bufs, errors=[], written={bufs[2].uid}, extra={"tiled": {}})
+  kp_off = KernelPlan(
+    loop=loop, source="", scalars=scalars, bufs=bufs, errors=[], written={bufs[2].uid}, extra={"tiled": {}}
+  )
   attach_low_precision_gemm(kp_off, blas=False)
   assert "dense_gemm" not in kp_off.extra["tiled"]
 
-  kp_on = KernelPlan(loop=loop, source="", scalars=scalars, bufs=bufs, errors=[], written={bufs[2].uid}, extra={"tiled": {}})
+  kp_on = KernelPlan(
+    loop=loop, source="", scalars=scalars, bufs=bufs, errors=[], written={bufs[2].uid}, extra={"tiled": {}}
+  )
   attach_low_precision_gemm(kp_on, blas=True)
   assert kp_on.extra["tiled"]["dense_gemm"][0] == [0, 1, 2]
   assert kp_on.extra["tiled"]["gemm_storage"] == "bfloat16"
@@ -494,7 +498,9 @@ def test_cuda_options_blas_false_disables_dense_gemm(monkeypatch):
       k_f32_ex_off = f32_exact_blas_off.specialize(a32, b32, bias32).module.kernels[0].device
       assert "dense_gemm" not in k_f32_ex_off.extra["tiled"]
       assert "matrix_unit" not in k_f32_ex_off.extra["tiled"]
-      np.testing.assert_allclose(np.asarray(f32_exact_blas_off(a32, b32, bias32)), a32 @ b32 + bias32, atol=1e-4, rtol=1e-4)
+      np.testing.assert_allclose(
+        np.asarray(f32_exact_blas_off(a32, b32, bias32)), a32 @ b32 + bias32, atol=1e-4, rtol=1e-4
+      )
 
     with par.options(backend="cuda", device_threshold=1, device_fallback="error", blas=False, tensor_cores=True):
       k_tf32_off = f32_tc_blas_off.specialize(a32, b32).module.kernels[0].device
@@ -514,6 +520,7 @@ def test_cuda_sim_fp16_mma_orientations_fusions_and_tails(monkeypatch):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   _reset_cuda_backend()
   try:
+
     @par.jit(backend="cuda")
     def mm_nn(a, b):
       return a @ b
@@ -569,10 +576,16 @@ def test_cuda_sim_fp16_mma_orientations_fusions_and_tails(monkeypatch):
           rtol=1e-2,
         )
         ref_tb = np.tanh((ref_f32.astype(np.float16) + bias).astype(np.float32)).astype(np.float16).astype(np.float32)
-        np.testing.assert_allclose(np.asarray(mm_tanh_bias(A, B, bias)).astype(np.float32), ref_tb, atol=1e-2, rtol=1e-2)
+        np.testing.assert_allclose(
+          np.asarray(mm_tanh_bias(A, B, bias)).astype(np.float32), ref_tb, atol=1e-2, rtol=1e-2
+        )
         ref_g = par.nn.gelu(ref_f32.astype(np.float16).astype(np.float32)).astype(np.float16).astype(np.float32)
         np.testing.assert_allclose(np.asarray(mm_gelu(A, B)).astype(np.float32), ref_g, atol=1e-2, rtol=1e-2)
-        ref_rp = (np.maximum(A, np.float16(0.0)).astype(np.float32) @ B.astype(np.float32)).astype(np.float16).astype(np.float32)
+        ref_rp = (
+          (np.maximum(A, np.float16(0.0)).astype(np.float32) @ B.astype(np.float32))
+          .astype(np.float16)
+          .astype(np.float32)
+        )
         np.testing.assert_allclose(np.asarray(mm_relu_pro(A, B)).astype(np.float32), ref_rp, atol=1e-2, rtol=1e-2)
         np.testing.assert_allclose(np.asarray(mm_f32_out(A, B)), ref_f32, atol=1e-2, rtol=1e-2)
 
@@ -649,6 +662,7 @@ def test_cuda_sim_generic_cp_async_8x8_simt_contractions(monkeypatch):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   _reset_cuda_backend()
   try:
+
     @par.jit(backend="cuda")
     def simt_mm_nn(a, b):
       return a @ b
@@ -735,7 +749,10 @@ def test_cuda_sim_generic_cp_async_8x8_simt_contractions(monkeypatch):
       Y37 = (rng.standard_normal((53, 41)) * 0.2).astype(np.float32)
       np.testing.assert_allclose(np.asarray(simt_mm_nn(A37, B37)), A37 @ B37, atol=1e-4, rtol=1e-4)
       np.testing.assert_allclose(
-        np.asarray(simt_sqdist(A37, Y37)), np.sum((A37[:, None, :] - Y37[None, :, :]) ** 2, axis=2), atol=1e-4, rtol=1e-4
+        np.asarray(simt_sqdist(A37, Y37)),
+        np.sum((A37[:, None, :] - Y37[None, :, :]) ** 2, axis=2),
+        atol=1e-4,
+        rtol=1e-4,
       )
       np.testing.assert_allclose(
         np.asarray(simt_min_plus(A37, B37)), np.min(A37[:, None, :] + B37.T[None, :, :], axis=2), atol=1e-4, rtol=1e-4

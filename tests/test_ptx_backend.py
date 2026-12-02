@@ -1466,6 +1466,7 @@ def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
   monkeypatch.setattr(SimulatorDriver, "compile", ptx_intercept_compile)
   monkeypatch.setattr(SimulatorDriver, "launch", ptx_intercept_launch)
   CudaDevice._instance = None
+  par.api._backends.pop("cuda", None)
   try:
 
     @par.jit
@@ -1643,6 +1644,7 @@ def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
       dev.profile = sm80_prof
   finally:
     CudaDevice._instance = None
+    par.api._backends.pop("cuda", None)
 
 
 def test_ptx_shared_tile_bfloat16_sm80_and_sm75():

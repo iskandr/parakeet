@@ -497,7 +497,12 @@ def _emit_cuda_wmma_stage_load(
     return f"{sh_name}[{buf_expr}][({ts_expr}) * {sh_stride} + {col}]"
 
   chunks_per_row = fast_dim // vec_elts
-  if unit_load is not None and fast_dim % vec_elts == 0 and chunks_per_row > 0 and (chunks_per_row & (chunks_per_row - 1)) == 0:
+  if (
+    unit_load is not None
+    and fast_dim % vec_elts == 0
+    and chunks_per_row > 0
+    and (chunks_per_row & (chunks_per_row - 1)) == 0
+  ):
     u_buf, u_prep, u_idx = unit_load
     chunks_shift = chunks_per_row.bit_length() - 1
     total_chunks = slow_dim * chunks_per_row
@@ -2224,9 +2229,7 @@ def _emit_cuda_simt_stage_load(
     total_chunks = slow_dim * chunks_per_row
     b_ptr = em.data(u_buf)
     align_idx = 0 if d0_fast else 1
-    aligned_16 = (
-      itemsize >= 4 and s_idx < len(plan.stage_align4) and bool(plan.stage_align4[s_idx][align_idx])
-    )
+    aligned_16 = itemsize >= 4 and s_idx < len(plan.stage_align4) and bool(plan.stage_align4[s_idx][align_idx])
     lines.append(f"{pad}for ({idx_t} pk_c = pk_tid; pk_c < {total_chunks}; pk_c += {BLOCK_THREADS}) {{")
     lines.append(f"{pad}  const {idx_t} pk_ts = pk_c >> {chunks_shift};")
     lines.append(f"{pad}  const {idx_t} pk_tf = (pk_c & {chunks_per_row - 1}) << {vec_shift};")
@@ -2898,9 +2901,7 @@ def generate_tiled_gpu_kernel(
           kp.extra["tiled"]["variants"] = variants
           return kp
 
-  return _generate_shared_tile_kernel(
-    loop, plan, free, target, em, prelude, max_buffers=max_buffers, profile=profile
-  )
+  return _generate_shared_tile_kernel(loop, plan, free, target, em, prelude, max_buffers=max_buffers, profile=profile)
 
 
 __all__ = [
