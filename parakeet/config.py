@@ -69,6 +69,11 @@ class Config:
   tiling: bool = field(default_factory=lambda: _env_bool("PARAKEET_TILING", True))
   #: Bytes of operand data one tile may span (default: half of a core's L2 cache).
   tile_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_TILE_BYTES", 0) or default_tile_bytes())
+  #: Optional device/working-set memory budget in bytes (0 = unbounded). When positive,
+  #: Parakeet automatically streams algebraically streamable maps, associative reductions,
+  #: and associative scans in chunks fitting within the budget, and raises a diagnostic
+  #: MemoryError for unstreamable working sets that exceed it.
+  vram_budget_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_VRAM_BUDGET_BYTES", 0))
   #: Names of middle-end passes to leave out (see ``parakeet.transforms.pipeline.names()``).
   skip_transforms: tuple = field(
     default_factory=lambda: tuple(
