@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from dataclasses import dataclass
 
 from ..ndtypes import Bool, BufType
 from ..syntax import ir, ops
@@ -51,6 +52,7 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
+from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .contraction_layout import match_matrix_unit_plan
 from .lowering import Loops, identity, outer_expr, pure_defs, row_major_index
@@ -61,8 +63,142 @@ ROW_TILE = 32  # cache-tile row strip height for multi-core rectangular tiling
 MIN_STATIC_SIZE = 256  # maps known to be smaller than this are not worth tiling
 INTERCHANGE_TILE = 256  # L1-sized strip of contiguous output columns (256 * 8B = 2 KiB)
 COMMUTATIVE_OPS = frozenset({"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor"})
+SAFE_IDENTITY_OPS = frozenset({"add", "mul", "and", "or", "bitand", "bitor", "bitxor"})
+GPU_REDUCE_SCALAR_TYPES = frozenset({"float32", "float64", "int32", "uint32", "int64", "uint64", "bool"})
+MAX_MONOID_STATE_REGS = 8
 
 STRAIGHT = (ir.Assign, ir.Store, ir.Check, ir.Comment)
+
+
+@dataclass(frozen=True)
+class FoldMonoidInfo:
+  """Algebraic summary for a single :class:`~parakeet.syntax.ir.Fold` (plus its ``Carry`` tuple)."""
+
+  associative: bool
+  commutative: bool
+  primitive_op: str | None = None
+  is_witnessed_arg: bool = False  # built-in argmin / argmax with 1 carry
+  has_safe_identity: bool = False  # exact identity safe to initialize without has_val guard
+  n_state_regs: int = 1
+  laws: tuple[CoupledGroupLaw, ...] = ()
+
+
+def _combine_is_pure_gpu_scalar(f: ir.Fold) -> bool:
+  """True when ``f.combine`` and output expressions are pure scalar IR safe for GPU registers."""
+  for st in ir.walk_stmts(f.combine):
+    if not isinstance(st, (Assign, If, ir.Comment)):
+      return False
+    if isinstance(st, Assign) and isinstance(st.var.type, BufType):
+      return False
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, (Load, RtCall)):
+          return False
+  for out_e in (f.combined, *(cy.combined for cy in f.carries)):
+    for x in ir.walk_expr(out_e):
+      if isinstance(x, (Load, RtCall)):
+        return False
+  return True
+
+
+def analyze_fold_monoid(f: ir.Fold) -> FoldMonoidInfo:
+  """Infer associativity, commutativity, and register footprint of ``f`` (including ``Carry`` states)."""
+  state_types = [f.a.type, *(cy.a.type for cy in f.carries)]
+  if any(isinstance(t, BufType) for t in state_types):
+    return FoldMonoidInfo(associative=False, commutative=False, n_state_regs=len(state_types))
+  n_regs = len(state_types)
+
+  # Fast path: single built-in associative primitive with no carries or custom combine block
+  if not f.combine and not f.carries and f.op in ops.ASSOCIATIVE:
+    has_safe_id = f.op in SAFE_IDENTITY_OPS and identity(f.op, f.a.type) is not None
+    return FoldMonoidInfo(
+      associative=True,
+      commutative=True,
+      primitive_op=f.op,
+      has_safe_identity=has_safe_id,
+      n_state_regs=1,
+    )
+
+  if not _combine_is_pure_gpu_scalar(f):
+    return FoldMonoidInfo(associative=False, commutative=False, n_state_regs=n_regs)
+
+  # Built-in witnessed extreme (argmin / argmax with optional NaN guard outside symbolic algebra)
+  if f.op in ("argmin", "argmax") and len(f.carries) == 1:
+    return FoldMonoidInfo(
+      associative=True,
+      commutative=False,
+      primitive_op=None,
+      is_witnessed_arg=True,
+      has_safe_identity=False,
+      n_state_regs=2,
+    )
+
+  # General Fold + Carry symbolic proof via algebraic_properties.analyze_combiner_ir
+  left_vars = [f.a, *(cy.a for cy in f.carries)]
+  right_vars = [f.b, *(cy.b for cy in f.carries)]
+  out_exprs = [f.combined, *(cy.combined for cy in f.carries)]
+  laws = analyze_combiner_ir(f.combine, left_vars, right_vars, out_exprs)
+  assoc = bool(laws) and all(law.associative for law in laws)
+  comm = assoc and all(law.commutative for law in laws)
+  prim_op: str | None = None
+  has_safe_id = False
+  if assoc and not f.carries and not f.combine and len(laws) == 1 and laws[0].canonical_op in ops.ASSOCIATIVE:
+    prim_op = laws[0].canonical_op
+    has_safe_id = prim_op in SAFE_IDENTITY_OPS and identity(prim_op, f.a.type) is not None
+  return FoldMonoidInfo(
+    associative=assoc,
+    commutative=comm,
+    primitive_op=prim_op,
+    has_safe_identity=has_safe_id,
+    n_state_regs=n_regs,
+    laws=laws,
+  )
+
+
+def _fold_state_types(f: ir.Fold) -> tuple:
+  return (f.a.type, *(cy.a.type for cy in f.carries))
+
+
+def _emit_fold_combine(
+  lp: Loops,
+  f: ir.Fold,
+  info: FoldMonoidInfo,
+  acc: Var,
+  val: Expr,
+  c_accs: list[Var],
+  c_vals: list[Expr],
+) -> None:
+  """Emit one associative combine step ``(acc, *c_accs) = combine((acc, *c_accs), (val, *c_vals))``."""
+  if info.primitive_op is not None and not f.combine and not f.carries:
+    lp.emit(Assign(acc, cast(ops.prim(info.primitive_op, (acc, val), f.a.type), f.a.type)))
+    return
+  subst: dict[int, Expr] = {f.a.uid: acc, f.b.uid: lp.tmp(val, "x")}
+  for cy, ca, cv in zip(f.carries, c_accs, c_vals, strict=True):
+    subst[cy.a.uid] = ca
+    subst[cy.b.uid] = lp.tmp(cv, "cx")
+  cl = Cloner(subst)
+  lp.block.extend(cl.block(f.combine))
+  dests = [acc, *c_accs]
+  vals = [cast(cl.expr(f.combined), f.a.type), *(cast(cl.expr(cy.combined), cy.a.type) for cy in f.carries)]
+  if f.carries:
+    saved = [Var("next", v.type) for v in vals]
+    lp.block.extend(Assign(tmp, v) for tmp, v in zip(saved, vals, strict=True))
+    vals = saved
+  lp.block.extend(Assign(dst, v) for dst, v in zip(dests, vals, strict=True))
+
+
+def _target_supports_warp_reduce(target) -> bool:
+  """True when ``target`` is a GPU target with 32-lane warps / simdgroups."""
+  if target is None or not getattr(target, "is_gpu", False):
+    return False
+  return getattr(target, "vector_width", 0) == 32
+
+
+def _same_domain(s1: tuple[Expr, ...], s2: tuple[Expr, ...], local_facts: IndexFacts) -> bool:
+  """True when two reduction/epilogue shapes cover the same flattened domain."""
+  if len(s1) == len(s2) and all(local_facts.same_expr(a, b) for a, b in zip(s1, s2, strict=True)):
+    return True
+  return local_facts.same_expr(iprod(s1), iprod(s2))
 
 
 class Shape:
@@ -357,15 +493,20 @@ def should_split_gpu_reduce(
   """True when an ``IndexMap`` wrapping an associative ``IndexReduce`` is a
   non-contraction axis reduction on GPU that benefits from 2D Split-K
   parallelism when its outer grid is smaller than the GPU's compute capacity
-  (e.g. backward bias/LayerNorm reductions ``sum(x, axis=(0, 1))``)."""
+  (e.g. backward bias/LayerNorm reductions ``sum(x, axis=(0, 1))``, bitwise
+  reductions, ``argmin``/``argmax``, ``online_lse``, Welford, or custom
+  associative ``Fold``+``Carry`` monoids)."""
   red = m.reduce
   if s.ordered or not s.parallel or s.scope.owned or red.scope.owned:
     return False
   if not red.folds:
     return False
-  if not target.supports_float64 and any(f.a.type.name == "float64" for f in red.folds):
+  if not target.supports_float64 and any(t.name == "float64" for f in red.folds for t in _fold_state_types(f)):
     return False
-  if not all(f.op in COMMUTATIVE_OPS and not f.combine and not f.carries for f in red.folds):
+  infos = [analyze_fold_monoid(f) for f in red.folds]
+  if not all(info.associative for info in infos):
+    return False
+  if sum(info.n_state_regs for info in infos) > MAX_MONOID_STATE_REGS:
     return False
   if not all(isinstance(t, (Assign, ir.Comment)) for t in m.before + red.body):
     return False
@@ -402,6 +543,8 @@ def _match_atomic_add_after(
   to a freshly allocated same-block buffer (eligible for single-pass CUDA atomicAdd)."""
   if not all(
     f.op == "add"
+    and not f.combine
+    and not f.carries
     and f.a.type.name == "float32"
     and (f.init is None or (isinstance(f.init, Const) and f.init.value == 0.0))
     for f in folds
@@ -511,6 +654,7 @@ def split_gpu_reduce(
   want = idiv(iadd(Const(min_threads, I), isub(out_total, ONE)), out_total)
   split = tlp.tmp(imin(Const(64, I), imin(idiv(red_total, Const(32, I)), imax(want, Const(2, I)))), "split")
 
+  infos = [analyze_fold_monoid(f) for f in folds]
   use_atomic = (
     target.kind == "cuda"
     and block_allocs is not None
@@ -519,6 +663,7 @@ def split_gpu_reduce(
   )
 
   pbufs: list[Var] = []
+  cpbufs: list[list[Var]] = []
   if not use_atomic:
     part_n = tlp.tmp(imul(split, out_total), "part_n")
     for f in folds:
@@ -526,6 +671,13 @@ def split_gpu_reduce(
       owner.owned.append(pb)
       tlp.emit(Alloc(pb, part_n, zero=False))
       pbufs.append(pb)
+      c_pbs: list[Var] = []
+      for cy in f.carries:
+        cpb = Var("gcpart", BufType(cy.a.type.strong))
+        owner.owned.append(cpb)
+        tlp.emit(Alloc(cpb, part_n, zero=False))
+        c_pbs.append(cpb)
+      cpbufs.append(c_pbs)
 
   # Pass 1: parallel over (split, *out_shape) -> coalesced along out_shape[-1]
   p_var = Var("p", I)
@@ -543,32 +695,38 @@ def split_gpu_reduce(
     b_cloner.var(v)
   p1_body.extend(b_cloner.stmt(t) for t in m.before)
 
-  def emit_step(step_lp: Loops, r_coords: tuple[Expr, ...], accs: list[Var], init_only: bool) -> None:
+  def emit_step(
+    step_lp: Loops, r_coords: tuple[Expr, ...], accs: list[Var], c_accs: list[list[Var]], init_only: bool
+  ) -> None:
     r_cloner = Cloner(dict(b_cloner.m))
     for v, e in zip(red.index, r_coords):
       r_cloner.m[v.uid] = e
     for v in defined(red.body).values():
       r_cloner.var(v)
     step_lp.block.extend(r_cloner.stmt(t) for t in red.body)
-    for f, acc in zip(folds, accs):
+    for f, info, acc, cas in zip(folds, infos, accs, c_accs, strict=True):
       val = cast(r_cloner.expr(f.value), f.a.type)
+      c_vals = [cast(r_cloner.expr(cy.value), cy.a.type) for cy in f.carries]
       if init_only:
         step_lp.emit(Assign(acc, val))
+        for ca, cv in zip(cas, c_vals, strict=True):
+          step_lp.emit(Assign(ca, cv))
       else:
-        step_lp.emit(Assign(acc, cast(ops.prim(f.op, (acc, val), f.a.type), f.a.type)))
+        _emit_fold_combine(step_lp, f, info, acc, val, cas, c_vals)
 
   accs = [Var("acc", f.a.type) for f in folds]
-  all_id = all(identity(f.op, f.a.type) is not None for f in folds)
+  c_accs = [[Var("cacc", cy.a.type) for cy in f.carries] for f in folds]
+  all_id = all(info.has_safe_identity for info in infos)
   if all_id:
-    for f, acc in zip(folds, accs):
-      id_val = identity(f.op, f.a.type)
+    for f, info, acc in zip(folds, infos, accs, strict=True):
+      id_val = identity(info.primitive_op, f.a.type)
       assert id_val is not None
       p1_lp.emit(Assign(acc, cast(id_val, f.a.type)))
     k_start = k0
   else:
-    # Unseeded without identity: seed from k0 (guaranteed k0 < k1 since split <= red_total // 32)
+    # Unseeded / carried / custom monoid: seed from k0 (guaranteed k0 < k1 since split <= red_total // 32)
     r0 = (k0,) if len(red_shape) == 1 else p1_lp.unravel(k0, red_shape)
-    emit_step(p1_lp, r0, accs, init_only=True)
+    emit_step(p1_lp, r0, accs, c_accs, init_only=True)
     k_start = iadd(k0, ONE)
 
   kf = Var("kf", I)
@@ -576,7 +734,7 @@ def split_gpu_reduce(
   k_scope = Scope("loop")
   k_lp = Loops(k_blk, defs, k_scope)
   r_coords = (kf,) if len(red_shape) == 1 else k_lp.unravel(kf, red_shape)
-  emit_step(k_lp, r_coords, accs, init_only=False)
+  emit_step(k_lp, r_coords, accs, c_accs, init_only=False)
   k_blk.append(ir.ReleaseScope(k_scope))
   p1_lp.emit(ForRange(kf, k_start, k1, ONE, k_blk, k_scope, simd=False))
 
@@ -603,8 +761,10 @@ def split_gpu_reduce(
 
   out_flat1 = row_major_index(p_out_idx, out_shape)
   part_pos1 = p1_lp.tmp(iadd(imul(p_var, out_total), out_flat1), "ppos")
-  for f, acc, pb in zip(folds, accs, pbufs):
+  for f, acc, pb, cas, cpbs in zip(folds, accs, pbufs, c_accs, cpbufs, strict=True):
     p1_lp.emit(Store(pb, part_pos1, cast(acc, f.a.type.strong)))
+    for cy, ca, cpb in zip(f.carries, cas, cpbs, strict=True):
+      p1_lp.emit(Store(cpb, part_pos1, cast(ca, cy.a.type.strong)))
   p1_body.append(ir.ReleaseScope(p1_scope))
   tlp.emit(IndexMap((split, *out_shape), (p_var, *p_out_idx), p1_body, p1_scope, False, True, s.loc))
 
@@ -620,17 +780,27 @@ def split_gpu_reduce(
 
   out_flat2 = p2_lp.tmp(row_major_index(c_out_idx, out_shape), "oflat")
   accs2 = [Var("cacc", f.a.type) for f in folds]
-  seeded_all = all(f.init is not None for f in folds)
+  c_accs2 = [[Var("ccacc", cy.a.type) for cy in f.carries] for f in folds]
+  seeded_all = all(f.init is not None and all(cy.init is not None for cy in f.carries) for f in folds)
   if seeded_all:
-    for f, acc in zip(folds, accs2):
+    for f, acc, cas in zip(folds, accs2, c_accs2, strict=True):
       p2_lp.emit(Assign(acc, cast(b2_cloner.expr(f.init), f.a.type)))  # type: ignore[arg-type]
+      for cy, ca in zip(f.carries, cas, strict=True):
+        p2_lp.emit(Assign(ca, cast(b2_cloner.expr(cy.init), cy.a.type)))  # type: ignore[arg-type]
     p_start = ZERO
   else:
-    for f, acc, pb in zip(folds, accs2, pbufs):
+    for f, info, acc, pb, cas, cpbs in zip(folds, infos, accs2, pbufs, c_accs2, cpbufs, strict=True):
       v0 = cast(Load(pb, out_flat2), f.a.type)
-      if f.init is not None:
-        v0 = cast(ops.prim(f.op, (cast(b2_cloner.expr(f.init), f.a.type), v0), f.a.type), f.a.type)
-      p2_lp.emit(Assign(acc, v0))
+      cv0s = [cast(Load(cpb, out_flat2), cy.a.type) for cy, cpb in zip(f.carries, cpbs, strict=True)]
+      if f.init is not None and all(cy.init is not None for cy in f.carries):
+        p2_lp.emit(Assign(acc, cast(b2_cloner.expr(f.init), f.a.type)))
+        for cy, ca in zip(f.carries, cas, strict=True):
+          p2_lp.emit(Assign(ca, cast(b2_cloner.expr(cy.init), cy.a.type)))  # type: ignore[arg-type]
+        _emit_fold_combine(p2_lp, f, info, acc, v0, cas, cv0s)
+      else:
+        p2_lp.emit(Assign(acc, v0))
+        for ca, cv0 in zip(cas, cv0s, strict=True):
+          p2_lp.emit(Assign(ca, cv0))
     p_start = ONE
 
   pc = Var("pc", I)
@@ -638,15 +808,18 @@ def split_gpu_reduce(
   c_scope = Scope("loop")
   c_lp = Loops(c_blk, defs, c_scope)
   p_pos2 = c_lp.tmp(iadd(imul(pc, out_total), out_flat2), "ppos")
-  for f, acc, pb in zip(folds, accs2, pbufs):
+  for f, info, acc, pb, cas, cpbs in zip(folds, infos, accs2, pbufs, c_accs2, cpbufs, strict=True):
     pv = cast(Load(pb, p_pos2), f.a.type)
-    c_lp.emit(Assign(acc, cast(ops.prim(f.op, (acc, pv), f.a.type), f.a.type)))
+    cpvs = [cast(Load(cpb, p_pos2), cy.a.type) for cy, cpb in zip(f.carries, cpbs, strict=True)]
+    _emit_fold_combine(c_lp, f, info, acc, pv, cas, cpvs)
   c_blk.append(ir.ReleaseScope(c_scope))
   p2_lp.emit(ForRange(pc, p_start, split, ONE, c_blk, c_scope, simd=False))
 
   after_cloner = Cloner(dict(b2_cloner.m))
-  for f, acc in zip(folds, accs2):
+  for f, acc, cas in zip(folds, accs2, c_accs2, strict=True):
     after_cloner.m[f.result.uid] = acc
+    for cy, ca in zip(f.carries, cas, strict=True):
+      after_cloner.m[cy.result.uid] = ca
   for v in defined(m.after).values():
     after_cloner.var(v)
   p2_body.extend(after_cloner.stmt(t) for t in m.after)
@@ -655,6 +828,9 @@ def split_gpu_reduce(
 
   for pb in pbufs:
     tlp.emit(ir.Release(pb))
+  for cpbs in cpbufs:
+    for cpb in cpbs:
+      tlp.emit(ir.Release(cpb))
 
   if always_split:
     out.extend(then_blk)
@@ -1065,7 +1241,7 @@ def _has_unit_k_load(stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, 
   return False
 
 
-def _column_reduce_plan(s: IndexMap) -> ir.ColumnReducePlan | None:
+def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
   """Tile the retained unit-stride axis and distribute the reduced axes over lanes."""
   if not s.parallel or s.ordered or s.scope.owned or len(s.shape) != 1 or not isinstance(s.shape[0], (Const, Var)):
     return None
@@ -1080,15 +1256,18 @@ def _column_reduce_plan(s: IndexMap) -> ir.ColumnReducePlan | None:
     return None
   if not all(isinstance(d, (Const, Var)) for d in red.shape):
     return None
-  if any(
-    f.op not in ("add", "mul")
-    or f.combine
-    or f.carries
-    or f.empty is not None
-    or f.a.type.name not in ("float32", "float64", "int32", "int64")
-    for f in red.folds
-  ):
+  infos = [analyze_fold_monoid(f) for f in red.folds]
+  if not all(info.associative and (info.commutative or info.is_witnessed_arg) for info in infos):
     return None
+  if sum(info.n_state_regs for info in infos) > MAX_MONOID_STATE_REGS:
+    return None
+  supports_f64 = True if target is None else bool(getattr(target, "supports_float64", True))
+  for f in red.folds:
+    for t in _fold_state_types(f):
+      if t.name not in GPU_REDUCE_SCALAR_TYPES:
+        return None
+      if not supports_f64 and t.name == "float64":
+        return None
   if not all(isinstance(t, (Assign, ir.Comment)) for t in (*before, *red.body)):
     return None
   if not all(isinstance(t, (Assign, Store, ir.Comment)) for t in after):
@@ -1098,7 +1277,8 @@ def _column_reduce_plan(s: IndexMap) -> ir.ColumnReducePlan | None:
   ):
     return None
   defs = {t.var.uid: t.value for t in (*before, *red.body) if isinstance(t, Assign)}
-  if not _has_unit_k_load(red.body, [f.value for f in red.folds], s.index[0].uid, defs):
+  fold_vals = [e for f in red.folds for e in (f.value, *(cy.value for cy in f.carries))]
+  if not _has_unit_k_load(red.body, fold_vals, s.index[0].uid, defs):
     return None
   # Kernel parameters describe the domain before any per-output computation.
   bound = {s.index[0].uid, *(t.var.uid for t in before if isinstance(t, Assign))}
@@ -1251,7 +1431,7 @@ def tile_projected_reductions(fn: ir.Function, options) -> None:
     allocs = {stmt.var.uid: stmt for stmt in block if isinstance(stmt, Alloc)}
     for stmt in block:
       if isinstance(stmt, IndexMap):
-        plan = _column_reduce_plan(stmt)
+        plan = _column_reduce_plan(stmt, target=target)
         stmt.column_reduce = plan
         if plan is not None:
           m = match(stmt, defs, min_rank=1)
@@ -1278,13 +1458,14 @@ def tile_projected_reductions(fn: ir.Function, options) -> None:
 def extract_warp_row_pipeline_plan(
   s: IndexMap, defs: dict[int, Expr], target, facts: IndexFacts | None = None
 ) -> ir.WarpRowReducePlan | None:
-  """Return a CUDA 1-warp-per-row coalesced plan when ``s`` is a non-contraction
-  ``IndexMap`` containing 1+ sequential 1-D contiguous ``IndexReduce`` stages
-  over the same inner axis ``K`` plus an optional trailing 1-D ``IndexMap``
-  row epilogue over ``K`` (fused LayerNorm fwd/bwd, RMSNorm, Softmax, ``D_i``)."""
+  """Return a GPU 1-warp/simdgroup-per-row coalesced plan when ``s`` is a
+  non-contraction ``IndexMap`` containing 1+ sequential contiguous
+  ``IndexReduce`` stages over the same inner domain (1-D or flattened multi-axis
+  such as GroupNorm over ``(C//G, H, W)`` or 2-D LayerNorm) plus an optional
+  trailing ``IndexMap`` epilogue over that domain."""
   from .analysis import IndexFacts
 
-  if target is None or target.kind != "cuda":
+  if not _target_supports_warp_reduce(target):
     return None
   if not isinstance(s, IndexMap) or not s.parallel or s.ordered or s.scope.owned:
     return None
@@ -1296,11 +1477,13 @@ def extract_warp_row_pipeline_plan(
   for t in body:
     local_facts.record_stmt(t)
 
+  supports_f64 = bool(getattr(target, "supports_float64", True))
+
   # Split body into sequential [before_i, IndexReduce_i, after_i] stages + optional trailing IndexMap epilogue
   epilogue: IndexMap | None = None
   if isinstance(body[-1], IndexMap):
     ep = body[-1]
-    if ep.ordered or ep.scope.owned or len(ep.shape) != 1:
+    if ep.ordered or ep.scope.owned or len(ep.shape) < 1:
       return None
     if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(ep.body)):
       return None
@@ -1311,21 +1494,30 @@ def extract_warp_row_pipeline_plan(
   if not red_positions:
     return None
 
+  first_shape: tuple[Expr, ...] | None = None
   k_dim: Expr | None = None
   raw_stages: list[tuple[list[ir.Stmt], IndexReduce, list[ir.Stmt]]] = []
   prev_end = 0
   for idx_pos, pos in enumerate(red_positions):
     red = body[pos]
     assert isinstance(red, IndexReduce)
-    if red.scope.owned or len(red.shape) != 1 or not red.folds:
+    if red.scope.owned or len(red.shape) < 1 or red.pre or red.where is not None or not red.folds:
       return None
-    if not all(f.op in ("add", "mul", "max", "min") and not f.combine and not f.carries for f in red.folds):
+    infos = [analyze_fold_monoid(f) for f in red.folds]
+    if not all(info.associative for info in infos):
       return None
-    if not all(f.a.type.name in ("float32", "float64", "int32", "int64") for f in red.folds):
+    if sum(info.n_state_regs for info in infos) > MAX_MONOID_STATE_REGS:
       return None
-    if k_dim is None:
-      k_dim = red.shape[0]
-    elif not local_facts.same_expr(k_dim, red.shape[0]):
+    for f in red.folds:
+      for t in _fold_state_types(f):
+        if t.name not in GPU_REDUCE_SCALAR_TYPES:
+          return None
+        if not supports_f64 and t.name == "float64":
+          return None
+    if first_shape is None:
+      first_shape = red.shape
+      k_dim = red.shape[0] if len(red.shape) == 1 else iprod(red.shape)
+    elif not _same_domain(first_shape, red.shape, local_facts):
       return None
     nxt_pos = red_positions[idx_pos + 1] if idx_pos + 1 < len(red_positions) else len(body)
     before = body[prev_end:pos] if idx_pos == 0 else []
@@ -1338,17 +1530,18 @@ def extract_warp_row_pipeline_plan(
     if any(isinstance(t, (ir.Store, ir.IndexScatter)) for t in ir.walk_stmts(before)):
       return None
     local_defs = {t.var.uid: t.value for t in (*before, *red.body) if isinstance(t, Assign)}
-    if not _has_unit_k_load(red.body, [f.value for f in red.folds], red.index[0].uid, local_defs):
+    fold_vals = [e for f in red.folds for e in (f.value, *(cy.value for cy in f.carries))]
+    if not _has_unit_k_load(red.body, fold_vals, red.index[-1].uid, local_defs):
       return None
     raw_stages.append((before, red, after))
 
-  assert k_dim is not None
-  if epilogue is not None and not local_facts.same_expr(k_dim, epilogue.shape[0]):
+  assert first_shape is not None and k_dim is not None
+  if epilogue is not None and not _same_domain(first_shape, epilogue.shape, local_facts):
     return None
   if isinstance(k_dim, Const) and int(k_dim.value) < 16:
     return None
 
-  # Determine which scalar variables defined in stage i's `after` (or fold results)
+  # Determine which scalar variables defined in stage i's `after` (or fold / carry results)
   # are read by later stages or the epilogue, so lane 0 broadcasts them to all 32 lanes.
   stages: list[ir.WarpRowStage] = []
   for si, (before, red, after) in enumerate(raw_stages):
@@ -1371,6 +1564,10 @@ def extract_warp_row_pipeline_plan(
       if f.result.uid in later_used and f.result.uid not in seen_b:
         bcast.append(f.result)
         seen_b.add(f.result.uid)
+      for cy in f.carries:
+        if cy.result.uid in later_used and cy.result.uid not in seen_b:
+          bcast.append(cy.result)
+          seen_b.add(cy.result.uid)
     for t in after:
       if (
         isinstance(t, Assign)
@@ -1431,7 +1628,7 @@ def tiled(
     # On GPU, never wrap a non-contraction map-of-reduction (e.g. LayerNorm / Softmax)
     # in a CPU cache-tile loop: that would collapse thousands of parallel GPU threads
     # into a handful of serial 32x32 cache-tile threads.
-    if target.supports_float64 or not any(f.a.type.name == "float64" for f in m.reduce.folds):
+    if target.supports_float64 or not any(t.name == "float64" for f in m.reduce.folds for t in _fold_state_types(f)):
       wp = extract_warp_row_pipeline_plan(s, defs, target, facts=facts)
       if wp is not None:
         s.warp_reduce = wp
@@ -1586,7 +1783,7 @@ def tile_block(
       continue
     m = match(s, defs)
     if m is None:
-      if target is not None and target.kind == "cuda" and isinstance(s, IndexMap):
+      if _target_supports_warp_reduce(target) and isinstance(s, IndexMap):
         wp = extract_warp_row_pipeline_plan(s, defs, target, facts=facts)
         if wp is not None:
           s.warp_reduce = wp

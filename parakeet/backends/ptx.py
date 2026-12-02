@@ -26,8 +26,15 @@ import numpy as np
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir, ops
+from ..transforms.lowering import identity as fold_identity
+from ..transforms.tiling import FoldMonoidInfo, analyze_fold_monoid
 from .cfamily import defined_vars, used_vars
 from .device import KernelPlan
+from .monoid_reduce_gpu import (
+  CUDA_ATOMIC_CAS_TYPES,
+  CUDA_ATOMIC_INT_TYPES,
+  canonical_atomic_op,
+)
 from .tiled_gpu import (
   BLOCK_THREADS,
   NTX,
@@ -1137,6 +1144,75 @@ class PtxEmitter:
     else:
       raise PtxUnsupported(f"unsupported statement {type(s).__name__}")
 
+  def _emit_atomic_cas_op(self, addr: str, val: str, op: str, elt: ScalarType) -> None:
+    """Emit a global ``atom.global.cas.{b32,b64}`` retry loop for ``op`` on ``elt``."""
+    is_32 = elt.itemsize == 4
+    bty = "b32" if is_32 else "b64"
+    uty = "u32" if is_32 else "u64"
+    new_bits = self.new_b32 if is_32 else self.new_b64
+    r_old, r_ass, r_new = new_bits(), new_bits(), new_bits()
+    self.emit(f"ld.global.{bty} {r_old}, [{addr}];", defs=(r_old,), uses=(addr,), side_effect=True)
+    l_loop = self.new_label("L_cas_loop")
+    l_done = self.new_label("L_cas_done")
+    self.emit_label(l_loop)
+    self.emit(f"mov.{bty} {r_ass}, {r_old};", defs=(r_ass,), uses=(r_old,))
+    if elt.kind == "f":
+      v_old = self.new_reg(elt)
+      self.emit(f"mov.{bty} {v_old}, {r_ass};", defs=(v_old,), uses=(r_ass,))
+    else:
+      v_old = r_ass
+    v_comb = self.emit_combine(op, v_old, val, elt)
+    self.emit(f"mov.{bty} {r_new}, {v_comb};", defs=(r_new,), uses=(v_comb,))
+    p_same = self.new_pred()
+    self.emit(f"setp.eq.{uty} {p_same}, {r_new}, {r_ass};", defs=(p_same,), uses=(r_new, r_ass))
+    self.emit(f"@{p_same} bra {l_done};", uses=(p_same,), side_effect=True)
+    self.emit(
+      f"atom.global.cas.{bty} {r_old}, [{addr}], {r_ass}, {r_new};",
+      defs=(r_old,),
+      uses=(addr, r_ass, r_new),
+      side_effect=True,
+    )
+    p_retry = self.new_pred()
+    self.emit(f"setp.ne.{uty} {p_retry}, {r_old}, {r_ass};", defs=(p_retry,), uses=(r_old, r_ass))
+    self.emit(f"@{p_retry} bra {l_loop};", uses=(p_retry,), side_effect=True)
+    self.emit_label(l_done)
+
+  def emit_atomic_cas_monoid(self, addr: str, val: str, fold: ir.Fold, elt: ScalarType) -> None:
+    """Emit a global ``atom.global.cas.{b32,b64}`` retry loop for a scalar associative ``Fold``."""
+    info = analyze_fold_monoid(fold)
+    if not info.associative or fold.carries or elt.name not in CUDA_ATOMIC_CAS_TYPES:
+      raise PtxUnsupported(f"unsupported atomic monoid on {elt.name}")
+    is_32 = elt.itemsize == 4
+    bty = "b32" if is_32 else "b64"
+    uty = "u32" if is_32 else "u64"
+    new_bits = self.new_b32 if is_32 else self.new_b64
+    r_old, r_ass, r_new = new_bits(), new_bits(), new_bits()
+    self.emit(f"ld.global.{bty} {r_old}, [{addr}];", defs=(r_old,), uses=(addr,), side_effect=True)
+    l_loop = self.new_label("L_mcas_loop")
+    l_done = self.new_label("L_mcas_done")
+    self.emit_label(l_loop)
+    self.emit(f"mov.{bty} {r_ass}, {r_old};", defs=(r_ass,), uses=(r_old,))
+    if elt.kind == "f":
+      v_old = self.new_reg(elt)
+      self.emit(f"mov.{bty} {v_old}, {r_ass};", defs=(v_old,), uses=(r_ass,))
+    else:
+      v_old = r_ass
+    v_comb = self.emit_fold_combine_regs(fold, info, [v_old], [val])[0]
+    self.emit(f"mov.{bty} {r_new}, {v_comb};", defs=(r_new,), uses=(v_comb,))
+    p_same = self.new_pred()
+    self.emit(f"setp.eq.{uty} {p_same}, {r_new}, {r_ass};", defs=(p_same,), uses=(r_new, r_ass))
+    self.emit(f"@{p_same} bra {l_done};", uses=(p_same,), side_effect=True)
+    self.emit(
+      f"atom.global.cas.{bty} {r_old}, [{addr}], {r_ass}, {r_new};",
+      defs=(r_old,),
+      uses=(addr, r_ass, r_new),
+      side_effect=True,
+    )
+    p_retry = self.new_pred()
+    self.emit(f"setp.ne.{uty} {p_retry}, {r_old}, {r_ass};", defs=(p_retry,), uses=(r_old, r_ass))
+    self.emit(f"@{p_retry} bra {l_loop};", uses=(p_retry,), side_effect=True)
+    self.emit_label(l_done)
+
   def _emit_store(self, s: ir.Store) -> None:
     addr = self._elem_addr(s.buf, s.index)
     elt = s.buf.type.elt
@@ -1144,10 +1220,27 @@ class PtxEmitter:
       val = self.expr(s.value)
       if s.value.type.name != elt.name:
         val = self._emit_cast_reg(val, s.value.type, elt)
-      if s.atomic == "add" and elt.name in CUDA_ATOMIC_ADD_TYPES:
+      op = canonical_atomic_op(s.atomic)
+      if op == "add" and elt.name in CUDA_ATOMIC_ADD_TYPES:
         ptx_ty = "u64" if elt.name in ("int64", "uint64") else _PTX_ARITH_TYPE[elt.name]
         old = self.new_reg(elt)
         self.emit(f"atom.global.add.{ptx_ty} {old}, [{addr}], {val};", defs=(old,), uses=(addr, val), side_effect=True)
+        return
+      if op in ("min", "max") and elt.name in CUDA_ATOMIC_INT_TYPES:
+        ptx_ty = _PTX_ARITH_TYPE[elt.name]
+        old = self.new_reg(elt)
+        self.emit(f"atom.global.{op}.{ptx_ty} {old}, [{addr}], {val};", defs=(old,), uses=(addr, val), side_effect=True)
+        return
+      if op in ("bitand", "bitor", "bitxor") and elt.name in CUDA_ATOMIC_INT_TYPES:
+        ptx_op = {"bitand": "and", "bitor": "or", "bitxor": "xor"}[op]
+        bty = _BIT_TYPE[elt.name]
+        old = self.new_reg(elt)
+        self.emit(
+          f"atom.global.{ptx_op}.{bty} {old}, [{addr}], {val};", defs=(old,), uses=(addr, val), side_effect=True
+        )
+        return
+      if op in ("min", "max", "mul") and elt.name in CUDA_ATOMIC_CAS_TYPES:
+        self._emit_atomic_cas_op(addr, val, op, elt)
         return
       raise PtxUnsupported(f"unsupported atomic store {s.atomic} on {elt.name}")
     if elt.low_precision:
@@ -1344,6 +1437,18 @@ class PtxEmitter:
     return params, total_r, csize_r
 
   def emit_shfl_down(self, src: str, delta: int, t: ScalarType) -> str:
+    if t.name == "bool":
+      r_in, r_out = self.new_b32(), self.new_b32()
+      dst = self.new_pred()
+      self.emit(f"selp.u32 {r_in}, 1, 0, {src};", defs=(r_in,), uses=(src,))
+      self.emit(
+        f"shfl.sync.down.b32 {r_out}, {r_in}, {delta}, 31, 0xffffffff;",
+        defs=(r_out,),
+        uses=(r_in,),
+        side_effect=True,
+      )
+      self.emit(f"setp.ne.u32 {dst}, {r_out}, 0;", defs=(dst,), uses=(r_out,))
+      return dst
     if t.name in ("float16", "bfloat16", "float32"):
       r_in, r_out = self.new_b32(), self.new_b32()
       dst = self.new_f32()
@@ -1387,6 +1492,18 @@ class PtxEmitter:
     raise PtxUnsupported(f"shfl_down unsupported for {t.name}")
 
   def emit_shfl_bcast(self, src: str, src_lane: int, t: ScalarType) -> str:
+    if t.name == "bool":
+      r_in, r_out = self.new_b32(), self.new_b32()
+      dst = self.new_pred()
+      self.emit(f"selp.u32 {r_in}, 1, 0, {src};", defs=(r_in,), uses=(src,))
+      self.emit(
+        f"shfl.sync.idx.b32 {r_out}, {r_in}, {src_lane}, 31, 0xffffffff;",
+        defs=(r_out,),
+        uses=(r_in,),
+        side_effect=True,
+      )
+      self.emit(f"setp.ne.u32 {dst}, {r_out}, 0;", defs=(dst,), uses=(r_out,))
+      return dst
     if t.name in ("float16", "bfloat16", "float32"):
       r_in, r_out = self.new_b32(), self.new_b32()
       dst = self.new_f32()
@@ -1429,7 +1546,35 @@ class PtxEmitter:
       return dst
     raise PtxUnsupported(f"shfl_bcast unsupported for {t.name}")
 
+  def emit_selp(self, pred: str, t_reg: str, f_reg: str, t: ScalarType) -> str:
+    """Select between ``t_reg`` and ``f_reg`` under predicate ``pred`` (including ``bool``)."""
+    if t.name == "bool":
+      a, np_r, b, dst = self.new_pred(), self.new_pred(), self.new_pred(), self.new_pred()
+      self.emit(f"and.pred {a}, {pred}, {t_reg};", defs=(a,), uses=(pred, t_reg))
+      self.emit(f"not.pred {np_r}, {pred};", defs=(np_r,), uses=(pred,))
+      self.emit(f"and.pred {b}, {np_r}, {f_reg};", defs=(b,), uses=(np_r, f_reg))
+      self.emit(f"or.pred {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      return dst
+    ty = _PTX_ARITH_TYPE[t.name]
+    dst = self.new_reg(t)
+    self.emit(f"selp.{ty} {dst}, {t_reg}, {f_reg}, {pred};", defs=(dst,), uses=(t_reg, f_reg, pred))
+    return dst
+
   def emit_combine(self, op: str, lhs: str, rhs: str, t: ScalarType) -> str:
+    if t.name == "bool":
+      if op in ("and", "bitand", "min"):
+        dst = self.new_pred()
+        self.emit(f"and.pred {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
+        return dst
+      if op in ("or", "bitor", "max"):
+        dst = self.new_pred()
+        self.emit(f"or.pred {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
+        return dst
+      if op in ("xor", "bitxor"):
+        dst = self.new_pred()
+        self.emit(f"xor.pred {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
+        return dst
+      raise PtxUnsupported(f"unsupported bool combine op {op}")
     ty = _PTX_ARITH_TYPE[t.name]
     if op == "add":
       dst = self.new_reg(t)
@@ -1441,6 +1586,14 @@ class PtxEmitter:
         self.emit(f"mul.{ty} {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
       else:
         self.emit(f"mul.lo.{ty} {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
+      return dst
+    if op in ("bitand", "bitor", "bitxor", "and", "or", "xor"):
+      bty = _BIT_TYPE.get(t.name)
+      if bty is None:
+        raise PtxUnsupported(f"bitwise combine {op} unsupported on {t.name}")
+      ptx_op = {"bitand": "and", "and": "and", "bitor": "or", "or": "or", "bitxor": "xor", "xor": "xor"}[op]
+      dst = self.new_reg(t)
+      self.emit(f"{ptx_op}.{bty} {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
       return dst
     if op in ("min", "max"):
       if t.kind == "f":
@@ -1458,6 +1611,115 @@ class PtxEmitter:
       self.emit(f"{op}.{ty} {dst}, {lhs}, {rhs};", defs=(dst,), uses=(lhs, rhs))
       return dst
     raise PtxUnsupported(f"unsupported warp-reduce combine op {op}")
+
+  def emit_fold_combine_regs(
+    self,
+    f: ir.Fold,
+    info: FoldMonoidInfo,
+    acc_regs: list[str],
+    rhs_regs: list[str],
+    *,
+    index_tiebreak: bool = False,
+  ) -> list[str]:
+    """Combine register-tuple ``acc_regs`` with ``rhs_regs`` under ``f``'s monoid law."""
+    if info.primitive_op is not None and not f.combine and not f.carries:
+      return [self.emit_combine(info.primitive_op, acc_regs[0], rhs_regs[0], f.a.type)]
+
+    if index_tiebreak and info.is_witnessed_arg and len(acc_regs) == 2:
+      a_v, a_i = acc_regs[0], acc_regs[1]
+      b_v, b_i = rhs_regs[0], rhs_regs[1]
+      val_t = f.a.type
+      idx_t = f.carries[0].a.type
+      cmp_op = "lt" if f.op == "argmin" else "gt"
+      idx_ty = _PTX_ARITH_TYPE[idx_t.name]
+      p_idx_lt = self.new_pred()
+      self.emit(f"setp.lt.{idx_ty} {p_idx_lt}, {b_i}, {a_i};", defs=(p_idx_lt,), uses=(b_i, a_i))
+      if val_t.kind == "f":
+        ty = _PTX_ARITH_TYPE[val_t.name]
+        p_an, p_bn = self.new_pred(), self.new_pred()
+        p_both_nan, p_not_an, p_b_only_nan = self.new_pred(), self.new_pred(), self.new_pred()
+        p_nan_tie, p_nan_win = self.new_pred(), self.new_pred()
+        p_strict, p_eq, p_eq_tie, p_ord_win, p_take = (
+          self.new_pred(),
+          self.new_pred(),
+          self.new_pred(),
+          self.new_pred(),
+          self.new_pred(),
+        )
+        self.emit(f"setp.neu.{ty} {p_an}, {a_v}, {a_v};", defs=(p_an,), uses=(a_v,))
+        self.emit(f"setp.neu.{ty} {p_bn}, {b_v}, {b_v};", defs=(p_bn,), uses=(b_v,))
+        self.emit(f"and.pred {p_both_nan}, {p_an}, {p_bn};", defs=(p_both_nan,), uses=(p_an, p_bn))
+        self.emit(f"not.pred {p_not_an}, {p_an};", defs=(p_not_an,), uses=(p_an,))
+        self.emit(f"and.pred {p_b_only_nan}, {p_bn}, {p_not_an};", defs=(p_b_only_nan,), uses=(p_bn, p_not_an))
+        self.emit(f"and.pred {p_nan_tie}, {p_both_nan}, {p_idx_lt};", defs=(p_nan_tie,), uses=(p_both_nan, p_idx_lt))
+        self.emit(f"or.pred {p_nan_win}, {p_b_only_nan}, {p_nan_tie};", defs=(p_nan_win,), uses=(p_b_only_nan, p_nan_tie))
+        self.emit(f"setp.{cmp_op}.{ty} {p_strict}, {b_v}, {a_v};", defs=(p_strict,), uses=(b_v, a_v))
+        self.emit(f"setp.eq.{ty} {p_eq}, {b_v}, {a_v};", defs=(p_eq,), uses=(b_v, a_v))
+        self.emit(f"and.pred {p_eq_tie}, {p_eq}, {p_idx_lt};", defs=(p_eq_tie,), uses=(p_eq, p_idx_lt))
+        self.emit(f"or.pred {p_ord_win}, {p_strict}, {p_eq_tie};", defs=(p_ord_win,), uses=(p_strict, p_eq_tie))
+        self.emit(f"or.pred {p_take}, {p_nan_win}, {p_ord_win};", defs=(p_take,), uses=(p_nan_win, p_ord_win))
+      elif val_t.name == "bool":
+        a_u, b_u = self.new_b32(), self.new_b32()
+        self.emit(f"selp.u32 {a_u}, 1, 0, {a_v};", defs=(a_u,), uses=(a_v,))
+        self.emit(f"selp.u32 {b_u}, 1, 0, {b_v};", defs=(b_u,), uses=(b_v,))
+        p_strict, p_eq, p_eq_tie, p_take = self.new_pred(), self.new_pred(), self.new_pred(), self.new_pred()
+        self.emit(f"setp.{cmp_op}.u32 {p_strict}, {b_u}, {a_u};", defs=(p_strict,), uses=(b_u, a_u))
+        self.emit(f"setp.eq.u32 {p_eq}, {b_u}, {a_u};", defs=(p_eq,), uses=(b_u, a_u))
+        self.emit(f"and.pred {p_eq_tie}, {p_eq}, {p_idx_lt};", defs=(p_eq_tie,), uses=(p_eq, p_idx_lt))
+        self.emit(f"or.pred {p_take}, {p_strict}, {p_eq_tie};", defs=(p_take,), uses=(p_strict, p_eq_tie))
+      else:
+        ty = _PTX_ARITH_TYPE[val_t.name]
+        p_strict, p_eq, p_eq_tie, p_take = self.new_pred(), self.new_pred(), self.new_pred(), self.new_pred()
+        self.emit(f"setp.{cmp_op}.{ty} {p_strict}, {b_v}, {a_v};", defs=(p_strict,), uses=(b_v, a_v))
+        self.emit(f"setp.eq.{ty} {p_eq}, {b_v}, {a_v};", defs=(p_eq,), uses=(b_v, a_v))
+        self.emit(f"and.pred {p_eq_tie}, {p_eq}, {p_idx_lt};", defs=(p_eq_tie,), uses=(p_eq, p_idx_lt))
+        self.emit(f"or.pred {p_take}, {p_strict}, {p_eq_tie};", defs=(p_take,), uses=(p_strict, p_eq_tie))
+      out_v = self.emit_selp(p_take, b_v, a_v, val_t)
+      out_i = self.emit_selp(p_take, b_i, a_i, idx_t)
+      return [out_v, out_i]
+
+    # General Fold + Carry combiner body
+    param_vars = [f.a, f.b]
+    param_regs = [acc_regs[0], rhs_regs[0]]
+    for ci, cy in enumerate(f.carries):
+      param_vars.extend((cy.a, cy.b))
+      param_regs.extend((acc_regs[1 + ci], rhs_regs[1 + ci]))
+    local_defs = defined_vars(f.combine, into_parloops=True)
+    touched_uids = {v.uid for v in param_vars} | set(local_defs)
+    saved = {uid: self.var_regs[uid] for uid in touched_uids if uid in self.var_regs}
+    try:
+      for v, r in zip(param_vars, param_regs, strict=True):
+        self.var_regs[v.uid] = r
+      need_zero = _has_control_flow(f.combine)
+      for uid, v in sorted(local_defs.items()):
+        if isinstance(v.type, BufType):
+          raise PtxUnsupported("local buffer in fold combiner")
+        r = self.new_reg(v.type)
+        self.var_regs[uid] = r
+        if need_zero:
+          self.emit_zero_reg(r, v.type)
+      self.block(f.combine)
+      out_exprs = [f.combined, *(cy.combined for cy in f.carries)]
+      out_types = [f.a.type, *(cy.a.type for cy in f.carries)]
+      raw_outs: list[str] = []
+      for oe, ot in zip(out_exprs, out_types, strict=True):
+        r = self.expr(oe)
+        if oe.type.name != ot.name:
+          r = self._emit_cast_reg(r, oe.type, ot)
+        raw_outs.append(r)
+      # Snapshot results into fresh regs so multi-register state updates never clobber live inputs
+      snap: list[str] = []
+      for r, ot in zip(raw_outs, out_types, strict=True):
+        nr = self.new_reg(ot)
+        self.emit_mov(nr, r, ot)
+        snap.append(nr)
+      return snap
+    finally:
+      for uid in touched_uids:
+        if uid in saved:
+          self.var_regs[uid] = saved[uid]
+        else:
+          self.var_regs.pop(uid, None)
 
   def emit_shared_store(self, addr: str, val_reg: str, elt: ScalarType, offset: int = 0) -> None:
     """Emit a ``st.shared.*`` store of ``val_reg`` (scalar of type ``elt``) to ``[addr+offset]``."""
@@ -1554,18 +1816,54 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts)
 
 
+def _ptx_is_trivial_init(f: ir.Fold, info: FoldMonoidInfo) -> bool:
+  if not info.has_safe_identity or f.init is None or not isinstance(f.init, ir.Const):
+    return False
+  id_c = fold_identity(info.primitive_op, f.a.type)
+  return id_c is not None and f.init.value == id_c.value
+
+
+def _emit_ptx_unravel(
+  em: PtxEmitter, flat_r: str, indices: tuple[ir.Var, ...], shape: tuple[ir.Expr, ...]
+) -> None:
+  """Unravel 64-bit ``flat_r`` into row-major coordinates ``indices`` over ``shape``."""
+  if len(indices) == 1:
+    idx0_r = em.ensure_var_reg(indices[0])
+    em.emit(f"mov.b64 {idx0_r}, {flat_r};", defs=(idx0_r,), uses=(flat_r,))
+    return
+  coord_r = flat_r
+  for ax in reversed(range(1, len(indices))):
+    d_r = em._to_i64(em.expr(shape[ax]), shape[ax].type)
+    p_pos = em.new_pred()
+    safe_d = em.new_b64()
+    em.emit(f"setp.gt.s64 {p_pos}, {d_r}, 0;", defs=(p_pos,), uses=(d_r,))
+    em.emit(f"selp.s64 {safe_d}, {d_r}, 1, {p_pos};", defs=(safe_d,), uses=(d_r, p_pos))
+    iv_r = em.ensure_var_reg(indices[ax])
+    next_coord = em.new_b64()
+    em.emit(f"rem.s64 {iv_r}, {coord_r}, {safe_d};", defs=(iv_r,), uses=(coord_r, safe_d))
+    em.emit(f"div.s64 {next_coord}, {coord_r}, {safe_d};", defs=(next_coord,), uses=(coord_r, safe_d))
+    coord_r = next_coord
+  idx0_r = em.ensure_var_reg(indices[0])
+  em.emit(f"mov.b64 {idx0_r}, {coord_r};", defs=(idx0_r,), uses=(coord_r,))
+
+
 def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
-  """Emit the existing column tile's lane mapping, fold body and block reduction."""
+  """Emit the column tile's lane mapping, generalized monoid fold body and block reduction."""
   cp = plan.loop.column_reduce
+  assert cp is not None
   red = cp.reduce
   if any(isinstance(stmt, ir.Check) for stmt in ir.walk_stmts([*cp.before, *red.body])):
     raise PtxUnsupported("a failing lane cannot exit before a block barrier")
+  folds = red.folds
+  infos = [analyze_fold_monoid(f) for f in folds]
+  has_unseeded = any(not info.has_safe_identity for info in infos)
+
   columns, threads = column_reduce_geometry(cp)
   lanes = threads // columns
   em = PtxEmitter(arch=arch)
   params, _, _ = em.load_params(plan.scalars, plan.bufs)
 
-  def coordinate(name):
+  def coordinate(name: str) -> ir.Var:
     var = ir.Var(name, ops.I)
     narrow = em.new_b32()
     reg = em.ensure_var_reg(var)
@@ -1574,93 +1872,297 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     return var
 
   tid, block = coordinate("tid"), coordinate("ctaid")
+  tid_r = em.ensure_var_reg(tid)
   column = ops.iadd(ops.imul(ops.idiv(block, cp.partitions), columns), ops.imod(tid, columns))
   em.stmt(ir.Assign(cp.column_index, column))
   live = ops.cmp("lt", cp.column_index, cp.columns)
-  accumulators = [ir.Var("partial", f.a.type) for f in red.folds]
-  body = [*red.body]
-  for acc, fold in zip(accumulators, red.folds, strict=True):
-    em.emit_const_into(em.ensure_var_reg(acc), 0 if fold.op == "add" else 1, acc.type)
-    body.append(ir.Assign(acc, ops.prim(fold.op, (acc, ops.cast(fold.value, acc.type)), acc.type)))
+  live_r = em.expr(live)
+
+  # Block-uniform empty-reduction check BEFORE any bar.sync 0
+  empty_errs = [f.empty for f in folds if f.empty is not None]
+  if empty_errs:
+    eid = em.error_id(empty_errs[0])
+    total_e: ir.Expr = ops.ONE
+    for d in red.shape:
+      total_e = ops.imul(total_e, d)
+    tot_r = em._to_i64(em.expr(total_e), total_e.type)
+    p_pos = em.new_pred()
+    l_nonempty = em.new_label("L_col_pos")
+    l_empty_ret = em.new_label("L_col_empty_ret")
+    em.emit(f"setp.gt.s64 {p_pos}, {tot_r}, 0;", defs=(p_pos,), uses=(tot_r,))
+    em.emit(f"@{p_pos} bra {l_nonempty};", uses=(p_pos,), side_effect=True)
+    p_tid0 = em.new_pred()
+    p_do_fail = em.new_pred()
+    em.emit(f"setp.eq.s64 {p_tid0}, {tid_r}, 0;", defs=(p_tid0,), uses=(tid_r,))
+    em.emit(f"and.pred {p_do_fail}, {p_tid0}, {live_r};", defs=(p_do_fail,), uses=(p_tid0, live_r))
+    em.emit(f"@!{p_do_fail} bra {l_empty_ret};", uses=(p_do_fail,), side_effect=True)
+    em._emit_fail_body(eid, [], l_empty_ret)
+    em.emit_label(l_nonempty)
+
+  # Allocate register tuples per fold: acc_regs[fi] = [main_reg, *carry_regs]
+  acc_types: list[list[ScalarType]] = [[f.a.type, *(cy.a.type for cy in f.carries)] for f in folds]
+  acc_regs: list[list[str]] = []
+  for info, st_types in zip(infos, acc_types, strict=True):
+    f_regs: list[str] = []
+    for st_t in st_types:
+      r = em.new_reg(st_t)
+      if info.has_safe_identity and not has_unseeded:
+        id_c = fold_identity(info.primitive_op, st_t)
+        assert id_c is not None
+        em.emit_const_into(r, id_c.value, st_t)
+      else:
+        em.emit_zero_reg(r, st_t)
+      f_regs.append(r)
+    acc_regs.append(f_regs)
+
+  has_r = em.new_b32() if has_unseeded else ""
+  if has_unseeded:
+    em.emit(f"mov.b32 {has_r}, 0;", defs=(has_r,))
+
+  declared_uids: set[int] = {cp.column_index.uid}
+
+  def _init_locals(stmts: list[ir.Stmt], extra_skip: set[int] = frozenset()) -> None:
+    for uid, v in sorted(defined_vars(stmts, into_parloops=True).items()):
+      if uid in declared_uids or uid in extra_skip:
+        continue
+      if isinstance(v.type, BufType):
+        raise PtxUnsupported("local buffer in column_reduce")
+      r = em.ensure_var_reg(v)
+      em.emit_zero_reg(r, v.type)
+
+  def _emit_step_body() -> None:
+    _init_locals(red.body, {v.uid for v in red.index})
+    em.block(red.body)
+    for fi, (f, info, st_types) in enumerate(zip(folds, infos, acc_types, strict=True)):
+      st_exprs = [f.value, *(cy.value for cy in f.carries)]
+      rhs_regs: list[str] = []
+      for se, st_t in zip(st_exprs, st_types, strict=True):
+        vr = em.expr(se)
+        if se.type.name != st_t.name:
+          vr = em._emit_cast_reg(vr, se.type, st_t)
+        rhs_regs.append(vr)
+      if not has_unseeded or info.has_safe_identity:
+        out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], rhs_regs)
+        for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+          em.emit_mov(ar, nr, st_t)
+      else:
+        p_has = em.new_pred()
+        l_comb = em.new_label("L_col_comb")
+        l_next = em.new_label("L_col_cnext")
+        em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+        em.emit(f"@{p_has} bra {l_comb};", uses=(p_has,), side_effect=True)
+        for ar, vr, st_t in zip(acc_regs[fi], rhs_regs, st_types, strict=True):
+          em.emit_mov(ar, vr, st_t)
+        em.emit(f"bra {l_next};", side_effect=True)
+        em.emit_label(l_comb)
+        out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], rhs_regs)
+        for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+          em.emit_mov(ar, nr, st_t)
+        em.emit_label(l_next)
+    if has_unseeded:
+      em.emit(f"mov.b32 {has_r}, 1;", defs=(has_r,))
+
+  # Guard per-thread fold loop under `live`
+  l_skip_live = em.new_label("L_col_not_live")
+  em.emit(f"@!{live_r} bra {l_skip_live};", uses=(live_r,), side_effect=True)
+  if cp.before:
+    _init_locals(cp.before)
+    em.block(cp.before)
+    declared_uids |= set(defined_vars(cp.before))
 
   lane = ops.idiv(tid, columns)
   if cp.partitions > 1:
-    flat = ir.Var("flat", ops.I)
-    start = ops.iadd(ops.imul(ops.imod(block, cp.partitions), lanes), lane)
-    size = ops.ONE
+    start_r = em._to_i64(
+      em.expr(ops.iadd(ops.imul(ops.imod(block, cp.partitions), lanes), lane)),
+      ops.I,
+    )
+    size_e: ir.Expr = ops.ONE
     for dimension in red.shape:
-      size = ops.imul(size, dimension)
-    coord = flat
-    assign = []
-    for index, extent in reversed(list(zip(red.index[1:], red.shape[1:], strict=True))):
-      divisor = ops.imax(extent, 1)
-      assign.append(ir.Assign(index, ops.imod(coord, divisor)))
-      quotient = ir.Var("quotient", ops.I)
-      assign.append(ir.Assign(quotient, ops.idiv(coord, divisor)))
-      coord = quotient
-    assign.append(ir.Assign(red.index[0], coord))
-    body = [ir.ForRange(flat, start, size, ir.Const(lanes * cp.partitions, ops.I), [*assign, *body], red.scope)]
+      size_e = ops.imul(size_e, dimension)
+    size_r = em._to_i64(em.expr(size_e), size_e.type)
+    flat_r = em.new_b64()
+    em.emit(f"mov.b64 {flat_r}, {start_r};", defs=(flat_r,), uses=(start_r,))
+    l_h = em.new_label("L_col_fh")
+    l_e = em.new_label("L_col_fe")
+    em.emit_label(l_h)
+    p_done = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_done}, {flat_r}, {size_r};", defs=(p_done,), uses=(flat_r, size_r))
+    em.emit(f"@{p_done} bra {l_e};", uses=(p_done,), side_effect=True)
+    _emit_ptx_unravel(em, flat_r, red.index, red.shape)
+    _emit_step_body()
+    em.emit(f"add.s64 {flat_r}, {flat_r}, {lanes * cp.partitions};", defs=(flat_r,), uses=(flat_r,))
+    em.emit(f"bra {l_h};", side_effect=True)
+    em.emit_label(l_e)
   else:
-    for axis in reversed(range(len(red.index))):
-      inner = axis == len(red.index) - 1
-      body = [
-        ir.ForRange(
-          red.index[axis],
-          lane if inner else ops.ZERO,
-          red.shape[axis],
-          ir.Const(lanes if inner else 1, ops.I),
-          body,
-          red.scope,
-        )
-      ]
-  em.stmt(ir.If(live, [*cp.before, *body], []))
+    lane_r = em._to_i64(em.expr(lane), ops.I)
 
-  def addresses():
-    for i, acc in enumerate(accumulators):
-      ty = _PTX_ARITH_TYPE[acc.type.name]
-      slot_size = 4 if acc.type.low_precision else acc.type.itemsize
+    def _emit_axis_loop(ax: int) -> None:
+      if ax == len(red.index):
+        _emit_step_body()
+        return
+      inner = ax == len(red.index) - 1
+      iv_r = em.ensure_var_reg(red.index[ax])
+      lim_r = em._to_i64(em.expr(red.shape[ax]), red.shape[ax].type)
+      if inner:
+        em.emit(f"mov.b64 {iv_r}, {lane_r};", defs=(iv_r,), uses=(lane_r,))
+      else:
+        em.emit(f"mov.s64 {iv_r}, 0;", defs=(iv_r,))
+      l_ah = em.new_label(f"L_cax_{ax}_h")
+      l_ae = em.new_label(f"L_cax_{ax}_e")
+      em.emit_label(l_ah)
+      p_d = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_d}, {iv_r}, {lim_r};", defs=(p_d,), uses=(iv_r, lim_r))
+      em.emit(f"@{p_d} bra {l_ae};", uses=(p_d,), side_effect=True)
+      _emit_axis_loop(ax + 1)
+      em.emit(f"add.s64 {iv_r}, {iv_r}, {lanes if inner else 1};", defs=(iv_r,), uses=(iv_r,))
+      em.emit(f"bra {l_ah};", side_effect=True)
+      em.emit_label(l_ae)
+
+    _emit_axis_loop(0)
+
+  em.emit_label(l_skip_live)
+
+  # Shared memory layout for every state register (plus optional has_r)
+  scratch_decls: list[str] = []
+  slot_addrs: list[list[tuple[str, int, ScalarType]]] = []
+  for fi, st_types in enumerate(acc_types):
+    f_slots: list[tuple[str, int, ScalarType]] = []
+    for si, st_t in enumerate(st_types):
+      slot_size = 1 if st_t.name == "bool" else (4 if st_t.low_precision else st_t.itemsize)
+      align = max(slot_size, 1)
+      sym = f"scratch_{fi}_{si}"
+      scratch_decls.append(f".shared .align {align} .b8 {sym}[{threads * slot_size}];")
       step = em.expr(ops.imul(tid, slot_size))
-      addr = em.new_b64()
       base = em.new_b64()
-      em.emit(f"mov.u64 {base}, scratch_{i};", defs=(base,))
+      addr = em.new_b64()
+      em.emit(f"mov.u64 {base}, {sym};", defs=(base,))
       em.emit(f"add.u64 {addr}, {base}, {step};", defs=(addr,), uses=(base, step))
-      yield ty, slot_size, addr, acc
+      f_slots.append((addr, slot_size, st_t))
+    slot_addrs.append(f_slots)
 
-  workspace = list(addresses())
-  for ty, _slot_size, addr, acc in workspace:
-    reg = em.ensure_var_reg(acc)
-    em.emit(f"st.shared.{ty} [{addr}], {reg};", uses=(addr, reg), side_effect=True)
+  has_addr = ""
+  if has_unseeded:
+    scratch_decls.append(f".shared .align 4 .b8 scratch_has[{threads * 4}];")
+    hstep = em.expr(ops.imul(tid, 4))
+    hbase = em.new_b64()
+    has_addr = em.new_b64()
+    em.emit(f"mov.u64 {hbase}, scratch_has;", defs=(hbase,))
+    em.emit(f"add.u64 {has_addr}, {hbase}, {hstep};", defs=(has_addr,), uses=(hbase, hstep))
+
+  # Store thread partials into shared memory
+  for f_slots, f_regs in zip(slot_addrs, acc_regs, strict=True):
+    for (addr, _ss, st_t), reg in zip(f_slots, f_regs, strict=True):
+      em.emit_shared_store(addr, reg, st_t)
+  if has_unseeded:
+    em.emit(f"st.shared.u32 [{has_addr}], {has_r};", uses=(has_addr, has_r), side_effect=True)
   em.emit("bar.sync 0;", side_effect=True)
+
+  # Tree reduction across block lanes
   delta = threads // 2
   while delta >= columns:
     skip = em.new_label("L_reduce_next")
     outside = em.expr(ops.cmp("ge", tid, ir.Const(delta, ops.I)))
     em.emit(f"@{outside} bra {skip};", uses=(outside,), side_effect=True)
-    for (ty, slot_size, addr, acc), fold in zip(workspace, red.folds, strict=True):
-      rhs = em.new_reg(acc.type)
-      em.emit(f"ld.shared.{ty} {rhs}, [{addr}+{delta * slot_size}];", defs=(rhs,), uses=(addr,))
-      reg = em.ensure_var_reg(acc)
-      value = em.emit_combine(fold.op, reg, rhs, acc.type)
-      em.emit_mov(reg, value, acc.type)
-      em.emit(f"st.shared.{ty} [{addr}], {reg};", uses=(addr, reg), side_effect=True)
+    if has_unseeded:
+      ohas_r = em.new_b32()
+      em.emit(f"ld.shared.u32 {ohas_r}, [{has_addr}+{delta * 4}];", defs=(ohas_r,), uses=(has_addr,))
+      p_ohas = em.new_pred()
+      em.emit(f"setp.eq.u32 {p_ohas}, {ohas_r}, 0;", defs=(p_ohas,), uses=(ohas_r,))
+      em.emit(f"@{p_ohas} bra {skip};", uses=(p_ohas,), side_effect=True)
+      for fi, (f, info, f_slots, f_regs) in enumerate(zip(folds, infos, slot_addrs, acc_regs, strict=True)):
+        rhs_regs = [em.emit_shared_load(addr, st_t, offset=delta * ss) for addr, ss, st_t in f_slots]
+        st_types = acc_types[fi]
+        if info.has_safe_identity:
+          out_regs = em.emit_fold_combine_regs(f, info, f_regs, rhs_regs)
+          for ar, nr, st_t in zip(f_regs, out_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
+        else:
+          p_has = em.new_pred()
+          l_tc = em.new_label("L_col_tc")
+          l_td = em.new_label("L_col_td")
+          em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+          em.emit(f"@{p_has} bra {l_tc};", uses=(p_has,), side_effect=True)
+          for ar, vr, st_t in zip(f_regs, rhs_regs, st_types, strict=True):
+            em.emit_mov(ar, vr, st_t)
+          em.emit(f"bra {l_td};", side_effect=True)
+          em.emit_label(l_tc)
+          out_regs = em.emit_fold_combine_regs(f, info, f_regs, rhs_regs, index_tiebreak=True)
+          for ar, nr, st_t in zip(f_regs, out_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
+          em.emit_label(l_td)
+        for (addr, _ss, st_t), reg in zip(f_slots, f_regs, strict=True):
+          em.emit_shared_store(addr, reg, st_t)
+      em.emit(f"mov.b32 {has_r}, 1;", defs=(has_r,))
+      em.emit(f"st.shared.u32 [{has_addr}], {has_r};", uses=(has_addr, has_r), side_effect=True)
+    else:
+      for f, info, f_slots, f_regs in zip(folds, infos, slot_addrs, acc_regs, strict=True):
+        rhs_regs = [em.emit_shared_load(addr, st_t, offset=delta * ss) for addr, ss, st_t in f_slots]
+        out_regs = em.emit_fold_combine_regs(f, info, f_regs, rhs_regs)
+        for (addr, _ss, st_t), ar, nr in zip(f_slots, f_regs, out_regs, strict=True):
+          em.emit_mov(ar, nr, st_t)
+          em.emit_shared_store(addr, ar, st_t)
     em.emit_label(skip)
     em.emit("bar.sync 0;", side_effect=True)
     delta //= 2
 
-  epilogue = []
-  for acc, fold in zip(accumulators, red.folds, strict=True):
-    value = acc if fold.init is None else ops.prim(fold.op, (ops.cast(fold.init, acc.type), acc), acc.type)
-    epilogue.append(ir.Assign(fold.result, value))
-  epilogue.extend(replace(s, atomic="add") if cp.partitions > 1 and isinstance(s, ir.Store) else s for s in cp.after)
-  em.stmt(ir.If(ops.cmp("lt", tid, ir.Const(columns, ops.I)), [ir.If(live, epilogue, [])], []))
+  # Epilogue: tid < columns && live
+  l_done = em.new_label("L_col_done")
+  p_in_cols = em.new_pred()
+  p_ep = em.new_pred()
+  em.emit(f"setp.lt.s64 {p_in_cols}, {tid_r}, {columns};", defs=(p_in_cols,), uses=(tid_r,))
+  em.emit(f"and.pred {p_ep}, {p_in_cols}, {live_r};", defs=(p_ep,), uses=(p_in_cols, live_r))
+  em.emit(f"@!{p_ep} bra {l_done};", uses=(p_ep,), side_effect=True)
+
+  res_uids: set[int] = set()
+  for f, info, f_regs, st_types in zip(folds, infos, acc_regs, acc_types, strict=True):
+    if f.init is not None and not _ptx_is_trivial_init(f, info):
+      init_regs: list[str] = []
+      ir0 = em.expr(f.init)
+      if f.init.type.name != f.a.type.name:
+        ir0 = em._emit_cast_reg(ir0, f.init.type, f.a.type)
+      init_regs.append(ir0)
+      for cy in f.carries:
+        if cy.init is not None:
+          irc = em.expr(cy.init)
+          if cy.init.type.name != cy.a.type.name:
+            irc = em._emit_cast_reg(irc, cy.init.type, cy.a.type)
+        else:
+          irc = em.new_reg(cy.a.type)
+          em.emit_zero_reg(irc, cy.a.type)
+        init_regs.append(irc)
+      if has_unseeded:
+        p_has = em.new_pred()
+        l_ic = em.new_label("L_col_ic")
+        l_id = em.new_label("L_col_id")
+        em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+        em.emit(f"@{p_has} bra {l_ic};", uses=(p_has,), side_effect=True)
+        for ar, irg, st_t in zip(f_regs, init_regs, st_types, strict=True):
+          em.emit_mov(ar, irg, st_t)
+        em.emit(f"bra {l_id};", side_effect=True)
+        em.emit_label(l_ic)
+        comb_regs = em.emit_fold_combine_regs(f, info, init_regs, f_regs)
+        for ar, nr, st_t in zip(f_regs, comb_regs, st_types, strict=True):
+          em.emit_mov(ar, nr, st_t)
+        em.emit_label(l_id)
+      else:
+        comb_regs = em.emit_fold_combine_regs(f, info, init_regs, f_regs)
+        for ar, nr, st_t in zip(f_regs, comb_regs, st_types, strict=True):
+          em.emit_mov(ar, nr, st_t)
+    res_vars = [f.result, *(cy.result for cy in f.carries)]
+    for rv, ar, st_t in zip(res_vars, f_regs, st_types, strict=True):
+      dst_r = em.ensure_var_reg(rv)
+      src_r = em._emit_cast_reg(ar, st_t, rv.type) if st_t.name != rv.type.name else ar
+      em.emit_mov(dst_r, src_r, rv.type)
+      res_uids.add(rv.uid)
+
+  epilogue = [replace(s, atomic="add") if cp.partitions > 1 and isinstance(s, ir.Store) else s for s in cp.after]
+  _init_locals(epilogue, res_uids)
+  em.block(epilogue)
+  em.emit_label(l_done)
   em.emit("ret;", side_effect=True)
   if em.errors != plan.errors:
     raise PtxUnsupported("error ID mismatch with CUDA plan")
-  scratch = [
-    f".shared .align {4 if a.type.low_precision else a.type.itemsize} .b8 scratch_{i}[{threads * (4 if a.type.low_precision else a.type.itemsize)}];"
-    for i, a in enumerate(accumulators)
-  ]
-  return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch)
+  return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch_decls)
 
 
 def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
@@ -1741,7 +2243,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       r = em.ensure_var_reg(v)
       em.emit_zero_reg(r, v.type)
 
-  # Emit stage-0 prelude before evaluating k_dim: lifted reductions may define k_dim in stage[0].before.
+  # CRITICAL (v1.41.1): emit stage-0 prelude BEFORE evaluating k_dim and empty-reduction check!
   if wplan.stages and wplan.stages[0].before:
     _init_locals(wplan.stages[0].before)
     em.block(wplan.stages[0].before)
@@ -1763,54 +2265,104 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em._emit_fail_body(eid, [], l_empty_ret)
     em.emit_label(l_nonempty)
 
+  int32_t = ScalarType("int32")
+
   for si, stage in enumerate(wplan.stages):
     red = stage.reduce
     folds = red.folds
+    infos = [analyze_fold_monoid(f) for f in folds]
+    is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
+    has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
+    multi_axis = len(red.index) > 1
+
     if si > 0 and stage.before:
       _init_locals(stage.before)
       em.block(stage.before)
       declared_uids |= set(defined_vars(stage.before))
 
-    has_unseeded = any(f.op in ("max", "min") for f in folds)
-    acc_regs: list[str] = []
-    for f in folds:
-      ar = em.new_reg(f.a.type)
-      if f.op == "mul":
-        em.emit_const_into(ar, 1, f.a.type)
-      else:
-        em.emit_zero_reg(ar, f.a.type)
-      acc_regs.append(ar)
+    acc_types: list[list[ScalarType]] = [[f.a.type, *(cy.a.type for cy in f.carries)] for f in folds]
+    acc_regs: list[list[str]] = []
+    for info, st_types in zip(infos, acc_types, strict=True):
+      f_regs: list[str] = []
+      for st_t in st_types:
+        ar = em.new_reg(st_t)
+        if info.has_safe_identity and not has_unseeded:
+          id_c = fold_identity(info.primitive_op, st_t)
+          assert id_c is not None
+          em.emit_const_into(ar, id_c.value, st_t)
+        else:
+          em.emit_zero_reg(ar, st_t)
+        f_regs.append(ar)
+      acc_regs.append(f_regs)
 
     has_r = em.new_b32() if has_unseeded else ""
     if has_unseeded:
       em.emit(f"mov.b32 {has_r}, 0;", defs=(has_r,))
 
-    k_var = red.index[0]
-    k_var_r = em.ensure_var_reg(k_var)
+    idx_skip = {v.uid for v in red.index}
 
-    def _emit_fold_iter():
-      _init_locals(red.body, {k_var.uid})
+    def _emit_fold_iter() -> None:
+      _init_locals(red.body, idx_skip)
       em.block(red.body)
-      for fi, f in enumerate(folds):
-        if f.value.type.name != f.a.type.name:
-          ve = em._emit_cast(ir.Cast(f.value, f.a.type))
-        else:
-          ve = em.expr(f.value)
-        if f.op in ("add", "mul"):
-          comb = em.emit_combine(f.op, acc_regs[fi], ve, f.a.type)
-          em.emit_mov(acc_regs[fi], comb, f.a.type)
-        else:
-          comb = em.emit_combine(f.op, acc_regs[fi], ve, f.a.type)
+      for fi, (f, info, st_types) in enumerate(zip(folds, infos, acc_types, strict=True)):
+        st_exprs = [f.value, *(cy.value for cy in f.carries)]
+        rhs_regs: list[str] = []
+        for se, st_t in zip(st_exprs, st_types, strict=True):
+          vr = em.expr(se)
+          if se.type.name != st_t.name:
+            vr = em._emit_cast_reg(vr, se.type, st_t)
+          rhs_regs.append(vr)
+        if not has_unseeded or info.has_safe_identity:
+          out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], rhs_regs)
+          for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
+        elif info.primitive_op is not None and not f.combine and not f.carries:
+          # Branchless selp fast path for primitive min/max
+          comb = em.emit_combine(info.primitive_op, acc_regs[fi][0], rhs_regs[0], st_types[0])
           p_has = em.new_pred()
-          sel = em.new_reg(f.a.type)
-          ty = _PTX_ARITH_TYPE[f.a.type.name]
           em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
-          em.emit(f"selp.{ty} {sel}, {comb}, {ve}, {p_has};", defs=(sel,), uses=(comb, ve, p_has))
-          em.emit_mov(acc_regs[fi], sel, f.a.type)
+          sel = em.emit_selp(p_has, comb, rhs_regs[0], st_types[0])
+          em.emit_mov(acc_regs[fi][0], sel, st_types[0])
+        else:
+          p_has = em.new_pred()
+          l_comb = em.new_label("L_wr_comb")
+          l_next = em.new_label("L_wr_cnext")
+          em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+          em.emit(f"@{p_has} bra {l_comb};", uses=(p_has,), side_effect=True)
+          for ar, vr, st_t in zip(acc_regs[fi], rhs_regs, st_types, strict=True):
+            em.emit_mov(ar, vr, st_t)
+          em.emit(f"bra {l_next};", side_effect=True)
+          em.emit_label(l_comb)
+          out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], rhs_regs)
+          for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
+          em.emit_label(l_next)
       if has_unseeded:
         em.emit(f"mov.b32 {has_r}, 1;", defs=(has_r,))
 
-    if k_unroll_iters > 0:
+    if is_ordered:
+      kp31, ch_r, ks_r, ks_end, ke_r = em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64()
+      em.emit(f"add.s64 {kp31}, {k_r}, 31;", defs=(kp31,), uses=(k_r,))
+      em.emit(f"shr.s64 {ch_r}, {kp31}, 5;", defs=(ch_r,), uses=(kp31,))
+      em.emit(f"mul.lo.s64 {ks_r}, {lane64_r}, {ch_r};", defs=(ks_r,), uses=(lane64_r, ch_r))
+      em.emit(f"add.s64 {ks_end}, {ks_r}, {ch_r};", defs=(ks_end,), uses=(ks_r, ch_r))
+      em.emit(f"min.s64 {ke_r}, {ks_end}, {k_r};", defs=(ke_r,), uses=(ks_end, k_r))
+      flat_r = em.new_b64() if multi_axis else em.ensure_var_reg(red.index[0])
+      em.emit(f"mov.b64 {flat_r}, {ks_r};", defs=(flat_r,), uses=(ks_r,))
+      l_kh = em.new_label("L_wko_head")
+      l_ke = em.new_label("L_wko_end")
+      em.emit_label(l_kh)
+      p_kd = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_kd}, {flat_r}, {ke_r};", defs=(p_kd,), uses=(flat_r, ke_r))
+      em.emit(f"@{p_kd} bra {l_ke};", uses=(p_kd,), side_effect=True)
+      if multi_axis:
+        _emit_ptx_unravel(em, flat_r, red.index, red.shape)
+      _emit_fold_iter()
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 1;", defs=(flat_r,), uses=(flat_r,))
+      em.emit(f"bra {l_kh};", side_effect=True)
+      em.emit_label(l_ke)
+    elif not multi_axis and k_unroll_iters > 0:
+      k_var_r = em.ensure_var_reg(red.index[0])
       for ki in range(k_unroll_iters):
         if ki == 0:
           em.emit(f"mov.b64 {k_var_r}, {lane64_r};", defs=(k_var_r,), uses=(lane64_r,))
@@ -1818,39 +2370,90 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
           em.emit(f"add.s64 {k_var_r}, {lane64_r}, {ki * 32};", defs=(k_var_r,), uses=(lane64_r,))
         _emit_fold_iter()
     else:
-      em.emit(f"mov.b64 {k_var_r}, {lane64_r};", defs=(k_var_r,), uses=(lane64_r,))
+      flat_r = em.new_b64() if multi_axis else em.ensure_var_reg(red.index[0])
+      em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
       l_kh = em.new_label("L_wk_head")
       l_ke = em.new_label("L_wk_end")
       em.emit_label(l_kh)
       p_kd = em.new_pred()
-      em.emit(f"setp.ge.s64 {p_kd}, {k_var_r}, {k_r};", defs=(p_kd,), uses=(k_var_r, k_r))
+      em.emit(f"setp.ge.s64 {p_kd}, {flat_r}, {k_r};", defs=(p_kd,), uses=(flat_r, k_r))
       em.emit(f"@{p_kd} bra {l_ke};", uses=(p_kd,), side_effect=True)
+      if multi_axis:
+        _emit_ptx_unravel(em, flat_r, red.index, red.shape)
       _emit_fold_iter()
-      em.emit(f"add.s64 {k_var_r}, {k_var_r}, 32;", defs=(k_var_r,), uses=(k_var_r,))
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_kh};", side_effect=True)
       em.emit_label(l_ke)
 
-    # 5-step unrolled butterfly warp shuffle reduction (16, 8, 4, 2, 1)
-    int32_t = ScalarType("int32")
-    for off in (16, 8, 4, 2, 1):
-      ohas_r = em.emit_shfl_down(has_r, off, int32_t) if has_unseeded else ""
-      for fi, f in enumerate(folds):
-        other = em.emit_shfl_down(acc_regs[fi], off, f.a.type)
-        if f.op in ("add", "mul"):
-          comb = em.emit_combine(f.op, acc_regs[fi], other, f.a.type)
-          em.emit_mov(acc_regs[fi], comb, f.a.type)
-        else:
-          comb = em.emit_combine(f.op, acc_regs[fi], other, f.a.type)
-          p_has, p_ohas = em.new_pred(), em.new_pred()
-          cand, sel = em.new_reg(f.a.type), em.new_reg(f.a.type)
-          ty = _PTX_ARITH_TYPE[f.a.type.name]
-          em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
-          em.emit(f"selp.{ty} {cand}, {comb}, {other}, {p_has};", defs=(cand,), uses=(comb, other, p_has))
-          em.emit(f"setp.ne.u32 {p_ohas}, {ohas_r}, 0;", defs=(p_ohas,), uses=(ohas_r,))
-          em.emit(f"selp.{ty} {sel}, {cand}, {acc_regs[fi]}, {p_ohas};", defs=(sel,), uses=(cand, acc_regs[fi], p_ohas))
-          em.emit_mov(acc_regs[fi], sel, f.a.type)
+    # 5-step unrolled warp shuffle reduction (all shfl.sync.down execute warp-uniformly!)
+    offsets = (1, 2, 4, 8, 16) if is_ordered else (16, 8, 4, 2, 1)
+    for off in offsets:
       if has_unseeded:
-        em.emit(f"or.b32 {has_r}, {has_r}, {ohas_r};", defs=(has_r,), uses=(has_r, ohas_r))
+        ohas_raw = em.emit_shfl_down(has_r, off, int32_t)
+        lane_p = em.new_b32()
+        p_in_warp = em.new_pred()
+        ohas_r = em.new_b32()
+        em.emit(f"add.u32 {lane_p}, {lane32_r}, {off};", defs=(lane_p,), uses=(lane32_r,))
+        em.emit(f"setp.lt.u32 {p_in_warp}, {lane_p}, 32;", defs=(p_in_warp,), uses=(lane_p,))
+        em.emit(f"selp.u32 {ohas_r}, {ohas_raw}, 0, {p_in_warp};", defs=(ohas_r,), uses=(ohas_raw, p_in_warp))
+      else:
+        ohas_r = ""
+
+      shfl_regs: list[list[str]] = [
+        [em.emit_shfl_down(ar, off, st_t) for ar, st_t in zip(f_regs, st_types, strict=True)]
+        for f_regs, st_types in zip(acc_regs, acc_types, strict=True)
+      ]
+
+      if has_unseeded:
+        # Branchless fast path if every fold is a pure primitive (no custom combine / carries)
+        if all(info.primitive_op is not None and not f.combine and not f.carries for f, info in zip(folds, infos)):
+          for fi, (info, st_types) in enumerate(zip(infos, acc_types, strict=True)):
+            other = shfl_regs[fi][0]
+            if info.has_safe_identity:
+              comb = em.emit_combine(info.primitive_op, acc_regs[fi][0], other, st_types[0])  # type: ignore[arg-type]
+              em.emit_mov(acc_regs[fi][0], comb, st_types[0])
+            else:
+              comb = em.emit_combine(info.primitive_op, acc_regs[fi][0], other, st_types[0])  # type: ignore[arg-type]
+              p_has, p_ohas = em.new_pred(), em.new_pred()
+              em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+              cand = em.emit_selp(p_has, comb, other, st_types[0])
+              em.emit(f"setp.ne.u32 {p_ohas}, {ohas_r}, 0;", defs=(p_ohas,), uses=(ohas_r,))
+              sel = em.emit_selp(p_ohas, cand, acc_regs[fi][0], st_types[0])
+              em.emit_mov(acc_regs[fi][0], sel, st_types[0])
+          em.emit(f"or.b32 {has_r}, {has_r}, {ohas_r};", defs=(has_r,), uses=(has_r, ohas_r))
+        else:
+          p_no_ohas = em.new_pred()
+          l_skip_sh = em.new_label("L_sh_skip")
+          em.emit(f"setp.eq.u32 {p_no_ohas}, {ohas_r}, 0;", defs=(p_no_ohas,), uses=(ohas_r,))
+          em.emit(f"@{p_no_ohas} bra {l_skip_sh};", uses=(p_no_ohas,), side_effect=True)
+          for fi, (f, info, st_types) in enumerate(zip(folds, infos, acc_types, strict=True)):
+            if info.has_safe_identity:
+              out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], shfl_regs[fi])
+              for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+                em.emit_mov(ar, nr, st_t)
+            else:
+              p_has = em.new_pred()
+              l_sc = em.new_label("L_sh_comb")
+              l_sd = em.new_label("L_sh_done")
+              em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+              em.emit(f"@{p_has} bra {l_sc};", uses=(p_has,), side_effect=True)
+              for ar, ov, st_t in zip(acc_regs[fi], shfl_regs[fi], st_types, strict=True):
+                em.emit_mov(ar, ov, st_t)
+              em.emit(f"bra {l_sd};", side_effect=True)
+              em.emit_label(l_sc)
+              out_regs = em.emit_fold_combine_regs(
+                f, info, acc_regs[fi], shfl_regs[fi], index_tiebreak=not is_ordered
+              )
+              for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+                em.emit_mov(ar, nr, st_t)
+              em.emit_label(l_sd)
+          em.emit(f"mov.b32 {has_r}, 1;", defs=(has_r,))
+          em.emit_label(l_skip_sh)
+      else:
+        for fi, (f, info, st_types) in enumerate(zip(folds, infos, acc_types, strict=True)):
+          out_regs = em.emit_fold_combine_regs(f, info, acc_regs[fi], shfl_regs[fi])
+          for ar, nr, st_t in zip(acc_regs[fi], out_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
 
     # Declare broadcast vars at warp scope
     for bv in stage.broadcast_vars:
@@ -1866,31 +2469,46 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em.emit(f"@{p_not_l0} bra {l_after_l0};", uses=(p_not_l0,), side_effect=True)
 
     fold_res_uids: set[int] = set()
-    for fi, f in enumerate(folds):
-      ar = acc_regs[fi]
-      if f.init is not None:
-        is_triv_id = isinstance(f.init, ir.Const) and (
-          (f.op == "add" and f.init.value == 0) or (f.op == "mul" and f.init.value == 1)
-        )
-        if not is_triv_id:
-          if f.init.type.name != f.a.type.name:
-            init_r = em._emit_cast(ir.Cast(f.init, f.a.type))
+    for f, info, f_regs, st_types in zip(folds, infos, acc_regs, acc_types, strict=True):
+      if f.init is not None and not _ptx_is_trivial_init(f, info):
+        init_regs: list[str] = []
+        ir0 = em.expr(f.init)
+        if f.init.type.name != f.a.type.name:
+          ir0 = em._emit_cast_reg(ir0, f.init.type, f.a.type)
+        init_regs.append(ir0)
+        for cy in f.carries:
+          if cy.init is not None:
+            irc = em.expr(cy.init)
+            if cy.init.type.name != cy.a.type.name:
+              irc = em._emit_cast_reg(irc, cy.init.type, cy.a.type)
           else:
-            init_r = em.expr(f.init)
-          if f.op in ("add", "mul"):
-            comb = em.emit_combine(f.op, init_r, ar, f.a.type)
-            em.emit_mov(ar, comb, f.a.type)
-          else:
-            comb = em.emit_combine(f.op, init_r, ar, f.a.type)
-            p_has = em.new_pred()
-            sel = em.new_reg(f.a.type)
-            ty = _PTX_ARITH_TYPE[f.a.type.name]
-            em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
-            em.emit(f"selp.{ty} {sel}, {comb}, {init_r}, {p_has};", defs=(sel,), uses=(comb, init_r, p_has))
-            em.emit_mov(ar, sel, f.a.type)
-      res_r = em.ensure_var_reg(f.result)
-      em.emit_mov(res_r, ar, f.a.type)
-      fold_res_uids.add(f.result.uid)
+            irc = em.new_reg(cy.a.type)
+            em.emit_zero_reg(irc, cy.a.type)
+          init_regs.append(irc)
+        if has_unseeded:
+          p_has = em.new_pred()
+          l_ic = em.new_label("L_wr_ic")
+          l_id = em.new_label("L_wr_id")
+          em.emit(f"setp.ne.u32 {p_has}, {has_r}, 0;", defs=(p_has,), uses=(has_r,))
+          em.emit(f"@{p_has} bra {l_ic};", uses=(p_has,), side_effect=True)
+          for ar, irg, st_t in zip(f_regs, init_regs, st_types, strict=True):
+            em.emit_mov(ar, irg, st_t)
+          em.emit(f"bra {l_id};", side_effect=True)
+          em.emit_label(l_ic)
+          comb_regs = em.emit_fold_combine_regs(f, info, init_regs, f_regs)
+          for ar, nr, st_t in zip(f_regs, comb_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
+          em.emit_label(l_id)
+        else:
+          comb_regs = em.emit_fold_combine_regs(f, info, init_regs, f_regs)
+          for ar, nr, st_t in zip(f_regs, comb_regs, st_types, strict=True):
+            em.emit_mov(ar, nr, st_t)
+      res_vars = [f.result, *(cy.result for cy in f.carries)]
+      for rv, ar, st_t in zip(res_vars, f_regs, st_types, strict=True):
+        dst_r = em.ensure_var_reg(rv)
+        src_r = em._emit_cast_reg(ar, st_t, rv.type) if st_t.name != rv.type.name else ar
+        em.emit_mov(dst_r, src_r, rv.type)
+        fold_res_uids.add(rv.uid)
 
     _init_locals(stage.after, fold_res_uids)
     em.block(stage.after)
@@ -1903,28 +2521,32 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
 
   if wplan.epilogue is not None:
     ep = wplan.epilogue
-    ep_k = ep.index[0]
-    ep_k_r = em.ensure_var_reg(ep_k)
     ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
-    if k_unroll_iters > 0:
+    ep_multi = len(ep.index) > 1
+    ep_skip = {v.uid for v in ep.index}
+    if not ep_multi and k_unroll_iters > 0:
+      ep_k_r = em.ensure_var_reg(ep.index[0])
       for ki in range(k_unroll_iters):
         if ki == 0:
           em.emit(f"mov.b64 {ep_k_r}, {lane64_r};", defs=(ep_k_r,), uses=(lane64_r,))
         else:
           em.emit(f"add.s64 {ep_k_r}, {lane64_r}, {ki * 32};", defs=(ep_k_r,), uses=(lane64_r,))
-        _init_locals(ep_body, {ep_k.uid})
+        _init_locals(ep_body, ep_skip)
         em.block(ep_body)
     else:
-      em.emit(f"mov.b64 {ep_k_r}, {lane64_r};", defs=(ep_k_r,), uses=(lane64_r,))
+      flat_r = em.new_b64() if ep_multi else em.ensure_var_reg(ep.index[0])
+      em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
       l_eh = em.new_label("L_ep_head")
       l_ee = em.new_label("L_ep_end")
       em.emit_label(l_eh)
       p_ed = em.new_pred()
-      em.emit(f"setp.ge.s64 {p_ed}, {ep_k_r}, {k_r};", defs=(p_ed,), uses=(ep_k_r, k_r))
+      em.emit(f"setp.ge.s64 {p_ed}, {flat_r}, {k_r};", defs=(p_ed,), uses=(flat_r, k_r))
       em.emit(f"@{p_ed} bra {l_ee};", uses=(p_ed,), side_effect=True)
-      _init_locals(ep_body, {ep_k.uid})
+      if ep_multi:
+        _emit_ptx_unravel(em, flat_r, ep.index, ep.shape)
+      _init_locals(ep_body, ep_skip)
       em.block(ep_body)
-      em.emit(f"add.s64 {ep_k_r}, {ep_k_r}, 32;", defs=(ep_k_r,), uses=(ep_k_r,))
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_eh};", side_effect=True)
       em.emit_label(l_ee)
 

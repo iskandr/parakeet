@@ -1,16 +1,93 @@
 """Schedule scalar tensor writes and their final reductions on CUDA."""
 
+from __future__ import annotations
+
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from ..ndtypes import BufType
-from ..syntax import ir
+from ..syntax import ir, ops
+from .tiling import analyze_fold_monoid
+
+
+class _FinalBody(list):
+  """Kernel body list for :class:`Finalization` that routes top-level
+  ``ir.Release`` statements (e.g. carried-partial scratch buffers) into
+  ``Finalization.releases`` so they execute on the host after the 1-thread
+  finalization kernel."""
+
+  def __init__(self, releases: list, items=()) -> None:
+    super().__init__()
+    self._releases = releases
+    self.extend(items)
+
+  def append(self, item) -> None:
+    if isinstance(item, ir.Release):
+      self._releases.append(item)
+    else:
+      super().append(item)
+
+  def extend(self, items) -> None:
+    for item in items:
+      self.append(item)
 
 
 @dataclass
 class Finalization:
   body: list = field(default_factory=list)
   releases: list = field(default_factory=list)
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.body, _FinalBody):
+      self.body = _FinalBody(self.releases, self.body)
+
+
+def _is_pure_scalar_expr(expr: ir.Expr) -> bool:
+  return all(
+    isinstance(x, (ir.Const, ir.Var, ir.Cast, ir.Prim)) and not isinstance(x.type, BufType) for x in ir.walk_expr(expr)
+  )
+
+
+def _is_finalizable_reduce(s: ir.IndexReduce, definitions: Counter) -> bool:
+  """True when ``s`` is a parallel associative reduction whose partial-combine
+  finalization can run entirely inside a 1-thread CUDA kernel without host syncs."""
+  if not s.parallel or not s.folds:
+    return False
+  if not all(f.op is not None for f in s.folds):
+    return False
+  if s.where is not None and not all(f.op in ops.ASSOCIATIVE and not f.carries and not f.combine for f in s.folds):
+    return False
+  seeded = s.folds[0].init is not None
+  if seeded:
+    for f in s.folds:
+      if f.init is None or f.carries or not _is_pure_scalar_expr(f.init):
+        return False
+      if any(definitions[v.uid] > 1 for v in ir.walk_expr(f.init) if isinstance(v, ir.Var)):
+        return False
+  else:
+    if s.where is not None:
+      return False
+    if any(f.init is not None for f in s.folds):
+      return False
+    if not any(f.empty is not None for f in s.folds):
+      return False
+  for f in s.folds:
+    info = analyze_fold_monoid(f)
+    if not info.associative:
+      return False
+    if f.combine or f.carries:
+      for st in ir.walk_stmts(f.combine):
+        if not isinstance(st, (ir.Assign, ir.If, ir.Comment)):
+          return False
+        if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+          return False
+        if not all(_is_pure_scalar_expr(e) for e in ir.stmt_exprs(st)):
+          return False
+      if not _is_pure_scalar_expr(f.combined):
+        return False
+      if any(not _is_pure_scalar_expr(cy.combined) for cy in f.carries):
+        return False
+  return True
 
 
 def plan_scalar_results(fn):
@@ -44,16 +121,13 @@ def plan_scalar_results(fn):
   sources = {}
   for s in fn.body:
     if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
-      if all(isinstance(x, (ir.Const, ir.Var, ir.Cast, ir.Prim)) for x in ir.walk_expr(s.value)):
+      if _is_pure_scalar_expr(s.value):
         sources[s.var.uid] = s
-    elif isinstance(s, ir.IndexReduce) and s.parallel:
-      if all(
-        isinstance(f.init, ir.Const)
-        and f.op in ("add", "mul", "min", "max", "and", "or")
-        and not (f.carries or f.combine)
-        for f in s.folds
-      ):
-        sources.update((f.result.uid, s) for f in s.folds)
+    elif isinstance(s, ir.IndexReduce) and _is_finalizable_reduce(s, definitions):
+      for f in s.folds:
+        sources[f.result.uid] = s
+        for cy in f.carries:
+          sources[cy.result.uid] = s
     elif (
       isinstance(s, ir.Store)
       and not s.atomic
@@ -82,7 +156,10 @@ def plan_scalar_results(fn):
             if isinstance(source, ir.Assign):
               work.append(source.value)
             else:
-              producers.update((f.result.uid, source) for f in source.folds)
+              for f in source.folds:
+                producers[f.result.uid] = source
+                for cy in f.carries:
+                  producers[cy.result.uid] = source
               has_fold = True
       else:
         selected = {id(s), *(id(p) for p in producers.values())}
