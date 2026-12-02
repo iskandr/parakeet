@@ -21,45 +21,68 @@ class TorchCudaBuffer(CudaDLPackBuffer):
   __parakeet_torch_cuda__ = True
 
 
+_TORCH_DTYPE_TO_NP = None
+
+
+def _torch_to_np_dtype(dtype):
+  global _TORCH_DTYPE_TO_NP
+  if _TORCH_DTYPE_TO_NP is None:
+    import torch
+
+    _TORCH_DTYPE_TO_NP = {
+      torch.float16: np.dtype(np.float16),
+      torch.float32: np.dtype(np.float32),
+      torch.float64: np.dtype(np.float64),
+      torch.int64: np.dtype(np.int64),
+      torch.int32: np.dtype(np.int32),
+      torch.int16: np.dtype(np.int16),
+      torch.int8: np.dtype(np.int8),
+      torch.uint8: np.dtype(np.uint8),
+      torch.bool: np.dtype(np.bool_),
+    }
+  return _TORCH_DTYPE_TO_NP.get(dtype)
+
+
 def from_torch(value):
-  """Borrow a dense tensor. A retained NumPy or DLPack exporter owns its storage."""
+  """Borrow a dense tensor directly via NumPy (CPU) or ``data_ptr()`` (CUDA)."""
   import torch
 
   if value.layout != torch.strided or value.is_quantized or value.is_conj() or value.is_neg():
     raise UnsupportedError("Parakeet requires a strided tensor with resolved conjugate and negative bits")
   if value.requires_grad and torch.is_grad_enabled():
     raise UnsupportedError("direct jit calls require detached parameters or torch.no_grad()")
-  if value.dtype not in (
-    torch.float16,
-    torch.bfloat16,
-    torch.float32,
-    torch.float64,
-    torch.int64,
-    torch.int32,
-    torch.int16,
-    torch.int8,
-    torch.uint8,
-    torch.bool,
-  ):
-    raise UnsupportedError(f"unsupported native tensor dtype {value.dtype}")
-  value = value.detach()
-  logical_dtype = None
   if value.dtype == torch.bfloat16:
     import ml_dtypes
 
-    # Both NumPy and CuPy can borrow uint16 with the tensor's original strides.
-    logical_dtype = np.dtype(ml_dtypes.bfloat16)
-    value = value.view(torch.uint16)
+    np_dtype = np.dtype(ml_dtypes.bfloat16)
+  else:
+    np_dtype = _torch_to_np_dtype(value.dtype)
+    if np_dtype is None:
+      raise UnsupportedError(f"unsupported native tensor dtype {value.dtype}")
+  value = value.detach()
   if value.device.type == "cpu":
-    array = value.numpy()
-    return Tensor(array.view(logical_dtype) if logical_dtype is not None else array)
+    if value.dtype == torch.bfloat16:
+      array = value.view(torch.uint16).numpy().view(np_dtype)
+    else:
+      array = value.numpy()
+    return Tensor(array)
   if value.device.type != "cuda":
     raise UnsupportedError(f"unsupported tensor device {value.device.type!r}")
-  import cupy as cp
-
   from .backends.cuda import CudaDevice
 
-  return Tensor(TorchCudaBuffer.borrow(cp.from_dlpack(value), CudaDevice.get(), logical_dtype=logical_dtype))
+  itemsize = np_dtype.itemsize
+  strides = tuple(int(s) * itemsize for s in value.stride())
+  return Tensor(
+    TorchCudaBuffer.borrow_ptr(
+      int(value.data_ptr()),
+      tuple(int(d) for d in value.shape),
+      strides,
+      np_dtype,
+      CudaDevice.get(),
+      owner=value,
+      device_id=value.device.index,
+    )
+  )
 
 
 def to_torch(value):
@@ -82,12 +105,22 @@ def to_torch(value):
   return torch.from_numpy(arr)
 
 
+_STREAM_CACHE: dict[int, Any] = {}
+
+
 def torch_stream():
   """Run the compiled driver and export its outputs on the caller's active stream."""
   import cupy as cp
   import torch
 
-  return cp.cuda.ExternalStream(torch.cuda.current_stream().cuda_stream)
+  ptr = int(torch.cuda.current_stream().cuda_stream)
+  stream = _STREAM_CACHE.get(ptr)
+  if stream is None:
+    if len(_STREAM_CACHE) > 64:
+      _STREAM_CACHE.clear()
+    stream = cp.cuda.ExternalStream(ptr)
+    _STREAM_CACHE[ptr] = stream
+  return stream
 
 
 def _other(x, other):
@@ -233,6 +266,115 @@ class Tensor:
   def contiguous(self):
     return Tensor(np.ascontiguousarray(self.values))
 
+  def view(self, *shape):
+    return self.reshape(*shape)
+
+  def squeeze(self, dim=None):
+    return Tensor(np.squeeze(self.values, axis=dim))
+
+  def flatten(self, start_dim=0, end_dim=-1):
+    a = self.values
+    nd = a.ndim
+    s = start_dim if start_dim >= 0 else nd + start_dim
+    e = end_dim if end_dim >= 0 else nd + end_dim
+    mid = 1
+    for i in range(s, e + 1):
+      mid = mid * a.shape[i]
+    return Tensor(a.reshape(a.shape[:s] + (mid,) + a.shape[e + 1 :]))
+
+  def expand(self, *sizes):
+    dims = sizes[0] if len(sizes) == 1 and isinstance(sizes[0], tuple) else sizes
+    a = self.values
+    target = tuple(a.shape[i] if d == -1 else d for i, d in enumerate(dims))
+    return Tensor(np.broadcast_to(a, target))
+
+  def masked_fill(self, mask, value):
+    return Tensor(np.where(mask.values, value, self.values))
+
+  def clamp(self, min=None, max=None):
+    a = self.values
+    if min is not None:
+      a = np.maximum(a, min)
+    if max is not None:
+      a = np.minimum(a, max)
+    return Tensor(a)
+
+  def rsqrt(self):
+    return Tensor(1.0 / np.sqrt(self.values))
+
+  def sigmoid(self):
+    return Tensor(1.0 / (1.0 + np.exp(-self.values)))
+
+  def silu(self):
+    return silu(self)
+
+  def gelu(self, approximate="none"):
+    return gelu(self, approximate=approximate)
+
+  def abs(self):
+    return Tensor(np.abs(self.values))
+
+  def sqrt(self):
+    return Tensor(np.sqrt(self.values))
+
+  def log(self):
+    return Tensor(np.log(self.values))
+
+  def tril(self, diagonal=0):
+    return tril(self, diagonal=diagonal)
+
+  def triu(self, diagonal=0):
+    return triu(self, diagonal=diagonal)
+
+  def var(self, dim=None, unbiased=True, keepdim=False, *, correction=None):
+    ddof = (1 if unbiased else 0) if correction is None else correction
+    a = self.values
+    m = np.mean(a, axis=dim, keepdims=True)
+    d = a - m
+    if dim is None:
+      n = a.size
+    elif isinstance(dim, tuple):
+      n = 1
+      for ax in dim:
+        n = n * a.shape[ax]
+    else:
+      n = a.shape[dim]
+    v = np.sum(d * d, axis=dim, keepdims=keepdim) / (n - ddof)
+    return Tensor(np.asarray(v).astype(a.dtype))
+
+  def std(self, dim=None, unbiased=True, keepdim=False, *, correction=None):
+    return Tensor(np.sqrt(self.var(dim=dim, unbiased=unbiased, keepdim=keepdim, correction=correction).values))
+
+  def prod(self, dim=None, keepdim=False):
+    return Tensor(np.asarray(np.prod(self.values, axis=dim, keepdims=keepdim)))
+
+  def argmax(self, dim=None, keepdim=False):
+    return Tensor(np.asarray(np.argmax(self.values, axis=dim, keepdims=keepdim)))
+
+  def argmin(self, dim=None, keepdim=False):
+    return Tensor(np.asarray(np.argmin(self.values, axis=dim, keepdims=keepdim)))
+
+  def any(self, dim=None, keepdim=False):
+    return Tensor(np.asarray(np.any(self.values, axis=dim, keepdims=keepdim)))
+
+  def all(self, dim=None, keepdim=False):
+    return Tensor(np.asarray(np.all(self.values, axis=dim, keepdims=keepdim)))
+
+  def float(self):
+    return Tensor(self.values.astype(np.float32))
+
+  def double(self):
+    return Tensor(self.values.astype(np.float64))
+
+  def half(self):
+    return Tensor(self.values.astype(np.float16))
+
+  def chunk(self, chunks, dim=0):
+    return chunk(self, chunks, dim=dim)
+
+  def split(self, split_size_or_sections, dim=0):
+    return split(self, split_size_or_sections, dim=dim)
+
 
 def linear(input, weight, bias=None):
   x = input @ weight.T
@@ -333,6 +475,169 @@ def reshape(input, shape):
 
 def permute(input, dims):
   return input.permute(dims)
+
+
+def rms_norm(input, normalized_shape, weight=None, eps=None):
+  a = input.values
+  shape = (normalized_shape,) if isinstance(normalized_shape, int) else normalized_shape
+  size = 1
+  for i, width in enumerate(shape):
+    if a.shape[a.ndim - len(shape) + i] != width:
+      raise ValueError("normalized shape does not match input")
+    size *= width
+  eps_v = 1e-6 if eps is None else eps
+  rows = a.reshape(a.shape[: -len(shape)] + (size,))
+  inv_rms = 1.0 / np.sqrt(np.mean(rows * rows, axis=-1, keepdims=True) + eps_v)
+  result = Tensor((rows * inv_rms).reshape(a.shape))
+  if weight is not None:
+    result = result * weight
+  return result
+
+
+def group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
+  a = input.values
+  n, c = a.shape[0], a.shape[1]
+  rest = a.shape[2:]
+  g_size = c // num_groups
+  tail = 1
+  for d in rest:
+    tail *= d
+  grouped = a.reshape((n, num_groups, g_size * tail))
+  delta = grouped - np.mean(grouped, axis=-1, keepdims=True)
+  normed = (delta / np.sqrt(np.mean(delta * delta, axis=-1, keepdims=True) + eps)).reshape(a.shape)
+  res = Tensor(normed)
+  if weight is not None:
+    w_shape = (1, c) + (1,) * len(rest)
+    res = res * Tensor(weight.values.reshape(w_shape))
+  if bias is not None:
+    b_shape = (1, c) + (1,) * len(rest)
+    res = res + Tensor(bias.values.reshape(b_shape))
+  return res
+
+
+def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+  if groups != 1:
+    raise ValueError("conv1d currently supports groups=1")
+  st = stride[0] if isinstance(stride, tuple) else stride
+  pad = padding[0] if isinstance(padding, tuple) else padding
+  dil = dilation[0] if isinstance(dilation, tuple) else dilation
+  x = input.values
+  w = weight.values
+  n, cin, l_in = x.shape
+  cout, _wc, k = w.shape
+  l_out = (l_in + 2 * pad - dil * (k - 1) - 1) // st + 1
+  if pad > 0:
+    x_pad = np.zeros((n, cin, l_in + 2 * pad), dtype=x.dtype)
+    x_pad[:, :, pad : pad + l_in] = x
+  else:
+    x_pad = x
+  # Gather (n, cin, k, l_out) then contract (cin, k) with w (cout, cin, k) -> (n, cout, l_out)
+  t_idx = np.arange(l_out)[None, :] * st + np.arange(k)[:, None] * dil
+  cols = x_pad[:, :, t_idx]  # (n, cin, k, l_out)
+  cols_2d = cols.transpose((0, 3, 1, 2)).reshape((n * l_out, cin * k))
+  w_2d = w.reshape((cout, cin * k))
+  out = (cols_2d @ w_2d.T).reshape((n, l_out, cout)).transpose((0, 2, 1))
+  if bias is not None:
+    out = out + bias.values[None, :, None]
+  return Tensor(out)
+
+
+def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+  if groups != 1:
+    raise ValueError("conv2d currently supports groups=1")
+  sh, sw = stride if isinstance(stride, tuple) else (stride, stride)
+  ph, pw = padding if isinstance(padding, tuple) else (padding, padding)
+  dh, dw = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+  x = input.values
+  w = weight.values
+  n, cin, h_in, w_in = x.shape
+  cout, _wc, kh, kw = w.shape
+  h_out = (h_in + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+  w_out = (w_in + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+  if ph > 0 or pw > 0:
+    x_pad = np.zeros((n, cin, h_in + 2 * ph, w_in + 2 * pw), dtype=x.dtype)
+    x_pad[:, :, ph : ph + h_in, pw : pw + w_in] = x
+  else:
+    x_pad = x
+  hi = np.arange(h_out)[:, None, None, None] * sh + np.arange(kh)[None, None, :, None] * dh
+  wi = np.arange(w_out)[None, :, None, None] * sw + np.arange(kw)[None, None, None, :] * dw
+  cols = x_pad[:, :, hi, wi]  # (n, cin, h_out, w_out, kh, kw)
+  cols_2d = cols.transpose((0, 2, 3, 1, 4, 5)).reshape((n * h_out * w_out, cin * kh * kw))
+  w_2d = w.reshape((cout, cin * kh * kw))
+  out = (cols_2d @ w_2d.T).reshape((n, h_out, w_out, cout)).transpose((0, 3, 1, 2))
+  if bias is not None:
+    out = out + bias.values[None, :, None, None]
+  return Tensor(out)
+
+
+def sigmoid(input):
+  return input.sigmoid()
+
+
+def clamp(input, min=None, max=None):
+  return input.clamp(min=min, max=max)
+
+
+def rsqrt(input):
+  return input.rsqrt()
+
+
+def tril(input, diagonal=0):
+  a = input.values
+  h, w = a.shape[-2], a.shape[-1]
+  mask = np.arange(w)[None, :] <= np.arange(h)[:, None] + diagonal
+  return Tensor(np.where(mask, a, 0))
+
+
+def triu(input, diagonal=0):
+  a = input.values
+  h, w = a.shape[-2], a.shape[-1]
+  mask = np.arange(w)[None, :] >= np.arange(h)[:, None] + diagonal
+  return Tensor(np.where(mask, a, 0))
+
+
+def chunk(input, chunks, dim=0):
+  a = input.values
+  d = dim if dim >= 0 else a.ndim + dim
+  n = a.shape[d]
+  step = (n + chunks - 1) // chunks
+  out = []
+  pos = 0
+  while pos < n:
+    end = pos + step if pos + step < n else n
+    sl = [slice(None)] * a.ndim
+    sl[d] = slice(pos, end)
+    out.append(Tensor(a[tuple(sl)]))
+    pos = end
+  return tuple(out)
+
+
+def split(input, split_size_or_sections, dim=0):
+  a = input.values
+  d = dim if dim >= 0 else a.ndim + dim
+  n = a.shape[d]
+  out = []
+  pos = 0
+  if isinstance(split_size_or_sections, int):
+    step = split_size_or_sections
+    while pos < n:
+      end = pos + step if pos + step < n else n
+      sl = [slice(None)] * a.ndim
+      sl[d] = slice(pos, end)
+      out.append(Tensor(a[tuple(sl)]))
+      pos = end
+  else:
+    for sec in split_size_or_sections:
+      end = pos + sec
+      sl = [slice(None)] * a.ndim
+      sl[d] = slice(pos, end)
+      out.append(Tensor(a[tuple(sl)]))
+      pos = end
+  return tuple(out)
+
+
+def einsum(equation, *operands):
+  return Tensor(np.einsum(equation, *(op.values for op in operands)))
 
 
 def log_softmax(input, dim, _stacklevel=3, dtype=None):
@@ -459,6 +764,21 @@ def _register_optional_torch():
     ("stack", stack),
     ("cat", cat),
     ("unsqueeze", Tensor.unsqueeze),
+    ("squeeze", Tensor.squeeze),
+    ("flatten", Tensor.flatten),
+    ("sigmoid", sigmoid),
+    ("clamp", clamp),
+    ("rsqrt", rsqrt),
+    ("tril", tril),
+    ("triu", triu),
+    ("chunk", chunk),
+    ("split", split),
+    ("einsum", einsum),
+    ("var", Tensor.var),
+    ("std", Tensor.std),
+    ("prod", Tensor.prod),
+    ("argmax", Tensor.argmax),
+    ("argmin", Tensor.argmin),
   ):
     target = getattr(torch, name)
     if fn.__qualname__.startswith("Tensor."):
@@ -483,15 +803,21 @@ def _register_optional_torch():
     relu,
     softmax,
     layer_norm,
+    rms_norm,
+    group_norm,
+    conv1d,
+    conv2d,
     embedding,
     gelu,
     silu,
+    sigmoid,
     log_softmax,
     dropout,
     cross_entropy,
     scaled_dot_product_attention,
   ):
-    source(getattr(torch.nn.functional, fn.__name__), name="torch.nn.functional." + fn.__name__)(fn)
+    if hasattr(torch.nn.functional, fn.__name__):
+      source(getattr(torch.nn.functional, fn.__name__), name="torch.nn.functional." + fn.__name__)(fn)
 
 
 def torch_op(fn):
