@@ -132,6 +132,7 @@ class Options:
   target: TargetProfile = field(default_factory=TargetProfile)
   shape_specialization: bool = True  # demand-driven shape-bucket & divisibility guards
   fast_math: bool = False  # allow FP_RESCALED algebraic rewrites such as prod(exp(x)) -> exp(sum(x))
+  ssa_ir: bool = False  # opt-in 5-op value-level SSA IR bridge (lift -> verify -> simplify -> bufferize)
 
   def key(self) -> tuple:
     return (
@@ -145,6 +146,7 @@ class Options:
       self.target,
       self.shape_specialization,
       self.fast_math,
+      self.ssa_ir,
     )
 
 

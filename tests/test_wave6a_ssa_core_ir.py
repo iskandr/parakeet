@@ -1,0 +1,821 @@
+"""Wave 6A tests (Part of #253): 5-op Value-Level SSA IR, Verifier, Algebraic
+Simplification, Late Bufferization (view-across-mutation & copy-on-write),
+and opt-in dual-pipeline equivalence (`ssa_ir=True` / `PARAKEET_SSA_IR=1`)."""
+
+from __future__ import annotations
+
+import inspect
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import parakeet as par
+from parakeet.errors import InternalError
+from parakeet.ndtypes import Bool, BufType, Float32, Float64, Int64
+from parakeet.ssa import (
+  IndexTileHint,
+  RecurInitRegion,
+  SetItem,
+  SetSlice,
+  SliceView,
+  SSACheck,
+  SSAConst,
+  SSAExpand,
+  SSAFunction,
+  SSALiteralTensor,
+  SSAMap,
+  SSARecur,
+  SSAReduce,
+  SSAScatter,
+  SSAScatterUpdate,
+  SSAVal,
+  TensorGet,
+  TensorType,
+  bufferize_ssa_to_ir,
+  classify_fold_laws,
+  fmt_ssa_function,
+  lift_ir_to_ssa,
+  ssa_algebraic_simplify,
+  verify_ssa,
+  walk_ssa_stmts,
+)
+from parakeet.syntax import ir, ops
+from parakeet.transforms import pipeline
+from parakeet.transforms.verify import verify as verify_ir
+
+_SKIP_NON_POSIX = pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _capture_pre_pipeline_ir(fn, *args, backend: str = "c") -> ir.Function:
+  """Elaborate ``fn`` and capture its pre-pipeline ``ir.Function`` via ``trace_passes``."""
+  captured: list[ir.Function] = []
+
+  def _on_trace(name: str, f: ir.Function) -> None:
+    if name == "before passes" and not captured:
+      # Snapshot via lift immediately before pipeline mutates `f` in place
+      captured.append(f)
+      raise _StopTrace()
+
+  class _StopTrace(Exception):
+    pass
+
+  j = par.jit(fn, backend=backend)
+  try:
+    j.trace_passes(*args, _backend=backend, _trace=_on_trace)
+  except _StopTrace:
+    pass
+  assert captured, "failed to capture pre-pipeline IR"
+  return captured[0]
+
+
+def _assert_dual_parity(fn, *args, backends=("c", "multicore"), rtol=1e-10, atol=1e-10, check_mutations=False):
+  """Run ``fn`` under both ``ssa_ir=False`` and ``ssa_ir=True`` and assert parity."""
+  for bk in backends:
+    args_leg = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
+    args_ssa = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
+    j_leg = par.jit(fn, backend=bk, ssa_ir=False)
+    j_ssa = par.jit(fn, backend=bk, ssa_ir=True)
+    r_leg = j_leg(*args_leg)
+    r_ssa = j_ssa(*args_ssa)
+    if isinstance(r_leg, tuple):
+      assert isinstance(r_ssa, tuple) and len(r_leg) == len(r_ssa)
+      for a, b in zip(r_leg, r_ssa):
+        np.testing.assert_allclose(a, b, rtol=rtol, atol=atol)
+    else:
+      np.testing.assert_allclose(r_leg, r_ssa, rtol=rtol, atol=atol)
+    if check_mutations:
+      for a, b in zip(args_leg, args_ssa):
+        if isinstance(a, np.ndarray):
+          np.testing.assert_allclose(a, b, rtol=rtol, atol=atol)
+
+
+def _make_add_fold(val_expr: ir.Expr, dtype=Float64, init_val: float = 0.0) -> ir.Fold:
+  a = ir.Var("acc", dtype)
+  b = ir.Var("x", dtype)
+  res = ir.Var("red", dtype)
+  return ir.Fold(
+    result=res,
+    value=val_expr,
+    a=a,
+    b=b,
+    combine=[],
+    combined=ops.prim("add", (a, b), dtype),
+    init=ir.Const(init_val, dtype),
+    op="add",
+  )
+
+
+def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function) -> float:
+  """Compile a 0-arg scalar-returning ``ir.Function`` via the C backend and return its float64 result."""
+  import ctypes
+
+  from parakeet.api import get_backend
+  from parakeet.frontend.elab import Options
+  from parakeet.target import TargetProfile
+
+  backend = get_backend("c")
+  opts = Options(parallel=False, fusion=True, tiling=False, target=TargetProfile(kind="cpu"))
+  pipeline.run(ir_fn, opts)
+  mod = backend.build(ir_fn, opts.target)
+  ia = backend.header()
+  ia_c = (ctypes.c_int64 * len(ia))(*ia)
+  fa_c = (ctypes.c_double * 1)()
+  io = (ctypes.c_int64 * max(mod.n_io, 1))()
+  fo = (ctypes.c_double * max(mod.n_fo, 1))()
+  eo = (ctypes.c_int64 * 5)()
+  status = mod.entry(ia_c, fa_c, io, fo, eo)
+  assert status == 0, f"native call failed with status {status}"
+  return float(fo[0])
+
+
+# ---------------------------------------------------------------------------
+# 1. Direct Construction & Strict SSA Verifier (Positive + Negative)
+# ---------------------------------------------------------------------------
+
+
+def test_direct_5op_ssa_construction_and_verify_positive():
+  n = ir.Var("N", Int64)
+  m = ir.Var("M", Int64)
+  x = SSAVal("x", TensorType(Float64, (n, m)))
+  i = ir.Var("i", Int64)
+  j = ir.Var("j", Int64)
+
+  # 1. SSAMap with IndexTileHint
+  y = SSAVal("y", TensorType(Float64, (n, m)))
+  mp = SSAMap(
+    shape=(n, m),
+    indices=(i, j),
+    body=[],
+    results=(y,),
+    yields=(ops.prim("mul", (TensorGet(x, (i, j)), ir.Const(2.0, Float64)), Float64),),
+    schedule_hint=IndexTileHint(tile_shape=(32, 32), stages=("x",)),
+  )
+
+  # 2. SSAReduce with Fold + classify_fold_laws
+  ri, rj = ir.Var("ri", Int64), ir.Var("rj", Int64)
+  fold = _make_add_fold(TensorGet(y, (ri, rj)))
+  laws = classify_fold_laws(fold)
+  assert len(laws) == 1 and laws[0].associative and laws[0].commutative
+  s_out = SSAVal("s", Float64)
+  red = SSAReduce(shape=(n, m), indices=(ri, rj), folds=(fold,), body=[], results=(s_out,))
+
+  # 3. SSARecur (2D multi-field DP with band)
+  wi, wj = ir.Var("wi", Int64), ir.Var("wj", Int64)
+  top0, top1 = ir.Var("t0", Float64), ir.Var("t1", Float64)
+  left0, left1 = ir.Var("l0", Float64), ir.Var("l1", Float64)
+  r0, r1 = SSAVal("dp0", Float64), SSAVal("dp1", Float64)
+  recur = SSARecur(
+    shape=(n, m),
+    indices=(wi, wj),
+    offsets=((-1, 0), (0, -1)),
+    fields=(Float64, Float64),
+    init_regions=(
+      RecurInitRegion((ir.Const(0.0, Float64), ir.Const(1.0, Float64))),
+      RecurInitRegion((ir.Const(0.0, Float64), ir.Const(1.0, Float64))),
+    ),
+    step_body=[],
+    results=(r0, r1),
+    band=ir.Const(4, Int64),
+    predecessors=((top0, top1), (left0, left1)),
+    next_vals=(
+      ops.prim("add", (top0, left0), Float64),
+      ops.prim("max", (top1, left1), Float64),
+    ),
+    initial=(ir.Const(0.0, Float64), ir.Const(1.0, Float64)),
+  )
+
+  # 4. SSAExpand (0/1 filter + general ragged)
+  fi = ir.Var("fi", Int64)
+  nnz = SSAVal("nnz", Int64)
+  f_idx = SSAVal("f_idx", TensorType(Int64, (nnz,)))
+  exp_filt = SSAExpand(
+    shape=(n,),
+    indices=(fi,),
+    count_body=[],
+    emit_body=[],
+    flat_result=f_idx,
+    offsets_result=None,
+    total_result=nnz,
+    is_filter=True,
+    keep_expr=ops.cmp("gt", TensorGet(x, (fi, ops.ZERO)), ir.Const(0.0, Float64)),
+  )
+
+  # 5. SSAScatter (ordered assign)
+  si = ir.Var("si", Int64)
+  sc_init = SSAVal("sc_init", TensorType(Float64, (n,)))
+  sc_res = SSAVal("sc_res", TensorType(Float64, (n,)))
+  lit = SSALiteralTensor(sc_init, zero=True)
+  scat = SSAScatter(
+    shape=(nnz,),
+    indices=(si,),
+    updates=(SSAScatterUpdate(ir.Const(1.0, Float64), "assign"),),
+    dests=(TensorGet(f_idx, (si,)),),
+    init_tensor=sc_init,
+    result=sc_res,
+    ordered=True,
+    dest_size=n,
+  )
+
+  # SliceView + SetItem
+  sv = SSAVal("sv", TensorType(Float64, (n,)))
+  view = SliceView(sv, sc_res, (ops.ZERO,), (n,), (ops.ONE,), view_of=sc_res)
+  sc_mut = SSAVal("sc_mut", TensorType(Float64, (n,)))
+  si_op = SetItem(sc_mut, sc_res, (ops.ZERO,), s_out)
+  out_val = SSAVal("total_out", Float64)
+  c_op = SSAConst(out_val, ops.prim("add", (r0, TensorGet(sc_mut, (ops.ZERO,))), Float64))
+
+  fn = SSAFunction(
+    name="all_five_ops",
+    params=[n, m, x],
+    body=[mp, red, recur, exp_filt, lit, scat, view, si_op, c_op],
+    results=[out_val],
+  )
+  verify_ssa(fn, "direct 5-op construction")
+  text = fmt_ssa_function(fn)
+  assert "ssa.map" in text
+  assert "ssa.reduce" in text
+  assert "ssa.recur" in text
+  assert "ssa.expand[filter]" in text
+  assert "ssa.scatter[assign] ordered" in text
+  assert "slice_view" in text
+  assert "set_item" in text
+
+
+def test_verify_ssa_rejects_duplicate_definition():
+  v = SSAVal("dup", Float64)
+  fn = SSAFunction(
+    name="dup_def",
+    params=[],
+    body=[
+      SSAConst(v, ir.Const(1.0, Float64)),
+      SSAConst(v, ir.Const(2.0, Float64)),
+    ],
+    results=[v],
+  )
+  with pytest.raises(InternalError, match="duplicate SSA definition"):
+    verify_ssa(fn)
+
+
+def test_verify_ssa_rejects_use_before_def():
+  v = SSAVal("late", Float64)
+  u = SSAVal("early", Float64)
+  fn = SSAFunction(
+    name="use_before_def",
+    params=[],
+    body=[
+      SSAConst(u, ops.prim("add", (v, ir.Const(1.0, Float64)), Float64)),
+      SSAConst(v, ir.Const(2.0, Float64)),
+    ],
+    results=[u],
+  )
+  with pytest.raises(InternalError, match="used before definition"):
+    verify_ssa(fn)
+
+
+def test_verify_ssa_rejects_tensor_get_rank_mismatch():
+  n, m = ir.Var("N", Int64), ir.Var("M", Int64)
+  x = SSAVal("x", TensorType(Float64, (n, m)))
+  out = SSAVal("out", Float64)
+  fn = SSAFunction(
+    name="bad_rank",
+    params=[n, m, x],
+    body=[SSAConst(out, TensorGet(x, (ops.ZERO,)))],  # 1 coord on 2D tensor!
+    results=[out],
+  )
+  with pytest.raises(InternalError, match="rank mismatch"):
+    verify_ssa(fn)
+
+
+@pytest.mark.parametrize("bad_offset", [(0, 0), (1, 0), (0, 1), (1, -1)])
+def test_verify_ssa_rejects_non_causal_recur_offsets(bad_offset):
+  n, m = ir.Var("N", Int64), ir.Var("M", Int64)
+  wi, wj = ir.Var("i", Int64), ir.Var("j", Int64)
+  p0 = ir.Var("p0", Float64)
+  res = SSAVal("r", Float64)
+  recur = SSARecur(
+    shape=(n, m),
+    indices=(wi, wj),
+    offsets=(bad_offset,),
+    fields=(Float64,),
+    init_regions=(RecurInitRegion((ir.Const(0.0, Float64),)),),
+    step_body=[],
+    results=(res,),
+    predecessors=((p0,),),
+    next_vals=(p0,),
+  )
+  fn = SSAFunction(name="bad_recur", params=[n, m], body=[recur], results=[res])
+  with pytest.raises(InternalError, match="non-causal|lexicographically negative"):
+    verify_ssa(fn)
+
+
+def test_verify_ssa_rejects_recur_field_count_mismatch():
+  n, m = ir.Var("N", Int64), ir.Var("M", Int64)
+  wi, wj = ir.Var("i", Int64), ir.Var("j", Int64)
+  res = SSAVal("r", Float64)
+  recur = SSARecur(
+    shape=(n, m),
+    indices=(wi, wj),
+    offsets=((-1, 0),),
+    fields=(Float64, Float64),  # 2 fields
+    init_regions=(RecurInitRegion((ir.Const(0.0, Float64),)),),
+    step_body=[],
+    results=(res,),  # only 1 result!
+  )
+  fn = SSAFunction(name="bad_recur_fields", params=[n, m], body=[recur], results=[res])
+  with pytest.raises(InternalError, match="field count mismatch"):
+    verify_ssa(fn)
+
+
+def test_verify_ssa_rejects_unordered_assign_scatter():
+  n = ir.Var("N", Int64)
+  idx = SSAVal("idx", TensorType(Int64, (n,)))
+  init_t = SSAVal("init", TensorType(Float64, (n,)))
+  res_t = SSAVal("res", TensorType(Float64, (n,)))
+  i = ir.Var("i", Int64)
+  scat = SSAScatter(
+    shape=(n,),
+    indices=(i,),
+    updates=(SSAScatterUpdate(ir.Const(1.0, Float64), "assign"),),
+    dests=(TensorGet(idx, (i,)),),
+    init_tensor=init_t,
+    result=res_t,
+    ordered=False,  # MUST be rejected!
+  )
+  fn = SSAFunction(
+    name="bad_assign_scatter", params=[n, idx], body=[SSALiteralTensor(init_t, zero=True), scat], results=[res_t]
+  )
+  with pytest.raises(InternalError, match="ordered=True"):
+    verify_ssa(fn)
+
+
+def test_verify_ssa_rejects_invalid_slice_view_lineage():
+  n = ir.Var("N", Int64)
+  x = SSAVal("x", TensorType(Float64, (n,)))
+  y = SSAVal("y", TensorType(Float64, (n,)))
+  sv = SSAVal("sv", TensorType(Float64, (n,)))
+  fn = SSAFunction(
+    name="bad_lineage",
+    params=[n, x, y],
+    body=[SliceView(sv, x, (ops.ZERO,), (n,), (ops.ONE,), view_of=y)],  # y is not an ancestor of x!
+    results=[sv],
+  )
+  with pytest.raises(InternalError, match="not in base lineage"):
+    verify_ssa(fn)
+
+
+# ---------------------------------------------------------------------------
+# 2. Dual-Pipeline Parity Across All 5 Ops (lift -> verify -> simplify -> bufferize -> verify_ir)
+# ---------------------------------------------------------------------------
+
+
+def test_dual_pipeline_map_2d_matmul_broadcast():
+  def elem2d(a, b):
+    return np.sin(a) * b + 1.0
+
+  def matmul_fn(a, b):
+    return a @ b
+
+  def bcast_fn(col, row):
+    return col + row * 2.0
+
+  rng = np.random.default_rng(42)
+  a = rng.standard_normal((16, 20))
+  b = rng.standard_normal((16, 20))
+  c = rng.standard_normal((20, 12))
+  col = rng.standard_normal((10, 1))
+  row = rng.standard_normal((1, 8))
+
+  # Verify matmul lifts into SSAMap + nested SSAReduce + TensorGet
+  pre = _capture_pre_pipeline_ir(matmul_fn, a, c)
+  ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+  stmts = list(walk_ssa_stmts(ssa_fn.body))
+  assert any(isinstance(s, SSAMap) for s in stmts)
+  assert any(isinstance(s, SSAReduce) for s in stmts)
+  verify_ir(bufferize_ssa_to_ir(ssa_fn))
+
+  _assert_dual_parity(elem2d, a, b)
+  _assert_dual_parity(matmul_fn, a, c)
+  _assert_dual_parity(bcast_fn, col, row)
+
+
+def test_dual_pipeline_reduce_sum_max_lse_welford_custom():
+  def red_sum_max(x):
+    return np.sum(x) + np.max(x)
+
+  def red_lse(x):
+    m = np.max(x)
+    return m + np.log(np.sum(np.exp(x - m)))
+
+  def red_welford_var(x):
+    return np.var(x)
+
+  def red_custom_monoid(x):
+    return par.reduce(lambda a, b: a + b + a * b * 0.01, x, init=0.0)
+
+  rng = np.random.default_rng(7)
+  x = rng.standard_normal(128)
+
+  for fn in (red_sum_max, red_lse, red_welford_var, red_custom_monoid):
+    pre = _capture_pre_pipeline_ir(fn, x)
+    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    assert any(isinstance(s, SSAReduce) for s in walk_ssa_stmts(ssa_fn.body))
+    verify_ir(bufferize_ssa_to_ir(ssa_fn))
+    _assert_dual_parity(fn, x, rtol=1e-9, atol=1e-9)
+
+
+def test_dual_pipeline_recur_1d_scan_and_affine_ema():
+  def scan_cumsum(x):
+    return np.cumsum(x)
+
+  def scan_ema(x):
+    return par.scan(lambda acc, val: 0.85 * acc + 0.15 * val, x, init=0.0)
+
+  rng = np.random.default_rng(11)
+  x = rng.standard_normal(64)
+
+  for fn in (scan_cumsum, scan_ema):
+    pre = _capture_pre_pipeline_ir(fn, x)
+    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, SSARecur)]
+    assert recurs and recurs[0].is_1d_scan and recurs[0].offsets == ((-1,),)
+    buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
+    # 1D SSARecur with offsets == ((-1,),) lowers back to IndexScan!
+    assert any(isinstance(s, ir.IndexScan) for s in ir.walk_stmts(buf_fn.body))
+    _assert_dual_parity(fn, x, rtol=1e-9, atol=1e-9)
+
+
+def test_dual_pipeline_recur_2d_wavefront_multifield_and_band():
+  def edit_distance_banded(a, b):
+    def step(top, left, diag, i, j):
+      cost = 0.0 if a[i] == b[j] else 1.0
+      return min(min(top + 1.0, left + 1.0), diag + cost)
+
+    return par.wavefront(step, (len(a), len(b)), init_top=0.0, init_left=0.0, band=4)
+
+  def two_field_dp(a, b):
+    def step(top, left, diag, i, j):
+      m = 1.0 if a[i] == b[j] else -1.0
+      s0 = max(max(top[0] - 0.5, left[0] - 0.5), diag[0] + m)
+      s1 = max(s0, max(top[1], left[1]))
+      return (s0, s1)
+
+    return par.wavefront(step, (len(a), len(b)), init_top=(0.0, 0.0), init_left=(0.0, 0.0))
+
+  a = np.array([1, 2, 3, 2, 1, 4, 5, 2], dtype=np.int64)
+  b = np.array([1, 3, 2, 2, 4, 5, 2, 1], dtype=np.int64)
+
+  for fn in (edit_distance_banded, two_field_dp):
+    pre = _capture_pre_pipeline_ir(fn, a, b)
+    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, SSARecur)]
+    assert recurs and not recurs[0].is_1d_scan
+    # Causal offsets in SSA are negative
+    assert all(all(d <= 0 for d in off) and any(d < 0 for d in off) for off in recurs[0].offsets)
+    buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
+    # N-D SSARecur lowers back to IndexWavefront!
+    assert any(isinstance(s, ir.IndexWavefront) for s in ir.walk_stmts(buf_fn.body))
+    _assert_dual_parity(fn, a, b)
+
+
+def test_direct_1d_ssa_recur_lowers_to_verified_index_scan():
+  n = ir.Var("N", Int64)
+  x = SSAVal("x", TensorType(Float64, (n,)))
+  i = ir.Var("i", Int64)
+  prev = ir.Var("prev", Float64)
+  y = SSAVal("y", TensorType(Float64, (n,)))
+  recur = SSARecur(
+    shape=(n,),
+    indices=(i,),
+    offsets=((-1,),),
+    fields=(Float64,),
+    init_regions=(RecurInitRegion((ir.Const(0.0, Float64),)),),
+    step_body=[],
+    results=(y,),
+    predecessors=((prev,),),
+    next_vals=(
+      ops.prim("add", (ops.prim("mul", (prev, ir.Const(0.5, Float64)), Float64), TensorGet(x, (i,))), Float64),
+    ),
+  )
+  fn = SSAFunction(name="direct_1d_recur", params=[n, x], body=[recur], results=[y])
+  verify_ssa(fn)
+  ir_fn = verify_ir(bufferize_ssa_to_ir(fn))
+  assert any(isinstance(s, ir.IndexScan) for s in ir.walk_stmts(ir_fn.body))
+
+
+def test_dual_pipeline_expand_filter_and_algebraic_fusion():
+  def filter_compact(x):
+    return x[x > 2.5]
+
+  def reduce_of_filter(x):
+    return np.sum(x[x > 2.5])
+
+  def ragged_expand(x):
+    rag = par.flatmap(lambda v: int(v), lambda v, k: v * 10.0 + float(k), x)
+    return rag.values, rag.offsets
+
+  x = np.array([1.0, 3.0, 0.5, 4.0, 2.5, 6.0, -1.0, 5.0], dtype=np.float64)
+  counts = np.array([2, 0, 3, 1, 2], dtype=np.int64)
+
+  # 1. Boolean filter lifts to SSAExpand(is_filter=True)
+  pre_f = _capture_pre_pipeline_ir(filter_compact, x)
+  ssa_f = verify_ssa(lift_ir_to_ssa(pre_f))
+  exps = [s for s in walk_ssa_stmts(ssa_f.body) if isinstance(s, SSAExpand)]
+  assert exps and exps[0].is_filter
+  _assert_dual_parity(filter_compact, x)
+
+  # 2. Reduce(Expand(0/1, p)) -> Reduce(where=p) algebraic fusion!
+  pre_rf = _capture_pre_pipeline_ir(reduce_of_filter, x)
+  ssa_rf = verify_ssa(lift_ir_to_ssa(pre_rf))
+  assert any(isinstance(s, SSAExpand) and s.is_filter for s in walk_ssa_stmts(ssa_rf.body))
+  ssa_algebraic_simplify(ssa_rf)
+  verify_ssa(ssa_rf, "after filter-reduce fusion")
+  # SSAExpand MUST be fused away into SSAReduce(where=...)
+  assert not any(isinstance(s, SSAExpand) for s in walk_ssa_stmts(ssa_rf.body))
+  reds = [s for s in walk_ssa_stmts(ssa_rf.body) if isinstance(s, SSAReduce)]
+  assert len(reds) == 1 and reds[0].where is not None
+  buf_rf = verify_ir(bufferize_ssa_to_ir(ssa_rf))
+  assert not any(isinstance(s, ir.IndexFilter) for s in ir.walk_stmts(buf_rf.body))
+  _assert_dual_parity(reduce_of_filter, x)
+
+  # 3. 1-to-K ragged expansion preserves exact offsets, total, and flat values
+  pre_e = _capture_pre_pipeline_ir(ragged_expand, counts)
+  ssa_e = verify_ssa(lift_ir_to_ssa(pre_e))
+  exps_e = [s for s in walk_ssa_stmts(ssa_e.body) if isinstance(s, SSAExpand)]
+  assert exps_e and not exps_e[0].is_filter and exps_e[0].offsets_result is not None
+  verify_ir(bufferize_ssa_to_ir(ssa_e))
+  _assert_dual_parity(ragged_expand, counts)
+
+
+def test_dual_pipeline_scatter_folds_and_ordered_assign():
+  def sc_add(idx, vals):
+    return par.scatter_add(6, idx, vals)
+
+  def sc_max(idx, vals):
+    return par.scatter_reduce(6, idx, vals, op="max")
+
+  def sc_min(idx, vals):
+    return par.scatter_reduce(6, idx, vals, op="min")
+
+  def sc_mul(idx, vals):
+    return par.scatter_reduce(6, idx, vals, op="mul")
+
+  def sc_ordered_assign(idx, vals):
+    out = np.zeros(6, dtype=np.float64)
+    out[idx] = vals
+    return out
+
+  # Duplicate indices intentionally test commutative folds AND last-write-wins assign!
+  idx = np.array([2, 0, 2, 4, 0, 2, 5, 4], dtype=np.int64)
+  vals = np.array([1.5, 2.0, 7.5, -3.0, 9.0, -4.5, 11.0, 6.0], dtype=np.float64)
+
+  for fn in (sc_add, sc_max, sc_min, sc_mul):
+    pre = _capture_pre_pipeline_ir(fn, idx, vals)
+    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    assert any(isinstance(s, SSAScatter) for s in walk_ssa_stmts(ssa_fn.body))
+    verify_ir(bufferize_ssa_to_ir(ssa_fn))
+    _assert_dual_parity(fn, idx, vals)
+
+  # Ordered assign MUST lift to SSAScatter(ordered=True) and bufferize with parallel=False
+  pre_asgn = _capture_pre_pipeline_ir(sc_ordered_assign, idx, vals)
+  ssa_asgn = verify_ssa(lift_ir_to_ssa(pre_asgn))
+  scats = [s for s in walk_ssa_stmts(ssa_asgn.body) if isinstance(s, SSAScatter)]
+  assert len(scats) == 1 and scats[0].ordered is True and scats[0].updates[0].op == "assign"
+  buf_asgn = verify_ir(bufferize_ssa_to_ir(ssa_asgn))
+  ir_scats = [s for s in ir.walk_stmts(buf_asgn.body) if isinstance(s, ir.IndexScatter)]
+  assert len(ir_scats) == 1 and ir_scats[0].parallel is False
+
+  _assert_dual_parity(sc_ordered_assign, idx, vals)
+  # Check exact last-write-wins: idx 2 -> -4.5, idx 0 -> 9.0, idx 4 -> 6.0, idx 5 -> 11.0
+  got = par.jit(sc_ordered_assign, backend="multicore", ssa_ir=True)(idx, vals)
+  np.testing.assert_allclose(got, [9.0, 0.0, -4.5, 0.0, 6.0, 11.0])
+
+
+# ---------------------------------------------------------------------------
+# 3. Views Across Mutation & Copy-On-Write vs In-Place Reuse
+# ---------------------------------------------------------------------------
+
+
+def test_view_across_mutation_reanchored_and_inplace_reuse():
+  def f(x):
+    v = x[1:5]
+    a = np.sum(v)
+    x[2] = 99.0
+    b = np.sum(v)
+    return a + b
+
+  x0 = np.arange(8, dtype=np.float64)
+  pre = _capture_pre_pipeline_ir(f, x0.copy())
+  ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+  stmts = list(walk_ssa_stmts(ssa_fn.body))
+  views = [s for s in stmts if isinstance(s, SliceView)]
+  sets = [s for s in stmts if isinstance(s, SetItem)]
+  assert len(views) == 2
+  assert len(sets) == 1
+  # First view is rooted on pre-mutation x0; second view is re-anchored on post-mutation x1!
+  assert views[0].base is sets[0].base
+  assert views[1].base is sets[0].result
+
+  buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
+  stats = getattr(buf_fn, "_ssa_bufferize_stats", {})
+  assert stats["cow_allocs"] == 0
+  assert stats["inplace_reuses"] >= 1
+
+  # Numerical & visible-mutation parity across backends
+  _assert_dual_parity(f, x0, check_mutations=True)
+  # Expected: a = 1+2+3+4 = 10, b = 1+99+3+4 = 107 => 117.0
+  xc = x0.copy()
+  res = par.jit(f, backend="c", ssa_ir=True)(xc)
+  assert res == pytest.approx(117.0)
+  assert xc[2] == 99.0
+
+
+def test_bufferize_copy_on_write_when_prior_version_live():
+  """Escaped prior SSA version ``x0`` still live after ``x1 = SetItem(x0, 2, 99.0)``
+  MUST trigger copy-on-write so ``x0`` is never corrupted."""
+  n = ir.Const(6, Int64)
+  x0 = SSAVal("x0", TensorType(Float64, (n,)))
+  x1 = SSAVal("x1", TensorType(Float64, (n,)))
+  y = SSAVal("y", TensorType(Float64, (n,)))
+  i = ir.Var("i", Int64)
+  # Also keep a pre-mutation SliceView v0 live past x1!
+  v0 = SSAVal("v0", TensorType(Float64, (ir.Const(4, Int64),)))
+  ri = ir.Var("ri", Int64)
+  s_v0 = SSAVal("s_v0", Float64)
+  s_y = SSAVal("s_y", Float64)
+  ri2 = ir.Var("ri2", Int64)
+  out = SSAVal("out", Float64)
+
+  fn = SSAFunction(
+    name="cow_escaped_version",
+    params=[],
+    body=[
+      SSALiteralTensor(x0, fill_value=ir.Const(2.0, Float64)),
+      SliceView(v0, x0, (ir.Const(1, Int64),), (ir.Const(5, Int64),), (ops.ONE,), view_of=x0),
+      SetItem(x1, x0, (ir.Const(2, Int64),), ir.Const(99.0, Float64)),
+      # Read BOTH x0 (pre-mutation) and x1 (post-mutation)
+      SSAMap((n,), (i,), [], (y,), yields=(ops.prim("add", (TensorGet(x0, (i,)), TensorGet(x1, (i,))), Float64),)),
+      # Read pre-mutation view v0 after x1!
+      SSAReduce((ir.Const(4, Int64),), (ri,), (_make_add_fold(TensorGet(v0, (ri,))),), [], (s_v0,)),
+      SSAReduce((n,), (ri2,), (_make_add_fold(TensorGet(y, (ri2,))),), [], (s_y,)),
+      SSAConst(out, ops.prim("add", (s_v0, s_y), Float64)),
+    ],
+    results=[out],
+  )
+  verify_ssa(fn)
+  ir_fn = verify_ir(bufferize_ssa_to_ir(fn))
+  stats = getattr(ir_fn, "_ssa_bufferize_stats", {})
+  assert stats["cow_allocs"] == 1
+  assert stats["inplace_reuses"] == 0
+
+  # Compile & execute via C backend to prove x0/v0 was untouched!
+  # x0 = [2, 2, 2, 2, 2, 2], x1 = [2, 2, 99, 2, 2, 2]
+  # v0 = [2, 2, 2, 2] -> sum = 8.0
+  # y  = [4, 4, 101, 4, 4, 4] -> sum = 121.0
+  # out = 129.0
+  assert _compile_and_run_scalar_ir_fn(ir_fn) == pytest.approx(129.0)
+
+
+def test_bufferize_inplace_reuse_when_prior_version_dead():
+  """Dead prior SSA version ``x0`` after ``x1 = SetItem(x0, 2, 99.0)`` MUST reuse
+  ``x0``'s backing buffer in-place with zero extra ``ir.Alloc``."""
+  n = ir.Const(6, Int64)
+  x0 = SSAVal("x0", TensorType(Float64, (n,)))
+  x1 = SSAVal("x1", TensorType(Float64, (n,)))
+  ri = ir.Var("ri", Int64)
+  s_x1 = SSAVal("s_x1", Float64)
+
+  fn = SSAFunction(
+    name="inplace_dead_version",
+    params=[],
+    body=[
+      SSALiteralTensor(x0, fill_value=ir.Const(2.0, Float64)),
+      SetItem(x1, x0, (ir.Const(2, Int64),), ir.Const(99.0, Float64)),
+      SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(x1, (ri,))),), [], (s_x1,)),
+    ],
+    results=[s_x1],
+  )
+  verify_ssa(fn)
+  ir_fn = verify_ir(bufferize_ssa_to_ir(fn))
+  stats = getattr(ir_fn, "_ssa_bufferize_stats", {})
+  assert stats["cow_allocs"] == 0
+  assert stats["inplace_reuses"] == 1
+  allocs = [s for s in ir.walk_stmts(ir_fn.body) if isinstance(s, ir.Alloc)]
+  assert len(allocs) == 1
+
+  # Execute: sum([2, 2, 99, 2, 2, 2]) == 109.0
+  assert _compile_and_run_scalar_ir_fn(ir_fn) == pytest.approx(109.0)
+
+
+def test_bufferize_set_slice_cow_and_inplace():
+  """``SetSlice`` respects COW when base is live and in-place reuse when base is dead."""
+  n = ir.Const(6, Int64)
+  x0 = SSAVal("x0", TensorType(Float64, (n,)))
+  x1 = SSAVal("x1", TensorType(Float64, (n,)))
+  ri0, ri1 = ir.Var("i0", Int64), ir.Var("i1", Int64)
+  s0, s1 = SSAVal("s0", Float64), SSAVal("s1", Float64)
+  out = SSAVal("out", Float64)
+
+  fn_cow = SSAFunction(
+    name="set_slice_cow",
+    params=[],
+    body=[
+      SSALiteralTensor(x0, fill_value=ir.Const(1.0, Float64)),
+      SetSlice(x1, x0, (ir.Const(1, Int64),), (ir.Const(4, Int64),), (ops.ONE,), ir.Const(10.0, Float64)),
+      SSAReduce((n,), (ri0,), (_make_add_fold(TensorGet(x0, (ri0,))),), [], (s0,)),
+      SSAReduce((n,), (ri1,), (_make_add_fold(TensorGet(x1, (ri1,))),), [], (s1,)),
+      SSAConst(out, ops.prim("add", (s0, s1), Float64)),
+    ],
+    results=[out],
+  )
+  verify_ssa(fn_cow)
+  ir_cow = verify_ir(bufferize_ssa_to_ir(fn_cow))
+  assert ir_cow._ssa_bufferize_stats["cow_allocs"] == 1
+  # sum(x0)=6.0, sum(x1)=1+10+10+10+1+1=33.0 => 39.0
+  assert _compile_and_run_scalar_ir_fn(ir_cow) == pytest.approx(39.0)
+
+
+# ---------------------------------------------------------------------------
+# 4. Runtime Check Exception Parity, Options/Env Hook & Pipeline Signature
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_check_exception_parity():
+  def oob_index(x, k):
+    return x[k]
+
+  def bad_matmul(a, b):
+    return a @ b
+
+  x = np.arange(5, dtype=np.float64)
+  a = np.ones((3, 4), dtype=np.float64)
+  b = np.ones((5, 2), dtype=np.float64)
+
+  for fn, args, exc_cls in (
+    (oob_index, (x, 10), IndexError),
+    (bad_matmul, (a, b), ValueError),
+  ):
+    with pytest.raises(exc_cls):
+      par.jit(fn, backend="c", ssa_ir=False)(*args)
+    with pytest.raises(exc_cls):
+      par.jit(fn, backend="c", ssa_ir=True)(*args)
+
+
+def test_options_env_and_pipeline_signature():
+  # Default config.ssa_ir is False (unless explicitly set in caller's env)
+  sig = inspect.signature(pipeline.run)
+  assert list(sig.parameters) == ["fn", "options", "trace"]
+  assert sig.parameters["trace"].default is None
+
+  # par.options(ssa_ir=True) toggles cleanly and restores
+  prev = par.config.ssa_ir
+  with par.options(ssa_ir=True):
+    assert par.config.ssa_ir is True
+  assert par.config.ssa_ir is prev
+
+  # PARAKEET_SSA_IR=1 activates config.ssa_ir at import time
+  env = dict(os.environ, PARAKEET_SSA_IR="1")
+  out = subprocess.check_output(
+    [sys.executable, "-c", "import parakeet as par; print(par.config.ssa_ir)"],
+    env=env,
+    text=True,
+  ).strip()
+  assert out == "True"
+
+
+# ---------------------------------------------------------------------------
+# 5. CUDA Simulator Smoke Test with ssa_ir=True
+# ---------------------------------------------------------------------------
+
+
+@_SKIP_NON_POSIX
+def test_cuda_simulator_smoke_with_ssa_ir(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from parakeet.api import _backends
+  from parakeet.backends import cuda
+
+  cuda.CudaDevice._instance = None
+  _backends.pop("cuda", None)
+
+  def saxpy_and_sum(x, y):
+    z = x * np.float32(2.0) + y
+    return np.sum(z[z > np.float32(0.0)])
+
+  rng = np.random.default_rng(253)
+  x = rng.standard_normal(64).astype(np.float32)
+  y = rng.standard_normal(64).astype(np.float32)
+
+  with par.options(device_threshold=1, device_fallback="error", blas=False):
+    r_leg = par.jit(saxpy_and_sum, backend="cuda", ssa_ir=False)(x, y)
+    r_ssa = par.jit(saxpy_and_sum, backend="cuda", ssa_ir=True)(x, y)
+
+  ref = float(np.sum((x * np.float32(2.0) + y)[(x * np.float32(2.0) + y) > np.float32(0.0)]))
+  np.testing.assert_allclose(r_ssa, r_leg, rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(r_ssa, ref, rtol=1e-5, atol=1e-5)

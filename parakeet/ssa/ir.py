@@ -1,0 +1,967 @@
+"""5-Op Value-Level SSA IR for Parakeet (Wave 6A, `#253`).
+
+Separates **data-dependence topology** (5 value-level SSA primitives) from
+**algebraic combiners** (:class:`~parakeet.syntax.ir.Fold` + :class:`~parakeet.syntax.ir.Carry`)
+and **locality schedules** (:class:`IndexTileHint`):
+
+1. :class:`SSAMap` — 0-dependence N-D grid reading tensors via :class:`TensorGet`.
+2. :class:`SSAReduce` — N-D collapse parameterized by any ``Fold`` + ``Carry``.
+3. :class:`SSARecur` — causal N-D recurrence unifying ``IndexScan`` (1D, offset
+   ``((-1,),)``) and ``IndexWavefront`` (multi-field DP, boundaries, diagonal band).
+4. :class:`SSAExpand` — two-pass lock-free 1-to-K ragged expansion (with
+   ``is_filter=True`` for 0/1 boolean compaction).
+5. :class:`SSAScatter` — indexed accumulation parameterized by a ``Fold`` op,
+   with mandatory ``ordered=True`` for ``op="assign"`` updates.
+
+Views and mutations are functional SSA value updates (:class:`SliceView`,
+:class:`SetItem`, :class:`SetSlice`) lowered to minimal in-place / copy-on-write
+buffers during late :mod:`parakeet.ssa.bufferize`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+from ..errors import SourceLocation
+from ..ndtypes import BufType, Int64, ScalarType
+from ..syntax import ir
+
+# ---------------------------------------------------------------------------
+# Helpers for normalizing integer dimensions / coordinates
+# ---------------------------------------------------------------------------
+
+
+def _as_dim_expr(d: ir.Expr | int) -> ir.Expr:
+  if isinstance(d, int) and not isinstance(d, bool):
+    return ir.Const(d, Int64)
+  return d  # type: ignore[return-value]
+
+
+def _as_dim_tuple(dims: tuple[ir.Expr | int, ...] | list[ir.Expr | int]) -> tuple[ir.Expr, ...]:
+  return tuple(_as_dim_expr(d) for d in dims)
+
+
+# ---------------------------------------------------------------------------
+# Types & SSA Values
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class TensorType:
+  """Value-level N-D tensor type: element dtype plus symbolic/constant shape."""
+
+  dtype: ScalarType
+  shape: tuple[ir.Expr, ...]
+
+  def __init__(self, dtype: ScalarType, shape: tuple[ir.Expr | int, ...] | list[ir.Expr | int]) -> None:
+    if not isinstance(dtype, ScalarType):
+      raise TypeError(f"TensorType dtype must be a ScalarType, got {type(dtype).__name__}")
+    object.__setattr__(self, "dtype", dtype.strong)
+    object.__setattr__(self, "shape", _as_dim_tuple(shape))
+
+  @property
+  def ndim(self) -> int:
+    return len(self.shape)
+
+  @property
+  def rank(self) -> int:
+    return len(self.shape)
+
+  @property
+  def elt(self) -> ScalarType:
+    return self.dtype
+
+  def same_type(self, other: object) -> bool:
+    if not isinstance(other, TensorType):
+      return False
+    if self.dtype is not other.dtype or len(self.shape) != len(other.shape):
+      return False
+    return all(ir.same(a, b) for a, b in zip(self.shape, other.shape))
+
+  def __repr__(self) -> str:
+    dims = ", ".join(fmt_ssa_expr(d) for d in self.shape)
+    return f"tensor[{self.dtype}, ({dims})]"
+
+
+SSAType = ScalarType | TensorType | BufType
+
+
+class SSAVal(ir.Expr):
+  """Single-assignment SSA value (scalar or value-level tensor).
+
+  Subclasses :class:`~parakeet.syntax.ir.Expr` so scalar SSA values can be used
+  directly inside scalar arithmetic trees (:class:`~parakeet.syntax.ir.Prim`,
+  :class:`~parakeet.syntax.ir.Cast`, etc.). Identity and hashing follow unique
+  ``uid`` (matching :class:`~parakeet.syntax.ir.Var`).
+  """
+
+  __slots__ = ("name", "ty", "uid")
+  _counter = 0
+
+  def __init__(self, name: str, ty: SSAType) -> None:
+    SSAVal._counter += 1
+    self.uid = SSAVal._counter
+    self.name = name
+    self.ty = ty
+    self.type = ty  # type: ignore[assignment]
+
+  @property
+  def is_tensor(self) -> bool:
+    return isinstance(self.ty, TensorType)
+
+  @property
+  def is_scalar(self) -> bool:
+    return isinstance(self.ty, ScalarType)
+
+  @property
+  def dtype(self) -> ScalarType:
+    if isinstance(self.ty, TensorType):
+      return self.ty.dtype
+    if isinstance(self.ty, BufType):
+      return self.ty.elt
+    return self.ty
+
+  def __hash__(self) -> int:
+    return hash(self.uid)
+
+  def __eq__(self, other: object) -> bool:
+    return self is other
+
+  def __repr__(self) -> str:
+    return f"%{self.name}_{self.uid}"
+
+
+# ---------------------------------------------------------------------------
+# Value-level tensor indexing expression
+# ---------------------------------------------------------------------------
+
+
+class TensorGet(ir.Expr):
+  """Pure value-level N-D element read ``tensor[c0, ..., ck]``."""
+
+  __slots__ = ("tensor", "coords")
+
+  def __init__(self, tensor: SSAVal, coords: tuple[ir.Expr | int, ...] | list[ir.Expr | int]) -> None:
+    self.tensor = tensor
+    self.coords = _as_dim_tuple(coords)
+    self.type = tensor.dtype
+
+  def __repr__(self) -> str:
+    cs = ", ".join(fmt_ssa_expr(c) for c in self.coords)
+    return f"{self.tensor!r}[{cs}]"
+
+
+# ---------------------------------------------------------------------------
+# Schedule Annotation (post-AD, pre-bufferize)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class IndexTileHint:
+  """Post-AD locality schedule hint attached to an SSA op without altering value semantics."""
+
+  tile_shape: tuple[ir.Expr | int | None, ...]
+  stages: tuple[str, ...] = ()
+  monoidal_tile: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# SSA Statements
+# ---------------------------------------------------------------------------
+
+
+class SSAStmt:
+  __slots__ = ()
+
+
+# ---- The 5 Core Value-Level SSA Ops ---------------------------------------
+
+
+@dataclass(eq=False)
+class SSAMap(SSAStmt):
+  """Op 1: 0-dependence N-D grid reading tensors purely via :class:`TensorGet`."""
+
+  shape: tuple[ir.Expr, ...]
+  indices: tuple[ir.Var, ...]
+  body: list[SSAStmt]
+  results: tuple[SSAVal, ...]
+  yields: tuple[ir.Expr, ...] = ()
+  ordered: bool = False
+  parallel: bool = True
+  schedule_hint: IndexTileHint | None = None
+  loc: SourceLocation | None = None
+
+  def __post_init__(self) -> None:
+    self.shape = _as_dim_tuple(self.shape)
+    self.indices = tuple(self.indices)
+    self.results = tuple(self.results)
+    self.yields = tuple(self.yields)
+
+
+@dataclass(eq=False)
+class SSAReduce(SSAStmt):
+  """Op 2: N-D collapse parameterized by :class:`~parakeet.syntax.ir.Fold` + :class:`~parakeet.syntax.ir.Carry`."""
+
+  shape: tuple[ir.Expr, ...]
+  indices: tuple[ir.Var, ...]
+  folds: tuple[ir.Fold, ...]
+  body: list[SSAStmt]
+  results: tuple[SSAVal, ...]
+  where: ir.Expr | None = None
+  pre: list[SSAStmt] = field(default_factory=list)
+  parallel: bool = False
+  schedule_hint: IndexTileHint | None = None
+  loc: SourceLocation | None = None
+
+  def __post_init__(self) -> None:
+    self.shape = _as_dim_tuple(self.shape)
+    self.indices = tuple(self.indices)
+    self.folds = tuple(self.folds)
+    self.results = tuple(self.results)
+
+
+@dataclass(eq=False)
+class RecurInitRegion:
+  """Explicit boundary initialization region for one causal offset of :class:`SSARecur`."""
+
+  values: tuple[ir.Expr, ...]
+  body: list[SSAStmt] = field(default_factory=list)
+
+  def __post_init__(self) -> None:
+    self.values = tuple(self.values)
+
+
+@dataclass(eq=False)
+class SSARecur(SSAStmt):
+  """Op 3: Causal N-D recurrence unifying ``IndexScan`` (1D) and ``IndexWavefront`` (N-D).
+
+  ``offsets`` are strictly causal negative displacement vectors (e.g. ``((-1,),)``
+  for 1D scan, ``((-1, 0), (0, -1), (-1, -1))`` for 2D wavefront DP).
+  When ``len(shape) == 1`` and ``offsets == ((-1,),)``, lowers to ``IndexScan``
+  (enabling 3-stage parallel chunk scans via ``tile_scan.py``); otherwise lowers
+  to ``IndexWavefront`` (enabling hyperplane-blocked rolling wavefronts).
+  """
+
+  shape: tuple[ir.Expr, ...]
+  indices: tuple[ir.Var, ...]
+  offsets: tuple[tuple[int, ...], ...]
+  fields: tuple[ScalarType, ...]
+  init_regions: tuple[RecurInitRegion, ...]
+  step_body: list[SSAStmt]
+  results: tuple[SSAVal, ...]
+  band: ir.Expr | None = None
+  predecessors: tuple[tuple[ir.Var, ...], ...] = ()
+  next_vals: tuple[ir.Expr, ...] = ()
+  initial: tuple[ir.Expr, ...] = ()
+  normal: tuple[int, ...] | None = None
+  scan_fold: ir.Fold | None = None
+  scan_emit: list[SSAStmt] = field(default_factory=list)
+  legacy_edges: bool = False
+  track_max: bool = False
+  max_results: tuple[SSAVal, SSAVal, SSAVal] | None = None
+  parallel: bool = False
+  schedule_hint: IndexTileHint | None = None
+  loc: SourceLocation | None = None
+
+  def __post_init__(self) -> None:
+    self.shape = _as_dim_tuple(self.shape)
+    self.indices = tuple(self.indices)
+    self.offsets = tuple(tuple(int(d) for d in off) for off in self.offsets)
+    self.fields = tuple(f.strong for f in self.fields)
+    self.init_regions = tuple(self.init_regions)
+    self.results = tuple(self.results)
+    self.predecessors = tuple(tuple(p) for p in self.predecessors)
+    self.next_vals = tuple(self.next_vals)
+    self.initial = tuple(self.initial)
+    if self.normal is not None:
+      self.normal = tuple(int(n) for n in self.normal)
+
+  @property
+  def is_1d_scan(self) -> bool:
+    return len(self.shape) == 1 and self.offsets == ((-1,),)
+
+
+@dataclass(eq=False)
+class SSAExpand(SSAStmt):
+  """Op 4: Two-pass lock-free 1-to-K ragged expansion (with 0/1 filter specialization)."""
+
+  shape: tuple[ir.Expr, ...]
+  indices: tuple[ir.Var, ...]
+  count_body: list[SSAStmt]
+  emit_body: list[SSAStmt]
+  flat_result: SSAVal | tuple[SSAVal, ...]
+  offsets_result: SSAVal | None
+  total_result: SSAVal
+  count_expr: ir.Expr | None = None
+  emit_index: ir.Var | None = None
+  emit_exprs: tuple[ir.Expr, ...] = ()
+  is_filter: bool = False
+  keep_expr: ir.Expr | None = None
+  parallel: bool = True
+  schedule_hint: IndexTileHint | None = None
+  loc: SourceLocation | None = None
+
+  def __post_init__(self) -> None:
+    self.shape = _as_dim_tuple(self.shape)
+    self.indices = tuple(self.indices)
+    self.emit_exprs = tuple(self.emit_exprs)
+
+  @property
+  def flat_results(self) -> tuple[SSAVal, ...]:
+    if isinstance(self.flat_result, SSAVal):
+      return (self.flat_result,)
+    return tuple(self.flat_result)
+
+
+VALID_SCATTER_OPS = frozenset({"add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "assign"})
+
+
+@dataclass(eq=False)
+class SSAScatterUpdate:
+  """One destination update inside :class:`SSAScatter`."""
+
+  value: ir.Expr
+  op: str
+  fold: ir.Fold | None = None
+
+
+@dataclass(eq=False)
+class SSAScatter(SSAStmt):
+  """Op 5: Indexed accumulation producing a new SSA tensor version.
+
+  Associative/commutative ops (``add``/``min``/``max``/``mul``/``bit*``/custom
+  ``Fold``) may parallelize. Explicit ``op="assign"`` MUST set ``ordered=True``
+  and is never reordered as a commutative fold when duplicate destinations are
+  possible.
+  """
+
+  shape: tuple[ir.Expr, ...]
+  indices: tuple[ir.Var, ...]
+  updates: tuple[SSAScatterUpdate, ...]
+  dests: tuple[ir.Expr, ...]
+  init_tensor: SSAVal | tuple[SSAVal, ...]
+  result: SSAVal | tuple[SSAVal, ...]
+  where: ir.Expr | None = None
+  ordered: bool = False
+  body: list[SSAStmt] = field(default_factory=list)
+  dest_size: ir.Expr | None = None
+  parallel: bool = True
+  schedule_hint: IndexTileHint | None = None
+  loc: SourceLocation | None = None
+
+  def __post_init__(self) -> None:
+    self.shape = _as_dim_tuple(self.shape)
+    self.indices = tuple(self.indices)
+    self.updates = tuple(self.updates)
+    self.dests = _as_dim_tuple(self.dests)
+
+  @property
+  def init_tensors(self) -> tuple[SSAVal, ...]:
+    if isinstance(self.init_tensor, SSAVal):
+      return (self.init_tensor,)
+    return tuple(self.init_tensor)
+
+  @property
+  def result_tensors(self) -> tuple[SSAVal, ...]:
+    if isinstance(self.result, SSAVal):
+      return (self.result,)
+    return tuple(self.result)
+
+
+CORE_SSA_OPS = (SSAMap, SSAReduce, SSARecur, SSAExpand, SSAScatter)
+
+
+# ---- Explicit SSA Value / View / Functional Mutation / Bridge Ops ---------
+
+
+@dataclass(eq=False)
+class SliceView(SSAStmt):
+  """Strided sub-tensor view tracking explicit ``view_of`` lineage."""
+
+  result: SSAVal
+  base: SSAVal
+  starts: tuple[ir.Expr, ...]
+  stops: tuple[ir.Expr, ...]
+  steps: tuple[ir.Expr, ...]
+  view_of: SSAVal | None = None
+
+  def __post_init__(self) -> None:
+    self.starts = _as_dim_tuple(self.starts)
+    self.stops = _as_dim_tuple(self.stops)
+    self.steps = _as_dim_tuple(self.steps)
+    if self.view_of is None:
+      self.view_of = self.base
+
+
+@dataclass(eq=False)
+class SetItem(SSAStmt):
+  """Functional SSA single-element update ``result = base[coords := value]``."""
+
+  result: SSAVal
+  base: SSAVal
+  coords: tuple[ir.Expr, ...]
+  value: ir.Expr
+
+  def __post_init__(self) -> None:
+    self.coords = _as_dim_tuple(self.coords)
+
+
+@dataclass(eq=False)
+class SetSlice(SSAStmt):
+  """Functional SSA slice update ``result = base[starts:stops:steps := value]``."""
+
+  result: SSAVal
+  base: SSAVal
+  starts: tuple[ir.Expr, ...]
+  stops: tuple[ir.Expr, ...]
+  steps: tuple[ir.Expr, ...]
+  value: SSAVal | ir.Expr
+
+  def __post_init__(self) -> None:
+    self.starts = _as_dim_tuple(self.starts)
+    self.stops = _as_dim_tuple(self.stops)
+    self.steps = _as_dim_tuple(self.steps)
+
+
+@dataclass(eq=False)
+class SSALiteralTensor(SSAStmt):
+  """Create a fresh SSA tensor (uninitialized, zeroed, or filled with a constant)."""
+
+  result: SSAVal
+  fill_value: ir.Expr | None = None
+  zero: bool = False
+  stack: bool = False
+  backing_buf: ir.Var | None = None
+
+
+@dataclass(eq=False)
+class SSAConst(SSAStmt):
+  """Define a scalar SSA value from a pure scalar expression."""
+
+  result: SSAVal
+  value: ir.Expr
+  ir_var: ir.Var | None = None
+
+
+@dataclass(eq=False)
+class SSABridgeFromBuf(SSAStmt):
+  """Import a concrete ``ir.Var`` buffer into a typed value-level SSA tensor."""
+
+  result: SSAVal
+  buf: ir.Var
+  offset: ir.Expr = field(default_factory=lambda: ir.Const(0, Int64))
+  strides: tuple[ir.Expr, ...] | None = None
+  writable: bool = False
+
+
+@dataclass(eq=False)
+class SSABridgeToBuf(SSAStmt):
+  """Export a value-level SSA tensor back into a concrete ``ir.Var`` buffer."""
+
+  tensor: SSAVal
+  buf: ir.Var
+  offset: ir.Expr | None = None
+  strides: tuple[ir.Expr, ...] | None = None
+  define_buf: bool = False
+
+
+# ---- Explicit Control Flow & Interop Ops ----------------------------------
+
+
+@dataclass(eq=False)
+class SSAPhi:
+  """SSA merge node at the exit of an :class:`SSAIf`."""
+
+  result: SSAVal
+  then_val: SSAVal | ir.Expr
+  else_val: SSAVal | ir.Expr
+
+
+@dataclass(eq=False)
+class SSAIf(SSAStmt):
+  cond: ir.Expr
+  then: list[SSAStmt]
+  orelse: list[SSAStmt]
+  phis: tuple[SSAPhi, ...] = ()
+
+  def __post_init__(self) -> None:
+    self.phis = tuple(self.phis)
+
+
+@dataclass(eq=False)
+class SSAForRange(SSAStmt):
+  var: ir.Var
+  start: ir.Expr
+  stop: ir.Expr
+  step: ir.Expr
+  body: list[SSAStmt]
+  simd: bool = False
+  reduction: tuple | None = None
+  scope: ir.Scope | None = None
+
+
+@dataclass(eq=False)
+class SSAWhile(SSAStmt):
+  body: list[SSAStmt]
+  scope: ir.Scope | None = None
+
+
+@dataclass(eq=False)
+class SSACheck(SSAStmt):
+  cond: ir.Expr
+  err: ir.ErrorInfo
+  args: tuple[ir.Expr, ...] = ()
+
+
+@dataclass(eq=False)
+class SSACallSub(SSAStmt):
+  sub_idx: int
+  args: tuple[ir.Expr, ...]
+  outs: tuple[SSAVal, ...]
+  slot_base: int = -1
+  ir_outs: tuple[ir.Var, ...] = ()
+
+
+@dataclass(eq=False)
+class SSALegacyStmt(SSAStmt):
+  """Opaque fallback wrapper for legacy ``ir.Stmt`` nodes not lifted into 5-op SSA."""
+
+  stmt: ir.Stmt
+
+
+# ---------------------------------------------------------------------------
+# Function Container
+# ---------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class SSAFunction:
+  """Top-level value-level SSA function container."""
+
+  name: str
+  params: list[SSAVal | ir.Var | ir.ArrayParam]
+  body: list[SSAStmt]
+  results: list[SSAVal | ir.Expr | ir.ArrayResult]
+  # Preserved metadata for lossless ir.Function round-tripping:
+  ir_params: list[ir.Var | ir.ArrayParam] = field(default_factory=list)
+  ir_results: list[ir.Expr | ir.ArrayResult] = field(default_factory=list)
+  param_tensors: dict[int, SSAVal] = field(default_factory=dict)  # ArrayParam.buf.uid -> initial SSAVal
+  loc: SourceLocation | None = None
+  dim_facts: dict[int, tuple] = field(default_factory=dict)
+  dim_samples: dict[int, int] = field(default_factory=dict)
+  order_guards: list = field(default_factory=list)
+  dim_guards: set[tuple] = field(default_factory=set)
+  subfunctions: list[ir.Function] = field(default_factory=list)
+  # Mapping of SSAVal.uid -> concrete ir.Var when lifted from an existing ir.Function
+  val_to_ir_var: dict[int, ir.Var] = field(default_factory=dict)
+  # Set of ir.Var.uid for buffers that were mutated or allocated in legacy statements
+  legacy_bufs: set[int] = field(default_factory=set)
+
+
+# ---------------------------------------------------------------------------
+# Traversal, Substitution, and Algebraic Combiner Classification
+# ---------------------------------------------------------------------------
+
+
+def ssa_expr_children(e: ir.Expr) -> tuple[ir.Expr, ...]:
+  if isinstance(e, TensorGet):
+    return (e.tensor, *e.coords)
+  if isinstance(e, SSAVal):
+    return ()
+  return ir.children(e)
+
+
+def walk_ssa_expr(e: ir.Expr) -> Iterator[ir.Expr]:
+  stack = [e]
+  while stack:
+    cur = stack.pop()
+    yield cur
+    stack.extend(ssa_expr_children(cur))
+
+
+def subst_ssa_expr(
+  e: ir.Expr,
+  var_map: dict[int, ir.Expr] | None = None,
+  ssa_map: dict[int, ir.Expr] | None = None,
+) -> ir.Expr:
+  """Substitute ``ir.Var`` (via ``var_map``) and ``SSAVal`` (via ``ssa_map``) in an SSA expression."""
+  vm = var_map or {}
+  sm = ssa_map or {}
+  if isinstance(e, SSAVal):
+    return sm.get(e.uid, e)
+  if isinstance(e, ir.Var):
+    return vm.get(e.uid, e)
+  if isinstance(e, (ir.Const, ir.Null)):
+    return e
+  if isinstance(e, TensorGet):
+    nt = sm.get(e.tensor.uid, e.tensor)
+    nc = tuple(subst_ssa_expr(c, vm, sm) for c in e.coords)
+    if nt is e.tensor and all(x is y for x, y in zip(nc, e.coords)):
+      return e
+    assert isinstance(nt, SSAVal), f"TensorGet base must remain SSAVal, got {type(nt).__name__}"
+    return TensorGet(nt, nc)
+  if isinstance(e, ir.Prim):
+    args = tuple(subst_ssa_expr(a, vm, sm) for a in e.args)
+    return e if all(x is y for x, y in zip(args, e.args)) else ir.Prim(e.op, args, e.type)
+  if isinstance(e, ir.Cast):
+    arg = subst_ssa_expr(e.arg, vm, sm)
+    return e if arg is e.arg else ir.Cast(arg, e.type)
+  if isinstance(e, ir.Load):
+    buf = subst_ssa_expr(e.buf, vm, sm)
+    idx = subst_ssa_expr(e.index, vm, sm)
+    return e if buf is e.buf and idx is e.index else ir.Load(buf, idx)  # type: ignore[arg-type]
+  if isinstance(e, ir.RtCall):
+    args = tuple(subst_ssa_expr(a, vm, sm) for a in e.args)
+    return e if all(x is y for x, y in zip(args, e.args)) else ir.RtCall(e.name, args, e.type, e.pure)
+  return e
+
+
+def ssa_sub_blocks(s: SSAStmt) -> tuple[list[SSAStmt], ...]:
+  if isinstance(s, SSAMap):
+    return (s.body,)
+  if isinstance(s, SSAReduce):
+    return (s.pre, s.body)
+  if isinstance(s, SSARecur):
+    return (*(r.body for r in s.init_regions), s.step_body, s.scan_emit)
+  if isinstance(s, SSAExpand):
+    return (s.count_body, s.emit_body)
+  if isinstance(s, SSAScatter):
+    return (s.body,)
+  if isinstance(s, SSAIf):
+    return (s.then, s.orelse)
+  if isinstance(s, (SSAForRange, SSAWhile)):
+    return (s.body,)
+  return ()
+
+
+def walk_ssa_stmts(block: list[SSAStmt]) -> Iterator[SSAStmt]:
+  for s in block:
+    yield s
+    for b in ssa_sub_blocks(s):
+      yield from walk_ssa_stmts(b)
+
+
+def ssa_stmt_defs(s: SSAStmt) -> tuple[SSAVal, ...]:
+  """SSA values defined directly by ``s``."""
+  if isinstance(s, (SSAMap, SSAReduce)):
+    return s.results
+  if isinstance(s, SSARecur):
+    if s.max_results is not None:
+      return (*s.results, *s.max_results)
+    return s.results
+  if isinstance(s, SSAExpand):
+    out: list[SSAVal] = [*s.flat_results, s.total_result]
+    if s.offsets_result is not None:
+      out.append(s.offsets_result)
+    return tuple(out)
+  if isinstance(s, SSAScatter):
+    return s.result_tensors
+  if isinstance(s, (SliceView, SetItem, SetSlice, SSALiteralTensor, SSAConst, SSABridgeFromBuf)):
+    return (s.result,)
+  if isinstance(s, SSAIf):
+    return tuple(p.result for p in s.phis)
+  if isinstance(s, SSACallSub):
+    return s.outs
+  return ()
+
+
+def ssa_stmt_reads(s: SSAStmt) -> tuple[ir.Expr, ...]:
+  """Expressions directly referenced by ``s`` (excluding nested SSA blocks)."""
+  if isinstance(s, SSAMap):
+    return (*s.shape, *s.yields)
+  if isinstance(s, SSAReduce):
+    out: list[ir.Expr] = [*s.shape]
+    if s.where is not None:
+      out.append(s.where)
+    for f in s.folds:
+      out.append(f.value)
+      out.append(f.combined)
+      if f.init is not None:
+        out.append(f.init)
+      for c in f.carries:
+        out.append(c.value)
+        out.append(c.combined)
+        if c.init is not None:
+          out.append(c.init)
+    return tuple(out)
+  if isinstance(s, SSARecur):
+    out = [*s.shape]
+    if s.band is not None:
+      out.append(s.band)
+    for r in s.init_regions:
+      out.extend(r.values)
+    out.extend(s.initial)
+    out.extend(s.next_vals)
+    if s.scan_fold is not None:
+      f = s.scan_fold
+      out.extend((f.value, f.combined))
+      if f.init is not None:
+        out.append(f.init)
+      for c in f.carries:
+        out.extend((c.value, c.combined))
+        if c.init is not None:
+          out.append(c.init)
+    return tuple(out)
+  if isinstance(s, SSAExpand):
+    out = [*s.shape, *s.emit_exprs]
+    if s.count_expr is not None:
+      out.append(s.count_expr)
+    if s.keep_expr is not None:
+      out.append(s.keep_expr)
+    return tuple(out)
+  if isinstance(s, SSAScatter):
+    out = [*s.shape, *s.dests, *s.init_tensors]
+    if s.dest_size is not None:
+      out.append(s.dest_size)
+    if s.where is not None:
+      out.append(s.where)
+    for u in s.updates:
+      out.append(u.value)
+    return tuple(out)
+  if isinstance(s, SliceView):
+    return (s.base, *s.starts, *s.stops, *s.steps)
+  if isinstance(s, SetItem):
+    return (s.base, *s.coords, s.value)
+  if isinstance(s, SetSlice):
+    return (s.base, *s.starts, *s.stops, *s.steps, s.value)
+  if isinstance(s, SSALiteralTensor):
+    out = list(s.result.ty.shape) if isinstance(s.result.ty, TensorType) else []
+    if s.fill_value is not None:
+      out.append(s.fill_value)
+    return tuple(out)
+  if isinstance(s, SSAConst):
+    return (s.value,)
+  if isinstance(s, SSABridgeFromBuf):
+    out = [s.buf, s.offset]
+    if s.strides is not None:
+      out.extend(s.strides)
+    return tuple(out)
+  if isinstance(s, SSABridgeToBuf):
+    out = [s.tensor, s.buf]
+    if s.offset is not None:
+      out.append(s.offset)
+    if s.strides is not None:
+      out.extend(s.strides)
+    return tuple(out)
+  if isinstance(s, SSAIf):
+    out = [s.cond]
+    for p in s.phis:
+      out.extend((p.then_val, p.else_val))
+    return tuple(out)
+  if isinstance(s, SSAForRange):
+    return (s.start, s.stop, s.step)
+  if isinstance(s, SSACheck):
+    return (s.cond, *s.args)
+  if isinstance(s, SSACallSub):
+    return s.args
+  if isinstance(s, SSALegacyStmt):
+    return ir.stmt_exprs(s.stmt)
+  return ()
+
+
+def classify_fold_laws(fold: ir.Fold):
+  """Classify algebraic properties of a ``Fold`` combiner using ``analyze_combiner_ir``."""
+  from ..transforms.algebraic_properties import analyze_combiner_ir
+
+  left = [fold.a, *(c.a for c in fold.carries)]
+  right = [fold.b, *(c.b for c in fold.carries)]
+  outs = [fold.combined, *(c.combined for c in fold.carries)]
+  return analyze_combiner_ir(fold.combine, left, right, outs)
+
+
+# ---------------------------------------------------------------------------
+# Pretty Printer
+# ---------------------------------------------------------------------------
+
+
+def fmt_ssa_expr(e: ir.Expr) -> str:
+  if isinstance(e, SSAVal):
+    return repr(e)
+  if isinstance(e, TensorGet):
+    cs = ", ".join(fmt_ssa_expr(c) for c in e.coords)
+    return f"{e.tensor!r}[{cs}]"
+  if isinstance(e, ir.Const):
+    return repr(e.value)
+  if isinstance(e, ir.Var):
+    return e.name
+  if isinstance(e, ir.Prim):
+    return f"{e.op}({', '.join(fmt_ssa_expr(a) for a in e.args)})"
+  if isinstance(e, ir.Cast):
+    return f"{e.type.name}({fmt_ssa_expr(e.arg)})"
+  if isinstance(e, ir.Load):
+    return f"{e.buf.name}[{fmt_ssa_expr(e.index)}]"
+  if isinstance(e, ir.RtCall):
+    return f"@{e.name}({', '.join(fmt_ssa_expr(a) for a in e.args)})"
+  if isinstance(e, ir.Null):
+    return "NULL"
+  return repr(e)
+
+
+def fmt_ssa_block(block: list[SSAStmt], indent: int = 1) -> list[str]:
+  pad = "    " * indent
+  out: list[str] = []
+  for s in block:
+    if isinstance(s, SSAMap):
+      lhs = ", ".join(f"{r!r}: {r.ty}" for r in s.results)
+      idx = ", ".join(v.name for v in s.indices)
+      shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
+      hint = f"  # tile={s.schedule_hint.tile_shape}" if s.schedule_hint is not None else ""
+      out.append(f"{pad}{lhs} = ssa.map ({idx}) over ({shp}):{hint}")
+      out.extend(fmt_ssa_block(s.body, indent + 1))
+      y = ", ".join(fmt_ssa_expr(e) for e in s.yields)
+      out.append(f"{pad}    yield ({y})")
+    elif isinstance(s, SSAReduce):
+      lhs = ", ".join(f"{r!r}: {r.ty}" for r in s.results)
+      idx = ", ".join(v.name for v in s.indices)
+      shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
+      w = "" if s.where is None else f" where {fmt_ssa_expr(s.where)}"
+      out.append(f"{pad}{lhs} = ssa.reduce ({idx}) over ({shp}){w}:")
+      out.extend(fmt_ssa_block(s.pre, indent + 1))
+      out.extend(fmt_ssa_block(s.body, indent + 1))
+      for f in s.folds:
+        op_name = f.op or "custom"
+        out.append(f"{pad}    fold[{op_name}]({fmt_ssa_expr(f.value)})")
+    elif isinstance(s, SSARecur):
+      lhs = ", ".join(f"{r!r}: {r.ty}" for r in s.results)
+      idx = ", ".join(v.name for v in s.indices)
+      shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
+      b = "" if s.band is None else f", band={fmt_ssa_expr(s.band)}"
+      out.append(f"{pad}{lhs} = ssa.recur ({idx}) over ({shp}{b}) offsets={s.offsets}:")
+      out.extend(fmt_ssa_block(s.step_body, indent + 1))
+      if s.next_vals:
+        nv = ", ".join(fmt_ssa_expr(e) for e in s.next_vals)
+        out.append(f"{pad}    step -> ({nv})")
+    elif isinstance(s, SSAExpand):
+      flats = ", ".join(repr(r) for r in s.flat_results)
+      off = repr(s.offsets_result) if s.offsets_result is not None else "_"
+      tag = "ssa.expand[filter]" if s.is_filter else "ssa.expand"
+      idx = ", ".join(v.name for v in s.indices)
+      shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
+      out.append(f"{pad}({flats}), {off}, {s.total_result!r} = {tag} ({idx}) over ({shp}):")
+      out.extend(fmt_ssa_block(s.count_body, indent + 1))
+      out.extend(fmt_ssa_block(s.emit_body, indent + 1))
+    elif isinstance(s, SSAScatter):
+      lhs = ", ".join(repr(r) for r in s.result_tensors)
+      ops_s = ",".join(u.op for u in s.updates)
+      ord_s = " ordered" if s.ordered else ""
+      idx = ", ".join(v.name for v in s.indices)
+      shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
+      out.append(f"{pad}{lhs} = ssa.scatter[{ops_s}]{ord_s} ({idx}) over ({shp}):")
+      out.extend(fmt_ssa_block(s.body, indent + 1))
+      dst = ", ".join(fmt_ssa_expr(d) for d in s.dests)
+      vals = ", ".join(fmt_ssa_expr(u.value) for u in s.updates)
+      out.append(f"{pad}    dest=({dst}) <= ({vals})")
+    elif isinstance(s, SliceView):
+      sl = ", ".join(
+        f"{fmt_ssa_expr(a)}:{fmt_ssa_expr(b)}:{fmt_ssa_expr(c)}" for a, b, c in zip(s.starts, s.stops, s.steps)
+      )
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = slice_view({s.base!r}[{sl}], view_of={s.view_of!r})")
+    elif isinstance(s, SetItem):
+      cs = ", ".join(fmt_ssa_expr(c) for c in s.coords)
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = set_item({s.base!r}, ({cs}), {fmt_ssa_expr(s.value)})")
+    elif isinstance(s, SetSlice):
+      sl = ", ".join(
+        f"{fmt_ssa_expr(a)}:{fmt_ssa_expr(b)}:{fmt_ssa_expr(c)}" for a, b, c in zip(s.starts, s.stops, s.steps)
+      )
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = set_slice({s.base!r}[{sl}], {fmt_ssa_expr(s.value)})")
+    elif isinstance(s, SSALiteralTensor):
+      extra = "zeroed" if s.zero else (f"fill={fmt_ssa_expr(s.fill_value)}" if s.fill_value is not None else "empty")
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = literal_tensor({extra})")
+    elif isinstance(s, SSAConst):
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = {fmt_ssa_expr(s.value)}")
+    elif isinstance(s, SSABridgeFromBuf):
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = from_buf({s.buf.name}, off={fmt_ssa_expr(s.offset)})")
+    elif isinstance(s, SSABridgeToBuf):
+      out.append(f"{pad}to_buf({s.tensor!r} -> {s.buf.name})")
+    elif isinstance(s, SSACheck):
+      out.append(f"{pad}check {fmt_ssa_expr(s.cond)}  # else {s.err.exc}: {s.err.fmt}")
+    elif isinstance(s, SSAIf):
+      out.append(f"{pad}if {fmt_ssa_expr(s.cond)}:")
+      out.extend(fmt_ssa_block(s.then, indent + 1) or [f"{pad}    pass"])
+      if s.orelse:
+        out.append(f"{pad}else:")
+        out.extend(fmt_ssa_block(s.orelse, indent + 1))
+    elif isinstance(s, SSAForRange):
+      out.append(
+        f"{pad}for {s.var.name} in range({fmt_ssa_expr(s.start)}, {fmt_ssa_expr(s.stop)}, {fmt_ssa_expr(s.step)}):"
+      )
+      out.extend(fmt_ssa_block(s.body, indent + 1) or [f"{pad}    pass"])
+    elif isinstance(s, SSAWhile):
+      out.append(f"{pad}while True:")
+      out.extend(fmt_ssa_block(s.body, indent + 1) or [f"{pad}    pass"])
+    elif isinstance(s, SSACallSub):
+      lhs = ", ".join(repr(o) for o in s.outs)
+      rhs = ", ".join(fmt_ssa_expr(a) for a in s.args)
+      out.append(f"{pad}{lhs} = call_sub[{s.sub_idx}]({rhs})" if lhs else f"{pad}call_sub[{s.sub_idx}]({rhs})")
+    elif isinstance(s, SSALegacyStmt):
+      out.extend(ir.fmt_block([s.stmt], indent))
+    else:  # pragma: no cover
+      out.append(f"{pad}{s!r}")
+  return out
+
+
+def fmt_ssa_function(fn: SSAFunction) -> str:
+  params: list[str] = []
+  for p in fn.params:
+    if isinstance(p, SSAVal):
+      params.append(f"{p!r}: {p.ty}")
+    elif isinstance(p, ir.ArrayParam):
+      params.append(f"{p.buf.name}: array[{p.buf.type.elt}, {len(p.shape)}d]")
+    else:
+      params.append(f"{p.name}: {p.type}")
+  lines = [f"ssa def {fn.name}({', '.join(params)}):"]
+  lines.extend(fmt_ssa_block(fn.body))
+  res = []
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult):
+      res.append(f"array({fmt_ssa_expr(r.buf)}, shape=({', '.join(fmt_ssa_expr(d) for d in r.shape)}))")
+    else:
+      res.append(fmt_ssa_expr(r))
+  lines.append(f"    return {', '.join(res) if res else 'None'}")
+  return "\n".join(lines)
+
+
+__all__ = [
+  "CORE_SSA_OPS",
+  "VALID_SCATTER_OPS",
+  "IndexTileHint",
+  "RecurInitRegion",
+  "SSABridgeFromBuf",
+  "SSABridgeToBuf",
+  "SSACallSub",
+  "SSACheck",
+  "SSAConst",
+  "SSAExpand",
+  "SSAForRange",
+  "SSAFunction",
+  "SSAIf",
+  "SSALegacyStmt",
+  "SSALiteralTensor",
+  "SSAMap",
+  "SSAPhi",
+  "SSARecur",
+  "SSAReduce",
+  "SSAScatter",
+  "SSAScatterUpdate",
+  "SSAStmt",
+  "SSAType",
+  "SSAVal",
+  "SSAWhile",
+  "SetItem",
+  "SetSlice",
+  "SliceView",
+  "TensorGet",
+  "TensorType",
+  "classify_fold_laws",
+  "fmt_ssa_block",
+  "fmt_ssa_expr",
+  "fmt_ssa_function",
+  "ssa_expr_children",
+  "ssa_stmt_defs",
+  "ssa_stmt_reads",
+  "ssa_sub_blocks",
+  "subst_ssa_expr",
+  "walk_ssa_expr",
+  "walk_ssa_stmts",
+]

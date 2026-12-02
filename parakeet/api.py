@@ -784,6 +784,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     bounds_check: bool | None = None,
     fusion: bool | None = None,
     tiling: bool | None = None,
+    ssa_ir: bool | None = None,
     jvp=None,
     vjp=None,
   ):
@@ -800,6 +801,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     self.bounds_check = bounds_check
     self.fusion = fusion
     self.tiling = tiling
+    self.ssa_ir = ssa_ir
     if jvp is not None:
       from .lib.adverbs import register_custom_jvp
 
@@ -868,6 +870,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       skip=tuple(sorted(config.skip_transforms)),
       shape_specialization=config.shape_specialization,
       fast_math=config.fast_math,
+      ssa_ir=config.ssa_ir if self.ssa_ir is None else self.ssa_ir,
     )
 
   def _build_options(self, backend: Backend) -> Options:
