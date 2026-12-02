@@ -100,16 +100,47 @@ def _slice_safe(stmts: list[ir.Stmt]) -> bool:
   return True
 
 
+def _compute_last_use(fn: ir.Function) -> dict[int, int]:
+  """Single O(N) pass mapping each variable uid to the largest top-level statement index that reads it.
+
+  Variables referenced in ``fn.results`` receive index ``len(fn.body)``.
+  """
+  last_use: dict[int, int] = {}
+  for idx, top_stmt in enumerate(fn.body):
+    for s in ir.walk_stmts([top_stmt]):
+      if isinstance(s, ir.Release):
+        last_use[s.var.uid] = idx
+      for e in ir.stmt_exprs(s):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var):
+            last_use[x.uid] = idx
+  n = len(fn.body)
+  for r in fn.results:
+    if isinstance(r, ir.Expr):
+      for x in ir.walk_expr(r):
+        if isinstance(x, ir.Var):
+          last_use[x.uid] = n
+    elif isinstance(r, ir.ArrayResult):
+      for e in (r.buf, r.offset, *r.shape, *r.strides):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var):
+            last_use[x.uid] = n
+  return last_use
+
+
 def _slice_live_io(
   fn: ir.Function,
   start: int,
   end: int,
   fn_owned: set[int],
+  last_use: dict[int, int] | None = None,
 ) -> tuple[list[ir.Var], list[ir.Var], set[int], dict[int, ir.Var]] | None:
-  """Compute ``(escaping_vars, local_owned_vars, defined_uids, var_by_uid)`` for ``fn.body[start:end]``."""
+  """Compute ``(escaping_vars, local_owned_vars, defined_uids, var_by_uid)`` for ``fn.body[start:end]`` in O(slice_len)."""
   stmts = fn.body[start:end]
   if not _slice_safe(stmts):
     return None
+  if last_use is None:
+    last_use = _compute_last_use(fn)
 
   # Collect every variable defined anywhere in the slice
   defined_order: list[ir.Var] = []
@@ -139,29 +170,14 @@ def _slice_live_io(
             top_def_uids.add(sub.var.uid)
             top_defs.append(sub.var)
 
-  # Find all var uids read after ``end`` (in trailing statements or fn.results)
-  used_after: set[int] = set()
-  for s in ir.walk_stmts(fn.body[end:]):
-    if isinstance(s, ir.Release):
-      used_after.add(s.var.uid)
-    for e in ir.stmt_exprs(s):
-      for x in ir.walk_expr(e):
-        if isinstance(x, ir.Var):
-          used_after.add(x.uid)
-  for r in fn.results:
-    if isinstance(r, ir.Expr):
-      for x in ir.walk_expr(r):
-        if isinstance(x, ir.Var):
-          used_after.add(x.uid)
-    elif isinstance(r, ir.ArrayResult):
-      for e in (r.buf, r.offset, *r.shape, *r.strides):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var):
-            used_after.add(x.uid)
+  # O(slice_len) live-out query using precomputed last_use table
+  # Reject if any variable defined strictly inside a nested operator is read after ``end``
+  if any(u not in top_def_uids and last_use.get(u, -1) >= end for u in defined_by_uid):
+    return None
 
   # Transitive closure over BufType aliases: if an alias escapes, its source buffer must not be freed inside sub!
   escaping_uids: set[int] = set()
-  work = [v.uid for v in top_defs if v.uid in used_after]
+  work = [v.uid for v in top_defs if last_use.get(v.uid, -1) >= end]
   while work:
     u = work.pop()
     if u in escaping_uids:
@@ -170,10 +186,6 @@ def _slice_live_io(
     for src_u in buf_aliases.get(u, ()):
       if src_u in top_def_uids and src_u not in escaping_uids:
         work.append(src_u)
-
-  # Reject if any variable defined strictly inside a nested operator somehow appears in used_after
-  if any(u in defined_by_uid and u not in top_def_uids for u in used_after):
-    return None
 
   escaping = [v for v in top_defs if v.uid in escaping_uids]
   # Owned buffers created inside the slice that do NOT escape move to sub_fn.scope.owned
@@ -360,12 +372,20 @@ def _canonical_slice(
             tuple(ekey(d) for d in s.shape),
             tuple(vkey(v) for v in s.coords),
             s.offsets,
+            tuple(tuple(vkey(v) for v in group) for group in s.predecessors),
+            tuple(tuple(ekey(e) for e in group) for group in s.boundaries),
+            tuple(ekey(v) for v in s.initial),
             s.normal,
+            s.legacy_edges,
             None if s.band is None else ekey(s.band),
+            s.track_max,
+            None if s.max_val is None else vkey(s.max_val),
+            None if s.best_i is None else vkey(s.best_i),
+            None if s.best_j is None else vkey(s.best_j),
             bkey(s.body),
             tuple(vkey(r) for r in s.results),
             tuple(ekey(v) for v in s.next_vals),
-            tuple(ekey(v) for v in s.initial),
+            tuple(vkey(v) for v in s.scope.owned),
           )
         )
       else:
@@ -498,10 +518,11 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
       break
 
     fn_owned = {v.uid for v in fn.scope.owned}
+    last_use = _compute_last_use(fn)
     groups: dict[tuple, list[tuple[int, int, list[ir.Var], list[ir.Var], list[ir.Var]]]] = defaultdict(list)
 
     for start, end in spans:
-      io = _slice_live_io(fn, start, end, fn_owned)
+      io = _slice_live_io(fn, start, end, fn_owned, last_use)
       if io is None:
         continue
       escaping, local_owned, defined_uids, _ = io

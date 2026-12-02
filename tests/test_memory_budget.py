@@ -90,3 +90,32 @@ def test_vram_budget_unstreamable_raises_diagnostic_memory_error():
   with par.options(vram_budget_bytes=64 * 1024):
     with pytest.raises(MemoryError, match=r"vram_budget_bytes=.*Largest live buffers"):
       gram(X)
+
+
+def test_vram_budget_rejects_extent_dependent_map_and_streams_tuple_maps():
+  x = np.arange(128, dtype=np.int64)  # 1024 bytes
+
+  @par.jit
+  def add_len(a):
+    return a + a.shape[0]
+
+  @par.jit
+  def add_coord(a):
+    return a + np.arange(a.shape[0], dtype=np.int64)
+
+  @par.jit
+  def tuple_map(a):
+    return a + 1, a + 2
+
+  # Must NOT silently observe chunk length instead of full 128
+  with par.options(vram_budget_bytes=256):
+    with pytest.raises(MemoryError, match=r"full leading extent or global row index"):
+      add_len(x)
+    with pytest.raises(MemoryError, match=r"full leading extent or global row index"):
+      add_coord(x)
+
+  # Maps returning tuples must reassemble each array leaf separately along axis 0
+  with par.options(vram_budget_bytes=512):
+    got_a, got_b = tuple_map(x)
+  np.testing.assert_array_equal(got_a, x + 1)
+  np.testing.assert_array_equal(got_b, x + 2)
