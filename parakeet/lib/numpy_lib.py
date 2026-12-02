@@ -8,7 +8,7 @@ from .. import prims
 from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
 from ..ndtypes import Bool, Float32, Float64, Int64, ScalarType, UInt64, WeakBool, join, weak_of_kind
 from ..syntax import ops
-from ..syntax.ir import Assign, Const, Expr, If, IndexScatter, RtCall, ScatterUpdate, Scope, Store, Var
+from ..syntax.ir import Assign, Const, Expr, If, IndexScatter, ScatterUpdate, Scope, Store, Var
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul, isub
 from ..syntax.values import (
   CHEAP_COST,
@@ -1873,99 +1873,58 @@ def _rows(el, a: ArrayVal, label: str = "rows") -> ArrayVal:
   return el.materialize(a, label)
 
 
-def _blas_matrix(el, x: ArrayVal, row: bool):
-  """``x`` as a BLAS operand: (array, leading dimension, transposed?).  A
-  vector is one row or one column; anything whose layout is not rows or
-  columns at a fixed positive distance is copied."""
-  if x.buf is None or not (x.contig or x.inj):
-    x = el.materialize(x, "blas")
-  if x.rank == 1:
-    (s,) = x.strides
-    unit = isinstance(s, Const) and s.value == 1
-    if not unit and not (el.is_nonneg(s) and x.inj):
-      x = el.materialize(x, "blas")
-      unit = True
-    # one row: k values next to each other, or the transpose of a column
-    return (x, x.shape[0], False) if (row and unit) else (x, x.strides[0], row)
+def _is_blas_strided(el, x: ArrayVal) -> bool:
+  """True when concrete 2D ``x`` has unit-stride rows or columns suitable for
+  direct BLAS dispatch in backend lowering without an eager transpose copy."""
+  if x.buf is None or x.rank != 2 or not (x.contig or x.inj):
+    return False
   s0, s1 = x.strides
   if isinstance(s1, Const) and s1.value == 1 and el.is_nonneg(s0):
-    return x, s0, False
+    return True
   if isinstance(s0, Const) and s0.value == 1 and el.is_nonneg(s1):
-    return x, s1, True
-  x = el.materialize(x, "blas")
-  return x, x.strides[0], False
-
-
-def _gemm(el, a: ArrayVal, b: ArrayVal) -> ArrayVal:
-  """``a @ b`` by the BLAS matrix product."""
-  m = ONE if a.rank == 1 else a.shape[0]
-  n = ONE if b.rank == 1 else b.shape[1]
-  k = b.shape[0]
-  shape = (() if a.rank == 1 else (m,)) + (() if b.rank == 1 else (n,))
-  a, lda, ta = _blas_matrix(el, a, row=True)
-  b, ldb, tb = _blas_matrix(el, b, row=False)
-  out = el.alloc_array(a.elt, shape, label="out")
-  flag = lambda t: Const(int(t), I)  # noqa: E731
-  args = (
-    flag(a.elt.name == "float64"),
-    out.buf,
-    out.offset,
-    a.buf,
-    a.offset,
-    lda,
-    flag(ta),
-    b.buf,
-    b.offset,
-    ldb,
-    flag(tb),
-    m,
-    n,
-    k,
-  )
-  el.tmp(RtCall("gemm", args, I), "blas")
-  el.record_store(out)
-  return out
+    return True
+  return False
 
 
 def matmul_plain(el, a: ArrayVal, b: ArrayVal, what: str = "matmul"):
-  """The product of two arrays of rank 1 or 2 whose inner dimensions agree."""
+  """The product of two arrays of rank 1 or 2 whose inner dimensions agree.
+
+  Always lowers to pure ``IndexMap(IndexReduce)`` so middle-end passes
+  (fusion, reassociation, algebraic pushdown/GVE, shared factors, monoidal
+  tiling) see every contraction uniformly; CPU BLAS dispatch happens at
+  backend lowering in :mod:`parakeet.transforms.lowering`.
+  """
   if a.rank == 1 and b.rank == 1:
     return _dot1(el, a, b)
-  if el.options.blas and el.par_depth == 0 and a.elt is b.elt and a.elt.name in ("float32", "float64"):
-    jvp = el.jvp
-    if jvp is not None and not jvp.muted and (jvp.has_tangent(el, a) or jvp.has_tangent(el, b)):
-      da = jvp.tangent_array(el, a)
-      db = jvp.tangent_array(el, b)
-      with jvp.computing(el):
-        out = _gemm(el, a, b)
-        dout = None
-        if da is not None:
-          dout = _gemm(el, da, b)
-        if db is not None:
-          term = _gemm(el, a, db)
-          dout = term if dout is None else el.apply_ufunc(UF["add"], [dout, term])
-      if dout is not None:
-        jvp.bind_array(el, out, dout)
-      return out
-    return _gemm(el, a, b)
   if a.rank == 1:
     # a @ b is b.T @ a: the rows of b.T are what gets multiplied with a
     a, b = el.transpose(b), a
   target = getattr(el.options, "target", None)
   gpu_native = target is not None and target.is_gpu and (target.supports_float64 or a.elt.name != "float64")
-  if not gpu_native:
+  cpu_blas = bool(
+    el.options.blas
+    and el.par_depth == 0
+    and not (target is not None and target.is_gpu)
+    and a.elt is b.elt
+    and a.elt.name in ("float32", "float64")
+  )
+  if not gpu_native and not (cpu_blas and _is_blas_strided(el, a)):
     a = _rows(el, a)
   el.consume(a)
   if b.rank == 1:
     b = el.as_concrete(b) if b.buf is None and b.cost > 2 else b
     el.consume(b)
     return build_map(el, (a.shape[0],), lambda idx: _dot1(el, el.axis_view(a, 0, idx[0], True), b), what)
-  # On CPU, make columns of b contiguous as rows (bt) so the inner SIMD dot product
-  # walks both operands with stride 1.  On GPU, SharedTilePlan loads tiles cooperatively
-  # into SRAM with coalesced indexing directly from b (no transpose copy kernel needed!).
+  # On CPU without BLAS, make columns of b contiguous as rows (bt) so the inner SIMD dot product
+  # walks both operands with stride 1.  On GPU (SharedTilePlan) and CPU BLAS (backend GEMM lowering),
+  # direct row/column-major operands are consumed without an eager transpose copy kernel.
   bt_view = el.transpose(b)
   if gpu_native and b.buf is not None:
     bt = bt_view
+  elif cpu_blas and b.buf is not None and _is_blas_strided(el, b):
+    bt = bt_view
+  elif cpu_blas and b.buf is None and b.cost > 2:
+    bt = el.transpose(el.as_concrete(b))
   else:
     bt = el.materialize(bt_view, "bt") if b.buf is None and b.cost > 2 else _rows(el, bt_view, "bt")
   el.consume(bt)

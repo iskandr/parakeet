@@ -8,7 +8,9 @@ backends print.
 
 from __future__ import annotations
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Int64
+from dataclasses import dataclass
+
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Int64, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
@@ -1660,15 +1662,1098 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# CPU BLAS GEMM backend lowering
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _BlasCtx:
+  enabled: bool
+  binfo: object  # BufferInfo
+  facts: object  # IndexFacts
+  in_parallel: bool = False
+
+  def parallel_child(self) -> _BlasCtx:
+    if self.in_parallel:
+      return self
+    return _BlasCtx(self.enabled, self.binfo, self.facts, in_parallel=True)
+
+
+@dataclass(slots=True)
+class _GemmSpec:
+  out_shape: tuple[Expr, ...]
+  out_index: tuple[Var, ...]
+  batch_shape: tuple[Expr, ...]
+  m_dim: Expr
+  n_dim: Expr
+  k_dim: Expr
+  elt: ScalarType
+  a_buf: Var
+  a_base: Expr
+  a_batch_strides: tuple[Expr, ...]
+  lda: Expr
+  ta: int
+  b_buf: Var
+  b_base: Expr
+  b_batch_strides: tuple[Expr, ...]
+  ldb: Expr
+  tb: int
+  guard: Expr | None
+  fold_result: Var
+  before: list
+  after: list
+  pure_out: tuple[Var, Expr, tuple[Expr, ...]] | None
+  loc: object
+  parallel: bool
+
+
+def _cpu_blas_enabled(fn: ir.Function | None, target, blas: bool | None) -> bool:
+  if target is not None and target.is_gpu:
+    return False
+  if blas is not None:
+    if not blas:
+      return False
+  else:
+    fn_blas = getattr(fn, "_blas_enabled", None) if fn is not None else None
+    if fn_blas is not None:
+      if not fn_blas:
+        return False
+    else:
+      from ..config import config
+
+      if not config.blas:
+        return False
+  from ..backends import blas as _blas
+
+  return _blas.available()
+
+
+def _resolve_local(e: Expr, local_defs: dict[int, Expr], budget: int = 16) -> Expr:
+  while budget > 0 and isinstance(e, Var) and e.uid in local_defs:
+    e = local_defs[e.uid]
+    budget -= 1
+  return e
+
+
+def _inline_index_expr(e: Expr, defs: dict[int, Expr], inner_uids: set[int], budget: int = 24) -> Expr | None:
+  if isinstance(e, Const):
+    return e if e.type == I else None
+  if isinstance(e, Var):
+    if e.uid in inner_uids and e.uid in defs:
+      if budget <= 0:
+        return None
+      return _inline_index_expr(defs[e.uid], defs, inner_uids, budget - 1)
+    return e if e.type == I else None
+  if isinstance(e, ir.Cast):
+    if e.type != I or e.arg.type != I:
+      return None
+    return _inline_index_expr(e.arg, defs, inner_uids, budget - 1)
+  if isinstance(e, ir.Prim):
+    if e.type != I or e.op not in ("add", "sub", "mul", "neg"):
+      return None
+    args = [_inline_index_expr(a, defs, inner_uids, budget - 1) for a in e.args]
+    if any(a is None for a in args):
+      return None
+    return ops.prim(e.op, tuple(args), I)  # type: ignore[arg-type]
+  return None
+
+
+def _expr_uses_uids(e: Expr, uids: set[int]) -> bool:
+  return any(isinstance(x, Var) and x.uid in uids for x in ir.walk_expr(e))
+
+
+def _decompose_affine_index(
+  idx: Expr,
+  axes: tuple[Var, ...],
+  facts,
+  inner_uids: set[int],
+) -> tuple[Expr, tuple[Expr, ...]] | None:
+  """Decompose index-width affine expression ``idx`` into ``(base, strides)`` over ``axes``."""
+  inlined = _inline_index_expr(idx, facts.defs, inner_uids)
+  if inlined is None:
+    return None
+  for x in ir.walk_expr(inlined):
+    if isinstance(x, Var):
+      facts.note_var(x)
+  for v in axes:
+    facts.note_var(v)
+  strides: list[Expr] = []
+  for v in axes:
+    sv = facts.stride_of(inlined, v)
+    if sv is None:
+      return None
+    sv = facts.lift_outside(sv, inner_uids)
+    if sv is None or _expr_uses_uids(sv, inner_uids):
+      return None
+    strides.append(sv)
+  base = Cloner({v.uid: ZERO for v in axes}).expr(inlined)
+  base = facts.lift_outside(base, inner_uids)
+  if base is None or _expr_uses_uids(base, inner_uids):
+    return None
+  # Simplify base by evaluating constant-zero arithmetic if possible via affine check
+  recon: Expr = base
+  for v, sv in zip(axes, strides, strict=True):
+    if not (isinstance(sv, Const) and sv.value == 0):
+      recon = iadd(recon, v if (isinstance(sv, Const) and sv.value == 1) else imul(v, sv))
+  if not facts.same_expr(inlined, recon):
+    return None
+  if facts.same_expr(base, ZERO):
+    base = ZERO
+  return base, tuple(strides)
+
+
+def _leading_dim_guard(rows: Expr, cols: Expr, ld: Expr, facts) -> tuple[bool, Expr | None]:
+  """Verify leading dimension ``ld`` satisfies BLAS precondition ``rows <= 1 or ld >= max(cols, 1)``.
+
+  Returns ``(possible, runtime_guard)`` where ``runtime_guard is None`` means statically proven.
+  """
+  if facts.same_expr(rows, ONE) or facts.same_expr(ld, cols):
+    return True, None
+  if isinstance(ld, Const):
+    lv = int(ld.value)
+    if lv <= 0:
+      if isinstance(rows, Const) and int(rows.value) > 1:
+        return False, None
+      return True, cmp("le", rows, ONE)
+    if isinstance(cols, Const):
+      cv = int(cols.value)
+      if lv >= max(cv, 1):
+        return True, None
+      if isinstance(rows, Const) and int(rows.value) > 1:
+        return False, None
+      return True, cmp("le", rows, ONE)
+    return True, ops.lor(cmp("le", rows, ONE), cmp("ge", ld, cols))
+  return True, ops.lor(cmp("le", rows, ONE), ops.land(cmp("ge", ld, cols), cmp("ge", ld, ONE)))
+
+
+def _is_pure_epilogue_stmt(s: ir.Stmt) -> bool:
+  if isinstance(s, (Assign, Store, ir.Check, ir.Comment)):
+    return not any(
+      isinstance(x, RtCall) and not x.pure for e in ir.stmt_exprs(s) for x in ir.walk_expr(e)
+    )
+  if isinstance(s, If):
+    if any(isinstance(x, RtCall) and not x.pure for x in ir.walk_expr(s.cond)):
+      return False
+    return all(_is_pure_epilogue_stmt(t) for t in s.then) and all(_is_pure_epilogue_stmt(t) for t in s.orelse)
+  return False
+
+
+def _match_gemm_from_parts(
+  out_shape: tuple[Expr, ...],
+  out_index: tuple[Var, ...],
+  k_dim: Expr,
+  k_var: Var,
+  before: list,
+  red_body: list,
+  fold_value: Expr,
+  fold_result: Var,
+  elt: ScalarType,
+  after: list,
+  loc: object,
+  parallel: bool,
+  blas_ctx: _BlasCtx,
+) -> _GemmSpec | None:
+  """Match a dense float32/float64 ``(+, *)`` contraction (1D matvec, 2D GEMM,
+  or batched 3D+ GEMM) with optional pure epilogue for CPU BLAS dispatch."""
+  if elt.name not in ("float32", "float64") or not out_shape:
+    return None
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in (*before, *red_body)):
+    return None
+  if any(isinstance(x, RtCall) and not x.pure for t in (*before, *red_body) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e)):
+    return None
+  if not after or not all(_is_pure_epilogue_stmt(t) for t in after):
+    return None
+
+  local_defs: dict[int, Expr] = {}
+  for t in (*before, *red_body):
+    if isinstance(t, Assign):
+      local_defs[t.var.uid] = t.value
+
+  val = _resolve_local(fold_value, local_defs)
+  if not (isinstance(val, ir.Prim) and val.op == "mul" and len(val.args) == 2):
+    return None
+  lhs = _resolve_local(val.args[0], local_defs)
+  rhs = _resolve_local(val.args[1], local_defs)
+  if not (isinstance(lhs, Load) and isinstance(rhs, Load)):
+    return None
+  if lhs.buf.type.elt is not elt or rhs.buf.type.elt is not elt:
+    return None
+
+  binfo = blas_ctx.binfo
+  sf = blas_ctx.facts.fork()
+  for t in (*before, *red_body):
+    sf.record_stmt(t)
+
+  inner_uids = {v.uid for v in (*out_index, k_var)} | set(local_defs)
+  rank = len(out_shape)
+
+  if rank == 1:
+    # 1D matvec: out[i] = sum_k A[i, k] * v[k] (covers both A @ v and v @ B)
+    i_var = out_index[0]
+    m_dim = out_shape[0]
+    n_dim = ONE
+    batch_shape: tuple[Expr, ...] = ()
+    axes = (i_var, k_var)
+    d1 = _decompose_affine_index(lhs.index, axes, sf, inner_uids)
+    d2 = _decompose_affine_index(rhs.index, axes, sf, inner_uids)
+    if d1 is None or d2 is None:
+      return None
+    (base1, (si1, sk1)), (base2, (si2, sk2)) = d1, d2
+    i1_zero = sf.same_expr(si1, ZERO)
+    i2_zero = sf.same_expr(si2, ZERO)
+    if i1_zero and not i2_zero:
+      a_load, a_base, sa_i, sa_k = rhs, base2, si2, sk2
+      b_load, b_base, sb_k = lhs, base1, sk1
+    elif i2_zero and not i1_zero:
+      a_load, a_base, sa_i, sa_k = lhs, base1, si1, sk1
+      b_load, b_base, sb_k = rhs, base2, sk2
+    else:
+      return None
+
+    # A(m, k)
+    if sf.same_expr(sa_k, ONE):
+      ta, lda, a_rows, a_cols = 0, sa_i, m_dim, k_dim
+    elif sf.same_expr(sa_i, ONE):
+      ta, lda, a_rows, a_cols = 1, sa_k, k_dim, m_dim
+    elif sf.same_expr(k_dim, ONE):
+      ta, lda, a_rows, a_cols = 0, sa_i, m_dim, ONE
+    elif sf.same_expr(m_dim, ONE):
+      ta, lda, a_rows, a_cols = 1, sa_k, k_dim, ONE
+    else:
+      return None
+    # v(k) as B(k, 1) with tb=0, ldb=sb_k
+    tb, ldb, b_rows, b_cols = 0, sb_k, k_dim, ONE
+    a_batch_strides: tuple[Expr, ...] = ()
+    b_batch_strides: tuple[Expr, ...] = ()
+  else:
+    # 2D or batched 3D+ GEMM: out[*batch, i, j] = sum_k A[*batch, i, k] * B[*batch, k, j]
+    batch_shape = out_shape[:-2]
+    m_dim, n_dim = out_shape[-2], out_shape[-1]
+    batch_vars = out_index[:-2]
+    i_var, j_var = out_index[-2], out_index[-1]
+    axes = (*batch_vars, i_var, j_var, k_var)
+    d1 = _decompose_affine_index(lhs.index, axes, sf, inner_uids)
+    d2 = _decompose_affine_index(rhs.index, axes, sf, inner_uids)
+    if d1 is None or d2 is None:
+      return None
+    (base1, s1), (base2, s2) = d1, d2
+    nb = len(batch_vars)
+    b1, si1, sj1, sk1 = s1[:nb], s1[nb], s1[nb + 1], s1[nb + 2]
+    b2, si2, sj2, sk2 = s2[:nb], s2[nb], s2[nb + 1], s2[nb + 2]
+    # Pick A (independent of j) and B (independent of i)
+    if sf.same_expr(sj1, ZERO) and sf.same_expr(si2, ZERO):
+      a_load, a_base, a_batch_strides, sa_i, sa_k = lhs, base1, b1, si1, sk1
+      b_load, b_base, b_batch_strides, sb_k, sb_j = rhs, base2, b2, sk2, sj2
+    elif sf.same_expr(si1, ZERO) and sf.same_expr(sj2, ZERO):
+      a_load, a_base, a_batch_strides, sa_i, sa_k = rhs, base2, b2, si2, sk2
+      b_load, b_base, b_batch_strides, sb_k, sb_j = lhs, base1, b1, sk1, sj1
+    else:
+      return None
+
+    # A(m, k)
+    if sf.same_expr(sa_k, ONE):
+      ta, lda, a_rows, a_cols = 0, sa_i, m_dim, k_dim
+    elif sf.same_expr(sa_i, ONE):
+      ta, lda, a_rows, a_cols = 1, sa_k, k_dim, m_dim
+    elif sf.same_expr(k_dim, ONE):
+      ta, lda, a_rows, a_cols = 0, sa_i, m_dim, ONE
+    elif sf.same_expr(m_dim, ONE):
+      ta, lda, a_rows, a_cols = 1, sa_k, k_dim, ONE
+    else:
+      return None
+
+    # B(k, n)
+    if sf.same_expr(sb_j, ONE):
+      tb, ldb, b_rows, b_cols = 0, sb_k, k_dim, n_dim
+    elif sf.same_expr(sb_k, ONE):
+      tb, ldb, b_rows, b_cols = 1, sb_j, n_dim, k_dim
+    elif sf.same_expr(n_dim, ONE):
+      tb, ldb, b_rows, b_cols = 0, sb_k, k_dim, ONE
+    elif sf.same_expr(k_dim, ONE):
+      tb, ldb, b_rows, b_cols = 1, sb_j, n_dim, ONE
+    else:
+      return None
+
+  ok_a, guard_a = _leading_dim_guard(a_rows, a_cols, lda, sf)
+  if not ok_a:
+    return None
+  ok_b, guard_b = _leading_dim_guard(b_rows, b_cols, ldb, sf)
+  if not ok_b:
+    return None
+  guard: Expr | None = None
+  if guard_a is not None and guard_b is not None:
+    guard = ops.land(guard_a, guard_b)
+  elif guard_a is not None:
+    guard = guard_a
+  elif guard_b is not None:
+    guard = guard_b
+
+  # Check aliasing: stores in `after` must not alias A or B
+  stores_all = [st for st in ir.walk_stmts(after) if isinstance(st, Store)]
+  if not stores_all:
+    return None
+  written_uids = {st.buf.uid for st in stores_all}
+  if binfo.may_alias(written_uids, {a_load.buf.uid, b_load.buf.uid}):
+    return None
+
+  # Check if `after` is a pure direct store of `fold_result` into row-major output
+  pure_out: tuple[Var, Expr, tuple[Expr, ...]] | None = None
+  if all(isinstance(t, (Assign, Store, ir.Comment)) for t in after) and len(stores_all) == 1:
+    st = stores_all[0]
+    after_defs = dict(local_defs)
+    for t in after:
+      if isinstance(t, Assign):
+        after_defs[t.var.uid] = t.value
+    if (
+      st.atomic is None
+      and st.buf.type.elt is elt
+      and _resolve_local(st.value, after_defs) is fold_result
+    ):
+      af = sf.fork()
+      for t in after:
+        if isinstance(t, Assign):
+          af.record_stmt(t)
+      after_inner = inner_uids | set(after_defs)
+      dc = _decompose_affine_index(st.index, out_index, af, after_inner)
+      if dc is not None:
+        c_base, c_strides = dc
+        if rank == 1:
+          if af.same_expr(c_strides[0], ONE):
+            pure_out = (st.buf, c_base, ())
+        else:
+          c_ok = af.same_expr(c_strides[-1], ONE) and (
+            af.same_expr(m_dim, ONE) or af.same_expr(c_strides[-2], n_dim)
+          )
+          if c_ok and (
+            not batch_shape
+            or af.same_expr(st.index, iadd(c_base, row_major_index(out_index, out_shape)))
+          ):
+            pure_out = (st.buf, c_base, c_strides[:-2])
+
+  return _GemmSpec(
+    out_shape=out_shape,
+    out_index=out_index,
+    batch_shape=batch_shape,
+    m_dim=m_dim,
+    n_dim=n_dim,
+    k_dim=k_dim,
+    elt=elt,
+    a_buf=a_load.buf,
+    a_base=a_base,
+    a_batch_strides=a_batch_strides,
+    lda=lda,
+    ta=ta,
+    b_buf=b_load.buf,
+    b_base=b_base,
+    b_batch_strides=b_batch_strides,
+    ldb=ldb,
+    tb=tb,
+    guard=guard,
+    fold_result=fold_result,
+    before=before,
+    after=after,
+    pure_out=pure_out,
+    loc=loc,
+    parallel=parallel,
+  )
+
+
+def _match_gemm_index_map(s: ir.IndexMap, blas_ctx: _BlasCtx) -> _GemmSpec | None:
+  if s.ordered or s.scope.owned or s.warp_reduce is not None or s.column_reduce is not None:
+    return None
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  reds = [i for i, t in enumerate(body) if isinstance(t, ir.IndexReduce)]
+  if len(reds) != 1:
+    return None
+  r_pos = reds[0]
+  red = body[r_pos]
+  assert isinstance(red, ir.IndexReduce)
+  if red.where is not None or red.pre or red.scope.owned or len(red.shape) != 1 or len(red.folds) != 1:
+    return None
+  fold = red.folds[0]
+  if (
+    fold.op != "add"
+    or fold.combine
+    or fold.carries
+    or not isinstance(fold.init, Const)
+    or float(fold.init.value) != 0.0
+  ):
+    return None
+  return _match_gemm_from_parts(
+    s.shape,
+    s.index,
+    red.shape[0],
+    red.index[0],
+    body[:r_pos],
+    [t for t in red.body if not (isinstance(t, ir.ReleaseScope) and t.scope is red.scope)],
+    fold.value,
+    fold.result,
+    fold.a.type,
+    body[r_pos + 1 :],
+    s.loc,
+    _is_parallel(s),
+    blas_ctx,
+  )
+
+
+def _unwrap_cache_tile_map(s: ir.IndexTile) -> ir.IndexMap | None:
+  """Reconstruct the original ``IndexMap`` wrapped by ``tiling.tiled``."""
+  if s.level != "cache" or s.stages or s.monoidal_tile is not None:
+    return None
+  c_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  if len(c_body) != 1 or not isinstance(c_body[0], ir.IndexTile):
+    return None
+  reg = c_body[0]
+  if reg.level != "register" or reg.stages:
+    return None
+  r_body = [t for t in reg.body if not (isinstance(t, ir.ReleaseScope) and t.scope is reg.scope)]
+  if len(r_body) != 1 or not isinstance(r_body[0], ir.IndexMap):
+    return None
+  emap = r_body[0]
+  rank = len(s.shape)
+  if len(reg.origin) != rank or len(emap.index) != rank or emap.ordered or emap.scope.owned:
+    return None
+
+  new_idx = tuple(Var(f"gi{d}", I) for d in range(rank))
+  triples = {
+    (s.origin[d].uid, reg.origin[d].uid, emap.index[d].uid): new_idx[d]
+    for d in range(rank)
+  }
+  forbidden = {
+    v.uid
+    for seq in (s.origin, s.extent, reg.origin, reg.extent, emap.index)
+    for v in seq
+  }
+  var_map: dict[int, Var] = {}
+
+  def fresh_var(v: Var) -> Var:
+    nv = var_map.get(v.uid)
+    if nv is None:
+      nv = Var(v.name, v.type)
+      var_map[v.uid] = nv
+    return nv
+
+  def rewrite_expr(e: Expr) -> Expr | None:
+    if isinstance(e, Const):
+      return e
+    if isinstance(e, Var):
+      if e.uid in forbidden:
+        return None
+      return var_map.get(e.uid, e)
+    if isinstance(e, ir.Prim):
+      if (
+        e.op == "add"
+        and len(e.args) == 2
+        and isinstance(e.args[0], ir.Prim)
+        and e.args[0].op == "add"
+        and len(e.args[0].args) == 2
+        and isinstance(e.args[0].args[0], Var)
+        and isinstance(e.args[0].args[1], Var)
+        and isinstance(e.args[1], Var)
+      ):
+        key = (e.args[0].args[0].uid, e.args[0].args[1].uid, e.args[1].uid)
+        hit = triples.get(key)
+        if hit is not None:
+          return hit
+      args = [rewrite_expr(a) for a in e.args]
+      if any(a is None for a in args):
+        return None
+      return ir.Prim(e.op, tuple(args), e.type)  # type: ignore[arg-type]
+    if isinstance(e, ir.Cast):
+      a = rewrite_expr(e.arg)
+      return None if a is None else ir.Cast(a, e.type)
+    if isinstance(e, Load):
+      ix = rewrite_expr(e.index)
+      return None if ix is None else Load(var_map.get(e.buf.uid, e.buf), ix)
+    if isinstance(e, RtCall):
+      args = [rewrite_expr(a) for a in e.args]
+      if any(a is None for a in args):
+        return None
+      return RtCall(e.name, tuple(args), e.type, e.pure)  # type: ignore[arg-type]
+    return None
+
+  def rewrite_stmts(stmts: list, src_scope: Scope, dst_scope: Scope) -> list | None:
+    out: list = []
+    for st in stmts:
+      if isinstance(st, ir.ReleaseScope):
+        if st.scope is src_scope:
+          out.append(ir.ReleaseScope(dst_scope))
+        else:
+          return None
+      elif isinstance(st, ir.Comment):
+        out.append(st)
+      elif isinstance(st, Assign):
+        v = rewrite_expr(st.value)
+        if v is None:
+          return None
+        out.append(Assign(fresh_var(st.var), v))
+      elif isinstance(st, Store):
+        ix = rewrite_expr(st.index)
+        val = rewrite_expr(st.value)
+        if ix is None or val is None:
+          return None
+        out.append(Store(var_map.get(st.buf.uid, st.buf), ix, val, st.atomic))
+      elif isinstance(st, ir.Check):
+        cond = rewrite_expr(st.cond)
+        args = [rewrite_expr(a) for a in st.args]
+        if cond is None or any(a is None for a in args):
+          return None
+        out.append(ir.Check(cond, st.err, tuple(args)))  # type: ignore[arg-type]
+      elif isinstance(st, If):
+        cond = rewrite_expr(st.cond)
+        th = rewrite_stmts(st.then, src_scope, dst_scope)
+        el = rewrite_stmts(st.orelse, src_scope, dst_scope)
+        if cond is None or th is None or el is None:
+          return None
+        out.append(If(cond, th, el))
+      elif isinstance(st, ir.IndexReduce):
+        if st.where is not None or st.pre or st.scope.owned:
+          return None
+        r_shape = [rewrite_expr(d) for d in st.shape]
+        if any(d is None for d in r_shape):
+          return None
+        r_idx = tuple(fresh_var(v) for v in st.index)
+        r_scope = Scope("loop", dst_scope)
+        rb = rewrite_stmts(st.body, st.scope, r_scope)
+        if rb is None:
+          return None
+        r_folds = []
+        for f in st.folds:
+          if f.combine or f.carries:
+            return None
+          fv = rewrite_expr(f.value)
+          fi = None if f.init is None else rewrite_expr(f.init)
+          if fv is None or (f.init is not None and fi is None):
+            return None
+          r_folds.append(ir.Fold(fresh_var(f.result), fv, f.a, f.b, [], f.combined, fi, f.op, f.empty))
+        out.append(ir.IndexReduce(tuple(r_shape), r_idx, rb, r_folds, r_scope, dst_scope, loc=st.loc))  # type: ignore[arg-type]
+      else:
+        return None
+    return out
+
+  new_scope = Scope("map")
+  new_body = rewrite_stmts(emap.body, emap.scope, new_scope)
+  if new_body is None:
+    return None
+  return ir.IndexMap(s.shape, new_idx, new_body, new_scope, ordered=False, parallel=_is_parallel(s), loc=s.loc)
+
+
+def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx) -> tuple[_GemmSpec, Var] | None:
+  """Recognize an ``If(total > 0, ...)`` emitted by ``tiling.interchanged`` for a
+  strided-k matrix product (such as ``A.T @ B``) so CPU BLAS still dispatches it."""
+  if s.orelse or not (isinstance(s.cond, ir.Prim) and s.cond.op == "gt" and len(s.cond.args) == 2):
+    return None
+  total_e, rhs_zero = s.cond.args
+  if not (isinstance(rhs_zero, Const) and rhs_zero.value == 0):
+    return None
+  work_stmts = s.then
+  # Parallel form: [Assign(nchunks, RtCall("num_chunks", ...)), Alloc(tile_acc, ...), ParLoop(...), Release(tile_acc)]
+  # Sequential form: [Alloc(tile_acc, ...), ForRange(tile, ...), Release(tile_acc)]
+  parallel = False
+  tile_loop: ForRange | None = None
+  tile_acc: Var | None = None
+  base_var: Var | None = None
+  if (
+    len(work_stmts) == 4
+    and isinstance(work_stmts[0], Assign)
+    and isinstance(work_stmts[0].value, RtCall)
+    and work_stmts[0].value.name == "num_chunks"
+    and isinstance(work_stmts[1], Alloc)
+    and isinstance(work_stmts[2], ParLoop)
+    and isinstance(work_stmts[3], ir.Release)
+    and work_stmts[3].var is work_stmts[1].var
+  ):
+    parallel = True
+    tile_acc = work_stmts[1].var
+    pl = work_stmts[2]
+    pbody = [t for t in pl.body if not isinstance(t, ir.ReleaseScope)]
+    if (
+      len(pbody) == 2
+      and isinstance(pbody[0], Assign)
+      and isinstance(pbody[1], ForRange)
+    ):
+      base_var = pbody[0].var
+      tile_loop = pbody[1]
+  elif (
+    len(work_stmts) == 3
+    and isinstance(work_stmts[0], Alloc)
+    and isinstance(work_stmts[1], ForRange)
+    and isinstance(work_stmts[2], ir.Release)
+    and work_stmts[2].var is work_stmts[0].var
+  ):
+    tile_acc = work_stmts[0].var
+    tile_loop = work_stmts[1]
+    base_var = None
+  else:
+    return None
+
+  if tile_acc is None or tile_loop is None:
+    return None
+  elt = tile_acc.type.elt
+  if elt.name not in ("float32", "float64"):
+    return None
+
+  # Extract prefix assigns + 3 ForRange loops (init, k-sweep, epilogue) from tile_loop.body
+  tbody = tile_loop.body
+  if len(tbody) < 5:
+    return None
+  init_loop, k_loop, ep_loop = tbody[-3], tbody[-2], tbody[-1]
+  prefix = tbody[:-3]
+  if not (
+    isinstance(init_loop, ForRange)
+    and isinstance(k_loop, ForRange)
+    and isinstance(ep_loop, ForRange)
+    and all(isinstance(t, Assign) for t in prefix)
+  ):
+    return None
+  if not (isinstance(k_loop.start, Const) and k_loop.start.value == 0 and isinstance(k_loop.step, Const) and k_loop.step.value == 1):
+    return None
+  if len(k_loop.body) != 1 or not isinstance(k_loop.body[0], ForRange):
+    return None
+  step_loop = k_loop.body[0]
+
+  # Verify init_loop zeros tile_acc[base + t_init]
+  if len(init_loop.body) != 1 or not isinstance(init_loop.body[0], Store):
+    return None
+  init_st = init_loop.body[0]
+  init_val = init_st.value.arg if isinstance(init_st.value, ir.Cast) else init_st.value
+  if init_st.buf is not tile_acc or not (isinstance(init_val, Const) and float(init_val.value) == 0.0):
+    return None
+
+  # Recover (j0, tile_len, ncols, tile_width, tile_idx, lead_shape, lead_vars) from prefix
+  pdefs = dict(defs)
+  for t in prefix:
+    assert isinstance(t, Assign)
+    pdefs[t.var.uid] = t.value
+  tile_len_var = init_loop.stop
+  if not (isinstance(tile_len_var, Var) and tile_len_var is step_loop.stop and tile_len_var is ep_loop.stop):
+    return None
+  tlen_def = pdefs.get(tile_len_var.uid)
+  if not (isinstance(tlen_def, ir.Prim) and tlen_def.op == "min" and len(tlen_def.args) == 2):
+    return None
+  tile_width, rem_e = tlen_def.args
+  if not (isinstance(tile_width, Const) and isinstance(rem_e, ir.Prim) and rem_e.op == "sub" and len(rem_e.args) == 2):
+    return None
+  ncols, j0_var = rem_e.args
+  if not isinstance(j0_var, Var):
+    return None
+  j0_def = pdefs.get(j0_var.uid)
+  if not (isinstance(j0_def, ir.Prim) and j0_def.op == "mul" and len(j0_def.args) == 2 and j0_def.args[1] == tile_width):
+    return None
+  tile_idx_e = j0_def.args[0]
+
+  facts = blas_ctx.facts
+  tw_val = int(tile_width.value)
+  ntiles_expected = idiv(iadd(ncols, Const(tw_val - 1, I)), tile_width)
+
+  lead_shape: tuple[Expr, ...]
+  lead_vars: tuple[Var, ...]
+  if tile_idx_e is tile_loop.var:
+    lead_shape = ()
+    lead_vars = ()
+    if not facts.same_expr(total_e, ntiles_expected):
+      return None
+  else:
+    # tile_idx = tile_loop.var - row * n_tiles, row = tile_loop.var // n_tiles
+    tidx_def = pdefs.get(tile_idx_e.uid) if isinstance(tile_idx_e, Var) else tile_idx_e
+    if not (
+      isinstance(tidx_def, ir.Prim)
+      and tidx_def.op == "sub"
+      and tidx_def.args[0] is tile_loop.var
+      and isinstance(tidx_def.args[1], ir.Prim)
+      and tidx_def.args[1].op == "mul"
+    ):
+      return None
+    row_var, ntiles_var = tidx_def.args[1].args
+    if not (isinstance(row_var, Var) and facts.same_expr(ntiles_var, ntiles_expected)):
+      return None
+    row_def = pdefs.get(row_var.uid)
+    if not (isinstance(row_def, ir.Prim) and row_def.op == "floordiv" and row_def.args[0] is tile_loop.var and facts.same_expr(row_def.args[1], ntiles_expected)):
+      return None
+    # Recover `rows` from `total = rows * n_tiles`
+    tot_def = pdefs.get(total_e.uid) if isinstance(total_e, Var) else total_e
+    if not (isinstance(tot_def, ir.Prim) and tot_def.op == "mul" and len(tot_def.args) == 2):
+      return None
+    if facts.same_expr(tot_def.args[1], ntiles_expected):
+      rows_e = tot_def.args[0]
+    elif facts.same_expr(tot_def.args[0], ntiles_expected):
+      rows_e = tot_def.args[1]
+    else:
+      return None
+    # Check if row_var was unraveled into multiple lead axes (batched 3D+) or used directly (2D)
+    unravel_assigns = [t for t in prefix if isinstance(t, Assign) and t.var not in (row_var, tile_idx_e, j0_var, tile_len_var)]
+    if not unravel_assigns:
+      lead_shape = (rows_e,)
+      lead_vars = (row_var,)
+    else:
+      # Unravel pattern in Loops.unravel: pairs (q = rest // d_k, i_k = rest - q * d_k), then final i_0 = rest
+      cur_rest: Expr = row_var
+      rev_dims: list[Expr] = []
+      rev_vars: list[Var] = []
+      pos = 0
+      while pos + 1 < len(unravel_assigns):
+        q_st, rem_st = unravel_assigns[pos], unravel_assigns[pos + 1]
+        if (
+          isinstance(q_st.value, ir.Prim)
+          and q_st.value.op == "floordiv"
+          and q_st.value.args[0] is cur_rest
+          and isinstance(rem_st.value, ir.Prim)
+          and rem_st.value.op == "sub"
+          and rem_st.value.args[0] is cur_rest
+          and isinstance(rem_st.value.args[1], ir.Prim)
+          and rem_st.value.args[1].op == "mul"
+          and rem_st.value.args[1].args[0] is q_st.var
+          and facts.same_expr(rem_st.value.args[1].args[1], q_st.value.args[1])
+        ):
+          rev_dims.append(q_st.value.args[1])
+          rev_vars.append(rem_st.var)
+          cur_rest = q_st.var
+          pos += 2
+        else:
+          return None
+      if pos != len(unravel_assigns) - 1 or unravel_assigns[pos].value is not cur_rest:
+        return None
+      rev_vars.append(unravel_assigns[pos].var)
+      # Recover outermost dimension d_0 from rows_e = iprod(lead_shape)
+      tail_prod = iprod(tuple(reversed(rev_dims)))
+      # Match rows_e == d_0 * tail_prod (via defs)
+      r_def = pdefs.get(rows_e.uid) if isinstance(rows_e, Var) else rows_e
+      d0: Expr | None = None
+      if isinstance(r_def, ir.Prim) and r_def.op == "mul" and len(r_def.args) == 2:
+        if facts.same_expr(r_def.args[1], tail_prod):
+          d0 = r_def.args[0]
+        elif facts.same_expr(r_def.args[0], tail_prod):
+          d0 = r_def.args[1]
+      if d0 is None:
+        return None
+      rev_dims.append(d0)
+      lead_shape = tuple(reversed(rev_dims))
+      lead_vars = tuple(reversed(rev_vars))
+
+  # Extract step_loop: pure Assigns + final Store(tile_acc, base + t_step, Load(tile_acc, base + t_step) + prod)
+  if not step_loop.body or not isinstance(step_loop.body[-1], Store):
+    return None
+  acc_store = step_loop.body[-1]
+  step_assigns = step_loop.body[:-1]
+  if acc_store.buf is not tile_acc or any(not isinstance(t, (Assign, ir.Comment)) for t in step_assigns):
+    return None
+  upd = acc_store.value.arg if isinstance(acc_store.value, ir.Cast) else acc_store.value
+  if not (isinstance(upd, ir.Prim) and upd.op == "add" and len(upd.args) == 2):
+    return None
+  u0, u1 = upd.args
+  u0_raw = u0.arg if isinstance(u0, ir.Cast) else u0
+  u1_raw = u1.arg if isinstance(u1, ir.Cast) else u1
+  if isinstance(u0_raw, Load) and u0_raw.buf is tile_acc:
+    prod_expr = u1
+  elif isinstance(u1_raw, Load) and u1_raw.buf is tile_acc:
+    prod_expr = u0
+  else:
+    return None
+
+  # Extract ep_loop: finds Assign(f_res, Load(tile_acc, base + t_end)) + after
+  f_res: Var | None = None
+  ep_pos = -1
+  for idx_e, st in enumerate(ep_loop.body):
+    if isinstance(st, Assign):
+      rhs_raw = st.value.arg if isinstance(st.value, ir.Cast) else st.value
+      if isinstance(rhs_raw, Load) and rhs_raw.buf is tile_acc:
+        f_res = st.var
+        ep_pos = idx_e
+        break
+  if f_res is None:
+    return None
+  ep_before = ep_loop.body[:ep_pos]
+  ep_after = ep_loop.body[ep_pos + 1 :]
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in ep_before):
+    return None
+
+  # Replace `j0 + t_step` and `j0 + t_end` with a unified output coordinate `j_var`
+  # and fresh vars for every local def (avoiding UID collisions in blas_ctx.facts)
+  j_var = Var("gj", I)
+  k_new = Var("gk", I)
+  lead_new = tuple(Var(v.name, I) for v in lead_vars)
+  forbidden_step = {tile_acc.uid, j0_var.uid, step_loop.var.uid, tile_len_var.uid, tile_loop.var.uid}
+  forbidden_ep = {tile_acc.uid, j0_var.uid, ep_loop.var.uid, tile_len_var.uid, tile_loop.var.uid}
+  if base_var is not None:
+    forbidden_step.add(base_var.uid)
+    forbidden_ep.add(base_var.uid)
+
+  step_map: dict[int, Var] = {old.uid: new for old, new in zip(lead_vars, lead_new, strict=True)}
+  step_map[k_loop.var.uid] = k_new
+  ep_map: dict[int, Var] = {old.uid: new for old, new in zip(lead_vars, lead_new, strict=True)}
+  f_res_new = Var(f_res.name, f_res.type)
+  ep_map[f_res.uid] = f_res_new
+
+  def _subst_j_expr(e: Expr, t_var: Var, forbid: set[int], vmap: dict[int, Var]) -> Expr | None:
+    if isinstance(e, Const):
+      return e
+    if isinstance(e, Var):
+      if e.uid in forbid:
+        return None
+      return vmap.get(e.uid, e)
+    if isinstance(e, ir.Prim):
+      if (
+        e.op == "add"
+        and len(e.args) == 2
+        and (
+          (e.args[0] is j0_var and e.args[1] is t_var)
+          or (e.args[1] is j0_var and e.args[0] is t_var)
+        )
+      ):
+        return j_var
+      args = [_subst_j_expr(a, t_var, forbid, vmap) for a in e.args]
+      if any(a is None for a in args):
+        return None
+      return ir.Prim(e.op, tuple(args), e.type)  # type: ignore[arg-type]
+    if isinstance(e, ir.Cast):
+      a = _subst_j_expr(e.arg, t_var, forbid, vmap)
+      return None if a is None else ir.Cast(a, e.type)
+    if isinstance(e, Load):
+      if e.buf is tile_acc:
+        return None
+      ix = _subst_j_expr(e.index, t_var, forbid, vmap)
+      return None if ix is None else Load(vmap.get(e.buf.uid, e.buf), ix)
+    if isinstance(e, RtCall):
+      args = [_subst_j_expr(a, t_var, forbid, vmap) for a in e.args]
+      if any(a is None for a in args):
+        return None
+      return RtCall(e.name, tuple(args), e.type, e.pure)  # type: ignore[arg-type]
+    return None
+
+  def _subst_j_stmts(stmts: list, t_var: Var, forbid: set[int], vmap: dict[int, Var]) -> list | None:
+    res: list = []
+    for st in stmts:
+      if isinstance(st, ir.Comment):
+        res.append(st)
+      elif isinstance(st, Assign):
+        v = _subst_j_expr(st.value, t_var, forbid, vmap)
+        if v is None:
+          return None
+        nv = Var(st.var.name, st.var.type)
+        vmap[st.var.uid] = nv
+        res.append(Assign(nv, v))
+      elif isinstance(st, Store):
+        if st.buf is tile_acc:
+          return None
+        ix = _subst_j_expr(st.index, t_var, forbid, vmap)
+        val = _subst_j_expr(st.value, t_var, forbid, vmap)
+        if ix is None or val is None:
+          return None
+        res.append(Store(vmap.get(st.buf.uid, st.buf), ix, val, st.atomic))
+      elif isinstance(st, ir.Check):
+        cond = _subst_j_expr(st.cond, t_var, forbid, vmap)
+        args = [_subst_j_expr(a, t_var, forbid, vmap) for a in st.args]
+        if cond is None or any(a is None for a in args):
+          return None
+        res.append(ir.Check(cond, st.err, tuple(args)))  # type: ignore[arg-type]
+      elif isinstance(st, If):
+        cond = _subst_j_expr(st.cond, t_var, forbid, vmap)
+        th = _subst_j_stmts(st.then, t_var, forbid, vmap)
+        el = _subst_j_stmts(st.orelse, t_var, forbid, vmap)
+        if cond is None or th is None or el is None:
+          return None
+        res.append(If(cond, th, el))
+      else:
+        return None
+    return res
+
+  red_body = _subst_j_stmts(step_assigns, step_loop.var, forbidden_step, step_map)
+  clean_prod = _subst_j_expr(prod_expr, step_loop.var, forbidden_step, step_map)
+  clean_before = _subst_j_stmts(ep_before, ep_loop.var, forbidden_ep, ep_map)
+  clean_after = _subst_j_stmts(ep_after, ep_loop.var, forbidden_ep, ep_map)
+  if red_body is None or clean_prod is None or clean_before is None or clean_after is None:
+    return None
+
+  out_shape = (*lead_shape, ncols)
+  out_index = (*lead_new, j_var)
+  loc = work_stmts[2].loc if parallel else None
+  spec = _match_gemm_from_parts(
+    out_shape,
+    out_index,
+    k_loop.stop,
+    k_new,
+    clean_before,
+    red_body,
+    clean_prod,
+    f_res_new,
+    elt,
+    clean_after,
+    loc,
+    parallel,
+    blas_ctx,
+  )
+  if spec is None:
+    return None
+  return spec, tile_acc
+
+
+def _row_major_batch_strides(shape: tuple[Expr, ...]) -> tuple[Expr, ...]:
+  """Row-major strides for the leading ``len(shape) - 2`` batch axes."""
+  if len(shape) <= 2:
+    return ()
+  strides: list[Expr] = []
+  tail = iprod(shape[-2:])
+  for d in reversed(shape[:-2]):
+    strides.append(tail)
+    tail = imul(d, tail)
+  strides.reverse()
+  return tuple(strides)
+
+
+def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback_fn) -> None:
+  """Emit CPU BLAS ``RtCall("gemm", ...)`` (plus optional vectorized epilogue and
+  optional runtime stride guard with loop fallback)."""
+  dbl = Const(1 if spec.elt.name == "float64" else 0, I)
+  ta_c = Const(spec.ta, I)
+  tb_c = Const(spec.tb, I)
+  binfo = blas_ctx.binfo
+  facts = blas_ctx.facts
+
+  def emit_gemm_calls(sub: Loops, c_buf: Var, c_base: Expr, c_batch_strides: tuple[Expr, ...]) -> None:
+    m_v = sub.tmp(spec.m_dim, "gm")
+    n_v = sub.tmp(spec.n_dim, "gn")
+    k_v = sub.tmp(spec.k_dim, "gk")
+    lda_v = sub.tmp(spec.lda, "glda")
+    ldb_v = sub.tmp(spec.ldb, "gldb")
+
+    def one_call(inner: Loops, b_coords: tuple[Expr, ...]) -> None:
+      c_off = c_base
+      a_off = spec.a_base
+      b_off = spec.b_base
+      for bv, cs, a_s, b_s in zip(b_coords, c_batch_strides, spec.a_batch_strides, spec.b_batch_strides, strict=True):
+        if not (isinstance(cs, Const) and cs.value == 0):
+          c_off = iadd(c_off, imul(bv, cs))
+        if not (isinstance(a_s, Const) and a_s.value == 0):
+          a_off = iadd(a_off, imul(bv, a_s))
+        if not (isinstance(b_s, Const) and b_s.value == 0):
+          b_off = iadd(b_off, imul(bv, b_s))
+      args = (
+        dbl,
+        c_buf,
+        inner.tmp(c_off, "gc_off"),
+        spec.a_buf,
+        inner.tmp(a_off, "ga_off"),
+        lda_v,
+        ta_c,
+        spec.b_buf,
+        inner.tmp(b_off, "gb_off"),
+        ldb_v,
+        tb_c,
+        m_v,
+        n_v,
+        k_v,
+      )
+      inner.tmp(RtCall("gemm", args, I), "blas")
+
+    if not spec.batch_shape:
+      one_call(sub, ())
+    else:
+      b_vars = tuple(Var("gb", I) for _ in spec.batch_shape)
+      b_blk: list = []
+      one_call(sub.sub(b_blk), b_vars)
+      sub.nest(spec.batch_shape, b_vars, b_blk, Scope("loop"), simd=False)
+
+  def emit_blas_path(sub: Loops) -> None:
+    if spec.pure_out is not None:
+      c_buf, c_base, c_batch_strides = spec.pure_out
+      emit_gemm_calls(sub, c_buf, c_base, c_batch_strides)
+      return
+
+    # GEMM + pure epilogue: write GEMM in-place into out_buf when safe, else a temp buffer
+    top_stores = [st for st in spec.after if isinstance(st, Store)]
+    all_stores = [st for st in ir.walk_stmts(spec.after) if isinstance(st, Store)]
+    ep_reads = {
+      x.buf.uid
+      for st in ir.walk_stmts([*spec.before, *spec.after])
+      for e in ir.stmt_exprs(st)
+      for x in ir.walk_expr(e)
+      if isinstance(x, Load)
+    }
+    has_checks = any(isinstance(st, ir.Check) for st in ir.walk_stmts([*spec.before, *spec.after]))
+    inplace_buf: Var | None = None
+    if len(top_stores) == 1 and len(all_stores) == 1:
+      st = top_stores[0]
+      if (
+        st.atomic is None
+        and st.buf.type.elt is spec.elt
+        and st.buf.uid not in ep_reads
+        and not binfo.may_alias({st.buf.uid}, ep_reads | {spec.a_buf.uid, spec.b_buf.uid})
+        and (st.buf.uid in binfo.local_allocs or not has_checks)
+        and facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape))
+      ):
+        inplace_buf = st.buf
+
+    if inplace_buf is not None:
+      gemm_buf = inplace_buf
+      need_temp = False
+    else:
+      gemm_buf = Var("gemm_tmp", BufType(spec.elt))
+      need_temp = True
+      sub.emit(Alloc(gemm_buf, sub.tmp(iprod(spec.out_shape), "gemm_n"), zero=False))
+      sub.owner.owned.append(gemm_buf)
+
+    emit_gemm_calls(sub, gemm_buf, ZERO, _row_major_batch_strides(spec.out_shape))
+
+    # Parallel vectorized epilogue map over out_shape
+    ep_index = tuple(Var(v.name, I) for v in spec.out_index)
+    ep_scope = Scope("map", sub.owner)
+    ep_fold = Var("gemm_val", spec.elt)
+    subst: dict[int, Expr] = {old.uid: new for old, new in zip(spec.out_index, ep_index, strict=True)}
+    subst[spec.fold_result.uid] = ep_fold
+    cl = Cloner(subst, ep_scope)
+    before_defs = defined(spec.before)
+    after_uses = {
+      x.uid
+      for st in ir.walk_stmts(spec.after)
+      for e in ir.stmt_exprs(st)
+      for x in ir.walk_expr(e)
+      if isinstance(x, Var)
+    }
+    ep_body: list = []
+    if before_defs.keys() & after_uses:
+      for v in before_defs.values():
+        cl.var(v)
+      ep_body.extend(cl.stmt(st) for st in spec.before)
+    ep_body.append(Assign(ep_fold, Load(gemm_buf, row_major_index(ep_index, spec.out_shape))))
+    for v in defined(spec.after).values():
+      cl.var(v)
+    ep_body.extend(cl.stmt(st) for st in spec.after)
+    ep_body.append(ir.ReleaseScope(ep_scope))
+    ep_map = ir.IndexMap(spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc)
+    lower_map(sub, ep_map)
+
+    if need_temp:
+      sub.emit(ir.Release(gemm_buf))
+
+  if spec.guard is None:
+    emit_blas_path(lp)
+  else:
+    then_blk: list = []
+    else_blk: list = []
+    emit_blas_path(lp.sub(then_blk, lp.owner))
+    fallback_fn(lp.sub(else_blk, lp.owner))
+    lp.emit(If(spec.guard, then_blk, else_blk))
+
+
+# ---------------------------------------------------------------------------
 # the pass
 # ---------------------------------------------------------------------------
 
 
 def lower_block(
-  block: list, defs: dict[int, Expr], owner: Scope, target=None, scalar_results=None, *, tiling: bool = True
+  block: list,
+  defs: dict[int, Expr],
+  owner: Scope,
+  target=None,
+  scalar_results=None,
+  *,
+  tiling: bool = True,
+  blas_ctx: _BlasCtx | None = None,
 ) -> list:
   """``owner`` is the scope whose release covers buffers allocated in ``block``."""
   out: list = []
+  blas_active = blas_ctx is not None and blas_ctx.enabled and not blas_ctx.in_parallel
+  par_ctx = blas_ctx.parallel_child() if blas_ctx is not None else None
   for s in block:
     final = scalar_results.get(id(s)) if scalar_results else None
     if final is not None and isinstance(s, Assign):
@@ -1680,49 +2765,88 @@ def lower_block(
       out.extend(final.releases)
       continue
     if isinstance(s, ir.IndexTile):
+      if blas_active and blas_ctx is not None:
+        unwrapped = _unwrap_cache_tile_map(s)
+        spec = _match_gemm_index_map(unwrapped, blas_ctx) if unwrapped is not None else None
+        if spec is not None:
+          _emit_cpu_blas_gemm(
+            Loops(out, defs, owner),
+            spec,
+            blas_ctx,
+            lambda fb_lp, tile_s=s: lower_tile(fb_lp, tile_s, defs, owner, target),
+          )
+          continue
       lower_tile(Loops(out, defs, owner), s, defs, owner, target)
       continue
     if isinstance(s, ir.IndexScatter):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
       lower_scatter(Loops(out, defs, owner), s, target)
       continue
     if isinstance(s, ir.IndexReduce):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
-      s.pre[:] = lower_block(s.pre, defs, s.scope, target, tiling=tiling)
+      child_ctx = par_ctx if _is_parallel(s) else blas_ctx
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=child_ctx)
+      s.pre[:] = lower_block(s.pre, defs, s.scope, target, tiling=tiling, blas_ctx=child_ctx)
       scratch = [Scope("fold") for _ in s.folds]
       for f, sc in zip(s.folds, scratch):
-        f.combine[:] = lower_block(f.combine, defs, sc, target, tiling=tiling)
+        f.combine[:] = lower_block(f.combine, defs, sc, target, tiling=tiling, blas_ctx=child_ctx)
       lower_reduce(Loops(out, defs, owner), s, scratch, final)
       continue
     if isinstance(s, ir.IndexMap):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      if blas_active and blas_ctx is not None:
+        spec = _match_gemm_index_map(s, blas_ctx)
+        if spec is not None:
+          def _fb_map(fb_lp, map_s=s):
+            map_s.body[:] = lower_block(map_s.body, defs, map_s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(map_s) else None)
+            lower_map(fb_lp, map_s)
+
+          _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map)
+          continue
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
       lower_map(Loops(out, defs, owner), s)
       continue
     if isinstance(s, ir.IndexFilter):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
       lower_filter(Loops(out, defs, owner), s)
       continue
     if isinstance(s, ir.IndexExpand):
-      s.count_body[:] = lower_block(s.count_body, defs, s.count_scope, target, tiling=tiling)
-      s.emit_body[:] = lower_block(s.emit_body, defs, s.emit_scope, target, tiling=tiling)
+      child_ctx = par_ctx if _is_parallel(s) else blas_ctx
+      s.count_body[:] = lower_block(s.count_body, defs, s.count_scope, target, tiling=tiling, blas_ctx=child_ctx)
+      s.emit_body[:] = lower_block(s.emit_body, defs, s.emit_scope, target, tiling=tiling, blas_ctx=child_ctx)
       lower_expand(Loops(out, defs, owner), s, target)
       continue
     if isinstance(s, ir.IndexScan):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
-      s.emit[:] = lower_block(s.emit, defs, s.scope, target, tiling=tiling)
+      child_ctx = par_ctx if _is_parallel(s) else blas_ctx
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=child_ctx)
+      s.emit[:] = lower_block(s.emit, defs, s.scope, target, tiling=tiling, blas_ctx=child_ctx)
       scratch = Scope("fold")
-      s.fold.combine[:] = lower_block(s.fold.combine, defs, scratch, target, tiling=tiling)
+      s.fold.combine[:] = lower_block(s.fold.combine, defs, scratch, target, tiling=tiling, blas_ctx=child_ctx)
       lower_scan(Loops(out, defs, owner), s, scratch, target)
       continue
     if isinstance(s, ir.IndexWavefront):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
       lower_wavefront(Loops(out, defs, owner), s, target=target, tiling=tiling)
       continue
     if isinstance(s, If):
-      s.then[:] = lower_block(s.then, defs, owner, target, tiling=tiling)
-      s.orelse[:] = lower_block(s.orelse, defs, owner, target, tiling=tiling)
-    elif isinstance(s, (ForRange, While, ParLoop)):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling)
+      if blas_active and blas_ctx is not None:
+        matched_if = _match_gemm_interchanged_if(s, defs, blas_ctx)
+        if matched_if is not None:
+          spec, tile_acc = matched_if
+          if spec.guard is None:
+            owner.owned[:] = [v for v in owner.owned if v is not tile_acc]
+
+          def _fb_if(fb_lp, if_s=s):
+            if_s.then[:] = lower_block(if_s.then, defs, owner, target, tiling=tiling, blas_ctx=None)
+            if_s.orelse[:] = lower_block(if_s.orelse, defs, owner, target, tiling=tiling, blas_ctx=None)
+            fb_lp.emit(if_s)
+
+          _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_if)
+          continue
+      s.then[:] = lower_block(s.then, defs, owner, target, tiling=tiling, blas_ctx=blas_ctx)
+      s.orelse[:] = lower_block(s.orelse, defs, owner, target, tiling=tiling, blas_ctx=blas_ctx)
+    elif isinstance(s, ParLoop):
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx)
+    elif isinstance(s, (ForRange, While)):
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=blas_ctx)
     out.append(s)
   return out
 
@@ -1916,12 +3040,17 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
   walk_block(fn.body)
 
 
-def lower(fn: ir.Function, target=None, *, tiling: bool = True) -> None:
-  """Replace every operator statement of ``fn`` by loops."""
+def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None) -> None:
+  """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results
 
   sinks = plan_scalar_results(fn) if target is not None and target.kind == "cuda" else None
-  fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling)
+  blas_ctx: _BlasCtx | None = None
+  if _cpu_blas_enabled(fn, target, blas):
+    from .analysis import BufferInfo, IndexFacts
+
+    blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn))
+  fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
     sink_gpu_scalar_loads(fn, target)
 
