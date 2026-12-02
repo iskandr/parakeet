@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import NamedTuple
 
@@ -28,6 +29,22 @@ ALL_BACKENDS = (
     marks=pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX"),
   ),
 )
+
+
+@contextlib.contextmanager
+def _cuda_simulator(monkeypatch):
+  """Isolate CUDA simulator state from other tests running in the same xdist worker."""
+  from parakeet.api import _backends
+  from parakeet.backends import cuda
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  cuda.CudaDevice._instance = None
+  _backends.pop("cuda", None)
+  try:
+    yield cuda.CudaDevice
+  finally:
+    cuda.CudaDevice._instance = None
+    _backends.pop("cuda", None)
 
 
 def _backend_opts(backend: str, *, tiling: bool) -> dict:
@@ -201,8 +218,6 @@ def _lifted_dp_nonzero_lb(x):
 )
 @pytest.mark.parametrize("backend", ALL_BACKENDS)
 def test_blocked_2d_parity_across_shapes_and_backends(monkeypatch, shape, backend):
-  if backend == "cuda":
-    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   # Use a small tile size on CPU so (37, 53) and (1, 100) exercise multiple full & partial tiles.
   if backend != "cuda":
     monkeypatch.setenv("PARAKEET_WAVEFRONT_TILE", "16")
@@ -212,25 +227,27 @@ def test_blocked_2d_parity_across_shapes_and_backends(monkeypatch, shape, backen
   a = rng.integers(0, 4, size=shape[0], dtype=np.int32)
   b = rng.integers(0, 4, size=shape[1], dtype=np.int32)
 
-  with par.options(**_backend_opts(backend, tiling=False)):
-    nw_ref = _nw_edit_distance(a, b)
-    leg_ref = _legacy_nw_distinct_boundaries(x, 0.5, -0.3, 0.7)
-    ml_ref = _iir_2d_multilag(x)
-    mf_ref = _multifield_2d(x, 0.25)
-    row_ref = _single_axis_row(x)
-    col_ref = _single_axis_col(x)
-    rev_ref = _reverse_2d(x)
-    rml_ref = _reverse_2d_multilag(x)
+  ctx = _cuda_simulator(monkeypatch) if backend == "cuda" else contextlib.nullcontext()
+  with ctx:
+    with par.options(**_backend_opts(backend, tiling=False)):
+      nw_ref = _nw_edit_distance(a, b)
+      leg_ref = _legacy_nw_distinct_boundaries(x, 0.5, -0.3, 0.7)
+      ml_ref = _iir_2d_multilag(x)
+      mf_ref = _multifield_2d(x, 0.25)
+      row_ref = _single_axis_row(x)
+      col_ref = _single_axis_col(x)
+      rev_ref = _reverse_2d(x)
+      rml_ref = _reverse_2d_multilag(x)
 
-  with par.options(**_backend_opts(backend, tiling=True)):
-    nw_blk = _nw_edit_distance(a, b)
-    leg_blk = _legacy_nw_distinct_boundaries(x, 0.5, -0.3, 0.7)
-    ml_blk = _iir_2d_multilag(x)
-    mf_blk = _multifield_2d(x, 0.25)
-    row_blk = _single_axis_row(x)
-    col_blk = _single_axis_col(x)
-    rev_blk = _reverse_2d(x)
-    rml_blk = _reverse_2d_multilag(x)
+    with par.options(**_backend_opts(backend, tiling=True)):
+      nw_blk = _nw_edit_distance(a, b)
+      leg_blk = _legacy_nw_distinct_boundaries(x, 0.5, -0.3, 0.7)
+      ml_blk = _iir_2d_multilag(x)
+      mf_blk = _multifield_2d(x, 0.25)
+      row_blk = _single_axis_row(x)
+      col_blk = _single_axis_col(x)
+      rev_blk = _reverse_2d(x)
+      rml_blk = _reverse_2d_multilag(x)
 
   np.testing.assert_allclose(nw_blk, nw_ref, rtol=1e-12, atol=1e-12)
   np.testing.assert_allclose(leg_blk, leg_ref, rtol=1e-12, atol=1e-12)
@@ -280,18 +297,18 @@ def _wf_3d_reverse(x):
 @pytest.mark.parametrize("shape", [(5, 0, 7), (1, 19, 1), (13, 17, 19), (20, 16, 24)])
 @pytest.mark.parametrize("backend", ALL_BACKENDS)
 def test_blocked_3d_parity(monkeypatch, shape, backend):
-  if backend == "cuda":
-    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  else:
+  if backend != "cuda":
     monkeypatch.setenv("PARAKEET_WAVEFRONT_TILE", "6")
   rng = np.random.default_rng(4043)
   x = rng.normal(size=shape)
-  with par.options(**_backend_opts(backend, tiling=False)):
-    ref_fwd = _wf_3d_causal(x)
-    ref_rev = _wf_3d_reverse(x)
-  with par.options(**_backend_opts(backend, tiling=True)):
-    got_fwd = _wf_3d_causal(x)
-    got_rev = _wf_3d_reverse(x)
+  ctx = _cuda_simulator(monkeypatch) if backend == "cuda" else contextlib.nullcontext()
+  with ctx:
+    with par.options(**_backend_opts(backend, tiling=False)):
+      ref_fwd = _wf_3d_causal(x)
+      ref_rev = _wf_3d_reverse(x)
+    with par.options(**_backend_opts(backend, tiling=True)):
+      got_fwd = _wf_3d_causal(x)
+      got_rev = _wf_3d_reverse(x)
   np.testing.assert_allclose(got_fwd, ref_fwd, rtol=1e-12, atol=1e-12)
   np.testing.assert_allclose(got_rev, ref_rev, rtol=1e-12, atol=1e-12)
 
@@ -378,9 +395,7 @@ def _vjp_legacy_2d(x, t0, l0, c0):
 @pytest.mark.parametrize("shape", [(0, 10), (1, 35), (37, 53)])
 @pytest.mark.parametrize("backend", ALL_BACKENDS)
 def test_blocked_2d_vjp_parity_single_multifield_multilag_reverse_legacy(monkeypatch, shape, backend):
-  if backend == "cuda":
-    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  else:
+  if backend != "cuda":
     monkeypatch.setenv("PARAKEET_WAVEFRONT_TILE", "12")
 
   rng = np.random.default_rng(4045)
@@ -388,19 +403,21 @@ def test_blocked_2d_vjp_parity_single_multifield_multilag_reverse_legacy(monkeyp
   w = rng.normal(size=(shape[0],)).astype(np.float64)
   bias = 0.3
 
-  with par.options(**_backend_opts(backend, tiling=False)):
-    v1_u, (gx1_u, gw1_u, gb1_u) = par.value_and_grad(_vjp_single_2d, argnum=(0, 1, 2))(x, w, bias)
-    v2_u, (gx2_u, gb2_u) = par.value_and_grad(_vjp_multifield_2d, argnum=(0, 1))(x, bias)
-    v3_u, (gx3_u, gb3_u) = par.value_and_grad(_vjp_multilag_2d, argnum=(0, 1))(x, bias)
-    v4_u, (gx4_u, gb4_u) = par.value_and_grad(_vjp_reverse_2d, argnum=(0, 1))(x, bias)
-    v5_u, (gx5_u, gt5_u, gl5_u, gc5_u) = par.value_and_grad(_vjp_legacy_2d, argnum=(0, 1, 2, 3))(x, 0.5, -0.3, 0.7)
+  ctx = _cuda_simulator(monkeypatch) if backend == "cuda" else contextlib.nullcontext()
+  with ctx:
+    with par.options(**_backend_opts(backend, tiling=False)):
+      v1_u, (gx1_u, gw1_u, gb1_u) = par.value_and_grad(_vjp_single_2d, argnum=(0, 1, 2))(x, w, bias)
+      v2_u, (gx2_u, gb2_u) = par.value_and_grad(_vjp_multifield_2d, argnum=(0, 1))(x, bias)
+      v3_u, (gx3_u, gb3_u) = par.value_and_grad(_vjp_multilag_2d, argnum=(0, 1))(x, bias)
+      v4_u, (gx4_u, gb4_u) = par.value_and_grad(_vjp_reverse_2d, argnum=(0, 1))(x, bias)
+      v5_u, (gx5_u, gt5_u, gl5_u, gc5_u) = par.value_and_grad(_vjp_legacy_2d, argnum=(0, 1, 2, 3))(x, 0.5, -0.3, 0.7)
 
-  with par.options(**_backend_opts(backend, tiling=True)):
-    v1_b, (gx1_b, gw1_b, gb1_b) = par.value_and_grad(_vjp_single_2d, argnum=(0, 1, 2))(x, w, bias)
-    v2_b, (gx2_b, gb2_b) = par.value_and_grad(_vjp_multifield_2d, argnum=(0, 1))(x, bias)
-    v3_b, (gx3_b, gb3_b) = par.value_and_grad(_vjp_multilag_2d, argnum=(0, 1))(x, bias)
-    v4_b, (gx4_b, gb4_b) = par.value_and_grad(_vjp_reverse_2d, argnum=(0, 1))(x, bias)
-    v5_b, (gx5_b, gt5_b, gl5_b, gc5_b) = par.value_and_grad(_vjp_legacy_2d, argnum=(0, 1, 2, 3))(x, 0.5, -0.3, 0.7)
+    with par.options(**_backend_opts(backend, tiling=True)):
+      v1_b, (gx1_b, gw1_b, gb1_b) = par.value_and_grad(_vjp_single_2d, argnum=(0, 1, 2))(x, w, bias)
+      v2_b, (gx2_b, gb2_b) = par.value_and_grad(_vjp_multifield_2d, argnum=(0, 1))(x, bias)
+      v3_b, (gx3_b, gb3_b) = par.value_and_grad(_vjp_multilag_2d, argnum=(0, 1))(x, bias)
+      v4_b, (gx4_b, gb4_b) = par.value_and_grad(_vjp_reverse_2d, argnum=(0, 1))(x, bias)
+      v5_b, (gx5_b, gt5_b, gl5_b, gc5_b) = par.value_and_grad(_vjp_legacy_2d, argnum=(0, 1, 2, 3))(x, 0.5, -0.3, 0.7)
 
   np.testing.assert_allclose(v1_b, v1_u, rtol=1e-11, atol=1e-11)
   np.testing.assert_allclose(gx1_b, gx1_u, rtol=1e-10, atol=1e-10)
@@ -500,9 +517,6 @@ def test_blocked_ir_reduces_macro_diagonal_barriers():
 
 @pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX")
 def test_blocked_cuda_launch_count_reduced(monkeypatch):
-  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  from parakeet.backends.cuda import CudaDevice
-
   rng = np.random.default_rng(4047)
   x = rng.normal(size=(64, 64))
 
@@ -513,19 +527,20 @@ def test_blocked_cuda_launch_count_reduced(monkeypatch):
 
     return par.wavefront(step, arr.shape, 0.0, offsets=((1, 0), (0, 1), (1, 1)))
 
-  with par.options(backend="cuda", device_threshold=1, device_fallback="error", tiling=False, verify=True):
-    wf_cuda(x)  # warmup compile
-    dev = CudaDevice.get()
-    before_u = dev.launches
-    ref = wf_cuda(x)
-    launches_unblocked = dev.launches - before_u
+  with _cuda_simulator(monkeypatch) as CudaDevice:
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", tiling=False, verify=True):
+      wf_cuda(x)  # warmup compile
+      dev = CudaDevice.get()
+      before_u = dev.launches
+      ref = wf_cuda(x)
+      launches_unblocked = dev.launches - before_u
 
-  with par.options(backend="cuda", device_threshold=1, device_fallback="error", tiling=True, verify=True):
-    wf_cuda(x)  # warmup compile
-    dev = CudaDevice.get()
-    before_b = dev.launches
-    got = wf_cuda(x)
-    launches_blocked = dev.launches - before_b
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", tiling=True, verify=True):
+      wf_cuda(x)  # warmup compile
+      dev = CudaDevice.get()
+      before_b = dev.launches
+      got = wf_cuda(x)
+      launches_blocked = dev.launches - before_b
 
   np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
   # Unblocked 64x64 issues 64 + 64 - 1 = 127 launches; GPU blocked (B=8) issues 8 + 8 - 1 = 15 launches!
