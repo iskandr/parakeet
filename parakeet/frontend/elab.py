@@ -226,7 +226,189 @@ class Elaborated:
   result_spec: tuple
   implicits: list[Implicit]
   writes_unknown: bool
-  operators: str = ""  # the function before the middle-end passes, as text
+  operators: str | None = None  # the function before the middle-end passes, formatted lazily on demand
+  _operators_thunk: Any = None
+
+
+_MISSING_FACT = object()
+
+
+class _TrackedDict(dict):
+  """dict subclass that appends undo/redo records to ``_log`` when checkpointing."""
+
+  __slots__ = ("_log",)
+
+  def __init__(self):
+    super().__init__()
+    self._log: list | None = None
+
+  def __setitem__(self, key, value):
+    log = self._log
+    if log is not None:
+      old = super().get(key, _MISSING_FACT)
+      if old is not value and old != value:
+        super().__setitem__(key, value)
+        log.append((0, self, key, old, value))
+      return
+    super().__setitem__(key, value)
+
+  def __delitem__(self, key):
+    log = self._log
+    if log is not None:
+      old = super().__getitem__(key)
+      super().__delitem__(key)
+      log.append((0, self, key, old, _MISSING_FACT))
+      return
+    super().__delitem__(key)
+
+  def pop(self, key, *default):
+    log = self._log
+    if log is not None:
+      if key in self:
+        old = super().pop(key)
+        log.append((0, self, key, old, _MISSING_FACT))
+        return old
+      return super().pop(key, *default)
+    return super().pop(key, *default)
+
+  def popitem(self):
+    log = self._log
+    if log is not None:
+      key, old = super().popitem()
+      log.append((0, self, key, old, _MISSING_FACT))
+      return key, old
+    return super().popitem()
+
+  def setdefault(self, key, default=None):
+    if key in self:
+      return super().__getitem__(key)
+    self[key] = default
+    return default
+
+  def update(self, *args, **kwargs):
+    if self._log is None:
+      super().update(*args, **kwargs)
+      return
+    tmp = dict(*args, **kwargs)
+    for k, v in tmp.items():
+      self[k] = v
+
+  def clear(self):
+    log = self._log
+    if log is not None:
+      for k, v in list(self.items()):
+        log.append((0, self, k, v, _MISSING_FACT))
+    super().clear()
+
+  def __ior__(self, other):
+    self.update(other)
+    return self
+
+
+class _TrackedSet(set):
+  """set subclass that appends undo/redo records to ``_log`` when checkpointing."""
+
+  __slots__ = ("_log",)
+
+  def __init__(self):
+    super().__init__()
+    self._log: list | None = None
+
+  def add(self, item):
+    log = self._log
+    if log is not None:
+      if item not in self:
+        super().add(item)
+        log.append((1, self, item))
+      return
+    super().add(item)
+
+  def update(self, *others):
+    log = self._log
+    if log is None:
+      super().update(*others)
+      return
+    for other in others:
+      for item in other:
+        if item not in self:
+          super().add(item)
+          log.append((1, self, item))
+
+  def discard(self, item):
+    log = self._log
+    if log is not None:
+      if item in self:
+        super().discard(item)
+        log.append((2, self, item))
+      return
+    super().discard(item)
+
+  def remove(self, item):
+    log = self._log
+    if log is not None:
+      super().remove(item)
+      log.append((2, self, item))
+      return
+    super().remove(item)
+
+  def pop(self):
+    log = self._log
+    if log is not None:
+      item = super().pop()
+      log.append((2, self, item))
+      return item
+    return super().pop()
+
+  def clear(self):
+    log = self._log
+    if log is not None:
+      for item in list(self):
+        log.append((2, self, item))
+    super().clear()
+
+  def difference_update(self, *others):
+    if self._log is None:
+      super().difference_update(*others)
+      return
+    for other in others:
+      for item in list(other):
+        self.discard(item)
+
+  def intersection_update(self, *others):
+    if self._log is None:
+      super().intersection_update(*others)
+      return
+    keep = set(self)
+    keep.intersection_update(*others)
+    for item in list(self):
+      if item not in keep:
+        self.discard(item)
+
+  def symmetric_difference_update(self, other):
+    if self._log is None:
+      super().symmetric_difference_update(other)
+      return
+    for item in list(other):
+      if item in self:
+        self.discard(item)
+      else:
+        self.add(item)
+
+  def __ior__(self, other):
+    self.update(other)
+    return self
+
+  def __isub__(self, other):
+    self.difference_update(other)
+    return self
+
+  def __iand__(self, other):
+    self.intersection_update(other)
+    return self
+
+  def __ixor__(self, other):
+    self.symmetric_difference_update(other)
+    return self
 
 
 _BINOPS = {
@@ -286,14 +468,17 @@ class Elaborator(ArrayMixin):
     self.implicit_cache: dict = {}
     self.array_params: list[ArrayParam] = []
     self.mutables: set[int] = set()
-    self.nonneg: set[int] = set()
-    self.not_one: set[int] = set()
-    self.facts: dict[int, int] = {}
+    self.nonneg: set[int] = _TrackedSet()
+    self.not_one: set[int] = _TrackedSet()
+    self.facts: dict[int, int] = _TrackedDict()
+    self._fact_log: list = []
+    self._fact_depth: int = 0
     self.upper: dict[int, Expr] = {}
     self.stores: list = []
     self.frozen_posting_roots: set[Root] = set()
     self.writes_unknown = False
     self.journal: list | None = None
+    self._write_journal: list | None = None
     self.targets: dict[int, TargetInfo] = {}
     self._keep: list = []
     self.results: list = []
@@ -392,15 +577,72 @@ class Elaborator(ArrayMixin):
         jvp.scalar_t[v.uid] = dv
     return v
 
+  def _push_fact_scope(self) -> int:
+    self._fact_depth += 1
+    if self._fact_depth == 1:
+      log = self._fact_log
+      log.clear()
+      self.facts._log = log  # type: ignore[attr-defined]
+      self.nonneg._log = log  # type: ignore[attr-defined]
+      self.not_one._log = log  # type: ignore[attr-defined]
+      return 0
+    return len(self._fact_log)
+
+  def _undo_facts_to(self, mark: int) -> None:
+    log = self._fact_log
+    while len(log) > mark:
+      entry = log.pop()
+      kind = entry[0]
+      if kind == 1:
+        set.discard(entry[1], entry[2])
+      elif kind == 0:
+        _, dct, key, old, _ = entry
+        if old is _MISSING_FACT:
+          dict.pop(dct, key, None)
+        else:
+          dict.__setitem__(dct, key, old)
+      else:
+        set.add(entry[1], entry[2])
+
+  def _pop_fact_scope(self, mark: int, rollback: bool = True) -> None:
+    if rollback:
+      self._undo_facts_to(mark)
+    self._fact_depth -= 1
+    if self._fact_depth == 0:
+      self._fact_log.clear()
+      self.facts._log = None  # type: ignore[attr-defined]
+      self.nonneg._log = None  # type: ignore[attr-defined]
+      self.not_one._log = None  # type: ignore[attr-defined]
+
+  def _replay_facts(self, delta: list) -> None:
+    for entry in delta:
+      kind = entry[0]
+      if kind == 1:
+        entry[1].add(entry[2])
+      elif kind == 0:
+        _, dct, key, _, new = entry
+        if new is _MISSING_FACT:
+          dct.pop(key, None)
+        else:
+          dct[key] = new
+      else:
+        entry[1].discard(entry[2])
+
   def save_facts(self):
     return dict(self.facts), set(self.nonneg), set(self.not_one)
 
   def restore_facts(self, saved) -> None:
-    self.facts, self.nonneg, self.not_one = dict(saved[0]), set(saved[1]), set(saved[2])
+    self.facts.clear()
+    self.facts.update(saved[0])
+    self.nonneg.clear()
+    self.nonneg.update(saved[1])
+    self.not_one.clear()
+    self.not_one.update(saved[2])
 
   @contextlib.contextmanager
   def in_block(self, blk: list, scope: Scope | None = None, loop: bool = False, par: bool = False):
-    saved = (self.block, self.scope, self.save_facts())
+    saved_block, saved_scope = self.block, self.scope
+    fact_mark = self._push_fact_scope()
     self.block = blk
     if scope is not None:
       self.scope = scope
@@ -411,8 +653,8 @@ class Elaborator(ArrayMixin):
     finally:
       self.loop_depth -= loop
       self.par_depth -= par
-      self.block, self.scope = saved[0], saved[1]
-      self.restore_facts(saved[2])
+      self.block, self.scope = saved_block, saved_scope
+      self._pop_fact_scope(fact_mark, rollback=True)
 
   @contextlib.contextmanager
   def trial(self):
@@ -421,8 +663,8 @@ class Elaborator(ArrayMixin):
     owned_len = len(self.scope.owned)
     stores_len = len(self.stores)
     journal, self.journal = self.journal, []
+    write_journal, self._write_journal = self._write_journal, []
     writes = self.writes_unknown
-    param_writes = [p.writes for p in self.array_params]
     n_frames = len(self.frames)
     try:
       with self.in_block(blk):
@@ -431,12 +673,13 @@ class Elaborator(ArrayMixin):
       for arr, uses in reversed(self.journal):
         arr.uses = uses
       self.journal = journal
+      for p in self._write_journal:
+        p.writes = False
+      self._write_journal = write_journal
       del self.scope.owned[owned_len:]
       del self.stores[stores_len:]
       del self.frames[n_frames:]
       self.writes_unknown = writes
-      for p, w in zip(self.array_params, param_writes):
-        p.writes = w
 
   def capture(self):
     """Snapshot the lexical context so user code can be elaborated later
@@ -1210,7 +1453,7 @@ class Elaborator(ArrayMixin):
             sub_src, fnode, env, lexical, cells, gl, path, self.scope, self.block,
             len(self.block), call_loc, local_names, return_self=return_self_name,
         )  # fmt: skip
-    facts = self.save_facts()
+    fact_mark = self._push_fact_scope()
     self.frames.append(frame)
     depth = len(self.node_stack)
     try:
@@ -1232,7 +1475,9 @@ class Elaborator(ArrayMixin):
       self.frames.pop()
       if self.block is not frame.entry_block:
         self.block = frame.entry_block
-        self.restore_facts(facts)
+        self._pop_fact_scope(fact_mark, rollback=True)
+      else:
+        self._pop_fact_scope(fact_mark, rollback=False)
     return result
 
   def _lift_cells(self, fn) -> dict:
@@ -2110,7 +2355,6 @@ class Elaborator(ArrayMixin):
     fr = self.frame
     outer = self.block
     base_env = fr.env
-    facts = self.save_facts()
 
     pat_cond, binds = self._match_pattern(pat, subject)
     if isinstance(pat_cond, Const) and not pat_cond.value:
@@ -2124,32 +2368,37 @@ class Elaborator(ArrayMixin):
       cond = self.tmp(pat_cond, "match_cond")
       then_blk: list = []
       else_blk: list = []
-      fr.env = dict(base_env)
-      self.block = then_blk
-      for bname, bval in binds:
-        self.bind(bname, bval)
-      t_term = self.exec_block(case.body)
-      then_env, then_end, then_facts = fr.env, self.block, self.save_facts()
+      fact_mark = self._push_fact_scope()
+      try:
+        fr.env = dict(base_env)
+        self.block = then_blk
+        for bname, bval in binds:
+          self.bind(bname, bval)
+        t_term = self.exec_block(case.body)
+        then_env, then_end = fr.env, self.block
+        then_delta = self._fact_log[fact_mark:]
 
-      self.restore_facts(facts)
-      fr.env = dict(base_env)
-      self.block = else_blk
-      e_term = self._exec_match_cases(node, subject, cases, idx + 1)
-      else_env, else_end, else_facts = fr.env, self.block, self.save_facts()
+        self._undo_facts_to(fact_mark)
+        fr.env = dict(base_env)
+        self.block = else_blk
+        e_term = self._exec_match_cases(node, subject, cases, idx + 1)
+        else_env, else_end = fr.env, self.block
+      except BaseException:
+        self._pop_fact_scope(fact_mark, rollback=True)
+        raise
       return self._finish_branch(
         outer,
         base_env,
-        facts,
+        fact_mark,
         cond,
         then_blk,
         then_env,
         then_end,
-        then_facts,
+        then_delta,
         t_term,
         else_blk,
         else_env,
         else_end,
-        else_facts,
         e_term,
       )
 
@@ -2168,30 +2417,35 @@ class Elaborator(ArrayMixin):
       cond = self.tmp(guard_cond, "guard_cond")
       then_blk = []
       else_blk = []
-      fr.env = dict(guard_env)
-      self.block = then_blk
-      t_term = self.exec_block(case.body)
-      then_env, then_end, then_facts = fr.env, self.block, self.save_facts()
+      fact_mark = self._push_fact_scope()
+      try:
+        fr.env = dict(guard_env)
+        self.block = then_blk
+        t_term = self.exec_block(case.body)
+        then_env, then_end = fr.env, self.block
+        then_delta = self._fact_log[fact_mark:]
 
-      self.restore_facts(facts)
-      fr.env = dict(base_env)
-      self.block = else_blk
-      e_term = self._exec_match_cases(node, subject, cases, idx + 1)
-      else_env, else_end, else_facts = fr.env, self.block, self.save_facts()
+        self._undo_facts_to(fact_mark)
+        fr.env = dict(base_env)
+        self.block = else_blk
+        e_term = self._exec_match_cases(node, subject, cases, idx + 1)
+        else_env, else_end = fr.env, self.block
+      except BaseException:
+        self._pop_fact_scope(fact_mark, rollback=True)
+        raise
       return self._finish_branch(
         outer,
         base_env,
-        facts,
+        fact_mark,
         cond,
         then_blk,
         then_env,
         then_end,
-        then_facts,
+        then_delta,
         t_term,
         else_blk,
         else_env,
         else_end,
-        else_facts,
         e_term,
       )
 
@@ -2211,32 +2465,37 @@ class Elaborator(ArrayMixin):
 
     then_blk = []
     else_blk = []
-    fr.env = dict(base_env)
-    self.block = then_blk
-    for bname, bval in binds:
-      self.bind(bname, bval)
-    t_term = self.exec_block(case.body)
-    then_env, then_end, then_facts = fr.env, self.block, self.save_facts()
+    fact_mark = self._push_fact_scope()
+    try:
+      fr.env = dict(base_env)
+      self.block = then_blk
+      for bname, bval in binds:
+        self.bind(bname, bval)
+      t_term = self.exec_block(case.body)
+      then_env, then_end = fr.env, self.block
+      then_delta = self._fact_log[fact_mark:]
 
-    self.restore_facts(facts)
-    fr.env = dict(base_env)
-    self.block = else_blk
-    e_term = self._exec_match_cases(node, subject, cases, idx + 1)
-    else_env, else_end, else_facts = fr.env, self.block, self.save_facts()
+      self._undo_facts_to(fact_mark)
+      fr.env = dict(base_env)
+      self.block = else_blk
+      e_term = self._exec_match_cases(node, subject, cases, idx + 1)
+      else_env, else_end = fr.env, self.block
+    except BaseException:
+      self._pop_fact_scope(fact_mark, rollback=True)
+      raise
     return self._finish_branch(
       outer,
       base_env,
-      facts,
+      fact_mark,
       matched,
       then_blk,
       then_env,
       then_end,
-      then_facts,
+      then_delta,
       t_term,
       else_blk,
       else_env,
       else_end,
-      else_facts,
       e_term,
     )
 
@@ -2244,34 +2503,35 @@ class Elaborator(ArrayMixin):
     self,
     outer: list,
     base_env: dict,
-    facts,
+    fact_mark: int,
     cond: Expr,
     then_blk: list,
     then_env: dict,
     then_end: list,
-    then_facts,
+    then_delta: list,
     t_term: bool,
     else_blk: list,
     else_env: dict,
     else_end: list,
-    else_facts,
     e_term: bool,
   ) -> bool:
     fr = self.frame
     outer.append(If(cond, then_blk, else_blk))
     if t_term and e_term:
       self.block, fr.env = outer, base_env
-      self.restore_facts(facts)
+      self._pop_fact_scope(fact_mark, rollback=True)
       return True
     if t_term:
       self.block, fr.env = else_end, else_env
-      self.restore_facts(else_facts)
+      self._pop_fact_scope(fact_mark, rollback=False)
       return False
     if e_term:
       self.block, fr.env = then_end, then_env
-      self.restore_facts(then_facts)
+      self._undo_facts_to(fact_mark)
+      self._replay_facts(then_delta)
+      self._pop_fact_scope(fact_mark, rollback=False)
       return False
-    self.restore_facts(facts)
+    self._pop_fact_scope(fact_mark, rollback=True)
     fr.env = self.merge_envs(then_env, then_end, else_env, else_end, outer)
     self.block = outer
     return False
@@ -2524,7 +2784,7 @@ class Elaborator(ArrayMixin):
       return self._if_both(node, cond)
     base_env = fr.env
     outer = self.block
-    facts = self.save_facts()
+    fact_mark = self._push_fact_scope()
     then_blk: list = []
     else_blk: list = []
 
@@ -2533,13 +2793,17 @@ class Elaborator(ArrayMixin):
       fr.env = dict(base_env)
       self.block = then_blk
       t_term = self.exec_block(node.body)
-      then_env, then_end, then_facts = fr.env, self.block, self.save_facts()
+      then_env, then_end = fr.env, self.block
+      then_delta = self._fact_log[fact_mark:]
 
-      self.restore_facts(facts)
+      self._undo_facts_to(fact_mark)
       fr.env = dict(base_env)
       self.block = else_blk
       e_term = self.exec_block(node.orelse)
-      else_env, else_end, else_facts = fr.env, self.block, self.save_facts()
+      else_env, else_end = fr.env, self.block
+    except BaseException:
+      self._pop_fact_scope(fact_mark, rollback=True)
+      raise
     finally:
       self.if_stack.pop()
 
@@ -2551,22 +2815,27 @@ class Elaborator(ArrayMixin):
         outer.append(If(cond, then_blk, []) if t_term else If(cond, [], else_blk))
         outer.extend(taken)
         self.block, fr.env = outer, else_env if t_term else then_env
-        self.restore_facts(else_facts if t_term else then_facts)
+        if e_term:
+          self._undo_facts_to(fact_mark)
+          self._replay_facts(then_delta)
+        self._pop_fact_scope(fact_mark, rollback=False)
         return False
     outer.append(If(cond, then_blk, else_blk))
     if t_term and e_term:
       self.block, fr.env = outer, base_env
-      self.restore_facts(facts)
+      self._pop_fact_scope(fact_mark, rollback=True)
       return True
     if t_term:
       self.block, fr.env = else_end, else_env
-      self.restore_facts(else_facts)
+      self._pop_fact_scope(fact_mark, rollback=False)
       return False
     if e_term:
       self.block, fr.env = then_end, then_env
-      self.restore_facts(then_facts)
+      self._undo_facts_to(fact_mark)
+      self._replay_facts(then_delta)
+      self._pop_fact_scope(fact_mark, rollback=False)
       return False
-    self.restore_facts(facts)
+    self._pop_fact_scope(fact_mark, rollback=True)
     self.if_stack.append((fr, node))  # the merged variables are assigned on behalf of this statement
     try:
       fr.env = self.merge_envs(then_env, then_end, else_env, else_end, outer)

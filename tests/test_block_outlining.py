@@ -105,3 +105,99 @@ def test_index_network_plan_handles_outlined_subfunction_without_dim_facts():
   # Outlined subfunctions carry dim_samples without dim_facts; _plan must decline
   # gracefully instead of raising KeyError.
   assert _plan(sub, [(0, 1), (1, 2), (2, 3)], [n, n, n, n], [0, 3], None) is None
+
+
+def test_fact_undo_log_rollback_and_replay():
+  from parakeet.frontend.elab import Elaborator, ElabState, Options
+
+  def dummy(x):
+    return x
+
+  el = Elaborator(dummy, (("x",), (("s", "i64"),), ()), ElabState(), Options())
+  el.facts[1] = 2
+  el.nonneg.add(10)
+  el.not_one.add(20)
+  assert el._fact_depth == 0
+  assert el.facts._log is None
+
+  # Nested LIFO rollback via in_block
+  with el.in_block([]):
+    el.facts[1] = 3
+    el.facts[4] = 5
+    el.nonneg.add(11)
+    el.not_one.update((20, 21))
+    assert el.facts == {1: 3, 4: 5}
+    assert el.nonneg == {10, 11}
+    assert el.not_one == {20, 21}
+    with el.in_block([]):
+      el.facts[4] = 9
+      el.nonneg.add(12)
+      assert el.facts[4] == 9 and 12 in el.nonneg
+    assert el.facts[4] == 5 and 12 not in el.nonneg
+  assert el.facts == {1: 2}
+  assert el.nonneg == {10}
+  assert el.not_one == {20}
+  assert el._fact_depth == 0
+  assert el.facts._log is None
+
+  # Branch delta capture & replay (as used by exec_If / _finish_branch)
+  mark = el._push_fact_scope()
+  el.facts[7] = 8
+  el.nonneg.add(77)
+  then_delta = el._fact_log[mark:]
+  el._undo_facts_to(mark)
+  assert 7 not in el.facts and 77 not in el.nonneg
+  el.facts[9] = 10
+  el._undo_facts_to(mark)
+  el._replay_facts(then_delta)
+  el._pop_fact_scope(mark, rollback=False)
+  assert el.facts == {1: 2, 7: 8}
+  assert el.nonneg == {10, 77}
+  assert el._fact_depth == 0
+
+
+def test_reduce_values_fast_path_known_associative_combiners():
+  from parakeet import prims
+  from parakeet.lib.core import _fast_associative_combiner
+  from parakeet.ndtypes import Bool, Float32, Int64, WeakInt
+
+  assert _fast_associative_combiner(prims.UFUNCS["add"], WeakInt, Float32) == (Float32, True, "add")
+  assert _fast_associative_combiner(prims.UFUNCS["add"], Bool, Bool) == (Bool, True, "or")
+  assert _fast_associative_combiner(prims.UFUNCS["mul"], Float32, Float32) == (Float32, True, "mul")
+  assert _fast_associative_combiner(prims.UFUNCS["max"], Float32, Float32) == (Float32, True, "max")
+  assert _fast_associative_combiner(prims.UFUNCS["min"], Int64, Int64) == (Int64, True, "min")
+  assert _fast_associative_combiner(prims.UFUNCS["bitand"], Int64, Int64) == (Int64, True, "bitand")
+  assert _fast_associative_combiner(prims.UFUNCS["bitor"], Int64, Int64) == (Int64, True, "bitor")
+  assert _fast_associative_combiner(prims.UFUNCS["bitxor"], Int64, Int64) == (Int64, True, "bitxor")
+  assert _fast_associative_combiner(prims.UFUNCS["logaddexp"], Float32, Float32) == (Float32, True, "structured")
+  assert _fast_associative_combiner(prims.UFUNCS["sub"], Float32, Float32) is None
+
+
+def test_lazy_specialization_operators_and_wide_pk_entry_pragma():
+  @par.jit
+  def fused_sum(x):
+    return np.sum(x * 2.0 + 1.0)
+
+  x = np.arange(8, dtype=np.float32)
+  spec = fused_sum.specialize(x)
+  # Operators IR is not formatted eagerly during compilation
+  assert spec.elaborated.operators is None
+  ops_text = spec.operators
+  assert "reduce " in ops_text and "fold(add" in ops_text
+  # Cached after first access
+  assert spec.elaborated.operators is ops_text
+  assert spec.elaborated._operators_thunk is None
+
+  # Wide outlined forward NanoGPT has no direct CPU inner loops in pk_entry
+  rng = np.random.default_rng(13)
+  tokens = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  targets = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  mask = np.tril(np.ones((8, 8), dtype=np.bool_))
+  p6 = init_params(32, 8, 16, 6, rng)
+  spec6 = par.jit(loss).specialize(p6, tokens, targets, mask)
+  assert len(spec6.function.subfunctions) >= 1
+  assert len(spec6.function.params) > 48
+  assert "#pragma clang optimize off" in spec6.source
+  # Ensure pragma wraps only pk_entry (after all pk_sub_* definitions)
+  assert spec6.source.index("pk_sub_0(") < spec6.source.index("#pragma clang optimize off")
+  assert spec6.source.index("#pragma clang optimize off") < spec6.source.index("PK_EXPORT int32_t pk_entry(")

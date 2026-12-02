@@ -446,7 +446,16 @@ def _sum(el, x, start=None):
     # the elements of a range are Python ints
     n = el.range_length(x)
     first, step = el.tmp(x.start), el.tmp(x.step)
-    return reduce_values(el, (n,), lambda idx: ops.iadd(first, ops.imul(idx[0], step)), combine, start, "sum")
+    return reduce_values(
+      el,
+      (n,),
+      lambda idx: ops.iadd(first, ops.imul(idx[0], step)),
+      combine,
+      start,
+      "sum",
+      known_ufunc=add,
+      known_python=True,
+    )
   if isinstance(x, RangeVal):
     x = el.range_array(x)
   if not isinstance(x, ArrayVal):
@@ -457,7 +466,17 @@ def _sum(el, x, start=None):
   def lane(v):
     v = npl._use(el, v)
     init = start if isinstance(start, Expr) else None
-    return reduce_values(el, v.shape, lambda idx: el.tmp(el.elem(v, idx), "x"), combine, init, "sum")
+    return reduce_values(
+      el,
+      v.shape,
+      lambda idx: el.tmp(el.elem(v, idx), "x"),
+      combine,
+      init,
+      "sum",
+      known_ufunc=add,
+      known_python=True,
+      elem_type=v.elt if v.buf is not None else None,
+    )
 
   if x.rank == 1:
     if isinstance(start, ArrayVal):

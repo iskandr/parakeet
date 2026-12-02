@@ -109,7 +109,9 @@ class ArrayMixin:
       self.writes_unknown = True
     else:
       for r in roots:
-        if r.param is not None:
+        if r.param is not None and not r.param.writes:
+          if self._write_journal is not None:
+            self._write_journal.append(r.param)
           r.param.writes = True
     t = self.tape
     while t is not None:
@@ -228,11 +230,12 @@ class ArrayMixin:
         self.state.strict.add(key)
       else:
         raise InternalError(f"could not resolve evaluation order of an array expression ({why})")
-    if defer and getattr(self, "_deferred_count", 0) < 64:
+    if defer and getattr(self, "_deferred_count", 0) < 512:
       self._deferred_restart = why
-      self._deferred_count = getattr(self, "_deferred_count", 0) + 1
-      if deferred_keys is not None:
-        deferred_keys.add(key)
+      if not already_deferred:
+        self._deferred_count = getattr(self, "_deferred_count", 0) + 1
+        if deferred_keys is not None:
+          deferred_keys.add(key)
       return
     raise Restart(why)
 
@@ -241,7 +244,12 @@ class ArrayMixin:
       roots = arr.roots
       for written in self.stores[arr.epoch :]:
         if self.may_alias(roots, written):
-          self.conflict(arr, "an array it reads was modified before it was evaluated")
+          self.conflict(
+            arr,
+            "an array it reads was modified before it was evaluated",
+            defer=self.journal is None,
+          )
+          break
       arr.epoch = len(self.stores)
 
   def consume(self, arr: ArrayVal) -> None:
