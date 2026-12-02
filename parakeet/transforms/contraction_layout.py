@@ -1,7 +1,61 @@
 """Properties of a staged IndexTile contraction shared by the scheduler and emitters."""
 
-from ..ndtypes import Float32
+from ..ndtypes import BFloat16, Float16, Float32, ScalarType
 from ..syntax import ir
+
+
+def match_low_precision_stage(stage: ir.TileStage) -> tuple[ScalarType, ir.Expr, set[int]] | None:
+  """Return ``(low_dtype, inner_expr, skip_assign_uids)`` when ``stage`` computes a
+  ``float16`` or ``bfloat16`` value widened to ``float32``.
+
+  Matches both direct loads (``float32(a[idx])``) and fused low-precision
+  prologues (e.g. ``float32(max(a[idx], 0.0:float16))``), returning the
+  unwidened low-precision expression and any dead widening ``Assign`` UIDs in
+  ``stage.body`` that can be omitted when storing natively as 16-bit in SMEM.
+  """
+  if stage.buf.type.elt != Float32:
+    return None
+  val = stage.value
+  if isinstance(val, ir.Cast) and val.type == Float32 and val.arg.type in (Float16, BFloat16):
+    return val.arg.type, val.arg, set()
+  # Unwrap straight-line Assigns in stage.body (reject if control flow is present).
+  if any(not isinstance(s, (ir.Assign, ir.Comment)) for s in stage.body):
+    return None
+  defs = {s.var.uid: s.value for s in stage.body if isinstance(s, ir.Assign)}
+  use_counts: dict[int, int] = {}
+  for s in stage.body:
+    if isinstance(s, ir.Assign):
+      for x in ir.walk_expr(s.value):
+        if isinstance(x, ir.Var):
+          use_counts[x.uid] = use_counts.get(x.uid, 0) + 1
+  skip: set[int] = set()
+  cur = val
+  for _ in range(8):
+    if isinstance(cur, ir.Cast) and cur.type == Float32 and cur.arg.type in (Float16, BFloat16):
+      return cur.arg.type, cur.arg, skip
+    if isinstance(cur, ir.Var) and cur.uid in defs:
+      nxt = defs[cur.uid]
+      if use_counts.get(cur.uid, 0) == 0:
+        skip.add(cur.uid)
+      cur = nxt
+    else:
+      break
+  return None
+
+
+def match_matrix_unit_precision(plan: ir.SharedTilePlan, row_idx: int, col_idx: int) -> str:
+  """Return ``'float16'``, ``'bfloat16'``, or ``'float32'`` for a matched matrix-unit plan.
+
+  When both row and col stages produce values of the same low-precision type
+  (``float16`` or ``bfloat16``) widened to ``float32``, the contraction can
+  execute natively on Ampere+ ``mma.sync.aligned.m16n8k16`` with exact IEEE
+  ``f16``/``bf16`` multiply and ``f32`` accumulate.
+  """
+  row_lp = match_low_precision_stage(plan.stages[row_idx])
+  col_lp = match_low_precision_stage(plan.stages[col_idx])
+  if row_lp is not None and col_lp is not None and row_lp[0] == col_lp[0]:
+    return row_lp[0].name
+  return "float32"
 
 
 def match_matrix_unit_plan(plan: ir.SharedTilePlan) -> tuple[int, int, ir.Fold, float] | None:

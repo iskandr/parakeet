@@ -558,7 +558,7 @@ for dt in (np.float32, np.float64, np.float16):
   b1 = (rng.integers(-8, 9, size=(16,)) / 4).astype(dt)
   b2 = (rng.integers(-8, 9, size=(6, 16)) / 4).astype(dt)
   rag = RaggedArray(x, offsets)
-  with pk.options(device_threshold=1, device_fallback="error", blas=False, tensor_cores=True):
+  with pk.options(device_threshold=1, device_fallback="error", blas=True, tensor_cores=True):
     out2 = run_shared_bias(rag, w2, b1)
     out3 = run_grouped_bias(rag, w3, b2)
     out3_1d = run_grouped_bias(rag, w3, b1)
