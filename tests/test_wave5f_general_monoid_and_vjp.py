@@ -656,3 +656,288 @@ print("wave5f-cuda-sim-ok")
   env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
   proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, check=False)
   assert proc.returncode == 0 and "wave5f-cuda-sim-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 5. Review Regressions: Non-Identity 2D Gather & Batch-1 Multi-Tile Scaling
+# ---------------------------------------------------------------------------
+
+
+def _cce_lse_minus_gather_rows(h, w, rows, cols):
+  logits = h @ w
+  m = np.max(logits, axis=1, keepdims=True)
+  lse = m[:, 0] + np.log(np.sum(np.exp(logits - m), axis=1))
+  return np.sum(lse - logits[rows, cols])
+
+
+def _cce_shifted_gather_rows(h, w, rows, cols):
+  logits = h @ w
+  m = np.max(logits, axis=1, keepdims=True)
+  z = logits - m
+  log_s = np.log(np.sum(np.exp(z), axis=1))
+  return np.sum(log_s - z[rows, cols])
+
+
+def _cce_lse_minus_scalar_row(h, w, cols):
+  logits = h @ w
+  m = np.max(logits, axis=1, keepdims=True)
+  lse = m[:, 0] + np.log(np.sum(np.exp(logits - m), axis=1))
+  return np.sum(lse - logits[0, cols])
+
+
+def _cce_lse_minus_arange(h, w, cols):
+  logits = h @ w
+  m = np.max(logits, axis=1, keepdims=True)
+  lse = m[:, 0] + np.log(np.sum(np.exp(logits - m), axis=1))
+  return np.sum(lse - logits[np.arange(logits.shape[0]), cols])
+
+
+@pytest.mark.parametrize("blas", [False, True])
+def test_non_identity_2d_gather_cce_regression(blas):
+  """Non-identity 2D gathers ``logits[rows, cols]`` (repeated rows, permuted rows,
+  or scalar row index) must NEVER be misclassified as per-row ``logits[i, cols[i]]``
+  in either forward ``monoid_tile`` or backward ``algebraic_vjp``."""
+  h = np.eye(3, dtype=np.float64)
+  w = np.array([[1, 3, 2, 4], [3, 2, 4, 1], [4, 1, 2, 3]], dtype=np.float64)
+  cols = np.array([0, 1, 2], dtype=np.int64)
+
+  def _ref_lse_gather(h_, w_, rows_, cols_):
+    logits = h_ @ w_
+    m = np.max(logits, axis=1, keepdims=True)
+    e = np.exp(logits - m)
+    s = np.sum(e, axis=1, keepdims=True)
+    probs = e / s
+    lse = m[:, 0] + np.log(s[:, 0])
+    loss = float(np.sum(lse - logits[rows_, cols_]))
+    dlogits = probs.copy()
+    np.add.at(dlogits, (rows_, cols_), -1.0)
+    return loss, dlogits @ w_.T, h_.T @ dlogits
+
+  def _ref_shifted_gather(h_, w_, rows_, cols_):
+    logits = h_ @ w_
+    m = np.max(logits, axis=1, keepdims=True)
+    z = logits - m
+    e = np.exp(z)
+    s = np.sum(e, axis=1, keepdims=True)
+    probs = e / s
+    loss = float(np.sum(np.log(s[:, 0]) - z[rows_, cols_]))
+    # d/dz of (log_s - z[rows, cols]) = probs - scatter(1 at rows, cols);
+    # and d/dlogits adds row-max pullback from z = logits - max(logits, axis=1)
+    dz = probs.copy()
+    np.add.at(dz, (rows_, cols_), -1.0)
+    # Row-max derivative: dm_i = -sum_j dz[i, j], flows to argmax_j(logits[i, j])
+    dm = -np.sum(dz, axis=1)
+    dlogits = dz.copy()
+    argmax_c = np.argmax(logits, axis=1)
+    for r_i in range(logits.shape[0]):
+      dlogits[r_i, argmax_c[r_i]] += dm[r_i]
+    return loss, dlogits @ w_.T, h_.T @ dlogits
+
+  for rows in (np.array([0, 0, 2], dtype=np.int64), np.array([2, 0, 1], dtype=np.int64)):
+    with pk.options(backend="c", blas=blas, verify=True):
+      val, (dh, dw) = value_and_grad(_cce_lse_minus_gather_rows, argnum=(0, 1))(h, w, rows, cols)
+    ref_val, ref_dh, ref_dw = _ref_lse_gather(h, w, rows, cols)
+    np.testing.assert_allclose(float(val), ref_val, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dh, ref_dh, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dw, ref_dw, rtol=1e-12, atol=1e-12)
+    _assert_finite_diff(
+      _cce_lse_minus_gather_rows, (h, w, rows, cols), (0, 1), (dh, dw), eps=1e-6, rtol=1e-6, atol=1e-6
+    )
+
+    with pk.options(backend="c", blas=blas, verify=True):
+      val_z, (dh_z, dw_z) = value_and_grad(_cce_shifted_gather_rows, argnum=(0, 1))(h, w, rows, cols)
+    ref_vz, ref_dhz, ref_dwz = _ref_shifted_gather(h, w, rows, cols)
+    np.testing.assert_allclose(float(val_z), ref_vz, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dh_z, ref_dhz, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dw_z, ref_dwz, rtol=1e-12, atol=1e-12)
+    _assert_finite_diff(
+      _cce_shifted_gather_rows, (h, w, rows, cols), (0, 1), (dh_z, dw_z), eps=1e-6, rtol=1e-6, atol=1e-6
+    )
+
+  # Scalar row index logits[0, cols] must also NOT be misclassified as logits[i, cols[i]]
+  with pk.options(backend="c", blas=blas, verify=True):
+    val_0, (dh_0, dw_0) = value_and_grad(_cce_lse_minus_scalar_row, argnum=(0, 1))(h, w, cols)
+  ref_v0, ref_dh0, ref_dw0 = _ref_lse_gather(h, w, np.zeros_like(cols), cols)
+  np.testing.assert_allclose(float(val_0), ref_v0, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(dh_0, ref_dh0, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(dw_0, ref_dw0, rtol=1e-12, atol=1e-12)
+
+  # Genuine identity arange(M) gather STILL matches and eliminates O(M*V) allocation!
+  (val_id, (dh_id, dw_id)), allocs_id = _capture_alloc_sizes(
+    value_and_grad(_cce_lse_minus_arange, argnum=(0, 1)), h, w, cols, backend="c", blas=False, verify=True
+  )
+  ref_vid, ref_dhid, ref_dwid = _ref_lse_gather(h, w, np.arange(3, dtype=np.int64), cols)
+  np.testing.assert_allclose(float(val_id), ref_vid, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(dh_id, ref_dhid, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(dw_id, ref_dwid, rtol=1e-12, atol=1e-12)
+  assert not _has_mn_alloc(allocs_id, "a1_n0_", "a2_n1_")
+
+
+def _softcap_attn_2d_loss(q, k, v, col_bias, temp):
+  cap = np.float32(25.0)
+  s = cap * np.tanh(((q @ k.T) * temp + col_bias) / cap)
+  m = np.max(s, axis=-1, keepdims=True)
+  e = np.exp(s - m)
+  return np.sum((e / np.sum(e, axis=-1, keepdims=True)) @ v)
+
+
+def _softcap_attn_4d_bias_loss(q, k, v, alibi):
+  sc = np.float32(1.0 / np.sqrt(q.shape[-1]))
+  cap = np.float32(25.0)
+  s = cap * np.tanh((q @ k.transpose((0, 1, 3, 2))) * sc / cap) + alibi
+  m = np.max(s, axis=-1, keepdims=True)
+  e = np.exp(s - m)
+  return np.sum((e / np.sum(e, axis=-1, keepdims=True)) @ v)
+
+
+def test_ephemeral_pairwise_vjp_multitile_batch1_scaling():
+  """Batch-1 and unbatched ephemeral-pairwise VJPs (softcap attention and z-loss CCE)
+  must emit multiple parallel tiles along M and N (``tile_shape[-1] < shape[-1]``,
+  never a single serial ``tile_shape == shape`` tile), allocate zero ``O(M*N)``
+  scratch, and remain race-free under multicore parallel execution."""
+  rng = np.random.default_rng(601)
+  m_len, n_len, d_dim = 256, 256, 16
+  q4 = rng.standard_normal((1, 1, m_len, d_dim)).astype(np.float32) * np.float32(0.25)
+  k4 = rng.standard_normal((1, 1, n_len, d_dim)).astype(np.float32) * np.float32(0.25)
+  v4 = rng.standard_normal((1, 1, n_len, d_dim)).astype(np.float32) * np.float32(0.25)
+  alibi = rng.standard_normal((1, 1, m_len, n_len)).astype(np.float32) * np.float32(0.05)
+
+  q2 = q4[0, 0].copy()
+  k2 = k4[0, 0].copy()
+  v2 = v4[0, 0].copy()
+  col_bias = rng.standard_normal((1, n_len)).astype(np.float32) * np.float32(0.1)
+  temp = np.float32(0.25)
+
+  def _capture_tiles_and_allocs(fn, *args, **opts):
+    captured_tiles: list[list[ir.IndexTile]] = []
+    captured_allocs: list[list[tuple[str, ir.Expr, ir.Expr | None]]] = []
+    orig_run = pipeline.run
+
+    def spy(ir_fn, options, trace=None):
+      # Snapshot pre-lowering IndexTiles emitted by algebraic_vjp (and monoid_tile)
+      stage_tiles: list[ir.IndexTile] = []
+
+      def _tr(stage, cur_fn):
+        if stage == "monoidal tiling":
+          stage_tiles[:] = [s for s in ir.walk_stmts(cur_fn.body) if isinstance(s, ir.IndexTile)]
+        if trace is not None:
+          trace(stage, cur_fn)
+
+      res = orig_run(ir_fn, options, trace=_tr)
+      captured_tiles.append(stage_tiles)
+      defs = {s.var.uid: s.value for s in ir.walk_stmts(ir_fn.body) if isinstance(s, ir.Assign)}
+      captured_allocs.append(
+        [
+          (s.var.name, s.count, defs.get(s.count.uid) if isinstance(s.count, ir.Var) else None)
+          for s in ir.walk_stmts(ir_fn.body)
+          if isinstance(s, ir.Alloc)
+        ]
+      )
+      return res
+
+    pipeline.run = spy
+    try:
+      with pk.options(**opts):
+        out = fn(*args)
+    finally:
+      pipeline.run = orig_run
+    return out, (captured_tiles[-1] if captured_tiles else []), (captured_allocs[-1] if captured_allocs else [])
+
+  # 1. Batch-1 4D softcap attention (M=256, N=256, active Q, K, V)
+  (val4, (dq4, dk4, dv4)), tiles4, allocs4 = _capture_tiles_and_allocs(
+    value_and_grad(_softcap_attn_loss, argnum=(0, 1, 2)), q4, k4, v4, backend="multicore", blas=False, verify=True
+  )
+  bwd_tiles4 = [
+    t for t in tiles4 if t.monoidal_tile is None and t.origin and t.origin[-1].name.startswith(("epqo", "epko"))
+  ]
+  assert len(bwd_tiles4) == 2, f"expected 2 multi-tile backward passes (Q & K/V), got {len(bwd_tiles4)}"
+  for t in bwd_tiles4:
+    assert t.parallel, "backward tile must be parallel"
+    assert isinstance(t.tile_shape[-1], ir.Const) and 1 < int(t.tile_shape[-1].value) < m_len
+  assert not _has_mn_alloc(allocs4, "a1_n2_", "a2_n2_")
+  _assert_finite_diff(_softcap_attn_loss, (q4, k4, v4), (0, 1, 2), (dq4, dk4, dv4), eps=2e-3, rtol=3e-3, atol=3e-3)
+
+  # 2. Batch-1 4D softcap attention with active broadcast ALiBi bias (M=256, N=256)
+  with pk.options(backend="multicore", blas=False, verify=True):
+    _val4b, (dq4b, dk4b, dv4b, dalibi) = value_and_grad(_softcap_attn_4d_bias_loss, argnum=(0, 1, 2, 3))(
+      q4, k4, v4, alibi
+    )
+  _assert_finite_diff(
+    _softcap_attn_4d_bias_loss,
+    (q4, k4, v4, alibi),
+    (0, 1, 2, 3),
+    (dq4b, dk4b, dv4b, dalibi),
+    eps=2e-3,
+    rtol=3e-3,
+    atol=3e-3,
+  )
+
+  # 3. Unbatched 2D softcap attention with column-only bias (1, N) and scalar temp (tests race-free Q + K ext grads!)
+  (val2, (dq2, dk2, dv2, dcb, dtemp)), tiles2, allocs2 = _capture_tiles_and_allocs(
+    value_and_grad(_softcap_attn_2d_loss, argnum=(0, 1, 2, 3, 4)),
+    q2,
+    k2,
+    v2,
+    col_bias,
+    temp,
+    backend="multicore",
+    blas=False,
+    verify=True,
+  )
+  bwd_tiles2 = [
+    t for t in tiles2 if t.monoidal_tile is None and t.origin and t.origin[-1].name.startswith(("epqo", "epko"))
+  ]
+  assert len(bwd_tiles2) == 2
+  for t in bwd_tiles2:
+    assert t.parallel
+    assert isinstance(t.tile_shape[-1], ir.Const) and 1 < int(t.tile_shape[-1].value) < m_len
+  assert not _has_mn_alloc(allocs2, "a1_n0_", "a2_n0_")
+  _assert_finite_diff(
+    _softcap_attn_2d_loss,
+    (q2, k2, v2, col_bias, temp),
+    (0, 1, 2, 3),
+    (dq2, dk2, dv2, dcb),
+    eps=2e-3,
+    rtol=3e-3,
+    atol=3e-3,
+  )
+  # Also verify scalar temp gradient against finite differences!
+  eps_t = 1e-3
+  num_t = (
+    float(
+      _softcap_attn_2d_loss(
+        q2.astype(np.float64),
+        k2.astype(np.float64),
+        v2.astype(np.float64),
+        col_bias.astype(np.float64),
+        np.float64(temp) + eps_t,
+      )
+    )
+    - float(
+      _softcap_attn_2d_loss(
+        q2.astype(np.float64),
+        k2.astype(np.float64),
+        v2.astype(np.float64),
+        col_bias.astype(np.float64),
+        np.float64(temp) - eps_t,
+      )
+    )
+  ) / (2.0 * eps_t)
+  np.testing.assert_allclose(float(dtemp), num_t, rtol=3e-3, atol=3e-3)
+
+  # 4. Unbatched 2D z-loss CCE at M=256, V=256 emits multi-tile parallel Q & K backward passes
+  h_big = rng.standard_normal((m_len, d_dim)).astype(np.float32) * np.float32(0.25)
+  w_big = rng.standard_normal((d_dim, n_len)).astype(np.float32) * np.float32(0.25)
+  tgt_big = rng.integers(0, n_len, size=(m_len,), dtype=np.int64)
+  (_vz, (dh_z, dw_z)), tiles_z, allocs_z = _capture_tiles_and_allocs(
+    value_and_grad(_zloss_cce, argnum=(0, 1)), h_big, w_big, tgt_big, backend="multicore", blas=False, verify=True
+  )
+  bwd_tiles_z = [
+    t for t in tiles_z if t.monoidal_tile is None and t.origin and t.origin[-1].name.startswith(("erqo", "erko"))
+  ]
+  assert len(bwd_tiles_z) == 2
+  for t in bwd_tiles_z:
+    assert t.parallel
+    assert isinstance(t.tile_shape[-1], ir.Const) and 1 < int(t.tile_shape[-1].value) < m_len
+  assert not _has_mn_alloc(allocs_z, "a1_n0_", "a2_n1_")
+  _assert_finite_diff(_zloss_cce, (h_big, w_big, tgt_big), (0, 1), (dh_z, dw_z), eps=2e-3, rtol=3e-3, atol=3e-3)

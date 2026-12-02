@@ -1744,6 +1744,10 @@ def _emit_pairwise_score_fwd_and_bwd(
   return s_acc
 
 
+_EPHEMERAL_TILE_M = 32
+_EPHEMERAL_TILE_N = 32
+
+
 def _emit_pairwise_score_grad_accum(
   el,
   spec: _PairwiseScoreSpec,
@@ -1763,30 +1767,37 @@ def _emit_pairwise_score_grad_accum(
   i_blk: list[Stmt],
   scope: Scope,
 ) -> None:
-  """Accumulate ``dS_0`` back into ``dq_arr[row_i, :]`` and ``dk_arr[row_j, :]``
+  """Accumulate ``dS_0`` back into ``dq_arr[row_i, :]`` and/or ``dk_arr[row_j, :]``
   using Parakeet's own :func:`derivatives.backprop` on the pairwise feature kernel."""
   if not (active_q or active_k):
     return
   if spec.kind == "dot":
-    assert dq_arr is not None and dk_arr is not None
-    emit_stage_axpy_pair(
-      i_blk,
-      k_dim,
-      dq_arr,
-      row_i,
-      dk_arr,
-      row_j,
-      q_st,
-      i_lp,
-      k_st,
-      j_lp,
-      ds0,
-      elt,
-      "epdk",
-      active_q,
-      active_k,
-      _inline_stage,
-    )
+    if active_q and active_k:
+      assert dq_arr is not None and dk_arr is not None
+      emit_stage_axpy_pair(
+        i_blk,
+        k_dim,
+        dq_arr,
+        row_i,
+        dk_arr,
+        row_j,
+        q_st,
+        i_lp,
+        k_st,
+        j_lp,
+        ds0,
+        elt,
+        "epdk",
+        True,
+        True,
+        _inline_stage,
+      )
+    elif active_q:
+      assert dq_arr is not None
+      emit_stage_axpy(i_blk, k_dim, dq_arr, row_i, k_st, j_lp, ds0, elt, "epdq", _inline_stage)
+    else:
+      assert dk_arr is not None
+      emit_stage_axpy(i_blk, k_dim, dk_arr, row_j, q_st, i_lp, ds0, elt, "epdk", _inline_stage)
     return
   assert spec.q_exp_val is not None and spec.k_exp_val is not None
   dq_base = Var("epdq_b", I)
@@ -1826,28 +1837,39 @@ def _emit_pairwise_score_grad_accum(
 def _alloc_ext_grad_targets(
   el, ext_inputs: list, ext_active: list[bool], batch_shape: tuple[Expr, ...], m_dim: Expr, n_dim: Expr, elt: ScalarType
 ):
-  """Allocate race-free gradient accumulators for active external inputs in ``ew_nodes``."""
-  targets: list[tuple[str, ArrayVal | None, bool, bool]] = []  # (kind, buf_arr, bcast_m, bcast_n)
+  """Allocate race-free gradient accumulators for active external inputs in ``ew_nodes``.
+
+  Each entry is ``(kind, owner, buf_arr, bcast_m, bcast_n)`` where ``owner`` is:
+  - ``"q"``: accumulated during the query-tiled pass (disjoint per query tile ``i_lp``).
+    Scalars and ``(1, 1)`` arrays allocate ``m_dim`` slots (``O(B * M)`` memory, zero atomics)
+    which :func:`_push_ext_grads_to_tape` reduces back to the target shape.
+  - ``"k"``: accumulated during the key-tiled pass for column-only ``(1, N)`` arrays
+    (disjoint per key tile ``j_lp``).
+  - ``"none"``: inactive input.
+  """
+  targets: list[tuple[str, str, ArrayVal | None, bool, bool]] = []
   for ext, act in zip(ext_inputs, ext_active):
     if not act:
-      targets.append(("none", None, False, False))
+      targets.append(("none", "none", None, False, False))
     elif isinstance(ext, ArrayVal):
       bcast_m = ext.rank < 2 or (isinstance(ext.shape[-2], Const) and int(ext.shape[-2].value) == 1)
       bcast_n = ext.rank < 1 or (isinstance(ext.shape[-1], Const) and int(ext.shape[-1].value) == 1)
-      em = ONE if bcast_m else m_dim
-      en = ONE if bcast_n else n_dim
-      arr = el.alloc_array(elt, (*batch_shape, em, en), zero=True, label="dep_ext")
-      targets.append(("arr", arr, bcast_m, bcast_n))
+      if bcast_m and not bcast_n:
+        arr = el.alloc_array(elt, (*batch_shape, ONE, n_dim), zero=True, label="dep_ext")
+        targets.append(("arr", "k", arr, True, False))
+      else:
+        en = ONE if bcast_n else n_dim
+        arr = el.alloc_array(elt, (*batch_shape, m_dim, en), zero=True, label="dep_ext")
+        targets.append(("arr", "q", arr, False, bcast_n))
     else:
-      sc_shape = batch_shape if batch_shape else (ONE,)
-      arr = el.alloc_array(elt, sc_shape, zero=True, label="dep_sc")
-      targets.append(("scalar", arr, True, True))
+      arr = el.alloc_array(elt, (*batch_shape, m_dim), zero=True, label="dep_sc")
+      targets.append(("scalar", "q", arr, False, True))
   return targets
 
 
 def _accum_ext_grads_in_loop(
   i_blk: list[Stmt],
-  ext_targets: list[tuple[str, ArrayVal | None, bool, bool]],
+  ext_targets: list[tuple[str, str, ArrayVal | None, bool, bool]],
   adjs: dict[str, Expr],
   b_vars: tuple[Var, ...],
   batch_shape: tuple[Expr, ...],
@@ -1856,9 +1878,10 @@ def _accum_ext_grads_in_loop(
   m_dim: Expr,
   n_dim: Expr,
   elt: ScalarType,
+  pass_owner: str,
 ) -> None:
-  for idx_e, (kind, arr, bcast_m, bcast_n) in enumerate(ext_targets):
-    if kind == "none" or arr is None:
+  for idx_e, (kind, owner, arr, bcast_m, bcast_n) in enumerate(ext_targets):
+    if kind == "none" or arr is None or owner != pass_owner:
       continue
     adj_e = cast(adjs.get(f"ext_{idx_e}", Const(0.0, elt)), elt)
     if kind == "arr":
@@ -1869,16 +1892,16 @@ def _accum_ext_grads_in_loop(
       pos = row_major_index((*b_vars, r_c, c_c), (*batch_shape, em, en))
       i_blk.append(Store(arr.buf, pos, ops.prim("add", (Load(arr.buf, pos), adj_e), elt)))
     else:
-      pos = row_major_index(b_vars, batch_shape) if batch_shape else ZERO
+      pos = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
       i_blk.append(Store(arr.buf, pos, ops.prim("add", (Load(arr.buf, pos), adj_e), elt)))
 
 
 def _push_ext_grads_to_tape(
-  tape, el, ext_inputs: list, ext_targets: list[tuple[str, ArrayVal | None, bool, bool]]
+  tape, el, ext_inputs: list, ext_targets: list[tuple[str, str, ArrayVal | None, bool, bool]]
 ) -> None:
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
 
-  for ext, (kind, arr, _bm, _bn) in zip(ext_inputs, ext_targets):
+  for ext, (kind, _owner, arr, _bm, _bn) in zip(ext_inputs, ext_targets):
     if kind == "none" or arr is None:
       continue
     el.record_store(arr)
@@ -1892,7 +1915,9 @@ def _push_ext_grads_to_tape(
 def _bwd_ephemeral_pairwise_attn(tape, el, node, g: ArrayVal) -> None:
   """General ephemeral-pairwise tile-rematerialized VJP for attention / kernel smoothing
   (softcap, sigmoid, RBF, L1, cosine, Cauchy, ALiBi, arbitrary masks): saves ZERO ``O(M*N)``
-  forward tensors and differentiates the score transform & feature kernel via Parakeet's AD."""
+  forward tensors, differentiates the score transform & feature kernel via Parakeet's AD,
+  and partitions backward across parallel query tiles (``dQ`` + query/scalar external grads)
+  and parallel key tiles (``dK`` / ``dV`` + key-only external grads) with zero races."""
   (
     spec,
     ew_nodes,
@@ -1931,122 +1956,162 @@ def _bwd_ephemeral_pairwise_attn(tape, el, node, g: ArrayVal) -> None:
   n_dim, d_dim = spec.k_view.shape[-2], v_view.shape[-1]
 
   d_arr = emit_row_dot(el, g, o_out) if is_softmax else None
-  dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="ep_dq")
-  dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="ep_dk")
-  dv_arr = el.alloc_array(elt, (*batch_shape, n_dim, d_dim), zero=True, label="ep_dv")
+  dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="ep_dq") if active_q else None
+  dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="ep_dk") if active_k else None
+  dv_arr = el.alloc_array(elt, (*batch_shape, n_dim, d_dim), zero=True, label="ep_dv") if active_v else None
   ext_targets = _alloc_ext_grad_targets(el, ext_inputs, ext_active, batch_shape, m_dim, n_dim, elt)
 
-  tile_shape_all = (*batch_shape, n_dim) if batch_shape else (n_dim,)
-  t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), None) if batch_shape else (n_dim,)
-  origin = tuple(Var("epo", I) for _ in tile_shape_all)
-  extent = tuple(Var("epe", I) for _ in tile_shape_all)
-  b_vars = origin[:-1] if batch_shape else ()
+  need_q_pass = active_q or any(owner == "q" for _k, owner, _a, _bm, _bn in ext_targets)
+  need_k_pass = active_k or active_v or any(owner == "k" for _k, owner, _a, _bm, _bn in ext_targets)
 
-  q_st = _stage_from_array(el, spec.q_view, b_vars, "epq")
-  k_st = _stage_from_array(el, spec.k_view, b_vars, "epk")
-  v_st = _stage_from_array(el, v_view, b_vars, "epv")
-  do_st = _stage_from_array(el, g, b_vars, "epdo")
-  ext_stages: list[TileStage | None] = [
-    _stage_from_any_broadcast(el, ext, b_vars, batch_shape, f"epx{idx_e}") if isinstance(ext, ArrayVal) else None
-    for idx_e, ext in enumerate(ext_inputs)
-  ]
+  def _emit_attn_pass(pass_owner: str) -> None:
+    is_q_pass = pass_owner == "q"
+    outer_dim = m_dim if is_q_pass else n_dim
+    tile_sz = Const(_EPHEMERAL_TILE_M if is_q_pass else _EPHEMERAL_TILE_N, I)
+    tile_shape_all = (*batch_shape, outer_dim)
+    t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), tile_sz)
+    pfx = "epq" if is_q_pass else "epk"
+    origin = tuple(Var(f"{pfx}o", I) for _ in tile_shape_all)
+    extent = tuple(Var(f"{pfx}e", I) for _ in tile_shape_all)
+    b_vars = origin[:-1]
+    t_base = origin[-1]
+    t_ext = extent[-1]
 
-  body: list[Stmt] = []
-  scope = Scope("loop")
-  j_lp = Var("epj", I)
-  j_blk: list[Stmt] = []
-  i_lp = Var("epi", I)
-  i_blk: list[Stmt] = []
+    q_st = _stage_from_array(el, spec.q_view, b_vars, f"{pfx}_q")
+    k_st = _stage_from_array(el, spec.k_view, b_vars, f"{pfx}_k")
+    v_st = _stage_from_array(el, v_view, b_vars, f"{pfx}_v")
+    do_st = _stage_from_array(el, g, b_vars, f"{pfx}_do")
+    ext_stages: list[TileStage | None] = [
+      _stage_from_any_broadcast(el, ext, b_vars, batch_shape, f"{pfx}_x{idx_e}") if isinstance(ext, ArrayVal) else None
+      for idx_e, ext in enumerate(ext_inputs)
+    ]
 
-  s0_acc = _emit_pairwise_score_fwd_and_bwd(el, spec, q_st, k_st, i_lp, j_lp, k_dim, elt, i_blk, scope)
-  s0_leaf = Var("eps0", elt)
-  i_blk.append(Assign(s0_leaf, s0_acc))
+    body: list[Stmt] = []
+    scope = Scope("loop")
+    i_lp = Var(f"{pfx}_i", I)
+    j_lp = Var(f"{pfx}_j", I)
+    outer_blk: list[Stmt] = []
+    inner_blk: list[Stmt] = []
 
-  seed_env: dict[int, Var] = {id(spec.s0_val): s0_leaf}
-  seed_vals: list[tuple[Any, Var]] = [(spec.s0_val, s0_leaf)]
-  leaf_tags: dict[int, str] = {s0_leaf.uid: "s0"}
-  for idx_e, (ext, st_e) in enumerate(zip(ext_inputs, ext_stages)):
-    if st_e is not None:
-      ev = _inline_stage(st_e, (i_lp, j_lp), i_blk)
-      lv = Var(f"epxl{idx_e}", ev.type)
-      i_blk.append(Assign(lv, ev))
-    else:
-      lv = Var(f"epxl{idx_e}", ext.type)
-      i_blk.append(Assign(lv, ext))
-    seed_env[id(ext)] = lv
-    seed_vals.append((ext, lv))
-    leaf_tags[lv.uid] = f"ext_{idx_e}"
+    s0_acc = _emit_pairwise_score_fwd_and_bwd(el, spec, q_st, k_st, i_lp, j_lp, k_dim, elt, inner_blk, scope)
+    s0_leaf = Var(f"{pfx}_s0", elt)
+    inner_blk.append(Assign(s0_leaf, s0_acc))
 
-  row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
-  row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
-  dp_acc = emit_stage_dot(i_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, "epdp", _inline_stage)
-  p_box: list[Var] = []
+    seed_env: dict[int, Var] = {id(spec.s0_val): s0_leaf}
+    seed_vals: list[tuple[Any, Var]] = [(spec.s0_val, s0_leaf)]
+    leaf_tags: dict[int, str] = {s0_leaf.uid: "s0"}
+    for idx_e, (ext, st_e) in enumerate(zip(ext_inputs, ext_stages)):
+      if st_e is not None:
+        ev = _inline_stage(st_e, (i_lp, j_lp), inner_blk)
+        lv = Var(f"{pfx}_xl{idx_e}", ev.type)
+        inner_blk.append(Assign(lv, ev))
+      else:
+        lv = Var(f"{pfx}_xl{idx_e}", ext.type)
+        inner_blk.append(Assign(lv, ext))
+      seed_env[id(ext)] = lv
+      seed_vals.append((ext, lv))
+      leaf_tags[lv.uid] = f"ext_{idx_e}"
 
-  def _seed_cot(s_eff: Expr) -> Expr:
-    if is_softmax:
-      assert d_arr is not None
-      lse_i = ops.prim(
-        "add",
-        (
-          Load(m_flat.buf, iadd(m_flat.offset, row_i)),
-          ops.prim("log", (Load(l_flat.buf, iadd(l_flat.offset, row_i)),), elt),
-        ),
-        elt,
-      )
-      d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
-      p_v = Var("epp", elt)
-      i_blk.append(Assign(p_v, ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)))
+    row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
+    row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
+    dp_acc = emit_stage_dot(inner_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, f"{pfx}_dp", _inline_stage)
+    p_box: list[Var] = []
+
+    def _seed_cot(s_eff: Expr) -> Expr:
+      if is_softmax:
+        assert d_arr is not None
+        lse_i = ops.prim(
+          "add",
+          (
+            Load(m_flat.buf, iadd(m_flat.offset, row_i)),
+            ops.prim("log", (Load(l_flat.buf, iadd(l_flat.offset, row_i)),), elt),
+          ),
+          elt,
+        )
+        d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
+        p_v = Var(f"{pfx}_p", elt)
+        inner_blk.append(Assign(p_v, ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)))
+        p_box.append(p_v)
+        return ops.prim("mul", (p_v, ops.prim("sub", (dp_acc, d_i), elt)), elt)
+      p_v = Var(f"{pfx}_p", elt)
+      inner_blk.append(Assign(p_v, cast(s_eff, elt)))
       p_box.append(p_v)
-      return ops.prim("mul", (p_v, ops.prim("sub", (dp_acc, d_i), elt)), elt)
-    p_v = Var("epp", elt)
-    i_blk.append(Assign(p_v, cast(s_eff, elt)))
-    p_box.append(p_v)
-    return dp_acc
+      return dp_acc
 
-  _, adjs = _replay_and_backprop_scalar_dag(el, ew_nodes, seed_env, seed_vals, leaf_tags, i_blk, scope, elt, _seed_cot)
-  p_ij = p_box[0]
-  ds0_v = Var("epds0", elt)
-  i_blk.append(Assign(ds0_v, cast(adjs["s0"], elt)))
-
-  if active_v:
-    emit_stage_axpy(i_blk, d_dim, dv_arr, row_j, do_st, i_lp, p_ij, elt, "epdv", _inline_stage)
-  _emit_pairwise_score_grad_accum(
-    el, spec, q_st, k_st, dq_arr, dk_arr, row_i, row_j, i_lp, j_lp, k_dim, ds0_v, elt, active_q, active_k, i_blk, scope
-  )
-  _accum_ext_grads_in_loop(i_blk, ext_targets, adjs, b_vars, batch_shape, i_lp, j_lp, m_dim, n_dim, elt)
-
-  j_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, i_blk, Scope("loop")))
-  body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
-  body.append(ReleaseScope(scope))
-
-  el.emit(
-    IndexTile(
-      shape=tile_shape_all,
-      tile_shape=t_shape,
-      origin=origin,
-      extent=extent,
-      stages=[],
-      body=body,
-      scope=scope,
-      level="shared",
-      parallel=True,
-      loc=el.loc(),
-      monoidal_tile=None,
+    _, adjs = _replay_and_backprop_scalar_dag(
+      el, ew_nodes, seed_env, seed_vals, leaf_tags, inner_blk, scope, elt, _seed_cot
     )
-  )
-  el.record_store(dq_arr)
-  el.record_store(dk_arr)
-  el.record_store(dv_arr)
+    p_ij = p_box[0]
+    ds0_v = Var(f"{pfx}_ds0", elt)
+    inner_blk.append(Assign(ds0_v, cast(adjs["s0"], elt)))
 
-  if active_q:
+    if not is_q_pass and active_v:
+      assert dv_arr is not None
+      emit_stage_axpy(inner_blk, d_dim, dv_arr, row_j, do_st, i_lp, p_ij, elt, f"{pfx}_dv", _inline_stage)
+    _emit_pairwise_score_grad_accum(
+      el,
+      spec,
+      q_st,
+      k_st,
+      dq_arr if is_q_pass else None,
+      dk_arr if not is_q_pass else None,
+      row_i,
+      row_j,
+      i_lp,
+      j_lp,
+      k_dim,
+      ds0_v,
+      elt,
+      active_q if is_q_pass else False,
+      active_k if not is_q_pass else False,
+      inner_blk,
+      scope,
+    )
+    _accum_ext_grads_in_loop(
+      inner_blk, ext_targets, adjs, b_vars, batch_shape, i_lp, j_lp, m_dim, n_dim, elt, pass_owner
+    )
+
+    if is_q_pass:
+      outer_blk.append(ForRange(j_lp, ZERO, n_dim, ONE, inner_blk, Scope("loop")))
+      body.append(ForRange(i_lp, t_base, iadd(t_base, t_ext), ONE, outer_blk, Scope("loop")))
+    else:
+      outer_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, inner_blk, Scope("loop")))
+      body.append(ForRange(j_lp, t_base, iadd(t_base, t_ext), ONE, outer_blk, Scope("loop")))
+    body.append(ReleaseScope(scope))
+
+    el.emit(
+      IndexTile(
+        shape=tile_shape_all,
+        tile_shape=t_shape,
+        origin=origin,
+        extent=extent,
+        stages=[],
+        body=body,
+        scope=scope,
+        level="shared",
+        parallel=True,
+        loc=el.loc(),
+        monoidal_tile=None,
+      )
+    )
+
+  if need_q_pass:
+    _emit_attn_pass("q")
+  if need_k_pass:
+    _emit_attn_pass("k")
+
+  if dq_arr is not None:
+    el.record_store(dq_arr)
     tape.add(el, spec.q_view, _reduce_broadcast_grad(el, dq_arr, spec.q_view))
-  if active_k:
+  if dk_arr is not None:
+    el.record_store(dk_arr)
     if spec.k_transposed:
       perm = tuple(range(len(batch_shape))) + (len(batch_shape) + 1, len(batch_shape))
       tape.add(el, el.transpose(spec.k_view, perm), el.transpose(dk_arr, perm))
     else:
       tape.add(el, spec.k_view, _reduce_broadcast_grad(el, dk_arr, spec.k_view))
-  if active_v:
+  if dv_arr is not None:
+    el.record_store(dv_arr)
     tape.add(el, v_view, dv_arr)
   _push_ext_grads_to_tape(tape, el, ext_inputs, ext_targets)
 
@@ -2086,7 +2151,8 @@ class _EphemeralRowSummaryGroup:
 
 def _bwd_ephemeral_row_summary_member(tape, el, node, g: ArrayVal) -> None:
   """Stash cotangent for one ``O(M)`` summary output; on the earliest live boundary node,
-  run ONE tile-rematerialized pass over ``(j, i)`` combining all summary gradients."""
+  run race-free multi-tile parallel rematerialized passes partitioned across ``M`` (for ``dQ``
+  and query/scalar external grads) and ``N`` (for ``dK`` and column-only external grads)."""
   group: _EphemeralRowSummaryGroup
   role: str
   group, role = node.info[1]
@@ -2149,138 +2215,313 @@ def _bwd_ephemeral_row_summary_member(tape, el, node, g: ArrayVal) -> None:
     if g_row_sum.buf is None or not g_row_sum.contig:
       g_row_sum = el.as_concrete(g_row_sum)
 
-  dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="er_dq")
-  dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="er_dk")
+  dq_arr = el.alloc_array(elt, (*batch_shape, m_dim, k_dim), zero=True, label="er_dq") if group.active_q else None
+  dk_arr = el.alloc_array(elt, (*batch_shape, n_dim, k_dim), zero=True, label="er_dk") if group.active_k else None
   ext_targets = _alloc_ext_grad_targets(el, group.ext_inputs, group.ext_active, batch_shape, m_dim, n_dim, elt)
 
-  tile_shape_all = (*batch_shape, n_dim) if batch_shape else (n_dim,)
-  t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), None) if batch_shape else (n_dim,)
-  origin = tuple(Var("ero", I) for _ in tile_shape_all)
-  extent = tuple(Var("ere", I) for _ in tile_shape_all)
-  b_vars = origin[:-1] if batch_shape else ()
+  need_q_pass = group.active_q or any(owner == "q" for _k, owner, _a, _bm, _bn in ext_targets)
+  need_k_pass = group.active_k or any(owner == "k" for _k, owner, _a, _bm, _bn in ext_targets)
 
-  q_st = _stage_from_array(el, spec.q_view, b_vars, "erq")
-  k_st = _stage_from_array(el, spec.k_view, b_vars, "erk")
-  ext_stages: list[TileStage | None] = [
-    _stage_from_any_broadcast(el, ext, b_vars, batch_shape, f"erx{idx_e}") if isinstance(ext, ArrayVal) else None
-    for idx_e, ext in enumerate(group.ext_inputs)
-  ]
+  def _emit_summary_pass(pass_owner: str) -> None:
+    is_q_pass = pass_owner == "q"
+    outer_dim = m_dim if is_q_pass else n_dim
+    tile_sz = Const(_EPHEMERAL_TILE_M if is_q_pass else _EPHEMERAL_TILE_N, I)
+    tile_shape_all = (*batch_shape, outer_dim)
+    t_shape: tuple[Expr | None, ...] = (*(ONE,) * len(batch_shape), tile_sz)
+    pfx = "erq" if is_q_pass else "erk"
+    origin = tuple(Var(f"{pfx}o", I) for _ in tile_shape_all)
+    extent = tuple(Var(f"{pfx}e", I) for _ in tile_shape_all)
+    b_vars = origin[:-1]
+    t_base = origin[-1]
+    t_ext = extent[-1]
 
-  body: list[Stmt] = []
-  scope = Scope("loop")
-  zero_c = Const(0.0, elt)
-  j_lp = Var("erj", I)
-  j_blk: list[Stmt] = []
-  i_lp = Var("eri", I)
-  i_blk: list[Stmt] = []
+    q_st = _stage_from_array(el, spec.q_view, b_vars, f"{pfx}_q")
+    k_st = _stage_from_array(el, spec.k_view, b_vars, f"{pfx}_k")
+    ext_stages: list[TileStage | None] = [
+      _stage_from_any_broadcast(el, ext, b_vars, batch_shape, f"{pfx}_x{idx_e}") if isinstance(ext, ArrayVal) else None
+      for idx_e, ext in enumerate(group.ext_inputs)
+    ]
 
-  s0_acc = _emit_pairwise_score_fwd_and_bwd(el, spec, q_st, k_st, i_lp, j_lp, k_dim, elt, i_blk, scope)
-  s0_leaf = Var("ers0", elt)
-  i_blk.append(Assign(s0_leaf, s0_acc))
+    body: list[Stmt] = []
+    scope = Scope("loop")
+    zero_c = Const(0.0, elt)
+    i_lp = Var(f"{pfx}_i", I)
+    j_lp = Var(f"{pfx}_j", I)
+    outer_blk: list[Stmt] = []
+    inner_blk: list[Stmt] = []
 
-  seed_env: dict[int, Var] = {id(spec.s0_val): s0_leaf}
-  seed_vals: list[tuple[Any, Var]] = [(spec.s0_val, s0_leaf)]
-  leaf_tags: dict[int, str] = {s0_leaf.uid: "s0"}
-  for idx_e, (ext, st_e) in enumerate(zip(group.ext_inputs, ext_stages)):
-    if st_e is not None:
-      ev = _inline_stage(st_e, (i_lp, j_lp), i_blk)
-      lv = Var(f"erxl{idx_e}", ev.type)
-      i_blk.append(Assign(lv, ev))
-    else:
-      lv = Var(f"erxl{idx_e}", ext.type)
-      i_blk.append(Assign(lv, ext))
-    seed_env[id(ext)] = lv
-    seed_vals.append((ext, lv))
-    leaf_tags[lv.uid] = f"ext_{idx_e}"
+    s0_acc = _emit_pairwise_score_fwd_and_bwd(el, spec, q_st, k_st, i_lp, j_lp, k_dim, elt, inner_blk, scope)
+    s0_leaf = Var(f"{pfx}_s0", elt)
+    inner_blk.append(Assign(s0_leaf, s0_acc))
 
-  row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
-  row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
+    seed_env: dict[int, Var] = {id(spec.s0_val): s0_leaf}
+    seed_vals: list[tuple[Any, Var]] = [(spec.s0_val, s0_leaf)]
+    leaf_tags: dict[int, str] = {s0_leaf.uid: "s0"}
+    for idx_e, (ext, st_e) in enumerate(zip(group.ext_inputs, ext_stages)):
+      if st_e is not None:
+        ev = _inline_stage(st_e, (i_lp, j_lp), inner_blk)
+        lv = Var(f"{pfx}_xl{idx_e}", ev.type)
+        inner_blk.append(Assign(lv, ev))
+      else:
+        lv = Var(f"{pfx}_xl{idx_e}", ext.type)
+        inner_blk.append(Assign(lv, ext))
+      seed_env[id(ext)] = lv
+      seed_vals.append((ext, lv))
+      leaf_tags[lv.uid] = f"ext_{idx_e}"
 
-  def _seed_cot(s_eff: Expr) -> Expr:
-    ds_tot: Expr | None = None
-    if g_lse is not None and m_flat is not None and s_flat is not None:
-      lse_i = ops.prim(
-        "add",
-        (
-          Load(m_flat.buf, iadd(m_flat.offset, row_i)),
-          ops.prim("log", (Load(s_flat.buf, iadd(s_flat.offset, row_i)),), elt),
-        ),
-        elt,
-      )
-      p_ij = ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)
-      gl_i = Load(g_lse.buf, iadd(g_lse.offset, row_i))
-      ds_tot = ops.prim("mul", (gl_i, p_ij), elt)
-    if g_picked is not None and tgt_arr is not None:
-      t_raw = Var("ert_r", I)
-      i_blk.append(Assign(t_raw, cast(Load(tgt_arr.buf, iadd(tgt_arr.offset, row_i)), I)))
-      t_i = Var("ert", I)
-      i_blk.append(Assign(t_i, ops.select(cmp("lt", t_raw, ZERO), iadd(t_raw, n_dim), t_raw)))
-      gp_i = Load(g_picked.buf, iadd(g_picked.offset, row_i))
-      pk_term = ops.select(cmp("eq", j_lp, t_i), gp_i, zero_c)
-      ds_tot = pk_term if ds_tot is None else ops.prim("add", (ds_tot, pk_term), elt)
-    if g_row_sum is not None:
-      gr_i = Load(g_row_sum.buf, iadd(g_row_sum.offset, row_i))
-      ds_tot = gr_i if ds_tot is None else ops.prim("add", (ds_tot, gr_i), elt)
-    return zero_c if ds_tot is None else ds_tot
+    row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
+    row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
 
-  _, adjs = _replay_and_backprop_scalar_dag(
-    el, group.ew_nodes, seed_env, seed_vals, leaf_tags, i_blk, scope, elt, _seed_cot
-  )
-  ds0_v = Var("erds0", elt)
-  i_blk.append(Assign(ds0_v, cast(adjs["s0"], elt)))
+    def _seed_cot(s_eff: Expr) -> Expr:
+      ds_tot: Expr | None = None
+      if g_lse is not None and m_flat is not None and s_flat is not None:
+        lse_i = ops.prim(
+          "add",
+          (
+            Load(m_flat.buf, iadd(m_flat.offset, row_i)),
+            ops.prim("log", (Load(s_flat.buf, iadd(s_flat.offset, row_i)),), elt),
+          ),
+          elt,
+        )
+        p_ij = ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)
+        gl_i = Load(g_lse.buf, iadd(g_lse.offset, row_i))
+        ds_tot = ops.prim("mul", (gl_i, p_ij), elt)
+      if g_picked is not None and tgt_arr is not None:
+        t_raw = Var(f"{pfx}_tr", I)
+        inner_blk.append(Assign(t_raw, cast(Load(tgt_arr.buf, iadd(tgt_arr.offset, row_i)), I)))
+        t_i = Var(f"{pfx}_t", I)
+        inner_blk.append(Assign(t_i, ops.select(cmp("lt", t_raw, ZERO), iadd(t_raw, n_dim), t_raw)))
+        gp_i = Load(g_picked.buf, iadd(g_picked.offset, row_i))
+        pk_term = ops.select(cmp("eq", j_lp, t_i), gp_i, zero_c)
+        ds_tot = pk_term if ds_tot is None else ops.prim("add", (ds_tot, pk_term), elt)
+      if g_row_sum is not None:
+        gr_i = Load(g_row_sum.buf, iadd(g_row_sum.offset, row_i))
+        ds_tot = gr_i if ds_tot is None else ops.prim("add", (ds_tot, gr_i), elt)
+      return zero_c if ds_tot is None else ds_tot
 
-  _emit_pairwise_score_grad_accum(
-    el,
-    spec,
-    q_st,
-    k_st,
-    dq_arr,
-    dk_arr,
-    row_i,
-    row_j,
-    i_lp,
-    j_lp,
-    k_dim,
-    ds0_v,
-    elt,
-    group.active_q,
-    group.active_k,
-    i_blk,
-    scope,
-  )
-  _accum_ext_grads_in_loop(i_blk, ext_targets, adjs, b_vars, batch_shape, i_lp, j_lp, m_dim, n_dim, elt)
-
-  j_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, i_blk, Scope("loop")))
-  body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
-  body.append(ReleaseScope(scope))
-
-  el.emit(
-    IndexTile(
-      shape=tile_shape_all,
-      tile_shape=t_shape,
-      origin=origin,
-      extent=extent,
-      stages=[],
-      body=body,
-      scope=scope,
-      level="shared",
-      parallel=True,
-      loc=el.loc(),
-      monoidal_tile=None,
+    _, adjs = _replay_and_backprop_scalar_dag(
+      el, group.ew_nodes, seed_env, seed_vals, leaf_tags, inner_blk, scope, elt, _seed_cot
     )
-  )
-  el.record_store(dq_arr)
-  el.record_store(dk_arr)
+    ds0_v = Var(f"{pfx}_ds0", elt)
+    inner_blk.append(Assign(ds0_v, cast(adjs["s0"], elt)))
 
-  if group.active_q:
+    _emit_pairwise_score_grad_accum(
+      el,
+      spec,
+      q_st,
+      k_st,
+      dq_arr if is_q_pass else None,
+      dk_arr if not is_q_pass else None,
+      row_i,
+      row_j,
+      i_lp,
+      j_lp,
+      k_dim,
+      ds0_v,
+      elt,
+      group.active_q if is_q_pass else False,
+      group.active_k if not is_q_pass else False,
+      inner_blk,
+      scope,
+    )
+    _accum_ext_grads_in_loop(
+      inner_blk, ext_targets, adjs, b_vars, batch_shape, i_lp, j_lp, m_dim, n_dim, elt, pass_owner
+    )
+
+    if is_q_pass:
+      outer_blk.append(ForRange(j_lp, ZERO, n_dim, ONE, inner_blk, Scope("loop")))
+      body.append(ForRange(i_lp, t_base, iadd(t_base, t_ext), ONE, outer_blk, Scope("loop")))
+    else:
+      outer_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, inner_blk, Scope("loop")))
+      body.append(ForRange(j_lp, t_base, iadd(t_base, t_ext), ONE, outer_blk, Scope("loop")))
+    body.append(ReleaseScope(scope))
+
+    el.emit(
+      IndexTile(
+        shape=tile_shape_all,
+        tile_shape=t_shape,
+        origin=origin,
+        extent=extent,
+        stages=[],
+        body=body,
+        scope=scope,
+        level="shared",
+        parallel=True,
+        loc=el.loc(),
+        monoidal_tile=None,
+      )
+    )
+
+  if need_q_pass:
+    _emit_summary_pass("q")
+  if need_k_pass:
+    _emit_summary_pass("k")
+
+  if dq_arr is not None:
+    el.record_store(dq_arr)
     tape.add(el, spec.q_view, _reduce_broadcast_grad(el, dq_arr, spec.q_view))
-  if group.active_k:
+  if dk_arr is not None:
+    el.record_store(dk_arr)
     if spec.k_transposed:
       perm = tuple(range(len(batch_shape))) + (len(batch_shape) + 1, len(batch_shape))
       tape.add(el, el.transpose(spec.k_view, perm), el.transpose(dk_arr, perm))
     else:
       tape.add(el, spec.k_view, _reduce_broadcast_grad(el, dk_arr, spec.k_view))
   _push_ext_grads_to_tape(tape, el, group.ext_inputs, ext_targets)
+
+
+def _match_identity_row_gather(el, gather_node, m_dim: Expr) -> ArrayVal | None:
+  """Return the 1D column-index ``ArrayVal`` iff ``gather_node`` is provably
+  a per-row gather ``src[i, target[i]]`` for ``i = 0 .. m_dim - 1``.
+
+  Rejects arbitrary 2-array gathers ``src[rows, cols]`` (e.g. repeated or
+  permuted row indices), scalar-row gathers ``src[0, cols]``, non-identity
+  expressions such as ``arange(1, M + 1)``, and length mismatches.
+  """
+  if gather_node.kind != "gather":
+    return None
+  g_shape, src_index, idx_arrays = gather_node.info
+  if len(g_shape) != 1 or len(idx_arrays) != 2:
+    return None
+  row_arr, col_arr = idx_arrays
+  if not (isinstance(row_arr, ArrayVal) and isinstance(col_arr, ArrayVal)):
+    return None
+  if row_arr.rank != 1 or col_arr.rank != 1:
+    return None
+
+  bdefs: dict[int, Expr] = dict(el.defs)
+  for st in el.block:
+    if isinstance(st, Assign):
+      bdefs[st.var.uid] = st.value
+
+  def _expand_dim(e: Expr, depth: int = 0) -> Expr:
+    if depth > 12:
+      return e
+    if isinstance(e, Var) and e.uid in bdefs:
+      return _expand_dim(bdefs[e.uid], depth + 1)
+    if isinstance(e, Prim):
+      if e.op == "select" and len(e.args) == 3:
+        t_ex = _expand_dim(e.args[1], depth + 1)
+        f_ex = _expand_dim(e.args[2], depth + 1)
+        if el.dim_equal(t_ex, f_ex) or ir.same(t_ex, f_ex):
+          return t_ex
+      new_args = tuple(_expand_dim(a, depth + 1) for a in e.args)
+      return Prim(e.op, new_args, e.type)
+    return e
+
+  def _same_dim_expr(a: Expr, b: Expr) -> bool:
+    if el.dim_equal(a, b):
+      return True
+    ea = _expand_dim(a)
+    eb = _expand_dim(b)
+    return el.dim_equal(ea, eb) or ir.same(ea, eb)
+
+  if not (_same_dim_expr(g_shape[0], m_dim) and _same_dim_expr(row_arr.shape[0], m_dim)):
+    return None
+  # Reject a statically broadcast length-1 column index unless m_dim is also 1
+  if (
+    not _same_dim_expr(col_arr.shape[0], m_dim)
+    and isinstance(col_arr.shape[0], Const)
+    and int(col_arr.shape[0].value) == 1
+  ):
+    return None
+  with el.trial():
+    n0 = len(el.block)
+    iv = Var("gid_probe", I)
+    coords = src_index((iv,))
+    stmts = list(el.block[n0:])
+  if len(coords) != 2:
+    return None
+  local_defs: dict[int, Expr] = dict(bdefs)
+  for st in stmts:
+    if isinstance(st, Assign):
+      local_defs[st.var.uid] = st.value
+
+  def _is_unit_or_bcast_stride(e: Expr, depth: int = 0) -> bool:
+    """Return True if ``e`` is ``1`` or ``select(eq(m_dim, 1), 0, 1)`` (which equals
+    identity on ``iv`` whenever ``0 <= iv < m_dim``)."""
+    if depth > 8:
+      return False
+    if isinstance(e, Const) and int(e.value) == 1:
+      return True
+    if isinstance(e, Var) and e.uid in local_defs:
+      return _is_unit_or_bcast_stride(local_defs[e.uid], depth + 1)
+    if isinstance(e, Prim) and e.op == "select" and len(e.args) == 3:
+      cond, t_br, f_br = e.args
+      if (
+        isinstance(cond, Prim)
+        and cond.op == "eq"
+        and len(cond.args) == 2
+        and isinstance(t_br, Const)
+        and int(t_br.value) == 0
+        and isinstance(f_br, Const)
+        and int(f_br.value) == 1
+      ):
+        c0, c1 = cond.args
+        if (_same_dim_expr(c0, m_dim) and isinstance(c1, Const) and int(c1.value) == 1) or (
+          _same_dim_expr(c1, m_dim) and isinstance(c0, Const) and int(c0.value) == 1
+        ):
+          return True
+    return False
+
+  def _resolves_to_iv(e: Expr, depth: int = 0) -> bool:
+    if depth > 16:
+      return False
+    while True:
+      if isinstance(e, Var):
+        if e.uid == iv.uid:
+          return True
+        if e.uid in local_defs:
+          e = local_defs[e.uid]
+          depth += 1
+          if depth > 16:
+            return False
+          continue
+        return False
+      if isinstance(e, ir.Cast):
+        e = e.arg
+        continue
+      if isinstance(e, Prim) and e.op == "add" and len(e.args) == 2:
+        a0, a1 = e.args
+        if isinstance(a0, Const) and int(a0.value) == 0:
+          e = a1
+          continue
+        if isinstance(a1, Const) and int(a1.value) == 0:
+          e = a0
+          continue
+        return False
+      if isinstance(e, Prim) and e.op == "mul" and len(e.args) == 2:
+        a0, a1 = e.args
+        if _is_unit_or_bcast_stride(a0):
+          e = a1
+          continue
+        if _is_unit_or_bcast_stride(a1):
+          e = a0
+          continue
+        return False
+      if isinstance(e, Prim) and e.op == "select" and len(e.args) == 3:
+        cond, t_br, f_br = e.args
+        if (
+          isinstance(cond, Prim)
+          and cond.op == "lt"
+          and len(cond.args) == 2
+          and isinstance(cond.args[1], Const)
+          and int(cond.args[1].value) == 0
+          and _resolves_to_iv(cond.args[0], depth + 1)
+          and _resolves_to_iv(f_br, depth + 1)
+        ):
+          if isinstance(t_br, Prim) and t_br.op == "add" and len(t_br.args) == 2:
+            a0, a1 = t_br.args
+            if (_resolves_to_iv(a0, depth + 1) and _same_dim_expr(a1, m_dim)) or (
+              _resolves_to_iv(a1, depth + 1) and _same_dim_expr(a0, m_dim)
+            ):
+              return True
+        return False
+      return False
+
+  if not _resolves_to_iv(coords[0]):
+    return None
+  return col_arr
 
 
 def _match_invariant_norm(el, nodes, prod_by_id, end_idx: int):
@@ -2809,11 +3050,8 @@ def optimize_tape(tape, el, out) -> None:
       continue
     if _unwrap_alias(g_base_idx, nodes, prod_by_id) != z_idx:
       continue
-    g_shape, _src_index, idx_arrays = nodes[pick_real].info
-    if len(g_shape) != 1 or len(idx_arrays) not in (1, 2):
-      continue
-    target_arr = idx_arrays[-1]
-    if not isinstance(target_arr, ArrayVal) or target_arr.rank != 1:
+    target_arr = _match_identity_row_gather(el, nodes[pick_real], logits_val.shape[0])
+    if target_arr is None:
       continue
     # Check logits_val comes from 2D matmul(H, W)
     mm_idx = prod_by_id.get(id(logits_val))
@@ -3099,13 +3337,8 @@ def optimize_tape(tape, el, out) -> None:
           break
         cnd = nodes[ci]
         if cnd.kind == "gather" and s_rank == 2 and target_arr is None:
-          g_shape, _src_index, idx_arrays = cnd.info
-          if (
-            len(g_shape) == 1
-            and len(idx_arrays) in (1, 2)
-            and isinstance(idx_arrays[-1], ArrayVal)
-            and idx_arrays[-1].rank == 1
-          ):
+          cand_target = _match_identity_row_gather(el, cnd, s_final_val.shape[0])
+          if cand_target is not None:
             # Follow optional single trailing alias on gather output
             pk_out = ci
             if len(consumers[ci]) == 1:
@@ -3114,7 +3347,7 @@ def optimize_tape(tape, el, out) -> None:
                 cluster_internal.add(ci)
                 pk_out = al_i
             boundaries.append((pk_out, "picked"))
-            target_arr = idx_arrays[-1]
+            target_arr = cand_target
             used_cons.add(ci)
             continue
         if cnd.kind == "reduce":

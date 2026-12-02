@@ -1105,6 +1105,70 @@ def _match_ew_row_transform_map(
   return st.buf
 
 
+def _is_identity_row_index(
+  expr: Expr,
+  row_var: Var,
+  m_dim: Expr,
+  vals: dict[int, Expr],
+  facts: IndexFacts,
+  _depth: int = 0,
+) -> bool:
+  """Return True iff ``expr`` is provably identical to ``row_var`` (for ``0 <= row_var < m_dim``).
+
+  Allows ``Cast``, trivial ``+ 0`` / ``* 1``, and negative-index wraparound
+  ``select(lt(x, 0), add(x, m_dim), x)`` when ``x`` itself resolves to ``row_var``.
+  Explicitly rejects any memory ``Load`` (e.g. ``rows[i]``), offsets, or permutations.
+  """
+  if _depth > 16:
+    return False
+  cur = _resolve_local(expr, vals)
+  while True:
+    if facts.same_expr(cur, row_var):
+      return True
+    if isinstance(cur, ir.Cast):
+      cur = _resolve_local(cur.arg, vals)
+      continue
+    if isinstance(cur, Prim) and cur.op == "add" and len(cur.args) == 2:
+      a0, a1 = cur.args
+      if isinstance(a0, Const) and int(a0.value) == 0:
+        cur = _resolve_local(a1, vals)
+        continue
+      if isinstance(a1, Const) and int(a1.value) == 0:
+        cur = _resolve_local(a0, vals)
+        continue
+      return False
+    if isinstance(cur, Prim) and cur.op == "mul" and len(cur.args) == 2:
+      a0, a1 = cur.args
+      if isinstance(a0, Const) and int(a0.value) == 1:
+        cur = _resolve_local(a1, vals)
+        continue
+      if isinstance(a1, Const) and int(a1.value) == 1:
+        cur = _resolve_local(a0, vals)
+        continue
+      return False
+    if isinstance(cur, Prim) and cur.op == "select" and len(cur.args) == 3:
+      cond, t_br, f_br = cur.args
+      cond_r = _resolve_local(cond, vals)
+      if (
+        isinstance(cond_r, Prim)
+        and cond_r.op == "lt"
+        and len(cond_r.args) == 2
+        and isinstance(cond_r.args[1], Const)
+        and int(cond_r.args[1].value) == 0
+        and _is_identity_row_index(cond_r.args[0], row_var, m_dim, vals, facts, _depth + 1)
+        and _is_identity_row_index(f_br, row_var, m_dim, vals, facts, _depth + 1)
+      ):
+        t_r = _resolve_local(t_br, vals)
+        if isinstance(t_r, Prim) and t_r.op == "add" and len(t_r.args) == 2:
+          ta0, ta1 = t_r.args
+          if (_is_identity_row_index(ta0, row_var, m_dim, vals, facts, _depth + 1) and facts.same_expr(ta1, m_dim)) or (
+            _is_identity_row_index(ta1, row_var, m_dim, vals, facts, _depth + 1) and facts.same_expr(ta0, m_dim)
+          ):
+            return True
+      return False
+    return False
+
+
 def _match_cce_picked_map(
   s: Stmt,
   z_buf: Var,
@@ -1139,7 +1203,7 @@ def _match_cce_picked_map(
   if isinstance(ov.index, Prim) and ov.index.op == "add" and len(ov.index.args) == 2:
     p0, p1 = ov.index.args
     if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
-      if _expr_uses_uids(p0.args[0], {s.index[0].uid}):
+      if _is_identity_row_index(p0.args[0], s.index[0], m_dim, vals, f_facts):
         prefix = [t for t in body if isinstance(t, (Assign, Check))]
         return st.buf, prefix, p1
   return None
@@ -1187,10 +1251,7 @@ def _match_cce_picked_reduce(
   p0, p1 = load_expr.index.args
   if not (isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim)):
     return None
-  row_res = _resolve_local(p0.args[0], vals)
-  while isinstance(row_res, ir.Cast):
-    row_res = row_res.arg
-  if not f_facts.same_expr(row_res, s.index[0]):
+  if not _is_identity_row_index(p0.args[0], s.index[0], m_dim, vals, f_facts):
     return None
   need_uids: set[int] = {v.uid for v in ir.walk_expr(p0.args[0]) if isinstance(v, Var)} | {
     v.uid for v in ir.walk_expr(p1) if isinstance(v, Var)
@@ -1259,7 +1320,7 @@ def _match_cce_gather_only_out_map(
   if isinstance(lhs.index, Prim) and lhs.index.op == "add" and len(lhs.index.args) == 2:
     p0, p1 = lhs.index.args
     if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
-      if _expr_uses_uids(p0.args[0], {s.index[0].uid}):
+      if _is_identity_row_index(p0.args[0], s.index[0], m_dim, vals, f_facts):
         prefix = [t for t in body if isinstance(t, (Assign, Check))]
         return st.buf, prefix, p1
   return None
@@ -2121,8 +2182,9 @@ def _match_cce_out_map(
     if isinstance(ld.index, Prim) and ld.index.op == "add" and len(ld.index.args) == 2:
       p0, p1 = ld.index.args
       if isinstance(p0, Prim) and p0.op == "mul" and len(p0.args) == 2 and f_facts.same_expr(p0.args[1], n_dim):
-        i_used = _expr_uses_uids(p0.args[0], {s.index[0].uid})
-        if i_used and not _expr_uses_uids(p1, {red.index[0].uid}):
+        if _is_identity_row_index(p0.args[0], s.index[0], m_dim, a_vals, f_facts) and not _expr_uses_uids(
+          p1, {red.index[0].uid}
+        ):
           return p1
     return None
 
@@ -2715,6 +2777,7 @@ class _GeneralScoreProducer:
   dead_uids: set[int]
   parallel: bool
   loc: object
+  is_dot_contraction: bool = False
 
   def emit_score(
     self,
@@ -2764,6 +2827,43 @@ def _is_pure_general_score_body(stmts: list[Stmt], index_uids: set[int]) -> bool
     else:
       return False
   return True
+
+
+def _has_dot_contraction_reduce(body: list[Stmt], i_var: Var, j_var: Var) -> bool:
+  """Return True if ``body`` contains an inner bilinear dot-product contraction
+  ``sum_k A(i, k) * B(j, k)`` (eligible for BLAS / 2D shared-factor GEMM tiling)."""
+  vals: dict[int, Expr] = {}
+  for t in body:
+    if isinstance(t, Assign):
+      vals[t.var.uid] = t.value
+    elif isinstance(t, IndexReduce) and len(t.shape) == 1 and len(t.folds) == 1:
+      f = t.folds[0]
+      if f.op != "add" or f.combine or f.carries:
+        continue
+      r_vals = dict(vals)
+      for rt in t.body:
+        if isinstance(rt, Assign):
+          r_vals[rt.var.uid] = rt.value
+      fv = _resolve_local(f.value, r_vals)
+      if isinstance(fv, Prim) and fv.op == "mul" and len(fv.args) == 2:
+        k_uid = t.index[0].uid
+        u0 = {v.uid for v in ir.walk_expr(fv.args[0]) if isinstance(v, Var)}
+        u1 = {v.uid for v in ir.walk_expr(fv.args[1]) if isinstance(v, Var)}
+        for u_set in (u0, u1):
+          work = list(u_set)
+          while work:
+            u = work.pop()
+            if u in r_vals:
+              for nv in ir.walk_expr(r_vals[u]):
+                if isinstance(nv, Var) and nv.uid not in u_set:
+                  u_set.add(nv.uid)
+                  work.append(nv.uid)
+        if k_uid in u0 and k_uid in u1:
+          if (i_var.uid in u0 and j_var.uid not in u0 and j_var.uid in u1 and i_var.uid not in u1) or (
+            j_var.uid in u0 and i_var.uid not in u0 and i_var.uid in u1 and j_var.uid not in u1
+          ):
+            return True
+  return False
 
 
 def _match_general_score_producer(
@@ -2823,6 +2923,7 @@ def _match_general_score_producer(
       dead_uids={gemm_sc.out_buf.uid},
       parallel=True,
       loc=None,
+      is_dot_contraction=True,
     )
   elif isinstance(s, IndexMap) and not s.ordered and len(s.shape) >= 2 and not s.scope.owned:
     body = [
@@ -2842,6 +2943,7 @@ def _match_general_score_producer(
           if lf.same_expr(st.index, row_major_index(s.index, s.shape)):
             pre_checks = [t for t in body[:-1] if isinstance(t, Check)]
             pure_body = [t for t in body[:-1] if not isinstance(t, Check)]
+            is_dot = _has_dot_contraction_reduce(pure_body, s.index[-2], s.index[-1])
             gsc = _GeneralScoreProducer(
               out_buf=st.buf,
               elt=st.buf.type.elt,
@@ -2858,6 +2960,7 @@ def _match_general_score_producer(
               dead_uids={st.buf.uid},
               parallel=s.parallel,
               loc=s.loc,
+              is_dot_contraction=is_dot,
             )
   if gsc is None:
     return None
@@ -3560,6 +3663,17 @@ def _try_fuse_general_row_monoid(
   ):
     return None
   if not red.folds:
+    return None
+  # Do not inline a dot-product GEMM contraction (X @ W^T) into a plain scalar
+  # row sum/mean: downstream BLAS @gemm (CPU) and 2D shared-factor GEMM tiling (CUDA)
+  # are strictly superior to serial per-row recomputation of the contraction.
+  if (
+    gsc.is_dot_contraction
+    and len(red.folds) == 1
+    and red.folds[0].op == "add"
+    and not red.folds[0].combine
+    and not red.folds[0].carries
+  ):
     return None
   for fld in red.folds:
     ok_assoc, _ = _is_general_associative_fold(fld)
