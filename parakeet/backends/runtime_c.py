@@ -680,7 +680,7 @@ PK_INLINE int64_t pk_num_threads(pk_call* rt) { return rt->nthreads > 1 && rt->p
 
 /* ---- stable parallel 8-bit LSD radix argsort ----------------------------- */
 
-/* dtype tag: 0=bool, 1=i8, 2=u8, 3=i16, 4=u16, 5=i32, 6=u32, 7=i64, 8=u64, 9=f32, 10=f64 */
+/* dtype tag: 0=bool, 1=i8, 2=u8, 3=i16, 4=u16, 5=i32, 6=u32, 7=i64, 8=u64, 9=f32, 10=f64, 11=f16, 12=bf16 */
 PK_INLINE uint64_t pk_radix_key(const void* base, int64_t idx, int64_t dtype) {
   switch (dtype) {
     case 0: return (uint64_t)((const uint8_t*)base)[idx] ? 1u : 0u;
@@ -698,6 +698,18 @@ PK_INLINE uint64_t pk_radix_key(const void* base, int64_t idx, int64_t dtype) {
       if ((u & 0x7fffffffu) > 0x7f800000u) return UINT64_C(0xffffffff);
       return (uint64_t)(u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u));
     }
+    case 11: {
+      uint16_t u = ((const uint16_t*)base)[idx];
+      if (u == 0x8000u) u = 0u;
+      if ((u & 0x7fffu) > 0x7c00u) return UINT64_C(0xffff);
+      return (uint64_t)(uint16_t)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
+    }
+    case 12: {
+      uint16_t u = ((const uint16_t*)base)[idx];
+      if (u == 0x8000u) u = 0u;
+      if ((u & 0x7fffu) > 0x7f80u) return UINT64_C(0xffff);
+      return (uint64_t)(uint16_t)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
+    }
     default: {
       uint64_t u = ((const uint64_t*)base)[idx];
       if (u == UINT64_C(0x8000000000000000)) u = 0u;
@@ -709,7 +721,7 @@ PK_INLINE uint64_t pk_radix_key(const void* base, int64_t idx, int64_t dtype) {
 
 PK_INLINE int pk_radix_bytes(int64_t dtype) {
   if (dtype <= 2) return 1;
-  if (dtype <= 4) return 2;
+  if (dtype <= 4 || dtype == 11 || dtype == 12) return 2;
   if (dtype <= 6 || dtype == 9) return 4;
   return 8;
 }

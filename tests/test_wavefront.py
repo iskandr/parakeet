@@ -246,3 +246,49 @@ def test_batched_wavefront_on_cpu_and_gpu(backend):
     dtype=np.float32,
   )
   np.testing.assert_allclose(res, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_wavefront_jvp_inactive_fields_no_nan_and_chained_dependency():
+  def f_unused_inactive(x):
+    def step(top, left, diag, i, j):
+      return (top[0] + x[i, j], np.sqrt(top[1]))
+
+    a, b = pk.wavefront(step, x.shape, (0.0, 0.0), (0.0, 0.0))
+    return a + 0.0 * b
+
+  def f_return_pair(x):
+    def step(top, left, diag, i, j):
+      u = np.sqrt(top[1])
+      v = np.sqrt(u)
+      return (top[0] + x[i, j], v)
+
+    return pk.wavefront(step, x.shape, (0.0, 0.0), (0.0, 0.0))
+
+  def f_chained(x):
+    def step(top, left, diag, i, j):
+      return (top[0] + x[i, j], left[1] + 2.0 * top[0])
+
+    return pk.wavefront(step, x.shape, (0.0, 0.0), (0.0, 0.0))
+
+  x = np.ones((2, 2), dtype=np.float64)
+  dx = np.ones((2, 2), dtype=np.float64)
+
+  val, dval = pk.jvp(f_unused_inactive, (x,), (dx,))
+  assert np.isfinite(dval)
+  np.testing.assert_allclose(val, 2.0)
+  np.testing.assert_allclose(dval, 2.0)
+
+  (a, b), (da, db) = pk.jvp(f_return_pair, (x,), (dx,))
+  assert np.isfinite(da) and np.isfinite(db)
+  np.testing.assert_allclose((a, b), (2.0, 0.0))
+  np.testing.assert_allclose((da, db), (2.0, 0.0))
+
+  x2 = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+  dx2 = np.array([[0.5, -1.0], [2.0, 0.25]], dtype=np.float64)
+  (ca, cb), (dca, dcb) = pk.jvp(f_chained, (x2,), (dx2,))
+  eps = 1e-6
+  fn_c = pk.jit(f_chained)
+  plus = np.asarray(fn_c(x2 + eps * dx2))
+  minus = np.asarray(fn_c(x2 - eps * dx2))
+  np.testing.assert_allclose((ca, cb), fn_c(x2))
+  np.testing.assert_allclose((dca, dcb), (plus - minus) / (2 * eps), rtol=1e-6, atol=1e-8)

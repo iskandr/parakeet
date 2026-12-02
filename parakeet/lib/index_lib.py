@@ -26,6 +26,8 @@ _DTYPE_TAG = {
   "uint64": 8,
   "float32": 9,
   "float64": 10,
+  "float16": 11,
+  "bfloat16": 12,
 }
 
 

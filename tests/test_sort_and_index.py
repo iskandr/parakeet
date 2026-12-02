@@ -67,7 +67,20 @@ def test_searchsorted_int_float_nan_empty_and_fused():
 
 @pytest.mark.parametrize(
   "dtype",
-  [np.bool_, np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32, np.int64, np.uint64, np.float32, np.float64],
+  [
+    np.bool_,
+    np.int8,
+    np.uint8,
+    np.int16,
+    np.uint16,
+    np.int32,
+    np.uint32,
+    np.int64,
+    np.uint64,
+    np.float16,
+    np.float32,
+    np.float64,
+  ],
 )
 def test_sort_argsort_all_dtypes_and_edge_cases(dtype):
   rng = np.random.default_rng(51)
@@ -258,3 +271,56 @@ def test_searchsorted_and_indices_on_gpu(backend):
   ref_vals = np.array([ht.get(int(q), np.float32(0.0)) for q in queries], dtype=np.float32)
   np.testing.assert_allclose(v_si_h, ref_vals, rtol=1e-6)
   np.testing.assert_allclose(v_ht_h, ref_vals, rtol=1e-6)
+
+
+def test_sort_argsort_unique_float16_and_bfloat16():
+  @pk.jit
+  def sort_ops(x):
+    s = np.sort(x)
+    o = np.argsort(x)
+    u, idx, inv, cnt = np.unique(x, return_index=True, return_inverse=True, return_counts=True)
+    return s, o, u, idx, inv, cnt
+
+  raw = np.array([3.5, -1.0, np.nan, -0.0, 0.0, -np.inf, np.inf, -1.0, 2.0, np.nan], dtype=np.float16)
+  s, o, u, idx, inv, cnt = sort_ops(raw)
+  ref_o = np.argsort(raw, kind="stable")
+  ref_s = raw[ref_o]
+  np.testing.assert_array_equal(o, ref_o)
+  np.testing.assert_array_equal(np.isnan(s), np.isnan(ref_s))
+  np.testing.assert_array_equal(s[~np.isnan(s)], ref_s[~np.isnan(ref_s)])
+  ref_u, ref_idx, ref_inv, ref_cnt = np.unique(raw, return_index=True, return_inverse=True, return_counts=True)
+  np.testing.assert_array_equal(np.isnan(u), np.isnan(ref_u))
+  np.testing.assert_array_equal(u[~np.isnan(u)], ref_u[~np.isnan(ref_u)])
+  np.testing.assert_array_equal(idx, ref_idx)
+  np.testing.assert_array_equal(inv, ref_inv)
+  np.testing.assert_array_equal(cnt, ref_cnt)
+
+  ml_dtypes = pytest.importorskip("ml_dtypes")
+  for n in (12, 200):
+    rng = np.random.default_rng(222 + n)
+    arr = rng.standard_normal(n).astype(ml_dtypes.bfloat16)
+    arr[0] = ml_dtypes.bfloat16(np.nan)
+    arr[1] = ml_dtypes.bfloat16(-np.inf)
+    arr[2] = ml_dtypes.bfloat16(np.inf)
+    arr[3] = ml_dtypes.bfloat16(-0.0)
+    arr[4] = ml_dtypes.bfloat16(0.0)
+    arr[5] = ml_dtypes.bfloat16(-1.5)
+    arr[6] = ml_dtypes.bfloat16(-1.5)
+    arr[7] = ml_dtypes.bfloat16(np.nan)
+    s_bf, o_bf, u_bf, idx_bf, inv_bf, cnt_bf = sort_ops(arr)
+    f32 = arr.astype(np.float32)
+    ref_o_bf = np.argsort(f32, kind="stable")
+    ref_s_bf = f32[ref_o_bf]
+    np.testing.assert_array_equal(o_bf, ref_o_bf)
+    s_f32 = s_bf.astype(np.float32)
+    np.testing.assert_array_equal(np.isnan(s_f32), np.isnan(ref_s_bf))
+    np.testing.assert_array_equal(s_f32[~np.isnan(s_f32)], ref_s_bf[~np.isnan(ref_s_bf)])
+    ref_u_bf, ref_idx_bf, ref_inv_bf, ref_cnt_bf = np.unique(
+      f32, return_index=True, return_inverse=True, return_counts=True
+    )
+    u_f32 = u_bf.astype(np.float32)
+    np.testing.assert_array_equal(np.isnan(u_f32), np.isnan(ref_u_bf))
+    np.testing.assert_array_equal(u_f32[~np.isnan(u_f32)], ref_u_bf[~np.isnan(ref_u_bf)])
+    np.testing.assert_array_equal(idx_bf, ref_idx_bf)
+    np.testing.assert_array_equal(inv_bf, ref_inv_bf)
+    np.testing.assert_array_equal(cnt_bf, ref_cnt_bf)

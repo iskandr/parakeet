@@ -921,6 +921,7 @@ class Series:
   values: Any
   name: str = ""
   index: RowLabels | None = None
+  na_mode: str = ""
 
   @classmethod
   def from_array(cls, data, valid=None, *, name: str = "") -> Series:
@@ -1580,20 +1581,25 @@ class Series:
 
   def _arithmetic_inputs(self, other):
     if not isinstance(other, Series):
-      return self.values, other, self.index, self.name
+      return self.values, other, self.index, self.name, self.na_mode
     name = self.name if self.name == other.name else ""
+    shared_na = "float" if (self.na_mode == "float" or other.na_mode == "float") else ""
     if self.index is other.index or (
       isinstance(self.index, RangeAxis)
       and isinstance(other.index, RangeAxis)
       and matching_extent(self.index.size, other.index.size)
     ):
-      return self.values, other.values, self.index, name
+      return self.values, other.values, self.index, name, shared_na
     if (
       isinstance(self.index, RowLabels)
       and isinstance(other.index, RowLabels)
       and shared_labels(self.index, other.index)
     ):
-      return self.values, other.values, self.index, name
+      return self.values, other.values, self.index, name, shared_na
+    dense_both = (not isinstance(self.values, MaskedArray) or self.na_mode == "float") and (
+      not isinstance(other.values, MaskedArray) or other.na_mode == "float"
+    )
+    aligned_na = "float" if dense_both else ""
     if (self.index is None or isinstance(self.index, RangeAxis)) and (
       other.index is None or isinstance(other.index, RangeAxis)
     ):
@@ -1605,74 +1611,75 @@ class Series:
         gather_numeric(other.values, np.minimum(positions, nr)),
         RangeAxis(size),
         name,
+        aligned_na,
       )
     index, left, right = align_rows(self.index, other.index, len(self.values), len(other.values))
-    return gather_numeric(self.values, left), gather_numeric(other.values, right), index, name
+    return gather_numeric(self.values, left), gather_numeric(other.values, right), index, name, aligned_na
 
   def __pow__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
     if isinstance(lhs, MaskedArray) and isinstance(rhs, MaskedArray):
       identity = (lhs.valid & (lhs.data == 1)) | (rhs.valid & (rhs.data == 0))
       values = np.where(identity, 1, lhs.data**rhs.data)
-      return Series(MaskedArray(values, (lhs.valid & rhs.valid) | identity), name, labels)
-    return Series(lhs**rhs, name, labels)
+      return Series(MaskedArray(values, (lhs.valid & rhs.valid) | identity), name, labels, na_mode)
+    return Series(lhs**rhs, name, labels, na_mode)
 
   def __rpow__(self, other):
-    return Series(other**self.values, self.name, self.index)
+    return Series(other**self.values, self.name, self.index, self.na_mode)
 
   def __floordiv__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
-    return Series(lhs // rhs, name, labels)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
+    return Series(lhs // rhs, name, labels, na_mode)
 
   def __rfloordiv__(self, other):
-    return Series(other // self.values, self.name, self.index)
+    return Series(other // self.values, self.name, self.index, self.na_mode)
 
   def __mod__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
-    return Series(lhs % rhs, name, labels)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
+    return Series(lhs % rhs, name, labels, na_mode)
 
   def __rmod__(self, other):
-    return Series(other % self.values, self.name, self.index)
+    return Series(other % self.values, self.name, self.index, self.na_mode)
 
   def __neg__(self):
-    return Series(-self.values, self.name, self.index)
+    return Series(-self.values, self.name, self.index, self.na_mode)
 
   def __pos__(self):
-    return Series(+self.values, self.name, self.index)
+    return Series(+self.values, self.name, self.index, self.na_mode)
 
   def __abs__(self):
-    return Series(abs(self.values), self.name, self.index)
+    return Series(abs(self.values), self.name, self.index, self.na_mode)
 
   def __invert__(self):
-    return Series(~self.values, self.name, self.index)
+    return Series(~self.values, self.name, self.index, self.na_mode)
 
   def __add__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
-    return Series(lhs + rhs, name, labels)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
+    return Series(lhs + rhs, name, labels, na_mode)
 
   def __radd__(self, other):
-    return Series(other + self.values, self.name, self.index)
+    return Series(other + self.values, self.name, self.index, self.na_mode)
 
   def __sub__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
-    return Series(lhs - rhs, name, labels)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
+    return Series(lhs - rhs, name, labels, na_mode)
 
   def __rsub__(self, other):
-    return Series(other - self.values, self.name, self.index)
+    return Series(other - self.values, self.name, self.index, self.na_mode)
 
   def __mul__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
-    return Series(lhs * rhs, name, labels)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
+    return Series(lhs * rhs, name, labels, na_mode)
 
   def __rmul__(self, other):
-    return Series(other * self.values, self.name, self.index)
+    return Series(other * self.values, self.name, self.index, self.na_mode)
 
   def __truediv__(self, other):
-    lhs, rhs, labels, name = self._arithmetic_inputs(other)
-    return Series(lhs / rhs, name, labels)
+    lhs, rhs, labels, name, na_mode = self._arithmetic_inputs(other)
+    return Series(lhs / rhs, name, labels, na_mode)
 
   def __rtruediv__(self, other):
-    return Series(other / self.values, self.name, self.index)
+    return Series(other / self.values, self.name, self.index, self.na_mode)
 
   def __and__(self, other):
     rhs = other.values if isinstance(other, Series) else other
@@ -3186,6 +3193,14 @@ def _col_to_pandas_values(v: Any):
       arr = data.astype(np.float64, copy=True)
       arr[~valid] = np.nan
       return arr
+    if data.dtype.kind in "iu":
+      import pandas as pd
+
+      return pd.arrays.IntegerArray(np.array(data, copy=True), np.array(~valid, dtype=np.bool_))
+    if data.dtype == np.bool_:
+      import pandas as pd
+
+      return pd.arrays.BooleanArray(np.array(data, copy=True), np.array(~valid, dtype=np.bool_))
     arr = data.astype(object, copy=True)
     arr[~valid] = None
     return arr
@@ -3217,14 +3232,11 @@ def to_pandas(obj: Series | DataFrame | Table | MaskedArray | PivotTable):
     out = {k: _col_to_pandas_values(v) for k, v in obj.columns.items()}
     return _pd.DataFrame(out)
   if isinstance(obj, Series):
-    raw = _col_to_pandas_values(obj.values)
-    if (
-      isinstance(obj.values, MaskedArray)
-      and isinstance(obj.index, (RowLabels, RangeAxis))
-      and isinstance(obj.values.data, np.ndarray)
-    ):
+    if obj.na_mode == "float" and isinstance(obj.values, MaskedArray) and isinstance(obj.values.data, np.ndarray):
       data = obj.values.data
       raw = data if obj.values.valid.all() else np.where(obj.values.valid, data, np.nan)
+    else:
+      raw = _col_to_pandas_values(obj.values)
     return _pd.Series(raw, index=None if obj.index is None else to_index(obj.index), name=obj.name or None)
   if isinstance(obj, MaskedArray):
     return to_pandas(Series(obj))

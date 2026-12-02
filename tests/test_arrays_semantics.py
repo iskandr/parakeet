@@ -466,3 +466,46 @@ def test_index_arrays_must_be_integers():
 
   with pytest.raises(TypeError, match="integer or boolean"):
     f(np.arange(4.0), np.array([0.0, 1.0]))
+
+
+def test_empty_axis_reductions_and_0d_initial():
+  def empty_axis_ops(x):
+    return (
+      np.sum(x, axis=()),
+      np.sum(x, axis=(), initial=5.0),
+      np.sum(x, axis=(), keepdims=True),
+      np.prod(x, axis=()),
+      np.prod(x, axis=(), initial=3.0),
+      np.min(x, axis=()),
+      np.min(x, axis=(), initial=2.5),
+      np.min(x, axis=(), keepdims=True),
+      np.max(x, axis=()),
+      np.max(x, axis=(), initial=2.5),
+    )
+
+  x = np.array([[1.0, 2.0], [3.0, 4.0]])
+  check(empty_axis_ops, x)
+  check(empty_axis_ops, np.empty((0, 3), dtype=np.float64))
+
+  def scalar_initial_ops(s):
+    return (
+      np.sum(s, initial=5.0),
+      np.prod(s, initial=4.0),
+      np.min(s),
+      np.min(s, initial=2.0),
+      np.min(s, initial=6.0),
+      np.max(s),
+      np.max(s, initial=2.0),
+      np.max(s, initial=6.0),
+    )
+
+  check(scalar_initial_ops, np.array(3.0))
+
+  # Forward and reverse AD through axis=() reductions
+  def loss(a):
+    return np.sum(np.min(a, axis=(), initial=2.5)) + np.sum(np.sum(a, axis=(), initial=5.0))
+
+  g = parakeet.grad(loss)(x)
+  np.testing.assert_allclose(g, np.array([[2.0, 2.0], [1.0, 1.0]]))
+  _, dv = parakeet.jvp(loss, (x,), (np.ones_like(x),))
+  np.testing.assert_allclose(dv, 6.0)

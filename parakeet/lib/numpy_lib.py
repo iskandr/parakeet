@@ -836,8 +836,15 @@ def _reduce_prim(el, op: str, a, axis=None, init: Expr | None = None, what: str 
   a = _arr(el, a)
   if elt is not None:
     a = el.cast_array(a, elt)
+  axes = _axes(el, axis, a.rank)
   tape = el.tape
-  if tape is not None and not tape.muted and a.rank > 0 and op in ("add", "mul", "min", "max"):
+  if (
+    tape is not None
+    and not tape.muted
+    and a.rank > 0
+    and (axes is None or len(axes) > 0)
+    and op in ("add", "mul", "min", "max")
+  ):
     if tape.is_active(el, a) or (init is not None and tape.is_active(el, init)):
       return tape.reduce(el, reduce_plain, op, a, axis, init, what, keepdims)
   return reduce_plain(el, op, a, axis, init, what, keepdims)
@@ -941,6 +948,24 @@ def _jvp_reduce_special(el, jvp, op: str, a: ArrayVal, res, axis, init, what: st
 
 def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
   """Reduce ``a`` with the primitive ``op`` over ``axis`` (None: everything)."""
+  spec = UF[op]
+
+  def combine(x, y):
+    return el.apply_ufunc(spec, [x, y])
+
+  axes = _axes(el, axis, a.rank)
+  if a.rank == 0:
+    val = el.as_scalar(a)
+    if init is not None:
+      val = combine(cast(init, a.elt), val)
+    return val
+  if axes is not None and len(axes) == 0:
+    if init is not None:
+      res = combine(cast(init, a.elt), a)
+    else:
+      res = el.delayed(a.elt, a.shape, lambda idx: el.elem(a, idx), roots=el.get_roots(a), cost=a.cost)
+    return _keepdims(el, res, a, axes, keepdims)
+
   jvp = el.jvp
   if jvp is not None and not jvp.muted and a.rank > 0 and a.elt.kind == "f" and op in ("min", "max", "mul"):
     if jvp.has_tangent(el, a) or (init is not None and jvp.has_tangent(el, init)):
@@ -951,10 +976,6 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
         el.block.append(Assign(rv, res))
         res = rv
       return _jvp_reduce_special(el, jvp, op, a, res, axis, init, what, keepdims)
-  spec = UF[op]
-
-  def combine(x, y):
-    return el.apply_ufunc(spec, [x, y])
 
   def over(arr):
     arr = _use(el, arr)
@@ -969,9 +990,6 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
       elem_type=arr.elt if arr.buf is not None else None,
     )
 
-  axes = _axes(el, axis, a.rank)
-  if a.rank == 0:
-    return el.as_scalar(a)
   if init is None and axes is not None and len(axes) < a.rank:
     # NumPy validates the reduced domain even when no output lanes will run.
     for k in axes:
