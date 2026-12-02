@@ -907,7 +907,7 @@ class CuPyDriver:
     if cached is not None:
       return cached
     if mode == "ptx" and allow_ptx:
-      ptx_body = emit_ptx_entry_body(plan, entry_name="pk_kernel")
+      ptx_body = emit_ptx_entry_body(plan, entry_name="pk_kernel", arch=self._ptx_arch)
       if ptx_body is not None:
         loaded = self._load_ptx_entries([ptx_body], ["pk_kernel"])
         if loaded is not None:
@@ -999,7 +999,7 @@ class CuPyDriver:
       for idx, (p, canon, ckey) in enumerate(todo):
         if p is not None:
           ename = f"pk_ptx_{idx}"
-          body = emit_ptx_entry_body(p, entry_name=ename)
+          body = emit_ptx_entry_body(p, entry_name=ename, arch=self._ptx_arch)
           if body is not None:
             ptx_todo.append((p, canon, ckey, ename, body))
             continue
