@@ -1255,3 +1255,375 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
   run_two_branch(0x51000000, 0x51000000)
   assert len(graph_launches) == 0
   assert len(eager_launches) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
+  """Verify >512-node CUDA Graph replay does not falsely set has_dag_parallel or abort,
+  and verify the runtime arena live-overlap guard falls back to pool allocation instead of aliasing."""
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_void_p),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class Ctx2(ctypes.Structure):
+    _fields_ = [("b0", ctypes.c_void_p), ("b1", ctypes.c_void_p)]
+
+  class KernelNodeParams(ctypes.Structure):
+    _fields_ = [
+      ("func", ctypes.c_void_p),
+      ("gridDimX", ctypes.c_uint32),
+      ("gridDimY", ctypes.c_uint32),
+      ("gridDimZ", ctypes.c_uint32),
+      ("blockDimX", ctypes.c_uint32),
+      ("blockDimY", ctypes.c_uint32),
+      ("blockDimZ", ctypes.c_uint32),
+      ("sharedMemBytes", ctypes.c_uint32),
+      ("kernelParams", ctypes.POINTER(ctypes.c_void_p)),
+      ("extra", ctypes.c_void_p),
+      ("kern", ctypes.c_void_p),
+      ("ctx", ctypes.c_void_p),
+    ]
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+  dispatch = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(
+    rt.dispatch_address
+  )
+
+  next_dptr = [0x10000000]
+  next_h = [1000]
+  dag_nodes: list[tuple[int, tuple[int, ...]]] = []
+  eager_launches: list[tuple[int, int]] = []
+  graph_launches: list[int] = []
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.POINTER(KernelNodeParams),
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(KernelNodeParams))
+  G_SET_M_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  @LAUNCH_T
+  def mock_launch(_fn, _gx, _gy, _gz, _bx, _by, _bz, _smem, _stream, kparams, _extra):
+    kp = ctypes.cast(kparams, ctypes.POINTER(ctypes.c_void_p))
+    d0 = ctypes.c_uint64.from_address(kp[4]).value
+    d1 = ctypes.c_uint64.from_address(kp[5]).value
+    eager_launches.append((d0, d1))
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, nbytes):
+    dptr = next_dptr[0]
+    next_dptr[0] += ((nbytes + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
+    out_p[0] = dptr
+    return 0
+
+  @FREE_T
+  def mock_free(_d):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(*_a):
+    return 0
+
+  @HTOD_T
+  def mock_htod(*_a):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(*_a):
+    return 0
+
+  @SYNC_T
+  def mock_sync(_s):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_g[0] = h
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(_g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, _g, deps, ndeps, _params):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    dep_list = tuple(int(deps[i]) for i in range(ndeps)) if deps and ndeps > 0 else ()
+    dag_nodes.append((h, dep_list))
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, _g, _deps, _ndeps, _params, _ctx):
+    h = next_h[0]
+    next_h[0] += 1
+    out_n[0] = h
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, _g, _fl):
+    h = next_h[0]
+    next_h[0] += 1
+    out_e[0] = h
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(_e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(e, _s):
+    graph_launches.append(int(e))
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(*_a):
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(*_a):
+    return 0
+
+  @FB_T
+  def mock_fb(*_a):
+    raise AssertionError("unexpected Python fallback")
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.pk_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+
+  descs = (PkCuKDesc * 1)()
+  descs[0].cu_fn = 0x7700
+  descs[0].is_map = 1
+  descs[0].block_threads = 256
+  descs[0].n_bufs = 2
+  descs[0].buf_offsets[0] = Ctx2.b0.offset
+  descs[0].buf_offsets[1] = Ctx2.b1.offset
+  descs[0].buf_written[0] = 0
+  descs[0].buf_written[1] = 1
+
+  # --- Part 1: 520 sequential kernels in one CUDA Graph segment ---
+  host_a = (ctypes.c_uint8 * 256)()
+  host_b = (ctypes.c_uint8 * 256)()
+
+  def run_520_seq(dptr_a: int, dptr_b: int, *, parallel_prefix: bool = False):
+    dag_nodes.clear()
+    eager_launches.clear()
+    graph_launches.clear()
+    key = 0x5200000000000002 if parallel_prefix else 0x5200000000000001
+    lib.pk_cu_begin_call(
+      0x520, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(key, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_a), dptr_a, 256, 0, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_b), dptr_b, 256, 1, 0)
+    ba = Buf(ctypes.addressof(host_a), 256, 1, 0)
+    bb = Buf(ctypes.addressof(host_b), 256, 1, 0)
+
+    if parallel_prefix:
+      # Two independent writes to distinct pinned buffers so has_dag_parallel == 1
+      host_c = (ctypes.c_uint8 * 256)()
+      lib.pk_cu_add_pinned(ctypes.addressof(host_c), dptr_b + 0x10000, 256, 2, 0)
+      bc = Buf(ctypes.addressof(host_c), 256, 1, 0)
+      c0 = Ctx2(ctypes.addressof(ba), ctypes.addressof(bb))
+      c1 = Ctx2(ctypes.addressof(ba), ctypes.addressof(bc))
+      assert dispatch(0, ctypes.addressof(c0), 256, 1) == 0
+      assert dispatch(0, ctypes.addressof(c1), 256, 1) == 0
+      start = 2
+    else:
+      start = 0
+
+    for step in range(start, 520):
+      src, dst = (ba, bb) if (step % 2 == 0) else (bb, ba)
+      ctx = Ctx2(ctypes.addressof(src), ctypes.addressof(dst))
+      assert dispatch(0, ctypes.addressof(ctx), 256, 1) == 0
+
+    n_pin = 3 if parallel_prefix else 2
+    out_dirty = (ctypes.c_int32 * n_pin)()
+    out_inval = (ctypes.c_int32 * n_pin)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, n_pin, out_stats, ctypes.byref(out_err_n), out_err_k)
+    return list(out_stats)
+
+  # Pure 520 sequential kernels:
+  run_520_seq(0x40000000, 0x41000000)  # Step 1: warm
+  run_520_seq(0x40000000, 0x41000000)  # Step 2: capture
+  assert len(dag_nodes) == 520
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
+  # Step 3: replay with rotated device pointers — MUST NOT abort!
+  run_520_seq(0x42000000, 0x43000000)
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
+
+  # 520 kernels with a 2-way parallel prefix (has_dag_parallel == 1) + barrier >= 512:
+  run_520_seq(0x50000000, 0x51000000, parallel_prefix=True)  # Step 1: warm
+  run_520_seq(0x50000000, 0x51000000, parallel_prefix=True)  # Step 2: capture
+  assert len(dag_nodes) == 520 and len(graph_launches) == 1
+  run_520_seq(0x52000000, 0x53000000, parallel_prefix=True)  # Step 3: replay succeeds!
+  assert len(graph_launches) == 1 and len(eager_launches) == 0
+
+  # --- Part 2: Runtime live-overlap guard on arena-packed PK_DEV_ONLY slots ---
+  PK_SYNTH_BASE = 0xD000000000000000
+  PK_DEV_ONLY = 16
+
+  def run_arena_overlap(keep_slot0_live: bool):
+    eager_launches.clear()
+    lib.pk_cu_begin_call(
+      0xA8E, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.pk_cu_begin_call_ex(0xA8E0000000000001, 1, 0)
+    lib.pk_cu_add_pinned(ctypes.addressof(host_a), 0x60000000, 256, 0, 0)
+    ba = Buf(ctypes.addressof(host_a), 256, 1, 0)
+    s0_addr = PK_SYNTH_BASE | (0 << 24) | 1
+    s1_addr = PK_SYNTH_BASE | (1 << 24) | 2
+    b0 = Buf(s0_addr, 256, 1, PK_DEV_ONLY | 2)
+    b1 = Buf(s1_addr, 256, 1, PK_DEV_ONLY | 2)
+
+    c0 = Ctx2(ctypes.addressof(ba), ctypes.addressof(b0))
+    assert dispatch(0, ctypes.addressof(c0), 256, 1) == 0
+    if not keep_slot0_live:
+      # Forget slot 0 before slot 1 is allocated -> Step 1 packs both at offset 0
+      assert dispatch(-2, s0_addr, 0, 0) == 0
+    c1 = Ctx2(ctypes.addressof(b0) if keep_slot0_live else ctypes.addressof(ba), ctypes.addressof(b1))
+    assert dispatch(0, ctypes.addressof(c1), 256, 1) == 0
+    if keep_slot0_live:
+      assert dispatch(-2, s0_addr, 0, 0) == 0
+    assert dispatch(-2, s1_addr, 0, 0) == 0
+
+    out_dirty = (ctypes.c_int32 * 1)()
+    out_inval = (ctypes.c_int32 * 1)()
+    out_stats = (ctypes.c_int64 * 7)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    lib.pk_cu_end_call(out_dirty, out_inval, 1, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+  # Step 1: slot 0 and slot 1 have disjoint lifetimes -> packed at same arena offset 0
+  run_arena_overlap(keep_slot0_live=False)
+  # Step 2: slot 0 stays live while slot 1 is allocated -> live-overlap guard MUST prevent aliasing!
+  run_arena_overlap(keep_slot0_live=True)
+  # Because graph aborted on live overlap, eager_launches ran kernel 0 and kernel 1:
+  assert len(eager_launches) == 2
+  d_slot0 = eager_launches[0][1]
+  d_read_slot0, d_slot1 = eager_launches[1]
+  assert d_read_slot0 == d_slot0
+  assert d_slot1 != d_slot0, f"slot 1 aliased live slot 0 at {hex(d_slot0)}!"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_cuda_graph_safe_rejects_runtime_scalar_if_branch(tmp_path):
+  """A function branching on a runtime scalar flag over two temporaries must not be graph_safe
+  and must produce exact results across alternating flag values."""
+  code = """
+import numpy as np
+import parakeet as par
+
+@par.jit(backend="cuda")
+def branched(x, flag):
+  if flag:
+    t = x * np.float32(2.0) + np.float32(1.0)
+    y = t * t
+  else:
+    t = x - np.float32(3.0)
+    y = t + np.float32(5.0)
+  return y + x
+
+@par.jit(backend="c")
+def branched_cpu(x, flag):
+  if flag:
+    t = x * np.float32(2.0) + np.float32(1.0)
+    y = t * t
+  else:
+    t = x - np.float32(3.0)
+    y = t + np.float32(5.0)
+  return y + x
+
+rng = np.random.default_rng(42)
+x = rng.standard_normal(4096).astype(np.float32)
+
+r_true_g = branched(x, True)
+r_false_g = branched(x, False)
+r_true2_g = branched(x, True)
+spec = branched.specializations[0]
+assert spec.module.graph_safe is False, "runtime scalar if-branch must NOT be graph_safe"
+np.testing.assert_allclose(np.asarray(r_true_g), np.asarray(branched_cpu(x, True)), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(r_false_g), np.asarray(branched_cpu(x, False)), rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(np.asarray(r_true2_g), np.asarray(branched_cpu(x, True)), rtol=1e-5, atol=1e-5)
+print("BRANCH_OK")
+"""
+  script = tmp_path / "sim_branch.py"
+  script.write_text(code)
+  env = os.environ.copy()
+  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
+  proc = subprocess.run(
+    [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=180, check=False
+  )
+  assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+  assert "BRANCH_OK" in proc.stdout

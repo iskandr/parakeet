@@ -10,6 +10,7 @@ stay within ``parakeet.config.vram_budget_bytes``.
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -82,6 +83,116 @@ def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
   return None
 
 
+def _analyze_body_footprint(
+  body: list[ir.Stmt],
+  results: list,
+  env: dict[int, int],
+  subfunctions: list[ir.Function],
+  prefix: str = "",
+) -> tuple[int, list[BufferFootprint], list[int], list[int | None]]:
+  """Analyze peak temp bytes, buffer footprints, and escaping output sizes/values for a function or subfunction body."""
+  n_stmts = max(len(body), 1)
+  alloc_bytes: dict[int, tuple[str, int, int]] = {}  # uid -> (name, nbytes, alloc_stmt_idx)
+  last_use: dict[int, int] = {}
+  extra_events: list[tuple[int, int]] = []
+  sub_local_bufs: list[BufferFootprint] = []
+
+  for st_idx, s in enumerate(body):
+    if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
+      v = _eval_int_expr(s.value, env)
+      if v is not None:
+        env[s.var.uid] = v
+    elif isinstance(s, ir.Alloc) and not s.stack:
+      cnt = _eval_int_expr(s.count, env)
+      nbytes = max(int(cnt), 0) * s.var.type.elt.itemsize if cnt is not None else 0
+      alloc_bytes[s.var.uid] = (f"{prefix}{s.var.name}", nbytes, st_idx)
+      last_use[s.var.uid] = st_idx
+    elif isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(subfunctions):
+      sub = subfunctions[s.sub_idx]
+      sub_env: dict[int, int] = dict(sub.dim_samples)
+      for a, sp in zip(s.args, sub.params):
+        if isinstance(sp, ir.Var) and not isinstance(sp.type, BufType):
+          val = _eval_int_expr(a, env)
+          if val is not None:
+            sub_env[sp.uid] = val
+      sub_peak, sub_bufs, out_sizes, out_vals = _analyze_body_footprint(
+        sub.body, sub.results, sub_env, subfunctions, prefix=f"{prefix}sub{s.sub_idx}."
+      )
+      escaping_bytes = 0
+      for out_v, r_size, r_val in zip(s.outs, out_sizes, out_vals):
+        if isinstance(out_v.type, BufType) and r_size > 0:
+          alloc_bytes[out_v.uid] = (f"{prefix}{out_v.name}", r_size, st_idx)
+          last_use[out_v.uid] = st_idx
+          escaping_bytes += r_size
+        elif not isinstance(out_v.type, BufType) and r_val is not None:
+          env[out_v.uid] = r_val
+      extra_transient = max(sub_peak - escaping_bytes, 0)
+      if extra_transient > 0:
+        extra_events.append((st_idx, extra_transient))
+        extra_events.append((st_idx + 1, -extra_transient))
+      sub_out_names = {f"{prefix}sub{s.sub_idx}.{r.name}" for r in sub.results if isinstance(r, ir.Var)}
+      for sb in sub_bufs:
+        if sb.name not in sub_out_names and sb.nbytes > 0:
+          sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
+
+    # Record buffer reads/writes/releases to bound live intervals
+    for sub_s in ir.walk_stmts([s]):
+      if isinstance(sub_s, ir.Release):
+        if sub_s.var.uid in alloc_bytes:
+          last_use[sub_s.var.uid] = st_idx
+      elif isinstance(sub_s, ir.Store):
+        if sub_s.buf.uid in alloc_bytes:
+          last_use[sub_s.buf.uid] = st_idx
+      for e in ir.stmt_exprs(sub_s):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid in alloc_bytes:
+            last_use[x.uid] = st_idx
+
+  # Escaping results stay live until function/subfunction exit
+  out_sizes_res: list[int] = []
+  out_vals_res: list[int | None] = []
+  for r in results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      if r.buf.uid in alloc_bytes:
+        last_use[r.buf.uid] = n_stmts
+        out_sizes_res.append(alloc_bytes[r.buf.uid][1])
+      else:
+        out_sizes_res.append(0)
+      out_vals_res.append(None)
+    elif isinstance(r, ir.Var):
+      if r.uid in alloc_bytes:
+        last_use[r.uid] = n_stmts
+        out_sizes_res.append(alloc_bytes[r.uid][1])
+        out_vals_res.append(None)
+      else:
+        out_sizes_res.append(0)
+        out_vals_res.append(_eval_int_expr(r, env) if not isinstance(r.type, BufType) else None)
+    else:
+      out_sizes_res.append(0)
+      out_vals_res.append(_eval_int_expr(r, env) if isinstance(r, ir.Expr) else None)
+
+  temp_bufs = [
+    BufferFootprint(name, nbytes, "intermediate", start, last_use.get(uid, start))
+    for uid, (name, nbytes, start) in alloc_bytes.items()
+  ]
+
+  # Sweep-line exact peak live bytes across statement timeline
+  events: list[tuple[int, int]] = list(extra_events)
+  for b in temp_bufs:
+    if b.nbytes > 0:
+      events.append((b.first_stmt, b.nbytes))
+      events.append((b.last_stmt + 1, -b.nbytes))
+  events.sort(key=lambda item: (item[0], item[1]))
+  cur_temp = 0
+  peak_temp = 0
+  for _, delta in events:
+    cur_temp += delta
+    if cur_temp > peak_temp:
+      peak_temp = cur_temp
+
+  return peak_temp, [*temp_bufs, *sub_local_bufs], out_sizes_res, out_vals_res
+
+
 def estimate_peak_footprint(fn: ir.Function, leaves: list | None = None) -> FootprintReport:
   """Estimate peak live buffer bytes (inputs + intermediates) for ``fn``.
 
@@ -114,60 +225,8 @@ def estimate_peak_footprint(fn: ir.Function, leaves: list | None = None) -> Foot
       if isinstance(lv, (int, np.integer, bool, np.bool_)):
         env[p.uid] = int(lv)
 
-  # Propagate scalar integer Assigns and collect top-level Alloc sizes + lifetimes
-  alloc_bytes: dict[int, tuple[str, int, int]] = {}  # uid -> (name, nbytes, alloc_stmt_idx)
-  last_use: dict[int, int] = {}
-
-  for st_idx, s in enumerate(fn.body):
-    if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
-      v = _eval_int_expr(s.value, env)
-      if v is not None:
-        env[s.var.uid] = v
-    elif isinstance(s, ir.Alloc) and not s.stack:
-      cnt = _eval_int_expr(s.count, env)
-      nbytes = max(int(cnt), 0) * s.var.type.elt.itemsize if cnt is not None else 0
-      alloc_bytes[s.var.uid] = (s.var.name, nbytes, st_idx)
-      last_use[s.var.uid] = st_idx
-
-    # Record buffer reads/writes/releases to bound live intervals
-    for sub in ir.walk_stmts([s]):
-      if isinstance(sub, ir.Release):
-        if sub.var.uid in alloc_bytes:
-          last_use[sub.var.uid] = st_idx
-      elif isinstance(sub, ir.Store):
-        if sub.buf.uid in alloc_bytes:
-          last_use[sub.buf.uid] = st_idx
-      for e in ir.stmt_exprs(sub):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var) and x.uid in alloc_bytes:
-            last_use[x.uid] = st_idx
-
-  # Escaping results stay live until function exit
-  for r in fn.results:
-    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in alloc_bytes:
-      last_use[r.buf.uid] = n_stmts
-    elif isinstance(r, ir.Var) and r.uid in alloc_bytes:
-      last_use[r.uid] = n_stmts
-
-  temp_bufs = [
-    BufferFootprint(name, nbytes, "intermediate", start, last_use.get(uid, start))
-    for uid, (name, nbytes, start) in alloc_bytes.items()
-  ]
-
-  # Sweep-line exact peak live bytes across statement timeline
+  peak_temp, temp_bufs, _, _ = _analyze_body_footprint(fn.body, fn.results, env, fn.subfunctions)
   input_total = sum(b.nbytes for b in input_bufs)
-  events: list[tuple[int, int]] = []
-  for b in temp_bufs:
-    if b.nbytes > 0:
-      events.append((b.first_stmt, b.nbytes))
-      events.append((b.last_stmt + 1, -b.nbytes))
-  events.sort(key=lambda item: (item[0], item[1]))
-  cur_temp = 0
-  peak_temp = 0
-  for _, delta in events:
-    cur_temp += delta
-    if cur_temp > peak_temp:
-      peak_temp = cur_temp
 
   return FootprintReport(
     peak_bytes=input_total + peak_temp,
@@ -322,120 +381,575 @@ def _uses_leading_extent_or_coord_as_value(fn: ir.Function, slice_mask: list[boo
   return False
 
 
+def _strip_int_cast(e: ir.Expr) -> ir.Expr:
+  while isinstance(e, ir.Cast) and getattr(e.type, "kind", "") in ("i", "u"):
+    e = e.arg
+  return e
+
+
+def _expr_key(e: ir.Expr) -> tuple:
+  e = _strip_int_cast(e)
+  if isinstance(e, ir.Const):
+    v = e.value
+    if isinstance(v, bool):
+      return ("b", v)
+    if isinstance(v, (int, np.integer)):
+      return ("i", int(v))
+    if isinstance(v, (float, np.floating)):
+      fv = float(v)
+      return ("f", "nan") if math.isnan(fv) else ("f", fv)
+    return ("c", repr(v))
+  if isinstance(e, ir.Var):
+    return ("v", e.uid)
+  if isinstance(e, ir.Prim):
+    args = tuple(_expr_key(a) for a in e.args)
+    if e.op in ("add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "eq", "ne"):
+      args = tuple(sorted(args))
+    return ("p", e.op, args)
+  if isinstance(e, ir.Cast):
+    return ("cast", str(e.type), _expr_key(e.arg))
+  return ("other", id(e))
+
+
+def _mul_factors(e: ir.Expr) -> tuple[tuple, ...]:
+  """Flatten nested multiplications into a sorted multiset of canonical factor keys (dropping *1)."""
+  e = _strip_int_cast(e)
+  if isinstance(e, ir.Prim) and e.op == "mul":
+    return tuple(sorted(_mul_factors(e.args[0]) + _mul_factors(e.args[1])))
+  if isinstance(e, ir.Const) and isinstance(e.value, (int, np.integer)) and not isinstance(e.value, bool):
+    if int(e.value) == 1:
+      return ()
+  return (_expr_key(e),)
+
+
+def _flatten_add_terms(e: ir.Expr, depth: int = 0) -> list[ir.Expr]:
+  """Flatten additive terms, distributing top-level products over sums for Horner ND indices."""
+  e = _strip_int_cast(e)
+  if depth > 12:
+    return [e]
+  if isinstance(e, ir.Prim) and e.op == "add":
+    return _flatten_add_terms(e.args[0], depth + 1) + _flatten_add_terms(e.args[1], depth + 1)
+  if isinstance(e, ir.Prim) and e.op == "mul":
+    lhs = _strip_int_cast(e.args[0])
+    rhs = _strip_int_cast(e.args[1])
+    if isinstance(lhs, ir.Prim) and lhs.op == "add":
+      return _flatten_add_terms(ir.Prim("mul", (lhs.args[0], rhs), e.type), depth + 1) + _flatten_add_terms(
+        ir.Prim("mul", (lhs.args[1], rhs), e.type), depth + 1
+      )
+    if isinstance(rhs, ir.Prim) and rhs.op == "add":
+      return _flatten_add_terms(ir.Prim("mul", (lhs, rhs.args[0]), e.type), depth + 1) + _flatten_add_terms(
+        ir.Prim("mul", (lhs, rhs.args[1]), e.type), depth + 1
+      )
+  return [e]
+
+
+def _multiset_contains(haystack: tuple[tuple, ...], needle: tuple[tuple, ...]) -> bool:
+  if not needle:
+    return False
+  rem = list(haystack)
+  for item in needle:
+    try:
+      rem.remove(item)
+    except ValueError:
+      return False
+  return True
+
+
+def _expr_mentions_any(e: ir.Expr, uids: set[int]) -> bool:
+  return any(isinstance(x, ir.Var) and x.uid in uids for x in ir.walk_expr(e))
+
+
+def _expr_has_load(e: ir.Expr) -> bool:
+  return any(isinstance(x, ir.Load) for x in ir.walk_expr(e))
+
+
+def _shape_row_stride_factors(shape: tuple[ir.Expr, ...], scalar_defs: dict[int, ir.Expr]) -> tuple[tuple, ...]:
+  """Canonical multiplicative factors of the C-contiguous axis-0 row stride ``prod(shape[1:])``."""
+  if len(shape) <= 1:
+    return ()
+  factors: list[tuple] = []
+  for d in shape[1:]:
+    factors.extend(_mul_factors(_resolve_scalar_expr(d, scalar_defs)))
+  return tuple(sorted(factors))
+
+
+def _collect_single_def_scalars(stmts: list[ir.Stmt]) -> dict[int, ir.Expr]:
+  counts: dict[int, int] = {}
+  defs: dict[int, ir.Expr] = {}
+  for s in ir.walk_stmts(stmts):
+    if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
+      uid = s.var.uid
+      counts[uid] = counts.get(uid, 0) + 1
+      defs[uid] = s.value
+  return {uid: expr for uid, expr in defs.items() if counts[uid] == 1}
+
+
+def _resolve_scalar_expr(e: ir.Expr, scalar_defs: dict[int, ir.Expr]) -> ir.Expr:
+  from ..syntax.clone import subst_expr
+
+  cur = e
+  for _ in range(12):
+    nxt = subst_expr(cur, scalar_defs)
+    if nxt is cur:
+      break
+    cur = nxt
+  return cur
+
+
+@dataclass(frozen=True)
+class _AlignedBufInfo:
+  rank: int
+  base_offset_uid: int | None  # ArrayParam.offset.uid, or None for 0-based Alloc
+  row_stride_factors: tuple[tuple, ...]  # canonical mul factors of axis-0 stride
+
+
+def _is_exact_axis0_index(
+  index_expr: ir.Expr,
+  info: _AlignedBufInfo,
+  i0_uid: int,
+  n0_uids: set[int],
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  """Strictly verify ``index_expr`` addresses exact axis-0 row ``i0_uid`` (no reversal/shift/stride/wrap)."""
+  resolved = _resolve_scalar_expr(index_expr, scalar_defs)
+  terms = _flatten_add_terms(resolved)
+
+  # Strip zero constants
+  nonzero_terms: list[ir.Expr] = []
+  for t in terms:
+    st = _strip_int_cast(t)
+    if isinstance(st, ir.Const) and isinstance(st.value, (int, np.integer)) and not isinstance(st.value, bool):
+      if int(st.value) == 0:
+        continue
+    nonzero_terms.append(t)
+
+  # Require exact ArrayParam base offset if present
+  if info.base_offset_uid is not None:
+    off_idx = -1
+    for k, t in enumerate(nonzero_terms):
+      st = _strip_int_cast(t)
+      if isinstance(st, ir.Var) and st.uid == info.base_offset_uid:
+        off_idx = k
+        break
+    if off_idx < 0:
+      return False
+    nonzero_terms.pop(off_idx)
+
+  # Exactly one additive term may mention i0_uid, and it must equal i0 * row_stride
+  i0_set = {i0_uid}
+  i0_terms = [t for t in nonzero_terms if _expr_mentions_any(t, i0_set)]
+  if len(i0_terms) != 1:
+    return False
+  expected_factors = tuple(sorted((("v", i0_uid), *info.row_stride_factors)))
+  if _mul_factors(i0_terms[0]) != expected_factors:
+    return False
+
+  # Remaining intra-row terms must be independent of i0, N, Loads, and must not shift by row_stride
+  inner_terms = [t for t in nonzero_terms if not _expr_mentions_any(t, i0_set)]
+  if info.rank == 1:
+    return len(inner_terms) == 0
+
+  for t in inner_terms:
+    if _expr_mentions_any(t, n0_uids) or _expr_has_load(t):
+      return False
+    if info.row_stride_factors and _multiset_contains(_mul_factors(t), info.row_stride_factors):
+      return False
+  return True
+
+
+def _is_exact_identity(expr: ir.Expr | None, op_name: str) -> bool:
+  """True iff ``expr`` is None (unseeded) or a constant equal to the exact algebraic identity of ``op_name``."""
+  if expr is None:
+    return True
+  if not isinstance(expr, ir.Const):
+    return False
+  v = expr.value
+  if op_name == "add":
+    return not isinstance(v, bool) and v == 0
+  if op_name == "mul":
+    return not isinstance(v, bool) and v == 1
+  if op_name in ("logaddexp", "logaddexp2"):
+    return isinstance(v, (float, np.floating)) and math.isinf(float(v)) and float(v) < 0
+  if op_name == "max":
+    if isinstance(v, bool):
+      return v is False
+    if isinstance(v, (float, np.floating)):
+      return math.isinf(float(v)) and float(v) < 0
+    if isinstance(v, (int, np.integer)):
+      t = expr.type
+      if getattr(t, "kind", "") == "u":
+        return int(v) == 0
+      if getattr(t, "kind", "") == "i":
+        return int(v) == -(1 << (t.itemsize * 8 - 1))
+    return False
+  if op_name == "min":
+    if isinstance(v, bool):
+      return v is True
+    if isinstance(v, (float, np.floating)):
+      return math.isinf(float(v)) and float(v) > 0
+    if isinstance(v, (int, np.integer)):
+      t = expr.type
+      if getattr(t, "kind", "") == "u":
+        return int(v) == (1 << (t.itemsize * 8)) - 1
+      if getattr(t, "kind", "") == "i":
+        return int(v) == (1 << (t.itemsize * 8 - 1)) - 1
+    return False
+  if op_name == "bitand":
+    return isinstance(v, (int, np.integer)) and not isinstance(v, bool) and int(v) == -1
+  if op_name in ("bitor", "bitxor"):
+    return isinstance(v, (int, np.integer)) and not isinstance(v, bool) and int(v) == 0
+  if op_name == "and":
+    return isinstance(v, (bool, np.bool_)) and bool(v) is True
+  if op_name == "or":
+    return isinstance(v, (bool, np.bool_)) and bool(v) is False
+  return False
+
+
+def _init_axis0_context(
+  fn: ir.Function, slice_mask: list[bool]
+) -> tuple[dict[int, _AlignedBufInfo], set[int], dict[int, ir.Expr]]:
+  scalar_defs = _collect_single_def_scalars(fn.body)
+  aligned: dict[int, _AlignedBufInfo] = {}
+  n0_uids: set[int] = set()
+  for idx, p in enumerate(fn.params):
+    if idx < len(slice_mask) and slice_mask[idx] and isinstance(p, ir.ArrayParam) and len(p.shape) >= 1:
+      if p.strides is None:
+        stride_factors = _shape_row_stride_factors(p.shape, scalar_defs)
+      elif p.stride_axes is not None and len(p.stride_axes) == len(p.strides):
+        by_ax = dict(zip(p.stride_axes, p.strides))
+        s0 = by_ax.get(0)
+        stride_factors = () if s0 is None else _mul_factors(_resolve_scalar_expr(s0, scalar_defs))
+      elif len(p.strides) >= 1:
+        stride_factors = _mul_factors(_resolve_scalar_expr(p.strides[0], scalar_defs))
+      else:
+        continue
+      aligned[p.buf.uid] = _AlignedBufInfo(
+        rank=len(p.shape),
+        base_offset_uid=p.offset.uid,
+        row_stride_factors=stride_factors,
+      )
+      n0_uids.add(p.shape[0].uid)
+  return aligned, n0_uids, scalar_defs
+
+
+def _stmt_touches_aligned(s: ir.Stmt, aligned: dict[int, _AlignedBufInfo]) -> bool:
+  for sub in ir.walk_stmts([s]):
+    if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var) and sub.buf.uid in aligned:
+      return True
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Var) and x.uid in aligned:
+          return True
+  return False
+
+
+def _check_axis0_map_stmt(
+  s: ir.IndexMap,
+  aligned: dict[int, _AlignedBufInfo],
+  n0_uids: set[int],
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  """Verify a single ``IndexMap`` is strictly row-independent along axis 0, registering any written aligned bufs."""
+  if s.ordered or len(s.shape) < 1:
+    return False
+  if not (isinstance(s.shape[0], ir.Var) and s.shape[0].uid in n0_uids):
+    return not _stmt_touches_aligned(s, aligned)
+
+  i0_uid = s.index[0].uid
+  local_defs = dict(scalar_defs)
+  local_defs.update(_collect_single_def_scalars(s.body))
+  out_info = _AlignedBufInfo(
+    rank=len(s.shape),
+    base_offset_uid=None,
+    row_stride_factors=_shape_row_stride_factors(s.shape, local_defs),
+  )
+
+  for sub in ir.walk_stmts(s.body):
+    if isinstance(sub, (ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.IndexScan, ir.CallSub)):
+      return False
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+          if not _is_exact_axis0_index(x.index, aligned[x.buf.uid], i0_uid, n0_uids, local_defs):
+            return False
+    if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+      if not _is_exact_axis0_index(sub.index, out_info, i0_uid, n0_uids, local_defs):
+        return False
+      aligned[sub.buf.uid] = out_info
+  return True
+
+
 def _is_axis0_row_independent(fn: ir.Function, slice_mask: list[bool]) -> bool:
   """Sound static check: output row ``i`` depends exclusively on sliced inputs' row ``i``.
 
   Inductively tracks the set of buffers whose axis 0 is aligned with the leading
-  dimension ``N``: every ``Load`` from an aligned buffer must index axis 0 solely
-  with the enclosing top-level ``IndexMap``'s ``index[0]``, and every ``Store``
-  into a derived buffer must likewise write at axis 0 == ``index[0]``.
+  dimension ``N``: every ``Load`` from an aligned buffer must index axis 0 via the
+  exact identity ``index[0] * row_stride + inner``, and every ``Store`` into a
+  derived buffer must likewise write at exact row ``index[0]``.
   """
-  from ..syntax.clone import subst_expr
-  from .algebraic_graph import _extract_nd_axis_coords
-
-  # Collect initial aligned buffer uids & ranks from sliced ArrayParams
-  aligned_rank: dict[int, int] = {}
-  n0_uids: set[int] = set()
-  for idx, p in enumerate(fn.params):
-    if idx < len(slice_mask) and slice_mask[idx] and isinstance(p, ir.ArrayParam) and len(p.shape) >= 1:
-      aligned_rank[p.buf.uid] = len(p.shape)
-      n0_uids.add(p.shape[0].uid)
-  if not aligned_rank:
+  aligned, n0_uids, scalar_defs = _init_axis0_context(fn, slice_mask)
+  if not aligned:
     return False
 
-  # Only pure straight-line sequences of Alloc / Assign / Check / Incref / IndexMap are proven row-independent
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
       if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
-        if isinstance(s.var.type, BufType) and s.value.uid in aligned_rank:
-          aligned_rank[s.var.uid] = aligned_rank[s.value.uid]
+        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+          aligned[s.var.uid] = aligned[s.value.uid]
         elif s.value.uid in n0_uids:
           n0_uids.add(s.var.uid)
       continue
-    if not isinstance(s, ir.IndexMap) or s.ordered or len(s.shape) < 1:
+    if not isinstance(s, ir.IndexMap):
       return False
-    # Map's axis 0 must match the sliced leading extent N
-    if not (isinstance(s.shape[0], ir.Var) and s.shape[0].uid in n0_uids):
-      # If this map doesn't touch any aligned buffer at all (e.g. preprocessing fixed weights W), it's fine
-      touches = any(
-        isinstance(x, ir.Var) and x.uid in aligned_rank
-        for sub in ir.walk_stmts(s.body)
-        for e in ir.stmt_exprs(sub)
-        for x in ir.walk_expr(e)
-      )
-      if touches:
-        return False
-      continue
+    if not _check_axis0_map_stmt(s, aligned, n0_uids, scalar_defs):
+      return False
 
-    i0_uid = s.index[0].uid
-    all_coords: set[int] = {v.uid for v in s.index}
-    local_defs: dict[int, ir.Expr] = {}
-    for sub in ir.walk_stmts(s.body):
-      if isinstance(sub, (ir.IndexMap, ir.IndexReduce, ir.IndexScatter)):
-        all_coords.update(v.uid for v in sub.index)
-      elif isinstance(sub, ir.IndexScan):
-        all_coords.add(sub.index.uid)
-      elif isinstance(sub, ir.ForRange):
-        all_coords.add(sub.var.uid)
-      elif isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType):
-        local_defs[sub.var.uid] = sub.value
-
-    def _resolve_index(e: ir.Expr) -> ir.Expr:
-      cur = e
-      for _ in range(4):
-        nxt = subst_expr(cur, local_defs)
-        if nxt is cur:
-          break
-        cur = nxt
-      return cur
-
-    # Every Load from an aligned buffer must address its axis 0 exclusively via i0_uid
-    for sub in ir.walk_stmts(s.body):
-      for e in ir.stmt_exprs(sub):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned_rank:
-            ax_map = _extract_nd_axis_coords(_resolve_index(x.index), all_coords, aligned_rank[x.buf.uid])
-            if ax_map.get(0) != {i0_uid}:
-              return False
-      if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
-        rank = len(s.shape)
-        ax_map = _extract_nd_axis_coords(_resolve_index(sub.index), all_coords, rank)
-        if ax_map.get(0) != {i0_uid}:
-          return False
-        aligned_rank[sub.buf.uid] = rank
-
-  # Every ArrayResult must be an aligned buffer with leading dim in n0_uids
   if not fn.results:
     return False
   for r in fn.results:
     if not isinstance(r, ir.ArrayResult):
       return False
-    if not (isinstance(r.buf, ir.Var) and r.buf.uid in aligned_rank):
+    if not (isinstance(r.buf, ir.Var) and r.buf.uid in aligned):
       return False
     if not (r.shape and isinstance(r.shape[0], ir.Var) and r.shape[0].uid in n0_uids):
       return False
   return True
 
 
+def _verify_reduce_stmt(
+  red: ir.IndexReduce,
+  aligned: dict[int, _AlignedBufInfo],
+  n0_uids: set[int],
+  scalar_defs: dict[int, ir.Expr],
+  combine_op: str,
+) -> ir.Var | None:
+  """Verify ``red`` is a sound unmasked, identity-seeded axis-0 reduction with exact row loads."""
+  if red.where is not None or red.pre or len(red.folds) != 1 or len(red.shape) < 1:
+    return None
+  fold = red.folds[0]
+  if fold.carries or not _is_exact_identity(fold.init, combine_op):
+    return None
+  if not (isinstance(red.shape[0], ir.Var) and red.shape[0].uid in n0_uids):
+    return None
+  i0_uid = red.index[0].uid
+  local_defs = dict(scalar_defs)
+  local_defs.update(_collect_single_def_scalars(red.body))
+  for sub in ir.walk_stmts(red.body):
+    if isinstance(sub, (ir.IndexReduce, ir.IndexScan, ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.CallSub)):
+      return None
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+          if not _is_exact_axis0_index(x.index, aligned[x.buf.uid], i0_uid, n0_uids, local_defs):
+            return None
+  for e in (fold.value,):
+    for x in ir.walk_expr(e):
+      if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+        if not _is_exact_axis0_index(x.index, aligned[x.buf.uid], i0_uid, n0_uids, local_defs):
+          return None
+  return fold.result
+
+
+def _is_streamable_axis0_reduce(fn: ir.Function, slice_mask: list[bool], combine_op: str) -> bool:
+  """Verify ``fn`` is strictly row-independent upstream of a single associative axis-0 reduction."""
+  aligned, n0_uids, scalar_defs = _init_axis0_context(fn, slice_mask)
+  if not aligned or len(fn.results) != 1:
+    return False
+
+  red_result_uid: int | None = None
+  red_out_buf_uid: int | None = None
+
+  for s in fn.body:
+    if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
+      if isinstance(s, ir.Assign):
+        if red_result_uid is not None and _expr_mentions_any(s.value, {red_result_uid}):
+          # Allow pure alias assignment; reject post-reduction arithmetic
+          if isinstance(s.value, ir.Var) and s.value.uid == red_result_uid:
+            red_result_uid = s.var.uid
+          else:
+            return False
+        elif isinstance(s.value, ir.Var):
+          if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+            aligned[s.var.uid] = aligned[s.value.uid]
+          elif s.value.uid in n0_uids:
+            n0_uids.add(s.var.uid)
+      continue
+
+    if red_result_uid is not None or red_out_buf_uid is not None:
+      # No further compute loops permitted after the single reduction
+      return False
+
+    if isinstance(s, ir.IndexReduce):
+      res = _verify_reduce_stmt(s, aligned, n0_uids, scalar_defs, combine_op)
+      if res is None:
+        return False
+      red_result_uid = res.uid
+      continue
+
+    if isinstance(s, ir.IndexMap):
+      # Either an upstream row-independent map over N, or the final kept-axis map containing an axis-0 IndexReduce
+      if not s.ordered and len(s.shape) >= 1 and isinstance(s.shape[0], ir.Var) and s.shape[0].uid in n0_uids:
+        if not _check_axis0_map_stmt(s, aligned, n0_uids, scalar_defs):
+          return False
+        continue
+      if not _stmt_touches_aligned(s, aligned):
+        continue
+      # Must be a kept-axis map whose body runs exactly one axis-0 IndexReduce and stores its result verbatim
+      if s.ordered:
+        return False
+      if any(isinstance(d, ir.Var) and d.uid in n0_uids for d in s.shape):
+        return False
+      local_defs = dict(scalar_defs)
+      local_defs.update(_collect_single_def_scalars(s.body))
+      inner_reds: list[ir.IndexReduce] = []
+      inner_stores: list[ir.Store] = []
+      for sub in s.body:
+        if isinstance(sub, (ir.Assign, ir.Comment, ir.Release, ir.ReleaseScope)):
+          # Scalar prep inside outer map must not load from aligned buffers directly
+          for e in ir.stmt_exprs(sub):
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+                return False
+        elif isinstance(sub, ir.IndexReduce):
+          inner_reds.append(sub)
+        elif isinstance(sub, ir.Store):
+          inner_stores.append(sub)
+        else:
+          return False
+      if len(inner_reds) != 1 or len(inner_stores) != 1:
+        return False
+      res = _verify_reduce_stmt(inner_reds[0], aligned, n0_uids, local_defs, combine_op)
+      if res is None:
+        return False
+      st = inner_stores[0]
+      if not (isinstance(st.value, ir.Var) and st.value.uid == res.uid):
+        return False
+      if not isinstance(st.buf, ir.Var):
+        return False
+      red_out_buf_uid = st.buf.uid
+      continue
+
+    return False
+
+  r = fn.results[0]
+  if red_result_uid is not None:
+    return isinstance(r, ir.Var) and r.uid == red_result_uid
+  if red_out_buf_uid is not None:
+    return isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid == red_out_buf_uid
+  return False
+
+
+def _is_streamable_axis0_scan(fn: ir.Function, slice_mask: list[bool], combine_op: str) -> bool:
+  """Verify ``fn`` is strictly row-independent upstream of a single associative axis-0 prefix scan."""
+  aligned, n0_uids, scalar_defs = _init_axis0_context(fn, slice_mask)
+  if not aligned or len(fn.results) != 1:
+    return False
+
+  scan_out_buf_uid: int | None = None
+
+  for s in fn.body:
+    if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
+      if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
+        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+          aligned[s.var.uid] = aligned[s.value.uid]
+        elif s.value.uid in n0_uids:
+          n0_uids.add(s.var.uid)
+      continue
+
+    if scan_out_buf_uid is not None:
+      return False
+
+    if isinstance(s, ir.IndexMap):
+      if not _check_axis0_map_stmt(s, aligned, n0_uids, scalar_defs):
+        return False
+      continue
+
+    if isinstance(s, ir.IndexScan):
+      if not (isinstance(s.n, ir.Var) and s.n.uid in n0_uids):
+        return False
+      fold = s.fold
+      if fold.carries or not _is_exact_identity(fold.init, combine_op):
+        return False
+      i0_uid = s.index.uid
+      local_defs = dict(scalar_defs)
+      local_defs.update(_collect_single_def_scalars(s.body))
+      for sub in ir.walk_stmts(s.body):
+        if isinstance(sub, (ir.IndexReduce, ir.IndexScan, ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.CallSub)):
+          return False
+        for e in ir.stmt_exprs(sub):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+              if not _is_exact_axis0_index(x.index, aligned[x.buf.uid], i0_uid, n0_uids, local_defs):
+                return False
+      for x in ir.walk_expr(fold.value):
+        if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+          if not _is_exact_axis0_index(x.index, aligned[x.buf.uid], i0_uid, n0_uids, local_defs):
+            return False
+      # Emit must directly store fold.result at exact index i0 into a single output buffer
+      stores = [st for st in s.emit if isinstance(st, ir.Store)]
+      other_emit = [st for st in s.emit if not isinstance(st, (ir.Store, ir.Comment, ir.Release, ir.ReleaseScope))]
+      if len(stores) != 1 or other_emit:
+        return False
+      st = stores[0]
+      if not (isinstance(st.buf, ir.Var) and isinstance(st.value, ir.Var) and st.value.uid == fold.result.uid):
+        return False
+      out_info = _AlignedBufInfo(rank=1, base_offset_uid=None, row_stride_factors=())
+      if not _is_exact_axis0_index(st.index, out_info, i0_uid, n0_uids, local_defs):
+        return False
+      scan_out_buf_uid = st.buf.uid
+      continue
+
+    return False
+
+  r = fn.results[0]
+  return (
+    scan_out_buf_uid is not None
+    and isinstance(r, ir.ArrayResult)
+    and isinstance(r.buf, ir.Var)
+    and r.buf.uid == scan_out_buf_uid
+    and bool(r.shape)
+    and isinstance(r.shape[0], ir.Var)
+    and r.shape[0].uid in n0_uids
+  )
+
+
+def _scalar_cache_key(a: Any) -> tuple:
+  val = a.item() if isinstance(a, np.generic) else a
+  if isinstance(val, bool):
+    return (type(a).__name__, str(getattr(a, "dtype", None)), "bool", val)
+  if isinstance(val, int):
+    return (type(a).__name__, str(getattr(a, "dtype", None)), "int", val)
+  if isinstance(val, float):
+    if math.isnan(val):
+      return (type(a).__name__, str(getattr(a, "dtype", None)), "nan")
+    return (type(a).__name__, str(getattr(a, "dtype", None)), "float", val, math.copysign(1.0, val))
+  return (type(a).__name__, str(getattr(a, "dtype", None)), "other", val)
+
+
 def _cached_algebraic_summary(fn, args: tuple, slice_mask: list[bool]):
   from .algebraic_properties import _elaborate_no_jit, inspect_algebraic_properties
 
-  sig_key = (
-    fn.__code__,
-    tuple(slice_mask),
-    tuple(
-      (
-        type(a).__name__,
-        getattr(a, "ndim", None),
-        str(getattr(a, "dtype", None)),
-        a.shape[1:] if isinstance(a, np.ndarray) and m else getattr(a, "shape", None),
-      )
-      for a, m in zip(args, slice_mask, strict=True)
-    ),
-  )
-  cached = _SUMMARY_CACHE.get(sig_key)
-  if cached is not None:
-    return cached
+  has_closure = bool(getattr(fn, "__closure__", None))
+  sig_key = None
+  if not has_closure:
+    sig_key = (
+      fn.__code__,
+      tuple(slice_mask),
+      tuple(
+        (
+          "ndarray",
+          a.ndim,
+          str(a.dtype),
+          a.shape[1:] if m else a.shape,
+        )
+        if isinstance(a, np.ndarray)
+        else _scalar_cache_key(a)
+        for a, m in zip(args, slice_mask, strict=True)
+      ),
+    )
+    cached = _SUMMARY_CACHE.get(sig_key)
+    if cached is not None:
+      return cached
   # Shrink only sliced axis 0 so inner contraction/reshape dimensions stay exact
   tiny_args = []
   for a, do_slice in zip(args, slice_mask, strict=True):
@@ -452,7 +966,8 @@ def _cached_algebraic_summary(fn, args: tuple, slice_mask: list[bool]):
     result = (summary, el.function)
   except Exception:  # noqa: BLE001 - fall back to non-streamable diagnostic on opaque inputs
     result = (None, None)
-  _SUMMARY_CACHE[sig_key] = result
+  if sig_key is not None:
+    _SUMMARY_CACHE[sig_key] = result
   return result
 
 
@@ -580,16 +1095,20 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
   mode: str | None = None
   combine_op: str | None = None
 
+  has_pointwise_axis0 = isinstance(summary.output, PrimarySummary) and any(
+    r.axis == 0 for r in summary.output.pointwise_axes
+  )
+
   # Mode 1: Pointwise / row-independent along axis 0 (single array or flat tuple of aligned arrays)
-  if (isinstance(summary.output, PrimarySummary) and 0 in summary.output.pointwise_axes) or _is_axis0_row_independent(
-    elab_fn, slice_mask
+  if _is_axis0_row_independent(elab_fn, slice_mask) and (
+    not isinstance(summary.output, PrimarySummary) or has_pointwise_axis0
   ):
     mode = "map"
   elif summary.graph is not None and len(summary.graph.outputs) == 1:
     out_id = summary.graph.outputs[0]
     out_node = summary.graph.nodes.get(out_id)
     # Mode 2: Single associative reduction over axis 0 (or full reduction)
-    if isinstance(out_node, ReduceExpr):
+    if isinstance(out_node, ReduceExpr) and not out_node.has_where and not out_node.uses_coords:
       op_name = (
         out_node.op
         if out_node.op in _ASSOC_NUMPY_COMBINERS
@@ -598,9 +1117,10 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       if op_name in _ASSOC_NUMPY_COMBINERS and (
         (out_node.law is not None and out_node.law.associative) or out_node.op in _ASSOC_NUMPY_COMBINERS
       ):
-        # Verify axis 0 is eliminated on every sliced input (and no un-sliced reduction dependency breaks linearity)
         elim_by_src = dict(out_node.eliminated_source_axes)
-        if not elim_by_src or all(0 in axes for axes in elim_by_src.values()):
+        if (not elim_by_src or all(0 in axes for axes in elim_by_src.values())) and _is_streamable_axis0_reduce(
+          elab_fn, slice_mask, op_name
+        ):
           mode = "reduce"
           combine_op = op_name
     # Mode 3: Single associative 1D prefix scan along axis 0
@@ -613,8 +1133,7 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       if op_name in _ASSOC_NUMPY_COMBINERS and (
         (out_node.law is not None and out_node.law.associative) or out_node.op in _ASSOC_NUMPY_COMBINERS
       ):
-        # Ensure causal axis is axis 0 (no kept axes before it, or rank == 1)
-        if len(out_node.kept_axes) == 0:
+        if len(out_node.kept_axes) == 0 and _is_streamable_axis0_scan(elab_fn, slice_mask, op_name):
           mode = "scan"
           combine_op = op_name
 

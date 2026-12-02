@@ -119,3 +119,148 @@ def test_vram_budget_rejects_extent_dependent_map_and_streams_tuple_maps():
     got_a, got_b = tuple_map(x)
   np.testing.assert_array_equal(got_a, x + 1)
   np.testing.assert_array_equal(got_b, x + 2)
+
+
+def test_vram_budget_rejects_non_identity_axis0_indexing():
+  """Maps with reversal, shift/wrap, or non-unit stride along axis 0 must NOT chunk-stream."""
+  rng = np.random.default_rng(10)
+  X = rng.normal(size=(512, 16)).astype(np.float32)  # 32 KiB
+  v = rng.normal(size=(4096,)).astype(np.float32)  # 16 KiB
+
+  @par.jit
+  def reversed_rows(x):
+    return x[::-1] + np.float32(1.0)
+
+  @par.jit
+  def circular_shift(x):
+    idx = (np.arange(x.shape[0]) + 1) % x.shape[0]
+    return x[idx] + np.float32(1.0)
+
+  @par.jit
+  def strided_rows(x):
+    return x[::2] + np.float32(1.0)
+
+  @par.jit
+  def shifted_slice(a):
+    return a[1:] + np.float32(1.0)
+
+  with par.options(vram_budget_bytes=4 * 1024):
+    with pytest.raises(MemoryError):
+      reversed_rows(X)
+    with pytest.raises(MemoryError):
+      circular_shift(X)
+    with pytest.raises(MemoryError):
+      strided_rows(X)
+    with pytest.raises(MemoryError):
+      shifted_slice(v)
+
+
+def test_vram_budget_rejects_unsound_reductions_and_scans():
+  """Non-identity initial values, masked reductions, cross-row upstream ops,
+  and non-axis-0 scans must NOT chunk-stream."""
+  rng = np.random.default_rng(11)
+  X = rng.normal(size=(512, 16)).astype(np.float32)  # 32 KiB
+  v = rng.normal(size=(4096,)).astype(np.float32)  # 16 KiB
+
+  @par.jit
+  def sum_with_initial(x):
+    return np.sum(x, initial=np.float32(10.0))
+
+  @par.jit
+  def sum_after_cumsum(a):
+    return np.sum(np.cumsum(a))
+
+  @par.jit
+  def sum_shifted_by_max(a):
+    return np.sum(a - np.max(a))
+
+  @par.jit
+  def masked_sum(a):
+    return np.sum(a[a > np.float32(0.0)])
+
+  @par.jit
+  def scan_with_init(a):
+    return par.scan(np.add, a, init=np.float32(5.0))
+
+  @par.jit
+  def scan_of_reversed(a):
+    return np.cumsum(a[::-1])
+
+  @par.jit
+  def scan_of_axis0_sum(x):
+    return np.cumsum(np.sum(x, axis=0))
+
+  with par.options(vram_budget_bytes=4 * 1024):
+    with pytest.raises(MemoryError):
+      sum_with_initial(X)
+    with pytest.raises(MemoryError):
+      sum_after_cumsum(v)
+    with pytest.raises(MemoryError):
+      sum_shifted_by_max(v)
+    with pytest.raises(MemoryError):
+      masked_sum(v)
+    with pytest.raises(MemoryError):
+      scan_with_init(v)
+    with pytest.raises(MemoryError):
+      scan_of_reversed(v)
+    with pytest.raises(MemoryError):
+      scan_of_axis0_sum(X)
+
+
+def test_vram_budget_summary_cache_separates_scalar_and_closure_values():
+  """_SUMMARY_CACHE must distinguish scalar arguments (e.g. axis=0 vs axis=1) and closures."""
+  rng = np.random.default_rng(12)
+  X = rng.normal(size=(1024, 32)).astype(np.float32)  # 128 KiB
+
+  @par.jit
+  def sum_axis(x, axis):
+    return np.sum(x, axis=axis)
+
+  ref0 = np.sum(X, axis=0)
+  ref1 = np.sum(X, axis=1)
+
+  # Calling axis=0 (reduction) then axis=1 (axis-0 map) on same shape must NOT collide in _SUMMARY_CACHE!
+  with par.options(vram_budget_bytes=32 * 1024):
+    got0 = sum_axis(X, 0)
+    got1 = sum_axis(X, 1)
+  np.testing.assert_allclose(got0, ref0, rtol=1e-4, atol=1e-4)
+  np.testing.assert_allclose(got1, ref1, rtol=1e-4, atol=1e-4)
+
+  # Closures sharing the same __code__ object must not collide either
+  def make_sum(axis: int):
+    @par.jit
+    def f(x):
+      return np.sum(x, axis=axis)
+
+    return f
+
+  sum0_fn = make_sum(0)
+  sum1_fn = make_sum(1)
+  with par.options(vram_budget_bytes=32 * 1024):
+    got_c0 = sum0_fn(X)
+    got_c1 = sum1_fn(X)
+  np.testing.assert_allclose(got_c0, ref0, rtol=1e-4, atol=1e-4)
+  np.testing.assert_allclose(got_c1, ref1, rtol=1e-4, atol=1e-4)
+
+
+def test_estimate_peak_footprint_accounts_for_outlined_subfunctions():
+  """estimate_peak_footprint must recurse into CallSub / fn.subfunctions instead of reporting 0 temp bytes."""
+  from examples.nanogpt_functional import init_params, loss
+
+  rng = np.random.default_rng(13)
+  tokens = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  targets = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
+  mask = np.tril(np.ones((8, 8), dtype=np.bool_))
+  params = init_params(32, 8, 16, 6, rng)
+
+  jloss = par.jit(loss)
+  spec = jloss.specialize(params, tokens, targets, mask)
+  assert len(spec.function.subfunctions) >= 1, "expected outlined subfunctions"
+
+  rep_outlined = par.estimate_memory_footprint(jloss, params, tokens, targets, mask)
+  with par.options(skip_transforms=("block outlining",)):
+    rep_inlined = par.estimate_memory_footprint(par.jit(loss), params, tokens, targets, mask)
+
+  assert rep_outlined.peak_temp_bytes > 0
+  # Outlined peak temp bytes should be in the same ballpark as inlined (not near-zero)
+  assert rep_outlined.peak_temp_bytes >= rep_inlined.peak_temp_bytes * 0.25

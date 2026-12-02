@@ -277,3 +277,268 @@ def test_multi_rank_reductions_and_4d_attention_graph():
   semiring_reds = [n for n in att_g.nodes.values() if isinstance(n, ReduceExpr) and n.semiring is not None]
   assert len(semiring_reds) >= 2
   assert any(isinstance(r, Normalized) and r.op == "add" and r.axis == 3 and r.constant == 1.0 for r in att_g.relations)
+
+
+def test_algebraic_rewrites_soundness_dedup_init_mutation_empty_and_select():
+  """Regression tests for Issue #223 Bug #5(a)-(e)."""
+  rng = np.random.default_rng(223)
+
+  # 5(a): Equal total-reduction dedup rejects non-identity init, mutation, and non-full traversal
+  X = rng.normal(size=(8, 8)).astype(np.float64)
+
+  @par.jit
+  def diff_inner_init(x):
+    a = x.sum(axis=0, initial=10.0)
+    b = x.sum(axis=1)
+    return a.sum(), b.sum()
+
+  @par.jit
+  def diff_outer_init(x):
+    a = x.sum(axis=0)
+    b = x.sum(axis=1)
+    return a.sum(initial=5.0), b.sum(initial=100.0)
+
+  @par.jit
+  def mutated_between_marginals(x):
+    a = x.sum(axis=0)
+    x[0, 0] = 999.0
+    b = x.sum(axis=1)
+    return a.sum(), b.sum()
+
+  @par.jit
+  def mutated_marginal(x):
+    a = x.sum(axis=0)
+    b = x.sum(axis=1)
+    a[0] = 500.0
+    return a.sum(), b.sum()
+
+  ga, gb = diff_inner_init(X)
+  np.testing.assert_allclose(ga, X.sum(axis=0, initial=10.0).sum(), rtol=1e-12)
+  np.testing.assert_allclose(gb, X.sum(axis=1).sum(), rtol=1e-12)
+
+  ga, gb = diff_outer_init(X)
+  np.testing.assert_allclose(ga, X.sum(axis=0).sum(initial=5.0), rtol=1e-12)
+  np.testing.assert_allclose(gb, X.sum(axis=1).sum(initial=100.0), rtol=1e-12)
+
+  X_mut = X.copy()
+  ga, gb = mutated_between_marginals(X_mut)
+  X_ref = X.copy()
+  ra = X_ref.sum(axis=0).sum()
+  X_ref[0, 0] = 999.0
+  rb = X_ref.sum(axis=1).sum()
+  np.testing.assert_allclose(ga, ra, rtol=1e-12)
+  np.testing.assert_allclose(gb, rb, rtol=1e-12)
+
+  ga, gb = mutated_marginal(X)
+  a_ref = X.sum(axis=0)
+  a_ref[0] = 500.0
+  np.testing.assert_allclose(ga, a_ref.sum(), rtol=1e-12)
+  np.testing.assert_allclose(gb, X.sum(axis=1).sum(), rtol=1e-12)
+
+  # 5(a) IR-level test: diagonal load X[i, i] must NOT be deduplicated with full marginal
+  from parakeet.ndtypes import BufType, Float64, Int64
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.algebraic_rewrites import _deduplicate_equal_total_reductions
+
+  f_sc = ir.Scope("function")
+  x_buf = ir.Var("x", BufType(Float64))
+  x_off = ir.Var("x_off", Int64)
+  n_dim = ir.Var("n", Int64)
+  a_buf = ir.Var("a", BufType(Float64))
+  b_buf = ir.Var("b", BufType(Float64))
+  f_sc.owned.extend([a_buf, b_buf])
+  # a[j] = sum_i X[i, j] (full marginal)
+  s_a = ir.Scope("loop", f_sc)
+  ja, ia = ir.Var("ja", Int64), ir.Var("ia", Int64)
+  ra_res = ir.Var("ra", Float64)
+  ra_a, ra_b = ir.Var("aa", Float64), ir.Var("ab", Float64)
+  idx_full = ops.iadd(x_off, ops.iadd(ops.imul(ia, n_dim), ja))
+  fold_a = ir.Fold(
+    ra_res,
+    ir.Load(x_buf, idx_full),
+    ra_a,
+    ra_b,
+    [],
+    ops.prim("add", (ra_a, ra_b), Float64),
+    ir.Const(0.0, Float64),
+    "add",
+    None,
+  )
+  map_a = ir.IndexMap(
+    (n_dim,),
+    (ja,),
+    [ir.IndexReduce((n_dim,), (ia,), [], [fold_a], ir.Scope("loop", s_a), s_a), ir.Store(a_buf, ja, ra_res)],
+    s_a,
+  )
+  # b[i] = sum_j X[i, i] (diagonal-only, NOT full marginal!)
+  s_b = ir.Scope("loop", f_sc)
+  ib, jb = ir.Var("ib", Int64), ir.Var("jb", Int64)
+  rb_res = ir.Var("rb", Float64)
+  rb_a, rb_b = ir.Var("ba", Float64), ir.Var("bb", Float64)
+  idx_diag = ops.iadd(x_off, ops.iadd(ops.imul(ib, n_dim), ib))
+  fold_b = ir.Fold(
+    rb_res,
+    ir.Load(x_buf, idx_diag),
+    rb_a,
+    rb_b,
+    [],
+    ops.prim("add", (rb_a, rb_b), Float64),
+    ir.Const(0.0, Float64),
+    "add",
+    None,
+  )
+  map_b = ir.IndexMap(
+    (n_dim,),
+    (ib,),
+    [ir.IndexReduce((n_dim,), (jb,), [], [fold_b], ir.Scope("loop", s_b), s_b), ir.Store(b_buf, ib, rb_res)],
+    s_b,
+  )
+  # Totals over a and b
+  ta_i, ta_res, ta_a, ta_b = ir.Var("tai", Int64), ir.Var("ta", Float64), ir.Var("taa", Float64), ir.Var("tab", Float64)
+  tb_i, tb_res, tb_a, tb_b = ir.Var("tbi", Int64), ir.Var("tb", Float64), ir.Var("tba", Float64), ir.Var("tbb", Float64)
+  red_ta = ir.IndexReduce(
+    (n_dim,),
+    (ta_i,),
+    [],
+    [
+      ir.Fold(
+        ta_res,
+        ir.Load(a_buf, ta_i),
+        ta_a,
+        ta_b,
+        [],
+        ops.prim("add", (ta_a, ta_b), Float64),
+        ir.Const(0.0, Float64),
+        "add",
+        None,
+      )
+    ],
+    ir.Scope("loop", f_sc),
+    f_sc,
+  )
+  red_tb = ir.IndexReduce(
+    (n_dim,),
+    (tb_i,),
+    [],
+    [
+      ir.Fold(
+        tb_res,
+        ir.Load(b_buf, tb_i),
+        tb_a,
+        tb_b,
+        [],
+        ops.prim("add", (tb_a, tb_b), Float64),
+        ir.Const(0.0, Float64),
+        "add",
+        None,
+      )
+    ],
+    ir.Scope("loop", f_sc),
+    f_sc,
+  )
+  diag_fn = ir.Function(
+    "diag_check",
+    [ir.ArrayParam(x_buf, x_off, (n_dim, n_dim), None)],
+    [ir.Alloc(a_buf, n_dim, False), map_a, ir.Alloc(b_buf, n_dim, False), map_b, red_ta, red_tb],
+    [ta_res, tb_res],
+    f_sc,
+  )
+  assert _deduplicate_equal_total_reductions(diag_fn) is False
+
+  # 5(b): Dual-marginal fusion rejects non-identity initial=10.0
+  S = rng.normal(scale=0.5, size=(150, 32)).astype(np.float64)
+
+  @par.jit
+  def dual_with_initial(scores):
+    w = np.exp(scores)
+    return w.sum(axis=0, initial=10.0), w.sum(axis=1, initial=10.0)
+
+  spec_init = dual_with_initial.specialize(S)
+  assert "dual_part" not in spec_init.ir
+  c0, c1 = dual_with_initial(S)
+  W = np.exp(S)
+  np.testing.assert_allclose(c0, W.sum(axis=0, initial=10.0), rtol=1e-11, atol=1e-11)
+  np.testing.assert_allclose(c1, W.sum(axis=1, initial=10.0), rtol=1e-11, atol=1e-11)
+
+  # 5(c): Intervening mutation blocks contraction-marginal, contraction-scan, and terminal-scan motion
+  A0 = rng.normal(size=(16, 8)).astype(np.float64)
+  B0 = rng.normal(size=(8, 12)).astype(np.float64)
+  v0 = rng.normal(size=(16,)).astype(np.float64)
+
+  @par.jit
+  def mutate_before_marginal(a, b):
+    y = a @ b
+    a[0, 0] = 999.0
+    return y.sum(axis=0)
+
+  @par.jit
+  def mutate_before_scan(a, b):
+    y = a @ b
+    a[0, 0] = 999.0
+    return np.cumsum(y, axis=0)
+
+  @par.jit
+  def mutate_before_terminal_scan(x):
+    s = np.cumsum(x)
+    x[0] = 999.0
+    return s[-1]
+
+  with par.options(blas=False):
+    got_m = mutate_before_marginal(A0.copy(), B0.copy())
+    got_s = mutate_before_scan(A0.copy(), B0.copy())
+  got_t = mutate_before_terminal_scan(v0.copy())
+  np.testing.assert_allclose(got_m, (A0 @ B0).sum(axis=0), rtol=1e-11, atol=1e-11)
+  np.testing.assert_allclose(got_s, np.cumsum(A0 @ B0, axis=0), rtol=1e-11, atol=1e-11)
+  np.testing.assert_allclose(got_t, np.cumsum(v0)[-1], rtol=1e-11, atol=1e-11)
+
+  # 5(d): Empty-axis 0 * inf guard in contraction-marginal pushdown
+  @par.jit
+  def mm_sum0(a, b):
+    y = a @ b
+    return y.sum(axis=0)
+
+  @par.jit
+  def mm_sum1(a, b):
+    y = a @ b
+    return y.sum(axis=1)
+
+  @par.jit
+  def mm_sum_all(a, b):
+    y = a @ b
+    return y.sum()
+
+  with par.options(blas=False):
+    a_empty = np.zeros((0, 4), dtype=np.float64)
+    b_inf = np.full((4, 3), np.inf, dtype=np.float64)
+    np.testing.assert_array_equal(mm_sum0(a_empty, b_inf), np.zeros(3, dtype=np.float64))
+    assert mm_sum_all(a_empty, b_inf) == 0.0
+
+    a_inf = np.full((3, 4), np.inf, dtype=np.float64)
+    b_empty = np.zeros((4, 0), dtype=np.float64)
+    np.testing.assert_array_equal(mm_sum1(a_inf, b_empty), np.zeros(3, dtype=np.float64))
+    assert mm_sum_all(a_inf, b_empty) == 0.0
+
+  # 5(e): _is_last_index Case B must verify select condition tests f_br, not an unrelated flag
+  @par.jit
+  def conditional_scan_index(x, flag):
+    s = np.cumsum(x)
+    idx = 0 if flag < 0 else (len(x) - 1)
+    return s[idx]
+
+  v_chk = np.array([1.0, 2.0, 4.0, 8.0], dtype=np.float64)
+  assert conditional_scan_index(v_chk, -1) == 1.0
+  assert conditional_scan_index(v_chk, 1) == 15.0
+
+  # Unit-axis strided ArrayParam (len(p.strides) == 1 with stride_axes=(0,)) must not crash dedup
+  X_wide = rng.normal(size=(8, 12)).astype(np.float64)
+  X_unit_inner = X_wide[:, :6]  # inner-unit strided view: layout U(1), len(strides) == 1
+
+  @par.jit
+  def dual_totals(x):
+    a = x.sum(axis=0)
+    b = x.sum(axis=1)
+    return a.sum(), b.sum()
+
+  g0, g1 = dual_totals(X_unit_inner)
+  np.testing.assert_allclose(g0, X_unit_inner.sum(), rtol=1e-12)
+  np.testing.assert_allclose(g1, X_unit_inner.sum(), rtol=1e-12)
