@@ -163,15 +163,15 @@ PASSES: list[tuple[str, object]] = [
 def run(fn: ir.Function, options, trace=None) -> None:
   """Optimize and lower ``fn`` in place; ``trace(name, fn)`` is told after every pass."""
   check = config.verify
-  if check:
-    verify(fn, "before passes")
   off = set(getattr(options, "skip", ()))
+  outlined = False
   if "block outlining" not in off and not getattr(fn, "_is_subfunction", False):
-    if outline.outline_repeated_blocks(fn):
-      if check:
-        verify(fn, "after block outlining")
-      for sub in fn.subfunctions:
-        run(sub, options)
+    outlined = outline.outline_repeated_blocks(fn)
+  if check:
+    verify(fn, "after block outlining" if outlined else "before passes")
+  if outlined:
+    for sub in fn.subfunctions:
+      run(sub, options)
   feats = IRFeatures.scan(fn)
   for name, apply in PASSES:
     if name not in off:

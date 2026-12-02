@@ -704,6 +704,70 @@ def _strip(e: Expr) -> Expr:
   return e
 
 
+_KNOWN_ASSOC_UFUNCS = frozenset(
+  {
+    "add",
+    "mul",
+    "min",
+    "max",
+    "logical_and",
+    "logical_or",
+    "bitand",
+    "bitor",
+    "bitxor",
+    "logaddexp",
+    "logaddexp2",
+  }
+)
+
+
+def _fast_associative_combiner(
+  uf: prims.UFunc,
+  acc_type: ScalarType,
+  x_type: ScalarType,
+  python: bool = False,
+) -> tuple[ScalarType, bool, str] | None:
+  """Resolve accumulator type and canonical associative op for a known ufunc
+  without running speculative ``el.trial()`` probing."""
+  if uf.name not in _KNOWN_ASSOC_UFUNCS:
+    return None
+  for _ in range(6):
+    try:
+      _, r_type = prims.resolve(uf, (acc_type, x_type), python)
+    except TypeError:
+      return None
+    new = join(acc_type, r_type)
+    if new is acc_type:
+      break
+    acc_type = new
+  else:
+    return None
+  name = uf.name
+  if name == "add":
+    return acc_type, True, ("or" if r_type.kind == "b" else "add")
+  if name == "mul":
+    return acc_type, True, ("and" if r_type.kind == "b" else "mul")
+  if name == "min":
+    return acc_type, True, ("and" if r_type.kind == "b" else "min")
+  if name == "max":
+    return acc_type, True, ("or" if r_type.kind == "b" else "max")
+  if name == "bitand":
+    return acc_type, True, ("and" if r_type.kind == "b" else "bitand")
+  if name == "bitor":
+    return acc_type, True, ("or" if r_type.kind == "b" else "bitor")
+  if name == "bitxor":
+    return (acc_type, True, "bitxor") if r_type.kind != "b" else None
+  if name in ("logical_and", "logical_or"):
+    if acc_type.kind == "b" and x_type.kind == "b":
+      return acc_type, True, ("and" if name == "logical_and" else "or")
+    return None
+  if name in ("logaddexp", "logaddexp2"):
+    if acc_type.strong is x_type.strong and r_type.strong is acc_type.strong:
+      return acc_type, True, "structured"
+    return None
+  return None
+
+
 def reduce_values(
   el,
   shape,
@@ -712,6 +776,10 @@ def reduce_values(
   init=None,
   what: str = "reduce",
   assume_associative: bool | None = None,
+  known_ufunc: prims.UFunc | None = None,
+  known_op: str | None = None,
+  known_python: bool = False,
+  elem_type: ScalarType | None = None,
 ):
   """Fold ``combine`` over the scalars ``elem(idx)`` for all ``idx`` in ``shape``.
 
@@ -719,62 +787,91 @@ def reduce_values(
   associative primitive (or ``assume_associative`` says so).
   """
   shape = tuple(el.tmp(d, "n") for d in shape)
-  probe = tuple(Var("i", I) for _ in shape)
-  for v, d in zip(probe, shape):
-    el.nonneg.add(v.uid)
-    el.upper[v.uid] = d
+  probe: tuple[Var, ...] | None = None
+
+  def _get_probe() -> tuple[Var, ...]:
+    nonlocal probe
+    if probe is None:
+      probe = tuple(Var("i", I) for _ in shape)
+      for v, d in zip(probe, shape):
+        el.nonneg.add(v.uid)
+        el.upper[v.uid] = d
+    return probe
+
+  if known_ufunc is None:
+    if isinstance(combine, prims.UFunc):
+      known_ufunc = combine
+    elif isinstance(combine, np.ufunc):
+      known_ufunc = prims.BY_NUMPY.get(combine)
+
   # ---- types: iterate acc = combine(acc, x) to a fixed point
-  el.loop_depth += 1
-  try:
-    with el.trial():
-      x0 = elem(probe)
-      if not isinstance(x0, Expr):
-        raise el.error(TypeInferenceError, f"{what} expects scalar elements here, got {describe(x0)}")
-      x_type = x0.type
-    acc_type = init.type if init is not None else x_type
+  if elem_type is not None:
+    x_type = elem_type
+  else:
+    el.loop_depth += 1
+    try:
+      with el.trial():
+        x0 = elem(_get_probe())
+        if not isinstance(x0, Expr):
+          raise el.error(TypeInferenceError, f"{what} expects scalar elements here, got {describe(x0)}")
+        x_type = x0.type
+    finally:
+      el.loop_depth -= 1
+  acc_type = init.type if init is not None else x_type
+  fast = None
+  if known_op is not None and known_op in ops.ASSOCIATIVE and (init is None or acc_type is x_type):
+    fast = (acc_type, True, known_op)
+  elif known_ufunc is not None:
+    fast = _fast_associative_combiner(known_ufunc, acc_type, x_type, python=known_python)
+
+  if fast is not None:
+    acc_type, associative, assoc_op = fast
+  else:
     associative = False
     assoc_op = None
-    for _ in range(6):
-      a, x = Var("acc", acc_type), Var("x", x_type)
-      with el.trial() as blk:
-        r = combine(a, x)
-        if not isinstance(r, Expr):
-          raise el.error(
-            TypeInferenceError,
-            f"the function passed to {what} must return a scalar when given scalars, got {describe(r)}",
-          )
-        r_type = r.type
-        core = _strip(r)
-        if (
-          not blk
-          and isinstance(core, ops.Prim)
-          and core.op in ops.ASSOCIATIVE
-          and len(core.args) == 2
-          and {id(_strip(core.args[0])), id(_strip(core.args[1]))} == {id(a), id(x)}
-        ):
-          associative = True
-          assoc_op = core.op
-        elif acc_type.strong is x_type.strong and r_type.strong is acc_type.strong:
-          from ..transforms.algebraic_properties import analyze_combiner_ir
-
-          laws = analyze_combiner_ir(blk, [a], [x], [r])
-          if len(laws) == 1 and laws[0].associative:
+    el.loop_depth += 1
+    try:
+      for _ in range(6):
+        a, x = Var("acc", acc_type), Var("x", x_type)
+        with el.trial() as blk:
+          r = combine(a, x)
+          if not isinstance(r, Expr):
+            raise el.error(
+              TypeInferenceError,
+              f"the function passed to {what} must return a scalar when given scalars, got {describe(r)}",
+            )
+          r_type = r.type
+          core = _strip(r)
+          if (
+            not blk
+            and isinstance(core, ops.Prim)
+            and core.op in ops.ASSOCIATIVE
+            and len(core.args) == 2
+            and {id(_strip(core.args[0])), id(_strip(core.args[1]))} == {id(a), id(x)}
+          ):
             associative = True
-            assoc_op = laws[0].canonical_op if laws[0].canonical_op in ops.ASSOCIATIVE else "structured"
+            assoc_op = core.op
+          elif acc_type.strong is x_type.strong and r_type.strong is acc_type.strong:
+            from ..transforms.algebraic_properties import analyze_combiner_ir
+
+            laws = analyze_combiner_ir(blk, [a], [x], [r])
+            if len(laws) == 1 and laws[0].associative:
+              associative = True
+              assoc_op = laws[0].canonical_op if laws[0].canonical_op in ops.ASSOCIATIVE else "structured"
+            else:
+              associative = False
+              assoc_op = None
           else:
             associative = False
             assoc_op = None
-        else:
-          associative = False
-          assoc_op = None
-      new = join(acc_type, r_type)
-      if new is acc_type:
-        break
-      acc_type = new
-    else:
-      raise el.error(TypeInferenceError, f"the result type of the function passed to {what} does not stabilise")
-  finally:
-    el.loop_depth -= 1
+        new = join(acc_type, r_type)
+        if new is acc_type:
+          break
+        acc_type = new
+      else:
+        raise el.error(TypeInferenceError, f"the result type of the function passed to {what} does not stabilise")
+    finally:
+      el.loop_depth -= 1
   if assume_associative is not None:
     associative = assume_associative
   # the fold itself is an operator statement; what loops it becomes is up to the passes
@@ -807,7 +904,7 @@ def reduce_values(
     el.loop_depth += 1
     try:
       with el.trial():
-        xp = el.as_scalar(elem(probe), "element")
+        xp = el.as_scalar(elem(_get_probe()), "element")
         elem_active = jvp.has_tangent_expr(el, xp)
         init_active = init is not None and jvp.has_tangent_expr(el, init)
         # Also check if combine closes over a tangent variable
@@ -840,6 +937,8 @@ def reduce_values(
             d_init,
             what,
             assume_associative=True,
+            known_op="add",
+            elem_type=acc_type,
           )
         jvp.scalar_t[result.uid] = cast(d_res, acc_type)
         return result

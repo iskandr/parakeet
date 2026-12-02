@@ -264,6 +264,7 @@ def _reduce(el, f, x, init, axis, what: str):
   def combine(a, b):
     return el.call(f, [a, b])
 
+  known_uf = f if isinstance(f, prims.UFunc) else None
   ax = _axis_arg(el, axis)
   if isinstance(ax, tuple):
     if isinstance(init, ArrayVal):
@@ -275,7 +276,16 @@ def _reduce(el, f, x, init, axis, what: str):
       return x
     if len(axes) == x.rank:
       x = _prepare(el, x)
-      return reduce_values(el, x.shape, lambda idx: el.tmp(el.elem(x, idx), "x"), combine, init, what)
+      return reduce_values(
+        el,
+        x.shape,
+        lambda idx: el.tmp(el.elem(x, idx), "x"),
+        combine,
+        init,
+        what,
+        known_ufunc=known_uf,
+        elem_type=x.elt if x.buf is not None else None,
+      )
     keep = tuple(i for i in range(x.rank) if i not in axes)
     out_shape = tuple(x.shape[i] for i in keep)
     red_shape = tuple(x.shape[i] for i in axes)
@@ -290,7 +300,16 @@ def _reduce(el, f, x, init, axis, what: str):
           full[p] = v
         return el.tmp(el.elem(x, tuple(full)), "x")
 
-      return reduce_values(el, red_shape, at_red, combine, init, what)
+      return reduce_values(
+        el,
+        red_shape,
+        at_red,
+        combine,
+        init,
+        what,
+        known_ufunc=known_uf,
+        elem_type=x.elt if x.buf is not None else None,
+      )
 
     return build_map(el, out_shape, at_out, what)
   tape = el.tape
@@ -311,20 +330,47 @@ def _reduce(el, f, x, init, axis, what: str):
       v = el.as_scalar(x)
       return v if init is None else combine(init, v)
     x = _prepare(el, x)
-    return reduce_values(el, x.shape, lambda idx: el.tmp(el.elem(x, idx), "x"), combine, init, what)
+    return reduce_values(
+      el,
+      x.shape,
+      lambda idx: el.tmp(el.elem(x, idx), "x"),
+      combine,
+      init,
+      what,
+      known_ufunc=known_uf,
+      elem_type=x.elt if x.buf is not None else None,
+    )
   k = norm_axis(el, 0 if ax is None else ax, x.rank)
   if x.rank == 1 and not isinstance(init, ArrayVal):
     x = _prepare(el, x)
-    return reduce_values(el, x.shape, lambda idx: el.tmp(el.elem(x, idx), "x"), combine, init, what)
+    return reduce_values(
+      el,
+      x.shape,
+      lambda idx: el.tmp(el.elem(x, idx), "x"),
+      combine,
+      init,
+      what,
+      known_ufunc=known_uf,
+      elem_type=x.elt if x.buf is not None else None,
+    )
   if isinstance(f, prims.UFunc) and (init is None or isinstance(init, Expr)):
     # element-wise combiner: reduce each 1-d lane independently (and in parallel)
     return along_axis(
-            el, x, k,
-            lambda lane: reduce_values(
-                el, lane.shape, lambda idx: el.tmp(el.elem(lane, idx), "x"), combine, init, what
-            ),
-            what,
-        )  # fmt: skip
+      el,
+      x,
+      k,
+      lambda lane: reduce_values(
+        el,
+        lane.shape,
+        lambda idx: el.tmp(el.elem(lane, idx), "x"),
+        combine,
+        init,
+        what,
+        known_ufunc=known_uf,
+        elem_type=lane.elt if lane.buf is not None else None,
+      ),
+      what,
+    )
   x = _prepare(el, x)
   return reduce_arrays(el, x.shape[k], lambda i: el.axis_view(x, k, i, consumed=True), combine, init, what)
 
@@ -1091,9 +1137,14 @@ def ireduce(el, f, shape, init=None, combine=None):
   dims = el.check_dims(el.shape_tuple(shape, "the shape passed to ireduce"))
   comb = _as_combiner_ufunc(combine) if combine is not None else prims.UFUNCS["add"]
   return reduce_values(
-        el, dims, lambda idx: el.as_scalar(el.call(f, _index_args(f, idx, scalar_index)), "ireduce element"),
-        lambda a, b: el.call(comb, [a, b]), init, "ireduce",
-    )  # fmt: skip
+    el,
+    dims,
+    lambda idx: el.as_scalar(el.call(f, _index_args(f, idx, scalar_index)), "ireduce element"),
+    lambda a, b: el.call(comb, [a, b]),
+    init,
+    "ireduce",
+    known_ufunc=comb if isinstance(comb, prims.UFunc) else None,
+  )
 
 
 @libfunction("parfor")

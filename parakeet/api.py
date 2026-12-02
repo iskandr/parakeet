@@ -167,7 +167,13 @@ class Specialization:
   def operators(self) -> str:
     """The function as the frontend produced it: array operators (map, reduce)
     over index spaces, before the passes of :mod:`parakeet.transforms.pipeline`."""
-    return self.elaborated.operators
+    ops_text = self.elaborated.operators
+    if ops_text is None:
+      thunk = self.elaborated._operators_thunk
+      ops_text = thunk() if thunk is not None else fmt_function(self.function)
+      self.elaborated.operators = ops_text
+      self.elaborated._operators_thunk = None
+    return ops_text
 
   @property
   def source(self) -> str:
@@ -877,6 +883,29 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           options.disjoint_inputs = True
           state = ElabState(static_leaves=set(static))
           continue
+
+        def _fmt_operators(fn=self.fn, arg_k=(names, *keys), st=state, opts=options, ls=leaf_shapes):
+          st_copy = ElabState(
+            eager=set(st.eager),
+            strict=set(st.strict),
+            synthetic_origins=set(st.synthetic_origins),
+            keep=list(st.keep),
+            hints=dict(st.hints),
+            static_leaves=set(st.static_leaves),
+            static_implicit=set(st.static_implicit),
+            tokens=dict(st.tokens),
+          )
+          while True:
+            try:
+              return fmt_function(Elaborator(fn, arg_k, st_copy, opts, leaf_shapes=ls).run().function)
+            except Restart:
+              st_copy.restarts += 1
+              if st_copy.restarts > MAX_RESTARTS:
+                raise InternalError(
+                  f"type inference for {fn.__name__} did not converge after {MAX_RESTARTS} attempts"
+                ) from None
+
+        elaborated._operators_thunk = _fmt_operators
         return elaborated, keys, static, alias_sensitive
       except Restart:
         state.restarts += 1
@@ -893,8 +922,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
     from .transforms import pipeline
 
-    elaborated.operators = fmt_function(elaborated.function)  # before the passes: the operator level
     if config.print_operators or config.print_ir:
+      elaborated.operators = fmt_function(elaborated.function)  # before the passes: the operator level
+      elaborated._operators_thunk = None
       print(elaborated.operators)
     trace = (lambda name, fn: print(f"--- after {name} ---\n{fmt_function(fn)}")) if config.print_ir else None
     pipeline.run(elaborated.function, options, trace)

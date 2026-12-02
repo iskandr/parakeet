@@ -1110,6 +1110,8 @@ def _reduce_dynamic_axis(el, g: ArrayVal, axis: int, target_dim: Expr) -> ArrayV
       lambda a, b: ops.prim("add", (a, b), g.elt),
       zero,
       "sum",
+      known_op="add",
+      elem_type=g.elt if g.buf is not None else None,
     )
 
   return el.delayed(g.elt, out_shape, elem, cost=g.cost + 8)

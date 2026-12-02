@@ -958,7 +958,16 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
 
   def over(arr):
     arr = _use(el, arr)
-    return reduce_values(el, arr.shape, lambda idx: el.tmp(el.elem(arr, idx), "x"), combine, init, what)
+    return reduce_values(
+      el,
+      arr.shape,
+      lambda idx: el.tmp(el.elem(arr, idx), "x"),
+      combine,
+      init,
+      what,
+      known_ufunc=spec,
+      elem_type=arr.elt if arr.buf is not None else None,
+    )
 
   axes = _axes(el, axis, a.rank)
   if a.rank == 0:
