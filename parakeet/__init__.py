@@ -182,6 +182,7 @@ from .transforms.algebraic_properties import (
   TupleSummary,
   inspect_algebraic_properties,
 )
+from .transforms.memory_budget import FootprintReport, estimate_memory_footprint
 from .transforms.verify import TargetHullViolation, check_target_hull, verify, verify_target_hull
 from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
@@ -286,7 +287,7 @@ __all__ = [
   "SharedInputs",
   "AxisRole", "CoupledGroupLaw", "Exactness", "FunctionAlgebraicSummary", "PrimarySummary", "RecordSummary",
   "SemiringLaw", "SharedIntermediate", "StabilityFacts", "StaticSummary", "StructuralInvariant", "TupleSummary",
-  "inspect_algebraic_properties",
+  "inspect_algebraic_properties", "FootprintReport", "estimate_memory_footprint",
     "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",

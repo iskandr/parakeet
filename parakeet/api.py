@@ -732,6 +732,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     backend_name = backend_name or self.backend or config.backend
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
+    if config.vram_budget_bytes > 0 and not kwargs:
+      from .transforms.memory_budget import run_with_vram_budget
+
+      return run_with_vram_budget(self, args, backend_name)
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
     result = spec._run(leaves)
     for original, converted in fixups:
