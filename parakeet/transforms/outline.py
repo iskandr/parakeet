@@ -12,9 +12,32 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 
 from ..ndtypes import BufType
 from ..syntax import clone, ir
+from .analysis import IndexFacts, is_pure_expr
+
+
+@dataclass(frozen=True, slots=True)
+class OutlineSummary:
+  """Pre-lowering interprocedural summary of an outlined sub-function.
+
+  Captured immediately when ``outline_repeated_blocks`` builds ``sub_fn`` (before
+  middle-end passes lower ``sub_fn.body``) so ``IndexFacts`` and ``BufferInfo``
+  in the caller preserve scalar definitions, checked shape equalities, and
+  read-only buffer param facts across ``CallSub`` boundaries.
+  """
+
+  out_exprs: tuple[ir.Expr | None, ...]
+  check_conds: tuple[ir.Expr, ...]
+  written_param_indices: frozenset[int]
+  escaped_param_indices: frozenset[int]
+  passthru_outs: dict[int, int]
+
+
+class _UnsupportedSlice(Exception):
+  pass
 
 
 def _coarse_tag(s: ir.Stmt) -> tuple:
@@ -23,6 +46,9 @@ def _coarse_tag(s: ir.Stmt) -> tuple:
     has_red = any(isinstance(t, ir.IndexReduce) for t in s.body)
     has_scan = any(isinstance(t, ir.IndexScan) for t in s.body)
     return ("IndexMap", len(s.shape), s.ordered, s.parallel, len(s.body), has_red, has_scan)
+  if isinstance(s, ir.IndexTile):
+    mp_kind = None if s.monoidal_tile is None else s.monoidal_tile.kind
+    return ("IndexTile", len(s.shape), s.level, s.parallel, mp_kind, s.shared_tile is not None)
   if isinstance(s, ir.IndexReduce):
     return ("IndexReduce", len(s.shape), len(s.folds), tuple(f.op for f in s.folds), s.where is not None)
   if isinstance(s, ir.IndexScan):
@@ -64,6 +90,7 @@ def _is_heavy(s: ir.Stmt) -> bool:
     s,
     (
       ir.IndexMap,
+      ir.IndexTile,
       ir.IndexReduce,
       ir.IndexScan,
       ir.IndexFilter,
@@ -285,6 +312,42 @@ def _canonical_slice(
       ),
     )
 
+  def stkey(st: ir.TileStage) -> tuple:
+    return (
+      vkey(st.buf),
+      tuple(ekey(d) for d in st.shape),
+      tuple(vkey(v) for v in st.index),
+      bkey(st.body),
+      ekey(st.value),
+      tuple(vkey(v) for v in st.scope.owned),
+    )
+
+  def mpkey(mp: ir.MonoidalTilePlan) -> tuple:
+    return (
+      mp.kind,
+      mp.elt,
+      tuple(ekey(d) for d in mp.batch_shape),
+      tuple(vkey(v) for v in mp.batch_index),
+      ekey(mp.m_dim),
+      ekey(mp.n_dim),
+      ekey(mp.k_dim),
+      None if mp.d_dim is None else ekey(mp.d_dim),
+      tuple((k, stkey(mp.stages[k])) for k in sorted(mp.stages)),
+      mp.score_op,
+      None if mp.score_scale is None else ekey(mp.score_scale),
+      None if mp.mask_cond is None else ekey(mp.mask_cond),
+      None if mp.mask_index_vars is None else (vkey(mp.mask_index_vars[0]), vkey(mp.mask_index_vars[1])),
+      None if mp.mask_buf is None else vkey(mp.mask_buf),
+      None if mp.mask_index is None else ekey(mp.mask_index),
+      None if mp.mask_fill is None else ekey(mp.mask_fill),
+      None if mp.tile_false_guard is None else ekey(mp.tile_false_guard),
+      None if mp.tile_true_guard is None else ekey(mp.tile_true_guard),
+      None if mp.tile_origin_vars is None else (vkey(mp.tile_origin_vars[0]), vkey(mp.tile_origin_vars[1])),
+      tuple((k, vkey(mp.out_bufs[k])) for k in sorted(mp.out_bufs)),
+      tuple((k, ekey(mp.aux_exprs[k])) for k in sorted(mp.aux_exprs)),
+      mp.split_k,
+    )
+
   def bkey(blk: list[ir.Stmt]) -> tuple:
     out = []
     for s in blk:
@@ -326,6 +389,24 @@ def _canonical_slice(
             s.parallel,
             bkey(s.body),
             tuple(vkey(v) for v in s.scope.owned),
+          )
+        )
+      elif isinstance(s, ir.IndexTile):
+        if s.shared_tile is not None:
+          raise _UnsupportedSlice
+        out.append(
+          (
+            "It",
+            tuple(ekey(d) for d in s.shape),
+            tuple(None if d is None else ekey(d) for d in s.tile_shape),
+            tuple(vkey(v) for v in s.origin),
+            tuple(vkey(v) for v in s.extent),
+            tuple(stkey(st) for st in s.stages),
+            bkey(s.body),
+            tuple(vkey(v) for v in s.scope.owned),
+            s.level,
+            s.parallel,
+            None if s.monoidal_tile is None else mpkey(s.monoidal_tile),
           )
         )
       elif isinstance(s, ir.IndexReduce):
@@ -413,11 +494,12 @@ def _canonical_slice(
           )
         )
       else:
-        return ("UNSUPPORTED", id(s))
+        raise _UnsupportedSlice
     return tuple(out)
 
-  body_key = bkey(stmts)
-  if any(isinstance(item, tuple) and item and item[0] == "UNSUPPORTED" for item in body_key):
+  try:
+    body_key = bkey(stmts)
+  except _UnsupportedSlice:
     return None
   # Include escaping output slots and local owned slots so every occurrence has identical I/O & ownership
   esc_key = tuple(vkey(v) for v in escaping)
@@ -425,12 +507,277 @@ def _canonical_slice(
   return (body_key, esc_key, own_key), free
 
 
-def _find_best_candidate_spans(
+def _stmt_written_bufs(s: ir.Stmt) -> tuple[set[int], bool]:
+  """Return ``(written_buf_uids, has_reduction)`` for a top-level operator statement."""
+  writes: set[int] = set()
+  has_red = False
+  for sub in ir.walk_stmts([s]):
+    if isinstance(sub, ir.Store):
+      writes.add(sub.buf.uid)
+    elif isinstance(sub, ir.IndexReduce):
+      has_red = True
+    elif isinstance(sub, ir.IndexScatter):
+      writes.update(u.buf.uid for u in sub.updates)
+    elif isinstance(sub, ir.IndexTile) and sub.monoidal_tile is not None:
+      writes.update(v.uid for v in sub.monoidal_tile.out_bufs.values())
+  return writes, has_red
+
+
+def _stmt_read_bufs(s: ir.Stmt) -> tuple[set[int], set[str]]:
+  """Return ``(read_buf_uids, fold_ops)`` for a top-level operator statement."""
+  reads: set[int] = set()
+  ops_seen: set[str] = set()
+  for sub in ir.walk_stmts([s]):
+    if isinstance(sub, ir.IndexReduce):
+      for fld in sub.folds:
+        if fld.op:
+          ops_seen.add(fld.op)
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load):
+          reads.add(x.buf.uid)
+  return reads, ops_seen
+
+
+def _cut_penalty(
+  stmts: list[ir.Stmt],
+  cut: int,
+  next_end: int,
+  last_use: dict[int, int],
+) -> int:
+  """Score how cleanly ``cut`` respects producer->consumer fusion boundaries (0 = ideal)."""
+  n = len(stmts)
+  penalty = 0
+  # Strongly avoid splitting an Alloc just before its writing operator
+  win_alloc_lo = max(0, cut - 8)
+  win_after_hi = min(next_end, cut + 8)
+  pre_allocs = {stmts[i].var.uid for i in range(win_alloc_lo, cut) if isinstance(stmts[i], ir.Alloc)}
+  if pre_allocs:
+    for j in range(cut, win_after_hi):
+      if _is_heavy(stmts[j]):
+        w_after, _ = _stmt_written_bufs(stmts[j])
+        if pre_allocs & w_after:
+          penalty += 200
+
+  # Penalize severing a local temporary buffer produced just before ``cut`` and consumed right after ``cut``
+  win_lo = max(0, cut - 24)
+  win_hi = min(next_end, cut + 24)
+  pre_writes: dict[int, bool] = {}  # buf_uid -> is_contraction
+  for i in range(win_lo, cut):
+    if _is_heavy(stmts[i]):
+      ws, has_red = _stmt_written_bufs(stmts[i])
+      for b in ws:
+        pre_writes[b] = pre_writes.get(b, False) or has_red
+  if pre_writes:
+    post_reads: set[int] = set()
+    post_red_reads: set[int] = set()
+    for j in range(cut, min(n, win_hi)):
+      if _is_heavy(stmts[j]):
+        rs, fold_ops = _stmt_read_bufs(stmts[j])
+        post_reads.update(rs)
+        if fold_ops & {"max", "add"}:
+          post_red_reads.update(rs)
+    for b, is_red in pre_writes.items():
+      if b in post_reads and last_use.get(b, n) < next_end:
+        if is_red and b in post_red_reads:
+          # Severing contraction -> softmax/reduction (FlashAttention / CCE!)
+          penalty += 500
+        elif is_red:
+          # Severing GEMM / contraction -> elementwise epilogue
+          penalty += 100
+        else:
+          penalty += 10
+  return penalty
+
+
+def _severs_monoid_chain(
+  stmts: list[ir.Stmt],
+  start: int,
+  end: int,
+  last_use: dict[int, int],
+) -> bool:
+  """True if ``start`` or ``end`` cuts between a contraction (e.g. Q@K^T) and its downstream softmax/reduction."""
+  n = len(stmts)
+  # Check cut at ``start``: contraction before ``start``, max/add reduction inside ``[start:end)``
+  pre_contraction_bufs: set[int] = set()
+  for i in range(max(0, start - 20), start):
+    if isinstance(stmts[i], ir.IndexMap):
+      ws, has_red = _stmt_written_bufs(stmts[i])
+      if has_red:
+        pre_contraction_bufs.update(ws)
+  if pre_contraction_bufs:
+    for j in range(start, min(end, start + 24)):
+      if isinstance(stmts[j], ir.IndexMap):
+        rs, fold_ops = _stmt_read_bufs(stmts[j])
+        if (fold_ops & {"max", "add"}) and any(b in pre_contraction_bufs and last_use.get(b, n) < end for b in rs):
+          return True
+  # Check cut at ``end``: contraction inside ``[start:end)``, max/add reduction after ``end``
+  in_contraction_bufs: set[int] = set()
+  for i in range(max(start, end - 20), end):
+    if isinstance(stmts[i], ir.IndexMap):
+      ws, has_red = _stmt_written_bufs(stmts[i])
+      if has_red:
+        in_contraction_bufs.update(ws)
+  if in_contraction_bufs:
+    for j in range(end, min(n, end + 24)):
+      if isinstance(stmts[j], ir.IndexMap):
+        rs, fold_ops = _stmt_read_bufs(stmts[j])
+        if (fold_ops & {"max", "add"}) and any(b in in_contraction_bufs for b in rs):
+          return True
+  return False
+
+
+def _align_contiguous_spans(
+  stmts: list[ir.Stmt],
+  spans: list[tuple[int, int]],
+  tags: list[tuple],
+  safe_top: list[bool],
+  last_use: dict[int, int],
+) -> list[tuple[int, int]]:
+  """For contiguous periodic repeated spans, shift the phase to avoid splitting fusion boundaries."""
+  if len(spans) < 2:
+    return spans
+  period = spans[0][1] - spans[0][0]
+  if period <= 0 or any(
+    spans[i + 1][0] != spans[i][1] or spans[i][1] - spans[i][0] != period for i in range(len(spans) - 1)
+  ):
+    return spans
+  n = len(stmts)
+  max_shift = 0
+  limit = period - 1
+  while max_shift < limit:
+    d = max_shift
+    if spans[-1][1] + d >= n:
+      break
+    t0 = tags[spans[0][1] + d]
+    if not safe_top[spans[0][1] + d]:
+      break
+    if not all(safe_top[e + d] and tags[e + d] == t0 for _, e in spans):
+      break
+    max_shift += 1
+  if max_shift == 0:
+    return spans
+
+  base_s, base_e = spans[0]
+  best_delta = 0
+  best_pen = _cut_penalty(stmts, base_s, base_e, last_use)
+  if best_pen == 0:
+    return spans
+  # Evaluate candidate cut points right after each heavy operator in the shift window (plus small deltas)
+  cand_deltas = [delta for delta in range(1, max_shift + 1) if delta <= 16 or _is_heavy(stmts[base_s + delta - 1])]
+  for delta in cand_deltas:
+    pen = _cut_penalty(stmts, base_s + delta, base_e + delta, last_use)
+    if pen < best_pen:
+      best_pen = pen
+      best_delta = delta
+      if best_pen == 0:
+        break
+  if best_delta == 0:
+    return spans
+  return [(s + best_delta, e + best_delta) for s, e in spans]
+
+
+def _expand_positions(
+  positions: list[int],
+  tags: list[tuple],
+  safe_top: list[bool],
+  anchor: int,
+  n: int,
+  max_drops: int = 2,
+) -> list[list[tuple[int, int]]]:
+  """Expand ``positions`` left and right; also try dropping minority outlier positions when expansion stalls."""
+  results: list[list[tuple[int, int]]] = []
+  seen_pos: set[tuple[int, ...]] = set()
+
+  def _run(pos_list: list[int], drops_left: int) -> None:
+    pkey = tuple(pos_list)
+    if len(pos_list) < 2 or pkey in seen_pos:
+      return
+    seen_pos.add(pkey)
+
+    back = 0
+    left_mismatch = False
+    while True:
+      if pos_list[0] - back - 1 < 0:
+        break
+      t0 = tags[pos_list[0] - back - 1]
+      if not safe_top[pos_list[0] - back - 1]:
+        left_mismatch = True
+        break
+      ok = True
+      for idx, p in enumerate(pos_list):
+        pos = p - back - 1
+        if not safe_top[pos] or tags[pos] != t0:
+          ok = False
+          left_mismatch = True
+          break
+        if idx > 0 and pos < pos_list[idx - 1] + anchor:
+          ok = False
+          break
+      if not ok:
+        break
+      back += 1
+
+    fwd = anchor
+    right_mismatch = False
+    while True:
+      if pos_list[-1] + fwd >= n:
+        break
+      t0 = tags[pos_list[0] + fwd]
+      if not safe_top[pos_list[0] + fwd]:
+        right_mismatch = True
+        break
+      ok = True
+      for idx, p in enumerate(pos_list):
+        pos = p + fwd
+        if pos >= n or not safe_top[pos] or tags[pos] != t0:
+          ok = False
+          right_mismatch = True
+          break
+        if idx + 1 < len(pos_list) and pos >= pos_list[idx + 1] - back:
+          ok = False
+          break
+      if not ok:
+        break
+      fwd += 1
+
+    results.append([(p - back, p + fwd) for p in pos_list])
+
+    # If a minority outlier (e.g. layer 0 with one-time shape Checks) stopped expansion,
+    # try continuing with the strict majority subset that agrees on the next tag.
+    if drops_left > 0 and len(pos_list) >= 3:
+      if left_mismatch:
+        by_tag: dict[tuple, list[int]] = defaultdict(list)
+        for p in pos_list:
+          idx_l = p - back - 1
+          if idx_l >= 0 and safe_top[idx_l]:
+            by_tag[tags[idx_l]].append(p)
+        if by_tag:
+          maj = max(by_tag.values(), key=len)
+          if 2 <= len(maj) < len(pos_list) and len(maj) * 2 > len(pos_list):
+            _run(maj, drops_left - 1)
+      if right_mismatch:
+        by_tag_r: dict[tuple, list[int]] = defaultdict(list)
+        for p in pos_list:
+          idx_r = p + fwd
+          if idx_r < n and safe_top[idx_r]:
+            by_tag_r[tags[idx_r]].append(p)
+        if by_tag_r:
+          maj_r = max(by_tag_r.values(), key=len)
+          if 2 <= len(maj_r) < len(pos_list) and len(maj_r) * 2 > len(pos_list):
+            _run(maj_r, drops_left - 1)
+
+  _run(positions, max_drops)
+  return results
+
+
+def _find_candidate_span_groups(
   stmts: list[ir.Stmt],
   min_len: int = 24,
   anchor: int = 16,
-) -> list[tuple[int, int]]:
-  """Find the highest-savings non-overlapping repeated coarse-tag spans in ``stmts``."""
+  last_use: dict[int, int] | None = None,
+) -> list[list[tuple[int, int]]]:
+  """Return non-overlapping repeated coarse-tag span groups ranked by statement savings."""
   n = len(stmts)
   if n < min_len * 2:
     return []
@@ -451,80 +798,423 @@ def _find_best_candidate_spans(
     if u_pref[i + anchor] == u_pref[i] and h_pref[i + anchor] > h_pref[i]:
       by_anchor[tuple(tags[i : i + anchor])].append(i)
 
-  best_score = 0
-  best_spans: list[tuple[int, int]] = []
+  scored: list[tuple[int, list[tuple[int, int]]]] = []
   seen_groups: set[tuple[int, ...]] = set()
+  covered_by_k: dict[int, list[tuple[int, int]]] = defaultdict(list)
+  expansions = 0
 
-  # Inspect top-frequency anchors (sorted by count descending, bounded for O(N) runtime)
+  # Inspect deduplicated anchors across ALL frequency tiers (so high-frequency small sub-blocks
+  # like LayerNorm cannot starve lower-frequency full-layer Transformer blocks).
   candidates = [(pos, len(pos)) for pos in by_anchor.values() if len(pos) >= 2]
-  candidates.sort(key=lambda item: -item[1])
-  for raw_positions, _ in candidates[:24]:
+  candidates.sort(key=lambda item: (-item[1], item[0][0]))
+  for raw_positions, _ in candidates:
+    if expansions >= 64:
+      break
     # Greedily keep non-overlapping anchor starts spaced by >= min_len
     positions: list[int] = []
     for p in raw_positions:
       if not positions or p >= positions[-1] + min_len:
         positions.append(p)
-    if len(positions) < 2:
+    k = len(positions)
+    if k < 2:
       continue
-    # Expand left and right as far as all positions match coarse tags without overlapping
-    back = 0
-    while True:
-      if positions[0] - back - 1 < 0:
-        break
-      t0 = tags[positions[0] - back - 1]
-      if not safe_top[positions[0] - back - 1]:
-        break
-      ok = True
-      for idx, p in enumerate(positions):
-        pos = p - back - 1
-        if not safe_top[pos] or tags[pos] != t0:
-          ok = False
-          break
-        if idx > 0 and pos < positions[idx - 1] + anchor:
-          ok = False
-          break
-      if not ok:
-        break
-      back += 1
+    p0 = positions[0]
+    if any(s0 <= p0 < e0 for s0, e0 in covered_by_k[k]):
+      continue
+    expansions += 1
 
-    fwd = anchor
-    while True:
-      if positions[-1] + fwd >= n:
-        break
-      t0 = tags[positions[0] + fwd]
-      if not safe_top[positions[0] + fwd]:
-        break
-      ok = True
-      for idx, p in enumerate(positions):
-        pos = p + fwd
-        if pos >= n or not safe_top[pos] or tags[pos] != t0:
-          ok = False
-          break
-        if idx + 1 < len(positions) and pos >= positions[idx + 1] - back:
-          ok = False
-          break
-      if not ok:
-        break
-      fwd += 1
+    expanded_list = _expand_positions(positions, tags, safe_top, anchor, n)
+    for spans in expanded_list:
+      s0, e0 = spans[0]
+      covered_by_k[len(spans)].append((s0, e0))
+      span_len = e0 - s0
+      if span_len < min_len:
+        continue
+      if last_use is not None:
+        spans = _align_contiguous_spans(stmts, spans, tags, safe_top, last_use)
+        s0, e0 = spans[0]
+        span_len = e0 - s0
+      # Require >= 2 heavy operators in the block
+      if h_pref[e0] - h_pref[s0] < 2:
+        continue
+      # Never outline a span that severs a contraction -> softmax/reduction chain (FlashAttention / CCE)
+      if last_use is not None and any(_severs_monoid_chain(stmts, s, e, last_use) for s, e in spans):
+        continue
+      sig = tuple(s for s, _ in spans)
+      if sig in seen_groups:
+        continue
+      seen_groups.add(sig)
+      score = span_len * (len(spans) - 1)
+      scored.append((score, spans))
 
-    span_len = back + fwd
-    if span_len < min_len:
-      continue
-    spans = [(p - back, p + fwd) for p in positions]
-    # Require >= 2 heavy operators in the block
-    s0, e0 = spans[0]
-    if h_pref[e0] - h_pref[s0] < 2:
-      continue
-    sig = tuple(s for s, _ in spans)
-    if sig in seen_groups:
-      continue
-    seen_groups.add(sig)
-    score = span_len * (len(spans) - 1)
-    if score > best_score:
-      best_score = score
-      best_spans = spans
+  scored.sort(key=lambda item: -item[0])
+  return [spans for _, spans in scored]
 
-  return best_spans
+
+def _find_best_candidate_spans(
+  stmts: list[ir.Stmt],
+  min_len: int = 24,
+  anchor: int = 16,
+  last_use: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
+  """Find the highest-savings non-overlapping repeated coarse-tag spans in ``stmts``."""
+  groups = _find_candidate_span_groups(stmts, min_len=min_len, anchor=anchor, last_use=last_use)
+  return groups[0] if groups else []
+
+
+def _build_outline_summary(sub_fn: ir.Function) -> OutlineSummary:
+  """Compute the immutable pre-lowering summary for ``sub_fn``."""
+  param_idx_by_uid = {p.uid: i for i, p in enumerate(sub_fn.params) if isinstance(p, ir.Var)}
+  counts: dict[int, int] = {}
+  values: dict[int, ir.Expr] = {}
+  buf_aliases: dict[int, int] = {}
+  written_uids: set[int] = set()
+  incref_uids: set[int] = set()
+
+  for st in ir.walk_stmts(sub_fn.body):
+    if isinstance(st, ir.Assign):
+      if not isinstance(st.var.type, BufType) and st.var.type.kind in "iu":
+        uid = st.var.uid
+        counts[uid] = counts.get(uid, 0) + 1
+        values[uid] = st.value
+      elif isinstance(st.var.type, BufType) and isinstance(st.value, ir.Var):
+        buf_aliases[st.var.uid] = st.value.uid
+    elif isinstance(st, ir.Store):
+      written_uids.add(st.buf.uid)
+    elif isinstance(st, ir.IndexScatter):
+      written_uids.update(u.buf.uid for u in st.updates)
+    elif isinstance(st, ir.IndexTile) and st.monoidal_tile is not None:
+      written_uids.update(v.uid for v in st.monoidal_tile.out_bufs.values())
+    elif isinstance(st, ir.Incref) and isinstance(st.buf, ir.Var):
+      incref_uids.add(st.buf.uid)
+
+  def _root_param_idx(uid: int) -> int | None:
+    seen: set[int] = set()
+    cur = uid
+    while cur not in seen:
+      seen.add(cur)
+      if cur in param_idx_by_uid:
+        return param_idx_by_uid[cur]
+      nxt = buf_aliases.get(cur)
+      if nxt is None:
+        return None
+      cur = nxt
+    return None
+
+  written_params: set[int] = set()
+  for u in written_uids:
+    pi = _root_param_idx(u)
+    if pi is not None:
+      written_params.add(pi)
+
+  escaped_params: set[int] = set()
+  for u in incref_uids:
+    pi = _root_param_idx(u)
+    if pi is not None:
+      escaped_params.add(pi)
+
+  passthru_outs: dict[int, int] = {}
+  for out_i, r in enumerate(sub_fn.results):
+    if isinstance(r, ir.Var) and isinstance(r.type, BufType):
+      pi = _root_param_idx(r.uid)
+      if pi is not None:
+        passthru_outs[out_i] = pi
+        escaped_params.add(pi)
+
+  pure_defs = {u: values[u] for u, c in counts.items() if c == 1 and is_pure_expr(values[u])}
+
+  def _resolve_to_params(e: ir.Expr, budget: int = 20) -> ir.Expr | None:
+    if budget <= 0:
+      return None
+    if isinstance(e, ir.Const):
+      return e
+    if isinstance(e, ir.Var):
+      if e.uid in param_idx_by_uid:
+        return e
+      d = pure_defs.get(e.uid)
+      return None if d is None else _resolve_to_params(d, budget - 1)
+    if isinstance(e, ir.Prim):
+      args = tuple(_resolve_to_params(a, budget - 1) for a in e.args)
+      return None if any(a is None for a in args) else ir.Prim(e.op, args, e.type)  # type: ignore[arg-type]
+    if isinstance(e, ir.Cast):
+      arg = _resolve_to_params(e.arg, budget - 1)
+      return None if arg is None else ir.Cast(arg, e.type)
+    return None
+
+  out_exprs = tuple(
+    _resolve_to_params(r)
+    if (isinstance(r, ir.Var) and not isinstance(r.type, BufType) and r.type.kind in "iu")
+    else None
+    for r in sub_fn.results
+  )
+  check_conds = tuple(
+    rc for st in sub_fn.body if isinstance(st, ir.Check) and (rc := _resolve_to_params(st.cond)) is not None
+  )
+  return OutlineSummary(
+    out_exprs=out_exprs,
+    check_conds=check_conds,
+    written_param_indices=frozenset(written_params),
+    escaped_param_indices=frozenset(escaped_params),
+    passthru_outs=passthru_outs,
+  )
+
+
+def _reparent_sub_scopes(sub_body: list[ir.Stmt], cloner: clone.Cloner, old_root: ir.Scope, new_root: ir.Scope) -> None:
+  """Re-parent ALL nested scopes & home pointers recursively so nothing points back to ``old_root``."""
+  scope_map: dict[int, ir.Scope] = dict(cloner.scopes)
+  scope_map[id(old_root)] = new_root
+  cloned_scopes: list[ir.Scope] = []
+  seen_sc: set[int] = set()
+
+  def _collect_scope(sc: ir.Scope | None) -> None:
+    if isinstance(sc, ir.Scope) and id(sc) not in seen_sc:
+      seen_sc.add(id(sc))
+      cloned_scopes.append(sc)
+
+  for sc in cloner.scopes.values():
+    _collect_scope(sc)
+  for st in ir.walk_stmts(sub_body):
+    for attr in ("scope", "count_scope", "emit_scope", "home"):
+      sc = getattr(st, attr, None)
+      if isinstance(sc, ir.Scope):
+        mapped = scope_map.get(id(sc))
+        if mapped is not None:
+          setattr(st, attr, mapped)
+          sc = mapped
+        _collect_scope(sc)
+    if isinstance(st, ir.IndexTile):
+      for stage in st.stages:
+        _collect_scope(stage.scope)
+      if st.monoidal_tile is not None:
+        for stage in st.monoidal_tile.stages.values():
+          _collect_scope(stage.scope)
+
+  for sc in cloned_scopes:
+    if sc.parent is not None and id(sc.parent) in scope_map:
+      sc.parent = scope_map[id(sc.parent)]
+
+  def _fix_depth(sc: ir.Scope) -> int:
+    if sc.parent is None:
+      sc.depth = 0
+    else:
+      sc.depth = _fix_depth(sc.parent) + 1
+    return sc.depth
+
+  for sc in cloned_scopes:
+    _fix_depth(sc)
+
+
+def _optimize_subfunction_params(fn: ir.Function) -> None:
+  """Unify proven-equal scalar params and constant 0-offsets in each outlined subfunction.
+
+  Runs AFTER all outlining rounds finish (in earliest-call-site order) so dropping
+  redundant args in a backward subfunction never perturbs forward-layer liveness during
+  outlining, while forward ``_outline_summary`` facts propagate cleanly into backward
+  subfunctions.
+  """
+  if not fn.subfunctions:
+    return
+  # Map each sub_idx to all its CallSub positions in fn.body
+  call_sites: dict[int, list[int]] = defaultdict(list)
+  for idx, st in enumerate(fn.body):
+    if isinstance(st, ir.CallSub):
+      call_sites[st.sub_idx].append(idx)
+
+  # Process subfunctions in topological/execution order (earliest call site first)
+  order = sorted(call_sites, key=lambda si: call_sites[si][0])
+  for sub_idx in order:
+    sub_fn = fn.subfunctions[sub_idx]
+    sites = call_sites[sub_idx]
+    earliest = sites[0]
+    calls = [fn.body[i] for i in sites]
+    pre_fn = ir.Function(
+      name=fn.name,
+      params=fn.params,
+      body=fn.body[:earliest],
+      results=[],
+      scope=fn.scope,
+      dim_facts=fn.dim_facts,
+      dim_guards=fn.dim_guards,
+      subfunctions=fn.subfunctions,
+    )
+    fn_facts_pre = IndexFacts.from_function(pre_fn)
+
+    n_params = len(sub_fn.params)
+    canon_map: dict[int, int] = {}
+    const_map: dict[int, int] = {}
+    for i, pi in enumerate(sub_fn.params):
+      if not isinstance(pi, ir.Var) or isinstance(pi.type, BufType) or pi.type.kind not in "iu":
+        continue
+      for j in range(i):
+        if j in canon_map or j in const_map:
+          continue
+        pj = sub_fn.params[j]
+        if not isinstance(pj, ir.Var) or pj.type != pi.type:
+          continue
+        if all(fn_facts_pre.same_expr(c.args[i], c.args[j]) for c in calls):  # type: ignore[union-attr]
+          canon_map[i] = j
+          break
+      if i not in canon_map:
+        vals: list[int | None] = []
+        for c in calls:
+          arg = c.args[i]  # type: ignore[union-attr]
+          info, deps = fn_facts_pre.dim_info(arg)
+          if info.exact is not None and not deps:
+            vals.append(info.exact)
+          else:
+            vals.append(fn_facts_pre.affine(arg).is_const())
+        if vals and vals[0] is not None and all(v == vals[0] for v in vals):
+          const_map[i] = vals[0]
+
+    if canon_map or const_map:
+      keep_indices = [i for i in range(n_params) if i not in canon_map and i not in const_map]
+      new_scope = ir.Scope("function")
+      new_params = [ir.Var(sub_fn.params[i].name.rsplit("_", 1)[0], sub_fn.params[i].type) for i in keep_indices]  # type: ignore[union-attr]
+      kept_by_orig = {orig_i: p for orig_i, p in zip(keep_indices, new_params, strict=True)}
+      subst: dict[int, ir.Expr] = {}
+      for orig_i, p in kept_by_orig.items():
+        subst[sub_fn.params[orig_i].uid] = p  # type: ignore[union-attr]
+      for orig_i, rep_j in canon_map.items():
+        subst[sub_fn.params[orig_i].uid] = kept_by_orig[rep_j]  # type: ignore[union-attr]
+      for orig_i, val in const_map.items():
+        subst[sub_fn.params[orig_i].uid] = ir.Const(val, sub_fn.params[orig_i].type)  # type: ignore[union-attr]
+
+      cloner = clone.Cloner(subst=subst, home=None)
+      new_body = cloner.block(sub_fn.body)
+      _reparent_sub_scopes(new_body, cloner, sub_fn.scope, new_scope)
+      new_results = [cloner.var(r) if isinstance(r, ir.Var) else r for r in sub_fn.results]
+      new_scope.owned = [cloner.var(o) for o in sub_fn.scope.owned]
+
+      new_dim_samples: dict[int, int] = {}
+      new_dim_facts: dict[int, tuple] = {}
+      for orig_i, p in zip(keep_indices, new_params, strict=True):
+        old_uid = sub_fn.params[orig_i].uid  # type: ignore[union-attr]
+        if old_uid in sub_fn.dim_samples:
+          new_dim_samples[p.uid] = sub_fn.dim_samples[old_uid]
+        if old_uid in sub_fn.dim_facts:
+          new_dim_facts[p.uid] = sub_fn.dim_facts[old_uid]
+
+      sub_fn.params = new_params
+      sub_fn.body = new_body
+      sub_fn.results = new_results
+      sub_fn.scope = new_scope
+      sub_fn.dim_samples = new_dim_samples
+      sub_fn.dim_facts = new_dim_facts
+      for site_idx in sites:
+        c = fn.body[site_idx]
+        assert isinstance(c, ir.CallSub)
+        fn.body[site_idx] = ir.CallSub(sub_idx, tuple(c.args[i] for i in keep_indices), c.outs, c.slot_base)
+      calls = [fn.body[i] for i in sites]
+
+    # Propagate derived scalar parameter definitions (e.g. ``dim = B * T``, ``stride = T * C``,
+    # ``head_dim = C // H``) and product-guarded parameter equalities (e.g. ``(B*T) * wq_n1 == (B*T) * C``)
+    # that hold across all call sites so fusion & shared-factor passes inside ``sub_fn`` match un-outlined IR.
+    int_param_indices = [
+      i
+      for i, p in enumerate(sub_fn.params)
+      if isinstance(p, ir.Var) and not isinstance(p.type, BufType) and p.type.kind in "iu"
+    ]
+    if int_param_indices:
+      # Map resolved canonical expr key -> param index for each call site
+      call_key_to_pidx: list[dict[object, int]] = []
+      for c in calls:
+        m: dict[object, int] = {}
+        for i in int_param_indices:
+          arg = c.args[i]  # type: ignore[union-attr]
+          res = fn_facts_pre.resolve(arg)
+          if isinstance(res, ir.Var):
+            m.setdefault(("v", res.uid), i)
+          if isinstance(arg, ir.Var):
+            m.setdefault(("v", arg.uid), i)
+        call_key_to_pidx.append(m)
+
+      def _translate_to_params(
+        e: ir.Expr, key_map: dict[object, int], skip_idx: int, budget: int = 12
+      ) -> ir.Expr | None:
+        if budget <= 0:
+          return None
+        if isinstance(e, ir.Const):
+          return e
+        if isinstance(e, ir.Var):
+          pi = key_map.get(("v", e.uid))
+          if pi is not None and pi != skip_idx:
+            return sub_fn.params[pi]  # type: ignore[return-value]
+          return None
+        if isinstance(e, ir.Prim):
+          args = tuple(_translate_to_params(a, key_map, skip_idx, budget - 1) for a in e.args)
+          if any(a is None for a in args):
+            return None
+          return ir.Prim(e.op, args, e.type)  # type: ignore[arg-type]
+        if isinstance(e, ir.Cast):
+          arg = _translate_to_params(e.arg, key_map, skip_idx, budget - 1)
+          return None if arg is None else ir.Cast(arg, e.type)
+        return None
+
+      param_defs: dict[int, ir.Expr] = {}
+      derived_indices: list[int] = []
+      for i in int_param_indices:
+        templates: list[ir.Expr] = []
+        ok = True
+        for c, kmap in zip(calls, call_key_to_pidx, strict=True):
+          arg = c.args[i]  # type: ignore[union-attr]
+          res = fn_facts_pre.resolve(arg)
+          if res is arg or isinstance(res, ir.Var):
+            ok = False
+            break
+          t = _translate_to_params(res, kmap, i)
+          if t is None:
+            ok = False
+            break
+          templates.append(t)
+        if ok and templates and all(ir.same(t, templates[0]) for t in templates[1:]):
+          p_i = sub_fn.params[i]
+          assert isinstance(p_i, ir.Var)
+          param_defs[p_i.uid] = templates[0]
+          derived_indices.append(i)
+      if param_defs:
+        sub_fn._param_defs = param_defs  # type: ignore[attr-defined]
+
+      # Check product-guarded parameter equalities ``d * p_a == d * p_b`` (e.g. reshape Checks
+      # ``(B*T) * wq_n1 == (B*T) * C``) across all call sites.
+      base_indices = [i for i in int_param_indices if i not in set(derived_indices)]
+      param_eqs: list[tuple[ir.Expr, ir.Expr]] = []
+      if derived_indices and len(base_indices) >= 2:
+        from ..syntax import ops
+
+        for d_idx in derived_indices:
+          dp = sub_fn.params[d_idx]
+          assert isinstance(dp, ir.Var)
+          if dp.type.kind not in "iu":
+            continue
+          # Group base params whose product with ``d_idx`` is proven equal across all calls
+          rep_by_base: dict[int, int] = {}
+          for pos_a, ia in enumerate(base_indices):
+            if ia in rep_by_base:
+              continue
+            pa = sub_fn.params[ia]
+            assert isinstance(pa, ir.Var)
+            if pa.type != dp.type:
+              continue
+            for ib in base_indices[pos_a + 1 :]:
+              if ib in rep_by_base:
+                continue
+              pb = sub_fn.params[ib]
+              assert isinstance(pb, ir.Var)
+              if pb.type != dp.type:
+                continue
+              if all(
+                fn_facts_pre.same_expr(
+                  ops.imul(c.args[d_idx], c.args[ia]),  # type: ignore[union-attr]
+                  ops.imul(c.args[d_idx], c.args[ib]),  # type: ignore[union-attr]
+                )
+                for c in calls
+              ):
+                rep_by_base[ib] = ia
+                param_eqs.append((ops.imul(dp, pa), ops.imul(dp, pb)))
+      if param_eqs:
+        sub_fn._param_eqs = param_eqs  # type: ignore[attr-defined]
+
+    sub_fn._outline_summary = _build_outline_summary(sub_fn)  # type: ignore[attr-defined]
 
 
 def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
@@ -537,37 +1227,44 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
 
   changed = False
   for _ in range(max_rounds):
-    spans = _find_best_candidate_spans(fn.body)
-    if len(spans) < 2:
+    last_use = _compute_last_use(fn)
+    cand_groups = _find_candidate_span_groups(fn.body, last_use=last_use)
+    if not cand_groups:
       break
 
     fn_owned = {v.uid for v in fn.scope.owned}
-    last_use = _compute_last_use(fn)
     first_def = _compute_first_def(fn)
-    groups: dict[tuple, list[tuple[int, int, list[ir.Var], list[ir.Var], list[ir.Var]]]] = defaultdict(list)
-
-    for start, end in spans:
-      io = _slice_live_io(fn, start, end, fn_owned, last_use, first_def)
-      if io is None:
-        continue
-      escaping, local_owned, defined_uids, _ = io
-      canon = _canonical_slice(fn.body[start:end], defined_uids, escaping, local_owned)
-      if canon is None:
-        continue
-      key, free_vars = canon
-      groups[key].append((start, end, free_vars, escaping, local_owned))
-
-    # Pick the largest valid equivalence class with >= 2 occurrences
     best_group = None
     best_gain = 0
-    for occs in groups.values():
-      if len(occs) >= 2:
-        gain = (occs[0][1] - occs[0][0]) * (len(occs) - 1)
-        if gain > best_gain:
-          best_gain = gain
-          best_group = occs
+
+    for spans in cand_groups[:12]:
+      if len(spans) < 2:
+        continue
+      groups: dict[tuple, list[tuple[int, int, list[ir.Var], list[ir.Var], list[ir.Var]]]] = defaultdict(list)
+      for start, end in spans:
+        io = _slice_live_io(fn, start, end, fn_owned, last_use, first_def)
+        if io is None:
+          continue
+        escaping, local_owned, defined_uids, _ = io
+        canon = _canonical_slice(fn.body[start:end], defined_uids, escaping, local_owned)
+        if canon is None:
+          continue
+        key, free_vars = canon
+        groups[key].append((start, end, free_vars, escaping, local_owned))
+
+      for occs in groups.values():
+        if len(occs) >= 2:
+          gain = (occs[0][1] - occs[0][0]) * (len(occs) - 1)
+          if gain > best_gain:
+            best_gain = gain
+            best_group = occs
+      if best_group is not None:
+        break
+
     if best_group is None:
       break
+
+    best_group.sort(key=lambda o: o[0])
 
     # Build one canonical sub-function from the first occurrence
     s0, e0, free0, esc0, own0 = best_group[0]
@@ -577,57 +1274,25 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
     subst: dict[int, ir.Expr] = {v.uid: p for v, p in zip(free0, sub_params, strict=True)}
     cloner = clone.Cloner(subst=subst, home=None)
     sub_body = cloner.block(fn.body[s0:e0])
-    # Re-parent ALL nested scopes & home pointers recursively so nothing points back to fn.scope
-    scope_map: dict[int, ir.Scope] = dict(cloner.scopes)
-    scope_map[id(fn.scope)] = sub_scope
-    cloned_scopes: list[ir.Scope] = []
-    seen_sc: set[int] = set()
-
-    def _collect_scope(sc: ir.Scope | None) -> None:
-      if isinstance(sc, ir.Scope) and id(sc) not in seen_sc:
-        seen_sc.add(id(sc))
-        cloned_scopes.append(sc)
-
-    for sc in cloner.scopes.values():
-      _collect_scope(sc)
-    for st in ir.walk_stmts(sub_body):
-      for attr in ("scope", "count_scope", "emit_scope", "home"):
-        sc = getattr(st, attr, None)
-        if isinstance(sc, ir.Scope):
-          mapped = scope_map.get(id(sc))
-          if mapped is not None:
-            setattr(st, attr, mapped)
-            sc = mapped
-          _collect_scope(sc)
-      if isinstance(st, ir.IndexTile):
-        for stage in st.stages:
-          _collect_scope(stage.scope)
-
-    for sc in cloned_scopes:
-      if sc.parent is not None and id(sc.parent) in scope_map:
-        sc.parent = scope_map[id(sc.parent)]
-
-    def _fix_depth(sc: ir.Scope) -> int:
-      if sc.parent is None:
-        sc.depth = 0
-      else:
-        sc.depth = _fix_depth(sc.parent) + 1
-      return sc.depth
-
-    for sc in cloned_scopes:
-      _fix_depth(sc)
+    _reparent_sub_scopes(sub_body, cloner, fn.scope, sub_scope)
 
     sub_results = [cloner.var(v) for v in esc0]
     sub_scope.owned = [cloner.var(v) for v in own0]
 
-    # Propagate consistent dim_samples to sub_fn params for optimal tiling/scheduling
+    # Propagate consistent dim_samples and dim_facts to sub_fn params for optimal tiling/scheduling
     sub_dim_samples: dict[int, int] = {}
+    sub_dim_facts: dict[int, tuple] = {}
     for p_idx, p in enumerate(sub_params):
       samples = {fn.dim_samples.get(occ[2][p_idx].uid) for occ in best_group}
       if len(samples) == 1:
         val = next(iter(samples))
         if val is not None:
           sub_dim_samples[p.uid] = val
+      facts_entries = {fn.dim_facts.get(occ[2][p_idx].uid) for occ in best_group}
+      if len(facts_entries) == 1:
+        entry = next(iter(facts_entries))
+        if entry is not None:
+          sub_dim_facts[p.uid] = entry
 
     sub_fn = ir.Function(
       name=f"{fn.name}_block_{sub_idx}",
@@ -636,7 +1301,9 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
       results=sub_results,
       scope=sub_scope,
       loc=fn.loc,
+      dim_facts=sub_dim_facts,
       dim_samples=sub_dim_samples,
+      dim_guards=fn.dim_guards,
     )
     sub_fn._is_subfunction = True  # type: ignore[attr-defined]
     fn.subfunctions.append(sub_fn)
@@ -645,7 +1312,7 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
     removed_owned_uids: set[int] = set()
     new_body: list[ir.Stmt] = []
     cursor = 0
-    for start, end, free_vars, escaping, local_owned in sorted(best_group, key=lambda o: o[0]):
+    for start, end, free_vars, escaping, local_owned in best_group:
       new_body.extend(fn.body[cursor:start])
       new_body.append(ir.CallSub(sub_idx, tuple(free_vars), tuple(escaping)))
       removed_owned_uids.update(v.uid for v in local_owned)
@@ -654,5 +1321,8 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
     fn.body = new_body
     fn.scope.owned = [v for v in fn.scope.owned if v.uid not in removed_owned_uids]
     changed = True
+
+  if changed:
+    _optimize_subfunction_params(fn)
 
   return changed

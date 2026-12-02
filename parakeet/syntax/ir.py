@@ -809,7 +809,11 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
   if isinstance(s, (ForRange, While, ParLoop, IndexMap, IndexFilter, IndexScatter, IndexWavefront)):
     return (s.body,)
   if isinstance(s, IndexTile):
-    return (*[st.body for st in s.stages], s.body)
+    blks = [st.body for st in s.stages]
+    if s.monoidal_tile is not None:
+      blks.extend(st.body for st in s.monoidal_tile.stages.values())
+    blks.append(s.body)
+    return tuple(blks)
   if isinstance(s, IndexReduce):
     return (s.pre, s.body, *[f.combine for f in s.folds])
   if isinstance(s, IndexScan):
@@ -854,6 +858,28 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     for st in s.stages:
       out.extend(st.shape)
       out.append(st.value)
+    mp = s.monoidal_tile
+    if mp is not None:
+      out.extend(mp.batch_shape)
+      out.extend((mp.m_dim, mp.n_dim, mp.k_dim))
+      if mp.d_dim is not None:
+        out.append(mp.d_dim)
+      for st in mp.stages.values():
+        out.extend(st.shape)
+        out.append(st.value)
+      for opt_e in (
+        mp.score_scale,
+        mp.mask_cond,
+        mp.mask_buf,
+        mp.mask_index,
+        mp.mask_fill,
+        mp.tile_false_guard,
+        mp.tile_true_guard,
+      ):
+        if opt_e is not None:
+          out.append(opt_e)
+      out.extend(mp.out_bufs.values())
+      out.extend(mp.aux_exprs.values())
     return tuple(out)
   if isinstance(s, IndexFilter):
     return (s.n, s.keep)
@@ -903,9 +929,31 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
     return s.index
   if isinstance(s, IndexTile):
     defs: list[Var] = [*s.origin, *s.extent]
+    seen_uids = {v.uid for v in defs}
+
+    def _add_def(v: Var) -> None:
+      if v.uid not in seen_uids:
+        seen_uids.add(v.uid)
+        defs.append(v)
+
     for st in s.stages:
-      defs.append(st.buf)
-      defs.extend(st.index)
+      _add_def(st.buf)
+      for v in st.index:
+        _add_def(v)
+    mp = s.monoidal_tile
+    if mp is not None:
+      for v in mp.batch_index:
+        _add_def(v)
+      if mp.mask_index_vars is not None:
+        for v in mp.mask_index_vars:
+          _add_def(v)
+      if mp.tile_origin_vars is not None:
+        for v in mp.tile_origin_vars:
+          _add_def(v)
+      for st in mp.stages.values():
+        _add_def(st.buf)
+        for v in st.index:
+          _add_def(v)
     return tuple(defs)
   if isinstance(s, IndexFilter):
     return (s.index, s.out, s.count)

@@ -423,3 +423,294 @@ def test_outlining_reparents_all_nested_scopes_and_releases_escaping_on_error():
   assert f"pk_release(&{r_esc.name});" in fail_block, fail_block
   assert f"pk_release(&{r_loc.name});" in fail_block, fail_block
   assert f"pk_release(&{p_in.name});" not in fail_block, fail_block
+
+
+def test_index_tile_cloning_and_outlining_canonical_key():
+  """Cloner and outlining canonicalization must preserve IndexTile.monoidal_tile plans."""
+  from parakeet.ndtypes import BufType, Float32, Int64
+  from parakeet.syntax import clone, ir, ops
+  from parakeet.transforms.outline import _canonical_slice
+
+  def _make_tile(kind: str):
+    b_dim = ir.Var("b", Int64)
+    m_dim = ir.Var("m", Int64)
+    k_dim = ir.Var("k", Int64)
+    o0, o1 = ir.Var("o0", Int64), ir.Var("o1", Int64)
+    e0, e1 = ir.Var("e0", Int64), ir.Var("e1", Int64)
+    q_buf = ir.Var("q", BufType(Float32))
+    out_buf = ir.Var("out", BufType(Float32))
+    qi, qk = ir.Var("qi", Int64), ir.Var("qk", Int64)
+    st_q = ir.TileStage(
+      ir.Var("st_q", BufType(Float32)),
+      (m_dim, k_dim),
+      (qi, qk),
+      [],
+      ir.Load(q_buf, ops.iadd(ops.imul(qi, k_dim), qk)),
+      ir.Scope("stage"),
+    )
+    mp = ir.MonoidalTilePlan(
+      kind=kind,
+      elt=Float32,
+      batch_shape=(b_dim,),
+      batch_index=(o0,),
+      m_dim=m_dim,
+      n_dim=m_dim,
+      k_dim=k_dim,
+      stages={"q": st_q},
+      out_bufs={"dq": out_buf},
+    )
+    tile = ir.IndexTile(
+      shape=(b_dim, m_dim),
+      tile_shape=(ir.Const(1, Int64), None),
+      origin=(o0, o1),
+      extent=(e0, e1),
+      stages=[],
+      body=[],
+      scope=ir.Scope("loop"),
+      level="shared",
+      parallel=True,
+      monoidal_tile=mp,
+    )
+    defs = {v.uid for v in ir.stmt_defs(tile)}
+    return tile, defs, b_dim, q_buf, out_buf
+
+  t1, defs1, b1, q1, out1 = _make_tile("flash_monoid_bwd")
+  t2, defs2, _, _, _ = _make_tile("flash_monoid_bwd")
+  t3, defs3, _, _, _ = _make_tile("cce_bwd")
+
+  k1, _ = _canonical_slice([t1], defs1, [], [])
+  k2, _ = _canonical_slice([t2], defs2, [], [])
+  k3, _ = _canonical_slice([t3], defs3, [], [])
+  assert k1 == k2
+  assert k1 != k3
+
+  # Verify Cloner preserves monoidal_tile and substitutes outer vars inside it
+  b_new = ir.Var("b_new", Int64)
+  q_new = ir.Var("q_new", BufType(Float32))
+  out_new = ir.Var("out_new", BufType(Float32))
+  cl = clone.Cloner({b1.uid: b_new, q1.uid: q_new, out1.uid: out_new})
+  cloned = cl.block([t1])[0]
+  assert isinstance(cloned, ir.IndexTile)
+  assert cloned.monoidal_tile is not None
+  assert cloned.monoidal_tile.kind == "flash_monoid_bwd"
+  assert cloned.monoidal_tile.batch_shape == (b_new,)
+  assert cloned.monoidal_tile.batch_index[0] is cloned.origin[0]
+  assert cloned.monoidal_tile.out_bufs["dq"] is out_new
+  assert isinstance(cloned.monoidal_tile.stages["q"].value, ir.Load)
+  assert cloned.monoidal_tile.stages["q"].value.buf is q_new
+
+
+def test_nanogpt_outlining_preserves_flash_attention_and_fusion_on_cuda():
+  """Outlining repeated Transformer layers must preserve FlashAttention (fwd & bwd),
+  surrounding fusion, and O(1) compile scaling across depth L (#245)."""
+  import inspect
+  import time
+  from collections import Counter
+
+  from benchmarks.nanogpt_bench import DEFAULT_CONFIGS, GPTConfig, init_gpt, loss_batched
+  from parakeet.frontend import signature as sig
+  from parakeet.frontend.elab import Elaborator, ElabState, Options, Restart
+  from parakeet.syntax import ir
+  from parakeet.target import MatrixUnit, TargetProfile
+  from parakeet.transforms import pipeline
+
+  a100 = TargetProfile(
+    kind="cuda",
+    name="A100",
+    num_compute_units=108,
+    vector_width=32,
+    shared_mem_bytes=164 * 1024,
+    max_threads_per_block=1024,
+    unified_memory=False,
+    supports_float64=True,
+    compute_capability=(8, 0),
+    matrix_unit=MatrixUnit("wmma", 16, 16, 8, ("float32", "float16", "bfloat16"), ("float32",)),
+    prefer_interchange=False,
+    tensor_cores=True,
+  )
+  vg = par.value_and_grad(loss_batched)
+
+  def _vg_wrap(m, tok, tgt, mask, nh):
+    return vg(m, tok, tgt, mask, nh)
+
+  def _compile_cuda_ir(cfg: GPTConfig, skip: tuple[str, ...] = ()):
+    model = init_gpt(cfg, seed=0)
+    rng = np.random.default_rng(0)
+    tokens = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+    targets = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+    causal = np.tril(np.ones((cfg.context, cfg.context), dtype=np.bool_))
+    args = (model, tokens, targets, causal, cfg.heads)
+    opts = Options(bounds_check=True, parallel=True, fusion=True, tiling=True, blas=False, target=a100, skip=skip)
+
+    t0 = time.perf_counter()
+    bound = inspect.signature(_vg_wrap).bind(*args)
+    bound.apply_defaults()
+    names = tuple(bound.arguments)
+    values = list(bound.arguments.values())
+    leaves: list = []
+    fixups: list = []
+    arg_keys = tuple(sig.classify(v, leaves, fixups) for v in values)
+    fn_key = sig.classify(_vg_wrap, leaves, fixups)
+    cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+    leaf_shapes = {i: lv.shape for i, lv in enumerate(leaves) if isinstance(lv, np.ndarray)}
+    state = ElabState()
+    while True:
+      static = frozenset(state.static_leaves)
+      if not static:
+        ak2, ck2 = arg_keys, cell_keys
+      else:
+        pos = [0]
+        ak2 = tuple(sig.with_static_leaves(k, leaves, static, pos) for k in arg_keys)
+        ck2 = tuple((n, sig.with_static_leaves(k, leaves, static, pos)) for n, k in cell_keys)
+      try:
+        el = Elaborator(_vg_wrap, (names, ak2, ck2), state, opts, leaf_shapes=leaf_shapes).run()
+        break
+      except Restart:
+        state.restarts += 1
+    fn = el.function
+    pipeline.run(fn, opts)
+    elapsed = time.perf_counter() - t0
+
+    def _walk(f: ir.Function, mult: int = 1) -> tuple[int, Counter[str]]:
+      parloops = 0
+      monoids: Counter[str] = Counter()
+      calls: Counter[int] = Counter()
+      for s in ir.walk_stmts(f.body):
+        if isinstance(s, ir.ParLoop):
+          parloops += mult
+          if s.monoidal_tile is not None:
+            monoids[s.monoidal_tile.kind] += mult
+        elif isinstance(s, ir.CallSub):
+          calls[s.sub_idx] += mult
+      for idx, cnt in calls.items():
+        p2, m2 = _walk(fn.subfunctions[idx], cnt)
+        parloops += p2
+        monoids.update(m2)
+      return parloops, monoids
+
+    dyn_parloops, monoids = _walk(fn)
+    total_calls = sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.CallSub))
+    return fn, dyn_parloops, dict(monoids), total_calls, elapsed
+
+  cfg4 = DEFAULT_CONFIGS["medium"]
+  _, ref_parloops, ref_monoids, _, _ = _compile_cuda_ir(cfg4, skip=("block outlining",))
+  fn4, out_parloops, out_monoids, calls4, _ = _compile_cuda_ir(cfg4, skip=())
+
+  assert len(fn4.subfunctions) >= 2
+  assert calls4 >= 4
+  assert out_monoids == ref_monoids
+  assert out_monoids["flash_monoid"] == 4
+  assert out_monoids["flash_monoid_bwd"] == 4
+  assert out_monoids["cce_bwd"] == 1
+  # Dynamic ParLoop count with outlining ON must stay within 5% of un-outlined (no +42 explosion)
+  assert out_parloops <= int(ref_parloops * 1.05), f"out={out_parloops} vs ref={ref_parloops}"
+
+  # O(1) subfunction count and fast compile time at L=12 with full 12x FlashAttention fwd + bwd
+  cfg12 = GPTConfig("med_B32_T128_C256_L12", batch=32, context=128, width=256, heads=4, layers=12)
+  fn12, _, monoids12, calls12, elapsed12 = _compile_cuda_ir(cfg12, skip=())
+  assert len(fn12.subfunctions) == len(fn4.subfunctions)
+  assert calls12 >= 20
+  assert monoids12["flash_monoid"] == 12
+  assert monoids12["flash_monoid_bwd"] == 12
+  assert monoids12["cce_bwd"] == 1
+  assert elapsed12 < 20.0, f"L=12 elab+pipeline took {elapsed12:.2f}s (expected fast O(1) scaling)"
+
+
+def test_nanogpt_outlining_cuda_sim_parity_and_monoid_tiles(tmp_path):
+  """End-to-end CUDA simulator execution of outlined nanoGPT L=4 value_and_grad
+  matches un-outlined loss and all parameter gradients while preserving all FlashAttention tiles (#245)."""
+  import os
+  import subprocess
+  import sys
+
+  import pytest
+
+  if sys.platform == "win32":
+    pytest.skip("CUDA simulator requires POSIX C++ toolchain")
+
+  code = """
+from collections import Counter
+import numpy as np
+import parakeet as par
+from benchmarks.nanogpt_bench import GPTConfig, init_gpt, loss_batched
+from parakeet.syntax import ir
+
+par.config.device_fallback = "error"
+par.config.device_threshold = 1
+par.config.tensor_cores = True
+par.config.blas = False
+
+cfg = GPTConfig("sim_L4", batch=2, context=16, width=32, heads=2, layers=4, vocab=17)
+model = init_gpt(cfg, seed=19)
+rng = np.random.default_rng(19)
+tokens = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+targets = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+causal = np.tril(np.ones((cfg.context, cfg.context), dtype=np.bool_))
+
+vg = par.value_and_grad(loss_batched)
+
+@par.jit(backend="cuda")
+def run_out(m, tok, tgt, mask, nh):
+  return vg(m, tok, tgt, mask, nh)
+
+@par.jit(backend="cuda")
+def run_ref(m, tok, tgt, mask, nh):
+  return vg(m, tok, tgt, mask, nh)
+
+v_out, g_out = run_out(model, tokens, targets, causal, cfg.heads)
+with par.options(skip_transforms=("block outlining",)):
+  v_ref, g_ref = run_ref(model, tokens, targets, causal, cfg.heads)
+
+def stats(spec):
+  fn = spec.function
+  def walk(f, mult=1):
+    p = 0
+    mc = Counter()
+    calls = Counter()
+    for s in ir.walk_stmts(f.body):
+      if isinstance(s, ir.ParLoop):
+        p += mult
+        if s.monoidal_tile is not None:
+          mc[s.monoidal_tile.kind] += mult
+      elif isinstance(s, ir.CallSub):
+        calls[s.sub_idx] += mult
+    for idx, c in calls.items():
+      p2, m2 = walk(fn.subfunctions[idx], c)
+      p += p2
+      mc.update(m2)
+    return p, mc
+  p, mc = walk(fn)
+  return p, dict(mc), len(fn.subfunctions)
+
+p_out, m_out, n_sub = stats(run_out.specializations[0])
+p_ref, m_ref, _ = stats(run_ref.specializations[0])
+assert n_sub >= 2, n_sub
+assert m_out == m_ref, (m_out, m_ref)
+assert m_out["flash_monoid"] == 4 and m_out["flash_monoid_bwd"] == 4 and m_out["cce_bwd"] == 1
+assert p_out <= int(p_ref * 1.05), (p_out, p_ref)
+
+np.testing.assert_allclose(np.asarray(v_out), np.asarray(v_ref), rtol=1e-4, atol=1e-4)
+for attr in ("wte", "wpe", "head"):
+  np.testing.assert_allclose(np.asarray(getattr(g_out, attr)), np.asarray(getattr(g_ref, attr)), rtol=1e-3, atol=1e-4)
+for attr in ("gain", "bias"):
+  np.testing.assert_allclose(np.asarray(getattr(g_out.ln_f, attr)), np.asarray(getattr(g_ref.ln_f, attr)), rtol=1e-3, atol=1e-4)
+for li in range(cfg.layers):
+  bo, br = g_out.blocks[li], g_ref.blocks[li]
+  for attr in ("wq", "wk", "wv", "wo", "w1", "b1", "w2", "b2"):
+    np.testing.assert_allclose(np.asarray(getattr(bo, attr)), np.asarray(getattr(br, attr)), rtol=1e-3, atol=1e-4)
+  for ln in ("ln1", "ln2"):
+    for attr in ("gain", "bias"):
+      np.testing.assert_allclose(
+        np.asarray(getattr(getattr(bo, ln), attr)), np.asarray(getattr(getattr(br, ln), attr)), rtol=1e-3, atol=1e-4
+      )
+print("OUTLINE_CUDA_SIM_OK")
+"""
+  script = tmp_path / "test_outline_cuda_sim.py"
+  script.write_text(code)
+  env = os.environ.copy()
+  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
+  proc = subprocess.run(
+    [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=300, check=False
+  )
+  assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+  assert "OUTLINE_CUDA_SIM_OK" in proc.stdout
