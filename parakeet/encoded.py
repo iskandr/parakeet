@@ -31,6 +31,46 @@ def _static_matches(codes, domain, label):
   return hits
 
 
+def _ragged_in_ragged(lhs, rhs):
+  n = len(lhs.offsets) - 1
+  m = len(rhs.offsets) - 1
+  result = np.zeros(n, dtype=np.bool_)
+  for i in range(n):
+    ls, le = lhs.offsets[i], lhs.offsets[i + 1]
+    llen = le - ls
+    found = False
+    for k in range(m):
+      rs, re = rhs.offsets[k], rhs.offsets[k + 1]
+      if re - rs == llen:
+        eq = True
+        for j in range(llen):
+          if lhs.values[ls + j] != rhs.values[rs + j]:
+            eq = False
+        if eq:
+          found = True
+    result[i] = found
+  return result
+
+
+def _encoded_in_ragged(col, rhs):
+  if col.value_format in ("z", "Z"):
+    return np.zeros(col.codes.shape, dtype=np.bool_)
+  if isinstance(col.domain, tuple):
+    hits = np.zeros(col.codes.shape, dtype=np.bool_)
+    for i, symbol in enumerate(col.domain):
+      if np.any(_ragged_matches(rhs, symbol)):
+        hits = hits | (col.codes == i)
+  elif isinstance(col.domain, RaggedArray):
+    matches = _ragged_in_ragged(col.domain, rhs)
+    if len(matches) == 0:
+      return np.zeros(col.codes.shape, dtype=np.bool_)
+    index = col.codes if col.valid is None else np.where(col.valid, col.codes, 0)
+    hits = matches[index]
+  else:
+    return np.zeros(col.codes.shape, dtype=np.bool_)
+  return hits if col.valid is None else hits & col.valid
+
+
 @dataclass(frozen=True, eq=False)
 class EncodedArray:
   """A dictionary column. String tuples are static, array dictionaries are runtime inputs."""
