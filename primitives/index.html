@@ -2016,9 +2016,12 @@ comprehensions, and <code>RaggedArray</code> gathers.</p>
 </figure>
 <h3 id="wavefront"><code>IndexWavefront</code><a class="headerlink" href="#wavefront" title="Permanent link">&para;</a></h3>
 <p>General N-D causal hyperplane recurrence parameterized by static predecessor
-<code>offsets</code> and hyperplane <code>normal</code>. Cells on each hyperplane run in parallel
-while a rolling ring buffer holds at most one more plane than the largest
-predecessor lag. Supports forward-mode linearization (<code>par.jvp</code>) on CPU and CUDA.</p>
+<code>offsets</code> and hyperplane <code>normal</code>. Large 2D and N-D causal sweeps automatically
+use <strong>macro-tile hyperplane blocking</strong> (reducing parallel barriers by 32×–64×
+while improving cache locality inside each tile) and bounded rolling ring
+storage. Supports both forward-mode linearization (<code>par.jvp</code>) and <strong>$O(\sqrt{T})$
+checkpointed reverse-mode AD</strong> (<code>par.grad</code> / <code>par.value_and_grad</code> / <code>par.vjp</code>)
+on CPU and CUDA.</p>
 <figure>
   <img alt="IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies" src="../assets/op-index-wavefront.svg" />
 <br />

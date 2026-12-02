@@ -1956,8 +1956,8 @@ layer names.</p>
 <hr />
 <h2 id="algebraic-property-inference">1. Core <code>AlgebraicGraph</code> (<code>AlgExpr</code> + <code>AlgebraicRelation</code>)<a class="headerlink" href="#algebraic-property-inference" title="Permanent link">&para;</a></h2>
 <p>Defined in <code>parakeet/transforms/algebraic_graph.py</code>, <code>AlgebraicGraph</code> provides a
-single finite, non-recursive DAG shared by optimization passes, VRAM streaming,
-and <code>Specialization.algebra</code>:</p>
+single finite, non-recursive DAG used by <code>Specialization.algebra</code>, VRAM
+streaming (<code>memory_budget.py</code>), and algebraic analysis:</p>
 <h3 id="operator-nodes-algexpr">Operator nodes (<code>AlgExpr</code>)<a class="headerlink" href="#operator-nodes-algexpr" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -2036,9 +2036,14 @@ structured combiners — including user lambdas, <code>@dataclass</code> states,
 <ul>
 <li><strong>Associativity, commutativity &amp; identity synthesis</strong> (<code>CoupledGroupLaw</code>),
   including rescaled monoids like <code>logaddexp</code>.</li>
-<li><strong>Distributivity &amp; semirings</strong> (<code>SemiringLaw</code>), covering arithmetic <code>(+, *)</code>,
-  tropical <code>(min, +)</code> / <code>(max, +)</code>, Boolean <code>(or, and)</code>, bitwise <code>GF(2)</code>
-  <code>(xor, and)</code>, and <strong>inferred log-space <code>(logaddexp, +)</code></strong>.</li>
+<li><strong>Distributivity, semirings &amp; homomorphisms</strong> (<code>SemiringLaw</code>, <code>HomomorphismLaw</code>):
+  symbolically proves arbitrary pure binary distributivity
+  $h(a \oplus b, c) = h(a, c) \oplus h(b, c)$ (covering arithmetic <code>(+, *)</code>,
+  tropical <code>(min, +)</code> / <code>(max, +)</code>, bottleneck <code>(min, max)</code>, Boolean <code>(or, and)</code>,
+  bitwise <code>GF(2)</code>, <strong>inferred log-space <code>(logaddexp, +)</code></strong>, and custom pairwise
+  expressions <code>h(x, y)</code>) as well as cross-monoid homomorphisms
+  $f(a \oplus_{\text{in}} b) = f(a) \oplus_{\text{out}} f(b)$ (e.g.
+  <code>neg: (min) ↔ (max)</code>, <code>not: (or) ↔ (and)</code>, <code>exp: (+) → (*)</code> under <code>fast_math</code>).</li>
 <li><strong>Explicit exactness &amp; counterexamples:</strong> every certified law records its
   exactness level (<code>EXACT</code>, <code>FP_REASSOC</code>, <code>FP_RESCALED</code>, or <code>APPROX</code>) plus
   stability facts; non-associative combiners are refuted with a concrete
@@ -2119,9 +2124,9 @@ tiling:</p>
 </thead>
 <tbody>
 <tr>
-<td><strong>Contraction-marginal pushdown</strong></td>
-<td><code>Y = A @ B; Y.sum(0)</code> → <code>A.sum(0) @ B</code><br><code>Y = A @ B; Y.sum(1)</code> → <code>A @ B.sum(1)</code><br><code>Y = A @ B; Y.sum()</code> → <code>A.sum(0) @ B.sum(1)</code></td>
-<td>$O(MNK) \to O(MK + NK)$, eliminates $M \times N$ buffer</td>
+<td><strong>General contraction &amp; homomorphism pushdown</strong></td>
+<td>Lifts single-use producer-consumer <code>IndexReduce</code> chains (arbitrary rank, arbitrary tensor count, any symbolically proven semiring or homomorphism — e.g. <code>(A @ B).sum(0)</code>, <code>min_plus(X, Y).min(1)</code>, <code>(-min_plus(X, Y)).max(1)</code>, 3-tensor mixed-rank custom <code>logaddexp</code>) into <code>index_network</code> GVE</td>
+<td>Eliminates $O(MN)$ / $O(IJM)$ intermediates and chooses optimal multi-tensor elimination trees</td>
 </tr>
 <tr>
 <td><strong>Contraction-scan pushdown</strong></td>

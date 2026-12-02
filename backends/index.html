@@ -1890,18 +1890,22 @@ complex, and integers).</p>
 <li><strong><code>"nvrtc"</code> (default):</strong> compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under <code>config.cache_dir</code>.</li>
 <li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from lowered <code>ParLoop</code> IR for
-  elementwise, loop, atomic, warp-reduce, and column-tiled multi-axis reduction
-  kernels (loaded through the CUDA driver JIT), falling back cleanly to NVRTC
-  for tiled GEMMs and libm transcendentals.</li>
+  elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
+  inline <code>exp</code>/<code>log</code>/<code>tanh</code>, <code>float16</code>/<code>bfloat16</code>, and SIMT <code>SharedTilePlan</code>
+  GEMM/contraction kernels (loaded through the CUDA driver JIT — 93.2% of FP32
+  nanoGPT kernels), falling back cleanly to NVRTC for WMMA Tensor Core and
+  <code>MonoidalTilePlan</code> kernels.</li>
 <li><strong><code>"nvcc"</code>:</strong> compiles via standalone <code>nvcc --cubin -O3</code> when installed on
   <code>PATH</code>.</li>
 </ul>
 <h3 id="tensor-cores-cublaslt-fp16-bf16-tf32">Tensor Cores &amp; <code>cublasLt</code> (<code>fp16</code> / <code>bf16</code> / TF32)<a class="headerlink" href="#tensor-cores-cublaslt-fp16-bf16-tf32" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong><code>cublasLt</code> dense &amp; strided-batch contractions:</strong> eligible affine dense and
-  strided-batch contractions dispatch to <code>cublasLt</code> on CUDA, preserving native
-  2-byte <code>float16</code> and <code>bfloat16</code> storage with <code>float32</code> accumulation and
-  single rounding on output.</li>
+<li><strong><code>cublasLt</code> dense, strided-batch &amp; fused-bias contractions:</strong> eligible affine
+  dense and strided-batch contractions (including <code>+ bias</code> linear epilogues)
+  dispatch to <code>cublasLt</code> on CUDA, preserving native 2-byte <code>float16</code> and
+  <code>bfloat16</code> storage with <code>float32</code> accumulation, exact <code>CUBLAS_COMPUTE_32F</code>
+  when <code>tensor_cores=False</code>, and <code>CUBLAS_COMPUTE_32F_FAST_TF32</code> when
+  <code>tensor_cores=True</code>.</li>
 <li><strong>TF32 WMMA Tensor Cores:</strong> enable on <code>sm_80+</code> GPUs with
   <code>par.config.tensor_cores = True</code> (or <code>PARAKEET_TENSOR_CORES=1</code>). Fused tiled
   contractions and monoidal FlashAttention kernels emit inline PTX
@@ -1912,11 +1916,14 @@ complex, and integers).</p>
 CUDA Graphs (<code>PARAKEET_CUDA_GRAPHS=1</code>, enabled by default) to eliminate host
 launch overhead.</p>
 <p>Within each captured graph segment, Parakeet performs <strong>buffer-level RAW / WAR /
-WAW hazard analysis</strong> to construct a true <strong>concurrent CUDA Graph DAG</strong> rather
-than a serial launch chain: independent kernels touching disjoint device
-buffers execute concurrently on the GPU. Control DAG construction with
-<code>PARAKEET_CUDA_GRAPH_DAG</code> (enabled by default; set <code>PARAKEET_CUDA_GRAPH_DAG=0</code>
-for strictly linear graph edges).</p>
+WAW hazard analysis with transitive reduction</strong> to construct a minimal
+<strong>concurrent CUDA Graph DAG</strong> rather than a serial launch chain: independent
+kernels touching disjoint device buffers execute concurrently on the GPU while
+sequential chains keep only minimal direct edges. Control-affecting scalar
+parameters (such as <code>n_heads</code> or loop bounds) are hashed into the graph cache
+key while non-control scalars (such as optimizer step counters) update in place
+across replays. Control DAG construction with <code>PARAKEET_CUDA_GRAPH_DAG</code> (enabled
+by default; set <code>PARAKEET_CUDA_GRAPH_DAG=0</code> for strictly linear graph edges).</p>
 <h3 id="target-hull-checks-ci-simulator">Target-hull checks &amp; CI simulator<a class="headerlink" href="#target-hull-checks-ci-simulator" title="Permanent link">&para;</a></h3>
 <p>Before GPU codegen, <code>par.verify_target_hull</code> checks GPU constraints (such as no
 dynamic per-thread heap allocation or Metal's 28-buffer limit). Configure

@@ -1446,6 +1446,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1410" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.41.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1400" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3013,6 +3024,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1410" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.41.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1400" class="md-nav__link">
@@ -4610,6 +4632,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1410">1.41.0<a class="headerlink" href="#1410" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>General symbolic homomorphisms, custom pairwise distributivity &amp; multi-tensor GVE pushdown (#247, #244):</strong> Adds <code>HomomorphismLaw</code>, <code>infer_homomorphism_ir</code>, and <code>infer_general_distributivity_ir</code> to symbolically prove cross-monoid homomorphisms (<code>exp: (+)-&gt;(*)</code>, <code>neg: (min)&lt;-&gt;(max)</code>, <code>not: (or)&lt;-&gt;(and)</code>, <code>1/y: (*)-&gt;(*)</code>) and arbitrary pure pairwise distributivity with zero hardcoded operator lists; unifies cross-statement multi-tensor pushdown over arbitrary ranks/combiners (including mixed-rank custom <code>logaddexp</code>, tropical, bottleneck, and Boolean semirings) into <code>index_network</code> GVE; lowers custom <code>par.reduce(fn, arr, axis=k)</code> to <code>IndexMap(IndexReduce)</code> and hoists loop-invariant <code>Check</code>s so default <code>bounds_check=True</code> participates in GVE.</li>
+<li><strong>Preserve FlashAttention (<code>monoid_tile</code>) and fusion across repeated-block outlining (#246, #245):</strong> Fixes candidate starvation and monoid-chain cuts in <code>outline.py</code>, adds <code>IndexTile</code> / <code>MonoidalTilePlan</code> outlining for backward Transformer layers, and adds interprocedural <code>OutlineSummary</code> for <code>IndexFacts</code>/<code>BufferInfo</code> — restoring all <code>L/L</code> FlashAttention forward and backward fusions on <code>nanoGPT</code> while keeping $O(1)$ compile-time scaling in depth <code>L</code>.</li>
+<li><strong>CUDA Graph DAG transitive reduction &amp; control-scalar cache keys (#243, #239):</strong> Adds <code>covered[PK_ANC_WORDS]</code> transitive reduction in <code>pk_cu_compute_graph_deps</code> (cutting 190-step wavefront graphs from <code>17,955</code> redundant edges to <code>189</code> minimal edges) and separates memory-dependent control flow from control-affecting scalar parameters (<code>ctrl_ia_slots</code>/<code>ctrl_fa_slots</code> hashed into <code>call_key</code>), restoring <code>graph_safe = True</code> on <code>nanoGPT</code> with full soundness.</li>
+<li><strong>Hyperplane / wavefront macro-tile blocking (#242, #116):</strong> Adds dependency-checked 2D &amp; N-D macro-tile blocking (<code>wavefront_blocking.py</code>) and blocked $O(\sqrt{T})$ checkpointed VJP (<code>wavefront_ad.py</code>) with up to 4.98× CPU speedups on large 2D/3D causal recurrences and 3.97× faster 2D wavefront VJP.</li>
+<li><strong>Exact FP32 <code>cublasLt</code> &amp; 10× faster warm-call Python dispatch (#241):</strong> Separates <code>float32_exact</code> (<code>CUBLAS_COMPUTE_32F</code> when <code>tensor_cores=False</code>) from TF32 (<code>CUBLAS_COMPUTE_32F_FAST_TF32</code> when <code>tensor_cores=True</code>) in <code>cublas_lt.c</code>, and eliminates warm-call dispatch overhead via weakref-cached record classification, native dtype/layout fast paths, immutable implicit/closure identity checks, and a sound 1-entry MRU guard cache.</li>
+<li><strong>Direct PTX 7.8 emission for <code>SharedTilePlan</code> GEMM/contractions (#240, #104):</strong> Emits bank-conflict-free <code>.shared</code> tiled FMA kernels directly to PTX 7.8 for <code>float32</code>/<code>float64</code>/<code>float16</code>/<code>bfloat16</code> contractions with fused epilogues (<code>+ bias</code>, <code>relu</code>, <code>tanh</code>, <code>gelu</code>), raising <code>nanoGPT</code> FP32 Direct PTX coverage to 93.2% (41/44 kernels).</li>
+</ul>
 <h2 id="1400">1.40.0<a class="headerlink" href="#1400" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Zero-<code>mmap</code> PyTorch CUDA boundary, FlashAttention/CCE + <code>SplitVJP</code>, and complete core <code>torch.*</code> ops (#238, #146, #224):</strong> Power-of-2 bucketed host shadow pool, zero-CuPy <code>_BorrowedCudaBuffer</code>, O(1) <code>__dlpack_device__</code>, cached <code>_ModulePlan</code>, <code>no_grad</code> autograd bypass, FlashAttention + CCE monoidal tiling on <code>TorchNanoGPT</code> forward and backward, residual-saving <code>SplitVJP</code> (zero forward recomputation in <code>backward</code>), plus creation, linear-algebra, scatter/gather, and dtype-cast <code>torch.*</code> ops.</li>
