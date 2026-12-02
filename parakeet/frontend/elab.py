@@ -169,6 +169,7 @@ class Implicit:
   getter: Any
   type_key: Key
   static: frozenset[int]
+  _fast: tuple | None = None
 
 
 @dataclass(eq=False)

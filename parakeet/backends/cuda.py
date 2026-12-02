@@ -551,7 +551,7 @@ class CudaPlanner(DevicePlanner):
       if tiled_plan is not None:
         from .dense_layout import attach_low_precision_gemm
 
-        attach_low_precision_gemm(tiled_plan)
+        attach_low_precision_gemm(tiled_plan, tensor_cores=bool(self.profile and self.profile.tensor_cores))
         return tiled_plan
     defined = defined_vars(loop.body, into_parloops=True)
     scalars = [v for v in free if not isinstance(v.type, BufType)]
@@ -1499,7 +1499,9 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
       dense = tiled_meta.get("dense_gemm")
       if dense is not None:
         operands, layouts = dense
-        d.dense_gemm = {"float32": 1, "float16": 2, "bfloat16": 3}[tiled_meta.get("gemm_storage", "float32")]
+        d.dense_gemm = {"float32": 1, "float16": 2, "bfloat16": 3, "float32_exact": 4}[
+          tiled_meta.get("gemm_storage", "float32")
+        ]
         if "gemm_k" in tiled_meta:
           kind, extent = tiled_meta["gemm_k"]
           d.split_k_dim_is_var = int(kind == "v")

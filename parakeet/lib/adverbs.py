@@ -75,6 +75,8 @@ NAMES[_py_tree_map_floating] = "tree_map_floating"
 class LibFunction:
   """A library function usable inside compiled code *and* callable from Python."""
 
+  __parakeet_lib_fn__ = True
+
   def __init__(self, name: str, impl, doc: str | None = None):
     self.__name__ = name
     self.__qualname__ = name

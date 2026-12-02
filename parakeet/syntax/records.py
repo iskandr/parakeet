@@ -4,6 +4,7 @@ import enum
 import inspect
 import sys
 import types as pytypes
+import weakref
 from dataclasses import dataclass, fields, is_dataclass
 
 import numpy as np
@@ -41,19 +42,33 @@ _DEFERRED_PROTOCOLS = (
 )
 
 
-def is_plain_record_class(cls: type) -> bool:
-  """True if ``cls`` is an ordinary user-defined Python class that can be
-  lowered structurally as a compile-time value record without ``@par.record``.
+_PLAIN_RECORD_CACHE: dict[int, tuple[weakref.ref, bool]] = {}
+_RECORD_INFO_CACHE: dict[int, tuple[weakref.ref, tuple]] = {}
 
-  Explicitly decorated ``@par.record`` / ``par.nn.Module`` classes and
-  ``types.SimpleNamespace`` always return ``True``. Built-in types, static C
-  types, C-extension heap types, stdlib classes, classes with custom
-  ``__new__`` / ``__getattr__`` / ``__getattribute__`` / ``__setattr__``,
-  exceptions, enums, framework objects, and classes implementing array/Arrow
-  staging protocols return ``False``.
-  """
-  if not isinstance(cls, type) or cls is object:
-    return False
+
+def _cache_set(cache: dict, cls: type, value) -> None:
+  cid = id(cls)
+
+  def _cleanup(ref, _cid=cid, _cache=cache):
+    cur = _cache.get(_cid)
+    if cur is not None and cur[0] is ref:
+      _cache.pop(_cid, None)
+
+  try:
+    ref = weakref.ref(cls, _cleanup)
+  except TypeError:
+    return
+  cache[cid] = (ref, value)
+
+
+def invalidate_record_cache(cls: type) -> None:
+  """Drop cached record-classification metadata for ``cls``."""
+  cid = id(cls)
+  _PLAIN_RECORD_CACHE.pop(cid, None)
+  _RECORD_INFO_CACHE.pop(cid, None)
+
+
+def _compute_is_plain_record_class(cls: type) -> bool:
   if cls is pytypes.SimpleNamespace or getattr(cls, "__parakeet_record__", False):
     return True
   if issubclass(cls, (BaseException, enum.Enum, pytypes.ModuleType)):
@@ -77,6 +92,27 @@ def is_plain_record_class(cls: type) -> bool:
     if inspect.getattr_static(cls, proto, None) is not None:
       return False
   return True
+
+
+def is_plain_record_class(cls: type) -> bool:
+  """True if ``cls`` is an ordinary user-defined Python class that can be
+  lowered structurally as a compile-time value record without ``@par.record``.
+
+  Explicitly decorated ``@par.record`` / ``par.nn.Module`` classes and
+  ``types.SimpleNamespace`` always return ``True``. Built-in types, static C
+  types, C-extension heap types, stdlib classes, classes with custom
+  ``__new__`` / ``__getattr__`` / ``__getattribute__`` / ``__setattr__``,
+  exceptions, enums, framework objects, and classes implementing array/Arrow
+  staging protocols return ``False``.
+  """
+  if not isinstance(cls, type) or cls is object:
+    return False
+  entry = _PLAIN_RECORD_CACHE.get(id(cls))
+  if entry is not None and entry[0]() is cls:
+    return entry[1]
+  res = _compute_is_plain_record_class(cls)
+  _cache_set(_PLAIN_RECORD_CACHE, cls, res)
+  return res
 
 
 @dataclass(frozen=True)
@@ -315,55 +351,88 @@ class ComplexScalarRecord:
     return ComplexScalar(re, im, python_complex=self.python_complex, dtype=self.dtype)
 
 
-def record_type(obj):
-  if isinstance(obj, ComplexArray):
-    return ComplexArrayRecord(obj.dtype, obj.rank)
-  if isinstance(obj, ComplexScalar):
-    return ComplexScalarRecord(obj.dtype, python_complex=obj.python_complex)
-  if isinstance(obj, StructuredView):
-    return StructuredRecord(obj.dtype, obj.names, obj.rank)
-  if isinstance(obj, StructuredRow):
-    return StructuredRowRecord(obj.dtype, obj.names)
-  cls = type(obj)
-  if cls is dict and all(type(key) is str for key in obj):
-    return Record(dict, tuple(obj))
-  if isinstance(obj, tuple) and isinstance(names := getattr(cls, "_fields", None), tuple):
-    return Record(cls, names)
-  if (
-    not isinstance(obj, type)
-    and is_dataclass(obj)
-    and (
-      not cls.__module__.startswith("parakeet.")
-      or (cls.__module__ == "parakeet.ragged" and cls.__name__ == "RaggedArray")
-      or (cls.__module__ == "parakeet.index" and cls.__name__ in ("SortedIndex", "FrozenHashTable"))
-      or (cls.__module__ == "parakeet.spatial" and cls.__name__ == "BlockMask")
-      or getattr(cls, "__parakeet_record__", False)
-    )
+def _class_slot_names(cls: type) -> tuple[str, ...]:
+  seen: set[str] = set()
+  out: list[str] = []
+  for base in cls.__mro__:
+    slots = base.__dict__.get("__slots__", ())
+    if isinstance(slots, str):
+      slots = (slots,)
+    cls_prefix = base.__name__.lstrip("_")
+    for s in slots:
+      if s in ("__dict__", "__weakref__"):
+        continue
+      attr_name = f"_{cls_prefix}{s}" if (s.startswith("__") and not s.endswith("__") and cls_prefix) else s
+      if attr_name not in seen:
+        seen.add(attr_name)
+        out.append(attr_name)
+  return tuple(out)
+
+
+def _compute_record_info(cls: type) -> tuple:
+  if issubclass(cls, ComplexArray):
+    return ("complex_array", None)
+  if issubclass(cls, ComplexScalar):
+    return ("complex_scalar", None)
+  if issubclass(cls, StructuredView):
+    return ("structured_view", None)
+  if issubclass(cls, StructuredRow):
+    return ("structured_row", None)
+  if issubclass(cls, type):
+    return ("none", None)
+  if issubclass(cls, tuple) and isinstance(names := getattr(cls, "_fields", None), tuple):
+    return ("static", Record(cls, names))
+  if is_dataclass(cls) and (
+    not cls.__module__.startswith("parakeet.")
+    or (cls.__module__ == "parakeet.ragged" and cls.__name__ == "RaggedArray")
+    or (cls.__module__ == "parakeet.index" and cls.__name__ in ("SortedIndex", "FrozenHashTable"))
+    or (cls.__module__ == "parakeet.spatial" and cls.__name__ == "BlockMask")
+    or getattr(cls, "__parakeet_record__", False)
   ):
-    return Record(cls, tuple(f.name for f in fields(obj)))
-  if not isinstance(obj, type) and is_plain_record_class(cls):
-    names: list[str] = []
+    return ("static", Record(cls, tuple(f.name for f in fields(cls))))
+  if is_plain_record_class(cls):
+    return ("plain", _class_slot_names(cls))
+  return ("none", None)
+
+
+def record_type(obj):
+  cls = type(obj)
+  if cls is dict:
+    return Record(dict, tuple(obj)) if all(type(key) is str for key in obj) else None
+  entry = _RECORD_INFO_CACHE.get(id(cls))
+  if entry is not None and entry[0]() is cls:
+    kind, data = entry[1]
+  else:
+    info = _compute_record_info(cls)
+    _cache_set(_RECORD_INFO_CACHE, cls, info)
+    kind, data = info
+  if kind == "none":
+    return None
+  if kind == "static":
+    return data
+  if kind == "plain":
     try:
       inst_dict = object.__getattribute__(obj, "__dict__")
     except AttributeError:
       inst_dict = None
-    if isinstance(inst_dict, dict):
-      names.extend(inst_dict.keys())
-    for base in cls.__mro__:
-      slots = base.__dict__.get("__slots__", ())
-      if isinstance(slots, str):
-        slots = (slots,)
-      cls_prefix = base.__name__.lstrip("_")
-      for s in slots:
-        if s in ("__dict__", "__weakref__"):
-          continue
-        attr_name = f"_{cls_prefix}{s}" if (s.startswith("__") and not s.endswith("__") and cls_prefix) else s
-        if attr_name in names:
-          continue
-        try:
-          object.__getattribute__(obj, attr_name)
-        except AttributeError:
-          continue
-        names.append(attr_name)
+    if not data:
+      return Record(cls, tuple(sorted(inst_dict))) if isinstance(inst_dict, dict) else Record(cls, ())
+    names: list[str] = list(inst_dict.keys()) if isinstance(inst_dict, dict) else []
+    for attr_name in data:
+      if attr_name in names:
+        continue
+      try:
+        object.__getattribute__(obj, attr_name)
+      except AttributeError:
+        continue
+      names.append(attr_name)
     return Record(cls, tuple(sorted(names)))
+  if kind == "complex_array":
+    return ComplexArrayRecord(obj.dtype, obj.rank)
+  if kind == "complex_scalar":
+    return ComplexScalarRecord(obj.dtype, python_complex=obj.python_complex)
+  if kind == "structured_view":
+    return StructuredRecord(obj.dtype, obj.names, obj.rank)
+  if kind == "structured_row":
+    return StructuredRowRecord(obj.dtype, obj.names)
   return None

@@ -1974,11 +1974,120 @@ assert len(lt_calls) == 0 and len(launches) == 1
 run_once(0, 2)
 assert len(lt_calls) == 0 and len(launches) == 1
 
+# 4. float32_exact (dense_gemm = 4): itemsize MUST be 4 bytes and storage=4 passed to pk_lt_gemm_cb!
+kd.dense_gemm = 4
+host_a4 = (ctypes.c_uint8 * (M * K * 4))()
+host_b4 = (ctypes.c_uint8 * (N * K * 4))()
+host_bias4 = (ctypes.c_uint8 * ((N + 16) * 4))()
+host_c4 = (ctypes.c_uint8 * (M * N * 4))()
+ba4 = Buf(ctypes.addressof(host_a4), len(host_a4), 1, 0)
+bb4 = Buf(ctypes.addressof(host_b4), len(host_b4), 1, 0)
+bbias4 = Buf(ctypes.addressof(host_bias4), len(host_bias4), 1, 0)
+bc4 = Buf(ctypes.addressof(host_c4), len(host_c4), 1, 0)
+
+def run_once_f32_exact(boff, bstride):
+  launches.clear()
+  lt_calls.clear()
+  lib.pk_cu_begin_call(0x5000, 80, ctypes.cast(cb_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_a4), 0x10000000, len(host_a4), 0, 0)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_b4), 0x20000000, len(host_b4), 1, 0)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_bias4), 0x30000000, len(host_bias4), 2, 0)
+  lib.pk_cu_add_pinned(ctypes.addressof(host_c4), 0x40000000, len(host_c4), 3, 0)
+  ctx = Ctx(ctypes.addressof(ba4), ctypes.addressof(bb4), ctypes.addressof(bbias4), ctypes.addressof(bc4), boff, bstride)
+  assert dispatch(0, ctypes.addressof(ctx), M * N, 1) == 0
+  out_dirty = (ctypes.c_int32 * 4)()
+  out_inval = (ctypes.c_int32 * 4)()
+  out_stats = (ctypes.c_int64 * 7)()
+  out_err_n = ctypes.c_int32(0)
+  out_err_k = (ctypes.c_int32 * 16)()
+  lib.pk_cu_end_call(out_dirty, out_inval, 4, out_stats, ctypes.byref(out_err_n), out_err_k)
+
+# boff=4 elements * 4 bytes = +16 bytes (16-byte aligned!) -> hits pk_lt_gemm_cb with storage=4!
+run_once_f32_exact(4, 1)
+assert len(lt_calls) == 1 and len(launches) == 0
+assert lt_calls[0] == (N, M, K, 1, 0, 4, 1, 0x30000000 + 16)
+
+# boff=1 element * 4 bytes = +4 bytes (unaligned!) -> falls back to exact CUDA kernel launch!
+run_once_f32_exact(1, 1)
+assert len(lt_calls) == 0 and len(launches) == 1
+
 print("lt-bias-dispatch-ok")
 """
   )
   proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
   assert proc.returncode == 0 and "lt-bias-dispatch-ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the CUDA simulator requires a POSIX C++ toolchain")
+def test_dense_gemm_fp32_exact_vs_tf32(tmp_path):
+  """Verify Float32 GEMM+bias selects float32_exact (dense_gemm=4, CUBLAS_COMPUTE_32F) when tensor_cores=False
+  and float32 (dense_gemm=1, CUBLAS_COMPUTE_32F_FAST_TF32) when tensor_cores=True."""
+  from pathlib import Path
+
+  # 1. Verify cublas_lt.c handles storage=4 with 4-byte itemsize, CUDA_R_32F, and exact CUBLAS_COMPUTE_32F
+  lt_src = (Path(__file__).resolve().parents[1] / "parakeet" / "backends" / "cublas_lt.c").read_text()
+  assert "(p->shape.storage == 1 || p->shape.storage == 4) ? sizeof(float) : sizeof(uint16_t)" in lt_src
+  assert "(shape.storage == 1 || shape.storage == 4) ? CUDA_R_32F" in lt_src
+  assert "shape.storage == 1 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F" in lt_src
+
+  # 2. Verify end-to-end CUDA planner + _build_native_descs for tensor_cores=False vs tensor_cores=True
+  script = tmp_path / "check_fp32_exact_vs_tf32.py"
+  script.write_text(
+    """
+import numpy as np
+import parakeet as par
+from parakeet.backends.cuda import _build_native_descs
+
+@par.jit(backend="cuda")
+def linear_bias(x, w, b):
+  return x @ w.T + b
+
+def get_meta_and_desc(spec):
+  metas = [k.device.extra["tiled"] for k in spec.module.kernels if k.device and k.device.extra.get("tiled")]
+  assert len(metas) == 1, metas
+  # Populate dummy compiled handles so _build_native_descs populates the descriptor table.
+  class _FakeFn:
+    ptr = 0x1000
+  for k in spec.module.kernels:
+    if k.device is not None and k.device.compiled is None:
+      k.device.compiled = _FakeFn()
+      for v in k.device.extra.get("tiled", {}).get("variants", ()):
+        if v.get("compiled") is None:
+          v["compiled"] = _FakeFn()
+  descs, n = _build_native_descs(spec)
+  assert n == 1
+  return metas[0], descs[0]
+
+x = np.ones((32, 64), dtype=np.float32)
+w = np.ones((48, 64), dtype=np.float32)
+b = np.ones((48,), dtype=np.float32)
+
+with par.options(device_threshold=1, blas=False, tensor_cores=False):
+  m_exact, d_exact = get_meta_and_desc(linear_bias.specialize(x, w, b))
+  assert m_exact.get("gemm_storage") == "float32_exact", m_exact
+  assert d_exact.dense_gemm == 4, d_exact.dense_gemm
+  assert d_exact.gemm_has_bias == 1
+
+with par.options(device_threshold=1, blas=False, tensor_cores=True):
+  m_tf32, d_tf32 = get_meta_and_desc(linear_bias.specialize(x, w, b))
+  assert m_tf32.get("gemm_storage") == "float32", m_tf32
+  assert d_tf32.dense_gemm == 1, d_tf32.dense_gemm
+  assert d_tf32.gemm_has_bias == 1
+
+xh = np.ones((32, 64), dtype=np.float16)
+wh = np.ones((48, 64), dtype=np.float16)
+bh = np.ones((48,), dtype=np.float16)
+with par.options(device_threshold=1, blas=False, tensor_cores=False):
+  m_f16, d_f16 = get_meta_and_desc(linear_bias.specialize(xh, wh, bh))
+  assert m_f16.get("gemm_storage") == "float16", m_f16
+  assert d_f16.dense_gemm == 2, d_f16.dense_gemm
+
+print("fp32-exact-vs-tf32-ok")
+"""
+  )
+  env = dict(os.environ, PARAKEET_CUDA_SIMULATE="1")
+  proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+  assert proc.returncode == 0 and "fp32-exact-vs-tf32-ok" in proc.stdout, proc.stdout + proc.stderr
 
 
 @pytest.mark.skipif(os.name != "posix", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")

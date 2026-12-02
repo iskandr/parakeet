@@ -23,14 +23,31 @@ class TorchCudaBuffer(CudaDLPackBuffer):
   __parakeet_torch_cuda__ = True
 
 
+_TORCH = None
+_TORCH_STRIDED = None
+_TORCH_BFLOAT16 = None
+_TORCH_UINT16 = None
+_TORCH_IS_GRAD_ENABLED = None
+_TORCH_FROM_DLPACK = None
+_TORCH_FROM_NUMPY = None
 _TORCH_DTYPE_TO_NP = None
+_BF16_NP_DTYPE = None
+_CUDA_DEVICE_CLS = None
 
 
-def _torch_to_np_dtype(dtype):
-  global _TORCH_DTYPE_TO_NP
-  if _TORCH_DTYPE_TO_NP is None:
+def _ensure_torch():
+  global _TORCH, _TORCH_STRIDED, _TORCH_BFLOAT16, _TORCH_UINT16
+  global _TORCH_IS_GRAD_ENABLED, _TORCH_FROM_DLPACK, _TORCH_FROM_NUMPY, _TORCH_DTYPE_TO_NP
+  if _TORCH is None:
     import torch
 
+    _TORCH = torch
+    _TORCH_STRIDED = torch.strided
+    _TORCH_BFLOAT16 = torch.bfloat16
+    _TORCH_UINT16 = torch.uint16
+    _TORCH_IS_GRAD_ENABLED = torch.is_grad_enabled
+    _TORCH_FROM_DLPACK = torch.utils.dlpack.from_dlpack
+    _TORCH_FROM_NUMPY = torch.from_numpy
     _TORCH_DTYPE_TO_NP = {
       torch.float16: np.dtype(np.float16),
       torch.float32: np.dtype(np.float32),
@@ -42,69 +59,91 @@ def _torch_to_np_dtype(dtype):
       torch.uint8: np.dtype(np.uint8),
       torch.bool: np.dtype(np.bool_),
     }
+  return _TORCH
+
+
+def _torch_to_np_dtype(dtype):
+  if _TORCH_DTYPE_TO_NP is None:
+    _ensure_torch()
   return _TORCH_DTYPE_TO_NP.get(dtype)
 
 
 def from_torch(value):
   """Borrow a dense tensor directly via NumPy (CPU) or ``data_ptr()`` (CUDA)."""
-  import torch
+  global _BF16_NP_DTYPE, _CUDA_DEVICE_CLS
+  if _TORCH is None:
+    _ensure_torch()
 
-  if value.layout != torch.strided or value.is_quantized or value.is_conj() or value.is_neg():
+  if value.layout != _TORCH_STRIDED or value.is_quantized or value.is_conj() or value.is_neg():
     raise UnsupportedError("Parakeet requires a strided tensor with resolved conjugate and negative bits")
-  if value.requires_grad and torch.is_grad_enabled():
+  req_grad = value.requires_grad
+  if req_grad and _TORCH_IS_GRAD_ENABLED():
     raise UnsupportedError("direct jit calls require detached parameters or torch.no_grad()")
-  if value.dtype == torch.bfloat16:
-    import ml_dtypes
+  dt = value.dtype
+  np_dtype = _TORCH_DTYPE_TO_NP.get(dt)
+  if np_dtype is None:
+    if dt == _TORCH_BFLOAT16:
+      if _BF16_NP_DTYPE is None:
+        import ml_dtypes
 
-    np_dtype = np.dtype(ml_dtypes.bfloat16)
-  else:
-    np_dtype = _torch_to_np_dtype(value.dtype)
-    if np_dtype is None:
-      raise UnsupportedError(f"unsupported native tensor dtype {value.dtype}")
-  value = value.detach()
-  if value.device.type == "cpu":
-    if value.dtype == torch.bfloat16:
-      array = value.view(torch.uint16).numpy().view(np_dtype)
+        _BF16_NP_DTYPE = np.dtype(ml_dtypes.bfloat16)
+      np_dtype = _BF16_NP_DTYPE
+    else:
+      raise UnsupportedError(f"unsupported native tensor dtype {dt}")
+  if req_grad:
+    value = value.detach()
+  dev = value.device
+  dev_type = dev.type
+  if dev_type == "cpu":
+    if dt == _TORCH_BFLOAT16:
+      array = value.view(_TORCH_UINT16).numpy().view(np_dtype)
     else:
       array = value.numpy()
     return Tensor(array)
-  if value.device.type != "cuda":
-    raise UnsupportedError(f"unsupported tensor device {value.device.type!r}")
-  from .backends.cuda import CudaDevice
+  if dev_type != "cuda":
+    raise UnsupportedError(f"unsupported tensor device {dev_type!r}")
+  cuda_cls = _CUDA_DEVICE_CLS
+  if cuda_cls is None:
+    from .backends.cuda import CudaDevice
+
+    cuda_cls = _CUDA_DEVICE_CLS = CudaDevice
 
   itemsize = np_dtype.itemsize
-  strides = tuple(int(s) * itemsize for s in value.stride())
+  strides = tuple(s * itemsize for s in value.stride())
   return Tensor(
     TorchCudaBuffer.borrow_ptr(
       int(value.data_ptr()),
-      tuple(int(d) for d in value.shape),
+      tuple(value.shape),
       strides,
       np_dtype,
-      CudaDevice.get(),
+      cuda_cls.get(),
       owner=value,
-      device_id=value.device.index,
+      device_id=dev.index,
     )
   )
 
 
 def to_torch(value):
-  import torch
+  if _TORCH is None:
+    _ensure_torch()
 
   if isinstance(value, Tensor):
     value = value.values
   if isinstance(value, DeviceArray):
-    if value.dtype.name == "bfloat16":
+    dt = value.dtype
+    if dt.kind == "V" and dt.name == "bfloat16":
       import cupy as cp
 
       bits = cp.ndarray(value.shape, dtype=cp.uint16, memptr=value.ensure_device().data, strides=value.strides)
-      return torch.utils.dlpack.from_dlpack(bits).view(torch.bfloat16)
-    return torch.utils.dlpack.from_dlpack(value)
-  arr = np.asarray(value)
+      return _TORCH_FROM_DLPACK(bits).view(_TORCH_BFLOAT16)
+    return _TORCH_FROM_DLPACK(value)
+  arr = value if type(value) is np.ndarray else np.asarray(value)
   if not arr.flags.writeable or any(s < 0 for s in arr.strides):
     raise UnsupportedError("PyTorch output requires writable storage and non-negative strides")
-  if arr.dtype.name == "bfloat16":
-    return torch.from_numpy(arr.view(np.uint16)).view(torch.bfloat16)
-  return torch.from_numpy(arr)
+  dt = arr.dtype
+  if dt.kind == "V" and dt.name == "bfloat16":
+    return _TORCH_FROM_NUMPY(arr.view(np.uint16)).view(_TORCH_BFLOAT16)
+  return _TORCH_FROM_NUMPY(arr)
 
 
 _STREAM_CACHE: dict[int, Any] = {}
@@ -1572,14 +1611,14 @@ def torch_op(fn):
     return split, passed
 
   def _run_nograd(inputs):
-    device = inputs[0].device
-    amp = torch.is_autocast_enabled(device.type)
-    primals = tuple(x.float() if amp and x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs)
-    backend = "cuda" if device.type == "cuda" else "multicore"
-    with torch_stream() if device.type == "cuda" else nullcontext():
+    dev_type = inputs[0].device.type
+    amp = torch.is_autocast_enabled(dev_type)
+    primals = tuple(x.float() if x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs) if amp else inputs
+    backend = "cuda" if dev_type == "cuda" else "multicore"
+    with torch_stream() if dev_type == "cuda" else nullcontext():
       arrays = tuple(from_torch(x).values for x in primals)
       spec, leaves, _ = forward._prepare(arrays, {}, backend)
-      if any(entry[-1].writes for entry in spec.plan if entry[0] != "s"):
+      if spec._has_writes:
         raise UnsupportedError("torch_op requires a function with read-only inputs")
       result = spec.run(leaves)
       if isinstance(result, tuple):
@@ -1589,12 +1628,12 @@ def torch_op(fn):
   class Operation(torch.autograd.Function):
     @staticmethod
     def forward(ctx, *inputs):
-      device = inputs[0].device
-      amp = torch.is_autocast_enabled(device.type)
-      primals = tuple(x.float() if amp and x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs)
-      ctx.backend = "cuda" if device.type == "cuda" else "multicore"
-      with torch_stream() if device.type == "cuda" else nullcontext():
-        arrays = tuple(from_torch(x.detach()).values for x in primals)
+      dev_type = inputs[0].device.type
+      amp = torch.is_autocast_enabled(dev_type)
+      primals = tuple(x.float() if x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs) if amp else inputs
+      ctx.backend = "cuda" if dev_type == "cuda" else "multicore"
+      with torch_stream() if dev_type == "cuda" else nullcontext():
+        arrays = tuple(from_torch(x.detach() if x.requires_grad else x).values for x in primals)
         split, passed = _lookup_split(arrays, ctx.backend)
         if split is not None:
           raw_out, saved_bufs, saved_scalars = split.fwd_spec.run(passed)
@@ -1613,7 +1652,7 @@ def torch_op(fn):
         ctx.split = None
         ctx.save_for_backward(*primals)
         spec, leaves, _ = forward._prepare(arrays, {}, ctx.backend)
-        if any(entry[-1].writes for entry in spec.plan if entry[0] != "s"):
+        if spec._has_writes:
           raise UnsupportedError("torch_op requires a function with read-only inputs")
         result = spec.run(leaves)
         ctx.multiple = isinstance(result, tuple)
@@ -1655,13 +1694,26 @@ def torch_op(fn):
         grads = pullback(arrays, cts if ctx.multiple else cts[0], _backend=ctx.backend)
         return tuple(to_torch(g) if need else None for g, need in zip(grads, ctx.needs_input_grad))
 
+  tensor_cls = torch.Tensor
+  is_grad = torch.is_grad_enabled
+
   @wraps(primal)
   def apply(*inputs):
-    if not inputs or any(not isinstance(x, torch.Tensor) for x in inputs):
+    if not inputs:
       raise TypeError("torch_op expects positional tensor inputs")
-    if any(x.device != inputs[0].device for x in inputs):
-      raise ValueError("torch_op inputs must be on the same device")
-    if not torch.is_grad_enabled() or not any(x.requires_grad for x in inputs):
+    first = inputs[0]
+    if not isinstance(first, tensor_cls):
+      raise TypeError("torch_op expects positional tensor inputs")
+    dev0 = first.device
+    needs_grad = first.requires_grad
+    for x in inputs[1:]:
+      if not isinstance(x, tensor_cls):
+        raise TypeError("torch_op expects positional tensor inputs")
+      if x.device != dev0:
+        raise ValueError("torch_op inputs must be on the same device")
+      if x.requires_grad:
+        needs_grad = True
+    if not needs_grad or not is_grad():
       return _run_nograd(inputs)
     return Operation.apply(*inputs)
 
