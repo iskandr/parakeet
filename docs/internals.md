@@ -1,8 +1,19 @@
-# Compiler architecture
+# Compiler pipeline
 
-Parakeet compiles a decorated Python function through a linear sequence of
-stages: **specialization**, **elaboration**, **algebraic middle-end passes**,
-**loop lowering**, and **multi-target codegen**.
+This page traces the end-to-end compilation pipeline — from call-time
+specialization and staged elaboration through repeated-block outlining,
+`AlgebraicGraph` optimization, loop lowering, VRAM budget streaming, and
+multi-target C, Apple Metal, and NVIDIA CUDA code generation.
+
+```mermaid
+flowchart LR
+  A["1. Specialization\n(types, layout, shape buckets)"] --> B["2. Elaboration & AD\n(staged AST -> Index* IR)"]
+  B --> C["3. Repeated-Block Outlining\n(CallSub: O(1) in depth L)"]
+  C --> D["4. AlgebraicGraph & Rewrites\n(property inference, GVE, pushdown)"]
+  D --> E["5. Fusion & Monoidal Tiling\n(vertical/sibling, Flash, CCE, SSD)"]
+  E --> F["6. Schedule, Lowering & Hull\n(IndexTile -> ParLoop, target hull)"]
+  F --> G["7. VRAM Streaming & Codegen\n(vram_budget_bytes -> C / Metal / CUDA / PTX / Graph DAG)"]
+```
 
 <figure markdown="span">
   ![Parakeet compiler pipeline from Python source through operator algebra and loop IR to C, CUDA, and Metal](assets/diag-pipeline.svg)
@@ -11,174 +22,120 @@ stages: **specialization**, **elaboration**, **algebraic middle-end passes**,
 
 <figure markdown="span">
   ![Worked graphical abstract: exact 1-NN from broadcasted Python through two-tier specialization, semantic operator IR, algebraic fusion and online monoid tiling to a single-pass CUDA kernel](assets/parakeet-compiler-pipeline.svg)
-  <figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier type/layout/shape cache key, semantic operator IR, producer-consumer fusion + online monoid tiling + decoupled <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
+  <figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier specialization key, semantic operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
 </figure>
 
-## 1. Specialization
+---
 
-Calling a `@par.jit` function classifies its arguments (array dtype, rank,
-`LayoutKey` lattice (`Packed(order)`, `UnitAxis(axis)`, or `Strided`), scalar
-types, container structure, and callable identity) into a **type key**. Each
-distinct key compiles to one cached native specialization.
-Globals and closed-over variables are classified the same way on every call and
-passed as hidden arguments so compiled code never reads stale values.
+## 1. Specialization {#1-specialization}
 
-When a tiled or GPU kernel queries shape divisibility or bucket bounds (for
-example, aligned 16-byte vector loads or tile multiples), Parakeet guards only
-those queried dimensions via a finite power-of-2 lattice (`DimInfo(lo, hi, align)`),
-so aligned sizes like `128, 256, 512, 1024, 4096` share one fast-path binary.
+Calling `@par.jit` classifies arguments — array dtype, rank, `LayoutKey`
+(`Packed`, `UnitAxis`, `Strided`), scalar types, container schemas, and callable
+identities — into a **type key**. Globals and closures are classified on every
+call and passed as hidden arguments. When a tiled/GPU schedule queries
+alignment or bucket bounds, Parakeet guards only queried dimensions via a finite
+power-of-2 lattice (`DimInfo(lo, hi, align)`) so aligned sizes share one
+branchless binary.
 
-## 2. Elaboration
+## 2. Elaboration & autodiff {#2-elaboration}
 
-The frontend (`parakeet/frontend/`) is a **staged interpreter** that walks the
-Python AST with compile-time values and emits IR only for runtime work:
+The frontend (`parakeet/frontend/`) is a **staged interpreter** walking the
+Python AST with compile-time values:
 
-* **Scalars** become typed SSA expressions.
-* **Compile-time structures** (tuples, `NamedTuple`s, fixed-key dicts,
-  `@dataclass`es, slices, functions, dtypes) dissolve completely; helper calls
-  inline with zero Python frame or object overhead.
-* **Arrays** are either *concrete* (buffer pointer, offset, shape, strides, so
-  views are pure integer arithmetic) or *delayed* (an index-to-value function
-  that fuses into its consumer before any middle-end pass runs).
+* **Compile-time structures** (tuples, classes, `@dataclass`, `par.nn.Module`,
+  fixed-key dicts, `DataFrame`s, closures, helper calls) dissolve completely.
+* **Arrays** are either *concrete* (buffer pointer, offset, shape, strides) or
+  *delayed* (index-to-value closures that fuse on construction).
+* **Automatic restarts** handle loop type widening, eager materialization of
+  multi-use or aliased delayed arrays (batched to minimize restart count), and
+  on-demand value specialization (`axis=`, `keepdims=`, size-1 axes).
+* **Autodiff (`autodiff.py`, `jvp.py`, `algebraic_vjp.py`, `wavefront_ad.py`)**
+  runs during elaboration and emits adjoints as ordinary `Index*` operators,
+  applying [algebraic rematerialization](algebra.md#algebraic-rematerialization)
+  before any middle-end pass runs.
 
-Three events trigger an automatic elaboration restart with refined information:
+## 3. Repeated-block outlining (`CallSub`) {#3-block-outlining}
 
-1. **Loop type promotion:** a loop-carried variable widens (`x = 0` then
-   `x += 0.5` restarts with `x: float64`).
-2. **Eager materialization:** an expensive delayed array is read more than once,
-   read inside a loop, or invalidated by an aliasing store.
-3. **Value specialization:** a compile-time parameter (`axis=`, `keepdims=`,
-   tuple length, or size-1 broadcast axis) is needed from a function argument.
+Deep models (`L`-layer Transformers, ResNets, stacked MLPs) elaborate to `L`
+structurally identical forward blocks and `L` identical reverse-mode VJP blocks.
+Before the middle-end passes run, `outline_repeated_blocks`
+(`parakeet/transforms/outline.py`) fingerprints contiguous top-level slices,
+verifies live-in / live-out buffer safety, and outlines each equivalence class
+into a single sub-function invoked via `CallSub`. Each unique sub-function is
+optimized and lowered once, making compile time and IR size **$O(1)$ in model
+depth `L`**.
 
-**Automatic differentiation** (`autodiff.py`, `jvp.py`, `algebraic_vjp.py`)
-runs during elaboration: forward mode propagates symbolic tangents alongside
-primals, while reverse mode records operators on an algebraic tape, applies
-[algebraic rematerialization](algebra.md#algebraic-rematerialization),
-and emits adjoint operators back into the same pipeline.
+## 4. Middle-end passes {#3-middle-end-passes}
 
-## 3. Middle-end passes
-
-`parakeet/transforms/pipeline.py` runs its middle-end passes over the
-[coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
-(inspect the live list via `parakeet.transforms.pipeline.names()`). When
-`config.verify` is enabled, `parakeet.verify` checks types, scoping, and buffer
-ownership after every pass; individual passes can be disabled via
-`config.skip_transforms`. Inspect which passes fired on your function with
-[`par.show_rewrite`](primitives.md#inspecting-your-own-functions).
+`parakeet/transforms/pipeline.py` runs demand-driven passes gated by a single
+`IRFeatures` scan (skipping passes whose required IR nodes are absent). Inspect
+the live pass order via `parakeet.transforms.pipeline.names()` and disable
+individual passes via `config.skip_transforms`. When `config.verify` is enabled,
+`par.verify` checks types, scoping, and buffer ownership after every pass.
 
 | Phase | Pass | Module | Responsibility |
 |---|---|---|---|
+| **Outlining** | `block outlining` | `outline.py` | Outline repeated homogeneous layer blocks into `CallSub` sub-functions |
 | **Canonicalization & lifting** | `loop lift` | `loop_lift.py` | Lift eligible sequential loops into map, scatter, and reduction operators |
-| | `dead code` | `simplify.py` | Drop pure unused operators and allocations to a fixed point |
-| | `normalize` | `normalize.py` | Squeeze unit `keepdims` map axes and hoist row-invariant inner reductions |
+| | `dead code` | `simplify.py` | Eliminate unused pure operators and allocations to a fixed point |
+| | `normalize` | `normalize.py` | Squeeze unit `keepdims` axes and hoist row-invariant reductions |
 | | `pointwise recurrence interchange` | `recurrence.py` | Interchange independent lane maps outside scalar time recurrences |
-| | `index network planning` | `index_network.py` | Choose contraction/elimination order over distributive index networks by shape and payload cost |
-| | `map distribution` / `private workspace tiling` | `map_distribution.py` | Distribute rectangular lane-private maps and bound mutable GPU scratch storage |
-| **Classical fusion** | `vertical fusion` | `fusion.py` | Fuse `Map→Map` (incl. affine views/epilogues), `Scan→Map`, `Map→Reduce/Filter/Scatter`, and flatten nested maps |
-| | `filter fusion` | `fusion.py` | Merge adjacent `IndexFilter`s and fold `Filter→Reduce` into zero-alloc guarded `IndexReduce` |
-| | `sibling fusion` | `fusion.py` | Merge sibling reductions, maps (plus CUDA disjoint-union batching), same-key scatters, and online `logsumexp` |
-| **Algebraic restructuring** | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. latent-attention absorption) |
-| | `monoidal tiling` | `monoid_tile.py` | Tile [rescaled-monoid](algebra.md#rescaled-monoid-tiling) reductions (attention, Split-K, CCE, RBF) with [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning) |
-| | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains (LayerNorm / RMSNorm) into single-pass GPU warp pipelines |
-| | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state `for` loops into parallel chunkwise scans |
-| | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (e.g. 1-NN) |
+| **Algebraic graph & GVE** | `algebraic graph rewrites` | `algebraic_rewrites.py` | Cross-statement contraction-marginal & contraction-scan pushdown, terminal scan elimination, dual-marginal fusion, equal total-reduction dedup |
+| | `index network planning` | `index_network.py` | Generalized Variable Elimination (GVE) over distributive & inferred log-space semirings |
+| | `map distribution` / `private workspace tiling` | `map_distribution.py` | Distribute lane-private maps and bound mutable per-lane GPU scratch |
+| **Classical fusion** | `vertical fusion` | `fusion.py` | Fuse `Map→Map`, `Scan→Map`, `Map→Reduce/Filter/Scatter`, and flatten nested maps |
+| | `filter fusion` | `fusion.py` | Merge adjacent filters and fold `Filter→Reduce` into guarded `IndexReduce` |
+| | `sibling fusion` | `fusion.py` | Merge sibling maps, reductions, same-key scatters, and online `logsumexp` |
+| **Algebraic barrier-breakers** | `contraction reassociation` | `reassociate.py` | Reorder chained bilinear contractions by FLOP cost (incl. MLA absorption) |
+| | `monoidal tiling` | `monoid_tile.py` | Rescaled-monoid tiling (FlashAttention, Cut Cross-Entropy, RBF, CPU BLAS-tiled `monoid_lse`) + affine mask pruning |
+| | `row pipeline fusion` | `fusion.py` | Collapse multi-stage per-row reduction + normalization chains into single-pass GPU warp pipelines |
+| | `chunkwise scan` | `tile_scan.py` | Rewrite affine and bilinear matrix-state loops into parallel chunkwise scans |
+| | `pairwise fold tiling` | `pairwise_fold.py` | Fuse pairwise score producers into ordered CPU/GPU tile-summary folds (1-NN) |
 | **Locality & scheduling** | `projected reduction tiling` | `tiling.py` | Tile projected multi-axis reductions across lanes and neighboring outputs |
 | | `reduction interchange` | `tiling.py` | Hoist strided associative inner reductions outside L1 strips on CPU |
 | | `shared-factor tiling` | `shared_factors.py` | Combine sibling reductions sharing an input factor over a virtual output axis |
 | | `tiling` | `tiling.py` | Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
-| | `schedule` | `schedule.py` | Attach target-specific execution schedules (`OpSchedule`) cleanly decoupled from operator semantics |
+| | `schedule` | `schedule.py` | Attach target-specific `OpSchedule` metadata cleanly decoupled from operator semantics |
 
-After scheduling, **lowering** (`lowering.py`) turns all operator statements
-into scalar `ForRange` loops and the single parallel loop construct, `ParLoop`,
-and `verify_target_hull` (`verify.py`) checks GPU target constraints before code
-generation.
+## 5. Lowered IR & target-hull verification {#lowered-ir}
 
-## 4. Lowered IR (`spec.operators` and `spec.ir`) {#lowered-ir}
-
-Underneath the algebraic passes lies a typed, explicit-offset SSA IR with
-scoped static memory management (buffers free on scope exit; refcounting is
-used only when a buffer escapes).
-
-Inspect both the pre-pass operator IR and post-lowering loop IR on any
-`@par.jit` function:
+Lowering (`lowering.py`) turns all operator statements into scalar `ForRange`
+loops and one parallel loop construct, `ParLoop`, followed by
+`verify_target_hull` (`verify.py`) to reject GPU-incompatible loops before
+codegen. Memory management is statically scoped (buffers free on scope exit;
+refcounting applies only to escaping results).
 
 ```python
-import numpy as np
-import parakeet as par
-
-
-@par.jit
-def rms(x):
-  return np.sqrt(np.mean(x * x))
-
-
 spec = rms.specialize(np.ones(1024, dtype=np.float64))
-print(spec.operators)  # operator IR before middle-end passes
-print(spec.ir)  # lowered loop IR after all passes + lowering
+print(spec.algebra)             # inferred algebraic laws & AlgebraicGraph
+print(spec.footprint.format())  # estimated peak live memory footprint
+print(spec.operators)           # pre-pass Index* operator IR
+print(spec.ir)                  # lowered loop IR after all passes
 ```
 
-Example lowered IR for `rms(x)`:
+Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb)`.
 
-```text
-def rms(x_1: array[float64, 1d]):
-    nchunks_9: int64? = @num_chunks(x_n0_3, True)
-    partials_10 = alloc(float64, nchunks_9)
-    parallel[reduce] for chunk_11, (start_12, stop_13) in chunks(x_n0_3, n=nchunks_9):
-        x_15: float64 = (x_1[(x_off_2 + start_12)] * x_1[(x_off_2 + start_12)])
-        acc_14: float64 = x_15
-        for i_16 in range((start_12 + 1), stop_13, 1):  # simd
-            x_17: float64 = (x_1[(x_off_2 + i_16)] * x_1[(x_off_2 + i_16)])
-            acc_14: float64 = (acc_14 + x_17)
-        partials_10[chunk_11] = acc_14
-    acc_8: float64 = 0.0
-    for i_18 in range(0, nchunks_9, 1):
-        acc_8: float64 = (acc_8 + partials_10[i_18])
-    res_20: float64 = sqrt((acc_8 / float64(x_n0_3)))
-    return res_20
-```
+## 6. VRAM budget streaming & multi-target codegen
 
-To trace every pass that modifies a function, pass a callback to `trace_passes`:
-
-```python
-from parakeet.syntax import ir
-
-prev = None
-
-
-def on_pass(stage, fn):
-  global prev
-  text = ir.fmt_function(fn)
-  if text != prev:
-    print(f"=== {stage} ===\n{text}")
-    prev = text
-
-
-rms.trace_passes(np.ones(1024), _trace=on_pass)
-```
-
-## 5. Backends and calling convention
-
-All targets share one C-family scalar emitter (`backends/cfamily.py`) and one
-set of scalar math helpers (NumPy floor division/modulo, NaN-propagating
-min/max, RNG) so CPU, Metal, and CUDA agree bit-for-bit on integer results.
-
-* **Host C (`backends/c.py`):** outlines each `ParLoop` into a function taking
-  a context struct (alpha-identical bodies deduplicate) and dispatches through a
-  runtime function pointer (thread pool, OpenMP, GCD, or sequential), so one
-  compiled library serves every CPU backend.
-* **GPU kernels (`backends/metal.py`, `cuda.py`, `tiled_gpu.py`, `monoidal_gpu.py`):**
-  eligible `ParLoop`s and [`IndexTile`](primitives.md#tile) plans emit MSL or
-  CUDA kernels. On CUDA, alpha-canonical kernel deduplication collapses
-  structurally identical kernels across repeated layers (such as transformer
-  blocks) into one NVRTC compile. Arrays remain device-resident across
-  consecutive GPU kernels and across calls via
-  [`par.to_device`](backends.md#device-residency-and-data-movement).
-* **Calling convention:** entry points receive flat 64-bit slots (scalars, plus
-  pointer, offset, shape, and strides per array). Newly allocated outputs wrap
-  into NumPy arrays without copying using a finalizer that releases the native
-  buffer; returned input views alias caller memory directly.
+* **VRAM budget streaming (`memory_budget.py`):** estimates peak live input +
+  intermediate bytes via sweep-line analysis (`par.estimate_memory_footprint`).
+  When `config.vram_budget_bytes > 0` is exceeded, algebraically streamable
+  maps, associative reductions, and scans automatically execute in bounded
+  axis-0 chunks.
+* **Shared C-family scalar core (`backends/cfamily.py`):** CPU, Metal, and CUDA
+  share identical scalar math helpers (NumPy floor div/mod, NaN-propagating
+  min/max, counter-based RNG).
+* **Host C (`backends/c.py`):** outlines each `ParLoop` into a context-struct
+  worker (deduplicating alpha-identical bodies) dispatched via function pointer
+  (threads, OpenMP, GCD, or sequential).
+* **Metal & CUDA (`metal.py`, `cuda.py`, `ptx.py`, `cublas_lt.c`, `cuda_rt.py`):**
+  emits MSL (`simdgroup_matrix`) or CUDA (NVRTC, Direct PTX 7.8, `nvcc`),
+  dispatches eligible affine dense/strided-batch contractions to `cublasLt`
+  (`fp16`/`bf16`/FP32), emits inline PTX TF32 WMMA when `tensor_cores=True`,
+  and captures resident calls into **Concurrent CUDA Graph DAGs** scheduled via
+  buffer-level RAW/WAR/WAW hazard analysis.
 
 ---
 
-**Next:** [Index-space IR & tiling](primitives.md) introduces the
-coordinate-driven `Index*` operators that flow through this pipeline.
+**Next:** [Index-space IR & tiling](primitives.md) catalogs the core `Index*`
+and `CallSub` IR nodes.

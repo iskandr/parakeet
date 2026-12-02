@@ -1,170 +1,74 @@
 # Rewrite rules catalog
 
-This reference maps each algebraic rewrite to its compiler pass. See
-[Algebraic optimization](algebra.md) for the conceptual walkthrough and
-[why passes run in phase order](algebra.md#pass-order), and
-[Design, boundaries, and history](philosophy.md#origins-and-research-lineage)
-for Parakeet's background.
+A scannable reference of every rewrite pass in
+`parakeet/transforms/pipeline.py`, its triggering pattern, and the soundness
+guards that keep transformations semantics-preserving. Inspect which rewrites
+fired on any function with `par.show_rewrite(fn, *args).summary()`.
 
 ---
 
-## Where rewrites run
+## Outlining & canonicalization
 
-1. **During [elaboration](internals.md#2-elaboration):** array expressions stay
-   *delayed* (lazy index-to-value expressions without a materialized buffer),
-   so simple producer-consumer chains fuse on construction.
-2. **In the middle end:** the passes in `parakeet.transforms.pipeline.PASSES`
-   rewrite the emitted [coordinate-driven operator IR](primitives.md#what-the-index-prefix-means)
-   (`IndexMap`, `IndexReduce`, `IndexScan`, `IndexFilter`, `IndexExpand`,
-   `IndexScatter`, `IndexWavefront`) before loop lowering. Inspect what fired
-   on any function with
-   [`par.show_rewrite(fn, *args).summary()`](primitives.md#inspecting-your-own-functions).
+| Pass | Triggering pattern | Transformation | Soundness guards |
+|---|---|---|---|
+| **Repeated-block outlining** (`outline.py`) | ≥2 structurally identical contiguous top-level slices (e.g. stacked Transformer blocks & VJP slices) | Extracts one shared sub-function invoked via `CallSub` ($O(1)$ IR & compile time in depth) | No control-flow escapes (`Break`/`Continue`), no external `Incref`/`Release`, transitive alias closure on escaping buffers, no nested-only var escaping slice |
+| **Loop lift** (`loop_lift.py`) | Canonical `for` loops computing elementwise writes, reductions, or `out[idx[i]] += v` scatters | Lifts to `IndexMap`, `IndexReduce`, or `IndexScatter` | Proves loop-independent bounds, pure RHS, no cross-iteration aliasing on output buffer |
+| **Normalize** (`normalize.py`) | Size-1 `keepdims` map axes; row-invariant inner reductions inside outer maps | Squeezes unit axes and hoists invariant reductions outside the inner axis | Preserves broadcast/empty-axis checks and purity |
+| **Pointwise recurrence interchange** (`recurrence.py`) | Time `for` loop repeatedly mapping over a 1D domain where each lane reads only its own index | Moves time loop inside one parallel `IndexMap` (state stays in lane registers) | Rejects neighbor reads, unproved shape changes, and aliasing writes |
 
 ---
 
-## Fusion rules {#fusion}
+## Algebraic graph & contraction planning
 
-See [Algebraic optimization: Stage 1 fusion](algebra.md#stage-1-classical-fusion-eliminating-temporaries)
-for the memory-pass diagram.
-
-### Pointwise recurrence interchange
-
-When a time loop repeatedly maps over the same one-dimensional domain and
-every loop-carried value is read at its own lane, Parakeet can run the time
-loop inside a parallel map. Each lane loads its initial state through the
-original input view and writes its final state once. Coupled states, such as
-the three coordinates of a vectorized Runge–Kutta step, update together.
-The compiler checks the first and subsequent layouts separately. Neighbor
-reads and unproved shape changes retain the source loop.
-
-### Ordering distributive reductions
-
-For a pure map of reductions, the compiler identifies which free and reduced
-indices each factor reads. A partial result keeps an index only while another
-factor or the final output needs it. For example, in
-`any(A[i,j] & B[j,k] & C[k])`, the compiler can reduce `B[j,k] & C[k]` over
-`k` once per `j`, then combine the result with each row of `A`. This rule also
-covers sum-product expressions with computed factors, integer min-max and
-max-min folds, and chains of singly consumed matrix products.
-
-The planner minimizes scalar iteration count and breaks ties by intermediate
-size. It searches all binary partitions through eight commuting factors and
-uses ordered interval dynamic programming for longer products and BLAS calls.
-Networks above 32 factors retain their original schedule. A specialization
-can serve other shapes that choose the same order. Empty dimensions retain
-the source schedule. The pass preserves shape checks and shared results.
-Disable it with `skip_transforms=("index network planning",)`.
-
-### Distributing a rectangular map
-
-An independent map can contain several operations on a private array of length
-`K`. For a lane `i`, the compiler expresses element `j` at the flat index
-`i * K + j` and exposes each producer and consumer as a separate map. A scalar
-reduction result that crosses between maps needs one element per lane. Fusion
-can then consume the intermediate arrays and choose a streaming tile.
-
-The GPU pass requires a lane-invariant allocation size and preserves zero-trip
-shape checks. It commits the transformation when fusion removes the expanded
-arrays or proves the surviving ones have the same element count as an output.
-The same rule applies to comprehensions and nested `par.map` calls after
-lowering to the operator IR.
-
-### Producer-consumer (vertical) fusion
-
-| Before (separate passes) | After (1 pass, 0 temporaries) | Example |
-|---|---|---|
-| `Map(g, Map(f, X))` | `Map(g ∘ f, X)` (with affine inversion for transpose/slices) | `np.tanh(x * a) + b` |
-| `Reduce(g, +, Map(f, X))` | `Reduce(g ∘ f, +, X)` | `np.sum(x * x)` |
-| `Scatter(+, idx, Map(f, X))` | `IndexScatter(+, idx, f)` | `np.bincount(idx, weights=w * s)` |
-| `Map(g, Scan(f, +, X))` | `IndexScan(f, +, emit=g)` (fused into scan's emit block) | `np.cumsum(x) * 2 + 1` |
-| `Reduce(g, +, Filter(p, X))` | `IndexReduce(g, +, where=p, X)` (guarded loop, no index buffer) | `np.sum(x[x > 0])` |
-| `Filter(q, Filter(p, X))` | `IndexFilter(p ∧ q, X)` (single short-circuit compaction) | `x[x > 0][x[x > 0] < 1]` |
-
-**Safety guards:**
-
-* **Alias safety:** every delayed array snapshots the store counter; a
-  potentially aliasing store before consumption restarts elaboration with that
-  array materialized eagerly.
-* **Multi-use duplication guard:** an expensive delayed array fuses at most
-  once so repeated uses or loop bodies never recompute it.
-* **Empty-mask semantics:** filter-reduce requires single use of compacted
-  indices and an explicit identity `init` (so `np.min(x[mask])` still raises
-  `ValueError` on an empty mask).
-
-### Nested and sibling (horizontal) fusion
-
-| Before (separate or nested passes) | After (merged operator) | Example |
-|---|---|---|
-| Nested independent maps | Single flattened N-D `IndexMap` | `[[f(x, y) for y in Y] for x in X]` |
-| Sibling maps over same domain | Multi-output `IndexMap` (one pass) | `a, b = np.sin(x), np.cos(x)` |
-| Sibling reductions over same domain | Multi-fold `IndexReduce` (one pass) | `lo, hi = np.min(x), np.max(x)` |
-| Sibling scatters on same `idx` | Multi-channel `IndexScatter` | `par.scatter_add(B, idx, g)` + `h` |
-| Two-pass `max` + `sum(exp(x - m))` | Single-pass online `(m, s)` carry fold | `logsumexp` / `softmax` |
-
-On CUDA, independent contiguous elementwise maps of differing sizes (such as
-updating dozens of parameter tensors in an Adam step) also batch horizontally
-into one disjoint-union kernel to cut launch overhead.
+| Pass | Triggering pattern | Transformation | Soundness guards |
+|---|---|---|---|
+| **Contraction-marginal pushdown** (`algebraic_rewrites.py`) | `Y = A @ B` followed by `Y.sum(axis=0\|1\|None)` | Rewrites to `A.sum(0) @ B`, `A @ B.sum(1)`, or `A.sum(0) @ B.sum(1)` ($O(MNK) \to O(MK + NK)$) | `Y` must be freshly allocated, pure, single-use (dead everywhere outside producer/consumer), unmutated between statements, identity `init = 0`; empty-axis guard prevents `0 * inf` / `0 * nan` mismatch |
+| **Contraction-scan pushdown** (`algebraic_rewrites.py`) | `Y = A @ B` followed by `np.cumsum(Y, axis=0\|1)` | Rewrites to `np.cumsum(A, 0) @ B` or `A @ np.cumsum(B, 1)` | Single-use dead `Y`, unmutated operands, pure factors, identity `init = 0` |
+| **Terminal scan elimination** (`algebraic_rewrites.py`) | `s = scan(⊕, x)` whose only live use is `s[-1]` (`n - 1`) | Replaces `IndexScan` + $O(N)$ buffer with single-pass `IndexReduce` | `s` freshly allocated and dead everywhere else; preserves `IndexError` on empty input when `init is None` |
+| **Equal total-reduction dedup** (`algebraic_rewrites.py`) | `a = X.sum(0); b = X.sum(1); a.sum(), b.sum()` | Reuses first scalar total instead of reducing twice | Identical root 2D buffer (unmutated between reads), matching result dtype and associative `add` |
+| **Single-pass dual-marginal fusion** (`algebraic_rewrites.py`) | `a = f(i, j).sum(0)` and `b = f(i, j).sum(1)` over the same pure 2D expression `f` | Fuses into one cache-friendly row-major strip pass (`DUAL_MARGINAL_STRIP = 64`) | Pure `f`, identical shapes, no intervening mutation of any buffer read by `f`, matching associative op and identity `init` |
+| **Index network planning / GVE** (`index_network.py`) | Distributive `IndexMap(IndexReduce(...))` over ≥2 factors (`(+,*)`, tropical `(min/max,+)`, Boolean, `GF(2)`, inferred `(logaddexp,+)`) | Chooses minimum-cost variable elimination order via exact partition search, interval DP, or greedy hypergraph planner | Preserves shape checks, shared results, non-empty dimensions (`empty` dims retain source schedule to avoid `0 * inf`), and purity |
+| **Contraction reassociation** (`reassociate.py`) | Chained bilinear contractions `(A @ B) @ C` (including latent attention `Q @ (C_kv @ W_uk)ᵀ`) | Emits runtime shape-guarded branch selecting lower-FLOP parenthesization | Pure operands, no intervening mutation, associative distributive arithmetic |
 
 ---
 
-## Tiling, locality, and shape specialization
+## Classical fusion {#fusion}
 
-* **Generalized `IndexTile` + `TileStage`:** blocks any rank `>= 2`
-  [`IndexMap`](primitives.md#map) wrapping one
-  [`IndexReduce`](primitives.md#reduce-and-fold) (arbitrary folds, structured
-  `Carry` states, and prologues/epilogues) into explicit on-chip tile buffers
-  (`TileStage`), driving CPU L1/L2 cache tiles, `2×4` register jamming, GPU
-  `__shared__` / `threadgroup` staging, Metal `simdgroup_matrix`, and CUDA TF32
-  `mma.sync` from one IR.
-* **Target-aware reduction interchange:** guided by `TargetProfile` (L1/L2
-  cache size, GPU shared memory, warp width). On CPU, strided associative inner
-  reductions (`np.sum(X, axis=0)`) hoist outside L1-sized output strips; on
-  GPU, interchange is skipped so warps stay coalesced across columns. Stencils
-  are left untiled.
-* **Associativity & linear algebra:** reductions parallelize and vectorize only
-  when the combiner is provably associative (`+`, `*`, `min`, `max`, `and`,
-  `or`, `&`, `|`, `^`); arbitrary user folds keep strict left-to-right order.
-  `a @ b` lowers to `Map(Reduce(+))` so prologues and epilogues fuse, while
-  standalone CPU float `a @ b` dispatches to NumPy's `cblas_?gemm` unless
-  `config.blas = False`.
-* **Value & shape-bucket specialization:** size-1 broadcast dimensions are
-  static constants, compile-time arguments (`axis`, `keepdims`, tuple lengths)
-  specialize automatically, and tiled/GPU passes propagate power-of-2 shape
-  buckets and divisibility (`DimInfo(lo, hi, align)`) so aligned sizes
-  (`128, 256, 512, 1024, 4096`) share one branchless fast-path binary.
+| Pass | Triggering pattern | Transformation | Soundness guards |
+|---|---|---|---|
+| **Map distribution & private workspace** (`map_distribution.py`) | Independent `IndexMap` allocating lane-private scratch arrays | Distributes rectangular scratch into outer maps or interleaves bounded GPU workspace tiles | Lane-invariant allocation size; preserves zero-trip checks; commits only when fusion eliminates or bounds intermediates |
+| **Vertical fusion** (`fusion.py`) | `Map→Map` (incl. affine views/transposes), `Map→Reduce`, `Map→Filter`, `Map→Scatter`, `Scan→Map`, nested independent maps | Single-pass fused operator with zero intermediate allocation | **Alias safety** (store-counter check prevents fusing past aliasing mutations), **single-use cost guard** (never duplicates expensive producers), pure body |
+| **Filter fusion** (`fusion.py`) | `Filter→Filter` (`x[p][q]`); `Filter→Reduce` (`np.sum(x[x > 0])`) | `IndexFilter(p ∧ q)`; zero-alloc guarded `IndexReduce(where=p)` | Single use of compacted indices; **non-identity `init` guard** requires explicit identity `init` so empty `np.min(x[mask])` still raises `ValueError` |
+| **Sibling fusion** (`fusion.py`) | Adjacent maps, reductions, or scatters over the same domain/index; two-pass `max` + `sum(exp(x - m))` | Multi-output `IndexMap`, multi-fold `IndexReduce`, multi-channel `IndexScatter`, online `(m, s)` fold; CUDA disjoint-union batching | Proven equal symbolic extents (`IndexFacts`), no intervening mutation of shared inputs, pure bodies |
 
-Scalar algebraic simplifications (`x + 0`, `x * 1`, `x ** 2 → x * x`, zero-copy
-view arithmetic, and redundant broadcast/bounds check elimination) happen on
-the fly during IR construction, delegating low-level CSE, LICM, unrolling, and
-SIMD codegen to `clang`/`gcc`/NVRTC/Metal.
+---
+
+## Algebraic tiling, scans & locality
+
+| Pass | Triggering pattern | Transformation | Soundness guards |
+|---|---|---|---|
+| **Monoidal tiling** (`monoid_tile.py`) | Row-normalized contractions (`softmax(Q @ Kᵀ) @ V`, `logsumexp(H @ W)`, Gaussian RBF, causal/window masks) | Single-pass `IndexTile` with `MonoidalTilePlan` (`flash_monoid`, `monoid_lse`, CPU BLAS-tiled `monoid_lse`) + `TileInterval` mask pruning | Verified associative rescaled monoid `(m, l, o)`, no intermediate reuse outside consumer, pure mask predicate |
+| **Row pipeline fusion** (`fusion.py`) | Multi-stage per-row reduction + normalization chains (LayerNorm, RMSNorm) | Single-pass GPU warp-row pipeline | Matching row extents, pure elementwise stages |
+| **Chunkwise scan** (`tile_scan.py`) | Affine (`s = a*s + b`) or bilinear matrix-state `for t:` loops | Division-free `C = 64` chunkwise GEMMs + parallel inter-chunk `IndexScan` | Exact affine/bilinear form verified on loop body; zero-safe decay products (no division by `cumprod(a)`) |
+| **Pairwise fold tiling** (`pairwise_fold.py`) | `IndexMap` wrapping ordered `IndexReduce` (`argmin`, `par.fold`, `topk_fold`) over pairwise scores | Blocked L1/SRAM score tiles merged strictly left-to-right | Preserves exact left-to-right tie-breaking and NaN semantics |
+| **Projected / interchanged / shared-factor / general tiling** (`tiling.py`, `shared_factors.py`) | Rank `≥ 2` map wrapping reduction (`@`, `einsum`, tropical); strided CPU `sum(axis=0)`; sibling contractions sharing a factor | `IndexTile` + `TileStage` (CPU L1/L2 + `2×4` register tiles, CPU BLAS, CUDA `cublasLt` / TF32 WMMA, Metal `simdgroup_matrix`) | Associative combiner, no unhoistable checks or indirect gathers breaking tile bounds, disjoint output buffers |
 
 ---
 
 ## Operator differentiation rules
 
-`par.grad` attaches one reverse rule per algebraic operator (rather than
-differentiating flattened loops). See [Automatic differentiation](autodiff.md)
-and [Algebraic rematerialization](algebra.md#algebraic-rematerialization).
+`par.grad` / `par.jvp` emit adjoints directly as `Index*` operators:
 
-| Forward operator | Reverse adjoint given output cotangent `ȳ` |
+| Forward operator | Reverse adjoint (`ȳ`) |
 |---|---|
-| `Map(f, X)` (elementwise) | `Map((∂f/∂x) * ȳ, X)` (summed over broadcast axes) |
-| `Reduce(+, X)` | `broadcast(ȳ, X.shape)` |
-| `Reduce(max, X)` | `ȳ * (X == result) / tie_count` |
-| `Reduce(*, X)` | `zero_safe(ȳ * result / X)` |
+| `Map(f, X)` | `Map((∂f/∂x) * ȳ, X)` (summed over broadcast axes) |
+| `Reduce(+, X)` / `Reduce(max, X)` / `Reduce(*, X)` | `broadcast(ȳ)` / `ȳ * (X == res) / tie_count` / zero-safe `ȳ * res / X` |
 | `Scan(+, X)` | `ReverseScan(+, ȳ)` |
 | `A @ B` | `ȳ @ B.T`, `A.T @ ȳ` |
-| `X[idx]` (gather) | `par.scatter_add(len(X), idx, ȳ)` |
-| `par.scatter_add(n, idx, v)` | `ȳ[idx]` (gather) |
-| `np.sort(X)` | `scatter(ȳ, inverse_permutation)` |
-
-Arbitrary non-elementary reductions use `O(√N)` checkpointed reverse replay,
-general `par.map` bodies differentiate per element with thread-privatized
-adjoints, and runtime `if c: A else: B` evaluates both pure branches and
-selects values and adjoints by `c`.
+| Gather `X[idx]` ↔ `par.scatter_add(n, idx, v)` | Exact linear transpose (`IndexScatter` ↔ `IndexMap` gather) |
+| Attention / Cut Cross-Entropy / LayerNorm | Algebraic rematerialization (`flash_monoid_bwd`, `cce_bwd`) saving only `O(T · D)` statistics |
+| `IndexWavefront` | Forward-mode JVP linearized onto the same parallel hyperplanes (`wavefront_ad.py`) |
 
 ---
 
-**Next:** [Supported functions](supported.md) lists the complete API and wrapper
-coverage, or return to [Compiler pipeline](internals.md) for the end-to-end
-execution walkthrough.
+**See also:** [Algebraic graph & optimization](algebra.md) · [Compiler pipeline](internals.md) · [Errors & debugging](debugging.md)

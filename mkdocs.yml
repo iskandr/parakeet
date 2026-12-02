@@ -1,5 +1,5 @@
 site_name: Parakeet
-site_description: Runtime compiler for numerical Python - fused, parallel native code for CPUs and GPUs
+site_description: Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.
 site_url: https://rubinsteyn.com/parakeet/
 repo_url: https://github.com/iskandr/parakeet
 repo_name: iskandr/parakeet
@@ -13,11 +13,13 @@ theme:
     code: IBM Plex Mono
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
     - navigation.path
     - navigation.footer
     - navigation.top
     - content.code.copy
+    - content.tabs.link
     - toc.follow
   palette:
     - media: "(prefers-color-scheme: light)"
@@ -37,15 +39,16 @@ nav:
   - Home: index.md
   - Guide:
       - Quickstart: quickstart.md
-      - Python subset, types & OOP: language.md
+      - Language, types & OOP: language.md
       - Data-parallel operators: operators.md
       - Automatic differentiation: autodiff.md
-      - Library wrappers (pandas, Arrow, SciPy): wrappers.md
-      - Porting code to Parakeet: porting.md
-      - Backends & GPUs: backends.md
+      - Backends, GPUs & VRAM streaming: backends.md
       - Performance & tuning: performance.md
       - Errors & debugging: debugging.md
-  - Examples:
+      - Porting code to Parakeet: porting.md
+  - Ecosystem:
+      - PyTorch & autograd: pytorch.md
+      - pandas, Arrow, SciPy & xarray: wrappers.md
       - Kernel gallery: gallery.md
       - Train nanoGPT: gallery/nanogpt.md
       - Bioinformatics & structural biology: bioinformatics.md
@@ -56,7 +59,7 @@ nav:
       - Design & boundaries: philosophy.md
       - Compiler pipeline: internals.md
       - Index-space IR & tiling: primitives.md
-      - Algebraic optimization: algebra.md
+      - Algebraic graph & optimization: algebra.md
       - Rewrite rules catalog: rewrites.md
   - Reference:
       - API: api.md
@@ -79,7 +82,7 @@ markdown_extensions:
           class: mermaid
           format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.inlinehilite
-  - pymdownx.snippets: { base_path: ["."] , check_paths: true }
+  - pymdownx.snippets: { base_path: ["."], check_paths: true }
   - pymdownx.tabbed: { alternate_style: true }
 
 plugins:

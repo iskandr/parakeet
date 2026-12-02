@@ -468,3 +468,37 @@ def test_gve_inferred_log_space_semiring():
     assert "factor" in spec.ir
     got = fn(A, B, C)
     np.testing.assert_allclose(got, ref, rtol=1e-11, atol=1e-11)
+
+
+def test_specialization_algebra_and_footprint_properties():
+  """Specialization exposes lazy, cached `.algebra` and `.footprint` properties."""
+
+  @par.jit
+  def logaddexp_combine(a, b):
+    return np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b)))
+
+  @par.jit
+  def matmul_and_sum(a, b):
+    return np.sum(a @ b, axis=0)
+
+  spec_comb = logaddexp_combine.specialize(1.0, 2.0)
+  alg = spec_comb.algebra
+  assert alg is spec_comb.algebra  # cached
+  assert isinstance(alg, par.FunctionAlgebraicSummary)
+  assert len(alg.combiner_laws) == 1
+  assert alg.combiner_laws[0].associative
+  assert alg.combiner_laws[0].commutative
+  assert alg.combiner_laws[0].canonical_op == "logaddexp"
+  assert isinstance(alg.graph, par.AlgebraicGraph)
+
+  x = np.ones((16, 8), dtype=np.float32)
+  y = np.ones((8, 12), dtype=np.float32)
+  spec_mm = matmul_and_sum.specialize(x, y)
+  alg_mm = spec_mm.algebra
+  assert alg_mm is spec_mm.algebra
+  assert isinstance(alg_mm.graph, par.AlgebraicGraph)
+  fp = spec_mm.footprint
+  assert fp is spec_mm.footprint  # cached
+  assert isinstance(fp, par.FootprintReport)
+  assert fp.input_bytes == x.nbytes + y.nbytes
+  assert fp.peak_bytes >= fp.input_bytes

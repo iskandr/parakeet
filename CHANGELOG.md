@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.39.1
+
+- **Stabilize outlining, VRAM streaming, and CUDA Graph DAGs:** Harden `outline_repeated_blocks` buffer-alias escape analysis, `vram_budget_bytes` chunk-slicing guards (protecting leading-extent and global-coordinate dependencies), and concurrent CUDA Graph DAG RAW/WAR/WAW hazard tracking.
+- **Table expressions & PyTorch diagnostics:** Extend static `df.query()` / `df.eval()` expressions with membership tests (`in` / `not in` on numeric, string, categorical, and nullable columns) and math calls (`abs`, `sqrt`, `exp`, `log`, `minimum`, `maximum`, `where`), plus all-arm `torch_interop` benchmark diagnostics.
+
+## 1.39.0
+
+- **Concurrent CUDA Graph DAG scheduling:** Analyze buffer-level RAW, WAR, and WAW hazards within captured CUDA Graph segments so independent kernels run concurrently (`PARAKEET_CUDA_GRAPH_DAG=1` by default).
+- **VRAM footprint estimation & algebraic out-of-core streaming:** Add `par.estimate_memory_footprint(fn, *args)` (`FootprintReport`) and `par.config.vram_budget_bytes` (`PARAKEET_VRAM_BUDGET_BYTES`) to automatically strip-mine large maps, associative reductions, and associative scans into budget-bounded chunks, raising diagnostic `MemoryError` on unstreamable overflows.
+- **Homogeneous repeated-block outlining (`CallSub`):** Automatically outline repeated structurally identical layer blocks (such as `L`-layer Transformer forward and VJP blocks) into shared sub-functions so middle-end optimization, lowering, and C/CUDA compile times scale $O(1)$ in depth.
+- **Generalized `par.jit(torch.nn.Module)` & zero-copy CUDA pointer borrowing:** Borrow PyTorch CUDA tensors directly via `data_ptr()` on PyTorch's active stream (`from_torch` / `to_torch` / `torch_stream`), and expand native module support to `RMSNorm`, `GroupNorm`, `Conv1d`, `Conv2d`, `ModuleDict`, `ParameterList`, `ParameterDict`, `einsum`, and static keyword arguments.
+
+## 1.37.0
+
+- **Core `AlgebraicGraph` & cross-statement algebraic rewrites:** Lift `Index*` IR into a unified `AlgebraicGraph` (`AlgExpr` nodes + `SharedInputs`, `EqualReduction`, `Normalized`, and `Separable` relations) powering contraction-marginal pushdown (`(A @ B).sum(0) -> A.sum(0) @ B`), contraction-scan pushdown (`cumsum(A @ B, 0) -> cumsum(A, 0) @ B`), terminal scan elimination (`cumsum(x)[-1] -> sum(x)`), single-pass dual-marginal fusion, and equal total-reduction deduplication.
+
+## 1.36.0
+
+- **Unified algebraic property inference & inspection API:** Add `par.inspect_algebraic_properties(fn, *args)` to infer associativity, commutativity, identity, distributivity, semirings, exactness, and counterexample witnesses on plain Python functions without JIT compilation; unlock parallel custom combiners in `par.reduce` / `par.fold` / `par.scan` and inferred log-space `(logaddexp, +)` GVE.
+
+## 1.35.0
+
+- **CPU BLAS-tiled monoidal log-sum-exp:** Match `@gemm` patterns inside `monoid_lse` to run chunked SGEMM/DGEMM on CPU without materializing logit matrices, and fix SIMD max/min reduction pragmas.
+
+## 1.34.0
+
+- **Contraction fusion & multi-group GEMM tiling:** Add contraction fusion guards, 2D `parfor` collapse, multi-group and virtual-K GEMM fusion, and preserve cuBLAS dense GEMM under TF32.
+
 ## 1.33.0
 
 - **Generalized Variable Elimination (GVE) contraction planner:** Generalize `index_network.py` beyond scalar matrix chains to arbitrary nonlinear opaque factor payloads across >2 tensors of varying ranks, floating-point tropical `(min, +)` / `(max, +)` and GF(2) bitwise semirings, structured multi-field semimodule payloads with a roofline + payload-width cost model, carried-witness pre-elimination, on-chip lazy outer-product inlining, and greedy hypergraph contraction for >10 factors. Added tuple-`axis` support to `par.reduce`.

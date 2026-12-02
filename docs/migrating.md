@@ -1,37 +1,32 @@
 # Migrating from Parakeet 0.x
 
-Parakeet 1.x is a rewrite for Python 3.11+. The decorator and the operators keep
-their names, and most 0.x programs run after the usual Python 2 → 3 changes
-(`xrange` → `range`, `/` → `//` for integer division, `print(...)`).
+Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2. Core
+decorators (`@par.jit`), operators (`map`, `reduce`, `scan`, `allpairs`), and
+diagnostics retain their names, and most 0.x programs run after standard Python
+2 → 3 updates (`xrange` → `range`, `/` → `//` for integer division).
 
-| 0.x | 1.x |
+| Parakeet 0.x | Parakeet 1.x |
 |---|---|
-| Python 2.7, `dsltools`, `appdirs` | Python 3.11+, NumPy 2, nothing else |
-| `config.backend = "openmp"` | still works; default is `"auto"`, which needs no OpenMP |
-| `"llvm"` backend | removed |
-| `"interp"` backend | `"python"` (runs the original function) |
-| `"cuda"` via PyCUDA + `nvcc` | `"cuda"` via CuPy, no toolkit install; new `"metal"` backend |
-| `f(x, _backend="c")` | unchanged; also `@jit(backend="c")` |
-| `@macro` | still there, with a different contract: the function gets the compiler and the compile-time *values* of its arguments instead of syntax nodes (this is how `map`, `reduce` and the NumPy functions are defined). `@typed_macro` and `@staged_macro` are gone; arguments such as `axis` are specialised automatically |
-| `parakeet.testing_helpers` | `parakeet.testing` (the old name still imports) |
-| `config.opt_fusion`, `config.print_specialized_function`, `config.print_generated_code` | still accepted, as aliases of `fusion`, `print_ir` and `print_code`; the other `opt_*` flags are gone (see [Configuration](configuration.md)) |
-| `parakeet.prims.add`, `parakeet.ndtypes.Int64`, `Float64`, ... | unchanged |
-| tuple parameters `def f((a, b))` | not valid Python 3; unpack in the body |
-| `typed_repr(f, args)`, `specialize(f, args)`, `run_python_fn(f, args)` | unchanged (also `f.specialize(*args).ir`) |
-| `find_broken_transform(fn, inputs, expected)` | unchanged in spirit: it switches fusion, tiling, the C optimizer and parallel loops on one at a time and names the first that changes the result |
-| `parakeet.frontend`, `parakeet.syntax`, `parakeet.transforms`, `parakeet.lib` | the same packages, with new contents: the staged interpreter, the loop IR, and tiling / differentiation |
-| `parakeet.rank`, `size`, `shape`, `erf`, `norm`, ... | unchanged |
+| Python 2.7, `dsltools`, `appdirs` | Python 3.11+, NumPy 2, zero other hard dependencies |
+| `config.backend = "openmp"` | Still works; default `"auto"` needs no OpenMP |
+| `"llvm"` backend | Removed (replaced by host C, Metal, NVRTC, Direct PTX) |
+| `"interp"` backend | `"python"` (runs original function uncompiled) |
+| `"cuda"` via PyCUDA + `nvcc` | `"cuda"` via CuPy + zero-header NVRTC / Direct PTX / `cublasLt`; new `"metal"` backend |
+| `@macro`, `@typed_macro`, `@staged_macro` | `@macro` receives `(elab, *compile_time_values)`; static params like `axis` specialize automatically |
+| `parakeet.testing_helpers` | `parakeet.testing` |
+| `config.opt_fusion`, `print_specialized_function`, `print_generated_code`, `opt_verify`, `compiler_path` | Still accepted as aliases of `fusion`, `print_ir`, `print_code`, `verify`, `cc` |
+| `typed_repr`, `specialize`, `run_python_fn`, `find_broken_transform` | Still supported (plus `f.specialize(*args)`, `par.show_rewrite`, `par.inspect_algebraic_properties`) |
 
-## Behaviour changes
+## Behavioral differences
 
-* **Result types follow NumPy 2.** In 0.x `bool + bool` gave an integer and
-  integer `power` gave a float; now both give what NumPy gives. Python scalars
-  no longer upcast `float32` arrays.
-* **Bounds are checked** by default. Programs that silently read out of bounds
-  under 0.x now raise `IndexError`.
-* **`np.array(x)` copies**, `x += 1` updates in place, views alias: as in NumPy.
-* **Globals are read at call time** rather than captured at first compilation.
-* `parakeet.reduce` is parallel only for combiners known to be associative;
-  0.x assumed associativity for any function.
-* `imap(f, shape)` passes `f` a tuple whenever `shape` is a tuple, including
-  one-element tuples.
+* **NumPy 2 (NEP 50) types:** Python scalars no longer upcast `float32` arrays;
+  `bool + bool` and integer `**` match NumPy 2.
+* **Bounds checking on by default:** out-of-bounds accesses raise `IndexError`
+  (disable with `bounds_check=False`).
+* **True NumPy views & live globals:** slicing aliases caller memory, in-place
+  updates mutate caller arrays, and globals are read on every call.
+* **Proven-associativity reductions:** `par.reduce` parallelizes only when
+  associativity is proven by algebraic property inference; non-associative
+  combiners run strictly left-to-right.
+* **`imap(f, shape)`:** unpacks multi-axis coordinates when `f` accepts
+  `len(shape)` arguments, or passes a tuple when `f` takes a single argument.
