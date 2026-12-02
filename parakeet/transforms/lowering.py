@@ -311,7 +311,8 @@ def step(
 def first(lp: Loops, s: ir.IndexReduce, at: tuple[Expr, ...], accs: list[Var], p_accs: list[list[Var]]) -> None:
   """Start every accumulator (and its carried states) from the value at index ``at``."""
   c = Cloner({v.uid: e for v, e in zip(s.index, at)})
-  lp.block.extend(c.block(s.body))
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  lp.block.extend(c.block(body))
   for f, acc, pas in zip(s.folds, accs, p_accs):
     lp.emit(Assign(acc, cast(c.expr(f.value), acc.type)))
     for cy, pa in zip(f.carries, pas):
@@ -360,7 +361,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
   seeded = folds[0].init is not None  # all folds of one statement agree on this
   accs = [Var("acc", f.a.type) for f in folds]
   p_accs = [[Var("pacc", cy.a.type) for cy in f.carries] for f in folds]
-  body = list(s.body)
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
 
   def steps(inner: Loops, targets: list[Var], p_targets: list[list[Var]]) -> list:
     blk = list(body)
@@ -1828,9 +1829,7 @@ def _leading_dim_guard(rows: Expr, cols: Expr, ld: Expr, facts) -> tuple[bool, E
 
 def _is_pure_epilogue_stmt(s: ir.Stmt) -> bool:
   if isinstance(s, (Assign, Store, ir.Check, ir.Comment)):
-    return not any(
-      isinstance(x, RtCall) and not x.pure for e in ir.stmt_exprs(s) for x in ir.walk_expr(e)
-    )
+    return not any(isinstance(x, RtCall) and not x.pure for e in ir.stmt_exprs(s) for x in ir.walk_expr(e))
   if isinstance(s, If):
     if any(isinstance(x, RtCall) and not x.pure for x in ir.walk_expr(s.cond)):
       return False
@@ -1859,7 +1858,12 @@ def _match_gemm_from_parts(
     return None
   if any(not isinstance(t, (Assign, ir.Comment)) for t in (*before, *red_body)):
     return None
-  if any(isinstance(x, RtCall) and not x.pure for t in (*before, *red_body) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e)):
+  if any(
+    isinstance(x, RtCall) and not x.pure
+    for t in (*before, *red_body)
+    for e in ir.stmt_exprs(t)
+    for x in ir.walk_expr(e)
+  ):
     return None
   if not after or not all(_is_pure_epilogue_stmt(t) for t in after):
     return None
@@ -1885,6 +1889,12 @@ def _match_gemm_from_parts(
     sf.record_stmt(t)
 
   inner_uids = {v.uid for v in (*out_index, k_var)} | set(local_defs)
+  if lhs.buf.uid in inner_uids or rhs.buf.uid in inner_uids:
+    return None
+  k_dim_out = sf.lift_outside(k_dim, inner_uids)
+  if k_dim_out is None or _expr_uses_uids(k_dim_out, inner_uids):
+    return None
+  k_dim = k_dim_out
   rank = len(out_shape)
 
   if rank == 1:
@@ -2004,11 +2014,7 @@ def _match_gemm_from_parts(
     for t in after:
       if isinstance(t, Assign):
         after_defs[t.var.uid] = t.value
-    if (
-      st.atomic is None
-      and st.buf.type.elt is elt
-      and _resolve_local(st.value, after_defs) is fold_result
-    ):
+    if st.atomic is None and st.buf.type.elt is elt and _resolve_local(st.value, after_defs) is fold_result:
       af = sf.fork()
       for t in after:
         if isinstance(t, Assign):
@@ -2021,13 +2027,8 @@ def _match_gemm_from_parts(
           if af.same_expr(c_strides[0], ONE):
             pure_out = (st.buf, c_base, ())
         else:
-          c_ok = af.same_expr(c_strides[-1], ONE) and (
-            af.same_expr(m_dim, ONE) or af.same_expr(c_strides[-2], n_dim)
-          )
-          if c_ok and (
-            not batch_shape
-            or af.same_expr(st.index, iadd(c_base, row_major_index(out_index, out_shape)))
-          ):
+          c_ok = af.same_expr(c_strides[-1], ONE) and (af.same_expr(m_dim, ONE) or af.same_expr(c_strides[-2], n_dim))
+          if c_ok and (not batch_shape or af.same_expr(st.index, iadd(c_base, row_major_index(out_index, out_shape)))):
             pure_out = (st.buf, c_base, c_strides[:-2])
 
   return _GemmSpec(
@@ -2115,15 +2116,8 @@ def _unwrap_cache_tile_map(s: ir.IndexTile) -> ir.IndexMap | None:
     return None
 
   new_idx = tuple(Var(f"gi{d}", I) for d in range(rank))
-  triples = {
-    (s.origin[d].uid, reg.origin[d].uid, emap.index[d].uid): new_idx[d]
-    for d in range(rank)
-  }
-  forbidden = {
-    v.uid
-    for seq in (s.origin, s.extent, reg.origin, reg.extent, emap.index)
-    for v in seq
-  }
+  triples = {(s.origin[d].uid, reg.origin[d].uid, emap.index[d].uid): new_idx[d] for d in range(rank)}
+  forbidden = {v.uid for seq in (s.origin, s.extent, reg.origin, reg.extent, emap.index) for v in seq}
   var_map: dict[int, Var] = {}
 
   def fresh_var(v: Var) -> Var:
@@ -2267,11 +2261,7 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     tile_acc = work_stmts[1].var
     pl = work_stmts[2]
     pbody = [t for t in pl.body if not isinstance(t, ir.ReleaseScope)]
-    if (
-      len(pbody) == 2
-      and isinstance(pbody[0], Assign)
-      and isinstance(pbody[1], ForRange)
-    ):
+    if len(pbody) == 2 and isinstance(pbody[0], Assign) and isinstance(pbody[1], ForRange):
       base_var = pbody[0].var
       tile_loop = pbody[1]
   elif (
@@ -2306,7 +2296,12 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     and all(isinstance(t, Assign) for t in prefix)
   ):
     return None
-  if not (isinstance(k_loop.start, Const) and k_loop.start.value == 0 and isinstance(k_loop.step, Const) and k_loop.step.value == 1):
+  if not (
+    isinstance(k_loop.start, Const)
+    and k_loop.start.value == 0
+    and isinstance(k_loop.step, Const)
+    and k_loop.step.value == 1
+  ):
     return None
   if len(k_loop.body) != 1 or not isinstance(k_loop.body[0], ForRange):
     return None
@@ -2338,7 +2333,9 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
   if not isinstance(j0_var, Var):
     return None
   j0_def = pdefs.get(j0_var.uid)
-  if not (isinstance(j0_def, ir.Prim) and j0_def.op == "mul" and len(j0_def.args) == 2 and j0_def.args[1] == tile_width):
+  if not (
+    isinstance(j0_def, ir.Prim) and j0_def.op == "mul" and len(j0_def.args) == 2 and j0_def.args[1] == tile_width
+  ):
     return None
   tile_idx_e = j0_def.args[0]
 
@@ -2368,7 +2365,12 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     if not (isinstance(row_var, Var) and facts.same_expr(ntiles_var, ntiles_expected)):
       return None
     row_def = pdefs.get(row_var.uid)
-    if not (isinstance(row_def, ir.Prim) and row_def.op == "floordiv" and row_def.args[0] is tile_loop.var and facts.same_expr(row_def.args[1], ntiles_expected)):
+    if not (
+      isinstance(row_def, ir.Prim)
+      and row_def.op == "floordiv"
+      and row_def.args[0] is tile_loop.var
+      and facts.same_expr(row_def.args[1], ntiles_expected)
+    ):
       return None
     # Recover `rows` from `total = rows * n_tiles`
     tot_def = pdefs.get(total_e.uid) if isinstance(total_e, Var) else total_e
@@ -2381,7 +2383,9 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     else:
       return None
     # Check if row_var was unraveled into multiple lead axes (batched 3D+) or used directly (2D)
-    unravel_assigns = [t for t in prefix if isinstance(t, Assign) and t.var not in (row_var, tile_idx_e, j0_var, tile_len_var)]
+    unravel_assigns = [
+      t for t in prefix if isinstance(t, Assign) and t.var not in (row_var, tile_idx_e, j0_var, tile_len_var)
+    ]
     if not unravel_assigns:
       lead_shape = (rows_e,)
       lead_vars = (row_var,)
@@ -2495,10 +2499,7 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
       if (
         e.op == "add"
         and len(e.args) == 2
-        and (
-          (e.args[0] is j0_var and e.args[1] is t_var)
-          or (e.args[1] is j0_var and e.args[0] is t_var)
-        )
+        and ((e.args[0] is j0_var and e.args[1] is t_var) or (e.args[1] is j0_var and e.args[0] is t_var))
       ):
         return j_var
       args = [_subst_j_expr(a, t_var, forbid, vmap) for a in e.args]
@@ -2719,7 +2720,9 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
       cl.var(v)
     ep_body.extend(cl.stmt(st) for st in spec.after)
     ep_body.append(ir.ReleaseScope(ep_scope))
-    ep_map = ir.IndexMap(spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc)
+    ep_map = ir.IndexMap(
+      spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc
+    )
     lower_map(sub, ep_map)
 
     if need_temp:
@@ -2779,7 +2782,9 @@ def lower_block(
       lower_tile(Loops(out, defs, owner), s, defs, owner, target)
       continue
     if isinstance(s, ir.IndexScatter):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
+      s.body[:] = lower_block(
+        s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
+      )
       lower_scatter(Loops(out, defs, owner), s, target)
       continue
     if isinstance(s, ir.IndexReduce):
@@ -2795,17 +2800,24 @@ def lower_block(
       if blas_active and blas_ctx is not None:
         spec = _match_gemm_index_map(s, blas_ctx)
         if spec is not None:
+
           def _fb_map(fb_lp, map_s=s):
-            map_s.body[:] = lower_block(map_s.body, defs, map_s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(map_s) else None)
+            map_s.body[:] = lower_block(
+              map_s.body, defs, map_s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(map_s) else None
+            )
             lower_map(fb_lp, map_s)
 
           _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map)
           continue
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
+      s.body[:] = lower_block(
+        s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
+      )
       lower_map(Loops(out, defs, owner), s)
       continue
     if isinstance(s, ir.IndexFilter):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
+      s.body[:] = lower_block(
+        s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
+      )
       lower_filter(Loops(out, defs, owner), s)
       continue
     if isinstance(s, ir.IndexExpand):
@@ -2823,7 +2835,9 @@ def lower_block(
       lower_scan(Loops(out, defs, owner), s, scratch, target)
       continue
     if isinstance(s, ir.IndexWavefront):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx)
+      s.body[:] = lower_block(
+        s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
+      )
       lower_wavefront(Loops(out, defs, owner), s, target=target, tiling=tiling)
       continue
     if isinstance(s, If):

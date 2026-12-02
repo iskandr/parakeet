@@ -129,6 +129,29 @@ def _mm_self(a):
   return a @ a.T
 
 
+@par.jit
+def _mm_explicit_loops(x, y, z):
+  m, d = x.shape
+  n = y.shape[1]
+  for i in range(m):
+    for j in range(n):
+      total = 0.0
+      for k in range(d):
+        total += x[i, k] * y[k, j]
+      z[i, j] = total
+  return z
+
+
+@par.jit
+def _loop_lifted_ce_row_matmul(h, w, targets):
+  total = np.float32(0.0)
+  for i in range(len(targets)):
+    logits = h[i] @ w
+    z = logits - np.max(logits)
+    total += np.log(np.sum(np.exp(z))) - z[targets[i]]
+  return total / np.float32(len(targets))
+
+
 def _has_rt_gemm(fn_ir: ir.Function) -> bool:
   return any(
     isinstance(e, ir.RtCall) and e.name == "gemm"
@@ -361,6 +384,20 @@ def test_cpu_blas_edge_cases_strides_empty_loops_and_autodiff():
     val_b, (ga_b, gb_b) = vg(a, b)
     _, jvp_b = par.jvp(loss_fn, (a, b), (a * np.float32(0.1), b * np.float32(0.1)))
 
+    # Regression: loop-lifted 3-nested matmul defines k_dim inside map body (must lift cleanly)
+    z_out = np.zeros((a.shape[0], b.shape[1]), dtype=np.float64)
+    got_loop = _mm_explicit_loops(a.astype(np.float64), b.astype(np.float64), z_out)
+    np.testing.assert_allclose(got_loop, a.astype(np.float64) @ b.astype(np.float64), rtol=1e-11, atol=1e-11)
+
+    # Regression: loop-lifted reduction allocating a row matmul buffer read in fold.value
+    # (must not release loop-owned buffer before evaluating fold.value)
+    h_ce = rng.standard_normal((64, 32)).astype(np.float32) * np.float32(0.2)
+    w_ce = rng.standard_normal((32, 128)).astype(np.float32) * np.float32(0.2)
+    tgt_ce = rng.integers(0, 128, size=(64,), dtype=np.int64)
+    ref_ce = float(_loop_lifted_ce_row_matmul.fn(h_ce, w_ce, tgt_ce))
+    got_ce = float(_loop_lifted_ce_row_matmul(h_ce, w_ce, tgt_ce))
+    np.testing.assert_allclose(got_ce, ref_ce, rtol=1e-4, atol=1e-4)
+
   with par.options(backend="multicore", blas=False, verify=True):
     val_r, (ga_r, gb_r) = vg(a, b)
     _, jvp_r = par.jvp(loss_fn, (a, b), (a * np.float32(0.1), b * np.float32(0.1)))
@@ -395,9 +432,7 @@ def test_semiring_neutral_table_removed():
   assert not hasattr(index_network, "_semiring_neutral")
 
 
-def _make_logaddexp_fold(
-  result: ir.Var, value: ir.Expr, elt, init: ir.Expr | None = None
-) -> ir.Fold:
+def _make_logaddexp_fold(result: ir.Var, value: ir.Expr, elt, init: ir.Expr | None = None) -> ir.Fold:
   """Build a custom IR fold computing ``logaddexp(a, b) = max(a, b) + log1p(exp(-abs(a - b)))``."""
   fa = ir.Var("la", elt)
   fb = ir.Var("lb", elt)
@@ -539,9 +574,7 @@ def test_carried_equation_generalized_custom_selective_combiners():
     take_b = ir.Var("take_b", Bool)
     blk = [ir.Assign(take_b, ops.prim("lt", (fb, fa), Bool))]
     carry = ir.Carry(cres, vj, ca, cb, ops.prim("select", (take_b, cb, ca), Int64))
-    fold = ir.Fold(
-      fres, score, fa, fb, blk, ops.prim("min", (fa, fb), Float32), init, None, None, carries=[carry]
-    )
+    fold = ir.Fold(fres, score, fa, fb, blk, ops.prim("min", (fa, fb), Float32), init, None, None, carries=[carry])
     return fold, fres, cres
 
   fn_sel = _build_carried_fn("custom_combine_min", Float32, "add", custom_combine_min)
@@ -559,9 +592,7 @@ def test_carried_equation_generalized_custom_selective_combiners():
     fa, fb, fres = ir.Var("fa", Bool), ir.Var("fb", Bool), ir.Var("fres", Bool)
     ca, cb, cres = ir.Var("ca", Int64), ir.Var("cb", Int64), ir.Var("cres", Int64)
     carry = ir.Carry(cres, vj, ca, cb, ops.prim("select", (fa, ca, cb), Int64))
-    fold = ir.Fold(
-      fres, score, fa, fb, [], ops.prim("or", (fa, fb), Bool), init, "or", None, carries=[carry]
-    )
+    fold = ir.Fold(fres, score, fa, fb, [], ops.prim("or", (fa, fb), Bool), init, "or", None, carries=[carry])
     return fold, fres, cres
 
   fn_bool = _build_carried_fn("bool_or_witness", Bool, "and", bool_or_witness, init=ir.Const(False, Bool))
@@ -576,9 +607,7 @@ def test_carried_equation_generalized_custom_selective_combiners():
     fa, fb, fres = ir.Var("fa", Bool), ir.Var("fb", Bool), ir.Var("fres", Bool)
     ca, cb, cres = ir.Var("ca", Int64), ir.Var("cb", Int64), ir.Var("cres", Int64)
     carry = ir.Carry(cres, vj, ca, cb, ops.prim("select", (fa, cb, ca), Int64))
-    fold = ir.Fold(
-      fres, score, fa, fb, [], ops.prim("and", (fa, fb), Bool), init, "and", None, carries=[carry]
-    )
+    fold = ir.Fold(fres, score, fa, fb, [], ops.prim("and", (fa, fb), Bool), init, "and", None, carries=[carry])
     return fold, fres, cres
 
   fn_and = _build_carried_fn("bool_and_witness", Bool, "or", bool_and_witness, init=ir.Const(True, Bool))
@@ -592,9 +621,7 @@ def test_carried_equation_generalized_custom_selective_combiners():
     fa, fb, fres = ir.Var("fa", Float32), ir.Var("fb", Float32), ir.Var("fres", Float32)
     ca, cb, cres = ir.Var("ca", Int64), ir.Var("cb", Int64), ir.Var("cres", Int64)
     carry = ir.Carry(cres, vj, ca, cb, ops.prim("add", (ca, cb), Int64))
-    fold = ir.Fold(
-      fres, score, fa, fb, [], ops.prim("add", (fa, fb), Float32), init, "add", None, carries=[carry]
-    )
+    fold = ir.Fold(fres, score, fa, fb, [], ops.prim("add", (fa, fb), Float32), init, "add", None, carries=[carry])
     return fold, fres, cres
 
   fn_bad = _build_carried_fn("non_idempotent", Float32, "mul", non_idempotent_add, init=ir.Const(0.0, Float32))
