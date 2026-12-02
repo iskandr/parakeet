@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.40.0
+
+- **Zero-`mmap` PyTorch CUDA boundary, FlashAttention/CCE + `SplitVJP`, and complete core `torch.*` ops (#238, #146, #224):** Power-of-2 bucketed host shadow pool, zero-CuPy `_BorrowedCudaBuffer`, O(1) `__dlpack_device__`, cached `_ModulePlan`, `no_grad` autograd bypass, FlashAttention + CCE monoidal tiling on `TorchNanoGPT` forward and backward, residual-saving `SplitVJP` (zero forward recomputation in `backward`), plus creation, linear-algebra, scatter/gather, and dtype-cast `torch.*` ops.
+- **32.6× faster deep-model `value_and_grad` elaboration (#230, #226):** O(1) undo-log `save_facts`/`restore_facts`/`trial`, deferred `check_fresh` batching, associative `reduce_values` fast path, lazy `Specialization.operators`, post-outline verification, and `-O0` wide dispatch-only `pk_entry`.
+- **DAG-aware CUDA Graph arena packing & persistent replay telemetry (#237, #225):** Step-1 logical dependency tracking keeps independent branches on disjoint arena offsets while preserving full arena reuse on sequential chains; persists `dag_parallel_nodes` across replays; bumps `PK_MAX_SEGS=64`.
+- **Direct PTX math & half precision (#231, #104):** Native `float16`/`bfloat16` load/store/cast/reduction and 1–3 ULP inline `exp`/`exp2`/`log`/`log2`/`tanh` in `ptx.py` (100% direct PTX coverage on non-tiled nanoGPT kernels).
+- **`cublasLt` `+ bias` epilogue & generalized `par.ragged_matmul` (#232, #152):** Fuses 1D column bias into `cublasLt` for `fp16`/`bf16`/`fp32` linear layers and generalizes `par.ragged_matmul` / `grouped_matmul` across 2D shared and 3D per-group weights with VJP and CUDA support.
+- **Checkpointed $O(\sqrt{T})$ N-D `IndexWavefront` VJP & 2D causal DP loop lifting (#236, #116):** Reverse-mode AD with hyperplane checkpointing, race-free pull-based adjoint rings, singular-partial zero-NaN guards, and automatic 2D DP `for`-loop lifting.
+- **Expanded `@par.dsl.program` typed array DSL (#234, #34):** Adds `float16`/`bfloat16`, `astype`, `einsum`, `gather`, `scatter_add`, `cond`, `scan`, `logsumexp`, `softmax`, and elementwise math across native Parakeet and StableHLO.
+- **Complete documentation overhaul & `Specialization.algebra` / `Specialization.footprint` (#233):** Modern 6-tab docs site, new `docs/pytorch.md`, `AlgebraicGraph`-centered compiler docs, grouped benchmark ToCs, and lazy per-specialization `spec.algebra` & `spec.footprint`.
+- **Core correctness & memory-safety fixes (#228, #229, #222, #223):** Wavefront JVP inactive-field NaN fix, lossless pandas `Int64` >$2^{53}$ round-trip, `float16`/`bfloat16` `sort`/`argsort`/`unique`, empty-axis & 0-D `initial=` reductions, right-aligned `Tensor.expand()`, `DeviceArray._nbytes` sync fix, >512-node CUDA Graph bitmask, `graph_safe` & `If`-branch arena guard, strict VRAM streaming & algebraic rewrite guards, and outlining non-SSA/scope/error-leak fixes.
+
 ## 1.39.1
 
 - **Stabilize outlining, VRAM streaming, and CUDA Graph DAGs:** Harden `outline_repeated_blocks` buffer-alias escape analysis, `vram_budget_bytes` chunk-slicing guards (protecting leading-extent and global-coordinate dependencies), and concurrent CUDA Graph DAG RAW/WAR/WAW hazard tracking.

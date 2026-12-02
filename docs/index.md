@@ -56,7 +56,8 @@ Apple Metal, and NVIDIA CUDA — with composable autodiff and zero-copy device i
         self.proj = torch.nn.ModuleDict({"q": torch.nn.Linear(d, d)})
 
       def forward(self, x):
-        h = self.proj["q"](self.norm(x))
+        q = self.proj["q"]
+        h = q(self.norm(x))
         return torch.einsum("bd,bd->b", h, x)
 
     compiled = par.jit(Block(256).cuda())
