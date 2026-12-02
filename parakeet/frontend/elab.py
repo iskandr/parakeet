@@ -131,6 +131,7 @@ class Options:
   skip: tuple = ()  # middle-end passes not to run
   target: TargetProfile = field(default_factory=TargetProfile)
   shape_specialization: bool = True  # demand-driven shape-bucket & divisibility guards
+  fast_math: bool = False  # allow FP_RESCALED algebraic rewrites such as prod(exp(x)) -> exp(sum(x))
 
   def key(self) -> tuple:
     return (
@@ -143,6 +144,7 @@ class Options:
       self.skip,
       self.target,
       self.shape_specialization,
+      self.fast_math,
     )
 
 

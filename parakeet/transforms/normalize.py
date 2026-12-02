@@ -33,7 +33,7 @@ from ..syntax.ir import (
   Scope,
   Var,
 )
-from ..syntax.ops import ZERO, cast, cmp, iprod
+from ..syntax.ops import ZERO, cast, cmp, imax, iprod
 from .analysis import BufferInfo, IndexFacts, is_pure_expr
 
 
@@ -53,62 +53,244 @@ def _ekey(e: Expr):
   return ("o", id(e))
 
 
+def _resolve_loop_idx(e: Expr, local_defs: dict[int, Expr], bound_dims: dict[int, Expr]) -> tuple[Var, Expr] | None:
+  """Follow straight-line pure assignments and lossless integer casts to a loop index var."""
+  seen: set[int] = set()
+  cur = e
+  while True:
+    if isinstance(cur, ir.Cast):
+      if cur.type.kind in ("i", "u") and cur.arg.type.kind in ("i", "u") and cur.type.bits >= cur.arg.type.bits:
+        cur = cur.arg
+        continue
+      return None
+    if isinstance(cur, Var):
+      if cur.uid in bound_dims:
+        return cur, bound_dims[cur.uid]
+      if cur.uid in local_defs and cur.uid not in seen:
+        seen.add(cur.uid)
+        cur = local_defs[cur.uid]
+        continue
+    return None
+
+
+def _try_lift_check(
+  chk: Check,
+  local_defs: dict[int, Expr],
+  bound_dims: dict[int, Expr],
+  inner_defs: set[int],
+  facts: IndexFacts,
+) -> tuple[bool, Check | None]:
+  """Try to eliminate or hoist ``chk`` out of an operator loop.
+
+  Returns ``(ok, hoisted_or_None)`` where ``(True, None)`` means ``chk`` is
+  provably implied by the loop bounds and can be dropped, ``(True, new_chk)``
+  means ``new_chk`` is an equivalent loop-invariant check (valid when
+  ``prod(shape) > 0``), and ``(False, None)`` means ``chk`` cannot be lifted.
+  """
+  if not (is_pure_expr(chk.cond) and all(is_pure_expr(a) for a in chk.args)):
+    return False, None
+
+  # 1. Directly loop-invariant check
+  cond = facts.lift_outside(chk.cond, inner_defs)
+  args = [facts.lift_outside(a, inner_defs) for a in chk.args]
+  if cond is not None and all(a is not None for a in args):
+    return True, Check(cond, chk.err, tuple(args))  # type: ignore[arg-type]
+
+  # 2. Loop-index bounds check: (v >= 0), (v < bound), or (v >= 0 and v < bound)
+  c = _inline_pure_expr(chk.cond, local_defs)
+
+  def _lift_atom(atom: Expr) -> tuple[bool, Expr | None, dict[int, Expr]]:
+    if isinstance(atom, ir.Prim) and atom.op == "ge" and len(atom.args) == 2:
+      idx_info = _resolve_loop_idx(atom.args[0], local_defs, bound_dims)
+      if idx_info is not None and isinstance(atom.args[1], Const) and atom.args[1].value == 0:
+        return True, None, {}
+    if isinstance(atom, ir.Prim) and atom.op == "lt" and len(atom.args) == 2:
+      idx_info = _resolve_loop_idx(atom.args[0], local_defs, bound_dims)
+      if idx_info is not None:
+        idx_var, dim = idx_info
+        bound_ext = facts.lift_outside(atom.args[1], inner_defs)
+        if bound_ext is not None:
+          if facts.same_expr(dim, bound_ext):
+            return True, None, {}
+          # forall v in [0, dim): v < bound  <=>  dim <= bound (when dim > 0)
+          # First failing index is max(0, bound)
+          return True, cmp("le", dim, bound_ext), {idx_var.uid: imax(ZERO, bound_ext)}
+    return False, None, {}
+
+  conjuncts = list(c.args) if (isinstance(c, ir.Prim) and c.op == "and" and len(c.args) == 2) else [c]
+  lifted_conds: list[Expr] = []
+  arg_repl: dict[int, Expr] = {}
+  for conj in conjuncts:
+    ok, lc, repl = _lift_atom(conj)
+    if not ok:
+      return False, None
+    if lc is not None:
+      lifted_conds.append(lc)
+    arg_repl.update(repl)
+
+  if not lifted_conds:
+    return True, None  # Provably always satisfied inside the loop!
+
+  new_cond = lifted_conds[0]
+  for extra in lifted_conds[1:]:
+    new_cond = ir.Prim("and", (new_cond, extra), new_cond.type)
+
+  new_args: list[Expr] = []
+  for a in chk.args:
+    lifted_a = facts.lift_outside(a, inner_defs)
+    if lifted_a is not None:
+      new_args.append(lifted_a)
+      continue
+    idx_info = _resolve_loop_idx(a, local_defs, bound_dims)
+    if idx_info is not None and idx_info[0].uid in arg_repl:
+      new_args.append(arg_repl[idx_info[0].uid])
+      continue
+    return False, None
+  return True, Check(new_cond, chk.err, tuple(new_args))
+
+
+def _try_lift_check_stmt(
+  st: ir.Stmt,
+  local_defs: dict[int, Expr],
+  bound_dims: dict[int, Expr],
+  inner_defs: set[int],
+  facts: IndexFacts,
+) -> tuple[bool, ir.Stmt | None]:
+  """Recursively lift a ``Check`` or pure check-only ``If`` statement out of an operator loop."""
+  if isinstance(st, Check):
+    return _try_lift_check(st, local_defs, bound_dims, inner_defs, facts)
+  if isinstance(st, If) and not st.orelse and st.then and is_pure_expr(st.cond):
+    inv_cond = facts.lift_outside(st.cond, inner_defs)
+    if inv_cond is None:
+      return False, None
+    lifted_inner: list[ir.Stmt] = []
+    for sub in st.then:
+      ok, new_sub = _try_lift_check_stmt(sub, local_defs, bound_dims, inner_defs, facts)
+      if not ok:
+        return False, None
+      if new_sub is not None:
+        lifted_inner.append(new_sub)
+    if not lifted_inner:
+      return True, None
+    return True, If(inv_cond, lifted_inner, [])
+  return False, None
+
+
 def hoist_checks_from_op(
   s: IndexMap | IndexReduce | IndexFilter | IndexScatter, facts: IndexFacts
 ) -> tuple[list[ir.Stmt], bool]:
-  """Lift loop-invariant :class:`Check` statements from the leading straight-line
-  prefix of ``s`` before ``s``, guarded by ``if prod(shape) > 0``."""
+  """Lift loop-invariant and loop-bound-implied :class:`Check` statements from the leading
+  straight-line prefix of ``s`` before ``s``, guarded by ``if prod(shape) > 0``."""
   if isinstance(s, IndexMap):
     if s.ordered:
       return [s], False
     shape = s.shape
-    bound = {v.uid for v in s.index}
+    index = s.index
     body = s.body
   elif isinstance(s, IndexReduce):
     if s.where is not None:
       return [s], False
     shape = s.shape
-    bound = {v.uid for v in s.index}
+    index = s.index
     body = s.body
   elif isinstance(s, IndexFilter):
     shape = (s.n,)
-    bound = {s.index.uid}
+    index = (s.index,)
     body = s.body
   elif isinstance(s, IndexScatter):
     shape = s.shape
-    bound = {v.uid for v in s.index}
+    index = s.index
     body = s.body
   else:
     return [s], False
 
+  bound_dims = {v.uid: d for v, d in zip(index, shape, strict=True)}
+  bound = set(bound_dims)
   inner_defs = set(defined(body)) | bound
-  hoisted: list[Check] = []
+  local_defs: dict[int, Expr] = {}
+  hoisted: list[ir.Stmt] = []
   kept: list[ir.Stmt] = []
   can_hoist = True
+  modified = False
   for t in body:
-    if can_hoist and isinstance(t, Check) and is_pure_expr(t.cond) and all(is_pure_expr(a) for a in t.args):
-      cond = facts.lift_outside(t.cond, inner_defs)
-      args = [facts.lift_outside(a, inner_defs) for a in t.args]
-      if cond is not None and all(a is not None for a in args):
-        hoisted.append(Check(cond, t.err, tuple(args)))  # type: ignore[arg-type]
+    if can_hoist and isinstance(t, (Check, If)):
+      ok, new_st = _try_lift_check_stmt(t, local_defs, bound_dims, inner_defs, facts)
+      if ok:
+        if new_st is not None:
+          hoisted.append(new_st)
+        modified = True
         continue
-      # A non-hoistable Check may raise earlier: do not hoist later checks past it
+      # A non-hoistable Check or general If may raise/branch earlier: do not hoist later checks past it
       can_hoist = False
-    elif isinstance(t, (ir.Store, If, ir.ForRange, ir.While, ir.ParLoop, *ir.OPERATORS)):
+    elif isinstance(t, (ir.Store, ir.ForRange, ir.While, ir.ParLoop, *ir.OPERATORS)):
       can_hoist = False
-    elif isinstance(t, Assign) and not is_pure_expr(t.value):
-      can_hoist = False
+    elif isinstance(t, Assign):
+      if not is_pure_expr(t.value):
+        can_hoist = False
+      else:
+        local_defs[t.var.uid] = t.value
     kept.append(t)
 
-  if not hoisted:
+  if not modified:
     return [s], False
 
   body[:] = kept
+  if not hoisted:
+    return [s], True
   # Only run hoisted checks when the operator actually has >= 1 iteration
   if all(isinstance(d, Const) and d.value > 0 for d in shape):
     return [*hoisted, s], True
   total = iprod(shape)
   return [If(cmp("gt", total, ZERO), list(hoisted), []), s], True
+
+
+def squeeze_unit_reduce(s: IndexReduce) -> IndexReduce | None:
+  """Drop ``Const(1)`` axes from a multi-axis ``IndexReduce`` by substituting ``0``."""
+  if s.where is not None or len(s.shape) < 2 or not any(isinstance(d, Const) and d.value == 1 for d in s.shape):
+    return None
+  kept_shape: list[Expr] = []
+  kept_index: list[Var] = []
+  subst: dict[int, Expr] = {}
+  for d, v in zip(s.shape, s.index):
+    if isinstance(d, Const) and d.value == 1:
+      subst[v.uid] = Const(0, v.type)
+    else:
+      kept_shape.append(d)
+      kept_index.append(v)
+  if not kept_shape:
+    return None
+  cl = Cloner(subst)
+  for v in defined(s.body).values():
+    cl.var(v)
+  new_body = [cl.stmt(t) for t in s.body]
+  new_folds = [
+    ir.Fold(
+      f.result,
+      cl.expr(f.value),
+      f.a,
+      f.b,
+      f.combine,
+      f.combined,
+      f.init,
+      f.op,
+      f.empty,
+      carries=[ir.Carry(c.result, cl.expr(c.value), c.a, c.b, c.combined) for c in f.carries],
+    )
+    for f in s.folds
+  ]
+  return IndexReduce(
+    tuple(kept_shape),
+    tuple(kept_index),
+    new_body,
+    new_folds,
+    cl.scope(s.scope),
+    s.home,
+    s.parallel,
+    s.loc,
+    s.pre,
+    s.where,
+    s.schedule,
+  )
 
 
 def squeeze_unit_map(s: IndexMap) -> IndexMap | None:
@@ -442,6 +624,11 @@ def normalize_block(
             out.append(t)
         changed = True
         continue
+    if isinstance(s, IndexReduce):
+      squeezed_r = squeeze_unit_reduce(s)
+      if squeezed_r is not None:
+        s = squeezed_r
+        changed = True
     if isinstance(s, (IndexMap, IndexReduce, IndexFilter, IndexScatter)):
       hoisted, h = hoist_checks_from_op(s, local)
       out.extend(hoisted)

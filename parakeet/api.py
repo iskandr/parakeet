@@ -861,6 +861,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       blas=config.blas,
       skip=tuple(sorted(config.skip_transforms)),
       shape_specialization=config.shape_specialization,
+      fast_math=config.fast_math,
     )
 
   def _build_options(self, backend: Backend) -> Options:

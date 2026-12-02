@@ -255,6 +255,120 @@ def _as_combiner_ufunc(f):
   return f
 
 
+def _is_scalar_elementwise_combiner(el, combine, x: ArrayVal, axis: int, init) -> bool:
+  """Return True iff ``combine`` acts purely element-wise on scalars along ``axis``.
+
+  Allows ``par.reduce(custom_fn, arr, axis=k)`` (e.g. custom ``lse``) to lower to
+  a fusible ``IndexMap(IndexReduce(..., combine=...))`` while keeping non-scalar
+  or cross-element array combiners (e.g. ``a @ b``, ``np.dot``, ``a + b[::-1]``)
+  on the ``reduce_arrays`` fallback.
+  """
+  from ..errors import CompileError
+  from ..ndtypes import BufType
+  from ..syntax import ir
+  from ..transforms.analysis import IndexFacts
+  from ..transforms.lowering import row_major_index
+
+  # 1. Verify combine(scalar, scalar) produces a pure scalar Expr
+  acc_type = init.type if init is not None else x.elt
+  el.loop_depth += 1
+  try:
+    with el.trial() as sblk:
+      sr = combine(Var("acc", acc_type), Var("x", x.elt))
+      if not isinstance(sr, Expr):
+        return False
+      for st in ir.walk_stmts(sblk):
+        if not isinstance(st, (ir.Assign, ir.If, ir.Check, ir.Comment)):
+          return False
+  except CompileError:
+    return False
+  finally:
+    el.loop_depth -= 1
+
+  # 2. Verify combine on slice-shaped arrays either fails (scalar-only control flow)
+  #    or is purely elementwise (same shape, no cross-element loads or reductions).
+  slice_shape = x.shape[:axis] + x.shape[axis + 1 :]
+  strides: list[Expr] = [ops.ONE] * len(slice_shape)
+  for i in range(len(slice_shape) - 2, -1, -1):
+    strides[i] = ops.imul(strides[i + 1], slice_shape[i + 1])
+  buf_a = Var("probe_a", BufType(acc_type.strong))
+  buf_b = Var("probe_b", BufType(x.elt.strong))
+  probe_a = (
+    Var("acc", acc_type)
+    if init is not None
+    else ArrayVal(acc_type.strong, slice_shape, buf=buf_a, offset=ZERO, strides=tuple(strides))
+  )
+  probe_b = ArrayVal(x.elt.strong, slice_shape, buf=buf_b, offset=ZERO, strides=tuple(strides))
+  probe_bufs = {buf_a.uid, buf_b.uid}
+
+  el.loop_depth += 1
+  try:
+    with el.trial() as ablk:
+      ar = combine(probe_a, probe_b)
+      if not isinstance(ar, ArrayVal) or ar.rank != len(slice_shape):
+        return False
+      if not all(el.dim_equal(d0, d1) for d0, d1 in zip(ar.shape, slice_shape, strict=True)):
+        return False
+      for st in ir.walk_stmts(ablk):
+        if isinstance(
+          st,
+          (
+            ir.IndexReduce,
+            ir.IndexScan,
+            ir.IndexFilter,
+            ir.IndexScatter,
+            ir.IndexExpand,
+            ir.IndexWavefront,
+            ir.ForRange,
+            ir.While,
+            ir.CallSub,
+          ),
+        ):
+          return False
+      # Verify every Load from probe_a / probe_b accesses the exact same coordinate idx
+      pidx = tuple(Var("pi", I) for _ in slice_shape)
+      for pv, dim in zip(pidx, slice_shape, strict=True):
+        el.nonneg.add(pv.uid)
+        el.upper[pv.uid] = dim
+      expected_flat = row_major_index(pidx, slice_shape)
+      facts = IndexFacts()
+      for st in ablk:
+        facts.record_stmt(st)
+      if ar.buf is None:
+        elem_blk: list = []
+        with el.in_block(elem_blk, loop=True):
+          ev = el.elem(ar, pidx)
+        for st in elem_blk:
+          facts.record_stmt(st)
+        check_exprs = [ev, *(e for st in ir.walk_stmts(elem_blk) for e in ir.stmt_exprs(st))]
+        for ex in check_exprs:
+          for node in ir.walk_expr(ex):
+            if isinstance(node, ir.Load) and isinstance(node.buf, Var) and node.buf.uid in probe_bufs:
+              if not facts.same_expr(node.index, expected_flat):
+                return False
+      else:
+        maps = [st for st in ablk if isinstance(st, ir.IndexMap)]
+        if len(maps) != 1 or len(maps[0].index) != len(slice_shape):
+          return False
+        m0 = maps[0]
+        m_expected = row_major_index(m0.index, slice_shape)
+        for st in m0.body:
+          facts.record_stmt(st)
+        for st in ir.walk_stmts(m0.body):
+          for ex in ir.stmt_exprs(st):
+            for node in ir.walk_expr(ex):
+              if isinstance(node, ir.Load) and isinstance(node.buf, Var) and node.buf.uid in probe_bufs:
+                if not facts.same_expr(node.index, m_expected):
+                  return False
+      return True
+  except CompileError:
+    # Scalar probe succeeded and array probe rejected (e.g. scalar `if a < b`),
+    # so this combiner is scalar-only -> safe to lower per-lane.
+    return True
+  finally:
+    el.loop_depth -= 1
+
+
 def _reduce(el, f, x, init, axis, what: str):
   f = _as_combiner_ufunc(f)
   x = _arrayish(el, x)
@@ -355,7 +469,9 @@ def _reduce(el, f, x, init, axis, what: str):
       known_ufunc=known_uf,
       elem_type=x.elt if x.buf is not None else None,
     )
-  if isinstance(f, prims.UFunc) and (init is None or isinstance(init, Expr)):
+  if (init is None or isinstance(init, Expr)) and (
+    isinstance(f, prims.UFunc) or _is_scalar_elementwise_combiner(el, combine, x, k, init)
+  ):
     # element-wise combiner: reduce each 1-d lane independently (and in parallel)
     return along_axis(
       el,
@@ -372,6 +488,7 @@ def _reduce(el, f, x, init, axis, what: str):
         elem_type=lane.elt if lane.buf is not None else None,
       ),
       what,
+      stream=True,
     )
   x = _prepare(el, x)
   return reduce_arrays(el, x.shape[k], lambda i: el.axis_view(x, k, i, consumed=True), combine, init, what)
