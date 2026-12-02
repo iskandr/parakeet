@@ -2109,9 +2109,14 @@ def fuse_two_pass_monoid(
               empty=f1.empty,
               carries=[carry],
             )
+            bad_ext = ops.prim(
+              "or",
+              (ops.prim("isinf", (f1.result,), Bool), ops.cmp("ne", f1.result, f1.result)),
+              Bool,
+            )
             nan_fix = Assign(
               f2.result,
-              ops.select(ops.prim("isinf", (f1.result,), Bool), Const(math.nan, t), s_raw),
+              ops.select(bad_ext, Const(math.nan, t), s_raw),
             )
             return [
               IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),
@@ -2122,6 +2127,11 @@ def fuse_two_pass_monoid(
   if not between and f1.op == "max" and f1.init is None:
     w_expr, core = _match_weighted_factor(v2, f1.result.uid)
     lp_hit = _match_power_of_ratio(core, f1.result.uid) if _is_weight_overflow_safe(w_expr, fast_math) else None
+    if lp_hit is not None:
+      y2, p_val, is_even = lp_hit
+      assert isinstance(p_val, float)
+      if p_val < 1.0 and not fast_math:
+        lp_hit = None
     if lp_hit is not None:
       y2, p_val, is_even = lp_hit
       assert isinstance(p_val, float)
@@ -2177,7 +2187,14 @@ def fuse_two_pass_monoid(
             empty=f1.empty,
             carries=[carry],
           )
-          bad_m = ops.prim("or", (ops.cmp("eq", f1.result, zero_c), ops.prim("isinf", (f1.result,), Bool)), Bool)
+          bad_m = ops.prim(
+            "or",
+            (
+              ops.prim("or", (ops.cmp("eq", f1.result, zero_c), ops.prim("isinf", (f1.result,), Bool)), Bool),
+              ops.cmp("ne", f1.result, f1.result),
+            ),
+            Bool,
+          )
           nan_fix = Assign(f2.result, ops.select(bad_m, Const(math.nan, t), s_raw))
           return [
             IndexReduce(a.shape, a.index, [*a.body, *extra_body], [fused_fold], a.scope, a.home, a.parallel, a.loc),

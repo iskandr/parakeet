@@ -394,6 +394,44 @@ def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
     assert np.isnan(lp_norm_abs(x_inf))
     np.testing.assert_allclose(lp_norm_abs(x_mixed_zero), 3.0, rtol=1e-12)
 
+  # Singleton [np.nan] must propagate NaN on unweighted Lp, LSE, and softmin (no combine step!)
+  @par.jit
+  def lp_sum_only(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 2)
+
+  @par.jit
+  def exp_sum_only(x):
+    return np.sum(np.exp(x - np.max(x)))
+
+  @par.jit
+  def softmin_sum_only(x):
+    return np.sum(np.exp(np.min(x) - x))
+
+  x_nan1 = np.array([np.nan], dtype=np.float64)
+  with par.options(verify=True):
+    assert np.isnan(lp_sum_only(x_nan1))
+    assert np.isnan(lp_norm_abs(x_nan1))
+    assert np.isnan(exp_sum_only(x_nan1))
+    assert np.isnan(softmin_sum_only(x_nan1))
+
+  # Fractional unweighted Lp (0 < p < 1) must NOT drift on extreme underflow under default fast_math=False
+  @par.jit
+  def frac_lp(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 0.0001)
+
+  x_underflow = np.array([1e-200, 1.0, 1e200], dtype=np.float64)
+  with par.options(verify=True, fast_math=False):
+    n_reds_frac = _inspect_pass(
+      frac_lp,
+      (x_underflow,),
+      "sibling fusion",
+      lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+    )
+    assert n_reds_frac == 2
+    np.testing.assert_allclose(frac_lp(x_underflow), frac_lp.fn(x_underflow), rtol=1e-12, atol=1e-12)
+
   # Issue #260 regression 1: signed integer square / abs wraparound must NOT be treated as provably nonnegative
   @par.jit
   def squared_int(x):

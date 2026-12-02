@@ -289,9 +289,12 @@ sliding-window attention drops automatically from $O(N^2)$ to $O(N \cdot W)$.
   is therefore gated on `fast_math=True` so large weights cannot spuriously
   overflow before rescaling under default options. Opting into
   `config.tensor_cores = True` uses TF32 on CUDA `sm_80+`.
-* **Exact order where required:** `par.fold` (or `par.options(parallel=False)`
-  on sequential loops) and `argmin`/`argmax` always preserve exact left-to-right
-  evaluation, tie, and NaN order; unproven user reducers run sequentially.
+* **Exact order where required:** `argmin`/`argmax` always preserve exact
+  left-to-right tie and NaN order, and unproven user reducers run sequentially.
+  Note that `par.fold` with a proven associative combiner can regroup across
+  threads under `backend="multicore"`; pass `backend="c"` (serial C execution)
+  when strict left-to-right floating-point evaluation order is required on
+  ill-conditioned sums.
 * **Pure parallel bodies:** functions passed to `par.map`/`reduce`/`fold`/`scan`
   must not mutate shared external arrays.
 
