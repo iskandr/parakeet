@@ -797,8 +797,13 @@ def _generate_flash_monoid_bwd(
   lines.append(f"  {sh_qual} {ct} pk_sh_a[{MONOID_BM * kv_fast_pad}];")
   lines.append(f"  {sh_qual} {ct} pk_sh_b[{MONOID_BN * kv_fast_pad}];")
   lines.append(f"  {sh_qual} {ct} pk_sh_v[{MONOID_BN * kv_fast_pad}];")
+  use_lse = isinstance(lse_buf, Var) and lse_off is not None
   lines.append(f"  {sh_qual} {ct} pk_sh_p[{MONOID_BN * s_pad}];")  # P[j, i], reused for dS[j, i] in step 5
-  lines.append(f"  {sh_qual} {ct} pk_sh_lse[{MONOID_BM}];")
+  if use_lse:
+    lines.append(f"  {sh_qual} {ct} pk_sh_lse[{MONOID_BM}];")
+  else:
+    lines.append(f"  {sh_qual} {ct} pk_sh_m[{MONOID_BM}];")
+    lines.append(f"  {sh_qual} {ct} pk_sh_l[{MONOID_BM}];")
   lines.append(f"  {sh_qual} {ct} pk_sh_d[{MONOID_BM}];")
   has_mask_buf = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None
   has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
@@ -864,26 +869,30 @@ def _generate_flash_monoid_bwd(
     lines.append(f"    const {idx_t} {j0_v.name} = pk_j0;")
     lines.append(f"    if ({em.expr(plan.tile_false_guard)}) continue;")
 
-  # Load lse_tile[32] and D_tile[32]
-  log_fn = "logf" if is_cuda and elt.name == "float32" else "log"
+  # Load lse_tile[32] (or m_tile[32] + l_tile[32]) and D_tile[32]
   lines.append(f"    if (pk_tid < {MONOID_BM}) {{")
   lines.append("      const " + idx_t + " pk_qi = pk_i0 + pk_tid;")
   lines.append("      if (pk_qi < pk_M) {")
   lines.append(f"        const {idx_t} pk_qflat = pk_batch_id * pk_M + pk_qi;")
-  if isinstance(lse_buf, Var) and lse_off is not None:
+  if use_lse:
+    assert isinstance(lse_buf, Var) and lse_off is not None
     lines.append(f"        pk_sh_lse[pk_tid] = {em.data(lse_buf)}[({idx_t})({em.expr(lse_off)}) + pk_qflat];")
   else:
     assert isinstance(m_buf, Var) and m_off is not None and isinstance(l_buf, Var) and l_off is not None
-    lines.append(
-      f"        pk_sh_lse[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qflat] + "
-      f"{log_fn}({em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qflat]);"
-    )
+    lines.append(f"        pk_sh_m[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qflat];")
+    lines.append(f"        pk_sh_l[pk_tid] = {em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qflat];")
   lines.append(f"        pk_sh_d[pk_tid] = {em.data(d_buf)}[({idx_t})({em.expr(d_off)}) + pk_qflat];")
   lines.append("      } else {")
-  lines.append(f"        pk_sh_lse[pk_tid] = {zero_lit}; pk_sh_d[pk_tid] = {zero_lit};")
+  if use_lse:
+    lines.append(f"        pk_sh_lse[pk_tid] = {zero_lit}; pk_sh_d[pk_tid] = {zero_lit};")
+  else:
+    lines.append(
+      f"        pk_sh_m[pk_tid] = {zero_lit}; pk_sh_l[pk_tid] = {_lit(1.0, elt, is_cuda)}; pk_sh_d[pk_tid] = {zero_lit};"
+    )
   lines.append("      }")
   lines.append("    }")
 
+  row_bound_arr = "pk_sh_lse" if use_lse else "pk_sh_m"
   if has_mask_buf:
     assert plan.mask_index_vars is not None and plan.mask_buf is not None and plan.mask_index is not None
     mi_v, mj_v = plan.mask_index_vars
@@ -902,7 +911,7 @@ def _generate_flash_monoid_bwd(
     lines.append("      pk_sh_mask[pk_ml] = pk_mv;")
     lines.append("    }")
     lines.append(f"    {barrier}")
-    # Exact skip when mask is all-false AND every row's lse >> mask_fill (exp(fill - lse) == 0!)
+    # Exact skip when mask is all-false AND every row's lse/m >> mask_fill (exp(fill - m) == 0!)
     lines.append("    if (pk_any_mask == 0) {")
     if is_neg_inf_fill:
       lines.append("      continue;")
@@ -910,7 +919,7 @@ def _generate_flash_monoid_bwd(
       lines.append("      int pk_can_skip = 1;")
       lines.append(f"      for ({idx_t} pk_qi = 0; pk_qi < {MONOID_BM}; ++pk_qi) {{")
       lines.append(
-        f"        if (pk_i0 + pk_qi < pk_M && !(pk_sh_lse[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
+        f"        if (pk_i0 + pk_qi < pk_M && !({row_bound_arr}[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
       )
       lines.append("      }")
       lines.append("      if (pk_can_skip) continue;")
@@ -925,7 +934,7 @@ def _generate_flash_monoid_bwd(
       lines.append("      int pk_can_skip = 1;")
       lines.append(f"      for ({idx_t} pk_qi = 0; pk_qi < {MONOID_BM}; ++pk_qi) {{")
       lines.append(
-        f"        if (pk_i0 + pk_qi < pk_M && !(pk_sh_lse[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
+        f"        if (pk_i0 + pk_qi < pk_M && !({row_bound_arr}[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
       )
       lines.append("      }")
       lines.append("      if (pk_can_skip) continue;")
@@ -1125,7 +1134,10 @@ def _generate_flash_monoid_bwd(
     lines.append(f"        const {idx_t} {mj_v.name} = pk_gj;")
     lines.append(f"        pk_keep = ({em.expr(plan.mask_cond)});")
     lines.append("        if (!pk_keep) pk_sv = pk_mfill;")
-  lines.append(f"        pk_pv = {expf}(pk_sv - pk_sh_lse[pk_ic]);")
+  if use_lse:
+    lines.append(f"        pk_pv = {expf}(pk_sv - pk_sh_lse[pk_ic]);")
+  else:
+    lines.append(f"        pk_pv = {expf}(pk_sv - pk_sh_m[pk_ic]) / pk_sh_l[pk_ic];")
   lines.append("        if (pk_keep) {")
   lines.append(f"          const {ct} pk_dsu = pk_pv * (pk_dp_acc[pk_c] - pk_sh_d[pk_ic]);")
   if act_b and db_buf is not None:
@@ -1713,33 +1725,41 @@ def _generate_cce_bwd(
   k_pad = MONOID_BK + 1
   lines.append(f"  {sh_qual} {ct} pk_sh_a[{MONOID_BM * k_pad}];")
   lines.append(f"  {sh_qual} {ct} pk_sh_b[{MONOID_BN * k_pad}];")
+  use_lse = isinstance(lse_buf, Var) and lse_off is not None
   lines.append(f"  {sh_qual} {ct} pk_sh_dl[{MONOID_BN * s_pad}];")  # dlog[v, i]
-  lines.append(f"  {sh_qual} {ct} pk_sh_lse[{MONOID_BM}];")
+  if use_lse:
+    lines.append(f"  {sh_qual} {ct} pk_sh_lse[{MONOID_BM}];")
+  else:
+    lines.append(f"  {sh_qual} {ct} pk_sh_m[{MONOID_BM}];")
+    lines.append(f"  {sh_qual} {ct} pk_sh_l[{MONOID_BM}];")
   lines.append(f"  {sh_qual} {ct} pk_sh_g[{MONOID_BM}];")
   lines.append(f"  {sh_qual} {idx_t} pk_sh_tgt[{MONOID_BM}];")
 
   lines.append(f"  {ct} pk_dw_reg[{MAX_REG_D // 4}];")
   lines.append(f"  for (int pk_u = 0; pk_u < {MAX_REG_D // 4}; ++pk_u) pk_dw_reg[pk_u] = {zero_lit};")
 
-  log_fn = "logf" if is_cuda and elt.name == "float32" else "log"
   lines.append(f"  for ({idx_t} pk_i0 = pk_m_start; pk_i0 < pk_m_end; pk_i0 += {MONOID_BM}) {{")
   lines.append(f"    if (pk_tid < {MONOID_BM}) {{")
   lines.append("      const " + idx_t + " pk_qi = pk_i0 + pk_tid;")
   lines.append("      if (pk_qi < pk_m_end) {")
-  if isinstance(lse_buf, Var) and lse_off is not None:
+  if use_lse:
+    assert isinstance(lse_buf, Var) and lse_off is not None
     lines.append(f"        pk_sh_lse[pk_tid] = {em.data(lse_buf)}[({idx_t})({em.expr(lse_off)}) + pk_qi];")
   else:
     assert isinstance(m_buf, Var) and m_off is not None and isinstance(l_buf, Var) and l_off is not None
-    lines.append(
-      f"        pk_sh_lse[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qi] + "
-      f"{log_fn}({em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qi]);"
-    )
+    lines.append(f"        pk_sh_m[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qi];")
+    lines.append(f"        pk_sh_l[pk_tid] = {em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qi];")
   lines.append(f"        pk_sh_g[pk_tid] = {em.data(g_buf)}[({idx_t})({em.expr(g_off)}) + pk_qi];")
   lines.append(f"        {idx_t} pk_tv = ({idx_t}){em.data(t_buf)}[({idx_t})({em.expr(t_off)}) + pk_qi];")
   lines.append("        if (pk_tv < 0) pk_tv += pk_N;")
   lines.append("        pk_sh_tgt[pk_tid] = pk_tv;")
   lines.append("      } else {")
-  lines.append(f"        pk_sh_lse[pk_tid] = {zero_lit}; pk_sh_g[pk_tid] = {zero_lit}; pk_sh_tgt[pk_tid] = -1;")
+  if use_lse:
+    lines.append(f"        pk_sh_lse[pk_tid] = {zero_lit}; pk_sh_g[pk_tid] = {zero_lit}; pk_sh_tgt[pk_tid] = -1;")
+  else:
+    lines.append(
+      f"        pk_sh_m[pk_tid] = {zero_lit}; pk_sh_l[pk_tid] = {one_lit}; pk_sh_g[pk_tid] = {zero_lit}; pk_sh_tgt[pk_tid] = -1;"
+    )
   lines.append("      }")
   lines.append("    }")
   lines.append(f"    {barrier}")
@@ -1801,7 +1821,10 @@ def _generate_cce_bwd(
   lines.append("      const " + idx_t + " pk_gi = pk_i0 + pk_ic;")
   lines.append(f"      {ct} pk_dl = {zero_lit};")
   lines.append("      if (pk_gi < pk_m_end && pk_gv < pk_N) {")
-  lines.append(f"        const {ct} pk_pv = {expf}(pk_s_acc[pk_c] - pk_sh_lse[pk_ic]);")
+  if use_lse:
+    lines.append(f"        const {ct} pk_pv = {expf}(pk_s_acc[pk_c] - pk_sh_lse[pk_ic]);")
+  else:
+    lines.append(f"        const {ct} pk_pv = {expf}(pk_s_acc[pk_c] - pk_sh_m[pk_ic]) / pk_sh_l[pk_ic];")
   lines.append(f"        pk_dl = pk_sh_g[pk_ic] * ((pk_gv == pk_sh_tgt[pk_ic] ? {one_lit} : {zero_lit}) - pk_pv);")
   lines.append("      }")
   lines.append(f"      pk_sh_dl[pk_r * {s_pad} + pk_ic] = pk_dl;")
@@ -3652,7 +3675,6 @@ def _generate_flash_monoid_bwd_matrix_unit(
   kd_stride = 68  # 16-byte aligned for float4 coalesced loads
   s_stride = 33
   zero_lit = "0.0f"
-  log_fn = "logf"
 
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
@@ -3700,9 +3722,14 @@ def _generate_flash_monoid_bwd_matrix_unit(
   lines.append(f"  alignas(16) {sh_qual} float pk_sh_v[{bn * kd_stride}];")
   lines.append(f"  alignas(16) {sh_qual} float pk_sh_q[{bm * kd_stride}];")
   lines.append(f"  alignas(16) {sh_qual} float pk_sh_do[{bm * kd_stride}];")
+  use_lse = isinstance(lse_buf, Var) and lse_off is not None
   lines.append(f"  {sh_qual} float pk_sh_p[{bn * s_stride}];")
   lines.append(f"  {sh_qual} float pk_sh_ds[{bn * s_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_lse[{bm}];")
+  if use_lse:
+    lines.append(f"  {sh_qual} float pk_sh_lse[{bm}];")
+  else:
+    lines.append(f"  {sh_qual} float pk_sh_m[{bm}];")
+    lines.append(f"  {sh_qual} float pk_sh_l[{bm}];")
   lines.append(f"  {sh_qual} float pk_sh_d[{bm}];")
   has_mask_buf = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None
   has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
@@ -3775,20 +3802,23 @@ def _generate_flash_monoid_bwd_matrix_unit(
   lines.append(f"      const {idx_t} pk_qi = pk_i0 + pk_tid;")
   lines.append("      if (pk_qi < pk_M) {")
   lines.append(f"        const {idx_t} pk_qflat = pk_batch_id * pk_M + pk_qi;")
-  if isinstance(lse_buf, Var) and lse_off is not None:
+  if use_lse:
+    assert isinstance(lse_buf, Var) and lse_off is not None
     lines.append(f"        pk_sh_lse[pk_tid] = {em.data(lse_buf)}[({idx_t})({em.expr(lse_off)}) + pk_qflat];")
   else:
     assert isinstance(m_buf, Var) and m_off is not None and isinstance(l_buf, Var) and l_off is not None
-    lines.append(
-      f"        pk_sh_lse[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qflat] + "
-      f"{log_fn}({em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qflat]);"
-    )
+    lines.append(f"        pk_sh_m[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qflat];")
+    lines.append(f"        pk_sh_l[pk_tid] = {em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qflat];")
   lines.append(f"        pk_sh_d[pk_tid] = {em.data(d_buf)}[({idx_t})({em.expr(d_off)}) + pk_qflat];")
   lines.append("      } else {")
-  lines.append("        pk_sh_lse[pk_tid] = 0.0f; pk_sh_d[pk_tid] = 0.0f;")
+  if use_lse:
+    lines.append("        pk_sh_lse[pk_tid] = 0.0f; pk_sh_d[pk_tid] = 0.0f;")
+  else:
+    lines.append("        pk_sh_m[pk_tid] = 0.0f; pk_sh_l[pk_tid] = 1.0f; pk_sh_d[pk_tid] = 0.0f;")
   lines.append("      }")
   lines.append("    }")
 
+  row_bound_arr = "pk_sh_lse" if use_lse else "pk_sh_m"
   if has_mask_buf:
     assert plan.mask_index_vars is not None and plan.mask_buf is not None and plan.mask_index is not None
     mi_v, mj_v = plan.mask_index_vars
@@ -3815,7 +3845,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines.append("      int pk_can_skip = 1;")
       lines.append(f"      for ({idx_t} pk_qi = 0; pk_qi < {bm}; ++pk_qi) {{")
       lines.append(
-        f"        if (pk_i0 + pk_qi < pk_M && !(pk_sh_lse[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
+        f"        if (pk_i0 + pk_qi < pk_M && !({row_bound_arr}[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
       )
       lines.append("      }")
       lines.append(f"      if (pk_can_skip) {{ {barrier} continue; }}")
@@ -3830,7 +3860,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines.append("      int pk_can_skip = 1;")
       lines.append(f"      for ({idx_t} pk_qi = 0; pk_qi < {bm}; ++pk_qi) {{")
       lines.append(
-        f"        if (pk_i0 + pk_qi < pk_M && !(pk_sh_lse[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
+        f"        if (pk_i0 + pk_qi < pk_M && !({row_bound_arr}[pk_qi] > pk_mfill + {skip_eps})) {{ pk_can_skip = 0; break; }}"
       )
       lines.append("      }")
       lines.append(f"      if (pk_can_skip) {{ {barrier} continue; }}")
@@ -4102,12 +4132,14 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines.append(f"        const {idx_t} {mj_v.name} = pk_gj;")
       lines.append(f"        pk_keep = ({em.expr(plan.mask_cond)});")
       lines.append("        if (!pk_keep) pk_sv = pk_mfill;")
-    if is_neg_inf_fill:
-      lines.append(
-        "        pk_pv = pk_keep ? pk_exp2_approx_f32((pk_sv - pk_sh_lse[pk_li]) * 1.4426950408889634f) : 0.0f;"
-      )
+    if use_lse:
+      p_expr_s = "pk_exp2_approx_f32((pk_sv - pk_sh_lse[pk_li]) * 1.4426950408889634f)"
     else:
-      lines.append("        pk_pv = pk_exp2_approx_f32((pk_sv - pk_sh_lse[pk_li]) * 1.4426950408889634f);")
+      p_expr_s = "(pk_exp2_approx_f32((pk_sv - pk_sh_m[pk_li]) * 1.4426950408889634f) / pk_sh_l[pk_li])"
+    if is_neg_inf_fill:
+      lines.append(f"        pk_pv = pk_keep ? {p_expr_s} : 0.0f;")
+    else:
+      lines.append(f"        pk_pv = {p_expr_s};")
     lines.append("        if (pk_keep) {")
     lines.append(f"          pk_dsv = pk_pv * (pk_dp_frag[{reg_i}] - pk_sh_d[pk_li]);")
     if plan.score_scale is not None:
@@ -4599,8 +4631,13 @@ def _generate_cce_bwd_matrix_unit(
 
   lines.append(f"  alignas(16) {sh_qual} float pk_sh_a[{bm * k_stride}];")
   lines.append(f"  alignas(16) {sh_qual} float pk_sh_b[{bn * k_stride}];")
+  use_lse = isinstance(lse_buf, Var) and lse_off is not None
   lines.append(f"  {sh_qual} float pk_sh_dl[{bn * s_stride}];")
-  lines.append(f"  {sh_qual} float pk_sh_lse[{bm}];")
+  if use_lse:
+    lines.append(f"  {sh_qual} float pk_sh_lse[{bm}];")
+  else:
+    lines.append(f"  {sh_qual} float pk_sh_m[{bm}];")
+    lines.append(f"  {sh_qual} float pk_sh_l[{bm}];")
   lines.append(f"  {sh_qual} float pk_sh_g[{bm}];")
   lines.append(f"  {sh_qual} {idx_t} pk_sh_tgt[{bm}];")
 
@@ -4619,20 +4656,24 @@ def _generate_cce_bwd_matrix_unit(
   lines.append(f"    if (pk_tid < {bm}) {{")
   lines.append(f"      const {idx_t} pk_qi = pk_i0 + pk_tid;")
   lines.append("      if (pk_qi < pk_m_end) {")
-  if isinstance(lse_buf, Var) and lse_off is not None:
+  if use_lse:
+    assert isinstance(lse_buf, Var) and lse_off is not None
     lines.append(f"        pk_sh_lse[pk_tid] = {em.data(lse_buf)}[({idx_t})({em.expr(lse_off)}) + pk_qi];")
   else:
     assert isinstance(m_buf, Var) and m_off is not None and isinstance(l_buf, Var) and l_off is not None
-    lines.append(
-      f"        pk_sh_lse[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qi] + "
-      f"logf({em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qi]);"
-    )
+    lines.append(f"        pk_sh_m[pk_tid] = {em.data(m_buf)}[({idx_t})({em.expr(m_off)}) + pk_qi];")
+    lines.append(f"        pk_sh_l[pk_tid] = {em.data(l_buf)}[({idx_t})({em.expr(l_off)}) + pk_qi];")
   lines.append(f"        pk_sh_g[pk_tid] = {em.data(g_buf)}[({idx_t})({em.expr(g_off)}) + pk_qi];")
   lines.append(f"        {idx_t} pk_tv = ({idx_t}){em.data(t_buf)}[({idx_t})({em.expr(t_off)}) + pk_qi];")
   lines.append("        if (pk_tv < 0) pk_tv += pk_N;")
   lines.append("        pk_sh_tgt[pk_tid] = pk_tv;")
   lines.append("      } else {")
-  lines.append("        pk_sh_lse[pk_tid] = 0.0f; pk_sh_g[pk_tid] = 0.0f; pk_sh_tgt[pk_tid] = -1;")
+  if use_lse:
+    lines.append("        pk_sh_lse[pk_tid] = 0.0f; pk_sh_g[pk_tid] = 0.0f; pk_sh_tgt[pk_tid] = -1;")
+  else:
+    lines.append(
+      "        pk_sh_m[pk_tid] = 0.0f; pk_sh_l[pk_tid] = 1.0f; pk_sh_g[pk_tid] = 0.0f; pk_sh_tgt[pk_tid] = -1;"
+    )
   lines.append("      }")
   lines.append("    }")
   lines.append(f"    {barrier}")
@@ -4714,9 +4755,14 @@ def _generate_cce_bwd_matrix_unit(
     lines.append(f"      const {idx_t} pk_gi = pk_i0 + pk_li;")
     lines.append("      float pk_dl = 0.0f;")
     lines.append("      if (pk_gi < pk_m_end && pk_gv < pk_N) {")
-    lines.append(
-      f"        const float pk_pv = pk_exp2_approx_f32((pk_s_frag[{reg_i}] - pk_sh_lse[pk_li]) * 1.4426950408889634f);"
-    )
+    if use_lse:
+      lines.append(
+        f"        const float pk_pv = pk_exp2_approx_f32((pk_s_frag[{reg_i}] - pk_sh_lse[pk_li]) * 1.4426950408889634f);"
+      )
+    else:
+      lines.append(
+        f"        const float pk_pv = pk_exp2_approx_f32((pk_s_frag[{reg_i}] - pk_sh_m[pk_li]) * 1.4426950408889634f) / pk_sh_l[pk_li];"
+      )
     lines.append("        pk_dl = pk_sh_g[pk_li] * ((pk_gv == pk_sh_tgt[pk_li] ? 1.0f : 0.0f) - pk_pv);")
     lines.append("      }")
     lines.append(f"      pk_sh_dl[pk_lv * {s_stride} + pk_li] = pk_dl;")

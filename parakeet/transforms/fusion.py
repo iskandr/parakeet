@@ -2227,21 +2227,49 @@ def fuse_two_pass_monoid(
         m_res = Var("wf_mean", t)
         zero_c = Const(0.0, t)
         one_c = Const(1.0, t)
+        # Guard non-finite means (+/-inf or NaN) so Chan's (ma + (mb - ma) * nb/nnew)
+        # does not turn (+inf, 1.0) or (+inf, +inf) into NaN via inf - inf, and use
+        # leaf m2 = x - x so NaN / +/-inf propagate NaN to variance (even on singletons).
+        both_fin = Var("wfin", Bool)
+        g_comb_stmts: list[ir.Stmt] = [
+          Assign(nnew, ops.prim("add", (na, nb), t)),
+          Assign(delta, ops.prim("sub", (mb, ma), t)),
+          Assign(
+            both_fin,
+            ops.prim(
+              "and",
+              (
+                ops.cmp("eq", ops.prim("sub", (ma, ma), t), zero_c),
+                ops.cmp("eq", ops.prim("sub", (mb, mb), t), zero_c),
+              ),
+              Bool,
+            ),
+          ),
+        ]
+        g_mnew = ops.select(both_fin, mnew, ops.prim("add", (ma, mb), t))
+        _FOLD_LAW_CACHE[_combiner_struct_key(g_comb_stmts, [na, ma, m2a], [nb, mb, m2b], [nnew, g_mnew, m2new])] = laws
+        wf_body = list(a.body)
+        if isinstance(f1.value, Var):
+          x_val: Expr = f1.value
+        else:
+          x_val = Var("wf_x", t)
+          wf_body.append(Assign(x_val, f1.value))
+        m2_leaf = ops.prim("sub", (x_val, x_val), t)
         wf_fold = ir.Fold(
           result=n_res,
           value=one_c,
           a=na,
           b=nb,
-          combine=comb_stmts,
+          combine=g_comb_stmts,
           combined=nnew,
           init=None,
           op="structured",
           carries=[
-            ir.Carry(m_res, f1.value, ma, mb, mnew),
-            ir.Carry(f2.result, zero_c, m2a, m2b, m2new),
+            ir.Carry(m_res, x_val, ma, mb, g_mnew),
+            ir.Carry(f2.result, m2_leaf, m2a, m2b, m2new),
           ],
         )
-        wf_red = IndexReduce(a.shape, a.index, list(a.body), [wf_fold], a.scope, a.home, a.parallel, a.loc)
+        wf_red = IndexReduce(a.shape, a.index, wf_body, [wf_fold], a.scope, a.home, a.parallel, a.loc)
         return [
           ir.If(
             ops.cmp("gt", total_expr, ops.ZERO),

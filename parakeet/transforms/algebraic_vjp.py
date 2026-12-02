@@ -576,20 +576,18 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
 
   row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
   row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
-  if lse_arr is not None:
-    lse_i: Expr = Load(lse_arr.buf, iadd(lse_arr.offset, row_i))
-  else:
-    lse_i = ops.prim(
-      "add",
-      (
-        Load(m_out.buf, iadd(m_out.offset, row_i)),
-        ops.prim("log", (Load(l_out.buf, iadd(l_out.offset, row_i)),), elt),
-      ),
-      elt,
-    )
   d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
   p_ij = Var("fbp", elt)
-  i_blk.append(Assign(p_ij, ops.prim("exp", (ops.prim("sub", (s_eff, lse_i), elt),), elt)))
+  if lse_arr is not None:
+    lse_i: Expr = Load(lse_arr.buf, iadd(lse_arr.offset, row_i))
+    p_expr: Expr = ops.prim("exp", (ops.prim("sub", (s_eff, lse_i), elt),), elt)
+  else:
+    # Compute exp(s - m) / l directly instead of exp(s - (m + log(l))) so large-magnitude
+    # row maxima (e.g. -1e9 on all-masked float32 rows) never absorb log(l) into m's ULP.
+    m_i = Load(m_out.buf, iadd(m_out.offset, row_i))
+    l_i = Load(l_out.buf, iadd(l_out.offset, row_i))
+    p_expr = ops.prim("div", (ops.prim("exp", (ops.prim("sub", (s_eff, m_i), elt),), elt), l_i), elt)
+  i_blk.append(Assign(p_ij, p_expr))
 
   dp_acc = emit_stage_dot(i_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, "fbdp", _inline_stage)
   ds_unscaled: Expr = ops.prim("mul", (p_ij, ops.prim("sub", (dp_acc, d_i), elt)), elt)
@@ -1240,13 +1238,10 @@ def _bwd_cce(tape, el, node, g: ArrayVal) -> None:
   # logit = dot(H[i], W[:, v])
   dot_acc = emit_stage_dot(i_blk, k_dim, h_st, i_lp, w_st, v_lp, elt, "cbdot", _inline_stage)
 
-  lse_i = ops.prim(
-    "add",
-    (Load(m_1d.buf, iadd(m_1d.offset, i_lp)), ops.prim("log", (Load(s_out.buf, iadd(s_out.offset, i_lp)),), elt)),
-    elt,
-  )
+  m_i = Load(m_1d.buf, iadd(m_1d.offset, i_lp))
+  s_i = Load(s_out.buf, iadd(s_out.offset, i_lp))
   p_iv = Var("cbp", elt)
-  i_blk.append(Assign(p_iv, ops.prim("exp", (ops.prim("sub", (dot_acc, lse_i), elt),), elt)))
+  i_blk.append(Assign(p_iv, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (dot_acc, m_i), elt),), elt), s_i), elt)))
 
   # target_i (handle negative index wraparound!)
   t_raw = Var("cbt_r", I)
@@ -2020,17 +2015,15 @@ def _bwd_ephemeral_pairwise_attn(tape, el, node, g: ArrayVal) -> None:
     def _seed_cot(s_eff: Expr) -> Expr:
       if is_softmax:
         assert d_arr is not None
-        lse_i = ops.prim(
-          "add",
-          (
-            Load(m_flat.buf, iadd(m_flat.offset, row_i)),
-            ops.prim("log", (Load(l_flat.buf, iadd(l_flat.offset, row_i)),), elt),
-          ),
-          elt,
-        )
+        m_i = Load(m_flat.buf, iadd(m_flat.offset, row_i))
+        l_i = Load(l_flat.buf, iadd(l_flat.offset, row_i))
         d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
         p_v = Var(f"{pfx}_p", elt)
-        inner_blk.append(Assign(p_v, ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)))
+        inner_blk.append(
+          Assign(
+            p_v, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), m_i), elt),), elt), l_i), elt)
+          )
+        )
         p_box.append(p_v)
         return ops.prim("mul", (p_v, ops.prim("sub", (dp_acc, d_i), elt)), elt)
       p_v = Var(f"{pfx}_p", elt)
@@ -2275,15 +2268,9 @@ def _bwd_ephemeral_row_summary_member(tape, el, node, g: ArrayVal) -> None:
     def _seed_cot(s_eff: Expr) -> Expr:
       ds_tot: Expr | None = None
       if g_lse is not None and m_flat is not None and s_flat is not None:
-        lse_i = ops.prim(
-          "add",
-          (
-            Load(m_flat.buf, iadd(m_flat.offset, row_i)),
-            ops.prim("log", (Load(s_flat.buf, iadd(s_flat.offset, row_i)),), elt),
-          ),
-          elt,
-        )
-        p_ij = ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)
+        m_i = Load(m_flat.buf, iadd(m_flat.offset, row_i))
+        s_i = Load(s_flat.buf, iadd(s_flat.offset, row_i))
+        p_ij = ops.prim("div", (ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), m_i), elt),), elt), s_i), elt)
         gl_i = Load(g_lse.buf, iadd(g_lse.offset, row_i))
         ds_tot = ops.prim("mul", (gl_i, p_ij), elt)
       if g_picked is not None and tgt_arr is not None:
