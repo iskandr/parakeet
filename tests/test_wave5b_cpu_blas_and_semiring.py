@@ -422,13 +422,17 @@ def test_cpu_blas_never_emitted_on_gpu_target(monkeypatch):
     np.testing.assert_allclose(_mm(a, b), a @ b, rtol=1e-3, atol=1e-3)
 
 
-def test_interchanged_gemm_rejects_mutated_accumulator_addressing():
+def test_interchanged_gemm_rejects_mutated_accumulator_addressing(monkeypatch):
   """_match_gemm_interchanged_if must verify accumulator lane addressing and loop bounds/steps;
   mutating init store, update store, update load, epilogue read, or loop step must return None."""
   import copy
 
   from parakeet.transforms import lowering
   from parakeet.transforms.analysis import BufferInfo, IndexFacts
+
+  # Force blas.available() -> True during compile-only trace_passes so platforms without
+  # BLAS (such as Windows CI) still elaborate the non-copied interchanged A.T @ B IR.
+  monkeypatch.setattr(pk_blas, "available", lambda: True)
 
   rng = np.random.default_rng(79)
   at = rng.standard_normal((32, 64)).astype(np.float64)
