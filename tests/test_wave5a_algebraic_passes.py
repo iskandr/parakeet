@@ -358,6 +358,11 @@ def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
     m = np.max(a)
     return m * np.sqrt(np.sum((a / m) ** 2))
 
+  @par.jit
+  def weighted_lp(x, w):
+    a = np.abs(x)
+    return np.sum(w * ((a / np.max(a)) ** 2))
+
   # Raw signed x must NOT fuse as rescaled Lp-norm (keeps 2-pass semantics)
   x_neg = np.array([-2.0, -1.0], dtype=np.float64)
   x_mix = np.array([-2.0, 1.0], dtype=np.float64)
@@ -387,6 +392,32 @@ def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
     assert np.isnan(lp_norm_abs(x_zero))
     assert np.isnan(lp_norm_abs(x_inf))
     np.testing.assert_allclose(lp_norm_abs(x_mixed_zero), 3.0, rtol=1e-12)
+
+  # Weighted Lp-norm preserves IEEE NaN from w * 0.0 (w in {nan, inf, -inf}) across scalar & parallel chunks
+  x_z1 = np.array([0.0, 1.0], dtype=np.float64)
+  w_fin = np.array([3.5, 2.0], dtype=np.float64)
+  n_reds_wlp = _inspect_pass(
+    weighted_lp,
+    (x_z1, w_fin),
+    "sibling fusion",
+    lambda fn: sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, ir.IndexReduce)),
+  )
+  assert n_reds_wlp == 1
+
+  rng = np.random.default_rng(2026)
+  x_long_z = np.concatenate([np.zeros(1024, dtype=np.float64), rng.uniform(0.5, 2.0, size=1024)])
+  w_long_fin = rng.uniform(0.5, 2.0, size=2048).astype(np.float64)
+  ref_long_fin = float(np.sum(w_long_fin * ((np.abs(x_long_z) / np.max(np.abs(x_long_z))) ** 2)))
+
+  with par.options(verify=True):
+    np.testing.assert_allclose(weighted_lp(x_z1, w_fin), 2.0, rtol=1e-12)
+    np.testing.assert_allclose(weighted_lp(x_long_z, w_long_fin), ref_long_fin, rtol=1e-10, atol=1e-10)
+    for bad_w in (np.nan, np.inf, -np.inf):
+      w_bad_small = np.array([bad_w, 1.0], dtype=np.float64)
+      assert np.isnan(weighted_lp(x_z1, w_bad_small)), f"expected NaN for small w0={bad_w}"
+      w_bad_long = w_long_fin.copy()
+      w_bad_long[0] = bad_w
+      assert np.isnan(weighted_lp(x_long_z, w_bad_long)), f"expected NaN for parallel chunk w0={bad_w}"
 
 
 def test_fusion_lse_and_softmin_masked_inf_scalar_and_parallel():

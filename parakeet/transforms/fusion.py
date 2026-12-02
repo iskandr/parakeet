@@ -2106,12 +2106,14 @@ def fuse_two_pass_monoid(
           ]
           ra = _pow_expr(ops.prim("div", (ma, safe_m), t), p_val, t)
           rb = _pow_expr(ops.prim("div", (mb, safe_m), t), p_val, t)
-          snew = ops.select(
-            is_zero, zero_c, ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t)
-          )
+          # Note: when is_zero holds (ma == mb == 0), safe_m == 1 so ra == rb == 0,
+          # keeping sa * 0.0 + sb * 0.0 so IEEE NaN (e.g. from inf * 0.0 or NaN * 0.0)
+          # propagates cleanly across both scalar steps and parallel chunk merges.
+          snew = ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t)
           _FOLD_LAW_CACHE[_combiner_struct_key(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])] = laws
           extra_body, w_val = _clone_weight(w_expr)
-          elem_s = ops.select(ops.cmp("eq", f1.value, zero_c), zero_c, w_val)
+          zero_elem = zero_c if w_expr is None else ops.prim("mul", (w_val, zero_c), t)
+          elem_s = ops.select(ops.cmp("eq", f1.value, zero_c), zero_elem, w_val)
           s_raw = Var("lp_s_raw", t)
           carry = ir.Carry(s_raw, elem_s, sa, sb, snew)
           fused_fold = ir.Fold(
