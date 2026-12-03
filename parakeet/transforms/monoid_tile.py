@@ -56,6 +56,7 @@ from ..syntax.ir import (
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imod, imul, iprod
 from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
 from .analysis import BufferInfo, IndexFacts, TileInterval, buffer_accesses, is_pure_expr, tile_predicate_guards
+from .fusion import _is_weight_overflow_safe
 from .lowering import row_major_index
 from .simplify import drop_buffers
 
@@ -5702,6 +5703,8 @@ def _try_split_lse_from_consumer(
   facts: IndexFacts,
   binfo: BufferInfo,
   owner: Scope,
+  *,
+  fast_math: bool = False,
 ) -> tuple[ir.Alloc, IndexMap, IndexMap] | None:
   """Fission a ``sum([w *] exp(S - m))`` (or ``max(S) + sum([w *] exp(S - m))``)
   reduction out of a mixed consumer ``IndexMap(*batch, M)`` that also performs
@@ -5752,9 +5755,19 @@ def _try_split_lse_from_consumer(
       return True
     if isinstance(fv, Prim) and fv.op == "mul" and len(fv.args) == 2:
       a, b = fv.args
-      if _is_exp_sub(a) and is_pure_expr(b) and not _expr_uses_uids(b, {score_buf.uid}):
+      if (
+        _is_exp_sub(a)
+        and is_pure_expr(b)
+        and not _expr_uses_uids(b, {score_buf.uid})
+        and _is_weight_overflow_safe(b, fast_math)
+      ):
         return True
-      if _is_exp_sub(b) and is_pure_expr(a) and not _expr_uses_uids(a, {score_buf.uid}):
+      if (
+        _is_exp_sub(b)
+        and is_pure_expr(a)
+        and not _expr_uses_uids(a, {score_buf.uid})
+        and _is_weight_overflow_safe(a, fast_math)
+      ):
         return True
     return False
 
@@ -6019,6 +6032,8 @@ def _split_mixed_lse_consumers(
   facts: IndexFacts,
   binfo: BufferInfo,
   owner: Scope,
+  *,
+  fast_math: bool = False,
 ) -> tuple[list[Stmt], bool]:
   """Pre-pass before monoidal tiling that fissions LSE reductions out of mixed
   consumer maps (such as CCE ``lse - correct``) reading a local 2D score matrix."""
@@ -6029,7 +6044,7 @@ def _split_mixed_lse_consumers(
       sub_facts.activate_nonempty(s.shape)
     sub_owner = s.scope if hasattr(s, "scope") and isinstance(s.scope, Scope) else owner
     for b in ir.sub_blocks(s):
-      b[:], c = _split_mixed_lse_consumers(b, sub_facts, binfo, sub_owner)
+      b[:], c = _split_mixed_lse_consumers(b, sub_facts, binfo, sub_owner, fast_math=fast_math)
       changed |= c
 
   splits: dict[int, list[Stmt]] = {}
@@ -6088,7 +6103,7 @@ def _split_mixed_lse_consumers(
             continue
         if p not in splits:
           sp = _try_split_lse_from_consumer(
-            t, score_buf, m_buf, m_map, batch_shape, m_dim, n_dim, elt, f_scan, binfo, owner
+            t, score_buf, m_buf, m_map, batch_shape, m_dim, n_dim, elt, f_scan, binfo, owner, fast_math=fast_math
           )
           if sp is not None:
             splits[p] = list(sp)
@@ -6114,9 +6129,10 @@ def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
     return
   target = getattr(options, "target", None)
   cpu_blas = bool(getattr(options, "blas", False) and not (target is not None and target.is_gpu))
+  fast_math = bool(getattr(options, "fast_math", False))
   binfo0 = BufferInfo.analyze(fn)
   facts0 = IndexFacts.from_function(fn)
-  fn.body[:], _ = _split_mixed_lse_consumers(fn.body, facts0, binfo0, fn.scope)
+  fn.body[:], _ = _split_mixed_lse_consumers(fn.body, facts0, binfo0, fn.scope, fast_math=fast_math)
   for _ in range(4):
     gone: set[int] = set()
     binfo = BufferInfo.analyze(fn)

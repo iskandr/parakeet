@@ -183,6 +183,13 @@ def _cce_lse_plus_reg(h, w):
   return np.mean(lse + reg)
 
 
+def _weighted_lse_plus_reg(h, w, b):
+  s = h @ w.T
+  m = np.max(s, axis=-1, keepdims=True)
+  lse = m[:, 0] + np.log(np.sum(b * np.exp(s - m), axis=-1))
+  return lse + np.sum(h * h, axis=-1)
+
+
 def _pairwise_lse(x, y):
   d2 = np.sum((x[:, None, :] - y[None, :, :]) ** 2, axis=-1)
   s = -d2
@@ -371,6 +378,24 @@ def test_numerical_parity_cce_fwd_and_lse_reg():
   bad_target[3] = 500
   with pytest.raises(IndexError):
     j_cce(h, w, bad_target)
+
+
+def test_numerical_parity_weighted_lse_mixed_consumer_no_spurious_overflow():
+  """Unrestricted runtime weights in a mixed-consumer LSE must NOT spuriously
+  overflow under default fast_math=False (#266 / PR #268 review)."""
+  h = np.ones((2, 1), dtype=np.float64)
+  w = np.array([[0.0], [0.0], [2.0]], dtype=np.float64)
+  b = np.array([1e308, 1e308, 1.0], dtype=np.float64)
+
+  ref = _weighted_lse_plus_reg(h, w, b)
+  assert np.all(np.isfinite(ref))
+
+  j_wlse = par.jit(_weighted_lse_plus_reg)
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, blas=False, fast_math=False, verify=True):
+      got = j_wlse(h, w, b)
+      assert np.all(np.isfinite(got))
+      np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
 
 
 def test_numerical_parity_softmax_2d_edge_cases():
