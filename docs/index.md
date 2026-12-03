@@ -105,53 +105,68 @@ those libraries are imported.
 <div class="pk-prim-grid" markdown>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Idiomatic Python, NumPy &amp; PyTorch</strong> <span class="pk-pill">Surface</span></div>
+<div class="pk-prim-head"><strong>Arrays, NumPy &amp; Python Libraries</strong> <span class="pk-pill">Surface</span></div>
 
-Compile NumPy broadcasting, comprehensions, loops, plain Python classes
-(`@dataclass`, `par.nn.Module`), native **`par.jit(torch.nn.Module)`**,
+Compile NumPy arrays, broadcasting, comprehensions, loops, compile-time structs
+(`@dataclass`, `par.nn.Module`), **`par.jit(torch.nn.Module)`**,
 `pandas.DataFrame` (`query`/`eval`/`groupby`/`merge_asof`), Apache Arrow,
 SciPy, xarray, and `RaggedArray` — or write explicit operators (`par.map`,
-`par.reduce`, `par.fold`, `par.scan`, `par.scatter_reduce`, `par.wavefront`).
+`par.reduce`, `par.ireduce`, `par.fold`, `par.scan`, `par.scatter_reduce`,
+`par.wavefront`).
 
-[Language &amp; OOP](language.md) · [PyTorch guide](pytorch.md) · [pandas &amp; Arrow](wrappers.md)
+[Arrays &amp; types](language.md) · [PyTorch guide](pytorch.md) · [pandas &amp; Arrow](wrappers.md)
 </div>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Algebraic Graph Optimization &amp; Tiling</strong> <span class="pk-pill">Algebra</span></div>
+<div class="pk-prim-head"><strong>5-Op SSA Core &amp; Algebraic Optimization</strong> <span class="pk-pill">Algebra</span></div>
 
-Infers algebraic properties per specialization (`spec.algebra`) over a unified
-**`AlgebraicGraph`**, driving Generalized Variable Elimination (GVE),
-cross-statement contraction-marginal and contraction-scan pushdown,
-rescaled-monoid FlashAttention / Cut Cross-Entropy tiling, and chunkwise
-State-Space Duality (Mamba-2).
+Elaborates array expressions directly into a 5-op value-level SSA core
+(`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), infers `Fold` / `Semiring` /
+`Homomorphism` laws per specialization (`spec.algebra`), and runs GVE,
+contraction pushdown, rescaled-monoid tiling (FlashAttention, CCE, RBF), and
+chunkwise State-Space Duality.
 
-[Algebraic optimization](algebra.md) · [Rewrite catalog](rewrites.md) · [Index-space IR](primitives.md)
+[Compiler architecture](internals.md) · [5-Op SSA &amp; Index IR](primitives.md) · [Algebraic optimization](algebra.md)
 </div>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Composable Autodiff &amp; Deep-Model Outlining</strong> <span class="pk-pill">Autodiff</span></div>
+<div class="pk-prim-head"><strong>Pre-Tile Autodiff &amp; Deep-Model Outlining</strong> <span class="pk-pill">Autodiff</span></div>
 
 Reverse (`grad`, `value_and_grad`, `vjp`, `jacrev`), forward (`jvp`, `linearize`,
-`jacfwd`), and higher-order (`hvp`, `hessian`) AD emit the same `Index*` IR,
-with algebraic rematerialization and `O(√T)` checkpointed loops. Repeated layers
-outline automatically into `CallSub`, keeping compile time and IR size **$O(1)$
-in model depth**.
+`jacfwd`), and higher-order (`hvp`, `hessian`) AD differentiate the SSA operator
+graph *before* unified `IndexTile` scheduling, with general rematerialization
+and `O(√T)` checkpointed loops. Repeated layers outline into `CallSub` for
+**$O(1)$ compile time in depth**.
 
-[Automatic differentiation](autodiff.md) · [Compiler pipeline](internals.md)
+[Automatic differentiation](autodiff.md) · [Rewrite catalog](rewrites.md)
 </div>
 
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Multi-Core CPU, Metal &amp; NVIDIA CUDA</strong> <span class="pk-pill">Targets</span></div>
 
-Compiles one Python function to multi-core CPU (BLAS + SIMD + cache tiling),
-Apple Metal (`simdgroup_matrix`), or NVIDIA CUDA: zero-header NVRTC, Direct
-PTX (`cuda_compiler="ptx"`), `cublasLt` `fp16`/`bf16`, TF32 WMMA, **Concurrent
-CUDA Graph DAGs**, and automatic **`vram_budget_bytes` out-of-core streaming**.
+Compiles one Python function to multi-core CPU (OpenMP / threads + SIMD +
+cache tiling), Apple Metal (`simdgroup_matrix`), or NVIDIA CUDA (NVRTC, Direct
+PTX, `mma.sync`, **Concurrent CUDA Graph DAGs**, and `vram_budget_bytes`
+streaming), with late-matched `cblas_?gemm` / `cublasLt` used unless compiled
+fusion wins.
 
 [Backends &amp; VRAM streaming](backends.md) · [Performance](performance.md) · [Benchmarks](release-benchmarks.md)
 </div>
 
 </div>
+
+## How Parakeet compiles a program
+
+Every NumPy expression, comprehension, `par.*` call, PyTorch module, and pandas
+pipeline elaborates directly into coordinate-driven array operators — with no
+separate middle-end indexification pass — before algebraic optimization,
+pre-tile autodiff, unified `IndexTile` scheduling, late alias-safe
+bufferization, and target lowering:
+
+<figure markdown="span">
+  ![Parakeet compiler visual abstract: Python array syntax through staged elaboration, 5-op value-level SSA core, algebraic graph and SSA autodiff, unified IndexTile scheduling and late bufferization, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS](assets/diag-compiler-overview.svg)
+  <figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md) and [Index-space IR &amp; tiling](primitives.md) for the full walkthrough.</figcaption>
+</figure>
 
 ## Choose your starting point
 

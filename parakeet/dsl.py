@@ -28,7 +28,6 @@ from dataclasses import dataclass
 import numpy as _np
 
 from . import api, config, prims
-from .array_program import TensorSpec, cond, einsum, for_loop, gather, program
 from .index import FrozenHashTable, SortedIndex
 from .lib.adverbs import (
   _DSL_MAX,
@@ -358,12 +357,6 @@ def show_rewrite(fn, *args, backend: str | None = None, blas: bool = False, **op
 
 
 __all__ = [
-  "TensorSpec",
-  "cond",
-  "einsum",
-  "for_loop",
-  "gather",
-  "program",
   "BlockMask",
   "FrozenHashTable",
   "RaggedArray",

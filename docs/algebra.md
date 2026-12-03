@@ -1,33 +1,46 @@
 # Algebraic graph & optimization
 
 This page explains how Parakeet infers mathematical properties **per
-specialization** (alongside types, ranks, shapes, and layouts), lifts its
-coordinate-driven [`Index*` IR](primitives.md) into a unified
-**`AlgebraicGraph`**, and applies structure-driven rewrites — accelerating
-attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF, IIR filters,
-and state-space models with the exact same general passes rather than hardcoded
-layer names.
+specialization** (alongside types, ranks, shapes, and layouts), builds a unified
+**`AlgebraicGraph`** over the [5-op value-level SSA core and `Index*` IR](primitives.md),
+caches analyses incrementally in `AnalysisContext`, and applies structure-driven
+rewrites — accelerating attention, Cut Cross-Entropy, GBDT histograms, 1-NN,
+Gaussian RBF, IIR filters, and state-space models with the exact same general
+passes rather than hardcoded layer names.
 
 ---
 
 ## 1. Core `AlgebraicGraph` (`AlgExpr` + `AlgebraicRelation`) {#algebraic-property-inference}
 
 Defined in `parakeet/transforms/algebraic_graph.py`, `AlgebraicGraph` provides a
-single finite, non-recursive DAG used by `Specialization.algebra`, VRAM
-streaming (`memory_budget.py`), and algebraic analysis:
+single finite, non-recursive DAG used by `Specialization.algebra`,
+`AnalysisContext`, VRAM streaming (`memory_budget.py`), and algebraic rewrites:
 
 ### Operator nodes (`AlgExpr`)
 
-| Node | Aligned `Index*` IR | Semantics |
+| Node | 5-Op SSA / `Index*` IR | Semantics |
 |---|---|---|
 | `InputNode` | External parameter | Scalar or tensor parameter leaf with `Extent` / `SegmentedAxis` axes |
 | `CoordNode` | Index coordinate | First-class coordinate leaf (`arange`, `imap(lambda i: i**2, (N,))`, causal masks) |
-| `MapExpr` | `IndexMap` | Independent functor over rectangular (`Extent`) or ragged (`SegmentedAxis`) axes; tracks `linear_in` & `separable_op` |
-| `ReduceExpr` | `IndexReduce` | Contraction / marginal over eliminated axes; attaches inferred `CoupledGroupLaw` & `SemiringLaw` |
-| `ScatterExpr` | `IndexScatter` | Indexed / grouped accumulation into destination buckets with associative ops |
-| `ExpandExpr` | `IndexExpand` / `IndexFilter` | `1-to-K` ragged domain expansion (`is_filter=True` is the `0/1` boolean compaction case) |
-| `RecurrenceExpr` | `IndexScan` / `IndexWavefront` | Causal dependence over any acyclic offset cone (unifying 1D scans, order-k IIR, and N-D wavefronts) |
+| `MapExpr` | `SSAMap` / `IndexMap` | Independent functor over rectangular (`Extent`) or ragged (`SegmentedAxis`) axes; tracks `linear_in` & `separable_op` |
+| `ReduceExpr` | `SSAReduce` / `IndexReduce` | Contraction / marginal over eliminated axes; attaches inferred `CoupledGroupLaw` & `SemiringLaw` |
+| `RecurrenceExpr` | `SSARecur` / `IndexScan` / `IndexWavefront` | Causal dependence over any acyclic offset cone (unifying 1D scans, order-k IIR, and N-D wavefronts) |
+| `ExpandExpr` | `SSAExpand` / `IndexExpand` / `IndexFilter` | `1-to-K` ragged domain expansion (`is_filter=True` is the `0/1` boolean compaction case) |
+| `ScatterExpr` | `SSAScatter` / `IndexScatter` | Indexed / grouped accumulation into destination buckets with associative ops (or ordered `assign`) |
 | `CondExpr` / `LoopExpr` / `OpaqueOp` | `If` / `ForRange` / `While` / opaque calls | Structured control flow and explicit semantic boundaries |
+
+### Incremental `AnalysisContext` caching
+
+Across middle-end passes, a single `AnalysisContext` caches `(def_use,
+index_facts, buffer_alias, algebraic_laws, algebraic_graph)`:
+
+* Local expression edits re-index only the modified statement's `def_use` while
+  keeping `index_facts` and structurally hashed `Fold` combiner laws intact.
+* Statement insertions, deletions, fusions, and outlining mark only affected
+  connected components of `algebraic_graph` dirty rather than rebuilding every
+  analysis from scratch.
+* Under verifier mode (`config.verify = True` / `PARAKEET_VERIFY_ANALYSIS=1`),
+  incremental state is checked against a full rebuild after every rewriting pass.
 
 ### Cross-statement & cross-output relations (`AlgebraicRelation`)
 
@@ -254,10 +267,14 @@ readout:
 <a id="law-2-algebraic-rematerialization-in-reverse-mode-ad"></a>
 
 Rather than saving `O(T²)` attention scores or `O(M · V)` logits on the
-backward tape, `algebraic_vjp.py` saves compact `O(T · D)` sufficient
-statistics (`(Q, K, V, O, lse)` for `flash_monoid_bwd`, `(H, W, targets, lse)`
-for `cce_bwd`) and recomputes score tiles on-chip during backprop (composing
-cleanly with forward-over-reverse `par.hvp`):
+backward tape, reverse-mode AD applies a general rematerialization policy
+**before** unified `IndexTile` scheduling: any pure `Map` intermediate whose
+element count exceeds its producers (such as `S: M × N` from `Q: M × D, K: N × D`
+or logits `Z: M × V` from `H: M × D, W: D × V`) is marked rematerializable from
+compact `O(M)` / `O(M · D)` sufficient statistics (`(Q, K, V, O, m, l)` or
+`(H, W, targets, lse)`). Unified `IndexTile` scheduling then tiles both forward
+and backward score recomputation on-chip (composing cleanly with
+forward-over-reverse `par.hvp`):
 
 <figure markdown="span">
   ![Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip](assets/diag-rematerialization.svg)

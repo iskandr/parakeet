@@ -1,10 +1,12 @@
 # Automatic differentiation
 
 This page covers Parakeet's composable forward-, reverse-, and higher-order
-differentiation APIs. Because Parakeet differentiates directly at the `Index*`
-operator level — not via a separate backward runtime — forward passes, VJPs,
-JVPs, and Hessians all flow through the same fusion, algebraic
-rematerialization, outlining, and CPU/GPU tiling pipeline.
+differentiation APIs. Because Parakeet differentiates directly on the
+[5-op value-level SSA / coordinate-driven operator IR](primitives.md)
+**before** `IndexTile` locality scheduling — not via a separate backward runtime
+— forward passes, VJPs, JVPs, and Hessians all flow through the same algebraic
+simplification, general rematerialization, outlining, unified CPU/GPU tiling,
+and alias-safe late bufferization pipeline.
 
 ## Forward mode vs. reverse mode
 
@@ -108,21 +110,38 @@ def train_steps(w, b, x, y, lr, steps):
 
 ---
 
-## Algebraic rematerialization & `@par.checkpoint`
+## Pre-tile SSA differentiation, rematerialization & `@par.checkpoint`
 
-Rather than saving quadratic forward tapes, Parakeet's algebraic VJP rules save
-compact sufficient statistics and recompute score tiles on-chip:
+Parakeet follows a single-owner pass order: **autodiff differentiates the
+value-level operator graph *before* `IndexTile` scheduling and late
+`bufferize`**.
 
-* **Attention (`flash_monoid_bwd`):** saves `(Q, K, V, O, lse)` (`O(T · D)`),
-  recomputing `P = exp(S − lse)` tile-by-tile (and composes with `par.hvp`).
-* **Cut Cross-Entropy (`cce_bwd`):** saves `(H, W, targets, lse)`, avoiding the
-  `M × V` logit tape.
-* **LayerNorm / RMSNorm & softmax:** collapse backward graphs into a single pass.
+* **General rematerialization policy:** when differentiating a pure `Map`
+  intermediate whose element count exceeds its producers (for example `M × N`
+  attention scores from `Q: M × D, K: N × D`, or `M × V` cross-entropy logits
+  from `H: M × D, W: D × V`), AD marks it rematerializable and saves only
+  compact `O(M)` / `O(M · D)` summaries (`(Q, K, V, O, m, l)` or
+  `(H, W, targets, lse)`).
+* **One unified `IndexTile` scheduler for forward and backward:** because the
+  emitted VJP uses standard `Map` / `Reduce` / `Scatter` / `Recur` nodes, the
+  exact same tiled streaming monoid scheduler tiles both forward and backward
+  passes across softmax, softcap, ALiBi, sigmoid, RBF, L1 attention, and Cut
+  Cross-Entropy (and composes cleanly with `par.hvp`).
+* **Exact structural adjoints:**
+  * Repeated gathers (`X[idx[i]]`) and partial injective slices
+    (`X[start + i * step]`) emit `Scatter(Fold(add))` initialized to zeros,
+    summing duplicate cotangents accurately and leaving untouched positions zero.
+  * Nonlinear `Recur` / `IndexWavefront` operators preserve $O(\sqrt{T})$ /
+    $O(\sqrt{M + N})$ hyperplane checkpointing and differentiate along the
+    reversed offset cone (`-δ`) with singular-subderivative guards.
+* **Copy-on-write primal safety during late `bufferize`:** functional SSA
+  updates (`SetItem`, `SetSlice`) reuse buffers in-place only when no saved AD
+  primal or later consumer remains live past the mutation point.
 * **`@par.checkpoint`:** decorate any helper block to recompute its forward
   intermediates during reverse AD instead of storing them.
 
-See [Algebraic rematerialization](algebra.md#algebraic-rematerialization) for
-details.
+See [Algebraic rematerialization](algebra.md#algebraic-rematerialization) and
+the [compiler architecture overview](internals.md) for details.
 
 ---
 

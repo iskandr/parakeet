@@ -1,14 +1,36 @@
-# Language, types & OOP
+# Arrays, types & Python subset
 
-This page defines Parakeet's compiled core language: which Python values,
-scalar/array types, containers, classes, and control-flow constructs compile,
-and how call-time specialization turns untyped Python functions into typed
-native kernels.
+Parakeet is a **data-parallel, array-oriented compiler**. Every runtime value in
+a compiled function is a typed scalar or an N-dimensional array (or a flat
+columnar representation such as a `RaggedArray`, `MaskedArray`, or lookup
+index). Python control flow, comprehensions, helper functions, and structural
+containers all lower onto coordinate-driven array operators during
+call-time specialization.
 
-Every runtime value has a concrete scalar dtype or array rank known at
-specialization time, while structural Python abstractions — classes,
-dataclasses, tuples, fixed-key dicts, slices, closures, and functions —
-dissolve completely during compilation.
+Structural Python abstractions — tuples, fixed-key dicts, `@dataclass`es, plain
+classes, `par.nn.Module`, slices, and closures — have **no runtime object
+model**: they dissolve completely at compile time into plain arrays and scalars.
+
+---
+
+## Data-parallel arrays & indexing
+
+Arrays are Parakeet's core computational value. Views (`x[1:-1, ::2]`, `.T`,
+`np.newaxis`, `np.broadcast_to`) are zero-copy coordinate arithmetic that fuses
+away during elaboration rather than allocating copies.
+
+| Array / index type | Runtime representation | Highlights |
+|---|---|---|
+| `np.ndarray` | `ArrayType(dtype, rank, layout, unit_axes)` | N-D dense arrays; views (slices, `.T`, `newaxis`, broadcasting) compile to zero-copy index arithmetic |
+| `par.RaggedArray` | Flat `values` + 1D CSR `offsets` | Variable-length rows, strings, and sequences; supports `[i]`, `[start:stop]`, `[mask]`, `[indices]`, and `par.grad` |
+| `par.MaskedArray` | `(data, valid)` array pair | Null-propagating arithmetic, Arrow validity bitmaps, guarded `Reduce(where=)` |
+| `par.EncodedArray` | Integer `codes` + `domain` + optional `valid` | Dictionary-encoded Arrow arrays & pandas `Categorical` (`col == "label"`, `.static_strings()`) |
+| `par.BitPackedArray` / `PackedRows` | Packed 1-, 2-, or 4-bit word views | `packed_hamming`, `packed_tanimoto`, `rolling_codes`, `reverse_complement_words` |
+| `par.Alphabet` / `par.Vocab` | 256-entry L1-resident categorical LUT | Fast sequence and token encoding (`DNA[seq]`, `vocab.encode(text)`) |
+| `par.FrozenHashTable` / `par.SortedIndex` | Compiled open-addressing hash table / sorted key lookup | Compiled joins, membership queries, and runtime dict comprehensions |
+| Numeric lists & local `[]` | Numeric literals/comprehensions build arrays; local `[]` unbox at compile time or promote to growable CPU buffers | Use `par.fixed_list(cap, dtype)` inside parallel CPU/GPU bodies |
+| Constant `set` / `frozenset` & local `set()` | Constant ASCII char sets lower to 256-byte LUTs; local `set()` compiles for homogeneous scalar/tuple/byte keys | Supports `add`, `update`, `discard`, `in`, `len`, `sorted` |
+| `collections.defaultdict(list\|set\|int\|float)` | Compiled build-then-freeze posting index | Write phase (`append`/`add`/`+=`) freezes on first read (`d.items()`, `d.get(k, ())`) |
 
 ---
 
@@ -36,60 +58,13 @@ graphs) raise a `TypeError` immediately at the call boundary.
 
 ---
 
-## Container types & OOP records
-
-| Container / Python type | Compiled representation | Highlights |
-|---|---|---|
-| `np.ndarray` | `ArrayType(dtype, rank, layout, unit_axes)` | Views (slices, `.T`, `newaxis`, `broadcast_to`) are zero-copy index arithmetic |
-| `par.RaggedArray` | Flat `values` + 1D CSR `offsets` | Variable-length rows/strings/sequences; supports `[i]`, `[start:stop]`, `[mask]`, `[indices]`, and `par.grad` |
-| `par.MaskedArray` | Compile-time `(data, valid)` record | Null-propagating arithmetic, Arrow validity bitmaps, `IndexReduce(where=)` |
-| `par.EncodedArray` | Integer `codes` + `domain` + optional `valid` | Dictionary-encoded Arrow arrays & pandas `Categorical` (`col == "label"`, `.static_strings()`) |
-| `par.BitPackedArray` / `PackedRows` | Packed 1-, 2-, or 4-bit word views | `packed_hamming`, `packed_tanimoto`, `rolling_codes`, `reverse_complement_words` |
-| `@dataclass`, `NamedTuple`, `SimpleNamespace`, plain Python classes, `par.nn.Module` | Compile-time records (zero `PyObject` overhead) | Methods, `@property`, `@staticmethod`, `@classmethod`, `super()` inheritance, class constants, operator dunders, functional field rebinding |
-| Fixed string-key `dict` | Compile-time record keyed by literal strings | `{**d, k: v}`, comprehensions, `.get()`, `.keys()`, `.values()`, `.items()`, `k in d` |
-| Constant `set` / `frozenset` & local `set()` | Constant sets lower ASCII chars to 256-byte LUTs; local `set()` compiles for homogeneous scalar/tuple/byte keys | Supports `add`, `update`, `discard`, `in`, `len`, `sorted` |
-| `collections.defaultdict(list\|set\|int\|float)` | Compiled build-then-freeze posting index | Write phase (`append`/`add`/`+=`) freezes on first read (`d.items()`, `d.get(k, ())`) |
-| `par.Alphabet` / `par.Vocab` | 256-entry L1-resident categorical LUT | Zero-boilerplate sequence/token encoding (`DNA[seq]`, `vocab.encode(text)`) |
-| Numeric lists & local `[]` | Numeric literals/comprehensions build arrays; local `[]` unbox at compile time or promote to growable CPU buffers | Use `par.fixed_list(cap, dtype)` inside parallel CPU/GPU bodies |
-| `par.FrozenHashTable` / `par.SortedIndex` | Compiled open-addressing hash table / sorted key lookup | Fast compiled joins and runtime dict comprehensions |
-
-### Ordinary Python classes without boilerplate
-
-User-defined classes work inside `@par.jit` and `par.grad` without decorators,
-type annotations, or `__slots__`:
-
-```python
-class Portfolio:
-  fee = 0.001
-
-  def __init__(self, shares, price):
-    self.shares = shares
-    self.price = price
-
-  @property
-  def value(self):
-    return self.shares * self.price * (1.0 - self.fee)
-
-  def scale(self, factor):
-    self.shares = self.shares * factor  # functional local rebind
-    return self
-```
-
-* Attribute updates (`self.x = v`) functionally rebind the local record chain
-  inside `@par.jit` (and differentiate cleanly under `par.grad` / `par.jvp`),
-  leaving the caller's Python object unchanged. Always return updated objects.
-* Walk arbitrary nested tuples, dicts, dataclasses, and `par.nn.Module` trees
-  with `par.tree_map` and `par.tree_map_arrays`.
-
----
-
 ## Static specialization & symbolic shapes
 
 Parakeet separates **static structure** (compiled into the specialization key)
 from **dynamic runtime extents**:
 
 * **What enters the specialization key:** scalar types, array `(dtype, rank,
-  layout, unit_axes)`, container schemas (tuple length, record class, dict keys,
+  layout, unit_axes)`, container schemas (tuple length, struct class, dict keys,
   callable identity), and any parameter demanded as a compile-time constant
   (`axis=`, `keepdims=`, `dtype=`).
 * **What stays dynamic:** concrete array lengths. One compiled binary serves
@@ -112,21 +87,67 @@ from **dynamic runtime extents**:
 |---|---|
 | `=`, tuple unpack, `+=`, `:=`, `del`, `pass` | `try` / `except` / `finally` |
 | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons (`0 <= i < n`) | `with` context managers |
-| `for` (ranges, arrays, tuples, dicts, sets, records, `zip`, `enumerate`, `itertools`), `while`, loop `else`, `break`, `continue`, early `return` | Generators (`yield` / `yield from`), `async def` |
+| `for` (ranges, arrays, tuples, dicts, sets, structs, `zip`, `enumerate`, `itertools`), `while`, loop `else`, `break`, `continue`, early `return` | Generators (`yield` / `yield from`), `async def` |
 | Nested `def`, `lambda`, closures, `*args`/`**kwargs`, `functools.partial`, `operator.*` | Direct or mutual recursion (helpers inline at compile time) |
 | `assert`, `raise` built-in exceptions (literal message) | `global` / `nonlocal` mutation, `import` / `class` inside `@jit` |
 | Compile-time f-strings & `str` methods, `sorted(..., reverse=...)` | `print()`, file I/O, runtime string formatting |
 
 ### Comprehension lowering
 
-* **Independent multi-clause** (`[f(x, y) for x in xs for y in ys]`) compiles to
-  a parallel N-D `IndexMap` and fuses into consumers like `sum(...)`.
+* **Independent multi-clause** (`[f(x, y) for x in xs for y in ys]`) elaborates
+  to a parallel N-D `Map` (`IndexMap`) and fuses directly into consumers like
+  `sum(...)`.
 * **Dependent or filtered** (`[kmer(r, j) for r in reads for j in range(len(r) - k + 1)]`,
   `[r for r, q in zip(reads, quals) if np.mean(q) >= 25.0]`) lowers to two-pass
-  parallel prefix-sum expansion (`IndexExpand`), returning a `RaggedArray` when
-  elements are variable-length slices.
+  parallel prefix-sum expansion (`Expand` / `IndexExpand`), returning a
+  `RaggedArray` when elements are variable-length slices.
 * **Runtime dict/set comprehensions** (`{k: v for k, v in zip(ks, vs) if v > 0}`)
   lower to `SortedIndex` / deduplicated sorted arrays (`np.unique`).
+
+---
+
+## Compile-time Python structs & modules
+
+Parakeet is **not** an object-oriented runtime: there is no heap object
+allocation, dynamic method dispatch, or `PyObject` boxing inside compiled code.
+Instead, Python classes, `@dataclass`es, `NamedTuple`s, `SimpleNamespace`,
+fixed string-key `dict`s, and `par.nn.Module` act strictly as **compile-time
+structs** for grouping arrays, scalars, and helper methods. During elaboration,
+every struct dissolves completely into its leaf arrays and scalars, and method
+calls inline statically.
+
+| Python grouping construct | Compile-time lowering |
+|---|---|
+| `@dataclass`, `NamedTuple`, `SimpleNamespace`, plain Python classes, `par.nn.Module` | Flattened to leaf arrays/scalars at specialization time; supports methods, `@property`, `@staticmethod`, `@classmethod`, `super()`, class constants, operator dunders, and functional field rebinding |
+| Fixed string-key `dict` | Flattened to a compile-time record keyed by literal strings (`{**d, k: v}`, comprehensions, `.get()`, `.keys()`, `.values()`, `.items()`, `k in d`) |
+| `tuple` | Flattened positional compile-time bundle (unpacking, indexing, slicing, concatenation) |
+
+User-defined structs work inside `@par.jit` and `par.grad` without decorators,
+type annotations, or `__slots__`:
+
+```python
+class Portfolio:
+  fee = 0.001
+
+  def __init__(self, shares, price):
+    self.shares = shares
+    self.price = price
+
+  @property
+  def value(self):
+    return self.shares * self.price * (1.0 - self.fee)
+
+  def scale(self, factor):
+    self.shares = self.shares * factor  # functional local rebind
+    return self
+```
+
+* Attribute updates (`self.x = v`) functionally rebind the local compile-time
+  struct inside `@par.jit` (and differentiate cleanly under `par.grad` /
+  `par.jvp`), leaving the caller's Python object unchanged. Always return
+  updated structs.
+* Walk arbitrary nested tuples, dicts, dataclasses, and `par.nn.Module` trees
+  with `par.tree_map` and `par.tree_map_arrays`.
 
 ---
 
@@ -154,5 +175,5 @@ from **dynamic runtime extents**:
 ---
 
 **Next:** [Data-parallel operators](operators.md) covers Parakeet's complete
-user-facing operator set and how each operator maps onto the compiler's
+user-facing operator set and how each operator maps onto the 5-op SSA core and
 index-space IR primitives.

@@ -39,14 +39,14 @@ nav:
   - Home: index.md
   - Guide:
       - Quickstart: quickstart.md
-      - Language, types & OOP: language.md
+      - Arrays, types & Python subset: language.md
       - Data-parallel operators: operators.md
       - Automatic differentiation: autodiff.md
       - Backends, GPUs & VRAM streaming: backends.md
       - Performance & tuning: performance.md
       - Errors & debugging: debugging.md
       - Porting code to Parakeet: porting.md
-  - Ecosystem:
+  - Python libraries:
       - PyTorch & autograd: pytorch.md
       - pandas, Arrow, SciPy & xarray: wrappers.md
       - Kernel gallery: gallery.md

@@ -1,13 +1,14 @@
 # pandas, Arrow, SciPy, xarray & atomistic interop
 
 Parakeet avoids heavyweight per-library compiler sidecars. Instead, thin
-protocol-based adapters lower supported subsets of each ecosystem library onto
-compile-time records and the same coordinate-driven [`Index*` IR](primitives.md),
-activating lazily with **zero import overhead** until you import that library.
+protocol-based adapters wrap supported subsets of NumPy, pandas, Apache Arrow,
+SciPy, and xarray onto compile-time records and the same core array operators
+([`Index*` / SSA IR](primitives.md)), activating lazily with **zero import
+overhead** until you import that library.
 
 <figure markdown="span">
-  ![Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives](assets/diag-arrow-wrappers.svg)
-  <figcaption><strong>Figure 1.</strong> Explicit ecosystem wrappers dissolve into compile-time records and the same core <code>Index*</code> primitives, with zero library-specific IR.</figcaption>
+  ![Thin library adapters lower onto Parakeet compile-time records and core Index* primitives](assets/diag-arrow-wrappers.svg)
+  <figcaption><strong>Figure 1.</strong> Thin Python library adapters dissolve into compile-time records and the same core array operators, with zero library-specific IR.</figcaption>
 </figure>
 
 Each wrapper publishes `API_BASELINE`, `SUPPORTED_OPERATIONS`, and
@@ -146,12 +147,12 @@ and coordinates remain runtime buffers.
 
 ---
 
-## 5. Ragged, sequence & atomistic ecosystem
+## 5. Ragged, sequence & atomistic libraries
 
 Parakeet provides zero-copy boundary adapters for ragged, genomic, and
 atomistic/molecular libraries:
 
-| Ecosystem library | Adapter / type | Capabilities |
+| Library | Adapter / type | Capabilities |
 |---|---|---|
 | **Awkward Array** | `par.from_awkward(arr)` | Borrows sliced numeric and record buffers through up to two ragged levels |
 | **RDKit** | `par.from_molecules(mols)`, `par.from_fingerprint(fp)` | Packs molecular graphs (`MolGraph`) and bit fingerprints (`BitPackedArray`) for Tanimoto & message passing |

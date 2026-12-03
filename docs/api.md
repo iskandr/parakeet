@@ -123,7 +123,6 @@ All top-level operators are documented with signatures and examples in
 * **Scans & wavefronts:** [`par.scan`](operators.md#scan), [`par.wavefront`](operators.md#wavefront), [`par.batched_wavefront`](operators.md#batched_wavefront), [`par.soft_align`](operators.md#soft_align)
 * **Filtering, expansion & ragged:** [`par.filter`](operators.md#filter), [`par.filter_reduce`](operators.md#filter_reduce), [`par.flatmap`](operators.md#flatmap), [`par.filter_pairs`](operators.md#filter_pairs), `par.grouped_matmul`, `par.segmented_map`, `par.segmented_reduce`, `par.segmented_scan`, `par.segmented_softmax`, `par.segmented_logsumexp`, `par.segmented_log_softmax`, `par.nested_segmented_logsumexp`, `par.varlen_flash_attention`
 * **Scatter & histograms:** [`par.scatter_add`](operators.md#scatter_add), [`par.scatter_reduce`](operators.md#scatter_reduce), `par.segmented_histogram2d`
-* **Typed array programs:** [`par.dsl.program`](operators.md#typed-array-programs), `par.dsl.TensorSpec`, `par.dsl.for_loop`
 
 ---
 
@@ -157,7 +156,7 @@ All top-level operators are documented with signatures and examples in
 
 ---
 
-## Ecosystem wrappers (`arrow`, `pandas`, `scipy`, sparse & atomistic)
+## Python library adapters (`arrow`, `pandas`, `scipy`, sparse & atomistic)
 
 See [pandas, Arrow, SciPy & xarray](wrappers.md) for full adapter tables and
 version compatibility details.

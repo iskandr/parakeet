@@ -164,8 +164,7 @@ GPU backends), `"warn"` (CPU fallback + `FallbackWarning`), or `"silent"`.
     PARAKEET_TEST_BACKENDS=cuda PARAKEET_DEVICE_THRESHOLD=1 pytest
     ```
 
-*(TPUs are not supported directly; for XLA/PJRT export of statically shaped
-graphs, see [Typed array programs & StableHLO](operators.md#typed-array-programs).)*
+*(TPUs are not currently supported.)*
 
 ---
 

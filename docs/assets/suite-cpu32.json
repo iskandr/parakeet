@@ -28727,31 +28727,6 @@
             }
           }
         },
-        "typed_recurrence": {
-          "label": "Typed recurrent projection (6 steps, 256 \u00d7 64)",
-          "arms": {
-            "Parakeet (native)": {
-              "first_call_s": 0.2806,
-              "median_ms": 2.4565,
-              "iqr_ms": 0.1583,
-              "samples_ms": [
-                2.614,
-                2.4565,
-                2.4557
-              ]
-            },
-            "StableHLO (JAX PJRT)": {
-              "first_call_s": 0.0671,
-              "median_ms": 0.3835,
-              "iqr_ms": 0.0794,
-              "samples_ms": [
-                0.3227,
-                0.4021,
-                0.3835
-              ]
-            }
-          }
-        },
         "projected_moments": {
           "label": "Two projected moments (31 \u00d7 127 \u00d7 129)",
           "arms": {
