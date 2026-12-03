@@ -1523,14 +1523,14 @@ def _uses_axis_extent_or_coord_as_value(
       elif isinstance(s, ir.IndexMap):
         inner_tainted = set(cur_tainted)
         for d, v in zip(s.shape, s.index):
-          if isinstance(d, ir.Var) and d.uid in n_uids:
+          if _expr_uses_tainted_value(d, cur_tainted):
             inner_tainted.add(v.uid)
         if _scan_block(s.body, inner_tainted):
           return True
       elif isinstance(s, ir.IndexReduce):
         inner_tainted = set(cur_tainted)
         for d, v in zip(s.shape, s.index):
-          if isinstance(d, ir.Var) and d.uid in n_uids:
+          if _expr_uses_tainted_value(d, cur_tainted):
             inner_tainted.add(v.uid)
         if _scan_block(s.pre, inner_tainted):
           return True
@@ -1550,7 +1550,7 @@ def _uses_axis_extent_or_coord_as_value(
                 return True
       elif isinstance(s, ir.IndexScan):
         inner_tainted = set(cur_tainted)
-        if isinstance(s.n, ir.Var) and s.n.uid in n_uids:
+        if _expr_uses_tainted_value(s.n, cur_tainted):
           inner_tainted.add(s.index.uid)
         if _scan_block(s.body, inner_tainted):
           return True
@@ -1565,7 +1565,7 @@ def _uses_axis_extent_or_coord_as_value(
           return True
         inner_tainted = set(cur_tainted)
         for d, v in zip(s.shape, s.index):
-          if isinstance(d, ir.Var) and d.uid in n_uids:
+          if _expr_uses_tainted_value(d, cur_tainted):
             inner_tainted.add(v.uid)
         if _scan_block(s.body, inner_tainted):
           return True
@@ -1578,13 +1578,13 @@ def _uses_axis_extent_or_coord_as_value(
             return True
       elif isinstance(s, ir.IndexFilter):
         inner_tainted = set(cur_tainted)
-        if isinstance(s.n, ir.Var) and s.n.uid in n_uids:
+        if _expr_uses_tainted_value(s.n, cur_tainted):
           inner_tainted.add(s.index.uid)
         if _scan_block(s.body, inner_tainted) or _expr_uses_tainted_value(s.keep, inner_tainted):
           return True
       elif isinstance(s, ir.IndexExpand):
         inner_tainted = set(cur_tainted)
-        if isinstance(s.n, ir.Var) and s.n.uid in n_uids:
+        if _expr_uses_tainted_value(s.n, cur_tainted):
           inner_tainted.add(s.index.uid)
         if _scan_block(s.count_body, inner_tainted) or _expr_uses_tainted_value(s.count, inner_tainted):
           return True
@@ -1819,6 +1819,8 @@ def _is_exact_axis_index(
     if info.axis == 0:
       if _expr_mentions_any(t, nax_uids):
         return False
+      if not info.axis_stride_factors and isinstance(_strip_int_cast(t), ir.Const):
+        return False
       if info.axis_stride_factors and _multiset_contains(tfac, info.axis_stride_factors):
         return False
     else:
@@ -1836,9 +1838,11 @@ def _is_exact_axis_index(
               break
       if is_outer_stride:
         continue
+      if not info.axis_stride_factors:
+        return False
       if _expr_mentions_any(t, nax_uids):
         return False
-      if info.axis_stride_factors and _multiset_contains(tfac, info.axis_stride_factors):
+      if _multiset_contains(tfac, info.axis_stride_factors):
         return False
   return True
 
@@ -1888,6 +1892,11 @@ def _stmt_touches_aligned(s: ir.Stmt, aligned: dict[int, _AlignedBufInfo]) -> bo
         if isinstance(x, ir.Var) and x.uid in aligned:
           return True
   return False
+
+
+def _is_aligned_buf_alias_assign(s: ir.Assign, aligned: dict[int, _AlignedBufInfo]) -> bool:
+  """True iff ``s`` is a pure ``BufType`` variable alias of a buffer in ``aligned``."""
+  return isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in aligned
 
 
 def _check_axis_map_stmt(
@@ -1973,11 +1982,16 @@ def _find_independent_output_axis(
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
-        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
           aligned[s.var.uid] = aligned[s.value.uid]
-        elif s.value.uid in nax_uids:
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var) and s.value.uid in nax_uids:
           nax_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
     if not isinstance(s, ir.IndexMap):
       return None
@@ -2048,6 +2062,29 @@ def _is_float_scalar_type(tp) -> bool:
   return getattr(strong, "kind", "") == "f"
 
 
+def _is_lossless_add_cast(src_tp, dst_tp) -> bool:
+  """True iff ``cast(a) + cast(b) == cast(a + b)`` (identity or lossless widening; rejects float->int & narrowing)."""
+  s = getattr(src_tp, "strong", src_tp)
+  d = getattr(dst_tp, "strong", dst_tp)
+  if s == d:
+    return True
+  sk = getattr(s, "kind", "")
+  dk = getattr(d, "kind", "")
+  ss = int(getattr(s, "itemsize", 0))
+  ds = int(getattr(d, "itemsize", 0))
+  if sk == "f" and dk == "f":
+    return ds >= ss
+  if sk in ("i", "u") and dk == "f":
+    return True
+  if sk == "i" and dk == "i":
+    return ds >= ss
+  if sk == "u" and dk == "u":
+    return ds >= ss
+  if sk == "u" and dk == "i":
+    return ds > ss
+  return False
+
+
 def _merge_add_deg(d0: Any, d1: Any) -> Any:
   if d0 is _DEG_BAD or d1 is _DEG_BAD:
     return _DEG_BAD
@@ -2060,6 +2097,21 @@ def _merge_add_deg(d0: Any, d1: Any) -> Any:
   if d0 == _DEG_NEG1 and d1 == _DEG_NEG1:
     return _DEG_NEG1
   return _DEG_BAD
+
+
+def _merge_branch_deg(d0: Any, d1: Any) -> Any:
+  if d0 == d1:
+    return d0
+  return _merge_add_deg(d0, d1)
+
+
+def _merge_deg_maps(pre: dict[int, Any], d1: dict[int, Any], d2: dict[int, Any]) -> dict[int, Any]:
+  merged: dict[int, Any] = {}
+  for uid in pre.keys() | d1.keys() | d2.keys():
+    v1 = d1[uid] if uid in d1 else pre.get(uid, _DEG_BAD)
+    v2 = d2[uid] if uid in d2 else pre.get(uid, _DEG_BAD)
+    merged[uid] = _merge_branch_deg(v1, v2)
+  return merged
 
 
 def _eval_n_degree(
@@ -2181,23 +2233,33 @@ def _match_linear_scaled_reduce_expr(
   var_deg: dict[int, Any],
   buf_deg: dict[int, Any],
   nax_uids: set[int],
+  *,
+  forbidden_uids: set[int] | None = None,
 ) -> tuple[int, bool] | None:
-  """Match ``e`` as either a direct (or cast) reference to a reduced var ``r in red_uids``,
-  OR a linear scalar scaling of a single ``pure_add`` reduced var (optionally divided once
-  by a degree ``+1`` expression like ``float(N)`` or multiplied once by ``1 / float(N)``).
+  """Match ``e`` as either a direct (or identity-cast) reference to a reduced var ``r in red_uids``,
+  OR a linear scalar scaling (with only lossless widening casts) of a single ``pure_add`` reduced
+  var (optionally divided once by a degree ``+1`` expression like ``float(N)`` or multiplied once
+  by ``1 / float(N)``).
 
-  Returns ``(red_uid, divided_by_n)`` or ``None`` if nonlinear / invalid.
+  Returns ``(red_uid, divided_by_n)`` or ``None`` if nonlinear / lossy / invalid.
   """
   if isinstance(e, ir.Var) and e.uid in red_uids:
     return e.uid, False
-  if isinstance(e, ir.Cast) and isinstance(e.arg, ir.Var) and e.arg.uid in red_uids:
+  if (
+    isinstance(e, ir.Cast)
+    and isinstance(e.arg, ir.Var)
+    and e.arg.uid in red_uids
+    and getattr(e.type, "strong", e.type) == getattr(e.arg.type, "strong", e.arg.type)
+  ):
     return e.arg.uid, False
+
+  bad_uids = red_uids if forbidden_uids is None else (red_uids | forbidden_uids)
 
   def _walk_linear(cur: ir.Expr) -> tuple[int, bool] | None:
     if isinstance(cur, ir.Var) and cur.uid in pure_add_red_uids:
       return cur.uid, False
     if isinstance(cur, ir.Cast):
-      if not _is_float_scalar_type(cur.type):
+      if not _is_lossless_add_cast(cur.arg.type, cur.type):
         return None
       return _walk_linear(cur.arg)
     if isinstance(cur, ir.Prim):
@@ -2207,7 +2269,7 @@ def _match_linear_scaled_reduce_expr(
         if not _is_float_scalar_type(cur.type):
           return None
         lhs, rhs = cur.args
-        if _expr_mentions_any(rhs, red_uids):
+        if _expr_mentions_any(rhs, bad_uids):
           return None
         hit = _walk_linear(lhs)
         if hit is None:
@@ -2221,8 +2283,8 @@ def _match_linear_scaled_reduce_expr(
         return None
       if len(cur.args) == 2 and cur.op == "mul":
         a0, a1 = cur.args
-        m0 = _expr_mentions_any(a0, red_uids)
-        m1 = _expr_mentions_any(a1, red_uids)
+        m0 = _expr_mentions_any(a0, bad_uids)
+        m1 = _expr_mentions_any(a1, bad_uids)
         if m0 and m1:
           return None
         if not m0 and not m1:
@@ -2274,27 +2336,40 @@ def _check_axis_map_degrees(
         ed = _walk(st.orelse, d_map)
         if td is None or ed is None:
           return None
-        merged = dict(d_map)
-        for uid in td.keys() | ed.keys():
-          if uid in td and uid in ed:
-            merged[uid] = _merge_add_deg(td[uid], ed[uid])
-          elif uid in td:
-            merged[uid] = td[uid]
-          else:
-            merged[uid] = ed[uid]
-        d_map = merged
+        d_map = _merge_deg_maps(d_map, td, ed)
       elif isinstance(st, ir.ForRange):
         for bnd in (st.start, st.stop, st.step):
           if _eval_n_degree(bnd, d_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
             return None
-        for _ in range(2):
-          nxt = _walk(st.body, d_map)
-          if nxt is None:
+        pre_map = dict(d_map)
+        iv_uid = st.var.uid
+        body_in1 = dict(pre_map)
+        body_in1[iv_uid] = _DEG_0
+        after1 = _walk(st.body, body_in1)
+        if after1 is None:
+          return None
+        if iv_uid not in pre_map:
+          after1.pop(iv_uid, None)
+        joined1 = _merge_deg_maps(pre_map, pre_map, after1)
+        if joined1 == pre_map:
+          d_map = joined1
+        else:
+          body_in2 = dict(joined1)
+          body_in2[iv_uid] = _DEG_0
+          after2 = _walk(st.body, body_in2)
+          if after2 is None:
             return None
-          if nxt == d_map:
-            break
-          d_map = nxt
+          if iv_uid not in pre_map:
+            after2.pop(iv_uid, None)
+          joined2 = _merge_deg_maps(pre_map, pre_map, after2)
+          if joined2 != joined1:
+            return None
+          d_map = joined2
       elif isinstance(st, ir.IndexReduce):
+        if any(
+          _eval_n_degree(d, d_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0) for d in st.shape
+        ):
+          return None
         if st.where is not None:
           if _eval_n_degree(st.where, d_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
             return None
@@ -2307,10 +2382,38 @@ def _check_axis_map_degrees(
         for f in st.folds:
           vd = _eval_n_degree(f.value, rd_map, buf_deg, nax_uids, aligned=aligned)
           if vd in (_DEG_ZERO, _DEG_0):
+            if f.init is not None and _eval_n_degree(f.init, d_map, buf_deg, nax_uids, aligned=aligned) not in (
+              _DEG_ZERO,
+              _DEG_0,
+            ):
+              return None
+            comb_map = dict(d_map)
+            comb_map[f.a.uid] = _DEG_0
+            comb_map[f.b.uid] = _DEG_0
+            for c in f.carries:
+              comb_map[c.a.uid] = _DEG_0
+              comb_map[c.b.uid] = _DEG_0
+            if f.combine:
+              comb_map = _walk(f.combine, comb_map)
+              if comb_map is None:
+                return None
+            if f.combined is not None and _eval_n_degree(
+              f.combined, comb_map, buf_deg, nax_uids, aligned=aligned
+            ) not in (_DEG_ZERO, _DEG_0):
+              return None
             d_map[f.result.uid] = _DEG_0
             for c in f.carries:
               cd = _eval_n_degree(c.value, rd_map, buf_deg, nax_uids, aligned=aligned)
               if cd not in (_DEG_ZERO, _DEG_0):
+                return None
+              if c.init is not None and _eval_n_degree(c.init, d_map, buf_deg, nax_uids, aligned=aligned) not in (
+                _DEG_ZERO,
+                _DEG_0,
+              ):
+                return None
+              if c.combined is not None and _eval_n_degree(
+                c.combined, comb_map, buf_deg, nax_uids, aligned=aligned
+              ) not in (_DEG_ZERO, _DEG_0):
                 return None
               d_map[c.result.uid] = _DEG_0
           elif vd == _DEG_NEG1 and f.op == "add" and not f.carries and not f.combine:
@@ -2496,18 +2599,37 @@ def _verify_batch_loop_body(
             _DEG_0,
           ):
             return None
-        inner_res = _check_stmts(st.body, cur_def | {st.var.uid}, inner_loops | {st.var.uid}, cur_taint, d_map)
+        pre_map = dict(d_map)
+        iv_uid = st.var.uid
+        body_deg1 = dict(pre_map)
+        if track_n_degree:
+          body_deg1[iv_uid] = _DEG_0
+        inner_res = _check_stmts(st.body, cur_def | {iv_uid}, inner_loops | {iv_uid}, cur_taint, body_deg1)
         if inner_res is None:
           return None
         cur_taint |= inner_res[1]
         if track_n_degree:
-          # Second pass reaches degree fixed point for inner accumulators (e.g. 0.0 -> -1)
-          inner_res2 = _check_stmts(
-            st.body, cur_def | {st.var.uid}, inner_loops | {st.var.uid}, cur_taint, inner_res[2]
-          )
-          if inner_res2 is None:
-            return None
-          d_map = inner_res2[2]
+          after1 = dict(inner_res[2])
+          if iv_uid not in pre_map:
+            after1.pop(iv_uid, None)
+          joined1 = _merge_deg_maps(pre_map, pre_map, after1)
+          if joined1 == pre_map:
+            d_map = joined1
+          else:
+            # Second pass reaches degree fixed point for inner accumulators (e.g. 0.0 -> -1)
+            body_deg2 = dict(joined1)
+            body_deg2[iv_uid] = _DEG_0
+            inner_res2 = _check_stmts(st.body, cur_def | {iv_uid}, inner_loops | {iv_uid}, cur_taint, body_deg2)
+            if inner_res2 is None:
+              return None
+            cur_taint |= inner_res2[1]
+            after2 = dict(inner_res2[2])
+            if iv_uid not in pre_map:
+              after2.pop(iv_uid, None)
+            joined2 = _merge_deg_maps(pre_map, pre_map, after2)
+            if joined2 != joined1:
+              return None
+            d_map = joined2
       elif isinstance(st, ir.If):
         if not _check_expr(st.cond, cur_def, inner_loops, cur_taint):
           return None
@@ -2523,16 +2645,7 @@ def _verify_batch_loop_body(
         cur_def = t_res[0] & e_res[0]
         cur_taint = t_res[1] | e_res[1]
         if track_n_degree:
-          td, ed = t_res[2], e_res[2]
-          merged_d = dict(d_map)
-          for uid in td.keys() | ed.keys():
-            if uid in td and uid in ed:
-              merged_d[uid] = _merge_add_deg(td[uid], ed[uid])
-            elif uid in td:
-              merged_d[uid] = td[uid]
-            else:
-              merged_d[uid] = ed[uid]
-          d_map = merged_d
+          d_map = _merge_deg_maps(d_map, t_res[2], e_res[2])
       elif isinstance(st, ir.Store):
         if not isinstance(st.buf, ir.Var) or st.buf.uid not in accum_uids:
           return None
@@ -2889,7 +3002,7 @@ def _analyze_streamable_reduce(
     return None
 
   # Track registered reduction outputs: var_or_buf_uid -> (group_id, field_idx)
-  groups_meta: list[tuple[Callable, int]] = []  # (merge_fn, arity)
+  groups_meta: list[tuple[Callable, int, tuple[Any, ...]]] = []  # (merge_fn, arity, elt_types)
   pure_add_groups: set[int] = set()
   weighted_groups: set[int] = set()
   scalar_out_map: dict[int, tuple[int, int]] = {}
@@ -2922,7 +3035,7 @@ def _analyze_streamable_reduce(
         for rv in rvars:
           if rv.uid in store_map and store_map[rv.uid][1]:
             extra_w = True
-      groups_meta.append((mfn, len(rvars)))
+      groups_meta.append((mfn, len(rvars), tuple(rv.type for rv in rvars)))
       if is_add:
         pure_add_groups.add(gid)
       if is_w or extra_w:
@@ -2939,7 +3052,7 @@ def _analyze_streamable_reduce(
     nonlocal has_reduction
     has_reduction = True
     gid = len(groups_meta)
-    groups_meta.append((_make_add_merge(elt_type), 1))
+    groups_meta.append((_make_add_merge(elt_type), 1, (elt_type,)))
     pure_add_groups.add(gid)
     if weighted:
       weighted_groups.add(gid)
@@ -2948,9 +3061,23 @@ def _analyze_streamable_reduce(
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Alloc) and s.zero and not s.stack:
-        zeroed_allocs[s.var.uid] = s.var.type.elt
+      if isinstance(s, ir.Alloc):
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        if s.zero and not s.stack:
+          zeroed_allocs[s.var.uid] = s.var.type.elt
+      elif isinstance(s, ir.Check):
+        if _stmt_touches_aligned(s, aligned):
+          return None
       elif isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+          if s.value.uid in buf_deg:
+            buf_deg[s.var.uid] = buf_deg[s.value.uid]
+          continue
+        if _stmt_touches_aligned(s, aligned):
+          return None
         if not isinstance(s.var.type, BufType):
           outer_scalar_uids.add(s.var.uid)
         if scalar_out_map and _expr_mentions_any(s.value, set(scalar_out_map)):
@@ -2962,25 +3089,43 @@ def _analyze_streamable_reduce(
             return None
           src_uid, div_n = hit
           src_gid, src_fi = scalar_out_map[src_uid]
+          src_mfn, src_arity, src_elts = groups_meta[src_gid]
+          src_elt = src_elts[src_fi]
+          same_dtype = getattr(s.var.type, "strong", s.var.type) == getattr(src_elt, "strong", src_elt)
           if div_n:
             if src_gid not in pure_add_groups or src_gid in weighted_groups:
               return None
+            if not same_dtype and not _is_lossless_add_cast(src_elt, s.var.type):
+              return None
             new_gid = len(groups_meta)
-            groups_meta.append(groups_meta[src_gid])
+            groups_meta.append((_make_add_merge(s.var.type), 1, (s.var.type,)))
             pure_add_groups.add(new_gid)
             weighted_groups.add(new_gid)
             scalar_out_map[s.var.uid] = (new_gid, 0)
             var_deg[s.var.uid] = _DEG_NEG1
+          elif src_arity == 1:
+            if not same_dtype:
+              if src_gid not in pure_add_groups or not _is_lossless_add_cast(src_elt, s.var.type):
+                return None
+              new_mfn = _make_add_merge(s.var.type)
+            else:
+              new_mfn = src_mfn
+            new_gid = len(groups_meta)
+            groups_meta.append((new_mfn, 1, (s.var.type,)))
+            if src_gid in pure_add_groups:
+              pure_add_groups.add(new_gid)
+            if src_gid in weighted_groups:
+              weighted_groups.add(new_gid)
+              var_deg[s.var.uid] = _DEG_NEG1
+            scalar_out_map[s.var.uid] = (new_gid, 0)
           else:
+            if not same_dtype:
+              return None
             scalar_out_map[s.var.uid] = (src_gid, src_fi)
             if src_gid in weighted_groups:
               var_deg[s.var.uid] = _DEG_NEG1
         elif isinstance(s.value, ir.Var):
-          if isinstance(s.var.type, BufType) and s.value.uid in aligned:
-            aligned[s.var.uid] = aligned[s.value.uid]
-            if s.value.uid in buf_deg:
-              buf_deg[s.var.uid] = buf_deg[s.value.uid]
-          elif s.value.uid in nax_uids:
+          if s.value.uid in nax_uids:
             nax_uids.add(s.var.uid)
           elif track_n_degree and not isinstance(s.var.type, BufType):
             var_deg[s.var.uid] = _eval_n_degree(s.value, var_deg, buf_deg, nax_uids, aligned=aligned)
@@ -3030,9 +3175,25 @@ def _analyze_streamable_reduce(
           return None
         _register_groups(grps)
         for ast in assigns_in_if:
-          v_src = ast.value.arg if isinstance(ast.value, ir.Cast) else ast.value
-          if isinstance(v_src, ir.Var) and v_src.uid in scalar_out_map:
-            scalar_out_map[ast.var.uid] = scalar_out_map[v_src.uid]
+          if isinstance(ast.value, ir.Var) and ast.value.uid in scalar_out_map:
+            scalar_out_map[ast.var.uid] = scalar_out_map[ast.value.uid]
+          elif (
+            isinstance(ast.value, ir.Cast) and isinstance(ast.value.arg, ir.Var) and ast.value.arg.uid in scalar_out_map
+          ):
+            src_gid, src_fi = scalar_out_map[ast.value.arg.uid]
+            if getattr(ast.value.type, "strong", ast.value.type) == getattr(
+              ast.value.arg.type, "strong", ast.value.arg.type
+            ):
+              scalar_out_map[ast.var.uid] = (src_gid, src_fi)
+            elif src_gid in pure_add_groups and _is_lossless_add_cast(ast.value.arg.type, ast.value.type):
+              new_gid = len(groups_meta)
+              groups_meta.append((_make_add_merge(ast.var.type), 1, (ast.var.type,)))
+              pure_add_groups.add(new_gid)
+              if src_gid in weighted_groups:
+                weighted_groups.add(new_gid)
+              scalar_out_map[ast.var.uid] = (new_gid, 0)
+            else:
+              return None
           else:
             return None
         continue
@@ -3096,59 +3257,147 @@ def _analyze_streamable_reduce(
       local_defs = dict(scalar_defs)
       local_defs.update(_collect_single_def_scalars(s.body))
       local_var_deg = dict(var_deg)
-      inner_reds: list[ir.IndexReduce] = []
-      inner_stores: list[ir.Store] = []
-      for sub in s.body:
-        if isinstance(sub, (ir.Assign, ir.Comment, ir.Release, ir.ReleaseScope)):
-          for e in ir.stmt_exprs(sub):
-            for x in ir.walk_expr(e):
-              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
-                return None
-          if track_n_degree and isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType):
-            local_var_deg[sub.var.uid] = _eval_n_degree(sub.value, local_var_deg, buf_deg, nax_uids, aligned=aligned)
-        elif isinstance(sub, ir.IndexReduce):
-          inner_reds.append(sub)
-        elif isinstance(sub, ir.Store):
-          inner_stores.append(sub)
-        else:
-          return None
-      if not inner_reds or not inner_stores:
-        return None
       outer_uids = {v.uid for v in s.index}
       all_grps: list[tuple[list[ir.Var], Callable, bool, bool]] = []
-      for ired in inner_reds:
-        grps = _verify_reduce_stmt_general(
-          ired,
-          aligned,
-          nax_uids,
-          local_defs,
-          outer_idx_uids=outer_uids,
-          track_n_degree=track_n_degree,
-          var_deg=local_var_deg,
-          buf_deg=buf_deg,
-        )
-        if grps is None:
+      red_tainted: set[int] = set()
+      red_var_set: set[int] = set()
+      pure_add_red_vars: set[int] = set()
+      already_weighted_vars: set[int] = set()
+      red_origin: dict[int, tuple[int, bool]] = {}
+      inner_store_entries: list[tuple[int, int, Any, bool]] = []
+      seen_store_bufs: set[int] = set()
+
+      for sub in s.body:
+        if isinstance(sub, (ir.Comment, ir.Release, ir.ReleaseScope)):
+          continue
+        if isinstance(sub, ir.Assign):
+          if isinstance(sub.var.type, BufType) or _stmt_touches_aligned(sub, aligned):
+            return None
+          if _stmt_reads_reduced(sub, set(), seen_store_bufs):
+            return None
+          if _expr_mentions_any(sub.value, red_tainted):
+            hit = _match_linear_scaled_reduce_expr(
+              sub.value,
+              red_var_set,
+              pure_add_red_vars,
+              local_var_deg,
+              buf_deg,
+              nax_uids,
+              forbidden_uids=red_tainted,
+            )
+            red_tainted.add(sub.var.uid)
+            local_var_deg[sub.var.uid] = _DEG_BAD
+            if hit is not None:
+              src_u, div_n = hit
+              orig_u, prev_div_n = red_origin[src_u]
+              if not (div_n and (prev_div_n or orig_u in already_weighted_vars or src_u not in pure_add_red_vars)):
+                red_var_set.add(sub.var.uid)
+                red_origin[sub.var.uid] = (orig_u, prev_div_n or div_n)
+                if src_u in pure_add_red_vars:
+                  pure_add_red_vars.add(sub.var.uid)
+                if prev_div_n or div_n or orig_u in already_weighted_vars:
+                  already_weighted_vars.add(sub.var.uid)
+          else:
+            local_var_deg[sub.var.uid] = _eval_n_degree(sub.value, local_var_deg, buf_deg, nax_uids, aligned=aligned)
+        elif isinstance(sub, ir.IndexReduce):
+          if _stmt_reads_reduced(sub, red_tainted, seen_store_bufs):
+            return None
+          grps = _verify_reduce_stmt_general(
+            sub,
+            aligned,
+            nax_uids,
+            local_defs,
+            outer_idx_uids=outer_uids,
+            track_n_degree=track_n_degree,
+            var_deg=local_var_deg,
+            buf_deg=buf_deg,
+          )
+          if grps is None:
+            return None
+          all_grps.extend(grps)
+          for rvars, _, is_add, is_w in grps:
+            for rv in rvars:
+              red_tainted.add(rv.uid)
+              red_var_set.add(rv.uid)
+              red_origin[rv.uid] = (rv.uid, False)
+              local_var_deg[rv.uid] = _DEG_BAD
+              if is_add:
+                pure_add_red_vars.add(rv.uid)
+              if is_w:
+                already_weighted_vars.add(rv.uid)
+        elif isinstance(sub, ir.Store):
+          if (
+            not isinstance(sub.buf, ir.Var)
+            or sub.buf.uid in buf_out_map
+            or sub.buf.uid in seen_store_bufs
+            or sub.buf.uid in aligned
+          ):
+            return None
+          if _expr_mentions_any(sub.index, red_tainted) or _stmt_reads_reduced(sub, set(), seen_store_bufs):
+            return None
+          hit = _match_linear_scaled_reduce_expr(
+            sub.value,
+            red_var_set,
+            pure_add_red_vars,
+            local_var_deg,
+            buf_deg,
+            nax_uids,
+            forbidden_uids=red_tainted,
+          )
+          if hit is None:
+            return None
+          src_u, div_n = hit
+          orig_u, prev_div_n = red_origin[src_u]
+          if div_n and (prev_div_n or orig_u in already_weighted_vars):
+            return None
+          seen_store_bufs.add(sub.buf.uid)
+          inner_store_entries.append((orig_u, sub.buf.uid, sub.buf.type.elt, prev_div_n or div_n))
+        else:
           return None
-        all_grps.extend(grps)
-      red_var_set = {rv.uid for rvars, _, _, _ in all_grps for rv in rvars}
-      pure_add_red_vars = {rv.uid for rvars, _, is_add, _ in all_grps if is_add for rv in rvars}
-      already_weighted_vars = {rv.uid for rvars, _, _, is_w in all_grps if is_w for rv in rvars}
-      res_to_buf: dict[int, tuple[int, bool]] = {}
-      for st in inner_stores:
-        if not isinstance(st.buf, ir.Var) or st.buf.uid in buf_out_map:
-          return None
-        hit = _match_linear_scaled_reduce_expr(
-          st.value, red_var_set, pure_add_red_vars, local_var_deg, buf_deg, nax_uids
-        )
-        if hit is None:
-          return None
-        r_uid, div_n = hit
-        if div_n and r_uid in already_weighted_vars:
-          return None
-        res_to_buf[r_uid] = (st.buf.uid, div_n)
-      if not all(rv.uid in res_to_buf for rvars, _, _, _ in all_grps for rv in rvars):
+
+      if not all_grps or not inner_store_entries:
         return None
-      _register_groups(all_grps, store_map=res_to_buf)
+      for rvars, mfn, is_add, is_w in all_grps:
+        if len(rvars) == 1:
+          rv = rvars[0]
+          matches = [(buid, b_elt, div_n) for ou, buid, b_elt, div_n in inner_store_entries if ou == rv.uid]
+          if not matches:
+            return None
+          for buid, b_elt, div_n in matches:
+            same_dt = getattr(b_elt, "strong", b_elt) == getattr(rv.type, "strong", rv.type)
+            if not same_dt or div_n:
+              if not is_add or (not same_dt and not _is_lossless_add_cast(rv.type, b_elt)):
+                return None
+              use_mfn = _make_add_merge(b_elt)
+            else:
+              use_mfn = mfn
+            has_reduction = True
+            gid = len(groups_meta)
+            groups_meta.append((use_mfn, 1, (b_elt,)))
+            if is_add:
+              pure_add_groups.add(gid)
+            if is_w or div_n:
+              weighted_groups.add(gid)
+            buf_out_map[buid] = (gid, 0)
+            zeroed_allocs.pop(buid, None)
+        else:
+          field_bufs: list[int] = []
+          for rv in rvars:
+            matches = [(buid, b_elt, div_n) for ou, buid, b_elt, div_n in inner_store_entries if ou == rv.uid]
+            if len(matches) != 1:
+              return None
+            buid, b_elt, div_n = matches[0]
+            if div_n or getattr(b_elt, "strong", b_elt) != getattr(rv.type, "strong", rv.type):
+              return None
+            field_bufs.append(buid)
+          has_reduction = True
+          gid = len(groups_meta)
+          groups_meta.append((mfn, len(rvars), tuple(rv.type for rv in rvars)))
+          if is_w:
+            weighted_groups.add(gid)
+          for fi, buid in enumerate(field_bufs):
+            buf_out_map[buid] = (gid, fi)
+            zeroed_allocs.pop(buid, None)
       continue
 
     if isinstance(s, (ir.IndexTile, ir.ForRange)):
@@ -3179,7 +3428,7 @@ def _analyze_streamable_reduce(
     return None
 
   # Map fn.results to registered groups and verify every used coupled group has all fields present
-  group_slots: dict[int, dict[int, int]] = {}
+  group_slots: dict[int, dict[int, list[int]]] = {}
   for res_idx, r in enumerate(fn.results):
     hit: tuple[int, int] | None = None
     if isinstance(r, ir.Var):
@@ -3189,16 +3438,26 @@ def _analyze_streamable_reduce(
     if hit is None:
       return None
     gid, fi = hit
-    group_slots.setdefault(gid, {})[fi] = res_idx
+    group_slots.setdefault(gid, {}).setdefault(fi, []).append(res_idx)
 
   plan_groups: list[_ReduceGroupPlan] = []
   for gid, slot_map in group_slots.items():
-    mfn, arity = groups_meta[gid]
-    if len(slot_map) != arity or any(fi not in slot_map for fi in range(arity)):
-      return None
-    plan_groups.append(
-      _ReduceGroupPlan(tuple(slot_map[fi] for fi in range(arity)), mfn, weighted_mean=(gid in weighted_groups))
-    )
+    mfn, arity, _ = groups_meta[gid]
+    if arity == 1:
+      if 0 not in slot_map:
+        return None
+      for ri in slot_map[0]:
+        plan_groups.append(_ReduceGroupPlan((ri,), mfn, weighted_mean=(gid in weighted_groups)))
+    else:
+      if len(slot_map) != arity or any(fi not in slot_map for fi in range(arity)):
+        return None
+      occ_cnt = len(slot_map[0])
+      if any(len(slot_map[fi]) != occ_cnt for fi in range(arity)):
+        return None
+      for occ in range(occ_cnt):
+        plan_groups.append(
+          _ReduceGroupPlan(tuple(slot_map[fi][occ] for fi in range(arity)), mfn, weighted_mean=(gid in weighted_groups))
+        )
 
   return _ReduceStreamPlan(tuple(plan_groups), len(fn.results))
 
@@ -3294,11 +3553,16 @@ def _analyze_streamable_scan(
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
-        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
           aligned[s.var.uid] = aligned[s.value.uid]
-        elif s.value.uid in nax_uids:
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var) and s.value.uid in nax_uids:
           nax_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
 
     if scan_out_bufs is not None:
@@ -3326,6 +3590,13 @@ def _analyze_streamable_scan(
         ]
         if other_sub:
           return None
+        for sub in s.body:
+          if (
+            isinstance(sub, ir.Assign)
+            and not _is_aligned_buf_alias_assign(sub, aligned)
+            and _stmt_touches_aligned(sub, aligned)
+          ):
+            return None
         sc = inner_scans[0]
         local_defs = dict(scalar_defs)
         local_defs.update(_collect_single_def_scalars(s.body))
@@ -3517,6 +3788,7 @@ def _analyze_streamable_scatter(
   copy_init: dict[int, tuple[int, Any]] = {}  # uid -> (arg_idx, elt)
   scattered_bufs: dict[int, tuple[str, str, int | None, Any]] = {}  # uid -> (mode, op, target_arg_idx, elt)
   read_non_copy_params: set[int] = set()
+  written_non_scatter_params: set[int] = set()
 
   def _record_param_reads(stmt: ir.Stmt) -> None:
     for sub in ir.walk_stmts([stmt]):
@@ -3524,6 +3796,11 @@ def _analyze_streamable_scatter(
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in param_info:
             read_non_copy_params.add(param_info[x.buf.uid][0])
+
+  def _record_param_writes(stmt: ir.Stmt) -> None:
+    for sub in ir.walk_stmts([stmt]):
+      if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var) and sub.buf.uid in param_info:
+        written_non_scatter_params.add(param_info[sub.buf.uid][0])
 
   def _stmt_reads_any_buf(stmt: ir.Stmt, bufs: set[int]) -> bool:
     if not bufs:
@@ -3537,18 +3814,33 @@ def _analyze_streamable_scatter(
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Alloc) and not s.stack:
-        if not _expr_mentions_any(s.count, nax_uids):
+      if isinstance(s, ir.Alloc):
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        if not s.stack and not _expr_mentions_any(s.count, nax_uids):
           fresh_init[s.var.uid] = (s.var.type.elt, None, bool(s.zero))
+      elif isinstance(s, ir.Check):
+        if _stmt_touches_aligned(s, aligned):
+          return None
       elif isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+          continue
+        if _stmt_touches_aligned(s, aligned):
+          return None
         if _stmt_reads_any_buf(s, set(scattered_bufs)):
           return None
         _record_param_reads(s)
         if isinstance(s.value, ir.Var):
-          if isinstance(s.var.type, BufType) and s.value.uid in aligned:
-            aligned[s.var.uid] = aligned[s.value.uid]
+          if isinstance(s.var.type, BufType) and s.value.uid in param_info:
+            param_info[s.var.uid] = param_info[s.value.uid]
           elif s.value.uid in nax_uids:
             nax_uids.add(s.var.uid)
+        elif isinstance(s.var.type, BufType) and any(
+          isinstance(x, ir.Var) and x.uid in param_info for x in ir.walk_expr(s.value)
+        ):
+          return None
       continue
 
     if isinstance(s, ir.IndexMap):
@@ -3559,8 +3851,11 @@ def _analyze_streamable_scatter(
         if not _check_axis_map_stmt(s, aligned, nax_uids, scalar_defs, axis=axis, allow_any_axis=True):
           return None
         _record_param_reads(s)
+        _record_param_writes(s)
         for sub in ir.walk_stmts(s.body):
           if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            if sub.buf.uid in scattered_bufs:
+              return None
             fresh_init.pop(sub.buf.uid, None)
             copy_init.pop(sub.buf.uid, None)
         continue
@@ -3578,6 +3873,7 @@ def _analyze_streamable_scatter(
         copy_init[cp[0]] = (cp[1], elt)
         continue
       _record_param_reads(s)
+      _record_param_writes(s)
       for sub in ir.walk_stmts(s.body):
         if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
           if sub.buf.uid in scattered_bufs:
@@ -3681,17 +3977,20 @@ def _analyze_streamable_scatter(
   if not scattered_bufs:
     return None
 
-  # Ensure copy_chain source params are never read elsewhere or aliased across multiple outputs
+  # Ensure copy_chain and inplace target params are never read/written elsewhere or aliased across outputs
   used_chain_args: set[int] = set()
   inplace_args: list[int] = []
   for mode, _, t_arg, _ in scattered_bufs.values():
     if mode == "copy_chain":
       assert t_arg is not None
-      if t_arg in read_non_copy_params or t_arg in used_chain_args:
+      if t_arg in read_non_copy_params or t_arg in written_non_scatter_params or t_arg in used_chain_args:
         return None
       used_chain_args.add(t_arg)
     elif mode == "inplace":
       assert t_arg is not None
+      if t_arg in read_non_copy_params or t_arg in written_non_scatter_params or t_arg in used_chain_args:
+        return None
+      used_chain_args.add(t_arg)
       inplace_args.append(t_arg)
 
   if not fn.results:
@@ -3745,13 +4044,18 @@ def _analyze_streamable_filter(
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
       if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+          continue
+        if _stmt_touches_aligned(s, aligned):
+          return None
         if filter_idx_uid is not None and _expr_mentions_any(s.value, {filter_idx_uid}):
           return None
-        if isinstance(s.value, ir.Var):
-          if isinstance(s.var.type, BufType) and s.value.uid in aligned:
-            aligned[s.var.uid] = aligned[s.value.uid]
-          elif s.value.uid in n0_uids:
-            n0_uids.add(s.var.uid)
+        if isinstance(s.value, ir.Var) and s.value.uid in n0_uids:
+          n0_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
 
     if isinstance(s, ir.IndexFilter):
@@ -3830,15 +4134,30 @@ def _analyze_streamable_filter(
             pos_uids.add(sub.var.uid)
             continue
           # Allow compiler-emitted negative-index wrap: select(lt(p, 0), add(p, N), p)
-          if (
-            isinstance(sub.value, ir.Prim)
-            and sub.value.op == "select"
-            and len(sub.value.args) == 3
-            and isinstance(sub.value.args[2], ir.Var)
-            and sub.value.args[2].uid in pos_uids
-          ):
-            pos_uids.add(sub.var.uid)
-            continue
+          if isinstance(sub.value, ir.Prim) and sub.value.op == "select" and len(sub.value.args) == 3:
+            c_e = sub.value.args[0]
+            t_e = _strip_int_cast(sub.value.args[1])
+            f_e = _strip_int_cast(sub.value.args[2])
+            if (
+              isinstance(f_e, ir.Var)
+              and f_e.uid in pos_uids
+              and isinstance(c_e, ir.Prim)
+              and c_e.op == "lt"
+              and len(c_e.args) == 2
+              and isinstance(_strip_int_cast(c_e.args[0]), ir.Var)
+              and _strip_int_cast(c_e.args[0]).uid == f_e.uid
+              and _is_const_int(c_e.args[1], 0)
+              and isinstance(t_e, ir.Prim)
+              and t_e.op == "add"
+              and len(t_e.args) == 2
+            ):
+              ta0 = _strip_int_cast(t_e.args[0])
+              ta1 = _strip_int_cast(t_e.args[1])
+              if (
+                isinstance(ta0, ir.Var) and ta0.uid == f_e.uid and isinstance(ta1, ir.Var) and ta1.uid in n0_uids
+              ) or (isinstance(ta1, ir.Var) and ta1.uid == f_e.uid and isinstance(ta0, ir.Var) and ta0.uid in n0_uids):
+                pos_uids.add(sub.var.uid)
+                continue
           if _expr_uses_tainted_value(sub.value, pos_uids | {filter_idx_uid, i_out}):
             return None
           for x in ir.walk_expr(sub.value):
@@ -3923,7 +4242,7 @@ def _derive_expand_per_elem_upper(
   if isinstance(resolved, ir.Var):
     for p_idx, p in enumerate(fn.params):
       if isinstance(p, ir.Var) and not isinstance(p.type, BufType) and p.uid == resolved.uid:
-        return lambda call_args, _pi=p_idx: max(int(call_args[_pi]), 0)
+        return lambda call_args, _pi=p_idx: max(int(call_args[_pi]), 0) if _pi < len(call_args) else None
   if isinstance(resolved, ir.Load) and isinstance(resolved.buf, ir.Var) and resolved.buf.uid in buf_to_arg_idx:
     buid = resolved.buf.uid
     if buid in aligned and _is_exact_axis_index(resolved.index, aligned[buid], s.index.uid, n0_uids, count_defs):
@@ -3977,11 +4296,16 @@ def _analyze_streamable_expand(
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
-        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
           aligned[s.var.uid] = aligned[s.value.uid]
-        elif s.value.uid in n0_uids:
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var) and s.value.uid in n0_uids:
           n0_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
 
     if isinstance(s, ir.IndexExpand):
@@ -4102,10 +4426,13 @@ def _analyze_streamable_repeat(
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
       if isinstance(s, ir.Assign):
-        if isinstance(s.value, ir.Var):
-          if isinstance(s.var.type, BufType) and s.value.uid in aligned:
-            aligned[s.var.uid] = aligned[s.value.uid]
-          elif s.value.uid in n0_uids:
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var):
+          if s.value.uid in n0_uids:
             n0_uids.add(s.var.uid)
           elif s.value.uid in scaled_n0:
             scaled_n0[s.var.uid] = scaled_n0[s.value.uid]
@@ -4115,6 +4442,8 @@ def _analyze_streamable_repeat(
             scaled_n0[s.var.uid] = a1
           elif isinstance(a1, ir.Var) and a1.uid in n0_uids and not _expr_mentions_any(a0, n0_uids):
             scaled_n0[s.var.uid] = a0
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
 
     if isinstance(s, ir.IndexMap):
@@ -4140,6 +4469,7 @@ def _analyze_streamable_repeat(
           base_offset_uid=None,
           axis_stride_factors=_shape_axis_stride_factors(s.shape, 0, local_defs),
         )
+        coord_tainted: set[int] = {i_out.uid}
         for sub in ir.walk_stmts(s.body):
           if isinstance(
             sub,
@@ -4155,16 +4485,32 @@ def _analyze_streamable_repeat(
             ),
           ):
             return None
+          if isinstance(sub, ir.Assign):
+            if _expr_uses_tainted_value(sub.value, coord_tainted):
+              coord_tainted.add(sub.var.uid)
+          elif isinstance(sub, ir.If):
+            if _expr_uses_tainted_value(sub.cond, coord_tainted):
+              return None
+          elif isinstance(sub, ir.ForRange):
+            if any(_expr_uses_tainted_value(bnd, coord_tainted) for bnd in (sub.start, sub.stop, sub.step)):
+              return None
           for e in ir.stmt_exprs(sub):
             for x in ir.walk_expr(e):
-              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
-                res_idx = _resolve_scalar_expr(x.index, local_defs)
-                rewritten = _replace_floordiv_by_k(res_idx, i_out.uid, k_key, synth_iax)
-                if _expr_mentions_any(rewritten, {i_out.uid}):
-                  return None
-                if not _is_exact_axis_index(rewritten, aligned[x.buf.uid], synth_iax.uid, n0_uids, local_defs):
+              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
+                if x.buf.uid in aligned:
+                  res_idx = _resolve_scalar_expr(x.index, local_defs)
+                  rewritten = _replace_floordiv_by_k(res_idx, i_out.uid, k_key, synth_iax)
+                  if _expr_mentions_any(rewritten, {i_out.uid}):
+                    return None
+                  if not _is_exact_axis_index(rewritten, aligned[x.buf.uid], synth_iax.uid, n0_uids, local_defs):
+                    return None
+                elif _expr_mentions_any(x.index, coord_tainted):
                   return None
           if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            if sub.buf.uid in aligned:
+              return None
+            if _expr_uses_tainted_value(sub.value, coord_tainted):
+              return None
             if not _is_exact_axis_index(sub.index, out_info, i_out.uid, {d0.uid}, local_defs):
               return None
             repeat_out_bufs[sub.buf.uid] = d0.uid
@@ -4801,11 +5147,16 @@ def run_with_vram_budget(
 
   # Check if unknown_allocs are strictly accounted for by a bounded IndexExpand (e.g. par.flatmap)
   expand_override: tuple[int, list[int | None], _ConcatStreamPlan, int, frozenset[str], int] | None = None
-  if report.unknown_allocs and all(isinstance(a, (np.ndarray, int, float, bool, np.generic)) for a in args):
-    for cand_ax, cand_ext, cand_sa in _identify_stream_candidates(args):
+  expand_args = _bind_kwargs_to_positional(jfn.fn, args, call_kwargs) if call_kwargs else args
+  if (
+    report.unknown_allocs
+    and expand_args is not None
+    and all(isinstance(a, (np.ndarray, int, float, bool, np.generic)) for a in expand_args)
+  ):
+    for cand_ax, cand_ext, cand_sa in _identify_stream_candidates(expand_args):
       if cand_ax != 0:
         continue
-      _, cand_elab = _cached_algebraic_summary(jfn.fn, args, cand_sa, axis=0)
+      _, cand_elab = _cached_algebraic_summary(jfn.fn, expand_args, cand_sa, axis=0)
       if cand_elab is None or _uses_axis_extent_or_coord_as_value(cand_elab, cand_sa, axis=0):
         continue
       exp_plan = _analyze_streamable_expand(cand_elab, cand_sa, axis=0)
@@ -4815,7 +5166,7 @@ def run_with_vram_budget(
       max_cnt = len(exp_plan.unknown_val_buf_names)
       if not _unknown_allocs_allowed(report.unknown_allocs, prefixes, max_cnt):
         continue
-      max_c = exp_plan.per_elem_upper_fn(args)
+      max_c = exp_plan.per_elem_upper_fn(expand_args)
       if max_c is None:
         continue
       extra_pe = int(max_c) * exp_plan.unknown_val_itemsize_sum
@@ -5047,52 +5398,69 @@ def run_with_vram_budget(
       c0, c1 = p2.chunk0, p2.chunk1
       out_leaves_2d: list[np.ndarray] | None = None
       template_2d = None
-      start0 = 0
-      while start0 < p2.extent0:
-        stop0 = min(start0 + c0, p2.extent0)
-        start1 = 0
-        while start1 < p2.extent1:
-          stop1 = min(start1 + c1, p2.extent1)
-          tile_args = _slice_args_2d(args, p2.slice_axes_0, start0, stop0, p2.slice_axes_1, start1, stop1)
-          part = _run_chunk_direct(jfn, tile_args, backend_name)
-          p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
-          if out_leaves_2d is None:
-            template_2d = _structure_template(part)
-            out_leaves_2d = []
-            for lp in p_leaves:
-              full_shp = list(lp.shape)
-              full_shp[p2.out_ax0] = p2.extent0
-              full_shp[p2.out_ax1] = p2.extent1
-              out_leaves_2d.append(np.empty(tuple(full_shp), dtype=lp.dtype))
-          for dst, lp in zip(out_leaves_2d, p_leaves, strict=True):
-            sl_w: list[slice] = [slice(None)] * dst.ndim
-            sl_w[p2.out_ax0] = slice(start0, stop0)
-            sl_w[p2.out_ax1] = slice(start1, stop1)
-            dst[tuple(sl_w)] = lp
-          del p_leaves, part
-          _maybe_release_cuda_arenas(backend_name)
-          start1 = stop1
-          if auto_mode and (start1 < p2.extent1 or stop0 < p2.extent0):
-            live = _live_cuda_budget()
-            if live is not None and live[0] < budget:
-              new_2d = _choose_chunk_size_2d(
-                spec.function,
-                args,
-                p2.slice_axes_0,
-                p2.extent0,
-                p2.slice_axes_1,
-                p2.extent1,
-                live[0],
-                report.peak_bytes,
-                max_device_chunks=max_dev_chunks,
-              )
-              if new_2d is None:
-                raise _budget_error(
-                  jfn.fn.__name__, report, live[0], "live free VRAM dropped below 1x1 tile minimum during 2D streaming"
+      pending_rects: list[tuple[int, int, int, int]] = [(0, p2.extent0, 0, p2.extent1)]
+      while pending_rects:
+        rect_r0, rect_r1, rect_c0, rect_c1 = pending_rects.pop()
+        start0 = rect_r0
+        while start0 < rect_r1:
+          stop0 = min(start0 + c0, rect_r1)
+          start1 = rect_c0
+          shrunk_mid_row = False
+          while start1 < rect_c1:
+            stop1 = min(start1 + c1, rect_c1)
+            tile_args = _slice_args_2d(args, p2.slice_axes_0, start0, stop0, p2.slice_axes_1, start1, stop1)
+            part = _run_chunk_direct(jfn, tile_args, backend_name)
+            p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
+            if out_leaves_2d is None:
+              template_2d = _structure_template(part)
+              out_leaves_2d = []
+              for lp in p_leaves:
+                full_shp = list(lp.shape)
+                full_shp[p2.out_ax0] = p2.extent0
+                full_shp[p2.out_ax1] = p2.extent1
+                out_leaves_2d.append(np.empty(tuple(full_shp), dtype=lp.dtype))
+            for dst, lp in zip(out_leaves_2d, p_leaves, strict=True):
+              sl_w: list[slice] = [slice(None)] * dst.ndim
+              sl_w[p2.out_ax0] = slice(start0, stop0)
+              sl_w[p2.out_ax1] = slice(start1, stop1)
+              dst[tuple(sl_w)] = lp
+            del p_leaves, part
+            _maybe_release_cuda_arenas(backend_name)
+            start1 = stop1
+            has_more = start1 < rect_c1 or stop0 < rect_r1 or bool(pending_rects)
+            if auto_mode and has_more:
+              live = _live_cuda_budget()
+              if live is not None and live[0] < budget:
+                new_2d = _choose_chunk_size_2d(
+                  spec.function,
+                  args,
+                  p2.slice_axes_0,
+                  p2.extent0,
+                  p2.slice_axes_1,
+                  p2.extent1,
+                  live[0],
+                  report.peak_bytes,
+                  max_device_chunks=max_dev_chunks,
                 )
-              c0, c1 = min(c0, new_2d[0]), min(c1, new_2d[1])
-              budget = live[0]
-        start0 = stop0
+                if new_2d is None:
+                  raise _budget_error(
+                    jfn.fn.__name__,
+                    report,
+                    live[0],
+                    "live free VRAM dropped below 1x1 tile minimum during 2D streaming",
+                  )
+                c0, c1 = min(c0, new_2d[0]), min(c1, new_2d[1])
+                budget = live[0]
+                if start1 < rect_c1 and (stop0 - start0) > c0:
+                  # Split unfinished remainder of the current row strip into sub-rows of height `c0`
+                  if stop0 < rect_r1:
+                    pending_rects.append((stop0, rect_r1, rect_c0, rect_c1))
+                  pending_rects.append((start0, stop0, start1, rect_c1))
+                  shrunk_mid_row = True
+                  break
+          if shrunk_mid_row:
+            break
+          start0 = stop0
       assert out_leaves_2d is not None
       return _unflatten_runtime_result(template_2d, out_leaves_2d)
 

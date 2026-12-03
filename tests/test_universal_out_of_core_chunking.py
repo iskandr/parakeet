@@ -250,6 +250,146 @@ def _j_bad_scatter_global_coord(idx):
   return h
 
 
+# Audit regression workloads (Findings 1-10)
+
+
+@par.jit
+def _j_bad_map_x_plus_x0(x):
+  return x + x[0]
+
+
+@par.jit
+def _j_bad_reduce_sum_x_minus_x0(x):
+  return np.sum(x - x[0])
+
+
+@par.jit
+def _j_bad_scan_cumsum_x_minus_x0(x):
+  return np.cumsum(x - x[0])
+
+
+@par.jit
+def _j_bad_filter_x_gt_x0(x):
+  return x[x > x[0]]
+
+
+@par.jit
+def _j_bad_scatter_vals_plus_vals0(h, idx, vals):
+  np.add.at(h, idx, vals + vals[0])
+  return h
+
+
+@par.jit
+def _j_bad_flatmap_plus_x0(x, counts):
+  return par.flatmap(lambda v, c: c, lambda v, c, k: v + x[0] + np.float32(k), x, counts).values
+
+
+@par.jit
+def _j_bad_repeat_plus_x0(x):
+  return np.repeat(x, 2) + x[0]
+
+
+@par.jit
+def _j_bad_matmul_plus_a00(a, b):
+  return (a @ b) + a[0, 0]
+
+
+@par.jit
+def _j_bad_map2d_plus_x00(x2d):
+  return x2d + x2d[0, 0]
+
+
+@par.jit
+def _j_dup_sum_and_2x(x):
+  s = np.sum(x)
+  return s, s * np.float32(2.0)
+
+
+@par.jit
+def _j_dup_mean_and_2x(x):
+  m = np.mean(x)
+  return m, m * np.float32(2.0)
+
+
+@par.jit
+def _j_dup_sum_axis0_pair(x):
+  s = np.sum(x, axis=0)
+  return s, s
+
+
+@par.jit
+def _j_int64_sum_scale_f64(x):
+  return np.sum(x) * np.float64(0.25)
+
+
+@par.jit
+def _j_int64_sum_axis0_scale_f64(x):
+  return np.sum(x, axis=0) * np.float64(0.25)
+
+
+@par.jit
+def _j_bad_lossy_int32_sum(x):
+  return np.int32(np.sum(x))
+
+
+@par.jit
+def _j_bad_case_b_nonlinear_epilogue(x):
+  out = np.empty(x.shape[1], dtype=np.float32)
+  for j in range(x.shape[1]):
+    s = np.sum(x[:, j])
+    c = s + np.float32(1.0)
+    out[j] = s / c
+  return out
+
+
+@par.jit
+def _j_bad_scatter_inplace_read_h0(h, idx, vals):
+  s = h[0]
+  np.add.at(h, idx, vals + s)
+  return h
+
+
+@par.jit
+def _j_bad_scatter_inplace_fill_before(h, idx, vals):
+  h[:] = np.float32(5.0)
+  np.add.at(h, idx, vals)
+  return h
+
+
+@par.jit
+def _j_bad_scatter_inplace_scale_before(h, idx, vals):
+  h[:] = h * np.float32(2.0)
+  np.add.at(h, idx, vals)
+  return h
+
+
+@par.jit
+def _j_bad_shift_axis1_stride1(x):
+  flat = x.reshape(-1)
+  m = x.shape[0]
+  n = x.shape[1]
+  out = np.empty((m - 1, n), dtype=np.float32)
+  for i in range(m - 1):
+    for j in range(n):
+      out[i, j] = flat[i * n + j + 1]
+  return out
+
+
+@par.jit
+def _j_bad_repeat_tainted_coord(x):
+  n = x.shape[0]
+  m = n * 2
+  out = np.empty(m, dtype=np.float32)
+  for i in range(m):
+    out[i] = x[i // 2] + np.float32(i)
+  return out
+
+
+@par.jit
+def _j_flatmap_kwarg_k(x, k=1):
+  return par.flatmap(lambda v: k, lambda v, j: v + np.float32(j), x).values
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -688,3 +828,457 @@ def test_negative_soundness_rejects_unsafe_extent_coord_and_scatter_patterns():
   with par.options(vram_budget_bytes=20 * 1024):
     with pytest.raises(MemoryError):
       _j_softmax_matmul(a, b)
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial audit soundness regression tests (Findings 1-10)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_f1_rejects_top_level_aligned_loads_across_all_7_analyzers():
+  """Finding 1: top-level Assign loading from a sliced (aligned) buffer must raise MemoryError
+  in all 7 analyzers (map, reduce, scan, filter, scatter, expand, repeat, and 2D map)."""
+  rng = np.random.default_rng(202611)
+  x = rng.normal(size=(4003,)).astype(np.float32)
+  x[0] = np.float32(10.0)
+  counts = rng.integers(1, 3, size=(4003,), dtype=np.int64)
+  idx = rng.integers(0, 32, size=(4003,), dtype=np.int64)
+  vals = rng.normal(size=(4003,)).astype(np.float32)
+  vals[0] = np.float32(7.0)
+  h = np.zeros(32, dtype=np.float32)
+  a = rng.normal(size=(257, 32)).astype(np.float32)
+  b = rng.normal(size=(32, 259)).astype(np.float32)
+  x2d = rng.normal(size=(13, 1027)).astype(np.float32)
+
+  with par.options(vram_budget_bytes=4096):
+    for fn, args in [
+      (_j_bad_map_x_plus_x0, (x,)),
+      (_j_bad_reduce_sum_x_minus_x0, (x,)),
+      (_j_bad_scan_cumsum_x_minus_x0, (x,)),
+      (_j_bad_filter_x_gt_x0, (x,)),
+      (_j_bad_repeat_plus_x0, (x,)),
+    ]:
+      with pytest.raises(MemoryError):
+        fn(*args)
+
+  with par.options(vram_budget_bytes=8 * 1024):
+    with pytest.raises(MemoryError):
+      _j_bad_scatter_vals_plus_vals0(h.copy(), idx, vals)
+    with pytest.raises(MemoryError):
+      _j_bad_flatmap_plus_x0(x, counts)
+    with pytest.raises(MemoryError):
+      _j_bad_map2d_plus_x00(x2d)
+
+  with par.options(vram_budget_bytes=20 * 1024):
+    with pytest.raises(MemoryError):
+      _j_bad_matmul_plus_a00(a, b)
+
+
+def test_audit_f2_duplicate_reduce_group_slots(monkeypatch):
+  """Finding 2: returning multiple outputs derived from the same reduction (or duplicating a
+  reduced array) must merge every output leaf across chunks rather than overwriting group_slots."""
+  rng = np.random.default_rng(202612)
+  x1 = rng.normal(size=(4003,)).astype(np.float32)
+  x1[-137:] *= np.float32(15.0)
+  x2 = rng.normal(size=(1003, 32)).astype(np.float32)
+  x2[-41:] *= np.float32(12.0)
+
+  seen = _spy_chunks(monkeypatch)
+  with par.options(vram_budget_bytes=4096):
+    got_s, got_s2 = _j_dup_sum_and_2x(x1)
+    assert len(seen) >= 4
+
+    seen.clear()
+    got_m, got_m2 = _j_dup_mean_and_2x(x1)
+    assert len(seen) >= 4
+
+  ref_s = float(np.sum(x1.astype(np.float64)))
+  ref_m = float(np.mean(x1.astype(np.float64)))
+  np.testing.assert_allclose(float(got_s), ref_s, rtol=1e-4, atol=1e-3)
+  np.testing.assert_allclose(float(got_s2), ref_s * 2.0, rtol=1e-4, atol=1e-3)
+  np.testing.assert_allclose(float(got_m), ref_m, rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(float(got_m2), ref_m * 2.0, rtol=1e-5, atol=1e-5)
+
+  with par.options(vram_budget_bytes=32 * 1024):
+    seen.clear()
+    got_a, got_b = _j_dup_sum_axis0_pair(x2)
+    assert len(seen) >= 4
+
+  ref_ax0 = np.sum(x2.astype(np.float64), axis=0).astype(np.float32)
+  np.testing.assert_allclose(got_a, ref_ax0, rtol=1e-4, atol=1e-3)
+  np.testing.assert_allclose(got_b, ref_ax0, rtol=1e-4, atol=1e-3)
+
+
+def test_audit_f3_scaled_reduce_dtype_promotion_and_lossy_cast_rejection(monkeypatch):
+  """Finding 3: linearly scaled int64 sums must merge in float64 (preserving fractional parts &
+  float64 dtype), while lossy float->int casts of reductions must raise MemoryError."""
+  x1 = np.ones(2048, dtype=np.int64)
+  x2 = np.ones((2048, 8), dtype=np.int64)
+  x_lossy = np.full(101, np.float32(0.3), dtype=np.float32)
+
+  seen = _spy_chunks(monkeypatch)
+  # 3000 B yields non-multiple-of-4 chunk lengths so chunk * 0.25 has fractional .5/.25/.75 parts
+  with par.options(vram_budget_bytes=3000):
+    got1 = _j_int64_sum_scale_f64(x1)
+    assert len(seen) >= 4
+  assert np.asarray(got1).dtype == np.float64
+  assert float(got1) == 512.0
+
+  with par.options(vram_budget_bytes=20 * 1024):
+    seen.clear()
+    got2 = _j_int64_sum_axis0_scale_f64(x2)
+    assert len(seen) >= 4
+  assert got2.dtype == np.float64
+  np.testing.assert_array_equal(got2, np.full(8, 512.0, dtype=np.float64))
+
+  # 101 float32s = 404 B > 200 B budget: int32(sum(chunk)) is lossy and must raise MemoryError
+  with par.options(vram_budget_bytes=200):
+    with pytest.raises(MemoryError):
+      _j_bad_lossy_int32_sum(x_lossy)
+
+
+def test_audit_f4_rejects_case_b_nonlinear_epilogue():
+  """Finding 4: IndexMap wrapping IndexReduce with a nonlinear epilogue (s / (s + 1)) must raise MemoryError."""
+  rng = np.random.default_rng(202614)
+  x = np.abs(rng.normal(size=(1024, 16))).astype(np.float32) + np.float32(0.1)
+  with par.options(vram_budget_bytes=16 * 1024):
+    with pytest.raises(MemoryError):
+      _j_bad_case_b_nonlinear_epilogue(x)
+
+
+def test_audit_f5_rejects_inplace_scatter_read_or_mutated_before_scatter():
+  """Finding 5: inplace scatter targets read or mutated outside IndexScatter must raise MemoryError."""
+  rng = np.random.default_rng(202615)
+  n = 4003
+  idx = rng.integers(0, 32, size=(n,), dtype=np.int64)
+  vals = rng.normal(size=(n,)).astype(np.float32)
+  h = np.linspace(1.0, 32.0, 32, dtype=np.float32)
+
+  with par.options(vram_budget_bytes=8 * 1024):
+    for fn in (
+      _j_bad_scatter_inplace_read_h0,
+      _j_bad_scatter_inplace_fill_before,
+      _j_bad_scatter_inplace_scale_before,
+    ):
+      with pytest.raises(MemoryError):
+        fn(h.copy(), idx, vals)
+
+
+def test_audit_f6_rejects_stride1_axis_shift_on_2d_array():
+  """Finding 6: shifted indexing `flat[i * n + j + 1]` on stride-1 axis 1 of (4, 2048) must raise MemoryError."""
+  x = np.arange(4 * 2048, dtype=np.float32).reshape(4, 2048)
+  # Input is 32 KiB, output is 24 KiB; 12 KiB budget forces axis-1 streaming attempt
+  with par.options(vram_budget_bytes=12 * 1024):
+    with pytest.raises(MemoryError):
+      _j_bad_shift_axis1_stride1(x)
+
+
+def test_audit_f7_rejects_n_tainted_shape_coord_in_repeat_loop():
+  """Finding 7: loop over N-tainted shape `m = n * 2` using `i` as a value must raise MemoryError."""
+  x = np.arange(4003, dtype=np.float32)
+  with par.options(vram_budget_bytes=8 * 1024):
+    with pytest.raises(MemoryError):
+      _j_bad_repeat_tainted_coord(x)
+
+
+def test_audit_f8_expand_override_binds_kwargs_before_streaming(monkeypatch):
+  """Finding 8: flatmap called with keyword argument `k=3` binds kwargs before expand_override."""
+  rng = np.random.default_rng(202618)
+  x = rng.normal(size=(2003,)).astype(np.float32)
+  ref = _j_flatmap_kwarg_k(x, k=3)
+
+  seen = _spy_chunks(monkeypatch)
+  with par.options(vram_budget_bytes=8 * 1024):
+    got = _j_flatmap_kwarg_k(x, k=3)
+  assert len(seen) >= 4
+  np.testing.assert_array_equal(got, ref)
+
+
+def test_audit_f9_2d_auto_mode_mid_row_budget_shrink_respects_live_budget(monkeypatch):
+  """Finding 9: when live VRAM budget drops mid-row from 3072 B to 1024 B during 2D auto streaming,
+  every subsequent tile must fit within 1024 B and produce the exact matmul result."""
+  rng = np.random.default_rng(202619)
+  a = rng.normal(size=(128, 8)).astype(np.float32)
+  b = rng.normal(size=(8, 128)).astype(np.float32)
+  ref = (a.astype(np.float64) @ b.astype(np.float64)).astype(np.float32)
+
+  # Compile once to inspect per-tile footprints via estimate_peak_footprint
+  spec, _, _ = _j_matmul._prepare((a, b), {}, "c")
+  max_dev = mb._spec_max_device_chunks(spec)
+
+  tile_peaks: list[int] = []
+  tile_shapes: list[tuple] = []
+  orig_run = mb._run_chunk_direct
+
+  def _recording_run(jfn, chunk_args, backend_name):
+    rep = mb.estimate_peak_footprint(spec.function, list(chunk_args), max_device_chunks=max_dev)
+    tile_peaks.append(rep.peak_bytes)
+    tile_shapes.append(tuple(arr.shape for arr in chunk_args))
+    return orig_run(jfn, chunk_args, backend_name)
+
+  monkeypatch.setattr(mb, "_run_chunk_direct", _recording_run)
+  monkeypatch.setattr(
+    mb,
+    "_live_cuda_budget",
+    lambda safety_ratio=0.80: (3072, 3840, 1024 * 1024) if len(tile_peaks) == 0 else (1024, 1280, 1024 * 1024),
+  )
+
+  got = mb.run_with_vram_budget(_j_matmul, (a, b), "c", auto_mode=True)
+  assert len(tile_peaks) >= 4
+  assert tile_peaks[0] <= 3072
+  assert tile_shapes[1][0][0] < tile_shapes[0][0][0]
+  assert all(peak <= 1024 for peak in tile_peaks[1:]), (
+    f"tile exceeded 1024 B after drop: {list(zip(tile_shapes, tile_peaks))}"
+  )
+  np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_audit_f10_defense_in_depth_filter_select_and_degree_control_flow():
+  """Finding 10: verify strict filter select wrap pattern, ForRange fixed-point + 0-iter merge,
+  If missing-branch merge, and inner IndexReduce init/combine n_uids checks."""
+  from parakeet.ndtypes import Bool, BufType, Float32, Int64
+  from parakeet.syntax import ir
+
+  # 10A: _analyze_streamable_filter accepts exact select(lt(p, 0), add(p, N), p) and rejects malformed select
+  sc = ir.Scope(kind="function")
+  x_buf = ir.Var("x", BufType(Float32))
+  x_off = ir.Var("x_off", Int64)
+  n_var = ir.Var("n", Int64)
+  x_param = ir.ArrayParam(buf=x_buf, offset=x_off, shape=(n_var,), strides=None)
+  idx_buf = ir.Var("fidx", BufType(Int64))
+  cnt_var = ir.Var("cnt", Int64)
+  i_f = ir.Var("i_f", Int64)
+  out_buf = ir.Var("out", BufType(Float32))
+  i_m = ir.Var("i_m", Int64)
+  p_raw = ir.Var("p_raw", Int64)
+  p_sel = ir.Var("p_sel", Int64)
+
+  def _make_filter_fn(sel_expr: ir.Expr) -> ir.Function:
+    return ir.Function(
+      name="test_filt_select",
+      params=[x_param],
+      body=[
+        ir.IndexFilter(
+          n=n_var,
+          index=i_f,
+          body=[],
+          keep=ir.Prim("gt", (ir.Load(x_buf, ir.Prim("add", (x_off, i_f), Int64)), ir.Const(0.0, Float32)), Bool),
+          out=idx_buf,
+          count=cnt_var,
+          scope=sc,
+        ),
+        ir.Alloc(var=out_buf, count=cnt_var, zero=False, stack=False),
+        ir.IndexMap(
+          shape=(cnt_var,),
+          index=(i_m,),
+          body=[
+            ir.Assign(p_raw, ir.Load(idx_buf, i_m)),
+            ir.Assign(p_sel, sel_expr),
+            ir.Store(out_buf, i_m, ir.Load(x_buf, ir.Prim("add", (x_off, p_sel), Int64))),
+          ],
+          scope=sc,
+        ),
+      ],
+      results=[
+        ir.ArrayResult(
+          buf=out_buf, offset=ir.Const(0, Int64), shape=(cnt_var,), strides=(ir.Const(1, Int64),), elt=Float32
+        )
+      ],
+      scope=sc,
+    )
+
+  valid_sel = ir.Prim(
+    "select",
+    (ir.Prim("lt", (p_raw, ir.Const(0, Int64)), Bool), ir.Prim("add", (p_raw, n_var), Int64), p_raw),
+    Int64,
+  )
+  bad_cond_sel = ir.Prim(
+    "select",
+    (ir.Prim("gt", (p_raw, ir.Const(0, Int64)), Bool), ir.Prim("add", (p_raw, n_var), Int64), p_raw),
+    Int64,
+  )
+  bad_then_sel = ir.Prim(
+    "select",
+    (ir.Prim("lt", (p_raw, ir.Const(0, Int64)), Bool), ir.Const(0, Int64), p_raw),
+    Int64,
+  )
+  assert mb._analyze_streamable_filter(_make_filter_fn(valid_sel), [0], axis=0) is not None
+  assert mb._analyze_streamable_filter(_make_filter_fn(bad_cond_sel), [0], axis=0) is None
+  assert mb._analyze_streamable_filter(_make_filter_fn(bad_then_sel), [0], axis=0) is None
+
+  # 10B-1: _check_axis_map_degrees ForRange 0-iteration merge rejects acc=1.0 overwritten by 1/N
+  n_uid = n_var.uid
+  n_f = ir.Cast(n_var, Float32)
+  inv_n = ir.Prim("div", (ir.Const(1.0, Float32), n_f), Float32)
+  k_var = ir.Var("k", Int64)
+  acc_v = ir.Var("acc", Float32)
+  dst_v = ir.Var("dst", BufType(Float32))
+  i0 = ir.Var("i0", Int64)
+  map_for_0iter = ir.IndexMap(
+    shape=(n_var,),
+    index=(i0,),
+    body=[
+      ir.Assign(acc_v, ir.Const(1.0, Float32)),
+      ir.ForRange(
+        var=k_var,
+        start=ir.Const(0, Int64),
+        stop=ir.Const(4, Int64),
+        step=ir.Const(1, Int64),
+        body=[ir.Assign(acc_v, inv_n)],
+        scope=sc,
+      ),
+      ir.Store(dst_v, i0, acc_v),
+    ],
+    scope=sc,
+  )
+  assert not mb._check_axis_map_degrees(map_for_0iter, {}, {n_uid}, {}, {}, map_ax=0)
+
+  # 10B-2: _check_axis_map_degrees If rejects variable defined only in then-branch (undefined pre-branch)
+  only_then = ir.Var("only_then", Float32)
+  map_if_missing = ir.IndexMap(
+    shape=(n_var,),
+    index=(i0,),
+    body=[
+      ir.If(
+        cond=ir.Prim("gt", (ir.Const(1, Int64), ir.Const(0, Int64)), Bool),
+        then=[ir.Assign(only_then, inv_n)],
+        orelse=[],
+      ),
+      ir.Store(dst_v, i0, only_then),
+    ],
+    scope=sc,
+  )
+  assert not mb._check_axis_map_degrees(map_if_missing, {}, {n_uid}, {}, {}, map_ax=0)
+
+  # 10B-3: _check_axis_map_degrees ForRange rejects loop that doesn't reach fixed point in 2 iterations
+  a_v = ir.Var("a_pipe", Float32)
+  b_v = ir.Var("b_pipe", Float32)
+  map_for_nonfp = ir.IndexMap(
+    shape=(n_var,),
+    index=(i0,),
+    body=[
+      ir.Assign(a_v, ir.Const(0.0, Float32)),
+      ir.Assign(b_v, ir.Const(0.0, Float32)),
+      ir.ForRange(
+        var=k_var,
+        start=ir.Const(0, Int64),
+        stop=ir.Const(4, Int64),
+        step=ir.Const(1, Int64),
+        body=[
+          ir.Assign(b_v, a_v),
+          ir.Assign(a_v, inv_n),
+        ],
+        scope=sc,
+      ),
+      ir.Store(dst_v, i0, b_v),
+    ],
+    scope=sc,
+  )
+  assert not mb._check_axis_map_degrees(map_for_nonfp, {}, {n_uid}, {}, {}, map_ax=0)
+
+  # 10B-4: _verify_batch_loop_body ForRange 0-iter merge rejects acc=1.0 overwritten by 1/N
+  batch_i = ir.Var("bi", Int64)
+  batch_acc = ir.Var("b_acc", Float32)
+  batch_k = ir.Var("bk", Int64)
+  batch_dst = ir.Var("bdst", BufType(Float32))
+  batch_loop_0iter = ir.ForRange(
+    var=batch_i,
+    start=ir.Const(0, Int64),
+    stop=n_var,
+    step=ir.Const(1, Int64),
+    body=[
+      ir.Assign(batch_acc, ir.Const(1.0, Float32)),
+      ir.ForRange(
+        var=batch_k,
+        start=ir.Const(0, Int64),
+        stop=ir.Const(4, Int64),
+        step=ir.Const(1, Int64),
+        body=[ir.Assign(batch_acc, inv_n)],
+        scope=sc,
+      ),
+      ir.Store(batch_dst, ir.Const(0, Int64), batch_acc, atomic="add"),
+    ],
+    scope=sc,
+  )
+  assert (
+    mb._verify_batch_loop_body(
+      batch_loop_0iter,
+      {},
+      {n_uid},
+      {},
+      {batch_dst.uid: Float32},
+      set(),
+      set(),
+      set(),
+      set(),
+      track_n_degree=True,
+      var_deg={},
+      buf_deg={},
+    )
+    is None
+  )
+
+  # 10C: _check_axis_map_degrees inner IndexReduce rejects f.init and f.combine using n_uids
+  red_res = ir.Var("r_init_n", Float32)
+  fa = ir.Var("fa", Float32)
+  fb = ir.Var("fb", Float32)
+  rk = ir.Var("rk", Int64)
+  map_inner_red_init_n = ir.IndexMap(
+    shape=(n_var,),
+    index=(i0,),
+    body=[
+      ir.IndexReduce(
+        shape=(ir.Const(4, Int64),),
+        index=(rk,),
+        body=[],
+        folds=[
+          ir.Fold(
+            result=red_res,
+            value=ir.Const(1.0, Float32),
+            a=fa,
+            b=fb,
+            combine=[],
+            combined=ir.Prim("add", (fa, fb), Float32),
+            init=n_f,
+            op="add",
+          )
+        ],
+        scope=sc,
+        home=sc,
+      ),
+      ir.Store(dst_v, i0, red_res),
+    ],
+    scope=sc,
+  )
+  assert not mb._check_axis_map_degrees(map_inner_red_init_n, {}, {n_uid}, {}, {}, map_ax=0)
+
+  red_res2 = ir.Var("r_comb_n", Float32)
+  ctmp = ir.Var("ctmp", Float32)
+  map_inner_red_comb_n = ir.IndexMap(
+    shape=(n_var,),
+    index=(i0,),
+    body=[
+      ir.IndexReduce(
+        shape=(ir.Const(4, Int64),),
+        index=(rk,),
+        body=[],
+        folds=[
+          ir.Fold(
+            result=red_res2,
+            value=ir.Const(1.0, Float32),
+            a=fa,
+            b=fb,
+            combine=[ir.Assign(ctmp, ir.Prim("add", (fa, n_f), Float32))],
+            combined=ir.Prim("add", (ctmp, fb), Float32),
+            init=ir.Const(0.0, Float32),
+            op="add",
+          )
+        ],
+        scope=sc,
+        home=sc,
+      ),
+      ir.Store(dst_v, i0, red_res2),
+    ],
+    scope=sc,
+  )
+  assert not mb._check_axis_map_degrees(map_inner_red_comb_n, {}, {n_uid}, {}, {}, map_ax=0)
