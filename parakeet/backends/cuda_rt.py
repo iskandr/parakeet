@@ -618,6 +618,18 @@ static void pk_pool_key_init(void) {
   pool_key_ok = pthread_key_create(&pool_key, pk_pool_destroy) == 0;
 }
 
+static inline void parakeet_pool_sync_streams(pk_pool* pool) {
+  if (!g_drv.stream_sync) return;
+  CUstream pstream = pool ? pool->stream : NULL;
+  CUstream active = t_rt.compute_stream;
+  if (active) {
+    g_drv.stream_sync(active);
+    if (pstream != active) g_drv.stream_sync(pstream);
+  } else {
+    g_drv.stream_sync(pstream);
+  }
+}
+
 static pk_pool* pk_pool_bind(CUcontext ctx, CUstream stream) {
   pthread_once(&pool_once, pk_pool_key_init);
   if (!pool_key_ok) return NULL;
@@ -628,7 +640,10 @@ static pk_pool* pk_pool_bind(CUcontext ctx, CUstream stream) {
     free(next);
     return NULL;
   }
-  if (old) pk_pool_destroy(old);
+  if (old) {
+    parakeet_pool_sync_streams(old);
+    pk_pool_destroy(old);
+  }
   if (next) {
     next->ctx = ctx;
     next->stream = stream;
@@ -653,7 +668,7 @@ static int64_t pk_pool_drain_buckets(pk_pool* pool) {
     }
   }
   if (!any) return 0;
-  if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+  parakeet_pool_sync_streams(pool);
   int64_t freed = 0;
   for (int b = 0; b < PK_NUM_BUCKETS; ++b) {
     int64_t bcap = pk_bucket_cap(b);
@@ -680,7 +695,7 @@ static int64_t pk_pool_release_arena_and_ws(pk_pool* pool, int include_sk_ws) {
   if (!pool) return 0;
   int64_t freed = 0;
   if (pool->arena_dptr || (include_sk_ws && pool->sk_ws_dptr)) {
-    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    parakeet_pool_sync_streams(pool);
     pk_pool_invalidate_graphs(pool);
   }
   if (pool->arena_dptr) {
@@ -819,7 +834,7 @@ static int pk_pool_ensure_arena(pk_pool* pool, int64_t need_bytes) {
   if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
     pk_pool_drain_buckets(pool);
     if (pool->arena_dptr) {
-      if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+      parakeet_pool_sync_streams(pool);
       g_drv.mem_free(pool->arena_dptr);
       pool->arena_dptr = 0;
       pool->arena_cap = 0;
@@ -831,7 +846,7 @@ static int pk_pool_ensure_arena(pk_pool* pool, int64_t need_bytes) {
     }
   }
   if (pool->arena_dptr) {
-    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    parakeet_pool_sync_streams(pool);
     g_drv.mem_free(pool->arena_dptr);
     pk_pool_invalidate_graphs(pool);
   }
@@ -848,7 +863,7 @@ static int pk_pool_ensure_sk_ws(pk_pool* pool, int64_t need_bytes) {
   if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
     pk_pool_drain_buckets(pool);
     if (pool->sk_ws_dptr) {
-      if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+      parakeet_pool_sync_streams(pool);
       g_drv.mem_free(pool->sk_ws_dptr);
       pool->sk_ws_dptr = 0;
       pool->sk_ws_cap = 0;
@@ -857,7 +872,7 @@ static int pk_pool_ensure_sk_ws(pk_pool* pool, int64_t need_bytes) {
     if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) return 0;
   }
   if (pool->sk_ws_dptr) {
-    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    parakeet_pool_sync_streams(pool);
     g_drv.mem_free(pool->sk_ws_dptr);
     pk_pool_invalidate_graphs(pool);
   }
@@ -2154,7 +2169,6 @@ PK_EXPORT void pk_cu_end_call(
   if (rt->s1_dag) rt->s1_dag->enabled = 0;
   rt->n_used = 0;
   rt->active = 0;
-  rt->compute_stream = NULL;
   rt->gmode = 0;
   out_stats[0] = rt->launches;
   out_stats[1] = rt->uploads;
@@ -2991,7 +3005,20 @@ PK_EXPORT int32_t parakeet_cu_stream_create(void** out_stream, uint32_t flags) {
 
 PK_EXPORT int32_t parakeet_cu_stream_destroy(void* stream) {
   if (!g_drv.stream_destroy || !stream) return -1;
-  return (int32_t)g_drv.stream_destroy((CUstream)stream);
+  CUstream s = (CUstream)stream;
+  if (t_rt.compute_stream == s) {
+    t_rt.compute_stream = NULL;
+  }
+  if (pool_key_ok) {
+    pk_pool* pool = pthread_getspecific(pool_key);
+    if (pool && pool->stream == s) {
+      if (g_drv.stream_sync) g_drv.stream_sync(s);
+      pk_pool_destroy(pool);
+      pthread_setspecific(pool_key, NULL);
+      if (t_rt.pool == pool) t_rt.pool = NULL;
+    }
+  }
+  return (int32_t)g_drv.stream_destroy(s);
 }
 
 PK_EXPORT int32_t parakeet_cu_stream_sync(void* stream) {

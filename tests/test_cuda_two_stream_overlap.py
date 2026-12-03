@@ -456,16 +456,34 @@ def test_compute_stream_routing_in_native_cuda_rt():
     assert dispatch(0, ctypes.addressof(ctx), 64, 1) == 0
     rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
 
-    # pk_cu_end_call MUST reset compute_stream to NULL (0)
-    assert rt.get_compute_stream() == 0
+    # Caller-scoped compute_stream MUST persist across consecutive calls until explicitly reset
+    assert rt.get_compute_stream() == custom_stream
+    assert out_s[4] == 0
+
+    # Second consecutive call in the same compute_stream scope must ALSO route to custom_stream
+    rt.lib.pk_cu_begin_call(
+      0, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    b0_2 = Buf(ctypes.addressof(host_a), 256, 1, 0)
+    b1_2 = Buf(ctypes.addressof(host_b), 256, 1, 4)
+    ctx_2 = Ctx(ctypes.addressof(b0_2), ctypes.addressof(b1_2))
+    assert dispatch(0, ctypes.addressof(ctx_2), 64, 1) == 0
+    rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+    assert rt.get_compute_stream() == custom_stream
     assert out_s[4] == 0
 
     htod_streams = [s for op, s, _ in drv.trace if op == "htod_async"]
     memset_streams = [s for op, s, _ in drv.trace if op == "memset"]
     launch_streams = [s for op, s, _ in drv.trace if op == "launch"]
-    assert htod_streams == [custom_stream]
-    assert memset_streams == [custom_stream]
-    assert launch_streams == [custom_stream]
+    assert htod_streams == [custom_stream, custom_stream]
+    assert memset_streams == [custom_stream, custom_stream]
+    assert launch_streams == [custom_stream, custom_stream]
+
+    # Pool reclamation while compute_stream is active MUST sync custom_stream before mem_free
+    drv.trace.clear()
+    rt.release_cached_arenas()
+    sync_streams = [s for op, s, _ in drv.trace if op == "stream_sync"]
+    assert custom_stream in sync_streams
 
     # 2. CUDA Graph launch routed to custom compute_stream (Step 1 warms arena, Step 2 records+launches graph)
     SYNTH_BASE = 0xD000000000000000
@@ -488,16 +506,17 @@ def test_compute_stream_routing_in_native_cuda_rt():
         assert dispatch(0, ctypes.addressof(c_g), 64, 1) == 0
         assert dispatch(-2, b_dev.data, 0, 0) == 0
         rt.lib.pk_cu_end_call(out_d, out_i, 2, out_s, ctypes.byref(out_en), out_ek)
-        assert rt.get_compute_stream() == 0
+        assert rt.get_compute_stream() == custom_stream
         if step == 1:
           g_streams = [s for op, s, _ in drv.trace if op == "graph_launch"]
           assert g_streams == [custom_stream]
     finally:
+      rt.set_compute_stream(0)
       rt.mem_free(pin_in)
       rt.mem_free(pin_out)
       rt.release_cached_arenas()
 
-    # 3. Default call (no set_compute_stream) runs on default stream 0
+    # 3. Default call (after explicit reset) runs on default stream 0
     drv.trace.clear()
     rt.lib.pk_cu_begin_call(
       0, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
@@ -508,7 +527,24 @@ def test_compute_stream_routing_in_native_cuda_rt():
     assert dispatch(0, ctypes.addressof(ctx), 64, 1) == 0
     rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
     assert [s for op, s, _ in drv.trace if op == "launch"] == [0]
+
+    # 4. Binding pool to custom_stream and destroying custom_stream must unbind pool->stream cleanly
+    # so subsequent release_cached_arenas() NEVER calls stream_sync on the destroyed handle!
+    temp_stream = rt.stream_create(CU_STREAM_NON_BLOCKING)
+    rt.lib.pk_cu_begin_call(
+      temp_stream, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    b0_t = Buf(ctypes.addressof(host_a), 256, 1, 0)
+    b1_t = Buf(ctypes.addressof(host_b), 256, 1, 4)
+    ctx_t = Ctx(ctypes.addressof(b0_t), ctypes.addressof(b1_t))
+    assert dispatch(0, ctypes.addressof(ctx_t), 64, 1) == 0
+    rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+    rt.stream_destroy(temp_stream)
+    drv.trace.clear()
+    rt.release_cached_arenas()
+    assert temp_stream not in [s for op, s, _ in drv.trace if op == "stream_sync"]
   finally:
+    rt.set_compute_stream(0)
     rt.release_cached_arenas()
     rt.stream_destroy(custom_stream)
 
