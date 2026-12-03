@@ -1358,3 +1358,97 @@ def test_codex_rejects_non_identity_result_views_across_streamable_ops():
       scan_reversed(x)
     with pytest.raises(MemoryError):
       repeat_reversed(x)
+
+
+def test_reaudit_fixes_buf_out_map_taint_propagation_and_narrow_int_casts():
+  """Regression tests for all 5 P1/P2 findings from the PR #289 re-audit."""
+  from parakeet.ndtypes import BufType, Float32, Float64, Int64, UInt8, UInt64
+  from parakeet.syntax import ir
+  from parakeet.transforms import memory_budget as mb
+
+  # 1. Reading reduced buf_out_map at top-level (`c = col_sum[0]; return x.sum() * c`)
+  @par.jit
+  def reduce_uses_prev_reduce_buf(x):
+    col_sum = np.sum(x, axis=0)
+    c = col_sum[0]
+    return np.sum(x) * c
+
+  x2d = np.ones((1024, 16), dtype=np.float32)
+  with par.options(vram_budget_bytes=8 * 1024):
+    with pytest.raises(MemoryError):
+      reduce_uses_prev_reduce_buf(x2d)
+
+  # 2. Taint written inside `if` inside an IndexMap (`y = 0; if flag > 0: y = i`)
+  @par.jit
+  def map_if_taint(x, flag):
+    n = x.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+      y = 0
+      if flag > 0:
+        y = i
+      out[i] = x[i] + np.float32(y)
+    return out
+
+  x1d = np.arange(4096, dtype=np.float32)
+  with par.options(vram_budget_bytes=8 * 1024):
+    with pytest.raises(MemoryError):
+      map_if_taint(x1d, 1)
+
+  # 3. _check_axis_map_degrees must evaluate IndexReduce.pre before IndexReduce.where
+  sc = ir.Scope("fn")
+  n_var = ir.Var("n", Int64)
+  i0 = ir.Var("i0", Int64)
+  rk = ir.Var("rk", Int64)
+  scaled_buf = ir.Var("scaled", BufType(Float32))
+  dst_buf = ir.Var("dst", BufType(Float32))
+  cond_v = ir.Var("cond", ir.Bool)
+  res_v = ir.Var("res", Float32)
+  fa, fb = ir.Var("fa", Float32), ir.Var("fb", Float32)
+  map_pre_where = ir.IndexMap(
+    shape=(n_var,),
+    index=(i0,),
+    body=[
+      ir.IndexReduce(
+        shape=(ir.Const(4, Int64),),
+        index=(rk,),
+        pre=[ir.Assign(cond_v, ir.Prim("gt", (ir.Load(scaled_buf, i0), ir.Const(0.5, Float32)), ir.Bool))],
+        where=cond_v,
+        body=[],
+        folds=[
+          ir.Fold(
+            result=res_v,
+            value=ir.Const(1.0, Float32),
+            a=fa,
+            b=fb,
+            combine=[],
+            combined=ir.Prim("add", (fa, fb), Float32),
+            init=ir.Const(0.0, Float32),
+            op="add",
+          )
+        ],
+        scope=sc,
+        home=sc,
+      ),
+      ir.Store(dst_buf, i0, res_v),
+    ],
+    scope=sc,
+  )
+  assert not mb._check_axis_map_degrees(map_pre_where, {}, {n_var.uid}, {}, {scaled_buf.uid: mb._DEG_NEG1}, map_ax=0)
+
+  # 4. Narrow wrapping integer casts (`uint8 -> uint64`) must NOT be treated as lossless add casts
+  assert not mb._is_lossless_add_cast(UInt8, UInt64)
+  assert not mb._is_lossless_add_cast(UInt8, Float32)
+  assert mb._is_lossless_add_cast(Float32, Float64)
+
+  # 5. _is_exact_axis_index rejects scalar shift on unit-stride axis 0 and folded constant stride shift
+  info_unit0 = mb._AlignedBufInfo(axis=0, rank=2, axis_stride_factors=(), base_offset_uid=None)
+  i_ax = ir.Var("i_ax", Int64)
+  j_ax = ir.Var("j_ax", Int64)
+  k_shift = ir.Var("k_shift", Int64)
+  s1 = ir.Var("s1", Int64)
+  idx_shifted = ir.Prim("add", (ir.Prim("add", (i_ax, k_shift), Int64), ir.Prim("mul", (j_ax, s1), Int64)), Int64)
+  assert not mb._is_exact_axis_index(idx_shifted, info_unit0, i_ax.uid, {n_var.uid}, {}, outer_idx_uids={j_ax.uid})
+  info_const_stride = mb._AlignedBufInfo(axis=0, rank=2, axis_stride_factors=(("i", 4),), base_offset_uid=None)
+  idx_const_shift = ir.Prim("add", (ir.Prim("mul", (i_ax, ir.Const(4, Int64)), Int64), ir.Const(8, Int64)), Int64)
+  assert not mb._is_exact_axis_index(idx_const_shift, info_const_stride, i_ax.uid, {n_var.uid}, {})
