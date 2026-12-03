@@ -5290,11 +5290,27 @@ def run_with_vram_budget(
   free_vram = 0
   total_vram = 0
   if auto_mode:
-    info = mem_info if mem_info is not None else None
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+    leaf_key = auto_footprint_cache_key(tuple(leaves))
+    peak_cache = getattr(spec, "_auto_peak_cache", None)
+    cached_peak = None if (peak_cache is None or leaf_key is None) else peak_cache.get(leaf_key)
+    info = mem_info
     if info is None:
+      if cached_peak is not None:
+        from ..backends.cuda import query_cuda_mem_info_fast
+
+        info = query_cuda_mem_info_fast(cached_peak)
+        if info is not None and info[1] > 0:
+          free_vram, total_vram = int(info[0]), int(info[1])
+          budget = max(1, int(free_vram * 0.80))
+          if cached_peak <= budget:
+            res = spec._run(leaves)
+            for original, converted in fixups:
+              if original.flags.writeable:
+                np.copyto(original, converted, casting="unsafe")
+            return res
       live = _live_cuda_budget()
       if live is None:
-        spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
@@ -5302,15 +5318,20 @@ def run_with_vram_budget(
         return res
       budget, free_vram, total_vram = live
     else:
-      free_vram, total_vram = info
+      free_vram, total_vram = int(info[0]), int(info[1])
       if total_vram <= 0:
-        spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
             np.copyto(original, converted, casting="unsafe")
         return res
       budget = max(1, int(free_vram * 0.80))
+    if cached_peak is not None and cached_peak <= budget:
+      res = spec._run(leaves)
+      for original, converted in fixups:
+        if original.flags.writeable:
+          np.copyto(original, converted, casting="unsafe")
+      return res
   else:
     # Explicit strict budget: evict any idle CUDA arenas/freelist blocks before budgeting.
     _maybe_release_cuda_arenas(backend_name)
@@ -5327,19 +5348,7 @@ def run_with_vram_budget(
         if original.flags.writeable:
           np.copyto(original, converted, casting="unsafe")
       return res
-
-  spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
-  if auto_mode:
-    leaf_key = auto_footprint_cache_key(tuple(leaves))
-    if leaf_key is not None:
-      peak_cache = getattr(spec, "_auto_peak_cache", None)
-      cached_peak = None if peak_cache is None else peak_cache.get(leaf_key)
-      if cached_peak is not None and cached_peak <= budget:
-        res = spec._run(leaves)
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-        return res
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
 

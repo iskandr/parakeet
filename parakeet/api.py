@@ -1098,20 +1098,22 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           if hit is not None:
             if not auto_cuda:
               return hit[0]._run(hit[1])
-            from .backends.cuda import query_cuda_mem_info
+            from .backends.cuda import query_cuda_mem_info_fast
             from .transforms.memory_budget import auto_footprint_cache_key, is_streaming_active
 
             if is_streaming_active():
               return hit[0]._run(hit[1])
-            mem_info = query_cuda_mem_info()
-            if mem_info is None:
-              return hit[0]._run(hit[1])
             peak_cache = getattr(hit[0], "_auto_peak_cache", None)
+            cached_peak = None
             if peak_cache is not None:
               cache_key = auto_footprint_cache_key(tuple(hit[1]))
-              cached_peak = None if cache_key is None else peak_cache.get(cache_key)
-              if cached_peak is not None and cached_peak <= int(mem_info[0] * 0.80):
-                return hit[0]._run(hit[1])
+              if cache_key is not None:
+                cached_peak = peak_cache.get(cache_key)
+            mem_info = query_cuda_mem_info_fast(cached_peak)
+            if mem_info is None:
+              return hit[0]._run(hit[1])
+            if cached_peak is not None and cached_peak <= int(mem_info[0] * 0.80):
+              return hit[0]._run(hit[1])
       if backend_name == "python" or normalize_backend(backend_name) == "python":
         return self.fn(*args)
       if explicit_budget > 0:
@@ -1119,14 +1121,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
         return run_with_vram_budget(self, args, backend_name, budget_override=explicit_budget)
       if auto_cuda:
-        from .backends.cuda import query_cuda_mem_info
         from .transforms.memory_budget import is_streaming_active, run_with_vram_budget
 
         if not is_streaming_active():
-          if mem_info is None:
-            mem_info = query_cuda_mem_info()
-          if mem_info is not None:
-            return run_with_vram_budget(self, args, backend_name, auto_mode=True, mem_info=mem_info)
+          return run_with_vram_budget(self, args, backend_name, auto_mode=True, mem_info=mem_info)
       spec, leaves, fixups = self._prepare(args, {}, backend_name)
       result = spec._run(leaves)
       if fixups:
@@ -1150,13 +1148,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       and mb == "auto"
       and (backend_name == "cuda" or (backend_name == "gpu" and sys.platform != "darwin"))
     ):
-      from .backends.cuda import query_cuda_mem_info
       from .transforms.memory_budget import is_streaming_active, run_with_vram_budget
 
       if not is_streaming_active():
-        mem_info = query_cuda_mem_info()
-        if mem_info is not None:
-          return run_with_vram_budget(self, args, backend_name, kwargs=kwargs, auto_mode=True, mem_info=mem_info)
+        return run_with_vram_budget(self, args, backend_name, kwargs=kwargs, auto_mode=True)
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
     result = spec._run(leaves)
     if fixups:
