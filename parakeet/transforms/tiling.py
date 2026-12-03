@@ -1771,6 +1771,443 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
   ]
 
 
+def _replace_buf_index_linear(
+  e: Expr,
+  buf_uid: int,
+  old_base: Expr,
+  new_buf: Var,
+  new_base: Expr,
+  facts: IndexFacts,
+  inner_var: Var,
+) -> Expr:
+  """Rewrite loads of ``buf_uid[old_base + inner_var]`` to ``new_buf[new_base + inner_var]``."""
+  if isinstance(e, ir.Load):
+    if e.buf.uid == buf_uid and facts.same_expr(e.index, iadd(old_base, inner_var)):
+      return ir.Load(new_buf, iadd(new_base, inner_var))
+    return ir.Load(e.buf, _replace_buf_index_linear(e.index, buf_uid, old_base, new_buf, new_base, facts, inner_var))
+  if isinstance(e, ir.Prim):
+    return ir.Prim(
+      e.op,
+      tuple(_replace_buf_index_linear(a, buf_uid, old_base, new_buf, new_base, facts, inner_var) for a in e.args),
+      e.type,
+    )
+  if isinstance(e, ir.Cast):
+    return ir.Cast(_replace_buf_index_linear(e.arg, buf_uid, old_base, new_buf, new_base, facts, inner_var), e.type)
+  return e
+
+
+def _try_gpu_split_slice_accum_map(
+  s: IndexMap,
+  owner: Scope,
+  target,
+  facts: IndexFacts | None,
+) -> list[ir.Stmt] | None:
+  """Split a small-domain GPU ``IndexMap(M)`` (``1 <= M <= 256``) whose body runs a
+  ``ForRange(i, lo, hi, 1)`` accumulating pure sums into per-chunk scalar(s) and
+  zero-initialized per-chunk slice buffer(s) (e.g. chunked ``par.parfor`` reductions
+  like ``logreg_train_fused_par``).
+
+  Splits ``[lo, hi)`` across ``S`` sub-chunks (bounded by a 16 MB scratch cap),
+  increasing GPU parallelism from ``M`` threads (e.g. 64) to ``M * S`` threads
+  (e.g. 4,096) with deterministic reduction and zero atomics."""
+  if target is None or not getattr(target, "is_gpu", False):
+    return None
+  if not s.parallel or s.ordered or s.scope.owned or len(s.shape) != 1:
+    return None
+  m_expr = s.shape[0]
+  if not (isinstance(m_expr, Const) and 1 <= int(m_expr.value) <= 256):
+    return None
+  m_val = int(m_expr.value)
+  c_var = s.index[0]
+  body = [t for t in s.body if not isinstance(t, (ir.Comment, ir.ReleaseScope))]
+  for_positions = [idx for idx, t in enumerate(body) if isinstance(t, ForRange)]
+  if len(for_positions) != 1:
+    return None
+  f_pos = for_positions[0]
+  loop = body[f_pos]
+  assert isinstance(loop, ForRange)
+  if not (isinstance(loop.step, Const) and int(loop.step.value) == 1):
+    return None
+
+  prefix = body[:f_pos]
+  suffix = body[f_pos + 1 :]
+  if not suffix or any(not isinstance(t, Store) or t.atomic is not None for t in suffix):
+    return None
+
+  local_facts = IndexFacts() if facts is None else facts.fork()
+  # Parse prefix: pure range setup, zero-init slice maps, and zero-init scalar accumulators
+  range_setup: list[ir.Stmt] = []
+  slice_inits: dict[int, tuple[Var, Expr, IndexMap]] = {}  # buf.uid -> (buf, D_dim, init_map)
+  scalar_inits: dict[int, Assign] = {}  # var.uid -> Assign(v, 0.0)
+  for st in prefix:
+    if isinstance(st, IndexMap):
+      if st.ordered or st.scope.owned or len(st.shape) != 1:
+        return None
+      mb = [x for x in st.body if not isinstance(x, (ir.Comment, ir.ReleaseScope))]
+      m_stores = [x for x in mb if isinstance(x, Store)]
+      if len(m_stores) != 1 or any(not isinstance(x, (Assign, Store)) for x in mb):
+        return None
+      ms = m_stores[0]
+      if ms.atomic is not None or not (isinstance(ms.value, Const) and float(ms.value.value) == 0.0):
+        return None
+      mf = local_facts.fork()
+      for x in mb:
+        if isinstance(x, Assign):
+          mf.record_stmt(x)
+      d_dim = st.shape[0]
+      j_v = st.index[0]
+      if not mf.same_expr(ms.index, iadd(imul(c_var, d_dim), j_v)):
+        return None
+      if ms.buf.uid in slice_inits:
+        return None
+      slice_inits[ms.buf.uid] = (ms.buf, d_dim, st)
+    elif isinstance(st, Assign) and isinstance(st.value, Const) and float(st.value.value) == 0.0:
+      scalar_inits[st.var.uid] = st
+      range_setup.append(st)
+      local_facts.record_stmt(st)
+    elif isinstance(st, (Assign, If)):
+      if any(
+        isinstance(x, (Store, Alloc, ForRange, ir.While, IndexMap, IndexReduce, ir.Check)) for x in ir.walk_stmts([st])
+      ):
+        return None
+      range_setup.append(st)
+      local_facts.record_stmt(st)
+    else:
+      return None
+
+  if not slice_inits:
+    return None
+
+  # Match suffix: each store writes a zero-initialized scalar accumulator to s_buf[c_var]
+  scalar_outs: list[tuple[Var, Var]] = []  # (acc_var, s_buf)
+  scalar_acc_uids: set[int] = set()
+  for st in suffix:
+    assert isinstance(st, Store)
+    if not (isinstance(st.value, Var) and st.value.uid in scalar_inits):
+      return None
+    if not local_facts.same_expr(st.index, c_var):
+      return None
+    if st.buf.uid in slice_inits or st.value.uid in scalar_acc_uids:
+      return None
+    scalar_outs.append((st.value, st.buf))
+    scalar_acc_uids.add(st.value.uid)
+
+  # Remove matched scalar_inits from range_setup (they are initialized per sub-chunk)
+  range_setup = [st for st in range_setup if not (isinstance(st, Assign) and st.var.uid in scalar_acc_uids)]
+  # Ensure range_setup does not reference any scalar_acc or written buffers
+  written_uids = set(slice_inits) | {b.uid for _, b in scalar_outs}
+  for st in ir.walk_stmts(range_setup):
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Var) and x.uid in scalar_acc_uids:
+          return None
+        if isinstance(x, ir.Load) and x.buf.uid in written_uids:
+          return None
+
+  # Verify loop.body only accumulates += into scalar_acc_uids and slice_inits buffers
+  loop_body = [x for x in loop.body if not isinstance(x, (ir.Comment, ir.ReleaseScope))]
+  if not loop_body:
+    return None
+  loop_defs = {x.var.uid: x.value for x in loop_body if isinstance(x, Assign) and x.var.uid not in scalar_acc_uids}
+  # Identify intermediate temps `t = acc + delta` immediately copied back via `acc = t`
+  acc_temp_uids: set[int] = set()
+  for st in loop_body:
+    if (
+      isinstance(st, Assign)
+      and st.var.uid in scalar_acc_uids
+      and isinstance(st.value, Var)
+      and st.value.uid in loop_defs
+    ):
+      acc_temp_uids.add(st.value.uid)
+  slice_accum_maps: dict[int, IndexMap] = {}
+  outer_def_uids = {v.uid for st in ir.walk_stmts(range_setup) for v in ir.stmt_defs(st)} | {c_var.uid}
+  for st in loop_body:
+    if isinstance(st, (Alloc, ForRange, ir.While, ir.IndexScatter, ir.IndexScan)):
+      return None
+    if isinstance(st, Store):
+      return None
+    if isinstance(st, IndexMap):
+      if st.ordered or st.scope.owned or len(st.shape) != 1:
+        return None
+      mb = [x for x in st.body if not isinstance(x, (ir.Comment, ir.ReleaseScope))]
+      m_stores = [x for x in mb if isinstance(x, Store)]
+      if len(m_stores) != 1 or any(not isinstance(x, (Assign, Store)) for x in mb):
+        return None
+      ms = m_stores[0]
+      if ms.atomic is not None or ms.buf.uid not in slice_inits:
+        return None
+      _, d_dim, _ = slice_inits[ms.buf.uid]
+      if not local_facts.same_expr(st.shape[0], d_dim):
+        return None
+      mf = local_facts.fork()
+      for x in mb:
+        if isinstance(x, Assign):
+          mf.record_stmt(x)
+      j_v = st.index[0]
+      expected_idx = iadd(imul(c_var, d_dim), j_v)
+      if not mf.same_expr(ms.index, expected_idx):
+        return None
+      # Value must be add(Load(buf, expected_idx), delta) or add(delta, Load(buf, expected_idx))
+      m_vals = {x.var.uid: x.value for x in mb if isinstance(x, Assign)}
+      sv = ms.value
+      if isinstance(sv, Var) and sv.uid in m_vals:
+        sv = m_vals[sv.uid]
+      if not (isinstance(sv, ir.Prim) and sv.op == "add" and len(sv.args) == 2):
+        return None
+      a0, a1 = sv.args
+      a0_r = m_vals.get(a0.uid, a0) if isinstance(a0, Var) else a0
+      a1_r = m_vals.get(a1.uid, a1) if isinstance(a1, Var) else a1
+      if isinstance(a0_r, ir.Load) and a0_r.buf.uid == ms.buf.uid and mf.same_expr(a0_r.index, expected_idx):
+        delta = a1
+      elif isinstance(a1_r, ir.Load) and a1_r.buf.uid == ms.buf.uid and mf.same_expr(a1_r.index, expected_idx):
+        delta = a0
+      else:
+        return None
+      # Ensure delta (and its defs) don't load written_uids or read scalar_acc_uids
+      for x in mb:
+        if isinstance(x, Assign):
+          # Skip the single load of ms.buf used for accumulation
+          if (
+            isinstance(x.value, ir.Load) and x.value.buf.uid == ms.buf.uid and mf.same_expr(x.value.index, expected_idx)
+          ):
+            continue
+          for w in ir.walk_expr(x.value):
+            if isinstance(w, ir.Load) and w.buf.uid in written_uids:
+              return None
+            if isinstance(w, Var) and (w.uid in scalar_acc_uids or w.uid in acc_temp_uids):
+              return None
+      for w in ir.walk_expr(delta):
+        if isinstance(w, ir.Load) and w.buf.uid in written_uids:
+          return None
+        if isinstance(w, Var) and (w.uid in scalar_acc_uids or w.uid in acc_temp_uids):
+          return None
+      slice_accum_maps[id(st)] = st
+    elif isinstance(st, Assign) and st.var.uid in scalar_acc_uids:
+      # Must be `acc = acc + delta` (or `acc = t` where `t = acc + delta`) with delta independent of scalar_acc_uids / written_uids
+      rhs = loop_defs[st.value.uid] if (isinstance(st.value, Var) and st.value.uid in acc_temp_uids) else st.value
+      if not (isinstance(rhs, ir.Prim) and rhs.op == "add" and len(rhs.args) == 2):
+        return None
+      a0, a1 = rhs.args
+      if isinstance(a0, Var) and a0.uid == st.var.uid:
+        delta = a1
+      elif isinstance(a1, Var) and a1.uid == st.var.uid:
+        delta = a0
+      else:
+        return None
+      for w in ir.walk_expr(delta):
+        if isinstance(w, Var) and (w.uid in scalar_acc_uids or w.uid in acc_temp_uids):
+          return None
+        if isinstance(w, ir.Load) and w.buf.uid in written_uids:
+          return None
+    elif isinstance(st, Assign) and st.var.uid in acc_temp_uids:
+      # Validated when checking the matching `acc = t` assignment above
+      continue
+    else:
+      # Any other statement inside loop.body must not write outer vars/written_uids or read scalar_acc_uids/written_uids
+      for sub in ir.walk_stmts([st]):
+        if isinstance(sub, Store):
+          return None
+        if isinstance(sub, Assign) and (sub.var.uid in scalar_acc_uids or sub.var.uid in outer_def_uids):
+          return None
+        for e in ir.stmt_exprs(sub):
+          for w in ir.walk_expr(e):
+            if isinstance(w, Var) and (w.uid in scalar_acc_uids or w.uid in acc_temp_uids):
+              return None
+            if isinstance(w, ir.Load) and w.buf.uid in written_uids:
+              return None
+
+  if not slice_accum_maps:
+    return None
+
+  # Build dynamic sub-chunk factor S bounded by a 16 MB scratch budget
+  out_stmts: list[ir.Stmt] = []
+  total_bytes_per_chunk: Expr = ZERO
+  for w_buf, d_dim, _ in slice_inits.values():
+    item_b = Const(w_buf.type.elt.bits // 8, I)
+    total_bytes_per_chunk = iadd(total_bytes_per_chunk, imul(d_dim, item_b))
+  for acc_v, _ in scalar_outs:
+    total_bytes_per_chunk = iadd(total_bytes_per_chunk, Const(acc_v.type.bits // 8, I))
+  denom_v = Var("gsp_den", I)
+  s_dim = Var("gsp_s", I)
+  out_stmts.append(Assign(denom_v, ops.imax(imul(Const(m_val, I), total_bytes_per_chunk), ONE)))
+  out_stmts.append(Assign(s_dim, ops.imin(Const(64, I), ops.imax(ops.idiv(Const(16_777_216, I), denom_v), ONE))))
+
+  # Allocate sub-chunk scratch buffers
+  sub_w_bufs: dict[int, Var] = {}
+  for uid, (w_buf, d_dim, _) in slice_inits.items():
+    sw = Var(f"gsp_{w_buf.name}", w_buf.type)
+    owner.owned.append(sw)
+    out_stmts.append(Alloc(sw, imul(imul(Const(m_val, I), s_dim), d_dim), zero=False))
+    sub_w_bufs[uid] = sw
+  sub_s_bufs: dict[int, Var] = {}
+  for acc_v, s_buf in scalar_outs:
+    ss = Var(f"gsp_{s_buf.name}", s_buf.type)
+    owner.owned.append(ss)
+    out_stmts.append(Alloc(ss, imul(Const(m_val, I), s_dim), zero=False))
+    sub_s_bufs[acc_v.uid] = ss
+
+  # Kernel 1: IndexMap(shape=(M, S), index=(c_v, s_v), parallel=True)
+  k1_scope = Scope("loop", owner)
+  c_v = Var(c_var.name, I)
+  s_v = Var("gsp_k", I)
+  slot_v = Var("gsp_slot", I)
+  k1_body: list[ir.Stmt] = [Assign(slot_v, iadd(imul(c_v, s_dim), s_v))]
+
+  cl = Cloner({c_var.uid: c_v}, home=k1_scope)
+  for st in ir.walk_stmts(range_setup):
+    for v in ir.stmt_defs(st):
+      if v.uid not in cl.m:
+        cl.var(v)
+  k1_body.extend(cl.stmt(st) for st in range_setup)
+
+  # Sub-range [sub_lo, sub_hi)
+  lo_e = cl.expr(loop.start)
+  hi_e = cl.expr(loop.stop)
+  sub_len = Var("gsp_len", I)
+  sub_lo = Var("gsp_lo", I)
+  sub_hi = Var("gsp_hi", I)
+  k1_body.append(Assign(sub_len, ops.imax(ops.isub(hi_e, lo_e), ZERO)))
+  k1_body.append(Assign(sub_lo, iadd(lo_e, ops.idiv(imul(s_v, sub_len), s_dim))))
+  k1_body.append(Assign(sub_hi, iadd(lo_e, ops.idiv(imul(iadd(s_v, ONE), sub_len), s_dim))))
+
+  # Zero-init sub_w[slot, 0..D] and scalar accs
+  for uid, (w_buf, d_dim, _) in slice_inits.items():
+    sw = sub_w_bufs[uid]
+    z_sc = Scope("loop", k1_scope)
+    zj = Var("gsp_zj", I)
+    k1_body.append(
+      IndexMap(
+        shape=(d_dim,),
+        index=(zj,),
+        body=[Store(sw, iadd(imul(slot_v, d_dim), zj), Const(0.0, w_buf.type.elt)), ir.ReleaseScope(z_sc)],
+        scope=z_sc,
+        parallel=False,
+      )
+    )
+  for acc_v, _ in scalar_outs:
+    nv = cl.var(acc_v)
+    k1_body.append(Assign(nv, Const(0.0, acc_v.type)))
+
+  # Clone loop over [sub_lo, sub_hi), redirecting slice_accum_maps to sub_w[slot * D + j]
+  loop_sc = Scope("loop", k1_scope)
+  cl_lp = Cloner(dict(cl.m), home=loop_sc)
+  new_iv = cl_lp.var(loop.var)
+  for st in ir.walk_stmts(loop_body):
+    for v in ir.stmt_defs(st):
+      if v.uid not in cl_lp.m:
+        cl_lp.var(v)
+
+  new_loop_body: list[ir.Stmt] = []
+  for st in loop_body:
+    if id(st) in slice_accum_maps:
+      assert isinstance(st, IndexMap)
+      mb = [x for x in st.body if not isinstance(x, (ir.Comment, ir.ReleaseScope))]
+      ms = next(x for x in mb if isinstance(x, Store))
+      w_uid = ms.buf.uid
+      w_buf, d_dim, _ = slice_inits[w_uid]
+      sw = sub_w_bufs[w_uid]
+      am_sc = Scope("loop", loop_sc)
+      am_cl = Cloner(dict(cl_lp.m), home=am_sc)
+      nj = am_cl.var(st.index[0])
+      for x in mb:
+        if isinstance(x, Assign):
+          am_cl.var(x.var)
+      old_base = imul(c_v, d_dim)
+      new_base = imul(slot_v, d_dim)
+      am_facts = local_facts.fork()
+      am_body: list[ir.Stmt] = []
+      for x in mb:
+        if isinstance(x, Assign):
+          val_c = _replace_buf_index_linear(am_cl.expr(x.value), w_uid, old_base, sw, new_base, am_facts, nj)
+          nv = am_cl.m[x.var.uid]
+          assert isinstance(nv, Var)
+          am_body.append(Assign(nv, val_c))
+          am_facts.record_stmt(Assign(nv, val_c))
+        elif isinstance(x, Store):
+          val_c = _replace_buf_index_linear(am_cl.expr(x.value), w_uid, old_base, sw, new_base, am_facts, nj)
+          am_body.append(Store(sw, iadd(new_base, nj), val_c))
+      am_body.append(ir.ReleaseScope(am_sc))
+      new_loop_body.append(IndexMap(shape=(d_dim,), index=(nj,), body=am_body, scope=am_sc, parallel=False))
+    else:
+      new_loop_body.append(cl_lp.stmt(st))
+  new_loop_body.append(ir.ReleaseScope(loop_sc))
+  k1_body.append(ForRange(new_iv, sub_lo, sub_hi, ONE, new_loop_body, loop_sc))
+
+  for acc_v, _ in scalar_outs:
+    ss = sub_s_bufs[acc_v.uid]
+    k1_body.append(Store(ss, slot_v, cl.expr(acc_v)))
+  k1_body.append(ir.ReleaseScope(k1_scope))
+  out_stmts.append(
+    IndexMap(shape=(Const(m_val, I), s_dim), index=(c_v, s_v), body=k1_body, scope=k1_scope, parallel=True, loc=s.loc)
+  )
+
+  # Kernel 2: Reduce sub_w[c, 0..S, j] -> w_buf[c, j]
+  for uid, (w_buf, d_dim, _) in slice_inits.items():
+    sw = sub_w_bufs[uid]
+    elt = w_buf.type.elt
+    r2_map_sc = Scope("loop", owner)
+    r2_red_sc = Scope("loop", r2_map_sc)
+    c2, j2, s2 = Var("gsp_c2", I), Var("gsp_j2", I), Var("gsp_s2", I)
+    v2 = Var("gsp_v2", elt)
+    res2, a2, b2 = Var("gsp_res2", elt), Var("gsp_a2", elt), Var("gsp_b2", elt)
+    fold2 = ir.Fold(res2, v2, a2, b2, [], ops.prim("add", (a2, b2), elt), Const(0.0, elt), "add", None, [])
+    red2 = IndexReduce(
+      shape=(s_dim,),
+      index=(s2,),
+      body=[Assign(v2, ir.Load(sw, iadd(imul(iadd(imul(c2, s_dim), s2), d_dim), j2)))],
+      folds=[fold2],
+      scope=r2_red_sc,
+      home=r2_map_sc,
+      parallel=False,
+    )
+    out_stmts.append(
+      IndexMap(
+        shape=(Const(m_val, I), d_dim),
+        index=(c2, j2),
+        body=[red2, Store(w_buf, iadd(imul(c2, d_dim), j2), res2), ir.ReleaseScope(r2_map_sc)],
+        scope=r2_map_sc,
+        parallel=True,
+        loc=s.loc,
+      )
+    )
+
+  # Kernel 3: Reduce sub_s[c, 0..S] -> s_buf[c]
+  for acc_v, s_buf in scalar_outs:
+    ss = sub_s_bufs[acc_v.uid]
+    elt = s_buf.type.elt
+    r3_map_sc = Scope("loop", owner)
+    r3_red_sc = Scope("loop", r3_map_sc)
+    c3, s3 = Var("gsp_c3", I), Var("gsp_s3", I)
+    v3 = Var("gsp_v3", elt)
+    res3, a3, b3 = Var("gsp_res3", elt), Var("gsp_a3", elt), Var("gsp_b3", elt)
+    fold3 = ir.Fold(res3, v3, a3, b3, [], ops.prim("add", (a3, b3), elt), Const(0.0, elt), "add", None, [])
+    red3 = IndexReduce(
+      shape=(s_dim,),
+      index=(s3,),
+      body=[Assign(v3, ir.Load(ss, iadd(imul(c3, s_dim), s3)))],
+      folds=[fold3],
+      scope=r3_red_sc,
+      home=r3_map_sc,
+      parallel=False,
+    )
+    out_stmts.append(
+      IndexMap(
+        shape=(Const(m_val, I),),
+        index=(c3,),
+        body=[red3, Store(s_buf, c3, res3), ir.ReleaseScope(r3_map_sc)],
+        scope=r3_map_sc,
+        parallel=True,
+        loc=s.loc,
+      )
+    )
+
+  for sw in sub_w_bufs.values():
+    out_stmts.append(ir.Release(sw))
+  for ss in sub_s_bufs.values():
+    out_stmts.append(ir.Release(ss))
+  return out_stmts
+
+
 def tile_block(
   block: list, defs: dict[int, Expr], owner: Scope, tile_bytes: int, target=None, facts: IndexFacts | None = None
 ) -> list:
@@ -1794,6 +2231,11 @@ def tile_block(
     if isinstance(s, IndexMap) and s.column_reduce is not None:
       out.append(s)
       continue
+    if isinstance(s, IndexMap):
+      gpu_split = _try_gpu_split_slice_accum_map(s, owner, target, facts)
+      if gpu_split is not None:
+        out.extend(gpu_split)
+        continue
     m = match(s, defs)
     if m is None:
       if _target_supports_warp_reduce(target) and isinstance(s, IndexMap):

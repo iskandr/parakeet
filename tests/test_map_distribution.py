@@ -106,19 +106,27 @@ def _check_partial_tiles():
   labels = np.array([0, -1, 2, 3, 4, 6, 5])
   logits = pos @ w
   ce = np.mean(np.logaddexp.reduce(logits, axis=1) - logits[np.arange(len(labels)), labels])
+  pos_hi = rng.normal(size=(7, 12)).astype("f")
+  delta_hi = pos_hi[None, :, :] - pos_hi[:, None, :]
+  r2_hi = np.sum(delta_hi**2, axis=-1) + 0.1
+  force_hi = (delta_hi * (mass / (r2_hi * np.sqrt(r2_hi)))[:, :, None]).sum(1)
+
   with pytest.MonkeyPatch.context() as patch, par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     implement = map_distribution._bounded_distribution
     patch.setattr(
       map_distribution, "_bounded_distribution", lambda *args, **kwargs: implement(*args[:-1], 80, **kwargs)
     )
-    for fn, args, expected in [
-      (cross_entropy_par, (pos, w, labels), ce),
-      (nbody_comp, (pos, mass, np.float32(0.1)), force),
+    for fn, args, expected, min_launches in [
+      (cross_entropy_par, (pos, w, labels), ce, 2),
+      # D=3 nbody_comp fuses completely into 1 single-pass kernel (Issue #271);
+      # D=12 still exercises bounded partial-tile workspace distribution (>= 2 launches).
+      (nbody_comp, (pos, mass, np.float32(0.1)), force, 1),
+      (nbody_comp, (pos_hi, mass, np.float32(0.1)), force_hi, 2),
     ]:
       before = CudaDevice.get().launches
       result = fn(*args)
       np.testing.assert_allclose(result, expected, rtol=2e-4, atol=1e-5)
-      assert CudaDevice.get().launches - before >= 2
+      assert CudaDevice.get().launches - before >= min_launches
     labels[-1] = w.shape[1]
     with pytest.raises(IndexError):
       cross_entropy_par(pos, w, labels)

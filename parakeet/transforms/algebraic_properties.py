@@ -1196,6 +1196,58 @@ def _eval_bool_in_world(
   return None
 
 
+def _tie_rep_map(ranks: dict[str, int]) -> dict[str, str]:
+  by_rank: dict[int, list[str]] = {}
+  for name, r in ranks.items():
+    by_rank.setdefault(r, []).append(name)
+  rep: dict[str, str] = {}
+  for names in by_rank.values():
+    if len(names) > 1:
+      canon = min(names)
+      for name in names:
+        if name != canon:
+          rep[name] = canon
+  return rep
+
+
+def _poly_needs_world_simplify(poly: _Poly, tie_map: dict[str, str]) -> bool:
+  for mono in poly.terms:
+    for atom, _exp in mono:
+      if isinstance(atom, _SymVar) and atom.name in tie_map:
+        return True
+      if isinstance(atom, (_MaxSet, _MinSet, _Piecewise, _ExpAtom)):
+        return True
+  return False
+
+
+def _simplify_poly_in_world(
+  poly: _Poly,
+  bvals: dict[str, bool],
+  ranks: dict[str, int],
+  nonzero_mode: bool,
+  tie_map: dict[str, str],
+) -> Any:
+  if not _poly_needs_world_simplify(poly, tie_map):
+    return _Rat(poly)
+  acc: Any = _RAT_ZERO
+  for mono, coeff in poly.terms.items():
+    term: Any = _Rat(_Poly.const(coeff))
+    for atom, exp in mono:
+      if isinstance(atom, _SymVar) and atom.name in tie_map:
+        a_val: Any = _Rat(_Poly.atom(_SymVar(tie_map[atom.name])))
+      elif isinstance(atom, _ExpAtom):
+        exp_sim = _simplify_poly_in_world(_poly_from_key(atom.exponent), bvals, ranks, nonzero_mode, tie_map)
+        a_val = _sym_exp(exp_sim, atom.base)
+      elif isinstance(atom, (_MaxSet, _MinSet, _Piecewise)):
+        a_val = _simplify_in_world(atom, bvals, ranks, nonzero_mode)
+      else:
+        a_val = _Rat(_Poly.atom(atom))
+      for _ in range(exp):
+        term = _sym_mul(term, a_val)
+    acc = _sym_add(acc, term)
+  return acc
+
+
 def _simplify_in_world(e: Any, bvals: dict[str, bool], ranks: dict[str, int], nonzero_mode: bool) -> Any:
   if isinstance(e, _Piecewise):
     c = _eval_bool_in_world(e.cond, bvals, ranks, nonzero_mode)
@@ -1230,6 +1282,14 @@ def _simplify_in_world(e: Any, bvals: dict[str, bool], ranks: dict[str, int], no
       winners = [t for t, r in rs if r == best_r]
       return winners[0] if len(winners) == 1 else _MinSet.of(*winners)
     return _MinSet.of(*sim_terms)
+  if isinstance(e, _Rat) and ranks:
+    tie_map = _tie_rep_map(ranks)
+    if _poly_needs_world_simplify(e.num, tie_map) or (not e.is_poly() and _poly_needs_world_simplify(e.den, tie_map)):
+      num_s = _simplify_poly_in_world(e.num, bvals, ranks, nonzero_mode, tie_map)
+      if e.is_poly():
+        return num_s
+      den_s = _simplify_poly_in_world(e.den, bvals, ranks, nonzero_mode, tie_map)
+      return _sym_div(num_s, den_s)
   return e
 
 

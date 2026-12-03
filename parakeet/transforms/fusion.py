@@ -3939,6 +3939,405 @@ def _row_pipeline_block(
   return out, changed
 
 
+def _row_major_flat(coords: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
+  if not coords:
+    return ops.ZERO
+  acc: Expr = coords[0]
+  for c, d in zip(coords[1:], shape[1:]):
+    acc = ops.iadd(ops.imul(acc, d), c)
+  return acc
+
+
+def _replace_buf_loads(e: Expr, buf_uid: int, replacement: Var) -> Expr:
+  if isinstance(e, ir.Load):
+    if e.buf.uid == buf_uid:
+      return replacement
+    return ir.Load(e.buf, _replace_buf_loads(e.index, buf_uid, replacement))
+  if isinstance(e, ir.Prim):
+    return ir.Prim(e.op, tuple(_replace_buf_loads(a, buf_uid, replacement) for a in e.args), e.type)
+  if isinstance(e, ir.Cast):
+    return ir.Cast(_replace_buf_loads(e.arg, buf_uid, replacement), e.type)
+  return e
+
+
+def _count_buf_loads(stmts: list[ir.Stmt], buf_uid: int) -> int:
+  n = 0
+  for s in ir.walk_stmts(stmts):
+    for e in ir.stmt_exprs(s):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load) and x.buf.uid == buf_uid:
+          n += 1
+  return n
+
+
+def _try_fuse_small_axis_reduction_pair(
+  prod: IndexMap,
+  cons: IndexMap,
+  binfo: BufferInfo,
+  facts: IndexFacts,
+  owner: ir.Scope,
+  hoist: list[ir.Stmt] = (),
+) -> tuple[IndexMap, int] | None:
+  """Fuse ``prod: IndexMap(*outer, N)`` writing ``pbuf`` into ``cons: IndexMap(*outer, D)``
+  containing ``IndexReduce(N)`` when ``D`` is a small static constant (``1 <= D <= 8``) and
+  every load of ``pbuf`` in ``cons`` is ``d``-invariant (at ``(*outer, j)``).
+
+  Scalarizing ``d in 0..D-1`` into ``D`` parallel folds inside one ``IndexReduce(N)`` evaluates
+  ``prod`` exactly once per ``(*outer, j)`` with zero redundant FLOPs and eliminates the
+  ``O(*outer * N)`` intermediate buffer ``pbuf`` (e.g. N-body ``nbody_numpy`` & ``nbody_comp``)."""
+  if prod.ordered or prod.scope.owned or len(prod.shape) < 2:
+    return None
+  if cons.ordered or cons.scope.owned or len(cons.shape) != len(prod.shape):
+    return None
+  if not facts.same_shape(cons.shape[:-1], prod.shape[:-1]):
+    return None
+
+  # Inside cons (which only executes when every outer dim > 0), any hoisted
+  # Check(or(eq(outer_dim, 0), inner)) guarantees `inner` holds!
+  inner_facts = facts.fork()
+  outer_dims = cons.shape[:-1]
+  for hs in hoist:
+    if isinstance(hs, ir.Check) and isinstance(hs.cond, ir.Prim) and hs.cond.op == "or" and len(hs.cond.args) == 2:
+      lhs, rhs = hs.cond.args
+      for guard_e, implied_e in ((lhs, rhs), (rhs, lhs)):
+        if (
+          isinstance(guard_e, ir.Prim)
+          and guard_e.op == "eq"
+          and len(guard_e.args) == 2
+          and (
+            (
+              isinstance(guard_e.args[1], Const)
+              and guard_e.args[1].value == 0
+              and any(inner_facts.same_expr(guard_e.args[0], od) for od in outer_dims)
+            )
+            or (
+              isinstance(guard_e.args[0], Const)
+              and guard_e.args[0].value == 0
+              and any(inner_facts.same_expr(guard_e.args[1], od) for od in outer_dims)
+            )
+          )
+        ):
+          inner_facts.record_stmt(ir.Check(implied_e, hs.err, hs.args))
+          break
+
+  d_info, d_deps = inner_facts.dim_info(cons.shape[-1])
+  if d_info.exact is None or not (1 <= d_info.exact <= 8):
+    return None
+  d_const = d_info.exact
+
+  # Inspect producer body: pure assigns / simple 1D IndexReduces ending in single Store(pbuf, row_major, p_val)
+  p_body = [t for t in prod.body if not isinstance(t, (ir.Comment, ir.ReleaseScope))]
+  if not p_body or not isinstance(p_body[-1], ir.Store):
+    return None
+  p_store = p_body[-1]
+  if p_store.atomic is not None:
+    return None
+  pbuf = p_store.buf
+  if pbuf.uid not in binfo.local_allocs or pbuf.uid in binfo.escapes or binfo.store_counts.get(pbuf.uid) != 1:
+    return None
+  p_prefix = p_body[:-1]
+  for t in p_prefix:
+    if isinstance(t, Assign):
+      if isinstance(t.var.type, ir.BufType) or not is_pure_expr(t.value):
+        return None
+    elif isinstance(t, IndexReduce):
+      if len(t.shape) != 1 or t.where is not None or t.pre or t.scope.owned or len(t.folds) != 1:
+        return None
+      pf = t.folds[0]
+      if (
+        pf.op not in ("add", "mul", "min", "max")
+        or pf.combine
+        or pf.carries
+        or pf.init is None
+        or not is_pure_expr(pf.init)
+        or not is_pure_expr(pf.value)
+      ):
+        return None
+      for rb in t.body:
+        if isinstance(rb, (ir.Comment, ir.ReleaseScope)):
+          continue
+        if not (isinstance(rb, Assign) and not isinstance(rb.var.type, ir.BufType) and is_pure_expr(rb.value)):
+          return None
+    else:
+      return None
+  if not is_pure_expr(p_store.value):
+    return None
+  p_facts = facts.fork()
+  for t in p_prefix:
+    if isinstance(t, Assign):
+      p_facts.record_stmt(t)
+  if not p_facts.same_expr(p_store.index, _row_major_flat(prod.index, prod.shape)):
+    return None
+
+  # Inspect consumer body: before (pure assigns), ONE simple IndexReduce(N), after (pure assigns + 1 Store)
+  c_body = [t for t in cons.body if not isinstance(t, (ir.Comment, ir.ReleaseScope))]
+  red_idxs = [idx for idx, t in enumerate(c_body) if isinstance(t, IndexReduce)]
+  if len(red_idxs) != 1:
+    return None
+  r_pos = red_idxs[0]
+  c_before = c_body[:r_pos]
+  c_red = c_body[r_pos]
+  assert isinstance(c_red, IndexReduce)
+  c_after = c_body[r_pos + 1 :]
+  if (
+    len(c_red.shape) != 1
+    or not inner_facts.same_expr(c_red.shape[0], prod.shape[-1])
+    or c_red.where is not None
+    or c_red.pre
+    or c_red.scope.owned
+    or len(c_red.folds) != 1
+  ):
+    return None
+  c_fold = c_red.folds[0]
+  if (
+    c_fold.op not in ("add", "mul", "min", "max")
+    or c_fold.combine
+    or c_fold.carries
+    or c_fold.init is None
+    or not is_pure_expr(c_fold.init)
+    or not is_pure_expr(c_fold.value)
+  ):
+    return None
+  if any(
+    not (isinstance(t, Assign) and not isinstance(t.var.type, ir.BufType) and is_pure_expr(t.value)) for t in c_before
+  ):
+    return None
+  if any(
+    not (
+      isinstance(t, (ir.Comment, ir.ReleaseScope))
+      or (isinstance(t, Assign) and not isinstance(t.var.type, ir.BufType) and is_pure_expr(t.value))
+    )
+    for t in c_red.body
+  ):
+    return None
+  c_stores = [t for t in c_after if isinstance(t, ir.Store)]
+  if len(c_stores) != 1 or c_stores[0].atomic is not None:
+    return None
+  if any(
+    not (
+      isinstance(t, ir.Store)
+      or (isinstance(t, Assign) and not isinstance(t.var.type, ir.BufType) and is_pure_expr(t.value))
+    )
+    for t in c_after
+  ):
+    return None
+  out_buf = c_stores[0].buf
+  if out_buf.uid == pbuf.uid or binfo.may_alias({pbuf.uid}, {out_buf.uid}):
+    return None
+  p_reads, _ = buffer_accesses(prod.body)
+  if binfo.may_alias(p_reads, {out_buf.uid}):
+    return None
+
+  # Verify ALL loads of pbuf in the entire function happen inside c_red at (*outer, j)
+  if _count_buf_loads(c_before + c_after, pbuf.uid) != 0:
+    return None
+  if any(isinstance(x, ir.Load) and x.buf.uid == pbuf.uid for x in ir.walk_expr(c_fold.init)):
+    return None
+  red_loads = _count_buf_loads([c_red], pbuf.uid)
+  if red_loads == 0 or binfo.readers.get(pbuf.uid, 0) != red_loads:
+    return None
+  c_facts = facts.fork()
+  for t in c_before:
+    c_facts.record_stmt(t)
+  for t in c_red.body:
+    if isinstance(t, Assign):
+      c_facts.record_stmt(t)
+  expected_p_idx = _row_major_flat((*cons.index[:-1], c_red.index[0]), prod.shape)
+  for s_walk in ir.walk_stmts([c_red]):
+    for e_walk in ir.stmt_exprs(s_walk):
+      for x in ir.walk_expr(e_walk):
+        if isinstance(x, ir.Load) and x.buf.uid == pbuf.uid:
+          if not c_facts.same_expr(x.index, expected_p_idx):
+            return None
+
+  # Commit dimension guard for D_dim == d_const
+  facts.commit_dim_guards(d_deps)
+
+  outer_shape = cons.shape[:-1]
+  outer_index = tuple(Var(v.name, v.type) for v in cons.index[:-1])
+  d_var = cons.index[-1]
+  j_var = Var(c_red.index[0].name, c_red.index[0].type)
+
+  new_map_scope = ir.Scope("loop", owner)
+  new_red_scope = ir.Scope("loop", new_map_scope)
+  new_map_body: list[ir.Stmt] = []
+  new_red_body: list[ir.Stmt] = []
+
+  # 1. Clone producer computation once inside new_red_body (unrolling small constant inner reductions)
+  p_subst: dict[int, Expr] = {v.uid: o for v, o in zip(prod.index, (*outer_index, j_var))}
+  p_cl = Cloner(p_subst, home=new_red_scope)
+  for t in p_prefix:
+    if isinstance(t, Assign):
+      p_cl.var(t.var)
+      new_red_body.append(p_cl.stmt(t))
+    elif isinstance(t, IndexReduce):
+      k_info, k_deps = facts.dim_info(t.shape[0])
+      if k_info.exact is not None and 1 <= k_info.exact <= 8:
+        facts.commit_dim_guards(k_deps)
+        pf = t.folds[0]
+        acc_v: Expr = p_cl.expr(pf.init)
+        k_var = t.index[0]
+        for k_i in range(k_info.exact):
+          k_cl = Cloner({**p_cl.m, k_var.uid: Const(k_i, ops.I)}, home=new_red_scope)
+          for rb in t.body:
+            if isinstance(rb, Assign):
+              k_cl.var(rb.var)
+              new_red_body.append(k_cl.stmt(rb))
+          term_e = k_cl.expr(pf.value)
+          if k_i == 0 and pf.op == "add" and isinstance(pf.init, Const) and float(pf.init.value) == 0.0:
+            acc_v = term_e
+          else:
+            acc_v = ops.prim(pf.op, (acc_v, term_e), pf.a.type)
+        res_v = p_cl.var(pf.result)
+        new_red_body.append(Assign(res_v, acc_v))
+      else:
+        for v in defined([t]).values():
+          p_cl.var(v)
+        cloned_r = p_cl.stmt(t)
+        assert isinstance(cloned_r, IndexReduce)
+        cloned_r.home = new_red_scope
+        cloned_r.scope.parent = new_red_scope
+        new_red_body.append(cloned_r)
+
+  p_val_var = Var("pfused", pbuf.type.elt)
+  new_red_body.append(Assign(p_val_var, p_cl.expr(p_store.value)))
+
+  # 2. For each d in 0..d_const-1, emit before, red.body (with Load(pbuf) -> p_val_var), fold_d, after
+  new_folds: list[ir.Fold] = []
+  after_stmts: list[ir.Stmt] = []
+  for d_i in range(d_const):
+    c_subst: dict[int, Expr] = {
+      **{v.uid: o for v, o in zip(cons.index[:-1], outer_index)},
+      d_var.uid: Const(d_i, ops.I),
+      c_red.index[0].uid: j_var,
+    }
+    c_cl = Cloner(c_subst, home=new_map_scope)
+    for t in c_before:
+      assert isinstance(t, Assign)
+      c_cl.var(t.var)
+      new_map_body.append(c_cl.stmt(t))
+    for t in c_red.body:
+      if isinstance(t, Assign):
+        nv = c_cl.var(t.var)
+        new_red_body.append(Assign(nv, _replace_buf_loads(c_cl.expr(t.value), pbuf.uid, p_val_var)))
+    f_val = _replace_buf_loads(c_cl.expr(c_fold.value), pbuf.uid, p_val_var)
+    f_init = c_cl.expr(c_fold.init)
+    f_res = c_cl.var(c_fold.result)
+    f_a = Var(f"{c_fold.a.name}_d{d_i}", c_fold.a.type)
+    f_b = Var(f"{c_fold.b.name}_d{d_i}", c_fold.b.type)
+    f_comb = ops.prim(c_fold.op, (f_a, f_b), c_fold.a.type)
+    new_folds.append(
+      ir.Fold(
+        result=f_res,
+        value=f_val,
+        a=f_a,
+        b=f_b,
+        combine=[],
+        combined=f_comb,
+        init=f_init,
+        op=c_fold.op,
+        empty=c_fold.empty,
+        carries=[],
+      )
+    )
+    for t in c_after:
+      if isinstance(t, Assign):
+        c_cl.var(t.var)
+        after_stmts.append(c_cl.stmt(t))
+      elif isinstance(t, ir.Store):
+        after_stmts.append(c_cl.stmt(t))
+
+  new_red = IndexReduce(
+    shape=c_red.shape,
+    index=(j_var,),
+    body=new_red_body,
+    folds=new_folds,
+    scope=new_red_scope,
+    home=new_map_scope,
+    parallel=False,
+    loc=c_red.loc,
+  )
+  new_map_body.append(new_red)
+  new_map_body.extend(after_stmts)
+  new_map_body.append(ir.ReleaseScope(new_map_scope))
+  new_map = IndexMap(
+    shape=outer_shape,
+    index=outer_index,
+    body=new_map_body,
+    scope=new_map_scope,
+    ordered=False,
+    parallel=cons.parallel,
+    loc=cons.loc,
+  )
+  return new_map, pbuf.uid
+
+
+def _small_axis_reduce_block(
+  block: list[ir.Stmt],
+  binfo: BufferInfo,
+  facts: IndexFacts,
+  gone: set[int],
+  owner: ir.Scope,
+) -> tuple[list[ir.Stmt], bool]:
+  changed = False
+  for s in block:
+    sub_owner = getattr(s, "scope", owner)
+    for sub in ir.sub_blocks(s):
+      sub[:], c = _small_axis_reduce_block(sub, binfo, facts.fork(), gone, sub_owner)
+      changed |= c
+  out: list[ir.Stmt] = []
+  walk_facts = facts.fork()
+  i = 0
+  n = len(block)
+  while i < n:
+    s = block[i]
+    if isinstance(s, IndexMap) and not s.ordered and not s.scope.owned and len(s.shape) >= 2:
+      p_body = [t for t in s.body if not isinstance(t, (ir.Comment, ir.ReleaseScope))]
+      pbuf = p_body[-1].buf if (p_body and isinstance(p_body[-1], ir.Store) and p_body[-1].atomic is None) else None
+      if (
+        pbuf is not None
+        and pbuf.uid in binfo.local_allocs
+        and pbuf.uid not in binfo.escapes
+        and binfo.store_counts.get(pbuf.uid) == 1
+      ):
+        p_reads, _ = buffer_accesses(s.body)
+        # Scan forward past independent statements to find the unique consumer IndexMap
+        hoist: list[ir.Stmt] = []
+        scan_facts = walk_facts.fork()
+        j = i + 1
+        fused_done = False
+        while j < n:
+          sj = block[j]
+          if isinstance(sj, IndexMap) and _count_buf_loads([sj], pbuf.uid) > 0:
+            res = _try_fuse_small_axis_reduction_pair(s, sj, binfo, scan_facts, owner, hoist)
+            if res is not None:
+              fused_map, dead_uid = res
+              out.extend(hoist)
+              out.append(fused_map)
+              gone.add(dead_uid)
+              walk_facts = scan_facts
+              i = j + 1
+              changed = True
+              fused_done = True
+            break
+          # Stop if sj reads/writes pbuf or writes anything read by prod
+          sj_r, sj_w = buffer_accesses([sj])
+          if pbuf.uid in sj_r or pbuf.uid in sj_w or binfo.may_alias(p_reads, sj_w):
+            break
+          if isinstance(sj, (Assign, ir.Alloc, ir.Check, ir.Comment)):
+            hoist.append(sj)
+            scan_facts.record_stmt(sj)
+            j += 1
+          else:
+            break
+        if fused_done:
+          continue
+    out.append(s)
+    walk_facts.record_stmt(s)
+    i += 1
+  return out, changed
+
+
 def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
   """Fuse sequential 1-D row reductions and their trailing row epilogues /
   leading row prologues (LayerNorm fwd/bwd, RMSNorm, Softmax) into single
@@ -3946,6 +4345,20 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
   FlashAttention and fused Cross-Entropy are matched first."""
   if not options.fusion:
     return
+  # First, fuse producer IndexMaps into small-constant-axis consumer reductions
+  # (e.g. pairwise N-body r2(N, N) -> force(N, 3)) across CPU and GPU.
+  for _ in range(4):
+    gone_sa: set[int] = set()
+    binfo_sa = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts_sa = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    fn.body[:], c_sa = _small_axis_reduce_block(fn.body, binfo_sa, facts_sa, gone_sa, fn.scope)
+    had_gone_sa = bool(gone_sa)
+    if gone_sa:
+      drop_buffers(fn, gone_sa, drop_allocs=True)
+    if (c_sa or had_gone_sa) and ctx is not None:
+      ctx.notify_block_changed()
+    if not c_sa:
+      break
   target = getattr(options, "target", None)
   if target is not None and target.kind == "metal":
     return
