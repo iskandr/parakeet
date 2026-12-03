@@ -1727,9 +1727,14 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     m_old = Var("fm_old", elt)
     m_new = Var("fm_new", elt)
     alpha = Var("falpha", elt)
+    l_old = Var("fl_old", elt)
+    l_new = Var("fl_new", elt)
+    inv_l_new = Var("finv_ln", elt)
+    o_scale = Var("fo_sc", elt)
     jj1 = Var("fjj1", I)
     jj1_u = Var("fjj1u", I)
     jj2 = Var("fjj2", I)
+    jj3 = Var("fjj3", I)
     dd = Var("fdd", I)
     s_val1 = Var("fsv1", elt)
     s_val1_u = Var("fsv1u", elt)
@@ -1829,25 +1834,59 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       Store(m_loc, ii, m_new),
       If(
         cmp("eq", has_seen, ZERO),
-        [Store(l_loc, ii, tsum)],
         [
-          Store(l_loc, ii, ops.prim("add", (ops.prim("mul", (Load(l_loc, ii), alpha), elt), tsum), elt)),
-          If(
-            cmp("ne", alpha, one_c),
-            [
-              ForRange(
-                dd,
-                ZERO,
-                d_dim,
-                ONE,
-                [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), alpha), elt))],
-                Scope("loop"),
-                simd=True,
-              )
-            ],
-            [],
+          Assign(l_new, tsum),
+          Assign(o_scale, zero_c),
+        ],
+        [
+          Assign(l_old, Load(l_loc, ii)),
+          Assign(l_new, ops.prim("add", (ops.prim("mul", (l_old, alpha), elt), tsum), elt)),
+          Assign(
+            o_scale,
+            ops.select(
+              cmp("eq", l_new, zero_c),
+              zero_c,
+              ops.prim("div", (ops.prim("mul", (l_old, alpha), elt), l_new), elt),
+            ),
           ),
         ],
+      ),
+      Store(l_loc, ii, l_new),
+      # Keep O running-normalized (P_tile /= l_new, O *= (l_old * alpha) / l_new) so
+      # convex averages of large finite V values (e.g. 2e38) never overflow intermediate sums.
+      Assign(
+        inv_l_new,
+        ops.select(cmp("eq", l_new, zero_c), zero_c, ops.prim("div", (one_c, l_new), elt)),
+      ),
+      If(
+        cmp("ne", inv_l_new, one_c),
+        [
+          ForRange(
+            jj3,
+            ZERO,
+            nj,
+            ONE,
+            [Store(s_tile, iadd(row_off, jj3), ops.prim("mul", (Load(s_tile, iadd(row_off, jj3)), inv_l_new), elt))],
+            Scope("loop"),
+            simd=True,
+          )
+        ],
+        [],
+      ),
+      If(
+        ops.land(cmp("ne", has_seen, ZERO), cmp("ne", o_scale, one_c)),
+        [
+          ForRange(
+            dd,
+            ZERO,
+            d_dim,
+            ONE,
+            [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), o_scale), elt))],
+            Scope("loop"),
+            simd=True,
+          )
+        ],
+        [],
       ),
     ]
     dl.emit(ForRange(ii, ZERO, mi, ONE, row_body, Scope("loop")))
@@ -1956,7 +1995,9 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
         )
       )
 
-    # 4. Finalize inline: O /= l_loc and optional m / l / lse outputs
+    # 4. Finalize inline: O is already running-normalized for every row with l > 0;
+    #    apply 1/0 = inf -> 0*inf = NaN only for completely-masked rows (l == 0),
+    #    and emit optional m / l / lse outputs.
     fi = Var("ffi", I)
     r_flat = Var("ffrf", I)
     fo_row = Var("fforow", I)
@@ -1966,17 +2007,23 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     fdd = Var("ffdd", I)
     f_body: list = [
       Assign(r_flat, iadd(row_base_head, iadd(i0, fi))),
-      Assign(fo_row, imul(r_flat, d_dim)),
       Assign(lv, Load(l_loc, fi)),
-      Assign(inv_l, ops.prim("div", (one_c, lv), elt)),
-      ForRange(
-        fdd,
-        ZERO,
-        d_dim,
-        ONE,
-        [Store(o_buf, iadd(fo_row, fdd), ops.prim("mul", (Load(o_buf, iadd(fo_row, fdd)), inv_l), elt))],
-        Scope("loop"),
-        simd=True,
+      If(
+        cmp("eq", lv, zero_c),
+        [
+          Assign(fo_row, imul(r_flat, d_dim)),
+          Assign(inv_l, ops.prim("div", (one_c, lv), elt)),
+          ForRange(
+            fdd,
+            ZERO,
+            d_dim,
+            ONE,
+            [Store(o_buf, iadd(fo_row, fdd), ops.prim("mul", (Load(o_buf, iadd(fo_row, fdd)), inv_l), elt))],
+            Scope("loop"),
+            simd=True,
+          ),
+        ],
+        [],
       ),
     ]
     if "m" in plan.out_bufs or "lse" in plan.out_bufs:

@@ -599,3 +599,24 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
       with par.options(backend="multicore", blas=True, verify=True):
         got_nf = fn(q_nf, k_nf, v_nf)
       np.testing.assert_allclose(got_nf, ref_nf, atol=1e-5, rtol=1e-5, equal_nan=True)
+
+  # 10. Issue #279 regression: convex average of large finite float32 values (2e38) must not
+  #     overflow intermediate unnormalized P @ V sums across N = 2, 128, and 513.
+  @par.jit
+  def _attn_2d_f32(q, k, v):
+    s = (q @ k.T) * np.float32(0.125)
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+  for n_len in (2, 128, 513):
+    q_big = np.zeros((n_len, 8), dtype=np.float32)
+    k_big = q_big.copy()
+    v_big = np.full_like(q_big, np.float32(2e38))
+    ref_big = _attn_2d_f32.fn(q_big, k_big, v_big)
+    with par.options(backend="multicore", blas=True, fast_math=False, verify=True):
+      got_big = _attn_2d_f32(q_big, k_big, v_big)
+    if n_len == 2:
+      np.testing.assert_array_equal(got_big, ref_big)
+    else:
+      assert np.all(np.isfinite(got_big))
+      np.testing.assert_allclose(got_big, ref_big, rtol=1e-5, atol=0.0)
