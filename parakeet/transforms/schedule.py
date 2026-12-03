@@ -52,19 +52,151 @@ def _simd_reduce_op(f: ir.Fold) -> str | None:
   return None
 
 
-def _shape_upper_bound(shape: tuple[ir.Expr, ...], facts: IndexFacts) -> int | None:
-  """Return a static compile-time upper bound on ``prod(shape)`` from constants
-  and pure single-assignment integer definitions (without adding demand-driven
-  shape specialization guards)."""
+def _const_int(e: ir.Expr, facts: IndexFacts, depth: int = 0) -> int | None:
+  """Return integer constant value of ``e`` via ``facts.const`` / ``facts.defs``."""
+  if depth > 8:
+    return None
+  if hasattr(facts, "const"):
+    c = facts.const(e)
+    if c is not None:
+      return int(c)
+  if isinstance(e, ir.Const) and isinstance(e.value, (int, bool)):
+    return int(e.value)
+  if isinstance(e, ir.Var) and hasattr(facts, "defs"):
+    defn = facts.defs.get(e.uid)
+    if defn is not None:
+      return _const_int(defn, facts, depth + 1)
+  return None
+
+
+def _expr_upper_bound(
+  e: ir.Expr,
+  facts: IndexFacts,
+  upper: dict[int, int] | None = None,
+  depth: int = 0,
+) -> int | None:
+  """Return a statically sound constant upper bound on integer expression ``e``."""
+  if depth > 8:
+    return None
+  c = _const_int(e, facts)
+  if c is not None:
+    return c
+  if isinstance(e, ir.Var):
+    ub = upper.get(e.uid) if upper else None
+    defn = facts.defs.get(e.uid) if hasattr(facts, "defs") else None
+    if defn is not None:
+      du = _expr_upper_bound(defn, facts, upper, depth + 1)
+      if du is not None:
+        ub = du if ub is None else min(ub, du)
+    return ub
+  if isinstance(e, ir.Cast):
+    if e.type == ops.I and e.arg.type.strong.kind in "iu":
+      return _expr_upper_bound(e.arg, facts, upper, depth + 1)
+    return None
+  if isinstance(e, ir.Prim) and len(e.args) == 2:
+    if e.op == "min":
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
+      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1)
+      if ua is not None and ub is not None:
+        return min(ua, ub)
+      return ua if ua is not None else ub
+    if e.op == "max":
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
+      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1)
+      if ua is not None and ub is not None:
+        return max(ua, ub)
+      return None
+    if e.op == "add":
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
+      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1)
+      if ua is not None and ub is not None:
+        return ua + ub
+      return None
+    if e.op == "sub":
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
+      cb = _const_int(e.args[1], facts)
+      if ua is not None and cb is not None:
+        return ua - cb
+      return None
+  return None
+
+
+def _shape_upper_bound(
+  shape: tuple[ir.Expr, ...],
+  facts: IndexFacts,
+  upper: dict[int, int] | None = None,
+) -> int | None:
+  """Return a static compile-time upper bound on ``prod(shape)`` from constants,
+  pure single-assignment integer definitions, and dominating ``Check`` / ``If``
+  guards (without adding demand-driven shape specialization guards)."""
   total = 1
   for d in shape:
-    c = facts.const(d) if hasattr(facts, "const") else (int(d.value) if isinstance(d, ir.Const) else None)
+    c = _expr_upper_bound(d, facts, upper)
     if c is None:
       return None
     if c <= 0:
       return 0
     total *= c
   return total
+
+
+def _record_cond_upper(cond: ir.Expr, facts: IndexFacts, upper: dict[int, int]) -> None:
+  """Record constant upper bounds ``v <= c`` implied by a true boolean ``cond``."""
+  if isinstance(cond, ir.Prim):
+    if cond.op == "and" and len(cond.args) == 2:
+      _record_cond_upper(cond.args[0], facts, upper)
+      _record_cond_upper(cond.args[1], facts, upper)
+      return
+    if len(cond.args) == 2:
+      lhs, rhs = cond.args
+      if cond.op in ("le", "lt", "eq"):
+        cr = _const_int(rhs, facts)
+        if isinstance(lhs, ir.Var) and cr is not None:
+          ub = cr - 1 if cond.op == "lt" else cr
+          prev = upper.get(lhs.uid)
+          upper[lhs.uid] = ub if prev is None else min(prev, ub)
+      if cond.op in ("ge", "gt", "eq"):
+        cl = _const_int(lhs, facts)
+        if isinstance(rhs, ir.Var) and cl is not None:
+          ub = cl - 1 if cond.op == "gt" else cl
+          prev = upper.get(rhs.uid)
+          upper[rhs.uid] = ub if prev is None else min(prev, ub)
+
+
+def _positivity_guard_var(cond: ir.Expr, facts: IndexFacts) -> ir.Var | None:
+  """If ``cond`` is equivalent to ``v > 0`` (or ``v >= 1``), return ``v``."""
+  if not (isinstance(cond, ir.Prim) and len(cond.args) == 2):
+    return None
+  lhs, rhs = cond.args
+  if cond.op == "gt" and isinstance(lhs, ir.Var) and _const_int(rhs, facts) == 0:
+    return lhs
+  if cond.op == "ge" and isinstance(lhs, ir.Var) and _const_int(rhs, facts) == 1:
+    return lhs
+  if cond.op == "lt" and isinstance(rhs, ir.Var) and _const_int(lhs, facts) == 0:
+    return rhs
+  if cond.op == "le" and isinstance(rhs, ir.Var) and _const_int(lhs, facts) == 1:
+    return rhs
+  return None
+
+
+def _record_if_check_upper(s: ir.If, facts: IndexFacts, upper: dict[int, int]) -> None:
+  """If ``s`` is ``if (v > 0): ... check (v <= C) ...`` with empty ``orelse`` and
+  ``C >= 0``, then ``v <= C`` holds unconditionally after ``s``."""
+  if s.orelse:
+    return
+  v = _positivity_guard_var(s.cond, facts)
+  if v is None:
+    return
+  branch_upper: dict[int, int] = {}
+  for st in s.then:
+    if isinstance(st, ir.Check):
+      _record_cond_upper(st.cond, facts, branch_upper)
+    elif isinstance(st, (ir.Break, ir.Continue)):
+      break
+  ub = branch_upper.get(v.uid)
+  if ub is not None and ub >= 0:
+    prev = upper.get(v.uid)
+    upper[v.uid] = ub if prev is None else min(prev, ub)
 
 
 def _cpu_serial_axes(rank: int, vectorizable: bool = True) -> tuple[AxisBinding, ...]:
@@ -104,6 +236,7 @@ def _decide_general(
   vectorizable: bool,
   heavy: bool,
   facts: IndexFacts,
+  upper: dict[int, int] | None,
   allow_parallel: bool,
   is_gpu: bool,
   in_parallel: bool,
@@ -117,7 +250,7 @@ def _decide_general(
     return OpSchedule(axes, AxisBinding.SERIAL, "nested")
   if not allow_parallel:
     return OpSchedule(_cpu_serial_axes(rank, vectorizable), AxisBinding.SERIAL, "backend_serial")
-  hi = _shape_upper_bound(shape, facts)
+  hi = _shape_upper_bound(shape, facts, upper)
   # One output can combine a whole grid of partials. Keep such work on the
   # GPU even when the number of output lanes cannot amortize a CPU thread pool.
   if hi is not None and hi < TINY_PARALLEL_THRESHOLD and (not heavy or hi == 0 or (hi == 1 and not is_gpu)):
@@ -168,6 +301,7 @@ def _schedule_stmt(
   s: ir.Stmt,
   *,
   facts: IndexFacts,
+  upper: dict[int, int],
   allow_parallel: bool,
   is_gpu: bool,
   in_parallel: bool,
@@ -187,6 +321,7 @@ def _schedule_stmt(
         vectorizable=not s.ordered,
         heavy=heavy,
         facts=facts,
+        upper=upper,
         allow_parallel=allow_parallel,
         is_gpu=is_gpu,
         in_parallel=in_parallel,
@@ -199,7 +334,13 @@ def _schedule_stmt(
     child_in_par = in_parallel or sched.is_parallel
     child_enc = sched.dispatch if sched.is_parallel else enclosing
     _schedule_block(
-      s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.body,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     return
 
@@ -230,13 +371,20 @@ def _schedule_stmt(
       _schedule_block(
         st.body,
         facts=facts,
+        upper=dict(upper),
         allow_parallel=allow_parallel,
         is_gpu=is_gpu,
         in_parallel=child_in_par,
         enclosing=child_enc,
       )
     _schedule_block(
-      s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.body,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     return
 
@@ -251,6 +399,7 @@ def _schedule_stmt(
       vectorizable=vec,
       heavy=heavy,
       facts=facts,
+      upper=upper,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -261,15 +410,28 @@ def _schedule_stmt(
     child_in_par = in_parallel or sched.is_parallel
     child_enc = sched.dispatch if sched.is_parallel else enclosing
     _schedule_block(
-      s.pre, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.pre,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     _schedule_block(
-      s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.body,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     for f in s.folds:
       _schedule_block(
         f.combine,
         facts=facts,
+        upper=dict(upper),
         allow_parallel=allow_parallel,
         is_gpu=is_gpu,
         in_parallel=child_in_par,
@@ -287,6 +449,7 @@ def _schedule_stmt(
       vectorizable=False,
       heavy=heavy,
       facts=facts,
+      upper=upper,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -297,18 +460,31 @@ def _schedule_stmt(
     child_in_par = in_parallel or sched.is_parallel
     child_enc = sched.dispatch if sched.is_parallel else enclosing
     _schedule_block(
-      s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
-    )
-    _schedule_block(
-      s.fold.combine,
+      s.body,
       facts=facts,
+      upper=dict(upper),
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
       enclosing=child_enc,
     )
     _schedule_block(
-      s.emit, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.fold.combine,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
+    )
+    _schedule_block(
+      s.emit,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     return
 
@@ -321,6 +497,7 @@ def _schedule_stmt(
       vectorizable=False,
       heavy=heavy,
       facts=facts,
+      upper=upper,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -331,7 +508,13 @@ def _schedule_stmt(
     child_in_par = in_parallel or sched.is_parallel
     child_enc = sched.dispatch if sched.is_parallel else enclosing
     _schedule_block(
-      s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.body,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     return
 
@@ -344,6 +527,7 @@ def _schedule_stmt(
       vectorizable=False,
       heavy=heavy,
       facts=facts,
+      upper=upper,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -356,6 +540,7 @@ def _schedule_stmt(
     _schedule_block(
       s.count_body,
       facts=facts,
+      upper=dict(upper),
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -364,6 +549,7 @@ def _schedule_stmt(
     _schedule_block(
       s.emit_body,
       facts=facts,
+      upper=dict(upper),
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -381,6 +567,7 @@ def _schedule_stmt(
       vectorizable=False,
       heavy=heavy,
       facts=facts,
+      upper=upper,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -391,18 +578,75 @@ def _schedule_stmt(
     child_in_par = in_parallel or sched.is_parallel
     child_enc = sched.dispatch if sched.is_parallel else enclosing
     _schedule_block(
-      s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=child_in_par, enclosing=child_enc
+      s.body,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=child_in_par,
+      enclosing=child_enc,
     )
     return
 
   if isinstance(s, ir.ParLoop):
     enc = AxisBinding.GPU_GRID if is_gpu else AxisBinding.THREAD_POOL
-    _schedule_block(s.body, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=True, enclosing=enc)
+    _schedule_block(
+      s.body,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=True,
+      enclosing=enc,
+    )
+    return
+
+  if isinstance(s, ir.If):
+    then_upper = dict(upper)
+    _record_cond_upper(s.cond, facts, then_upper)
+    _schedule_block(
+      s.then,
+      facts=facts,
+      upper=then_upper,
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=in_parallel,
+      enclosing=enclosing,
+    )
+    _schedule_block(
+      s.orelse,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=in_parallel,
+      enclosing=enclosing,
+    )
+    return
+
+  if isinstance(s, (ir.ForRange, ir.While)):
+    mutated = {v.uid for st in ir.walk_stmts(s.body) for v in ir.stmt_defs(st)}
+    loop_upper = {uid: ub for uid, ub in upper.items() if uid not in mutated}
+    _schedule_block(
+      s.body,
+      facts=facts,
+      upper=loop_upper,
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=in_parallel,
+      enclosing=enclosing,
+    )
     return
 
   for blk in ir.sub_blocks(s):
     _schedule_block(
-      blk, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=in_parallel, enclosing=enclosing
+      blk,
+      facts=facts,
+      upper=dict(upper),
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=in_parallel,
+      enclosing=enclosing,
     )
 
 
@@ -410,6 +654,7 @@ def _schedule_block(
   stmts: list[ir.Stmt],
   *,
   facts: IndexFacts,
+  upper: dict[int, int],
   allow_parallel: bool,
   is_gpu: bool,
   in_parallel: bool,
@@ -417,8 +662,31 @@ def _schedule_block(
 ) -> None:
   for s in stmts:
     _schedule_stmt(
-      s, facts=facts, allow_parallel=allow_parallel, is_gpu=is_gpu, in_parallel=in_parallel, enclosing=enclosing
+      s,
+      facts=facts,
+      upper=upper,
+      allow_parallel=allow_parallel,
+      is_gpu=is_gpu,
+      in_parallel=in_parallel,
+      enclosing=enclosing,
     )
+    if isinstance(s, ir.Check):
+      _record_cond_upper(s.cond, facts, upper)
+    elif isinstance(s, ir.If):
+      for st in ir.walk_stmts(s.then) if s.then else ():
+        for v in ir.stmt_defs(st):
+          upper.pop(v.uid, None)
+      for st in ir.walk_stmts(s.orelse) if s.orelse else ():
+        for v in ir.stmt_defs(st):
+          upper.pop(v.uid, None)
+      _record_if_check_upper(s, facts, upper)
+    elif isinstance(s, (ir.ForRange, ir.While)):
+      for st in ir.walk_stmts(s.body):
+        for v in ir.stmt_defs(st):
+          upper.pop(v.uid, None)
+    else:
+      for v in ir.stmt_defs(s):
+        upper.pop(v.uid, None)
 
 
 def schedule_ops(fn: ir.Function, options=None, target=None) -> None:
@@ -431,6 +699,7 @@ def schedule_ops(fn: ir.Function, options=None, target=None) -> None:
   _schedule_block(
     fn.body,
     facts=facts,
+    upper={},
     allow_parallel=allow_parallel,
     is_gpu=is_gpu,
     in_parallel=False,
