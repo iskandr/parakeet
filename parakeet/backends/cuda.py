@@ -1779,10 +1779,12 @@ class CudaDevice(DeviceBase):
     return getattr(self._state, "last_call_key", 0)
 
   def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
+    budget_mode = config.vram_budget_bytes > 0
     if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
       plans = [k.device for k in spec.module.kernels if k.device is not None]
-      if any(p.compiled is None and "gemm_storage" in p.extra.get("tiled", {}) for p in plans):
-        # The native dispatcher needs compiled descriptors on the first call too.
+      if any(p.compiled is None and (budget_mode or "gemm_storage" in p.extra.get("tiled", {})) for p in plans):
+        # The native dispatcher needs compiled descriptors on the first call too
+        # (and under vram_budget_bytes > 0 this avoids a cold-start CuPy pool spill on chunk 0).
         # Prepare before pinning to keep the call stack intact on compiler errors.
         self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
@@ -1824,9 +1826,13 @@ class CudaDevice(DeviceBase):
           int(err_infos.data.ptr),
           self._err_cap,
         )
-        graph_enabled = 1 if (self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
+        graph_enabled = (
+          1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
+        )
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
         lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
+        if budget_mode:
+          lib.pk_cu_set_exact_alloc(1)
         pin_das = []
         if isinstance(pinned, BoundPins) and pinned:
           pin_das = pinned.arrays

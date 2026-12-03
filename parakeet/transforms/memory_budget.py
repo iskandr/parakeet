@@ -59,13 +59,40 @@ class FootprintReport:
     return "\n".join(lines)
 
 
+def _wrap_int(val: int, tp) -> int | None:
+  """Apply exact fixed-width integer/boolean wrap semantics for IR ``ScalarType`` ``tp``."""
+  strong = getattr(tp, "strong", tp)
+  kind = getattr(strong, "kind", "")
+  if kind == "b":
+    return 1 if val else 0
+  if kind not in ("i", "u"):
+    return None
+  bits = int(getattr(strong, "itemsize", 0)) * 8
+  if bits <= 0:
+    return None
+  mask = (1 << bits) - 1
+  wrapped = val & mask
+  if kind == "u":
+    return wrapped
+  sign_bit = 1 << (bits - 1)
+  return wrapped - (1 << bits) if (wrapped & sign_bit) else wrapped
+
+
+def _int_bitwidth(tp) -> int | None:
+  strong = getattr(tp, "strong", tp)
+  if getattr(strong, "kind", "") not in ("i", "u"):
+    return None
+  bits = int(getattr(strong, "itemsize", 0)) * 8
+  return bits if bits > 0 else None
+
+
 def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
-  """Evaluate a scalar integer/boolean expression from known runtime/sample dimension values."""
+  """Evaluate a scalar integer/boolean expression using fixed-width IR semantics."""
   if isinstance(e, ir.Const):
     if isinstance(e.value, (bool, np.bool_)):
-      return 1 if e.value else 0
+      return _wrap_int(1 if e.value else 0, e.type)
     if isinstance(e.value, (int, np.integer)):
-      return int(e.value)
+      return _wrap_int(int(e.value), e.type)
     return None
   if isinstance(e, ir.Var):
     return env.get(e.uid)
@@ -73,19 +100,15 @@ def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
     v = _eval_int_expr(e.arg, env)
     if v is None:
       return None
-    kind = getattr(e.type, "kind", "")
-    if kind == "b":
-      return 1 if v else 0
-    if kind in ("i", "u"):
-      return int(v)
-    return None
+    return _wrap_int(v, e.type)
   if isinstance(e, ir.Prim):
     op = e.op
     if op == "select" and len(e.args) == 3:
       cond = _eval_int_expr(e.args[0], env)
       if cond is None:
         return None
-      return _eval_int_expr(e.args[1] if cond else e.args[2], env)
+      chosen = _eval_int_expr(e.args[1] if cond else e.args[2], env)
+      return None if chosen is None else _wrap_int(chosen, e.type)
     if op == "and" and len(e.args) == 2:
       lhs = _eval_int_expr(e.args[0], env)
       if lhs == 0:
@@ -113,59 +136,65 @@ def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
       a = vals[0]
       assert a is not None
       if op == "neg":
-        return -a
+        return _wrap_int(-a, e.type)
       if op == "pos":
-        return +a
+        return _wrap_int(+a, e.type)
       if op == "abs":
-        return abs(a)
+        return _wrap_int(abs(a), e.type)
       if op == "not":
         return 0 if a else 1
       if op in ("invert", "bitnot"):
-        return ~a
+        return _wrap_int(~a, e.type)
       return None
     if len(vals) == 2:
       a, b = vals[0], vals[1]
       assert a is not None and b is not None
       if op == "add":
-        return a + b
+        return _wrap_int(a + b, e.type)
       if op == "sub":
-        return a - b
+        return _wrap_int(a - b, e.type)
       if op == "mul":
-        return a * b
+        return _wrap_int(a * b, e.type)
       if op == "floordiv":
-        return a // b if b != 0 else None
+        return _wrap_int(a // b, e.type) if b != 0 else None
       if op == "div":
         if b == 0:
           return None
         q = abs(a) // abs(b)
-        return -q if (a < 0) != (b < 0) else q
+        return _wrap_int(-q if (a < 0) != (b < 0) else q, e.type)
       if op == "mod":
-        return a % b if b != 0 else None
+        return _wrap_int(a % b, e.type) if b != 0 else None
       if op in ("rem", "fmod"):
         if b == 0:
           return None
         q = abs(a) // abs(b)
         if (a < 0) != (b < 0):
           q = -q
-        return a - q * b
+        return _wrap_int(a - q * b, e.type)
       if op == "pow":
         if 0 <= b <= 62 and abs(a) <= (1 << 32):
-          return a**b
+          return _wrap_int(a**b, e.type)
         return None
       if op == "max":
-        return max(a, b)
+        return _wrap_int(max(a, b), e.type)
       if op == "min":
-        return min(a, b)
+        return _wrap_int(min(a, b), e.type)
       if op == "lshift":
-        return a << b if 0 <= b <= 63 else None
+        bits = _int_bitwidth(e.type)
+        if bits is not None and 0 <= b < bits:
+          return _wrap_int(a << b, e.type)
+        return None
       if op == "rshift":
-        return a >> b if 0 <= b <= 63 else None
+        bits = _int_bitwidth(e.type)
+        if bits is not None and 0 <= b < bits:
+          return _wrap_int(a >> b, e.type)
+        return None
       if op == "bitand":
-        return a & b
+        return _wrap_int(a & b, e.type)
       if op == "bitor":
-        return a | b
+        return _wrap_int(a | b, e.type)
       if op == "bitxor":
-        return a ^ b
+        return _wrap_int(a ^ b, e.type)
       if op == "eq":
         return 1 if a == b else 0
       if op == "ne":
@@ -183,12 +212,64 @@ def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
   return None
 
 
+def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: dict[int, int]) -> int | None:
+  """Evaluate a sound upper bound for an ``Alloc.count`` expression involving
+  exact scalars in ``env`` and/or ``@num_chunks`` runtime upper bounds in ``chunk_upper``."""
+  exact = _eval_int_expr(e, env)
+  if exact is not None:
+    return exact
+  if not chunk_upper:
+    return None
+  if isinstance(e, ir.Var):
+    return chunk_upper.get(e.uid)
+  if isinstance(e, ir.Cast):
+    v = _eval_alloc_count_upper_bound(e.arg, env, chunk_upper)
+    if v is None or v < 0:
+      return None
+    strong = getattr(e.type, "strong", e.type)
+    if getattr(strong, "kind", "") not in ("i", "u"):
+      return None
+    bits = int(getattr(strong, "itemsize", 0)) * 8
+    max_val = ((1 << bits) - 1) if strong.kind == "u" else ((1 << (bits - 1)) - 1)
+    return v if v <= max_val else None
+  if isinstance(e, ir.Prim) and len(e.args) == 2 and e.op in ("mul", "add", "max"):
+    a = _eval_alloc_count_upper_bound(e.args[0], env, chunk_upper)
+    b = _eval_alloc_count_upper_bound(e.args[1], env, chunk_upper)
+    if a is None or b is None or a < 0 or b < 0:
+      return None
+    res = a * b if e.op == "mul" else (a + b if e.op == "add" else max(a, b))
+    strong = getattr(e.type, "strong", e.type)
+    if getattr(strong, "kind", "") not in ("i", "u"):
+      return None
+    bits = int(getattr(strong, "itemsize", 0)) * 8
+    max_val = ((1 << bits) - 1) if strong.kind == "u" else ((1 << (bits - 1)) - 1)
+    return res if res <= max_val else None
+  return None
+
+
+def _num_chunks_upper_bound(total: int, max_device_chunks: int | None) -> int:
+  """Conservative upper bound matching ``pk_num_chunks`` in ``runtime_c.py``."""
+  if total <= 0:
+    return 0
+  cpu_cap = max(1, int(config.num_threads) * 4)
+  if max_device_chunks is not None:
+    cap = max(cpu_cap, int(max_device_chunks)) if total >= int(config.device_threshold) else cpu_cap
+  elif total >= int(config.device_threshold):
+    cap = max(cpu_cap, int(config.device_reduce_chunks), 4096)
+  else:
+    cap = cpu_cap
+  return min(total, cap)
+
+
 def _analyze_body_footprint(
   body: list[ir.Stmt],
   results: list,
   env: dict[int, int],
   subfunctions: list[ir.Function],
   prefix: str = "",
+  *,
+  max_device_chunks: int | None = None,
+  chunk_upper: dict[int, int] | None = None,
 ) -> tuple[int, list[BufferFootprint], list[int], list[int | None], list[str]]:
   """Analyze peak temp bytes, buffer footprints, escaping output sizes/values, and unknown allocs."""
   n_stmts = max(len(body), 1)
@@ -197,16 +278,31 @@ def _analyze_body_footprint(
   extra_events: list[tuple[int, int]] = []
   sub_local_bufs: list[BufferFootprint] = []
   unknown_allocs: list[str] = []
+  c_upper: dict[int, int] = {} if chunk_upper is None else chunk_upper
 
   for st_idx, s in enumerate(body):
     if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
       v = _eval_int_expr(s.value, env)
       if v is not None:
         env[s.var.uid] = v
+        c_upper.pop(s.var.uid, None)
       else:
         env.pop(s.var.uid, None)
+        if isinstance(s.value, ir.RtCall) and s.value.name == "num_chunks" and s.value.args:
+          tot = _eval_int_expr(s.value.args[0], env)
+          if tot is not None:
+            ub = _num_chunks_upper_bound(tot, max_device_chunks)
+            if ub == 0:
+              env[s.var.uid] = 0
+              c_upper.pop(s.var.uid, None)
+            else:
+              c_upper[s.var.uid] = ub
+          else:
+            c_upper.pop(s.var.uid, None)
+        else:
+          c_upper.pop(s.var.uid, None)
     elif isinstance(s, ir.Alloc) and not s.stack:
-      cnt = _eval_int_expr(s.count, env)
+      cnt = _eval_alloc_count_upper_bound(s.count, env, c_upper)
       bname = f"{prefix}{s.var.name}"
       if cnt is None:
         unknown_allocs.append(bname)
@@ -221,8 +317,12 @@ def _analyze_body_footprint(
         branch = s.then if cond_val else s.orelse
         if branch:
           br_env = dict(env)
-          br_peak, br_bufs, _, _, br_unk = _analyze_body_footprint(branch, [], br_env, subfunctions, prefix=prefix)
+          br_cu = dict(c_upper)
+          br_peak, br_bufs, _, _, br_unk = _analyze_body_footprint(
+            branch, [], br_env, subfunctions, prefix=prefix, max_device_chunks=max_device_chunks, chunk_upper=br_cu
+          )
           env.update(br_env)
+          c_upper.update(br_cu)
           unknown_allocs.extend(br_unk)
           if br_peak > 0:
             extra_events.append((st_idx, br_peak))
@@ -232,11 +332,27 @@ def _analyze_body_footprint(
               sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
       else:
         if s.then:
-          t_peak, t_bufs, _, _, t_unk = _analyze_body_footprint(s.then, [], dict(env), subfunctions, prefix=prefix)
+          t_peak, t_bufs, _, _, t_unk = _analyze_body_footprint(
+            s.then,
+            [],
+            dict(env),
+            subfunctions,
+            prefix=prefix,
+            max_device_chunks=max_device_chunks,
+            chunk_upper=dict(c_upper),
+          )
         else:
           t_peak, t_bufs, t_unk = 0, [], []
         if s.orelse:
-          e_peak, e_bufs, _, _, e_unk = _analyze_body_footprint(s.orelse, [], dict(env), subfunctions, prefix=prefix)
+          e_peak, e_bufs, _, _, e_unk = _analyze_body_footprint(
+            s.orelse,
+            [],
+            dict(env),
+            subfunctions,
+            prefix=prefix,
+            max_device_chunks=max_device_chunks,
+            chunk_upper=dict(c_upper),
+          )
         else:
           e_peak, e_bufs, e_unk = 0, [], []
         unknown_allocs.extend(t_unk)
@@ -245,6 +361,7 @@ def _analyze_body_footprint(
         for sub_s in ir.walk_stmts([*s.then, *s.orelse]):
           if isinstance(sub_s, ir.Assign) and not isinstance(sub_s.var.type, BufType):
             env.pop(sub_s.var.uid, None)
+            c_upper.pop(sub_s.var.uid, None)
         br_peak = max(t_peak, e_peak)
         if br_peak > 0:
           extra_events.append((st_idx, br_peak))
@@ -254,13 +371,19 @@ def _analyze_body_footprint(
             sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
     elif isinstance(s, (ir.ForRange, ir.While)):
       loop_env = dict(env)
+      loop_cu = dict(c_upper)
       if isinstance(s, ir.ForRange):
         loop_env.pop(s.var.uid, None)
+        loop_cu.pop(s.var.uid, None)
       for sub_s in ir.walk_stmts(s.body):
         if isinstance(sub_s, ir.Assign) and not isinstance(sub_s.var.type, BufType):
           loop_env.pop(sub_s.var.uid, None)
+          loop_cu.pop(sub_s.var.uid, None)
           env.pop(sub_s.var.uid, None)
-      lp_peak, lp_bufs, _, _, lp_unk = _analyze_body_footprint(s.body, [], loop_env, subfunctions, prefix=prefix)
+          c_upper.pop(sub_s.var.uid, None)
+      lp_peak, lp_bufs, _, _, lp_unk = _analyze_body_footprint(
+        s.body, [], loop_env, subfunctions, prefix=prefix, max_device_chunks=max_device_chunks, chunk_upper=loop_cu
+      )
       unknown_allocs.extend(lp_unk)
       if lp_peak > 0:
         extra_events.append((st_idx, lp_peak))
@@ -277,7 +400,12 @@ def _analyze_body_footprint(
           if val is not None:
             sub_env[sp.uid] = val
       sub_peak, sub_bufs, out_sizes, out_vals, sub_unk = _analyze_body_footprint(
-        sub.body, sub.results, sub_env, subfunctions, prefix=f"{prefix}sub{s.sub_idx}."
+        sub.body,
+        sub.results,
+        sub_env,
+        subfunctions,
+        prefix=f"{prefix}sub{s.sub_idx}.",
+        max_device_chunks=max_device_chunks,
       )
       unknown_allocs.extend(sub_unk)
       escaping_bytes = 0
@@ -291,6 +419,7 @@ def _analyze_body_footprint(
             env[out_v.uid] = r_val
           else:
             env.pop(out_v.uid, None)
+          c_upper.pop(out_v.uid, None)
       extra_transient = max(sub_peak - escaping_bytes, 0)
       if extra_transient > 0:
         extra_events.append((st_idx, extra_transient))
@@ -358,7 +487,9 @@ def _analyze_body_footprint(
   return peak_temp, [*temp_bufs, *sub_local_bufs], out_sizes_res, out_vals_res, unknown_allocs
 
 
-def estimate_peak_footprint(fn: ir.Function, leaves: list | None = None) -> FootprintReport:
+def estimate_peak_footprint(
+  fn: ir.Function, leaves: list | None = None, *, max_device_chunks: int | None = None
+) -> FootprintReport:
   """Estimate peak live buffer bytes (inputs + intermediates) for ``fn``.
 
   Uses exact runtime shapes when ``leaves`` are provided, falling back to
@@ -388,9 +519,13 @@ def estimate_peak_footprint(fn: ir.Function, leaves: list | None = None) -> Foot
     elif isinstance(p, ir.Var) and leaves is not None and idx < len(leaves):
       lv = leaves[idx]
       if isinstance(lv, (int, np.integer, bool, np.bool_)):
-        env[p.uid] = int(lv)
+        w = _wrap_int(int(lv), p.type)
+        if w is not None:
+          env[p.uid] = w
 
-  peak_temp, temp_bufs, _, _, unknown_allocs = _analyze_body_footprint(fn.body, fn.results, env, fn.subfunctions)
+  peak_temp, temp_bufs, _, _, unknown_allocs = _analyze_body_footprint(
+    fn.body, fn.results, env, fn.subfunctions, max_device_chunks=max_device_chunks
+  )
   input_total = sum(b.nbytes for b in input_bufs)
 
   return FootprintReport(
@@ -402,13 +537,23 @@ def estimate_peak_footprint(fn: ir.Function, leaves: list | None = None) -> Foot
   )
 
 
+def _spec_max_device_chunks(spec) -> int:
+  dev = getattr(getattr(spec, "backend", None), "_device", None)
+  if dev is None:
+    return 0
+  prof = getattr(dev, "profile", None)
+  if prof is not None and hasattr(prof, "reduce_chunks"):
+    return int(prof.reduce_chunks(config.device_reduce_chunks))
+  return int(config.device_reduce_chunks)
+
+
 def estimate_memory_footprint(fn, *args, backend: str | None = None) -> FootprintReport:
   """Compile ``fn`` (without executing) for ``args`` and report its estimated peak live memory footprint."""
   from ..api import jit
 
   jfn = fn if isinstance(fn, jit) else jit(fn)
   spec, leaves, _ = jfn._prepare(args, {}, backend or jfn.backend or config.backend)
-  return estimate_peak_footprint(spec.function, leaves)
+  return estimate_peak_footprint(spec.function, leaves, max_device_chunks=_spec_max_device_chunks(spec))
 
 
 _SUMMARY_CACHE: dict[tuple, Any] = {}
@@ -2145,17 +2290,22 @@ def _choose_chunk_size(
   extent: int,
   budget: int,
   full_peak: int,
+  *,
+  max_device_chunks: int | None = None,
 ) -> int | None:
-  """Select the largest chunk size along ``axis`` whose estimated peak live bytes stay within ``budget``."""
+  """Select the largest chunk size along ``axis`` whose estimated peak live bytes stay within ``budget``
+  with zero unbounded/unknown allocations."""
   if full_peak <= 0:
-    return extent
+    sample_args = _slice_args_axis(args, slice_mask, axis, 0, extent)
+    rep = estimate_peak_footprint(spec_fn, list(sample_args), max_device_chunks=max_device_chunks)
+    return extent if (rep.peak_bytes <= budget and not rep.unknown_allocs) else None
   est = max(1, int(extent * (budget / full_peak) * 0.85))
   chunk = min(extent - 1, est)
   while chunk >= 1:
     sample_args = _slice_args_axis(args, slice_mask, axis, 0, chunk)
     sample_leaves = list(sample_args)
-    rep = estimate_peak_footprint(spec_fn, sample_leaves)
-    if rep.peak_bytes <= budget:
+    rep = estimate_peak_footprint(spec_fn, sample_leaves, max_device_chunks=max_device_chunks)
+    if rep.peak_bytes <= budget and not rep.unknown_allocs:
       return chunk
     if chunk == 1:
       return None
@@ -2229,7 +2379,15 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
 
   budget = int(config.vram_budget_bytes)
   spec, leaves, fixups = jfn._prepare(args, {}, backend_name)
-  report = estimate_peak_footprint(spec.function, leaves)
+  max_dev_chunks = _spec_max_device_chunks(spec)
+  report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
+  if report.unknown_allocs:
+    raise _budget_error(
+      jfn.fn.__name__,
+      report,
+      budget,
+      f"cannot prove memory within budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
+    )
   if report.peak_bytes <= budget:
     try:
       res = spec._run(leaves)
@@ -2297,7 +2455,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
         first_reason = "operation is neither pointwise along axis 0 nor a proven associative reduction/scan"
       continue
 
-    chunk_sz = _choose_chunk_size(spec.function, args, slice_mask, axis, extent, budget, report.peak_bytes)
+    chunk_sz = _choose_chunk_size(
+      spec.function, args, slice_mask, axis, extent, budget, report.peak_bytes, max_device_chunks=max_dev_chunks
+    )
     if chunk_sz is None:
       if first_reason is None:
         first_reason = "even a 1-row chunk exceeds vram_budget_bytes (fixed weights or intermediates too large)"
@@ -2329,11 +2489,15 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
             out_tuple = [np.empty((extent, *lp.shape[1:]), dtype=lp.dtype) for lp in leaves_part]
           for dst, lp in zip(out_tuple, leaves_part, strict=True):
             dst[start:stop] = lp
+          del leaves_part
         else:
           part_np = np.asarray(part)
           if out_arr is None:
             out_arr = np.empty((extent, *part_np.shape[1:]), dtype=part_np.dtype)
           out_arr[start:stop] = part_np
+          del part_np
+        del part
+        _maybe_release_cuda_arenas(backend_name)
       return tuple(out_tuple) if out_tuple is not None else out_arr
 
     if mode == "reduce":
@@ -2358,6 +2522,8 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
               merged = grp.merge_fn(lhs_t, rhs_t)
               for ri, mv in zip(grp.result_indices, merged, strict=True):
                 acc_leaves[ri] = mv
+        del p_leaves, part
+        _maybe_release_cuda_arenas(backend_name)
       assert acc_leaves is not None
       return _unflatten_runtime_result(template, acc_leaves)
 
@@ -2384,6 +2550,8 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       for ri, op_arr in zip(plan.result_indices, ordered_parts, strict=True):
         out_leaves[ri][sl_write] = op_arr
       carry = ordered_parts[0][sl_last] if plan.arity == 1 else tuple(op_arr[sl_last] for op_arr in ordered_parts)
+      del ordered_parts, p_leaves, part
+      _maybe_release_cuda_arenas(backend_name)
     assert out_leaves is not None
     return _unflatten_runtime_result(template, out_leaves)
   finally:

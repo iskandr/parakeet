@@ -366,6 +366,7 @@ typedef struct {
   /* Phase 1 extensions (set via pk_cu_begin_call_ex) */
   uint64_t call_key;
   int32_t graph_enabled;
+  int32_t exact_alloc;
   void* splitk_reduce_fn;
   pk_arena_plan* arena_plan;
   pk_step1_dag* s1_dag;
@@ -663,6 +664,29 @@ static int64_t pk_pool_release_arena_and_ws(pk_pool* pool, int include_sk_ws) {
 }
 
 static CUdeviceptr pk_pool_alloc(pk_cu_rt* rt, int64_t nbytes, int64_t* out_cap) {
+  if (rt->exact_alloc) {
+    int64_t req = nbytes > 0 ? nbytes : 16;
+    CUdeviceptr dptr = 0;
+    if (g_drv.mem_alloc(&dptr, (size_t)req) != 0) {
+      if (rt->pool) {
+        int64_t reclaimed = pk_pool_drain_buckets(rt->pool);
+        if (!pk_rt_has_live_arena(rt)) {
+          reclaimed += pk_pool_release_arena_and_ws(rt->pool, 1);
+        }
+        if (reclaimed > 0) {
+          rt->pool->evicted_bytes_total += reclaimed;
+          rt->pool->eviction_count++;
+          if (g_drv.mem_alloc(&dptr, (size_t)req) == 0) {
+            *out_cap = -req;
+            return dptr;
+          }
+        }
+      }
+      return 0;
+    }
+    *out_cap = -req;
+    return dptr;
+  }
   int64_t cap = nbytes;
   int b = pk_bucket_idx(nbytes, &cap);
   if (rt->pool && b >= 0 && rt->pool->buckets[b].count > 0) {
@@ -694,6 +718,11 @@ static CUdeviceptr pk_pool_alloc(pk_cu_rt* rt, int64_t nbytes, int64_t* out_cap)
 
 static void pk_pool_free(pk_pool* pool, CUdeviceptr dptr, int64_t cap) {
   if (!dptr) return;
+  if (cap < 0) {
+    if (pool && g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    g_drv.mem_free(dptr);
+    return;
+  }
   int64_t want = cap;
   int b = pk_bucket_idx(cap, &want);
   if (pool && b >= 0 && want == cap && pool->buckets[b].count < PK_BUCKET_CAP) {
@@ -1851,6 +1880,7 @@ PK_EXPORT void pk_cu_begin_call(
   rt->n_kernels = n_kernels;
   rt->call_key = 0;
   rt->graph_enabled = 0;
+  rt->exact_alloc = 0;
   rt->splitk_reduce_fn = NULL;
   rt->arena_plan = NULL;
   rt->s1_dag = NULL;
@@ -1918,6 +1948,10 @@ PK_EXPORT void pk_cu_begin_call_ex(uint64_t call_key, int32_t graph_enabled, voi
   }
 }
 
+PK_EXPORT void pk_cu_set_exact_alloc(int32_t enabled) {
+  t_rt.exact_alloc = enabled ? 1 : 0;
+}
+
 PK_EXPORT void pk_cu_add_pinned(
     uint64_t host_addr, uint64_t dptr, int64_t nbytes, int32_t pin_idx, int32_t initial_dirty) {
   pk_tbl_entry* e = pk_tbl_insert(&t_rt, host_addr);
@@ -1956,7 +1990,7 @@ PK_EXPORT int32_t pk_cu_take_output(
     rt->graph_submitted_end = 1;
   }
   pk_tbl_entry* e = pk_tbl_find(rt, host_addr);
-  if (!e || e->pinned || e->from_arena || e->nbytes < nbytes) return 0;
+  if (!e || e->pinned || e->from_arena || e->cap < 0 || e->nbytes < nbytes) return 0;
   *out_dptr = e->dptr;
   *out_cap = e->cap;
   *out_dirty = e->dirty;
@@ -2000,11 +2034,7 @@ PK_EXPORT void pk_cu_end_call(
       pk_cu_abort_graph(rt);
     }
   }
-  /* Pack learned GPU scratch arena after Step 1 */
-  if (rt->arena_plan && rt->arena_plan->state == 0 && !rt->py_cache_nonempty && rt->op_idx > 0 && rt->pool) {
-    pk_arena_pack_plan(rt->pool, rt->arena_plan, rt->op_idx, rt->s1_dag);
-  }
-  if (rt->s1_dag) rt->s1_dag->enabled = 0;
+  int exact_synced = 0;
   for (int k = 0; k < rt->n_used; ++k) {
     pk_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
     if (e->occupied != 1) {
@@ -2022,14 +2052,28 @@ PK_EXPORT void pk_cu_end_call(
     if (e->dirty && e->dptr && e->nbytes > 0 && e->host_addr < PK_SYNTH_BASE) {
       pk_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
       rt->downloads++;
+      exact_synced = 1;
     }
     if (!e->from_arena) {
-      pk_pool_free(rt->pool, e->dptr, e->cap);
+      if (e->cap < 0) {
+        if (!exact_synced && g_drv.stream_sync) {
+          g_drv.stream_sync(rt->stream);
+          exact_synced = 1;
+        }
+        if (e->dptr) g_drv.mem_free(e->dptr);
+      } else {
+        pk_pool_free(rt->pool, e->dptr, e->cap);
+      }
     }
     e->dptr = 0;
     e->from_arena = 0;
     e->occupied = 0;
   }
+  /* Pack learned GPU scratch arena after releasing Step 1 transient buffers */
+  if (rt->arena_plan && rt->arena_plan->state == 0 && !rt->py_cache_nonempty && rt->op_idx > 0 && rt->pool) {
+    pk_arena_pack_plan(rt->pool, rt->arena_plan, rt->op_idx, rt->s1_dag);
+  }
+  if (rt->s1_dag) rt->s1_dag->enabled = 0;
   rt->n_used = 0;
   rt->active = 0;
   rt->gmode = 0;
@@ -2938,6 +2982,8 @@ class NativeCudaRuntime:
     ]
     lib.pk_cu_begin_call_ex.restype = None
     lib.pk_cu_begin_call_ex.argtypes = [ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p]
+    lib.pk_cu_set_exact_alloc.restype = None
+    lib.pk_cu_set_exact_alloc.argtypes = [ctypes.c_int32]
     lib.pk_cu_add_pinned.restype = None
     lib.pk_cu_add_pinned.argtypes = [
       ctypes.c_uint64,

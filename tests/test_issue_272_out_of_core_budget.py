@@ -28,11 +28,12 @@ import numpy as np
 import pytest
 
 import parakeet as par
-from parakeet.ndtypes import Bool, BufType, Float32, Int64
+from parakeet.ndtypes import Bool, BufType, Float32, Int8, Int32, Int64, UInt8, UInt16
 from parakeet.syntax import ir
 from parakeet.transforms.memory_budget import (
   _choose_chunk_size,
   _eval_int_expr,
+  estimate_memory_footprint,
   estimate_peak_footprint,
 )
 
@@ -131,6 +132,16 @@ def _j_centered_sum_sq(x):
   return np.sum((x - m) ** 2, axis=0)
 
 
+@par.jit
+def _j_dynamic_ones(x):
+  return np.ones(x[0], dtype=np.float32)
+
+
+@par.jit
+def _j_uint16_cast_ones(n):
+  return np.ones(np.int64(np.uint16(n)), dtype=np.float32)
+
+
 def _numpy_mlp_grad_ref(x: np.ndarray, w1: np.ndarray, w2: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   """Independent float64 NumPy reference for grad(sum(relu(X @ W1) @ W2)) wrt (W1, W2)."""
   x64 = x.astype(np.float64)
@@ -189,6 +200,14 @@ def test_eval_int_expr_all_ops_and_unknown_allocs_stale_env():
   assert _eval_int_expr(p("floordiv", c(10), c(0)), {}) is None
   assert _eval_int_expr(p("mod", c(10), c(0)), {}) is None
 
+  # Fixed-width integer casts & wrapping arithmetic (PR #276 review)
+  assert _eval_int_expr(ir.Cast(c(128), Int8), {}) == -128
+  assert _eval_int_expr(ir.Cast(c(-1), UInt8), {}) == 255
+  assert _eval_int_expr(ir.Cast(c(-1), UInt16), {}) == 65535
+  assert _eval_int_expr(ir.Cast(ir.Cast(c(-1), UInt16), Int64), {}) == 65535
+  assert _eval_int_expr(ir.Prim("mul", (ir.Const(65536, Int32), ir.Const(65536, Int32)), Int32), {}) == 0
+  assert _eval_int_expr(ir.Prim("mul", (ir.Const(65536, Int32), ir.Const(32768, Int32)), Int32), {}) == -2147483648
+
   # Reassigning a previously-known scalar to an unknown expression MUST evict it from `env`
   # and record the downstream Alloc in `report.unknown_allocs` (never reuse stale 1000!).
   v_n = ir.Var("n", Int64)
@@ -218,6 +237,131 @@ def test_eval_int_expr_all_ops_and_unknown_allocs_stale_env():
   # Stale 1000 * 4 = 4000 must NOT be counted; unknown If takes max(256*4, 1024*4) = 4096
   assert rep.peak_temp_bytes == 1024 * 4
   assert "unknown_allocs:" in rep.format()
+
+
+def test_unknown_alloc_and_fixed_width_cast_enforced_under_budget(tmp_path):
+  """PR #276 review regressions:
+  1. Data-dependent dynamic allocations (unknown_allocs != ()) MUST be rejected under vram_budget_bytes
+     on both C and simulated CUDA rather than bypassing the direct fit check.
+  2. Fixed-width integer casts (e.g. int64(uint16(-1)) == 65535 -> 262,140 bytes) MUST be evaluated
+     with exact IR width/signedness and rejected under a 1,024-byte budget on both C and simulated CUDA.
+  """
+  x_dyn = np.array([8192], dtype=np.int64)
+  rep_dyn = estimate_memory_footprint(_j_dynamic_ones, x_dyn, backend="c")
+  assert len(rep_dyn.unknown_allocs) >= 1
+  with par.options(vram_budget_bytes=1024, backend="c"):
+    with pytest.raises(MemoryError, match=r"dynamic/unknown allocation"):
+      _j_dynamic_ones(x_dyn)
+
+  n_neg = np.int64(-1)
+  rep_cast = estimate_memory_footprint(_j_uint16_cast_ones, n_neg, backend="c")
+  assert rep_cast.unknown_allocs == ()
+  assert rep_cast.peak_bytes == 65535 * 4
+  with par.options(vram_budget_bytes=1024, backend="c"):
+    with pytest.raises(MemoryError):
+      _j_uint16_cast_ones(n_neg)
+
+  if sys.platform != "win32":
+    code = """
+import numpy as np
+import parakeet as par
+from parakeet.transforms.memory_budget import estimate_memory_footprint
+
+@par.jit(backend="cuda")
+def dyn_ones(x):
+  return np.ones(x[0], dtype=np.float32)
+
+@par.jit(backend="cuda")
+def u16_ones(n):
+  return np.ones(np.int64(np.uint16(n)), dtype=np.float32)
+
+x_dyn = np.array([8192], dtype=np.int64)
+rep_dyn = estimate_memory_footprint(dyn_ones, x_dyn, backend="cuda")
+assert len(rep_dyn.unknown_allocs) >= 1
+try:
+  with par.options(vram_budget_bytes=1024, backend="cuda"):
+    dyn_ones(x_dyn)
+  raise AssertionError("dyn_ones bypassed budget on simulated CUDA!")
+except MemoryError:
+  pass
+
+n_neg = np.int64(-1)
+rep_cast = estimate_memory_footprint(u16_ones, n_neg, backend="cuda")
+assert rep_cast.unknown_allocs == ()
+assert rep_cast.peak_bytes == 65535 * 4
+try:
+  with par.options(vram_budget_bytes=1024, backend="cuda"):
+    u16_ones(n_neg)
+  raise AssertionError("u16_ones bypassed budget on simulated CUDA!")
+except MemoryError:
+  pass
+print("OK")
+"""
+    script = tmp_path / "sim_codex_p1.py"
+    script.write_text(code)
+    env = os.environ.copy()
+    env["PARAKEET_CUDA_SIMULATE"] = "1"
+    proc = subprocess.run(
+      [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=180, check=False
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OK" in proc.stdout
+
+
+def test_vram_peak_monitor_enforces_physical_cap_and_telemetry():
+  """PR #276 review regression: _VramPeakMonitor & _verify_physical_vram_cap MUST fail on
+  missing/errored telemetry (UNVERIFIED) or observed peak delta exceeding budget + overhead,
+  and record polling interval + allocator high-water marks when passing."""
+  import time
+
+  from tools.modal_oom_stress import _verify_physical_vram_cap, _VramPeakMonitor
+
+  # 1. Monitor error / missing telemetry -> UNVERIFIED (never silently PASS!)
+  def _boom():
+    raise RuntimeError("driver query failed")
+
+  with _VramPeakMonitor(enabled=True, interval_s=0.002, mem_info_fn=_boom) as mon_err:
+    pass
+  assert mon_err.sample_count == 0
+  assert len(mon_err.errors) >= 1
+  with pytest.raises(RuntimeError, match="UNVERIFIED"):
+    _verify_physical_vram_cap("err_case", mon_err, budget_bytes=1024**3, permitted_overhead_bytes=0)
+
+  # 2. Over-budget physical VRAM delta -> FAIL (AssertionError)
+  total = 16 * 1024**3
+  seq = iter([total - 1 * 1024**3, total - 5 * 1024**3, total - 2 * 1024**3])
+  last = [total - 2 * 1024**3]
+
+  def _mem_over():
+    try:
+      last[0] = next(seq)
+    except StopIteration:
+      pass
+    return last[0], total
+
+  def _alloc_stats():
+    return {
+      "pk_arena_bytes": 256 * 1024**2,
+      "pk_freelist_bytes": 64 * 1024**2,
+      "pk_splitk_ws_bytes": 0,
+      "cupy_used_bytes": 128 * 1024**2,
+      "cupy_total_bytes": 512 * 1024**2,
+    }
+
+  with _VramPeakMonitor(enabled=True, interval_s=0.002, mem_info_fn=_mem_over, alloc_stats_fn=_alloc_stats) as mon_over:
+    time.sleep(0.02)
+  assert mon_over.sample_count >= 2
+  assert mon_over.peak_delta_bytes == 4 * 1024**3
+  assert mon_over.allocator_peak["pk_arena_bytes"] == 256 * 1024**2
+  assert mon_over.allocator_peak["cupy_total_bytes"] == 512 * 1024**2
+  with pytest.raises(AssertionError, match="exceeds cap"):
+    _verify_physical_vram_cap("over_case", mon_over, budget_bytes=3 * 1024**3, permitted_overhead_bytes=512 * 1024**2)
+
+  # 3. Within cap -> PASS
+  assert (
+    _verify_physical_vram_cap("ok_case", mon_over, budget_bytes=4 * 1024**3, permitted_overhead_bytes=512 * 1024**2)
+    == "PASS"
+  )
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +825,44 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   # Clean up mock pool allocations
   rt.release_cached_arenas()
   assert len(live_dptrs) == 0
+
+  # Verify budget-mode exact allocation (pk_cu_set_exact_alloc(1)): allocates exact byte size
+  # (zero power-of-2 bucket rounding) and frees immediately at end_call with zero freelist retention!
+  alloc_sizes: list[int] = []
+  orig_alloc = mock_alloc
+
+  @ALLOC_T
+  def mock_alloc_track(out_p, nbytes):
+    alloc_sizes.append(int(nbytes))
+    return orig_alloc(out_p, nbytes)
+
+  lib.pk_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc_track, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.pk_cu_begin_call(
+    0xDEAD, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
+  )
+  lib.pk_cu_begin_call_ex(0x27200003, 0, 0)
+  lib.pk_cu_set_exact_alloc(1)
+  b_in_ex = Buf(ctypes.addressof(host_in), 4096, 1, 0)
+  b_odd = Buf(ctypes.addressof(host_extra), 5000, 1, 2)  # non-bucket size (bucket would round to 6144!)
+  c_ex = Ctx(ctypes.addressof(b_in_ex), ctypes.addressof(b_odd))
+  assert dispatch(0, ctypes.addressof(c_ex), 1024, 4) == 0
+  out_d, out_i = (ctypes.c_int32 * 2)(), (ctypes.c_int32 * 2)()
+  out_s = (ctypes.c_int64 * 7)()
+  out_en, out_ek = ctypes.c_int32(0), (ctypes.c_int32 * 16)()
+  lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+  assert out_s[4] == 0
+  assert 5000 in alloc_sizes, f"expected exact 5000-byte alloc, got {alloc_sizes}"
+  assert len(live_dptrs) == 0, "exact_alloc buffers must be freed immediately at end_call"
+  assert rt.pool_stats()["pk_freelist_bytes"] == 0
+  assert rt.pool_stats()["pk_arena_bytes"] == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++ toolchain")

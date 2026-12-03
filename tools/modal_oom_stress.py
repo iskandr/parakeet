@@ -50,56 +50,103 @@ def _ensure_numpy():
 
 
 # ---------------------------------------------------------------------------
-# Continuous device-wide cuMemGetInfo peak VRAM sampler
+# Continuous device-wide cuMemGetInfo peak VRAM + allocator high-water sampler
 # ---------------------------------------------------------------------------
+
+# Physical VRAM cap contract for CUDA validation:
+# ``peak_delta_bytes = mon.peak_used_bytes - mon.baseline_used_bytes`` measures
+# the incremental device-wide VRAM consumed above the pre-case baseline (driver
+# context + loaded modules). Because ``cuMemGetInfo`` polling is a sampled lower
+# bound at ``poll_interval_s``, we also track allocator high-water counters
+# (Parakeet arena/freelist + CuPy pool) alongside it and enforce:
+#   peak_delta_bytes <= budget_bytes + PERMITTED_RUNTIME_OVERHEAD_BYTES
+# where ``PERMITTED_RUNTIME_OVERHEAD_BYTES`` (512 MiB) covers CuPy pool block
+# alignment, NVRTC/cuBLASLt workspace overhead (~32 MiB), and driver page tables.
+PERMITTED_RUNTIME_OVERHEAD_BYTES = 512 * 1024 * 1024
 
 
 class _VramPeakMonitor:
-  """Background thread polling ``cuMemGetInfo`` / CuPy ``mem_info`` during a case."""
+  """Background thread polling ``cuMemGetInfo`` and allocator high-water counters during a case.
 
-  def __init__(self, *, enabled: bool, interval_s: float = 0.01) -> None:
-    self._enabled = enabled
-    self._interval_s = interval_s
+  Never swallows monitor errors: any sampling/init failure is recorded in ``errors`` so
+  callers can fail or mark the case ``UNVERIFIED``.
+  """
+
+  def __init__(
+    self,
+    *,
+    enabled: bool,
+    interval_s: float = 0.01,
+    mem_info_fn=None,
+    alloc_stats_fn=None,
+  ) -> None:
+    self.enabled = enabled
+    self.poll_interval_s = float(interval_s)
     self._stop = threading.Event()
     self._thread: threading.Thread | None = None
+    self._mem_info_fn = mem_info_fn
+    self._alloc_stats_fn = alloc_stats_fn
     self.total_bytes = 0
     self.baseline_used_bytes = 0
     self.peak_used_bytes = 0
-    self.samples = 0
-    self._cp = None
+    self.sample_count = 0
+    self.errors: list[str] = []
+    self.allocator_peak: dict[str, int] = {
+      "pk_arena_bytes": 0,
+      "pk_freelist_bytes": 0,
+      "pk_splitk_ws_bytes": 0,
+      "cupy_used_bytes": 0,
+      "cupy_total_bytes": 0,
+    }
+
+  @property
+  def peak_delta_bytes(self) -> int:
+    return max(self.peak_used_bytes - self.baseline_used_bytes, 0)
 
   def _sample(self) -> int:
-    if self._cp is None:
-      return 0
-    free_b, total_b = self._cp.cuda.runtime.memGetInfo()
+    if self._mem_info_fn is None:
+      raise RuntimeError("VRAM monitor mem_info_fn is not initialized")
+    free_b, total_b = self._mem_info_fn()
     used_b = int(total_b) - int(free_b)
     self.total_bytes = int(total_b)
-    if used_b > self.peak_used_bytes:
+    if self.sample_count == 0 or used_b > self.peak_used_bytes:
       self.peak_used_bytes = used_b
-    self.samples += 1
+    self.sample_count += 1
+    if self._alloc_stats_fn is not None:
+      st = self._alloc_stats_fn()
+      for k in self.allocator_peak:
+        v = int(st.get(k, 0))
+        if v > self.allocator_peak[k]:
+          self.allocator_peak[k] = v
     return used_b
 
   def _loop(self) -> None:
     while not self._stop.is_set():
       try:
         self._sample()
-      except Exception:  # noqa: BLE001
+      except Exception as exc:  # noqa: BLE001
+        self.errors.append(f"poll: {type(exc).__name__}: {exc}")
         break
-      self._stop.wait(self._interval_s)
+      self._stop.wait(self.poll_interval_s)
 
   def __enter__(self) -> _VramPeakMonitor:
-    if not self._enabled:
+    if not self.enabled:
       return self
     try:
-      import cupy as cp
+      if self._mem_info_fn is None:
+        import cupy as cp
 
-      self._cp = cp
+        self._mem_info_fn = cp.cuda.runtime.memGetInfo
+      if self._alloc_stats_fn is None:
+        from parakeet.backends.cuda import cuda_allocator_stats
+
+        self._alloc_stats_fn = cuda_allocator_stats
       self.baseline_used_bytes = self._sample()
       self.peak_used_bytes = self.baseline_used_bytes
       self._thread = threading.Thread(target=self._loop, daemon=True)
       self._thread.start()
-    except Exception:  # noqa: BLE001
-      self._cp = None
+    except Exception as exc:  # noqa: BLE001
+      self.errors.append(f"init: {type(exc).__name__}: {exc}")
     return self
 
   def __exit__(self, *_exc) -> None:
@@ -108,8 +155,39 @@ class _VramPeakMonitor:
       self._thread.join(timeout=2.0)
       try:
         self._sample()
-      except Exception:  # noqa: BLE001
-        pass
+      except Exception as exc:  # noqa: BLE001
+        self.errors.append(f"final: {type(exc).__name__}: {exc}")
+
+
+def _verify_physical_vram_cap(
+  name: str,
+  mon: _VramPeakMonitor,
+  budget_bytes: int,
+  permitted_overhead_bytes: int = PERMITTED_RUNTIME_OVERHEAD_BYTES,
+) -> str:
+  """Check physical CUDA VRAM telemetry and cap; raises on missing telemetry or cap breach.
+
+  Returns ``"PASS"`` if verified within cap (or if monitor is disabled on CPU/sim).
+  """
+  if not mon.enabled:
+    return "PASS"
+  if mon.errors or mon.sample_count < 1:
+    raise RuntimeError(
+      f"{name}: UNVERIFIED — physical VRAM telemetry incomplete "
+      f"(sample_count={mon.sample_count}, poll_interval_s={mon.poll_interval_s}, errors={mon.errors})"
+    )
+  cap = int(budget_bytes) + int(permitted_overhead_bytes)
+  delta = mon.peak_delta_bytes
+  if delta > cap:
+    gib = 1024**3
+    raise AssertionError(
+      f"{name}: FAIL — observed physical VRAM delta {delta / gib:.3f} GiB "
+      f"(peak={mon.peak_used_bytes / gib:.3f} GiB - baseline={mon.baseline_used_bytes / gib:.3f} GiB, "
+      f"samples={mon.sample_count}, interval={mon.poll_interval_s}s) exceeds cap {cap / gib:.3f} GiB "
+      f"(budget={budget_bytes / gib:.3f} GiB + permitted_overhead={permitted_overhead_bytes / gib:.3f} GiB); "
+      f"allocator_peak={mon.allocator_peak}"
+    )
+  return "PASS"
 
 
 # ---------------------------------------------------------------------------
@@ -209,11 +287,15 @@ def _predict_chunk_plan(jfn, args: tuple, backend: str, budget: int) -> tuple[in
   from parakeet.transforms.memory_budget import (
     _choose_chunk_size,
     _identify_stream_candidates,
+    _spec_max_device_chunks,
     estimate_peak_footprint,
   )
 
   spec, leaves, _ = jfn._prepare(args, {}, backend)
-  rep = estimate_peak_footprint(spec.function, leaves)
+  max_dc = _spec_max_device_chunks(spec)
+  rep = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dc)
+  if rep.unknown_allocs:
+    return rep.peak_bytes, 0, 0, 0, rep.unknown_allocs
   if rep.peak_bytes <= budget:
     extent = args[0].shape[0] if isinstance(args[0], np.ndarray) and args[0].ndim >= 1 else 0
     return rep.peak_bytes, extent, 1, extent, rep.unknown_allocs
@@ -221,7 +303,9 @@ def _predict_chunk_plan(jfn, args: tuple, backend: str, budget: int) -> tuple[in
   if not cands:
     return rep.peak_bytes, 0, 0, 0, rep.unknown_allocs
   axis, extent, mask = cands[0]
-  chunk_sz = _choose_chunk_size(spec.function, args, mask, axis, extent, budget, rep.peak_bytes) or 0
+  chunk_sz = (
+    _choose_chunk_size(spec.function, args, mask, axis, extent, budget, rep.peak_bytes, max_device_chunks=max_dc) or 0
+  )
   if chunk_sz <= 0:
     return rep.peak_bytes, 0, 0, 0, rep.unknown_allocs
   n_chunks = (extent + chunk_sz - 1) // chunk_sz
@@ -241,13 +325,18 @@ class CaseRecord:
   predicted_full_bytes: int
   predicted_chunk_bytes: int
   budget_bytes: int
+  permitted_overhead_bytes: int
   unknown_allocs: tuple[str, ...]
   allocator_before: dict[str, int]
+  allocator_peak: dict[str, int]
   allocator_after: dict[str, int]
-  vram_baseline_bytes: int
+  baseline_device_used_bytes: int
   vram_peak_bytes: int
+  peak_delta_bytes: int
   vram_total_bytes: int
-  vram_samples: int
+  poll_interval_s: float
+  sample_count: int
+  monitor_errors: tuple[str, ...]
 
 
 def _make_periodic_i32(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -319,7 +408,11 @@ def run_single_1nn_case(
   )
 
   spec = j_1nn.specialize(q, r)
-  chunk_peak = estimate_peak_footprint(spec.function, [q[:chunk_sz], r]).peak_bytes
+  from parakeet.transforms.memory_budget import _spec_max_device_chunks
+
+  chunk_peak = estimate_peak_footprint(
+    spec.function, [q[:chunk_sz], r], max_device_chunks=_spec_max_device_chunks(spec)
+  ).peak_bytes
   assert chunk_peak <= budget_bytes, f"chunk_peak={chunk_peak} exceeds budget={budget_bytes}"
 
   alloc_before = cuda_allocator_stats()
@@ -330,6 +423,7 @@ def run_single_1nn_case(
   elapsed = time.perf_counter() - t0
   alloc_after = cuda_allocator_stats()
 
+  status = _verify_physical_vram_cap(case_name, mon, budget_bytes, PERMITTED_RUNTIME_OVERHEAD_BYTES)
   assert got.shape == (n_q,)
   probes = _boundary_probe_indices(n_q, chunk_sz, margin=4)
   q_p = q[probes]
@@ -339,7 +433,7 @@ def run_single_1nn_case(
 
   return CaseRecord(
     name=case_name,
-    status="PASS",
+    status=status,
     elapsed_s=elapsed,
     extent=n_q,
     chunk_sz=chunk_sz,
@@ -348,13 +442,18 @@ def run_single_1nn_case(
     predicted_full_bytes=full_peak,
     predicted_chunk_bytes=chunk_peak,
     budget_bytes=budget_bytes,
+    permitted_overhead_bytes=PERMITTED_RUNTIME_OVERHEAD_BYTES,
     unknown_allocs=unk,
     allocator_before=alloc_before,
+    allocator_peak=dict(mon.allocator_peak),
     allocator_after=alloc_after,
-    vram_baseline_bytes=mon.baseline_used_bytes,
+    baseline_device_used_bytes=mon.baseline_used_bytes,
     vram_peak_bytes=mon.peak_used_bytes,
+    peak_delta_bytes=mon.peak_delta_bytes,
     vram_total_bytes=mon.total_bytes,
-    vram_samples=mon.samples,
+    poll_interval_s=mon.poll_interval_s,
+    sample_count=mon.sample_count,
+    monitor_errors=tuple(mon.errors),
   )
 
 
@@ -405,9 +504,13 @@ def run_oom_stress_suite(
     assert n_chunks >= 2, f"{name}: expected >=2 chunks (got {n_chunks}, full_peak={full_peak}, budget={budget})"
     assert tail_chunk != chunk_sz or (args[0].shape[0] % chunk_sz == 0), f"{name}: invalid tail_chunk"
     spec = jfn.specialize(*args)
+    from parakeet.transforms.memory_budget import _spec_max_device_chunks
+
     cands = [isinstance(a, np.ndarray) and a.ndim >= 1 and a.shape[0] == args[0].shape[0] for a in args]
     sample_args = [a[:chunk_sz] if m else a for a, m in zip(args, cands, strict=True)]
-    chunk_peak = estimate_peak_footprint(spec.function, sample_args).peak_bytes
+    chunk_peak = estimate_peak_footprint(
+      spec.function, sample_args, max_device_chunks=_spec_max_device_chunks(spec)
+    ).peak_bytes
     assert chunk_peak <= budget, f"{name}: chunk_peak={chunk_peak} > budget={budget}"
 
     alloc_before = cuda_allocator_stats()
@@ -418,10 +521,11 @@ def run_oom_stress_suite(
     elapsed = time.perf_counter() - t0
     alloc_after = cuda_allocator_stats()
 
+    status = _verify_physical_vram_cap(name, mon, budget, PERMITTED_RUNTIME_OVERHEAD_BYTES)
     check_fn(got, chunk_sz, args)
     rec = CaseRecord(
       name=name,
-      status="PASS",
+      status=status,
       elapsed_s=elapsed,
       extent=int(args[0].shape[0]),
       chunk_sz=chunk_sz,
@@ -430,13 +534,18 @@ def run_oom_stress_suite(
       predicted_full_bytes=full_peak,
       predicted_chunk_bytes=chunk_peak,
       budget_bytes=budget,
+      permitted_overhead_bytes=PERMITTED_RUNTIME_OVERHEAD_BYTES,
       unknown_allocs=unk,
       allocator_before=alloc_before,
+      allocator_peak=dict(mon.allocator_peak),
       allocator_after=alloc_after,
-      vram_baseline_bytes=mon.baseline_used_bytes,
+      baseline_device_used_bytes=mon.baseline_used_bytes,
       vram_peak_bytes=mon.peak_used_bytes,
+      peak_delta_bytes=mon.peak_delta_bytes,
       vram_total_bytes=mon.total_bytes,
-      vram_samples=mon.samples,
+      poll_interval_s=mon.poll_interval_s,
+      sample_count=mon.sample_count,
+      monitor_errors=tuple(mon.errors),
     )
     records.append(rec)
     return rec
@@ -559,13 +668,18 @@ def run_oom_stress_suite(
       predicted_full_bytes=0,
       predicted_chunk_bytes=0,
       budget_bytes=budget,
+      permitted_overhead_bytes=PERMITTED_RUNTIME_OVERHEAD_BYTES,
       unknown_allocs=(),
       allocator_before=cuda_allocator_stats(),
+      allocator_peak={},
       allocator_after=cuda_allocator_stats(),
-      vram_baseline_bytes=0,
+      baseline_device_used_bytes=0,
       vram_peak_bytes=0,
+      peak_delta_bytes=0,
       vram_total_bytes=0,
-      vram_samples=0,
+      poll_interval_s=0.0,
+      sample_count=0,
+      monitor_errors=(),
     )
   )
 
@@ -610,6 +724,7 @@ def run_oom_stress_suite(
     cold_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("COLD_1NN_JSON:")][-1]
     cold_dict = json.loads(cold_line.removeprefix("COLD_1NN_JSON:"))
     cold_dict["unknown_allocs"] = tuple(cold_dict["unknown_allocs"])
+    cold_dict["monitor_errors"] = tuple(cold_dict["monitor_errors"])
     records.append(CaseRecord(**cold_dict))
 
   return records
@@ -624,10 +739,15 @@ def _format_records(records: list[CaseRecord]) -> str:
       f"  [{r.status}] {r.name:30s} time={r.elapsed_s:6.2f}s "
       f"extent={r.extent} chunk={r.chunk_sz} (n={r.num_chunks}, tail={r.tail_chunk}) "
       f"pred_full={r.predicted_full_bytes / mib:.1f}MiB pred_chunk={r.predicted_chunk_bytes / mib:.1f}MiB "
-      f"vram_peak={r.vram_peak_bytes / gib:.2f}GiB "
-      f"pk_arena_after={r.allocator_after.get('pk_arena_bytes', 0) / mib:.1f}MiB "
-      f"pk_fl_after={r.allocator_after.get('pk_freelist_bytes', 0) / mib:.1f}MiB "
-      f"cupy_tot_after={r.allocator_after.get('cupy_total_bytes', 0) / mib:.1f}MiB"
+      f"vram_delta={r.peak_delta_bytes / gib:.2f}GiB (base={r.baseline_device_used_bytes / gib:.2f}GiB, "
+      f"peak={r.vram_peak_bytes / gib:.2f}GiB, cap={(r.budget_bytes + r.permitted_overhead_bytes) / gib:.2f}GiB, "
+      f"samples={r.sample_count}@{r.poll_interval_s * 1000:.0f}ms) "
+      f"hwm(arena={r.allocator_peak.get('pk_arena_bytes', 0) / mib:.1f}MiB, "
+      f"fl={r.allocator_peak.get('pk_freelist_bytes', 0) / mib:.1f}MiB, "
+      f"cupy={r.allocator_peak.get('cupy_total_bytes', 0) / mib:.1f}MiB) "
+      f"after(arena={r.allocator_after.get('pk_arena_bytes', 0) / mib:.1f}MiB, "
+      f"fl={r.allocator_after.get('pk_freelist_bytes', 0) / mib:.1f}MiB, "
+      f"cupy={r.allocator_after.get('cupy_total_bytes', 0) / mib:.1f}MiB)"
     )
   return "\n".join(lines)
 
