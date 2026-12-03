@@ -831,6 +831,7 @@ def _generate_matrix_unit_kernel(
   max_shared_mem_bytes: int = 48 * 1024,
   mma_dtype: str = "float32",
   allow_blas: bool = True,
+  profile: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generate a hardware matrix-unit block-tiled kernel:
 
@@ -1591,6 +1592,7 @@ def _generate_matrix_unit_kernel(
     and b_unit
   ):
     from .dense_layout import matrix_layout
+    from .vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
 
     preparations, output = pure_ep
     layouts = [
@@ -1602,7 +1604,37 @@ def _generate_matrix_unit_kernel(
       )
     ]
     if all(layouts):
-      tiled_info["dense_gemm"] = ([bufs.index(v) for v in (a_unit[0], b_unit[0], output.buf)], layouts)
+      m_const = int(plan.shape[-2].value) if isinstance(plan.shape[-2], ir.Const) else None
+      n_const = int(plan.shape[-1].value) if isinstance(plan.shape[-1], ir.Const) else None
+      k_dim = plan.reduce.shape[0]
+      k_const = int(k_dim.value) if isinstance(k_dim, ir.Const) else None
+      batch_dims = plan.shape[:-2]
+      if not batch_dims:
+        batch_const: int | None = 1
+      elif all(isinstance(d, ir.Const) for d in batch_dims):
+        batch_const = 1
+        for d in batch_dims:
+          assert isinstance(d, ir.Const)
+          batch_const *= int(d.value)
+      else:
+        batch_const = None
+      decision = VendorLibRegistry.default().decide(
+        "cuda",
+        VendorCandidate(
+          kind=VendorOpKind.BATCHED_GEMM if batch_dims else VendorOpKind.GEMM,
+          dtype="float32",
+          m=m_const,
+          n=n_const,
+          k=k_const,
+          batch=batch_const,
+        ),
+        profile=profile,
+        enabled=allow_blas,
+      )
+      if decision.use_vendor:
+        tiled_info["dense_gemm"] = ([bufs.index(v) for v in (a_unit[0], b_unit[0], output.buf)], layouts)
+        tiled_info["gemm_epilogue"] = "none"
+        tiled_info["vendor_decision"] = decision
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),
@@ -2883,6 +2915,7 @@ def generate_tiled_gpu_kernel(
             max_shared_mem_bytes=max_smem,
             mma_dtype=mma_dtype,
             allow_blas=allow_blas,
+            profile=profile,
           )
           variants: list[dict] = [
             {
