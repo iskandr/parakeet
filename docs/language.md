@@ -1,15 +1,14 @@
-# Arrays, types & Python subset
+# Language and types
 
-Parakeet is a **data-parallel, array-oriented compiler** for a statically typed
-numerical subset of Python. Every runtime value in a compiled function is a
-typed scalar or an N-dimensional array (or a flat columnar representation such
-as a `RaggedArray`, `MaskedArray`, or lookup index). Python control flow,
-comprehensions, helper functions, and structural containers all lower onto
-coordinate-driven array operators during call-time specialization.
+Parakeet compiles a statically typed numerical subset of Python. Runtime values
+are typed scalars, N-dimensional arrays, or flat columnar structures such as
+`RaggedArray`, `MaskedArray`, and lookup indices. Python control flow,
+comprehensions, helper functions, and structural containers lower onto
+coordinate-indexed array operators during call-time specialization.
 
-Structural Python abstractions — tuples, fixed-key dicts, `@dataclass`es, plain
-classes, `par.nn.Module`, slices, and closures — have **no runtime object
-model**: they dissolve completely at compile time into plain arrays and scalars.
+Tuples, fixed-key dicts, `@dataclass`es, plain classes, `par.nn.Module`,
+slices, and closures have no runtime object model: they dissolve at compile
+time into arrays and scalars.
 
 ---
 

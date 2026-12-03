@@ -1,15 +1,24 @@
 # Compiler pipeline
 
-This page traces Parakeet's end-to-end compilation pipeline on `master` — from
-call-time specialization, direct staged elaboration (and autodiff) into
-coordinate-driven `Index*` IR, repeated-block outlining (`CallSub`), the opt-in
-5-op value-level SSA bridge (`parakeet/ssa/`), `AlgebraicGraph` rewrites and
-monoidal tiling, through loop lowering, VRAM budget streaming, and multi-target
-C, Apple Metal, and NVIDIA CUDA code generation.
+Parakeet compiles a specialized Python function in seven stages: call-time
+specialization, staged elaboration and autodiff, repeated-block outlining,
+algebraic normalization and fusion, tiling / out-of-core chunking /
+bufferization, target scheduling and lowering, and native code generation with
+late vendor-library matching.
+
+| Stage | Compiler term | What happens in Parakeet |
+|---|---|---|
+| **1** | **Call-Time Specialization** | Classifies dtypes, ranks, `LayoutKey`, scalar/struct schemas, and power-of-2 alignment buckets (`DimInfo`) |
+| **2** | **Front-End Elaboration & Autodiff** | Staged interpreter lowers Python / NumPy / `par.*` syntax directly into coordinate-driven `Index*` operators (and `grad`/`jvp`/`hvp` adjoints); dissolves Python structs |
+| **3** | **Repeated-Block Outlining** | Fingerprints homogeneous layers and outlines each equivalence class into [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) ($O(1)$ compile time in depth `L`) |
+| **4** | **Algebraic Normalization & Fusion** | Shared `AnalysisContext`, opt-in 5-op SSA bridge (`parakeet/ssa/`), `AlgebraicGraph` rewrites, GVE, contraction reassociation, and producer-consumer / sibling fusion |
+| **5** | **Tiling, Out-of-Core Chunking & Bufferization** | On-chip cache/SRAM tiling (`IndexTile`, `MonoidalTilePlan`, `SharedTilePlan`, `WavefrontBlocking`), live-VRAM out-of-core chunking (`memory_budget="auto"` via `cuMemGetInfo`), and alias-safe bufferization / arena planning |
+| **6** | **Target Scheduling & Lowering** | Attaches `OpSchedule` (CPU threads/SIMD, GPU grid/block/warp/Tensor-Core geometry), lowers to `ParLoop` / `ForRange`, verifies `verify_target_hull`, and plans CUDA Graph DAGs |
+| **7** | **Code Generation & Late Vendor-Library Matching** | Emits C99, Apple Metal (MSL), CUDA C++ / Direct PTX (`mma.sync`, `cp.async`), and late-matches eligible dense contractions to `cblas_?gemm` / `cublasLt` when compiled fusion does not win |
 
 <figure markdown="span">
-  ![Parakeet compiler visual abstract: today's shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture](assets/diag-compiler-overview.svg)
-  <figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code> (Stages 1–5), including the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>, default <code>False</code>), alongside the in-progress Wave 6 target architecture (<code>#253</code> / <code>#133</code>).</figcaption>
+  ![Parakeet compiler visual abstract: shipping pipeline from Python array syntax through direct staged elaboration, algebraic normalization and fusion, explicit tiling/out-of-core chunking/bufferization, to C/OpenMP, Metal, CUDA/PTX, and late vendor BLAS, plus the Wave 6 SSA target order](assets/diag-compiler-overview.svg)
+  <figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -143,7 +152,30 @@ individual passes via `config.skip_transforms`. When `config.verify` is enabled,
 | | `tiling` | `tiling.py` | Emit [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
 | | `schedule` | `schedule.py` | Attach target-specific `OpSchedule` metadata cleanly decoupled from operator semantics |
 
-## 6. Lowered IR & target-hull verification {#lowered-ir}
+## 6. Tiling, out-of-core chunking & bufferization {#tiling-chunking-bufferization}
+
+Space-time decomposition and memory planning happen across three coordinated levels:
+
+* **On-chip tiling (L1/L2 cache & GPU SRAM):** `monoid_tile.py`, `tile_scan.py`,
+  `pairwise_fold.py`, `wavefront_blocking.py`, and `tiling.py` emit
+  [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) plans so contractions,
+  rescaled-monoid reductions (FlashAttention, Cut Cross-Entropy, RBF), scans,
+  and stencils stay resident in cache or GPU shared memory without materializing
+  $O(N^2)$ intermediates.
+* **Out-of-core chunking / streaming (`memory_budget.py`):** estimates peak live
+  input + intermediate bytes via sweep-line liveness (`par.estimate_memory_footprint`).
+  With `config.memory_budget = "auto"` (default on CUDA), Parakeet queries live
+  free VRAM (`cuMemGetInfo`), uses a zero-overhead fast path when inputs fit
+  comfortably in VRAM, evicts idle cached arenas when pressure rises, and
+  automatically strip-mines algebraically streamable operations into bounded
+  chunks — re-checking live `cuMemGetInfo` between chunks to adapt to external
+  VRAM pressure.
+* **Bufferization & storage planning:** maps tensor values to concrete scoped
+  buffers (`Alloc` / `Load` / `Store` / `Release`) with liveness-based arena
+  packing on CUDA and copy-on-write alias guards (`bufferize_ssa_to_ir` in the
+  5-op SSA path).
+
+## 7. Lowered IR, target scheduling & target-hull verification {#lowered-ir}
 
 Lowering (`lowering.py`) turns all operator statements into scalar `ForRange`
 loops and one parallel loop construct, `ParLoop`, followed by
@@ -161,13 +193,8 @@ print(spec.ir)                  # lowered loop IR after all passes
 
 Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb)`.
 
-## 7. VRAM budget streaming, target codegen & optional vendor BLAS
+## 8. Target codegen & late vendor-library matching
 
-* **VRAM budget streaming (`memory_budget.py`):** estimates peak live input +
-  intermediate bytes via sweep-line analysis (`par.estimate_memory_footprint`).
-  When `config.vram_budget_bytes > 0` is exceeded, algebraically streamable
-  maps, associative reductions, and scans automatically execute in bounded
-  axis-0 chunks.
 * **Shared C-family scalar core (`backends/cfamily.py`):** CPU, Metal, and CUDA
   share identical scalar math helpers (NumPy floor div/mod, NaN-propagating
   min/max, counter-based RNG).

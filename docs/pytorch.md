@@ -1,19 +1,19 @@
-# PyTorch & autograd
+# PyTorch
 
-Parakeet compiles native PyTorch `torch.nn.Module` hierarchies and functional
-tensor code directly on CPU and CUDA — with **zero-copy CUDA pointer
-borrowing**, **PyTorch stream synchronization**, **compiled `torch.autograd`
-backward passes**, and **no hard dependency on PyTorch**.
+Parakeet's PyTorch adapter compiles `torch.nn.Module` trees and functional
+tensor code on CPU and CUDA. The execution backend is inferred from the input
+tensor's device: CPU tensors borrow NumPy buffers, CUDA tensors borrow device
+pointers directly on PyTorch's active stream, and reverse-mode gradients integrate
+with `torch.autograd`.
 
 ---
 
-## 1. Compiling a `torch.nn.Module` with `par.jit(model)`
+## Compiling a `torch.nn.Module`
 
-Pass any `torch.nn.Module` directly to `par.jit(model)`. Parakeet stages the
-module's real Python `forward()` method against its current parameters and
-buffers, compiles both forward and reverse-mode VJP, and wires the result into
-`torch.autograd` so standard PyTorch losses and optimizers (`AdamW`, `SGD`,
-gradient clipping, etc.) work unchanged:
+Pass a `torch.nn.Module` to `par.jit(model)`. Parakeet stages `forward()`
+against the module's parameters and buffers, compiles both the forward pass and
+its VJP, and connects the backward pass to `torch.autograd` so standard losses
+and optimizers (`AdamW`, `SGD`, gradient clipping) run unchanged:
 
 ```python
 import torch
@@ -35,30 +35,30 @@ class TransformerMLP(nn.Module):
     return x + scale * self.layers["down"](h)
 
 
-model = TransformerMLP(256, 1024).cuda()
-compiled = par.jit(model)
+model = TransformerMLP(256, 1024)
+compiled = par.jit(model)  # runs on CPU or CUDA based on model/x device
 opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
-x = torch.randn(32, 128, 256, device="cuda")
+x = torch.randn(32, 128, 256)
 loss = compiled(x, scale=0.5).square().mean()
-loss.backward()   # compiled Parakeet VJP populates model.parameters().grad
+loss.backward()            # compiled VJP populates model.parameters().grad
 opt.step()
 ```
 
-### Supported modules, containers & arguments
+### Supported modules, containers, and arguments
 
 | Category | Supported in `par.jit(model)` |
 |---|---|
-| **Standard layers** | `nn.Linear`, `nn.Embedding`, `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.Conv1d` (`groups=1`, `padding_mode="zeros"`), `nn.Conv2d` (`groups=1`, `padding_mode="zeros"`), `nn.ReLU`, `nn.GELU`, `nn.SiLU`, `nn.Tanh`, `nn.Sigmoid`, `nn.Dropout` (eval or deterministic `p=0`/`p=1`) |
-| **Containers** | `nn.Sequential`, `nn.ModuleList`, `nn.ModuleDict`, `nn.ParameterList`, `nn.ParameterDict`, arbitrary custom `nn.Module` subclasses |
-| **Tied weights** | Preserved accurately — if the same `nn.Parameter` appears multiple times (e.g. token embedding and LM head), autograd accumulates all adjoints into the original parameter |
-| **Arguments & kwargs** | Positional and keyword `torch.Tensor` inputs alongside static non-tensor args/kwargs (`None`, `bool`, `int`, `float`, `str`, or tuples of static values) |
-| **Repeated deep blocks** | Stacked homogeneous blocks (e.g. `L`-layer Transformers) automatically outline into shared `CallSub` sub-functions so IR size and compile time scale **$O(1)$ in depth `L`** |
-| **Debug fallback** | Pass `_backend="python"` to execute the original eager PyTorch module |
+| Standard layers | `nn.Linear`, `nn.Embedding`, `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.Conv1d` (`groups=1`, `padding_mode="zeros"`), `nn.Conv2d` (`groups=1`, `padding_mode="zeros"`), `nn.ReLU`, `nn.GELU`, `nn.SiLU`, `nn.Tanh`, `nn.Sigmoid`, `nn.Dropout` (eval or deterministic `p=0`/`p=1`) |
+| Containers | `nn.Sequential`, `nn.ModuleList`, `nn.ModuleDict`, `nn.ParameterList`, `nn.ParameterDict`, custom `nn.Module` subclasses |
+| Tied weights | If the same `nn.Parameter` appears multiple times (e.g. token embedding and LM head), autograd accumulates all adjoints into the original parameter |
+| Arguments & kwargs | Positional and keyword `torch.Tensor` inputs plus static non-tensor values (`None`, `bool`, `int`, `float`, `str`, or tuples of static values) |
+| Repeated blocks | Stacked homogeneous blocks outline into shared `CallSub` sub-functions so IR size and compile time scale $O(1)$ in depth `L` |
+| Debug fallback | Pass `_backend="python"` to run eager PyTorch |
 
-### Boundaries (fail loud)
+### Unsupported constructs
 
-Parakeet raises `UnsupportedError` at compile time for:
+`UnsupportedError` is raised at compile time for:
 
 * Forward/backward hooks (`register_forward_hook`, global hooks) or cyclic module graphs.
 * Instance-level `model.forward = ...` overrides.
@@ -68,7 +68,7 @@ Parakeet raises `UnsupportedError` at compile time for:
 
 ---
 
-## 2. Zero-copy CUDA pointer borrowing & streams
+## Zero-copy CUDA pointer borrowing and streams
 
 Parakeet exchanges tensors with PyTorch without copying data or synchronizing
 the host:

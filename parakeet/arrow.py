@@ -17,7 +17,7 @@ structures with zero copy whenever layouts match:
   wrapping a ``RaggedArray``).
 * ``StructArray`` (``+s``) / ``RecordBatch`` / ``Table`` / ``ArrowArrayStream``
   -> :class:`Table`, a compile-time record of named columns that dissolves into
-  flat array leaves during elaboration with zero sidecar IR.
+  flat array leaves during elaboration with no library-specific IR.
 """
 
 from __future__ import annotations
@@ -312,7 +312,7 @@ def unpack_validity_bitmap(bitmap_bytes: np.ndarray, length: int, offset: int = 
 
 
 # ---------------------------------------------------------------------------
-# Compile-time columnar types: MaskedArray & Table (zero sidecar IR!)
+# Compile-time columnar types: MaskedArray & Table (plain array leaves)
 # ---------------------------------------------------------------------------
 
 

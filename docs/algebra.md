@@ -1,12 +1,12 @@
-# Algebraic graph & optimization
+# Algebraic optimization
 
-This page explains how Parakeet infers mathematical properties **per
-specialization** (alongside types, ranks, shapes, and layouts), builds a unified
+Parakeet infers algebraic properties per specialization (alongside types, ranks,
+shapes, and layouts), builds an
 [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph)
-over its [operator IR](primitives.md), and applies structure-driven rewrites —
-accelerating attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF,
-IIR filters, and state-space models with the exact same general passes rather
-than hardcoded layer names.
+over the [operator IR](primitives.md), and applies structure-driven rewrites.
+Attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF, IIR filters,
+and state-space models are optimized by the same general passes rather than
+layer-name special cases.
 
 ---
 

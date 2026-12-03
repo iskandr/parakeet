@@ -206,15 +206,28 @@ print(spec.footprint.format())
 #   ...
 ```
 
-To enforce a hard working-set ceiling (on GPU or CPU), set
-`par.config.vram_budget_bytes` (or `PARAKEET_VRAM_BUDGET_BYTES`):
+On CUDA, **live out-of-core memory budgeting is enabled by default** via
+`par.config.memory_budget = "auto"` (`PARAKEET_MEMORY_BUDGET`):
+
+- Workloads that fit comfortably in VRAM take a **direct fast path** using
+  cached footprint estimation paired with a live `cuMemGetInfo` free-memory
+  check (preserving CUDA Graphs and cached device arenas without arena
+  eviction or chunking overhead).
+- When an operation's estimated working set exceeds 80% of live free VRAM
+  (`cuMemGetInfo`), Parakeet first evicts idle cached arenas, re-queries live
+  VRAM, and — if still oversized — automatically streams chunks while
+  re-checking `cuMemGetInfo` between chunks so external VRAM pressure
+  dynamically shrinks remaining chunks instead of OOMing mid-run.
+- Set `memory_budget="off"` (or `0`) to disable automatic streaming, or pass an
+  explicit ceiling such as `memory_budget="4GiB"` or `vram_budget_bytes=256 * 1024 * 1024`
+  (works on both GPU and CPU):
 
 ```python
-with par.options(backend="cuda", vram_budget_bytes=256 * 1024 * 1024):
+with par.options(backend="cuda", memory_budget="4GiB"):
   out = my_kernel(huge_x)
 ```
 
-When estimated peak bytes exceed `vram_budget_bytes`:
+When estimated peak bytes exceed the active memory budget:
 
 1. **Automatic algebraic chunked streaming:** using proven laws from
    `AlgebraicGraph` and `algebraic_properties`, Parakeet automatically

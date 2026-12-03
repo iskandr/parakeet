@@ -221,13 +221,16 @@ class HostEmitter(CFamilyEmitter):
       return None
     return f"#pragma omp simd reduction({sym}:{', '.join(a.name for a in accs)})"
 
+  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "mat_all_finite"})
+
   def rtcall(self, e: ir.RtCall) -> str:
     args = ", ".join(self.expr(a) for a in e.args)
     if e.name == "rng_key":
       return "pk_rng_key(rt)"
+    prefix = "parakeet_" if e.name in self._PARAKEET_RTCALLS else "pk_"
     if e.pure:
-      return f"pk_{e.name}({args})"
-    return f"pk_{e.name}(rt{', ' if args else ''}{args})"
+      return f"{prefix}{e.name}({args})"
+    return f"{prefix}{e.name}(rt{', ' if args else ''}{args})"
 
   # ---- declarations --------------------------------------------------------
 
@@ -533,10 +536,10 @@ class HostEmitter(CFamilyEmitter):
     launch = f"pk_parallel_for(rt, pk_body_{shared}, &c, {nchunks});"
     if s.single_thread_blas:
       launch = (
-        f"int pk_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
-        f"if (pk_st_blas) pk_blas_st_enter(rt); "
+        f"int parakeet_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
+        f"if (parakeet_st_blas) parakeet_blas_single_thread_enter(rt); "
         f"{launch} "
-        f"if (pk_st_blas) pk_blas_st_exit(rt);"
+        f"if (parakeet_st_blas) parakeet_blas_single_thread_exit(rt);"
       )
     sync = ""
     if self.device is not None and not self.nesting:

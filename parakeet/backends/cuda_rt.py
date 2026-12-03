@@ -110,6 +110,7 @@ typedef CUresult (*fn_cuLaunchKernel)(
     void** kernelParams, void** extra);
 typedef CUresult (*fn_cuMemAlloc)(CUdeviceptr* dptr, size_t bytesize);
 typedef CUresult (*fn_cuMemFree)(CUdeviceptr dptr);
+typedef CUresult (*fn_cuMemGetInfo)(size_t* free_bytes, size_t* total_bytes);
 typedef CUresult (*fn_cuMemsetD8Async)(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream);
 typedef CUresult (*fn_cuMemcpyHtoDAsync)(CUdeviceptr dstDevice, const void* srcHost, size_t ByteCount, CUstream hStream);
 typedef CUresult (*fn_cuMemcpyDtoH)(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount);
@@ -299,6 +300,7 @@ typedef struct {
   fn_cuLaunchKernel launch;
   fn_cuMemAlloc mem_alloc;
   fn_cuMemFree mem_free;
+  fn_cuMemGetInfo mem_get_info;
   fn_cuMemsetD8Async memset_async;
   fn_cuMemcpyHtoDAsync htod_async;
   fn_cuMemcpyDtoH dtoh;
@@ -1740,6 +1742,8 @@ PK_EXPORT int32_t pk_cu_init(void) {
   if (!g_drv.mem_alloc) g_drv.mem_alloc = (fn_cuMemAlloc)dlsym(lib, "cuMemAlloc");
   g_drv.mem_free = (fn_cuMemFree)dlsym(lib, "cuMemFree_v2");
   if (!g_drv.mem_free) g_drv.mem_free = (fn_cuMemFree)dlsym(lib, "cuMemFree");
+  g_drv.mem_get_info = (fn_cuMemGetInfo)dlsym(lib, "cuMemGetInfo_v2");
+  if (!g_drv.mem_get_info) g_drv.mem_get_info = (fn_cuMemGetInfo)dlsym(lib, "cuMemGetInfo");
   g_drv.memset_async = (fn_cuMemsetD8Async)dlsym(lib, "cuMemsetD8Async");
   g_drv.htod_async = (fn_cuMemcpyHtoDAsync)dlsym(lib, "cuMemcpyHtoDAsync_v2");
   if (!g_drv.htod_async) g_drv.htod_async = (fn_cuMemcpyHtoDAsync)dlsym(lib, "cuMemcpyHtoDAsync");
@@ -1790,6 +1794,7 @@ PK_EXPORT int32_t pk_cu_init_custom(
   g_drv.launch = (fn_cuLaunchKernel)launch;
   g_drv.mem_alloc = (fn_cuMemAlloc)mem_alloc;
   g_drv.mem_free = (fn_cuMemFree)mem_free;
+  g_drv.mem_get_info = NULL;
   g_drv.memset_async = (fn_cuMemsetD8Async)memset_async;
   g_drv.htod_async = (fn_cuMemcpyHtoDAsync)htod_async;
   g_drv.dtoh = (fn_cuMemcpyDtoH)dtoh;
@@ -2842,6 +2847,16 @@ PK_EXPORT int32_t pk_cu_set_func_max_smem(void* cu_fn, int32_t smem_bytes) {
   /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8 */
   return (int32_t)g_drv.func_set_attr((CUfunction)cu_fn, 8, (int)smem_bytes);
 }
+
+PK_EXPORT int32_t parakeet_cu_mem_info(uint64_t* free_out, uint64_t* total_out) {
+  if (!g_drv.ready || !g_drv.mem_get_info) return 0;
+  size_t free_b = 0, total_b = 0;
+  CUresult rc = g_drv.mem_get_info(&free_b, &total_b);
+  if (rc != 0 || total_b == 0) return 0;
+  if (free_out) *free_out = (uint64_t)free_b;
+  if (total_out) *total_out = (uint64_t)total_b;
+  return 1;
+}
 """
 
 
@@ -3037,6 +3052,8 @@ class NativeCudaRuntime:
     lib.pk_cu_unload_module.argtypes = [ctypes.c_void_p]
     lib.pk_cu_set_func_max_smem.restype = ctypes.c_int32
     lib.pk_cu_set_func_max_smem.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.parakeet_cu_mem_info.restype = ctypes.c_int32
+    lib.parakeet_cu_mem_info.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
     self.lib = lib
     self.dispatch_address = ctypes.cast(lib.pk_cu_dispatch, ctypes.c_void_p).value or 0
 
@@ -3046,6 +3063,14 @@ class NativeCudaRuntime:
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
     """Release idle cached GPU arenas, Split-K workspaces, and freelist blocks."""
     return int(self.lib.pk_cu_release_cached(1 if allow_active else 0))
+
+  def mem_info(self) -> tuple[int, int] | None:
+    """Query live ``(free_bytes, total_bytes)`` via ``cuMemGetInfo``, or None."""
+    free_b = ctypes.c_uint64(0)
+    total_b = ctypes.c_uint64(0)
+    if self.lib.parakeet_cu_mem_info(ctypes.byref(free_b), ctypes.byref(total_b)) != 1:
+      return None
+    return int(free_b.value), int(total_b.value)
 
   def pool_stats(self) -> dict[str, int]:
     """Return lightweight byte counters for the current host thread's native CUDA pool."""

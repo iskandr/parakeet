@@ -35,7 +35,7 @@ diagnostics retain their names, and most 0.x programs run after standard Python
 
 ## Removed in 1.43+: `par.dsl.program` and StableHLO export
 
-The optional `ArrayProgram` / StableHLO sidecar (`parakeet/array_program.py`)
+The optional `ArrayProgram` / StableHLO module (`parakeet/array_program.py`)
 has been removed so the compiler stays focused on one native `@par.jit`
 pipeline. All core `par.*` and `par.dsl.*` data-parallel operators (`map`,
 `reduce`, `imap`, `ireduce`, `fold`, `scan`, `parfor`, `allpairs`, `filter`,

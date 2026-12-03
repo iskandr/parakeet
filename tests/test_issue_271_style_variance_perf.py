@@ -486,9 +486,9 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
     if isinstance(e, ir.RtCall)
   ]
   assert rt_names.count("gemm_acc") == 2
-  assert "pk_blas_st_enter" in spec.source
-  assert "pk_blas_st_exit" in spec.source
-  assert "pk_mat_all_finite" in spec.source
+  assert "parakeet_blas_single_thread_enter" in spec.source
+  assert "parakeet_blas_single_thread_exit" in spec.source
+  assert "parakeet_mat_all_finite" in spec.source
 
   # 2. Odd/tail shapes + non-zero offset views + finite vs -inf fill accuracy
   for shape in ((1, 1, 7, 16), (2, 3, 129, 32), (2, 2, 260, 48)):

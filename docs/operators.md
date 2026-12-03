@@ -1,12 +1,10 @@
 # Data-parallel operators
 
-This page covers the complete set of user-facing data-parallel operators on the
-top-level `parakeet` module and shows how every one of them elaborates directly
-onto Parakeet's [5-op value-level SSA core](primitives.md) (`Map`, `Reduce`,
-`Recur`, `Expand`, `Scatter`) and their bufferized `Index*` lowering. Every
-operator works **both** inside `@par.jit` (fusing seamlessly with NumPy and
-Python code) **and** directly from ordinary Python (compiling callable arguments
-on demand).
+The top-level `parakeet` module provides explicit data-parallel operators that
+elaborate onto the same coordinate-indexed operators (`Map`, `Reduce`, `Recur`,
+`Expand`, `Scatter` and their bufferized `Index*` form) as NumPy expressions
+and comprehensions. Each operator works inside `@par.jit` and directly from
+ordinary Python (compiling callable arguments on demand).
 
 ## Complete operator set & IR mapping
 

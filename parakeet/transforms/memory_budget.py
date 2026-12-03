@@ -27,6 +27,11 @@ from ..syntax import ir
 _stream_state = threading.local()
 
 
+def is_streaming_active() -> bool:
+  """Return True while an out-of-core chunked streaming call is active on this thread."""
+  return bool(getattr(_stream_state, "active", False))
+
+
 @dataclass(frozen=True)
 class BufferFootprint:
   name: str
@@ -43,6 +48,12 @@ class FootprintReport:
   peak_temp_bytes: int
   buffers: tuple[BufferFootprint, ...]
   unknown_allocs: tuple[str, ...] = ()
+  resident_input_bytes: int = 0
+
+  @property
+  def additional_peak_bytes(self) -> int:
+    """Peak additional device bytes required beyond already-resident CUDA inputs."""
+    return max(0, self.peak_bytes - self.resident_input_bytes)
 
   def top_buffers(self, k: int = 5) -> tuple[BufferFootprint, ...]:
     return tuple(sorted(self.buffers, key=lambda b: -b.nbytes)[:k])
@@ -303,6 +314,240 @@ def _collect_buf_uids_in_results(results: list) -> set[int]:
   return uids
 
 
+def _is_bool_unit_inc(val: ir.Expr, target_uid: int) -> bool:
+  """Return True if ``val`` is ``target + Cast(Bool -> int)`` or ``target + Const(1)``."""
+  if not isinstance(val, ir.Prim) or val.op != "add" or len(val.args) != 2:
+    return False
+  a, b = val.args
+  if isinstance(a, ir.Var) and a.uid == target_uid:
+    inc = b
+  elif isinstance(b, ir.Var) and b.uid == target_uid:
+    inc = a
+  else:
+    return False
+  if (
+    isinstance(inc, ir.Const) and isinstance(inc.value, (int, np.integer, bool, np.bool_)) and int(inc.value) in (0, 1)
+  ):
+    return True
+  if isinstance(inc, ir.Cast):
+    src_t = getattr(inc.arg, "type", None)
+    if getattr(getattr(src_t, "strong", src_t), "kind", "") == "b":
+      return True
+  return False
+
+
+def _find_bool_counter_uids(loop: ir.ForRange, init_zero_uids: set[int]) -> set[int]:
+  """Return scalar UIDs initialized to 0 that increment by at most 1 per outer iteration.
+
+  Any assignment to a candidate UID inside a nested looping construct (ForRange, While,
+  ParLoop, Index* op) or CallSub conservatively disqualifies that UID.
+  """
+  if not init_zero_uids:
+    return set()
+  bad: set[int] = set()
+
+  def _disqualify_nested(stmts: list[ir.Stmt]) -> None:
+    for sub in ir.walk_stmts(stmts):
+      if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType):
+        if sub.var.uid in init_zero_uids:
+          bad.add(sub.var.uid)
+      elif isinstance(sub, ir.CallSub):
+        for out_v in sub.outs:
+          if not isinstance(out_v.type, BufType) and out_v.uid in init_zero_uids:
+            bad.add(out_v.uid)
+
+  def _max_incs(stmts: list[ir.Stmt]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for st in stmts:
+      if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+        uid = st.var.uid
+        if uid in init_zero_uids:
+          if _is_bool_unit_inc(st.value, uid):
+            counts[uid] = counts.get(uid, 0) + 1
+          else:
+            bad.add(uid)
+      elif isinstance(st, ir.If):
+        c_then = _max_incs(st.then)
+        c_else = _max_incs(st.orelse)
+        for uid in c_then.keys() | c_else.keys():
+          counts[uid] = counts.get(uid, 0) + max(c_then.get(uid, 0), c_else.get(uid, 0))
+      elif isinstance(st, ir.CallSub):
+        for out_v in st.outs:
+          if not isinstance(out_v.type, BufType) and out_v.uid in init_zero_uids:
+            bad.add(out_v.uid)
+      elif isinstance(
+        st,
+        (
+          ir.ForRange,
+          ir.While,
+          ir.ParLoop,
+          ir.IndexMap,
+          ir.IndexReduce,
+          ir.IndexScan,
+          ir.IndexFilter,
+          ir.IndexExpand,
+          ir.IndexScatter,
+          ir.IndexTile,
+          ir.IndexWavefront,
+        ),
+      ):
+        _disqualify_nested([st])
+    return counts
+
+  max_per_iter = _max_incs(loop.body)
+  return {uid for uid, cnt in max_per_iter.items() if uid not in bad and cnt == 1}
+
+
+def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple[int, int, int] | None:
+  """Detect parallel ``IndexFilter`` count pass: ``ParLoop(total=n)`` storing per-chunk
+  0/1 survivor counts into ``starts[chunk]`` -> proves ``sum(starts) <= max(n, 0)``.
+
+  Validates the reaching definition at the exact ``Store`` site and rejects any extra
+  stores or nested control flow.
+  """
+  if not isinstance(s.nchunks, ir.Var):
+    return None
+  tot_val = _eval_int_expr(s.total, env)
+  if tot_val is None:
+    return None
+  zero_uids: set[int] = set()
+  bounded_counts: set[int] = set()
+  proven_store_buf: int | None = None
+  for st in s.body:
+    if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+      uid = st.var.uid
+      bounded_counts.discard(uid)
+      if isinstance(st.value, ir.Const) and isinstance(st.value.value, (int, np.integer)) and int(st.value.value) == 0:
+        zero_uids.add(uid)
+      else:
+        zero_uids.discard(uid)
+    elif isinstance(st, ir.ForRange):
+      written_in_loop = {
+        sub.var.uid
+        for sub in ir.walk_stmts(st.body)
+        if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType)
+      }
+      if any(isinstance(sub, ir.Store) for sub in ir.walk_stmts(st.body)):
+        return None
+      if (
+        isinstance(st.start, ir.Var)
+        and st.start.uid == s.start.uid
+        and isinstance(st.stop, ir.Var)
+        and st.stop.uid == s.stop.uid
+        and isinstance(st.step, ir.Const)
+        and int(st.step.value) == 1
+      ):
+        newly_bounded = _find_bool_counter_uids(st, zero_uids)
+        bounded_counts -= written_in_loop
+        bounded_counts |= newly_bounded
+      else:
+        bounded_counts -= written_in_loop
+      zero_uids -= written_in_loop
+    elif isinstance(st, ir.Store):
+      # Must be the single store in the ParLoop body, and its value must be proven
+      # at THIS exact reaching-definition point (not merely by the end of the loop).
+      if proven_store_buf is not None:
+        return None
+      if (
+        isinstance(st.buf, ir.Var)
+        and isinstance(st.index, ir.Var)
+        and st.index.uid == s.chunk.uid
+        and isinstance(st.value, ir.Var)
+        and st.value.uid in bounded_counts
+      ):
+        proven_store_buf = st.buf.uid
+      else:
+        return None
+    elif isinstance(st, (ir.Comment, ir.Check, ir.ReleaseScope)):
+      continue
+    else:
+      return None
+  if proven_store_buf is None:
+    return None
+  return proven_store_buf, s.nchunks.uid, max(tot_val, 0)
+
+
+def _prove_prefix_sum_loop_upper(
+  loop: ir.ForRange, pre_env: dict[int, int], buf_sum_upper: dict[int, tuple[int, int]]
+) -> dict[int, int]:
+  """Detect ``ForRange(c, 0, nchunks, 1)`` summing a ``buf_sum_upper`` count buffer into ``running``.
+
+  Tracks reaching definitions sequentially through ``loop.body`` so intervening
+  reassignments (e.g. ``t = 1024`` between ``t = counts[c]`` and ``running += t``) or
+  stores that modify the read element before loading conservatively invalidate the proof.
+  """
+  if not buf_sum_upper or not (isinstance(loop.step, ir.Const) and int(loop.step.value) == 1):
+    return {}
+  st_v = _eval_int_expr(loop.start, pre_env)
+  if st_v != 0 or not isinstance(loop.stop, ir.Var):
+    return {}
+  stop_uid = loop.stop.uid
+  loaded_from: dict[int, int] = {}
+  written_bufs: set[int] = set()
+  bad_bufs: set[int] = set()
+  acc_buf: dict[int, int] = {}
+  bad_acc: set[int] = set()
+  for st in loop.body:
+    if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+      uid = st.var.uid
+      if (
+        isinstance(st.value, ir.Load)
+        and isinstance(st.value.buf, ir.Var)
+        and isinstance(st.value.index, ir.Var)
+        and st.value.index.uid == loop.var.uid
+        and st.value.buf.uid in buf_sum_upper
+        and st.value.buf.uid not in written_bufs
+        and st.value.buf.uid not in bad_bufs
+      ):
+        loaded_from[uid] = st.value.buf.uid
+        bad_acc.add(uid)
+        acc_buf.pop(uid, None)
+      else:
+        matched_buf: int | None = None
+        e = st.value
+        if (
+          uid not in bad_acc
+          and uid not in acc_buf
+          and pre_env.get(uid) == 0
+          and isinstance(e, ir.Prim)
+          and e.op == "add"
+          and len(e.args) == 2
+        ):
+          a, b = e.args
+          if isinstance(a, ir.Var) and a.uid == uid and isinstance(b, ir.Var) and b.uid in loaded_from:
+            matched_buf = loaded_from[b.uid]
+          elif isinstance(b, ir.Var) and b.uid == uid and isinstance(a, ir.Var) and a.uid in loaded_from:
+            matched_buf = loaded_from[a.uid]
+        if matched_buf is not None and matched_buf not in bad_bufs:
+          acc_buf[uid] = matched_buf
+        else:
+          bad_acc.add(uid)
+          acc_buf.pop(uid, None)
+        # Reassignment kills any previous load provenance on `uid`
+        loaded_from.pop(uid, None)
+    elif isinstance(st, ir.Store) and isinstance(st.buf, ir.Var):
+      b_uid = st.buf.uid
+      if b_uid in buf_sum_upper:
+        if isinstance(st.index, ir.Var) and st.index.uid == loop.var.uid:
+          # In-place exclusive prefix-sum write-back (`starts[c] = running`) is valid only
+          # after `starts[c]` has already been read in this iteration.
+          written_bufs.add(b_uid)
+        else:
+          bad_bufs.add(b_uid)
+    elif isinstance(st, (ir.Comment, ir.Check, ir.ReleaseScope)):
+      continue
+    else:
+      return {}
+  out: dict[int, int] = {}
+  for uid, b_uid in acc_buf.items():
+    if uid in bad_acc or b_uid in bad_bufs:
+      continue
+    nc_uid, max_tot = buf_sum_upper[b_uid]
+    if nc_uid == stop_uid:
+      out[uid] = max_tot
+  return out
+
+
 def _analyze_body_footprint(
   body: list[ir.Stmt],
   results: list,
@@ -326,6 +571,7 @@ def _analyze_body_footprint(
   sub_local_bufs: list[BufferFootprint] = []
   unknown_allocs: list[str] = []
   c_upper: dict[int, int] = {} if chunk_upper is None else chunk_upper
+  buf_sum_upper: dict[int, tuple[int, int]] = {}
   aliases: dict[int, set[int]] = {} if buf_aliases is None else buf_aliases
   synth = [-1] if synth_counter is None else synth_counter
 
@@ -360,6 +606,20 @@ def _analyze_body_footprint(
       if stmt_idx > last_use.get(t_uid, -1):
         last_use[t_uid] = stmt_idx
 
+  def _invalidate_buf_sum(uid: int) -> None:
+    if not buf_sum_upper:
+      return
+    buf_sum_upper.pop(uid, None)
+    for t_uid in _resolve_alloc_targets(uid):
+      buf_sum_upper.pop(t_uid, None)
+
+  def _invalidate_nc_sum(scalar_uid: int) -> None:
+    if not buf_sum_upper:
+      return
+    stale = [b for b, (nc_u, _) in buf_sum_upper.items() if nc_u == scalar_uid]
+    for b in stale:
+      buf_sum_upper.pop(b, None)
+
   def _append_non_escaped_bufs(
     bufs: list[BufferFootprint], suppressed: Counter[tuple[str, int]], stmt_idx: int
   ) -> None:
@@ -376,6 +636,7 @@ def _analyze_body_footprint(
   for st_idx, s in enumerate(body):
     taken_branch: list[ir.Stmt] | None = None
     if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
+      _invalidate_nc_sum(s.var.uid)
       v = _eval_int_expr(s.value, env)
       if v is not None:
         env[s.var.uid] = v
@@ -394,18 +655,26 @@ def _analyze_body_footprint(
           else:
             c_upper.pop(s.var.uid, None)
         else:
-          c_upper.pop(s.var.uid, None)
+          ub_val = _eval_alloc_count_upper_bound(s.value, env, c_upper)
+          if ub_val is not None:
+            c_upper[s.var.uid] = ub_val
+          else:
+            c_upper.pop(s.var.uid, None)
     elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
       # Mark read of RHS buffer(s) before updating alias target of LHS
       for x in ir.walk_expr(s.value):
         if isinstance(x, ir.Var) and isinstance(x.type, BufType):
           _mark_buf_use(x.uid, st_idx)
       targets = _eval_buf_expr_targets(s.value, env, aliases)
+      _invalidate_buf_sum(s.var.uid)
+      for t_uid in targets:
+        _invalidate_buf_sum(t_uid)
       if targets and targets != {s.var.uid}:
         aliases[s.var.uid] = targets
       else:
         aliases.pop(s.var.uid, None)
     elif isinstance(s, ir.Alloc) and not s.stack:
+      _invalidate_buf_sum(s.var.uid)
       cnt = _eval_alloc_count_upper_bound(s.count, env, c_upper)
       bname = f"{prefix}{s.var.name}"
       if cnt is None:
@@ -418,6 +687,7 @@ def _analyze_body_footprint(
       released_uids.discard(s.var.uid)
       aliases.pop(s.var.uid, None)
     elif isinstance(s, ir.Release):
+      _invalidate_buf_sum(s.var.uid)
       tgts = _resolve_alloc_targets(s.var.uid)
       for t_uid in tgts:
         last_use[t_uid] = max(last_use.get(t_uid, -1), st_idx)
@@ -426,6 +696,7 @@ def _analyze_body_footprint(
       elif len(tgts) == 1:
         released_uids.add(next(iter(tgts)))
     elif isinstance(s, ir.If):
+      buf_sum_upper.clear()
       cond_val = _eval_int_expr(s.cond, env)
       if cond_val is not None:
         branch = s.then if cond_val else s.orelse
@@ -612,10 +883,35 @@ def _analyze_body_footprint(
           _append_non_escaped_bufs(t_bufs, suppressed_t, st_idx)
         else:
           _append_non_escaped_bufs(e_bufs, suppressed_e, st_idx)
+    elif isinstance(s, ir.ParLoop):
+      filt_info = _prove_parloop_filter_count_buf(s, env)
+      if filt_info is not None:
+        buf_uid, nc_uid, max_tot = filt_info
+        is_aliased = buf_uid in aliases or any(buf_uid in tgts for tgts in aliases.values())
+        if not is_aliased:
+          buf_sum_upper[buf_uid] = (nc_uid, max_tot)
+        else:
+          _invalidate_buf_sum(buf_uid)
+      else:
+        for sub_s in ir.walk_stmts(s.body):
+          if isinstance(sub_s, ir.Store) and isinstance(sub_s.buf, ir.Var):
+            _invalidate_buf_sum(sub_s.buf.uid)
+          elif isinstance(sub_s, ir.CallSub):
+            buf_sum_upper.clear()
     elif isinstance(s, (ir.ForRange, ir.While)):
+      pre_loop_env = dict(env)
       loop_env = dict(env)
       loop_cu = dict(c_upper)
+      for_derived_upper: dict[int, int] = {}
       if isinstance(s, ir.ForRange):
+        if isinstance(s.step, ir.Const) and int(s.step.value) == 1:
+          st_v = _eval_int_expr(s.start, pre_loop_env)
+          sp_v = _eval_int_expr(s.stop, pre_loop_env)
+          if st_v is not None and sp_v is not None:
+            zero_uids = {uid for uid, val in pre_loop_env.items() if val == 0}
+            for cnt_uid in _find_bool_counter_uids(s, zero_uids):
+              for_derived_upper[cnt_uid] = max(sp_v - st_v, 0)
+        for_derived_upper.update(_prove_prefix_sum_loop_upper(s, pre_loop_env, buf_sum_upper))
         loop_env.pop(s.var.uid, None)
         loop_cu.pop(s.var.uid, None)
       for sub_s in ir.walk_stmts(s.body):
@@ -624,13 +920,19 @@ def _analyze_body_footprint(
           loop_cu.pop(sub_s.var.uid, None)
           env.pop(sub_s.var.uid, None)
           c_upper.pop(sub_s.var.uid, None)
+          _invalidate_nc_sum(sub_s.var.uid)
         elif isinstance(sub_s, ir.CallSub):
+          buf_sum_upper.clear()
           for out_v in sub_s.outs:
             if not isinstance(out_v.type, BufType):
               loop_env.pop(out_v.uid, None)
               loop_cu.pop(out_v.uid, None)
               env.pop(out_v.uid, None)
               c_upper.pop(out_v.uid, None)
+              _invalidate_nc_sum(out_v.uid)
+        elif isinstance(sub_s, ir.Store) and isinstance(sub_s.buf, ir.Var):
+          _invalidate_buf_sum(sub_s.buf.uid)
+      c_upper.update(for_derived_upper)
       lp_aliases = {k: set(v) for k, v in aliases.items()}
       lp_peak, lp_bufs, _, _, lp_unk, lp_live_allocs = _analyze_body_footprint(
         s.body,
@@ -682,6 +984,7 @@ def _analyze_body_footprint(
         extra_events.append((st_idx + 1, -extra_transient))
       _append_non_escaped_bufs(lp_bufs, suppressed_lp, st_idx)
     elif isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(subfunctions):
+      buf_sum_upper.clear()
       sub = subfunctions[s.sub_idx]
       sub_env: dict[int, int] = dict(sub.dim_samples)
       param_buf_arg_targets: dict[int, set[int]] = {}
@@ -741,6 +1044,10 @@ def _analyze_body_footprint(
       for sb in sub_bufs:
         if sb.name not in sub_out_names and sb.nbytes > 0:
           sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
+    elif isinstance(s, ir.Store) and isinstance(s.buf, ir.Var):
+      _invalidate_buf_sum(s.buf.uid)
+    elif not isinstance(s, (ir.Comment, ir.Check, ir.ReleaseScope, ir.Incref)):
+      buf_sum_upper.clear()
 
     # Record buffer reads/writes/releases to bound live intervals (skip untaken known-If branch)
     if isinstance(s, ir.If) and taken_branch is not None:
@@ -822,6 +1129,18 @@ def _analyze_body_footprint(
   return peak_temp, [*temp_bufs, *sub_local_bufs], out_sizes_res, out_vals_res, unknown_allocs, live_allocs
 
 
+def _is_resident_cuda_leaf(lv: Any) -> bool:
+  """Return True if ``lv`` is already resident in CUDA VRAM (already reflected in cuMemGetInfo free)."""
+  if getattr(lv, "__parakeet_device_array__", False):
+    return getattr(lv, "device", None) == "cuda" and bool(getattr(lv, "on_device", False))
+  if getattr(lv, "__parakeet_cuda_buffer__", False):
+    return True
+  if getattr(lv, "__cuda_array_interface__", None) is not None:
+    return True
+  dev = getattr(lv, "device", None)
+  return getattr(dev, "type", None) == "cuda"
+
+
 def estimate_peak_footprint(
   fn: ir.Function, leaves: list | None = None, *, max_device_chunks: int | None = None
 ) -> FootprintReport:
@@ -832,6 +1151,7 @@ def estimate_peak_footprint(
   """
   env: dict[int, int] = dict(fn.dim_samples)
   input_bufs: list[BufferFootprint] = []
+  resident_input_total = 0
   n_stmts = max(len(fn.body), 1)
 
   # Bind parameter shapes & compute input bytes
@@ -844,6 +1164,8 @@ def estimate_peak_footprint(
         for v, dim in zip(p.shape, shape):
           env[v.uid] = int(dim)
         nbytes = int(np.prod(shape, dtype=np.int64)) * elt_bytes if shape else elt_bytes
+        if _is_resident_cuda_leaf(lv):
+          resident_input_total += max(nbytes, 0)
       else:
         dims = [env.get(v.uid) for v in p.shape]
         if all(d is not None for d in dims):
@@ -869,6 +1191,7 @@ def estimate_peak_footprint(
     peak_temp_bytes=peak_temp,
     buffers=tuple([*input_bufs, *temp_bufs]),
     unknown_allocs=tuple(unknown_allocs),
+    resident_input_bytes=resident_input_total,
   )
 
 
@@ -2715,42 +3038,209 @@ def _maybe_release_cuda_arenas(backend_name: str) -> None:
     release_cached_cuda_arenas()
 
 
-def run_with_vram_budget(jfn, args: tuple, backend_name: str):
-  """Execute ``jfn(*args)`` honoring ``config.vram_budget_bytes``.
+def auto_footprint_cache_key(args: tuple) -> tuple | None:
+  """Build a sound cache key capturing all array shapes/dtypes, residency, and scalar extents.
 
-  - Fits within budget: executes directly with zero chunking overhead.
+  Returns ``None`` if any argument is an unguarded container (list, dict, dataclass, etc.)
+  whose inner dimensions could vary across calls.
+  """
+  parts: list[Any] = []
+  for a in args:
+    if isinstance(a, np.ndarray):
+      parts.append(("arr", a.shape, a.dtype))
+    elif _is_resident_cuda_leaf(a):
+      parts.append(("dev_cuda", getattr(a, "shape", ()), getattr(a, "dtype", None)))
+    elif getattr(a, "__parakeet_device_array__", False):
+      parts.append(("dev_staged", getattr(a, "device", None), getattr(a, "shape", ()), getattr(a, "dtype", None)))
+    elif isinstance(a, (bool, np.bool_)):
+      parts.append(("bool", bool(a)))
+    elif isinstance(a, (int, np.integer)):
+      parts.append(("int", int(a)))
+    elif isinstance(a, (float, np.floating)):
+      parts.append(("float", type(a)))
+    else:
+      return None
+  return tuple(parts)
+
+
+def _record_auto_peak(spec, args: tuple, peak_bytes: int) -> None:
+  cache_key = auto_footprint_cache_key(args)
+  if cache_key is None:
+    return
+  cache = getattr(spec, "_auto_peak_cache", None)
+  if cache is None:
+    cache = {}
+    spec._auto_peak_cache = cache
+  if len(cache) >= 64:
+    cache.clear()
+  cache[cache_key] = peak_bytes
+
+
+def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None:
+  """Return ``(budget_bytes, free_bytes, total_bytes)`` from live ``cuMemGetInfo``, or None."""
+  from ..backends.cuda import query_cuda_mem_info
+
+  info = query_cuda_mem_info()
+  if info is None:
+    return None
+  free_b, total_b = info
+  if total_b <= 0:
+    return None
+  return max(1, int(free_b * safety_ratio)), free_b, total_b
+
+
+def _bind_kwargs_to_positional(fn, args: tuple, kwargs: dict) -> tuple | None:
+  """Bind ``(args, kwargs)`` to positional ``args`` if all parameters are positional-bindable."""
+  if not kwargs:
+    return args
+  import inspect
+
+  try:
+    bound = inspect.signature(fn).bind(*args, **kwargs)
+    bound.apply_defaults()
+  except (TypeError, ValueError):
+    return None
+  if bound.kwargs:
+    return None
+  return tuple(bound.args)
+
+
+def run_with_vram_budget(
+  jfn,
+  args: tuple,
+  backend_name: str,
+  *,
+  kwargs: dict | None = None,
+  budget_override: int | None = None,
+  auto_mode: bool = False,
+  mem_info: tuple[int, int] | None = None,
+):
+  """Execute ``jfn(*args, **kwargs)`` honoring ``config.memory_budget`` / ``config.vram_budget_bytes``.
+
+  - Fits within budget: executes directly with zero chunking overhead (and zero
+    arena eviction in ``auto_mode`` so CUDA Graphs and warm arenas stay hot).
   - Exceeds budget & algebraically streamable (pointwise axis-0 map, associative
     single/multi-output reduction or batch accumulation along axis 0 or non-0 reduction
     axis, or associative 1D/ND prefix scan): automatically streams chunks keeping peak
-    working set within budget.
+    working set within budget, re-checking live ``cuMemGetInfo`` between chunks in
+    ``auto_mode`` to adapt to external VRAM pressure.
   - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
   """
+  call_kwargs = dict(kwargs) if kwargs else {}
   if getattr(_stream_state, "active", False):
-    return _run_chunk_direct(jfn, args, backend_name)
+    if not call_kwargs:
+      return _run_chunk_direct(jfn, args, backend_name)
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+    res = spec._run(leaves)
+    for original, converted in fixups:
+      if original.flags.writeable:
+        np.copyto(original, converted, casting="unsafe")
+    return res
 
-  # Evict any idle CUDA arenas/freelist blocks left over from earlier functions before budgeting.
-  _maybe_release_cuda_arenas(backend_name)
-
-  budget = int(config.vram_budget_bytes)
-  spec, leaves, fixups = jfn._prepare(args, {}, backend_name)
-  max_dev_chunks = _spec_max_device_chunks(spec)
-  report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
-  if report.unknown_allocs:
-    raise _budget_error(
-      jfn.fn.__name__,
-      report,
-      budget,
-      f"cannot prove memory within budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
-    )
-  if report.peak_bytes <= budget:
-    try:
+  free_vram = 0
+  total_vram = 0
+  if auto_mode:
+    info = mem_info if mem_info is not None else None
+    if info is None:
+      live = _live_cuda_budget()
+      if live is None:
+        spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      budget, free_vram, total_vram = live
+    else:
+      free_vram, total_vram = info
+      if total_vram <= 0:
+        spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      budget = max(1, int(free_vram * 0.80))
+  else:
+    # Explicit strict budget: evict any idle CUDA arenas/freelist blocks before budgeting.
+    _maybe_release_cuda_arenas(backend_name)
+    if budget_override is not None:
+      budget = int(budget_override)
+    elif config.vram_budget_bytes > 0:
+      budget = int(config.vram_budget_bytes)
+    elif isinstance(config.memory_budget, int) and config.memory_budget > 0:
+      budget = int(config.memory_budget)
+    else:
+      spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
           np.copyto(original, converted, casting="unsafe")
       return res
-    finally:
-      _maybe_release_cuda_arenas(backend_name)
+
+  spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+  max_dev_chunks = _spec_max_device_chunks(spec)
+  report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
+
+  if auto_mode:
+    if report.unknown_allocs:
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        f"cannot prove memory within live VRAM budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
+      )
+    needed_bytes = report.additional_peak_bytes
+    if needed_bytes <= budget:
+      if not call_kwargs:
+        _record_auto_peak(spec, args, needed_bytes)
+      res = spec._run(leaves)
+      for original, converted in fixups:
+        if original.flags.writeable:
+          np.copyto(original, converted, casting="unsafe")
+      return res
+    # Exceeds current free VRAM: first evict idle arenas & re-query cuMemGetInfo!
+    _maybe_release_cuda_arenas(backend_name)
+    live2 = _live_cuda_budget()
+    if live2 is not None:
+      budget, free_vram, total_vram = live2
+      if needed_bytes <= budget:
+        if not call_kwargs:
+          _record_auto_peak(spec, args, needed_bytes)
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+  else:
+    if report.unknown_allocs:
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        f"cannot prove memory within budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
+      )
+    if report.peak_bytes <= budget:
+      try:
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      finally:
+        _maybe_release_cuda_arenas(backend_name)
+
+  # Bind keyword arguments into positional args before chunk-streaming admission.
+  if call_kwargs:
+    bound_args = _bind_kwargs_to_positional(jfn.fn, args, call_kwargs)
+    if bound_args is None:
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        "keyword-only or variadic keyword arguments cannot be chunk-streamed",
+      )
+    args = bound_args
 
   # Only pure ndarray/scalar positional calls are auto-streamed
   if not all(isinstance(a, (np.ndarray, int, float, bool, np.generic)) for a in args):
@@ -2830,11 +3320,30 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
 
   mode, axis, extent, slice_mask, chunk_sz, plan = chosen
 
+  def _adapt_chunk_sz(cur_chunk_sz: int, cur_budget: int) -> tuple[int, int]:
+    if not auto_mode:
+      return cur_chunk_sz, cur_budget
+    live = _live_cuda_budget()
+    if live is None:
+      return cur_chunk_sz, cur_budget
+    live_budget = live[0]
+    if live_budget < cur_budget:
+      new_sz = _choose_chunk_size(
+        spec.function, args, slice_mask, axis, extent, live_budget, report.peak_bytes, max_device_chunks=max_dev_chunks
+      )
+      if new_sz is None:
+        raise _budget_error(
+          jfn.fn.__name__, report, live_budget, "live free VRAM dropped below 1-row minimum during streaming"
+        )
+      return min(cur_chunk_sz, new_sz), live_budget
+    return cur_chunk_sz, cur_budget
+
   try:
     if mode == "map":
       out_arr = None
       out_tuple: list[np.ndarray] | None = None
-      for start in range(0, extent, chunk_sz):
+      start = 0
+      while start < extent:
         stop = min(start + chunk_sz, extent)
         part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
         if isinstance(part, tuple):
@@ -2852,13 +3361,17 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
           del part_np
         del part
         _maybe_release_cuda_arenas(backend_name)
+        start = stop
+        if start < extent:
+          chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
       return tuple(out_tuple) if out_tuple is not None else out_arr
 
     if mode == "reduce":
       assert isinstance(plan, _ReduceStreamPlan)
       acc_leaves: list[Any] | None = None
       template = None
-      for start in range(0, extent, chunk_sz):
+      start = 0
+      while start < extent:
         stop = min(start + chunk_sz, extent)
         part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
         p_leaves = [_materialize_host_leaf(x) for x in _flatten_runtime_result(part)]
@@ -2878,6 +3391,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
                 acc_leaves[ri] = mv
         del p_leaves, part
         _maybe_release_cuda_arenas(backend_name)
+        start = stop
+        if start < extent:
+          chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
       assert acc_leaves is not None
       return _unflatten_runtime_result(template, acc_leaves)
 
@@ -2886,7 +3402,8 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
     out_leaves: list[np.ndarray] | None = None
     carry: Any = None
     template = None
-    for start in range(0, extent, chunk_sz):
+    start = 0
+    while start < extent:
       stop = min(start + chunk_sz, extent)
       part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
       p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
@@ -2906,6 +3423,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       carry = ordered_parts[0][sl_last] if plan.arity == 1 else tuple(op_arr[sl_last] for op_arr in ordered_parts)
       del ordered_parts, p_leaves, part
       _maybe_release_cuda_arenas(backend_name)
+      start = stop
+      if start < extent:
+        chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
     assert out_leaves is not None
     return _unflatten_runtime_result(template, out_leaves)
   finally:

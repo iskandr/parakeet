@@ -30,6 +30,45 @@ def _env_int(name: str, default: int) -> int:
     return default
 
 
+_SIZE_SUFFIXES = (
+  ("gib", 1024**3),
+  ("gb", 1000**3),
+  ("mib", 1024**2),
+  ("mb", 1000**2),
+  ("kib", 1024),
+  ("kb", 1000),
+  ("g", 1024**3),
+  ("m", 1024**2),
+  ("k", 1024),
+  ("b", 1),
+)
+
+
+def parse_memory_budget(val: str | int | None) -> str | int:
+  """Parse ``config.memory_budget`` into ``"auto"``, ``0`` (off), or positive bytes."""
+  if val is None or val is False:
+    return 0
+  if isinstance(val, int) and not isinstance(val, bool):
+    if val < 0:
+      raise ValueError(f"memory_budget must be non-negative, got {val}")
+    return int(val)
+  s = str(val).strip().lower()
+  if s in ("", "0", "off", "none", "false", "unbounded"):
+    return 0
+  if s == "auto":
+    return "auto"
+  for suffix, mult in _SIZE_SUFFIXES:
+    if s.endswith(suffix):
+      num = float(s[: -len(suffix)].strip())
+      if num < 0:
+        raise ValueError(f"memory_budget must be non-negative, got {val!r}")
+      return int(num * mult)
+  num_i = int(s)
+  if num_i < 0:
+    raise ValueError(f"memory_budget must be non-negative, got {val!r}")
+  return num_i
+
+
 def default_tile_bytes() -> int:
   """Half of the per-core L2 cache, within sane limits (256 KiB if unknown)."""
   l2 = 0
@@ -69,10 +108,16 @@ class Config:
   tiling: bool = field(default_factory=lambda: _env_bool("PARAKEET_TILING", True))
   #: Bytes of operand data one tile may span (default: half of a core's L2 cache).
   tile_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_TILE_BYTES", 0) or default_tile_bytes())
-  #: Optional device/working-set memory budget in bytes (0 = unbounded). When positive,
-  #: Parakeet automatically streams algebraically streamable maps, associative reductions,
-  #: and associative scans in chunks fitting within the budget, and raises a diagnostic
-  #: MemoryError for unstreamable working sets that exceed it.
+  #: Automatic or explicit device memory budget for out-of-core chunked streaming.
+  #: ``"auto"`` (default) pairs cached footprint estimation with a live CUDA
+  #: ``cuMemGetInfo`` free-VRAM check, keeping CUDA Graphs and cached arenas hot
+  #: when workloads fit and automatically streaming oversized operations in chunks.
+  #: Pass ``"off"`` / ``0`` to disable, or an integer / size string (e.g. ``"4GiB"``).
+  memory_budget: str | int = field(
+    default_factory=lambda: parse_memory_budget(os.environ.get("PARAKEET_MEMORY_BUDGET", "auto"))
+  )
+  #: Legacy explicit device/working-set memory budget in bytes (0 = defer to
+  #: ``memory_budget``). When positive, overrides ``memory_budget`` on any backend.
   vram_budget_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_VRAM_BUDGET_BYTES", 0))
   #: Names of middle-end passes to leave out (see ``parakeet.transforms.pipeline.names()``).
   skip_transforms: tuple = field(
@@ -152,6 +197,8 @@ class Config:
       value = (value,) if isinstance(value, str) else tuple(value)
     if name == "tile_bytes":
       value = max(1024, int(value))
+    if name == "memory_budget":
+      value = parse_memory_budget(value)
     object.__setattr__(self, name, value)
     object.__setattr__(self, "_gen", self.__dict__.get("_gen", 0) + 1)
 

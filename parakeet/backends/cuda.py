@@ -1778,8 +1778,16 @@ class CudaDevice(DeviceBase):
   def _last_call_key(self) -> int:
     return getattr(self._state, "last_call_key", 0)
 
+  @staticmethod
+  def _is_budget_mode() -> bool:
+    from ..transforms.memory_budget import is_streaming_active
+
+    mb = config.memory_budget
+    has_explicit_budget = config.vram_budget_bytes > 0 or (isinstance(mb, int) and mb > 0)
+    return has_explicit_budget or is_streaming_active()
+
   def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
-    budget_mode = config.vram_budget_bytes > 0
+    budget_mode = self._is_budget_mode()
     if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
       plans = [k.device for k in spec.module.kernels if k.device is not None]
       if any(p.compiled is None and (budget_mode or "gemm_storage" in p.extra.get("tiled", {})) for p in plans):
@@ -2250,6 +2258,80 @@ def cuda_allocator_stats() -> dict[str, int]:
       "cupy_total_bytes": 0,
     }
   return dev.allocator_stats()
+
+
+_cuda_mem_info_override = None
+_cached_total_vram: int | None = None
+
+
+def override_cuda_mem_info(fn):
+  """Context manager overriding ``query_cuda_mem_info()`` for deterministic tests."""
+  import contextlib
+
+  @contextlib.contextmanager
+  def _ctx():
+    global _cuda_mem_info_override, _cached_total_vram
+    prev_fn, prev_total = _cuda_mem_info_override, _cached_total_vram
+    _cuda_mem_info_override = fn
+    _cached_total_vram = None
+    try:
+      yield
+    finally:
+      _cuda_mem_info_override = prev_fn
+      _cached_total_vram = prev_total
+
+  return _ctx()
+
+
+def query_cuda_mem_info() -> tuple[int, int] | None:
+  """Return live ``(free_bytes, total_bytes)`` for the active CUDA device, or None."""
+  global _cached_total_vram
+  if _cuda_mem_info_override is not None:
+    res = _cuda_mem_info_override()
+    if res is not None:
+      _cached_total_vram = int(res[1])
+    return res
+  dev = CudaDevice._instance
+  if dev is not None:
+    if dev.simulated:
+      return None
+    if dev._native is not None:
+      info = dev._native.mem_info()
+      if info is not None:
+        _cached_total_vram = info[1]
+        return info
+    cp = getattr(dev.driver, "cp", None)
+    if cp is not None:
+      try:
+        free_b, total_b = cp.cuda.runtime.memGetInfo()
+        if total_b > 0:
+          _cached_total_vram = int(total_b)
+          return int(free_b), int(total_b)
+      except Exception:  # noqa: BLE001
+        pass
+    return None
+  # Before CudaDevice is instantiated (e.g. cold call with oversized host arrays):
+  # query CuPy directly if real CUDA is enabled (skip in simulator mode).
+  if os.environ.get("PARAKEET_CUDA_SIMULATE", "").strip().lower() in ("1", "true", "yes", "on"):
+    return None
+  try:
+    import cupy as cp  # type: ignore[import-not-found]
+
+    free_b, total_b = cp.cuda.runtime.memGetInfo()
+    if total_b > 0:
+      _cached_total_vram = int(total_b)
+      return int(free_b), int(total_b)
+  except Exception:  # noqa: BLE001
+    pass
+  return None
+
+
+def cached_cuda_total_vram() -> int | None:
+  """Return cached total CUDA VRAM in bytes (0 syscalls on warm calls), or None."""
+  if _cuda_mem_info_override is not None:
+    res = _cuda_mem_info_override()
+    return None if res is None else int(res[1])
+  return _cached_total_vram
 
 
 _ = ctype_of
