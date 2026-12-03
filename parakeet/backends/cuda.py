@@ -610,7 +610,7 @@ class CudaPlanner(DevicePlanner):
       if wr_plan is not None:
         return wr_plan
     if loop.shared_tile is not None:
-      allow_blas = bool(config.blas)
+      allow_blas = bool(config.blas and config.vendor_libs)
       tiled_plan = generate_tiled_gpu_kernel(
         loop, free, "cuda", em, PRELUDE, profile=self.profile, allow_blas=allow_blas
       )
@@ -619,7 +619,10 @@ class CudaPlanner(DevicePlanner):
           from .dense_layout import attach_low_precision_gemm
 
           attach_low_precision_gemm(
-            tiled_plan, tensor_cores=bool(self.profile and self.profile.tensor_cores), blas=allow_blas
+            tiled_plan,
+            tensor_cores=bool(self.profile and self.profile.tensor_cores),
+            blas=allow_blas,
+            profile=self.profile,
           )
         return tiled_plan
     defined = defined_vars(loop.body, into_parloops=True)

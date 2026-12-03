@@ -128,6 +128,9 @@ class Config:
   #: Call the BLAS that NumPy uses for float matrix products (CPU backends).
   #: Off: every product is Parakeet's own generated, tiled loop nest.
   blas: bool = field(default_factory=lambda: _env_bool("PARAKEET_BLAS", True))
+  #: Enable per-backend late vendor-library matching & cost-model dispatch
+  #: (cuBLASLt on CUDA, OpenBLAS/Accelerate/MKL on CPU, MPS on Metal).
+  vendor_libs: bool = field(default_factory=lambda: _env_bool("PARAKEET_VENDOR_LIBS", True))
   #: Worker threads for multi-core backends (default: all cores).
   num_threads: int = field(default_factory=lambda: _env_int("PARAKEET_NUM_THREADS", os.cpu_count() or 1))
   #: Minimum number of cheap loop iterations per chunk before threads are used.

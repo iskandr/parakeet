@@ -551,7 +551,7 @@ class Backend:
       self.parallel,
       self.device_kind,
       config.cuda_compiler if self.device_kind == "cuda" else None,
-      bool(config.blas) if self.device_kind == "cuda" else None,
+      bool(config.blas and config.vendor_libs) if self.device_kind == "cuda" else None,
     )
 
   def header(self) -> list[int]:
@@ -867,7 +867,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       fusion=config.fusion if self.fusion is None else self.fusion,
       tiling=config.tiling if self.tiling is None else self.tiling,
       tile_bytes=config.tile_bytes,
-      blas=config.blas,
+      blas=bool(config.blas and config.vendor_libs),
       skip=tuple(sorted(config.skip_transforms)),
       shape_specialization=config.shape_specialization,
       fast_math=config.fast_math,

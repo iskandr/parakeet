@@ -1255,12 +1255,43 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
   return True
 
 
+def _vendor_const_int(expr: Expr) -> int | None:
+  return int(expr.value) if isinstance(expr, Const) and isinstance(expr.value, int) else None
+
+
+def _vendor_const_batch(dims: tuple[Expr, ...]) -> int | None:
+  if not dims:
+    return 1
+  prod = 1
+  for d in dims:
+    v = _vendor_const_int(d)
+    if v is None:
+      return None
+    prod *= v
+  return prod
+
+
 def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
   """Lower a CPU ``monoid_lse`` :class:`~parakeet.syntax.ir.IndexTile` into bounded-memory
   chunked ``@gemm`` calls (``BM x BN`` scratch tile) paired with parallel SIMD online
   log-sum-exp updates and O(1) target gather."""
   plan = s.monoidal_tile
   if plan is None or plan.kind != "monoid_lse" or "_cpu_blas" not in plan.aux_exprs:
+    return False
+  from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
+
+  decision = VendorLibRegistry.default().decide(
+    "cpu",
+    VendorCandidate(
+      kind=VendorOpKind.GEMM,
+      dtype=plan.elt.name,
+      m=_vendor_const_int(plan.m_dim),
+      n=_vendor_const_int(plan.n_dim),
+      k=_vendor_const_int(plan.k_dim),
+      in_parallel_region=False,
+    ),
+  )
+  if not decision.use_vendor:
     return False
   aux = plan.aux_exprs
   elt = plan.elt
@@ -1494,9 +1525,21 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   plan = s.monoidal_tile
   if plan is None or plan.kind != "flash_monoid" or "_cpu_blas" not in plan.aux_exprs:
     return False
-  from ..backends import blas as _blas
+  from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
 
-  if not (_blas.available() and _blas.supports_parallel_single_thread()):
+  decision = VendorLibRegistry.default().decide(
+    "cpu",
+    VendorCandidate(
+      kind=VendorOpKind.BATCHED_GEMM if plan.batch_shape else VendorOpKind.GEMM,
+      dtype=plan.elt.name,
+      m=_vendor_const_int(plan.m_dim),
+      n=_vendor_const_int(plan.n_dim),
+      k=_vendor_const_int(plan.k_dim),
+      batch=_vendor_const_batch(plan.batch_shape),
+      in_parallel_region=True,
+    ),
+  )
+  if not decision.use_vendor:
     return False
   from .analysis import IndexFacts, TileInterval, tile_predicate_guards
 
@@ -2253,11 +2296,12 @@ class _BlasCtx:
   binfo: object  # BufferInfo
   facts: object  # IndexFacts
   in_parallel: bool = False
+  profile: object | None = None
 
   def parallel_child(self) -> _BlasCtx:
     if self.in_parallel:
       return self
-    return _BlasCtx(self.enabled, self.binfo, self.facts, in_parallel=True)
+    return _BlasCtx(self.enabled, self.binfo, self.facts, in_parallel=True, profile=self.profile)
 
 
 @dataclass(slots=True)
@@ -2291,6 +2335,10 @@ class _GemmSpec:
 def _cpu_blas_enabled(fn: ir.Function | None, target, blas: bool | None) -> bool:
   if target is not None and target.is_gpu:
     return False
+  from ..config import config
+
+  if not config.vendor_libs:
+    return False
   if blas is not None:
     if not blas:
       return False
@@ -2300,8 +2348,6 @@ def _cpu_blas_enabled(fn: ir.Function | None, target, blas: bool | None) -> bool
       if not fn_blas:
         return False
     else:
-      from ..config import config
-
       if not config.blas:
         return False
   from ..backends import blas as _blas
@@ -2610,6 +2656,35 @@ def _match_gemm_from_parts(
           c_ok = af.same_expr(c_strides[-1], ONE) and (af.same_expr(m_dim, ONE) or af.same_expr(c_strides[-2], n_dim))
           if c_ok and (not batch_shape or af.same_expr(st.index, iadd(c_base, row_major_index(out_index, out_shape)))):
             pure_out = (st.buf, c_base, c_strides[:-2])
+
+  from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
+
+  if rank == 1:
+    vendor_kind = VendorOpKind.GEMV
+  elif batch_shape:
+    vendor_kind = VendorOpKind.BATCHED_GEMM
+  elif a_load.buf.uid == b_load.buf.uid and ta != tb and sf.same_expr(m_dim, n_dim):
+    vendor_kind = VendorOpKind.SYRK
+  else:
+    vendor_kind = VendorOpKind.GEMM
+  decision = VendorLibRegistry.default().decide(
+    "cpu",
+    VendorCandidate(
+      kind=vendor_kind,
+      dtype=elt.name,
+      m=_vendor_const_int(m_dim),
+      n=_vendor_const_int(n_dim),
+      k=_vendor_const_int(k_dim),
+      batch=_vendor_const_batch(batch_shape),
+      trans_a=bool(ta),
+      trans_b=bool(tb),
+      in_parallel_region=blas_ctx.in_parallel,
+    ),
+    profile=blas_ctx.profile,  # type: ignore[arg-type]
+    enabled=blas_ctx.enabled,
+  )
+  if not decision.use_vendor:
+    return None
 
   return _GemmSpec(
     out_shape=out_shape,
@@ -3702,7 +3777,7 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
   if _cpu_blas_enabled(fn, target, blas):
     from .analysis import BufferInfo, IndexFacts
 
-    blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn))
+    blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn), profile=target)
   fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
     sink_gpu_scalar_loads(fn, target)
