@@ -42,6 +42,10 @@ MAX_TILED_DIMS = 8
 MAX_ERR_SLOTS = 256
 MAX_VARIANTS = 6
 
+CU_STREAM_NON_BLOCKING = 0x1
+CU_EVENT_DISABLE_TIMING = 0x2
+CU_MEMHOSTALLOC_PORTABLE = 0x1
+
 CUDA_RT_SOURCE = r"""
 #include <stdint.h>
 #include <stddef.h>
@@ -72,6 +76,7 @@ typedef int CUresult;
 typedef uint64_t CUdeviceptr;
 typedef void* CUfunction;
 typedef void* CUstream;
+typedef void* CUevent;
 typedef void* CUcontext;
 typedef void* CUmodule;
 typedef void* CUgraph;
@@ -143,6 +148,19 @@ typedef CUresult (*fn_cuGraphExecKernelNodeSetParams)(
     CUgraphExec hGraphExec, CUgraphNode hNode, const PK_CUDA_KERNEL_NODE_PARAMS* nodeParams);
 typedef CUresult (*fn_cuGraphExecMemsetNodeSetParams)(
     CUgraphExec hGraphExec, CUgraphNode hNode, const PK_CUDA_MEMSET_NODE_PARAMS* memsetParams, CUcontext ctx);
+
+/* Two-stream overlap Driver API function pointers */
+typedef CUresult (*parakeet_fn_cuStreamCreate)(CUstream* phStream, unsigned int flags);
+typedef CUresult (*parakeet_fn_cuStreamDestroy)(CUstream hStream);
+typedef CUresult (*parakeet_fn_cuEventCreate)(CUevent* phEvent, unsigned int flags);
+typedef CUresult (*parakeet_fn_cuEventDestroy)(CUevent hEvent);
+typedef CUresult (*parakeet_fn_cuEventRecord)(CUevent hEvent, CUstream hStream);
+typedef CUresult (*parakeet_fn_cuEventSynchronize)(CUevent hEvent);
+typedef CUresult (*parakeet_fn_cuStreamWaitEvent)(CUstream hStream, CUevent hEvent, unsigned int flags);
+typedef CUresult (*parakeet_fn_cuMemcpyDtoHAsync)(
+    void* dstHost, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream);
+typedef CUresult (*parakeet_fn_cuMemHostAlloc)(void** pp, size_t bytesize, unsigned int flags);
+typedef CUresult (*parakeet_fn_cuMemFreeHost)(void* p);
 
 typedef int32_t (*pk_py_fallback_fn)(int32_t kernel, void* ctx, int64_t total, int64_t nchunks);
 
@@ -324,6 +342,18 @@ typedef struct {
   fn_cuGraphExecKernelNodeSetParams graph_set_kernel_params;
   fn_cuGraphExecMemsetNodeSetParams graph_set_memset_params;
   int32_t has_graphs;
+  /* Two-stream overlap API (optional) */
+  parakeet_fn_cuStreamCreate stream_create;
+  parakeet_fn_cuStreamDestroy stream_destroy;
+  parakeet_fn_cuEventCreate event_create;
+  parakeet_fn_cuEventDestroy event_destroy;
+  parakeet_fn_cuEventRecord event_record;
+  parakeet_fn_cuEventSynchronize event_sync;
+  parakeet_fn_cuStreamWaitEvent stream_wait_event;
+  parakeet_fn_cuMemcpyDtoHAsync dtoh_async;
+  parakeet_fn_cuMemHostAlloc host_alloc;
+  parakeet_fn_cuMemFreeHost host_free;
+  int32_t has_overlap;
   pk_py_fallback_fn default_fallback;
   int32_t ready;
 } pk_cu_drv;
@@ -361,6 +391,7 @@ typedef struct {
   int32_t py_cache_nonempty;
   int32_t sm_count;
   CUstream stream;
+  CUstream compute_stream;
   pk_py_fallback_fn py_fallback;
   const pk_cu_kdesc* descs;
   int32_t n_kernels;
@@ -418,6 +449,11 @@ static pthread_key_t pool_key;
 static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
 static int pool_key_ok;
 static uint64_t pool_generation;
+
+static inline CUstream parakeet_active_stream(const pk_cu_rt* rt) {
+  if (!rt) return NULL;
+  return rt->compute_stream ? rt->compute_stream : rt->stream;
+}
 
 static inline uint32_t pk_hash_u64(uint64_t x) {
   x ^= x >> 33;
@@ -582,6 +618,18 @@ static void pk_pool_key_init(void) {
   pool_key_ok = pthread_key_create(&pool_key, pk_pool_destroy) == 0;
 }
 
+static inline void parakeet_pool_sync_streams(pk_pool* pool) {
+  if (!g_drv.stream_sync) return;
+  CUstream pstream = pool ? pool->stream : NULL;
+  CUstream active = t_rt.compute_stream;
+  if (active) {
+    g_drv.stream_sync(active);
+    if (pstream != active) g_drv.stream_sync(pstream);
+  } else {
+    g_drv.stream_sync(pstream);
+  }
+}
+
 static pk_pool* pk_pool_bind(CUcontext ctx, CUstream stream) {
   pthread_once(&pool_once, pk_pool_key_init);
   if (!pool_key_ok) return NULL;
@@ -592,7 +640,10 @@ static pk_pool* pk_pool_bind(CUcontext ctx, CUstream stream) {
     free(next);
     return NULL;
   }
-  if (old) pk_pool_destroy(old);
+  if (old) {
+    parakeet_pool_sync_streams(old);
+    pk_pool_destroy(old);
+  }
   if (next) {
     next->ctx = ctx;
     next->stream = stream;
@@ -617,7 +668,7 @@ static int64_t pk_pool_drain_buckets(pk_pool* pool) {
     }
   }
   if (!any) return 0;
-  if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+  parakeet_pool_sync_streams(pool);
   int64_t freed = 0;
   for (int b = 0; b < PK_NUM_BUCKETS; ++b) {
     int64_t bcap = pk_bucket_cap(b);
@@ -644,7 +695,7 @@ static int64_t pk_pool_release_arena_and_ws(pk_pool* pool, int include_sk_ws) {
   if (!pool) return 0;
   int64_t freed = 0;
   if (pool->arena_dptr || (include_sk_ws && pool->sk_ws_dptr)) {
-    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    parakeet_pool_sync_streams(pool);
     pk_pool_invalidate_graphs(pool);
   }
   if (pool->arena_dptr) {
@@ -721,7 +772,10 @@ static CUdeviceptr pk_pool_alloc(pk_cu_rt* rt, int64_t nbytes, int64_t* out_cap)
 static void pk_pool_free(pk_pool* pool, CUdeviceptr dptr, int64_t cap) {
   if (!dptr) return;
   if (cap < 0) {
-    if (pool && g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    if (pool && g_drv.stream_sync) {
+      CUstream s = (t_rt.active && t_rt.compute_stream) ? t_rt.compute_stream : pool->stream;
+      g_drv.stream_sync(s);
+    }
     g_drv.mem_free(dptr);
     return;
   }
@@ -780,7 +834,7 @@ static int pk_pool_ensure_arena(pk_pool* pool, int64_t need_bytes) {
   if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
     pk_pool_drain_buckets(pool);
     if (pool->arena_dptr) {
-      if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+      parakeet_pool_sync_streams(pool);
       g_drv.mem_free(pool->arena_dptr);
       pool->arena_dptr = 0;
       pool->arena_cap = 0;
@@ -792,7 +846,7 @@ static int pk_pool_ensure_arena(pk_pool* pool, int64_t need_bytes) {
     }
   }
   if (pool->arena_dptr) {
-    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    parakeet_pool_sync_streams(pool);
     g_drv.mem_free(pool->arena_dptr);
     pk_pool_invalidate_graphs(pool);
   }
@@ -809,7 +863,7 @@ static int pk_pool_ensure_sk_ws(pk_pool* pool, int64_t need_bytes) {
   if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
     pk_pool_drain_buckets(pool);
     if (pool->sk_ws_dptr) {
-      if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+      parakeet_pool_sync_streams(pool);
       g_drv.mem_free(pool->sk_ws_dptr);
       pool->sk_ws_dptr = 0;
       pool->sk_ws_cap = 0;
@@ -818,7 +872,7 @@ static int pk_pool_ensure_sk_ws(pk_pool* pool, int64_t need_bytes) {
     if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) return 0;
   }
   if (pool->sk_ws_dptr) {
-    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    parakeet_pool_sync_streams(pool);
     g_drv.mem_free(pool->sk_ws_dptr);
     pk_pool_invalidate_graphs(pool);
   }
@@ -1061,7 +1115,7 @@ static void pk_arena_pack_plan(pk_pool* pool, pk_arena_plan* p, int32_t max_op, 
 }
 
 static inline void pk_sync_and_dtoh(pk_cu_rt* rt, void* dst, CUdeviceptr src, size_t nbytes) {
-  if (g_drv.stream_sync) g_drv.stream_sync(rt->stream);
+  if (g_drv.stream_sync) g_drv.stream_sync(parakeet_active_stream(rt));
   g_drv.dtoh(dst, src, nbytes);
 }
 
@@ -1127,10 +1181,11 @@ static int pk_tbl_dptr_overlaps_live(pk_cu_rt* rt, CUdeviceptr dptr, int64_t nby
 static void pk_cu_replay_nodes_eager(pk_cu_rt* rt, pk_gseg* seg, int32_t n_prefix) {
   if (!seg || n_prefix <= 0) return;
   if (n_prefix > seg->n_nodes) n_prefix = seg->n_nodes;
+  CUstream s = parakeet_active_stream(rt);
   for (int32_t i = 0; i < n_prefix; ++i) {
     pk_gnode* gn = &seg->nodes[i];
     if (gn->kind == 1) {
-      g_drv.memset_async(gn->last_memset_dst, 0, gn->last_memset_bytes, rt->stream);
+      g_drv.memset_async(gn->last_memset_dst, 0, gn->last_memset_bytes, s);
       continue;
     }
     if (gn->kernel_idx < 0) {
@@ -1139,7 +1194,7 @@ static void pk_cu_replay_nodes_eager(pk_cu_rt* rt, pk_gseg* seg, int32_t n_prefi
       int64_t r_numel = gn->last_total;
       int64_t r_sk = gn->last_csize;
       void* rargs[4] = { &r0, &r1, &r_numel, &r_sk };
-      g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, 0u, rt->stream, rargs, NULL);
+      g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, 0u, s, rargs, NULL);
       continue;
     }
     if (!rt->descs || gn->kernel_idx >= rt->n_kernels) continue;
@@ -1165,7 +1220,7 @@ static void pk_cu_replay_nodes_eager(pk_cu_rt* rt, pk_gseg* seg, int32_t n_prefi
       dptrs[b] = gn->last_dptrs[b];
       kargs[pos++] = &dptrs[b];
     }
-    g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, gn->shared_mem_bytes, rt->stream, kargs, NULL);
+    g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, gn->shared_mem_bytes, s, kargs, NULL);
   }
 }
 
@@ -1229,7 +1284,7 @@ static int pk_cu_submit_pending_graph(pk_cu_rt* rt) {
       pk_cu_abort_graph(rt);
       return -1;
     }
-    rc = g_drv.graph_launch(seg->exec, rt->stream);
+    rc = g_drv.graph_launch(seg->exec, parakeet_active_stream(rt));
     if (rc != 0) {
       pk_cu_abort_graph(rt);
       return -1;
@@ -1247,7 +1302,7 @@ static int pk_cu_submit_pending_graph(pk_cu_rt* rt) {
       pk_cu_abort_graph(rt);
       return -1;
     }
-    CUresult rc = g_drv.graph_launch(seg->exec, rt->stream);
+    CUresult rc = g_drv.graph_launch(seg->exec, parakeet_active_stream(rt));
     if (rc != 0) {
       pk_cu_abort_graph(rt);
       return -1;
@@ -1433,12 +1488,13 @@ static int64_t pk_cu_compute_graph_deps(
 }
 
 static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) {
+  CUstream active_stream = parakeet_active_stream(rt);
   if (rt->gmode == 0 || !rt->gplan) {
-    return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+    return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
   if (rt->cur_seg_idx >= PK_MAX_SEGS) {
     pk_cu_abort_graph(rt);
-    return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+    return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
   pk_gseg* seg = &rt->gplan->segs[rt->cur_seg_idx];
   PK_CUDA_MEMSET_NODE_PARAMS mp;
@@ -1457,7 +1513,7 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
       seg->dag_parallel_nodes = 0;
       if (g_drv.graph_create(&seg->graph, 0) != 0) {
         pk_cu_abort_graph(rt);
-        return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+        return g_drv.memset_async(dst, 0, nbytes, active_stream);
       }
     }
     CUdeviceptr mdptr[1] = { dst };
@@ -1473,7 +1529,7 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
       if (deps != stack_deps) free(deps);
       if (dep_idx != stack_idx) free(dep_idx);
       pk_cu_abort_graph(rt);
-      return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+      return g_drv.memset_async(dst, 0, nbytes, active_stream);
     }
     CUgraphNode node = NULL;
     CUresult rc = g_drv.graph_add_memset(&node, seg->graph, n_deps ? deps : NULL, (size_t)n_deps, &mp, ctx);
@@ -1481,7 +1537,7 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
       if (deps != stack_deps) free(deps);
       if (dep_idx != stack_idx) free(dep_idx);
       pk_cu_abort_graph(rt);
-      return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+      return g_drv.memset_async(dst, 0, nbytes, active_stream);
     }
     int32_t cur_idx = seg->n_nodes;
     pk_gnode* gn = pk_gseg_push_node(seg);
@@ -1489,7 +1545,7 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
       if (deps != stack_deps) free(deps);
       if (dep_idx != stack_idx) free(dep_idx);
       pk_cu_abort_graph(rt);
-      return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+      return g_drv.memset_async(dst, 0, nbytes, active_stream);
     }
     gn->node = node;
     gn->kind = 1;
@@ -1512,25 +1568,25 @@ static CUresult pk_cu_emit_memset(pk_cu_rt* rt, CUdeviceptr dst, size_t nbytes) 
   /* Replay mode */
   if (rt->cur_seg_idx >= rt->gplan->n_segs || rt->cur_node_idx >= seg->n_nodes) {
     pk_cu_abort_graph(rt);
-    return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+    return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
   pk_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 1) {
     pk_cu_abort_graph(rt);
-    return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+    return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
   CUdeviceptr mdptr_r[1] = { dst };
   int64_t msize_r[1] = { (int64_t)nbytes };
   uint8_t mwr_r[1] = { 1 };
   if (pk_cu_replay_has_new_conflict(seg, rt->cur_node_idx, mdptr_r, msize_r, mwr_r, 1, 0, 0)) {
     pk_cu_abort_graph(rt);
-    return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+    return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
   if (gn->last_memset_dst != dst || gn->last_memset_bytes != nbytes) {
     CUresult rc = g_drv.graph_set_memset_params(seg->exec, gn->node, &mp, ctx);
     if (rc != 0) {
       pk_cu_abort_graph_at(rt, __LINE__, (int32_t)rc);
-      return g_drv.memset_async(dst, 0, nbytes, rt->stream);
+      return g_drv.memset_async(dst, 0, nbytes, active_stream);
     }
     gn->last_memset_dst = dst;
     gn->last_memset_bytes = nbytes;
@@ -1549,12 +1605,13 @@ static CUresult pk_cu_emit_kernel(
     CUdeviceptr flag_ptr, CUdeviceptr info_ptr, int has_errors,
     const uint8_t* scalar_buf, int32_t scalar_nbytes,
     const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs) {
+  CUstream active_stream = parakeet_active_stream(rt);
   if (rt->gmode == 0 || !rt->gplan) {
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
   if (rt->cur_seg_idx >= PK_MAX_SEGS || scalar_nbytes < 0 || scalar_nbytes > PK_MAX_SCALAR_BYTES) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
   pk_gseg* seg = &rt->gplan->segs[rt->cur_seg_idx];
   PK_CUDA_KERNEL_NODE_PARAMS kp;
@@ -1576,7 +1633,7 @@ static CUresult pk_cu_emit_kernel(
       seg->dag_parallel_nodes = 0;
       if (g_drv.graph_create(&seg->graph, 0) != 0) {
         pk_cu_abort_graph(rt);
-        return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+        return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
       }
     }
     int is_sat = (rt->sm_count > 0 && grid_x >= (unsigned int)(rt->sm_count * PK_SAT_SM_MULT)) ? 1 : 0;
@@ -1591,7 +1648,7 @@ static CUresult pk_cu_emit_kernel(
       if (deps != stack_deps) free(deps);
       if (dep_idx != stack_idx) free(dep_idx);
       pk_cu_abort_graph(rt);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
     }
     CUgraphNode node = NULL;
     CUresult rc = g_drv.graph_add_kernel(&node, seg->graph, n_deps ? deps : NULL, (size_t)n_deps, &kp);
@@ -1599,7 +1656,7 @@ static CUresult pk_cu_emit_kernel(
       if (deps != stack_deps) free(deps);
       if (dep_idx != stack_idx) free(dep_idx);
       pk_cu_abort_graph(rt);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
     }
     int32_t cur_idx = seg->n_nodes;
     pk_gnode* gn = pk_gseg_push_node(seg);
@@ -1607,7 +1664,7 @@ static CUresult pk_cu_emit_kernel(
       if (deps != stack_deps) free(deps);
       if (dep_idx != stack_idx) free(dep_idx);
       pk_cu_abort_graph(rt);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
     }
     gn->node = node;
     gn->kind = 0;
@@ -1642,16 +1699,16 @@ static CUresult pk_cu_emit_kernel(
   /* Replay mode */
   if (rt->cur_seg_idx >= rt->gplan->n_segs || rt->cur_node_idx >= seg->n_nodes) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
   pk_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 0 || gn->kernel_idx != kernel_idx || gn->cu_fn != cu_fn || gn->n_bufs != n_bufs) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
   if (pk_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dptrs, sizes, written, n_bufs, has_errors, flag_ptr)) {
     pk_cu_abort_graph(rt);
-    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+    return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
   int dirty = (gn->grid_x != grid_x || gn->block_x != block_x ||
                gn->shared_mem_bytes != smem_bytes ||
@@ -1668,7 +1725,7 @@ static CUresult pk_cu_emit_kernel(
     CUresult rc = g_drv.graph_set_kernel_params(seg->exec, gn->node, &kp);
     if (rc != 0) {
       pk_cu_abort_graph_at(rt, __LINE__, (int32_t)rc);
-      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, rt->stream, kargs, NULL);
+      return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
     }
     gn->grid_x = grid_x;
     gn->block_x = block_x;
@@ -1778,10 +1835,30 @@ PK_EXPORT int32_t pk_cu_init(void) {
                       g_drv.graph_exec_destroy && g_drv.graph_launch &&
                       g_drv.graph_set_kernel_params && g_drv.graph_set_memset_params) ? 1 : 0;
 
+  /* Optional two-stream overlap symbols (graceful if missing) */
+  g_drv.stream_create = (parakeet_fn_cuStreamCreate)dlsym(lib, "cuStreamCreate");
+  g_drv.stream_destroy = (parakeet_fn_cuStreamDestroy)dlsym(lib, "cuStreamDestroy_v2");
+  if (!g_drv.stream_destroy) g_drv.stream_destroy = (parakeet_fn_cuStreamDestroy)dlsym(lib, "cuStreamDestroy");
+  g_drv.event_create = (parakeet_fn_cuEventCreate)dlsym(lib, "cuEventCreate");
+  g_drv.event_destroy = (parakeet_fn_cuEventDestroy)dlsym(lib, "cuEventDestroy_v2");
+  if (!g_drv.event_destroy) g_drv.event_destroy = (parakeet_fn_cuEventDestroy)dlsym(lib, "cuEventDestroy");
+  g_drv.event_record = (parakeet_fn_cuEventRecord)dlsym(lib, "cuEventRecord");
+  g_drv.event_sync = (parakeet_fn_cuEventSynchronize)dlsym(lib, "cuEventSynchronize");
+  g_drv.stream_wait_event = (parakeet_fn_cuStreamWaitEvent)dlsym(lib, "cuStreamWaitEvent");
+  g_drv.dtoh_async = (parakeet_fn_cuMemcpyDtoHAsync)dlsym(lib, "cuMemcpyDtoHAsync_v2");
+  if (!g_drv.dtoh_async) g_drv.dtoh_async = (parakeet_fn_cuMemcpyDtoHAsync)dlsym(lib, "cuMemcpyDtoHAsync");
+  g_drv.host_alloc = (parakeet_fn_cuMemHostAlloc)dlsym(lib, "cuMemHostAlloc");
+  g_drv.host_free = (parakeet_fn_cuMemFreeHost)dlsym(lib, "cuMemFreeHost");
+
   if (!g_drv.launch || !g_drv.mem_alloc || !g_drv.mem_free || !g_drv.memset_async || !g_drv.htod_async || !g_drv.dtoh) {
+    g_drv.has_overlap = 0;
     pthread_mutex_unlock(&g_init_mu);
     return 2;
   }
+  g_drv.has_overlap = (g_drv.stream_create && g_drv.stream_destroy && g_drv.stream_sync &&
+                       g_drv.event_create && g_drv.event_destroy && g_drv.event_record &&
+                       g_drv.stream_wait_event && g_drv.htod_async && g_drv.dtoh_async &&
+                       g_drv.host_alloc && g_drv.host_free) ? 1 : 0;
   g_drv.ready = 1;
   pthread_mutex_unlock(&g_init_mu);
   return 0;
@@ -1815,6 +1892,17 @@ PK_EXPORT int32_t pk_cu_init_custom(
   g_drv.graph_set_kernel_params = NULL;
   g_drv.graph_set_memset_params = NULL;
   g_drv.has_graphs = 0;
+  g_drv.stream_create = NULL;
+  g_drv.stream_destroy = NULL;
+  g_drv.event_create = NULL;
+  g_drv.event_destroy = NULL;
+  g_drv.event_record = NULL;
+  g_drv.event_sync = NULL;
+  g_drv.stream_wait_event = NULL;
+  g_drv.dtoh_async = NULL;
+  g_drv.host_alloc = NULL;
+  g_drv.host_free = NULL;
+  g_drv.has_overlap = 0;
   g_drv.ready = 2; /* custom/mock driver; subsequent pk_cu_init() restores libcuda.so */
   pthread_mutex_unlock(&g_init_mu);
   return 0;
@@ -2062,7 +2150,7 @@ PK_EXPORT void pk_cu_end_call(
     if (!e->from_arena) {
       if (e->cap < 0) {
         if (!exact_synced && g_drv.stream_sync) {
-          g_drv.stream_sync(rt->stream);
+          g_drv.stream_sync(parakeet_active_stream(rt));
           exact_synced = 1;
         }
         if (e->dptr) g_drv.mem_free(e->dptr);
@@ -2337,11 +2425,12 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
   /* Route f16/bf16/f32_exact (dense_gemm != 1), single-batch, or bias epilogue
      to cuBLASLt. pk_pool_blas enables CUBLAS_TF32_TENSOR_OP_MATH, so it is
      strictly reserved for dense_gemm == 1 (TF32) without bias. */
+  CUstream active_stream = parakeet_active_stream(rt);
   if (batch == 1 || kd->dense_gemm != 1 || bias_ptr != NULL) {
     void* lt = pk_pool_lt(rt->pool);
     if (lt) {
       pk_cu_submit_pending_graph(rt);
-      if (pk_lt_gemm_cb(lt, rt->pool->stream, (void*)(uintptr_t)rt->pool->lt_workspace, PK_LT_WORKSPACE,
+      if (pk_lt_gemm_cb(lt, active_stream, (void*)(uintptr_t)rt->pool->lt_workspace, PK_LT_WORKSPACE,
                         (int)n, (int)m, (int)k, trans[1], trans[0], ptr[1], ld[1], ptr[0], ld[0], ptr[2], ld[2], kd->dense_gemm, (int)batch,
                         batch_stride[1], batch_stride[0], batch_stride[2], bias_ptr)) {
         rt->lt_calls++;
@@ -2354,6 +2443,9 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
   void* h = pk_pool_blas(rt->pool);
   if (!h || (batch > 1 && !pk_blas.strided)) return 0;
   pk_cu_submit_pending_graph(rt);
+  if (rt->compute_stream && pk_blas.set_stream) {
+    pk_blas.set_stream(h, active_stream);
+  }
   float alpha = 1, beta = 0;
   int rc = batch == 1
     ? pk_blas.sgemm(h, trans[1], trans[0], (int)n, (int)m, (int)k, &alpha,
@@ -2361,6 +2453,9 @@ static int pk_dense_gemm(pk_cu_rt* rt, const pk_cu_kdesc* kd, char* raw,
     : pk_blas.strided(h, trans[1], trans[0], (int)n, (int)m, (int)k, &alpha,
                       ptr[1], ld[1], batch_stride[1], ptr[0], ld[0], batch_stride[0],
                       &beta, ptr[2], ld[2], batch_stride[2], (int)batch);
+  if (rt->compute_stream && pk_blas.set_stream) {
+    pk_blas.set_stream(h, rt->pool->stream);
+  }
   if (rc) return 0;
   rt->vendor_calls++;
   return 1;
@@ -2632,7 +2727,7 @@ PK_EXPORT int32_t pk_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64
         pk_cu_emit_memset(rt, dptr, (size_t)sizes[i]);
       } else if (!(fl & 2) && !is_dev_only) {
         if (rt->gmode != 0) pk_cu_abort_graph(rt);
-        g_drv.htod_async(dptr, (const void*)(uintptr_t)addrs[i], (size_t)sizes[i], rt->stream);
+        g_drv.htod_async(dptr, (const void*)(uintptr_t)addrs[i], (size_t)sizes[i], parakeet_active_stream(rt));
         rt->uploads++;
       }
       pk_tbl_entry* ne = pk_tbl_insert(rt, addrs[i]);
@@ -2857,6 +2952,149 @@ PK_EXPORT int32_t parakeet_cu_mem_info(uint64_t* free_out, uint64_t* total_out) 
   if (total_out) *total_out = (uint64_t)total_b;
   return 1;
 }
+
+/* ---- Two-stream H2D / Compute / D2H overlap primitives ------------------ */
+
+PK_EXPORT void parakeet_cu_set_compute_stream(void* stream) {
+  t_rt.compute_stream = (CUstream)stream;
+}
+
+PK_EXPORT void* parakeet_cu_get_compute_stream(void) {
+  return (void*)t_rt.compute_stream;
+}
+
+PK_EXPORT int32_t parakeet_cu_overlap_available(void) {
+  return g_drv.has_overlap ? 1 : 0;
+}
+
+PK_EXPORT int32_t parakeet_cu_init_overlap_custom(
+    void* stream_create, void* stream_destroy, void* stream_sync,
+    void* event_create, void* event_destroy, void* event_record, void* stream_wait_event,
+    void* htod_async, void* dtoh_async, void* host_alloc, void* host_free) {
+  pthread_mutex_lock(&g_init_mu);
+  g_drv.stream_create = (parakeet_fn_cuStreamCreate)stream_create;
+  g_drv.stream_destroy = (parakeet_fn_cuStreamDestroy)stream_destroy;
+  g_drv.stream_sync = (fn_cuStreamSynchronize)stream_sync;
+  g_drv.event_create = (parakeet_fn_cuEventCreate)event_create;
+  g_drv.event_destroy = (parakeet_fn_cuEventDestroy)event_destroy;
+  g_drv.event_record = (parakeet_fn_cuEventRecord)event_record;
+  g_drv.event_sync = NULL;
+  g_drv.stream_wait_event = (parakeet_fn_cuStreamWaitEvent)stream_wait_event;
+  g_drv.htod_async = (fn_cuMemcpyHtoDAsync)htod_async;
+  g_drv.dtoh_async = (parakeet_fn_cuMemcpyDtoHAsync)dtoh_async;
+  g_drv.host_alloc = (parakeet_fn_cuMemHostAlloc)host_alloc;
+  g_drv.host_free = (parakeet_fn_cuMemFreeHost)host_free;
+  g_drv.has_overlap = (g_drv.stream_create && g_drv.stream_destroy && g_drv.stream_sync &&
+                       g_drv.event_create && g_drv.event_destroy && g_drv.event_record &&
+                       g_drv.stream_wait_event && g_drv.htod_async && g_drv.dtoh_async &&
+                       g_drv.host_alloc && g_drv.host_free) ? 1 : 0;
+  if (g_drv.ready == 0 && g_drv.has_overlap) {
+    g_drv.ready = 2;
+  }
+  pthread_mutex_unlock(&g_init_mu);
+  return 0;
+}
+
+PK_EXPORT int32_t parakeet_cu_stream_create(void** out_stream, uint32_t flags) {
+  if (!g_drv.stream_create || !out_stream) return -1;
+  CUstream s = NULL;
+  CUresult rc = g_drv.stream_create(&s, (unsigned int)flags);
+  *out_stream = s;
+  return (int32_t)rc;
+}
+
+PK_EXPORT int32_t parakeet_cu_stream_destroy(void* stream) {
+  if (!g_drv.stream_destroy || !stream) return -1;
+  CUstream s = (CUstream)stream;
+  if (t_rt.compute_stream == s) {
+    t_rt.compute_stream = NULL;
+  }
+  if (pool_key_ok) {
+    pk_pool* pool = pthread_getspecific(pool_key);
+    if (pool && pool->stream == s) {
+      if (g_drv.stream_sync) g_drv.stream_sync(s);
+      pk_pool_destroy(pool);
+      pthread_setspecific(pool_key, NULL);
+      if (t_rt.pool == pool) t_rt.pool = NULL;
+    }
+  }
+  return (int32_t)g_drv.stream_destroy(s);
+}
+
+PK_EXPORT int32_t parakeet_cu_stream_sync(void* stream) {
+  if (!g_drv.stream_sync) return -1;
+  return (int32_t)g_drv.stream_sync((CUstream)stream);
+}
+
+PK_EXPORT int32_t parakeet_cu_event_create(void** out_event, uint32_t flags) {
+  if (!g_drv.event_create || !out_event) return -1;
+  CUevent ev = NULL;
+  CUresult rc = g_drv.event_create(&ev, (unsigned int)flags);
+  *out_event = ev;
+  return (int32_t)rc;
+}
+
+PK_EXPORT int32_t parakeet_cu_event_destroy(void* event) {
+  if (!g_drv.event_destroy || !event) return -1;
+  return (int32_t)g_drv.event_destroy((CUevent)event);
+}
+
+PK_EXPORT int32_t parakeet_cu_event_record(void* event, void* stream) {
+  if (!g_drv.event_record || !event) return -1;
+  return (int32_t)g_drv.event_record((CUevent)event, (CUstream)stream);
+}
+
+PK_EXPORT int32_t parakeet_cu_event_sync(void* event) {
+  if (!g_drv.event_sync || !event) return -1;
+  return (int32_t)g_drv.event_sync((CUevent)event);
+}
+
+PK_EXPORT int32_t parakeet_cu_stream_wait_event(void* stream, void* event) {
+  if (!g_drv.stream_wait_event || !event) return -1;
+  return (int32_t)g_drv.stream_wait_event((CUstream)stream, (CUevent)event, 0u);
+}
+
+PK_EXPORT int32_t parakeet_cu_htod_async(uint64_t dst_dptr, const void* src_host, size_t nbytes, void* stream) {
+  if (!g_drv.htod_async) return -1;
+  if (nbytes == 0) return 0;
+  return (int32_t)g_drv.htod_async((CUdeviceptr)dst_dptr, src_host, nbytes, (CUstream)stream);
+}
+
+PK_EXPORT int32_t parakeet_cu_dtoh_async(void* dst_host, uint64_t src_dptr, size_t nbytes, void* stream) {
+  if (!g_drv.dtoh_async) return -1;
+  if (nbytes == 0) return 0;
+  return (int32_t)g_drv.dtoh_async(dst_host, (CUdeviceptr)src_dptr, nbytes, (CUstream)stream);
+}
+
+PK_EXPORT int32_t parakeet_cu_mem_alloc(uint64_t* out_dptr, size_t nbytes) {
+  if (!g_drv.mem_alloc || !out_dptr) return -1;
+  CUdeviceptr dptr = 0;
+  size_t req = nbytes > 0 ? nbytes : 16;
+  CUresult rc = g_drv.mem_alloc(&dptr, req);
+  *out_dptr = (uint64_t)dptr;
+  return (int32_t)rc;
+}
+
+PK_EXPORT int32_t parakeet_cu_mem_free(uint64_t dptr) {
+  if (!g_drv.mem_free) return -1;
+  if (!dptr) return 0;
+  return (int32_t)g_drv.mem_free((CUdeviceptr)dptr);
+}
+
+PK_EXPORT int32_t parakeet_cu_host_alloc(void** out_ptr, size_t nbytes, uint32_t flags) {
+  if (!g_drv.host_alloc || !out_ptr) return -1;
+  void* ptr = NULL;
+  size_t req = nbytes > 0 ? nbytes : 16;
+  CUresult rc = g_drv.host_alloc(&ptr, req, (unsigned int)flags);
+  *out_ptr = ptr;
+  return (int32_t)rc;
+}
+
+PK_EXPORT int32_t parakeet_cu_host_free(void* ptr) {
+  if (!g_drv.host_free) return -1;
+  if (!ptr) return 0;
+  return (int32_t)g_drv.host_free(ptr);
+}
 """
 
 
@@ -3054,11 +3292,165 @@ class NativeCudaRuntime:
     lib.pk_cu_set_func_max_smem.argtypes = [ctypes.c_void_p, ctypes.c_int32]
     lib.parakeet_cu_mem_info.restype = ctypes.c_int32
     lib.parakeet_cu_mem_info.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+    lib.parakeet_cu_set_compute_stream.restype = None
+    lib.parakeet_cu_set_compute_stream.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_get_compute_stream.restype = ctypes.c_void_p
+    lib.parakeet_cu_get_compute_stream.argtypes = []
+    lib.parakeet_cu_overlap_available.restype = ctypes.c_int32
+    lib.parakeet_cu_overlap_available.argtypes = []
+    lib.parakeet_cu_init_overlap_custom.restype = ctypes.c_int32
+    lib.parakeet_cu_init_overlap_custom.argtypes = [ctypes.c_void_p] * 11
+    lib.parakeet_cu_stream_create.restype = ctypes.c_int32
+    lib.parakeet_cu_stream_create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
+    lib.parakeet_cu_stream_destroy.restype = ctypes.c_int32
+    lib.parakeet_cu_stream_destroy.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_stream_sync.restype = ctypes.c_int32
+    lib.parakeet_cu_stream_sync.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_event_create.restype = ctypes.c_int32
+    lib.parakeet_cu_event_create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
+    lib.parakeet_cu_event_destroy.restype = ctypes.c_int32
+    lib.parakeet_cu_event_destroy.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_event_record.restype = ctypes.c_int32
+    lib.parakeet_cu_event_record.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.parakeet_cu_event_sync.restype = ctypes.c_int32
+    lib.parakeet_cu_event_sync.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_stream_wait_event.restype = ctypes.c_int32
+    lib.parakeet_cu_stream_wait_event.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.parakeet_cu_htod_async.restype = ctypes.c_int32
+    lib.parakeet_cu_htod_async.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    lib.parakeet_cu_dtoh_async.restype = ctypes.c_int32
+    lib.parakeet_cu_dtoh_async.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p]
+    lib.parakeet_cu_mem_alloc.restype = ctypes.c_int32
+    lib.parakeet_cu_mem_alloc.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+    lib.parakeet_cu_mem_free.restype = ctypes.c_int32
+    lib.parakeet_cu_mem_free.argtypes = [ctypes.c_uint64]
+    lib.parakeet_cu_host_alloc.restype = ctypes.c_int32
+    lib.parakeet_cu_host_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint32]
+    lib.parakeet_cu_host_free.restype = ctypes.c_int32
+    lib.parakeet_cu_host_free.argtypes = [ctypes.c_void_p]
     self.lib = lib
     self.dispatch_address = ctypes.cast(lib.pk_cu_dispatch, ctypes.c_void_p).value or 0
 
   def make_owner(self, dptr: int, cap: int, ctx, generation: int) -> _CBlockOwner:
     return _CBlockOwner(self.lib.pk_cu_pool_free_block, dptr, cap, ctx, generation)
+
+  def overlap_available(self) -> bool:
+    """Return True if native 2-stream overlap driver symbols are loaded."""
+    return bool(self.lib.parakeet_cu_overlap_available())
+
+  def set_compute_stream(self, stream: int) -> None:
+    """Set the thread-local active CUDA compute stream (0 = default stream)."""
+    self.lib.parakeet_cu_set_compute_stream(ctypes.c_void_p(int(stream)))
+
+  def get_compute_stream(self) -> int:
+    """Return the thread-local active CUDA compute stream handle (0 = default)."""
+    return int(self.lib.parakeet_cu_get_compute_stream() or 0)
+
+  def stream_create(self, flags: int = CU_STREAM_NON_BLOCKING) -> int:
+    out = ctypes.c_void_p(0)
+    rc = int(self.lib.parakeet_cu_stream_create(ctypes.byref(out), int(flags)))
+    if rc != 0 or not out.value:
+      raise RuntimeError(f"cuStreamCreate failed (rc={rc})")
+    return int(out.value)
+
+  def stream_destroy(self, stream: int) -> None:
+    if not stream:
+      return
+    rc = int(self.lib.parakeet_cu_stream_destroy(ctypes.c_void_p(int(stream))))
+    if rc != 0:
+      raise RuntimeError(f"cuStreamDestroy failed (rc={rc})")
+
+  def stream_sync(self, stream: int) -> None:
+    rc = int(self.lib.parakeet_cu_stream_sync(ctypes.c_void_p(int(stream))))
+    if rc != 0:
+      raise RuntimeError(f"cuStreamSynchronize failed (rc={rc})")
+
+  def event_create(self, flags: int = CU_EVENT_DISABLE_TIMING) -> int:
+    out = ctypes.c_void_p(0)
+    rc = int(self.lib.parakeet_cu_event_create(ctypes.byref(out), int(flags)))
+    if rc != 0 or not out.value:
+      raise RuntimeError(f"cuEventCreate failed (rc={rc})")
+    return int(out.value)
+
+  def event_destroy(self, event: int) -> None:
+    if not event:
+      return
+    rc = int(self.lib.parakeet_cu_event_destroy(ctypes.c_void_p(int(event))))
+    if rc != 0:
+      raise RuntimeError(f"cuEventDestroy failed (rc={rc})")
+
+  def event_record(self, event: int, stream: int) -> None:
+    rc = int(self.lib.parakeet_cu_event_record(ctypes.c_void_p(int(event)), ctypes.c_void_p(int(stream))))
+    if rc != 0:
+      raise RuntimeError(f"cuEventRecord failed (rc={rc})")
+
+  def event_sync(self, event: int) -> bool:
+    """Synchronize on ``event`` if ``cuEventSynchronize`` is loaded; return False if unavailable."""
+    rc = int(self.lib.parakeet_cu_event_sync(ctypes.c_void_p(int(event))))
+    if rc == 0:
+      return True
+    if rc == -1:
+      return False
+    raise RuntimeError(f"cuEventSynchronize failed (rc={rc})")
+
+  def stream_wait_event(self, stream: int, event: int) -> None:
+    rc = int(self.lib.parakeet_cu_stream_wait_event(ctypes.c_void_p(int(stream)), ctypes.c_void_p(int(event))))
+    if rc != 0:
+      raise RuntimeError(f"cuStreamWaitEvent failed (rc={rc})")
+
+  def htod_async(self, dst_dptr: int, src_host: int, nbytes: int, stream: int) -> None:
+    if nbytes <= 0:
+      return
+    rc = int(
+      self.lib.parakeet_cu_htod_async(
+        int(dst_dptr), ctypes.c_void_p(int(src_host)), int(nbytes), ctypes.c_void_p(int(stream))
+      )
+    )
+    if rc != 0:
+      raise RuntimeError(f"cuMemcpyHtoDAsync failed (rc={rc})")
+
+  def dtoh_async(self, dst_host: int, src_dptr: int, nbytes: int, stream: int) -> None:
+    if nbytes <= 0:
+      return
+    rc = int(
+      self.lib.parakeet_cu_dtoh_async(
+        ctypes.c_void_p(int(dst_host)), int(src_dptr), int(nbytes), ctypes.c_void_p(int(stream))
+      )
+    )
+    if rc != 0:
+      raise RuntimeError(f"cuMemcpyDtoHAsync failed (rc={rc})")
+
+  def mem_alloc(self, nbytes: int) -> int:
+    out = ctypes.c_uint64(0)
+    rc = int(self.lib.parakeet_cu_mem_alloc(ctypes.byref(out), max(int(nbytes), 1)))
+    if rc == 2:
+      raise MemoryError(f"cuMemAlloc out of memory requesting {nbytes} bytes")
+    if rc != 0 or not out.value:
+      raise RuntimeError(f"cuMemAlloc failed (rc={rc})")
+    return int(out.value)
+
+  def mem_free(self, dptr: int) -> None:
+    if not dptr:
+      return
+    rc = int(self.lib.parakeet_cu_mem_free(int(dptr)))
+    if rc != 0:
+      raise RuntimeError(f"cuMemFree failed (rc={rc})")
+
+  def host_alloc(self, nbytes: int, flags: int = CU_MEMHOSTALLOC_PORTABLE) -> int:
+    out = ctypes.c_void_p(0)
+    rc = int(self.lib.parakeet_cu_host_alloc(ctypes.byref(out), max(int(nbytes), 1), int(flags)))
+    if rc == 2:
+      raise MemoryError(f"cuMemHostAlloc out of memory requesting {nbytes} bytes")
+    if rc != 0 or not out.value:
+      raise RuntimeError(f"cuMemHostAlloc failed (rc={rc})")
+    return int(out.value)
+
+  def host_free(self, ptr: int) -> None:
+    if not ptr:
+      return
+    rc = int(self.lib.parakeet_cu_host_free(ctypes.c_void_p(int(ptr))))
+    if rc != 0:
+      raise RuntimeError(f"cuMemFreeHost failed (rc={rc})")
 
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
     """Release idle cached GPU arenas, Split-K workspaces, and freelist blocks."""
