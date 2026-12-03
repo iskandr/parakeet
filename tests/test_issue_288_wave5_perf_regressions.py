@@ -123,7 +123,7 @@ def test_issue288_kmeans_step_loop_guards_nested_parallel_dispatch():
   np.add.at(ref_sum, lbl, pts)
   ref = ref_sum / np.maximum(ref_cnt[:, None], np.float32(1.0))
 
-  with par.options(backend="threads", num_threads=4, verify=True):
+  with par.options(backend="multicore", num_threads=4, verify=True):
     spec = kmeans_step_loop.specialize(pts, cents)
     out = kmeans_step_loop(pts, cents)
 
@@ -325,7 +325,8 @@ def test_issue288_schedule_dominating_upper_bound_from_if_check():
 
 def test_issue288_rnaseq_em_no_cuda_kernels_inside_eq_loop(monkeypatch):
   """``rnaseq_quant_kmer_em_rolling`` must not launch CUDA kernels inside the inner EM ``for c in range(n_eq)`` loop."""
-  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  import sys
+
   from examples.bio_extended import build_kmer_tx_index, make_rnaseq_dataset, rnaseq_quant_kmer_em_rolling
 
   tx, sr, truth = make_rnaseq_dataset(n_genes=10, isoforms_per_gene=3, n_reads=1000, read_len=100, seed=7)
@@ -338,9 +339,21 @@ def test_issue288_rnaseq_em_no_cuda_kernels_inside_eq_loop(monkeypatch):
   r = float(np.corrcoef(est, truth)[0, 1])
   assert r >= 0.95, f"RNA-seq EM correlation too low: r={r:.4f}"
 
-  # Verify simulated CUDA IR has zero ParLoops inside any doubly-nested sequential ForRange (the EM eq-class loop)
-  with par.options(backend="cuda", verify=True):
-    spec = rnaseq_quant_kmer_em_rolling.specialize(sr, *quant_args, _backend="cuda")
+  if sys.platform == "win32":
+    return
+
+  from parakeet.backends.cuda import CudaDevice
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  par.api._backends.pop("cuda", None)
+  CudaDevice._instance = None
+  try:
+    # Verify simulated CUDA IR has zero ParLoops inside any doubly-nested sequential ForRange (the EM eq-class loop)
+    with par.options(backend="cuda", verify=True):
+      spec = rnaseq_quant_kmer_em_rolling.specialize(sr, *quant_args, _backend="cuda")
+  finally:
+    par.api._backends.pop("cuda", None)
+    CudaDevice._instance = None
 
   def _find_parloops_in_nested_for(stmts: list[ir.Stmt], for_depth: int = 0) -> list[ir.ParLoop]:
     found: list[ir.ParLoop] = []
@@ -361,3 +374,117 @@ def test_issue288_rnaseq_em_no_cuda_kernels_inside_eq_loop(monkeypatch):
   )
   kernels = getattr(spec.module, "kernels", [])
   assert len(kernels) <= 12, f"Expected <= 12 CUDA kernels for rnaseq_quant_kmer_em_rolling, got {len(kernels)}"
+
+
+def test_issue288_schedule_upper_bound_soundness_edge_cases():
+  """Adversarial soundness tests for dominating upper bounds in ``schedule_ops``:
+  1. Mutating ``v`` inside ``if (v > 0): check(v <= 8); v = big`` must not leak ``v <= 8`` after the ``if``.
+  2. Following ``facts.defs[m] -> x`` must not apply flow-sensitive ``upper[x]`` when ``x`` is mutable.
+  3. Unsigned subtraction ``uint32(x) - 10`` must not produce a negative/tiny upper bound on wraparound.
+  """
+  from parakeet.ndtypes import BufType, Float64, UInt32
+  from parakeet.syntax import ops
+  from parakeet.target import TargetProfile
+
+  gpu_target = TargetProfile.cuda_default() if hasattr(TargetProfile, "cuda_default") else TargetProfile(kind="cuda")
+
+  def _make_reduce(n_expr, x_buf, fsc):
+    iv = ir.Var("i", ops.I)
+    acc_a, acc_b, res = ir.Var("a", Float64), ir.Var("b", Float64), ir.Var("r", Float64)
+    rsc = ir.Scope("reduce", fsc)
+    red = ir.IndexReduce(
+      (n_expr,),
+      (iv,),
+      [],
+      [
+        ir.Fold(
+          res,
+          ir.Load(x_buf, iv),
+          acc_a,
+          acc_b,
+          [],
+          ops.prim("add", (acc_a, acc_b), Float64),
+          ir.Const(0.0, Float64),
+          "add",
+        )
+      ],
+      rsc,
+      fsc,
+      parallel=True,
+    )
+    return red, res
+
+  # Case 1: v mutated inside s.then after check(v <= 8)
+  fsc1 = ir.Scope("function")
+  v1 = ir.Var("v", ops.I)
+  big1 = ir.Var("big", ops.I)
+  x1 = ir.Var("x", BufType(Float64))
+  red1, res1 = _make_reduce(v1, x1, fsc1)
+  guard1 = ir.If(
+    ops.cmp("gt", v1, ops.ZERO),
+    [
+      ir.Check(ops.cmp("le", v1, ir.Const(8, ops.I)), ir.ErrorInfo("IndexError", "oob", None), ()),
+      ir.Assign(v1, big1),
+    ],
+    [],
+  )
+  fn1 = ir.Function(
+    "mutated_after_check",
+    [v1, big1, ir.ArrayParam(x1, ir.Var("xo", ops.I), (ir.Var("xn", ops.I),), None)],
+    [guard1, red1],
+    [res1],
+    fsc1,
+  )
+  schedule.schedule_ops(fn1, target=gpu_target)
+  assert red1.schedule is not None and red1.schedule.is_parallel
+
+  # Case 2: m = x (single def), then x = 4 (x is mutable), then if x < 64: reduce(m)
+  fsc2 = ir.Scope("function")
+  big2 = ir.Var("big", ops.I)
+  x2 = ir.Var("x", ops.I)
+  m2 = ir.Var("m", ops.I)
+  arr2 = ir.Var("arr", BufType(Float64))
+  red2, res2 = _make_reduce(m2, arr2, fsc2)
+  body2 = [
+    ir.Assign(x2, big2),
+    ir.Assign(m2, x2),
+    ir.Assign(x2, ir.Const(4, ops.I)),
+    ir.If(ops.cmp("lt", x2, ir.Const(64, ops.I)), [red2], []),
+  ]
+  fn2 = ir.Function(
+    "mutable_def_chain",
+    [big2, ir.ArrayParam(arr2, ir.Var("ao", ops.I), (ir.Var("an", ops.I),), None)],
+    body2,
+    [res2],
+    fsc2,
+  )
+  schedule.schedule_ops(fn2, target=gpu_target)
+  assert red2.schedule is not None and red2.schedule.is_parallel
+
+  # Case 3: unsigned subtraction wraparound uint32(u) - 10 cast to int64
+  fsc3 = ir.Scope("function")
+  u3 = ir.Var("u", UInt32)
+  diff3 = ir.Var("diff", UInt32)
+  n3 = ir.Var("n", ops.I)
+  arr3 = ir.Var("arr", BufType(Float64))
+  red3, res3 = _make_reduce(n3, arr3, fsc3)
+  body3 = [
+    ir.If(
+      ops.cmp("le", u3, ir.Const(5, UInt32)),
+      [
+        ir.Assign(diff3, ops.prim("sub", (u3, ir.Const(10, UInt32)), UInt32)),
+        ir.Assign(n3, ir.Cast(diff3, ops.I)),
+        red3,
+      ],
+      [],
+    ),
+  ]
+  fn3 = ir.Function(
+    "unsigned_sub_wrap",
+    [u3, ir.ArrayParam(arr3, ir.Var("bo", ops.I), (ir.Var("bn", ops.I),), None)],
+    body3,
+    [res3],
+    fsc3,
+  )
+  schedule.schedule_ops(fn3, target=gpu_target)
+  assert red3.schedule is not None and red3.schedule.is_parallel

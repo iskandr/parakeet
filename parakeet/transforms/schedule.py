@@ -69,11 +69,61 @@ def _const_int(e: ir.Expr, facts: IndexFacts, depth: int = 0) -> int | None:
   return None
 
 
+def _collect_mutable_uids(fn: ir.Function) -> frozenset[int]:
+  """Return UIDs of variables defined more than once (including parameters that
+  are later reassigned) or defined anywhere inside a loop/operator body."""
+  counts: dict[int, int] = {}
+  for p in fn.params:
+    if isinstance(p, ir.Var):
+      counts[p.uid] = 1
+    elif isinstance(p, ir.ArrayParam):
+      counts[p.buf.uid] = 1
+      counts[p.offset.uid] = 1
+      for d in p.shape:
+        counts[d.uid] = 1
+      if p.strides:
+        for st in p.strides:
+          counts[st.uid] = 1
+  mutable: set[int] = set()
+
+  def _walk(block: list[ir.Stmt], in_loop: bool) -> None:
+    for st in block:
+      for v in ir.stmt_defs(st):
+        c = counts.get(v.uid, 0) + 1
+        counts[v.uid] = c
+        if in_loop or c > 1:
+          mutable.add(v.uid)
+      child_in_loop = in_loop or isinstance(
+        st,
+        (
+          ir.ForRange,
+          ir.While,
+          ir.ParLoop,
+          ir.IndexMap,
+          ir.IndexTile,
+          ir.IndexReduce,
+          ir.IndexScan,
+          ir.IndexWavefront,
+          ir.IndexFilter,
+          ir.IndexExpand,
+          ir.IndexScatter,
+        ),
+      )
+      for blk in ir.sub_blocks(st):
+        _walk(blk, child_in_loop)
+
+  _walk(fn.body, False)
+  return frozenset(mutable)
+
+
 def _expr_upper_bound(
   e: ir.Expr,
   facts: IndexFacts,
   upper: dict[int, int] | None = None,
   depth: int = 0,
+  *,
+  mutable_uids: frozenset[int] = frozenset(),
+  in_def: bool = False,
 ) -> int | None:
   """Return a statically sound constant upper bound on integer expression ``e``."""
   if depth > 8:
@@ -82,41 +132,43 @@ def _expr_upper_bound(
   if c is not None:
     return c
   if isinstance(e, ir.Var):
-    ub = upper.get(e.uid) if upper else None
+    ub = upper.get(e.uid) if (upper and (not in_def or e.uid not in mutable_uids)) else None
     defn = facts.defs.get(e.uid) if hasattr(facts, "defs") else None
-    if defn is not None:
-      du = _expr_upper_bound(defn, facts, upper, depth + 1)
+    if defn is not None and e.uid not in mutable_uids:
+      du = _expr_upper_bound(defn, facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=True)
       if du is not None:
         ub = du if ub is None else min(ub, du)
     return ub
   if isinstance(e, ir.Cast):
     if e.type == ops.I and e.arg.type.strong.kind in "iu":
-      return _expr_upper_bound(e.arg, facts, upper, depth + 1)
+      return _expr_upper_bound(e.arg, facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
     return None
   if isinstance(e, ir.Prim) and len(e.args) == 2:
     if e.op == "min":
-      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
-      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1)
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
+      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
       if ua is not None and ub is not None:
         return min(ua, ub)
       return ua if ua is not None else ub
     if e.op == "max":
-      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
-      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1)
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
+      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
       if ua is not None and ub is not None:
         return max(ua, ub)
       return None
     if e.op == "add":
-      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
-      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1)
+      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
+      ub = _expr_upper_bound(e.args[1], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
       if ua is not None and ub is not None:
         return ua + ub
       return None
     if e.op == "sub":
-      ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1)
-      cb = _const_int(e.args[1], facts)
-      if ua is not None and cb is not None:
-        return ua - cb
+      # Unsigned subtraction wraps modulo 2^w when a < b, invalidating ua - cb.
+      if e.type.strong.kind == "i":
+        ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
+        cb = _const_int(e.args[1], facts)
+        if ua is not None and cb is not None:
+          return ua - cb
       return None
   return None
 
@@ -125,13 +177,15 @@ def _shape_upper_bound(
   shape: tuple[ir.Expr, ...],
   facts: IndexFacts,
   upper: dict[int, int] | None = None,
+  *,
+  mutable_uids: frozenset[int] = frozenset(),
 ) -> int | None:
   """Return a static compile-time upper bound on ``prod(shape)`` from constants,
   pure single-assignment integer definitions, and dominating ``Check`` / ``If``
   guards (without adding demand-driven shape specialization guards)."""
   total = 1
   for d in shape:
-    c = _expr_upper_bound(d, facts, upper)
+    c = _expr_upper_bound(d, facts, upper, mutable_uids=mutable_uids)
     if c is None:
       return None
     if c <= 0:
@@ -181,17 +235,20 @@ def _positivity_guard_var(cond: ir.Expr, facts: IndexFacts) -> ir.Var | None:
 
 def _record_if_check_upper(s: ir.If, facts: IndexFacts, upper: dict[int, int]) -> None:
   """If ``s`` is ``if (v > 0): ... check (v <= C) ...`` with empty ``orelse`` and
-  ``C >= 0``, then ``v <= C`` holds unconditionally after ``s``."""
+  ``C >= 0`` and ``v`` is never mutated anywhere inside ``s.then``, then
+  ``v <= C`` holds unconditionally after ``s``."""
   if s.orelse:
     return
   v = _positivity_guard_var(s.cond, facts)
   if v is None:
     return
+  if any(u.uid == v.uid for st in ir.walk_stmts(s.then) for u in ir.stmt_defs(st)):
+    return
   branch_upper: dict[int, int] = {}
   for st in s.then:
     if isinstance(st, ir.Check):
       _record_cond_upper(st.cond, facts, branch_upper)
-    elif isinstance(st, (ir.Break, ir.Continue)):
+    elif any(isinstance(u, (ir.Break, ir.Continue)) for u in ir.walk_stmts([st])):
       break
   ub = branch_upper.get(v.uid)
   if ub is not None and ub >= 0:
@@ -241,6 +298,7 @@ def _decide_general(
   is_gpu: bool,
   in_parallel: bool,
   enclosing: AxisBinding,
+  mutable_uids: frozenset[int] = frozenset(),
 ) -> OpSchedule:
   rank = len(shape)
   if not semantically_parallel:
@@ -250,7 +308,7 @@ def _decide_general(
     return OpSchedule(axes, AxisBinding.SERIAL, "nested")
   if not allow_parallel:
     return OpSchedule(_cpu_serial_axes(rank, vectorizable), AxisBinding.SERIAL, "backend_serial")
-  hi = _shape_upper_bound(shape, facts, upper)
+  hi = _shape_upper_bound(shape, facts, upper, mutable_uids=mutable_uids)
   # One output can combine a whole grid of partials. Keep such work on the
   # GPU even when the number of output lanes cannot amortize a CPU thread pool.
   if hi is not None and hi < TINY_PARALLEL_THRESHOLD and (not heavy or hi == 0 or (hi == 1 and not is_gpu)):
@@ -302,6 +360,7 @@ def _schedule_stmt(
   *,
   facts: IndexFacts,
   upper: dict[int, int],
+  mutable_uids: frozenset[int],
   allow_parallel: bool,
   is_gpu: bool,
   in_parallel: bool,
@@ -322,6 +381,7 @@ def _schedule_stmt(
         heavy=heavy,
         facts=facts,
         upper=upper,
+        mutable_uids=mutable_uids,
         allow_parallel=allow_parallel,
         is_gpu=is_gpu,
         in_parallel=in_parallel,
@@ -337,6 +397,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -372,6 +433,7 @@ def _schedule_stmt(
         st.body,
         facts=facts,
         upper=dict(upper),
+        mutable_uids=mutable_uids,
         allow_parallel=allow_parallel,
         is_gpu=is_gpu,
         in_parallel=child_in_par,
@@ -381,6 +443,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -400,6 +463,7 @@ def _schedule_stmt(
       heavy=heavy,
       facts=facts,
       upper=upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -413,6 +477,7 @@ def _schedule_stmt(
       s.pre,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -422,6 +487,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -432,6 +498,7 @@ def _schedule_stmt(
         f.combine,
         facts=facts,
         upper=dict(upper),
+        mutable_uids=mutable_uids,
         allow_parallel=allow_parallel,
         is_gpu=is_gpu,
         in_parallel=child_in_par,
@@ -450,6 +517,7 @@ def _schedule_stmt(
       heavy=heavy,
       facts=facts,
       upper=upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -463,6 +531,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -472,6 +541,7 @@ def _schedule_stmt(
       s.fold.combine,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -481,6 +551,7 @@ def _schedule_stmt(
       s.emit,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -498,6 +569,7 @@ def _schedule_stmt(
       heavy=heavy,
       facts=facts,
       upper=upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -511,6 +583,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -528,6 +601,7 @@ def _schedule_stmt(
       heavy=heavy,
       facts=facts,
       upper=upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -541,6 +615,7 @@ def _schedule_stmt(
       s.count_body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -550,6 +625,7 @@ def _schedule_stmt(
       s.emit_body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -568,6 +644,7 @@ def _schedule_stmt(
       heavy=heavy,
       facts=facts,
       upper=upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -581,6 +658,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=child_in_par,
@@ -594,6 +672,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=True,
@@ -608,6 +687,7 @@ def _schedule_stmt(
       s.then,
       facts=facts,
       upper=then_upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -617,6 +697,7 @@ def _schedule_stmt(
       s.orelse,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -631,6 +712,7 @@ def _schedule_stmt(
       s.body,
       facts=facts,
       upper=loop_upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -643,6 +725,7 @@ def _schedule_stmt(
       blk,
       facts=facts,
       upper=dict(upper),
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -655,6 +738,7 @@ def _schedule_block(
   *,
   facts: IndexFacts,
   upper: dict[int, int],
+  mutable_uids: frozenset[int],
   allow_parallel: bool,
   is_gpu: bool,
   in_parallel: bool,
@@ -665,6 +749,7 @@ def _schedule_block(
       s,
       facts=facts,
       upper=upper,
+      mutable_uids=mutable_uids,
       allow_parallel=allow_parallel,
       is_gpu=is_gpu,
       in_parallel=in_parallel,
@@ -696,10 +781,12 @@ def schedule_ops(fn: ir.Function, options=None, target=None) -> None:
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   allow_parallel = bool(getattr(options, "parallel", True)) if options is not None else True
   facts = IndexFacts.from_function(fn)
+  mutable_uids = _collect_mutable_uids(fn)
   _schedule_block(
     fn.body,
     facts=facts,
     upper={},
+    mutable_uids=mutable_uids,
     allow_parallel=allow_parallel,
     is_gpu=is_gpu,
     in_parallel=False,

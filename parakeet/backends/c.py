@@ -29,10 +29,31 @@ class KernelInfo:
   device: object = None  # backend-specific compiled kernel
 
 
+def _is_small_par_fallback_if(s: ir.If, loop_info: dict[int, tuple[bool, bool]]) -> bool:
+  """Return True if ``s`` is a compiler-generated runtime parallel-threshold
+  dispatch ``if (n >= C) { ParLoop(...); ... } else { small serial fallback }``
+  where ``C <= 4096`` and ``orelse`` has no unbounded ``While`` loops."""
+  if not (
+    isinstance(s.cond, ir.Prim)
+    and s.cond.op in ("ge", "gt")
+    and len(s.cond.args) == 2
+    and isinstance(s.cond.args[1], ir.Const)
+    and isinstance(s.cond.args[1].value, int)
+    and s.cond.args[1].value <= 4096
+  ):
+    return False
+  if not any(isinstance(t, ir.ParLoop) for t in s.then):
+    return False
+  if _entry_has_cpu_loops(s.then, loop_info):
+    return False
+  return not any(isinstance(u, ir.While) for u in ir.walk_stmts(s.orelse))
+
+
 def _entry_has_cpu_loops(stmts: list[ir.Stmt], loop_info: dict[int, tuple[bool, bool]]) -> bool:
   """Return True if ``stmts`` contains a direct CPU loop in ``pk_entry`` (ignoring
-  ``ParLoop`` bodies, which emit as separate static functions, and 1-D chunk-combine
-  loops over ``nchunks``)."""
+  ``ParLoop`` bodies, which emit as separate static functions, 1-D chunk-combine
+  loops over ``nchunks``, and small-N serial fallbacks of parallel-threshold
+  dispatches)."""
   for s in stmts:
     if isinstance(s, ir.ParLoop):
       continue
@@ -42,6 +63,8 @@ def _entry_has_cpu_loops(stmts: list[ir.Stmt], loop_info: dict[int, tuple[bool, 
       if isinstance(s.stop, ir.Var) and s.stop.uid in loop_info and not _entry_has_cpu_loops(s.body, loop_info):
         continue
       return True
+    if isinstance(s, ir.If) and _is_small_par_fallback_if(s, loop_info):
+      continue
     for blk in ir.sub_blocks(s):
       if _entry_has_cpu_loops(blk, loop_info):
         return True

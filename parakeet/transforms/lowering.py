@@ -578,7 +578,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         s_seq = ir.IndexReduce(
           s.shape, seq_idx, seq_body, seq_folds, seq_scope, lp.owner, False, s.loc, seq_pre, seq_where
         )
-        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [Scope("fold") for _ in seq_folds], check_empty=False)
+        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [cl.scope(sc) for sc in scratch], check_empty=False)
         lp.emit(If(guard, par_blk, seq_blk))
       else:
         emit_parallel(lp, heavy_flag, check_empty=True)
