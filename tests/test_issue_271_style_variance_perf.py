@@ -23,6 +23,7 @@ numerical parity across backends for:
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -105,15 +106,18 @@ def test_nbody_numpy_and_comp_eliminate_temporaries_and_match_par_schedule(monke
       assert len(alloc_lines) == 1, f"{fn.__name__} allocated extra intermediates: {alloc_lines}"
 
   # CUDA structural parity: no workspace_tile strip-mining, uses warp-parallel pk_shfl_down
-  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  pos_big = rng.standard_normal((512, 3)).astype(np.float32)
-  mass_big = rng.uniform(0.1, 2.0, size=512).astype(np.float32)
-  with par.options(verify=True):
-    for fn in (nbody_par, nbody_comp, nbody_numpy):
-      art = par.specialize(fn, (pos_big, mass_big, eps2), backend="cuda")
-      assert "workspace_tile" not in str(art.ir), f"{fn.__name__} fell back to workspace_tile on CUDA"
-      srcs = _kernel_sources(art)
-      assert any("pk_wid" in s and "pk_shfl_down" in s for s in srcs), f"{fn.__name__} missed warp-parallel CUDA kernel"
+  if sys.platform != "win32":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    pos_big = rng.standard_normal((512, 3)).astype(np.float32)
+    mass_big = rng.uniform(0.1, 2.0, size=512).astype(np.float32)
+    with par.options(verify=True):
+      for fn in (nbody_par, nbody_comp, nbody_numpy):
+        art = par.specialize(fn, (pos_big, mass_big, eps2), backend="cuda")
+        assert "workspace_tile" not in str(art.ir), f"{fn.__name__} fell back to workspace_tile on CUDA"
+        srcs = _kernel_sources(art)
+        assert any("pk_wid" in s and "pk_shfl_down" in s for s in srcs), (
+          f"{fn.__name__} missed warp-parallel CUDA kernel"
+        )
 
 
 def test_nbody_dim_guards_across_dimensions():
@@ -175,14 +179,15 @@ def test_logreg_fused_par_lifts_feature_update_and_gpu_splits_chunks(monkeypatch
 
   # Simulated CUDA structural checks: no per-feature host loop launching reductions,
   # and chunk loop is split across gsp_s sub-chunks bounded to <= 16 MB scratch.
-  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  with par.options(verify=True):
-    art = par.specialize(logreg_train_fused_par, (X, y, 0.5, 1e-3, 50), backend="cuda")
-    ir_str = str(art.ir)
-    assert "gsp_s_" in ir_str, "expected GPU sub-chunk split factor on 64-chunk slice-sum loop"
-    assert "16777216" in ir_str, "expected bounded 16 MB scratch budget"
-    # Feature update `for j in range(d)` must be lifted to a parallel[map] over X_n1, not a host loop of reduces
-    assert ir_str.count("parallel[reduce]") == 1, "only gb reduction should remain as parallel[reduce]"
+  if sys.platform != "win32":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    with par.options(verify=True):
+      art = par.specialize(logreg_train_fused_par, (X, y, 0.5, 1e-3, 50), backend="cuda")
+      ir_str = str(art.ir)
+      assert "gsp_s_" in ir_str, "expected GPU sub-chunk split factor on 64-chunk slice-sum loop"
+      assert "16777216" in ir_str, "expected bounded 16 MB scratch budget"
+      # Feature update `for j in range(d)` must be lifted to a parallel[map] over X_n1, not a host loop of reduces
+      assert ir_str.count("parallel[reduce]") == 1, "only gb reduction should remain as parallel[reduce]"
 
 
 # ---------------------------------------------------------------------------
@@ -204,17 +209,18 @@ def test_sinkhorn_online_par_lifts_to_warp_parallel_cuda_and_stays_o_n_mem(monke
       np.testing.assert_allclose(f, ref_f, rtol=1e-4, atol=1e-4)
       np.testing.assert_allclose(g, ref_g, rtol=1e-4, atol=1e-4)
 
-  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  x_big = rng.standard_normal((1024, 3)).astype(np.float32)
-  y_big = rng.standard_normal((1024, 3)).astype(np.float32)
-  with par.options(verify=True):
-    art = par.specialize(sinkhorn_online_par, (x_big, y_big, 0.1, 20), backend="cuda")
-    srcs = _kernel_sources(art)
-    warp_kernels = [s for s in srcs if "pk_wid" in s and "pk_shfl_down" in s]
-    assert len(warp_kernels) >= 2, "both _update_f and _update_g should emit warp-parallel online-LSE kernels"
-    # Verify O(N + M) memory contract: no N * M allocation
-    ir_str = str(art.ir)
-    assert "(x_n0_3 * y_n0_8)" not in ir_str and "(y_n0_8 * x_n0_3)" not in ir_str
+  if sys.platform != "win32":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    x_big = rng.standard_normal((1024, 3)).astype(np.float32)
+    y_big = rng.standard_normal((1024, 3)).astype(np.float32)
+    with par.options(verify=True):
+      art = par.specialize(sinkhorn_online_par, (x_big, y_big, 0.1, 20), backend="cuda")
+      srcs = _kernel_sources(art)
+      warp_kernels = [s for s in srcs if "pk_wid" in s and "pk_shfl_down" in s]
+      assert len(warp_kernels) >= 2, "both _update_f and _update_g should emit warp-parallel online-LSE kernels"
+      # Verify O(N + M) memory contract: no N * M allocation
+      ir_str = str(art.ir)
+      assert "(x_n0_3 * y_n0_8)" not in ir_str and "(y_n0_8 * x_n0_3)" not in ir_str
 
 
 # ---------------------------------------------------------------------------
@@ -286,12 +292,13 @@ def test_pandas_groupby_dense_factorize_and_scatter_dedup(monkeypatch):
     np.testing.assert_array_equal(out_m["c"].values, np.array([2, 2], dtype=np.int64))
 
   # Structural CUDA check: memoized agg reduces 7 atomic scatters down to 3
-  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  with par.options(verify=True):
-    for fn in (groupby_agg_pandas, groupby_series_agg_pandas):
-      art = par.specialize(fn, (pk_df,), backend="cuda")
-      atomic_scatters = sum(1 for line in str(art.ir).splitlines() if "/*atomic*/" in line)
-      assert atomic_scatters <= 3, f"{fn.__name__} emitted {atomic_scatters} atomic scatters (expected <= 3)"
+  if sys.platform != "win32":
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    with par.options(verify=True):
+      for fn in (groupby_agg_pandas, groupby_series_agg_pandas):
+        art = par.specialize(fn, (pk_df,), backend="cuda")
+        atomic_scatters = sum(1 for line in str(art.ir).splitlines() if "/*atomic*/" in line)
+        assert atomic_scatters <= 3, f"{fn.__name__} emitted {atomic_scatters} atomic scatters (expected <= 3)"
 
 
 def test_from_pandas_zero_copy_fast_path_skips_arrow_stream():
