@@ -229,20 +229,40 @@ def _factorize_int_array(arr):
   n = len(arr)
   if n == 0:
     return np.empty(0, dtype=arr.dtype), np.empty(0, dtype=np.int64)
-  kmin = np.min(arr).astype(np.int64)
-  kmax = np.max(arr).astype(np.int64)
-  if kmin > -1_000_000_000 and kmax < 1_000_000_000 and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN:
-    span = kmax - kmin + 1
-    shifted = arr.astype(np.int64) - kmin
-    ones = np.ones(n, dtype=np.int64)
-    counts = scatter_reduce(span, shifted, ones, op="add")
-    present = counts > 0
-    u_off = np.nonzero(present)[0]
-    uk = (u_off + kmin).astype(arr.dtype)
-    if len(u_off) == span:
-      return uk, shifted
-    lut = np.cumsum(present.astype(np.int64)) - 1
-    return uk, lut[shifted]
+  if arr.dtype.kind == "u":
+    # Evaluate range and offset in native unsigned arithmetic BEFORE casting to int64
+    # so uint64 values >= 2**63 never wrap negative.
+    kmin_u = np.min(arr)
+    kmax_u = np.max(arr)
+    if kmax_u >= kmin_u and (kmax_u - kmin_u).astype(np.uint64) < np.uint64(_DENSE_INT_FACTORIZE_MAX_SPAN):
+      span = (kmax_u - kmin_u).astype(np.int64) + 1
+      shifted = (arr - kmin_u).astype(np.int64)
+      ones = np.ones(n, dtype=np.int64)
+      counts = scatter_reduce(span, shifted, ones, op="add")
+      present = counts > 0
+      u_off = np.nonzero(present)[0]
+      uk = u_off.astype(arr.dtype) + kmin_u
+      if len(u_off) == span:
+        return uk, shifted
+      lut = np.cumsum(present.astype(np.int64)) - 1
+      return uk, lut[shifted]
+  else:
+    kmin = np.min(arr).astype(np.int64)
+    kmax = np.max(arr).astype(np.int64)
+    if (
+      kmax >= kmin and kmin > -1_000_000_000 and kmax < 1_000_000_000 and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN
+    ):
+      span = kmax - kmin + 1
+      shifted = arr.astype(np.int64) - kmin
+      ones = np.ones(n, dtype=np.int64)
+      counts = scatter_reduce(span, shifted, ones, op="add")
+      present = counts > 0
+      u_off = np.nonzero(present)[0]
+      uk = (u_off + kmin).astype(arr.dtype)
+      if len(u_off) == span:
+        return uk, shifted
+      lut = np.cumsum(present.astype(np.int64)) - 1
+      return uk, lut[shifted]
   uk, codes = np.unique(arr, return_inverse=True)
   return uk, codes.astype(np.int64)
 
@@ -269,20 +289,41 @@ def _factorize_column(col):
       n_v = len(valid_vals)
       if n_v == 0:
         return np.empty(0, dtype=raw.dtype), np.zeros(len(raw), dtype=np.int64), kv
-      kmin = np.min(valid_vals).astype(np.int64)
-      kmax = np.max(valid_vals).astype(np.int64)
-      if kmin > -1_000_000_000 and kmax < 1_000_000_000 and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN:
-        span = kmax - kmin + 1
-        raw_i64 = raw.astype(np.int64)
-        shifted_safe = np.where(kv, raw_i64 - kmin, 0)
-        ones = np.ones(len(raw), dtype=np.int64)
-        counts = scatter_reduce(span, shifted_safe, ones, op="add", where=kv)
-        present = counts > 0
-        u_off = np.nonzero(present)[0]
-        uk = (u_off + kmin).astype(raw.dtype)
-        lut = np.cumsum(present.astype(np.int64)) - 1
-        codes = np.where(kv, lut[shifted_safe], 0).astype(np.int64)
-        return uk, codes, kv
+      if raw.dtype.kind == "u":
+        kmin_u = np.min(valid_vals)
+        kmax_u = np.max(valid_vals)
+        if kmax_u >= kmin_u and (kmax_u - kmin_u).astype(np.uint64) < np.uint64(_DENSE_INT_FACTORIZE_MAX_SPAN):
+          span = (kmax_u - kmin_u).astype(np.int64) + 1
+          safe_raw = np.where(kv, raw, kmin_u)
+          shifted_safe = (safe_raw - kmin_u).astype(np.int64)
+          ones = np.ones(len(raw), dtype=np.int64)
+          counts = scatter_reduce(span, shifted_safe, ones, op="add", where=kv)
+          present = counts > 0
+          u_off = np.nonzero(present)[0]
+          uk = u_off.astype(raw.dtype) + kmin_u
+          lut = np.cumsum(present.astype(np.int64)) - 1
+          codes = np.where(kv, lut[shifted_safe], 0).astype(np.int64)
+          return uk, codes, kv
+      else:
+        kmin = np.min(valid_vals).astype(np.int64)
+        kmax = np.max(valid_vals).astype(np.int64)
+        if (
+          kmax >= kmin
+          and kmin > -1_000_000_000
+          and kmax < 1_000_000_000
+          and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN
+        ):
+          span = kmax - kmin + 1
+          safe_raw_i64 = np.where(kv, raw.astype(np.int64), kmin)
+          shifted_safe = safe_raw_i64 - kmin
+          ones = np.ones(len(raw), dtype=np.int64)
+          counts = scatter_reduce(span, shifted_safe, ones, op="add", where=kv)
+          present = counts > 0
+          u_off = np.nonzero(present)[0]
+          uk = (u_off + kmin).astype(raw.dtype)
+          lut = np.cumsum(present.astype(np.int64)) - 1
+          codes = np.where(kv, lut[shifted_safe], 0).astype(np.int64)
+          return uk, codes, kv
     uk = np.unique(raw[kv])
     m_k = len(uk)
     pos = np.searchsorted(uk, raw)
@@ -2148,8 +2189,18 @@ class GroupBy:
       return DataFrame(Table(cols))
     return Series(out, "")
 
-  def _sum_col_memo(self, col_name: str, col, memo: dict[str, Any]):
-    key = col_name + "\x00sum"
+  def _sum_col_memo(self, col_name: str, col, memo: dict[str, Any], as_float64: bool = False):
+    raw = col.data if isinstance(col, MaskedArray) else col
+    is_f64 = raw.dtype == np.float64
+    if as_float64 or is_f64:
+      key = col_name + "\x00sum\x00float64"
+      if key in memo:
+        return memo[key], memo
+      mask = self._col_valid_mask(col)
+      vals = raw if is_f64 else raw.astype(np.float64)
+      res = scatter_reduce(self.n_groups, self.keys, vals, op="add", where=mask)
+      return res, {**memo, key: res}
+    key = col_name + "\x00sum\x00raw"
     if key in memo:
       return memo[key], memo
     res = self._agg_col(col, "add")
@@ -2163,9 +2214,9 @@ class GroupBy:
     return res, {**memo, key: res}
 
   def _mean_col_memo(self, col_name: str, col, memo: dict[str, Any]):
-    s, memo = self._sum_col_memo(col_name, col, memo)
+    s, memo = self._sum_col_memo(col_name, col, memo, as_float64=True)
     c, memo = self._count_col_memo(col_name, col, memo)
-    return s.astype(np.float64) / c.astype(np.float64), memo
+    return s / c.astype(np.float64), memo
 
   def _var_col_memo(self, col_name: str, col, ddof=1, memo: dict[str, Any] | None = None):
     if memo is None:
@@ -2173,9 +2224,8 @@ class GroupBy:
     raw = col.data if isinstance(col, MaskedArray) else col
     x = raw.astype(np.float64)
     mask = self._col_valid_mask(col)
-    s1_raw, memo = self._sum_col_memo(col_name, col, memo)
+    s1, memo = self._sum_col_memo(col_name, col, memo, as_float64=True)
     c_raw, memo = self._count_col_memo(col_name, col, memo)
-    s1 = s1_raw.astype(np.float64)
     c = c_raw.astype(np.float64)
     if self.n_groups == 0:
       return np.empty(0, dtype=np.float64), memo

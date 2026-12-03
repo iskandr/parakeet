@@ -317,3 +317,90 @@ def test_from_pandas_zero_copy_fast_path_skips_arrow_stream():
   assert np.shares_memory(df["dept"].values, dept)
   assert np.shares_memory(df["sal"].values, sal)
   assert np.shares_memory(df["act"].values, act)
+
+
+def test_groupby_var_std_mean_preserve_float64_accumulator_no_int64_overflow():
+  """Regression test for Codex P1: var/std/mean on large int64 values must accumulate sums in float64."""
+
+  @par.jit
+  def _agg_var_std(df):
+    return df.groupby("k").agg({"vout": ("v", "var"), "sout": ("v", "std"), "mout": ("v", "mean")})
+
+  @par.jit
+  def _agg_with_sum(df):
+    return df.groupby("k").agg({"tot": ("v", "sum"), "mout": ("v", "mean"), "vout": ("v", "var"), "sout": ("v", "std")})
+
+  @par.jit
+  def _series_agg(df):
+    return df.groupby("k")["v"].agg(["sum", "mean", "var", "std"])
+
+  k = np.array([0, 0], dtype=np.int64)
+  v = np.array([1 << 62, 1 << 62], dtype=np.int64)
+  df = ppd.DataFrame.from_dict({"k": k, "v": v})
+
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      out1 = _agg_var_std(df)
+      np.testing.assert_allclose(out1["vout"].values, np.array([0.0]), atol=0.0)
+      np.testing.assert_allclose(out1["sout"].values, np.array([0.0]), atol=0.0)
+      np.testing.assert_allclose(out1["mout"].values, np.array([float(1 << 62)]), rtol=1e-12)
+
+      out2 = _agg_with_sum(df)
+      np.testing.assert_allclose(out2["vout"].values, np.array([0.0]), atol=0.0)
+      np.testing.assert_allclose(out2["sout"].values, np.array([0.0]), atol=0.0)
+      np.testing.assert_allclose(out2["mout"].values, np.array([float(1 << 62)]), rtol=1e-12)
+
+      out3 = _series_agg(df)
+      np.testing.assert_allclose(out3["var"].values, np.array([0.0]), atol=0.0)
+      np.testing.assert_allclose(out3["std"].values, np.array([0.0]), atol=0.0)
+      np.testing.assert_allclose(out3["mean"].values, np.array([float(1 << 62)]), rtol=1e-12)
+
+
+def test_groupby_uint64_large_keys_and_masked_uint64_keys():
+  """Regression test for Codex P1: uint64 keys >= 2**63 must check range in unsigned arithmetic before int64 cast."""
+
+  @par.jit
+  def _dyn_sum(df):
+    return df.groupby("k").agg({"s": ("v", "sum"), "c": ("v", "count")})
+
+  # Wide span with 2**63 (would wrap negative if cast to int64 before range check)
+  k_wide = np.array([0, 1 << 63], dtype=np.uint64)
+  v_wide = np.array([3.0, 4.0], dtype=np.float64)
+
+  # High-value dense uint64 span [2**63, 2**63 + 5]
+  base = np.uint64(1 << 63)
+  k_dense_hi = np.array([base + np.uint64(5), base, base + np.uint64(5)], dtype=np.uint64)
+  v_dense_hi = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+  # Masked wide uint64 keys
+  mk_wide = MaskedArray(np.array([0, 999, 1 << 63], dtype=np.uint64), np.array([True, False, True]))
+  mv_wide = np.array([3.0, 999.0, 4.0], dtype=np.float64)
+
+  # Masked high-value dense uint64 keys (invalid lane holds 0 < kmin to test unsigned underflow safety)
+  mk_dense_hi = MaskedArray(
+    np.array([base + np.uint64(5), np.uint64(0), base, base + np.uint64(5)], dtype=np.uint64),
+    np.array([True, False, True, True]),
+  )
+  mv_dense_hi = np.array([1.0, 999.0, 2.0, 3.0], dtype=np.float64)
+
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      out_w = _dyn_sum(ppd.DataFrame.from_dict({"k": k_wide, "v": v_wide}))
+      np.testing.assert_array_equal(out_w["k"].values, np.array([0, 1 << 63], dtype=np.uint64))
+      np.testing.assert_allclose(out_w["s"].values, np.array([3.0, 4.0]), rtol=1e-12)
+      np.testing.assert_array_equal(out_w["c"].values, np.array([1, 1], dtype=np.int64))
+
+      out_dh = _dyn_sum(ppd.DataFrame.from_dict({"k": k_dense_hi, "v": v_dense_hi}))
+      np.testing.assert_array_equal(out_dh["k"].values, np.array([base, base + np.uint64(5)], dtype=np.uint64))
+      np.testing.assert_allclose(out_dh["s"].values, np.array([2.0, 4.0]), rtol=1e-12)
+      np.testing.assert_array_equal(out_dh["c"].values, np.array([1, 2], dtype=np.int64))
+
+      out_mw = _dyn_sum(ppd.DataFrame.from_dict({"k": mk_wide, "v": mv_wide}))
+      np.testing.assert_array_equal(out_mw["k"].values, np.array([0, 1 << 63], dtype=np.uint64))
+      np.testing.assert_allclose(out_mw["s"].values, np.array([3.0, 4.0]), rtol=1e-12)
+      np.testing.assert_array_equal(out_mw["c"].values, np.array([1, 1], dtype=np.int64))
+
+      out_mdh = _dyn_sum(ppd.DataFrame.from_dict({"k": mk_dense_hi, "v": mv_dense_hi}))
+      np.testing.assert_array_equal(out_mdh["k"].values, np.array([base, base + np.uint64(5)], dtype=np.uint64))
+      np.testing.assert_allclose(out_mdh["s"].values, np.array([2.0, 4.0]), rtol=1e-12)
+      np.testing.assert_array_equal(out_mdh["c"].values, np.array([1, 2], dtype=np.int64))
