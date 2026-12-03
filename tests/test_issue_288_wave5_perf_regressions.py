@@ -488,3 +488,41 @@ def test_issue288_schedule_upper_bound_soundness_edge_cases():
   )
   schedule.schedule_ops(fn3, target=gpu_target)
   assert red3.schedule is not None and red3.schedule.is_parallel
+
+  # Case 4: reversed assignment order `x = 4; x = big; m = x` must not leak Const(4) via facts.defs
+  fsc4 = ir.Scope("function")
+  big4 = ir.Var("big", ops.I)
+  x4 = ir.Var("x", ops.I)
+  m4 = ir.Var("m", ops.I)
+  arr4 = ir.Var("arr", BufType(Float64))
+  red4, res4 = _make_reduce(m4, arr4, fsc4)
+  fn4 = ir.Function(
+    "mutable_const_first",
+    [big4, ir.ArrayParam(arr4, ir.Var("co", ops.I), (ir.Var("cn", ops.I),), None)],
+    [ir.Assign(x4, ir.Const(4, ops.I)), ir.Assign(x4, big4), ir.Assign(m4, x4), red4],
+    [res4],
+    fsc4,
+  )
+  schedule.schedule_ops(fn4, target=gpu_target)
+  assert red4.schedule is not None and red4.schedule.is_parallel
+
+  # Case 5: _entry_has_cpu_loops must NOT skip an unrelated large ForRange in orelse
+  from parakeet.backends.c import _entry_has_cpu_loops
+
+  flag = ir.Var("flag", ops.I)
+  iv5 = ir.Var("i5", ops.I)
+  p_loop = ir.ParLoop(
+    ir.Const(16, ops.I),
+    ir.Const(4, ops.I),
+    ir.Var("ch", ops.I),
+    ir.Var("st", ops.I),
+    ir.Var("sp", ops.I),
+    [],
+    ir.Scope("par"),
+  )
+  unrelated_if = ir.If(
+    ops.cmp("ge", flag, ir.Const(1, ops.I)),
+    [p_loop],
+    [ir.ForRange(iv5, ir.Const(0, ops.I), ir.Const(10_000_000, ops.I), ir.Const(1, ops.I), [], ir.Scope("for"))],
+  )
+  assert _entry_has_cpu_loops([unrelated_if], {}) is True

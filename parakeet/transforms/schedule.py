@@ -52,20 +52,45 @@ def _simd_reduce_op(f: ir.Fold) -> str | None:
   return None
 
 
-def _const_int(e: ir.Expr, facts: IndexFacts, depth: int = 0) -> int | None:
-  """Return integer constant value of ``e`` via ``facts.const`` / ``facts.defs``."""
+def _const_int(
+  e: ir.Expr,
+  facts: IndexFacts,
+  depth: int = 0,
+  *,
+  mutable_uids: frozenset[int] = frozenset(),
+) -> int | None:
+  """Return statically sound integer constant value of ``e`` without chasing mutable vars."""
   if depth > 8:
     return None
-  if hasattr(facts, "const"):
-    c = facts.const(e)
-    if c is not None:
-      return int(c)
   if isinstance(e, ir.Const) and isinstance(e.value, (int, bool)):
     return int(e.value)
-  if isinstance(e, ir.Var) and hasattr(facts, "defs"):
-    defn = facts.defs.get(e.uid)
-    if defn is not None:
-      return _const_int(defn, facts, depth + 1)
+  if isinstance(e, ir.Var):
+    if e.uid in mutable_uids:
+      return None
+    if hasattr(facts, "defs"):
+      defn = facts.defs.get(e.uid)
+      if defn is not None:
+        return _const_int(defn, facts, depth + 1, mutable_uids=mutable_uids)
+    return None
+  if isinstance(e, ir.Cast):
+    if e.type == ops.I and e.arg.type.strong.kind in "iu":
+      return _const_int(e.arg, facts, depth + 1, mutable_uids=mutable_uids)
+    return None
+  if isinstance(e, ir.Prim) and len(e.args) == 2:
+    a = _const_int(e.args[0], facts, depth + 1, mutable_uids=mutable_uids)
+    b = _const_int(e.args[1], facts, depth + 1, mutable_uids=mutable_uids)
+    if a is None or b is None:
+      return None
+    if e.op == "add":
+      return a + b
+    if e.op == "sub" and e.type.strong.kind == "i":
+      return a - b
+    if e.op == "mul":
+      return a * b
+    if e.op == "min":
+      return min(a, b)
+    if e.op == "max":
+      return max(a, b)
   return None
 
 
@@ -128,7 +153,7 @@ def _expr_upper_bound(
   """Return a statically sound constant upper bound on integer expression ``e``."""
   if depth > 8:
     return None
-  c = _const_int(e, facts)
+  c = _const_int(e, facts, mutable_uids=mutable_uids)
   if c is not None:
     return c
   if isinstance(e, ir.Var):
@@ -166,7 +191,7 @@ def _expr_upper_bound(
       # Unsigned subtraction wraps modulo 2^w when a < b, invalidating ua - cb.
       if e.type.strong.kind == "i":
         ua = _expr_upper_bound(e.args[0], facts, upper, depth + 1, mutable_uids=mutable_uids, in_def=in_def)
-        cb = _const_int(e.args[1], facts)
+        cb = _const_int(e.args[1], facts, mutable_uids=mutable_uids)
         if ua is not None and cb is not None:
           return ua - cb
       return None
@@ -194,52 +219,69 @@ def _shape_upper_bound(
   return total
 
 
-def _record_cond_upper(cond: ir.Expr, facts: IndexFacts, upper: dict[int, int]) -> None:
+def _record_cond_upper(
+  cond: ir.Expr,
+  facts: IndexFacts,
+  upper: dict[int, int],
+  *,
+  mutable_uids: frozenset[int] = frozenset(),
+) -> None:
   """Record constant upper bounds ``v <= c`` implied by a true boolean ``cond``."""
   if isinstance(cond, ir.Prim):
     if cond.op == "and" and len(cond.args) == 2:
-      _record_cond_upper(cond.args[0], facts, upper)
-      _record_cond_upper(cond.args[1], facts, upper)
+      _record_cond_upper(cond.args[0], facts, upper, mutable_uids=mutable_uids)
+      _record_cond_upper(cond.args[1], facts, upper, mutable_uids=mutable_uids)
       return
     if len(cond.args) == 2:
       lhs, rhs = cond.args
       if cond.op in ("le", "lt", "eq"):
-        cr = _const_int(rhs, facts)
+        cr = _const_int(rhs, facts, mutable_uids=mutable_uids)
         if isinstance(lhs, ir.Var) and cr is not None:
           ub = cr - 1 if cond.op == "lt" else cr
           prev = upper.get(lhs.uid)
           upper[lhs.uid] = ub if prev is None else min(prev, ub)
       if cond.op in ("ge", "gt", "eq"):
-        cl = _const_int(lhs, facts)
+        cl = _const_int(lhs, facts, mutable_uids=mutable_uids)
         if isinstance(rhs, ir.Var) and cl is not None:
           ub = cl - 1 if cond.op == "gt" else cl
           prev = upper.get(rhs.uid)
           upper[rhs.uid] = ub if prev is None else min(prev, ub)
 
 
-def _positivity_guard_var(cond: ir.Expr, facts: IndexFacts) -> ir.Var | None:
+def _positivity_guard_var(
+  cond: ir.Expr,
+  facts: IndexFacts,
+  *,
+  mutable_uids: frozenset[int] = frozenset(),
+) -> ir.Var | None:
   """If ``cond`` is equivalent to ``v > 0`` (or ``v >= 1``), return ``v``."""
   if not (isinstance(cond, ir.Prim) and len(cond.args) == 2):
     return None
   lhs, rhs = cond.args
-  if cond.op == "gt" and isinstance(lhs, ir.Var) and _const_int(rhs, facts) == 0:
+  if cond.op == "gt" and isinstance(lhs, ir.Var) and _const_int(rhs, facts, mutable_uids=mutable_uids) == 0:
     return lhs
-  if cond.op == "ge" and isinstance(lhs, ir.Var) and _const_int(rhs, facts) == 1:
+  if cond.op == "ge" and isinstance(lhs, ir.Var) and _const_int(rhs, facts, mutable_uids=mutable_uids) == 1:
     return lhs
-  if cond.op == "lt" and isinstance(rhs, ir.Var) and _const_int(lhs, facts) == 0:
+  if cond.op == "lt" and isinstance(rhs, ir.Var) and _const_int(lhs, facts, mutable_uids=mutable_uids) == 0:
     return rhs
-  if cond.op == "le" and isinstance(rhs, ir.Var) and _const_int(lhs, facts) == 1:
+  if cond.op == "le" and isinstance(rhs, ir.Var) and _const_int(lhs, facts, mutable_uids=mutable_uids) == 1:
     return rhs
   return None
 
 
-def _record_if_check_upper(s: ir.If, facts: IndexFacts, upper: dict[int, int]) -> None:
+def _record_if_check_upper(
+  s: ir.If,
+  facts: IndexFacts,
+  upper: dict[int, int],
+  *,
+  mutable_uids: frozenset[int] = frozenset(),
+) -> None:
   """If ``s`` is ``if (v > 0): ... check (v <= C) ...`` with empty ``orelse`` and
   ``C >= 0`` and ``v`` is never mutated anywhere inside ``s.then``, then
   ``v <= C`` holds unconditionally after ``s``."""
   if s.orelse:
     return
-  v = _positivity_guard_var(s.cond, facts)
+  v = _positivity_guard_var(s.cond, facts, mutable_uids=mutable_uids)
   if v is None:
     return
   if any(u.uid == v.uid for st in ir.walk_stmts(s.then) for u in ir.stmt_defs(st)):
@@ -247,7 +289,7 @@ def _record_if_check_upper(s: ir.If, facts: IndexFacts, upper: dict[int, int]) -
   branch_upper: dict[int, int] = {}
   for st in s.then:
     if isinstance(st, ir.Check):
-      _record_cond_upper(st.cond, facts, branch_upper)
+      _record_cond_upper(st.cond, facts, branch_upper, mutable_uids=mutable_uids)
     elif any(isinstance(u, (ir.Break, ir.Continue)) for u in ir.walk_stmts([st])):
       break
   ub = branch_upper.get(v.uid)
@@ -682,7 +724,7 @@ def _schedule_stmt(
 
   if isinstance(s, ir.If):
     then_upper = dict(upper)
-    _record_cond_upper(s.cond, facts, then_upper)
+    _record_cond_upper(s.cond, facts, then_upper, mutable_uids=mutable_uids)
     _schedule_block(
       s.then,
       facts=facts,
@@ -707,6 +749,8 @@ def _schedule_stmt(
 
   if isinstance(s, (ir.ForRange, ir.While)):
     mutated = {v.uid for st in ir.walk_stmts(s.body) for v in ir.stmt_defs(st)}
+    if isinstance(s, ir.ForRange):
+      mutated.add(s.var.uid)
     loop_upper = {uid: ub for uid, ub in upper.items() if uid not in mutated}
     _schedule_block(
       s.body,
@@ -756,7 +800,7 @@ def _schedule_block(
       enclosing=enclosing,
     )
     if isinstance(s, ir.Check):
-      _record_cond_upper(s.cond, facts, upper)
+      _record_cond_upper(s.cond, facts, upper, mutable_uids=mutable_uids)
     elif isinstance(s, ir.If):
       for st in ir.walk_stmts(s.then) if s.then else ():
         for v in ir.stmt_defs(st):
@@ -764,8 +808,10 @@ def _schedule_block(
       for st in ir.walk_stmts(s.orelse) if s.orelse else ():
         for v in ir.stmt_defs(st):
           upper.pop(v.uid, None)
-      _record_if_check_upper(s, facts, upper)
+      _record_if_check_upper(s, facts, upper, mutable_uids=mutable_uids)
     elif isinstance(s, (ir.ForRange, ir.While)):
+      if isinstance(s, ir.ForRange):
+        upper.pop(s.var.uid, None)
       for st in ir.walk_stmts(s.body):
         for v in ir.stmt_defs(st):
           upper.pop(v.uid, None)
