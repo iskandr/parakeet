@@ -231,6 +231,26 @@ def _mlp_mean_loss(x, w1, w2):
   return np.mean(h @ w2)
 
 
+def _exp_mean_bad(x):
+  return np.exp(np.mean(x))
+
+
+def _batch_norm_bad(x):
+  m = np.mean(x, axis=0, keepdims=True)
+  v = np.mean((x - m) ** 2, axis=0, keepdims=True)
+  return (x - m) / np.sqrt(v + np.float32(1e-5))
+
+
+def _scatter_add_hist(idx, vals):
+  h = np.zeros(128, dtype=np.float32)
+  np.add.at(h, idx, vals)
+  return h
+
+
+def _filter_gt_thresh(x):
+  return x[x > np.float32(0.5)]
+
+
 def _pairwise_1nn(q, r):
   d2 = np.sum((q[:, None, :] - r[None, :, :]) ** 2, axis=-1)
   return np.argmin(d2, axis=-1)
@@ -388,23 +408,31 @@ def run_single_1nn_case(
   budget_bytes: int,
   backend: str,
   case_name: str = "case8_1nn",
+  auto_budget: bool = False,
 ) -> CaseRecord:
   """Execute Case 8 (Pairwise 1-NN) with real chunk-boundary and tail-chunk verification."""
   _ensure_numpy()
   import parakeet as par
-  from parakeet.backends.cuda import cuda_allocator_stats
-  from parakeet.transforms.memory_budget import estimate_peak_footprint
+  from parakeet.backends.cuda import cuda_allocator_stats, override_cuda_mem_info, query_cuda_mem_info
+  from parakeet.transforms.memory_budget import estimate_peak_footprint, run_with_vram_budget
 
   rng = np.random.default_rng(27208)
   r = rng.normal(0.0, 1.0, size=(n_r, d)).astype(np.float32)
   q = _make_nonuniform_matrix(n_q, d, seed=27209)
 
+  real_cuda = backend == "cuda" and os.environ.get("PARAKEET_CUDA_SIMULATE", "0") != "1"
+  eff_budget = budget_bytes
+  if auto_budget and real_cuda:
+    info = query_cuda_mem_info()
+    if info is not None and info[1] > 0:
+      eff_budget = max(1, int(info[0] * 0.80))
+
   j_1nn = par.jit(_pairwise_1nn, backend=backend)
-  full_peak, chunk_sz, n_chunks, tail_chunk, unk = _predict_chunk_plan(j_1nn, (q, r), backend, budget_bytes)
+  full_peak, chunk_sz, n_chunks, tail_chunk, unk = _predict_chunk_plan(j_1nn, (q, r), backend, eff_budget)
   assert unk == (), f"pairwise_1nn had unknown_allocs={unk}"
-  assert chunk_sz > 0, f"pairwise_1nn could not choose a chunk size within budget={budget_bytes}"
+  assert chunk_sz > 0, f"pairwise_1nn could not choose a chunk size within budget={eff_budget}"
   assert n_chunks >= 2, (
-    f"expected multi-chunk streaming (got n_chunks={n_chunks}, full_peak={full_peak}, budget={budget_bytes})"
+    f"expected multi-chunk streaming (got n_chunks={n_chunks}, full_peak={full_peak}, budget={eff_budget})"
   )
 
   spec = j_1nn.specialize(q, r)
@@ -413,17 +441,27 @@ def run_single_1nn_case(
   chunk_peak = estimate_peak_footprint(
     spec.function, [q[:chunk_sz], r], max_device_chunks=_spec_max_device_chunks(spec)
   ).peak_bytes
-  assert chunk_peak <= budget_bytes, f"chunk_peak={chunk_peak} exceeds budget={budget_bytes}"
+  assert chunk_peak <= eff_budget, f"chunk_peak={chunk_peak} exceeds budget={eff_budget}"
 
   alloc_before = cuda_allocator_stats()
   t0 = time.perf_counter()
-  with _VramPeakMonitor(enabled=(backend == "cuda" and os.environ.get("PARAKEET_CUDA_SIMULATE", "0") != "1")) as mon:
-    with par.options(vram_budget_bytes=budget_bytes, backend=backend):
-      got = np.asarray(j_1nn(q, r))
+  with _VramPeakMonitor(enabled=real_cuda) as mon:
+    if auto_budget:
+      if real_cuda:
+        with par.options(memory_budget="auto", vram_budget_bytes=0, backend=backend):
+          got = np.asarray(j_1nn(q, r))
+      else:
+        sim_free = int(budget_bytes / 0.80)
+        with override_cuda_mem_info(lambda: (sim_free, sim_free * 2)):
+          with par.options(memory_budget="auto", vram_budget_bytes=0, backend=backend):
+            got = np.asarray(run_with_vram_budget(j_1nn, (q, r), backend, auto_mode=True))
+    else:
+      with par.options(vram_budget_bytes=budget_bytes, backend=backend):
+        got = np.asarray(j_1nn(q, r))
   elapsed = time.perf_counter() - t0
   alloc_after = cuda_allocator_stats()
 
-  status = _verify_physical_vram_cap(case_name, mon, budget_bytes, PERMITTED_RUNTIME_OVERHEAD_BYTES)
+  status = _verify_physical_vram_cap(case_name, mon, eff_budget, PERMITTED_RUNTIME_OVERHEAD_BYTES)
   assert got.shape == (n_q,)
   probes = _boundary_probe_indices(n_q, chunk_sz, margin=4)
   q_p = q[probes]
@@ -441,7 +479,7 @@ def run_single_1nn_case(
     tail_chunk=tail_chunk,
     predicted_full_bytes=full_peak,
     predicted_chunk_bytes=chunk_peak,
-    budget_bytes=budget_bytes,
+    budget_bytes=eff_budget,
     permitted_overhead_bytes=PERMITTED_RUNTIME_OVERHEAD_BYTES,
     unknown_allocs=unk,
     allocator_before=alloc_before,
@@ -462,18 +500,20 @@ def run_oom_stress_suite(
   scale: str = "small",
   backend: str = "c",
   run_cold_1nn: bool = False,
+  auto_budget: bool = False,
 ) -> list[CaseRecord]:
-  """Run all 8 out-of-core validation cases with strict numerical assertions.
+  """Run all out-of-core validation cases with strict numerical assertions.
 
   ``scale="small"`` runs a fast local deterministic fixture (~4-8 MiB inputs
-  under a ~1 MiB budget, forcing uneven multi-chunk streaming with short final
+  under a ~512 KiB budget, forcing uneven multi-chunk streaming with short final
   chunks). ``scale="t4_16gb"`` runs the full 20-36 GB stress suite under a
-  budget sized for a physical 16 GB Tesla T4.
+  budget sized for a physical 16 GB Tesla T4. ``auto_budget=True`` exercises
+  ``memory_budget="auto"`` with zero explicit ``vram_budget_bytes``.
   """
   _ensure_numpy()
   import parakeet as par
-  from parakeet.backends.cuda import cuda_allocator_stats
-  from parakeet.transforms.memory_budget import estimate_peak_footprint
+  from parakeet.backends.cuda import cuda_allocator_stats, override_cuda_mem_info, query_cuda_mem_info
+  from parakeet.transforms.memory_budget import estimate_peak_footprint, run_with_vram_budget
 
   if scale == "t4_16gb":
     budget = 3 * 1024**3  # 3 GiB strict budget on 16 GB T4
@@ -484,6 +524,8 @@ def run_oom_stress_suite(
     n_sm, d_sm = 30_000_003, 128
     n_mlp, d_in, d_hid, d_mlp_out = 39_062_503, 128, 32, 16  # ~20 GB X
     n_q, n_r, d_nn = 140_625_003, 512, 32  # ~18 GB Q x 512 R
+    n_scatter = 2_000_000_003  # ~24 GB (int64 idx + float32 vals)
+    n_filter = 5_000_000_003  # ~20 GB float32
   else:
     # Deterministic local fixture: prime/uneven leading extents guarantee a short final chunk!
     budget = 512 * 1024  # 512 KiB
@@ -494,14 +536,21 @@ def run_oom_stress_suite(
     n_sm, d_sm = 4_003, 64  # ~1.0 MiB
     n_mlp, d_in, d_hid, d_mlp_out = 10_003, 64, 16, 8  # ~2.56 MiB
     n_q, n_r, d_nn = 6_003, 129, 32  # non-multiple of 64 R=129!
+    n_scatter = 160_003  # ~1.92 MiB (int64 idx + float32 vals)
+    n_filter = 200_003  # ~0.8 MiB float32 (~3.2 MiB worst-case with idx + out)
 
   real_cuda = backend == "cuda" and os.environ.get("PARAKEET_CUDA_SIMULATE", "0") != "1"
   records: list[CaseRecord] = []
 
   def _run_case(name: str, jfn, args: tuple, check_fn) -> CaseRecord:
-    full_peak, chunk_sz, n_chunks, tail_chunk, unk = _predict_chunk_plan(jfn, args, backend, budget)
-    assert chunk_sz > 0, f"{name}: failed to choose chunk size for budget={budget}"
-    assert n_chunks >= 2, f"{name}: expected >=2 chunks (got {n_chunks}, full_peak={full_peak}, budget={budget})"
+    eff_budget = budget
+    if auto_budget and real_cuda:
+      info = query_cuda_mem_info()
+      if info is not None and info[1] > 0:
+        eff_budget = max(1, int(info[0] * 0.80))
+    full_peak, chunk_sz, n_chunks, tail_chunk, unk = _predict_chunk_plan(jfn, args, backend, eff_budget)
+    assert chunk_sz > 0, f"{name}: failed to choose chunk size for budget={eff_budget}"
+    assert n_chunks >= 2, f"{name}: expected >=2 chunks (got {n_chunks}, full_peak={full_peak}, budget={eff_budget})"
     assert tail_chunk != chunk_sz or (args[0].shape[0] % chunk_sz == 0), f"{name}: invalid tail_chunk"
     spec = jfn.specialize(*args)
     from parakeet.transforms.memory_budget import _spec_max_device_chunks
@@ -511,17 +560,27 @@ def run_oom_stress_suite(
     chunk_peak = estimate_peak_footprint(
       spec.function, sample_args, max_device_chunks=_spec_max_device_chunks(spec)
     ).peak_bytes
-    assert chunk_peak <= budget, f"{name}: chunk_peak={chunk_peak} > budget={budget}"
+    assert chunk_peak <= eff_budget, f"{name}: chunk_peak={chunk_peak} > budget={eff_budget}"
 
     alloc_before = cuda_allocator_stats()
     t0 = time.perf_counter()
     with _VramPeakMonitor(enabled=real_cuda) as mon:
-      with par.options(vram_budget_bytes=budget, backend=backend):
-        got = jfn(*args)
+      if auto_budget:
+        if real_cuda:
+          with par.options(memory_budget="auto", vram_budget_bytes=0, backend=backend):
+            got = jfn(*args)
+        else:
+          sim_free = int(budget / 0.80)
+          with override_cuda_mem_info(lambda: (sim_free, sim_free * 2)):
+            with par.options(memory_budget="auto", vram_budget_bytes=0, backend=backend):
+              got = run_with_vram_budget(jfn, args, backend, auto_mode=True)
+      else:
+        with par.options(vram_budget_bytes=budget, backend=backend):
+          got = jfn(*args)
     elapsed = time.perf_counter() - t0
     alloc_after = cuda_allocator_stats()
 
-    status = _verify_physical_vram_cap(name, mon, budget, PERMITTED_RUNTIME_OVERHEAD_BYTES)
+    status = _verify_physical_vram_cap(name, mon, eff_budget, PERMITTED_RUNTIME_OVERHEAD_BYTES)
     check_fn(got, chunk_sz, args)
     rec = CaseRecord(
       name=name,
@@ -533,7 +592,7 @@ def run_oom_stress_suite(
       tail_chunk=tail_chunk,
       predicted_full_bytes=full_peak,
       predicted_chunk_bytes=chunk_peak,
-      budget_bytes=budget,
+      budget_bytes=eff_budget,
       permitted_overhead_bytes=PERMITTED_RUNTIME_OVERHEAD_BYTES,
       unknown_allocs=unk,
       allocator_before=alloc_before,
@@ -577,7 +636,9 @@ def run_oom_stress_suite(
     for s in range(0, n_red, 8192):
       xb = x_in[s : min(s + 8192, n_red)].astype(np.float64)
       ref += float(np.sum(xb * xb))
-    np.testing.assert_allclose(float(got), ref, rtol=1e-3, atol=1e-2)
+    # Summing 5.12B float32 values in float32 incurs ~1.5e-3 rounding drift vs float64
+    tol = 5e-3 if scale == "t4_16gb" else 1e-3
+    np.testing.assert_allclose(float(got), ref, rtol=tol, atol=1e-2)
 
   _run_case("case2_sum_sq_reduce", j_red, (x2,), _chk_red)
   del x2
@@ -630,35 +691,31 @@ def run_oom_stress_suite(
   _run_case("case5_softmax_2d", j_sm, (x5,), _chk_sm)
   del x5
 
-  # Case 6: Negative soundness — global mean & mean-MLP grad MUST decline (never return num_chunks * result)
+  # Case 6: Negative soundness — nonlinear post-mean & batch-coupled ops MUST decline cleanly
   x6 = _make_nonuniform_matrix(n_mlp, d_in, seed=27206)
   w1_6 = (rng.normal(size=(d_in, d_hid)) * 0.1).astype(np.float32)
   w2_6 = (rng.normal(size=(d_hid, d_mlp_out)) * 0.1).astype(np.float32)
-  j_mean0 = par.jit(_mean_axis0, backend=backend)
-  mean_grad_fn = par.grad(_mlp_mean_loss, argnum=(1, 2))
-
-  @par.jit(backend=backend)
-  def j_mlp_mean_grad(x, w1_p, w2_p):
-    return mean_grad_fn(x, w1_p, w2_p)
+  j_exp_mean = par.jit(_exp_mean_bad, backend=backend)
+  j_bn_bad = par.jit(_batch_norm_bad, backend=backend)
 
   t0 = time.perf_counter()
   with par.options(vram_budget_bytes=budget, backend=backend):
-    declined_mean = False
+    declined_exp_mean = False
     try:
-      j_mean0(x6)
+      j_exp_mean(x6)
     except MemoryError:
-      declined_mean = True
-    assert declined_mean, "mean(x, axis=0) MUST decline under tight vram_budget_bytes!"
+      declined_exp_mean = True
+    assert declined_exp_mean, "exp(mean(x)) MUST decline under tight vram_budget_bytes!"
 
-    declined_mgrad = False
+    declined_bn = False
     try:
-      j_mlp_mean_grad(x6, w1_6, w2_6)
+      j_bn_bad(x6)
     except MemoryError:
-      declined_mgrad = True
-    assert declined_mgrad, "grad(mean(MLP)) MUST decline under tight vram_budget_bytes!"
+      declined_bn = True
+    assert declined_bn, "batch_norm(x) MUST decline under tight vram_budget_bytes!"
   records.append(
     CaseRecord(
-      name="case6_negative_mean_soundness",
+      name="case6_negative_soundness",
       status="PASS",
       elapsed_s=time.perf_counter() - t0,
       extent=n_mlp,
@@ -698,11 +755,45 @@ def run_oom_stress_suite(
     np.testing.assert_allclose(np.asarray(dw2), ref_dw2, rtol=1e-3, atol=1e-2)
 
   _run_case("case7_mlp_vjp_grad", j_mlp_grad, (x6, w1_6, w2_6), _chk_mlp_grad)
+
+  # Case 7B: Weighted-mean streaming — mean(x, axis=0) & MLP VJP with np.mean loss!
+  j_mean0 = par.jit(_mean_axis0, backend=backend)
+
+  def _chk_mean0(got, _csz, case_args):
+    (x_in,) = case_args
+    ref_sum = np.zeros((d_in,), dtype=np.float64)
+    for s in range(0, n_mlp, 8192):
+      ref_sum += np.sum(x_in[s : min(s + 8192, n_mlp)].astype(np.float64), axis=0)
+    ref_mean = (ref_sum / float(n_mlp)).astype(np.float32)
+    tol = 2e-3 if scale == "t4_16gb" else 1e-4
+    np.testing.assert_allclose(np.asarray(got), ref_mean, rtol=tol, atol=tol)
+
+  _run_case("case7b_mean_axis0", j_mean0, (x6,), _chk_mean0)
+
+  mean_grad_fn = par.grad(_mlp_mean_loss, argnum=(1, 2))
+
+  @par.jit(backend=backend)
+  def j_mlp_mean_grad(x, w1_p, w2_p):
+    return mean_grad_fn(x, w1_p, w2_p)
+
+  def _chk_mlp_mean_grad(got, _csz, case_args):
+    x_in, w1_in, w2_in = case_args
+    dw1, dw2 = got
+    ref_dw1_s, ref_dw2_s = _numpy_mlp_grad_ref(x_in, w1_in, w2_in)
+    denom = float(n_mlp * d_mlp_out)
+    np.testing.assert_allclose(
+      np.asarray(dw1), (ref_dw1_s.astype(np.float64) / denom).astype(np.float32), rtol=1e-3, atol=1e-4
+    )
+    np.testing.assert_allclose(
+      np.asarray(dw2), (ref_dw2_s.astype(np.float64) / denom).astype(np.float32), rtol=1e-3, atol=1e-4
+    )
+
+  _run_case("case7c_mlp_mean_vjp_grad", j_mlp_mean_grad, (x6, w1_6, w2_6), _chk_mlp_mean_grad)
   del x6
 
   # Case 8A (WARM): Pairwise 1-NN directly after Cases 1-7 to verify arena eviction prevents starvation!
   rec_warm = run_single_1nn_case(
-    n_q=n_q, n_r=n_r, d=d_nn, budget_bytes=budget, backend=backend, case_name="case8a_1nn_warm"
+    n_q=n_q, n_r=n_r, d=d_nn, budget_bytes=budget, backend=backend, case_name="case8a_1nn_warm", auto_budget=auto_budget
   )
   records.append(rec_warm)
 
@@ -717,6 +808,8 @@ def run_oom_stress_suite(
       "--backend",
       backend,
     ]
+    if auto_budget:
+      cmd.append("--auto-budget")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
       raise RuntimeError(f"Cold 1-NN subprocess failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
@@ -726,6 +819,42 @@ def run_oom_stress_suite(
     cold_dict["unknown_allocs"] = tuple(cold_dict["unknown_allocs"])
     cold_dict["monitor_errors"] = tuple(cold_dict["monitor_errors"])
     records.append(CaseRecord(**cold_dict))
+
+  # Case 9: Out-of-core IndexScatter histogram (scatter_add) over uneven chunks
+  sc_rng = np.random.default_rng(27209)
+  sc_idx = sc_rng.integers(0, 128, size=(n_scatter,), dtype=np.int64)
+  sc_vals = sc_rng.normal(0.0, 1.0, size=(n_scatter,)).astype(np.float32)
+  j_hist = par.jit(_scatter_add_hist, backend=backend)
+
+  def _chk_hist(got, _csz, case_args):
+    idx_in, vals_in = case_args
+    ref_h = np.zeros(128, dtype=np.float64)
+    for s in range(0, n_scatter, 65536):
+      e = min(s + 65536, n_scatter)
+      np.add.at(ref_h, idx_in[s:e], vals_in[s:e].astype(np.float64))
+    atol = 1e-1 if scale == "t4_16gb" else 1e-2
+    np.testing.assert_allclose(np.asarray(got), ref_h.astype(np.float32), rtol=2e-3, atol=atol)
+
+  _run_case("case9_scatter_add_hist", j_hist, (sc_idx, sc_vals), _chk_hist)
+  del sc_idx, sc_vals
+
+  # Case 10: Out-of-core IndexFilter (`x[x > 0.5]`) over uneven chunks
+  flt_rng = np.random.default_rng(27210)
+  flt_x = flt_rng.normal(0.0, 1.0, size=(n_filter,)).astype(np.float32)
+  j_flt = par.jit(_filter_gt_thresh, backend=backend)
+
+  def _chk_flt(got, _csz, case_args):
+    (x_in,) = case_args
+    got_np = np.asarray(got)
+    ref_parts = []
+    for s in range(0, n_filter, 65536):
+      xb = x_in[s : min(s + 65536, n_filter)]
+      ref_parts.append(xb[xb > np.float32(0.5)])
+    ref_np = np.concatenate(ref_parts, axis=0)
+    np.testing.assert_array_equal(got_np, ref_np)
+
+  _run_case("case10_filter_gt_thresh", j_flt, (flt_x,), _chk_flt)
+  del flt_x
 
   return records
 
@@ -773,18 +902,18 @@ if modal is not None:
   )
 
   @app.function(image=gpu_image, gpu="T4", cpu=8, memory=65536, timeout=1800)
-  def run_modal_t4_stress(scale: str = "t4_16gb") -> list[dict[str, Any]]:
+  def run_modal_t4_stress(scale: str = "t4_16gb", auto_budget: bool = False) -> list[dict[str, Any]]:
     sys.path.insert(0, "/opt/parakeet")
     os.environ["PYTHONPATH"] = "/opt/parakeet"
     os.environ["PARAKEET_CUDA_SIMULATE"] = "0"
     subprocess.run(["nvidia-smi"], check=False)
-    recs = run_oom_stress_suite(scale=scale, backend="cuda", run_cold_1nn=True)
+    recs = run_oom_stress_suite(scale=scale, backend="cuda", run_cold_1nn=True, auto_budget=auto_budget)
     print(_format_records(recs), flush=True)
     return [asdict(r) for r in recs]
 
   @app.local_entrypoint()
-  def modal_main(scale: str = "t4_16gb"):
-    recs = run_modal_t4_stress.remote(scale=scale)
+  def modal_main(scale: str = "t4_16gb", auto_budget: bool = False):
+    recs = run_modal_t4_stress.remote(scale=scale, auto_budget=auto_budget)
     print(f"Completed {len(recs)} cases cleanly.")
 
 
@@ -793,6 +922,11 @@ def _cli() -> int:
   parser.add_argument("--local", action="store_true", help="Run local deterministic small fixture")
   parser.add_argument("--scale", choices=("small", "t4_16gb"), default="small")
   parser.add_argument("--backend", default="c")
+  parser.add_argument(
+    "--auto-budget",
+    action="store_true",
+    help="Test memory_budget='auto' mode with zero explicit vram_budget_bytes",
+  )
   parser.add_argument("--cold-1nn-only", action="store_true", help="Internal flag for cold subprocess 1-NN run")
   args = parser.parse_args()
 
@@ -805,6 +939,7 @@ def _cli() -> int:
         budget_bytes=3 * 1024**3,
         backend=args.backend,
         case_name="case8b_1nn_cold",
+        auto_budget=args.auto_budget,
       )
     else:
       rec = run_single_1nn_case(
@@ -814,11 +949,12 @@ def _cli() -> int:
         budget_bytes=512 * 1024,
         backend=args.backend,
         case_name="case8b_1nn_cold",
+        auto_budget=args.auto_budget,
       )
     print("COLD_1NN_JSON:" + json.dumps(asdict(rec)), flush=True)
     return 0
 
-  recs = run_oom_stress_suite(scale=args.scale, backend=args.backend, run_cold_1nn=True)
+  recs = run_oom_stress_suite(scale=args.scale, backend=args.backend, run_cold_1nn=True, auto_budget=args.auto_budget)
   print(_format_records(recs))
   return 0
 

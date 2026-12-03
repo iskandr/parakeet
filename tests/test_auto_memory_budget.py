@@ -154,12 +154,14 @@ def test_auto_mode_mru_fast_path_and_bounded_filter():
     assert key in cache
     assert cache[key] <= (16 * 1024**3) >> 1
 
-  # Bounded boolean filter also passes explicit budget when within upper bound,
-  # and fails cleanly when the budget is smaller than its proven upper bound.
+  # Bounded boolean filter passes directly within 1 MiB, streams in chunks within 512 B,
+  # and raises MemoryError when even a 1-element chunk cannot fit.
   with par.options(backend="c", memory_budget="1MiB"):
     np.testing.assert_allclose(_small_filter(x), x[x > np.float32(0.0)])
+  with par.options(backend="c", memory_budget=512):
+    np.testing.assert_allclose(_small_filter(x), x[x > np.float32(0.0)])
   with pytest.raises(MemoryError):
-    with par.options(backend="c", memory_budget=512):
+    with par.options(backend="c", memory_budget=1):
       _small_filter(x)
 
   # Genuinely data-dependent unbounded allocation must be rejected in BOTH auto and explicit modes

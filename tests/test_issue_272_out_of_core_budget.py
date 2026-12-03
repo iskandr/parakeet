@@ -682,26 +682,34 @@ def test_mlp_grad_short_unequal_final_microbatch():
 
 
 def test_vram_budget_rejects_mean_and_batch_coupled_ops_with_unequal_chunks():
-  """Globally normalized mean (with unequal chunk sizes) and batch-coupled ops MUST
-  cleanly raise MemoryError rather than silently returning wrong num_chunks * result."""
+  """Weighted-mean ops (mean, grad(mean)) stream accurately via (sum, count) merging even
+  on prime/unequal chunks, while batch-coupled ops and nonlinear post-reductions MUST still
+  cleanly raise MemoryError."""
   rng = np.random.default_rng(27201)
   n, d_in, d_hid, d_out = 1003, 32, 16, 8  # prime N guarantees unequal chunk sizes
   x = rng.normal(size=(n, d_in)).astype(np.float32)
+  x[-50:] *= np.float32(8.0)  # emphasize uneven tail
   w1 = (rng.normal(size=(d_in, d_hid)) * 0.1).astype(np.float32)
   w2 = (rng.normal(size=(d_hid, d_out)) * 0.1).astype(np.float32)
 
+  ref_mean0 = np.mean(x.astype(np.float64), axis=0).astype(np.float32)
+  ref_dw1, ref_dw2 = _numpy_mlp_grad_ref(x, w1, w2)
+  denom = float(n * d_out)
+
   budget = 32 * 1024  # 32 KiB on 125 KiB X -> forces ~5 unequal chunks
   with par.options(vram_budget_bytes=budget):
-    with pytest.raises(MemoryError):
-      _j_mean_axis0(x)
-    with pytest.raises(MemoryError):
-      _j_mlp_mean_grad(x, w1, w2)
+    got_mean0 = _j_mean_axis0(x)
+    got_dw1, got_dw2 = _j_mlp_mean_grad(x, w1, w2)
     with pytest.raises(MemoryError):
       _j_batch_norm(x)
     with pytest.raises(MemoryError):
       _j_centered_sum_sq(x)
     with pytest.raises(MemoryError):
       _j_sq_sum_grad(x, w1)
+
+  np.testing.assert_allclose(got_mean0, ref_mean0, rtol=1e-4, atol=1e-4)
+  np.testing.assert_allclose(got_dw1, (ref_dw1.astype(np.float64) / denom).astype(np.float32), rtol=1e-3, atol=1e-4)
+  np.testing.assert_allclose(got_dw2, (ref_dw2.astype(np.float64) / denom).astype(np.float32), rtol=1e-3, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -1111,15 +1119,19 @@ def test_modal_oom_stress_harness_local_deterministic_fixture():
     "case3_xty_reduce",
     "case4_periodic_int32_scan",
     "case5_softmax_2d",
-    "case6_negative_mean_soundness",
+    "case6_negative_soundness",
     "case7_mlp_vjp_grad",
+    "case7b_mean_axis0",
+    "case7c_mlp_mean_vjp_grad",
     "case8a_1nn_warm",
     "case8b_1nn_cold",
+    "case9_scatter_add_hist",
+    "case10_filter_gt_thresh",
   ]
   for r in records:
     assert r.status == "PASS"
     assert r.unknown_allocs == ()
-    if r.name != "case6_negative_mean_soundness":
+    if r.name != "case6_negative_soundness":
       assert r.num_chunks >= 2
       assert r.predicted_chunk_bytes <= r.budget_bytes
       assert r.tail_chunk != r.chunk_sz, (
