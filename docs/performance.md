@@ -17,26 +17,26 @@
 
 ## CPU microbenchmarks
 
-The v1.42.0 CPU run uses float64 inputs. Native backends report the best of
+The v1.42.1 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.42.0/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.42.1/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 64.76 | 54.62 | 4.23 |
-| euclidean_norm | 5.63 | 1.64 | 1.48 |
-| arc_distance | 322.17 | 372.90 | 12.65 |
-| rosenbrock_derivative | 30.00 | 10.15 | 2.64 |
-| harris | 65.74 | 6.96 | 2.43 |
-| diffuse (20 steps) | 63.12 | 52.96 | 28.49 |
-| allpairs_distances | 233.31 | 11.27 | 1.23 |
-| convolution_3x3 | 34.58 | 19.37 | 3.63 |
-| julia set | 397.72 | 59.26 | 2.62 |
-| matmult 300x300 | 0.50 | 0.52 | 0.49 |
-| sum_loop | — | 1.10 | 0.77 |
-| growcut 64x64 | — | 4.36 | 0.68 |
+| tanh_rescale | 63.99 | 53.79 | 4.58 |
+| euclidean_norm | 6.27 | 1.65 | 1.78 |
+| arc_distance | 333.70 | 349.63 | 12.85 |
+| rosenbrock_derivative | 40.30 | 10.13 | 3.55 |
+| harris | 63.11 | 6.93 | 2.20 |
+| diffuse (20 steps) | 66.81 | 54.42 | 26.16 |
+| allpairs_distances | 254.79 | 12.18 | 1.65 |
+| convolution_3x3 | 43.80 | 20.17 | 2.88 |
+| julia set | 412.06 | 60.03 | 2.53 |
+| matmult 300x300 | 13.75 | 0.54 | 0.59 |
+| sum_loop | — | 1.18 | 1.16 |
+| growcut 64x64 | — | 4.44 | 0.61 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -46,17 +46,17 @@ These float32 workloads compare the same Python source on an A100 and a
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.42.0/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.42.1/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 407.75 | 1,248.20 | 45.34 | 39.69 |
-| Julia set · 4096 x 4096 | — | 996.95 | 41.03 | 30.34 |
-| n-body forces · 16,384 bodies | — | 285.24 | 15.03 | 3.83 |
-| k-means assignment · 2,000,000 x 256 x 16 | 987.60 | 2,630.12 | 89.00 | 43.86 |
-| heat equation · 2048², 200 steps | 2,216.37 | 2,399.20 | 817.77 | 51.01 |
+| Black-Scholes · 20,000,000 options | 499.50 | 1,281.60 | 52.06 | 40.81 |
+| Julia set · 4096 x 4096 | — | 1,008.81 | 47.14 | 28.27 |
+| n-body forces · 16,384 bodies | — | 291.91 | 11.35 | 3.83 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,126.65 | 2,487.80 | 95.25 | 41.51 |
+| heat equation · 2048², 200 steps | 3,106.68 | 2,443.98 | 1,100.24 | 50.33 |
 
 <!-- end GPU showcase -->
 
@@ -74,9 +74,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 266.63 | 12.40 |
-| Tiled | 120.18 | 5.97 |
-| NumPy BLAS | — | 5.35 |
+| Untiled | 270.02 | 14.81 |
+| Tiled | 107.66 | 7.11 |
+| NumPy BLAS | — | 24.93 |
 
 <!-- end CPU tiling -->
 
