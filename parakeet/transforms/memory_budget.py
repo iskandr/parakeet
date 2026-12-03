@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass
 from dataclasses import fields as dc_fields
@@ -261,6 +262,47 @@ def _num_chunks_upper_bound(total: int, max_device_chunks: int | None) -> int:
   return min(total, cap)
 
 
+def _eval_buf_expr_targets(e: ir.Expr, env: dict[int, int], buf_aliases: dict[int, set[int]]) -> set[int]:
+  """Resolve a ``BufType`` expression to the underlying allocation/buffer UIDs it may alias."""
+  if isinstance(e, ir.Var):
+    return set(buf_aliases.get(e.uid, {e.uid}))
+  if isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3:
+    cond = _eval_int_expr(e.args[0], env)
+    if cond is not None:
+      return _eval_buf_expr_targets(e.args[1] if cond else e.args[2], env, buf_aliases)
+    return _eval_buf_expr_targets(e.args[1], env, buf_aliases) | _eval_buf_expr_targets(e.args[2], env, buf_aliases)
+  targets: set[int] = set()
+  for x in ir.walk_expr(e):
+    if isinstance(x, ir.Var) and isinstance(x.type, BufType):
+      targets.update(buf_aliases.get(x.uid, {x.uid}))
+  return targets
+
+
+def _collect_buf_reads_in_stmt(s: ir.Stmt) -> set[int]:
+  """Collect all ``BufType`` ``Var.uid``s read, stored, incref'd, or released anywhere in ``s``."""
+  uids: set[int] = set()
+  for sub_s in ir.walk_stmts([s]):
+    if isinstance(sub_s, ir.Release):
+      uids.add(sub_s.var.uid)
+    elif isinstance(sub_s, ir.Store):
+      uids.add(sub_s.buf.uid)
+    for e in ir.stmt_exprs(sub_s):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Var) and isinstance(x.type, BufType):
+          uids.add(x.uid)
+  return uids
+
+
+def _collect_buf_uids_in_results(results: list) -> set[int]:
+  uids: set[int] = set()
+  for r in results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      uids.add(r.buf.uid)
+    elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+      uids.add(r.uid)
+  return uids
+
+
 def _analyze_body_footprint(
   body: list[ir.Stmt],
   results: list,
@@ -270,17 +312,69 @@ def _analyze_body_footprint(
   *,
   max_device_chunks: int | None = None,
   chunk_upper: dict[int, int] | None = None,
-) -> tuple[int, list[BufferFootprint], list[int], list[int | None], list[str]]:
-  """Analyze peak temp bytes, buffer footprints, escaping output sizes/values, and unknown allocs."""
+  buf_aliases: dict[int, set[int]] | None = None,
+  outer_live_after: set[int] | None = None,
+  synth_counter: list[int] | None = None,
+) -> tuple[int, list[BufferFootprint], list[int], list[int | None], list[str], dict[int, tuple[str, int]]]:
+  """Analyze peak temp bytes, buffer footprints, escaping output sizes/values, unknown allocs,
+  and live-at-exit allocations (mutating ``env``, ``chunk_upper``, and ``buf_aliases`` in place)."""
   n_stmts = max(len(body), 1)
   alloc_bytes: dict[int, tuple[str, int, int]] = {}  # uid -> (name, nbytes, alloc_stmt_idx)
   last_use: dict[int, int] = {}
+  released_uids: set[int] = set()
   extra_events: list[tuple[int, int]] = []
   sub_local_bufs: list[BufferFootprint] = []
   unknown_allocs: list[str] = []
   c_upper: dict[int, int] = {} if chunk_upper is None else chunk_upper
+  aliases: dict[int, set[int]] = {} if buf_aliases is None else buf_aliases
+  synth = [-1] if synth_counter is None else synth_counter
+
+  # Backward liveness over BufType variable UIDs so allocations escaping branches/loops
+  # (including across arbitrarily nested If/ForRange/While blocks) are promoted cleanly.
+  after_set: set[int] = _collect_buf_uids_in_results(results)
+  if outer_live_after:
+    after_set |= outer_live_after
+  live_after: list[set[int]] = [set() for _ in range(len(body))]
+  for idx in range(len(body) - 1, -1, -1):
+    live_after[idx] = set(after_set)
+    st = body[idx]
+    reads = _collect_buf_reads_in_stmt(st)
+    if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+      after_set = (after_set - {st.var.uid}) | reads
+    elif isinstance(st, ir.Alloc):
+      after_set = (after_set - {st.var.uid}) | reads
+    else:
+      after_set = after_set | reads
+
+  def _resolve_alloc_targets(uid: int) -> set[int]:
+    tgts: set[int] = set()
+    if uid in alloc_bytes:
+      tgts.add(uid)
+    for t in aliases.get(uid, ()):
+      if t in alloc_bytes:
+        tgts.add(t)
+    return tgts
+
+  def _mark_buf_use(uid: int, stmt_idx: int) -> None:
+    for t_uid in _resolve_alloc_targets(uid):
+      if stmt_idx > last_use.get(t_uid, -1):
+        last_use[t_uid] = stmt_idx
+
+  def _append_non_escaped_bufs(
+    bufs: list[BufferFootprint], suppressed: Counter[tuple[str, int]], stmt_idx: int
+  ) -> None:
+    rem = Counter(suppressed)
+    for sb in bufs:
+      if sb.nbytes <= 0:
+        continue
+      key = (sb.name, sb.nbytes)
+      if rem[key] > 0:
+        rem[key] -= 1
+        continue
+      sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", stmt_idx, stmt_idx))
 
   for st_idx, s in enumerate(body):
+    taken_branch: list[ir.Stmt] | None = None
     if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
       v = _eval_int_expr(s.value, env)
       if v is not None:
@@ -301,6 +395,16 @@ def _analyze_body_footprint(
             c_upper.pop(s.var.uid, None)
         else:
           c_upper.pop(s.var.uid, None)
+    elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+      # Mark read of RHS buffer(s) before updating alias target of LHS
+      for x in ir.walk_expr(s.value):
+        if isinstance(x, ir.Var) and isinstance(x.type, BufType):
+          _mark_buf_use(x.uid, st_idx)
+      targets = _eval_buf_expr_targets(s.value, env, aliases)
+      if targets and targets != {s.var.uid}:
+        aliases[s.var.uid] = targets
+      else:
+        aliases.pop(s.var.uid, None)
     elif isinstance(s, ir.Alloc) and not s.stack:
       cnt = _eval_alloc_count_upper_bound(s.count, env, c_upper)
       bname = f"{prefix}{s.var.name}"
@@ -311,64 +415,203 @@ def _analyze_body_footprint(
         nbytes = max(int(cnt), 0) * s.var.type.elt.itemsize
       alloc_bytes[s.var.uid] = (bname, nbytes, st_idx)
       last_use[s.var.uid] = st_idx
+      released_uids.discard(s.var.uid)
+      aliases.pop(s.var.uid, None)
+    elif isinstance(s, ir.Release):
+      tgts = _resolve_alloc_targets(s.var.uid)
+      for t_uid in tgts:
+        last_use[t_uid] = max(last_use.get(t_uid, -1), st_idx)
+      if s.var.uid in alloc_bytes:
+        released_uids.add(s.var.uid)
+      elif len(tgts) == 1:
+        released_uids.add(next(iter(tgts)))
     elif isinstance(s, ir.If):
       cond_val = _eval_int_expr(s.cond, env)
       if cond_val is not None:
         branch = s.then if cond_val else s.orelse
+        taken_branch = branch
         if branch:
           br_env = dict(env)
           br_cu = dict(c_upper)
-          br_peak, br_bufs, _, _, br_unk = _analyze_body_footprint(
-            branch, [], br_env, subfunctions, prefix=prefix, max_device_chunks=max_device_chunks, chunk_upper=br_cu
+          br_aliases = {k: set(v) for k, v in aliases.items()}
+          br_peak, br_bufs, _, _, br_unk, br_live_allocs = _analyze_body_footprint(
+            branch,
+            [],
+            br_env,
+            subfunctions,
+            prefix=prefix,
+            max_device_chunks=max_device_chunks,
+            chunk_upper=br_cu,
+            buf_aliases=br_aliases,
+            outer_live_after=live_after[st_idx],
+            synth_counter=synth,
           )
+          # Propagate full post-branch scalar state including invalidations/deletions
+          env.clear()
           env.update(br_env)
+          c_upper.clear()
           c_upper.update(br_cu)
           unknown_allocs.extend(br_unk)
-          if br_peak > 0:
-            extra_events.append((st_idx, br_peak))
-            extra_events.append((st_idx + 1, -br_peak))
-          for sb in br_bufs:
-            if sb.nbytes > 0:
-              sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
+
+          # Preserve live allocations that escape the taken branch via outer vars/aliases
+          escaped_uids: set[int] = set()
+          for v_uid in live_after[st_idx]:
+            if v_uid in br_live_allocs:
+              escaped_uids.add(v_uid)
+            for tgt in br_aliases.get(v_uid, ()):
+              if tgt in br_live_allocs:
+                escaped_uids.add(tgt)
+
+          escaping_bytes = 0
+          suppressed: Counter[tuple[str, int]] = Counter()
+          for uid in escaped_uids:
+            bname, nbytes = br_live_allocs[uid]
+            tgt_uid = uid
+            if tgt_uid in alloc_bytes:
+              tgt_uid = synth[0]
+              synth[0] -= 1
+              for vset in br_aliases.values():
+                if uid in vset:
+                  vset.discard(uid)
+                  vset.add(tgt_uid)
+              br_aliases[uid] = {tgt_uid}
+            alloc_bytes[tgt_uid] = (bname, nbytes, st_idx)
+            last_use[tgt_uid] = st_idx
+            released_uids.discard(tgt_uid)
+            escaping_bytes += nbytes
+            if nbytes > 0:
+              suppressed[(bname, nbytes)] += 1
+
+          aliases.clear()
+          aliases.update(br_aliases)
+
+          extra_transient = max(br_peak - escaping_bytes, 0)
+          if extra_transient > 0:
+            extra_events.append((st_idx, extra_transient))
+            extra_events.append((st_idx + 1, -extra_transient))
+          _append_non_escaped_bufs(br_bufs, suppressed, st_idx)
       else:
+        t_env = dict(env)
+        t_cu = dict(c_upper)
+        t_aliases = {k: set(v) for k, v in aliases.items()}
         if s.then:
-          t_peak, t_bufs, _, _, t_unk = _analyze_body_footprint(
+          t_peak, t_bufs, _, _, t_unk, t_live_allocs = _analyze_body_footprint(
             s.then,
             [],
-            dict(env),
+            t_env,
             subfunctions,
             prefix=prefix,
             max_device_chunks=max_device_chunks,
-            chunk_upper=dict(c_upper),
+            chunk_upper=t_cu,
+            buf_aliases=t_aliases,
+            outer_live_after=live_after[st_idx],
+            synth_counter=synth,
           )
         else:
-          t_peak, t_bufs, t_unk = 0, [], []
+          t_peak, t_bufs, t_unk, t_live_allocs = 0, [], [], {}
+
+        e_env = dict(env)
+        e_cu = dict(c_upper)
+        e_aliases = {k: set(v) for k, v in aliases.items()}
         if s.orelse:
-          e_peak, e_bufs, _, _, e_unk = _analyze_body_footprint(
+          e_peak, e_bufs, _, _, e_unk, e_live_allocs = _analyze_body_footprint(
             s.orelse,
             [],
-            dict(env),
+            e_env,
             subfunctions,
             prefix=prefix,
             max_device_chunks=max_device_chunks,
-            chunk_upper=dict(c_upper),
+            chunk_upper=e_cu,
+            buf_aliases=e_aliases,
+            outer_live_after=live_after[st_idx],
+            synth_counter=synth,
           )
         else:
-          e_peak, e_bufs, e_unk = 0, [], []
+          e_peak, e_bufs, e_unk, e_live_allocs = 0, [], [], {}
+
         unknown_allocs.extend(t_unk)
         unknown_allocs.extend(e_unk)
-        # Invalidate any outer scalar overwritten in either branch
-        for sub_s in ir.walk_stmts([*s.then, *s.orelse]):
-          if isinstance(sub_s, ir.Assign) and not isinstance(sub_s.var.type, BufType):
-            env.pop(sub_s.var.uid, None)
-            c_upper.pop(sub_s.var.uid, None)
+
+        # Conservative meet of scalar environments: keep exact values only when both branches agree
+        merged_env: dict[int, int] = {}
+        for uid, tv in t_env.items():
+          if uid in e_env and e_env[uid] == tv:
+            merged_env[uid] = tv
+        merged_cu: dict[int, int] = {}
+        for uid in t_cu.keys() | e_cu.keys():
+          if uid in merged_env:
+            continue
+          tb = t_cu.get(uid, t_env.get(uid))
+          eb = e_cu.get(uid, e_env.get(uid))
+          if tb is not None and eb is not None and tb >= 0 and eb >= 0:
+            merged_cu[uid] = max(tb, eb)
+        env.clear()
+        env.update(merged_env)
+        c_upper.clear()
+        c_upper.update(merged_cu)
+
+        # Merge escaping branch allocations conservatively: max(s_then, s_else) per escaping group
+        merged_groups: dict[tuple[frozenset[int], frozenset[int]], int] = {}
+        promoted_bytes = 0
+        suppressed_t: Counter[tuple[str, int]] = Counter()
+        suppressed_e: Counter[tuple[str, int]] = Counter()
+        merged_aliases: dict[int, set[int]] = {}
+
+        candidate_vars = live_after[st_idx] | t_aliases.keys() | e_aliases.keys()
+        for v_uid in candidate_vars:
+          t_tgts = t_aliases.get(v_uid, {v_uid})
+          e_tgts = e_aliases.get(v_uid, {v_uid})
+          t_local = t_tgts & t_live_allocs.keys()
+          e_local = e_tgts & e_live_allocs.keys()
+          t_outer = t_tgts - t_live_allocs.keys()
+          e_outer = e_tgts - e_live_allocs.keys()
+
+          if v_uid in live_after[st_idx] and (t_local or e_local):
+            key = (frozenset(t_local), frozenset(e_local))
+            m_uid = merged_groups.get(key)
+            if m_uid is None:
+              s_then = sum(t_live_allocs[u][1] for u in t_local)
+              s_else = sum(e_live_allocs[u][1] for u in e_local)
+              m_bytes = max(s_then, s_else)
+              use_then = (s_then >= s_else and bool(t_local)) or not e_local
+              rep_uids = t_local if use_then else e_local
+              rep_src = t_live_allocs if use_then else e_live_allocs
+              rep_name = "/".join(rep_src[u][0] for u in sorted(rep_uids))
+              m_uid = synth[0]
+              synth[0] -= 1
+              merged_groups[key] = m_uid
+              alloc_bytes[m_uid] = (rep_name, m_bytes, st_idx)
+              last_use[m_uid] = st_idx
+              promoted_bytes += m_bytes
+              for u in t_local:
+                bn, nb = t_live_allocs[u]
+                if nb > 0:
+                  suppressed_t[(bn, nb)] += 1
+              for u in e_local:
+                bn, nb = e_live_allocs[u]
+                if nb > 0:
+                  suppressed_e[(bn, nb)] += 1
+            new_tgts = {m_uid} | (t_outer - {v_uid}) | (e_outer - {v_uid})
+            if v_uid in alloc_bytes and (v_uid in t_outer or v_uid in e_outer):
+              new_tgts.add(v_uid)
+            merged_aliases[v_uid] = new_tgts
+          elif v_uid in t_aliases or v_uid in e_aliases:
+            outer_union = t_outer | e_outer
+            if outer_union and outer_union != {v_uid}:
+              merged_aliases[v_uid] = outer_union
+
+        aliases.clear()
+        aliases.update(merged_aliases)
+
         br_peak = max(t_peak, e_peak)
-        if br_peak > 0:
-          extra_events.append((st_idx, br_peak))
-          extra_events.append((st_idx + 1, -br_peak))
-        for sb in t_bufs if t_peak >= e_peak else e_bufs:
-          if sb.nbytes > 0:
-            sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
+        extra_transient = max(br_peak - promoted_bytes, 0)
+        if extra_transient > 0:
+          extra_events.append((st_idx, extra_transient))
+          extra_events.append((st_idx + 1, -extra_transient))
+        if t_peak >= e_peak:
+          _append_non_escaped_bufs(t_bufs, suppressed_t, st_idx)
+        else:
+          _append_non_escaped_bufs(e_bufs, suppressed_e, st_idx)
     elif isinstance(s, (ir.ForRange, ir.While)):
       loop_env = dict(env)
       loop_cu = dict(c_upper)
@@ -381,39 +624,109 @@ def _analyze_body_footprint(
           loop_cu.pop(sub_s.var.uid, None)
           env.pop(sub_s.var.uid, None)
           c_upper.pop(sub_s.var.uid, None)
-      lp_peak, lp_bufs, _, _, lp_unk = _analyze_body_footprint(
-        s.body, [], loop_env, subfunctions, prefix=prefix, max_device_chunks=max_device_chunks, chunk_upper=loop_cu
+        elif isinstance(sub_s, ir.CallSub):
+          for out_v in sub_s.outs:
+            if not isinstance(out_v.type, BufType):
+              loop_env.pop(out_v.uid, None)
+              loop_cu.pop(out_v.uid, None)
+              env.pop(out_v.uid, None)
+              c_upper.pop(out_v.uid, None)
+      lp_aliases = {k: set(v) for k, v in aliases.items()}
+      lp_peak, lp_bufs, _, _, lp_unk, lp_live_allocs = _analyze_body_footprint(
+        s.body,
+        [],
+        loop_env,
+        subfunctions,
+        prefix=prefix,
+        max_device_chunks=max_device_chunks,
+        chunk_upper=loop_cu,
+        buf_aliases=lp_aliases,
+        outer_live_after=live_after[st_idx],
+        synth_counter=synth,
       )
       unknown_allocs.extend(lp_unk)
-      if lp_peak > 0:
-        extra_events.append((st_idx, lp_peak))
-        extra_events.append((st_idx + 1, -lp_peak))
-      for sb in lp_bufs:
-        if sb.nbytes > 0:
-          sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
+      escaped_uids_lp: set[int] = set()
+      for v_uid in live_after[st_idx]:
+        if v_uid in lp_live_allocs:
+          escaped_uids_lp.add(v_uid)
+        for tgt in lp_aliases.get(v_uid, ()):
+          if tgt in lp_live_allocs:
+            escaped_uids_lp.add(tgt)
+      escaping_bytes_lp = 0
+      suppressed_lp: Counter[tuple[str, int]] = Counter()
+      for uid in escaped_uids_lp:
+        bname, nbytes = lp_live_allocs[uid]
+        tgt_uid = uid
+        if tgt_uid in alloc_bytes:
+          tgt_uid = synth[0]
+          synth[0] -= 1
+          for vset in lp_aliases.values():
+            if uid in vset:
+              vset.discard(uid)
+              vset.add(tgt_uid)
+          lp_aliases[uid] = {tgt_uid}
+        alloc_bytes[tgt_uid] = (bname, nbytes, st_idx)
+        last_use[tgt_uid] = st_idx
+        released_uids.discard(tgt_uid)
+        escaping_bytes_lp += nbytes
+        if nbytes > 0:
+          suppressed_lp[(bname, nbytes)] += 1
+      for v_uid, tgts in lp_aliases.items():
+        if v_uid in aliases:
+          aliases[v_uid] |= tgts
+        else:
+          aliases[v_uid] = set(tgts)
+      extra_transient = max(lp_peak - escaping_bytes_lp, 0)
+      if extra_transient > 0:
+        extra_events.append((st_idx, extra_transient))
+        extra_events.append((st_idx + 1, -extra_transient))
+      _append_non_escaped_bufs(lp_bufs, suppressed_lp, st_idx)
     elif isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(subfunctions):
       sub = subfunctions[s.sub_idx]
       sub_env: dict[int, int] = dict(sub.dim_samples)
+      param_buf_arg_targets: dict[int, set[int]] = {}
       for a, sp in zip(s.args, sub.params):
         if isinstance(sp, ir.Var) and not isinstance(sp.type, BufType):
           val = _eval_int_expr(a, env)
           if val is not None:
             sub_env[sp.uid] = val
-      sub_peak, sub_bufs, out_sizes, out_vals, sub_unk = _analyze_body_footprint(
+        elif isinstance(sp, ir.Var) and isinstance(sp.type, BufType):
+          param_buf_arg_targets[sp.uid] = _eval_buf_expr_targets(a, env, aliases)
+      sub_aliases: dict[int, set[int]] = {}
+      sub_peak, sub_bufs, out_sizes, out_vals, sub_unk, _ = _analyze_body_footprint(
         sub.body,
         sub.results,
         sub_env,
         subfunctions,
         prefix=f"{prefix}sub{s.sub_idx}.",
         max_device_chunks=max_device_chunks,
+        buf_aliases=sub_aliases,
+        synth_counter=synth,
       )
       unknown_allocs.extend(sub_unk)
       escaping_bytes = 0
-      for out_v, r_size, r_val in zip(s.outs, out_sizes, out_vals):
+      for out_v, sub_r, r_size, r_val in zip(s.outs, sub.results, out_sizes, out_vals):
         if isinstance(out_v.type, BufType) and r_size > 0:
           alloc_bytes[out_v.uid] = (f"{prefix}{out_v.name}", r_size, st_idx)
           last_use[out_v.uid] = st_idx
+          released_uids.discard(out_v.uid)
+          aliases.pop(out_v.uid, None)
           escaping_bytes += r_size
+        elif isinstance(out_v.type, BufType):
+          # Handle pass-through of caller buffer arguments returned by subfunction
+          r_uid = (
+            sub_r.buf.uid
+            if isinstance(sub_r, ir.ArrayResult) and isinstance(sub_r.buf, ir.Var)
+            else (sub_r.uid if isinstance(sub_r, ir.Var) else None)
+          )
+          if r_uid is not None:
+            pt_tgts: set[int] = set()
+            for t in sub_aliases.get(r_uid, {r_uid}):
+              pt_tgts.update(param_buf_arg_targets.get(t, ()))
+            if pt_tgts and pt_tgts != {out_v.uid}:
+              aliases[out_v.uid] = pt_tgts
+            else:
+              aliases.pop(out_v.uid, None)
         elif not isinstance(out_v.type, BufType):
           if r_val is not None:
             env[out_v.uid] = r_val
@@ -429,41 +742,62 @@ def _analyze_body_footprint(
         if sb.name not in sub_out_names and sb.nbytes > 0:
           sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
 
-    # Record buffer reads/writes/releases to bound live intervals
-    for sub_s in ir.walk_stmts([s]):
+    # Record buffer reads/writes/releases to bound live intervals (skip untaken known-If branch)
+    if isinstance(s, ir.If) and taken_branch is not None:
+      for x in ir.walk_expr(s.cond):
+        if isinstance(x, ir.Var) and isinstance(x.type, BufType):
+          _mark_buf_use(x.uid, st_idx)
+      walk_list = list(ir.walk_stmts(taken_branch))
+    elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+      walk_list = []
+    else:
+      walk_list = list(ir.walk_stmts([s]))
+
+    for sub_s in walk_list:
       if isinstance(sub_s, ir.Release):
-        if sub_s.var.uid in alloc_bytes:
-          last_use[sub_s.var.uid] = st_idx
+        _mark_buf_use(sub_s.var.uid, st_idx)
       elif isinstance(sub_s, ir.Store):
-        if sub_s.buf.uid in alloc_bytes:
-          last_use[sub_s.buf.uid] = st_idx
+        _mark_buf_use(sub_s.buf.uid, st_idx)
       for e in ir.stmt_exprs(sub_s):
         for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var) and x.uid in alloc_bytes:
-            last_use[x.uid] = st_idx
+          if isinstance(x, ir.Var):
+            _mark_buf_use(x.uid, st_idx)
 
   # Escaping results stay live until function/subfunction exit
   out_sizes_res: list[int] = []
   out_vals_res: list[int | None] = []
   for r in results:
     if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
-      if r.buf.uid in alloc_bytes:
-        last_use[r.buf.uid] = n_stmts
-        out_sizes_res.append(alloc_bytes[r.buf.uid][1])
+      tgts = _resolve_alloc_targets(r.buf.uid)
+      if tgts:
+        for t_uid in tgts:
+          last_use[t_uid] = n_stmts
+        out_sizes_res.append(max(alloc_bytes[t_uid][1] for t_uid in tgts))
       else:
         out_sizes_res.append(0)
       out_vals_res.append(None)
     elif isinstance(r, ir.Var):
-      if r.uid in alloc_bytes:
-        last_use[r.uid] = n_stmts
-        out_sizes_res.append(alloc_bytes[r.uid][1])
+      if isinstance(r.type, BufType):
+        tgts = _resolve_alloc_targets(r.uid)
+        if tgts:
+          for t_uid in tgts:
+            last_use[t_uid] = n_stmts
+          out_sizes_res.append(max(alloc_bytes[t_uid][1] for t_uid in tgts))
+        else:
+          out_sizes_res.append(0)
         out_vals_res.append(None)
       else:
         out_sizes_res.append(0)
-        out_vals_res.append(_eval_int_expr(r, env) if not isinstance(r.type, BufType) else None)
+        out_vals_res.append(_eval_int_expr(r, env))
     else:
       out_sizes_res.append(0)
       out_vals_res.append(_eval_int_expr(r, env) if isinstance(r, ir.Expr) else None)
+
+  # Buffers that escape this block into an enclosing scope remain live through block exit
+  if outer_live_after:
+    for v_uid in outer_live_after:
+      for t_uid in _resolve_alloc_targets(v_uid):
+        last_use[t_uid] = n_stmts
 
   temp_bufs = [
     BufferFootprint(name, nbytes, "intermediate", start, last_use.get(uid, start))
@@ -484,7 +818,8 @@ def _analyze_body_footprint(
     if cur_temp > peak_temp:
       peak_temp = cur_temp
 
-  return peak_temp, [*temp_bufs, *sub_local_bufs], out_sizes_res, out_vals_res, unknown_allocs
+  live_allocs = {uid: (name, nbytes) for uid, (name, nbytes, _) in alloc_bytes.items() if uid not in released_uids}
+  return peak_temp, [*temp_bufs, *sub_local_bufs], out_sizes_res, out_vals_res, unknown_allocs, live_allocs
 
 
 def estimate_peak_footprint(
@@ -523,7 +858,7 @@ def estimate_peak_footprint(
         if w is not None:
           env[p.uid] = w
 
-  peak_temp, temp_bufs, _, _, unknown_allocs = _analyze_body_footprint(
+  peak_temp, temp_bufs, _, _, unknown_allocs, _ = _analyze_body_footprint(
     fn.body, fn.results, env, fn.subfunctions, max_device_chunks=max_device_chunks
   )
   input_total = sum(b.nbytes for b in input_bufs)
@@ -2327,6 +2662,25 @@ def _flatten_runtime_result(val: Any) -> list[Any]:
   return [val]
 
 
+def _structure_template(val: Any) -> Any:
+  """Return a container skeleton (tuples/dataclasses) with leaves replaced by None so
+  retaining a template across streaming chunks never pins DeviceArray / GPU allocations."""
+  if isinstance(val, tuple):
+    return tuple(_structure_template(item) for item in val)
+  if is_dataclass(val) and not isinstance(val, type):
+    return type(val)(*(_structure_template(getattr(val, f.name)) for f in dc_fields(val)))
+  return None
+
+
+def _materialize_host_leaf(val: Any) -> Any:
+  """Convert DeviceArray leaves to host NumPy arrays so chunk GPU allocations are released immediately."""
+  from ..backends.device import DeviceArray
+
+  if isinstance(val, DeviceArray):
+    return np.asarray(val)
+  return val
+
+
 def _unflatten_runtime_result(template: Any, leaves: list[Any]) -> Any:
   it = iter(leaves)
 
@@ -2507,9 +2861,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       for start in range(0, extent, chunk_sz):
         stop = min(start + chunk_sz, extent)
         part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
-        p_leaves = _flatten_runtime_result(part)
+        p_leaves = [_materialize_host_leaf(x) for x in _flatten_runtime_result(part)]
         if acc_leaves is None:
-          template = part
+          template = _structure_template(part)
           acc_leaves = list(p_leaves)
         else:
           for grp in plan.groups:
@@ -2537,7 +2891,7 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
       p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
       if out_leaves is None:
-        template = part
+        template = _structure_template(part)
         out_leaves = [np.empty((*lp.shape[:axis], extent, *lp.shape[axis + 1 :]), dtype=lp.dtype) for lp in p_leaves]
       ordered_parts = [p_leaves[ri] for ri in plan.result_indices]
       if carry is not None:

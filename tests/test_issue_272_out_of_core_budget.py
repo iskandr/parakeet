@@ -142,6 +142,26 @@ def _j_uint16_cast_ones(n):
   return np.ones(np.int64(np.uint16(n)), dtype=np.float32)
 
 
+@par.jit
+def _j_branch_alloc_escape(n, flag):
+  if flag:
+    a = np.ones(n, dtype=np.float32)
+  else:
+    a = np.zeros(n + 1, dtype=np.float32)
+  c = np.full(n, np.float32(3.0))
+  return a, c
+
+
+@par.jit
+def _j_dyn_branch_alloc_escape(n, flag_arr):
+  if flag_arr[0] > 0:
+    a = np.ones(n, dtype=np.float32)
+  else:
+    a = np.zeros(n + 1, dtype=np.float32)
+  c = np.full(n, np.float32(3.0))
+  return a, c
+
+
 def _numpy_mlp_grad_ref(x: np.ndarray, w1: np.ndarray, w2: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   """Independent float64 NumPy reference for grad(sum(relu(X @ W1) @ W2)) wrt (W1, W2)."""
   x64 = x.astype(np.float64)
@@ -308,6 +328,143 @@ print("OK")
     assert "OK" in proc.stdout
 
 
+def test_branch_escaping_alloc_and_known_branch_invalidation(tmp_path):
+  """PR #276 review regressions:
+  1. Live allocations that escape an ``ir.If`` branch via aliases MUST stay live across the
+     enclosing live interval (both known and unknown branches), so returning ``(a, c)`` with
+     ``n=160`` reports >= 1,280 bytes (1,284 for ``flag=False``) and is rejected under a
+     1,024-byte budget on both C and simulated CUDA.
+  2. Scalar invalidations inside a statically known branch (``n = 4; if True: n = u; alloc(n)``)
+     MUST propagate deletions out of the branch so downstream allocs are reported as unknown.
+  """
+  # --- Finding 1: escaping branch allocations (known True, known False, and unknown cond) ---
+  n = np.int64(160)
+  rep_true = estimate_memory_footprint(_j_branch_alloc_escape, n, True, backend="c")
+  assert rep_true.unknown_allocs == ()
+  assert rep_true.peak_bytes >= 1280
+  assert rep_true.peak_bytes == 1280
+
+  rep_false = estimate_memory_footprint(_j_branch_alloc_escape, n, False, backend="c")
+  assert rep_false.unknown_allocs == ()
+  assert rep_false.peak_bytes >= 1284
+  assert rep_false.peak_bytes == 1284
+
+  with par.options(vram_budget_bytes=1024, backend="c"):
+    with pytest.raises(MemoryError):
+      _j_branch_alloc_escape(n, True)
+    with pytest.raises(MemoryError):
+      _j_branch_alloc_escape(n, False)
+
+  # Sufficient budget admits the call and returns two distinct arrays with exact values
+  with par.options(vram_budget_bytes=2048, backend="c"):
+    got_a, got_c = _j_branch_alloc_escape(n, True)
+  np.testing.assert_array_equal(got_a, np.ones(160, dtype=np.float32))
+  np.testing.assert_array_equal(got_c, np.full(160, np.float32(3.0)))
+
+  # Unknown branch condition: conservatively carries max(s_then, s_else) = 644 through outer interval
+  flag_arr = np.array([1], dtype=np.int64)
+  rep_dyn = estimate_memory_footprint(_j_dyn_branch_alloc_escape, n, flag_arr, backend="c")
+  assert rep_dyn.unknown_allocs == ()
+  assert rep_dyn.peak_temp_bytes >= 1284
+  assert rep_dyn.peak_bytes >= 1284 + flag_arr.nbytes
+  with par.options(vram_budget_bytes=1024, backend="c"):
+    with pytest.raises(MemoryError):
+      _j_dyn_branch_alloc_escape(n, flag_arr)
+
+  if sys.platform != "win32":
+    code = """
+import numpy as np
+import parakeet as par
+from parakeet.transforms.memory_budget import estimate_memory_footprint
+
+@par.jit(backend="cuda")
+def branch_escape(n, flag):
+  if flag:
+    a = np.ones(n, dtype=np.float32)
+  else:
+    a = np.zeros(n + 1, dtype=np.float32)
+  c = np.full(n, np.float32(3.0))
+  return a, c
+
+n = np.int64(160)
+for flag, min_bytes in ((True, 1280), (False, 1284)):
+  rep = estimate_memory_footprint(branch_escape, n, flag, backend="cuda")
+  assert rep.unknown_allocs == (), f"unexpected unknowns: {rep.unknown_allocs}"
+  assert rep.peak_bytes >= min_bytes, f"flag={flag}: expected >= {min_bytes}, got {rep.peak_bytes}"
+  try:
+    with par.options(vram_budget_bytes=1024, backend="cuda"):
+      branch_escape(n, flag)
+    raise AssertionError(f"branch_escape(160, {flag}) bypassed 1024-byte budget on simulated CUDA!")
+  except MemoryError:
+    pass
+print("OK")
+"""
+    script = tmp_path / "sim_codex_branch_escape.py"
+    script.write_text(code)
+    env = os.environ.copy()
+    env["PARAKEET_CUDA_SIMULATE"] = "1"
+    proc = subprocess.run(
+      [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=180, check=False
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OK" in proc.stdout
+
+  # --- Finding 2: propagate scalar deletions out of a statically known branch ---
+  v_n = ir.Var("n", Int64)
+  v_u = ir.Var("u", Int64)
+  b_out = ir.Var("out_buf", BufType(Float32))
+  fn_known_true = ir.Function(
+    name="known_true_inval",
+    params=[v_u],
+    body=[
+      ir.Assign(v_n, ir.Const(4, Int64)),
+      ir.If(ir.Const(True, Bool), then=[ir.Assign(v_n, v_u)], orelse=[]),
+      ir.Alloc(b_out, v_n),
+      ir.Release(b_out),
+    ],
+    results=[],
+    scope=ir.Scope("fn"),
+  )
+  rep_known_true = estimate_peak_footprint(fn_known_true)
+  assert b_out.name in rep_known_true.unknown_allocs
+
+  # Unknown branch: equal constants agree, mismatched/unknown invalidates
+  v_flag = ir.Var("flag", Bool)
+  v_n2 = ir.Var("n2", Int64)
+  b_eq = ir.Var("eq_buf", BufType(Float32))
+  fn_unk_agree = ir.Function(
+    name="unk_agree",
+    params=[v_flag],
+    body=[
+      ir.If(v_flag, then=[ir.Assign(v_n2, ir.Const(8, Int64))], orelse=[ir.Assign(v_n2, ir.Const(8, Int64))]),
+      ir.Alloc(b_eq, v_n2),
+      ir.Release(b_eq),
+    ],
+    results=[],
+    scope=ir.Scope("fn"),
+  )
+  rep_agree = estimate_peak_footprint(fn_unk_agree)
+  assert rep_agree.unknown_allocs == ()
+  assert rep_agree.peak_temp_bytes == 32
+
+  v_n3 = ir.Var("n3", Int64)
+  b_disagree = ir.Var("disagree_buf", BufType(Float32))
+  fn_unk_disagree = ir.Function(
+    name="unk_disagree",
+    params=[v_flag, v_u],
+    body=[
+      ir.Assign(v_n3, ir.Const(4, Int64)),
+      ir.If(v_flag, then=[ir.Assign(v_n3, ir.Const(4, Int64))], orelse=[ir.Assign(v_n3, v_u)]),
+      ir.Alloc(b_disagree, v_n3),
+      ir.Release(b_disagree),
+    ],
+    results=[],
+    scope=ir.Scope("fn"),
+  )
+  rep_disagree = estimate_peak_footprint(fn_unk_disagree)
+  assert b_disagree.name in rep_disagree.unknown_allocs
+
+
 def test_vram_peak_monitor_enforces_physical_cap_and_telemetry():
   """PR #276 review regression: _VramPeakMonitor & _verify_physical_vram_cap MUST fail on
   missing/errored telemetry (UNVERIFIED) or observed peak delta exceeding budget + overhead,
@@ -369,6 +526,7 @@ def test_vram_peak_monitor_enforces_physical_cap_and_telemetry():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX")
 @pytest.mark.parametrize("n_r", [65, 129, 512, 513])
 def test_pairwise_1nn_cuda_footprint_exact_and_chunk_within_budget(n_r, monkeypatch):
   """Verify tile_summary_65 & tile_summary_66 are exact (N * ceil(R / 64) * itemsize)
