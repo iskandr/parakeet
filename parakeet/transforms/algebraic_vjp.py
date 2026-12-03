@@ -428,7 +428,6 @@ def _stage_from_broadcast_array(
 def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   """Law 2 FlashAttention rematerialized backward (D_i form):
   reads only (Q, K, V[, B], O, m, l, dO) with zero N x N tensors saved."""
-  from .autodiff import UF
 
   (
     q_view,
@@ -464,13 +463,15 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   d_dim = v_view.shape[-1]
 
   # 1. O(B*H*T) pre-pass: D = sum(dO * O, axis=-1).
-  # Only materialize lse = m + log(l) when HVP (JVP-over-VJP) needs it; otherwise
-  # flash_monoid_bwd reads m and l directly and computes m + log(l) inline per row.
-  has_jvp = el.jvp is not None and not el.jvp.muted
-  lse_arr: ArrayVal | None = None
-  if has_jvp:
-    with el.jvp.computing(el):  # type: ignore[union-attr]
-      lse_arr = el.as_concrete(el.apply_ufunc(UF["add"], [m_out, el.apply_ufunc(UF["log"], [l_out])]))
+  # Keep m and l separate (even when HVP / JVP-over-VJP is active) and always compute
+  # p = exp(s - m) / l instead of exp(s - (m + log(l))) so large-magnitude row maxima
+  # (e.g. -1e9 in float32) never absorb log(l) into m's ULP.
+  if el.jvp is not None and not el.jvp.muted:
+    with el.jvp.computing(el):
+      if m_out.buf is None or not m_out.contig:
+        m_out = el.as_concrete(m_out)
+      if l_out.buf is None or not l_out.contig:
+        l_out = el.as_concrete(l_out)
   else:
     if m_out.buf is None or not m_out.contig:
       m_out = el.as_concrete(m_out)
@@ -576,20 +577,14 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
 
   row_i = row_major_index((*b_vars, i_lp), (*batch_shape, m_dim))
   row_j = row_major_index((*b_vars, j_lp), (*batch_shape, n_dim))
-  if lse_arr is not None:
-    lse_i: Expr = Load(lse_arr.buf, iadd(lse_arr.offset, row_i))
-  else:
-    lse_i = ops.prim(
-      "add",
-      (
-        Load(m_out.buf, iadd(m_out.offset, row_i)),
-        ops.prim("log", (Load(l_out.buf, iadd(l_out.offset, row_i)),), elt),
-      ),
-      elt,
-    )
   d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
   p_ij = Var("fbp", elt)
-  i_blk.append(Assign(p_ij, ops.prim("exp", (ops.prim("sub", (s_eff, lse_i), elt),), elt)))
+  # Compute exp(s - m) / l directly instead of exp(s - (m + log(l))) so large-magnitude
+  # row maxima (e.g. -1e9 on all-masked float32 rows) never absorb log(l) into m's ULP.
+  m_i = Load(m_out.buf, iadd(m_out.offset, row_i))
+  l_i = Load(l_out.buf, iadd(l_out.offset, row_i))
+  p_expr: Expr = ops.prim("div", (ops.prim("exp", (ops.prim("sub", (s_eff, m_i), elt),), elt), l_i), elt)
+  i_blk.append(Assign(p_ij, p_expr))
 
   dp_acc = emit_stage_dot(i_blk, d_dim, do_st, i_lp, v_st, j_lp, elt, "fbdp", _inline_stage)
   ds_unscaled: Expr = ops.prim("mul", (p_ij, ops.prim("sub", (dp_acc, d_i), elt)), elt)
@@ -651,15 +646,11 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
     "active_v": Const(1 if active_v else 0, I),
     "active_b": Const(1 if active_b else 0, I),
     "bias_sign": bias_sign_c,
+    "m_buf": m_out.buf,
+    "m_offset": m_out.offset,
+    "l_buf": l_out.buf,
+    "l_offset": l_out.offset,
   }
-  if lse_arr is not None:
-    aux_exprs["lse_buf"] = lse_arr.buf
-    aux_exprs["lse_offset"] = lse_arr.offset
-  else:
-    aux_exprs["m_buf"] = m_out.buf
-    aux_exprs["m_offset"] = m_out.offset
-    aux_exprs["l_buf"] = l_out.buf
-    aux_exprs["l_offset"] = l_out.offset
   plan = MonoidalTilePlan(
     kind="flash_monoid_bwd",
     elt=elt,
@@ -722,7 +713,8 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
           k_view=k_view,
           v_view=v_view,
           g_arr=g,
-          lse_arr=lse_arr,
+          m_arr=m_out,
+          l_arr=l_out,
           d_arr=d_arr,
           dq_arr=dq_arr,
           dk_arr=dk_arr,
@@ -768,7 +760,8 @@ def _emit_flash_attn_hvp_tangent(
   k_view: ArrayVal,
   v_view: ArrayVal,
   g_arr: ArrayVal,
-  lse_arr: ArrayVal,
+  m_arr: ArrayVal,
+  l_arr: ArrayVal,
   d_arr: ArrayVal,
   dq_arr: ArrayVal,
   dk_arr: ArrayVal,
@@ -870,14 +863,15 @@ def _emit_flash_attn_hvp_tangent(
 
   def dlse_body(idx):
     b_idx, i_e = idx[:-1], idx[-1]
-    lse_i = el.tmp(el.elem(lse_arr, (*b_idx, i_e)), "lsei")
+    m_i = el.tmp(el.elem(m_arr, (*b_idx, i_e)), "mi")
+    l_i = el.tmp(el.elem(l_arr, (*b_idx, i_e)), "li")
     acc = Var("hdlse", elt)
     el.mutables.add(acc.uid)
     el.emit(Assign(acc, zero_c))
 
     def j_step(jv: Expr) -> None:
       s_v, ds_v, _ = _score_and_dscore(b_idx, i_e, jv)
-      p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (s_v, lse_i), elt),), elt), "hp")
+      p_ij = el.tmp(ops.prim("div", (ops.prim("exp", (ops.prim("sub", (s_v, m_i), elt),), elt), l_i), elt), "hp")
       el.emit(Assign(acc, ops.prim("add", (acc, ops.prim("mul", (p_ij, ds_v), elt)), elt)))
 
     el.for_range(ZERO, n_dim, j_step, name="hj")
@@ -892,14 +886,15 @@ def _emit_flash_attn_hvp_tangent(
 
     def ddq_body(idx):
       b_idx, i_e = idx[:-1], idx[-1]
-      lse_i = el.tmp(el.elem(lse_arr, (*b_idx, i_e)), "lsei")
+      m_i = el.tmp(el.elem(m_arr, (*b_idx, i_e)), "mi")
+      l_i = el.tmp(el.elem(l_arr, (*b_idx, i_e)), "li")
       dlse_i = el.tmp(el.elem(dlse_arr, (*b_idx, i_e)), "dlsei")
       d_i = el.tmp(el.elem(d_arr, (*b_idx, i_e)), "di")
       td_i = el.tmp(el.elem(td_c, (*b_idx, i_e)), "tdi") if td_c is not None else zero_c
 
       def j_step(jv: Expr) -> None:
         s_v, ds_v, cond_v = _score_and_dscore(b_idx, i_e, jv)
-        p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (s_v, lse_i), elt),), elt), "hp")
+        p_ij = el.tmp(ops.prim("div", (ops.prim("exp", (ops.prim("sub", (s_v, m_i), elt),), elt), l_i), elt), "hp")
         dp_t = el.tmp(ops.prim("mul", (p_ij, ops.prim("sub", (ds_v, dlse_i), elt)), elt), "hdpt")
         if cond_v is not None:
           dp_t = el.tmp(ops.select(cond_v, dp_t, zero_c), "hdpt")
@@ -931,12 +926,13 @@ def _emit_flash_attn_hvp_tangent(
       b_idx, j_e = idx[:-1], idx[-1]
 
       def i_step(iv: Expr) -> None:
-        lse_i = el.tmp(el.elem(lse_arr, (*b_idx, iv)), "lsei")
+        m_i = el.tmp(el.elem(m_arr, (*b_idx, iv)), "mi")
+        l_i = el.tmp(el.elem(l_arr, (*b_idx, iv)), "li")
         dlse_i = el.tmp(el.elem(dlse_arr, (*b_idx, iv)), "dlsei")
         d_i = el.tmp(el.elem(d_arr, (*b_idx, iv)), "di")
         td_i = el.tmp(el.elem(td_c, (*b_idx, iv)), "tdi") if td_c is not None else zero_c
         s_v, ds_v, cond_v = _score_and_dscore(b_idx, iv, j_e)
-        p_ij = el.tmp(ops.prim("exp", (ops.prim("sub", (s_v, lse_i), elt),), elt), "hp")
+        p_ij = el.tmp(ops.prim("div", (ops.prim("exp", (ops.prim("sub", (s_v, m_i), elt),), elt), l_i), elt), "hp")
         dp_t = el.tmp(ops.prim("mul", (p_ij, ops.prim("sub", (ds_v, dlse_i), elt)), elt), "hdpt")
         if cond_v is not None:
           dp_t = el.tmp(ops.select(cond_v, dp_t, zero_c), "hdpt")
@@ -1240,13 +1236,10 @@ def _bwd_cce(tape, el, node, g: ArrayVal) -> None:
   # logit = dot(H[i], W[:, v])
   dot_acc = emit_stage_dot(i_blk, k_dim, h_st, i_lp, w_st, v_lp, elt, "cbdot", _inline_stage)
 
-  lse_i = ops.prim(
-    "add",
-    (Load(m_1d.buf, iadd(m_1d.offset, i_lp)), ops.prim("log", (Load(s_out.buf, iadd(s_out.offset, i_lp)),), elt)),
-    elt,
-  )
+  m_i = Load(m_1d.buf, iadd(m_1d.offset, i_lp))
+  s_i = Load(s_out.buf, iadd(s_out.offset, i_lp))
   p_iv = Var("cbp", elt)
-  i_blk.append(Assign(p_iv, ops.prim("exp", (ops.prim("sub", (dot_acc, lse_i), elt),), elt)))
+  i_blk.append(Assign(p_iv, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (dot_acc, m_i), elt),), elt), s_i), elt)))
 
   # target_i (handle negative index wraparound!)
   t_raw = Var("cbt_r", I)
@@ -2020,17 +2013,15 @@ def _bwd_ephemeral_pairwise_attn(tape, el, node, g: ArrayVal) -> None:
     def _seed_cot(s_eff: Expr) -> Expr:
       if is_softmax:
         assert d_arr is not None
-        lse_i = ops.prim(
-          "add",
-          (
-            Load(m_flat.buf, iadd(m_flat.offset, row_i)),
-            ops.prim("log", (Load(l_flat.buf, iadd(l_flat.offset, row_i)),), elt),
-          ),
-          elt,
-        )
+        m_i = Load(m_flat.buf, iadd(m_flat.offset, row_i))
+        l_i = Load(l_flat.buf, iadd(l_flat.offset, row_i))
         d_i = Load(d_arr.buf, iadd(d_arr.offset, row_i))
         p_v = Var(f"{pfx}_p", elt)
-        inner_blk.append(Assign(p_v, ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)))
+        inner_blk.append(
+          Assign(
+            p_v, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), m_i), elt),), elt), l_i), elt)
+          )
+        )
         p_box.append(p_v)
         return ops.prim("mul", (p_v, ops.prim("sub", (dp_acc, d_i), elt)), elt)
       p_v = Var(f"{pfx}_p", elt)
@@ -2275,15 +2266,9 @@ def _bwd_ephemeral_row_summary_member(tape, el, node, g: ArrayVal) -> None:
     def _seed_cot(s_eff: Expr) -> Expr:
       ds_tot: Expr | None = None
       if g_lse is not None and m_flat is not None and s_flat is not None:
-        lse_i = ops.prim(
-          "add",
-          (
-            Load(m_flat.buf, iadd(m_flat.offset, row_i)),
-            ops.prim("log", (Load(s_flat.buf, iadd(s_flat.offset, row_i)),), elt),
-          ),
-          elt,
-        )
-        p_ij = ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), lse_i), elt),), elt)
+        m_i = Load(m_flat.buf, iadd(m_flat.offset, row_i))
+        s_i = Load(s_flat.buf, iadd(s_flat.offset, row_i))
+        p_ij = ops.prim("div", (ops.prim("exp", (ops.prim("sub", (cast(s_eff, elt), m_i), elt),), elt), s_i), elt)
         gl_i = Load(g_lse.buf, iadd(g_lse.offset, row_i))
         ds_tot = ops.prim("mul", (gl_i, p_ij), elt)
       if g_picked is not None and tgt_arr is not None:

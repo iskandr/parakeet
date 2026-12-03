@@ -320,8 +320,8 @@ def test_fusion_two_pass_to_one_pass_monoids():
     (lse_2pass, (x,), float(np.logaddexp.reduce(x)), False),
     (weighted_lse, (x, w), float(np.max(x) + np.log(np.sum(w * np.exp(x - np.max(x))))), True),
     (softmin_2pass, (x,), float(np.min(x) - np.log(np.sum(np.exp(np.min(x) - x)))), False),
-    (var_2pass, (x,), float(np.var(x)), False),
-    (np_var_1d, (x,), float(np.var(x)), False),
+    (var_2pass, (x,), float(np.var(x)), True),
+    (np_var_1d, (x,), float(np.var(x)), True),
     (lp_norm_2, (x,), float(np.linalg.norm(x, ord=2)), False),
     (lp_norm_3, (x,), float(np.linalg.norm(x, ord=3)), False),
   ]

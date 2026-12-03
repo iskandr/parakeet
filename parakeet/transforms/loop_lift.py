@@ -1494,9 +1494,13 @@ def _try_lift_incremental_monoid(
         laws = _analyze_combiner_cached(c_stmts, [an, am, am2], [bn, bm, bm2], c_outs)
         if len(laws) == 1 and laws[0].associative:
           zero_n = 0.0 if nt.kind == "f" else 0
+          x_c = cast(x_expr, mt)
+          # Use (x - x) as leaf m2 so finite x yields exact 0.0 while NaN / +/-inf yields NaN
+          # even on singleton inputs or when inf appears at any position.
+          m2_leaf = ops.prim("sub", (x_c, x_c), m2t)
           return _GeneralReduceSpec(
             acc_vars=[comp_vars[n_i], comp_vars[m_i], comp_vars[m2_i]],
-            elem_exprs=[one_n, cast(x_expr, mt), Const(0.0, m2t)],
+            elem_exprs=[one_n, x_c, m2_leaf],
             a_vars=[an, am, am2],
             b_vars=[bn, bm, bm2],
             combine_stmts=c_stmts,

@@ -231,9 +231,14 @@ def test_sibling_reductions_share_a_loop():
 
 def test_reductions_that_must_not_be_fused_are_not():
   x = np.random.default_rng(8).random(1000)
-  # Algebraic 2-pass variance -> Welford and compatible (sum, max) siblings fuse to 1 loop
+  # 2-pass variance -> Welford stays 2 loops under default fast_math=False (preserving
+  # IEEE two-pass overflow semantics) and fuses to 1 loop under fast_math=True
   np.testing.assert_allclose(chained(x), ((x - x.mean()) ** 2).sum())
-  assert n_loops(chained.specialize(x)) == 1
+  assert n_loops(chained.specialize(x)) == 2
+  with parakeet.options(fast_math=True):
+    np.testing.assert_allclose(chained(x), ((x - x.mean()) ** 2).sum())
+    assert n_loops(chained.specialize(x)) == 1
+  # Compatible (sum, max) siblings always fuse to 1 loop
   np.testing.assert_allclose(mixed(x), (x.sum(), x.max()))
   assert n_loops(mixed.specialize(x)) == 1
   # Genuinely non-fusible 2-pass reductions must remain 2 separate loops
