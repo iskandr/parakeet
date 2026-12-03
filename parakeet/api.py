@@ -562,7 +562,7 @@ class Backend:
     return [
             nthreads, max(1, config.parallel_grain), rt.parfor,
             0 if dev is None else dev.callback_address, config.device_threshold, 0,
-            rchunks, *blas.header(), 0, 0,
+            rchunks, *blas.header(), 0, blas.thread_ctrl(),
         ]  # fmt: skip
 
   def build(self, function, profile: TargetProfile | None = None):

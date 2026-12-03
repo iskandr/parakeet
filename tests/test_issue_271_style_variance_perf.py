@@ -411,3 +411,172 @@ def test_groupby_uint64_large_keys_and_masked_uint64_keys():
       np.testing.assert_array_equal(out_mdh["k"].values, np.array([base, base + np.uint64(5)], dtype=np.uint64))
       np.testing.assert_allclose(out_mdh["s"].values, np.array([2.0, 4.0]), rtol=1e-12)
       np.testing.assert_array_equal(out_mdh["c"].values, np.array([1, 2], dtype=np.int64))
+
+
+def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
+  """Verify CPU BLAS flash_monoid uses a single outer single_thread_blas ParLoop with
+  direct beta-accumulated gemm_acc, Law 5 tile pruning, and exact edge-case semantics."""
+  from parakeet.backends import blas
+  from parakeet.syntax import ir
+
+  if not (blas.available() and blas.supports_parallel_single_thread()):
+    pytest.skip("CPU BLAS with parallel single-thread support unavailable")
+
+  @par.jit
+  def _causal_neginf(q, k, v):
+    t = q.shape[-2]
+    idx = np.arange(t)
+    mask = idx[:, None] >= idx[None, :]
+    scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
+    s = np.where(mask, (q @ k.swapaxes(-1, -2)) * scale, np.float32(-np.inf))
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+  @par.jit
+  def _causal_finite_fill(q, k, v):
+    t = q.shape[-2]
+    idx = np.arange(t)
+    mask = idx[:, None] >= idx[None, :]
+    scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
+    s = np.where(mask, (q @ k.swapaxes(-1, -2)) * scale, np.float32(-1e9))
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+  @par.jit
+  def _sliding_neginf(q, k, v, win):
+    t = q.shape[-2]
+    idx = np.arange(t)
+    mask = (idx[:, None] >= idx[None, :]) & ((idx[:, None] - idx[None, :]) <= win)
+    scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
+    s = np.where(mask, (q @ k.swapaxes(-1, -2)) * scale, np.float32(-np.inf))
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+  @par.jit
+  def _strict_upper_neginf(q, k, v):
+    t = q.shape[-2]
+    idx = np.arange(t)
+    mask = idx[:, None] > idx[None, :]  # row 0 is completely masked with -inf
+    s = np.where(mask, (q @ k.swapaxes(-1, -2)) * np.float32(0.125), np.float32(-np.inf))
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+  @par.jit
+  def _unmasked_2d_f64(q, k, v):
+    s = (q @ k.T) * np.float64(0.25)
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+  rng = np.random.default_rng(77)
+
+  # 1. Structural IR check: single outer single_thread_blas ParLoop with gemm_acc, no inner ParLoop
+  q0 = rng.standard_normal((2, 3, 257, 32)).astype(np.float32) * np.float32(0.2)
+  k0 = rng.standard_normal((2, 3, 257, 32)).astype(np.float32) * np.float32(0.2)
+  v0 = rng.standard_normal((2, 3, 257, 32)).astype(np.float32) * np.float32(0.2)
+  with par.options(backend="multicore", blas=True, verify=True):
+    spec = _causal_finite_fill.specialize(q0, k0, v0)
+  par_loops = [st for st in ir.walk_stmts(spec.function.body) if isinstance(st, ir.ParLoop)]
+  assert len(par_loops) == 1, f"expected 1 outer ParLoop, got {len(par_loops)}"
+  assert par_loops[0].single_thread_blas is True
+  rt_names = [
+    e.name
+    for st in ir.walk_stmts(par_loops[0].body)
+    for ex in ir.stmt_exprs(st)
+    for e in ir.walk_expr(ex)
+    if isinstance(e, ir.RtCall)
+  ]
+  assert rt_names.count("gemm_acc") == 2
+  assert "pk_blas_st_enter" in spec.source
+  assert "pk_blas_st_exit" in spec.source
+
+  # 2. Odd/tail shapes + non-zero offset views + finite vs -inf fill accuracy
+  for shape in ((1, 1, 7, 16), (2, 3, 129, 32), (2, 2, 260, 48)):
+    q = rng.standard_normal(shape).astype(np.float32) * np.float32(0.2)
+    k = rng.standard_normal(shape).astype(np.float32) * np.float32(0.2)
+    v = rng.standard_normal(shape).astype(np.float32) * np.float32(0.2)
+    t = shape[-2]
+    idx = np.arange(t)
+    sc = (q.astype("d") @ k.astype("d").swapaxes(-1, -2)) / np.sqrt(shape[-1])
+    sc_m = np.where(idx[:, None] >= idx[None, :], sc, -np.inf)
+    p = np.exp(sc_m - sc_m.max(axis=-1, keepdims=True))
+    ref = (p / p.sum(axis=-1, keepdims=True)) @ v.astype("d")
+    with par.options(backend="multicore", blas=True, verify=True):
+      np.testing.assert_allclose(_causal_neginf(q, k, v), ref, atol=2e-5, rtol=2e-5)
+      np.testing.assert_allclose(_causal_finite_fill(q, k, v), ref, atol=2e-5, rtol=2e-5)
+
+  # 3. Non-zero view offsets
+  q_view = q0[:, :, 5:, :]
+  k_view = k0[:, :, 5:, :]
+  v_view = v0[:, :, 5:, :]
+  tv = q_view.shape[-2]
+  idx_v = np.arange(tv)
+  sc_v = (q_view.astype("d") @ k_view.astype("d").swapaxes(-1, -2)) / np.sqrt(32)
+  sc_vm = np.where(idx_v[:, None] >= idx_v[None, :], sc_v, -np.inf)
+  p_v = np.exp(sc_vm - sc_vm.max(axis=-1, keepdims=True))
+  ref_v = (p_v / p_v.sum(axis=-1, keepdims=True)) @ v_view.astype("d")
+  with par.options(backend="multicore", blas=True, verify=True):
+    np.testing.assert_allclose(_causal_neginf(q_view, k_view, v_view), ref_v, atol=2e-5, rtol=2e-5)
+
+  # 4. Sliding window skipping j0 == 0 tiles with -inf fill
+  q_sw = rng.standard_normal((1, 2, 300, 16)).astype(np.float32) * np.float32(0.2)
+  k_sw = rng.standard_normal((1, 2, 300, 16)).astype(np.float32) * np.float32(0.2)
+  v_sw = rng.standard_normal((1, 2, 300, 16)).astype(np.float32) * np.float32(0.2)
+  idx_sw = np.arange(300)
+  win_mask = (idx_sw[:, None] >= idx_sw[None, :]) & ((idx_sw[:, None] - idx_sw[None, :]) <= 32)
+  sc_sw = np.where(win_mask, (q_sw.astype("d") @ k_sw.astype("d").swapaxes(-1, -2)) / 4.0, -np.inf)
+  p_sw = np.exp(sc_sw - sc_sw.max(axis=-1, keepdims=True))
+  ref_sw = (p_sw / p_sw.sum(axis=-1, keepdims=True)) @ v_sw.astype("d")
+  with par.options(backend="multicore", blas=True, verify=True):
+    np.testing.assert_allclose(_sliding_neginf(q_sw, k_sw, v_sw, 32), ref_sw, atol=2e-5, rtol=2e-5)
+
+  # 5. Finite fill (-1e9) must NOT prematurely skip when unmasked scores are < -1e9
+  q_neg = np.full((1, 1, 140, 8), -1e6, dtype=np.float32)
+  k_neg = np.full((1, 1, 140, 8), 1e6, dtype=np.float32)
+  v_neg = rng.standard_normal((1, 1, 140, 8)).astype(np.float32)
+  with par.options(backend="multicore", blas=True, verify=True):
+    got_neg = _causal_finite_fill(q_neg, k_neg, v_neg)
+  with par.options(backend="multicore", blas=False):
+    ref_neg = _causal_finite_fill(q_neg, k_neg, v_neg)
+  np.testing.assert_allclose(got_neg, ref_neg, atol=1e-5, rtol=1e-5)
+
+  # 6. Completely masked row with -inf produces NaN (matching standard softmax)
+  q_u = rng.standard_normal((1, 1, 130, 8)).astype(np.float32)
+  k_u = rng.standard_normal((1, 1, 130, 8)).astype(np.float32)
+  v_u = rng.standard_normal((1, 1, 130, 8)).astype(np.float32)
+  with par.options(backend="multicore", blas=True, verify=True):
+    got_u = _strict_upper_neginf(q_u, k_u, v_u)
+  assert np.all(np.isnan(got_u[0, 0, 0]))
+  assert np.all(np.isfinite(got_u[0, 0, 1:]))
+
+  # 7. Unbatched 2D float64 non-square (M != N)
+  q64 = rng.standard_normal((135, 24))
+  k64 = rng.standard_normal((270, 24))
+  v64 = rng.standard_normal((270, 19))
+  sc64 = (q64 @ k64.T) * 0.25
+  p64 = np.exp(sc64 - sc64.max(axis=-1, keepdims=True))
+  ref64 = (p64 / p64.sum(axis=-1, keepdims=True)) @ v64
+  with par.options(backend="multicore", blas=True, verify=True):
+    np.testing.assert_allclose(_unmasked_2d_f64(q64, k64, v64), ref64, atol=1e-12, rtol=1e-12)
+
+  # 8. VJP / grad path exercising optional m/l/lse output buffers
+  def _causal_loss(q, k, v):
+    t = q.shape[-2]
+    idx = np.arange(t)
+    mask = idx[:, None] >= idx[None, :]
+    scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
+    s = np.where(mask, (q @ k.swapaxes(-1, -2)) * scale, np.float32(-1e9))
+    e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+    out = (e / np.sum(e, axis=-1, keepdims=True)) @ v
+    return np.sum(out * out)
+
+  grad_fn = par.grad(_causal_loss, wrt=(0, 1, 2))
+  qg = rng.standard_normal((1, 2, 130, 16)).astype(np.float32) * np.float32(0.2)
+  kg = rng.standard_normal((1, 2, 130, 16)).astype(np.float32) * np.float32(0.2)
+  vg = rng.standard_normal((1, 2, 130, 16)).astype(np.float32) * np.float32(0.2)
+  with par.options(backend="multicore", blas=True, verify=True):
+    gq_b, gk_b, gv_b = grad_fn(qg, kg, vg)
+  with par.options(backend="multicore", blas=False):
+    gq_r, gk_r, gv_r = grad_fn(qg, kg, vg)
+  np.testing.assert_allclose(gq_b, gq_r, atol=5e-5, rtol=5e-5)
+  np.testing.assert_allclose(gk_b, gk_r, atol=5e-5, rtol=5e-5)
+  np.testing.assert_allclose(gv_b, gv_r, atol=5e-5, rtol=5e-5)

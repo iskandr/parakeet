@@ -166,6 +166,7 @@ class Cloner:
       return ir.ParLoop(
         x(s.total), x(s.nchunks), self.var(s.chunk), self.var(s.start), self.var(s.stop), b(s.body),
         self.scope(s.scope), s.kind, s.loc, s.heavy, None if s.work is None else x(s.work),
+        single_thread_blas=s.single_thread_blas,
       )  # fmt: skip
     if isinstance(s, ir.IndexMap):
       return ir.IndexMap(

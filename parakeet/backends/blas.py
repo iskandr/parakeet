@@ -23,6 +23,17 @@ _SPELLINGS = (
   ("cblas_{}gemm", False),
 )
 
+# Optional thread-count getter/setter pairs on the loaded BLAS library so
+# outer parallel tile loops can run single-threaded cblas_?gemm per worker
+# without OpenBLAS/MKL thread-pool contention.
+_THREAD_SPELLINGS = (
+  ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
+  ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+  ("openblas_get_num_threads64_", "openblas_set_num_threads64_"),
+  ("openblas_get_num_threads", "openblas_set_num_threads"),
+  ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads"),
+)
+
 
 def _libraries() -> list[str]:
   import numpy
@@ -39,6 +50,8 @@ def _libraries() -> list[str]:
 @functools.lru_cache(maxsize=1)
 def find() -> tuple[int, int, bool, str] | None:
   """``(address of sgemm, address of dgemm, 64-bit integers?, library)``, or None."""
+  global _thread_ctrl_buf
+  _thread_ctrl_buf = None
   if os.environ.get("PARAKEET_BLAS", "1").strip().lower() in ("0", "false", "no", "off"):
     return None
   if sys.platform == "win32" and os.environ.get("PARAKEET_BLAS", "") != "force":
@@ -59,15 +72,50 @@ def find() -> tuple[int, int, bool, str] | None:
         continue
       if s and d:
         _keep.append(lib)
+        _discover_thread_ctrl(lib)
         return s, d, wide, path
   return None
 
 
 _keep: list = []
+_thread_ctrl_buf: ctypes.Array | None = None
+
+
+def _discover_thread_ctrl(lib: ctypes.CDLL) -> None:
+  global _thread_ctrl_buf
+  for get_name, set_name in _THREAD_SPELLINGS:
+    try:
+      g = ctypes.cast(getattr(lib, get_name), ctypes.c_void_p).value
+      s = ctypes.cast(getattr(lib, set_name), ctypes.c_void_p).value
+    except AttributeError:
+      continue
+    if g and s:
+      # Shared process-wide control block: [get_fn, set_fn, spinlock, active_depth, saved_threads]
+      _thread_ctrl_buf = (ctypes.c_int64 * 5)(g, s, 0, 0, 0)
+      return
 
 
 def available() -> bool:
   return find() is not None
+
+
+def thread_ctrl() -> int:
+  """Pointer to ``int64_t[5] = {get_fn, set_fn, lock, depth, saved_nt}``, or 0."""
+  if find() is None or _thread_ctrl_buf is None:
+    return 0
+  return ctypes.addressof(_thread_ctrl_buf)
+
+
+def supports_parallel_single_thread() -> bool:
+  """Return True if calling ``cblas_?gemm`` concurrently from Parakeet worker
+  threads is contention-free (either via explicit single-thread BLAS switching
+  or Apple's Accelerate framework)."""
+  hit = find()
+  if hit is None:
+    return False
+  if _thread_ctrl_buf is not None:
+    return True
+  return sys.platform == "darwin" and "Accelerate" in hit[3]
 
 
 def header() -> list[int]:

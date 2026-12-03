@@ -310,6 +310,7 @@ class ParLoop(Stmt):
   monoidal_tile: MonoidalTilePlan | None = None  # optional GPU SRAM-tiled rescaled-monoid plan (Laws 1, 2, 5)
   warp_reduce: WarpRowReducePlan | None = None  # optional CUDA 1-warp-per-row coalesced reduction plan
   column_reduce: ColumnReducePlan | None = None
+  single_thread_blas: bool = False  # switch OpenBLAS/MKL to 1 thread around CPU ParLoop to avoid nested contention
 
 
 # ---- operators -------------------------------------------------------------
