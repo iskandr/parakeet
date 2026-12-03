@@ -72272,6 +72272,60 @@
             }
           }
         },
+        "typed_recurrence": {
+          "label": "Typed recurrent projection (6 steps, 256 \u00d7 64)",
+          "arms": {
+            "Parakeet (native)": {
+              "first_call_s": 0.6383,
+              "median_ms": 0.1322,
+              "iqr_ms": 0.0351,
+              "samples_ms": [
+                0.2307,
+                0.1698,
+                0.165,
+                0.1446,
+                0.1322,
+                0.1299,
+                0.1287,
+                0.1289,
+                0.1367,
+                0.1311,
+                0.1314
+              ],
+              "launches_per_sample": [
+                6,
+                6,
+                6,
+                6,
+                6,
+                6,
+                6,
+                6,
+                6,
+                6,
+                6
+              ]
+            },
+            "StableHLO (JAX PJRT)": {
+              "first_call_s": 1.0871,
+              "median_ms": 0.236,
+              "iqr_ms": 0.0478,
+              "samples_ms": [
+                0.2756,
+                0.2756,
+                0.3069,
+                0.2464,
+                0.2368,
+                0.236,
+                0.2347,
+                0.2354,
+                0.2278,
+                0.2199,
+                0.2235
+              ]
+            }
+          }
+        },
         "projected_moments": {
           "label": "Two projected moments (31 \u00d7 127 \u00d7 129)",
           "arms": {

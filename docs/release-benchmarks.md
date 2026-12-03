@@ -1253,6 +1253,8 @@ The chain selects four matrix-vector products. The planner minimizes scalar iter
 
 The projected-moments workload compares direct PTX and NVRTC on the same column-reduction schedule. It checks both outputs against float64 references, records synchronized first calls and warmed samples, and verifies the selected compiler for each kernel. An earlier candidate reused a PTX specialization for the NVRTC call. Its timings were discarded. The CPU tensor stage of that candidate also reported an eager PyTorch projection mismatch in 11 of 1,024 rows. [CPU projection investigation](https://github.com/iskandr/parakeet/issues/194)
 
+The typed recurrent projection runs one shape-checked graph through native Parakeet and through StableHLO on JAX PJRT. Its six iterations use float32 operands. The first A100 candidate accepted the default backend contraction precision, and 14,498 of 16,384 results exceeded the reference tolerance. The published run requests the highest operand precision, verifies the exported loop and contraction, and checks both implementations against the same float64 recurrence.
+
 <!-- measurements index_networks -->
 
 ### Four matrix factors and one vector (width 1,024)
@@ -1294,6 +1296,15 @@ The projected-moments workload compares direct PTX and NVRTC on the same column-
 | Parakeet (shared tile) | 0.328 | 1.008 | 0.923 | 0.198 |
 | Parakeet (separate projections) | 0.240 | 1.053 | 1.289 | 0.211 |
 | JAX jit (factored) | 0.316 | 2.844 | 4.535 | 0.134 |
+
+### Typed recurrent projection (6 steps, 256 × 64)
+
+![Typed recurrent projection (6 steps, 256 × 64)](assets/release/index_networks-typed_recurrence.svg)
+
+| Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
+|---|---:|---:|---:|---:|
+| Parakeet (native) | 0.132 | 2.457 | 0.638 | 0.281 |
+| StableHLO (JAX PJRT) | 0.236 | 0.384 | 1.087 | 0.067 |
 
 ### Two projected moments (31 × 127 × 129)
 

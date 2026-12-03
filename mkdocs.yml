@@ -63,6 +63,7 @@ nav:
       - Design & boundaries: philosophy.md
   - Reference:
       - API: api.md
+      - IR & algebraic graph reference: ir-reference.md
       - Supported functions: supported.md
       - Configuration: configuration.md
       - Migrating from 0.x: migrating.md

@@ -118,25 +118,24 @@ SciPy, xarray, and `RaggedArray` — or write explicit operators (`par.map`,
 </div>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>5-Op SSA Core &amp; Algebraic Optimization</strong> <span class="pk-pill">Algebra</span></div>
+<div class="pk-prim-head"><strong>Algebraic Graph &amp; Operator IR</strong> <span class="pk-pill">Algebra</span></div>
 
-Elaborates array expressions directly into a 5-op value-level SSA core
-(`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), infers `Fold` / `Semiring` /
-`Homomorphism` laws per specialization (`spec.algebra`), and runs GVE,
-contraction pushdown, rescaled-monoid tiling (FlashAttention, CCE, RBF), and
-chunkwise State-Space Duality.
+Elaborates array expressions directly into coordinate-driven `Index*` IR (with
+an opt-in 5-op value-level SSA bridge in `parakeet/ssa/`), infers `Fold` /
+`Semiring` / `Homomorphism` laws per specialization (`spec.algebra`), and runs
+GVE, contraction pushdown, rescaled-monoid tiling (FlashAttention, CCE, RBF),
+and chunkwise State-Space Duality.
 
-[Compiler architecture](internals.md) · [5-Op SSA &amp; Index IR](primitives.md) · [Algebraic optimization](algebra.md)
+[Compiler architecture](internals.md) · [Five-op SSA &amp; Index IR](primitives.md) · [Algebraic optimization](algebra.md)
 </div>
 
 <div class="pk-prim-card" markdown>
-<div class="pk-prim-head"><strong>Pre-Tile Autodiff &amp; Deep-Model Outlining</strong> <span class="pk-pill">Autodiff</span></div>
+<div class="pk-prim-head"><strong>Composable Autodiff &amp; Deep-Model Outlining</strong> <span class="pk-pill">Autodiff</span></div>
 
 Reverse (`grad`, `value_and_grad`, `vjp`, `jacrev`), forward (`jvp`, `linearize`,
-`jacfwd`), and higher-order (`hvp`, `hessian`) AD differentiate the SSA operator
-graph *before* unified `IndexTile` scheduling, with general rematerialization
-and `O(√T)` checkpointed loops. Repeated layers outline into `CallSub` for
-**$O(1)$ compile time in depth**.
+`jacfwd`), and higher-order (`hvp`, `hessian`) AD emit the same `Index*` IR
+with algebraic rematerialization and `O(√T)` checkpointed loops. Repeated
+layers outline into `CallSub` for **$O(1)$ compile time in depth**.
 
 [Automatic differentiation](autodiff.md) · [Rewrite catalog](rewrites.md)
 </div>
@@ -158,14 +157,14 @@ fusion wins.
 ## How Parakeet compiles a program
 
 Every NumPy expression, comprehension, `par.*` call, PyTorch module, and pandas
-pipeline elaborates directly into coordinate-driven array operators — with no
-separate middle-end indexification pass — before algebraic optimization,
-pre-tile autodiff, unified `IndexTile` scheduling, late alias-safe
-bufferization, and target lowering:
+pipeline elaborates directly into coordinate-driven `Index*` operators — with
+no separate middle-end indexification pass — before algebraic optimization,
+monoidal/cache tiling, loop lowering, and target codegen (with an opt-in 5-op
+value-level SSA bridge in `parakeet/ssa/`):
 
 <figure markdown="span">
-  ![Parakeet compiler visual abstract: Python array syntax through staged elaboration, 5-op value-level SSA core, algebraic graph and SSA autodiff, unified IndexTile scheduling and late bufferization, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS](assets/diag-compiler-overview.svg)
-  <figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md) and [Five-op SSA IR &amp; tiling](primitives.md) for the full walkthrough.</figcaption>
+  ![Parakeet compiler visual abstract: today's shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture](assets/diag-compiler-overview.svg)
+  <figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md), [Five-op SSA IR &amp; tiling](primitives.md), and the [IR &amp; algebraic graph reference](ir-reference.md) for the full walkthrough.</figcaption>
 </figure>
 
 ## Choose your starting point

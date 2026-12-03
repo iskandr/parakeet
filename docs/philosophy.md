@@ -1,6 +1,9 @@
 # Design, boundaries, and history
 
-## Why Parakeet is built this way
+After the [compiler pipeline](internals.md) and [IR overview](primitives.md),
+this page explains the tradeoffs and explicit boundaries behind those choices.
+
+## Design rationale & tradeoffs
 
 Numerical Python sits between two worlds. **NumPy** gives concise code and fast
 kernels for individual calls, but composing expressions allocates temporary
@@ -70,7 +73,7 @@ bounded-VRAM algebraic streaming.
 
 ---
 
-## Current boundaries
+## Current boundaries {#current-boundaries}
 
 Canonical feature tables live on their dedicated pages so they stay in sync
 with the codebase:
@@ -97,6 +100,4 @@ with the codebase:
 
 ---
 
-**Next:** [Compiler pipeline](internals.md) walks through specialization,
-elaboration, block outlining, algebraic optimization, VRAM streaming, lowering,
-and multi-target codegen.
+**See also:** [Compiler pipeline](internals.md) · [Five-op SSA IR & tiling](primitives.md) · [IR & algebraic graph reference](ir-reference.md)

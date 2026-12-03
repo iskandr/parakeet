@@ -1601,12 +1601,15 @@ def gen_arrow_wrappers() -> str:
 
 
 def gen_compiler_overview() -> str:
-  """Render the 6-stage Wave 6 visual abstract (docs/assets/diag-compiler-overview.svg)."""
-  w, h = 680, 628
+  """Render the compiler architecture visual abstract (docs/assets/diag-compiler-overview.svg).
+
+  Accurately depicts today's shipping execution order on master (Stages 1-5) plus a
+  clearly labeled dashed footer band for the in-progress Wave 6 target architecture (#253 / #133).
+  """
+  w, h = 680, 646
   teal_bg = "#f0fdfa"
   teal_bd = "#0d9488"
   teal_dark = "#0f766e"
-  teal_soft_bd = "#5eead4"
   extra_defs = (
     '  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" '
     'markerHeight="6.5" orient="auto-start-reverse">\n'
@@ -1617,14 +1620,14 @@ def gen_compiler_overview() -> str:
     _svg_open(
       w,
       h,
-      "Parakeet compiler visual abstract: Python array syntax through staged elaboration, 5-op value-level SSA core, algebraic graph and SSA autodiff, unified IndexTile scheduling and late bufferization, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS",
+      "Parakeet compiler visual abstract: today's shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture",
       extra_defs=extra_defs,
     )
   ]
   out.append(
     _title(
       "Parakeet Compiler Architecture",
-      "From Python array syntax through 5-op value-level SSA, pre-tile autodiff, unified tiling, and native targets.",
+      "Shipping pipeline on master: direct staged elaboration, Index* algebra & tiling, opt-in 5-op SSA bridge, and native targets.",
     )
   )
 
@@ -1633,8 +1636,8 @@ def gen_compiler_overview() -> str:
       x, y + 3.6, num, size=10.5, weight="700", fill="#ffffff", anchor="middle"
     )
 
-  # --- Stage 1: Surface Syntax (y=62..132) ---
-  out.append(_box(20, 62, 640, 70, fill=BG_SOFT, stroke=BORDER, rx=8))
+  # --- Stage 1: Surface Syntax (y=62..130) ---
+  out.append(_box(20, 62, 640, 68, fill=BG_SOFT, stroke=BORDER, rx=8))
   out.append(_stage_badge(38, 79, "1", INK))
   out.append(_text(55, 83, "Python, NumPy, PyTorch & pandas Syntax", size=11.8, weight="700", fill=INK))
   s1_cards = [
@@ -1645,20 +1648,20 @@ def gen_compiler_overview() -> str:
   ]
   for idx, (head, detail) in enumerate(s1_cards):
     cx = 32 + idx * 156
-    out.append(_box(cx, 94, 148, 30, fill="#ffffff", stroke=BORDER, rx=5, stroke_width=1.0))
-    out.append(_text(cx + 74, 106.5, head, size=9.6, weight="700", fill=INK, anchor="middle"))
-    out.append(_text(cx + 74, 119.0, detail, size=8.6, weight="500", fill=SUB, anchor="middle", mono=(idx in (0, 2))))
+    out.append(_box(cx, 93, 148, 29, fill="#ffffff", stroke=BORDER, rx=5, stroke_width=1.0))
+    out.append(_text(cx + 74, 105.0, head, size=9.6, weight="700", fill=INK, anchor="middle"))
+    out.append(_text(cx + 74, 117.5, detail, size=8.6, weight="500", fill=SUB, anchor="middle", mono=(idx in (0, 2))))
 
-  out.append(_arrow(340, 134, 340, 147, color=MUTED, marker="arr", width=1.6))
+  out.append(_arrow(340, 132, 340, 145, color=MUTED, marker="arr", width=1.6))
 
-  # --- Stage 2: Staged Elaboration (y=149..219) ---
-  out.append(_box(20, 149, 640, 70, fill=BLUE_BG, stroke=BLUE_BD, rx=8))
-  out.append(_stage_badge(38, 166, "2", BLUE_DARK))
+  # --- Stage 2: Staged Elaboration & Autodiff (y=147..225) ---
+  out.append(_box(20, 147, 640, 78, fill=BLUE_BG, stroke=BLUE_BD, rx=8))
+  out.append(_stage_badge(38, 164, "2", BLUE_DARK))
   out.append(
     _text(
       55,
-      170,
-      "Staged Elaboration  (Direct Coordinate Lowering — No Separate indexify Pass)",
+      168,
+      "Direct Staged Elaboration & Autodiff  (No Separate indexify Pass)",
       size=11.5,
       weight="700",
       fill=BLUE_DARK,
@@ -1667,33 +1670,33 @@ def gen_compiler_overview() -> str:
   out.append(
     _text(
       32,
-      188,
-      "Delayed array expressions elaborate directly into coordinate-driven ops; Python structs & modules dissolve.",
-      size=9.8,
+      185,
+      "Delayed arrays elaborate directly into Index* IR; structs dissolve; grad / jvp / hvp & algebraic VJP emit Index* ops.",
+      size=9.6,
       weight="500",
       fill=SUB,
     )
   )
-  out.append(_box(32, 195, 304, 18, fill="#ffffff", stroke=BLUE_BD, rx=4, stroke_width=0.9))
+  out.append(_box(32, 193, 304, 24, fill="#ffffff", stroke=BLUE_BD, rx=4, stroke_width=0.9))
   out.append(
     _text(
       184,
-      207.2,
-      "par.ireduce · np.sum · lifted loops → Reduce(fold)",
-      size=8.5,
+      208.5,
+      "par.ireduce · np.sum · loops → IndexReduce",
+      size=8.6,
       weight="600",
       fill=BLUE_DARK,
       anchor="middle",
       mono=True,
     )
   )
-  out.append(_box(344, 195, 304, 18, fill="#ffffff", stroke=BLUE_BD, rx=4, stroke_width=0.9))
+  out.append(_box(344, 193, 304, 24, fill="#ffffff", stroke=BLUE_BD, rx=4, stroke_width=0.9))
   out.append(
     _text(
       496,
-      207.2,
-      "broadcasts · slices · views → TensorGet(src, coords)",
-      size=8.5,
+      208.5,
+      "outline_repeated_blocks → CallSub  (O(1) depth)",
+      size=8.6,
       weight="600",
       fill=BLUE_DARK,
       anchor="middle",
@@ -1701,130 +1704,80 @@ def gen_compiler_overview() -> str:
     )
   )
 
-  out.append(_arrow(340, 221, 340, 234, color=teal_dark, marker="arr-teal", width=1.8))
+  out.append(_arrow(340, 227, 340, 240, color=teal_dark, marker="arr-teal", width=1.8))
 
-  # --- Stage 3: 5-Op Value-Level SSA Core (y=236..334) ---
-  out.append(_box(20, 236, 640, 98, fill=teal_bg, stroke=teal_bd, rx=8, stroke_width=1.6))
-  out.append(_stage_badge(38, 253, "3", teal_bd))
-  out.append(_text(55, 257, "5-Op Value-Level SSA Core", size=12.0, weight="700", fill=teal_dark))
-  out.append(_text(218, 257, "parakeet/ssa/", size=10.2, weight="600", fill=teal_bd, mono=True))
+  # --- Stage 3: Opt-In 5-Op Value-Level SSA Bridge (y=242..338) ---
+  out.append(_box(20, 242, 640, 96, fill=teal_bg, stroke=teal_bd, rx=8, stroke_width=1.4, dash="5,3"))
+  out.append(_stage_badge(38, 259, "3", teal_bd))
+  out.append(_text(55, 263, "Opt-In 5-Op Value-Level SSA Bridge", size=11.8, weight="700", fill=teal_dark))
   out.append(
-    _pill(
-      454,
-      243,
-      194,
-      20,
-      "Topology  ⟂  Fold/Carry  ⟂  Schedule",
-      fill="#ffffff",
-      stroke=teal_soft_bd,
-      ink=teal_dark,
-      size=9.1,
-    )
+    _text(262, 263, "parakeet/ssa/ · ssa_ir=True (default False)", size=9.4, weight="600", fill=teal_bd, mono=True)
   )
   ssa_ops = [
-    ("Map", "0-dep N-D grid"),
-    ("Reduce(fold)", "Fold + Carry"),
-    ("Recur(δ, step)", "Scan ∪ Wavefront"),
-    ("Expand", "1-to-K & 0/1 filter"),
-    ("Scatter(fold)", "Fold or ordered ="),
+    ("SSAMap", "0-dep N-D grid"),
+    ("SSAReduce", "Fold + Carry"),
+    ("SSARecur", "Scan ∪ Wavefront"),
+    ("SSAExpand", "1-to-K & 0/1 filter"),
+    ("SSAScatter", "Fold or ordered ="),
   ]
   for idx, (op_name, desc) in enumerate(ssa_ops):
     ox = 32 + idx * 125
-    out.append(_box(ox, 270, 116, 40, fill="#ffffff", stroke=teal_bd, rx=6, stroke_width=1.1))
-    out.append(_text(ox + 58, 286.5, op_name, size=9.6, weight="700", fill=teal_dark, anchor="middle", mono=True))
-    out.append(_text(ox + 58, 301.5, desc, size=8.8, weight="500", fill=SUB, anchor="middle"))
+    out.append(_box(ox, 275, 116, 39, fill="#ffffff", stroke=teal_bd, rx=6, stroke_width=1.1))
+    out.append(_text(ox + 58, 291.0, op_name, size=9.6, weight="700", fill=teal_dark, anchor="middle", mono=True))
+    out.append(_text(ox + 58, 305.5, desc, size=8.7, weight="500", fill=SUB, anchor="middle"))
   out.append(
     _text(
       340,
-      325.5,
-      "Explicit control flow: If / While / ForRange / Check / CallSub   ·   Functional views/updates: SliceView / SetItem / SetSlice",
-      size=8.8,
+      329.0,
+      "When enabled: lift_ir_to_ssa → verify_ssa → ssa_algebraic_simplify → bufferize_ssa_to_ir (before middle-end passes)",
+      size=8.6,
       weight="600",
       fill=teal_dark,
       anchor="middle",
     )
   )
 
-  out.append(_arrow(340, 336, 340, 349, color=GREEN_DARK, marker="arr-green", width=1.8))
+  out.append(_arrow(340, 340, 340, 353, color=GREEN_DARK, marker="arr-green", width=1.8))
 
-  # --- Stage 4: Algebraic Graph, AnalysisContext & SSA Autodiff (y=351..425) ---
-  out.append(_box(20, 351, 640, 74, fill=GREEN_BG, stroke=GREEN_BD, rx=8))
-  out.append(_stage_badge(38, 368, "4", GREEN_DARK))
+  # --- Stage 4: Algebraic Graph, Middle-End Passes & IndexTile Scheduling (y=355..431) ---
+  out.append(_box(20, 355, 640, 76, fill=GREEN_BG, stroke=GREEN_BD, rx=8))
+  out.append(_stage_badge(38, 372, "4", GREEN_DARK))
   out.append(
     _text(
       55,
-      372,
-      "Algebraic Graph, AnalysisContext & SSA Autodiff  (Before Tiling)",
-      size=11.5,
+      376,
+      "Algebraic Graph, Fusion, Monoidal Tiling & OpSchedule  (Index* Middle-End)",
+      size=11.4,
       weight="700",
       fill=GREEN_DARK,
     )
   )
-  out.append(_box(32, 381, 303, 36, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
+  out.append(_box(32, 385, 303, 37, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
   out.append(
-    _text(183.5, 395.5, "AlgebraicGraph + AnalysisContext", size=9.8, weight="700", fill=GREEN_DARK, anchor="middle")
+    _text(183.5, 399.5, "AlgebraicGraph & Rewrite Passes", size=9.8, weight="700", fill=GREEN_DARK, anchor="middle")
   )
   out.append(
     _text(
       183.5,
-      409.5,
+      413.5,
       "Fold / Semiring / Homomorphism · GVE · reassoc · fusion",
-      size=8.8,
-      weight="500",
-      fill=SUB,
-      anchor="middle",
-    )
-  )
-  out.append(_box(345, 381, 303, 36, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
-  out.append(
-    _text(
-      496.5, 395.5, "SSA Autodiff  (JVP / VJP before tiling)", size=9.8, weight="700", fill=GREEN_DARK, anchor="middle"
-    )
-  )
-  out.append(
-    _text(
-      496.5,
-      409.5,
-      "General rematerialization · O(√T) Recur checkpointing",
-      size=8.8,
-      weight="500",
-      fill=SUB,
-      anchor="middle",
-    )
-  )
-
-  out.append(_arrow(340, 427, 340, 440, color=BLUE_DARK, marker="arr-blue", width=1.8))
-
-  # --- Stage 5: Unified IndexTile Scheduling & Late bufferize (y=442..512) ---
-  out.append(_box(20, 442, 640, 70, fill=BLUE_BG, stroke=BLUE_BD, rx=8))
-  out.append(_stage_badge(38, 459, "5", BLUE_DARK))
-  out.append(_text(55, 463, "Unified IndexTile Scheduling & Late bufferize", size=11.5, weight="700", fill=BLUE_DARK))
-  out.append(_box(32, 471, 303, 33, fill="#ffffff", stroke=BLUE_BD, rx=5, stroke_width=1.0))
-  out.append(
-    _text(
-      183.5, 484.5, "Unified IndexTile  (forward + backward)", size=9.6, weight="700", fill=BLUE_DARK, anchor="middle"
-    )
-  )
-  out.append(
-    _text(
-      183.5,
-      497.5,
-      "Cache / SMEM / monoidal tiling — one scheduler for both",
       size=8.7,
       weight="500",
       fill=SUB,
       anchor="middle",
     )
   )
-  out.append(_box(345, 471, 303, 33, fill="#ffffff", stroke=BLUE_BD, rx=5, stroke_width=1.0))
+  out.append(_box(345, 385, 303, 37, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
   out.append(
-    _text(496.5, 484.5, "Late bufferize  (SSA → flat buffers)", size=9.6, weight="700", fill=BLUE_DARK, anchor="middle")
+    _text(
+      496.5, 399.5, "Monoidal & Cache Tiling + OpSchedule", size=9.8, weight="700", fill=GREEN_DARK, anchor="middle"
+    )
   )
   out.append(
     _text(
       496.5,
-      497.5,
-      "In-place alias reuse + copy-on-write for live primals",
+      413.5,
+      "monoid_tile (Flash/CCE) · tile_scan · IndexTile · schedule_ops",
       size=8.7,
       weight="500",
       fill=SUB,
@@ -1832,12 +1785,24 @@ def gen_compiler_overview() -> str:
     )
   )
 
-  out.append(_arrow(340, 514, 340, 527, color=MUTED, marker="arr", width=1.6))
+  out.append(_arrow(340, 433, 340, 446, color=MUTED, marker="arr", width=1.6))
 
-  # --- Stage 6: Target Lowering & Optional Vendor Libraries (y=529..616) ---
-  out.append(_box(20, 529, 640, 87, fill=BG_SOFT, stroke=BORDER, rx=8))
-  out.append(_stage_badge(38, 546, "6", INK))
-  out.append(_text(55, 550, "Target Lowering & Optional Vendor Libraries", size=11.8, weight="700", fill=INK))
+  # --- Stage 5: Loop Lowering, Target Hull & Multi-Target Codegen (y=448..540) ---
+  out.append(_box(20, 448, 640, 92, fill=BG_SOFT, stroke=BORDER, rx=8))
+  out.append(_stage_badge(38, 465, "5", INK))
+  out.append(
+    _text(55, 469, "Loop Lowering, Target-Hull Verification & Optional Vendor BLAS", size=11.5, weight="700", fill=INK)
+  )
+  out.append(
+    _text(
+      32,
+      485,
+      "lowering.lower → ParLoop / ForRange → verify_target_hull → vram_budget_bytes streaming → native codegen:",
+      size=9.2,
+      weight="500",
+      fill=SUB,
+    )
+  )
   targets = [
     ("Host C / OpenMP", "threads · GCD · SIMD", "#ffffff", BORDER, INK),
     ("Apple Metal", "MSL · simdgroup_matrix", BLUE_BG, BLUE_BD, BLUE_DARK),
@@ -1846,18 +1811,69 @@ def gen_compiler_overview() -> str:
   ]
   for idx, (head, detail, tfill, tstroke, tink) in enumerate(targets):
     tx = 32 + idx * 156
-    out.append(_box(tx, 560, 148, 34, fill=tfill, stroke=tstroke, rx=5, stroke_width=1.0))
-    out.append(_text(tx + 74, 574.0, head, size=9.6, weight="700", fill=tink, anchor="middle"))
-    out.append(_text(tx + 74, 587.5, detail, size=8.5, weight="500", fill=SUB, anchor="middle"))
+    out.append(_box(tx, 492, 148, 32, fill=tfill, stroke=tstroke, rx=5, stroke_width=1.0))
+    out.append(_text(tx + 74, 505.0, head, size=9.5, weight="700", fill=tink, anchor="middle"))
+    out.append(_text(tx + 74, 518.0, detail, size=8.4, weight="500", fill=SUB, anchor="middle"))
   out.append(
     _text(
       340,
-      608.0,
+      534.5,
       "Late-matched cblas_?gemm & cublasLt accelerate eligible dense contractions unless compiled fusion wins.",
-      size=8.9,
+      size=8.6,
       weight="600",
       fill=SUB,
       anchor="middle",
+    )
+  )
+
+  # --- Footer Callout: In-Progress Wave 6 Target Architecture (#253 / #133) (y=554..632) ---
+  out.append(_box(20, 554, 640, 78, fill=AMBER_BG, stroke=AMBER_BD, rx=8, stroke_width=1.2, dash="6,3"))
+  out.append(
+    _pill(
+      32,
+      563,
+      154,
+      19,
+      "IN-PROGRESS · #253 / #133",
+      fill="#ffffff",
+      stroke=AMBER_BD,
+      ink=AMBER_DARK,
+      size=8.8,
+    )
+  )
+  out.append(
+    _text(
+      196,
+      576,
+      "Wave 6 Target Architecture  (Not Yet Default on master)",
+      size=10.8,
+      weight="700",
+      fill=AMBER_DARK,
+    )
+  )
+  out.append(_box(32, 588, 616, 34, fill="#ffffff", stroke=AMBER_BD, rx=5, stroke_width=0.9))
+  out.append(
+    _text(
+      340,
+      602.0,
+      "Direct 5-Op SSA Elaboration  →  Incremental AnalysisContext  →  SSA Autodiff (JVP / VJP + general remat)",
+      size=8.8,
+      weight="600",
+      fill=AMBER_DARK,
+      anchor="middle",
+      mono=True,
+    )
+  )
+  out.append(
+    _text(
+      340,
+      616.0,
+      "→  Unified IndexTile Scheduling (forward + backward)  →  Late alias-safe bufferize (in-place / CoW)",
+      size=8.8,
+      weight="600",
+      fill=SUB,
+      anchor="middle",
+      mono=True,
     )
   )
 

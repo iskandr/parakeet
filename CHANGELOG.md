@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Remove unused `ArrayProgram` / `@par.dsl.program` / StableHLO sidecar (#273):** Removes `parakeet/array_program.py`, `par.dsl.program`, `TensorSpec`, `for_loop`, `cond`, `einsum`, `gather`, `backend="stablehlo"`, and `.stablehlo()` export (plus the `typed_recurrence` StableHLO arm from future `benchmarks/index_networks.py` runs; historical `v1.42.1` published benchmark bundles remain untouched). All core `par.*` data-parallel operators remain unchanged; see `docs/migrating.md` for `@par.jit` equivalents.
+- **Compiler visual abstract, IR reference & documentation navigation refresh (#273):** Adds `docs/assets/diag-compiler-overview.svg` (depicting today's shipping pipeline alongside the in-progress Wave 6 target architecture), adds `docs/ir-reference.md` with clickable links for all `AlgebraicGraph`, `Index*`, and `parakeet.ssa.ir` nodes, separates `Examples:` from `Guide:` library adapters in `mkdocs.yml`, and reframes `docs/language.md` around data-parallel arrays, specialization types (`ScalarType`, `ArrayType`, `LayoutKey`, `DimInfo`), and compile-time Python structs.
+
 ## 1.42.1
 
 - **Runtime `IndexReduce(max)` GPU per-lane workspace pre-pass for ragged inputs (#267, #262):** Replaces static `len(values)` upper bounds on lane-varying per-lane GPU allocations with a single parallel `IndexReduce(max)` pre-pass over the outer map domain (with pure-shadow slicing, `BufferInfo.may_alias` / `RtCall.pure` soundness guards, exact full-expression reduction without wrapping multiplier factoring, and `N=0`/`max=0`/negative clamping), collapsing `edit_distance_1000x256` on `list[str]` and Arrow strings from 1,000 sequential 1-thread GPU launches to 3 parallel launches (matching prepacked).
