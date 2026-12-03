@@ -873,23 +873,33 @@ def split_gpu_reduce_block(
   return out
 
 
-def interchange(fn: ir.Function, options) -> None:
+def interchange(fn: ir.Function, options, ctx=None) -> None:
   """PermuteReductions on CPU, and 2D Split-K parallelization of low-occupancy
   axis reductions on GPU targets."""
   if not options.tiling:
     return
   target = getattr(options, "target", None)
   tw = target.interchange_tile() if target is not None else INTERCHANGE_TILE
+  before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
   if target is not None and not target.prefer_interchange:
     from .analysis import BufferInfo
 
-    binfo = BufferInfo.analyze(fn)
-    facts = IndexFacts.from_function(fn)
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     if not target.supports_float64:
       fn.body[:] = interchange_block(fn.body, pure_defs(fn.body), fn.scope, metal_f64_only=True, tile_width_val=tw)
+      if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
+        ctx.notify_block_changed()
+        before = tuple(id(s) for s in ir.walk_stmts(fn.body))
+        binfo = ctx.buffer_info
+        facts = ctx.fork_index_facts()
     fn.body[:] = split_gpu_reduce_block(fn.body, pure_defs(fn.body), fn.scope, target, binfo.store_counts, facts)
+    if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
+      ctx.notify_block_changed()
     return
   fn.body[:] = interchange_block(fn.body, pure_defs(fn.body), fn.scope, tile_width_val=tw)
+  if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
+    ctx.notify_block_changed()
 
 
 # ---------------------------------------------------------------------------
@@ -1420,11 +1430,12 @@ def _share_projected_traversals(fn):
       i = j
 
 
-def tile_projected_reductions(fn: ir.Function, options) -> None:
+def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
   target = getattr(options, "target", None)
   if not options.tiling or "tiling" in getattr(options, "skip", ()) or target is None or target.kind != "cuda":
     return
-  info = BufferInfo.analyze(fn)
+  before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
+  info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   defs = pure_defs(fn.body)
 
   def visit(block):
@@ -1453,6 +1464,8 @@ def tile_projected_reductions(fn: ir.Function, options) -> None:
 
   visit(fn.body)
   _share_projected_traversals(fn)
+  if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
+    ctx.notify_block_changed()
 
 
 def extract_warp_row_pipeline_plan(
@@ -1796,13 +1809,16 @@ def tile_block(
   return out
 
 
-def tiling(fn: ir.Function, options) -> None:
+def tiling(fn: ir.Function, options, ctx=None) -> None:
   """TiledMap: tile and jam every matmul-shaped map of ``fn``."""
   if options.tiling:
-    facts = IndexFacts.from_function(fn)
+    before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:] = tile_block(
       fn.body, pure_defs(fn.body), fn.scope, options.tile_bytes, getattr(options, "target", None), facts=facts
     )
+    if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
+      ctx.notify_block_changed()
 
 
 __all__ = [

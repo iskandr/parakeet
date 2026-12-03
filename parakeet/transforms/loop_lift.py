@@ -743,15 +743,7 @@ def _analyze_combiner_cached(
   right_vars: list[Var],
   out_exprs: list[Expr],
 ) -> tuple[CoupledGroupLaw, ...]:
-  key = _combiner_cache_key(block, left_vars, right_vars, out_exprs)
-  hit = _COMBINER_LAW_CACHE.get(key)
-  if hit is not None:
-    return hit
-  laws = analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
-  if len(_COMBINER_LAW_CACHE) >= _COMBINER_CACHE_LIMIT:
-    _COMBINER_LAW_CACHE.clear()
-  _COMBINER_LAW_CACHE[key] = laws
-  return laws
+  return analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
 
 
 def _expr_equiv_simple(a: Expr, b: Expr) -> bool:
@@ -2661,6 +2653,7 @@ def _lift_block(
   alloc_map: dict[int, Alloc],
   facts: IndexFacts,
   in_parallel: bool,
+  changed_flag: list[bool] | None = None,
 ) -> list[Stmt]:
   """Walk ``stmts`` bottom-up, lifting eligible ``ForRange`` loops into structured operators."""
   # Precompute suffix live-variable sets in O(n) backward pass
@@ -2678,8 +2671,12 @@ def _lift_block(
 
     # First recurse bottom-up into nested blocks
     if isinstance(s, If):
-      s.then = _lift_block(s.then, fn, owner, cur_vars, live_after, buffers, alloc_map, facts.fork(), in_parallel)
-      s.orelse = _lift_block(s.orelse, fn, owner, cur_vars, live_after, buffers, alloc_map, facts.fork(), in_parallel)
+      s.then = _lift_block(
+        s.then, fn, owner, cur_vars, live_after, buffers, alloc_map, facts.fork(), in_parallel, changed_flag
+      )
+      s.orelse = _lift_block(
+        s.orelse, fn, owner, cur_vars, live_after, buffers, alloc_map, facts.fork(), in_parallel, changed_flag
+      )
       out.append(s)
       cur_vars.update(_assigned_vars([s]))
       continue
@@ -2689,10 +2686,12 @@ def _lift_block(
       for iv in s.index:
         sub_vars[iv.uid] = iv
       s.body = _lift_block(
-        s.body, fn, s.scope, sub_vars, set(), buffers, alloc_map, facts.fork(), in_parallel or s.parallel
+        s.body, fn, s.scope, sub_vars, set(), buffers, alloc_map, facts.fork(), in_parallel or s.parallel, changed_flag
       )
       collapsed = _try_collapse_nested_map(s, owner)
       if collapsed is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(collapsed)
         cur_vars.update(_assigned_vars(collapsed))
       else:
@@ -2705,12 +2704,16 @@ def _lift_block(
       sub_vars[s.var.uid] = s.var
       # Inside the loop, variables read by subsequent iterations are live at the end of body
       loop_live = live_after | _used_var_uids_stmts(s.body)
-      s.body = _lift_block(s.body, fn, s.scope, sub_vars, loop_live, buffers, alloc_map, facts.fork(), in_parallel)
+      s.body = _lift_block(
+        s.body, fn, s.scope, sub_vars, loop_live, buffers, alloc_map, facts.fork(), in_parallel, changed_flag
+      )
 
       # Now try lifting this ForRange:
       # 1. Indexed associative scatter (h[idx[i]] += val[i])
       lifted = _try_lift_scatter(s, fn, owner, cur_vars, live_after, buffers, alloc_map, facts)
       if lifted is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(lifted)
         cur_vars.update(_assigned_vars(lifted))
         continue
@@ -2718,6 +2721,8 @@ def _lift_block(
       # 2. Associative scalar / multi / argmin-argmax reduction
       red_res = _try_lift_reduce(out, s, owner, cur_vars, live_after, facts)
       if red_res is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         keep_n, repl = red_res
         out = out[:keep_n]
         out.extend(repl)
@@ -2727,6 +2732,8 @@ def _lift_block(
       # 3. DOALL independent parallel loop
       doall = _try_lift_doall(s, owner, cur_vars, live_after, buffers, facts, in_parallel)
       if doall is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         if isinstance(doall[-1], IndexMap):
           collapsed = _try_collapse_nested_map(doall[-1], owner)
           if collapsed is not None:
@@ -2741,6 +2748,8 @@ def _lift_block(
         s, out, post_slice, fn, owner, cur_vars, live_after, buffers, alloc_map, facts, in_parallel
       )
       if wf_res is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         drop_indices, repl = wf_res
         for d_idx in drop_indices:
           del out[d_idx]
@@ -2759,11 +2768,11 @@ def _lift_block(
   return out
 
 
-def lift_loops(fn: ir.Function, options=None) -> None:
+def lift_loops(fn: ir.Function, options=None, ctx=None) -> None:
   """Lift eligible sequential ``ForRange`` loops in ``fn`` into ``IndexScatter``, ``IndexReduce``, and ``IndexMap``."""
-  buffers = BufferInfo.analyze(fn)
+  buffers = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   alloc_map = {s.var.uid: s for s in ir.walk_stmts(fn.body) if isinstance(s, Alloc)}
-  facts = IndexFacts.from_function(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   param_vars: dict[int, Var] = {}
   for p in fn.params:
     if isinstance(p, Var):
@@ -2798,7 +2807,21 @@ def lift_loops(fn: ir.Function, options=None) -> None:
             if isinstance(item, Expr):
               result_uids.update(_used_var_uids_expr(item))
 
-  fn.body = _lift_block(fn.body, fn, fn.scope, param_vars, result_uids, buffers, alloc_map, facts, in_parallel=False)
+  changed_flag = [False]
+  fn.body = _lift_block(
+    fn.body,
+    fn,
+    fn.scope,
+    param_vars,
+    result_uids,
+    buffers,
+    alloc_map,
+    facts,
+    in_parallel=False,
+    changed_flag=changed_flag,
+  )
+  if changed_flag[0] and ctx is not None:
+    ctx.notify_block_changed()
 
 
 __all__ = ["lift_loops"]

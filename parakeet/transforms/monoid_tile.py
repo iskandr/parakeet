@@ -6151,7 +6151,7 @@ def _split_mixed_lse_consumers(
   return out, True
 
 
-def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
+def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
   """Fuse contraction + rescaled-monoid chains into 1-pass SRAM-tiled
   :class:`~parakeet.syntax.ir.IndexTile` operators (Laws 1 & 5)."""
   if not options.fusion or not options.tiling:
@@ -6159,24 +6159,29 @@ def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
   target = getattr(options, "target", None)
   cpu_blas = bool(getattr(options, "blas", False) and not (target is not None and target.is_gpu))
   fast_math = bool(getattr(options, "fast_math", False))
-  binfo0 = BufferInfo.analyze(fn)
-  facts0 = IndexFacts.from_function(fn)
-  fn.body[:], _ = _split_mixed_lse_consumers(fn.body, facts0, binfo0, fn.scope, fast_math=fast_math)
+  binfo0 = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  facts0 = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  fn.body[:], split_changed = _split_mixed_lse_consumers(fn.body, facts0, binfo0, fn.scope, fast_math=fast_math)
+  if split_changed and ctx is not None:
+    ctx.notify_block_changed()
   for _ in range(4):
     gone: set[int] = set()
-    binfo = BufferInfo.analyze(fn)
-    facts = IndexFacts.from_function(fn)
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:], changed = _fuse_block(
       fn.body, facts, binfo, gone, fn.scope, target, cpu_blas=cpu_blas, fast_math=fast_math
     )
+    had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
+    if (changed or had_gone) and ctx is not None:
+      ctx.notify_block_changed()
     if not changed:
       break
   # Second sweep: fuse dual FlashAttention JVP/HVP chains into zero-O(T^2) streaming passes
   gone_jvp: set[int] = set()
-  binfo = BufferInfo.analyze(fn)
-  facts = IndexFacts.from_function(fn)
+  binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   out: list[Stmt] = []
   k = 0
   n = len(fn.body)
@@ -6199,12 +6204,14 @@ def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
     fn.body[:] = out
     if gone_jvp:
       drop_buffers(fn, gone_jvp, drop_allocs=True)
+    if ctx is not None:
+      ctx.notify_block_changed()
   # Third sweep: tile already-fused nested pairwise folds without carries
   # (e.g. pairwise logaddexp or scalar sum_j exp(-||x-y||^2)) that pipeline's
   # carry-only gate would otherwise skip.
   from . import pairwise_fold
 
-  pairwise_fold.tile_pairwise_folds(fn, options, only_uncarried=True)
+  pairwise_fold.tile_pairwise_folds(fn, options, only_uncarried=True, ctx=ctx)
 
 
 __all__ = ["fuse_monoidal_tiles"]

@@ -1541,6 +1541,8 @@ def _blas_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> Non
   if replacement:
     fn.body = [part for pos, s in enumerate(fn.body) if pos not in removed for part in replacement.get(pos, [s])]
     fn.scope.owned = [v for v in fn.scope.owned if v.uid not in retired]
+    return True
+  return False
 
 
 # ---------------------------------------------------------------------------
@@ -1792,9 +1794,11 @@ def _index_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> No
   if replace:
     fn.body = [part for pos, s in enumerate(fn.body) for part in replace.get(pos, [s])]
     fn.scope.owned = [v for v in fn.scope.owned if v.uid not in retired]
+    return True
+  return False
 
 
-def plan_index_networks(fn: ir.Function, options) -> None:
+def plan_index_networks(fn: ir.Function, options, ctx=None) -> None:
   fn._blas_enabled = bool(getattr(options, "blas", False))
   if not options.fusion:
     return
@@ -1810,9 +1814,18 @@ def plan_index_networks(fn: ir.Function, options) -> None:
       break
   if not has_reduce and not (options.blas and has_gemm):
     return
-  facts = IndexFacts.from_function(fn)
-  uses = _reference_counts(fn)
-  if has_reduce:
-    _index_regions(fn, facts, uses)
-  if options.blas and has_gemm:
-    _blas_regions(fn, facts, uses)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  uses = ctx.def_use.reference_counts() if ctx is not None else _reference_counts(fn)
+  changed = False
+  if has_reduce and _index_regions(fn, facts, uses):
+    changed = True
+    if ctx is not None:
+      ctx.notify_block_changed()
+      if options.blas and has_gemm:
+        facts = ctx.fork_index_facts()
+        uses = ctx.def_use.reference_counts()
+  if options.blas and has_gemm and _blas_regions(fn, facts, uses):
+    changed = True
+    if ctx is not None:
+      ctx.notify_block_changed()
+  _ = changed

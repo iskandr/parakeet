@@ -11,6 +11,8 @@ runs.
 
 from __future__ import annotations
 
+import inspect
+import os
 import time
 from dataclasses import dataclass
 
@@ -35,6 +37,7 @@ from . import (
   tile_scan,
   tiling,
 )
+from .analysis_context import AnalysisContext, current_analysis_context
 from .verify import verify, verify_schedule, verify_target_hull
 
 
@@ -140,8 +143,8 @@ FUSION_PASSES = [
 ]
 
 
-def _distribute_maps(fn, options):
-  map_distribution.distribute_maps(fn, options, FUSION_PASSES)
+def _distribute_maps(fn, options, ctx=None):
+  map_distribution.distribute_maps(fn, options, FUSION_PASSES, ctx=ctx)
 
 
 PASSES: list[tuple[str, object]] = [
@@ -160,51 +163,93 @@ PASSES: list[tuple[str, object]] = [
   ("tiling", tiling.tiling),
 ]
 
+_ACCEPTS_CTX_CACHE: dict[object, bool] = {}
+
+
+def _accepts_ctx(apply: object) -> bool:
+  cached = _ACCEPTS_CTX_CACHE.get(apply)
+  if cached is not None:
+    return cached
+  try:
+    sig = inspect.signature(apply)  # type: ignore[arg-type]
+    ok = "ctx" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+  except (TypeError, ValueError):
+    ok = False
+  _ACCEPTS_CTX_CACHE[apply] = ok
+  return ok
+
+
+def _verify_analysis_enabled(options) -> bool:
+  if bool(getattr(options, "verify", False)) or config.verify_analysis:
+    return True
+  env = os.environ.get("PARAKEET_VERIFY_ANALYSIS")
+  if env is None:
+    return False
+  return env.strip().lower() not in ("", "0", "false", "no", "off")
+
 
 def run(fn: ir.Function, options, trace=None) -> None:
   """Optimize and lower ``fn`` in place; ``trace(name, fn)`` is told after every pass."""
   t_mid0 = time.perf_counter()
   ir_stmts_before = sum(1 for _ in ir.walk_stmts(fn.body))
   check = config.verify
+  verify_analysis = _verify_analysis_enabled(options)
   off = set(getattr(options, "skip", ()))
   outlined = False
   if "block outlining" not in off and not getattr(fn, "_is_subfunction", False):
     outlined = outline.outline_repeated_blocks(fn)
   if check:
     verify(fn, "after block outlining" if outlined else "before passes")
-  if outlined:
-    for sub in fn.subfunctions:
-      run(sub, options)
-  if getattr(options, "ssa_ir", False) and "ssa ir" not in off:
-    from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
+  parent_ctx = current_analysis_context()
+  ctx = AnalysisContext(fn, algebraic_laws=parent_ctx.algebraic_laws if parent_ctx is not None else None)
+  with ctx.activate():
+    if outlined:
+      for sub in fn.subfunctions:
+        run(sub, options)
+        sub_stats = getattr(sub, "_analysis_stats", None)
+        if sub_stats:
+          ctx.stats["law_cache_hits"] += sub_stats.get("law_cache_hits", 0)
+          ctx.stats["law_cache_misses"] += sub_stats.get("law_cache_misses", 0)
+          ctx.stats["verifications"] += sub_stats.get("verifications", 0)
+    if getattr(options, "ssa_ir", False) and "ssa ir" not in off:
+      from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
 
-    ssa_fn = lift_ir_to_ssa(fn)
-    if check:
-      verify_ssa(ssa_fn, "after lift_ir_to_ssa")
-    ssa_algebraic_simplify(ssa_fn)
-    if check:
-      verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
-    buf_fn = bufferize_ssa_to_ir(ssa_fn)
-    fn.params = buf_fn.params
-    fn.body = buf_fn.body
-    fn.results = buf_fn.results
-    fn.scope = buf_fn.scope
-    fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
-    if check:
-      verify(fn, "after ssa bufferize")
-    if trace is not None:
-      trace("ssa ir", fn)
-  feats = IRFeatures.scan(fn)
-  for name, apply in PASSES:
-    if name not in off:
-      if _pass_needed(name, feats, options):
-        apply(fn, options)  # type: ignore[operator]
-        if name in _REFRESH_AFTER:
-          feats = IRFeatures.scan(fn)
-        if check:
-          verify(fn, f"after {name}")
+      ssa_fn = lift_ir_to_ssa(fn)
+      if check:
+        verify_ssa(ssa_fn, "after lift_ir_to_ssa")
+      ssa_algebraic_simplify(ssa_fn)
+      if check:
+        verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+      buf_fn = bufferize_ssa_to_ir(ssa_fn)
+      fn.params = buf_fn.params
+      fn.body = buf_fn.body
+      fn.results = buf_fn.results
+      fn.scope = buf_fn.scope
+      fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
+      ctx.invalidate_all()
+      if verify_analysis:
+        ctx.verify_against_fresh(fn, after_pass="ssa ir")
+      if check:
+        verify(fn, "after ssa bufferize")
       if trace is not None:
-        trace(name, fn)
+        trace("ssa ir", fn)
+    feats = IRFeatures.scan(fn)
+    for name, apply in PASSES:
+      if name not in off:
+        if _pass_needed(name, feats, options):
+          if _accepts_ctx(apply):
+            apply(fn, options, ctx=ctx)  # type: ignore[operator]
+          else:
+            apply(fn, options)  # type: ignore[operator]
+            ctx.invalidate_all()
+          if name in _REFRESH_AFTER:
+            feats = IRFeatures.scan(fn)
+          if verify_analysis:
+            ctx.verify_against_fresh(fn, after_pass=name)
+          if check:
+            verify(fn, f"after {name}")
+        if trace is not None:
+          trace(name, fn)
   schedule.schedule_ops(fn, options)
   if check:
     verify_schedule(fn, "after schedule")
@@ -217,6 +262,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
   if check:
     verify(fn, "after lowering")
   verify_target_hull(fn, target)
+  fn._analysis_stats = dict(ctx.stats)
   fn._compile_timings = {
     "middle_end_ms": middle_end_ms,
     "lower_ms": round((time.perf_counter() - t_low0) * 1e3, 3),

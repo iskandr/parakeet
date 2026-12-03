@@ -4467,6 +4467,7 @@ def _tile_scan_block(
   buffers: BufferInfo,
   *,
   is_gpu: bool,
+  changed_flag: list[bool] | None = None,
 ) -> list[Stmt]:
   """Walk ``stmts``, lifting associative, semiring-affine, k-state, vector-gated, matrix-state & SSD scans."""
   out: list[Stmt] = []
@@ -4480,22 +4481,30 @@ def _tile_scan_block(
       local_outer[s.var.uid] = s.var
       out.append(s)
     elif isinstance(s, If):
-      out.append(
-        If(
-          s.cond,
-          _tile_scan_block(s.then, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu),
-          _tile_scan_block(s.orelse, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu),
-        )
+      sub_ch = [False]
+      new_then = _tile_scan_block(s.then, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch)
+      new_else = _tile_scan_block(
+        s.orelse, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch
       )
+      if sub_ch[0]:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        out.append(If(s.cond, new_then, new_else))
+      else:
+        out.append(s)
     elif isinstance(s, IndexScan):
       lifted_scan = _try_tile_index_scan(s, owner, buffers, facts, is_gpu=is_gpu)
       if lifted_scan is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(lifted_scan)
       else:
         out.append(s)
     elif isinstance(s, IndexMap):
       lifted = _try_batched_scan_map(s, owner, buffers, facts, is_gpu=is_gpu)
       if lifted is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(lifted)
       else:
         out.append(s)
@@ -4503,48 +4512,56 @@ def _tile_scan_block(
       # 1. Associative scalar monoid scan (sum, prod, max, min, logaddexp, bitwise, custom)
       as_m = _match_assoc_scalar_for_range(s, local_outer, buffers, facts)
       if as_m is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(_rewrite_assoc_scalar_loop(s, as_m, owner))
         continue
       # 2. Semiring affine prefix scan (standard affine a*s + b, tropical max/min(a + s, b))
       sa_m = _match_semiring_affine_for_range(s, local_outer, buffers, facts)
       if sa_m is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(_rewrite_semiring_affine_loop(s, sa_m, owner))
         continue
       # 3. Coupled k-state linear/affine recurrence (complex SSM, 2nd-order IIR, Kalman)
       ks_m = _match_coupled_kstate_for_range(s, local_outer, buffers, facts)
       if ks_m is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(_rewrite_coupled_kstate_loop(s, ks_m, owner))
         continue
       # 4. Bilinear matrix-state recurrence (Mamba-2 SSD / vector-gated GLA, fp32/fp64/fp16/bf16)
       ssd_m = _match_ssd_for_range(s, facts, local_outer, buffers)
       if ssd_m is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(_rewrite_ssd_loop(s, ssd_m, owner))
         continue
       # 5. Vector-gated / elementwise-gated linear & semiring recurrence (GLA / diagonal SSM)
       vg_m = _match_vector_gated_for_range(s, facts, local_outer, buffers)
       if vg_m is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(_rewrite_vector_gated_loop(s, vg_m, owner))
         continue
       # 6. General matrix-state linear recurrence (S_t = A_t @ S_{t-1} + B_t)
       ml_m = _match_matrix_linear_for_range(s, facts, local_outer, buffers)
       if ml_m is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
         out.extend(_rewrite_matrix_linear_loop(s, ml_m, owner))
         continue
       # Otherwise recurse into loop body (adding loop.var to local_outer!)
       inner_outer = dict(local_outer)
       inner_outer[s.var.uid] = s.var
-      out.append(
-        ForRange(
-          s.var,
-          s.start,
-          s.stop,
-          s.step,
-          _tile_scan_block(s.body, facts.fork(), inner_outer, owner, buffers, is_gpu=is_gpu),
-          s.scope,
-          s.simd,
-          s.reduction,
-        )
-      )
+      sub_ch = [False]
+      new_body = _tile_scan_block(s.body, facts.fork(), inner_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch)
+      if sub_ch[0]:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        out.append(ForRange(s.var, s.start, s.stop, s.step, new_body, s.scope, s.simd, s.reduction))
+      else:
+        out.append(s)
     else:
       out.append(s)
   return out
@@ -4570,16 +4587,20 @@ def _param_vars(fn: ir.Function) -> dict[int, Var]:
   return out
 
 
-def tile_scans(fn: ir.Function, options) -> None:
+def tile_scans(fn: ir.Function, options, ctx=None) -> None:
   """Law 4 pass: generalized chunkwise parallel scan & Mamba-2 SSD / GLA state-space duality."""
   if not options.tiling:
     return
   is_gpu = bool(getattr(getattr(options, "target", None), "is_gpu", False))
-  facts = IndexFacts.from_function(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   outer_vars = _param_vars(fn)
   for v in fn.scope.owned:
     outer_vars[v.uid] = v
-  fn.body = _tile_scan_block(fn.body, facts, outer_vars, fn.scope, BufferInfo.analyze(fn), is_gpu=is_gpu)
+  buffers = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  changed_flag = [False]
+  fn.body = _tile_scan_block(fn.body, facts, outer_vars, fn.scope, buffers, is_gpu=is_gpu, changed_flag=changed_flag)
+  if changed_flag[0] and ctx is not None:
+    ctx.notify_block_changed()
 
 
 __all__ = ["AFFINE_CHUNK", "MAT_SCAN_CHUNK", "SSD_CHUNK", "tile_scans"]

@@ -137,7 +137,9 @@ def pure_writes_only(block: list, dead_bufs: set[int]) -> bool:
   return True
 
 
-def drop_buffers(fn: ir.Function, gone: set[int], drop_allocs: bool = False) -> None:
+def drop_buffers(
+  fn: ir.Function, gone: set[int], drop_allocs: bool = False, removed: list[ir.Stmt] | None = None
+) -> None:
   """Drop scope ownership, explicit releases (and optionally allocations) for
   eliminated temporary buffers."""
   if not gone:
@@ -150,14 +152,16 @@ def drop_buffers(fn: ir.Function, gone: set[int], drop_allocs: bool = False) -> 
         sc.owned[:] = [v for v in sc.owned if v.uid not in gone]
 
   def drop_stmts(block: list) -> None:
-    block[:] = [
-      s
-      for s in block
-      if not (
-        (isinstance(s, ir.Release) and s.var.uid in gone)
-        or (drop_allocs and isinstance(s, ir.Alloc) and s.var.uid in gone)
-      )
-    ]
+    kept: list = []
+    for s in block:
+      if (isinstance(s, ir.Release) and s.var.uid in gone) or (
+        drop_allocs and isinstance(s, ir.Alloc) and s.var.uid in gone
+      ):
+        if removed is not None:
+          removed.append(s)
+        continue
+      kept.append(s)
+    block[:] = kept
     for s in block:
       for b in ir.sub_blocks(s):
         drop_stmts(b)
@@ -165,13 +169,22 @@ def drop_buffers(fn: ir.Function, gone: set[int], drop_allocs: bool = False) -> 
   drop_stmts(fn.body)
 
 
-def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int], gone: set[int]) -> tuple[list, bool]:
+def sweep(
+  block: list,
+  live: set[int],
+  dead_bufs: set[int],
+  stored_bufs: set[int],
+  gone: set[int],
+  *,
+  removed: list[ir.Stmt] | None = None,
+  modified: list[ir.Stmt] | None = None,
+) -> tuple[list, bool]:
   """Remove dead operators and unused allocations from ``block`` in one pass."""
   out: list = []
   changed = False
   for s in block:
     for b in ir.sub_blocks(s):
-      b[:], inner = sweep(b, live, dead_bufs, stored_bufs, gone)
+      b[:], inner = sweep(b, live, dead_bufs, stored_bufs, gone, removed=removed, modified=modified)
       changed |= inner
     if isinstance(s, IndexReduce):
       keep = [
@@ -183,18 +196,31 @@ def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int
         or has_effects(f.combine)
       ]
       if not keep and not has_effects(s.body) and not has_effects(s.pre):
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
       if keep and len(keep) < len(s.folds):
+        if removed is not None:
+          keep_ids = {id(f) for f in keep}
+          for f in s.folds:
+            if id(f) not in keep_ids:
+              removed.extend(f.combine)
+        if modified is not None:
+          modified.append(s)
         s.folds[:] = keep
         changed = True
     elif isinstance(s, IndexMap):
       if not s.scope.owned and pure_writes_only(s.body, dead_bufs):
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     elif isinstance(s, IndexFilter):
       if s.out.uid not in live and s.count.uid not in live and not has_effects(s.body):
         gone.add(s.out.uid)
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     elif isinstance(s, IndexExpand):
@@ -212,6 +238,8 @@ def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int
         gone.add(s.offsets.uid)
         for buf, _ in s.values:
           gone.add(buf.uid)
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
       if dead_val_bufs and not s.emit_scope.owned and not has_effects(s.emit_body):
@@ -219,13 +247,19 @@ def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int
           gone.add(buf.uid)
         s.values[:] = live_vals
         if not s.values:
+          if removed is not None:
+            removed.extend(s.emit_body)
           s.emit_body[:] = []
+        if modified is not None:
+          modified.append(s)
         changed = True
     elif isinstance(s, IndexWavefront):
       outs = [v.uid for v in s.results]
       if s.track_max:
         outs += [v.uid for v in (s.max_val, s.best_i, s.best_j) if v is not None]
       if not s.scope.owned and not any(u in live for u in outs) and not has_effects(s.body):
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     elif isinstance(s, IndexScan):
@@ -235,10 +269,14 @@ def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int
         and not has_effects(s.fold.combine)
         and pure_writes_only(s.emit, dead_bufs)
       ):
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     elif isinstance(s, IndexScatter):
       if not s.scope.owned and all(u.buf.uid in dead_bufs for u in s.updates) and pure_writes_only(s.body, dead_bufs):
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     elif isinstance(s, ir.Assign):
@@ -247,28 +285,48 @@ def sweep(block: list, live: set[int], dead_bufs: set[int], stored_bufs: set[int
         and s.var.uid not in live
         and not any(isinstance(x, ir.RtCall) and not x.pure for x in ir.walk_expr(s.value))
       ):
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     elif isinstance(s, ir.Alloc):
       if s.var.uid in dead_bufs and s.var.uid not in stored_bufs:
         gone.add(s.var.uid)
+        if removed is not None:
+          removed.append(s)
         changed = True
         continue
     out.append(s)
   return out, changed
 
 
-def dead_code(fn: ir.Function, options) -> None:
+def dead_code(fn: ir.Function, options, ctx=None) -> None:
   """Remove dead operators and allocations nobody reads."""
   gone: set[int] = set()
   for _ in range(8):  # removing one dead operator can make its producers dead too
-    live = read_vars(fn)
+    live = ctx.def_use.live_vars() if ctx is not None else read_vars(fn)
     allocs, read_bufs, stored_bufs = buffer_liveness(fn)
     dead_bufs = allocs - read_bufs
-    fn.body[:], changed = sweep(fn.body, live, dead_bufs, stored_bufs, gone)
+    removed_stmts: list[ir.Stmt] = []
+    modified_stmts: list[ir.Stmt] = []
+    fn.body[:], changed = sweep(
+      fn.body,
+      live,
+      dead_bufs,
+      stored_bufs,
+      gone,
+      removed=removed_stmts if ctx is not None else None,
+      modified=modified_stmts if ctx is not None else None,
+    )
+    had_gone = bool(gone)
     if gone:
-      drop_buffers(fn, gone)
+      drop_buffers(fn, gone, removed=removed_stmts if ctx is not None else None)
       gone.clear()
+    if (changed or had_gone) and ctx is not None:
+      if removed_stmts or modified_stmts:
+        ctx.notify_block_changed(removed=removed_stmts, modified=modified_stmts)
+      else:
+        ctx.notify_block_changed()
     if not changed:
       break
 

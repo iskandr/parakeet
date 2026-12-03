@@ -127,6 +127,8 @@ class Config:
   verify: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY", True))
   #: Opt-in 5-op value-level SSA IR pipeline bridge (lift -> verify_ssa -> simplify -> bufferize).
   ssa_ir: bool = field(default_factory=lambda: _env_bool("PARAKEET_SSA_IR", False))
+  #: Run incremental-vs-fresh AnalysisContext verification after every rewriting pass.
+  verify_analysis: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY_ANALYSIS", False))
 
   def __getattr__(self, name: str):
     # only reached for names that are not settings: the option names of Parakeet 0.x

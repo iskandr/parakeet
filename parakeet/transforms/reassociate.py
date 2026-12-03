@@ -1864,31 +1864,31 @@ def _reassociate_block(
   facts: IndexFacts,
   binfo: BufferInfo,
   owner: Scope,
+  changed_flag: list[bool] | None = None,
+  removed_out: list[Stmt] | None = None,
+  added_out: list[Stmt] | None = None,
 ) -> list[Stmt]:
-  # First recurse into nested control flow
+  # First recurse into nested control flow (mutate sub-blocks in place so outer If/ForRange IDs stay stable)
   out_stmts: list[Stmt] = []
   for s in stmts:
     if isinstance(s, If):
-      out_stmts.append(
-        If(
-          s.cond,
-          _reassociate_block(s.then, facts.fork(), binfo, owner),
-          _reassociate_block(s.orelse, facts.fork(), binfo, owner),
-        )
-      )
+      sub_ch = [False]
+      new_then = _reassociate_block(s.then, facts.fork(), binfo, owner, sub_ch, removed_out, added_out)
+      new_else = _reassociate_block(s.orelse, facts.fork(), binfo, owner, sub_ch, removed_out, added_out)
+      if sub_ch[0]:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        s.then[:] = new_then
+        s.orelse[:] = new_else
+      out_stmts.append(s)
     elif isinstance(s, ir.ForRange):
-      out_stmts.append(
-        ir.ForRange(
-          s.var,
-          s.start,
-          s.stop,
-          s.step,
-          _reassociate_block(s.body, facts.fork(), binfo, owner),
-          s.scope,
-          s.simd,
-          s.reduction,
-        )
-      )
+      sub_ch = [False]
+      new_body = _reassociate_block(s.body, facts.fork(), binfo, owner, sub_ch, removed_out, added_out)
+      if sub_ch[0]:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        s.body[:] = new_body
+      out_stmts.append(s)
     else:
       out_stmts.append(s)
 
@@ -1909,8 +1909,14 @@ def _reassociate_block(
         mla = _try_mla_absorb_at(work, idx, sc, f, binfo, owner, contractions)
         if mla is not None:
           lo, hi, repl = mla
+          if removed_out is not None:
+            removed_out.extend(work[lo:hi])
+          if added_out is not None:
+            added_out.extend(repl)
           work = work[:lo] + repl + work[hi:]
           changed = True
+          if changed_flag is not None:
+            changed_flag[0] = True
           break
       # 2. Try general 2-contraction semiring chain (LoRA, MLP, tropical, boolean, log-semiring)
       bc = _extract_bilinear(s, idx, f)
@@ -1923,8 +1929,14 @@ def _reassociate_block(
           gen = _try_general_chain_at(work, idx, bc, f, owner, contractions)
           if gen is not None:
             lo, hi, repl = gen
+            if removed_out is not None:
+              removed_out.extend(work[lo:hi])
+            if added_out is not None:
+              added_out.extend(repl)
             work = work[:lo] + repl + work[hi:]
             changed = True
+            if changed_flag is not None:
+              changed_flag[0] = True
             break
         contractions[bc.out_buf.uid] = bc
         continue
@@ -1933,26 +1945,54 @@ def _reassociate_block(
         ep_mla = _try_epilogue_mla_absorb_at(work, idx, s, f, binfo, owner, contractions)
         if ep_mla is not None:
           lo, hi, repl = ep_mla
+          if removed_out is not None:
+            removed_out.extend(work[lo:hi])
+          if added_out is not None:
+            added_out.extend(repl)
           work = work[:lo] + repl + work[hi:]
           changed = True
+          if changed_flag is not None:
+            changed_flag[0] = True
           break
       # 4. Try vertically-fused 3D broadcast semiring chain (tropical min/+, max/+, boolean or/and)
       sem3 = _try_3d_semiring_chain_at(work, idx, s, f, owner)
       if sem3 is not None:
         lo, hi, repl = sem3
+        if removed_out is not None:
+          removed_out.extend(work[lo:hi])
+        if added_out is not None:
+          added_out.extend(repl)
         work = work[:lo] + repl + work[hi:]
         changed = True
+        if changed_flag is not None:
+          changed_flag[0] = True
         break
   return work
 
 
-def reassociate_contractions(fn: ir.Function, options) -> None:
+def reassociate_contractions(fn: ir.Function, options, ctx=None) -> None:
   """Law 3 pass: cost-model-driven contraction reassociation & MLA weight absorption."""
   if not options.fusion:
     return
-  facts = IndexFacts.from_function(fn)
-  binfo = BufferInfo.analyze(fn)
-  fn.body = _reassociate_block(fn.body, facts, binfo, fn.scope)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  changed_flag = [False]
+  removed_stmts: list[Stmt] = []
+  added_stmts: list[Stmt] = []
+  fn.body = _reassociate_block(
+    fn.body,
+    facts,
+    binfo,
+    fn.scope,
+    changed_flag,
+    removed_stmts if ctx is not None else None,
+    added_stmts if ctx is not None else None,
+  )
+  if changed_flag[0] and ctx is not None:
+    if removed_stmts or added_stmts:
+      ctx.notify_block_changed(removed=removed_stmts, added=added_stmts)
+    else:
+      ctx.notify_block_changed()
 
 
 __all__ = ["reassociate_contractions"]

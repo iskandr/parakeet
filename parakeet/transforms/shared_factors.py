@@ -645,7 +645,7 @@ def _collapse_in_map_summed_reduces(fn: ir.Function) -> None:
     ]
 
 
-def fuse_shared_factors(fn, options):
+def fuse_shared_factors(fn, options, ctx=None):
   if not options.fusion or not options.tiling or getattr(options.target, "kind", None) != "cuda":
     return
   # On TF32 Tensor Cores, cuBLAS dense_gemm outperforms select-branching virtual-axis WMMA
@@ -653,8 +653,9 @@ def fuse_shared_factors(fn, options):
   # adjacent sibling fusion and in-map summed-reduce collapse active in all modes, and enable
   # cross-statement multi-group N-axis + virtual-K sum fusion on FP32 (non-tensor-core) paths.
   aggressive_multi = not getattr(options, "tensor_cores", False)
-  facts = IndexFacts.from_function(fn)
-  binfo = BufferInfo.analyze(fn)
+  before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   assignments = Counter(s.var.uid for s in ir.walk_stmts(fn.body) if isinstance(s, ir.Assign))
   out: list[ir.Stmt] = []
   pending: list[_PendingGroup] = []
@@ -742,3 +743,5 @@ def fuse_shared_factors(fn, options):
   if aggressive_multi:
     _fuse_summed_contractions(fn)
   _collapse_in_map_summed_reduces(fn)
+  if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
+    ctx.notify_block_changed()

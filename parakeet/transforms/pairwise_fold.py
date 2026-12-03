@@ -459,24 +459,28 @@ def _gpu_tiles(rows, refs, fold, row_defs, checks, outputs, program, owner, targ
   return [*prefix, tile, merge, *(ir.Release(buf) for buf in states)]
 
 
-def tile_pairwise_folds(fn, options, *, only_uncarried: bool = False):
+def tile_pairwise_folds(fn, options, *, only_uncarried: bool = False, ctx=None):
   """Rewrite pairwise query-vs-reference associative folds into tiled CPU or GPU schedules."""
   if not (options.tiling and options.fusion):
     return
-  info = BufferInfo.analyze(fn)
+  info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  changed = False
 
   def visit(block, owner):
     """Recursively replace matched pairwise ``IndexMap`` nodes within ``block``."""
+    nonlocal changed
     out = []
     for s in block:
       match = _match(s, info, only_uncarried=only_uncarried) if isinstance(s, ir.IndexMap) else None
       if match is not None:
         if not options.target.is_gpu:
           out.append(_tile(s, *match))
+          changed = True
           continue
         tiles = _gpu_tiles(s, *match, owner, options.target)
         if tiles is not None:
           out.extend(tiles)
+          changed = True
           continue
       for child in ir.sub_blocks(s):
         visit(child, getattr(s, "scope", owner))
@@ -484,3 +488,5 @@ def tile_pairwise_folds(fn, options, *, only_uncarried: bool = False):
     block[:] = out
 
   visit(fn.body, fn.scope)
+  if changed and ctx is not None:
+    ctx.notify_block_changed()

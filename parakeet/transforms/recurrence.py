@@ -221,9 +221,10 @@ def _interchange(loop, preceding, live_after):
   )
 
 
-def interchange_recurrences(fn, options):
+def interchange_recurrences(fn, options, ctx=None):
   if not options.fusion:
     return
+  changed = False
   for i, loop in enumerate(fn.body):
     if not isinstance(loop, ir.ForRange) or not any(isinstance(stmt, ir.IndexMap) for stmt in loop.body):
       continue
@@ -236,5 +237,8 @@ def interchange_recurrences(fn, options):
     live_after = {v.uid for e in later for v in ir.walk_expr(e) if isinstance(v, ir.Var)}
     try:
       fn.body[i] = _interchange(loop, fn.body[:i], live_after)
+      changed = True
     except _Unsupported:
       continue
+  if changed and ctx is not None:
+    ctx.notify_block_changed()
