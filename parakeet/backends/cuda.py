@@ -1183,14 +1183,28 @@ class CuPyDriver:
           self.nvrtc_compiled_count += len(pairs)
       _assign_all()
 
+  def _alloc_with_oom_retry(self, alloc_fn):
+    try:
+      return alloc_fn()
+    except Exception as exc:
+      oom_cls = getattr(getattr(self.cp.cuda, "memory", None), "OutOfMemoryError", None)
+      if oom_cls is None or not isinstance(exc, oom_cls):
+        raise
+      release_cached_cuda_arenas(allow_active=True)
+      try:
+        self.cp.get_default_memory_pool().free_all_blocks()
+      except Exception:  # noqa: BLE001
+        pass
+      return alloc_fn()
+
   def to_device(self, host: np.ndarray):
-    return self.cp.asarray(host)
+    return self._alloc_with_oom_retry(lambda: self.cp.asarray(host))
 
   def zeros(self, n: int, dtype):
-    return self.cp.zeros(n, dtype=dtype)
+    return self._alloc_with_oom_retry(lambda: self.cp.zeros(n, dtype=dtype))
 
   def empty(self, nbytes: int):
-    return self.cp.empty(nbytes, dtype=np.uint8)
+    return self._alloc_with_oom_retry(lambda: self.cp.empty(nbytes, dtype=np.uint8))
 
   def _set_func_max_smem(self, kernel, smem: int) -> None:
     """Configure CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES (8) for opt-in >48 KiB SMEM."""
@@ -1671,6 +1685,54 @@ class CudaDevice(DeviceBase):
       self._native.lib.pk_cu_set_fallback(self._py_callback_addr)
       self.callback_address = self._native.dispatch_address
 
+  def release_cached_arenas(self, *, allow_active: bool = False) -> int:
+    """Release idle cached GPU scratch arenas, Split-K workspaces, freelist blocks,
+    and CuPy memory pool blocks so subsequent workloads are not starved of VRAM."""
+    freed = 0
+    if self._native is not None and (allow_active or not self._state.stack):
+      freed += self._native.release_cached_arenas(allow_active=allow_active)
+    if not self.simulated and (allow_active or not self._state.stack):
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        try:
+          pool = cp.get_default_memory_pool()
+          idle = max(int(pool.total_bytes()) - int(pool.used_bytes()), 0)
+          pool.free_all_blocks()
+          freed += idle
+        except Exception:  # noqa: BLE001
+          pass
+    return freed
+
+  def allocator_stats(self) -> dict[str, int]:
+    """Return allocator-level byte counters separating Parakeet's native CUDA pool
+    (arena, freelist, Split-K workspace, cuBLASLt workspace) from CuPy's memory pool."""
+    stats = (
+      self._native.pool_stats()
+      if self._native is not None
+      else {
+        "pk_arena_bytes": 0,
+        "pk_freelist_bytes": 0,
+        "pk_splitk_ws_bytes": 0,
+        "pk_cublaslt_ws_bytes": 0,
+        "pk_evicted_bytes_total": 0,
+        "pk_eviction_count": 0,
+      }
+    )
+    cupy_used = 0
+    cupy_total = 0
+    if not self.simulated:
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        try:
+          pool = cp.get_default_memory_pool()
+          cupy_used = int(pool.used_bytes())
+          cupy_total = int(pool.total_bytes())
+        except Exception:  # noqa: BLE001
+          pass
+    stats["cupy_used_bytes"] = cupy_used
+    stats["cupy_total_bytes"] = cupy_total
+    return stats
+
   def _err_bufs(self):
     """Per-host-thread GPU error flag/info buffers so concurrent threads never collide."""
     bufs = getattr(self._state, "err_bufs", None)
@@ -1717,10 +1779,12 @@ class CudaDevice(DeviceBase):
     return getattr(self._state, "last_call_key", 0)
 
   def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
+    budget_mode = config.vram_budget_bytes > 0
     if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
       plans = [k.device for k in spec.module.kernels if k.device is not None]
-      if any(p.compiled is None and "gemm_storage" in p.extra.get("tiled", {}) for p in plans):
-        # The native dispatcher needs compiled descriptors on the first call too.
+      if any(p.compiled is None and (budget_mode or "gemm_storage" in p.extra.get("tiled", {})) for p in plans):
+        # The native dispatcher needs compiled descriptors on the first call too
+        # (and under vram_budget_bytes > 0 this avoids a cold-start CuPy pool spill on chunk 0).
         # Prepare before pinning to keep the call stack intact on compiler errors.
         self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
@@ -1762,9 +1826,13 @@ class CudaDevice(DeviceBase):
           int(err_infos.data.ptr),
           self._err_cap,
         )
-        graph_enabled = 1 if (self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
+        graph_enabled = (
+          1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
+        )
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
         lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
+        if budget_mode:
+          lib.pk_cu_set_exact_alloc(1)
         pin_das = []
         if isinstance(pinned, BoundPins) and pinned:
           pin_das = pinned.arrays
@@ -2157,6 +2225,31 @@ class CudaDevice(DeviceBase):
     if lf_orig_out is not None and lf_ws is not None:
       drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val)
       self.splitk_lockfree_launches += 1
+
+
+def release_cached_cuda_arenas(*, allow_active: bool = False) -> int:
+  """Release idle cached CUDA arenas and memory pool blocks if the CUDA device is active."""
+  dev = CudaDevice._instance
+  if dev is None:
+    return 0
+  return dev.release_cached_arenas(allow_active=allow_active)
+
+
+def cuda_allocator_stats() -> dict[str, int]:
+  """Return allocator-level CUDA byte counters, or zeros if CUDA is inactive."""
+  dev = CudaDevice._instance
+  if dev is None:
+    return {
+      "pk_arena_bytes": 0,
+      "pk_freelist_bytes": 0,
+      "pk_splitk_ws_bytes": 0,
+      "pk_cublaslt_ws_bytes": 0,
+      "pk_evicted_bytes_total": 0,
+      "pk_eviction_count": 0,
+      "cupy_used_bytes": 0,
+      "cupy_total_bytes": 0,
+    }
+  return dev.allocator_stats()
 
 
 _ = ctype_of
