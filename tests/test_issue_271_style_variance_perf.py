@@ -586,15 +586,16 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
   #    must propagate identically to NumPy under default IEEE-754 semantics for both -inf and finite fill.
   q_nf = np.zeros((1, 2, 513, 8), dtype=np.float32)
   k_nf = np.zeros((1, 2, 513, 8), dtype=np.float32)
+  idx_nf = np.arange(513)
+  causal_nf = idx_nf[:, None] >= idx_nf[None, :]
   for bad_val in (np.nan, np.inf, -np.inf):
     v_nf = np.ones_like(q_nf)
     v_nf[0, 0, 400, 0] = bad_val  # head 0 has non-finite V in tile j0=256..511; head 1 stays all-finite
-    for fn in (_causal_neginf, _causal_finite_fill):
+    for fill_val, fn in ((-np.inf, _causal_neginf), (-1e9, _causal_finite_fill)):
+      with np.errstate(invalid="ignore", over="ignore"):
+        sc_nf = np.where(causal_nf, np.zeros((1, 2, 513, 513), dtype=np.float32), np.float32(fill_val))
+        e_nf = np.exp(sc_nf - np.max(sc_nf, axis=-1, keepdims=True))
+        ref_nf = (e_nf / np.sum(e_nf, axis=-1, keepdims=True)) @ v_nf
       with par.options(backend="multicore", blas=True, verify=True):
         got_nf = fn(q_nf, k_nf, v_nf)
-      # Head 0 col 0: 0 * bad_val -> NaN across all rows (including rows 0..255!)
-      assert np.all(np.isnan(got_nf[0, 0, :400, 0])), f"expected NaN for bad_val={bad_val} in head 0 rows 0..399"
-      assert np.all(np.isnan(got_nf[0, 0, 400:, 0])) or bad_val in (np.inf, -np.inf)
-      np.testing.assert_allclose(got_nf[0, 0, :, 1:], 1.0, atol=1e-5)
-      # Head 1 (all-finite V): unaffected and finite everywhere
-      np.testing.assert_allclose(got_nf[0, 1], 1.0, atol=1e-5)
+      np.testing.assert_allclose(got_nf, ref_nf, atol=1e-5, rtol=1e-5, equal_nan=True)
