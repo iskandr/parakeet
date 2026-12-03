@@ -2334,4 +2334,42 @@ def cached_cuda_total_vram() -> int | None:
   return _cached_total_vram
 
 
+def cuda_overlap_available() -> bool:
+  """Return True if 2-stream CUDA H2D/Compute/D2H overlap is enabled and supported."""
+  if not config.cuda_overlap:
+    return False
+  dev = CudaDevice._instance
+  if dev is None or dev.simulated or dev._native is None:
+    return False
+  return dev._native.overlap_available()
+
+
+def create_two_stream_pipeline(
+  *,
+  pinned_pool=None,
+  max_pinned_bytes: int = 256 * 1024 * 1024,
+  device: CudaDevice | None = None,
+  native_rt=None,
+):
+  """Create a :class:`TwoStreamChunkPipeline` wired to the active native CUDA runtime.
+
+  Returns ``None`` if ``config.cuda_overlap`` is disabled or native overlap
+  driver primitives are unavailable.
+  """
+  if not config.cuda_overlap:
+    return None
+  dev = device if device is not None else CudaDevice._instance
+  rt = native_rt if native_rt is not None else (dev._native if dev is not None and not dev.simulated else None)
+  if rt is None or not rt.overlap_available():
+    return None
+  from .cuda_overlap import TwoStreamChunkPipeline
+
+  return TwoStreamChunkPipeline(
+    rt,
+    pinned_pool=pinned_pool,
+    max_pinned_bytes=max_pinned_bytes,
+    device=dev,
+  )
+
+
 _ = ctype_of

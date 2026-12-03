@@ -119,6 +119,9 @@ class Config:
   #: Legacy explicit device/working-set memory budget in bytes (0 = defer to
   #: ``memory_budget``). When positive, overrides ``memory_budget`` on any backend.
   vram_budget_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_VRAM_BUDGET_BYTES", 0))
+  #: Overlap H2D / Compute / D2H transfers using 2 non-blocking CUDA streams
+  #: during out-of-core chunked streaming when supported by the native driver.
+  cuda_overlap: bool = field(default_factory=lambda: _env_bool("PARAKEET_CUDA_OVERLAP", True))
   #: Names of middle-end passes to leave out (see ``parakeet.transforms.pipeline.names()``).
   skip_transforms: tuple = field(
     default_factory=lambda: tuple(
