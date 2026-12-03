@@ -531,9 +531,11 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
     np.testing.assert_allclose(_sliding_neginf(q_sw, k_sw, v_sw, 32), ref_sw, atol=2e-5, rtol=2e-5)
 
   # 5. Finite fill (-1e9) must NOT prematurely skip when unmasked scores are < -1e9
-  q_neg = np.full((1, 1, 140, 8), -1e6, dtype=np.float32)
-  k_neg = np.full((1, 1, 140, 8), 1e6, dtype=np.float32)
-  v_neg = rng.standard_normal((1, 1, 140, 8)).astype(np.float32)
+  #    Use T=300 (> BN=256) so j0=256 exercises the tile-false skip guard, and exact powers
+  #    of two (-2^16, 2^16) so q @ k.T = -2^35 is bit-exact across BLAS SIMD/FMA summation orders.
+  q_neg = np.full((1, 1, 300, 8), -65536.0, dtype=np.float32)
+  k_neg = np.full((1, 1, 300, 8), 65536.0, dtype=np.float32)
+  v_neg = rng.standard_normal((1, 1, 300, 8)).astype(np.float32)
   with par.options(backend="multicore", blas=True, verify=True):
     got_neg = _causal_finite_fill(q_neg, k_neg, v_neg)
   with par.options(backend="multicore", blas=False):
