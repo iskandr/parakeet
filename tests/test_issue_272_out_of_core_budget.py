@@ -538,13 +538,36 @@ def test_pairwise_1nn_cuda_footprint_exact_and_chunk_within_budget(n_r, monkeypa
   par_api._backends.pop("cuda", None)
   CudaDevice._instance = None
   try:
+
+    class _ShapeOnlyArray:
+      """Zero-allocation shape stub so CI runners with <=16 GiB RAM can test 18+ GiB footprints."""
+
+      def __init__(self, shape: tuple[int, ...], dtype):
+        self.shape = tuple(shape)
+        self.dtype = np.dtype(dtype)
+        self.ndim = len(self.shape)
+
+      def __getitem__(self, key):
+        if isinstance(key, slice):
+          start, stop, step = key.indices(self.shape[0])
+          return _ShapeOnlyArray((len(range(start, stop, step)), *self.shape[1:]), self.dtype)
+        if isinstance(key, tuple):
+          new_shape = list(self.shape)
+          for ax, k in enumerate(key):
+            if isinstance(k, slice):
+              start, stop, step = k.indices(self.shape[ax])
+              new_shape[ax] = len(range(start, stop, step))
+          return _ShapeOnlyArray(tuple(new_shape), self.dtype)
+        raise TypeError(f"unsupported key {key!r}")
+
     n_q = 140_625_000 if n_r == 512 else 1_000_000
     d = 32
-    q = np.empty((n_q, d), dtype=np.float32)
+    q_spec = np.empty((256, d), dtype=np.float32)
+    q = _ShapeOnlyArray((n_q, d), np.float32)
     r = np.empty((n_r, d), dtype=np.float32)
 
     j_1nn = par.jit(_pairwise_1nn, backend="cuda")
-    spec = j_1nn.specialize(q, r)
+    spec = j_1nn.specialize(q_spec, r)
     rep = estimate_peak_footprint(spec.function, [q, r])
 
     assert rep.unknown_allocs == (), f"unexpected unknown_allocs={rep.unknown_allocs}"
