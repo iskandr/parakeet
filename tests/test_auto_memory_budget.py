@@ -545,3 +545,39 @@ def test_codex_pr282_round2_unbounded_alloc_and_resident_device_array():
       # Additional 131,072-byte output exceeds 65,536 * 0.8 = 52,428 bytes -> caught!
       with pytest.raises(MemoryError):
         _double(d)
+
+
+def test_auto_mode_warm_cache_skips_re_estimation_for_containers_and_backend_kwarg(monkeypatch):
+  """Warm auto-mode calls with container inputs (`dict`/`Table`) or `_backend=...`
+  must hit `spec._auto_peak_cache` on flattened `leaves` without re-walking IR."""
+  est_calls = [0]
+  orig_est = mb.estimate_peak_footprint
+
+  def _counting_est(*args, **kwargs):
+    est_calls[0] += 1
+    return orig_est(*args, **kwargs)
+
+  monkeypatch.setattr(mb, "estimate_peak_footprint", _counting_est)
+
+  @par.jit
+  def _sum_dict(d):
+    return np.sum(d["a"] + d["b"])
+
+  @par.jit
+  def _scale(x):
+    return x * np.float32(2.0)
+
+  d = {"a": np.ones(64, dtype=np.float32), "b": np.full(64, 2.0, dtype=np.float32)}
+  x = np.ones(64, dtype=np.float32)
+
+  with override_cuda_mem_info(lambda: (16 * 1024**3, 16 * 1024**3)):
+    assert float(mb.run_with_vram_budget(_sum_dict, (d,), "c", auto_mode=True)) == pytest.approx(192.0)
+    assert est_calls[0] == 1
+    # Subsequent warm calls with the same container shapes must hit _auto_peak_cache (0 extra IR walks)
+    for _ in range(5):
+      assert float(mb.run_with_vram_budget(_sum_dict, (d,), "c", auto_mode=True)) == pytest.approx(192.0)
+    assert est_calls[0] == 1
+
+    # Passing _backend= as sole kwarg still enters the warm MRU path cleanly
+    np.testing.assert_allclose(_scale(x, _backend="c"), x * np.float32(2.0))
+    np.testing.assert_allclose(_scale(x, _backend="c"), x * np.float32(2.0))

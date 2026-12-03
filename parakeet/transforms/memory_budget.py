@@ -5203,8 +5203,10 @@ def auto_footprint_cache_key(args: tuple) -> tuple | None:
       parts.append(("bool", bool(a)))
     elif isinstance(a, (int, np.integer)):
       parts.append(("int", int(a)))
-    elif isinstance(a, (float, np.floating)):
+    elif isinstance(a, (float, np.floating, complex, np.complexfloating)):
       parts.append(("float", type(a)))
+    elif a is None:
+      parts.append(("none",))
     else:
       return None
   return tuple(parts)
@@ -5327,6 +5329,17 @@ def run_with_vram_budget(
       return res
 
   spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+  if auto_mode:
+    leaf_key = auto_footprint_cache_key(tuple(leaves))
+    if leaf_key is not None:
+      peak_cache = getattr(spec, "_auto_peak_cache", None)
+      cached_peak = None if peak_cache is None else peak_cache.get(leaf_key)
+      if cached_peak is not None and cached_peak <= budget:
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
 
@@ -5386,8 +5399,7 @@ def run_with_vram_budget(
   elif auto_mode:
     needed_bytes = report.additional_peak_bytes
     if needed_bytes <= budget:
-      if not call_kwargs and not report.unknown_allocs:
-        _record_auto_peak(spec, args, needed_bytes)
+      _record_auto_peak(spec, tuple(leaves), needed_bytes)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
@@ -5399,8 +5411,7 @@ def run_with_vram_budget(
     if live2 is not None:
       budget, free_vram, total_vram = live2
       if needed_bytes <= budget:
-        if not call_kwargs and not report.unknown_allocs:
-          _record_auto_peak(spec, args, needed_bytes)
+        _record_auto_peak(spec, tuple(leaves), needed_bytes)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:

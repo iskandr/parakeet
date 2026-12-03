@@ -1078,8 +1078,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     )
 
   def __call__(self, *args, **kwargs):
+    backend_kw = kwargs.pop("_backend", None) if kwargs else None
     if not kwargs:
-      backend_name = self.backend or config.backend
+      backend_name = backend_kw or self.backend or config.backend
       mb = config.memory_budget
       explicit_budget = (
         int(config.vram_budget_bytes) if config.vram_budget_bytes > 0 else (mb if isinstance(mb, int) and mb > 0 else 0)
@@ -1107,7 +1108,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
               return hit[0]._run(hit[1])
             peak_cache = getattr(hit[0], "_auto_peak_cache", None)
             if peak_cache is not None:
-              cache_key = auto_footprint_cache_key(args)
+              cache_key = auto_footprint_cache_key(tuple(hit[1]))
               cached_peak = None if cache_key is None else peak_cache.get(cache_key)
               if cached_peak is not None and cached_peak <= int(mem_info[0] * 0.80):
                 return hit[0]._run(hit[1])
@@ -1133,8 +1134,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           if original.flags.writeable:
             np.copyto(original, converted, casting="unsafe")
       return result
-    backend_name = kwargs.pop("_backend", None)
-    backend_name = backend_name or self.backend or config.backend
+    backend_name = backend_kw or self.backend or config.backend
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
     mb = config.memory_budget
