@@ -1,18 +1,18 @@
-# Five-op SSA IR & tiling
+# Core IR and tiling
 
-This page documents Parakeet's internal operator IRs:
+Parakeet represents array computations in two closely related coordinate-indexed
+operator IRs:
 
-* The **bufferized `Index*` IR** (`parakeet.syntax.ir`) emitted directly by
-  staged elaboration and optimized by today's default middle-end passes.
-* The **5-op value-level SSA core** (`parakeet.ssa.ir`), shipped on `master` as
-  an opt-in bridge (`config.ssa_ir = True`, default `False`) that lifts,
-  verifies, simplifies, and bufferizes back to `Index*` IR before middle-end
-  passes — and serves as the foundation for the in-progress Wave 6 architecture
-  (`#253` / `#133`).
+* The bufferized `Index*` IR (`parakeet.syntax.ir`), emitted by staged
+  elaboration and consumed by the default middle-end passes.
+* The 5-operator value-level SSA IR (`parakeet.ssa.ir`), shipped as an opt-in
+  bridge (`config.ssa_ir = True`, default `False`) that lifts, verifies,
+  simplifies, and bufferizes back to `Index*` IR before middle-end passes, and
+  serves as the target pre-bufferization IR (`#253` / `#133`).
 
-Every IR node name below links directly to its full class definition in the
-[IR & algebraic graph reference](ir-reference.md). For the end-to-end pipeline,
-see the [compiler architecture visual abstract](internals.md).
+Node names link to their class definitions in the
+[IR reference](ir-reference.md). See [Compiler pipeline](internals.md) for the
+stage-by-stage pass order.
 
 ---
 

@@ -4,7 +4,7 @@ Generated from Parakeet's library registry by `tools/gen_supported.py`. Anything
 raises an `UnsupportedError` naming the function (and suggesting similarly named supported ones).
 
 For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas (plus explicit **not supported**
-tables and alternatives), see [Library wrappers & Arrow / pandas](wrappers.md).
+tables and alternatives), see [Library adapters](wrappers.md).
 
 ## NumPy element-wise functions (ufuncs, `parakeet.numpy`)
 
@@ -163,7 +163,7 @@ records built directly on Parakeet's core `Index*` primitives.
 
 ## Explicitly not supported
 
-The items below fail loudly at compile time or import time (see [Library wrappers](wrappers.md) for details and alternatives):
+The items below fail loudly at compile time or import time (see [Library adapters](wrappers.md) for details and alternatives):
 
 * **NumPy kwargs:** `out`, `where`, `order`, `subok`, `casting`, `initial (non-scalar)`, `like`
 * **NumPy submodules:** `numpy.fft`, `numpy.ma`, `numpy.polynomial`, `numpy.char / numpy.strings`, `numpy.datetime64 / timedelta64`

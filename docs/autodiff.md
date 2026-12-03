@@ -1,11 +1,10 @@
 # Automatic differentiation
 
-This page covers Parakeet's composable forward-, reverse-, and higher-order
-differentiation APIs. On `master`, Parakeet differentiates directly during
-staged elaboration and emits adjoints as ordinary coordinate-driven `Index*`
-operators — not via a separate backward runtime — so forward passes, VJPs,
-JVPs, and Hessians all flow through the same fusion, algebraic
-rematerialization, outlining, and CPU/GPU tiling pipeline.
+Parakeet differentiates functions during staged elaboration and emits forward
+and reverse derivatives as ordinary coordinate-indexed operators rather than
+running a separate backward interpreter. Forward passes, VJPs, JVPs, and
+Hessians go through the same fusion, algebraic rematerialization, outlining,
+and CPU/GPU tiling passes.
 
 ## Forward mode vs. reverse mode
 

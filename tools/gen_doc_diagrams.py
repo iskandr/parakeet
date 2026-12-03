@@ -1505,7 +1505,7 @@ def gen_arrow_wrappers() -> str:
   ]
   out.append(
     _title(
-      "Zero-Sidecar Library Wrappers → Core Index* Primitives",
+      "Library Adapters → Core Index* Primitives",
       "Thin wrappers map NumPy, SciPy, Arrow, and pandas onto records and existing IR.",
     )
   )

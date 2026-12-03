@@ -172,6 +172,78 @@ def test_auto_mode_mru_fast_path_and_bounded_filter():
       _unbounded_arange(idx_arr)
 
 
+def test_nested_loop_counter_not_undercounted_as_outer_trip_bound():
+  """Codex PR #282 Round-3 regression: a counter incremented inside a nested loop
+  (n = 0; for i in range(16): for j in range(64): n += 1; Alloc(int64, n))
+  must NOT be bounded by the outer trip count (16 * 8 = 128 B vs true 8192 B)."""
+  from parakeet.ndtypes import BufType, Int64
+  from parakeet.syntax import ir
+
+  v_n = ir.Var("n", Int64)
+  v_i = ir.Var("i", Int64)
+  v_j = ir.Var("j", Int64)
+  v_buf = ir.Var("nested_buf", BufType(Int64))
+  fn = ir.Function(
+    name="nested_counter_alloc",
+    params=[],
+    body=[
+      ir.Assign(v_n, ir.Const(0, Int64)),
+      ir.ForRange(
+        v_i,
+        ir.Const(0, Int64),
+        ir.Const(16, Int64),
+        ir.Const(1, Int64),
+        [
+          ir.ForRange(
+            v_j,
+            ir.Const(0, Int64),
+            ir.Const(64, Int64),
+            ir.Const(1, Int64),
+            [ir.Assign(v_n, ir.Prim("add", (v_n, ir.Const(1, Int64)), Int64))],
+            ir.Scope("inner"),
+          )
+        ],
+        ir.Scope("outer"),
+      ),
+      ir.Alloc(v_buf, v_n),
+      ir.Release(v_buf),
+    ],
+    results=[],
+    scope=ir.Scope("fn"),
+  )
+  rep = mb.estimate_peak_footprint(fn, [])
+  assert v_buf.name in rep.unknown_allocs
+
+  # Double increment on the same straight-line path must also be rejected
+  v_n2 = ir.Var("n2", Int64)
+  v_i2 = ir.Var("i2", Int64)
+  v_buf2 = ir.Var("double_inc_buf", BufType(Int64))
+  fn2 = ir.Function(
+    name="double_inc_alloc",
+    params=[],
+    body=[
+      ir.Assign(v_n2, ir.Const(0, Int64)),
+      ir.ForRange(
+        v_i2,
+        ir.Const(0, Int64),
+        ir.Const(16, Int64),
+        ir.Const(1, Int64),
+        [
+          ir.Assign(v_n2, ir.Prim("add", (v_n2, ir.Const(1, Int64)), Int64)),
+          ir.Assign(v_n2, ir.Prim("add", (v_n2, ir.Const(1, Int64)), Int64)),
+        ],
+        ir.Scope("loop2"),
+      ),
+      ir.Alloc(v_buf2, v_n2),
+      ir.Release(v_buf2),
+    ],
+    results=[],
+    scope=ir.Scope("fn2"),
+  )
+  rep2 = mb.estimate_peak_footprint(fn2, [])
+  assert v_buf2.name in rep2.unknown_allocs
+
+
 def test_auto_mode_evicts_idle_arenas_before_chunking(monkeypatch):
   """If free VRAM is slightly below peak_bytes, auto_mode should evict idle arenas and
   re-query cuMemGetInfo before falling back to chunked streaming."""

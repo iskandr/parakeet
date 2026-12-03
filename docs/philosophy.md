@@ -1,51 +1,39 @@
 # Design, boundaries, and history
 
-After the [compiler pipeline](internals.md) and [IR overview](primitives.md),
-this page explains the tradeoffs and explicit boundaries behind those choices.
+Numerical Python sits between two execution models. NumPy provides concise
+array notation and fast per-call kernels, but composing operations allocates
+intermediates and sweeps DRAM on every step, while code outside ufuncs falls
+back to CPython loops. General C and CUDA compilers emit fast scalar loops, but
+once array expressions are flattened into imperative loops, high-level structure
+(independence, associativity, distributivity, reuse) is lost and must be
+recovered by dependence analysis.
 
-## Design rationale & tradeoffs
+Parakeet keeps array programs in algebraic operator form (`Index*` / core
+operators plus `AlgebraicGraph`) through optimization and differentiation:
 
-Numerical Python sits between two worlds. **NumPy** gives concise code and fast
-kernels for individual calls, but composing expressions allocates temporary
-arrays and sweeps DRAM on every step, and anything outside built-in ufuncs falls
-back to slow CPython loops. **C/CUDA compilers** emit fast scalar loops, but
-once array expressions are flattened into imperative `for` loops, high-level
-mathematical structure (independence, associativity, distributivity, reuse) is
-lost and must be painfully recovered by dependence analysis.
-
-Parakeet bridges that gap with one guiding idea: **keep array programs in
-algebraic operator form (`Index*` primitives + `AlgebraicGraph`) all the way
-through optimization and differentiation.**
-
-1. **Specialize on types, layouts, and shape buckets at call time.** Python
+1. **Call-time specialization on types, layouts, and shape buckets.** Python
    functions act as templates specialized on argument dtypes, array ranks,
    layouts, and container schemas. Static parameters (`axis=`, tuple length,
-   size-1 broadcast axes) specialize automatically, while finite power-of-2
-   shape buckets let aligned dimensions share one branchless tiled binary.
-2. **Elaborate directly into coordinate-driven operators.** NumPy expressions,
-   comprehensions, PyTorch `nn.Module`s, pandas `DataFrame`s, and `par.*` calls
-   all elaborate directly into coordinate-driven operators — the 5-op
-   value-level SSA core (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`) and
-   bufferized `Index*` primitives — collapsing broadcasts, transposes, and
-   slices into plain index arithmetic with no separate middle-end
+   size-1 broadcast axes) specialize automatically; finite power-of-2 shape
+   buckets (`DimInfo`) let aligned dimensions share one branchless tiled binary.
+2. **Direct elaboration into coordinate-indexed operators.** NumPy expressions,
+   comprehensions, PyTorch modules, pandas DataFrames, and `par.*` calls
+   elaborate directly into coordinate-indexed operators, folding broadcasts,
+   transposes, and slices into index arithmetic with no separate middle-end
    indexification pass.
-3. **Reason algebraically via `AlgebraicGraph` before lowering.** Symbolic
-   property inference, Generalized Variable Elimination (GVE), cross-statement
-   contraction-marginal / contraction-scan pushdown, classical fusion, rescaled
-   monoidal tiling (FlashAttention, Cut Cross-Entropy, RBF), and chunkwise
-   State-Space Duality all operate on the operator IR with explicit soundness
-   guards.
-4. **Scale to deep models and real GPU hierarchies.** Repeated homogeneous
+3. **Algebraic optimization before lowering.** Property inference, Generalized
+   Variable Elimination (GVE), contraction-marginal and contraction-scan
+   pushdown, fusion, rescaled monoidal tiling (FlashAttention, Cut
+   Cross-Entropy, RBF), and chunkwise State-Space Duality run on the operator IR
+   under explicit soundness guards.
+4. **Memory-hierarchy tiling and deep-model scaling.** Repeated homogeneous
    blocks outline into `CallSub` for $O(1)$ compile time in depth; CUDA combines
-   NVRTC, Direct PTX (`cuda_compiler="ptx"`), `cublasLt` (`fp16`/`bf16`/FP32),
-   TF32 WMMA, **Concurrent CUDA Graph DAGs**, and automatic
-   `vram_budget_bytes` out-of-core streaming.
+   NVRTC, Direct PTX (`cuda_compiler="ptx"`), `cublasLt`, TF32 WMMA, Concurrent
+   CUDA Graph DAGs, and live `memory_budget="auto"` out-of-core chunking.
 5. **Inspectable, fail-loud compilation.** Unsupported constructs raise a
    source-located `CompileError` instead of silently falling back; every pass
-   is verified by `par.verify` and inspectable via
-   `par.inspect_algebraic_properties`, `par.show_rewrite`,
-   `par.estimate_memory_footprint`, `f.specialize()`, and
-   `par.find_broken_transform`.
+   is checked by `par.verify` and inspectable via `spec.algebra`,
+   `spec.footprint`, `par.show_rewrite`, and `par.find_broken_transform`.
 
 ---
 
@@ -82,7 +70,7 @@ with the codebase:
 * **Python library adapters (`numpy`, `scipy`, `arrow`, `pandas`, `torch`, `xarray`):**
   thin adapters map each library's array, tensor, and tabular operations onto
   Parakeet's core array operators — see [PyTorch & autograd](pytorch.md),
-  [pandas, Arrow & SciPy](wrappers.md), and the auto-generated
+  [Library adapters](wrappers.md), and the auto-generated
   [Supported functions](supported.md) reference.
 * **Automatic differentiation:** reverse (`grad`, `vjp`, `jacrev`), forward
   (`jvp`, `linearize`, `jacfwd`, wavefront JVP), higher-order (`hvp`,

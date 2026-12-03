@@ -39,31 +39,31 @@ nav:
   - Home: index.md
   - Guide:
       - Quickstart: quickstart.md
-      - Arrays, types & Python subset: language.md
-      - Data-parallel operators: operators.md
-      - Automatic differentiation: autodiff.md
-      - PyTorch & autograd: pytorch.md
-      - pandas, Arrow, SciPy & xarray: wrappers.md
-      - Backends, GPUs & VRAM streaming: backends.md
-      - Performance & tuning: performance.md
-      - Errors & debugging: debugging.md
-      - Porting code to Parakeet: porting.md
+      - Language & types: language.md
+      - Operators: operators.md
+      - Autodiff: autodiff.md
+      - Backends & memory: backends.md
+      - Performance: performance.md
+      - PyTorch: pytorch.md
+      - Library adapters: wrappers.md
+      - Debugging: debugging.md
+      - Porting: porting.md
   - Examples:
-      - Kernel gallery: gallery.md
-      - Train nanoGPT: gallery/nanogpt.md
-      - Bioinformatics & structural biology: bioinformatics.md
+      - Gallery: gallery.md
+      - nanoGPT: gallery/nanogpt.md
+      - Bioinformatics: bioinformatics.md
   - Benchmarks:
-      - Release benchmarks: release-benchmarks.md
-      - Earlier hardware baselines: benchmarks-archive.md
+      - Current: release-benchmarks.md
+      - Archive: benchmarks-archive.md
   - Compiler:
-      - Compiler pipeline: internals.md
-      - Five-op SSA IR & tiling: primitives.md
-      - Algebraic graph & optimization: algebra.md
-      - Rewrite rules catalog: rewrites.md
-      - Design & boundaries: philosophy.md
+      - Pipeline: internals.md
+      - Core IR & tiling: primitives.md
+      - Algebraic optimization: algebra.md
+      - Rewrite rules: rewrites.md
+      - Design & history: philosophy.md
   - Reference:
       - API: api.md
-      - IR & algebraic graph reference: ir-reference.md
+      - IR reference: ir-reference.md
       - Supported functions: supported.md
       - Configuration: configuration.md
       - Migrating from 0.x: migrating.md

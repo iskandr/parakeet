@@ -158,7 +158,7 @@ All top-level operators are documented with signatures and examples in
 
 ## Python library adapters (`arrow`, `pandas`, `scipy`, sparse & atomistic)
 
-See [pandas, Arrow, SciPy & xarray](wrappers.md) for full adapter tables and
+See [Library adapters](wrappers.md) for full adapter tables and
 version compatibility details.
 
 ::: parakeet.arrow

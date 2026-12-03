@@ -35,38 +35,37 @@ Standard NumPy broadcasting, slicing, ufuncs, `np.einsum`, `np.linalg`,
 
 ## Porting PyTorch
 
-You no longer need to rewrite a `torch.nn.Module` into NumPy to compile it with
-Parakeet. Pass the module directly to `par.jit(model)` or wrap custom kernels
+Pass a `torch.nn.Module` directly to `par.jit(model)` or wrap custom kernels
 with `@par.torch_op`:
 
 | PyTorch pattern | Parakeet pattern |
 |---|---|
-| `torch.compile(model)` | `compiled = par.jit(model)` — compiles forward & autograd VJP with zero-copy CUDA tensors on PyTorch's active stream |
+| `torch.compile(model)` | `compiled = par.jit(model)` — compiles forward and autograd VJP on CPU or CUDA |
 | Custom fused op inside a PyTorch model | `@par.torch_op` on a pure Parakeet/NumPy function (first-order autograd + autocast) |
 | Pure NumPy/Parakeet training loop (no PyTorch dependency) | `par.nn.Module` + `par.value_and_grad` + `par.optim.Adam` + `par.to_device(..., backend="cuda")` |
 | `torch.nn.Dropout(p=0.1)` during training | Set `model.eval()` or `p=0.0` (stochastic dropout inside compiled forward raises `UnsupportedError`) |
 | In-place parameter mutation inside `forward` | Return tensors functionally; let the PyTorch optimizer update parameters after `loss.backward()` |
 
-See the dedicated [PyTorch & autograd guide](pytorch.md) for the full list of
-supported modules, functional ops, and zero-copy CUDA stream semantics.
+See [PyTorch](pytorch.md) for supported modules, functional ops, and CUDA
+stream behavior.
 
 ---
 
 ## Porting pandas
 
-Real `pandas.DataFrame` and `pandas.Series` inputs cross `@par.jit`
-automatically (zero-copy via Arrow PyCapsules on pandas 3+, and via Arrow /
-ExtensionArray / NumPy adapters on pandas 2.x).
+`pandas.DataFrame` and `pandas.Series` inputs cross `@par.jit` via Arrow
+PyCapsules on pandas 3+ and Arrow / ExtensionArray / NumPy adapters on pandas
+2.x.
 
 | Before (pandas idiom) | After (Parakeet) | Notes |
 |---|---|---|
-| `df.query("qty >= @n and tag in ('a', 'b')")` | Works directly! | Static `query` / `eval` expressions support `@local`, `in`/`not in`, and `abs`, `sqrt`, `exp`, `log`, `minimum`, `maximum`, `where` |
+| `df.query("qty >= @n and tag in ('a', 'b')")` | Supported directly | Static `query` / `eval` expressions support `@local`, `in`/`not in`, and `abs`, `sqrt`, `exp`, `log`, `minimum`, `maximum`, `where` |
 | `df.sort_values("x", inplace=True)` | `df = df.sort_values("x"); return df` | Copy-on-Write semantics; apply returned columns host-side with `parakeet.pandas.update_inplace(orig, res)` |
-| `df["c"] = df.a * df.b` | Works directly (return `df`) | Functional local rebind |
-| `s1 + s2` on indexed `Series` | Works directly! | Preserves row labels (`RowLabels`) and outer-aligns non-null numeric/string/multi-level indexes; matching default ranges take the fast dense path |
-| `df.groupby("k")["v"].agg(["sum", "mean", "count"])` | Works directly! | Fuses into a single multi-channel `IndexScatter` |
+| `df["c"] = df.a * df.b` | Supported directly (return `df`) | Local rebind |
+| `s1 + s2` on indexed `Series` | Supported directly | Preserves row labels (`RowLabels`) and outer-aligns non-null numeric/string/multi-level indexes; matching default ranges take the dense path |
+| `df.groupby("k")["v"].agg(["sum", "mean", "count"])` | Supported directly | Fuses into one multi-channel `IndexScatter` |
 | `df["x"].fillna("unknown")` on float column | Keep numeric sentinel (`fillna(0.0)`) or nullable `MaskedArray` | Column dtypes are static |
-| Timezone-aware timestamps (`ts.dt.month`) | Convert to UTC naive timestamps before `@par.jit` | Naive `datetime64` / Arrow timestamps compile directly to integer calendar math |
+| Timezone-aware timestamps (`ts.dt.month`) | Convert to UTC naive timestamps before `@par.jit` | Naive `datetime64` / Arrow timestamps compile to integer calendar math |
 
 ---
 
@@ -105,4 +104,4 @@ scratch buffers because Numba's array fusion is narrower.
 
 ---
 
-**See also:** [PyTorch & autograd](pytorch.md) · [pandas, Arrow, SciPy & xarray](wrappers.md) · [Errors & debugging](debugging.md)
+**See also:** [PyTorch](pytorch.md) · [Library adapters](wrappers.md) · [Errors & debugging](debugging.md)

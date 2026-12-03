@@ -337,23 +337,65 @@ def _is_bool_unit_inc(val: ir.Expr, target_uid: int) -> bool:
 
 
 def _find_bool_counter_uids(loop: ir.ForRange, init_zero_uids: set[int]) -> set[int]:
-  """Return scalar UIDs initialized to 0 whose only loop updates increment by at most 1 per iter."""
-  assigns_by_uid: dict[int, list[ir.Assign]] = {}
-  for st in ir.walk_stmts(loop.body):
-    if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
-      assigns_by_uid.setdefault(st.var.uid, []).append(st)
-    elif isinstance(st, ir.CallSub):
-      for out_v in st.outs:
-        if not isinstance(out_v.type, BufType):
-          assigns_by_uid[out_v.uid] = []
-  bounded: set[int] = set()
-  for uid in init_zero_uids:
-    alist = assigns_by_uid.get(uid)
-    if not alist or len(alist) != 1:
-      continue
-    if _is_bool_unit_inc(alist[0].value, uid):
-      bounded.add(uid)
-  return bounded
+  """Return scalar UIDs initialized to 0 that increment by at most 1 per outer iteration.
+
+  Any assignment to a candidate UID inside a nested looping construct (ForRange, While,
+  ParLoop, Index* op) or CallSub conservatively disqualifies that UID.
+  """
+  if not init_zero_uids:
+    return set()
+  bad: set[int] = set()
+
+  def _disqualify_nested(stmts: list[ir.Stmt]) -> None:
+    for sub in ir.walk_stmts(stmts):
+      if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType):
+        if sub.var.uid in init_zero_uids:
+          bad.add(sub.var.uid)
+      elif isinstance(sub, ir.CallSub):
+        for out_v in sub.outs:
+          if not isinstance(out_v.type, BufType) and out_v.uid in init_zero_uids:
+            bad.add(out_v.uid)
+
+  def _max_incs(stmts: list[ir.Stmt]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for st in stmts:
+      if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+        uid = st.var.uid
+        if uid in init_zero_uids:
+          if _is_bool_unit_inc(st.value, uid):
+            counts[uid] = counts.get(uid, 0) + 1
+          else:
+            bad.add(uid)
+      elif isinstance(st, ir.If):
+        c_then = _max_incs(st.then)
+        c_else = _max_incs(st.orelse)
+        for uid in c_then.keys() | c_else.keys():
+          counts[uid] = counts.get(uid, 0) + max(c_then.get(uid, 0), c_else.get(uid, 0))
+      elif isinstance(st, ir.CallSub):
+        for out_v in st.outs:
+          if not isinstance(out_v.type, BufType) and out_v.uid in init_zero_uids:
+            bad.add(out_v.uid)
+      elif isinstance(
+        st,
+        (
+          ir.ForRange,
+          ir.While,
+          ir.ParLoop,
+          ir.IndexMap,
+          ir.IndexReduce,
+          ir.IndexScan,
+          ir.IndexFilter,
+          ir.IndexExpand,
+          ir.IndexScatter,
+          ir.IndexTile,
+          ir.IndexWavefront,
+        ),
+      ):
+        _disqualify_nested([st])
+    return counts
+
+  max_per_iter = _max_incs(loop.body)
+  return {uid for uid, cnt in max_per_iter.items() if uid not in bad and cnt == 1}
 
 
 def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple[int, int, int] | None:
@@ -369,9 +411,18 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
   stores: list[ir.Store] = []
   for st in s.body:
     if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+      uid = st.var.uid
+      bounded_counts.discard(uid)
       if isinstance(st.value, ir.Const) and isinstance(st.value.value, (int, np.integer)) and int(st.value.value) == 0:
-        zero_uids.add(st.var.uid)
+        zero_uids.add(uid)
+      else:
+        zero_uids.discard(uid)
     elif isinstance(st, ir.ForRange):
+      written_in_loop = {
+        sub.var.uid
+        for sub in ir.walk_stmts(st.body)
+        if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType)
+      }
       if (
         isinstance(st.start, ir.Var)
         and st.start.uid == s.start.uid
@@ -380,9 +431,16 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
         and isinstance(st.step, ir.Const)
         and int(st.step.value) == 1
       ):
-        bounded_counts |= _find_bool_counter_uids(st, zero_uids)
+        newly_bounded = _find_bool_counter_uids(st, zero_uids)
+        bounded_counts -= written_in_loop
+        bounded_counts |= newly_bounded
+      else:
+        bounded_counts -= written_in_loop
+      zero_uids -= written_in_loop
     elif isinstance(st, ir.Store):
       stores.append(st)
+    elif isinstance(st, (ir.If, ir.While, ir.ParLoop, ir.CallSub)):
+      return None
   if len(stores) != 1:
     return None
   st0 = stores[0]

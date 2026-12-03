@@ -1,9 +1,10 @@
 # Compiler pipeline
 
-This page traces Parakeet's end-to-end compilation pipeline on `master`, using
-standard compiler-stage terminology from front-end elaboration through
-algebraic optimization, **tiling, out-of-core chunking & bufferization**,
-target scheduling, and multi-target code generation.
+Parakeet compiles a specialized Python function in seven stages: call-time
+specialization, staged elaboration and autodiff, repeated-block outlining,
+algebraic normalization and fusion, tiling / out-of-core chunking /
+bufferization, target scheduling and lowering, and native code generation with
+late vendor-library matching.
 
 | Stage | Compiler term | What happens in Parakeet |
 |---|---|---|
