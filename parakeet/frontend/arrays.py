@@ -1310,6 +1310,8 @@ class ArrayMixin:
     r = len(ishape)
     dims = base.shape[q : q + n]
     if base.buf is None:
+      if base.cost > CHEAP_COST:
+        base = self.as_concrete(base)
       self.consume(base)
     front = separated and q > 0
 

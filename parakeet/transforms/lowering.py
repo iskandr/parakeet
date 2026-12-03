@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Int64, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int64, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
@@ -258,7 +258,42 @@ def _is_parallel(s) -> bool:
   return bool(getattr(s, "parallel", False))
 
 
-def lower_map(lp: Loops, s: ir.IndexMap) -> None:
+PAR_REDUCE_MIN_WORK = 2048  # minimum CPU reduction items before heap partials + thread dispatch
+PAR_HEAVY_MIN_WORK = 32768  # minimum total*inner_work for heavy CPU loops before thread dispatch
+PAR_NESTED_MAP_MIN_WORK = 4096  # minimum CPU map items inside a sequential loop before ParLoop
+
+
+def _cpu_par_guard(lp: Loops, total: Expr, heavy: bool, est: Expr | None, min_flat: int) -> Expr | None:
+  """Runtime guard for CPU parallel dispatch.
+
+  Returns ``None`` if statically guaranteed large enough for parallel execution,
+  ``Const(False, Bool)`` if statically too small, or a runtime boolean ``Expr``.
+  """
+  tot_const = int(total.value) if isinstance(total, Const) else None
+  if tot_const is None and isinstance(total, Var):
+    defn = lp.defs.get(total.uid)
+    if isinstance(defn, Const):
+      tot_const = int(defn.value)
+  if not heavy:
+    if tot_const is not None:
+      return None if tot_const >= min_flat else Const(False, Bool)
+    return cmp("ge", total, Const(min_flat, I))
+  assert est is not None
+  est_const = int(est.value) if isinstance(est, Const) else None
+  if est_const is None and isinstance(est, Var):
+    defn = lp.defs.get(est.uid)
+    if isinstance(defn, Const):
+      est_const = int(defn.value)
+  if tot_const is not None and est_const is not None:
+    if tot_const > 1 and tot_const * max(est_const, 1) >= PAR_HEAVY_MIN_WORK:
+      return None
+    return Const(False, Bool)
+  cap = Const(PAR_HEAVY_MIN_WORK, I)
+  scaled = imul(imin(total, cap), imin(est, cap))
+  return ops.land(cmp("gt", total, ONE), cmp("ge", scaled, cap))
+
+
+def lower_map(lp: Loops, s: ir.IndexMap, *, target=None, in_seq_loop: bool = False) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
   if s.ordered or not _is_parallel(s):
     simd = True
@@ -271,6 +306,29 @@ def lower_map(lp: Loops, s: ir.IndexMap) -> None:
   total = lp.tmp(iprod(shape), "total")
   heavy = depth(s.body) > 0
   est = lp.tmp(work(lp.defs, s.body, s.index), "work") if heavy else None
+  is_cpu = target is None or not target.is_gpu
+  if is_cpu and in_seq_loop and s.warp_reduce is None and s.column_reduce is None and len(s.body) <= 24:
+    guard = _cpu_par_guard(lp, total, heavy, est, PAR_NESTED_MAP_MIN_WORK)
+    if isinstance(guard, Const) and not guard.value:
+      lp.nest(shape, s.index, s.body, s.scope, simd=True)
+      return
+    if guard is not None:
+      par_blk: list = []
+      seq_blk: list = []
+      lp.sub(par_blk).parallel(
+        total,
+        lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
+        loc=s.loc,
+        work=est,
+        heavy=heavy,
+      )
+      cl = Cloner(home=lp.owner)
+      seq_idx = tuple(cl.var(v) for v in s.index)
+      seq_body = cl.block(s.body)
+      seq_scope = cl.scope(s.scope)
+      lp.sub(seq_blk).nest(shape, seq_idx, seq_body, seq_scope, simd=True)
+      lp.emit(If(guard, par_blk, seq_blk))
+      return
   lp.parallel(
     total,
     lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
@@ -356,7 +414,7 @@ def hint(s: ir.IndexReduce, accs: list[Var]):
   return None
 
 
-def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None) -> None:
+def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None, *, target=None) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
   folds = s.folds
@@ -365,39 +423,76 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
   p_accs = [[Var("pacc", cy.a.type) for cy in f.carries] for f in folds]
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
 
-  def steps(inner: Loops, targets: list[Var], p_targets: list[list[Var]]) -> list:
-    blk = list(body)
-    sub = inner.sub(blk, s.scope)
-    for f, acc, pas, sc in zip(folds, targets, p_targets, scratch):
+  def steps(
+    inner: Loops,
+    targets: list[Var],
+    p_targets: list[list[Var]],
+    *,
+    red_s: ir.IndexReduce = s,
+    red_body: list = body,
+    red_folds: list = folds,
+    red_scratch: list[Scope] = scratch,
+  ) -> list:
+    blk = list(red_body)
+    sub = inner.sub(blk, red_s.scope)
+    for f, acc, pas, sc in zip(red_folds, targets, p_targets, red_scratch):
       step(sub, f, acc, f.value, sc, pas, [cy.value for cy in f.carries])
-    if s.where is not None:  # FilterReduce: the element counts only where the predicate holds
-      blk = [*s.pre, If(s.where, blk, [])]
-    blk.append(ir.ReleaseScope(s.scope))
+    if red_s.where is not None:  # FilterReduce: the element counts only where the predicate holds
+      blk = [*red_s.pre, If(red_s.where, blk, [])]
+    blk.append(ir.ReleaseScope(red_s.scope))
     return blk
 
-  def check_not_empty() -> None:
+  def check_not_empty(dst_lp: Loops) -> None:
     for f in folds:
       if f.empty is not None:
-        lp.emit(ir.Check(cmp("gt", total, 0), f.empty))
+        dst_lp.emit(ir.Check(cmp("gt", total, 0), f.empty))
         return
 
-  if (
-    _is_parallel(s)
-    and all(f.op is not None for f in folds)
-    and (s.where is None or all(f.op != "structured" for f in folds))
-  ):
-    nchunks = lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
+  def emit_serial(
+    dst_lp: Loops, red_s: ir.IndexReduce, red_body: list, red_scratch: list[Scope], check_empty: bool
+  ) -> None:
+    red_folds = red_s.folds
+    if seeded:
+      for f, acc, pas in zip(red_folds, accs, p_accs):
+        dst_lp.emit(Assign(acc, cast(f.init, acc.type)))
+        for cy, pa in zip(f.carries, pas):
+          if cy.init is not None:
+            dst_lp.emit(Assign(pa, cast(cy.init, pa.type)))
+      dst_lp.nest(
+        shape,
+        red_s.index,
+        steps(dst_lp, accs, p_accs, red_s=red_s, red_body=red_body, red_folds=red_folds, red_scratch=red_scratch),
+        red_s.scope,
+        hint(red_s, accs),
+      )
+    else:
+      if check_empty:
+        check_not_empty(dst_lp)
+      first(dst_lp, red_s, dst_lp.unravel(ZERO, shape), accs, p_accs)
+      if shape:
+        dst_lp.chunk(
+          shape,
+          red_s.index,
+          ONE,
+          total,
+          steps(dst_lp, accs, p_accs, red_s=red_s, red_body=red_body, red_folds=red_folds, red_scratch=red_scratch),
+          red_s.scope,
+          hint(red_s, accs),
+        )
+
+  def emit_parallel(dst_lp: Loops, heavy_flag: bool, check_empty: bool) -> None:
+    nchunks = dst_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     partials = []
     p_partials: list[list[Var]] = []
     for f in folds:
       buf = Var("partials", BufType(f.a.type.strong))
-      lp.emit(Alloc(buf, nchunks))
+      dst_lp.emit(Alloc(buf, nchunks))
       lp.owner.owned.append(buf)  # for the error path; released below as soon as they are combined
       partials.append(buf)
       pbufs: list[Var] = []
       for cy in f.carries:
         pbuf = Var("p_partials", BufType(cy.a.type.strong))
-        lp.emit(Alloc(pbuf, nchunks))
+        dst_lp.emit(Alloc(pbuf, nchunks))
         lp.owner.owned.append(pbuf)
         pbufs.append(pbuf)
       p_partials.append(pbufs)
@@ -417,11 +512,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
         for cy, pbuf, pa in zip(f.carries, pbufs, pas):
           inner.emit(Store(pbuf, chunk, cast(pa, cy.a.type.strong)))
 
-    lp.parallel(total, chunk_body, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=depth(body) > 0)
+    dst_lp.parallel(total, chunk_body, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=heavy_flag)
 
     def combine_partials(c: Expr) -> list:
       blk: list = []
-      sub = lp.sub(blk)
+      sub = dst_lp.sub(blk)
       for f, buf, acc, pbufs, pas, sc in zip(folds, partials, accs, p_partials, p_accs, scratch):
         loaded = cast(Load(buf, c), acc.type)
         if f.carries or f.combine or f.op == "structured":
@@ -431,44 +526,72 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
           blk.append(Assign(acc, cast(ops.prim(f.op, (acc, loaded), acc.type), acc.type)))
       return blk
 
-    if final is not None:
-      lp = lp.sub(final.body)
+    comb_lp = dst_lp.sub(final.body) if final is not None else dst_lp
     c = Var("c", I)
     if seeded:
       for f, acc, pas in zip(folds, accs, p_accs):
-        lp.emit(Assign(acc, cast(f.init, acc.type)))
+        comb_lp.emit(Assign(acc, cast(f.init, acc.type)))
         for cy, pa in zip(f.carries, pas):
           if cy.init is not None:
-            lp.emit(Assign(pa, cast(cy.init, pa.type)))
-      lp.emit(ForRange(c, ZERO, nchunks, ONE, combine_partials(c), Scope("loop")))
+            comb_lp.emit(Assign(pa, cast(cy.init, pa.type)))
+      comb_lp.emit(ForRange(c, ZERO, nchunks, ONE, combine_partials(c), Scope("loop")))
     else:
-      check_not_empty()
+      if check_empty:
+        check_not_empty(comb_lp)
       for buf, acc, pbufs, pas in zip(partials, accs, p_partials, p_accs):
-        lp.emit(Assign(acc, cast(Load(buf, ZERO), acc.type)))
+        comb_lp.emit(Assign(acc, cast(Load(buf, ZERO), acc.type)))
         for pbuf, pa in zip(pbufs, pas):
-          lp.emit(Assign(pa, cast(Load(pbuf, ZERO), pa.type)))
-      lp.emit(ForRange(c, ONE, nchunks, ONE, combine_partials(c), Scope("loop")))
+          comb_lp.emit(Assign(pa, cast(Load(pbuf, ZERO), pa.type)))
+      comb_lp.emit(ForRange(c, ONE, nchunks, ONE, combine_partials(c), Scope("loop")))
     for buf in partials:
-      (final.releases if final is not None else lp.block).append(ir.Release(buf))
+      (final.releases if final is not None else comb_lp.block).append(ir.Release(buf))
     for pbufs in p_partials:
       for pbuf in pbufs:
-        lp.emit(ir.Release(pbuf))
-  elif seeded:
-    for f, acc, pas in zip(folds, accs, p_accs):
-      lp.emit(Assign(acc, cast(f.init, acc.type)))
-      for cy, pa in zip(f.carries, pas):
-        if cy.init is not None:
-          lp.emit(Assign(pa, cast(cy.init, pa.type)))
-    lp.nest(shape, s.index, steps(lp, accs, p_accs), s.scope, hint(s, accs))
+        (final.releases if final is not None else comb_lp.block).append(ir.Release(pbuf))
+
+  used_final = False
+  if (
+    _is_parallel(s)
+    and all(f.op is not None for f in folds)
+    and (s.where is None or all(f.op != "structured" for f in folds))
+  ):
+    heavy_flag = depth(body) > 0
+    is_cpu = target is None or not target.is_gpu
+    if is_cpu and final is None:
+      est = lp.tmp(work(lp.defs, body, s.index), "work") if heavy_flag else None
+      guard = _cpu_par_guard(lp, total, heavy_flag, est, PAR_REDUCE_MIN_WORK)
+      if isinstance(guard, Const) and not guard.value:
+        emit_serial(lp, s, body, scratch, check_empty=True)
+      elif guard is not None:
+        if not seeded:
+          check_not_empty(lp)
+        par_blk: list = []
+        seq_blk: list = []
+        emit_parallel(lp.sub(par_blk), heavy_flag, check_empty=False)
+        cl = Cloner(home=lp.owner)
+        seq_idx = tuple(cl.var(v) for v in s.index)
+        seq_pre = cl.block(s.pre)
+        seq_where = None if s.where is None else cl.expr(s.where)
+        seq_body = cl.block(body)
+        seq_scope = cl.scope(s.scope)
+        seq_folds = [cl.fold(f) for f in folds]
+        s_seq = ir.IndexReduce(
+          s.shape, seq_idx, seq_body, seq_folds, seq_scope, lp.owner, False, s.loc, seq_pre, seq_where
+        )
+        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [cl.scope(sc) for sc in scratch], check_empty=False)
+        lp.emit(If(guard, par_blk, seq_blk))
+      else:
+        emit_parallel(lp, heavy_flag, check_empty=True)
+    else:
+      emit_parallel(lp, heavy_flag, check_empty=True)
+      used_final = final is not None
   else:
-    check_not_empty()
-    first(lp, s, lp.unravel(ZERO, shape), accs, p_accs)
-    if shape:
-      lp.chunk(shape, s.index, ONE, total, steps(lp, accs, p_accs), s.scope, hint(s, accs))
+    emit_serial(lp, s, body, scratch, check_empty=True)
+  res_lp = lp.sub(final.body) if used_final and final is not None else lp
   for f, acc, pas in zip(folds, accs, p_accs):
-    lp.emit(Assign(f.result, acc))
+    res_lp.emit(Assign(f.result, acc))
     for cy, pa in zip(f.carries, pas):
-      lp.emit(Assign(cy.result, pa))
+      res_lp.emit(Assign(cy.result, pa))
 
 
 # ---------------------------------------------------------------------------
@@ -2330,6 +2453,8 @@ class _GemmSpec:
   pure_out: tuple[Var, Expr, tuple[Expr, ...]] | None
   loc: object
   parallel: bool
+  a_widen_strides: tuple[Expr, Expr] | None = None
+  b_widen_strides: tuple[Expr, Expr] | None = None
 
 
 def _cpu_blas_enabled(fn: ir.Function | None, target, blas: bool | None) -> bool:
@@ -2499,15 +2624,24 @@ def _match_gemm_from_parts(
     if isinstance(t, Assign):
       local_defs[t.var.uid] = t.value
 
+  def _unwrap_operand_load(e: Expr) -> tuple[Load, bool] | None:
+    if isinstance(e, Load) and e.buf.type.elt is elt:
+      return e, False
+    if elt.name == "float32" and isinstance(e, ir.Cast) and e.type is elt:
+      inner = _resolve_local(e.arg, local_defs)
+      if isinstance(inner, Load) and inner.buf.type.elt.low_precision:
+        return inner, True
+    return None
+
   val = _resolve_local(fold_value, local_defs)
   if not (isinstance(val, ir.Prim) and val.op == "mul" and len(val.args) == 2):
     return None
-  lhs = _resolve_local(val.args[0], local_defs)
-  rhs = _resolve_local(val.args[1], local_defs)
-  if not (isinstance(lhs, Load) and isinstance(rhs, Load)):
+  lhs_info = _unwrap_operand_load(_resolve_local(val.args[0], local_defs))
+  rhs_info = _unwrap_operand_load(_resolve_local(val.args[1], local_defs))
+  if lhs_info is None or rhs_info is None:
     return None
-  if lhs.buf.type.elt is not elt or rhs.buf.type.elt is not elt:
-    return None
+  lhs, lhs_widen = lhs_info
+  rhs, rhs_widen = rhs_info
 
   binfo = blas_ctx.binfo
   sf = blas_ctx.facts.fork()
@@ -2522,6 +2656,8 @@ def _match_gemm_from_parts(
     return None
   k_dim = k_dim_out
   rank = len(out_shape)
+  a_widen_strides: tuple[Expr, Expr] | None = None
+  b_widen_strides: tuple[Expr, Expr] | None = None
 
   if rank == 1:
     # 1D matvec: out[i] = sum_k A[i, k] * v[k] (covers both A @ v and v @ B)
@@ -2538,16 +2674,24 @@ def _match_gemm_from_parts(
     i1_zero = sf.same_expr(si1, ZERO)
     i2_zero = sf.same_expr(si2, ZERO)
     if i1_zero and not i2_zero:
-      a_load, a_base, sa_i, sa_k = rhs, base2, si2, sk2
-      b_load, b_base, sb_k = lhs, base1, sk1
+      a_load, a_widen, a_base, sa_i, sa_k = rhs, rhs_widen, base2, si2, sk2
+      b_load, b_widen, b_base, sb_k = lhs, lhs_widen, base1, sk1
     elif i2_zero and not i1_zero:
-      a_load, a_base, sa_i, sa_k = lhs, base1, si1, sk1
-      b_load, b_base, sb_k = rhs, base2, sk2
+      a_load, a_widen, a_base, sa_i, sa_k = lhs, lhs_widen, base1, si1, sk1
+      b_load, b_widen, b_base, sb_k = rhs, rhs_widen, base2, sk2
     else:
       return None
 
     # A(m, k)
-    if sf.same_expr(sa_k, ONE):
+    if a_widen:
+      a_widen_strides = (sa_i, sa_k)
+      if sf.same_expr(sa_k, ONE):
+        ta, lda, a_rows, a_cols = 0, k_dim, m_dim, k_dim
+      elif sf.same_expr(sa_i, ONE):
+        ta, lda, a_rows, a_cols = 1, m_dim, k_dim, m_dim
+      else:
+        ta, lda, a_rows, a_cols = 0, k_dim, m_dim, k_dim
+    elif sf.same_expr(sa_k, ONE):
       ta, lda, a_rows, a_cols = 0, sa_i, m_dim, k_dim
     elif sf.same_expr(sa_i, ONE):
       ta, lda, a_rows, a_cols = 1, sa_k, k_dim, m_dim
@@ -2557,8 +2701,12 @@ def _match_gemm_from_parts(
       ta, lda, a_rows, a_cols = 1, sa_k, k_dim, ONE
     else:
       return None
-    # v(k) as B(k, 1) with tb=0, ldb=sb_k
-    tb, ldb, b_rows, b_cols = 0, sb_k, k_dim, ONE
+    # v(k) as B(k, 1) with tb=0, ldb=sb_k (or widened contiguous (k, 1))
+    if b_widen:
+      b_widen_strides = (sb_k, ZERO)
+      tb, ldb, b_rows, b_cols = 0, ONE, k_dim, ONE
+    else:
+      tb, ldb, b_rows, b_cols = 0, sb_k, k_dim, ONE
     a_batch_strides: tuple[Expr, ...] = ()
     b_batch_strides: tuple[Expr, ...] = ()
   else:
@@ -2578,16 +2726,24 @@ def _match_gemm_from_parts(
     b2, si2, sj2, sk2 = s2[:nb], s2[nb], s2[nb + 1], s2[nb + 2]
     # Pick A (independent of j) and B (independent of i)
     if sf.same_expr(sj1, ZERO) and sf.same_expr(si2, ZERO):
-      a_load, a_base, a_batch_strides, sa_i, sa_k = lhs, base1, b1, si1, sk1
-      b_load, b_base, b_batch_strides, sb_k, sb_j = rhs, base2, b2, sk2, sj2
+      a_load, a_widen, a_base, a_batch_strides, sa_i, sa_k = lhs, lhs_widen, base1, b1, si1, sk1
+      b_load, b_widen, b_base, b_batch_strides, sb_k, sb_j = rhs, rhs_widen, base2, b2, sk2, sj2
     elif sf.same_expr(si1, ZERO) and sf.same_expr(sj2, ZERO):
-      a_load, a_base, a_batch_strides, sa_i, sa_k = rhs, base2, b2, si2, sk2
-      b_load, b_base, b_batch_strides, sb_k, sb_j = lhs, base1, b1, sk1, sj1
+      a_load, a_widen, a_base, a_batch_strides, sa_i, sa_k = rhs, rhs_widen, base2, b2, si2, sk2
+      b_load, b_widen, b_base, b_batch_strides, sb_k, sb_j = lhs, lhs_widen, base1, b1, sk1, sj1
     else:
       return None
 
     # A(m, k)
-    if sf.same_expr(sa_k, ONE):
+    if a_widen:
+      a_widen_strides = (sa_i, sa_k)
+      if sf.same_expr(sa_k, ONE):
+        ta, lda, a_rows, a_cols = 0, k_dim, m_dim, k_dim
+      elif sf.same_expr(sa_i, ONE):
+        ta, lda, a_rows, a_cols = 1, m_dim, k_dim, m_dim
+      else:
+        ta, lda, a_rows, a_cols = 0, k_dim, m_dim, k_dim
+    elif sf.same_expr(sa_k, ONE):
       ta, lda, a_rows, a_cols = 0, sa_i, m_dim, k_dim
     elif sf.same_expr(sa_i, ONE):
       ta, lda, a_rows, a_cols = 1, sa_k, k_dim, m_dim
@@ -2599,7 +2755,15 @@ def _match_gemm_from_parts(
       return None
 
     # B(k, n)
-    if sf.same_expr(sb_j, ONE):
+    if b_widen:
+      b_widen_strides = (sb_k, sb_j)
+      if sf.same_expr(sb_j, ONE):
+        tb, ldb, b_rows, b_cols = 0, n_dim, k_dim, n_dim
+      elif sf.same_expr(sb_k, ONE):
+        tb, ldb, b_rows, b_cols = 1, k_dim, n_dim, k_dim
+      else:
+        tb, ldb, b_rows, b_cols = 0, n_dim, k_dim, n_dim
+    elif sf.same_expr(sb_j, ONE):
       tb, ldb, b_rows, b_cols = 0, sb_k, k_dim, n_dim
     elif sf.same_expr(sb_k, ONE):
       tb, ldb, b_rows, b_cols = 1, sb_j, n_dim, k_dim
@@ -2610,10 +2774,10 @@ def _match_gemm_from_parts(
     else:
       return None
 
-  ok_a, guard_a = _leading_dim_guard(a_rows, a_cols, lda, sf)
+  ok_a, guard_a = (True, None) if a_widen else _leading_dim_guard(a_rows, a_cols, lda, sf)
   if not ok_a:
     return None
-  ok_b, guard_b = _leading_dim_guard(b_rows, b_cols, ldb, sf)
+  ok_b, guard_b = (True, None) if b_widen else _leading_dim_guard(b_rows, b_cols, ldb, sf)
   if not ok_b:
     return None
   guard: Expr | None = None
@@ -2711,6 +2875,8 @@ def _match_gemm_from_parts(
     pure_out=pure_out,
     loc=loc,
     parallel=parallel,
+    a_widen_strides=a_widen_strides,
+    b_widen_strides=b_widen_strides,
   )
 
 
@@ -3324,12 +3490,82 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
   binfo = blas_ctx.binfo
   facts = blas_ctx.facts
 
+  def _emit_widen_2d(
+    sub_lp: Loops,
+    src_buf: Var,
+    src_off: Expr,
+    rows: Expr,
+    cols: Expr,
+    s_row: Expr,
+    s_col: Expr,
+    dst_buf: Var,
+  ) -> None:
+    wi, wj = Var("wi", I), Var("wj", I)
+    wsc = Scope("map", sub_lp.owner)
+    r_term: Expr = (
+      ZERO
+      if (isinstance(s_row, Const) and s_row.value == 0)
+      else (wi if (isinstance(s_row, Const) and s_row.value == 1) else imul(wi, s_row))
+    )
+    c_term: Expr = (
+      ZERO
+      if (isinstance(s_col, Const) and s_col.value == 0)
+      else (wj if (isinstance(s_col, Const) and s_col.value == 1) else imul(wj, s_col))
+    )
+    src_idx: Expr = src_off
+    if r_term is not ZERO:
+      src_idx = iadd(src_idx, r_term)
+    if c_term is not ZERO:
+      src_idx = iadd(src_idx, c_term)
+    wbody = [
+      Store(dst_buf, iadd(imul(wi, cols), wj), cast(Load(src_buf, src_idx), Float32)),
+      ir.ReleaseScope(wsc),
+    ]
+    wmap = ir.IndexMap((rows, cols), (wi, wj), wbody, wsc, ordered=False, parallel=spec.parallel, loc=spec.loc)
+    lower_map(sub_lp, wmap)
+
   def emit_gemm_calls(sub: Loops, c_buf: Var, c_base: Expr, c_batch_strides: tuple[Expr, ...]) -> None:
     m_v = sub.tmp(spec.m_dim, "gm")
     n_v = sub.tmp(spec.n_dim, "gn")
     k_v = sub.tmp(spec.k_dim, "gk")
     lda_v = sub.tmp(spec.lda, "glda")
     ldb_v = sub.tmp(spec.ldb, "gldb")
+
+    a_tmp: Var | None = None
+    a_batch_invariant = True
+    aw_rows = aw_cols = aw_sr = aw_sc = ZERO
+    if spec.a_widen_strides is not None:
+      sa_i, sa_k = spec.a_widen_strides
+      if spec.ta == 0:
+        aw_rows, aw_cols, aw_sr, aw_sc = m_v, k_v, sa_i, sa_k
+      else:
+        aw_rows, aw_cols, aw_sr, aw_sc = k_v, m_v, sa_k, sa_i
+      a_tmp = Var("blas_a", BufType(Float32))
+      sub.emit(Alloc(a_tmp, sub.tmp(imul(aw_rows, aw_cols), "blas_an"), zero=False))
+      sub.owner.owned.append(a_tmp)
+      a_batch_invariant = (not spec.batch_shape) or all(
+        isinstance(st_e, Const) and st_e.value == 0 for st_e in spec.a_batch_strides
+      )
+      if a_batch_invariant:
+        _emit_widen_2d(sub, spec.a_buf, spec.a_base, aw_rows, aw_cols, aw_sr, aw_sc, a_tmp)
+
+    b_tmp: Var | None = None
+    b_batch_invariant = True
+    bw_rows = bw_cols = bw_sr = bw_sc = ZERO
+    if spec.b_widen_strides is not None:
+      sb_k, sb_j = spec.b_widen_strides
+      if spec.tb == 0:
+        bw_rows, bw_cols, bw_sr, bw_sc = k_v, n_v, sb_k, sb_j
+      else:
+        bw_rows, bw_cols, bw_sr, bw_sc = n_v, k_v, sb_j, sb_k
+      b_tmp = Var("blas_b", BufType(Float32))
+      sub.emit(Alloc(b_tmp, sub.tmp(imul(bw_rows, bw_cols), "blas_bn"), zero=False))
+      sub.owner.owned.append(b_tmp)
+      b_batch_invariant = (not spec.batch_shape) or all(
+        isinstance(st_e, Const) and st_e.value == 0 for st_e in spec.b_batch_strides
+      )
+      if b_batch_invariant:
+        _emit_widen_2d(sub, spec.b_buf, spec.b_base, bw_rows, bw_cols, bw_sr, bw_sc, b_tmp)
 
     def one_call(inner: Loops, b_coords: tuple[Expr, ...]) -> None:
       c_off = c_base
@@ -3342,16 +3578,24 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
           a_off = iadd(a_off, imul(bv, a_s))
         if not (isinstance(b_s, Const) and b_s.value == 0):
           b_off = iadd(b_off, imul(bv, b_s))
+      if a_tmp is not None and not a_batch_invariant:
+        _emit_widen_2d(inner, spec.a_buf, a_off, aw_rows, aw_cols, aw_sr, aw_sc, a_tmp)
+      if b_tmp is not None and not b_batch_invariant:
+        _emit_widen_2d(inner, spec.b_buf, b_off, bw_rows, bw_cols, bw_sr, bw_sc, b_tmp)
+      call_a_buf = a_tmp if a_tmp is not None else spec.a_buf
+      call_a_off = ZERO if a_tmp is not None else inner.tmp(a_off, "ga_off")
+      call_b_buf = b_tmp if b_tmp is not None else spec.b_buf
+      call_b_off = ZERO if b_tmp is not None else inner.tmp(b_off, "gb_off")
       args = (
         dbl,
         c_buf,
         inner.tmp(c_off, "gc_off"),
-        spec.a_buf,
-        inner.tmp(a_off, "ga_off"),
+        call_a_buf,
+        call_a_off,
         lda_v,
         ta_c,
-        spec.b_buf,
-        inner.tmp(b_off, "gb_off"),
+        call_b_buf,
+        call_b_off,
         ldb_v,
         tb_c,
         m_v,
@@ -3367,6 +3611,11 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
       b_blk: list = []
       one_call(sub.sub(b_blk), b_vars)
       sub.nest(spec.batch_shape, b_vars, b_blk, Scope("loop"), simd=False)
+
+    if a_tmp is not None:
+      sub.emit(ir.Release(a_tmp))
+    if b_tmp is not None:
+      sub.emit(ir.Release(b_tmp))
 
   def emit_blas_path(sub: Loops) -> None:
     if spec.pure_out is not None:
@@ -3466,6 +3715,7 @@ def lower_block(
   *,
   tiling: bool = True,
   blas_ctx: _BlasCtx | None = None,
+  in_seq_loop: bool = False,
 ) -> list:
   """``owner`` is the scope whose release covers buffers allocated in ``block``."""
   out: list = []
@@ -3508,7 +3758,7 @@ def lower_block(
       scratch = [Scope("fold") for _ in s.folds]
       for f, sc in zip(s.folds, scratch):
         f.combine[:] = lower_block(f.combine, defs, sc, target, tiling=tiling, blas_ctx=child_ctx)
-      lower_reduce(Loops(out, defs, owner), s, scratch, final)
+      lower_reduce(Loops(out, defs, owner), s, scratch, final, target=target)
       continue
     if isinstance(s, ir.IndexMap):
       if blas_active and blas_ctx is not None:
@@ -3519,14 +3769,14 @@ def lower_block(
             map_s.body[:] = lower_block(
               map_s.body, defs, map_s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(map_s) else None
             )
-            lower_map(fb_lp, map_s)
+            lower_map(fb_lp, map_s, target=target, in_seq_loop=in_seq_loop)
 
           _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map)
           continue
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
       )
-      lower_map(Loops(out, defs, owner), s)
+      lower_map(Loops(out, defs, owner), s, target=target, in_seq_loop=in_seq_loop)
       continue
     if isinstance(s, ir.IndexFilter):
       s.body[:] = lower_block(
@@ -3563,18 +3813,24 @@ def lower_block(
             owner.owned[:] = [v for v in owner.owned if v is not tile_acc]
 
           def _fb_if(fb_lp, if_s=s):
-            if_s.then[:] = lower_block(if_s.then, defs, owner, target, tiling=tiling, blas_ctx=None)
-            if_s.orelse[:] = lower_block(if_s.orelse, defs, owner, target, tiling=tiling, blas_ctx=None)
+            if_s.then[:] = lower_block(
+              if_s.then, defs, owner, target, tiling=tiling, blas_ctx=None, in_seq_loop=in_seq_loop
+            )
+            if_s.orelse[:] = lower_block(
+              if_s.orelse, defs, owner, target, tiling=tiling, blas_ctx=None, in_seq_loop=in_seq_loop
+            )
             fb_lp.emit(if_s)
 
           _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_if)
           continue
-      s.then[:] = lower_block(s.then, defs, owner, target, tiling=tiling, blas_ctx=blas_ctx)
-      s.orelse[:] = lower_block(s.orelse, defs, owner, target, tiling=tiling, blas_ctx=blas_ctx)
+      s.then[:] = lower_block(s.then, defs, owner, target, tiling=tiling, blas_ctx=blas_ctx, in_seq_loop=in_seq_loop)
+      s.orelse[:] = lower_block(
+        s.orelse, defs, owner, target, tiling=tiling, blas_ctx=blas_ctx, in_seq_loop=in_seq_loop
+      )
     elif isinstance(s, ParLoop):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx, in_seq_loop=False)
     elif isinstance(s, (ForRange, While)):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=blas_ctx)
+      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=blas_ctx, in_seq_loop=True)
     out.append(s)
   return out
 

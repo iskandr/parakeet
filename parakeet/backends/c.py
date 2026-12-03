@@ -29,21 +29,89 @@ class KernelInfo:
   device: object = None  # backend-specific compiled kernel
 
 
-def _entry_has_cpu_loops(stmts: list[ir.Stmt], loop_info: dict[int, tuple[bool, bool]]) -> bool:
+def _mul_factor_uids(expr: ir.Expr, defs: dict[int, ir.Expr], depth: int = 0) -> set[int]:
+  """Collect variable UIDs appearing as multiplicative factors of ``expr``."""
+  if depth > 8:
+    return set()
+  if isinstance(expr, ir.Var):
+    out = {expr.uid}
+    rhs = defs.get(expr.uid)
+    if rhs is not None:
+      out |= _mul_factor_uids(rhs, defs, depth + 1)
+    return out
+  if isinstance(expr, ir.Prim) and expr.op == "mul" and len(expr.args) == 2:
+    return _mul_factor_uids(expr.args[0], defs, depth + 1) | _mul_factor_uids(expr.args[1], defs, depth + 1)
+  return set()
+
+
+def _is_small_par_fallback_if(
+  s: ir.If,
+  loop_info: dict[int, tuple[bool, bool]],
+  defs: dict[int, ir.Expr],
+) -> bool:
+  """Return True if ``s`` is a compiler-generated runtime parallel-threshold
+  dispatch ``if (total >= C) { ParLoop(...); ... } else { small serial fallback }``
+  where ``C <= 4096``, ``orelse`` has no ``While``, and every ``ForRange`` in
+  ``orelse`` is bounded by a multiplicative factor of ``total`` or a constant
+  ``<= C``."""
+  if not (
+    isinstance(s.cond, ir.Prim)
+    and s.cond.op in ("ge", "gt")
+    and len(s.cond.args) == 2
+    and isinstance(s.cond.args[1], ir.Const)
+    and isinstance(s.cond.args[1].value, int)
+    and s.cond.args[1].value <= 4096
+  ):
+    return False
+  limit = int(s.cond.args[1].value)
+  if not any(isinstance(t, ir.ParLoop) for t in s.then):
+    return False
+  if _entry_has_cpu_loops(s.then, loop_info, defs):
+    return False
+  bound_uids = _mul_factor_uids(s.cond.args[0], defs)
+  for u in ir.walk_stmts(s.orelse):
+    if isinstance(u, ir.While):
+      return False
+    if isinstance(u, ir.ForRange):
+      if isinstance(u.stop, ir.Var) and u.stop.uid in bound_uids:
+        continue
+      if isinstance(u.stop, ir.Const) and isinstance(u.stop.value, int) and u.stop.value <= limit:
+        continue
+      return False
+  return True
+
+
+def _entry_has_cpu_loops(
+  stmts: list[ir.Stmt],
+  loop_info: dict[int, tuple[bool, bool]],
+  defs: dict[int, ir.Expr] | None = None,
+) -> bool:
   """Return True if ``stmts`` contains a direct CPU loop in ``pk_entry`` (ignoring
-  ``ParLoop`` bodies, which emit as separate static functions, and 1-D chunk-combine
-  loops over ``nchunks``)."""
+  ``ParLoop`` bodies, which emit as separate static functions, 1-D chunk-combine
+  loops over ``nchunks``, and small-N serial fallbacks of parallel-threshold
+  dispatches)."""
+  if defs is None:
+    counts: dict[int, int] = {}
+    cand: dict[int, ir.Expr] = {}
+    for st in ir.walk_stmts(stmts):
+      for v in ir.stmt_defs(st):
+        counts[v.uid] = counts.get(v.uid, 0) + 1
+      if isinstance(st, ir.Assign):
+        cand[st.var.uid] = st.value
+    defs = {uid: rhs for uid, rhs in cand.items() if counts.get(uid, 0) == 1}
   for s in stmts:
     if isinstance(s, ir.ParLoop):
       continue
     if isinstance(s, ir.While):
       return True
     if isinstance(s, ir.ForRange):
-      if isinstance(s.stop, ir.Var) and s.stop.uid in loop_info and not _entry_has_cpu_loops(s.body, loop_info):
+      if isinstance(s.stop, ir.Var) and s.stop.uid in loop_info and not _entry_has_cpu_loops(s.body, loop_info, defs):
         continue
       return True
+    if isinstance(s, ir.If) and _is_small_par_fallback_if(s, loop_info, defs):
+      continue
     for blk in ir.sub_blocks(s):
-      if _entry_has_cpu_loops(blk, loop_info):
+      if _entry_has_cpu_loops(blk, loop_info, defs):
         return True
   return False
 
