@@ -245,5 +245,5 @@ def sweep_3d(x):
 
 **Next:** [Automatic differentiation](autodiff.md) shows how `par.grad`,
 `par.jvp`, `par.vjp`, and `par.hvp` differentiate through all of these
-operators — or jump to [Index-space IR & tiling](primitives.md) to see the 5-op
+operators — or jump to [Five-op SSA IR & tiling](primitives.md) to see the 5-op
 SSA core and bufferized `Index*` primitives directly.

@@ -1,4 +1,4 @@
-# Index-space IR & tiling
+# Five-op SSA IR & tiling
 
 This page documents Parakeet's internal operator IR: the **5-op value-level SSA
 core** (`parakeet/ssa/`), its explicit control-flow nodes, the post-AD

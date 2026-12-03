@@ -60,7 +60,7 @@ Parakeet's core operator architecture (`parakeet/ssa/`) represents tensors as
 **locality schedules** (`IndexTileHint` / `IndexTile`). Explicit control flow
 (`If` + `Phi`, `While`, `ForRange`, `Check`, `CallSub`) and functional
 views/updates (`SliceView`, `SetItem`, `SetSlice`) live directly in the SSA IR
-(see [Index-space IR & tiling](primitives.md) for the complete op catalog).
+(see [Five-op SSA IR & tiling](primitives.md) for the complete op catalog).
 
 **Single-owner pass order (AD before tiling):**
 
@@ -179,6 +179,6 @@ Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb
 
 ---
 
-**Next:** [Index-space IR & tiling](primitives.md) catalogs the 5-op value-level
+**Next:** [Five-op SSA IR & tiling](primitives.md) catalogs the 5-op value-level
 SSA core, explicit control flow, bufferized `Index*` primitives, `IndexTile`,
 and `CallSub`.

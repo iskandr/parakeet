@@ -165,7 +165,7 @@ bufferization, and target lowering:
 
 <figure markdown="span">
   ![Parakeet compiler visual abstract: Python array syntax through staged elaboration, 5-op value-level SSA core, algebraic graph and SSA autodiff, unified IndexTile scheduling and late bufferization, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS](assets/diag-compiler-overview.svg)
-  <figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md) and [Index-space IR &amp; tiling](primitives.md) for the full walkthrough.</figcaption>
+  <figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md) and [Five-op SSA IR &amp; tiling](primitives.md) for the full walkthrough.</figcaption>
 </figure>
 
 ## Choose your starting point
