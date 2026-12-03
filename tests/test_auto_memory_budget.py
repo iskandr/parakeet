@@ -244,6 +244,92 @@ def test_nested_loop_counter_not_undercounted_as_outer_trip_bound():
   assert v_buf2.name in rep2.unknown_allocs
 
 
+def test_parallel_filter_count_stale_write_invalidation():
+  """Codex PR #282 Round-4 regression: parallel filter-count upper bound must certify the
+  standard filter pattern (128 output bytes, 136 total) while rejecting all stale-write variants:
+  1. Intervening write counts[0] = 1024 between producer ParLoop and prefix ForRange.
+  2. Overwriting t = 1024 between t = counts[j] and running += t inside the prefix loop.
+  3. Storing cnt = 1024 to counts[chunk] before resetting cnt = 0 inside the producer ParLoop.
+  4. Writing through a buffer alias between producer ParLoop and prefix ForRange."""
+  from parakeet.ndtypes import BufType, Int64
+  from parakeet.syntax import ir
+
+  def _build(variant: str):
+    v_nc = ir.Var("nchunks", Int64)
+    v_chunk = ir.Var("chunk", Int64)
+    v_start = ir.Var("start", Int64)
+    v_stop = ir.Var("stop", Int64)
+    v_i = ir.Var("i", Int64)
+    v_cnt = ir.Var("cnt", Int64)
+    v_j = ir.Var("j", Int64)
+    v_t = ir.Var("t", Int64)
+    v_run = ir.Var("running", Int64)
+    v_counts = ir.Var("counts", BufType(Int64))
+    v_alias = ir.Var("counts_alias", BufType(Int64))
+    v_out = ir.Var("out", BufType(Int64))
+
+    inner_count = ir.ForRange(
+      v_i,
+      v_start,
+      v_stop,
+      ir.Const(1, Int64),
+      [ir.Assign(v_cnt, ir.Prim("add", (v_cnt, ir.Const(1, Int64)), Int64))],
+      ir.Scope("inner"),
+    )
+    if variant == "store_before_reset":
+      par_body = [
+        ir.Assign(v_cnt, ir.Const(1024, Int64)),
+        ir.Store(v_counts, v_chunk, v_cnt),
+        ir.Assign(v_cnt, ir.Const(0, Int64)),
+        inner_count,
+      ]
+    else:
+      par_body = [
+        ir.Assign(v_cnt, ir.Const(0, Int64)),
+        inner_count,
+        ir.Store(v_counts, v_chunk, v_cnt),
+      ]
+
+    prefix_body = [ir.Assign(v_t, ir.Load(v_counts, v_j))]
+    if variant == "overwrite_loaded_t":
+      prefix_body.append(ir.Assign(v_t, ir.Const(1024, Int64)))
+    prefix_body.append(ir.Assign(v_run, ir.Prim("add", (v_run, v_t), Int64)))
+
+    body: list[ir.Stmt] = [
+      ir.Assign(v_nc, ir.Const(1, Int64)),
+      ir.Alloc(v_counts, v_nc),
+      ir.ParLoop(ir.Const(16, Int64), v_nc, v_chunk, v_start, v_stop, par_body, ir.Scope("par")),
+    ]
+    if variant == "intervening_store":
+      body.append(ir.Store(v_counts, ir.Const(0, Int64), ir.Const(1024, Int64)))
+    elif variant == "alias_store":
+      body.append(ir.Assign(v_alias, v_counts))
+      body.append(ir.Store(v_alias, ir.Const(0, Int64), ir.Const(1024, Int64)))
+    body.extend(
+      [
+        ir.Assign(v_run, ir.Const(0, Int64)),
+        ir.ForRange(v_j, ir.Const(0, Int64), v_nc, ir.Const(1, Int64), prefix_body, ir.Scope("prefix")),
+        ir.Alloc(v_out, v_run),
+        ir.Release(v_counts),
+        ir.Release(v_out),
+      ]
+    )
+    fn = ir.Function(name=f"par_filter_{variant}", params=[], body=body, results=[], scope=ir.Scope("fn"))
+    return fn, v_out.name
+
+  # Positive baseline: standard parallel filter count proves <= 16 elements (128 B + 8 B counts = 136 B)
+  fn_ok, out_ok = _build("valid")
+  rep_ok = mb.estimate_peak_footprint(fn_ok, [])
+  assert rep_ok.unknown_allocs == ()
+  assert rep_ok.peak_temp_bytes == 136
+
+  # All 4 stale-write negative variants MUST decline the bound and report unknown_allocs
+  for variant in ("intervening_store", "overwrite_loaded_t", "store_before_reset", "alias_store"):
+    fn_bad, out_bad = _build(variant)
+    rep_bad = mb.estimate_peak_footprint(fn_bad, [])
+    assert out_bad in rep_bad.unknown_allocs, f"variant={variant} erroneously certified {rep_bad}"
+
+
 def test_auto_mode_evicts_idle_arenas_before_chunking(monkeypatch):
   """If free VRAM is slightly below peak_bytes, auto_mode should evict idle arenas and
   re-query cuMemGetInfo before falling back to chunked streaming."""

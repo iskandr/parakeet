@@ -400,7 +400,11 @@ def _find_bool_counter_uids(loop: ir.ForRange, init_zero_uids: set[int]) -> set[
 
 def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple[int, int, int] | None:
   """Detect parallel ``IndexFilter`` count pass: ``ParLoop(total=n)`` storing per-chunk
-  0/1 survivor counts into ``starts[chunk]`` -> proves ``sum(starts) <= max(n, 0)``."""
+  0/1 survivor counts into ``starts[chunk]`` -> proves ``sum(starts) <= max(n, 0)``.
+
+  Validates the reaching definition at the exact ``Store`` site and rejects any extra
+  stores or nested control flow.
+  """
   if not isinstance(s.nchunks, ir.Var):
     return None
   tot_val = _eval_int_expr(s.total, env)
@@ -408,7 +412,7 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
     return None
   zero_uids: set[int] = set()
   bounded_counts: set[int] = set()
-  stores: list[ir.Store] = []
+  proven_store_buf: int | None = None
   for st in s.body:
     if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
       uid = st.var.uid
@@ -423,6 +427,8 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
         for sub in ir.walk_stmts(st.body)
         if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType)
       }
+      if any(isinstance(sub, ir.Store) for sub in ir.walk_stmts(st.body)):
+        return None
       if (
         isinstance(st.start, ir.Var)
         and st.start.uid == s.start.uid
@@ -438,63 +444,107 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
         bounded_counts -= written_in_loop
       zero_uids -= written_in_loop
     elif isinstance(st, ir.Store):
-      stores.append(st)
-    elif isinstance(st, (ir.If, ir.While, ir.ParLoop, ir.CallSub)):
+      # Must be the single store in the ParLoop body, and its value must be proven
+      # at THIS exact reaching-definition point (not merely by the end of the loop).
+      if proven_store_buf is not None:
+        return None
+      if (
+        isinstance(st.buf, ir.Var)
+        and isinstance(st.index, ir.Var)
+        and st.index.uid == s.chunk.uid
+        and isinstance(st.value, ir.Var)
+        and st.value.uid in bounded_counts
+      ):
+        proven_store_buf = st.buf.uid
+      else:
+        return None
+    elif isinstance(st, (ir.Comment, ir.Check, ir.ReleaseScope)):
+      continue
+    else:
       return None
-  if len(stores) != 1:
+  if proven_store_buf is None:
     return None
-  st0 = stores[0]
-  if (
-    isinstance(st0.index, ir.Var)
-    and st0.index.uid == s.chunk.uid
-    and isinstance(st0.value, ir.Var)
-    and st0.value.uid in bounded_counts
-  ):
-    return st0.buf.uid, s.nchunks.uid, max(tot_val, 0)
-  return None
+  return proven_store_buf, s.nchunks.uid, max(tot_val, 0)
 
 
 def _prove_prefix_sum_loop_upper(
   loop: ir.ForRange, pre_env: dict[int, int], buf_sum_upper: dict[int, tuple[int, int]]
 ) -> dict[int, int]:
-  """Detect ``ForRange(c, 0, nchunks, 1)`` summing a ``buf_sum_upper`` count buffer into ``running``."""
-  if not (isinstance(loop.step, ir.Const) and int(loop.step.value) == 1):
+  """Detect ``ForRange(c, 0, nchunks, 1)`` summing a ``buf_sum_upper`` count buffer into ``running``.
+
+  Tracks reaching definitions sequentially through ``loop.body`` so intervening
+  reassignments (e.g. ``t = 1024`` between ``t = counts[c]`` and ``running += t``) or
+  stores that modify the read element before loading conservatively invalidate the proof.
+  """
+  if not buf_sum_upper or not (isinstance(loop.step, ir.Const) and int(loop.step.value) == 1):
     return {}
   st_v = _eval_int_expr(loop.start, pre_env)
   if st_v != 0 or not isinstance(loop.stop, ir.Var):
     return {}
   stop_uid = loop.stop.uid
   loaded_from: dict[int, int] = {}
-  updates: dict[int, list[ir.Expr]] = {}
+  written_bufs: set[int] = set()
+  bad_bufs: set[int] = set()
+  acc_buf: dict[int, int] = {}
+  bad_acc: set[int] = set()
   for st in loop.body:
     if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+      uid = st.var.uid
       if (
         isinstance(st.value, ir.Load)
+        and isinstance(st.value.buf, ir.Var)
         and isinstance(st.value.index, ir.Var)
         and st.value.index.uid == loop.var.uid
         and st.value.buf.uid in buf_sum_upper
+        and st.value.buf.uid not in written_bufs
+        and st.value.buf.uid not in bad_bufs
       ):
-        loaded_from[st.var.uid] = st.value.buf.uid
+        loaded_from[uid] = st.value.buf.uid
+        bad_acc.add(uid)
+        acc_buf.pop(uid, None)
       else:
-        updates.setdefault(st.var.uid, []).append(st.value)
-    elif isinstance(st, (ir.If, ir.ForRange, ir.While, ir.CallSub)):
+        matched_buf: int | None = None
+        e = st.value
+        if (
+          uid not in bad_acc
+          and uid not in acc_buf
+          and pre_env.get(uid) == 0
+          and isinstance(e, ir.Prim)
+          and e.op == "add"
+          and len(e.args) == 2
+        ):
+          a, b = e.args
+          if isinstance(a, ir.Var) and a.uid == uid and isinstance(b, ir.Var) and b.uid in loaded_from:
+            matched_buf = loaded_from[b.uid]
+          elif isinstance(b, ir.Var) and b.uid == uid and isinstance(a, ir.Var) and a.uid in loaded_from:
+            matched_buf = loaded_from[a.uid]
+        if matched_buf is not None and matched_buf not in bad_bufs:
+          acc_buf[uid] = matched_buf
+        else:
+          bad_acc.add(uid)
+          acc_buf.pop(uid, None)
+        # Reassignment kills any previous load provenance on `uid`
+        loaded_from.pop(uid, None)
+    elif isinstance(st, ir.Store) and isinstance(st.buf, ir.Var):
+      b_uid = st.buf.uid
+      if b_uid in buf_sum_upper:
+        if isinstance(st.index, ir.Var) and st.index.uid == loop.var.uid:
+          # In-place exclusive prefix-sum write-back (`starts[c] = running`) is valid only
+          # after `starts[c]` has already been read in this iteration.
+          written_bufs.add(b_uid)
+        else:
+          bad_bufs.add(b_uid)
+    elif isinstance(st, (ir.Comment, ir.Check, ir.ReleaseScope)):
+      continue
+    else:
       return {}
   out: dict[int, int] = {}
-  for uid, exprs in updates.items():
-    if len(exprs) != 1 or pre_env.get(uid) != 0:
+  for uid, b_uid in acc_buf.items():
+    if uid in bad_acc or b_uid in bad_bufs:
       continue
-    e = exprs[0]
-    if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
-      a, b = e.args
-      if isinstance(a, ir.Var) and a.uid == uid and isinstance(b, ir.Var) and b.uid in loaded_from:
-        b_uid = loaded_from[b.uid]
-      elif isinstance(b, ir.Var) and b.uid == uid and isinstance(a, ir.Var) and a.uid in loaded_from:
-        b_uid = loaded_from[a.uid]
-      else:
-        continue
-      nc_uid, max_tot = buf_sum_upper[b_uid]
-      if nc_uid == stop_uid:
-        out[uid] = max_tot
+    nc_uid, max_tot = buf_sum_upper[b_uid]
+    if nc_uid == stop_uid:
+      out[uid] = max_tot
   return out
 
 
@@ -556,6 +606,20 @@ def _analyze_body_footprint(
       if stmt_idx > last_use.get(t_uid, -1):
         last_use[t_uid] = stmt_idx
 
+  def _invalidate_buf_sum(uid: int) -> None:
+    if not buf_sum_upper:
+      return
+    buf_sum_upper.pop(uid, None)
+    for t_uid in _resolve_alloc_targets(uid):
+      buf_sum_upper.pop(t_uid, None)
+
+  def _invalidate_nc_sum(scalar_uid: int) -> None:
+    if not buf_sum_upper:
+      return
+    stale = [b for b, (nc_u, _) in buf_sum_upper.items() if nc_u == scalar_uid]
+    for b in stale:
+      buf_sum_upper.pop(b, None)
+
   def _append_non_escaped_bufs(
     bufs: list[BufferFootprint], suppressed: Counter[tuple[str, int]], stmt_idx: int
   ) -> None:
@@ -572,6 +636,7 @@ def _analyze_body_footprint(
   for st_idx, s in enumerate(body):
     taken_branch: list[ir.Stmt] | None = None
     if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType):
+      _invalidate_nc_sum(s.var.uid)
       v = _eval_int_expr(s.value, env)
       if v is not None:
         env[s.var.uid] = v
@@ -601,11 +666,15 @@ def _analyze_body_footprint(
         if isinstance(x, ir.Var) and isinstance(x.type, BufType):
           _mark_buf_use(x.uid, st_idx)
       targets = _eval_buf_expr_targets(s.value, env, aliases)
+      _invalidate_buf_sum(s.var.uid)
+      for t_uid in targets:
+        _invalidate_buf_sum(t_uid)
       if targets and targets != {s.var.uid}:
         aliases[s.var.uid] = targets
       else:
         aliases.pop(s.var.uid, None)
     elif isinstance(s, ir.Alloc) and not s.stack:
+      _invalidate_buf_sum(s.var.uid)
       cnt = _eval_alloc_count_upper_bound(s.count, env, c_upper)
       bname = f"{prefix}{s.var.name}"
       if cnt is None:
@@ -618,6 +687,7 @@ def _analyze_body_footprint(
       released_uids.discard(s.var.uid)
       aliases.pop(s.var.uid, None)
     elif isinstance(s, ir.Release):
+      _invalidate_buf_sum(s.var.uid)
       tgts = _resolve_alloc_targets(s.var.uid)
       for t_uid in tgts:
         last_use[t_uid] = max(last_use.get(t_uid, -1), st_idx)
@@ -626,6 +696,7 @@ def _analyze_body_footprint(
       elif len(tgts) == 1:
         released_uids.add(next(iter(tgts)))
     elif isinstance(s, ir.If):
+      buf_sum_upper.clear()
       cond_val = _eval_int_expr(s.cond, env)
       if cond_val is not None:
         branch = s.then if cond_val else s.orelse
@@ -816,11 +887,17 @@ def _analyze_body_footprint(
       filt_info = _prove_parloop_filter_count_buf(s, env)
       if filt_info is not None:
         buf_uid, nc_uid, max_tot = filt_info
-        buf_sum_upper[buf_uid] = (nc_uid, max_tot)
+        is_aliased = buf_uid in aliases or any(buf_uid in tgts for tgts in aliases.values())
+        if not is_aliased:
+          buf_sum_upper[buf_uid] = (nc_uid, max_tot)
+        else:
+          _invalidate_buf_sum(buf_uid)
       else:
         for sub_s in ir.walk_stmts(s.body):
-          if isinstance(sub_s, ir.Store):
-            buf_sum_upper.pop(sub_s.buf.uid, None)
+          if isinstance(sub_s, ir.Store) and isinstance(sub_s.buf, ir.Var):
+            _invalidate_buf_sum(sub_s.buf.uid)
+          elif isinstance(sub_s, ir.CallSub):
+            buf_sum_upper.clear()
     elif isinstance(s, (ir.ForRange, ir.While)):
       pre_loop_env = dict(env)
       loop_env = dict(env)
@@ -843,15 +920,18 @@ def _analyze_body_footprint(
           loop_cu.pop(sub_s.var.uid, None)
           env.pop(sub_s.var.uid, None)
           c_upper.pop(sub_s.var.uid, None)
+          _invalidate_nc_sum(sub_s.var.uid)
         elif isinstance(sub_s, ir.CallSub):
+          buf_sum_upper.clear()
           for out_v in sub_s.outs:
             if not isinstance(out_v.type, BufType):
               loop_env.pop(out_v.uid, None)
               loop_cu.pop(out_v.uid, None)
               env.pop(out_v.uid, None)
               c_upper.pop(out_v.uid, None)
-        elif isinstance(sub_s, ir.Store):
-          buf_sum_upper.pop(sub_s.buf.uid, None)
+              _invalidate_nc_sum(out_v.uid)
+        elif isinstance(sub_s, ir.Store) and isinstance(sub_s.buf, ir.Var):
+          _invalidate_buf_sum(sub_s.buf.uid)
       c_upper.update(for_derived_upper)
       lp_aliases = {k: set(v) for k, v in aliases.items()}
       lp_peak, lp_bufs, _, _, lp_unk, lp_live_allocs = _analyze_body_footprint(
@@ -904,6 +984,7 @@ def _analyze_body_footprint(
         extra_events.append((st_idx + 1, -extra_transient))
       _append_non_escaped_bufs(lp_bufs, suppressed_lp, st_idx)
     elif isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(subfunctions):
+      buf_sum_upper.clear()
       sub = subfunctions[s.sub_idx]
       sub_env: dict[int, int] = dict(sub.dim_samples)
       param_buf_arg_targets: dict[int, set[int]] = {}
@@ -963,6 +1044,10 @@ def _analyze_body_footprint(
       for sb in sub_bufs:
         if sb.name not in sub_out_names and sb.nbytes > 0:
           sub_local_bufs.append(BufferFootprint(sb.name, sb.nbytes, "intermediate", st_idx, st_idx))
+    elif isinstance(s, ir.Store) and isinstance(s.buf, ir.Var):
+      _invalidate_buf_sum(s.buf.uid)
+    elif not isinstance(s, (ir.Comment, ir.Check, ir.ReleaseScope, ir.Incref)):
+      buf_sum_upper.clear()
 
     # Record buffer reads/writes/releases to bound live intervals (skip untaken known-If branch)
     if isinstance(s, ir.If) and taken_branch is not None:
