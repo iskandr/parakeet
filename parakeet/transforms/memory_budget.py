@@ -4369,7 +4369,7 @@ def _identify_stream_candidates(args: tuple) -> list[tuple[int, int, list[int | 
 def _slice_args_axes(args: tuple, slice_axes: list[int | None], start: int, stop: int) -> tuple:
   out = []
   for a, ax in zip(args, slice_axes, strict=True):
-    if ax is not None and isinstance(a, np.ndarray) and a.ndim > ax:
+    if ax is not None and hasattr(a, "ndim") and hasattr(a, "__getitem__") and a.ndim > ax:
       sl = (slice(None),) * ax + (slice(start, stop),)
       out.append(a[sl])
     else:

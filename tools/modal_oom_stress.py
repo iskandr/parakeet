@@ -751,8 +751,10 @@ def run_oom_stress_suite(
     x_in, w1_in, w2_in = case_args
     dw1, dw2 = got
     ref_dw1, ref_dw2 = _numpy_mlp_grad_ref(x_in, w1_in, w2_in)
-    np.testing.assert_allclose(np.asarray(dw1), ref_dw1, rtol=1e-3, atol=1e-2)
-    np.testing.assert_allclose(np.asarray(dw2), ref_dw2, rtol=1e-3, atol=1e-2)
+    # Summing 39M non-negative ReLU activations in float32 approaches 2^23 (ULP=1.0 -> ~0.7% drift vs float64)
+    rtol = 1.5e-2 if scale == "t4_16gb" else 1e-3
+    np.testing.assert_allclose(np.asarray(dw1), ref_dw1, rtol=rtol, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(dw2), ref_dw2, rtol=rtol, atol=1e-2)
 
   _run_case("case7_mlp_vjp_grad", j_mlp_grad, (x6, w1_6, w2_6), _chk_mlp_grad)
 
@@ -781,11 +783,12 @@ def run_oom_stress_suite(
     dw1, dw2 = got
     ref_dw1_s, ref_dw2_s = _numpy_mlp_grad_ref(x_in, w1_in, w2_in)
     denom = float(n_mlp * d_mlp_out)
+    rtol = 1.5e-2 if scale == "t4_16gb" else 1e-3
     np.testing.assert_allclose(
-      np.asarray(dw1), (ref_dw1_s.astype(np.float64) / denom).astype(np.float32), rtol=1e-3, atol=1e-4
+      np.asarray(dw1), (ref_dw1_s.astype(np.float64) / denom).astype(np.float32), rtol=rtol, atol=1e-4
     )
     np.testing.assert_allclose(
-      np.asarray(dw2), (ref_dw2_s.astype(np.float64) / denom).astype(np.float32), rtol=1e-3, atol=1e-4
+      np.asarray(dw2), (ref_dw2_s.astype(np.float64) / denom).astype(np.float32), rtol=rtol, atol=1e-4
     )
 
   _run_case("case7c_mlp_mean_vjp_grad", j_mlp_mean_grad, (x6, w1_6, w2_6), _chk_mlp_mean_grad)
