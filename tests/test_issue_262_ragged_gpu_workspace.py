@@ -69,6 +69,20 @@ def _signed_diff_alloc(hi, lo):
   return par.imap(row, len(hi))
 
 
+@par.jit
+def _wrapping_mul_alloc(lengths):
+  """Per-lane allocation count ``2 * lengths[i]`` in wrapping int64 arithmetic."""
+
+  def row(i):
+    n = np.int64(2) * lengths[i]
+    buf = np.zeros(n, dtype=np.int64)
+    buf[0] = n
+    buf[n - 1] = n
+    return buf[0] + buf[n - 1]
+
+  return par.imap(row, len(lengths))
+
+
 def _check_ir_and_codegen():
   from copy import deepcopy
 
@@ -88,8 +102,9 @@ def _check_ir_and_codegen():
       lowered = fn.trace_passes(*args, _trace=trace)
     return captured["fn"], lowered
 
-  # 1. Ragged edit_rows (list[str] and RaggedArray): must emit IndexReduce(max) pre-pass,
-  #    NOT static len(values) bound, with all 3 allocations deduplicated into 1 fold.
+  # 1. Ragged edit_rows (list[str] and RaggedArray): must emit 1 IndexReduce(max) pre-pass,
+  #    NOT static len(values) bound. The two identical n_words allocs share 1 fold while
+  #    256 * n_words is reduced directly (never factored across max without overflow proof).
   a_str = ["ACGT" * 64] * 10
   b_str = ["ACGTA" * 51 + "C"] * 10
   a_rag = par.RaggedArray.from_sequences([np.frombuffer(s.encode("ascii"), np.uint8) for s in a_str])
@@ -101,11 +116,10 @@ def _check_ir_and_codegen():
     assert len(reduces) == 1, f"expected 1 pre-pass IndexReduce, got {len(reduces)}"
     pre = reduces[0]
     assert pre.parallel is True
-    assert len(pre.folds) == 1
-    assert pre.folds[0].op == "max"
-    assert isinstance(pre.folds[0].init, ir.Const) and pre.folds[0].init.value == 0
+    assert len(pre.folds) == 2
+    assert all(f.op == "max" and isinstance(f.init, ir.Const) and f.init.value == 0 for f in pre.folds)
 
-    # workspace_tile must depend on the runtime pre-pass result, NOT on a_0_n0 (len(values)).
+    # workspace_tile must depend on the runtime pre-pass results, NOT on a_0_n0 (len(values)).
     values_len_uid = ws_fn.params[0].shape[0].uid
     tile_assigns = [s for s in ws_fn.body if isinstance(s, ir.Assign) and s.var.name.startswith("workspace_tile")]
     assert len(tile_assigns) == 1
@@ -116,7 +130,7 @@ def _check_ir_and_codegen():
     sizing_vars = {
       x.uid for s in sizing_stmts for e in ir.stmt_exprs(s) for x in ir.walk_expr(e) if isinstance(x, ir.Var)
     }
-    assert pre.folds[0].result.uid in sizing_vars
+    assert all(f.result.uid in sizing_vars for f in pre.folds)
     assert values_len_uid not in sizing_vars
 
     # CUDA and Metal planners must cleanly accept both the pre-pass and tiled ParLoops.
@@ -279,7 +293,11 @@ def _check_cuda_runtime_and_tiling():
   with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
     assert gotoh_rows(empty_rag, empty_rag).shape == (0,)
 
-  # 10. Error checks in the pre-pass preserve exact Python exceptions (no OOB GPU read)
+  # 10. Wrapping int64 multiply in alloc count: 2 * [-2**63 + 1, -2**63 + 2] == [2, 4]
+  wrap_lens = np.array([-(1 << 63) + 1, -(1 << 63) + 2], dtype=np.int64)
+  assert_parity(_wrapping_mul_alloc, (wrap_lens,), check_launches=True)
+
+  # 11. Error checks in the pre-pass preserve exact Python exceptions (no OOB GPU read)
   with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
     with pytest.raises(IndexError):
       edit_rows(["AC", "GT", "AA"], ["AC"])
@@ -521,3 +539,82 @@ def test_negative_lane_count_is_clamped_nonnegative_in_prepass():
   assert any(isinstance(s.value, ir.Prim) and s.value.op == "max" for s in slot_init)
   fn.body[1:2] = lifted
   verify(fn, "after negative count prepass")
+
+
+def test_wrapping_multiply_not_factored_outside_max_prepass():
+  """Regression test for PR #267 P1 finding: ``2 * base`` in wrapping int64 arithmetic
+  must be reduced inside ``max(0, 2 * base)`` rather than factored as ``2 * max(0, base)``.
+
+  For ``base = [-2**63 + 1, -2**63 + 2]``, the actual allocation counts are ``[2, 4]``,
+  so the sizing pre-pass must produce stride ``4`` (not ``0``).
+  """
+  import ctypes
+
+  from parakeet.backends.c import CModule
+  from parakeet.transforms import lowering
+
+  n = ir.Var("n", ops.I)
+  lens_buf, lens_off = ir.Var("lengths", BufType(ops.I)), ir.Var("lengths_off", ops.I)
+  lens_param = ir.ArrayParam(lens_buf, lens_off, (n,), None, writes=False)
+  out_buf = ir.Var("out", BufType(ops.I))
+  i = ir.Var("i", ops.I)
+  base = ir.Var("base", ops.I)
+  count = ir.Var("count", ops.I)
+  tmp = ir.Var("tmp", BufType(ops.I))
+  m_scope = ir.Scope("map")
+  m_scope.owned.append(tmp)
+  body = [
+    ir.Assign(base, ir.Load(lens_buf, ops.iadd(lens_off, i))),
+    ir.Assign(count, ops.imul(ir.Const(2, ops.I), base)),
+    ir.Alloc(tmp, count),
+    ir.Store(out_buf, i, count),
+    ir.ReleaseScope(m_scope),
+  ]
+  fn, m = _make_fn_with_map([lens_param], body, n, i, m_scope, out_buf)
+  verify(fn, "before wrapping multiply workspace lifting")
+
+  lifted = lift_private_storage(
+    m, fn.scope, 4096, {out_buf.uid, lens_buf.uid, lens_off.uid, n.uid}, {n.uid}, info=BufferInfo.analyze(fn)
+  )
+  assert lifted is not None
+  reduces = [s for s in lifted if isinstance(s, ir.IndexReduce)]
+  assert len(reduces) == 1
+  pre = reduces[0]
+  assert len(pre.folds) == 1
+  # Verify full transformed function passes IR verification.
+  fn.body[1:2] = lifted
+  verify(fn, "after wrapping multiply workspace lifting")
+
+  # Extract the stride expression used in Alloc(scratch, stride * extent) and evaluate the
+  # sizing pre-pass alone via CModule on wrapping int64 inputs [-2**63 + 1, -2**63 + 2].
+  for_stmt = next(s for s in lifted if isinstance(s, ir.ForRange))
+  scratch_alloc = next(s for s in for_stmt.body if isinstance(s, ir.Alloc))
+  assert isinstance(scratch_alloc.count, ir.Prim) and scratch_alloc.count.op == "mul"
+  stride_expr = scratch_alloc.count.args[0]
+
+  pre_stmts = lifted[: lifted.index(for_stmt)]
+  stride_var = ir.Var("computed_stride", ops.I)
+  eval_scope = ir.Scope("function")
+  pre_only = ir.Function(
+    name="eval_wrapping_prepass",
+    params=[lens_param],
+    body=[*pre_stmts, ir.Assign(stride_var, stride_expr)],
+    results=[stride_var],
+    scope=eval_scope,
+  )
+  verify(pre_only, "pre-pass only before lowering")
+  lowering.lower(pre_only, target=None, tiling=False)
+  verify(pre_only, "pre-pass only after lowering")
+
+  backend = par.api.get_backend("c")
+  mod = CModule(pre_only, None)
+  lengths = np.array([-(1 << 63) + 1, -(1 << 63) + 2], dtype=np.int64)
+  ia = [*backend.header(), lengths.ctypes.data, lengths.nbytes, 0, len(lengths)]
+  ia_arr = (ctypes.c_int64 * max(len(ia), mod.n_ia))(*ia)
+  fa_arr = (ctypes.c_double * max(1, mod.n_fa))()
+  out_i = (ctypes.c_int64 * mod.n_io)()
+  out_f = (ctypes.c_double * mod.n_fo)()
+  eo = (ctypes.c_int64 * 5)()
+  rc = mod.entry(ia_arr, fa_arr, out_i, out_f, eo)
+  assert rc == 0, f"pre-pass execution failed with rc={rc}, eo={list(eo)}"
+  assert int(out_i[0]) == 4, f"expected wrapped stride 4, got {int(out_i[0])}"

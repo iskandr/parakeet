@@ -123,36 +123,6 @@ def _outer_written_buffers(m, private_uids):
   return written, has_unknown_write
 
 
-def _resolve_scalar_def(expr, scalar_defs, var_version):
-  if isinstance(expr, ir.Var) and expr.uid in scalar_defs:
-    val, snap = scalar_defs[expr.uid]
-    if all(var_version.get(uid, 0) == ver for uid, ver in snap.items()):
-      return val
-  return expr
-
-
-def _peel_pos_const_scale(expr, scalar_defs, var_version, depth=6):
-  """Factor out positive integer constant multipliers: ``c * inner`` -> ``(c, inner)``."""
-  scale = 1
-  cur = expr
-  for _ in range(depth):
-    resolved = _resolve_scalar_def(cur, scalar_defs, var_version)
-    if isinstance(resolved, ir.Prim) and resolved.op == "mul" and len(resolved.args) == 2:
-      a, b = resolved.args
-      if isinstance(a, ir.Const) and a.type.is_int and a.value > 0:
-        if resolved is cur or isinstance(b, (ir.Var, ir.Const)):
-          scale *= int(a.value)
-          cur = b
-          continue
-      if isinstance(b, ir.Const) and b.type.is_int and b.value > 0:
-        if resolved is cur or isinstance(a, (ir.Var, ir.Const)):
-          scale *= int(b.value)
-          cur = a
-          continue
-    break
-  return scale, cur
-
-
 def _expr_key(expr, scalar_defs, var_version, depth=6):
   """Version-aware structural key for deduplicating identical lane-varying counts."""
   if isinstance(expr, ir.Const):
@@ -241,8 +211,7 @@ def _build_prepass(m, owner, allocs, static_sizes, uniform_sizes, private, info)
   branch_counter = [0]
 
   def record_alloc(uid, count, path_id, scalar_defs, var_version, out_block):
-    scale, base = _peel_pos_const_scale(count, scalar_defs, var_version)
-    key = (path_id, _expr_key(base, scalar_defs, var_version))
+    key = (path_id, _expr_key(count, scalar_defs, var_version))
     if key in slot_by_key:
       slot_idx = slot_by_key[key]
     else:
@@ -250,9 +219,9 @@ def _build_prepass(m, owner, allocs, static_sizes, uniform_sizes, private, info)
       slot_var = ir.Var("workspace_lane_size", ops.I)
       slots.append(slot_var)
       slot_by_key[key] = slot_idx
-      val = base if base.type is ops.I else ops.cast(base, ops.I)
+      val = count if count.type is ops.I else ops.cast(count, ops.I)
       out_block.append(ir.Assign(slot_var, ops.imax(slot_var, val)))
-    alloc_slot[uid] = (slot_idx, scale)
+    alloc_slot[uid] = slot_idx
 
   def walk_shadow(block, pure_vars, scalar_defs, var_version, path_id, had_dropped_check):
     out = []
@@ -357,10 +326,7 @@ def _build_prepass(m, owner, allocs, static_sizes, uniform_sizes, private, info)
     max_vars.append(res)
 
   pre_reduce = ir.IndexReduce((m.shape[0],), (pre_idx,), pre_body, folds, pre_scope, owner, parallel=True, loc=m.loc)
-  runtime_sizes = {}
-  for uid, (slot_idx, scale) in alloc_slot.items():
-    mv = max_vars[slot_idx]
-    runtime_sizes[uid] = mv if scale == 1 else ops.imul(ir.Const(scale, ops.I), mv)
+  runtime_sizes = {uid: max_vars[slot_idx] for uid, slot_idx in alloc_slot.items()}
   return pre_reduce, runtime_sizes
 
 
