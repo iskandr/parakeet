@@ -644,7 +644,7 @@ def _analyze_body_footprint(
       else:
         env.pop(s.var.uid, None)
         if isinstance(s.value, ir.RtCall) and s.value.name == "num_chunks" and s.value.args:
-          tot = _eval_int_expr(s.value.args[0], env)
+          tot = _eval_alloc_count_upper_bound(s.value.args[0], env, c_upper)
           if tot is not None:
             ub = _num_chunks_upper_bound(tot, max_device_chunks)
             if ub == 0:
@@ -656,7 +656,7 @@ def _analyze_body_footprint(
             c_upper.pop(s.var.uid, None)
         else:
           ub_val = _eval_alloc_count_upper_bound(s.value, env, c_upper)
-          if ub_val is not None:
+          if ub_val is not None and ub_val >= 0:
             c_upper[s.var.uid] = ub_val
           else:
             c_upper.pop(s.var.uid, None)
@@ -1469,18 +1469,27 @@ def _expr_uses_tainted_value(e: ir.Expr, tainted: set[int]) -> bool:
   return False
 
 
-def _uses_axis_extent_or_coord_as_value(fn: ir.Function, slice_mask: list[bool], axis: int = 0) -> bool:
+def _normalize_slice_axes(slice_spec: list[bool] | list[int | None], axis: int = 0) -> list[int | None]:
+  """Convert either a legacy ``list[bool]`` mask (+ shared ``axis``) or per-arg ``list[int | None]``."""
+  return [(axis if v else None) if isinstance(v, bool) else v for v in slice_spec]
+
+
+def _uses_axis_extent_or_coord_as_value(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> bool:
   """True if the sliced axis extent ``N`` or axis coordinate flows into any data value or branch.
 
   Prevents chunked streaming from silently altering functions like ``x + x.shape[axis]``,
   ``x.mean(axis=axis)``, or ``x + np.arange(x.shape[axis])`` that depend on full ``N`` or global index.
   """
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
   tainted: set[int] = set()
   n_uids: set[int] = set()
   for idx, p in enumerate(fn.params):
-    if idx < len(slice_mask) and slice_mask[idx] and isinstance(p, ir.ArrayParam) and len(p.shape) > axis:
-      tainted.add(p.shape[axis].uid)
-      n_uids.add(p.shape[axis].uid)
+    ax = slice_axes[idx] if idx < len(slice_axes) else None
+    if ax is not None and isinstance(p, ir.ArrayParam) and len(p.shape) > ax:
+      tainted.add(p.shape[ax].uid)
+      n_uids.add(p.shape[ax].uid)
   if not tainted:
     return False
 
@@ -1509,19 +1518,22 @@ def _uses_axis_extent_or_coord_as_value(fn: ir.Function, slice_mask: list[bool],
       elif isinstance(s, ir.If):
         if not _is_nonempty_axis_guard(s.cond, n_uids) and _expr_uses_tainted_value(s.cond, cur_tainted):
           return True
-        if _scan_block(s.then, set(cur_tainted)) or _scan_block(s.orelse, set(cur_tainted)):
+        then_t = set(cur_tainted)
+        else_t = set(cur_tainted)
+        if _scan_block(s.then, then_t) or _scan_block(s.orelse, else_t):
           return True
+        cur_tainted |= then_t | else_t
       elif isinstance(s, ir.IndexMap):
         inner_tainted = set(cur_tainted)
         for d, v in zip(s.shape, s.index):
-          if isinstance(d, ir.Var) and d.uid in n_uids:
+          if _expr_uses_tainted_value(d, cur_tainted):
             inner_tainted.add(v.uid)
         if _scan_block(s.body, inner_tainted):
           return True
       elif isinstance(s, ir.IndexReduce):
         inner_tainted = set(cur_tainted)
         for d, v in zip(s.shape, s.index):
-          if isinstance(d, ir.Var) and d.uid in n_uids:
+          if _expr_uses_tainted_value(d, cur_tainted):
             inner_tainted.add(v.uid)
         if _scan_block(s.pre, inner_tainted):
           return True
@@ -1541,7 +1553,7 @@ def _uses_axis_extent_or_coord_as_value(fn: ir.Function, slice_mask: list[bool],
                 return True
       elif isinstance(s, ir.IndexScan):
         inner_tainted = set(cur_tainted)
-        if isinstance(s.n, ir.Var) and s.n.uid in n_uids:
+        if _expr_uses_tainted_value(s.n, cur_tainted):
           inner_tainted.add(s.index.uid)
         if _scan_block(s.body, inner_tainted):
           return True
@@ -1552,37 +1564,67 @@ def _uses_axis_extent_or_coord_as_value(fn: ir.Function, slice_mask: list[bool],
         if _scan_block(f.combine, inner_tainted) or _scan_block(s.emit, inner_tainted):
           return True
       elif isinstance(s, ir.IndexScatter):
-        if _scan_block(s.body, set(cur_tainted)):
+        if _expr_uses_tainted_value(s.dest_size, cur_tainted):
           return True
-        if s.where is not None and _expr_uses_tainted_value(s.where, cur_tainted):
+        inner_tainted = set(cur_tainted)
+        for d, v in zip(s.shape, s.index):
+          if _expr_uses_tainted_value(d, cur_tainted):
+            inner_tainted.add(v.uid)
+        if _scan_block(s.body, inner_tainted):
+          return True
+        if s.where is not None and _expr_uses_tainted_value(s.where, inner_tainted):
+          return True
+        if _expr_uses_tainted_value(s.target, inner_tainted):
           return True
         for u in s.updates:
-          if _expr_uses_tainted_value(u.value, cur_tainted):
+          if _expr_uses_tainted_value(u.value, inner_tainted):
             return True
       elif isinstance(s, ir.IndexFilter):
-        if _scan_block(s.body, set(cur_tainted)) or _expr_uses_tainted_value(s.keep, cur_tainted):
+        inner_tainted = set(cur_tainted)
+        if _expr_uses_tainted_value(s.n, cur_tainted):
+          inner_tainted.add(s.index.uid)
+        if _scan_block(s.body, inner_tainted) or _expr_uses_tainted_value(s.keep, inner_tainted):
           return True
       elif isinstance(s, ir.IndexExpand):
-        if _scan_block(s.count_body, set(cur_tainted)) or _expr_uses_tainted_value(s.count, cur_tainted):
+        inner_tainted = set(cur_tainted)
+        if _expr_uses_tainted_value(s.n, cur_tainted):
+          inner_tainted.add(s.index.uid)
+        if _scan_block(s.count_body, inner_tainted) or _expr_uses_tainted_value(s.count, inner_tainted):
           return True
-        if _scan_block(s.emit_body, set(cur_tainted)):
+        if _scan_block(s.emit_body, inner_tainted):
           return True
         for _, val in s.values:
-          if _expr_uses_tainted_value(val, cur_tainted):
+          if _expr_uses_tainted_value(val, inner_tainted):
             return True
       elif isinstance(s, ir.ForRange):
-        inner_tainted = set(cur_tainted)
+        loop_t = set(cur_tainted)
         if (
           _expr_uses_tainted_value(s.start, cur_tainted)
           or _expr_uses_tainted_value(s.stop, cur_tainted)
           or _expr_uses_tainted_value(s.step, cur_tainted)
         ):
-          inner_tainted.add(s.var.uid)
-        if _scan_block(s.body, inner_tainted):
-          return True
+          loop_t.add(s.var.uid)
+          for st in ir.walk_stmts(s.body):
+            for v in ir.stmt_defs(st):
+              loop_t.add(v.uid)
+        while True:
+          before = len(loop_t)
+          if _scan_block(s.body, loop_t):
+            return True
+          if len(loop_t) == before:
+            break
+        cur_tainted |= loop_t - {s.var.uid}
       elif isinstance(s, ir.While):
-        if _scan_block(s.body, set(cur_tainted)):
-          return True
+        loop_t = set(cur_tainted)
+        while True:
+          before = len(loop_t)
+          if _expr_uses_tainted_value(s.cond, loop_t):
+            return True
+          if _scan_block(s.body, loop_t):
+            return True
+          if len(loop_t) == before:
+            break
+        cur_tainted |= loop_t
       elif isinstance(s, ir.IndexTile):
         if s.stages:
           return True
@@ -1705,6 +1747,98 @@ def _shape_axis_stride_factors(
   return tuple(sorted(factors))
 
 
+def _normalize_mul_factors(factors: tuple[tuple, ...]) -> tuple[tuple, ...]:
+  """Fold integer constant factors so e.g. ``(3, 4)`` and ``(12,)`` compare equal."""
+  const_prod = 1
+  non_const: list[tuple] = []
+  for f in factors:
+    if len(f) == 2 and f[0] == "i":
+      const_prod *= f[1]
+    else:
+      non_const.append(f)
+  if const_prod == 0:
+    return (("i", 0),)
+  if const_prod != 1:
+    non_const.append(("i", const_prod))
+  return tuple(sorted(non_const))
+
+
+def _is_c_contiguous_strides(
+  shape: tuple[ir.Expr, ...],
+  strides: tuple[ir.Expr, ...],
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  if len(strides) != len(shape):
+    return False
+  for k in range(len(shape)):
+    actual = _normalize_mul_factors(_mul_factors(_resolve_scalar_expr(strides[k], scalar_defs)))
+    expected = _normalize_mul_factors(_shape_axis_stride_factors(shape, k, scalar_defs))
+    if actual != expected:
+      return False
+  return True
+
+
+def _is_full_c_contiguous_result(
+  r: ir.ArrayResult,
+  scalar_defs: dict[int, ir.Expr],
+  *,
+  expected_shape: tuple[ir.Expr, ...] | None = None,
+) -> bool:
+  """Return True iff ``r`` has zero offset, standard positive C-contiguous
+  strides matching ``r.shape``, and (when given) exact ``expected_shape``."""
+  if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != ("i", 0):
+    return False
+  if expected_shape is not None:
+    if len(r.shape) != len(expected_shape):
+      return False
+    for a, b in zip(r.shape, expected_shape, strict=True):
+      if _expr_key(_resolve_scalar_expr(a, scalar_defs)) != _expr_key(_resolve_scalar_expr(b, scalar_defs)):
+        return False
+  return _is_c_contiguous_strides(r.shape, r.strides, scalar_defs)
+
+
+def _is_full_contiguous_or_fortran_result(
+  r: ir.ArrayResult,
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  """Return True iff ``r`` has zero offset and exact C-contiguous or
+  Fortran-contiguous (e.g. transposed 2D VJP gradient) positive strides."""
+  if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != ("i", 0):
+    return False
+  if len(r.strides) != len(r.shape):
+    return False
+  if _is_c_contiguous_strides(r.shape, r.strides, scalar_defs):
+    return True
+  return len(r.shape) >= 2 and _is_c_contiguous_strides(r.shape[::-1], r.strides[::-1], scalar_defs)
+
+
+def _is_exact_param_view_result(
+  r: ir.ArrayResult,
+  param: ir.ArrayParam,
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  """Return True iff ``r`` is the exact full, identity-layout view of ``param``."""
+  if not (isinstance(r.buf, ir.Var) and r.buf.uid == param.buf.uid):
+    return False
+  if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != _expr_key(
+    _resolve_scalar_expr(param.offset, scalar_defs)
+  ):
+    return False
+  if len(r.shape) != len(param.shape) or len(r.strides) != len(param.shape):
+    return False
+  for a, b in zip(r.shape, param.shape, strict=True):
+    if _expr_key(_resolve_scalar_expr(a, scalar_defs)) != _expr_key(_resolve_scalar_expr(b, scalar_defs)):
+      return False
+  if param.strides is not None:
+    if len(r.strides) != len(param.strides):
+      return False
+    for a, b in zip(r.strides, param.strides, strict=True):
+      if _expr_key(_resolve_scalar_expr(a, scalar_defs)) != _expr_key(_resolve_scalar_expr(b, scalar_defs)):
+        return False
+    return True
+  return _is_c_contiguous_strides(r.shape, r.strides, scalar_defs)
+
+
 def _collect_single_def_scalars(stmts: list[ir.Stmt]) -> dict[int, ir.Expr]:
   counts: dict[int, int] = {}
   defs: dict[int, ir.Expr] = {}
@@ -1796,8 +1930,28 @@ def _is_exact_axis_index(
     if info.axis == 0:
       if _expr_mentions_any(t, nax_uids):
         return False
-      if info.axis_stride_factors and _multiset_contains(tfac, info.axis_stride_factors):
-        return False
+      if not info.axis_stride_factors:
+        # Unit-stride axis 0 (e.g. Fortran/transposed 2D array): only allow non-shift
+        # outer-index terms, never constants or scalar shifts like `i + k`.
+        if not (outer_idx_uids and _expr_mentions_any(t, outer_idx_uids)):
+          return False
+      if info.axis_stride_factors:
+        if _multiset_contains(tfac, info.axis_stride_factors):
+          return False
+        # When axis_stride is a positive integer constant K (e.g. shape (N, K)), reject
+        # constant offsets outside [0, K - 1] (such as folded `2 * K = 8` or `-K`).
+        st_t = _strip_int_cast(t)
+        if (
+          len(info.axis_stride_factors) == 1
+          and len(info.axis_stride_factors[0]) == 2
+          and info.axis_stride_factors[0][0] == "i"
+          and isinstance(st_t, ir.Const)
+          and isinstance(st_t.value, (int, np.integer))
+          and not isinstance(st_t.value, bool)
+        ):
+          k_stride = int(info.axis_stride_factors[0][1])
+          if int(st_t.value) < 0 or int(st_t.value) >= k_stride:
+            return False
     else:
       # Check if `t` is an exact outer-axis stride term `outer_idx * outer_stride_factors[r]`
       is_outer_stride = False
@@ -1813,44 +1967,48 @@ def _is_exact_axis_index(
               break
       if is_outer_stride:
         continue
+      if not info.axis_stride_factors:
+        return False
       if _expr_mentions_any(t, nax_uids):
         return False
-      if info.axis_stride_factors and _multiset_contains(tfac, info.axis_stride_factors):
+      if _multiset_contains(tfac, info.axis_stride_factors):
         return False
   return True
 
 
 def _init_axis_context(
-  fn: ir.Function, slice_mask: list[bool], axis: int = 0
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> tuple[dict[int, _AlignedBufInfo], set[int], dict[int, ir.Expr]]:
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
   scalar_defs = _collect_single_def_scalars(fn.body)
   aligned: dict[int, _AlignedBufInfo] = {}
   nax_uids: set[int] = set()
   for idx, p in enumerate(fn.params):
-    if idx < len(slice_mask) and slice_mask[idx] and isinstance(p, ir.ArrayParam) and len(p.shape) > axis:
+    ax = slice_axes[idx] if idx < len(slice_axes) else None
+    if ax is not None and isinstance(p, ir.ArrayParam) and len(p.shape) > ax:
       if p.strides is None:
-        stride_factors = _shape_axis_stride_factors(p.shape, axis, scalar_defs)
-        outer_strides = tuple(_shape_axis_stride_factors(p.shape, r, scalar_defs) for r in range(axis))
+        stride_factors = _shape_axis_stride_factors(p.shape, ax, scalar_defs)
+        outer_strides = tuple(_shape_axis_stride_factors(p.shape, r, scalar_defs) for r in range(ax))
       elif p.stride_axes is not None and len(p.stride_axes) == len(p.strides):
         by_ax = dict(zip(p.stride_axes, p.strides))
-        sax = by_ax.get(axis)
+        sax = by_ax.get(ax)
         stride_factors = () if sax is None else _mul_factors(_resolve_scalar_expr(sax, scalar_defs))
         outer_strides = tuple(
-          () if by_ax.get(r) is None else _mul_factors(_resolve_scalar_expr(by_ax[r], scalar_defs)) for r in range(axis)
+          () if by_ax.get(r) is None else _mul_factors(_resolve_scalar_expr(by_ax[r], scalar_defs)) for r in range(ax)
         )
-      elif len(p.strides) > axis:
-        stride_factors = _mul_factors(_resolve_scalar_expr(p.strides[axis], scalar_defs))
-        outer_strides = tuple(_mul_factors(_resolve_scalar_expr(p.strides[r], scalar_defs)) for r in range(axis))
+      elif len(p.strides) > ax:
+        stride_factors = _mul_factors(_resolve_scalar_expr(p.strides[ax], scalar_defs))
+        outer_strides = tuple(_mul_factors(_resolve_scalar_expr(p.strides[r], scalar_defs)) for r in range(ax))
       else:
         continue
       aligned[p.buf.uid] = _AlignedBufInfo(
         rank=len(p.shape),
-        axis=axis,
+        axis=ax,
         base_offset_uid=p.offset.uid,
         axis_stride_factors=stride_factors,
         outer_stride_factors=outer_strides,
       )
-      nax_uids.add(p.shape[axis].uid)
+      nax_uids.add(p.shape[ax].uid)
   return aligned, nax_uids, scalar_defs
 
 
@@ -1863,6 +2021,11 @@ def _stmt_touches_aligned(s: ir.Stmt, aligned: dict[int, _AlignedBufInfo]) -> bo
         if isinstance(x, ir.Var) and x.uid in aligned:
           return True
   return False
+
+
+def _is_aligned_buf_alias_assign(s: ir.Assign, aligned: dict[int, _AlignedBufInfo]) -> bool:
+  """True iff ``s`` is a pure ``BufType`` variable alias of a buffer in ``aligned``."""
+  return isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in aligned
 
 
 def _check_axis_map_stmt(
@@ -1921,6 +2084,8 @@ def _check_axis_map_stmt(
       ),
     ):
       return False
+    if isinstance(sub, ir.IndexReduce) and any(_expr_mentions_any(d, nax_uids) for d in sub.shape):
+      return False
     for e in ir.stmt_exprs(sub):
       for x in ir.walk_expr(e):
         if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
@@ -1935,41 +2100,71 @@ def _check_axis_map_stmt(
   return True
 
 
-def _is_axis0_row_independent(fn: ir.Function, slice_mask: list[bool]) -> bool:
-  """Sound static check: output row ``i`` depends exclusively on sliced inputs' row ``i``."""
-  aligned, n0_uids, scalar_defs = _init_axis_context(fn, slice_mask, axis=0)
+def _find_independent_output_axis(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> int | None:
+  """Sound static check: every output is strictly independent along a unique output axis ``out_ax``
+  whose extent matches the sliced input axis ``nax_uids``. Returns ``out_ax`` or ``None``."""
+  aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_spec, axis=axis)
   if not aligned:
-    return False
+    return None
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
-        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
           aligned[s.var.uid] = aligned[s.value.uid]
-        elif s.value.uid in n0_uids:
-          n0_uids.add(s.var.uid)
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var) and s.value.uid in nax_uids:
+          nax_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
     if not isinstance(s, ir.IndexMap):
-      return False
-    if not _check_axis_map_stmt(s, aligned, n0_uids, scalar_defs, axis=0):
-      return False
+      return None
+    if not _check_axis_map_stmt(s, aligned, nax_uids, scalar_defs, axis=axis, allow_any_axis=True):
+      return None
 
   if not fn.results:
-    return False
+    return None
+  param_by_buf: dict[int, ir.ArrayParam] = {p.buf.uid: p for p in fn.params if isinstance(p, ir.ArrayParam)}
+  out_ax: int | None = None
   for r in fn.results:
     if not isinstance(r, ir.ArrayResult):
-      return False
+      return None
     if not (isinstance(r.buf, ir.Var) and r.buf.uid in aligned):
-      return False
-    if not (r.shape and isinstance(r.shape[0], ir.Var) and r.shape[0].uid in n0_uids):
-      return False
-  return True
+      return None
+    p = param_by_buf.get(r.buf.uid)
+    if p is not None:
+      if not _is_exact_param_view_result(r, p, scalar_defs):
+        return None
+    elif not _is_full_c_contiguous_result(r, scalar_defs):
+      return None
+    matches = [k for k, d in enumerate(r.shape) if isinstance(d, ir.Var) and d.uid in nax_uids]
+    if len(matches) != 1:
+      return None
+    r_ax = matches[0]
+    if aligned[r.buf.uid].axis != r_ax:
+      return None
+    if out_ax is None:
+      out_ax = r_ax
+    elif out_ax != r_ax:
+      return None
+  return out_ax
+
+
+def _is_axis0_row_independent(fn: ir.Function, slice_spec: list[bool] | list[int | None]) -> bool:
+  """Sound static check: output row ``i`` depends exclusively on sliced inputs' row ``i``."""
+  return _find_independent_output_axis(fn, slice_spec, axis=0) == 0
 
 
 @dataclass(frozen=True)
 class _ReduceGroupPlan:
   result_indices: tuple[int, ...]
   merge_fn: Callable
+  weighted_mean: bool = False
 
 
 @dataclass(frozen=True)
@@ -1983,6 +2178,401 @@ class _ScanStreamPlan:
   merge_fn: Callable
   arity: int
   result_indices: tuple[int, ...]
+
+
+# Strict homogeneity degree lattice in sliced axis extent `N` for sound `(sum, count)` mean merging:
+#   _DEG_ZERO : literal numeric 0 / 0.0 (compatible with both degree 0 and degree -1)
+#   _DEG_0    : independent of `N` and global coordinate `i_ax`
+#   _DEG_POS1 : positive linear multiple `c * N` (e.g. `N`, `float(N)`, `N * D`)
+#   _DEG_NEG1 : strictly homogeneous `v / N` (linear in `1 / N`, e.g. `mean` or `grad(mean)`)
+#   _DEG_BAD  : nonlinear / non-homogeneous use of `N` or global coordinate `i_ax`
+_DEG_ZERO = "zero"
+_DEG_0 = 0
+_DEG_POS1 = 1
+_DEG_NEG1 = -1
+_DEG_BAD = None
+
+
+def _is_float_scalar_type(tp) -> bool:
+  strong = getattr(tp, "strong", tp)
+  return getattr(strong, "kind", "") == "f"
+
+
+def _is_lossless_add_cast(src_tp, dst_tp) -> bool:
+  """True iff ``cast(a) + cast(b) == cast(a + b)`` (identity or lossless widening;
+  rejects float->int, narrowing, and widening from narrow wrapping integer types)."""
+  s = getattr(src_tp, "strong", src_tp)
+  d = getattr(dst_tp, "strong", dst_tp)
+  if s == d:
+    return True
+  sk = getattr(s, "kind", "")
+  dk = getattr(d, "kind", "")
+  ss = int(getattr(s, "itemsize", 0))
+  ds = int(getattr(d, "itemsize", 0))
+  if sk == "f" and dk == "f":
+    return ds >= ss
+  if sk == "i" and ss >= 8 and dk == "f":
+    return True
+  return False
+
+
+def _merge_add_deg(d0: Any, d1: Any) -> Any:
+  if d0 is _DEG_BAD or d1 is _DEG_BAD:
+    return _DEG_BAD
+  if d0 == _DEG_ZERO:
+    return d1 if d1 in (_DEG_ZERO, _DEG_0, _DEG_NEG1) else _DEG_BAD
+  if d1 == _DEG_ZERO:
+    return d0 if d0 in (_DEG_ZERO, _DEG_0, _DEG_NEG1) else _DEG_BAD
+  if d0 == _DEG_0 and d1 == _DEG_0:
+    return _DEG_0
+  if d0 == _DEG_NEG1 and d1 == _DEG_NEG1:
+    return _DEG_NEG1
+  return _DEG_BAD
+
+
+def _merge_branch_deg(d0: Any, d1: Any) -> Any:
+  if d0 == d1:
+    return d0
+  return _merge_add_deg(d0, d1)
+
+
+def _merge_deg_maps(pre: dict[int, Any], d1: dict[int, Any], d2: dict[int, Any]) -> dict[int, Any]:
+  merged: dict[int, Any] = {}
+  for uid in pre.keys() | d1.keys() | d2.keys():
+    v1 = d1[uid] if uid in d1 else pre.get(uid, _DEG_BAD)
+    v2 = d2[uid] if uid in d2 else pre.get(uid, _DEG_BAD)
+    merged[uid] = _merge_branch_deg(v1, v2)
+  return merged
+
+
+def _eval_n_degree(
+  e: ir.Expr,
+  var_deg: dict[int, Any],
+  buf_deg: dict[int, Any],
+  nax_uids: set[int],
+  *,
+  aligned: dict[int, _AlignedBufInfo] | None = None,
+) -> Any:
+  """Evaluate strict homogeneity degree in ``N`` for ``e`` under ``(var_deg, buf_deg)``."""
+  if isinstance(e, ir.Const):
+    v = e.value
+    if not isinstance(v, (bool, np.bool_)) and isinstance(v, (int, float, np.integer, np.floating)):
+      if float(v) == 0.0:
+        return _DEG_ZERO
+    return _DEG_0
+  if isinstance(e, ir.Var):
+    if e.uid in nax_uids:
+      return _DEG_POS1
+    return var_deg.get(e.uid, _DEG_0)
+  if isinstance(e, ir.Load):
+    if not isinstance(e.buf, ir.Var):
+      return _DEG_BAD
+    buid = e.buf.uid
+    # Structural indexing into aligned buffers is verified by _is_exact_axis_index;
+    # non-aligned buffer indices must not depend on N or i_ax.
+    if aligned is None or buid not in aligned:
+      idx_d = _eval_n_degree(e.index, var_deg, buf_deg, nax_uids, aligned=aligned)
+      if idx_d not in (_DEG_ZERO, _DEG_0):
+        return _DEG_BAD
+    return buf_deg.get(buid, _DEG_0)
+  if isinstance(e, ir.Cast):
+    d = _eval_n_degree(e.arg, var_deg, buf_deg, nax_uids, aligned=aligned)
+    if d in (_DEG_ZERO, _DEG_0):
+      return d
+    if d == _DEG_POS1:
+      if _is_float_scalar_type(e.type):
+        return _DEG_POS1
+      strong = getattr(e.type, "strong", e.type)
+      if getattr(strong, "kind", "") in ("i", "u") and int(getattr(strong, "itemsize", 0)) >= 8:
+        return _DEG_POS1
+      return _DEG_BAD
+    if d == _DEG_NEG1:
+      return _DEG_NEG1 if _is_float_scalar_type(e.type) else _DEG_BAD
+    return _DEG_BAD
+  if isinstance(e, ir.Prim):
+    op = e.op
+    if (
+      op == "max"
+      and len(e.args) == 2
+      and (
+        (isinstance(e.args[0], ir.Var) and e.args[0].uid in nax_uids and _is_const_int(e.args[1], 0))
+        or (isinstance(e.args[1], ir.Var) and e.args[1].uid in nax_uids and _is_const_int(e.args[0], 0))
+      )
+    ):
+      return _DEG_POS1
+    args_d = [_eval_n_degree(a, var_deg, buf_deg, nax_uids, aligned=aligned) for a in e.args]
+    if any(d is _DEG_BAD for d in args_d):
+      return _DEG_BAD
+    if len(args_d) == 1:
+      d0 = args_d[0]
+      if d0 == _DEG_ZERO:
+        return _DEG_ZERO if op in ("neg", "pos", "abs") else _DEG_0
+      if d0 == _DEG_0:
+        return _DEG_0
+      if d0 == _DEG_NEG1 and op in ("neg", "pos"):
+        return _DEG_NEG1
+      return _DEG_BAD
+    if len(args_d) == 2:
+      d0, d1 = args_d
+      if op in ("add", "sub"):
+        return _merge_add_deg(d0, d1)
+      if op == "mul":
+        if d0 == _DEG_ZERO or d1 == _DEG_ZERO:
+          return _DEG_ZERO
+        if d0 == _DEG_0 and d1 == _DEG_0:
+          return _DEG_0
+        if (d0 == _DEG_0 and d1 == _DEG_POS1) or (d0 == _DEG_POS1 and d1 == _DEG_0):
+          return _DEG_POS1
+        if (d0 == _DEG_0 and d1 == _DEG_NEG1) or (d0 == _DEG_NEG1 and d1 == _DEG_0):
+          return _DEG_NEG1
+        return _DEG_BAD
+      if op == "div":
+        if not _is_float_scalar_type(e.type):
+          return _DEG_0 if (d0 in (_DEG_ZERO, _DEG_0) and d1 == _DEG_0) else _DEG_BAD
+        if d0 == _DEG_ZERO and d1 in (_DEG_0, _DEG_POS1):
+          return _DEG_ZERO
+        if d0 == _DEG_0 and d1 == _DEG_0:
+          return _DEG_0
+        if d0 == _DEG_0 and d1 == _DEG_POS1:
+          return _DEG_NEG1
+        if d0 == _DEG_NEG1 and d1 == _DEG_0:
+          return _DEG_NEG1
+        return _DEG_BAD
+      if d0 in (_DEG_ZERO, _DEG_0) and d1 in (_DEG_ZERO, _DEG_0):
+        return _DEG_0
+      return _DEG_BAD
+    if op == "select" and len(args_d) == 3:
+      dc, dt, df = args_d
+      if dc not in (_DEG_ZERO, _DEG_0):
+        return _DEG_BAD
+      return _merge_add_deg(dt, df)
+    return _DEG_BAD
+  if isinstance(e, ir.RtCall):
+    if not e.pure:
+      return _DEG_BAD
+    for a in e.args:
+      if _eval_n_degree(a, var_deg, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
+        return _DEG_BAD
+    return _DEG_0
+  return _DEG_BAD
+
+
+def _match_linear_scaled_reduce_expr(
+  e: ir.Expr,
+  red_uids: set[int],
+  pure_add_red_uids: set[int],
+  var_deg: dict[int, Any],
+  buf_deg: dict[int, Any],
+  nax_uids: set[int],
+  *,
+  forbidden_uids: set[int] | None = None,
+) -> tuple[int, bool] | None:
+  """Match ``e`` as either a direct (or identity-cast) reference to a reduced var ``r in red_uids``,
+  OR a linear scalar scaling (with only lossless widening casts) of a single ``pure_add`` reduced
+  var (optionally divided once by a degree ``+1`` expression like ``float(N)`` or multiplied once
+  by ``1 / float(N)``).
+
+  Returns ``(red_uid, divided_by_n)`` or ``None`` if nonlinear / lossy / invalid.
+  """
+  if isinstance(e, ir.Var) and e.uid in red_uids:
+    return e.uid, False
+  if (
+    isinstance(e, ir.Cast)
+    and isinstance(e.arg, ir.Var)
+    and e.arg.uid in red_uids
+    and getattr(e.type, "strong", e.type) == getattr(e.arg.type, "strong", e.arg.type)
+  ):
+    return e.arg.uid, False
+
+  bad_uids = red_uids if forbidden_uids is None else (red_uids | forbidden_uids)
+
+  def _walk_linear(cur: ir.Expr) -> tuple[int, bool] | None:
+    if isinstance(cur, ir.Var) and cur.uid in pure_add_red_uids:
+      return cur.uid, False
+    if isinstance(cur, ir.Cast):
+      if not _is_lossless_add_cast(cur.arg.type, cur.type):
+        return None
+      return _walk_linear(cur.arg)
+    if isinstance(cur, ir.Prim):
+      if len(cur.args) == 1 and cur.op in ("neg", "pos"):
+        return _walk_linear(cur.args[0])
+      if len(cur.args) == 2 and cur.op == "div":
+        if not _is_float_scalar_type(cur.type):
+          return None
+        lhs, rhs = cur.args
+        if _expr_mentions_any(rhs, bad_uids):
+          return None
+        hit = _walk_linear(lhs)
+        if hit is None:
+          return None
+        r_uid, div_n = hit
+        rd = _eval_n_degree(rhs, var_deg, buf_deg, nax_uids)
+        if rd == _DEG_0:
+          return r_uid, div_n
+        if rd == _DEG_POS1 and not div_n:
+          return r_uid, True
+        return None
+      if len(cur.args) == 2 and cur.op == "mul":
+        a0, a1 = cur.args
+        m0 = _expr_mentions_any(a0, bad_uids)
+        m1 = _expr_mentions_any(a1, bad_uids)
+        if m0 and m1:
+          return None
+        if not m0 and not m1:
+          return None
+        lin_arg, sc_arg = (a0, a1) if m0 else (a1, a0)
+        hit = _walk_linear(lin_arg)
+        if hit is None:
+          return None
+        r_uid, div_n = hit
+        sd = _eval_n_degree(sc_arg, var_deg, buf_deg, nax_uids)
+        if sd == _DEG_0:
+          return r_uid, div_n
+        if sd == _DEG_NEG1 and not div_n:
+          return r_uid, True
+        return None
+    return None
+
+  return _walk_linear(e)
+
+
+def _check_axis_map_degrees(
+  s: ir.IndexMap,
+  aligned: dict[int, _AlignedBufInfo],
+  nax_uids: set[int],
+  var_deg: dict[int, Any],
+  buf_deg: dict[int, Any],
+  *,
+  map_ax: int | None,
+) -> bool:
+  """Verify homogeneity degrees in ``N`` for an ``IndexMap`` and update ``buf_deg`` for written bufs."""
+  local_deg = dict(var_deg)
+  if map_ax is not None:
+    local_deg[s.index[map_ax].uid] = _DEG_BAD
+  written_deg: dict[int, Any] = {}
+
+  def _walk(stmts: list[ir.Stmt], cur_deg: dict[int, Any]) -> dict[int, Any] | None:
+    d_map = dict(cur_deg)
+    for st in stmts:
+      if isinstance(st, (ir.Comment, ir.Release, ir.ReleaseScope, ir.Check)):
+        continue
+      if isinstance(st, ir.Assign):
+        if isinstance(st.var.type, BufType):
+          return None
+        d_map[st.var.uid] = _eval_n_degree(st.value, d_map, buf_deg, nax_uids, aligned=aligned)
+      elif isinstance(st, ir.If):
+        if _eval_n_degree(st.cond, d_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
+          return None
+        td = _walk(st.then, d_map)
+        ed = _walk(st.orelse, d_map)
+        if td is None or ed is None:
+          return None
+        d_map = _merge_deg_maps(d_map, td, ed)
+      elif isinstance(st, ir.ForRange):
+        for bnd in (st.start, st.stop, st.step):
+          if _eval_n_degree(bnd, d_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
+            return None
+        pre_map = dict(d_map)
+        iv_uid = st.var.uid
+        body_in1 = dict(pre_map)
+        body_in1[iv_uid] = _DEG_0
+        after1 = _walk(st.body, body_in1)
+        if after1 is None:
+          return None
+        if iv_uid not in pre_map:
+          after1.pop(iv_uid, None)
+        joined1 = _merge_deg_maps(pre_map, pre_map, after1)
+        if joined1 == pre_map:
+          d_map = joined1
+        else:
+          body_in2 = dict(joined1)
+          body_in2[iv_uid] = _DEG_0
+          after2 = _walk(st.body, body_in2)
+          if after2 is None:
+            return None
+          if iv_uid not in pre_map:
+            after2.pop(iv_uid, None)
+          joined2 = _merge_deg_maps(pre_map, pre_map, after2)
+          if joined2 != joined1:
+            return None
+          d_map = joined2
+      elif isinstance(st, ir.IndexReduce):
+        if any(
+          _eval_n_degree(d, d_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0) for d in st.shape
+        ):
+          return None
+        rd_map = _walk(st.pre, d_map)
+        if rd_map is None:
+          return None
+        if st.where is not None:
+          if _eval_n_degree(st.where, rd_map, buf_deg, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
+            return None
+        rd_map = _walk(st.body, rd_map)
+        if rd_map is None:
+          return None
+        for f in st.folds:
+          vd = _eval_n_degree(f.value, rd_map, buf_deg, nax_uids, aligned=aligned)
+          if vd in (_DEG_ZERO, _DEG_0):
+            if f.init is not None and _eval_n_degree(f.init, d_map, buf_deg, nax_uids, aligned=aligned) not in (
+              _DEG_ZERO,
+              _DEG_0,
+            ):
+              return None
+            comb_map = dict(d_map)
+            comb_map[f.a.uid] = _DEG_0
+            comb_map[f.b.uid] = _DEG_0
+            for c in f.carries:
+              comb_map[c.a.uid] = _DEG_0
+              comb_map[c.b.uid] = _DEG_0
+            if f.combine:
+              comb_map = _walk(f.combine, comb_map)
+              if comb_map is None:
+                return None
+            if f.combined is not None and _eval_n_degree(
+              f.combined, comb_map, buf_deg, nax_uids, aligned=aligned
+            ) not in (_DEG_ZERO, _DEG_0):
+              return None
+            d_map[f.result.uid] = _DEG_0
+            for c in f.carries:
+              cd = _eval_n_degree(c.value, rd_map, buf_deg, nax_uids, aligned=aligned)
+              if cd not in (_DEG_ZERO, _DEG_0):
+                return None
+              if c.init is not None and _eval_n_degree(c.init, d_map, buf_deg, nax_uids, aligned=aligned) not in (
+                _DEG_ZERO,
+                _DEG_0,
+              ):
+                return None
+              if c.combined is not None and _eval_n_degree(
+                c.combined, comb_map, buf_deg, nax_uids, aligned=aligned
+              ) not in (_DEG_ZERO, _DEG_0):
+                return None
+              d_map[c.result.uid] = _DEG_0
+          elif vd == _DEG_NEG1 and f.op == "add" and not f.carries and not f.combine:
+            if not (_const_matches_identity(f.init, 0.0, "add") or _const_matches_identity(f.init, 0, "add")):
+              return None
+            d_map[f.result.uid] = _DEG_NEG1
+          else:
+            return None
+      elif isinstance(st, ir.Store):
+        if not isinstance(st.buf, ir.Var):
+          return None
+        vd = _eval_n_degree(st.value, d_map, buf_deg, nax_uids, aligned=aligned)
+        if vd not in (_DEG_ZERO, _DEG_0, _DEG_NEG1):
+          return None
+        prev = written_deg.get(st.buf.uid, _DEG_ZERO)
+        comb = _merge_add_deg(prev, vd)
+        if comb is _DEG_BAD:
+          return None
+        written_deg[st.buf.uid] = comb
+      else:
+        return None
+    return d_map
+
+  if _walk(s.body, local_deg) is None:
+    return False
+  for buid, wd in written_deg.items():
+    buf_deg[buid] = _DEG_0 if wd == _DEG_ZERO else wd
+  return True
 
 
 def _make_add_merge(elt_type) -> Callable:
@@ -2028,9 +2618,16 @@ def _verify_batch_loop_body(
   outer_assigned: set[int],
   forbidden_scalars: set[int],
   forbidden_bufs: set[int],
-) -> dict[int, Any] | None:
+  *,
+  track_n_degree: bool = False,
+  var_deg: dict[int, Any] | None = None,
+  buf_deg: dict[int, Any] | None = None,
+) -> dict[int, tuple[Any, bool]] | None:
   """Verify a batch ``ForRange(0, N, 1)`` accumulates purely additively into zeroed output buffer(s)
-  with zero cross-row dependencies or loop-carried scalar state."""
+  with zero cross-row dependencies or loop-carried scalar state.
+
+  Returns ``{buf_uid: (elt_type, is_weighted_mean)}`` or ``None``.
+  """
   iax_uid = loop.var.uid
   batch_assigned: set[int] = set()
   accum_bufs: dict[int, Any] = {}
@@ -2057,6 +2654,8 @@ def _verify_batch_loop_body(
     return None
 
   accum_uids = set(accum_bufs)
+  b_deg_map: dict[int, Any] = {} if buf_deg is None else buf_deg
+  accum_deg: dict[int, Any] = {buid: _DEG_ZERO for buid in accum_bufs}
 
   def _check_expr(e: ir.Expr, defined: set[int], inner_loops: set[int], iax_tainted: set[int]) -> bool:
     stack = [e]
@@ -2102,10 +2701,15 @@ def _verify_batch_loop_body(
     return True
 
   def _check_stmts(
-    stmts: list[ir.Stmt], defined: set[int], inner_loops: set[int], iax_tainted: set[int]
-  ) -> tuple[set[int], set[int]] | None:
+    stmts: list[ir.Stmt],
+    defined: set[int],
+    inner_loops: set[int],
+    iax_tainted: set[int],
+    cur_deg: dict[int, Any],
+  ) -> tuple[set[int], set[int], dict[int, Any]] | None:
     cur_def = set(defined)
     cur_taint = set(iax_tainted)
+    d_map = dict(cur_deg)
     for st in stmts:
       if isinstance(st, (ir.Comment, ir.ReleaseScope)):
         continue
@@ -2115,23 +2719,64 @@ def _verify_batch_loop_body(
         cur_def.add(st.var.uid)
         if _expr_mentions_any(st.value, cur_taint):
           cur_taint.add(st.var.uid)
+        if track_n_degree:
+          d_map[st.var.uid] = _eval_n_degree(st.value, d_map, b_deg_map, nax_uids, aligned=aligned)
       elif isinstance(st, ir.ForRange):
         for bnd in (st.start, st.stop, st.step):
           if _expr_mentions_any(bnd, cur_taint) or not _check_expr(bnd, cur_def, inner_loops, cur_taint):
             return None
-        inner_res = _check_stmts(st.body, cur_def | {st.var.uid}, inner_loops | {st.var.uid}, cur_taint)
+          if track_n_degree and _eval_n_degree(bnd, d_map, b_deg_map, nax_uids, aligned=aligned) not in (
+            _DEG_ZERO,
+            _DEG_0,
+          ):
+            return None
+        pre_map = dict(d_map)
+        iv_uid = st.var.uid
+        body_deg1 = dict(pre_map)
+        if track_n_degree:
+          body_deg1[iv_uid] = _DEG_0
+        inner_res = _check_stmts(st.body, cur_def | {iv_uid}, inner_loops | {iv_uid}, cur_taint, body_deg1)
         if inner_res is None:
           return None
         cur_taint |= inner_res[1]
+        if track_n_degree:
+          after1 = dict(inner_res[2])
+          if iv_uid not in pre_map:
+            after1.pop(iv_uid, None)
+          joined1 = _merge_deg_maps(pre_map, pre_map, after1)
+          if joined1 == pre_map:
+            d_map = joined1
+          else:
+            # Second pass reaches degree fixed point for inner accumulators (e.g. 0.0 -> -1)
+            body_deg2 = dict(joined1)
+            body_deg2[iv_uid] = _DEG_0
+            inner_res2 = _check_stmts(st.body, cur_def | {iv_uid}, inner_loops | {iv_uid}, cur_taint, body_deg2)
+            if inner_res2 is None:
+              return None
+            cur_taint |= inner_res2[1]
+            after2 = dict(inner_res2[2])
+            if iv_uid not in pre_map:
+              after2.pop(iv_uid, None)
+            joined2 = _merge_deg_maps(pre_map, pre_map, after2)
+            if joined2 != joined1:
+              return None
+            d_map = joined2
       elif isinstance(st, ir.If):
         if not _check_expr(st.cond, cur_def, inner_loops, cur_taint):
           return None
-        t_res = _check_stmts(st.then, cur_def, inner_loops, cur_taint)
-        e_res = _check_stmts(st.orelse, cur_def, inner_loops, cur_taint)
+        if track_n_degree and _eval_n_degree(st.cond, d_map, b_deg_map, nax_uids, aligned=aligned) not in (
+          _DEG_ZERO,
+          _DEG_0,
+        ):
+          return None
+        t_res = _check_stmts(st.then, cur_def, inner_loops, cur_taint, d_map)
+        e_res = _check_stmts(st.orelse, cur_def, inner_loops, cur_taint, d_map)
         if t_res is None or e_res is None:
           return None
         cur_def = t_res[0] & e_res[0]
         cur_taint = t_res[1] | e_res[1]
+        if track_n_degree:
+          d_map = _merge_deg_maps(d_map, t_res[2], e_res[2])
       elif isinstance(st, ir.Store):
         if not isinstance(st.buf, ir.Var) or st.buf.uid not in accum_uids:
           return None
@@ -2142,9 +2787,15 @@ def _verify_batch_loop_body(
           return None
         if not _check_expr(st.index, cur_def, inner_loops, cur_taint):
           return None
+        if track_n_degree and _eval_n_degree(st.index, d_map, b_deg_map, nax_uids, aligned=aligned) not in (
+          _DEG_ZERO,
+          _DEG_0,
+        ):
+          return None
         if st.atomic == "add":
           if not _check_expr(st.value, cur_def, inner_loops, cur_taint):
             return None
+          rhs = st.value
         elif st.atomic is None and isinstance(st.value, ir.Prim) and st.value.op == "add" and len(st.value.args) == 2:
           a0, a1 = st.value.args
           idx_key = _expr_key(res_idx)
@@ -2168,13 +2819,23 @@ def _verify_batch_loop_body(
             return None
         else:
           return None
+        if track_n_degree:
+          rd = _eval_n_degree(rhs, d_map, b_deg_map, nax_uids, aligned=aligned)
+          if rd not in (_DEG_ZERO, _DEG_0, _DEG_NEG1):
+            return None
+          comb = _merge_add_deg(accum_deg[st.buf.uid], rd)
+          if comb is _DEG_BAD:
+            return None
+          accum_deg[st.buf.uid] = comb
       else:
         return None
-    return cur_def, cur_taint
+    return cur_def, cur_taint, d_map
 
-  if _check_stmts(loop.body, {iax_uid}, set(), {iax_uid} | nax_uids) is None:
+  init_deg: dict[int, Any] = dict(var_deg) if var_deg is not None else {}
+  init_deg[iax_uid] = _DEG_BAD
+  if _check_stmts(loop.body, {iax_uid}, set(), {iax_uid} | nax_uids, init_deg) is None:
     return None
-  return accum_bufs
+  return {buid: (elt, accum_deg[buid] == _DEG_NEG1) for buid, elt in accum_bufs.items()}
 
 
 def _verify_batch_accum_tile(
@@ -2186,7 +2847,11 @@ def _verify_batch_accum_tile(
   outer_scalar_uids: set[int],
   forbidden_scalars: set[int],
   forbidden_bufs: set[int],
-) -> dict[int, Any] | None:
+  *,
+  track_n_degree: bool = False,
+  var_deg: dict[int, Any] | None = None,
+  buf_deg: dict[int, Any] | None = None,
+) -> dict[int, tuple[Any, bool]] | None:
   """Verify an ``IndexTile`` (or top-level ``ForRange``) accumulates purely additively over
   the sliced axis ``nax_uids`` into zeroed output buffer(s) (e.g. fused MLP VJP ``ep_dk``/``ep_dv``)."""
   local_defs = dict(scalar_defs)
@@ -2201,8 +2866,10 @@ def _verify_batch_accum_tile(
     outer_vars = set()
     root_stmts = [stmt]
 
-  accum_out: dict[int, Any] = {}
+  accum_out: dict[int, tuple[Any, bool]] = {}
   found_batch_loop = False
+  b_deg_map: dict[int, Any] = {} if buf_deg is None else buf_deg
+  outer_deg: dict[int, Any] = dict(var_deg) if var_deg is not None else {}
 
   def _walk_outer(stmts: list[ir.Stmt], outer_idx: set[int], outer_assigned: set[int]) -> bool:
     nonlocal found_batch_loop
@@ -2212,12 +2879,19 @@ def _verify_batch_accum_tile(
       if isinstance(s, ir.Assign):
         if isinstance(s.var.type, BufType):
           return False
-        if _expr_mentions_any(s.value, nax_uids | forbidden_scalars):
+        if _expr_mentions_any(s.value, forbidden_scalars):
+          return False
+        if not track_n_degree and _expr_mentions_any(s.value, nax_uids):
           return False
         for x in ir.walk_expr(s.value):
           if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
             if x.buf.uid in aligned or x.buf.uid in forbidden_bufs or x.buf.uid in zeroed_allocs:
               return False
+        if track_n_degree:
+          d = _eval_n_degree(s.value, outer_deg, b_deg_map, nax_uids, aligned=aligned)
+          if d not in (_DEG_ZERO, _DEG_0, _DEG_NEG1):
+            return False
+          outer_deg[s.var.uid] = d
         outer_assigned.add(s.var.uid)
         continue
       if isinstance(s, ir.ForRange):
@@ -2237,11 +2911,17 @@ def _verify_batch_accum_tile(
             outer_assigned,
             forbidden_scalars,
             forbidden_bufs,
+            track_n_degree=track_n_degree,
+            var_deg=outer_deg,
+            buf_deg=b_deg_map,
           )
           if res is None:
             return False
           found_batch_loop = True
-          accum_out.update(res)
+          for buid, (elt, is_w) in res.items():
+            if buid in accum_out and accum_out[buid][1] != is_w:
+              return False
+            accum_out[buid] = (elt, is_w)
           continue
         for bnd in (s.start, s.stop, s.step):
           if _expr_mentions_any(bnd, nax_uids | forbidden_scalars) or _expr_has_load(bnd):
@@ -2265,8 +2945,9 @@ def _try_propagate_linear_add_map(
   nax_uids: set[int],
   buf_out_map: dict[int, tuple[int, int]],
   pure_add_groups: set[int],
+  weighted_groups: set[int],
   scalar_out_map: dict[int, tuple[int, int]],
-) -> list[tuple[int, Any]] | None:
+) -> list[tuple[int, Any, bool]] | None:
   """Recognize a pure linear copy or unscaled sum-reduction of a single additive reduced buffer
   (e.g. ``for i: arr[i] = sum(dep_ext[i, k] for k in range(1))`` emitted by bias-grad unbroadcast)."""
   if s.ordered or any(_expr_mentions_any(d, nax_uids) for d in s.shape):
@@ -2302,7 +2983,7 @@ def _try_propagate_linear_add_map(
     gid, _ = buf_out_map[val.buf.uid]
     if gid not in pure_add_groups:
       return None
-    return [(dst_var.uid, dst_var.type.elt)]
+    return [(dst_var.uid, dst_var.type.elt, gid in weighted_groups)]
 
   if len(reds) != 1:
     return None
@@ -2336,7 +3017,7 @@ def _try_propagate_linear_add_map(
   st_val = stores[0].value
   if not (isinstance(st_val, ir.Var) and st_val.uid == fold.result.uid):
     return None
-  return [(dst_var.uid, dst_var.type.elt)]
+  return [(dst_var.uid, dst_var.type.elt, gid in weighted_groups)]
 
 
 def _verify_reduce_stmt_general(
@@ -2346,10 +3027,13 @@ def _verify_reduce_stmt_general(
   scalar_defs: dict[int, ir.Expr],
   *,
   outer_idx_uids: set[int] = frozenset(),
-) -> list[tuple[list[ir.Var], Callable, bool]] | None:
+  track_n_degree: bool = False,
+  var_deg: dict[int, Any] | None = None,
+  buf_deg: dict[int, Any] | None = None,
+) -> list[tuple[list[ir.Var], Callable, bool, bool]] | None:
   """Verify ``red`` is a sound unmasked, exact-identity associative reduction along ``nax_uids``.
 
-  Returns ``[(result_vars_for_fold, merge_fn, is_pure_add), ...]`` or ``None``.
+  Returns ``[(result_vars_for_fold, merge_fn, is_pure_add, is_weighted_mean), ...]`` or ``None``.
   """
   if red.where is not None or red.pre or not red.folds or not red.shape:
     return None
@@ -2388,7 +3072,19 @@ def _verify_reduce_stmt_general(
           ):
             return None
 
-  out_groups: list[tuple[list[ir.Var], Callable, bool]] = []
+  local_deg: dict[int, Any] = dict(var_deg) if var_deg is not None else {}
+  b_deg_map: dict[int, Any] = {} if buf_deg is None else buf_deg
+  if track_n_degree:
+    local_deg[iax_uid] = _DEG_BAD
+    for sub in red.body:
+      if isinstance(sub, (ir.Comment, ir.Release, ir.ReleaseScope, ir.Check)):
+        continue
+      if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, BufType):
+        local_deg[sub.var.uid] = _eval_n_degree(sub.value, local_deg, b_deg_map, nax_uids, aligned=aligned)
+      else:
+        return None
+
+  out_groups: list[tuple[list[ir.Var], Callable, bool, bool]] = []
   for fold in red.folds:
     for e in (fold.value, *(c.value for c in fold.carries)):
       for x in ir.walk_expr(e):
@@ -2405,25 +3101,46 @@ def _verify_reduce_stmt_general(
       return None
     res_vars = [fold.result, *(c.result for c in fold.carries)]
     is_pure_add = arity == 1 and fold.op == "add" and not fold.combine
-    out_groups.append((res_vars, merge_fn, is_pure_add))
+    is_weighted = False
+    if track_n_degree:
+      vd = _eval_n_degree(fold.value, local_deg, b_deg_map, nax_uids, aligned=aligned)
+      if vd in (_DEG_ZERO, _DEG_0):
+        for c in fold.carries:
+          if _eval_n_degree(c.value, local_deg, b_deg_map, nax_uids, aligned=aligned) not in (_DEG_ZERO, _DEG_0):
+            return None
+      elif vd == _DEG_NEG1 and is_pure_add:
+        is_weighted = True
+      else:
+        return None
+    out_groups.append((res_vars, merge_fn, is_pure_add, is_weighted))
   return out_groups
 
 
-def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: int = 0) -> _ReduceStreamPlan | None:
+def _analyze_streamable_reduce(
+  fn: ir.Function,
+  slice_spec: list[bool] | list[int | None],
+  axis: int = 0,
+  *,
+  track_n_degree: bool = False,
+) -> _ReduceStreamPlan | None:
   """Verify ``fn`` is strictly independent along ``axis`` upstream of 1+ associative
   reductions or zeroed batch accumulations (scalar or coupled ``Fold``+``Carry``,
   ``IndexMap(IndexReduce)``, fused ``IndexTile`` VJP accumulations like ``ep_dk``/``ep_dv``,
-  single or multi-output tuple, axis 0 or non-0 axis like vocab ``V``)."""
-  aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_mask, axis=axis)
+  ``mean`` / ``par.grad(mean)`` weighted-mean reductions, single or multi-output tuple,
+  axis 0, non-0 axis like vocab ``V``, or cross-axis K-contractions)."""
+  aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_spec, axis=axis)
   if not aligned or not fn.results:
     return None
 
   # Track registered reduction outputs: var_or_buf_uid -> (group_id, field_idx)
-  groups_meta: list[tuple[Callable, int]] = []  # (merge_fn, arity)
+  groups_meta: list[tuple[Callable, int, tuple[Any, ...]]] = []  # (merge_fn, arity, elt_types)
   pure_add_groups: set[int] = set()
+  weighted_groups: set[int] = set()
   scalar_out_map: dict[int, tuple[int, int]] = {}
   buf_out_map: dict[int, tuple[int, int]] = {}
   zeroed_allocs: dict[int, Any] = {}
+  var_deg: dict[int, Any] = {}
+  buf_deg: dict[int, Any] = {}
   outer_scalar_uids: set[int] = set()
   for p in fn.params:
     if isinstance(p, ir.ArrayParam):
@@ -2436,51 +3153,113 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
   has_reduction = False
 
   def _register_groups(
-    groups: list[tuple[list[ir.Var], Callable, bool]], *, store_map: dict[int, int] | None = None
+    groups: list[tuple[list[ir.Var], Callable, bool, bool]],
+    *,
+    store_map: dict[int, tuple[int, bool]] | None = None,
   ) -> None:
     nonlocal has_reduction
     has_reduction = True
-    for rvars, mfn, is_add in groups:
+    for rvars, mfn, is_add, is_w in groups:
       gid = len(groups_meta)
-      groups_meta.append((mfn, len(rvars)))
+      extra_w = False
+      if store_map is not None:
+        for rv in rvars:
+          if rv.uid in store_map and store_map[rv.uid][1]:
+            extra_w = True
+      groups_meta.append((mfn, len(rvars), tuple(rv.type for rv in rvars)))
       if is_add:
         pure_add_groups.add(gid)
+      if is_w or extra_w:
+        weighted_groups.add(gid)
       for fi, rv in enumerate(rvars):
         if store_map is not None and rv.uid in store_map:
-          buid = store_map[rv.uid]
+          buid = store_map[rv.uid][0]
           buf_out_map[buid] = (gid, fi)
           zeroed_allocs.pop(buid, None)
         else:
           scalar_out_map[rv.uid] = (gid, fi)
 
-  def _register_add_buf(buid: int, elt_type) -> None:
+  def _register_add_buf(buid: int, elt_type, *, weighted: bool = False) -> None:
     nonlocal has_reduction
     has_reduction = True
     gid = len(groups_meta)
-    groups_meta.append((_make_add_merge(elt_type), 1))
+    groups_meta.append((_make_add_merge(elt_type), 1, (elt_type,)))
     pure_add_groups.add(gid)
+    if weighted:
+      weighted_groups.add(gid)
     buf_out_map[buid] = (gid, 0)
     zeroed_allocs.pop(buid, None)
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Alloc) and s.zero and not s.stack:
-        zeroed_allocs[s.var.uid] = s.var.type.elt
+      if isinstance(s, ir.Alloc):
+        if _stmt_touches_aligned(s, aligned) or _stmt_reads_reduced(s, set(), set(buf_out_map)):
+          return None
+        if s.zero and not s.stack:
+          zeroed_allocs[s.var.uid] = s.var.type.elt
+      elif isinstance(s, ir.Check):
+        if _stmt_touches_aligned(s, aligned) or _stmt_reads_reduced(s, set(), set(buf_out_map)):
+          return None
       elif isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+          if s.value.uid in buf_deg:
+            buf_deg[s.var.uid] = buf_deg[s.value.uid]
+          continue
+        if _stmt_touches_aligned(s, aligned) or _stmt_reads_reduced(s, set(), set(buf_out_map)):
+          return None
         if not isinstance(s.var.type, BufType):
           outer_scalar_uids.add(s.var.uid)
         if scalar_out_map and _expr_mentions_any(s.value, set(scalar_out_map)):
-          # Allow pure alias/cast propagation; reject post-reduction arithmetic
-          v_src = s.value.arg if isinstance(s.value, ir.Cast) else s.value
-          if isinstance(v_src, ir.Var) and v_src.uid in scalar_out_map:
-            scalar_out_map[s.var.uid] = scalar_out_map[v_src.uid]
-          else:
+          pure_add_uids = {uid for uid, (g, _) in scalar_out_map.items() if g in pure_add_groups}
+          hit = _match_linear_scaled_reduce_expr(
+            s.value, set(scalar_out_map), pure_add_uids, var_deg, buf_deg, nax_uids
+          )
+          if hit is None:
             return None
+          src_uid, div_n = hit
+          src_gid, src_fi = scalar_out_map[src_uid]
+          src_mfn, src_arity, src_elts = groups_meta[src_gid]
+          src_elt = src_elts[src_fi]
+          same_dtype = getattr(s.var.type, "strong", s.var.type) == getattr(src_elt, "strong", src_elt)
+          if div_n:
+            if src_gid not in pure_add_groups or src_gid in weighted_groups:
+              return None
+            if not same_dtype and not _is_lossless_add_cast(src_elt, s.var.type):
+              return None
+            new_gid = len(groups_meta)
+            groups_meta.append((_make_add_merge(s.var.type), 1, (s.var.type,)))
+            pure_add_groups.add(new_gid)
+            weighted_groups.add(new_gid)
+            scalar_out_map[s.var.uid] = (new_gid, 0)
+            var_deg[s.var.uid] = _DEG_NEG1
+          elif src_arity == 1:
+            if not same_dtype:
+              if src_gid not in pure_add_groups or not _is_lossless_add_cast(src_elt, s.var.type):
+                return None
+              new_mfn = _make_add_merge(s.var.type)
+            else:
+              new_mfn = src_mfn
+            new_gid = len(groups_meta)
+            groups_meta.append((new_mfn, 1, (s.var.type,)))
+            if src_gid in pure_add_groups:
+              pure_add_groups.add(new_gid)
+            if src_gid in weighted_groups:
+              weighted_groups.add(new_gid)
+              var_deg[s.var.uid] = _DEG_NEG1
+            scalar_out_map[s.var.uid] = (new_gid, 0)
+          else:
+            if not same_dtype:
+              return None
+            scalar_out_map[s.var.uid] = (src_gid, src_fi)
+            if src_gid in weighted_groups:
+              var_deg[s.var.uid] = _DEG_NEG1
         elif isinstance(s.value, ir.Var):
-          if isinstance(s.var.type, BufType) and s.value.uid in aligned:
-            aligned[s.var.uid] = aligned[s.value.uid]
-          elif s.value.uid in nax_uids:
+          if s.value.uid in nax_uids:
             nax_uids.add(s.var.uid)
+          elif track_n_degree and not isinstance(s.var.type, BufType):
+            var_deg[s.var.uid] = _eval_n_degree(s.value, var_deg, buf_deg, nax_uids, aligned=aligned)
         elif (
           isinstance(s.value, ir.Prim)
           and s.value.op == "max"
@@ -2489,18 +3268,18 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
             (
               isinstance(s.value.args[0], ir.Var)
               and s.value.args[0].uid in nax_uids
-              and isinstance(s.value.args[1], ir.Const)
-              and int(s.value.args[1].value) == 0
+              and _is_const_int(s.value.args[1], 0)
             )
             or (
               isinstance(s.value.args[1], ir.Var)
               and s.value.args[1].uid in nax_uids
-              and isinstance(s.value.args[0], ir.Const)
-              and int(s.value.args[0].value) == 0
+              and _is_const_int(s.value.args[0], 0)
             )
           )
         ):
           nax_uids.add(s.var.uid)
+        elif track_n_degree and not isinstance(s.var.type, BufType):
+          var_deg[s.var.uid] = _eval_n_degree(s.value, var_deg, buf_deg, nax_uids, aligned=aligned)
       continue
 
     # Unwrap `if N > 0: [IndexReduce, Assign(outer, res)...]` emitted by loop_lift for coupled folds (e.g. Welford)
@@ -2520,14 +3299,32 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
       reds_in_if = [st for st in s.then if isinstance(st, ir.IndexReduce)]
       assigns_in_if = [st for st in s.then if isinstance(st, ir.Assign)]
       if len(reds_in_if) == 1 and len(reds_in_if) + len(assigns_in_if) == len(s.then):
-        grps = _verify_reduce_stmt_general(reds_in_if[0], aligned, nax_uids, scalar_defs)
+        grps = _verify_reduce_stmt_general(
+          reds_in_if[0], aligned, nax_uids, scalar_defs, track_n_degree=track_n_degree, var_deg=var_deg, buf_deg=buf_deg
+        )
         if grps is None:
           return None
         _register_groups(grps)
         for ast in assigns_in_if:
-          v_src = ast.value.arg if isinstance(ast.value, ir.Cast) else ast.value
-          if isinstance(v_src, ir.Var) and v_src.uid in scalar_out_map:
-            scalar_out_map[ast.var.uid] = scalar_out_map[v_src.uid]
+          if isinstance(ast.value, ir.Var) and ast.value.uid in scalar_out_map:
+            scalar_out_map[ast.var.uid] = scalar_out_map[ast.value.uid]
+          elif (
+            isinstance(ast.value, ir.Cast) and isinstance(ast.value.arg, ir.Var) and ast.value.arg.uid in scalar_out_map
+          ):
+            src_gid, src_fi = scalar_out_map[ast.value.arg.uid]
+            if getattr(ast.value.type, "strong", ast.value.type) == getattr(
+              ast.value.arg.type, "strong", ast.value.arg.type
+            ):
+              scalar_out_map[ast.var.uid] = (src_gid, src_fi)
+            elif src_gid in pure_add_groups and _is_lossless_add_cast(ast.value.arg.type, ast.value.type):
+              new_gid = len(groups_meta)
+              groups_meta.append((_make_add_merge(ast.var.type), 1, (ast.var.type,)))
+              pure_add_groups.add(new_gid)
+              if src_gid in weighted_groups:
+                weighted_groups.add(new_gid)
+              scalar_out_map[ast.var.uid] = (new_gid, 0)
+            else:
+              return None
           else:
             return None
         continue
@@ -2536,7 +3333,9 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
     if isinstance(s, ir.IndexReduce):
       if _stmt_reads_reduced(s, set(scalar_out_map), set(buf_out_map)):
         return None
-      grps = _verify_reduce_stmt_general(s, aligned, nax_uids, scalar_defs)
+      grps = _verify_reduce_stmt_general(
+        s, aligned, nax_uids, scalar_defs, track_n_degree=track_n_degree, var_deg=var_deg, buf_deg=buf_deg
+      )
       if grps is None:
         return None
       _register_groups(grps)
@@ -2546,17 +3345,23 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
       if _stmt_reads_reduced(s, set(scalar_out_map), set()):
         return None
       if buf_out_map and _stmt_reads_reduced(s, set(), set(buf_out_map)):
-        prop = _try_propagate_linear_add_map(s, aligned, nax_uids, buf_out_map, pure_add_groups, scalar_out_map)
+        prop = _try_propagate_linear_add_map(
+          s, aligned, nax_uids, buf_out_map, pure_add_groups, weighted_groups, scalar_out_map
+        )
         if prop is None:
           return None
-        for dst_uid, dst_elt in prop:
-          _register_add_buf(dst_uid, dst_elt)
+        for dst_uid, dst_elt, dst_w in prop:
+          _register_add_buf(dst_uid, dst_elt, weighted=dst_w)
         continue
       # Case A: Upstream axis-independent map along any single axis matching `nax_uids`
       # (supports both standard row-aligned maps and transposes like `X.T @ Y`!)
       nax_matches = [k for k, d in enumerate(s.shape) if isinstance(d, ir.Var) and d.uid in nax_uids]
       if not s.ordered and len(nax_matches) == 1:
         if not _check_axis_map_stmt(s, aligned, nax_uids, scalar_defs, axis=axis, allow_any_axis=True):
+          return None
+        if track_n_degree and not _check_axis_map_degrees(
+          s, aligned, nax_uids, var_deg, buf_deg, map_ax=nax_matches[0]
+        ):
           return None
         for sub in ir.walk_stmts(s.body):
           if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
@@ -2570,6 +3375,8 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
       if not has_inner_nax_reduce and not _stmt_touches_aligned(s, aligned):
         if any(_expr_mentions_any(d, nax_uids) for d in s.shape):
           return None
+        if track_n_degree and not _check_axis_map_degrees(s, aligned, nax_uids, var_deg, buf_deg, map_ax=None):
+          return None
         for sub in ir.walk_stmts(s.body):
           if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
             if sub.buf.uid in buf_out_map:
@@ -2580,52 +3387,182 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
         return None
       local_defs = dict(scalar_defs)
       local_defs.update(_collect_single_def_scalars(s.body))
-      inner_reds: list[ir.IndexReduce] = []
-      inner_stores: list[ir.Store] = []
+      local_var_deg = dict(var_deg)
+      outer_uids = {v.uid for v in s.index}
+      all_grps: list[tuple[list[ir.Var], Callable, bool, bool]] = []
+      red_tainted: set[int] = set()
+      red_var_set: set[int] = set()
+      pure_add_red_vars: set[int] = set()
+      already_weighted_vars: set[int] = set()
+      red_origin: dict[int, tuple[int, bool]] = {}
+      inner_store_entries: list[tuple[int, int, Any, bool]] = []
+      seen_store_bufs: set[int] = set()
+
       for sub in s.body:
-        if isinstance(sub, (ir.Assign, ir.Comment, ir.Release, ir.ReleaseScope)):
-          for e in ir.stmt_exprs(sub):
-            for x in ir.walk_expr(e):
-              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
-                return None
+        if isinstance(sub, (ir.Comment, ir.Release, ir.ReleaseScope)):
+          continue
+        if isinstance(sub, ir.Assign):
+          if isinstance(sub.var.type, BufType) or _stmt_touches_aligned(sub, aligned):
+            return None
+          if _stmt_reads_reduced(sub, set(), seen_store_bufs | set(buf_out_map)):
+            return None
+          if _expr_mentions_any(sub.value, red_tainted):
+            hit = _match_linear_scaled_reduce_expr(
+              sub.value,
+              red_var_set,
+              pure_add_red_vars,
+              local_var_deg,
+              buf_deg,
+              nax_uids,
+              forbidden_uids=red_tainted,
+            )
+            red_var_set.discard(sub.var.uid)
+            pure_add_red_vars.discard(sub.var.uid)
+            already_weighted_vars.discard(sub.var.uid)
+            red_origin.pop(sub.var.uid, None)
+            red_tainted.add(sub.var.uid)
+            local_var_deg[sub.var.uid] = _DEG_BAD
+            if hit is not None:
+              src_u, div_n = hit
+              orig_u, prev_div_n = red_origin[src_u]
+              if not (div_n and (prev_div_n or orig_u in already_weighted_vars or src_u not in pure_add_red_vars)):
+                red_var_set.add(sub.var.uid)
+                red_origin[sub.var.uid] = (orig_u, prev_div_n or div_n)
+                if src_u in pure_add_red_vars:
+                  pure_add_red_vars.add(sub.var.uid)
+                if prev_div_n or div_n or orig_u in already_weighted_vars:
+                  already_weighted_vars.add(sub.var.uid)
+          else:
+            red_tainted.discard(sub.var.uid)
+            red_var_set.discard(sub.var.uid)
+            pure_add_red_vars.discard(sub.var.uid)
+            already_weighted_vars.discard(sub.var.uid)
+            red_origin.pop(sub.var.uid, None)
+            local_var_deg[sub.var.uid] = _eval_n_degree(sub.value, local_var_deg, buf_deg, nax_uids, aligned=aligned)
         elif isinstance(sub, ir.IndexReduce):
-          inner_reds.append(sub)
+          if _stmt_reads_reduced(sub, red_tainted, seen_store_bufs | set(buf_out_map)):
+            return None
+          grps = _verify_reduce_stmt_general(
+            sub,
+            aligned,
+            nax_uids,
+            local_defs,
+            outer_idx_uids=outer_uids,
+            track_n_degree=track_n_degree,
+            var_deg=local_var_deg,
+            buf_deg=buf_deg,
+          )
+          if grps is None:
+            return None
+          all_grps.extend(grps)
+          for rvars, _, is_add, is_w in grps:
+            for rv in rvars:
+              red_tainted.add(rv.uid)
+              red_var_set.add(rv.uid)
+              red_origin[rv.uid] = (rv.uid, False)
+              local_var_deg[rv.uid] = _DEG_BAD
+              if is_add:
+                pure_add_red_vars.add(rv.uid)
+              if is_w:
+                already_weighted_vars.add(rv.uid)
         elif isinstance(sub, ir.Store):
-          inner_stores.append(sub)
+          if (
+            not isinstance(sub.buf, ir.Var)
+            or sub.buf.uid in buf_out_map
+            or sub.buf.uid in seen_store_bufs
+            or sub.buf.uid in aligned
+            or _stmt_touches_aligned(sub, aligned)
+          ):
+            return None
+          if _expr_mentions_any(sub.index, red_tainted) or _stmt_reads_reduced(
+            sub, set(), seen_store_bufs | set(buf_out_map)
+          ):
+            return None
+          hit = _match_linear_scaled_reduce_expr(
+            sub.value,
+            red_var_set,
+            pure_add_red_vars,
+            local_var_deg,
+            buf_deg,
+            nax_uids,
+            forbidden_uids=red_tainted,
+          )
+          if hit is None:
+            return None
+          src_u, div_n = hit
+          orig_u, prev_div_n = red_origin[src_u]
+          if div_n and (prev_div_n or orig_u in already_weighted_vars):
+            return None
+          seen_store_bufs.add(sub.buf.uid)
+          inner_store_entries.append((orig_u, sub.buf.uid, sub.buf.type.elt, prev_div_n or div_n))
         else:
           return None
-      if not inner_reds or not inner_stores:
+
+      if not all_grps or not inner_store_entries:
         return None
-      outer_uids = {v.uid for v in s.index}
-      all_grps: list[tuple[list[ir.Var], Callable, bool]] = []
-      for ired in inner_reds:
-        grps = _verify_reduce_stmt_general(ired, aligned, nax_uids, local_defs, outer_idx_uids=outer_uids)
-        if grps is None:
-          return None
-        all_grps.extend(grps)
-      res_to_buf: dict[int, int] = {}
-      for st in inner_stores:
-        v_src = st.value.arg if isinstance(st.value, ir.Cast) else st.value
-        if not (isinstance(v_src, ir.Var) and isinstance(st.buf, ir.Var)):
-          return None
-        if st.buf.uid in buf_out_map:
-          return None
-        res_to_buf[v_src.uid] = st.buf.uid
-      if not all(rv.uid in res_to_buf for rvars, _, _ in all_grps for rv in rvars):
-        return None
-      _register_groups(all_grps, store_map=res_to_buf)
+      for rvars, mfn, is_add, is_w in all_grps:
+        if len(rvars) == 1:
+          rv = rvars[0]
+          matches = [(buid, b_elt, div_n) for ou, buid, b_elt, div_n in inner_store_entries if ou == rv.uid]
+          if not matches:
+            return None
+          for buid, b_elt, div_n in matches:
+            same_dt = getattr(b_elt, "strong", b_elt) == getattr(rv.type, "strong", rv.type)
+            if not same_dt or div_n:
+              if not is_add or (not same_dt and not _is_lossless_add_cast(rv.type, b_elt)):
+                return None
+              use_mfn = _make_add_merge(b_elt)
+            else:
+              use_mfn = mfn
+            has_reduction = True
+            gid = len(groups_meta)
+            groups_meta.append((use_mfn, 1, (b_elt,)))
+            if is_add:
+              pure_add_groups.add(gid)
+            if is_w or div_n:
+              weighted_groups.add(gid)
+            buf_out_map[buid] = (gid, 0)
+            zeroed_allocs.pop(buid, None)
+        else:
+          field_bufs: list[int] = []
+          for rv in rvars:
+            matches = [(buid, b_elt, div_n) for ou, buid, b_elt, div_n in inner_store_entries if ou == rv.uid]
+            if len(matches) != 1:
+              return None
+            buid, b_elt, div_n = matches[0]
+            if div_n or getattr(b_elt, "strong", b_elt) != getattr(rv.type, "strong", rv.type):
+              return None
+            field_bufs.append(buid)
+          has_reduction = True
+          gid = len(groups_meta)
+          groups_meta.append((mfn, len(rvars), tuple(rv.type for rv in rvars)))
+          if is_w:
+            weighted_groups.add(gid)
+          for fi, buid in enumerate(field_bufs):
+            buf_out_map[buid] = (gid, fi)
+            zeroed_allocs.pop(buid, None)
       continue
 
     if isinstance(s, (ir.IndexTile, ir.ForRange)):
       if _stmt_reads_reduced(s, set(scalar_out_map), set(buf_out_map)):
         return None
       accum = _verify_batch_accum_tile(
-        s, aligned, nax_uids, scalar_defs, zeroed_allocs, outer_scalar_uids, set(scalar_out_map), set(buf_out_map)
+        s,
+        aligned,
+        nax_uids,
+        scalar_defs,
+        zeroed_allocs,
+        outer_scalar_uids,
+        set(scalar_out_map),
+        set(buf_out_map),
+        track_n_degree=track_n_degree,
+        var_deg=var_deg,
+        buf_deg=buf_deg,
       )
       if accum is None:
         return None
-      for buid, elt_type in accum.items():
-        _register_add_buf(buid, elt_type)
+      for buid, (elt_type, is_w) in accum.items():
+        _register_add_buf(buid, elt_type, weighted=is_w)
       continue
 
     return None
@@ -2634,24 +3571,38 @@ def _analyze_streamable_reduce(fn: ir.Function, slice_mask: list[bool], axis: in
     return None
 
   # Map fn.results to registered groups and verify every used coupled group has all fields present
-  group_slots: dict[int, dict[int, int]] = {}
+  group_slots: dict[int, dict[int, list[int]]] = {}
   for res_idx, r in enumerate(fn.results):
     hit: tuple[int, int] | None = None
     if isinstance(r, ir.Var):
       hit = scalar_out_map.get(r.uid)
     elif isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      if not _is_full_contiguous_or_fortran_result(r, scalar_defs):
+        return None
       hit = buf_out_map.get(r.buf.uid)
     if hit is None:
       return None
     gid, fi = hit
-    group_slots.setdefault(gid, {})[fi] = res_idx
+    group_slots.setdefault(gid, {}).setdefault(fi, []).append(res_idx)
 
   plan_groups: list[_ReduceGroupPlan] = []
   for gid, slot_map in group_slots.items():
-    mfn, arity = groups_meta[gid]
-    if len(slot_map) != arity or any(fi not in slot_map for fi in range(arity)):
-      return None
-    plan_groups.append(_ReduceGroupPlan(tuple(slot_map[fi] for fi in range(arity)), mfn))
+    mfn, arity, _ = groups_meta[gid]
+    if arity == 1:
+      if 0 not in slot_map:
+        return None
+      for ri in slot_map[0]:
+        plan_groups.append(_ReduceGroupPlan((ri,), mfn, weighted_mean=(gid in weighted_groups)))
+    else:
+      if len(slot_map) != arity or any(fi not in slot_map for fi in range(arity)):
+        return None
+      occ_cnt = len(slot_map[0])
+      if any(len(slot_map[fi]) != occ_cnt for fi in range(arity)):
+        return None
+      for occ in range(occ_cnt):
+        plan_groups.append(
+          _ReduceGroupPlan(tuple(slot_map[fi][occ] for fi in range(arity)), mfn, weighted_mean=(gid in weighted_groups))
+        )
 
   return _ReduceStreamPlan(tuple(plan_groups), len(fn.results))
 
@@ -2730,10 +3681,15 @@ def _verify_scan_stmt_general(
   return [b for b in out_bufs if b is not None], merge_fn
 
 
-def _analyze_streamable_scan(fn: ir.Function, slice_mask: list[bool], axis: int = 0) -> _ScanStreamPlan | None:
+def _analyze_streamable_scan(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> _ScanStreamPlan | None:
   """Verify ``fn`` is strictly independent along ``axis`` upstream of a single associative
   1D or batched 2D/ND prefix scan (scalar or coupled ``Fold``+``Carry``)."""
-  aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_mask, axis=axis)
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
+  if any(ax is not None and ax != axis for ax in slice_axes):
+    return None
+  aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_axes, axis=axis)
   if not aligned or not fn.results:
     return None
 
@@ -2742,11 +3698,16 @@ def _analyze_streamable_scan(fn: ir.Function, slice_mask: list[bool], axis: int 
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
-      if isinstance(s, ir.Assign) and isinstance(s.value, ir.Var):
-        if isinstance(s.var.type, BufType) and s.value.uid in aligned:
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
           aligned[s.var.uid] = aligned[s.value.uid]
-        elif s.value.uid in nax_uids:
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var) and s.value.uid in nax_uids:
           nax_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
       continue
 
     if scan_out_bufs is not None:
@@ -2774,6 +3735,14 @@ def _analyze_streamable_scan(fn: ir.Function, slice_mask: list[bool], axis: int 
         ]
         if other_sub:
           return None
+        local_aligned = dict(aligned)
+        for sub in s.body:
+          if isinstance(sub, ir.Assign):
+            if _is_aligned_buf_alias_assign(sub, local_aligned):
+              assert isinstance(sub.value, ir.Var)
+              local_aligned[sub.var.uid] = local_aligned[sub.value.uid]
+            elif _stmt_touches_aligned(sub, local_aligned):
+              return None
         sc = inner_scans[0]
         local_defs = dict(scalar_defs)
         local_defs.update(_collect_single_def_scalars(s.body))
@@ -2783,7 +3752,7 @@ def _analyze_streamable_scan(fn: ir.Function, slice_mask: list[bool], axis: int 
         full_out_shape = (*s.shape[:axis], sc.n, *s.shape[axis:])
         hit = _verify_scan_stmt_general(
           sc,
-          aligned,
+          local_aligned,
           nax_uids,
           local_defs,
           out_rank=len(full_out_shape),
@@ -2814,6 +3783,7 @@ def _analyze_streamable_scan(fn: ir.Function, slice_mask: list[bool], axis: int 
       isinstance(r, ir.ArrayResult)
       and isinstance(r.buf, ir.Var)
       and r.buf.uid in buf_to_field
+      and _is_full_c_contiguous_result(r, scalar_defs)
       and len(r.shape) > axis
       and isinstance(r.shape[axis], ir.Var)
       and r.shape[axis].uid in nax_uids
@@ -2830,6 +3800,926 @@ def _analyze_streamable_scan(fn: ir.Function, slice_mask: list[bool], axis: int 
   )
 
 
+_SCATTER_MERGE_OPS: dict[str, Callable] = {
+  "add": np.add,
+  "mul": np.multiply,
+  "min": np.minimum,
+  "max": np.maximum,
+  "bitand": np.bitwise_and,
+  "bitor": np.bitwise_or,
+  "bitxor": np.bitwise_xor,
+}
+
+
+def _make_binop_merge(op: str, elt_type) -> Callable:
+  ufunc = _SCATTER_MERGE_OPS[op]
+  out_dt = _np_dtype_for(elt_type)
+
+  def _merge_op(lhs, rhs):
+    res = ufunc(lhs, rhs)
+    return res.astype(out_dt, copy=False) if isinstance(res, np.ndarray) else out_dt.type(res)
+
+  return _merge_op
+
+
+def _scatter_identity_matches(init_expr: ir.Expr | None, op: str) -> bool:
+  """True iff ``init_expr`` (``None`` for ``Alloc(zero=True)``) is the exact identity of ``op``."""
+  if op in ("add", "bitor", "bitxor"):
+    if init_expr is None:
+      return True
+    return _const_matches_identity(init_expr, 0, op) or _const_matches_identity(init_expr, 0.0, op)
+  if init_expr is None:
+    return False
+  if op == "mul":
+    return _const_matches_identity(init_expr, 1, "mul") or _const_matches_identity(init_expr, 1.0, "mul")
+  if op == "max":
+    return _const_matches_identity(init_expr, float("-inf"), "max") or _const_matches_identity(init_expr, None, "max")
+  if op == "min":
+    return _const_matches_identity(init_expr, float("inf"), "min") or _const_matches_identity(init_expr, None, "min")
+  if op == "bitand":
+    return _const_matches_identity(init_expr, -1, "bitand")
+  return False
+
+
+@dataclass(frozen=True)
+class _ScatterTargetPlan:
+  result_idx: int
+  mode: str  # "fresh_merge" | "copy_chain" | "inplace"
+  merge_fn: Callable | None
+  target_arg_idx: int | None
+
+
+@dataclass(frozen=True)
+class _ScatterStreamPlan:
+  targets: tuple[_ScatterTargetPlan, ...]
+  n_results: int
+  inplace_arg_indices: tuple[int, ...] = ()
+
+
+def _match_const_fill_map(s: ir.IndexMap) -> tuple[int, ir.Expr] | None:
+  """Match ``IndexMap(shape=..., body=[Store(dst, flat_idx, Const(v))])``."""
+  if s.ordered:
+    return None
+  stores = [sub for sub in s.body if isinstance(sub, ir.Store)]
+  others = [sub for sub in s.body if not isinstance(sub, (ir.Store, ir.Comment, ir.Release, ir.ReleaseScope))]
+  if len(stores) != 1 or others:
+    return None
+  st = stores[0]
+  if not isinstance(st.buf, ir.Var) or st.atomic is not None:
+    return None
+  val = st.value
+  if isinstance(val, ir.Cast) and isinstance(val.arg, ir.Const):
+    val = ir.Const(val.arg.value, val.type)
+  if not isinstance(val, ir.Const):
+    return None
+  return st.buf.uid, val
+
+
+def _match_full_copy_map(
+  s: ir.IndexMap, param_info: dict[int, tuple[int, ir.ArrayParam]], scalar_defs: dict[int, ir.Expr]
+) -> tuple[int, int] | None:
+  """Match ``IndexMap`` copying an entire un-sliced ``ArrayParam`` into freshly allocated ``dst``."""
+  if s.ordered:
+    return None
+  stores = [sub for sub in s.body if isinstance(sub, ir.Store)]
+  others = [sub for sub in s.body if not isinstance(sub, (ir.Store, ir.Comment, ir.Release, ir.ReleaseScope))]
+  if len(stores) != 1 or others:
+    return None
+  st = stores[0]
+  if not isinstance(st.buf, ir.Var) or st.atomic is not None:
+    return None
+  ld = st.value
+  if not (isinstance(ld, ir.Load) and isinstance(ld.buf, ir.Var) and ld.buf.uid in param_info):
+    return None
+  arg_idx, param = param_info[ld.buf.uid]
+  if param.writes or len(param.shape) != len(s.shape):
+    return None
+  for d_map, d_param in zip(s.shape, param.shape, strict=True):
+    if _expr_key(_resolve_scalar_expr(d_map, scalar_defs)) != _expr_key(_resolve_scalar_expr(d_param, scalar_defs)):
+      return None
+  # Verify same element coordinate (load index equals store index + param.offset)
+  st_idx_res = _resolve_scalar_expr(st.index, scalar_defs)
+  ld_idx_res = _resolve_scalar_expr(ld.index, scalar_defs)
+  expected_ld = ir.Prim("add", (param.offset, st_idx_res), ld_idx_res.type)
+  if _expr_key(ld_idx_res) != _expr_key(expected_ld) and _expr_key(ld_idx_res) != _expr_key(st_idx_res):
+    return None
+  return st.buf.uid, arg_idx
+
+
+def _analyze_streamable_scatter(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> _ScatterStreamPlan | None:
+  """Verify ``fn`` computes output(s) via ``IndexScatter`` over an independent sliced input axis.
+
+  Supports:
+  - Fresh identity-initialized targets (``np.zeros`` / ``par.scatter_add`` / ``scatter_reduce``
+    with ``add``, ``mul``, ``min``, ``max``, ``bitand``, ``bitor``, ``bitxor``) merged via
+    the exact associative+commutative combiner.
+  - Passed-target copy-and-scatter (``out = h.copy(); np.add.at(out, idx, vals); return out``)
+    or in-place scatter (``np.add.at(h, idx, vals); return h``), including ``assign``, by
+    chaining chunks sequentially so the initial target is applied exactly once.
+  - Strictly rejects non-identity fresh initializations and global-index/extent dependencies.
+  """
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
+  aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_axes, axis=axis)
+  if not aligned:
+    return None
+
+  param_info: dict[int, tuple[int, ir.ArrayParam]] = {}
+  for idx, p in enumerate(fn.params):
+    ax = slice_axes[idx] if idx < len(slice_axes) else None
+    if ax is None and isinstance(p, ir.ArrayParam):
+      param_info[p.buf.uid] = (idx, p)
+
+  fresh_init: dict[int, tuple[Any, ir.Expr | None, bool]] = {}  # uid -> (elt, const_expr_or_None, initialized)
+  copy_init: dict[int, tuple[int, Any]] = {}  # uid -> (arg_idx, elt)
+  scattered_bufs: dict[int, tuple[str, str, int | None, Any]] = {}  # uid -> (mode, op, target_arg_idx, elt)
+  read_non_copy_params: set[int] = set()
+  written_non_scatter_params: set[int] = set()
+
+  def _record_param_reads(stmt: ir.Stmt) -> None:
+    for sub in ir.walk_stmts([stmt]):
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in param_info:
+            read_non_copy_params.add(param_info[x.buf.uid][0])
+
+  def _record_param_writes(stmt: ir.Stmt) -> None:
+    for sub in ir.walk_stmts([stmt]):
+      if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var) and sub.buf.uid in param_info:
+        written_non_scatter_params.add(param_info[sub.buf.uid][0])
+
+  def _stmt_reads_any_buf(stmt: ir.Stmt, bufs: set[int]) -> bool:
+    if not bufs:
+      return False
+    for sub in ir.walk_stmts([stmt]):
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in bufs:
+            return True
+    return False
+
+  for s in fn.body:
+    if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
+      if isinstance(s, ir.Alloc):
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        if not s.stack and not _expr_mentions_any(s.count, nax_uids):
+          fresh_init[s.var.uid] = (s.var.type.elt, None, bool(s.zero))
+      elif isinstance(s, ir.Check):
+        if _stmt_touches_aligned(s, aligned):
+          return None
+      elif isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+          continue
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        if _stmt_reads_any_buf(s, set(scattered_bufs)):
+          return None
+        _record_param_reads(s)
+        if isinstance(s.value, ir.Var):
+          if isinstance(s.var.type, BufType) and s.value.uid in param_info:
+            param_info[s.var.uid] = param_info[s.value.uid]
+          elif s.value.uid in nax_uids:
+            nax_uids.add(s.var.uid)
+        elif isinstance(s.var.type, BufType) and any(
+          isinstance(x, ir.Var) and x.uid in param_info for x in ir.walk_expr(s.value)
+        ):
+          return None
+      continue
+
+    if isinstance(s, ir.IndexMap):
+      if _stmt_reads_any_buf(s, set(scattered_bufs)):
+        return None
+      nax_matches = [k for k, d in enumerate(s.shape) if isinstance(d, ir.Var) and d.uid in nax_uids]
+      if not s.ordered and len(nax_matches) == 1:
+        if not _check_axis_map_stmt(s, aligned, nax_uids, scalar_defs, axis=axis, allow_any_axis=True):
+          return None
+        _record_param_reads(s)
+        _record_param_writes(s)
+        for sub in ir.walk_stmts(s.body):
+          if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            if sub.buf.uid in scattered_bufs:
+              return None
+            fresh_init.pop(sub.buf.uid, None)
+            copy_init.pop(sub.buf.uid, None)
+        continue
+      if _stmt_touches_aligned(s, aligned) or any(_expr_mentions_any(d, nax_uids) for d in s.shape):
+        return None
+      cf = _match_const_fill_map(s)
+      if cf is not None and cf[0] in fresh_init and not fresh_init[cf[0]][2] and cf[0] not in scattered_bufs:
+        elt, _, _ = fresh_init[cf[0]]
+        fresh_init[cf[0]] = (elt, cf[1], True)
+        continue
+      cp = _match_full_copy_map(s, param_info, scalar_defs)
+      if cp is not None and cp[0] in fresh_init and not fresh_init[cp[0]][2] and cp[0] not in scattered_bufs:
+        elt, _, _ = fresh_init[cp[0]]
+        fresh_init.pop(cp[0], None)
+        copy_init[cp[0]] = (cp[1], elt)
+        continue
+      _record_param_reads(s)
+      _record_param_writes(s)
+      for sub in ir.walk_stmts(s.body):
+        if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+          if sub.buf.uid in scattered_bufs:
+            return None
+          fresh_init.pop(sub.buf.uid, None)
+          copy_init.pop(sub.buf.uid, None)
+      continue
+
+    if isinstance(s, ir.IndexScatter):
+      if _expr_mentions_any(s.dest_size, nax_uids) or not s.updates or not s.shape:
+        return None
+      matches = [k for k, d in enumerate(s.shape) if isinstance(d, ir.Var) and d.uid in nax_uids]
+      if len(matches) != 1:
+        return None
+      ax_pos = matches[0]
+      if any(_expr_mentions_any(d, nax_uids) for k, d in enumerate(s.shape) if k != ax_pos):
+        return None
+      iax_uid = s.index[ax_pos].uid
+      all_outer = {v.uid for k, v in enumerate(s.index) if k != ax_pos}
+      local_defs = dict(scalar_defs)
+      local_defs.update(_collect_single_def_scalars(s.body))
+      upd_bufs = {u.buf.uid for u in s.updates if isinstance(u.buf, ir.Var)}
+      forbidden_read_bufs = set(scattered_bufs) | upd_bufs
+
+      for sub in ir.walk_stmts(s.body):
+        if isinstance(
+          sub,
+          (
+            ir.IndexReduce,
+            ir.IndexScan,
+            ir.IndexScatter,
+            ir.IndexFilter,
+            ir.IndexExpand,
+            ir.IndexTile,
+            ir.ParLoop,
+            ir.CallSub,
+            ir.Store,
+          ),
+        ):
+          return None
+        for e in ir.stmt_exprs(sub):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
+              if x.buf.uid in forbidden_read_bufs:
+                return None
+              if x.buf.uid in aligned:
+                if not _is_exact_axis_index(
+                  x.index, aligned[x.buf.uid], iax_uid, nax_uids, local_defs, outer_idx_uids=all_outer
+                ):
+                  return None
+              elif x.buf.uid in param_info:
+                read_non_copy_params.add(param_info[x.buf.uid][0])
+      for e in (s.target, s.where, *(u.value for u in s.updates)):
+        if e is None:
+          continue
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
+            if x.buf.uid in forbidden_read_bufs:
+              return None
+            if x.buf.uid in aligned:
+              if not _is_exact_axis_index(
+                x.index, aligned[x.buf.uid], iax_uid, nax_uids, local_defs, outer_idx_uids=all_outer
+              ):
+                return None
+            elif x.buf.uid in param_info:
+              read_non_copy_params.add(param_info[x.buf.uid][0])
+
+      for u in s.updates:
+        if not isinstance(u.buf, ir.Var):
+          return None
+        buid = u.buf.uid
+        op = u.op
+        if buid in scattered_bufs:
+          prev_mode, prev_op, _, _ = scattered_bufs[buid]
+          if prev_mode == "fresh_merge" and prev_op == op and op in _SCATTER_MERGE_OPS:
+            continue
+          return None
+        if buid in fresh_init:
+          elt, const_expr, is_init = fresh_init[buid]
+          if not is_init or op not in _SCATTER_MERGE_OPS or not _scatter_identity_matches(const_expr, op):
+            return None
+          scattered_bufs[buid] = ("fresh_merge", op, None, elt)
+          fresh_init.pop(buid, None)
+        elif buid in copy_init:
+          arg_idx, elt = copy_init[buid]
+          if op not in _SCATTER_MERGE_OPS and op != "assign":
+            return None
+          scattered_bufs[buid] = ("copy_chain", op, arg_idx, elt)
+          copy_init.pop(buid, None)
+        elif buid in param_info and param_info[buid][1].writes:
+          arg_idx, param = param_info[buid]
+          if op not in _SCATTER_MERGE_OPS and op != "assign":
+            return None
+          scattered_bufs[buid] = ("inplace", op, arg_idx, param.buf.type.elt)
+        else:
+          return None
+      continue
+
+    return None
+
+  if not scattered_bufs:
+    return None
+
+  # Ensure copy_chain and inplace target params are never read/written elsewhere or aliased across outputs
+  used_chain_args: set[int] = set()
+  inplace_args: list[int] = []
+  for mode, _, t_arg, _ in scattered_bufs.values():
+    if mode == "copy_chain":
+      assert t_arg is not None
+      if t_arg in read_non_copy_params or t_arg in written_non_scatter_params or t_arg in used_chain_args:
+        return None
+      used_chain_args.add(t_arg)
+    elif mode == "inplace":
+      assert t_arg is not None
+      if t_arg in read_non_copy_params or t_arg in written_non_scatter_params or t_arg in used_chain_args:
+        return None
+      used_chain_args.add(t_arg)
+      inplace_args.append(t_arg)
+
+  if not fn.results:
+    if all(mode == "inplace" for mode, _, _, _ in scattered_bufs.values()):
+      return _ScatterStreamPlan(targets=(), n_results=0, inplace_arg_indices=tuple(sorted(set(inplace_args))))
+    return None
+
+  targets: list[_ScatterTargetPlan] = []
+  seen_chain_bufs: set[int] = set()
+  for res_idx, r in enumerate(fn.results):
+    if not (isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in scattered_bufs):
+      return None
+    mode, op, t_arg, elt = scattered_bufs[r.buf.uid]
+    if mode == "inplace":
+      assert t_arg is not None
+      target_param = fn.params[t_arg]
+      if not isinstance(target_param, ir.ArrayParam) or not _is_exact_param_view_result(r, target_param, scalar_defs):
+        return None
+      if r.buf.uid in seen_chain_bufs:
+        return None
+      seen_chain_bufs.add(r.buf.uid)
+    elif mode == "copy_chain":
+      assert t_arg is not None
+      target_param = fn.params[t_arg]
+      if not isinstance(target_param, ir.ArrayParam) or not _is_full_c_contiguous_result(
+        r, scalar_defs, expected_shape=target_param.shape
+      ):
+        return None
+      if r.buf.uid in seen_chain_bufs:
+        return None
+      seen_chain_bufs.add(r.buf.uid)
+    else:
+      if not _is_full_c_contiguous_result(r, scalar_defs):
+        return None
+    mfn = _make_binop_merge(op, elt) if mode == "fresh_merge" else None
+    targets.append(_ScatterTargetPlan(result_idx=res_idx, mode=mode, merge_fn=mfn, target_arg_idx=t_arg))
+
+  return _ScatterStreamPlan(
+    targets=tuple(targets), n_results=len(fn.results), inplace_arg_indices=tuple(sorted(set(inplace_args)))
+  )
+
+
+@dataclass(frozen=True)
+class _ConcatStreamPlan:
+  kind: str  # "filter" | "expand" | "repeat"
+  result_kinds: tuple[str, ...]  # per result leaf: "concat" | "ragged_offsets"
+  unknown_val_buf_names: frozenset[str] = frozenset()
+  unknown_val_itemsize_sum: int = 0
+  per_elem_upper_fn: Callable[[tuple], int | None] | None = None
+
+
+def _analyze_streamable_filter(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> _ConcatStreamPlan | None:
+  """Verify ``fn`` performs an axis-0 ``IndexFilter`` followed by value gather(s) along axis 0.
+
+  Strictly rejects returning raw filter indices (e.g. ``np.nonzero``) since chunk-local
+  indices would be shifted without an offset.
+  """
+  if axis != 0:
+    return None
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
+  if any(ax is not None and ax != 0 for ax in slice_axes):
+    return None
+  aligned, n0_uids, scalar_defs = _init_axis_context(fn, slice_axes, axis=0)
+  if not aligned or not fn.results:
+    return None
+
+  filter_idx_uid: int | None = None
+  filter_cnt_uid: int | None = None
+  filtered_out_bufs: set[int] = set()
+
+  for s in fn.body:
+    if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+          continue
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        if filter_idx_uid is not None and _expr_mentions_any(s.value, {filter_idx_uid}):
+          return None
+        if isinstance(s.value, ir.Var) and s.value.uid in n0_uids:
+          n0_uids.add(s.var.uid)
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
+      continue
+
+    if isinstance(s, ir.IndexFilter):
+      if filter_idx_uid is not None:
+        return None
+      if not (isinstance(s.n, ir.Var) and s.n.uid in n0_uids):
+        return None
+      iax_uid = s.index.uid
+      local_defs = dict(scalar_defs)
+      local_defs.update(_collect_single_def_scalars(s.body))
+      for sub in ir.walk_stmts(s.body):
+        if isinstance(
+          sub,
+          (
+            ir.IndexReduce,
+            ir.IndexScan,
+            ir.IndexScatter,
+            ir.IndexFilter,
+            ir.IndexExpand,
+            ir.IndexTile,
+            ir.ParLoop,
+            ir.CallSub,
+            ir.Store,
+          ),
+        ):
+          return None
+        for e in ir.stmt_exprs(sub):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+              if not _is_exact_axis_index(x.index, aligned[x.buf.uid], iax_uid, n0_uids, local_defs):
+                return None
+      for x in ir.walk_expr(s.keep):
+        if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+          if not _is_exact_axis_index(x.index, aligned[x.buf.uid], iax_uid, n0_uids, local_defs):
+            return None
+      filter_idx_uid = s.out.uid
+      filter_cnt_uid = s.count.uid
+      continue
+
+    if isinstance(s, ir.IndexMap):
+      if filter_idx_uid is None:
+        if not _check_axis_map_stmt(s, aligned, n0_uids, scalar_defs, axis=0):
+          return None
+        continue
+      # Downstream gather map over shape (nnz, *tail)
+      assert filter_cnt_uid is not None
+      if s.ordered or not s.shape:
+        return None
+      if not (isinstance(s.shape[0], ir.Var) and s.shape[0].uid == filter_cnt_uid):
+        return None
+      if any(_expr_mentions_any(d, n0_uids | {filter_cnt_uid}) for d in s.shape[1:]):
+        return None
+      i_out = s.index[0].uid
+      tail_idx = {v.uid for v in s.index[1:]}
+      local_defs = dict(scalar_defs)
+      local_defs.update(_collect_single_def_scalars(s.body))
+      out_info = _AlignedBufInfo(
+        rank=len(s.shape),
+        axis=0,
+        base_offset_uid=None,
+        axis_stride_factors=_shape_axis_stride_factors(s.shape, 0, local_defs),
+      )
+      pos_uids: set[int] = set()
+      for sub in s.body:
+        if isinstance(sub, (ir.Comment, ir.Release, ir.ReleaseScope, ir.Check)):
+          continue
+        if isinstance(sub, ir.Assign):
+          val_u = _strip_int_cast(sub.value)
+          if (
+            isinstance(val_u, ir.Load)
+            and isinstance(val_u.buf, ir.Var)
+            and val_u.buf.uid == filter_idx_uid
+            and isinstance(_strip_int_cast(val_u.index), ir.Var)
+            and _strip_int_cast(val_u.index).uid == i_out
+          ):
+            pos_uids.add(sub.var.uid)
+            continue
+          # Allow compiler-emitted negative-index wrap: select(lt(p, 0), add(p, N), p)
+          if isinstance(sub.value, ir.Prim) and sub.value.op == "select" and len(sub.value.args) == 3:
+            c_e = sub.value.args[0]
+            t_e = _strip_int_cast(sub.value.args[1])
+            f_e = _strip_int_cast(sub.value.args[2])
+            if (
+              isinstance(f_e, ir.Var)
+              and f_e.uid in pos_uids
+              and isinstance(c_e, ir.Prim)
+              and c_e.op == "lt"
+              and len(c_e.args) == 2
+              and isinstance(_strip_int_cast(c_e.args[0]), ir.Var)
+              and _strip_int_cast(c_e.args[0]).uid == f_e.uid
+              and _is_const_int(c_e.args[1], 0)
+              and isinstance(t_e, ir.Prim)
+              and t_e.op == "add"
+              and len(t_e.args) == 2
+            ):
+              ta0 = _strip_int_cast(t_e.args[0])
+              ta1 = _strip_int_cast(t_e.args[1])
+              if (
+                isinstance(ta0, ir.Var) and ta0.uid == f_e.uid and isinstance(ta1, ir.Var) and ta1.uid in n0_uids
+              ) or (isinstance(ta1, ir.Var) and ta1.uid == f_e.uid and isinstance(ta0, ir.Var) and ta0.uid in n0_uids):
+                pos_uids.add(sub.var.uid)
+                continue
+          if _expr_uses_tainted_value(sub.value, pos_uids | {filter_idx_uid, i_out}):
+            return None
+          for x in ir.walk_expr(sub.value):
+            if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
+              if x.buf.uid == filter_idx_uid:
+                return None
+              if x.buf.uid in aligned:
+                pos_local_defs = {k: v for k, v in local_defs.items() if k not in pos_uids}
+                if not any(
+                  _is_exact_axis_index(
+                    x.index, aligned[x.buf.uid], puid, n0_uids, pos_local_defs, outer_idx_uids=tail_idx
+                  )
+                  for puid in pos_uids
+                ):
+                  return None
+        elif isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+          if sub.buf.uid == filter_idx_uid or sub.buf.uid in aligned:
+            return None
+          if not _is_exact_axis_index(sub.index, out_info, i_out, {filter_cnt_uid}, local_defs):
+            return None
+          if _expr_uses_tainted_value(sub.value, pos_uids | {filter_idx_uid, i_out}):
+            return None
+          for x in ir.walk_expr(sub.value):
+            if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
+              if x.buf.uid == filter_idx_uid:
+                return None
+              if x.buf.uid in aligned:
+                pos_local_defs = {k: v for k, v in local_defs.items() if k not in pos_uids}
+                if not any(
+                  _is_exact_axis_index(
+                    x.index, aligned[x.buf.uid], puid, n0_uids, pos_local_defs, outer_idx_uids=tail_idx
+                  )
+                  for puid in pos_uids
+                ):
+                  return None
+          filtered_out_bufs.add(sub.buf.uid)
+        else:
+          return None
+      continue
+
+    return None
+
+  if filter_idx_uid is None or filter_cnt_uid is None or not filtered_out_bufs:
+    return None
+
+  for r in fn.results:
+    if not (
+      isinstance(r, ir.ArrayResult)
+      and isinstance(r.buf, ir.Var)
+      and r.buf.uid in filtered_out_bufs
+      and _is_full_c_contiguous_result(r, scalar_defs)
+      and r.shape
+      and isinstance(r.shape[0], ir.Var)
+      and r.shape[0].uid == filter_cnt_uid
+    ):
+      return None
+
+  return _ConcatStreamPlan(kind="filter", result_kinds=("concat",) * len(fn.results))
+
+
+def _derive_expand_per_elem_upper(
+  s: ir.IndexExpand,
+  fn: ir.Function,
+  aligned: dict[int, _AlignedBufInfo],
+  n0_uids: set[int],
+  scalar_defs: dict[int, ir.Expr],
+  buf_to_arg_idx: dict[int, int],
+) -> Callable[[tuple], int | None] | None:
+  """Derive a sound per-input-element upper bound callable ``upper_fn(args) -> int | None``
+  for ``IndexExpand.count`` so chunk memory stays strictly within budget."""
+  count_defs = dict(scalar_defs)
+  count_defs.update(_collect_single_def_scalars(s.count_body))
+  resolved = _strip_int_cast(_resolve_scalar_expr(s.count, count_defs))
+  if (
+    isinstance(resolved, ir.Const)
+    and isinstance(resolved.value, (int, np.integer))
+    and not isinstance(resolved.value, bool)
+  ):
+    k = int(resolved.value)
+    if k >= 0:
+      return lambda _call_args, _k=k: _k
+    return None
+  if isinstance(resolved, ir.Var):
+    for p_idx, p in enumerate(fn.params):
+      if isinstance(p, ir.Var) and not isinstance(p.type, BufType) and p.uid == resolved.uid:
+        return lambda call_args, _pi=p_idx: max(int(call_args[_pi]), 0) if _pi < len(call_args) else None
+  if isinstance(resolved, ir.Load) and isinstance(resolved.buf, ir.Var) and resolved.buf.uid in buf_to_arg_idx:
+    buid = resolved.buf.uid
+    if buid in aligned and _is_exact_axis_index(resolved.index, aligned[buid], s.index.uid, n0_uids, count_defs):
+      arg_idx = buf_to_arg_idx[buid]
+
+      def _max_from_arg(call_args: tuple, _ai: int = arg_idx) -> int:
+        arr = call_args[_ai]
+        return max(int(np.max(arr)), 0) if arr.size > 0 else 0
+
+      return _max_from_arg
+  if isinstance(resolved, ir.Prim) and resolved.op == "select" and len(resolved.args) == 3:
+    a1 = _strip_int_cast(resolved.args[1])
+    a2 = _strip_int_cast(resolved.args[2])
+    if (
+      isinstance(a1, ir.Const)
+      and isinstance(a2, ir.Const)
+      and isinstance(a1.value, (int, np.integer))
+      and isinstance(a2.value, (int, np.integer))
+      and not isinstance(a1.value, bool)
+      and not isinstance(a2.value, bool)
+    ):
+      ub = max(int(a1.value), int(a2.value), 0)
+      return lambda _call_args, _ub=ub: _ub
+  return None
+
+
+def _analyze_streamable_expand(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> _ConcatStreamPlan | None:
+  """Verify ``fn`` performs an axis-0 ``IndexExpand`` (e.g. ``par.flatmap``) with bounded per-element
+  emission count and no global coordinate / extent dependence."""
+  if axis != 0:
+    return None
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
+  if any(ax is not None and ax != 0 for ax in slice_axes):
+    return None
+  aligned, n0_uids, scalar_defs = _init_axis_context(fn, slice_axes, axis=0)
+  if not aligned or not fn.results:
+    return None
+
+  buf_to_arg_idx: dict[int, int] = {}
+  for idx, p in enumerate(fn.params):
+    if idx < len(slice_axes) and slice_axes[idx] == 0 and isinstance(p, ir.ArrayParam):
+      buf_to_arg_idx[p.buf.uid] = idx
+
+  exp_stmt: ir.IndexExpand | None = None
+  upper_fn: Callable[[tuple], int | None] | None = None
+  val_bufs: dict[int, ir.Var] = {}
+  off_uid: int | None = None
+  tot_uid: int | None = None
+  alloc_counts: dict[int, ir.Expr] = {}
+
+  for s in fn.body:
+    if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var) and s.value.uid in n0_uids:
+          n0_uids.add(s.var.uid)
+      elif isinstance(s, ir.Alloc):
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        alloc_counts[s.var.uid] = s.count
+      elif isinstance(s, ir.Check) and _stmt_touches_aligned(s, aligned):
+        return None
+      continue
+
+    if isinstance(s, ir.IndexExpand):
+      if exp_stmt is not None:
+        return None
+      if not (isinstance(s.n, ir.Var) and s.n.uid in n0_uids):
+        return None
+      iax_uid = s.index.uid
+      local_defs = dict(scalar_defs)
+      local_defs.update(_collect_single_def_scalars(s.count_body))
+      local_defs.update(_collect_single_def_scalars(s.emit_body))
+      for blk in (s.count_body, s.emit_body):
+        for sub in ir.walk_stmts(blk):
+          if isinstance(
+            sub,
+            (
+              ir.IndexReduce,
+              ir.IndexScan,
+              ir.IndexScatter,
+              ir.IndexFilter,
+              ir.IndexExpand,
+              ir.IndexTile,
+              ir.ParLoop,
+              ir.CallSub,
+              ir.Store,
+            ),
+          ):
+            return None
+          for e in ir.stmt_exprs(sub):
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+                if not _is_exact_axis_index(x.index, aligned[x.buf.uid], iax_uid, n0_uids, local_defs):
+                  return None
+      for e in (s.count, *(v for _, v in s.values)):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var) and x.buf.uid in aligned:
+            if not _is_exact_axis_index(x.index, aligned[x.buf.uid], iax_uid, n0_uids, local_defs):
+              return None
+      upper_fn = _derive_expand_per_elem_upper(s, fn, aligned, n0_uids, scalar_defs, buf_to_arg_idx)
+      if upper_fn is None:
+        return None
+      exp_stmt = s
+      val_bufs = {vbuf.uid: vbuf for vbuf, _ in s.values}
+      off_uid = s.offsets.uid
+      tot_uid = s.total.uid
+      continue
+
+    if isinstance(s, ir.IndexMap) and exp_stmt is None:
+      if not _check_axis_map_stmt(s, aligned, n0_uids, scalar_defs, axis=0):
+        return None
+      continue
+
+    return None
+
+  if exp_stmt is None or upper_fn is None or off_uid is None or tot_uid is None:
+    return None
+
+  rkinds: list[str] = []
+  expected_off_len = ir.Prim("add", (exp_stmt.n, ir.Const(1, exp_stmt.n.type)), exp_stmt.n.type)
+  expected_off_key = _expr_key(_resolve_scalar_expr(expected_off_len, scalar_defs))
+  off_alloc = alloc_counts.get(off_uid)
+  off_alloc_key = _expr_key(_resolve_scalar_expr(off_alloc, scalar_defs)) if off_alloc is not None else None
+  for r in fn.results:
+    if not (isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)):
+      return None
+    if not _is_full_c_contiguous_result(r, scalar_defs):
+      return None
+    if r.buf.uid in val_bufs and r.shape and isinstance(r.shape[0], ir.Var) and r.shape[0].uid == tot_uid:
+      rkinds.append("concat")
+    elif r.buf.uid == off_uid and len(r.shape) == 1:
+      r0_key = _expr_key(_resolve_scalar_expr(r.shape[0], scalar_defs))
+      if r0_key != expected_off_key and (off_alloc_key is None or r0_key != off_alloc_key):
+        return None
+      rkinds.append("ragged_offsets")
+    else:
+      return None
+
+  return _ConcatStreamPlan(
+    kind="expand",
+    result_kinds=tuple(rkinds),
+    unknown_val_buf_names=frozenset(vb.name for vb in val_bufs.values()),
+    unknown_val_itemsize_sum=sum(vb.type.elt.itemsize for vb in val_bufs.values()),
+    per_elem_upper_fn=upper_fn,
+  )
+
+
+def _replace_floordiv_by_k(e: ir.Expr, i_out_uid: int, k_key: tuple, synth_var: ir.Var) -> ir.Expr:
+  """Replace ``floordiv(i_out, k)`` subexpressions with ``synth_var`` for repeat-index verification."""
+  if (
+    isinstance(e, ir.Prim)
+    and e.op == "floordiv"
+    and len(e.args) == 2
+    and isinstance(_strip_int_cast(e.args[0]), ir.Var)
+    and _strip_int_cast(e.args[0]).uid == i_out_uid
+    and _expr_key(e.args[1]) == k_key
+  ):
+    return synth_var
+  if isinstance(e, ir.Cast):
+    inner = _replace_floordiv_by_k(e.arg, i_out_uid, k_key, synth_var)
+    return e if inner is e.arg else ir.Cast(inner, e.type)
+  if isinstance(e, ir.Prim):
+    new_args = tuple(_replace_floordiv_by_k(a, i_out_uid, k_key, synth_var) for a in e.args)
+    if all(na is oa for na, oa in zip(new_args, e.args, strict=True)):
+      return e
+    return ir.Prim(e.op, new_args, e.type)
+  return e
+
+
+def _analyze_streamable_repeat(
+  fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
+) -> _ConcatStreamPlan | None:
+  """Verify ``fn`` performs fixed-factor axis-0 expansion (e.g. ``np.repeat(x, k)`` or
+  ``np.repeat(x, k, axis=0)``) whose output has shape ``(N * k, *tail)``."""
+  if axis != 0:
+    return None
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
+  if any(ax is not None and ax != 0 for ax in slice_axes):
+    return None
+  aligned, n0_uids, scalar_defs = _init_axis_context(fn, slice_axes, axis=0)
+  if not aligned or not fn.results:
+    return None
+
+  # Track vars equal to `N * k` (uid -> k_expr)
+  scaled_n0: dict[int, ir.Expr] = {}
+  repeat_out_bufs: dict[int, int] = {}  # buf_uid -> scaled_n0_uid
+
+  for s in fn.body:
+    if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
+      if isinstance(s, ir.Assign):
+        if _is_aligned_buf_alias_assign(s, aligned):
+          assert isinstance(s.value, ir.Var)
+          aligned[s.var.uid] = aligned[s.value.uid]
+        elif _stmt_touches_aligned(s, aligned):
+          return None
+        elif isinstance(s.value, ir.Var):
+          if s.value.uid in n0_uids:
+            n0_uids.add(s.var.uid)
+          elif s.value.uid in scaled_n0:
+            scaled_n0[s.var.uid] = scaled_n0[s.value.uid]
+        elif isinstance(s.value, ir.Prim) and s.value.op == "mul" and len(s.value.args) == 2:
+          a0, a1 = _strip_int_cast(s.value.args[0]), _strip_int_cast(s.value.args[1])
+          if isinstance(a0, ir.Var) and a0.uid in n0_uids and not _expr_mentions_any(a1, n0_uids):
+            scaled_n0[s.var.uid] = a1
+          elif isinstance(a1, ir.Var) and a1.uid in n0_uids and not _expr_mentions_any(a0, n0_uids):
+            scaled_n0[s.var.uid] = a0
+      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+        return None
+      continue
+
+    if isinstance(s, ir.IndexMap):
+      if s.ordered or not s.shape:
+        return None
+      d0 = s.shape[0]
+      if isinstance(d0, ir.Var) and d0.uid in n0_uids:
+        if not _check_axis_map_stmt(s, aligned, n0_uids, scalar_defs, axis=0):
+          return None
+        continue
+      if isinstance(d0, ir.Var) and d0.uid in scaled_n0:
+        if any(_expr_mentions_any(d, n0_uids | set(scaled_n0)) for d in s.shape[1:]):
+          return None
+        k_expr = _resolve_scalar_expr(scaled_n0[d0.uid], scalar_defs)
+        k_key = _expr_key(k_expr)
+        i_out = s.index[0]
+        local_defs = dict(scalar_defs)
+        local_defs.update(_collect_single_def_scalars(s.body))
+        synth_iax = ir.Var("_rep_iax", i_out.type)
+        out_info = _AlignedBufInfo(
+          rank=len(s.shape),
+          axis=0,
+          base_offset_uid=None,
+          axis_stride_factors=_shape_axis_stride_factors(s.shape, 0, local_defs),
+        )
+        coord_tainted: set[int] = {i_out.uid}
+        for sub in ir.walk_stmts(s.body):
+          if isinstance(
+            sub,
+            (
+              ir.IndexReduce,
+              ir.IndexScan,
+              ir.IndexScatter,
+              ir.IndexFilter,
+              ir.IndexExpand,
+              ir.IndexTile,
+              ir.ParLoop,
+              ir.CallSub,
+            ),
+          ):
+            return None
+          if isinstance(sub, ir.Assign):
+            if _expr_uses_tainted_value(sub.value, coord_tainted):
+              coord_tainted.add(sub.var.uid)
+          elif isinstance(sub, ir.If):
+            if _expr_uses_tainted_value(sub.cond, coord_tainted):
+              return None
+          elif isinstance(sub, ir.ForRange):
+            if any(_expr_uses_tainted_value(bnd, coord_tainted) for bnd in (sub.start, sub.stop, sub.step)):
+              return None
+          for e in ir.stmt_exprs(sub):
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Load) and isinstance(x.buf, ir.Var):
+                if x.buf.uid in aligned:
+                  res_idx = _resolve_scalar_expr(x.index, local_defs)
+                  rewritten = _replace_floordiv_by_k(res_idx, i_out.uid, k_key, synth_iax)
+                  if _expr_mentions_any(rewritten, {i_out.uid}):
+                    return None
+                  if not _is_exact_axis_index(rewritten, aligned[x.buf.uid], synth_iax.uid, n0_uids, local_defs):
+                    return None
+                elif _expr_mentions_any(x.index, coord_tainted):
+                  return None
+          if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            if sub.buf.uid in aligned:
+              return None
+            if _expr_uses_tainted_value(sub.value, coord_tainted):
+              return None
+            if not _is_exact_axis_index(sub.index, out_info, i_out.uid, {d0.uid}, local_defs):
+              return None
+            repeat_out_bufs[sub.buf.uid] = d0.uid
+        continue
+      return None
+
+    return None
+
+  if not repeat_out_bufs:
+    return None
+  for r in fn.results:
+    if not (
+      isinstance(r, ir.ArrayResult)
+      and isinstance(r.buf, ir.Var)
+      and r.buf.uid in repeat_out_bufs
+      and _is_full_c_contiguous_result(r, scalar_defs)
+      and r.shape
+      and isinstance(r.shape[0], ir.Var)
+      and r.shape[0].uid == repeat_out_bufs[r.buf.uid]
+    ):
+      return None
+
+  return _ConcatStreamPlan(kind="repeat", result_kinds=("concat",) * len(fn.results))
+
+
 def _scalar_cache_key(a: Any) -> tuple:
   val = a.item() if isinstance(a, np.generic) else a
   if isinstance(val, bool):
@@ -2843,37 +4733,37 @@ def _scalar_cache_key(a: Any) -> tuple:
   return (type(a).__name__, str(getattr(a, "dtype", None)), "other", val)
 
 
-def _cached_algebraic_summary(fn, args: tuple, slice_mask: list[bool], axis: int = 0):
+def _cached_algebraic_summary(fn, args: tuple, slice_spec: list[bool] | list[int | None], axis: int = 0):
   from .algebraic_properties import _elaborate_no_jit, inspect_algebraic_properties
   from .loop_lift import lift_loops
 
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
   has_closure = bool(getattr(fn, "__closure__", None))
   sig_key = None
   if not has_closure:
     sig_key = (
       fn.__code__,
-      axis,
-      tuple(slice_mask),
+      tuple(slice_axes),
       tuple(
         (
           "ndarray",
           a.ndim,
           str(a.dtype),
-          (*a.shape[:axis], *a.shape[axis + 1 :]) if m else a.shape,
+          (*a.shape[:ax], *a.shape[ax + 1 :]) if (ax is not None and a.ndim > ax) else a.shape,
         )
         if isinstance(a, np.ndarray)
         else _scalar_cache_key(a)
-        for a, m in zip(args, slice_mask, strict=True)
+        for a, ax in zip(args, slice_axes, strict=True)
       ),
     )
     cached = _SUMMARY_CACHE.get(sig_key)
     if cached is not None:
       return cached
-  # Shrink only sliced `axis` so other contraction/reshape dimensions stay exact
+  # Shrink only each argument's sliced axis so contraction/reshape dimensions stay exact
   tiny_args = []
-  for a, do_slice in zip(args, slice_mask, strict=True):
-    if isinstance(a, np.ndarray) and do_slice and a.ndim > axis:
-      tiny_shape = (*a.shape[:axis], min(int(a.shape[axis]), 4), *a.shape[axis + 1 :])
+  for a, ax in zip(args, slice_axes, strict=True):
+    if isinstance(a, np.ndarray) and ax is not None and a.ndim > ax:
+      tiny_shape = (*a.shape[:ax], min(int(a.shape[ax]), 4), *a.shape[ax + 1 :])
       tiny_args.append(np.zeros(tiny_shape, dtype=a.dtype))
     elif isinstance(a, np.ndarray):
       tiny_args.append(np.zeros(a.shape, dtype=a.dtype))
@@ -2890,6 +4780,32 @@ def _cached_algebraic_summary(fn, args: tuple, slice_mask: list[bool], axis: int
   if sig_key is not None:
     _SUMMARY_CACHE[sig_key] = result
   return result
+
+
+def _cached_elaborate_2d(
+  fn, args: tuple, slice_axes_0: list[int | None], slice_axes_1: list[int | None]
+) -> ir.Function | None:
+  from .algebraic_properties import _elaborate_no_jit
+  from .loop_lift import lift_loops
+
+  tiny_args = []
+  for a, ax0, ax1 in zip(args, slice_axes_0, slice_axes_1, strict=True):
+    if isinstance(a, np.ndarray):
+      shp = list(a.shape)
+      if ax0 is not None and a.ndim > ax0:
+        shp[ax0] = min(int(shp[ax0]), 4)
+      if ax1 is not None and a.ndim > ax1:
+        shp[ax1] = min(int(shp[ax1]), 5)
+      tiny_args.append(np.zeros(tuple(shp), dtype=a.dtype))
+    else:
+      tiny_args.append(a)
+  try:
+    el, _, _ = _elaborate_no_jit(fn, tuple(tiny_args), {})
+    if any(isinstance(s, ir.ForRange) for s in ir.walk_stmts(el.function.body)):
+      lift_loops(el.function)
+    return el.function
+  except Exception:  # noqa: BLE001
+    return None
 
 
 def _fmt_bytes(n: int) -> str:
@@ -2911,63 +4827,294 @@ def _budget_error(fn_name: str, report: FootprintReport, budget: int, reason: st
   )
 
 
-def _identify_stream_candidates(args: tuple) -> list[tuple[int, int, list[bool]]]:
-  """Return candidate ``(axis, extent, slice_mask)`` tuples across the largest input array.
+def _identify_stream_candidates(args: tuple) -> list[tuple[int, int, list[int | None]]]:
+  """Return candidate ``(axis, extent, slice_axes)`` tuples across the largest input array.
 
-  Always puts ``axis == 0`` first (when ``shape[0] > 1``), followed by non-0 axes
-  ordered by descending extent (e.g. vocab axis ``V`` in ``(B, V)``).
+  - Always puts ``axis == 0`` first (when ``shape[0] > 1``), followed by non-0 axes
+    ordered by descending extent (e.g. vocab axis ``V`` in ``(B, V)`` or contraction axis ``K``).
+  - Supports per-argument ``slice_axes: list[int | None]`` so cross-axis contractions like
+    ``A(M, K) @ B(K, N)`` propose ``[1, 0]`` (slicing ``A`` on axis 1 and ``B`` on axis 0).
+  - Also proposes single-array slices when multiple inputs coincidentally share an extent
+    (e.g. pairwise ``Q(N, D)`` and ``R(N, D)``).
   """
   arr_entries = [(i, a) for i, a in enumerate(args) if isinstance(a, np.ndarray) and a.ndim >= 1]
   if not arr_entries:
     return []
-  _, largest = max(arr_entries, key=lambda item: item[1].nbytes)
-  candidates: list[tuple[int, int, list[bool]]] = []
+  largest_idx, largest = max(arr_entries, key=lambda item: item[1].nbytes)
+  candidates: list[tuple[int, int, list[int | None]]] = []
+  seen: set[tuple[int | None, ...]] = set()
+
+  def _add(primary_ax: int, extent: int, sa: list[int | None]) -> None:
+    key = tuple(sa)
+    if key not in seen:
+      seen.add(key)
+      candidates.append((primary_ax, extent, sa))
+
   axes_order: list[int] = []
   if largest.shape[0] > 1:
     axes_order.append(0)
   non0 = [ax for ax in range(1, largest.ndim) if largest.shape[ax] > 1]
   non0.sort(key=lambda ax: -largest.shape[ax])
   axes_order.extend(non0)
+
   for ax in axes_order:
     n_ax = int(largest.shape[ax])
-    mask = [isinstance(a, np.ndarray) and a.ndim > ax and int(a.shape[ax]) == n_ax for a in args]
-    candidates.append((ax, n_ax, mask))
+    # 1. Same-axis pairing across all args matching n_ax at `ax`
+    same_axes: list[int | None] = [
+      ax if (isinstance(a, np.ndarray) and a.ndim > ax and int(a.shape[ax]) == n_ax) else None for a in args
+    ]
+    _add(ax, n_ax, same_axes)
+
+    # 2. Cross-axis pairing (e.g. A(M, K) @ B(K, N) -> [1, 0])
+    cross_axes = list(same_axes)
+    alt_axes = list(same_axes)
+    has_cross = False
+    has_alt = False
+    for j, a in enumerate(args):
+      if j == largest_idx or not isinstance(a, np.ndarray):
+        continue
+      other_matches = [k for k in range(a.ndim) if k != ax and int(a.shape[k]) == n_ax]
+      if not other_matches:
+        continue
+      if cross_axes[j] is None:
+        cross_axes[j] = other_matches[0]
+        alt_axes[j] = other_matches[0]
+        has_cross = True
+      else:
+        # Square/equal-dim arg matching both `ax` and `other_matches[0]` (e.g. A(M, K) @ B(K, K))
+        alt_axes[j] = other_matches[0]
+        has_alt = True
+    if has_cross:
+      _add(ax, n_ax, cross_axes)
+    if has_alt:
+      _add(ax, n_ax, alt_axes)
+
+    # 3. Single-array slice when multiple args happened to share n_ax on `ax`
+    if sum(x is not None for x in same_axes) > 1:
+      single_axes: list[int | None] = [ax if j == largest_idx else None for j in range(len(args))]
+      _add(ax, n_ax, single_axes)
+
   return candidates
 
 
-def _slice_args_axis(args: tuple, slice_mask: list[bool], axis: int, start: int, stop: int) -> tuple:
-  sl = (slice(None),) * axis + (slice(start, stop),)
-  return tuple(a[sl] if do_slice else a for a, do_slice in zip(args, slice_mask, strict=True))
+def _slice_args_axes(args: tuple, slice_axes: list[int | None], start: int, stop: int) -> tuple:
+  out = []
+  for a, ax in zip(args, slice_axes, strict=True):
+    if ax is not None and hasattr(a, "ndim") and hasattr(a, "__getitem__") and a.ndim > ax:
+      sl = (slice(None),) * ax + (slice(start, stop),)
+      out.append(a[sl])
+    else:
+      out.append(a)
+  return tuple(out)
+
+
+def _slice_args_axis(args: tuple, slice_spec: list[bool] | list[int | None], axis: int, start: int, stop: int) -> tuple:
+  return _slice_args_axes(args, _normalize_slice_axes(slice_spec, axis), start, stop)
+
+
+def _slice_args_2d(
+  args: tuple,
+  slice_axes_0: list[int | None],
+  start0: int,
+  stop0: int,
+  slice_axes_1: list[int | None],
+  start1: int,
+  stop1: int,
+) -> tuple:
+  out = []
+  for a, ax0, ax1 in zip(args, slice_axes_0, slice_axes_1, strict=True):
+    if not isinstance(a, np.ndarray) or (ax0 is None and ax1 is None):
+      out.append(a)
+      continue
+    sl: list[slice] = [slice(None)] * a.ndim
+    if ax0 is not None and a.ndim > ax0:
+      sl[ax0] = slice(start0, stop0)
+    if ax1 is not None and a.ndim > ax1:
+      sl[ax1] = slice(start1, stop1)
+    out.append(a[tuple(sl)])
+  return tuple(out)
+
+
+def _unknown_allocs_allowed(unknown_allocs: tuple[str, ...], allowed_prefixes: frozenset[str], max_count: int) -> bool:
+  if not unknown_allocs:
+    return True
+  if not allowed_prefixes or len(unknown_allocs) > max_count:
+    return False
+  return all(u.rsplit("_", 1)[0] in allowed_prefixes for u in unknown_allocs)
 
 
 def _choose_chunk_size(
   spec_fn: ir.Function,
   args: tuple,
-  slice_mask: list[bool],
+  slice_spec: list[bool] | list[int | None],
   axis: int,
   extent: int,
   budget: int,
   full_peak: int,
   *,
   max_device_chunks: int | None = None,
+  extra_per_elem_bytes: int = 0,
+  allowed_unknown_prefixes: frozenset[str] = frozenset(),
+  allowed_unknown_count: int = 0,
 ) -> int | None:
-  """Select the largest chunk size along ``axis`` whose estimated peak live bytes stay within ``budget``
-  with zero unbounded/unknown allocations."""
+  """Select the largest chunk size along ``slice_spec`` whose estimated peak live bytes stay within
+  ``budget`` with zero unbounded/unknown allocations."""
+  slice_axes = _normalize_slice_axes(slice_spec, axis)
   if full_peak <= 0:
-    sample_args = _slice_args_axis(args, slice_mask, axis, 0, extent)
+    sample_args = _slice_args_axes(args, slice_axes, 0, extent)
     rep = estimate_peak_footprint(spec_fn, list(sample_args), max_device_chunks=max_device_chunks)
-    return extent if (rep.peak_bytes <= budget and not rep.unknown_allocs) else None
+    ok_unk = _unknown_allocs_allowed(rep.unknown_allocs, allowed_unknown_prefixes, allowed_unknown_count)
+    return extent if (rep.peak_bytes + extent * extra_per_elem_bytes <= budget and ok_unk) else None
   est = max(1, int(extent * (budget / full_peak) * 0.85))
   chunk = min(extent - 1, est)
   while chunk >= 1:
-    sample_args = _slice_args_axis(args, slice_mask, axis, 0, chunk)
+    sample_args = _slice_args_axes(args, slice_axes, 0, chunk)
     sample_leaves = list(sample_args)
     rep = estimate_peak_footprint(spec_fn, sample_leaves, max_device_chunks=max_device_chunks)
-    if rep.peak_bytes <= budget and not rep.unknown_allocs:
+    ok_unk = _unknown_allocs_allowed(rep.unknown_allocs, allowed_unknown_prefixes, allowed_unknown_count)
+    if rep.peak_bytes + chunk * extra_per_elem_bytes <= budget and ok_unk:
       return chunk
     if chunk == 1:
       return None
     chunk = max(1, chunk // 2)
+  return None
+
+
+@dataclass(frozen=True)
+class _Map2DStreamPlan:
+  out_ax0: int
+  extent0: int
+  slice_axes_0: list[int | None]
+  chunk0: int
+  out_ax1: int
+  extent1: int
+  slice_axes_1: list[int | None]
+  chunk1: int
+
+
+def _choose_chunk_size_2d(
+  spec_fn: ir.Function,
+  args: tuple,
+  slice_axes_0: list[int | None],
+  extent0: int,
+  slice_axes_1: list[int | None],
+  extent1: int,
+  budget: int,
+  full_peak: int,
+  *,
+  max_device_chunks: int | None = None,
+) -> tuple[int, int] | None:
+  """Select balanced 2D tile extents ``(chunk0, chunk1)`` keeping peak working set <= ``budget``."""
+  if full_peak > budget > 0:
+    scale = math.sqrt((budget / full_peak) * 0.85)
+    c0 = max(1, min(extent0, int(extent0 * scale)))
+    c1 = max(1, min(extent1, int(extent1 * scale)))
+    if c0 == extent0 and c1 == extent1:
+      if c0 >= c1 and c0 > 1:
+        c0 = max(1, c0 // 2)
+      elif c1 > 1:
+        c1 = max(1, c1 // 2)
+  else:
+    c0, c1 = max(1, extent0 // 2), max(1, extent1 // 2)
+
+  while True:
+    sample = _slice_args_2d(args, slice_axes_0, 0, c0, slice_axes_1, 0, c1)
+    rep = estimate_peak_footprint(spec_fn, list(sample), max_device_chunks=max_device_chunks)
+    if rep.peak_bytes <= budget and not rep.unknown_allocs:
+      return c0, c1
+    if c0 == 1 and c1 == 1:
+      return None
+    if c0 >= c1 and c0 > 1:
+      c0 = max(1, c0 // 2)
+    else:
+      c1 = max(1, c1 // 2)
+
+
+def _find_2d_map_plan(
+  jfn,
+  spec_fn: ir.Function,
+  args: tuple,
+  budget: int,
+  full_peak: int,
+  max_dev_chunks: int | None,
+) -> _Map2DStreamPlan | None:
+  """Find two independent output axes ``(out_ax0, out_ax1)`` and balanced 2D tile sizes
+  ``(chunk0, chunk1)`` that keep peak live memory strictly within ``budget``."""
+  single_cands: list[tuple[int, list[int | None]]] = []
+  seen_sa: set[tuple[int | None, ...]] = set()
+  for i, a in enumerate(args):
+    if not isinstance(a, np.ndarray) or a.ndim < 1:
+      continue
+    for ax in range(a.ndim):
+      n_ax = int(a.shape[ax])
+      if n_ax <= 1:
+        continue
+      single: list[int | None] = [ax if j == i else None for j in range(len(args))]
+      matched: list[int | None] = [
+        ax if (isinstance(b, np.ndarray) and b.ndim > ax and int(b.shape[ax]) == n_ax) else None for b in args
+      ]
+      for sa in (matched, single):
+        key = tuple(sa)
+        if key not in seen_sa:
+          seen_sa.add(key)
+          single_cands.append((n_ax, sa))
+
+  verified_1d: list[tuple[int, int, list[int | None]]] = []
+  for extent, sa in single_cands:
+    _, elab_fn = _cached_algebraic_summary(jfn.fn, args, sa)
+    if elab_fn is None or _uses_axis_extent_or_coord_as_value(elab_fn, sa):
+      continue
+    out_ax = _find_independent_output_axis(elab_fn, sa)
+    if out_ax is not None:
+      verified_1d.append((out_ax, extent, sa))
+
+  if len(verified_1d) < 2:
+    return None
+
+  # Try distinct output-axis pairs, prioritizing largest 2D area first
+  pairs: list[tuple[int, int, list[int | None], int, int, list[int | None]]] = []
+  for idx_a in range(len(verified_1d)):
+    out_a, ext_a, sa_a = verified_1d[idx_a]
+    for idx_b in range(idx_a + 1, len(verified_1d)):
+      out_b, ext_b, sa_b = verified_1d[idx_b]
+      if out_a == out_b:
+        continue
+      if any(a0 is not None and a1 is not None and a0 == a1 for a0, a1 in zip(sa_a, sa_b, strict=True)):
+        continue
+      if out_a < out_b:
+        pairs.append((out_a, ext_a, sa_a, out_b, ext_b, sa_b))
+      else:
+        pairs.append((out_b, ext_b, sa_b, out_a, ext_a, sa_a))
+  pairs.sort(key=lambda item: -(item[1] * item[4]))
+
+  for out_ax0, ext0, sa0, out_ax1, ext1, sa1 in pairs:
+    joint_fn = _cached_elaborate_2d(jfn.fn, args, sa0, sa1)
+    if joint_fn is None:
+      continue
+    if _uses_axis_extent_or_coord_as_value(joint_fn, sa0) or _uses_axis_extent_or_coord_as_value(joint_fn, sa1):
+      continue
+    _, n0_uids, _ = _init_axis_context(joint_fn, sa0)
+    _, n1_uids, _ = _init_axis_context(joint_fn, sa1)
+    if not n0_uids or not n1_uids or (n0_uids & n1_uids):
+      continue
+    if _find_independent_output_axis(joint_fn, sa0) != out_ax0:
+      continue
+    if _find_independent_output_axis(joint_fn, sa1) != out_ax1:
+      continue
+    chunks = _choose_chunk_size_2d(
+      spec_fn, args, sa0, ext0, sa1, ext1, budget, full_peak, max_device_chunks=max_dev_chunks
+    )
+    if chunks is not None:
+      return _Map2DStreamPlan(
+        out_ax0=out_ax0,
+        extent0=ext0,
+        slice_axes_0=sa0,
+        chunk0=chunks[0],
+        out_ax1=out_ax1,
+        extent1=ext1,
+        slice_axes_1=sa1,
+        chunk1=chunks[1],
+      )
   return None
 
 
@@ -3119,11 +5266,12 @@ def run_with_vram_budget(
 
   - Fits within budget: executes directly with zero chunking overhead (and zero
     arena eviction in ``auto_mode`` so CUDA Graphs and warm arenas stay hot).
-  - Exceeds budget & algebraically streamable (pointwise axis-0 map, associative
-    single/multi-output reduction or batch accumulation along axis 0 or non-0 reduction
-    axis, or associative 1D/ND prefix scan): automatically streams chunks keeping peak
-    working set within budget, re-checking live ``cuMemGetInfo`` between chunks in
-    ``auto_mode`` to adapt to external VRAM pressure.
+  - Exceeds budget & algebraically streamable (1D/2D independent maps, associative
+    reductions & weighted-mean ``mean``/``grad(mean)`` reductions along axis 0, non-0
+    axes, or cross-axis ``K`` contractions, associative 1D/ND prefix scans,
+    ``IndexScatter``, ``IndexFilter``, ``IndexExpand``/``repeat``): automatically
+    streams chunks keeping peak working set within budget, re-checking live
+    ``cuMemGetInfo`` between chunks in ``auto_mode`` to adapt to external VRAM pressure.
   - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
   """
   call_kwargs = dict(kwargs) if kwargs else {}
@@ -3182,7 +5330,60 @@ def run_with_vram_budget(
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
 
-  if auto_mode:
+  # Check if unknown_allocs are strictly accounted for by a bounded IndexExpand (e.g. par.flatmap)
+  expand_override: tuple[int, list[int | None], _ConcatStreamPlan, int, frozenset[str], int] | None = None
+  expand_args = _bind_kwargs_to_positional(jfn.fn, args, call_kwargs) if call_kwargs else args
+  if (
+    report.unknown_allocs
+    and expand_args is not None
+    and all(isinstance(a, (np.ndarray, int, float, bool, np.generic)) for a in expand_args)
+  ):
+    for cand_ax, cand_ext, cand_sa in _identify_stream_candidates(expand_args):
+      if cand_ax != 0:
+        continue
+      _, cand_elab = _cached_algebraic_summary(jfn.fn, expand_args, cand_sa, axis=0)
+      if cand_elab is None or _uses_axis_extent_or_coord_as_value(cand_elab, cand_sa, axis=0):
+        continue
+      exp_plan = _analyze_streamable_expand(cand_elab, cand_sa, axis=0)
+      if exp_plan is None or exp_plan.per_elem_upper_fn is None:
+        continue
+      prefixes = frozenset(n.rsplit("_", 1)[0] for n in exp_plan.unknown_val_buf_names)
+      max_cnt = len(exp_plan.unknown_val_buf_names)
+      if not _unknown_allocs_allowed(report.unknown_allocs, prefixes, max_cnt):
+        continue
+      max_c = exp_plan.per_elem_upper_fn(expand_args)
+      if max_c is None:
+        continue
+      extra_pe = int(max_c) * exp_plan.unknown_val_itemsize_sum
+      expand_override = (cand_ext, cand_sa, exp_plan, extra_pe, prefixes, max_cnt)
+      break
+
+  if expand_override is not None:
+    exp_ext, _, _, exp_extra_pe, _, _ = expand_override
+    base_bytes = report.additional_peak_bytes if auto_mode else report.peak_bytes
+    eff_full_peak = base_bytes + exp_ext * exp_extra_pe
+    if eff_full_peak <= budget:
+      try:
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      finally:
+        if not auto_mode:
+          _maybe_release_cuda_arenas(backend_name)
+    if auto_mode:
+      _maybe_release_cuda_arenas(backend_name)
+      live2 = _live_cuda_budget()
+      if live2 is not None:
+        budget, free_vram, total_vram = live2
+        if eff_full_peak <= budget:
+          res = spec._run(leaves)
+          for original, converted in fixups:
+            if original.flags.writeable:
+              np.copyto(original, converted, casting="unsafe")
+          return res
+  elif auto_mode:
     if report.unknown_allocs:
       raise _budget_error(
         jfn.fn.__name__,
@@ -3252,112 +5453,257 @@ def run_with_vram_budget(
 
   from .algebraic_properties import PrimarySummary
 
-  chosen: tuple[str, int, int, list[bool], int, Any] | None = None
+  chosen: tuple[str, int, int, list[int | None], int, Any, int, frozenset[str], int] | None = None
+  chosen_2d: _Map2DStreamPlan | None = None
   first_reason: str | None = None
 
-  for axis, extent, slice_mask in candidates:
-    summary, elab_fn = _cached_algebraic_summary(jfn.fn, args, slice_mask, axis=axis)
-    if summary is None or elab_fn is None:
-      if first_reason is None:
-        first_reason = "algebraic streamability could not be proven"
-      continue
-
-    if _uses_axis_extent_or_coord_as_value(elab_fn, slice_mask, axis=axis):
-      if first_reason is None:
-        first_reason = "computation depends on the full leading extent or global row index and cannot be chunk-streamed"
-      continue
-
-    mode: str | None = None
-    plan: Any = None
-
-    # Mode 1: Pointwise / row-independent map along axis 0
-    if axis == 0:
-      has_pointwise_axis0 = isinstance(summary.output, PrimarySummary) and any(
-        r.axis == 0 for r in summary.output.pointwise_axes
-      )
-      if _is_axis0_row_independent(elab_fn, slice_mask) and (
-        not isinstance(summary.output, PrimarySummary) or has_pointwise_axis0
-      ):
-        mode = "map"
-
-    # Mode 2: Single- or multi-output associative reduction along `axis` (axis 0 OR non-0 axis like vocab V)
-    if mode is None:
-      red_plan = _analyze_streamable_reduce(elab_fn, slice_mask, axis=axis)
-      if red_plan is not None:
-        mode = "reduce"
-        plan = red_plan
-
-    # Mode 3: 1D or batched ND associative prefix scan along `axis`
-    if mode is None:
-      scan_plan = _analyze_streamable_scan(elab_fn, slice_mask, axis=axis)
-      if scan_plan is not None:
-        mode = "scan"
-        plan = scan_plan
-
-    if mode is None:
-      if first_reason is None:
-        first_reason = "operation is neither pointwise along axis 0 nor a proven associative reduction/scan"
-      continue
-
+  if expand_override is not None:
+    exp_ext, exp_sa, exp_plan, exp_extra_pe, exp_prefixes, exp_max_cnt = expand_override
+    eff_full = report.peak_bytes + exp_ext * exp_extra_pe
     chunk_sz = _choose_chunk_size(
-      spec.function, args, slice_mask, axis, extent, budget, report.peak_bytes, max_device_chunks=max_dev_chunks
+      spec.function,
+      args,
+      exp_sa,
+      0,
+      exp_ext,
+      budget,
+      eff_full,
+      max_device_chunks=max_dev_chunks,
+      extra_per_elem_bytes=exp_extra_pe,
+      allowed_unknown_prefixes=exp_prefixes,
+      allowed_unknown_count=exp_max_cnt,
     )
-    if chunk_sz is None:
-      if first_reason is None:
-        first_reason = "even a 1-row chunk exceeds vram_budget_bytes (fixed weights or intermediates too large)"
-      continue
+    if chunk_sz is not None:
+      chosen = ("concat", 0, exp_ext, exp_sa, chunk_sz, exp_plan, exp_extra_pe, exp_prefixes, exp_max_cnt)
+    else:
+      first_reason = "even a 1-row expand chunk exceeds vram_budget_bytes"
+  else:
+    for axis, extent, slice_axes in candidates:
+      summary, elab_fn = _cached_algebraic_summary(jfn.fn, args, slice_axes, axis=axis)
+      if summary is None or elab_fn is None:
+        if first_reason is None:
+          first_reason = "algebraic streamability could not be proven"
+        continue
 
-    chosen = (mode, axis, extent, slice_mask, chunk_sz, plan)
-    break
+      uses_n_or_coord = _uses_axis_extent_or_coord_as_value(elab_fn, slice_axes, axis=axis)
+      mode: str | None = None
+      plan: Any = None
 
-  if chosen is None:
+      if uses_n_or_coord:
+        # Only strictly proven weighted-mean reductions (`mean` / `grad(mean)`) may use `N`!
+        red_plan = _analyze_streamable_reduce(elab_fn, slice_axes, axis=axis, track_n_degree=True)
+        if red_plan is not None:
+          mode = "reduce"
+          plan = red_plan
+        else:
+          if first_reason is None:
+            first_reason = (
+              "computation depends on the full leading extent or global row index and cannot be chunk-streamed"
+            )
+          continue
+      else:
+        # Mode 1: Pointwise / independent map along any single output axis
+        out_ax = _find_independent_output_axis(elab_fn, slice_axes, axis=axis)
+        if out_ax is not None:
+          has_pointwise_ax = isinstance(summary.output, PrimarySummary) and any(
+            r.axis == out_ax for r in summary.output.pointwise_axes
+          )
+          if out_ax != 0 or not isinstance(summary.output, PrimarySummary) or has_pointwise_ax:
+            mode = "map"
+            plan = out_ax
+
+        # Mode 2: Single- or multi-output associative reduction along `slice_axes`
+        # (axis 0, non-0 axis like vocab V, or cross-axis K-contraction like A[:, k] @ B[k, :])
+        if mode is None:
+          red_plan = _analyze_streamable_reduce(elab_fn, slice_axes, axis=axis)
+          if red_plan is not None:
+            mode = "reduce"
+            plan = red_plan
+
+        # Mode 3: 1D or batched ND associative prefix scan along `axis`
+        if mode is None:
+          scan_plan = _analyze_streamable_scan(elab_fn, slice_axes, axis=axis)
+          if scan_plan is not None:
+            mode = "scan"
+            plan = scan_plan
+
+        # Mode 4: IndexScatter (fresh identity merge, copy-chained target, or in-place target)
+        if mode is None:
+          sc_plan = _analyze_streamable_scatter(elab_fn, slice_axes, axis=axis)
+          if sc_plan is not None:
+            mode = "scatter"
+            plan = sc_plan
+
+        # Mode 5: IndexFilter (`x[x > thresh]`, `x[mask]`, `par.filter`) & fixed `np.repeat(x, k)`
+        if mode is None and axis == 0:
+          filt_plan = _analyze_streamable_filter(elab_fn, slice_axes, axis=0)
+          if filt_plan is not None:
+            mode = "concat"
+            plan = filt_plan
+        if mode is None and axis == 0:
+          rep_plan = _analyze_streamable_repeat(elab_fn, slice_axes, axis=0)
+          if rep_plan is not None:
+            mode = "concat"
+            plan = rep_plan
+
+      if mode is None:
+        if first_reason is None:
+          first_reason = (
+            "operation is neither an independent map/filter/expand nor a proven associative reduction/scan/scatter"
+          )
+        continue
+
+      chunk_sz = _choose_chunk_size(
+        spec.function, args, slice_axes, axis, extent, budget, report.peak_bytes, max_device_chunks=max_dev_chunks
+      )
+      if chunk_sz is None:
+        if first_reason is None:
+          first_reason = "even a 1-row chunk exceeds vram_budget_bytes (fixed weights or intermediates too large)"
+        continue
+
+      chosen = (mode, axis, extent, slice_axes, chunk_sz, plan, 0, frozenset(), 0)
+      break
+
+    # Fallback when 1D chunking fails: try 2D nested output chunking (e.g. huge (M, N) matmul or pairwise)
+    if chosen is None:
+      chosen_2d = _find_2d_map_plan(jfn, spec.function, args, budget, report.peak_bytes, max_dev_chunks)
+
+  if chosen is None and chosen_2d is None:
     raise _budget_error(
       jfn.fn.__name__,
       report,
       budget,
-      first_reason or "operation is neither pointwise along axis 0 nor a proven associative reduction/scan",
+      first_reason
+      or "operation is neither an independent map/filter/expand nor a proven associative reduction/scan/scatter",
     )
 
-  mode, axis, extent, slice_mask, chunk_sz, plan = chosen
-
-  def _adapt_chunk_sz(cur_chunk_sz: int, cur_budget: int) -> tuple[int, int]:
-    if not auto_mode:
-      return cur_chunk_sz, cur_budget
-    live = _live_cuda_budget()
-    if live is None:
-      return cur_chunk_sz, cur_budget
-    live_budget = live[0]
-    if live_budget < cur_budget:
-      new_sz = _choose_chunk_size(
-        spec.function, args, slice_mask, axis, extent, live_budget, report.peak_bytes, max_device_chunks=max_dev_chunks
-      )
-      if new_sz is None:
-        raise _budget_error(
-          jfn.fn.__name__, report, live_budget, "live free VRAM dropped below 1-row minimum during streaming"
-        )
-      return min(cur_chunk_sz, new_sz), live_budget
-    return cur_chunk_sz, cur_budget
-
   try:
+    if chosen_2d is not None:
+      p2 = chosen_2d
+      c0, c1 = p2.chunk0, p2.chunk1
+      out_leaves_2d: list[np.ndarray] | None = None
+      template_2d = None
+      pending_rects: list[tuple[int, int, int, int]] = [(0, p2.extent0, 0, p2.extent1)]
+      while pending_rects:
+        rect_r0, rect_r1, rect_c0, rect_c1 = pending_rects.pop()
+        start0 = rect_r0
+        while start0 < rect_r1:
+          stop0 = min(start0 + c0, rect_r1)
+          start1 = rect_c0
+          shrunk_mid_row = False
+          while start1 < rect_c1:
+            stop1 = min(start1 + c1, rect_c1)
+            tile_args = _slice_args_2d(args, p2.slice_axes_0, start0, stop0, p2.slice_axes_1, start1, stop1)
+            part = _run_chunk_direct(jfn, tile_args, backend_name)
+            p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
+            if out_leaves_2d is None:
+              template_2d = _structure_template(part)
+              out_leaves_2d = []
+              for lp in p_leaves:
+                full_shp = list(lp.shape)
+                full_shp[p2.out_ax0] = p2.extent0
+                full_shp[p2.out_ax1] = p2.extent1
+                out_leaves_2d.append(np.empty(tuple(full_shp), dtype=lp.dtype))
+            for dst, lp in zip(out_leaves_2d, p_leaves, strict=True):
+              sl_w: list[slice] = [slice(None)] * dst.ndim
+              sl_w[p2.out_ax0] = slice(start0, stop0)
+              sl_w[p2.out_ax1] = slice(start1, stop1)
+              dst[tuple(sl_w)] = lp
+            del p_leaves, part
+            _maybe_release_cuda_arenas(backend_name)
+            start1 = stop1
+            has_more = start1 < rect_c1 or stop0 < rect_r1 or bool(pending_rects)
+            if auto_mode and has_more:
+              live = _live_cuda_budget()
+              if live is not None and live[0] < budget:
+                new_2d = _choose_chunk_size_2d(
+                  spec.function,
+                  args,
+                  p2.slice_axes_0,
+                  p2.extent0,
+                  p2.slice_axes_1,
+                  p2.extent1,
+                  live[0],
+                  report.peak_bytes,
+                  max_device_chunks=max_dev_chunks,
+                )
+                if new_2d is None:
+                  raise _budget_error(
+                    jfn.fn.__name__,
+                    report,
+                    live[0],
+                    "live free VRAM dropped below 1x1 tile minimum during 2D streaming",
+                  )
+                c0, c1 = min(c0, new_2d[0]), min(c1, new_2d[1])
+                budget = live[0]
+                if start1 < rect_c1 and (stop0 - start0) > c0:
+                  # Split unfinished remainder of the current row strip into sub-rows of height `c0`
+                  if stop0 < rect_r1:
+                    pending_rects.append((stop0, rect_r1, rect_c0, rect_c1))
+                  pending_rects.append((start0, stop0, start1, rect_c1))
+                  shrunk_mid_row = True
+                  break
+          if shrunk_mid_row:
+            break
+          start0 = stop0
+      assert out_leaves_2d is not None
+      return _unflatten_runtime_result(template_2d, out_leaves_2d)
+
+    assert chosen is not None
+    mode, axis, extent, slice_axes, chunk_sz, plan, extra_pe_b, unk_prefixes, unk_max_cnt = chosen
+    eff_full_peak = report.peak_bytes + extent * extra_pe_b
+
+    def _adapt_chunk_sz(cur_chunk_sz: int, cur_budget: int) -> tuple[int, int]:
+      if not auto_mode:
+        return cur_chunk_sz, cur_budget
+      live = _live_cuda_budget()
+      if live is None:
+        return cur_chunk_sz, cur_budget
+      live_budget = live[0]
+      if live_budget < cur_budget:
+        new_sz = _choose_chunk_size(
+          spec.function,
+          args,
+          slice_axes,
+          axis,
+          extent,
+          live_budget,
+          eff_full_peak,
+          max_device_chunks=max_dev_chunks,
+          extra_per_elem_bytes=extra_pe_b,
+          allowed_unknown_prefixes=unk_prefixes,
+          allowed_unknown_count=unk_max_cnt,
+        )
+        if new_sz is None:
+          raise _budget_error(
+            jfn.fn.__name__, report, live_budget, "live free VRAM dropped below 1-row minimum during streaming"
+          )
+        return min(cur_chunk_sz, new_sz), live_budget
+      return cur_chunk_sz, cur_budget
+
     if mode == "map":
+      out_ax = int(plan)
       out_arr = None
       out_tuple: list[np.ndarray] | None = None
       start = 0
       while start < extent:
         stop = min(start + chunk_sz, extent)
-        part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
+        part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, start, stop), backend_name)
+        sl_write = (slice(None),) * out_ax + (slice(start, stop),)
         if isinstance(part, tuple):
           leaves_part = [np.asarray(p) for p in part]
           if out_tuple is None:
-            out_tuple = [np.empty((extent, *lp.shape[1:]), dtype=lp.dtype) for lp in leaves_part]
+            out_tuple = [
+              np.empty((*lp.shape[:out_ax], extent, *lp.shape[out_ax + 1 :]), dtype=lp.dtype) for lp in leaves_part
+            ]
           for dst, lp in zip(out_tuple, leaves_part, strict=True):
-            dst[start:stop] = lp
+            dst[sl_write] = lp
           del leaves_part
         else:
           part_np = np.asarray(part)
           if out_arr is None:
-            out_arr = np.empty((extent, *part_np.shape[1:]), dtype=part_np.dtype)
-          out_arr[start:stop] = part_np
+            out_arr = np.empty((*part_np.shape[:out_ax], extent, *part_np.shape[out_ax + 1 :]), dtype=part_np.dtype)
+          out_arr[sl_write] = part_np
           del part_np
         del part
         _maybe_release_cuda_arenas(backend_name)
@@ -3369,18 +5715,32 @@ def run_with_vram_budget(
     if mode == "reduce":
       assert isinstance(plan, _ReduceStreamPlan)
       acc_leaves: list[Any] | None = None
+      weighted_orig_meta: dict[int, tuple[bool, Any]] = {}
       template = None
       start = 0
       while start < extent:
         stop = min(start + chunk_sz, extent)
-        part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
+        chunk_len = stop - start
+        part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, start, stop), backend_name)
         p_leaves = [_materialize_host_leaf(x) for x in _flatten_runtime_result(part)]
         if acc_leaves is None:
           template = _structure_template(part)
           acc_leaves = list(p_leaves)
+          for grp in plan.groups:
+            if grp.weighted_mean:
+              ri = grp.result_indices[0]
+              leaf = acc_leaves[ri]
+              if isinstance(leaf, np.ndarray):
+                weighted_orig_meta[ri] = (True, leaf.dtype)
+              else:
+                weighted_orig_meta[ri] = (False, type(leaf))
+              acc_leaves[ri] = np.asarray(leaf, dtype=np.float64) * float(chunk_len)
         else:
           for grp in plan.groups:
-            if len(grp.result_indices) == 1:
+            if grp.weighted_mean:
+              ri = grp.result_indices[0]
+              acc_leaves[ri] = acc_leaves[ri] + np.asarray(p_leaves[ri], dtype=np.float64) * float(chunk_len)
+            elif len(grp.result_indices) == 1:
               ri = grp.result_indices[0]
               acc_leaves[ri] = grp.merge_fn(acc_leaves[ri], p_leaves[ri])
             else:
@@ -3395,7 +5755,95 @@ def run_with_vram_budget(
         if start < extent:
           chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
       assert acc_leaves is not None
+      for ri, (is_arr, orig_meta) in weighted_orig_meta.items():
+        avg = acc_leaves[ri] / float(extent)
+        if is_arr:
+          acc_leaves[ri] = avg.astype(orig_meta, copy=False)
+        else:
+          acc_leaves[ri] = orig_meta(avg.item())
       return _unflatten_runtime_result(template, acc_leaves)
+
+    if mode == "scatter":
+      assert isinstance(plan, _ScatterStreamPlan)
+      acc_leaves_sc: list[Any] | None = None
+      template_sc = None
+      cur_args = list(args)
+      start = 0
+      while start < extent:
+        stop = min(start + chunk_sz, extent)
+        chunk_args = _slice_args_axes(tuple(cur_args), slice_axes, start, stop)
+        part = _run_chunk_direct(jfn, chunk_args, backend_name)
+        if plan.n_results == 0:
+          del part
+        else:
+          p_leaves = [_materialize_host_leaf(x) for x in _flatten_runtime_result(part)]
+          if acc_leaves_sc is None:
+            template_sc = _structure_template(part)
+            acc_leaves_sc = list(p_leaves)
+          else:
+            for tgt in plan.targets:
+              ri = tgt.result_idx
+              if tgt.mode == "fresh_merge":
+                assert tgt.merge_fn is not None
+                acc_leaves_sc[ri] = tgt.merge_fn(acc_leaves_sc[ri], p_leaves[ri])
+              else:
+                # copy_chain or inplace: latest chunk already folded prior state
+                acc_leaves_sc[ri] = p_leaves[ri]
+          # Feed updated target array into the next chunk for copy_chain / inplace
+          for tgt in plan.targets:
+            if tgt.target_arg_idx is not None:
+              ri = tgt.result_idx
+              if tgt.mode == "copy_chain":
+                cur_args[tgt.target_arg_idx] = acc_leaves_sc[ri]
+              elif tgt.mode == "inplace":
+                orig_arr = args[tgt.target_arg_idx]
+                if isinstance(orig_arr, np.ndarray) and orig_arr.flags.writeable and acc_leaves_sc[ri] is not orig_arr:
+                  np.copyto(orig_arr, np.asarray(acc_leaves_sc[ri]))
+                  acc_leaves_sc[ri] = orig_arr
+          del p_leaves, part
+        _maybe_release_cuda_arenas(backend_name)
+        start = stop
+        if start < extent:
+          chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
+      if plan.n_results == 0:
+        return None
+      assert acc_leaves_sc is not None
+      return _unflatten_runtime_result(template_sc, acc_leaves_sc)
+
+    if mode == "concat":
+      assert isinstance(plan, _ConcatStreamPlan)
+      collected: list[list[np.ndarray]] | None = None
+      template_c = None
+      start = 0
+      while start < extent:
+        stop = min(start + chunk_sz, extent)
+        part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, start, stop), backend_name)
+        p_leaves = [np.asarray(_materialize_host_leaf(x)) for x in _flatten_runtime_result(part)]
+        if collected is None:
+          template_c = _structure_template(part)
+          collected = [[] for _ in p_leaves]
+        for dst_list, lp in zip(collected, p_leaves, strict=True):
+          dst_list.append(lp)
+        del p_leaves, part
+        _maybe_release_cuda_arenas(backend_name)
+        start = stop
+        if start < extent:
+          chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
+      assert collected is not None
+      stitched: list[np.ndarray] = []
+      for rk, chunks_list in zip(plan.result_kinds, collected, strict=True):
+        if rk == "ragged_offsets":
+          dt = chunks_list[0].dtype
+          off_parts = [np.zeros((1,), dtype=dt)]
+          running = 0
+          for co in chunks_list:
+            if co.shape[0] > 1:
+              off_parts.append(co[1:] + running)
+              running += int(co[-1])
+          stitched.append(np.concatenate(off_parts, axis=0))
+        else:
+          stitched.append(np.concatenate(chunks_list, axis=0))
+      return _unflatten_runtime_result(template_c, stitched)
 
     # mode == "scan"
     assert isinstance(plan, _ScanStreamPlan)
@@ -3405,7 +5853,7 @@ def run_with_vram_budget(
     start = 0
     while start < extent:
       stop = min(start + chunk_sz, extent)
-      part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
+      part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, start, stop), backend_name)
       p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
       if out_leaves is None:
         template = _structure_template(part)
