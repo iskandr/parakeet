@@ -1590,3 +1590,106 @@ def test_ssa_ad_independent_oracle_hvp_and_predicate_boundaries():
   # binary max first_wins: i=0 (0>=0 -> x), i=1 (-1>=-1 -> x), i=2 (2>=1 -> x), i=3 (-0.5<0.5 -> y)
   np.testing.assert_allclose(gx, [3.0, -2.0, 3.0, -3.0], rtol=1e-12, atol=1e-12)
   np.testing.assert_allclose(gy, [0.0, 0.0, 0.0, 1.0], rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 11. Codex PR #275 Review Regressions (Fold Init TensorGet + SSAReduce.pre)
+# ---------------------------------------------------------------------------
+
+
+def test_ssa_ad_reduce_init_tensor_get_aliasing_input():
+  """Codex P1 #1: top-level and nested SSAReduce fold initializers containing TensorGet
+  that aliases the reduced input must accumulate into the tensor adjoint."""
+  # 1. Exact Codex top-level case: SSAReduce(add, value=x[i], init=TensorGet(x, (0,))) at x=[2., 3.]
+  n = ir.Var("N", Int64)
+  x = SSAVal("x", TensorType(Float64, (n,)))
+  i = ir.Var("i", Int64)
+  s_out = SSAVal("s_out", Float64)
+  fold = _make_fold("add", TensorGet(x, (i,)), Float64, init=TensorGet(x, (ops.ZERO,)))
+  fn_top = SSAFunction("reduce_init_alias", [n, x], [SSAReduce((n,), (i,), (fold,), [], (s_out,))], [s_out])
+
+  xv = np.array([2.0, 3.0], dtype=np.float64)
+  jvp_fn, vjp_fn = _check_dot_product_and_fd(fn_top, [2, xv], wrt_indices=[1], backends=("c", "multicore"))
+  for bk in ("c", "multicore"):
+    p_j, dv = _compile_ssa(jvp_fn, bk)(2, xv, np.array([1.0, 1.0]))
+    p_v, gx = _compile_ssa(vjp_fn, bk)(2, xv, 1.0)
+    np.testing.assert_allclose(p_j, 7.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(p_v, 7.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dv, 3.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gx, [2.0, 1.0], rtol=1e-12, atol=1e-12)
+
+  # 2. Nested SSAMap(SSAReduce) with TensorGet seed aliasing the reduced 2D input:
+  #    out[r] = x[0, 0] + sum_c x[r, c]
+  m, k = ir.Var("M", Int64), ir.Var("K", Int64)
+  mat = SSAVal("mat", TensorType(Float64, (m, k)))
+  r, c = ir.Var("r", Int64), ir.Var("c", Int64)
+  row_sum = SSAVal("row_sum", Float64)
+  out_vec = SSAVal("out_vec", TensorType(Float64, (m,)))
+  nested_fold = _make_fold("add", TensorGet(mat, (r, c)), Float64, init=TensorGet(mat, (ops.ZERO, ops.ZERO)))
+  fn_nested = SSAFunction(
+    "nested_reduce_init_alias",
+    [m, k, mat],
+    [SSAMap((m,), (r,), [SSAReduce((k,), (c,), (nested_fold,), [], (row_sum,))], (out_vec,), (row_sum,))],
+    [out_vec],
+  )
+  mat_v = np.array([[2.0, 3.0, 4.0], [5.0, -1.0, 2.0]], dtype=np.float64)
+  _, vjp_nested = _check_dot_product_and_fd(fn_nested, [2, 3, mat_v], wrt_indices=[2], backends=("c", "multicore"))
+  _, gmat = _compile_ssa(vjp_nested, "c")(2, 3, mat_v, np.array([1.0, 2.0]))
+  # d/dmat[0, 0] = 1 (row 0 body) + 1 (row 0 init) + 2 (row 1 init) = 4.0
+  np.testing.assert_allclose(gmat, [[4.0, 1.0, 1.0], [2.0, 2.0, 2.0]], rtol=1e-12, atol=1e-12)
+
+
+def test_ssa_ad_reduce_pre_block_active_and_masked():
+  """Codex P1 #2: active values defined in SSAReduce.pre must propagate through both JVP
+  and VJP, while respecting the ``where`` predicate mask."""
+  # 1. Exact Codex case: pre=[SSAConst(t, x[i]*x[i])], where=(t > 0), fold=add(t, init=0) at x=[2., 3.]
+  n = ir.Var("N", Int64)
+  x = SSAVal("x", TensorType(Float64, (n,)))
+  i = ir.Var("i", Int64)
+  t_val = SSAVal("t", Float64)
+  s_out = SSAVal("s_out", Float64)
+  xv_e = TensorGet(x, (i,))
+  red_all = SSAReduce(
+    shape=(n,),
+    indices=(i,),
+    folds=(_make_fold("add", t_val, Float64, init=ir.Const(0.0, Float64)),),
+    body=[],
+    results=(s_out,),
+    where=ops.cmp("gt", t_val, ir.Const(0.0, Float64)),
+    pre=[SSAConst(t_val, ops.prim("mul", (xv_e, xv_e), Float64))],
+  )
+  fn_all = SSAFunction("reduce_pre_all", [n, x], [red_all], [s_out])
+  xv = np.array([2.0, 3.0], dtype=np.float64)
+  jvp_all, vjp_all = _check_dot_product_and_fd(fn_all, [2, xv], wrt_indices=[1], backends=("c", "multicore"))
+  for bk in ("c", "multicore"):
+    p_j, dv = _compile_ssa(jvp_all, bk)(2, xv, np.array([1.0, 1.0]))
+    p_v, gx = _compile_ssa(vjp_all, bk)(2, xv, 1.0)
+    np.testing.assert_allclose(p_j, 13.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(p_v, 13.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dv, 10.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gx, [4.0, 6.0], rtol=1e-12, atol=1e-12)
+
+  # 2. Partially-masked pre-block: pre=[SSAConst(t, x[i]*x[i] - 5.0)], where=(t > 0), fold=add(t, init=0)
+  #    At x=[2., 3.]: lane 0 has t=-1 <= 0 (masked out -> grad 0), lane 1 has t=4 > 0 (active -> grad 6)!
+  i2 = ir.Var("i", Int64)
+  t2 = SSAVal("t2", Float64)
+  s_out2 = SSAVal("s_out2", Float64)
+  xv2 = TensorGet(x, (i2,))
+  red_part = SSAReduce(
+    shape=(n,),
+    indices=(i2,),
+    folds=(_make_fold("add", t2, Float64, init=ir.Const(0.0, Float64)),),
+    body=[],
+    results=(s_out2,),
+    where=ops.cmp("gt", t2, ir.Const(0.0, Float64)),
+    pre=[SSAConst(t2, ops.prim("sub", (ops.prim("mul", (xv2, xv2), Float64), ir.Const(5.0, Float64)), Float64))],
+  )
+  fn_part = SSAFunction("reduce_pre_masked", [n, x], [red_part], [s_out2])
+  jvp_part, vjp_part = _check_dot_product_and_fd(fn_part, [2, xv], wrt_indices=[1], backends=("c", "multicore"))
+  for bk in ("c", "multicore"):
+    p_j, dv = _compile_ssa(jvp_part, bk)(2, xv, np.array([1.0, 1.0]))
+    p_v, gx = _compile_ssa(vjp_part, bk)(2, xv, 1.0)
+    np.testing.assert_allclose(p_j, 4.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(p_v, 4.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dv, 6.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gx, [0.0, 6.0], rtol=1e-12, atol=1e-12)
