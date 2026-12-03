@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.44.1
+
+- **CUDA memory-budget cache safety & GPU error-path heap safety (#295):**
+  - Restores the `not report.unknown_allocs` guard before caching `spec._auto_peak_cache` in `parakeet/transforms/memory_budget.py` so dynamic-size allocations (e.g. `np.arange(x[0])`) never cache a small static footprint.
+  - Scopes the 50 ms `query_cuda_mem_info_fast` cache in `parakeet/backends/cuda.py` / `parakeet/backends/cuda_rt.py` (`parakeet_cu_current_ctx`) to the active CUDA context, always falling back to live `cuMemGetInfo` on context switches or unknown context identity.
+  - Propagates pending GPU sync/flush errors cleanly back to host `rt->err_code` (`parakeet/backends/device.py`, `parakeet/backends/runtime_c.py`) so failed pre-pass kernels immediately abort subsequent allocations and launches, and publishes content-addressed `.dylib`/`.so` cache files atomically via `os.link` (`parakeet/backends/toolchain.py`, `parakeet/backends/cuda.py`).
+
 ## 1.44.0
 
 - **Automatic live-VRAM CUDA memory budgeting (`memory_budget="auto"`) & docs cleanup (#282):** Enables `config.memory_budget = "auto"` by default on CUDA, querying live `cuMemGetInfo` (`parakeet_cu_mem_info`) and targeting 80% of free VRAM while keeping hot arenas and CUDA Graphs untouched whenever a workload fits. Tightens `unknown_allocs` enforcement and `FootprintReport.additional_peak_bytes` (excluding already-resident `DeviceArray` inputs), and reorganizes documentation with core Parakeet first and partial library adapters clearly separated.
