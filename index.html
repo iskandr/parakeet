@@ -264,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="pytorch/" class="md-tabs__link">
+        <a href="gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -304,7 +304,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="philosophy/" class="md-tabs__link">
+        <a href="internals/" class="md-tabs__link">
           
   
   
@@ -467,6 +467,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#how-parakeet-compiles-a-program" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How Parakeet compiles a program
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#choose-your-starting-point" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -579,7 +590,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -636,6 +647,62 @@
     
   
     Automatic differentiation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
   
 
     
@@ -798,7 +865,7 @@
   <span class="md-ellipsis">
     
   
-    Ecosystem
+    Examples
   
 
     
@@ -814,67 +881,11 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Ecosystem
+    Examples
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
             
               
                 
@@ -1141,34 +1152,6 @@
   
   
     <li class="md-nav__item">
-      <a href="philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="internals/" class="md-nav__link">
         
   
@@ -1204,7 +1187,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1261,6 +1244,34 @@
     
   
     Rewrite rules catalog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
   
 
     
@@ -1348,6 +1359,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -1520,6 +1559,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#how-parakeet-compiles-a-program" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How Parakeet compiles a program
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#choose-your-starting-point" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1642,41 +1692,53 @@ those libraries are imported.</p>
 <h2 id="what-parakeet-gives-you">What Parakeet gives you<a class="headerlink" href="#what-parakeet-gives-you" title="Permanent link">&para;</a></h2>
 <div class="pk-prim-grid">
 <div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Idiomatic Python, NumPy &amp; PyTorch</strong> <span class="pk-pill">Surface</span></div>
-<p>Compile NumPy broadcasting, comprehensions, loops, plain Python classes
-(<code>@dataclass</code>, <code>par.nn.Module</code>), native <strong><code>par.jit(torch.nn.Module)</code></strong>,
+<div class="pk-prim-head"><strong>Arrays, NumPy &amp; Python Libraries</strong> <span class="pk-pill">Surface</span></div>
+<p>Compile NumPy arrays, broadcasting, comprehensions, loops, compile-time structs
+(<code>@dataclass</code>, <code>par.nn.Module</code>), <strong><code>par.jit(torch.nn.Module)</code></strong>,
 <code>pandas.DataFrame</code> (<code>query</code>/<code>eval</code>/<code>groupby</code>/<code>merge_asof</code>), Apache Arrow,
 SciPy, xarray, and <code>RaggedArray</code> — or write explicit operators (<code>par.map</code>,
-<code>par.reduce</code>, <code>par.fold</code>, <code>par.scan</code>, <code>par.scatter_reduce</code>, <code>par.wavefront</code>).</p>
-<p><a href="language/">Language &amp; OOP</a> · <a href="pytorch/">PyTorch guide</a> · <a href="wrappers/">pandas &amp; Arrow</a></p>
+<code>par.reduce</code>, <code>par.ireduce</code>, <code>par.fold</code>, <code>par.scan</code>, <code>par.scatter_reduce</code>,
+<code>par.wavefront</code>).</p>
+<p><a href="language/">Arrays &amp; types</a> · <a href="pytorch/">PyTorch guide</a> · <a href="wrappers/">pandas &amp; Arrow</a></p>
 </div>
 <div class="pk-prim-card">
-<div class="pk-prim-head"><strong>Algebraic Graph Optimization &amp; Tiling</strong> <span class="pk-pill">Algebra</span></div>
-<p>Infers algebraic properties per specialization (<code>spec.algebra</code>) over a unified
-<strong><code>AlgebraicGraph</code></strong>, driving Generalized Variable Elimination (GVE),
-cross-statement contraction-marginal and contraction-scan pushdown,
-rescaled-monoid FlashAttention / Cut Cross-Entropy tiling, and chunkwise
-State-Space Duality (Mamba-2).</p>
-<p><a href="algebra/">Algebraic optimization</a> · <a href="rewrites/">Rewrite catalog</a> · <a href="primitives/">Index-space IR</a></p>
+<div class="pk-prim-head"><strong>Algebraic Graph &amp; Operator IR</strong> <span class="pk-pill">Algebra</span></div>
+<p>Elaborates array expressions directly into coordinate-driven <code>Index*</code> IR (with
+an opt-in 5-op value-level SSA bridge in <code>parakeet/ssa/</code>), infers <code>Fold</code> /
+<code>Semiring</code> / <code>Homomorphism</code> laws per specialization (<code>spec.algebra</code>), and runs
+GVE, contraction pushdown, rescaled-monoid tiling (FlashAttention, CCE, RBF),
+and chunkwise State-Space Duality.</p>
+<p><a href="internals/">Compiler architecture</a> · <a href="primitives/">Five-op SSA &amp; Index IR</a> · <a href="algebra/">Algebraic optimization</a></p>
 </div>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Composable Autodiff &amp; Deep-Model Outlining</strong> <span class="pk-pill">Autodiff</span></div>
 <p>Reverse (<code>grad</code>, <code>value_and_grad</code>, <code>vjp</code>, <code>jacrev</code>), forward (<code>jvp</code>, <code>linearize</code>,
-<code>jacfwd</code>), and higher-order (<code>hvp</code>, <code>hessian</code>) AD emit the same <code>Index*</code> IR,
-with algebraic rematerialization and <code>O(√T)</code> checkpointed loops. Repeated layers
-outline automatically into <code>CallSub</code>, keeping compile time and IR size <strong>$O(1)$
-in model depth</strong>.</p>
-<p><a href="autodiff/">Automatic differentiation</a> · <a href="internals/">Compiler pipeline</a></p>
+<code>jacfwd</code>), and higher-order (<code>hvp</code>, <code>hessian</code>) AD emit the same <code>Index*</code> IR
+with algebraic rematerialization and <code>O(√T)</code> checkpointed loops. Repeated
+layers outline into <code>CallSub</code> for <strong>$O(1)$ compile time in depth</strong>.</p>
+<p><a href="autodiff/">Automatic differentiation</a> · <a href="rewrites/">Rewrite catalog</a></p>
 </div>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Multi-Core CPU, Metal &amp; NVIDIA CUDA</strong> <span class="pk-pill">Targets</span></div>
-<p>Compiles one Python function to multi-core CPU (BLAS + SIMD + cache tiling),
-Apple Metal (<code>simdgroup_matrix</code>), or NVIDIA CUDA: zero-header NVRTC, Direct
-PTX (<code>cuda_compiler="ptx"</code>), <code>cublasLt</code> <code>fp16</code>/<code>bf16</code>, TF32 WMMA, <strong>Concurrent
-CUDA Graph DAGs</strong>, and automatic <strong><code>vram_budget_bytes</code> out-of-core streaming</strong>.</p>
+<p>Compiles one Python function to multi-core CPU (OpenMP / threads + SIMD +
+cache tiling), Apple Metal (<code>simdgroup_matrix</code>), or NVIDIA CUDA (NVRTC, Direct
+PTX, <code>mma.sync</code>, <strong>Concurrent CUDA Graph DAGs</strong>, and <code>vram_budget_bytes</code>
+streaming), with late-matched <code>cblas_?gemm</code> / <code>cublasLt</code> used unless compiled
+fusion wins.</p>
 <p><a href="backends/">Backends &amp; VRAM streaming</a> · <a href="performance/">Performance</a> · <a href="release-benchmarks/">Benchmarks</a></p>
 </div>
 </div>
+<h2 id="how-parakeet-compiles-a-program">How Parakeet compiles a program<a class="headerlink" href="#how-parakeet-compiles-a-program" title="Permanent link">&para;</a></h2>
+<p>Every NumPy expression, comprehension, <code>par.*</code> call, PyTorch module, and pandas
+pipeline elaborates directly into coordinate-driven <code>Index*</code> operators — with
+no separate middle-end indexification pass — before algebraic optimization,
+monoidal/cache tiling, loop lowering, and target codegen (with an opt-in 5-op
+value-level SSA bridge in <code>parakeet/ssa/</code>):</p>
+<figure>
+  <img alt="Parakeet compiler visual abstract: today's shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture" src="assets/diag-compiler-overview.svg" />
+<br />
+<figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md), [Five-op SSA IR &amp; tiling](primitives.md), and the [IR &amp; algebraic graph reference](ir-reference.md) for the full walkthrough.</figcaption>
+</figure>
 <h2 id="choose-your-starting-point">Choose your starting point<a class="headerlink" href="#choose-your-starting-point" title="Permanent link">&para;</a></h2>
 <table>
 <thead>

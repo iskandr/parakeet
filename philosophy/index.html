@@ -13,10 +13,10 @@
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/philosophy/">
       
       
-        <link rel="prev" href="../benchmarks-archive/">
+        <link rel="prev" href="../rewrites/">
       
       
-        <link rel="next" href="../internals/">
+        <link rel="next" href="../api/">
       
       
         
@@ -264,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../pytorch/" class="md-tabs__link">
+        <a href="../gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -306,7 +306,7 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="./" class="md-tabs__link">
+        <a href="../internals/" class="md-tabs__link">
           
   
   
@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -567,6 +567,62 @@
     
   
     Automatic differentiation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
   
 
     
@@ -729,7 +785,7 @@
   <span class="md-ellipsis">
     
   
-    Ecosystem
+    Examples
   
 
     
@@ -745,67 +801,11 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Ecosystem
+    Examples
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
             
               
                 
@@ -1074,114 +1074,6 @@
                 
   
   
-    
-  
-  
-  
-    <li class="md-nav__item md-nav__item--active">
-      
-      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
-      
-      
-        
-      
-      
-        <label class="md-nav__link md-nav__link--active" for="__toc">
-          
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-          <span class="md-nav__icon md-icon"></span>
-        </label>
-      
-      <a href="./" class="md-nav__link md-nav__link--active">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-      
-        
-
-<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
-  
-  
-  
-    
-  
-  
-    <label class="md-nav__title" for="__toc">
-      <span class="md-nav__icon md-icon"></span>
-      Table of contents
-    </label>
-    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
-      
-        <li class="md-nav__item">
-  <a href="#why-parakeet-is-built-this-way" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Why Parakeet is built this way
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#origins-and-research-lineage" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Origins
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#current-boundaries" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Current boundaries
-      
-    </span>
-  </a>
-  
-</li>
-      
-    </ul>
-  
-</nav>
-      
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
   
   
     <li class="md-nav__item">
@@ -1220,7 +1112,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1285,6 +1177,114 @@
   
 
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#design-rationale-tradeoffs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design rationale &amp; tradeoffs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#origins-and-research-lineage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Origins
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#current-boundaries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Current boundaries
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
     </li>
   
 
@@ -1364,6 +1364,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -1523,10 +1551,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#why-parakeet-is-built-this-way" class="md-nav__link">
+  <a href="#design-rationale-tradeoffs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why Parakeet is built this way
+        Design rationale &amp; tradeoffs
       
     </span>
   </a>
@@ -1598,7 +1626,7 @@
     
     
       <li class="md-path__item">
-        <a href="./" class="md-path__link">
+        <a href="../internals/" class="md-path__link">
           
   <span class="md-ellipsis">
     Compiler
@@ -1624,7 +1652,9 @@
 
 
 <h1 id="design-boundaries-and-history">Design, boundaries, and history<a class="headerlink" href="#design-boundaries-and-history" title="Permanent link">&para;</a></h1>
-<h2 id="why-parakeet-is-built-this-way">Why Parakeet is built this way<a class="headerlink" href="#why-parakeet-is-built-this-way" title="Permanent link">&para;</a></h2>
+<p>After the <a href="../internals/">compiler pipeline</a> and <a href="../primitives/">IR overview</a>,
+this page explains the tradeoffs and explicit boundaries behind those choices.</p>
+<h2 id="design-rationale-tradeoffs">Design rationale &amp; tradeoffs<a class="headerlink" href="#design-rationale-tradeoffs" title="Permanent link">&para;</a></h2>
 <p>Numerical Python sits between two worlds. <strong>NumPy</strong> gives concise code and fast
 kernels for individual calls, but composing expressions allocates temporary
 arrays and sweeps DRAM on every step, and anything outside built-in ufuncs falls
@@ -1641,12 +1671,13 @@ through optimization and differentiation.</strong></p>
    layouts, and container schemas. Static parameters (<code>axis=</code>, tuple length,
    size-1 broadcast axes) specialize automatically, while finite power-of-2
    shape buckets let aligned dimensions share one branchless tiled binary.</li>
-<li><strong>Normalize everything into coordinate-driven <code>Index*</code> primitives.</strong> NumPy,
+<li><strong>Elaborate directly into coordinate-driven operators.</strong> NumPy expressions,
    comprehensions, PyTorch <code>nn.Module</code>s, pandas <code>DataFrame</code>s, and <code>par.*</code> calls
-   all indexify into coordinate-driven primitives (<code>IndexMap</code>, <code>IndexReduce</code>,
-   <code>IndexScan</code>, <code>IndexFilter</code>, <code>IndexExpand</code>, <code>IndexScatter</code>, <code>IndexWavefront</code>,
-   <code>IndexTile</code>, <code>CallSub</code>), collapsing broadcasts, transposes, and slices into
-   plain index arithmetic.</li>
+   all elaborate directly into coordinate-driven operators — the 5-op
+   value-level SSA core (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>) and
+   bufferized <code>Index*</code> primitives — collapsing broadcasts, transposes, and
+   slices into plain index arithmetic with no separate middle-end
+   indexification pass.</li>
 <li><strong>Reason algebraically via <code>AlgebraicGraph</code> before lowering.</strong> Symbolic
    property inference, Generalized Variable Elimination (GVE), cross-statement
    contraction-marginal / contraction-scan pushdown, classical fusion, rescaled
@@ -1690,10 +1721,12 @@ bounded-VRAM algebraic streaming.</p>
 <p>Canonical feature tables live on their dedicated pages so they stay in sync
 with the codebase:</p>
 <ul>
-<li><strong>Python language, types &amp; OOP:</strong> see <a href="../language/">Language, types &amp; OOP</a>.</li>
-<li><strong>Ecosystem adapters (<code>numpy</code>, <code>scipy</code>, <code>arrow</code>, <code>pandas</code>, <code>torch</code>, <code>xarray</code>):</strong>
-  see <a href="../pytorch/">PyTorch &amp; autograd</a>, <a href="../wrappers/">pandas, Arrow &amp; SciPy</a>,
-  and the auto-generated <a href="../supported/">Supported functions</a> reference.</li>
+<li><strong>Arrays, types &amp; Python subset:</strong> see <a href="../language/">Arrays, types &amp; Python subset</a>.</li>
+<li><strong>Python library adapters (<code>numpy</code>, <code>scipy</code>, <code>arrow</code>, <code>pandas</code>, <code>torch</code>, <code>xarray</code>):</strong>
+  thin adapters map each library's array, tensor, and tabular operations onto
+  Parakeet's core array operators — see <a href="../pytorch/">PyTorch &amp; autograd</a>,
+  <a href="../wrappers/">pandas, Arrow &amp; SciPy</a>, and the auto-generated
+  <a href="../supported/">Supported functions</a> reference.</li>
 <li><strong>Automatic differentiation:</strong> reverse (<code>grad</code>, <code>vjp</code>, <code>jacrev</code>), forward
   (<code>jvp</code>, <code>linearize</code>, <code>jacfwd</code>, wavefront JVP), higher-order (<code>hvp</code>,
   <code>hessian</code>), checkpointed loops, and algebraic rematerialization (see
@@ -1709,9 +1742,7 @@ with the codebase:</p>
   than arbitrary nonlinear scans.</li>
 </ul>
 <hr />
-<p><strong>Next:</strong> <a href="../internals/">Compiler pipeline</a> walks through specialization,
-elaboration, block outlining, algebraic optimization, VRAM streaming, lowering,
-and multi-target codegen.</p>
+<p><strong>See also:</strong> <a href="../internals/">Compiler pipeline</a> · <a href="../primitives/">Five-op SSA IR &amp; tiling</a> · <a href="../ir-reference/">IR &amp; algebraic graph reference</a></p>
 
 
 
@@ -1749,7 +1780,7 @@ and multi-target codegen.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../benchmarks-archive/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Earlier hardware baselines">
+          <a href="../rewrites/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Rewrite rules catalog">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1759,20 +1790,20 @@ and multi-target codegen.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Earlier hardware baselines
+                Rewrite rules catalog
               </div>
             </div>
           </a>
         
         
           
-          <a href="../internals/" class="md-footer__link md-footer__link--next" aria-label="Next: Compiler pipeline">
+          <a href="../api/" class="md-footer__link md-footer__link--next" aria-label="Next: API">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Compiler pipeline
+                API
               </div>
             </div>
             <div class="md-footer__button md-icon">

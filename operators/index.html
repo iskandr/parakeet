@@ -266,11 +266,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../pytorch/" class="md-tabs__link">
+        <a href="../gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -306,7 +306,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../philosophy/" class="md-tabs__link">
+        <a href="../internals/" class="md-tabs__link">
           
   
   
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -873,17 +873,6 @@
   
 </li>
       
-        <li class="md-nav__item">
-  <a href="#typed-array-programs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Typed array programs &amp; StableHLO export
-      
-    </span>
-  </a>
-  
-</li>
-      
     </ul>
   
 </nav>
@@ -908,6 +897,62 @@
     
   
     Automatic differentiation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
   
 
     
@@ -1070,7 +1115,7 @@
   <span class="md-ellipsis">
     
   
-    Ecosystem
+    Examples
   
 
     
@@ -1086,67 +1131,11 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Ecosystem
+    Examples
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
             
               
                 
@@ -1413,34 +1402,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../internals/" class="md-nav__link">
         
   
@@ -1476,7 +1437,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1533,6 +1494,34 @@
     
   
     Rewrite rules catalog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
   
 
     
@@ -1620,6 +1609,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -2056,17 +2073,6 @@
   
 </li>
       
-        <li class="md-nav__item">
-  <a href="#typed-array-programs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Typed array programs &amp; StableHLO export
-      
-    </span>
-  </a>
-  
-</li>
-      
     </ul>
   
 </nav>
@@ -2137,64 +2143,70 @@
 
 <h1 id="data-parallel-operators">Data-parallel operators<a class="headerlink" href="#data-parallel-operators" title="Permanent link">&para;</a></h1>
 <p>This page covers the complete set of user-facing data-parallel operators on the
-top-level <code>parakeet</code> module and shows how every one of them lowers onto
-Parakeet's 7 core index-space IR primitives. Every operator works <strong>both</strong>
-inside <code>@par.jit</code> (fusing seamlessly with NumPy and Python code) <strong>and</strong>
-directly from ordinary Python (compiling callable arguments on demand).</p>
+top-level <code>parakeet</code> module and shows how every one of them elaborates directly
+onto Parakeet's <a href="../primitives/">5-op value-level SSA core</a> (<code>Map</code>, <code>Reduce</code>,
+<code>Recur</code>, <code>Expand</code>, <code>Scatter</code>) and their bufferized <code>Index*</code> lowering. Every
+operator works <strong>both</strong> inside <code>@par.jit</code> (fusing seamlessly with NumPy and
+Python code) <strong>and</strong> directly from ordinary Python (compiling callable arguments
+on demand).</p>
 <h2 id="complete-operator-set-ir-mapping">Complete operator set &amp; IR mapping<a class="headerlink" href="#complete-operator-set-ir-mapping" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
 <th>Goal</th>
 <th>User-facing operator(s)</th>
-<th>Lowered <code>Index*</code> primitive</th>
+<th>5-Op SSA Core</th>
+<th>Bufferized <code>Index*</code> lowering</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>Transform slices or index grids in parallel</td>
 <td><a href="#map"><code>par.map</code></a>, <a href="#imap"><code>par.imap</code></a>, <a href="#parfor"><code>par.parfor</code></a></td>
-<td><a href="../primitives/#map"><code>IndexMap</code></a></td>
+<td><a href="../primitives/#map"><code>Map</code></a></td>
+<td><code>IndexMap</code></td>
 </tr>
 <tr>
 <td>Pairwise or N-ary Cartesian products</td>
 <td><a href="#allpairs"><code>par.allpairs</code></a>, <a href="#outer_map"><code>par.outer_map</code></a></td>
-<td><a href="../primitives/#map"><code>IndexMap</code></a> (tiles with <code>IndexReduce</code>)</td>
+<td><a href="../primitives/#map"><code>Map</code></a></td>
+<td><code>IndexMap</code> (tiles with <code>IndexReduce</code>)</td>
 </tr>
 <tr>
 <td>Associative reductions &amp; multi-field folds</td>
 <td><a href="#reduce"><code>par.reduce</code></a>, <a href="#ireduce"><code>par.ireduce</code></a>, <a href="#fold"><code>par.fold</code></a>, <code>par.topk</code>, <code>par.topk_fold</code></td>
-<td><a href="../primitives/#reduce-and-fold"><code>IndexReduce</code></a></td>
+<td><a href="../primitives/#reduce-and-fold"><code>Reduce(fold)</code></a></td>
+<td><code>IndexReduce</code></td>
 </tr>
 <tr>
-<td>Prefix scans &amp; recurrences</td>
+<td>Prefix scans &amp; 1D recurrences</td>
 <td><a href="#scan"><code>par.scan</code></a></td>
-<td><a href="../primitives/#scan"><code>IndexScan</code></a></td>
-</tr>
-<tr>
-<td>Boolean compaction &amp; guarded reduction</td>
-<td><a href="#filter"><code>par.filter</code></a>, <a href="#filter_reduce"><code>par.filter_reduce</code></a></td>
-<td><a href="../primitives/#filter-and-expand"><code>IndexFilter</code></a></td>
-</tr>
-<tr>
-<td>1-to-K ragged expansion &amp; segmented ops</td>
-<td><a href="#flatmap"><code>par.flatmap</code></a>, <a href="#filter_pairs"><code>par.filter_pairs</code></a>, <a href="#segmented-and-ragged-operators">segmented ops</a></td>
-<td><a href="../primitives/#expand"><code>IndexExpand</code></a> (+ <code>IndexMap</code>/<code>IndexReduce</code>)</td>
-</tr>
-<tr>
-<td>Histograms &amp; indexed accumulation</td>
-<td><a href="#scatter_add"><code>par.scatter_add</code></a>, <a href="#scatter_reduce"><code>par.scatter_reduce</code></a>, <code>par.segmented_histogram2d</code></td>
-<td><a href="../primitives/#scatter"><code>IndexScatter</code></a></td>
+<td><a href="../primitives/#scan"><code>Recur(offsets=((-1,),))</code></a></td>
+<td><code>IndexScan</code></td>
 </tr>
 <tr>
 <td>General N-D causal stencils &amp; DP</td>
 <td><a href="#wavefront"><code>par.wavefront</code></a>, <a href="#batched_wavefront"><code>par.batched_wavefront</code></a>, <a href="#soft_align"><code>par.soft_align</code></a></td>
-<td><a href="../primitives/#wavefront"><code>IndexWavefront</code></a></td>
+<td><a href="../primitives/#wavefront"><code>Recur(offsets, step)</code></a></td>
+<td><code>IndexWavefront</code></td>
 </tr>
 <tr>
-<td>Source-independent typed graphs &amp; StableHLO</td>
-<td><a href="#typed-array-programs"><code>par.dsl.program</code></a></td>
-<td>Lowered to <code>Index*</code> IR or StableHLO</td>
+<td>Boolean compaction &amp; guarded reduction</td>
+<td><a href="#filter"><code>par.filter</code></a>, <a href="#filter_reduce"><code>par.filter_reduce</code></a></td>
+<td><a href="../primitives/#filter-and-expand"><code>Expand(is_filter=True)</code></a></td>
+<td><code>IndexFilter</code> / <code>IndexReduce(where=)</code></td>
+</tr>
+<tr>
+<td>1-to-K ragged expansion &amp; segmented ops</td>
+<td><a href="#flatmap"><code>par.flatmap</code></a>, <a href="#filter_pairs"><code>par.filter_pairs</code></a>, <a href="#segmented-and-ragged-operators">segmented ops</a></td>
+<td><a href="../primitives/#expand"><code>Expand</code></a> (+ <code>Map</code>/<code>Reduce</code>)</td>
+<td><code>IndexExpand</code> (+ <code>IndexMap</code>/<code>IndexReduce</code>)</td>
+</tr>
+<tr>
+<td>Histograms &amp; indexed accumulation</td>
+<td><a href="#scatter_add"><code>par.scatter_add</code></a>, <a href="#scatter_reduce"><code>par.scatter_reduce</code></a>, <code>par.segmented_histogram2d</code></td>
+<td><a href="../primitives/#scatter"><code>Scatter(fold)</code></a></td>
+<td><code>IndexScatter</code></td>
 </tr>
 </tbody>
 </table>
@@ -2239,7 +2251,9 @@ run in parallel. Non-associative combiners execute sequentially left-to-right.</
 </code></pre></div>
 <h3 id="ireduce"><code>par.ireduce(f, shape, init=None, combine=np.add)</code><a class="headerlink" href="#ireduce" title="Permanent link">&para;</a></h3>
 <p>Reduce <code>f(i, ...)</code> directly over coordinate grid <code>shape</code> without allocating an
-intermediate array (great for custom semirings like tropical min-plus):</p>
+intermediate array (great for custom semirings like tropical min-plus). During
+staged elaboration, <code>par.ireduce</code>, <code>np.sum</code>, and lifted reduction loops all
+converge directly onto <code>Reduce(fold)</code> (<code>SSAReduce</code> / <code>IndexReduce</code>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">par</span><span class="o">.</span><span class="n">ireduce</span><span class="p">(</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">a</span><span class="p">[</span><span class="n">i</span><span class="p">,</span> <span class="n">r</span><span class="p">]</span> <span class="o">+</span> <span class="n">b</span><span class="p">[</span><span class="n">r</span><span class="p">,</span> <span class="n">j</span><span class="p">],</span> <span class="n">k</span><span class="p">,</span> <span class="n">combine</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">minimum</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="fold"><code>par.fold(lift, merge, x, init=None, *, axis=None, indexed=False, emit=None)</code><a class="headerlink" href="#fold" title="Permanent link">&para;</a></h3>
@@ -2265,8 +2279,8 @@ intermediate array (great for custom semirings like tropical min-plus):</p>
 <h3 id="scan"><code>par.scan(f, *args, init=None, axis=0, map=None, emit=None)</code><a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
 <p>Running prefix fold along <code>axis</code> (generalizing <code>np.cumsum</code>/<code>np.cumprod</code>).
 Combiners proven associative by property inference (including custom functions
-and structured states) compile to a 3-stage parallel prefix scan (<code>IndexScan</code>),
-while affine/bilinear recurrences trigger
+and structured states) compile to a 3-stage parallel prefix scan (<code>SSARecur</code> →
+<code>IndexScan</code>), while affine/bilinear recurrences trigger
 <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">add</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="nb">map</span><span class="o">=</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="k">lambda</span> <span class="n">acc</span><span class="p">,</span> <span class="n">v</span><span class="p">:</span> <span class="mf">0.9</span> <span class="o">*</span> <span class="n">acc</span> <span class="o">+</span> <span class="mf">0.1</span> <span class="o">*</span> <span class="n">v</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
@@ -2311,7 +2325,7 @@ canonical <code>out[idx[i]] += v</code> loops.</p>
 <p>Associative scatter-reduce supporting <code>op</code> in <code>"add"</code>/<code>"sum"</code>, <code>"mul"</code>/<code>"prod"</code>,
 <code>"min"</code>, or <code>"max"</code> (or the matching NumPy ufunc) with optional <code>where</code> mask.
 Multiple calls sharing <code>(idx, where)</code> fuse into a single multi-channel
-<code>IndexScatter</code>.</p>
+<code>Scatter</code> / <code>IndexScatter</code>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">group_max</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"max"</span><span class="p">,</span> <span class="n">where</span><span class="o">=</span><span class="n">valid</span><span class="p">)</span>
 </code></pre></div>
 <hr />
@@ -2376,36 +2390,10 @@ hyperplanes in rolling memory (never allocating the full grid):</p>
 </tbody>
 </table>
 <hr />
-<h2 id="typed-array-programs">Typed array programs &amp; StableHLO export<a class="headerlink" href="#typed-array-programs" title="Permanent link">&para;</a></h2>
-<p>When you want to build a statically shaped, source-independent array graph once
-(for example dynamically in an interactive session or code generator) and run it
-either through Parakeet's native pipeline or via <strong>StableHLO / JAX PJRT</strong>, use
-<code>par.dsl.program</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
-<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.dsl</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">dsl</span>
-<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
-<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>
-<a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="nd">@dsl</span><span class="o">.</span><span class="n">program</span><span class="p">(</span><span class="n">dsl</span><span class="o">.</span><span class="n">TensorSpec</span><span class="p">((</span><span class="mi">32</span><span class="p">,</span> <span class="mi">8</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">dsl</span><span class="o">.</span><span class="n">TensorSpec</span><span class="p">((</span><span class="mi">8</span><span class="p">,</span> <span class="mi">8</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">))</span>
-<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">advance</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">):</span>
-<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>  <span class="k">return</span> <span class="n">dsl</span><span class="o">.</span><span class="n">for_loop</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="k">lambda</span> <span class="n">i</span><span class="p">,</span> <span class="n">state</span><span class="p">,</span> <span class="n">w</span><span class="p">:</span> <span class="p">(</span><span class="n">state</span> <span class="o">@</span> <span class="n">w</span><span class="p">)</span><span class="o">.</span><span class="n">tanh</span><span class="p">(),</span> <span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">)</span>
-<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a>
-<a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a>
-<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="n">rows</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">((</span><span class="mi">32</span><span class="p">,</span> <span class="mi">8</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="n">weights</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">eye</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a>
-<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a><span class="n">native_out</span> <span class="o">=</span> <span class="n">advance</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">)</span>                      <span class="c1"># Parakeet Index* IR -&gt; CPU/GPU</span>
-<a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a><span class="n">hlo_text</span> <span class="o">=</span> <span class="n">advance</span><span class="o">.</span><span class="n">stablehlo</span><span class="p">()</span>                           <span class="c1"># StableHLO MLIR text</span>
-<a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a><span class="n">hlo_out</span> <span class="o">=</span> <span class="n">advance</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">weights</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="s2">"stablehlo"</span><span class="p">)</span>    <span class="c1"># optional JAX PJRT execution</span>
-</code></pre></div>
-<p><code>TensorSpec</code> validates shapes, broadcast extents, contraction dimensions, and
-reduction axes (<code>bool_</code>, <code>int32</code>, <code>int64</code>, <code>float32</code>, <code>float64</code>) at graph
-construction time. Bounded <code>dsl.for_loop</code> accepts either a static integer or a
-runtime scalar <code>int32</code> bound and requires a shape-preserving carry state.</p>
-<hr />
 <p><strong>Next:</strong> <a href="../autodiff/">Automatic differentiation</a> shows how <code>par.grad</code>,
 <code>par.jvp</code>, <code>par.vjp</code>, and <code>par.hvp</code> differentiate through all of these
-operators — or jump to <a href="../primitives/">Index-space IR &amp; tiling</a> to see the 7
-underlying <code>Index*</code> primitives directly.</p>
+operators — or jump to <a href="../primitives/">Five-op SSA IR &amp; tiling</a> to see the 5-op
+SSA core and bufferized <code>Index*</code> primitives directly.</p>
 
 
 
@@ -2443,7 +2431,7 @@ underlying <code>Index*</code> primitives directly.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../language/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Language, types &amp; OOP">
+          <a href="../language/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Arrays, types &amp; Python subset">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2453,7 +2441,7 @@ underlying <code>Index*</code> primitives directly.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Language, types & OOP
+                Arrays, types & Python subset
               </div>
             </div>
           </a>

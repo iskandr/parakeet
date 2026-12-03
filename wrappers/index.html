@@ -16,7 +16,7 @@
         <link rel="prev" href="../pytorch/">
       
       
-        <link rel="next" href="../gallery/">
+        <link rel="next" href="../backends/">
       
       
         
@@ -240,10 +240,12 @@
   
   
   
+    
+  
   
     
     
-      <li class="md-tabs__item">
+      <li class="md-tabs__item md-tabs__item--active">
         <a href="../quickstart/" class="md-tabs__link">
           
   
@@ -260,17 +262,15 @@
   
   
   
-    
-  
   
     
     
-      <li class="md-tabs__item md-tabs__item--active">
-        <a href="../pytorch/" class="md-tabs__link">
+      <li class="md-tabs__item">
+        <a href="../gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -306,7 +306,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../philosophy/" class="md-tabs__link">
+        <a href="../internals/" class="md-tabs__link">
           
   
   
@@ -420,26 +420,31 @@
       
   
   
+    
   
   
+  
     
     
     
     
+      
+        
+        
       
       
         
       
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
         
           
-          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
             
   
   
@@ -457,7 +462,7 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
           <label class="md-nav__title" for="__nav_2">
             <span class="md-nav__icon md-icon"></span>
             
@@ -510,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -579,182 +584,6 @@
   
 
               
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../backends/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Backends, GPUs & VRAM streaming
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance & tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../debugging/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Errors & debugging
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../porting/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Porting code to Parakeet
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-          </ul>
-        </nav>
-      
-    </li>
-  
-
-    
-      
-      
-  
-  
-    
-  
-  
-  
-    
-    
-    
-    
-      
-        
-        
-      
-      
-        
-      
-    
-    
-    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
-      
-        
-        
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
-        
-          
-          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
-            
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Ecosystem
-  
-
-    
-  </span>
-  
-  
-
-            <span class="md-nav__icon md-icon"></span>
-          </label>
-        
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
-          <label class="md-nav__title" for="__nav_3">
-            <span class="md-nav__icon md-icon"></span>
-            
-  
-    Ecosystem
-  
-
-          </label>
-          <ul class="md-nav__list" data-md-scrollfix>
             
               
                 
@@ -912,10 +741,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-ragged-sequence-atomistic-ecosystem" class="md-nav__link">
+  <a href="#5-ragged-sequence-atomistic-libraries" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Ragged, sequence &amp; atomistic ecosystem
+        5. Ragged, sequence &amp; atomistic libraries
       
     </span>
   </a>
@@ -930,6 +759,177 @@
   
 
               
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Backends, GPUs & VRAM streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance & tuning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../debugging/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors & debugging
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting code to Parakeet
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Examples
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
             
               
                 
@@ -1196,34 +1196,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../internals/" class="md-nav__link">
         
   
@@ -1259,7 +1231,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1316,6 +1288,34 @@
     
   
     Rewrite rules catalog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
   
 
     
@@ -1403,6 +1403,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -1623,10 +1651,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-ragged-sequence-atomistic-ecosystem" class="md-nav__link">
+  <a href="#5-ragged-sequence-atomistic-libraries" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Ragged, sequence &amp; atomistic ecosystem
+        5. Ragged, sequence &amp; atomistic libraries
       
     </span>
   </a>
@@ -1676,10 +1704,10 @@
     
     
       <li class="md-path__item">
-        <a href="../pytorch/" class="md-path__link">
+        <a href="../quickstart/" class="md-path__link">
           
   <span class="md-ellipsis">
-    Ecosystem
+    Guide
   </span>
 
         </a>
@@ -1703,13 +1731,14 @@
 
 <h1 id="pandas-arrow-scipy-xarray-atomistic-interop">pandas, Arrow, SciPy, xarray &amp; atomistic interop<a class="headerlink" href="#pandas-arrow-scipy-xarray-atomistic-interop" title="Permanent link">&para;</a></h1>
 <p>Parakeet avoids heavyweight per-library compiler sidecars. Instead, thin
-protocol-based adapters lower supported subsets of each ecosystem library onto
-compile-time records and the same coordinate-driven <a href="../primitives/"><code>Index*</code> IR</a>,
-activating lazily with <strong>zero import overhead</strong> until you import that library.</p>
+protocol-based adapters wrap supported subsets of NumPy, pandas, Apache Arrow,
+SciPy, and xarray onto compile-time records and the same core array operators
+(<a href="../primitives/"><code>Index*</code> / SSA IR</a>), activating lazily with <strong>zero import
+overhead</strong> until you import that library.</p>
 <figure>
-  <img alt="Thin library wrappers lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
+  <img alt="Thin library adapters lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
 <br />
-<figcaption><strong>Figure 1.</strong> Explicit ecosystem wrappers dissolve into compile-time records and the same core <code>Index*</code> primitives, with zero library-specific IR.</figcaption>
+<figcaption><strong>Figure 1.</strong> Thin Python library adapters dissolve into compile-time records and the same core array operators, with zero library-specific IR.</figcaption>
 </figure>
 <p>Each wrapper publishes <code>API_BASELINE</code>, <code>SUPPORTED_OPERATIONS</code>, and
 <code>UNSUPPORTED_OPERATIONS</code> (inspect via <code>par.&lt;lib&gt;.api_info()</code>), and CI verifies
@@ -1852,13 +1881,13 @@ and coordinates remain runtime buffers.</p>
   invoke compiled kernels per chunk via <code>xarray.apply_ufunc</code>.</li>
 </ul>
 <hr />
-<h2 id="5-ragged-sequence-atomistic-ecosystem">5. Ragged, sequence &amp; atomistic ecosystem<a class="headerlink" href="#5-ragged-sequence-atomistic-ecosystem" title="Permanent link">&para;</a></h2>
+<h2 id="5-ragged-sequence-atomistic-libraries">5. Ragged, sequence &amp; atomistic libraries<a class="headerlink" href="#5-ragged-sequence-atomistic-libraries" title="Permanent link">&para;</a></h2>
 <p>Parakeet provides zero-copy boundary adapters for ragged, genomic, and
 atomistic/molecular libraries:</p>
 <table>
 <thead>
 <tr>
-<th>Ecosystem library</th>
+<th>Library</th>
 <th>Adapter / type</th>
 <th>Capabilities</th>
 </tr>
@@ -1947,13 +1976,13 @@ atomistic/molecular libraries:</p>
         
         
           
-          <a href="../gallery/" class="md-footer__link md-footer__link--next" aria-label="Next: Kernel gallery">
+          <a href="../backends/" class="md-footer__link md-footer__link--next" aria-label="Next: Backends, GPUs &amp; VRAM streaming">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Kernel gallery
+                Backends, GPUs & VRAM streaming
               </div>
             </div>
             <div class="md-footer__button md-icon">

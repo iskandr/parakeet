@@ -27,7 +27,7 @@
     
     
       
-        <title>Language, types & OOP - Parakeet</title>
+        <title>Arrays, types & Python subset - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#language-types-oop" class="md-skip">
+        <a href="#arrays-types-python-subset" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Language, types & OOP
+              Arrays, types & Python subset
             
           </span>
         </div>
@@ -266,11 +266,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../pytorch/" class="md-tabs__link">
+        <a href="../gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -306,7 +306,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../philosophy/" class="md-tabs__link">
+        <a href="../internals/" class="md-tabs__link">
           
   
   
@@ -524,7 +524,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -542,7 +542,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -568,10 +568,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#scalar-types-numpy-2-nep-50-promotion" class="md-nav__link">
+  <a href="#supported-vs-unsupported-python-subset" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Scalar types &amp; NumPy 2 (NEP 50) promotion
+        Supported vs. unsupported Python subset
       
     </span>
   </a>
@@ -579,22 +579,22 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#container-types-oop-records" class="md-nav__link">
+  <a href="#type-system-specialization-keys" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Container types &amp; OOP records
+        Type system &amp; specialization keys
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Container types &amp; OOP records">
+    <nav class="md-nav" aria-label="Type system &amp; specialization keys">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#ordinary-python-classes-without-boilerplate" class="md-nav__link">
+  <a href="#scalar-families" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Ordinary Python classes without boilerplate
+        Scalar families
       
     </span>
   </a>
@@ -607,26 +607,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#static-specialization-symbolic-shapes" class="md-nav__link">
+  <a href="#data-parallel-arrays-indexing" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Static specialization &amp; symbolic shapes
+        Data-parallel arrays &amp; indexing
       
     </span>
   </a>
   
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#control-flow-comprehensions-functions" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Control flow, comprehensions &amp; functions
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Control flow, comprehensions &amp; functions">
+    <nav class="md-nav" aria-label="Data-parallel arrays &amp; indexing">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -642,6 +631,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#compile-time-python-structs-modules" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compile-time Python structs &amp; modules
+      
+    </span>
+  </a>
   
 </li>
       
@@ -708,6 +708,62 @@
     
   
     Automatic differentiation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
   
 
     
@@ -870,7 +926,7 @@
   <span class="md-ellipsis">
     
   
-    Ecosystem
+    Examples
   
 
     
@@ -886,67 +942,11 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Ecosystem
+    Examples
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
             
               
                 
@@ -1213,34 +1213,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../internals/" class="md-nav__link">
         
   
@@ -1276,7 +1248,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1333,6 +1305,34 @@
     
   
     Rewrite rules catalog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
   
 
     
@@ -1420,6 +1420,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -1579,10 +1607,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#scalar-types-numpy-2-nep-50-promotion" class="md-nav__link">
+  <a href="#supported-vs-unsupported-python-subset" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Scalar types &amp; NumPy 2 (NEP 50) promotion
+        Supported vs. unsupported Python subset
       
     </span>
   </a>
@@ -1590,22 +1618,22 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#container-types-oop-records" class="md-nav__link">
+  <a href="#type-system-specialization-keys" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Container types &amp; OOP records
+        Type system &amp; specialization keys
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Container types &amp; OOP records">
+    <nav class="md-nav" aria-label="Type system &amp; specialization keys">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#ordinary-python-classes-without-boilerplate" class="md-nav__link">
+  <a href="#scalar-families" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Ordinary Python classes without boilerplate
+        Scalar families
       
     </span>
   </a>
@@ -1618,26 +1646,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#static-specialization-symbolic-shapes" class="md-nav__link">
+  <a href="#data-parallel-arrays-indexing" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Static specialization &amp; symbolic shapes
+        Data-parallel arrays &amp; indexing
       
     </span>
   </a>
   
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#control-flow-comprehensions-functions" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Control flow, comprehensions &amp; functions
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Control flow, comprehensions &amp; functions">
+    <nav class="md-nav" aria-label="Data-parallel arrays &amp; indexing">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1653,6 +1670,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#compile-time-python-structs-modules" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compile-time Python structs &amp; modules
+      
+    </span>
+  </a>
   
 </li>
       
@@ -1735,25 +1763,95 @@
   
 
 
-<h1 id="language-types-oop">Language, types &amp; OOP<a class="headerlink" href="#language-types-oop" title="Permanent link">&para;</a></h1>
-<p>This page defines Parakeet's compiled core language: which Python values,
-scalar/array types, containers, classes, and control-flow constructs compile,
-and how call-time specialization turns untyped Python functions into typed
-native kernels.</p>
-<p>Every runtime value has a concrete scalar dtype or array rank known at
-specialization time, while structural Python abstractions — classes,
-dataclasses, tuples, fixed-key dicts, slices, closures, and functions —
-dissolve completely during compilation.</p>
+<h1 id="arrays-types-python-subset">Arrays, types &amp; Python subset<a class="headerlink" href="#arrays-types-python-subset" title="Permanent link">&para;</a></h1>
+<p>Parakeet is a <strong>data-parallel, array-oriented compiler</strong> for a statically typed
+numerical subset of Python. Every runtime value in a compiled function is a
+typed scalar or an N-dimensional array (or a flat columnar representation such
+as a <code>RaggedArray</code>, <code>MaskedArray</code>, or lookup index). Python control flow,
+comprehensions, helper functions, and structural containers all lower onto
+coordinate-driven array operators during call-time specialization.</p>
+<p>Structural Python abstractions — tuples, fixed-key dicts, <code>@dataclass</code>es, plain
+classes, <code>par.nn.Module</code>, slices, and closures — have <strong>no runtime object
+model</strong>: they dissolve completely at compile time into plain arrays and scalars.</p>
 <hr />
-<h2 id="scalar-types-numpy-2-nep-50-promotion">Scalar types &amp; NumPy 2 (NEP 50) promotion<a class="headerlink" href="#scalar-types-numpy-2-nep-50-promotion" title="Permanent link">&para;</a></h2>
-<p>Parakeet implements NumPy 2 (NEP 50) scalar promotion rules:</p>
+<h2 id="supported-vs-unsupported-python-subset">Supported vs. unsupported Python subset<a class="headerlink" href="#supported-vs-unsupported-python-subset" title="Permanent link">&para;</a></h2>
+<p>Parakeet compiles the numerical array subset of Python and fails loudly with a
+source-located <code>CompileError</code> / <code>UnsupportedError</code> / <code>TypeError</code> whenever you
+step outside it (see <a href="../supported/">Supported functions</a> for the complete
+function inventory and <a href="../philosophy/#current-boundaries">Design &amp; boundaries</a>
+for backend and autodiff boundaries):</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Supported (compiled)</th>
+<th>Not supported (<code>UnsupportedError</code> / <code>TypeError</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Arrays &amp; math</strong></td>
+<td><code>np.ndarray</code>, views/slices/broadcasts, ufuncs, <code>np.einsum</code>, <code>np.linalg</code>, <code>np.random</code>, <code>RaggedArray</code>, <code>MaskedArray</code>, <code>EncodedArray</code>, <code>BitPackedArray</code>, <code>par.*</code> operators</td>
+<td><code>np.ndarray(dtype=object)</code>, dynamic-<code>ndim</code> ops (e.g. <code>np.squeeze(x)</code> without <code>axis=</code>), <code>np.fft</code></td>
+</tr>
+<tr>
+<td><strong>Control flow</strong></td>
+<td><code>if</code> / <code>elif</code> / <code>else</code>, scalar <code>match</code> / <code>case</code>, chained comparisons, <code>for</code>, <code>while</code>, loop <code>else</code>, <code>break</code>, <code>continue</code>, early <code>return</code>, <code>:=</code></td>
+<td><code>try</code> / <code>except</code> / <code>finally</code>, <code>with</code> context managers, <code>yield</code> / <code>yield from</code>, <code>async def</code></td>
+</tr>
+<tr>
+<td><strong>Functions &amp; scope</strong></td>
+<td>Nested <code>def</code>, <code>lambda</code>, closures, live globals, <code>*args</code> / <code>**kwargs</code>, <code>functools.partial</code>, <code>operator.*</code></td>
+<td>Direct or mutual recursion (helpers inline statically), <code>global</code> / <code>nonlocal</code> mutation, <code>import</code> / <code>class</code> inside <code>@jit</code></td>
+</tr>
+<tr>
+<td><strong>Comprehensions &amp; builtins</strong></td>
+<td>Array/ragged/dict/set comprehensions, <code>range</code>, <code>zip</code>, <code>enumerate</code>, <code>itertools</code>, <code>sorted(..., reverse=...)</code>, <code>assert</code>, <code>raise</code> (literal message), compile-time <code>str</code> / f-strings</td>
+<td><code>print()</code>, file/network I/O, runtime string formatting, <code>eval</code> / <code>exec</code></td>
+</tr>
+<tr>
+<td><strong>Compile-time structs &amp; containers</strong></td>
+<td><code>@dataclass</code>, <code>NamedTuple</code>, plain Python classes, <code>par.nn.Module</code>, fixed string-key <code>dict</code>, <code>tuple</code>, local <code>[]</code> / <code>set()</code> / <code>defaultdict</code> (homogeneous keys), <code>FrozenHashTable</code>, <code>SortedIndex</code></td>
+<td>Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic <code>setattr</code> / reflection</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="type-system-specialization-keys">Type system &amp; specialization keys<a class="headerlink" href="#type-system-specialization-keys" title="Permanent link">&para;</a></h2>
+<p>Parakeet separates <strong>static type/layout structure</strong> (which enters the
+specialization cache key) from <strong>dynamic runtime extents</strong> (so one compiled
+binary serves arrays of length <code>1_000</code> and <code>1_000_000</code> without recompiling):</p>
 <ul>
-<li><strong>Weak scalars</strong> (<code>bool</code>, <code>int</code>, <code>float</code> Python literals and arguments) adopt
-  the dtype of any strong array or NumPy scalar they combine with — so
-  <code>float32_arr * 2.0</code> stays <code>float32</code>, and <code>int8_arr + 1</code> stays <code>int8</code>.</li>
+<li><strong><code>ScalarType</code> &amp; NumPy 2 (NEP 50) promotion:</strong> Every scalar value carries a
+  concrete <code>ScalarType</code> plus weak/strong provenance:</li>
+<li><strong>Weak scalars</strong> (Python <code>bool</code>, <code>int</code>, <code>float</code> literals and arguments)
+    adopt the dtype of any strong array or NumPy scalar they combine with — so
+    <code>float32_arr * 2.0</code> stays <code>float32</code>, and <code>int8_arr + 1</code> stays <code>int8</code>.</li>
 <li><strong>Strong scalars</strong> (NumPy scalars and array element loads) follow standard
-  NumPy type promotion.</li>
+    NumPy 2 type promotion.</li>
+<li><strong><code>ArrayType(dtype, rank, layout, unit_axes)</code>:</strong> Arrays specialize on element
+  <code>dtype</code>, static <code>rank</code> (<code>ndim</code>), memory layout (<code>LayoutKey</code>), and statically
+  known size-1 broadcast axes (<code>unit_axes</code>), while concrete axis lengths stay
+  dynamic runtime <code>int64</code> values.</li>
+<li><strong><code>LayoutKey</code> (<code>Packed</code>, <code>UnitAxis</code>, <code>Strided</code>):</strong> Tracks whether each axis
+  is unit-stride contiguous (<code>Packed</code> / C-contiguous), broadcast/size-1
+  (<code>UnitAxis</code>), or generally strided (<code>Strided</code>), unlocking contiguous SIMD
+  loads, zero-copy views, and <code>cblas_?gemm</code> / <code>cublasLt</code> dispatch without
+  copying.</li>
+<li><strong><code>DimInfo(lo, hi, align)</code> power-of-2 shape-bucket guards:</strong> When a tiled or
+  GPU kernel queries dimension bounds or alignment (controlled by
+  <code>config.shape_specialization</code>), Parakeet guards only the queried dimensions
+  using a finite power-of-2 lattice <code>DimInfo(lo, hi, align)</code>. Aligned
+  dimensions in the same bucket share one branchless tiled binary rather than
+  recompiling per exact shape.</li>
+<li><strong>Symbolic shape lattice (<code>IndexFacts</code>) &amp; type joining:</strong> <code>IndexFacts</code>
+  propagates proven equalities (<code>assert len(x) == len(y)</code>) and loop bounds
+  (<code>0 &lt;= i &lt; n</code>) to elide redundant bounds checks and unlock sibling fusion.
+  Across <code>if</code>/<code>else</code> and loops, compatible scalar dtypes widen (<code>int</code> + <code>float</code>
+  → <code>float</code>) and same-rank arrays join to their promoted dtype with dynamic
+  extents (allowing rebinding such as <code>active = active[mask]</code>).</li>
 </ul>
+<h3 id="scalar-families">Scalar families<a class="headerlink" href="#scalar-families" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
@@ -1798,12 +1896,15 @@ dissolve completely during compilation.</p>
 <p>Unsupported inputs (NumPy <code>object</code> arrays, opaque I/O handles, cyclic object
 graphs) raise a <code>TypeError</code> immediately at the call boundary.</p>
 <hr />
-<h2 id="container-types-oop-records">Container types &amp; OOP records<a class="headerlink" href="#container-types-oop-records" title="Permanent link">&para;</a></h2>
+<h2 id="data-parallel-arrays-indexing">Data-parallel arrays &amp; indexing<a class="headerlink" href="#data-parallel-arrays-indexing" title="Permanent link">&para;</a></h2>
+<p>Arrays are Parakeet's core computational value. Views (<code>x[1:-1, ::2]</code>, <code>.T</code>,
+<code>np.newaxis</code>, <code>np.broadcast_to</code>) are zero-copy coordinate arithmetic that fuses
+away during elaboration rather than allocating copies.</p>
 <table>
 <thead>
 <tr>
-<th>Container / Python type</th>
-<th>Compiled representation</th>
+<th>Array / index type</th>
+<th>Runtime representation</th>
 <th>Highlights</th>
 </tr>
 </thead>
@@ -1811,17 +1912,17 @@ graphs) raise a <code>TypeError</code> immediately at the call boundary.</p>
 <tr>
 <td><code>np.ndarray</code></td>
 <td><code>ArrayType(dtype, rank, layout, unit_axes)</code></td>
-<td>Views (slices, <code>.T</code>, <code>newaxis</code>, <code>broadcast_to</code>) are zero-copy index arithmetic</td>
+<td>N-D dense arrays; views (slices, <code>.T</code>, <code>newaxis</code>, broadcasting) compile to zero-copy index arithmetic</td>
 </tr>
 <tr>
 <td><code>par.RaggedArray</code></td>
 <td>Flat <code>values</code> + 1D CSR <code>offsets</code></td>
-<td>Variable-length rows/strings/sequences; supports <code>[i]</code>, <code>[start:stop]</code>, <code>[mask]</code>, <code>[indices]</code>, and <code>par.grad</code></td>
+<td>Variable-length rows, strings, and sequences; supports <code>[i]</code>, <code>[start:stop]</code>, <code>[mask]</code>, <code>[indices]</code>, and <code>par.grad</code></td>
 </tr>
 <tr>
 <td><code>par.MaskedArray</code></td>
-<td>Compile-time <code>(data, valid)</code> record</td>
-<td>Null-propagating arithmetic, Arrow validity bitmaps, <code>IndexReduce(where=)</code></td>
+<td><code>(data, valid)</code> array pair</td>
+<td>Null-propagating arithmetic, Arrow validity bitmaps, guarded <code>IndexReduce(where=)</code></td>
 </tr>
 <tr>
 <td><code>par.EncodedArray</code></td>
@@ -1834,29 +1935,14 @@ graphs) raise a <code>TypeError</code> immediately at the call boundary.</p>
 <td><code>packed_hamming</code>, <code>packed_tanimoto</code>, <code>rolling_codes</code>, <code>reverse_complement_words</code></td>
 </tr>
 <tr>
-<td><code>@dataclass</code>, <code>NamedTuple</code>, <code>SimpleNamespace</code>, plain Python classes, <code>par.nn.Module</code></td>
-<td>Compile-time records (zero <code>PyObject</code> overhead)</td>
-<td>Methods, <code>@property</code>, <code>@staticmethod</code>, <code>@classmethod</code>, <code>super()</code> inheritance, class constants, operator dunders, functional field rebinding</td>
-</tr>
-<tr>
-<td>Fixed string-key <code>dict</code></td>
-<td>Compile-time record keyed by literal strings</td>
-<td><code>{**d, k: v}</code>, comprehensions, <code>.get()</code>, <code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, <code>k in d</code></td>
-</tr>
-<tr>
-<td>Constant <code>set</code> / <code>frozenset</code> &amp; local <code>set()</code></td>
-<td>Constant sets lower ASCII chars to 256-byte LUTs; local <code>set()</code> compiles for homogeneous scalar/tuple/byte keys</td>
-<td>Supports <code>add</code>, <code>update</code>, <code>discard</code>, <code>in</code>, <code>len</code>, <code>sorted</code></td>
-</tr>
-<tr>
-<td><code>collections.defaultdict(list\|set\|int\|float)</code></td>
-<td>Compiled build-then-freeze posting index</td>
-<td>Write phase (<code>append</code>/<code>add</code>/<code>+=</code>) freezes on first read (<code>d.items()</code>, <code>d.get(k, ())</code>)</td>
-</tr>
-<tr>
 <td><code>par.Alphabet</code> / <code>par.Vocab</code></td>
 <td>256-entry L1-resident categorical LUT</td>
-<td>Zero-boilerplate sequence/token encoding (<code>DNA[seq]</code>, <code>vocab.encode(text)</code>)</td>
+<td>Fast sequence and token encoding (<code>DNA[seq]</code>, <code>vocab.encode(text)</code>)</td>
+</tr>
+<tr>
+<td><code>par.FrozenHashTable</code> / <code>par.SortedIndex</code></td>
+<td>Compiled open-addressing hash table / sorted key lookup</td>
+<td>Compiled joins, membership queries, and runtime dict comprehensions</td>
 </tr>
 <tr>
 <td>Numeric lists &amp; local <code>[]</code></td>
@@ -1864,14 +1950,62 @@ graphs) raise a <code>TypeError</code> immediately at the call boundary.</p>
 <td>Use <code>par.fixed_list(cap, dtype)</code> inside parallel CPU/GPU bodies</td>
 </tr>
 <tr>
-<td><code>par.FrozenHashTable</code> / <code>par.SortedIndex</code></td>
-<td>Compiled open-addressing hash table / sorted key lookup</td>
-<td>Fast compiled joins and runtime dict comprehensions</td>
+<td>Constant <code>set</code> / <code>frozenset</code> &amp; local <code>set()</code></td>
+<td>Constant ASCII char sets lower to 256-byte LUTs; local <code>set()</code> compiles for homogeneous scalar/tuple/byte keys</td>
+<td>Supports <code>add</code>, <code>update</code>, <code>discard</code>, <code>in</code>, <code>len</code>, <code>sorted</code></td>
+</tr>
+<tr>
+<td><code>collections.defaultdict(list\|set\|int\|float)</code></td>
+<td>Compiled build-then-freeze posting index</td>
+<td>Write phase (<code>append</code>/<code>add</code>/<code>+=</code>) freezes on first read (<code>d.items()</code>, <code>d.get(k, ())</code>)</td>
 </tr>
 </tbody>
 </table>
-<h3 id="ordinary-python-classes-without-boilerplate">Ordinary Python classes without boilerplate<a class="headerlink" href="#ordinary-python-classes-without-boilerplate" title="Permanent link">&para;</a></h3>
-<p>User-defined classes work inside <code>@par.jit</code> and <code>par.grad</code> without decorators,
+<h3 id="comprehension-lowering">Comprehension lowering<a class="headerlink" href="#comprehension-lowering" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Independent multi-clause</strong> (<code>[f(x, y) for x in xs for y in ys]</code>) elaborates
+  to a parallel N-D <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>
+  and fuses directly into consumers like <code>sum(...)</code>.</li>
+<li><strong>Dependent or filtered</strong> (<code>[kmer(r, j) for r in reads for j in range(len(r) - k + 1)]</code>,
+  <code>[r for r, q in zip(reads, quals) if np.mean(q) &gt;= 25.0]</code>) lowers to two-pass
+  parallel prefix-sum expansion
+  (<a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a>), returning a
+  <code>RaggedArray</code> when elements are variable-length slices.</li>
+<li><strong>Runtime dict/set comprehensions</strong> (<code>{k: v for k, v in zip(ks, vs) if v &gt; 0}</code>)
+  lower to <code>SortedIndex</code> / deduplicated sorted arrays (<code>np.unique</code>).</li>
+</ul>
+<hr />
+<h2 id="compile-time-python-structs-modules">Compile-time Python structs &amp; modules<a class="headerlink" href="#compile-time-python-structs-modules" title="Permanent link">&para;</a></h2>
+<p>Parakeet is <strong>not</strong> an object-oriented runtime: there is no heap object
+allocation, dynamic method dispatch, or <code>PyObject</code> boxing inside compiled code.
+Instead, Python classes, <code>@dataclass</code>es, <code>NamedTuple</code>s, <code>SimpleNamespace</code>,
+fixed string-key <code>dict</code>s, and <code>par.nn.Module</code> act strictly as <strong>compile-time
+structs</strong> for grouping arrays, scalars, and helper methods. During elaboration,
+every struct dissolves completely into its leaf arrays and scalars, and method
+calls inline statically.</p>
+<table>
+<thead>
+<tr>
+<th>Python grouping construct</th>
+<th>Compile-time lowering</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>@dataclass</code>, <code>NamedTuple</code>, <code>SimpleNamespace</code>, plain Python classes, <code>par.nn.Module</code></td>
+<td>Flattened to leaf arrays/scalars at specialization time; supports methods, <code>@property</code>, <code>@staticmethod</code>, <code>@classmethod</code>, <code>super()</code>, class constants, operator dunders, and functional field rebinding</td>
+</tr>
+<tr>
+<td>Fixed string-key <code>dict</code></td>
+<td>Flattened to a compile-time record keyed by literal strings (<code>{**d, k: v}</code>, comprehensions, <code>.get()</code>, <code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, <code>k in d</code>)</td>
+</tr>
+<tr>
+<td><code>tuple</code></td>
+<td>Flattened positional compile-time bundle (unpacking, indexing, slicing, concatenation)</td>
+</tr>
+</tbody>
+</table>
+<p>User-defined structs work inside <code>@par.jit</code> and <code>par.grad</code> without decorators,
 type annotations, or <code>__slots__</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">Portfolio</span><span class="p">:</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>  <span class="n">fee</span> <span class="o">=</span> <span class="mf">0.001</span>
@@ -1889,79 +2023,12 @@ type annotations, or <code>__slots__</code>:</p>
 <a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="k">return</span> <span class="bp">self</span>
 </code></pre></div>
 <ul>
-<li>Attribute updates (<code>self.x = v</code>) functionally rebind the local record chain
-  inside <code>@par.jit</code> (and differentiate cleanly under <code>par.grad</code> / <code>par.jvp</code>),
-  leaving the caller's Python object unchanged. Always return updated objects.</li>
+<li>Attribute updates (<code>self.x = v</code>) functionally rebind the local compile-time
+  struct inside <code>@par.jit</code> (and differentiate cleanly under <code>par.grad</code> /
+  <code>par.jvp</code>), leaving the caller's Python object unchanged. Always return
+  updated structs.</li>
 <li>Walk arbitrary nested tuples, dicts, dataclasses, and <code>par.nn.Module</code> trees
   with <code>par.tree_map</code> and <code>par.tree_map_arrays</code>.</li>
-</ul>
-<hr />
-<h2 id="static-specialization-symbolic-shapes">Static specialization &amp; symbolic shapes<a class="headerlink" href="#static-specialization-symbolic-shapes" title="Permanent link">&para;</a></h2>
-<p>Parakeet separates <strong>static structure</strong> (compiled into the specialization key)
-from <strong>dynamic runtime extents</strong>:</p>
-<ul>
-<li><strong>What enters the specialization key:</strong> scalar types, array <code>(dtype, rank,
-  layout, unit_axes)</code>, container schemas (tuple length, record class, dict keys,
-  callable identity), and any parameter demanded as a compile-time constant
-  (<code>axis=</code>, <code>keepdims=</code>, <code>dtype=</code>).</li>
-<li><strong>What stays dynamic:</strong> concrete array lengths. One compiled binary serves
-  arrays of length <code>1_000</code> and <code>1_000_000</code> without recompiling.</li>
-<li><strong>Symbolic shape lattice:</strong> <code>IndexFacts</code> propagates proven equalities
-  (<code>assert len(x) == len(y)</code>) and loop bounds (<code>0 &lt;= i &lt; n</code>) to elide redundant
-  checks and unlock sibling fusion. On tiled/GPU kernels, finite power-of-2
-  shape buckets (<code>config.shape_specialization</code>) share one branchless binary
-  across aligned dimensions.</li>
-<li><strong>Branch and loop type joining:</strong> compatible numeric types widen across
-  <code>if</code>/<code>else</code> and loops (<code>int</code> + <code>float</code> -&gt; <code>float</code>); arrays of matching rank
-  join to their promoted dtype and dynamic shape (and may rebind to new lengths
-  across loop iterations, e.g. <code>active = active[mask]</code>).</li>
-</ul>
-<hr />
-<h2 id="control-flow-comprehensions-functions">Control flow, comprehensions &amp; functions<a class="headerlink" href="#control-flow-comprehensions-functions" title="Permanent link">&para;</a></h2>
-<table>
-<thead>
-<tr>
-<th>Supported</th>
-<th>Not supported (<code>UnsupportedError</code>)</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>=</code>, tuple unpack, <code>+=</code>, <code>:=</code>, <code>del</code>, <code>pass</code></td>
-<td><code>try</code> / <code>except</code> / <code>finally</code></td>
-</tr>
-<tr>
-<td><code>if</code> / <code>elif</code> / <code>else</code>, scalar <code>match</code> / <code>case</code>, chained comparisons (<code>0 &lt;= i &lt; n</code>)</td>
-<td><code>with</code> context managers</td>
-</tr>
-<tr>
-<td><code>for</code> (ranges, arrays, tuples, dicts, sets, records, <code>zip</code>, <code>enumerate</code>, <code>itertools</code>), <code>while</code>, loop <code>else</code>, <code>break</code>, <code>continue</code>, early <code>return</code></td>
-<td>Generators (<code>yield</code> / <code>yield from</code>), <code>async def</code></td>
-</tr>
-<tr>
-<td>Nested <code>def</code>, <code>lambda</code>, closures, <code>*args</code>/<code>**kwargs</code>, <code>functools.partial</code>, <code>operator.*</code></td>
-<td>Direct or mutual recursion (helpers inline at compile time)</td>
-</tr>
-<tr>
-<td><code>assert</code>, <code>raise</code> built-in exceptions (literal message)</td>
-<td><code>global</code> / <code>nonlocal</code> mutation, <code>import</code> / <code>class</code> inside <code>@jit</code></td>
-</tr>
-<tr>
-<td>Compile-time f-strings &amp; <code>str</code> methods, <code>sorted(..., reverse=...)</code></td>
-<td><code>print()</code>, file I/O, runtime string formatting</td>
-</tr>
-</tbody>
-</table>
-<h3 id="comprehension-lowering">Comprehension lowering<a class="headerlink" href="#comprehension-lowering" title="Permanent link">&para;</a></h3>
-<ul>
-<li><strong>Independent multi-clause</strong> (<code>[f(x, y) for x in xs for y in ys]</code>) compiles to
-  a parallel N-D <code>IndexMap</code> and fuses into consumers like <code>sum(...)</code>.</li>
-<li><strong>Dependent or filtered</strong> (<code>[kmer(r, j) for r in reads for j in range(len(r) - k + 1)]</code>,
-  <code>[r for r, q in zip(reads, quals) if np.mean(q) &gt;= 25.0]</code>) lowers to two-pass
-  parallel prefix-sum expansion (<code>IndexExpand</code>), returning a <code>RaggedArray</code> when
-  elements are variable-length slices.</li>
-<li><strong>Runtime dict/set comprehensions</strong> (<code>{k: v for k, v in zip(ks, vs) if v &gt; 0}</code>)
-  lower to <code>SortedIndex</code> / deduplicated sorted arrays (<code>np.unique</code>).</li>
 </ul>
 <hr />
 <h2 id="views-mutation-semantic-boundaries">Views, mutation &amp; semantic boundaries<a class="headerlink" href="#views-mutation-semantic-boundaries" title="Permanent link">&para;</a></h2>
@@ -1988,7 +2055,7 @@ from <strong>dynamic runtime extents</strong>:</p>
 <hr />
 <p><strong>Next:</strong> <a href="../operators/">Data-parallel operators</a> covers Parakeet's complete
 user-facing operator set and how each operator maps onto the compiler's
-index-space IR primitives.</p>
+coordinate-driven IR primitives.</p>
 
 
 

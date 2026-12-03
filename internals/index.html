@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/internals/">
       
       
-        <link rel="prev" href="../philosophy/">
+        <link rel="prev" href="../benchmarks-archive/">
       
       
         <link rel="next" href="../primitives/">
@@ -264,11 +264,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../pytorch/" class="md-tabs__link">
+        <a href="../gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -306,7 +306,7 @@
     
     
       <li class="md-tabs__item md-tabs__item--active">
-        <a href="../philosophy/" class="md-tabs__link">
+        <a href="./" class="md-tabs__link">
           
   
   
@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -567,6 +567,62 @@
     
   
     Automatic differentiation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
   
 
     
@@ -729,7 +785,7 @@
   <span class="md-ellipsis">
     
   
-    Ecosystem
+    Examples
   
 
     
@@ -745,67 +801,11 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Ecosystem
+    Examples
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
             
               
                 
@@ -1074,34 +1074,6 @@
                 
   
   
-  
-  
-    <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
     
   
   
@@ -1179,7 +1151,7 @@
   <a href="#2-elaboration" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Elaboration &amp; autodiff
+        2. Direct staged elaboration &amp; autodiff (no separate indexify pass)
       
     </span>
   </a>
@@ -1198,10 +1170,21 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#3-ssa-core-and-ad" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Opt-in 5-op value-level SSA bridge (parakeet/ssa/)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#3-middle-end-passes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Middle-end passes
+        5. Middle-end passes (Index* IR)
       
     </span>
   </a>
@@ -1212,7 +1195,7 @@
   <a href="#lowered-ir" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Lowered IR &amp; target-hull verification
+        6. Lowered IR &amp; target-hull verification
       
     </span>
   </a>
@@ -1220,10 +1203,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#6-vram-budget-streaming-multi-target-codegen" class="md-nav__link">
+  <a href="#7-vram-budget-streaming-target-codegen-optional-vendor-blas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. VRAM budget streaming &amp; multi-target codegen
+        7. VRAM budget streaming, target codegen &amp; optional vendor BLAS
       
     </span>
   </a>
@@ -1253,7 +1236,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1310,6 +1293,34 @@
     
   
     Rewrite rules catalog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
   
 
     
@@ -1397,6 +1408,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -1570,7 +1609,7 @@
   <a href="#2-elaboration" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Elaboration &amp; autodiff
+        2. Direct staged elaboration &amp; autodiff (no separate indexify pass)
       
     </span>
   </a>
@@ -1589,10 +1628,21 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#3-ssa-core-and-ad" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Opt-in 5-op value-level SSA bridge (parakeet/ssa/)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#3-middle-end-passes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Middle-end passes
+        5. Middle-end passes (Index* IR)
       
     </span>
   </a>
@@ -1603,7 +1653,7 @@
   <a href="#lowered-ir" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Lowered IR &amp; target-hull verification
+        6. Lowered IR &amp; target-hull verification
       
     </span>
   </a>
@@ -1611,10 +1661,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#6-vram-budget-streaming-multi-target-codegen" class="md-nav__link">
+  <a href="#7-vram-budget-streaming-target-codegen-optional-vendor-blas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. VRAM budget streaming &amp; multi-target codegen
+        7. VRAM budget streaming, target codegen &amp; optional vendor BLAS
       
     </span>
   </a>
@@ -1664,7 +1714,7 @@
     
     
       <li class="md-path__item">
-        <a href="../philosophy/" class="md-path__link">
+        <a href="./" class="md-path__link">
           
   <span class="md-ellipsis">
     Compiler
@@ -1690,62 +1740,108 @@
 
 
 <h1 id="compiler-pipeline">Compiler pipeline<a class="headerlink" href="#compiler-pipeline" title="Permanent link">&para;</a></h1>
-<p>This page traces the end-to-end compilation pipeline — from call-time
-specialization and staged elaboration through repeated-block outlining,
-<code>AlgebraicGraph</code> optimization, loop lowering, VRAM budget streaming, and
-multi-target C, Apple Metal, and NVIDIA CUDA code generation.</p>
-<pre class="mermaid"><code>flowchart LR
-  A["1. Specialization\n(types, layout, shape buckets)"] --&gt; B["2. Elaboration &amp; AD\n(staged AST -&gt; Index* IR)"]
-  B --&gt; C["3. Repeated-Block Outlining\n(CallSub: O(1) in depth L)"]
-  C --&gt; D["4. AlgebraicGraph &amp; Rewrites\n(property inference, GVE, pushdown)"]
-  D --&gt; E["5. Fusion &amp; Monoidal Tiling\n(vertical/sibling, Flash, CCE, SSD)"]
-  E --&gt; F["6. Schedule, Lowering &amp; Hull\n(IndexTile -&gt; ParLoop, target hull)"]
-  F --&gt; G["7. VRAM Streaming &amp; Codegen\n(vram_budget_bytes -&gt; C / Metal / CUDA / PTX / Graph DAG)"]</code></pre>
+<p>This page traces Parakeet's end-to-end compilation pipeline on <code>master</code> — from
+call-time specialization, direct staged elaboration (and autodiff) into
+coordinate-driven <code>Index*</code> IR, repeated-block outlining (<code>CallSub</code>), the opt-in
+5-op value-level SSA bridge (<code>parakeet/ssa/</code>), <code>AlgebraicGraph</code> rewrites and
+monoidal tiling, through loop lowering, VRAM budget streaming, and multi-target
+C, Apple Metal, and NVIDIA CUDA code generation.</p>
 <figure>
-  <img alt="Parakeet compiler pipeline from Python source through operator algebra and loop IR to C, CUDA, and Metal" src="../assets/diag-pipeline.svg" />
+  <img alt="Parakeet compiler visual abstract: today's shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture" src="../assets/diag-compiler-overview.svg" />
 <br />
-<figcaption><strong>Figure 1.</strong> Parakeet's compilation pipeline: type/shape specialization and staged elaboration, algebraic operator optimization, loop lowering, and multi-target C / Metal / CUDA code generation.</figcaption>
+<figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code> (Stages 1–5), including the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>, default <code>False</code>), alongside the in-progress Wave 6 target architecture (<code>#253</code> / <code>#133</code>).</figcaption>
 </figure>
 <figure>
   <img alt="Worked graphical abstract: exact 1-NN from broadcasted Python through two-tier specialization, semantic operator IR, algebraic fusion and online monoid tiling to a single-pass CUDA kernel" src="../assets/parakeet-compiler-pipeline.svg" />
 <br />
-<figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier specialization key, semantic operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
+<figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier specialization key, coordinate-driven operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
 </figure>
 <hr />
 <h2 id="1-specialization">1. Specialization<a class="headerlink" href="#1-specialization" title="Permanent link">&para;</a></h2>
 <p>Calling <code>@par.jit</code> classifies arguments — array dtype, rank, <code>LayoutKey</code>
-(<code>Packed</code>, <code>UnitAxis</code>, <code>Strided</code>), scalar types, container schemas, and callable
-identities — into a <strong>type key</strong>. Globals and closures are classified on every
-call and passed as hidden arguments. When a tiled/GPU schedule queries
-alignment or bucket bounds, Parakeet guards only queried dimensions via a finite
-power-of-2 lattice (<code>DimInfo(lo, hi, align)</code>) so aligned sizes share one
-branchless binary.</p>
-<h2 id="2-elaboration">2. Elaboration &amp; autodiff<a class="headerlink" href="#2-elaboration" title="Permanent link">&para;</a></h2>
+(<code>Packed</code>, <code>UnitAxis</code>, <code>Strided</code>), scalar types, compile-time struct schemas,
+and callable identities — into a <strong>type key</strong>. Globals and closures are
+classified on every call and passed as hidden arguments. When a tiled/GPU
+schedule queries alignment or bucket bounds, Parakeet guards only queried
+dimensions via a finite power-of-2 lattice (<code>DimInfo(lo, hi, align)</code>) so aligned
+sizes share one branchless binary.</p>
+<h2 id="2-elaboration">2. Direct staged elaboration &amp; autodiff (no separate <code>indexify</code> pass)<a class="headerlink" href="#2-elaboration" title="Permanent link">&para;</a></h2>
 <p>The frontend (<code>parakeet/frontend/</code>) is a <strong>staged interpreter</strong> walking the
-Python AST with compile-time values:</p>
+Python AST with compile-time values directly into coordinate-driven <code>Index*</code> IR:</p>
 <ul>
-<li><strong>Compile-time structures</strong> (tuples, classes, <code>@dataclass</code>, <code>par.nn.Module</code>,
-  fixed-key dicts, <code>DataFrame</code>s, closures, helper calls) dissolve completely.</li>
+<li><strong>Direct coordinate lowering:</strong> There is <strong>no</strong> separate middle-end
+  "indexification" pass. Delayed array expressions (NumPy broadcasts, slices,
+  transposes, comprehensions, and <code>par.*</code> operators) elaborate directly into
+  coordinate-driven <code>Index*</code> statements (<a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>,
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>,
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a>,
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a>,
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a>,
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>,
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a>). In
+  particular, <code>par.ireduce</code>, <code>np.sum</code>, and lifted reduction loops all converge
+  to <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> parameterized
+  by <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> and
+  <a href="../ir-reference/#parakeet.syntax.ir.Carry"><code>Carry</code></a>.</li>
+<li><strong>Compile-time Python structs dissolve:</strong> Tuples, plain classes,
+  <code>@dataclass</code>, <code>par.nn.Module</code>, fixed-key dicts, <code>DataFrame</code>s, closures, and
+  helper calls dissolve completely into leaf arrays and scalars during
+  elaboration.</li>
 <li><strong>Arrays</strong> are either <em>concrete</em> (buffer pointer, offset, shape, strides) or
-  <em>delayed</em> (index-to-value closures that fuse on construction).</li>
+  <em>delayed</em> (coordinate-to-value closures that fuse on construction).</li>
 <li><strong>Automatic restarts</strong> handle loop type widening, eager materialization of
   multi-use or aliased delayed arrays (batched to minimize restart count), and
   on-demand value specialization (<code>axis=</code>, <code>keepdims=</code>, size-1 axes).</li>
-<li><strong>Autodiff (<code>autodiff.py</code>, <code>jvp.py</code>, <code>algebraic_vjp.py</code>, <code>wavefront_ad.py</code>)</strong>
-  runs during elaboration and emits adjoints as ordinary <code>Index*</code> operators,
-  applying <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>
-  before any middle-end pass runs.</li>
+<li><strong>Elaboration-time autodiff (<code>autodiff.py</code>, <code>jvp.py</code>, <code>algebraic_vjp.py</code>, <code>wavefront_ad.py</code>):</strong>
+  On <code>master</code>, forward-mode (<code>par.jvp</code>), reverse-mode (<code>par.grad</code>, <code>par.vjp</code>),
+  and higher-order (<code>par.hvp</code>, including specialized zero-$O(T^2)$ attention
+  HVP) differentiate during elaboration and emit adjoints as ordinary <code>Index*</code>
+  operators — applying <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>
+  before middle-end passes run.</li>
 </ul>
 <h2 id="3-block-outlining">3. Repeated-block outlining (<code>CallSub</code>)<a class="headerlink" href="#3-block-outlining" title="Permanent link">&para;</a></h2>
 <p>Deep models (<code>L</code>-layer Transformers, ResNets, stacked MLPs) elaborate to <code>L</code>
 structurally identical forward blocks and <code>L</code> identical reverse-mode VJP blocks.
-Before the middle-end passes run, <code>outline_repeated_blocks</code>
+At the start of <code>parakeet/transforms/pipeline.py</code>, <code>outline_repeated_blocks</code>
 (<code>parakeet/transforms/outline.py</code>) fingerprints contiguous top-level slices,
 verifies live-in / live-out buffer safety, and outlines each equivalence class
-into a single sub-function invoked via <code>CallSub</code>. Each unique sub-function is
-optimized and lowered once, making compile time and IR size <strong>$O(1)$ in model
-depth <code>L</code></strong>.</p>
-<h2 id="3-middle-end-passes">4. Middle-end passes<a class="headerlink" href="#3-middle-end-passes" title="Permanent link">&para;</a></h2>
+into a single sub-function invoked via
+<a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a>. Each unique
+sub-function is optimized and lowered once, making compile time and IR size
+<strong>$O(1)$ in model depth <code>L</code></strong>.</p>
+<h2 id="3-ssa-core-and-ad">4. Opt-in 5-op value-level SSA bridge (<code>parakeet/ssa/</code>)<a class="headerlink" href="#3-ssa-core-and-ad" title="Permanent link">&para;</a></h2>
+<p><code>parakeet/ssa/</code> ships the <strong>5-op value-level SSA core</strong>
+(<a href="../ir-reference/#parakeet.ssa.ir.SSAMap"><code>SSAMap</code></a>,
+<a href="../ir-reference/#parakeet.ssa.ir.SSAReduce"><code>SSAReduce</code></a>,
+<a href="../ir-reference/#parakeet.ssa.ir.SSARecur"><code>SSARecur</code></a>,
+<a href="../ir-reference/#parakeet.ssa.ir.SSAExpand"><code>SSAExpand</code></a>,
+<a href="../ir-reference/#parakeet.ssa.ir.SSAScatter"><code>SSAScatter</code></a>), verifier
+(<code>verify_ssa</code>), SSA algebraic simplifier (<code>ssa_algebraic_simplify</code>), and
+alias-safe bufferizer (<code>bufferize_ssa_to_ir</code>).</p>
+<ul>
+<li><strong>Current shipping behavior (<code>config.ssa_ir</code>, default <code>False</code>):</strong> When opted
+  in via <code>par.options(ssa_ir=True)</code>, <code>pipeline.run</code> lifts the elaborated
+  <code>Index*</code> function via <code>lift_ir_to_ssa</code>, verifies and simplifies the SSA graph,
+  and <strong>bufferizes back to <code>Index*</code> IR (<code>bufferize_ssa_to_ir</code>) before</strong> running
+  the existing <code>Index*</code> middle-end passes and <code>schedule_ops</code>.</li>
+</ul>
+<div class="admonition note">
+<p class="admonition-title">In-progress Wave 6 target architecture (<code>#253</code> / <code>#133</code> — not yet default on <code>master</code>)</p>
+<p>Ongoing Wave 6 work moves the compiler onto a single value-level SSA pass
+order:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>Direct 5-Op SSA Elaboration
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>  → Incremental AnalysisContext + Algebraic Simplify on SSA AlgebraicGraph
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>  → SSA Autodiff (JVP / VJP on 5-op SSA + general rematerialization policy)
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>  → Algebraic Simplify on primal + adjoint SSA graph
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>  → Unified IndexTile Scheduling (tiles BOTH forward &amp; backward streaming monoids)
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>  → Late Bufferize (in-place alias reuse, copy-on-write for live/mutated primals)
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>  → Target Lowering (C / OpenMP / Metal / CUDA / Direct PTX + optional vendor BLAS)
+</code></pre></div>
+<p>This target order removes duplicated forward/backward workload matchers by
+differentiating on value-level SSA <strong>before</strong> unified <code>IndexTile</code> scheduling
+and deferring bufferization until after tiling.</p>
+</div>
+<h2 id="3-middle-end-passes">5. Middle-end passes (<code>Index*</code> IR)<a class="headerlink" href="#3-middle-end-passes" title="Permanent link">&para;</a></h2>
 <p><code>parakeet/transforms/pipeline.py</code> runs demand-driven passes gated by a single
 <code>IRFeatures</code> scan (skipping passes whose required IR nodes are absent). Inspect
 the live pass order via <code>parakeet.transforms.pipeline.names()</code> and disable
@@ -1765,7 +1861,7 @@ individual passes via <code>config.skip_transforms</code>. When <code>config.ver
 <td><strong>Outlining</strong></td>
 <td><code>block outlining</code></td>
 <td><code>outline.py</code></td>
-<td>Outline repeated homogeneous layer blocks into <code>CallSub</code> sub-functions</td>
+<td>Outline repeated homogeneous layer blocks into <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> sub-functions</td>
 </tr>
 <tr>
 <td><strong>Canonicalization &amp; lifting</strong></td>
@@ -1819,7 +1915,7 @@ individual passes via <code>config.skip_transforms</code>. When <code>config.ver
 <td></td>
 <td><code>filter fusion</code></td>
 <td><code>fusion.py</code></td>
-<td>Merge adjacent filters and fold <code>Filter→Reduce</code> into guarded <code>IndexReduce</code></td>
+<td>Merge adjacent filters and fold <code>Filter→Reduce</code> into guarded <code>IndexReduce(where=)</code></td>
 </tr>
 <tr>
 <td></td>
@@ -1879,7 +1975,7 @@ individual passes via <code>config.skip_transforms</code>. When <code>config.ver
 <td></td>
 <td><code>tiling</code></td>
 <td><code>tiling.py</code></td>
-<td>Emit cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA &amp; Metal, and single-pass CUDA atomic reductions</td>
+<td>Emit <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA &amp; Metal, and single-pass CUDA atomic reductions</td>
 </tr>
 <tr>
 <td></td>
@@ -1889,20 +1985,20 @@ individual passes via <code>config.skip_transforms</code>. When <code>config.ver
 </tr>
 </tbody>
 </table>
-<h2 id="lowered-ir">5. Lowered IR &amp; target-hull verification<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
+<h2 id="lowered-ir">6. Lowered IR &amp; target-hull verification<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
 <p>Lowering (<code>lowering.py</code>) turns all operator statements into scalar <code>ForRange</code>
 loops and one parallel loop construct, <code>ParLoop</code>, followed by
 <code>verify_target_hull</code> (<code>verify.py</code>) to reject GPU-incompatible loops before
 codegen. Memory management is statically scoped (buffers free on scope exit;
 refcounting applies only to escaping results).</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">rms</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">1024</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">algebra</span><span class="p">)</span>             <span class="c1"># inferred algebraic laws &amp; AlgebraicGraph</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>  <span class="c1"># estimated peak live memory footprint</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">operators</span><span class="p">)</span>           <span class="c1"># pre-pass Index* operator IR</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>                  <span class="c1"># lowered loop IR after all passes</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">spec</span> <span class="o">=</span> <span class="n">rms</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">1024</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">algebra</span><span class="p">)</span>             <span class="c1"># inferred algebraic laws &amp; AlgebraicGraph</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">footprint</span><span class="o">.</span><span class="n">format</span><span class="p">())</span>  <span class="c1"># estimated peak live memory footprint</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">operators</span><span class="p">)</span>           <span class="c1"># pre-pass operator IR</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>                  <span class="c1"># lowered loop IR after all passes</span>
 </code></pre></div>
 <p>Trace every pass that modifies a function with <code>fn.trace_passes(*args, _trace=cb)</code>.</p>
-<h2 id="6-vram-budget-streaming-multi-target-codegen">6. VRAM budget streaming &amp; multi-target codegen<a class="headerlink" href="#6-vram-budget-streaming-multi-target-codegen" title="Permanent link">&para;</a></h2>
+<h2 id="7-vram-budget-streaming-target-codegen-optional-vendor-blas">7. VRAM budget streaming, target codegen &amp; optional vendor BLAS<a class="headerlink" href="#7-vram-budget-streaming-target-codegen-optional-vendor-blas" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>VRAM budget streaming (<code>memory_budget.py</code>):</strong> estimates peak live input +
   intermediate bytes via sweep-line analysis (<code>par.estimate_memory_footprint</code>).
@@ -1912,19 +2008,27 @@ refcounting applies only to escaping results).</p>
 <li><strong>Shared C-family scalar core (<code>backends/cfamily.py</code>):</strong> CPU, Metal, and CUDA
   share identical scalar math helpers (NumPy floor div/mod, NaN-propagating
   min/max, counter-based RNG).</li>
-<li><strong>Host C (<code>backends/c.py</code>):</strong> outlines each <code>ParLoop</code> into a context-struct
-  worker (deduplicating alpha-identical bodies) dispatched via function pointer
-  (threads, OpenMP, GCD, or sequential).</li>
-<li><strong>Metal &amp; CUDA (<code>metal.py</code>, <code>cuda.py</code>, <code>ptx.py</code>, <code>cublas_lt.c</code>, <code>cuda_rt.py</code>):</strong>
-  emits MSL (<code>simdgroup_matrix</code>) or CUDA (NVRTC, Direct PTX 7.8, <code>nvcc</code>),
-  dispatches eligible affine dense/strided-batch contractions to <code>cublasLt</code>
-  (<code>fp16</code>/<code>bf16</code>/FP32), emits inline PTX TF32 WMMA when <code>tensor_cores=True</code>,
-  and captures resident calls into <strong>Concurrent CUDA Graph DAGs</strong> scheduled via
-  buffer-level RAW/WAR/WAW hazard analysis.</li>
+<li><strong>Host C / OpenMP (<code>backends/c.py</code>):</strong> outlines each <code>ParLoop</code> into a
+  context-struct worker (deduplicating alpha-identical bodies) dispatched via
+  function pointer (persistent thread pool, OpenMP, GCD, or sequential).</li>
+<li><strong>Metal &amp; CUDA / Direct PTX (<code>metal.py</code>, <code>cuda.py</code>, <code>ptx.py</code>, <code>cublas_lt.c</code>, <code>cuda_rt.py</code>):</strong>
+  emits MSL (<code>simdgroup_matrix</code>) or CUDA (NVRTC, Direct PTX, <code>nvcc</code>), emits
+  inline PTX <code>mma.sync</code> Tensor Core kernels for fused <code>fp16</code>/<code>bf16</code>/TF32
+  contractions, and captures resident calls into <strong>Concurrent CUDA Graph DAGs</strong>
+  scheduled via buffer-level RAW/WAR/WAW hazard analysis.</li>
+<li><strong>Late-matched optional vendor libraries (<code>cblas_?gemm</code> / <code>cublasLt</code>):</strong> dense
+  <code>(+, *)</code> contractions stay as pure <code>IndexMap(IndexReduce)</code> operators
+  throughout algebraic optimization and fusion — never eagerly lowered in the
+  frontend. During target lowering (when <code>config.blas = True</code>), eligible
+  remaining dense and strided-batch contractions dispatch to <code>cblas_?gemm</code> on
+  CPU or <code>cublasLt</code> on CUDA <strong>unless compiled fusion</strong> (such as monoidal
+  attention, Cut Cross-Entropy, or fused nonlinear epilogues) has already
+  eliminated the intermediate and won.</li>
 </ul>
 <hr />
-<p><strong>Next:</strong> <a href="../primitives/">Index-space IR &amp; tiling</a> catalogs the core <code>Index*</code>
-and <code>CallSub</code> IR nodes.</p>
+<p><strong>Next:</strong> <a href="../primitives/">Five-op SSA IR &amp; tiling</a> catalogs the opt-in 5-op
+value-level SSA core, bufferized <code>Index*</code> primitives, <code>IndexTile</code>, and
+<code>CallSub</code>.</p>
 
 
 
@@ -1962,7 +2066,7 @@ and <code>CallSub</code> IR nodes.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../philosophy/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Design &amp; boundaries">
+          <a href="../benchmarks-archive/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Earlier hardware baselines">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1972,20 +2076,20 @@ and <code>CallSub</code> IR nodes.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Design & boundaries
+                Earlier hardware baselines
               </div>
             </div>
           </a>
         
         
           
-          <a href="../primitives/" class="md-footer__link md-footer__link--next" aria-label="Next: Index-space IR &amp; tiling">
+          <a href="../primitives/" class="md-footer__link md-footer__link--next" aria-label="Next: Five-op SSA IR &amp; tiling">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Index-space IR & tiling
+                Five-op SSA IR & tiling
               </div>
             </div>
             <div class="md-footer__button md-icon">

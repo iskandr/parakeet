@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 646" width="680" height="646" role="img" aria-label="Parakeet compiler visual abstract: today&#x27;s shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0f766e"/>
+  </marker>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="645" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Parakeet Compiler Architecture</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Shipping pipeline on master: direct staged elaboration, Index* algebra &amp; tiling, opt-in 5-op SSA bridge, and native targets.</text>
+<rect x="20.0" y="62.0" width="640.0" height="68.0" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+<circle cx="38.0" cy="79.0" r="9.5" fill="#0f172a"/>
+<text x="38.0" y="82.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">1</text>
+<text x="55.0" y="83.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#0f172a">Python, NumPy, PyTorch &amp; pandas Syntax</text>
+<rect x="32.0" y="93.0" width="148.0" height="29.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="106.0" y="105.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="700" fill="#0f172a">NumPy &amp; views</text>
+<text x="106.0" y="117.5" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" font-weight="500" fill="#475569">x[:, None] - y</text>
+<rect x="188.0" y="93.0" width="148.0" height="29.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="262.0" y="105.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="700" fill="#0f172a">Comprehensions</text>
+<text x="262.0" y="117.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">loops &amp; control flow</text>
+<rect x="344.0" y="93.0" width="148.0" height="29.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="418.0" y="105.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="700" fill="#0f172a">par.* operators</text>
+<text x="418.0" y="117.5" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" font-weight="500" fill="#475569">ireduce · fold · scan</text>
+<rect x="500.0" y="93.0" width="148.0" height="29.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="574.0" y="105.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="700" fill="#0f172a">Python libraries</text>
+<text x="574.0" y="117.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">PyTorch · pandas · Arrow</text>
+<line x1="340.0" y1="132.0" x2="340.0" y2="145.0" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+<rect x="20.0" y="147.0" width="640.0" height="78.0" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+<circle cx="38.0" cy="164.0" r="9.5" fill="#176083"/>
+<text x="38.0" y="167.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">2</text>
+<text x="55.0" y="168.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#176083">Direct Staged Elaboration &amp; Autodiff  (No Separate indexify Pass)</text>
+<text x="32.0" y="185.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6" font-weight="500" fill="#475569">Delayed arrays elaborate directly into Index* IR; structs dissolve; grad / jvp / hvp &amp; algebraic VJP emit Index* ops.</text>
+<rect x="32.0" y="193.0" width="304.0" height="24.0" rx="4" fill="#ffffff" stroke="#93c5fd" stroke-width="0.9"/>
+<text x="184.0" y="208.5" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" font-weight="600" fill="#176083">par.ireduce · np.sum · loops → IndexReduce</text>
+<rect x="344.0" y="193.0" width="304.0" height="24.0" rx="4" fill="#ffffff" stroke="#93c5fd" stroke-width="0.9"/>
+<text x="496.0" y="208.5" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" font-weight="600" fill="#176083">outline_repeated_blocks → CallSub  (O(1) depth)</text>
+<line x1="340.0" y1="227.0" x2="340.0" y2="240.0" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+<rect x="20.0" y="242.0" width="640.0" height="96.0" rx="8" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4" stroke-dasharray="5,3"/>
+<circle cx="38.0" cy="259.0" r="9.5" fill="#0d9488"/>
+<text x="38.0" y="262.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">3</text>
+<text x="55.0" y="263.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#0f766e">Opt-In 5-Op Value-Level SSA Bridge</text>
+<text x="262.0" y="263.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#0d9488">parakeet/ssa/ · ssa_ir=True (default False)</text>
+<rect x="32.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+<text x="90.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAMap</text>
+<text x="90.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">0-dep N-D grid</text>
+<rect x="157.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+<text x="215.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAReduce</text>
+<text x="215.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Fold + Carry</text>
+<rect x="282.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+<text x="340.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSARecur</text>
+<text x="340.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Scan ∪ Wavefront</text>
+<rect x="407.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+<text x="465.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAExpand</text>
+<text x="465.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">1-to-K &amp; 0/1 filter</text>
+<rect x="532.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+<text x="590.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAScatter</text>
+<text x="590.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Fold or ordered =</text>
+<text x="340.0" y="329.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#0f766e">When enabled: lift_ir_to_ssa → verify_ssa → ssa_algebraic_simplify → bufferize_ssa_to_ir (before middle-end passes)</text>
+<line x1="340.0" y1="340.0" x2="340.0" y2="353.0" stroke="#245744" stroke-width="1.8" marker-end="url(#arr-green)"/>
+<rect x="20.0" y="355.0" width="640.0" height="76.0" rx="8" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.2"/>
+<circle cx="38.0" cy="372.0" r="9.5" fill="#245744"/>
+<text x="38.0" y="375.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">4</text>
+<text x="55.0" y="376.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#245744">Algebraic Graph, Fusion, Monoidal Tiling &amp; OpSchedule  (Index* Middle-End)</text>
+<rect x="32.0" y="385.0" width="303.0" height="37.0" rx="5" fill="#ffffff" stroke="#86c5a8" stroke-width="1.0"/>
+<text x="183.5" y="399.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#245744">AlgebraicGraph &amp; Rewrite Passes</text>
+<text x="183.5" y="413.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Fold / Semiring / Homomorphism · GVE · reassoc · fusion</text>
+<rect x="345.0" y="385.0" width="303.0" height="37.0" rx="5" fill="#ffffff" stroke="#86c5a8" stroke-width="1.0"/>
+<text x="496.5" y="399.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#245744">Monoidal &amp; Cache Tiling + OpSchedule</text>
+<text x="496.5" y="413.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">monoid_tile (Flash/CCE) · tile_scan · IndexTile · schedule_ops</text>
+<line x1="340.0" y1="433.0" x2="340.0" y2="446.0" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+<rect x="20.0" y="448.0" width="640.0" height="92.0" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+<circle cx="38.0" cy="465.0" r="9.5" fill="#0f172a"/>
+<text x="38.0" y="468.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">5</text>
+<text x="55.0" y="469.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Loop Lowering, Target-Hull Verification &amp; Optional Vendor BLAS</text>
+<text x="32.0" y="485.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="500" fill="#475569">lowering.lower → ParLoop / ForRange → verify_target_hull → vram_budget_bytes streaming → native codegen:</text>
+<rect x="32.0" y="492.0" width="148.0" height="32.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="106.0" y="505.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#0f172a">Host C / OpenMP</text>
+<text x="106.0" y="518.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.4" font-weight="500" fill="#475569">threads · GCD · SIMD</text>
+<rect x="188.0" y="492.0" width="148.0" height="32.0" rx="5" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.0"/>
+<text x="262.0" y="505.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#176083">Apple Metal</text>
+<text x="262.0" y="518.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.4" font-weight="500" fill="#475569">MSL · simdgroup_matrix</text>
+<rect x="344.0" y="492.0" width="148.0" height="32.0" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.0"/>
+<text x="418.0" y="505.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#0f766e">NVIDIA CUDA / PTX</text>
+<text x="418.0" y="518.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.4" font-weight="500" fill="#475569">NVRTC · Direct PTX · DAG</text>
+<rect x="500.0" y="492.0" width="148.0" height="32.0" rx="5" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="574.0" y="505.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#92400e">Vendor BLAS (opt.)</text>
+<text x="574.0" y="518.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.4" font-weight="500" fill="#475569">cblas_?gemm · cublasLt</text>
+<text x="340.0" y="534.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#475569">Late-matched cblas_?gemm &amp; cublasLt accelerate eligible dense contractions unless compiled fusion wins.</text>
+<rect x="20.0" y="554.0" width="640.0" height="78.0" rx="8" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="6,3"/>
+<rect x="32.0" y="563.0" width="154.0" height="19.0" rx="9.5" fill="#ffffff" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="109.0" y="575.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.8" font-weight="600" fill="#92400e">IN-PROGRESS · #253 / #133</text>
+<text x="196.0" y="576.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#92400e">Wave 6 Target Architecture  (Not Yet Default on master)</text>
+<rect x="32.0" y="588.0" width="616.0" height="34.0" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="0.9"/>
+<text x="340.0" y="602.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#92400e">Direct 5-Op SSA Elaboration  →  Incremental AnalysisContext  →  SSA Autodiff (JVP / VJP + general remat)</text>
+<text x="340.0" y="616.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#475569">→  Unified IndexTile Scheduling (forward + backward)  →  Late alias-safe bufferize (in-place / CoW)</text>
+</svg>

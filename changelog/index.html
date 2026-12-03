@@ -262,11 +262,11 @@
     
     
       <li class="md-tabs__item">
-        <a href="../pytorch/" class="md-tabs__link">
+        <a href="../gallery/" class="md-tabs__link">
           
   
   
-  Ecosystem
+  Examples
 
         </a>
       </li>
@@ -302,7 +302,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../philosophy/" class="md-tabs__link">
+        <a href="../internals/" class="md-tabs__link">
           
   
   
@@ -508,7 +508,7 @@
   <span class="md-ellipsis">
     
   
-    Language, types & OOP
+    Arrays, types & Python subset
   
 
     
@@ -565,6 +565,62 @@
     
   
     Automatic differentiation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch & autograd
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    pandas, Arrow, SciPy & xarray
   
 
     
@@ -727,7 +783,7 @@
   <span class="md-ellipsis">
     
   
-    Ecosystem
+    Examples
   
 
     
@@ -743,67 +799,11 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    Ecosystem
+    Examples
   
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
             
               
                 
@@ -1070,34 +1070,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../philosophy/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Design & boundaries
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../internals/" class="md-nav__link">
         
   
@@ -1133,7 +1105,7 @@
   <span class="md-ellipsis">
     
   
-    Index-space IR & tiling
+    Five-op SSA IR & tiling
   
 
     
@@ -1190,6 +1162,34 @@
     
   
     Rewrite rules catalog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & boundaries
   
 
     
@@ -1282,6 +1282,34 @@
     
   
     API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR & algebraic graph reference
   
 
     
@@ -1444,6 +1472,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#unreleased" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unreleased
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1421" class="md-nav__link">
@@ -3057,6 +3096,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#unreleased" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unreleased
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1421" class="md-nav__link">
@@ -4698,6 +4748,11 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Remove unused <code>ArrayProgram</code> / <code>@par.dsl.program</code> / StableHLO sidecar (#273):</strong> Removes <code>parakeet/array_program.py</code>, <code>par.dsl.program</code>, <code>TensorSpec</code>, <code>for_loop</code>, <code>cond</code>, <code>einsum</code>, <code>gather</code>, <code>backend="stablehlo"</code>, and <code>.stablehlo()</code> export (plus the <code>typed_recurrence</code> StableHLO arm from future <code>benchmarks/index_networks.py</code> runs; historical <code>v1.42.1</code> published benchmark bundles remain untouched). All core <code>par.*</code> data-parallel operators remain unchanged; see <code>docs/migrating.md</code> for <code>@par.jit</code> equivalents.</li>
+<li><strong>Compiler visual abstract, IR reference &amp; documentation navigation refresh (#273):</strong> Adds <code>docs/assets/diag-compiler-overview.svg</code> (depicting today's shipping pipeline alongside the in-progress Wave 6 target architecture), adds <code>docs/ir-reference.md</code> with clickable links for all <code>AlgebraicGraph</code>, <code>Index*</code>, and <code>parakeet.ssa.ir</code> nodes, separates <code>Examples:</code> from <code>Guide:</code> library adapters in <code>mkdocs.yml</code>, and reframes <code>docs/language.md</code> around data-parallel arrays, specialization types (<code>ScalarType</code>, <code>ArrayType</code>, <code>LayoutKey</code>, <code>DimInfo</code>), and compile-time Python structs.</li>
+</ul>
 <h2 id="1421">1.42.1<a class="headerlink" href="#1421" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Runtime <code>IndexReduce(max)</code> GPU per-lane workspace pre-pass for ragged inputs (#267, #262):</strong> Replaces static <code>len(values)</code> upper bounds on lane-varying per-lane GPU allocations with a single parallel <code>IndexReduce(max)</code> pre-pass over the outer map domain (with pure-shadow slicing, <code>BufferInfo.may_alias</code> / <code>RtCall.pure</code> soundness guards, exact full-expression reduction without wrapping multiplier factoring, and <code>N=0</code>/<code>max=0</code>/negative clamping), collapsing <code>edit_distance_1000x256</code> on <code>list[str]</code> and Arrow strings from 1,000 sequential 1-thread GPU launches to 3 parallel launches (matching prepacked).</li>
