@@ -1474,6 +1474,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1440" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.44.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1430" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3096,6 +3107,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1440" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.44.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1430" class="md-nav__link">
@@ -4748,6 +4770,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1440">1.44.0<a class="headerlink" href="#1440" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Automatic live-VRAM CUDA memory budgeting (<code>memory_budget="auto"</code>) &amp; docs cleanup (#282):</strong> Enables <code>config.memory_budget = "auto"</code> by default on CUDA, querying live <code>cuMemGetInfo</code> (<code>parakeet_cu_mem_info</code>) and targeting 80% of free VRAM while keeping hot arenas and CUDA Graphs untouched whenever a workload fits. Tightens <code>unknown_allocs</code> enforcement and <code>FootprintReport.additional_peak_bytes</code> (excluding already-resident <code>DeviceArray</code> inputs), and reorganizes documentation with core Parakeet first and partial library adapters clearly separated.</li>
+<li><strong>Universal out-of-core operator chunking across all 5 core operators (#289):</strong> Extends automatic memory-bounded streaming across <code>Map</code>, <code>Reduce</code> (including weighted-mean <code>(sum, count)</code> <code>mean</code> / <code>par.grad(mean)</code>, cross-axis <code>K</code>-reductions, and 2D nested output tiling with live mid-row budget replanning), <code>Recur</code> (<code>IndexScan</code>), <code>Expand</code> (<code>IndexFilter</code>, bounded <code>par.flatmap</code>, and <code>np.repeat</code>), and <code>Scatter</code> (fresh identity merge, copy-chained, and in-place targets), with strict identity-layout <code>ArrayResult</code> and taint/degree soundness guards. Validated 13/13 PASS on physical 16 GB Tesla T4 (<code>15–74.5 GiB</code> workloads at <code>&lt;= 9.85 GiB</code> live peak VRAM, <code>0.0 MiB</code> retained arena/freelist after each case).</li>
+<li><strong>Adaptive 2-stream CUDA H2D / Compute / D2H overlap runtime (#290):</strong> Adds dynamic driver loading for CUDA streams, events, async D2H, and portable pinned host memory (<code>parakeet_cu_*</code>) in <code>parakeet/backends/cuda_rt.py</code>, plus <code>PinnedHostPool</code>, <code>OverlapStats</code>, <code>StagingDeviceBuffer</code>, and double-buffered <code>TwoStreamChunkPipeline</code> in <code>parakeet/backends/cuda_overlap.py</code> (<code>config.cuda_overlap = True</code>) with explicit event dependencies, exact chunk-ordered delivery, and live-VRAM fallback to 1-stream execution.</li>
+<li><strong>Per-backend late vendor-library matching &amp; cost-model dispatch (#292, #270):</strong> Adds <code>parakeet/backends/vendor_libs.py</code> (<code>VendorOpKind</code>, <code>VendorCandidate</code>, <code>VendorDecision</code>, <code>VendorLibMatcher</code>, <code>VendorLibRegistry</code> for CUDA <code>cublasLt</code>, CPU <code>openblas</code>/<code>accelerate</code>/<code>mkl</code>, and Metal <code>MPSMatrixMultiplication</code>) with a strict fusion-first invariant (always keeping fused prologues and non-native epilogues compiled) and <code>config.vendor_libs</code> (<code>PARAKEET_VENDOR_LIBS</code>, default <code>True</code>).</li>
+<li><strong>Fix all four Wave 5 (<code>v1.42.0</code>) performance regressions (#293, #288):</strong></li>
+<li><strong>RNA-seq transcript quantification (A100):</strong> Propagates dominating constant upper bounds through <code>schedule.py</code> so tiny inner EM equivalence-class reductions stay serial instead of launching CUDA kernels inside the inner loop.</li>
+<li><strong>Graph message passing (32-core CPU):</strong> Materializes non-cheap delayed bases before gather in <code>arrays.py</code>, avoiding redundant recomputation of <code>A @ W</code> per edge.</li>
+<li><strong>K-Means Lloyd step (1T CPU):</strong> Adds inline serial fast paths with runtime threshold guards for small nested CPU <code>IndexReduce</code> ops while preserving empty-sequence <code>ValueError</code> checks and wide <code>pk_entry</code> compile-time pragmas.</li>
+<li><strong>float16 / bfloat16 dense &amp; batched GEMM (32-core CPU):</strong> Widens low-precision CPU contractions into float32 <code>cblas_sgemm</code> scratch buffers with exact output dtype casts.</li>
+</ul>
 <h2 id="1430">1.43.0<a class="headerlink" href="#1430" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Wave 6A — Five-op value-level SSA IR &amp; alias-safe late <code>bufferize</code> (#265, #253):</strong> Adds modular <code>parakeet/ssa/</code> (<code>SSAMap</code>, <code>SSAReduce</code>, <code>SSARecur</code>, <code>SSAExpand</code>, <code>SSAScatter</code> + functional <code>TensorGet</code>, <code>SliceView</code>, <code>SetItem</code>, <code>SetSlice</code>, <code>SSAIf</code>/<code>SSAPhi</code>), strict <code>verify_ssa</code>, <code>Reduce(Expand(0/1))</code> algebraic fusion, exact transitive view-ancestry &amp; copy-on-write <code>bufferize_ssa_to_ir</code> (handling overlapping <code>SetSlice</code> and aliased multi-output <code>SSAScatter</code>), and opt-in <code>ssa_ir=True</code> (<code>PARAKEET_SSA_IR=1</code>) dual-pipeline equivalence bridge.</li>
