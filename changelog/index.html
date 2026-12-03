@@ -1446,6 +1446,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1421" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.42.1
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1420" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3046,6 +3057,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1421" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.42.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1420" class="md-nav__link">
@@ -4676,6 +4698,17 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1421">1.42.1<a class="headerlink" href="#1421" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Runtime <code>IndexReduce(max)</code> GPU per-lane workspace pre-pass for ragged inputs (#267, #262):</strong> Replaces static <code>len(values)</code> upper bounds on lane-varying per-lane GPU allocations with a single parallel <code>IndexReduce(max)</code> pre-pass over the outer map domain (with pure-shadow slicing, <code>BufferInfo.may_alias</code> / <code>RtCall.pure</code> soundness guards, exact full-expression reduction without wrapping multiplier factoring, and <code>N=0</code>/<code>max=0</code>/negative clamping), collapsing <code>edit_distance_1000x256</code> on <code>list[str]</code> and Arrow strings from 1,000 sequential 1-thread GPU launches to 3 parallel launches (matching prepacked).</li>
+<li><strong>Eliminate four large-shape OOM / peak-memory leaks (#268, #266, #269):</strong></li>
+<li>Fissions LSE reductions out of mixed consumer maps (<code>lse - correct</code>, <code>lse + reg</code>), reducing <code>16384×65536</code> Cut Cross-Entropy forward <code>peak_temp_bytes</code> from <code>4,096.12 MiB</code> to <code>0.12 MiB</code> (<strong>34,134×</strong>).</li>
+<li>Propagates promoted score dtypes in <code>monoid_tile</code> and adds <code>-min(G(S)) == max(-G(S))</code> homomorphism matching, cutting mixed-dtype ALiBi attention VJP from <code>12,292 MiB</code> to <code>326 MiB</code> (<strong>37.7×</strong>) and Pairwise LSE VJP from <code>1,024 MiB</code> to <code>2.19 MiB</code> (<strong>468×</strong>).</li>
+<li>Fuses dead 2D+ row-pipeline epilogues (<code>e = exp(x - m)</code> → <code>e / sum(e)</code>) in-place on CPU (<code>fusion.py</code> Rule E), halving 2D softmax <code>8192×8192</code> temporary memory from <code>512 MiB</code> to <code>256 MiB</code> (exact 1× output size).</li>
+<li>Applies <code>_is_weight_overflow_safe</code> to both mixed-consumer and standalone row-wise weighted LSE streaming (<code>#269</code>), preserving exact finite NumPy results under default <code>fast_math=False</code>.</li>
+<li><strong>Adversarial semantic edge-case suite &amp; three IEEE-754 compiler fixes (#263):</strong> Adds 86 adversarial tests (<code>tests/test_semantic_edge_cases.py</code>) and fixes non-finite Welford leaf initialization (<code>m2 = x - x</code>) in <code>loop_lift.py</code>, default-semantics gating &amp; overflow-safe weighted mean merge in <code>fusion.py</code> 2-pass variance fusion, and float32 <code>m + log(l)</code> ULP absorption in attention/CCE backward and HVP (<code>algebraic_vjp.py</code>, <code>monoidal_gpu.py</code>).</li>
+<li><strong>Plot transparency:</strong> Combined GPU/CPU and two-panel benchmark SVGs render OOM and failed arms explicitly alongside timed bars.</li>
+</ul>
 <h2 id="1420">1.42.0<a class="headerlink" href="#1420" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Wave 5A — Unified algebraic inference across middle-end transforms (#259, #261, #248, #260):</strong> Wires <code>algebraic_properties</code> (<code>analyze_combiner_ir</code>, <code>infer_semiring_ir</code>, <code>infer_homomorphism_ir</code>, <code>CoupledGroupLaw</code>) into <code>loop_lift.py</code> (arbitrary proven associative scalar/coupled reductions + multi-field N-D wavefronts), <code>fusion.py</code> (general 2-pass-to-1-pass rescaled/semidirect fusion for online LSE, softmin, Welford variance, and <code>p &gt;= 1</code> rescaled Lp-norm with exact IEEE <code>0/0</code>/<code>±inf</code>/<code>NaN</code> guards, broadened sibling fusion, and multi-axis associative row pipelines), <code>reassociate.py</code> (arbitrary associative distributive <code>SemiringLaw</code> chains + def-use MLA absorption across nonlinearities with alias-aware <code>_hoist_preserves_deps</code> RAW/WAR/WAW checks), and <code>memory_budget.py</code> (compiled <code>CoupledGroupLaw</code> chunk merges, non-0 axes, multi-output tuples, and batched 2D scans).</li>
