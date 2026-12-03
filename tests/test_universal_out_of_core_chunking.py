@@ -1282,3 +1282,79 @@ def test_audit_f10_defense_in_depth_filter_select_and_degree_control_flow():
     scope=sc,
   )
   assert not mb._check_axis_map_degrees(map_inner_red_comb_n, {}, {n_uid}, {}, {}, map_ax=0)
+
+
+def test_codex_rejects_non_identity_result_views_across_streamable_ops():
+  """Codex PR #289 P1 regressions: reversed/sliced result views must never be
+  fed into chunk chaining or per-chunk concatenation across scatter/expand/filter/scan/repeat."""
+
+  @par.jit
+  def copy_scatter_reversed(h, idx, vals):
+    out = h.copy()
+    np.add.at(out, idx, vals)
+    return out[::-1]
+
+  @par.jit
+  def inplace_scatter_sliced(h, idx, vals):
+    np.add.at(h, idx, vals)
+    return h[:2]
+
+  @par.jit
+  def inplace_scatter_reversed(h, idx, vals):
+    np.add.at(h, idx, vals)
+    return h[::-1]
+
+  @par.jit
+  def flatmap_reversed_values(x, counts):
+    return par.flatmap(
+      lambda _v, c: c,
+      lambda v, _c, j: v + np.float32(j),
+      x,
+      counts,
+    ).values[::-1]
+
+  @par.jit
+  def flatmap_reversed_offsets(x, counts):
+    return par.flatmap(
+      lambda _v, c: c,
+      lambda v, _c, j: v + np.float32(j),
+      x,
+      counts,
+    ).offsets[::-1]
+
+  @par.jit
+  def filter_reversed(x):
+    return x[x > np.float32(0.0)][::-1]
+
+  @par.jit
+  def scan_reversed(x):
+    return np.cumsum(x)[::-1]
+
+  @par.jit
+  def repeat_reversed(x):
+    return np.repeat(x, 2)[::-1]
+
+  n = 4003
+  h = np.arange(32, dtype=np.float32)
+  idx = np.arange(n, dtype=np.int64) % 32
+  vals = np.ones(n, dtype=np.float32)
+  x = np.arange(n, dtype=np.float32)
+  counts = np.ones(n, dtype=np.int64)
+
+  with par.options(vram_budget_bytes=8 * 1024):
+    with pytest.raises(MemoryError):
+      copy_scatter_reversed(h, idx, vals)
+    with pytest.raises(MemoryError):
+      inplace_scatter_sliced(h.copy(), idx, vals)
+    with pytest.raises(MemoryError):
+      inplace_scatter_reversed(h.copy(), idx, vals)
+    with pytest.raises(MemoryError):
+      flatmap_reversed_values(x, counts)
+    with pytest.raises(MemoryError):
+      flatmap_reversed_offsets(x, counts)
+    with pytest.raises(MemoryError):
+      filter_reversed(x)
+    with pytest.raises(MemoryError):
+      scan_reversed(x)
+    with pytest.raises(MemoryError):
+      repeat_reversed(x)

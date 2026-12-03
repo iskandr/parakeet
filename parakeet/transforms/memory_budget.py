@@ -1728,6 +1728,98 @@ def _shape_axis_stride_factors(
   return tuple(sorted(factors))
 
 
+def _normalize_mul_factors(factors: tuple[tuple, ...]) -> tuple[tuple, ...]:
+  """Fold integer constant factors so e.g. ``(3, 4)`` and ``(12,)`` compare equal."""
+  const_prod = 1
+  non_const: list[tuple] = []
+  for f in factors:
+    if len(f) == 2 and f[0] == "i":
+      const_prod *= f[1]
+    else:
+      non_const.append(f)
+  if const_prod == 0:
+    return (("i", 0),)
+  if const_prod != 1:
+    non_const.append(("i", const_prod))
+  return tuple(sorted(non_const))
+
+
+def _is_c_contiguous_strides(
+  shape: tuple[ir.Expr, ...],
+  strides: tuple[ir.Expr, ...],
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  if len(strides) != len(shape):
+    return False
+  for k in range(len(shape)):
+    actual = _normalize_mul_factors(_mul_factors(_resolve_scalar_expr(strides[k], scalar_defs)))
+    expected = _normalize_mul_factors(_shape_axis_stride_factors(shape, k, scalar_defs))
+    if actual != expected:
+      return False
+  return True
+
+
+def _is_full_c_contiguous_result(
+  r: ir.ArrayResult,
+  scalar_defs: dict[int, ir.Expr],
+  *,
+  expected_shape: tuple[ir.Expr, ...] | None = None,
+) -> bool:
+  """Return True iff ``r`` has zero offset, standard positive C-contiguous
+  strides matching ``r.shape``, and (when given) exact ``expected_shape``."""
+  if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != ("i", 0):
+    return False
+  if expected_shape is not None:
+    if len(r.shape) != len(expected_shape):
+      return False
+    for a, b in zip(r.shape, expected_shape, strict=True):
+      if _expr_key(_resolve_scalar_expr(a, scalar_defs)) != _expr_key(_resolve_scalar_expr(b, scalar_defs)):
+        return False
+  return _is_c_contiguous_strides(r.shape, r.strides, scalar_defs)
+
+
+def _is_full_contiguous_or_fortran_result(
+  r: ir.ArrayResult,
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  """Return True iff ``r`` has zero offset and exact C-contiguous or
+  Fortran-contiguous (e.g. transposed 2D VJP gradient) positive strides."""
+  if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != ("i", 0):
+    return False
+  if len(r.strides) != len(r.shape):
+    return False
+  if _is_c_contiguous_strides(r.shape, r.strides, scalar_defs):
+    return True
+  return len(r.shape) >= 2 and _is_c_contiguous_strides(r.shape[::-1], r.strides[::-1], scalar_defs)
+
+
+def _is_exact_param_view_result(
+  r: ir.ArrayResult,
+  param: ir.ArrayParam,
+  scalar_defs: dict[int, ir.Expr],
+) -> bool:
+  """Return True iff ``r`` is the exact full, identity-layout view of ``param``."""
+  if not (isinstance(r.buf, ir.Var) and r.buf.uid == param.buf.uid):
+    return False
+  if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != _expr_key(
+    _resolve_scalar_expr(param.offset, scalar_defs)
+  ):
+    return False
+  if len(r.shape) != len(param.shape) or len(r.strides) != len(param.shape):
+    return False
+  for a, b in zip(r.shape, param.shape, strict=True):
+    if _expr_key(_resolve_scalar_expr(a, scalar_defs)) != _expr_key(_resolve_scalar_expr(b, scalar_defs)):
+      return False
+  if param.strides is not None:
+    if len(r.strides) != len(param.strides):
+      return False
+    for a, b in zip(r.strides, param.strides, strict=True):
+      if _expr_key(_resolve_scalar_expr(a, scalar_defs)) != _expr_key(_resolve_scalar_expr(b, scalar_defs)):
+        return False
+    return True
+  return _is_c_contiguous_strides(r.shape, r.strides, scalar_defs)
+
+
 def _collect_single_def_scalars(stmts: list[ir.Stmt]) -> dict[int, ir.Expr]:
   counts: dict[int, int] = {}
   defs: dict[int, ir.Expr] = {}
@@ -2000,11 +2092,18 @@ def _find_independent_output_axis(
 
   if not fn.results:
     return None
+  param_by_buf: dict[int, ir.ArrayParam] = {p.buf.uid: p for p in fn.params if isinstance(p, ir.ArrayParam)}
   out_ax: int | None = None
   for r in fn.results:
     if not isinstance(r, ir.ArrayResult):
       return None
     if not (isinstance(r.buf, ir.Var) and r.buf.uid in aligned):
+      return None
+    p = param_by_buf.get(r.buf.uid)
+    if p is not None:
+      if not _is_exact_param_view_result(r, p, scalar_defs):
+        return None
+    elif not _is_full_c_contiguous_result(r, scalar_defs):
       return None
     matches = [k for k, d in enumerate(r.shape) if isinstance(d, ir.Var) and d.uid in nax_uids]
     if len(matches) != 1:
@@ -3434,6 +3533,8 @@ def _analyze_streamable_reduce(
     if isinstance(r, ir.Var):
       hit = scalar_out_map.get(r.uid)
     elif isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      if not _is_full_contiguous_or_fortran_result(r, scalar_defs):
+        return None
       hit = buf_out_map.get(r.buf.uid)
     if hit is None:
       return None
@@ -3637,6 +3738,7 @@ def _analyze_streamable_scan(
       isinstance(r, ir.ArrayResult)
       and isinstance(r.buf, ir.Var)
       and r.buf.uid in buf_to_field
+      and _is_full_c_contiguous_result(r, scalar_defs)
       and len(r.shape) > axis
       and isinstance(r.shape[axis], ir.Var)
       and r.shape[axis].uid in nax_uids
@@ -3999,10 +4101,32 @@ def _analyze_streamable_scatter(
     return None
 
   targets: list[_ScatterTargetPlan] = []
+  seen_chain_bufs: set[int] = set()
   for res_idx, r in enumerate(fn.results):
     if not (isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in scattered_bufs):
       return None
     mode, op, t_arg, elt = scattered_bufs[r.buf.uid]
+    if mode == "inplace":
+      assert t_arg is not None
+      target_param = fn.params[t_arg]
+      if not isinstance(target_param, ir.ArrayParam) or not _is_exact_param_view_result(r, target_param, scalar_defs):
+        return None
+      if r.buf.uid in seen_chain_bufs:
+        return None
+      seen_chain_bufs.add(r.buf.uid)
+    elif mode == "copy_chain":
+      assert t_arg is not None
+      target_param = fn.params[t_arg]
+      if not isinstance(target_param, ir.ArrayParam) or not _is_full_c_contiguous_result(
+        r, scalar_defs, expected_shape=target_param.shape
+      ):
+        return None
+      if r.buf.uid in seen_chain_bufs:
+        return None
+      seen_chain_bufs.add(r.buf.uid)
+    else:
+      if not _is_full_c_contiguous_result(r, scalar_defs):
+        return None
     mfn = _make_binop_merge(op, elt) if mode == "fresh_merge" else None
     targets.append(_ScatterTargetPlan(result_idx=res_idx, mode=mode, merge_fn=mfn, target_arg_idx=t_arg))
 
@@ -4208,6 +4332,7 @@ def _analyze_streamable_filter(
       isinstance(r, ir.ArrayResult)
       and isinstance(r.buf, ir.Var)
       and r.buf.uid in filtered_out_bufs
+      and _is_full_c_contiguous_result(r, scalar_defs)
       and r.shape
       and isinstance(r.shape[0], ir.Var)
       and r.shape[0].uid == filter_cnt_uid
@@ -4293,6 +4418,7 @@ def _analyze_streamable_expand(
   val_bufs: dict[int, ir.Var] = {}
   off_uid: int | None = None
   tot_uid: int | None = None
+  alloc_counts: dict[int, ir.Expr] = {}
 
   for s in fn.body:
     if isinstance(s, (ir.Assign, ir.Alloc, ir.Check, ir.Comment, ir.Release, ir.ReleaseScope, ir.Incref)):
@@ -4304,7 +4430,11 @@ def _analyze_streamable_expand(
           return None
         elif isinstance(s.value, ir.Var) and s.value.uid in n0_uids:
           n0_uids.add(s.var.uid)
-      elif isinstance(s, (ir.Alloc, ir.Check)) and _stmt_touches_aligned(s, aligned):
+      elif isinstance(s, ir.Alloc):
+        if _stmt_touches_aligned(s, aligned):
+          return None
+        alloc_counts[s.var.uid] = s.count
+      elif isinstance(s, ir.Check) and _stmt_touches_aligned(s, aligned):
         return None
       continue
 
@@ -4364,12 +4494,21 @@ def _analyze_streamable_expand(
     return None
 
   rkinds: list[str] = []
+  expected_off_len = ir.Prim("add", (exp_stmt.n, ir.Const(1, exp_stmt.n.type)), exp_stmt.n.type)
+  expected_off_key = _expr_key(_resolve_scalar_expr(expected_off_len, scalar_defs))
+  off_alloc = alloc_counts.get(off_uid)
+  off_alloc_key = _expr_key(_resolve_scalar_expr(off_alloc, scalar_defs)) if off_alloc is not None else None
   for r in fn.results:
     if not (isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)):
       return None
+    if not _is_full_c_contiguous_result(r, scalar_defs):
+      return None
     if r.buf.uid in val_bufs and r.shape and isinstance(r.shape[0], ir.Var) and r.shape[0].uid == tot_uid:
       rkinds.append("concat")
-    elif r.buf.uid == off_uid:
+    elif r.buf.uid == off_uid and len(r.shape) == 1:
+      r0_key = _expr_key(_resolve_scalar_expr(r.shape[0], scalar_defs))
+      if r0_key != expected_off_key and (off_alloc_key is None or r0_key != off_alloc_key):
+        return None
       rkinds.append("ragged_offsets")
     else:
       return None
@@ -4526,6 +4665,7 @@ def _analyze_streamable_repeat(
       isinstance(r, ir.ArrayResult)
       and isinstance(r.buf, ir.Var)
       and r.buf.uid in repeat_out_bufs
+      and _is_full_c_contiguous_result(r, scalar_defs)
       and r.shape
       and isinstance(r.shape[0], ir.Var)
       and r.shape[0].uid == repeat_out_bufs[r.buf.uid]
