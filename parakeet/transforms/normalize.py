@@ -665,11 +665,17 @@ def unswitch_invariant_if_map(s: IndexMap, owner: ir.Scope | None = None) -> lis
   return [ir.If(if_stmt.cond, [then_map], [else_map])]
 
 
-def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts) -> bool:
+def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts, *, allow_carried: bool = False) -> bool:
   """Unroll a small static-constant 1-D inner ``IndexReduce`` (``1 <= K <= 8``) inside ``r.body``.
 
   Turns inner tiny feature dot-products / squared distances (e.g. 3-D Sinkhorn / N-body) into
-  straight-line scalar assignments, enabling GPU ``WarpRowReducePlan`` and SIMD vectorization."""
+  straight-line scalar assignments, enabling GPU ``WarpRowReducePlan`` and SIMD vectorization.
+
+  By default, skips outer carried reductions so ``pairwise_fold`` can match and register-tile
+  pairwise score reductions (e.g. ``pairwise_knn`` with ``D <= 8``) first; ``pairwise_fold``
+  invokes this with ``allow_carried=True`` on any surviving untiled carried reductions."""
+  if not allow_carried and any(f.carries for f in r.folds):
+    return False
   changed = False
   new_body: list[ir.Stmt] = []
   for st in r.body:

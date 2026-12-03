@@ -11,9 +11,9 @@ from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imod, imul, iprod
 from ..target import choose_tile_config
-from . import lowering, tiling
+from . import lowering, normalize, tiling
 from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
-from .analysis import BufferInfo, buffer_accesses, is_pure_expr
+from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .tiling import UNROLL_I, UNROLL_J
 
 ROWS = 16
@@ -489,4 +489,28 @@ def tile_pairwise_folds(fn, options, *, only_uncarried: bool = False, ctx=None):
 
   visit(fn.body, fn.scope)
   if changed and ctx is not None:
+    ctx.notify_block_changed()
+
+  if only_uncarried:
+    return
+
+  # Unroll tiny static inner reductions (1 <= K <= 8) inside carried reductions that
+  # pairwise tiling intentionally left untiled (e.g. seeded online-LSE Sinkhorn on GPU),
+  # enabling GPU WarpRowReducePlan and scalarization without interfering with pairwise_fold.
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  unrolled = False
+
+  def unroll_untiled(block, f):
+    nonlocal unrolled
+    local = f.fork()
+    for s in block:
+      local.record_stmt(s)
+      if isinstance(s, ir.IndexReduce) and any(fld.carries for fld in s.folds):
+        if normalize.unroll_small_nested_reduce(s, local, allow_carried=True):
+          unrolled = True
+      for child in ir.sub_blocks(s):
+        unroll_untiled(child, local)
+
+  unroll_untiled(fn.body, facts)
+  if unrolled and ctx is not None:
     ctx.notify_block_changed()
