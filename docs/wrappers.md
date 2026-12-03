@@ -1,10 +1,10 @@
 # pandas, Arrow, SciPy, xarray & atomistic interop
 
-Parakeet avoids heavyweight per-library compiler sidecars. Instead, thin
-protocol-based adapters wrap supported subsets of NumPy, pandas, Apache Arrow,
-SciPy, and xarray onto compile-time records and the same core array operators
-([`Index*` / SSA IR](primitives.md)), activating lazily with **zero import
-overhead** until you import that library.
+Parakeet does not build separate per-library IRs or runtimes. Instead, thin
+protocol-based adapters lower supported subsets of NumPy, pandas, Apache Arrow,
+SciPy, xarray, and PyTorch onto compile-time records and the same core array
+operators ([`Index*` / SSA IR](primitives.md)), activating lazily with **zero
+import overhead** until you import that library.
 
 <figure markdown="span">
   ![Thin library adapters lower onto Parakeet compile-time records and core Index* primitives](assets/diag-arrow-wrappers.svg)

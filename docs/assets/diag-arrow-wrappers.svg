@@ -17,7 +17,7 @@
   </pattern>
 </defs>
 <rect x="0.5" y="0.5" width="679" height="319" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Zero-Sidecar Library Wrappers → Core Index* Primitives</text>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Library Adapters → Core Index* Operators</text>
 <text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Thin wrappers map NumPy, SciPy, Arrow, and pandas onto records and existing IR.</text>
 <text x="20.0" y="74.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="700" fill="#176083">1. EXPLICIT WRAPPER MODULES  (CLEAR SUPPORTED / UNSUPPORTED BOUNDARIES)</text>
 <rect x="20.0" y="82.0" width="151.0" height="46.0" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>

@@ -681,7 +681,7 @@ typedef int (*pk_blas_get_nt_fn)(void);
 typedef void (*pk_blas_set_nt_fn)(int);
 
 /* Refcounted process-wide single-thread BLAS scope (ctrl = {get_fn, set_fn, lock, depth, saved_nt}). */
-PK_OUTLINE void pk_blas_st_enter(pk_call* rt) {
+PK_OUTLINE void parakeet_blas_single_thread_enter(pk_call* rt) {
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (!ctrl || !ctrl[0] || !ctrl[1]) return;
   volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
@@ -695,7 +695,7 @@ PK_OUTLINE void pk_blas_st_enter(pk_call* rt) {
   pk_atomic_cas(lk, 1, 0);
 }
 
-PK_OUTLINE void pk_blas_st_exit(pk_call* rt) {
+PK_OUTLINE void parakeet_blas_single_thread_exit(pk_call* rt) {
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (!ctrl || !ctrl[0] || !ctrl[1]) return;
   volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
@@ -712,10 +712,10 @@ PK_OUTLINE void pk_blas_st_exit(pk_call* rt) {
 /* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
    Safe to call concurrently from worker threads once captured buffers are
    zero-materialized before pk_parallel_for. */
-PK_OUTLINE int64_t pk_gemm_acc(pk_call* rt, int64_t dbl, pk_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
-                               pk_buf* a, int64_t a_off, int64_t lda, int64_t ta,
-                               pk_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
-                               int64_t m, int64_t n, int64_t k) {
+PK_OUTLINE int64_t parakeet_gemm_acc(pk_call* rt, int64_t dbl, pk_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                     pk_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                     pk_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                     int64_t m, int64_t n, int64_t k) {
   int64_t item = dbl ? 8 : 4;
   int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
   void* fn = rt->gemm[dbl ? 1 : 0];
@@ -749,8 +749,8 @@ PK_OUTLINE int64_t pk_gemm_acc(pk_call* rt, int64_t dbl, pk_buf* c, int64_t c_of
 }
 
 /* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
-PK_OUTLINE int64_t pk_mat_all_finite(pk_call* rt, int64_t dbl, pk_buf* b, int64_t off, int64_t ld,
-                                     int64_t trans, int64_t m, int64_t n) {
+PK_OUTLINE int64_t parakeet_mat_all_finite(pk_call* rt, int64_t dbl, pk_buf* b, int64_t off, int64_t ld,
+                                           int64_t trans, int64_t m, int64_t n) {
   (void)rt;
   int64_t rows = trans ? n : m, cols = trans ? m : n;
   if (rows <= 0 || cols <= 0) return 1;

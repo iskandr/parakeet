@@ -27,6 +27,11 @@ from ..syntax import ir
 _stream_state = threading.local()
 
 
+def is_streaming_active() -> bool:
+  """Return True while an out-of-core chunked streaming call is active on this thread."""
+  return bool(getattr(_stream_state, "active", False))
+
+
 @dataclass(frozen=True)
 class BufferFootprint:
   name: str
@@ -2715,42 +2720,147 @@ def _maybe_release_cuda_arenas(backend_name: str) -> None:
     release_cached_cuda_arenas()
 
 
-def run_with_vram_budget(jfn, args: tuple, backend_name: str):
-  """Execute ``jfn(*args)`` honoring ``config.vram_budget_bytes``.
+def _record_auto_peak(spec, args: tuple, peak_bytes: int) -> None:
+  cache = getattr(spec, "_auto_peak_cache", None)
+  if cache is None:
+    cache = {}
+    spec._auto_peak_cache = cache
+  if len(cache) >= 64:
+    cache.clear()
+  shape_key = tuple(a.shape for a in args if isinstance(a, np.ndarray))
+  cache[shape_key] = peak_bytes
 
-  - Fits within budget: executes directly with zero chunking overhead.
+
+def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None:
+  """Return ``(budget_bytes, free_bytes, total_bytes)`` from live ``cuMemGetInfo``, or None."""
+  from ..backends.cuda import query_cuda_mem_info
+
+  info = query_cuda_mem_info()
+  if info is None:
+    return None
+  free_b, total_b = info
+  if total_b <= 0:
+    return None
+  return max(1, int(free_b * safety_ratio)), free_b, total_b
+
+
+def run_with_vram_budget(
+  jfn,
+  args: tuple,
+  backend_name: str,
+  *,
+  budget_override: int | None = None,
+  auto_mode: bool = False,
+  mem_info: tuple[int, int] | None = None,
+):
+  """Execute ``jfn(*args)`` honoring ``config.memory_budget`` / ``config.vram_budget_bytes``.
+
+  - Fits within budget: executes directly with zero chunking overhead (and zero
+    arena eviction in ``auto_mode`` so CUDA Graphs and warm arenas stay hot).
   - Exceeds budget & algebraically streamable (pointwise axis-0 map, associative
     single/multi-output reduction or batch accumulation along axis 0 or non-0 reduction
     axis, or associative 1D/ND prefix scan): automatically streams chunks keeping peak
-    working set within budget.
+    working set within budget, re-checking live ``cuMemGetInfo`` between chunks in
+    ``auto_mode`` to adapt to external VRAM pressure.
   - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
   """
   if getattr(_stream_state, "active", False):
     return _run_chunk_direct(jfn, args, backend_name)
 
-  # Evict any idle CUDA arenas/freelist blocks left over from earlier functions before budgeting.
-  _maybe_release_cuda_arenas(backend_name)
+  free_vram = 0
+  total_vram = 0
+  if auto_mode:
+    info = mem_info if mem_info is not None else None
+    if info is None:
+      live = _live_cuda_budget()
+      if live is None:
+        return _run_chunk_direct(jfn, args, backend_name)
+      budget, free_vram, total_vram = live
+    else:
+      free_vram, total_vram = info
+      if total_vram <= 0:
+        return _run_chunk_direct(jfn, args, backend_name)
+      budget = max(1, int(free_vram * 0.80))
+  else:
+    # Explicit strict budget: evict any idle CUDA arenas/freelist blocks before budgeting.
+    _maybe_release_cuda_arenas(backend_name)
+    if budget_override is not None:
+      budget = int(budget_override)
+    elif config.vram_budget_bytes > 0:
+      budget = int(config.vram_budget_bytes)
+    elif isinstance(config.memory_budget, int) and config.memory_budget > 0:
+      budget = int(config.memory_budget)
+    else:
+      return _run_chunk_direct(jfn, args, backend_name)
 
-  budget = int(config.vram_budget_bytes)
   spec, leaves, fixups = jfn._prepare(args, {}, backend_name)
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
-  if report.unknown_allocs:
-    raise _budget_error(
-      jfn.fn.__name__,
-      report,
-      budget,
-      f"cannot prove memory within budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
-    )
-  if report.peak_bytes <= budget:
-    try:
+
+  if auto_mode:
+    # Dynamic-shape CUDA workloads (e.g. ragged inputs, unique, filter) with inputs well below
+    # VRAM should execute normally in default auto mode rather than failing admission.
+    if report.unknown_allocs:
+      if report.peak_bytes <= budget and report.input_bytes <= int(free_vram * 0.50):
+        if report.input_bytes <= (total_vram >> 2) and report.peak_bytes <= (total_vram >> 1):
+          _record_auto_peak(spec, args, max(report.peak_bytes, report.input_bytes))
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      # Try reclaiming idle arenas before failing/streaming.
+      _maybe_release_cuda_arenas(backend_name)
+      live2 = _live_cuda_budget()
+      if live2 is not None:
+        budget, free_vram, total_vram = live2
+      if report.peak_bytes <= budget and report.input_bytes <= int(free_vram * 0.50):
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        f"cannot prove memory within live VRAM budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
+      )
+    _record_auto_peak(spec, args, report.peak_bytes)
+    if report.peak_bytes <= budget:
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
           np.copyto(original, converted, casting="unsafe")
       return res
-    finally:
-      _maybe_release_cuda_arenas(backend_name)
+    # Exceeds current free VRAM: first evict idle arenas & re-query cuMemGetInfo!
+    _maybe_release_cuda_arenas(backend_name)
+    live2 = _live_cuda_budget()
+    if live2 is not None:
+      budget, free_vram, total_vram = live2
+      if report.peak_bytes <= budget:
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+  else:
+    if report.unknown_allocs:
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        f"cannot prove memory within budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
+      )
+    if report.peak_bytes <= budget:
+      try:
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
+      finally:
+        _maybe_release_cuda_arenas(backend_name)
 
   # Only pure ndarray/scalar positional calls are auto-streamed
   if not all(isinstance(a, (np.ndarray, int, float, bool, np.generic)) for a in args):
@@ -2830,11 +2940,30 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
 
   mode, axis, extent, slice_mask, chunk_sz, plan = chosen
 
+  def _adapt_chunk_sz(cur_chunk_sz: int, cur_budget: int) -> tuple[int, int]:
+    if not auto_mode:
+      return cur_chunk_sz, cur_budget
+    live = _live_cuda_budget()
+    if live is None:
+      return cur_chunk_sz, cur_budget
+    live_budget = live[0]
+    if live_budget < cur_budget:
+      new_sz = _choose_chunk_size(
+        spec.function, args, slice_mask, axis, extent, live_budget, report.peak_bytes, max_device_chunks=max_dev_chunks
+      )
+      if new_sz is None:
+        raise _budget_error(
+          jfn.fn.__name__, report, live_budget, "live free VRAM dropped below 1-row minimum during streaming"
+        )
+      return min(cur_chunk_sz, new_sz), live_budget
+    return cur_chunk_sz, cur_budget
+
   try:
     if mode == "map":
       out_arr = None
       out_tuple: list[np.ndarray] | None = None
-      for start in range(0, extent, chunk_sz):
+      start = 0
+      while start < extent:
         stop = min(start + chunk_sz, extent)
         part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
         if isinstance(part, tuple):
@@ -2852,13 +2981,17 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
           del part_np
         del part
         _maybe_release_cuda_arenas(backend_name)
+        start = stop
+        if start < extent:
+          chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
       return tuple(out_tuple) if out_tuple is not None else out_arr
 
     if mode == "reduce":
       assert isinstance(plan, _ReduceStreamPlan)
       acc_leaves: list[Any] | None = None
       template = None
-      for start in range(0, extent, chunk_sz):
+      start = 0
+      while start < extent:
         stop = min(start + chunk_sz, extent)
         part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
         p_leaves = [_materialize_host_leaf(x) for x in _flatten_runtime_result(part)]
@@ -2878,6 +3011,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
                 acc_leaves[ri] = mv
         del p_leaves, part
         _maybe_release_cuda_arenas(backend_name)
+        start = stop
+        if start < extent:
+          chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
       assert acc_leaves is not None
       return _unflatten_runtime_result(template, acc_leaves)
 
@@ -2886,7 +3022,8 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
     out_leaves: list[np.ndarray] | None = None
     carry: Any = None
     template = None
-    for start in range(0, extent, chunk_sz):
+    start = 0
+    while start < extent:
       stop = min(start + chunk_sz, extent)
       part = _run_chunk_direct(jfn, _slice_args_axis(args, slice_mask, axis, start, stop), backend_name)
       p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
@@ -2906,6 +3043,9 @@ def run_with_vram_budget(jfn, args: tuple, backend_name: str):
       carry = ordered_parts[0][sl_last] if plan.arity == 1 else tuple(op_arr[sl_last] for op_arr in ordered_parts)
       del ordered_parts, p_leaves, part
       _maybe_release_cuda_arenas(backend_name)
+      start = stop
+      if start < extent:
+        chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
     assert out_leaves is not None
     return _unflatten_runtime_result(template, out_leaves)
   finally:

@@ -1,4 +1,4 @@
-"""Thin, zero-sidecar pandas-style wrapper over :mod:`parakeet.arrow` and core ``Index*`` primitives.
+"""Thin pandas library adapter over :mod:`parakeet.arrow` and core ``Index*`` operators.
 
 Rather than maintaining a separate DataFrame engine or pandas-specific IR,
 every type here is a thin compile-time record (``__parakeet_record__ = True``)
