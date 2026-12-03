@@ -514,40 +514,305 @@ class _Lifter:
       carries=new_carries,
     )
 
+  def _lift_legacy_fold_exprs(self, f: ir.Fold, bound: frozenset[int]) -> ir.Fold:
+    sx = lambda expr, b=bound: self._subst_scalar_vars(expr, b)  # noqa: E731
+    comb_bound = bound | {f.a.uid, f.b.uid, *(c.a.uid for c in f.carries), *(c.b.uid for c in f.carries)}
+    new_combine, comb_bound = self._lift_legacy_block_exprs(f.combine, comb_bound)
+    new_carries = [
+      ir.Carry(
+        result=c.result,
+        value=sx(c.value),
+        a=c.a,
+        b=c.b,
+        combined=self._subst_scalar_vars(c.combined, comb_bound),
+        init=None if c.init is None else sx(c.init),
+      )
+      for c in f.carries
+    ]
+    return ir.Fold(
+      result=f.result,
+      value=sx(f.value),
+      a=f.a,
+      b=f.b,
+      combine=new_combine,
+      combined=self._subst_scalar_vars(f.combined, comb_bound),
+      init=None if f.init is None else sx(f.init),
+      op=f.op,
+      empty=f.empty,
+      carries=new_carries,
+    )
+
+  def _lift_legacy_block_exprs(
+    self, stmts: list[ir.Stmt], bound: frozenset[int]
+  ) -> tuple[list[ir.Stmt], frozenset[int]]:
+    """Scope-aware substitution of lifted scalar ``SSAVal``s across a legacy ``ir.Stmt`` block."""
+    cur_bound = bound
+    out: list[ir.Stmt] = []
+    for st in stmts:
+      new_st, cur_bound = self._lift_legacy_stmt_with_bound(st, cur_bound)
+      out.append(new_st)
+    return out, cur_bound
+
+  def _lift_legacy_stmt_with_bound(self, s: ir.Stmt, bound: frozenset[int]) -> tuple[ir.Stmt, frozenset[int]]:
+    """Scope-aware substitution of lifted scalar ``SSAVal``s inside any legacy ``ir.Stmt``."""
+    sx = lambda expr, b=bound: self._subst_scalar_vars(expr, b)  # noqa: E731
+    if isinstance(s, ir.Assign):
+      return ir.Assign(s.var, sx(s.value)), bound | {s.var.uid}
+    if isinstance(s, ir.Alloc):
+      return ir.Alloc(s.var, sx(s.count), s.zero, s.stack), bound | {s.var.uid}
+    if isinstance(s, ir.Store):
+      return ir.Store(s.buf, sx(s.index), sx(s.value), s.atomic), bound
+    if isinstance(s, ir.Incref):
+      return ir.Incref(sx(s.buf)), bound
+    if isinstance(s, ir.Check):
+      return ir.Check(sx(s.cond), s.err, tuple(sx(a) for a in s.args)), bound
+    if isinstance(s, ir.CallSub):
+      return ir.CallSub(s.sub_idx, tuple(sx(a) for a in s.args), s.outs, s.slot_base), bound | {v.uid for v in s.outs}
+    if isinstance(s, ir.If):
+      new_then, then_b = self._lift_legacy_block_exprs(s.then, bound)
+      new_else, else_b = self._lift_legacy_block_exprs(s.orelse, bound)
+      return ir.If(sx(s.cond), new_then, new_else), then_b | else_b
+    if isinstance(s, ir.ForRange):
+      body_b = bound | {s.var.uid}
+      new_body, after_b = self._lift_legacy_block_exprs(s.body, body_b)
+      return (
+        ir.ForRange(s.var, sx(s.start), sx(s.stop), sx(s.step), new_body, s.scope, s.simd, s.reduction),
+        bound | (after_b - {s.var.uid}),
+      )
+    if isinstance(s, ir.While):
+      new_body, after_b = self._lift_legacy_block_exprs(s.body, bound)
+      return ir.While(new_body, s.scope), after_b
+    if isinstance(s, ir.IndexMap):
+      body_b = bound | {v.uid for v in s.index}
+      new_body, _ = self._lift_legacy_block_exprs(s.body, body_b)
+      return (
+        ir.IndexMap(
+          tuple(sx(d) for d in s.shape),
+          s.index,
+          new_body,
+          s.scope,
+          s.ordered,
+          s.parallel,
+          s.loc,
+          warp_reduce=s.warp_reduce,
+          schedule=s.schedule,
+          column_reduce=s.column_reduce,
+        ),
+        bound,
+      )
+    if isinstance(s, ir.IndexReduce):
+      body_b = bound | {v.uid for v in s.index}
+      new_pre, body_b = self._lift_legacy_block_exprs(s.pre, body_b)
+      new_where = None if s.where is None else self._subst_scalar_vars(s.where, body_b)
+      new_body, body_b = self._lift_legacy_block_exprs(s.body, body_b)
+      new_folds = [self._lift_legacy_fold_exprs(f, body_b) for f in s.folds]
+      out_defs = {f.result.uid for f in s.folds} | {c.result.uid for f in s.folds for c in f.carries}
+      return (
+        ir.IndexReduce(
+          tuple(sx(d) for d in s.shape),
+          s.index,
+          new_body,
+          new_folds,
+          s.scope,
+          s.home,
+          s.parallel,
+          s.loc,
+          new_pre,
+          new_where,
+          schedule=s.schedule,
+        ),
+        bound | out_defs,
+      )
+    if isinstance(s, ir.IndexScan):
+      body_b = bound | {s.index.uid}
+      new_body, body_b = self._lift_legacy_block_exprs(s.body, body_b)
+      new_fold = self._lift_legacy_fold_exprs(s.fold, body_b)
+      emit_b = body_b | {s.fold.result.uid, *(c.result.uid for c in s.fold.carries)}
+      new_emit, _ = self._lift_legacy_block_exprs(s.emit, emit_b)
+      return (
+        ir.IndexScan(sx(s.n), s.index, new_body, new_fold, new_emit, s.scope, s.parallel, s.loc, schedule=s.schedule),
+        bound,
+      )
+    if isinstance(s, ir.IndexFilter):
+      body_b = bound | {s.index.uid}
+      new_body, body_b = self._lift_legacy_block_exprs(s.body, body_b)
+      return (
+        ir.IndexFilter(
+          sx(s.n),
+          s.index,
+          new_body,
+          self._subst_scalar_vars(s.keep, body_b),
+          s.out,
+          s.count,
+          s.scope,
+          s.parallel,
+          s.loc,
+          schedule=s.schedule,
+        ),
+        bound | {s.out.uid, s.count.uid},
+      )
+    if isinstance(s, ir.IndexExpand):
+      c_b = bound | {s.index.uid}
+      new_cbody, c_b = self._lift_legacy_block_exprs(s.count_body, c_b)
+      new_count = self._subst_scalar_vars(s.count, c_b)
+      e_b = bound | {s.index.uid, s.emit_index.uid}
+      new_ebody, e_b = self._lift_legacy_block_exprs(s.emit_body, e_b)
+      new_vals = [(buf, self._subst_scalar_vars(val, e_b)) for buf, val in s.values]
+      out_defs = {s.offsets.uid, s.total.uid, *(buf.uid for buf, _ in s.values)}
+      return (
+        ir.IndexExpand(
+          sx(s.n),
+          s.index,
+          new_cbody,
+          new_count,
+          s.emit_index,
+          new_ebody,
+          new_vals,
+          s.offsets,
+          s.total,
+          s.count_scope,
+          s.emit_scope,
+          s.parallel,
+          s.loc,
+          schedule=s.schedule,
+        ),
+        bound | out_defs,
+      )
+    if isinstance(s, ir.IndexWavefront):
+      body_b = bound | {v.uid for v in s.coords} | {v.uid for pg in s.predecessors for v in pg}
+      new_body, body_b = self._lift_legacy_block_exprs(s.body, body_b)
+      out_defs = {v.uid for v in s.results}
+      if s.track_max:
+        for v in (s.max_val, s.best_i, s.best_j):
+          if v is not None:
+            out_defs.add(v.uid)
+      return (
+        ir.IndexWavefront(
+          tuple(sx(d) for d in s.shape),
+          s.coords,
+          s.offsets,
+          s.predecessors,
+          tuple(tuple(sx(e) for e in grp) for grp in s.boundaries),
+          tuple(sx(e) for e in s.initial),
+          new_body,
+          tuple(self._subst_scalar_vars(e, body_b) for e in s.next_vals),
+          s.results,
+          s.scope,
+          s.normal,
+          s.legacy_edges,
+          None if s.band is None else sx(s.band),
+          s.track_max,
+          s.max_val,
+          s.best_i,
+          s.best_j,
+          s.loc,
+        ),
+        bound | out_defs,
+      )
+    if isinstance(s, ir.IndexScatter):
+      body_b = bound | {v.uid for v in s.index}
+      new_body, body_b = self._lift_legacy_block_exprs(s.body, body_b)
+      new_updates = [ir.ScatterUpdate(u.buf, self._subst_scalar_vars(u.value, body_b), u.op) for u in s.updates]
+      return (
+        ir.IndexScatter(
+          tuple(sx(d) for d in s.shape),
+          s.index,
+          new_body,
+          sx(s.dest_size),
+          self._subst_scalar_vars(s.target, body_b),
+          new_updates,
+          s.scope,
+          s.parallel,
+          s.loc,
+          None if s.where is None else self._subst_scalar_vars(s.where, body_b),
+          schedule=s.schedule,
+        ),
+        bound,
+      )
+    if isinstance(s, ir.ParLoop):
+      body_b = bound | {s.chunk.uid, s.start.uid, s.stop.uid}
+      new_body, _ = self._lift_legacy_block_exprs(s.body, body_b)
+      return (
+        ir.ParLoop(
+          sx(s.total),
+          sx(s.nchunks),
+          s.chunk,
+          s.start,
+          s.stop,
+          new_body,
+          s.scope,
+          s.kind,
+          s.loc,
+          s.heavy,
+          None if s.work is None else sx(s.work),
+          s.shared_tile,
+          s.monoidal_tile,
+          s.warp_reduce,
+          s.column_reduce,
+        ),
+        bound,
+      )
+    if isinstance(s, ir.IndexTile):
+      body_b = bound | {v.uid for v in (*s.origin, *s.extent)}
+      new_stages: list[ir.TileStage] = []
+      for st in s.stages:
+        st_b = body_b | {v.uid for v in st.index}
+        new_st_body, st_b = self._lift_legacy_block_exprs(st.body, st_b)
+        new_stages.append(
+          ir.TileStage(
+            st.buf,
+            tuple(self._subst_scalar_vars(d, body_b) for d in st.shape),
+            st.index,
+            new_st_body,
+            self._subst_scalar_vars(st.value, st_b),
+            st.scope,
+          )
+        )
+        body_b = body_b | {st.buf.uid}
+      new_body, _ = self._lift_legacy_block_exprs(s.body, body_b)
+      return (
+        ir.IndexTile(
+          tuple(sx(d) for d in s.shape),
+          tuple(None if d is None else sx(d) for d in s.tile_shape),
+          s.origin,
+          s.extent,
+          new_stages,
+          new_body,
+          s.scope,
+          s.level,
+          s.parallel,
+          s.loc,
+          s.shared_tile,
+          s.monoidal_tile,
+          s.schedule,
+        ),
+        bound,
+      )
+    return s, bound
+
   def _lift_legacy_stmt_exprs(self, s: ir.Stmt, *, loop_vars: set[int] | None = None) -> ir.Stmt:
     """Substitute lifted scalar ``SSAVal``s inside a legacy ``ir.Stmt`` (keeping buffers untouched)."""
     if not self.var_to_ssa:
       return s
-    # Only replace ir.Var references that map to scalar SSAVals; keep ir.Load intact
-    if isinstance(s, ir.Assign):
-      return ir.Assign(s.var, self._subst_scalar_vars(s.value))
-    if isinstance(s, ir.Store):
-      return ir.Store(s.buf, self._subst_scalar_vars(s.index), self._subst_scalar_vars(s.value), s.atomic)
-    if isinstance(s, ir.If):
-      return ir.If(
-        self._subst_scalar_vars(s.cond),
-        [self._lift_legacy_stmt_exprs(t, loop_vars=loop_vars) for t in s.then],
-        [self._lift_legacy_stmt_exprs(t, loop_vars=loop_vars) for t in s.orelse],
-      )
-    if isinstance(s, ir.Check):
-      return ir.Check(self._subst_scalar_vars(s.cond), s.err, tuple(self._subst_scalar_vars(a) for a in s.args))
-    return s
+    bound = frozenset(loop_vars or ())
+    new_s, _ = self._lift_legacy_stmt_with_bound(s, bound)
+    return new_s
 
-  def _subst_scalar_vars(self, e: ir.Expr) -> ir.Expr:
+  def _subst_scalar_vars(self, e: ir.Expr, bound: frozenset[int] = frozenset()) -> ir.Expr:
     if isinstance(e, (ir.Const, ir.Null, SSAVal)):
       return e
     if isinstance(e, ir.Var):
-      if e.uid in self.var_to_ssa:
+      if e.uid not in bound and e.uid in self.var_to_ssa:
         return self.var_to_ssa[e.uid]
       return e
     if isinstance(e, ir.Prim):
-      return ir.Prim(e.op, tuple(self._subst_scalar_vars(a) for a in e.args), e.type)
+      return ir.Prim(e.op, tuple(self._subst_scalar_vars(a, bound) for a in e.args), e.type)
     if isinstance(e, ir.Cast):
-      return ir.Cast(self._subst_scalar_vars(e.arg), e.type)
+      return ir.Cast(self._subst_scalar_vars(e.arg, bound), e.type)
     if isinstance(e, ir.Load):
-      return ir.Load(e.buf, self._subst_scalar_vars(e.index))
+      return ir.Load(e.buf, self._subst_scalar_vars(e.index, bound))
     if isinstance(e, ir.RtCall):
-      return ir.RtCall(e.name, tuple(self._subst_scalar_vars(a) for a in e.args), e.type, e.pure)
+      return ir.RtCall(e.name, tuple(self._subst_scalar_vars(a, bound) for a in e.args), e.type, e.pure)
     return e
 
   def _try_match_alloc_map(

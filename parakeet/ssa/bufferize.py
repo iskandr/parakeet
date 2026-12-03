@@ -58,6 +58,41 @@ from .ir import (
 )
 
 
+def _const_int(e: ir.Expr) -> int | None:
+  if isinstance(e, ir.Const) and isinstance(e.value, int) and not isinstance(e.value, bool):
+    return int(e.value)
+  return None
+
+
+def _slices_statically_disjoint(
+  starts1: tuple[ir.Expr, ...],
+  stops1: tuple[ir.Expr, ...],
+  steps1: tuple[ir.Expr, ...],
+  starts2: tuple[ir.Expr, ...],
+  stops2: tuple[ir.Expr, ...],
+  steps2: tuple[ir.Expr, ...],
+) -> bool:
+  """Return True iff two slices over the same base are statically proven strictly disjoint."""
+  if len(starts1) != len(starts2):
+    return False
+  for a1, b1, t1, a2, b2, t2 in zip(starts1, stops1, steps1, starts2, stops2, steps2):
+    ca1, cb1, ct1 = _const_int(a1), _const_int(b1), _const_int(t1)
+    ca2, cb2, ct2 = _const_int(a2), _const_int(b2), _const_int(t2)
+    if None in (ca1, cb1, ct1, ca2, cb2, ct2):
+      continue
+    assert ca1 is not None and cb1 is not None and ct1 is not None
+    assert ca2 is not None and cb2 is not None and ct2 is not None
+    if ct1 <= 0 or ct2 <= 0:
+      continue
+    if ca1 >= cb1 or ca2 >= cb2:
+      return True
+    last1 = ca1 + ((cb1 - ca1 - 1) // ct1) * ct1
+    last2 = ca2 + ((cb2 - ca2 - 1) // ct2) * ct2
+    if last1 < ca2 or last2 < ca1:
+      return True
+  return False
+
+
 def _is_const(e: ir.Expr, val: int) -> bool:
   return isinstance(e, ir.Const) and e.value == val
 
@@ -201,6 +236,8 @@ class _Bufferizer:
 
     # SSAVal.uid -> _BufferBinding (for tensor values) or ir.Var (for scalar values)
     self.tensor_bindings: dict[int, _BufferBinding] = {}
+    # SliceView result uid -> (root_ssa_uid, starts, stops, steps) for static disjointness checks
+    self.slice_specs: dict[int, tuple[int, tuple[ir.Expr, ...], tuple[ir.Expr, ...], tuple[ir.Expr, ...]]] = {}
     self.scalar_vars: dict[int, ir.Var] = {}
     self.allocated_buf_uids: set[int] = set()
     self.cow_alloc_count: int = 0
@@ -427,6 +464,53 @@ class _Bufferizer:
       )
     if isinstance(s, ir.CallSub):
       return ir.CallSub(s.sub_idx, tuple(lx(a) for a in s.args), s.outs, s.slot_base)
+    if isinstance(s, ir.Incref):
+      return ir.Incref(lx(s.buf))
+    if isinstance(s, ir.ParLoop):
+      return ir.ParLoop(
+        lx(s.total),
+        lx(s.nchunks),
+        s.chunk,
+        s.start,
+        s.stop,
+        [self._lower_legacy_stmt(t) for t in s.body],
+        s.scope,
+        s.kind,
+        s.loc,
+        s.heavy,
+        None if s.work is None else lx(s.work),
+        s.shared_tile,
+        s.monoidal_tile,
+        s.warp_reduce,
+        s.column_reduce,
+      )
+    if isinstance(s, ir.IndexTile):
+      new_stages = [
+        ir.TileStage(
+          st.buf,
+          tuple(lx(d) for d in st.shape),
+          st.index,
+          [self._lower_legacy_stmt(t) for t in st.body],
+          lx(st.value),
+          st.scope,
+        )
+        for st in s.stages
+      ]
+      return ir.IndexTile(
+        tuple(lx(d) for d in s.shape),
+        tuple(None if d is None else lx(d) for d in s.tile_shape),
+        s.origin,
+        s.extent,
+        new_stages,
+        [self._lower_legacy_stmt(t) for t in s.body],
+        s.scope,
+        s.level,
+        s.parallel,
+        s.loc,
+        s.shared_tile,
+        s.monoidal_tile,
+        s.schedule,
+      )
     return s
 
   def _lower_fold(self, f: ir.Fold) -> ir.Fold:
@@ -487,17 +571,22 @@ class _Bufferizer:
     live_after_set: set[int] | None,
     scope: ir.Scope,
     out: list[ir.Stmt],
+    *,
+    force_cow: bool = False,
   ) -> _BufferBinding:
     """Implement the View-Across-Mutation / Copy-On-Write buffer reuse rule.
 
     Reuses ``base``'s buffer **in-place** iff:
-      1. ``base`` (and every ``SliceView`` rooted in ``base``) has NO live
+      1. ``not force_cow`` (no overlapping self-read on ``base`` during the update),
+      2. ``base`` (and every ``SliceView`` rooted in ``base``) has NO live
          consumer after this statement (``base.uid not in live_after_set``), AND
-      2. ``base``'s backing buffer is writable (not a read-only input param).
+      3. ``base``'s backing buffer is writable (not a read-only input param).
     Otherwise allocates a fresh buffer and copies ``base`` into it before mutation.
     """
     base_b = self.tensor_bindings[base.uid]
-    can_reuse_inplace = base_b.writable and live_after_set is not None and (base.uid not in live_after_set)
+    can_reuse_inplace = (
+      (not force_cow) and base_b.writable and live_after_set is not None and (base.uid not in live_after_set)
+    )
     if can_reuse_inplace:
       self.inplace_reuse_count += 1
       self.tensor_bindings[result.uid] = _BufferBinding(
@@ -595,6 +684,7 @@ class _Bufferizer:
         assert isinstance(s.result.ty, TensorType)
         base_b = self.tensor_bindings[s.base.uid]
         starts = tuple(self._lower_expr(a) for a in s.starts)
+        stops = tuple(self._lower_expr(b) for b in s.stops)
         steps = tuple(self._lower_expr(c) for c in s.steps)
         new_off = _flat_index(base_b.offset, starts, base_b.strides)
         new_strides = tuple(
@@ -609,6 +699,28 @@ class _Bufferizer:
           strides=new_strides,
           writable=False,
         )
+        # Track slice coordinates relative to root tensor for static overlap analysis
+        if s.base.uid in self.slice_specs:
+          root_uid, b_starts, b_stops, b_steps = self.slice_specs[s.base.uid]
+          comp_ok = True
+          c_starts: list[ir.Expr] = []
+          c_stops: list[ir.Expr] = []
+          c_steps: list[ir.Expr] = []
+          for ba, bb, bt, a, b, t in zip(b_starts, b_stops, b_steps, starts, stops, steps):
+            cba, cbb, cbt = _const_int(ba), _const_int(bb), _const_int(bt)
+            ca, cb, ct = _const_int(a), _const_int(b), _const_int(t)
+            if None in (cba, cbb, cbt, ca, cb, ct) or cbt <= 0 or ct <= 0:  # type: ignore[operator]
+              comp_ok = False
+              break
+            assert cba is not None and cbb is not None and cbt is not None
+            assert ca is not None and cb is not None and ct is not None
+            c_starts.append(ir.Const(cba + ca * cbt, Int64))
+            c_stops.append(ir.Const(min(cbb, cba + cb * cbt), Int64))
+            c_steps.append(ir.Const(ct * cbt, Int64))
+          if comp_ok:
+            self.slice_specs[s.result.uid] = (root_uid, tuple(c_starts), tuple(c_stops), tuple(c_steps))
+        else:
+          self.slice_specs[s.result.uid] = (s.base.uid, starts, stops, steps)
 
       elif isinstance(s, SetItem):
         dst_b = self._prepare_mutated_binding(s.base, s.result, live_after, scope, out)
@@ -618,10 +730,34 @@ class _Bufferizer:
         out.append(ir.Store(dst_b.buf_var, flat_idx, val))
 
       elif isinstance(s, SetSlice):
-        dst_b = self._prepare_mutated_binding(s.base, s.result, live_after, scope, out)
         starts = tuple(self._lower_expr(a) for a in s.starts)
         stops = tuple(self._lower_expr(b) for b in s.stops)
         steps = tuple(self._lower_expr(c) for c in s.steps)
+        base_b = self.tensor_bindings[s.base.uid]
+        # Detect aliasing between RHS and base: unless statically proven strictly
+        # disjoint, force copy-on-write so overlapping reads never see partial writes!
+        overlap_hazard = False
+        if isinstance(s.value, SSAVal) and s.value.is_tensor:
+          src_b = self.tensor_bindings[s.value.uid]
+          aliases_base = (
+            src_b.buf_var.uid == base_b.buf_var.uid
+            or s.value.uid == s.base.uid
+            or s.base.uid in self.ancestors.get(s.value.uid, ())
+          )
+          if aliases_base:
+            spec = self.slice_specs.get(s.value.uid)
+            if spec is not None and spec[0] == s.base.uid:
+              overlap_hazard = not _slices_statically_disjoint(spec[1], spec[2], spec[3], starts, stops, steps)
+            else:
+              overlap_hazard = True
+        else:
+          for node in walk_ssa_expr(s.value):
+            if isinstance(node, TensorGet):
+              tb = self.tensor_bindings.get(node.tensor.uid)
+              if tb is not None and tb.buf_var.uid == base_b.buf_var.uid:
+                overlap_hazard = True
+                break
+        dst_b = self._prepare_mutated_binding(s.base, s.result, live_after, scope, out, force_cow=overlap_hazard)
         # Compute slice extent along each axis
         sl_shape: list[ir.Expr] = []
         for a, b, st in zip(starts, stops, steps):
@@ -929,9 +1065,25 @@ class _Bufferizer:
     out: list[ir.Stmt],
   ) -> None:
     shape = tuple(self._lower_expr(d) for d in s.shape)
+    # Check whether any TensorGet inside body/dests/where/updates reads an alias of init_tensor
+    read_buf_uids: set[int] = set()
+    scatter_exprs: list[ir.Expr] = [*s.dests, *(u.value for u in s.updates)]
+    if s.where is not None:
+      scatter_exprs.append(s.where)
+    for sub in walk_ssa_stmts(s.body):
+      scatter_exprs.extend(ssa_stmt_reads(sub))
+    for ex in scatter_exprs:
+      for node in walk_ssa_expr(ex):
+        if isinstance(node, TensorGet):
+          tb = self.tensor_bindings.get(node.tensor.uid)
+          if tb is not None:
+            read_buf_uids.add(tb.buf_var.uid)
+
     dst_bindings: list[_BufferBinding] = []
     for init_t, res_t in zip(s.init_tensors, s.result_tensors):
-      dst_bindings.append(self._prepare_mutated_binding(init_t, res_t, live_after, scope, out))
+      init_b = self.tensor_bindings[init_t.uid]
+      self_read = init_b.buf_var.uid in read_buf_uids
+      dst_bindings.append(self._prepare_mutated_binding(init_t, res_t, live_after, scope, out, force_cow=self_read))
 
     sc_scope = ir.Scope("scatter", parent=scope)
     body = self._lower_block(s.body, sc_scope, top_level=False)

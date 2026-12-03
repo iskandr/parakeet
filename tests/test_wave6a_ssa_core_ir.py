@@ -742,6 +742,142 @@ def test_bufferize_set_slice_cow_and_inplace():
   assert _compile_and_run_scalar_ir_fn(ir_cow) == pytest.approx(39.0)
 
 
+def _make_iota_ssa_fn(name: str, n_val: int, builder):
+  """Helper: create an SSAFunction with ``base = [1., 2., ..., n_val]`` and run ``builder(base, n)``."""
+  n = ir.Const(n_val, Int64)
+  i = ir.Var("iota_i", Int64)
+  base = SSAVal("base", TensorType(Float64, (n,)))
+  init_map = SSAMap(
+    shape=(n,),
+    indices=(i,),
+    body=[],
+    results=(base,),
+    yields=(ops.prim("add", (ir.Cast(i, Float64), ir.Const(1.0, Float64)), Float64),),
+  )
+  stmts, out_val = builder(base, n)
+  fn = SSAFunction(name=name, params=[], body=[init_map, *stmts], results=[out_val])
+  verify_ssa(fn)
+  return fn
+
+
+def test_bufferize_overlapping_set_slice_forces_cow_even_when_base_dead():
+  """Regression (Codex P1): overlapping ``SetSlice`` from ``SliceView(base, ...)``
+  MUST preserve the old slice values even when ``base`` is dead after the update."""
+
+  # 1. Forward overlap: base=[1,2,3,4,5,6], src=base[0:5], dst=SetSlice(base, 1:6, src)
+  # Expected dst = [1, 1, 2, 3, 4, 5], sum = 16.0 (NOT 6.0 from overwriting in-place!).
+  def build_fwd(base, n):
+    src = SSAVal("src", TensorType(Float64, (ir.Const(5, Int64),)))
+    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    return (
+      [
+        SliceView(src, base, (ir.Const(0, Int64),), (ir.Const(5, Int64),), (ops.ONE,), view_of=base),
+        SetSlice(dst, base, (ir.Const(1, Int64),), (ir.Const(6, Int64),), (ops.ONE,), src),
+        SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
+      ],
+      out,
+    )
+
+  ir_fwd = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("overlap_fwd", 6, build_fwd)))
+  assert ir_fwd._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_fwd._ssa_bufferize_stats["inplace_reuses"] == 0
+  assert _compile_and_run_scalar_ir_fn(ir_fwd) == pytest.approx(16.0)
+
+  # 2. Reverse overlap: base=[1,2,3,4,5,6], src=base[1:6], dst=SetSlice(base, 0:5, src)
+  # Expected dst = [2, 3, 4, 5, 6, 6], sum = 26.0.
+  def build_rev(base, n):
+    src = SSAVal("src", TensorType(Float64, (ir.Const(5, Int64),)))
+    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    return (
+      [
+        SliceView(src, base, (ir.Const(1, Int64),), (ir.Const(6, Int64),), (ops.ONE,), view_of=base),
+        SetSlice(dst, base, (ir.Const(0, Int64),), (ir.Const(5, Int64),), (ops.ONE,), src),
+        SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
+      ],
+      out,
+    )
+
+  ir_rev = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("overlap_rev", 6, build_rev)))
+  assert ir_rev._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_rev._ssa_bufferize_stats["inplace_reuses"] == 0
+  assert _compile_and_run_scalar_ir_fn(ir_rev) == pytest.approx(26.0)
+
+  # 3. Statically disjoint slices: base=[1,2,3,4,5,6], src=base[0:2], dst=SetSlice(base, 3:5, src)
+  # Strictly disjoint [0,2) vs [3,5) -> safe in-place reuse! Expected dst = [1,2,3,1,2,6], sum = 15.0.
+  def build_disjoint(base, n):
+    src = SSAVal("src", TensorType(Float64, (ir.Const(2, Int64),)))
+    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    return (
+      [
+        SliceView(src, base, (ir.Const(0, Int64),), (ir.Const(2, Int64),), (ops.ONE,), view_of=base),
+        SetSlice(dst, base, (ir.Const(3, Int64),), (ir.Const(5, Int64),), (ops.ONE,), src),
+        SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
+      ],
+      out,
+    )
+
+  ir_disj = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("disjoint_slice", 6, build_disjoint)))
+  assert ir_disj._ssa_bufferize_stats["cow_allocs"] == 0
+  assert ir_disj._ssa_bufferize_stats["inplace_reuses"] == 1
+  assert _compile_and_run_scalar_ir_fn(ir_disj) == pytest.approx(15.0)
+
+
+def test_bufferize_self_reading_scatter_forces_cow():
+  """``SSAScatter`` whose RHS reads from ``init_tensor`` MUST copy-on-write so
+  later iterations never read partially overwritten elements."""
+
+  # base = [1, 2, 3, 4, 5, 6]; for i in 0..5: dst[i+1] = base[i] (ordered assign)
+  # Expected dst = [1, 1, 2, 3, 4, 5], sum = 16.0.
+  def build_self_scatter(base, n):
+    si = ir.Var("si", Int64)
+    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    scat = SSAScatter(
+      shape=(ir.Const(5, Int64),),
+      indices=(si,),
+      updates=(SSAScatterUpdate(TensorGet(base, (si,)), "assign"),),
+      dests=(ops.iadd(si, ops.ONE),),
+      init_tensor=base,
+      result=dst,
+      ordered=True,
+      dest_size=n,
+    )
+    return [scat, SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,))], out
+
+  ir_sc = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("self_scatter", 6, build_self_scatter)))
+  assert ir_sc._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_sc._ssa_bufferize_stats["inplace_reuses"] == 0
+  assert _compile_and_run_scalar_ir_fn(ir_sc) == pytest.approx(16.0)
+
+
+def test_fancy_indexing_set_dual_pipeline():
+  """Regression (Codex P1): combined integer-array and boolean-mask assignments
+  where lifted ``SSAExpand`` total feeds a legacy ``IndexMap`` shape."""
+
+  def f(x, idx, mask):
+    x[idx] = -1
+    x[mask, 0] = 5
+    x[x > 15] = 0
+    x[[1, 2], 3] = np.array([7.0, 8.0])
+    return x
+
+  x = np.arange(20.0).reshape(5, 4)
+  idx = np.array([0, 3])
+  mask = np.array([False, True, False, False, True])
+
+  pre = _capture_pre_pipeline_ir(f, x.copy(), idx, mask)
+  ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+  verify_ir(bufferize_ssa_to_ir(ssa_fn))
+  _assert_dual_parity(f, x, idx, mask, check_mutations=True)
+
+
 # ---------------------------------------------------------------------------
 # 4. Runtime Check Exception Parity, Options/Env Hook & Pipeline Signature
 # ---------------------------------------------------------------------------
