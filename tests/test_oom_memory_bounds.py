@@ -298,15 +298,16 @@ def test_peak_temps_attention_full_causal_softcap_alibi():
 
 
 def test_peak_temps_cce_fwd_and_vjp():
-  """16384 x 65536 x 256 CCE (4.3 GB logits naive) must stay < 2 MiB fwd & < 200 MiB VJP."""
+  """16384 x 65536 x 256 CCE (4.3 GB logits naive) must stay < 16 MiB fwd (8 MiB BLAS tile) & < 200 MiB VJP."""
   h = np.empty((16384, 256), dtype=np.float32)
   w = np.empty((65536, 256), dtype=np.float32)
   target = np.zeros((16384,), dtype=np.int64)
 
-  # Previously leaked 4,096 MiB due to mixed lse + correct consumer map
-  assert _peak_temps_mib(_cce_fwd, h, w, target) < 2.0
-  # Vertically-fused 1-map variant (lse + sum(h * h)) also stays < 2 MiB
-  assert _peak_temps_mib(_cce_lse_plus_reg, h, w) < 2.0
+  # Previously leaked 4,096 MiB due to mixed lse + correct consumer map;
+  # tiled BLAS score scratch cs_tile (1024 x 2048 x 4 = 8 MiB) inside `if (h_n0 > 0 and w_n0 > 0)` is now counted.
+  assert _peak_temps_mib(_cce_fwd, h, w, target) < 16.0
+  # Vertically-fused 1-map variant (lse + sum(h * h)) stays < 16 MiB
+  assert _peak_temps_mib(_cce_lse_plus_reg, h, w) < 16.0
   assert _vjp_peak_temps_mib(_cce_fwd, (0, 1), h, w, target) < 200.0
 
 

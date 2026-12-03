@@ -342,6 +342,8 @@ typedef struct {
   int64_t arena_cap;
   CUdeviceptr sk_ws_dptr;
   int64_t sk_ws_cap;
+  int64_t evicted_bytes_total;
+  int64_t eviction_count;
   pk_arena_plan* arena_plans[PK_MAX_PLANS];
   int32_t n_arena_plans;
   pk_gplan* gplans[PK_MAX_PLANS];
@@ -596,6 +598,70 @@ static pk_pool* pk_pool_bind(CUcontext ctx, CUstream stream) {
   return next;
 }
 
+static inline int64_t pk_bucket_cap(int b) {
+  if (b <= 0) return 256;
+  int lg = ((b + 1) >> 1) + 7;
+  return (b & 1) ? (int64_t)(UINT64_C(3) << (lg - 1)) : (int64_t)(UINT64_C(1) << (lg + 1));
+}
+
+static int64_t pk_pool_drain_buckets(pk_pool* pool) {
+  if (!pool) return 0;
+  int any = 0;
+  for (int b = 0; b < PK_NUM_BUCKETS; ++b) {
+    if (pool->buckets[b].count > 0) {
+      any = 1;
+      break;
+    }
+  }
+  if (!any) return 0;
+  if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+  int64_t freed = 0;
+  for (int b = 0; b < PK_NUM_BUCKETS; ++b) {
+    int64_t bcap = pk_bucket_cap(b);
+    for (int i = 0; i < pool->buckets[b].count; ++i) {
+      g_drv.mem_free(pool->buckets[b].ptrs[i]);
+      freed += bcap;
+    }
+    pool->buckets[b].count = 0;
+  }
+  return freed;
+}
+
+static int pk_rt_has_live_arena(const pk_cu_rt* rt) {
+  if (!rt || !rt->active) return 0;
+  if (rt->gmode != 0) return 1;
+  for (int k = 0; k < rt->n_used; ++k) {
+    const pk_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
+    if (e->occupied == 1 && e->from_arena) return 1;
+  }
+  return 0;
+}
+
+static int64_t pk_pool_release_arena_and_ws(pk_pool* pool, int include_sk_ws) {
+  if (!pool) return 0;
+  int64_t freed = 0;
+  if (pool->arena_dptr || (include_sk_ws && pool->sk_ws_dptr)) {
+    if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+    pk_pool_invalidate_graphs(pool);
+  }
+  if (pool->arena_dptr) {
+    g_drv.mem_free(pool->arena_dptr);
+    freed += pool->arena_cap;
+    pool->arena_dptr = 0;
+    pool->arena_cap = 0;
+    for (int i = 0; i < pool->n_arena_plans; ++i) {
+      pool->arena_plans[i]->state = 0;
+    }
+  }
+  if (include_sk_ws && pool->sk_ws_dptr) {
+    g_drv.mem_free(pool->sk_ws_dptr);
+    freed += pool->sk_ws_cap;
+    pool->sk_ws_dptr = 0;
+    pool->sk_ws_cap = 0;
+  }
+  return freed;
+}
+
 static CUdeviceptr pk_pool_alloc(pk_cu_rt* rt, int64_t nbytes, int64_t* out_cap) {
   int64_t cap = nbytes;
   int b = pk_bucket_idx(nbytes, &cap);
@@ -605,7 +671,23 @@ static CUdeviceptr pk_pool_alloc(pk_cu_rt* rt, int64_t nbytes, int64_t* out_cap)
   }
   if (b < 0) cap = nbytes;
   CUdeviceptr dptr = 0;
-  if (g_drv.mem_alloc(&dptr, (size_t)cap) != 0) return 0;
+  if (g_drv.mem_alloc(&dptr, (size_t)cap) != 0) {
+    if (rt->pool) {
+      int64_t reclaimed = pk_pool_drain_buckets(rt->pool);
+      if (!pk_rt_has_live_arena(rt)) {
+        reclaimed += pk_pool_release_arena_and_ws(rt->pool, 1);
+      }
+      if (reclaimed > 0) {
+        rt->pool->evicted_bytes_total += reclaimed;
+        rt->pool->eviction_count++;
+        if (g_drv.mem_alloc(&dptr, (size_t)cap) == 0) {
+          *out_cap = cap;
+          return dptr;
+        }
+      }
+    }
+    return 0;
+  }
   *out_cap = cap;
   return dptr;
 }
@@ -664,7 +746,20 @@ static int pk_pool_ensure_arena(pk_pool* pool, int64_t need_bytes) {
   if (need_bytes <= pool->arena_cap && pool->arena_dptr) return 1;
   int64_t alloc_bytes = (need_bytes + 65535LL) & ~65535LL;
   CUdeviceptr nd = 0;
-  if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) return 0;
+  if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
+    pk_pool_drain_buckets(pool);
+    if (pool->arena_dptr) {
+      if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+      g_drv.mem_free(pool->arena_dptr);
+      pool->arena_dptr = 0;
+      pool->arena_cap = 0;
+      pk_pool_invalidate_graphs(pool);
+    }
+    if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
+      for (int i = 0; i < pool->n_arena_plans; ++i) pool->arena_plans[i]->state = 0;
+      return 0;
+    }
+  }
   if (pool->arena_dptr) {
     if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
     g_drv.mem_free(pool->arena_dptr);
@@ -680,7 +775,17 @@ static int pk_pool_ensure_sk_ws(pk_pool* pool, int64_t need_bytes) {
   if (need_bytes <= pool->sk_ws_cap && pool->sk_ws_dptr) return 1;
   int64_t alloc_bytes = (need_bytes + 65535LL) & ~65535LL;
   CUdeviceptr nd = 0;
-  if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) return 0;
+  if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) {
+    pk_pool_drain_buckets(pool);
+    if (pool->sk_ws_dptr) {
+      if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
+      g_drv.mem_free(pool->sk_ws_dptr);
+      pool->sk_ws_dptr = 0;
+      pool->sk_ws_cap = 0;
+      pk_pool_invalidate_graphs(pool);
+    }
+    if (g_drv.mem_alloc(&nd, (size_t)alloc_bytes) != 0) return 0;
+  }
   if (pool->sk_ws_dptr) {
     if (g_drv.stream_sync) g_drv.stream_sync(pool->stream);
     g_drv.mem_free(pool->sk_ws_dptr);
@@ -2065,6 +2170,45 @@ PK_EXPORT int64_t pk_cu_arena_plan_bytes(void) {
   return t_rt.arena_plan ? t_rt.arena_plan->total_bytes : 0;
 }
 
+PK_EXPORT int64_t pk_cu_release_cached(int32_t allow_active) {
+  if (!g_drv.ready || !pool_key_ok) return 0;
+  pk_pool* pool = pthread_getspecific(pool_key);
+  if (!pool) return 0;
+  if (t_rt.active && !allow_active) return 0;
+  int ctx_ok = (!pool->ctx || (g_drv.ctx_push && g_drv.ctx_push(pool->ctx) == 0));
+  if (!ctx_ok) return 0;
+  int64_t freed = pk_pool_drain_buckets(pool);
+  if (!pk_rt_has_live_arena(&t_rt)) {
+    freed += pk_pool_release_arena_and_ws(pool, 1);
+  }
+  if (freed > 0) {
+    pool->evicted_bytes_total += freed;
+    pool->eviction_count++;
+  }
+  if (pool->ctx && g_drv.ctx_pop) {
+    CUcontext popped;
+    g_drv.ctx_pop(&popped);
+  }
+  return freed;
+}
+
+PK_EXPORT void pk_cu_pool_stats(int64_t* out6) {
+  for (int i = 0; i < 6; ++i) out6[i] = 0;
+  if (!g_drv.ready || !pool_key_ok) return;
+  pk_pool* pool = pthread_getspecific(pool_key);
+  if (!pool) return;
+  out6[0] = pool->arena_dptr ? pool->arena_cap : 0;
+  int64_t fl = 0;
+  for (int b = 0; b < PK_NUM_BUCKETS; ++b) {
+    if (pool->buckets[b].count > 0) fl += (int64_t)pool->buckets[b].count * pk_bucket_cap(b);
+  }
+  out6[1] = fl;
+  out6[2] = pool->sk_ws_dptr ? pool->sk_ws_cap : 0;
+  out6[3] = pool->lt_workspace ? (int64_t)PK_LT_WORKSPACE : 0;
+  out6[4] = pool->evicted_bytes_total;
+  out6[5] = pool->eviction_count;
+}
+
 /* Evaluate the proven affine address maps for A[M,K], B[K,N], C[M,N].
    Row-major C is column-major C^T = B^T A^T in the BLAS ABI.
    Note: cuBLASLt and cuBLAS share per-pool workspace/handle state and are
@@ -2826,6 +2970,10 @@ class NativeCudaRuntime:
     lib.pk_cu_dag_parallel_nodes.argtypes = []
     lib.pk_cu_arena_plan_bytes.restype = ctypes.c_int64
     lib.pk_cu_arena_plan_bytes.argtypes = []
+    lib.pk_cu_release_cached.restype = ctypes.c_int64
+    lib.pk_cu_release_cached.argtypes = [ctypes.c_int32]
+    lib.pk_cu_pool_stats.restype = None
+    lib.pk_cu_pool_stats.argtypes = [ctypes.POINTER(ctypes.c_int64)]
     lib.pk_cu_end_call.restype = None
     lib.pk_cu_end_call.argtypes = [
       ctypes.POINTER(ctypes.c_int32),
@@ -2848,6 +2996,23 @@ class NativeCudaRuntime:
 
   def make_owner(self, dptr: int, cap: int, ctx, generation: int) -> _CBlockOwner:
     return _CBlockOwner(self.lib.pk_cu_pool_free_block, dptr, cap, ctx, generation)
+
+  def release_cached_arenas(self, *, allow_active: bool = False) -> int:
+    """Release idle cached GPU arenas, Split-K workspaces, and freelist blocks."""
+    return int(self.lib.pk_cu_release_cached(1 if allow_active else 0))
+
+  def pool_stats(self) -> dict[str, int]:
+    """Return lightweight byte counters for the current host thread's native CUDA pool."""
+    out = (ctypes.c_int64 * 6)()
+    self.lib.pk_cu_pool_stats(out)
+    return {
+      "pk_arena_bytes": int(out[0]),
+      "pk_freelist_bytes": int(out[1]),
+      "pk_splitk_ws_bytes": int(out[2]),
+      "pk_cublaslt_ws_bytes": int(out[3]),
+      "pk_evicted_bytes_total": int(out[4]),
+      "pk_eviction_count": int(out[5]),
+    }
 
   def load_ptx_module(self, ptx_bytes: bytes, func_names: list[str]) -> tuple[int, dict[str, int]]:
     """Load a null-terminated PTX/CUBIN image via ``cuModuleLoadDataEx`` and resolve ``CUfunction`` handles."""
