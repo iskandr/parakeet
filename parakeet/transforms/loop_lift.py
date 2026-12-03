@@ -2768,8 +2768,41 @@ def _lift_block(
   return out
 
 
+def _prune_dead_scalar_assigns(fn: ir.Function) -> bool:
+  """Drop pure scalar assignments unreachable from observable roots before lifting loops.
+
+  Eliminates dead Python loop-variable phi cycles (e.g. reused ``for c`` / ``for j``
+  loop variables threaded through an enclosing loop) that would otherwise look live
+  and block DOALL ``IndexMap`` / ``IndexReduce`` lifting."""
+  from .simplify import live_vars
+
+  live = live_vars(fn, keep_folds=True)
+  removed = [False]
+
+  def _sweep_scalars(block: list[Stmt]) -> None:
+    out: list[Stmt] = []
+    for s in block:
+      for sub in ir.sub_blocks(s):
+        _sweep_scalars(sub)
+      if (
+        isinstance(s, Assign)
+        and not isinstance(s.var.type, BufType)
+        and s.var.uid not in live
+        and not any(isinstance(x, ir.RtCall) and not x.pure for x in ir.walk_expr(s.value))
+      ):
+        removed[0] = True
+        continue
+      out.append(s)
+    block[:] = out
+
+  _sweep_scalars(fn.body)
+  return removed[0]
+
+
 def lift_loops(fn: ir.Function, options=None, ctx=None) -> None:
   """Lift eligible sequential ``ForRange`` loops in ``fn`` into ``IndexScatter``, ``IndexReduce``, and ``IndexMap``."""
+  if _prune_dead_scalar_assigns(fn) and ctx is not None:
+    ctx.notify_block_changed()
   buffers = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   alloc_map = {s.var.uid: s for s in ir.walk_stmts(fn.body) if isinstance(s, Alloc)}
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)

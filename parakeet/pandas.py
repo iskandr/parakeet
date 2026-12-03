@@ -217,6 +217,36 @@ def _factorize_ragged(rag: RaggedArray):
   return rag[uniq_idx], codes
 
 
+_DENSE_INT_FACTORIZE_MAX_SPAN = 65536
+
+
+def _factorize_int_array(arr):
+  """O(N) bounded-range dense integer factorization with exact ``np.unique`` fallback.
+
+  Returns ``(unique_sorted_vals, codes_int64)`` matching ``np.unique(arr, return_inverse=True)``
+  while avoiding O(N log N) sorting (and host-CPU sort fallback on GPU) whenever the key span
+  ``max(arr) - min(arr) + 1 <= 65536``."""
+  n = len(arr)
+  if n == 0:
+    return np.empty(0, dtype=arr.dtype), np.empty(0, dtype=np.int64)
+  kmin = np.min(arr).astype(np.int64)
+  kmax = np.max(arr).astype(np.int64)
+  if kmin > -1_000_000_000 and kmax < 1_000_000_000 and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN:
+    span = kmax - kmin + 1
+    shifted = arr.astype(np.int64) - kmin
+    ones = np.ones(n, dtype=np.int64)
+    counts = scatter_reduce(span, shifted, ones, op="add")
+    present = counts > 0
+    u_off = np.nonzero(present)[0]
+    uk = (u_off + kmin).astype(arr.dtype)
+    if len(u_off) == span:
+      return uk, shifted
+    lut = np.cumsum(present.astype(np.int64)) - 1
+    return uk, lut[shifted]
+  uk, codes = np.unique(arr, return_inverse=True)
+  return uk, codes.astype(np.int64)
+
+
 def _factorize_column(col):
   """Factorize a numeric, ``MaskedArray``, or ``RaggedArray[uint8]`` column into ``(unique_vals, codes, valid_or_None)``."""
   if isinstance(col, MaskedArray):
@@ -234,6 +264,25 @@ def _factorize_column(col):
       return u_rag, codes, kv
     if raw.dtype.kind == "f":
       kv = kv & ~np.isnan(raw)
+    if raw.dtype.kind in "iu":
+      valid_vals = raw[kv]
+      n_v = len(valid_vals)
+      if n_v == 0:
+        return np.empty(0, dtype=raw.dtype), np.zeros(len(raw), dtype=np.int64), kv
+      kmin = np.min(valid_vals).astype(np.int64)
+      kmax = np.max(valid_vals).astype(np.int64)
+      if kmin > -1_000_000_000 and kmax < 1_000_000_000 and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN:
+        span = kmax - kmin + 1
+        raw_i64 = raw.astype(np.int64)
+        shifted_safe = np.where(kv, raw_i64 - kmin, 0)
+        ones = np.ones(len(raw), dtype=np.int64)
+        counts = scatter_reduce(span, shifted_safe, ones, op="add", where=kv)
+        present = counts > 0
+        u_off = np.nonzero(present)[0]
+        uk = (u_off + kmin).astype(raw.dtype)
+        lut = np.cumsum(present.astype(np.int64)) - 1
+        codes = np.where(kv, lut[shifted_safe], 0).astype(np.int64)
+        return uk, codes, kv
     uk = np.unique(raw[kv])
     m_k = len(uk)
     pos = np.searchsorted(uk, raw)
@@ -249,6 +298,9 @@ def _factorize_column(col):
     pos = np.searchsorted(uk, col)
     codes = np.where(kv & (pos < m_k), pos, 0).astype(np.int64)
     return uk, codes, kv
+  if col.dtype.kind in "iu":
+    uk, codes = _factorize_int_array(col)
+    return uk, codes, None
   uk, codes = np.unique(col, return_inverse=True)
   return uk, codes.astype(np.int64), None
 
@@ -1837,14 +1889,17 @@ class SeriesGroupBy:
           cols = {**cols, kn: kv}
       elif self.groupby.key_name:
         cols = {self.groupby.key_name: self.groupby.group_keys}
+    memo: dict[tuple[str, str], Any] = {}
     if isinstance(ops, dict):
       for out_k, op_spec in ops.items():
-        cols = {**cols, out_k: self.groupby._dispatch_agg(self.col_name, _norm_agg_op(op_spec))}
+        val, memo = self.groupby._dispatch_agg_memo(self.col_name, _norm_agg_op(op_spec), memo)
+        cols = {**cols, out_k: val}
     else:
       for op_spec in ops:
         col_name = _agg_col_name(op_spec)
         op_name = _norm_agg_op(op_spec)
-        cols = {**cols, col_name: self.groupby._dispatch_agg(self.col_name, op_name)}
+        val, memo = self.groupby._dispatch_agg_memo(self.col_name, op_name, memo)
+        cols = {**cols, col_name: val}
     return DataFrame(Table(cols))
 
 
@@ -2093,6 +2148,60 @@ class GroupBy:
       return DataFrame(Table(cols))
     return Series(out, "")
 
+  def _sum_col_memo(self, col_name: str, col, memo: dict[str, Any]):
+    key = col_name + "\x00sum"
+    if key in memo:
+      return memo[key], memo
+    res = self._agg_col(col, "add")
+    return res, {**memo, key: res}
+
+  def _count_col_memo(self, col_name: str, col, memo: dict[str, Any]):
+    key = col_name + "\x00count"
+    if key in memo:
+      return memo[key], memo
+    res = self._count_col(col)
+    return res, {**memo, key: res}
+
+  def _mean_col_memo(self, col_name: str, col, memo: dict[str, Any]):
+    s, memo = self._sum_col_memo(col_name, col, memo)
+    c, memo = self._count_col_memo(col_name, col, memo)
+    return s.astype(np.float64) / c.astype(np.float64), memo
+
+  def _var_col_memo(self, col_name: str, col, ddof=1, memo: dict[str, Any] | None = None):
+    if memo is None:
+      memo = {}
+    raw = col.data if isinstance(col, MaskedArray) else col
+    x = raw.astype(np.float64)
+    mask = self._col_valid_mask(col)
+    s1_raw, memo = self._sum_col_memo(col_name, col, memo)
+    c_raw, memo = self._count_col_memo(col_name, col, memo)
+    s1 = s1_raw.astype(np.float64)
+    c = c_raw.astype(np.float64)
+    if self.n_groups == 0:
+      return np.empty(0, dtype=np.float64), memo
+    mean = np.where(c > 0.0, s1 / c, 0.0)
+    safe_keys = np.where(self.key_valid, self.keys, 0) if self.key_valid is not None else self.keys
+    diff = x - mean[safe_keys]
+    sq_diff = scatter_reduce(self.n_groups, self.keys, diff * diff, op="add", where=mask)
+    denom = c - ddof
+    return np.where(denom > 0.0, sq_diff / denom, np.nan), memo
+
+  def _dispatch_agg_memo(self, col_name: str, op: str, memo: dict[str, Any]):
+    op_s = _norm_agg_op(op)
+    col = self.frame.table.columns[col_name]
+    if op_s == "sum":
+      return self._sum_col_memo(col_name, col, memo)
+    if op_s == "mean":
+      return self._mean_col_memo(col_name, col, memo)
+    if op_s == "count":
+      return self._count_col_memo(col_name, col, memo)
+    if op_s == "var":
+      return self._var_col_memo(col_name, col, 1, memo)
+    if op_s == "std":
+      v, memo = self._var_col_memo(col_name, col, 1, memo)
+      return np.sqrt(v), memo
+    return self._dispatch_agg(col_name, op_s), memo
+
   def _dispatch_agg(self, col_name: str, op: str):
     op_s = _norm_agg_op(op)
     col = self.frame.table.columns[col_name]
@@ -2130,17 +2239,21 @@ class GroupBy:
     or ``out_name -> (col_name, op_name)`` (e.g. ``{"avg_sal": ("salary", "mean")}``).
     """
     cols = self._key_cols_dict()
+    memo: dict[tuple[str, str], Any] = {}
     for out_k, target in spec.items():
       if isinstance(target, list):
         for op_spec in target:
           col_label = _agg_col_name(op_spec)
           op_name = _norm_agg_op(op_spec)
-          cols = {**cols, out_k + "_" + col_label: self._dispatch_agg(out_k, op_name)}
+          val, memo = self._dispatch_agg_memo(out_k, op_name, memo)
+          cols = {**cols, out_k + "_" + col_label: val}
       elif isinstance(target, tuple):
         col_name, op_spec = target
-        cols = {**cols, out_k: self._dispatch_agg(col_name, op_spec)}
+        val, memo = self._dispatch_agg_memo(col_name, op_spec, memo)
+        cols = {**cols, out_k: val}
       else:
-        cols = {**cols, out_k: self._dispatch_agg(out_k, target)}
+        val, memo = self._dispatch_agg_memo(out_k, target, memo)
+        cols = {**cols, out_k: val}
     return DataFrame(Table(cols))
 
   def transform(self, col_name: str, op: str = "mean"):
@@ -2500,7 +2613,7 @@ class DataFrame:
         m = len(u_comp)
         inv = np.where(key_valid & (pos < m), pos, 0)
       else:
-        u_comp, inv = np.unique(comp, return_inverse=True)
+        u_comp, inv = _factorize_int_array(comp)
         m = len(u_comp)
       rem = u_comp
       rev_u = ()
@@ -3155,6 +3268,18 @@ def from_pandas(obj: Any) -> Series | DataFrame:
     return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""), index=row_index)
   if hasattr(obj, "columns") and any(type(dt).__name__ == "CategoricalDtype" for dt in obj.dtypes):
     return DataFrame(Table({str(c): _import_pandas_column(obj[c]) for c in obj.columns}), row_index)
+  # Fast zero-copy path for plain NumPy-backed pandas DataFrames / Series (avoids PyArrow
+  # C-stream export and bool bit-packing/unpacking overhead on pandas 2.x/3+ with PyArrow).
+  if (
+    hasattr(obj, "columns")
+    and hasattr(obj, "dtypes")
+    and all(isinstance(dt, np.dtype) and dt.kind in "biuf" for dt in obj.dtypes)
+  ):
+    return DataFrame(Table({str(c): np.asarray(obj[c]) for c in obj.columns}), row_index)
+  if not hasattr(obj, "columns"):
+    dt = getattr(obj, "dtype", None)
+    if isinstance(dt, np.dtype) and dt.kind in "biuf":
+      return Series(np.asarray(obj), name=str(getattr(obj, "name", "") or ""), index=row_index)
   if hasattr(obj, "__arrow_c_stream__") or hasattr(obj, "__arrow_c_array__"):
     imported = _arrow.from_arrow(obj)
     if isinstance(imported, Table):

@@ -59,18 +59,81 @@ def _note_exprs(e, out: set[int]) -> None:
       _note_exprs(x, out)
 
 
-def read_vars(fn: ir.Function) -> set[int]:
-  """Every variable some statement or result of ``fn`` reads."""
-  out: set[int] = set()
-  for s in ir.walk_stmts(fn.body):
-    _note_exprs(ir.stmt_exprs(s), out)
+def live_vars(fn: ir.Function, *, keep_folds: bool = False) -> set[int]:
+  """Backward mark-and-sweep scalar & buffer liveness from observable roots.
+
+  Unlike a one-pass syntactic read scan, backward propagation from observable roots
+  (results, stores, checks, control conditions, loop bounds, impure calls, and
+  unseeded/effectful folds) eliminates dead loop-carried copy cycles such as
+  unused Python ``for`` loop variables threaded through enclosing loops."""
+  roots: set[int] = set()
   for r in fn.results:
     if isinstance(r, Expr):
-      _note_exprs(r, out)
+      _note_exprs(r, roots)
     else:
       for name in getattr(type(r), "__dataclass_fields__", ()):
-        _note_exprs(getattr(r, name), out)
-  return out
+        _note_exprs(getattr(r, name), roots)
+
+  assign_deps: dict[int, set[int]] = {}
+  fold_groups: list[tuple[set[int], set[int]]] = []
+
+  for s in ir.walk_stmts(fn.body):
+    if isinstance(s, ir.Assign):
+      rhs_vars: set[int] = set()
+      _note_exprs(s.value, rhs_vars)
+      if isinstance(s.var.type, ir.BufType) or any(
+        isinstance(x, ir.RtCall) and not x.pure for x in ir.walk_expr(s.value)
+      ):
+        roots.add(s.var.uid)
+        roots.update(rhs_vars)
+      else:
+        assign_deps.setdefault(s.var.uid, set()).update(rhs_vars)
+    elif isinstance(s, IndexReduce):
+      for e in (*s.shape, *(() if s.where is None else (s.where,))):
+        _note_exprs(e, roots)
+      for f in s.folds:
+        outs = {f.result.uid, *(c.result.uid for c in f.carries)}
+        deps: set[int] = set()
+        _note_exprs(f.value, deps)
+        if f.init is not None:
+          _note_exprs(f.init, deps)
+        _note_exprs(f.combined, deps)
+        for st in ir.walk_stmts(f.combine):
+          _note_exprs(ir.stmt_exprs(st), deps)
+        for c in f.carries:
+          _note_exprs(c.value, deps)
+          if c.init is not None:
+            _note_exprs(c.init, deps)
+          _note_exprs(c.combined, deps)
+        if keep_folds or f.init is None or has_effects(f.combine):
+          roots.update(outs)
+          roots.update(deps)
+        else:
+          fold_groups.append((outs, deps))
+    else:
+      _note_exprs(ir.stmt_exprs(s), roots)
+
+  live = set(roots)
+  worklist = list(roots)
+  while worklist:
+    uid = worklist.pop()
+    for dep in assign_deps.get(uid, ()):
+      if dep not in live:
+        live.add(dep)
+        worklist.append(dep)
+    if fold_groups:
+      for outs, deps in fold_groups:
+        if uid in outs:
+          for dep in deps:
+            if dep not in live:
+              live.add(dep)
+              worklist.append(dep)
+  return live
+
+
+def read_vars(fn: ir.Function) -> set[int]:
+  """Every variable live from observable roots of ``fn``."""
+  return live_vars(fn)
 
 
 def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:

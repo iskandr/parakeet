@@ -17,7 +17,7 @@ canonical operator statements:
 
 from __future__ import annotations
 
-from ..syntax import ir
+from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import (
   Assign,
@@ -34,7 +34,7 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ZERO, cast, cmp, imax, iprod
-from .analysis import BufferInfo, IndexFacts, is_pure_expr
+from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 
 
 def _ekey(e: Expr):
@@ -594,6 +594,133 @@ def reuse_extrema_values(block: list[ir.Stmt], binfo: BufferInfo | None = None) 
   return out, changed
 
 
+def unswitch_invariant_if_map(s: IndexMap, owner: ir.Scope | None = None) -> list[ir.Stmt] | None:
+  """Unswitch a top-level loop-invariant ``If`` containing an ``IndexReduce`` out of ``IndexMap``.
+
+  For example, ``loop_lift`` wraps unseeded/carried reductions (like online LSE or argmin)
+  in ``If(n > 0, then=[IndexReduce(n, ...)], orelse=[])``.  When ``n > 0`` does not depend
+  on the enclosing ``IndexMap`` indices or locals, hoisting the ``If`` outside the ``IndexMap``
+  exposes the ``IndexReduce`` directly to ``pairwise_fold`` (CPU) and ``WarpRowReducePlan`` (GPU)."""
+  if s.ordered or s.scope.owned:
+    return None
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  # Find the first top-level If that contains an IndexReduce and whose cond is loop-invariant
+  local_defs = {v.uid for v in s.index}
+  for t in ir.walk_stmts(body):
+    for v in ir.stmt_defs(t):
+      local_defs.add(v.uid)
+  _, writes = buffer_accesses(body)
+  target_pos = None
+  for idx, t in enumerate(body):
+    if not isinstance(t, ir.If):
+      continue
+    # Only unswitch carried/structured reductions (e.g. loop_lift's `If(stop > 0, [IndexReduce(online_lse)])`);
+    # simple primitive reductions (max/sum) must stay flat siblings for monoidal_tile fusion.
+    if not any(
+      isinstance(sub, IndexReduce) and any(f.carries or f.combine for f in sub.folds)
+      for sub in ir.walk_stmts(t.then + t.orelse)
+    ):
+      continue
+    if not is_pure_expr(t.cond):
+      continue
+    cond_vars = {x.uid for x in ir.walk_expr(t.cond) if isinstance(x, Var)}
+    cond_loads = {x.buf.uid for x in ir.walk_expr(t.cond) if isinstance(x, ir.Load)}
+    if (cond_vars & local_defs) or (cond_loads & writes):
+      continue
+    target_pos = idx
+    break
+  if target_pos is None:
+    return None
+
+  if_stmt = body[target_pos]
+  assert isinstance(if_stmt, ir.If)
+  prefix = body[:target_pos]
+  suffix = body[target_pos + 1 :]
+  parent_scope = s.scope.parent if owner is None else owner
+
+  def _make_branch_map(branch_stmts: list[ir.Stmt]) -> IndexMap:
+    new_scope = ir.Scope(s.scope.kind, parent_scope)
+    cl = Cloner({}, home=new_scope)
+    new_index = tuple(cl.var(v) for v in s.index)
+    # Register all defined vars in prefix + branch_stmts + suffix
+    raw_stmts = [*prefix, *branch_stmts, *suffix]
+    for st in ir.walk_stmts(raw_stmts):
+      for v in ir.stmt_defs(st):
+        if v.uid not in cl.m:
+          cl.var(v)
+    new_body = [cl.stmt(st) for st in raw_stmts]
+    new_body.append(ir.ReleaseScope(new_scope))
+    return IndexMap(
+      shape=s.shape,
+      index=new_index,
+      body=new_body,
+      scope=new_scope,
+      ordered=s.ordered,
+      parallel=s.parallel,
+      loc=s.loc,
+    )
+
+  then_map = _make_branch_map(if_stmt.then)
+  else_map = _make_branch_map(if_stmt.orelse)
+  return [ir.If(if_stmt.cond, [then_map], [else_map])]
+
+
+def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts) -> bool:
+  """Unroll a small static-constant 1-D inner ``IndexReduce`` (``1 <= K <= 8``) inside ``r.body``.
+
+  Turns inner tiny feature dot-products / squared distances (e.g. 3-D Sinkhorn / N-body) into
+  straight-line scalar assignments, enabling GPU ``WarpRowReducePlan`` and SIMD vectorization."""
+  changed = False
+  new_body: list[ir.Stmt] = []
+  for st in r.body:
+    if (
+      isinstance(st, IndexReduce)
+      and len(st.shape) == 1
+      and st.where is None
+      and not st.pre
+      and not st.scope.owned
+      and len(st.folds) == 1
+    ):
+      f = st.folds[0]
+      k_info, k_deps = facts.dim_info(st.shape[0])
+      if (
+        k_info.exact is not None
+        and 1 <= k_info.exact <= 8
+        and f.op in ("add", "mul", "min", "max")
+        and not f.combine
+        and not f.carries
+        and f.init is not None
+        and is_pure_expr(f.init)
+        and is_pure_expr(f.value)
+        and all(
+          isinstance(b, (ir.Comment, ir.ReleaseScope))
+          or (isinstance(b, Assign) and not isinstance(b.var.type, ir.BufType) and is_pure_expr(b.value))
+          for b in st.body
+        )
+      ):
+        facts.commit_dim_guards(k_deps)
+        acc: Expr = f.init
+        k_var = st.index[0]
+        for k_i in range(k_info.exact):
+          k_cl = Cloner({k_var.uid: Const(k_i, ops.I)}, home=r.scope)
+          for b in st.body:
+            if isinstance(b, Assign):
+              k_cl.var(b.var)
+              new_body.append(k_cl.stmt(b))
+          term = k_cl.expr(f.value)
+          if k_i == 0 and f.op == "add" and isinstance(f.init, Const) and float(f.init.value) == 0.0:
+            acc = term
+          else:
+            acc = ops.prim(f.op, (acc, term), f.a.type)
+        new_body.append(Assign(f.result, acc))
+        changed = True
+        continue
+    new_body.append(st)
+  if changed:
+    r.body[:] = new_body
+  return changed
+
+
 def normalize_block(
   block: list[ir.Stmt], facts: IndexFacts, binfo: BufferInfo | None = None
 ) -> tuple[list[ir.Stmt], bool]:
@@ -613,6 +740,11 @@ def normalize_block(
       if squeezed is not None:
         s = squeezed
         changed = True
+      unswitched = unswitch_invariant_if_map(s)
+      if unswitched is not None:
+        out.extend(unswitched)
+        changed = True
+        continue
       split_out = split_invariant_map(s)
       if split_out is not None:
         for t in split_out:
@@ -628,6 +760,8 @@ def normalize_block(
       squeezed_r = squeeze_unit_reduce(s)
       if squeezed_r is not None:
         s = squeezed_r
+        changed = True
+      if unroll_small_nested_reduce(s, local):
         changed = True
     if isinstance(s, (IndexMap, IndexReduce, IndexFilter, IndexScatter)):
       hoisted, h = hoist_checks_from_op(s, local)

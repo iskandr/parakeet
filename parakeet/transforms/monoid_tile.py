@@ -1546,6 +1546,149 @@ def _maybe_fold_gqa_group(
   return sc_folded, v_stage, v_batch[:-1], prelude
 
 
+def _unwrap_copy_stage(
+  stage: TileStage,
+  batch_vars: tuple[Var, ...],
+  hoist_stmts: list[Stmt],
+  binfo: BufferInfo,
+  facts: IndexFacts,
+) -> tuple[TileStage, int | None, Stmt | None]:
+  """If ``stage`` reads from a single-use local buffer produced by a pure copy/transpose
+  ``IndexMap`` in ``hoist_stmts`` (e.g. a 2D matmul ``bt`` transpose copy inside ``par.map``),
+  inline the source load directly into ``stage`` so the copy buffer and kernel can be eliminated."""
+  if len(stage.index) != 2:
+    return stage, None, None
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in stage.body):
+    return stage, None, None
+  vals = {t.var.uid: t.value for t in stage.body if isinstance(t, Assign)}
+  val = _resolve_local(stage.value, vals)
+  if not isinstance(val, Load):
+    return stage, None, None
+  buf = val.buf
+  if buf.uid not in binfo.local_allocs or buf.uid in binfo.escapes or binfo.readers.get(buf.uid, 0) != 1:
+    return stage, None, None
+  idx_expr = _resolve_local(val.index, vals)
+  if _buf_reads_any(idx_expr, {buf.uid}):
+    return stage, None, None
+
+  sf = facts.fork()
+  for t in stage.body:
+    sf.record_stmt(t)
+
+  for st in hoist_stmts:
+    if not isinstance(st, IndexMap) or st.ordered or st.scope.owned:
+      continue
+    if len(st.shape) != len(batch_vars) + 2:
+      continue
+    body = [t for t in st.body if not isinstance(t, (ir.Comment, ReleaseScope))]
+    stores = [t for t in body if isinstance(t, Store)]
+    if len(stores) != 1 or any(not isinstance(t, (Assign, Store)) for t in body):
+      continue
+    cp_st = stores[0]
+    if cp_st.buf.uid != buf.uid or cp_st.atomic is not None:
+      continue
+    cp_assigns = [t for t in body if isinstance(t, Assign)]
+    cp_vals = {t.var.uid: t.value for t in cp_assigns}
+    cp_facts = sf.fork()
+    for t in cp_assigns:
+      cp_facts.record_stmt(t)
+    cp_store_idx = _resolve_local(cp_st.index, cp_vals)
+    if not cp_facts.same_expr(cp_store_idx, row_major_index(st.index, st.shape)):
+      continue
+    if not is_pure_expr(cp_st.value):
+      continue
+    if any(not is_pure_expr(t.value) for t in cp_assigns):
+      continue
+    # Match idx_expr against identity (*batch, r, c) or last-2-axis transpose (*batch, c, r)
+    r_v, c_v = stage.index
+    matched_coords: tuple[Expr, ...] | None = None
+    for cand in ((*batch_vars, r_v, c_v), (*batch_vars, c_v, r_v)):
+      if sf.same_expr(idx_expr, row_major_index(cand, st.shape)):
+        matched_coords = cand
+        break
+    if matched_coords is None:
+      continue
+    cl = Cloner({v.uid: c for v, c in zip(st.index, matched_coords)})
+    for v in defined(cp_assigns).values():
+      cl.var(v)
+    new_body = [cl.stmt(t) for t in cp_assigns]
+    new_val = cl.expr(cp_st.value)
+    new_stage = TileStage(stage.buf, stage.shape, stage.index, new_body, new_val, Scope("stage"))
+    return new_stage, buf.uid, st
+  return stage, None, None
+
+
+def _buf_reads_any(e: Expr, uids: set[int]) -> bool:
+  if isinstance(e, Load):
+    if e.buf.uid in uids:
+      return True
+    return _buf_reads_any(e.index, uids)
+  for child in ir.children(e):
+    if isinstance(child, Expr) and _buf_reads_any(child, uids):
+      return True
+  return False
+
+
+def _extract_dense_batched_blas(
+  stage: TileStage,
+  batch_vars: tuple[Var, ...],
+  facts: IndexFacts,
+  *,
+  transpose_semantic: bool,
+) -> tuple[Var, Expr, tuple[Expr, ...], Expr, int] | None:
+  """Extract ``(buf, base_off, batch_strides, ld, trans)`` for a pure dense batched 2D matrix load stage."""
+  if len(stage.index) != 2:
+    return None
+  if any(not isinstance(t, (Assign, ir.Comment)) for t in stage.body):
+    return None
+  vals = {t.var.uid: t.value for t in stage.body if isinstance(t, Assign)}
+  val = _resolve_local(stage.value, vals)
+  if not isinstance(val, Load) or val.buf.type.elt.name not in ("float32", "float64"):
+    return None
+  r_v, c_v = stage.index
+  all_idx = (*batch_vars, r_v, c_v)
+  idx_uids = {v.uid for v in all_idx}
+  sf = facts.fork()
+  for t in stage.body:
+    sf.record_stmt(t)
+  idx = _resolve_local(val.index, vals)
+  sr_e = _symbolic_linear_coeff(idx, r_v, sf)
+  sc_e = _symbolic_linear_coeff(idx, c_v, sf)
+  if sr_e is None or sc_e is None or sr_e is ZERO or sc_e is ZERO:
+    return None
+  if _expr_uses_uids(sr_e, idx_uids) or _expr_uses_uids(sc_e, idx_uids):
+    return None
+  b_strides: list[Expr] = []
+  for bv in batch_vars:
+    bs = _symbolic_linear_coeff(idx, bv, sf)
+    if bs is None or _expr_uses_uids(bs, idx_uids):
+      return None
+    b_strides.append(bs)
+  base = Cloner({v.uid: ZERO for v in all_idx}).expr(idx)
+  if _expr_uses_uids(base, idx_uids):
+    return None
+  recon: Expr = base
+  for bv, bs in zip(batch_vars, b_strides):
+    if not (isinstance(bs, Const) and bs.value == 0):
+      recon = ops.iadd(recon, ops.imul(bv, bs))
+  recon = ops.iadd(recon, ops.iadd(ops.imul(r_v, sr_e), ops.imul(c_v, sc_e)))
+  if not sf.same_expr(idx, recon):
+    return None
+  r_unit = sf.same_expr(sr_e, ONE)
+  c_unit = sf.same_expr(sc_e, ONE)
+  if not transpose_semantic:
+    if c_unit:
+      return val.buf, base, tuple(b_strides), sr_e, 0
+    if r_unit:
+      return val.buf, base, tuple(b_strides), sc_e, 1
+  else:
+    if r_unit:
+      return val.buf, base, tuple(b_strides), sc_e, 0
+    if c_unit:
+      return val.buf, base, tuple(b_strides), sr_e, 1
+  return None
+
+
 def _build_flash_monoid_tile(
   sc: _ScoreContraction,
   o_buf: Var,
@@ -1556,6 +1699,8 @@ def _build_flash_monoid_tile(
   l_buf: Var | None,
   lse_buf: Var | None,
   facts: IndexFacts,
+  *,
+  cpu_blas: bool = False,
 ) -> IndexTile:
   """Build ONE :class:`IndexTile` with 1-pass rescaled ``(m, l, O)`` monoid
   CPU fallback AND :class:`MonoidalTilePlan` (``kind="flash_monoid"``) for GPU."""
@@ -1716,6 +1861,38 @@ def _build_flash_monoid_tile(
     stages["xk"] = xk_st
     aux_exprs["ipa_gamma"] = cast(sc.ipa_gamma, elt)
     aux_exprs["ipa_c_dim"] = sc.ipa_c_dim
+  if (
+    cpu_blas
+    and elt.name in ("float32", "float64")
+    and sc.score_op == "dot"
+    and bias_st is None
+    and xq_st is None
+    and sc.mask_buf is None
+  ):
+    qb = _extract_dense_batched_blas(q_st, b_vars, facts, transpose_semantic=False)
+    kb = _extract_dense_batched_blas(k_st, b_vars, facts, transpose_semantic=True)
+    vb = _extract_dense_batched_blas(v_st, b_vars, facts, transpose_semantic=False)
+    if qb is not None and kb is not None and vb is not None:
+      q_buf, q_off, q_bs, q_ld, q_ta = qb
+      k_buf, k_off, k_bs, k_ld, k_tb = kb
+      v_buf, v_off, v_bs, v_ld, v_tb = vb
+      aux_exprs["_cpu_blas"] = Const(1, I)
+      aux_exprs["_q_buf"] = q_buf
+      aux_exprs["_q_off"] = q_off
+      aux_exprs["_q_ld"] = q_ld
+      aux_exprs["_q_ta"] = Const(q_ta, I)
+      aux_exprs["_k_buf"] = k_buf
+      aux_exprs["_k_off"] = k_off
+      aux_exprs["_k_ld"] = k_ld
+      aux_exprs["_k_tb"] = Const(k_tb, I)
+      aux_exprs["_v_buf"] = v_buf
+      aux_exprs["_v_off"] = v_off
+      aux_exprs["_v_ld"] = v_ld
+      aux_exprs["_v_tb"] = Const(v_tb, I)
+      for bi, (qs, ks, vs) in enumerate(zip(q_bs, k_bs, v_bs)):
+        aux_exprs[f"_q_bs_{bi}"] = qs
+        aux_exprs[f"_k_bs_{bi}"] = ks
+        aux_exprs[f"_v_bs_{bi}"] = vs
 
   plan = MonoidalTilePlan(
     kind="flash_monoid",
@@ -4722,15 +4899,21 @@ def _fuse_block(
                 dead_uids = {sc.out_buf.uid, e_buf.uid, p_buf.uid}
                 in_chain = _buf_read_counts(matched_stmts, dead_uids)
                 if all(binfo.readers.get(u, 0) == in_chain[u] for u in dead_uids):
-                  for h_st in hoist_before + hoist_m + hoist2 + hoist_l + hoist3:
-                    if isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids:
+                  all_hoist = hoist_before + hoist_m + hoist2 + hoist_l + hoist3
+                  v_stage, uw_uid, uw_stmt = _unwrap_copy_stage(v_stage, v_batch, all_hoist, binfo, f3)
+                  if uw_uid is not None:
+                    dead_uids.add(uw_uid)
+                  for h_st in all_hoist:
+                    if h_st is uw_stmt or (isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids):
                       continue
                     out.append(h_st)
                   for chk in sc.pre_checks:
                     out.append(chk)
                   sc_f, v_st_f, v_b_f, gqa_pre = _maybe_fold_gqa_group(sc, v_stage, v_batch)
                   out.extend(gqa_pre)
-                  tile = _build_flash_monoid_tile(sc_f, o_buf, d_dim, v_st_f, v_b_f, m_buf, l_buf, None, f3)
+                  tile = _build_flash_monoid_tile(
+                    sc_f, o_buf, d_dim, v_st_f, v_b_f, m_buf, l_buf, None, f3, cpu_blas=cpu_blas
+                  )
                   out.extend(
                     _maybe_wrap_flash_decoding(sc_f, o_buf, d_dim, v_st_f, v_b_f, m_buf, l_buf, tile, f3, owner, target)
                   )
@@ -4811,14 +4994,18 @@ def _fuse_block(
                               bias_stage=t_bias_st,
                             )
                           )
-                          for h_st in th1 + th2 + th3 + th4:
-                            if isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids:
+                          all_th = th1 + th2 + th3 + th4
+                          v_stage, uw_uid, uw_stmt = _unwrap_copy_stage(v_stage, v_batch, all_th, binfo, tf4)
+                          if uw_uid is not None:
+                            dead_uids.add(uw_uid)
+                          for h_st in all_th:
+                            if h_st is uw_stmt or (isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids):
                               continue
                             out.append(h_st)
                           for chk in sc.pre_checks:
                             out.append(chk)
                           tile = _build_flash_monoid_tile(
-                            sc_mod, o_buf, d_dim, v_stage, v_batch, m_buf_t, l_buf_t, None, tf4
+                            sc_mod, o_buf, d_dim, v_stage, v_batch, m_buf_t, l_buf_t, None, tf4, cpu_blas=cpu_blas
                           )
                           out.append(tile)
                           gone.update(dead_uids)
