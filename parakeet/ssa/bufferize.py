@@ -128,6 +128,22 @@ def _flat_index(offset: ir.Expr, coords: tuple[ir.Expr, ...], strides: tuple[ir.
   return ops.ZERO if acc is None else acc
 
 
+def _expr_eq(a: ir.Expr, b: ir.Expr) -> bool:
+  if a is b:
+    return True
+  if type(a) is not type(b):
+    return False
+  if isinstance(a, ir.Const) and isinstance(b, ir.Const):
+    return a.value == b.value and a.type == b.type
+  if isinstance(a, ir.Var) and isinstance(b, ir.Var):
+    return a.uid == b.uid
+  if isinstance(a, ir.Prim) and isinstance(b, ir.Prim):
+    return a.op == b.op and len(a.args) == len(b.args) and all(_expr_eq(x, y) for x, y in zip(a.args, b.args))
+  if isinstance(a, ir.Cast) and isinstance(b, ir.Cast):
+    return a.type == b.type and _expr_eq(a.arg, b.arg)
+  return False
+
+
 def _cast_if_needed(e: ir.Expr, target: ScalarType) -> ir.Expr:
   if isinstance(e.type, ScalarType) and e.type.strong is target.strong:
     return e
@@ -149,15 +165,35 @@ class _BufferBinding:
 
 
 def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
-  """Map each ``SliceView`` result uid to all ancestor ``SSAVal`` uids it aliases."""
+  """Map each ``SliceView`` (and tensor ``SSAPhi``) result uid to all transitive ancestor ``SSAVal`` uids it aliases."""
   ancestors: dict[int, set[int]] = {}
   for s in walk_ssa_stmts(fn.body):
     if isinstance(s, SliceView):
-      anc = {s.base.uid} | ancestors.get(s.base.uid, set())
+      anc = ancestors.setdefault(s.result.uid, set())
+      anc.add(s.base.uid)
       if s.view_of is not None:
         anc.add(s.view_of.uid)
-        anc |= ancestors.get(s.view_of.uid, set())
-      ancestors[s.result.uid] = anc
+    elif isinstance(s, SSAIf):
+      for p in s.phis:
+        if isinstance(p.result.ty, TensorType):
+          anc = ancestors.setdefault(p.result.uid, set())
+          for br in (p.then_val, p.else_val):
+            if isinstance(br, SSAVal):
+              anc.add(br.uid)
+  # Transitive closure (required because walk_ssa_stmts visits SSAIf before its arms)
+  changed = True
+  while changed:
+    changed = False
+    for uid, anc in ancestors.items():
+      extra: set[int] = set()
+      for a in anc:
+        parent_anc = ancestors.get(a)
+        if parent_anc:
+          extra.update(parent_anc)
+      extra.discard(uid)
+      if not extra.issubset(anc):
+        anc.update(extra)
+        changed = True
   return ancestors
 
 
@@ -256,6 +292,22 @@ class _Bufferizer:
       return
 
     # Direct SSAFunction construction: turn SSAVal params into ArrayParam / scalar Var
+    # Track already-claimed ir.Var uids so shared symbolic dimensions (e.g. N appearing
+    # as both an explicit scalar param and in multiple ArrayParam shapes) are never
+    # emitted twice as conflicting C parameter declarations.
+    claimed_var_uids: set[int] = set()
+    for p in self.ssa_fn.params:
+      if isinstance(p, ir.Var):
+        claimed_var_uids.add(p.uid)
+      elif isinstance(p, ir.ArrayParam):
+        claimed_var_uids.add(p.buf.uid)
+        claimed_var_uids.add(p.offset.uid)
+        for v in p.shape:
+          claimed_var_uids.add(v.uid)
+        if p.strides is not None:
+          for v in p.strides:
+            claimed_var_uids.add(v.uid)
+
     for p in self.ssa_fn.params:
       if isinstance(p, SSAVal):
         if isinstance(p.ty, TensorType):
@@ -263,8 +315,9 @@ class _Bufferizer:
           off = ir.Var(f"{p.name}_off", Int64)
           shape_vars: list[ir.Var] = []
           for ax, d in enumerate(p.ty.shape):
-            if isinstance(d, ir.Var):
+            if isinstance(d, ir.Var) and d.uid not in claimed_var_uids:
               shape_vars.append(d)
+              claimed_var_uids.add(d.uid)
             else:
               shape_vars.append(ir.Var(f"{p.name}_n{ax}", Int64))
           ap = ir.ArrayParam(buf, off, tuple(shape_vars), None, writes=False, disjoint=False)
@@ -851,9 +904,36 @@ class _Bufferizer:
         then_b = self._lower_block(s.then, scope, top_level=False)
         else_b = self._lower_block(s.orelse, scope, top_level=False)
         for phi in s.phis:
-          pv = self._scalar_var(phi.result)
-          then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
-          else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
+          if isinstance(phi.result.ty, TensorType):
+            assert isinstance(phi.then_val, SSAVal) and isinstance(phi.else_val, SSAVal)
+            tb = self.tensor_bindings[phi.then_val.uid]
+            eb = self.tensor_bindings[phi.else_val.uid]
+            shape = tuple(self._lower_expr(d) for d in phi.result.ty.shape)
+            strides = _row_major_strides(shape)
+            same_contig = (
+              _is_const(tb.offset, 0)
+              and _is_const(eb.offset, 0)
+              and tb.buf_var.type.elt == phi.result.dtype
+              and eb.buf_var.type.elt == phi.result.dtype
+              and len(tb.strides) == len(strides)
+              and len(eb.strides) == len(strides)
+              and all(_expr_eq(ts, st) and _expr_eq(es, st) for ts, es, st in zip(tb.strides, eb.strides, strides))
+            )
+            phi_buf = self._alloc_buf_var(phi.result)
+            if same_contig:
+              then_b.append(ir.Assign(phi_buf, tb.buf_var))
+              else_b.append(ir.Assign(phi_buf, eb.buf_var))
+              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
+            else:
+              out.append(ir.Alloc(phi_buf, _flat_size(shape), zero=False))
+              scope.owned.append(phi_buf)
+              self._emit_copy_tensor(tb, phi_buf, ops.ZERO, strides, scope, then_b)
+              self._emit_copy_tensor(eb, phi_buf, ops.ZERO, strides, scope, else_b)
+              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=True)
+          else:
+            pv = self._scalar_var(phi.result)
+            then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
+            else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
         out.append(ir.If(self._lower_expr(s.cond), then_b, else_b))
 
       elif isinstance(s, SSAForRange):
@@ -898,10 +978,144 @@ class _Bufferizer:
 
     return out
 
+  def _lower_recur_hyperplane(
+    self, s: SSARecur, shape: tuple[ir.Expr, ...], scope: ir.Scope, out: list[ir.Stmt]
+  ) -> None:
+    """Lower a tensor-returning or negative-normal ``SSARecur`` via hyperplane sweep.
+
+    Supports arbitrary rank (>= 1), arbitrary strictly-causal offsets (positive or
+    negative under ``s.normal``), multi-field state, boundary ``init_regions``,
+    and optional 2D diagonal ``band``.
+    """
+    from ..ndtypes import Bool
+
+    rank = len(shape)
+    normal = s.normal if s.normal is not None else tuple(1 for _ in shape)
+    strides = _row_major_strides(shape)
+    total_elems = _flat_size(shape)
+    band = None if s.band is None else self._lower_expr(s.band)
+
+    # Allocate one contiguous buffer per state field (zero-initialized when banded or scalar-only)
+    field_bufs: list[ir.Var] = []
+    for f_idx, r in enumerate(s.results):
+      buf = self._alloc_buf_var(r, suffix="" if r.is_tensor else f"_grid{f_idx}")
+      out.append(ir.Alloc(buf, total_elems, zero=band is not None))
+      scope.owned.append(buf)
+      if r.is_tensor:
+        self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, shape, strides, writable=True)
+      field_bufs.append(buf)
+
+    # Default scalar results when domain is empty
+    boundaries = tuple(tuple(self._lower_expr(e) for e in reg.values) for reg in s.init_regions)
+    initial = tuple(self._lower_expr(e) for e in s.initial) if s.initial else (boundaries[0] if boundaries else ())
+    scalar_res_vars: list[ir.Var | None] = []
+    for f_idx, r in enumerate(s.results):
+      if r.is_scalar:
+        rv = self._scalar_var(r)
+        init_e = initial[f_idx] if f_idx < len(initial) else ir.Const(0, r.dtype)
+        out.append(ir.Assign(rv, _cast_if_needed(init_e, r.dtype)))
+        scalar_res_vars.append(rv)
+      else:
+        scalar_res_vars.append(None)
+
+    nonempty: ir.Expr = ops.cmp("gt", shape[0], ops.ZERO)
+    for d in shape[1:]:
+      nonempty = ops.land(nonempty, ops.cmp("gt", d, ops.ZERO))
+
+    # Hyperplane geometry (matches lower_stencil)
+    pivot = min((i for i, h in enumerate(normal) if h), key=lambda i: abs(normal[i]))
+    others = tuple(i for i in range(rank) if i != pivot)
+    lo: ir.Expr = ops.ZERO
+    hi: ir.Expr = ops.ZERO
+    for weight, extent in zip(normal, shape):
+      contrib = ops.imul(ir.Const(weight, Int64), ops.isub(extent, ops.ONE))
+      if weight < 0:
+        lo = ops.iadd(lo, contrib)
+      else:
+        hi = ops.iadd(hi, contrib)
+    first_plane = ir.Var("rec_p0", Int64)
+    span = ir.Var("rec_span", Int64)
+    plane = ir.Var("rec_plane", Int64)
+
+    live_blk: list[ir.Stmt] = [
+      ir.Assign(first_plane, lo),
+      ir.Assign(span, ops.iadd(ops.isub(hi, first_plane), ops.ONE)),
+    ]
+
+    wf_scope = ir.Scope("wavefront", parent=scope)
+    cell_blk: list[ir.Stmt] = []
+    for delta, preds, reg in zip(s.offsets, s.predecessors, s.init_regions):
+      # Neighbor coordinate is `coords + delta` (delta is strictly causal: dot(normal, delta) < 0)
+      nbr_coords: list[ir.Expr] = []
+      inside: ir.Expr = ir.Const(True, Bool)
+      for coord, dim, d_off in zip(s.indices, shape, delta):
+        nc = coord if d_off == 0 else ops.iadd(coord, ir.Const(d_off, Int64))
+        nbr_coords.append(nc)
+        if d_off < 0:
+          inside = ops.land(inside, ops.cmp("ge", nc, ops.ZERO))
+        elif d_off > 0:
+          inside = ops.land(inside, ops.cmp("lt", nc, dim))
+      if band is not None and rank == 2:
+        diff_nbr = ops.isub(nbr_coords[0], nbr_coords[1])
+        abs_nbr = ops.imax(diff_nbr, ops.isub(ops.ZERO, diff_nbr))
+        inside = ops.land(inside, ops.cmp("le", abs_nbr, band))
+      nbr_flat = _flat_index(ops.ZERO, tuple(nbr_coords), strides)
+      then_b = [ir.Assign(pv, _cast_if_needed(ir.Load(buf, nbr_flat), pv.type)) for pv, buf in zip(preds, field_bufs)]
+      else_b = self._lower_block(reg.body, wf_scope, top_level=False)
+      for pv, bv in zip(preds, reg.values):
+        else_b.append(ir.Assign(pv, _cast_if_needed(self._lower_expr(bv), pv.type)))
+      cell_blk.append(ir.If(inside, then_b, else_b))
+
+    cell_blk.extend(self._lower_block(s.step_body, wf_scope, top_level=False))
+    cur_flat = _flat_index(ops.ZERO, s.indices, strides)
+    for buf, nv in zip(field_bufs, s.next_vals):
+      cell_blk.append(ir.Store(buf, cur_flat, _cast_if_needed(self._lower_expr(nv), buf.type.elt)))
+
+    first_var = s.indices[pivot]
+    numerator: ir.Expr = ops.iadd(plane, first_plane)
+    for i_ax in others:
+      numerator = ops.isub(numerator, ops.imul(ir.Const(normal[i_ax], Int64), s.indices[i_ax]))
+    coeff = normal[pivot]
+    if coeff == 1:
+      first_expr = numerator
+    elif coeff == -1:
+      first_expr = ops.isub(ops.ZERO, numerator)
+    else:
+      first_expr = ops.idiv(numerator, ir.Const(coeff, Int64))
+
+    valid: ir.Expr = ops.land(ops.cmp("ge", first_var, ops.ZERO), ops.cmp("lt", first_var, shape[pivot]))
+    if abs(coeff) != 1:
+      valid = ops.land(valid, ops.cmp("eq", ops.imul(first_var, ir.Const(coeff, Int64)), numerator))
+    if band is not None and rank == 2:
+      diff_cur = ops.isub(s.indices[0], s.indices[1])
+      abs_cur = ops.imax(diff_cur, ops.isub(ops.ZERO, diff_cur))
+      valid = ops.land(valid, ops.cmp("le", abs_cur, band))
+
+    step_body: list[ir.Stmt] = [ir.Assign(first_var, first_expr), ir.If(valid, cell_blk, [])]
+    if rank == 1:
+      loop_body = step_body
+    else:
+      tail_shape = tuple(shape[i_ax] for i_ax in others)
+      tail_axes = tuple(s.indices[i_ax] for i_ax in others)
+      loop_body = [ir.IndexMap(tail_shape, tail_axes, step_body, wf_scope, ordered=False, parallel=True, loc=s.loc)]
+
+    live_blk.append(ir.ForRange(plane, ops.ZERO, span, ops.ONE, loop_body, ir.Scope("loop", parent=scope)))
+
+    # Read final corner for any scalar results (0 along negative normal axes, dim - 1 along positive axes)
+    if any(rv is not None for rv in scalar_res_vars):
+      corner = tuple(ops.ZERO if w < 0 else ops.isub(d, ops.ONE) for w, d in zip(normal, shape))
+      corner_flat = _flat_index(ops.ZERO, corner, strides)
+      for rv, buf in zip(scalar_res_vars, field_bufs):
+        if rv is not None:
+          live_blk.append(ir.Assign(rv, _cast_if_needed(ir.Load(buf, corner_flat), rv.type)))
+
+    out.append(ir.If(nonempty, live_blk, []))
+
   def _lower_recur(self, s: SSARecur, scope: ir.Scope, out: list[ir.Stmt]) -> None:
     """Lower ``SSARecur``:
     * ``rank == 1`` and ``offsets == ((-1,),)`` -> ``ir.IndexScan`` (enabling 3-stage parallel chunk scan)
-    * otherwise -> ``ir.IndexWavefront`` (negating causal offsets to positive predecessor step vectors).
+    * N-D scalar-returning with non-negative normal -> ``ir.IndexWavefront`` (negating causal offsets)
+    * tensor-returning or negative-normal ``SSARecur`` -> hyperplane sweep storing into output buffers.
     """
     shape = tuple(self._lower_expr(d) for d in s.shape)
 
@@ -913,51 +1127,106 @@ class _Bufferizer:
 
       if s.scan_fold is not None:
         fold = self._lower_fold(s.scan_fold)
-        if s.results[0].is_tensor:
-          buf = self._alloc_buf_var(s.results[0])
-          out.append(ir.Alloc(buf, n_expr, zero=False))
-          scope.owned.append(buf)
-          self.tensor_bindings[s.results[0].uid] = _BufferBinding(buf, ops.ZERO, (n_expr,), (ops.ONE,), writable=True)
-          emit: list[ir.Stmt] = [ir.Store(buf, idx_v, _cast_if_needed(fold.result, buf.type.elt))]
+        fold_res_vars = [fold.result, *(c.result for c in fold.carries)]
+        if any(r.is_tensor for r in s.results):
+          emit: list[ir.Stmt] = []
+          for r, rv in zip(s.results, fold_res_vars):
+            if r.is_tensor:
+              buf = self._alloc_buf_var(r)
+              out.append(ir.Alloc(buf, n_expr, zero=False))
+              scope.owned.append(buf)
+              self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, (n_expr,), (ops.ONE,), writable=True)
+              emit.append(ir.Store(buf, idx_v, _cast_if_needed(rv, buf.type.elt)))
+            else:
+              self.scalar_vars[r.uid] = rv
         else:
           emit = self._lower_block(s.scan_emit, sc_scope, top_level=False)
-          self.scalar_vars[s.results[0].uid] = fold.result
+          for r, rv in zip(s.results, fold_res_vars):
+            self.scalar_vars[r.uid] = rv
         out.append(ir.IndexScan(n_expr, idx_v, body, fold, emit, sc_scope, parallel=s.parallel, loc=s.loc))
         return
 
-      # Direct 1D SSARecur without pre-built scan_fold: synthesize ir.Fold!
-      ft = s.fields[0]
-      a_var = s.predecessors[0][0] if s.predecessors else ir.Var("scan_a", ft)
-      b_var = ir.Var("scan_b", ft)
-      res_var = ir.Var("scan_run", ft)
-      init_expr = self._lower_expr(s.init_regions[0].values[0]) if s.init_regions else None
-      nv_expr = self._lower_expr(s.next_vals[0]) if s.next_vals else b_var
-      # Move step_body into fold.combine so `a_var` (predecessor) is in scope!
+      # Direct 1D SSARecur without pre-built scan_fold: synthesize ir.Fold (+ ir.Carry for multi-field)!
+      k_fields = len(s.fields)
+      ft0 = s.fields[0]
+      a_var0 = s.predecessors[0][0] if s.predecessors else ir.Var("scan_a0", ft0)
+      b_var0 = ir.Var("scan_b0", ft0)
+      res_var0 = ir.Var("scan_run0", ft0)
+      init_expr0 = self._lower_expr(s.init_regions[0].values[0]) if s.init_regions else None
+      nv_expr0 = self._lower_expr(s.next_vals[0]) if s.next_vals else b_var0
+      carries: list[ir.Carry] = []
+      res_vars: list[ir.Var] = [res_var0]
+      for f_idx in range(1, k_fields):
+        ftf = s.fields[f_idx]
+        af = s.predecessors[0][f_idx] if s.predecessors else ir.Var(f"scan_a{f_idx}", ftf)
+        bf = ir.Var(f"scan_b{f_idx}", ftf)
+        rf = ir.Var(f"scan_run{f_idx}", ftf)
+        init_f = self._lower_expr(s.init_regions[0].values[f_idx]) if s.init_regions else None
+        nv_f = self._lower_expr(s.next_vals[f_idx]) if f_idx < len(s.next_vals) else bf
+        carries.append(
+          ir.Carry(
+            result=rf,
+            value=ir.Const(0, ftf),
+            a=af,
+            b=bf,
+            combined=_cast_if_needed(nv_f, ftf),
+            init=init_f,
+          )
+        )
+        res_vars.append(rf)
+      # Move step_body into fold.combine so all predecessor vars are in scope!
       fold = ir.Fold(
-        result=res_var,
-        value=ir.Const(0, ft),
-        a=a_var,
-        b=b_var,
+        result=res_var0,
+        value=ir.Const(0, ft0),
+        a=a_var0,
+        b=b_var0,
         combine=body,
-        combined=_cast_if_needed(nv_expr, ft),
-        init=init_expr,
+        combined=_cast_if_needed(nv_expr0, ft0),
+        init=init_expr0,
         op=None,
+        carries=carries,
       )
-      if s.results[0].is_tensor:
-        buf = self._alloc_buf_var(s.results[0])
-        out.append(ir.Alloc(buf, n_expr, zero=False))
-        scope.owned.append(buf)
-        self.tensor_bindings[s.results[0].uid] = _BufferBinding(buf, ops.ZERO, (n_expr,), (ops.ONE,), writable=True)
-        emit = [ir.Store(buf, idx_v, _cast_if_needed(res_var, buf.type.elt))]
-      else:
-        self.scalar_vars[s.results[0].uid] = res_var
-        emit = []
+      emit = []
+      scalar_out_bufs: list[tuple[SSAVal, ir.Var, ir.Expr]] = []
+      for f_idx, (r, rv) in enumerate(zip(s.results, res_vars)):
+        if r.is_tensor:
+          buf = self._alloc_buf_var(r)
+          out.append(ir.Alloc(buf, n_expr, zero=False))
+          scope.owned.append(buf)
+          self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, (n_expr,), (ops.ONE,), writable=True)
+          emit.append(ir.Store(buf, idx_v, _cast_if_needed(rv, buf.type.elt)))
+        else:
+          # IndexScan only binds fold.result inside emit; stash final scalar via 1-element cell
+          cell = ir.Var(f"{r.name}_last", BufType(r.dtype))
+          out.append(ir.Alloc(cell, ops.ONE, zero=False))
+          scope.owned.append(cell)
+          init_e = (
+            self._lower_expr(s.initial[f_idx])
+            if f_idx < len(s.initial)
+            else (self._lower_expr(s.init_regions[0].values[f_idx]) if s.init_regions else ir.Const(0, r.dtype))
+          )
+          out.append(ir.Store(cell, ops.ZERO, _cast_if_needed(init_e, r.dtype)))
+          emit.append(ir.Store(cell, ops.ZERO, _cast_if_needed(rv, r.dtype)))
+          scalar_out_bufs.append((r, cell, init_e))
       out.append(ir.IndexScan(n_expr, idx_v, [], fold, emit, sc_scope, parallel=s.parallel, loc=s.loc))
+      for r, cell, _ in scalar_out_bufs:
+        sv = self._scalar_var(r)
+        out.append(ir.Assign(sv, ir.Load(cell, ops.ZERO)))
       return
 
-    # N-D causal recurrence -> IndexWavefront (negate negative causal offsets back to positive step vectors!)
-    pos_offsets = tuple(tuple(-d for d in delta) for delta in s.offsets)
+    # Tensor-returning, negative-normal, 1D non-standard, or non-legacy banded SSARecur -> hyperplane sweep
     normal = s.normal if s.normal is not None else tuple(1 for _ in shape)
+    if (
+      len(shape) < 2
+      or any(r.is_tensor for r in s.results)
+      or any(w < 0 for w in normal)
+      or (s.band is not None and not s.legacy_edges)
+    ):
+      self._lower_recur_hyperplane(s, shape, scope, out)
+      return
+
+    # N-D scalar causal recurrence -> IndexWavefront (negate negative causal offsets back to positive step vectors!)
+    pos_offsets = tuple(tuple(-d for d in delta) for delta in s.offsets)
     wf_scope = ir.Scope("wavefront", parent=scope)
     boundaries = tuple(tuple(self._lower_expr(e) for e in reg.values) for reg in s.init_regions)
     initial = tuple(self._lower_expr(e) for e in s.initial) if s.initial else (boundaries[0] if boundaries else ())

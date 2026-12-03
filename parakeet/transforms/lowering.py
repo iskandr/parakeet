@@ -433,8 +433,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
       lp = lp.sub(final.body)
     c = Var("c", I)
     if seeded:
-      for f, acc in zip(folds, accs):
+      for f, acc, pas in zip(folds, accs, p_accs):
         lp.emit(Assign(acc, cast(f.init, acc.type)))
+        for cy, pa in zip(f.carries, pas):
+          if cy.init is not None:
+            lp.emit(Assign(pa, cast(cy.init, pa.type)))
       lp.emit(ForRange(c, ZERO, nchunks, ONE, combine_partials(c), Scope("loop")))
     else:
       check_not_empty()
@@ -449,8 +452,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None)
       for pbuf in pbufs:
         lp.emit(ir.Release(pbuf))
   elif seeded:
-    for f, acc in zip(folds, accs):
+    for f, acc, pas in zip(folds, accs, p_accs):
       lp.emit(Assign(acc, cast(f.init, acc.type)))
+      for cy, pa in zip(f.carries, pas):
+        if cy.init is not None:
+          lp.emit(Assign(pa, cast(cy.init, pa.type)))
     lp.nest(shape, s.index, steps(lp, accs, p_accs), s.scope, hint(s, accs))
   else:
     check_not_empty()
