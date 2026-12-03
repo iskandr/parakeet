@@ -1474,6 +1474,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1441" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.44.1
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1440" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3107,6 +3118,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1441" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.44.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1440" class="md-nav__link">
@@ -4770,6 +4792,13 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1441">1.44.1<a class="headerlink" href="#1441" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>CUDA memory-budget cache safety &amp; GPU error-path heap safety (#295):</strong></li>
+<li>Restores the <code>not report.unknown_allocs</code> guard before caching <code>spec._auto_peak_cache</code> in <code>parakeet/transforms/memory_budget.py</code> so dynamic-size allocations (e.g. <code>np.arange(x[0])</code>) never cache a small static footprint.</li>
+<li>Scopes the 50 ms <code>query_cuda_mem_info_fast</code> cache in <code>parakeet/backends/cuda.py</code> / <code>parakeet/backends/cuda_rt.py</code> (<code>parakeet_cu_current_ctx</code>) to the active CUDA context, always falling back to live <code>cuMemGetInfo</code> on context switches or unknown context identity.</li>
+<li>Propagates pending GPU sync/flush errors cleanly back to host <code>rt-&gt;err_code</code> (<code>parakeet/backends/device.py</code>, <code>parakeet/backends/runtime_c.py</code>) so failed pre-pass kernels immediately abort subsequent allocations and launches, and publishes content-addressed <code>.dylib</code>/<code>.so</code> cache files atomically via <code>os.link</code> (<code>parakeet/backends/toolchain.py</code>, <code>parakeet/backends/cuda.py</code>).</li>
+</ul>
 <h2 id="1440">1.44.0<a class="headerlink" href="#1440" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Automatic live-VRAM CUDA memory budgeting (<code>memory_budget="auto"</code>) &amp; docs cleanup (#282):</strong> Enables <code>config.memory_budget = "auto"</code> by default on CUDA, querying live <code>cuMemGetInfo</code> (<code>parakeet_cu_mem_info</code>) and targeting 80% of free VRAM while keeping hot arenas and CUDA Graphs untouched whenever a workload fits. Tightens <code>unknown_allocs</code> enforcement and <code>FootprintReport.additional_peak_bytes</code> (excluding already-resident <code>DeviceArray</code> inputs), and reorganizes documentation with core Parakeet first and partial library adapters clearly separated.</li>
