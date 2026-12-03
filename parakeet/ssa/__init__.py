@@ -1,7 +1,8 @@
-"""Parakeet 5-Op Value-Level SSA IR, Verifier, Lifter, Simplifier, and Late Bufferizer (Wave 6A, `#253`)."""
+"""Parakeet 5-Op Value-Level SSA IR, Verifier, Lifter, Simplifier, Autodiff, and Late Bufferizer (Wave 6, `#253` + `#133`)."""
 
 from __future__ import annotations
 
+from .autodiff import make_online_lse_fold, select_rematerializable_maps, ssa_hvp, ssa_jvp, ssa_vjp
 from .bufferize import bufferize_ssa_to_ir
 from .ir import (
   CORE_SSA_OPS,
@@ -87,11 +88,16 @@ __all__ = [
   "fmt_ssa_expr",
   "fmt_ssa_function",
   "lift_ir_to_ssa",
+  "make_online_lse_fold",
+  "select_rematerializable_maps",
   "ssa_algebraic_simplify",
   "ssa_expr_children",
+  "ssa_hvp",
+  "ssa_jvp",
   "ssa_stmt_defs",
   "ssa_stmt_reads",
   "ssa_sub_blocks",
+  "ssa_vjp",
   "subst_ssa_expr",
   "verify_ssa",
   "walk_ssa_expr",
