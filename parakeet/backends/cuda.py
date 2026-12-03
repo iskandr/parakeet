@@ -1413,7 +1413,17 @@ class SimulatorDriver:
           "a generated CUDA kernel is not valid C++ (a Parakeet bug - please report it).\n"
           f"  source kept at: {kept}\n" + "\n".join(proc.stderr.splitlines()[:30])
         )
-      os.replace(tmp, out)
+      try:
+        os.link(tmp, out)
+      except FileExistsError:
+        pass
+      except OSError:
+        if not out.exists():
+          try:
+            os.replace(tmp, out)
+          except OSError:
+            if not out.exists():
+              raise
     return out
 
   def to_device(self, host: np.ndarray):
@@ -2266,8 +2276,66 @@ def cuda_allocator_stats() -> dict[str, int]:
 
 _cuda_mem_info_override = None
 _cached_total_vram: int | None = None
-_cached_free_vram: int = 0
-_cached_mem_info_ts: float = 0.0
+_cached_mem_info_by_ctx: dict[tuple[str, int], tuple[int, int, float]] = {}
+
+
+def _cupy_context_key(cp) -> tuple[str, int] | None:
+  try:
+    drv = getattr(cp.cuda, "driver", None)
+    ctx_fn = getattr(drv, "ctxGetCurrent", None) if drv is not None else None
+    if ctx_fn is not None:
+      ctx = int(ctx_fn())
+      if ctx:
+        return ("cupy_ctx", ctx)
+  except Exception:  # noqa: BLE001
+    pass
+  try:
+    rt = getattr(cp.cuda, "runtime", None)
+    get_dev = getattr(rt, "getDevice", None) if rt is not None else None
+    if get_dev is not None:
+      return ("cupy_dev", int(get_dev()))
+  except Exception:  # noqa: BLE001
+    pass
+  return None
+
+
+def _current_cuda_context_key() -> tuple[str, int] | None:
+  """Return a key scoped to the active CUDA context/device, or None if unavailable."""
+  dev = CudaDevice._instance
+  if dev is not None:
+    if dev.simulated:
+      return None
+    if dev._native is not None:
+      ctx_fn = getattr(dev._native, "current_context_key", None)
+      if ctx_fn is not None:
+        try:
+          key = ctx_fn()
+          if key is not None:
+            return key
+        except Exception:  # noqa: BLE001
+          pass
+    cp = getattr(dev.driver, "cp", None)
+    if cp is not None:
+      return _cupy_context_key(cp)
+    return None
+  if os.environ.get("PARAKEET_CUDA_SIMULATE", "").strip().lower() in ("1", "true", "yes", "on"):
+    return None
+  try:
+    import cupy as cp  # type: ignore[import-not-found]
+
+    return _cupy_context_key(cp)
+  except Exception:  # noqa: BLE001
+    return None
+
+
+def _store_cached_mem_info(free_b: int, total_b: int) -> None:
+  global _cached_total_vram
+  _cached_total_vram = int(total_b)
+  ctx_key = _current_cuda_context_key()
+  if ctx_key is not None:
+    if len(_cached_mem_info_by_ctx) >= 32 and ctx_key not in _cached_mem_info_by_ctx:
+      _cached_mem_info_by_ctx.clear()
+    _cached_mem_info_by_ctx[ctx_key] = (int(free_b), int(total_b), time.monotonic())
 
 
 def override_cuda_mem_info(fn):
@@ -2276,27 +2344,25 @@ def override_cuda_mem_info(fn):
 
   @contextlib.contextmanager
   def _ctx():
-    global _cuda_mem_info_override, _cached_total_vram, _cached_free_vram, _cached_mem_info_ts
-    prev = (_cuda_mem_info_override, _cached_total_vram, _cached_free_vram, _cached_mem_info_ts)
+    global _cuda_mem_info_override, _cached_total_vram, _cached_mem_info_by_ctx
+    prev = (_cuda_mem_info_override, _cached_total_vram, dict(_cached_mem_info_by_ctx))
     _cuda_mem_info_override = fn
     _cached_total_vram = None
-    _cached_free_vram = 0
-    _cached_mem_info_ts = 0.0
+    _cached_mem_info_by_ctx = {}
     try:
       yield
     finally:
-      _cuda_mem_info_override, _cached_total_vram, _cached_free_vram, _cached_mem_info_ts = prev
+      _cuda_mem_info_override, _cached_total_vram, _cached_mem_info_by_ctx = prev
 
   return _ctx()
 
 
 def query_cuda_mem_info() -> tuple[int, int] | None:
   """Return live ``(free_bytes, total_bytes)`` for the active CUDA device, or None."""
-  global _cached_total_vram, _cached_free_vram, _cached_mem_info_ts
+  global _cached_total_vram
   if _cuda_mem_info_override is not None:
     res = _cuda_mem_info_override()
     if res is not None:
-      _cached_free_vram = int(res[0])
       _cached_total_vram = int(res[1])
     return res
   dev = CudaDevice._instance
@@ -2306,18 +2372,14 @@ def query_cuda_mem_info() -> tuple[int, int] | None:
     if dev._native is not None:
       info = dev._native.mem_info()
       if info is not None:
-        _cached_free_vram = int(info[0])
-        _cached_total_vram = int(info[1])
-        _cached_mem_info_ts = time.monotonic()
+        _store_cached_mem_info(int(info[0]), int(info[1]))
         return info
     cp = getattr(dev.driver, "cp", None)
     if cp is not None:
       try:
         free_b, total_b = cp.cuda.runtime.memGetInfo()
         if total_b > 0:
-          _cached_free_vram = int(free_b)
-          _cached_total_vram = int(total_b)
-          _cached_mem_info_ts = time.monotonic()
+          _store_cached_mem_info(int(free_b), int(total_b))
           return int(free_b), int(total_b)
       except Exception:  # noqa: BLE001
         pass
@@ -2331,9 +2393,7 @@ def query_cuda_mem_info() -> tuple[int, int] | None:
 
     free_b, total_b = cp.cuda.runtime.memGetInfo()
     if total_b > 0:
-      _cached_free_vram = int(free_b)
-      _cached_total_vram = int(total_b)
-      _cached_mem_info_ts = time.monotonic()
+      _store_cached_mem_info(int(free_b), int(total_b))
       return int(free_b), int(total_b)
   except Exception:  # noqa: BLE001
     pass
@@ -2342,20 +2402,22 @@ def query_cuda_mem_info() -> tuple[int, int] | None:
 
 def query_cuda_mem_info_fast(required_bytes: int | None = None, *, ttl_s: float = 0.05) -> tuple[int, int] | None:
   """Return ``(free_bytes, total_bytes)``, reusing a recent ``cuMemGetInfo``
-  reading (within ``ttl_s``) when ``required_bytes`` has >= 4x headroom below
-  recent free VRAM so sub-millisecond warm CUDA calls avoid a ~250 us ioctl.
+  reading for the active CUDA context (within ``ttl_s``) when ``required_bytes``
+  has >= 4x headroom below recent free VRAM so sub-millisecond warm CUDA calls
+  avoid a ~250 us ioctl.
 
   Always queries live ``cuMemGetInfo`` on large calls (>25% of free VRAM), after
-  ``ttl_s``, on cold calls, or whenever ``override_cuda_mem_info`` is active.
+  ``ttl_s``, on cold calls, when the active CUDA context changes or cannot be
+  identified, or whenever ``override_cuda_mem_info`` is active.
   """
-  if (
-    _cuda_mem_info_override is None
-    and _cached_total_vram
-    and required_bytes is not None
-    and required_bytes <= (_cached_free_vram >> 2)
-    and (time.monotonic() - _cached_mem_info_ts) < ttl_s
-  ):
-    return _cached_free_vram, _cached_total_vram
+  if _cuda_mem_info_override is None and required_bytes is not None:
+    ctx_key = _current_cuda_context_key()
+    if ctx_key is not None:
+      entry = _cached_mem_info_by_ctx.get(ctx_key)
+      if entry is not None:
+        free_b, total_b, ts = entry
+        if total_b > 0 and required_bytes <= (free_b >> 2) and (time.monotonic() - ts) < ttl_s:
+          return free_b, total_b
   return query_cuda_mem_info()
 
 
@@ -2364,6 +2426,11 @@ def cached_cuda_total_vram() -> int | None:
   if _cuda_mem_info_override is not None:
     res = _cuda_mem_info_override()
     return None if res is None else int(res[1])
+  ctx_key = _current_cuda_context_key()
+  if ctx_key is not None:
+    entry = _cached_mem_info_by_ctx.get(ctx_key)
+    if entry is not None:
+      return entry[1]
   return _cached_total_vram
 
 

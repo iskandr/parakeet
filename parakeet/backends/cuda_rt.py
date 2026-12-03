@@ -2953,6 +2953,13 @@ PK_EXPORT int32_t parakeet_cu_mem_info(uint64_t* free_out, uint64_t* total_out) 
   return 1;
 }
 
+PK_EXPORT uint64_t parakeet_cu_current_ctx(void) {
+  if (!g_drv.ready || !g_drv.ctx_get_current) return 0;
+  CUcontext ctx = NULL;
+  if (g_drv.ctx_get_current(&ctx) != 0) return 0;
+  return (uint64_t)(uintptr_t)ctx;
+}
+
 /* ---- Two-stream H2D / Compute / D2H overlap primitives ------------------ */
 
 PK_EXPORT void parakeet_cu_set_compute_stream(void* stream) {
@@ -3292,6 +3299,8 @@ class NativeCudaRuntime:
     lib.pk_cu_set_func_max_smem.argtypes = [ctypes.c_void_p, ctypes.c_int32]
     lib.parakeet_cu_mem_info.restype = ctypes.c_int32
     lib.parakeet_cu_mem_info.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+    lib.parakeet_cu_current_ctx.restype = ctypes.c_uint64
+    lib.parakeet_cu_current_ctx.argtypes = []
     lib.parakeet_cu_set_compute_stream.restype = None
     lib.parakeet_cu_set_compute_stream.argtypes = [ctypes.c_void_p]
     lib.parakeet_cu_get_compute_stream.restype = ctypes.c_void_p
@@ -3463,6 +3472,14 @@ class NativeCudaRuntime:
     if self.lib.parakeet_cu_mem_info(ctypes.byref(free_b), ctypes.byref(total_b)) != 1:
       return None
     return int(free_b.value), int(total_b.value)
+
+  def current_context_key(self) -> tuple[str, int] | None:
+    """Return an opaque key identifying the calling thread's active ``CUcontext``."""
+    fn = getattr(self.lib, "parakeet_cu_current_ctx", None)
+    if fn is None:
+      return None
+    ctx = int(fn())
+    return ("native", ctx) if ctx else None
 
   def pool_stats(self) -> dict[str, int]:
     """Return lightweight byte counters for the current host thread's native CUDA pool."""

@@ -225,11 +225,18 @@ def compile_shared(
           stderr,
         )
       try:
-        os.replace(tmp_out, out)
+        os.link(tmp_out, out)
+      except FileExistsError:
+        # Another process already published this content-addressed module; keep its
+        # immutable inode intact (important on macOS arm64 dyld/AMFI).
+        pass
       except OSError:
-        # another process installed (and on Windows, loaded) the same module first
         if not out.exists():
-          raise
+          try:
+            os.replace(tmp_out, out)
+          except OSError:
+            if not out.exists():
+              raise
   return out
 
 

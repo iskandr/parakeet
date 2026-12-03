@@ -581,3 +581,80 @@ def test_auto_mode_warm_cache_skips_re_estimation_for_containers_and_backend_kwa
     # Passing _backend= as sole kwarg still enters the warm MRU path cleanly
     np.testing.assert_allclose(_scale(x, _backend="c"), x * np.float32(2.0))
     np.testing.assert_allclose(_scale(x, _backend="c"), x * np.float32(2.0))
+
+
+def test_unknown_alloc_is_never_cached_in_auto_peak_cache(monkeypatch):
+  """Dynamic/unknown-size allocations (e.g. ``np.arange(x[0])``) must never write
+  into ``spec._auto_peak_cache`` so warm calls cannot bypass live checks via a tiny
+  static estimate."""
+  est_calls = [0]
+  orig_est = mb.estimate_peak_footprint
+
+  def _counting_est(*args, **kwargs):
+    est_calls[0] += 1
+    return orig_est(*args, **kwargs)
+
+  monkeypatch.setattr(mb, "estimate_peak_footprint", _counting_est)
+
+  @par.jit
+  def _dyn_arange(x):
+    return np.arange(x[0])
+
+  x_small = np.array([1], dtype=np.int64)
+  with override_cuda_mem_info(lambda: (65536, 1048576)):
+    out1 = mb.run_with_vram_budget(_dyn_arange, (x_small,), "c", auto_mode=True)
+    np.testing.assert_array_equal(out1, np.arange(1, dtype=np.int64))
+    spec = _dyn_arange.specializations[0]
+    assert not getattr(spec, "_auto_peak_cache", None)
+    assert est_calls[0] == 1
+    # Warm call with same shape must re-run estimation rather than trusting a cached 8-byte peak
+    out2 = mb.run_with_vram_budget(_dyn_arange, (x_small,), "c", auto_mode=True)
+    np.testing.assert_array_equal(out2, np.arange(1, dtype=np.int64))
+    assert est_calls[0] == 2
+    assert not getattr(spec, "_auto_peak_cache", None)
+
+
+def test_query_cuda_mem_info_fast_scopes_cache_to_active_cuda_context(monkeypatch):
+  """The 50 ms ``query_cuda_mem_info_fast`` cache must be scoped to the active CUDA
+  context so switching contexts never reuses another context's free-VRAM reading."""
+  from types import SimpleNamespace
+
+  from parakeet.backends import cuda as cuda_mod
+
+  gib = 1024**3
+  state = {"ctx": ("native", 0x1001), "free": 16 * gib, "total": 16 * gib, "calls": 0}
+
+  class _FakeNative:
+    def current_context_key(self):
+      return state["ctx"]
+
+    def mem_info(self):
+      state["calls"] += 1
+      return (state["free"], state["total"])
+
+  fake_dev = SimpleNamespace(simulated=False, _native=_FakeNative(), driver=SimpleNamespace(cp=None))
+  monkeypatch.setattr(cuda_mod.CudaDevice, "_instance", fake_dev)
+  monkeypatch.setattr(cuda_mod, "_cuda_mem_info_override", None)
+  monkeypatch.setattr(cuda_mod, "_cached_total_vram", None)
+  monkeypatch.setattr(cuda_mod, "_cached_mem_info_by_ctx", {})
+
+  # Cold query on context A (16 GiB free)
+  assert cuda_mod.query_cuda_mem_info_fast(2 * gib) == (16 * gib, 16 * gib)
+  assert state["calls"] == 1
+  # Warm query on same context A with >= 4x headroom reuses cache
+  assert cuda_mod.query_cuda_mem_info_fast(2 * gib) == (16 * gib, 16 * gib)
+  assert state["calls"] == 1
+
+  # Switch to context B (1 GiB free): 2 GiB request must NOT reuse context A's 16 GiB reading
+  state["ctx"] = ("native", 0x2002)
+  state["free"] = 1 * gib
+  assert cuda_mod.query_cuda_mem_info_fast(2 * gib) == (1 * gib, 16 * gib)
+  assert state["calls"] == 2
+
+  # If context identity cannot be determined, always fall back to live query
+  state["ctx"] = None
+  state["free"] = 8 * gib
+  assert cuda_mod.query_cuda_mem_info_fast(1024) == (8 * gib, 16 * gib)
+  assert state["calls"] == 3
+  assert cuda_mod.query_cuda_mem_info_fast(1024) == (8 * gib, 16 * gib)
+  assert state["calls"] == 4

@@ -5408,7 +5408,8 @@ def run_with_vram_budget(
   elif auto_mode:
     needed_bytes = report.additional_peak_bytes
     if needed_bytes <= budget:
-      _record_auto_peak(spec, tuple(leaves), needed_bytes)
+      if not report.unknown_allocs:
+        _record_auto_peak(spec, tuple(leaves), needed_bytes)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
@@ -5420,7 +5421,8 @@ def run_with_vram_budget(
     if live2 is not None:
       budget, free_vram, total_vram = live2
       if needed_bytes <= budget:
-        _record_auto_peak(spec, tuple(leaves), needed_bytes)
+        if not report.unknown_allocs:
+          _record_auto_peak(spec, tuple(leaves), needed_bytes)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
