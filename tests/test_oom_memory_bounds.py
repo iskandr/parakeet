@@ -190,6 +190,12 @@ def _weighted_lse_plus_reg(h, w, b):
   return lse + np.sum(h * h, axis=-1)
 
 
+def _standalone_weighted_lse(h, w, b):
+  scores = h @ w.T
+  m = np.max(scores, axis=-1, keepdims=True)
+  return m[:, 0] + np.log(np.sum(b * np.exp(scores - m), axis=-1))
+
+
 def _pairwise_lse(x, y):
   d2 = np.sum((x[:, None, :] - y[None, :, :]) ** 2, axis=-1)
   s = -d2
@@ -398,6 +404,29 @@ def test_numerical_parity_weighted_lse_mixed_consumer_no_spurious_overflow():
       np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("ncols", [3, 65, 129])
+def test_numerical_parity_standalone_weighted_lse_no_spurious_overflow(ncols):
+  """Standalone pure row-wise weighted LSE with unrestricted runtime weights must
+  NOT spuriously overflow under default fast_math=False (#269)."""
+  h = np.ones((2, 1), dtype=np.float64)
+  w = np.zeros((ncols, 1), dtype=np.float64)
+  w[-1, 0] = 2.0
+  b = np.zeros((ncols,), dtype=np.float64)
+  b[0] = 1e308
+  b[1] = 1e308
+  b[-1] = 1.0
+
+  ref = _standalone_weighted_lse(h, w, b)
+  assert np.all(np.isfinite(ref))
+
+  j_fn = par.jit(_standalone_weighted_lse)
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, blas=False, fast_math=False, verify=True):
+      got = j_fn(h, w, b)
+      assert np.all(np.isfinite(got))
+      np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+
+
 def test_numerical_parity_softmax_2d_edge_cases():
   rng = np.random.default_rng(101)
   x = rng.normal(size=(32, 64)).astype(np.float32) * np.float32(5.0)
@@ -419,9 +448,9 @@ def test_numerical_parity_softmax_2d_edge_cases():
 
 def test_numerical_parity_alibi_mixed_vjp_and_pairwise_lse_vjp():
   rng = np.random.default_rng(102)
-  eps = 1e-4
+  eps = 1e-6
 
-  # ALiBi mixed float32/float64 VJP
+  # ALiBi mixed float32/float64 VJP (compare float32 VJP against exact float64 central finite diffs)
   q = rng.normal(size=(2, 2, 10, 8)).astype(np.float32) * np.float32(0.3)
   k = rng.normal(size=(2, 2, 10, 8)).astype(np.float32) * np.float32(0.3)
   v = rng.normal(size=(2, 2, 10, 8)).astype(np.float32) * np.float32(0.3)
@@ -430,31 +459,52 @@ def test_numerical_parity_alibi_mixed_vjp_and_pairwise_lse_vjp():
   with par.options(verify=True):
     val_a, (dq, dk, dv) = par.value_and_grad(_alibi_attn_mixed_loss, argnum=(0, 1, 2))(q, k, v, slopes)
   np.testing.assert_allclose(val_a, _alibi_attn_mixed_loss(q, k, v, slopes), rtol=1e-5, atol=1e-5)
-  for pos, arr, grad_arr in [(0, q, dq), (1, k, dk), (2, v, dv)]:
+
+  q64, k64, v64, sl64 = (
+    q.astype(np.float64),
+    k.astype(np.float64),
+    v.astype(np.float64),
+    slopes.astype(np.float64),
+  )
+
+  def _alibi_mixed_f64(qq, kk, vv, sl):
+    scale = float(np.float32(1.0 / np.sqrt(64.0)))
+    s = (qq @ kk.transpose((0, 1, 3, 2))) * scale
+    i = np.arange(qq.shape[2])[:, None]
+    j = np.arange(kk.shape[2])[None, :]
+    bias = sl[:, None, None] * (j - i)
+    s = np.where(j <= i, s + bias, float(np.float32(-1e9)))
+    m = np.max(s, axis=-1, keepdims=True)
+    e = np.exp(s - m)
+    return float(np.sum((e / np.sum(e, axis=-1, keepdims=True)) @ vv))
+
+  for pos, arr64, grad_arr in [(0, q64, dq), (1, k64, dk), (2, v64, dv)]:
     for idx in [(0, 0, 2, 1), (1, 1, 6, 4), (0, 1, 0, 0)]:
-      ap, am = arr.copy(), arr.copy()
+      ap, am = arr64.copy(), arr64.copy()
       ap[idx] += eps
       am[idx] -= eps
-      args_p, args_m = [q, k, v, slopes], [q, k, v, slopes]
+      args_p, args_m = [q64, k64, v64, sl64], [q64, k64, v64, sl64]
       args_p[pos], args_m[pos] = ap, am
-      fd = (_alibi_attn_mixed_loss(*args_p) - _alibi_attn_mixed_loss(*args_m)) / (2 * eps)
-      np.testing.assert_allclose(grad_arr[idx], fd, rtol=2e-3, atol=2e-3)
+      fd = (_alibi_mixed_f64(*args_p) - _alibi_mixed_f64(*args_m)) / (2.0 * eps)
+      np.testing.assert_allclose(grad_arr[idx], fd, rtol=1e-4, atol=1e-4)
 
-  # Pairwise LSE VJP
+  # Pairwise LSE VJP (compare float32 VJP against exact float64 central finite diffs)
   xp = rng.normal(size=(16, 6)).astype(np.float32) * np.float32(0.5)
   yp = rng.normal(size=(12, 6)).astype(np.float32) * np.float32(0.5)
   with par.options(verify=True):
     val_p, (dx, dy) = par.value_and_grad(_pairwise_lse, argnum=(0, 1))(xp, yp)
   np.testing.assert_allclose(val_p, _pairwise_lse(xp, yp), rtol=1e-4, atol=1e-4)
-  for pos, arr, grad_arr in [(0, xp, dx), (1, yp, dy)]:
+
+  xp64, yp64 = xp.astype(np.float64), yp.astype(np.float64)
+  for pos, arr64, grad_arr in [(0, xp64, dx), (1, yp64, dy)]:
     for idx in [(0, 0), (5, 3), (11, 5)]:
-      ap, am = arr.copy(), arr.copy()
+      ap, am = arr64.copy(), arr64.copy()
       ap[idx] += eps
       am[idx] -= eps
-      args_p, args_m = [xp, yp], [xp, yp]
+      args_p, args_m = [xp64, yp64], [xp64, yp64]
       args_p[pos], args_m[pos] = ap, am
-      fd = (_pairwise_lse(*args_p) - _pairwise_lse(*args_m)) / (2 * eps)
-      np.testing.assert_allclose(grad_arr[idx], fd, rtol=2e-3, atol=2e-3)
+      fd = (float(_pairwise_lse(*args_p)) - float(_pairwise_lse(*args_m))) / (2.0 * eps)
+      np.testing.assert_allclose(grad_arr[idx], fd, rtol=1e-4, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------

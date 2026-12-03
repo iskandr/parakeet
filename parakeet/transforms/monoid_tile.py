@@ -3229,6 +3229,8 @@ def _match_single_map_lse(
   m_dim: Expr,
   n_dim: Expr,
   facts: IndexFacts,
+  *,
+  fast_math: bool = False,
 ) -> tuple[Var, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
   """Match a single vertically-fused ``IndexMap(*batch, M)`` doing:
   ``m = reduce_j(max, S[b.., i, j]); l = reduce_j(add, [w *] exp(S[b.., i, j] - m)); out[b.., i] = m + log(l)``."""
@@ -3302,9 +3304,19 @@ def _match_single_map_lse(
     w_expr = None
   elif isinstance(v2, Prim) and v2.op == "mul" and len(v2.args) == 2:
     a, b = v2.args
-    if _is_exp_sub_m(a) and is_pure_expr(b) and not _expr_uses_uids(b, {in_buf.uid}):
+    if (
+      _is_exp_sub_m(a)
+      and is_pure_expr(b)
+      and not _expr_uses_uids(b, {in_buf.uid})
+      and _is_weight_overflow_safe(b, fast_math)
+    ):
       w_expr = b
-    elif _is_exp_sub_m(b) and is_pure_expr(a) and not _expr_uses_uids(a, {in_buf.uid}):
+    elif (
+      _is_exp_sub_m(b)
+      and is_pure_expr(a)
+      and not _expr_uses_uids(a, {in_buf.uid})
+      and _is_weight_overflow_safe(a, fast_math)
+    ):
       w_expr = a
     else:
       return None
@@ -3340,6 +3352,7 @@ def _match_row_weighted_sum_exp_map(
   facts: IndexFacts,
   *,
   fused_sub_m: bool,
+  fast_math: bool = False,
 ) -> tuple[Var, Var | None, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
   """Match ``out[b.., i] = [m + log(] reduce_j(add, [w_expr *] exp(in_buf[b..,i,j] [- m_buf[b..,i]])) [)]``.
   Returns ``(out_buf, s_buf_or_None, weight_prefix_stmts, weight_expr_or_None, row_idx, j_var)`` or ``None``."""
@@ -3403,9 +3416,19 @@ def _match_row_weighted_sum_exp_map(
     weight_expr = None
   elif isinstance(fv, Prim) and fv.op == "mul" and len(fv.args) == 2:
     a, b = fv.args
-    if _is_exp_score(a) and is_pure_expr(b) and not _expr_uses_uids(b, {in_buf.uid}):
+    if (
+      _is_exp_score(a)
+      and is_pure_expr(b)
+      and not _expr_uses_uids(b, {in_buf.uid})
+      and _is_weight_overflow_safe(b, fast_math)
+    ):
       weight_expr = b
-    elif _is_exp_score(b) and is_pure_expr(a) and not _expr_uses_uids(a, {in_buf.uid}):
+    elif (
+      _is_exp_score(b)
+      and is_pure_expr(a)
+      and not _expr_uses_uids(a, {in_buf.uid})
+      and _is_weight_overflow_safe(a, fast_math)
+    ):
       weight_expr = a
     else:
       return None
@@ -4052,6 +4075,8 @@ def _try_fuse_general_chain(
   walk_facts: IndexFacts,
   binfo: BufferInfo,
   owner: Scope,
+  *,
+  fast_math: bool = False,
 ) -> tuple[list[Stmt], set[int], int, IndexFacts] | None:
   """Tier 2 generalized monoidal tiling for non-dot/non-sqdist score producers,
   arbitrary pointwise post-score transforms (softcap, bias, mask, sigmoid, L1,
@@ -4380,7 +4405,7 @@ def _try_fuse_general_chain(
     matched_here = False
     # 3-single: Vertically-fused 1-map LSE (max + sum([w *] exp(S - m)) + m + log(l))
     if m_buf_c is None and z_buf_c is None and s_buf_c is None and lse_buf_c is None:
-      sm1 = _match_single_map_lse(t, gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl)
+      sm1 = _match_single_map_lse(t, gsc.out_buf, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fast_math=fast_math)
       if sm1 is not None:
         lse_buf_c, w_prefix_c, w_expr_c, w_row_idx_c, w_j_var_c = sm1
         seen_any_lse = True
@@ -4433,11 +4458,11 @@ def _try_fuse_general_chain(
       else:
         if z_buf_c is not None:
           wm = _match_row_weighted_sum_exp_map(
-            t, z_buf_c, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fused_sub_m=False
+            t, z_buf_c, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fused_sub_m=False, fast_math=fast_math
           )
         elif m_buf_c is not None:
           wm = _match_row_weighted_sum_exp_map(
-            t, gsc.out_buf, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fused_sub_m=True
+            t, gsc.out_buf, m_buf_c, gsc.batch_shape, gsc.m_dim, gsc.n_dim, fl, fused_sub_m=True, fast_math=fast_math
           )
         else:
           wm = None
@@ -4554,6 +4579,8 @@ def _fuse_block(
   owner: Scope,
   target=None,
   cpu_blas: bool = False,
+  *,
+  fast_math: bool = False,
 ) -> tuple[list[Stmt], bool]:
   """Walk ``block`` looking for 2-level FlashAttention / pairwise-monoid and
   Cut Cross-Entropy / pairwise-LogSumExp chains."""
@@ -4564,7 +4591,7 @@ def _fuse_block(
       sub_facts.activate_nonempty(s.shape)
     sub_owner = s.scope if hasattr(s, "scope") and isinstance(s.scope, Scope) else owner
     for b in ir.sub_blocks(s):
-      b[:], c = _fuse_block(b, sub_facts, binfo, gone, sub_owner, target, cpu_blas=cpu_blas)
+      b[:], c = _fuse_block(b, sub_facts, binfo, gone, sub_owner, target, cpu_blas=cpu_blas, fast_math=fast_math)
       changed |= c
 
   # Collect top-level IndexMap positions and scan for chains
@@ -5096,7 +5123,7 @@ def _fuse_block(
                       continue
 
     # --- Tier 2: Generalized score-producer + streaming associative monoids ---
-    gen = _try_fuse_general_chain(block, k, walk_facts, binfo, owner)
+    gen = _try_fuse_general_chain(block, k, walk_facts, binfo, owner, fast_math=fast_math)
     if gen is not None:
       emitted_g, dead_g, next_k, next_facts = gen
       out.extend(emitted_g)
@@ -5776,7 +5803,9 @@ def _try_split_lse_from_consumer(
     if len(reds) == 1 and (
       _match_cce_out_map(consumer, score_buf, m_buf, batch_shape, m_dim, n_dim, elt, facts, fused_sub_m=True)
       is not None
-      or _match_row_weighted_sum_exp_map(consumer, score_buf, m_buf, batch_shape, m_dim, n_dim, facts, fused_sub_m=True)
+      or _match_row_weighted_sum_exp_map(
+        consumer, score_buf, m_buf, batch_shape, m_dim, n_dim, facts, fused_sub_m=True, fast_math=fast_math
+      )
       is not None
     ):
       return None
@@ -5886,7 +5915,7 @@ def _try_split_lse_from_consumer(
   # --- Form B: Both r_max and r_sum inside mixed consumer ---
   if len(reds) < 2:
     return None
-  if _match_single_map_lse(consumer, score_buf, batch_shape, m_dim, n_dim, facts) is not None:
+  if _match_single_map_lse(consumer, score_buf, batch_shape, m_dim, n_dim, facts, fast_math=fast_math) is not None:
     return None
 
   for pos1_i, r1_idx in enumerate(reds):
@@ -6137,7 +6166,9 @@ def fuse_monoidal_tiles(fn: ir.Function, options) -> None:
     gone: set[int] = set()
     binfo = BufferInfo.analyze(fn)
     facts = IndexFacts.from_function(fn)
-    fn.body[:], changed = _fuse_block(fn.body, facts, binfo, gone, fn.scope, target, cpu_blas=cpu_blas)
+    fn.body[:], changed = _fuse_block(
+      fn.body, facts, binfo, gone, fn.scope, target, cpu_blas=cpu_blas, fast_math=fast_math
+    )
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
     if not changed:
