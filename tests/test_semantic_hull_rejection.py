@@ -584,9 +584,12 @@ def dyn_alloc_parfor(x):
   out = np.empty(n, dtype=np.float32)
 
   def step(i):
-    tmp = np.zeros(i % 16 + 1, dtype=np.float32)
-    tmp[0] = x[i] + np.float32(1.0)
-    out[i] = tmp[0]
+    acc = np.float32(0.0)
+    for k in range(1, 3):
+      tmp = np.zeros(k, dtype=np.float32)
+      tmp[0] = x[i] + np.float32(1.0)
+      acc = tmp[0]
+    out[i] = acc
 
   par.parfor(step, n)
   return out
