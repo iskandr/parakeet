@@ -1944,3 +1944,94 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
   for bk in ("c", "multicore"):
     _, gx = _compile_ssa(vjp_mi, bk)(4, xm_v, np.ones(4))
     np.testing.assert_allclose(gx, [4.0, 3.0, 6.0, 3.0], rtol=1e-12, atol=1e-12)
+
+
+def test_ssa_bufferize_branch_local_view_phi_cow_liveness():
+  """Codex P1 #4: branch-local SliceViews merged through tensor SSAPhi must propagate
+  transitive view ancestry to _compute_liveness so subsequent SetItem on the base tensor
+  forces copy-on-write instead of clobbering the live phi-merged view."""
+  six = ir.Const(6, Int64)
+  vec_ty = TensorType(Float64, (six,))
+
+  # 1. Exact Codex regression:
+  #    x = [1, 2, 3, 4, 5, 6] (writable)
+  #    if flag > 0: v1 = SliceView(x, 0:6:1) else: v2 = SliceView(x, 0:6:1)
+  #    p = SSAPhi(v1, v2)
+  #    u = SetItem(x, 0, 99.0)
+  #    return p[0] + u[0]   (must be 1.0 + 99.0 == 100.0, NOT 198.0!)
+  flag = SSAVal("flag", Float64)
+  i = ir.Var("i", Int64)
+  x = SSAVal("x", vec_ty)
+  v1 = SSAVal("v1", vec_ty)
+  v2 = SSAVal("v2", vec_ty)
+  p = SSAVal("p", vec_ty)
+  u = SSAVal("u", vec_ty)
+  out = SSAVal("out", Float64)
+  fn = SSAFunction(
+    "phi_view_cow_liveness",
+    [flag],
+    [
+      SSAMap((six,), (i,), [], (x,), (ir.Cast(ops.iadd(i, ops.ONE), Float64),)),
+      SSAIf(
+        ops.cmp("gt", flag, ir.Const(0.0, Float64)),
+        then=[SliceView(v1, x, (ops.ZERO,), (six,), (ops.ONE,), view_of=x)],
+        orelse=[SliceView(v2, x, (ops.ZERO,), (six,), (ops.ONE,), view_of=x)],
+        phis=(SSAPhi(p, v1, v2),),
+      ),
+      SetItem(u, x, (ops.ZERO,), ir.Const(99.0, Float64)),
+      SSAConst(out, ops.prim("add", (TensorGet(p, (ops.ZERO,)), TensorGet(u, (ops.ZERO,))), Float64)),
+    ],
+    [out],
+  )
+  verify_ssa(fn)
+  ir_fn = verify_ir(bufferize_ssa_to_ir(fn))
+  assert ir_fn._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_fn._ssa_bufferize_stats["inplace_reuses"] == 0
+  for bk in ("c", "multicore"):
+    run = _compile_ssa(fn, bk)
+    np.testing.assert_allclose(run(1.0), 100.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(run(-1.0), 100.0, rtol=1e-12, atol=1e-12)
+
+  # 2. Two-level nested SSAIf with branch-local SliceViews merged through inner + outer SSAPhi:
+  f1 = SSAVal("f1", Float64)
+  f2 = SSAVal("f2", Float64)
+  i2 = ir.Var("i", Int64)
+  x2 = SSAVal("x", vec_ty)
+  va = SSAVal("va", vec_ty)
+  vb = SSAVal("vb", vec_ty)
+  vc = SSAVal("vc", vec_ty)
+  p_in = SSAVal("p_in", vec_ty)
+  p_out = SSAVal("p_out", vec_ty)
+  u2 = SSAVal("u", vec_ty)
+  out2 = SSAVal("out", Float64)
+  fn_nested = SSAFunction(
+    "nested_phi_view_cow_liveness",
+    [f1, f2],
+    [
+      SSAMap((six,), (i2,), [], (x2,), (ir.Cast(ops.iadd(i2, ops.ONE), Float64),)),
+      SSAIf(
+        ops.cmp("gt", f1, ir.Const(0.0, Float64)),
+        then=[
+          SSAIf(
+            ops.cmp("gt", f2, ir.Const(0.0, Float64)),
+            then=[SliceView(va, x2, (ops.ZERO,), (six,), (ops.ONE,), view_of=x2)],
+            orelse=[SliceView(vb, x2, (ops.ZERO,), (six,), (ops.ONE,), view_of=x2)],
+            phis=(SSAPhi(p_in, va, vb),),
+          )
+        ],
+        orelse=[SliceView(vc, x2, (ops.ZERO,), (six,), (ops.ONE,), view_of=x2)],
+        phis=(SSAPhi(p_out, p_in, vc),),
+      ),
+      SetItem(u2, x2, (ops.ZERO,), ir.Const(99.0, Float64)),
+      SSAConst(out2, ops.prim("add", (TensorGet(p_out, (ops.ZERO,)), TensorGet(u2, (ops.ZERO,))), Float64)),
+    ],
+    [out2],
+  )
+  verify_ssa(fn_nested)
+  ir_fn2 = verify_ir(bufferize_ssa_to_ir(fn_nested))
+  assert ir_fn2._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_fn2._ssa_bufferize_stats["inplace_reuses"] == 0
+  for bk in ("c", "multicore"):
+    run2 = _compile_ssa(fn_nested, bk)
+    for args in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0)):
+      np.testing.assert_allclose(run2(*args), 100.0, rtol=1e-12, atol=1e-12)

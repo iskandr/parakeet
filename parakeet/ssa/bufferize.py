@@ -165,25 +165,35 @@ class _BufferBinding:
 
 
 def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
-  """Map each ``SliceView`` (and tensor ``SSAPhi``) result uid to all ancestor ``SSAVal`` uids it aliases."""
+  """Map each ``SliceView`` (and tensor ``SSAPhi``) result uid to all transitive ancestor ``SSAVal`` uids it aliases."""
   ancestors: dict[int, set[int]] = {}
   for s in walk_ssa_stmts(fn.body):
     if isinstance(s, SliceView):
-      anc = {s.base.uid} | ancestors.get(s.base.uid, set())
+      anc = ancestors.setdefault(s.result.uid, set())
+      anc.add(s.base.uid)
       if s.view_of is not None:
         anc.add(s.view_of.uid)
-        anc |= ancestors.get(s.view_of.uid, set())
-      ancestors[s.result.uid] = anc
     elif isinstance(s, SSAIf):
       for p in s.phis:
         if isinstance(p.result.ty, TensorType):
-          anc = set()
+          anc = ancestors.setdefault(p.result.uid, set())
           for br in (p.then_val, p.else_val):
             if isinstance(br, SSAVal):
               anc.add(br.uid)
-              anc |= ancestors.get(br.uid, set())
-          if anc:
-            ancestors[p.result.uid] = anc
+  # Transitive closure (required because walk_ssa_stmts visits SSAIf before its arms)
+  changed = True
+  while changed:
+    changed = False
+    for uid, anc in ancestors.items():
+      extra: set[int] = set()
+      for a in anc:
+        parent_anc = ancestors.get(a)
+        if parent_anc:
+          extra.update(parent_anc)
+      extra.discard(uid)
+      if not extra.issubset(anc):
+        anc.update(extra)
+        changed = True
   return ancestors
 
 
