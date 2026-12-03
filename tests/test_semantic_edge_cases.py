@@ -743,6 +743,31 @@ def test_ieee_extreme_dynamic_range_and_overflow_safety(backend):
       assert np.isfinite(got32_w)
       _assert_ieee_equal(got32_w, ref32_w, rtol=1e-5)
 
+      # Finite-overflow mean & variance semantics: [1e308, -1e308], [1e308, 1e308], [-1e308, -1e308]
+      # Under default fast_math=False, 2-pass mean/var must match NumPy finite/infinite classification.
+      for arr in (
+        np.array([1e308, -1e308], dtype=np.float64),
+        np.array([1e308, 1e308], dtype=np.float64),
+        np.array([-1e308, -1e308], dtype=np.float64),
+        np.array([1e38, -1e38], dtype=np.float32),
+        np.array([1e38, 1e38], dtype=np.float32),
+      ):
+        g_mu, g_v = _f_shared_mean_var(arr)
+        r_mu, r_v = _f_shared_mean_var.fn(arr)
+        _assert_ieee_equal(g_mu, r_mu)
+        _assert_ieee_equal(g_v, r_v)
+        _assert_ieee_equal(_f_var(arr), np.var(arr))
+        gm2, gv2 = _f_mean_var(arr)
+        _assert_ieee_equal(gm2, np.mean(arr))
+        _assert_ieee_equal(gv2, np.var(arr))
+
+    # Even under fast_math=True (Welford fusion), [1e308, -1e308] must not overflow mb - ma to -inf
+    with par.options(backend=backend, fast_math=True, verify=True):
+      x_opp = np.array([1e308, -1e308], dtype=np.float64)
+      fm_mu, fm_v = _f_shared_mean_var(x_opp)
+      _assert_ieee_equal(fm_mu, np.float64(0.0))
+      _assert_ieee_equal(fm_v, np.float64(np.inf))
+
 
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -1430,6 +1455,37 @@ def test_pairwise_reductions_and_vjp_repeated_masked_and_batch1(backend):
     y_dup[131] = x_dup[2]
     d2_ref = np.sum((x_dup[:, None, :] - y_dup[None, :, :]) ** 2, axis=-1)
     np.testing.assert_array_equal(_pairwise_1nn_ties(x_dup, y_dup), np.argmin(d2_ref, axis=1))
+
+
+def _shift_invariant_attn_sq_loss(q, k, v):
+  s = q @ k.T
+  m = np.max(s, axis=-1, keepdims=True)
+  e = np.exp(s - m)
+  p = e / np.sum(e, axis=-1, keepdims=True)
+  o = p @ v
+  return np.sum(o * o)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_flash_attention_hvp_shift_invariance_float32(backend):
+  """Higher-order HVP (JVP-over-VJP) for FlashAttention must be shift-invariant for large float32 logits.
+
+  When all logits equal ``c = -1e9`` (or ``+1e9``), ``m + log(l)`` would absorb ``log(4)`` into ``m``'s
+  float32 ULP and produce unit weights (V-HVP = [4, 4, 4, 4]) instead of 1/4 (V-HVP = [1, 1, 1, 1]).
+  """
+  q = np.ones((2, 1), dtype=np.float32)
+  v = np.ones((4, 1), dtype=np.float32)
+  tq = np.zeros_like(q)
+  tk = np.zeros((4, 1), dtype=np.float32)
+  tv = np.ones_like(v)
+
+  with par.options(backend=backend, blas=False, fast_math=False, verify=True):
+    for c in (0.0, -1e9, 1e9):
+      k = np.full((4, 1), np.float32(c), dtype=np.float32)
+      hq, hk, hv = par.hvp(_shift_invariant_attn_sq_loss, (q, k, v), (tq, tk, tv))
+      np.testing.assert_allclose(hv, np.ones((4, 1), dtype=np.float32), rtol=1e-5, atol=1e-5, err_msg=f"c={c}")
+      np.testing.assert_allclose(hq, np.zeros_like(q), atol=1e-5, err_msg=f"c={c}")
+      np.testing.assert_allclose(hk, np.zeros_like(k), atol=1e-5, err_msg=f"c={c}")
 
 
 # ===========================================================================
