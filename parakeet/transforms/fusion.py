@@ -3197,11 +3197,13 @@ def _is_pure_row_stmt(t: ir.Stmt) -> bool:
   return False
 
 
-def _match_row_pipeline(s: IndexMap, facts: IndexFacts) -> tuple[tuple[Expr, ...], bool] | None:
+def _match_row_pipeline(
+  s: IndexMap, facts: IndexFacts, *, allow_serial: bool = False
+) -> tuple[tuple[Expr, ...], bool] | None:
   """If ``s`` is a non-contraction ``IndexMap(S)`` with 1+ sequential associative
   ``IndexReduce(K_shape)`` stages (1D or multi-axis, primitive or coupled ``Fold``+``Carry``)
   and an optional trailing ``IndexMap(K_shape)`` epilogue, return ``(K_shape, has_epilogue)``."""
-  if not isinstance(s, IndexMap) or not s.parallel or s.ordered or s.scope.owned:
+  if not isinstance(s, IndexMap) or (not allow_serial and not s.parallel) or s.ordered or s.scope.owned:
     return None
   if getattr(s, "monoidal", None) is not None:
     return None
@@ -3339,7 +3341,199 @@ def _commit_row_stores(
   return out
 
 
-def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone: set[int]) -> tuple[list, bool]:
+def _match_epilogue_row_pipeline(
+  s: IndexMap,
+  facts: IndexFacts,
+  binfo: BufferInfo,
+) -> tuple[tuple[Expr, ...], Expr | None, list[ir.Stmt], list[ir.Stmt], Var, tuple[Var, ...], Expr, IndexMap] | None:
+  """Match a row-pipeline ``IndexMap(S)`` (optionally wrapped in ``If(K > 0)``)
+  whose trailing epilogue ``IndexMap(K)`` writes a single local non-escaping
+  row-major buffer ``tmp_buf`` of shape ``(*S, *K)`` (e.g. softmax's
+  ``e = exp(x - max(x))``).
+
+  Returns ``(k_shape, guard_cond, stage_stmts, ep_pre, tmp_buf, ep_index, ep_val, ep_map)``."""
+  if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
+    return None
+  if getattr(s, "monoidal", None) is not None or not s.index:
+    return None
+  raw_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  if not raw_body:
+    return None
+  guard_cond: Expr | None = None
+  if len(raw_body) == 1 and isinstance(raw_body[0], ir.If) and not raw_body[0].orelse:
+    guard_cond = raw_body[0].cond
+    body = [t for t in raw_body[0].then if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  else:
+    body = raw_body
+  if len(body) < 2 or not isinstance(body[-1], IndexMap):
+    return None
+  ep = body[-1]
+  if ep.ordered or ep.scope.owned or not ep.shape or not ep.index:
+    return None
+  if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(ep.body)):
+    return None
+  stage_stmts = body[:-1]
+  red_pos = [i for i, t in enumerate(stage_stmts) if isinstance(t, IndexReduce)]
+  if not red_pos:
+    return None
+  lfacts = facts.fork()
+  for t in stage_stmts:
+    lfacts.record_stmt(t)
+  k_shape = ep.shape
+  if guard_cond is not None:
+    if not (
+      isinstance(guard_cond, ir.Prim)
+      and guard_cond.op == "gt"
+      and len(guard_cond.args) == 2
+      and isinstance(guard_cond.args[1], Const)
+      and guard_cond.args[1].value == 0
+      and lfacts.same_expr(guard_cond.args[0], ops.iprod(k_shape))
+    ):
+      return None
+  prev = 0
+  for idx_i, pos in enumerate(red_pos):
+    red = stage_stmts[pos]
+    assert isinstance(red, IndexReduce)
+    if red.scope.owned or red.where is not None or not red.shape or not red.folds:
+      return None
+    if not all(_fold_is_associative(f) for f in red.folds):
+      return None
+    if _looks_like_contraction(s, red):
+      return None
+    if not lfacts.same_shape(k_shape, red.shape):
+      return None
+    before = stage_stmts[prev:pos] if idx_i == 0 else []
+    nxt_p = red_pos[idx_i + 1] if idx_i + 1 < len(red_pos) else len(stage_stmts)
+    after = stage_stmts[pos + 1 : nxt_p]
+    prev = nxt_p
+    if not all(_is_pure_row_stmt(t) for t in (*before, *red.body)):
+      return None
+    if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(after)):
+      return None
+    if any(isinstance(t, (ir.Store, ir.IndexScatter)) for t in ir.walk_stmts(before)):
+      return None
+  # Validate epilogue writes a single local non-escaping row-major buffer tmp_buf
+  ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+  ep_stores = [t for t in ep_body if isinstance(t, ir.Store)]
+  if len(ep_stores) != 1 or not isinstance(ep_body[-1], ir.Store):
+    return None
+  ep_pre = ep_body[:-1]
+  if not all(isinstance(t, (Assign, ir.Comment)) for t in ep_pre):
+    return None
+  st = ep_stores[0]
+  if (
+    st.atomic is not None
+    or st.buf.uid not in binfo.local_allocs
+    or st.buf.uid in binfo.escapes
+    or binfo.store_counts.get(st.buf.uid, 0) != 1
+  ):
+    return None
+  ep_facts = lfacts.fork()
+  for t in ep_pre:
+    ep_facts.record_stmt(t)
+  expected_idx = _row_major_expr((*s.index, *ep.index), (*s.shape, *k_shape))
+  if not ep_facts.same_expr(st.index, expected_idx):
+    return None
+  return k_shape, guard_cond, stage_stmts, ep_pre, st.buf, ep.index, st.value, ep
+
+
+def _all_inner_loads_match(
+  stmts: list[ir.Stmt],
+  outer_index: tuple[Var, ...],
+  outer_shape: tuple[Expr, ...],
+  k_shape: tuple[Expr, ...],
+  target_buf: Var,
+  facts: IndexFacts,
+) -> bool:
+  """Return True if every ``Load(target_buf, idx)`` in ``stmts`` lives inside an
+  ``IndexReduce(k_shape)`` or ``IndexMap(k_shape)`` at exact row-major
+  ``(*outer_index, *inner_index)``."""
+  for t in stmts:
+    if isinstance(t, (IndexReduce, IndexMap)):
+      if not facts.same_shape(t.shape, k_shape):
+        if count_reads_in([t], target_buf) > 0:
+          return False
+        continue
+      sub_facts = facts.fork()
+      for sub_t in t.body:
+        sub_facts.record_stmt(sub_t)
+      exp_idx = _row_major_expr((*outer_index, *t.index), (*outer_shape, *k_shape))
+      for sub_t in ir.walk_stmts(t.body):
+        for e in ir.stmt_exprs(sub_t):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Load) and x.buf.uid == target_buf.uid:
+              if not sub_facts.same_expr(x.index, exp_idx):
+                return False
+      if isinstance(t, IndexReduce):
+        for fld in t.folds:
+          for e in (fld.value, *(c.value for c in fld.carries)):
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Load) and x.buf.uid == target_buf.uid:
+                if not sub_facts.same_expr(x.index, exp_idx):
+                  return False
+    else:
+      if count_reads_in([t], target_buf) > 0:
+        return False
+  return True
+
+
+def _inline_epilogue_into_row_pipeline(
+  nxt_stmts: list[ir.Stmt],
+  outer_index: tuple[Var, ...],
+  outer_shape: tuple[Expr, ...],
+  k_shape: tuple[Expr, ...],
+  tmp_buf: Var,
+  ep_pre: list[ir.Stmt],
+  ep_index: tuple[Var, ...],
+  ep_val: Expr,
+  facts: IndexFacts,
+) -> list[ir.Stmt] | None:
+  """Replace every ``Load(tmp_buf, row_major(*outer_index, *inner_index))``
+  inside each ``IndexReduce(k_shape)`` and trailing ``IndexMap(k_shape)`` of
+  ``nxt_stmts`` with the cloned epilogue computation ``ep_pre + [Assign(v, ep_val)]``."""
+  out: list[ir.Stmt] = []
+  for t in nxt_stmts:
+    n_reads = count_reads_in([t], tmp_buf)
+    if n_reads == 0:
+      out.append(t)
+      continue
+    if not isinstance(t, (IndexReduce, IndexMap)) or not facts.same_shape(t.shape, k_shape):
+      return None
+    sub_facts = facts.fork()
+    for sub_t in t.body:
+      sub_facts.record_stmt(sub_t)
+    exp_key = sub_facts.expr_key(_row_major_expr((*outer_index, *t.index), (*outer_shape, *k_shape)))
+    pv = Var("rpe", tmp_buf.type.elt)
+    rew = InlineBufferLoad({x.uid: x for x in defined([t]).values()}, tmp_buf, exp_key, pv, sub_facts)
+    if isinstance(t, IndexReduce):
+      new_body = rew.block(t.body)
+      new_folds = [rew.fold(f) for f in t.folds]
+      if not rew.ok or rew.replaced != n_reads:
+        return None
+      cl = Cloner({u.uid: v for u, v in zip(ep_index, t.index)})
+      for v in defined(ep_pre).values():
+        cl.var(v)
+      inlined = [cl.stmt(st) for st in ep_pre] + [Assign(pv, cl.expr(ep_val))]
+      t.body[:] = inlined + new_body
+      t.folds[:] = new_folds
+      out.append(t)
+    else:
+      inner_body = [st for st in t.body if not (isinstance(st, ir.ReleaseScope) and st.scope is t.scope)]
+      new_body = rew.block(inner_body)
+      if not rew.ok or rew.replaced != n_reads:
+        return None
+      cl = Cloner({u.uid: v for u, v in zip(ep_index, t.index)})
+      for v in defined(ep_pre).values():
+        cl.var(v)
+      inlined = [cl.stmt(st) for st in ep_pre] + [Assign(pv, cl.expr(ep_val))]
+      t.body[:] = inlined + new_body + [ir.ReleaseScope(t.scope)]
+      out.append(t)
+  return out
+
+
+def _row_pipeline_block(
+  block: list, binfo: BufferInfo, facts: IndexFacts, gone: set[int], *, is_gpu: bool = False
+) -> tuple[list, bool]:
   """Fuse sequential row reductions + trailing row epilogues + single-consumer
   row prologues into single multi-stage row-pipeline ``IndexMap``s."""
   changed = False
@@ -3350,7 +3544,7 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
     if isinstance(s, (IndexMap, IndexReduce)):
       sub_facts.activate_nonempty(s.shape)
     for b in ir.sub_blocks(s):
-      b[:], inner = _row_pipeline_block(b, binfo, sub_facts, gone)
+      b[:], inner = _row_pipeline_block(b, binfo, sub_facts, gone, is_gpu=is_gpu)
       changed |= inner
 
   out: list = []
@@ -3411,7 +3605,7 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
             and not buffers_may_alias(s_writes - shared_uids, nxt_r, binfo)
             and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body))
           ):
-            # Rule B: Row-Pipeline(S; K...) + Row-Reduce/Pipeline(S; K...) -> Multi-stage Row-Pipeline(S; K...)
+            # Rule B: Row-Pipeline(S; K...) + Row-Pipeline(S; K...) -> Multi-stage Row-Pipeline(S; K...)
             rp_nxt = _match_row_pipeline(nxt, step_facts)
             if (
               rp_nxt is not None
@@ -3419,7 +3613,7 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
               and step_facts.same_shape(k_shape, rp_nxt[0])
             ):
               nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
-              cl = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)})
+              cl = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)}, home=s.scope)
               for v in defined(nxt_body).values():
                 cl.var(v)
               nxt_cloned = [cl.stmt(t) for t in nxt_body]
@@ -3477,6 +3671,140 @@ def _row_pipeline_block(block: list, binfo: BufferInfo, facts: IndexFacts, gone:
                 k = j + 1
                 changed = True
                 continue
+
+    # Rule E: Epilogue Row-Pipeline(S; K...) writing dead (*S, *K...) buffer -> Consumer Row-Pipeline(S; K...)
+    # (e.g. 2D softmax: [max + exp(x-m)->e] + [sum(e) + e/s->out] -> single row loop eliminating 256 MiB e!)
+    ep_s = _match_epilogue_row_pipeline(s, walk_facts, binfo)
+    if ep_s is not None:
+      ek_shape, guard_cond, stage_stmts, ep_pre, tmp_buf, ep_idx, ep_val, s_ep = ep_s
+      total_r = binfo.readers.get(tmp_buf.uid, 0)
+      if total_r >= 1:
+        s_reads, s_writes = buffer_accesses(s.body)
+        s_defs = set(defined([s]))
+        hoist = []
+        step_facts = walk_facts.fork()
+        j = k
+        while j < len(block):
+          t = block[j]
+          if isinstance(t, ir.Comment):
+            hoist.append(t)
+          elif isinstance(t, ir.Alloc) and not uses([t], s_defs | s_writes):
+            hoist.append(t)
+          elif (
+            isinstance(t, Assign)
+            and not isinstance(t.var.type, ir.BufType)
+            and pure(t.value)
+            and not uses([t], s_defs | s_writes)
+          ):
+            step_facts.record_stmt(t)
+            hoist.append(t)
+          elif (
+            isinstance(t, ir.Check)
+            and (s_writes <= binfo.local_allocs)
+            and not uses([t], s_defs | s_writes)
+            and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+          ):
+            step_facts.record_stmt(t)
+            hoist.append(t)
+          else:
+            break
+          j += 1
+        nxt = block[j] if j < len(block) else None
+        if (
+          isinstance(nxt, IndexMap)
+          and not nxt.ordered
+          and nxt.parallel == s.parallel
+          and not nxt.scope.owned
+          and count_reads_in([nxt], tmp_buf) == total_r
+          and step_facts.same_shape(s.shape, nxt.shape)
+        ):
+          rp_nxt = _match_row_pipeline(nxt, step_facts, allow_serial=not nxt.parallel)
+          nxt_r, nxt_w = buffer_accesses(nxt.body)
+          if (
+            rp_nxt is not None
+            and step_facts.same_shape(ek_shape, rp_nxt[0])
+            and not buffers_may_alias(nxt_w, s_reads | (s_writes - {tmp_buf.uid}), binfo)
+            and not buffers_may_alias(s_writes - {tmp_buf.uid}, nxt_r, binfo)
+            and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body))
+          ):
+            nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
+            nxt_has_ep = rp_nxt[1]
+            nxt_non_ep = nxt_body[:-1] if nxt_has_ep else nxt_body
+            guard_proven = guard_cond is None or any(
+              isinstance(st, ir.Check)
+              and isinstance(st.cond, ir.Prim)
+              and st.cond.op == "gt"
+              and len(st.cond.args) == 2
+              and isinstance(st.cond.args[1], Const)
+              and st.cond.args[1].value == 0
+              and step_facts.same_expr(st.cond.args[0], guard_cond.args[0])
+              for st in (*out, *hoist)
+            )
+            nxt_only_ep_writes = not any(isinstance(t, (ir.Store, ir.IndexScatter)) for t in ir.walk_stmts(nxt_non_ep))
+            if guard_proven or nxt_only_ep_writes:
+              if _all_inner_loads_match(nxt_body, nxt.index, nxt.shape, ek_shape, tmp_buf, step_facts):
+                # Mode 1 (CPU fast path): reuse nxt's local same-dtype/same-shape output buffer in-place
+                # so expensive ops like exp(x - m) are computed once per element with L1/L2 row locality!
+                out_reuse_buf: Var | None = None
+                if not is_gpu and nxt_has_ep:
+                  nxt_ep = nxt_body[-1]
+                  assert isinstance(nxt_ep, IndexMap)
+                  nep_body = [
+                    t for t in nxt_ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt_ep.scope)
+                  ]
+                  nep_stores = [t for t in nep_body if isinstance(t, ir.Store)]
+                  if len(nep_stores) == 1 and nep_stores[0].atomic is None:
+                    ost = nep_stores[0]
+                    obuf = ost.buf
+                    nep_facts = step_facts.fork()
+                    for t in nep_body:
+                      nep_facts.record_stmt(t)
+                    exp_out_idx = _row_major_expr((*nxt.index, *nxt_ep.index), (*nxt.shape, *ek_shape))
+                    if (
+                      obuf.uid in binfo.local_allocs
+                      and obuf.type.elt is tmp_buf.type.elt
+                      and binfo.store_counts.get(obuf.uid, 0) == 1
+                      and obuf.uid not in (s_reads | s_writes | nxt_r)
+                      and nep_facts.same_expr(ost.index, exp_out_idx)
+                    ):
+                      out_reuse_buf = obuf
+
+                fused_inner: list[ir.Stmt] | None = None
+                if out_reuse_buf is not None:
+                  cl_ep = Cloner({tmp_buf.uid: out_reuse_buf} | {v.uid: v for v in defined([s_ep]).values()})
+                  rewritten_ep = cl_ep.stmt(s_ep)
+                  cl_nxt = Cloner(
+                    {v.uid: u for v, u in zip(nxt.index, s.index)} | {tmp_buf.uid: out_reuse_buf},
+                    home=s.scope,
+                  )
+                  for v in defined(nxt_body).values():
+                    cl_nxt.var(v)
+                  nxt_cloned = [cl_nxt.stmt(t) for t in nxt_body]
+                  fused_inner = [*stage_stmts, rewritten_ep, *nxt_cloned]
+                else:
+                  # Mode 2 (GPU WarpRowReducePlan & general path): inline epilogue expr into nxt
+                  cl_nxt = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)}, home=s.scope)
+                  for v in defined(nxt_body).values():
+                    cl_nxt.var(v)
+                  nxt_cloned = [cl_nxt.stmt(t) for t in nxt_body]
+                  inlined_nxt = _inline_epilogue_into_row_pipeline(
+                    nxt_cloned, s.index, s.shape, ek_shape, tmp_buf, ep_pre, ep_idx, ep_val, step_facts
+                  )
+                  if inlined_nxt is not None:
+                    fused_inner = [*stage_stmts, *inlined_nxt]
+
+                if fused_inner is not None:
+                  if guard_cond is not None and not guard_proven:
+                    s.body[:] = [ir.If(guard_cond, fused_inner, []), ir.ReleaseScope(s.scope)]
+                  else:
+                    s.body[:] = [*fused_inner, ir.ReleaseScope(s.scope)]
+                  gone.add(tmp_buf.uid)
+                  out.extend(hoist)
+                  walk_facts = step_facts
+                  out.append(s)
+                  k = j + 1
+                  changed = True
+                  continue
 
     # Case 2: Pure single-output Map -> downstream Row-Pipeline (Rule A: (S)->(S;K...), Rule D: (*S,*K...)->(S;K...))
     m_s = match_single_output_map(s, walk_facts, binfo.local_allocs, binfo.store_counts)
@@ -3578,12 +3906,13 @@ def fuse_row_pipelines(fn: ir.Function, options) -> None:
   target = getattr(options, "target", None)
   if target is not None and target.kind == "metal":
     return
+  is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   any_changed = False
   for _ in range(6):
     gone: set[int] = set()
     binfo = BufferInfo.analyze(fn)
     facts = IndexFacts.from_function(fn)
-    fn.body[:], changed = _row_pipeline_block(fn.body, binfo, facts, gone)
+    fn.body[:], changed = _row_pipeline_block(fn.body, binfo, facts, gone, is_gpu=is_gpu)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
     if not changed:
