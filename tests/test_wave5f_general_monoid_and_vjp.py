@@ -359,7 +359,9 @@ def test_monoid_tile_general_scores_and_streaming_monoids(backend):
     (_pairwise_max_cosine, (x, y), "q_n0_", "k_n0_"),
   ]
   for fn, args, m_sub, n_sub in cases:
-    with pk.options(backend=backend, blas=False, verify=True):
+    # Unrestricted runtime weight arrays require fast_math=True for single-pass weighted LSE tiling (#269)
+    opts_kw = {"fast_math": True} if fn is _weighted_lse else {}
+    with pk.options(backend=backend, blas=False, verify=True, **opts_kw):
       rep = dsl.show_rewrite(fn, *args, backend=backend)
       assert rep.after_tiles >= 1, f"{fn.__name__} did not tile: {rep}"
       got = fn(*args)
@@ -373,6 +375,9 @@ def test_monoid_tile_general_scores_and_streaming_monoids(backend):
       assert not _has_mn_alloc(allocs, m_sub, n_sub), f"{fn.__name__} materialized O(M*N): {allocs}"
     ref = fn.fn(*args)
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+    if fn is _weighted_lse:
+      with pk.options(backend=backend, blas=False, fast_math=False, verify=True):
+        np.testing.assert_allclose(fn(*args), ref, rtol=1e-4, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------
