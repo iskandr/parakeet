@@ -315,6 +315,174 @@ def test_notify_bounds_changed():
   ctx.verify_against_fresh(fn)
 
 
+def test_notify_bounds_changed_shape_edit_updates_def_use_and_buffer_info():
+  """Regression test for Codex Finding 1: changing IndexMap.shape must not leave
+  def_use use_counts or buffer_info readers stale under either notify_bounds_changed()
+  or notify_bounds_changed(stmt)."""
+  from parakeet.transforms.algebraic_graph import Extent
+
+  # 1. No-argument notify_bounds_changed() invalidates index_facts, def_use, buffer_info
+  fn1, refs1 = _make_sample_fn()
+  ctx1 = AnalysisContext(fn1)
+  n1: ir.Var = refs1["n"]  # type: ignore[assignment]
+  m1: ir.Var = refs1["m"]  # type: ignore[assignment]
+  imap1: ir.IndexMap = refs1["imap"]  # type: ignore[assignment]
+  assert ctx1.def_use.use_count(n1.uid) == 5
+  assert ctx1.def_use.use_count(m1.uid) == 1
+  assert ctx1.buffer_info.readers[n1.uid] == 5
+  assert ctx1.buffer_info.readers[m1.uid] == 1
+  _ = ctx1.index_facts
+  _ = ctx1.algebraic_graph
+  _ = ctx1.analyze_fold(_make_lse_fold())
+
+  imap1.shape = (m1,)
+  ctx1.notify_bounds_changed()
+  assert not ctx1.has_cached("index_facts")
+  assert not ctx1.has_cached("def_use")
+  assert not ctx1.has_cached("buffer_info")
+  assert ctx1.has_cached("algebraic_laws")
+  ctx1.verify_against_fresh(fn1, after_pass="bounds edit")
+
+  assert ctx1.def_use.use_count(n1.uid) == 4
+  assert ctx1.def_use.use_count(m1.uid) == 2
+  assert ctx1.buffer_info.readers[n1.uid] == 4
+  assert ctx1.buffer_info.readers[m1.uid] == 2
+  ctx1.verify_against_fresh(fn1, after_pass="bounds edit")
+
+  # 2. Targeted notify_bounds_changed(stmt) incrementally updates def_use & buffer_info
+  fn2, refs2 = _make_sample_fn()
+  ctx2 = AnalysisContext(fn2)
+  n2: ir.Var = refs2["n"]  # type: ignore[assignment]
+  m2: ir.Var = refs2["m"]  # type: ignore[assignment]
+  imap2: ir.IndexMap = refs2["imap"]  # type: ignore[assignment]
+  _ = ctx2.def_use
+  _ = ctx2.buffer_info
+  _ = ctx2.index_facts
+  _ = ctx2.algebraic_graph
+  _ = ctx2.analyze_fold(_make_lse_fold())
+
+  imap2.shape = (m2,)
+  ctx2.notify_bounds_changed(imap2)
+  assert not ctx2.has_cached("index_facts")
+  assert ctx2.has_cached("def_use")
+  assert ctx2.has_cached("buffer_info")
+  assert ctx2.has_cached("algebraic_laws")
+  assert ctx2.stats["def_use_builds"] == 1
+  assert ctx2.stats["def_use_incremental_updates"] == 1
+  assert ctx2.stats["buffer_info_builds"] == 1
+  assert ctx2.stats["buffer_info_incremental_updates"] == 1
+  assert ctx2.def_use.use_count(n2.uid) == 4
+  assert ctx2.def_use.use_count(m2.uid) == 2
+  assert ctx2.buffer_info.readers[n2.uid] == 4
+  assert ctx2.buffer_info.readers[m2.uid] == 2
+  ctx2.verify_against_fresh(fn2, after_pass="bounds edit")
+
+  # Re-lifting algebraic_graph after targeted bounds edit is incremental
+  g2 = ctx2.algebraic_graph
+  assert ctx2.stats["graph_full_rebuilds"] == 1
+  assert ctx2.stats["graph_incremental_updates"] == 1
+  assert g2.nodes["out_0"].axes == (Extent(m2.name),)
+  ctx2.verify_against_fresh(fn2, after_pass="bounds edit")
+
+
+def _make_two_component_fn() -> tuple[ir.Function, dict[str, object]]:
+  """Build an IR function with two completely disconnected algebraic components."""
+  n = ir.Var("n", Int64)
+  m = ir.Var("m", Int64)
+  x_buf = ir.Var("x", BufType(Float32))
+  y_buf = ir.Var("y", BufType(Float32))
+  x_off = ir.Var("x_off", Int64)
+  y_off = ir.Var("y_off", Int64)
+  out0 = ir.Var("out0", BufType(Float32))
+  out1 = ir.Var("out1", BufType(Float32))
+
+  # Component 1: out0[i] = x[i] + x[i]
+  i = ir.Var("i", Int64)
+  xv = ir.Var("xv", Float32)
+  c1_val = ir.Var("c1_val", Float32)
+  c1_assign = ir.Assign(c1_val, ops.prim("add", (xv, xv), Float32))
+  sc1 = ir.Scope("loop")
+  map1 = ir.IndexMap(
+    (n,),
+    (i,),
+    [ir.Assign(xv, ir.Load(x_buf, i)), c1_assign, ir.Store(out0, i, c1_val), ir.ReleaseScope(sc1)],
+    sc1,
+    parallel=True,
+  )
+
+  # Component 2: out1[j] = y[j] * y[j]
+  j = ir.Var("j", Int64)
+  yv = ir.Var("yv", Float32)
+  c2_val = ir.Var("c2_val", Float32)
+  c2_assign = ir.Assign(c2_val, ops.prim("mul", (yv, yv), Float32))
+  sc2 = ir.Scope("loop")
+  map2 = ir.IndexMap(
+    (m,),
+    (j,),
+    [ir.Assign(yv, ir.Load(y_buf, j)), c2_assign, ir.Store(out1, j, c2_val), ir.ReleaseScope(sc2)],
+    sc2,
+    parallel=True,
+  )
+
+  fn = ir.Function(
+    name="two_component_fn",
+    params=[
+      ir.ArrayParam(x_buf, x_off, (n,), None, writes=False),
+      ir.ArrayParam(y_buf, y_off, (m,), None, writes=False),
+    ],
+    body=[ir.Alloc(out0, n, False), map1, ir.Alloc(out1, m, False), map2],
+    results=[
+      ir.ArrayResult(out0, ops.ZERO, (n,), (ops.ONE,), Float32),
+      ir.ArrayResult(out1, ops.ZERO, (m,), (ops.ONE,), Float32),
+    ],
+    scope=ir.Scope("fn", owned=[out0, out1]),
+  )
+  return fn, {
+    "n": n,
+    "m": m,
+    "i": i,
+    "xv": xv,
+    "c1_assign": c1_assign,
+    "c2_assign": c2_assign,
+    "map1": map1,
+    "map2": map2,
+  }
+
+
+def test_two_component_incremental_algebraic_graph_update():
+  """Regression test for Codex Finding 2: editing one component only re-lifts
+  that component and leaves disconnected clean components completely untouched."""
+  fn, refs = _make_two_component_fn()
+  ctx = AnalysisContext(fn)
+
+  g1 = ctx.algebraic_graph
+  assert ctx.stats["graph_full_rebuilds"] == 1
+  assert ctx.stats["graph_incremental_updates"] == 0
+  assert g1.nodes["out_0"].uses_coords is False
+  assert g1.nodes["out_1"].uses_coords is False
+  comp2_node_before = g1.nodes["out_1"]
+
+  # Edit Component 1 only: out0[i] = x[i] + float32(i) (flips uses_coords -> True)
+  c1_assign: ir.Assign = refs["c1_assign"]  # type: ignore[assignment]
+  i_var: ir.Var = refs["i"]  # type: ignore[assignment]
+  xv: ir.Var = refs["xv"]  # type: ignore[assignment]
+  c1_assign.value = ops.prim("add", (xv, ir.Cast(i_var, Float32)), Float32)
+  ctx.notify_expr_changed(c1_assign)
+
+  # Only Component 1 nodes are flagged dirty; Component 2 is clean
+  assert "out_0" in ctx.dirty_graph_nodes
+  assert "out_1" not in ctx.dirty_graph_nodes
+
+  g2 = ctx.algebraic_graph
+  assert ctx.stats["graph_full_rebuilds"] == 1
+  assert ctx.stats["graph_incremental_updates"] == 1
+  assert ctx.stats["graph_stmts_relifted"] == 1
+  assert g2.nodes["out_0"].uses_coords is True
+  # Component 2's AlgExpr object is reused directly without re-lifting!
+  assert g2.nodes["out_1"] is comp2_node_before
+  ctx.verify_against_fresh(fn, after_pass="component1_expr_edit")
+
+
 def test_notify_buffer_changed():
   fn, refs = _make_sample_fn()
   ctx = AnalysisContext(fn)

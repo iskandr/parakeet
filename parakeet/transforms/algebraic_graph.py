@@ -414,45 +414,96 @@ def _detect_eliminated_source_axes(
   return tuple((k, tuple(sorted(v))) for k, v in sorted(by_source.items()) if v)
 
 
-def lift_algebraic_graph(
-  fn: ir.Function,
-  input_leaves: list[tuple[str, Any, int]],
+@dataclass
+class _StmtLiftRecord:
+  """Cached lifting delta for a single top-level statement in ``fn.body``."""
+
+  stmt_id: int
+  stmt: ir.Stmt
+  counter_start: int
+  counter_end: int
+  emitted_nodes: dict[str, AlgExpr]
+  uid_to_node: dict[int, str]
+  uid_to_inputs: dict[int, set[str]]
+  node_rank: dict[str, int]
+  marginal_of: dict[str, tuple[str, str, tuple[int, ...]]]
+  local_relations: list[AlgebraicRelation]
+  buf_div_norm: list[tuple[str, str, str]]
+  buf_exp_sub_lse: list[tuple[str, str, str]]
+  sub_stmt_ids: set[int]
+  read_uids: set[int]
+  def_uids: set[int]
+
+
+def _stmt_rw_uids(stmt: ir.Stmt) -> tuple[set[int], set[int], set[int]]:
+  """Return ``(sub_stmt_ids, read_uids, def_uids)`` across ``stmt``'s subtree."""
+  sub_ids: set[int] = set()
+  reads: set[int] = set()
+  defs: set[int] = set()
+  for sub in ir.walk_stmts([stmt]):
+    sub_ids.add(id(sub))
+    for v in ir.stmt_defs(sub):
+      defs.add(v.uid)
+    if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+      defs.add(sub.buf.uid)
+    elif isinstance(sub, ir.IndexScatter):
+      for u in sub.updates:
+        if isinstance(u.buf, ir.Var):
+          defs.add(u.buf.uid)
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Var):
+          reads.add(x.uid)
+  return sub_ids, reads, defs
+
+
+def _lift_top_stmt(
+  top_stmt: ir.Stmt,
+  *,
+  nodes: dict[str, AlgExpr],
+  uid_to_node: dict[int, str],
+  uid_to_inputs: dict[int, set[str]],
+  node_rank: dict[str, int],
+  marginal_of: dict[str, tuple[str, str, tuple[int, ...]]],
   output_paths_by_uid: dict[int, str],
-) -> AlgebraicGraph:
-  """Lift an elaborated ``ir.Function`` into its canonical :class:`AlgebraicGraph`."""
-  nodes: dict[str, AlgExpr] = {}
-  uid_to_node: dict[int, str] = {}
-  uid_to_inputs: dict[int, set[str]] = {}
-  node_rank: dict[str, int] = {}
-  # Track marginal provenance: node_id -> (root_source_id, op, eliminated_axes_tuple)
-  marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
-  # Track buffer definitions for normalization & separability detection
-  buf_div_norm: list[tuple[str, str, str]] = []  # (out_node, numer_node, denom_node)
-  buf_exp_sub_lse: list[tuple[str, str, str]] = []  # (out_node, scores_node, lse_node)
-  relations: list[AlgebraicRelation] = []
-  counter = [0]
+  counter: list[int],
+) -> _StmtLiftRecord:
+  """Lift a single top-level statement, mutating the running maps and returning its delta record."""
+  c_start = counter[0]
+  rec_nodes: dict[str, AlgExpr] = {}
+  rec_uid_to_node: dict[int, str] = {}
+  rec_uid_to_inputs: dict[int, set[str]] = {}
+  rec_node_rank: dict[str, int] = {}
+  rec_marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+  rec_relations: list[AlgebraicRelation] = []
+  rec_div_norm: list[tuple[str, str, str]] = []
+  rec_exp_sub_lse: list[tuple[str, str, str]] = []
+
+  def set_node(nid: str, expr: AlgExpr) -> None:
+    nodes[nid] = expr
+    rec_nodes[nid] = expr
+
+  def set_uid_node(uid: int, nid: str) -> None:
+    uid_to_node[uid] = nid
+    rec_uid_to_node[uid] = nid
+
+  def set_uid_inputs(uid: int, ins: set[str]) -> None:
+    uid_to_inputs[uid] = ins
+    rec_uid_to_inputs[uid] = ins
+
+  def set_rank(nid: str, r: int) -> None:
+    node_rank[nid] = r
+    rec_node_rank[nid] = r
+
+  def set_marginal(nid: str, sig: tuple[str, str, tuple[int, ...]]) -> None:
+    marginal_of[nid] = sig
+    rec_marginal_of[nid] = sig
 
   def fresh_id(prefix: str, uid: int | None = None) -> str:
     if uid is not None and uid in output_paths_by_uid:
       return output_paths_by_uid[uid]
     counter[0] += 1
     return f"{prefix}_{counter[0]}"
-
-  # 1. Register inputs
-  for path, p, _ in input_leaves:
-    if isinstance(p, ir.ArrayParam):
-      axes = tuple(Extent(_extent_str(d)) for d in p.shape)
-      nodes[path] = InputNode(path, path, axes, str(p.buf.type.elt))
-      uid_to_node[p.buf.uid] = path
-      uid_to_inputs[p.buf.uid] = {path}
-      node_rank[path] = len(p.shape)
-      for d in p.shape:
-        uid_to_inputs[d.uid] = {path}
-    elif isinstance(p, ir.Var):
-      nodes[path] = InputNode(path, path, (), str(p.type))
-      uid_to_node[p.uid] = path
-      uid_to_inputs[p.uid] = {path}
-      node_rank[path] = 0
 
   def _expr_sources(e: ir.Expr) -> tuple[set[str], set[str]]:
     """Return ``(transitive_inputs, direct_node_ids)`` referenced by ``e``."""
@@ -502,15 +553,15 @@ def lift_algebraic_graph(
         if isinstance(s.value, ir.RtCall):
           trans, direct = _expr_sources(s.value)
           nid = fresh_id(f"rt_{s.value.name}", s.var.uid)
-          nodes[nid] = OpaqueOp(nid, s.value.name, tuple(sorted(trans)), pure=s.value.pure)
-          uid_to_node[s.var.uid] = nid
-          uid_to_inputs[s.var.uid] = trans
+          set_node(nid, OpaqueOp(nid, s.value.name, tuple(sorted(trans)), pure=s.value.pure))
+          set_uid_node(s.var.uid, nid)
+          set_uid_inputs(s.var.uid, trans)
           emitted_ids.append(nid)
         else:
           trans, direct = _expr_sources(s.value)
-          uid_to_inputs[s.var.uid] = trans
+          set_uid_inputs(s.var.uid, trans)
           if isinstance(s.value, ir.Var) and s.value.uid in uid_to_node:
-            uid_to_node[s.var.uid] = uid_to_node[s.value.uid]
+            set_uid_node(s.var.uid, uid_to_node[s.value.uid])
       elif isinstance(s, ir.IndexReduce):
         # Top-level scalar reduction
         f = s.folds[0]
@@ -531,27 +582,30 @@ def lift_algebraic_graph(
         sr = infer_semiring_ir(f, fv.op, f.result.type) if isinstance(fv, ir.Prim) and len(fv.args) == 2 else None
         elim_src = _detect_eliminated_source_axes(s.index, (), s.body, [f.value], uid_to_node, node_rank)
         nid = fresh_id("reduce", f.result.uid)
-        nodes[nid] = ReduceExpr(
-          node_id=nid,
-          elim_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-          kept_axes=(),
-          sources=tuple(sorted(trans)),
-          direct_sources=tuple(sorted(direct)),
-          op=f.op,
-          law=law,
-          semiring=sr,
-          uses_coords=uses_coords,
-          has_where=s.where is not None,
-          seeded=f.init is not None,
-          dtype=str(f.result.type),
-          eliminated_source_axes=elim_src,
+        set_node(
+          nid,
+          ReduceExpr(
+            node_id=nid,
+            elim_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+            kept_axes=(),
+            sources=tuple(sorted(trans)),
+            direct_sources=tuple(sorted(direct)),
+            op=f.op,
+            law=law,
+            semiring=sr,
+            uses_coords=uses_coords,
+            has_where=s.where is not None,
+            seeded=f.init is not None,
+            dtype=str(f.result.type),
+            eliminated_source_axes=elim_src,
+          ),
         )
-        uid_to_node[f.result.uid] = nid
-        uid_to_inputs[f.result.uid] = trans
-        node_rank[nid] = 0
+        set_uid_node(f.result.uid, nid)
+        set_uid_inputs(f.result.uid, trans)
+        set_rank(nid, 0)
         for cy in f.carries:
-          uid_to_node[cy.result.uid] = nid
-          uid_to_inputs[cy.result.uid] = trans
+          set_uid_node(cy.result.uid, nid)
+          set_uid_inputs(cy.result.uid, trans)
         # Track chained marginal provenance: e.g. a.sum() where a = X.sum(axis=0) -> X.sum(axis=(0, 1))!
         if len(elim_src) == 1 and f.op is not None:
           src_id, src_axes = elim_src[0]
@@ -562,9 +616,9 @@ def lift_algebraic_graph(
               root_r = node_rank.get(root_id, 0)
               kept_orig = [ax for ax in range(root_r) if ax not in root_elim]
               added = tuple(kept_orig[a] for a in src_axes if a < len(kept_orig))
-              marginal_of[nid] = (root_id, f.op, tuple(sorted(set(root_elim) | set(added))))
+              set_marginal(nid, (root_id, f.op, tuple(sorted(set(root_elim) | set(added)))))
           else:
-            marginal_of[nid] = (src_id, f.op, src_axes)
+            set_marginal(nid, (src_id, f.op, src_axes))
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexMap):
@@ -599,41 +653,47 @@ def lift_algebraic_graph(
             r_direct = {d for d in r_direct if d not in {uid_to_node.get(u) for u in out_uids}}
             elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
             red_nid = fresh_id("reduce", f.result.uid)
-            nodes[red_nid] = ReduceExpr(
-              node_id=red_nid,
-              elim_axes=tuple(Extent(_extent_str(d)) for d in red.shape),
-              kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-              sources=tuple(sorted(r_trans)),
-              direct_sources=tuple(sorted(r_direct)),
-              op=f.op,
-              law=law,
-              semiring=sr,
-              uses_coords=red_uses_coords,
-              has_where=red.where is not None,
-              seeded=f.init is not None,
-              dtype=str(f.result.type),
-              eliminated_source_axes=elim_src,
+            set_node(
+              red_nid,
+              ReduceExpr(
+                node_id=red_nid,
+                elim_axes=tuple(Extent(_extent_str(d)) for d in red.shape),
+                kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+                sources=tuple(sorted(r_trans)),
+                direct_sources=tuple(sorted(r_direct)),
+                op=f.op,
+                law=law,
+                semiring=sr,
+                uses_coords=red_uses_coords,
+                has_where=red.where is not None,
+                seeded=f.init is not None,
+                dtype=str(f.result.type),
+                eliminated_source_axes=elim_src,
+              ),
             )
-            uid_to_node[f.result.uid] = red_nid
-            uid_to_inputs[f.result.uid] = r_trans
-            node_rank[red_nid] = len(s.shape)
+            set_uid_node(f.result.uid, red_nid)
+            set_uid_inputs(f.result.uid, r_trans)
+            set_rank(red_nid, len(s.shape))
             if len(elim_src) == 1 and f.op is not None:
-              marginal_of[red_nid] = (elim_src[0][0], f.op, elim_src[0][1])
+              set_marginal(red_nid, (elim_src[0][0], f.op, elim_src[0][1]))
             emitted_ids.append(red_nid)
 
             nid = fresh_id("map", st.buf.uid)
             uses_coords = _uses_coord_arith([st_val], coord_uids)
-            nodes[nid] = MapExpr(
-              node_id=nid,
-              axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-              sources=tuple(sorted(trans)),
-              uses_coords=uses_coords,
-              ordered=s.ordered,
-              dtype=str(st.buf.type.elt),
+            set_node(
+              nid,
+              MapExpr(
+                node_id=nid,
+                axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+                sources=tuple(sorted(trans)),
+                uses_coords=uses_coords,
+                ordered=s.ordered,
+                dtype=str(st.buf.type.elt),
+              ),
             )
-            uid_to_node[st.buf.uid] = nid
-            uid_to_inputs[st.buf.uid] = trans
-            node_rank[nid] = len(s.shape)
+            set_uid_node(st.buf.uid, nid)
+            set_uid_inputs(st.buf.uid, trans)
+            set_rank(nid, len(s.shape))
             if (
               len(elim_src) == 1
               and f.op == "add"
@@ -654,7 +714,7 @@ def lift_algebraic_graph(
                 and isinstance(d_arg, ir.Var)
                 and d_arg.uid == f.result.uid
               ):
-                relations.append(Normalized(nid, elim_src[0][0], "add", elim_src[0][1][0], 1.0))
+                rec_relations.append(Normalized(nid, elim_src[0][0], "add", elim_src[0][1][0], 1.0))
             emitted_ids.append(nid)
             continue
           law = _analyze_fold_law(f)
@@ -667,26 +727,29 @@ def lift_algebraic_graph(
           sr = infer_semiring_ir(f, fv.op, f.result.type) if isinstance(fv, ir.Prim) and len(fv.args) == 2 else None
           elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
           nid = fresh_id("reduce", st.buf.uid)
-          nodes[nid] = ReduceExpr(
-            node_id=nid,
-            elim_axes=tuple(Extent(_extent_str(d)) for d in red.shape),
-            kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-            sources=tuple(sorted(trans)),
-            direct_sources=tuple(sorted(direct)),
-            op=f.op,
-            law=law,
-            semiring=sr,
-            uses_coords=uses_coords,
-            has_where=red.where is not None,
-            seeded=f.init is not None,
-            dtype=str(st.buf.type.elt),
-            eliminated_source_axes=elim_src,
+          set_node(
+            nid,
+            ReduceExpr(
+              node_id=nid,
+              elim_axes=tuple(Extent(_extent_str(d)) for d in red.shape),
+              kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+              sources=tuple(sorted(trans)),
+              direct_sources=tuple(sorted(direct)),
+              op=f.op,
+              law=law,
+              semiring=sr,
+              uses_coords=uses_coords,
+              has_where=red.where is not None,
+              seeded=f.init is not None,
+              dtype=str(st.buf.type.elt),
+              eliminated_source_axes=elim_src,
+            ),
           )
-          uid_to_node[st.buf.uid] = nid
-          uid_to_inputs[st.buf.uid] = trans
-          node_rank[nid] = len(s.shape)
+          set_uid_node(st.buf.uid, nid)
+          set_uid_inputs(st.buf.uid, trans)
+          set_rank(nid, len(s.shape))
           if len(elim_src) == 1 and f.op is not None:
-            marginal_of[nid] = (elim_src[0][0], f.op, elim_src[0][1])
+            set_marginal(nid, (elim_src[0][0], f.op, elim_src[0][1]))
           emitted_ids.append(nid)
 
         elif len(scans) == 1 and len(stores) == 0:
@@ -696,21 +759,24 @@ def lift_algebraic_graph(
           law = _analyze_fold_law(sc.fold)
           out_uid = sc_stores[0].buf.uid if sc_stores else sc.fold.result.uid
           nid = fresh_id("recurrence", out_uid)
-          nodes[nid] = RecurrenceExpr(
-            node_id=nid,
-            causal_axes=(Extent(_extent_str(sc.n)),),
-            kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-            offsets=((-1,),),
-            sources=tuple(sorted(trans)),
-            law=law,
-            op=sc.fold.op,
-            has_track_max=False,
-            dtype=str(sc.fold.result.type),
+          set_node(
+            nid,
+            RecurrenceExpr(
+              node_id=nid,
+              causal_axes=(Extent(_extent_str(sc.n)),),
+              kept_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+              offsets=((-1,),),
+              sources=tuple(sorted(trans)),
+              law=law,
+              op=sc.fold.op,
+              has_track_max=False,
+              dtype=str(sc.fold.result.type),
+            ),
           )
           for st in sc_stores:
-            uid_to_node[st.buf.uid] = nid
-            uid_to_inputs[st.buf.uid] = trans
-            node_rank[nid] = len(s.shape) + 1
+            set_uid_node(st.buf.uid, nid)
+            set_uid_inputs(st.buf.uid, trans)
+            set_rank(nid, len(s.shape) + 1)
           emitted_ids.append(nid)
 
         else:
@@ -723,22 +789,25 @@ def lift_algebraic_graph(
               val = local_defs[val.uid]
             uses_coords = _uses_coord_arith([val, *(local_defs.values())], coord_uids)
             sep_op, sep_factors = _detect_separable_2d(val, local_defs, s.index, uid_to_node)
-            nodes[nid] = MapExpr(
-              node_id=nid,
-              axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-              sources=tuple(sorted(trans)),
-              uses_coords=uses_coords,
-              ordered=s.ordered,
-              dtype=str(st.buf.type.elt),
-              separable_op=sep_op,
+            set_node(
+              nid,
+              MapExpr(
+                node_id=nid,
+                axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+                sources=tuple(sorted(trans)),
+                uses_coords=uses_coords,
+                ordered=s.ordered,
+                dtype=str(st.buf.type.elt),
+                separable_op=sep_op,
+              ),
             )
-            uid_to_node[st.buf.uid] = nid
-            uid_to_inputs[st.buf.uid] = trans
-            node_rank[nid] = len(s.shape)
+            set_uid_node(st.buf.uid, nid)
+            set_uid_inputs(st.buf.uid, trans)
+            set_rank(nid, len(s.shape))
             if sep_op is not None and len(sep_factors) == 2:
-              relations.append(Separable(nid, sep_op, sep_factors))
+              rec_relations.append(Separable(nid, sep_op, sep_factors))
             # Check normalization pattern: X / b[:, None] or exp(S - lse[:, None])
-            _record_normalization_candidate(val, local_defs, uid_to_node, nid, buf_div_norm, buf_exp_sub_lse)
+            _record_normalization_candidate(val, local_defs, uid_to_node, nid, rec_div_norm, rec_exp_sub_lse)
             emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexScan):
@@ -747,41 +816,47 @@ def lift_algebraic_graph(
         law = _analyze_fold_law(s.fold)
         out_uid = sc_stores[0].buf.uid if sc_stores else s.fold.result.uid
         nid = fresh_id("recurrence", out_uid)
-        nodes[nid] = RecurrenceExpr(
-          node_id=nid,
-          causal_axes=(Extent(_extent_str(s.n)),),
-          kept_axes=(),
-          offsets=((-1,),),
-          sources=tuple(sorted(trans)),
-          law=law,
-          op=s.fold.op,
-          has_track_max=False,
-          dtype=str(s.fold.result.type),
+        set_node(
+          nid,
+          RecurrenceExpr(
+            node_id=nid,
+            causal_axes=(Extent(_extent_str(s.n)),),
+            kept_axes=(),
+            offsets=((-1,),),
+            sources=tuple(sorted(trans)),
+            law=law,
+            op=s.fold.op,
+            has_track_max=False,
+            dtype=str(s.fold.result.type),
+          ),
         )
         for st in sc_stores:
-          uid_to_node[st.buf.uid] = nid
-          uid_to_inputs[st.buf.uid] = trans
-          node_rank[nid] = 1
+          set_uid_node(st.buf.uid, nid)
+          set_uid_inputs(st.buf.uid, trans)
+          set_rank(nid, 1)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexWavefront):
         trans, _ = _block_sources(s.body)
         out_uid = s.results[0].uid if s.results else None
         nid = fresh_id("recurrence", out_uid)
-        nodes[nid] = RecurrenceExpr(
-          node_id=nid,
-          causal_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-          kept_axes=(),
-          offsets=tuple(s.offsets),
-          sources=tuple(sorted(trans)),
-          law=None,
-          op="wavefront",
-          has_track_max=bool(s.track_max),
-          dtype=str(s.results[0].type) if s.results else "unknown",
+        set_node(
+          nid,
+          RecurrenceExpr(
+            node_id=nid,
+            causal_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+            kept_axes=(),
+            offsets=tuple(s.offsets),
+            sources=tuple(sorted(trans)),
+            law=None,
+            op="wavefront",
+            has_track_max=bool(s.track_max),
+            dtype=str(s.results[0].type) if s.results else "unknown",
+          ),
         )
         for r in s.results:
-          uid_to_node[r.uid] = nid
-          uid_to_inputs[r.uid] = trans
+          set_uid_node(r.uid, nid)
+          set_uid_inputs(r.uid, trans)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexScatter):
@@ -793,19 +868,22 @@ def lift_algebraic_graph(
           v_src.update(ut)
         out_uid = s.updates[0].buf.uid if s.updates and isinstance(s.updates[0].buf, ir.Var) else None
         nid = fresh_id("scatter", out_uid)
-        nodes[nid] = ScatterExpr(
-          node_id=nid,
-          src_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
-          dst_size=_extent_str(s.dest_size),
-          target_sources=tuple(sorted(t_src)),
-          value_sources=tuple(sorted(v_src)),
-          ops=tuple(u.op for u in s.updates),
-          has_where=s.where is not None,
+        set_node(
+          nid,
+          ScatterExpr(
+            node_id=nid,
+            src_axes=tuple(Extent(_extent_str(d)) for d in s.shape),
+            dst_size=_extent_str(s.dest_size),
+            target_sources=tuple(sorted(t_src)),
+            value_sources=tuple(sorted(v_src)),
+            ops=tuple(u.op for u in s.updates),
+            has_where=s.where is not None,
+          ),
         )
         for u in s.updates:
           if isinstance(u.buf, ir.Var):
-            uid_to_node[u.buf.uid] = nid
-            uid_to_inputs[u.buf.uid] = v_src | t_src
+            set_uid_node(u.buf.uid, nid)
+            set_uid_inputs(u.buf.uid, v_src | t_src)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexFilter):
@@ -813,16 +891,19 @@ def lift_algebraic_graph(
         kt, _ = _expr_sources(s.keep)
         trans.update(kt)
         nid = fresh_id("expand", s.out.uid)
-        nodes[nid] = ExpandExpr(
-          node_id=nid,
-          src_axis=Extent(_extent_str(s.n)),
-          count_sources=tuple(sorted(kt)),
-          emit_sources=tuple(sorted(trans)),
-          is_filter=True,
+        set_node(
+          nid,
+          ExpandExpr(
+            node_id=nid,
+            src_axis=Extent(_extent_str(s.n)),
+            count_sources=tuple(sorted(kt)),
+            emit_sources=tuple(sorted(trans)),
+            is_filter=True,
+          ),
         )
-        uid_to_node[s.out.uid] = nid
-        uid_to_inputs[s.out.uid] = trans
-        node_rank[nid] = 1
+        set_uid_node(s.out.uid, nid)
+        set_uid_inputs(s.out.uid, trans)
+        set_rank(nid, 1)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexExpand):
@@ -830,36 +911,42 @@ def lift_algebraic_graph(
         et, _ = _block_sources(s.emit_body)
         out_uid = s.values[0][0].uid if s.values else s.offsets.uid
         nid = fresh_id("expand", out_uid)
-        nodes[nid] = ExpandExpr(
-          node_id=nid,
-          src_axis=Extent(_extent_str(s.n)),
-          count_sources=tuple(sorted(ct)),
-          emit_sources=tuple(sorted(et)),
-          is_filter=False,
+        set_node(
+          nid,
+          ExpandExpr(
+            node_id=nid,
+            src_axis=Extent(_extent_str(s.n)),
+            count_sources=tuple(sorted(ct)),
+            emit_sources=tuple(sorted(et)),
+            is_filter=False,
+          ),
         )
         for buf, _ in s.values:
-          uid_to_node[buf.uid] = nid
-          uid_to_inputs[buf.uid] = ct | et
-        uid_to_node[s.offsets.uid] = nid
-        uid_to_inputs[s.offsets.uid] = ct
+          set_uid_node(buf.uid, nid)
+          set_uid_inputs(buf.uid, ct | et)
+        set_uid_node(s.offsets.uid, nid)
+        set_uid_inputs(s.offsets.uid, ct)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.CallSub):
-        trans: set[str] = set()
+        trans = set()
         for a in s.args:
           at, _ = _expr_sources(a)
           trans.update(at)
         out_uid = s.outs[0].uid if s.outs else None
         nid = fresh_id(f"sub_{s.sub_idx}", out_uid)
-        nodes[nid] = OpaqueOp(
-          node_id=nid,
-          name=f"sub_{s.sub_idx}",
-          sources=tuple(sorted(trans)),
-          pure=True,
+        set_node(
+          nid,
+          OpaqueOp(
+            node_id=nid,
+            name=f"sub_{s.sub_idx}",
+            sources=tuple(sorted(trans)),
+            pure=True,
+          ),
         )
         for v in s.outs:
-          uid_to_node[v.uid] = nid
-          uid_to_inputs[v.uid] = trans
+          set_uid_node(v.uid, nid)
+          set_uid_inputs(v.uid, trans)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.If):
@@ -868,74 +955,271 @@ def lift_algebraic_graph(
         e_ids = _walk_top(s.orelse)
         if t_ids or e_ids:
           nid = fresh_id("cond")
-          nodes[nid] = CondExpr(nid, tuple(sorted(ct)), tuple(t_ids), tuple(e_ids))
+          set_node(nid, CondExpr(nid, tuple(sorted(ct)), tuple(t_ids), tuple(e_ids)))
           emitted_ids.append(nid)
 
       elif isinstance(s, (ir.ForRange, ir.While)):
         trans, _ = _block_sources(s.body)
         b_ids = _walk_top(s.body)
         nid = fresh_id("loop")
-        nodes[nid] = LoopExpr(nid, "for" if isinstance(s, ir.ForRange) else "while", tuple(sorted(trans)), tuple(b_ids))
+        set_node(
+          nid, LoopExpr(nid, "for" if isinstance(s, ir.ForRange) else "while", tuple(sorted(trans)), tuple(b_ids))
+        )
         emitted_ids.append(nid)
 
     return emitted_ids
 
-  _walk_top(fn.body)
+  _walk_top([top_stmt])
+  sub_ids, reads, defs = _stmt_rw_uids(top_stmt)
+  return _StmtLiftRecord(
+    stmt_id=id(top_stmt),
+    stmt=top_stmt,
+    counter_start=c_start,
+    counter_end=counter[0],
+    emitted_nodes=rec_nodes,
+    uid_to_node=rec_uid_to_node,
+    uid_to_inputs=rec_uid_to_inputs,
+    node_rank=rec_node_rank,
+    marginal_of=rec_marginal_of,
+    local_relations=rec_relations,
+    buf_div_norm=rec_div_norm,
+    buf_exp_sub_lse=rec_exp_sub_lse,
+    sub_stmt_ids=sub_ids,
+    read_uids=reads,
+    def_uids=defs,
+  )
 
-  # Resolve output node IDs
-  out_ids: list[str] = []
-  for r in fn.results:
-    uid = (
-      r.buf.uid
-      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
-      else (r.uid if isinstance(r, ir.Var) else -1)
-    )
-    if uid in uid_to_node:
-      out_ids.append(uid_to_node[uid])
 
-  # Derive cross-node AlgebraicRelations
-  # 1. SharedInputs among ReduceExpr / RecurrenceExpr / ScatterExpr / MapExpr output/compute nodes
-  compute_nodes = [
-    (nid, n)
-    for nid, n in nodes.items()
-    if isinstance(n, (ReduceExpr, RecurrenceExpr, ScatterExpr)) and getattr(n, "sources", ())
-  ]
-  if len(compute_nodes) >= 2:
-    # Group pairs sharing at least one input source
-    for i in range(len(compute_nodes)):
-      ni, node_i = compute_nodes[i]
-      si = set(node_i.sources)
-      for j in range(i + 1, len(compute_nodes)):
-        nj, node_j = compute_nodes[j]
-        shared = sorted(si & set(node_j.sources))
-        if shared:
-          relations.append(SharedInputs((ni, nj), tuple(shared)))
+class AlgebraicGraphState:
+  """Incrementally patchable lifting state backing :class:`AlgebraicGraph`.
 
-  # 2. EqualReduction (e.g. a = X.sum(0), b = X.sum(1), a.sum() == b.sum() == X.sum((0, 1)))
-  by_canonical_red: dict[tuple[str, str, tuple[int, ...]], list[str]] = defaultdict(list)
-  for nid, sig in marginal_of.items():
-    by_canonical_red[sig].append(nid)
-  for (root_id, op, elim), nids in by_canonical_red.items():
-    if len(nids) >= 2:
-      relations.append(EqualReduction(tuple(nids), root_id, op, elim))
+  Maintains per-statement lifting records so expression/bounds edits in one
+  connected component only re-lift that component's statements while preserving
+  clean components' :class:`AlgExpr` nodes untouched.
+  """
 
-  # 3. Normalized invariants: P = X / b[:, None] (where b = X.sum(axis)) or exp(S - lse[:, None])
-  for out_n, numer_n, denom_n in buf_div_norm:
-    if denom_n in marginal_of:
-      root_id, op, elim = marginal_of[denom_n]
-      if root_id == numer_n and op == "add" and len(elim) == 1:
-        relations.append(Normalized(out_n, numer_n, "add", elim[0], 1.0))
-  for out_n, scores_n, lse_n in buf_exp_sub_lse:
-    if lse_n in marginal_of:
-      root_id, op, elim = marginal_of[lse_n]
-      lse_node = nodes.get(lse_n)
-      is_lse = (
-        isinstance(lse_node, ReduceExpr) and lse_node.law is not None and lse_node.law.canonical_op == "logaddexp"
+  def __init__(
+    self,
+    fn: ir.Function,
+    input_leaves: list[tuple[str, Any, int]],
+    output_paths_by_uid: dict[int, str],
+  ) -> None:
+    self.fn = fn
+    self.input_leaves = input_leaves
+    self.output_paths_by_uid = output_paths_by_uid
+    self.input_nodes: dict[str, AlgExpr] = {}
+    self.input_uid_to_node: dict[int, str] = {}
+    self.input_uid_to_inputs: dict[int, set[str]] = {}
+    self.input_node_rank: dict[str, int] = {}
+    for path, p, _ in input_leaves:
+      if isinstance(p, ir.ArrayParam):
+        axes = tuple(Extent(_extent_str(d)) for d in p.shape)
+        self.input_nodes[path] = InputNode(path, path, axes, str(p.buf.type.elt))
+        self.input_uid_to_node[p.buf.uid] = path
+        self.input_uid_to_inputs[p.buf.uid] = {path}
+        self.input_node_rank[path] = len(p.shape)
+        for d in p.shape:
+          self.input_uid_to_inputs[d.uid] = {path}
+      elif isinstance(p, ir.Var):
+        self.input_nodes[path] = InputNode(path, path, (), str(p.type))
+        self.input_uid_to_node[p.uid] = path
+        self.input_uid_to_inputs[p.uid] = {path}
+        self.input_node_rank[path] = 0
+    self.records: list[_StmtLiftRecord] = []
+    self.sub_stmt_to_top: dict[int, int] = {}
+    self.node_to_top_stmt: dict[str, int] = {}
+    self._uid_to_node: dict[int, str] = {}
+    self._nodes: dict[str, AlgExpr] = {}
+    self._marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+
+  @classmethod
+  def build(
+    cls,
+    fn: ir.Function,
+    input_leaves: list[tuple[str, Any, int]],
+    output_paths_by_uid: dict[int, str],
+  ) -> AlgebraicGraphState:
+    state = cls(fn, input_leaves, output_paths_by_uid)
+    nodes = dict(state.input_nodes)
+    uid_to_node = dict(state.input_uid_to_node)
+    uid_to_inputs = {k: set(v) for k, v in state.input_uid_to_inputs.items()}
+    node_rank = dict(state.input_node_rank)
+    marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+    counter = [0]
+    for s in fn.body:
+      rec = _lift_top_stmt(
+        s,
+        nodes=nodes,
+        uid_to_node=uid_to_node,
+        uid_to_inputs=uid_to_inputs,
+        node_rank=node_rank,
+        marginal_of=marginal_of,
+        output_paths_by_uid=output_paths_by_uid,
+        counter=counter,
       )
-      if root_id == scores_n and is_lse and len(elim) == 1:
-        relations.append(Normalized(out_n, scores_n, "add", elim[0], 1.0))
+      state.records.append(rec)
+    state._nodes = nodes
+    state._uid_to_node = uid_to_node
+    state._marginal_of = marginal_of
+    state._rebuild_stmt_indexes()
+    return state
 
-  return AlgebraicGraph(nodes=nodes, outputs=tuple(out_ids), relations=tuple(relations))
+  def _rebuild_stmt_indexes(self) -> None:
+    sub_map: dict[int, int] = {}
+    node_map: dict[str, int] = {}
+    for rec in self.records:
+      for sid in rec.sub_stmt_ids:
+        sub_map[sid] = rec.stmt_id
+      for nid in rec.emitted_nodes:
+        node_map[nid] = rec.stmt_id
+    self.sub_stmt_to_top = sub_map
+    self.node_to_top_stmt = node_map
+
+  def relift_stmts(self, dirty_top_stmt_ids: set[int]) -> tuple[bool, int]:
+    """Incrementally re-lift only the statements in ``dirty_top_stmt_ids`` (plus
+    any downstream top-level statements reading values they define).
+
+    Returns ``(ok, num_relifted)``. Returns ``(False, 0)`` if the top-level
+    statement sequence changed or a statement's fresh-ID counter span shifted
+    (signaling the caller to perform a full rebuild).
+    """
+    body = self.fn.body
+    if len(self.records) != len(body) or any(rec.stmt_id != id(s) for rec, s in zip(self.records, body)):
+      return False, 0
+
+    # Expand dirty set forward along top-level dataflow edges only (never across disconnected components)
+    expanded_dirty = set(dirty_top_stmt_ids)
+    dirty_def_uids: set[int] = set()
+    for rec in self.records:
+      if rec.stmt_id in expanded_dirty:
+        dirty_def_uids.update(rec.def_uids)
+        # Also include any newly-defined uids if the statement was mutated
+        _, _, cur_defs = _stmt_rw_uids(rec.stmt)
+        dirty_def_uids.update(cur_defs)
+      elif rec.read_uids & dirty_def_uids:
+        expanded_dirty.add(rec.stmt_id)
+        dirty_def_uids.update(rec.def_uids)
+
+    nodes = dict(self.input_nodes)
+    uid_to_node = dict(self.input_uid_to_node)
+    uid_to_inputs = {k: set(v) for k, v in self.input_uid_to_inputs.items()}
+    node_rank = dict(self.input_node_rank)
+    marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+    new_records: list[_StmtLiftRecord] = []
+    relifted = 0
+
+    for rec in self.records:
+      if rec.stmt_id not in expanded_dirty:
+        # Clean statement: reuse cached AlgExpr nodes and metadata untouched!
+        nodes.update(rec.emitted_nodes)
+        uid_to_node.update(rec.uid_to_node)
+        for u, ins in rec.uid_to_inputs.items():
+          uid_to_inputs[u] = set(ins)
+        node_rank.update(rec.node_rank)
+        marginal_of.update(rec.marginal_of)
+        new_records.append(rec)
+      else:
+        c = [rec.counter_start]
+        updated = _lift_top_stmt(
+          rec.stmt,
+          nodes=nodes,
+          uid_to_node=uid_to_node,
+          uid_to_inputs=uid_to_inputs,
+          node_rank=node_rank,
+          marginal_of=marginal_of,
+          output_paths_by_uid=self.output_paths_by_uid,
+          counter=c,
+        )
+        if updated.counter_end != rec.counter_end:
+          return False, 0
+        new_records.append(updated)
+        relifted += 1
+
+    self.records = new_records
+    self._nodes = nodes
+    self._uid_to_node = uid_to_node
+    self._marginal_of = marginal_of
+    self._rebuild_stmt_indexes()
+    return True, relifted
+
+  def to_graph(self) -> AlgebraicGraph:
+    """Assemble the canonical :class:`AlgebraicGraph` from current lifting records."""
+    nodes = self._nodes
+    uid_to_node = self._uid_to_node
+    marginal_of = self._marginal_of
+    relations: list[AlgebraicRelation] = []
+    buf_div_norm: list[tuple[str, str, str]] = []
+    buf_exp_sub_lse: list[tuple[str, str, str]] = []
+    for rec in self.records:
+      if rec.local_relations:
+        relations.extend(rec.local_relations)
+      if rec.buf_div_norm:
+        buf_div_norm.extend(rec.buf_div_norm)
+      if rec.buf_exp_sub_lse:
+        buf_exp_sub_lse.extend(rec.buf_exp_sub_lse)
+
+    # Resolve output node IDs
+    out_ids: list[str] = []
+    for r in self.fn.results:
+      uid = (
+        r.buf.uid
+        if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
+        else (r.uid if isinstance(r, ir.Var) else -1)
+      )
+      if uid in uid_to_node:
+        out_ids.append(uid_to_node[uid])
+
+    # Derive cross-node AlgebraicRelations
+    # 1. SharedInputs among ReduceExpr / RecurrenceExpr / ScatterExpr compute nodes
+    compute_nodes = [
+      (nid, n)
+      for nid, n in nodes.items()
+      if isinstance(n, (ReduceExpr, RecurrenceExpr, ScatterExpr)) and getattr(n, "sources", ())
+    ]
+    if len(compute_nodes) >= 2:
+      for i in range(len(compute_nodes)):
+        ni, node_i = compute_nodes[i]
+        si = set(node_i.sources)
+        for j in range(i + 1, len(compute_nodes)):
+          nj, node_j = compute_nodes[j]
+          shared = sorted(si & set(node_j.sources))
+          if shared:
+            relations.append(SharedInputs((ni, nj), tuple(shared)))
+
+    # 2. EqualReduction (e.g. a = X.sum(0), b = X.sum(1), a.sum() == b.sum() == X.sum((0, 1)))
+    by_canonical_red: dict[tuple[str, str, tuple[int, ...]], list[str]] = defaultdict(list)
+    for nid, sig in marginal_of.items():
+      by_canonical_red[sig].append(nid)
+    for (root_id, op, elim), nids in by_canonical_red.items():
+      if len(nids) >= 2:
+        relations.append(EqualReduction(tuple(nids), root_id, op, elim))
+
+    # 3. Normalized invariants: P = X / b[:, None] (where b = X.sum(axis)) or exp(S - lse[:, None])
+    for out_n, numer_n, denom_n in buf_div_norm:
+      if denom_n in marginal_of:
+        root_id, op, elim = marginal_of[denom_n]
+        if root_id == numer_n and op == "add" and len(elim) == 1:
+          relations.append(Normalized(out_n, numer_n, "add", elim[0], 1.0))
+    for out_n, scores_n, lse_n in buf_exp_sub_lse:
+      if lse_n in marginal_of:
+        root_id, op, elim = marginal_of[lse_n]
+        lse_node = nodes.get(lse_n)
+        is_lse = (
+          isinstance(lse_node, ReduceExpr) and lse_node.law is not None and lse_node.law.canonical_op == "logaddexp"
+        )
+        if root_id == scores_n and is_lse and len(elim) == 1:
+          relations.append(Normalized(out_n, scores_n, "add", elim[0], 1.0))
+
+    return AlgebraicGraph(nodes=dict(nodes), outputs=tuple(out_ids), relations=tuple(relations))
+
+
+def lift_algebraic_graph(
+  fn: ir.Function,
+  input_leaves: list[tuple[str, Any, int]],
+  output_paths_by_uid: dict[int, str],
+) -> AlgebraicGraph:
+  """Lift an elaborated ``ir.Function`` into its canonical :class:`AlgebraicGraph`."""
+  return AlgebraicGraphState.build(fn, input_leaves, output_paths_by_uid).to_graph()
 
 
 def _detect_separable_2d(

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +35,7 @@ from ..errors import InternalError
 from ..syntax import ir
 from .algebraic_graph import (
   AlgebraicGraph,
+  AlgebraicGraphState,
   CondExpr,
   ExpandExpr,
   LoopExpr,
@@ -43,7 +44,6 @@ from .algebraic_graph import (
   RecurrenceExpr,
   ReduceExpr,
   ScatterExpr,
-  lift_algebraic_graph,
 )
 from .algebraic_properties import (
   _ACTIVE_LAW_CACHE,
@@ -558,10 +558,12 @@ class AnalysisContext:
     self._buffer_stmt_readers: dict[int, dict[int, int]] | None = None
     self._buffer_stmt_store_buf: dict[int, int] | None = None
     self._algebraic_graph: AlgebraicGraph | None = None
+    self._graph_state: AlgebraicGraphState | None = None
     self._graph_dirty: bool = False
+    self._graph_full_dirty: bool = False
     self._dirty_graph_nodes: set[str] = set()
+    self._dirty_top_stmt_ids: set[int] = set()
     self._graph_adj: dict[str, set[str]] = {}
-    self._graph_uid_to_nodes: dict[int, set[str]] = {}
     self.algebraic_laws: dict[object, tuple[CoupledGroupLaw, ...]] = {} if algebraic_laws is None else algebraic_laws
     self.stats: dict[str, int] = {
       "def_use_builds": 0,
@@ -574,6 +576,9 @@ class AnalysisContext:
       "buffer_info_incremental_updates": 0,
       "algebraic_graph_builds": 0,
       "algebraic_graph_hits": 0,
+      "graph_full_rebuilds": 0,
+      "graph_incremental_updates": 0,
+      "graph_stmts_relifted": 0,
       "law_cache_hits": 0,
       "law_cache_misses": 0,
       "verifications": 0,
@@ -655,19 +660,44 @@ class AnalysisContext:
 
   @property
   def algebraic_graph(self) -> AlgebraicGraph:
-    if self._algebraic_graph is None or self._graph_dirty:
-      input_leaves, out_paths = _default_graph_io(self.fn)
-      with self.activate():
-        graph = lift_algebraic_graph(self.fn, input_leaves, out_paths)
-      self._algebraic_graph = graph
-      self._graph_dirty = False
-      self._dirty_graph_nodes.clear()
-      self._graph_adj = _graph_adjacency(graph)
-      self._graph_uid_to_nodes = self._index_graph_uids(graph, input_leaves, out_paths)
-      self.stats["algebraic_graph_builds"] += 1
-    else:
+    if self._algebraic_graph is not None and not self._graph_dirty:
       self.stats["algebraic_graph_hits"] += 1
-    return self._algebraic_graph
+      return self._algebraic_graph
+
+    if (
+      self._algebraic_graph is not None
+      and self._graph_dirty
+      and not self._graph_full_dirty
+      and self._graph_state is not None
+      and self._dirty_top_stmt_ids
+    ):
+      with self.activate():
+        ok, num_relifted = self._graph_state.relift_stmts(self._dirty_top_stmt_ids)
+      if ok:
+        graph = self._graph_state.to_graph()
+        self._algebraic_graph = graph
+        self._graph_dirty = False
+        self._dirty_graph_nodes.clear()
+        self._dirty_top_stmt_ids.clear()
+        self._graph_adj = _graph_adjacency(graph)
+        self.stats["graph_incremental_updates"] += 1
+        self.stats["graph_stmts_relifted"] += num_relifted
+        return graph
+
+    input_leaves, out_paths = _default_graph_io(self.fn)
+    with self.activate():
+      state = AlgebraicGraphState.build(self.fn, input_leaves, out_paths)
+    graph = state.to_graph()
+    self._graph_state = state
+    self._algebraic_graph = graph
+    self._graph_dirty = False
+    self._graph_full_dirty = False
+    self._dirty_graph_nodes.clear()
+    self._dirty_top_stmt_ids.clear()
+    self._graph_adj = _graph_adjacency(graph)
+    self.stats["algebraic_graph_builds"] += 1
+    self.stats["graph_full_rebuilds"] += 1
+    return graph
 
   @property
   def dirty_graph_nodes(self) -> frozenset[str]:
@@ -688,46 +718,110 @@ class AnalysisContext:
       return bool(self.algebraic_laws)
     raise ValueError(f"unknown analysis cache name {name!r}")
 
-  def _index_graph_uids(
-    self,
-    graph: AlgebraicGraph,
-    input_leaves: list[tuple[str, Any, int]],
-    out_paths: dict[int, str],
-  ) -> dict[int, set[str]]:
-    uid_map: dict[int, set[str]] = defaultdict(set)
-    for path, p, _ in input_leaves:
-      if isinstance(p, ir.ArrayParam):
-        uid_map[p.buf.uid].add(path)
-      elif isinstance(p, ir.Var):
-        uid_map[p.uid].add(path)
-    for uid, nid in out_paths.items():
-      if nid in graph.nodes:
-        uid_map[uid].add(nid)
-    return dict(uid_map)
+  def _mark_graph_dirty_full(self) -> None:
+    if self._algebraic_graph is None:
+      return
+    self._graph_dirty = True
+    self._graph_full_dirty = True
+    self._dirty_top_stmt_ids.clear()
+    self._dirty_graph_nodes.update(self._algebraic_graph.nodes.keys())
 
   def _mark_graph_dirty_for_stmts(self, stmts: Iterable[ir.Stmt] | None) -> None:
     if self._algebraic_graph is None:
       return
-    self._graph_dirty = True
-    if stmts is None:
-      self._dirty_graph_nodes.update(self._algebraic_graph.nodes.keys())
+    if stmts is None or self._graph_state is None or self._graph_full_dirty:
+      self._mark_graph_dirty_full()
       return
-    touched_uids: set[int] = set()
-    for st in stmts:
-      for sub in ir.walk_stmts([st]):
-        for v in ir.stmt_defs(sub):
-          touched_uids.add(v.uid)
-        for e in ir.stmt_exprs(sub):
-          for x in ir.walk_expr(e):
-            if isinstance(x, ir.Var):
-              touched_uids.add(x.uid)
-    seeds: set[str] = set()
-    for uid in touched_uids:
-      seeds.update(self._graph_uid_to_nodes.get(uid, ()))
-    if seeds:
-      self._dirty_graph_nodes.update(_connected_component(self._graph_adj, seeds))
-    else:
-      self._dirty_graph_nodes.update(self._algebraic_graph.nodes.keys())
+
+    stmts_list = list(stmts)
+    if not stmts_list:
+      return
+
+    top_sids: set[int] = set()
+    for st in stmts_list:
+      top_sid = self._graph_state.sub_stmt_to_top.get(id(st))
+      if top_sid is None:
+        self._mark_graph_dirty_full()
+        return
+      top_sids.add(top_sid)
+
+    # Propagate forward along top-level dataflow edges to find emitted graph nodes
+    # belonging to the affected component(s), leaving disconnected components clean.
+    dirty_def_uids: set[int] = set()
+    affected_top_sids = set(top_sids)
+    seed_nodes: set[str] = set()
+    for rec in self._graph_state.records:
+      if rec.stmt_id in affected_top_sids:
+        dirty_def_uids.update(rec.def_uids)
+        seed_nodes.update(rec.emitted_nodes.keys())
+      elif rec.read_uids & dirty_def_uids:
+        affected_top_sids.add(rec.stmt_id)
+        dirty_def_uids.update(rec.def_uids)
+        seed_nodes.update(rec.emitted_nodes.keys())
+
+    comp_nodes = _connected_component(self._graph_adj, seed_nodes) if seed_nodes else set()
+    for nid in comp_nodes:
+      owner_sid = self._graph_state.node_to_top_stmt.get(nid)
+      if owner_sid is not None:
+        affected_top_sids.add(owner_sid)
+
+    self._graph_dirty = True
+    self._dirty_top_stmt_ids.update(affected_top_sids)
+    self._dirty_graph_nodes.update(comp_nodes)
+
+  def _update_buffer_readers_for_stmt(self, stmt: ir.Stmt) -> None:
+    """Incrementally update ``_buffer_info.readers`` for ``stmt``'s subtree,
+    or invalidate ``_buffer_info`` if any sub-statement affects allocations,
+    escapes, aliases, or store targets."""
+    if self._buffer_info is None:
+      return
+    if self._buffer_stmt_readers is None or self._buffer_stmt_store_buf is None:
+      self._buffer_info = None
+      self._buffer_stmt_readers = None
+      self._buffer_stmt_store_buf = None
+      return
+
+    subs = list(ir.walk_stmts([stmt]))
+    for sub in subs:
+      sid = id(sub)
+      if sid not in self._buffer_stmt_readers:
+        self._buffer_info = None
+        self._buffer_stmt_readers = None
+        self._buffer_stmt_store_buf = None
+        return
+      if isinstance(sub, (ir.Alloc, ir.Incref, ir.CallSub, ir.IndexExpand, ir.IndexScatter)):
+        self._buffer_info = None
+        self._buffer_stmt_readers = None
+        self._buffer_stmt_store_buf = None
+        return
+      if isinstance(sub, ir.Assign) and isinstance(sub.var.type, ir.BufType):
+        self._buffer_info = None
+        self._buffer_stmt_readers = None
+        self._buffer_stmt_store_buf = None
+        return
+      if isinstance(sub, ir.Store) and self._buffer_stmt_store_buf.get(sid) != sub.buf.uid:
+        self._buffer_info = None
+        self._buffer_stmt_readers = None
+        self._buffer_stmt_store_buf = None
+        return
+
+    readers = self._buffer_info.readers
+    for sub in subs:
+      sid = id(sub)
+      old_r = self._buffer_stmt_readers[sid]
+      new_r = _stmt_buffer_readers(sub)
+      if old_r == new_r:
+        continue
+      for uid, cnt in old_r.items():
+        nc = readers.get(uid, 0) - cnt
+        if nc > 0:
+          readers[uid] = nc
+        else:
+          readers.pop(uid, None)
+      for uid, cnt in new_r.items():
+        readers[uid] = readers.get(uid, 0) + cnt
+      self._buffer_stmt_readers[sid] = new_r
+    self.stats["buffer_info_incremental_updates"] += 1
 
   # ------------------------------------------------------------------
   # Structural algebraic law helpers
@@ -771,11 +865,12 @@ class AnalysisContext:
     """Notify that an expression inside ``stmt`` was replaced in place.
 
     * Re-indexes ``def_use`` for ``stmt`` only (O(|stmt|)).
-    * Incrementally updates ``buffer_info.readers`` for simple scalar/store
+    * Incrementally updates ``buffer_info.readers`` for simple scalar/store/op
       expression edits, invalidating ``buffer_info`` otherwise.
     * Keeps ``index_facts`` unless ``stmt`` defines/checks integer facts or
       bounds.
-    * Marks affected ``algebraic_graph`` connected component dirty.
+    * Marks only the affected ``algebraic_graph`` connected component dirty
+      for incremental per-component re-lifting.
     * Always preserves ``algebraic_laws``.
     """
     if self._def_use is not None:
@@ -785,40 +880,7 @@ class AnalysisContext:
     if self._index_facts is not None and _subtree_affects_index_facts(stmt):
       self._index_facts = None
 
-    if self._buffer_info is not None:
-      sid = id(stmt)
-      can_inc = (
-        self._buffer_stmt_readers is not None
-        and sid in self._buffer_stmt_readers
-        and (
-          (isinstance(stmt, ir.Assign) and not isinstance(stmt.var.type, ir.BufType))
-          or isinstance(stmt, ir.Check)
-          or (
-            isinstance(stmt, ir.Store)
-            and self._buffer_stmt_store_buf is not None
-            and self._buffer_stmt_store_buf.get(sid) == stmt.buf.uid
-          )
-        )
-      )
-      if can_inc:
-        assert self._buffer_stmt_readers is not None
-        old_r = self._buffer_stmt_readers[sid]
-        new_r = _stmt_buffer_readers(stmt)
-        readers = self._buffer_info.readers
-        for uid, cnt in old_r.items():
-          nc = readers.get(uid, 0) - cnt
-          if nc > 0:
-            readers[uid] = nc
-          else:
-            readers.pop(uid, None)
-        for uid, cnt in new_r.items():
-          readers[uid] = readers.get(uid, 0) + cnt
-        self._buffer_stmt_readers[sid] = new_r
-        self.stats["buffer_info_incremental_updates"] += 1
-      else:
-        self._buffer_info = None
-        self._buffer_stmt_readers = None
-        self._buffer_stmt_store_buf = None
+    self._update_buffer_readers_for_stmt(stmt)
 
     if not isinstance(stmt, (ir.Comment, ir.Release, ir.ReleaseScope)):
       self._mark_graph_dirty_for_stmts((stmt,))
@@ -859,25 +921,44 @@ class AnalysisContext:
       self._buffer_info = None
       self._buffer_stmt_readers = None
       self._buffer_stmt_store_buf = None
-      self._mark_graph_dirty_for_stmts(all_delta)
+      if removed_list or added_list:
+        self._mark_graph_dirty_full()
+      else:
+        self._mark_graph_dirty_for_stmts(modified_list)
       return
 
-    stmts_list = None if stmts is None else list(stmts)
     self._def_use = None
     self._index_facts = None
     self._buffer_info = None
     self._buffer_stmt_readers = None
     self._buffer_stmt_store_buf = None
-    self._mark_graph_dirty_for_stmts(stmts_list)
+    self._mark_graph_dirty_full()
 
-  def notify_bounds_changed(self) -> None:
+  def notify_bounds_changed(self, stmt: ir.Stmt | None = None) -> None:
     """Notify that loop bounds, shapes, or hoisted ``Check``s changed.
 
-    Invalidates ``index_facts`` and marks ``algebraic_graph`` dirty while
-    keeping ``algebraic_laws``.
+    * When ``stmt`` is provided, re-indexes ``stmt`` in ``def_use`` and
+      incrementally updates ``buffer_info.readers`` (invalidating
+      ``buffer_info`` only if unsafe), invalidates ``index_facts``, and marks
+      the affected ``algebraic_graph`` connected component dirty.
+    * When ``stmt`` is ``None``, invalidates ``index_facts``, ``def_use``, and
+      ``buffer_info`` and marks ``algebraic_graph`` full-dirty.
+    * Always preserves ``algebraic_laws``.
     """
     self._index_facts = None
-    self._mark_graph_dirty_for_stmts(None)
+    if stmt is None:
+      self._def_use = None
+      self._buffer_info = None
+      self._buffer_stmt_readers = None
+      self._buffer_stmt_store_buf = None
+      self._mark_graph_dirty_full()
+      return
+
+    if self._def_use is not None:
+      self._def_use.reindex_subtree(stmt)
+      self.stats["def_use_incremental_updates"] += 1
+    self._update_buffer_readers_for_stmt(stmt)
+    self._mark_graph_dirty_for_stmts((stmt,))
 
   def notify_buffer_changed(self) -> None:
     """Notify that buffer allocations, aliases, or stores changed.
@@ -889,7 +970,7 @@ class AnalysisContext:
     self._buffer_stmt_readers = None
     self._buffer_stmt_store_buf = None
     self._def_use = None
-    self._mark_graph_dirty_for_stmts(None)
+    self._mark_graph_dirty_full()
 
   def invalidate_all(self) -> None:
     """Clear all function-scoped caches while preserving ``algebraic_laws``."""
@@ -899,10 +980,12 @@ class AnalysisContext:
     self._buffer_stmt_readers = None
     self._buffer_stmt_store_buf = None
     self._algebraic_graph = None
+    self._graph_state = None
     self._graph_dirty = False
+    self._graph_full_dirty = False
     self._dirty_graph_nodes.clear()
+    self._dirty_top_stmt_ids.clear()
     self._graph_adj.clear()
-    self._graph_uid_to_nodes.clear()
 
   def clear_all(self) -> None:
     """Clear every cache including the structural ``algebraic_laws`` cache."""
