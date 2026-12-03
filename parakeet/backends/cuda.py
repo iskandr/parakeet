@@ -1413,7 +1413,17 @@ class SimulatorDriver:
           "a generated CUDA kernel is not valid C++ (a Parakeet bug - please report it).\n"
           f"  source kept at: {kept}\n" + "\n".join(proc.stderr.splitlines()[:30])
         )
-      os.replace(tmp, out)
+      try:
+        os.link(tmp, out)
+      except FileExistsError:
+        pass
+      except OSError:
+        if not out.exists():
+          try:
+            os.replace(tmp, out)
+          except OSError:
+            if not out.exists():
+              raise
     return out
 
   def to_device(self, host: np.ndarray):

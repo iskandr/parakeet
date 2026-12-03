@@ -679,10 +679,20 @@ class DeviceBase:
         self._state.cache.clear()
         if stack:
           stack[-1].pending = stack[-1].pending or e
+        return 1
       return 0
     if not stack:
       return 1
     token = stack[-1]
+    if token.pending is not None:
+      try:
+        rt = ctypes.c_void_p.from_address(ctx_addr).value
+        call = _PkCall.from_address(rt)
+        call.err_id = -2
+        call.err_code = 1
+      except Exception:  # noqa: BLE001
+        pass
+      return 0
     try:
       plan = token.spec.module.kernels[kernel].device
       if plan is None or plan.failed:

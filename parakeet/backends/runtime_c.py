@@ -516,6 +516,7 @@ static void pk_aligned_free(void* p) {
 }
 
 PK_OUTLINE pk_buf* pk_alloc(pk_call* rt, int64_t count, int64_t itemsize, int zero) {
+  if (PK_UNLIKELY(rt->err_code)) return NULL;
   if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
     pk_fail(rt, PK_ERR_MEMORY, count, itemsize, 0, 0);
     return NULL;
@@ -1008,14 +1009,19 @@ typedef int32_t (*pk_device_fn)(int32_t kernel, void* ctx, int64_t total, int64_
    it frees a buffer it tells the device to drop its copy. */
 PK_OUTLINE void pk_dev_flush(pk_call* rt) {
   rt->dev_live = 0;
-  if (rt->device) ((pk_device_fn)rt->device)(-1, rt, 0, 0);
+  if (rt->device && ((pk_device_fn)rt->device)(-1, rt, 0, 0) != 0) {
+    if (!rt->err_code) { rt->err_id = -2; rt->err_code = 1; }
+  }
 }
 PK_OUTLINE void pk_dev_forget(pk_call* rt, pk_buf* b) {
   if (b && b->refcount == 1 && !(b->flags & PK_EXTERNAL) && rt->device) ((pk_device_fn)rt->device)(-2, b->data, 0, 0);
 }
 PK_OUTLINE void pk_dev_sync_buf(pk_call* rt, pk_buf* b, int write) {
-  if (b && b->data && b->nbytes > 0 && rt->device)
-    ((pk_device_fn)rt->device)(write ? -4 : -3, b->data, b->nbytes, 0);
+  if (b && b->data && b->nbytes > 0 && rt->device) {
+    if (((pk_device_fn)rt->device)(write ? -4 : -3, b->data, b->nbytes, 0) != 0) {
+      if (!rt->err_code) { rt->err_id = -2; rt->err_code = 1; }
+    }
+  }
 }
 #define PK_DEV_SYNC(rt) do { if (PK_UNLIKELY((rt)->dev_live)) pk_dev_flush(rt); } while (0)
 #define PK_DEV_SYNC_READ(rt, b) do { if (PK_UNLIKELY((b) && ((b)->flags & PK_DEV_ONLY))) pk_ensure_host(rt, b); if (PK_UNLIKELY((rt)->dev_live)) pk_dev_sync_buf(rt, b, 0); if (PK_UNLIKELY((b) && ((b)->flags & PK_LAZY_ZERO))) pk_ensure_zero(b); } while (0)
@@ -1023,6 +1029,7 @@ PK_OUTLINE void pk_dev_sync_buf(pk_call* rt, pk_buf* b, int write) {
 
 PK_OUTLINE void pk_parallel_for(pk_call* rt, pk_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;
+  if (PK_UNLIKELY(rt->err_code)) return;
   if (nchunks > 1 && rt->nthreads > 1 && rt->parfor) {
     ((pk_parfor_fn)rt->parfor)(fn, ctx, nchunks, rt->nthreads);
     return;
