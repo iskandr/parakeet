@@ -1778,10 +1778,16 @@ class CudaDevice(DeviceBase):
   def _last_call_key(self) -> int:
     return getattr(self._state, "last_call_key", 0)
 
-  def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
+  @staticmethod
+  def _is_budget_mode() -> bool:
     from ..transforms.memory_budget import is_streaming_active
 
-    budget_mode = config.vram_budget_bytes > 0 or is_streaming_active()
+    mb = config.memory_budget
+    has_explicit_budget = config.vram_budget_bytes > 0 or (isinstance(mb, int) and mb > 0)
+    return has_explicit_budget or is_streaming_active()
+
+  def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
+    budget_mode = self._is_budget_mode()
     if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
       plans = [k.device for k in spec.module.kernels if k.device is not None]
       if any(p.compiled is None and (budget_mode or "gemm_storage" in p.extra.get("tiled", {})) for p in plans):

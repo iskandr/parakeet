@@ -117,11 +117,12 @@ def test_auto_mode_zero_overhead_mru_fast_path_and_unknown_alloc_tolerance():
     filt = mb.run_with_vram_budget(_small_filter, (x,), "c", auto_mode=True)
     np.testing.assert_allclose(filt, x[x > np.float32(0.0)])
 
-    # Verify spec._auto_peak_cache recorded the small peak
+    # Verify spec._auto_peak_cache recorded the small peak under the full cache key
     spec, _, _ = _small_add._prepare((x,), {}, "c")
     cache = getattr(spec, "_auto_peak_cache", {})
-    assert (x.shape,) in cache
-    assert cache[(x.shape,)] <= (16 * 1024**3) >> 1
+    key = mb.auto_footprint_cache_key((x,))
+    assert key in cache
+    assert cache[key] <= (16 * 1024**3) >> 1
 
   # Explicit strict budget must still reject unknown_allocs
   with pytest.raises(MemoryError, match="unknown allocation"):
@@ -200,7 +201,101 @@ def test_cuda_auto_memory_budget_mru_fast_path_on_simulator():
       np.testing.assert_allclose(r2, x * x)
       assert _sq._mru is not None
       spec = _sq.specializations[0]
-      assert (x.shape,) in getattr(spec, "_auto_peak_cache", {})
+      key = mb.auto_footprint_cache_key((x,))
+      assert key in getattr(spec, "_auto_peak_cache", {})
+  finally:
+    if old_sim is None:
+      os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
+    else:
+      os.environ["PARAKEET_CUDA_SIMULATE"] = old_sim
+    from parakeet.backends.cuda import CudaDevice
+
+    CudaDevice._instance = None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_codex_pr282_scalar_extents_live_pressure_kwargs_and_exact_alloc(monkeypatch):
+  """Regression tests for all 4 Codex findings on PR #282:
+  1. Scalar allocation extents (make(8) -> make(16384)) must not reuse cached small peak.
+  2. Warm MRU call under live free VRAM drop must re-enter chunked streaming (and refused calls are never cached).
+  3. Keyword calls (make(n=16384), row_scale(x=arr)) must honor both auto and explicit budgets.
+  4. Explicit memory_budget='...' and vram_budget_bytes=... must configure exact_alloc identically."""
+  import os
+
+  old_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
+  os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
+  try:
+    from parakeet.backends.cuda import CudaDevice
+
+    CudaDevice._instance = None
+
+    # 1 & 3. Scalar allocation extents + keyword calls (both auto and explicit budgets)
+    @par.jit(backend="cuda")
+    def _make(n):
+      return np.arange(n)
+
+    with override_cuda_mem_info(lambda: (65536, 1048576)), par.options(memory_budget="auto"):
+      out_small = _make(8)
+      np.testing.assert_array_equal(out_small, np.arange(8))
+      with pytest.raises(MemoryError):
+        _make(16384)
+      # Retry must still raise MemoryError (never cached after refusal)
+      with pytest.raises(MemoryError):
+        _make(16384)
+      # Keyword call must also enforce budget
+      with pytest.raises(MemoryError):
+        _make(n=16384)
+
+    with par.options(backend="c", memory_budget=51200):
+      with pytest.raises(MemoryError):
+        _make(n=16384)
+
+    # Keyword call that IS streamable must stream cleanly under explicit & auto budgets
+    @par.jit(backend="c")
+    def _kw_scale(x, factor=np.float32(2.0)):
+      return x * factor
+
+    arr = np.arange(512, dtype=np.float32)
+    with par.options(memory_budget=1024):
+      got_kw = _kw_scale(x=arr)
+    np.testing.assert_allclose(got_kw, arr * np.float32(2.0))
+
+    # 2. Warm MRU call must re-enter streaming when live free VRAM drops
+    CudaDevice._instance = None
+
+    @par.jit(backend="cuda")
+    def _sq(x):
+      return x * x
+
+    x4k = np.arange(4096, dtype=np.float32)
+    live_free = [65536]
+    chunks_seen: list[int] = []
+    orig_run_chunk = mb._run_chunk_direct
+
+    def _spy_chunk(jfn, cargs, bname):
+      chunks_seen.append(cargs[0].shape[0])
+      return orig_run_chunk(jfn, cargs, bname)
+
+    monkeypatch.setattr(mb, "_run_chunk_direct", _spy_chunk)
+
+    with override_cuda_mem_info(lambda: (live_free[0], 1048576)), par.options(memory_budget="auto"):
+      r_warm = _sq(x4k)
+      np.testing.assert_allclose(r_warm, x4k * x4k)
+      assert chunks_seen == []  # fit in 64 KiB * 0.8 = 51.2 KiB (32 KiB peak)
+      # Drop live free VRAM to 8 KiB -> identical warm call must stream in chunks!
+      live_free[0] = 8192
+      r_pressured = _sq(x4k)
+      np.testing.assert_allclose(r_pressured, x4k * x4k)
+      assert len(chunks_seen) >= 4
+      assert sum(chunks_seen) == 4096
+
+    # 4. Explicit memory_budget="4GiB" and vram_budget_bytes=4*1024**3 both enable exact_alloc
+    with par.options(vram_budget_bytes=0, memory_budget="4GiB"):
+      assert CudaDevice._is_budget_mode() is True
+    with par.options(vram_budget_bytes=4 * 1024**3, memory_budget="auto"):
+      assert CudaDevice._is_budget_mode() is True
+    with par.options(vram_budget_bytes=0, memory_budget="auto"):
+      assert CudaDevice._is_budget_mode() is False
   finally:
     if old_sim is None:
       os.environ.pop("PARAKEET_CUDA_SIMULATE", None)

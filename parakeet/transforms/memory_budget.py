@@ -2720,15 +2720,38 @@ def _maybe_release_cuda_arenas(backend_name: str) -> None:
     release_cached_cuda_arenas()
 
 
+def auto_footprint_cache_key(args: tuple) -> tuple | None:
+  """Build a sound cache key capturing all array shapes/dtypes and scalar extents.
+
+  Returns ``None`` if any argument is an unguarded container (list, dict, dataclass, etc.)
+  whose inner dimensions could vary across calls.
+  """
+  parts: list[Any] = []
+  for a in args:
+    if isinstance(a, np.ndarray):
+      parts.append(("arr", a.shape, a.dtype))
+    elif isinstance(a, (bool, np.bool_)):
+      parts.append(("bool", bool(a)))
+    elif isinstance(a, (int, np.integer)):
+      parts.append(("int", int(a)))
+    elif isinstance(a, (float, np.floating)):
+      parts.append(("float", type(a)))
+    else:
+      return None
+  return tuple(parts)
+
+
 def _record_auto_peak(spec, args: tuple, peak_bytes: int) -> None:
+  cache_key = auto_footprint_cache_key(args)
+  if cache_key is None:
+    return
   cache = getattr(spec, "_auto_peak_cache", None)
   if cache is None:
     cache = {}
     spec._auto_peak_cache = cache
   if len(cache) >= 64:
     cache.clear()
-  shape_key = tuple(a.shape for a in args if isinstance(a, np.ndarray))
-  cache[shape_key] = peak_bytes
+  cache[cache_key] = peak_bytes
 
 
 def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None:
@@ -2744,16 +2767,33 @@ def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None
   return max(1, int(free_b * safety_ratio)), free_b, total_b
 
 
+def _bind_kwargs_to_positional(fn, args: tuple, kwargs: dict) -> tuple | None:
+  """Bind ``(args, kwargs)`` to positional ``args`` if all parameters are positional-bindable."""
+  if not kwargs:
+    return args
+  import inspect
+
+  try:
+    bound = inspect.signature(fn).bind(*args, **kwargs)
+    bound.apply_defaults()
+  except (TypeError, ValueError):
+    return None
+  if bound.kwargs:
+    return None
+  return tuple(bound.args)
+
+
 def run_with_vram_budget(
   jfn,
   args: tuple,
   backend_name: str,
   *,
+  kwargs: dict | None = None,
   budget_override: int | None = None,
   auto_mode: bool = False,
   mem_info: tuple[int, int] | None = None,
 ):
-  """Execute ``jfn(*args)`` honoring ``config.memory_budget`` / ``config.vram_budget_bytes``.
+  """Execute ``jfn(*args, **kwargs)`` honoring ``config.memory_budget`` / ``config.vram_budget_bytes``.
 
   - Fits within budget: executes directly with zero chunking overhead (and zero
     arena eviction in ``auto_mode`` so CUDA Graphs and warm arenas stay hot).
@@ -2764,8 +2804,16 @@ def run_with_vram_budget(
     ``auto_mode`` to adapt to external VRAM pressure.
   - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
   """
+  call_kwargs = dict(kwargs) if kwargs else {}
   if getattr(_stream_state, "active", False):
-    return _run_chunk_direct(jfn, args, backend_name)
+    if not call_kwargs:
+      return _run_chunk_direct(jfn, args, backend_name)
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+    res = spec._run(leaves)
+    for original, converted in fixups:
+      if original.flags.writeable:
+        np.copyto(original, converted, casting="unsafe")
+    return res
 
   free_vram = 0
   total_vram = 0
@@ -2774,12 +2822,22 @@ def run_with_vram_budget(
     if info is None:
       live = _live_cuda_budget()
       if live is None:
-        return _run_chunk_direct(jfn, args, backend_name)
+        spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
       budget, free_vram, total_vram = live
     else:
       free_vram, total_vram = info
       if total_vram <= 0:
-        return _run_chunk_direct(jfn, args, backend_name)
+        spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+        res = spec._run(leaves)
+        for original, converted in fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+        return res
       budget = max(1, int(free_vram * 0.80))
   else:
     # Explicit strict budget: evict any idle CUDA arenas/freelist blocks before budgeting.
@@ -2791,9 +2849,14 @@ def run_with_vram_budget(
     elif isinstance(config.memory_budget, int) and config.memory_budget > 0:
       budget = int(config.memory_budget)
     else:
-      return _run_chunk_direct(jfn, args, backend_name)
+      spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+      res = spec._run(leaves)
+      for original, converted in fixups:
+        if original.flags.writeable:
+          np.copyto(original, converted, casting="unsafe")
+      return res
 
-  spec, leaves, fixups = jfn._prepare(args, {}, backend_name)
+  spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
 
@@ -2802,7 +2865,7 @@ def run_with_vram_budget(
     # VRAM should execute normally in default auto mode rather than failing admission.
     if report.unknown_allocs:
       if report.peak_bytes <= budget and report.input_bytes <= int(free_vram * 0.50):
-        if report.input_bytes <= (total_vram >> 2) and report.peak_bytes <= (total_vram >> 1):
+        if not call_kwargs and report.input_bytes <= (total_vram >> 2) and report.peak_bytes <= budget:
           _record_auto_peak(spec, args, max(report.peak_bytes, report.input_bytes))
         res = spec._run(leaves)
         for original, converted in fixups:
@@ -2826,8 +2889,9 @@ def run_with_vram_budget(
         budget,
         f"cannot prove memory within live VRAM budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
       )
-    _record_auto_peak(spec, args, report.peak_bytes)
     if report.peak_bytes <= budget:
+      if not call_kwargs:
+        _record_auto_peak(spec, args, report.peak_bytes)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
@@ -2839,6 +2903,8 @@ def run_with_vram_budget(
     if live2 is not None:
       budget, free_vram, total_vram = live2
       if report.peak_bytes <= budget:
+        if not call_kwargs:
+          _record_auto_peak(spec, args, report.peak_bytes)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
@@ -2861,6 +2927,18 @@ def run_with_vram_budget(
         return res
       finally:
         _maybe_release_cuda_arenas(backend_name)
+
+  # Bind keyword arguments into positional args before chunk-streaming admission.
+  if call_kwargs:
+    bound_args = _bind_kwargs_to_positional(jfn.fn, args, call_kwargs)
+    if bound_args is None:
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        "keyword-only or variadic keyword arguments cannot be chunk-streamed",
+      )
+    args = bound_args
 
   # Only pure ndarray/scalar positional calls are auto-streamed
   if not all(isinstance(a, (np.ndarray, int, float, bool, np.generic)) for a in args):
