@@ -1080,10 +1080,15 @@ class _Bufferizer:
             read_buf_uids.add(tb.buf_var.uid)
 
     dst_bindings: list[_BufferBinding] = []
+    claimed_buf_uids: set[int] = set()
     for init_t, res_t in zip(s.init_tensors, s.result_tensors):
       init_b = self.tensor_bindings[init_t.uid]
-      self_read = init_b.buf_var.uid in read_buf_uids
-      dst_bindings.append(self._prepare_mutated_binding(init_t, res_t, live_after, scope, out, force_cow=self_read))
+      buf_uid = init_b.buf_var.uid
+      must_cow = (buf_uid in read_buf_uids) or (buf_uid in claimed_buf_uids)
+      db = self._prepare_mutated_binding(init_t, res_t, live_after, scope, out, force_cow=must_cow)
+      if db.buf_var.uid == buf_uid:
+        claimed_buf_uids.add(buf_uid)
+      dst_bindings.append(db)
 
     sc_scope = ir.Scope("scatter", parent=scope)
     body = self._lower_block(s.body, sc_scope, top_level=False)

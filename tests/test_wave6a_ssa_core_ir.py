@@ -857,6 +857,129 @@ def test_bufferize_self_reading_scatter_forces_cow():
   assert _compile_and_run_scalar_ir_fn(ir_sc) == pytest.approx(16.0)
 
 
+def test_bufferize_aliased_multi_output_scatter_independent_storage():
+  """Regression (Codex P1): multi-output ``SSAScatter`` with aliased ``init_tensor``s
+  MUST give every output independent storage (at most one in-place reuse per backing
+  buffer, with all COW copies reading pristine initial contents before scatter writes)."""
+
+  # 1. Exact Codex repro: init_tensor=(base, base) with 6 elements, two ordered assigns
+  #    writing 1.0 and 2.0 to dest=i, reducing sum(a[i] + b[i]) -> 6*(1+2) = 18.0 (NOT 24.0!).
+  def build_aliased_full(base, n):
+    si = ir.Var("si", Int64)
+    a = SSAVal("a", TensorType(Float64, (n,)))
+    b = SSAVal("b", TensorType(Float64, (n,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    scat = SSAScatter(
+      shape=(n,),
+      indices=(si,),
+      updates=(
+        SSAScatterUpdate(ir.Const(1.0, Float64), "assign"),
+        SSAScatterUpdate(ir.Const(2.0, Float64), "assign"),
+      ),
+      dests=(si,),
+      init_tensor=(base, base),
+      result=(a, b),
+      ordered=True,
+      dest_size=n,
+    )
+    red = SSAReduce(
+      (n,),
+      (ri,),
+      (_make_add_fold(ops.prim("add", (TensorGet(a, (ri,)), TensorGet(b, (ri,))), Float64)),),
+      [],
+      (out,),
+    )
+    return [scat, red], out
+
+  ir_full = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("aliased_scatter_full", 6, build_aliased_full)))
+  assert ir_full._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_full._ssa_bufferize_stats["inplace_reuses"] <= 1
+  assert _compile_and_run_scalar_ir_fn(ir_full) == pytest.approx(18.0)
+
+  # 2. Sparse update on init_tensor=(base, base) proving COW copy happens BEFORE in-place write:
+  #    base = [1, 2, 3, 4, 5, 6] (sum = 21); scatter only updates index 0 with (100.0, 200.0).
+  #    a = [100, 2, 3, 4, 5, 6] (sum = 120), b = [200, 2, 3, 4, 5, 6] (sum = 220) => total 340.0!
+  def build_aliased_sparse(base, n):
+    si = ir.Var("si", Int64)
+    a = SSAVal("a", TensorType(Float64, (n,)))
+    b = SSAVal("b", TensorType(Float64, (n,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    scat = SSAScatter(
+      shape=(ir.Const(1, Int64),),
+      indices=(si,),
+      updates=(
+        SSAScatterUpdate(ir.Const(100.0, Float64), "assign"),
+        SSAScatterUpdate(ir.Const(200.0, Float64), "assign"),
+      ),
+      dests=(ops.ZERO,),
+      init_tensor=(base, base),
+      result=(a, b),
+      ordered=True,
+      dest_size=n,
+    )
+    red = SSAReduce(
+      (n,),
+      (ri,),
+      (_make_add_fold(ops.prim("add", (TensorGet(a, (ri,)), TensorGet(b, (ri,))), Float64)),),
+      [],
+      (out,),
+    )
+    return [scat, red], out
+
+  ir_sparse = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("aliased_scatter_sparse", 6, build_aliased_sparse)))
+  assert ir_sparse._ssa_bufferize_stats["cow_allocs"] >= 1
+  assert ir_sparse._ssa_bufferize_stats["inplace_reuses"] <= 1
+  assert _compile_and_run_scalar_ir_fn(ir_sparse) == pytest.approx(340.0)
+
+  # 3. Overlapping SliceViews of the same backing buffer:
+  #    base = [1, 2, 3, 4, 5, 6]; v0 = base[0:4] ([1,2,3,4]), v1 = base[2:6] ([3,4,5,6]).
+  #    Update index 0 of both with (10.0, 20.0):
+  #    a = [10, 2, 3, 4] (sum = 19), b = [20, 4, 5, 6] (sum = 35) => total 54.0!
+  def build_aliased_views(base, n):
+    vlen = ir.Const(4, Int64)
+    v0 = SSAVal("v0", TensorType(Float64, (vlen,)))
+    v1 = SSAVal("v1", TensorType(Float64, (vlen,)))
+    si = ir.Var("si", Int64)
+    a = SSAVal("a", TensorType(Float64, (vlen,)))
+    b = SSAVal("b", TensorType(Float64, (vlen,)))
+    ri = ir.Var("ri", Int64)
+    out = SSAVal("out", Float64)
+    return (
+      [
+        SliceView(v0, base, (ir.Const(0, Int64),), (ir.Const(4, Int64),), (ops.ONE,), view_of=base),
+        SliceView(v1, base, (ir.Const(2, Int64),), (ir.Const(6, Int64),), (ops.ONE,), view_of=base),
+        SSAScatter(
+          shape=(ir.Const(1, Int64),),
+          indices=(si,),
+          updates=(
+            SSAScatterUpdate(ir.Const(10.0, Float64), "assign"),
+            SSAScatterUpdate(ir.Const(20.0, Float64), "assign"),
+          ),
+          dests=(ops.ZERO,),
+          init_tensor=(v0, v1),
+          result=(a, b),
+          ordered=True,
+          dest_size=vlen,
+        ),
+        SSAReduce(
+          (vlen,),
+          (ri,),
+          (_make_add_fold(ops.prim("add", (TensorGet(a, (ri,)), TensorGet(b, (ri,))), Float64)),),
+          [],
+          (out,),
+        ),
+      ],
+      out,
+    )
+
+  ir_views = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("aliased_scatter_views", 6, build_aliased_views)))
+  assert ir_views._ssa_bufferize_stats["cow_allocs"] == 2
+  assert ir_views._ssa_bufferize_stats["inplace_reuses"] == 0
+  assert _compile_and_run_scalar_ir_fn(ir_views) == pytest.approx(54.0)
+
+
 def test_fancy_indexing_set_dual_pipeline():
   """Regression (Codex P1): combined integer-array and boolean-mask assignments
   where lifted ``SSAExpand`` total feeds a legacy ``IndexMap`` shape."""
