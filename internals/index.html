@@ -27,7 +27,7 @@
     
     
       
-        <title>Compiler pipeline - Parakeet</title>
+        <title>Pipeline - Parakeet</title>
       
     
     
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Compiler pipeline
+              Pipeline
             
           </span>
         </div>
@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -538,7 +538,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -566,63 +566,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -650,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -678,7 +622,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -706,7 +706,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -734,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -821,7 +821,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -849,7 +849,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -877,7 +877,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -964,7 +964,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -992,7 +992,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1093,7 +1093,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1111,7 +1111,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1192,10 +1192,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#lowered-ir" class="md-nav__link">
+  <a href="#tiling-chunking-bufferization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. Lowered IR &amp; target-hull verification
+        6. Tiling, out-of-core chunking &amp; bufferization
       
     </span>
   </a>
@@ -1203,10 +1203,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#7-vram-budget-streaming-target-codegen-optional-vendor-blas" class="md-nav__link">
+  <a href="#lowered-ir" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. VRAM budget streaming, target codegen &amp; optional vendor BLAS
+        7. Lowered IR, target scheduling &amp; target-hull verification
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-target-codegen-late-vendor-library-matching" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Target codegen &amp; late vendor-library matching
       
     </span>
   </a>
@@ -1236,7 +1247,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1264,7 +1275,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1292,7 +1303,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1320,7 +1331,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1435,7 +1446,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1650,10 +1661,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#lowered-ir" class="md-nav__link">
+  <a href="#tiling-chunking-bufferization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. Lowered IR &amp; target-hull verification
+        6. Tiling, out-of-core chunking &amp; bufferization
       
     </span>
   </a>
@@ -1661,10 +1672,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#7-vram-budget-streaming-target-codegen-optional-vendor-blas" class="md-nav__link">
+  <a href="#lowered-ir" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. VRAM budget streaming, target codegen &amp; optional vendor BLAS
+        7. Lowered IR, target scheduling &amp; target-hull verification
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-target-codegen-late-vendor-library-matching" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Target codegen &amp; late vendor-library matching
       
     </span>
   </a>
@@ -1740,16 +1762,61 @@
 
 
 <h1 id="compiler-pipeline">Compiler pipeline<a class="headerlink" href="#compiler-pipeline" title="Permanent link">&para;</a></h1>
-<p>This page traces Parakeet's end-to-end compilation pipeline on <code>master</code> — from
-call-time specialization, direct staged elaboration (and autodiff) into
-coordinate-driven <code>Index*</code> IR, repeated-block outlining (<code>CallSub</code>), the opt-in
-5-op value-level SSA bridge (<code>parakeet/ssa/</code>), <code>AlgebraicGraph</code> rewrites and
-monoidal tiling, through loop lowering, VRAM budget streaming, and multi-target
-C, Apple Metal, and NVIDIA CUDA code generation.</p>
+<p>Parakeet compiles a specialized Python function in seven stages: call-time
+specialization, staged elaboration and autodiff, repeated-block outlining,
+algebraic normalization and fusion, tiling / out-of-core chunking /
+bufferization, target scheduling and lowering, and native code generation with
+late vendor-library matching.</p>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Compiler term</th>
+<th>What happens in Parakeet</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>1</strong></td>
+<td><strong>Call-Time Specialization</strong></td>
+<td>Classifies dtypes, ranks, <code>LayoutKey</code>, scalar/struct schemas, and power-of-2 alignment buckets (<code>DimInfo</code>)</td>
+</tr>
+<tr>
+<td><strong>2</strong></td>
+<td><strong>Front-End Elaboration &amp; Autodiff</strong></td>
+<td>Staged interpreter lowers Python / NumPy / <code>par.*</code> syntax directly into coordinate-driven <code>Index*</code> operators (and <code>grad</code>/<code>jvp</code>/<code>hvp</code> adjoints); dissolves Python structs</td>
+</tr>
+<tr>
+<td><strong>3</strong></td>
+<td><strong>Repeated-Block Outlining</strong></td>
+<td>Fingerprints homogeneous layers and outlines each equivalence class into <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> ($O(1)$ compile time in depth <code>L</code>)</td>
+</tr>
+<tr>
+<td><strong>4</strong></td>
+<td><strong>Algebraic Normalization &amp; Fusion</strong></td>
+<td>Shared <code>AnalysisContext</code>, opt-in 5-op SSA bridge (<code>parakeet/ssa/</code>), <code>AlgebraicGraph</code> rewrites, GVE, contraction reassociation, and producer-consumer / sibling fusion</td>
+</tr>
+<tr>
+<td><strong>5</strong></td>
+<td><strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong></td>
+<td>On-chip cache/SRAM tiling (<code>IndexTile</code>, <code>MonoidalTilePlan</code>, <code>SharedTilePlan</code>, <code>WavefrontBlocking</code>), live-VRAM out-of-core chunking (<code>memory_budget="auto"</code> via <code>cuMemGetInfo</code>), and alias-safe bufferization / arena planning</td>
+</tr>
+<tr>
+<td><strong>6</strong></td>
+<td><strong>Target Scheduling &amp; Lowering</strong></td>
+<td>Attaches <code>OpSchedule</code> (CPU threads/SIMD, GPU grid/block/warp/Tensor-Core geometry), lowers to <code>ParLoop</code> / <code>ForRange</code>, verifies <code>verify_target_hull</code>, and plans CUDA Graph DAGs</td>
+</tr>
+<tr>
+<td><strong>7</strong></td>
+<td><strong>Code Generation &amp; Late Vendor-Library Matching</strong></td>
+<td>Emits C99, Apple Metal (MSL), CUDA C++ / Direct PTX (<code>mma.sync</code>, <code>cp.async</code>), and late-matches eligible dense contractions to <code>cblas_?gemm</code> / <code>cublasLt</code> when compiled fusion does not win</td>
+</tr>
+</tbody>
+</table>
 <figure>
-  <img alt="Parakeet compiler visual abstract: today's shipping pipeline from Python array syntax through direct staged elaboration and autodiff, opt-in 5-op SSA bridge, Index* algebraic optimization and tiling, to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS, plus the in-progress Wave 6 target architecture" src="../assets/diag-compiler-overview.svg" />
+  <img alt="Parakeet compiler visual abstract: shipping pipeline from Python array syntax through direct staged elaboration, algebraic normalization and fusion, explicit tiling/out-of-core chunking/bufferization, to C/OpenMP, Metal, CUDA/PTX, and late vendor BLAS, plus the Wave 6 SSA target order" src="../assets/diag-compiler-overview.svg" />
 <br />
-<figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code> (Stages 1–5), including the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>, default <code>False</code>), alongside the in-progress Wave 6 target architecture (<code>#253</code> / <code>#133</code>).</figcaption>
+<figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
 </figure>
 <figure>
   <img alt="Worked graphical abstract: exact 1-NN from broadcasted Python through two-tier specialization, semantic operator IR, algebraic fusion and online monoid tiling to a single-pass CUDA kernel" src="../assets/parakeet-compiler-pipeline.svg" />
@@ -1985,7 +2052,29 @@ individual passes via <code>config.skip_transforms</code>. When <code>config.ver
 </tr>
 </tbody>
 </table>
-<h2 id="lowered-ir">6. Lowered IR &amp; target-hull verification<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
+<h2 id="tiling-chunking-bufferization">6. Tiling, out-of-core chunking &amp; bufferization<a class="headerlink" href="#tiling-chunking-bufferization" title="Permanent link">&para;</a></h2>
+<p>Space-time decomposition and memory planning happen across three coordinated levels:</p>
+<ul>
+<li><strong>On-chip tiling (L1/L2 cache &amp; GPU SRAM):</strong> <code>monoid_tile.py</code>, <code>tile_scan.py</code>,
+  <code>pairwise_fold.py</code>, <code>wavefront_blocking.py</code>, and <code>tiling.py</code> emit
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> plans so contractions,
+  rescaled-monoid reductions (FlashAttention, Cut Cross-Entropy, RBF), scans,
+  and stencils stay resident in cache or GPU shared memory without materializing
+  $O(N^2)$ intermediates.</li>
+<li><strong>Out-of-core chunking / streaming (<code>memory_budget.py</code>):</strong> estimates peak live
+  input + intermediate bytes via sweep-line liveness (<code>par.estimate_memory_footprint</code>).
+  With <code>config.memory_budget = "auto"</code> (default on CUDA), Parakeet queries live
+  free VRAM (<code>cuMemGetInfo</code>), uses a zero-overhead fast path when inputs fit
+  comfortably in VRAM, evicts idle cached arenas when pressure rises, and
+  automatically strip-mines algebraically streamable operations into bounded
+  chunks — re-checking live <code>cuMemGetInfo</code> between chunks to adapt to external
+  VRAM pressure.</li>
+<li><strong>Bufferization &amp; storage planning:</strong> maps tensor values to concrete scoped
+  buffers (<code>Alloc</code> / <code>Load</code> / <code>Store</code> / <code>Release</code>) with liveness-based arena
+  packing on CUDA and copy-on-write alias guards (<code>bufferize_ssa_to_ir</code> in the
+  5-op SSA path).</li>
+</ul>
+<h2 id="lowered-ir">7. Lowered IR, target scheduling &amp; target-hull verification<a class="headerlink" href="#lowered-ir" title="Permanent link">&para;</a></h2>
 <p>Lowering (<code>lowering.py</code>) turns all operator statements into scalar <code>ForRange</code>
 loops and one parallel loop construct, <code>ParLoop</code>, followed by
 <code>verify_target_hull</code> (<code>verify.py</code>) to reject GPU-incompatible loops before
@@ -1998,13 +2087,8 @@ refcounting applies only to escaping results).</p>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">ir</span><span class="p">)</span>                  <span class="c1"># lowered loop IR after all passes</span>
 </code></pre></div>
 <p>Trace every pass that modifies a function with <code>fn.trace_passes(*args, _trace=cb)</code>.</p>
-<h2 id="7-vram-budget-streaming-target-codegen-optional-vendor-blas">7. VRAM budget streaming, target codegen &amp; optional vendor BLAS<a class="headerlink" href="#7-vram-budget-streaming-target-codegen-optional-vendor-blas" title="Permanent link">&para;</a></h2>
+<h2 id="8-target-codegen-late-vendor-library-matching">8. Target codegen &amp; late vendor-library matching<a class="headerlink" href="#8-target-codegen-late-vendor-library-matching" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>VRAM budget streaming (<code>memory_budget.py</code>):</strong> estimates peak live input +
-  intermediate bytes via sweep-line analysis (<code>par.estimate_memory_footprint</code>).
-  When <code>config.vram_budget_bytes &gt; 0</code> is exceeded, algebraically streamable
-  maps, associative reductions, and scans automatically execute in bounded
-  axis-0 chunks.</li>
 <li><strong>Shared C-family scalar core (<code>backends/cfamily.py</code>):</strong> CPU, Metal, and CUDA
   share identical scalar math helpers (NumPy floor div/mod, NaN-propagating
   min/max, counter-based RNG).</li>
@@ -2066,7 +2150,7 @@ value-level SSA core, bufferized <code>Index*</code> primitives, <code>IndexTile
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../benchmarks-archive/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Earlier hardware baselines">
+          <a href="../benchmarks-archive/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Archive">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2076,20 +2160,20 @@ value-level SSA core, bufferized <code>Index*</code> primitives, <code>IndexTile
                 Previous
               </span>
               <div class="md-ellipsis">
-                Earlier hardware baselines
+                Archive
               </div>
             </div>
           </a>
         
         
           
-          <a href="../primitives/" class="md-footer__link md-footer__link--next" aria-label="Next: Five-op SSA IR &amp; tiling">
+          <a href="../primitives/" class="md-footer__link md-footer__link--next" aria-label="Next: Core IR &amp; tiling">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Five-op SSA IR & tiling
+                Core IR & tiling
               </div>
             </div>
             <div class="md-footer__button md-icon">

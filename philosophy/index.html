@@ -27,7 +27,7 @@
     
     
       
-        <title>Design & boundaries - Parakeet</title>
+        <title>Design & history - Parakeet</title>
       
     
     
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Design & boundaries
+              Design & history
             
           </span>
         </div>
@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -538,7 +538,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -566,63 +566,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -650,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -678,7 +622,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -706,7 +706,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -734,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -821,7 +821,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -849,7 +849,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -877,7 +877,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -964,7 +964,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -992,7 +992,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1084,7 +1084,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1112,7 +1112,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1140,7 +1140,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1168,7 +1168,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1205,7 +1205,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1223,7 +1223,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1247,17 +1247,6 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
-      
-        <li class="md-nav__item">
-  <a href="#design-rationale-tradeoffs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Design rationale &amp; tradeoffs
-      
-    </span>
-  </a>
-  
-</li>
       
         <li class="md-nav__item">
   <a href="#origins-and-research-lineage" class="md-nav__link">
@@ -1391,7 +1380,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1551,17 +1540,6 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#design-rationale-tradeoffs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Design rationale &amp; tradeoffs
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#origins-and-research-lineage" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1652,49 +1630,39 @@
 
 
 <h1 id="design-boundaries-and-history">Design, boundaries, and history<a class="headerlink" href="#design-boundaries-and-history" title="Permanent link">&para;</a></h1>
-<p>After the <a href="../internals/">compiler pipeline</a> and <a href="../primitives/">IR overview</a>,
-this page explains the tradeoffs and explicit boundaries behind those choices.</p>
-<h2 id="design-rationale-tradeoffs">Design rationale &amp; tradeoffs<a class="headerlink" href="#design-rationale-tradeoffs" title="Permanent link">&para;</a></h2>
-<p>Numerical Python sits between two worlds. <strong>NumPy</strong> gives concise code and fast
-kernels for individual calls, but composing expressions allocates temporary
-arrays and sweeps DRAM on every step, and anything outside built-in ufuncs falls
-back to slow CPython loops. <strong>C/CUDA compilers</strong> emit fast scalar loops, but
-once array expressions are flattened into imperative <code>for</code> loops, high-level
-mathematical structure (independence, associativity, distributivity, reuse) is
-lost and must be painfully recovered by dependence analysis.</p>
-<p>Parakeet bridges that gap with one guiding idea: <strong>keep array programs in
-algebraic operator form (<code>Index*</code> primitives + <code>AlgebraicGraph</code>) all the way
-through optimization and differentiation.</strong></p>
+<p>Numerical Python sits between two execution models. NumPy provides concise
+array notation and fast per-call kernels, but composing operations allocates
+intermediates and sweeps DRAM on every step, while code outside ufuncs falls
+back to CPython loops. General C and CUDA compilers emit fast scalar loops, but
+once array expressions are flattened into imperative loops, high-level structure
+(independence, associativity, distributivity, reuse) is lost and must be
+recovered by dependence analysis.</p>
+<p>Parakeet keeps array programs in algebraic operator form (<code>Index*</code> / core
+operators plus <code>AlgebraicGraph</code>) through optimization and differentiation:</p>
 <ol>
-<li><strong>Specialize on types, layouts, and shape buckets at call time.</strong> Python
+<li><strong>Call-time specialization on types, layouts, and shape buckets.</strong> Python
    functions act as templates specialized on argument dtypes, array ranks,
    layouts, and container schemas. Static parameters (<code>axis=</code>, tuple length,
-   size-1 broadcast axes) specialize automatically, while finite power-of-2
-   shape buckets let aligned dimensions share one branchless tiled binary.</li>
-<li><strong>Elaborate directly into coordinate-driven operators.</strong> NumPy expressions,
-   comprehensions, PyTorch <code>nn.Module</code>s, pandas <code>DataFrame</code>s, and <code>par.*</code> calls
-   all elaborate directly into coordinate-driven operators — the 5-op
-   value-level SSA core (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>) and
-   bufferized <code>Index*</code> primitives — collapsing broadcasts, transposes, and
-   slices into plain index arithmetic with no separate middle-end
+   size-1 broadcast axes) specialize automatically; finite power-of-2 shape
+   buckets (<code>DimInfo</code>) let aligned dimensions share one branchless tiled binary.</li>
+<li><strong>Direct elaboration into coordinate-indexed operators.</strong> NumPy expressions,
+   comprehensions, PyTorch modules, pandas DataFrames, and <code>par.*</code> calls
+   elaborate directly into coordinate-indexed operators, folding broadcasts,
+   transposes, and slices into index arithmetic with no separate middle-end
    indexification pass.</li>
-<li><strong>Reason algebraically via <code>AlgebraicGraph</code> before lowering.</strong> Symbolic
-   property inference, Generalized Variable Elimination (GVE), cross-statement
-   contraction-marginal / contraction-scan pushdown, classical fusion, rescaled
-   monoidal tiling (FlashAttention, Cut Cross-Entropy, RBF), and chunkwise
-   State-Space Duality all operate on the operator IR with explicit soundness
-   guards.</li>
-<li><strong>Scale to deep models and real GPU hierarchies.</strong> Repeated homogeneous
+<li><strong>Algebraic optimization before lowering.</strong> Property inference, Generalized
+   Variable Elimination (GVE), contraction-marginal and contraction-scan
+   pushdown, fusion, rescaled monoidal tiling (FlashAttention, Cut
+   Cross-Entropy, RBF), and chunkwise State-Space Duality run on the operator IR
+   under explicit soundness guards.</li>
+<li><strong>Memory-hierarchy tiling and deep-model scaling.</strong> Repeated homogeneous
    blocks outline into <code>CallSub</code> for $O(1)$ compile time in depth; CUDA combines
-   NVRTC, Direct PTX (<code>cuda_compiler="ptx"</code>), <code>cublasLt</code> (<code>fp16</code>/<code>bf16</code>/FP32),
-   TF32 WMMA, <strong>Concurrent CUDA Graph DAGs</strong>, and automatic
-   <code>vram_budget_bytes</code> out-of-core streaming.</li>
+   NVRTC, Direct PTX (<code>cuda_compiler="ptx"</code>), <code>cublasLt</code>, TF32 WMMA, Concurrent
+   CUDA Graph DAGs, and live <code>memory_budget="auto"</code> out-of-core chunking.</li>
 <li><strong>Inspectable, fail-loud compilation.</strong> Unsupported constructs raise a
    source-located <code>CompileError</code> instead of silently falling back; every pass
-   is verified by <code>par.verify</code> and inspectable via
-   <code>par.inspect_algebraic_properties</code>, <code>par.show_rewrite</code>,
-   <code>par.estimate_memory_footprint</code>, <code>f.specialize()</code>, and
-   <code>par.find_broken_transform</code>.</li>
+   is checked by <code>par.verify</code> and inspectable via <code>spec.algebra</code>,
+   <code>spec.footprint</code>, <code>par.show_rewrite</code>, and <code>par.find_broken_transform</code>.</li>
 </ol>
 <hr />
 <h2 id="origins-and-research-lineage">Origins<a class="headerlink" href="#origins-and-research-lineage" title="Permanent link">&para;</a></h2>
@@ -1725,7 +1693,7 @@ with the codebase:</p>
 <li><strong>Python library adapters (<code>numpy</code>, <code>scipy</code>, <code>arrow</code>, <code>pandas</code>, <code>torch</code>, <code>xarray</code>):</strong>
   thin adapters map each library's array, tensor, and tabular operations onto
   Parakeet's core array operators — see <a href="../pytorch/">PyTorch &amp; autograd</a>,
-  <a href="../wrappers/">pandas, Arrow &amp; SciPy</a>, and the auto-generated
+  <a href="../wrappers/">Library adapters</a>, and the auto-generated
   <a href="../supported/">Supported functions</a> reference.</li>
 <li><strong>Automatic differentiation:</strong> reverse (<code>grad</code>, <code>vjp</code>, <code>jacrev</code>), forward
   (<code>jvp</code>, <code>linearize</code>, <code>jacfwd</code>, wavefront JVP), higher-order (<code>hvp</code>,
@@ -1780,7 +1748,7 @@ with the codebase:</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../rewrites/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Rewrite rules catalog">
+          <a href="../rewrites/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Rewrite rules">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1790,7 +1758,7 @@ with the codebase:</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Rewrite rules catalog
+                Rewrite rules
               </div>
             </div>
           </a>

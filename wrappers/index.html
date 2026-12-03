@@ -16,7 +16,7 @@
         <link rel="prev" href="../pytorch/">
       
       
-        <link rel="next" href="../backends/">
+        <link rel="next" href="../debugging/">
       
       
         
@@ -27,7 +27,7 @@
     
     
       
-        <title>pandas, Arrow, SciPy & xarray - Parakeet</title>
+        <title>Library adapters - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#pandas-arrow-scipy-xarray-atomistic-interop" class="md-skip">
+        <a href="#library-adapters" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              pandas, Arrow, SciPy & xarray
+              Library adapters
             
           </span>
         </div>
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -543,7 +543,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -571,7 +571,63 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
+    Autodiff
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Backends & memory
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
   
 
     
@@ -599,7 +655,7 @@
   <span class="md-ellipsis">
     
   
-    PyTorch & autograd
+    PyTorch
   
 
     
@@ -636,7 +692,7 @@
   <span class="md-ellipsis">
     
   
-    pandas, Arrow, SciPy & xarray
+    Library adapters
   
 
     
@@ -654,7 +710,7 @@
   <span class="md-ellipsis">
     
   
-    pandas, Arrow, SciPy & xarray
+    Library adapters
   
 
     
@@ -683,19 +739,19 @@
   <a href="#4-pandas-parakeetpandas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. pandas (parakeet.pandas)
+        pandas (parakeet.pandas)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="1. pandas (parakeet.pandas)">
+    <nav class="md-nav" aria-label="pandas (parakeet.pandas)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#key-capabilities" class="md-nav__link">
+  <a href="#supported-subset" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Key capabilities
+        Supported subset
       
     </span>
   </a>
@@ -708,10 +764,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-apache-arrow-parakeetarrow" class="md-nav__link">
+  <a href="#apache-arrow-parakeetarrow" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Apache Arrow (parakeet.arrow)
+        Apache Arrow (parakeet.arrow)
       
     </span>
   </a>
@@ -722,7 +778,7 @@
   <a href="#2-scipy-parakeetscipy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. SciPy (parakeet.scipy)
+        SciPy (parakeet.scipy)
       
     </span>
   </a>
@@ -730,10 +786,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-xarray" class="md-nav__link">
+  <a href="#xarray" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. xarray
+        xarray
       
     </span>
   </a>
@@ -741,10 +797,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-ragged-sequence-atomistic-libraries" class="md-nav__link">
+  <a href="#sequence-ragged-and-molecular-formats" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Ragged, sequence &amp; atomistic libraries
+        Sequence, ragged, and molecular formats
       
     </span>
   </a>
@@ -767,62 +823,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../backends/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Backends, GPUs & VRAM streaming
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance & tuning
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -830,7 +830,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -858,7 +858,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -945,7 +945,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -973,7 +973,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -1001,7 +1001,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1088,7 +1088,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1116,7 +1116,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1203,7 +1203,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1231,7 +1231,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1259,7 +1259,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1287,7 +1287,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1315,7 +1315,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1430,7 +1430,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1593,19 +1593,19 @@
   <a href="#4-pandas-parakeetpandas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. pandas (parakeet.pandas)
+        pandas (parakeet.pandas)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="1. pandas (parakeet.pandas)">
+    <nav class="md-nav" aria-label="pandas (parakeet.pandas)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#key-capabilities" class="md-nav__link">
+  <a href="#supported-subset" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Key capabilities
+        Supported subset
       
     </span>
   </a>
@@ -1618,10 +1618,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-apache-arrow-parakeetarrow" class="md-nav__link">
+  <a href="#apache-arrow-parakeetarrow" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Apache Arrow (parakeet.arrow)
+        Apache Arrow (parakeet.arrow)
       
     </span>
   </a>
@@ -1632,7 +1632,7 @@
   <a href="#2-scipy-parakeetscipy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. SciPy (parakeet.scipy)
+        SciPy (parakeet.scipy)
       
     </span>
   </a>
@@ -1640,10 +1640,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-xarray" class="md-nav__link">
+  <a href="#xarray" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. xarray
+        xarray
       
     </span>
   </a>
@@ -1651,10 +1651,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5-ragged-sequence-atomistic-libraries" class="md-nav__link">
+  <a href="#sequence-ragged-and-molecular-formats" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Ragged, sequence &amp; atomistic libraries
+        Sequence, ragged, and molecular formats
       
     </span>
   </a>
@@ -1729,27 +1729,27 @@
   
 
 
-<h1 id="pandas-arrow-scipy-xarray-atomistic-interop">pandas, Arrow, SciPy, xarray &amp; atomistic interop<a class="headerlink" href="#pandas-arrow-scipy-xarray-atomistic-interop" title="Permanent link">&para;</a></h1>
-<p>Parakeet avoids heavyweight per-library compiler sidecars. Instead, thin
-protocol-based adapters wrap supported subsets of NumPy, pandas, Apache Arrow,
-SciPy, and xarray onto compile-time records and the same core array operators
-(<a href="../primitives/"><code>Index*</code> / SSA IR</a>), activating lazily with <strong>zero import
-overhead</strong> until you import that library.</p>
+<h1 id="library-adapters">Library adapters<a class="headerlink" href="#library-adapters" title="Permanent link">&para;</a></h1>
+<p>Parakeet does not maintain separate per-library IRs or runtimes. Protocol-based
+adapters lower supported subsets of pandas, Apache Arrow, SciPy, xarray, and
+domain array formats onto compile-time records and the core coordinate-indexed
+operators (<a href="../primitives/">Core IR &amp; tiling</a>). Each adapter activates lazily on
+import, adding no startup cost when the underlying library is unused.</p>
 <figure>
-  <img alt="Thin library adapters lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
+  <img alt="Library adapters lower onto Parakeet compile-time records and core Index* primitives" src="../assets/diag-arrow-wrappers.svg" />
 <br />
-<figcaption><strong>Figure 1.</strong> Thin Python library adapters dissolve into compile-time records and the same core array operators, with zero library-specific IR.</figcaption>
+<figcaption><strong>Figure 1.</strong> Library adapters lower external container types into compile-time records and the core array operators, with no library-specific IR.</figcaption>
 </figure>
-<p>Each wrapper publishes <code>API_BASELINE</code>, <code>SUPPORTED_OPERATIONS</code>, and
-<code>UNSUPPORTED_OPERATIONS</code> (inspect via <code>par.&lt;lib&gt;.api_info()</code>), and CI verifies
-live interop across both pandas 2.2 / NumPy 2.0 and pandas 3.x / NumPy 2.x.</p>
+<p>Each adapter publishes <code>API_BASELINE</code>, <code>SUPPORTED_OPERATIONS</code>, and
+<code>UNSUPPORTED_OPERATIONS</code> (via <code>par.&lt;lib&gt;.api_info()</code>). CI tests interop against
+both pandas 2.2 / NumPy 2.0 and pandas 3.x / NumPy 2.x.</p>
 <hr />
-<h2 id="4-pandas-parakeetpandas">1. pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h2>
-<p>Pass real <code>pandas.DataFrame</code> and <code>pandas.Series</code> objects directly to <code>@par.jit</code>
-(zero-copy via Arrow PyCapsules on pandas 3+, and via Arrow / ExtensionArray /
-NumPy adapters on pandas 2.x). Top-level <code>pd.merge</code>, <code>pd.concat</code>,
-<code>pd.merge_asof</code>, <code>pd.cut</code>, <code>pd.qcut</code>, <code>pd.pivot_table</code>, <code>pd.isna</code>, and
-<code>pd.notna</code> redirect automatically when <code>pandas</code> is imported.</p>
+<h2 id="4-pandas-parakeetpandas">pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h2>
+<p><code>pandas.DataFrame</code> and <code>pandas.Series</code> inputs cross <code>@par.jit</code> via Arrow
+PyCapsules on pandas 3+ and via Arrow / ExtensionArray / NumPy adapters on
+pandas 2.x. Top-level <code>pd.merge</code>, <code>pd.concat</code>, <code>pd.merge_asof</code>, <code>pd.cut</code>,
+<code>pd.qcut</code>, <code>pd.pivot_table</code>, <code>pd.isna</code>, and <code>pd.notna</code> dispatch automatically
+when <code>pandas</code> is imported.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pd</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
@@ -1757,55 +1757,50 @@ NumPy adapters on pandas 2.x). Top-level <code>pd.merge</code>, <code>pd.concat<
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">sales_pipeline</span><span class="p">(</span><span class="n">orders</span><span class="p">,</span> <span class="n">rates</span><span class="p">,</span> <span class="n">min_qty</span><span class="o">=</span><span class="mi">2</span><span class="p">):</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>  <span class="c1"># Static query/eval with @locals, membership (`in`), and math calls</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>  <span class="n">kept</span> <span class="o">=</span> <span class="n">orders</span><span class="o">.</span><span class="n">query</span><span class="p">(</span><span class="s2">"qty &gt;= @min_qty and region in ('US', 'EU') and abs(price) &gt; 0"</span><span class="p">)</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>  <span class="n">kept</span><span class="p">[</span><span class="s2">"rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">kept</span><span class="o">.</span><span class="n">price</span> <span class="o">*</span> <span class="n">kept</span><span class="o">.</span><span class="n">qty</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>  <span class="n">kept</span><span class="p">[</span><span class="s2">"log_rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">kept</span><span class="o">.</span><span class="n">rev</span><span class="p">)</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>  <span class="c1"># String-key merge + fused multi-channel groupby aggregation + calendar math</span>
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>  <span class="n">joined</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">kept</span><span class="p">,</span> <span class="n">rates</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"region"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"inner"</span><span class="p">)</span>
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>  <span class="n">summary</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"region"</span><span class="p">)[</span><span class="s2">"rev"</span><span class="p">]</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="s2">"sum"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">])</span>
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>  <span class="n">months</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">ts</span><span class="o">.</span><span class="n">dt</span><span class="o">.</span><span class="n">month</span>
-<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>  <span class="k">return</span> <span class="n">summary</span><span class="p">,</span> <span class="n">months</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>  <span class="n">kept</span> <span class="o">=</span> <span class="n">orders</span><span class="o">.</span><span class="n">query</span><span class="p">(</span><span class="s2">"qty &gt;= @min_qty and region in ('US', 'EU') and abs(price) &gt; 0"</span><span class="p">)</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>  <span class="n">kept</span><span class="p">[</span><span class="s2">"rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">kept</span><span class="o">.</span><span class="n">price</span> <span class="o">*</span> <span class="n">kept</span><span class="o">.</span><span class="n">qty</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>  <span class="n">kept</span><span class="p">[</span><span class="s2">"log_rev"</span><span class="p">]</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">kept</span><span class="o">.</span><span class="n">rev</span><span class="p">)</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>  <span class="n">joined</span> <span class="o">=</span> <span class="n">pd</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">kept</span><span class="p">,</span> <span class="n">rates</span><span class="p">,</span> <span class="n">on</span><span class="o">=</span><span class="s2">"region"</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s2">"inner"</span><span class="p">)</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>  <span class="n">summary</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">groupby</span><span class="p">(</span><span class="s2">"region"</span><span class="p">)[</span><span class="s2">"rev"</span><span class="p">]</span><span class="o">.</span><span class="n">agg</span><span class="p">([</span><span class="s2">"sum"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">,</span> <span class="s2">"count"</span><span class="p">])</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>  <span class="n">months</span> <span class="o">=</span> <span class="n">joined</span><span class="o">.</span><span class="n">ts</span><span class="o">.</span><span class="n">dt</span><span class="o">.</span><span class="n">month</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>  <span class="k">return</span> <span class="n">summary</span><span class="p">,</span> <span class="n">months</span>
 </code></pre></div>
-<h3 id="key-capabilities">Key capabilities<a class="headerlink" href="#key-capabilities" title="Permanent link">&para;</a></h3>
+<h3 id="supported-subset">Supported subset<a class="headerlink" href="#supported-subset" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong><code>df.query()</code> and <code>df.eval()</code>:</strong> compiles static column expressions with
-  explicit <code>@local</code> caller variables, boolean <code>&amp;</code>/<code>|</code>/<code>and</code>/<code>or</code>/<code>not</code>, chained
-  comparisons, membership tests (<code>in</code> / <code>not in</code> against tuples/lists/sets on
-  numeric, string, <code>Categorical</code>, and nullable columns), and math calls (<code>abs</code>,
-  <code>sqrt</code>, <code>exp</code>, <code>log</code>, <code>minimum</code>, <code>maximum</code>, <code>where</code>).</li>
-<li><strong>Row labels &amp; index alignment (<code>RowLabels</code>):</strong> native pandas inputs retain
-  their row labels. Columns sharing a default <code>RangeIndex</code> compile directly to
-  the dense positional path; unequal ranges and non-null numeric, string, or
-  matching multi-level indexes outer-align cleanly, and filtering preserves
-  original labels.</li>
-<li><strong>Copy-on-Write updates &amp; <code>update_inplace</code>:</strong> column assignments
-  (<code>df["new"] = expr</code>) rebind locally inside <code>@par.jit</code> without mutating the
-  caller's frame. Outside compiled code, apply returned columns onto an existing
-  DataFrame with a matching index via <code>parakeet.pandas.update_inplace(orig, res)</code>.</li>
-<li><strong>Nullable columns &amp; <code>Categorical</code> (<code>EncodedArray</code>):</strong> nullable <code>Int64</code> /
-  <code>Float64</code> / <code>boolean</code> columns lower to <code>MaskedArray(data, valid)</code> with
-  null-propagating arithmetic and <code>IndexReduce(where=)</code>. Pandas <code>Categorical</code>
-  and Arrow dictionary arrays lower to <code>EncodedArray(codes, domain, valid)</code>,
-  supporting label comparisons (<code>col == "silver"</code>), <code>fillna</code> from the
-  dictionary, and <code>.static_strings()</code> specialization.</li>
-<li><strong>Fused <code>groupby</code>, joins &amp; windows:</strong> single- and multi-key <code>groupby</code>
-  (numeric or string) fuses multi-metric <code>.agg([...])</code> into a single-pass
-  multi-channel <code>IndexScatter</code>. Also supports <code>.transform()</code>, <code>.apply()</code>,
-  <code>pivot_table</code> (static named columns or dynamic <code>PivotTable.to_pandas()</code>),
-  <code>pd.merge</code>, <code>pd.merge_asof</code>, <code>df.join_lookup(..., FrozenHashTable)</code>,
-  <code>rolling()</code>, <code>expanding()</code>, <code>ewm()</code> (parallel chunkwise <code>IndexScan</code>),
-  <code>.str.{len,startswith,endswith,contains,lower,upper}</code>, and naive <code>.dt.*</code>
-  integer calendar math.</li>
+<li><strong><code>df.query()</code> and <code>df.eval()</code>:</strong> static column expressions with <code>@local</code>
+  variables, boolean <code>&amp;</code>/<code>|</code>/<code>and</code>/<code>or</code>/<code>not</code>, chained comparisons, membership
+  (<code>in</code> / <code>not in</code> against tuples, lists, or sets on numeric, string,
+  <code>Categorical</code>, and nullable columns), and math calls (<code>abs</code>, <code>sqrt</code>, <code>exp</code>,
+  <code>log</code>, <code>minimum</code>, <code>maximum</code>, <code>where</code>).</li>
+<li><strong>Row labels &amp; index alignment (<code>RowLabels</code>):</strong> columns sharing a default
+  <code>RangeIndex</code> take the dense positional path; unequal ranges and non-null
+  numeric, string, or matching multi-level indexes outer-align, and filtering
+  preserves original labels.</li>
+<li><strong>Copy-on-Write updates &amp; <code>update_inplace</code>:</strong> <code>df["new"] = expr</code> rebinds
+  locally inside <code>@par.jit</code> without mutating caller frames. Apply returned
+  columns back onto an existing frame with <code>parakeet.pandas.update_inplace(orig, res)</code>.</li>
+<li><strong>Nullable columns &amp; <code>Categorical</code> (<code>EncodedArray</code>):</strong> nullable <code>Int64</code>,
+  <code>Float64</code>, and <code>boolean</code> columns lower to <code>MaskedArray(data, valid)</code> with
+  null-propagating arithmetic and <code>IndexReduce(where=)</code>. <code>Categorical</code> and Arrow
+  dictionary arrays lower to <code>EncodedArray(codes, domain, valid)</code>, supporting
+  label comparisons (<code>col == "silver"</code>), <code>fillna</code> from the dictionary, and
+  <code>.static_strings()</code> specialization.</li>
+<li><strong>Fused <code>groupby</code>, joins, and windows:</strong> single- and multi-key <code>groupby</code>
+  (numeric or string) fuses multi-metric <code>.agg([...])</code> into one multi-channel
+  <code>IndexScatter</code>. Also supports <code>.transform()</code>, <code>.apply()</code>, <code>pivot_table</code>
+  (static columns or <code>PivotTable.to_pandas()</code>), <code>pd.merge</code>, <code>pd.merge_asof</code>,
+  <code>df.join_lookup(..., FrozenHashTable)</code>, <code>rolling()</code>, <code>expanding()</code>, <code>ewm()</code>
+  (parallel chunkwise <code>IndexScan</code>), <code>.str.{len,startswith,endswith,contains,lower,upper}</code>,
+  and naive <code>.dt.*</code> calendar fields.</li>
 </ul>
 <hr />
-<h2 id="2-apache-arrow-parakeetarrow">2. Apache Arrow (<code>parakeet.arrow</code>)<a class="headerlink" href="#2-apache-arrow-parakeetarrow" title="Permanent link">&para;</a></h2>
+<h2 id="apache-arrow-parakeetarrow">Apache Arrow (<code>parakeet.arrow</code>)<a class="headerlink" href="#apache-arrow-parakeetarrow" title="Permanent link">&para;</a></h2>
 <p>Zero-dependency implementation of the Arrow C Data Interface (<code>__arrow_c_array__</code>
-/ <code>__arrow_c_stream__</code>) in <code>ctypes</code> + NumPy. Any Arrow-compatible object
-(PyArrow, Polars, DuckDB, nanoarrow) crosses <code>@par.jit</code> directly, and
-<code>par.RaggedArray</code>, <code>par.MaskedArray</code>, <code>par.EncodedArray</code>, and <code>par.Table</code> export
-zero-copy back to Arrow.</p>
+and <code>__arrow_c_stream__</code>) in <code>ctypes</code> and NumPy. PyArrow, Polars, DuckDB, and
+nanoarrow objects cross <code>@par.jit</code> directly; <code>par.RaggedArray</code>,
+<code>par.MaskedArray</code>, <code>par.EncodedArray</code>, and <code>par.Table</code> export zero-copy back to
+Arrow.</p>
 <table>
 <thead>
 <tr>
@@ -1837,12 +1832,11 @@ zero-copy back to Arrow.</p>
 </tbody>
 </table>
 <p>Unsupported Arrow types (<code>Decimal</code>, timezone-aware timestamps, <code>Utf8View</code>,
-<code>FixedSizeList</code>, <code>Map</code>, <code>Union</code>, <code>RunEndEncoded</code>) fail fast with
-<code>UnsupportedError</code>.</p>
+<code>FixedSizeList</code>, <code>Map</code>, <code>Union</code>, <code>RunEndEncoded</code>) raise <code>UnsupportedError</code>.</p>
 <hr />
-<h2 id="2-scipy-parakeetscipy">3. SciPy (<code>parakeet.scipy</code>)<a class="headerlink" href="#2-scipy-parakeetscipy" title="Permanent link">&para;</a></h2>
-<p>Works with <strong>zero SciPy installation</strong> (and lazily intercepts real <code>scipy.*</code>
-calls when <code>scipy</code> is imported).</p>
+<h2 id="2-scipy-parakeetscipy">SciPy (<code>parakeet.scipy</code>)<a class="headerlink" href="#2-scipy-parakeetscipy" title="Permanent link">&para;</a></h2>
+<p><code>parakeet.scipy</code> works without SciPy installed and intercepts real <code>scipy.*</code>
+calls when <code>scipy</code> is imported.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet.scipy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">psp</span>
@@ -1850,9 +1844,9 @@ calls when <code>scipy</code> is imported).</p>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">search_and_smooth</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">r</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>  <span class="c1"># cdist fuses with argmin into a tiled pairwise fold (zero Q x R matrix)</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>  <span class="c1"># cdist fuses with argmin into a tiled pairwise fold (no Q x R matrix)</span>
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>  <span class="n">nn</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">argmin</span><span class="p">(</span><span class="n">psp</span><span class="o">.</span><span class="n">spatial</span><span class="o">.</span><span class="n">distance</span><span class="o">.</span><span class="n">cdist</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">r</span><span class="p">,</span> <span class="n">metric</span><span class="o">=</span><span class="s2">"sqeuclidean"</span><span class="p">),</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>  <span class="c1"># 1st-order IIR triggers chunkwise parallel affine IndexScan</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>  <span class="c1"># 1st-order IIR lowers to a parallel chunkwise affine IndexScan</span>
 <a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>  <span class="n">ema</span> <span class="o">=</span> <span class="n">psp</span><span class="o">.</span><span class="n">signal</span><span class="o">.</span><span class="n">lfilter</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mf">0.2</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mf">1.0</span><span class="p">,</span> <span class="o">-</span><span class="mf">0.8</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">x</span><span class="p">)</span>
 <a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>  <span class="k">return</span> <span class="n">nn</span><span class="p">,</span> <span class="n">psp</span><span class="o">.</span><span class="n">special</span><span class="o">.</span><span class="n">expit</span><span class="p">(</span><span class="n">ema</span><span class="p">)</span>
 </code></pre></div>
@@ -1861,67 +1855,66 @@ calls when <code>scipy</code> is imported).</p>
 <li><strong><code>linalg</code>:</strong> <code>cholesky(a, lower=False)</code>, <code>det</code>, <code>eigh</code>, <code>eigvalsh</code>, <code>inv</code>, <code>lstsq</code>, <code>norm</code>, <code>pinv</code>, <code>qr</code>, <code>solve</code>, <code>svd</code></li>
 <li><strong><code>spatial.distance</code>:</strong> <code>cdist</code>, <code>pdist</code> (<code>euclidean</code>, <code>sqeuclidean</code>, <code>cityblock</code>, <code>cosine</code>)</li>
 <li><strong><code>signal</code>:</strong> <code>lfilter</code> (general IIR/FIR; 1st-order compiles to parallel chunkwise scan)</li>
-<li><strong>Sparse matrices (<code>par.from_scipy</code> / <code>par.from_anndata</code>):</strong> borrow SciPy
+<li><strong>Sparse matrices (<code>par.from_scipy</code>, <code>par.from_anndata</code>):</strong> borrow SciPy
   CSR/CSC matrices (<code>CompressedMatrix</code>) and in-memory <code>AnnData</code>
-  (<code>AnnotatedMatrix</code>) directly for compiled <code>matrix @ rhs</code> and
-  <code>par.normalize_rows</code>.</li>
+  (<code>AnnotatedMatrix</code>) for <code>matrix @ rhs</code> and <code>par.normalize_rows</code>.</li>
 </ul>
 <hr />
-<h2 id="4-xarray">4. xarray<a class="headerlink" href="#4-xarray" title="Permanent link">&para;</a></h2>
-<p>Eager <code>xarray.DataArray</code> and <code>xarray.Dataset</code> objects cross <code>@par.jit</code> natively
-(CPU or CUDA): dimension names and schemas specialize while numeric payloads
-and coordinates remain runtime buffers.</p>
+<h2 id="xarray">xarray<a class="headerlink" href="#xarray" title="Permanent link">&para;</a></h2>
+<p>Eager <code>xarray.DataArray</code> and <code>xarray.Dataset</code> objects cross <code>@par.jit</code> on CPU
+and CUDA: dimension names and schemas specialize while numeric payloads and
+coordinates stay runtime buffers.</p>
 <ul>
 <li>Supports named broadcasting, <code>transpose</code>, reductions (<code>sum</code>, <code>mean</code>, <code>cumsum</code>,
-  <code>argmin</code>, <code>argmax</code>), <code>isel</code>, monotonic <code>sel</code> (including native <code>datetime64</code>
-  coordinates with exact, nearest, and partial ISO ranges like <code>"2025-02"</code>),
+  <code>argmin</code>, <code>argmax</code>), <code>isel</code>, monotonic <code>sel</code> (including <code>datetime64</code>
+  coordinates with exact, nearest, and partial ISO ranges such as <code>"2025-02"</code>),
   <code>diff</code>, <code>shift</code>, single-axis <code>rolling</code>, multi-axis <code>coarsen</code>, and
   metadata-preserving reverse-mode AD.</li>
 <li>Align unequal coordinates in xarray before <code>@par.jit</code>; for Dask-backed arrays,
   invoke compiled kernels per chunk via <code>xarray.apply_ufunc</code>.</li>
 </ul>
 <hr />
-<h2 id="5-ragged-sequence-atomistic-libraries">5. Ragged, sequence &amp; atomistic libraries<a class="headerlink" href="#5-ragged-sequence-atomistic-libraries" title="Permanent link">&para;</a></h2>
-<p>Parakeet provides zero-copy boundary adapters for ragged, genomic, and
-atomistic/molecular libraries:</p>
+<h2 id="sequence-ragged-and-molecular-formats">Sequence, ragged, and molecular formats<a class="headerlink" href="#sequence-ragged-and-molecular-formats" title="Permanent link">&para;</a></h2>
+<p>Boundary adapters for ragged arrays, bioinformatics, cheminformatics, and
+molecular structures:</p>
 <table>
 <thead>
 <tr>
 <th>Library</th>
 <th>Adapter / type</th>
-<th>Capabilities</th>
+<th>Lowering</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><strong>Awkward Array</strong></td>
+<td>Awkward Array</td>
 <td><code>par.from_awkward(arr)</code></td>
 <td>Borrows sliced numeric and record buffers through up to two ragged levels</td>
 </tr>
 <tr>
-<td><strong>RDKit</strong></td>
+<td>RDKit</td>
 <td><code>par.from_molecules(mols)</code>, <code>par.from_fingerprint(fp)</code></td>
-<td>Packs molecular graphs (<code>MolGraph</code>) and bit fingerprints (<code>BitPackedArray</code>) for Tanimoto &amp; message passing</td>
+<td>Packs molecular graphs (<code>MolGraph</code>) and bit fingerprints (<code>BitPackedArray</code>) for Tanimoto and message passing</td>
 </tr>
 <tr>
-<td><strong>ASE &amp; Biotite</strong></td>
+<td>ASE &amp; Biotite</td>
 <td><code>par.from_atoms(atoms)</code>, <code>par.from_biotite_sequence(seq)</code>, <code>par.from_sequence_alignment(aln)</code></td>
-<td>Adapts coordinates/annotations (<code>AtomTable</code>), periodic neighbor lists (<code>Neighbors</code>, <code>periodic_neighbors</code>, differentiable <code>pair_energy</code>), and ordered symbol domains (<code>SymbolArray</code>, <code>SequenceAlignment</code>)</td>
+<td>Coordinates and annotations (<code>AtomTable</code>), periodic neighbor lists (<code>Neighbors</code>, <code>periodic_neighbors</code>, differentiable <code>pair_energy</code>), and ordered symbol domains (<code>SymbolArray</code>, <code>SequenceAlignment</code>)</td>
 </tr>
 <tr>
-<td><strong>PyTorch Geometric</strong></td>
+<td>PyTorch Geometric</td>
 <td><code>par.from_graph(data)</code></td>
-<td>Homogeneous graph <code>MolGraph</code> message passing (<code>message_sum</code>)</td>
+<td>Homogeneous <code>MolGraph</code> message passing (<code>message_sum</code>)</td>
 </tr>
 <tr>
-<td><strong>pysam / FASTA / FASTQ / tokenizers</strong></td>
+<td>pysam / FASTA / FASTQ / tokenizers</td>
 <td><code>par.from_pysam</code>, <code>par.from_alignment_arrow</code>, <code>par.read_sequences</code>, <code>par.TokenBatch</code></td>
 <td>Alignment snapshots, coverage/pileup, FASTA/FASTQ batches, and ragged token IDs</td>
 </tr>
 </tbody>
 </table>
 <hr />
-<p><strong>See also:</strong> <a href="../pytorch/">PyTorch &amp; autograd</a> · <a href="../bioinformatics/">Bioinformatics &amp; structural biology</a> · <a href="../supported/">Supported functions</a> · <a href="../porting/">Porting code</a></p>
+<p><strong>See also:</strong> <a href="../pytorch/">PyTorch</a> · <a href="../bioinformatics/">Bioinformatics</a> · <a href="../supported/">Supported functions</a> · <a href="../porting/">Porting</a></p>
 
 
 
@@ -1959,7 +1952,7 @@ atomistic/molecular libraries:</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../pytorch/" class="md-footer__link md-footer__link--prev" aria-label="Previous: PyTorch &amp; autograd">
+          <a href="../pytorch/" class="md-footer__link md-footer__link--prev" aria-label="Previous: PyTorch">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1969,20 +1962,20 @@ atomistic/molecular libraries:</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                PyTorch & autograd
+                PyTorch
               </div>
             </div>
           </a>
         
         
           
-          <a href="../backends/" class="md-footer__link md-footer__link--next" aria-label="Next: Backends, GPUs &amp; VRAM streaming">
+          <a href="../debugging/" class="md-footer__link md-footer__link--next" aria-label="Next: Debugging">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Backends, GPUs & VRAM streaming
+                Debugging
               </div>
             </div>
             <div class="md-footer__button md-icon">

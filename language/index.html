@@ -27,7 +27,7 @@
     
     
       
-        <title>Arrays, types & Python subset - Parakeet</title>
+        <title>Language & types - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#arrays-types-python-subset" class="md-skip">
+        <a href="#language-and-types" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Arrays, types & Python subset
+              Language & types
             
           </span>
         </div>
@@ -524,7 +524,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -542,7 +542,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -679,7 +679,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -707,63 +707,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -791,7 +735,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -819,7 +763,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -847,7 +847,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -875,7 +875,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -962,7 +962,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -990,7 +990,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -1018,7 +1018,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1105,7 +1105,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1133,7 +1133,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1220,7 +1220,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1248,7 +1248,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1276,7 +1276,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1304,7 +1304,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1332,7 +1332,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1447,7 +1447,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1763,16 +1763,15 @@
   
 
 
-<h1 id="arrays-types-python-subset">Arrays, types &amp; Python subset<a class="headerlink" href="#arrays-types-python-subset" title="Permanent link">&para;</a></h1>
-<p>Parakeet is a <strong>data-parallel, array-oriented compiler</strong> for a statically typed
-numerical subset of Python. Every runtime value in a compiled function is a
-typed scalar or an N-dimensional array (or a flat columnar representation such
-as a <code>RaggedArray</code>, <code>MaskedArray</code>, or lookup index). Python control flow,
-comprehensions, helper functions, and structural containers all lower onto
-coordinate-driven array operators during call-time specialization.</p>
-<p>Structural Python abstractions — tuples, fixed-key dicts, <code>@dataclass</code>es, plain
-classes, <code>par.nn.Module</code>, slices, and closures — have <strong>no runtime object
-model</strong>: they dissolve completely at compile time into plain arrays and scalars.</p>
+<h1 id="language-and-types">Language and types<a class="headerlink" href="#language-and-types" title="Permanent link">&para;</a></h1>
+<p>Parakeet compiles a statically typed numerical subset of Python. Runtime values
+are typed scalars, N-dimensional arrays, or flat columnar structures such as
+<code>RaggedArray</code>, <code>MaskedArray</code>, and lookup indices. Python control flow,
+comprehensions, helper functions, and structural containers lower onto
+coordinate-indexed array operators during call-time specialization.</p>
+<p>Tuples, fixed-key dicts, <code>@dataclass</code>es, plain classes, <code>par.nn.Module</code>,
+slices, and closures have no runtime object model: they dissolve at compile
+time into arrays and scalars.</p>
 <hr />
 <h2 id="supported-vs-unsupported-python-subset">Supported vs. unsupported Python subset<a class="headerlink" href="#supported-vs-unsupported-python-subset" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles the numerical array subset of Python and fails loudly with a
@@ -2110,13 +2109,13 @@ coordinate-driven IR primitives.</p>
         
         
           
-          <a href="../operators/" class="md-footer__link md-footer__link--next" aria-label="Next: Data-parallel operators">
+          <a href="../operators/" class="md-footer__link md-footer__link--next" aria-label="Next: Operators">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Data-parallel operators
+                Operators
               </div>
             </div>
             <div class="md-footer__button md-icon">

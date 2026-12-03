@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -538,7 +538,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -566,63 +566,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -650,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -678,7 +622,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -706,7 +706,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -734,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -821,7 +821,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -849,7 +849,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -877,7 +877,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -964,7 +964,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -992,7 +992,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1079,7 +1079,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1107,7 +1107,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1135,7 +1135,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1163,7 +1163,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1191,7 +1191,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1311,7 +1311,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1809,7 +1809,7 @@
 <p>Generated from Parakeet's library registry by <code>tools/gen_supported.py</code>. Anything not listed here
 raises an <code>UnsupportedError</code> naming the function (and suggesting similarly named supported ones).</p>
 <p>For where Parakeet wraps NumPy, SciPy, Apache Arrow, and pandas (plus explicit <strong>not supported</strong>
-tables and alternatives), see <a href="../wrappers/">Library wrappers &amp; Arrow / pandas</a>.</p>
+tables and alternatives), see <a href="../wrappers/">Library adapters</a>.</p>
 <h2 id="numpy-element-wise-functions-ufuncs-parakeetnumpy">NumPy element-wise functions (ufuncs, <code>parakeet.numpy</code>)<a class="headerlink" href="#numpy-element-wise-functions-ufuncs-parakeetnumpy" title="Permanent link">&para;</a></h2>
 <p>All follow NumPy 2 broadcasting and type promotion rules (accessible via either <code>import numpy as np</code>
 or <code>import parakeet.numpy as pnp</code>).</p>
@@ -2545,7 +2545,7 @@ records built directly on Parakeet's core <code>Index*</code> primitives.</p>
 </tbody>
 </table>
 <h2 id="explicitly-not-supported">Explicitly not supported<a class="headerlink" href="#explicitly-not-supported" title="Permanent link">&para;</a></h2>
-<p>The items below fail loudly at compile time or import time (see <a href="../wrappers/">Library wrappers</a> for details and alternatives):</p>
+<p>The items below fail loudly at compile time or import time (see <a href="../wrappers/">Library adapters</a> for details and alternatives):</p>
 <ul>
 <li><strong>NumPy kwargs:</strong> <code>out</code>, <code>where</code>, <code>order</code>, <code>subok</code>, <code>casting</code>, <code>initial (non-scalar)</code>, <code>like</code></li>
 <li><strong>NumPy submodules:</strong> <code>numpy.fft</code>, <code>numpy.ma</code>, <code>numpy.polynomial</code>, <code>numpy.char / numpy.strings</code>, <code>numpy.datetime64 / timedelta64</code></li>
@@ -2590,7 +2590,7 @@ records built directly on Parakeet's core <code>Index*</code> primitives.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../ir-reference/" class="md-footer__link md-footer__link--prev" aria-label="Previous: IR &amp; algebraic graph reference">
+          <a href="../ir-reference/" class="md-footer__link md-footer__link--prev" aria-label="Previous: IR reference">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2600,7 +2600,7 @@ records built directly on Parakeet's core <code>Index*</code> primitives.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                IR & algebraic graph reference
+                IR reference
               </div>
             </div>
           </a>

@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/backends/">
       
       
-        <link rel="prev" href="../wrappers/">
+        <link rel="prev" href="../autodiff/">
       
       
         <link rel="next" href="../performance/">
@@ -27,7 +27,7 @@
     
     
       
-        <title>Backends, GPUs & VRAM streaming - Parakeet</title>
+        <title>Backends & memory - Parakeet</title>
       
     
     
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Backends, GPUs & VRAM streaming
+              Backends & memory
             
           </span>
         </div>
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -543,7 +543,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -571,63 +571,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -664,7 +608,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -682,7 +626,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -835,7 +779,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -863,7 +863,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -891,7 +891,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -978,7 +978,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -1006,7 +1006,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -1034,7 +1034,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1121,7 +1121,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1149,7 +1149,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1236,7 +1236,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1264,7 +1264,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1292,7 +1292,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1320,7 +1320,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1348,7 +1348,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1463,7 +1463,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -2011,12 +2011,26 @@ directly on a specialization via <code>spec.footprint</code> (or via the standal
 <a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="c1">#   input        x: 128.00 MiB (134,217,728 bytes)</span>
 <a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="c1">#   ...</span>
 </code></pre></div>
-<p>To enforce a hard working-set ceiling (on GPU or CPU), set
-<code>par.config.vram_budget_bytes</code> (or <code>PARAKEET_VRAM_BUDGET_BYTES</code>):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">,</span> <span class="n">vram_budget_bytes</span><span class="o">=</span><span class="mi">256</span> <span class="o">*</span> <span class="mi">1024</span> <span class="o">*</span> <span class="mi">1024</span><span class="p">):</span>
+<p>On CUDA, <strong>live out-of-core memory budgeting is enabled by default</strong> via
+<code>par.config.memory_budget = "auto"</code> (<code>PARAKEET_MEMORY_BUDGET</code>):</p>
+<ul>
+<li>Workloads that fit comfortably in VRAM take a <strong>direct fast path</strong> using
+  cached footprint estimation paired with a live <code>cuMemGetInfo</code> free-memory
+  check (preserving CUDA Graphs and cached device arenas without arena
+  eviction or chunking overhead).</li>
+<li>When an operation's estimated working set exceeds 80% of live free VRAM
+  (<code>cuMemGetInfo</code>), Parakeet first evicts idle cached arenas, re-queries live
+  VRAM, and — if still oversized — automatically streams chunks while
+  re-checking <code>cuMemGetInfo</code> between chunks so external VRAM pressure
+  dynamically shrinks remaining chunks instead of OOMing mid-run.</li>
+<li>Set <code>memory_budget="off"</code> (or <code>0</code>) to disable automatic streaming, or pass an
+  explicit ceiling such as <code>memory_budget="4GiB"</code> or <code>vram_budget_bytes=256 * 1024 * 1024</code>
+  (works on both GPU and CPU):</li>
+</ul>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">with</span> <span class="n">par</span><span class="o">.</span><span class="n">options</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">,</span> <span class="n">memory_budget</span><span class="o">=</span><span class="s2">"4GiB"</span><span class="p">):</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">my_kernel</span><span class="p">(</span><span class="n">huge_x</span><span class="p">)</span>
 </code></pre></div>
-<p>When estimated peak bytes exceed <code>vram_budget_bytes</code>:</p>
+<p>When estimated peak bytes exceed the active memory budget:</p>
 <ol>
 <li><strong>Automatic algebraic chunked streaming:</strong> using proven laws from
    <code>AlgebraicGraph</code> and <code>algebraic_properties</code>, Parakeet automatically
@@ -2069,7 +2083,7 @@ directly on a specialization via <code>spec.footprint</code> (or via the standal
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../wrappers/" class="md-footer__link md-footer__link--prev" aria-label="Previous: pandas, Arrow, SciPy &amp; xarray">
+          <a href="../autodiff/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Autodiff">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2079,20 +2093,20 @@ directly on a specialization via <code>spec.footprint</code> (or via the standal
                 Previous
               </span>
               <div class="md-ellipsis">
-                pandas, Arrow, SciPy & xarray
+                Autodiff
               </div>
             </div>
           </a>
         
         
           
-          <a href="../performance/" class="md-footer__link md-footer__link--next" aria-label="Next: Performance &amp; tuning">
+          <a href="../performance/" class="md-footer__link md-footer__link--next" aria-label="Next: Performance">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Performance & tuning
+                Performance
               </div>
             </div>
             <div class="md-footer__button md-icon">

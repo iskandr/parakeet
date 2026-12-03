@@ -16,7 +16,7 @@
         <link rel="prev" href="../operators/">
       
       
-        <link rel="next" href="../pytorch/">
+        <link rel="next" href="../backends/">
       
       
         
@@ -27,7 +27,7 @@
     
     
       
-        <title>Automatic differentiation - Parakeet</title>
+        <title>Autodiff - Parakeet</title>
       
     
     
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Automatic differentiation
+              Autodiff
             
           </span>
         </div>
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -543,7 +543,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -580,7 +580,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
+    Autodiff
   
 
     
@@ -598,7 +598,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
+    Autodiff
   
 
     
@@ -716,62 +716,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../backends/" class="md-nav__link">
         
   
@@ -779,7 +723,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -807,7 +751,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -835,7 +835,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -863,7 +863,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -950,7 +950,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -978,7 +978,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -1006,7 +1006,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1093,7 +1093,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1121,7 +1121,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1208,7 +1208,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1236,7 +1236,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1264,7 +1264,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1292,7 +1292,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1320,7 +1320,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1435,7 +1435,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1740,12 +1740,11 @@
 
 
 <h1 id="automatic-differentiation">Automatic differentiation<a class="headerlink" href="#automatic-differentiation" title="Permanent link">&para;</a></h1>
-<p>This page covers Parakeet's composable forward-, reverse-, and higher-order
-differentiation APIs. On <code>master</code>, Parakeet differentiates directly during
-staged elaboration and emits adjoints as ordinary coordinate-driven <code>Index*</code>
-operators — not via a separate backward runtime — so forward passes, VJPs,
-JVPs, and Hessians all flow through the same fusion, algebraic
-rematerialization, outlining, and CPU/GPU tiling pipeline.</p>
+<p>Parakeet differentiates functions during staged elaboration and emits forward
+and reverse derivatives as ordinary coordinate-indexed operators rather than
+running a separate backward interpreter. Forward passes, VJPs, JVPs, and
+Hessians go through the same fusion, algebraic rematerialization, outlining,
+and CPU/GPU tiling passes.</p>
 <h2 id="forward-mode-vs-reverse-mode">Forward mode vs. reverse mode<a class="headerlink" href="#forward-mode-vs-reverse-mode" title="Permanent link">&para;</a></h2>
 <p>For <code>f: Rⁿ → Rᵐ</code> with Jacobian <code>J</code> (<code>m × n</code>):</p>
 <ul>
@@ -2029,7 +2028,7 @@ and NVIDIA CUDA.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../operators/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Data-parallel operators">
+          <a href="../operators/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Operators">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2039,20 +2038,20 @@ and NVIDIA CUDA.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Data-parallel operators
+                Operators
               </div>
             </div>
           </a>
         
         
           
-          <a href="../pytorch/" class="md-footer__link md-footer__link--next" aria-label="Next: PyTorch &amp; autograd">
+          <a href="../backends/" class="md-footer__link md-footer__link--next" aria-label="Next: Backends &amp; memory">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                PyTorch & autograd
+                Backends & memory
               </div>
             </div>
             <div class="md-footer__button md-icon">

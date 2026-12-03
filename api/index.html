@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -538,7 +538,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -566,63 +566,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -650,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -678,7 +622,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -706,7 +706,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -734,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -821,7 +821,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -849,7 +849,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -877,7 +877,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -964,7 +964,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -992,7 +992,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1079,7 +1079,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1107,7 +1107,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1135,7 +1135,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1163,7 +1163,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1191,7 +1191,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1880,6 +1880,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="FootprintReport">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.FootprintReport.additional_peak_bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        additional_peak_bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
         
@@ -3585,7 +3602,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -4289,6 +4306,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="FootprintReport">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.FootprintReport.additional_peak_bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        additional_peak_bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
         
@@ -7021,6 +7055,28 @@ bring the contents back to host memory.</p>
 
 
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h4 id="parakeet.FootprintReport.additional_peak_bytes" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">additional_peak_bytes</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#parakeet.FootprintReport.additional_peak_bytes" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Peak additional device bytes required beyond already-resident CUDA inputs.</p>
+
+    </div>
+
+</div>
+
 
 
 
@@ -8798,7 +8854,7 @@ natively on CPU, CUDA, and Metal GPUs.</p>
 
 </div><hr />
 <h2 id="python-library-adapters-arrow-pandas-scipy-sparse-atomistic">Python library adapters (<code>arrow</code>, <code>pandas</code>, <code>scipy</code>, sparse &amp; atomistic)<a class="headerlink" href="#python-library-adapters-arrow-pandas-scipy-sparse-atomistic" title="Permanent link">&para;</a></h2>
-<p>See <a href="../wrappers/">pandas, Arrow, SciPy &amp; xarray</a> for full adapter tables and
+<p>See <a href="../wrappers/">Library adapters</a> for full adapter tables and
 version compatibility details.</p>
 
 
@@ -8831,7 +8887,7 @@ structures with zero copy whenever layouts match:</p>
   wrapping a <code>RaggedArray</code>).</li>
 <li><code>StructArray</code> (<code>+s</code>) / <code>RecordBatch</code> / <code>Table</code> / <code>ArrowArrayStream</code>
   -&gt; :class:<code>Table</code>, a compile-time record of named columns that dissolves into
-  flat array leaves during elaboration with zero sidecar IR.</li>
+  flat array leaves during elaboration with no library-specific IR.</li>
 </ul>
 
 
@@ -9047,7 +9103,7 @@ capsule).</p>
 
     <div class="doc doc-contents first">
 
-        <p>Thin, zero-sidecar pandas-style wrapper over :mod:<code>parakeet.arrow</code> and core <code>Index*</code> primitives.</p>
+        <p>Thin pandas library adapter over :mod:<code>parakeet.arrow</code> and core <code>Index*</code> operators.</p>
 <p>Rather than maintaining a separate DataFrame engine or pandas-specific IR,
 every type here is a thin compile-time record (<code>__parakeet_record__ = True</code>)
 backed directly by :class:<code>parakeet.arrow.Table</code>,
@@ -10907,7 +10963,7 @@ every available CPU backend.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../philosophy/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Design &amp; boundaries">
+          <a href="../philosophy/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Design &amp; history">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -10917,20 +10973,20 @@ every available CPU backend.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Design & boundaries
+                Design & history
               </div>
             </div>
           </a>
         
         
           
-          <a href="../ir-reference/" class="md-footer__link md-footer__link--next" aria-label="Next: IR &amp; algebraic graph reference">
+          <a href="../ir-reference/" class="md-footer__link md-footer__link--next" aria-label="Next: IR reference">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                IR & algebraic graph reference
+                IR reference
               </div>
             </div>
             <div class="md-footer__button md-icon">

@@ -27,7 +27,7 @@
     
     
       
-        <title>Porting code to Parakeet - Parakeet</title>
+        <title>Porting - Parakeet</title>
       
     
     
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Porting code to Parakeet
+              Porting
             
           </span>
         </div>
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -543,7 +543,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -571,63 +571,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -655,7 +599,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -683,7 +627,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -711,7 +711,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -748,7 +748,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -766,7 +766,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -917,7 +917,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -945,7 +945,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -973,7 +973,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1060,7 +1060,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1088,7 +1088,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1175,7 +1175,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1203,7 +1203,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1231,7 +1231,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1259,7 +1259,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1287,7 +1287,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1402,7 +1402,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1732,8 +1732,7 @@ minimal changes. Four principles cover almost every difference:</p>
 </table>
 <hr />
 <h2 id="porting-pytorch">Porting PyTorch<a class="headerlink" href="#porting-pytorch" title="Permanent link">&para;</a></h2>
-<p>You no longer need to rewrite a <code>torch.nn.Module</code> into NumPy to compile it with
-Parakeet. Pass the module directly to <code>par.jit(model)</code> or wrap custom kernels
+<p>Pass a <code>torch.nn.Module</code> directly to <code>par.jit(model)</code> or wrap custom kernels
 with <code>@par.torch_op</code>:</p>
 <table>
 <thead>
@@ -1745,7 +1744,7 @@ with <code>@par.torch_op</code>:</p>
 <tbody>
 <tr>
 <td><code>torch.compile(model)</code></td>
-<td><code>compiled = par.jit(model)</code> — compiles forward &amp; autograd VJP with zero-copy CUDA tensors on PyTorch's active stream</td>
+<td><code>compiled = par.jit(model)</code> — compiles forward and autograd VJP on CPU or CUDA</td>
 </tr>
 <tr>
 <td>Custom fused op inside a PyTorch model</td>
@@ -1765,13 +1764,13 @@ with <code>@par.torch_op</code>:</p>
 </tr>
 </tbody>
 </table>
-<p>See the dedicated <a href="../pytorch/">PyTorch &amp; autograd guide</a> for the full list of
-supported modules, functional ops, and zero-copy CUDA stream semantics.</p>
+<p>See <a href="../pytorch/">PyTorch</a> for supported modules, functional ops, and CUDA
+stream behavior.</p>
 <hr />
 <h2 id="porting-pandas">Porting pandas<a class="headerlink" href="#porting-pandas" title="Permanent link">&para;</a></h2>
-<p>Real <code>pandas.DataFrame</code> and <code>pandas.Series</code> inputs cross <code>@par.jit</code>
-automatically (zero-copy via Arrow PyCapsules on pandas 3+, and via Arrow /
-ExtensionArray / NumPy adapters on pandas 2.x).</p>
+<p><code>pandas.DataFrame</code> and <code>pandas.Series</code> inputs cross <code>@par.jit</code> via Arrow
+PyCapsules on pandas 3+ and Arrow / ExtensionArray / NumPy adapters on pandas
+2.x.</p>
 <table>
 <thead>
 <tr>
@@ -1783,7 +1782,7 @@ ExtensionArray / NumPy adapters on pandas 2.x).</p>
 <tbody>
 <tr>
 <td><code>df.query("qty &gt;= @n and tag in ('a', 'b')")</code></td>
-<td>Works directly!</td>
+<td>Supported directly</td>
 <td>Static <code>query</code> / <code>eval</code> expressions support <code>@local</code>, <code>in</code>/<code>not in</code>, and <code>abs</code>, <code>sqrt</code>, <code>exp</code>, <code>log</code>, <code>minimum</code>, <code>maximum</code>, <code>where</code></td>
 </tr>
 <tr>
@@ -1793,18 +1792,18 @@ ExtensionArray / NumPy adapters on pandas 2.x).</p>
 </tr>
 <tr>
 <td><code>df["c"] = df.a * df.b</code></td>
-<td>Works directly (return <code>df</code>)</td>
-<td>Functional local rebind</td>
+<td>Supported directly (return <code>df</code>)</td>
+<td>Local rebind</td>
 </tr>
 <tr>
 <td><code>s1 + s2</code> on indexed <code>Series</code></td>
-<td>Works directly!</td>
-<td>Preserves row labels (<code>RowLabels</code>) and outer-aligns non-null numeric/string/multi-level indexes; matching default ranges take the fast dense path</td>
+<td>Supported directly</td>
+<td>Preserves row labels (<code>RowLabels</code>) and outer-aligns non-null numeric/string/multi-level indexes; matching default ranges take the dense path</td>
 </tr>
 <tr>
 <td><code>df.groupby("k")["v"].agg(["sum", "mean", "count"])</code></td>
-<td>Works directly!</td>
-<td>Fuses into a single multi-channel <code>IndexScatter</code></td>
+<td>Supported directly</td>
+<td>Fuses into one multi-channel <code>IndexScatter</code></td>
 </tr>
 <tr>
 <td><code>df["x"].fillna("unknown")</code> on float column</td>
@@ -1814,7 +1813,7 @@ ExtensionArray / NumPy adapters on pandas 2.x).</p>
 <tr>
 <td>Timezone-aware timestamps (<code>ts.dt.month</code>)</td>
 <td>Convert to UTC naive timestamps before <code>@par.jit</code></td>
-<td>Naive <code>datetime64</code> / Arrow timestamps compile directly to integer calendar math</td>
+<td>Naive <code>datetime64</code> / Arrow timestamps compile to integer calendar math</td>
 </tr>
 </tbody>
 </table>
@@ -1852,7 +1851,7 @@ scratch buffers because Numba's array fusion is narrower.</p>
   silently falls back to Python objects.</li>
 </ul>
 <hr />
-<p><strong>See also:</strong> <a href="../pytorch/">PyTorch &amp; autograd</a> · <a href="../wrappers/">pandas, Arrow, SciPy &amp; xarray</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
+<p><strong>See also:</strong> <a href="../pytorch/">PyTorch</a> · <a href="../wrappers/">Library adapters</a> · <a href="../debugging/">Errors &amp; debugging</a></p>
 
 
 
@@ -1890,7 +1889,7 @@ scratch buffers because Numba's array fusion is narrower.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../debugging/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Errors &amp; debugging">
+          <a href="../debugging/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Debugging">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1900,20 +1899,20 @@ scratch buffers because Numba's array fusion is narrower.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Errors & debugging
+                Debugging
               </div>
             </div>
           </a>
         
         
           
-          <a href="../gallery/" class="md-footer__link md-footer__link--next" aria-label="Next: Kernel gallery">
+          <a href="../gallery/" class="md-footer__link md-footer__link--next" aria-label="Next: Gallery">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Kernel gallery
+                Gallery
               </div>
             </div>
             <div class="md-footer__button md-icon">

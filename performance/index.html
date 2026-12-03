@@ -16,7 +16,7 @@
         <link rel="prev" href="../backends/">
       
       
-        <link rel="next" href="../debugging/">
+        <link rel="next" href="../pytorch/">
       
       
         
@@ -27,7 +27,7 @@
     
     
       
-        <title>Performance & tuning - Parakeet</title>
+        <title>Performance - Parakeet</title>
       
     
     
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Performance & tuning
+              Performance
             
           </span>
         </div>
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -543,7 +543,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -571,63 +571,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -655,7 +599,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -692,7 +636,7 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
   
 
     
@@ -710,7 +654,7 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
   
 
     
@@ -817,6 +761,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../debugging/" class="md-nav__link">
         
   
@@ -824,7 +824,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -852,7 +852,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -939,7 +939,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -967,7 +967,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -995,7 +995,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1082,7 +1082,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1110,7 +1110,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1197,7 +1197,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1225,7 +1225,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1253,7 +1253,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1281,7 +1281,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1309,7 +1309,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1424,7 +1424,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1753,9 +1753,9 @@ Earlier hardware baselines live in the <a href="../benchmarks-archive/">benchmar
 </tbody>
 </table>
 <h2 id="cpu-microbenchmarks">CPU microbenchmarks<a class="headerlink" href="#cpu-microbenchmarks" title="Permanent link">&para;</a></h2>
-<p>The v1.42.1 CPU run uses float64 inputs. Native backends report the best of
+<p>The v1.43.0 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-<a href="https://github.com/iskandr/parakeet/blob/v1.42.1/benchmarks/run.py">Benchmark source</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v1.43.0/benchmarks/run.py">Benchmark source</a>.</p>
 <!-- CPU microbenchmarks -->
 
 <table>
@@ -1770,75 +1770,75 @@ five warmed calls. The NumPy column reports the best of two calls.
 <tbody>
 <tr>
 <td>tanh_rescale</td>
-<td style="text-align: right;">63.99</td>
-<td style="text-align: right;">53.79</td>
-<td style="text-align: right;">4.58</td>
+<td style="text-align: right;">67.40</td>
+<td style="text-align: right;">54.60</td>
+<td style="text-align: right;">3.52</td>
 </tr>
 <tr>
 <td>euclidean_norm</td>
-<td style="text-align: right;">6.27</td>
-<td style="text-align: right;">1.65</td>
-<td style="text-align: right;">1.78</td>
+<td style="text-align: right;">5.25</td>
+<td style="text-align: right;">1.63</td>
+<td style="text-align: right;">1.58</td>
 </tr>
 <tr>
 <td>arc_distance</td>
-<td style="text-align: right;">333.70</td>
-<td style="text-align: right;">349.63</td>
-<td style="text-align: right;">12.85</td>
+<td style="text-align: right;">359.12</td>
+<td style="text-align: right;">357.94</td>
+<td style="text-align: right;">12.97</td>
 </tr>
 <tr>
 <td>rosenbrock_derivative</td>
-<td style="text-align: right;">40.30</td>
-<td style="text-align: right;">10.13</td>
-<td style="text-align: right;">3.55</td>
+<td style="text-align: right;">39.61</td>
+<td style="text-align: right;">10.35</td>
+<td style="text-align: right;">1.67</td>
 </tr>
 <tr>
 <td>harris</td>
-<td style="text-align: right;">63.11</td>
-<td style="text-align: right;">6.93</td>
-<td style="text-align: right;">2.20</td>
+<td style="text-align: right;">77.23</td>
+<td style="text-align: right;">7.12</td>
+<td style="text-align: right;">2.32</td>
 </tr>
 <tr>
 <td>diffuse (20 steps)</td>
-<td style="text-align: right;">66.81</td>
-<td style="text-align: right;">54.42</td>
-<td style="text-align: right;">26.16</td>
+<td style="text-align: right;">62.56</td>
+<td style="text-align: right;">54.18</td>
+<td style="text-align: right;">21.48</td>
 </tr>
 <tr>
 <td>allpairs_distances</td>
-<td style="text-align: right;">254.79</td>
-<td style="text-align: right;">12.18</td>
-<td style="text-align: right;">1.65</td>
+<td style="text-align: right;">258.26</td>
+<td style="text-align: right;">11.29</td>
+<td style="text-align: right;">1.09</td>
 </tr>
 <tr>
 <td>convolution_3x3</td>
-<td style="text-align: right;">43.80</td>
-<td style="text-align: right;">20.17</td>
-<td style="text-align: right;">2.88</td>
+<td style="text-align: right;">33.09</td>
+<td style="text-align: right;">21.13</td>
+<td style="text-align: right;">2.43</td>
 </tr>
 <tr>
 <td>julia set</td>
-<td style="text-align: right;">412.06</td>
-<td style="text-align: right;">60.03</td>
-<td style="text-align: right;">2.53</td>
+<td style="text-align: right;">420.07</td>
+<td style="text-align: right;">63.91</td>
+<td style="text-align: right;">2.89</td>
 </tr>
 <tr>
 <td>matmult 300x300</td>
-<td style="text-align: right;">13.75</td>
-<td style="text-align: right;">0.54</td>
-<td style="text-align: right;">0.59</td>
+<td style="text-align: right;">0.43</td>
+<td style="text-align: right;">0.46</td>
+<td style="text-align: right;">0.51</td>
 </tr>
 <tr>
 <td>sum_loop</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1.18</td>
-<td style="text-align: right;">1.16</td>
+<td style="text-align: right;">1.10</td>
+<td style="text-align: right;">0.98</td>
 </tr>
 <tr>
 <td>growcut 64x64</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">4.44</td>
-<td style="text-align: right;">0.61</td>
+<td style="text-align: right;">4.39</td>
+<td style="text-align: right;">0.78</td>
 </tr>
 </tbody>
 </table>
@@ -1849,7 +1849,7 @@ five warmed calls. The NumPy column reports the best of two calls.
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-<a href="https://github.com/iskandr/parakeet/blob/v1.42.1/benchmarks/gpu_showcase.py">Benchmark source</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v1.43.0/benchmarks/gpu_showcase.py">Benchmark source</a>.</p>
 <!-- GPU showcase -->
 
 <table>
@@ -1865,38 +1865,38 @@ include transfers for host-array arguments.
 <tbody>
 <tr>
 <td>Black-Scholes · 20,000,000 options</td>
-<td style="text-align: right;">499.50</td>
-<td style="text-align: right;">1,281.60</td>
-<td style="text-align: right;">52.06</td>
-<td style="text-align: right;">40.81</td>
+<td style="text-align: right;">519.62</td>
+<td style="text-align: right;">1,405.81</td>
+<td style="text-align: right;">61.52</td>
+<td style="text-align: right;">36.84</td>
 </tr>
 <tr>
 <td>Julia set · 4096 x 4096</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">1,008.81</td>
-<td style="text-align: right;">47.14</td>
-<td style="text-align: right;">28.27</td>
+<td style="text-align: right;">1,087.02</td>
+<td style="text-align: right;">42.95</td>
+<td style="text-align: right;">16.07</td>
 </tr>
 <tr>
 <td>n-body forces · 16,384 bodies</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">291.91</td>
-<td style="text-align: right;">11.35</td>
-<td style="text-align: right;">3.83</td>
+<td style="text-align: right;">297.50</td>
+<td style="text-align: right;">10.57</td>
+<td style="text-align: right;">4.63</td>
 </tr>
 <tr>
 <td>k-means assignment · 2,000,000 x 256 x 16</td>
-<td style="text-align: right;">1,126.65</td>
-<td style="text-align: right;">2,487.80</td>
-<td style="text-align: right;">95.25</td>
-<td style="text-align: right;">41.51</td>
+<td style="text-align: right;">1,123.56</td>
+<td style="text-align: right;">2,754.18</td>
+<td style="text-align: right;">87.92</td>
+<td style="text-align: right;">48.37</td>
 </tr>
 <tr>
 <td>heat equation · 2048², 200 steps</td>
-<td style="text-align: right;">3,106.68</td>
-<td style="text-align: right;">2,443.98</td>
-<td style="text-align: right;">1,100.24</td>
-<td style="text-align: right;">50.33</td>
+<td style="text-align: right;">3,162.44</td>
+<td style="text-align: right;">2,536.65</td>
+<td style="text-align: right;">995.35</td>
+<td style="text-align: right;">60.36</td>
 </tr>
 </tbody>
 </table>
@@ -1922,18 +1922,18 @@ micro-tiles on CPU (and shared-memory + matrix-unit tiles on GPU).</p>
 <tbody>
 <tr>
 <td>Untiled</td>
-<td style="text-align: right;">270.02</td>
-<td style="text-align: right;">14.81</td>
+<td style="text-align: right;">280.43</td>
+<td style="text-align: right;">13.68</td>
 </tr>
 <tr>
 <td>Tiled</td>
-<td style="text-align: right;">107.66</td>
-<td style="text-align: right;">7.11</td>
+<td style="text-align: right;">128.94</td>
+<td style="text-align: right;">7.29</td>
 </tr>
 <tr>
 <td>NumPy BLAS</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;">24.93</td>
+<td style="text-align: right;">4.31</td>
 </tr>
 </tbody>
 </table>
@@ -2024,7 +2024,7 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS by default (<code>co
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../backends/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Backends, GPUs &amp; VRAM streaming">
+          <a href="../backends/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Backends &amp; memory">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2034,20 +2034,20 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS by default (<code>co
                 Previous
               </span>
               <div class="md-ellipsis">
-                Backends, GPUs & VRAM streaming
+                Backends & memory
               </div>
             </div>
           </a>
         
         
           
-          <a href="../debugging/" class="md-footer__link md-footer__link--next" aria-label="Next: Errors &amp; debugging">
+          <a href="../pytorch/" class="md-footer__link md-footer__link--next" aria-label="Next: PyTorch">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Errors & debugging
+                PyTorch
               </div>
             </div>
             <div class="md-footer__button md-icon">

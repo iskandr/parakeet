@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://rubinsteyn.com/parakeet/pytorch/">
       
       
-        <link rel="prev" href="../autodiff/">
+        <link rel="prev" href="../performance/">
       
       
         <link rel="next" href="../wrappers/">
@@ -27,7 +27,7 @@
     
     
       
-        <title>PyTorch & autograd - Parakeet</title>
+        <title>PyTorch - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#pytorch-autograd" class="md-skip">
+        <a href="#pytorch" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              PyTorch & autograd
+              PyTorch
             
           </span>
         </div>
@@ -515,7 +515,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -543,7 +543,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -571,7 +571,63 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
+    Autodiff
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Backends & memory
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
   
 
     
@@ -608,7 +664,7 @@
   <span class="md-ellipsis">
     
   
-    PyTorch & autograd
+    PyTorch
   
 
     
@@ -626,7 +682,7 @@
   <span class="md-ellipsis">
     
   
-    PyTorch & autograd
+    PyTorch
   
 
     
@@ -652,22 +708,22 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-compiling-a-torchnnmodule-with-parjitmodel" class="md-nav__link">
+  <a href="#compiling-a-torchnnmodule" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Compiling a torch.nn.Module with par.jit(model)
+        Compiling a torch.nn.Module
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="1. Compiling a torch.nn.Module with par.jit(model)">
+    <nav class="md-nav" aria-label="Compiling a torch.nn.Module">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#supported-modules-containers-arguments" class="md-nav__link">
+  <a href="#supported-modules-containers-and-arguments" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported modules, containers &amp; arguments
+        Supported modules, containers, and arguments
       
     </span>
   </a>
@@ -675,10 +731,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#boundaries-fail-loud" class="md-nav__link">
+  <a href="#unsupported-constructs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Boundaries (fail loud)
+        Unsupported constructs
       
     </span>
   </a>
@@ -691,10 +747,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-zero-copy-cuda-pointer-borrowing-streams" class="md-nav__link">
+  <a href="#zero-copy-cuda-pointer-borrowing-and-streams" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Zero-copy CUDA pointer borrowing &amp; streams
+        Zero-copy CUDA pointer borrowing and streams
       
     </span>
   </a>
@@ -763,63 +819,7 @@
   <span class="md-ellipsis">
     
   
-    pandas, Arrow, SciPy & xarray
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../backends/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Backends, GPUs & VRAM streaming
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../performance/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Performance & tuning
+    Library adapters
   
 
     
@@ -847,7 +847,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -875,7 +875,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -962,7 +962,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -990,7 +990,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -1018,7 +1018,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -1105,7 +1105,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -1133,7 +1133,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1220,7 +1220,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1248,7 +1248,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1276,7 +1276,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1304,7 +1304,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1332,7 +1332,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1447,7 +1447,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1607,22 +1607,22 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-compiling-a-torchnnmodule-with-parjitmodel" class="md-nav__link">
+  <a href="#compiling-a-torchnnmodule" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Compiling a torch.nn.Module with par.jit(model)
+        Compiling a torch.nn.Module
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="1. Compiling a torch.nn.Module with par.jit(model)">
+    <nav class="md-nav" aria-label="Compiling a torch.nn.Module">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#supported-modules-containers-arguments" class="md-nav__link">
+  <a href="#supported-modules-containers-and-arguments" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported modules, containers &amp; arguments
+        Supported modules, containers, and arguments
       
     </span>
   </a>
@@ -1630,10 +1630,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#boundaries-fail-loud" class="md-nav__link">
+  <a href="#unsupported-constructs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Boundaries (fail loud)
+        Unsupported constructs
       
     </span>
   </a>
@@ -1646,10 +1646,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-zero-copy-cuda-pointer-borrowing-streams" class="md-nav__link">
+  <a href="#zero-copy-cuda-pointer-borrowing-and-streams" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Zero-copy CUDA pointer borrowing &amp; streams
+        Zero-copy CUDA pointer borrowing and streams
       
     </span>
   </a>
@@ -1763,18 +1763,18 @@
   
 
 
-<h1 id="pytorch-autograd">PyTorch &amp; autograd<a class="headerlink" href="#pytorch-autograd" title="Permanent link">&para;</a></h1>
-<p>Parakeet compiles native PyTorch <code>torch.nn.Module</code> hierarchies and functional
-tensor code directly on CPU and CUDA — with <strong>zero-copy CUDA pointer
-borrowing</strong>, <strong>PyTorch stream synchronization</strong>, <strong>compiled <code>torch.autograd</code>
-backward passes</strong>, and <strong>no hard dependency on PyTorch</strong>.</p>
+<h1 id="pytorch">PyTorch<a class="headerlink" href="#pytorch" title="Permanent link">&para;</a></h1>
+<p>Parakeet's PyTorch adapter compiles <code>torch.nn.Module</code> trees and functional
+tensor code on CPU and CUDA. The execution backend is inferred from the input
+tensor's device: CPU tensors borrow NumPy buffers, CUDA tensors borrow device
+pointers directly on PyTorch's active stream, and reverse-mode gradients integrate
+with <code>torch.autograd</code>.</p>
 <hr />
-<h2 id="1-compiling-a-torchnnmodule-with-parjitmodel">1. Compiling a <code>torch.nn.Module</code> with <code>par.jit(model)</code><a class="headerlink" href="#1-compiling-a-torchnnmodule-with-parjitmodel" title="Permanent link">&para;</a></h2>
-<p>Pass any <code>torch.nn.Module</code> directly to <code>par.jit(model)</code>. Parakeet stages the
-module's real Python <code>forward()</code> method against its current parameters and
-buffers, compiles both forward and reverse-mode VJP, and wires the result into
-<code>torch.autograd</code> so standard PyTorch losses and optimizers (<code>AdamW</code>, <code>SGD</code>,
-gradient clipping, etc.) work unchanged:</p>
+<h2 id="compiling-a-torchnnmodule">Compiling a <code>torch.nn.Module</code><a class="headerlink" href="#compiling-a-torchnnmodule" title="Permanent link">&para;</a></h2>
+<p>Pass a <code>torch.nn.Module</code> to <code>par.jit(model)</code>. Parakeet stages <code>forward()</code>
+against the module's parameters and buffers, compiles both the forward pass and
+its VJP, and connects the backward pass to <code>torch.autograd</code> so standard losses
+and optimizers (<code>AdamW</code>, <code>SGD</code>, gradient clipping) run unchanged:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
@@ -1794,16 +1794,16 @@ gradient clipping, etc.) work unchanged:</p>
 <a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="k">return</span> <span class="n">x</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">[</span><span class="s2">"down"</span><span class="p">](</span><span class="n">h</span><span class="p">)</span>
 <a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>
 <a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>
-<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="n">model</span> <span class="o">=</span> <span class="n">TransformerMLP</span><span class="p">(</span><span class="mi">256</span><span class="p">,</span> <span class="mi">1024</span><span class="p">)</span><span class="o">.</span><span class="n">cuda</span><span class="p">()</span>
-<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="n">compiled</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
+<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="n">model</span> <span class="o">=</span> <span class="n">TransformerMLP</span><span class="p">(</span><span class="mi">256</span><span class="p">,</span> <span class="mi">1024</span><span class="p">)</span>
+<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="n">compiled</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>  <span class="c1"># runs on CPU or CUDA based on model/x device</span>
 <a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="n">opt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">AdamW</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
 <a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a>
-<a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">32</span><span class="p">,</span> <span class="mi">128</span><span class="p">,</span> <span class="mi">256</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cuda"</span><span class="p">)</span>
+<a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">32</span><span class="p">,</span> <span class="mi">128</span><span class="p">,</span> <span class="mi">256</span><span class="p">)</span>
 <a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a><span class="n">loss</span> <span class="o">=</span> <span class="n">compiled</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">scale</span><span class="o">=</span><span class="mf">0.5</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-<a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>   <span class="c1"># compiled Parakeet VJP populates model.parameters().grad</span>
+<a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>            <span class="c1"># compiled VJP populates model.parameters().grad</span>
 <a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a><span class="n">opt</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
 </code></pre></div>
-<h3 id="supported-modules-containers-arguments">Supported modules, containers &amp; arguments<a class="headerlink" href="#supported-modules-containers-arguments" title="Permanent link">&para;</a></h3>
+<h3 id="supported-modules-containers-and-arguments">Supported modules, containers, and arguments<a class="headerlink" href="#supported-modules-containers-and-arguments" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
@@ -1813,33 +1813,33 @@ gradient clipping, etc.) work unchanged:</p>
 </thead>
 <tbody>
 <tr>
-<td><strong>Standard layers</strong></td>
+<td>Standard layers</td>
 <td><code>nn.Linear</code>, <code>nn.Embedding</code>, <code>nn.LayerNorm</code>, <code>nn.RMSNorm</code>, <code>nn.GroupNorm</code>, <code>nn.Conv1d</code> (<code>groups=1</code>, <code>padding_mode="zeros"</code>), <code>nn.Conv2d</code> (<code>groups=1</code>, <code>padding_mode="zeros"</code>), <code>nn.ReLU</code>, <code>nn.GELU</code>, <code>nn.SiLU</code>, <code>nn.Tanh</code>, <code>nn.Sigmoid</code>, <code>nn.Dropout</code> (eval or deterministic <code>p=0</code>/<code>p=1</code>)</td>
 </tr>
 <tr>
-<td><strong>Containers</strong></td>
-<td><code>nn.Sequential</code>, <code>nn.ModuleList</code>, <code>nn.ModuleDict</code>, <code>nn.ParameterList</code>, <code>nn.ParameterDict</code>, arbitrary custom <code>nn.Module</code> subclasses</td>
+<td>Containers</td>
+<td><code>nn.Sequential</code>, <code>nn.ModuleList</code>, <code>nn.ModuleDict</code>, <code>nn.ParameterList</code>, <code>nn.ParameterDict</code>, custom <code>nn.Module</code> subclasses</td>
 </tr>
 <tr>
-<td><strong>Tied weights</strong></td>
-<td>Preserved accurately — if the same <code>nn.Parameter</code> appears multiple times (e.g. token embedding and LM head), autograd accumulates all adjoints into the original parameter</td>
+<td>Tied weights</td>
+<td>If the same <code>nn.Parameter</code> appears multiple times (e.g. token embedding and LM head), autograd accumulates all adjoints into the original parameter</td>
 </tr>
 <tr>
-<td><strong>Arguments &amp; kwargs</strong></td>
-<td>Positional and keyword <code>torch.Tensor</code> inputs alongside static non-tensor args/kwargs (<code>None</code>, <code>bool</code>, <code>int</code>, <code>float</code>, <code>str</code>, or tuples of static values)</td>
+<td>Arguments &amp; kwargs</td>
+<td>Positional and keyword <code>torch.Tensor</code> inputs plus static non-tensor values (<code>None</code>, <code>bool</code>, <code>int</code>, <code>float</code>, <code>str</code>, or tuples of static values)</td>
 </tr>
 <tr>
-<td><strong>Repeated deep blocks</strong></td>
-<td>Stacked homogeneous blocks (e.g. <code>L</code>-layer Transformers) automatically outline into shared <code>CallSub</code> sub-functions so IR size and compile time scale <strong>$O(1)$ in depth <code>L</code></strong></td>
+<td>Repeated blocks</td>
+<td>Stacked homogeneous blocks outline into shared <code>CallSub</code> sub-functions so IR size and compile time scale $O(1)$ in depth <code>L</code></td>
 </tr>
 <tr>
-<td><strong>Debug fallback</strong></td>
-<td>Pass <code>_backend="python"</code> to execute the original eager PyTorch module</td>
+<td>Debug fallback</td>
+<td>Pass <code>_backend="python"</code> to run eager PyTorch</td>
 </tr>
 </tbody>
 </table>
-<h3 id="boundaries-fail-loud">Boundaries (fail loud)<a class="headerlink" href="#boundaries-fail-loud" title="Permanent link">&para;</a></h3>
-<p>Parakeet raises <code>UnsupportedError</code> at compile time for:</p>
+<h3 id="unsupported-constructs">Unsupported constructs<a class="headerlink" href="#unsupported-constructs" title="Permanent link">&para;</a></h3>
+<p><code>UnsupportedError</code> is raised at compile time for:</p>
 <ul>
 <li>Forward/backward hooks (<code>register_forward_hook</code>, global hooks) or cyclic module graphs.</li>
 <li>Instance-level <code>model.forward = ...</code> overrides.</li>
@@ -1848,7 +1848,7 @@ gradient clipping, etc.) work unchanged:</p>
 <li>Sparse, quantized, or unresolved conjugate/negative-bit tensors.</li>
 </ul>
 <hr />
-<h2 id="2-zero-copy-cuda-pointer-borrowing-streams">2. Zero-copy CUDA pointer borrowing &amp; streams<a class="headerlink" href="#2-zero-copy-cuda-pointer-borrowing-streams" title="Permanent link">&para;</a></h2>
+<h2 id="zero-copy-cuda-pointer-borrowing-and-streams">Zero-copy CUDA pointer borrowing and streams<a class="headerlink" href="#zero-copy-cuda-pointer-borrowing-and-streams" title="Permanent link">&para;</a></h2>
 <p>Parakeet exchanges tensors with PyTorch without copying data or synchronizing
 the host:</p>
 <ul>
@@ -1977,7 +1977,7 @@ and <code>torch.nn.functional.*</code> directly and return PyTorch tensors:</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../autodiff/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Automatic differentiation">
+          <a href="../performance/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Performance">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1987,20 +1987,20 @@ and <code>torch.nn.functional.*</code> directly and return PyTorch tensors:</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Automatic differentiation
+                Performance
               </div>
             </div>
           </a>
         
         
           
-          <a href="../wrappers/" class="md-footer__link md-footer__link--next" aria-label="Next: pandas, Arrow, SciPy &amp; xarray">
+          <a href="../wrappers/" class="md-footer__link md-footer__link--next" aria-label="Next: Library adapters">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                pandas, Arrow, SciPy & xarray
+                Library adapters
               </div>
             </div>
             <div class="md-footer__button md-icon">

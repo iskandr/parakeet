@@ -27,7 +27,7 @@
     
     
       
-        <title>Algebraic graph & optimization - Parakeet</title>
+        <title>Algebraic optimization - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#algebraic-graph-optimization" class="md-skip">
+        <a href="#algebraic-optimization" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Algebraic graph & optimization
+              Algebraic optimization
             
           </span>
         </div>
@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -538,7 +538,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -566,63 +566,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -650,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -678,7 +622,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -706,7 +706,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -734,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -821,7 +821,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -849,7 +849,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -877,7 +877,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -964,7 +964,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -992,7 +992,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1084,7 +1084,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1112,7 +1112,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1149,7 +1149,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1167,7 +1167,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1409,7 +1409,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1437,7 +1437,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1552,7 +1552,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1973,14 +1973,14 @@
   
 
 
-<h1 id="algebraic-graph-optimization">Algebraic graph &amp; optimization<a class="headerlink" href="#algebraic-graph-optimization" title="Permanent link">&para;</a></h1>
-<p>This page explains how Parakeet infers mathematical properties <strong>per
-specialization</strong> (alongside types, ranks, shapes, and layouts), builds a unified
+<h1 id="algebraic-optimization">Algebraic optimization<a class="headerlink" href="#algebraic-optimization" title="Permanent link">&para;</a></h1>
+<p>Parakeet infers algebraic properties per specialization (alongside types, ranks,
+shapes, and layouts), builds an
 <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>
-over its <a href="../primitives/">operator IR</a>, and applies structure-driven rewrites —
-accelerating attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF,
-IIR filters, and state-space models with the exact same general passes rather
-than hardcoded layer names.</p>
+over the <a href="../primitives/">operator IR</a>, and applies structure-driven rewrites.
+Attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF, IIR filters,
+and state-space models are optimized by the same general passes rather than
+layer-name special cases.</p>
 <hr />
 <h2 id="algebraic-property-inference">1. Core <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a> (<a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgExpr"><code>AlgExpr</code></a> + <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicRelation"><code>AlgebraicRelation</code></a>)<a class="headerlink" href="#algebraic-property-inference" title="Permanent link">&para;</a></h2>
 <p>Defined in <code>parakeet/transforms/algebraic_graph.py</code>,
@@ -2378,7 +2378,7 @@ triggering condition, and soundness guard.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../primitives/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Five-op SSA IR &amp; tiling">
+          <a href="../primitives/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Core IR &amp; tiling">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2388,20 +2388,20 @@ triggering condition, and soundness guard.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Five-op SSA IR & tiling
+                Core IR & tiling
               </div>
             </div>
           </a>
         
         
           
-          <a href="../rewrites/" class="md-footer__link md-footer__link--next" aria-label="Next: Rewrite rules catalog">
+          <a href="../rewrites/" class="md-footer__link md-footer__link--next" aria-label="Next: Rewrite rules">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Rewrite rules catalog
+                Rewrite rules
               </div>
             </div>
             <div class="md-footer__button md-icon">

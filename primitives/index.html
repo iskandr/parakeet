@@ -27,7 +27,7 @@
     
     
       
-        <title>Five-op SSA IR & tiling - Parakeet</title>
+        <title>Core IR & tiling - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#five-op-ssa-ir-tiling" class="md-skip">
+        <a href="#core-ir-and-tiling" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Five-op SSA IR & tiling
+              Core IR & tiling
             
           </span>
         </div>
@@ -510,7 +510,7 @@
   <span class="md-ellipsis">
     
   
-    Arrays, types & Python subset
+    Language & types
   
 
     
@@ -538,7 +538,7 @@
   <span class="md-ellipsis">
     
   
-    Data-parallel operators
+    Operators
   
 
     
@@ -566,63 +566,7 @@
   <span class="md-ellipsis">
     
   
-    Automatic differentiation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../pytorch/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PyTorch & autograd
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../wrappers/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    pandas, Arrow, SciPy & xarray
+    Autodiff
   
 
     
@@ -650,7 +594,7 @@
   <span class="md-ellipsis">
     
   
-    Backends, GPUs & VRAM streaming
+    Backends & memory
   
 
     
@@ -678,7 +622,63 @@
   <span class="md-ellipsis">
     
   
-    Performance & tuning
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library adapters
   
 
     
@@ -706,7 +706,7 @@
   <span class="md-ellipsis">
     
   
-    Errors & debugging
+    Debugging
   
 
     
@@ -734,7 +734,7 @@
   <span class="md-ellipsis">
     
   
-    Porting code to Parakeet
+    Porting
   
 
     
@@ -821,7 +821,7 @@
   <span class="md-ellipsis">
     
   
-    Kernel gallery
+    Gallery
   
 
     
@@ -849,7 +849,7 @@
   <span class="md-ellipsis">
     
   
-    Train nanoGPT
+    nanoGPT
   
 
     
@@ -877,7 +877,7 @@
   <span class="md-ellipsis">
     
   
-    Bioinformatics & structural biology
+    Bioinformatics
   
 
     
@@ -964,7 +964,7 @@
   <span class="md-ellipsis">
     
   
-    Release benchmarks
+    Current
   
 
     
@@ -992,7 +992,7 @@
   <span class="md-ellipsis">
     
   
-    Earlier hardware baselines
+    Archive
   
 
     
@@ -1084,7 +1084,7 @@
   <span class="md-ellipsis">
     
   
-    Compiler pipeline
+    Pipeline
   
 
     
@@ -1121,7 +1121,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1139,7 +1139,7 @@
   <span class="md-ellipsis">
     
   
-    Five-op SSA IR & tiling
+    Core IR & tiling
   
 
     
@@ -1353,7 +1353,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic graph & optimization
+    Algebraic optimization
   
 
     
@@ -1381,7 +1381,7 @@
   <span class="md-ellipsis">
     
   
-    Rewrite rules catalog
+    Rewrite rules
   
 
     
@@ -1409,7 +1409,7 @@
   <span class="md-ellipsis">
     
   
-    Design & boundaries
+    Design & history
   
 
     
@@ -1524,7 +1524,7 @@
   <span class="md-ellipsis">
     
   
-    IR & algebraic graph reference
+    IR reference
   
 
     
@@ -1917,20 +1917,20 @@
   
 
 
-<h1 id="five-op-ssa-ir-tiling">Five-op SSA IR &amp; tiling<a class="headerlink" href="#five-op-ssa-ir-tiling" title="Permanent link">&para;</a></h1>
-<p>This page documents Parakeet's internal operator IRs:</p>
+<h1 id="core-ir-and-tiling">Core IR and tiling<a class="headerlink" href="#core-ir-and-tiling" title="Permanent link">&para;</a></h1>
+<p>Parakeet represents array computations in two closely related coordinate-indexed
+operator IRs:</p>
 <ul>
-<li>The <strong>bufferized <code>Index*</code> IR</strong> (<code>parakeet.syntax.ir</code>) emitted directly by
-  staged elaboration and optimized by today's default middle-end passes.</li>
-<li>The <strong>5-op value-level SSA core</strong> (<code>parakeet.ssa.ir</code>), shipped on <code>master</code> as
-  an opt-in bridge (<code>config.ssa_ir = True</code>, default <code>False</code>) that lifts,
-  verifies, simplifies, and bufferizes back to <code>Index*</code> IR before middle-end
-  passes — and serves as the foundation for the in-progress Wave 6 architecture
-  (<code>#253</code> / <code>#133</code>).</li>
+<li>The bufferized <code>Index*</code> IR (<code>parakeet.syntax.ir</code>), emitted by staged
+  elaboration and consumed by the default middle-end passes.</li>
+<li>The 5-operator value-level SSA IR (<code>parakeet.ssa.ir</code>), shipped as an opt-in
+  bridge (<code>config.ssa_ir = True</code>, default <code>False</code>) that lifts, verifies,
+  simplifies, and bufferizes back to <code>Index*</code> IR before middle-end passes, and
+  serves as the target pre-bufferization IR (<code>#253</code> / <code>#133</code>).</li>
 </ul>
-<p>Every IR node name below links directly to its full class definition in the
-<a href="../ir-reference/">IR &amp; algebraic graph reference</a>. For the end-to-end pipeline,
-see the <a href="../internals/">compiler architecture visual abstract</a>.</p>
+<p>Node names link to their class definitions in the
+<a href="../ir-reference/">IR reference</a>. See <a href="../internals/">Compiler pipeline</a> for the
+stage-by-stage pass order.</p>
 <hr />
 <h2 id="what-the-index-prefix-means">Direct staged elaboration (no separate <code>indexify</code> pass)<a class="headerlink" href="#what-the-index-prefix-means" title="Permanent link">&para;</a></h2>
 <p>At the Python surface, operations are <em>array-driven</em> (<code>X[:, None] - Y[None, :]</code>,
@@ -2192,7 +2192,7 @@ tiling.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../internals/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Compiler pipeline">
+          <a href="../internals/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Pipeline">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2202,20 +2202,20 @@ tiling.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Compiler pipeline
+                Pipeline
               </div>
             </div>
           </a>
         
         
           
-          <a href="../algebra/" class="md-footer__link md-footer__link--next" aria-label="Next: Algebraic graph &amp; optimization">
+          <a href="../algebra/" class="md-footer__link md-footer__link--next" aria-label="Next: Algebraic optimization">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Algebraic graph & optimization
+                Algebraic optimization
               </div>
             </div>
             <div class="md-footer__button md-icon">
