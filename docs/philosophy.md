@@ -1,6 +1,9 @@
 # Design, boundaries, and history
 
-## Why Parakeet is built this way
+After the [compiler pipeline](internals.md) and [IR overview](primitives.md),
+this page explains the tradeoffs and explicit boundaries behind those choices.
+
+## Design rationale & tradeoffs
 
 Numerical Python sits between two worlds. **NumPy** gives concise code and fast
 kernels for individual calls, but composing expressions allocates temporary
@@ -19,12 +22,13 @@ through optimization and differentiation.**
    layouts, and container schemas. Static parameters (`axis=`, tuple length,
    size-1 broadcast axes) specialize automatically, while finite power-of-2
    shape buckets let aligned dimensions share one branchless tiled binary.
-2. **Normalize everything into coordinate-driven `Index*` primitives.** NumPy,
+2. **Elaborate directly into coordinate-driven operators.** NumPy expressions,
    comprehensions, PyTorch `nn.Module`s, pandas `DataFrame`s, and `par.*` calls
-   all indexify into coordinate-driven primitives (`IndexMap`, `IndexReduce`,
-   `IndexScan`, `IndexFilter`, `IndexExpand`, `IndexScatter`, `IndexWavefront`,
-   `IndexTile`, `CallSub`), collapsing broadcasts, transposes, and slices into
-   plain index arithmetic.
+   all elaborate directly into coordinate-driven operators — the 5-op
+   value-level SSA core (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`) and
+   bufferized `Index*` primitives — collapsing broadcasts, transposes, and
+   slices into plain index arithmetic with no separate middle-end
+   indexification pass.
 3. **Reason algebraically via `AlgebraicGraph` before lowering.** Symbolic
    property inference, Generalized Variable Elimination (GVE), cross-statement
    contraction-marginal / contraction-scan pushdown, classical fusion, rescaled
@@ -69,15 +73,17 @@ bounded-VRAM algebraic streaming.
 
 ---
 
-## Current boundaries
+## Current boundaries {#current-boundaries}
 
 Canonical feature tables live on their dedicated pages so they stay in sync
 with the codebase:
 
-* **Python language, types & OOP:** see [Language, types & OOP](language.md).
-* **Ecosystem adapters (`numpy`, `scipy`, `arrow`, `pandas`, `torch`, `xarray`):**
-  see [PyTorch & autograd](pytorch.md), [pandas, Arrow & SciPy](wrappers.md),
-  and the auto-generated [Supported functions](supported.md) reference.
+* **Arrays, types & Python subset:** see [Arrays, types & Python subset](language.md).
+* **Python library adapters (`numpy`, `scipy`, `arrow`, `pandas`, `torch`, `xarray`):**
+  thin adapters map each library's array, tensor, and tabular operations onto
+  Parakeet's core array operators — see [PyTorch & autograd](pytorch.md),
+  [pandas, Arrow & SciPy](wrappers.md), and the auto-generated
+  [Supported functions](supported.md) reference.
 * **Automatic differentiation:** reverse (`grad`, `vjp`, `jacrev`), forward
   (`jvp`, `linearize`, `jacfwd`, wavefront JVP), higher-order (`hvp`,
   `hessian`), checkpointed loops, and algebraic rematerialization (see
@@ -94,6 +100,4 @@ with the codebase:
 
 ---
 
-**Next:** [Compiler pipeline](internals.md) walks through specialization,
-elaboration, block outlining, algebraic optimization, VRAM streaming, lowering,
-and multi-target codegen.
+**See also:** [Compiler pipeline](internals.md) · [Five-op SSA IR & tiling](primitives.md) · [IR & algebraic graph reference](ir-reference.md)

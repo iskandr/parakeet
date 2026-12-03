@@ -39,16 +39,16 @@ nav:
   - Home: index.md
   - Guide:
       - Quickstart: quickstart.md
-      - Language, types & OOP: language.md
+      - Arrays, types & Python subset: language.md
       - Data-parallel operators: operators.md
       - Automatic differentiation: autodiff.md
+      - PyTorch & autograd: pytorch.md
+      - pandas, Arrow, SciPy & xarray: wrappers.md
       - Backends, GPUs & VRAM streaming: backends.md
       - Performance & tuning: performance.md
       - Errors & debugging: debugging.md
       - Porting code to Parakeet: porting.md
-  - Ecosystem:
-      - PyTorch & autograd: pytorch.md
-      - pandas, Arrow, SciPy & xarray: wrappers.md
+  - Examples:
       - Kernel gallery: gallery.md
       - Train nanoGPT: gallery/nanogpt.md
       - Bioinformatics & structural biology: bioinformatics.md
@@ -56,13 +56,14 @@ nav:
       - Release benchmarks: release-benchmarks.md
       - Earlier hardware baselines: benchmarks-archive.md
   - Compiler:
-      - Design & boundaries: philosophy.md
       - Compiler pipeline: internals.md
-      - Index-space IR & tiling: primitives.md
+      - Five-op SSA IR & tiling: primitives.md
       - Algebraic graph & optimization: algebra.md
       - Rewrite rules catalog: rewrites.md
+      - Design & boundaries: philosophy.md
   - Reference:
       - API: api.md
+      - IR & algebraic graph reference: ir-reference.md
       - Supported functions: supported.md
       - Configuration: configuration.md
       - Migrating from 0.x: migrating.md

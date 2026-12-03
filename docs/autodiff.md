@@ -1,8 +1,9 @@
 # Automatic differentiation
 
 This page covers Parakeet's composable forward-, reverse-, and higher-order
-differentiation APIs. Because Parakeet differentiates directly at the `Index*`
-operator level — not via a separate backward runtime — forward passes, VJPs,
+differentiation APIs. On `master`, Parakeet differentiates directly during
+staged elaboration and emits adjoints as ordinary coordinate-driven `Index*`
+operators — not via a separate backward runtime — so forward passes, VJPs,
 JVPs, and Hessians all flow through the same fusion, algebraic
 rematerialization, outlining, and CPU/GPU tiling pipeline.
 
@@ -110,19 +111,39 @@ def train_steps(w, b, x, y, lr, steps):
 
 ## Algebraic rematerialization & `@par.checkpoint`
 
-Rather than saving quadratic forward tapes, Parakeet's algebraic VJP rules save
-compact sufficient statistics and recompute score tiles on-chip:
+Rather than saving quadratic forward tapes, Parakeet's elaboration-time
+algebraic VJP rules (`algebraic_vjp.py`, plus specialized zero-$O(T^2)$
+attention HVP) save compact sufficient statistics and emit tiled recomputation
+before middle-end optimization runs:
 
-* **Attention (`flash_monoid_bwd`):** saves `(Q, K, V, O, lse)` (`O(T · D)`),
-  recomputing `P = exp(S − lse)` tile-by-tile (and composes with `par.hvp`).
+* **Attention (`flash_monoid_bwd` & attention HVP):** saves `(Q, K, V, O, lse)`
+  (`O(T · D)`), recomputing `P = exp(S − lse)` tile-by-tile across softmax,
+  softcap, ALiBi, sigmoid, RBF, and L1 attention (and composes with `par.hvp`).
 * **Cut Cross-Entropy (`cce_bwd`):** saves `(H, W, targets, lse)`, avoiding the
   `M × V` logit tape.
-* **LayerNorm / RMSNorm & softmax:** collapse backward graphs into a single pass.
+* **LayerNorm / RMSNorm, GroupNorm & softmax:** collapse backward graphs into a
+  single pass.
+* **Exact structural adjoints:** repeated gathers (`X[idx[i]]`) and partial
+  slices emit [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter)
+  adjoints; nonlinear [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront)
+  recurrences use $O(\sqrt{T})$ hyperplane checkpointing.
 * **`@par.checkpoint`:** decorate any helper block to recompute its forward
   intermediates during reverse AD instead of storing them.
 
-See [Algebraic rematerialization](algebra.md#algebraic-rematerialization) for
-details.
+!!! note "In-progress Wave 6C target design (`#133` / `#253` — not yet default on `master`)"
+    Wave 6C moves autodiff from staged elaboration onto the 5-op value-level
+    SSA IR (`parakeet/ssa/`) **before** unified `IndexTile` scheduling and late
+    `bufferize`:
+
+    * A general rematerialization policy marks any oversized pure `SSAMap`
+      intermediate (whose element count exceeds its producers) rematerializable
+      from compact summaries rather than relying on per-workload VJP matchers.
+    * One unified `IndexTile` scheduler tiles both forward and backward graphs.
+    * Late `bufferize` preserves copy-on-write safety whenever a saved AD primal
+      remains live past an in-place mutation (`SetItem` / `SetSlice`).
+
+See [Algebraic rematerialization](algebra.md#algebraic-rematerialization) and
+the [compiler architecture overview](internals.md) for details.
 
 ---
 

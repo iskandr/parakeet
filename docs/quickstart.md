@@ -183,7 +183,7 @@ out.square().mean().backward()  # populates model parameters' .grad
 
 ---
 
-**Next:** [Language, types & OOP](language.md) defines the compiled core
-language — values, types, containers, control flow, and specialization rules.
-*(Jump directly to [PyTorch & autograd](pytorch.md) or
-[Backends, GPUs & VRAM streaming](backends.md) if you already have a model.)*
+**Next:** [Arrays, types & Python subset](language.md) defines the compiled core
+model — data-parallel arrays, scalar types, control flow, specialization rules,
+and compile-time Python structs. *(Jump directly to [PyTorch & autograd](pytorch.md)
+or [Backends, GPUs & VRAM streaming](backends.md) if you already have a model.)*

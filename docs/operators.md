@@ -1,24 +1,25 @@
 # Data-parallel operators
 
 This page covers the complete set of user-facing data-parallel operators on the
-top-level `parakeet` module and shows how every one of them lowers onto
-Parakeet's 7 core index-space IR primitives. Every operator works **both**
-inside `@par.jit` (fusing seamlessly with NumPy and Python code) **and**
-directly from ordinary Python (compiling callable arguments on demand).
+top-level `parakeet` module and shows how every one of them elaborates directly
+onto Parakeet's [5-op value-level SSA core](primitives.md) (`Map`, `Reduce`,
+`Recur`, `Expand`, `Scatter`) and their bufferized `Index*` lowering. Every
+operator works **both** inside `@par.jit` (fusing seamlessly with NumPy and
+Python code) **and** directly from ordinary Python (compiling callable arguments
+on demand).
 
 ## Complete operator set & IR mapping
 
-| Goal | User-facing operator(s) | Lowered `Index*` primitive |
-|---|---|---|
-| Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap), [`par.parfor`](#parfor) | [`IndexMap`](primitives.md#map) |
-| Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) | [`IndexMap`](primitives.md#map) (tiles with `IndexReduce`) |
-| Associative reductions & multi-field folds | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), `par.topk`, `par.topk_fold` | [`IndexReduce`](primitives.md#reduce-and-fold) |
-| Prefix scans & recurrences | [`par.scan`](#scan) | [`IndexScan`](primitives.md#scan) |
-| Boolean compaction & guarded reduction | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`IndexFilter`](primitives.md#filter-and-expand) |
-| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`IndexExpand`](primitives.md#expand) (+ `IndexMap`/`IndexReduce`) |
-| Histograms & indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), `par.segmented_histogram2d` | [`IndexScatter`](primitives.md#scatter) |
-| General N-D causal stencils & DP | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`IndexWavefront`](primitives.md#wavefront) |
-| Source-independent typed graphs & StableHLO | [`par.dsl.program`](#typed-array-programs) | Lowered to `Index*` IR or StableHLO |
+| Goal | User-facing operator(s) | 5-Op SSA Core | Bufferized `Index*` lowering |
+|---|---|---|---|
+| Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap), [`par.parfor`](#parfor) | [`Map`](primitives.md#map) | `IndexMap` |
+| Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) | [`Map`](primitives.md#map) | `IndexMap` (tiles with `IndexReduce`) |
+| Associative reductions & multi-field folds | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), `par.topk`, `par.topk_fold` | [`Reduce(fold)`](primitives.md#reduce-and-fold) | `IndexReduce` |
+| Prefix scans & 1D recurrences | [`par.scan`](#scan) | [`Recur(offsets=((-1,),))`](primitives.md#scan) | `IndexScan` |
+| General N-D causal stencils & DP | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`Recur(offsets, step)`](primitives.md#wavefront) | `IndexWavefront` |
+| Boolean compaction & guarded reduction | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`Expand(is_filter=True)`](primitives.md#filter-and-expand) | `IndexFilter` / `IndexReduce(where=)` |
+| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`Expand`](primitives.md#expand) (+ `Map`/`Reduce`) | `IndexExpand` (+ `IndexMap`/`IndexReduce`) |
+| Histograms & indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), `par.segmented_histogram2d` | [`Scatter(fold)`](primitives.md#scatter) | `IndexScatter` |
 
 ---
 
@@ -86,7 +87,9 @@ par.reduce(lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b))), x)
 ### `par.ireduce(f, shape, init=None, combine=np.add)` {#ireduce}
 
 Reduce `f(i, ...)` directly over coordinate grid `shape` without allocating an
-intermediate array (great for custom semirings like tropical min-plus):
+intermediate array (great for custom semirings like tropical min-plus). During
+staged elaboration, `par.ireduce`, `np.sum`, and lifted reduction loops all
+converge directly onto `Reduce(fold)` (`SSAReduce` / `IndexReduce`):
 
 ```python
 par.ireduce(lambda r: a[i, r] + b[r, j], k, combine=np.minimum)
@@ -121,8 +124,8 @@ par.fold(
 
 Running prefix fold along `axis` (generalizing `np.cumsum`/`np.cumprod`).
 Combiners proven associative by property inference (including custom functions
-and structured states) compile to a 3-stage parallel prefix scan (`IndexScan`),
-while affine/bilinear recurrences trigger
+and structured states) compile to a 3-stage parallel prefix scan (`SSARecur` →
+`IndexScan`), while affine/bilinear recurrences trigger
 [chunkwise state-space duality](algebra.md#chunkwise-state-space-duality).
 
 ```python
@@ -179,7 +182,7 @@ canonical `out[idx[i]] += v` loops.
 Associative scatter-reduce supporting `op` in `"add"`/`"sum"`, `"mul"`/`"prod"`,
 `"min"`, or `"max"` (or the matching NumPy ufunc) with optional `where` mask.
 Multiple calls sharing `(idx, where)` fuse into a single multi-channel
-`IndexScatter`.
+`Scatter` / `IndexScatter`.
 
 ```python
 group_max = par.scatter_reduce(n_groups, keys, vals, op="max", where=valid)
@@ -240,39 +243,7 @@ def sweep_3d(x):
 
 ---
 
-## Typed array programs & StableHLO export {#typed-array-programs}
-
-When you want to build a statically shaped, source-independent array graph once
-(for example dynamically in an interactive session or code generator) and run it
-either through Parakeet's native pipeline or via **StableHLO / JAX PJRT**, use
-`par.dsl.program`:
-
-```python
-import numpy as np
-import parakeet.dsl as dsl
-
-
-@dsl.program(dsl.TensorSpec((32, 8), np.float32), dsl.TensorSpec((8, 8), np.float32))
-def advance(rows, weights):
-  return dsl.for_loop(4, lambda i, state, w: (state @ w).tanh(), rows, weights)
-
-
-rows = np.ones((32, 8), dtype=np.float32)
-weights = np.eye(8, dtype=np.float32)
-
-native_out = advance(rows, weights)                      # Parakeet Index* IR -> CPU/GPU
-hlo_text = advance.stablehlo()                           # StableHLO MLIR text
-hlo_out = advance(rows, weights, backend="stablehlo")    # optional JAX PJRT execution
-```
-
-`TensorSpec` validates shapes, broadcast extents, contraction dimensions, and
-reduction axes (`bool_`, `int32`, `int64`, `float32`, `float64`) at graph
-construction time. Bounded `dsl.for_loop` accepts either a static integer or a
-runtime scalar `int32` bound and requires a shape-preserving carry state.
-
----
-
 **Next:** [Automatic differentiation](autodiff.md) shows how `par.grad`,
 `par.jvp`, `par.vjp`, and `par.hvp` differentiate through all of these
-operators — or jump to [Index-space IR & tiling](primitives.md) to see the 7
-underlying `Index*` primitives directly.
+operators — or jump to [Five-op SSA IR & tiling](primitives.md) to see the 5-op
+SSA core and bufferized `Index*` primitives directly.
