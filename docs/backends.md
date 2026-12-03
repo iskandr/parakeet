@@ -209,9 +209,10 @@ print(spec.footprint.format())
 On CUDA, **live out-of-core memory budgeting is enabled by default** via
 `par.config.memory_budget = "auto"` (`PARAKEET_MEMORY_BUDGET`):
 
-- Workloads that fit comfortably in VRAM take a **zero-overhead fast path**
-  (preserving CUDA Graphs and cached device arenas without per-call driver
-  queries).
+- Workloads that fit comfortably in VRAM take a **direct fast path** using
+  cached footprint estimation paired with a live `cuMemGetInfo` free-memory
+  check (preserving CUDA Graphs and cached device arenas without arena
+  eviction or chunking overhead).
 - When an operation's estimated working set exceeds 80% of live free VRAM
   (`cuMemGetInfo`), Parakeet first evicts idle cached arenas, re-queries live
   VRAM, and — if still oversized — automatically streams chunks while

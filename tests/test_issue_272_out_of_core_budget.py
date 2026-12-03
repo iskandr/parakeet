@@ -531,44 +531,53 @@ def test_vram_peak_monitor_enforces_physical_cap_and_telemetry():
 def test_pairwise_1nn_cuda_footprint_exact_and_chunk_within_budget(n_r, monkeypatch):
   """Verify tile_summary_65 & tile_summary_66 are exact (N * ceil(R / 64) * itemsize)
   for multiples & non-multiples of 64, with zero unknown_allocs and strictly safe chunking."""
+  import parakeet.api as par_api
+  from parakeet.backends.cuda import CudaDevice
+
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  n_q = 140_625_000 if n_r == 512 else 1_000_000
-  d = 32
-  q = np.empty((n_q, d), dtype=np.float32)
-  r = np.empty((n_r, d), dtype=np.float32)
+  par_api._backends.pop("cuda", None)
+  CudaDevice._instance = None
+  try:
+    n_q = 140_625_000 if n_r == 512 else 1_000_000
+    d = 32
+    q = np.empty((n_q, d), dtype=np.float32)
+    r = np.empty((n_r, d), dtype=np.float32)
 
-  j_1nn = par.jit(_pairwise_1nn, backend="cuda")
-  spec = j_1nn.specialize(q, r)
-  rep = estimate_peak_footprint(spec.function, [q, r])
+    j_1nn = par.jit(_pairwise_1nn, backend="cuda")
+    spec = j_1nn.specialize(q, r)
+    rep = estimate_peak_footprint(spec.function, [q, r])
 
-  assert rep.unknown_allocs == (), f"unexpected unknown_allocs={rep.unknown_allocs}"
+    assert rep.unknown_allocs == (), f"unexpected unknown_allocs={rep.unknown_allocs}"
 
-  ref_tiles = math.ceil(n_r / 64)
-  expected_f32 = n_q * ref_tiles * 4
-  expected_i64 = n_q * ref_tiles * 8
-  expected_out = n_q * 8
+    ref_tiles = math.ceil(n_r / 64)
+    expected_f32 = n_q * ref_tiles * 4
+    expected_i64 = n_q * ref_tiles * 8
+    expected_out = n_q * 8
 
-  by_size = sorted((b.nbytes for b in rep.buffers if b.kind == "intermediate" and b.name.startswith("tile_summary")))
-  assert by_size == [expected_f32, expected_i64], f"R={n_r}: expected {[expected_f32, expected_i64]}, got {by_size}"
-  assert rep.peak_temp_bytes == expected_f32 + expected_i64 + expected_out
+    by_size = sorted((b.nbytes for b in rep.buffers if b.kind == "intermediate" and b.name.startswith("tile_summary")))
+    assert by_size == [expected_f32, expected_i64], f"R={n_r}: expected {[expected_f32, expected_i64]}, got {by_size}"
+    assert rep.peak_temp_bytes == expected_f32 + expected_i64 + expected_out
 
-  # Verify _choose_chunk_size keeps TRUE peak bytes strictly within budget
-  budget = 4 * 1024**3 if n_r == 512 else 32 * 1024**2
-  chunk_sz = _choose_chunk_size(spec.function, (q, r), [True, False], 0, n_q, budget, rep.peak_bytes)
-  assert chunk_sz is not None and 1 <= chunk_sz < n_q
-  chunk_rep = estimate_peak_footprint(spec.function, [q[:chunk_sz], r])
-  assert chunk_rep.unknown_allocs == ()
-  assert chunk_rep.peak_bytes <= budget
+    # Verify _choose_chunk_size keeps TRUE peak bytes strictly within budget
+    budget = 4 * 1024**3 if n_r == 512 else 32 * 1024**2
+    chunk_sz = _choose_chunk_size(spec.function, (q, r), [True, False], 0, n_q, budget, rep.peak_bytes)
+    assert chunk_sz is not None and 1 <= chunk_sz < n_q
+    chunk_rep = estimate_peak_footprint(spec.function, [q[:chunk_sz], r])
+    assert chunk_rep.unknown_allocs == ()
+    assert chunk_rep.peak_bytes <= budget
 
-  # Also verify conditional gpart/gcpart branch inside ir.If when Q < 4096 and ref_tiles >= 1024
-  if n_r == 512:
-    q_small = np.empty((2048, d), dtype=np.float32)
-    r_big = np.empty((65536, d), dtype=np.float32)
-    rep_br = estimate_peak_footprint(spec.function, [q_small, r_big])
-    assert rep_br.unknown_allocs == ()
-    br_names = {b.name for b in rep_br.buffers}
-    assert any(name.startswith("gpart") for name in br_names)
-    assert any(name.startswith("gcpart") for name in br_names)
+    # Also verify conditional gpart/gcpart branch inside ir.If when Q < 4096 and ref_tiles >= 1024
+    if n_r == 512:
+      q_small = np.empty((2048, d), dtype=np.float32)
+      r_big = np.empty((65536, d), dtype=np.float32)
+      rep_br = estimate_peak_footprint(spec.function, [q_small, r_big])
+      assert rep_br.unknown_allocs == ()
+      br_names = {b.name for b in rep_br.buffers}
+      assert any(name.startswith("gpart") for name in br_names)
+      assert any(name.startswith("gcpart") for name in br_names)
+  finally:
+    par_api._backends.pop("cuda", None)
+    CudaDevice._instance = None
 
 
 # ---------------------------------------------------------------------------

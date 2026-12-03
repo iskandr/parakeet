@@ -109,9 +109,9 @@ class Config:
   #: Bytes of operand data one tile may span (default: half of a core's L2 cache).
   tile_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_TILE_BYTES", 0) or default_tile_bytes())
   #: Automatic or explicit device memory budget for out-of-core chunked streaming.
-  #: ``"auto"`` (default) queries live free CUDA VRAM via ``cuMemGetInfo`` and
-  #: automatically streams oversized operations in bounded-memory chunks while
-  #: keeping a zero-overhead fast path for workloads that fit comfortably in VRAM.
+  #: ``"auto"`` (default) pairs cached footprint estimation with a live CUDA
+  #: ``cuMemGetInfo`` free-VRAM check, keeping CUDA Graphs and cached arenas hot
+  #: when workloads fit and automatically streaming oversized operations in chunks.
   #: Pass ``"off"`` / ``0`` to disable, or an integer / size string (e.g. ``"4GiB"``).
   memory_budget: str | int = field(
     default_factory=lambda: parse_memory_budget(os.environ.get("PARAKEET_MEMORY_BUDGET", "auto"))

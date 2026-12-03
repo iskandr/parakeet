@@ -4,13 +4,37 @@ from __future__ import annotations
 
 import sys
 
+from contextlib import contextmanager
+
 import numpy as np
 import pytest
 
 import parakeet as par
+import parakeet.api as par_api
 from parakeet.backends.cuda import override_cuda_mem_info
 from parakeet.config import parse_memory_budget
 from parakeet.transforms import memory_budget as mb
+
+
+@contextmanager
+def _cuda_sim_session():
+  import os
+
+  from parakeet.backends.cuda import CudaDevice
+
+  old_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
+  os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
+  par_api._backends.pop("cuda", None)
+  CudaDevice._instance = None
+  try:
+    yield CudaDevice
+  finally:
+    if old_sim is None:
+      os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
+    else:
+      os.environ["PARAKEET_CUDA_SIMULATE"] = old_sim
+    par_api._backends.pop("cuda", None)
+    CudaDevice._instance = None
 
 
 def test_parse_memory_budget_values():
@@ -89,9 +113,9 @@ def test_auto_mode_streams_and_adapts_to_live_vram_pressure(monkeypatch):
   assert sum(chunks_seen) == 512
 
 
-def test_auto_mode_zero_overhead_mru_fast_path_and_unknown_alloc_tolerance():
-  """Verify auto_mode caches small-shape footprint for 0-query warm MRU hits and tolerates
-  small dynamic-shape allocations (e.g. filter) without false MemoryError."""
+def test_auto_mode_mru_fast_path_and_bounded_filter():
+  """Verify auto_mode caches small-shape footprint for warm MRU hits and proves exact
+  upper bounds for boolean IndexFilter (`x[x > 0]`) while rejecting genuinely unbounded allocs."""
 
   @par.jit
   def _small_add(x):
@@ -101,19 +125,25 @@ def test_auto_mode_zero_overhead_mru_fast_path_and_unknown_alloc_tolerance():
   def _small_filter(x):
     return x[x > np.float32(0.0)]
 
+  @par.jit
+  def _unbounded_arange(x):
+    return np.arange(x[0])
+
   x = np.linspace(-2.0, 2.0, 256, dtype=np.float32)
-  mem_queries = [0]
 
   def _big_gpu():
-    mem_queries[0] += 1
     return (16 * 1024**3, 16 * 1024**3)
+
+  # Boolean filter output has a proven <= len(x) upper bound (no unknown_allocs!)
+  filt_rep = par.estimate_memory_footprint(_small_filter, x, backend="c")
+  assert filt_rep.unknown_allocs == ()
+  assert filt_rep.peak_bytes >= 2 * x.nbytes
 
   with override_cuda_mem_info(_big_gpu):
     # First call populates spec._auto_peak_cache
     out1 = mb.run_with_vram_budget(_small_add, (x,), "c", auto_mode=True)
     np.testing.assert_allclose(out1, x + np.float32(1.0))
-    # Dynamic-shape filter has unknown_allocs (output size depends on data) but tiny inputs:
-    # auto_mode must execute it cleanly rather than raising MemoryError.
+    # Bounded boolean filter succeeds cleanly in auto_mode
     filt = mb.run_with_vram_budget(_small_filter, (x,), "c", auto_mode=True)
     np.testing.assert_allclose(filt, x[x > np.float32(0.0)])
 
@@ -124,10 +154,22 @@ def test_auto_mode_zero_overhead_mru_fast_path_and_unknown_alloc_tolerance():
     assert key in cache
     assert cache[key] <= (16 * 1024**3) >> 1
 
-  # Explicit strict budget must still reject unknown_allocs
+  # Bounded boolean filter also passes explicit budget when within upper bound,
+  # and fails cleanly when the budget is smaller than its proven upper bound.
+  with par.options(backend="c", memory_budget="1MiB"):
+    np.testing.assert_allclose(_small_filter(x), x[x > np.float32(0.0)])
+  with pytest.raises(MemoryError):
+    with par.options(backend="c", memory_budget=512):
+      _small_filter(x)
+
+  # Genuinely data-dependent unbounded allocation must be rejected in BOTH auto and explicit modes
+  idx_arr = np.array([20000], dtype=np.int64)
+  with override_cuda_mem_info(lambda: (65536, 1048576)):
+    with pytest.raises(MemoryError, match="unknown allocation"):
+      mb.run_with_vram_budget(_unbounded_arange, (idx_arr,), "c", auto_mode=True)
   with pytest.raises(MemoryError, match="unknown allocation"):
     with par.options(backend="c", memory_budget="1MiB"):
-      _small_filter(x)
+      _unbounded_arange(idx_arr)
 
 
 def test_auto_mode_evicts_idle_arenas_before_chunking(monkeypatch):
@@ -169,15 +211,8 @@ def test_auto_mode_evicts_idle_arenas_before_chunking(monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
 def test_cuda_auto_memory_budget_mru_fast_path_on_simulator():
-  """Verify warm calls with memory_budget='auto' on CUDA hit the MRU fast path with 0 extra mem queries."""
-  import os
-
-  old_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
-  os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
-  try:
-    from parakeet.backends.cuda import CudaDevice
-
-    CudaDevice._instance = None
+  """Verify warm calls with memory_budget='auto' on CUDA reuse cached footprints with live VRAM checks."""
+  with _cuda_sim_session():
 
     @par.jit(backend="cuda")
     def _sq(x):
@@ -195,40 +230,22 @@ def test_cuda_auto_memory_budget_mru_fast_path_on_simulator():
       np.testing.assert_allclose(r1, x * x)
       calls_after_first = mem_calls[0]
       assert calls_after_first >= 1
-      # Second call hits MRU fast path; override_cuda_mem_info is only invoked via cached_cuda_total_vram
-      # on test override, whereas real CUDA uses _cached_total_vram (0 driver calls).
       r2 = _sq(x)
       np.testing.assert_allclose(r2, x * x)
       assert _sq._mru is not None
       spec = _sq.specializations[0]
       key = mb.auto_footprint_cache_key((x,))
       assert key in getattr(spec, "_auto_peak_cache", {})
-  finally:
-    if old_sim is None:
-      os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
-    else:
-      os.environ["PARAKEET_CUDA_SIMULATE"] = old_sim
-    from parakeet.backends.cuda import CudaDevice
-
-    CudaDevice._instance = None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
 def test_codex_pr282_scalar_extents_live_pressure_kwargs_and_exact_alloc(monkeypatch):
-  """Regression tests for all 4 Codex findings on PR #282:
+  """Regression tests for all 4 Codex Round-1 findings on PR #282:
   1. Scalar allocation extents (make(8) -> make(16384)) must not reuse cached small peak.
   2. Warm MRU call under live free VRAM drop must re-enter chunked streaming (and refused calls are never cached).
   3. Keyword calls (make(n=16384), row_scale(x=arr)) must honor both auto and explicit budgets.
   4. Explicit memory_budget='...' and vram_budget_bytes=... must configure exact_alloc identically."""
-  import os
-
-  old_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
-  os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
-  try:
-    from parakeet.backends.cuda import CudaDevice
-
-    CudaDevice._instance = None
-
+  with _cuda_sim_session() as CudaDevice:
     # 1 & 3. Scalar allocation extents + keyword calls (both auto and explicit budgets)
     @par.jit(backend="cuda")
     def _make(n):
@@ -261,6 +278,7 @@ def test_codex_pr282_scalar_extents_live_pressure_kwargs_and_exact_alloc(monkeyp
     np.testing.assert_allclose(got_kw, arr * np.float32(2.0))
 
     # 2. Warm MRU call must re-enter streaming when live free VRAM drops
+    par_api._backends.pop("cuda", None)
     CudaDevice._instance = None
 
     @par.jit(backend="cuda")
@@ -296,11 +314,58 @@ def test_codex_pr282_scalar_extents_live_pressure_kwargs_and_exact_alloc(monkeyp
       assert CudaDevice._is_budget_mode() is True
     with par.options(vram_budget_bytes=0, memory_budget="auto"):
       assert CudaDevice._is_budget_mode() is False
-  finally:
-    if old_sim is None:
-      os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
-    else:
-      os.environ["PARAKEET_CUDA_SIMULATE"] = old_sim
-    from parakeet.backends.cuda import CudaDevice
 
-    CudaDevice._instance = None
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_codex_pr282_round2_unbounded_alloc_and_resident_device_array():
+  """Regression tests for Codex Round-2 findings on PR #282:
+  1. Unbounded data-dependent allocation (np.arange(x[0])) must fail in auto_mode on both cold and retry calls.
+  2. Resident CUDA DeviceArray inputs must not be double-counted against cuMemGetInfo free VRAM:
+     lookup(d) with 0 extra allocation succeeds when free_vram < d.nbytes, while d * 2.0 (needing d.nbytes output)
+     still triggers budget enforcement."""
+  with _cuda_sim_session():
+
+    @par.jit(backend="cuda")
+    def _gen(x):
+      return np.arange(x[0])
+
+    @par.jit(backend="cuda")
+    def _lookup(d):
+      return d[0]
+
+    @par.jit(backend="cuda")
+    def _double(d):
+      return d * np.float32(2.0)
+
+    @par.jit(backend="cuda")
+    def _filt_cuda(x):
+      return x[x > np.float32(0.0)]
+
+    # 1. Unbounded data-dependent allocation fails cold & retry
+    x_dyn = np.array([20000], dtype=np.int64)
+    with override_cuda_mem_info(lambda: (65536, 1048576)), par.options(memory_budget="auto"):
+      with pytest.raises(MemoryError, match="unknown allocation"):
+        _gen(x_dyn)
+      with pytest.raises(MemoryError, match="unknown allocation"):
+        _gen(x_dyn)
+
+    # Bounded CUDA boolean filter succeeds when within budget
+    xf = np.linspace(-1.0, 1.0, 256, dtype=np.float32)
+    with override_cuda_mem_info(lambda: (1048576, 4 * 1048576)), par.options(memory_budget="auto"):
+      np.testing.assert_allclose(_filt_cuda(xf), xf[xf > np.float32(0.0)])
+
+    # 2. Resident CUDA DeviceArray: 131,072 bytes already resident, 65,536 bytes remaining free
+    d = par.to_device(np.ones(32768, dtype=np.float32), backend="cuda")
+    assert d.on_device is True
+    assert d.nbytes == 131072
+    key_dev = mb.auto_footprint_cache_key((d,))
+    key_host = mb.auto_footprint_cache_key((np.ones(32768, dtype=np.float32),))
+    assert key_dev is not None and key_dev != key_host
+
+    with override_cuda_mem_info(lambda: (65536, 1048576)), par.options(memory_budget="auto"):
+      # Zero additional VRAM required -> succeeds on cold and warm MRU calls!
+      assert float(_lookup(d)) == pytest.approx(1.0)
+      assert float(_lookup(d)) == pytest.approx(1.0)
+      # Additional 131,072-byte output exceeds 65,536 * 0.8 = 52,428 bytes -> caught!
+      with pytest.raises(MemoryError):
+        _double(d)
