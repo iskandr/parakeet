@@ -748,6 +748,59 @@ PK_OUTLINE int64_t pk_gemm_acc(pk_call* rt, int64_t dbl, pk_buf* c, int64_t c_of
   return 1;
 }
 
+/* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
+PK_OUTLINE int64_t pk_mat_all_finite(pk_call* rt, int64_t dbl, pk_buf* b, int64_t off, int64_t ld,
+                                     int64_t trans, int64_t m, int64_t n) {
+  (void)rt;
+  int64_t rows = trans ? n : m, cols = trans ? m : n;
+  if (rows <= 0 || cols <= 0) return 1;
+  if (ld < cols) ld = cols;
+  if (PK_UNLIKELY(b && (b->flags & PK_LAZY_ZERO))) return 1;
+  if (dbl) {
+    const double* p = (const double*)b->data + off;
+    uint64_t bad = 0;
+    if (ld == cols) {
+      int64_t total = rows * cols;
+      for (int64_t i = 0; i < total; i++) {
+        uint64_t u;
+        memcpy(&u, &p[i], sizeof(u));
+        bad |= (uint64_t)((u & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000));
+      }
+    } else {
+      for (int64_t r = 0; r < rows; r++) {
+        const double* rp = p + r * ld;
+        for (int64_t c = 0; c < cols; c++) {
+          uint64_t u;
+          memcpy(&u, &rp[c], sizeof(u));
+          bad |= (uint64_t)((u & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000));
+        }
+      }
+    }
+    return bad == 0 ? 1 : 0;
+  } else {
+    const float* p = (const float*)b->data + off;
+    uint32_t bad = 0;
+    if (ld == cols) {
+      int64_t total = rows * cols;
+      for (int64_t i = 0; i < total; i++) {
+        uint32_t u;
+        memcpy(&u, &p[i], sizeof(u));
+        bad |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u);
+      }
+    } else {
+      for (int64_t r = 0; r < rows; r++) {
+        const float* rp = p + r * ld;
+        for (int64_t c = 0; c < cols; c++) {
+          uint32_t u;
+          memcpy(&u, &rp[c], sizeof(u));
+          bad |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u);
+        }
+      }
+    }
+    return bad == 0 ? 1 : 0;
+  }
+}
+
 PK_INLINE int64_t pk_num_threads(pk_call* rt) { return rt->nthreads > 1 && rt->parfor ? rt->nthreads : 1; }
 
 /* ---- stable parallel 8-bit LSD radix argsort ----------------------------- */

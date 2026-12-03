@@ -1553,6 +1553,51 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     b_total = wl.tmp(imul(b_total, bd), f"fbtot{bi}")
   total_tiles = wl.tmp(imul(b_total, m_tiles), "fttiles")
 
+  # Under IEEE-754 (fast_math=False), skipping a masked-out P_tile @ V_tile drops
+  # 0.0 * NaN / 0.0 * inf contributions if V has non-finite entries in that head.
+  # Pre-check per-head V finiteness once (O(B*H*N*D) integer bitmask scan, <0.5ms)
+  # and only enable Law 5 tile pruning on heads proven all-finite.
+  has_mask_prune = plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None
+  v_fin_scalar: Var | None = None
+  v_fin_buf: Var | None = None
+  if has_mask_prune:
+    if nbatch == 0:
+      v_fin_scalar = wl.tmp(
+        RtCall("mat_all_finite", (dbl, v_buf, v_off, v_ld, Const(v_tb, I), n_dim, d_dim), I),
+        "fvfin",
+      )
+    else:
+      v_fin_buf = Var("fvfin_buf", ir.BufType(I))
+      wl.emit(Alloc(v_fin_buf, b_total, zero=False))
+      owner.owned.append(v_fin_buf)
+
+      def check_v_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+        bf_v = Var("fvbf", I)
+        vb_blk: list = []
+        vbl = inner.sub(vb_blk, inner.owner)
+        v_h_e = v_off
+        rem_v: Expr = bf_v
+        for bi in range(nbatch - 1, -1, -1):
+          if bi == 0:
+            bv_e = rem_v
+          else:
+            q_vv = vbl.tmp(idiv(rem_v, b_dims[bi]), f"fvbq{bi}")
+            bv_e = vbl.tmp(isub(rem_v, imul(q_vv, b_dims[bi])), f"fvbr{bi}")
+            rem_v = q_vv
+          vs = v_bs[bi]
+          if not (isinstance(vs, Const) and vs.value == 0):
+            v_h_e = iadd(v_h_e, imul(bv_e, vs))
+        v_ho = vbl.tmp(v_h_e, "fvhoff_chk")
+        v_ok = vbl.tmp(
+          RtCall("mat_all_finite", (dbl, v_buf, v_ho, v_ld, Const(v_tb, I), n_dim, d_dim), I),
+          "fvok",
+        )
+        assert v_fin_buf is not None
+        vbl.emit(Store(v_fin_buf, bf_v, v_ok))
+        inner.emit(ForRange(bf_v, start, stop, ONE, vb_blk, Scope("loop")))
+
+      wl.parallel(b_total, check_v_chunk, loc=s.loc, heavy=True)
+
   def tile_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
     s_tile = Var("fs_tile", ir.BufType(elt))
     m_loc = Var("fm_loc", ir.BufType(elt))
@@ -1609,6 +1654,11 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     o_tile_off = tl.tmp(imul(iadd(row_base_head, i0), d_dim), "fo_toff")
     has_seen = Var("fseen", I)
     tl.emit(Assign(has_seen, ZERO))
+    v_is_fin: Expr | None = None
+    if v_fin_scalar is not None:
+      v_is_fin = v_fin_scalar
+    elif v_fin_buf is not None:
+      v_is_fin = tl.tmp(Load(v_fin_buf, b_flat), "fvfin_h")
 
     j0 = Var("fj0", I)
     j_blk: list = []
@@ -1834,16 +1884,20 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     if tile_false_e is None:
       jl.block.extend(do_blk)
     elif is_neg_inf_fill:
-      jl.emit(If(ops.lnot(tile_false_e), do_blk, []))
+      skip_guard = tile_false_e if v_is_fin is None else ops.land(cmp("ne", v_is_fin, ZERO), tile_false_e)
+      jl.emit(If(ops.lnot(skip_guard), do_blk, []))
     else:
       assert fill_e is not None
       skip_v = Var("fskip", I)
       rr = Var("fsr", I)
       thresh = ops.prim("add", (fill_e, skip_eps), elt)
       jl.emit(Assign(skip_v, ZERO))
+      cond_skip = ops.land(cmp("ne", has_seen, ZERO), tile_false_e)
+      if v_is_fin is not None:
+        cond_skip = ops.land(cmp("ne", v_is_fin, ZERO), cond_skip)
       jl.emit(
         If(
-          ops.land(cmp("ne", has_seen, ZERO), tile_false_e),
+          cond_skip,
           [
             Assign(skip_v, ONE),
             ForRange(
@@ -1938,6 +1992,8 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     inner.emit(ForRange(t_idx, start, stop, ONE, t_blk, Scope("loop")))
 
   wl.parallel(total_tiles, tile_chunk, loc=s.loc, heavy=True, single_thread_blas=True)
+  if v_fin_buf is not None:
+    wl.emit(ir.Release(v_fin_buf))
   cond: Expr = ops.land(cmp("gt", m_dim, ZERO), ops.land(cmp("gt", n_dim, ZERO), cmp("gt", d_dim, ZERO)))
   for bd in b_dims:
     cond = ops.land(cond, cmp("gt", bd, ZERO))

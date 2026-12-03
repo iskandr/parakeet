@@ -469,18 +469,18 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
 
   rng = np.random.default_rng(77)
 
-  # 1. Structural IR check: single outer single_thread_blas ParLoop with gemm_acc, no inner ParLoop
+  # 1. Structural IR check: one outer single_thread_blas compute ParLoop with gemm_acc (plus V finiteness check)
   q0 = rng.standard_normal((2, 3, 257, 32)).astype(np.float32) * np.float32(0.2)
   k0 = rng.standard_normal((2, 3, 257, 32)).astype(np.float32) * np.float32(0.2)
   v0 = rng.standard_normal((2, 3, 257, 32)).astype(np.float32) * np.float32(0.2)
   with par.options(backend="multicore", blas=True, verify=True):
     spec = _causal_finite_fill.specialize(q0, k0, v0)
   par_loops = [st for st in ir.walk_stmts(spec.function.body) if isinstance(st, ir.ParLoop)]
-  assert len(par_loops) == 1, f"expected 1 outer ParLoop, got {len(par_loops)}"
-  assert par_loops[0].single_thread_blas is True
+  st_loops = [lp for lp in par_loops if lp.single_thread_blas]
+  assert len(st_loops) == 1, f"expected 1 outer single_thread_blas ParLoop, got {len(st_loops)}"
   rt_names = [
     e.name
-    for st in ir.walk_stmts(par_loops[0].body)
+    for st in ir.walk_stmts(st_loops[0].body)
     for ex in ir.stmt_exprs(st)
     for e in ir.walk_expr(ex)
     if isinstance(e, ir.RtCall)
@@ -488,6 +488,7 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
   assert rt_names.count("gemm_acc") == 2
   assert "pk_blas_st_enter" in spec.source
   assert "pk_blas_st_exit" in spec.source
+  assert "pk_mat_all_finite" in spec.source
 
   # 2. Odd/tail shapes + non-zero offset views + finite vs -inf fill accuracy
   for shape in ((1, 1, 7, 16), (2, 3, 129, 32), (2, 2, 260, 48)):
@@ -580,3 +581,20 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
   np.testing.assert_allclose(gq_b, gq_r, atol=5e-5, rtol=5e-5)
   np.testing.assert_allclose(gk_b, gk_r, atol=5e-5, rtol=5e-5)
   np.testing.assert_allclose(gv_b, gv_r, atol=5e-5, rtol=5e-5)
+
+  # 9. Codex P1 regression: non-finite V beyond the first key tile (0 * NaN / 0 * inf = NaN)
+  #    must propagate identically to NumPy under default IEEE-754 semantics for both -inf and finite fill.
+  q_nf = np.zeros((1, 2, 513, 8), dtype=np.float32)
+  k_nf = np.zeros((1, 2, 513, 8), dtype=np.float32)
+  for bad_val in (np.nan, np.inf, -np.inf):
+    v_nf = np.ones_like(q_nf)
+    v_nf[0, 0, 400, 0] = bad_val  # head 0 has non-finite V in tile j0=256..511; head 1 stays all-finite
+    for fn in (_causal_neginf, _causal_finite_fill):
+      with par.options(backend="multicore", blas=True, verify=True):
+        got_nf = fn(q_nf, k_nf, v_nf)
+      # Head 0 col 0: 0 * bad_val -> NaN across all rows (including rows 0..255!)
+      assert np.all(np.isnan(got_nf[0, 0, :400, 0])), f"expected NaN for bad_val={bad_val} in head 0 rows 0..399"
+      assert np.all(np.isnan(got_nf[0, 0, 400:, 0])) or bad_val in (np.inf, -np.inf)
+      np.testing.assert_allclose(got_nf[0, 0, :, 1:], 1.0, atol=1e-5)
+      # Head 1 (all-finite V): unaffected and finite everywhere
+      np.testing.assert_allclose(got_nf[0, 1], 1.0, atol=1e-5)
