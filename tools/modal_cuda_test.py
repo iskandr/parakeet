@@ -32,6 +32,7 @@ DEFAULT_CUDA_TESTS = (
   "tests/test_monoidal_matrix_units.py",
   "tests/test_ptx_backend.py",
   "tests/test_wave5e_fp16_mma_and_cp_async.py",
+  "tests/test_issue_262_ragged_gpu_workspace.py",
 )
 
 gpu_image = (

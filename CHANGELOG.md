@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.42.1
+
+- **Runtime `IndexReduce(max)` GPU per-lane workspace pre-pass for ragged inputs (#267, #262):** Replaces static `len(values)` upper bounds on lane-varying per-lane GPU allocations with a single parallel `IndexReduce(max)` pre-pass over the outer map domain (with pure-shadow slicing, `BufferInfo.may_alias` / `RtCall.pure` soundness guards, exact full-expression reduction without wrapping multiplier factoring, and `N=0`/`max=0`/negative clamping), collapsing `edit_distance_1000x256` on `list[str]` and Arrow strings from 1,000 sequential 1-thread GPU launches to 3 parallel launches (matching prepacked).
+- **Eliminate four large-shape OOM / peak-memory leaks (#268, #266, #269):**
+  - Fissions LSE reductions out of mixed consumer maps (`lse - correct`, `lse + reg`), reducing `16384×65536` Cut Cross-Entropy forward `peak_temp_bytes` from `4,096.12 MiB` to `0.12 MiB` (**34,134×**).
+  - Propagates promoted score dtypes in `monoid_tile` and adds `-min(G(S)) == max(-G(S))` homomorphism matching, cutting mixed-dtype ALiBi attention VJP from `12,292 MiB` to `326 MiB` (**37.7×**) and Pairwise LSE VJP from `1,024 MiB` to `2.19 MiB` (**468×**).
+  - Fuses dead 2D+ row-pipeline epilogues (`e = exp(x - m)` → `e / sum(e)`) in-place on CPU (`fusion.py` Rule E), halving 2D softmax `8192×8192` temporary memory from `512 MiB` to `256 MiB` (exact 1× output size).
+  - Applies `_is_weight_overflow_safe` to both mixed-consumer and standalone row-wise weighted LSE streaming (`#269`), preserving exact finite NumPy results under default `fast_math=False`.
+- **Adversarial semantic edge-case suite & three IEEE-754 compiler fixes (#263):** Adds 86 adversarial tests (`tests/test_semantic_edge_cases.py`) and fixes non-finite Welford leaf initialization (`m2 = x - x`) in `loop_lift.py`, default-semantics gating & overflow-safe weighted mean merge in `fusion.py` 2-pass variance fusion, and float32 `m + log(l)` ULP absorption in attention/CCE backward and HVP (`algebraic_vjp.py`, `monoidal_gpu.py`).
+- **Plot transparency:** Combined GPU/CPU and two-panel benchmark SVGs render OOM and failed arms explicitly alongside timed bars.
+
 ## 1.42.0
 
 - **Wave 5A — Unified algebraic inference across middle-end transforms (#259, #261, #248, #260):** Wires `algebraic_properties` (`analyze_combiner_ir`, `infer_semiring_ir`, `infer_homomorphism_ir`, `CoupledGroupLaw`) into `loop_lift.py` (arbitrary proven associative scalar/coupled reductions + multi-field N-D wavefronts), `fusion.py` (general 2-pass-to-1-pass rescaled/semidirect fusion for online LSE, softmin, Welford variance, and `p >= 1` rescaled Lp-norm with exact IEEE `0/0`/`±inf`/`NaN` guards, broadened sibling fusion, and multi-axis associative row pipelines), `reassociate.py` (arbitrary associative distributive `SemiringLaw` chains + def-use MLA absorption across nonlinearities with alias-aware `_hoist_preserves_deps` RAW/WAR/WAW checks), and `memory_budget.py` (compiled `CoupledGroupLaw` chunk merges, non-0 axes, multi-output tuples, and batched 2D scans).
