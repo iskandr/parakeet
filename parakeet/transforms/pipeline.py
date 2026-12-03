@@ -175,6 +175,25 @@ def run(fn: ir.Function, options, trace=None) -> None:
   if outlined:
     for sub in fn.subfunctions:
       run(sub, options)
+  if getattr(options, "ssa_ir", False) and "ssa ir" not in off:
+    from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
+
+    ssa_fn = lift_ir_to_ssa(fn)
+    if check:
+      verify_ssa(ssa_fn, "after lift_ir_to_ssa")
+    ssa_algebraic_simplify(ssa_fn)
+    if check:
+      verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+    buf_fn = bufferize_ssa_to_ir(ssa_fn)
+    fn.params = buf_fn.params
+    fn.body = buf_fn.body
+    fn.results = buf_fn.results
+    fn.scope = buf_fn.scope
+    fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
+    if check:
+      verify(fn, "after ssa bufferize")
+    if trace is not None:
+      trace("ssa ir", fn)
   feats = IRFeatures.scan(fn)
   for name, apply in PASSES:
     if name not in off:

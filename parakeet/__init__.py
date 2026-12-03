@@ -20,7 +20,7 @@ import math as _math
 
 import numpy as _np
 
-from . import arrow, dsl, errors, frontend, lib, ndtypes, nn, numpy, optim, pandas, prims, syntax, transforms
+from . import arrow, dsl, errors, frontend, lib, ndtypes, nn, numpy, optim, pandas, prims, ssa, syntax, transforms
 from ._version import __version__
 from .alignment import AlignmentBatch, from_alignment_arrow, from_packed_columns, from_pysam
 from .api import (
@@ -306,6 +306,6 @@ __all__ = [
     "varlen_flash_attention", "verify", "verify_target_hull", "vjp", "vjp_for", "wavefront",
     "ndtypes", "openmp_available", "prims", "run_python_fn", "specialize", "target_profile",
     "to_device", "to_host", "typed_repr",
-    "find_broken_transform", "frontend", "macro", "syntax", "transforms", "grad", "value_and_grad",
+    "find_broken_transform", "frontend", "macro", "ssa", "syntax", "transforms", "grad", "value_and_grad",
     "Bool", "Float32", "Float64", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
 ]  # fmt: skip
