@@ -34,7 +34,20 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
-import numpy as np
+try:
+  import numpy as np
+except ImportError:  # Allow `uvx modal run` submission from a venv without local NumPy
+  np = None  # type: ignore[assignment]
+
+
+def _ensure_numpy():
+  global np
+  if np is None:
+    import numpy as _np
+
+    np = _np
+  return np
+
 
 # ---------------------------------------------------------------------------
 # Continuous device-wide cuMemGetInfo peak VRAM sampler
@@ -288,6 +301,7 @@ def run_single_1nn_case(
   case_name: str = "case8_1nn",
 ) -> CaseRecord:
   """Execute Case 8 (Pairwise 1-NN) with real chunk-boundary and tail-chunk verification."""
+  _ensure_numpy()
   import parakeet as par
   from parakeet.backends.cuda import cuda_allocator_stats
   from parakeet.transforms.memory_budget import estimate_peak_footprint
@@ -357,6 +371,7 @@ def run_oom_stress_suite(
   chunks). ``scale="t4_16gb"`` runs the full 20-36 GB stress suite under a
   budget sized for a physical 16 GB Tesla T4.
   """
+  _ensure_numpy()
   import parakeet as par
   from parakeet.backends.cuda import cuda_allocator_stats
   from parakeet.transforms.memory_budget import estimate_peak_footprint
