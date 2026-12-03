@@ -128,6 +128,22 @@ def _flat_index(offset: ir.Expr, coords: tuple[ir.Expr, ...], strides: tuple[ir.
   return ops.ZERO if acc is None else acc
 
 
+def _expr_eq(a: ir.Expr, b: ir.Expr) -> bool:
+  if a is b:
+    return True
+  if type(a) is not type(b):
+    return False
+  if isinstance(a, ir.Const) and isinstance(b, ir.Const):
+    return a.value == b.value and a.type == b.type
+  if isinstance(a, ir.Var) and isinstance(b, ir.Var):
+    return a.uid == b.uid
+  if isinstance(a, ir.Prim) and isinstance(b, ir.Prim):
+    return a.op == b.op and len(a.args) == len(b.args) and all(_expr_eq(x, y) for x, y in zip(a.args, b.args))
+  if isinstance(a, ir.Cast) and isinstance(b, ir.Cast):
+    return a.type == b.type and _expr_eq(a.arg, b.arg)
+  return False
+
+
 def _cast_if_needed(e: ir.Expr, target: ScalarType) -> ir.Expr:
   if isinstance(e.type, ScalarType) and e.type.strong is target.strong:
     return e
@@ -149,7 +165,7 @@ class _BufferBinding:
 
 
 def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
-  """Map each ``SliceView`` result uid to all ancestor ``SSAVal`` uids it aliases."""
+  """Map each ``SliceView`` (and tensor ``SSAPhi``) result uid to all ancestor ``SSAVal`` uids it aliases."""
   ancestors: dict[int, set[int]] = {}
   for s in walk_ssa_stmts(fn.body):
     if isinstance(s, SliceView):
@@ -158,6 +174,16 @@ def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
         anc.add(s.view_of.uid)
         anc |= ancestors.get(s.view_of.uid, set())
       ancestors[s.result.uid] = anc
+    elif isinstance(s, SSAIf):
+      for p in s.phis:
+        if isinstance(p.result.ty, TensorType):
+          anc = set()
+          for br in (p.then_val, p.else_val):
+            if isinstance(br, SSAVal):
+              anc.add(br.uid)
+              anc |= ancestors.get(br.uid, set())
+          if anc:
+            ancestors[p.result.uid] = anc
   return ancestors
 
 
@@ -868,9 +894,36 @@ class _Bufferizer:
         then_b = self._lower_block(s.then, scope, top_level=False)
         else_b = self._lower_block(s.orelse, scope, top_level=False)
         for phi in s.phis:
-          pv = self._scalar_var(phi.result)
-          then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
-          else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
+          if isinstance(phi.result.ty, TensorType):
+            assert isinstance(phi.then_val, SSAVal) and isinstance(phi.else_val, SSAVal)
+            tb = self.tensor_bindings[phi.then_val.uid]
+            eb = self.tensor_bindings[phi.else_val.uid]
+            shape = tuple(self._lower_expr(d) for d in phi.result.ty.shape)
+            strides = _row_major_strides(shape)
+            same_contig = (
+              _is_const(tb.offset, 0)
+              and _is_const(eb.offset, 0)
+              and tb.buf_var.type.elt == phi.result.dtype
+              and eb.buf_var.type.elt == phi.result.dtype
+              and len(tb.strides) == len(strides)
+              and len(eb.strides) == len(strides)
+              and all(_expr_eq(ts, st) and _expr_eq(es, st) for ts, es, st in zip(tb.strides, eb.strides, strides))
+            )
+            phi_buf = self._alloc_buf_var(phi.result)
+            if same_contig:
+              then_b.append(ir.Assign(phi_buf, tb.buf_var))
+              else_b.append(ir.Assign(phi_buf, eb.buf_var))
+              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
+            else:
+              out.append(ir.Alloc(phi_buf, _flat_size(shape), zero=False))
+              scope.owned.append(phi_buf)
+              self._emit_copy_tensor(tb, phi_buf, ops.ZERO, strides, scope, then_b)
+              self._emit_copy_tensor(eb, phi_buf, ops.ZERO, strides, scope, else_b)
+              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=True)
+          else:
+            pv = self._scalar_var(phi.result)
+            then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
+            else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
         out.append(ir.If(self._lower_expr(s.cond), then_b, else_b))
 
       elif isinstance(s, SSAForRange):

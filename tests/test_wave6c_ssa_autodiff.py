@@ -21,8 +21,10 @@ from parakeet.ssa import (
   SSAConst,
   SSAExpand,
   SSAFunction,
+  SSAIf,
   SSALiteralTensor,
   SSAMap,
+  SSAPhi,
   SSARecur,
   SSAReduce,
   SSAScatter,
@@ -1693,3 +1695,252 @@ def test_ssa_ad_reduce_pre_block_active_and_masked():
     np.testing.assert_allclose(p_v, 4.0, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(dv, 6.0, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(gx, [0.0, 6.0], rtol=1e-12, atol=1e-12)
+
+
+def test_ssa_ad_if_branch_vjp_jvp_and_fd():
+  """Codex P1 #3: _vjp_if must propagate cotangents backward through statements inside the
+  taken branch under the branch condition, matching JVP and float64 FD on both branches."""
+  # 1. Exact Codex regression:
+  #    if x > 0: a = x * x; else: b = 3 * x; y = phi(a, b); return y
+  x = SSAVal("x", Float64)
+  a = SSAVal("a", Float64)
+  b = SSAVal("b", Float64)
+  y = SSAVal("y", Float64)
+  fn_codex = SSAFunction(
+    "ssa_if_codex_scalar",
+    [x],
+    [
+      SSAIf(
+        ops.cmp("gt", x, ir.Const(0.0, Float64)),
+        then=[SSAConst(a, ops.prim("mul", (x, x), Float64))],
+        orelse=[SSAConst(b, ops.prim("mul", (ir.Const(3.0, Float64), x), Float64))],
+        phis=(SSAPhi(y, a, b),),
+      )
+    ],
+    [y],
+  )
+  jvp_fn = verify_ssa(ssa_jvp(fn_codex, wrt=[0]))
+  vjp_fn = verify_ssa(ssa_vjp(fn_codex, wrt=[0]))
+  hvp_fn = verify_ssa(ssa_hvp(fn_codex, wrt=[0]))
+  for x_val, exp_p, exp_g, exp_h in ((2.0, 4.0, 4.0, 2.0), (-2.0, -6.0, 3.0, 0.0)):
+    _check_dot_product_and_fd(fn_codex, [x_val], wrt_indices=[0], backends=("c", "multicore"))
+    # Independent float64 central finite-difference oracle
+    eps = 1e-6
+    primal_run = _compile_ssa(fn_codex, "c")
+    fd_grad = (primal_run(x_val + eps) - primal_run(x_val - eps)) / (2.0 * eps)
+    np.testing.assert_allclose(fd_grad, exp_g, rtol=1e-7, atol=1e-7)
+    for bk in ("c", "multicore"):
+      p_j, dj = _compile_ssa(jvp_fn, bk)(x_val, 1.0)
+      p_v, gv = _compile_ssa(vjp_fn, bk)(x_val, 1.0)
+      gh, hv = _compile_ssa(hvp_fn, bk)(x_val, 1.0, 1.0)
+      np.testing.assert_allclose(p_j, exp_p, rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(p_v, exp_p, rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(dj, exp_g, rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(gv, exp_g, rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(gh, exp_g, rtol=1e-12, atol=1e-12)
+      np.testing.assert_allclose(hv, exp_h, rtol=1e-12, atol=1e-12)
+
+  # 2. Multi-statement branch-local vs direct outer variable + nested SSAIf:
+  #    if x > 0:
+  #      t = x * x
+  #      if x > 3: a1 = 2 * t
+  #      else:     a2 = t + 2 * x
+  #      m = phi(a1, a2)
+  #    else:
+  #      pass (direct outer x!)
+  #    y = phi(m, x)
+  x2 = SSAVal("x", Float64)
+  t2 = SSAVal("t", Float64)
+  a1 = SSAVal("a1", Float64)
+  a2 = SSAVal("a2", Float64)
+  m2 = SSAVal("m", Float64)
+  y2 = SSAVal("y", Float64)
+  fn_nested = SSAFunction(
+    "ssa_if_nested_and_direct",
+    [x2],
+    [
+      SSAIf(
+        ops.cmp("gt", x2, ir.Const(0.0, Float64)),
+        then=[
+          SSAConst(t2, ops.prim("mul", (x2, x2), Float64)),
+          SSAIf(
+            ops.cmp("gt", x2, ir.Const(3.0, Float64)),
+            then=[SSAConst(a1, ops.prim("mul", (ir.Const(2.0, Float64), t2), Float64))],
+            orelse=[
+              SSAConst(
+                a2,
+                ops.prim("add", (t2, ops.prim("mul", (ir.Const(2.0, Float64), x2), Float64)), Float64),
+              )
+            ],
+            phis=(SSAPhi(m2, a1, a2),),
+          ),
+        ],
+        orelse=[],
+        phis=(SSAPhi(y2, m2, x2),),
+      )
+    ],
+    [y2],
+  )
+  for x_val, exp_g in ((4.0, 16.0), (2.0, 6.0), (-2.0, 1.0)):
+    _, vjp_n = _check_dot_product_and_fd(fn_nested, [x_val], wrt_indices=[0], backends=("c", "multicore"))
+    for bk in ("c", "multicore"):
+      _, gv = _compile_ssa(vjp_n, bk)(x_val, 1.0)
+      np.testing.assert_allclose(gv, exp_g, rtol=1e-12, atol=1e-12)
+
+
+def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
+  """Multi-statement tensor-reading SSAIf branches (both scalar-returning with TensorGet +
+  SSAReduce and tensor-returning with SSAMap + tensor SSAPhi) plus SSAIf inside SSAMap."""
+  # 1. Multi-statement tensor-reading SSAIf returning a scalar:
+  #    if flag > 0:
+  #      t0 = X[0] * X[0]
+  #      s  = sum_i(X[i] * X[i])
+  #      a  = t0 + 2 * X[1] + s
+  #    else:
+  #      b  = 3 * X[2]
+  #    y = phi(a, b)
+  #    out = y + 0.5 * X[0]  (tests merging with pre-existing outer tensor adjoint!)
+  n = ir.Var("N", Int64)
+  flag = SSAVal("flag", Float64)
+  x = SSAVal("X", TensorType(Float64, (n,)))
+  i = ir.Var("i", Int64)
+  t0 = SSAVal("t0", Float64)
+  s_red = SSAVal("s_red", Float64)
+  a = SSAVal("a", Float64)
+  b = SSAVal("b", Float64)
+  y = SSAVal("y", Float64)
+  out = SSAVal("out", Float64)
+  x0_e = TensorGet(x, (ops.ZERO,))
+  x1_e = TensorGet(x, (ops.ONE,))
+  x2_e = TensorGet(x, (ir.Const(2, Int64),))
+  xi_e = TensorGet(x, (i,))
+  fn_tread = SSAFunction(
+    "ssa_if_tensor_read",
+    [n, flag, x],
+    [
+      SSAIf(
+        ops.cmp("gt", flag, ir.Const(0.0, Float64)),
+        then=[
+          SSAConst(t0, ops.prim("mul", (x0_e, x0_e), Float64)),
+          SSAReduce((n,), (i,), (_make_fold("add", ops.prim("mul", (xi_e, xi_e), Float64)),), [], (s_red,)),
+          SSAConst(
+            a,
+            ops.prim(
+              "add",
+              (ops.prim("add", (t0, ops.prim("mul", (ir.Const(2.0, Float64), x1_e), Float64)), Float64), s_red),
+              Float64,
+            ),
+          ),
+        ],
+        orelse=[SSAConst(b, ops.prim("mul", (ir.Const(3.0, Float64), x2_e), Float64))],
+        phis=(SSAPhi(y, a, b),),
+      ),
+      SSAConst(out, ops.prim("add", (y, ops.prim("mul", (ir.Const(0.5, Float64), x0_e), Float64)), Float64)),
+    ],
+    [out],
+  )
+  xv = np.array([2.0, -1.5, 3.0, 0.5], dtype=np.float64)
+  # flag > 0: out = X[0]^2 + 2*X[1] + sum(X^2) + 0.5*X[0] -> grad = [4*X[0]+0.5, 2*X[1]+2, 2*X[2], 2*X[3]]
+  # flag < 0: out = 3*X[2] + 0.5*X[0]                     -> grad = [0.5, 0.0, 3.0, 0.0]
+  exp_pos = np.array([4.0 * xv[0] + 0.5, 2.0 * xv[1] + 2.0, 2.0 * xv[2], 2.0 * xv[3]], dtype=np.float64)
+  exp_neg = np.array([0.5, 0.0, 3.0, 0.0], dtype=np.float64)
+  for flg, exp_g in ((1.0, exp_pos), (-1.0, exp_neg)):
+    _, vjp_tr = _check_dot_product_and_fd(fn_tread, [4, flg, xv], wrt_indices=[2], backends=("c", "multicore"))
+    for bk in ("c", "multicore"):
+      _, gx = _compile_ssa(vjp_tr, bk)(4, flg, xv, 1.0)
+      np.testing.assert_allclose(gx, exp_g, rtol=1e-12, atol=1e-12)
+
+  # 2. Tensor-valued SSAIf branches (SSAMap inside then & orelse, merged via tensor SSAPhi):
+  #    if flag > 0:
+  #      tmp = Map(i -> X[i] * X[i])
+  #      t_out = Map(i -> tmp[i] + 2 * X[i])
+  #    else:
+  #      e_out = Map(i -> 3 * X[i])
+  #    Y = SSAPhi(Y, t_out, e_out)
+  n2 = ir.Var("N", Int64)
+  flag2 = SSAVal("flag", Float64)
+  x_t = SSAVal("X", TensorType(Float64, (n2,)))
+  i1, i2, i3 = ir.Var("i1", Int64), ir.Var("i2", Int64), ir.Var("i3", Int64)
+  tmp = SSAVal("tmp", TensorType(Float64, (n2,)))
+  t_out = SSAVal("t_out", TensorType(Float64, (n2,)))
+  e_out = SSAVal("e_out", TensorType(Float64, (n2,)))
+  y_t = SSAVal("Y", TensorType(Float64, (n2,)))
+  fn_tval = SSAFunction(
+    "ssa_if_tensor_valued",
+    [n2, flag2, x_t],
+    [
+      SSAIf(
+        ops.cmp("gt", flag2, ir.Const(0.0, Float64)),
+        then=[
+          SSAMap((n2,), (i1,), [], (tmp,), (ops.prim("mul", (TensorGet(x_t, (i1,)), TensorGet(x_t, (i1,))), Float64),)),
+          SSAMap(
+            (n2,),
+            (i2,),
+            [],
+            (t_out,),
+            (
+              ops.prim(
+                "add",
+                (TensorGet(tmp, (i2,)), ops.prim("mul", (ir.Const(2.0, Float64), TensorGet(x_t, (i2,))), Float64)),
+                Float64,
+              ),
+            ),
+          ),
+        ],
+        orelse=[
+          SSAMap(
+            (n2,), (i3,), [], (e_out,), (ops.prim("mul", (ir.Const(3.0, Float64), TensorGet(x_t, (i3,))), Float64),)
+          )
+        ],
+        phis=(SSAPhi(y_t, t_out, e_out),),
+      )
+    ],
+    [y_t],
+  )
+  cot_y = np.array([1.0, -2.0, 0.5, 3.0], dtype=np.float64)
+  for flg, exp_g in ((1.0, cot_y * (2.0 * xv + 2.0)), (-1.0, cot_y * 3.0)):
+    _, vjp_tv = _check_dot_product_and_fd(fn_tval, [4, flg, xv], wrt_indices=[2], backends=("c", "multicore"))
+    for bk in ("c", "multicore"):
+      _, gx = _compile_ssa(vjp_tv, bk)(4, flg, xv, cot_y)
+      np.testing.assert_allclose(gx, exp_g, rtol=1e-12, atol=1e-12)
+
+  # 3. Multi-statement SSAIf nested inside SSAMap (per-element branch taken):
+  #    Y[i] = (X[i]^2 + 1) if X[i] > 0 else (3 * X[i])
+  n3 = ir.Var("N", Int64)
+  x_m = SSAVal("X", TensorType(Float64, (n3,)))
+  im = ir.Var("i", Int64)
+  t_m = SSAVal("t", Float64)
+  a_m = SSAVal("a", Float64)
+  b_m = SSAVal("b", Float64)
+  p_m = SSAVal("p", Float64)
+  y_m = SSAVal("Y", TensorType(Float64, (n3,)))
+  xm_i = TensorGet(x_m, (im,))
+  fn_map_if = SSAFunction(
+    "ssa_map_with_if",
+    [n3, x_m],
+    [
+      SSAMap(
+        (n3,),
+        (im,),
+        [
+          SSAIf(
+            ops.cmp("gt", xm_i, ir.Const(0.0, Float64)),
+            then=[
+              SSAConst(t_m, ops.prim("mul", (xm_i, xm_i), Float64)),
+              SSAConst(a_m, ops.prim("add", (t_m, ir.Const(1.0, Float64)), Float64)),
+            ],
+            orelse=[SSAConst(b_m, ops.prim("mul", (ir.Const(3.0, Float64), xm_i), Float64))],
+            phis=(SSAPhi(p_m, a_m, b_m),),
+          )
+        ],
+        (y_m,),
+        (p_m,),
+      )
+    ],
+    [y_m],
+  )
+  xm_v = np.array([2.0, -2.0, 3.0, -0.5], dtype=np.float64)
+  _, vjp_mi = _check_dot_product_and_fd(fn_map_if, [4, xm_v], wrt_indices=[1], backends=("c", "multicore"))
+  for bk in ("c", "multicore"):
+    _, gx = _compile_ssa(vjp_mi, bk)(4, xm_v, np.ones(4))
+    np.testing.assert_allclose(gx, [4.0, 3.0, 6.0, 3.0], rtol=1e-12, atol=1e-12)

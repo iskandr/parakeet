@@ -1265,22 +1265,36 @@ class _JVPBuilder:
     for p in s.phis:
       if not _is_float_val(p.result):
         continue
-      self.tang_ssa = then_tang
-      dt_then = self._push_expr(p.then_val, then_out)
-      self.tang_ssa = else_tang
-      dt_else = self._push_expr(p.else_val, else_out)
-      if dt_then is not None or dt_else is not None:
-        t = p.result.dtype
-        z = _zero_const(t)
-        dr = SSAVal(f"d_{p.result.name}", p.result.ty)
-        new_phis.append(
-          SSAPhi(
-            dr,
-            _cast_scalar(dt_then, t) if dt_then is not None else z,
-            _cast_scalar(dt_else, t) if dt_else is not None else z,
+      if p.result.is_tensor:
+        assert isinstance(p.result.ty, TensorType)
+        assert isinstance(p.then_val, SSAVal) and isinstance(p.else_val, SSAVal)
+        dt_then_t = then_tang.get(p.then_val.uid)
+        dt_else_t = else_tang.get(p.else_val.uid)
+        if dt_then_t is not None or dt_else_t is not None:
+          if dt_then_t is None:
+            dt_then_t = _emit_zero_tensor(then_out, p.result.ty, f"dz_{p.result.name}")
+          if dt_else_t is None:
+            dt_else_t = _emit_zero_tensor(else_out, p.result.ty, f"dz_{p.result.name}")
+          dr = SSAVal(f"d_{p.result.name}", p.result.ty)
+          new_phis.append(SSAPhi(dr, dt_then_t, dt_else_t))
+          saved_ssa[p.result.uid] = dr
+      else:
+        self.tang_ssa = then_tang
+        dt_then = self._push_expr(p.then_val, then_out)
+        self.tang_ssa = else_tang
+        dt_else = self._push_expr(p.else_val, else_out)
+        if dt_then is not None or dt_else is not None:
+          t = p.result.dtype
+          z = _zero_const(t)
+          dr = SSAVal(f"d_{p.result.name}", p.result.ty)
+          new_phis.append(
+            SSAPhi(
+              dr,
+              _cast_scalar(dt_then, t) if dt_then is not None else z,
+              _cast_scalar(dt_else, t) if dt_else is not None else z,
+            )
           )
-        )
-        saved_ssa[p.result.uid] = dr
+          saved_ssa[p.result.uid] = dr
     self.tang_ssa = saved_ssa
     out.append(SSAIf(s.cond, then_out, else_out, tuple(new_phis)))
 
@@ -2085,6 +2099,8 @@ class _VJPBuilder:
     self.remat_to_orig: dict[int, SSAVal] = {}
     # Forward SSAVal.uid -> current accumulated cotangent (SSAVal tensor or scalar expr)
     self.adj: dict[int, ir.Expr] = {}
+    # Forward/cloned SSAVal.uid -> SSAVal metadata (for reconstructing types/names in _vjp_if merges)
+    self.val_by_uid: dict[int, SSAVal] = {}
     # Checkpointing metadata per SSARecur result uid
     self.recur_checkpoints: dict[int, _RecurCheckpointInfo] = {}
     # For scalar-returning SSARecur: map forward recur stmt id -> materialized tensor grid results
@@ -2143,6 +2159,7 @@ class _VJPBuilder:
   def _add_scalar_adj(self, target: SSAVal, contrib: ir.Expr) -> None:
     if not _is_float_val(target):
       return
+    self.val_by_uid.setdefault(target.uid, target)
     t = target.dtype
     c = _cast_scalar(contrib, t)
     prev = self.adj.get(target.uid)
@@ -2155,6 +2172,7 @@ class _VJPBuilder:
     target = self.remat_to_orig.get(target.uid, target)
     if not _is_float_val(target):
       return
+    self.val_by_uid.setdefault(target.uid, target)
     assert isinstance(target.ty, TensorType)
     prev = self.adj.get(target.uid)
     if prev is None:
@@ -2177,6 +2195,7 @@ class _VJPBuilder:
 
   def _ensure_tensor_adj(self, target: SSAVal) -> SSAVal:
     target = self.remat_to_orig.get(target.uid, target)
+    self.val_by_uid.setdefault(target.uid, target)
     cur = self.adj.get(target.uid)
     if isinstance(cur, SSAVal) and cur.is_tensor:
       return cur
@@ -2377,34 +2396,169 @@ class _VJPBuilder:
         if adj_v is not None:
           backprop_ssa(st.value, adj_v, local_out, _on_ssa, _on_var, _on_get, bound=st.result)
       elif isinstance(st, SSAIf):
-        for p in st.phis:
-          adj_p = local_adj.get(p.result.uid)
-          if adj_p is None or not _is_float_val(p.result):
+        active_phis = [
+          (p, local_adj[p.result.uid]) for p in st.phis if p.result.uid in local_adj and _is_float_val(p.result)
+        ]
+        if not active_phis:
+          continue
+
+        def _sum_branch_exprs(exprs: list[ir.Expr], t: ScalarType, out_blk: list[SSAStmt], name: str) -> SSAVal:
+          acc = _cast_scalar(exprs[0], t)
+          for ex in exprs[1:]:
+            acc = _fop("add", t, acc, _cast_scalar(ex, t))
+          return _emit_const(out_blk, acc, name)
+
+        def _run_local_branch(
+          branch_stmts: list[SSAStmt],
+          is_then: bool,
+          suffix: str,
+        ) -> tuple[list[SSAStmt], dict[int, ir.Expr], _DomainPullback, set[int]]:
+          sm: dict[int, ir.Expr] = {}
+          cloned_br = _clone_ssa_block(branch_stmts, {}, sm, suffix=suffix)
+          br_uids = {v.uid for sub in walk_ssa_stmts(cloned_br) for v in ssa_stmt_defs(sub)}
+          br_out: list[SSAStmt] = list(cloned_br)
+          br_adj: dict[int, ir.Expr] = {}
+          br_pb = _DomainPullback()
+          br_internal = internal_uids | br_uids
+
+          def _br_on_ssa(v: SSAVal, a: ir.Expr) -> None:
+            if v.uid in br_internal:
+              prev = br_adj.get(v.uid)
+              if prev is None:
+                br_adj[v.uid] = _emit_const(br_out, a, f"la_{v.name}")
+              else:
+                br_adj[v.uid] = _emit_const(br_out, _fop("add", v.dtype, prev, a), f"la_{v.name}")
+            elif _is_float_val(v):
+              entry = br_pb.scalar_contribs.get(v.uid)
+              if entry is None:
+                br_pb.scalar_contribs[v.uid] = (v, [a])
+              else:
+                entry[1].append(a)
+
+          def _br_on_var(v: ir.Var, a: ir.Expr) -> None:
+            if is_float(v):
+              entry = br_pb.var_contribs.get(v.uid)
+              if entry is None:
+                br_pb.var_contribs[v.uid] = (v, [a])
+              else:
+                entry[1].append(a)
+
+          def _br_on_get(g: TensorGet, a: ir.Expr) -> None:
+            if _is_float_val(g.tensor):
+              br_pb.tensor_contribs.append((g.tensor, g.coords, a))
+
+          for p, adj_p in active_phis:
+            br_val = subst_ssa_expr(p.then_val if is_then else p.else_val, {}, sm)
+            backprop_ssa(br_val, adj_p, br_out, _br_on_ssa, _br_on_var, _br_on_get)
+
+          self._backprop_local_stmts(cloned_br, br_adj, br_out, br_pb, br_internal)
+          return br_out, br_adj, br_pb, br_uids
+
+        bwd_then, then_adj, then_pb, then_uids = _run_local_branch(st.then, True, "_lbt")
+        bwd_else, else_adj, else_pb, else_uids = _run_local_branch(st.orelse, False, "_lbe")
+        br_local_uids = then_uids | else_uids
+        bwd_phis: list[SSAPhi] = []
+
+        # 1. Merge outer internal SSAVal adjoint contributions
+        outer_local_updates: list[tuple[int, SSAVal, ScalarType]] = []
+        for u in dict.fromkeys([*then_adj.keys(), *else_adj.keys()]):
+          if u in br_local_uids:
             continue
-          t = p.result.dtype
+          tv = then_adj.get(u)
+          ev = else_adj.get(u)
+          sample = tv if tv is not None else ev
+          assert sample is not None and isinstance(sample.type, ScalarType)
+          t = sample.type.strong
           z = _zero_const(t)
-          backprop_ssa(p.then_val, ops.select(st.cond, adj_p, z), local_out, _on_ssa, _on_var, _on_get)
-          backprop_ssa(p.else_val, ops.select(st.cond, z, adj_p), local_out, _on_ssa, _on_var, _on_get)
-        # Propagate through branch-local SSAConsts (masked by st.cond / !st.cond)
-        if st.then:
-          then_adj = {
-            v.uid: ops.select(st.cond, local_adj[v.uid], _zero_const(v.dtype))
-            for sub in st.then
-            for v in ssa_stmt_defs(sub)
-            if v.uid in local_adj
-          }
-          if then_adj:
-            self._backprop_local_stmts(st.then, then_adj, local_out, pb, internal_uids)
-        if st.orelse:
-          not_c = ops.prim("not", (st.cond,), Bool)
-          else_adj = {
-            v.uid: ops.select(not_c, local_adj[v.uid], _zero_const(v.dtype))
-            for sub in st.orelse
-            for v in ssa_stmt_defs(sub)
-            if v.uid in local_adj
-          }
-          if else_adj:
-            self._backprop_local_stmts(st.orelse, else_adj, local_out, pb, internal_uids)
+          mv = SSAVal(f"la_if_{u}", t)
+          bwd_phis.append(
+            SSAPhi(
+              mv,
+              _cast_scalar(tv, t) if tv is not None else z,
+              _cast_scalar(ev, t) if ev is not None else z,
+            )
+          )
+          outer_local_updates.append((u, mv, t))
+
+        # 2. Merge outer scalar contributions
+        outer_scalar_updates: list[tuple[SSAVal, SSAVal]] = []
+        for u in dict.fromkeys([*then_pb.scalar_contribs.keys(), *else_pb.scalar_contribs.keys()]):
+          t_ent = then_pb.scalar_contribs.get(u)
+          e_ent = else_pb.scalar_contribs.get(u)
+          sv = t_ent[0] if t_ent is not None else e_ent[0]  # type: ignore[index]
+          t = sv.dtype
+          z = _zero_const(t)
+          t_e = _sum_branch_exprs(t_ent[1], t, bwd_then, f"ls_{sv.name}") if t_ent is not None else z
+          e_e = _sum_branch_exprs(e_ent[1], t, bwd_else, f"ls_{sv.name}") if e_ent is not None else z
+          mv = SSAVal(f"ls_if_{sv.name}", t)
+          bwd_phis.append(SSAPhi(mv, t_e, e_e))
+          outer_scalar_updates.append((sv, mv))
+
+        # 3. Merge outer ir.Var contributions
+        outer_var_updates: list[tuple[ir.Var, SSAVal]] = []
+        for u in dict.fromkeys([*then_pb.var_contribs.keys(), *else_pb.var_contribs.keys()]):
+          t_ent_v = then_pb.var_contribs.get(u)
+          e_ent_v = else_pb.var_contribs.get(u)
+          vv = t_ent_v[0] if t_ent_v is not None else e_ent_v[0]  # type: ignore[index]
+          t = vv.type.strong
+          z = _zero_const(t)
+          t_e = _sum_branch_exprs(t_ent_v[1], t, bwd_then, f"lv_{vv.name}") if t_ent_v is not None else z
+          e_e = _sum_branch_exprs(e_ent_v[1], t, bwd_else, f"lv_{vv.name}") if e_ent_v is not None else z
+          mv = SSAVal(f"lv_if_{vv.name}", t)
+          bwd_phis.append(SSAPhi(mv, t_e, e_e))
+          outer_var_updates.append((vv, mv))
+
+        # 4. Merge TensorGet contributions grouped by (tensor.uid, coords key)
+        t_groups: dict[tuple, tuple[SSAVal, tuple[ir.Expr, ...], list[ir.Expr]]] = {}
+        e_groups: dict[tuple, tuple[SSAVal, tuple[ir.Expr, ...], list[ir.Expr]]] = {}
+        for tgt, coords, dval in then_pb.tensor_contribs:
+          k = (tgt.uid, tuple(_dim_key(c) for c in coords))
+          if k not in t_groups:
+            t_groups[k] = (tgt, coords, [dval])
+          else:
+            t_groups[k][2].append(dval)
+        for tgt, coords, dval in else_pb.tensor_contribs:
+          k = (tgt.uid, tuple(_dim_key(c) for c in coords))
+          if k not in e_groups:
+            e_groups[k] = (tgt, coords, [dval])
+          else:
+            e_groups[k][2].append(dval)
+
+        outer_tensor_updates: list[tuple[SSAVal, tuple[ir.Expr, ...], SSAVal]] = []
+        for k in dict.fromkeys([*t_groups.keys(), *e_groups.keys()]):
+          tg = t_groups.get(k)
+          eg = e_groups.get(k)
+          tgt, coords = (tg[0], tg[1]) if tg is not None else (eg[0], eg[1])  # type: ignore[index]
+          t = tgt.dtype
+          z = _zero_const(t)
+          t_e = _sum_branch_exprs(tg[2], t, bwd_then, f"lt_{tgt.name}") if tg is not None else z
+          e_e = _sum_branch_exprs(eg[2], t, bwd_else, f"lt_{tgt.name}") if eg is not None else z
+          mv = SSAVal(f"lt_if_{tgt.name}", t)
+          bwd_phis.append(SSAPhi(mv, t_e, e_e))
+          outer_tensor_updates.append((tgt, coords, mv))
+
+        if bwd_phis:
+          local_out.append(SSAIf(st.cond, bwd_then, bwd_else, tuple(bwd_phis)))
+          for u, mv, t in outer_local_updates:
+            prev = local_adj.get(u)
+            if prev is None:
+              local_adj[u] = mv
+            else:
+              local_adj[u] = _emit_const(local_out, _fop("add", t, prev, mv), f"la_{u}")
+          for sv, mv in outer_scalar_updates:
+            entry = pb.scalar_contribs.get(sv.uid)
+            if entry is None:
+              pb.scalar_contribs[sv.uid] = (sv, [mv])
+            else:
+              entry[1].append(mv)
+          for vv, mv in outer_var_updates:
+            entry_v = pb.var_contribs.get(vv.uid)
+            if entry_v is None:
+              pb.var_contribs[vv.uid] = (vv, [mv])
+            else:
+              entry_v[1].append(mv)
+          for tgt, coords, mv in outer_tensor_updates:
+            pb.tensor_contribs.append((tgt, coords, mv))
       elif isinstance(st, SSACheck):
         continue
       else:
@@ -2563,17 +2717,101 @@ class _VJPBuilder:
     raise UnsupportedError(f"ssa_vjp does not support {type(s).__name__}")
 
   def _vjp_if(self, s: SSAIf) -> None:
-    # Only handles pure scalar SSAIf at top level cleanly via select
-    for p in s.phis:
-      adj_p = self.adj.get(p.result.uid)
-      if adj_p is None or not _is_float_val(p.result):
+    active_phis = [(p, self.adj[p.result.uid]) for p in s.phis if p.result.uid in self.adj and _is_float_val(p.result)]
+    if not active_phis:
+      return
+
+    cond = self._resolve_expr_remat(s.cond)
+    outer_bwd = self.bwd_body
+    saved_adj = dict(self.adj)
+    saved_remat_cache = dict(self.remat_cache)
+
+    def _run_branch(
+      branch_stmts: list[SSAStmt],
+      is_then: bool,
+      suffix: str,
+    ) -> tuple[list[SSAStmt], dict[int, ir.Expr], set[int]]:
+      branch_body: list[SSAStmt] = []
+      self.bwd_body = branch_body
+      self.adj = dict(saved_adj)
+      self.remat_cache = dict(saved_remat_cache)
+
+      # Remap any outer rematerializable tensors read inside this branch
+      remat_sm: dict[int, ir.Expr] = {}
+      if self.remat_set:
+        for st in branch_stmts:
+          for ext in _collect_external_tensor_reads(st):
+            if ext.uid in self.remat_set and ext.uid not in remat_sm:
+              remat_sm[ext.uid] = self._resolve_primal_val(ext)
+
+      sm: dict[int, ir.Expr] = dict(remat_sm)
+      cloned_branch = _clone_ssa_block(branch_stmts, {}, sm, suffix=suffix)
+      local_uids: set[int] = set()
+      for sub in walk_ssa_stmts(cloned_branch):
+        for v in ssa_stmt_defs(sub):
+          local_uids.add(v.uid)
+          self.val_by_uid[v.uid] = v
+
+      # Re-execute cloned branch primals under the taken condition so all
+      # branch-local intermediates are in SSA scope for the reverse sweep.
+      branch_body.extend(cloned_branch)
+
+      # Seed cotangents from active SSAPhi outputs into this branch's incoming values
+      for p, adj_p in active_phis:
+        raw_val = p.then_val if is_then else p.else_val
+        branch_val = subst_ssa_expr(raw_val, {}, sm)
+        if p.result.is_tensor:
+          assert isinstance(branch_val, SSAVal) and isinstance(adj_p, SSAVal)
+          self._add_tensor_adj(branch_val, adj_p)
+        else:
+          self._backprop_top_level(self._resolve_expr_remat(branch_val), adj_p)
+
+      # Traverse branch statements in reverse under the branch condition
+      for st in reversed(cloned_branch):
+        self._vjp_stmt(st)
+
+      return branch_body, dict(self.adj), local_uids
+
+    try:
+      bwd_then, then_adj, then_local_uids = _run_branch(s.then, True, "_bt")
+      bwd_else, else_adj, else_local_uids = _run_branch(s.orelse, False, "_be")
+    finally:
+      self.bwd_body = outer_bwd
+      self.adj = dict(saved_adj)
+      self.remat_cache = dict(saved_remat_cache)
+
+    # Merge any outer primal values whose adjoints changed in either branch via SSAPhi
+    local_uids = then_local_uids | else_local_uids
+    candidate_uids = [u for u in dict.fromkeys([*then_adj.keys(), *else_adj.keys()]) if u not in local_uids]
+
+    bwd_phis: list[SSAPhi] = []
+    for u in candidate_uids:
+      orig = saved_adj.get(u)
+      t_val = then_adj.get(u)
+      e_val = else_adj.get(u)
+      if t_val is orig and e_val is orig:
         continue
-      t = p.result.dtype
-      z = _zero_const(t)
-      tv = self._resolve_expr_remat(p.then_val)
-      ev = self._resolve_expr_remat(p.else_val)
-      self._backprop_top_level(tv, ops.select(s.cond, adj_p, z))
-      self._backprop_top_level(ev, ops.select(s.cond, z, adj_p))
+      target = self.val_by_uid[u]
+      if target.is_tensor:
+        assert isinstance(target.ty, TensorType)
+        if t_val is None:
+          t_val = _emit_zero_tensor(bwd_then, target.ty, f"g0_{target.name}")
+        if e_val is None:
+          e_val = _emit_zero_tensor(bwd_else, target.ty, f"g0_{target.name}")
+        assert isinstance(t_val, SSAVal) and isinstance(e_val, SSAVal)
+        merged = SSAVal(f"g_{target.name}", target.ty)
+        bwd_phis.append(SSAPhi(merged, t_val, e_val))
+        self.adj[u] = merged
+      else:
+        t_type = target.dtype
+        t_expr = _zero_const(t_type) if t_val is None else _cast_scalar(t_val, t_type)
+        e_expr = _zero_const(t_type) if e_val is None else _cast_scalar(e_val, t_type)
+        merged = SSAVal(f"g_{target.name}", target.ty)
+        bwd_phis.append(SSAPhi(merged, t_expr, e_expr))
+        self.adj[u] = merged
+
+    if bwd_phis:
+      self.bwd_body.append(SSAIf(cond, bwd_then, bwd_else, tuple(bwd_phis)))
 
   # ---- VJP of SSAMap (including nested SSAReduce!) ------------------------
 
@@ -4008,6 +4246,14 @@ class _VJPBuilder:
 
     cloned_body = _clone_ssa_block(self.fn.body, vm, sm)
     cloned_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in self.fn.results]
+
+    for p in primal_params:
+      if isinstance(p, SSAVal):
+        self.val_by_uid[p.uid] = p
+    for st in cloned_body:
+      for sub in walk_ssa_stmts([st]):
+        for v in ssa_stmt_defs(sub):
+          self.val_by_uid[v.uid] = v
 
     cloned_fn = SSAFunction(
       name=self.fn.name,
