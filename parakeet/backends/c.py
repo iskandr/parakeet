@@ -531,6 +531,13 @@ class HostEmitter(CFamilyEmitter):
       else:
         out.append(f"{pad}  c.{name} = {v.name};")
     launch = f"pk_parallel_for(rt, pk_body_{shared}, &c, {nchunks});"
+    if s.single_thread_blas:
+      launch = (
+        f"int pk_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
+        f"if (pk_st_blas) pk_blas_st_enter(rt); "
+        f"{launch} "
+        f"if (pk_st_blas) pk_blas_st_exit(rt);"
+      )
     sync = ""
     if self.device is not None and not self.nesting:
       # run on the CPU: sync only the specific buffers this loop touches
@@ -539,6 +546,15 @@ class HostEmitter(CFamilyEmitter):
       prep = []
       self._emit_host_sync(inner_stmts, prep, "", local_defs)
       sync = " ".join(prep)
+    elif not self.nesting:
+      # Materialize any lazy-zero buffers before worker threads access them concurrently.
+      lazy_prep = [
+        f"if (PK_UNLIKELY({v.name} && ({v.name}->flags & PK_LAZY_ZERO))) pk_ensure_zero({v.name});"
+        for v in free
+        if isinstance(v.type, BufType)
+      ]
+      if lazy_prep:
+        sync = " ".join(lazy_prep) + " "
     if on_device:
       host_prep = "".join(
         f"pk_ensure_host(rt, {v.name}); c.{name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; "
@@ -998,7 +1014,7 @@ class HostEmitter(CFamilyEmitter):
     head.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
     head.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
     head.append("  rt->blas = ia[7]; rt->gemm[0] = (void*)(intptr_t)ia[8]; rt->gemm[1] = (void*)(intptr_t)ia[9];")
-    head.append("  rt->dev_live = ia[10];")
+    head.append("  rt->dev_live = ia[10]; rt->blas_ctrl = (void*)(intptr_t)ia[11];")
     i_pos, f_pos = HEADER_SLOTS, 0
     ext: list[str] = []
     param_uids: set[int] = set()

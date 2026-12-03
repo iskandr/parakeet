@@ -485,6 +485,7 @@ typedef struct pk_call {
   int64_t dev_seq;  /* monotonic counter for unique synthetic PK_DEV_ONLY keys */
   int64_t blas;     /* bit 0: there is one; bit 1: it takes 64-bit integers */
   void* gemm[2];    /* cblas_sgemm, cblas_dgemm */
+  void* blas_ctrl;  /* optional void*[2] = {get_num_threads, set_num_threads} */
 } pk_call;
 
 #define PK_ERR_MEMORY (-1)
@@ -674,6 +675,130 @@ PK_OUTLINE int64_t pk_gemm(pk_call* rt, int64_t dbl, pk_buf* c, int64_t c_off, p
     else ((pk_sgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0f, ap, (int)lda, bp, (int)ldb, 0.0f, (float*)cp, (int)n);
   }
   return 1;
+}
+
+typedef int (*pk_blas_get_nt_fn)(void);
+typedef void (*pk_blas_set_nt_fn)(int);
+
+/* Refcounted process-wide single-thread BLAS scope (ctrl = {get_fn, set_fn, lock, depth, saved_nt}). */
+PK_OUTLINE void pk_blas_st_enter(pk_call* rt) {
+  int64_t* ctrl = (int64_t*)rt->blas_ctrl;
+  if (!ctrl || !ctrl[0] || !ctrl[1]) return;
+  volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
+  while (!pk_atomic_cas(lk, 0, 1)) {}
+  if (ctrl[3] == 0) {
+    int prev = ((pk_blas_get_nt_fn)(intptr_t)ctrl[0])();
+    ctrl[4] = (int64_t)prev;
+    if (prev != 1) ((pk_blas_set_nt_fn)(intptr_t)ctrl[1])(1);
+  }
+  ctrl[3] += 1;
+  pk_atomic_cas(lk, 1, 0);
+}
+
+PK_OUTLINE void pk_blas_st_exit(pk_call* rt) {
+  int64_t* ctrl = (int64_t*)rt->blas_ctrl;
+  if (!ctrl || !ctrl[0] || !ctrl[1]) return;
+  volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
+  while (!pk_atomic_cas(lk, 0, 1)) {}
+  if (ctrl[3] > 0) {
+    ctrl[3] -= 1;
+    if (ctrl[3] == 0 && ctrl[4] > 1) {
+      ((pk_blas_set_nt_fn)(intptr_t)ctrl[1])((int)ctrl[4]);
+    }
+  }
+  pk_atomic_cas(lk, 1, 0);
+}
+
+/* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
+   Safe to call concurrently from worker threads once captured buffers are
+   zero-materialized before pk_parallel_for. */
+PK_OUTLINE int64_t pk_gemm_acc(pk_call* rt, int64_t dbl, pk_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                               pk_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                               pk_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                               int64_t m, int64_t n, int64_t k) {
+  int64_t item = dbl ? 8 : 4;
+  int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
+  void* fn = rt->gemm[dbl ? 1 : 0];
+  char* cp = (char*)c->data + c_off * item;
+  if (m <= 0 || n <= 0) return 1;
+  if (ldc < n) ldc = n;
+  if (k <= 0) {
+    if (!beta_one) {
+      if (ldc == n) {
+        memset(cp, 0, (size_t)(m * n * item));
+      } else {
+        for (int64_t r = 0; r < m; r++) memset(cp + r * ldc * item, 0, (size_t)(n * item));
+      }
+    }
+    return 1;
+  }
+  if (lda < a_cols) lda = a_cols;
+  if (ldb < b_cols) ldb = b_cols;
+  if (dbl) {
+    const double* ap = (const double*)a->data + a_off; const double* bp = (const double*)b->data + b_off;
+    double beta = beta_one ? 1.0 : 0.0;
+    if (rt->blas & 2) ((pk_dgemm64)fn)(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0, ap, lda, bp, ldb, beta, (double*)cp, ldc);
+    else ((pk_dgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0, ap, (int)lda, bp, (int)ldb, beta, (double*)cp, (int)ldc);
+  } else {
+    const float* ap = (const float*)a->data + a_off; const float* bp = (const float*)b->data + b_off;
+    float beta = beta_one ? 1.0f : 0.0f;
+    if (rt->blas & 2) ((pk_sgemm64)fn)(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0f, ap, lda, bp, ldb, beta, (float*)cp, ldc);
+    else ((pk_sgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0f, ap, (int)lda, bp, (int)ldb, beta, (float*)cp, (int)ldc);
+  }
+  return 1;
+}
+
+/* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
+PK_OUTLINE int64_t pk_mat_all_finite(pk_call* rt, int64_t dbl, pk_buf* b, int64_t off, int64_t ld,
+                                     int64_t trans, int64_t m, int64_t n) {
+  (void)rt;
+  int64_t rows = trans ? n : m, cols = trans ? m : n;
+  if (rows <= 0 || cols <= 0) return 1;
+  if (ld < cols) ld = cols;
+  if (PK_UNLIKELY(b && (b->flags & PK_LAZY_ZERO))) return 1;
+  if (dbl) {
+    const double* p = (const double*)b->data + off;
+    uint64_t bad = 0;
+    if (ld == cols) {
+      int64_t total = rows * cols;
+      for (int64_t i = 0; i < total; i++) {
+        uint64_t u;
+        memcpy(&u, &p[i], sizeof(u));
+        bad |= (uint64_t)((u & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000));
+      }
+    } else {
+      for (int64_t r = 0; r < rows; r++) {
+        const double* rp = p + r * ld;
+        for (int64_t c = 0; c < cols; c++) {
+          uint64_t u;
+          memcpy(&u, &rp[c], sizeof(u));
+          bad |= (uint64_t)((u & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000));
+        }
+      }
+    }
+    return bad == 0 ? 1 : 0;
+  } else {
+    const float* p = (const float*)b->data + off;
+    uint32_t bad = 0;
+    if (ld == cols) {
+      int64_t total = rows * cols;
+      for (int64_t i = 0; i < total; i++) {
+        uint32_t u;
+        memcpy(&u, &p[i], sizeof(u));
+        bad |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u);
+      }
+    } else {
+      for (int64_t r = 0; r < rows; r++) {
+        const float* rp = p + r * ld;
+        for (int64_t c = 0; c < cols; c++) {
+          uint32_t u;
+          memcpy(&u, &rp[c], sizeof(u));
+          bad |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u);
+        }
+      }
+    }
+    return bad == 0 ? 1 : 0;
+  }
 }
 
 PK_INLINE int64_t pk_num_threads(pk_call* rt) { return rt->nthreads > 1 && rt->parfor ? rt->nthreads : 1; }

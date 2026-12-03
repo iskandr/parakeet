@@ -110,6 +110,7 @@ class Loops:
     monoidal_tile=None,
     warp_reduce=None,
     column_reduce=None,
+    single_thread_blas: bool = False,
   ):
     """A chunked parallel loop; ``body(loops, chunk, start, stop)`` fills one chunk."""
     if nchunks is None:
@@ -138,6 +139,7 @@ class Loops:
         monoidal_tile=monoidal_tile,
         warp_reduce=warp_reduce,
         column_reduce=column_reduce,
+        single_thread_blas=single_thread_blas,
       )
     )
     return nchunks
@@ -1485,16 +1487,19 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
 
 
 def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
-  """Lower a CPU ``flash_monoid`` :class:`~parakeet.syntax.ir.IndexTile` into bounded-memory
-  chunked ``@gemm`` calls (``Q_tile @ K_tile.T`` and ``P_tile @ V_tile``) with parallel SIMD
-  online softmax rescaling."""
+  """Lower a CPU ``flash_monoid`` :class:`~parakeet.syntax.ir.IndexTile` into a single
+  outer ``ParLoop`` over ``(*batch, query_tile)`` running single-threaded L2-resident
+  ``@gemm_acc`` tiles (``Q_tile @ K_tile.T`` and ``P_tile @ V_tile`` directly into ``O``)
+  with Law 5 affine tile-interval mask pruning and paired triangular load balancing."""
   plan = s.monoidal_tile
   if plan is None or plan.kind != "flash_monoid" or "_cpu_blas" not in plan.aux_exprs:
     return False
   from ..backends import blas as _blas
 
-  if not _blas.available():
+  if not (_blas.available() and _blas.supports_parallel_single_thread()):
     return False
+  from .analysis import IndexFacts, TileInterval, tile_predicate_guards
+
   aux = plan.aux_exprs
   elt = plan.elt
   dbl = Const(1 if elt.name == "float64" else 0, I)
@@ -1522,13 +1527,17 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   assert plan.d_dim is not None
   d_dim = lp.tmp(plan.d_dim, "fd")
   b_dims = tuple(lp.tmp(d, f"fb{bi}") for bi, d in enumerate(plan.batch_shape))
-  bm_const = Const(256 if elt.name == "float32" else 128, I)
-  bn_const = Const(512, I)
+  bm_val = 128 if elt.name == "float32" else 64
+  bn_val = 256
+  bm_const = Const(bm_val, I)
+  bn_const = Const(bn_val, I)
   zero_c = Const(0.0, elt)
   one_c = Const(1.0, elt)
   neg_inf_c = Const(float("-inf"), elt)
   scale_e = None if plan.score_scale is None else ops.cast(plan.score_scale, elt)
   fill_e = None if plan.mask_fill is None else ops.cast(plan.mask_fill, elt)
+  is_neg_inf_fill = isinstance(plan.mask_fill, Const) and float(plan.mask_fill.value) == float("-inf")
+  skip_eps = Const(105.0 if elt.name == "float32" else 750.0, elt)
 
   def _scaled(val: Expr) -> Expr:
     return val if scale_e is None else ops.prim("mul", (val, scale_e), elt)
@@ -1538,57 +1547,154 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   bm_v = wl.tmp(imin(bm_const, m_dim), "fbm")
   bn_v = wl.tmp(imin(bn_const, n_dim), "fbn")
   s_tile_sz = wl.tmp(imul(bm_v, bn_v), "fstile_n")
-  o_tmp_sz = wl.tmp(imul(bm_v, d_dim), "fotmp_n")
-  s_tile = Var("fs_tile", ir.BufType(elt))
-  o_tmp = Var("fo_tmp", ir.BufType(elt))
-  m_loc = Var("fm_loc", ir.BufType(elt))
-  l_loc = Var("fl_loc", ir.BufType(elt))
-  wl.emit(Alloc(s_tile, s_tile_sz, zero=False))
-  wl.emit(Alloc(o_tmp, o_tmp_sz, zero=False))
-  wl.emit(Alloc(m_loc, bm_v, zero=False))
-  wl.emit(Alloc(l_loc, bm_v, zero=False))
-  owner.owned.extend((s_tile, o_tmp, m_loc, l_loc))
+  m_tiles = wl.tmp(idiv(iadd(m_dim, Const(bm_val - 1, I)), bm_const), "fmtiles")
+  b_total: Expr = ONE
+  for bi, bd in enumerate(b_dims):
+    b_total = wl.tmp(imul(b_total, bd), f"fbtot{bi}")
+  total_tiles = wl.tmp(imul(b_total, m_tiles), "fttiles")
 
-  b_vars = tuple(Var(f"fbv{bi}", I) for bi in range(nbatch))
+  # Under IEEE-754 (fast_math=False), skipping a masked-out P_tile @ V_tile drops
+  # 0.0 * NaN / 0.0 * inf contributions if V has non-finite entries in that head.
+  # Pre-check per-head V finiteness once (O(B*H*N*D) integer bitmask scan, <0.5ms)
+  # and only enable Law 5 tile pruning on heads proven all-finite.
+  has_mask_prune = plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None
+  v_fin_scalar: Var | None = None
+  v_fin_buf: Var | None = None
+  if has_mask_prune:
+    if nbatch == 0:
+      v_fin_scalar = wl.tmp(
+        RtCall("mat_all_finite", (dbl, v_buf, v_off, v_ld, Const(v_tb, I), n_dim, d_dim), I),
+        "fvfin",
+      )
+    else:
+      v_fin_buf = Var("fvfin_buf", ir.BufType(I))
+      wl.emit(Alloc(v_fin_buf, b_total, zero=False))
+      owner.owned.append(v_fin_buf)
 
-  def emit_head(hl: Loops) -> None:
+      def check_v_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+        bf_v = Var("fvbf", I)
+        vb_blk: list = []
+        vbl = inner.sub(vb_blk, inner.owner)
+        v_h_e = v_off
+        rem_v: Expr = bf_v
+        for bi in range(nbatch - 1, -1, -1):
+          if bi == 0:
+            bv_e = rem_v
+          else:
+            q_vv = vbl.tmp(idiv(rem_v, b_dims[bi]), f"fvbq{bi}")
+            bv_e = vbl.tmp(isub(rem_v, imul(q_vv, b_dims[bi])), f"fvbr{bi}")
+            rem_v = q_vv
+          vs = v_bs[bi]
+          if not (isinstance(vs, Const) and vs.value == 0):
+            v_h_e = iadd(v_h_e, imul(bv_e, vs))
+        v_ho = vbl.tmp(v_h_e, "fvhoff_chk")
+        v_ok = vbl.tmp(
+          RtCall("mat_all_finite", (dbl, v_buf, v_ho, v_ld, Const(v_tb, I), n_dim, d_dim), I),
+          "fvok",
+        )
+        assert v_fin_buf is not None
+        vbl.emit(Store(v_fin_buf, bf_v, v_ok))
+        inner.emit(ForRange(bf_v, start, stop, ONE, vb_blk, Scope("loop")))
+
+      wl.parallel(b_total, check_v_chunk, loc=s.loc, heavy=True)
+
+  def tile_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    s_tile = Var("fs_tile", ir.BufType(elt))
+    m_loc = Var("fm_loc", ir.BufType(elt))
+    l_loc = Var("fl_loc", ir.BufType(elt))
+    inner.emit(Alloc(s_tile, s_tile_sz, zero=False))
+    inner.emit(Alloc(m_loc, bm_v, zero=False))
+    inner.emit(Alloc(l_loc, bm_v, zero=False))
+    inner.owner.owned.extend((s_tile, m_loc, l_loc))
+
+    t_idx = Var("ftidx", I)
+    t_blk: list = []
+    tl = inner.sub(t_blk, inner.owner)
+    if nbatch == 0:
+      b_flat: Expr = ZERO
+      i_tile: Expr = t_idx
+    else:
+      b_flat = tl.tmp(idiv(t_idx, m_tiles), "fbflat")
+      i_tile = tl.tmp(isub(t_idx, imul(b_flat, m_tiles)), "fitile")
+    # Paired bijection on i_tile: (0, m_tiles-1, 1, m_tiles-2, ...) balances triangular causal work.
+    half_t = tl.tmp(idiv(i_tile, Const(2, I)), "fhalf")
+    p_tile = tl.tmp(
+      ops.select(cmp("eq", isub(i_tile, imul(half_t, Const(2, I))), ZERO), half_t, isub(isub(m_tiles, ONE), half_t)),
+      "fptile",
+    )
+    b_vars = tuple(Var(f"fbv{bi}", I) for bi in range(nbatch))
+    if nbatch > 0:
+      rem_e: Expr = b_flat
+      for bi in range(nbatch - 1, -1, -1):
+        if bi == 0:
+          tl.emit(Assign(b_vars[bi], rem_e))
+        else:
+          q_v = tl.tmp(idiv(rem_e, b_dims[bi]), f"fbq{bi}")
+          tl.emit(Assign(b_vars[bi], isub(rem_e, imul(q_v, b_dims[bi]))))
+          rem_e = q_v
+
     q_h_off = q_off
     k_h_off = k_off
     v_h_off = v_off
-    b_flat: Expr = ZERO
-    for bv, bd, qs, ks, vs in zip(b_vars, b_dims, q_bs, k_bs, v_bs):
+    for bv, qs, ks, vs in zip(b_vars, q_bs, k_bs, v_bs):
       if not (isinstance(qs, Const) and qs.value == 0):
         q_h_off = iadd(q_h_off, imul(bv, qs))
       if not (isinstance(ks, Const) and ks.value == 0):
         k_h_off = iadd(k_h_off, imul(bv, ks))
       if not (isinstance(vs, Const) and vs.value == 0):
         v_h_off = iadd(v_h_off, imul(bv, vs))
-      b_flat = iadd(imul(b_flat, bd), bv)
-    q_h_v = hl.tmp(q_h_off, "fq_hoff")
-    k_h_v = hl.tmp(k_h_off, "fk_hoff")
-    v_h_v = hl.tmp(v_h_off, "fv_hoff")
-    row_base_head = hl.tmp(imul(b_flat, m_dim), "fr_head")
+    q_h_v = tl.tmp(q_h_off, "fq_hoff")
+    k_h_v = tl.tmp(k_h_off, "fk_hoff")
+    v_h_v = tl.tmp(v_h_off, "fv_hoff")
+    row_base_head = tl.tmp(imul(b_flat, m_dim), "fr_head")
 
-    i0 = Var("fi0", I)
-    i_blk: list = []
-    il = hl.sub(i_blk, owner)
-    mi = il.tmp(imin(bm_const, isub(m_dim, i0)), "fmi")
-    q_tile_off = il.tmp(iadd(q_h_v, i0 if q_ta else imul(i0, q_ld)), "fq_toff")
+    i0 = tl.tmp(imul(p_tile, bm_const), "fi0")
+    mi = tl.tmp(imin(bm_const, isub(m_dim, i0)), "fmi")
+    q_tile_off = tl.tmp(iadd(q_h_v, i0 if q_ta else imul(i0, q_ld)), "fq_toff")
+    o_tile_off = tl.tmp(imul(iadd(row_base_head, i0), d_dim), "fo_toff")
+    has_seen = Var("fseen", I)
+    tl.emit(Assign(has_seen, ZERO))
+    v_is_fin: Expr | None = None
+    if v_fin_scalar is not None:
+      v_is_fin = v_fin_scalar
+    elif v_fin_buf is not None:
+      v_is_fin = tl.tmp(Load(v_fin_buf, b_flat), "fvfin_h")
 
     j0 = Var("fj0", I)
     j_blk: list = []
-    jl = il.sub(j_blk, owner)
+    jl = tl.sub(j_blk, inner.owner)
     nj = jl.tmp(imin(bn_const, isub(n_dim, j0)), "fnj")
-    k_tile_off = jl.tmp(iadd(k_h_v, imul(j0, k_ld) if k_tb else j0), "fk_toff")
-    v_tile_off = jl.tmp(iadd(v_h_v, j0 if v_tb else imul(j0, v_ld)), "fv_toff")
 
-    # 1. S_tile[mi, nj] = Q_tile[mi, K] @ K_tile[nj, K].T
-    jl.tmp(
+    tile_false_e: Expr | None = None
+    tile_true_e: Expr | None = None
+    if plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None:
+      i_m, j_m = plan.mask_index_vars
+      b_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+      cond_b = Cloner(b_sub).expr(plan.mask_cond)
+      iv_map = {
+        i_m.uid: TileInterval(i0, isub(iadd(i0, mi), ONE)),
+        j_m.uid: TileInterval(j0, isub(iadd(j0, nj), ONE)),
+      }
+      af_e, at_e = tile_predicate_guards(cond_b, iv_map, IndexFacts())
+      if not (isinstance(af_e, Const) and not af_e.value):
+        tile_false_e = af_e
+      if not (isinstance(at_e, Const) and not at_e.value):
+        tile_true_e = at_e
+
+    do_blk: list = []
+    dl = jl.sub(do_blk, inner.owner)
+    k_tile_off = dl.tmp(iadd(k_h_v, imul(j0, k_ld) if k_tb else j0), "fk_toff")
+    v_tile_off = dl.tmp(iadd(v_h_v, j0 if v_tb else imul(j0, v_ld)), "fv_toff")
+
+    # 1. S_tile[mi, nj] = Q_tile[mi, K] @ K_tile[nj, K].T (single-threaded BLAS)
+    dl.tmp(
       RtCall(
-        "gemm",
+        "gemm_acc",
         (
           dbl,
           s_tile,
+          ZERO,
+          nj,
           ZERO,
           q_buf,
           q_tile_off,
@@ -1607,219 +1713,334 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       "fblas_qk",
     )
 
-    # 2. Online softmax over S_tile in-place (S_tile -> P_tile) + rescale O[i0:i0+mi, :]
-    def softmax_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
-      ii = Var("fsi", I)
-      gi = Var("fsgi", I)
-      row_off = Var("fsrow", I)
-      o_row = Var("fsorow", I)
-      tmax = Var("ftmax", elt)
-      tsum = Var("ftsum", elt)
-      m_old = Var("fm_old", elt)
-      m_new = Var("fm_new", elt)
-      alpha = Var("falpha", elt)
-      jj1 = Var("fjj1", I)
-      jj2 = Var("fjj2", I)
-      dd = Var("fdd", I)
+    # 2. Inline SIMD online softmax over S_tile in-place (S_tile -> P_tile) + rescale O[i0:i0+mi, :]
+    tile_all_true_v: Var | None = None
+    if tile_true_e is not None:
+      tile_all_true_v = dl.tmp(tile_true_e, "fat")
 
-      def _score_at(jj_v: Var) -> Expr:
-        sv = _scaled(Load(s_tile, iadd(row_off, jj_v)))
-        if plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None:
-          i_m, j_m = plan.mask_index_vars
-          m_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
-          m_sub[i_m.uid] = gi
-          m_sub[j_m.uid] = iadd(j0, jj_v)
-          cond_e = Cloner(m_sub).expr(plan.mask_cond)
-          sv = ops.select(cond_e, sv, fill_e)
-        return sv
+    ii = Var("fsi", I)
+    gi = Var("fsgi", I)
+    row_off = Var("fsrow", I)
+    o_row = Var("fsorow", I)
+    tmax = Var("ftmax", elt)
+    tsum = Var("ftsum", elt)
+    m_old = Var("fm_old", elt)
+    m_new = Var("fm_new", elt)
+    alpha = Var("falpha", elt)
+    l_old = Var("fl_old", elt)
+    l_new = Var("fl_new", elt)
+    inv_l_new = Var("finv_ln", elt)
+    o_scale = Var("fo_sc", elt)
+    jj1 = Var("fjj1", I)
+    jj1_u = Var("fjj1u", I)
+    jj2 = Var("fjj2", I)
+    jj3 = Var("fjj3", I)
+    dd = Var("fdd", I)
+    s_val1 = Var("fsv1", elt)
+    s_val1_u = Var("fsv1u", elt)
+    p_val = Var("fpv", elt)
+    s_cur2 = Var("fsc2", elt)
 
-      s_val1 = Var("fsv1", elt)
-      p_val = Var("fpv", elt)
-      s_cur2 = Var("fsc2", elt)
-      row_body: list = [
-        Assign(gi, iadd(i0, ii)),
-        Assign(row_off, imul(ii, nj)),
-        Assign(o_row, imul(iadd(row_base_head, gi), d_dim)),
-        Assign(tmax, neg_inf_c),
-        ForRange(
-          jj1,
-          ZERO,
-          nj,
-          ONE,
-          [
-            Assign(s_val1, _score_at(jj1)),
-            Store(s_tile, iadd(row_off, jj1), s_val1),
-            Assign(tmax, ops.prim("max", (tmax, s_val1), elt)),
-          ],
-          Scope("loop"),
-          simd=True,
-          reduction=("max", [tmax]),
-        ),
-        If(
-          cmp("eq", j0, ZERO),
-          [Assign(m_new, tmax), Assign(alpha, zero_c)],
-          [
-            Assign(m_old, Load(m_loc, ii)),
-            Assign(m_new, ops.prim("max", (m_old, tmax), elt)),
-            Assign(
-              alpha,
-              ops.select(
-                cmp("eq", m_old, m_new),
-                one_c,
-                ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt),
-              ),
+    def _masked_score(jj_v: Var) -> Expr:
+      sv = _scaled(Load(s_tile, iadd(row_off, jj_v)))
+      if plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None:
+        i_m, j_m = plan.mask_index_vars
+        m_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+        m_sub[i_m.uid] = gi
+        m_sub[j_m.uid] = iadd(j0, jj_v)
+        cond_e = Cloner(m_sub).expr(plan.mask_cond)
+        sv = ops.select(cond_e, sv, fill_e)
+      return sv
+
+    unmasked_pass1 = ForRange(
+      jj1_u,
+      ZERO,
+      nj,
+      ONE,
+      [
+        Assign(s_val1_u, _scaled(Load(s_tile, iadd(row_off, jj1_u)))),
+        Store(s_tile, iadd(row_off, jj1_u), s_val1_u),
+        Assign(tmax, ops.prim("max", (tmax, s_val1_u), elt)),
+      ],
+      Scope("loop"),
+      simd=True,
+      reduction=("max", [tmax]),
+    )
+    masked_pass1 = ForRange(
+      jj1,
+      ZERO,
+      nj,
+      ONE,
+      [
+        Assign(s_val1, _masked_score(jj1)),
+        Store(s_tile, iadd(row_off, jj1), s_val1),
+        Assign(tmax, ops.prim("max", (tmax, s_val1), elt)),
+      ],
+      Scope("loop"),
+      simd=True,
+      reduction=("max", [tmax]),
+    )
+    pass1_stmt = (
+      If(tile_all_true_v, [unmasked_pass1], [masked_pass1])
+      if tile_all_true_v is not None
+      else (unmasked_pass1 if plan.mask_cond is None else masked_pass1)
+    )
+
+    row_body: list = [
+      Assign(gi, iadd(i0, ii)),
+      Assign(row_off, imul(ii, nj)),
+      Assign(o_row, imul(iadd(row_base_head, gi), d_dim)),
+      Assign(tmax, neg_inf_c),
+      pass1_stmt,
+      If(
+        cmp("eq", has_seen, ZERO),
+        [Assign(m_new, tmax), Assign(alpha, zero_c)],
+        [
+          Assign(m_old, Load(m_loc, ii)),
+          Assign(m_new, ops.prim("max", (m_old, tmax), elt)),
+          Assign(
+            alpha,
+            ops.select(
+              cmp("eq", m_old, m_new),
+              one_c,
+              ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt),
             ),
-          ],
-        ),
-        Assign(tsum, zero_c),
-        ForRange(
-          jj2,
-          ZERO,
-          nj,
-          ONE,
-          [
-            Assign(s_cur2, Load(s_tile, iadd(row_off, jj2))),
-            Assign(
-              p_val,
-              ops.select(
-                cmp("eq", s_cur2, neg_inf_c),
-                zero_c,
-                ops.prim("exp", (ops.prim("sub", (s_cur2, m_new), elt),), elt),
-              ),
+          ),
+        ],
+      ),
+      Assign(tsum, zero_c),
+      ForRange(
+        jj2,
+        ZERO,
+        nj,
+        ONE,
+        [
+          Assign(s_cur2, Load(s_tile, iadd(row_off, jj2))),
+          Assign(
+            p_val,
+            ops.select(
+              cmp("eq", s_cur2, neg_inf_c),
+              zero_c,
+              ops.prim("exp", (ops.prim("sub", (s_cur2, m_new), elt),), elt),
             ),
-            Store(s_tile, iadd(row_off, jj2), p_val),
-            Assign(tsum, ops.prim("add", (tsum, p_val), elt)),
-          ],
-          Scope("loop"),
-          simd=True,
-          reduction=("add", [tsum]),
-        ),
-        Store(m_loc, ii, m_new),
-        If(
-          cmp("eq", j0, ZERO),
-          [Store(l_loc, ii, tsum)],
-          [
-            Store(l_loc, ii, ops.prim("add", (ops.prim("mul", (Load(l_loc, ii), alpha), elt), tsum), elt)),
-            ForRange(
-              dd,
-              ZERO,
-              d_dim,
-              ONE,
-              [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), alpha), elt))],
-              Scope("loop"),
-              simd=True,
+          ),
+          Store(s_tile, iadd(row_off, jj2), p_val),
+          Assign(tsum, ops.prim("add", (tsum, p_val), elt)),
+        ],
+        Scope("loop"),
+        simd=True,
+        reduction=("add", [tsum]),
+      ),
+      Store(m_loc, ii, m_new),
+      If(
+        cmp("eq", has_seen, ZERO),
+        [
+          Assign(l_new, tsum),
+          Assign(o_scale, zero_c),
+        ],
+        [
+          Assign(l_old, Load(l_loc, ii)),
+          Assign(l_new, ops.prim("add", (ops.prim("mul", (l_old, alpha), elt), tsum), elt)),
+          Assign(
+            o_scale,
+            ops.select(
+              cmp("eq", l_new, zero_c),
+              zero_c,
+              ops.prim("div", (ops.prim("mul", (l_old, alpha), elt), l_new), elt),
             ),
-          ],
-        ),
-      ]
-      inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+          ),
+        ],
+      ),
+      Store(l_loc, ii, l_new),
+      # Keep O running-normalized (P_tile /= l_new, O *= (l_old * alpha) / l_new) so
+      # convex averages of large finite V values (e.g. 2e38) never overflow intermediate sums.
+      Assign(
+        inv_l_new,
+        ops.select(cmp("eq", l_new, zero_c), zero_c, ops.prim("div", (one_c, l_new), elt)),
+      ),
+      If(
+        cmp("ne", inv_l_new, one_c),
+        [
+          ForRange(
+            jj3,
+            ZERO,
+            nj,
+            ONE,
+            [Store(s_tile, iadd(row_off, jj3), ops.prim("mul", (Load(s_tile, iadd(row_off, jj3)), inv_l_new), elt))],
+            Scope("loop"),
+            simd=True,
+          )
+        ],
+        [],
+      ),
+      If(
+        ops.land(cmp("ne", has_seen, ZERO), cmp("ne", o_scale, one_c)),
+        [
+          ForRange(
+            dd,
+            ZERO,
+            d_dim,
+            ONE,
+            [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), o_scale), elt))],
+            Scope("loop"),
+            simd=True,
+          )
+        ],
+        [],
+      ),
+    ]
+    dl.emit(ForRange(ii, ZERO, mi, ONE, row_body, Scope("loop")))
 
-    jl.parallel(mi, softmax_chunk, loc=s.loc, heavy=True)
-
-    # 3. O_tmp[mi, D] = P_tile[mi, nj] @ V_tile[nj, D]
-    jl.tmp(
+    # 3. Accumulate P_tile[mi, nj] @ V_tile[nj, D] directly into O[i0:i0+mi, 0:D]
+    #    (beta = 0 on first active tile, beta = 1 on subsequent tiles -> zero o_tmp buffer/copy!)
+    dl.tmp(
       RtCall(
-        "gemm",
-        (dbl, o_tmp, ZERO, s_tile, ZERO, nj, ZERO, v_buf, v_tile_off, v_ld, Const(v_tb, I), mi, d_dim, nj),
+        "gemm_acc",
+        (
+          dbl,
+          o_buf,
+          o_tile_off,
+          d_dim,
+          has_seen,
+          s_tile,
+          ZERO,
+          nj,
+          ZERO,
+          v_buf,
+          v_tile_off,
+          v_ld,
+          Const(v_tb, I),
+          mi,
+          d_dim,
+          nj,
+        ),
         I,
       ),
       "fblas_pv",
     )
+    dl.emit(Assign(has_seen, ONE))
 
-    # 4. Accumulate O_tmp into O[i0:i0+mi, 0:D]
-    def accum_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
-      ii = Var("fai", I)
-      o_row = Var("faorow", I)
-      t_row = Var("fatrow", I)
-      dd = Var("fadd", I)
-      row_body: list = [
-        Assign(o_row, imul(iadd(row_base_head, iadd(i0, ii)), d_dim)),
-        Assign(t_row, imul(ii, d_dim)),
+    if tile_false_e is None:
+      jl.block.extend(do_blk)
+    elif is_neg_inf_fill:
+      skip_guard = tile_false_e if v_is_fin is None else ops.land(cmp("ne", v_is_fin, ZERO), tile_false_e)
+      jl.emit(If(ops.lnot(skip_guard), do_blk, []))
+    else:
+      assert fill_e is not None
+      skip_v = Var("fskip", I)
+      rr = Var("fsr", I)
+      thresh = ops.prim("add", (fill_e, skip_eps), elt)
+      jl.emit(Assign(skip_v, ZERO))
+      cond_skip = ops.land(cmp("ne", has_seen, ZERO), tile_false_e)
+      if v_is_fin is not None:
+        cond_skip = ops.land(cmp("ne", v_is_fin, ZERO), cond_skip)
+      jl.emit(
         If(
-          cmp("eq", j0, ZERO),
+          cond_skip,
           [
+            Assign(skip_v, ONE),
             ForRange(
-              dd,
+              rr,
               ZERO,
-              d_dim,
-              ONE,
-              [Store(o_buf, iadd(o_row, dd), Load(o_tmp, iadd(t_row, dd)))],
-              Scope("loop"),
-              simd=True,
-            )
-          ],
-          [
-            ForRange(
-              dd,
-              ZERO,
-              d_dim,
+              mi,
               ONE,
               [
-                Store(
-                  o_buf,
-                  iadd(o_row, dd),
-                  ops.prim("add", (Load(o_buf, iadd(o_row, dd)), Load(o_tmp, iadd(t_row, dd))), elt),
+                If(
+                  ops.lnot(ops.land(cmp("gt", Load(l_loc, rr), zero_c), cmp("gt", Load(m_loc, rr), thresh))),
+                  [Assign(skip_v, ZERO)],
+                  [],
                 )
               ],
               Scope("loop"),
-              simd=True,
+            ),
+          ],
+          [],
+        )
+      )
+      jl.emit(If(cmp("eq", skip_v, ZERO), do_blk, []))
+
+    tl.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
+
+    if tile_false_e is not None and is_neg_inf_fill:
+      iiz = Var("ffiz", I)
+      ddz = Var("ffdz", I)
+      oz_row = Var("ffozr", I)
+      tl.emit(
+        If(
+          cmp("eq", has_seen, ZERO),
+          [
+            ForRange(
+              iiz,
+              ZERO,
+              mi,
+              ONE,
+              [
+                Store(m_loc, iiz, neg_inf_c),
+                Store(l_loc, iiz, zero_c),
+                Assign(oz_row, imul(iadd(row_base_head, iadd(i0, iiz)), d_dim)),
+                ForRange(
+                  ddz,
+                  ZERO,
+                  d_dim,
+                  ONE,
+                  [Store(o_buf, iadd(oz_row, ddz), zero_c)],
+                  Scope("loop"),
+                  simd=True,
+                ),
+              ],
+              Scope("loop"),
             )
           ],
-        ),
-      ]
-      inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+          [],
+        )
+      )
 
-    jl.parallel(mi, accum_chunk, loc=s.loc)
-    il.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
+    # 4. Finalize inline: O is already running-normalized for every row with l > 0;
+    #    apply 1/0 = inf -> 0*inf = NaN only for completely-masked rows (l == 0),
+    #    and emit optional m / l / lse outputs.
+    fi = Var("ffi", I)
+    r_flat = Var("ffrf", I)
+    fo_row = Var("fforow", I)
+    mv = Var("ffm", elt)
+    lv = Var("ffl", elt)
+    inv_l = Var("ffinvl", elt)
+    fdd = Var("ffdd", I)
+    f_body: list = [
+      Assign(r_flat, iadd(row_base_head, iadd(i0, fi))),
+      Assign(lv, Load(l_loc, fi)),
+      If(
+        cmp("eq", lv, zero_c),
+        [
+          Assign(fo_row, imul(r_flat, d_dim)),
+          Assign(inv_l, ops.prim("div", (one_c, lv), elt)),
+          ForRange(
+            fdd,
+            ZERO,
+            d_dim,
+            ONE,
+            [Store(o_buf, iadd(fo_row, fdd), ops.prim("mul", (Load(o_buf, iadd(fo_row, fdd)), inv_l), elt))],
+            Scope("loop"),
+            simd=True,
+          ),
+        ],
+        [],
+      ),
+    ]
+    if "m" in plan.out_bufs or "lse" in plan.out_bufs:
+      f_body.append(Assign(mv, Load(m_loc, fi)))
+    if "m" in plan.out_bufs:
+      f_body.append(Store(plan.out_bufs["m"], r_flat, mv))
+    if "l" in plan.out_bufs:
+      f_body.append(Store(plan.out_bufs["l"], r_flat, lv))
+    if "lse" in plan.out_bufs:
+      f_body.append(Store(plan.out_bufs["lse"], r_flat, ops.prim("add", (mv, ops.prim("log", (lv,), elt)), elt)))
+    tl.emit(ForRange(fi, ZERO, mi, ONE, f_body, Scope("loop")))
 
-    # 5. Finalize: O /= l_loc and optional m / l / lse outputs
-    def finalize_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
-      ii = Var("ffi", I)
-      r_flat = Var("ffrf", I)
-      o_row = Var("fforow", I)
-      mv = Var("ffm", elt)
-      lv = Var("ffl", elt)
-      inv_l = Var("ffinvl", elt)
-      dd = Var("ffdd", I)
-      f_body: list = [
-        Assign(r_flat, iadd(row_base_head, iadd(i0, ii))),
-        Assign(o_row, imul(r_flat, d_dim)),
-        Assign(lv, Load(l_loc, ii)),
-        Assign(inv_l, ops.prim("div", (one_c, lv), elt)),
-        ForRange(
-          dd,
-          ZERO,
-          d_dim,
-          ONE,
-          [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), inv_l), elt))],
-          Scope("loop"),
-          simd=True,
-        ),
-      ]
-      if "m" in plan.out_bufs or "lse" in plan.out_bufs:
-        f_body.append(Assign(mv, Load(m_loc, ii)))
-      if "m" in plan.out_bufs:
-        f_body.append(Store(plan.out_bufs["m"], r_flat, mv))
-      if "l" in plan.out_bufs:
-        f_body.append(Store(plan.out_bufs["l"], r_flat, lv))
-      if "lse" in plan.out_bufs:
-        f_body.append(Store(plan.out_bufs["lse"], r_flat, ops.prim("add", (mv, ops.prim("log", (lv,), elt)), elt)))
-      inner.emit(ForRange(ii, start, stop, ONE, f_body, Scope("loop")))
+    inner.emit(ForRange(t_idx, start, stop, ONE, t_blk, Scope("loop")))
 
-    il.parallel(mi, finalize_chunk, loc=s.loc)
-    hl.emit(ForRange(i0, ZERO, m_dim, bm_const, i_blk, Scope("loop")))
-
-  if nbatch == 0:
-    emit_head(wl)
-  else:
-    head_blk: list = []
-    emit_head(wl.sub(head_blk, owner))
-    wl.nest(b_dims, b_vars, head_blk, Scope("loop"), simd=False)
-
-  wl.emit(ir.Release(s_tile))
-  wl.emit(ir.Release(o_tmp))
-  wl.emit(ir.Release(m_loc))
-  wl.emit(ir.Release(l_loc))
+  wl.parallel(total_tiles, tile_chunk, loc=s.loc, heavy=True, single_thread_blas=True)
+  if v_fin_buf is not None:
+    wl.emit(ir.Release(v_fin_buf))
   cond: Expr = ops.land(cmp("gt", m_dim, ZERO), ops.land(cmp("gt", n_dim, ZERO), cmp("gt", d_dim, ZERO)))
   for bd in b_dims:
     cond = ops.land(cond, cmp("gt", bd, ZERO))
