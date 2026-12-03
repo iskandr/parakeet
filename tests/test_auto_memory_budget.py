@@ -164,11 +164,18 @@ def test_auto_mode_mru_fast_path_and_bounded_filter():
     with par.options(backend="c", memory_budget=1):
       _small_filter(x)
 
-  # Genuinely data-dependent unbounded allocation must be rejected in BOTH auto and explicit modes
-  idx_arr = np.array([20000], dtype=np.int64)
+  # Explicit numeric memory budgets strictly reject unknown dynamic allocations even when
+  # known static footprint fits, whereas default `memory_budget="auto"` runs dynamic-alloc
+  # workloads directly when known static footprint fits within live VRAM (skipping peak-cache
+  # memoization) and still rejects unknown dynamic allocs when static footprint exceeds budget.
+  idx_arr = np.array([32], dtype=np.int64)
+  with override_cuda_mem_info(lambda: (65536, 1048576)):
+    got_dyn = mb.run_with_vram_budget(_unbounded_arange, (idx_arr,), "c", auto_mode=True)
+    np.testing.assert_array_equal(got_dyn, np.arange(32, dtype=np.int64))
+  big_idx = np.full(16384, 32, dtype=np.int64)  # 128 KiB input > 51.2 KiB auto budget
   with override_cuda_mem_info(lambda: (65536, 1048576)):
     with pytest.raises(MemoryError, match="unknown allocation"):
-      mb.run_with_vram_budget(_unbounded_arange, (idx_arr,), "c", auto_mode=True)
+      mb.run_with_vram_budget(_unbounded_arange, (big_idx,), "c", auto_mode=True)
   with pytest.raises(MemoryError, match="unknown allocation"):
     with par.options(backend="c", memory_budget="1MiB"):
       _unbounded_arange(idx_arr)
@@ -501,13 +508,22 @@ def test_codex_pr282_round2_unbounded_alloc_and_resident_device_array():
     def _filt_cuda(x):
       return x[x > np.float32(0.0)]
 
-    # 1. Unbounded data-dependent allocation fails cold & retry
-    x_dyn = np.array([20000], dtype=np.int64)
+    # 1. Explicit numeric budget strictly rejects unknown dynamic allocations (cold & retry);
+    # default `memory_budget="auto"` executes dynamic-alloc kernels when known footprint fits
+    # (without poisoning _auto_peak_cache) and rejects them when known footprint exceeds budget.
+    x_dyn = np.array([32], dtype=np.int64)
+    with par.options(memory_budget="64KiB"):
+      with pytest.raises(MemoryError, match="unknown allocation"):
+        _gen(x_dyn)
+      with pytest.raises(MemoryError, match="unknown allocation"):
+        _gen(x_dyn)
+    big_dyn = np.full(16384, 32, dtype=np.int64)  # 128 KiB input > 51.2 KiB auto budget
     with override_cuda_mem_info(lambda: (65536, 1048576)), par.options(memory_budget="auto"):
+      np.testing.assert_array_equal(_gen(x_dyn), np.arange(32, dtype=np.int64))
       with pytest.raises(MemoryError, match="unknown allocation"):
-        _gen(x_dyn)
+        _gen(big_dyn)
       with pytest.raises(MemoryError, match="unknown allocation"):
-        _gen(x_dyn)
+        _gen(big_dyn)
 
     # Bounded CUDA boolean filter succeeds when within budget
     xf = np.linspace(-1.0, 1.0, 256, dtype=np.float32)

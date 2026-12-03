@@ -45,6 +45,23 @@ from parakeet.backends.cuda_rt import (
 from parakeet.backends.device import DeviceArray, NativeDeviceBuffer
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _restore_native_cuda_driver_after_mocks():
+  """Restore ``libcuda.so`` driver hooks after mock-driver tests so subsequent
+  real-GPU CUDA tests in the same pytest process never jump into GC'd mock
+  ``CFUNCTYPE`` callbacks."""
+  yield
+  if sys.platform != "win32":
+    try:
+      NativeCudaRuntime(init_driver=False).lib.pk_cu_init()
+    except Exception:  # noqa: BLE001
+      pass
+  from parakeet.backends.cuda import CudaDevice
+
+  CudaDevice._instance = None
+  par.api._backends.pop("cuda", None)
+
+
 class _MockCudaOverlapDriver:
   """Real-memory mock CUDA driver recording a global ``[(op, stream_id, arg), ...]`` trace."""
 

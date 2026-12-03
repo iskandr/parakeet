@@ -5384,16 +5384,9 @@ def run_with_vram_budget(
               np.copyto(original, converted, casting="unsafe")
           return res
   elif auto_mode:
-    if report.unknown_allocs:
-      raise _budget_error(
-        jfn.fn.__name__,
-        report,
-        budget,
-        f"cannot prove memory within live VRAM budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
-      )
     needed_bytes = report.additional_peak_bytes
     if needed_bytes <= budget:
-      if not call_kwargs:
+      if not call_kwargs and not report.unknown_allocs:
         _record_auto_peak(spec, args, needed_bytes)
       res = spec._run(leaves)
       for original, converted in fixups:
@@ -5406,13 +5399,20 @@ def run_with_vram_budget(
     if live2 is not None:
       budget, free_vram, total_vram = live2
       if needed_bytes <= budget:
-        if not call_kwargs:
+        if not call_kwargs and not report.unknown_allocs:
           _record_auto_peak(spec, args, needed_bytes)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
             np.copyto(original, converted, casting="unsafe")
         return res
+    if report.unknown_allocs:
+      raise _budget_error(
+        jfn.fn.__name__,
+        report,
+        budget,
+        f"cannot prove memory within live VRAM budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
+      )
   else:
     if report.unknown_allocs:
       raise _budget_error(

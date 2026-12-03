@@ -328,7 +328,11 @@ def test_registry_inspection_and_custom_matcher_extensibility():
 @pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX toolchain")
 def test_cuda_dense_layout_epilogue_recognition_and_vendor_libs_flag(monkeypatch):
   """dense_layout recognizes bias, relu, and gelu epilogues, rejects tanh, and honors config.vendor_libs."""
+  from parakeet.backends.cuda import CudaDevice
+
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  CudaDevice._instance = None
+  par.api._backends.pop("cuda", None)
 
   @par.jit(backend="cuda")
   def cu_bias(a, b, bias):
@@ -351,36 +355,40 @@ def test_cuda_dense_layout_epilogue_recognition_and_vendor_libs_flag(monkeypatch
   b = (rng.standard_normal((48, 32)) * 0.2).astype(np.float32)
   bias = (rng.standard_normal((32,)) * 0.1).astype(np.float32)
 
-  with par.options(backend="cuda", device_threshold=1, blas=True, vendor_libs=True, verify=True):
-    m_bias = cu_bias.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
-    assert m_bias.get("dense_gemm") is not None
-    assert m_bias.get("gemm_bias") is not None
-    assert m_bias.get("gemm_epilogue") == "none"
-    assert m_bias["vendor_decision"].library == "cublasLt"
+  try:
+    with par.options(backend="cuda", device_threshold=1, blas=True, vendor_libs=True, verify=True):
+      m_bias = cu_bias.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
+      assert m_bias.get("dense_gemm") is not None
+      assert m_bias.get("gemm_bias") is not None
+      assert m_bias.get("gemm_epilogue") == "none"
+      assert m_bias["vendor_decision"].library == "cublasLt"
 
-    m_relu = cu_bias_relu.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
-    assert m_relu.get("gemm_epilogue") == "relu"
-    assert m_relu["vendor_decision"].use_vendor is True
-    assert m_relu["vendor_decision"].op_name == "cublasLtMatmul_bias_relu"
-    np.testing.assert_allclose(
-      np.asarray(cu_bias_relu(a, b, bias)), np.maximum(a @ b + bias, 0.0), rtol=1e-4, atol=1e-4
-    )
+      m_relu = cu_bias_relu.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
+      assert m_relu.get("gemm_epilogue") == "relu"
+      assert m_relu["vendor_decision"].use_vendor is True
+      assert m_relu["vendor_decision"].op_name == "cublasLtMatmul_bias_relu"
+      np.testing.assert_allclose(
+        np.asarray(cu_bias_relu(a, b, bias)), np.maximum(a @ b + bias, 0.0), rtol=1e-4, atol=1e-4
+      )
 
-    m_gelu = cu_bias_gelu.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
-    assert m_gelu.get("gemm_epilogue") == "gelu"
-    assert m_gelu["vendor_decision"].use_vendor is True
-    assert m_gelu["vendor_decision"].op_name == "cublasLtMatmul_bias_gelu"
-    np.testing.assert_allclose(np.asarray(cu_bias_gelu(a, b, bias)), par.nn.gelu(a @ b + bias), rtol=1e-4, atol=1e-4)
+      m_gelu = cu_bias_gelu.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
+      assert m_gelu.get("gemm_epilogue") == "gelu"
+      assert m_gelu["vendor_decision"].use_vendor is True
+      assert m_gelu["vendor_decision"].op_name == "cublasLtMatmul_bias_gelu"
+      np.testing.assert_allclose(np.asarray(cu_bias_gelu(a, b, bias)), par.nn.gelu(a @ b + bias), rtol=1e-4, atol=1e-4)
 
-    m_tanh = cu_tanh.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
-    assert "dense_gemm" not in m_tanh
-    assert "gemm_epilogue" not in m_tanh
-    np.testing.assert_allclose(np.asarray(cu_tanh(a, b, bias)), np.tanh(a @ b + bias), rtol=1e-4, atol=1e-4)
+      m_tanh = cu_tanh.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
+      assert "dense_gemm" not in m_tanh
+      assert "gemm_epilogue" not in m_tanh
+      np.testing.assert_allclose(np.asarray(cu_tanh(a, b, bias)), np.tanh(a @ b + bias), rtol=1e-4, atol=1e-4)
 
-  with par.options(backend="cuda", device_threshold=1, blas=True, vendor_libs=False, verify=True):
-    m_off = cu_bias.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
-    assert "dense_gemm" not in m_off
-    np.testing.assert_allclose(np.asarray(cu_bias(a, b, bias)), a @ b + bias, rtol=1e-4, atol=1e-4)
+    with par.options(backend="cuda", device_threshold=1, blas=True, vendor_libs=False, verify=True):
+      m_off = cu_bias.specialize(a, b, bias).module.kernels[0].device.extra["tiled"]
+      assert "dense_gemm" not in m_off
+      np.testing.assert_allclose(np.asarray(cu_bias(a, b, bias)), a @ b + bias, rtol=1e-4, atol=1e-4)
+  finally:
+    CudaDevice._instance = None
+    par.api._backends.pop("cuda", None)
 
 
 # ---------------------------------------------------------------------------
