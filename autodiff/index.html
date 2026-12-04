@@ -1934,10 +1934,10 @@ and CPU/GPU tiling passes.</p>
 <h2 id="forward-mode-vs-reverse-mode">Forward mode vs. reverse mode<a class="headerlink" href="#forward-mode-vs-reverse-mode" title="Permanent link">&para;</a></h2>
 <p>For <code>f: Rⁿ → Rᵐ</code> with Jacobian <code>J</code> (<code>m × n</code>):</p>
 <ul>
-<li><strong>Reverse mode (<code>par.grad</code>, <code>par.vjp</code>, <code>par.jacrev</code>)</strong> computes <code>uᵀ · J</code> in
+<li><strong>Reverse mode (<a href="../api/#parakeet.grad"><code>par.grad</code></a>, <a href="../api/#parakeet.vjp"><code>par.vjp</code></a>, <a href="../api/#parakeet.jacrev"><code>par.jacrev</code></a>)</strong> computes <code>uᵀ · J</code> in
   cost proportional to <strong>outputs <code>m</code></strong>. Best when <code>n ≫ m</code> (scalar losses,
   training loops, inverse problems).</li>
-<li><strong>Forward mode (<code>par.jvp</code>, <code>par.linearize</code>, <code>par.jacfwd</code>)</strong> computes <code>J · v</code>
+<li><strong>Forward mode (<a href="../api/#parakeet.jvp"><code>par.jvp</code></a>, <a href="../api/#parakeet.linearize"><code>par.linearize</code></a>, <a href="../api/#parakeet.jacfwd"><code>par.jacfwd</code></a>)</strong> computes <code>J · v</code>
   in cost proportional to <strong>inputs <code>n</code></strong> with <strong><code>O(1)</code> extra memory</strong> and no
   backward tape — including through long loops and N-D wavefronts.</li>
 </ul>
@@ -1975,7 +1975,7 @@ and CPU/GPU tiling passes.</p>
 <tr>
 <td><code>par.vjp(f, *primals)</code></td>
 <td>Reverse</td>
-<td><code>(y, pullback)</code> for array, tuple, record, or <code>RaggedArray</code> outputs</td>
+<td><code>(y, pullback)</code> for array, tuple, record, or <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a> outputs</td>
 </tr>
 <tr>
 <td><code>par.jvp(f, primals, tangents)</code></td>
@@ -2057,10 +2057,10 @@ and CPU/GPU tiling passes.</p>
 <a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="n">hv</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">hvp</span><span class="p">(</span><span class="k">lambda</span> <span class="n">w_</span><span class="p">:</span> <span class="n">loss</span><span class="p">(</span><span class="n">w_</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">),</span> <span class="n">w</span><span class="p">,</span> <span class="n">vw</span><span class="p">)</span>
 </code></pre></div>
 <p>Differentiated inputs may be floats, float/complex arrays (Wirtinger
-derivatives), <code>RaggedArray</code>s, or arbitrarily nested tuples, <code>NamedTuple</code>s,
+derivatives), <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>s, or arbitrarily nested tuples, <code>NamedTuple</code>s,
 fixed-key dicts, <code>@dataclass</code>es, plain Python classes, and <code>par.nn.Module</code>
 trees (integer/boolean/string fields pass through as zero-tangent leaves).</p>
-<p>Calling <code>par.grad</code> inside <code>@par.jit</code> compiles forward pass, backward pass, and
+<p>Calling <a href="../api/#parakeet.grad"><code>par.grad</code></a> inside <code>@par.jit</code> compiles forward pass, backward pass, and
 optimizer updates into one native binary:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">train_steps</span><span class="p">(</span><span class="n">w</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">lr</span><span class="p">,</span> <span class="n">steps</span><span class="p">):</span>
@@ -2086,7 +2086,7 @@ optimizer updates into one native binary:</p>
 </tr>
 <tr>
 <td>Reductions &amp; scans</td>
-<td><code>sum</code>, <code>mean</code>, <code>var</code>, <code>std</code>, <code>max</code>, <code>min</code>, <code>prod</code> (zero-safe), <code>cumsum</code>, <code>par.reduce</code>, <code>par.fold</code>, <code>par.scan</code>, <code>segmented_logsumexp</code>, <code>nested_segmented_logsumexp</code></td>
+<td><code>sum</code>, <code>mean</code>, <code>var</code>, <code>std</code>, <code>max</code>, <code>min</code>, <code>prod</code> (zero-safe), <code>cumsum</code>, <a href="../api/#parakeet.reduce"><code>par.reduce</code></a>, <a href="../api/#parakeet.fold"><code>par.fold</code></a>, <a href="../api/#parakeet.scan"><code>par.scan</code></a>, <code>segmented_logsumexp</code>, <code>nested_segmented_logsumexp</code></td>
 </tr>
 <tr>
 <td>Linear algebra</td>
@@ -2094,11 +2094,11 @@ optimizer updates into one native binary:</p>
 </tr>
 <tr>
 <td>Views, gather &amp; scatter</td>
-<td>Slicing, <code>.T</code>, <code>reshape</code>, <code>transpose</code>, gather <code>x[idx]</code> (adjoint is <code>IndexScatter</code>), <code>par.scatter_add</code> (adjoint is gather), <code>sort</code>, <code>par.topk</code></td>
+<td>Slicing, <code>.T</code>, <code>reshape</code>, <code>transpose</code>, gather <code>x[idx]</code> (adjoint is <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>), <a href="../api/#parakeet.scatter_add"><code>par.scatter_add</code></a> (adjoint is gather), <code>sort</code>, <a href="../api/#parakeet.topk"><code>par.topk</code></a></td>
 </tr>
 <tr>
 <td>Wavefronts &amp; DP</td>
-<td><strong>Wavefront JVP:</strong> <code>par.jvp</code> linearizes the scalar body of <code>IndexWavefront</code> and carries tangents on the same parallel hyperplanes on CPU &amp; CUDA. <code>par.soft_align</code> provides <code>O(√M · N)</code> checkpointed reverse AD.</td>
+<td><strong>Wavefront JVP:</strong> <a href="../api/#parakeet.jvp"><code>par.jvp</code></a> linearizes the scalar body of <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a> and carries tangents on the same parallel hyperplanes on CPU &amp; CUDA. <a href="../api/#parakeet.soft_align"><code>par.soft_align</code></a> provides <code>O(√M · N)</code> checkpointed reverse AD.</td>
 </tr>
 <tr>
 <td>Loops &amp; branches</td>
@@ -2115,7 +2115,7 @@ before middle-end optimization runs:</p>
 <ul>
 <li><strong>Attention (<code>flash_monoid_bwd</code> &amp; attention HVP):</strong> saves <code>(Q, K, V, O, lse)</code>
   (<code>O(T · D)</code>), recomputing <code>P = exp(S − lse)</code> tile-by-tile across softmax,
-  softcap, ALiBi, sigmoid, RBF, and L1 attention (and composes with <code>par.hvp</code>).</li>
+  softcap, ALiBi, sigmoid, RBF, and L1 attention (and composes with <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>).</li>
 <li><strong>Cut Cross-Entropy (<code>cce_bwd</code>):</strong> saves <code>(H, W, targets, lse)</code>, avoiding the
   <code>M × V</code> logit tape.</li>
 <li><strong>LayerNorm / RMSNorm, GroupNorm &amp; softmax:</strong> collapse backward graphs into a
@@ -2130,15 +2130,15 @@ before middle-end optimization runs:</p>
 <div class="admonition note">
 <p class="admonition-title">In-progress Wave 6C target design (<code>#133</code> / <code>#253</code> — not yet default on <code>master</code>)</p>
 <p>Wave 6C moves autodiff from staged elaboration onto the 5-op value-level
-SSA IR (<code>parakeet/ssa/</code>) <strong>before</strong> unified <code>IndexTile</code> scheduling and late
+SSA IR (<code>parakeet/ssa/</code>) <strong>before</strong> unified <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling and late
 <code>bufferize</code>:</p>
 <ul>
-<li>A general rematerialization policy marks any oversized pure <code>SSAMap</code>
+<li>A general rematerialization policy marks any oversized pure <a href="../ir-reference/#parakeet.ssa.ir.SSAMap"><code>SSAMap</code></a>
   intermediate (whose element count exceeds its producers) rematerializable
   from compact summaries rather than relying on per-workload VJP matchers.</li>
 <li>One unified <code>IndexTile</code> scheduler tiles both forward and backward graphs.</li>
 <li>Late <code>bufferize</code> preserves copy-on-write safety whenever a saved AD primal
-  remains live past an in-place mutation (<code>SetItem</code> / <code>SetSlice</code>).</li>
+  remains live past an in-place mutation (<a href="../ir-reference/#parakeet.ssa.ir.SetItem"><code>SetItem</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SetSlice"><code>SetSlice</code></a>).</li>
 </ul>
 </div>
 <p>See <a href="../algebra/#algebraic-rematerialization">Algebraic rematerialization</a> and

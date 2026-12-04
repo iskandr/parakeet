@@ -1901,13 +1901,13 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tr>
 <td><strong>Repeated-block outlining</strong> (<code>outline.py</code>)</td>
 <td>≥2 structurally identical contiguous top-level slices (e.g. stacked Transformer blocks &amp; VJP slices)</td>
-<td>Extracts one shared sub-function invoked via <code>CallSub</code> ($O(1)$ IR &amp; compile time in depth)</td>
+<td>Extracts one shared sub-function invoked via <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> ($O(1)$ IR &amp; compile time in depth)</td>
 <td>No control-flow escapes (<code>Break</code>/<code>Continue</code>), no external <code>Incref</code>/<code>Release</code>, transitive alias closure on escaping buffers, no nested-only var escaping slice</td>
 </tr>
 <tr>
 <td><strong>Loop lift</strong> (<code>loop_lift.py</code>)</td>
 <td>Canonical <code>for</code> loops computing elementwise writes, reductions, or <code>out[idx[i]] += v</code> scatters</td>
-<td>Lifts to <code>IndexMap</code>, <code>IndexReduce</code>, or <code>IndexScatter</code></td>
+<td>Lifts to <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>, <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>, or <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a></td>
 <td>Proves loop-independent bounds, pure RHS, no cross-iteration aliasing on output buffer</td>
 </tr>
 <tr>
@@ -1919,7 +1919,7 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tr>
 <td><strong>Pointwise recurrence interchange</strong> (<code>recurrence.py</code>)</td>
 <td>Time <code>for</code> loop repeatedly mapping over a 1D domain where each lane reads only its own index</td>
-<td>Moves time loop inside one parallel <code>IndexMap</code> (state stays in lane registers)</td>
+<td>Moves time loop inside one parallel <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> (state stays in lane registers)</td>
 <td>Rejects neighbor reads, unproved shape changes, and aliasing writes</td>
 </tr>
 </tbody>
@@ -1951,7 +1951,7 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tr>
 <td><strong>Terminal scan elimination</strong> (<code>algebraic_rewrites.py</code>)</td>
 <td><code>s = scan(⊕, x)</code> whose only live use is <code>s[-1]</code> (<code>n - 1</code>)</td>
-<td>Replaces <code>IndexScan</code> + $O(N)$ buffer with single-pass <code>IndexReduce</code></td>
+<td>Replaces <a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a> + $O(N)$ buffer with single-pass <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a></td>
 <td><code>s</code> freshly allocated and dead everywhere else; preserves <code>IndexError</code> on empty input when <code>init is None</code></td>
 </tr>
 <tr>
@@ -1994,7 +1994,7 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tbody>
 <tr>
 <td><strong>Map distribution &amp; private workspace</strong> (<code>map_distribution.py</code>)</td>
-<td>Independent <code>IndexMap</code> allocating lane-private scratch arrays</td>
+<td>Independent <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> allocating lane-private scratch arrays</td>
 <td>Distributes rectangular scratch into outer maps or interleaves bounded GPU workspace tiles</td>
 <td>Lane-invariant allocation size; preserves zero-trip checks; commits only when fusion eliminates or bounds intermediates</td>
 </tr>
@@ -2013,7 +2013,7 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tr>
 <td><strong>Sibling fusion</strong> (<code>fusion.py</code>)</td>
 <td>Adjacent maps, reductions, or scatters over the same domain/index; two-pass <code>max</code> + <code>sum(exp(x - m))</code></td>
-<td>Multi-output <code>IndexMap</code>, multi-fold <code>IndexReduce</code>, multi-channel <code>IndexScatter</code>, online <code>(m, s)</code> fold; CUDA disjoint-union batching</td>
+<td>Multi-output <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>, multi-fold <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>, multi-channel <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>, online <code>(m, s)</code> fold; CUDA disjoint-union batching</td>
 <td>Proven equal symbolic extents (<code>IndexFacts</code>), no intervening mutation of shared inputs, pure bodies</td>
 </tr>
 </tbody>
@@ -2033,7 +2033,7 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tr>
 <td><strong>Monoidal tiling</strong> (<code>monoid_tile.py</code>)</td>
 <td>Row-normalized contractions (<code>softmax(Q @ Kᵀ) @ V</code>, <code>logsumexp(H @ W)</code>, Gaussian RBF, causal/window masks)</td>
-<td>Single-pass <code>IndexTile</code> with <code>MonoidalTilePlan</code> (<code>flash_monoid</code>, <code>monoid_lse</code>, CPU BLAS-tiled <code>monoid_lse</code>) + <code>TileInterval</code> mask pruning</td>
+<td>Single-pass <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> with <a href="../ir-reference/#parakeet.syntax.ir.MonoidalTilePlan"><code>MonoidalTilePlan</code></a> (<code>flash_monoid</code>, <code>monoid_lse</code>, CPU BLAS-tiled <code>monoid_lse</code>) + <code>TileInterval</code> mask pruning</td>
 <td>Verified associative rescaled monoid <code>(m, l, o)</code>, no intermediate reuse outside consumer, pure mask predicate</td>
 </tr>
 <tr>
@@ -2045,26 +2045,26 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 <tr>
 <td><strong>Chunkwise scan</strong> (<code>tile_scan.py</code>)</td>
 <td>Affine (<code>s = a*s + b</code>) or bilinear matrix-state <code>for t:</code> loops</td>
-<td>Division-free <code>C = 64</code> chunkwise GEMMs + parallel inter-chunk <code>IndexScan</code></td>
+<td>Division-free <code>C = 64</code> chunkwise GEMMs + parallel inter-chunk <a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a></td>
 <td>Exact affine/bilinear form verified on loop body; zero-safe decay products (no division by <code>cumprod(a)</code>)</td>
 </tr>
 <tr>
 <td><strong>Pairwise fold tiling</strong> (<code>pairwise_fold.py</code>)</td>
-<td><code>IndexMap</code> wrapping ordered <code>IndexReduce</code> (<code>argmin</code>, <code>par.fold</code>, <code>topk_fold</code>) over pairwise scores</td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> wrapping ordered <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> (<code>argmin</code>, <a href="../api/#parakeet.fold"><code>par.fold</code></a>, <code>topk_fold</code>) over pairwise scores</td>
 <td>Blocked L1/SRAM score tiles merged strictly left-to-right</td>
 <td>Preserves exact left-to-right tie-breaking and NaN semantics</td>
 </tr>
 <tr>
 <td><strong>Projected / interchanged / shared-factor / general tiling</strong> (<code>tiling.py</code>, <code>shared_factors.py</code>)</td>
 <td>Rank <code>≥ 2</code> map wrapping reduction (<code>@</code>, <code>einsum</code>, tropical); strided CPU <code>sum(axis=0)</code>; sibling contractions sharing a factor</td>
-<td><code>IndexTile</code> + <code>TileStage</code> (CPU L1/L2 + <code>2×4</code> register tiles, CPU BLAS, CUDA <code>cublasLt</code> / TF32 WMMA, Metal <code>simdgroup_matrix</code>)</td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> + <a href="../ir-reference/#parakeet.syntax.ir.TileStage"><code>TileStage</code></a> (CPU L1/L2 + <code>2×4</code> register tiles, CPU BLAS, CUDA <code>cublasLt</code> / TF32 WMMA, Metal <code>simdgroup_matrix</code>)</td>
 <td>Associative combiner, no unhoistable checks or indirect gathers breaking tile bounds, disjoint output buffers</td>
 </tr>
 </tbody>
 </table>
 <hr />
 <h2 id="operator-differentiation-rules">Operator differentiation rules<a class="headerlink" href="#operator-differentiation-rules" title="Permanent link">&para;</a></h2>
-<p><code>par.grad</code> / <code>par.jvp</code> emit adjoints directly as <code>Index*</code> operators:</p>
+<p><a href="../api/#parakeet.grad"><code>par.grad</code></a> / <a href="../api/#parakeet.jvp"><code>par.jvp</code></a> emit adjoints directly as <code>Index*</code> operators:</p>
 <table>
 <thead>
 <tr>
@@ -2091,14 +2091,14 @@ fired on any function with <code>par.show_rewrite(fn, *args).summary()</code>.</
 </tr>
 <tr>
 <td>Gather <code>X[idx]</code> ↔ <code>par.scatter_add(n, idx, v)</code></td>
-<td>Exact linear transpose (<code>IndexScatter</code> ↔ <code>IndexMap</code> gather)</td>
+<td>Exact linear transpose (<a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a> ↔ <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> gather)</td>
 </tr>
 <tr>
 <td>Attention / Cut Cross-Entropy / LayerNorm</td>
 <td>Algebraic rematerialization (<code>flash_monoid_bwd</code>, <code>cce_bwd</code>) saving only <code>O(T · D)</code> statistics</td>
 </tr>
 <tr>
-<td><code>IndexWavefront</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a></td>
 <td>Forward-mode JVP linearized onto the same parallel hyperplanes (<code>wavefront_ad.py</code>)</td>
 </tr>
 </tbody>

@@ -2348,49 +2348,49 @@ ordinary Python (compiling callable arguments on demand).</p>
 <td>Transform slices or index grids in parallel</td>
 <td><a href="#map"><code>par.map</code></a>, <a href="#imap"><code>par.imap</code></a>, <a href="#parfor"><code>par.parfor</code></a></td>
 <td><a href="../primitives/#map"><code>Map</code></a></td>
-<td><code>IndexMap</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a></td>
 </tr>
 <tr>
 <td>Pairwise or N-ary Cartesian products</td>
 <td><a href="#allpairs"><code>par.allpairs</code></a>, <a href="#outer_map"><code>par.outer_map</code></a></td>
 <td><a href="../primitives/#map"><code>Map</code></a></td>
-<td><code>IndexMap</code> (tiles with <code>IndexReduce</code>)</td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> (tiles with <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>)</td>
 </tr>
 <tr>
-<td>Associative reductions &amp; multi-field folds (<code>mean</code>, <code>var</code>, <code>softmax</code> as <code>Fold</code> payloads)</td>
-<td><a href="#reduce"><code>par.reduce</code></a>, <a href="#ireduce"><code>par.ireduce</code></a>, <a href="#fold"><code>par.fold</code></a>, <code>par.topk</code>, <code>par.topk_fold</code></td>
+<td>Associative reductions &amp; multi-field folds (<code>mean</code>, <code>var</code>, <code>softmax</code> as <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> payloads)</td>
+<td><a href="#reduce"><code>par.reduce</code></a>, <a href="#ireduce"><code>par.ireduce</code></a>, <a href="#fold"><code>par.fold</code></a>, <a href="../api/#parakeet.topk"><code>par.topk</code></a>, <a href="../api/#parakeet.topk_fold"><code>par.topk_fold</code></a></td>
 <td><a href="../primitives/#reduce-and-fold"><code>Reduce(fold)</code></a></td>
-<td><code>IndexReduce</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a></td>
 </tr>
 <tr>
 <td>Prefix scans &amp; 1D recurrences (1D <code>Scan</code> specialization)</td>
 <td><a href="#scan"><code>par.scan</code></a></td>
 <td><a href="../primitives/#scan"><code>Recur(offsets=((-1,),))</code></a></td>
-<td><code>IndexScan</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a></td>
 </tr>
 <tr>
 <td>General N-D causal stencils &amp; DP (N-D <code>Wavefront</code> specialization)</td>
 <td><a href="#wavefront"><code>par.wavefront</code></a>, <a href="#batched_wavefront"><code>par.batched_wavefront</code></a>, <a href="#soft_align"><code>par.soft_align</code></a></td>
 <td><a href="../primitives/#wavefront"><code>Recur(offsets, step)</code></a></td>
-<td><code>IndexWavefront</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a></td>
 </tr>
 <tr>
 <td>Boolean compaction &amp; guarded reduction (<code>Filter</code>: <code>K ∈ {0, 1}</code>)</td>
 <td><a href="#filter"><code>par.filter</code></a>, <a href="#filter_reduce"><code>par.filter_reduce</code></a></td>
 <td><a href="../primitives/#filter-and-expand"><code>Expand(is_filter=True)</code></a></td>
-<td><code>IndexFilter</code> / <code>IndexReduce(where=)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a> / <code>IndexReduce(where=)</code></td>
 </tr>
 <tr>
 <td>1-to-K ragged expansion &amp; segmented ops</td>
 <td><a href="#flatmap"><code>par.flatmap</code></a>, <a href="#filter_pairs"><code>par.filter_pairs</code></a>, <a href="#segmented-and-ragged-operators">segmented ops</a></td>
 <td><a href="../primitives/#expand"><code>Expand</code></a> (+ <code>Map</code>/<code>Reduce</code>)</td>
-<td><code>IndexExpand</code> (+ <code>IndexMap</code>/<code>IndexReduce</code>)</td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a> (+ <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>/<a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>)</td>
 </tr>
 <tr>
 <td>Histograms &amp; indexed accumulation (<code>assign</code> as <code>ordered=True</code> payload)</td>
-<td><a href="#scatter_add"><code>par.scatter_add</code></a>, <a href="#scatter_reduce"><code>par.scatter_reduce</code></a>, <code>par.segmented_histogram2d</code></td>
+<td><a href="#scatter_add"><code>par.scatter_add</code></a>, <a href="#scatter_reduce"><code>par.scatter_reduce</code></a>, <a href="../api/#parakeet.segmented_histogram2d"><code>par.segmented_histogram2d</code></a></td>
 <td><a href="../primitives/#scatter"><code>Scatter(fold)</code></a></td>
-<td><code>IndexScatter</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a></td>
 </tr>
 </tbody>
 </table>
@@ -2411,14 +2411,14 @@ Indices unpack automatically when <code>f</code> accepts <code>len(shape)</code>
 <h3 id="allpairs"><code>par.allpairs(f, x, y, axis=0)</code> &amp; <code>par.outer_map(f, *args)</code><a class="headerlink" href="#allpairs" title="Permanent link">&para;</a></h3>
 <p><a id="outer_map"></a></p>
 <p>Evaluate <code>f(x[i], y[j])</code> over all pairs <code>(i, j)</code> (or N-ary Cartesian products
-with <code>par.outer_map</code>). Composes with <code>par.fold</code> or <code>np.argmin</code> into a tiled
+with <a href="../api/#parakeet.outer_map"><code>par.outer_map</code></a>). Composes with <a href="../api/#parakeet.fold"><code>par.fold</code></a> or <code>np.argmin</code> into a tiled
 kernel that never allocates the <code>N × M</code> score matrix:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">par</span><span class="o">.</span><span class="n">allpairs</span><span class="p">(</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">((</span><span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">**</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">(</span><span class="mi">2</span><span class="p">)),</span> <span class="n">X</span><span class="p">,</span> <span class="n">C</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="parfor"><code>par.parfor(f, shape)</code><a class="headerlink" href="#parfor" title="Permanent link">&para;</a></h3>
 <p>Run <code>f(i, ...)</code> in parallel over <code>shape</code> for side effects on disjoint slices
 (or with per-lane <code>par.fixed_list(capacity, dtype)</code> stack scratch). For pure
-outputs, prefer NumPy expressions, comprehensions, <code>par.map</code>, or <code>par.imap</code>.</p>
+outputs, prefer NumPy expressions, comprehensions, <a href="../api/#parakeet.map"><code>par.map</code></a>, or <a href="../api/#parakeet.imap"><code>par.imap</code></a>.</p>
 <hr />
 <h2 id="reductions-structured-folds">Reductions &amp; structured folds<a class="headerlink" href="#reductions-structured-folds" title="Permanent link">&para;</a></h2>
 <h3 id="reduce"><code>par.reduce(f, *args, init=None, axis=None, map=None)</code><a class="headerlink" href="#reduce" title="Permanent link">&para;</a></h3>
@@ -2427,7 +2427,7 @@ outputs, prefer NumPy expressions, comprehensions, <code>par.map</code>, or <cod
 <p>Parakeet's <a href="../algebra/#algebraic-property-inference">algebraic property inference</a>
 analyzes arbitrary user combiners — not just built-in ufuncs — so associative
 combiners like <code>np.add</code>, <code>np.maximum</code>, <code>np.logaddexp</code>, custom log-sum-exp
-lambdas, and associative <code>@dataclass</code> or <code>MaskedArray</code> combiners automatically
+lambdas, and associative <code>@dataclass</code> or <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a> combiners automatically
 run in parallel. Non-associative combiners execute sequentially left-to-right.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">par</span><span class="o">.</span><span class="n">reduce</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">,</span> <span class="n">logits</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">par</span><span class="o">.</span><span class="n">reduce</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">add</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="nb">map</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">multiply</span><span class="p">)</span>  <span class="c1"># fused dot product</span>
@@ -2436,8 +2436,8 @@ run in parallel. Non-associative combiners execute sequentially left-to-right.</
 <h3 id="ireduce"><code>par.ireduce(f, shape, init=None, combine=np.add)</code><a class="headerlink" href="#ireduce" title="Permanent link">&para;</a></h3>
 <p>Reduce <code>f(i, ...)</code> directly over coordinate grid <code>shape</code> without allocating an
 intermediate array (great for custom semirings like tropical min-plus). During
-staged elaboration, <code>par.ireduce</code>, <code>np.sum</code>, and lifted reduction loops all
-converge directly onto <code>Reduce(fold)</code> (<code>SSAReduce</code> / <code>IndexReduce</code>):</p>
+staged elaboration, <a href="../api/#parakeet.ireduce"><code>par.ireduce</code></a>, <code>np.sum</code>, and lifted reduction loops all
+converge directly onto <code>Reduce(fold)</code> (<a href="../ir-reference/#parakeet.ssa.ir.SSAReduce"><code>SSAReduce</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">par</span><span class="o">.</span><span class="n">ireduce</span><span class="p">(</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">a</span><span class="p">[</span><span class="n">i</span><span class="p">,</span> <span class="n">r</span><span class="p">]</span> <span class="o">+</span> <span class="n">b</span><span class="p">[</span><span class="n">r</span><span class="p">,</span> <span class="n">j</span><span class="p">],</span> <span class="n">k</span><span class="p">,</span> <span class="n">combine</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">minimum</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="fold"><code>par.fold(lift, merge, x, init=None, *, axis=None, indexed=False, emit=None)</code><a class="headerlink" href="#fold" title="Permanent link">&para;</a></h3>
@@ -2463,8 +2463,8 @@ converge directly onto <code>Reduce(fold)</code> (<code>SSAReduce</code> / <code
 <h3 id="scan"><code>par.scan(f, *args, init=None, axis=0, map=None, emit=None)</code><a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
 <p>Running prefix fold along <code>axis</code> (generalizing <code>np.cumsum</code>/<code>np.cumprod</code>).
 Combiners proven associative by property inference (including custom functions
-and structured states) compile to a 3-stage parallel prefix scan (<code>SSARecur</code> →
-<code>IndexScan</code>), while affine/bilinear recurrences trigger
+and structured states) compile to a 3-stage parallel prefix scan (<a href="../ir-reference/#parakeet.ssa.ir.SSARecur"><code>SSARecur</code></a> →
+<a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a>), while affine/bilinear recurrences trigger
 <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">add</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="nb">map</span><span class="o">=</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="k">lambda</span> <span class="n">acc</span><span class="p">,</span> <span class="n">v</span><span class="p">:</span> <span class="mf">0.9</span> <span class="o">*</span> <span class="n">acc</span> <span class="o">+</span> <span class="mf">0.1</span> <span class="o">*</span> <span class="n">v</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
@@ -2482,15 +2482,15 @@ and structured states) compile to a 3-stage parallel prefix scan (<code>SSARecur
 <li><strong><code>par.flatmap(count_fn, emit_fn, *xs)</code>:</strong> two-pass lock-free 1-to-K ragged
   expansion returning <code>RaggedArray(values, offsets)</code>.</li>
 <li><strong><code>par.filter_pairs(pred, x, y, value_fn=None)</code>:</strong> compact matching pairs
-  <code>(i, j)</code> into a <code>RaggedArray</code> without allocating an <code>N × M</code> mask.</li>
+  <code>(i, j)</code> into a <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a> without allocating an <code>N × M</code> mask.</li>
 </ul>
 <h3 id="segmented-and-ragged-operators">Segmented &amp; ragged operators<a class="headerlink" href="#segmented-and-ragged-operators" title="Permanent link">&para;</a></h3>
 <p>For <code>RaggedArray(values, offsets)</code> inputs:</p>
 <ul>
-<li><code>par.segmented_map</code>, <code>par.segmented_reduce</code>, <code>par.segmented_scan</code>,
-  <code>par.segmented_softmax</code>, <code>par.segmented_parfor</code>, <code>par.segmented_histogram2d</code>,
-  <code>par.grouped_matmul</code> (variable-height ragged GEMM against shared or per-group
-  weights), <code>par.varlen_flash_attention</code>.</li>
+<li><a href="../api/#parakeet.segmented_map"><code>par.segmented_map</code></a>, <a href="../api/#parakeet.segmented_reduce"><code>par.segmented_reduce</code></a>, <a href="../api/#parakeet.segmented_scan"><code>par.segmented_scan</code></a>,
+  <a href="../api/#parakeet.segmented_softmax"><code>par.segmented_softmax</code></a>, <a href="../api/#parakeet.segmented_parfor"><code>par.segmented_parfor</code></a>, <a href="../api/#parakeet.segmented_histogram2d"><code>par.segmented_histogram2d</code></a>,
+  <a href="../api/#parakeet.grouped_matmul"><code>par.grouped_matmul</code></a> (variable-height ragged GEMM against shared or per-group
+  weights), <a href="../api/#parakeet.varlen_flash_attention"><code>par.varlen_flash_attention</code></a>.</li>
 <li><strong><code>par.segmented_logsumexp(r, beta=1.0, return_weights=False)</code></strong> and
   <strong><code>par.segmented_log_softmax(r)</code></strong> compute numerically stable temperature-scaled
   segmented log-reductions (supporting negative-infinity masking and exact AD).</li>
@@ -2503,13 +2503,13 @@ and structured states) compile to a 3-stage parallel prefix scan (<code>SSARecur
 <p>Accumulate <code>vals[i]</code> into output bin <code>idx[i]</code> of length <code>n</code> (or pass a keyed
 generator <code>((k, v) for ...)</code>). Compiles to thread-privatized histograms on CPU,
 parallel atomics on CUDA, sibling fusion for shared <code>idx</code>, and an exact gather
-adjoint under <code>par.grad</code>. Also triggered by <code>np.bincount</code>, <code>np.add.at</code>, and
+adjoint under <a href="../api/#parakeet.grad"><code>par.grad</code></a>. Also triggered by <code>np.bincount</code>, <code>np.add.at</code>, and
 canonical <code>out[idx[i]] += v</code> loops.</p>
 <h3 id="scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op="add", where=None)</code><a class="headerlink" href="#scatter_reduce" title="Permanent link">&para;</a></h3>
 <p>Associative scatter-reduce supporting <code>op</code> in <code>"add"</code>/<code>"sum"</code>, <code>"mul"</code>/<code>"prod"</code>,
 <code>"min"</code>, or <code>"max"</code> (or the matching NumPy ufunc) with optional <code>where</code> mask.
 Multiple calls sharing <code>(idx, where)</code> fuse into a single multi-channel
-<code>Scatter</code> / <code>IndexScatter</code>.</p>
+<code>Scatter</code> / <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">group_max</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"max"</span><span class="p">,</span> <span class="n">where</span><span class="o">=</span><span class="n">valid</span><span class="p">)</span>
 </code></pre></div>
 <hr />
@@ -2547,7 +2547,7 @@ hyperplanes in rolling memory (never allocating the full grid):</p>
   GPU lanes using a shared ring buffer.</li>
 <li><strong><code>par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)</code>:</strong>
   differentiable log-semiring soft alignment with <code>O(N)</code> forward memory and an
-  <code>O(√M · N)</code> checkpointed VJP under <code>par.grad</code>.</li>
+  <code>O(√M · N)</code> checkpointed VJP under <a href="../api/#parakeet.grad"><code>par.grad</code></a>.</li>
 </ul>
 <hr />
 <h2 id="specialized-data-scratch-helpers">Scratch &amp; byte-parsing helpers<a class="headerlink" href="#specialized-data-scratch-helpers" title="Permanent link">&para;</a></h2>
@@ -2564,18 +2564,18 @@ hyperplanes in rolling memory (never allocating the full grid):</p>
 <td>Stack-allocated, zero-<code>malloc</code> per-lane scratch list for CPU, CUDA, and Metal parallel bodies</td>
 </tr>
 <tr>
-<td><code>par.split_bytes</code>, <code>par.parse_int64</code>, <code>par.parse_float32</code>, <code>par.parse_float64</code></td>
+<td><a href="../api/#parakeet.split_bytes"><code>par.split_bytes</code></a>, <a href="../api/#parakeet.parse_int64"><code>par.parse_int64</code></a>, <a href="../api/#parakeet.parse_float32"><code>par.parse_float32</code></a>, <a href="../api/#parakeet.parse_float64"><code>par.parse_float64</code></a></td>
 <td>Zero-<code>PyObject</code> delimiter splitting into <code>RaggedArray[uint8]</code> and compiled ASCII numeric parsing</td>
 </tr>
 <tr>
-<td><code>par.partition_by_size</code>, <code>par.ragged_partition</code>, <code>par.morton_order</code>, <code>par.block_sparse_attention</code></td>
+<td><a href="../api/#parakeet.partition_by_size"><code>par.partition_by_size</code></a>, <a href="../api/#parakeet.ragged_partition"><code>par.ragged_partition</code></a>, <a href="../api/#parakeet.morton_order"><code>par.morton_order</code></a>, <a href="../api/#parakeet.block_sparse_attention"><code>par.block_sparse_attention</code></a></td>
 <td>Adaptive ragged dispatch and spatial blocking helpers</td>
 </tr>
 </tbody>
 </table>
 <hr />
-<p><strong>Next:</strong> <a href="../autodiff/">Automatic differentiation</a> shows how <code>par.grad</code>,
-<code>par.jvp</code>, <code>par.vjp</code>, and <code>par.hvp</code> differentiate through all of these
+<p><strong>Next:</strong> <a href="../autodiff/">Automatic differentiation</a> shows how <a href="../api/#parakeet.grad"><code>par.grad</code></a>,
+<a href="../api/#parakeet.jvp"><code>par.jvp</code></a>, <a href="../api/#parakeet.vjp"><code>par.vjp</code></a>, and <a href="../api/#parakeet.hvp"><code>par.hvp</code></a> differentiate through all of these
 operators — or jump to <a href="../primitives/">Five-op SSA IR &amp; tiling</a> to see the 5-op
 SSA core and bufferized <code>Index*</code> primitives directly.</p>
 

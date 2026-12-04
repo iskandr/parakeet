@@ -2140,7 +2140,7 @@ so you can compare how each idiom compiles through the same algebraic pipeline:<
 </tr>
 <tr>
 <td><code>*_par</code></td>
-<td>Explicit Parakeet operators (<code>par.map</code>, <code>par.allpairs</code>, <code>par.fold</code>, <code>par.imap</code>, <code>par.ireduce</code>, <code>par.scatter_add</code>, <code>par.scan</code>)</td>
+<td>Explicit Parakeet operators (<a href="../api/#parakeet.map"><code>par.map</code></a>, <a href="../api/#parakeet.allpairs"><code>par.allpairs</code></a>, <a href="../api/#parakeet.fold"><code>par.fold</code></a>, <a href="../api/#parakeet.imap"><code>par.imap</code></a>, <a href="../api/#parakeet.ireduce"><code>par.ireduce</code></a>, <a href="../api/#parakeet.scatter_add"><code>par.scatter_add</code></a>, <a href="../api/#parakeet.scan"><code>par.scan</code></a>)</td>
 </tr>
 <tr>
 <td><code>*_helpers</code></td>
@@ -2430,7 +2430,7 @@ and lower to <code>O(N)</code> fused multi-channel <a href="../primitives/#scatt
 <h2 id="3-custom-semirings-tropical-min-plus-product">3. Custom semirings (tropical min-plus product)<a class="headerlink" href="#3-custom-semirings-tropical-min-plus-product" title="Permanent link">&para;</a></h2>
 <p>Tropical matrix multiplication replaces <code>(*, +)</code> with <code>(+, min)</code>:
 <code>C[i, j] = min_r (A[i, r] + B[r, j])</code>. Writing the index space with
-<code>par.imap</code> + <code>par.ireduce(..., combine=np.minimum)</code> avoids an <code>m × n × k</code>
+<a href="../api/#parakeet.imap"><code>par.imap</code></a> + <code>par.ireduce(..., combine=np.minimum)</code> avoids an <code>m × n × k</code>
 broadcast tensor and triggers cache/register tiling and GVE contraction
 planning:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="5:4"><input checked="checked" id="__tabbed_5_1" name="__tabbed_5" type="radio" /><input id="__tabbed_5_2" name="__tabbed_5" type="radio" /><input id="__tabbed_5_3" name="__tabbed_5" type="radio" /><input id="__tabbed_5_4" name="__tabbed_5" type="radio" /><div class="tabbed-labels"><label for="__tabbed_5_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_5_2">Comprehension (<code>_comp</code>)</label><label for="__tabbed_5_3">Loop (<code>_loop</code>)</label><label for="__tabbed_5_4">Operators (<code>_par</code>)</label></div>
@@ -2548,7 +2548,7 @@ that lower directly to CPU register tiles, Metal <code>simdgroup_matrix</code>, 
 matrices), <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-interval mask pruning</a>
 (upper triangle never loaded), and
 <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a> under
-<code>par.grad</code>, <code>par.jvp</code>, and <code>par.hvp</code>:</p>
+<a href="../api/#parakeet.grad"><code>par.grad</code></a>, <a href="../api/#parakeet.jvp"><code>par.jvp</code></a>, and <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="7:5"><input checked="checked" id="__tabbed_7_1" name="__tabbed_7" type="radio" /><input id="__tabbed_7_2" name="__tabbed_7" type="radio" /><input id="__tabbed_7_3" name="__tabbed_7" type="radio" /><input id="__tabbed_7_4" name="__tabbed_7" type="radio" /><input id="__tabbed_7_5" name="__tabbed_7" type="radio" /><div class="tabbed-labels"><label for="__tabbed_7_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_7_2">Helpers (<code>_helpers</code>)</label><label for="__tabbed_7_3">Comprehension (<code>_comp</code>)</label><label for="__tabbed_7_4">Loop (<code>_loop</code>)</label><label for="__tabbed_7_5">Operators (<code>_par</code>)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -2629,7 +2629,7 @@ matrices), <a href="../algebra/#affine-tile-interval-mask-pruning">affine tile-i
 <h3 id="linear-cross-entropy-cut-cross-entropy">Linear cross-entropy (Cut Cross-Entropy)<a class="headerlink" href="#linear-cross-entropy-cut-cross-entropy" title="Permanent link">&para;</a></h3>
 <p>Tiles <code>h @ w</code> and <code>logsumexp</code> over vocabulary <code>V</code> without allocating an
 <code>M × V</code> logit matrix (forward and backward), including CPU BLAS-tiled
-<code>monoid_lse</code> and <code>par.map</code> row forms:</p>
+<code>monoid_lse</code> and <a href="../api/#parakeet.map"><code>par.map</code></a> row forms:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="8:5"><input checked="checked" id="__tabbed_8_1" name="__tabbed_8" type="radio" /><input id="__tabbed_8_2" name="__tabbed_8" type="radio" /><input id="__tabbed_8_3" name="__tabbed_8" type="radio" /><input id="__tabbed_8_4" name="__tabbed_8" type="radio" /><input id="__tabbed_8_5" name="__tabbed_8" type="radio" /><div class="tabbed-labels"><label for="__tabbed_8_1">NumPy (<code>_numpy</code>)</label><label for="__tabbed_8_2">Helpers (<code>_helpers</code>)</label><label for="__tabbed_8_3">Comprehension (<code>_comp</code>)</label><label for="__tabbed_8_4">Loop (<code>_loop</code>)</label><label for="__tabbed_8_5">Operators (<code>_par</code>)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -2796,7 +2796,7 @@ tile so all <code>G</code> query heads share one SRAM load of <code>k</code> and
 <tbody>
 <tr>
 <td><strong>nanoGPT (<code>par.nn</code>, functional &amp; PyTorch)</strong></td>
-<td>Char-level transformer with <code>CallSub</code> repeated-block outlining, FlashAttention, and fused Adam</td>
+<td>Char-level transformer with <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> repeated-block outlining, FlashAttention, and fused Adam</td>
 <td><a href="nanogpt/">Walkthrough</a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/nanogpt.py"><code>examples/nanogpt.py</code></a> · <a href="https://github.com/iskandr/parakeet/blob/master/examples/nanogpt_functional.py"><code>examples/nanogpt_functional.py</code></a></td>
 </tr>
 <tr>
@@ -2811,12 +2811,12 @@ tile so all <code>G</code> query heads share one SRAM load of <code>k</code> and
 </tr>
 <tr>
 <td><strong>FASTA &amp; CSV byte parsing</strong></td>
-<td>Zero-<code>PyObject</code> byte parsing with <code>par.split_bytes</code>, <code>par.Alphabet.mask</code>, and <code>par.parse_float32</code></td>
+<td>Zero-<code>PyObject</code> byte parsing with <a href="../api/#parakeet.split_bytes"><code>par.split_bytes</code></a>, <code>par.Alphabet.mask</code>, and <a href="../api/#parakeet.parse_float32"><code>par.parse_float32</code></a></td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/examples/fasta_io.py"><code>examples/fasta_io.py</code></a></td>
 </tr>
 <tr>
 <td><strong>Adaptive CudaTree GBDT</strong></td>
-<td>Level-wise BFS histograms + histogram subtraction + thread-per-subtree DFS via <code>par.fixed_list</code></td>
+<td>Level-wise BFS histograms + histogram subtraction + thread-per-subtree DFS via <a href="../api/#parakeet.fixed_list"><code>par.fixed_list</code></a></td>
 <td><a href="https://github.com/iskandr/parakeet/blob/master/examples/cudatree_gbdt.py"><code>examples/cudatree_gbdt.py</code></a></td>
 </tr>
 <tr>

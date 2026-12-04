@@ -2221,7 +2221,7 @@ VRAM streaming (<code>memory_budget.py</code>), and algebraic rewrites (see the
 </tr>
 <tr>
 <td><a href="../ir-reference/#parakeet.transforms.algebraic_graph.CondExpr"><code>CondExpr</code></a> / <a href="../ir-reference/#parakeet.transforms.algebraic_graph.LoopExpr"><code>LoopExpr</code></a> / <a href="../ir-reference/#parakeet.transforms.algebraic_graph.OpaqueOp"><code>OpaqueOp</code></a></td>
-<td><code>If</code> / <code>ForRange</code> / <code>While</code> / opaque calls</td>
+<td><code>If</code> / <a href="../ir-reference/#parakeet.syntax.ir.ForRange"><code>ForRange</code></a> / <code>While</code> / opaque calls</td>
 <td>Structured control flow and explicit semantic boundaries</td>
 </tr>
 </tbody>
@@ -2259,7 +2259,7 @@ tensors. Parakeet therefore infers algebraic laws <strong>per specialization</st
 alongside types, ranks, symbolic shapes, and memory layouts.</p>
 <p><code>parakeet/transforms/algebraic_properties.py</code> analyzes arbitrary scalar and
 structured combiners — including user lambdas, <code>@dataclass</code> states, and
-<code>MaskedArray</code> combiners — and certifies:</p>
+<a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a> combiners — and certifies:</p>
 <ul>
 <li><strong>Associativity, commutativity &amp; identity synthesis</strong>
   (<a href="../ir-reference/#parakeet.transforms.algebraic_properties.CoupledGroupLaw"><code>CoupledGroupLaw</code></a>),
@@ -2281,9 +2281,9 @@ structured combiners — including user lambdas, <code>@dataclass</code> states,
 <li><strong>Stratified value summaries:</strong> <code>PrimarySummary</code> (with <code>(pointwise_axes,
   core_axes)</code> partitioning), <code>StaticSummary</code>, <code>TupleSummary</code>, and
   <code>RecordSummary</code> (full container transparency for dataclasses, <code>MaskedArray</code>,
-  <code>RaggedArray</code>, and <code>DataFrame</code> records).</li>
+  <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, and <code>DataFrame</code> records).</li>
 </ul>
-<p>Inspect inferred laws and the <code>AlgebraicGraph</code> directly on any compiled
+<p>Inspect inferred laws and the <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a> directly on any compiled
 <a href="../api/#parakeet.Specialization"><code>Specialization</code></a> via <code>spec.algebra</code> (lazily
 computed and cached):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
@@ -2310,8 +2310,8 @@ elaborator:</p>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>  <span class="mf">2.0</span><span class="p">,</span>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="p">)</span>
 </code></pre></div>
-<p>Proven laws directly unlock parallel execution for custom <code>par.reduce</code> /
-<code>par.fold</code> / <code>par.scan</code> combiners, log-space GVE, and automatic
+<p>Proven laws directly unlock parallel execution for custom <a href="../api/#parakeet.reduce"><code>par.reduce</code></a> /
+<a href="../api/#parakeet.fold"><code>par.fold</code></a> / <a href="../api/#parakeet.scan"><code>par.scan</code></a> combiners, log-space GVE, and automatic
 <code>vram_budget_bytes</code> chunked streaming.</p>
 <hr />
 <h2 id="bilinear-contraction-reassociation">3. Generalized Variable Elimination (GVE) &amp; log-space GVE<a class="headerlink" href="#bilinear-contraction-reassociation" title="Permanent link">&para;</a></h2>
@@ -2341,7 +2341,7 @@ For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C)
 tile so all <code>G</code> query heads share one SRAM load of <code>K</code> and <code>V</code>.</p>
 <hr />
 <h2 id="4-cross-statement-algebraic-graph-rewrites">4. Cross-statement algebraic graph rewrites<a class="headerlink" href="#4-cross-statement-algebraic-graph-rewrites" title="Permanent link">&para;</a></h2>
-<p>Powered by <code>AlgebraicGraph</code>, <code>algebraic_rewrites.py</code> applies algebraic
+<p>Powered by <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>, <code>algebraic_rewrites.py</code> applies algebraic
 identities across top-level statements and helper boundaries before fusion and
 tiling:</p>
 <table>
@@ -2355,7 +2355,7 @@ tiling:</p>
 <tbody>
 <tr>
 <td><strong>General contraction &amp; homomorphism pushdown</strong></td>
-<td>Lifts single-use producer-consumer <code>IndexReduce</code> chains (arbitrary rank, arbitrary tensor count, any symbolically proven semiring or homomorphism — e.g. <code>(A @ B).sum(0)</code>, <code>min_plus(X, Y).min(1)</code>, <code>(-min_plus(X, Y)).max(1)</code>, 3-tensor mixed-rank custom <code>logaddexp</code>) into <code>index_network</code> GVE</td>
+<td>Lifts single-use producer-consumer <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> chains (arbitrary rank, arbitrary tensor count, any symbolically proven semiring or homomorphism — e.g. <code>(A @ B).sum(0)</code>, <code>min_plus(X, Y).min(1)</code>, <code>(-min_plus(X, Y)).max(1)</code>, 3-tensor mixed-rank custom <code>logaddexp</code>) into <code>index_network</code> GVE</td>
 <td>Eliminates $O(MN)$ / $O(IJM)$ intermediates and chooses optimal multi-tensor elimination trees</td>
 </tr>
 <tr>
@@ -2414,7 +2414,7 @@ and merge tile summaries without materializing <code>O(N²)</code> intermediates
 <td>Yes</td>
 </tr>
 <tr>
-<td>Exact 1-NN / <code>par.fold</code></td>
+<td>Exact 1-NN / <a href="../api/#parakeet.fold"><code>par.fold</code></a></td>
 <td><code>(best, idx)</code></td>
 <td>Keep left on <code>≤</code> tie (or first NaN)</td>
 <td><strong>No</strong> (left-to-right chunks)</td>
@@ -2445,7 +2445,7 @@ m = max(m₁, m₂)<br>
   zero <code>T × T</code> allocation (including <code>split_k</code> decode across threadblocks).</li>
 <li><strong>Cut Cross-Entropy (<code>monoid_lse</code>):</strong> tiles <code>H @ W</code> and <code>logsumexp</code> over
   vocabulary <code>V</code> with zero <code>M × V</code> logit buffer on GPU and CPU (including
-  BLAS-tiled chunked SGEMM/DGEMM on CPU and direct <code>par.map</code> row forms).</li>
+  BLAS-tiled chunked SGEMM/DGEMM on CPU and direct <a href="../api/#parakeet.map"><code>par.map</code></a> row forms).</li>
 <li><strong>Gaussian / RBF regression (<code>score_op="sqdist"</code>):</strong> fuses <code>-γ · ‖xᵢ − yⱼ‖²</code>
   into the same streaming kernel.</li>
 </ul>
@@ -2455,7 +2455,7 @@ m = max(m₁, m₂)<br>
 <li><strong>Exact 1-NN (<code>pairwise fold tiling</code>):</strong> blocks <code>(query_strip, ref_tile)</code>
   score tiles in L1/SRAM and merges <code>(min_dist, idx)</code> strictly left-to-right,
   eliminating <code>O(Q · R)</code> matrices while keeping NumPy's exact first-index rule.</li>
-<li><strong>Keyed histogram fusion (<code>IndexScatter</code>):</strong> merges sibling scatters sharing
+<li><strong>Keyed histogram fusion (<a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>):</strong> merges sibling scatters sharing
   <code>idx</code> into one thread-privatized CPU pass or atomic CUDA kernel.</li>
 </ul>
 <figure>
@@ -2470,7 +2470,7 @@ m = max(m₁, m₂)<br>
 bilinear matrix-state loops (<code>S = a[t] * S + k[t][:, None] * v[t][None, :]</code>)
 have <code>O(T)</code> serial depth. Because affine maps compose associatively,
 <code>chunkwise scan</code> splits time into <code>C = 64</code> chunks and emits division-free
-parallel intra-chunk GEMMs + a <code>64×</code> shorter inter-chunk <code>IndexScan</code> + parallel
+parallel intra-chunk GEMMs + a <code>64×</code> shorter inter-chunk <a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a> + parallel
 readout:</p>
 <figure>
   <img alt="Chunkwise state-space duality rewrites an O(T) serial recurrence into 4 parallel chunked steps" src="../assets/diag-chunkwise-scan.svg" />
@@ -2485,10 +2485,10 @@ readout:</p>
 backward tape, <code>algebraic_vjp.py</code> saves compact <code>O(T · D)</code> / <code>O(M · D)</code>
 sufficient statistics (<code>(Q, K, V, O, lse)</code> for <code>flash_monoid_bwd</code>,
 <code>(H, W, targets, lse)</code> for <code>cce_bwd</code>) and recomputes score tiles on-chip during
-backprop (composing cleanly with forward-over-reverse <code>par.hvp</code>). In the
+backprop (composing cleanly with forward-over-reverse <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>). In the
 in-progress Wave 6C SSA autodiff architecture (<code>#133</code> / <code>#253</code>), this
-generalizes to a single rematerialization policy over pure <code>SSAMap</code> producers
-paired with unified forward+backward <code>IndexTile</code> scheduling:</p>
+generalizes to a single rematerialization policy over pure <a href="../ir-reference/#parakeet.ssa.ir.SSAMap"><code>SSAMap</code></a> producers
+paired with unified forward+backward <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling:</p>
 <figure>
   <img alt="Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip" src="../assets/diag-rematerialization.svg" />
 <br />
@@ -2517,11 +2517,11 @@ sliding-window attention drops automatically from $O(N^2)$ to $O(N \cdot W)$.</p
   <code>config.tensor_cores = True</code> uses TF32 on CUDA <code>sm_80+</code>.</li>
 <li><strong>Exact order where required:</strong> <code>argmin</code>/<code>argmax</code> always preserve exact
   left-to-right tie and NaN order, and unproven user reducers run sequentially.
-  Note that <code>par.fold</code> with a proven associative combiner can regroup across
+  Note that <a href="../api/#parakeet.fold"><code>par.fold</code></a> with a proven associative combiner can regroup across
   threads under <code>backend="multicore"</code>; pass <code>backend="c"</code> (serial C execution)
   when strict left-to-right floating-point evaluation order is required on
   ill-conditioned sums.</li>
-<li><strong>Pure parallel bodies:</strong> functions passed to <code>par.map</code>/<code>reduce</code>/<code>fold</code>/<code>scan</code>
+<li><strong>Pure parallel bodies:</strong> functions passed to <a href="../api/#parakeet.map"><code>par.map</code></a>/<code>reduce</code>/<code>fold</code>/<code>scan</code>
   must not mutate shared external arrays.</li>
 </ul>
 <hr />

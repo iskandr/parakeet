@@ -2042,8 +2042,8 @@
 adapters separate cleanly into two layers:</p>
 <ol>
 <li><strong>Data adapters</strong> wrap external container layouts onto Parakeet's
-   compile-time data representations (<code>Table</code>, <code>RaggedArray</code>, <code>MaskedArray</code>,
-   <code>EncodedArray</code>, <code>BitPackedArray</code>, <code>CompressedMatrix</code>), which dissolve into
+   compile-time data representations (<code>Table</code>, <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a>,
+   <a href="../api/#parakeet.EncodedArray"><code>EncodedArray</code></a>, <a href="../api/#parakeet.BitPackedArray"><code>BitPackedArray</code></a>, <a href="../api/#parakeet.CompressedMatrix"><code>CompressedMatrix</code></a>), which dissolve into
    dense leaf buffers and scalars during specialization.</li>
 <li><strong>Operation adapters</strong> lower external library APIs (NumPy, pandas, SciPy,
    PyTorch) directly onto Parakeet's 5 core data-parallel operators (<code>Map</code>,
@@ -2083,7 +2083,7 @@ Arrow.</p>
 <tbody>
 <tr>
 <td>Primitives (<code>bool</code>, <code>int8..64</code>, <code>uint8..64</code>, <code>float16/32/64</code>)</td>
-<td>Zero-copy <code>np.ndarray</code> (or <code>MaskedArray</code> when validity bitmap present)</td>
+<td>Zero-copy <code>np.ndarray</code> (or <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a> when validity bitmap present)</td>
 </tr>
 <tr>
 <td>Naive timestamps &amp; dates (<code>tsn:</code>, <code>tsu:</code>, <code>tsm:</code>, <code>tss:</code>, <code>tdD</code>, <code>tdm</code>)</td>
@@ -2091,7 +2091,7 @@ Arrow.</p>
 </tr>
 <tr>
 <td><code>Utf8</code> / <code>LargeUtf8</code> / <code>Binary</code> / <code>LargeBinary</code> / <code>List</code> / <code>LargeList</code></td>
-<td><code>RaggedArray</code> (<code>values</code> + CSR <code>offsets</code>)</td>
+<td><a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a> (<code>values</code> + CSR <code>offsets</code>)</td>
 </tr>
 <tr>
 <td>Dictionary-encoded arrays (<code>UTF-8</code>, binary, fixed-width numeric)</td>
@@ -2143,11 +2143,11 @@ payloads and coordinates stay runtime buffers.</p>
 </ul>
 <h3 id="scipy-sparse-anndata">SciPy sparse &amp; <code>AnnData</code><a class="headerlink" href="#scipy-sparse-anndata" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong><code>par.from_scipy</code>:</strong> borrows SciPy CSR/CSC sparse matrices into
-  <code>CompressedMatrix</code> (zero-copy <code>data</code>, <code>indices</code>, <code>indptr</code>) for <code>matrix @ rhs</code>
-  and <code>par.normalize_rows</code>.</li>
-<li><strong><code>par.from_anndata</code>:</strong> adapts in-memory <code>AnnData</code> matrices into
-  <code>AnnotatedMatrix</code> (wrapping <code>CompressedMatrix</code> plus observation/variable
+<li><strong><a href="../api/#parakeet.from_scipy"><code>par.from_scipy</code></a>:</strong> borrows SciPy CSR/CSC sparse matrices into
+  <a href="../api/#parakeet.CompressedMatrix"><code>CompressedMatrix</code></a> (zero-copy <code>data</code>, <code>indices</code>, <code>indptr</code>) for <code>matrix @ rhs</code>
+  and <a href="../api/#parakeet.normalize_rows"><code>par.normalize_rows</code></a>.</li>
+<li><strong><a href="../api/#parakeet.from_anndata"><code>par.from_anndata</code></a>:</strong> adapts in-memory <code>AnnData</code> matrices into
+  <a href="../api/#parakeet.AnnotatedMatrix"><code>AnnotatedMatrix</code></a> (wrapping <code>CompressedMatrix</code> plus observation/variable
   <code>Table</code> metadata).</li>
 </ul>
 <h3 id="sequence-ragged-and-molecular-containers">Sequence, ragged, and molecular containers<a class="headerlink" href="#sequence-ragged-and-molecular-containers" title="Permanent link">&para;</a></h3>
@@ -2165,27 +2165,27 @@ molecular structures:</p>
 <tr>
 <td>Awkward Array</td>
 <td><code>par.from_awkward(arr)</code></td>
-<td>Borrows sliced numeric and record buffers through up to two ragged <code>RaggedArray</code> levels</td>
+<td>Borrows sliced numeric and record buffers through up to two ragged <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a> levels</td>
 </tr>
 <tr>
 <td>RDKit</td>
 <td><code>par.from_molecules(mols)</code>, <code>par.from_fingerprint(fp)</code></td>
-<td>Packs molecular graphs (<code>MolGraph</code>) and bit fingerprints (<code>BitPackedArray</code>) for Tanimoto and message passing</td>
+<td>Packs molecular graphs (<a href="../api/#parakeet.MolGraph"><code>MolGraph</code></a>) and bit fingerprints (<a href="../api/#parakeet.BitPackedArray"><code>BitPackedArray</code></a>) for Tanimoto and message passing</td>
 </tr>
 <tr>
 <td>ASE &amp; Biotite</td>
 <td><code>par.from_atoms(atoms)</code>, <code>par.from_biotite_sequence(seq)</code>, <code>par.from_sequence_alignment(aln)</code></td>
-<td>Coordinates and annotations (<code>AtomTable</code>), periodic neighbor lists (<code>Neighbors</code>, <code>periodic_neighbors</code>, differentiable <code>pair_energy</code>), and ordered symbol domains (<code>SymbolArray</code>, <code>SequenceAlignment</code>)</td>
+<td>Coordinates and annotations (<a href="../api/#parakeet.AtomTable"><code>AtomTable</code></a>), periodic neighbor lists (<code>Neighbors</code>, <code>periodic_neighbors</code>, differentiable <code>pair_energy</code>), and ordered symbol domains (<code>SymbolArray</code>, <code>SequenceAlignment</code>)</td>
 </tr>
 <tr>
 <td>PyTorch Geometric</td>
 <td><code>par.from_graph(data)</code></td>
-<td>Homogeneous <code>MolGraph</code> message passing (<code>message_sum</code>)</td>
+<td>Homogeneous <a href="../api/#parakeet.MolGraph"><code>MolGraph</code></a> message passing (<code>message_sum</code>)</td>
 </tr>
 <tr>
 <td>pysam / FASTA / FASTQ / tokenizers</td>
-<td><code>par.from_pysam</code>, <code>par.from_alignment_arrow</code>, <code>par.read_sequences</code>, <code>par.TokenBatch</code></td>
-<td>Alignment snapshots, coverage/pileup, FASTA/FASTQ batches (<code>RaggedArray</code>), and ragged token IDs</td>
+<td><a href="../api/#parakeet.from_pysam"><code>par.from_pysam</code></a>, <a href="../api/#parakeet.from_alignment_arrow"><code>par.from_alignment_arrow</code></a>, <a href="../api/#parakeet.read_sequences"><code>par.read_sequences</code></a>, <code>par.TokenBatch</code></td>
+<td>Alignment snapshots, coverage/pileup, FASTA/FASTQ batches (<a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>), and ragged token IDs</td>
 </tr>
 </tbody>
 </table>
@@ -2199,7 +2199,7 @@ plain Python run identically with <code>@par.jit</code> removed.</p>
 <code>np.where</code>, reductions (<code>sum</code>, <code>mean</code>, <code>var</code>, <code>argmin</code>, <code>argmax</code>), <code>np.cumsum</code>,
 boolean masking (<code>x[mask]</code>), <code>np.bincount</code>, <code>np.add.at</code>, <code>np.einsum</code>, and <code>@</code> —
 elaborate directly into coordinate-driven <code>Map</code>, <code>Reduce</code> (with <code>mean</code>/<code>var</code>/
-<code>softmax</code> lowered as <code>Fold</code> payloads), <code>Recur</code> (1D <code>Scan</code>), <code>Expand</code> (<code>K ∈ {0, 1}</code>
+<code>softmax</code> lowered as <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> payloads), <code>Recur</code> (1D <code>Scan</code>), <code>Expand</code> (<code>K ∈ {0, 1}</code>
 <code>Filter</code>), and <code>Scatter</code>. See <a href="../supported/">Supported functions</a> for the
 complete NumPy function table.</p>
 <h3 id="4-pandas-parakeetpandas">pandas (<code>parakeet.pandas</code>)<a class="headerlink" href="#4-pandas-parakeetpandas" title="Permanent link">&para;</a></h3>
@@ -2231,11 +2231,11 @@ dispatch automatically when <code>pandas</code> is imported:</p>
   <code>Map</code>.</li>
 <li><strong>Fused <code>groupby</code>, joins, and windows:</strong> single- and multi-key <code>groupby</code>
   (numeric or string) fuses multi-metric <code>.agg([...])</code> into a single
-  multi-channel <code>Scatter</code> (<code>IndexScatter</code>). Also supports <code>.transform()</code>,
+  multi-channel <code>Scatter</code> (<a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>). Also supports <code>.transform()</code>,
   <code>.apply()</code>, <code>pivot_table</code> (static columns or <code>PivotTable.to_pandas()</code>),
   <code>pd.merge</code>, <code>pd.merge_asof</code>, <code>df.join_lookup(..., FrozenHashTable)</code>,
   <code>rolling()</code>, <code>expanding()</code>, <code>ewm()</code> (parallel chunkwise 1D <code>Recur</code> /
-  <code>IndexScan</code>), <code>.str.{len,startswith,endswith,contains,lower,upper}</code>, and naive
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a>), <code>.str.{len,startswith,endswith,contains,lower,upper}</code>, and naive
   <code>.dt.*</code> calendar fields.</li>
 </ul>
 <h3 id="2-scipy-parakeetscipy">SciPy (<code>parakeet.scipy</code>)<a class="headerlink" href="#2-scipy-parakeetscipy" title="Permanent link">&para;</a></h3>
@@ -2258,7 +2258,7 @@ dispatch automatically when <code>pandas</code> is imported:</p>
 </code></pre></div>
 <ul>
 <li><strong><code>special</code>:</strong> <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>, <code>expit</code>, <code>logit</code>,
-  <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code> (<code>Map</code> / <code>Reduce</code> <code>Fold</code> payloads).</li>
+  <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code> (<code>Map</code> / <code>Reduce</code> <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> payloads).</li>
 <li><strong><code>linalg</code>:</strong> <code>cholesky(a, lower=False)</code>, <code>det</code>, <code>eigh</code>, <code>eigvalsh</code>, <code>inv</code>,
   <code>lstsq</code>, <code>norm</code>, <code>pinv</code>, <code>qr</code>, <code>solve</code>, <code>svd</code>.</li>
 <li><strong><code>spatial.distance</code>:</strong> <code>cdist</code>, <code>pdist</code> (<code>euclidean</code>, <code>sqeuclidean</code>,

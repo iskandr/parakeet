@@ -2016,7 +2016,7 @@ and optimizers (<code>AdamW</code>, <code>SGD</code>, gradient clipping) run unc
 </tr>
 <tr>
 <td>Repeated blocks</td>
-<td>Stacked homogeneous blocks outline into shared <code>CallSub</code> sub-functions so IR size and compile time scale $O(1)$ in depth <code>L</code></td>
+<td>Stacked homogeneous blocks outline into shared <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> sub-functions so IR size and compile time scale $O(1)$ in depth <code>L</code></td>
 </tr>
 <tr>
 <td>Debug fallback</td>
@@ -2041,7 +2041,7 @@ the host:</p>
 <li><strong><code>parakeet.torch.from_torch(tensor)</code>:</strong> borrows dense CPU tensors via NumPy
   and borrows dense CUDA tensors directly via <strong><code>tensor.data_ptr()</code></strong>
   (<code>TorchCudaBuffer.borrow_ptr</code>), keeping the PyTorch tensor alive as owner.</li>
-<li><strong><code>parakeet.torch.to_torch(value)</code>:</strong> exports CUDA <code>DeviceArray</code>s back to
+<li><strong><code>parakeet.torch.to_torch(value)</code>:</strong> exports CUDA <a href="../api/#parakeet.DeviceArray"><code>DeviceArray</code></a>s back to
   PyTorch zero-copy via DLPack (<code>torch.utils.dlpack.from_dlpack</code>, including
   <code>bfloat16</code> bit-views) and CPU arrays via <code>torch.from_numpy</code>.</li>
 <li><strong><code>parakeet.torch.torch_stream()</code>:</strong> wraps <code>torch.cuda.current_stream()</code> in a

@@ -1896,7 +1896,7 @@ diagnostics retain their names, and most 0.x programs run after standard Python
 </tr>
 <tr>
 <td><code>typed_repr</code>, <code>specialize</code>, <code>run_python_fn</code>, <code>find_broken_transform</code></td>
-<td>Still supported (plus <code>f.specialize(*args)</code>, <code>par.show_rewrite</code>, <code>par.inspect_algebraic_properties</code>)</td>
+<td>Still supported (plus <code>f.specialize(*args)</code>, <a href="../api/#parakeet.show_rewrite"><code>par.show_rewrite</code></a>, <a href="../api/#parakeet.inspect_algebraic_properties"><code>par.inspect_algebraic_properties</code></a>)</td>
 </tr>
 </tbody>
 </table>
@@ -1908,7 +1908,7 @@ diagnostics retain their names, and most 0.x programs run after standard Python
   (disable with <code>bounds_check=False</code>).</li>
 <li><strong>True NumPy views &amp; live globals:</strong> slicing aliases caller memory, in-place
   updates mutate caller arrays, and globals are read on every call.</li>
-<li><strong>Proven-associativity reductions:</strong> <code>par.reduce</code> parallelizes only when
+<li><strong>Proven-associativity reductions:</strong> <a href="../api/#parakeet.reduce"><code>par.reduce</code></a> parallelizes only when
   associativity is proven by algebraic property inference; non-associative
   combiners run strictly left-to-right.</li>
 <li><strong><code>imap(f, shape)</code>:</strong> unpacks multi-axis coordinates when <code>f</code> accepts

@@ -2025,7 +2025,7 @@ you only want algebraic laws or an offline footprint estimate):
 <code>PARAKEET_PRINT_CODE=1</code> to dump IR or generated C globally.</p>
 <h3 id="3-verify-ir-invariants-bisect-passes">3. Verify IR invariants &amp; bisect passes<a class="headerlink" href="#3-verify-ir-invariants-bisect-passes" title="Permanent link">&para;</a></h3>
 <p><code>PARAKEET_VERIFY=1</code> (enabled by default via <code>par.config.verify = True</code>) runs
-<code>par.verify</code> before passes, after every middle-end pass, and after lowering.</p>
+<a href="../api/#parakeet.verify"><code>par.verify</code></a> before passes, after every middle-end pass, and after lowering.</p>
 <p>To isolate a suspicious optimization pass, disable individual passes with
 <code>par.options(skip_transforms=...)</code> or bisect automatically with
 <a href="../api/#parakeet.find_broken_transform"><code>par.find_broken_transform</code></a>:</p>

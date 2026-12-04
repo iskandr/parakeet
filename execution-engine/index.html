@@ -2009,9 +2009,9 @@
 <p>Parakeet separates compilation from runtime execution. The <strong>Compiler</strong> lowers a
 specialized Python function into algebraic operator IR over the 5 core
 operators (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>), tiles it for on-chip
-cache and shared SRAM, and emits target kernels. The <strong><code>ExecutionEngine</code></strong> owns
+cache and shared SRAM, and emits target kernels. The <strong><a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a></strong> owns
 everything that depends on live device state at call time: VRAM budgeting,
-<code>ExecutionPlan</code> selection, host-device streaming overlap, vendor-library
+<a href="../api/#parakeet.runtime.ExecutionPlan"><code>ExecutionPlan</code></a> selection, host-device streaming overlap, vendor-library
 workspace accounting, and the boundary to external streaming I/O.</p>
 <figure>
   <img alt="ExecutionEngine and ExecutionPlan architecture: inputs, direct and chunked dispatch modes, VRAM pressure degradation ladder, and streaming I/O boundary outside the 5-op kernel IR" src="../assets/diag-execution-engine.svg" />
@@ -2020,15 +2020,15 @@ workspace accounting, and the boundary to external streaming I/O.</p>
 </figure>
 <hr />
 <h2 id="inputs-and-executionplan-dispatch">Inputs and <code>ExecutionPlan</code> dispatch<a class="headerlink" href="#inputs-and-executionplan-dispatch" title="Permanent link">&para;</a></h2>
-<p>At invocation time, the <code>ExecutionEngine</code> combines four inputs to choose an
-<code>ExecutionPlan</code>:</p>
+<p>At invocation time, the <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> combines four inputs to choose an
+<a href="../api/#parakeet.runtime.ExecutionPlan"><code>ExecutionPlan</code></a>:</p>
 <ol>
-<li><strong>Compiled specialization + <code>FootprintReport</code>:</strong> the compiled 5-op kernels
+<li><strong>Compiled specialization + <a href="../api/#parakeet.FootprintReport"><code>FootprintReport</code></a>:</strong> the compiled 5-op kernels
    and sweep-line peak live memory estimate (<code>spec.footprint</code>: resident inputs,
    staged host inputs, and peak intermediate temporaries).</li>
-<li><strong><code>TargetProfile</code>:</strong> hardware compute units, cache and SRAM budgets,
+<li><strong><a href="../api/#parakeet.TargetProfile"><code>TargetProfile</code></a>:</strong> hardware compute units, cache and SRAM budgets,
    unified vs. discrete memory, and host-device transfer bandwidth.</li>
-<li><strong><code>VendorLibRegistry</code>:</strong> late post-fusion cost-model decisions (<code>cblas_?gemm</code>,
+<li><strong><a href="../api/#parakeet.backends.vendor_libs.VendorLibRegistry"><code>VendorLibRegistry</code></a>:</strong> late post-fusion cost-model decisions (<code>cblas_?gemm</code>,
    <code>cublasLt</code>, MPS) plus any required library workspace bytes.</li>
 <li><strong>Live VRAM &amp; <code>memory_budget</code>:</strong> active ceiling from <code>config.memory_budget</code>
    (or <code>config.vram_budget_bytes</code>) combined with a live <code>cuMemGetInfo</code> query on
@@ -2057,7 +2057,7 @@ workspace accounting, and the boundary to external streaming I/O.</p>
 <tr>
 <td><code>chunked_2stream</code></td>
 <td>Oversized working set, <code>config.cuda_overlap = True</code>, <code>2×</code> staging fits within budget, and compute/transfer roofline justifies overlap</td>
-<td>Uses two non-blocking CUDA streams and a bounded <code>PinnedHostPool</code> to overlap <code>H2D(i+1) || Compute(i) || D2H(i)</code> with explicit CUDA events preserving exact chunk order.</td>
+<td>Uses two non-blocking CUDA streams and a bounded <a href="../api/#parakeet.backends.cuda_overlap.PinnedHostPool"><code>PinnedHostPool</code></a> to overlap <code>H2D(i+1) || Compute(i) || D2H(i)</code> with explicit CUDA events preserving exact chunk order.</td>
 </tr>
 </tbody>
 </table>
@@ -2067,7 +2067,7 @@ using algebraic properties proven by the compiler (<code>spec.algebra</code>):</
 <ul>
 <li><strong><code>Map</code>:</strong> independent slices concatenate directly along the streamed axis.</li>
 <li><strong><code>Reduce</code>:</strong> partial chunk accumulators merge via the inferred associative
-  <code>Fold</code> combiner (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>logaddexp</code>, bitwise, or structured
+  <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> combiner (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>logaddexp</code>, bitwise, or structured
   multi-field <code>Fold</code> payloads such as <code>mean</code>, <code>var</code>, <code>softmax</code>, and Top-K).</li>
 <li><strong><code>Recur</code>:</strong> 1D <code>Scan</code> carries the terminal chunk state forward into chunk
   <code>i + 1</code>; N-D <code>Wavefront</code> streams causal hyperplane strips in rolling storage.</li>
@@ -2080,7 +2080,7 @@ using algebraic properties proven by the compiler (<code>spec.algebra</code>):</
 <p>If an operation reads the full global extent (<code>len(x)</code>) or global row coordinate
 as a value in a way that cannot be decomposed across chunks, the engine refuses
 to slice it silently and raises a diagnostic <code>MemoryError</code> naming the largest
-buffers from <code>FootprintReport</code>.</p>
+buffers from <a href="../api/#parakeet.FootprintReport"><code>FootprintReport</code></a>.</p>
 <hr />
 <h2 id="live-vram-budgeting-and-degradation-ladder">Live VRAM budgeting and degradation ladder<a class="headerlink" href="#live-vram-budgeting-and-degradation-ladder" title="Permanent link">&para;</a></h2>
 <p>On CUDA, <code>par.config.memory_budget = "auto"</code> (the default) queries live free
@@ -2094,7 +2094,7 @@ VRAM</strong>. Passing an explicit ceiling (<code>memory_budget="4GiB"</code> or
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>  <span class="n">out</span> <span class="o">=</span> <span class="n">my_kernel</span><span class="p">(</span><span class="n">large_input</span><span class="p">)</span>
 </code></pre></div>
 <p>When live free VRAM drops — either before launch or between chunks due to
-concurrent GPU processes or PyTorch allocations — the <code>ExecutionEngine</code> walks a
+concurrent GPU processes or PyTorch allocations — the <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> walks a
 three-step <strong>VRAM pressure degradation ladder</strong> rather than failing with an
 unhandled driver OOM:</p>
 <ol>
@@ -2102,7 +2102,7 @@ unhandled driver OOM:</p>
    workspaces, and freelist blocks, then re-query <code>cuMemGetInfo</code>. If the
    working set now fits, proceed without degrading the plan.</li>
 <li><strong>Drop <code>chunked_2stream</code> to <code>chunked_1stream</code>:</strong> release the second staging
-   slot in <code>TwoStreamChunkPipeline</code> and <code>PinnedHostPool</code>, halving transient
+   slot in <a href="../api/#parakeet.backends.cuda_overlap.TwoStreamChunkPipeline"><code>TwoStreamChunkPipeline</code></a> and <a href="../api/#parakeet.backends.cuda_overlap.PinnedHostPool"><code>PinnedHostPool</code></a>, halving transient
    staging footprint while keeping streaming active.</li>
 <li><strong>Shrink chunk size (<code>N_chunk</code>):</strong> re-query <code>cuMemGetInfo</code> between chunks
    and reduce <code>N_chunk</code> for remaining iterations. If even a minimal chunk cannot
@@ -2113,8 +2113,8 @@ unhandled driver OOM:</p>
 <p>Vendor libraries (<code>cublasLt</code> on CUDA, OpenBLAS/Accelerate/MKL on CPU, MPS on
 Metal) are never lowered eagerly in the frontend. Dense contractions remain pure
 <code>Map(Reduce)</code> operators through algebraic rewriting, autodiff, and fusion. Only
-after bufferization does <code>VendorLibRegistry</code> evaluate remaining contraction
-candidates (<code>VendorCandidate</code>) against an analytical cost model:</p>
+after bufferization does <a href="../api/#parakeet.backends.vendor_libs.VendorLibRegistry"><code>VendorLibRegistry</code></a> evaluate remaining contraction
+candidates (<a href="../api/#parakeet.backends.vendor_libs.VendorCandidate"><code>VendorCandidate</code></a>) against an analytical cost model:</p>
 <ul>
 <li><strong>Fusion-first invariant:</strong> candidates with a fused prologue, a fused
   non-native epilogue, or a monoidal tiling plan (FlashAttention, cut
@@ -2122,7 +2122,7 @@ candidates (<code>VendorCandidate</code>) against an analytical cost model:</p>
   compiled kernels (<code>use_vendor=False</code>).</li>
 <li><strong>Workspace reservation:</strong> when <code>VendorLibRegistry</code> selects a vendor library
   that requires scratch memory — notably <code>cublasLt</code>, which reserves a <strong>32 MiB</strong>
-  device workspace (<code>lt_workspace</code>) — <code>ExecutionEngine</code> adds those workspace
+  device workspace (<code>lt_workspace</code>) — <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> adds those workspace
   bytes to <code>FootprintReport.peak_bytes</code> before deciding between <code>direct</code>,
   <code>chunked_1stream</code>, and <code>chunked_2stream</code>.</li>
 <li><strong>Chunk-shape re-evaluation:</strong> when out-of-core chunking shrinks an outer
@@ -2135,7 +2135,7 @@ candidates (<code>VendorCandidate</code>) against an analytical cost model:</p>
 <code>par.options(blas=False)</code>.</p>
 <hr />
 <h2 id="streaming-boundary-and-selective-column-pruning">Streaming boundary and selective column pruning<a class="headerlink" href="#streaming-boundary-and-selective-column-pruning" title="Permanent link">&para;</a></h2>
-<p>Streaming I/O and container schemas intentionally stop at the <code>ExecutionEngine</code>
+<p>Streaming I/O and container schemas intentionally stop at the <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a>
 and specialization boundary; they do <strong>not</strong> enter the 5-op kernel IR:</p>
 <ul>
 <li><strong>Kernels only see concrete in-memory batches:</strong> a compiled specialization
@@ -2204,15 +2204,15 @@ NumPy:</p>
    gallery, the broadcasted pairwise Tanimoto score fuses directly into an
    ordered tiled <code>Reduce</code> fold on both CPU and CUDA with zero <code>Q × N</code> matrix
    allocation. (The packed <code>uint64</code> variant <code>tanimoto_nearest_hit</code> uses
-   <code>par.popcount</code> + ordered <code>par.fold</code> and currently materializes intermediate
-   <code>Q × N</code> intersection/denominator buffers.) <code>VendorLibRegistry</code> leaves bitwise
+   <a href="../api/#parakeet.popcount"><code>par.popcount</code></a> + ordered <a href="../api/#parakeet.fold"><code>par.fold</code></a> and currently materializes intermediate
+   <code>Q × N</code> intersection/denominator buffers.) <a href="../api/#parakeet.backends.vendor_libs.VendorLibRegistry"><code>VendorLibRegistry</code></a> leaves bitwise
    integer popcount on compiled kernels with zero <code>cublasLt</code> workspace reserved.</li>
 <li><strong>Host batching + 5-op out-of-core streaming:</strong> when reading a wide
    28-column Parquet file on the host today, the caller projects the 4 needed
    columns (<code>columns=["mw", "logp", "mol_id", "fps"]</code>) and passes concrete
    in-memory batches into <code>@par.jit</code> (overlapping GIL-free decompression with
    compiled execution). For workloads expressed directly in the 5 core operators
-   (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>), <code>ExecutionEngine</code> already
+   (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>), <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> already
    chunks oversized arrays automatically across <code>chunked_1stream</code> and
    <code>chunked_2stream</code> under <code>memory_budget</code>.</li>
 </ol>
@@ -2247,7 +2247,7 @@ Execution Engine boundary</strong>, never inside the 5-op compiler IR:</p>
      handle — <strong>zero bytes read</strong> on construction or at <code>@par.jit</code> entry.</li>
 <li>They implement a small chunk-pull protocol
      <code>read_chunk(live_columns, start, stop)</code> returning an ordinary in-memory
-     chunk (<code>Table</code>, <code>CompressedMatrix</code>, or <code>np.ndarray</code>).</li>
+     chunk (<code>Table</code>, <a href="../api/#parakeet.CompressedMatrix"><code>CompressedMatrix</code></a>, or <code>np.ndarray</code>).</li>
 <li><strong>Compiler (<code>frontend/elab.py</code> + 5-op IR) — Unchanged, compiles one chunk:</strong></li>
 <li>The compiler never introduces Parquet, HDF5, or file-I/O IR nodes.</li>
 <li>During specialization, <code>LazyTable</code> / <code>BackedAnnData</code> exposes only its
@@ -2263,7 +2263,7 @@ Execution Engine boundary</strong>, never inside the 5-op compiler IR:</p>
    <code>parakeet/transforms/memory_budget.py</code>) — Lazy pull loop &amp; safety rail:</strong></li>
 <li>For algebraically streamable workloads (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>,
      <code>Expand</code>, <code>Scatter</code>, plus planned GPU Top-K <code>Reduce</code> merges in <code>#291</code>),
-     <code>ExecutionEngine</code> sizes chunks against both host RAM and GPU VRAM budgets
+     <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> sizes chunks against both host RAM and GPU VRAM budgets
      and replaces in-memory array slicing with
      <code>source.read_chunk(live_columns, start, stop)</code>, dropping each input chunk
      before reading the next (and overlapping disk read + H2D + compute + D2H

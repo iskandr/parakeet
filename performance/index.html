@@ -1926,14 +1926,14 @@ Earlier hardware baselines live in the <a href="../benchmarks-archive/">benchmar
 </tr>
 <tr>
 <td>Pairwise search, attention, Cut Cross-Entropy, RBF (<code>O(N²)</code> buffers tiled away)</td>
-<td>Unpinned GPU calls that copy host NumPy arrays on every invocation (use <code>par.to_device</code> or zero-copy PyTorch CUDA tensors)</td>
+<td>Unpinned GPU calls that copy host NumPy arrays on every invocation (use <a href="../api/#parakeet.to_device"><code>par.to_device</code></a> or zero-copy PyTorch CUDA tensors)</td>
 </tr>
 <tr>
 <td>Custom loops, stencils, DP wavefronts, bit-parallel bio &amp; tabular pipelines</td>
 <td>Single-threaded scalar transcendentals (<code>np.exp</code>, <code>np.tanh</code>: NumPy uses SIMD; Parakeet wins once multi-core or fusion kicks in)</td>
 </tr>
 <tr>
-<td>Deep homogeneous models (repeated blocks outline into <code>CallSub</code> for <code>O(1)</code> compile time)</td>
+<td>Deep homogeneous models (repeated blocks outline into <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> for <code>O(1)</code> compile time)</td>
 <td>Unfused Python loops calling <code>@par.jit</code> per iteration instead of putting the loop inside <code>@par.jit</code></td>
 </tr>
 </tbody>
@@ -2136,7 +2136,7 @@ CPU, standalone float <code>a @ b</code> calls NumPy's BLAS by default (<code>co
   Resident calls automatically capture and replay <strong>Concurrent CUDA Graph DAGs</strong>.</li>
 <li><strong>Leverage repeated-block outlining for deep models:</strong> stacked homogeneous
   layers (such as <code>L</code>-layer Transformers or ResNets) outline automatically into
-  shared <code>CallSub</code> sub-functions before optimization, keeping middle-end passes,
+  shared <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> sub-functions before optimization, keeping middle-end passes,
   lowering, and native C/CUDA compile times <strong>$O(1)$ in model depth <code>L</code></strong>.</li>
 <li><strong>Enable Tensor Cores &amp; half precision on NVIDIA <code>sm_80+</code>:</strong> set
   <code>par.config.tensor_cores = True</code> (or <code>PARAKEET_TENSOR_CORES=1</code>) for TF32 WMMA

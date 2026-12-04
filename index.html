@@ -1914,15 +1914,15 @@ verifiable stages (<a href="internals/">Compiler pipeline</a>):</p>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Data-Parallel Surface &amp; Library Adapters</strong> <span class="pk-pill">Front-End</span></div>
 <p>Specializes NumPy broadcasting, comprehensions, loops, explicit operators
-(<code>par.map</code>, <code>par.reduce</code>, <code>par.ireduce</code>, <code>par.fold</code>, <code>par.scan</code>, <code>par.scatter_reduce</code>,
-<code>par.wavefront</code>), compile-time records (<code>@dataclass</code>, <code>par.nn.Module</code>), and
+(<a href="api/#parakeet.map"><code>par.map</code></a>, <a href="api/#parakeet.reduce"><code>par.reduce</code></a>, <a href="api/#parakeet.ireduce"><code>par.ireduce</code></a>, <a href="api/#parakeet.fold"><code>par.fold</code></a>, <a href="api/#parakeet.scan"><code>par.scan</code></a>, <a href="api/#parakeet.scatter_reduce"><code>par.scatter_reduce</code></a>,
+<a href="api/#parakeet.wavefront"><code>par.wavefront</code></a>), compile-time records (<code>@dataclass</code>, <code>par.nn.Module</code>), and
 supported subsets of PyTorch, pandas, Arrow, SciPy, and xarray onto plain arrays
 and coordinate-indexed operators.</p>
 <p><a href="language/">Language &amp; types</a> · <a href="operators/">Data-parallel operators</a> · <a href="wrappers/">Library adapters</a></p>
 </div>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Algebraic Inference &amp; Fusion</strong> <span class="pk-pill">Algebra</span></div>
-<p>Infers <code>Fold</code>, <code>Semiring</code>, and <code>Homomorphism</code> laws per specialization
+<p>Infers <a href="ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a>, <code>Semiring</code>, and <code>Homomorphism</code> laws per specialization
 (<code>spec.algebra</code>), runs Generalized Variable Elimination (GVE), contraction
 reassociation (MLA absorption), producer-consumer/sibling fusion, and
 forward/reverse/higher-order autodiff (<code>grad</code>, <code>jvp</code>, <code>hvp</code>) with algebraic
@@ -1932,7 +1932,7 @@ rematerialization.</p>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> <span class="pk-pill">Memory</span></div>
 <p>Decomposes computations across the full memory hierarchy: on-chip cache/SRAM
-tiling (<code>IndexTile</code>, rescaled-monoid FlashAttention/CCE/RBF, chunkwise scans,
+tiling (<a href="ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a>, rescaled-monoid FlashAttention/CCE/RBF, chunkwise scans,
 wavefront macro-tiles), default live-VRAM out-of-core chunking on CUDA
 (<code>memory_budget="auto"</code> via <code>cuMemGetInfo</code>), and alias-safe bufferization with
 arena packing.</p>

@@ -1952,7 +1952,7 @@
 <h1 id="language-and-types">Language and types<a class="headerlink" href="#language-and-types" title="Permanent link">&para;</a></h1>
 <p>Parakeet compiles a statically typed numerical subset of Python. Runtime values
 are typed scalars, N-dimensional arrays, or flat columnar structures such as
-<code>RaggedArray</code>, <code>MaskedArray</code>, and lookup indices. Python control flow,
+<a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a>, and lookup indices. Python control flow,
 comprehensions, helper functions, and structural containers lower onto
 coordinate-indexed array operators during call-time specialization.</p>
 <p>Tuples, fixed-key dicts, <code>@dataclass</code>es, plain classes, <code>par.nn.Module</code>,
@@ -1976,7 +1976,7 @@ for backend and autodiff boundaries):</p>
 <tbody>
 <tr>
 <td><strong>Arrays &amp; math</strong></td>
-<td><code>np.ndarray</code>, views/slices/broadcasts, ufuncs, <code>np.einsum</code>, <code>np.linalg</code>, <code>np.random</code>, <code>RaggedArray</code>, <code>MaskedArray</code>, <code>EncodedArray</code>, <code>BitPackedArray</code>, <code>par.*</code> operators</td>
+<td><code>np.ndarray</code>, views/slices/broadcasts, ufuncs, <code>np.einsum</code>, <code>np.linalg</code>, <code>np.random</code>, <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a>, <a href="../api/#parakeet.EncodedArray"><code>EncodedArray</code></a>, <a href="../api/#parakeet.BitPackedArray"><code>BitPackedArray</code></a>, <code>par.*</code> operators</td>
 <td><code>np.ndarray(dtype=object)</code>, dynamic-<code>ndim</code> ops (e.g. <code>np.squeeze(x)</code> without <code>axis=</code>), <code>np.fft</code></td>
 </tr>
 <tr>
@@ -1996,7 +1996,7 @@ for backend and autodiff boundaries):</p>
 </tr>
 <tr>
 <td><strong>Compile-time structs &amp; containers</strong></td>
-<td><code>@dataclass</code>, <code>NamedTuple</code>, plain Python classes, <code>par.nn.Module</code>, fixed string-key <code>dict</code>, <code>tuple</code>, local <code>[]</code> / <code>set()</code> / <code>defaultdict</code> (homogeneous keys), <code>FrozenHashTable</code>, <code>SortedIndex</code></td>
+<td><code>@dataclass</code>, <code>NamedTuple</code>, plain Python classes, <code>par.nn.Module</code>, fixed string-key <code>dict</code>, <code>tuple</code>, local <code>[]</code> / <code>set()</code> / <code>defaultdict</code> (homogeneous keys), <a href="../api/#parakeet.FrozenHashTable"><code>FrozenHashTable</code></a>, <a href="../api/#parakeet.SortedIndex"><code>SortedIndex</code></a></td>
 <td>Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic <code>setattr</code> / reflection</td>
 </tr>
 </tbody>
@@ -2074,7 +2074,7 @@ binary serves arrays of length <code>1_000</code> and <code>1_000_000</code> wit
 <tr>
 <td>Complex</td>
 <td><code>complex64</code>, <code>complex128</code></td>
-<td>Unboxed <code>(re, im)</code> float views across CPU, Metal (<code>complex64</code>), and CUDA; Wirtinger <code>par.grad</code> / <code>par.jvp</code></td>
+<td>Unboxed <code>(re, im)</code> float views across CPU, Metal (<code>complex64</code>), and CUDA; Wirtinger <a href="../api/#parakeet.grad"><code>par.grad</code></a> / <a href="../api/#parakeet.jvp"><code>par.jvp</code></a></td>
 </tr>
 </tbody>
 </table>
@@ -2102,7 +2102,7 @@ away during elaboration rather than allocating copies.</p>
 <tr>
 <td><code>par.RaggedArray</code></td>
 <td>Flat <code>values</code> + 1D CSR <code>offsets</code></td>
-<td>Variable-length rows, strings, and sequences; supports <code>[i]</code>, <code>[start:stop]</code>, <code>[mask]</code>, <code>[indices]</code>, and <code>par.grad</code></td>
+<td>Variable-length rows, strings, and sequences; supports <code>[i]</code>, <code>[start:stop]</code>, <code>[mask]</code>, <code>[indices]</code>, and <a href="../api/#parakeet.grad"><code>par.grad</code></a></td>
 </tr>
 <tr>
 <td><code>par.MaskedArray</code></td>
@@ -2155,9 +2155,9 @@ away during elaboration rather than allocating copies.</p>
   <code>[r for r, q in zip(reads, quals) if np.mean(q) &gt;= 25.0]</code>) lowers to two-pass
   parallel prefix-sum expansion
   (<a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a>), returning a
-  <code>RaggedArray</code> when elements are variable-length slices.</li>
+  <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a> when elements are variable-length slices.</li>
 <li><strong>Runtime dict/set comprehensions</strong> (<code>{k: v for k, v in zip(ks, vs) if v &gt; 0}</code>)
-  lower to <code>SortedIndex</code> / deduplicated sorted arrays (<code>np.unique</code>).</li>
+  lower to <a href="../api/#parakeet.SortedIndex"><code>SortedIndex</code></a> / deduplicated sorted arrays (<code>np.unique</code>).</li>
 </ul>
 <hr />
 <h2 id="compile-time-python-structs-modules">Compile-time Python structs &amp; modules<a class="headerlink" href="#compile-time-python-structs-modules" title="Permanent link">&para;</a></h2>
@@ -2190,7 +2190,7 @@ calls inline statically.</p>
 </tr>
 </tbody>
 </table>
-<p>User-defined structs work inside <code>@par.jit</code> and <code>par.grad</code> without decorators,
+<p>User-defined structs work inside <code>@par.jit</code> and <a href="../api/#parakeet.grad"><code>par.grad</code></a> without decorators,
 type annotations, or <code>__slots__</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">Portfolio</span><span class="p">:</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>  <span class="n">fee</span> <span class="o">=</span> <span class="mf">0.001</span>
@@ -2210,10 +2210,10 @@ type annotations, or <code>__slots__</code>:</p>
 <ul>
 <li>Attribute updates (<code>self.x = v</code>) functionally rebind the local compile-time
   struct inside <code>@par.jit</code> (and differentiate cleanly under <code>par.grad</code> /
-  <code>par.jvp</code>), leaving the caller's Python object unchanged. Always return
+  <a href="../api/#parakeet.jvp"><code>par.jvp</code></a>), leaving the caller's Python object unchanged. Always return
   updated structs.</li>
 <li>Walk arbitrary nested tuples, dicts, dataclasses, and <code>par.nn.Module</code> trees
-  with <code>par.tree_map</code> and <code>par.tree_map_arrays</code>.</li>
+  with <a href="../api/#parakeet.tree_map"><code>par.tree_map</code></a> and <a href="../api/#parakeet.tree_map_arrays"><code>par.tree_map_arrays</code></a>.</li>
 </ul>
 <hr />
 <h2 id="views-mutation-semantic-boundaries">Views, mutation &amp; semantic boundaries<a class="headerlink" href="#views-mutation-semantic-boundaries" title="Permanent link">&para;</a></h2>
@@ -2231,7 +2231,7 @@ type annotations, or <code>__slots__</code>:</p>
     than raising <code>NameError</code>.</li>
 <li><code>np.random</code> uses a counter-based parallel RNG (<code>par.seed(...)</code>) whose streams
     differ from NumPy's sequential MT19937/PCG64.</li>
-<li>Parallel ops run in unspecified element order; user <code>par.reduce</code> runs in
+<li>Parallel ops run in unspecified element order; user <a href="../api/#parakeet.reduce"><code>par.reduce</code></a> runs in
     parallel only when associativity is proven.</li>
 <li><strong>Fail-loud semantic hull:</strong> constructs outside the CPU or GPU hull fail at
   compile time with <code>UnsupportedError</code>, <code>TypeInferenceError</code>, <code>StaticValueError</code>,

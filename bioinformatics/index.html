@@ -1985,11 +1985,11 @@ and <a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_ass
 <td>Dense or ragged token batches for sequence models</td>
 </tr>
 <tr>
-<td><code>par.from_pysam</code> / <code>par.from_alignment_arrow</code> / <code>par.from_packed_columns</code></td>
+<td><a href="../api/#parakeet.from_pysam"><code>par.from_pysam</code></a> / <a href="../api/#parakeet.from_alignment_arrow"><code>par.from_alignment_arrow</code></a> / <a href="../api/#parakeet.from_packed_columns"><code>par.from_packed_columns</code></a></td>
 <td>Alignment snapshots, coverage, and pileup codes</td>
 </tr>
 <tr>
-<td><code>par.from_atoms</code> / <code>par.from_molecules</code> / <code>par.from_fingerprint</code></td>
+<td><a href="../api/#parakeet.from_atoms"><code>par.from_atoms</code></a> / <a href="../api/#parakeet.from_molecules"><code>par.from_molecules</code></a> / <a href="../api/#parakeet.from_fingerprint"><code>par.from_fingerprint</code></a></td>
 <td>ASE, Biotite, and RDKit structural &amp; cheminformatics inputs</td>
 </tr>
 </tbody>
@@ -2005,22 +2005,22 @@ and <a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_ass
 <tbody>
 <tr>
 <td>FASTQ k-mers &amp; read QC</td>
-<td>Multi-output <code>par.map</code> + <code>par.Alphabet</code> LUT</td>
+<td>Multi-output <a href="../api/#parakeet.map"><code>par.map</code></a> + <code>par.Alphabet</code> LUT</td>
 <td>Manual <code>parfor</code>, scratch buffers, ASCII bit-twiddling</td>
 </tr>
 <tr>
 <td>Multi-channel BAM pileup</td>
-<td>Keyed <code>IndexScatter</code> sibling fusion</td>
+<td>Keyed <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a> sibling fusion</td>
 <td>Redundant passes over alignment positions</td>
 </tr>
 <tr>
 <td>2048-bit Tanimoto screening</td>
-<td>Plain NumPy 2 <code>np.bitwise_count</code> / unpacked broadcasting + ordered <code>par.fold</code></td>
+<td>Plain NumPy 2 <code>np.bitwise_count</code> / unpacked broadcasting + ordered <a href="../api/#parakeet.fold"><code>par.fold</code></a></td>
 <td><code>O(N · M)</code> similarity matrix (unpacked 1-NN)</td>
 </tr>
 <tr>
 <td>3D protein RBF message passing</td>
-<td><a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a> + <code>par.grad</code></td>
+<td><a href="../algebra/#rescaled-monoid-tiling">Rescaled-monoid tiling</a> + <a href="../api/#parakeet.grad"><code>par.grad</code></a></td>
 <td><code>O(N²)</code> pairwise distance &amp; weight matrices</td>
 </tr>
 <tr>
@@ -2065,8 +2065,8 @@ and <a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_ass
 <a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a>  <span class="k">return</span> <span class="n">par</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="n">encode_read</span><span class="p">,</span> <span class="n">reads</span><span class="p">,</span> <span class="n">quals</span><span class="p">)</span>
 </code></pre></div>
 <h2 id="2-single-pass-multi-channel-alignment-pileup">2. Single-pass multi-channel alignment pileup<a class="headerlink" href="#2-single-pass-multi-channel-alignment-pileup" title="Permanent link">&para;</a></h2>
-<p>Six declarative <code>par.scatter_add</code> calls fuse automatically into one
-thread-privatized pass (<code>IndexScatter</code> sibling fusion):</p>
+<p>Six declarative <a href="../api/#parakeet.scatter_add"><code>par.scatter_add</code></a> calls fuse automatically into one
+thread-privatized pass (<a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a> sibling fusion):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">single_pass_pileup</span><span class="p">(</span><span class="n">ref_pos</span><span class="p">,</span> <span class="n">base_code</span><span class="p">,</span> <span class="n">phred_q</span><span class="p">,</span> <span class="n">is_rev</span><span class="p">,</span> <span class="n">contig_len</span><span class="p">):</span>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="sd">"""Accumulate A/C/G/T counts, quality sums, and reverse-strand counts across</span>
@@ -2204,7 +2204,7 @@ boundary:</p>
 </code></pre></div>
 <h2 id="4-3d-protein-coordinate-rbf-message-passing">4. 3D protein coordinate RBF message passing<a class="headerlink" href="#4-3d-protein-coordinate-rbf-message-passing" title="Permanent link">&para;</a></h2>
 <p>Uses the same <a href="../algebra/#rescaled-monoid-tiling">rescaled-monoid tiling</a> as
-FlashAttention with zero <code>O(N²)</code> buffers and full <code>par.grad</code> support:</p>
+FlashAttention with zero <code>O(N²)</code> buffers and full <a href="../api/#parakeet.grad"><code>par.grad</code></a> support:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">protein_rbf_message_passing</span><span class="p">(</span><span class="n">coords</span><span class="p">,</span> <span class="n">features</span><span class="p">,</span> <span class="n">neg_inv_2sigma2</span><span class="p">):</span>
 <a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="sd">"""3D radial-basis-function message passing over residue coordinates (N, 3).</span>
@@ -2270,12 +2270,12 @@ FlashAttention with zero <code>O(N²)</code> buffers and full <code>par.grad</co
   (<a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py"><code>examples/bio_algorithms.py</code></a>,
   <a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py"><code>examples/bio_extended.py</code></a>):
   3-state Gotoh affine-gap alignment, 64-bit Myers bit-vector edit distance,
-  <code>O(N)</code> monotone-deque minimizers, FM-index/BWT backward search, <code>par.flatmap</code>
+  <code>O(N)</code> monotone-deque minimizers, FM-index/BWT backward search, <a href="../api/#parakeet.flatmap"><code>par.flatmap</code></a>
   CIGAR expansion, profile HMM Viterbi &amp; Forward–Backward, batched Kabsch 3D
   RMSD, Ramachandran dihedrals, C-alpha contact maps, and RNA-seq EM.</li>
 <li><strong>Long-read RNA alignment &amp; quantification</strong>
   (<a href="https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py"><code>examples/patro_longread_rna.py</code></a>):
-  SSHash unitig minimizer index (<code>FrozenHashTable</code>), streaming <code>O(1)</code>/base
+  SSHash unitig minimizer index (<a href="../api/#parakeet.FrozenHashTable"><code>FrozenHashTable</code></a>), streaming <code>O(1)</code>/base
   unitig extension, Spearfish delta-mapping, and Oarfish-style EM.</li>
 <li><strong>Somatic variant assembly &amp; mutant peptide translation</strong>
   (<a href="https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py"><code>examples/isovar_assembly.py</code></a>):

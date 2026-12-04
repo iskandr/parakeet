@@ -1824,7 +1824,7 @@ once array expressions are flattened into imperative loops, high-level structure
 (independence, associativity, distributivity, reuse) is lost and must be
 recovered by dependence analysis.</p>
 <p>Parakeet keeps array programs in algebraic operator form (<code>Index*</code> / core
-operators plus <code>AlgebraicGraph</code>) through optimization and differentiation:</p>
+operators plus <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>) through optimization and differentiation:</p>
 <ol>
 <li><strong>Call-time specialization on types, layouts, and shape buckets.</strong> Python
    functions act as templates specialized on argument dtypes, array ranks,
@@ -1842,13 +1842,13 @@ operators plus <code>AlgebraicGraph</code>) through optimization and differentia
    Cross-Entropy, RBF), and chunkwise State-Space Duality run on the operator IR
    under explicit soundness guards.</li>
 <li><strong>Memory-hierarchy tiling and deep-model scaling.</strong> Repeated homogeneous
-   blocks outline into <code>CallSub</code> for $O(1)$ compile time in depth; CUDA combines
+   blocks outline into <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> for $O(1)$ compile time in depth; CUDA combines
    NVRTC, Direct PTX (<code>cuda_compiler="ptx"</code>), <code>cublasLt</code>, TF32 WMMA, Concurrent
    CUDA Graph DAGs, and live <code>memory_budget="auto"</code> out-of-core chunking.</li>
 <li><strong>Inspectable, fail-loud compilation.</strong> Unsupported constructs raise a
    source-located <code>CompileError</code> instead of silently falling back; every pass
-   is checked by <code>par.verify</code> and inspectable via <code>spec.algebra</code>,
-   <code>spec.footprint</code>, <code>par.show_rewrite</code>, and <code>par.find_broken_transform</code>.</li>
+   is checked by <a href="../api/#parakeet.verify"><code>par.verify</code></a> and inspectable via <code>spec.algebra</code>,
+   <code>spec.footprint</code>, <a href="../api/#parakeet.show_rewrite"><code>par.show_rewrite</code></a>, and <a href="../api/#parakeet.find_broken_transform"><code>par.find_broken_transform</code></a>.</li>
 </ol>
 <hr />
 <h2 id="origins-and-research-lineage">Origins<a class="headerlink" href="#origins-and-research-lineage" title="Permanent link">&para;</a></h2>
@@ -1866,7 +1866,7 @@ in <a href="https://vimeo.com/73895275">PyData '13</a> talks, and in the NYU PhD
 <a href="https://cs.nyu.edu/media/publications/rubinsteyn_alex.pdf">Alex Rubinsteyn (2014)</a>.</p>
 <p>Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that keeps
 that high-level operator-IR architecture while adding strict alias and bounds
-checking, <code>AlgebraicGraph</code> property inference and GVE, composable automatic
+checking, <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a> property inference and GVE, composable automatic
 differentiation, Apple Metal and NVIDIA CUDA backends (with <code>cublasLt</code>, Direct
 PTX, and Concurrent CUDA Graph DAGs), native PyTorch/pandas/Arrow interop, and
 bounded-VRAM algebraic streaming.</p>
@@ -1887,11 +1887,11 @@ with the codebase:</p>
   <a href="../autodiff/">Automatic differentiation</a>). Refused loudly: <code>break</code>/<code>continue</code>
   over differentiated state, runtime <code>if</code> branches with array stores or exits,
   <code>cumprod</code>, <code>convolve</code>, arbitrary indexed overwrites (<code>out[idx] = v</code>), and
-  reverse-over-reverse through non-scalar <code>par.map</code> bodies.</li>
+  reverse-over-reverse through non-scalar <a href="../api/#parakeet.map"><code>par.map</code></a> bodies.</li>
 <li><strong>GPUs &amp; scheduling:</strong> Apple Metal lacks hardware <code>float64</code> (fails fast at
   compile time under <code>device_fallback="error"</code> or warns with CPU fallback);
   parallel bodies that dynamically allocate heap arrays per thread stay on CPU;
-  tile sizes are chosen analytically from <code>TargetProfile</code> rather than online
+  tile sizes are chosen analytically from <a href="../api/#parakeet.TargetProfile"><code>TargetProfile</code></a> rather than online
   autotuning; chunkwise <code>TileScan</code> covers affine and bilinear recurrences rather
   than arbitrary nonlinear scans.</li>
 </ul>

@@ -2053,7 +2053,7 @@ how parallel loops, matrix contractions, and device memory execute.</p>
 <h2 id="multi-core-cpu">Multi-core CPU<a class="headerlink" href="#multi-core-cpu" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Outermost parallelism &amp; SIMD:</strong> array expressions, comprehensions,
-  <code>par.map</code>, <code>par.allpairs</code>, <code>par.imap</code>, <code>par.parfor</code>, and associative
+  <a href="../api/#parakeet.map"><code>par.map</code></a>, <a href="../api/#parakeet.allpairs"><code>par.allpairs</code></a>, <a href="../api/#parakeet.imap"><code>par.imap</code></a>, <a href="../api/#parakeet.parfor"><code>par.parfor</code></a>, and associative
   reductions split across <code>config.num_threads</code> threads (default: all cores)
   when loop length reaches <code>2 * config.parallel_grain</code> (default <code>8,192</code> per
   chunk). Inner loops emit vectorizable SIMD pragmas (<code>#pragma omp simd</code>).</li>
@@ -2107,12 +2107,12 @@ complex, and integers).</p>
 <ul>
 <li><strong><code>"nvrtc"</code> (default):</strong> compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under <code>config.cache_dir</code>.</li>
-<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from lowered <code>ParLoop</code> IR for
+<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from lowered <a href="../ir-reference/#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
-  inline <code>exp</code>/<code>log</code>/<code>tanh</code>, <code>float16</code>/<code>bfloat16</code>, and SIMT <code>SharedTilePlan</code>
+  inline <code>exp</code>/<code>log</code>/<code>tanh</code>, <code>float16</code>/<code>bfloat16</code>, and SIMT <a href="../ir-reference/#parakeet.syntax.ir.SharedTilePlan"><code>SharedTilePlan</code></a>
   GEMM/contraction kernels (loaded through the CUDA driver JIT — 93.2% of FP32
   nanoGPT kernels), falling back cleanly to NVRTC for WMMA Tensor Core and
-  <code>MonoidalTilePlan</code> kernels.</li>
+  <a href="../ir-reference/#parakeet.syntax.ir.MonoidalTilePlan"><code>MonoidalTilePlan</code></a> kernels.</li>
 <li><strong><code>"nvcc"</code>:</strong> compiles via standalone <code>nvcc --cubin -O3</code> when installed on
   <code>PATH</code>.</li>
 </ul>
@@ -2156,7 +2156,7 @@ key while non-control scalars (such as optimizer step counters) update in place
 across replays. Control DAG construction with <code>PARAKEET_CUDA_GRAPH_DAG</code> (enabled
 by default; set <code>PARAKEET_CUDA_GRAPH_DAG=0</code> for strictly linear graph edges).</p>
 <h3 id="target-hull-checks-ci-simulator">Target-hull checks &amp; CI simulator<a class="headerlink" href="#target-hull-checks-ci-simulator" title="Permanent link">&para;</a></h3>
-<p>Before GPU codegen, <code>par.verify_target_hull</code> checks GPU constraints (such as no
+<p>Before GPU codegen, <a href="../api/#parakeet.verify_target_hull"><code>par.verify_target_hull</code></a> checks GPU constraints (such as no
 dynamic per-thread heap allocation or Metal's 28-buffer limit). Configure
 fallback behavior with <code>config.device_fallback</code>: <code>"error"</code> (default on explicit
 GPU backends), <code>"warn"</code> (CPU fallback + <code>FallbackWarning</code>), or <code>"silent"</code>.</p>
@@ -2188,9 +2188,9 @@ device pointers zero-copy directly on PyTorch's active stream (see
 (default <code>32,768</code>).</p>
 <hr />
 <h2 id="vram-budget-streaming">VRAM footprint estimation &amp; out-of-core streaming<a class="headerlink" href="#vram-budget-streaming" title="Permanent link">&para;</a></h2>
-<p>For the full <code>ExecutionEngine</code> architecture (<code>direct</code>, <code>chunked_1stream</code>, and
+<p>For the full <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> architecture (<code>direct</code>, <code>chunked_1stream</code>, and
 <code>chunked_2stream</code> dispatch, the live VRAM pressure degradation ladder,
-<code>VendorLibRegistry</code> workspace accounting, and the streaming I/O boundary), see
+<a href="../api/#parakeet.backends.vendor_libs.VendorLibRegistry"><code>VendorLibRegistry</code></a> workspace accounting, and the streaming I/O boundary), see
 <a href="../execution-engine/">Execution Engine</a>.</p>
 <p>Estimate peak live memory (inputs plus sweep-line peak intermediate buffers)
 directly on a specialization via <code>spec.footprint</code> (or via the standalone helper
@@ -2223,7 +2223,7 @@ directly on a specialization via <code>spec.footprint</code> (or via the standal
 <p>When estimated peak bytes exceed the active memory budget:</p>
 <ol>
 <li><strong>Automatic algebraic chunked streaming:</strong> using proven laws from
-   <code>AlgebraicGraph</code> and <code>algebraic_properties</code>, Parakeet automatically
+   <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a> and <code>algebraic_properties</code>, Parakeet automatically
    strip-mines <strong>elementwise maps</strong>, <strong>associative reductions</strong> (<code>+</code>, <code>*</code>,
    <code>min</code>, <code>max</code>, <code>logaddexp</code>, bitwise), and <strong>associative prefix scans</strong> along
    axis 0 into chunks that fit within the budget, transferring and combining

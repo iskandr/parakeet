@@ -1902,7 +1902,7 @@ minimal changes. Four principles cover almost every difference:</p>
 <tr>
 <td><code>list[np.ndarray]</code> of variable lengths</td>
 <td><code>par.RaggedArray.from_sequences(rows)</code> (or pass <code>list[str]</code> directly)</td>
-<td>Packs variable-length rows into CSR <code>RaggedArray</code> for parallel <code>IndexExpand</code></td>
+<td>Packs variable-length rows into CSR <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a> for parallel <a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a></td>
 </tr>
 <tr>
 <td><code>rng = np.random.default_rng(); rng.normal(...)</code></td>
@@ -1938,7 +1938,7 @@ with <code>@par.torch_op</code>:</p>
 </tr>
 <tr>
 <td>Pure NumPy/Parakeet training loop (no PyTorch dependency)</td>
-<td><code>par.nn.Module</code> + <code>par.value_and_grad</code> + <code>par.optim.Adam</code> + <code>par.to_device(..., backend="cuda")</code></td>
+<td><code>par.nn.Module</code> + <a href="../api/#parakeet.value_and_grad"><code>par.value_and_grad</code></a> + <code>par.optim.Adam</code> + <code>par.to_device(..., backend="cuda")</code></td>
 </tr>
 <tr>
 <td><code>torch.nn.Dropout(p=0.1)</code> during training</td>
@@ -1989,11 +1989,11 @@ PyCapsules on pandas 3+ and Arrow / ExtensionArray / NumPy adapters on pandas
 <tr>
 <td><code>df.groupby("k")["v"].agg(["sum", "mean", "count"])</code></td>
 <td>Supported directly</td>
-<td>Fuses into one multi-channel <code>IndexScatter</code></td>
+<td>Fuses into one multi-channel <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a></td>
 </tr>
 <tr>
 <td><code>df["x"].fillna("unknown")</code> on float column</td>
-<td>Keep numeric sentinel (<code>fillna(0.0)</code>) or nullable <code>MaskedArray</code></td>
+<td>Keep numeric sentinel (<code>fillna(0.0)</code>) or nullable <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a></td>
 <td>Column dtypes are static</td>
 </tr>
 <tr>
@@ -2031,7 +2031,7 @@ scratch buffers because Numba's array fusion is narrower.</p>
   <code>par.map(f, x)</code>, or explicit <code>par.parfor(f, n)</code>.</li>
 <li>Plain <code>for t in range(T): s = a * s + b * x[t]</code> recurrences parallelize
   automatically via chunkwise scans — no manual prefix-sum rewrite needed.</li>
-<li>Use <code>par.scatter_reduce</code> or <code>np.add.at</code> for race-free thread-privatized CPU
+<li>Use <a href="../api/#parakeet.scatter_reduce"><code>par.scatter_reduce</code></a> or <code>np.add.at</code> for race-free thread-privatized CPU
   histograms and atomic CUDA scatters.</li>
 <li>No <code>nopython=True</code> flag or manual type signatures are needed: <code>@par.jit</code> never
   silently falls back to Python objects.</li>
