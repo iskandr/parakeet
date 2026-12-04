@@ -13,23 +13,12 @@ import parakeet as par
 from parakeet.api import _Memory, get_backend
 from parakeet.frontend.elab import Options
 from parakeet.ndtypes import Bool, Float64, Int64
+from parakeet.ssa import ir as ssa
 from parakeet.ssa import (
   RecurInitRegion,
   SetItem,
   SetSlice,
   SliceView,
-  SSAConst,
-  SSAExpand,
-  SSAFunction,
-  SSAIf,
-  SSALiteralTensor,
-  SSAMap,
-  SSAPhi,
-  SSARecur,
-  SSAReduce,
-  SSAScatter,
-  SSAScatterUpdate,
-  SSAVal,
   TensorGet,
   TensorType,
   bufferize_ssa_to_ir,
@@ -52,7 +41,7 @@ from parakeet.transforms.verify import verify as verify_ir
 # ---------------------------------------------------------------------------
 
 
-def _compile_ssa(ssa_fn: SSAFunction, backend_name: str = "c"):
+def _compile_ssa(ssa_fn: ssa.Function, backend_name: str = "c"):
   """Verify ``ssa_fn``, bufferize to ``ir.Function``, verify IR, run pipeline, and compile."""
   verify_ssa(ssa_fn, f"pre-bufferize ({ssa_fn.name})")
   ir_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn), f"post-bufferize ({ssa_fn.name})")
@@ -148,7 +137,7 @@ def _make_fold(op: str, val: ir.Expr, dtype=Float64, init: ir.Expr | None = None
 
 
 def _check_dot_product_and_fd(
-  ssa_fn: SSAFunction,
+  ssa_fn: ssa.Function,
   primal_args: list,
   wrt_indices: list[int],
   *,
@@ -159,7 +148,7 @@ def _check_dot_product_and_fd(
   atol: float = 1e-6,
   check_fd: bool = True,
   rematerialize: bool = True,
-) -> tuple[SSAFunction, SSAFunction]:
+) -> tuple[ssa.Function, ssa.Function]:
   """Verify strict ``<Jv, w> == <v, J^T w>`` AND finite-diff JVP parity across backends!"""
   rng = np.random.default_rng(seed)
   jvp_fn = verify_ssa(ssa_jvp(ssa_fn, wrt=wrt_indices), "jvp")
@@ -230,30 +219,30 @@ def _check_dot_product_and_fd(
 
 
 # ---------------------------------------------------------------------------
-# 1. SSAMap: Elementwise, Matmul, Broadcast, Transpose, Repeated Gather, Partial Slice
+# 1. ssa.Map: Elementwise, Matmul, Broadcast, Transpose, Repeated Gather, Partial Slice
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_map_elementwise_and_zero_nan_guards():
   """Elementwise nonlinear ops + zero-NaN singular guard (select(x > 0, sqrt(x), 0.0) at x = 0)."""
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
-  y = SSAVal("y", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
+  y = ssa.Val("y", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
   xv = TensorGet(x, (i,))
   yv = TensorGet(y, (i,))
   # Mix of sin, cos, exp, tanh, log(abs+1), div, pow, max, select(x>0, sqrt(x), 0)
-  z0 = SSAVal("z0", Float64)
-  z1 = SSAVal("z1", Float64)
-  out = SSAVal("out", TensorType(Float64, (n,)))
+  z0 = ssa.Val("z0", Float64)
+  z1 = ssa.Val("z1", Float64)
+  out = ssa.Val("out", TensorType(Float64, (n,)))
   safe_sqrt = ops.select(
     ops.cmp("gt", xv, ir.Const(0.0, Float64)),
     ops.prim("sqrt", (xv,), Float64),
     ir.Const(0.0, Float64),
   )
   body = [
-    SSAConst(z0, ops.prim("add", (ops.prim("sin", (xv,), Float64), ops.prim("tanh", (yv,), Float64)), Float64)),
-    SSAConst(
+    ssa.Const(z0, ops.prim("add", (ops.prim("sin", (xv,), Float64), ops.prim("tanh", (yv,), Float64)), Float64)),
+    ssa.Const(
       z1,
       ops.prim(
         "div",
@@ -277,7 +266,7 @@ def test_ssa_ad_map_elementwise_and_zero_nan_guards():
     ),
     Float64,
   )
-  fn = SSAFunction("map_elem", [n, x, y], [SSAMap((n,), (i,), body, (out,), (yield_e,))], [out])
+  fn = ssa.Function("map_elem", [n, x, y], [ssa.Map((n,), (i,), body, (out,), (yield_e,))], [out])
 
   # Test smooth interior points for dot-product + FD
   rng = np.random.default_rng(1)
@@ -298,18 +287,18 @@ def test_ssa_ad_map_elementwise_and_zero_nan_guards():
 def test_ssa_ad_map_matmul_broadcast_and_transpose():
   """Matmul contraction + broadcast + transpose."""
   m, k, n = ir.Var("M", Int64), ir.Var("K", Int64), ir.Var("N", Int64)
-  a = SSAVal("A", TensorType(Float64, (m, k)))
-  b = SSAVal("B", TensorType(Float64, (k, n)))
-  bias = SSAVal("bias", TensorType(Float64, (n,)))
+  a = ssa.Val("A", TensorType(Float64, (m, k)))
+  b = ssa.Val("B", TensorType(Float64, (k, n)))
+  bias = ssa.Val("bias", TensorType(Float64, (n,)))
 
   i, j, kk = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("kk", Int64)
-  acc = SSAVal("acc", Float64)
-  c = SSAVal("C", TensorType(Float64, (m, n)))
-  mm = SSAMap(
+  acc = ssa.Val("acc", Float64)
+  c = ssa.Val("C", TensorType(Float64, (m, n)))
+  mm = ssa.Map(
     (m, n),
     (i, j),
     [
-      SSAReduce(
+      ssa.Reduce(
         (k,),
         (kk,),
         (_make_fold("add", ops.prim("mul", (TensorGet(a, (i, kk)), TensorGet(b, (kk, j))), Float64)),),
@@ -322,10 +311,10 @@ def test_ssa_ad_map_matmul_broadcast_and_transpose():
   )
   # Transpose C -> CT: (N, M)
   ti, tj = ir.Var("ti", Int64), ir.Var("tj", Int64)
-  ct = SSAVal("CT", TensorType(Float64, (n, m)))
-  tr = SSAMap((n, m), (ti, tj), [], (ct,), (TensorGet(c, (tj, ti)),))
+  ct = ssa.Val("CT", TensorType(Float64, (n, m)))
+  tr = ssa.Map((n, m), (ti, tj), [], (ct,), (TensorGet(c, (tj, ti)),))
 
-  fn = SSAFunction("mm_bcast_tr", [m, k, n, a, b, bias], [mm, tr], [ct])
+  fn = ssa.Function("mm_bcast_tr", [m, k, n, a, b, bias], [mm, tr], [ct])
   rng = np.random.default_rng(2)
   A = rng.standard_normal((5, 4))
   B = rng.standard_normal((4, 6))
@@ -337,58 +326,58 @@ def test_ssa_ad_repeated_gather_and_partial_injective_slice():
   """Tricky cases from spec: repeated gather idx=[0, 0, 2, 0] + partial injective slice x[1:6:2]."""
   n = ir.Var("N", Int64)
   m = ir.Var("M", Int64)
-  x = SSAVal("X", TensorType(Float64, (n,)))
-  idx_t = SSAVal("idx", TensorType(Int64, (m,)))
+  x = ssa.Val("X", TensorType(Float64, (n,)))
+  idx_t = ssa.Val("idx", TensorType(Int64, (m,)))
   i = ir.Var("i", Int64)
-  y = SSAVal("Y", TensorType(Float64, (m,)))
-  gather_map = SSAMap(
+  y = ssa.Val("Y", TensorType(Float64, (m,)))
+  gather_map = ssa.Map(
     (m,), (i,), [], (y,), (ops.prim("pow", (TensorGet(x, (TensorGet(idx_t, (i,)),)), ir.Const(2.0, Float64)), Float64),)
   )
-  fn_gather = SSAFunction("repeated_gather", [n, m, x, idx_t], [gather_map], [y])
+  fn_gather = ssa.Function("repeated_gather", [n, m, x, idx_t], [gather_map], [y])
 
   xv = np.array([1.5, -2.0, 3.0, 0.5, -1.0, 2.5], dtype=np.float64)
   idx_arr = np.array([0, 0, 2, 0], dtype=np.int64)
   _, vjp_gather = _check_dot_product_and_fd(fn_gather, [6, 4, xv, idx_arr], wrt_indices=[2])
-  # Verify exact duplicate accumulation via SSAScatter(add)!
-  assert any(isinstance(s, SSAScatter) for s in walk_ssa_stmts(vjp_gather.body))
+  # Verify exact duplicate accumulation via ssa.Scatter(add)!
+  assert any(isinstance(s, ssa.Scatter) for s in walk_ssa_stmts(vjp_gather.body))
   _, dx = _compile_ssa(vjp_gather, "c")(6, 4, xv, idx_arr, np.array([1.0, 2.0, 3.0, 4.0]))
   # d/dx[0] = (1+2+4) * 2 * 1.5 = 21.0; d/dx[2] = 3 * 2 * 3.0 = 18.0; others = 0.0
   np.testing.assert_allclose(dx, [21.0, 0.0, 18.0, 0.0, 0.0, 0.0], rtol=1e-12, atol=1e-12)
 
-  # Partial injective slice via SSAMap: Y[k] = X[1 + 2*k] for k in 0..3 -> indices 1, 3, 5
+  # Partial injective slice via ssa.Map: Y[k] = X[1 + 2*k] for k in 0..3 -> indices 1, 3, 5
   s_len = ir.Var("S", Int64)
   k = ir.Var("k", Int64)
-  ys = SSAVal("Ys", TensorType(Float64, (s_len,)))
-  slice_map = SSAMap(
+  ys = ssa.Val("Ys", TensorType(Float64, (s_len,)))
+  slice_map = ssa.Map(
     (s_len,),
     (k,),
     [],
     (ys,),
     (TensorGet(x, (ops.iadd(ops.ONE, ops.imul(k, ir.Const(2, Int64))),)),),
   )
-  fn_slice = SSAFunction("partial_slice_map", [n, s_len, x], [slice_map], [ys])
+  fn_slice = ssa.Function("partial_slice_map", [n, s_len, x], [slice_map], [ys])
   _, vjp_slice = _check_dot_product_and_fd(fn_slice, [7, 3, np.arange(7, dtype=np.float64)], wrt_indices=[2])
   _, dxs = _compile_ssa(vjp_slice, "c")(7, 3, np.arange(7, dtype=np.float64), np.array([10.0, 20.0, 30.0]))
   np.testing.assert_allclose(dxs, [0.0, 10.0, 0.0, 20.0, 0.0, 30.0, 0.0], rtol=1e-12, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------
-# 2. SSAReduce: add, max/min (with ties!), mul (with 0/1/2+ zeros!), online_lse, custom Fold+Carry
+# 2. ssa.Reduce: add, max/min (with ties!), mul (with 0/1/2+ zeros!), online_lse, custom Fold+Carry
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_reduce_add_max_min_mul_and_online_lse():
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
 
   # 1. add (with where guard)
-  s_add = SSAVal("s_add", Float64)
-  fn_add = SSAFunction(
+  s_add = ssa.Val("s_add", Float64)
+  fn_add = ssa.Function(
     "red_add",
     [n, x],
     [
-      SSAReduce(
+      ssa.Reduce(
         (n,),
         (i,),
         (_make_fold("add", ops.prim("pow", (TensorGet(x, (i,)), ir.Const(2.0, Float64)), Float64)),),
@@ -402,17 +391,17 @@ def test_ssa_ad_reduce_add_max_min_mul_and_online_lse():
   rng = np.random.default_rng(3)
   xa = np.array([1.2, -1.0, 0.4, 2.1, -0.8, 0.9], dtype=np.float64)
   jvp_add, _ = _check_dot_product_and_fd(fn_add, [6, xa], wrt_indices=[1])
-  # Ensure JVP of add emits a parallel SSAReduce (never sequential loop)
-  assert any(isinstance(s, SSAReduce) for s in walk_ssa_stmts(jvp_add.body))
+  # Ensure JVP of add emits a parallel ssa.Reduce (never sequential loop)
+  assert any(isinstance(s, ssa.Reduce) for s in walk_ssa_stmts(jvp_add.body))
 
   # 2. max & min (both distinct AND tied extrema!)
   for op_name in ("max", "min"):
     ii = ir.Var("i", Int64)
-    r_mm = SSAVal(f"r_{op_name}", Float64)
-    fn_mm = SSAFunction(
+    r_mm = ssa.Val(f"r_{op_name}", Float64)
+    fn_mm = ssa.Function(
       f"red_{op_name}",
       [n, x],
-      [SSAReduce((n,), (ii,), (_make_fold(op_name, TensorGet(x, (ii,))),), [], (r_mm,))],
+      [ssa.Reduce((n,), (ii,), (_make_fold(op_name, TensorGet(x, (ii,))),), [], (r_mm,))],
       [r_mm],
     )
     # Distinct extrema (FD valid!)
@@ -428,9 +417,9 @@ def test_ssa_ad_reduce_add_max_min_mul_and_online_lse():
 
   # 3. mul (0 zeros, 1 zero, 2+ zeros — zero NaNs!)
   im = ir.Var("i", Int64)
-  r_mul = SSAVal("r_mul", Float64)
-  fn_mul = SSAFunction(
-    "red_mul", [n, x], [SSAReduce((n,), (im,), (_make_fold("mul", TensorGet(x, (im,))),), [], (r_mul,))], [r_mul]
+  r_mul = ssa.Val("r_mul", Float64)
+  fn_mul = ssa.Function(
+    "red_mul", [n, x], [ssa.Reduce((n,), (im,), (_make_fold("mul", TensorGet(x, (im,))),), [], (r_mul,))], [r_mul]
   )
   for arr in (
     np.array([1.5, -2.0, 3.0, 0.5], dtype=np.float64),  # 0 zeros
@@ -445,15 +434,15 @@ def test_ssa_ad_reduce_add_max_min_mul_and_online_lse():
 
   # 4. online_lse (standalone m, l and smooth logsumexp = m + log(l))
   il = ir.Var("i", Int64)
-  rm = SSAVal("m", Float64)
-  rl = SSAVal("l", Float64)
-  lse = SSAVal("lse", Float64)
-  fn_lse = SSAFunction(
+  rm = ssa.Val("m", Float64)
+  rl = ssa.Val("l", Float64)
+  lse = ssa.Val("lse", Float64)
+  fn_lse = ssa.Function(
     "red_online_lse",
     [n, x],
     [
-      SSAReduce((n,), (il,), (make_online_lse_fold(TensorGet(x, (il,)), Float64),), [], (rm, rl)),
-      SSAConst(lse, ops.prim("add", (rm, ops.prim("log", (rl,), Float64)), Float64)),
+      ssa.Reduce((n,), (il,), (make_online_lse_fold(TensorGet(x, (il,)), Float64),), [], (rm, rl)),
+      ssa.Const(lse, ops.prim("add", (rm, ops.prim("log", (rl,), Float64)), Float64)),
     ],
     [lse],
   )
@@ -465,7 +454,7 @@ def test_ssa_ad_reduce_add_max_min_mul_and_online_lse():
 def test_ssa_ad_reduce_custom_fold_carry():
   """Custom general Fold + Carry (sum of x and sum of x^2 with coupled nonlinear combiner)."""
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
   # Coupled 2-field associative monoid: (s1, s2) where s1 = sum(x), s2 = sum(x^2)
   # Combine: s1_new = a + b, s2_new = ca + cb + 0.1 * a * b (custom nonlinear combiner!)
@@ -490,14 +479,14 @@ def test_ssa_ad_reduce_custom_fold_carry():
   fold = ir.Fold(
     r, xv, a, b, [], ops.prim("add", (a, b), Float64), init=ir.Const(0.0, Float64), op=None, carries=[carry]
   )
-  r1, r2 = SSAVal("r1", Float64), SSAVal("r2", Float64)
-  out = SSAVal("out", Float64)
-  fn = SSAFunction(
+  r1, r2 = ssa.Val("r1", Float64), ssa.Val("r2", Float64)
+  out = ssa.Val("out", Float64)
+  fn = ssa.Function(
     "custom_fold_carry",
     [n, x],
     [
-      SSAReduce((n,), (i,), (fold,), [], (r1, r2), parallel=False),
-      SSAConst(out, ops.prim("add", (r1, r2), Float64)),
+      ssa.Reduce((n,), (i,), (fold,), [], (r1, r2), parallel=False),
+      ssa.Const(out, ops.prim("add", (r1, r2), Float64)),
     ],
     [out],
   )
@@ -506,21 +495,21 @@ def test_ssa_ad_reduce_custom_fold_carry():
 
 
 # ---------------------------------------------------------------------------
-# 3. SSARecur: 1D scan, 1D affine EMA, coupled 2-state recurrence, 2D wavefront DP with band
+# 3. ssa.Recur: 1D scan, 1D affine EMA, coupled 2-state recurrence, 2D wavefront DP with band
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_recur_1d_scan_ema_and_coupled_two_state():
   """1D nonlinear scan, 1D affine EMA with active init, and coupled 2-state recurrence."""
   t_dim = ir.Var("T", Int64)
-  x = SSAVal("x", TensorType(Float64, (t_dim,)))
-  init_s = SSAVal("h0", Float64)
+  x = ssa.Val("x", TensorType(Float64, (t_dim,)))
+  init_s = ssa.Val("h0", Float64)
 
   # 1. 1D affine EMA with active boundary init_s
   i = ir.Var("t", Int64)
   prev = ir.Var("prev", Float64)
-  y_ema = SSAVal("y_ema", TensorType(Float64, (t_dim,)))
-  ema_recur = SSARecur(
+  y_ema = ssa.Val("y_ema", TensorType(Float64, (t_dim,)))
+  ema_recur = ssa.Recur(
     shape=(t_dim,),
     indices=(i,),
     offsets=((-1,),),
@@ -541,19 +530,19 @@ def test_ssa_ad_recur_1d_scan_ema_and_coupled_two_state():
     ),
     initial=(init_s,),
   )
-  fn_ema = SSAFunction("recur_ema", [t_dim, x, init_s], [ema_recur], [y_ema])
+  fn_ema = ssa.Function("recur_ema", [t_dim, x, init_s], [ema_recur], [y_ema])
   rng = np.random.default_rng(4)
   xv = rng.standard_normal(10)
   _, vjp_ema = _check_dot_product_and_fd(fn_ema, [10, xv, 0.75], wrt_indices=[1, 2])
-  # Verify VJP emitted a reversed-cone SSARecur with offset ((1,),) and normal (-1,)!
-  rev_recurs = [s for s in walk_ssa_stmts(vjp_ema.body) if isinstance(s, SSARecur) and s.offsets == ((1,),)]
+  # Verify VJP emitted a reversed-cone ssa.Recur with offset ((1,),) and normal (-1,)!
+  rev_recurs = [s for s in walk_ssa_stmts(vjp_ema.body) if isinstance(s, ssa.Recur) and s.offsets == ((1,),)]
   assert rev_recurs and rev_recurs[0].normal == (-1,)
 
   # 2. Coupled 2-state nonlinear recurrence: h[t] = tanh(0.6*h[t-1] + 0.3*c[t-1] + x[t]), c[t] = 0.5*c[t-1] + h[t-1]*x[t]
   i2 = ir.Var("t", Int64)
   ph, pc = ir.Var("ph", Float64), ir.Var("pc", Float64)
-  yh = SSAVal("yh", TensorType(Float64, (t_dim,)))
-  yc = SSAVal("yc", TensorType(Float64, (t_dim,)))
+  yh = ssa.Val("yh", TensorType(Float64, (t_dim,)))
+  yc = ssa.Val("yc", TensorType(Float64, (t_dim,)))
   xt = TensorGet(x, (i2,))
   h_next = ops.prim(
     "tanh",
@@ -581,7 +570,7 @@ def test_ssa_ad_recur_1d_scan_ema_and_coupled_two_state():
     (ops.prim("mul", (ir.Const(0.5, Float64), pc), Float64), ops.prim("mul", (ph, xt), Float64)),
     Float64,
   )
-  coupled_recur = SSARecur(
+  coupled_recur = ssa.Recur(
     shape=(t_dim,),
     indices=(i2,),
     offsets=((-1,),),
@@ -593,20 +582,20 @@ def test_ssa_ad_recur_1d_scan_ema_and_coupled_two_state():
     next_vals=(h_next, c_next),
     initial=(init_s, ir.Const(0.2, Float64)),
   )
-  fn_coupled = SSAFunction("recur_2state", [t_dim, x, init_s], [coupled_recur], [yh, yc])
+  fn_coupled = ssa.Function("recur_2state", [t_dim, x, init_s], [coupled_recur], [yh, yc])
   _check_dot_product_and_fd(fn_coupled, [8, rng.standard_normal(8), -0.4], wrt_indices=[1, 2])
 
 
 def test_ssa_ad_recur_2d_wavefront_dp_and_band():
   """2D wavefront DP with 3 offsets, boundary init_regions, nonlinear step, and diagonal band."""
   m, n = ir.Var("M", Int64), ir.Var("N", Int64)
-  score = SSAVal("score", TensorType(Float64, (m, n)))
-  b_top = SSAVal("b_top", Float64)
-  b_left = SSAVal("b_left", Float64)
+  score = ssa.Val("score", TensorType(Float64, (m, n)))
+  b_top = ssa.Val("b_top", Float64)
+  b_left = ssa.Val("b_left", Float64)
 
   wi, wj = ir.Var("i", Int64), ir.Var("j", Int64)
   pt, pl, pd = ir.Var("pt", Float64), ir.Var("pl", Float64), ir.Var("pd", Float64)
-  res = SSAVal("dp_out", Float64)
+  res = ssa.Val("dp_out", Float64)
   # Smooth soft-DP step: 0.3*top + 0.3*left + 0.4*tanh(diag) + score[i, j]
   nv = ops.prim(
     "add",
@@ -631,7 +620,7 @@ def test_ssa_ad_recur_2d_wavefront_dp_and_band():
     Float64,
   )
   # 1. Unbanded 2D wavefront DP
-  wf = SSARecur(
+  wf = ssa.Recur(
     shape=(m, n),
     indices=(wi, wj),
     offsets=((-1, 0), (0, -1), (-1, -1)),
@@ -647,7 +636,7 @@ def test_ssa_ad_recur_2d_wavefront_dp_and_band():
     next_vals=(nv,),
     initial=(ir.Const(0.0, Float64),),
   )
-  fn_wf = SSAFunction("wf_2d", [m, n, score, b_top, b_left], [wf], [res])
+  fn_wf = ssa.Function("wf_2d", [m, n, score, b_top, b_left], [wf], [res])
   rng = np.random.default_rng(5)
   sc_arr = rng.standard_normal((5, 6))
   _, vjp_wf = _check_dot_product_and_fd(fn_wf, [5, 6, sc_arr, 0.25, -0.5], wrt_indices=[2, 3, 4])
@@ -663,7 +652,7 @@ def test_ssa_ad_recur_2d_wavefront_dp_and_band():
   # 2. Banded 2D wavefront DP (band = 2)
   wi2, wj2 = ir.Var("i", Int64), ir.Var("j", Int64)
   pt2, pl2, pd2 = ir.Var("pt", Float64), ir.Var("pl", Float64), ir.Var("pd", Float64)
-  res2 = SSAVal("dp_band", Float64)
+  res2 = ssa.Val("dp_band", Float64)
   nv2 = ops.prim(
     "add",
     (
@@ -679,7 +668,7 @@ def test_ssa_ad_recur_2d_wavefront_dp_and_band():
     ),
     Float64,
   )
-  wf_band = SSARecur(
+  wf_band = ssa.Recur(
     shape=(m, n),
     indices=(wi2, wj2),
     offsets=((-1, 0), (0, -1), (-1, -1)),
@@ -696,24 +685,24 @@ def test_ssa_ad_recur_2d_wavefront_dp_and_band():
     next_vals=(nv2,),
     initial=(ir.Const(0.0, Float64),),
   )
-  fn_wf_band = SSAFunction("wf_2d_band", [m, n, score, b_top, b_left], [wf_band], [res2])
+  fn_wf_band = ssa.Function("wf_2d_band", [m, n, score, b_top, b_left], [wf_band], [res2])
   _check_dot_product_and_fd(fn_wf_band, [5, 5, rng.standard_normal((5, 5)), 0.3, -0.2], wrt_indices=[2, 3, 4])
 
 
 # ---------------------------------------------------------------------------
-# 4. SSAExpand: 0/1 Filter + 1-to-K Ragged Expand
+# 4. ssa.Expand: 0/1 Filter + 1-to-K Ragged Expand
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_expand_filter_and_ragged():
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
 
   # 1. 0/1 boolean filter: sum(x[x > 0.2]^2)
   fi = ir.Var("fi", Int64)
-  nnz = SSAVal("nnz", Int64)
-  f_idx = SSAVal("f_idx", TensorType(Int64, (nnz,)))
-  filt = SSAExpand(
+  nnz = ssa.Val("nnz", Int64)
+  f_idx = ssa.Val("f_idx", TensorType(Int64, (nnz,)))
+  filt = ssa.Expand(
     shape=(n,),
     indices=(fi,),
     count_body=[],
@@ -725,8 +714,8 @@ def test_ssa_ad_expand_filter_and_ragged():
     keep_expr=ops.cmp("gt", TensorGet(x, (fi,)), ir.Const(0.2, Float64)),
   )
   k = ir.Var("k", Int64)
-  vals = SSAVal("vals", TensorType(Float64, (nnz,)))
-  gather = SSAMap(
+  vals = ssa.Val("vals", TensorType(Float64, (nnz,)))
+  gather = ssa.Map(
     (nnz,),
     (k,),
     [],
@@ -734,23 +723,23 @@ def test_ssa_ad_expand_filter_and_ragged():
     (ops.prim("pow", (TensorGet(x, (TensorGet(f_idx, (k,)),)), ir.Const(2.0, Float64)), Float64),),
   )
   rk = ir.Var("rk", Int64)
-  s_out = SSAVal("s_out", Float64)
-  red = SSAReduce((nnz,), (rk,), (_make_fold("add", TensorGet(vals, (rk,))),), [], (s_out,))
-  fn_filt = SSAFunction("expand_filter", [n, x], [filt, gather, red], [s_out])
+  s_out = ssa.Val("s_out", Float64)
+  red = ssa.Reduce((nnz,), (rk,), (_make_fold("add", TensorGet(vals, (rk,))),), [], (s_out,))
+  fn_filt = ssa.Function("expand_filter", [n, x], [filt, gather, red], [s_out])
   xf = np.array([-0.5, 1.2, 0.0, 2.3, -1.1, 0.8], dtype=np.float64)
   _check_dot_product_and_fd(fn_filt, [6, xf], wrt_indices=[1])
 
   # 2. 1-to-K ragged expand: emit(i, k) = x[i] * (k + 1) + sin(x[i]) -> sum(flat^2)
-  counts = SSAVal("counts", TensorType(Int64, (n,)))
+  counts = ssa.Val("counts", TensorType(Int64, (n,)))
   ei = ir.Var("ei", Int64)
   ek = ir.Var("ek", Int64)
-  tot = SSAVal("tot", Int64)
-  offs = SSAVal("offs", TensorType(Int64, (ops.iadd(n, ops.ONE),)))
-  flat = SSAVal("flat", TensorType(Float64, (tot,)))
+  tot = ssa.Val("tot", Int64)
+  offs = ssa.Val("offs", TensorType(Int64, (ops.iadd(n, ops.ONE),)))
+  flat = ssa.Val("flat", TensorType(Float64, (tot,)))
   xi = TensorGet(x, (ei,))
   kf = ir.Cast(ops.iadd(ek, ops.ONE), Float64)
   emit_e = ops.prim("add", (ops.prim("mul", (xi, kf), Float64), ops.prim("sin", (xi,), Float64)), Float64)
-  exp = SSAExpand(
+  exp = ssa.Expand(
     shape=(n,),
     indices=(ei,),
     count_body=[],
@@ -764,39 +753,39 @@ def test_ssa_ad_expand_filter_and_ragged():
     is_filter=False,
   )
   rp = ir.Var("rp", Int64)
-  rag_sum = SSAVal("rag_sum", Float64)
-  red2 = SSAReduce(
+  rag_sum = ssa.Val("rag_sum", Float64)
+  red2 = ssa.Reduce(
     (tot,),
     (rp,),
     (_make_fold("add", ops.prim("pow", (TensorGet(flat, (rp,)), ir.Const(2.0, Float64)), Float64)),),
     [],
     (rag_sum,),
   )
-  fn_rag = SSAFunction("expand_ragged", [n, x, counts], [exp, red2], [rag_sum])
+  fn_rag = ssa.Function("expand_ragged", [n, x, counts], [exp, red2], [rag_sum])
   xr = np.array([0.6, -1.2, 0.9, 1.5, -0.4], dtype=np.float64)
   cnts = np.array([2, 0, 3, 1, 2], dtype=np.int64)
   _check_dot_product_and_fd(fn_rag, [5, xr, cnts], wrt_indices=[1])
 
 
 # ---------------------------------------------------------------------------
-# 5. SSAScatter: Fold(add) with duplicate dests + ordered=True assign scatter
+# 5. ssa.Scatter: Fold(add) with duplicate dests + ordered=True assign scatter
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_scatter_add_and_ordered_assign():
   n, m = ir.Var("N", Int64), ir.Var("M", Int64)
-  init_t = SSAVal("init_t", TensorType(Float64, (m,)))
-  upd_x = SSAVal("upd_x", TensorType(Float64, (n,)))
-  dests = SSAVal("dests", TensorType(Int64, (n,)))
-  mask = SSAVal("mask", TensorType(Int64, (n,)))
+  init_t = ssa.Val("init_t", TensorType(Float64, (m,)))
+  upd_x = ssa.Val("upd_x", TensorType(Float64, (n,)))
+  dests = ssa.Val("dests", TensorType(Int64, (n,)))
+  mask = ssa.Val("mask", TensorType(Int64, (n,)))
 
   # 1. Additive scatter with duplicate destinations & where mask
   i = ir.Var("i", Int64)
-  out_add = SSAVal("out_add", TensorType(Float64, (m,)))
-  sc_add = SSAScatter(
+  out_add = ssa.Val("out_add", TensorType(Float64, (m,)))
+  sc_add = ssa.Scatter(
     shape=(n,),
     indices=(i,),
-    updates=(SSAScatterUpdate(ops.prim("mul", (TensorGet(upd_x, (i,)), ir.Const(2.5, Float64)), Float64), "add"),),
+    updates=(ssa.ScatterUpdate(ops.prim("mul", (TensorGet(upd_x, (i,)), ir.Const(2.5, Float64)), Float64), "add"),),
     dests=(TensorGet(dests, (i,)),),
     init_tensor=init_t,
     result=out_add,
@@ -804,7 +793,7 @@ def test_ssa_ad_scatter_add_and_ordered_assign():
     ordered=False,
     dest_size=m,
   )
-  fn_sc_add = SSAFunction("scatter_add", [n, m, init_t, upd_x, dests, mask], [sc_add], [out_add])
+  fn_sc_add = ssa.Function("scatter_add", [n, m, init_t, upd_x, dests, mask], [sc_add], [out_add])
   rng = np.random.default_rng(6)
   init_v = rng.standard_normal(4)
   upd_v = rng.standard_normal(6)
@@ -814,11 +803,11 @@ def test_ssa_ad_scatter_add_and_ordered_assign():
 
   # 2. Ordered=True assign scatter with duplicate destinations (last write wins!)
   i2 = ir.Var("i", Int64)
-  out_asg = SSAVal("out_asg", TensorType(Float64, (m,)))
-  sc_asg = SSAScatter(
+  out_asg = ssa.Val("out_asg", TensorType(Float64, (m,)))
+  sc_asg = ssa.Scatter(
     shape=(n,),
     indices=(i2,),
-    updates=(SSAScatterUpdate(ops.prim("pow", (TensorGet(upd_x, (i2,)), ir.Const(2.0, Float64)), Float64), "assign"),),
+    updates=(ssa.ScatterUpdate(ops.prim("pow", (TensorGet(upd_x, (i2,)), ir.Const(2.0, Float64)), Float64), "assign"),),
     dests=(TensorGet(dests, (i2,)),),
     init_tensor=init_t,
     result=out_asg,
@@ -826,7 +815,7 @@ def test_ssa_ad_scatter_add_and_ordered_assign():
     ordered=True,
     dest_size=m,
   )
-  fn_sc_asg = SSAFunction("scatter_assign", [n, m, init_t, upd_x, dests, mask], [sc_asg], [out_asg])
+  fn_sc_asg = ssa.Function("scatter_assign", [n, m, init_t, upd_x, dests, mask], [sc_asg], [out_asg])
   _, vjp_asg = _check_dot_product_and_fd(fn_sc_asg, [6, 4, init_v, upd_v, dst_v, msk_v], wrt_indices=[2, 3])
   # Verify exact last-write-wins:
   # active writes: i=0->dst 1, i=1->dst 1, i=2->dst 0, (i=3 masked), i=4->dst 1 (WINS!), i=5->dst 2
@@ -846,37 +835,37 @@ def test_ssa_ad_scatter_add_and_ordered_assign():
 def test_ssa_ad_views_setitem_setslice_and_view_across_mutation():
   """Exact worked example from Section 3 of wave6_ssa_ad_spec.md + SetSlice!"""
   n = ir.Var("N", Int64)
-  x0 = SSAVal("x0", TensorType(Float64, (n,)))
-  s_val = SSAVal("s_val", Float64)
-  patch = SSAVal("patch", TensorType(Float64, (ir.Const(2, Int64),)))
+  x0 = ssa.Val("x0", TensorType(Float64, (n,)))
+  s_val = ssa.Val("s_val", Float64)
+  patch = ssa.Val("patch", TensorType(Float64, (ir.Const(2, Int64),)))
 
   # v0 = x0[1:5]; a = sum(v0)
-  v0 = SSAVal("v0", TensorType(Float64, (ir.Const(4, Int64),)))
+  v0 = ssa.Val("v0", TensorType(Float64, (ir.Const(4, Int64),)))
   i0 = ir.Var("i0", Int64)
-  a = SSAVal("a", Float64)
+  a = ssa.Val("a", Float64)
   # x1 = SetItem(x0, 2, s_val)
-  x1 = SSAVal("x1", TensorType(Float64, (n,)))
+  x1 = ssa.Val("x1", TensorType(Float64, (n,)))
   # v1 = x1[1:5]; b = sum(v1)
-  v1 = SSAVal("v1", TensorType(Float64, (ir.Const(4, Int64),)))
+  v1 = ssa.Val("v1", TensorType(Float64, (ir.Const(4, Int64),)))
   i1 = ir.Var("i1", Int64)
-  b = SSAVal("b", Float64)
+  b = ssa.Val("b", Float64)
   # x2 = SetSlice(x1, 3:7:2, patch) -> overwrites indices 3 and 5
-  x2 = SSAVal("x2", TensorType(Float64, (n,)))
+  x2 = ssa.Val("x2", TensorType(Float64, (n,)))
   i2 = ir.Var("i2", Int64)
-  c = SSAVal("c", Float64)
-  out = SSAVal("out", Float64)
+  c = ssa.Val("c", Float64)
+  out = ssa.Val("out", Float64)
 
   body = [
     SliceView(v0, x0, (ir.Const(1, Int64),), (ir.Const(5, Int64),), (ir.Const(1, Int64),), view_of=x0),
-    SSAReduce((ir.Const(4, Int64),), (i0,), (_make_fold("add", TensorGet(v0, (i0,))),), [], (a,)),
+    ssa.Reduce((ir.Const(4, Int64),), (i0,), (_make_fold("add", TensorGet(v0, (i0,))),), [], (a,)),
     SetItem(x1, x0, (ir.Const(2, Int64),), s_val),
     SliceView(v1, x1, (ir.Const(1, Int64),), (ir.Const(5, Int64),), (ir.Const(1, Int64),), view_of=x1),
-    SSAReduce((ir.Const(4, Int64),), (i1,), (_make_fold("add", TensorGet(v1, (i1,))),), [], (b,)),
+    ssa.Reduce((ir.Const(4, Int64),), (i1,), (_make_fold("add", TensorGet(v1, (i1,))),), [], (b,)),
     SetSlice(x2, x1, (ir.Const(3, Int64),), (ir.Const(7, Int64),), (ir.Const(2, Int64),), patch),
-    SSAReduce((n,), (i2,), (_make_fold("add", TensorGet(x2, (i2,))),), [], (c,)),
-    SSAConst(out, ops.prim("add", (ops.prim("add", (a, b), Float64), c), Float64)),
+    ssa.Reduce((n,), (i2,), (_make_fold("add", TensorGet(x2, (i2,))),), [], (c,)),
+    ssa.Const(out, ops.prim("add", (ops.prim("add", (a, b), Float64), c), Float64)),
   ]
-  fn = SSAFunction("view_across_mutation", [n, x0, s_val, patch], body, [out])
+  fn = ssa.Function("view_across_mutation", [n, x0, s_val, patch], body, [out])
   xv = np.arange(8, dtype=np.float64) * 0.5 + 1.0
   pv = np.array([3.5, -2.5], dtype=np.float64)
   _, vjp_fn = _check_dot_product_and_fd(fn, [8, xv, 99.0, pv], wrt_indices=[1, 2, 3])
@@ -896,18 +885,18 @@ def test_ssa_ad_views_setitem_setslice_and_view_across_mutation():
 # ---------------------------------------------------------------------------
 
 
-def _build_attention_ssa(variant: str = "softmax") -> SSAFunction:
+def _build_attention_ssa(variant: str = "softmax") -> ssa.Function:
   """Build a pure 5-op SSA graph for Attention (standard softmax, softcap, or ALiBi)."""
   m, n, d = ir.Var("M", Int64), ir.Var("N", Int64), ir.Var("D", Int64)
-  q = SSAVal("Q", TensorType(Float64, (m, d)))
-  k = SSAVal("K", TensorType(Float64, (n, d)))
-  v = SSAVal("V", TensorType(Float64, (n, d)))
+  q = ssa.Val("Q", TensorType(Float64, (m, d)))
+  k = ssa.Val("K", TensorType(Float64, (n, d)))
+  v = ssa.Val("V", TensorType(Float64, (n, d)))
   scale = ir.Const(0.5, Float64)
 
   # S = Map((M, N), (i, j) -> score_mod(Reduce((D,), add, dd -> Q[i, dd] * K[j, dd]) * scale))
   i, j, dd = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("dd", Int64)
-  dot = SSAVal("dot", Float64)
-  s_mat = SSAVal("S", TensorType(Float64, (m, n)))
+  dot = ssa.Val("dot", Float64)
+  s_mat = ssa.Val("S", TensorType(Float64, (m, n)))
   scaled = ops.prim("mul", (dot, scale), Float64)
   if variant == "softmax":
     s_yield: ir.Expr = scaled
@@ -921,11 +910,11 @@ def _build_attention_ssa(variant: str = "softmax") -> SSAFunction:
   else:
     raise ValueError(variant)
 
-  s_map = SSAMap(
+  s_map = ssa.Map(
     (m, n),
     (i, j),
     [
-      SSAReduce(
+      ssa.Reduce(
         (d,),
         (dd,),
         (_make_fold("add", ops.prim("mul", (TensorGet(q, (i, dd)), TensorGet(k, (j, dd))), Float64)),),
@@ -939,21 +928,21 @@ def _build_attention_ssa(variant: str = "softmax") -> SSAFunction:
 
   # m_vec, l_vec = Map((M,), i -> Reduce((N,), online_lse, j -> S[i, j]))
   mi, mj = ir.Var("mi", Int64), ir.Var("mj", Int64)
-  m_s, l_s = SSAVal("ms", Float64), SSAVal("ls", Float64)
-  m_vec = SSAVal("m", TensorType(Float64, (m,)))
-  l_vec = SSAVal("l", TensorType(Float64, (m,)))
-  ml_map = SSAMap(
+  m_s, l_s = ssa.Val("ms", Float64), ssa.Val("ls", Float64)
+  m_vec = ssa.Val("m", TensorType(Float64, (m,)))
+  l_vec = ssa.Val("l", TensorType(Float64, (m,)))
+  ml_map = ssa.Map(
     (m,),
     (mi,),
-    [SSAReduce((n,), (mj,), (make_online_lse_fold(TensorGet(s_mat, (mi, mj)), Float64),), [], (m_s, l_s))],
+    [ssa.Reduce((n,), (mj,), (make_online_lse_fold(TensorGet(s_mat, (mi, mj)), Float64),), [], (m_s, l_s))],
     (m_vec, l_vec),
     (m_s, l_s),
   )
 
   # O = Map((M, D), (i, d) -> Reduce((N,), add, j -> exp(S[i, j] - m[i]) / l[i] * V[j, d]))
   oi, od, oj = ir.Var("oi", Int64), ir.Var("od", Int64), ir.Var("oj", Int64)
-  o_acc = SSAVal("o_acc", Float64)
-  o_mat = SSAVal("O", TensorType(Float64, (m, d)))
+  o_acc = ssa.Val("o_acc", Float64)
+  o_mat = ssa.Val("O", TensorType(Float64, (m, d)))
   p_ij = ops.prim(
     "div",
     (
@@ -962,11 +951,11 @@ def _build_attention_ssa(variant: str = "softmax") -> SSAFunction:
     ),
     Float64,
   )
-  o_map = SSAMap(
+  o_map = ssa.Map(
     (m, d),
     (oi, od),
     [
-      SSAReduce(
+      ssa.Reduce(
         (n,), (oj,), (_make_fold("add", ops.prim("mul", (p_ij, TensorGet(v, (oj, od))), Float64)),), [], (o_acc,)
       )
     ],
@@ -974,7 +963,7 @@ def _build_attention_ssa(variant: str = "softmax") -> SSAFunction:
     (o_acc,),
   )
 
-  return SSAFunction(f"attn_{variant}", [m, n, d, q, k, v], [s_map, ml_map, o_map], [o_mat])
+  return ssa.Function(f"attn_{variant}", [m, n, d, q, k, v], [s_map, ml_map, o_map], [o_mat])
 
 
 @pytest.mark.parametrize("variant", ["softmax", "softcap", "alibi"])
@@ -985,8 +974,8 @@ def test_ssa_ad_attention_variants_general_rematerialization_and_parity(variant)
 
   # 1. Verify general rematerialization policy marks S: (M, N) rematerializable, NOT m/l/O!
   remat = select_rematerializable_maps(fn, wrt=[3, 4, 5])
-  s_val = next(s.results[0] for s in fn.body if isinstance(s, SSAMap) and s.results[0].name == "S")
-  ml_vals = next(s.results for s in fn.body if isinstance(s, SSAMap) and s.results[0].name == "m")
+  s_val = next(s.results[0] for s in fn.body if isinstance(s, ssa.Map) and s.results[0].name == "S")
+  ml_vals = next(s.results for s in fn.body if isinstance(s, ssa.Map) and s.results[0].name == "m")
   assert s_val.uid in remat
   assert all(v.uid not in remat for v in ml_vals)
 
@@ -1042,30 +1031,30 @@ def test_ssa_ad_attention_variants_general_rematerialization_and_parity(variant)
 def test_ssa_ad_rbf_kernel_and_pairwise_lse_rematerialization():
   """Same general rematerialization policy eliminates O(N*M) residuals on RBF kernel & Pairwise LSE!"""
   n, m, d = ir.Var("N", Int64), ir.Var("M", Int64), ir.Var("D", Int64)
-  x = SSAVal("X", TensorType(Float64, (n, d)))
-  y = SSAVal("Y", TensorType(Float64, (m, d)))
-  v = SSAVal("V", TensorType(Float64, (m, d)))
+  x = ssa.Val("X", TensorType(Float64, (n, d)))
+  y = ssa.Val("Y", TensorType(Float64, (m, d)))
+  v = ssa.Val("V", TensorType(Float64, (m, d)))
 
   # 1. RBF kernel: C[i, j] = exp(-0.5 * sum_k (X[i, k] - Y[j, k])^2), O = C @ V
   i, j, k = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("k", Int64)
-  sq = SSAVal("sq", Float64)
-  c_mat = SSAVal("C", TensorType(Float64, (n, m)))
+  sq = ssa.Val("sq", Float64)
+  c_mat = ssa.Val("C", TensorType(Float64, (n, m)))
   diff = ops.prim("sub", (TensorGet(x, (i, k)), TensorGet(y, (j, k))), Float64)
-  c_map = SSAMap(
+  c_map = ssa.Map(
     (n, m),
     (i, j),
-    [SSAReduce((d,), (k,), (_make_fold("add", ops.prim("mul", (diff, diff), Float64)),), [], (sq,))],
+    [ssa.Reduce((d,), (k,), (_make_fold("add", ops.prim("mul", (diff, diff), Float64)),), [], (sq,))],
     (c_mat,),
     (ops.prim("exp", (ops.prim("mul", (ir.Const(-0.5, Float64), sq), Float64),), Float64),),
   )
   oi, od, oj = ir.Var("oi", Int64), ir.Var("od", Int64), ir.Var("oj", Int64)
-  o_acc = SSAVal("o_acc", Float64)
-  o_mat = SSAVal("O", TensorType(Float64, (n, d)))
-  o_map = SSAMap(
+  o_acc = ssa.Val("o_acc", Float64)
+  o_mat = ssa.Val("O", TensorType(Float64, (n, d)))
+  o_map = ssa.Map(
     (n, d),
     (oi, od),
     [
-      SSAReduce(
+      ssa.Reduce(
         (m,),
         (oj,),
         (_make_fold("add", ops.prim("mul", (TensorGet(c_mat, (oi, oj)), TensorGet(v, (oj, od))), Float64)),),
@@ -1076,7 +1065,7 @@ def test_ssa_ad_rbf_kernel_and_pairwise_lse_rematerialization():
     (o_mat,),
     (o_acc,),
   )
-  fn_rbf = SSAFunction("rbf_kernel", [n, m, d, x, y, v], [c_map, o_map], [o_mat])
+  fn_rbf = ssa.Function("rbf_kernel", [n, m, d, x, y, v], [c_map, o_map], [o_mat])
 
   rng = np.random.default_rng(20)
   X = rng.standard_normal((5, 3))
@@ -1089,37 +1078,37 @@ def test_ssa_ad_rbf_kernel_and_pairwise_lse_rematerialization():
 
   # 2. Pairwise LSE: S[i, j] = -0.5 * ||X_i - Y_j||^2, lse[i] = m[i] + log(l[i])
   i2, j2, k2 = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("k", Int64)
-  sq2 = SSAVal("sq2", Float64)
-  s_pw = SSAVal("S_pw", TensorType(Float64, (n, m)))
+  sq2 = ssa.Val("sq2", Float64)
+  s_pw = ssa.Val("S_pw", TensorType(Float64, (n, m)))
   d2 = ops.prim("sub", (TensorGet(x, (i2, k2)), TensorGet(y, (j2, k2))), Float64)
-  s_pw_map = SSAMap(
+  s_pw_map = ssa.Map(
     (n, m),
     (i2, j2),
-    [SSAReduce((d,), (k2,), (_make_fold("add", ops.prim("mul", (d2, d2), Float64)),), [], (sq2,))],
+    [ssa.Reduce((d,), (k2,), (_make_fold("add", ops.prim("mul", (d2, d2), Float64)),), [], (sq2,))],
     (s_pw,),
     (ops.prim("mul", (ir.Const(-0.5, Float64), sq2), Float64),),
   )
   li, lj = ir.Var("li", Int64), ir.Var("lj", Int64)
-  ms, ls = SSAVal("ms", Float64), SSAVal("ls", Float64)
-  m_v = SSAVal("m", TensorType(Float64, (n,)))
-  l_v = SSAVal("l", TensorType(Float64, (n,)))
-  ml_pw = SSAMap(
+  ms, ls = ssa.Val("ms", Float64), ssa.Val("ls", Float64)
+  m_v = ssa.Val("m", TensorType(Float64, (n,)))
+  l_v = ssa.Val("l", TensorType(Float64, (n,)))
+  ml_pw = ssa.Map(
     (n,),
     (li,),
-    [SSAReduce((m,), (lj,), (make_online_lse_fold(TensorGet(s_pw, (li, lj)), Float64),), [], (ms, ls))],
+    [ssa.Reduce((m,), (lj,), (make_online_lse_fold(TensorGet(s_pw, (li, lj)), Float64),), [], (ms, ls))],
     (m_v, l_v),
     (ms, ls),
   )
   oi2 = ir.Var("oi2", Int64)
-  lse_v = SSAVal("lse", TensorType(Float64, (n,)))
-  lse_map = SSAMap(
+  lse_v = ssa.Val("lse", TensorType(Float64, (n,)))
+  lse_map = ssa.Map(
     (n,),
     (oi2,),
     [],
     (lse_v,),
     (ops.prim("add", (TensorGet(m_v, (oi2,)), ops.prim("log", (TensorGet(l_v, (oi2,)),), Float64)), Float64),),
   )
-  fn_pw = SSAFunction("pairwise_lse", [n, m, d, x, y], [s_pw_map, ml_pw, lse_map], [lse_v])
+  fn_pw = ssa.Function("pairwise_lse", [n, m, d, x, y], [s_pw_map, ml_pw, lse_map], [lse_v])
   _, vjp_pw = _check_dot_product_and_fd(fn_pw, [5, 7, 3, X, Y], wrt_indices=[3, 4], rematerialize=True)
   assert "S_pw" in vjp_pw._ssa_ad_meta["rematerialized_names"]
   assert "S_pw" not in vjp_pw._ssa_ad_meta["saved_intermediate_names"]
@@ -1135,9 +1124,9 @@ def test_ssa_ad_rbf_kernel_and_pairwise_lse_rematerialization():
 def test_ssa_ad_hvp_nonlinear_and_recurrence():
   """Verify ssa_hvp = JVP-over-VJP against float64 central finite differences of VJP."""
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
-  loss = SSAVal("loss", Float64)
+  loss = ssa.Val("loss", Float64)
   xv = TensorGet(x, (i,))
   # f(x) = sum(tanh(x)^2 + exp(0.4 * x) * sin(x))
   term = ops.prim(
@@ -1155,7 +1144,7 @@ def test_ssa_ad_hvp_nonlinear_and_recurrence():
     ),
     Float64,
   )
-  fn = SSAFunction("hvp_elem", [n, x], [SSAReduce((n,), (i,), (_make_fold("add", term),), [], (loss,))], [loss])
+  fn = ssa.Function("hvp_elem", [n, x], [ssa.Reduce((n,), (i,), (_make_fold("add", term),), [], (loss,))], [loss])
 
   vjp_fn = verify_ssa(ssa_vjp(fn, wrt=[1], return_primals=False))
   hvp_fn = verify_ssa(ssa_hvp(fn, wrt=[1]))
@@ -1175,11 +1164,11 @@ def test_ssa_ad_hvp_nonlinear_and_recurrence():
 
   # Also test HVP through a 1D nonlinear recurrence!
   t_dim = ir.Var("T", Int64)
-  rx = SSAVal("rx", TensorType(Float64, (t_dim,)))
+  rx = ssa.Val("rx", TensorType(Float64, (t_dim,)))
   ti = ir.Var("t", Int64)
   prev = ir.Var("prev", Float64)
-  yh = SSAVal("yh", TensorType(Float64, (t_dim,)))
-  rec = SSARecur(
+  yh = ssa.Val("yh", TensorType(Float64, (t_dim,)))
+  rec = ssa.Recur(
     shape=(t_dim,),
     indices=(ti,),
     offsets=((-1,),),
@@ -1198,15 +1187,15 @@ def test_ssa_ad_hvp_nonlinear_and_recurrence():
     initial=(ir.Const(0.1, Float64),),
   )
   ri = ir.Var("ri", Int64)
-  rloss = SSAVal("rloss", Float64)
-  rred = SSAReduce(
+  rloss = ssa.Val("rloss", Float64)
+  rred = ssa.Reduce(
     (t_dim,),
     (ri,),
     (_make_fold("add", ops.prim("pow", (TensorGet(yh, (ri,)), ir.Const(2.0, Float64)), Float64)),),
     [],
     (rloss,),
   )
-  fn_rec = SSAFunction("hvp_recur", [t_dim, rx], [rec, rred], [rloss])
+  fn_rec = ssa.Function("hvp_recur", [t_dim, rx], [rec, rred], [rloss])
 
   vjp_rec = _compile_ssa(verify_ssa(ssa_vjp(fn_rec, wrt=[1], return_primals=False)), "c")
   hvp_rec = _compile_ssa(verify_ssa(ssa_hvp(fn_rec, wrt=[1])), "c")
@@ -1222,19 +1211,19 @@ def test_ssa_ad_hvp_shift_invariant_softmax_attention():
   """Shift-invariant softmax attention HVP: c = 0.0 vs c = -1e9 MUST produce identical
   gradients AND identical HVPs matching finite differences with zero NaNs!"""
   m, n, d = ir.Var("M", Int64), ir.Var("N", Int64), ir.Var("D", Int64)
-  q = SSAVal("Q", TensorType(Float64, (m, d)))
-  k = SSAVal("K", TensorType(Float64, (n, d)))
-  v = SSAVal("V", TensorType(Float64, (n, d)))
-  shift = SSAVal("shift", Float64)
+  q = ssa.Val("Q", TensorType(Float64, (m, d)))
+  k = ssa.Val("K", TensorType(Float64, (n, d)))
+  v = ssa.Val("V", TensorType(Float64, (n, d)))
+  shift = ssa.Val("shift", Float64)
 
   i, j, dd = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("dd", Int64)
-  dot = SSAVal("dot", Float64)
-  s_mat = SSAVal("S", TensorType(Float64, (m, n)))
-  s_map = SSAMap(
+  dot = ssa.Val("dot", Float64)
+  s_mat = ssa.Val("S", TensorType(Float64, (m, n)))
+  s_map = ssa.Map(
     (m, n),
     (i, j),
     [
-      SSAReduce(
+      ssa.Reduce(
         (d,),
         (dd,),
         (_make_fold("add", ops.prim("mul", (TensorGet(q, (i, dd)), TensorGet(k, (j, dd))), Float64)),),
@@ -1246,19 +1235,19 @@ def test_ssa_ad_hvp_shift_invariant_softmax_attention():
     (ops.prim("add", (ops.prim("mul", (dot, ir.Const(0.5, Float64)), Float64), shift), Float64),),
   )
   mi, mj = ir.Var("mi", Int64), ir.Var("mj", Int64)
-  ms, ls = SSAVal("ms", Float64), SSAVal("ls", Float64)
-  m_vec = SSAVal("m", TensorType(Float64, (m,)))
-  l_vec = SSAVal("l", TensorType(Float64, (m,)))
-  ml_map = SSAMap(
+  ms, ls = ssa.Val("ms", Float64), ssa.Val("ls", Float64)
+  m_vec = ssa.Val("m", TensorType(Float64, (m,)))
+  l_vec = ssa.Val("l", TensorType(Float64, (m,)))
+  ml_map = ssa.Map(
     (m,),
     (mi,),
-    [SSAReduce((n,), (mj,), (make_online_lse_fold(TensorGet(s_mat, (mi, mj)), Float64),), [], (ms, ls))],
+    [ssa.Reduce((n,), (mj,), (make_online_lse_fold(TensorGet(s_mat, (mi, mj)), Float64),), [], (ms, ls))],
     (m_vec, l_vec),
     (ms, ls),
   )
   oi, od, oj = ir.Var("oi", Int64), ir.Var("od", Int64), ir.Var("oj", Int64)
-  o_acc = SSAVal("o_acc", Float64)
-  o_mat = SSAVal("O", TensorType(Float64, (m, d)))
+  o_acc = ssa.Val("o_acc", Float64)
+  o_mat = ssa.Val("O", TensorType(Float64, (m, d)))
   p_ij = ops.prim(
     "div",
     (
@@ -1267,11 +1256,11 @@ def test_ssa_ad_hvp_shift_invariant_softmax_attention():
     ),
     Float64,
   )
-  o_map = SSAMap(
+  o_map = ssa.Map(
     (m, d),
     (oi, od),
     [
-      SSAReduce(
+      ssa.Reduce(
         (n,), (oj,), (_make_fold("add", ops.prim("mul", (p_ij, TensorGet(v, (oj, od))), Float64)),), [], (o_acc,)
       )
     ],
@@ -1280,8 +1269,8 @@ def test_ssa_ad_hvp_shift_invariant_softmax_attention():
   )
   # Scalar loss = 0.5 * sum(O^2)
   li, ld = ir.Var("li", Int64), ir.Var("ld", Int64)
-  loss = SSAVal("loss", Float64)
-  loss_red = SSAReduce(
+  loss = ssa.Val("loss", Float64)
+  loss_red = ssa.Reduce(
     (m, d),
     (li, ld),
     (
@@ -1297,7 +1286,7 @@ def test_ssa_ad_hvp_shift_invariant_softmax_attention():
     [],
     (loss,),
   )
-  fn = SSAFunction("shift_attn", [m, n, d, q, k, v, shift], [s_map, ml_map, o_map, loss_red], [loss])
+  fn = ssa.Function("shift_attn", [m, n, d, q, k, v, shift], [s_map, ml_map, o_map, loss_red], [loss])
 
   vjp_fn = verify_ssa(ssa_vjp(fn, wrt=[3, 4, 5], rematerialize=True, return_primals=False))
   hvp_fn = verify_ssa(ssa_hvp(fn, wrt=[3, 4, 5], rematerialize=True))
@@ -1383,7 +1372,7 @@ def test_ssa_ad_on_lifted_python_function():
 # ---------------------------------------------------------------------------
 
 
-def _eval_saved_residual_bytes(vjp_fn: SSAFunction, dim_values: dict[str, int]) -> tuple[int, int]:
+def _eval_saved_residual_bytes(vjp_fn: ssa.Function, dim_values: dict[str, int]) -> tuple[int, int]:
   """Evaluate ``(total_saved_residual_bytes, saved_intermediate_bytes)`` for ``vjp_fn``
   at concrete dimension sizes ``dim_values``."""
   meta = vjp_fn._ssa_ad_meta
@@ -1459,28 +1448,28 @@ def test_ssa_ad_rematerialize_vs_saved_parity_and_byte_scaling():
 
   # --- Workload B: Structurally Different Pairwise Reduction (RBF Kernel O = exp(-0.5*||X-Y||^2) @ V) ---
   n_v, m_v, d_v = ir.Var("N", Int64), ir.Var("M", Int64), ir.Var("D", Int64)
-  x = SSAVal("X", TensorType(Float64, (n_v, d_v)))
-  y = SSAVal("Y", TensorType(Float64, (m_v, d_v)))
-  v_t = SSAVal("V", TensorType(Float64, (m_v, d_v)))
+  x = ssa.Val("X", TensorType(Float64, (n_v, d_v)))
+  y = ssa.Val("Y", TensorType(Float64, (m_v, d_v)))
+  v_t = ssa.Val("V", TensorType(Float64, (m_v, d_v)))
   i, j, k = ir.Var("i", Int64), ir.Var("j", Int64), ir.Var("k", Int64)
-  sq = SSAVal("sq", Float64)
-  c_mat = SSAVal("C", TensorType(Float64, (n_v, m_v)))
+  sq = ssa.Val("sq", Float64)
+  c_mat = ssa.Val("C", TensorType(Float64, (n_v, m_v)))
   diff = ops.prim("sub", (TensorGet(x, (i, k)), TensorGet(y, (j, k))), Float64)
-  c_map = SSAMap(
+  c_map = ssa.Map(
     (n_v, m_v),
     (i, j),
-    [SSAReduce((d_v,), (k,), (_make_fold("add", ops.prim("mul", (diff, diff), Float64)),), [], (sq,))],
+    [ssa.Reduce((d_v,), (k,), (_make_fold("add", ops.prim("mul", (diff, diff), Float64)),), [], (sq,))],
     (c_mat,),
     (ops.prim("exp", (ops.prim("mul", (ir.Const(-0.5, Float64), sq), Float64),), Float64),),
   )
   oi, od, oj = ir.Var("oi", Int64), ir.Var("od", Int64), ir.Var("oj", Int64)
-  o_acc = SSAVal("o_acc", Float64)
-  o_mat = SSAVal("O", TensorType(Float64, (n_v, d_v)))
-  o_map = SSAMap(
+  o_acc = ssa.Val("o_acc", Float64)
+  o_mat = ssa.Val("O", TensorType(Float64, (n_v, d_v)))
+  o_map = ssa.Map(
     (n_v, d_v),
     (oi, od),
     [
-      SSAReduce(
+      ssa.Reduce(
         (m_v,),
         (oj,),
         (_make_fold("add", ops.prim("mul", (TensorGet(c_mat, (oi, oj)), TensorGet(v_t, (oj, od))), Float64)),),
@@ -1491,7 +1480,7 @@ def test_ssa_ad_rematerialize_vs_saved_parity_and_byte_scaling():
     (o_mat,),
     (o_acc,),
   )
-  rbf_fn = SSAFunction("rbf_scale", [n_v, m_v, d_v, x, y, v_t], [c_map, o_map], [o_mat])
+  rbf_fn = ssa.Function("rbf_scale", [n_v, m_v, d_v, x, y, v_t], [c_map, o_map], [o_mat])
 
   rbf_vjp_r = verify_ssa(ssa_vjp(rbf_fn, wrt=[3, 4, 5], rematerialize=True))
   rbf_vjp_s = verify_ssa(ssa_vjp(rbf_fn, wrt=[3, 4, 5], rematerialize=False))
@@ -1564,8 +1553,8 @@ def test_ssa_ad_independent_oracle_hvp_and_predicate_boundaries():
 
   # 2. Discrete predicate boundaries: select(x >= 0, 2*x, -3*x), binary max(a, b) tie, and where(x > 0) at x == 0
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
-  y = SSAVal("y", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
+  y = ssa.Val("y", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
   xv, yv = TensorGet(x, (i,)), TensorGet(y, (i,))
   # At x == 0: x >= 0 is True -> slope is +2.0; binary max(a, b) at a == b picks first operand (a)!
@@ -1575,11 +1564,11 @@ def test_ssa_ad_independent_oracle_hvp_and_predicate_boundaries():
     ops.prim("mul", (ir.Const(-3.0, Float64), xv), Float64),
   )
   tie_e = ops.prim("max", (xv, yv), Float64)
-  out = SSAVal("out", TensorType(Float64, (n,)))
-  fn_disc = SSAFunction(
+  out = ssa.Val("out", TensorType(Float64, (n,)))
+  fn_disc = ssa.Function(
     "predicate_boundaries",
     [n, x, y],
-    [SSAMap((n,), (i,), [], (out,), (ops.prim("add", (branch_e, tie_e), Float64),))],
+    [ssa.Map((n,), (i,), [], (out,), (ops.prim("add", (branch_e, tie_e), Float64),))],
     [out],
   )
   # Exact boundary points: x[0]=0.0, y[0]=0.0 (both predicates on boundary!); x[1]=-1.0, y[1]=-1.0 (tie!)
@@ -1595,20 +1584,20 @@ def test_ssa_ad_independent_oracle_hvp_and_predicate_boundaries():
 
 
 # ---------------------------------------------------------------------------
-# 11. Codex PR #275 Review Regressions (Fold Init TensorGet + SSAReduce.pre)
+# 11. Codex PR #275 Review Regressions (Fold Init TensorGet + ssa.Reduce.pre)
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_reduce_init_tensor_get_aliasing_input():
-  """Codex P1 #1: top-level and nested SSAReduce fold initializers containing TensorGet
+  """Codex P1 #1: top-level and nested ssa.Reduce fold initializers containing TensorGet
   that aliases the reduced input must accumulate into the tensor adjoint."""
-  # 1. Exact Codex top-level case: SSAReduce(add, value=x[i], init=TensorGet(x, (0,))) at x=[2., 3.]
+  # 1. Exact Codex top-level case: ssa.Reduce(add, value=x[i], init=TensorGet(x, (0,))) at x=[2., 3.]
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
-  s_out = SSAVal("s_out", Float64)
+  s_out = ssa.Val("s_out", Float64)
   fold = _make_fold("add", TensorGet(x, (i,)), Float64, init=TensorGet(x, (ops.ZERO,)))
-  fn_top = SSAFunction("reduce_init_alias", [n, x], [SSAReduce((n,), (i,), (fold,), [], (s_out,))], [s_out])
+  fn_top = ssa.Function("reduce_init_alias", [n, x], [ssa.Reduce((n,), (i,), (fold,), [], (s_out,))], [s_out])
 
   xv = np.array([2.0, 3.0], dtype=np.float64)
   jvp_fn, vjp_fn = _check_dot_product_and_fd(fn_top, [2, xv], wrt_indices=[1], backends=("c", "multicore"))
@@ -1620,18 +1609,18 @@ def test_ssa_ad_reduce_init_tensor_get_aliasing_input():
     np.testing.assert_allclose(dv, 3.0, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(gx, [2.0, 1.0], rtol=1e-12, atol=1e-12)
 
-  # 2. Nested SSAMap(SSAReduce) with TensorGet seed aliasing the reduced 2D input:
+  # 2. Nested ssa.Map(ssa.Reduce) with TensorGet seed aliasing the reduced 2D input:
   #    out[r] = x[0, 0] + sum_c x[r, c]
   m, k = ir.Var("M", Int64), ir.Var("K", Int64)
-  mat = SSAVal("mat", TensorType(Float64, (m, k)))
+  mat = ssa.Val("mat", TensorType(Float64, (m, k)))
   r, c = ir.Var("r", Int64), ir.Var("c", Int64)
-  row_sum = SSAVal("row_sum", Float64)
-  out_vec = SSAVal("out_vec", TensorType(Float64, (m,)))
+  row_sum = ssa.Val("row_sum", Float64)
+  out_vec = ssa.Val("out_vec", TensorType(Float64, (m,)))
   nested_fold = _make_fold("add", TensorGet(mat, (r, c)), Float64, init=TensorGet(mat, (ops.ZERO, ops.ZERO)))
-  fn_nested = SSAFunction(
+  fn_nested = ssa.Function(
     "nested_reduce_init_alias",
     [m, k, mat],
-    [SSAMap((m,), (r,), [SSAReduce((k,), (c,), (nested_fold,), [], (row_sum,))], (out_vec,), (row_sum,))],
+    [ssa.Map((m,), (r,), [ssa.Reduce((k,), (c,), (nested_fold,), [], (row_sum,))], (out_vec,), (row_sum,))],
     [out_vec],
   )
   mat_v = np.array([[2.0, 3.0, 4.0], [5.0, -1.0, 2.0]], dtype=np.float64)
@@ -1642,25 +1631,25 @@ def test_ssa_ad_reduce_init_tensor_get_aliasing_input():
 
 
 def test_ssa_ad_reduce_pre_block_active_and_masked():
-  """Codex P1 #2: active values defined in SSAReduce.pre must propagate through both JVP
+  """Codex P1 #2: active values defined in ssa.Reduce.pre must propagate through both JVP
   and VJP, while respecting the ``where`` predicate mask."""
-  # 1. Exact Codex case: pre=[SSAConst(t, x[i]*x[i])], where=(t > 0), fold=add(t, init=0) at x=[2., 3.]
+  # 1. Exact Codex case: pre=[ssa.Const(t, x[i]*x[i])], where=(t > 0), fold=add(t, init=0) at x=[2., 3.]
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
-  t_val = SSAVal("t", Float64)
-  s_out = SSAVal("s_out", Float64)
+  t_val = ssa.Val("t", Float64)
+  s_out = ssa.Val("s_out", Float64)
   xv_e = TensorGet(x, (i,))
-  red_all = SSAReduce(
+  red_all = ssa.Reduce(
     shape=(n,),
     indices=(i,),
     folds=(_make_fold("add", t_val, Float64, init=ir.Const(0.0, Float64)),),
     body=[],
     results=(s_out,),
     where=ops.cmp("gt", t_val, ir.Const(0.0, Float64)),
-    pre=[SSAConst(t_val, ops.prim("mul", (xv_e, xv_e), Float64))],
+    pre=[ssa.Const(t_val, ops.prim("mul", (xv_e, xv_e), Float64))],
   )
-  fn_all = SSAFunction("reduce_pre_all", [n, x], [red_all], [s_out])
+  fn_all = ssa.Function("reduce_pre_all", [n, x], [red_all], [s_out])
   xv = np.array([2.0, 3.0], dtype=np.float64)
   jvp_all, vjp_all = _check_dot_product_and_fd(fn_all, [2, xv], wrt_indices=[1], backends=("c", "multicore"))
   for bk in ("c", "multicore"):
@@ -1671,22 +1660,22 @@ def test_ssa_ad_reduce_pre_block_active_and_masked():
     np.testing.assert_allclose(dv, 10.0, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(gx, [4.0, 6.0], rtol=1e-12, atol=1e-12)
 
-  # 2. Partially-masked pre-block: pre=[SSAConst(t, x[i]*x[i] - 5.0)], where=(t > 0), fold=add(t, init=0)
+  # 2. Partially-masked pre-block: pre=[ssa.Const(t, x[i]*x[i] - 5.0)], where=(t > 0), fold=add(t, init=0)
   #    At x=[2., 3.]: lane 0 has t=-1 <= 0 (masked out -> grad 0), lane 1 has t=4 > 0 (active -> grad 6)!
   i2 = ir.Var("i", Int64)
-  t2 = SSAVal("t2", Float64)
-  s_out2 = SSAVal("s_out2", Float64)
+  t2 = ssa.Val("t2", Float64)
+  s_out2 = ssa.Val("s_out2", Float64)
   xv2 = TensorGet(x, (i2,))
-  red_part = SSAReduce(
+  red_part = ssa.Reduce(
     shape=(n,),
     indices=(i2,),
     folds=(_make_fold("add", t2, Float64, init=ir.Const(0.0, Float64)),),
     body=[],
     results=(s_out2,),
     where=ops.cmp("gt", t2, ir.Const(0.0, Float64)),
-    pre=[SSAConst(t2, ops.prim("sub", (ops.prim("mul", (xv2, xv2), Float64), ir.Const(5.0, Float64)), Float64))],
+    pre=[ssa.Const(t2, ops.prim("sub", (ops.prim("mul", (xv2, xv2), Float64), ir.Const(5.0, Float64)), Float64))],
   )
-  fn_part = SSAFunction("reduce_pre_masked", [n, x], [red_part], [s_out2])
+  fn_part = ssa.Function("reduce_pre_masked", [n, x], [red_part], [s_out2])
   jvp_part, vjp_part = _check_dot_product_and_fd(fn_part, [2, xv], wrt_indices=[1], backends=("c", "multicore"))
   for bk in ("c", "multicore"):
     p_j, dv = _compile_ssa(jvp_part, bk)(2, xv, np.array([1.0, 1.0]))
@@ -1702,19 +1691,19 @@ def test_ssa_ad_if_branch_vjp_jvp_and_fd():
   taken branch under the branch condition, matching JVP and float64 FD on both branches."""
   # 1. Exact Codex regression:
   #    if x > 0: a = x * x; else: b = 3 * x; y = phi(a, b); return y
-  x = SSAVal("x", Float64)
-  a = SSAVal("a", Float64)
-  b = SSAVal("b", Float64)
-  y = SSAVal("y", Float64)
-  fn_codex = SSAFunction(
+  x = ssa.Val("x", Float64)
+  a = ssa.Val("a", Float64)
+  b = ssa.Val("b", Float64)
+  y = ssa.Val("y", Float64)
+  fn_codex = ssa.Function(
     "ssa_if_codex_scalar",
     [x],
     [
-      SSAIf(
+      ssa.If(
         ops.cmp("gt", x, ir.Const(0.0, Float64)),
-        then=[SSAConst(a, ops.prim("mul", (x, x), Float64))],
-        orelse=[SSAConst(b, ops.prim("mul", (ir.Const(3.0, Float64), x), Float64))],
-        phis=(SSAPhi(y, a, b),),
+        then=[ssa.Const(a, ops.prim("mul", (x, x), Float64))],
+        orelse=[ssa.Const(b, ops.prim("mul", (ir.Const(3.0, Float64), x), Float64))],
+        phis=(ssa.Phi(y, a, b),),
       )
     ],
     [y],
@@ -1740,7 +1729,7 @@ def test_ssa_ad_if_branch_vjp_jvp_and_fd():
       np.testing.assert_allclose(gh, exp_g, rtol=1e-12, atol=1e-12)
       np.testing.assert_allclose(hv, exp_h, rtol=1e-12, atol=1e-12)
 
-  # 2. Multi-statement branch-local vs direct outer variable + nested SSAIf:
+  # 2. Multi-statement branch-local vs direct outer variable + nested ssa.If:
   #    if x > 0:
   #      t = x * x
   #      if x > 3: a1 = 2 * t
@@ -1749,34 +1738,34 @@ def test_ssa_ad_if_branch_vjp_jvp_and_fd():
   #    else:
   #      pass (direct outer x!)
   #    y = phi(m, x)
-  x2 = SSAVal("x", Float64)
-  t2 = SSAVal("t", Float64)
-  a1 = SSAVal("a1", Float64)
-  a2 = SSAVal("a2", Float64)
-  m2 = SSAVal("m", Float64)
-  y2 = SSAVal("y", Float64)
-  fn_nested = SSAFunction(
+  x2 = ssa.Val("x", Float64)
+  t2 = ssa.Val("t", Float64)
+  a1 = ssa.Val("a1", Float64)
+  a2 = ssa.Val("a2", Float64)
+  m2 = ssa.Val("m", Float64)
+  y2 = ssa.Val("y", Float64)
+  fn_nested = ssa.Function(
     "ssa_if_nested_and_direct",
     [x2],
     [
-      SSAIf(
+      ssa.If(
         ops.cmp("gt", x2, ir.Const(0.0, Float64)),
         then=[
-          SSAConst(t2, ops.prim("mul", (x2, x2), Float64)),
-          SSAIf(
+          ssa.Const(t2, ops.prim("mul", (x2, x2), Float64)),
+          ssa.If(
             ops.cmp("gt", x2, ir.Const(3.0, Float64)),
-            then=[SSAConst(a1, ops.prim("mul", (ir.Const(2.0, Float64), t2), Float64))],
+            then=[ssa.Const(a1, ops.prim("mul", (ir.Const(2.0, Float64), t2), Float64))],
             orelse=[
-              SSAConst(
+              ssa.Const(
                 a2,
                 ops.prim("add", (t2, ops.prim("mul", (ir.Const(2.0, Float64), x2), Float64)), Float64),
               )
             ],
-            phis=(SSAPhi(m2, a1, a2),),
+            phis=(ssa.Phi(m2, a1, a2),),
           ),
         ],
         orelse=[],
-        phis=(SSAPhi(y2, m2, x2),),
+        phis=(ssa.Phi(y2, m2, x2),),
       )
     ],
     [y2],
@@ -1789,9 +1778,9 @@ def test_ssa_ad_if_branch_vjp_jvp_and_fd():
 
 
 def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
-  """Multi-statement tensor-reading SSAIf branches (both scalar-returning with TensorGet +
-  SSAReduce and tensor-returning with SSAMap + tensor SSAPhi) plus SSAIf inside SSAMap."""
-  # 1. Multi-statement tensor-reading SSAIf returning a scalar:
+  """Multi-statement tensor-reading ssa.If branches (both scalar-returning with TensorGet +
+  ssa.Reduce and tensor-returning with ssa.Map + tensor ssa.Phi) plus ssa.If inside ssa.Map."""
+  # 1. Multi-statement tensor-reading ssa.If returning a scalar:
   #    if flag > 0:
   #      t0 = X[0] * X[0]
   #      s  = sum_i(X[i] * X[i])
@@ -1801,29 +1790,29 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
   #    y = phi(a, b)
   #    out = y + 0.5 * X[0]  (tests merging with pre-existing outer tensor adjoint!)
   n = ir.Var("N", Int64)
-  flag = SSAVal("flag", Float64)
-  x = SSAVal("X", TensorType(Float64, (n,)))
+  flag = ssa.Val("flag", Float64)
+  x = ssa.Val("X", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
-  t0 = SSAVal("t0", Float64)
-  s_red = SSAVal("s_red", Float64)
-  a = SSAVal("a", Float64)
-  b = SSAVal("b", Float64)
-  y = SSAVal("y", Float64)
-  out = SSAVal("out", Float64)
+  t0 = ssa.Val("t0", Float64)
+  s_red = ssa.Val("s_red", Float64)
+  a = ssa.Val("a", Float64)
+  b = ssa.Val("b", Float64)
+  y = ssa.Val("y", Float64)
+  out = ssa.Val("out", Float64)
   x0_e = TensorGet(x, (ops.ZERO,))
   x1_e = TensorGet(x, (ops.ONE,))
   x2_e = TensorGet(x, (ir.Const(2, Int64),))
   xi_e = TensorGet(x, (i,))
-  fn_tread = SSAFunction(
+  fn_tread = ssa.Function(
     "ssa_if_tensor_read",
     [n, flag, x],
     [
-      SSAIf(
+      ssa.If(
         ops.cmp("gt", flag, ir.Const(0.0, Float64)),
         then=[
-          SSAConst(t0, ops.prim("mul", (x0_e, x0_e), Float64)),
-          SSAReduce((n,), (i,), (_make_fold("add", ops.prim("mul", (xi_e, xi_e), Float64)),), [], (s_red,)),
-          SSAConst(
+          ssa.Const(t0, ops.prim("mul", (x0_e, x0_e), Float64)),
+          ssa.Reduce((n,), (i,), (_make_fold("add", ops.prim("mul", (xi_e, xi_e), Float64)),), [], (s_red,)),
+          ssa.Const(
             a,
             ops.prim(
               "add",
@@ -1832,10 +1821,10 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
             ),
           ),
         ],
-        orelse=[SSAConst(b, ops.prim("mul", (ir.Const(3.0, Float64), x2_e), Float64))],
-        phis=(SSAPhi(y, a, b),),
+        orelse=[ssa.Const(b, ops.prim("mul", (ir.Const(3.0, Float64), x2_e), Float64))],
+        phis=(ssa.Phi(y, a, b),),
       ),
-      SSAConst(out, ops.prim("add", (y, ops.prim("mul", (ir.Const(0.5, Float64), x0_e), Float64)), Float64)),
+      ssa.Const(out, ops.prim("add", (y, ops.prim("mul", (ir.Const(0.5, Float64), x0_e), Float64)), Float64)),
     ],
     [out],
   )
@@ -1850,30 +1839,32 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
       _, gx = _compile_ssa(vjp_tr, bk)(4, flg, xv, 1.0)
       np.testing.assert_allclose(gx, exp_g, rtol=1e-12, atol=1e-12)
 
-  # 2. Tensor-valued SSAIf branches (SSAMap inside then & orelse, merged via tensor SSAPhi):
+  # 2. Tensor-valued ssa.If branches (ssa.Map inside then & orelse, merged via tensor ssa.Phi):
   #    if flag > 0:
   #      tmp = Map(i -> X[i] * X[i])
   #      t_out = Map(i -> tmp[i] + 2 * X[i])
   #    else:
   #      e_out = Map(i -> 3 * X[i])
-  #    Y = SSAPhi(Y, t_out, e_out)
+  #    Y = ssa.Phi(Y, t_out, e_out)
   n2 = ir.Var("N", Int64)
-  flag2 = SSAVal("flag", Float64)
-  x_t = SSAVal("X", TensorType(Float64, (n2,)))
+  flag2 = ssa.Val("flag", Float64)
+  x_t = ssa.Val("X", TensorType(Float64, (n2,)))
   i1, i2, i3 = ir.Var("i1", Int64), ir.Var("i2", Int64), ir.Var("i3", Int64)
-  tmp = SSAVal("tmp", TensorType(Float64, (n2,)))
-  t_out = SSAVal("t_out", TensorType(Float64, (n2,)))
-  e_out = SSAVal("e_out", TensorType(Float64, (n2,)))
-  y_t = SSAVal("Y", TensorType(Float64, (n2,)))
-  fn_tval = SSAFunction(
+  tmp = ssa.Val("tmp", TensorType(Float64, (n2,)))
+  t_out = ssa.Val("t_out", TensorType(Float64, (n2,)))
+  e_out = ssa.Val("e_out", TensorType(Float64, (n2,)))
+  y_t = ssa.Val("Y", TensorType(Float64, (n2,)))
+  fn_tval = ssa.Function(
     "ssa_if_tensor_valued",
     [n2, flag2, x_t],
     [
-      SSAIf(
+      ssa.If(
         ops.cmp("gt", flag2, ir.Const(0.0, Float64)),
         then=[
-          SSAMap((n2,), (i1,), [], (tmp,), (ops.prim("mul", (TensorGet(x_t, (i1,)), TensorGet(x_t, (i1,))), Float64),)),
-          SSAMap(
+          ssa.Map(
+            (n2,), (i1,), [], (tmp,), (ops.prim("mul", (TensorGet(x_t, (i1,)), TensorGet(x_t, (i1,))), Float64),)
+          ),
+          ssa.Map(
             (n2,),
             (i2,),
             [],
@@ -1888,11 +1879,11 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
           ),
         ],
         orelse=[
-          SSAMap(
+          ssa.Map(
             (n2,), (i3,), [], (e_out,), (ops.prim("mul", (ir.Const(3.0, Float64), TensorGet(x_t, (i3,))), Float64),)
           )
         ],
-        phis=(SSAPhi(y_t, t_out, e_out),),
+        phis=(ssa.Phi(y_t, t_out, e_out),),
       )
     ],
     [y_t],
@@ -1904,33 +1895,33 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
       _, gx = _compile_ssa(vjp_tv, bk)(4, flg, xv, cot_y)
       np.testing.assert_allclose(gx, exp_g, rtol=1e-12, atol=1e-12)
 
-  # 3. Multi-statement SSAIf nested inside SSAMap (per-element branch taken):
+  # 3. Multi-statement ssa.If nested inside ssa.Map (per-element branch taken):
   #    Y[i] = (X[i]^2 + 1) if X[i] > 0 else (3 * X[i])
   n3 = ir.Var("N", Int64)
-  x_m = SSAVal("X", TensorType(Float64, (n3,)))
+  x_m = ssa.Val("X", TensorType(Float64, (n3,)))
   im = ir.Var("i", Int64)
-  t_m = SSAVal("t", Float64)
-  a_m = SSAVal("a", Float64)
-  b_m = SSAVal("b", Float64)
-  p_m = SSAVal("p", Float64)
-  y_m = SSAVal("Y", TensorType(Float64, (n3,)))
+  t_m = ssa.Val("t", Float64)
+  a_m = ssa.Val("a", Float64)
+  b_m = ssa.Val("b", Float64)
+  p_m = ssa.Val("p", Float64)
+  y_m = ssa.Val("Y", TensorType(Float64, (n3,)))
   xm_i = TensorGet(x_m, (im,))
-  fn_map_if = SSAFunction(
+  fn_map_if = ssa.Function(
     "ssa_map_with_if",
     [n3, x_m],
     [
-      SSAMap(
+      ssa.Map(
         (n3,),
         (im,),
         [
-          SSAIf(
+          ssa.If(
             ops.cmp("gt", xm_i, ir.Const(0.0, Float64)),
             then=[
-              SSAConst(t_m, ops.prim("mul", (xm_i, xm_i), Float64)),
-              SSAConst(a_m, ops.prim("add", (t_m, ir.Const(1.0, Float64)), Float64)),
+              ssa.Const(t_m, ops.prim("mul", (xm_i, xm_i), Float64)),
+              ssa.Const(a_m, ops.prim("add", (t_m, ir.Const(1.0, Float64)), Float64)),
             ],
-            orelse=[SSAConst(b_m, ops.prim("mul", (ir.Const(3.0, Float64), xm_i), Float64))],
-            phis=(SSAPhi(p_m, a_m, b_m),),
+            orelse=[ssa.Const(b_m, ops.prim("mul", (ir.Const(3.0, Float64), xm_i), Float64))],
+            phis=(ssa.Phi(p_m, a_m, b_m),),
           )
         ],
         (y_m,),
@@ -1947,7 +1938,7 @@ def test_ssa_ad_if_multi_stmt_tensor_reading_and_tensor_valued_branches():
 
 
 def test_ssa_bufferize_branch_local_view_phi_cow_liveness():
-  """Codex P1 #4: branch-local SliceViews merged through tensor SSAPhi must propagate
+  """Codex P1 #4: branch-local SliceViews merged through tensor ssa.Phi must propagate
   transitive view ancestry to _compute_liveness so subsequent SetItem on the base tensor
   forces copy-on-write instead of clobbering the live phi-merged view."""
   six = ir.Const(6, Int64)
@@ -1956,30 +1947,30 @@ def test_ssa_bufferize_branch_local_view_phi_cow_liveness():
   # 1. Exact Codex regression:
   #    x = [1, 2, 3, 4, 5, 6] (writable)
   #    if flag > 0: v1 = SliceView(x, 0:6:1) else: v2 = SliceView(x, 0:6:1)
-  #    p = SSAPhi(v1, v2)
+  #    p = ssa.Phi(v1, v2)
   #    u = SetItem(x, 0, 99.0)
   #    return p[0] + u[0]   (must be 1.0 + 99.0 == 100.0, NOT 198.0!)
-  flag = SSAVal("flag", Float64)
+  flag = ssa.Val("flag", Float64)
   i = ir.Var("i", Int64)
-  x = SSAVal("x", vec_ty)
-  v1 = SSAVal("v1", vec_ty)
-  v2 = SSAVal("v2", vec_ty)
-  p = SSAVal("p", vec_ty)
-  u = SSAVal("u", vec_ty)
-  out = SSAVal("out", Float64)
-  fn = SSAFunction(
+  x = ssa.Val("x", vec_ty)
+  v1 = ssa.Val("v1", vec_ty)
+  v2 = ssa.Val("v2", vec_ty)
+  p = ssa.Val("p", vec_ty)
+  u = ssa.Val("u", vec_ty)
+  out = ssa.Val("out", Float64)
+  fn = ssa.Function(
     "phi_view_cow_liveness",
     [flag],
     [
-      SSAMap((six,), (i,), [], (x,), (ir.Cast(ops.iadd(i, ops.ONE), Float64),)),
-      SSAIf(
+      ssa.Map((six,), (i,), [], (x,), (ir.Cast(ops.iadd(i, ops.ONE), Float64),)),
+      ssa.If(
         ops.cmp("gt", flag, ir.Const(0.0, Float64)),
         then=[SliceView(v1, x, (ops.ZERO,), (six,), (ops.ONE,), view_of=x)],
         orelse=[SliceView(v2, x, (ops.ZERO,), (six,), (ops.ONE,), view_of=x)],
-        phis=(SSAPhi(p, v1, v2),),
+        phis=(ssa.Phi(p, v1, v2),),
       ),
       SetItem(u, x, (ops.ZERO,), ir.Const(99.0, Float64)),
-      SSAConst(out, ops.prim("add", (TensorGet(p, (ops.ZERO,)), TensorGet(u, (ops.ZERO,))), Float64)),
+      ssa.Const(out, ops.prim("add", (TensorGet(p, (ops.ZERO,)), TensorGet(u, (ops.ZERO,))), Float64)),
     ],
     [out],
   )
@@ -1992,38 +1983,38 @@ def test_ssa_bufferize_branch_local_view_phi_cow_liveness():
     np.testing.assert_allclose(run(1.0), 100.0, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(run(-1.0), 100.0, rtol=1e-12, atol=1e-12)
 
-  # 2. Two-level nested SSAIf with branch-local SliceViews merged through inner + outer SSAPhi:
-  f1 = SSAVal("f1", Float64)
-  f2 = SSAVal("f2", Float64)
+  # 2. Two-level nested ssa.If with branch-local SliceViews merged through inner + outer ssa.Phi:
+  f1 = ssa.Val("f1", Float64)
+  f2 = ssa.Val("f2", Float64)
   i2 = ir.Var("i", Int64)
-  x2 = SSAVal("x", vec_ty)
-  va = SSAVal("va", vec_ty)
-  vb = SSAVal("vb", vec_ty)
-  vc = SSAVal("vc", vec_ty)
-  p_in = SSAVal("p_in", vec_ty)
-  p_out = SSAVal("p_out", vec_ty)
-  u2 = SSAVal("u", vec_ty)
-  out2 = SSAVal("out", Float64)
-  fn_nested = SSAFunction(
+  x2 = ssa.Val("x", vec_ty)
+  va = ssa.Val("va", vec_ty)
+  vb = ssa.Val("vb", vec_ty)
+  vc = ssa.Val("vc", vec_ty)
+  p_in = ssa.Val("p_in", vec_ty)
+  p_out = ssa.Val("p_out", vec_ty)
+  u2 = ssa.Val("u", vec_ty)
+  out2 = ssa.Val("out", Float64)
+  fn_nested = ssa.Function(
     "nested_phi_view_cow_liveness",
     [f1, f2],
     [
-      SSAMap((six,), (i2,), [], (x2,), (ir.Cast(ops.iadd(i2, ops.ONE), Float64),)),
-      SSAIf(
+      ssa.Map((six,), (i2,), [], (x2,), (ir.Cast(ops.iadd(i2, ops.ONE), Float64),)),
+      ssa.If(
         ops.cmp("gt", f1, ir.Const(0.0, Float64)),
         then=[
-          SSAIf(
+          ssa.If(
             ops.cmp("gt", f2, ir.Const(0.0, Float64)),
             then=[SliceView(va, x2, (ops.ZERO,), (six,), (ops.ONE,), view_of=x2)],
             orelse=[SliceView(vb, x2, (ops.ZERO,), (six,), (ops.ONE,), view_of=x2)],
-            phis=(SSAPhi(p_in, va, vb),),
+            phis=(ssa.Phi(p_in, va, vb),),
           )
         ],
         orelse=[SliceView(vc, x2, (ops.ZERO,), (six,), (ops.ONE,), view_of=x2)],
-        phis=(SSAPhi(p_out, p_in, vc),),
+        phis=(ssa.Phi(p_out, p_in, vc),),
       ),
       SetItem(u2, x2, (ops.ZERO,), ir.Const(99.0, Float64)),
-      SSAConst(out2, ops.prim("add", (TensorGet(p_out, (ops.ZERO,)), TensorGet(u2, (ops.ZERO,))), Float64)),
+      ssa.Const(out2, ops.prim("add", (TensorGet(p_out, (ops.ZERO,)), TensorGet(u2, (ops.ZERO,))), Float64)),
     ],
     [out2],
   )

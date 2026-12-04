@@ -87,7 +87,7 @@ par.reduce(lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b))), x)
 Reduce `f(i, ...)` directly over coordinate grid `shape` without allocating an
 intermediate array (great for custom semirings like tropical min-plus). During
 staged elaboration, [`par.ireduce`](api.md#parakeet.ireduce), `np.sum`, and lifted reduction loops all
-converge directly onto `Reduce(fold)` ([`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce) / [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)):
+converge directly onto `Reduce(fold)` ([`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) / [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)):
 
 ```python
 par.ireduce(lambda r: a[i, r] + b[r, j], k, combine=np.minimum)
@@ -122,7 +122,7 @@ par.fold(
 
 Running prefix fold along `axis` (generalizing `np.cumsum`/`np.cumprod`).
 Combiners proven associative by property inference (including custom functions
-and structured states) compile to a 3-stage parallel prefix scan ([`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) →
+and structured states) compile to a 3-stage parallel prefix scan ([`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) →
 [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan)), while affine/bilinear recurrences trigger
 [chunkwise state-space duality](algebra.md#chunkwise-state-space-duality).
 

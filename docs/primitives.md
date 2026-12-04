@@ -35,14 +35,17 @@ bufferized* IR for both scalars and arrays:
 In contrast, `parakeet.ssa.ir` is **value-level tensor SSA**:
 
 * Every tensor and scalar is an **immutable single-assignment value**
-  ([`SSAVal`](ir-reference.md#parakeet.ssa.ir.SSAVal) with
+  ([`Val`](ir-reference.md#parakeet.ssa.ir.Val) with
   [`TensorType`](ir-reference.md#parakeet.ssa.ir.TensorType)) produced directly
-  by one of the 5 core operators (`Map`, `Reduce`, `Recur`, `Expand`,
-  `Scatter`), functional view/update ops
+  by one of the 5 core operators ([`Map`](ir-reference.md#parakeet.ssa.ir.Map),
+  [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce),
+  [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur),
+  [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand),
+  [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter)), functional view/update ops
   ([`SliceView`](ir-reference.md#parakeet.ssa.ir.SliceView),
   [`SetItem`](ir-reference.md#parakeet.ssa.ir.SetItem),
   [`SetSlice`](ir-reference.md#parakeet.ssa.ir.SetSlice)), or an explicit
-  [`SSAPhi`](ir-reference.md#parakeet.ssa.ir.SSAPhi) merge at control-flow
+  [`Phi`](ir-reference.md#parakeet.ssa.ir.Phi) merge at control-flow
   joins.
 * There are **no** `Alloc`, `Load`, or `Store` nodes until late
   `bufferize_ssa_to_ir` assigns storage and inserts minimal copy-on-write
@@ -50,12 +53,11 @@ In contrast, `parakeet.ssa.ir` is **value-level tensor SSA**:
   autodiff (`ssa_jvp` / `ssa_vjp` / `ssa_hvp`), algebraic fusion, and
   rematerialization sound by construction.
 
-*(Naming note: conceptually the 5 operators are simply `Map`, `Reduce`,
-`Recur`, `Expand`, and `Scatter`. During the Wave 6 transition while both IRs
-coexist, their Python classes in `parakeet.ssa.ir` carry an `SSA` prefix —
-`SSAMap`, `SSAReduce`, `SSARecur`, `SSAExpand`, `SSAScatter` — to avoid name
-collisions with `parakeet.syntax.ir` (`If`, `ForRange`, `While`, `Function`)
-and Python builtins.)*
+*(Namespace note: `parakeet.ssa.ir` defines `Map`, `Reduce`, `Recur`, `Expand`,
+`Scatter`, and value-level control-flow nodes `If`, `Phi`, `ForRange`, `While`,
+`Function`, `Check`, `CallSub`. Inside compiler passes that handle both IRs,
+they are module-qualified as `ssa.Map`, `ssa.If`, `ssa.Function` alongside
+`ir.IndexMap`, `ir.If`, `ir.Function` from `parakeet.syntax.ir`.)*
 
 ---
 
@@ -75,11 +77,11 @@ plain coordinate indexing during elaboration itself:
 
 * `x[:, None] - y[None, :]`, `x.T * 2.0`, `par.allpairs(...)`, and independent
   comprehensions all elaborate directly to [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
-  (lifted to [`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap) with pure
+  (lifted to [`Map`](ir-reference.md#parakeet.ssa.ir.Map) with pure
   [`TensorGet`](ir-reference.md#parakeet.ssa.ir.TensorGet) reads under `ssa_ir=True`).
 * `par.ireduce(...)`, `np.sum(...)`, `np.argmin(...)`, `par.fold(...)`, and
   lifted reduction loops all converge directly to [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
-  (lifted to [`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce)).
+  (lifted to [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce)).
 
 <figure markdown="span">
   ![Staged elaboration collapses diverse array-driven Python and NumPy operations directly into coordinate-driven IndexMap and IndexReduce primitives](assets/diag-indexification.svg)
@@ -92,7 +94,7 @@ plain coordinate indexing during elaboration itself:
 
 The 5-op value-level SSA IR separates **data-dependence topology** (5 core ops
 over [`TensorType`](ir-reference.md#parakeet.ssa.ir.TensorType)
-[`SSAVal`](ir-reference.md#parakeet.ssa.ir.SSAVal) values), **algebraic
+[`Val`](ir-reference.md#parakeet.ssa.ir.Val) values), **algebraic
 combiners** ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) +
 [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry)), and **locality schedules**
 ([`IndexTileHint`](ir-reference.md#parakeet.ssa.ir.IndexTileHint) /
@@ -100,19 +102,19 @@ combiners** ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) +
 
 | 5-Op SSA Core (`parakeet.ssa.ir`) | Inputs → Output(s) | Semantics & Edge-Case Preservation | Bufferized `Index*` IR (`parakeet.syntax.ir`) |
 |---|---|---|---|
-| [`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap) ([details](#map)) | `(coord -> tuple[scalar]) -> tuple[Tensor]` | 0-dependence N-D grid. Pure [`TensorGet`](ir-reference.md#parakeet.ssa.ir.TensorGet) reads replace flat buffer stride arithmetic. | [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) |
-| [`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce) ([details](#reduce-and-fold)) | `(coord -> values) -> tuple[scalar]` | N-D collapse parameterized by any [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) + [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) with optional `where` guard (`mean`, `var`, and `softmax` are [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads, not separate operators). Parallel tree when `analyze_combiner_ir` proves associativity; ordered left-to-right [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) otherwise. | [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) |
-| [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) ([1D](#scan) · [N-D](#wavefront)) | `causal N-D grid -> tuple[Tensor]` | **Unifies 1D `Scan` and N-D `Wavefront` specializations.** Parameterized by negative causal `offsets`, boundary `init_regions`, `step_body`, multi-field `fields`, and optional diagonal `band`. When 1D with `offsets == ((-1,),)` (`Scan`) → 3-stage parallel chunk scan / SSD; otherwise (N-D `Wavefront`) → hyperplane-blocked rolling wavefront. | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) (1D) / [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) (N-D) |
-| [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) ([filter](#filter-and-expand) · [expand](#expand)) | `1-to-K ragged -> (flat_vals, offsets, total)` | Lock-free two-pass count → exclusive prefix sum → parallel emit. Preserves exact `offsets` and `total`. `Filter` (`is_filter=True`) is the `K ∈ {0, 1}` specialization with rule `Reduce(Expand(K ∈ {0, 1}, p), body) → Reduce(body, where=p)`. | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) (`is_filter=True`) |
-| [`SSAScatter`](ir-reference.md#parakeet.ssa.ir.SSAScatter) ([details](#scatter)) | `indexed accumulation -> tuple[Tensor]` | Functional indexed accumulation parameterized by a [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) (`add`/`mul`/`min`/`max`/`bit*`/custom CAS). `assign` is the `ordered=True` payload and is never reordered when duplicate destinations are possible. | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
+| [`Map`](ir-reference.md#parakeet.ssa.ir.Map) ([details](#map)) | `(coord -> tuple[scalar]) -> tuple[Tensor]` | 0-dependence N-D grid. Pure [`TensorGet`](ir-reference.md#parakeet.ssa.ir.TensorGet) reads replace flat buffer stride arithmetic. | [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) |
+| [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) ([details](#reduce-and-fold)) | `(coord -> values) -> tuple[scalar]` | N-D collapse parameterized by any [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) + [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) with optional `where` guard (`mean`, `var`, and `softmax` are [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads, not separate operators). Parallel tree when `analyze_combiner_ir` proves associativity; ordered left-to-right [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) otherwise. | [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) |
+| [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) ([1D](#scan) · [N-D](#wavefront)) | `causal N-D grid -> tuple[Tensor]` | **Unifies 1D `Scan` and N-D `Wavefront` specializations.** Parameterized by negative causal `offsets`, boundary `init_regions`, `step_body`, multi-field `fields`, and optional diagonal `band`. When 1D with `offsets == ((-1,),)` (`Scan`) → 3-stage parallel chunk scan / SSD; otherwise (N-D `Wavefront`) → hyperplane-blocked rolling wavefront. | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) (1D) / [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) (N-D) |
+| [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) ([filter](#filter-and-expand) · [expand](#expand)) | `1-to-K ragged -> (flat_vals, offsets, total)` | Lock-free two-pass count → exclusive prefix sum → parallel emit. Preserves exact `offsets` and `total`. `Filter` (`is_filter=True`) is the `K ∈ {0, 1}` specialization with rule `Reduce(Expand(K ∈ {0, 1}, p), body) → Reduce(body, where=p)`. | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) (`is_filter=True`) |
+| [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) ([details](#scatter)) | `indexed accumulation -> tuple[Tensor]` | Functional indexed accumulation parameterized by a [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) (`add`/`mul`/`min`/`max`/`bit*`/custom CAS). `assign` is the `ordered=True` payload and is never reordered when duplicate destinations are possible. | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
 
 ### Explicit control flow, functional views & shipping status
 
-* **Explicit control flow (in SSA IR):** [`SSAIf`](ir-reference.md#parakeet.ssa.ir.SSAIf) (with [`SSAPhi`](ir-reference.md#parakeet.ssa.ir.SSAPhi) value merges),
-  [`SSAWhile`](ir-reference.md#parakeet.ssa.ir.SSAWhile), [`SSAForRange`](ir-reference.md#parakeet.ssa.ir.SSAForRange) (dynamic-trip or non-affine loops that do not lift
-  into [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur)), [`SSACheck`](ir-reference.md#parakeet.ssa.ir.SSACheck)
+* **Explicit control flow (in SSA IR):** [`ssa.If`](ir-reference.md#parakeet.ssa.ir.If) (with [`Phi`](ir-reference.md#parakeet.ssa.ir.Phi) value merges),
+  [`ssa.While`](ir-reference.md#parakeet.ssa.ir.While), [`ssa.ForRange`](ir-reference.md#parakeet.ssa.ir.ForRange) (dynamic-trip or non-affine loops that do not lift
+  into [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur)), [`ssa.Check`](ir-reference.md#parakeet.ssa.ir.Check)
   (bounds/domain guards, hoisted when loop-invariant and never silently dropped),
-  and [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) / [`SSACallSub`](ir-reference.md#parakeet.ssa.ir.SSACallSub)
+  and [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) / [`ssa.CallSub`](ir-reference.md#parakeet.ssa.ir.CallSub)
   (outlined homogeneous layer blocks for $O(1)$ deep-model scaling).
 * **Functional views & updates (in SSA IR):**
   [`SliceView`](ir-reference.md#parakeet.ssa.ir.SliceView) (explicit `view_of`
@@ -138,7 +140,7 @@ combiners** ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) +
 
 ## Detailed operator semantics & traversal contours {#the-eight-operators}
 
-### [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) / [`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap) {#map}
+### [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) / [`Map`](ir-reference.md#parakeet.ssa.ir.Map) {#map}
 
 Zero inter-cell dependencies; every coordinate sits on wave `t = 0`. Triggered
 by ufuncs, broadcasting, slices, `np.where`, independent comprehensions,
@@ -146,10 +148,10 @@ by ufuncs, broadcasting, slices, `np.where`, independent comprehensions,
 
 <figure markdown="span">
   ![IndexMap traversal and generation contour: independent parallel N-D grid](assets/op-index-map.svg)
-  <figcaption><strong>Figure 3.</strong> <code>IndexMap</code> / <code>SSAMap</code>: every coordinate <code>(i, j)</code> executes independently on wave <code>t = 0</code>.</figcaption>
+  <figcaption><strong>Figure 3.</strong> <code>IndexMap</code> / <code>Map</code>: every coordinate <code>(i, j)</code> executes independently on wave <code>t = 0</code>.</figcaption>
 </figure>
 
-### [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) / [`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce) {#reduce-and-fold}
+### [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) / [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) {#reduce-and-fold}
 
 Collapses an N-D coordinate box into one or more scalar accumulators
 ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold)) with optional
@@ -165,23 +167,23 @@ strictly left-to-right to preserve exact tie and NaN rules.
 
 <figure markdown="span">
   ![IndexReduce traversal contour: parallel binary reduction tree vs ordered left-to-right carry](assets/op-index-reduce.svg)
-  <figcaption><strong>Figure 4.</strong> <code>IndexReduce</code> / <code>SSAReduce</code>: parallel tree reduction for associative combiners vs. ordered left-to-right <code>Carry</code> merges.</figcaption>
+  <figcaption><strong>Figure 4.</strong> <code>IndexReduce</code> / <code>Reduce</code>: parallel tree reduction for associative combiners vs. ordered left-to-right <code>Carry</code> merges.</figcaption>
 </figure>
 
-### [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) / 1D [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) {#scan}
+### [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) / 1D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) {#scan}
 
 1-D causal prefix `y[i] = x₀ ⊕ … ⊕ xᵢ` with a fused `emit` block (represented
-in `parakeet/ssa/` as rank-1 [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) with `offsets = ((-1,),)`). Associative
+in `parakeet/ssa/` as rank-1 [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) with `offsets = ((-1,),)`). Associative
 combiners execute via a 3-stage parallel chunk scan; affine and bilinear
 recurrences rewrite via
 [chunkwise state-space duality](algebra.md#chunkwise-state-space-duality).
 
 <figure markdown="span">
   ![IndexScan traversal contour: causal prefix chain and 3-stage parallel chunk scan](assets/op-index-scan.svg)
-  <figcaption><strong>Figure 5.</strong> <code>IndexScan</code> / 1D <code>SSARecur</code>: logical prefix dependence lowered to a 3-stage parallel chunk scan or chunked GEMMs.</figcaption>
+  <figcaption><strong>Figure 5.</strong> <code>IndexScan</code> / 1D <code>Recur</code>: logical prefix dependence lowered to a 3-stage parallel chunk scan or chunked GEMMs.</figcaption>
 </figure>
 
-### [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) (`is_filter=True`) {#filter-and-expand}
+### [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) (`is_filter=True`) {#filter-and-expand}
 
 `Filter` ([`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter)) is the `K ∈ {0, 1}` specialization of `Expand`,
 enabling direct algebraic simplification rules `Filter ∘ Filter → p ∧ q` and
@@ -189,10 +191,10 @@ enabling direct algebraic simplification rules `Filter ∘ Filter → p ∧ q` a
 
 <figure markdown="span">
   ![IndexFilter traversal contour: boolean mask compacted in order via prefix offsets](assets/op-index-filter.svg)
-  <figcaption><strong>Figure 6.</strong> <code>IndexFilter</code> / <code>SSAExpand(is_filter=True)</code>: parallel predicate count, prefix offsets, and compacted emission.</figcaption>
+  <figcaption><strong>Figure 6.</strong> <code>IndexFilter</code> / <code>Expand(is_filter=True)</code>: parallel predicate count, prefix offsets, and compacted emission.</figcaption>
 </figure>
 
-### [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) {#expand}
+### [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) {#expand}
 
 Lock-free two-pass `1-to-K` ragged expansion (`count_body` → exclusive prefix
 sum → parallel `emit_body`) producing `(flat_vals, offsets, total)`. Powers
@@ -201,10 +203,10 @@ gathers.
 
 <figure markdown="span">
   ![IndexExpand traversal contour: count, prefix offsets, and parallel 1-to-K ragged emission](assets/op-index-expand.svg)
-  <figcaption><strong>Figure 7.</strong> <code>IndexExpand</code> / <code>SSAExpand</code>: lock-free two-pass 1-to-K expansion into <code>RaggedArray</code>.</figcaption>
+  <figcaption><strong>Figure 7.</strong> <code>IndexExpand</code> / <code>Expand</code>: lock-free two-pass 1-to-K expansion into <code>RaggedArray</code>.</figcaption>
 </figure>
 
-### [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) / [`SSAScatter`](ir-reference.md#parakeet.ssa.ir.SSAScatter) {#scatter}
+### [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) / [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) {#scatter}
 
 Multi-channel indexed accumulation parameterized by a [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) (`add`, `mul`,
 `min`, `max`, bitwise ops, or custom CAS) with optional `where` guard. Exact AD
@@ -214,10 +216,10 @@ sets `ordered=True` so duplicate destination writes preserve source order.
 
 <figure markdown="span">
   ![IndexScatter traversal contour: irregular crossing writes folding into shared destination bins](assets/op-index-scatter.svg)
-  <figcaption><strong>Figure 8.</strong> <code>IndexScatter</code> / <code>SSAScatter</code>: colliding writes fold associatively via privatized CPU buffers or GPU atomics (or execute in order for <code>assign</code>).</figcaption>
+  <figcaption><strong>Figure 8.</strong> <code>IndexScatter</code> / <code>Scatter</code>: colliding writes fold associatively via privatized CPU buffers or GPU atomics (or execute in order for <code>assign</code>).</figcaption>
 </figure>
 
-### [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) / N-D [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) {#wavefront}
+### [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) / N-D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) {#wavefront}
 
 General N-D causal hyperplane recurrence parameterized by static predecessor
 `offsets`, boundary `init_regions`, optional diagonal `band`, and hyperplane
@@ -229,7 +231,7 @@ linearization ([`par.jvp`](api.md#parakeet.jvp)) and **$O(\sqrt{T})$ checkpointe
 
 <figure markdown="span">
   ![IndexWavefront traversal contour: anti-diagonal hyperplanes i+j=d with 3-neighbor causal dependencies](assets/op-index-wavefront.svg)
-  <figcaption><strong>Figure 9.</strong> <code>IndexWavefront</code> / N-D <code>SSARecur</code>: parallel hyperplane sweep in bounded rolling storage.</figcaption>
+  <figcaption><strong>Figure 9.</strong> <code>IndexWavefront</code> / N-D <code>Recur</code>: parallel hyperplane sweep in bounded rolling storage.</figcaption>
 </figure>
 
 ### [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) (blocking & monoidal locality schedule) {#tile}

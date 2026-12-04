@@ -184,31 +184,31 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ## Opt-in 5-op value-level SSA IR (`parakeet.ssa.ir`) {#opt-in-5-op-value-level-ssa-ir-parakeetssair}
 
-::: parakeet.ssa.ir.SSAFunction
+::: parakeet.ssa.ir.Function
 
 ::: parakeet.ssa.ir.TensorType
 
-::: parakeet.ssa.ir.SSAVal
+::: parakeet.ssa.ir.Val
 
-::: parakeet.ssa.ir.SSAConst
+::: parakeet.ssa.ir.Const
 
-::: parakeet.ssa.ir.SSALiteralTensor
+::: parakeet.ssa.ir.LiteralTensor
 
 ::: parakeet.ssa.ir.TensorGet
 
-::: parakeet.ssa.ir.SSAMap
+::: parakeet.ssa.ir.Map
 
-::: parakeet.ssa.ir.SSAReduce
+::: parakeet.ssa.ir.Reduce
 
-::: parakeet.ssa.ir.SSARecur
+::: parakeet.ssa.ir.Recur
 
 ::: parakeet.ssa.ir.RecurInitRegion
 
-::: parakeet.ssa.ir.SSAExpand
+::: parakeet.ssa.ir.Expand
 
-::: parakeet.ssa.ir.SSAScatter
+::: parakeet.ssa.ir.Scatter
 
-::: parakeet.ssa.ir.SSAScatterUpdate
+::: parakeet.ssa.ir.ScatterUpdate
 
 ::: parakeet.ssa.ir.SliceView
 
@@ -216,20 +216,20 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.ssa.ir.SetSlice
 
-::: parakeet.ssa.ir.SSAIf
+::: parakeet.ssa.ir.If
 
-::: parakeet.ssa.ir.SSAPhi
+::: parakeet.ssa.ir.Phi
 
-::: parakeet.ssa.ir.SSAForRange
+::: parakeet.ssa.ir.ForRange
 
-::: parakeet.ssa.ir.SSAWhile
+::: parakeet.ssa.ir.While
 
-::: parakeet.ssa.ir.SSACallSub
+::: parakeet.ssa.ir.CallSub
 
-::: parakeet.ssa.ir.SSACheck
+::: parakeet.ssa.ir.Check
 
 ::: parakeet.ssa.ir.IndexTileHint
 
-::: parakeet.ssa.ir.SSABridgeFromBuf
+::: parakeet.ssa.ir.BridgeFromBuf
 
-::: parakeet.ssa.ir.SSABridgeToBuf
+::: parakeet.ssa.ir.BridgeToBuf

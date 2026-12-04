@@ -55,7 +55,7 @@ def test_ir_reference_covers_all_syntax_and_ssa_ir_nodes():
   ssa_classes = {
     f"parakeet.ssa.ir.{name}"
     for name, obj in inspect.getmembers(ssa_ir, inspect.isclass)
-    if obj.__module__ == ssa_ir.__name__ and not name.startswith("_") and name != "SSALegacyStmt" and name != "SSAStmt"
+    if obj.__module__ == ssa_ir.__name__ and not name.startswith("_") and name != "LegacyStmt" and name != "Stmt"
   }
   missing_syntax = sorted(syntax_classes - anchors)
   missing_ssa = sorted(ssa_classes - anchors)

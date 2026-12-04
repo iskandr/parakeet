@@ -88,11 +88,11 @@ sub-function is optimized and lowered once, making compile time and IR size
 ## 4. Opt-in 5-op value-level SSA bridge (`parakeet/ssa/`) {#3-ssa-core-and-ad}
 
 `parakeet/ssa/` ships the **5-op value-level SSA core**
-([`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap),
-[`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce),
-[`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur),
-[`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand),
-[`SSAScatter`](ir-reference.md#parakeet.ssa.ir.SSAScatter)), verifier
+([`Map`](ir-reference.md#parakeet.ssa.ir.Map),
+[`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce),
+[`Recur`](ir-reference.md#parakeet.ssa.ir.Recur),
+[`Expand`](ir-reference.md#parakeet.ssa.ir.Expand),
+[`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter)), verifier
 (`verify_ssa`), SSA algebraic simplifier (`ssa_algebraic_simplify`), and
 alias-safe bufferizer (`bufferize_ssa_to_ir`).
 

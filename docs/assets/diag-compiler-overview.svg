@@ -55,19 +55,19 @@
 <text x="55.0" y="263.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#0f766e">Opt-In 5-Op Value-Level SSA Bridge</text>
 <text x="262.0" y="263.0" text-anchor="start" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#0d9488">parakeet/ssa/ · ssa_ir=True (default False)</text>
 <rect x="32.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
-<text x="90.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAMap</text>
+<text x="90.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">Map</text>
 <text x="90.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">0-dep N-D grid</text>
 <rect x="157.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
-<text x="215.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAReduce</text>
+<text x="215.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">Reduce</text>
 <text x="215.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Fold + Carry</text>
 <rect x="282.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
-<text x="340.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSARecur</text>
+<text x="340.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">Recur</text>
 <text x="340.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Scan ∪ Wavefront</text>
 <rect x="407.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
-<text x="465.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAExpand</text>
+<text x="465.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">Expand</text>
 <text x="465.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">1-to-K &amp; 0/1 filter</text>
 <rect x="532.0" y="275.0" width="116.0" height="39.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
-<text x="590.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">SSAScatter</text>
+<text x="590.0" y="291.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#0f766e">Scatter</text>
 <text x="590.0" y="305.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.7" font-weight="500" fill="#475569">Fold or ordered =</text>
 <text x="340.0" y="329.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#0f766e">When enabled: lift_ir_to_ssa → verify_ssa → ssa_algebraic_simplify → bufferize_ssa_to_ir (before middle-end passes)</text>
 <line x1="340.0" y1="340.0" x2="340.0" y2="353.0" stroke="#245744" stroke-width="1.8" marker-end="url(#arr-green)"/>

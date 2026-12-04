@@ -150,7 +150,7 @@ verifiable stages ([Compiler pipeline](internals.md)):
 
 Specializes NumPy broadcasting, comprehensions, loops, explicit operators
 ([`par.map`](api.md#parakeet.map), [`par.reduce`](api.md#parakeet.reduce), [`par.ireduce`](api.md#parakeet.ireduce), [`par.fold`](api.md#parakeet.fold), [`par.scan`](api.md#parakeet.scan), [`par.scatter_reduce`](api.md#parakeet.scatter_reduce),
-[`par.wavefront`](api.md#parakeet.wavefront)), compile-time records (`@dataclass`, `par.nn.Module`), and
+[`par.wavefront`](api.md#parakeet.wavefront)), compile-time records (`@dataclass`, [`par.nn.Module`](api.md#parakeet.nn.Module)), and
 supported subsets of PyTorch, pandas, Arrow, SciPy, and xarray onto plain arrays
 and coordinate-indexed operators.
 
@@ -160,10 +160,10 @@ and coordinate-indexed operators.
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Algebraic Inference &amp; Fusion</strong> <span class="pk-pill">Algebra</span></div>
 
-Infers [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold), `Semiring`, and `Homomorphism` laws per specialization
+Infers [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold), [`Semiring`](ir-reference.md#parakeet.transforms.algebraic_properties.SemiringLaw), and [`Homomorphism`](ir-reference.md#parakeet.transforms.algebraic_properties.HomomorphismLaw) laws per specialization
 (`spec.algebra`), runs Generalized Variable Elimination (GVE), contraction
 reassociation (MLA absorption), producer-consumer/sibling fusion, and
-forward/reverse/higher-order autodiff (`grad`, `jvp`, `hvp`) with algebraic
+forward/reverse/higher-order autodiff ([`grad`](api.md#parakeet.grad), [`jvp`](api.md#parakeet.jvp), [`hvp`](api.md#parakeet.hvp)) with algebraic
 rematerialization.
 
 [Compiler pipeline](internals.md) · [Five-op IR &amp; tiling](primitives.md) · [Algebraic optimization](algebra.md)
