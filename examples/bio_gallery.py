@@ -109,11 +109,34 @@ def pileup_loop(ref_pos, base_code, phred_q, is_rev, contig_len):
 
 
 # ---------------------------------------------------------------------------
-# 3. 2048-Bit Morgan Fingerprint Tanimoto Screening (Zero O(N * M) Allocation)
+# 3. 2048-Bit Morgan Fingerprint Tanimoto Screening
 # ---------------------------------------------------------------------------
 
 
 # --8<-- [start:tanimoto_screen]
+@par.jit
+def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0, k=10):
+  """In-memory CPU top-k Tanimoto screening over drug-like compounds.
+
+  Plain Python / NumPy 2: runs identically with ``@par.jit`` removed.
+  Materializes the ``Q x N`` similarity matrix for ``np.argsort``; see
+  ``tanimoto_nearest_hit_numpy`` below for zero-``O(Q * N)`` tiled pairwise
+  1-NN folds on both CPU and CUDA.
+  """
+  keep = (mw <= max_mw) & (logp <= max_logp)
+  ids = mol_id[keep]
+  lib = fps[keep]
+
+  pop_q = np.sum(np.bitwise_count(queries), axis=1)
+  pop_l = np.sum(np.bitwise_count(lib), axis=1)
+  inter = np.sum(np.bitwise_count(queries[:, None, :] & lib[None, :, :]), axis=2)
+  denom = pop_q[:, None] + pop_l[None, :] - inter
+  sim = np.where(denom > 0, inter.astype(np.float32) / np.maximum(denom, 1).astype(np.float32), np.float32(0.0))
+  top_idx = np.argsort(-sim, axis=1, kind="stable")[:, :k]
+  rows = np.arange(len(queries))[:, None]
+  return ids[top_idx], sim[rows, top_idx]
+
+
 class BestHit(NamedTuple):
   sim: np.float32
   index: np.int64
@@ -127,7 +150,7 @@ def better_hit(left, right):
 @par.jit
 def tanimoto_nearest_hit(queries, library):
   """Find the closest library compound per query over packed uint64 fingerprints
-  (N, W) x (M, W) using tiled pairwise folds with zero N x M allocation."""
+  (N, W) x (M, W) using par.popcount, par.allpairs, and ordered par.fold."""
   pop_q = np.sum(par.popcount(queries), axis=1)
   pop_l = np.sum(par.popcount(library), axis=1)
 
@@ -139,10 +162,10 @@ def tanimoto_nearest_hit(queries, library):
 
 @par.jit
 def tanimoto_nearest_hit_numpy(queries_bits, library_bits):
-  """Naive broadcasting NumPy Tanimoto 1-NN over unpacked boolean/uint8 fingerprints.
+  """Broadcasting NumPy Tanimoto 1-NN over unpacked boolean/uint8 fingerprints.
 
-  Zero bit-packing or par.popcount: expresses intersection / union directly
-  via NumPy broadcasting over (N, B) and (M, B) bit arrays.
+  Fuses intersection / union broadcasting over (N, B) and (M, B) bit arrays
+  with ``np.argmax`` into a zero-``O(N * M)`` tiled pairwise fold on CPU and CUDA.
   """
   q = queries_bits[:, None, :]
   lib = library_bits[None, :, :]
@@ -276,9 +299,16 @@ def main():
   # 3. Morgan fingerprint Tanimoto screening
   q_fp = rng.integers(0, 2**63, size=(16, 32), dtype=np.uint64)
   l_fp = rng.integers(0, 2**63, size=(512, 32), dtype=np.uint64)
+  mw = rng.uniform(150.0, 650.0, size=(512,)).astype(np.float32)
+  logp = rng.uniform(-1.0, 7.0, size=(512,)).astype(np.float32)
+  mol_id = np.arange(512, dtype=np.int64)
+  hit_ids, hit_sims = screen_compounds(mw, logp, mol_id, l_fp, q_fp, k=10)
+  ref_ids, ref_sims = screen_compounds.fn(mw, logp, mol_id, l_fp, q_fp, k=10)
+  assert np.array_equal(hit_ids, ref_ids), "screen_compounds hit_ids mismatch vs un-JITted NumPy"
+  assert np.array_equal(hit_sims, ref_sims), "screen_compounds hit_sims mismatch vs un-JITted NumPy"
   rep_t = par.show_rewrite(tanimoto_nearest_hit, q_fp, l_fp)
   hits = tanimoto_nearest_hit(q_fp, l_fp)
-  print(f"3. Tanimoto 1-NN : hits shape={hits.shape} | {rep_t.laws_triggered}")
+  print(f"3. Tanimoto      : top-k={hit_ids.shape} (exact NumPy parity), 1-NN={hits.shape} | {rep_t.laws_triggered}")
 
   # 4. 3D Protein RBF message passing
   coords = rng.normal(size=(128, 3)).astype(np.float32) * 5.0

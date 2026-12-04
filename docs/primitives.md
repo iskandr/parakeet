@@ -58,10 +58,10 @@ combiners** ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) +
 | 5-Op SSA Core (`parakeet.ssa.ir`) | Inputs → Output(s) | Semantics & Edge-Case Preservation | Bufferized `Index*` IR (`parakeet.syntax.ir`) |
 |---|---|---|---|
 | [`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap) ([details](#map)) | `(coord -> tuple[scalar]) -> tuple[Tensor]` | 0-dependence N-D grid. Pure [`TensorGet`](ir-reference.md#parakeet.ssa.ir.TensorGet) reads replace flat buffer stride arithmetic. | [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) |
-| [`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce) ([details](#reduce-and-fold)) | `(coord -> values) -> tuple[scalar]` | N-D collapse parameterized by any [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) + [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) with optional `where` guard. Parallel tree when `analyze_combiner_ir` proves associativity; ordered left-to-right `Carry` otherwise. | [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) |
-| [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) ([1D](#scan) · [N-D](#wavefront)) | `causal N-D grid -> tuple[Tensor]` | **Unifies 1D scans and N-D wavefronts.** Parameterized by negative causal `offsets`, boundary `init_regions`, `step_body`, multi-field `fields`, and optional diagonal `band`. When 1D with `offsets == ((-1,),)` → 3-stage parallel chunk scan / SSD; otherwise → hyperplane-blocked rolling wavefront. | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) (1D) / [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) (N-D) |
-| [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) ([filter](#filter-and-expand) · [expand](#expand)) | `1-to-K ragged -> (flat_vals, offsets, total)` | Lock-free two-pass count → exclusive prefix sum → parallel emit. Preserves exact `offsets` and `total`. `0/1` boolean compaction (`is_filter=True`) is the `count ∈ {0, 1}` specialization with rule `Reduce(Expand(0/1, p), body) → Reduce(body, where=p)`. | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) (`is_filter=True`) |
-| [`SSAScatter`](ir-reference.md#parakeet.ssa.ir.SSAScatter) ([details](#scatter)) | `indexed accumulation -> tuple[Tensor]` | Functional indexed accumulation parameterized by a `Fold` (`add`/`mul`/`min`/`max`/`bit*`/custom CAS). Explicit `op="assign"` mandates `ordered=True` and is never reordered when duplicate destinations are possible. | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
+| [`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce) ([details](#reduce-and-fold)) | `(coord -> values) -> tuple[scalar]` | N-D collapse parameterized by any [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) + [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) with optional `where` guard (`mean`, `var`, and `softmax` are `Fold` payloads, not separate operators). Parallel tree when `analyze_combiner_ir` proves associativity; ordered left-to-right `Carry` otherwise. | [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) |
+| [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) ([1D](#scan) · [N-D](#wavefront)) | `causal N-D grid -> tuple[Tensor]` | **Unifies 1D `Scan` and N-D `Wavefront` specializations.** Parameterized by negative causal `offsets`, boundary `init_regions`, `step_body`, multi-field `fields`, and optional diagonal `band`. When 1D with `offsets == ((-1,),)` (`Scan`) → 3-stage parallel chunk scan / SSD; otherwise (N-D `Wavefront`) → hyperplane-blocked rolling wavefront. | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) (1D) / [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) (N-D) |
+| [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) ([filter](#filter-and-expand) · [expand](#expand)) | `1-to-K ragged -> (flat_vals, offsets, total)` | Lock-free two-pass count → exclusive prefix sum → parallel emit. Preserves exact `offsets` and `total`. `Filter` (`is_filter=True`) is the `K ∈ {0, 1}` specialization with rule `Reduce(Expand(K ∈ {0, 1}, p), body) → Reduce(body, where=p)`. | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) (`is_filter=True`) |
+| [`SSAScatter`](ir-reference.md#parakeet.ssa.ir.SSAScatter) ([details](#scatter)) | `indexed accumulation -> tuple[Tensor]` | Functional indexed accumulation parameterized by a `Fold` (`add`/`mul`/`min`/`max`/`bit*`/custom CAS). `assign` is the `ordered=True` payload and is never reordered when duplicate destinations are possible. | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
 
 ### Explicit control flow, functional views & shipping status
 
@@ -112,7 +112,9 @@ Collapses an N-D coordinate box into one or more scalar accumulators
 ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold)) with optional
 [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) state fields and optional
 `where` predicate guard. `par.ireduce`, `np.sum`, `np.argmin`, `par.fold`, and
-lifted reduction loops all elaborate directly here. Associative combiners
+lifted reduction loops all elaborate directly here; higher-level statistics and
+normalizers (`mean`, `var`, `softmax`) lower as structured `Fold` payloads
+rather than separate operators. Associative combiners
 (built-in or proven by
 [algebraic property inference](algebra.md#algebraic-property-inference)) run as
 parallel trees; ordered `Carry` folds (`argmin`, `par.fold`, `topk_fold`) merge
@@ -138,8 +140,8 @@ recurrences rewrite via
 
 ### [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) (`is_filter=True`) {#filter-and-expand}
 
-The `0/1` boolean compaction specialization of `Expand` (`IndexFilter`) enables
-direct algebraic simplification rules `Filter ∘ Filter → p ∧ q` and
+`Filter` (`IndexFilter`) is the `K ∈ {0, 1}` specialization of `Expand`,
+enabling direct algebraic simplification rules `Filter ∘ Filter → p ∧ q` and
 `Filter ∘ Reduce → IndexReduce(where=p)` with zero intermediate allocation.
 
 <figure markdown="span">

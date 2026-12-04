@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 594" width="680" height="594" role="img" aria-label="ExecutionEngine and ExecutionPlan architecture: inputs, direct and chunked dispatch modes, VRAM pressure degradation ladder, and streaming I/O boundary outside the 5-op kernel IR">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+  </marker>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#245744"/>
+  </marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#176083"/>
+  </marker>
+  <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+  </marker>
+  <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="7" stroke="#cbd5e1" stroke-width="1.5"/>
+  </pattern>
+  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0f766e"/>
+  </marker>
+  <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#92400e"/>
+  </marker>
+</defs>
+<rect x="0.5" y="0.5" width="679" height="593" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="20" y="28" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">ExecutionEngine &amp; ExecutionPlan Architecture</text>
+<text x="20" y="46" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Runtime dispatch, live VRAM budgeting, vendor-library accounting, and streaming I/O boundary.</text>
+<rect x="20.0" y="62.0" width="640.0" height="78.0" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+<circle cx="38.0" cy="79.0" r="9.5" fill="#0f172a"/>
+<text x="38.0" y="82.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">1</text>
+<text x="55.0" y="83.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Inputs to ExecutionEngine</text>
+<rect x="32.0" y="93.0" width="148.0" height="38.0" rx="5" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.0"/>
+<text x="106.0" y="108.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#176083">Compiled IR + Footprint</text>
+<text x="106.0" y="122.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">5-op kernels · FootprintReport</text>
+<rect x="188.0" y="93.0" width="148.0" height="38.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="262.0" y="108.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a">TargetProfile</text>
+<text x="262.0" y="122.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">SMs · cache · SRAM · PCIe</text>
+<rect x="344.0" y="93.0" width="148.0" height="38.0" rx="5" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="418.0" y="108.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#92400e">VendorLibRegistry</text>
+<text x="418.0" y="122.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">Post-fusion cost · workspace</text>
+<rect x="500.0" y="93.0" width="148.0" height="38.0" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.0"/>
+<text x="574.0" y="108.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.4" font-weight="700" fill="#0f766e">Live VRAM &amp; Budget</text>
+<text x="574.0" y="122.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">cuMemGetInfo · memory_budget</text>
+<line x1="340.0" y1="140.0" x2="340.0" y2="155.0" stroke="#245744" stroke-width="1.8" marker-end="url(#arr-green)"/>
+<rect x="20.0" y="157.0" width="640.0" height="170.0" rx="8" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.2"/>
+<circle cx="38.0" cy="174.0" r="9.5" fill="#245744"/>
+<text x="38.0" y="177.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">2</text>
+<text x="55.0" y="178.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#245744">ExecutionEngine Decision &amp; ExecutionPlan Dispatch</text>
+<text x="32.0" y="195.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="500" fill="#475569">Compares FootprintReport + vendor workspace (e.g. 32 MiB cublasLt) against 80% live free VRAM &amp; roofline:</text>
+<rect x="32.0" y="205.0" width="198.0" height="112.0" rx="6" fill="#ffffff" stroke="#86c5a8" stroke-width="1.1"/>
+<rect x="42.0" y="212.0" width="178.0" height="20.0" rx="10.0" fill="#edf4ef" stroke="#86c5a8" stroke-width="1.0"/>
+<text x="131.0" y="225.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#245744">direct</text>
+<text x="44.0" y="246.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Fits inside active VRAM budget</text>
+<text x="44.0" y="260.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Hot device arenas &amp; CUDA Graphs</text>
+<text x="44.0" y="274.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Zero eviction, zero chunking</text>
+<text x="44.0" y="288.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Fastest resident path (default)</text>
+<line x1="42" y1="296" x2="220" y2="296" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="131.0" y="309.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.0" font-weight="600" fill="#245744">peak + workspace &lt;= budget</text>
+<rect x="241.0" y="205.0" width="198.0" height="112.0" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.1"/>
+<rect x="251.0" y="212.0" width="178.0" height="20.0" rx="10.0" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.0"/>
+<text x="340.0" y="225.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#176083">chunked_1stream</text>
+<text x="253.0" y="246.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Out-of-core across all 5 ops</text>
+<text x="253.0" y="260.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Algebraic combiners &amp; carry chain</text>
+<text x="253.0" y="274.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Single stream (minimal staging)</text>
+<text x="253.0" y="288.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Re-checks VRAM between chunks</text>
+<line x1="251" y1="296" x2="429" y2="296" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="340.0" y="309.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.0" font-weight="600" fill="#176083">Map·Reduce·Recur·Expand·Scatter</text>
+<rect x="450.0" y="205.0" width="198.0" height="112.0" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+<rect x="460.0" y="212.0" width="178.0" height="20.0" rx="10.0" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.0"/>
+<text x="549.0" y="225.2" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#0f766e">chunked_2stream</text>
+<text x="462.0" y="246.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">2x headroom + roofline eligible</text>
+<text x="462.0" y="260.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Double-buffered pinned host pool</text>
+<text x="462.0" y="274.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">H2D(i+1) || Compute(i) || D2H(i)</text>
+<text x="462.0" y="288.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Explicit CUDA event ordering</text>
+<line x1="460" y1="296" x2="638" y2="296" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="549.0" y="309.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.0" font-weight="600" fill="#0f766e">2 non-blocking CUDA streams</text>
+<line x1="340.0" y1="327.0" x2="340.0" y2="342.0" stroke="#92400e" stroke-width="1.8" marker-end="url(#arr-amber)"/>
+<rect x="20.0" y="344.0" width="640.0" height="80.0" rx="8" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+<circle cx="38.0" cy="361.0" r="9.5" fill="#92400e"/>
+<text x="38.0" y="364.6" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">3</text>
+<text x="55.0" y="365.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.4" font-weight="700" fill="#92400e">Smooth VRAM Pressure Degradation Ladder</text>
+<text x="648.0" y="365.0" text-anchor="end" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#92400e">Triggered by live cuMemGetInfo between calls or chunks</text>
+<rect x="32.0" y="375.0" width="188.0" height="39.0" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="126.0" y="391.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="700" fill="#92400e">1. Evict idle arenas</text>
+<text x="126.0" y="405.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">Free cached pools &amp; Split-K</text>
+<line x1="222.0" y1="394.5" x2="244.0" y2="394.5" stroke="#92400e" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+<rect x="246.0" y="375.0" width="188.0" height="39.0" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="340.0" y="391.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="700" fill="#92400e">2. Drop 2-stream → 1-stream</text>
+<text x="340.0" y="405.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">Reclaim double-buffer staging</text>
+<line x1="436.0" y1="394.5" x2="458.0" y2="394.5" stroke="#92400e" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+<rect x="460.0" y="375.0" width="188.0" height="39.0" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="1.0"/>
+<text x="554.0" y="391.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="700" fill="#92400e">3. Shrink chunk size</text>
+<text x="554.0" y="405.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="500" fill="#475569">Reduce N_chunk (or MemoryError)</text>
+<line x1="20" y1="440" x2="660" y2="440" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5,4"/>
+<rect x="188.0" y="431.0" width="304.0" height="18.0" rx="9.0" fill="#ffffff" stroke="#94a3b8" stroke-width="1.0"/>
+<text x="340.0" y="442.8" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.3" font-weight="600" fill="#475569">EXECUTION BOUNDARY  ·  OUTSIDE 5-OP KERNEL IR</text>
+<rect x="20.0" y="458.0" width="398.0" height="120.0" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5,3"/>
+<text x="32.0" y="476.0" text-anchor="start" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4" font-weight="700" fill="#0f172a">Streaming I/O &amp; Adapter Boundary  (Host / Outside IR)</text>
+<rect x="32.0" y="486.0" width="184.0" height="36.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="124.0" y="501.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.1" font-weight="700" fill="#0f172a">Streaming I/O Readers</text>
+<text x="124.0" y="514.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.2" font-weight="500" fill="#475569">Parquet · Arrow · BAM batches</text>
+<rect x="222.0" y="486.0" width="184.0" height="36.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="314.0" y="501.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.1" font-weight="700" fill="#0f172a">Column Pruning (Planned #284)</text>
+<text x="314.0" y="514.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.2" font-weight="500" fill="#475569">Dead-param elim → required cols</text>
+<rect x="32.0" y="530.0" width="184.0" height="36.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="124.0" y="545.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.1" font-weight="700" fill="#0f172a">Predicate Pushdown (#283)</text>
+<text x="124.0" y="558.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.2" font-weight="500" fill="#475569">Planned row-group skip on host</text>
+<rect x="222.0" y="530.0" width="184.0" height="36.0" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.0"/>
+<text x="314.0" y="545.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.1" font-weight="700" fill="#0f172a">Multi-GPU Scheduling</text>
+<text x="314.0" y="558.5" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.2" font-weight="500" fill="#475569">Planned work-stealing dispatch</text>
+<line x1="418.0" y1="518.0" x2="439.0" y2="518.0" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+<rect x="442.0" y="458.0" width="218.0" height="120.0" rx="8" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.2"/>
+<text x="551.0" y="476.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4" font-weight="700" fill="#0f766e">5-Op Kernel IR (In-Memory)</text>
+<text x="551.0" y="492.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="500" fill="#475569">Compiled kernel sees batch N_chunk</text>
+<rect x="454.0" y="502.0" width="194.0" height="44.0" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.0"/>
+<text x="551.0" y="519.0" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="700" fill="#0f766e">Map · Reduce · Recur</text>
+<text x="551.0" y="535.5" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0" font-weight="700" fill="#0f766e">Expand · Scatter</text>
+<text x="551.0" y="564.0" text-anchor="middle" font-family="'Source Sans 3', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="8.6" font-weight="600" fill="#0f766e">Zero file I/O or schema logic in IR</text>
+</svg>

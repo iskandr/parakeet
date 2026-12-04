@@ -1881,10 +1881,226 @@ def gen_compiler_overview() -> str:
   return "".join(out)
 
 
+# ---------------------------------------------------------------------------
+# 16. ExecutionEngine & ExecutionPlan architecture (docs/execution-engine.md)
+# ---------------------------------------------------------------------------
+
+
+def gen_execution_engine_diagram() -> str:
+  w, h = 680, 594
+  teal_bg = "#f0fdfa"
+  teal_bd = "#0d9488"
+  teal_dark = "#0f766e"
+
+  extra_defs = (
+    f'  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" '
+    f'markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">\n'
+    f'    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="{teal_dark}"/>\n'
+    f"  </marker>\n"
+    f'  <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" '
+    f'markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">\n'
+    f'    <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="{AMBER_DARK}"/>\n'
+    f"  </marker>\n"
+  )
+
+  out = [
+    _svg_open(
+      w,
+      h,
+      "ExecutionEngine and ExecutionPlan architecture: inputs, direct and chunked dispatch modes, VRAM pressure degradation ladder, and streaming I/O boundary outside the 5-op kernel IR",
+      extra_defs=extra_defs,
+    )
+  ]
+  out.append(
+    _title(
+      "ExecutionEngine & ExecutionPlan Architecture",
+      "Runtime dispatch, live VRAM budgeting, vendor-library accounting, and streaming I/O boundary.",
+    )
+  )
+
+  def _stage_badge(x: float, y: float, num: str, fill: str) -> str:
+    return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="9.5" fill="{fill}"/>\n' + _text(
+      x, y + 3.6, num, size=10.5, weight="700", fill="#ffffff", anchor="middle"
+    )
+
+  # --- Band 1: Inputs to ExecutionEngine (y=62..140) ---
+  out.append(_box(20, 62, 640, 78, fill=BG_SOFT, stroke=BORDER, rx=8))
+  out.append(_stage_badge(38, 79, "1", INK))
+  out.append(_text(55, 83, "Inputs to ExecutionEngine", size=11.5, weight="700", fill=INK))
+  inputs = [
+    ("Compiled IR + Footprint", "5-op kernels · FootprintReport", BLUE_BG, BLUE_BD, BLUE_DARK),
+    ("TargetProfile", "SMs · cache · SRAM · PCIe", "#ffffff", BORDER, INK),
+    ("VendorLibRegistry", "Post-fusion cost · workspace", AMBER_BG, AMBER_BD, AMBER_DARK),
+    ("Live VRAM & Budget", "cuMemGetInfo · memory_budget", teal_bg, teal_bd, teal_dark),
+  ]
+  for idx, (head, detail, cfill, cstroke, cink) in enumerate(inputs):
+    cx = 32 + idx * 156
+    out.append(_box(cx, 93, 148, 38, fill=cfill, stroke=cstroke, rx=5, stroke_width=1.0))
+    out.append(_text(cx + 74, 108.0, head, size=9.4, weight="700", fill=cink, anchor="middle"))
+    out.append(_text(cx + 74, 122.5, detail, size=8.3, weight="500", fill=SUB, anchor="middle"))
+
+  out.append(_arrow(340, 140, 340, 155, color=GREEN_DARK, marker="arr-green", width=1.8))
+
+  # --- Band 2: Decision & ExecutionPlan Dispatch (y=157..327) ---
+  out.append(_box(20, 157, 640, 170, fill=GREEN_BG, stroke=GREEN_BD, rx=8))
+  out.append(_stage_badge(38, 174, "2", GREEN_DARK))
+  out.append(
+    _text(55, 178, "ExecutionEngine Decision & ExecutionPlan Dispatch", size=11.5, weight="700", fill=GREEN_DARK)
+  )
+  out.append(
+    _text(
+      32,
+      195,
+      "Compares FootprintReport + vendor workspace (e.g. 32 MiB cublasLt) against 80% live free VRAM & roofline:",
+      size=9.2,
+      weight="500",
+      fill=SUB,
+    )
+  )
+
+  modes = [
+    (
+      32,
+      "direct",
+      GREEN_BG,
+      GREEN_BD,
+      GREEN_DARK,
+      [
+        "Fits inside active VRAM budget",
+        "Hot device arenas & CUDA Graphs",
+        "Zero eviction, zero chunking",
+        "Fastest resident path (default)",
+      ],
+      "peak + workspace <= budget",
+    ),
+    (
+      241,
+      "chunked_1stream",
+      BLUE_BG,
+      BLUE_BD,
+      BLUE_DARK,
+      [
+        "Out-of-core across all 5 ops",
+        "Algebraic combiners & carry chain",
+        "Single stream (minimal staging)",
+        "Re-checks VRAM between chunks",
+      ],
+      "Map·Reduce·Recur·Expand·Scatter",
+    ),
+    (
+      450,
+      "chunked_2stream",
+      teal_bg,
+      teal_bd,
+      teal_dark,
+      [
+        "2x headroom + roofline eligible",
+        "Double-buffered pinned host pool",
+        "H2D(i+1) || Compute(i) || D2H(i)",
+        "Explicit CUDA event ordering",
+      ],
+      "2 non-blocking CUDA streams",
+    ),
+  ]
+  for mx, mname, pfill, pstroke, pink, bullets, footer in modes:
+    out.append(_box(mx, 205, 198, 112, fill="#ffffff", stroke=pstroke, rx=6, stroke_width=1.1))
+    out.append(_pill(mx + 10, 212, 178, 20, mname, fill=pfill, stroke=pstroke, ink=pink, mono=True, size=9.4))
+    for bidx, line in enumerate(bullets):
+      out.append(_text(mx + 12, 246 + bidx * 14, line, size=8.6, weight="500", fill=SUB))
+    out.append(f'<line x1="{mx + 10}" y1="296" x2="{mx + 188}" y2="296" stroke="{BORDER}" stroke-width="0.9"/>\n')
+    out.append(_text(mx + 99, 309, footer, size=8.0, weight="600", fill=pink, anchor="middle", mono=True))
+
+  out.append(_arrow(340, 327, 340, 342, color=AMBER_DARK, marker="arr-amber", width=1.8))
+
+  # --- Band 3: Smooth VRAM Pressure Degradation Ladder (y=344..424) ---
+  out.append(_box(20, 344, 640, 80, fill=AMBER_BG, stroke=AMBER_BD, rx=8))
+  out.append(_stage_badge(38, 361, "3", AMBER_DARK))
+  out.append(_text(55, 365, "Smooth VRAM Pressure Degradation Ladder", size=11.4, weight="700", fill=AMBER_DARK))
+  out.append(
+    _text(
+      648,
+      365,
+      "Triggered by live cuMemGetInfo between calls or chunks",
+      size=8.6,
+      weight="500",
+      fill=AMBER_DARK,
+      anchor="end",
+    )
+  )
+
+  ladder = [
+    (32, "1. Evict idle arenas", "Free cached pools & Split-K"),
+    (246, "2. Drop 2-stream → 1-stream", "Reclaim double-buffer staging"),
+    (460, "3. Shrink chunk size", "Reduce N_chunk (or MemoryError)"),
+  ]
+  for idx, (lx, title, detail) in enumerate(ladder):
+    out.append(_box(lx, 375, 188, 39, fill="#ffffff", stroke=AMBER_BD, rx=5, stroke_width=1.0))
+    out.append(_text(lx + 94, 391.0, title, size=9.2, weight="700", fill=AMBER_DARK, anchor="middle"))
+    out.append(_text(lx + 94, 405.0, detail, size=8.3, weight="500", fill=SUB, anchor="middle"))
+    if idx < 2:
+      out.append(_arrow(lx + 190, 394.5, lx + 212, 394.5, color=AMBER_DARK, marker="arr-amber", width=1.6))
+
+  # --- Boundary Separator (y=439) ---
+  out.append(f'<line x1="20" y1="440" x2="660" y2="440" stroke="{LINE}" stroke-width="1.2" stroke-dasharray="5,4"/>\n')
+  out.append(
+    _pill(
+      188,
+      431,
+      304,
+      18,
+      "EXECUTION BOUNDARY  ·  OUTSIDE 5-OP KERNEL IR",
+      fill="#ffffff",
+      stroke=LINE,
+      ink=SUB,
+      size=8.3,
+    )
+  )
+
+  # --- Band 4: Streaming I/O Boundary vs 5-Op Kernel IR (y=458..578) ---
+  out.append(_box(20, 458, 398, 120, fill=BG_SOFT, stroke=BORDER, rx=8, dash="5,3"))
+  out.append(_text(32, 476, "Streaming I/O & Adapter Boundary  (Host / Outside IR)", size=10.4, weight="700", fill=INK))
+  boundary_cards = [
+    (32, 486, "Streaming I/O Readers", "Parquet · Arrow · BAM batches"),
+    (222, 486, "Column Pruning (Planned #284)", "Dead-param elim → required cols"),
+    (32, 530, "Predicate Pushdown (#283)", "Planned row-group skip on host"),
+    (222, 530, "Multi-GPU Scheduling", "Planned work-stealing dispatch"),
+  ]
+  for bx, by, btitle, bsub in boundary_cards:
+    out.append(_box(bx, by, 184, 36, fill="#ffffff", stroke=BORDER, rx=5, stroke_width=1.0))
+    out.append(_text(bx + 92, by + 15.0, btitle, size=9.1, weight="700", fill=INK, anchor="middle"))
+    out.append(_text(bx + 92, by + 28.5, bsub, size=8.2, weight="500", fill=SUB, anchor="middle"))
+
+  out.append(_arrow(418, 518, 439, 518, color=teal_dark, marker="arr-teal", width=1.8))
+
+  out.append(_box(442, 458, 218, 120, fill=teal_bg, stroke=teal_bd, rx=8, stroke_width=1.2))
+  out.append(_text(551, 476, "5-Op Kernel IR (In-Memory)", size=10.4, weight="700", fill=teal_dark, anchor="middle"))
+  out.append(_text(551, 492, "Compiled kernel sees batch N_chunk", size=8.6, weight="500", fill=SUB, anchor="middle"))
+  out.append(_box(454, 502, 194, 44, fill="#ffffff", stroke=teal_bd, rx=5, stroke_width=1.0))
+  out.append(
+    _text(551, 519.0, "Map · Reduce · Recur", size=9.0, weight="700", fill=teal_dark, anchor="middle", mono=True)
+  )
+  out.append(_text(551, 535.5, "Expand · Scatter", size=9.0, weight="700", fill=teal_dark, anchor="middle", mono=True))
+  out.append(
+    _text(
+      551,
+      564,
+      "Zero file I/O or schema logic in IR",
+      size=8.6,
+      weight="600",
+      fill=teal_dark,
+      anchor="middle",
+    )
+  )
+
+  out.append("</svg>\n")
+  return "".join(out)
+
+
 def main() -> None:
   ASSETS.mkdir(parents=True, exist_ok=True)
   diagrams = {
     "diag-compiler-overview.svg": gen_compiler_overview(),
+    "diag-execution-engine.svg": gen_execution_engine_diagram(),
     "diag-pipeline.svg": gen_pipeline(),
     "diag-indexification.svg": gen_indexification(),
     "diag-operator-basis.svg": gen_operator_basis(),

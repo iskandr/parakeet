@@ -1,0 +1,240 @@
+# Execution Engine
+
+Parakeet separates compilation from runtime execution. The **Compiler** lowers a
+specialized Python function into algebraic operator IR over the 5 core
+operators (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), tiles it for on-chip
+cache and shared SRAM, and emits target kernels. The **`ExecutionEngine`** owns
+everything that depends on live device state at call time: VRAM budgeting,
+`ExecutionPlan` selection, host-device streaming overlap, vendor-library
+workspace accounting, and the boundary to external streaming I/O.
+
+<figure markdown="span">
+  ![ExecutionEngine and ExecutionPlan architecture: inputs, direct and chunked dispatch modes, VRAM pressure degradation ladder, and streaming I/O boundary outside the 5-op kernel IR](assets/diag-execution-engine.svg)
+  <figcaption><strong>Figure 1.</strong> <code>ExecutionEngine</code> inputs, <code>ExecutionPlan</code> dispatch across <code>direct</code>, <code>chunked_1stream</code>, and <code>chunked_2stream</code>, the live VRAM pressure degradation ladder, and the strict boundary separating streaming I/O from the 5-op kernel IR.</figcaption>
+</figure>
+
+---
+
+## Inputs and `ExecutionPlan` dispatch
+
+At invocation time, the `ExecutionEngine` combines four inputs to choose an
+`ExecutionPlan`:
+
+1. **Compiled specialization + `FootprintReport`:** the compiled 5-op kernels
+   and sweep-line peak live memory estimate (`spec.footprint`: resident inputs,
+   staged host inputs, and peak intermediate temporaries).
+2. **`TargetProfile`:** hardware compute units, cache and SRAM budgets,
+   unified vs. discrete memory, and host-device transfer bandwidth.
+3. **`VendorLibRegistry`:** late post-fusion cost-model decisions (`cblas_?gemm`,
+   `cublasLt`, MPS) plus any required library workspace bytes.
+4. **Live VRAM & `memory_budget`:** active ceiling from `config.memory_budget`
+   (or `config.vram_budget_bytes`) combined with a live `cuMemGetInfo` query on
+   discrete CUDA GPUs.
+
+From those inputs, `ExecutionEngine` dispatches one of three execution modes:
+
+| Mode | When selected | Execution mechanics |
+|---|---|---|
+| `direct` | `peak_bytes + vendor_workspace <= active_budget` | Single launch using warm device arenas and captured Concurrent CUDA Graph DAGs. Zero arena eviction and zero chunking overhead. |
+| `chunked_1stream` | Working set exceeds `active_budget`, or free VRAM lacks double-buffer headroom / roofline gain | Strip-mines the specialization along an algebraically streamable axis into chunks of size `N_chunk`, combining partial states across chunks on a single stream. |
+| `chunked_2stream` | Oversized working set, `config.cuda_overlap = True`, `2×` staging fits within budget, and compute/transfer roofline justifies overlap | Uses two non-blocking CUDA streams and a bounded `PinnedHostPool` to overlap `H2D(i+1) || Compute(i) || D2H(i)` with explicit CUDA events preserving exact chunk order. |
+
+### Out-of-core chunking across all 5 core operators
+
+`chunked_1stream` and `chunked_2stream` operate over the full 5-operator basis
+using algebraic properties proven by the compiler (`spec.algebra`):
+
+- **`Map`:** independent slices concatenate directly along the streamed axis.
+- **`Reduce`:** partial chunk accumulators merge via the inferred associative
+  `Fold` combiner (`+`, `*`, `min`, `max`, `logaddexp`, bitwise, or structured
+  multi-field `Fold` payloads such as `mean`, `var`, `softmax`, and Top-K).
+- **`Recur`:** 1D `Scan` carries the terminal chunk state forward into chunk
+  `i + 1`; N-D `Wavefront` streams causal hyperplane strips in rolling storage.
+- **`Expand`:** including the `K ∈ {0, 1}` `Filter` specialization, compacts
+  per-chunk counts and offsets and merges chunk segments in exact source order.
+- **`Scatter`:** associative `Fold` updates accumulate into a shared destination
+  buffer across chunks; `op="assign"` (`ordered=True`) preserves strict source
+  order across chunk boundaries.
+
+If an operation reads the full global extent (`len(x)`) or global row coordinate
+as a value in a way that cannot be decomposed across chunks, the engine refuses
+to slice it silently and raises a diagnostic `MemoryError` naming the largest
+buffers from `FootprintReport`.
+
+---
+
+## Live VRAM budgeting and degradation ladder
+
+On CUDA, `par.config.memory_budget = "auto"` (the default) queries live free
+VRAM via `cuMemGetInfo` and sets the working ceiling to **80% of live free
+VRAM**. Passing an explicit ceiling (`memory_budget="4GiB"` or
+`vram_budget_bytes=...`) enforces a fixed byte limit on any backend; setting
+`memory_budget="off"` (or `0`) disables automatic chunking.
+
+```python
+import parakeet as par
+
+with par.options(backend="cuda", memory_budget="4GiB"):
+  out = my_kernel(large_input)
+```
+
+When live free VRAM drops — either before launch or between chunks due to
+concurrent GPU processes or PyTorch allocations — the `ExecutionEngine` walks a
+three-step **VRAM pressure degradation ladder** rather than failing with an
+unhandled driver OOM:
+
+1. **Evict idle arenas:** release idle cached device scratch arenas, Split-K
+   workspaces, and freelist blocks, then re-query `cuMemGetInfo`. If the
+   working set now fits, proceed without degrading the plan.
+2. **Drop `chunked_2stream` to `chunked_1stream`:** release the second staging
+   slot in `TwoStreamChunkPipeline` and `PinnedHostPool`, halving transient
+   staging footprint while keeping streaming active.
+3. **Shrink chunk size (`N_chunk`):** re-query `cuMemGetInfo` between chunks
+   and reduce `N_chunk` for remaining iterations. If even a minimal chunk cannot
+   fit, raise a diagnostic `MemoryError` listing the offending buffers.
+
+---
+
+## Late vendor-library matching and workspace accounting (`VendorLibRegistry`)
+
+Vendor libraries (`cublasLt` on CUDA, OpenBLAS/Accelerate/MKL on CPU, MPS on
+Metal) are never lowered eagerly in the frontend. Dense contractions remain pure
+`Map(Reduce)` operators through algebraic rewriting, autodiff, and fusion. Only
+after bufferization does `VendorLibRegistry` evaluate remaining contraction
+candidates (`VendorCandidate`) against an analytical cost model:
+
+- **Fusion-first invariant:** candidates with a fused prologue, a fused
+  non-native epilogue, or a monoidal tiling plan (FlashAttention, cut
+  cross-entropy, RBF message passing, pairwise folds) always stay on Parakeet's
+  compiled kernels (`use_vendor=False`).
+- **Workspace reservation:** when `VendorLibRegistry` selects a vendor library
+  that requires scratch memory — notably `cublasLt`, which reserves a **32 MiB**
+  device workspace (`lt_workspace`) — `ExecutionEngine` adds those workspace
+  bytes to `FootprintReport.peak_bytes` before deciding between `direct`,
+  `chunked_1stream`, and `chunked_2stream`.
+- **Chunk-shape re-evaluation:** when out-of-core chunking shrinks an outer
+  extent from `N` to `N_chunk`, the vendor-vs-compiled cost model is
+  re-evaluated on the chunked shape `(N_chunk, ...)` so small chunks that fall
+  below vendor launch/heuristic thresholds route to compiled kernels instead of
+  paying vendor overhead.
+
+Disable vendor dispatch with `par.options(vendor_libs=False)` or
+`par.options(blas=False)`.
+
+---
+
+## Streaming boundary and selective column pruning
+
+Streaming I/O and container schemas intentionally stop at the `ExecutionEngine`
+and specialization boundary; they do **not** enter the 5-op kernel IR:
+
+- **Kernels only see concrete in-memory batches:** a compiled specialization
+  takes dense leaf buffers and scalars of dynamic extent `N_chunk`. Keeping file
+  handles, Parquet/Arrow record-batch readers, BAM/BGZF decompressors, and
+  multi-GPU work-stealing queues outside the IR keeps all 5 core operators pure,
+  differentiable, and portable across CPU, Metal, and CUDA.
+- **Today (explicit host projection & `Table` dissolution):** when a caller
+  passes a `pandas.DataFrame`, Arrow `RecordBatch`, or `par.Table` to
+  `@par.jit`, compile-time `Table` dissolution eliminates the container wrapper
+  during elaboration so generated loops never load unread columns. However,
+  `spec.function.params` still retains unused table leaf parameters until
+  dead-parameter elimination lands (`#284`), so callers currently apply Parquet
+  column projection (`columns=[...]`) and row-group filtering on the host before
+  passing concrete batches into `@par.jit`.
+- **Planned (`#283`, `#284`):** dead-parameter elimination on `Function.params`
+  (`#284`) combined with schema-only `StreamTable` boundary descriptors (`#283`)
+  will let `ExecutionEngine` derive `required_columns` automatically from
+  `spec.function.params` and push conservative predicates (such as `mw <= 500.0`
+  and `logp <= 5.0`) down to Parquet/Arrow/BAM readers to skip unread columns
+  and non-matching row groups before decompression, while the compiled kernel
+  retains the exact row-level predicate.
+
+---
+
+## End-to-end walkthrough: Virtual Compound Screening {#end-to-end-walkthrough-virtual-compound-screening}
+
+Consider screening a compound library with molecular properties and 2048-bit
+Morgan fingerprints (`uint64`, `W = 32`) against a batch of queries.
+
+The top-k screening function in
+[`examples/bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py)
+is plain NumPy 2 — removing `@par.jit` runs the exact same code in standard
+NumPy:
+
+```python
+import numpy as np
+import parakeet as par
+
+
+@par.jit
+def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0, k=10):
+  keep = (mw <= max_mw) & (logp <= max_logp)
+  ids = mol_id[keep]
+  lib = fps[keep]
+
+  pop_q = np.sum(np.bitwise_count(queries), axis=1)
+  pop_l = np.sum(np.bitwise_count(lib), axis=1)
+  inter = np.sum(np.bitwise_count(queries[:, None, :] & lib[None, :, :]), axis=2)
+  denom = pop_q[:, None] + pop_l[None, :] - inter
+  sim = np.where(
+    denom > 0,
+    inter.astype(np.float32) / np.maximum(denom, 1).astype(np.float32),
+    np.float32(0.0),
+  )
+  top_idx = np.argsort(-sim, axis=1, kind="stable")[:, :k]
+  rows = np.arange(len(queries))[:, None]
+  return ids[top_idx], sim[rows, top_idx]
+```
+
+### What runs today
+
+1. **In-memory multi-core CPU Top-K (`screen_compounds`):** compiles the boolean
+   filter (`Expand` with `K ∈ {0, 1}`), bitwise `&` + `np.bitwise_count`
+   popcount (`Map` + `Reduce`), Tanimoto ratio, and `np.argsort(..., kind="stable")`
+   on CPU with exact bit-for-bit NumPy parity. Because `np.argsort` materializes
+   the `Q × N` similarity matrix and allocates per-row sort scratch, it runs
+   in-memory on CPU today and is not yet lowered to CUDA or chunk-streamed via a
+   Top-K combiner.
+2. **Zero-`O(Q × N)` tiled 1-NN on CPU and CUDA (`tanimoto_nearest_hit_numpy`):**
+   for nearest-neighbor (`k = 1`) screening over unpacked bit arrays in the same
+   gallery, the broadcasted pairwise Tanimoto score fuses directly into an
+   ordered tiled `Reduce` fold on both CPU and CUDA with zero `Q × N` matrix
+   allocation. (The packed `uint64` variant `tanimoto_nearest_hit` uses
+   `par.popcount` + ordered `par.fold` and currently materializes intermediate
+   `Q × N` intersection/denominator buffers.) `VendorLibRegistry` leaves bitwise
+   integer popcount on compiled kernels with zero `cublasLt` workspace reserved.
+3. **Host batching + 5-op out-of-core streaming:** when reading a wide
+   28-column Parquet file on the host today, the caller projects the 4 needed
+   columns (`columns=["mw", "logp", "mol_id", "fps"]`) and passes concrete
+   in-memory batches into `@par.jit` (overlapping GIL-free decompression with
+   compiled execution). For workloads expressed directly in the 5 core operators
+   (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), `ExecutionEngine` already
+   chunks oversized arrays automatically across `chunked_1stream` and
+   `chunked_2stream` under `memory_budget`.
+
+### Planned streaming I/O boundary (`#283`, `#284`, `#291`)
+
+Upcoming runtime and lowering work closes the remaining manual host steps
+without adding file I/O or schema logic to the 5-op kernel IR:
+
+1. **Automatic column pruning (`#284` + `#283`):** dead-parameter elimination on
+   `Function.params` strips the 24 untouched columns of a 28-column `Table` from
+   `spec.function.params`, allowing a `StreamTable` reader to skip them before
+   Parquet decompression.
+2. **Conservative predicate pushdown (`#283`):** row-group statistics on
+   `mw <= 500.0` and `logp <= 5.0` discard non-matching Parquet row groups
+   before host staging.
+3. **GPU Top-K lowering and out-of-core Top-K chunk merge (`#291`):** lowering
+   `np.argsort(-sim, axis=1)[:, :k]` onto a tiled Top-K `Reduce` `Fold` payload
+   enables `screen_compounds` itself to execute on CUDA and stream across
+   `chunked_2stream` (`H2D(i+1) || Compute(i) || D2H(i)`), merging `(Q, k)`
+   chunk winners associatively while honoring the VRAM pressure degradation
+   ladder.
+
+See [`examples/bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py)
+and [Bioinformatics & structural biology](bioinformatics.md#3-2048-bit-morgan-fingerprint-tanimoto-screening)
+for the runnable NumPy 2 implementation and parity check.
+
+---
+
+**See also:** [Backends & GPUs](backends.md) · [Configuration](configuration.md) · [Compiler pipeline](internals.md) · [Core IR & tiling](primitives.md)

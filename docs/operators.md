@@ -12,12 +12,12 @@ ordinary Python (compiling callable arguments on demand).
 |---|---|---|---|
 | Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap), [`par.parfor`](#parfor) | [`Map`](primitives.md#map) | `IndexMap` |
 | Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) | [`Map`](primitives.md#map) | `IndexMap` (tiles with `IndexReduce`) |
-| Associative reductions & multi-field folds | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), `par.topk`, `par.topk_fold` | [`Reduce(fold)`](primitives.md#reduce-and-fold) | `IndexReduce` |
-| Prefix scans & 1D recurrences | [`par.scan`](#scan) | [`Recur(offsets=((-1,),))`](primitives.md#scan) | `IndexScan` |
-| General N-D causal stencils & DP | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`Recur(offsets, step)`](primitives.md#wavefront) | `IndexWavefront` |
-| Boolean compaction & guarded reduction | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`Expand(is_filter=True)`](primitives.md#filter-and-expand) | `IndexFilter` / `IndexReduce(where=)` |
+| Associative reductions & multi-field folds (`mean`, `var`, `softmax` as `Fold` payloads) | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), `par.topk`, `par.topk_fold` | [`Reduce(fold)`](primitives.md#reduce-and-fold) | `IndexReduce` |
+| Prefix scans & 1D recurrences (1D `Scan` specialization) | [`par.scan`](#scan) | [`Recur(offsets=((-1,),))`](primitives.md#scan) | `IndexScan` |
+| General N-D causal stencils & DP (N-D `Wavefront` specialization) | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`Recur(offsets, step)`](primitives.md#wavefront) | `IndexWavefront` |
+| Boolean compaction & guarded reduction (`Filter`: `K ∈ {0, 1}`) | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`Expand(is_filter=True)`](primitives.md#filter-and-expand) | `IndexFilter` / `IndexReduce(where=)` |
 | 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`Expand`](primitives.md#expand) (+ `Map`/`Reduce`) | `IndexExpand` (+ `IndexMap`/`IndexReduce`) |
-| Histograms & indexed accumulation | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), `par.segmented_histogram2d` | [`Scatter(fold)`](primitives.md#scatter) | `IndexScatter` |
+| Histograms & indexed accumulation (`assign` as `ordered=True` payload) | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), `par.segmented_histogram2d` | [`Scatter(fold)`](primitives.md#scatter) | `IndexScatter` |
 
 ---
 

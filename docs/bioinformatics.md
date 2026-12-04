@@ -30,7 +30,7 @@ python benchmarks/bio_workloads.py
 |---|---|---|
 | FASTQ k-mers & read QC | Multi-output `par.map` + `par.Alphabet` LUT | Manual `parfor`, scratch buffers, ASCII bit-twiddling |
 | Multi-channel BAM pileup | Keyed `IndexScatter` sibling fusion | Redundant passes over alignment positions |
-| 2048-bit Tanimoto screening | `par.popcount` + `par.allpairs` + ordered `par.fold` | `O(N · M)` similarity matrix allocation |
+| 2048-bit Tanimoto screening | Plain NumPy 2 `np.bitwise_count` / unpacked broadcasting + ordered `par.fold` | `O(N · M)` similarity matrix (unpacked 1-NN) |
 | 3D protein RBF message passing | [Rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling) + `par.grad` | `O(N²)` pairwise distance & weight matrices |
 | Banded Smith–Waterman & DNA SSM | Rolling-row DP + [chunkwise state-space scan](algebra.md#chunkwise-state-space-duality) | Python DP overhead & serial scan bottlenecks |
 
@@ -53,8 +53,19 @@ thread-privatized pass (`IndexScatter` sibling fusion):
 
 ## 3. 2048-bit Morgan fingerprint Tanimoto screening
 
-Shown across packed 64-bit `par.popcount` + `par.allpairs` + `par.fold`, plain
-NumPy broadcasting, and explicit triple loops:
+`screen_compounds` is written in plain NumPy 2 (`np.bitwise_count`, boolean
+masking, `np.where`, `np.argsort`) with zero `par.*` helpers: removing
+`@par.jit` executes the exact same function in standard NumPy, while `@par.jit`
+compiles it for in-memory multi-core CPU execution (`np.argsort` materializes
+the `Q × N` similarity matrix in memory). For zero-`O(Q × N)` temporary
+allocation on both CPU and CUDA, `tanimoto_nearest_hit_numpy` (unpacked bit
+arrays) fuses pairwise 1-NN Tanimoto into tiled pairwise folds; packed `uint64`
+1-NN variants (`tanimoto_nearest_hit` and `tanimoto_nearest_hit_loop`) are
+shown alongside it. A `pandas.DataFrame` holding the same columns lowers
+through the same specialization path; see
+[ExecutionEngine: Virtual Compound Screening](execution-engine.md#end-to-end-walkthrough-virtual-compound-screening)
+for what runs today versus the planned streaming I/O and out-of-core Top-K
+boundary:
 
 ```python
 --8<-- "examples/bio_gallery.py:tanimoto_screen"

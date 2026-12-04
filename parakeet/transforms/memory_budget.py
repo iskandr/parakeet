@@ -5178,11 +5178,563 @@ def _run_chunk_direct(jfn, chunk_args: tuple, backend_name: str):
     _stream_state.active = prev
 
 
-def _maybe_release_cuda_arenas(backend_name: str) -> None:
+def _maybe_release_cuda_arenas(backend_name: str) -> int:
   if backend_name == "cuda":
     from ..backends.cuda import release_cached_cuda_arenas
 
-    release_cached_cuda_arenas()
+    return int(release_cached_cuda_arenas() or 0)
+  return 0
+
+
+class _TwoStreamPressureAbort(Exception):
+  """Internal control-flow signal when mid-stream VRAM pressure downgrades 2-stream to 1-stream."""
+
+  def __init__(self, next_start: int, updated_plan: Any, new_chunk_sz: int, new_budget: int) -> None:
+    super().__init__("two-stream live-VRAM pressure fallback")
+    self.next_start = next_start
+    self.updated_plan = updated_plan
+    self.new_chunk_sz = new_chunk_sz
+    self.new_budget = new_budget
+
+
+def _infer_chunk_output_specs(
+  fn: ir.Function,
+  chunk_args: tuple,
+) -> list[tuple[tuple[int, ...], np.dtype, bool]] | None:
+  """Infer exact ``(shape, dtype, is_scalar)`` output specs for ``fn`` on ``chunk_args``."""
+  if not fn.results:
+    return None
+  env: dict[int, int] = dict(getattr(fn, "dim_samples", {}) or {})
+  for idx, p in enumerate(fn.params):
+    if idx >= len(chunk_args):
+      break
+    lv = chunk_args[idx]
+    if isinstance(p, ir.ArrayParam):
+      shp = getattr(lv, "shape", ())
+      for v, d in zip(p.shape, shp):
+        env[v.uid] = int(d)
+    elif isinstance(p, ir.Var) and isinstance(lv, (int, np.integer, bool, np.bool_)):
+      w = _wrap_int(int(lv), p.type)
+      if w is not None:
+        env[p.uid] = w
+
+  for stmt in fn.body:
+    if isinstance(stmt, ir.Assign) and not isinstance(stmt.var.type, BufType):
+      v = _eval_int_expr(stmt.value, env)
+      if v is not None:
+        env[stmt.var.uid] = v
+
+  specs: list[tuple[tuple[int, ...], np.dtype, bool]] = []
+  for res in fn.results:
+    if isinstance(res, ir.ArrayResult):
+      dims: list[int] = []
+      for d_expr in res.shape:
+        dv = _eval_int_expr(d_expr, env)
+        if dv is None or dv < 0:
+          return None
+        dims.append(int(dv))
+      specs.append((tuple(dims), _np_dtype_for(res.elt), False))
+    elif isinstance(res, ir.Var) and not isinstance(res.type, BufType):
+      specs.append(((1,), _np_dtype_for(res.type), True))
+    else:
+      return None
+  return specs
+
+
+def _estimate_chunk_staging_bytes(
+  spec_fn: ir.Function,
+  sample_args: tuple,
+  slice_axes: list[int | None],
+  chunk_rep: FootprintReport,
+) -> int:
+  """Estimate per-slot H2D/D2H staging bytes for one double-buffered CUDA chunk."""
+  in_bytes = sum(
+    int(a.nbytes) for a, ax in zip(sample_args, slice_axes) if ax is not None and isinstance(a, np.ndarray)
+  )
+  out_specs = _infer_chunk_output_specs(spec_fn, sample_args)
+  if out_specs is not None:
+    out_bytes = sum(int(np.prod(shp, dtype=np.int64)) * dt.itemsize for shp, dt, _ in out_specs)
+  else:
+    out_bytes = int(chunk_rep.peak_temp_bytes)
+  return in_bytes + out_bytes
+
+
+def _write_leaf_to_staging_dptr(
+  pipe: Any,
+  leaf: Any,
+  dst_dptr: int,
+  out_dtype: np.dtype,
+  nbytes: int,
+  stream: int,
+  keepalive: list[np.ndarray],
+) -> None:
+  """Copy a computed chunk output leaf into ``dst_dptr`` on ``stream`` for async D2H."""
+  if nbytes <= 0 or dst_dptr == 0:
+    return
+  dev = getattr(pipe, "_device", None)
+  cp = (
+    getattr(getattr(dev, "driver", None), "cp", None)
+    if (dev is not None and not getattr(dev, "simulated", True))
+    else None
+  )
+  if cp is not None and getattr(leaf, "__parakeet_device_array__", False) and getattr(leaf, "on_device", False):
+    dev_buf = getattr(leaf, "_dev_buf", None)
+    src_dptr = getattr(dev_buf, "ptr", None)
+    if src_dptr is None:
+      src_dptr = getattr(getattr(dev_buf, "data", None), "ptr", None)
+    if src_dptr:
+      cp.cuda.runtime.memcpyAsync(
+        int(dst_dptr),
+        int(src_dptr),
+        int(nbytes),
+        cp.cuda.runtime.memcpyDeviceToDevice,
+        int(stream),
+      )
+      return
+
+  host_val = _materialize_host_leaf(leaf)
+  arr = np.ascontiguousarray(np.asarray(host_val, dtype=out_dtype))
+  keepalive.append(arr)
+  pipe._rt.htod_async(int(dst_dptr), int(arr.ctypes.data), int(nbytes), int(stream))
+
+
+def _run_map_two_stream(
+  jfn: Any,
+  spec: Any,
+  args: tuple,
+  backend_name: str,
+  slice_axes: list[int | None],
+  out_ax: int,
+  extent: int,
+  chunk_sz: int,
+  budget: int,
+  exec_plan: Any,
+  engine: Any,
+  *,
+  auto_mode: bool,
+  chunk_peak_bytes: int,
+  chunk_staging_bytes: int,
+  adapt_chunk_sz_fn: Callable[..., tuple[int, int]],
+  estimate_chunk_peak_fn: Callable[[int], int] | None = None,
+) -> tuple[bool, Any]:
+  """Execute an independent chunked CUDA ``map`` through :class:`TwoStreamChunkPipeline`.
+
+  Returns ``(True, result)`` when executed through the pipeline, or ``(False, None)``
+  to fall back cleanly to the 1-stream sequential loop.
+  """
+  from ..backends import cuda as _cuda_backend
+  from ..runtime.engine import PressureStep
+
+  sliced_indices = [
+    idx for idx, (a, ax) in enumerate(zip(args, slice_axes)) if ax is not None and isinstance(a, np.ndarray)
+  ]
+  if not sliced_indices:
+    return False, None
+
+  starts = list(range(0, extent, chunk_sz))
+  stops = [min(s + chunk_sz, extent) for s in starts]
+  n_chunks = len(starts)
+  if n_chunks < 2:
+    return False, None
+
+  all_specs: list[list[tuple[tuple[int, ...], np.dtype, bool]]] = []
+  for s0, s1 in zip(starts, stops):
+    sp = _infer_chunk_output_specs(spec.function, _slice_args_axes(args, slice_axes, s0, s1))
+    if sp is None:
+      return False, None
+    all_specs.append(sp)
+
+  pipe = _cuda_backend.create_two_stream_pipeline()
+  if pipe is None:
+    return False, None
+
+  out_arr: np.ndarray | None = None
+  out_tuple: list[np.ndarray] | None = None
+  is_tuple_out: list[bool | None] = [None]
+  slot_keepalive: list[list[np.ndarray]] = [[], []]
+  cur_plan = exec_plan
+  cur_chunk_sz = chunk_sz
+  cur_budget = budget
+  delivered_stop = 0
+  use_dev_inputs = (
+    pipe._device is not None
+    and not getattr(pipe._device, "simulated", True)
+    and getattr(pipe._device, "_native", None) is not None
+  )
+
+  def _get_inputs(i: int):
+    c_args = _slice_args_axes(args, slice_axes, starts[i], stops[i])
+    arrs = tuple(np.ascontiguousarray(c_args[idx]) for idx in sliced_indices)
+    return arrs[0] if len(arrs) == 1 else arrs
+
+  def _get_output_specs(i: int):
+    sp = all_specs[i]
+    if len(sp) == 1:
+      return (sp[0][0], sp[0][1])
+    return [(shp, dt) for shp, dt, _ in sp]
+
+  def _compute_fn(i: int, slot) -> None:
+    slot_keepalive[slot.slot_idx].clear()
+    c_args = list(_slice_args_axes(args, slice_axes, starts[i], stops[i]))
+    if use_dev_inputs and slot.input_device_arrays:
+      for k, arg_idx in enumerate(sliced_indices):
+        c_args[arg_idx] = slot.input_device_arrays[k]
+    else:
+      for k, arg_idx in enumerate(sliced_indices):
+        c_args[arg_idx] = slot.input_pinned[k]
+    part = _run_chunk_direct(jfn, tuple(c_args), backend_name)
+    if is_tuple_out[0] is None:
+      is_tuple_out[0] = isinstance(part, tuple)
+    part_leaves = list(part) if isinstance(part, tuple) else [part]
+    for k, (leaf, (_shp, dt, _is_sc)) in enumerate(zip(part_leaves, all_specs[i])):
+      _write_leaf_to_staging_dptr(
+        pipe,
+        leaf,
+        slot.output_dptrs[k],
+        dt,
+        slot.output_nbytes[k],
+        slot.compute_stream,
+        slot_keepalive[slot.slot_idx],
+      )
+    del part_leaves, part
+
+  def _on_output_ready(i: int, host_out: Any) -> None:
+    nonlocal out_arr, out_tuple, delivered_stop, cur_plan, cur_chunk_sz, cur_budget
+    s0, s1 = starts[i], stops[i]
+    sl_write = (slice(None),) * out_ax + (slice(s0, s1),)
+    sp = all_specs[i]
+    host_leaves = [host_out] if len(sp) == 1 else list(host_out)
+    if is_tuple_out[0]:
+      if out_tuple is None:
+        out_tuple = [
+          np.empty((*hl.shape[:out_ax], extent, *hl.shape[out_ax + 1 :]), dtype=hl.dtype) for hl in host_leaves
+        ]
+      for dst, hl in zip(out_tuple, host_leaves, strict=True):
+        dst[sl_write] = hl
+    else:
+      hl0 = host_leaves[0]
+      if out_arr is None:
+        out_arr = np.empty((*hl0.shape[:out_ax], extent, *hl0.shape[out_ax + 1 :]), dtype=hl0.dtype)
+      out_arr[sl_write] = hl0
+    delivered_stop = s1
+
+    if auto_mode and delivered_stop < extent:
+      live = _live_cuda_budget()
+      if live is not None:
+        updated, step = engine.adapt_under_pressure(
+          cur_plan,
+          live_free_bytes=live[1],
+          chunk_peak_bytes=chunk_peak_bytes,
+          chunk_staging_bytes=chunk_staging_bytes,
+          current_chunk_size=cur_chunk_sz,
+          evict_fn=lambda: int(_maybe_release_cuda_arenas(backend_name) or 0),
+          requery_free_fn=lambda: (_live_cuda_budget() or (None, None, None))[1],
+          estimate_chunk_peak_fn=estimate_chunk_peak_fn,
+        )
+        cur_plan = updated
+        cur_budget = updated.budget_bytes
+        if step in (PressureStep.DROP_TO_1STREAM, PressureStep.SHRINK_CHUNK):
+          raise _TwoStreamPressureAbort(
+            delivered_stop,
+            updated,
+            int(updated.chunk_size or cur_chunk_sz),
+            updated.budget_bytes,
+          )
+
+  def _live_budget_for_pipe() -> int | None:
+    if auto_mode:
+      live = _live_cuda_budget()
+      if live is not None:
+        return max(1, live[0] - cur_plan.vendor_workspace_bytes)
+    return cur_plan.effective_budget_bytes
+
+  # Account for the live computed chunk output alongside both staging slots
+  extra_working = max(0, int(chunk_peak_bytes))
+  abort: _TwoStreamPressureAbort | None = None
+  with pipe:
+    try:
+      stats = pipe.run(
+        n_chunks,
+        get_inputs=_get_inputs,
+        get_output_specs=_get_output_specs,
+        compute_fn=_compute_fn,
+        on_output_ready=_on_output_ready,
+        live_budget_fn=_live_budget_for_pipe,
+        extra_working_bytes=extra_working,
+      )
+      engine.record_overlap_stats(stats)
+    except _TwoStreamPressureAbort as exc:
+      abort = exc
+    finally:
+      slot_keepalive[0].clear()
+      slot_keepalive[1].clear()
+
+  if abort is not None:
+    rem_start = abort.next_start
+    rem_chunk_sz = abort.new_chunk_sz
+    rem_budget = abort.new_budget
+    if rem_start < extent:
+      rem_chunk_sz, rem_budget = adapt_chunk_sz_fn(rem_chunk_sz, rem_budget, plan_override=abort.updated_plan)
+    while rem_start < extent:
+      rem_stop = min(rem_start + rem_chunk_sz, extent)
+      part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, rem_start, rem_stop), backend_name)
+      sl_write = (slice(None),) * out_ax + (slice(rem_start, rem_stop),)
+      if isinstance(part, tuple):
+        leaves_part = [np.asarray(p) for p in part]
+        if out_tuple is None:
+          out_tuple = [
+            np.empty((*lp.shape[:out_ax], extent, *lp.shape[out_ax + 1 :]), dtype=lp.dtype) for lp in leaves_part
+          ]
+        for dst, lp in zip(out_tuple, leaves_part, strict=True):
+          dst[sl_write] = lp
+        del leaves_part
+      else:
+        part_np = np.asarray(part)
+        if out_arr is None:
+          out_arr = np.empty((*part_np.shape[:out_ax], extent, *part_np.shape[out_ax + 1 :]), dtype=part_np.dtype)
+        out_arr[sl_write] = part_np
+        del part_np
+      del part
+      _maybe_release_cuda_arenas(backend_name)
+      rem_start = rem_stop
+      if rem_start < extent:
+        rem_chunk_sz, rem_budget = adapt_chunk_sz_fn(rem_chunk_sz, rem_budget)
+
+  return True, (tuple(out_tuple) if out_tuple is not None else out_arr)
+
+
+def _run_reduce_two_stream(
+  jfn: Any,
+  spec: Any,
+  args: tuple,
+  backend_name: str,
+  slice_axes: list[int | None],
+  red_plan: _ReduceStreamPlan,
+  extent: int,
+  chunk_sz: int,
+  budget: int,
+  exec_plan: Any,
+  engine: Any,
+  *,
+  auto_mode: bool,
+  chunk_peak_bytes: int,
+  chunk_staging_bytes: int,
+  adapt_chunk_sz_fn: Callable[..., tuple[int, int]],
+  estimate_chunk_peak_fn: Callable[[int], int] | None = None,
+) -> tuple[bool, Any]:
+  """Execute an independent chunked CUDA ``reduce`` through :class:`TwoStreamChunkPipeline`.
+
+  Returns ``(True, result)`` when executed through the pipeline, or ``(False, None)``
+  to fall back cleanly to the 1-stream sequential loop.
+  """
+  from ..backends import cuda as _cuda_backend
+  from ..runtime.engine import PressureStep
+
+  sliced_indices = [
+    idx for idx, (a, ax) in enumerate(zip(args, slice_axes)) if ax is not None and isinstance(a, np.ndarray)
+  ]
+  if not sliced_indices:
+    return False, None
+
+  starts = list(range(0, extent, chunk_sz))
+  stops = [min(s + chunk_sz, extent) for s in starts]
+  n_chunks = len(starts)
+  if n_chunks < 2:
+    return False, None
+
+  all_specs: list[list[tuple[tuple[int, ...], np.dtype, bool]]] = []
+  for s0, s1 in zip(starts, stops):
+    sp = _infer_chunk_output_specs(spec.function, _slice_args_axes(args, slice_axes, s0, s1))
+    if sp is None:
+      return False, None
+    all_specs.append(sp)
+
+  pipe = _cuda_backend.create_two_stream_pipeline()
+  if pipe is None:
+    return False, None
+
+  acc_leaves: list[Any] | None = None
+  weighted_orig_meta: dict[int, tuple[bool, Any]] = {}
+  template_box: list[Any] = [None]
+  leaf_meta_box: list[list[tuple[bool, Any]] | None] = [None]
+  slot_keepalive: list[list[np.ndarray]] = [[], []]
+  cur_plan = exec_plan
+  cur_chunk_sz = chunk_sz
+  cur_budget = budget
+  delivered_stop = 0
+  use_dev_inputs = (
+    pipe._device is not None
+    and not getattr(pipe._device, "simulated", True)
+    and getattr(pipe._device, "_native", None) is not None
+  )
+
+  def _merge_chunk_leaves(p_leaves: list[Any], chunk_len: int) -> None:
+    nonlocal acc_leaves
+    if acc_leaves is None:
+      acc_leaves = list(p_leaves)
+      for grp in red_plan.groups:
+        if grp.weighted_mean:
+          ri = grp.result_indices[0]
+          leaf = acc_leaves[ri]
+          if isinstance(leaf, np.ndarray):
+            weighted_orig_meta[ri] = (True, leaf.dtype)
+          else:
+            weighted_orig_meta[ri] = (False, type(leaf))
+          acc_leaves[ri] = np.asarray(leaf, dtype=np.float64) * float(chunk_len)
+    else:
+      for grp in red_plan.groups:
+        if grp.weighted_mean:
+          ri = grp.result_indices[0]
+          acc_leaves[ri] = acc_leaves[ri] + np.asarray(p_leaves[ri], dtype=np.float64) * float(chunk_len)
+        elif len(grp.result_indices) == 1:
+          ri = grp.result_indices[0]
+          acc_leaves[ri] = grp.merge_fn(acc_leaves[ri], p_leaves[ri])
+        else:
+          lhs_t = tuple(acc_leaves[ri] for ri in grp.result_indices)
+          rhs_t = tuple(p_leaves[ri] for ri in grp.result_indices)
+          merged = grp.merge_fn(lhs_t, rhs_t)
+          for ri, mv in zip(grp.result_indices, merged, strict=True):
+            acc_leaves[ri] = mv
+
+  def _get_inputs(i: int):
+    c_args = _slice_args_axes(args, slice_axes, starts[i], stops[i])
+    arrs = tuple(np.ascontiguousarray(c_args[idx]) for idx in sliced_indices)
+    return arrs[0] if len(arrs) == 1 else arrs
+
+  def _get_output_specs(i: int):
+    sp = all_specs[i]
+    if len(sp) == 1:
+      return (sp[0][0], sp[0][1])
+    return [(shp, dt) for shp, dt, _ in sp]
+
+  def _compute_fn(i: int, slot) -> None:
+    slot_keepalive[slot.slot_idx].clear()
+    c_args = list(_slice_args_axes(args, slice_axes, starts[i], stops[i]))
+    if use_dev_inputs and slot.input_device_arrays:
+      for k, arg_idx in enumerate(sliced_indices):
+        c_args[arg_idx] = slot.input_device_arrays[k]
+    else:
+      for k, arg_idx in enumerate(sliced_indices):
+        c_args[arg_idx] = slot.input_pinned[k]
+    part = _run_chunk_direct(jfn, tuple(c_args), backend_name)
+    raw_leaves = _flatten_runtime_result(part)
+    if template_box[0] is None:
+      template_box[0] = _structure_template(part)
+      leaf_meta_box[0] = [
+        (isinstance(_materialize_host_leaf(x), np.ndarray), type(_materialize_host_leaf(x))) for x in raw_leaves
+      ]
+    for k, (leaf, (_shp, dt, _is_sc)) in enumerate(zip(raw_leaves, all_specs[i])):
+      _write_leaf_to_staging_dptr(
+        pipe,
+        leaf,
+        slot.output_dptrs[k],
+        dt,
+        slot.output_nbytes[k],
+        slot.compute_stream,
+        slot_keepalive[slot.slot_idx],
+      )
+    del raw_leaves, part
+
+  def _on_output_ready(i: int, host_out: Any) -> None:
+    nonlocal delivered_stop, cur_plan, cur_chunk_sz, cur_budget
+    s0, s1 = starts[i], stops[i]
+    sp = all_specs[i]
+    host_leaves = [host_out] if len(sp) == 1 else list(host_out)
+    meta = leaf_meta_box[0]
+    p_leaves: list[Any] = []
+    for k, (hl, (_shp, _dt, is_sc)) in enumerate(zip(host_leaves, sp)):
+      if is_sc:
+        val = hl.reshape(()).item()
+        if meta is not None and not meta[k][0]:
+          try:
+            val = meta[k][1](val)
+          except (TypeError, ValueError):
+            pass
+        p_leaves.append(val)
+      else:
+        # Copy out of reusable pinned staging buffer before slot is overwritten
+        p_leaves.append(np.array(hl, copy=True))
+    _merge_chunk_leaves(p_leaves, s1 - s0)
+    delivered_stop = s1
+
+    if auto_mode and delivered_stop < extent:
+      live = _live_cuda_budget()
+      if live is not None:
+        updated, step = engine.adapt_under_pressure(
+          cur_plan,
+          live_free_bytes=live[1],
+          chunk_peak_bytes=chunk_peak_bytes,
+          chunk_staging_bytes=chunk_staging_bytes,
+          current_chunk_size=cur_chunk_sz,
+          evict_fn=lambda: int(_maybe_release_cuda_arenas(backend_name) or 0),
+          requery_free_fn=lambda: (_live_cuda_budget() or (None, None, None))[1],
+          estimate_chunk_peak_fn=estimate_chunk_peak_fn,
+        )
+        cur_plan = updated
+        cur_budget = updated.budget_bytes
+        if step in (PressureStep.DROP_TO_1STREAM, PressureStep.SHRINK_CHUNK):
+          raise _TwoStreamPressureAbort(
+            delivered_stop,
+            updated,
+            int(updated.chunk_size or cur_chunk_sz),
+            updated.budget_bytes,
+          )
+
+  def _live_budget_for_pipe() -> int | None:
+    if auto_mode:
+      live = _live_cuda_budget()
+      if live is not None:
+        return max(1, live[0] - cur_plan.vendor_workspace_bytes)
+    return cur_plan.effective_budget_bytes
+
+  # Account for the live computed chunk output alongside both staging slots
+  extra_working = max(0, int(chunk_peak_bytes))
+  abort: _TwoStreamPressureAbort | None = None
+  with pipe:
+    try:
+      stats = pipe.run(
+        n_chunks,
+        get_inputs=_get_inputs,
+        get_output_specs=_get_output_specs,
+        compute_fn=_compute_fn,
+        on_output_ready=_on_output_ready,
+        live_budget_fn=_live_budget_for_pipe,
+        extra_working_bytes=extra_working,
+      )
+      engine.record_overlap_stats(stats)
+    except _TwoStreamPressureAbort as exc:
+      abort = exc
+    finally:
+      slot_keepalive[0].clear()
+      slot_keepalive[1].clear()
+
+  if abort is not None:
+    rem_start = abort.next_start
+    rem_chunk_sz = abort.new_chunk_sz
+    rem_budget = abort.new_budget
+    if rem_start < extent:
+      rem_chunk_sz, rem_budget = adapt_chunk_sz_fn(rem_chunk_sz, rem_budget, plan_override=abort.updated_plan)
+    while rem_start < extent:
+      rem_stop = min(rem_start + rem_chunk_sz, extent)
+      part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, rem_start, rem_stop), backend_name)
+      p_leaves = [_materialize_host_leaf(x) for x in _flatten_runtime_result(part)]
+      if template_box[0] is None:
+        template_box[0] = _structure_template(part)
+      _merge_chunk_leaves(p_leaves, rem_stop - rem_start)
+      del p_leaves, part
+      _maybe_release_cuda_arenas(backend_name)
+      rem_start = rem_stop
+      if rem_start < extent:
+        rem_chunk_sz, rem_budget = adapt_chunk_sz_fn(rem_chunk_sz, rem_budget)
+
+  assert acc_leaves is not None
+  for ri, (is_arr, orig_meta) in weighted_orig_meta.items():
+    avg = acc_leaves[ri] / float(extent)
+    if is_arr:
+      acc_leaves[ri] = avg.astype(orig_meta, copy=False)
+    else:
+      acc_leaves[ri] = orig_meta(avg.item())
+  return True, _unflatten_runtime_result(template_box[0], acc_leaves)
 
 
 def auto_footprint_cache_key(args: tuple) -> tuple | None:
@@ -5352,6 +5904,21 @@ def run_with_vram_budget(
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
 
+  from ..backends import cuda as _cuda_backend
+  from ..runtime.engine import (
+    DEFAULT_MIN_OVERLAP_BYTES,
+    ExecutionMode,
+    PressureStep,
+    build_shape_env,
+    get_execution_engine,
+  )
+
+  engine = get_execution_engine()
+  engine.record_overlap_stats(None)
+  shape_env = build_shape_env(spec.function, leaves)
+  vendor_ws_est = engine.estimate_vendor_workspace(spec, backend_name, shape_env)
+  full_vendor_ws = vendor_ws_est.workspace_bytes
+
   # Check if unknown_allocs are strictly accounted for by a bounded IndexExpand (e.g. par.flatmap)
   expand_override: tuple[int, list[int | None], _ConcatStreamPlan, int, frozenset[str], int] | None = None
   expand_args = _bind_kwargs_to_positional(jfn.fn, args, call_kwargs) if call_kwargs else args
@@ -5383,8 +5950,18 @@ def run_with_vram_budget(
   if expand_override is not None:
     exp_ext, _, _, exp_extra_pe, _, _ = expand_override
     base_bytes = report.additional_peak_bytes if auto_mode else report.peak_bytes
-    eff_full_peak = base_bytes + exp_ext * exp_extra_pe
+    eff_full_peak = base_bytes + exp_ext * exp_extra_pe + full_vendor_ws
     if eff_full_peak <= budget:
+      engine.plan(
+        spec,
+        report,
+        backend_name,
+        budget_bytes=budget,
+        free_vram_bytes=free_vram,
+        total_vram_bytes=total_vram,
+        shape_env=shape_env,
+        use_additional_peak=auto_mode,
+      )
       try:
         res = spec._run(leaves)
         for original, converted in fixups:
@@ -5400,6 +5977,17 @@ def run_with_vram_budget(
       if live2 is not None:
         budget, free_vram, total_vram = live2
         if eff_full_peak <= budget:
+          engine.plan(
+            spec,
+            report,
+            backend_name,
+            budget_bytes=budget,
+            free_vram_bytes=free_vram,
+            total_vram_bytes=total_vram,
+            shape_env=shape_env,
+            use_additional_peak=True,
+            pressure_history=(PressureStep.EVICT_IDLE_ARENAS,),
+          )
           res = spec._run(leaves)
           for original, converted in fixups:
             if original.flags.writeable:
@@ -5407,9 +5995,19 @@ def run_with_vram_budget(
           return res
   elif auto_mode:
     needed_bytes = report.additional_peak_bytes
-    if needed_bytes <= budget:
+    if needed_bytes + full_vendor_ws <= budget:
+      engine.plan(
+        spec,
+        report,
+        backend_name,
+        budget_bytes=budget,
+        free_vram_bytes=free_vram,
+        total_vram_bytes=total_vram,
+        shape_env=shape_env,
+        use_additional_peak=True,
+      )
       if not report.unknown_allocs:
-        _record_auto_peak(spec, tuple(leaves), needed_bytes)
+        _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
@@ -5420,9 +6018,20 @@ def run_with_vram_budget(
     live2 = _live_cuda_budget()
     if live2 is not None:
       budget, free_vram, total_vram = live2
-      if needed_bytes <= budget:
+      if needed_bytes + full_vendor_ws <= budget:
+        engine.plan(
+          spec,
+          report,
+          backend_name,
+          budget_bytes=budget,
+          free_vram_bytes=free_vram,
+          total_vram_bytes=total_vram,
+          shape_env=shape_env,
+          use_additional_peak=True,
+          pressure_history=(PressureStep.EVICT_IDLE_ARENAS,),
+        )
         if not report.unknown_allocs:
-          _record_auto_peak(spec, tuple(leaves), needed_bytes)
+          _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
@@ -5443,7 +6052,16 @@ def run_with_vram_budget(
         budget,
         f"cannot prove memory within budget due to dynamic/unknown allocation(s): {', '.join(report.unknown_allocs)}",
       )
-    if report.peak_bytes <= budget:
+    if report.peak_bytes + full_vendor_ws <= budget:
+      engine.plan(
+        spec,
+        report,
+        backend_name,
+        budget_bytes=budget,
+        free_vram_bytes=free_vram,
+        total_vram_bytes=total_vram,
+        shape_env=shape_env,
+      )
       try:
         res = spec._run(leaves)
         for original, converted in fixups:
@@ -5473,6 +6091,15 @@ def run_with_vram_budget(
   if not candidates:
     raise _budget_error(jfn.fn.__name__, report, budget, "no streamable axis found")
 
+  chunk_budget = budget - full_vendor_ws
+  if full_vendor_ws > 0 and chunk_budget <= 0:
+    raise _budget_error(
+      jfn.fn.__name__,
+      report,
+      budget,
+      f"vendor library workspace ({_fmt_bytes(full_vendor_ws)}) exceeds memory budget",
+    )
+
   from .algebraic_properties import PrimarySummary
 
   chosen: tuple[str, int, int, list[int | None], int, Any, int, frozenset[str], int] | None = None
@@ -5488,7 +6115,7 @@ def run_with_vram_budget(
       exp_sa,
       0,
       exp_ext,
-      budget,
+      chunk_budget,
       eff_full,
       max_device_chunks=max_dev_chunks,
       extra_per_elem_bytes=exp_extra_pe,
@@ -5576,7 +6203,7 @@ def run_with_vram_budget(
         continue
 
       chunk_sz = _choose_chunk_size(
-        spec.function, args, slice_axes, axis, extent, budget, report.peak_bytes, max_device_chunks=max_dev_chunks
+        spec.function, args, slice_axes, axis, extent, chunk_budget, report.peak_bytes, max_device_chunks=max_dev_chunks
       )
       if chunk_sz is None:
         if first_reason is None:
@@ -5588,7 +6215,7 @@ def run_with_vram_budget(
 
     # Fallback when 1D chunking fails: try 2D nested output chunking (e.g. huge (M, N) matmul or pairwise)
     if chosen is None:
-      chosen_2d = _find_2d_map_plan(jfn, spec.function, args, budget, report.peak_bytes, max_dev_chunks)
+      chosen_2d = _find_2d_map_plan(jfn, spec.function, args, chunk_budget, report.peak_bytes, max_dev_chunks)
 
   if chosen is None and chosen_2d is None:
     raise _budget_error(
@@ -5601,10 +6228,46 @@ def run_with_vram_budget(
 
   try:
     if chosen_2d is not None:
+      from dataclasses import replace as _dc_replace
+
       p2 = chosen_2d
       c0, c1 = p2.chunk0, p2.chunk1
+      tile_sample = _slice_args_2d(
+        args, p2.slice_axes_0, 0, min(c0, p2.extent0), p2.slice_axes_1, 0, min(c1, p2.extent1)
+      )
+      tile_rep = estimate_peak_footprint(spec.function, list(tile_sample), max_device_chunks=max_dev_chunks)
+      total_tiles_2d = math.ceil(p2.extent0 / c0) * math.ceil(p2.extent1 / c1)
+      exec_plan_2d = engine.plan(
+        spec,
+        report,
+        backend_name,
+        budget_bytes=budget,
+        free_vram_bytes=free_vram,
+        total_vram_bytes=total_vram,
+        stream_mode="map_2d",
+        chunk_size=c0,
+        chunk_shape=(c0, c1),
+        num_chunks=total_tiles_2d,
+        extent=p2.extent0,
+        chunk_peak_bytes=tile_rep.peak_bytes,
+        overlap_available=False,
+        shape_env=shape_env,
+        chunk_shape_env=build_shape_env(spec.function, list(tile_sample)),
+        use_additional_peak=auto_mode,
+      )
+      ws_2d = exec_plan_2d.vendor_workspace_bytes
+      if ws_2d > 0 and tile_rep.peak_bytes + ws_2d > budget:
+        raise _budget_error(
+          jfn.fn.__name__,
+          report,
+          budget,
+          f"vendor library workspace ({_fmt_bytes(ws_2d)}) plus 2D tile exceeds memory budget",
+        )
       out_leaves_2d: list[np.ndarray] | None = None
       template_2d = None
+      tiles_executed_2d = 0
+      pressure_hist_2d: list[PressureStep] = list(exec_plan_2d.pressure_history)
+      cur_tile_peak_2d = tile_rep.peak_bytes
       pending_rects: list[tuple[int, int, int, int]] = [(0, p2.extent0, 0, p2.extent1)]
       while pending_rects:
         rect_r0, rect_r1, rect_c0, rect_c1 = pending_rects.pop()
@@ -5617,6 +6280,7 @@ def run_with_vram_budget(
             stop1 = min(start1 + c1, rect_c1)
             tile_args = _slice_args_2d(args, p2.slice_axes_0, start0, stop0, p2.slice_axes_1, start1, stop1)
             part = _run_chunk_direct(jfn, tile_args, backend_name)
+            tiles_executed_2d += 1
             p_leaves = [np.asarray(x) for x in _flatten_runtime_result(part)]
             if out_leaves_2d is None:
               template_2d = _structure_template(part)
@@ -5638,6 +6302,14 @@ def run_with_vram_budget(
             if auto_mode and has_more:
               live = _live_cuda_budget()
               if live is not None and live[0] < budget:
+                eff_live_2d = live[0] - ws_2d
+                if eff_live_2d <= 0:
+                  raise _budget_error(
+                    jfn.fn.__name__,
+                    report,
+                    live[0],
+                    f"live free VRAM dropped below vendor library workspace ({_fmt_bytes(ws_2d)}) during 2D streaming",
+                  )
                 new_2d = _choose_chunk_size_2d(
                   spec.function,
                   args,
@@ -5645,7 +6317,7 @@ def run_with_vram_budget(
                   p2.extent0,
                   p2.slice_axes_1,
                   p2.extent1,
-                  live[0],
+                  eff_live_2d,
                   report.peak_bytes,
                   max_device_chunks=max_dev_chunks,
                 )
@@ -5657,7 +6329,28 @@ def run_with_vram_budget(
                     "live free VRAM dropped below 1x1 tile minimum during 2D streaming",
                   )
                 c0, c1 = min(c0, new_2d[0]), min(c1, new_2d[1])
-                budget = live[0]
+                budget, free_vram, total_vram = live
+                new_tile_sample = _slice_args_2d(
+                  args, p2.slice_axes_0, 0, min(c0, p2.extent0), p2.slice_axes_1, 0, min(c1, p2.extent1)
+                )
+                cur_tile_peak_2d = estimate_peak_footprint(
+                  spec.function, list(new_tile_sample), max_device_chunks=max_dev_chunks
+                ).peak_bytes
+                pressure_hist_2d.append(PressureStep.SHRINK_CHUNK)
+                exec_plan_2d = engine.record_plan(
+                  _dc_replace(
+                    exec_plan_2d,
+                    budget_bytes=budget,
+                    free_vram_bytes=free_vram,
+                    total_vram_bytes=total_vram,
+                    effective_budget_bytes=max(1, eff_live_2d),
+                    chunk_size=c0,
+                    chunk_shape=(c0, c1),
+                    estimated_peak_bytes=cur_tile_peak_2d,
+                    num_chunks=max(tiles_executed_2d, math.ceil(p2.extent0 / c0) * math.ceil(p2.extent1 / c1)),
+                    pressure_history=tuple(pressure_hist_2d),
+                  )
+                )
                 if start1 < rect_c1 and (stop0 - start0) > c0:
                   # Split unfinished remainder of the current row strip into sub-rows of height `c0`
                   if stop0 < rect_r1:
@@ -5668,6 +6361,20 @@ def run_with_vram_budget(
           if shrunk_mid_row:
             break
           start0 = stop0
+      exec_plan_2d = engine.record_plan(
+        _dc_replace(
+          exec_plan_2d,
+          budget_bytes=budget,
+          free_vram_bytes=free_vram,
+          total_vram_bytes=total_vram,
+          effective_budget_bytes=max(1, budget - ws_2d),
+          chunk_size=c0,
+          chunk_shape=(c0, c1),
+          estimated_peak_bytes=cur_tile_peak_2d,
+          num_chunks=tiles_executed_2d,
+          pressure_history=tuple(pressure_hist_2d),
+        )
+      )
       assert out_leaves_2d is not None
       return _unflatten_runtime_result(template_2d, out_leaves_2d)
 
@@ -5675,36 +6382,204 @@ def run_with_vram_budget(
     mode, axis, extent, slice_axes, chunk_sz, plan, extra_pe_b, unk_prefixes, unk_max_cnt = chosen
     eff_full_peak = report.peak_bytes + extent * extra_pe_b
 
-    def _adapt_chunk_sz(cur_chunk_sz: int, cur_budget: int) -> tuple[int, int]:
+    has_seq_dep = mode == "scan" or (
+      mode == "scatter" and isinstance(plan, _ScatterStreamPlan) and any(t.mode != "fresh_merge" for t in plan.targets)
+    )
+    exec_stream_mode = "scatter_copy_chain" if (mode == "scatter" and has_seq_dep) else mode
+    overlap_avail = (backend_name == "cuda") and _cuda_backend.cuda_overlap_available()
+
+    def _measure_chunk(c_sz: int) -> tuple[int, int]:
+      c_len = min(c_sz, extent)
+      s_args = _slice_args_axes(args, slice_axes, 0, c_len)
+      c_rep = estimate_peak_footprint(spec.function, list(s_args), max_device_chunks=max_dev_chunks)
+      c_peak = c_rep.peak_bytes + c_len * extra_pe_b
+      c_stage = _estimate_chunk_staging_bytes(spec.function, s_args, slice_axes, c_rep)
+      return c_peak, c_stage
+
+    def _chunk_shape_env(c_sz: int) -> dict[int, int]:
+      c_len = min(c_sz, extent)
+      return build_shape_env(spec.function, list(_slice_args_axes(args, slice_axes, 0, c_len)))
+
+    chunk_peak_b, chunk_staging_b = _measure_chunk(chunk_sz)
+
+    # When CUDA 2-stream overlap is available for an independent map/reduce, try a
+    # double-buffered chunk size fitting 2 staging slots + live computed output.
+    if (
+      overlap_avail
+      and not has_seq_dep
+      and mode in ("map", "reduce")
+      and (chunk_peak_b + 2 * chunk_staging_b + full_vendor_ws > budget or chunk_sz >= extent)
+      and budget > full_vendor_ws
+      and (budget - full_vendor_ws) >= 3
+    ):
+      cand_2s = _choose_chunk_size(
+        spec.function,
+        args,
+        slice_axes,
+        axis,
+        extent,
+        max(1, (budget - full_vendor_ws) // 3),
+        eff_full_peak,
+        max_device_chunks=max_dev_chunks,
+        extra_per_elem_bytes=extra_pe_b,
+        allowed_unknown_prefixes=unk_prefixes,
+        allowed_unknown_count=unk_max_cnt,
+      )
+      if cand_2s is not None and cand_2s < extent:
+        peak_2s, stage_2s = _measure_chunk(cand_2s)
+        if stage_2s >= DEFAULT_MIN_OVERLAP_BYTES and peak_2s + 2 * stage_2s + full_vendor_ws <= budget:
+          chunk_sz = cand_2s
+          chunk_peak_b, chunk_staging_b = peak_2s, stage_2s
+
+    exec_plan = engine.plan(
+      spec,
+      report,
+      backend_name,
+      budget_bytes=budget,
+      free_vram_bytes=free_vram,
+      total_vram_bytes=total_vram,
+      stream_mode=exec_stream_mode,
+      chunk_size=chunk_sz,
+      extent=extent,
+      chunk_peak_bytes=chunk_peak_b,
+      chunk_staging_bytes=chunk_staging_b,
+      overlap_available=overlap_avail,
+      has_sequential_chunk_dep=has_seq_dep,
+      shape_env=shape_env,
+      chunk_shape_env=_chunk_shape_env(chunk_sz),
+      use_additional_peak=auto_mode,
+    )
+
+    if exec_plan.vendor_workspace_bytes > 0 and chunk_peak_b + exec_plan.vendor_workspace_bytes > budget:
+      if budget <= exec_plan.vendor_workspace_bytes:
+        raise _budget_error(
+          jfn.fn.__name__,
+          report,
+          budget,
+          f"vendor library workspace ({_fmt_bytes(exec_plan.vendor_workspace_bytes)}) exceeds memory budget",
+        )
+      refined = _choose_chunk_size(
+        spec.function,
+        args,
+        slice_axes,
+        axis,
+        extent,
+        exec_plan.effective_budget_bytes,
+        eff_full_peak,
+        max_device_chunks=max_dev_chunks,
+        extra_per_elem_bytes=extra_pe_b,
+        allowed_unknown_prefixes=unk_prefixes,
+        allowed_unknown_count=unk_max_cnt,
+      )
+      if refined is None:
+        raise _budget_error(
+          jfn.fn.__name__,
+          report,
+          budget,
+          f"even a 1-row chunk plus vendor library workspace ({_fmt_bytes(exec_plan.vendor_workspace_bytes)}) exceeds memory budget",
+        )
+      chunk_sz = refined
+      chunk_peak_b, chunk_staging_b = _measure_chunk(chunk_sz)
+      exec_plan = engine.plan(
+        spec,
+        report,
+        backend_name,
+        budget_bytes=budget,
+        free_vram_bytes=free_vram,
+        total_vram_bytes=total_vram,
+        stream_mode=exec_stream_mode,
+        chunk_size=chunk_sz,
+        extent=extent,
+        chunk_peak_bytes=chunk_peak_b,
+        chunk_staging_bytes=chunk_staging_b,
+        overlap_available=overlap_avail,
+        has_sequential_chunk_dep=has_seq_dep,
+        shape_env=shape_env,
+        chunk_shape_env=_chunk_shape_env(chunk_sz),
+        use_additional_peak=auto_mode,
+      )
+
+    def _adapt_chunk_sz(cur_chunk_sz: int, cur_budget: int, *, plan_override: Any = None) -> tuple[int, int]:
+      nonlocal exec_plan, chunk_peak_b, chunk_staging_b
+      if plan_override is not None:
+        exec_plan = plan_override
+        chunk_peak_b, chunk_staging_b = _measure_chunk(cur_chunk_sz)
+      elif exec_plan.chunk_size is not None and cur_chunk_sz != int(exec_plan.chunk_size):
+        chunk_peak_b, chunk_staging_b = _measure_chunk(cur_chunk_sz)
       if not auto_mode:
         return cur_chunk_sz, cur_budget
       live = _live_cuda_budget()
       if live is None:
         return cur_chunk_sz, cur_budget
       live_budget = live[0]
-      if live_budget < cur_budget:
-        new_sz = _choose_chunk_size(
-          spec.function,
-          args,
-          slice_axes,
-          axis,
-          extent,
-          live_budget,
-          eff_full_peak,
-          max_device_chunks=max_dev_chunks,
-          extra_per_elem_bytes=extra_pe_b,
-          allowed_unknown_prefixes=unk_prefixes,
-          allowed_unknown_count=unk_max_cnt,
+      ws_b = exec_plan.vendor_workspace_bytes
+      if live_budget < cur_budget or (chunk_peak_b + ws_b > live_budget):
+        eff_live_budget = live_budget - ws_b
+        if eff_live_budget <= 0:
+          raise _budget_error(
+            jfn.fn.__name__,
+            report,
+            live_budget,
+            f"live free VRAM dropped below vendor library workspace ({_fmt_bytes(ws_b)}) during streaming",
+          )
+        updated_plan, _step = engine.adapt_under_pressure(
+          exec_plan,
+          live_free_bytes=live[1],
+          chunk_peak_bytes=chunk_peak_b,
+          chunk_staging_bytes=chunk_staging_b,
+          current_chunk_size=cur_chunk_sz,
+          estimate_chunk_peak_fn=lambda sz: _measure_chunk(sz)[0],
         )
-        if new_sz is None:
+        exec_plan = updated_plan
+        chosen_sz = cur_chunk_sz if updated_plan.chunk_size is None else min(cur_chunk_sz, int(updated_plan.chunk_size))
+        chosen_peak, chosen_stage = _measure_chunk(chosen_sz)
+        while chosen_peak > eff_live_budget and chosen_sz > 1:
+          chosen_sz = max(1, chosen_sz // 2)
+          chosen_peak, chosen_stage = _measure_chunk(chosen_sz)
+        if chosen_peak > eff_live_budget:
           raise _budget_error(
             jfn.fn.__name__, report, live_budget, "live free VRAM dropped below 1-row minimum during streaming"
           )
-        return min(cur_chunk_sz, new_sz), live_budget
+        chunk_peak_b, chunk_staging_b = chosen_peak, chosen_stage
+        if exec_plan.chunk_size != chosen_sz or exec_plan.estimated_peak_bytes != chosen_peak:
+          from dataclasses import replace as _dc_replace
+
+          exec_plan = engine.record_plan(
+            _dc_replace(
+              exec_plan,
+              chunk_size=chosen_sz,
+              chunk_shape=(chosen_sz,),
+              estimated_peak_bytes=chosen_peak,
+              budget_bytes=live_budget,
+              effective_budget_bytes=max(1, eff_live_budget),
+            )
+          )
+        return chosen_sz, live_budget
       return cur_chunk_sz, cur_budget
 
     if mode == "map":
       out_ax = int(plan)
+      if exec_plan.mode is ExecutionMode.CHUNKED_2STREAM:
+        used_2s, res_2s = _run_map_two_stream(
+          jfn,
+          spec,
+          args,
+          backend_name,
+          slice_axes,
+          out_ax,
+          extent,
+          chunk_sz,
+          budget,
+          exec_plan,
+          engine,
+          auto_mode=auto_mode,
+          chunk_peak_bytes=chunk_peak_b,
+          chunk_staging_bytes=chunk_staging_b,
+          adapt_chunk_sz_fn=_adapt_chunk_sz,
+          estimate_chunk_peak_fn=lambda sz: _measure_chunk(sz)[0],
+        )
+        if used_2s:
+          return res_2s
       out_arr = None
       out_tuple: list[np.ndarray] | None = None
       start = 0
@@ -5736,6 +6611,27 @@ def run_with_vram_budget(
 
     if mode == "reduce":
       assert isinstance(plan, _ReduceStreamPlan)
+      if exec_plan.mode is ExecutionMode.CHUNKED_2STREAM:
+        used_2s, res_2s = _run_reduce_two_stream(
+          jfn,
+          spec,
+          args,
+          backend_name,
+          slice_axes,
+          plan,
+          extent,
+          chunk_sz,
+          budget,
+          exec_plan,
+          engine,
+          auto_mode=auto_mode,
+          chunk_peak_bytes=chunk_peak_b,
+          chunk_staging_bytes=chunk_staging_b,
+          adapt_chunk_sz_fn=_adapt_chunk_sz,
+          estimate_chunk_peak_fn=lambda sz: _measure_chunk(sz)[0],
+        )
+        if used_2s:
+          return res_2s
       acc_leaves: list[Any] | None = None
       weighted_orig_meta: dict[int, tuple[bool, Any]] = {}
       template = None
