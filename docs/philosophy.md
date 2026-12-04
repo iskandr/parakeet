@@ -9,7 +9,7 @@ once array expressions are flattened into imperative loops, high-level structure
 recovered by dependence analysis.
 
 Parakeet keeps array programs in algebraic operator form (`Index*` / core
-operators plus `AlgebraicGraph`) through optimization and differentiation:
+operators plus [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph)) through optimization and differentiation:
 
 1. **Call-time specialization on types, layouts, and shape buckets.** Python
    functions act as templates specialized on argument dtypes, array ranks,
@@ -27,13 +27,13 @@ operators plus `AlgebraicGraph`) through optimization and differentiation:
    Cross-Entropy, RBF), and chunkwise State-Space Duality run on the operator IR
    under explicit soundness guards.
 4. **Memory-hierarchy tiling and deep-model scaling.** Repeated homogeneous
-   blocks outline into `CallSub` for $O(1)$ compile time in depth; CUDA combines
+   blocks outline into [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) for $O(1)$ compile time in depth; CUDA combines
    NVRTC, Direct PTX (`cuda_compiler="ptx"`), `cublasLt`, TF32 WMMA, Concurrent
    CUDA Graph DAGs, and live `memory_budget="auto"` out-of-core chunking.
 5. **Inspectable, fail-loud compilation.** Unsupported constructs raise a
    source-located `CompileError` instead of silently falling back; every pass
-   is checked by `par.verify` and inspectable via `spec.algebra`,
-   `spec.footprint`, `par.show_rewrite`, and `par.find_broken_transform`.
+   is checked by [`par.verify`](api.md#parakeet.verify) and inspectable via `spec.algebra`,
+   `spec.footprint`, [`par.show_rewrite`](api.md#parakeet.show_rewrite), and [`par.find_broken_transform`](api.md#parakeet.find_broken_transform).
 
 ---
 
@@ -54,7 +54,7 @@ in [PyData '13](https://vimeo.com/73895275) talks, and in the NYU PhD theses of
 
 Parakeet 1.x is a ground-up rewrite for Python 3.11+ and NumPy 2 that keeps
 that high-level operator-IR architecture while adding strict alias and bounds
-checking, `AlgebraicGraph` property inference and GVE, composable automatic
+checking, [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) property inference and GVE, composable automatic
 differentiation, Apple Metal and NVIDIA CUDA backends (with `cublasLt`, Direct
 PTX, and Concurrent CUDA Graph DAGs), native PyTorch/pandas/Arrow interop, and
 bounded-VRAM algebraic streaming.
@@ -78,11 +78,11 @@ with the codebase:
   [Automatic differentiation](autodiff.md)). Refused loudly: `break`/`continue`
   over differentiated state, runtime `if` branches with array stores or exits,
   `cumprod`, `convolve`, arbitrary indexed overwrites (`out[idx] = v`), and
-  reverse-over-reverse through non-scalar `par.map` bodies.
+  reverse-over-reverse through non-scalar [`par.map`](api.md#parakeet.map) bodies.
 * **GPUs & scheduling:** Apple Metal lacks hardware `float64` (fails fast at
   compile time under `device_fallback="error"` or warns with CPU fallback);
   parallel bodies that dynamically allocate heap arrays per thread stay on CPU;
-  tile sizes are chosen analytically from `TargetProfile` rather than online
+  tile sizes are chosen analytically from [`TargetProfile`](api.md#parakeet.TargetProfile) rather than online
   autotuning; chunkwise `TileScan` covers affine and bilinear recurrences rather
   than arbitrary nonlinear scans.
 

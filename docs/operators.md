@@ -10,14 +10,14 @@ ordinary Python (compiling callable arguments on demand).
 
 | Goal | User-facing operator(s) | 5-Op SSA Core | Bufferized `Index*` lowering |
 |---|---|---|---|
-| Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap), [`par.parfor`](#parfor) | [`Map`](primitives.md#map) | `IndexMap` |
-| Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) | [`Map`](primitives.md#map) | `IndexMap` (tiles with `IndexReduce`) |
-| Associative reductions & multi-field folds (`mean`, `var`, `softmax` as `Fold` payloads) | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), `par.topk`, `par.topk_fold` | [`Reduce(fold)`](primitives.md#reduce-and-fold) | `IndexReduce` |
-| Prefix scans & 1D recurrences (1D `Scan` specialization) | [`par.scan`](#scan) | [`Recur(offsets=((-1,),))`](primitives.md#scan) | `IndexScan` |
-| General N-D causal stencils & DP (N-D `Wavefront` specialization) | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`Recur(offsets, step)`](primitives.md#wavefront) | `IndexWavefront` |
-| Boolean compaction & guarded reduction (`Filter`: `K ∈ {0, 1}`) | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`Expand(is_filter=True)`](primitives.md#filter-and-expand) | `IndexFilter` / `IndexReduce(where=)` |
-| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`Expand`](primitives.md#expand) (+ `Map`/`Reduce`) | `IndexExpand` (+ `IndexMap`/`IndexReduce`) |
-| Histograms & indexed accumulation (`assign` as `ordered=True` payload) | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), `par.segmented_histogram2d` | [`Scatter(fold)`](primitives.md#scatter) | `IndexScatter` |
+| Transform slices or index grids in parallel | [`par.map`](#map), [`par.imap`](#imap), [`par.parfor`](#parfor) | [`Map`](primitives.md#map) | [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) |
+| Pairwise or N-ary Cartesian products | [`par.allpairs`](#allpairs), [`par.outer_map`](#outer_map) | [`Map`](primitives.md#map) | [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) (tiles with [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)) |
+| Associative reductions & multi-field folds (`mean`, `var`, `softmax` as [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads) | [`par.reduce`](#reduce), [`par.ireduce`](#ireduce), [`par.fold`](#fold), [`par.topk`](api.md#parakeet.topk), [`par.topk_fold`](api.md#parakeet.topk_fold) | [`Reduce(fold)`](primitives.md#reduce-and-fold) | [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) |
+| Prefix scans & 1D recurrences (1D `Scan` specialization) | [`par.scan`](#scan) | [`Recur(offsets=((-1,),))`](primitives.md#scan) | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) |
+| General N-D causal stencils & DP (N-D `Wavefront` specialization) | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`Recur(offsets, step)`](primitives.md#wavefront) | [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) |
+| Boolean compaction & guarded reduction (`Filter`: `K ∈ {0, 1}`) | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`Expand(is_filter=True)`](primitives.md#filter-and-expand) | [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / `IndexReduce(where=)` |
+| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`Expand`](primitives.md#expand) (+ `Map`/`Reduce`) | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) (+ [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)/[`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)) |
+| Histograms & indexed accumulation (`assign` as `ordered=True` payload) | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), [`par.segmented_histogram2d`](api.md#parakeet.segmented_histogram2d) | [`Scatter(fold)`](primitives.md#scatter) | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
 
 ---
 
@@ -48,7 +48,7 @@ causal = par.imap(lambda i, j: i >= j, (T, T))  # fuses with zero allocation
 <a id="outer_map"></a>
 
 Evaluate `f(x[i], y[j])` over all pairs `(i, j)` (or N-ary Cartesian products
-with `par.outer_map`). Composes with `par.fold` or `np.argmin` into a tiled
+with [`par.outer_map`](api.md#parakeet.outer_map)). Composes with [`par.fold`](api.md#parakeet.fold) or `np.argmin` into a tiled
 kernel that never allocates the `N × M` score matrix:
 
 ```python
@@ -59,7 +59,7 @@ par.allpairs(lambda a, b: np.sum((a - b) ** np.float32(2)), X, C)
 
 Run `f(i, ...)` in parallel over `shape` for side effects on disjoint slices
 (or with per-lane `par.fixed_list(capacity, dtype)` stack scratch). For pure
-outputs, prefer NumPy expressions, comprehensions, `par.map`, or `par.imap`.
+outputs, prefer NumPy expressions, comprehensions, [`par.map`](api.md#parakeet.map), or [`par.imap`](api.md#parakeet.imap).
 
 ---
 
@@ -73,7 +73,7 @@ Reduce globally (`axis=None`), along a single axis, or along a **tuple of axes**
 Parakeet's [algebraic property inference](algebra.md#algebraic-property-inference)
 analyzes arbitrary user combiners — not just built-in ufuncs — so associative
 combiners like `np.add`, `np.maximum`, `np.logaddexp`, custom log-sum-exp
-lambdas, and associative `@dataclass` or `MaskedArray` combiners automatically
+lambdas, and associative `@dataclass` or [`MaskedArray`](api.md#parakeet.arrow.MaskedArray) combiners automatically
 run in parallel. Non-associative combiners execute sequentially left-to-right.
 
 ```python
@@ -86,8 +86,8 @@ par.reduce(lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b))), x)
 
 Reduce `f(i, ...)` directly over coordinate grid `shape` without allocating an
 intermediate array (great for custom semirings like tropical min-plus). During
-staged elaboration, `par.ireduce`, `np.sum`, and lifted reduction loops all
-converge directly onto `Reduce(fold)` (`SSAReduce` / `IndexReduce`):
+staged elaboration, [`par.ireduce`](api.md#parakeet.ireduce), `np.sum`, and lifted reduction loops all
+converge directly onto `Reduce(fold)` ([`SSAReduce`](ir-reference.md#parakeet.ssa.ir.SSAReduce) / [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)):
 
 ```python
 par.ireduce(lambda r: a[i, r] + b[r, j], k, combine=np.minimum)
@@ -122,8 +122,8 @@ par.fold(
 
 Running prefix fold along `axis` (generalizing `np.cumsum`/`np.cumprod`).
 Combiners proven associative by property inference (including custom functions
-and structured states) compile to a 3-stage parallel prefix scan (`SSARecur` →
-`IndexScan`), while affine/bilinear recurrences trigger
+and structured states) compile to a 3-stage parallel prefix scan ([`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) →
+[`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan)), while affine/bilinear recurrences trigger
 [chunkwise state-space duality](algebra.md#chunkwise-state-space-duality).
 
 ```python
@@ -147,16 +147,16 @@ par.scan(lambda acc, v: 0.9 * acc + 0.1 * v, x)
 * **`par.flatmap(count_fn, emit_fn, *xs)`:** two-pass lock-free 1-to-K ragged
   expansion returning `RaggedArray(values, offsets)`.
 * **`par.filter_pairs(pred, x, y, value_fn=None)`:** compact matching pairs
-  `(i, j)` into a `RaggedArray` without allocating an `N × M` mask.
+  `(i, j)` into a [`RaggedArray`](api.md#parakeet.RaggedArray) without allocating an `N × M` mask.
 
 ### Segmented & ragged operators {#segmented-and-ragged-operators}
 
 For `RaggedArray(values, offsets)` inputs:
 
-* `par.segmented_map`, `par.segmented_reduce`, `par.segmented_scan`,
-  `par.segmented_softmax`, `par.segmented_parfor`, `par.segmented_histogram2d`,
-  `par.grouped_matmul` (variable-height ragged GEMM against shared or per-group
-  weights), `par.varlen_flash_attention`.
+* [`par.segmented_map`](api.md#parakeet.segmented_map), [`par.segmented_reduce`](api.md#parakeet.segmented_reduce), [`par.segmented_scan`](api.md#parakeet.segmented_scan),
+  [`par.segmented_softmax`](api.md#parakeet.segmented_softmax), [`par.segmented_parfor`](api.md#parakeet.segmented_parfor), [`par.segmented_histogram2d`](api.md#parakeet.segmented_histogram2d),
+  [`par.grouped_matmul`](api.md#parakeet.grouped_matmul) (variable-height ragged GEMM against shared or per-group
+  weights), [`par.varlen_flash_attention`](api.md#parakeet.varlen_flash_attention).
 * **`par.segmented_logsumexp(r, beta=1.0, return_weights=False)`** and
   **`par.segmented_log_softmax(r)`** compute numerically stable temperature-scaled
   segmented log-reductions (supporting negative-infinity masking and exact AD).
@@ -172,7 +172,7 @@ For `RaggedArray(values, offsets)` inputs:
 Accumulate `vals[i]` into output bin `idx[i]` of length `n` (or pass a keyed
 generator `((k, v) for ...)`). Compiles to thread-privatized histograms on CPU,
 parallel atomics on CUDA, sibling fusion for shared `idx`, and an exact gather
-adjoint under `par.grad`. Also triggered by `np.bincount`, `np.add.at`, and
+adjoint under [`par.grad`](api.md#parakeet.grad). Also triggered by `np.bincount`, `np.add.at`, and
 canonical `out[idx[i]] += v` loops.
 
 ### `par.scatter_reduce(n, idx, vals, op="add", where=None)` {#scatter_reduce}
@@ -180,7 +180,7 @@ canonical `out[idx[i]] += v` loops.
 Associative scatter-reduce supporting `op` in `"add"`/`"sum"`, `"mul"`/`"prod"`,
 `"min"`, or `"max"` (or the matching NumPy ufunc) with optional `where` mask.
 Multiple calls sharing `(idx, where)` fuse into a single multi-channel
-`Scatter` / `IndexScatter`.
+`Scatter` / [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter).
 
 ```python
 group_max = par.scatter_reduce(n_groups, keys, vals, op="max", where=valid)
@@ -227,7 +227,7 @@ def sweep_3d(x):
   GPU lanes using a shared ring buffer.
 * **`par.soft_align(scores, gap_penalty, *, temperature=1.0, band=None, local=True)`:**
   differentiable log-semiring soft alignment with `O(N)` forward memory and an
-  `O(√M · N)` checkpointed VJP under `par.grad`.
+  `O(√M · N)` checkpointed VJP under [`par.grad`](api.md#parakeet.grad).
 
 ---
 
@@ -236,12 +236,12 @@ def sweep_3d(x):
 | Helper | Purpose |
 |---|---|
 | `par.fixed_list(capacity, dtype=np.float32)` | Stack-allocated, zero-`malloc` per-lane scratch list for CPU, CUDA, and Metal parallel bodies |
-| `par.split_bytes`, `par.parse_int64`, `par.parse_float32`, `par.parse_float64` | Zero-`PyObject` delimiter splitting into `RaggedArray[uint8]` and compiled ASCII numeric parsing |
-| `par.partition_by_size`, `par.ragged_partition`, `par.morton_order`, `par.block_sparse_attention` | Adaptive ragged dispatch and spatial blocking helpers |
+| [`par.split_bytes`](api.md#parakeet.split_bytes), [`par.parse_int64`](api.md#parakeet.parse_int64), [`par.parse_float32`](api.md#parakeet.parse_float32), [`par.parse_float64`](api.md#parakeet.parse_float64) | Zero-`PyObject` delimiter splitting into `RaggedArray[uint8]` and compiled ASCII numeric parsing |
+| [`par.partition_by_size`](api.md#parakeet.partition_by_size), [`par.ragged_partition`](api.md#parakeet.ragged_partition), [`par.morton_order`](api.md#parakeet.morton_order), [`par.block_sparse_attention`](api.md#parakeet.block_sparse_attention) | Adaptive ragged dispatch and spatial blocking helpers |
 
 ---
 
-**Next:** [Automatic differentiation](autodiff.md) shows how `par.grad`,
-`par.jvp`, `par.vjp`, and `par.hvp` differentiate through all of these
+**Next:** [Automatic differentiation](autodiff.md) shows how [`par.grad`](api.md#parakeet.grad),
+[`par.jvp`](api.md#parakeet.jvp), [`par.vjp`](api.md#parakeet.vjp), and [`par.hvp`](api.md#parakeet.hvp) differentiate through all of these
 operators — or jump to [Five-op SSA IR & tiling](primitives.md) to see the 5-op
 SSA core and bufferized `Index*` primitives directly.

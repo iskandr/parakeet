@@ -15,7 +15,7 @@ diagnostics retain their names, and most 0.x programs run after standard Python
 | `@macro`, `@typed_macro`, `@staged_macro` | `@macro` receives `(elab, *compile_time_values)`; static params like `axis` specialize automatically |
 | `parakeet.testing_helpers` | `parakeet.testing` |
 | `config.opt_fusion`, `print_specialized_function`, `print_generated_code`, `opt_verify`, `compiler_path` | Still accepted as aliases of `fusion`, `print_ir`, `print_code`, `verify`, `cc` |
-| `typed_repr`, `specialize`, `run_python_fn`, `find_broken_transform` | Still supported (plus `f.specialize(*args)`, `par.show_rewrite`, `par.inspect_algebraic_properties`) |
+| `typed_repr`, `specialize`, `run_python_fn`, `find_broken_transform` | Still supported (plus `f.specialize(*args)`, [`par.show_rewrite`](api.md#parakeet.show_rewrite), [`par.inspect_algebraic_properties`](api.md#parakeet.inspect_algebraic_properties)) |
 
 ## Behavioral differences
 
@@ -25,7 +25,7 @@ diagnostics retain their names, and most 0.x programs run after standard Python
   (disable with `bounds_check=False`).
 * **True NumPy views & live globals:** slicing aliases caller memory, in-place
   updates mutate caller arrays, and globals are read on every call.
-* **Proven-associativity reductions:** `par.reduce` parallelizes only when
+* **Proven-associativity reductions:** [`par.reduce`](api.md#parakeet.reduce) parallelizes only when
   associativity is proven by algebraic property inference; non-associative
   combiners run strictly left-to-right.
 * **`imap(f, shape)`:** unpacks multi-axis coordinates when `f` accepts

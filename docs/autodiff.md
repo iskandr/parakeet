@@ -10,10 +10,10 @@ and CPU/GPU tiling passes.
 
 For `f: Rⁿ → Rᵐ` with Jacobian `J` (`m × n`):
 
-* **Reverse mode (`par.grad`, `par.vjp`, `par.jacrev`)** computes `uᵀ · J` in
+* **Reverse mode ([`par.grad`](api.md#parakeet.grad), [`par.vjp`](api.md#parakeet.vjp), [`par.jacrev`](api.md#parakeet.jacrev))** computes `uᵀ · J` in
   cost proportional to **outputs `m`**. Best when `n ≫ m` (scalar losses,
   training loops, inverse problems).
-* **Forward mode (`par.jvp`, `par.linearize`, `par.jacfwd`)** computes `J · v`
+* **Forward mode ([`par.jvp`](api.md#parakeet.jvp), [`par.linearize`](api.md#parakeet.linearize), [`par.jacfwd`](api.md#parakeet.jacfwd))** computes `J · v`
   in cost proportional to **inputs `n`** with **`O(1)` extra memory** and no
   backward tape — including through long loops and N-D wavefronts.
 
@@ -36,7 +36,7 @@ The two modes are exact linear transposes of each other:
 |---|---|---|
 | `par.grad(f, wrt=0)` | Reverse | Gradient of a scalar loss by position (`0`) or parameter name (`"w"`) |
 | `par.value_and_grad(f, wrt=0)` | Reverse | Forward scalar value and gradient in one compiled call |
-| `par.vjp(f, *primals)` | Reverse | `(y, pullback)` for array, tuple, record, or `RaggedArray` outputs |
+| `par.vjp(f, *primals)` | Reverse | `(y, pullback)` for array, tuple, record, or [`RaggedArray`](api.md#parakeet.RaggedArray) outputs |
 | `par.jvp(f, primals, tangents)` | Forward | Directional derivative `(f(*primals), J · tangents)` in one pass |
 | `par.linearize(f, *primals)` | Forward | Forward value `y` plus reusable linear map `v -> J · v` |
 | `par.linear_transpose(L, *example_inputs)` | Transpose | Exact linear adjoint `u -> Lᵀ(u)` of a linear function `L` |
@@ -76,11 +76,11 @@ hv = par.hvp(lambda w_: loss(w_, b, x, y), w, vw)
 ```
 
 Differentiated inputs may be floats, float/complex arrays (Wirtinger
-derivatives), `RaggedArray`s, or arbitrarily nested tuples, `NamedTuple`s,
+derivatives), [`RaggedArray`](api.md#parakeet.RaggedArray)s, or arbitrarily nested tuples, `NamedTuple`s,
 fixed-key dicts, `@dataclass`es, plain Python classes, and `par.nn.Module`
 trees (integer/boolean/string fields pass through as zero-tangent leaves).
 
-Calling `par.grad` inside `@par.jit` compiles forward pass, backward pass, and
+Calling [`par.grad`](api.md#parakeet.grad) inside `@par.jit` compiles forward pass, backward pass, and
 optimizer updates into one native binary:
 
 ```python
@@ -100,10 +100,10 @@ def train_steps(w, b, x, y, lr, steps):
 | Category | Support |
 |---|---|
 | Arithmetic & math | All ufuncs, broadcasting, `where`, `clip`, `abs` (ties in `min`/`max`/`abs`/`topk` split derivatives equally) |
-| Reductions & scans | `sum`, `mean`, `var`, `std`, `max`, `min`, `prod` (zero-safe), `cumsum`, `par.reduce`, `par.fold`, `par.scan`, `segmented_logsumexp`, `nested_segmented_logsumexp` |
+| Reductions & scans | `sum`, `mean`, `var`, `std`, `max`, `min`, `prod` (zero-safe), `cumsum`, [`par.reduce`](api.md#parakeet.reduce), [`par.fold`](api.md#parakeet.fold), [`par.scan`](api.md#parakeet.scan), `segmented_logsumexp`, `nested_segmented_logsumexp` |
 | Linear algebra | `@`, `dot`, `matmul`, `einsum`; `det`, `inv`, `solve`, `cholesky` (rev + fwd); `eigh`, `eigvalsh`, `svd`, `pinv` (rev) |
-| Views, gather & scatter | Slicing, `.T`, `reshape`, `transpose`, gather `x[idx]` (adjoint is `IndexScatter`), `par.scatter_add` (adjoint is gather), `sort`, `par.topk` |
-| Wavefronts & DP | **Wavefront JVP:** `par.jvp` linearizes the scalar body of `IndexWavefront` and carries tangents on the same parallel hyperplanes on CPU & CUDA. `par.soft_align` provides `O(√M · N)` checkpointed reverse AD. |
+| Views, gather & scatter | Slicing, `.T`, `reshape`, `transpose`, gather `x[idx]` (adjoint is [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter)), [`par.scatter_add`](api.md#parakeet.scatter_add) (adjoint is gather), `sort`, [`par.topk`](api.md#parakeet.topk) |
+| Wavefronts & DP | **Wavefront JVP:** [`par.jvp`](api.md#parakeet.jvp) linearizes the scalar body of [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) and carries tangents on the same parallel hyperplanes on CPU & CUDA. [`par.soft_align`](api.md#parakeet.soft_align) provides `O(√M · N)` checkpointed reverse AD. |
 | Loops & branches | Small static `for` unrolls; long/dynamic `for` uses `O(√T)` checkpointed reverse (constant IR size); `while` uses `O(log T)` stride-doubling checkpoints; pure runtime `if`/`else` selects values and adjoints |
 
 ---
@@ -117,7 +117,7 @@ before middle-end optimization runs:
 
 * **Attention (`flash_monoid_bwd` & attention HVP):** saves `(Q, K, V, O, lse)`
   (`O(T · D)`), recomputing `P = exp(S − lse)` tile-by-tile across softmax,
-  softcap, ALiBi, sigmoid, RBF, and L1 attention (and composes with `par.hvp`).
+  softcap, ALiBi, sigmoid, RBF, and L1 attention (and composes with [`par.hvp`](api.md#parakeet.hvp)).
 * **Cut Cross-Entropy (`cce_bwd`):** saves `(H, W, targets, lse)`, avoiding the
   `M × V` logit tape.
 * **LayerNorm / RMSNorm, GroupNorm & softmax:** collapse backward graphs into a
@@ -131,15 +131,15 @@ before middle-end optimization runs:
 
 !!! note "In-progress Wave 6C target design (`#133` / `#253` — not yet default on `master`)"
     Wave 6C moves autodiff from staged elaboration onto the 5-op value-level
-    SSA IR (`parakeet/ssa/`) **before** unified `IndexTile` scheduling and late
+    SSA IR (`parakeet/ssa/`) **before** unified [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling and late
     `bufferize`:
 
-    * A general rematerialization policy marks any oversized pure `SSAMap`
+    * A general rematerialization policy marks any oversized pure [`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap)
       intermediate (whose element count exceeds its producers) rematerializable
       from compact summaries rather than relying on per-workload VJP matchers.
     * One unified `IndexTile` scheduler tiles both forward and backward graphs.
     * Late `bufferize` preserves copy-on-write safety whenever a saved AD primal
-      remains live past an in-place mutation (`SetItem` / `SetSlice`).
+      remains live past an in-place mutation ([`SetItem`](ir-reference.md#parakeet.ssa.ir.SetItem) / [`SetSlice`](ir-reference.md#parakeet.ssa.ir.SetSlice)).
 
 See [Algebraic rematerialization](algebra.md#algebraic-rematerialization) and
 the [compiler architecture overview](internals.md) for details.

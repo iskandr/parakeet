@@ -27,7 +27,7 @@ Standard NumPy broadcasting, slicing, ufuncs, `np.einsum`, `np.linalg`,
 |---|---|---|
 | `np.exp(x, out=y, where=m)` | `y = np.where(m, np.exp(x), y)` | Ufunc `out=`/`where=` kwargs are unsupported; `np.where` fuses cleanly |
 | `np.squeeze(x)` | `np.squeeze(x, axis=1)` | Output rank (`ndim`) must be statically known |
-| `list[np.ndarray]` of variable lengths | `par.RaggedArray.from_sequences(rows)` (or pass `list[str]` directly) | Packs variable-length rows into CSR `RaggedArray` for parallel `IndexExpand` |
+| `list[np.ndarray]` of variable lengths | `par.RaggedArray.from_sequences(rows)` (or pass `list[str]` directly) | Packs variable-length rows into CSR [`RaggedArray`](api.md#parakeet.RaggedArray) for parallel [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) |
 | `rng = np.random.default_rng(); rng.normal(...)` | `np.random.randn(...)` inside `@par.jit` (or pass pre-generated noise) | Compiled kernels use Parakeet's parallel counter-based RNG (`par.seed(...)`) |
 | Manual tiled distance loops | Natural `np.argmin(np.sum((q[:, None] - r[None, :]) ** 2, axis=2), axis=1)` or `scipy.spatial.distance.cdist` | Pairwise fold & monoidal tiling eliminate the `Q × R` buffer automatically |
 
@@ -42,7 +42,7 @@ with `@par.torch_op`:
 |---|---|
 | `torch.compile(model)` | `compiled = par.jit(model)` — compiles forward and autograd VJP on CPU or CUDA |
 | Custom fused op inside a PyTorch model | `@par.torch_op` on a pure Parakeet/NumPy function (first-order autograd + autocast) |
-| Pure NumPy/Parakeet training loop (no PyTorch dependency) | `par.nn.Module` + `par.value_and_grad` + `par.optim.Adam` + `par.to_device(..., backend="cuda")` |
+| Pure NumPy/Parakeet training loop (no PyTorch dependency) | `par.nn.Module` + [`par.value_and_grad`](api.md#parakeet.value_and_grad) + `par.optim.Adam` + `par.to_device(..., backend="cuda")` |
 | `torch.nn.Dropout(p=0.1)` during training | Set `model.eval()` or `p=0.0` (stochastic dropout inside compiled forward raises `UnsupportedError`) |
 | In-place parameter mutation inside `forward` | Return tensors functionally; let the PyTorch optimizer update parameters after `loss.backward()` |
 
@@ -63,8 +63,8 @@ PyCapsules on pandas 3+ and Arrow / ExtensionArray / NumPy adapters on pandas
 | `df.sort_values("x", inplace=True)` | `df = df.sort_values("x"); return df` | Copy-on-Write semantics; apply returned columns host-side with `parakeet.pandas.update_inplace(orig, res)` |
 | `df["c"] = df.a * df.b` | Supported directly (return `df`) | Local rebind |
 | `s1 + s2` on indexed `Series` | Supported directly | Preserves row labels (`RowLabels`) and outer-aligns non-null numeric/string/multi-level indexes; matching default ranges take the dense path |
-| `df.groupby("k")["v"].agg(["sum", "mean", "count"])` | Supported directly | Fuses into one multi-channel `IndexScatter` |
-| `df["x"].fillna("unknown")` on float column | Keep numeric sentinel (`fillna(0.0)`) or nullable `MaskedArray` | Column dtypes are static |
+| `df.groupby("k")["v"].agg(["sum", "mean", "count"])` | Supported directly | Fuses into one multi-channel [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
+| `df["x"].fillna("unknown")` on float column | Keep numeric sentinel (`fillna(0.0)`) or nullable [`MaskedArray`](api.md#parakeet.arrow.MaskedArray) | Column dtypes are static |
 | Timezone-aware timestamps (`ts.dt.month`) | Convert to UTC naive timestamps before `@par.jit` | Naive `datetime64` / Arrow timestamps compile to integer calendar math |
 
 ---
@@ -97,7 +97,7 @@ scratch buffers because Numba's array fusion is narrower.
   `par.map(f, x)`, or explicit `par.parfor(f, n)`.
 * Plain `for t in range(T): s = a * s + b * x[t]` recurrences parallelize
   automatically via chunkwise scans — no manual prefix-sum rewrite needed.
-* Use `par.scatter_reduce` or `np.add.at` for race-free thread-privatized CPU
+* Use [`par.scatter_reduce`](api.md#parakeet.scatter_reduce) or `np.add.at` for race-free thread-privatized CPU
   histograms and atomic CUDA scatters.
 * No `nopython=True` flag or manual type signatures are needed: `@par.jit` never
   silently falls back to Python objects.

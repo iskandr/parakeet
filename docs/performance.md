@@ -11,9 +11,9 @@
 | Parakeet excels at | Where overhead can dominate |
 |---|---|
 | Multi-step array expressions (eliminates temporaries, single pass over DRAM) | Tiny inputs (~10–100 elements), where native call marshalling outweighs work |
-| Pairwise search, attention, Cut Cross-Entropy, RBF (`O(N²)` buffers tiled away) | Unpinned GPU calls that copy host NumPy arrays on every invocation (use `par.to_device` or zero-copy PyTorch CUDA tensors) |
+| Pairwise search, attention, Cut Cross-Entropy, RBF (`O(N²)` buffers tiled away) | Unpinned GPU calls that copy host NumPy arrays on every invocation (use [`par.to_device`](api.md#parakeet.to_device) or zero-copy PyTorch CUDA tensors) |
 | Custom loops, stencils, DP wavefronts, bit-parallel bio & tabular pipelines | Single-threaded scalar transcendentals (`np.exp`, `np.tanh`: NumPy uses SIMD; Parakeet wins once multi-core or fusion kicks in) |
-| Deep homogeneous models (repeated blocks outline into `CallSub` for `O(1)` compile time) | Unfused Python loops calling `@par.jit` per iteration instead of putting the loop inside `@par.jit` |
+| Deep homogeneous models (repeated blocks outline into [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) for `O(1)` compile time) | Unfused Python loops calling `@par.jit` per iteration instead of putting the loop inside `@par.jit` |
 
 ## CPU microbenchmarks
 
@@ -93,7 +93,7 @@ CPU, standalone float `a @ b` calls NumPy's BLAS by default (`config.blas = True
   Resident calls automatically capture and replay **Concurrent CUDA Graph DAGs**.
 * **Leverage repeated-block outlining for deep models:** stacked homogeneous
   layers (such as `L`-layer Transformers or ResNets) outline automatically into
-  shared `CallSub` sub-functions before optimization, keeping middle-end passes,
+  shared [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) sub-functions before optimization, keeping middle-end passes,
   lowering, and native C/CUDA compile times **$O(1)$ in model depth `L`**.
 * **Enable Tensor Cores & half precision on NVIDIA `sm_80+`:** set
   `par.config.tensor_cores = True` (or `PARAKEET_TENSOR_CORES=1`) for TF32 WMMA

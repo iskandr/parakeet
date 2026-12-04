@@ -1,16 +1,20 @@
 # IR & algebraic graph reference
 
-Auto-generated API reference for Parakeet's internal operator IRs and algebraic
-analysis structures:
+Complete auto-generated reference for every internal compiler representation in
+Parakeet:
 
 * [`AlgebraicGraph`](#algebraic-graph-nodes-relations) nodes, cross-statement
   relations, and inferred algebraic laws (`parakeet.transforms.algebraic_graph`,
   `parakeet.transforms.algebraic_properties`).
-* [Bufferized `Index*` IR](#bufferized-index-ir-parakeetsyntaxir) statements
-  emitted by staged elaboration and optimized by middle-end passes
+* [Bufferized `Index*` IR](#bufferized-index-ir-parakeetsyntaxir) statements,
+  control flow, scalar expressions, and lowered GPU/CPU tiling plans
   (`parakeet.syntax.ir`).
 * [Opt-in 5-op value-level SSA IR](#opt-in-5-op-value-level-ssa-ir-parakeetssair)
   nodes (`parakeet.ssa.ir`, enabled via `config.ssa_ir = True`).
+
+For conceptual walkthroughs of how these IRs fit together, see
+[Compiler pipeline](internals.md), [Core IR & tiling](primitives.md), and
+[Algebraic optimization](algebra.md).
 
 ---
 
@@ -50,7 +54,7 @@ analysis structures:
 
 ::: parakeet.transforms.algebraic_graph.Separable
 
-### Inferred algebraic laws
+### Inferred algebraic laws & summaries
 
 ::: parakeet.transforms.algebraic_properties.CoupledGroupLaw
 
@@ -58,9 +62,19 @@ analysis structures:
 
 ::: parakeet.transforms.algebraic_properties.HomomorphismLaw
 
+::: parakeet.transforms.algebraic_properties.FunctionAlgebraicSummary
+
+::: parakeet.transforms.algebraic_properties.StabilityFacts
+
+::: parakeet.transforms.algebraic_properties.StructuralInvariant
+
+::: parakeet.transforms.algebraic_properties.Exactness
+
 ---
 
 ## Bufferized `Index*` IR (`parakeet.syntax.ir`) {#bufferized-index-ir-parakeetsyntaxir}
+
+### Core 5-op Index statements
 
 ::: parakeet.syntax.ir.IndexMap
 
@@ -80,17 +94,105 @@ analysis structures:
 
 ::: parakeet.syntax.ir.IndexScatter
 
+::: parakeet.syntax.ir.ScatterUpdate
+
 ::: parakeet.syntax.ir.IndexTile
 
+::: parakeet.syntax.ir.OpSchedule
+
+::: parakeet.syntax.ir.AxisBinding
+
+### Functions, buffers & control flow
+
+::: parakeet.syntax.ir.Function
+
+::: parakeet.syntax.ir.ArrayParam
+
+::: parakeet.syntax.ir.ArrayResult
+
+::: parakeet.syntax.ir.Scope
+
+::: parakeet.syntax.ir.Stmt
+
+::: parakeet.syntax.ir.Alloc
+
+::: parakeet.syntax.ir.Load
+
+::: parakeet.syntax.ir.Store
+
+::: parakeet.syntax.ir.Assign
+
+::: parakeet.syntax.ir.ForRange
+
+::: parakeet.syntax.ir.While
+
+::: parakeet.syntax.ir.If
+
+::: parakeet.syntax.ir.Break
+
+::: parakeet.syntax.ir.Continue
+
+::: parakeet.syntax.ir.Check
+
+::: parakeet.syntax.ir.ErrorInfo
+
 ::: parakeet.syntax.ir.CallSub
+
+::: parakeet.syntax.ir.Incref
+
+::: parakeet.syntax.ir.Release
+
+::: parakeet.syntax.ir.ReleaseScope
+
+::: parakeet.syntax.ir.Comment
+
+### Scalar expressions
+
+::: parakeet.syntax.ir.Expr
+
+::: parakeet.syntax.ir.Var
+
+::: parakeet.syntax.ir.Const
+
+::: parakeet.syntax.ir.Prim
+
+::: parakeet.syntax.ir.Cast
+
+::: parakeet.syntax.ir.RtCall
+
+::: parakeet.syntax.ir.Null
+
+### Lowered parallel loops & tiling plans
+
+::: parakeet.syntax.ir.ParLoop
+
+::: parakeet.syntax.ir.SharedTilePlan
+
+::: parakeet.syntax.ir.MonoidalTilePlan
+
+::: parakeet.syntax.ir.TileStage
+
+::: parakeet.syntax.ir.TileRowFold
+
+::: parakeet.syntax.ir.ColumnReducePlan
+
+::: parakeet.syntax.ir.WarpRowReducePlan
+
+::: parakeet.syntax.ir.WarpRowStage
 
 ---
 
 ## Opt-in 5-op value-level SSA IR (`parakeet.ssa.ir`) {#opt-in-5-op-value-level-ssa-ir-parakeetssair}
 
+::: parakeet.ssa.ir.SSAFunction
+
 ::: parakeet.ssa.ir.TensorType
 
 ::: parakeet.ssa.ir.SSAVal
+
+::: parakeet.ssa.ir.SSAConst
+
+::: parakeet.ssa.ir.SSALiteralTensor
 
 ::: parakeet.ssa.ir.TensorGet
 
@@ -100,9 +202,13 @@ analysis structures:
 
 ::: parakeet.ssa.ir.SSARecur
 
+::: parakeet.ssa.ir.RecurInitRegion
+
 ::: parakeet.ssa.ir.SSAExpand
 
 ::: parakeet.ssa.ir.SSAScatter
+
+::: parakeet.ssa.ir.SSAScatterUpdate
 
 ::: parakeet.ssa.ir.SliceView
 
@@ -110,4 +216,20 @@ analysis structures:
 
 ::: parakeet.ssa.ir.SetSlice
 
+::: parakeet.ssa.ir.SSAIf
+
+::: parakeet.ssa.ir.SSAPhi
+
+::: parakeet.ssa.ir.SSAForRange
+
+::: parakeet.ssa.ir.SSAWhile
+
+::: parakeet.ssa.ir.SSACallSub
+
+::: parakeet.ssa.ir.SSACheck
+
 ::: parakeet.ssa.ir.IndexTileHint
+
+::: parakeet.ssa.ir.SSABridgeFromBuf
+
+::: parakeet.ssa.ir.SSABridgeToBuf

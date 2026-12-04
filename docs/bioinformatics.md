@@ -23,15 +23,15 @@ python benchmarks/bio_workloads.py
 | `par.RaggedArray[uint8]` | Variable-length `list[str]` / FASTQ reads / Biotite sequences packed as flat bytes + CSR offsets |
 | `par.BitPackedArray` / `PackedRows` | 1-, 2-, or 4-bit views (`packed_hamming`, `packed_tanimoto`, `rolling_codes`, `reverse_complement_words`) |
 | `par.TokenBatch.from_ids(rows)` | Dense or ragged token batches for sequence models |
-| `par.from_pysam` / `par.from_alignment_arrow` / `par.from_packed_columns` | Alignment snapshots, coverage, and pileup codes |
-| `par.from_atoms` / `par.from_molecules` / `par.from_fingerprint` | ASE, Biotite, and RDKit structural & cheminformatics inputs |
+| [`par.from_pysam`](api.md#parakeet.from_pysam) / [`par.from_alignment_arrow`](api.md#parakeet.from_alignment_arrow) / [`par.from_packed_columns`](api.md#parakeet.from_packed_columns) | Alignment snapshots, coverage, and pileup codes |
+| [`par.from_atoms`](api.md#parakeet.from_atoms) / [`par.from_molecules`](api.md#parakeet.from_molecules) / [`par.from_fingerprint`](api.md#parakeet.from_fingerprint) | ASE, Biotite, and RDKit structural & cheminformatics inputs |
 
 | Domain task | Operators & compiler passes | What is eliminated |
 |---|---|---|
-| FASTQ k-mers & read QC | Multi-output `par.map` + `par.Alphabet` LUT | Manual `parfor`, scratch buffers, ASCII bit-twiddling |
-| Multi-channel BAM pileup | Keyed `IndexScatter` sibling fusion | Redundant passes over alignment positions |
-| 2048-bit Tanimoto screening | Plain NumPy 2 `np.bitwise_count` / unpacked broadcasting + ordered `par.fold` | `O(N · M)` similarity matrix (unpacked 1-NN) |
-| 3D protein RBF message passing | [Rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling) + `par.grad` | `O(N²)` pairwise distance & weight matrices |
+| FASTQ k-mers & read QC | Multi-output [`par.map`](api.md#parakeet.map) + `par.Alphabet` LUT | Manual `parfor`, scratch buffers, ASCII bit-twiddling |
+| Multi-channel BAM pileup | Keyed [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) sibling fusion | Redundant passes over alignment positions |
+| 2048-bit Tanimoto screening | Plain NumPy 2 `np.bitwise_count` / unpacked broadcasting + ordered [`par.fold`](api.md#parakeet.fold) | `O(N · M)` similarity matrix (unpacked 1-NN) |
+| 3D protein RBF message passing | [Rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling) + [`par.grad`](api.md#parakeet.grad) | `O(N²)` pairwise distance & weight matrices |
 | Banded Smith–Waterman & DNA SSM | Rolling-row DP + [chunkwise state-space scan](algebra.md#chunkwise-state-space-duality) | Python DP overhead & serial scan bottlenecks |
 
 ---
@@ -44,8 +44,8 @@ python benchmarks/bio_workloads.py
 
 ## 2. Single-pass multi-channel alignment pileup
 
-Six declarative `par.scatter_add` calls fuse automatically into one
-thread-privatized pass (`IndexScatter` sibling fusion):
+Six declarative [`par.scatter_add`](api.md#parakeet.scatter_add) calls fuse automatically into one
+thread-privatized pass ([`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) sibling fusion):
 
 ```python
 --8<-- "examples/bio_gallery.py:bam_pileup_fused"
@@ -74,7 +74,7 @@ boundary:
 ## 4. 3D protein coordinate RBF message passing
 
 Uses the same [rescaled-monoid tiling](algebra.md#rescaled-monoid-tiling) as
-FlashAttention with zero `O(N²)` buffers and full `par.grad` support:
+FlashAttention with zero `O(N²)` buffers and full [`par.grad`](api.md#parakeet.grad) support:
 
 ```python
 --8<-- "examples/bio_gallery.py:protein_rbf"
@@ -94,12 +94,12 @@ FlashAttention with zero `O(N²)` buffers and full `par.grad` support:
   ([`examples/bio_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_algorithms.py),
   [`examples/bio_extended.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_extended.py)):
   3-state Gotoh affine-gap alignment, 64-bit Myers bit-vector edit distance,
-  `O(N)` monotone-deque minimizers, FM-index/BWT backward search, `par.flatmap`
+  `O(N)` monotone-deque minimizers, FM-index/BWT backward search, [`par.flatmap`](api.md#parakeet.flatmap)
   CIGAR expansion, profile HMM Viterbi & Forward–Backward, batched Kabsch 3D
   RMSD, Ramachandran dihedrals, C-alpha contact maps, and RNA-seq EM.
 * **Long-read RNA alignment & quantification**
   ([`examples/patro_longread_rna.py`](https://github.com/iskandr/parakeet/blob/master/examples/patro_longread_rna.py)):
-  SSHash unitig minimizer index (`FrozenHashTable`), streaming `O(1)`/base
+  SSHash unitig minimizer index ([`FrozenHashTable`](api.md#parakeet.FrozenHashTable)), streaming `O(1)`/base
   unitig extension, Spearfish delta-mapping, and Oarfish-style EM.
 * **Somatic variant assembly & mutant peptide translation**
   ([`examples/isovar_assembly.py`](https://github.com/iskandr/parakeet/blob/master/examples/isovar_assembly.py)):

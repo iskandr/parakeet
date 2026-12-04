@@ -33,7 +33,7 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
 ## Multi-core CPU
 
 * **Outermost parallelism & SIMD:** array expressions, comprehensions,
-  `par.map`, `par.allpairs`, `par.imap`, `par.parfor`, and associative
+  [`par.map`](api.md#parakeet.map), [`par.allpairs`](api.md#parakeet.allpairs), [`par.imap`](api.md#parakeet.imap), [`par.parfor`](api.md#parakeet.parfor), and associative
   reductions split across `config.num_threads` threads (default: all cores)
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
@@ -97,12 +97,12 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under `config.cache_dir`.
-* **`"ptx"`:** emits PTX 7.8 directly from lowered `ParLoop` IR for
+* **`"ptx"`:** emits PTX 7.8 directly from lowered [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
-  inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT `SharedTilePlan`
+  inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan)
   GEMM/contraction kernels (loaded through the CUDA driver JIT — 93.2% of FP32
   nanoGPT kernels), falling back cleanly to NVRTC for WMMA Tensor Core and
-  `MonoidalTilePlan` kernels.
+  [`MonoidalTilePlan`](ir-reference.md#parakeet.syntax.ir.MonoidalTilePlan) kernels.
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
 
@@ -150,7 +150,7 @@ by default; set `PARAKEET_CUDA_GRAPH_DAG=0` for strictly linear graph edges).
 
 ### Target-hull checks & CI simulator
 
-Before GPU codegen, `par.verify_target_hull` checks GPU constraints (such as no
+Before GPU codegen, [`par.verify_target_hull`](api.md#parakeet.verify_target_hull) checks GPU constraints (such as no
 dynamic per-thread heap allocation or Metal's 28-buffer limit). Configure
 fallback behavior with `config.device_fallback`: `"error"` (default on explicit
 GPU backends), `"warn"` (CPU fallback + `FallbackWarning`), or `"silent"`.
@@ -194,9 +194,9 @@ device pointers zero-copy directly on PyTorch's active stream (see
 
 ## VRAM footprint estimation & out-of-core streaming {#vram-budget-streaming}
 
-For the full `ExecutionEngine` architecture (`direct`, `chunked_1stream`, and
+For the full [`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine) architecture (`direct`, `chunked_1stream`, and
 `chunked_2stream` dispatch, the live VRAM pressure degradation ladder,
-`VendorLibRegistry` workspace accounting, and the streaming I/O boundary), see
+[`VendorLibRegistry`](api.md#parakeet.backends.vendor_libs.VendorLibRegistry) workspace accounting, and the streaming I/O boundary), see
 [Execution Engine](execution-engine.md).
 
 Estimate peak live memory (inputs plus sweep-line peak intermediate buffers)
@@ -235,7 +235,7 @@ with par.options(backend="cuda", memory_budget="4GiB"):
 When estimated peak bytes exceed the active memory budget:
 
 1. **Automatic algebraic chunked streaming:** using proven laws from
-   `AlgebraicGraph` and `algebraic_properties`, Parakeet automatically
+   [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) and `algebraic_properties`, Parakeet automatically
    strip-mines **elementwise maps**, **associative reductions** (`+`, `*`,
    `min`, `max`, `logaddexp`, bitwise), and **associative prefix scans** along
    axis 0 into chunks that fit within the budget, transferring and combining
