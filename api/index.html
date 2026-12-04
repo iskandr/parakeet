@@ -3008,6 +3008,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.openmp_available" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        parakeet.openmp_available
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.target_profile" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7307,6 +7318,17 @@
     <span class="md-ellipsis">
       
         available_backends
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.openmp_available" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        parakeet.openmp_available
       
     </span>
   </a>
@@ -12883,7 +12905,9 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 
     </div>
 
-</div>
+</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code><a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
+<p>Lazy module-level boolean attribute (<code>bool</code>) that probes the local C toolchain on first access and returns <code>True</code> when the <code>"openmp"</code> backend is available (<code>parakeet.available_backends().get("openmp") == "ok"</code>), or <code>False</code> otherwise.</p>
+
 
 <div class="doc doc-object doc-function">
 
