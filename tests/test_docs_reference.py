@@ -6,7 +6,6 @@ import inspect
 import pathlib
 import re
 
-import parakeet.ssa as ssa
 import parakeet.ssa.ir as ssa_ir
 import parakeet.syntax.ir as syntax_ir
 
@@ -15,37 +14,12 @@ _DIRECTIVE_RE = re.compile(r"^:::\s+([\w.]+)", re.M)
 _MEMBERS_RE = re.compile(r"members:\s*\[([^\]]+)\]")
 _YAML_MEMBER_RE = re.compile(r"^\s+-\s+(\w+)\s*$", re.M)
 _EXPLICIT_ANCHOR_RE = re.compile(r"\{#([\w.-]+)\}")
-_HTML_ANCHOR_RE = re.compile(r"""id=["']([\w.-]+)["']""")
 _REF_LINK_RE = re.compile(r"\]\((?:\.\./)?(api\.md|ir-reference\.md)#([^)\s]+)\)")
-
-_SSA_COMPAT_ALIASES: tuple[tuple[str, str], ...] = (
-  ("SSAMap", "Map"),
-  ("SSAReduce", "Reduce"),
-  ("SSARecur", "Recur"),
-  ("SSAExpand", "Expand"),
-  ("SSAScatter", "Scatter"),
-  ("SSAScatterUpdate", "ScatterUpdate"),
-  ("SSAIf", "If"),
-  ("SSAPhi", "Phi"),
-  ("SSAForRange", "ForRange"),
-  ("SSAWhile", "While"),
-  ("SSACallSub", "CallSub"),
-  ("SSACheck", "Check"),
-  ("SSAFunction", "Function"),
-  ("SSAVal", "Val"),
-  ("SSAConst", "Const"),
-  ("SSALiteralTensor", "LiteralTensor"),
-  ("SSABridgeFromBuf", "BridgeFromBuf"),
-  ("SSABridgeToBuf", "BridgeToBuf"),
-  ("SSALegacyStmt", "LegacyStmt"),
-  ("SSAStmt", "Stmt"),
-  ("SSAType", "ValueType"),
-)
 
 
 def _documented_anchors(md_path: pathlib.Path) -> set[str]:
   text = md_path.read_text(encoding="utf-8")
-  anchors: set[str] = set(_EXPLICIT_ANCHOR_RE.findall(text)) | set(_HTML_ANCHOR_RE.findall(text))
+  anchors: set[str] = set(_EXPLICIT_ANCHOR_RE.findall(text))
   lines = text.splitlines()
   for i, line in enumerate(lines):
     m = _DIRECTIVE_RE.match(line)
@@ -157,38 +131,3 @@ def test_all_api_and_ir_crosslinks_resolve():
       if frag not in table[target_file]:
         broken.append((str(md.relative_to(DOCS)), target_file, frag))
   assert not broken, f"Broken reference cross-links: {broken}"
-
-
-def test_ssa_compat_aliases_resolve_to_canonical_objects():
-  """Every deprecated SSA* compatibility alias in parakeet.ssa and parakeet.ssa.ir
-  must resolve by identity to its canonical unprefixed symbol."""
-  for alias, canonical in _SSA_COMPAT_ALIASES:
-    ir_canon = getattr(ssa_ir, canonical)
-    ir_alias = getattr(ssa_ir, alias)
-    pkg_canon = getattr(ssa, canonical)
-    pkg_alias = getattr(ssa, alias)
-    assert ir_alias is ir_canon, f"parakeet.ssa.ir.{alias} is not parakeet.ssa.ir.{canonical}"
-    assert pkg_alias is pkg_canon, f"parakeet.ssa.{alias} is not parakeet.ssa.{canonical}"
-    assert pkg_alias is ir_canon, f"parakeet.ssa.{alias} is not parakeet.ssa.ir.{canonical}"
-    assert alias in ssa_ir.__all__, f"{alias} missing from parakeet.ssa.ir.__all__"
-    assert alias in ssa.__all__, f"{alias} missing from parakeet.ssa.__all__"
-
-
-def test_ir_reference_exposes_canonical_directives_and_compat_anchors():
-  """docs/ir-reference.md must expose both canonical mkdocstrings directives and
-  backward-compatible HTML anchor IDs for every renamed parakeet.ssa.ir symbol."""
-  text = (DOCS / "ir-reference.md").read_text(encoding="utf-8")
-  directives = set(_DIRECTIVE_RE.findall(text))
-  html_ids = set(_HTML_ANCHOR_RE.findall(text))
-  missing_directives = [
-    f"parakeet.ssa.ir.{canonical}"
-    for _, canonical in _SSA_COMPAT_ALIASES
-    if f"parakeet.ssa.ir.{canonical}" not in directives
-  ]
-  missing_anchors = [
-    f'id="parakeet.ssa.ir.{alias}"'
-    for alias, _ in _SSA_COMPAT_ALIASES
-    if f"parakeet.ssa.ir.{alias}" not in html_ids or f'id="parakeet.ssa.ir.{alias}"' not in text
-  ]
-  assert not missing_directives, f"Missing canonical directives in docs/ir-reference.md: {missing_directives}"
-  assert not missing_anchors, f"Missing compatibility anchors in docs/ir-reference.md: {missing_anchors}"

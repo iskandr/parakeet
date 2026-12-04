@@ -184,57 +184,33 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ## Opt-in 5-op value-level SSA IR (`parakeet.ssa.ir`) {#opt-in-5-op-value-level-ssa-ir-parakeetssair}
 
-<span id="parakeet.ssa.ir.SSAFunction"></span>
-
 ::: parakeet.ssa.ir.Function
 
 ::: parakeet.ssa.ir.TensorType
 
-<span id="parakeet.ssa.ir.SSAType"></span>
-
 ::: parakeet.ssa.ir.ValueType
-
-<span id="parakeet.ssa.ir.SSAVal"></span>
 
 ::: parakeet.ssa.ir.Val
 
-<span id="parakeet.ssa.ir.SSAConst"></span>
-
 ::: parakeet.ssa.ir.Const
-
-<span id="parakeet.ssa.ir.SSALiteralTensor"></span>
 
 ::: parakeet.ssa.ir.LiteralTensor
 
 ::: parakeet.ssa.ir.TensorGet
 
-<span id="parakeet.ssa.ir.SSAStmt"></span>
-
 ::: parakeet.ssa.ir.Stmt
-
-<span id="parakeet.ssa.ir.SSAMap"></span>
 
 ::: parakeet.ssa.ir.Map
 
-<span id="parakeet.ssa.ir.SSAReduce"></span>
-
 ::: parakeet.ssa.ir.Reduce
-
-<span id="parakeet.ssa.ir.SSARecur"></span>
 
 ::: parakeet.ssa.ir.Recur
 
 ::: parakeet.ssa.ir.RecurInitRegion
 
-<span id="parakeet.ssa.ir.SSAExpand"></span>
-
 ::: parakeet.ssa.ir.Expand
 
-<span id="parakeet.ssa.ir.SSAScatter"></span>
-
 ::: parakeet.ssa.ir.Scatter
-
-<span id="parakeet.ssa.ir.SSAScatterUpdate"></span>
 
 ::: parakeet.ssa.ir.ScatterUpdate
 
@@ -244,40 +220,22 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.ssa.ir.SetSlice
 
-<span id="parakeet.ssa.ir.SSAIf"></span>
-
 ::: parakeet.ssa.ir.If
-
-<span id="parakeet.ssa.ir.SSAPhi"></span>
 
 ::: parakeet.ssa.ir.Phi
 
-<span id="parakeet.ssa.ir.SSAForRange"></span>
-
 ::: parakeet.ssa.ir.ForRange
-
-<span id="parakeet.ssa.ir.SSAWhile"></span>
 
 ::: parakeet.ssa.ir.While
 
-<span id="parakeet.ssa.ir.SSACallSub"></span>
-
 ::: parakeet.ssa.ir.CallSub
 
-<span id="parakeet.ssa.ir.SSACheck"></span>
-
 ::: parakeet.ssa.ir.Check
-
-<span id="parakeet.ssa.ir.SSALegacyStmt"></span>
 
 ::: parakeet.ssa.ir.LegacyStmt
 
 ::: parakeet.ssa.ir.IndexTileHint
 
-<span id="parakeet.ssa.ir.SSABridgeFromBuf"></span>
-
 ::: parakeet.ssa.ir.BridgeFromBuf
-
-<span id="parakeet.ssa.ir.SSABridgeToBuf"></span>
 
 ::: parakeet.ssa.ir.BridgeToBuf
