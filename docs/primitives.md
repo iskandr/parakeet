@@ -16,6 +16,49 @@ stage-by-stage pass order.
 
 ---
 
+## Why "value-level SSA"? (`Index*` IR vs. `parakeet.ssa`) {#why-ssa}
+
+A natural question is whether the default `Index*` IR (`parakeet.syntax.ir`) is
+already in SSA form. **It is not** — `parakeet.syntax.ir` is an *imperative,
+bufferized* IR for both scalars and arrays:
+
+* **Mutable buffers (`BufType`):** arrays are heap allocations
+  ([`Alloc`](ir-reference.md#parakeet.syntax.ir.Alloc)) mutated in place via
+  [`Store`](ir-reference.md#parakeet.syntax.ir.Store) and read via
+  [`Load`](ir-reference.md#parakeet.syntax.ir.Load), so two array variables can
+  silently alias the same backing pointer.
+* **Mutable scalars (`Assign`):** loop accumulators and branches reassign the
+  same [`Var`](ir-reference.md#parakeet.syntax.ir.Var) in place with
+  [`Assign`](ir-reference.md#parakeet.syntax.ir.Assign) rather than producing
+  fresh definitions and explicit $\phi$-merges.
+
+In contrast, `parakeet.ssa.ir` is **value-level tensor SSA**:
+
+* Every tensor and scalar is an **immutable single-assignment value**
+  ([`SSAVal`](ir-reference.md#parakeet.ssa.ir.SSAVal) with
+  [`TensorType`](ir-reference.md#parakeet.ssa.ir.TensorType)) produced directly
+  by one of the 5 core operators (`Map`, `Reduce`, `Recur`, `Expand`,
+  `Scatter`), functional view/update ops
+  ([`SliceView`](ir-reference.md#parakeet.ssa.ir.SliceView),
+  [`SetItem`](ir-reference.md#parakeet.ssa.ir.SetItem),
+  [`SetSlice`](ir-reference.md#parakeet.ssa.ir.SetSlice)), or an explicit
+  [`SSAPhi`](ir-reference.md#parakeet.ssa.ir.SSAPhi) merge at control-flow
+  joins.
+* There are **no** `Alloc`, `Load`, or `Store` nodes until late
+  `bufferize_ssa_to_ir` assigns storage and inserts minimal copy-on-write
+  copies. Eliminating pointer aliasing and in-place mutation makes structural
+  autodiff (`ssa_jvp` / `ssa_vjp` / `ssa_hvp`), algebraic fusion, and
+  rematerialization sound by construction.
+
+*(Naming note: conceptually the 5 operators are simply `Map`, `Reduce`,
+`Recur`, `Expand`, and `Scatter`. During the Wave 6 transition while both IRs
+coexist, their Python classes in `parakeet.ssa.ir` carry an `SSA` prefix —
+`SSAMap`, `SSAReduce`, `SSARecur`, `SSAExpand`, `SSAScatter` — to avoid name
+collisions with `parakeet.syntax.ir` (`If`, `ForRange`, `While`, `Function`)
+and Python builtins.)*
+
+---
+
 ## Direct staged elaboration (no separate `indexify` pass) {#what-the-index-prefix-means}
 
 At the Python surface, operations are *array-driven* (`X[:, None] - Y[None, :]`,
