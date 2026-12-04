@@ -22,6 +22,8 @@ For conceptual guides and runnable examples, see [Operators](operators.md),
 
 ::: parakeet.run
 
+::: parakeet.run_python_fn
+
 ::: parakeet.specialize
 
 ::: parakeet.typed_repr
@@ -84,6 +86,12 @@ guarantees, and examples of every core operator.
 ::: parakeet.allpairs
 
 ::: parakeet.outer_map
+
+::: parakeet.pmap1
+
+::: parakeet.pmap2
+
+::: parakeet.pmap2_trim
 
 ::: parakeet.parfor
 

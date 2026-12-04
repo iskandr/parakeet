@@ -13,6 +13,16 @@ import linecache
 from dataclasses import dataclass
 
 
+def _byte_offset_to_char_offset(text: str, byte_offset: int) -> int:
+  """Translate a Python AST UTF-8 byte column offset into a character index on ``text``."""
+  if byte_offset <= 0:
+    return 0
+  raw = text.encode("utf-8")
+  if byte_offset >= len(raw):
+    return len(text)
+  return len(raw[:byte_offset].decode("utf-8", errors="replace"))
+
+
 @dataclass(frozen=True, slots=True)
 class SourceLocation:
   """A position in the Python source of a function being compiled."""
@@ -36,11 +46,13 @@ class SourceLocation:
     stripped = text.lstrip()
     indent = len(text) - len(stripped)
     out = [header, "    " + stripped]
-    if self.col >= indent:
+    col_char = _byte_offset_to_char_offset(text, self.col)
+    if col_char >= indent:
       width = 1
       if self.end_col is not None and self.end_col > self.col:
-        width = min(self.end_col, len(text)) - self.col
-      out.append("    " + " " * (self.col - indent) + "^" * max(width, 1))
+        end_char = _byte_offset_to_char_offset(text, self.end_col)
+        width = max(min(end_char, len(text)) - col_char, 1)
+      out.append("    " + " " * (col_char - indent) + "^" * max(width, 1))
     return "\n".join(out)
 
   def short(self) -> str:

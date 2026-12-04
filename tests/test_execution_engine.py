@@ -1289,6 +1289,52 @@ def test_warm_direct_cache_hit_refreshes_last_plan_after_chunked_call(monkeypatc
     assert plan3.chunk_size is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_public_cuda_jit_warm_direct_refreshes_last_plan_after_chunked_call(monkeypatch):
+  """Regression test: calling the public ``@par.jit(backend="cuda")`` decorator
+  with 16 -> 16,384 -> 16 float32 elements under simulated 64 KiB free VRAM and
+  ``memory_budget="auto"`` must refresh ``get_execution_engine().last_plan`` back
+  to DIRECT on the final warm MRU cache hit without re-estimating IR footprint."""
+  est_calls = [0]
+  orig_est = mb.estimate_peak_footprint
+
+  def _counting_est(*args, **kwargs):
+    est_calls[0] += 1
+    return orig_est(*args, **kwargs)
+
+  monkeypatch.setattr(mb, "estimate_peak_footprint", _counting_est)
+
+  with _cuda_sim_session():
+
+    @par.jit(backend="cuda")
+    def _double_cuda(x):
+      return x + x
+
+    x_small = np.arange(16, dtype=np.float32)
+    x_big = np.arange(16384, dtype=np.float32)
+
+    with par.options(memory_budget="auto", device_threshold=1), override_cuda_mem_info(lambda: (65536, 1048576)):
+      got1 = _double_cuda(x_small)
+      np.testing.assert_allclose(got1, x_small * np.float32(2.0))
+      plan1 = get_execution_engine().last_plan
+      assert plan1 is not None and plan1.mode is ExecutionMode.DIRECT and plan1.num_chunks == 1
+
+      got2 = _double_cuda(x_big)
+      np.testing.assert_allclose(got2, x_big * np.float32(2.0))
+      plan2 = get_execution_engine().last_plan
+      assert plan2 is not None and plan2.mode is ExecutionMode.CHUNKED_1STREAM and plan2.num_chunks > 1
+
+      est_before_warm = est_calls[0]
+      got3 = _double_cuda(x_small)
+      np.testing.assert_allclose(got3, x_small * np.float32(2.0))
+      assert est_calls[0] == est_before_warm
+      plan3 = get_execution_engine().last_plan
+      assert plan3 is not None
+      assert plan3.mode is ExecutionMode.DIRECT
+      assert plan3.num_chunks == 1
+      assert plan3.chunk_size is None
+
+
 def test_clear_cache_removes_both_parakeet_and_legacy_pk_files(tmp_path, monkeypatch):
   """Regression test: ``parakeet.clear_cache()`` must remove both current
   ``parakeet_*`` modules and pre-upgrade legacy ``pk_*`` cached libraries."""

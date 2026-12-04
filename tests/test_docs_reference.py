@@ -101,6 +101,23 @@ def test_api_reference_covers_core_operators_and_execution_engine():
   assert not missing, f"Missing required entries in docs/api.md: {missing}"
 
 
+def test_api_reference_covers_all_exported_functions():
+  """Every exported function / top-level jit callable in parakeet.__all__ must
+  appear in docs/api.md (either directly as `parakeet.<name>` or as a listed
+  member on a documented submodule such as `parakeet.arrow.<name>`)."""
+  import parakeet
+
+  anchors = _documented_anchors(DOCS / "api.md")
+  short_names = {a.rsplit(".", 1)[-1] for a in anchors}
+  missing: list[str] = []
+  for name in parakeet.__all__:
+    obj = getattr(parakeet, name, None)
+    if inspect.isfunction(obj) or isinstance(obj, parakeet.jit):
+      if f"parakeet.{name}" not in anchors and name not in short_names:
+        missing.append(name)
+  assert not missing, f"Exported functions missing from docs/api.md: {sorted(missing)}"
+
+
 def test_all_api_and_ir_crosslinks_resolve():
   """Every markdown cross-link into api.md or ir-reference.md must point to a
   real documented symbol or heading anchor."""
