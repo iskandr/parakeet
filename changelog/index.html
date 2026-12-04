@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1450" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.45.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1441" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3304,6 +3315,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1450" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.45.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1441" class="md-nav__link">
@@ -4978,6 +5000,12 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1450">1.45.0<a class="headerlink" href="#1450" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Unified <code>ExecutionEngine</code> runtime (<code>parakeet/runtime/engine.py</code>) (#297):</strong> Introduces inspectable <code>ExecutionMode</code> (<code>DIRECT</code>, <code>CHUNKED_1STREAM</code>, <code>CHUNKED_2STREAM</code>), <code>PressureStep</code>, <code>VendorWorkspaceEstimate</code>, <code>ExecutionPlan</code>, <code>ExecutionEngine</code>, and <code>get_execution_engine()</code>, coordinating live-VRAM budgeting, compiled-kernel + chunk-shape <code>VendorLibRegistry</code> decisions (with authoritative 32 MiB <code>cuBLASLt</code> workspace accounting and zero workspace when compiled CUDA kernels attach no <code>dense_gemm</code>), roofline-gated 2-stream CUDA H2D / Compute / D2H overlap (<code>TwoStreamChunkPipeline</code>), smooth live-VRAM pressure degradation (<code>EVICT_IDLE_ARENAS → DROP_TO_1STREAM → SHRINK_CHUNK → RAISE_MEMORY_ERROR</code>) with chunk remeasurement on 2-stream → 1-stream handoffs, live-updated 2D tiled plans, and O(1) <code>last_plan</code> refresh on warm direct cache hits.</li>
+<li><strong>4-pillar documentation, Execution Engine graphical abstract &amp; 5-library homepage (#297):</strong> Organizes navigation into <strong>Guide</strong>, <strong>Compiler</strong>, <strong>Execution Engine</strong>, and <strong>Library Adapters</strong> (split into Data Adapters vs Operation Adapters), adds <code>docs/execution-engine.md</code> (including the lazy/on-disk runtime descriptor architecture boundary) and <code>docs/assets/diag-execution-engine.svg</code>, updates the homepage examples to showcase all five end-to-end supported libraries (<strong>NumPy | SciPy | pandas | PyTorch | xarray</strong>), and adds pure-NumPy 2 <code>screen_compounds</code> to <code>examples/bio_gallery.py</code> and <code>docs/bioinformatics.md</code>.</li>
+<li><strong>Legacy <code>pk_</code> / <code>PK_</code> / <code>PkCu</code> symbol cleanup (#296):</strong> Renames all legacy internal C/CUDA/PTX/Metal/Python <code>pk_</code> / <code>PK_</code> / <code>PkCu</code> symbols across 47 files to <code>parakeet_</code> / <code>PARAKEET_</code> / <code>ParakeetCu</code>, with <code>parakeet.clear_cache()</code> recognizing both current <code>parakeet_*</code> and pre-upgrade <code>pk_*</code> cached modules.</li>
+</ul>
 <h2 id="1441">1.44.1<a class="headerlink" href="#1441" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>CUDA memory-budget cache safety &amp; GPU error-path heap safety (#295):</strong></li>
