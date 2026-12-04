@@ -699,8 +699,8 @@ class ExecutionEngine:
     else:
       chunk_decisions = ()
 
-    if compiled_decs:
-      chunk_vendor_ws = CUBLASLT_WORKSPACE_BYTES
+    if compiled_decs is not None:
+      chunk_vendor_ws = CUBLASLT_WORKSPACE_BYTES if compiled_decs else 0
     else:
       chunk_vendor_ws = _workspace_bytes_for_decisions(backend_key, chunk_decisions)
 

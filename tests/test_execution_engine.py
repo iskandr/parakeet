@@ -1213,3 +1213,97 @@ def test_two_stream_pressure_handoff_remeasures_chunk_instead_of_collapsing_to_o
     assert plan.chunk_size is not None and plan.chunk_size > 1
     assert plan.estimated_peak_bytes <= 8192
     drv.assert_zero_leaks()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_compiled_cuda_float32_matmul_without_dense_gemm_reserves_zero_workspace():
+  """Regression test: when a compiled CUDA float32 matmul emits no ``dense_gemm``
+  descriptor (e.g. ``blas=False`` or SIMT-compiled chunk), ``ExecutionEngine.plan``
+  must reserve 0 bytes of vendor workspace instead of adding a phantom 32 MiB
+  cuBLASLt reservation from the advisory cost model."""
+  with _cuda_sim_session():
+
+    @par.jit(backend="cuda")
+    def _mm_f32_3mib(a, b):
+      return a @ b
+
+    rng = np.random.default_rng(314)
+    a = (rng.standard_normal((1024, 512)) * 0.1).astype(np.float32)
+    b = (rng.standard_normal((512, 512)) * 0.1).astype(np.float32)
+    ref = a @ b
+
+    # Default blas=True + vendor_libs=True on CUDA simulator (no dense_gemm attached for
+    # SIMT float32 kernel): must chunk into ~261-row chunks with 0 vendor ws under 3 MiB!
+    with par.options(blas=True, vendor_libs=True, device_threshold=1):
+      got = mb.run_with_vram_budget(_mm_f32_3mib, (a, b), "cuda", budget_override=3 * 1024 * 1024)
+
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+    plan = get_execution_engine().last_plan
+    assert plan is not None
+    assert plan.mode is ExecutionMode.CHUNKED_1STREAM
+    assert plan.vendor_workspace_bytes == 0
+    assert plan.estimated_peak_bytes <= 3 * 1024 * 1024
+
+
+def test_warm_direct_cache_hit_refreshes_last_plan_after_chunked_call(monkeypatch):
+  """Regression test: calling the same JIT function on 16 -> 16,384 -> 16 elements
+  must refresh ``ExecutionEngine.last_plan`` to DIRECT (num_chunks=1) on the final
+  warm cache hit without re-running ``estimate_peak_footprint``."""
+  est_calls = [0]
+  orig_est = mb.estimate_peak_footprint
+
+  def _counting_est(*args, **kwargs):
+    est_calls[0] += 1
+    return orig_est(*args, **kwargs)
+
+  monkeypatch.setattr(mb, "estimate_peak_footprint", _counting_est)
+
+  @par.jit
+  def _scale_warm(x):
+    return x * np.float32(3.0)
+
+  x_small = np.arange(16, dtype=np.float32)
+  x_big = np.arange(16384, dtype=np.float32)
+
+  # 64 KiB free -> ~52 KiB auto budget: 16 elems fits DIRECT; 16,384 elems (128 KiB) chunks!
+  with override_cuda_mem_info(lambda: (65536, 1048576)):
+    got1 = mb.run_with_vram_budget(_scale_warm, (x_small,), "c", auto_mode=True)
+    np.testing.assert_allclose(got1, x_small * np.float32(3.0))
+    plan1 = get_execution_engine().last_plan
+    assert plan1 is not None and plan1.mode is ExecutionMode.DIRECT and plan1.num_chunks == 1
+
+    got2 = mb.run_with_vram_budget(_scale_warm, (x_big,), "c", auto_mode=True)
+    np.testing.assert_allclose(got2, x_big * np.float32(3.0))
+    plan2 = get_execution_engine().last_plan
+    assert plan2 is not None and plan2.mode is ExecutionMode.CHUNKED_1STREAM and plan2.num_chunks > 1
+
+    est_before_warm = est_calls[0]
+    got3 = mb.run_with_vram_budget(_scale_warm, (x_small,), "c", auto_mode=True)
+    np.testing.assert_allclose(got3, x_small * np.float32(3.0))
+    # Warm cache hit must NOT re-walk IR, yet must refresh last_plan back to DIRECT!
+    assert est_calls[0] == est_before_warm
+    plan3 = get_execution_engine().last_plan
+    assert plan3 is not None
+    assert plan3.mode is ExecutionMode.DIRECT
+    assert plan3.num_chunks == 1
+    assert plan3.chunk_size is None
+
+
+def test_clear_cache_removes_both_parakeet_and_legacy_pk_files(tmp_path, monkeypatch):
+  """Regression test: ``parakeet.clear_cache()`` must remove both current
+  ``parakeet_*`` modules and pre-upgrade legacy ``pk_*`` cached libraries."""
+  from parakeet.backends import toolchain
+
+  monkeypatch.setattr(toolchain, "cache_dir", lambda: tmp_path)
+  f_new = tmp_path / "parakeet_mod_abc123.so"
+  f_old = tmp_path / "pk_mod_def456.so"
+  f_keep = tmp_path / "unrelated_user_file.txt"
+  f_new.write_bytes(b"new")
+  f_old.write_bytes(b"old")
+  f_keep.write_bytes(b"keep")
+
+  removed = par.clear_cache()
+  assert removed == 2
+  assert not f_new.exists()
+  assert not f_old.exists()
+  assert f_keep.exists()

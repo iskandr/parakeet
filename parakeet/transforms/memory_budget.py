@@ -5764,17 +5764,74 @@ def auto_footprint_cache_key(args: tuple) -> tuple | None:
   return tuple(parts)
 
 
-def _record_auto_peak(spec, args: tuple, peak_bytes: int) -> None:
+def _record_auto_peak(spec, args: tuple, peak_bytes: int, plan: Any = None) -> None:
   cache_key = auto_footprint_cache_key(args)
   if cache_key is None:
     return
   cache = getattr(spec, "_auto_peak_cache", None)
+  plan_cache = getattr(spec, "_auto_plan_cache", None)
   if cache is None:
     cache = {}
     spec._auto_peak_cache = cache
+  if plan_cache is None:
+    plan_cache = {}
+    spec._auto_plan_cache = plan_cache
   if len(cache) >= 64:
     cache.clear()
+    plan_cache.clear()
   cache[cache_key] = peak_bytes
+  if plan is not None:
+    plan_cache[cache_key] = plan
+
+
+def _record_cached_direct_plan(
+  spec: Any,
+  leaf_key: tuple | None,
+  backend_name: str,
+  cached_peak: int,
+  budget: int,
+  free_vram: int,
+  total_vram: int,
+) -> None:
+  """Refresh ``ExecutionEngine.last_plan`` in O(1) on a warm direct cache hit."""
+  from dataclasses import replace as _dc_replace
+
+  from ..runtime.engine import ExecutionMode, ExecutionPlan, get_execution_engine, normalize_vendor_backend
+
+  engine = get_execution_engine()
+  engine.record_overlap_stats(None)
+  plan_cache = getattr(spec, "_auto_plan_cache", None)
+  cached_plan = None if (plan_cache is None or leaf_key is None) else plan_cache.get(leaf_key)
+  if cached_plan is not None:
+    engine.record_plan(
+      _dc_replace(
+        cached_plan,
+        budget_bytes=budget,
+        free_vram_bytes=max(0, int(free_vram)),
+        total_vram_bytes=max(0, int(total_vram)),
+        effective_budget_bytes=max(1, budget - cached_plan.vendor_workspace_bytes),
+      )
+    )
+  else:
+    engine.record_plan(
+      ExecutionPlan(
+        mode=ExecutionMode.DIRECT,
+        backend=normalize_vendor_backend(backend_name),
+        budget_bytes=budget,
+        free_vram_bytes=max(0, int(free_vram)),
+        total_vram_bytes=max(0, int(total_vram)),
+        estimated_peak_bytes=int(cached_peak),
+        vendor_workspace_bytes=0,
+        effective_budget_bytes=max(1, budget),
+        chunk_size=None,
+        num_chunks=1,
+        overlap_enabled=False,
+        overlap_reason="fits_in_budget",
+        chunk_vendor_decisions=(),
+        pressure_history=(),
+        chunk_shape=None,
+      )
+    )
 
 
 def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None:
@@ -5856,6 +5913,7 @@ def run_with_vram_budget(
           free_vram, total_vram = int(info[0]), int(info[1])
           budget = max(1, int(free_vram * 0.80))
           if cached_peak <= budget:
+            _record_cached_direct_plan(spec, leaf_key, backend_name, cached_peak, budget, free_vram, total_vram)
             res = spec._run(leaves)
             for original, converted in fixups:
               if original.flags.writeable:
@@ -5879,6 +5937,7 @@ def run_with_vram_budget(
         return res
       budget = max(1, int(free_vram * 0.80))
     if cached_peak is not None and cached_peak <= budget:
+      _record_cached_direct_plan(spec, leaf_key, backend_name, cached_peak, budget, free_vram, total_vram)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
@@ -5996,7 +6055,7 @@ def run_with_vram_budget(
   elif auto_mode:
     needed_bytes = report.additional_peak_bytes
     if needed_bytes + full_vendor_ws <= budget:
-      engine.plan(
+      direct_plan = engine.plan(
         spec,
         report,
         backend_name,
@@ -6007,7 +6066,7 @@ def run_with_vram_budget(
         use_additional_peak=True,
       )
       if not report.unknown_allocs:
-        _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws)
+        _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws, direct_plan)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
@@ -6019,7 +6078,7 @@ def run_with_vram_budget(
     if live2 is not None:
       budget, free_vram, total_vram = live2
       if needed_bytes + full_vendor_ws <= budget:
-        engine.plan(
+        direct_plan = engine.plan(
           spec,
           report,
           backend_name,
@@ -6031,7 +6090,7 @@ def run_with_vram_budget(
           pressure_history=(PressureStep.EVICT_IDLE_ARENAS,),
         )
         if not report.unknown_allocs:
-          _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws)
+          _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws, direct_plan)
         res = spec._run(leaves)
         for original, converted in fixups:
           if original.flags.writeable:
