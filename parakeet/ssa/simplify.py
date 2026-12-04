@@ -10,12 +10,13 @@ Includes:
 
 from __future__ import annotations
 
-from ..ndtypes import Int64
+from ..ndtypes import Bool, Int64, ScalarType
 from ..syntax import ir
 from . import ir as ssa
 from .ir import (
   SliceView,
   TensorGet,
+  ssa_stmt_defs,
   ssa_stmt_reads,
   ssa_sub_blocks,
   subst_ssa_expr,
@@ -208,12 +209,74 @@ def _rewrite_stmt_for_filter_fusion(
     )
     return ssa.Check(cond, stmt.err, args)
 
+  if isinstance(stmt, ssa.If):
+    cond = subst_ssa_expr(_replace_tensor_get_1d(stmt.cond, idx_tensor, k_var, i_filter), ssa_map=known_eq_to_i)
+    then_eq = dict(known_eq_to_i)
+    new_then: list[ssa.Stmt] = []
+    for sub in stmt.then:
+      rew = _rewrite_stmt_for_filter_fusion(sub, idx_tensor, k_var, i_filter, n_expr, then_eq)
+      if rew is not None:
+        new_then.append(rew)
+    else_eq = dict(known_eq_to_i)
+    new_else: list[ssa.Stmt] = []
+    for sub in stmt.orelse:
+      rew = _rewrite_stmt_for_filter_fusion(sub, idx_tensor, k_var, i_filter, n_expr, else_eq)
+      if rew is not None:
+        new_else.append(rew)
+    new_phis = tuple(
+      ssa.Phi(
+        p.result,
+        subst_ssa_expr(_replace_tensor_get_1d(p.then_val, idx_tensor, k_var, i_filter), ssa_map=then_eq),
+        subst_ssa_expr(_replace_tensor_get_1d(p.else_val, idx_tensor, k_var, i_filter), ssa_map=else_eq),
+      )
+      for p in stmt.phis
+    )
+    return ssa.If(cond=cond, then=new_then, orelse=new_else, phis=new_phis)
+
+  return stmt
+
+
+def _zero_const(ty: ScalarType) -> ir.Const:
+  if ty.kind == "b":
+    return ir.Const(False, ty)
+  if ty.kind == "f":
+    return ir.Const(0.0, ty)
+  return ir.Const(0, ty)
+
+
+def _subst_ssa_in_stmt(stmt: ssa.Stmt, ssa_map: dict[int, ir.Expr]) -> ssa.Stmt:
+  if not ssa_map:
+    return stmt
+  if isinstance(stmt, ssa.Const):
+    return ssa.Const(stmt.result, subst_ssa_expr(stmt.value, ssa_map=ssa_map), ir_var=stmt.ir_var)
+  if isinstance(stmt, ssa.Check):
+    return ssa.Check(
+      subst_ssa_expr(stmt.cond, ssa_map=ssa_map),
+      stmt.err,
+      tuple(subst_ssa_expr(a, ssa_map=ssa_map) for a in stmt.args),
+    )
+  if isinstance(stmt, ssa.If):
+    return ssa.If(
+      cond=subst_ssa_expr(stmt.cond, ssa_map=ssa_map),
+      then=[_subst_ssa_in_stmt(t, ssa_map) for t in stmt.then],
+      orelse=[_subst_ssa_in_stmt(t, ssa_map) for t in stmt.orelse],
+      phis=tuple(
+        ssa.Phi(
+          p.result,
+          subst_ssa_expr(p.then_val, ssa_map=ssa_map),
+          subst_ssa_expr(p.else_val, ssa_map=ssa_map),
+        )
+        for p in stmt.phis
+      ),
+    )
   return stmt
 
 
 def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
   """Apply ``Reduce(Expand(0/1, p), body) -> Reduce(body, where=p)`` within ``block``.
 
+  Also supports chained filters (fusing ``Expand(0/1, p1)`` into an already-guarded
+  ``Reduce(pre=pre2, where=p2)`` via short-circuiting ``ssa.If`` + ``ssa.Phi``).
   Returns ``True`` if any rewrite was applied.
   """
   changed = False
@@ -241,8 +304,6 @@ def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, in
             isinstance(cand, ssa.Reduce)
             and len(cand.shape) == 1
             and cand.shape[0] is nnz_val
-            and cand.where is None
-            and not cand.pre
             and all(f.init is not None for f in cand.folds)
           ):
             red_pos = j
@@ -258,12 +319,28 @@ def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, in
           k_var = red.indices[0]
           i_f = exp.indices[0]
           n_expr = exp.shape[0]
-          # Count uses of idx_val inside `red` and ensure all uses of idx_val are inside `red`
+          # Count uses of idx_val inside `red` (pre, where, body, folds) and ensure all uses of idx_val are inside `red`
           # and k_var is never used outside TensorGet(idx_val, (k_var,))
           red_idx_uses = 0
           k_bad = False
           unsupported_inner = False
-          for st in red.body:
+          for st in walk_ssa_stmts(red.pre):
+            if not isinstance(st, (ssa.Const, ssa.Check, ssa.If)):
+              unsupported_inner = True
+              break
+            for ex in ssa_stmt_reads(st):
+              for n in walk_ssa_expr(ex):
+                if isinstance(n, ssa.Val) and n.uid == idx_val.uid:
+                  red_idx_uses += 1
+              if _uses_var_outside_tensor_get(ex, idx_val, k_var):
+                k_bad = True
+          if red.where is not None:
+            for n in walk_ssa_expr(red.where):
+              if isinstance(n, ssa.Val) and n.uid == idx_val.uid:
+                red_idx_uses += 1
+            if _uses_var_outside_tensor_get(red.where, idx_val, k_var):
+              k_bad = True
+          for st in walk_ssa_stmts(red.body):
             if not isinstance(st, (ssa.Const, ssa.Check)):
               unsupported_inner = True
               break
@@ -283,6 +360,16 @@ def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, in
           # Check idx_val is ONLY used inside `red` (or 0 times if e.g. pure count)
           if not unsupported_inner and not k_bad and red_idx_uses == use_counts.get(idx_val.uid, 0):
             known_eq: dict[int, ir.Expr] = {}
+            new_pre_inner: list[ssa.Stmt] = []
+            for st in red.pre:
+              rew = _rewrite_stmt_for_filter_fusion(st, idx_val, k_var, i_f, n_expr, known_eq)
+              if rew is not None:
+                new_pre_inner.append(rew)
+            new_where_inner = (
+              None
+              if red.where is None
+              else subst_ssa_expr(_replace_tensor_get_1d(red.where, idx_val, k_var, i_f), ssa_map=known_eq)
+            )
             new_body: list[ssa.Stmt] = []
             for st in red.body:
               rew = _rewrite_stmt_for_filter_fusion(st, idx_val, k_var, i_f, n_expr, known_eq)
@@ -316,22 +403,85 @@ def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, in
                   carries=new_carries,
                 )
               )
-            fused = ssa.Reduce(
-              shape=(n_expr,),
-              indices=(i_f,),
-              folds=tuple(new_folds),
-              body=new_body,
-              results=red.results,
-              where=exp.keep_expr,
-              pre=list(exp.count_body),
-              parallel=red.parallel,
-              schedule_hint=red.schedule_hint,
-              loc=red.loc,
-            )
-            block[red_pos] = fused
-            del block[i]
-            changed = True
-            continue
+            if red.where is None and not new_pre_inner:
+              fused_pre = list(exp.count_body)
+              fused_where: ir.Expr = exp.keep_expr
+              can_fuse = True
+            else:
+              # Short-circuit: only evaluate red.pre and red.where when exp.keep_expr is True
+              inner_cond = new_where_inner if new_where_inner is not None else ir.Const(True, Bool)
+              pre_defs: dict[int, ssa.Val] = {v.uid: v for st in new_pre_inner for v in ssa_stmt_defs(st)}
+              used_in_body: set[int] = set()
+              for st in walk_ssa_stmts(new_body):
+                for ex in ssa_stmt_reads(st):
+                  for n in walk_ssa_expr(ex):
+                    if isinstance(n, ssa.Val) and n.uid in pre_defs:
+                      used_in_body.add(n.uid)
+              for f in new_folds:
+                for ex in (f.value, *(c.value for c in f.carries)):
+                  for n in walk_ssa_expr(ex):
+                    if isinstance(n, ssa.Val) and n.uid in pre_defs:
+                      used_in_body.add(n.uid)
+              can_fuse = all(isinstance(pre_defs[uid].ty, ScalarType) for uid in used_in_body)
+              if can_fuse:
+                keep_both = ssa.Val("keep_both", Bool)
+                phis: list[ssa.Phi] = [ssa.Phi(keep_both, inner_cond, ir.Const(False, Bool))]
+                phi_map: dict[int, ir.Expr] = {}
+                for uid in sorted(used_in_body):
+                  orig_v = pre_defs[uid]
+                  assert isinstance(orig_v.ty, ScalarType)
+                  pv = ssa.Val(f"{orig_v.name}_phi", orig_v.ty)
+                  phis.append(ssa.Phi(pv, orig_v, _zero_const(orig_v.ty)))
+                  phi_map[uid] = pv
+                if phi_map:
+                  new_body = [_subst_ssa_in_stmt(st, phi_map) for st in new_body]
+                  new_folds = [
+                    ir.Fold(
+                      result=f.result,
+                      value=subst_ssa_expr(f.value, ssa_map=phi_map),
+                      a=f.a,
+                      b=f.b,
+                      combine=f.combine,
+                      combined=f.combined,
+                      init=f.init,
+                      op=f.op,
+                      empty=f.empty,
+                      carries=[
+                        ir.Carry(
+                          result=c.result,
+                          value=subst_ssa_expr(c.value, ssa_map=phi_map),
+                          a=c.a,
+                          b=c.b,
+                          combined=c.combined,
+                          init=c.init,
+                        )
+                        for c in f.carries
+                      ],
+                    )
+                    for f in new_folds
+                  ]
+                fused_pre = [
+                  *exp.count_body,
+                  ssa.If(cond=exp.keep_expr, then=new_pre_inner, orelse=[], phis=tuple(phis)),
+                ]
+                fused_where = keep_both
+            if can_fuse:
+              fused = ssa.Reduce(
+                shape=(n_expr,),
+                indices=(i_f,),
+                folds=tuple(new_folds),
+                body=new_body,
+                results=red.results,
+                where=fused_where,
+                pre=fused_pre,
+                parallel=red.parallel,
+                schedule_hint=red.schedule_hint,
+                loc=red.loc,
+              )
+              block[red_pos] = fused
+              del block[i]
+              changed = True
+              continue
     # Recurse into nested SSA blocks
     for sub in ssa_sub_blocks(block[i]):
       if _fuse_expand_reduce_in_block(sub, use_counts):
@@ -356,11 +506,11 @@ def _dce_pure_ssa(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
   return changed
 
 
-def ssa_algebraic_simplify(fn: ssa.Function) -> ssa.Function:
+def ssa_algebraic_simplify(fn: ssa.Function, *, fuse_filters: bool = True) -> ssa.Function:
   """Run algebraic simplifications on ``fn`` in place (including ``Reduce(Expand(0/1, p)) -> Reduce(where=p)``)."""
   while True:
     use_counts = _count_ssa_uses(fn)
-    c1 = _fuse_expand_reduce_in_block(fn.body, use_counts)
+    c1 = _fuse_expand_reduce_in_block(fn.body, use_counts) if fuse_filters else False
     if c1:
       use_counts = _count_ssa_uses(fn)
     c2 = _dce_pure_ssa(fn.body, use_counts)

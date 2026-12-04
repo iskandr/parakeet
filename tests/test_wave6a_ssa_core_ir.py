@@ -1,12 +1,10 @@
 """Wave 6A tests (Part of #253): 5-op Value-Level SSA IR, Verifier, Algebraic
 Simplification, Late Bufferization (view-across-mutation & copy-on-write),
-and opt-in dual-pipeline equivalence (`ssa_ir=True` / `PARAKEET_SSA_IR=1`)."""
+and always-on dual-pipeline parity (default SSA vs ``skip_transforms=("ssa ir",)``)."""
 
 from __future__ import annotations
 
 import inspect
-import os
-import subprocess
 import sys
 
 import numpy as np
@@ -67,14 +65,14 @@ def _capture_pre_pipeline_ir(fn, *args, backend: str = "c") -> ir.Function:
 
 
 def _assert_dual_parity(fn, *args, backends=("c", "multicore"), rtol=1e-10, atol=1e-10, check_mutations=False):
-  """Run ``fn`` under both ``ssa_ir=False`` and ``ssa_ir=True`` and assert parity."""
+  """Run ``fn`` with SSA skipped vs always-on default SSA and assert parity."""
   for bk in backends:
     args_leg = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
     args_ssa = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
-    j_leg = par.jit(fn, backend=bk, ssa_ir=False)
-    j_ssa = par.jit(fn, backend=bk, ssa_ir=True)
-    r_leg = j_leg(*args_leg)
-    r_ssa = j_ssa(*args_ssa)
+    j_fn = par.jit(fn, backend=bk)
+    with par.options(skip_transforms=("ssa ir",)):
+      r_leg = j_fn(*args_leg)
+    r_ssa = j_fn(*args_ssa)
     if isinstance(r_leg, tuple):
       assert isinstance(r_ssa, tuple) and len(r_leg) == len(r_ssa)
       for a, b in zip(r_leg, r_ssa):
@@ -584,7 +582,7 @@ def test_dual_pipeline_scatter_folds_and_ordered_assign():
 
   _assert_dual_parity(sc_ordered_assign, idx, vals)
   # Check exact last-write-wins: idx 2 -> -4.5, idx 0 -> 9.0, idx 4 -> 6.0, idx 5 -> 11.0
-  got = par.jit(sc_ordered_assign, backend="multicore", ssa_ir=True)(idx, vals)
+  got = par.jit(sc_ordered_assign, backend="multicore")(idx, vals)
   np.testing.assert_allclose(got, [9.0, 0.0, -4.5, 0.0, 6.0, 11.0])
 
 
@@ -622,7 +620,7 @@ def test_view_across_mutation_reanchored_and_inplace_reuse():
   _assert_dual_parity(f, x0, check_mutations=True)
   # Expected: a = 1+2+3+4 = 10, b = 1+99+3+4 = 107 => 117.0
   xc = x0.copy()
-  res = par.jit(f, backend="c", ssa_ir=True)(xc)
+  res = par.jit(f, backend="c")(xc)
   assert res == pytest.approx(117.0)
   assert xc[2] == 99.0
 
@@ -1011,36 +1009,39 @@ def test_runtime_check_exception_parity():
     (oob_index, (x, 10), IndexError),
     (bad_matmul, (a, b), ValueError),
   ):
+    with par.options(skip_transforms=("ssa ir",)):
+      with pytest.raises(exc_cls):
+        par.jit(fn, backend="c")(*args)
     with pytest.raises(exc_cls):
-      par.jit(fn, backend="c", ssa_ir=False)(*args)
-    with pytest.raises(exc_cls):
-      par.jit(fn, backend="c", ssa_ir=True)(*args)
+      par.jit(fn, backend="c")(*args)
 
 
-def test_options_env_and_pipeline_signature():
-  # Default config.ssa_ir is False (unless explicitly set in caller's env)
+def test_always_on_ssa_skip_bisection_and_pipeline_signature():
   sig = inspect.signature(pipeline.run)
   assert list(sig.parameters) == ["fn", "options", "trace"]
   assert sig.parameters["trace"].default is None
 
-  # par.options(ssa_ir=True) toggles cleanly and restores
-  prev = par.config.ssa_ir
-  with par.options(ssa_ir=True):
-    assert par.config.ssa_ir is True
-  assert par.config.ssa_ir is prev
+  # Legacy ssa_ir toggle has been removed; 5-op SSA is always-on unconditionally
+  assert not hasattr(par.config, "ssa_ir")
 
-  # PARAKEET_SSA_IR=1 activates config.ssa_ir at import time
-  env = dict(os.environ, PARAKEET_SSA_IR="1")
-  out = subprocess.check_output(
-    [sys.executable, "-c", "import parakeet as par; print(par.config.ssa_ir)"],
-    env=env,
-    text=True,
-  ).strip()
-  assert out == "True"
+  def f(x):
+    return np.sum(x * 2.0 + 1.0)
+
+  x = np.arange(16, dtype=np.float64)
+  seen_default: list[str] = []
+  seen_skipped: list[str] = []
+
+  j = par.jit(f, backend="c")
+  j.trace_passes(x, _backend="c", _trace=lambda name, _fn: seen_default.append(name))
+  assert "ssa ir" in seen_default
+
+  with par.options(skip_transforms=("ssa ir",)):
+    j.trace_passes(x, _backend="c", _trace=lambda name, _fn: seen_skipped.append(name))
+  assert "ssa ir" not in seen_skipped
 
 
 # ---------------------------------------------------------------------------
-# 5. CUDA Simulator Smoke Test with ssa_ir=True
+# 5. CUDA Simulator Smoke Test (Always-On SSA)
 # ---------------------------------------------------------------------------
 
 
@@ -1062,9 +1063,160 @@ def test_cuda_simulator_smoke_with_ssa_ir(monkeypatch):
   y = rng.standard_normal(64).astype(np.float32)
 
   with par.options(device_threshold=1, device_fallback="error", blas=False):
-    r_leg = par.jit(saxpy_and_sum, backend="cuda", ssa_ir=False)(x, y)
-    r_ssa = par.jit(saxpy_and_sum, backend="cuda", ssa_ir=True)(x, y)
+    j = par.jit(saxpy_and_sum, backend="cuda")
+    with par.options(skip_transforms=("ssa ir",)):
+      r_leg = j(x, y)
+    r_ssa = j(x, y)
 
   ref = float(np.sum((x * np.float32(2.0) + y)[(x * np.float32(2.0) + y) > np.float32(0.0)]))
   np.testing.assert_allclose(r_ssa, r_leg, rtol=1e-5, atol=1e-5)
   np.testing.assert_allclose(r_ssa, ref, rtol=1e-5, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage 1 Regressions: Lift Stats, Strict Verify, & Fixed Edge Cases
+# ---------------------------------------------------------------------------
+
+
+def test_lift_stats_and_strict_allow_legacy_false():
+  def pure_map_reduce(x):
+    return np.sum(x * 2.0 + 1.0)
+
+  x = np.arange(32, dtype=np.float64)
+  pre = _capture_pre_pipeline_ir(pure_map_reduce, x)
+  ssa_fn = lift_ir_to_ssa(pre)
+  verify_ssa(ssa_fn, "strict pure", allow_legacy=False)
+  stats = getattr(ssa_fn, "_ssa_lift_stats", None)
+  assert isinstance(stats, dict)
+  assert stats["lifted_ops"]["Reduce"] >= 1
+  assert stats["legacy_stmts"] == {}
+  assert stats["bridge_from_buf"] >= 1
+  assert isinstance(stats["bridge_to_buf"], int)
+
+  # Propagated onto ir.Function in pipeline.run
+  captured_stats: list[dict | None] = []
+  j = par.jit(pure_map_reduce, backend="c")
+  j.trace_passes(
+    x,
+    _backend="c",
+    _trace=lambda name, fn: captured_stats.append(getattr(fn, "_ssa_lift_stats", None)) if name == "ssa ir" else None,
+  )
+  assert len(captured_stats) == 1 and isinstance(captured_stats[0], dict)
+  assert captured_stats[0]["legacy_stmts"] == {}
+
+  # Strict allow_legacy=False rejects any function containing a LegacyStmt
+  def has_while(a):
+    total = 0.0
+    i = 0
+    while i < len(a):
+      total = total + a[i]
+      i = i + 1
+    return total
+
+  pre_w = _capture_pre_pipeline_ir(has_while, x)
+  ssa_w = lift_ir_to_ssa(pre_w)
+  verify_ssa(ssa_w, "permissive", allow_legacy=True)
+  w_stats = getattr(ssa_w, "_ssa_lift_stats", None)
+  assert isinstance(w_stats, dict) and sum(w_stats["legacy_stmts"].values()) >= 1
+  with pytest.raises(InternalError, match="allow_legacy=False"):
+    verify_ssa(ssa_w, "strict", allow_legacy=False)
+
+
+def test_stage1_nested_sync_rtcall_and_partial_alloc_regressions():
+  # 1. Impure RtCall taking lifted BufType var (local set sorted())
+  def unique_sorted(a):
+    s = set()
+    for i in range(len(a)):
+      s.add(a[i])
+    return sorted(s)
+
+  arr = np.array([3, 1, 2, 1, 5, 2], dtype=np.int64)
+  assert par.jit(unique_sorted, backend="c")(arr) == [1, 2, 3, 5]
+
+  # 2. Nested Reduce inside Map reading a lifted buffer across multiple maps
+  def two_proj(x, w1, w2):
+    h = np.tanh(x + 1.0)
+    return h @ w1, h @ w2
+
+  rng = np.random.default_rng(146)
+  x = rng.standard_normal((8, 6))
+  w1 = rng.standard_normal((6, 4))
+  w2 = rng.standard_normal((6, 5))
+  _assert_dual_parity(two_proj, x, w1, w2)
+
+  # 3. Partial-write Alloc + IndexMap (vstack and literal 2D array) must not shrink Alloc
+  def partial_allocs(a, b, r, v):
+    cat = np.vstack((a, b))
+    rot = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) @ r @ v
+    return cat, rot
+
+  A = np.arange(20.0).reshape(4, 5)
+  B = np.arange(20.0, 40.0).reshape(4, 5)
+  R = np.arange(9.0).reshape(3, 3)
+  V = np.ones(3)
+  cat, rot = par.jit(partial_allocs, backend="c")(A, B, R, V)
+  np.testing.assert_allclose(cat, np.vstack((A, B)))
+  np.testing.assert_allclose(rot, R @ V)
+
+
+def test_stage1_wavefront_filter_second_deriv_and_fixed_list_regressions():
+  # 1. Negative-normal N-D wavefront preserves (-1, ..., -1) corner semantics
+  def reverse_axis(x):
+    def step(p, coord):
+      return x[coord] + 0.25 * p[0] + 0.125 * p[1]
+
+    return par.wavefront(step, x.shape, 0.0, offsets=((0, -1, 0, 0), (1, 0, 0, 1)), normal=(0, -2, 0, 3))
+
+  x4 = np.arange(4 * 6 * 2 * 3, dtype="d").reshape((4, 6, 2, 3)) / 7.0
+  expected = np.zeros_like(x4)
+  for i, r, k, t in np.ndindex(x4.shape):
+    j = x4.shape[1] - 1 - r
+    a = expected[i, j + 1, k, t] if r else 0.0
+    b = expected[i - 1, j, k, t - 1] if i and t else 0.0
+    expected[i, j, k, t] = x4[i, j, k, t] + 0.25 * a + 0.125 * b
+  np.testing.assert_allclose(par.jit(reverse_axis, backend="c")(x4), expected[-1, -1, -1, -1])
+
+  # 2. Chained filter-filter-reduce fuses into 1 loop and respects skip_transforms=("filter fusion",)
+  def double_filter_sum(x):
+    y = par.filter(lambda v: v > 0.0, x)
+    return np.sum(par.filter(lambda v: v < 0.75, y))
+
+  xf = np.random.default_rng(21).uniform(-1.0, 1.0, 500)
+  jdf = par.jit(double_filter_sum, backend="c")
+  np.testing.assert_allclose(jdf(xf), xf[(xf > 0.0) & (xf < 0.75)].sum())
+  spec_fused = jdf.specialize(xf)
+  assert spec_fused.ir.count("for ") == 1
+
+  def single_filter_sum(x):
+    return np.sum(x[x > 0.5])
+
+  jsf = par.jit(single_filter_sum, backend="c")
+  with par.options(skip_transforms=("filter fusion",)):
+    np.testing.assert_allclose(jsf(xf), xf[xf > 0.5].sum())
+    assert jsf.specialize(xf).ir.count("for ") >= 2
+
+  # 3. Second derivatives (self-reading ordered map scalar adjoint accumulation)
+  def lse(v):
+    return np.log(np.sum(np.exp(v)))
+
+  def penalty(v):
+    g = par.grad(lse)(v)
+    return np.sum(g * g)
+
+  xv = np.array([0.7, 0.9, 1.1, 1.2, 0.6])
+  g_ssa = par.grad(penalty)(xv)
+  with par.options(skip_transforms=("ssa ir",)):
+    g_leg = par.grad(penalty)(xv)
+  np.testing.assert_allclose(g_ssa, g_leg, rtol=1e-10, atol=1e-10)
+
+  # 4. Stack-allocated Alloc (fixed_list) must not emit parakeet_release(&buf)
+  def fixed_list_sum(n):
+    stk = par.fixed_list(4, np.int64)
+    for k in range(n):
+      stk.append(k + 1)
+    total = 0
+    for k in range(len(stk)):
+      total += stk[k]
+    return total
+
+  assert int(par.jit(fixed_list_sum, backend="c")(4)) == 10

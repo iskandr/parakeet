@@ -9,8 +9,8 @@ Parakeet:
 * [Bufferized `Index*` IR](#bufferized-index-ir-parakeetsyntaxir) statements,
   control flow, scalar expressions, and lowered GPU/CPU tiling plans
   (`parakeet.syntax.ir`).
-* [Opt-in 5-op value-level SSA IR](#opt-in-5-op-value-level-ssa-ir-parakeetssair)
-  nodes (`parakeet.ssa.ir`, enabled via `config.ssa_ir = True`).
+* [5-op value-level SSA IR](#opt-in-5-op-value-level-ssa-ir-parakeetssair)
+  nodes (`parakeet.ssa.ir`, always-on in `pipeline.run`).
 
 For conceptual walkthroughs of how these IRs fit together, see
 [Compiler pipeline](internals.md), [Core IR & tiling](primitives.md), and
@@ -182,7 +182,7 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ---
 
-## Opt-in 5-op value-level SSA IR (`parakeet.ssa.ir`) {#opt-in-5-op-value-level-ssa-ir-parakeetssair}
+## 5-op value-level SSA IR (`parakeet.ssa.ir`) {#opt-in-5-op-value-level-ssa-ir-parakeetssair}
 
 <span id="parakeet.ssa.ir.SSAFunction"></span>
 

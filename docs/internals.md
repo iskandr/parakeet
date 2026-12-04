@@ -18,7 +18,7 @@ late vendor-library matching.
 
 <figure markdown="span">
   ![Parakeet compiler visual abstract: shipping pipeline from Python array syntax through direct staged elaboration, algebraic normalization and fusion, explicit tiling/out-of-core chunking/bufferization, to C/OpenMP, Metal, CUDA/PTX, and late vendor BLAS, plus the Wave 6 SSA target order](assets/diag-compiler-overview.svg)
-  <figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
+  <figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the always-on 5-op SSA bridge (skippable via <code>skip_transforms=("ssa ir",)</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -85,7 +85,7 @@ into a single sub-function invoked via
 sub-function is optimized and lowered once, making compile time and IR size
 **$O(1)$ in model depth `L`**.
 
-## 4. Opt-in 5-op value-level SSA bridge (`parakeet/ssa/`) {#3-ssa-core-and-ad}
+## 4. 5-op value-level SSA bridge (`parakeet/ssa/`) {#3-ssa-core-and-ad}
 
 `parakeet/ssa/` ships the **5-op value-level SSA core**
 ([`Map`](ir-reference.md#parakeet.ssa.ir.Map),
@@ -96,11 +96,13 @@ sub-function is optimized and lowered once, making compile time and IR size
 (`verify_ssa`), SSA algebraic simplifier (`ssa_algebraic_simplify`), and
 alias-safe bufferizer (`bufferize_ssa_to_ir`).
 
-* **Current shipping behavior (`config.ssa_ir`, default `False`):** When opted
-  in via `par.options(ssa_ir=True)`, `pipeline.run` lifts the elaborated
-  `Index*` function via `lift_ir_to_ssa`, verifies and simplifies the SSA graph,
-  and **bufferizes back to `Index*` IR (`bufferize_ssa_to_ir`) before** running
-  the existing `Index*` middle-end passes and `schedule_ops`.
+* **Current shipping behavior (always-on):** `pipeline.run` unconditionally
+  lifts every elaborated `Index*` function via `lift_ir_to_ssa`, verifies and
+  simplifies the SSA graph, and **bufferizes back to `Index*` IR
+  (`bufferize_ssa_to_ir`) before** running the existing `Index*` middle-end
+  passes and `schedule_ops` (pass bisection via
+  `par.options(skip_transforms=("ssa ir",))` remains supported like every other
+  pipeline stage).
 
 !!! note "In-progress Wave 6 target architecture (`#253` / `#133` — not yet default on `master`)"
     Ongoing Wave 6 work moves the compiler onto a single value-level SSA pass
