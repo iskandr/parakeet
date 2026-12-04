@@ -178,7 +178,7 @@ class Stmt:
 # ---- The 5 Core Value-Level SSA Ops ---------------------------------------
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Map(Stmt):
   """Op 1: 0-dependence N-D grid reading tensors purely via :class:`TensorGet`."""
 
@@ -199,7 +199,7 @@ class Map(Stmt):
     self.yields = tuple(self.yields)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Reduce(Stmt):
   """Op 2: N-D collapse parameterized by :class:`~parakeet.syntax.ir.Fold` + :class:`~parakeet.syntax.ir.Carry`."""
 
@@ -221,7 +221,7 @@ class Reduce(Stmt):
     self.results = tuple(self.results)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class RecurInitRegion:
   """Explicit boundary initialization region for one causal offset of :class:`Recur`."""
 
@@ -232,7 +232,7 @@ class RecurInitRegion:
     self.values = tuple(self.values)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Recur(Stmt):
   """Op 3: Causal N-D recurrence unifying ``IndexScan`` (1D) and ``IndexWavefront`` (N-D).
 
@@ -282,7 +282,7 @@ class Recur(Stmt):
     return len(self.shape) == 1 and self.offsets == ((-1,),)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Expand(Stmt):
   """Op 4: Two-pass lock-free 1-to-K ragged expansion (with 0/1 filter specialization)."""
 
@@ -317,7 +317,7 @@ class Expand(Stmt):
 VALID_SCATTER_OPS = frozenset({"add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "assign"})
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class ScatterUpdate:
   """One destination update inside :class:`Scatter`."""
 
@@ -326,7 +326,7 @@ class ScatterUpdate:
   fold: ir.Fold | None = None
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Scatter(Stmt):
   """Op 5: Indexed accumulation producing a new SSA tensor version.
 
@@ -375,7 +375,7 @@ CORE_SSA_OPS = (Map, Reduce, Recur, Expand, Scatter)
 # ---- Explicit SSA Value / View / Functional Mutation / Bridge Ops ---------
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class SliceView(Stmt):
   """Strided sub-tensor view tracking explicit ``view_of`` lineage."""
 
@@ -394,7 +394,7 @@ class SliceView(Stmt):
       self.view_of = self.base
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class SetItem(Stmt):
   """Functional SSA single-element update ``result = base[coords := value]``."""
 
@@ -407,7 +407,7 @@ class SetItem(Stmt):
     self.coords = _as_dim_tuple(self.coords)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class SetSlice(Stmt):
   """Functional SSA slice update ``result = base[starts:stops:steps := value]``."""
 
@@ -424,7 +424,7 @@ class SetSlice(Stmt):
     self.steps = _as_dim_tuple(self.steps)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class LiteralTensor(Stmt):
   """Create a fresh SSA tensor (uninitialized, zeroed, or filled with a constant)."""
 
@@ -435,7 +435,7 @@ class LiteralTensor(Stmt):
   backing_buf: ir.Var | None = None
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Const(Stmt):
   """Define a scalar SSA value from a pure scalar expression."""
 
@@ -444,7 +444,7 @@ class Const(Stmt):
   ir_var: ir.Var | None = None
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class BridgeFromBuf(Stmt):
   """Import a concrete ``ir.Var`` buffer into a typed value-level SSA tensor."""
 
@@ -455,7 +455,7 @@ class BridgeFromBuf(Stmt):
   writable: bool = False
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class BridgeToBuf(Stmt):
   """Export a value-level SSA tensor back into a concrete ``ir.Var`` buffer."""
 
@@ -469,7 +469,7 @@ class BridgeToBuf(Stmt):
 # ---- Explicit Control Flow & Interop Ops ----------------------------------
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Phi:
   """SSA merge node at the exit of an :class:`If`."""
 
@@ -478,7 +478,7 @@ class Phi:
   else_val: Val | ir.Expr
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class If(Stmt):
   cond: ir.Expr
   then: list[Stmt]
@@ -489,7 +489,7 @@ class If(Stmt):
     self.phis = tuple(self.phis)
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class ForRange(Stmt):
   var: ir.Var
   start: ir.Expr
@@ -501,20 +501,20 @@ class ForRange(Stmt):
   scope: ir.Scope | None = None
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class While(Stmt):
   body: list[Stmt]
   scope: ir.Scope | None = None
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Check(Stmt):
   cond: ir.Expr
   err: ir.ErrorInfo
   args: tuple[ir.Expr, ...] = ()
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class CallSub(Stmt):
   sub_idx: int
   args: tuple[ir.Expr, ...]
@@ -523,7 +523,7 @@ class CallSub(Stmt):
   ir_outs: tuple[ir.Var, ...] = ()
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class LegacyStmt(Stmt):
   """Opaque fallback wrapper for legacy ``ir.Stmt`` nodes not lifted into 5-op SSA."""
 
@@ -566,7 +566,27 @@ class Function:
 # ---------------------------------------------------------------------------
 
 
+_IR_CONST = ir.Const
+_IR_VAR = ir.Var
+_IR_NULL = ir.Null
+_IR_PRIM = ir.Prim
+_IR_CAST = ir.Cast
+_IR_LOAD = ir.Load
+_IR_RTCALL = ir.RtCall
+
+
 def ssa_expr_children(e: ir.Expr) -> tuple[ir.Expr, ...]:
+  t = type(e)
+  if t is _IR_PRIM or t is _IR_RTCALL:
+    return e.args  # type: ignore[union-attr]
+  if t is _IR_CONST or t is _IR_VAR or t is Val or t is _IR_NULL:
+    return ()
+  if t is TensorGet:
+    return (e.tensor, *e.coords)  # type: ignore[union-attr]
+  if t is _IR_CAST:
+    return (e.arg,)  # type: ignore[union-attr]
+  if t is _IR_LOAD:
+    return (e.buf, e.index)  # type: ignore[union-attr]
   if isinstance(e, TensorGet):
     return (e.tensor, *e.coords)
   if isinstance(e, Val):
@@ -575,11 +595,34 @@ def ssa_expr_children(e: ir.Expr) -> tuple[ir.Expr, ...]:
 
 
 def walk_ssa_expr(e: ir.Expr) -> Iterator[ir.Expr]:
+  t = type(e)
+  if t is _IR_CONST or t is _IR_VAR or t is Val or t is _IR_NULL:
+    yield e
+    return
   stack = [e]
+  pop = stack.pop
+  append = stack.append
+  extend = stack.extend
   while stack:
-    cur = stack.pop()
+    cur = pop()
     yield cur
-    stack.extend(ssa_expr_children(cur))
+    t = type(cur)
+    if t is _IR_PRIM or t is _IR_RTCALL:
+      extend(cur.args)  # type: ignore[union-attr]
+    elif t is TensorGet:
+      append(cur.tensor)  # type: ignore[union-attr]
+      extend(cur.coords)  # type: ignore[union-attr]
+    elif t is _IR_LOAD:
+      append(cur.buf)  # type: ignore[union-attr]
+      append(cur.index)  # type: ignore[union-attr]
+    elif t is _IR_CAST:
+      append(cur.arg)  # type: ignore[union-attr]
+    elif t is _IR_CONST or t is _IR_VAR or t is Val or t is _IR_NULL:
+      continue
+    else:
+      ch = ssa_expr_children(cur)
+      if ch:
+        extend(ch)
 
 
 def subst_ssa_expr(
@@ -620,7 +663,31 @@ def subst_ssa_expr(
 
 
 def ssa_sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
-  if isinstance(s, Map):
+  t = type(s)
+  if (
+    t is Const
+    or t is BridgeFromBuf
+    or t is BridgeToBuf
+    or t is LiteralTensor
+    or t is SliceView
+    or t is SetItem
+    or t is SetSlice
+    or t is Check
+    or t is CallSub
+    or t is LegacyStmt
+  ):
+    return ()
+  if t is Map or t is Scatter or t is ForRange or t is While:
+    return (s.body,)  # type: ignore[union-attr]
+  if t is Reduce:
+    return (s.pre, s.body)  # type: ignore[union-attr]
+  if t is If:
+    return (s.then, s.orelse)  # type: ignore[union-attr]
+  if t is Expand:
+    return (s.count_body, s.emit_body)  # type: ignore[union-attr]
+  if t is Recur:
+    return (*(r.body for r in s.init_regions), s.step_body, s.scan_emit)  # type: ignore[union-attr]
+  if isinstance(s, (Map, Scatter, ForRange, While)):
     return (s.body,)
   if isinstance(s, Reduce):
     return (s.pre, s.body)
@@ -628,20 +695,58 @@ def ssa_sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
     return (*(r.body for r in s.init_regions), s.step_body, s.scan_emit)
   if isinstance(s, Expand):
     return (s.count_body, s.emit_body)
-  if isinstance(s, Scatter):
-    return (s.body,)
   if isinstance(s, If):
     return (s.then, s.orelse)
-  if isinstance(s, (ForRange, While)):
-    return (s.body,)
   return ()
 
 
 def walk_ssa_stmts(block: list[Stmt]) -> Iterator[Stmt]:
   for s in block:
     yield s
-    for b in ssa_sub_blocks(s):
-      yield from walk_ssa_stmts(b)
+    t = type(s)
+    if (
+      t is Const
+      or t is BridgeFromBuf
+      or t is BridgeToBuf
+      or t is LiteralTensor
+      or t is SliceView
+      or t is SetItem
+      or t is SetSlice
+      or t is Check
+      or t is CallSub
+      or t is LegacyStmt
+    ):
+      continue
+    if t is Map or t is Scatter or t is ForRange or t is While:
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.body)  # type: ignore[union-attr]
+    elif t is Reduce:
+      if s.pre:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.pre)  # type: ignore[union-attr]
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.body)  # type: ignore[union-attr]
+    elif t is If:
+      if s.then:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.then)  # type: ignore[union-attr]
+      if s.orelse:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.orelse)  # type: ignore[union-attr]
+    elif t is Expand:
+      if s.count_body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.count_body)  # type: ignore[union-attr]
+      if s.emit_body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.emit_body)  # type: ignore[union-attr]
+    elif t is Recur:
+      for r in s.init_regions:  # type: ignore[union-attr]
+        if r.body:
+          yield from walk_ssa_stmts(r.body)
+      if s.step_body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.step_body)  # type: ignore[union-attr]
+      if s.scan_emit:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.scan_emit)  # type: ignore[union-attr]
+    else:
+      for b in ssa_sub_blocks(s):
+        if b:
+          yield from walk_ssa_stmts(b)
 
 
 def ssa_stmt_defs(s: Stmt) -> tuple[Val, ...]:

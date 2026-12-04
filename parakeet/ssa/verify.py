@@ -50,6 +50,50 @@ def _is_strictly_lex_negative(delta: tuple[int, ...]) -> bool:
   return False
 
 
+class _ScopedSet:
+  """Mutable visibility set with O(|added|) scoped rollback (avoids O(N^2) set copies)."""
+
+  __slots__ = ("_items", "_trail")
+
+  def __init__(self) -> None:
+    self._items: set[int] = set()
+    self._trail: list[int] = []
+
+  def __contains__(self, uid: int) -> bool:
+    return uid in self._items
+
+  def add(self, uid: int) -> None:
+    if uid not in self._items:
+      self._items.add(uid)
+      self._trail.append(uid)
+
+  def update(self, uids) -> None:
+    items = self._items
+    trail = self._trail
+    for uid in uids:
+      if uid not in items:
+        items.add(uid)
+        trail.append(uid)
+
+  def mark(self) -> int:
+    return len(self._trail)
+
+  def pop_to(self, m: int) -> None:
+    items = self._items
+    trail = self._trail
+    while len(trail) > m:
+      items.discard(trail.pop())
+
+  def pop_returning(self, m: int) -> list[int]:
+    items = self._items
+    trail = self._trail
+    popped = trail[m:]
+    del trail[m:]
+    for uid in popped:
+      items.discard(uid)
+    return popped
+
+
 def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) -> ssa.Function:
   """Verify all structural, SSA, typing, causality, and lineage invariants of ``fn``.
 
@@ -61,13 +105,18 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
   the first violation found.
   """
   all_defined_ssa: set[int] = set()
-  visible_ssa: set[int] = set()
-  visible_vars: set[int] = set()
+  visible_ssa = _ScopedSet()
+  visible_vars = _ScopedSet()
   # Map SliceView result uid -> set of valid ancestor ssa.Val uids (including itself)
   view_ancestors: dict[int, set[int]] = {}
+  val_t = ssa.Val
+  tget_t = TensorGet
+  var_t = ir.Var
+  load_t = ir.Load
+  const_t = ir.Const
 
-  def define_ssa(v: ssa.Val, vis: set[int], context: str) -> None:
-    if not isinstance(v, ssa.Val):
+  def define_ssa(v: ssa.Val, vis: _ScopedSet, context: str) -> None:
+    if not isinstance(v, val_t):
       _fail(fn, phase, f"expected ssa.Val in {context}, got {type(v).__name__}")
     if v.uid in all_defined_ssa:
       _fail(fn, phase, f"duplicate SSA definition of {v!r} in {context}")
@@ -78,13 +127,13 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
 
   # Register parameters
   for p in fn.params:
-    if isinstance(p, ssa.Val):
+    if isinstance(p, val_t):
       define_ssa(p, visible_ssa, "function parameter")
       if isinstance(p.ty, TensorType):
         for d in p.ty.shape:
           for node in walk_ssa_expr(d):
-            if isinstance(node, ir.Var):
-              visible_vars.add(node.uid)
+            if type(node) is var_t:
+              visible_vars.add(node.uid)  # type: ignore[union-attr]
     elif isinstance(p, ir.ArrayParam):
       visible_vars.add(p.buf.uid)
       visible_vars.add(p.offset.uid)
@@ -93,7 +142,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       if p.strides is not None:
         for st in p.strides:
           visible_vars.add(st.uid)
-    elif isinstance(p, ir.Var):
+    elif isinstance(p, var_t):
       visible_vars.add(p.uid)
     else:
       _fail(fn, phase, f"unsupported parameter type {type(p).__name__}")
@@ -107,41 +156,57 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       if p.strides is not None:
         for st in p.strides:
           visible_vars.add(st.uid)
-    elif isinstance(p, ir.Var):
+    elif isinstance(p, var_t):
       visible_vars.add(p.uid)
 
-  def check_expr(e: ir.Expr, vis_ssa: set[int], vis_vars: set[int], context: str) -> None:
+  def check_expr(e: ir.Expr, vis_ssa: _ScopedSet, vis_vars: _ScopedSet, context: str) -> None:
+    et = type(e)
+    if et is const_t:
+      return
+    if et is val_t:
+      if e.uid not in vis_ssa._items:  # type: ignore[union-attr]
+        _fail(fn, phase, f"SSA value {e!r} used before definition in {context}")
+      return
+    if et is var_t:
+      if e.uid not in vis_vars._items:  # type: ignore[union-attr]
+        _fail(fn, phase, f"IR variable {e.name} used before definition in {context}")  # type: ignore[union-attr]
+      return
+    ssa_items = vis_ssa._items
+    var_items = vis_vars._items
     for node in walk_ssa_expr(e):
-      if isinstance(node, ssa.Val):
-        if node.uid not in vis_ssa:
+      nt = type(node)
+      if nt is const_t:
+        continue
+      if nt is val_t:
+        if node.uid not in ssa_items:  # type: ignore[union-attr]
           _fail(fn, phase, f"SSA value {node!r} used before definition in {context}")
-      elif isinstance(node, TensorGet):
-        if not isinstance(node.tensor, ssa.Val):
+      elif nt is var_t:
+        if node.uid not in var_items:  # type: ignore[union-attr]
+          _fail(fn, phase, f"IR variable {node.name} used before definition in {context}")  # type: ignore[union-attr]
+      elif nt is tget_t:
+        if not isinstance(node.tensor, val_t):  # type: ignore[union-attr]
           _fail(fn, phase, f"TensorGet target in {context} is not an ssa.Val")
-        if node.tensor.uid not in vis_ssa:
-          _fail(fn, phase, f"TensorGet target {node.tensor!r} used before definition in {context}")
-        if not isinstance(node.tensor.ty, TensorType):
-          _fail(fn, phase, f"TensorGet target {node.tensor!r} has non-tensor type {node.tensor.ty}")
-        expected_rank = node.tensor.ty.ndim
-        if len(node.coords) != expected_rank:
+        if node.tensor.uid not in ssa_items:  # type: ignore[union-attr]
+          _fail(fn, phase, f"TensorGet target {node.tensor!r} used before definition in {context}")  # type: ignore[union-attr]
+        if not isinstance(node.tensor.ty, TensorType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"TensorGet target {node.tensor!r} has non-tensor type {node.tensor.ty}")  # type: ignore[union-attr]
+        expected_rank = node.tensor.ty.ndim  # type: ignore[union-attr]
+        if len(node.coords) != expected_rank:  # type: ignore[union-attr]
           _fail(
             fn,
             phase,
-            f"TensorGet on {node.tensor!r} has rank mismatch: got {len(node.coords)} coords, expected {expected_rank}",
+            f"TensorGet on {node.tensor!r} has rank mismatch: got {len(node.coords)} coords, expected {expected_rank}",  # type: ignore[union-attr]
           )
-        for c in node.coords:
+        for c in node.coords:  # type: ignore[union-attr]
           if not _is_int(c.type):
-            _fail(fn, phase, f"TensorGet coordinate on {node.tensor!r} has non-integer type {c.type}")
-      elif isinstance(node, ir.Var):
-        if node.uid not in vis_vars:
-          _fail(fn, phase, f"IR variable {node.name} used before definition in {context}")
-      elif isinstance(node, ir.Load):
-        if not isinstance(node.buf.type, BufType):
-          _fail(fn, phase, f"Load from non-buffer {node.buf.name}: {node.buf.type} in {context}")
-        if not _is_int(node.index.type):
-          _fail(fn, phase, f"Load index on {node.buf.name} has non-integer type {node.index.type} in {context}")
+            _fail(fn, phase, f"TensorGet coordinate on {node.tensor!r} has non-integer type {c.type}")  # type: ignore[union-attr]
+      elif nt is load_t:
+        if not isinstance(node.buf.type, BufType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Load from non-buffer {node.buf.name}: {node.buf.type} in {context}")  # type: ignore[union-attr]
+        if not _is_int(node.index.type):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Load index on {node.buf.name} has non-integer type {node.index.type} in {context}")  # type: ignore[union-attr]
 
-  def check_legacy_stmt(s: ir.Stmt, vis_ssa: set[int], vis_vars: set[int]) -> None:
+  def check_legacy_stmt(s: ir.Stmt, vis_ssa: _ScopedSet, vis_vars: _ScopedSet) -> None:
     if isinstance(s, ir.Assign):
       check_expr(s.value, vis_ssa, vis_vars, "legacy Assign")
       vis_vars.add(s.var.uid)
@@ -158,53 +223,76 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         check_expr(a, vis_ssa, vis_vars, "legacy Check arg")
     elif isinstance(s, ir.IndexFilter):
       check_expr(s.n, vis_ssa, vis_vars, "legacy IndexFilter n")
-      body_vars = set(vis_vars) | {s.index.uid}
+      mv = vis_vars.mark()
+      vis_vars.add(s.index.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
-      check_expr(s.keep, vis_ssa, body_vars, "legacy IndexFilter keep")
-      vis_vars.update((s.out.uid, s.count.uid))
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      check_expr(s.keep, vis_ssa, vis_vars, "legacy IndexFilter keep")
+      vis_vars.pop_to(mv)
+      vis_vars.add(s.out.uid)
+      vis_vars.add(s.count.uid)
     elif isinstance(s, ir.IndexExpand):
       check_expr(s.n, vis_ssa, vis_vars, "legacy IndexExpand n")
-      c_vars = set(vis_vars) | {s.index.uid}
+      mv = vis_vars.mark()
+      vis_vars.add(s.index.uid)
       for sub in s.count_body:
-        check_legacy_stmt(sub, vis_ssa, c_vars)
-      check_expr(s.count, vis_ssa, c_vars, "legacy IndexExpand count")
-      e_vars = set(vis_vars) | {s.index.uid, s.emit_index.uid}
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      check_expr(s.count, vis_ssa, vis_vars, "legacy IndexExpand count")
+      vis_vars.pop_to(mv)
+      mv = vis_vars.mark()
+      vis_vars.add(s.index.uid)
+      vis_vars.add(s.emit_index.uid)
       for sub in s.emit_body:
-        check_legacy_stmt(sub, vis_ssa, e_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
       for _, val in s.values:
-        check_expr(val, vis_ssa, e_vars, "legacy IndexExpand value")
-      vis_vars.update((s.offsets.uid, s.total.uid, *(b.uid for b, _ in s.values)))
+        check_expr(val, vis_ssa, vis_vars, "legacy IndexExpand value")
+      vis_vars.pop_to(mv)
+      vis_vars.add(s.offsets.uid)
+      vis_vars.add(s.total.uid)
+      for b, _ in s.values:
+        vis_vars.add(b.uid)
     elif isinstance(s, ir.IndexMap):
       for d in s.shape:
         check_expr(d, vis_ssa, vis_vars, "legacy IndexMap shape")
-      body_vars = set(vis_vars) | {v.uid for v in s.index}
+      mv = vis_vars.mark()
+      for v in s.index:
+        vis_vars.add(v.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      vis_vars.pop_to(mv)
     elif isinstance(s, ir.IndexReduce):
       for d in s.shape:
         check_expr(d, vis_ssa, vis_vars, "legacy IndexReduce shape")
       for f in s.folds:
         if f.init is not None:
           check_expr(f.init, vis_ssa, vis_vars, "legacy IndexReduce init")
-      body_vars = set(vis_vars) | {v.uid for v in s.index}
+      mv = vis_vars.mark()
+      for v in s.index:
+        vis_vars.add(v.uid)
       for sub in s.pre:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
       if s.where is not None:
-        check_expr(s.where, vis_ssa, body_vars, "legacy IndexReduce where")
+        check_expr(s.where, vis_ssa, vis_vars, "legacy IndexReduce where")
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
       for f in s.folds:
-        check_expr(f.value, vis_ssa, body_vars, "legacy IndexReduce value")
-        c_vars = set(body_vars) | {f.a.uid, f.b.uid}
+        check_expr(f.value, vis_ssa, vis_vars, "legacy IndexReduce value")
         for c in f.carries:
-          check_expr(c.value, vis_ssa, body_vars, "legacy IndexReduce carry value")
-          c_vars.update((c.a.uid, c.b.uid))
+          check_expr(c.value, vis_ssa, vis_vars, "legacy IndexReduce carry value")
+        mc = vis_vars.mark()
+        vis_vars.add(f.a.uid)
+        vis_vars.add(f.b.uid)
+        for c in f.carries:
+          vis_vars.add(c.a.uid)
+          vis_vars.add(c.b.uid)
         for sub in f.combine:
-          check_legacy_stmt(sub, vis_ssa, c_vars)
-        check_expr(f.combined, vis_ssa, c_vars, "legacy IndexReduce combined")
+          check_legacy_stmt(sub, vis_ssa, vis_vars)
+        check_expr(f.combined, vis_ssa, vis_vars, "legacy IndexReduce combined")
         for c in f.carries:
-          check_expr(c.combined, vis_ssa, c_vars, "legacy IndexReduce carry combined")
+          check_expr(c.combined, vis_ssa, vis_vars, "legacy IndexReduce carry combined")
+        vis_vars.pop_to(mc)
+      vis_vars.pop_to(mv)
+      for f in s.folds:
         vis_vars.add(f.result.uid)
         for c in f.carries:
           vis_vars.add(c.result.uid)
@@ -213,24 +301,34 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       f = s.fold
       if f.init is not None:
         check_expr(f.init, vis_ssa, vis_vars, "legacy IndexScan init")
-      body_vars = set(vis_vars) | {s.index.uid}
-      for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
-      check_expr(f.value, vis_ssa, body_vars, "legacy IndexScan value")
-      c_vars = set(body_vars) | {f.a.uid, f.b.uid}
       for c in f.carries:
         if c.init is not None:
           check_expr(c.init, vis_ssa, vis_vars, "legacy IndexScan carry init")
-        check_expr(c.value, vis_ssa, body_vars, "legacy IndexScan carry value")
-        c_vars.update((c.a.uid, c.b.uid))
-      for sub in f.combine:
-        check_legacy_stmt(sub, vis_ssa, c_vars)
-      check_expr(f.combined, vis_ssa, c_vars, "legacy IndexScan combined")
+      mv = vis_vars.mark()
+      vis_vars.add(s.index.uid)
+      for sub in s.body:
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      check_expr(f.value, vis_ssa, vis_vars, "legacy IndexScan value")
       for c in f.carries:
-        check_expr(c.combined, vis_ssa, c_vars, "legacy IndexScan carry combined")
-      e_vars = set(body_vars) | {f.result.uid, *(c.result.uid for c in f.carries)}
+        check_expr(c.value, vis_ssa, vis_vars, "legacy IndexScan carry value")
+      mc = vis_vars.mark()
+      vis_vars.add(f.a.uid)
+      vis_vars.add(f.b.uid)
+      for c in f.carries:
+        vis_vars.add(c.a.uid)
+        vis_vars.add(c.b.uid)
+      for sub in f.combine:
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      check_expr(f.combined, vis_ssa, vis_vars, "legacy IndexScan combined")
+      for c in f.carries:
+        check_expr(c.combined, vis_ssa, vis_vars, "legacy IndexScan carry combined")
+      vis_vars.pop_to(mc)
+      vis_vars.add(f.result.uid)
+      for c in f.carries:
+        vis_vars.add(c.result.uid)
       for sub in s.emit:
-        check_legacy_stmt(sub, vis_ssa, e_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      vis_vars.pop_to(mv)
     elif isinstance(s, ir.IndexWavefront):
       for d in s.shape:
         check_expr(d, vis_ssa, vis_vars, "legacy IndexWavefront shape")
@@ -238,14 +336,19 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         check_expr(s.band, vis_ssa, vis_vars, "legacy IndexWavefront band")
       for e in (*s.initial, *(x for g in s.boundaries for x in g)):
         check_expr(e, vis_ssa, vis_vars, "legacy IndexWavefront init")
-      body_vars = set(vis_vars) | {v.uid for v in s.coords}
+      mv = vis_vars.mark()
+      for v in s.coords:
+        vis_vars.add(v.uid)
       for pg in s.predecessors:
-        body_vars.update(v.uid for v in pg)
+        for v in pg:
+          vis_vars.add(v.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
       for nv in s.next_vals:
-        check_expr(nv, vis_ssa, body_vars, "legacy IndexWavefront next_val")
-      vis_vars.update(v.uid for v in s.results)
+        check_expr(nv, vis_ssa, vis_vars, "legacy IndexWavefront next_val")
+      vis_vars.pop_to(mv)
+      for v in s.results:
+        vis_vars.add(v.uid)
       if s.track_max:
         for v in (s.max_val, s.best_i, s.best_j):
           if v is not None:
@@ -254,42 +357,48 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       for d in s.shape:
         check_expr(d, vis_ssa, vis_vars, "legacy IndexScatter shape")
       check_expr(s.dest_size, vis_ssa, vis_vars, "legacy IndexScatter dest_size")
-      body_vars = set(vis_vars) | {v.uid for v in s.index}
+      mv = vis_vars.mark()
+      for v in s.index:
+        vis_vars.add(v.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
-      check_expr(s.target, vis_ssa, body_vars, "legacy IndexScatter target")
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      check_expr(s.target, vis_ssa, vis_vars, "legacy IndexScatter target")
       for u in s.updates:
-        check_expr(u.value, vis_ssa, body_vars, "legacy IndexScatter value")
+        check_expr(u.value, vis_ssa, vis_vars, "legacy IndexScatter value")
       if s.where is not None:
-        check_expr(s.where, vis_ssa, body_vars, "legacy IndexScatter where")
+        check_expr(s.where, vis_ssa, vis_vars, "legacy IndexScatter where")
+      vis_vars.pop_to(mv)
     elif isinstance(s, ir.ForRange):
       for e in (s.start, s.stop, s.step):
         check_expr(e, vis_ssa, vis_vars, "legacy ForRange bound")
-      body_vars = set(vis_vars) | {s.var.uid}
+      had_idx = s.var.uid in vis_vars
+      vis_vars.add(s.var.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
-      vis_vars.update(body_vars - {s.var.uid})
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      if not had_idx:
+        vis_vars._items.discard(s.var.uid)
     elif isinstance(s, ir.While):
-      body_vars = set(vis_vars)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
-      vis_vars.update(body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
     elif isinstance(s, ir.If):
       check_expr(s.cond, vis_ssa, vis_vars, "legacy If cond")
-      t_vars = set(vis_vars)
-      e_vars = set(vis_vars)
+      mv = vis_vars.mark()
       for sub in s.then:
-        check_legacy_stmt(sub, vis_ssa, t_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      then_added = vis_vars.pop_returning(mv)
       for sub in s.orelse:
-        check_legacy_stmt(sub, vis_ssa, e_vars)
-      vis_vars.update(t_vars)
-      vis_vars.update(e_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      vis_vars.update(then_added)
     elif isinstance(s, ir.ParLoop):
       for e in (s.total, s.nchunks):
         check_expr(e, vis_ssa, vis_vars, "legacy ParLoop bound")
-      body_vars = set(vis_vars) | {s.chunk.uid, s.start.uid, s.stop.uid}
+      mv = vis_vars.mark()
+      vis_vars.add(s.chunk.uid)
+      vis_vars.add(s.start.uid)
+      vis_vars.add(s.stop.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      vis_vars.pop_to(mv)
     elif isinstance(s, ir.CallSub):
       for a in s.args:
         check_expr(a, vis_ssa, vis_vars, "legacy CallSub arg")
@@ -298,20 +407,26 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
     elif isinstance(s, ir.IndexTile):
       for d in s.shape:
         check_expr(d, vis_ssa, vis_vars, "legacy IndexTile shape")
-      body_vars = set(vis_vars) | {v.uid for v in (*s.origin, *s.extent)}
+      mv = vis_vars.mark()
+      for v in (*s.origin, *s.extent):
+        vis_vars.add(v.uid)
       for st in s.stages:
-        st_vars = set(body_vars) | {v.uid for v in st.index}
+        ms = vis_vars.mark()
+        for v in st.index:
+          vis_vars.add(v.uid)
         for sub in st.body:
-          check_legacy_stmt(sub, vis_ssa, st_vars)
-        check_expr(st.value, vis_ssa, st_vars, "legacy TileStage value")
-        body_vars.add(st.buf.uid)
+          check_legacy_stmt(sub, vis_ssa, vis_vars)
+        check_expr(st.value, vis_ssa, vis_vars, "legacy TileStage value")
+        vis_vars.pop_to(ms)
+        vis_vars.add(st.buf.uid)
       for sub in s.body:
-        check_legacy_stmt(sub, vis_ssa, body_vars)
+        check_legacy_stmt(sub, vis_ssa, vis_vars)
+      vis_vars.pop_to(mv)
     else:
       for e in ir.stmt_exprs(s):
         check_expr(e, vis_ssa, vis_vars, f"legacy {type(s).__name__}")
 
-  def check_block(block: list[ssa.Stmt], vis_ssa: set[int], vis_vars: set[int]) -> None:
+  def check_block(block: list[ssa.Stmt], vis_ssa: _ScopedSet, vis_vars: _ScopedSet) -> None:
     for s in block:
       if isinstance(s, ssa.Map):
         if len(s.shape) != len(s.indices):
@@ -331,17 +446,21 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           )
         if len(s.yields) != len(s.results):
           _fail(fn, phase, f"ssa.Map yields count ({len(s.yields)}) != results count ({len(s.results)})")
-        body_ssa = set(vis_ssa)
-        body_vars = set(vis_vars) | {v.uid for v in s.indices}
-        check_block(s.body, body_ssa, body_vars)
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        for v in s.indices:
+          vis_vars.add(v.uid)
+        check_block(s.body, vis_ssa, vis_vars)
         for y, r in zip(s.yields, s.results):
-          check_expr(y, body_ssa, body_vars, f"ssa.Map yield for {r!r}")
+          check_expr(y, vis_ssa, vis_vars, f"ssa.Map yield for {r!r}")
           if not isinstance(y.type, ScalarType):
             _fail(fn, phase, f"ssa.Map yield for {r!r} has non-scalar type {y.type}")
           if not isinstance(r.ty, TensorType):
             _fail(fn, phase, f"ssa.Map result {r!r} must have TensorType, got {r.ty}")
           if r.ty.ndim != len(s.shape):
             _fail(fn, phase, f"ssa.Map result {r!r} rank {r.ty.ndim} != map rank {len(s.shape)}")
+        vis_ssa.pop_to(ms)
+        vis_vars.pop_to(mv)
         for r in s.results:
           define_ssa(r, vis_ssa, "ssa.Map result")
 
@@ -370,25 +489,34 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           for c in f.carries:
             if c.init is not None:
               check_expr(c.init, vis_ssa, vis_vars, f"ssa.Reduce carry init for {c.result.name}")
-        body_ssa = set(vis_ssa)
-        body_vars = set(vis_vars) | {v.uid for v in s.indices}
-        check_block(s.pre, body_ssa, body_vars)
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        for v in s.indices:
+          vis_vars.add(v.uid)
+        check_block(s.pre, vis_ssa, vis_vars)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"ssa.Reduce where guard has non-scalar type {s.where.type}")
-          check_expr(s.where, body_ssa, body_vars, "ssa.Reduce where")
-        check_block(s.body, body_ssa, body_vars)
+          check_expr(s.where, vis_ssa, vis_vars, "ssa.Reduce where")
+        check_block(s.body, vis_ssa, vis_vars)
         for f in s.folds:
-          check_expr(f.value, body_ssa, body_vars, f"ssa.Reduce fold value for {f.result.name}")
-          comb_vars = set(body_vars) | {f.a.uid, f.b.uid}
+          check_expr(f.value, vis_ssa, vis_vars, f"ssa.Reduce fold value for {f.result.name}")
           for c in f.carries:
-            check_expr(c.value, body_ssa, body_vars, f"ssa.Reduce carry value for {c.result.name}")
-            comb_vars.update((c.a.uid, c.b.uid))
+            check_expr(c.value, vis_ssa, vis_vars, f"ssa.Reduce carry value for {c.result.name}")
+          mc = vis_vars.mark()
+          vis_vars.add(f.a.uid)
+          vis_vars.add(f.b.uid)
+          for c in f.carries:
+            vis_vars.add(c.a.uid)
+            vis_vars.add(c.b.uid)
           for sub in f.combine:
-            check_legacy_stmt(sub, body_ssa, comb_vars)
-          check_expr(f.combined, body_ssa, comb_vars, f"ssa.Reduce combiner for {f.result.name}")
+            check_legacy_stmt(sub, vis_ssa, vis_vars)
+          check_expr(f.combined, vis_ssa, vis_vars, f"ssa.Reduce combiner for {f.result.name}")
           for c in f.carries:
-            check_expr(c.combined, body_ssa, comb_vars, f"ssa.Reduce carry combiner for {c.result.name}")
+            check_expr(c.combined, vis_ssa, vis_vars, f"ssa.Reduce carry combiner for {c.result.name}")
+          vis_vars.pop_to(mc)
+        vis_ssa.pop_to(ms)
+        vis_vars.pop_to(mv)
         for r in s.results:
           if not r.is_scalar:
             _fail(fn, phase, f"ssa.Reduce result {r!r} must be scalar, got {r.ty}")
@@ -444,11 +572,13 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
                 phase,
                 f"ssa.Recur init_region field count ({len(reg.values)}) != fields count ({k_fields})",
               )
-            reg_ssa = set(vis_ssa)
-            reg_vars = set(vis_vars)
-            check_block(reg.body, reg_ssa, reg_vars)
+            mrs = vis_ssa.mark()
+            mrv = vis_vars.mark()
+            check_block(reg.body, vis_ssa, vis_vars)
             for v_expr in reg.values:
-              check_expr(v_expr, reg_ssa, reg_vars, "ssa.Recur init_region")
+              check_expr(v_expr, vis_ssa, vis_vars, "ssa.Recur init_region")
+            vis_ssa.pop_to(mrs)
+            vis_vars.pop_to(mrv)
         if s.initial:
           if len(s.initial) != k_fields:
             _fail(fn, phase, f"ssa.Recur initial count ({len(s.initial)}) != fields count ({k_fields})")
@@ -470,31 +600,50 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
               _fail(fn, phase, f"ssa.Recur predecessor group has {len(pg)} vars, expected {k_fields}")
         if s.next_vals and len(s.next_vals) != k_fields:
           _fail(fn, phase, f"ssa.Recur next_vals count ({len(s.next_vals)}) != fields count ({k_fields})")
-        step_ssa = set(vis_ssa)
-        step_vars = set(vis_vars) | {v.uid for v in s.indices}
-        for pg in s.predecessors:
-          step_vars.update(v.uid for v in pg)
-        check_block(s.step_body, step_ssa, step_vars)
-        for nv in s.next_vals:
-          check_expr(nv, step_ssa, step_vars, "ssa.Recur next_val")
         if s.scan_fold is not None:
           f = s.scan_fold
           if f.init is not None:
             check_expr(f.init, vis_ssa, vis_vars, "ssa.Recur scan_fold init")
-          check_expr(f.value, step_ssa, step_vars, "ssa.Recur scan_fold value")
-          comb_vars = set(step_vars) | {f.a.uid, f.b.uid}
           for c in f.carries:
             if c.init is not None:
               check_expr(c.init, vis_ssa, vis_vars, "ssa.Recur scan carry init")
-            check_expr(c.value, step_ssa, step_vars, "ssa.Recur scan carry value")
-            comb_vars.update((c.a.uid, c.b.uid))
-          for sub in f.combine:
-            check_legacy_stmt(sub, step_ssa, comb_vars)
-          check_expr(f.combined, step_ssa, comb_vars, "ssa.Recur scan combiner")
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        for v in s.indices:
+          vis_vars.add(v.uid)
+        for pg in s.predecessors:
+          for v in pg:
+            vis_vars.add(v.uid)
+        check_block(s.step_body, vis_ssa, vis_vars)
+        for nv in s.next_vals:
+          check_expr(nv, vis_ssa, vis_vars, "ssa.Recur next_val")
+        if s.scan_fold is not None:
+          f = s.scan_fold
+          check_expr(f.value, vis_ssa, vis_vars, "ssa.Recur scan_fold value")
           for c in f.carries:
-            check_expr(c.combined, step_ssa, comb_vars, "ssa.Recur scan carry combiner")
-          emit_vars = set(step_vars) | {f.result.uid, *(c.result.uid for c in f.carries)}
-          check_block(s.scan_emit, set(step_ssa), emit_vars)
+            check_expr(c.value, vis_ssa, vis_vars, "ssa.Recur scan carry value")
+          mc = vis_vars.mark()
+          vis_vars.add(f.a.uid)
+          vis_vars.add(f.b.uid)
+          for c in f.carries:
+            vis_vars.add(c.a.uid)
+            vis_vars.add(c.b.uid)
+          for sub in f.combine:
+            check_legacy_stmt(sub, vis_ssa, vis_vars)
+          check_expr(f.combined, vis_ssa, vis_vars, "ssa.Recur scan combiner")
+          for c in f.carries:
+            check_expr(c.combined, vis_ssa, vis_vars, "ssa.Recur scan carry combiner")
+          vis_vars.pop_to(mc)
+          me_s = vis_ssa.mark()
+          me_v = vis_vars.mark()
+          vis_vars.add(f.result.uid)
+          for c in f.carries:
+            vis_vars.add(c.result.uid)
+          check_block(s.scan_emit, vis_ssa, vis_vars)
+          vis_ssa.pop_to(me_s)
+          vis_vars.pop_to(me_v)
+        vis_ssa.pop_to(ms)
+        vis_vars.pop_to(mv)
         for r in s.results:
           define_ssa(r, vis_ssa, "ssa.Recur result")
         if s.max_results is not None:
@@ -521,28 +670,36 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for fr in s.flat_results:
           if not isinstance(fr.ty, TensorType) or fr.ty.ndim != 1:
             _fail(fn, phase, f"ssa.Expand flat_result {fr!r} must be 1D TensorType, got {fr.ty}")
-        c_ssa = set(vis_ssa)
-        c_vars = set(vis_vars) | {v.uid for v in s.indices}
-        check_block(s.count_body, c_ssa, c_vars)
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        for v in s.indices:
+          vis_vars.add(v.uid)
+        check_block(s.count_body, vis_ssa, vis_vars)
         if s.is_filter:
           if s.keep_expr is None:
             _fail(fn, phase, "ssa.Expand(is_filter=True) requires keep_expr")
           if not isinstance(s.keep_expr.type, ScalarType):
             _fail(fn, phase, f"ssa.Expand keep_expr has non-scalar type {s.keep_expr.type}")
-          check_expr(s.keep_expr, c_ssa, c_vars, "ssa.Expand keep_expr")
+          check_expr(s.keep_expr, vis_ssa, vis_vars, "ssa.Expand keep_expr")
+          vis_ssa.pop_to(ms)
+          vis_vars.pop_to(mv)
         else:
           if s.count_expr is None:
             _fail(fn, phase, "ssa.Expand requires count_expr")
           if not _is_int(s.count_expr.type):
             _fail(fn, phase, f"ssa.Expand count_expr has non-integer type {s.count_expr.type}")
-          check_expr(s.count_expr, c_ssa, c_vars, "ssa.Expand count_expr")
-          e_ssa = set(vis_ssa)
-          e_vars = set(vis_vars) | {v.uid for v in s.indices}
+          check_expr(s.count_expr, vis_ssa, vis_vars, "ssa.Expand count_expr")
+          vis_ssa.pop_to(ms)
+          vis_vars.pop_to(mv)
+          ms = vis_ssa.mark()
+          mv = vis_vars.mark()
+          for v in s.indices:
+            vis_vars.add(v.uid)
           if s.emit_index is not None:
             if not _is_int(s.emit_index.type):
               _fail(fn, phase, f"ssa.Expand emit_index {s.emit_index.name} has non-integer type {s.emit_index.type}")
-            e_vars.add(s.emit_index.uid)
-          check_block(s.emit_body, e_ssa, e_vars)
+            vis_vars.add(s.emit_index.uid)
+          check_block(s.emit_body, vis_ssa, vis_vars)
           if len(s.emit_exprs) != len(s.flat_results):
             _fail(
               fn,
@@ -550,7 +707,9 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
               f"ssa.Expand emit_exprs count ({len(s.emit_exprs)}) != flat_results count ({len(s.flat_results)})",
             )
           for ee in s.emit_exprs:
-            check_expr(ee, e_ssa, e_vars, "ssa.Expand emit_expr")
+            check_expr(ee, vis_ssa, vis_vars, "ssa.Expand emit_expr")
+          vis_ssa.pop_to(ms)
+          vis_vars.pop_to(mv)
         for fr in s.flat_results:
           define_ssa(fr, vis_ssa, "ssa.Expand flat_result")
         if s.offsets_result is not None:
@@ -600,19 +759,23 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           check_expr(s.dest_size, vis_ssa, vis_vars, "ssa.Scatter dest_size")
         if not s.dests:
           _fail(fn, phase, "ssa.Scatter must specify at least one destination coordinate")
-        body_ssa = set(vis_ssa)
-        body_vars = set(vis_vars) | {v.uid for v in s.indices}
-        check_block(s.body, body_ssa, body_vars)
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        for v in s.indices:
+          vis_vars.add(v.uid)
+        check_block(s.body, vis_ssa, vis_vars)
         for dst_e in s.dests:
           if not _is_int(dst_e.type):
             _fail(fn, phase, f"ssa.Scatter dest has non-integer type {dst_e.type}")
-          check_expr(dst_e, body_ssa, body_vars, "ssa.Scatter dest")
+          check_expr(dst_e, vis_ssa, vis_vars, "ssa.Scatter dest")
         for u in s.updates:
-          check_expr(u.value, body_ssa, body_vars, "ssa.Scatter update value")
+          check_expr(u.value, vis_ssa, vis_vars, "ssa.Scatter update value")
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"ssa.Scatter where guard has non-scalar type {s.where.type}")
-          check_expr(s.where, body_ssa, body_vars, "ssa.Scatter where")
+          check_expr(s.where, vis_ssa, vis_vars, "ssa.Scatter where")
+        vis_ssa.pop_to(ms)
+        vis_vars.pop_to(mv)
         for rt in results:
           if not isinstance(rt.ty, TensorType):
             _fail(fn, phase, f"ssa.Scatter result {rt!r} must have TensorType, got {rt.ty}")
@@ -746,16 +909,20 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         if not isinstance(s.cond.type, ScalarType):
           _fail(fn, phase, f"ssa.If condition has non-scalar type {s.cond.type}")
         check_expr(s.cond, vis_ssa, vis_vars, "ssa.If cond")
-        then_ssa, then_vars = set(vis_ssa), set(vis_vars)
-        else_ssa, else_vars = set(vis_ssa), set(vis_vars)
-        check_block(s.then, then_ssa, then_vars)
-        check_block(s.orelse, else_ssa, else_vars)
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        check_block(s.then, vis_ssa, vis_vars)
         for p in s.phis:
-          check_expr(p.then_val, then_ssa, then_vars, f"ssa.If phi then for {p.result!r}")
-          check_expr(p.else_val, else_ssa, else_vars, f"ssa.If phi else for {p.result!r}")
+          check_expr(p.then_val, vis_ssa, vis_vars, f"ssa.If phi then for {p.result!r}")
+        vis_ssa.pop_to(ms)
+        then_added_vars = vis_vars.pop_returning(mv)
+        check_block(s.orelse, vis_ssa, vis_vars)
+        for p in s.phis:
+          check_expr(p.else_val, vis_ssa, vis_vars, f"ssa.If phi else for {p.result!r}")
+        vis_ssa.pop_to(ms)
+        for p in s.phis:
           define_ssa(p.result, vis_ssa, "ssa.If phi")
-        vis_vars.update(then_vars)
-        vis_vars.update(else_vars)
+        vis_vars.update(then_added_vars)
 
       elif isinstance(s, ssa.ForRange):
         for lbl, expr in (("start", s.start), ("stop", s.stop), ("step", s.step)):
@@ -764,16 +931,18 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           check_expr(expr, vis_ssa, vis_vars, f"ssa.ForRange {lbl}")
         if not _is_int(s.var.type):
           _fail(fn, phase, f"ssa.ForRange index {s.var.name} has non-integer type {s.var.type}")
-        body_ssa = set(vis_ssa)
-        body_vars = set(vis_vars) | {s.var.uid}
-        check_block(s.body, body_ssa, body_vars)
-        vis_vars.update(body_vars - {s.var.uid})
+        ms = vis_ssa.mark()
+        had_idx = s.var.uid in vis_vars
+        vis_vars.add(s.var.uid)
+        check_block(s.body, vis_ssa, vis_vars)
+        vis_ssa.pop_to(ms)
+        if not had_idx:
+          vis_vars._items.discard(s.var.uid)
 
       elif isinstance(s, ssa.While):
-        body_ssa = set(vis_ssa)
-        body_vars = set(vis_vars)
-        check_block(s.body, body_ssa, body_vars)
-        vis_vars.update(body_vars)
+        ms = vis_ssa.mark()
+        check_block(s.body, vis_ssa, vis_vars)
+        vis_ssa.pop_to(ms)
 
       elif isinstance(s, ssa.CallSub):
         if not (0 <= s.sub_idx < len(fn.subfunctions)):

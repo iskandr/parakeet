@@ -125,6 +125,15 @@ class RtCall(Expr):
 
 
 def children(e: Expr) -> tuple[Expr, ...]:
+  t = type(e)
+  if t is Prim or t is RtCall:
+    return e.args  # type: ignore[union-attr]
+  if t is Const or t is Var or t is Null:
+    return ()
+  if t is Load:
+    return (e.buf, e.index)  # type: ignore[union-attr]
+  if t is Cast:
+    return (e.arg,)  # type: ignore[union-attr]
   if isinstance(e, (Prim, RtCall)):
     return e.args
   if isinstance(e, Cast):
@@ -135,15 +144,36 @@ def children(e: Expr) -> tuple[Expr, ...]:
 
 
 def walk_expr(e: Expr) -> Iterator[Expr]:
+  t = type(e)
+  if t is Const or t is Var or t is Null:
+    yield e
+    return
   stack = [e]
+  pop = stack.pop
+  append = stack.append
+  extend = stack.extend
   while stack:
-    cur = stack.pop()
+    cur = pop()
     yield cur
-    stack.extend(children(cur))
+    t = type(cur)
+    if t is Prim or t is RtCall:
+      extend(cur.args)  # type: ignore[union-attr]
+    elif t is Load:
+      append(cur.buf)  # type: ignore[union-attr]
+      append(cur.index)  # type: ignore[union-attr]
+    elif t is Cast:
+      append(cur.arg)  # type: ignore[union-attr]
+    elif t is Const or t is Var or t is Null:
+      continue
+    else:
+      ch = children(cur)
+      if ch:
+        extend(ch)
 
 
 def is_trivial(e: Expr) -> bool:
-  return isinstance(e, (Const, Var))
+  t = type(e)
+  return t is Const or t is Var or isinstance(e, (Const, Var))
 
 
 def same(a: Expr, b: Expr) -> bool:
@@ -805,6 +835,45 @@ class Function:
 
 
 def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
+  t = type(s)
+  if (
+    t is Assign
+    or t is Store
+    or t is Alloc
+    or t is Check
+    or t is ReleaseScope
+    or t is Comment
+    or t is Incref
+    or t is Release
+    or t is CallSub
+    or t is Break
+    or t is Continue
+  ):
+    return ()
+  if (
+    t is IndexMap
+    or t is ForRange
+    or t is ParLoop
+    or t is While
+    or t is IndexFilter
+    or t is IndexScatter
+    or t is IndexWavefront
+  ):
+    return (s.body,)  # type: ignore[union-attr]
+  if t is If:
+    return (s.then, s.orelse)  # type: ignore[union-attr]
+  if t is IndexReduce:
+    return (s.pre, s.body, *[f.combine for f in s.folds])  # type: ignore[union-attr]
+  if t is IndexTile:
+    blks = [st.body for st in s.stages]  # type: ignore[union-attr]
+    if s.monoidal_tile is not None:  # type: ignore[union-attr]
+      blks.extend(st.body for st in s.monoidal_tile.stages.values())  # type: ignore[union-attr]
+    blks.append(s.body)  # type: ignore[union-attr]
+    return tuple(blks)
+  if t is IndexScan:
+    return (s.body, s.fold.combine, s.emit)  # type: ignore[union-attr]
+  if t is IndexExpand:
+    return (s.count_body, s.emit_body)  # type: ignore[union-attr]
   if isinstance(s, If):
     return (s.then, s.orelse)
   if isinstance(s, (ForRange, While, ParLoop, IndexMap, IndexFilter, IndexScatter, IndexWavefront)):
@@ -826,6 +895,42 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
 
 def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
   """Expressions *read* directly by ``s`` (not by nested blocks)."""
+  t = type(s)
+  if t is Assign:
+    return (s.value,)  # type: ignore[union-attr]
+  if t is Store:
+    return (s.buf, s.index, s.value)  # type: ignore[union-attr]
+  if t is Alloc:
+    return (s.count,)  # type: ignore[union-attr]
+  if t is IndexMap:
+    return s.shape  # type: ignore[union-attr]
+  if t is Check:
+    return (s.cond, *s.args)  # type: ignore[union-attr]
+  if t is ReleaseScope or t is Comment or t is Release or t is Break or t is Continue or t is While:
+    return ()
+  if t is If:
+    return (s.cond,)  # type: ignore[union-attr]
+  if t is ForRange:
+    return (s.start, s.stop, s.step)  # type: ignore[union-attr]
+  if t is IndexReduce:
+    out: list[Expr] = list(s.shape)  # type: ignore[union-attr]
+    if s.where is not None:  # type: ignore[union-attr]
+      out.append(s.where)  # type: ignore[union-attr]
+    for f in s.folds:  # type: ignore[union-attr]
+      out.append(f.value)
+      out.append(f.combined)
+      if f.init is not None:
+        out.append(f.init)
+      for c in f.carries:
+        out.append(c.value)
+        out.append(c.combined)
+    return tuple(out)
+  if t is CallSub:
+    return s.args  # type: ignore[union-attr]
+  if t is ParLoop:
+    return (s.total, s.nchunks)  # type: ignore[union-attr]
+  if t is Incref:
+    return (s.buf,)  # type: ignore[union-attr]
   if isinstance(s, Assign):
     return (s.value,)
   if isinstance(s, Store):
@@ -855,7 +960,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
       *(() if s.where is None else (s.where,)),
     )
   if isinstance(s, IndexTile):
-    out: list[Expr] = list(s.shape) + [d for d in s.tile_shape if d is not None]
+    out = list(s.shape) + [d for d in s.tile_shape if d is not None]
     for st in s.stages:
       out.extend(st.shape)
       out.append(st.value)
@@ -986,8 +1091,71 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
 def walk_stmts(block: list[Stmt]) -> Iterator[Stmt]:
   for s in block:
     yield s
-    for b in sub_blocks(s):
-      yield from walk_stmts(b)
+    t = type(s)
+    if (
+      t is Assign
+      or t is Store
+      or t is Alloc
+      or t is Check
+      or t is ReleaseScope
+      or t is Comment
+      or t is Incref
+      or t is Release
+      or t is CallSub
+      or t is Break
+      or t is Continue
+    ):
+      continue
+    if (
+      t is IndexMap
+      or t is ForRange
+      or t is ParLoop
+      or t is While
+      or t is IndexFilter
+      or t is IndexScatter
+      or t is IndexWavefront
+    ):
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.body)  # type: ignore[union-attr]
+    elif t is If:
+      if s.then:  # type: ignore[union-attr]
+        yield from walk_stmts(s.then)  # type: ignore[union-attr]
+      if s.orelse:  # type: ignore[union-attr]
+        yield from walk_stmts(s.orelse)  # type: ignore[union-attr]
+    elif t is IndexReduce:
+      if s.pre:  # type: ignore[union-attr]
+        yield from walk_stmts(s.pre)  # type: ignore[union-attr]
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.body)  # type: ignore[union-attr]
+      for f in s.folds:  # type: ignore[union-attr]
+        if f.combine:
+          yield from walk_stmts(f.combine)
+    elif t is IndexTile:
+      for st in s.stages:  # type: ignore[union-attr]
+        if st.body:
+          yield from walk_stmts(st.body)
+      if s.monoidal_tile is not None:  # type: ignore[union-attr]
+        for st in s.monoidal_tile.stages.values():  # type: ignore[union-attr]
+          if st.body:
+            yield from walk_stmts(st.body)
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.body)  # type: ignore[union-attr]
+    elif t is IndexScan:
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.body)  # type: ignore[union-attr]
+      if s.fold.combine:  # type: ignore[union-attr]
+        yield from walk_stmts(s.fold.combine)  # type: ignore[union-attr]
+      if s.emit:  # type: ignore[union-attr]
+        yield from walk_stmts(s.emit)  # type: ignore[union-attr]
+    elif t is IndexExpand:
+      if s.count_body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.count_body)  # type: ignore[union-attr]
+      if s.emit_body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.emit_body)  # type: ignore[union-attr]
+    else:
+      for b in sub_blocks(s):
+        if b:
+          yield from walk_stmts(b)
 
 
 # --------------------------------------------------------------------------

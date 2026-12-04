@@ -564,6 +564,7 @@ class AnalysisContext:
     self._dirty_graph_nodes: set[str] = set()
     self._dirty_top_stmt_ids: set[int] = set()
     self._graph_adj: dict[str, set[str]] = {}
+    self.mutation_epoch: int = 0
     self.algebraic_laws: dict[object, tuple[CoupledGroupLaw, ...]] = {} if algebraic_laws is None else algebraic_laws
     self.stats: dict[str, int] = {
       "def_use_builds": 0,
@@ -873,6 +874,7 @@ class AnalysisContext:
       for incremental per-component re-lifting.
     * Always preserves ``algebraic_laws``.
     """
+    self.mutation_epoch += 1
     if self._def_use is not None:
       self._def_use.reindex_subtree(stmt)
       self.stats["def_use_incremental_updates"] += 1
@@ -900,6 +902,7 @@ class AnalysisContext:
     retained whenever none of the touched statements carry integer facts or
     bounds. Always preserves the structural ``algebraic_laws`` cache.
     """
+    self.mutation_epoch += 1
     removed_list = list(removed)
     added_list = list(added)
     modified_list = list(modified)
@@ -945,6 +948,7 @@ class AnalysisContext:
       ``buffer_info`` and marks ``algebraic_graph`` full-dirty.
     * Always preserves ``algebraic_laws``.
     """
+    self.mutation_epoch += 1
     self._index_facts = None
     if stmt is None:
       self._def_use = None
@@ -966,6 +970,7 @@ class AnalysisContext:
     Invalidates ``buffer_info`` and ``def_use`` (and marks ``algebraic_graph``
     dirty) while keeping ``algebraic_laws``.
     """
+    self.mutation_epoch += 1
     self._buffer_info = None
     self._buffer_stmt_readers = None
     self._buffer_stmt_store_buf = None
@@ -974,6 +979,7 @@ class AnalysisContext:
 
   def invalidate_all(self) -> None:
     """Clear all function-scoped caches while preserving ``algebraic_laws``."""
+    self.mutation_epoch += 1
     self._def_use = None
     self._index_facts = None
     self._buffer_info = None

@@ -163,6 +163,11 @@ PASSES: list[tuple[str, object]] = [
   ("tiling", tiling.tiling),
 ]
 
+# Built-in passes that reliably notify ``AnalysisContext`` on every IR mutation.
+# Any custom or monkeypatched pass outside this set is conservatively assumed to
+# have mutated the IR so ``verify()`` is never skipped for it.
+_CTX_TRACKED_PASSES = frozenset(apply for _, apply in PASSES)
+
 _ACCEPTS_CTX_CACHE: dict[object, bool] = {}
 
 
@@ -211,6 +216,28 @@ def run(fn: ir.Function, options, trace=None) -> None:
           ctx.stats["law_cache_hits"] += sub_stats.get("law_cache_hits", 0)
           ctx.stats["law_cache_misses"] += sub_stats.get("law_cache_misses", 0)
           ctx.stats["verifications"] += sub_stats.get("verifications", 0)
+
+    def _run_pass(name: str, apply: object) -> None:
+      nonlocal feats
+      epoch_before = ctx.mutation_epoch
+      body_ids_before = tuple(id(s) for s in fn.body)
+      if _accepts_ctx(apply):
+        apply(fn, options, ctx=ctx)  # type: ignore[operator]
+      else:
+        apply(fn, options)  # type: ignore[operator]
+        ctx.invalidate_all()
+      mutated = (
+        ctx.mutation_epoch != epoch_before
+        or apply not in _CTX_TRACKED_PASSES
+        or tuple(id(s) for s in fn.body) != body_ids_before
+      )
+      if mutated and name in _REFRESH_AFTER:
+        feats = IRFeatures.scan(fn)
+      if verify_analysis:
+        ctx.verify_against_fresh(fn, after_pass=name)
+      if check and (mutated or verify_analysis):
+        verify(fn, f"after {name}", verify_subs=False)
+
     feats = IRFeatures.scan(fn)
     post_ssa_passes = PASSES
     if PASSES and PASSES[0][0] == "loop lift":
@@ -218,17 +245,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       post_ssa_passes = PASSES[1:]
       if name not in off:
         if _pass_needed(name, feats, options):
-          if _accepts_ctx(apply):
-            apply(fn, options, ctx=ctx)  # type: ignore[operator]
-          else:
-            apply(fn, options)  # type: ignore[operator]
-            ctx.invalidate_all()
-          if name in _REFRESH_AFTER:
-            feats = IRFeatures.scan(fn)
-          if verify_analysis:
-            ctx.verify_against_fresh(fn, after_pass=name)
-          if check:
-            verify(fn, f"after {name}")
+          _run_pass(name, apply)
         if trace is not None:
           trace(name, fn)
     if "ssa ir" not in off:
@@ -238,7 +255,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       if check:
         verify_ssa(ssa_fn, "after lift_ir_to_ssa")
       ssa_algebraic_simplify(ssa_fn, fuse_filters="filter fusion" not in off)
-      if check:
+      if check and getattr(ssa_fn, "_simplify_changed", True):
         verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
       buf_fn = bufferize_ssa_to_ir(ssa_fn)
       fn.params = buf_fn.params
@@ -252,23 +269,13 @@ def run(fn: ir.Function, options, trace=None) -> None:
       if verify_analysis:
         ctx.verify_against_fresh(fn, after_pass="ssa ir")
       if check:
-        verify(fn, "after ssa bufferize")
+        verify(fn, "after ssa bufferize", verify_subs=False)
       if trace is not None:
         trace("ssa ir", fn)
     for name, apply in post_ssa_passes:
       if name not in off:
         if _pass_needed(name, feats, options):
-          if _accepts_ctx(apply):
-            apply(fn, options, ctx=ctx)  # type: ignore[operator]
-          else:
-            apply(fn, options)  # type: ignore[operator]
-            ctx.invalidate_all()
-          if name in _REFRESH_AFTER:
-            feats = IRFeatures.scan(fn)
-          if verify_analysis:
-            ctx.verify_against_fresh(fn, after_pass=name)
-          if check:
-            verify(fn, f"after {name}")
+          _run_pass(name, apply)
         if trace is not None:
           trace(name, fn)
   schedule.schedule_ops(fn, options)
