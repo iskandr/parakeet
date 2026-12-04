@@ -18,7 +18,7 @@ _REF_LINK_RE = re.compile(r"\]\((?:\.\./)?(api\.md|ir-reference\.md)#([^)\s]+)\)
 
 
 def _documented_anchors(md_path: pathlib.Path) -> set[str]:
-  text = md_path.read_text()
+  text = md_path.read_text(encoding="utf-8")
   anchors: set[str] = set(_EXPLICIT_ANCHOR_RE.findall(text))
   lines = text.splitlines()
   for i, line in enumerate(lines):
@@ -109,7 +109,7 @@ def test_all_api_and_ir_crosslinks_resolve():
   table = {"api.md": api_anchors, "ir-reference.md": ir_anchors}
   broken: list[tuple[str, str, str]] = []
   for md in sorted(DOCS.rglob("*.md")):
-    text = md.read_text()
+    text = md.read_text(encoding="utf-8")
     for target_file, frag in _REF_LINK_RE.findall(text):
       if frag not in table[target_file]:
         broken.append((str(md.relative_to(DOCS)), target_file, frag))
