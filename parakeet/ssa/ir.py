@@ -557,6 +557,8 @@ class Function:
   val_to_ir_var: dict[int, ir.Var] = field(default_factory=dict)
   # Set of ir.Var.uid for buffers that were mutated or allocated in legacy statements
   legacy_bufs: set[int] = field(default_factory=set)
+  # Buffers owned by the original ir.Function.scope (for lossless CallSub/If ownership transfer)
+  orig_owned_bufs: frozenset[int] = field(default_factory=frozenset)
 
 
 # ---------------------------------------------------------------------------

@@ -411,6 +411,9 @@ class _Bufferizer:
         s.ordered,
         s.parallel,
         s.loc,
+        warp_reduce=s.warp_reduce,
+        schedule=s.schedule,
+        column_reduce=s.column_reduce,
       )
     if isinstance(s, ir.IndexReduce):
       return ir.IndexReduce(
@@ -424,6 +427,7 @@ class _Bufferizer:
         s.loc,
         [self._lower_legacy_stmt(t) for t in s.pre],
         None if s.where is None else lx(s.where),
+        schedule=s.schedule,
       )
     if isinstance(s, ir.IndexScatter):
       return ir.IndexScatter(
@@ -437,6 +441,7 @@ class _Bufferizer:
         s.parallel,
         s.loc,
         None if s.where is None else lx(s.where),
+        schedule=s.schedule,
       )
     if isinstance(s, ir.IndexScan):
       return ir.IndexScan(
@@ -448,6 +453,7 @@ class _Bufferizer:
         s.scope,
         s.parallel,
         s.loc,
+        schedule=s.schedule,
       )
     if isinstance(s, ir.IndexFilter):
       return ir.IndexFilter(
@@ -460,6 +466,7 @@ class _Bufferizer:
         s.scope,
         s.parallel,
         s.loc,
+        schedule=s.schedule,
       )
     if isinstance(s, ir.IndexExpand):
       return ir.IndexExpand(
@@ -476,6 +483,7 @@ class _Bufferizer:
         s.emit_scope,
         s.parallel,
         s.loc,
+        schedule=s.schedule,
       )
     if isinstance(s, ir.IndexWavefront):
       return ir.IndexWavefront(
@@ -695,7 +703,8 @@ class _Bufferizer:
         else:
           buf = self._alloc_buf_var(s.result)
         out.append(ir.Alloc(buf, _flat_size(shape), zero=s.zero, stack=s.stack))
-        scope.owned.append(buf)
+        if not s.stack:
+          scope.owned.append(buf)
         if s.fill_value is not None:
           fval = _cast_if_needed(self._lower_expr(s.fill_value), s.result.ty.dtype)
           fill_idx = tuple(ir.Var(f"fill_i{k}", Int64) for k in range(len(shape)))
@@ -948,6 +957,8 @@ class _Bufferizer:
           if isinstance(sv.ty, BufType):
             ov = pref if pref is not None else ir.Var(sv.name, sv.ty)
             self.allocated_buf_uids.add(ov.uid)
+            if ov.uid in self.ssa_fn.orig_owned_bufs and ov not in scope.owned:
+              scope.owned.append(ov)
           else:
             ov = self._scalar_var(sv, preferred=pref)
           outs_vars.append(ov)
@@ -955,8 +966,31 @@ class _Bufferizer:
 
       elif isinstance(s, ssa.LegacyStmt):
         ls = self._lower_legacy_stmt(s.stmt)
-        if isinstance(ls, ir.Alloc) and ls.var not in scope.owned:
+        if isinstance(ls, ir.Alloc) and not ls.stack and ls.var not in scope.owned:
           scope.owned.append(ls.var)
+        elif isinstance(ls, ir.If) and self.ssa_fn.orig_owned_bufs:
+          # ir.If has no Scope of its own; preserve ownership of any Alloc/Filter/Expand/CallSub
+          # buffers created directly inside its branches that belonged to the enclosing scope.
+          work: list[ir.Stmt] = [*ls.then, *ls.orelse]
+          while work:
+            st = work.pop()
+            if isinstance(st, ir.If):
+              work.extend(st.then)
+              work.extend(st.orelse)
+            elif isinstance(st, ir.Alloc) and not st.stack:
+              if st.var.uid in self.ssa_fn.orig_owned_bufs and st.var not in scope.owned:
+                scope.owned.append(st.var)
+            elif isinstance(st, ir.IndexFilter):
+              if st.out.uid in self.ssa_fn.orig_owned_bufs and st.out not in scope.owned:
+                scope.owned.append(st.out)
+            elif isinstance(st, ir.IndexExpand):
+              for bv in (st.offsets, *(b for b, _ in st.values)):
+                if bv.uid in self.ssa_fn.orig_owned_bufs and bv not in scope.owned:
+                  scope.owned.append(bv)
+            elif isinstance(st, ir.CallSub):
+              for ov in st.outs:
+                if isinstance(ov.type, BufType) and ov.uid in self.ssa_fn.orig_owned_bufs and ov not in scope.owned:
+                  scope.owned.append(ov)
         out.append(ls)
 
     return out
@@ -1197,14 +1231,9 @@ class _Bufferizer:
         out.append(ir.Assign(sv, ir.Load(cell, ops.ZERO)))
       return
 
-    # Tensor-returning, negative-normal, 1D non-standard, or non-legacy banded ssa.Recur -> hyperplane sweep
+    # Tensor-returning, 1D non-standard, or non-legacy banded ssa.Recur -> hyperplane sweep
     normal = s.normal if s.normal is not None else tuple(1 for _ in shape)
-    if (
-      len(shape) < 2
-      or any(r.is_tensor for r in s.results)
-      or any(w < 0 for w in normal)
-      or (s.band is not None and not s.legacy_edges)
-    ):
+    if len(shape) < 2 or any(r.is_tensor for r in s.results) or (s.band is not None and not s.legacy_edges):
       self._lower_recur_hyperplane(s, shape, scope, out)
       return
 
@@ -1412,6 +1441,12 @@ class _Bufferizer:
         results.append(ir.ArrayResult(b.buf_var, b.offset, b.shape, b.strides, b.buf_var.type.elt))
       else:
         results.append(self._lower_expr(r))
+
+    # Outlined subfunctions transfer ownership of returned raw BufType ir.Vars to
+    # their CallSub caller without Incref; never release them on subfunction exit.
+    returned_raw_buf_uids = {r.uid for r in results if isinstance(r, ir.Var) and isinstance(r.type, BufType)}
+    if returned_raw_buf_uids:
+      self.fn_scope.owned = [v for v in self.fn_scope.owned if v.uid not in returned_raw_buf_uids]
 
     fn = ir.Function(
       name=self.ssa_fn.name,

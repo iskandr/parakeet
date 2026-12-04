@@ -5,10 +5,10 @@ operator IRs:
 
 * The bufferized `Index*` IR (`parakeet.syntax.ir`), emitted by staged
   elaboration and consumed by the default middle-end passes.
-* The 5-operator value-level SSA IR (`parakeet.ssa.ir`), shipped as an opt-in
-  bridge (`config.ssa_ir = True`, default `False`) that lifts, verifies,
-  simplifies, and bufferizes back to `Index*` IR before middle-end passes, and
-  serves as the target pre-bufferization IR (`#253` / `#133`).
+* The 5-operator value-level SSA IR (`parakeet.ssa.ir`), shipped as an
+  always-on stage in `pipeline.run` that lifts, verifies, simplifies, and
+  bufferizes back to `Index*` IR before middle-end passes, and serves as the
+  target pre-bufferization IR (`#253` / `#133`).
 
 Node names link to their class definitions in the
 [IR reference](ir-reference.md). See [Compiler pipeline](internals.md) for the
@@ -78,7 +78,7 @@ plain coordinate indexing during elaboration itself:
 * `x[:, None] - y[None, :]`, `x.T * 2.0`, `par.allpairs(...)`, and independent
   comprehensions all elaborate directly to [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
   (lifted to [`Map`](ir-reference.md#parakeet.ssa.ir.Map) with pure
-  [`TensorGet`](ir-reference.md#parakeet.ssa.ir.TensorGet) reads under `ssa_ir=True`).
+  [`TensorGet`](ir-reference.md#parakeet.ssa.ir.TensorGet) reads in the 5-op SSA stage).
 * `par.ireduce(...)`, `np.sum(...)`, `np.argmin(...)`, `par.fold(...)`, and
   lifted reduction loops all converge directly to [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
   (lifted to [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce)).
@@ -123,11 +123,11 @@ combiners** ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) +
   and mutations as versioned SSA tensors; `bufferize_ssa_to_ir` reuses storage
   in-place when no earlier SSA consumer remains live past the mutation point and
   inserts minimal copy-on-write copies otherwise.
-* **Shipping status vs. Wave 6 target:** On `master`, `config.ssa_ir` defaults
-  to `False`. When enabled (`par.options(ssa_ir=True)`), `pipeline.run` lifts
-  `Index*` IR to SSA, runs `verify_ssa` + `ssa_algebraic_simplify`, and
-  bufferizes back to `Index*` IR **before** running middle-end optimization and
-  [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling. Moving
+* **Shipping status vs. Wave 6 target:** `pipeline.run` always lifts `Index*`
+  IR to 5-op SSA, runs `verify_ssa` + `ssa_algebraic_simplify`, and bufferizes
+  back to `Index*` IR **before** running middle-end optimization and
+  [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling
+  (skippable for pass bisection via `skip_transforms=("ssa ir",)`). Moving
   autodiff and unified [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling directly onto the SSA IR ahead of
   late bufferization is in-progress Wave 6 work (`#253` / `#133`).
 

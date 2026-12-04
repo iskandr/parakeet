@@ -211,13 +211,13 @@ def run(fn: ir.Function, options, trace=None) -> None:
           ctx.stats["law_cache_hits"] += sub_stats.get("law_cache_hits", 0)
           ctx.stats["law_cache_misses"] += sub_stats.get("law_cache_misses", 0)
           ctx.stats["verifications"] += sub_stats.get("verifications", 0)
-    if getattr(options, "ssa_ir", False) and "ssa ir" not in off:
+    if "ssa ir" not in off:
       from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
 
       ssa_fn = lift_ir_to_ssa(fn)
       if check:
         verify_ssa(ssa_fn, "after lift_ir_to_ssa")
-      ssa_algebraic_simplify(ssa_fn)
+      ssa_algebraic_simplify(ssa_fn, fuse_filters="filter fusion" not in off)
       if check:
         verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
       buf_fn = bufferize_ssa_to_ir(ssa_fn)
@@ -225,6 +225,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       fn.body = buf_fn.body
       fn.results = buf_fn.results
       fn.scope = buf_fn.scope
+      fn._ssa_lift_stats = getattr(ssa_fn, "_ssa_lift_stats", None)
       fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
       ctx.invalidate_all()
       if verify_analysis:

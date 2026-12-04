@@ -20,7 +20,7 @@ VRAM streaming (`memory_budget.py`), and algebraic rewrites (see the
 
 ### Operator nodes ([`AlgExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgExpr))
 
-| Node | `Index*` IR / Opt-In 5-Op SSA | Semantics |
+| Node | `Index*` IR / 5-Op SSA | Semantics |
 |---|---|---|
 | [`InputNode`](ir-reference.md#parakeet.transforms.algebraic_graph.InputNode) | External parameter | Scalar or tensor parameter leaf with `Extent` / `SegmentedAxis` axes |
 | [`CoordNode`](ir-reference.md#parakeet.transforms.algebraic_graph.CoordNode) | Index coordinate | First-class coordinate leaf (`arange`, `imap(lambda i: i**2, (N,))`, causal masks) |

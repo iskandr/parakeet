@@ -50,8 +50,12 @@ def _is_strictly_lex_negative(delta: tuple[int, ...]) -> bool:
   return False
 
 
-def verify_ssa(fn: ssa.Function, phase: str = "") -> ssa.Function:
+def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) -> ssa.Function:
   """Verify all structural, SSA, typing, causality, and lineage invariants of ``fn``.
+
+  When ``allow_legacy=False``, any :class:`~parakeet.ssa.ir.LegacyStmt` anywhere
+  in ``fn`` fails verification so migrated operator families can assert zero
+  fallback statements.
 
   Returns ``fn`` on success; raises :class:`~parakeet.errors.InternalError` on
   the first violation found.
@@ -782,6 +786,8 @@ def verify_ssa(fn: ssa.Function, phase: str = "") -> ssa.Function:
           vis_vars.add(v.uid)
 
       elif isinstance(s, ssa.LegacyStmt):
+        if not allow_legacy:
+          _fail(fn, phase, f"disallowed ssa.LegacyStmt({type(s.stmt).__name__}) when allow_legacy=False")
         check_legacy_stmt(s.stmt, vis_ssa, vis_vars)
 
       else:
