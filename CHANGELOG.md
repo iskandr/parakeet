@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.45.0
+
+- **Unified `ExecutionEngine` runtime (`parakeet/runtime/engine.py`) (#297):** Introduces inspectable `ExecutionMode` (`DIRECT`, `CHUNKED_1STREAM`, `CHUNKED_2STREAM`), `PressureStep`, `VendorWorkspaceEstimate`, `ExecutionPlan`, `ExecutionEngine`, and `get_execution_engine()`, coordinating live-VRAM budgeting, compiled-kernel + chunk-shape `VendorLibRegistry` decisions (with authoritative 32 MiB `cuBLASLt` workspace accounting and zero workspace when compiled CUDA kernels attach no `dense_gemm`), roofline-gated 2-stream CUDA H2D / Compute / D2H overlap (`TwoStreamChunkPipeline`), smooth live-VRAM pressure degradation (`EVICT_IDLE_ARENAS → DROP_TO_1STREAM → SHRINK_CHUNK → RAISE_MEMORY_ERROR`) with chunk remeasurement on 2-stream → 1-stream handoffs, live-updated 2D tiled plans, and O(1) `last_plan` refresh on warm direct cache hits.
+- **4-pillar documentation, Execution Engine graphical abstract & 5-library homepage (#297):** Organizes navigation into **Guide**, **Compiler**, **Execution Engine**, and **Library Adapters** (split into Data Adapters vs Operation Adapters), adds `docs/execution-engine.md` (including the lazy/on-disk runtime descriptor architecture boundary) and `docs/assets/diag-execution-engine.svg`, updates the homepage examples to showcase all five end-to-end supported libraries (**NumPy | SciPy | pandas | PyTorch | xarray**), and adds pure-NumPy 2 `screen_compounds` to `examples/bio_gallery.py` and `docs/bioinformatics.md`.
+- **Legacy `pk_` / `PK_` / `PkCu` symbol cleanup (#296):** Renames all legacy internal C/CUDA/PTX/Metal/Python `pk_` / `PK_` / `PkCu` symbols across 47 files to `parakeet_` / `PARAKEET_` / `ParakeetCu`, with `parakeet.clear_cache()` recognizing both current `parakeet_*` and pre-upgrade `pk_*` cached modules.
+
 ## 1.44.1
 
 - **CUDA memory-budget cache safety & GPU error-path heap safety (#295):**
