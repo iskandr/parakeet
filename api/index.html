@@ -1673,6 +1673,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.run_python_fn" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        run_python_fn
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.specialize" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2058,6 +2069,39 @@
     <span class="md-ellipsis">
       
         outer_map
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pmap1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pmap1
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pmap2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pmap2
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pmap2_trim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pmap2_trim
       
     </span>
   </a>
@@ -5935,6 +5979,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.run_python_fn" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        run_python_fn
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.specialize" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6320,6 +6375,39 @@
     <span class="md-ellipsis">
       
         outer_map
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pmap1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pmap1
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pmap2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pmap2
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.pmap2_trim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pmap2_trim
       
     </span>
   </a>
@@ -10237,6 +10325,24 @@ built-in adverbs, directly from Python.</p>
 <div class="doc doc-object doc-function">
 
 
+<h3 id="parakeet.run_python_fn" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">run_python_fn</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
+
+<a href="#parakeet.run_python_fn" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+        <p>Compile a plain Python function and call it with a list of arguments.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h3 id="parakeet.specialize" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
@@ -10872,6 +10978,66 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple (<code>l
 
         <p>Apply <code>f</code> to every combination of elements of the argument arrays.</p>
 
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="parakeet.pmap1" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">pmap1</span> <span class="o">=</span> <span class="n">jit</span><span class="p">(</span><span class="n">_pmap1</span><span class="p">)</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
+  </span>
+
+<a href="#parakeet.pmap1" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="parakeet.pmap2" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">pmap2</span> <span class="o">=</span> <span class="n">jit</span><span class="p">(</span><span class="n">_pmap2</span><span class="p">)</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
+  </span>
+
+<a href="#parakeet.pmap2" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="parakeet.pmap2_trim" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">pmap2_trim</span> <span class="o">=</span> <span class="n">jit</span><span class="p">(</span><span class="n">_pmap2_trim</span><span class="p">)</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
+  </span>
+
+<a href="#parakeet.pmap2_trim" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
 
     </div>
 
