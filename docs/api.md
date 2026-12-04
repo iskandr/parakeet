@@ -250,7 +250,7 @@ vendor-library matching, and two-stream overlap.
 Algebraic properties and peak memory footprints are inferred per specialization
 on [`Specialization.algebra`](#parakeet.Specialization.algebra) and
 [`Specialization.footprint`](#parakeet.Specialization.footprint). See the
-[IR reference](ir-reference.md) for every `AlgebraicGraph`, `Index*`, and `SSA*`
+[IR reference](ir-reference.md) for every `AlgebraicGraph`, `Index*`, and `parakeet.ssa.ir`
 node class.
 
 ::: parakeet.inspect_algebraic_properties

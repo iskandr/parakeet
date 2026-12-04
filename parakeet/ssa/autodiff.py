@@ -12,27 +12,27 @@ Highlights:
   with exact zero-NaN guards on singular subderivatives (``div``, ``pow``, ``sqrt``,
   ``log``, etc.) and branch-safe ``select`` / ``max`` / ``min`` handling.
 * **Structural AD for all 5 core SSA ops + views/mutations**:
-  1. ``SSAMap`` (including nested ``SSAReduce``): JVP emits a coupled primal+tangent
-     ``SSAMap``; VJP emits clean ``SSAMap`` / ``SSAMap+SSAReduce`` for coordinate-aligned
-     projections/contractions and ``SSAScatter(add)`` for repeated gathers, partial
+  1. ``ssa.Map`` (including nested ``ssa.Reduce``): JVP emits a coupled primal+tangent
+     ``ssa.Map``; VJP emits clean ``ssa.Map`` / ``ssa.Map+ssa.Reduce`` for coordinate-aligned
+     projections/contractions and ``ssa.Scatter(add)`` for repeated gathers, partial
      injective slices, and general indirect/affine indexing.
-  2. ``SSAReduce``: parallel ``add``, tie-splitting ``max``/``min`` (matching
+  2. ``ssa.Reduce``: parallel ``add``, tie-splitting ``max``/``min`` (matching
      Parakeet's convention), zero-safe ``mul``, exact ``online_lse``, and general
      ``Fold``+``Carry`` combiners.
-  3. ``SSARecur``: coupled primal+tangent ``SSARecur`` for JVP; reversed offset
-     cone (``-delta`` with ``-normal``) ``SSARecur`` for VJP across 1D scans,
+  3. ``ssa.Recur``: coupled primal+tangent ``ssa.Recur`` for JVP; reversed offset
+     cone (``-delta`` with ``-normal``) ``ssa.Recur`` for VJP across 1D scans,
      multi-state coupled recurrences, and N-D banded wavefront DPs, recording
      ``O(sqrt(span))`` hyperplane checkpointing schedules.
-  4. ``SSAExpand``: 0/1 boolean filter and 1-to-K ragged expansion (pulling
+  4. ``ssa.Expand``: 0/1 boolean filter and 1-to-K ragged expansion (pulling
      cotangents back through ``emit_body`` via parent/local index mapping +
-     ``SSAScatter(add)`` / ``SSAReduce(add)``).
-  5. ``SSAScatter``: additive ``add`` scatter (VJP gathers ``dOut`` at ``dests``
+     ``ssa.Scatter(add)`` / ``ssa.Reduce(add)``).
+  5. ``ssa.Scatter``: additive ``add`` scatter (VJP gathers ``dOut`` at ``dests``
      and passes ``dOut`` to ``init_tensor``) and ``ordered=True`` ``assign``
      scatter (exact last-write-wins adjoint via winner index tracking).
-  6. ``SliceView``, ``SetItem``, ``SetSlice``, ``SSALiteralTensor``, ``SSAIf``.
+  6. ``SliceView``, ``SetItem``, ``SetSlice``, ``ssa.LiteralTensor``, ``ssa.If``.
 * **General Rematerialization Policy** (:func:`select_rematerializable_maps`):
   Purely structural size/axis-dominance rule — zero domain-specific matchers.
-  Any pure ``SSAMap`` whose element count / axis multiset dominates its
+  Any pure ``ssa.Map`` whose element count / axis multiset dominates its
   producers is rematerialized in the backward pass rather than saved as a primal
   residual, eliminating ``O(M*N)`` residual storage uniformly across softmax
   attention, softcap attention, ALiBi attention, RBF kernels, and Pairwise LSE.
@@ -51,27 +51,12 @@ from ..errors import UnsupportedError
 from ..ndtypes import Bool, Float64, Int64, ScalarType
 from ..syntax import ir, ops
 from ..transforms.derivatives import _USES_RESULT, PARTIALS, is_float
+from . import ir as ssa
 from .ir import (
   RecurInitRegion,
   SetItem,
   SetSlice,
   SliceView,
-  SSABridgeFromBuf,
-  SSABridgeToBuf,
-  SSACheck,
-  SSAConst,
-  SSAExpand,
-  SSAFunction,
-  SSAIf,
-  SSALiteralTensor,
-  SSAMap,
-  SSAPhi,
-  SSARecur,
-  SSAReduce,
-  SSAScatter,
-  SSAScatterUpdate,
-  SSAStmt,
-  SSAVal,
   TensorGet,
   TensorType,
   ssa_stmt_defs,
@@ -117,7 +102,7 @@ def _is_float_ty(ty: object) -> bool:
   return isinstance(ty, ScalarType) and ty.kind == "f"
 
 
-def _is_float_val(v: SSAVal) -> bool:
+def _is_float_val(v: ssa.Val) -> bool:
   return _is_float_ty(v.ty)
 
 
@@ -149,19 +134,19 @@ def _const_int(e: ir.Expr) -> int | None:
   return None
 
 
-def _emit_const(block: list[SSAStmt], expr: ir.Expr, name: str = "t") -> SSAVal:
-  if isinstance(expr, SSAVal) and expr.is_scalar:
+def _emit_const(block: list[ssa.Stmt], expr: ir.Expr, name: str = "t") -> ssa.Val:
+  if isinstance(expr, ssa.Val) and expr.is_scalar:
     return expr
   ty = expr.type
   assert isinstance(ty, ScalarType), f"expected ScalarType, got {ty}"
-  v = SSAVal(name, ty.strong)
-  block.append(SSAConst(v, expr))
+  v = ssa.Val(name, ty.strong)
+  block.append(ssa.Const(v, expr))
   return v
 
 
-def _emit_zero_tensor(block: list[SSAStmt], ty: TensorType, name: str = "z") -> SSAVal:
-  v = SSAVal(name, ty)
-  block.append(SSALiteralTensor(v, zero=True))
+def _emit_zero_tensor(block: list[ssa.Stmt], ty: TensorType, name: str = "z") -> ssa.Val:
+  v = ssa.Val(name, ty)
+  block.append(ssa.LiteralTensor(v, zero=True))
   return v
 
 
@@ -308,7 +293,7 @@ def _flat_index_expr(coords: tuple[ir.Expr, ...], shape: tuple[ir.Expr, ...]) ->
 def _same_dim(a: ir.Expr, b: ir.Expr) -> bool:
   if a is b:
     return True
-  if isinstance(a, SSAVal) and isinstance(b, SSAVal):
+  if isinstance(a, ssa.Val) and isinstance(b, ssa.Val):
     return a.uid == b.uid
   if isinstance(a, ir.Var) and isinstance(b, ir.Var):
     return a.uid == b.uid
@@ -316,7 +301,7 @@ def _same_dim(a: ir.Expr, b: ir.Expr) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Strict SSA Cloning (fresh SSAVal + ir.Var renaming)
+# Strict SSA Cloning (fresh ssa.Val + ir.Var renaming)
 # ---------------------------------------------------------------------------
 
 
@@ -385,28 +370,28 @@ def _clone_ssa_ty(ty, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]):
 
 
 def _clone_ssa_stmt(
-  s: SSAStmt,
+  s: ssa.Stmt,
   vm: dict[int, ir.Expr],
   sm: dict[int, ir.Expr],
   suffix: str = "",
-) -> SSAStmt:
-  """Clone ``s`` with fresh ``SSAVal`` definitions and fresh bound ``ir.Var``s, updating ``sm``."""
+) -> ssa.Stmt:
+  """Clone ``s`` with fresh ``ssa.Val`` definitions and fresh bound ``ir.Var``s, updating ``sm``."""
 
-  def _fresh_val(v: SSAVal) -> SSAVal:
-    nv = SSAVal(f"{v.name}{suffix}", _clone_ssa_ty(v.ty, vm, sm))
+  def _fresh_val(v: ssa.Val) -> ssa.Val:
+    nv = ssa.Val(f"{v.name}{suffix}", _clone_ssa_ty(v.ty, vm, sm))
     sm[v.uid] = nv
     return nv
 
-  if isinstance(s, SSAConst):
+  if isinstance(s, ssa.Const):
     val = subst_ssa_expr(s.value, vm, sm)
-    return SSAConst(_fresh_val(s.result), val)
+    return ssa.Const(_fresh_val(s.result), val)
 
-  if isinstance(s, SSALiteralTensor):
+  if isinstance(s, ssa.LiteralTensor):
     fv = None if s.fill_value is None else subst_ssa_expr(s.fill_value, vm, sm)
-    return SSALiteralTensor(_fresh_val(s.result), fill_value=fv, zero=s.zero, stack=s.stack)
+    return ssa.LiteralTensor(_fresh_val(s.result), fill_value=fv, zero=s.zero, stack=s.stack)
 
-  if isinstance(s, SSACheck):
-    return SSACheck(
+  if isinstance(s, ssa.Check):
+    return ssa.Check(
       subst_ssa_expr(s.cond, vm, sm),
       s.err,
       tuple(subst_ssa_expr(a, vm, sm) for a in s.args),
@@ -414,9 +399,9 @@ def _clone_ssa_stmt(
 
   if isinstance(s, SliceView):
     base = subst_ssa_expr(s.base, vm, sm)
-    assert isinstance(base, SSAVal)
+    assert isinstance(base, ssa.Val)
     vof = subst_ssa_expr(s.view_of, vm, sm) if s.view_of is not None else base
-    assert isinstance(vof, SSAVal)
+    assert isinstance(vof, ssa.Val)
     return SliceView(
       _fresh_val(s.result),
       base,
@@ -428,7 +413,7 @@ def _clone_ssa_stmt(
 
   if isinstance(s, SetItem):
     base = subst_ssa_expr(s.base, vm, sm)
-    assert isinstance(base, SSAVal)
+    assert isinstance(base, ssa.Val)
     return SetItem(
       _fresh_val(s.result),
       base,
@@ -438,7 +423,7 @@ def _clone_ssa_stmt(
 
   if isinstance(s, SetSlice):
     base = subst_ssa_expr(s.base, vm, sm)
-    assert isinstance(base, SSAVal)
+    assert isinstance(base, ssa.Val)
     return SetSlice(
       _fresh_val(s.result),
       base,
@@ -448,7 +433,7 @@ def _clone_ssa_stmt(
       subst_ssa_expr(s.value, vm, sm),
     )
 
-  if isinstance(s, SSAMap):
+  if isinstance(s, ssa.Map):
     shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
     bvm = dict(vm)
     bsm = dict(sm)
@@ -458,7 +443,7 @@ def _clone_ssa_stmt(
     body = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.body]
     yields = tuple(subst_ssa_expr(y, bvm, bsm) for y in s.yields)
     results = tuple(_fresh_val(r) for r in s.results)
-    return SSAMap(
+    return ssa.Map(
       shape=shape,
       indices=new_idx,
       body=body,
@@ -470,7 +455,7 @@ def _clone_ssa_stmt(
       loc=s.loc,
     )
 
-  if isinstance(s, SSAReduce):
+  if isinstance(s, ssa.Reduce):
     shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
     bvm = dict(vm)
     bsm = dict(sm)
@@ -482,7 +467,7 @@ def _clone_ssa_stmt(
     body = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.body]
     folds = tuple(_clone_fold(f, bvm, bsm) for f in s.folds)
     results = tuple(_fresh_val(r) for r in s.results)
-    return SSAReduce(
+    return ssa.Reduce(
       shape=shape,
       indices=new_idx,
       folds=folds,
@@ -495,7 +480,7 @@ def _clone_ssa_stmt(
       loc=s.loc,
     )
 
-  if isinstance(s, SSARecur):
+  if isinstance(s, ssa.Recur):
     shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
     band = None if s.band is None else subst_ssa_expr(s.band, vm, sm)
     init_regs: list[RecurInitRegion] = []
@@ -522,7 +507,7 @@ def _clone_ssa_stmt(
     scan_emit = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.scan_emit]
     results = tuple(_fresh_val(r) for r in s.results)
     max_res = None if s.max_results is None else tuple(_fresh_val(mr) for mr in s.max_results)
-    return SSARecur(
+    return ssa.Recur(
       shape=shape,
       indices=new_idx,
       offsets=s.offsets,
@@ -545,7 +530,7 @@ def _clone_ssa_stmt(
       loc=s.loc,
     )
 
-  if isinstance(s, SSAExpand):
+  if isinstance(s, ssa.Expand):
     shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
     cvm, csm = dict(vm), dict(sm)
     new_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
@@ -565,8 +550,8 @@ def _clone_ssa_stmt(
     new_total = _fresh_val(s.total_result)
     new_off = None if s.offsets_result is None else _fresh_val(s.offsets_result)
     new_flats = tuple(_fresh_val(fr) for fr in s.flat_results)
-    flat_res: SSAVal | tuple[SSAVal, ...] = new_flats[0] if isinstance(s.flat_result, SSAVal) else new_flats
-    return SSAExpand(
+    flat_res: ssa.Val | tuple[ssa.Val, ...] = new_flats[0] if isinstance(s.flat_result, ssa.Val) else new_flats
+    return ssa.Expand(
       shape=shape,
       indices=new_idx,
       count_body=c_body,
@@ -584,7 +569,7 @@ def _clone_ssa_stmt(
       loc=s.loc,
     )
 
-  if isinstance(s, SSAScatter):
+  if isinstance(s, ssa.Scatter):
     shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
     bvm, bsm = dict(vm), dict(sm)
     new_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
@@ -595,9 +580,9 @@ def _clone_ssa_stmt(
     where = None if s.where is None else subst_ssa_expr(s.where, bvm, bsm)
     dest_size = None if s.dest_size is None else subst_ssa_expr(s.dest_size, vm, sm)
     new_inits = tuple(subst_ssa_expr(it, vm, sm) for it in s.init_tensors)
-    assert all(isinstance(it, SSAVal) for it in new_inits)
+    assert all(isinstance(it, ssa.Val) for it in new_inits)
     new_updates = tuple(
-      SSAScatterUpdate(
+      ssa.ScatterUpdate(
         subst_ssa_expr(u.value, bvm, bsm),
         u.op,
         None if u.fold is None else _clone_fold(u.fold, bvm, bsm),
@@ -605,9 +590,9 @@ def _clone_ssa_stmt(
       for u in s.updates
     )
     new_results = tuple(_fresh_val(rt) for rt in s.result_tensors)
-    init_arg: SSAVal | tuple[SSAVal, ...] = new_inits[0] if isinstance(s.init_tensor, SSAVal) else new_inits  # type: ignore[assignment]
-    res_arg: SSAVal | tuple[SSAVal, ...] = new_results[0] if isinstance(s.result, SSAVal) else new_results
-    return SSAScatter(
+    init_arg: ssa.Val | tuple[ssa.Val, ...] = new_inits[0] if isinstance(s.init_tensor, ssa.Val) else new_inits  # type: ignore[assignment]
+    res_arg: ssa.Val | tuple[ssa.Val, ...] = new_results[0] if isinstance(s.result, ssa.Val) else new_results
+    return ssa.Scatter(
       shape=shape,
       indices=new_idx,
       updates=new_updates,
@@ -623,69 +608,69 @@ def _clone_ssa_stmt(
       loc=s.loc,
     )
 
-  if isinstance(s, SSAIf):
+  if isinstance(s, ssa.If):
     cond = subst_ssa_expr(s.cond, vm, sm)
     tvm, tsm = dict(vm), dict(sm)
     evm, esm = dict(vm), dict(sm)
     then_b = [_clone_ssa_stmt(st, tvm, tsm, suffix=suffix) for st in s.then]
     else_b = [_clone_ssa_stmt(st, evm, esm, suffix=suffix) for st in s.orelse]
     phis = tuple(
-      SSAPhi(
+      ssa.Phi(
         _fresh_val(p.result),
         subst_ssa_expr(p.then_val, tvm, tsm),
         subst_ssa_expr(p.else_val, evm, esm),
       )
       for p in s.phis
     )
-    return SSAIf(cond, then_b, else_b, phis)
+    return ssa.If(cond, then_b, else_b, phis)
 
   raise UnsupportedError(f"SSA autodiff does not support cloning {type(s).__name__}")
 
 
 def _clone_ssa_block(
-  block: list[SSAStmt],
+  block: list[ssa.Stmt],
   vm: dict[int, ir.Expr],
   sm: dict[int, ir.Expr],
   suffix: str = "",
-) -> list[SSAStmt]:
+) -> list[ssa.Stmt]:
   return [_clone_ssa_stmt(st, vm, sm, suffix=suffix) for st in block]
 
 
 # ---------------------------------------------------------------------------
-# Normalize lifted SSAFunction (from lift_ir_to_ssa) into pure value-level SSA
+# Normalize lifted ssa.Function (from lift_ir_to_ssa) into pure value-level SSA
 # ---------------------------------------------------------------------------
 
 
-def _normalize_ssa_for_ad(fn: SSAFunction) -> SSAFunction:
-  """Convert a bridged ``SSAFunction`` (from ``lift_ir_to_ssa``) into a pure
-  value-level ``SSAFunction`` with ``SSAVal`` tensor/scalar params and results.
+def _normalize_ssa_for_ad(fn: ssa.Function) -> ssa.Function:
+  """Convert a bridged ``ssa.Function`` (from ``lift_ir_to_ssa``) into a pure
+  value-level ``ssa.Function`` with ``ssa.Val`` tensor/scalar params and results.
 
   If ``fn`` is already pure value-level SSA, returns ``fn`` unchanged.
   """
-  if not fn.ir_params and not any(isinstance(s, (SSABridgeFromBuf, SSABridgeToBuf)) for s in fn.body):
+  if not fn.ir_params and not any(isinstance(s, (ssa.BridgeFromBuf, ssa.BridgeToBuf)) for s in fn.body):
     return fn
 
-  buf_to_ssa: dict[int, SSAVal] = {}
-  body: list[SSAStmt] = []
+  buf_to_ssa: dict[int, ssa.Val] = {}
+  body: list[ssa.Stmt] = []
   for s in fn.body:
-    if isinstance(s, SSABridgeFromBuf):
+    if isinstance(s, ssa.BridgeFromBuf):
       buf_to_ssa[s.buf.uid] = s.result
-    elif isinstance(s, SSABridgeToBuf):
+    elif isinstance(s, ssa.BridgeToBuf):
       buf_to_ssa[s.buf.uid] = s.tensor
     else:
       body.append(s)
 
-  new_params: list[SSAVal | ir.Var | ir.ArrayParam] = []
+  new_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
   var_to_ssa: dict[int, ir.Expr] = {}
   for p in fn.params:
     if isinstance(p, ir.ArrayParam):
       tv = buf_to_ssa.get(p.buf.uid) or fn.param_tensors.get(p.buf.uid)
       if tv is None:
-        tv = SSAVal(p.buf.name, TensorType(p.buf.type.elt, p.shape))
+        tv = ssa.Val(p.buf.name, TensorType(p.buf.type.elt, p.shape))
       new_params.append(tv)
     elif isinstance(p, ir.Var):
       if isinstance(p.type, ScalarType) and p.type.kind == "f":
-        sv = SSAVal(p.name, p.type.strong)
+        sv = ssa.Val(p.name, p.type.strong)
         var_to_ssa[p.uid] = sv
         new_params.append(sv)
       else:
@@ -696,10 +681,10 @@ def _normalize_ssa_for_ad(fn: SSAFunction) -> SSAFunction:
   if var_to_ssa:
     body = _clone_ssa_block(body, var_to_ssa, {})
 
-  new_results: list[SSAVal | ir.Expr | ir.ArrayResult] = []
+  new_results: list[ssa.Val | ir.Expr | ir.ArrayResult] = []
   for r in fn.results:
     if isinstance(r, ir.ArrayResult):
-      if isinstance(r.buf, SSAVal):
+      if isinstance(r.buf, ssa.Val):
         new_results.append(r.buf)
       elif isinstance(r.buf, ir.Var) and r.buf.uid in buf_to_ssa:
         new_results.append(buf_to_ssa[r.buf.uid])
@@ -710,7 +695,7 @@ def _normalize_ssa_for_ad(fn: SSAFunction) -> SSAFunction:
     else:
       new_results.append(r)
 
-  return SSAFunction(
+  return ssa.Function(
     name=fn.name,
     params=new_params,
     body=body,
@@ -724,10 +709,10 @@ def _normalize_ssa_for_ad(fn: SSAFunction) -> SSAFunction:
   )
 
 
-def _resolve_wrt(fn: SSAFunction, wrt: Sequence[int | SSAVal] | None) -> list[int]:
+def _resolve_wrt(fn: ssa.Function, wrt: Sequence[int | ssa.Val] | None) -> list[int]:
   """Resolve ``wrt`` into a deduplicated list of parameter indices into ``fn.params``."""
   if wrt is None:
-    return [i for i, p in enumerate(fn.params) if isinstance(p, SSAVal) and _is_float_val(p)]
+    return [i for i, p in enumerate(fn.params) if isinstance(p, ssa.Val) and _is_float_val(p)]
   out: list[int] = []
   seen: set[int] = set()
   for item in wrt:
@@ -735,16 +720,16 @@ def _resolve_wrt(fn: SSAFunction, wrt: Sequence[int | SSAVal] | None) -> list[in
       idx = item if item >= 0 else len(fn.params) + item
       if not (0 <= idx < len(fn.params)):
         raise IndexError(f"wrt parameter index {item} out of range for {len(fn.params)} params")
-    elif isinstance(item, SSAVal):
+    elif isinstance(item, ssa.Val):
       idx = -1
       for k, p in enumerate(fn.params):
-        if isinstance(p, SSAVal) and p.uid == item.uid:
+        if isinstance(p, ssa.Val) and p.uid == item.uid:
           idx = k
           break
       if idx < 0:
-        raise ValueError(f"wrt SSAVal {item!r} is not a parameter of {fn.name}")
+        raise ValueError(f"wrt ssa.Val {item!r} is not a parameter of {fn.name}")
     else:
-      raise TypeError(f"wrt entries must be int or SSAVal, got {type(item).__name__}")
+      raise TypeError(f"wrt entries must be int or ssa.Val, got {type(item).__name__}")
     if idx not in seen:
       seen.add(idx)
       out.append(idx)
@@ -790,8 +775,8 @@ def _guarded_mul(factor: ir.Expr, partial: ir.Expr, t: ScalarType, singular: boo
 
 def pushforward_ssa(
   root: ir.Expr,
-  block: list[SSAStmt],
-  tangent_ssa: Callable[[SSAVal], ir.Expr | None],
+  block: list[ssa.Stmt],
+  tangent_ssa: Callable[[ssa.Val], ir.Expr | None],
   tangent_var: Callable[[ir.Var], ir.Expr | None],
   tangent_get: Callable[[TensorGet], ir.Expr | None],
   bound: ir.Expr | None = None,
@@ -824,7 +809,7 @@ def pushforward_ssa(
     if key in memo:
       return memo[key]
     res: ir.Expr | None = None
-    if isinstance(e, SSAVal):
+    if isinstance(e, ssa.Val):
       res = tangent_ssa(e)
     elif isinstance(e, TensorGet):
       res = tangent_get(e)
@@ -886,8 +871,8 @@ def pushforward_ssa(
 def backprop_ssa(
   root: ir.Expr,
   seed: ir.Expr,
-  block: list[SSAStmt],
-  on_ssa: Callable[[SSAVal, ir.Expr], None],
+  block: list[ssa.Stmt],
+  on_ssa: Callable[[ssa.Val, ir.Expr], None],
   on_var: Callable[[ir.Var, ir.Expr], None],
   on_get: Callable[[TensorGet, ir.Expr], None],
   bound: ir.Expr | None = None,
@@ -914,7 +899,7 @@ def backprop_ssa(
     e, adj = stack.pop()
     if isinstance(e, (ir.Const, ir.Null)) or not is_float(e):
       continue
-    if isinstance(e, SSAVal):
+    if isinstance(e, ssa.Val):
       on_ssa(e, _cast_scalar(adj, e.dtype))
     elif isinstance(e, TensorGet):
       on_get(e, _cast_scalar(adj, e.tensor.dtype))
@@ -966,26 +951,26 @@ def _dim_key(d: ir.Expr) -> tuple:
     return ("const", int(d.value))
   if isinstance(d, ir.Var):
     return ("var", d.uid)
-  if isinstance(d, SSAVal):
+  if isinstance(d, ssa.Val):
     return ("ssa", d.uid)
   if isinstance(d, ir.Prim):
     return ("prim", d.op, tuple(_dim_key(a) for a in d.args))
   return ("other", repr(d))
 
 
-def _is_pure_map_for_remat(s: SSAMap) -> bool:
-  """Return True if ``s`` is a pure ``SSAMap`` eligible for rematerialization."""
+def _is_pure_map_for_remat(s: ssa.Map) -> bool:
+  """Return True if ``s`` is a pure ``ssa.Map`` eligible for rematerialization."""
   for sub in walk_ssa_stmts(s.body):
-    if not isinstance(sub, (SSAConst, SSAReduce, SSAMap, SSAIf, SSACheck)):
+    if not isinstance(sub, (ssa.Const, ssa.Reduce, ssa.Map, ssa.If, ssa.Check)):
       return False
   return True
 
 
-def _collect_external_tensor_reads(s: SSAStmt) -> list[SSAVal]:
-  """Collect distinct external tensor ``SSAVal``s read by ``TensorGet`` inside ``s``."""
+def _collect_external_tensor_reads(s: ssa.Stmt) -> list[ssa.Val]:
+  """Collect distinct external tensor ``ssa.Val``s read by ``TensorGet`` inside ``s``."""
   internal_defs = {v.uid for sub in walk_ssa_stmts([s]) for v in ssa_stmt_defs(sub)}
   seen: set[int] = set()
-  out: list[SSAVal] = []
+  out: list[ssa.Val] = []
   for sub in walk_ssa_stmts([s]):
     for e in ssa_stmt_reads(sub):
       for node in walk_ssa_expr(e):
@@ -1024,16 +1009,16 @@ def _multiset_covers(big: Counter[tuple], small: Counter[tuple]) -> bool:
 
 
 def select_rematerializable_maps(
-  ssa_fn: SSAFunction,
-  wrt: Sequence[int | SSAVal] | None = None,
+  ssa_fn: ssa.Function,
+  wrt: Sequence[int | ssa.Val] | None = None,
 ) -> set[int]:
-  """Select pure ``SSAMap`` output tensors that should be rematerialized in VJP
+  """Select pure ``ssa.Map`` output tensors that should be rematerialized in VJP
   rather than saved as primal residuals.
 
   **Purely structural size/axis-dominance rule (zero domain-specific matchers):**
-  For each top-level pure ``SSAMap`` producing a non-output tensor ``T`` from
+  For each top-level pure ``ssa.Map`` producing a non-output tensor ``T`` from
   effective residual producer tensors ``P`` (transitively resolving through
-  already-rematerializable ``SSAMap`` producers):
+  already-rematerializable ``ssa.Map`` producers):
 
   1. If all dimensions of ``T`` and every ``p in P`` are constant integers:
      mark ``T`` rematerializable iff ``numel(T) > sum(numel(p) for p in P)``.
@@ -1054,20 +1039,20 @@ def select_rematerializable_maps(
   # Function outputs are returned to the caller anyway; never mark them rematerializable
   result_uids: set[int] = set()
   for r in fn.results:
-    if isinstance(r, SSAVal):
+    if isinstance(r, ssa.Val):
       result_uids.add(r.uid)
 
-  # Map SSAVal.uid -> defining top-level SSAMap (if pure)
+  # Map ssa.Val.uid -> defining top-level ssa.Map (if pure)
   remat_uids: set[int] = set()
-  effective_producers: dict[int, list[SSAVal]] = {}
+  effective_producers: dict[int, list[ssa.Val]] = {}
 
   for s in fn.body:
-    if not isinstance(s, SSAMap) or not _is_pure_map_for_remat(s):
+    if not isinstance(s, ssa.Map) or not _is_pure_map_for_remat(s):
       continue
     direct_prods = _collect_external_tensor_reads(s)
     # Resolve through any already-rematerializable producers so chained (M, N)
     # maps (e.g. S_raw -> S_cap -> P) compare against their compact base inputs!
-    eff_map: dict[int, SSAVal] = {}
+    eff_map: dict[int, ssa.Val] = {}
     for p in direct_prods:
       if p.uid in remat_uids and p.uid in effective_producers:
         for bp in effective_producers[p.uid]:
@@ -1123,18 +1108,18 @@ def select_rematerializable_maps(
 class _JVPBuilder:
   """Structural forward-mode AD transformer over 5-op SSA IR."""
 
-  def __init__(self, fn: SSAFunction, wrt_indices: list[int], name: str) -> None:
+  def __init__(self, fn: ssa.Function, wrt_indices: list[int], name: str) -> None:
     self.fn = fn
     self.wrt_indices = wrt_indices
     self.name = name
-    # Primal SSAVal.uid -> tangent SSAVal (tensor or scalar)
-    self.tang_ssa: dict[int, SSAVal] = {}
+    # Primal ssa.Val.uid -> tangent ssa.Val (tensor or scalar)
+    self.tang_ssa: dict[int, ssa.Val] = {}
     # Primal ir.Var.uid -> tangent ir.Expr (for recur predecessors / fold vars)
     self.tang_var: dict[int, ir.Expr] = {}
-    self.params: list[SSAVal | ir.Var | ir.ArrayParam] = []
-    self.tangent_params: list[SSAVal] = []
+    self.params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
+    self.tangent_params: list[ssa.Val] = []
 
-  def _lookup_ssa(self, v: SSAVal) -> ir.Expr | None:
+  def _lookup_ssa(self, v: ssa.Val) -> ir.Expr | None:
     return self.tang_ssa.get(v.uid)
 
   def _lookup_var(self, v: ir.Var) -> ir.Expr | None:
@@ -1146,36 +1131,36 @@ class _JVPBuilder:
       return None
     return TensorGet(dt, g.coords)
 
-  def _push_expr(self, e: ir.Expr, blk: list[SSAStmt], bound: ir.Expr | None = None) -> ir.Expr | None:
+  def _push_expr(self, e: ir.Expr, blk: list[ssa.Stmt], bound: ir.Expr | None = None) -> ir.Expr | None:
     return pushforward_ssa(e, blk, self._lookup_ssa, self._lookup_var, self._lookup_get, bound=bound)
 
-  def _jvp_block(self, stmts: list[SSAStmt], out: list[SSAStmt]) -> None:
+  def _jvp_block(self, stmts: list[ssa.Stmt], out: list[ssa.Stmt]) -> None:
     for s in stmts:
       self._jvp_stmt(s, out)
 
-  def _jvp_stmt(self, s: SSAStmt, out: list[SSAStmt]) -> None:
-    if isinstance(s, SSAConst):
+  def _jvp_stmt(self, s: ssa.Stmt, out: list[ssa.Stmt]) -> None:
+    if isinstance(s, ssa.Const):
       out.append(s)
       if _is_float_val(s.result):
         dt = self._push_expr(s.value, out, bound=s.result)
         if dt is not None:
-          dv = SSAVal(f"d_{s.result.name}", s.result.dtype)
-          out.append(SSAConst(dv, _cast_scalar(dt, s.result.dtype)))
+          dv = ssa.Val(f"d_{s.result.name}", s.result.dtype)
+          out.append(ssa.Const(dv, _cast_scalar(dt, s.result.dtype)))
           self.tang_ssa[s.result.uid] = dv
       return
 
-    if isinstance(s, SSALiteralTensor):
+    if isinstance(s, ssa.LiteralTensor):
       out.append(s)
       if _is_float_val(s.result) and s.fill_value is not None:
         dt = self._push_expr(s.fill_value, out)
         if dt is not None:
           assert isinstance(s.result.ty, TensorType)
-          dv = SSAVal(f"d_{s.result.name}", s.result.ty)
-          out.append(SSALiteralTensor(dv, fill_value=_cast_scalar(dt, s.result.dtype)))
+          dv = ssa.Val(f"d_{s.result.name}", s.result.ty)
+          out.append(ssa.LiteralTensor(dv, fill_value=_cast_scalar(dt, s.result.dtype)))
           self.tang_ssa[s.result.uid] = dv
       return
 
-    if isinstance(s, SSACheck):
+    if isinstance(s, ssa.Check):
       out.append(s)
       return
 
@@ -1184,7 +1169,7 @@ class _JVPBuilder:
       db = self.tang_ssa.get(s.base.uid)
       if db is not None:
         assert isinstance(s.result.ty, TensorType)
-        dr = SSAVal(f"d_{s.result.name}", s.result.ty)
+        dr = ssa.Val(f"d_{s.result.name}", s.result.ty)
         out.append(SliceView(dr, db, s.starts, s.stops, s.steps, view_of=db))
         self.tang_ssa[s.result.uid] = dr
       return
@@ -1199,7 +1184,7 @@ class _JVPBuilder:
           assert isinstance(s.base.ty, TensorType)
           db = _emit_zero_tensor(out, s.base.ty, f"dz_{s.base.name}")
         d_val_e = _cast_scalar(dv, s.result.dtype) if dv is not None else _zero_const(s.result.dtype)
-        dr = SSAVal(f"d_{s.result.name}", s.result.ty)
+        dr = ssa.Val(f"d_{s.result.name}", s.result.ty)
         out.append(SetItem(dr, db, s.coords, d_val_e))
         self.tang_ssa[s.result.uid] = dr
       return
@@ -1207,8 +1192,8 @@ class _JVPBuilder:
     if isinstance(s, SetSlice):
       out.append(s)
       db = self.tang_ssa.get(s.base.uid)
-      if isinstance(s.value, SSAVal) and s.value.is_tensor:
-        dv_val: SSAVal | ir.Expr | None = self.tang_ssa.get(s.value.uid)
+      if isinstance(s.value, ssa.Val) and s.value.is_tensor:
+        dv_val: ssa.Val | ir.Expr | None = self.tang_ssa.get(s.value.uid)
       else:
         dv_val = self._push_expr(s.value, out) if _is_float_val(s.result) else None
       if db is not None or dv_val is not None:
@@ -1218,56 +1203,56 @@ class _JVPBuilder:
           db = _emit_zero_tensor(out, s.base.ty, f"dz_{s.base.name}")
         if dv_val is None:
           dv_val = _zero_const(s.result.dtype)
-        dr = SSAVal(f"d_{s.result.name}", s.result.ty)
+        dr = ssa.Val(f"d_{s.result.name}", s.result.ty)
         out.append(SetSlice(dr, db, s.starts, s.stops, s.steps, dv_val))
         self.tang_ssa[s.result.uid] = dr
       return
 
-    if isinstance(s, SSAMap):
+    if isinstance(s, ssa.Map):
       self._jvp_map(s, out)
       return
 
-    if isinstance(s, SSAReduce):
+    if isinstance(s, ssa.Reduce):
       self._jvp_reduce(s, out)
       return
 
-    if isinstance(s, SSARecur):
+    if isinstance(s, ssa.Recur):
       self._jvp_recur(s, out)
       return
 
-    if isinstance(s, SSAExpand):
+    if isinstance(s, ssa.Expand):
       self._jvp_expand(s, out)
       return
 
-    if isinstance(s, SSAScatter):
+    if isinstance(s, ssa.Scatter):
       self._jvp_scatter(s, out)
       return
 
-    if isinstance(s, SSAIf):
+    if isinstance(s, ssa.If):
       self._jvp_if(s, out)
       return
 
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
 
-  def _jvp_if(self, s: SSAIf, out: list[SSAStmt]) -> None:
+  def _jvp_if(self, s: ssa.If, out: list[ssa.Stmt]) -> None:
     saved_ssa = dict(self.tang_ssa)
-    then_out: list[SSAStmt] = []
+    then_out: list[ssa.Stmt] = []
     self._jvp_block(s.then, then_out)
     then_tang = dict(self.tang_ssa)
 
     self.tang_ssa = dict(saved_ssa)
-    else_out: list[SSAStmt] = []
+    else_out: list[ssa.Stmt] = []
     self._jvp_block(s.orelse, else_out)
     else_tang = dict(self.tang_ssa)
 
     self.tang_ssa = dict(saved_ssa)
-    new_phis: list[SSAPhi] = list(s.phis)
+    new_phis: list[ssa.Phi] = list(s.phis)
     for p in s.phis:
       if not _is_float_val(p.result):
         continue
       if p.result.is_tensor:
         assert isinstance(p.result.ty, TensorType)
-        assert isinstance(p.then_val, SSAVal) and isinstance(p.else_val, SSAVal)
+        assert isinstance(p.then_val, ssa.Val) and isinstance(p.else_val, ssa.Val)
         dt_then_t = then_tang.get(p.then_val.uid)
         dt_else_t = else_tang.get(p.else_val.uid)
         if dt_then_t is not None or dt_else_t is not None:
@@ -1275,8 +1260,8 @@ class _JVPBuilder:
             dt_then_t = _emit_zero_tensor(then_out, p.result.ty, f"dz_{p.result.name}")
           if dt_else_t is None:
             dt_else_t = _emit_zero_tensor(else_out, p.result.ty, f"dz_{p.result.name}")
-          dr = SSAVal(f"d_{p.result.name}", p.result.ty)
-          new_phis.append(SSAPhi(dr, dt_then_t, dt_else_t))
+          dr = ssa.Val(f"d_{p.result.name}", p.result.ty)
+          new_phis.append(ssa.Phi(dr, dt_then_t, dt_else_t))
           saved_ssa[p.result.uid] = dr
       else:
         self.tang_ssa = then_tang
@@ -1286,9 +1271,9 @@ class _JVPBuilder:
         if dt_then is not None or dt_else is not None:
           t = p.result.dtype
           z = _zero_const(t)
-          dr = SSAVal(f"d_{p.result.name}", p.result.ty)
+          dr = ssa.Val(f"d_{p.result.name}", p.result.ty)
           new_phis.append(
-            SSAPhi(
+            ssa.Phi(
               dr,
               _cast_scalar(dt_then, t) if dt_then is not None else z,
               _cast_scalar(dt_else, t) if dt_else is not None else z,
@@ -1296,16 +1281,16 @@ class _JVPBuilder:
           )
           saved_ssa[p.result.uid] = dr
     self.tang_ssa = saved_ssa
-    out.append(SSAIf(s.cond, then_out, else_out, tuple(new_phis)))
+    out.append(ssa.If(s.cond, then_out, else_out, tuple(new_phis)))
 
-  def _jvp_map(self, s: SSAMap, out: list[SSAStmt]) -> None:
+  def _jvp_map(self, s: ssa.Map, out: list[ssa.Stmt]) -> None:
     saved_ssa = dict(self.tang_ssa)
-    new_body: list[SSAStmt] = []
+    new_body: list[ssa.Stmt] = []
     self._jvp_block(s.body, new_body)
 
-    new_results: list[SSAVal] = list(s.results)
+    new_results: list[ssa.Val] = list(s.results)
     new_yields: list[ir.Expr] = list(s.yields)
-    added_tangs: list[tuple[SSAVal, SSAVal]] = []
+    added_tangs: list[tuple[ssa.Val, ssa.Val]] = []
 
     for r, y in zip(s.results, s.yields):
       if not _is_float_val(r):
@@ -1313,7 +1298,7 @@ class _JVPBuilder:
       dy = self._push_expr(y, new_body)
       if dy is not None:
         assert isinstance(r.ty, TensorType)
-        dr = SSAVal(f"d_{r.name}", r.ty)
+        dr = ssa.Val(f"d_{r.name}", r.ty)
         new_results.append(dr)
         new_yields.append(_cast_scalar(dy, r.dtype))
         added_tangs.append((r, dr))
@@ -1323,7 +1308,7 @@ class _JVPBuilder:
       self.tang_ssa[r.uid] = dr
 
     out.append(
-      SSAMap(
+      ssa.Map(
         shape=s.shape,
         indices=s.indices,
         body=new_body,
@@ -1336,11 +1321,11 @@ class _JVPBuilder:
       )
     )
 
-  def _jvp_reduce(self, s: SSAReduce, out: list[SSAStmt]) -> None:
-    # Emit primal SSAReduce first so primal outputs (e.g. max/min/online_lse/mul) are visible
+  def _jvp_reduce(self, s: ssa.Reduce, out: list[ssa.Stmt]) -> None:
+    # Emit primal ssa.Reduce first so primal outputs (e.g. max/min/online_lse/mul) are visible
     out.append(s)
 
-    # Map each fold to its primal result SSAVal(s)
+    # Map each fold to its primal result ssa.Val(s)
     res_pos = 0
     for f in s.folds:
       p_res = s.results[res_pos]
@@ -1362,18 +1347,18 @@ class _JVPBuilder:
       else:
         self._jvp_reduce_general(s, f, p_res, c_res, out)
 
-  def _jvp_reduce_add(self, s: SSAReduce, f: ir.Fold, p_res: SSAVal, out: list[SSAStmt]) -> None:
+  def _jvp_reduce_add(self, s: ssa.Reduce, f: ir.Fold, p_res: ssa.Val, out: list[ssa.Stmt]) -> None:
     t = p_res.dtype
     saved = dict(self.tang_ssa)
     idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
     vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
     sm: dict[int, ir.Expr] = {}
     cloned_pre = _clone_ssa_block(s.pre, vm, sm, suffix="_j")
-    jpre: list[SSAStmt] = []
+    jpre: list[ssa.Stmt] = []
     self._jvp_block(cloned_pre, jpre)
     where = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_j")
-    jbody: list[SSAStmt] = []
+    jbody: list[ssa.Stmt] = []
     self._jvp_block(cloned_body, jbody)
     val_c = subst_ssa_expr(f.value, vm, sm)
     dval = self._push_expr(val_c, jbody)
@@ -1388,22 +1373,22 @@ class _JVPBuilder:
       init=dinit if dinit is not None else _zero_const(t),
       name="dadd",
     )
-    dr = SSAVal(f"d_{p_res.name}", t)
-    out.append(SSAReduce(s.shape, idx, (d_fold,), jbody, (dr,), where=where, pre=jpre, parallel=s.parallel, loc=s.loc))
+    dr = ssa.Val(f"d_{p_res.name}", t)
+    out.append(ssa.Reduce(s.shape, idx, (d_fold,), jbody, (dr,), where=where, pre=jpre, parallel=s.parallel, loc=s.loc))
     self.tang_ssa[p_res.uid] = dr
 
-  def _jvp_reduce_minmax(self, s: SSAReduce, f: ir.Fold, p_res: SSAVal, out: list[SSAStmt]) -> None:
+  def _jvp_reduce_minmax(self, s: ssa.Reduce, f: ir.Fold, p_res: ssa.Val, out: list[ssa.Stmt]) -> None:
     t = p_res.dtype
     saved = dict(self.tang_ssa)
     idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
     vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
     sm: dict[int, ir.Expr] = {}
     cloned_pre = _clone_ssa_block(s.pre, vm, sm, suffix="_j")
-    jpre: list[SSAStmt] = []
+    jpre: list[ssa.Stmt] = []
     self._jvp_block(cloned_pre, jpre)
     where = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_j")
-    jbody: list[SSAStmt] = []
+    jbody: list[ssa.Stmt] = []
     self._jvp_block(cloned_body, jbody)
     val_c = subst_ssa_expr(f.value, vm, sm)
     dval = self._push_expr(val_c, jbody)
@@ -1417,10 +1402,10 @@ class _JVPBuilder:
     dhit = ops.select(hit, _cast_scalar(dval, t) if dval is not None else _zero_const(t), _zero_const(t))
     f_cnt = _make_simple_fold("add", hit_f, t, _zero_const(t), "ties")
     f_sum = _make_simple_fold("add", dhit, t, _zero_const(t), "dmm")
-    r_cnt = SSAVal(f"ties_{p_res.name}", t)
-    r_sum = SSAVal(f"dsum_{p_res.name}", t)
+    r_cnt = ssa.Val(f"ties_{p_res.name}", t)
+    r_sum = ssa.Val(f"dsum_{p_res.name}", t)
     out.append(
-      SSAReduce(
+      ssa.Reduce(
         s.shape, idx, (f_cnt, f_sum), jbody, (r_cnt, r_sum), where=where, pre=jpre, parallel=s.parallel, loc=s.loc
       )
     )
@@ -1432,11 +1417,11 @@ class _JVPBuilder:
       if dinit is not None:
         tot_sum = _fop("add", t, tot_sum, ops.select(init_hit, _cast_scalar(dinit, t), _zero_const(t)))
     safe_cnt = _fop("max", t, tot_cnt, _one_const(t))
-    dr = SSAVal(f"d_{p_res.name}", t)
-    out.append(SSAConst(dr, _fop("div", t, tot_sum, safe_cnt)))
+    dr = ssa.Val(f"d_{p_res.name}", t)
+    out.append(ssa.Const(dr, _fop("div", t, tot_sum, safe_cnt)))
     self.tang_ssa[p_res.uid] = dr
 
-  def _jvp_reduce_mul(self, s: SSAReduce, f: ir.Fold, p_res: SSAVal, out: list[SSAStmt]) -> None:
+  def _jvp_reduce_mul(self, s: ssa.Reduce, f: ir.Fold, p_res: ssa.Val, out: list[ssa.Stmt]) -> None:
     """Zero-safe JVP for product reduction (exact for 0, 1, or >=2 zeros)."""
     t = p_res.dtype
     z = _zero_const(t)
@@ -1458,10 +1443,10 @@ class _JVPBuilder:
     safe_init = ops.select(init_is_z, one, init_e)
     f_nz = _make_simple_fold("add", ops.select(is_z1, one, z), t, ops.select(init_is_z, one, z), "nz")
     f_np = _make_simple_fold("mul", safe_v1, t, safe_init, "np")
-    r_nz = SSAVal(f"nzeros_{p_res.name}", t)
-    r_np = SSAVal(f"nzprod_{p_res.name}", t)
+    r_nz = ssa.Val(f"nzeros_{p_res.name}", t)
+    r_np = ssa.Val(f"nzprod_{p_res.name}", t)
     out.append(
-      SSAReduce(
+      ssa.Reduce(
         s.shape, idx1, (f_nz, f_np), body1, (r_nz, r_np), where=where1, pre=pre1, parallel=s.parallel, loc=s.loc
       )
     )
@@ -1472,11 +1457,11 @@ class _JVPBuilder:
     vm2: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx2)}
     sm2: dict[int, ir.Expr] = {}
     cloned_pre2 = _clone_ssa_block(s.pre, vm2, sm2, suffix="_m2")
-    jpre2: list[SSAStmt] = []
+    jpre2: list[ssa.Stmt] = []
     self._jvp_block(cloned_pre2, jpre2)
     where2 = None if s.where is None else subst_ssa_expr(s.where, vm2, sm2)
     cloned_body2 = _clone_ssa_block(s.body, vm2, sm2, suffix="_m2")
-    jbody2: list[SSAStmt] = []
+    jbody2: list[ssa.Stmt] = []
     self._jvp_block(cloned_body2, jbody2)
     v2 = _cast_scalar(subst_ssa_expr(f.value, vm2, sm2), t)
     dval = self._push_expr(v2, jbody2)
@@ -1498,17 +1483,19 @@ class _JVPBuilder:
       at_nz_i = ops.select(ops.cmp("eq", r_nz, z), _fop("div", t, r_np, safe_init), z)
       init_term = _fop("mul", t, _cast_scalar(dinit, t), ops.select(init_is_z, at_z_i, at_nz_i))
     f_d = _make_simple_fold("add", term, t, init_term, "dmul")
-    dr = SSAVal(f"d_{p_res.name}", t)
-    out.append(SSAReduce(s.shape, idx2, (f_d,), jbody2, (dr,), where=where2, pre=jpre2, parallel=s.parallel, loc=s.loc))
+    dr = ssa.Val(f"d_{p_res.name}", t)
+    out.append(
+      ssa.Reduce(s.shape, idx2, (f_d,), jbody2, (dr,), where=where2, pre=jpre2, parallel=s.parallel, loc=s.loc)
+    )
     self.tang_ssa[p_res.uid] = dr
 
   def _jvp_reduce_online_lse(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
-    m_res: SSAVal,
-    l_res: SSAVal,
-    out: list[SSAStmt],
+    m_res: ssa.Val,
+    l_res: ssa.Val,
+    out: list[ssa.Stmt],
   ) -> None:
     """Exact JVP of ``online_lse`` ``(m, l)`` matching its tie-splitting VJP."""
     t = m_res.dtype
@@ -1521,11 +1508,11 @@ class _JVPBuilder:
     vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
     sm: dict[int, ir.Expr] = {}
     cloned_pre = _clone_ssa_block(s.pre, vm, sm, suffix="_jlse")
-    jpre: list[SSAStmt] = []
+    jpre: list[ssa.Stmt] = []
     self._jvp_block(cloned_pre, jpre)
     where = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_jlse")
-    jbody: list[SSAStmt] = []
+    jbody: list[ssa.Stmt] = []
     self._jvp_block(cloned_body, jbody)
     x_c = _cast_scalar(subst_ssa_expr(f.value, vm, sm), t)
     w_c = _cast_scalar(subst_ssa_expr(carry.value, vm, sm), t)
@@ -1547,11 +1534,11 @@ class _JVPBuilder:
     f_cnt = _make_simple_fold("add", hit_f, t, z, "lties")
     f_dm = _make_simple_fold("add", dhit, t, z, "ldm")
     f_dl = _make_simple_fold("add", dl_term, t, z, "ldl")
-    r_cnt = SSAVal(f"lties_{m_res.name}", t)
-    r_dm_sum = SSAVal(f"ldmsum_{m_res.name}", t)
-    r_dl_part = SSAVal(f"ldlpart_{l_res.name}", t)
+    r_cnt = ssa.Val(f"lties_{m_res.name}", t)
+    r_dm_sum = ssa.Val(f"ldmsum_{m_res.name}", t)
+    r_dl_part = ssa.Val(f"ldlpart_{l_res.name}", t)
     out.append(
-      SSAReduce(
+      ssa.Reduce(
         s.shape,
         idx,
         (f_cnt, f_dm, f_dl),
@@ -1563,20 +1550,20 @@ class _JVPBuilder:
         loc=s.loc,
       )
     )
-    dm_val = SSAVal(f"d_{m_res.name}", t)
-    dl_val = SSAVal(f"d_{l_res.name}", t)
-    out.append(SSAConst(dm_val, _fop("div", t, r_dm_sum, _fop("max", t, r_cnt, one))))
-    out.append(SSAConst(dl_val, _fop("sub", t, r_dl_part, _fop("mul", t, l_res, dm_val))))
+    dm_val = ssa.Val(f"d_{m_res.name}", t)
+    dl_val = ssa.Val(f"d_{l_res.name}", t)
+    out.append(ssa.Const(dm_val, _fop("div", t, r_dm_sum, _fop("max", t, r_cnt, one))))
+    out.append(ssa.Const(dl_val, _fop("sub", t, r_dl_part, _fop("mul", t, l_res, dm_val))))
     self.tang_ssa[m_res.uid] = dm_val
     self.tang_ssa[l_res.uid] = dl_val
 
   def _jvp_reduce_general(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
-    p_res: SSAVal,
-    c_res: tuple[SSAVal, ...],
-    out: list[SSAStmt],
+    p_res: ssa.Val,
+    c_res: tuple[ssa.Val, ...],
+    out: list[ssa.Stmt],
   ) -> None:
     """General coupled-carry JVP for any custom ``ir.Fold`` + ``Carry`` combiner."""
     saved_ssa = dict(self.tang_ssa)
@@ -1585,15 +1572,15 @@ class _JVPBuilder:
     vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
     sm: dict[int, ir.Expr] = {}
     cloned_pre = _clone_ssa_block(s.pre, vm, sm, suffix="_jg")
-    pre: list[SSAStmt] = []
+    pre: list[ssa.Stmt] = []
     self._jvp_block(cloned_pre, pre)
     where = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_jg")
-    jbody: list[SSAStmt] = []
+    jbody: list[ssa.Stmt] = []
     self._jvp_block(cloned_body, jbody)
 
     f_clone = _clone_fold(f, vm, sm)
-    all_fields: list[tuple[SSAVal, ir.Var, ir.Var, ir.Expr, ir.Expr, ir.Expr | None]] = [
+    all_fields: list[tuple[ssa.Val, ir.Var, ir.Var, ir.Expr, ir.Expr, ir.Expr | None]] = [
       (p_res, f_clone.a, f_clone.b, f_clone.value, f_clone.combined, f_clone.init)
     ]
     for cr, c in zip(c_res, f_clone.carries):
@@ -1621,10 +1608,10 @@ class _JVPBuilder:
     ssa_to_var: dict[int, ir.Expr] = {}
 
     def _push_ir_expr(expr: ir.Expr) -> ir.Expr | None:
-      tmp_blk: list[SSAStmt] = []
+      tmp_blk: list[ssa.Stmt] = []
       res = self._push_expr(expr, tmp_blk)
       for st in tmp_blk:
-        assert isinstance(st, SSAConst)
+        assert isinstance(st, ssa.Const)
         nv = ir.Var(st.result.name, st.result.dtype)
         rhs = subst_ssa_expr(st.value, ssa_map=ssa_to_var)
         comb_stmts.append(ir.Assign(nv, rhs))
@@ -1643,7 +1630,7 @@ class _JVPBuilder:
           self.tang_var[st.var.uid] = dv
 
     extra_carries: list[ir.Carry] = []
-    extra_results: list[SSAVal] = []
+    extra_results: list[ssa.Val] = []
     for k in float_fields:
       rv, _, _, val_e, comb_e, init_e = all_fields[k]
       t = rv.dtype
@@ -1661,7 +1648,7 @@ class _JVPBuilder:
           init=_cast_scalar(dinit, t) if dinit is not None else (_zero_const(t) if init_e is not None else None),
         )
       )
-      extra_results.append(SSAVal(f"d_{rv.name}", t))
+      extra_results.append(ssa.Val(f"d_{rv.name}", t))
 
     self.tang_ssa = saved_ssa
     self.tang_var = saved_var
@@ -1678,9 +1665,9 @@ class _JVPBuilder:
       empty=f_clone.empty,
       carries=[*f_clone.carries, *extra_carries],
     )
-    primal_clones = [SSAVal(f"{rv.name}_jp", rv.ty) for rv, *_ in all_fields]
+    primal_clones = [ssa.Val(f"{rv.name}_jp", rv.ty) for rv, *_ in all_fields]
     out.append(
-      SSAReduce(
+      ssa.Reduce(
         s.shape,
         idx,
         (coupled_fold,),
@@ -1695,8 +1682,8 @@ class _JVPBuilder:
     for k, dr in zip(float_fields, extra_results):
       self.tang_ssa[all_fields[k][0].uid] = dr
 
-  def _jvp_recur(self, s: SSARecur, out: list[SSAStmt]) -> None:
-    """Coupled primal + tangent ``SSARecur`` with identical causal offsets and normal."""
+  def _jvp_recur(self, s: ssa.Recur, out: list[ssa.Stmt]) -> None:
+    """Coupled primal + tangent ``ssa.Recur`` with identical causal offsets and normal."""
     # If represented via scan_fold (1D lifted scan), normalize into predecessors + next_vals first
     if s.scan_fold is not None:
       s = _normalize_scan_recur(s)
@@ -1723,7 +1710,7 @@ class _JVPBuilder:
     # Extend init_regions
     new_inits: list[RecurInitRegion] = []
     for reg in s.init_regions:
-      reg_body: list[SSAStmt] = []
+      reg_body: list[ssa.Stmt] = []
       reg_saved_ssa = dict(self.tang_ssa)
       self._jvp_block(reg.body, reg_body)
       d_vals: list[ir.Expr] = []
@@ -1743,7 +1730,7 @@ class _JVPBuilder:
       new_initial = (*s.initial, *d_init)
 
     # Differentiate step_body and next_vals
-    step_out: list[SSAStmt] = []
+    step_out: list[ssa.Stmt] = []
     self._jvp_block(s.step_body, step_out)
     d_next: list[ir.Expr] = []
     for k in float_fields:
@@ -1751,7 +1738,7 @@ class _JVPBuilder:
       d_next.append(_cast_scalar(dn, s.fields[k]) if dn is not None else _zero_const(s.fields[k]))
 
     new_fields = (*s.fields, *(s.fields[k] for k in float_fields))
-    d_results = tuple(SSAVal(f"d_{s.results[k].name}", s.results[k].ty) for k in float_fields)
+    d_results = tuple(ssa.Val(f"d_{s.results[k].name}", s.results[k].ty) for k in float_fields)
     new_results = (*s.results, *d_results)
 
     self.tang_ssa = saved_ssa
@@ -1760,7 +1747,7 @@ class _JVPBuilder:
       self.tang_ssa[s.results[k].uid] = dr
 
     out.append(
-      SSARecur(
+      ssa.Recur(
         shape=s.shape,
         indices=s.indices,
         offsets=s.offsets,
@@ -1780,26 +1767,26 @@ class _JVPBuilder:
       )
     )
 
-  def _jvp_expand(self, s: SSAExpand, out: list[SSAStmt]) -> None:
+  def _jvp_expand(self, s: ssa.Expand, out: list[ssa.Stmt]) -> None:
     if s.is_filter:
       # 0/1 filter produces integer indices + total count (zero float tangent)
       out.append(s)
       return
 
     saved_ssa = dict(self.tang_ssa)
-    new_emit_body: list[SSAStmt] = []
+    new_emit_body: list[ssa.Stmt] = []
     self._jvp_block(s.emit_body, new_emit_body)
 
-    new_flats: list[SSAVal] = list(s.flat_results)
+    new_flats: list[ssa.Val] = list(s.flat_results)
     new_emit_exprs: list[ir.Expr] = list(s.emit_exprs)
-    added: list[tuple[SSAVal, SSAVal]] = []
+    added: list[tuple[ssa.Val, ssa.Val]] = []
     for fr, ee in zip(s.flat_results, s.emit_exprs):
       if not _is_float_val(fr):
         continue
       de = self._push_expr(ee, new_emit_body)
       if de is not None:
         assert isinstance(fr.ty, TensorType)
-        dfr = SSAVal(f"d_{fr.name}", fr.ty)
+        dfr = ssa.Val(f"d_{fr.name}", fr.ty)
         new_flats.append(dfr)
         new_emit_exprs.append(_cast_scalar(de, fr.dtype))
         added.append((fr, dfr))
@@ -1808,9 +1795,9 @@ class _JVPBuilder:
     for fr, dfr in added:
       self.tang_ssa[fr.uid] = dfr
 
-    flat_arg: SSAVal | tuple[SSAVal, ...] = new_flats[0] if len(new_flats) == 1 else tuple(new_flats)
+    flat_arg: ssa.Val | tuple[ssa.Val, ...] = new_flats[0] if len(new_flats) == 1 else tuple(new_flats)
     out.append(
-      SSAExpand(
+      ssa.Expand(
         shape=s.shape,
         indices=s.indices,
         count_body=s.count_body,
@@ -1828,22 +1815,22 @@ class _JVPBuilder:
       )
     )
 
-  def _jvp_scatter(self, s: SSAScatter, out: list[SSAStmt]) -> None:
+  def _jvp_scatter(self, s: ssa.Scatter, out: list[ssa.Stmt]) -> None:
     out.append(s)
     saved_ssa = dict(self.tang_ssa)
     idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
     vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
     sm: dict[int, ir.Expr] = {}
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_js")
-    jbody: list[SSAStmt] = []
+    jbody: list[ssa.Stmt] = []
     self._jvp_block(cloned_body, jbody)
     dests_c = tuple(subst_ssa_expr(d, vm, sm) for d in s.dests)
     where_c = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
 
-    d_inits: list[SSAVal] = []
-    d_updates: list[SSAScatterUpdate] = []
-    d_results: list[SSAVal] = []
-    res_pairs: list[tuple[SSAVal, SSAVal]] = []
+    d_inits: list[ssa.Val] = []
+    d_updates: list[ssa.ScatterUpdate] = []
+    d_results: list[ssa.Val] = []
+    res_pairs: list[tuple[ssa.Val, ssa.Val]] = []
 
     for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
       if not _is_float_val(res_t):
@@ -1852,7 +1839,7 @@ class _JVPBuilder:
       if op_name == "fold" and u.fold is not None and u.fold.op is not None:
         op_name = u.fold.op
       if op_name not in ("add", "assign"):
-        raise UnsupportedError(f"ssa_jvp does not support SSAScatter op {op_name!r}")
+        raise UnsupportedError(f"ssa_jvp does not support ssa.Scatter op {op_name!r}")
       d_init = saved_ssa.get(init_t.uid)
       u_val_c = subst_ssa_expr(u.value, vm, sm)
       d_val = self._push_expr(u_val_c, jbody)
@@ -1862,9 +1849,9 @@ class _JVPBuilder:
       if d_init is None:
         d_init = _emit_zero_tensor(out, init_t.ty, f"dz_{init_t.name}")
       d_val_e = _cast_scalar(d_val, res_t.dtype) if d_val is not None else _zero_const(res_t.dtype)
-      d_res = SSAVal(f"d_{res_t.name}", res_t.ty)
+      d_res = ssa.Val(f"d_{res_t.name}", res_t.ty)
       d_inits.append(d_init)
-      d_updates.append(SSAScatterUpdate(d_val_e, op_name))
+      d_updates.append(ssa.ScatterUpdate(d_val_e, op_name))
       d_results.append(d_res)
       res_pairs.append((res_t, d_res))
 
@@ -1874,10 +1861,10 @@ class _JVPBuilder:
 
     for r, dr in res_pairs:
       self.tang_ssa[r.uid] = dr
-    init_arg: SSAVal | tuple[SSAVal, ...] = d_inits[0] if len(d_inits) == 1 else tuple(d_inits)
-    res_arg: SSAVal | tuple[SSAVal, ...] = d_results[0] if len(d_results) == 1 else tuple(d_results)
+    init_arg: ssa.Val | tuple[ssa.Val, ...] = d_inits[0] if len(d_inits) == 1 else tuple(d_inits)
+    res_arg: ssa.Val | tuple[ssa.Val, ...] = d_results[0] if len(d_results) == 1 else tuple(d_results)
     out.append(
-      SSAScatter(
+      ssa.Scatter(
         shape=s.shape,
         indices=idx,
         updates=tuple(d_updates),
@@ -1894,18 +1881,18 @@ class _JVPBuilder:
       )
     )
 
-  def build(self) -> SSAFunction:
-    # Clone the primal function body so original SSAFunction is never mutated
+  def build(self) -> ssa.Function:
+    # Clone the primal function body so original ssa.Function is never mutated
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
-    primal_params: list[SSAVal | ir.Var | ir.ArrayParam] = []
+    primal_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     for p in self.fn.params:
       if isinstance(p, ir.Var):
         nv = ir.Var(p.name, p.type)
         vm[p.uid] = nv
         primal_params.append(nv)
-      elif isinstance(p, SSAVal):
-        nv_ssa = SSAVal(p.name, _clone_ssa_ty(p.ty, vm, sm))
+      elif isinstance(p, ssa.Val):
+        nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
         sm[p.uid] = nv_ssa
         primal_params.append(nv_ssa)
       else:
@@ -1914,20 +1901,20 @@ class _JVPBuilder:
     # Create tangent params for wrt entries
     for idx in self.wrt_indices:
       p = primal_params[idx]
-      assert isinstance(p, SSAVal)
-      tp = SSAVal(f"t_{p.name}", p.ty)
+      assert isinstance(p, ssa.Val)
+      tp = ssa.Val(f"t_{p.name}", p.ty)
       self.tangent_params.append(tp)
       self.tang_ssa[p.uid] = tp
 
     cloned_body = _clone_ssa_block(self.fn.body, vm, sm)
     cloned_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in self.fn.results]
 
-    out_body: list[SSAStmt] = []
+    out_body: list[ssa.Stmt] = []
     self._jvp_block(cloned_body, out_body)
 
     out_tangents: list[ir.Expr] = []
     for r in cloned_results:
-      if isinstance(r, SSAVal) and r.is_tensor:
+      if isinstance(r, ssa.Val) and r.is_tensor:
         dt = self.tang_ssa.get(r.uid)
         if dt is None:
           assert isinstance(r.ty, TensorType)
@@ -1943,7 +1930,7 @@ class _JVPBuilder:
       else:
         raise UnsupportedError(f"unsupported result type in ssa_jvp: {type(r).__name__}")
 
-    jvp_fn = SSAFunction(
+    jvp_fn = ssa.Function(
       name=self.name,
       params=[*primal_params, *self.tangent_params],
       body=out_body,
@@ -1963,8 +1950,8 @@ class _JVPBuilder:
     return jvp_fn
 
 
-def _normalize_scan_recur(s: SSARecur) -> SSARecur:
-  """Normalize a 1D ``SSARecur`` with ``scan_fold`` into explicit ``predecessors`` + ``next_vals``."""
+def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
+  """Normalize a 1D ``ssa.Recur`` with ``scan_fold`` into explicit ``predecessors`` + ``next_vals``."""
   assert s.scan_fold is not None
   f = s.scan_fold
   fields: list[ScalarType] = [f.a.type.strong, *(c.a.type.strong for c in f.carries)]
@@ -1977,11 +1964,11 @@ def _normalize_scan_recur(s: SSARecur) -> SSARecur:
   bvm: dict[int, ir.Expr] = {f.b.uid: f.value}
   for c in f.carries:
     bvm[c.b.uid] = c.value
-  step_body: list[SSAStmt] = list(s.step_body)
+  step_body: list[ssa.Stmt] = list(s.step_body)
   for st in f.combine:
     if isinstance(st, ir.Assign):
-      nv = SSAVal(st.var.name, st.var.type.strong)
-      step_body.append(SSAConst(nv, subst_ssa_expr(st.value, bvm)))
+      nv = ssa.Val(st.var.name, st.var.type.strong)
+      step_body.append(ssa.Const(nv, subst_ssa_expr(st.value, bvm)))
       bvm[st.var.uid] = nv
     else:
       raise UnsupportedError(f"unsupported statement in scan_fold.combine: {type(st).__name__}")
@@ -1989,7 +1976,7 @@ def _normalize_scan_recur(s: SSARecur) -> SSARecur:
     subst_ssa_expr(f.combined, bvm),
     *(subst_ssa_expr(c.combined, bvm) for c in f.carries),
   )
-  return SSARecur(
+  return ssa.Recur(
     shape=s.shape,
     indices=s.indices,
     offsets=s.offsets,
@@ -2009,26 +1996,26 @@ def _normalize_scan_recur(s: SSARecur) -> SSARecur:
 
 
 def ssa_jvp(
-  ssa_fn: SSAFunction,
-  wrt: Sequence[int | SSAVal] | None = None,
+  ssa_fn: ssa.Function,
+  wrt: Sequence[int | ssa.Val] | None = None,
   *,
   name: str | None = None,
-) -> SSAFunction:
-  """Structural forward-mode AD (JVP) directly on a 5-op :class:`~parakeet.ssa.ir.SSAFunction`.
+) -> ssa.Function:
+  """Structural forward-mode AD (JVP) directly on a 5-op :class:`~parakeet.ssa.ir.Function`.
 
   Parameters
   ----------
   ssa_fn:
     Input 5-op SSA function (direct or lifted via :func:`~parakeet.ssa.lift.lift_ir_to_ssa`).
   wrt:
-    Parameter indices or ``SSAVal`` parameters to differentiate with respect to.
-    Defaults to all float-typed ``SSAVal`` parameters.
+    Parameter indices or ``ssa.Val`` parameters to differentiate with respect to.
+    Defaults to all float-typed ``ssa.Val`` parameters.
   name:
-    Optional name for the returned JVP ``SSAFunction``.
+    Optional name for the returned JVP ``ssa.Function``.
 
   Returns
   -------
-  SSAFunction
+  ssa.Function
     Function with parameters ``[*primal_params, *tangent_params]`` returning
     ``[*primal_results, *tangent_results]``.
   """
@@ -2044,7 +2031,7 @@ def ssa_jvp(
 
 @dataclass
 class _RecurCheckpointInfo:
-  """O(sqrt(span)) hyperplane checkpointing schedule metadata for ``SSARecur``."""
+  """O(sqrt(span)) hyperplane checkpointing schedule metadata for ``ssa.Recur``."""
 
   rank: int
   offsets: tuple[tuple[int, ...], ...]
@@ -2061,9 +2048,9 @@ class _DomainPullback:
   """Collected cotangent contributions from differentiating a body over ``(shape, indices)``."""
 
   # TensorRead contributions: list of (target_tensor, coords, d_val_expr)
-  tensor_contribs: list[tuple[SSAVal, tuple[ir.Expr, ...], ir.Expr]] = field(default_factory=list)
+  tensor_contribs: list[tuple[ssa.Val, tuple[ir.Expr, ...], ir.Expr]] = field(default_factory=list)
   # Scalar contributions: dict of scalar_uid -> (scalar_val, list[d_val_expr])
-  scalar_contribs: dict[int, tuple[SSAVal, list[ir.Expr]]] = field(default_factory=dict)
+  scalar_contribs: dict[int, tuple[ssa.Val, list[ir.Expr]]] = field(default_factory=dict)
   # Var contributions (for recur predecessors): dict of var_uid -> (ir.Var, list[d_val_expr])
   var_contribs: dict[int, tuple[ir.Var, list[ir.Expr]]] = field(default_factory=dict)
 
@@ -2073,7 +2060,7 @@ class _VJPBuilder:
 
   def __init__(
     self,
-    fn: SSAFunction,
+    fn: ssa.Function,
     wrt_indices: list[int],
     *,
     rematerialize: bool,
@@ -2089,28 +2076,28 @@ class _VJPBuilder:
     self.name = name
 
     # Populated during build()
-    self.fwd_body: list[SSAStmt] = []
-    self.bwd_body: list[SSAStmt] = []
+    self.fwd_body: list[ssa.Stmt] = []
+    self.bwd_body: list[ssa.Stmt] = []
     self.remat_set: set[int] = set()
-    # Forward SSAVal.uid -> defining SSAMap stmt (in cloned forward graph)
-    self.map_defs: dict[int, SSAMap] = {}
-    # Cached rematerialized backward SSAVal for forward remat uids (and reverse map for cotangent routing!)
-    self.remat_cache: dict[int, SSAVal] = {}
-    self.remat_to_orig: dict[int, SSAVal] = {}
-    # Forward SSAVal.uid -> current accumulated cotangent (SSAVal tensor or scalar expr)
+    # Forward ssa.Val.uid -> defining ssa.Map stmt (in cloned forward graph)
+    self.map_defs: dict[int, ssa.Map] = {}
+    # Cached rematerialized backward ssa.Val for forward remat uids (and reverse map for cotangent routing!)
+    self.remat_cache: dict[int, ssa.Val] = {}
+    self.remat_to_orig: dict[int, ssa.Val] = {}
+    # Forward ssa.Val.uid -> current accumulated cotangent (ssa.Val tensor or scalar expr)
     self.adj: dict[int, ir.Expr] = {}
-    # Forward/cloned SSAVal.uid -> SSAVal metadata (for reconstructing types/names in _vjp_if merges)
-    self.val_by_uid: dict[int, SSAVal] = {}
-    # Checkpointing metadata per SSARecur result uid
+    # Forward/cloned ssa.Val.uid -> ssa.Val metadata (for reconstructing types/names in _vjp_if merges)
+    self.val_by_uid: dict[int, ssa.Val] = {}
+    # Checkpointing metadata per ssa.Recur result uid
     self.recur_checkpoints: dict[int, _RecurCheckpointInfo] = {}
-    # For scalar-returning SSARecur: map forward recur stmt id -> materialized tensor grid results
-    self.recur_grids: dict[int, tuple[SSAVal, ...]] = {}
+    # For scalar-returning ssa.Recur: map forward recur stmt id -> materialized tensor grid results
+    self.recur_grids: dict[int, tuple[ssa.Val, ...]] = {}
 
   # ---- Rematerialization resolution ---------------------------------------
 
-  def _resolve_primal_val(self, v: SSAVal) -> SSAVal:
+  def _resolve_primal_val(self, v: ssa.Val) -> ssa.Val:
     """Return ``v`` directly if saved as a residual, or rematerialize its producer
-    ``SSAMap`` inside ``self.bwd_body`` if ``v.uid in self.remat_set``."""
+    ``ssa.Map`` inside ``self.bwd_body`` if ``v.uid in self.remat_set``."""
     if v.uid not in self.remat_set:
       return v
     if v.uid in self.remat_cache:
@@ -2124,7 +2111,7 @@ class _VJPBuilder:
       if ext.uid in self.remat_set:
         remat_sm[ext.uid] = self._resolve_primal_val(ext)
     cloned = _clone_ssa_stmt(src_map, {}, remat_sm, suffix="_remat")
-    assert isinstance(cloned, SSAMap)
+    assert isinstance(cloned, ssa.Map)
     self.bwd_body.append(cloned)
     for orig_r, remat_r in zip(src_map.results, cloned.results):
       self.remat_cache[orig_r.uid] = remat_r
@@ -2138,13 +2125,13 @@ class _VJPBuilder:
       return e
     remat_map: dict[int, ir.Expr] = {}
     for node in walk_ssa_expr(e):
-      if isinstance(node, SSAVal) and node.uid in self.remat_set:
+      if isinstance(node, ssa.Val) and node.uid in self.remat_set:
         remat_map[node.uid] = self._resolve_primal_val(node)
     if not remat_map:
       return e
     return subst_ssa_expr(e, ssa_map=remat_map)
 
-  def _resolve_stmt_remat(self, s: SSAStmt) -> dict[int, ir.Expr]:
+  def _resolve_stmt_remat(self, s: ssa.Stmt) -> dict[int, ir.Expr]:
     """Return an ``ssa_map`` remapping all rematerializable forward tensors read by ``s``."""
     if not self.remat_set:
       return {}
@@ -2156,7 +2143,7 @@ class _VJPBuilder:
 
   # ---- Cotangent accumulation ---------------------------------------------
 
-  def _add_scalar_adj(self, target: SSAVal, contrib: ir.Expr) -> None:
+  def _add_scalar_adj(self, target: ssa.Val, contrib: ir.Expr) -> None:
     if not _is_float_val(target):
       return
     self.val_by_uid.setdefault(target.uid, target)
@@ -2168,7 +2155,7 @@ class _VJPBuilder:
     else:
       self.adj[target.uid] = _emit_const(self.bwd_body, _fop("add", t, prev, c), f"g_{target.name}")
 
-  def _add_tensor_adj(self, target: SSAVal, contrib: SSAVal) -> None:
+  def _add_tensor_adj(self, target: ssa.Val, contrib: ssa.Val) -> None:
     target = self.remat_to_orig.get(target.uid, target)
     if not _is_float_val(target):
       return
@@ -2178,12 +2165,12 @@ class _VJPBuilder:
     if prev is None:
       self.adj[target.uid] = contrib
       return
-    assert isinstance(prev, SSAVal) and prev.is_tensor
+    assert isinstance(prev, ssa.Val) and prev.is_tensor
     idx = tuple(ir.Var(f"ai{k}", Int64) for k in range(target.ty.ndim))
     t = target.dtype
-    out_v = SSAVal(f"g_{target.name}", target.ty)
+    out_v = ssa.Val(f"g_{target.name}", target.ty)
     self.bwd_body.append(
-      SSAMap(
+      ssa.Map(
         shape=target.ty.shape,
         indices=idx,
         body=[],
@@ -2193,11 +2180,11 @@ class _VJPBuilder:
     )
     self.adj[target.uid] = out_v
 
-  def _ensure_tensor_adj(self, target: SSAVal) -> SSAVal:
+  def _ensure_tensor_adj(self, target: ssa.Val) -> ssa.Val:
     target = self.remat_to_orig.get(target.uid, target)
     self.val_by_uid.setdefault(target.uid, target)
     cur = self.adj.get(target.uid)
-    if isinstance(cur, SSAVal) and cur.is_tensor:
+    if isinstance(cur, ssa.Val) and cur.is_tensor:
       return cur
     assert isinstance(target.ty, TensorType)
     z = _emit_zero_tensor(self.bwd_body, target.ty, f"g0_{target.name}")
@@ -2210,7 +2197,7 @@ class _VJPBuilder:
     self,
     domain_shape: tuple[ir.Expr, ...],
     domain_indices: tuple[ir.Var, ...],
-    local_stmts: list[SSAStmt],
+    local_stmts: list[ssa.Stmt],
     pb: _DomainPullback,
     where: ir.Expr | None = None,
   ) -> None:
@@ -2220,18 +2207,18 @@ class _VJPBuilder:
     * **Rule 1 (Pure coordinate projection / permutation)**:
       When ``TensorGet(X, coords)`` uses distinct loop vars from ``domain_indices``
       whose extents match ``X.shape``, emits:
-        - ``SSAMap(X.shape, ...)`` when no axes are reduced (elementwise / transpose),
-        - ``SSAMap(X.shape, ..., SSAReduce(free_shape, add, ...))`` when axes are
+        - ``ssa.Map(X.shape, ...)`` when no axes are reduced (elementwise / transpose),
+        - ``ssa.Map(X.shape, ..., ssa.Reduce(free_shape, add, ...))`` when axes are
           reduced (broadcasts, matmul, attention contractions ``dQ, dK, dV, dP, D``!).
     * **Rule 2 (General / repeated / indirect / sliced / affine coords)**:
-      Emits ``SSAScatter(domain_shape, Fold(add), coords, dVal, init=dX)`` —
+      Emits ``ssa.Scatter(domain_shape, Fold(add), coords, dVal, init=dX)`` —
       handling repeated gathers, partial injective slices, diagonals, and
       arbitrary indirect indexing with exact duplicate accumulation!
     """
     idx_pos = {v.uid: k for k, v in enumerate(domain_indices)}
 
     # Group tensor contributions by (orig_target.uid, exact coords structural key)
-    grouped_tensors: list[tuple[SSAVal, tuple[ir.Expr, ...], list[ir.Expr]]] = []
+    grouped_tensors: list[tuple[ssa.Val, tuple[ir.Expr, ...], list[ir.Expr]]] = []
     group_map: dict[tuple, int] = {}
     for raw_tgt, coords, dval in pb.tensor_contribs:
       tgt = self.remat_to_orig.get(raw_tgt.uid, raw_tgt)
@@ -2279,17 +2266,17 @@ class _VJPBuilder:
           vm[domain_indices[ax_pos].uid] = nv
 
         if not free_axes:
-          # Bijective identity or axis transpose -> pure SSAMap!
+          # Bijective identity or axis transpose -> pure ssa.Map!
           cloned_local = _clone_ssa_block(local_stmts, vm, sm, suffix="_bm")
           val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm, sm), t)
           if where is not None:
             w_e = subst_ssa_expr(where, vm, sm)
             val_e = ops.select(w_e, val_e, _zero_const(t))
-          res_v = SSAVal(f"g_{tgt.name}", tgt.ty)
-          self.bwd_body.append(SSAMap(tgt.ty.shape, out_idx, cloned_local, (res_v,), (val_e,)))
+          res_v = ssa.Val(f"g_{tgt.name}", tgt.ty)
+          self.bwd_body.append(ssa.Map(tgt.ty.shape, out_idx, cloned_local, (res_v,), (val_e,)))
           self._add_tensor_adj(tgt, res_v)
         else:
-          # Contraction / unbroadcast -> SSAMap(tgt.shape) containing SSAReduce(free_shape, add)!
+          # Contraction / unbroadcast -> ssa.Map(tgt.shape) containing ssa.Reduce(free_shape, add)!
           free_shape = tuple(domain_shape[k] for k in free_axes)
           free_idx = tuple(ir.Var(f"rk{k}", Int64) for k in range(len(free_axes)))
           for ax_pos, nv in zip(free_axes, free_idx):
@@ -2298,13 +2285,13 @@ class _VJPBuilder:
           val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm, sm), t)
           w_e = None if where is None else subst_ssa_expr(where, vm, sm)
           fold = _make_simple_fold("add", val_e, t, _zero_const(t), "badd")
-          red_out = SSAVal(f"gr_{tgt.name}", t)
-          red_stmt = SSAReduce(free_shape, free_idx, (fold,), cloned_local, (red_out,), where=w_e, parallel=False)
-          res_v = SSAVal(f"g_{tgt.name}", tgt.ty)
-          self.bwd_body.append(SSAMap(tgt.ty.shape, out_idx, [red_stmt], (res_v,), (red_out,)))
+          red_out = ssa.Val(f"gr_{tgt.name}", t)
+          red_stmt = ssa.Reduce(free_shape, free_idx, (fold,), cloned_local, (red_out,), where=w_e, parallel=False)
+          res_v = ssa.Val(f"g_{tgt.name}", tgt.ty)
+          self.bwd_body.append(ssa.Map(tgt.ty.shape, out_idx, [red_stmt], (res_v,), (red_out,)))
           self._add_tensor_adj(tgt, res_v)
       else:
-        # Rule 2: General / repeated gather / partial slice / indirect / diagonal -> SSAScatter(add)!
+        # Rule 2: General / repeated gather / partial slice / indirect / diagonal -> ssa.Scatter(add)!
         vm = {}
         sm = {}
         sc_idx = tuple(ir.Var(f"si{k}", Int64) for k in range(len(domain_indices)))
@@ -2315,12 +2302,12 @@ class _VJPBuilder:
         dests_e = tuple(subst_ssa_expr(c, vm, sm) for c in coords)
         w_e = None if where is None else subst_ssa_expr(where, vm, sm)
         init_t = self._ensure_tensor_adj(tgt)
-        out_t = SSAVal(f"g_{tgt.name}", tgt.ty)
+        out_t = ssa.Val(f"g_{tgt.name}", tgt.ty)
         self.bwd_body.append(
-          SSAScatter(
+          ssa.Scatter(
             shape=domain_shape,
             indices=sc_idx,
-            updates=(SSAScatterUpdate(val_e, "add"),),
+            updates=(ssa.ScatterUpdate(val_e, "add"),),
             dests=dests_e,
             init_tensor=init_t,
             result=out_t,
@@ -2331,7 +2318,7 @@ class _VJPBuilder:
         )
         self.adj[tgt.uid] = out_t
 
-    # Outer scalar contributions -> SSAReduce(domain_shape, add)
+    # Outer scalar contributions -> ssa.Reduce(domain_shape, add)
     for _, (sv, dvals) in pb.scalar_contribs.items():
       if not _is_float_val(sv):
         continue
@@ -2348,23 +2335,23 @@ class _VJPBuilder:
       val_e = _cast_scalar(subst_ssa_expr(summed, vm, sm), t)
       w_e = None if where is None else subst_ssa_expr(where, vm, sm)
       fold = _make_simple_fold("add", val_e, t, _zero_const(t), "bsadd")
-      red_v = SSAVal(f"gs_{sv.name}", t)
-      self.bwd_body.append(SSAReduce(domain_shape, r_idx, (fold,), cloned_local, (red_v,), where=w_e, parallel=True))
+      red_v = ssa.Val(f"gs_{sv.name}", t)
+      self.bwd_body.append(ssa.Reduce(domain_shape, r_idx, (fold,), cloned_local, (red_v,), where=w_e, parallel=True))
       self._add_scalar_adj(sv, red_v)
 
   # ---- Local scalar-block backpropagation ---------------------------------
 
   def _backprop_local_stmts(
     self,
-    stmts: list[SSAStmt],
+    stmts: list[ssa.Stmt],
     local_adj: dict[int, ir.Expr],
-    local_out: list[SSAStmt],
+    local_out: list[ssa.Stmt],
     pb: _DomainPullback,
     internal_uids: set[int],
   ) -> None:
     """Backpropagate ``local_adj`` in reverse through pure scalar local statements."""
 
-    def _on_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in internal_uids:
         prev = local_adj.get(v.uid)
         if prev is None:
@@ -2391,37 +2378,37 @@ class _VJPBuilder:
         pb.tensor_contribs.append((g.tensor, g.coords, a))
 
     for st in reversed(stmts):
-      if isinstance(st, SSAConst):
+      if isinstance(st, ssa.Const):
         adj_v = local_adj.get(st.result.uid)
         if adj_v is not None:
           backprop_ssa(st.value, adj_v, local_out, _on_ssa, _on_var, _on_get, bound=st.result)
-      elif isinstance(st, SSAIf):
+      elif isinstance(st, ssa.If):
         active_phis = [
           (p, local_adj[p.result.uid]) for p in st.phis if p.result.uid in local_adj and _is_float_val(p.result)
         ]
         if not active_phis:
           continue
 
-        def _sum_branch_exprs(exprs: list[ir.Expr], t: ScalarType, out_blk: list[SSAStmt], name: str) -> SSAVal:
+        def _sum_branch_exprs(exprs: list[ir.Expr], t: ScalarType, out_blk: list[ssa.Stmt], name: str) -> ssa.Val:
           acc = _cast_scalar(exprs[0], t)
           for ex in exprs[1:]:
             acc = _fop("add", t, acc, _cast_scalar(ex, t))
           return _emit_const(out_blk, acc, name)
 
         def _run_local_branch(
-          branch_stmts: list[SSAStmt],
+          branch_stmts: list[ssa.Stmt],
           is_then: bool,
           suffix: str,
-        ) -> tuple[list[SSAStmt], dict[int, ir.Expr], _DomainPullback, set[int]]:
+        ) -> tuple[list[ssa.Stmt], dict[int, ir.Expr], _DomainPullback, set[int]]:
           sm: dict[int, ir.Expr] = {}
           cloned_br = _clone_ssa_block(branch_stmts, {}, sm, suffix=suffix)
           br_uids = {v.uid for sub in walk_ssa_stmts(cloned_br) for v in ssa_stmt_defs(sub)}
-          br_out: list[SSAStmt] = list(cloned_br)
+          br_out: list[ssa.Stmt] = list(cloned_br)
           br_adj: dict[int, ir.Expr] = {}
           br_pb = _DomainPullback()
           br_internal = internal_uids | br_uids
 
-          def _br_on_ssa(v: SSAVal, a: ir.Expr) -> None:
+          def _br_on_ssa(v: ssa.Val, a: ir.Expr) -> None:
             if v.uid in br_internal:
               prev = br_adj.get(v.uid)
               if prev is None:
@@ -2457,10 +2444,10 @@ class _VJPBuilder:
         bwd_then, then_adj, then_pb, then_uids = _run_local_branch(st.then, True, "_lbt")
         bwd_else, else_adj, else_pb, else_uids = _run_local_branch(st.orelse, False, "_lbe")
         br_local_uids = then_uids | else_uids
-        bwd_phis: list[SSAPhi] = []
+        bwd_phis: list[ssa.Phi] = []
 
-        # 1. Merge outer internal SSAVal adjoint contributions
-        outer_local_updates: list[tuple[int, SSAVal, ScalarType]] = []
+        # 1. Merge outer internal ssa.Val adjoint contributions
+        outer_local_updates: list[tuple[int, ssa.Val, ScalarType]] = []
         for u in dict.fromkeys([*then_adj.keys(), *else_adj.keys()]):
           if u in br_local_uids:
             continue
@@ -2470,9 +2457,9 @@ class _VJPBuilder:
           assert sample is not None and isinstance(sample.type, ScalarType)
           t = sample.type.strong
           z = _zero_const(t)
-          mv = SSAVal(f"la_if_{u}", t)
+          mv = ssa.Val(f"la_if_{u}", t)
           bwd_phis.append(
-            SSAPhi(
+            ssa.Phi(
               mv,
               _cast_scalar(tv, t) if tv is not None else z,
               _cast_scalar(ev, t) if ev is not None else z,
@@ -2481,7 +2468,7 @@ class _VJPBuilder:
           outer_local_updates.append((u, mv, t))
 
         # 2. Merge outer scalar contributions
-        outer_scalar_updates: list[tuple[SSAVal, SSAVal]] = []
+        outer_scalar_updates: list[tuple[ssa.Val, ssa.Val]] = []
         for u in dict.fromkeys([*then_pb.scalar_contribs.keys(), *else_pb.scalar_contribs.keys()]):
           t_ent = then_pb.scalar_contribs.get(u)
           e_ent = else_pb.scalar_contribs.get(u)
@@ -2490,12 +2477,12 @@ class _VJPBuilder:
           z = _zero_const(t)
           t_e = _sum_branch_exprs(t_ent[1], t, bwd_then, f"ls_{sv.name}") if t_ent is not None else z
           e_e = _sum_branch_exprs(e_ent[1], t, bwd_else, f"ls_{sv.name}") if e_ent is not None else z
-          mv = SSAVal(f"ls_if_{sv.name}", t)
-          bwd_phis.append(SSAPhi(mv, t_e, e_e))
+          mv = ssa.Val(f"ls_if_{sv.name}", t)
+          bwd_phis.append(ssa.Phi(mv, t_e, e_e))
           outer_scalar_updates.append((sv, mv))
 
         # 3. Merge outer ir.Var contributions
-        outer_var_updates: list[tuple[ir.Var, SSAVal]] = []
+        outer_var_updates: list[tuple[ir.Var, ssa.Val]] = []
         for u in dict.fromkeys([*then_pb.var_contribs.keys(), *else_pb.var_contribs.keys()]):
           t_ent_v = then_pb.var_contribs.get(u)
           e_ent_v = else_pb.var_contribs.get(u)
@@ -2504,13 +2491,13 @@ class _VJPBuilder:
           z = _zero_const(t)
           t_e = _sum_branch_exprs(t_ent_v[1], t, bwd_then, f"lv_{vv.name}") if t_ent_v is not None else z
           e_e = _sum_branch_exprs(e_ent_v[1], t, bwd_else, f"lv_{vv.name}") if e_ent_v is not None else z
-          mv = SSAVal(f"lv_if_{vv.name}", t)
-          bwd_phis.append(SSAPhi(mv, t_e, e_e))
+          mv = ssa.Val(f"lv_if_{vv.name}", t)
+          bwd_phis.append(ssa.Phi(mv, t_e, e_e))
           outer_var_updates.append((vv, mv))
 
         # 4. Merge TensorGet contributions grouped by (tensor.uid, coords key)
-        t_groups: dict[tuple, tuple[SSAVal, tuple[ir.Expr, ...], list[ir.Expr]]] = {}
-        e_groups: dict[tuple, tuple[SSAVal, tuple[ir.Expr, ...], list[ir.Expr]]] = {}
+        t_groups: dict[tuple, tuple[ssa.Val, tuple[ir.Expr, ...], list[ir.Expr]]] = {}
+        e_groups: dict[tuple, tuple[ssa.Val, tuple[ir.Expr, ...], list[ir.Expr]]] = {}
         for tgt, coords, dval in then_pb.tensor_contribs:
           k = (tgt.uid, tuple(_dim_key(c) for c in coords))
           if k not in t_groups:
@@ -2524,7 +2511,7 @@ class _VJPBuilder:
           else:
             e_groups[k][2].append(dval)
 
-        outer_tensor_updates: list[tuple[SSAVal, tuple[ir.Expr, ...], SSAVal]] = []
+        outer_tensor_updates: list[tuple[ssa.Val, tuple[ir.Expr, ...], ssa.Val]] = []
         for k in dict.fromkeys([*t_groups.keys(), *e_groups.keys()]):
           tg = t_groups.get(k)
           eg = e_groups.get(k)
@@ -2533,12 +2520,12 @@ class _VJPBuilder:
           z = _zero_const(t)
           t_e = _sum_branch_exprs(tg[2], t, bwd_then, f"lt_{tgt.name}") if tg is not None else z
           e_e = _sum_branch_exprs(eg[2], t, bwd_else, f"lt_{tgt.name}") if eg is not None else z
-          mv = SSAVal(f"lt_if_{tgt.name}", t)
-          bwd_phis.append(SSAPhi(mv, t_e, e_e))
+          mv = ssa.Val(f"lt_if_{tgt.name}", t)
+          bwd_phis.append(ssa.Phi(mv, t_e, e_e))
           outer_tensor_updates.append((tgt, coords, mv))
 
         if bwd_phis:
-          local_out.append(SSAIf(st.cond, bwd_then, bwd_else, tuple(bwd_phis)))
+          local_out.append(ssa.If(st.cond, bwd_then, bwd_else, tuple(bwd_phis)))
           for u, mv, t in outer_local_updates:
             prev = local_adj.get(u)
             if prev is None:
@@ -2559,7 +2546,7 @@ class _VJPBuilder:
               entry_v[1].append(mv)
           for tgt, coords, mv in outer_tensor_updates:
             pb.tensor_contribs.append((tgt, coords, mv))
-      elif isinstance(st, SSACheck):
+      elif isinstance(st, ssa.Check):
         continue
       else:
         raise UnsupportedError(f"unsupported local statement in SSA VJP: {type(st).__name__}")
@@ -2584,13 +2571,13 @@ class _VJPBuilder:
         continue
       assert isinstance(tgt.ty, TensorType)
       init_t = self._ensure_tensor_adj(tgt)
-      out_t = SSAVal(f"g_{tgt.name}", tgt.ty)
+      out_t = ssa.Val(f"g_{tgt.name}", tgt.ty)
       cur_val = _fop("add", tgt.dtype, TensorGet(init_t, coords), _cast_scalar(dval, tgt.dtype))
       self.bwd_body.append(SetItem(out_t, init_t, coords, cur_val))
       self.adj[tgt.uid] = out_t
 
-  def _vjp_stmt(self, s: SSAStmt) -> None:
-    if isinstance(s, SSAConst):
+  def _vjp_stmt(self, s: ssa.Stmt) -> None:
+    if isinstance(s, ssa.Const):
       adj_v = self.adj.get(s.result.uid)
       if adj_v is None or not _is_float_val(s.result):
         return
@@ -2598,39 +2585,39 @@ class _VJPBuilder:
       self._backprop_top_level(val, adj_v, bound=s.result if s.result.uid not in self.remat_set else None)
       return
 
-    if isinstance(s, SSALiteralTensor):
+    if isinstance(s, ssa.LiteralTensor):
       adj_t = self.adj.get(s.result.uid)
       if adj_t is None or s.fill_value is None or not _is_float_val(s.result):
         return
-      assert isinstance(adj_t, SSAVal) and isinstance(s.result.ty, TensorType)
+      assert isinstance(adj_t, ssa.Val) and isinstance(s.result.ty, TensorType)
       idx = tuple(ir.Var(f"lf{k}", Int64) for k in range(s.result.ty.ndim))
       fold = _make_simple_fold("add", TensorGet(adj_t, idx), s.result.dtype, _zero_const(s.result.dtype), "lfa")
-      sum_v = SSAVal(f"glf_{s.result.name}", s.result.dtype)
-      self.bwd_body.append(SSAReduce(s.result.ty.shape, idx, (fold,), [], (sum_v,), parallel=True))
+      sum_v = ssa.Val(f"glf_{s.result.name}", s.result.dtype)
+      self.bwd_body.append(ssa.Reduce(s.result.ty.shape, idx, (fold,), [], (sum_v,), parallel=True))
       fv = self._resolve_expr_remat(s.fill_value)
       self._backprop_top_level(fv, sum_v)
       return
 
-    if isinstance(s, SSACheck):
+    if isinstance(s, ssa.Check):
       return
 
     if isinstance(s, SliceView):
       adj_r = self.adj.get(s.result.uid)
       if adj_r is None or not _is_float_val(s.result):
         return
-      assert isinstance(adj_r, SSAVal) and isinstance(s.result.ty, TensorType) and isinstance(s.base.ty, TensorType)
+      assert isinstance(adj_r, ssa.Val) and isinstance(s.result.ty, TensorType) and isinstance(s.base.ty, TensorType)
       idx = tuple(ir.Var(f"sv{k}", Int64) for k in range(s.result.ty.ndim))
       dests = tuple(
         ops.iadd(st, iv if _is_const_val(step, 1) else ops.imul(iv, step))
         for st, step, iv in zip(s.starts, s.steps, idx)
       )
       init_b = self._ensure_tensor_adj(s.base)
-      out_b = SSAVal(f"g_{s.base.name}", s.base.ty)
+      out_b = ssa.Val(f"g_{s.base.name}", s.base.ty)
       self.bwd_body.append(
-        SSAScatter(
+        ssa.Scatter(
           shape=s.result.ty.shape,
           indices=idx,
-          updates=(SSAScatterUpdate(TensorGet(adj_r, idx), "add"),),
+          updates=(ssa.ScatterUpdate(TensorGet(adj_r, idx), "add"),),
           dests=dests,
           init_tensor=init_b,
           result=out_b,
@@ -2644,13 +2631,13 @@ class _VJPBuilder:
       adj_r = self.adj.get(s.result.uid)
       if adj_r is None or not _is_float_val(s.result):
         return
-      assert isinstance(adj_r, SSAVal) and isinstance(s.result.ty, TensorType) and isinstance(s.base.ty, TensorType)
+      assert isinstance(adj_r, ssa.Val) and isinstance(s.result.ty, TensorType) and isinstance(s.base.ty, TensorType)
       # 1. Extract overwritten item cotangent -> s.value
       d_val = _emit_const(self.bwd_body, TensorGet(adj_r, s.coords), "g_si_val")
       val_e = self._resolve_expr_remat(s.value)
       self._backprop_top_level(val_e, d_val)
       # 2. Zero-masked pass-through to s.base
-      masked_b = SSAVal(f"g_{s.base.name}_m", s.base.ty)
+      masked_b = ssa.Val(f"g_{s.base.name}_m", s.base.ty)
       self.bwd_body.append(SetItem(masked_b, adj_r, s.coords, _zero_const(s.base.dtype)))
       self._add_tensor_adj(s.base, masked_b)
       return
@@ -2659,35 +2646,35 @@ class _VJPBuilder:
       adj_r = self.adj.get(s.result.uid)
       if adj_r is None or not _is_float_val(s.result):
         return
-      assert isinstance(adj_r, SSAVal) and isinstance(s.result.ty, TensorType) and isinstance(s.base.ty, TensorType)
+      assert isinstance(adj_r, ssa.Val) and isinstance(s.result.ty, TensorType) and isinstance(s.base.ty, TensorType)
       sl_shape = (
         s.value.ty.shape
-        if isinstance(s.value, SSAVal) and isinstance(s.value.ty, TensorType)
+        if isinstance(s.value, ssa.Val) and isinstance(s.value.ty, TensorType)
         else tuple(_slice_len(a, b, st) for a, b, st in zip(s.starts, s.stops, s.steps))
       )
       sl_ty = TensorType(s.result.dtype, sl_shape)
-      d_sl = SSAVal("g_ss_sl", sl_ty)
+      d_sl = ssa.Val("g_ss_sl", sl_ty)
       self.bwd_body.append(SliceView(d_sl, adj_r, s.starts, s.stops, s.steps, view_of=adj_r))
-      if isinstance(s.value, SSAVal) and s.value.is_tensor:
+      if isinstance(s.value, ssa.Val) and s.value.is_tensor:
         self._add_tensor_adj(s.value, d_sl)
       elif is_float(s.value):
         idx = tuple(ir.Var(f"ssv{k}", Int64) for k in range(len(sl_shape)))
         fold = _make_simple_fold("add", TensorGet(d_sl, idx), s.result.dtype, _zero_const(s.result.dtype), "sssum")
-        sum_v = SSAVal("g_ss_val", s.result.dtype)
-        self.bwd_body.append(SSAReduce(sl_shape, idx, (fold,), [], (sum_v,), parallel=True))
+        sum_v = ssa.Val("g_ss_val", s.result.dtype)
+        self.bwd_body.append(ssa.Reduce(sl_shape, idx, (fold,), [], (sum_v,), parallel=True))
         val_e = self._resolve_expr_remat(s.value)
         self._backprop_top_level(val_e, sum_v)
       # Zero-masked pass-through to s.base
-      masked_b = SSAVal(f"g_{s.base.name}_m", s.base.ty)
+      masked_b = ssa.Val(f"g_{s.base.name}_m", s.base.ty)
       self.bwd_body.append(SetSlice(masked_b, adj_r, s.starts, s.stops, s.steps, _zero_const(s.base.dtype)))
       self._add_tensor_adj(s.base, masked_b)
       return
 
-    if isinstance(s, SSAMap):
+    if isinstance(s, ssa.Map):
       self._vjp_map(s)
       return
 
-    if isinstance(s, SSAReduce):
+    if isinstance(s, ssa.Reduce):
       self._vjp_reduce(
         s,
         outer_shape=(),
@@ -2698,25 +2685,25 @@ class _VJPBuilder:
       )
       return
 
-    if isinstance(s, SSARecur):
+    if isinstance(s, ssa.Recur):
       self._vjp_recur(s)
       return
 
-    if isinstance(s, SSAExpand):
+    if isinstance(s, ssa.Expand):
       self._vjp_expand(s)
       return
 
-    if isinstance(s, SSAScatter):
+    if isinstance(s, ssa.Scatter):
       self._vjp_scatter(s)
       return
 
-    if isinstance(s, SSAIf):
+    if isinstance(s, ssa.If):
       self._vjp_if(s)
       return
 
     raise UnsupportedError(f"ssa_vjp does not support {type(s).__name__}")
 
-  def _vjp_if(self, s: SSAIf) -> None:
+  def _vjp_if(self, s: ssa.If) -> None:
     active_phis = [(p, self.adj[p.result.uid]) for p in s.phis if p.result.uid in self.adj and _is_float_val(p.result)]
     if not active_phis:
       return
@@ -2727,11 +2714,11 @@ class _VJPBuilder:
     saved_remat_cache = dict(self.remat_cache)
 
     def _run_branch(
-      branch_stmts: list[SSAStmt],
+      branch_stmts: list[ssa.Stmt],
       is_then: bool,
       suffix: str,
-    ) -> tuple[list[SSAStmt], dict[int, ir.Expr], set[int]]:
-      branch_body: list[SSAStmt] = []
+    ) -> tuple[list[ssa.Stmt], dict[int, ir.Expr], set[int]]:
+      branch_body: list[ssa.Stmt] = []
       self.bwd_body = branch_body
       self.adj = dict(saved_adj)
       self.remat_cache = dict(saved_remat_cache)
@@ -2756,12 +2743,12 @@ class _VJPBuilder:
       # branch-local intermediates are in SSA scope for the reverse sweep.
       branch_body.extend(cloned_branch)
 
-      # Seed cotangents from active SSAPhi outputs into this branch's incoming values
+      # Seed cotangents from active ssa.Phi outputs into this branch's incoming values
       for p, adj_p in active_phis:
         raw_val = p.then_val if is_then else p.else_val
         branch_val = subst_ssa_expr(raw_val, {}, sm)
         if p.result.is_tensor:
-          assert isinstance(branch_val, SSAVal) and isinstance(adj_p, SSAVal)
+          assert isinstance(branch_val, ssa.Val) and isinstance(adj_p, ssa.Val)
           self._add_tensor_adj(branch_val, adj_p)
         else:
           self._backprop_top_level(self._resolve_expr_remat(branch_val), adj_p)
@@ -2780,11 +2767,11 @@ class _VJPBuilder:
       self.adj = dict(saved_adj)
       self.remat_cache = dict(saved_remat_cache)
 
-    # Merge any outer primal values whose adjoints changed in either branch via SSAPhi
+    # Merge any outer primal values whose adjoints changed in either branch via ssa.Phi
     local_uids = then_local_uids | else_local_uids
     candidate_uids = [u for u in dict.fromkeys([*then_adj.keys(), *else_adj.keys()]) if u not in local_uids]
 
-    bwd_phis: list[SSAPhi] = []
+    bwd_phis: list[ssa.Phi] = []
     for u in candidate_uids:
       orig = saved_adj.get(u)
       t_val = then_adj.get(u)
@@ -2798,34 +2785,34 @@ class _VJPBuilder:
           t_val = _emit_zero_tensor(bwd_then, target.ty, f"g0_{target.name}")
         if e_val is None:
           e_val = _emit_zero_tensor(bwd_else, target.ty, f"g0_{target.name}")
-        assert isinstance(t_val, SSAVal) and isinstance(e_val, SSAVal)
-        merged = SSAVal(f"g_{target.name}", target.ty)
-        bwd_phis.append(SSAPhi(merged, t_val, e_val))
+        assert isinstance(t_val, ssa.Val) and isinstance(e_val, ssa.Val)
+        merged = ssa.Val(f"g_{target.name}", target.ty)
+        bwd_phis.append(ssa.Phi(merged, t_val, e_val))
         self.adj[u] = merged
       else:
         t_type = target.dtype
         t_expr = _zero_const(t_type) if t_val is None else _cast_scalar(t_val, t_type)
         e_expr = _zero_const(t_type) if e_val is None else _cast_scalar(e_val, t_type)
-        merged = SSAVal(f"g_{target.name}", target.ty)
-        bwd_phis.append(SSAPhi(merged, t_expr, e_expr))
+        merged = ssa.Val(f"g_{target.name}", target.ty)
+        bwd_phis.append(ssa.Phi(merged, t_expr, e_expr))
         self.adj[u] = merged
 
     if bwd_phis:
-      self.bwd_body.append(SSAIf(cond, bwd_then, bwd_else, tuple(bwd_phis)))
+      self.bwd_body.append(ssa.If(cond, bwd_then, bwd_else, tuple(bwd_phis)))
 
-  # ---- VJP of SSAMap (including nested SSAReduce!) ------------------------
+  # ---- VJP of ssa.Map (including nested ssa.Reduce!) ------------------------
 
-  def _vjp_map(self, s: SSAMap) -> None:
+  def _vjp_map(self, s: ssa.Map) -> None:
     active_any = any(r.uid in self.adj and _is_float_val(r) for r in s.results)
     if not active_any:
       return
 
     # Remap any rematerializable external tensors read inside s
     remat_sm = self._resolve_stmt_remat(s)
-    has_nested_reduce = any(isinstance(st, SSAReduce) for st in s.body)
+    has_nested_reduce = any(isinstance(st, ssa.Reduce) for st in s.body)
 
     if not has_nested_reduce:
-      # Fast path: pure scalar body inside SSAMap!
+      # Fast path: pure scalar body inside ssa.Map!
       vm: dict[int, ir.Expr] = {}
       sm: dict[int, ir.Expr] = dict(remat_sm)
       idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
@@ -2833,11 +2820,11 @@ class _VJPBuilder:
         vm[ov.uid] = nv
       cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_mb")
       internal_uids = {v.uid for sub in walk_ssa_stmts(cloned_body) for v in ssa_stmt_defs(sub)}
-      local_out: list[SSAStmt] = list(cloned_body)
+      local_out: list[ssa.Stmt] = list(cloned_body)
       local_adj: dict[int, ir.Expr] = {}
       pb = _DomainPullback()
 
-      def _on_ssa(v: SSAVal, a: ir.Expr) -> None:
+      def _on_ssa(v: ssa.Val, a: ir.Expr) -> None:
         if v.uid in internal_uids:
           prev = local_adj.get(v.uid)
           if prev is None:
@@ -2859,7 +2846,7 @@ class _VJPBuilder:
         dr = self.adj.get(r.uid)
         if dr is None or not _is_float_val(r):
           continue
-        assert isinstance(dr, SSAVal) and dr.is_tensor
+        assert isinstance(dr, ssa.Val) and dr.is_tensor
         y_c = subst_ssa_expr(y, vm, sm)
         backprop_ssa(y_c, TensorGet(dr, idx), local_out, _on_ssa, lambda v, a: None, _on_get)
 
@@ -2867,16 +2854,16 @@ class _VJPBuilder:
       self._emit_domain_pullback(s.shape, idx, local_out, pb)
       return
 
-    # General path: SSAMap body contains one or more nested SSAReduce ops!
+    # General path: ssa.Map body contains one or more nested ssa.Reduce ops!
     # E.g.:
     #   S = Map((M,N), (i,j) -> Reduce((D,), add, k -> Q[i,k]*K[j,k]) * scale)
     #   m,l = Map((M,), i -> Reduce((N,), online_lse, j -> S[i,j]))
     #   O = Map((M,D), (i,d) -> Reduce((N,), add, j -> exp(S[i,j]-m[i])/l[i] * V[j,d]))
     #
-    # Build a mapping from inner local SSAVal -> outer tensor expr (if directly yielded)
-    direct_yield_map: dict[int, SSAVal] = {}
+    # Build a mapping from inner local ssa.Val -> outer tensor expr (if directly yielded)
+    direct_yield_map: dict[int, ssa.Val] = {}
     for r, y in zip(s.results, s.yields):
-      if isinstance(y, SSAVal):
+      if isinstance(y, ssa.Val):
         direct_yield_map[y.uid] = self._resolve_primal_val(r)
 
     vm = {}
@@ -2885,21 +2872,21 @@ class _VJPBuilder:
     for ov, nv in zip(s.indices, idx):
       vm[ov.uid] = nv
 
-    # Partition body into segments separated by SSAReduce statements
-    red_indices = [k for k, st in enumerate(s.body) if isinstance(st, SSAReduce)]
-    # Check if any inner SSAReduce output that is NOT directly yielded is needed nonlinearly
+    # Partition body into segments separated by ssa.Reduce statements
+    red_indices = [k for k, st in enumerate(s.body) if isinstance(st, ssa.Reduce)]
+    # Check if any inner ssa.Reduce output that is NOT directly yielded is needed nonlinearly
     # by post-reduce statements/yields or by the reduction's own VJP (max/min/mul/online_lse).
-    non_yielded_red_vals: dict[int, SSAVal] = {}
+    non_yielded_red_vals: dict[int, ssa.Val] = {}
     for k in red_indices:
       red_st = s.body[k]
-      assert isinstance(red_st, SSAReduce)
+      assert isinstance(red_st, ssa.Reduce)
       for rr in red_st.results:
         if rr.uid not in direct_yield_map:
           non_yielded_red_vals[rr.uid] = rr
 
     # Collect local statements before each reduce vs after the last reduce
     # If any non-yielded reduce output is needed by backward (either nonlinear post-op or
-    # nonlinear reduce like max/min/mul/online_lse), materialize it in an O(map_shape) SSAMap
+    # nonlinear reduce like max/min/mul/online_lse), materialize it in an O(map_shape) ssa.Map
     # so backward complexity stays O(map_shape * red_shape) instead of O(map_shape * red_shape^2)!
     last_red_pos = red_indices[-1]
     post_stmts = s.body[last_red_pos + 1 :]
@@ -2907,16 +2894,16 @@ class _VJPBuilder:
     # First check whether post-reduce backward mentions any non-yielded reduce result!
     probe_vm = dict(vm)
     probe_sm = dict(sm)
-    # Substitute reduce results with dummy SSAVal markers to see if post-backprop reads them
-    red_markers: dict[int, SSAVal] = {}
+    # Substitute reduce results with dummy ssa.Val markers to see if post-backprop reads them
+    red_markers: dict[int, ssa.Val] = {}
     for k in red_indices:
       red_st = s.body[k]
-      assert isinstance(red_st, SSAReduce)
+      assert isinstance(red_st, ssa.Reduce)
       for rr in red_st.results:
         if rr.uid in direct_yield_map:
           probe_sm[rr.uid] = TensorGet(direct_yield_map[rr.uid], idx)
         else:
-          mk = SSAVal(f"mk_{rr.name}", rr.ty)
+          mk = ssa.Val(f"mk_{rr.name}", rr.ty)
           probe_sm[rr.uid] = mk
           red_markers[mk.uid] = rr
 
@@ -2928,11 +2915,11 @@ class _VJPBuilder:
     internal_pre_uids = {v.uid for sub in walk_ssa_stmts(cloned_pre) for v in ssa_stmt_defs(sub)}
     all_local_uids = internal_pre_uids | internal_post_uids | set(red_markers.keys())
 
-    post_local_out: list[SSAStmt] = list(cloned_post)
+    post_local_out: list[ssa.Stmt] = list(cloned_post)
     post_local_adj: dict[int, ir.Expr] = {}
     post_pb = _DomainPullback()
 
-    def _on_post_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_post_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in all_local_uids:
         prev = post_local_adj.get(v.uid)
         if prev is None:
@@ -2954,10 +2941,10 @@ class _VJPBuilder:
       dr = self.adj.get(r.uid)
       if dr is None or not _is_float_val(r):
         continue
-      assert isinstance(dr, SSAVal) and dr.is_tensor
+      assert isinstance(dr, ssa.Val) and dr.is_tensor
       y_c = subst_ssa_expr(y, probe_vm, probe_sm)
-      # Direct yield of an SSAReduce result -> record cotangent directly on the marker!
-      if isinstance(y, SSAVal) and y.uid in direct_yield_map:
+      # Direct yield of an ssa.Reduce result -> record cotangent directly on the marker!
+      if isinstance(y, ssa.Val) and y.uid in direct_yield_map:
         post_local_adj[y.uid] = TensorGet(dr, idx)
       else:
         backprop_ssa(y_c, TensorGet(dr, idx), post_local_out, _on_post_ssa, lambda v, a: None, _on_post_get)
@@ -2970,15 +2957,15 @@ class _VJPBuilder:
     for st in post_local_out:
       for e in ssa_stmt_reads(st):
         for n in walk_ssa_expr(e):
-          if isinstance(n, SSAVal) and n.uid in red_markers:
+          if isinstance(n, ssa.Val) and n.uid in red_markers:
             markers_read.add(red_markers[n.uid].uid)
     for adj_e in post_local_adj.values():
       for n in walk_ssa_expr(adj_e):
-        if isinstance(n, SSAVal) and n.uid in red_markers:
+        if isinstance(n, ssa.Val) and n.uid in red_markers:
           markers_read.add(red_markers[n.uid].uid)
     for k in red_indices:
       red_st = s.body[k]
-      assert isinstance(red_st, SSAReduce)
+      assert isinstance(red_st, ssa.Reduce)
       for f in red_st.folds:
         if f.op != "add" or f.carries or f.combine:
           for rr in red_st.results:
@@ -2986,7 +2973,7 @@ class _VJPBuilder:
               markers_read.add(rr.uid)
 
     # Materialize any needed non-yielded reduce results as O(map_shape) tensors!
-    mat_red_tensors: dict[int, SSAVal] = dict(direct_yield_map)
+    mat_red_tensors: dict[int, ssa.Val] = dict(direct_yield_map)
     if markers_read:
       m_vm: dict[int, ir.Expr] = {}
       m_sm: dict[int, ir.Expr] = dict(remat_sm)
@@ -2994,15 +2981,15 @@ class _VJPBuilder:
       for ov, nv in zip(s.indices, m_idx):
         m_vm[ov.uid] = nv
       m_body = _clone_ssa_block(s.body[: last_red_pos + 1], m_vm, m_sm, suffix="_mr")
-      m_res: list[SSAVal] = []
+      m_res: list[ssa.Val] = []
       m_yields: list[ir.Expr] = []
       for orig_uid in sorted(markers_read):
         rr = non_yielded_red_vals[orig_uid]
-        tv = SSAVal(f"mat_{rr.name}", TensorType(rr.dtype, s.shape))
+        tv = ssa.Val(f"mat_{rr.name}", TensorType(rr.dtype, s.shape))
         m_res.append(tv)
         m_yields.append(m_sm[orig_uid])
         mat_red_tensors[orig_uid] = tv
-      self.bwd_body.append(SSAMap(s.shape, m_idx, m_body, tuple(m_res), tuple(m_yields)))
+      self.bwd_body.append(ssa.Map(s.shape, m_idx, m_body, tuple(m_res), tuple(m_yields)))
 
     # Substitute markers with materialized TensorGet(mat_tensor, idx) in post_local_out & post_local_adj!
     mk_subst: dict[int, ir.Expr] = {}
@@ -3010,7 +2997,7 @@ class _VJPBuilder:
       if orig_rr.uid in mat_red_tensors:
         mk_subst[mk_uid] = TensorGet(mat_red_tensors[orig_rr.uid], idx)
 
-    def _subst_mk_stmts(stmts_in: list[SSAStmt]) -> list[SSAStmt]:
+    def _subst_mk_stmts(stmts_in: list[ssa.Stmt]) -> list[ssa.Stmt]:
       if not mk_subst:
         return stmts_in
       return _clone_ssa_block(stmts_in, {}, dict(mk_subst))
@@ -3030,10 +3017,10 @@ class _VJPBuilder:
         }
       self._emit_domain_pullback(s.shape, idx, full_post_local, post_pb)
 
-    # Pull back through each nested SSAReduce in reverse order!
+    # Pull back through each nested ssa.Reduce in reverse order!
     for k in reversed(red_indices):
       red_st = s.body[k]
-      assert isinstance(red_st, SSAReduce)
+      assert isinstance(red_st, ssa.Reduce)
       # Collect cotangent expression (in `idx` scope) for each output of `red_st`
       d_red_outs: list[ir.Expr | None] = []
       p_red_outs: list[ir.Expr] = []
@@ -3053,9 +3040,9 @@ class _VJPBuilder:
         d_red_outs.append(dr)
 
       # Prepare outer_pre statements needed to evaluate `d_red_outs` and `red_st`
-      outer_pre_stmts: list[SSAStmt] = list(cloned_pre)
+      outer_pre_stmts: list[ssa.Stmt] = list(cloned_pre)
       if needs_post_stmts:
-        # Clone post_local_out with mk_subst applied so d_red_outs SSAVal references are defined!
+        # Clone post_local_out with mk_subst applied so d_red_outs ssa.Val references are defined!
         post_sm_local: dict[int, ir.Expr] = dict(mk_subst)
         for pst in post_local_out:
           outer_pre_stmts.append(_clone_ssa_stmt(pst, {}, post_sm_local))
@@ -3064,12 +3051,12 @@ class _VJPBuilder:
       # Remap red_st's reads from s.indices -> idx and rematerialized tensors!
       red_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
       red_sm: dict[int, ir.Expr] = dict(remat_sm)
-      # Also map any pre-reduce local SSAVal to its cloned_pre counterpart
+      # Also map any pre-reduce local ssa.Val to its cloned_pre counterpart
       for orig_st, cl_st in zip(pre_stmts, cloned_pre):
         for ov, nv in zip(ssa_stmt_defs(orig_st), ssa_stmt_defs(cl_st)):
           red_sm[ov.uid] = nv
       cloned_red = _clone_ssa_stmt(red_st, red_vm, red_sm, suffix="_nr")
-      assert isinstance(cloned_red, SSAReduce)
+      assert isinstance(cloned_red, ssa.Reduce)
 
       self._vjp_reduce(
         cloned_red,
@@ -3080,7 +3067,7 @@ class _VJPBuilder:
         primal_outs=tuple(p_red_outs),
       )
 
-    # Finally, if any pre-reduce local SSAVal received cotangents from post-reduce, backprop pre_stmts
+    # Finally, if any pre-reduce local ssa.Val received cotangents from post-reduce, backprop pre_stmts
     pre_has_adj = any(uid in post_local_adj for uid in internal_pre_uids)
     if pre_has_adj:
       pre_pb = _DomainPullback()
@@ -3088,15 +3075,15 @@ class _VJPBuilder:
       self._backprop_local_stmts(cloned_pre, post_local_adj, pre_out, pre_pb, all_local_uids)
       self._emit_domain_pullback(s.shape, idx, pre_out, pre_pb)
 
-  # ---- VJP of SSAReduce (top-level OR nested inside SSAMap!) --------------
+  # ---- VJP of ssa.Reduce (top-level OR nested inside ssa.Map!) --------------
 
   def _vjp_reduce(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     *,
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
     d_outs: tuple[ir.Expr | None, ...],
     primal_outs: tuple[ir.Expr, ...],
   ) -> None:
@@ -3130,33 +3117,33 @@ class _VJPBuilder:
         )
       else:
         if outer_shape:
-          raise UnsupportedError("general custom Fold+Carry VJP nested inside SSAMap is not yet supported")
+          raise UnsupportedError("general custom Fold+Carry VJP nested inside ssa.Map is not yet supported")
         self._vjp_reduce_general_via_recur(s, f, d_p, d_cs, remat_sm)
 
   def _vjp_reduce_body_with_dval(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     val_exprs_and_adjs: list[tuple[ir.Expr, ir.Expr]],
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
-    extra_local_stmts: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
+    extra_local_stmts: list[ssa.Stmt],
     vm: dict[int, ir.Expr],
     sm: dict[int, ir.Expr],
     red_indices: tuple[ir.Var, ...],
-    cloned_pre: list[SSAStmt],
-    cloned_body: list[SSAStmt],
+    cloned_pre: list[ssa.Stmt],
+    cloned_body: list[ssa.Stmt],
     where_c: ir.Expr | None,
   ) -> None:
     """Backpropagate ``val_exprs_and_adjs`` through ``cloned_body`` over ``(*outer, *red)``."""
     comb_shape = (*outer_shape, *s.shape)
     comb_indices = (*outer_indices, *red_indices)
-    local_out: list[SSAStmt] = [*outer_pre, *cloned_pre, *cloned_body, *extra_local_stmts]
+    local_out: list[ssa.Stmt] = [*outer_pre, *cloned_pre, *cloned_body, *extra_local_stmts]
     internal_uids = {v.uid for sub in walk_ssa_stmts(local_out) for v in ssa_stmt_defs(sub)}
     local_adj: dict[int, ir.Expr] = {}
     pb = _DomainPullback()
 
-    def _on_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in internal_uids:
         prev = local_adj.get(v.uid)
         if prev is None:
@@ -3188,7 +3175,7 @@ class _VJPBuilder:
     d_init: ir.Expr,
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
     if init_e is None or isinstance(init_e, ir.Const) or not is_float(init_e):
@@ -3202,7 +3189,7 @@ class _VJPBuilder:
     internal_uids = {v.uid for sub in walk_ssa_stmts(local_out) for v in ssa_stmt_defs(sub)}
     local_adj: dict[int, ir.Expr] = {}
 
-    def _on_init_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_init_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in internal_uids:
         prev = local_adj.get(v.uid)
         if prev is None:
@@ -3230,13 +3217,13 @@ class _VJPBuilder:
 
   def _vjp_reduce_add(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
-    p_res: SSAVal,
+    p_res: ssa.Val,
     d_out: ir.Expr | None,
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
     assert d_out is not None
@@ -3254,14 +3241,14 @@ class _VJPBuilder:
 
   def _vjp_reduce_minmax(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
-    p_res: SSAVal,
+    p_res: ssa.Val,
     p_out: ir.Expr,
     d_out: ir.Expr | None,
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
     """Tie-splitting VJP for ``max`` / ``min`` reductions (matching Parakeet's convention)."""
@@ -3284,9 +3271,9 @@ class _VJPBuilder:
       if f.init is not None:
         init_c = _cast_scalar(subst_ssa_expr(f.init, ssa_map=remat_sm), t)
         init_cnt = ops.select(ops.cmp("eq", init_c, p_out), one, z)
-      cnt_v = SSAVal(f"ties_{p_res.name}", t)
+      cnt_v = ssa.Val(f"ties_{p_res.name}", t)
       self.bwd_body.append(
-        SSAReduce(
+        ssa.Reduce(
           s.shape,
           c_idx,
           (_make_simple_fold("add", hit_c, t, init_cnt, "ties"),),
@@ -3299,7 +3286,7 @@ class _VJPBuilder:
       )
       share_expr: ir.Expr = _emit_const(self.bwd_body, _fop("div", t, d_out, _fop("max", t, cnt_v, one)), "mm_share")
     else:
-      # Nested inside SSAMap(outer_shape): compute compact tie_count tensor of shape outer_shape!
+      # Nested inside ssa.Map(outer_shape): compute compact tie_count tensor of shape outer_shape!
       m_idx = tuple(ir.Var(f"tm{k}", Int64) for k in range(len(outer_shape)))
       c_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
       cvm = {ov.uid: nv for ov, nv in zip((*outer_indices, *s.indices), (*m_idx, *c_idx))}
@@ -3315,12 +3302,12 @@ class _VJPBuilder:
       if f.init is not None:
         init_c = _cast_scalar(subst_ssa_expr(f.init, cvm, csm), t)
         init_cnt = ops.select(ops.cmp("eq", init_c, p_out_m), one, z)
-      cnt_s = SSAVal(f"ties_s_{p_res.name}", t)
-      red_cnt = SSAReduce(
+      cnt_s = ssa.Val(f"ties_s_{p_res.name}", t)
+      red_cnt = ssa.Reduce(
         s.shape, c_idx, (_make_simple_fold("add", hit_c, t, init_cnt, "ties"),), cbody, (cnt_s,), where=cwhere, pre=cpre
       )
-      ties_t = SSAVal(f"ties_{p_res.name}", TensorType(t, outer_shape))
-      self.bwd_body.append(SSAMap(outer_shape, m_idx, [*m_pre, red_cnt], (ties_t,), (_fop("max", t, cnt_s, one),)))
+      ties_t = ssa.Val(f"ties_{p_res.name}", TensorType(t, outer_shape))
+      self.bwd_body.append(ssa.Map(outer_shape, m_idx, [*m_pre, red_cnt], (ties_t,), (_fop("max", t, cnt_s, one),)))
       share_expr = _fop("div", t, d_out, TensorGet(ties_t, outer_indices))
 
     if f.init is not None:
@@ -3336,7 +3323,7 @@ class _VJPBuilder:
     where_c = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_rmm")
     val_c = subst_ssa_expr(f.value, vm, sm)
-    extra: list[SSAStmt] = []
+    extra: list[ssa.Stmt] = []
     val_ssa = _emit_const(extra, _cast_scalar(val_c, t), "mmv")
     d_val = ops.select(ops.cmp("eq", val_ssa, p_out), share_expr, z)
     self._vjp_reduce_body_with_dval(
@@ -3356,13 +3343,13 @@ class _VJPBuilder:
 
   def _vjp_reduce_mul(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
-    p_res: SSAVal,
+    p_res: ssa.Val,
     d_out: ir.Expr | None,
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
     """Zero-safe VJP for product reductions (exact for 0, 1, or >=2 zeros)."""
@@ -3384,10 +3371,10 @@ class _VJPBuilder:
       init_e = _cast_scalar(subst_ssa_expr(f.init, ssa_map=remat_sm), t) if f.init is not None else one
       init_is_z = ops.cmp("eq", init_e, z)
       safe_init = ops.select(init_is_z, one, init_e)
-      r_nz = SSAVal(f"nz_{p_res.name}", t)
-      r_np = SSAVal(f"np_{p_res.name}", t)
+      r_nz = ssa.Val(f"nz_{p_res.name}", t)
+      r_np = ssa.Val(f"np_{p_res.name}", t)
       self.bwd_body.append(
-        SSAReduce(
+        ssa.Reduce(
           s.shape,
           c_idx,
           (
@@ -3418,9 +3405,9 @@ class _VJPBuilder:
       init_e = _cast_scalar(subst_ssa_expr(f.init, cvm, csm), t) if f.init is not None else one
       init_is_z = ops.cmp("eq", init_e, z)
       safe_init = ops.select(init_is_z, one, init_e)
-      r_nz_s = SSAVal(f"nzs_{p_res.name}", t)
-      r_np_s = SSAVal(f"nps_{p_res.name}", t)
-      red_p = SSAReduce(
+      r_nz_s = ssa.Val(f"nzs_{p_res.name}", t)
+      r_np_s = ssa.Val(f"nps_{p_res.name}", t)
+      red_p = ssa.Reduce(
         s.shape,
         c_idx,
         (
@@ -3432,9 +3419,9 @@ class _VJPBuilder:
         where=cwhere,
         pre=cpre,
       )
-      nz_t = SSAVal(f"nz_{p_res.name}", TensorType(t, outer_shape))
-      np_t = SSAVal(f"np_{p_res.name}", TensorType(t, outer_shape))
-      self.bwd_body.append(SSAMap(outer_shape, m_idx, [*m_pre, red_p], (nz_t, np_t), (r_nz_s, r_np_s)))
+      nz_t = ssa.Val(f"nz_{p_res.name}", TensorType(t, outer_shape))
+      np_t = ssa.Val(f"np_{p_res.name}", TensorType(t, outer_shape))
+      self.bwd_body.append(ssa.Map(outer_shape, m_idx, [*m_pre, red_p], (nz_t, np_t), (r_nz_s, r_np_s)))
       nz_expr = TensorGet(nz_t, outer_indices)
       np_expr = TensorGet(np_t, outer_indices)
 
@@ -3456,7 +3443,7 @@ class _VJPBuilder:
     where_c = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_rmul")
     val_c = subst_ssa_expr(f.value, vm, sm)
-    extra: list[SSAStmt] = []
+    extra: list[ssa.Stmt] = []
     v_ssa = _emit_const(extra, _cast_scalar(val_c, t), "mv")
     v_is_z = ops.cmp("eq", v_ssa, z)
     safe_v2 = ops.select(v_is_z, one, v_ssa)
@@ -3480,16 +3467,16 @@ class _VJPBuilder:
 
   def _vjp_reduce_online_lse(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
-    m_res: SSAVal,
+    m_res: ssa.Val,
     m_out: ir.Expr,
     l_out: ir.Expr,
     d_m: ir.Expr | None,
     d_l: ir.Expr | None,
     outer_shape: tuple[ir.Expr, ...],
     outer_indices: tuple[ir.Var, ...],
-    outer_pre: list[SSAStmt],
+    outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
     """Exact shift-invariant VJP for ``online_lse`` ``(m, l)``."""
@@ -3513,9 +3500,9 @@ class _VJPBuilder:
       cbody = _clone_ssa_block(s.body, cvm, csm, suffix="_ltc")
       cval = _cast_scalar(subst_ssa_expr(f.value, cvm, csm), t)
       hit_c = ops.select(ops.cmp("eq", cval, m_out), one, z)
-      cnt_v = SSAVal(f"lties_{m_res.name}", t)
+      cnt_v = ssa.Val(f"lties_{m_res.name}", t)
       self.bwd_body.append(
-        SSAReduce(
+        ssa.Reduce(
           s.shape,
           c_idx,
           (_make_simple_fold("add", hit_c, t, z, "lties"),),
@@ -3539,12 +3526,12 @@ class _VJPBuilder:
       m_out_m = subst_ssa_expr(m_out, cvm, csm)
       cval = _cast_scalar(subst_ssa_expr(f.value, cvm, csm), t)
       hit_c = ops.select(ops.cmp("eq", cval, m_out_m), one, z)
-      cnt_s = SSAVal(f"lties_s_{m_res.name}", t)
-      red_cnt = SSAReduce(
+      cnt_s = ssa.Val(f"lties_s_{m_res.name}", t)
+      red_cnt = ssa.Reduce(
         s.shape, c_idx, (_make_simple_fold("add", hit_c, t, z, "lties"),), cbody, (cnt_s,), where=cwhere, pre=cpre
       )
-      ties_t = SSAVal(f"lties_{m_res.name}", TensorType(t, outer_shape))
-      self.bwd_body.append(SSAMap(outer_shape, m_idx, [*m_pre, red_cnt], (ties_t,), (_fop("max", t, cnt_s, one),)))
+      ties_t = ssa.Val(f"lties_{m_res.name}", TensorType(t, outer_shape))
+      self.bwd_body.append(ssa.Map(outer_shape, m_idx, [*m_pre, red_cnt], (ties_t,), (_fop("max", t, cnt_s, one),)))
       m_share = _fop("div", t, tilde_dm, TensorGet(ties_t, outer_indices))
 
     red_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
@@ -3555,7 +3542,7 @@ class _VJPBuilder:
     cloned_body = _clone_ssa_block(s.body, vm, sm, suffix="_rlse")
     x_c = subst_ssa_expr(f.value, vm, sm)
     w_c = subst_ssa_expr(carry.value, vm, sm)
-    extra: list[SSAStmt] = []
+    extra: list[ssa.Stmt] = []
     x_ssa = _emit_const(extra, _cast_scalar(x_c, t), "rlx")
     ex = _emit_const(extra, _fop("exp", t, _fop("sub", t, x_ssa, m_out)), "rlexp")
     d_x = _fop(
@@ -3573,13 +3560,13 @@ class _VJPBuilder:
 
   def _vjp_reduce_general_via_recur(
     self,
-    s: SSAReduce,
+    s: ssa.Reduce,
     f: ir.Fold,
     d_p: ir.Expr | None,
     d_cs: tuple[ir.Expr | None, ...],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
-    """Exact VJP for arbitrary custom ``ir.Fold`` + ``Carry`` (e.g. Welford) via 1D ``SSARecur``."""
+    """Exact VJP for arbitrary custom ``ir.Fold`` + ``Carry`` (e.g. Welford) via 1D ``ssa.Recur``."""
     if len(s.shape) != 1:
       raise UnsupportedError("general custom Fold+Carry VJP currently supports 1D reductions")
     n_expr = s.shape[0]
@@ -3603,8 +3590,8 @@ class _VJPBuilder:
       cvm[c.b.uid] = subst_ssa_expr(c.value, vm, sm)
     for st in f.combine:
       if isinstance(st, ir.Assign):
-        nv = SSAVal(st.var.name, st.var.type.strong)
-        step_body.append(SSAConst(nv, subst_ssa_expr(st.value, cvm, sm)))
+        nv = ssa.Val(st.var.name, st.var.type.strong)
+        step_body.append(ssa.Const(nv, subst_ssa_expr(st.value, cvm, sm)))
         cvm[st.var.uid] = nv
       else:
         raise UnsupportedError(f"unsupported combine stmt in general Fold VJP: {type(st).__name__}")
@@ -3618,9 +3605,9 @@ class _VJPBuilder:
     else:
       next_vals = raw_next
 
-    # Run forward grid SSARecur and differentiate it using our exact SSARecur VJP!
-    grid_res = tuple(SSAVal(f"gr_h{k}", TensorType(ft, (n_expr,))) for k, ft in enumerate(fields))
-    synth_recur = SSARecur(
+    # Run forward grid ssa.Recur and differentiate it using our exact ssa.Recur VJP!
+    grid_res = tuple(ssa.Val(f"gr_h{k}", TensorType(ft, (n_expr,))) for k, ft in enumerate(fields))
+    synth_recur = ssa.Recur(
       shape=(n_expr,),
       indices=(i_var,),
       offsets=((-1,),),
@@ -3638,9 +3625,9 @@ class _VJPBuilder:
     for gr, dg, ft in zip(grid_res, all_d, fields):
       if dg is not None and ft.kind == "f":
         ti = ir.Var("gr_ti", Int64)
-        seed_t = SSAVal(f"g_{gr.name}", TensorType(ft, (n_expr,)))
+        seed_t = ssa.Val(f"g_{gr.name}", TensorType(ft, (n_expr,)))
         self.bwd_body.append(
-          SSAMap(
+          ssa.Map(
             (n_expr,),
             (ti,),
             [],
@@ -3651,10 +3638,10 @@ class _VJPBuilder:
         self.adj[gr.uid] = seed_t
     self._vjp_recur(synth_recur)
 
-  # ---- VJP of SSARecur (Reversed Offset Cone + O(sqrt(span)) Policy) ------
+  # ---- VJP of ssa.Recur (Reversed Offset Cone + O(sqrt(span)) Policy) ------
 
-  def _vjp_recur(self, s: SSARecur) -> None:
-    """Reverse-mode AD of ``SSARecur`` using a genuine reversed-cone ``SSARecur``
+  def _vjp_recur(self, s: ssa.Recur) -> None:
+    """Reverse-mode AD of ``ssa.Recur`` using a genuine reversed-cone ``ssa.Recur``
     with ``offsets = (-delta for delta in offsets)`` and ``normal = (-n for n in normal)``."""
     if s.scan_fold is not None:
       s = _normalize_scan_recur(s)
@@ -3693,8 +3680,8 @@ class _VJPBuilder:
     if all(r.is_tensor for r in s.results):
       primal_grids = s.results
     else:
-      # Forward SSARecur returned scalar final corner(s); re-run as tensor-returning
-      # SSARecur (with checkpointing policy recorded above) so every cell has primal states!
+      # Forward ssa.Recur returned scalar final corner(s); re-run as tensor-returning
+      # ssa.Recur (with checkpointing policy recorded above) so every cell has primal states!
       grid_vm: dict[int, ir.Expr] = {}
       grid_sm: dict[int, ir.Expr] = dict(remat_sm)
       g_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
@@ -3715,9 +3702,9 @@ class _VJPBuilder:
       )
       g_body = _clone_ssa_block(s.step_body, grid_vm, grid_sm, suffix="_fg")
       g_next = tuple(subst_ssa_expr(e, grid_vm, grid_sm) for e in s.next_vals)
-      g_res = tuple(SSAVal(f"grid_{r.name}", TensorType(ft, s.shape)) for r, ft in zip(s.results, s.fields))
+      g_res = tuple(ssa.Val(f"grid_{r.name}", TensorType(ft, s.shape)) for r, ft in zip(s.results, s.fields))
       self.bwd_body.append(
-        SSARecur(
+        ssa.Recur(
           shape=s.shape,
           indices=g_idx,
           offsets=s.offsets,
@@ -3734,7 +3721,7 @@ class _VJPBuilder:
       )
       primal_grids = g_res
 
-    # Step 2: Build the reversed-cone SSARecur carrying:
+    # Step 2: Build the reversed-cone ssa.Recur carrying:
     #   fields 0 .. K-1           : lambda_f(c) = total cotangent of state[f][c]
     #   fields K + p*K + f        : msg_{p,f}(c) = sum_g lambda_g(c) * d(next_g)/d(pred[p][f])
     # At cell c, reverse offset rev_offsets[p] = -offsets[p] reads cell (c - offsets[p]),
@@ -3756,9 +3743,9 @@ class _VJPBuilder:
     # Inside reverse step_body at cell r_idx:
     # (a) Reconstruct forward predecessor values pred_vals[p][f] from primal_grids at (r_idx + offsets[p])
     #     or init_regions[p].values[f] when out-of-bounds (or out-of-band).
-    rev_step_body: list[SSAStmt] = []
-    fwd_pred_ssa: list[list[SSAVal]] = []
-    fwd_in_bounds: list[SSAVal] = []
+    rev_step_body: list[ssa.Stmt] = []
+    fwd_pred_ssa: list[list[ssa.Val]] = []
+    fwd_in_bounds: list[ssa.Val] = []
 
     for p, (delta, reg) in enumerate(zip(s.offsets, s.init_regions)):
       nbr_coords: list[ir.Expr] = []
@@ -3777,20 +3764,20 @@ class _VJPBuilder:
       in_b_val = _emit_const(rev_step_body, in_b, f"inb_{p}")
       fwd_in_bounds.append(in_b_val)
 
-      # Safe clamped coords + SSAIf to avoid out-of-bounds loads
-      then_b: list[SSAStmt] = []
+      # Safe clamped coords + ssa.If to avoid out-of-bounds loads
+      then_b: list[ssa.Stmt] = []
       else_b = _clone_ssa_block(reg.body, {}, dict(remat_sm), suffix=f"_rb{p}")
-      phis: list[SSAPhi] = []
-      p_vals: list[SSAVal] = []
+      phis: list[ssa.Phi] = []
+      p_vals: list[ssa.Val] = []
       for f_idx in range(k_fields):
         ft = s.fields[f_idx]
-        pv = SSAVal(f"fp_{p}_{f_idx}", ft)
+        pv = ssa.Val(f"fp_{p}_{f_idx}", ft)
         tv = _emit_const(then_b, TensorGet(primal_grids[f_idx], tuple(nbr_coords)), f"fpl_{p}_{f_idx}")
         bv = subst_ssa_expr(reg.values[f_idx], {}, remat_sm)
         ev = _emit_const(else_b, _cast_scalar(bv, ft), f"fpb_{p}_{f_idx}")
-        phis.append(SSAPhi(pv, tv, ev))
+        phis.append(ssa.Phi(pv, tv, ev))
         p_vals.append(pv)
-      rev_step_body.append(SSAIf(in_b_val, then_b, else_b, tuple(phis)))
+      rev_step_body.append(ssa.If(in_b_val, then_b, else_b, tuple(phis)))
       fwd_pred_ssa.append(p_vals)
 
     # (b) Compute incoming cotangent lambda_f(c) = dOut_f(c) + sum_p rev_preds[p][K + p*K + f]
@@ -3800,7 +3787,7 @@ class _VJPBuilder:
       target_c = ops.ZERO if w < 0 else ops.isub(dim, ops.ONE)
       corner_cond = ops.land(corner_cond, ops.cmp("eq", coord, target_c))
 
-    lam_vals: list[SSAVal] = []
+    lam_vals: list[ssa.Val] = []
     for f_idx in range(k_fields):
       ft = s.fields[f_idx]
       if ft.kind != "f":
@@ -3811,7 +3798,7 @@ class _VJPBuilder:
       if dr is None:
         acc_e: ir.Expr = _zero_const(ft)
       elif r.is_tensor:
-        assert isinstance(dr, SSAVal) and dr.is_tensor
+        assert isinstance(dr, ssa.Val) and dr.is_tensor
         acc_e = TensorGet(dr, r_idx)
       else:
         acc_e = ops.select(corner_cond, _cast_scalar(dr, ft), _zero_const(ft))
@@ -3836,7 +3823,7 @@ class _VJPBuilder:
     local_adj: dict[int, ir.Expr] = {}
     dummy_pb = _DomainPullback()
 
-    def _on_r_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_r_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in local_track_uids:
         prev = local_adj.get(v.uid)
         if prev is None:
@@ -3852,7 +3839,7 @@ class _VJPBuilder:
 
     self._backprop_local_stmts(cloned_step, local_adj, rev_step_body, dummy_pb, local_track_uids)
 
-    # Assemble next_vals for reverse SSARecur: (lam_0..lam_{K-1}, msg_{0,0}..msg_{P-1,K-1})
+    # Assemble next_vals for reverse ssa.Recur: (lam_0..lam_{K-1}, msg_{0,0}..msg_{P-1,K-1})
     rev_next_vals: list[ir.Expr] = [*lam_vals]
     for p in range(n_offs):
       for f_idx in range(k_fields):
@@ -3861,9 +3848,9 @@ class _VJPBuilder:
         msg_e = local_adj.get(pv.uid, _zero_const(ft))
         rev_next_vals.append(_cast_scalar(msg_e, ft))
 
-    rev_results = tuple(SSAVal(f"rev_f{m}", TensorType(rev_fields[m], s.shape)) for m in range(n_rev_fields))
+    rev_results = tuple(ssa.Val(f"rev_f{m}", TensorType(rev_fields[m], s.shape)) for m in range(n_rev_fields))
     self.bwd_body.append(
-      SSARecur(
+      ssa.Recur(
         shape=s.shape,
         indices=r_idx,
         offsets=rev_offsets,
@@ -3882,9 +3869,9 @@ class _VJPBuilder:
     # Step 3: Parallel pullback over s.shape into outer inputs (step_body / next_vals)
     #         AND boundary init_regions!
     p_idx = tuple(ir.Var(f"rp_i{k}", Int64) for k in range(rank))
-    p_local: list[SSAStmt] = []
-    p_fwd_preds: list[list[SSAVal]] = []
-    p_in_bounds: list[SSAVal] = []
+    p_local: list[ssa.Stmt] = []
+    p_fwd_preds: list[list[ssa.Val]] = []
+    p_in_bounds: list[ssa.Val] = []
 
     for p, (delta, reg) in enumerate(zip(s.offsets, s.init_regions)):
       nbr_coords = []
@@ -3909,13 +3896,13 @@ class _VJPBuilder:
       p_vals = []
       for f_idx in range(k_fields):
         ft = s.fields[f_idx]
-        pv = SSAVal(f"pfp_{p}_{f_idx}", ft)
+        pv = ssa.Val(f"pfp_{p}_{f_idx}", ft)
         tv = _emit_const(then_b, TensorGet(primal_grids[f_idx], tuple(nbr_coords)), f"pfpl_{p}_{f_idx}")
         bv = subst_ssa_expr(reg.values[f_idx], {}, remat_sm)
         ev = _emit_const(else_b, _cast_scalar(bv, ft), f"pfpb_{p}_{f_idx}")
-        phis.append(SSAPhi(pv, tv, ev))
+        phis.append(ssa.Phi(pv, tv, ev))
         p_vals.append(pv)
-      p_local.append(SSAIf(in_b_val, then_b, else_b, tuple(phis)))
+      p_local.append(ssa.If(in_b_val, then_b, else_b, tuple(phis)))
       p_fwd_preds.append(p_vals)
 
     p_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, p_idx)}
@@ -3929,7 +3916,7 @@ class _VJPBuilder:
     p_local_adj: dict[int, ir.Expr] = {}
     p_pb = _DomainPullback()
 
-    def _on_p_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_p_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in p_internal:
         prev = p_local_adj.get(v.uid)
         if prev is None:
@@ -3988,9 +3975,9 @@ class _VJPBuilder:
 
     self._emit_domain_pullback(s.shape, p_idx, p_local, p_pb)
 
-  # ---- VJP of SSAExpand ---------------------------------------------------
+  # ---- VJP of ssa.Expand ---------------------------------------------------
 
-  def _vjp_expand(self, s: SSAExpand) -> None:
+  def _vjp_expand(self, s: ssa.Expand) -> None:
     if s.is_filter:
       # 0/1 filter outputs integer indices + total count (no float outputs)
       return
@@ -4006,7 +3993,7 @@ class _VJPBuilder:
     remat_sm = self._resolve_stmt_remat(s)
 
     # Materialize parent index src_i[pos] and local emit index src_k[pos] via a
-    # lightweight integer SSAExpand with the exact same count_body / count_expr!
+    # lightweight integer ssa.Expand with the exact same count_body / count_expr!
     c_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
     cvm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, c_idx)}
     csm: dict[int, ir.Expr] = dict(remat_sm)
@@ -4014,11 +4001,11 @@ class _VJPBuilder:
     assert s.count_expr is not None
     c_expr = subst_ssa_expr(s.count_expr, cvm, csm)
     emit_k = ir.Var("ek", Int64)
-    tot_v = SSAVal("exp_btot", Int64)
-    src_i = SSAVal("exp_src_i", TensorType(Int64, (tot_v,)))
-    src_k = SSAVal("exp_src_k", TensorType(Int64, (tot_v,)))
+    tot_v = ssa.Val("exp_btot", Int64)
+    src_i = ssa.Val("exp_src_i", TensorType(Int64, (tot_v,)))
+    src_k = ssa.Val("exp_src_k", TensorType(Int64, (tot_v,)))
     self.bwd_body.append(
-      SSAExpand(
+      ssa.Expand(
         shape=s.shape,
         indices=c_idx,
         count_body=c_body,
@@ -4036,7 +4023,7 @@ class _VJPBuilder:
 
     # Now pull d_flat[m][pos] back over flat rectangular domain (tot_v,)!
     pos_v = ir.Var("epos", Int64)
-    local_out: list[SSAStmt] = []
+    local_out: list[ssa.Stmt] = []
     i_ssa = _emit_const(local_out, TensorGet(src_i, (pos_v,)), "ei")
     k_ssa = _emit_const(local_out, TensorGet(src_k, (pos_v,)), "ek_v")
     evm: dict[int, ir.Expr] = {s.indices[0].uid: i_ssa}
@@ -4049,7 +4036,7 @@ class _VJPBuilder:
     local_adj: dict[int, ir.Expr] = {}
     pb = _DomainPullback()
 
-    def _on_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in internal_uids:
         prev = local_adj.get(v.uid)
         if prev is None:
@@ -4069,16 +4056,16 @@ class _VJPBuilder:
 
     for _, fr, ee in active_flats:
       d_fr = self.adj[fr.uid]
-      assert isinstance(d_fr, SSAVal) and d_fr.is_tensor
+      assert isinstance(d_fr, ssa.Val) and d_fr.is_tensor
       ee_c = subst_ssa_expr(ee, evm, esm)
       backprop_ssa(ee_c, TensorGet(d_fr, (pos_v,)), local_out, _on_ssa, lambda v, a: None, _on_get)
 
     self._backprop_local_stmts(cloned_emit, local_adj, local_out, pb, internal_uids)
     self._emit_domain_pullback((tot_v,), (pos_v,), local_out, pb)
 
-  # ---- VJP of SSAScatter (Fold(add) + ordered=True assign!) ---------------
+  # ---- VJP of ssa.Scatter (Fold(add) + ordered=True assign!) ---------------
 
-  def _vjp_scatter(self, s: SSAScatter) -> None:
+  def _vjp_scatter(self, s: ssa.Scatter) -> None:
     active_any = any(rt.uid in self.adj and _is_float_val(rt) for rt in s.result_tensors)
     if not active_any:
       return
@@ -4096,16 +4083,16 @@ class _VJPBuilder:
       if op_name == "assign":
         has_assign = True
       elif op_name != "add":
-        raise UnsupportedError(f"ssa_vjp does not support SSAScatter op {op_name!r}")
+        raise UnsupportedError(f"ssa_vjp does not support ssa.Scatter op {op_name!r}")
 
-    winner_tensor: SSAVal | None = None
+    winner_tensor: ssa.Val | None = None
     if has_assign:
       # Compute exact last-write-wins flat iteration index per destination cell (-1 = untouched)
       res0_ty = s.result_tensors[0].ty
       assert isinstance(res0_ty, TensorType)
       w_ty = TensorType(Int64, res0_ty.shape)
-      w_init = SSAVal("scat_win0", w_ty)
-      self.bwd_body.append(SSALiteralTensor(w_init, fill_value=ir.Const(-1, Int64)))
+      w_init = ssa.Val("scat_win0", w_ty)
+      self.bwd_body.append(ssa.LiteralTensor(w_init, fill_value=ir.Const(-1, Int64)))
       w_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
       wvm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, w_idx)}
       wsm: dict[int, ir.Expr] = dict(remat_sm)
@@ -4113,12 +4100,12 @@ class _VJPBuilder:
       w_dests = tuple(subst_ssa_expr(d, wvm, wsm) for d in s.dests)
       w_where = None if s.where is None else subst_ssa_expr(s.where, wvm, wsm)
       flat_t = _flat_index_expr(w_idx, s.shape)
-      winner_tensor = SSAVal("scat_win", w_ty)
+      winner_tensor = ssa.Val("scat_win", w_ty)
       self.bwd_body.append(
-        SSAScatter(
+        ssa.Scatter(
           shape=s.shape,
           indices=w_idx,
-          updates=(SSAScatterUpdate(flat_t, "assign"),),
+          updates=(ssa.ScatterUpdate(flat_t, "assign"),),
           dests=w_dests,
           init_tensor=w_init,
           result=winner_tensor,
@@ -4135,7 +4122,7 @@ class _VJPBuilder:
       d_res = self.adj.get(res_t.uid)
       if d_res is None or not _is_float_val(res_t):
         continue
-      assert isinstance(d_res, SSAVal) and d_res.is_tensor and isinstance(init_t.ty, TensorType)
+      assert isinstance(d_res, ssa.Val) and d_res.is_tensor and isinstance(init_t.ty, TensorType)
       op_name = u.op
       if op_name == "fold" and u.fold is not None and u.fold.op is not None:
         op_name = u.fold.op
@@ -4148,9 +4135,9 @@ class _VJPBuilder:
         mi = tuple(ir.Var(f"si_m{k}", Int64) for k in range(init_t.ty.ndim))
         t = init_t.dtype
         untouched = ops.cmp("eq", TensorGet(winner_tensor, mi), ir.Const(-1, Int64))
-        masked_init = SSAVal(f"g_{init_t.name}_m", init_t.ty)
+        masked_init = ssa.Val(f"g_{init_t.name}_m", init_t.ty)
         self.bwd_body.append(
-          SSAMap(
+          ssa.Map(
             init_t.ty.shape,
             mi,
             [],
@@ -4169,12 +4156,12 @@ class _VJPBuilder:
     where_c = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     flat_t_c = _flat_index_expr(idx, s.shape)
 
-    local_out: list[SSAStmt] = list(cloned_body)
+    local_out: list[ssa.Stmt] = list(cloned_body)
     internal_uids = {v.uid for sub in walk_ssa_stmts(cloned_body) for v in ssa_stmt_defs(sub)}
     local_adj: dict[int, ir.Expr] = {}
     pb = _DomainPullback()
 
-    def _on_ssa(v: SSAVal, a: ir.Expr) -> None:
+    def _on_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in internal_uids:
         prev = local_adj.get(v.uid)
         if prev is None:
@@ -4196,21 +4183,21 @@ class _VJPBuilder:
       d_res = self.adj.get(res_t.uid)
       if d_res is None or not _is_float_val(res_t):
         continue
-      assert isinstance(d_res, SSAVal) and d_res.is_tensor
+      assert isinstance(d_res, ssa.Val) and d_res.is_tensor
       t = res_t.dtype
       op_name = u.op
       if op_name == "fold" and u.fold is not None and u.fold.op is not None:
         op_name = u.fold.op
       # Safely gather d_res[dests] guarded by where (never reads OOB when where is False)
       if where_c is not None:
-        g_val = SSAVal(f"g_sc_{res_t.name}", t)
+        g_val = ssa.Val(f"g_sc_{res_t.name}", t)
         if op_name == "assign":
           assert winner_tensor is not None
           won = ops.cmp("eq", TensorGet(winner_tensor, dests_c), flat_t_c)
           t_expr = ops.select(won, TensorGet(d_res, dests_c), _zero_const(t))
         else:
           t_expr = TensorGet(d_res, dests_c)
-        local_out.append(SSAIf(where_c, [], [], (SSAPhi(g_val, t_expr, _zero_const(t)),)))
+        local_out.append(ssa.If(where_c, [], [], (ssa.Phi(g_val, t_expr, _zero_const(t)),)))
         seed_e: ir.Expr = g_val
       else:
         if op_name == "assign":
@@ -4225,20 +4212,20 @@ class _VJPBuilder:
     self._backprop_local_stmts(cloned_body, local_adj, local_out, pb, internal_uids)
     self._emit_domain_pullback(s.shape, idx, local_out, pb, where=where_c)
 
-  # ---- Build complete VJP SSAFunction -------------------------------------
+  # ---- Build complete VJP ssa.Function -------------------------------------
 
-  def build(self) -> SSAFunction:
-    # Clone the primal function cleanly so the input SSAFunction is untouched
+  def build(self) -> ssa.Function:
+    # Clone the primal function cleanly so the input ssa.Function is untouched
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
-    primal_params: list[SSAVal | ir.Var | ir.ArrayParam] = []
+    primal_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     for p in self.fn.params:
       if isinstance(p, ir.Var):
         nv = ir.Var(p.name, p.type)
         vm[p.uid] = nv
         primal_params.append(nv)
-      elif isinstance(p, SSAVal):
-        nv_ssa = SSAVal(p.name, _clone_ssa_ty(p.ty, vm, sm))
+      elif isinstance(p, ssa.Val):
+        nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
         sm[p.uid] = nv_ssa
         primal_params.append(nv_ssa)
       else:
@@ -4248,14 +4235,14 @@ class _VJPBuilder:
     cloned_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in self.fn.results]
 
     for p in primal_params:
-      if isinstance(p, SSAVal):
+      if isinstance(p, ssa.Val):
         self.val_by_uid[p.uid] = p
     for st in cloned_body:
       for sub in walk_ssa_stmts([st]):
         for v in ssa_stmt_defs(sub):
           self.val_by_uid[v.uid] = v
 
-    cloned_fn = SSAFunction(
+    cloned_fn = ssa.Function(
       name=self.fn.name,
       params=primal_params,
       body=cloned_body,
@@ -4265,15 +4252,15 @@ class _VJPBuilder:
     # Run general structural rematerialization policy (zero domain-specific matchers!)
     if self.explicit_remat_uids is not None:
       # Map original uids to cloned uids
-      self.remat_set = {sm[u].uid if u in sm and isinstance(sm[u], SSAVal) else u for u in self.explicit_remat_uids}
+      self.remat_set = {sm[u].uid if u in sm and isinstance(sm[u], ssa.Val) else u for u in self.explicit_remat_uids}
     elif self.rematerialize:
       self.remat_set = select_rematerializable_maps(cloned_fn, self.wrt_indices)
     else:
       self.remat_set = set()
 
-    # Index pure SSAMap definitions for rematerialization
+    # Index pure ssa.Map definitions for rematerialization
     for st in cloned_body:
-      if isinstance(st, SSAMap):
+      if isinstance(st, ssa.Map):
         for r in st.results:
           self.map_defs[r.uid] = st
 
@@ -4281,10 +4268,10 @@ class _VJPBuilder:
     self.fwd_body = list(cloned_body)
 
     # Create cotangent parameters for every output in cloned_results
-    cot_params: list[SSAVal] = []
+    cot_params: list[ssa.Val] = []
     for idx_r, r in enumerate(cloned_results):
-      if isinstance(r, SSAVal):
-        cp = SSAVal(f"cot_{r.name}", r.ty)
+      if isinstance(r, ssa.Val):
+        cp = ssa.Val(f"cot_{r.name}", r.ty)
         cot_params.append(cp)
         if _is_float_val(r):
           if r.is_tensor:
@@ -4294,7 +4281,7 @@ class _VJPBuilder:
       elif isinstance(r, ir.Expr):
         ty = r.type
         assert isinstance(ty, ScalarType)
-        cp = SSAVal(f"cot_out{idx_r}", ty.strong)
+        cp = ssa.Val(f"cot_out{idx_r}", ty.strong)
         cot_params.append(cp)
         if is_float(r):
           self._backprop_top_level(self._resolve_expr_remat(r), cp)
@@ -4309,7 +4296,7 @@ class _VJPBuilder:
     grad_results: list[ir.Expr] = []
     for idx in self.wrt_indices:
       p = primal_params[idx]
-      assert isinstance(p, SSAVal)
+      assert isinstance(p, ssa.Val)
       g = self.adj.get(p.uid)
       if g is None:
         if p.is_tensor:
@@ -4320,14 +4307,14 @@ class _VJPBuilder:
       grad_results.append(g)
 
     # Compute exact saved residuals across the forward -> backward boundary!
-    fwd_param_uids = {p.uid for p in primal_params if isinstance(p, SSAVal)}
+    fwd_param_uids = {p.uid for p in primal_params if isinstance(p, ssa.Val)}
     fwd_def_uids = {v.uid for st in self.fwd_body for sub in walk_ssa_stmts([st]) for v in ssa_stmt_defs(sub)}
     bwd_read_uids: set[int] = set()
     for st in self.bwd_body:
       for sub in walk_ssa_stmts([st]):
         for e in ssa_stmt_reads(sub):
           for n in walk_ssa_expr(e):
-            if isinstance(n, SSAVal):
+            if isinstance(n, ssa.Val):
               bwd_read_uids.add(n.uid)
     saved_intermediate_uids = fwd_def_uids & bwd_read_uids
     saved_residual_uids = (fwd_def_uids | fwd_param_uids) & bwd_read_uids
@@ -4336,22 +4323,22 @@ class _VJPBuilder:
     fwd_emitted = list(self.fwd_body)
     if not self.return_primals:
       live_fwd = set(saved_intermediate_uids)
-      kept_fwd: list[SSAStmt] = []
+      kept_fwd: list[ssa.Stmt] = []
       for st in reversed(self.fwd_body):
         defs = {v.uid for sub in walk_ssa_stmts([st]) for v in ssa_stmt_defs(sub)}
-        if defs & live_fwd or isinstance(st, SSACheck):
+        if defs & live_fwd or isinstance(st, ssa.Check):
           kept_fwd.append(st)
           for sub in walk_ssa_stmts([st]):
             for e in ssa_stmt_reads(sub):
               for n in walk_ssa_expr(e):
-                if isinstance(n, SSAVal):
+                if isinstance(n, ssa.Val):
                   live_fwd.add(n.uid)
       fwd_emitted = list(reversed(kept_fwd))
 
-    final_results: list[SSAVal | ir.Expr | ir.ArrayResult] = (
+    final_results: list[ssa.Val | ir.Expr | ir.ArrayResult] = (
       [*cloned_results, *grad_results] if self.return_primals else list(grad_results)
     )
-    vjp_fn = SSAFunction(
+    vjp_fn = ssa.Function(
       name=self.name,
       params=[*primal_params, *cot_params],
       body=[*fwd_emitted, *self.bwd_body],
@@ -4365,9 +4352,9 @@ class _VJPBuilder:
     )
 
     # Map cloned uids back to original names for easy diagnostic/test inspection
-    fwd_uid_to_val: dict[int, SSAVal] = {}
+    fwd_uid_to_val: dict[int, ssa.Val] = {}
     for p in primal_params:
-      if isinstance(p, SSAVal):
+      if isinstance(p, ssa.Val):
         fwd_uid_to_val[p.uid] = p
     for st in self.fwd_body:
       for sub in walk_ssa_stmts([st]):
@@ -4405,15 +4392,15 @@ class _VJPBuilder:
 
 
 def ssa_vjp(
-  ssa_fn: SSAFunction,
-  wrt: Sequence[int | SSAVal] | None = None,
+  ssa_fn: ssa.Function,
+  wrt: Sequence[int | ssa.Val] | None = None,
   *,
   rematerialize: bool = True,
   remat_uids: set[int] | None = None,
   return_primals: bool = True,
   name: str | None = None,
-) -> SSAFunction:
-  """Structural reverse-mode AD (VJP) directly on a 5-op :class:`~parakeet.ssa.ir.SSAFunction`
+) -> ssa.Function:
+  """Structural reverse-mode AD (VJP) directly on a 5-op :class:`~parakeet.ssa.ir.Function`
   with general size-based rematerialization (zero domain-specific matchers).
 
   Parameters
@@ -4421,23 +4408,23 @@ def ssa_vjp(
   ssa_fn:
     Input 5-op SSA function (direct or lifted via :func:`~parakeet.ssa.lift.lift_ir_to_ssa`).
   wrt:
-    Parameter indices or ``SSAVal`` parameters to differentiate with respect to.
-    Defaults to all float-typed ``SSAVal`` parameters.
+    Parameter indices or ``ssa.Val`` parameters to differentiate with respect to.
+    Defaults to all float-typed ``ssa.Val`` parameters.
   rematerialize:
     When ``True`` (default), runs :func:`select_rematerializable_maps` so
-    dominating pure ``SSAMap`` tensors (e.g. ``S: (M, N)``) are rematerialized
+    dominating pure ``ssa.Map`` tensors (e.g. ``S: (M, N)``) are rematerialized
     in the backward pass instead of saved as residuals.
   remat_uids:
-    Optional explicit override set of ``SSAVal.uid``s to rematerialize.
+    Optional explicit override set of ``ssa.Val.uid``s to rematerialize.
   return_primals:
     When ``True`` (default), returns ``[*primal_results, *grad_results]``;
     when ``False``, returns only ``[*grad_results]`` (pruning dead forward ops).
   name:
-    Optional name for the returned VJP ``SSAFunction``.
+    Optional name for the returned VJP ``ssa.Function``.
 
   Returns
   -------
-  SSAFunction
+  ssa.Function
     Function with parameters ``[*primal_params, *cotangent_params]`` returning
     ``[*primal_results, *grad_results]`` (or ``[*grad_results]``).
   """
@@ -4459,12 +4446,12 @@ def ssa_vjp(
 
 
 def ssa_hvp(
-  ssa_fn: SSAFunction,
-  wrt: Sequence[int | SSAVal] | None = None,
+  ssa_fn: ssa.Function,
+  wrt: Sequence[int | ssa.Val] | None = None,
   *,
   rematerialize: bool = True,
   name: str | None = None,
-) -> SSAFunction:
+) -> ssa.Function:
   """Higher-order Hessian-vector product via forward-over-reverse composition
   (``ssa_jvp(ssa_vjp(ssa_fn, return_primals=False), wrt=wrt)``).
 
@@ -4473,16 +4460,16 @@ def ssa_hvp(
   ssa_fn:
     Input 5-op SSA function.
   wrt:
-    Parameter indices or ``SSAVal`` parameters to differentiate twice with respect to.
-    Defaults to all float-typed ``SSAVal`` parameters.
+    Parameter indices or ``ssa.Val`` parameters to differentiate twice with respect to.
+    Defaults to all float-typed ``ssa.Val`` parameters.
   rematerialize:
     Whether to apply general rematerialization in the inner ``ssa_vjp``.
   name:
-    Optional name for the returned HVP ``SSAFunction``.
+    Optional name for the returned HVP ``ssa.Function``.
 
   Returns
   -------
-  SSAFunction
+  ssa.Function
     Function with parameters ``[*primal_params, *cotangent_params, *tangent_params]``
     returning ``[*grads, *hvps]`` (for scalar ``f(x)``, pass ``cot = 1.0``).
   """

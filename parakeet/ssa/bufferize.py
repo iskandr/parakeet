@@ -4,20 +4,20 @@ Key guarantees:
 * **View-across-mutation & Copy-On-Write (COW)**:
   Exact backward liveness analysis with ``SliceView.view_of`` ancestor
   propagation decides for every functional update (``SetItem``, ``SetSlice``,
-  ``SSAScatter``) whether the base buffer can be reused **in-place** (zero
+  ``ssa.Scatter``) whether the base buffer can be reused **in-place** (zero
   extra allocation when the prior SSA version and all views rooted in it are
   dead and the backing buffer is writable) or requires a minimal **copy-on-write**
   allocation (when an earlier SSA value or view is still live past the mutation
   or the base is a read-only input parameter).
 * **5-op lowering**:
-  - ``SSAMap`` -> ``Alloc`` + ``IndexMap``
-  - ``SSAReduce`` -> ``IndexReduce`` (preserving ``Fold`` + ``Carry`` + ``where``)
-  - ``SSARecur`` -> ``IndexScan`` when ``rank == 1`` and ``offsets == ((-1,),)``,
+  - ``ssa.Map`` -> ``Alloc`` + ``IndexMap``
+  - ``ssa.Reduce`` -> ``IndexReduce`` (preserving ``Fold`` + ``Carry`` + ``where``)
+  - ``ssa.Recur`` -> ``IndexScan`` when ``rank == 1`` and ``offsets == ((-1,),)``,
     else ``IndexWavefront`` (negating causal offsets back to positive
     predecessor step vectors, preserving multi-field DP, boundaries, and band)
-  - ``SSAExpand`` -> ``IndexFilter`` when ``is_filter=True``, else ``IndexExpand``
+  - ``ssa.Expand`` -> ``IndexFilter`` when ``is_filter=True``, else ``IndexExpand``
     (preserving exact ``offsets`` and ``total``)
-  - ``SSAScatter`` -> ``IndexScatter`` (forcing ``parallel=False`` whenever
+  - ``ssa.Scatter`` -> ``IndexScatter`` (forcing ``parallel=False`` whenever
     ``ordered=True`` or ``op == "assign"``)
 """
 
@@ -27,28 +27,11 @@ from dataclasses import dataclass
 
 from ..ndtypes import BufType, Int64, ScalarType
 from ..syntax import ir, ops
+from . import ir as ssa
 from .ir import (
   SetItem,
   SetSlice,
   SliceView,
-  SSABridgeFromBuf,
-  SSABridgeToBuf,
-  SSACallSub,
-  SSACheck,
-  SSAConst,
-  SSAExpand,
-  SSAForRange,
-  SSAFunction,
-  SSAIf,
-  SSALegacyStmt,
-  SSALiteralTensor,
-  SSAMap,
-  SSARecur,
-  SSAReduce,
-  SSAScatter,
-  SSAStmt,
-  SSAVal,
-  SSAWhile,
   TensorGet,
   TensorType,
   ssa_stmt_defs,
@@ -164,8 +147,8 @@ class _BufferBinding:
 # ---------------------------------------------------------------------------
 
 
-def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
-  """Map each ``SliceView`` (and tensor ``SSAPhi``) result uid to all transitive ancestor ``SSAVal`` uids it aliases."""
+def _build_view_ancestors(fn: ssa.Function) -> dict[int, set[int]]:
+  """Map each ``SliceView`` (and tensor ``ssa.Phi``) result uid to all transitive ancestor ``ssa.Val`` uids it aliases."""
   ancestors: dict[int, set[int]] = {}
   for s in walk_ssa_stmts(fn.body):
     if isinstance(s, SliceView):
@@ -173,14 +156,14 @@ def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
       anc.add(s.base.uid)
       if s.view_of is not None:
         anc.add(s.view_of.uid)
-    elif isinstance(s, SSAIf):
+    elif isinstance(s, ssa.If):
       for p in s.phis:
         if isinstance(p.result.ty, TensorType):
           anc = ancestors.setdefault(p.result.uid, set())
           for br in (p.then_val, p.else_val):
-            if isinstance(br, SSAVal):
+            if isinstance(br, ssa.Val):
               anc.add(br.uid)
-  # Transitive closure (required because walk_ssa_stmts visits SSAIf before its arms)
+  # Transitive closure (required because walk_ssa_stmts visits ssa.If before its arms)
   changed = True
   while changed:
     changed = False
@@ -197,32 +180,32 @@ def _build_view_ancestors(fn: SSAFunction) -> dict[int, set[int]]:
   return ancestors
 
 
-def _collect_ssa_reads_stmt(s: SSAStmt) -> set[int]:
-  """Collect every ``SSAVal.uid`` read anywhere inside ``s`` (including nested blocks)."""
+def _collect_ssa_reads_stmt(s: ssa.Stmt) -> set[int]:
+  """Collect every ``ssa.Val.uid`` read anywhere inside ``s`` (including nested blocks)."""
   reads: set[int] = set()
 
   def _add_expr(e: ir.Expr) -> None:
     for node in walk_ssa_expr(e):
-      if isinstance(node, SSAVal):
+      if isinstance(node, ssa.Val):
         reads.add(node.uid)
 
   for sub in walk_ssa_stmts([s]):
     for e in ssa_stmt_reads(sub):
       _add_expr(e)
-    if isinstance(sub, SSAReduce):
+    if isinstance(sub, ssa.Reduce):
       for f in sub.folds:
         for st in f.combine:
           for ex in ir.stmt_exprs(st):
             _add_expr(ex)
-    elif isinstance(sub, SSARecur) and sub.scan_fold is not None:
+    elif isinstance(sub, ssa.Recur) and sub.scan_fold is not None:
       for st in sub.scan_fold.combine:
         for ex in ir.stmt_exprs(st):
           _add_expr(ex)
   return reads
 
 
-def _compute_liveness(fn: SSAFunction, ancestors: dict[int, set[int]]) -> list[set[int]]:
-  """Compute ``live_after[k]`` (set of live ``SSAVal.uid``s after top-level stmt ``k``).
+def _compute_liveness(fn: ssa.Function, ancestors: dict[int, set[int]]) -> list[set[int]]:
+  """Compute ``live_after[k]`` (set of live ``ssa.Val.uid``s after top-level stmt ``k``).
 
   Propagates view liveness through ``ancestors`` so if a ``SliceView`` ``v0``
   is still live after a mutation of its root tensor ``x0``, then ``x0`` is
@@ -240,11 +223,11 @@ def _compute_liveness(fn: SSAFunction, ancestors: dict[int, set[int]]) -> list[s
     if isinstance(r, ir.ArrayResult):
       for ex in (r.buf, r.offset, *r.shape, *r.strides):
         for n in walk_ssa_expr(ex):
-          if isinstance(n, SSAVal):
+          if isinstance(n, ssa.Val):
             exit_live.add(n.uid)
     elif isinstance(r, ir.Expr):
       for n in walk_ssa_expr(r):
-        if isinstance(n, SSAVal):
+        if isinstance(n, ssa.Val):
           exit_live.add(n.uid)
 
   live = _expand(exit_live)
@@ -264,13 +247,13 @@ def _compute_liveness(fn: SSAFunction, ancestors: dict[int, set[int]]) -> list[s
 
 
 class _Bufferizer:
-  def __init__(self, ssa_fn: SSAFunction) -> None:
+  def __init__(self, ssa_fn: ssa.Function) -> None:
     self.ssa_fn = ssa_fn
     self.ancestors = _build_view_ancestors(ssa_fn)
     self.live_after = _compute_liveness(ssa_fn, self.ancestors)
     self.fn_scope = ir.Scope("function")
 
-    # SSAVal.uid -> _BufferBinding (for tensor values) or ir.Var (for scalar values)
+    # ssa.Val.uid -> _BufferBinding (for tensor values) or ir.Var (for scalar values)
     self.tensor_bindings: dict[int, _BufferBinding] = {}
     # SliceView result uid -> (root_ssa_uid, starts, stops, steps) for static disjointness checks
     self.slice_specs: dict[int, tuple[int, tuple[ir.Expr, ...], tuple[ir.Expr, ...], tuple[ir.Expr, ...]]] = {}
@@ -291,7 +274,7 @@ class _Bufferizer:
           self.allocated_buf_uids.add(p.buf.uid)
       return
 
-    # Direct SSAFunction construction: turn SSAVal params into ArrayParam / scalar Var
+    # Direct ssa.Function construction: turn ssa.Val params into ArrayParam / scalar Var
     # Track already-claimed ir.Var uids so shared symbolic dimensions (e.g. N appearing
     # as both an explicit scalar param and in multiple ArrayParam shapes) are never
     # emitted twice as conflicting C parameter declarations.
@@ -309,7 +292,7 @@ class _Bufferizer:
             claimed_var_uids.add(v.uid)
 
     for p in self.ssa_fn.params:
-      if isinstance(p, SSAVal):
+      if isinstance(p, ssa.Val):
         if isinstance(p.ty, TensorType):
           buf = ir.Var(p.name, BufType(p.ty.dtype))
           off = ir.Var(f"{p.name}_off", Int64)
@@ -340,7 +323,7 @@ class _Bufferizer:
         if isinstance(p, ir.ArrayParam):
           self.allocated_buf_uids.add(p.buf.uid)
 
-  def _alloc_buf_var(self, val: SSAVal, suffix: str = "") -> ir.Var:
+  def _alloc_buf_var(self, val: ssa.Val, suffix: str = "") -> ir.Var:
     hint = self.ssa_fn.val_to_ir_var.get(val.uid)
     if hint is not None and isinstance(hint.type, BufType) and hint.uid not in self.allocated_buf_uids:
       self.allocated_buf_uids.add(hint.uid)
@@ -349,7 +332,7 @@ class _Bufferizer:
     self.allocated_buf_uids.add(v.uid)
     return v
 
-  def _scalar_var(self, val: SSAVal, preferred: ir.Var | None = None) -> ir.Var:
+  def _scalar_var(self, val: ssa.Val, preferred: ir.Var | None = None) -> ir.Var:
     if val.uid in self.scalar_vars:
       return self.scalar_vars[val.uid]
     if preferred is not None:
@@ -369,7 +352,7 @@ class _Bufferizer:
       coords = tuple(self._lower_expr(c) for c in e.coords)
       idx = _flat_index(b.offset, coords, b.strides)
       return ir.Load(b.buf_var, idx)
-    if isinstance(e, SSAVal):
+    if isinstance(e, ssa.Val):
       if e.uid in self.scalar_vars:
         return self.scalar_vars[e.uid]
       if e.uid in self.tensor_bindings:
@@ -388,7 +371,7 @@ class _Bufferizer:
     return e
 
   def _lower_legacy_stmt(self, s: ir.Stmt) -> ir.Stmt:
-    """Lower any SSAVal expressions embedded inside an ``SSALegacyStmt`` back to pure ``ir.Expr``."""
+    """Lower any ssa.Val expressions embedded inside an ``ssa.LegacyStmt`` back to pure ``ir.Expr``."""
     lx = self._lower_expr
     if isinstance(s, ir.Assign):
       return ir.Assign(s.var, lx(s.value))
@@ -619,8 +602,8 @@ class _Bufferizer:
 
   def _prepare_mutated_binding(
     self,
-    base: SSAVal,
-    result: SSAVal,
+    base: ssa.Val,
+    result: ssa.Val,
     live_after_set: set[int] | None,
     scope: ir.Scope,
     out: list[ir.Stmt],
@@ -667,7 +650,7 @@ class _Bufferizer:
 
   def _lower_block(
     self,
-    block: list[SSAStmt],
+    block: list[ssa.Stmt],
     scope: ir.Scope,
     *,
     top_level: bool = False,
@@ -676,7 +659,7 @@ class _Bufferizer:
     for idx, s in enumerate(block):
       live_after = self.live_after[idx] if top_level else None
 
-      if isinstance(s, SSABridgeFromBuf):
+      if isinstance(s, ssa.BridgeFromBuf):
         assert isinstance(s.result.ty, TensorType)
         shape = tuple(self._lower_expr(d) for d in s.result.ty.shape)
         offset = self._lower_expr(s.offset)
@@ -689,7 +672,7 @@ class _Bufferizer:
           writable=s.writable,
         )
 
-      elif isinstance(s, SSABridgeToBuf):
+      elif isinstance(s, ssa.BridgeToBuf):
         src = self.tensor_bindings[s.tensor.uid]
         if src.buf_var.uid != s.buf.uid:
           dst_off = ops.ZERO if s.offset is None else self._lower_expr(s.offset)
@@ -702,7 +685,7 @@ class _Bufferizer:
             scope.owned.append(s.buf)
           self._emit_copy_tensor(src, s.buf, dst_off, dst_strides, scope, out)
 
-      elif isinstance(s, SSALiteralTensor):
+      elif isinstance(s, ssa.LiteralTensor):
         assert isinstance(s.result.ty, TensorType)
         shape = tuple(self._lower_expr(d) for d in s.result.ty.shape)
         strides = _row_major_strides(shape)
@@ -729,7 +712,7 @@ class _Bufferizer:
           )
         self.tensor_bindings[s.result.uid] = _BufferBinding(buf, ops.ZERO, shape, strides, writable=True)
 
-      elif isinstance(s, SSAConst):
+      elif isinstance(s, ssa.Const):
         v = self._scalar_var(s.result, preferred=s.ir_var)
         out.append(ir.Assign(v, self._lower_expr(s.value)))
 
@@ -790,7 +773,7 @@ class _Bufferizer:
         # Detect aliasing between RHS and base: unless statically proven strictly
         # disjoint, force copy-on-write so overlapping reads never see partial writes!
         overlap_hazard = False
-        if isinstance(s.value, SSAVal) and s.value.is_tensor:
+        if isinstance(s.value, ssa.Val) and s.value.is_tensor:
           src_b = self.tensor_bindings[s.value.uid]
           aliases_base = (
             src_b.buf_var.uid == base_b.buf_var.uid
@@ -823,7 +806,7 @@ class _Bufferizer:
           ops.iadd(a, idx_v if _is_const(st, 1) else ops.imul(idx_v, st)) for a, st, idx_v in zip(starts, steps, idxs)
         )
         dst_flat = _flat_index(dst_b.offset, dst_coords, dst_b.strides)
-        if isinstance(s.value, SSAVal) and s.value.is_tensor:
+        if isinstance(s.value, ssa.Val) and s.value.is_tensor:
           src_b = self.tensor_bindings[s.value.uid]
           src_flat = _flat_index(src_b.offset, idxs, src_b.strides)
           val_e: ir.Expr = _cast_if_needed(ir.Load(src_b.buf_var, src_flat), dst_b.buf_var.type.elt)
@@ -841,7 +824,7 @@ class _Bufferizer:
           )
         )
 
-      elif isinstance(s, SSAMap):
+      elif isinstance(s, ssa.Map):
         shape = tuple(self._lower_expr(d) for d in s.shape)
         strides = _row_major_strides(shape)
         out_bufs: list[ir.Var] = []
@@ -859,7 +842,7 @@ class _Bufferizer:
           body.append(ir.Store(buf, flat_idx, val))
         out.append(ir.IndexMap(shape, s.indices, body, m_scope, ordered=s.ordered, parallel=s.parallel, loc=s.loc))
 
-      elif isinstance(s, SSAReduce):
+      elif isinstance(s, ssa.Reduce):
         shape = tuple(self._lower_expr(d) for d in s.shape)
         r_scope = ir.Scope("reduce", parent=scope)
         pre = self._lower_block(s.pre, r_scope, top_level=False)
@@ -888,24 +871,24 @@ class _Bufferizer:
           )
         )
 
-      elif isinstance(s, SSARecur):
+      elif isinstance(s, ssa.Recur):
         self._lower_recur(s, scope, out)
 
-      elif isinstance(s, SSAExpand):
+      elif isinstance(s, ssa.Expand):
         self._lower_expand(s, scope, out)
 
-      elif isinstance(s, SSAScatter):
+      elif isinstance(s, ssa.Scatter):
         self._lower_scatter(s, live_after, scope, out)
 
-      elif isinstance(s, SSACheck):
+      elif isinstance(s, ssa.Check):
         out.append(ir.Check(self._lower_expr(s.cond), s.err, tuple(self._lower_expr(a) for a in s.args)))
 
-      elif isinstance(s, SSAIf):
+      elif isinstance(s, ssa.If):
         then_b = self._lower_block(s.then, scope, top_level=False)
         else_b = self._lower_block(s.orelse, scope, top_level=False)
         for phi in s.phis:
           if isinstance(phi.result.ty, TensorType):
-            assert isinstance(phi.then_val, SSAVal) and isinstance(phi.else_val, SSAVal)
+            assert isinstance(phi.then_val, ssa.Val) and isinstance(phi.else_val, ssa.Val)
             tb = self.tensor_bindings[phi.then_val.uid]
             eb = self.tensor_bindings[phi.else_val.uid]
             shape = tuple(self._lower_expr(d) for d in phi.result.ty.shape)
@@ -936,7 +919,7 @@ class _Bufferizer:
             else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
         out.append(ir.If(self._lower_expr(s.cond), then_b, else_b))
 
-      elif isinstance(s, SSAForRange):
+      elif isinstance(s, ssa.ForRange):
         f_scope = s.scope if s.scope is not None else ir.Scope("loop", parent=scope)
         body = self._lower_block(s.body, f_scope, top_level=False)
         out.append(
@@ -952,12 +935,12 @@ class _Bufferizer:
           )
         )
 
-      elif isinstance(s, SSAWhile):
+      elif isinstance(s, ssa.While):
         w_scope = s.scope if s.scope is not None else ir.Scope("loop", parent=scope)
         body = self._lower_block(s.body, w_scope, top_level=False)
         out.append(ir.While(body, w_scope))
 
-      elif isinstance(s, SSACallSub):
+      elif isinstance(s, ssa.CallSub):
         args = tuple(self._lower_expr(a) for a in s.args)
         outs_vars: list[ir.Var] = []
         for idx_o, sv in enumerate(s.outs):
@@ -970,7 +953,7 @@ class _Bufferizer:
           outs_vars.append(ov)
         out.append(ir.CallSub(s.sub_idx, args, tuple(outs_vars), s.slot_base))
 
-      elif isinstance(s, SSALegacyStmt):
+      elif isinstance(s, ssa.LegacyStmt):
         ls = self._lower_legacy_stmt(s.stmt)
         if isinstance(ls, ir.Alloc) and ls.var not in scope.owned:
           scope.owned.append(ls.var)
@@ -979,9 +962,9 @@ class _Bufferizer:
     return out
 
   def _lower_recur_hyperplane(
-    self, s: SSARecur, shape: tuple[ir.Expr, ...], scope: ir.Scope, out: list[ir.Stmt]
+    self, s: ssa.Recur, shape: tuple[ir.Expr, ...], scope: ir.Scope, out: list[ir.Stmt]
   ) -> None:
-    """Lower a tensor-returning or negative-normal ``SSARecur`` via hyperplane sweep.
+    """Lower a tensor-returning or negative-normal ``ssa.Recur`` via hyperplane sweep.
 
     Supports arbitrary rank (>= 1), arbitrary strictly-causal offsets (positive or
     negative under ``s.normal``), multi-field state, boundary ``init_regions``,
@@ -1111,11 +1094,11 @@ class _Bufferizer:
 
     out.append(ir.If(nonempty, live_blk, []))
 
-  def _lower_recur(self, s: SSARecur, scope: ir.Scope, out: list[ir.Stmt]) -> None:
-    """Lower ``SSARecur``:
+  def _lower_recur(self, s: ssa.Recur, scope: ir.Scope, out: list[ir.Stmt]) -> None:
+    """Lower ``ssa.Recur``:
     * ``rank == 1`` and ``offsets == ((-1,),)`` -> ``ir.IndexScan`` (enabling 3-stage parallel chunk scan)
     * N-D scalar-returning with non-negative normal -> ``ir.IndexWavefront`` (negating causal offsets)
-    * tensor-returning or negative-normal ``SSARecur`` -> hyperplane sweep storing into output buffers.
+    * tensor-returning or negative-normal ``ssa.Recur`` -> hyperplane sweep storing into output buffers.
     """
     shape = tuple(self._lower_expr(d) for d in s.shape)
 
@@ -1146,7 +1129,7 @@ class _Bufferizer:
         out.append(ir.IndexScan(n_expr, idx_v, body, fold, emit, sc_scope, parallel=s.parallel, loc=s.loc))
         return
 
-      # Direct 1D SSARecur without pre-built scan_fold: synthesize ir.Fold (+ ir.Carry for multi-field)!
+      # Direct 1D ssa.Recur without pre-built scan_fold: synthesize ir.Fold (+ ir.Carry for multi-field)!
       k_fields = len(s.fields)
       ft0 = s.fields[0]
       a_var0 = s.predecessors[0][0] if s.predecessors else ir.Var("scan_a0", ft0)
@@ -1187,7 +1170,7 @@ class _Bufferizer:
         carries=carries,
       )
       emit = []
-      scalar_out_bufs: list[tuple[SSAVal, ir.Var, ir.Expr]] = []
+      scalar_out_bufs: list[tuple[ssa.Val, ir.Var, ir.Expr]] = []
       for f_idx, (r, rv) in enumerate(zip(s.results, res_vars)):
         if r.is_tensor:
           buf = self._alloc_buf_var(r)
@@ -1214,7 +1197,7 @@ class _Bufferizer:
         out.append(ir.Assign(sv, ir.Load(cell, ops.ZERO)))
       return
 
-    # Tensor-returning, negative-normal, 1D non-standard, or non-legacy banded SSARecur -> hyperplane sweep
+    # Tensor-returning, negative-normal, 1D non-standard, or non-legacy banded ssa.Recur -> hyperplane sweep
     normal = s.normal if s.normal is not None else tuple(1 for _ in shape)
     if (
       len(shape) < 2
@@ -1262,7 +1245,7 @@ class _Bufferizer:
       )
     )
 
-  def _lower_expand(self, s: SSAExpand, scope: ir.Scope, out: list[ir.Stmt]) -> None:
+  def _lower_expand(self, s: ssa.Expand, scope: ir.Scope, out: list[ir.Stmt]) -> None:
     shape = tuple(self._lower_expr(d) for d in s.shape)
     n_expr = shape[0]
     idx_v = s.indices[0]
@@ -1328,7 +1311,7 @@ class _Bufferizer:
 
   def _lower_scatter(
     self,
-    s: SSAScatter,
+    s: ssa.Scatter,
     live_after: set[int] | None,
     scope: ir.Scope,
     out: list[ir.Stmt],
@@ -1406,12 +1389,12 @@ class _Bufferizer:
     results: list[ir.Expr | ir.ArrayResult] = []
     for r in self.ssa_fn.results:
       if isinstance(r, ir.ArrayResult):
-        if isinstance(r.buf, SSAVal) and r.buf.uid in self.tensor_bindings:
+        if isinstance(r.buf, ssa.Val) and r.buf.uid in self.tensor_bindings:
           b = self.tensor_bindings[r.buf.uid]
           buf_expr: ir.Expr = b.buf_var
           off_expr = (
             self._lower_expr(r.offset)
-            if not isinstance(r.buf, SSAVal)
+            if not isinstance(r.buf, ssa.Val)
             else (b.offset if _is_const(self._lower_expr(r.offset), 0) else self._lower_expr(r.offset))
           )
           shp_exprs = tuple(self._lower_expr(d) for d in r.shape)
@@ -1423,7 +1406,7 @@ class _Bufferizer:
           str_exprs = tuple(self._lower_expr(st) for st in r.strides)
         body.append(ir.Incref(buf_expr))
         results.append(ir.ArrayResult(buf_expr, off_expr, shp_exprs, str_exprs, r.elt))
-      elif isinstance(r, SSAVal) and r.is_tensor:
+      elif isinstance(r, ssa.Val) and r.is_tensor:
         b = self.tensor_bindings[r.uid]
         body.append(ir.Incref(b.buf_var))
         results.append(ir.ArrayResult(b.buf_var, b.offset, b.shape, b.strides, b.buf_var.type.elt))
@@ -1450,8 +1433,8 @@ class _Bufferizer:
     return fn
 
 
-def bufferize_ssa_to_ir(ssa_fn: SSAFunction) -> ir.Function:
-  """Lower a verified 5-op :class:`~parakeet.ssa.ir.SSAFunction` into a verified ``ir.Function``."""
+def bufferize_ssa_to_ir(ssa_fn: ssa.Function) -> ir.Function:
+  """Lower a verified 5-op :class:`~parakeet.ssa.ir.Function` into a verified ``ir.Function``."""
   return _Bufferizer(ssa_fn).run()
 
 

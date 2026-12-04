@@ -15,23 +15,13 @@ import pytest
 import parakeet as par
 from parakeet.errors import InternalError
 from parakeet.ndtypes import Bool, BufType, Float32, Float64, Int64
+from parakeet.ssa import ir as ssa
 from parakeet.ssa import (
   IndexTileHint,
   RecurInitRegion,
   SetItem,
   SetSlice,
   SliceView,
-  SSACheck,
-  SSAConst,
-  SSAExpand,
-  SSAFunction,
-  SSALiteralTensor,
-  SSAMap,
-  SSARecur,
-  SSAReduce,
-  SSAScatter,
-  SSAScatterUpdate,
-  SSAVal,
   TensorGet,
   TensorType,
   bufferize_ssa_to_ir,
@@ -144,13 +134,13 @@ def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function) -> float:
 def test_direct_5op_ssa_construction_and_verify_positive():
   n = ir.Var("N", Int64)
   m = ir.Var("M", Int64)
-  x = SSAVal("x", TensorType(Float64, (n, m)))
+  x = ssa.Val("x", TensorType(Float64, (n, m)))
   i = ir.Var("i", Int64)
   j = ir.Var("j", Int64)
 
-  # 1. SSAMap with IndexTileHint
-  y = SSAVal("y", TensorType(Float64, (n, m)))
-  mp = SSAMap(
+  # 1. ssa.Map with IndexTileHint
+  y = ssa.Val("y", TensorType(Float64, (n, m)))
+  mp = ssa.Map(
     shape=(n, m),
     indices=(i, j),
     body=[],
@@ -159,20 +149,20 @@ def test_direct_5op_ssa_construction_and_verify_positive():
     schedule_hint=IndexTileHint(tile_shape=(32, 32), stages=("x",)),
   )
 
-  # 2. SSAReduce with Fold + classify_fold_laws
+  # 2. ssa.Reduce with Fold + classify_fold_laws
   ri, rj = ir.Var("ri", Int64), ir.Var("rj", Int64)
   fold = _make_add_fold(TensorGet(y, (ri, rj)))
   laws = classify_fold_laws(fold)
   assert len(laws) == 1 and laws[0].associative and laws[0].commutative
-  s_out = SSAVal("s", Float64)
-  red = SSAReduce(shape=(n, m), indices=(ri, rj), folds=(fold,), body=[], results=(s_out,))
+  s_out = ssa.Val("s", Float64)
+  red = ssa.Reduce(shape=(n, m), indices=(ri, rj), folds=(fold,), body=[], results=(s_out,))
 
-  # 3. SSARecur (2D multi-field DP with band)
+  # 3. ssa.Recur (2D multi-field DP with band)
   wi, wj = ir.Var("wi", Int64), ir.Var("wj", Int64)
   top0, top1 = ir.Var("t0", Float64), ir.Var("t1", Float64)
   left0, left1 = ir.Var("l0", Float64), ir.Var("l1", Float64)
-  r0, r1 = SSAVal("dp0", Float64), SSAVal("dp1", Float64)
-  recur = SSARecur(
+  r0, r1 = ssa.Val("dp0", Float64), ssa.Val("dp1", Float64)
+  recur = ssa.Recur(
     shape=(n, m),
     indices=(wi, wj),
     offsets=((-1, 0), (0, -1)),
@@ -192,11 +182,11 @@ def test_direct_5op_ssa_construction_and_verify_positive():
     initial=(ir.Const(0.0, Float64), ir.Const(1.0, Float64)),
   )
 
-  # 4. SSAExpand (0/1 filter + general ragged)
+  # 4. ssa.Expand (0/1 filter + general ragged)
   fi = ir.Var("fi", Int64)
-  nnz = SSAVal("nnz", Int64)
-  f_idx = SSAVal("f_idx", TensorType(Int64, (nnz,)))
-  exp_filt = SSAExpand(
+  nnz = ssa.Val("nnz", Int64)
+  f_idx = ssa.Val("f_idx", TensorType(Int64, (nnz,)))
+  exp_filt = ssa.Expand(
     shape=(n,),
     indices=(fi,),
     count_body=[],
@@ -208,15 +198,15 @@ def test_direct_5op_ssa_construction_and_verify_positive():
     keep_expr=ops.cmp("gt", TensorGet(x, (fi, ops.ZERO)), ir.Const(0.0, Float64)),
   )
 
-  # 5. SSAScatter (ordered assign)
+  # 5. ssa.Scatter (ordered assign)
   si = ir.Var("si", Int64)
-  sc_init = SSAVal("sc_init", TensorType(Float64, (n,)))
-  sc_res = SSAVal("sc_res", TensorType(Float64, (n,)))
-  lit = SSALiteralTensor(sc_init, zero=True)
-  scat = SSAScatter(
+  sc_init = ssa.Val("sc_init", TensorType(Float64, (n,)))
+  sc_res = ssa.Val("sc_res", TensorType(Float64, (n,)))
+  lit = ssa.LiteralTensor(sc_init, zero=True)
+  scat = ssa.Scatter(
     shape=(nnz,),
     indices=(si,),
-    updates=(SSAScatterUpdate(ir.Const(1.0, Float64), "assign"),),
+    updates=(ssa.ScatterUpdate(ir.Const(1.0, Float64), "assign"),),
     dests=(TensorGet(f_idx, (si,)),),
     init_tensor=sc_init,
     result=sc_res,
@@ -225,14 +215,14 @@ def test_direct_5op_ssa_construction_and_verify_positive():
   )
 
   # SliceView + SetItem
-  sv = SSAVal("sv", TensorType(Float64, (n,)))
+  sv = ssa.Val("sv", TensorType(Float64, (n,)))
   view = SliceView(sv, sc_res, (ops.ZERO,), (n,), (ops.ONE,), view_of=sc_res)
-  sc_mut = SSAVal("sc_mut", TensorType(Float64, (n,)))
+  sc_mut = ssa.Val("sc_mut", TensorType(Float64, (n,)))
   si_op = SetItem(sc_mut, sc_res, (ops.ZERO,), s_out)
-  out_val = SSAVal("total_out", Float64)
-  c_op = SSAConst(out_val, ops.prim("add", (r0, TensorGet(sc_mut, (ops.ZERO,))), Float64))
+  out_val = ssa.Val("total_out", Float64)
+  c_op = ssa.Const(out_val, ops.prim("add", (r0, TensorGet(sc_mut, (ops.ZERO,))), Float64))
 
-  fn = SSAFunction(
+  fn = ssa.Function(
     name="all_five_ops",
     params=[n, m, x],
     body=[mp, red, recur, exp_filt, lit, scat, view, si_op, c_op],
@@ -250,13 +240,13 @@ def test_direct_5op_ssa_construction_and_verify_positive():
 
 
 def test_verify_ssa_rejects_duplicate_definition():
-  v = SSAVal("dup", Float64)
-  fn = SSAFunction(
+  v = ssa.Val("dup", Float64)
+  fn = ssa.Function(
     name="dup_def",
     params=[],
     body=[
-      SSAConst(v, ir.Const(1.0, Float64)),
-      SSAConst(v, ir.Const(2.0, Float64)),
+      ssa.Const(v, ir.Const(1.0, Float64)),
+      ssa.Const(v, ir.Const(2.0, Float64)),
     ],
     results=[v],
   )
@@ -265,14 +255,14 @@ def test_verify_ssa_rejects_duplicate_definition():
 
 
 def test_verify_ssa_rejects_use_before_def():
-  v = SSAVal("late", Float64)
-  u = SSAVal("early", Float64)
-  fn = SSAFunction(
+  v = ssa.Val("late", Float64)
+  u = ssa.Val("early", Float64)
+  fn = ssa.Function(
     name="use_before_def",
     params=[],
     body=[
-      SSAConst(u, ops.prim("add", (v, ir.Const(1.0, Float64)), Float64)),
-      SSAConst(v, ir.Const(2.0, Float64)),
+      ssa.Const(u, ops.prim("add", (v, ir.Const(1.0, Float64)), Float64)),
+      ssa.Const(v, ir.Const(2.0, Float64)),
     ],
     results=[u],
   )
@@ -282,12 +272,12 @@ def test_verify_ssa_rejects_use_before_def():
 
 def test_verify_ssa_rejects_tensor_get_rank_mismatch():
   n, m = ir.Var("N", Int64), ir.Var("M", Int64)
-  x = SSAVal("x", TensorType(Float64, (n, m)))
-  out = SSAVal("out", Float64)
-  fn = SSAFunction(
+  x = ssa.Val("x", TensorType(Float64, (n, m)))
+  out = ssa.Val("out", Float64)
+  fn = ssa.Function(
     name="bad_rank",
     params=[n, m, x],
-    body=[SSAConst(out, TensorGet(x, (ops.ZERO,)))],  # 1 coord on 2D tensor!
+    body=[ssa.Const(out, TensorGet(x, (ops.ZERO,)))],  # 1 coord on 2D tensor!
     results=[out],
   )
   with pytest.raises(InternalError, match="rank mismatch"):
@@ -299,8 +289,8 @@ def test_verify_ssa_rejects_non_causal_recur_offsets(bad_offset):
   n, m = ir.Var("N", Int64), ir.Var("M", Int64)
   wi, wj = ir.Var("i", Int64), ir.Var("j", Int64)
   p0 = ir.Var("p0", Float64)
-  res = SSAVal("r", Float64)
-  recur = SSARecur(
+  res = ssa.Val("r", Float64)
+  recur = ssa.Recur(
     shape=(n, m),
     indices=(wi, wj),
     offsets=(bad_offset,),
@@ -311,7 +301,7 @@ def test_verify_ssa_rejects_non_causal_recur_offsets(bad_offset):
     predecessors=((p0,),),
     next_vals=(p0,),
   )
-  fn = SSAFunction(name="bad_recur", params=[n, m], body=[recur], results=[res])
+  fn = ssa.Function(name="bad_recur", params=[n, m], body=[recur], results=[res])
   with pytest.raises(InternalError, match="non-causal|lexicographically negative"):
     verify_ssa(fn)
 
@@ -319,8 +309,8 @@ def test_verify_ssa_rejects_non_causal_recur_offsets(bad_offset):
 def test_verify_ssa_rejects_recur_field_count_mismatch():
   n, m = ir.Var("N", Int64), ir.Var("M", Int64)
   wi, wj = ir.Var("i", Int64), ir.Var("j", Int64)
-  res = SSAVal("r", Float64)
-  recur = SSARecur(
+  res = ssa.Val("r", Float64)
+  recur = ssa.Recur(
     shape=(n, m),
     indices=(wi, wj),
     offsets=((-1, 0),),
@@ -329,28 +319,28 @@ def test_verify_ssa_rejects_recur_field_count_mismatch():
     step_body=[],
     results=(res,),  # only 1 result!
   )
-  fn = SSAFunction(name="bad_recur_fields", params=[n, m], body=[recur], results=[res])
+  fn = ssa.Function(name="bad_recur_fields", params=[n, m], body=[recur], results=[res])
   with pytest.raises(InternalError, match="field count mismatch"):
     verify_ssa(fn)
 
 
 def test_verify_ssa_rejects_unordered_assign_scatter():
   n = ir.Var("N", Int64)
-  idx = SSAVal("idx", TensorType(Int64, (n,)))
-  init_t = SSAVal("init", TensorType(Float64, (n,)))
-  res_t = SSAVal("res", TensorType(Float64, (n,)))
+  idx = ssa.Val("idx", TensorType(Int64, (n,)))
+  init_t = ssa.Val("init", TensorType(Float64, (n,)))
+  res_t = ssa.Val("res", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
-  scat = SSAScatter(
+  scat = ssa.Scatter(
     shape=(n,),
     indices=(i,),
-    updates=(SSAScatterUpdate(ir.Const(1.0, Float64), "assign"),),
+    updates=(ssa.ScatterUpdate(ir.Const(1.0, Float64), "assign"),),
     dests=(TensorGet(idx, (i,)),),
     init_tensor=init_t,
     result=res_t,
     ordered=False,  # MUST be rejected!
   )
-  fn = SSAFunction(
-    name="bad_assign_scatter", params=[n, idx], body=[SSALiteralTensor(init_t, zero=True), scat], results=[res_t]
+  fn = ssa.Function(
+    name="bad_assign_scatter", params=[n, idx], body=[ssa.LiteralTensor(init_t, zero=True), scat], results=[res_t]
   )
   with pytest.raises(InternalError, match="ordered=True"):
     verify_ssa(fn)
@@ -358,10 +348,10 @@ def test_verify_ssa_rejects_unordered_assign_scatter():
 
 def test_verify_ssa_rejects_invalid_slice_view_lineage():
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
-  y = SSAVal("y", TensorType(Float64, (n,)))
-  sv = SSAVal("sv", TensorType(Float64, (n,)))
-  fn = SSAFunction(
+  x = ssa.Val("x", TensorType(Float64, (n,)))
+  y = ssa.Val("y", TensorType(Float64, (n,)))
+  sv = ssa.Val("sv", TensorType(Float64, (n,)))
+  fn = ssa.Function(
     name="bad_lineage",
     params=[n, x, y],
     body=[SliceView(sv, x, (ops.ZERO,), (n,), (ops.ONE,), view_of=y)],  # y is not an ancestor of x!
@@ -393,12 +383,12 @@ def test_dual_pipeline_map_2d_matmul_broadcast():
   col = rng.standard_normal((10, 1))
   row = rng.standard_normal((1, 8))
 
-  # Verify matmul lifts into SSAMap + nested SSAReduce + TensorGet
+  # Verify matmul lifts into ssa.Map + nested ssa.Reduce + TensorGet
   pre = _capture_pre_pipeline_ir(matmul_fn, a, c)
   ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
   stmts = list(walk_ssa_stmts(ssa_fn.body))
-  assert any(isinstance(s, SSAMap) for s in stmts)
-  assert any(isinstance(s, SSAReduce) for s in stmts)
+  assert any(isinstance(s, ssa.Map) for s in stmts)
+  assert any(isinstance(s, ssa.Reduce) for s in stmts)
   verify_ir(bufferize_ssa_to_ir(ssa_fn))
 
   _assert_dual_parity(elem2d, a, b)
@@ -426,7 +416,7 @@ def test_dual_pipeline_reduce_sum_max_lse_welford_custom():
   for fn in (red_sum_max, red_lse, red_welford_var, red_custom_monoid):
     pre = _capture_pre_pipeline_ir(fn, x)
     ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
-    assert any(isinstance(s, SSAReduce) for s in walk_ssa_stmts(ssa_fn.body))
+    assert any(isinstance(s, ssa.Reduce) for s in walk_ssa_stmts(ssa_fn.body))
     verify_ir(bufferize_ssa_to_ir(ssa_fn))
     _assert_dual_parity(fn, x, rtol=1e-9, atol=1e-9)
 
@@ -444,10 +434,10 @@ def test_dual_pipeline_recur_1d_scan_and_affine_ema():
   for fn in (scan_cumsum, scan_ema):
     pre = _capture_pre_pipeline_ir(fn, x)
     ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
-    recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, SSARecur)]
+    recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, ssa.Recur)]
     assert recurs and recurs[0].is_1d_scan and recurs[0].offsets == ((-1,),)
     buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
-    # 1D SSARecur with offsets == ((-1,),) lowers back to IndexScan!
+    # 1D ssa.Recur with offsets == ((-1,),) lowers back to IndexScan!
     assert any(isinstance(s, ir.IndexScan) for s in ir.walk_stmts(buf_fn.body))
     _assert_dual_parity(fn, x, rtol=1e-9, atol=1e-9)
 
@@ -475,23 +465,23 @@ def test_dual_pipeline_recur_2d_wavefront_multifield_and_band():
   for fn in (edit_distance_banded, two_field_dp):
     pre = _capture_pre_pipeline_ir(fn, a, b)
     ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
-    recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, SSARecur)]
+    recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, ssa.Recur)]
     assert recurs and not recurs[0].is_1d_scan
     # Causal offsets in SSA are negative
     assert all(all(d <= 0 for d in off) and any(d < 0 for d in off) for off in recurs[0].offsets)
     buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
-    # N-D SSARecur lowers back to IndexWavefront!
+    # N-D ssa.Recur lowers back to IndexWavefront!
     assert any(isinstance(s, ir.IndexWavefront) for s in ir.walk_stmts(buf_fn.body))
     _assert_dual_parity(fn, a, b)
 
 
 def test_direct_1d_ssa_recur_lowers_to_verified_index_scan():
   n = ir.Var("N", Int64)
-  x = SSAVal("x", TensorType(Float64, (n,)))
+  x = ssa.Val("x", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
   prev = ir.Var("prev", Float64)
-  y = SSAVal("y", TensorType(Float64, (n,)))
-  recur = SSARecur(
+  y = ssa.Val("y", TensorType(Float64, (n,)))
+  recur = ssa.Recur(
     shape=(n,),
     indices=(i,),
     offsets=((-1,),),
@@ -504,7 +494,7 @@ def test_direct_1d_ssa_recur_lowers_to_verified_index_scan():
       ops.prim("add", (ops.prim("mul", (prev, ir.Const(0.5, Float64)), Float64), TensorGet(x, (i,))), Float64),
     ),
   )
-  fn = SSAFunction(name="direct_1d_recur", params=[n, x], body=[recur], results=[y])
+  fn = ssa.Function(name="direct_1d_recur", params=[n, x], body=[recur], results=[y])
   verify_ssa(fn)
   ir_fn = verify_ir(bufferize_ssa_to_ir(fn))
   assert any(isinstance(s, ir.IndexScan) for s in ir.walk_stmts(ir_fn.body))
@@ -524,22 +514,22 @@ def test_dual_pipeline_expand_filter_and_algebraic_fusion():
   x = np.array([1.0, 3.0, 0.5, 4.0, 2.5, 6.0, -1.0, 5.0], dtype=np.float64)
   counts = np.array([2, 0, 3, 1, 2], dtype=np.int64)
 
-  # 1. Boolean filter lifts to SSAExpand(is_filter=True)
+  # 1. Boolean filter lifts to ssa.Expand(is_filter=True)
   pre_f = _capture_pre_pipeline_ir(filter_compact, x)
   ssa_f = verify_ssa(lift_ir_to_ssa(pre_f))
-  exps = [s for s in walk_ssa_stmts(ssa_f.body) if isinstance(s, SSAExpand)]
+  exps = [s for s in walk_ssa_stmts(ssa_f.body) if isinstance(s, ssa.Expand)]
   assert exps and exps[0].is_filter
   _assert_dual_parity(filter_compact, x)
 
   # 2. Reduce(Expand(0/1, p)) -> Reduce(where=p) algebraic fusion!
   pre_rf = _capture_pre_pipeline_ir(reduce_of_filter, x)
   ssa_rf = verify_ssa(lift_ir_to_ssa(pre_rf))
-  assert any(isinstance(s, SSAExpand) and s.is_filter for s in walk_ssa_stmts(ssa_rf.body))
+  assert any(isinstance(s, ssa.Expand) and s.is_filter for s in walk_ssa_stmts(ssa_rf.body))
   ssa_algebraic_simplify(ssa_rf)
   verify_ssa(ssa_rf, "after filter-reduce fusion")
-  # SSAExpand MUST be fused away into SSAReduce(where=...)
-  assert not any(isinstance(s, SSAExpand) for s in walk_ssa_stmts(ssa_rf.body))
-  reds = [s for s in walk_ssa_stmts(ssa_rf.body) if isinstance(s, SSAReduce)]
+  # ssa.Expand MUST be fused away into ssa.Reduce(where=...)
+  assert not any(isinstance(s, ssa.Expand) for s in walk_ssa_stmts(ssa_rf.body))
+  reds = [s for s in walk_ssa_stmts(ssa_rf.body) if isinstance(s, ssa.Reduce)]
   assert len(reds) == 1 and reds[0].where is not None
   buf_rf = verify_ir(bufferize_ssa_to_ir(ssa_rf))
   assert not any(isinstance(s, ir.IndexFilter) for s in ir.walk_stmts(buf_rf.body))
@@ -548,7 +538,7 @@ def test_dual_pipeline_expand_filter_and_algebraic_fusion():
   # 3. 1-to-K ragged expansion preserves exact offsets, total, and flat values
   pre_e = _capture_pre_pipeline_ir(ragged_expand, counts)
   ssa_e = verify_ssa(lift_ir_to_ssa(pre_e))
-  exps_e = [s for s in walk_ssa_stmts(ssa_e.body) if isinstance(s, SSAExpand)]
+  exps_e = [s for s in walk_ssa_stmts(ssa_e.body) if isinstance(s, ssa.Expand)]
   assert exps_e and not exps_e[0].is_filter and exps_e[0].offsets_result is not None
   verify_ir(bufferize_ssa_to_ir(ssa_e))
   _assert_dual_parity(ragged_expand, counts)
@@ -579,14 +569,14 @@ def test_dual_pipeline_scatter_folds_and_ordered_assign():
   for fn in (sc_add, sc_max, sc_min, sc_mul):
     pre = _capture_pre_pipeline_ir(fn, idx, vals)
     ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
-    assert any(isinstance(s, SSAScatter) for s in walk_ssa_stmts(ssa_fn.body))
+    assert any(isinstance(s, ssa.Scatter) for s in walk_ssa_stmts(ssa_fn.body))
     verify_ir(bufferize_ssa_to_ir(ssa_fn))
     _assert_dual_parity(fn, idx, vals)
 
-  # Ordered assign MUST lift to SSAScatter(ordered=True) and bufferize with parallel=False
+  # Ordered assign MUST lift to ssa.Scatter(ordered=True) and bufferize with parallel=False
   pre_asgn = _capture_pre_pipeline_ir(sc_ordered_assign, idx, vals)
   ssa_asgn = verify_ssa(lift_ir_to_ssa(pre_asgn))
-  scats = [s for s in walk_ssa_stmts(ssa_asgn.body) if isinstance(s, SSAScatter)]
+  scats = [s for s in walk_ssa_stmts(ssa_asgn.body) if isinstance(s, ssa.Scatter)]
   assert len(scats) == 1 and scats[0].ordered is True and scats[0].updates[0].op == "assign"
   buf_asgn = verify_ir(bufferize_ssa_to_ir(ssa_asgn))
   ir_scats = [s for s in ir.walk_stmts(buf_asgn.body) if isinstance(s, ir.IndexScatter)]
@@ -641,31 +631,31 @@ def test_bufferize_copy_on_write_when_prior_version_live():
   """Escaped prior SSA version ``x0`` still live after ``x1 = SetItem(x0, 2, 99.0)``
   MUST trigger copy-on-write so ``x0`` is never corrupted."""
   n = ir.Const(6, Int64)
-  x0 = SSAVal("x0", TensorType(Float64, (n,)))
-  x1 = SSAVal("x1", TensorType(Float64, (n,)))
-  y = SSAVal("y", TensorType(Float64, (n,)))
+  x0 = ssa.Val("x0", TensorType(Float64, (n,)))
+  x1 = ssa.Val("x1", TensorType(Float64, (n,)))
+  y = ssa.Val("y", TensorType(Float64, (n,)))
   i = ir.Var("i", Int64)
   # Also keep a pre-mutation SliceView v0 live past x1!
-  v0 = SSAVal("v0", TensorType(Float64, (ir.Const(4, Int64),)))
+  v0 = ssa.Val("v0", TensorType(Float64, (ir.Const(4, Int64),)))
   ri = ir.Var("ri", Int64)
-  s_v0 = SSAVal("s_v0", Float64)
-  s_y = SSAVal("s_y", Float64)
+  s_v0 = ssa.Val("s_v0", Float64)
+  s_y = ssa.Val("s_y", Float64)
   ri2 = ir.Var("ri2", Int64)
-  out = SSAVal("out", Float64)
+  out = ssa.Val("out", Float64)
 
-  fn = SSAFunction(
+  fn = ssa.Function(
     name="cow_escaped_version",
     params=[],
     body=[
-      SSALiteralTensor(x0, fill_value=ir.Const(2.0, Float64)),
+      ssa.LiteralTensor(x0, fill_value=ir.Const(2.0, Float64)),
       SliceView(v0, x0, (ir.Const(1, Int64),), (ir.Const(5, Int64),), (ops.ONE,), view_of=x0),
       SetItem(x1, x0, (ir.Const(2, Int64),), ir.Const(99.0, Float64)),
       # Read BOTH x0 (pre-mutation) and x1 (post-mutation)
-      SSAMap((n,), (i,), [], (y,), yields=(ops.prim("add", (TensorGet(x0, (i,)), TensorGet(x1, (i,))), Float64),)),
+      ssa.Map((n,), (i,), [], (y,), yields=(ops.prim("add", (TensorGet(x0, (i,)), TensorGet(x1, (i,))), Float64),)),
       # Read pre-mutation view v0 after x1!
-      SSAReduce((ir.Const(4, Int64),), (ri,), (_make_add_fold(TensorGet(v0, (ri,))),), [], (s_v0,)),
-      SSAReduce((n,), (ri2,), (_make_add_fold(TensorGet(y, (ri2,))),), [], (s_y,)),
-      SSAConst(out, ops.prim("add", (s_v0, s_y), Float64)),
+      ssa.Reduce((ir.Const(4, Int64),), (ri,), (_make_add_fold(TensorGet(v0, (ri,))),), [], (s_v0,)),
+      ssa.Reduce((n,), (ri2,), (_make_add_fold(TensorGet(y, (ri2,))),), [], (s_y,)),
+      ssa.Const(out, ops.prim("add", (s_v0, s_y), Float64)),
     ],
     results=[out],
   )
@@ -687,18 +677,18 @@ def test_bufferize_inplace_reuse_when_prior_version_dead():
   """Dead prior SSA version ``x0`` after ``x1 = SetItem(x0, 2, 99.0)`` MUST reuse
   ``x0``'s backing buffer in-place with zero extra ``ir.Alloc``."""
   n = ir.Const(6, Int64)
-  x0 = SSAVal("x0", TensorType(Float64, (n,)))
-  x1 = SSAVal("x1", TensorType(Float64, (n,)))
+  x0 = ssa.Val("x0", TensorType(Float64, (n,)))
+  x1 = ssa.Val("x1", TensorType(Float64, (n,)))
   ri = ir.Var("ri", Int64)
-  s_x1 = SSAVal("s_x1", Float64)
+  s_x1 = ssa.Val("s_x1", Float64)
 
-  fn = SSAFunction(
+  fn = ssa.Function(
     name="inplace_dead_version",
     params=[],
     body=[
-      SSALiteralTensor(x0, fill_value=ir.Const(2.0, Float64)),
+      ssa.LiteralTensor(x0, fill_value=ir.Const(2.0, Float64)),
       SetItem(x1, x0, (ir.Const(2, Int64),), ir.Const(99.0, Float64)),
-      SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(x1, (ri,))),), [], (s_x1,)),
+      ssa.Reduce((n,), (ri,), (_make_add_fold(TensorGet(x1, (ri,))),), [], (s_x1,)),
     ],
     results=[s_x1],
   )
@@ -717,21 +707,21 @@ def test_bufferize_inplace_reuse_when_prior_version_dead():
 def test_bufferize_set_slice_cow_and_inplace():
   """``SetSlice`` respects COW when base is live and in-place reuse when base is dead."""
   n = ir.Const(6, Int64)
-  x0 = SSAVal("x0", TensorType(Float64, (n,)))
-  x1 = SSAVal("x1", TensorType(Float64, (n,)))
+  x0 = ssa.Val("x0", TensorType(Float64, (n,)))
+  x1 = ssa.Val("x1", TensorType(Float64, (n,)))
   ri0, ri1 = ir.Var("i0", Int64), ir.Var("i1", Int64)
-  s0, s1 = SSAVal("s0", Float64), SSAVal("s1", Float64)
-  out = SSAVal("out", Float64)
+  s0, s1 = ssa.Val("s0", Float64), ssa.Val("s1", Float64)
+  out = ssa.Val("out", Float64)
 
-  fn_cow = SSAFunction(
+  fn_cow = ssa.Function(
     name="set_slice_cow",
     params=[],
     body=[
-      SSALiteralTensor(x0, fill_value=ir.Const(1.0, Float64)),
+      ssa.LiteralTensor(x0, fill_value=ir.Const(1.0, Float64)),
       SetSlice(x1, x0, (ir.Const(1, Int64),), (ir.Const(4, Int64),), (ops.ONE,), ir.Const(10.0, Float64)),
-      SSAReduce((n,), (ri0,), (_make_add_fold(TensorGet(x0, (ri0,))),), [], (s0,)),
-      SSAReduce((n,), (ri1,), (_make_add_fold(TensorGet(x1, (ri1,))),), [], (s1,)),
-      SSAConst(out, ops.prim("add", (s0, s1), Float64)),
+      ssa.Reduce((n,), (ri0,), (_make_add_fold(TensorGet(x0, (ri0,))),), [], (s0,)),
+      ssa.Reduce((n,), (ri1,), (_make_add_fold(TensorGet(x1, (ri1,))),), [], (s1,)),
+      ssa.Const(out, ops.prim("add", (s0, s1), Float64)),
     ],
     results=[out],
   )
@@ -743,11 +733,11 @@ def test_bufferize_set_slice_cow_and_inplace():
 
 
 def _make_iota_ssa_fn(name: str, n_val: int, builder):
-  """Helper: create an SSAFunction with ``base = [1., 2., ..., n_val]`` and run ``builder(base, n)``."""
+  """Helper: create an ssa.Function with ``base = [1., 2., ..., n_val]`` and run ``builder(base, n)``."""
   n = ir.Const(n_val, Int64)
   i = ir.Var("iota_i", Int64)
-  base = SSAVal("base", TensorType(Float64, (n,)))
-  init_map = SSAMap(
+  base = ssa.Val("base", TensorType(Float64, (n,)))
+  init_map = ssa.Map(
     shape=(n,),
     indices=(i,),
     body=[],
@@ -755,7 +745,7 @@ def _make_iota_ssa_fn(name: str, n_val: int, builder):
     yields=(ops.prim("add", (ir.Cast(i, Float64), ir.Const(1.0, Float64)), Float64),),
   )
   stmts, out_val = builder(base, n)
-  fn = SSAFunction(name=name, params=[], body=[init_map, *stmts], results=[out_val])
+  fn = ssa.Function(name=name, params=[], body=[init_map, *stmts], results=[out_val])
   verify_ssa(fn)
   return fn
 
@@ -767,15 +757,15 @@ def test_bufferize_overlapping_set_slice_forces_cow_even_when_base_dead():
   # 1. Forward overlap: base=[1,2,3,4,5,6], src=base[0:5], dst=SetSlice(base, 1:6, src)
   # Expected dst = [1, 1, 2, 3, 4, 5], sum = 16.0 (NOT 6.0 from overwriting in-place!).
   def build_fwd(base, n):
-    src = SSAVal("src", TensorType(Float64, (ir.Const(5, Int64),)))
-    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    src = ssa.Val("src", TensorType(Float64, (ir.Const(5, Int64),)))
+    dst = ssa.Val("dst", TensorType(Float64, (n,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
+    out = ssa.Val("out", Float64)
     return (
       [
         SliceView(src, base, (ir.Const(0, Int64),), (ir.Const(5, Int64),), (ops.ONE,), view_of=base),
         SetSlice(dst, base, (ir.Const(1, Int64),), (ir.Const(6, Int64),), (ops.ONE,), src),
-        SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
+        ssa.Reduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
       ],
       out,
     )
@@ -788,15 +778,15 @@ def test_bufferize_overlapping_set_slice_forces_cow_even_when_base_dead():
   # 2. Reverse overlap: base=[1,2,3,4,5,6], src=base[1:6], dst=SetSlice(base, 0:5, src)
   # Expected dst = [2, 3, 4, 5, 6, 6], sum = 26.0.
   def build_rev(base, n):
-    src = SSAVal("src", TensorType(Float64, (ir.Const(5, Int64),)))
-    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    src = ssa.Val("src", TensorType(Float64, (ir.Const(5, Int64),)))
+    dst = ssa.Val("dst", TensorType(Float64, (n,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
+    out = ssa.Val("out", Float64)
     return (
       [
         SliceView(src, base, (ir.Const(1, Int64),), (ir.Const(6, Int64),), (ops.ONE,), view_of=base),
         SetSlice(dst, base, (ir.Const(0, Int64),), (ir.Const(5, Int64),), (ops.ONE,), src),
-        SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
+        ssa.Reduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
       ],
       out,
     )
@@ -809,15 +799,15 @@ def test_bufferize_overlapping_set_slice_forces_cow_even_when_base_dead():
   # 3. Statically disjoint slices: base=[1,2,3,4,5,6], src=base[0:2], dst=SetSlice(base, 3:5, src)
   # Strictly disjoint [0,2) vs [3,5) -> safe in-place reuse! Expected dst = [1,2,3,1,2,6], sum = 15.0.
   def build_disjoint(base, n):
-    src = SSAVal("src", TensorType(Float64, (ir.Const(2, Int64),)))
-    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    src = ssa.Val("src", TensorType(Float64, (ir.Const(2, Int64),)))
+    dst = ssa.Val("dst", TensorType(Float64, (n,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
+    out = ssa.Val("out", Float64)
     return (
       [
         SliceView(src, base, (ir.Const(0, Int64),), (ir.Const(2, Int64),), (ops.ONE,), view_of=base),
         SetSlice(dst, base, (ir.Const(3, Int64),), (ir.Const(5, Int64),), (ops.ONE,), src),
-        SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
+        ssa.Reduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,)),
       ],
       out,
     )
@@ -829,27 +819,27 @@ def test_bufferize_overlapping_set_slice_forces_cow_even_when_base_dead():
 
 
 def test_bufferize_self_reading_scatter_forces_cow():
-  """``SSAScatter`` whose RHS reads from ``init_tensor`` MUST copy-on-write so
+  """``ssa.Scatter`` whose RHS reads from ``init_tensor`` MUST copy-on-write so
   later iterations never read partially overwritten elements."""
 
   # base = [1, 2, 3, 4, 5, 6]; for i in 0..5: dst[i+1] = base[i] (ordered assign)
   # Expected dst = [1, 1, 2, 3, 4, 5], sum = 16.0.
   def build_self_scatter(base, n):
     si = ir.Var("si", Int64)
-    dst = SSAVal("dst", TensorType(Float64, (n,)))
+    dst = ssa.Val("dst", TensorType(Float64, (n,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
-    scat = SSAScatter(
+    out = ssa.Val("out", Float64)
+    scat = ssa.Scatter(
       shape=(ir.Const(5, Int64),),
       indices=(si,),
-      updates=(SSAScatterUpdate(TensorGet(base, (si,)), "assign"),),
+      updates=(ssa.ScatterUpdate(TensorGet(base, (si,)), "assign"),),
       dests=(ops.iadd(si, ops.ONE),),
       init_tensor=base,
       result=dst,
       ordered=True,
       dest_size=n,
     )
-    return [scat, SSAReduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,))], out
+    return [scat, ssa.Reduce((n,), (ri,), (_make_add_fold(TensorGet(dst, (ri,))),), [], (out,))], out
 
   ir_sc = verify_ir(bufferize_ssa_to_ir(_make_iota_ssa_fn("self_scatter", 6, build_self_scatter)))
   assert ir_sc._ssa_bufferize_stats["cow_allocs"] >= 1
@@ -858,7 +848,7 @@ def test_bufferize_self_reading_scatter_forces_cow():
 
 
 def test_bufferize_aliased_multi_output_scatter_independent_storage():
-  """Regression (Codex P1): multi-output ``SSAScatter`` with aliased ``init_tensor``s
+  """Regression (Codex P1): multi-output ``ssa.Scatter`` with aliased ``init_tensor``s
   MUST give every output independent storage (at most one in-place reuse per backing
   buffer, with all COW copies reading pristine initial contents before scatter writes)."""
 
@@ -866,16 +856,16 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
   #    writing 1.0 and 2.0 to dest=i, reducing sum(a[i] + b[i]) -> 6*(1+2) = 18.0 (NOT 24.0!).
   def build_aliased_full(base, n):
     si = ir.Var("si", Int64)
-    a = SSAVal("a", TensorType(Float64, (n,)))
-    b = SSAVal("b", TensorType(Float64, (n,)))
+    a = ssa.Val("a", TensorType(Float64, (n,)))
+    b = ssa.Val("b", TensorType(Float64, (n,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
-    scat = SSAScatter(
+    out = ssa.Val("out", Float64)
+    scat = ssa.Scatter(
       shape=(n,),
       indices=(si,),
       updates=(
-        SSAScatterUpdate(ir.Const(1.0, Float64), "assign"),
-        SSAScatterUpdate(ir.Const(2.0, Float64), "assign"),
+        ssa.ScatterUpdate(ir.Const(1.0, Float64), "assign"),
+        ssa.ScatterUpdate(ir.Const(2.0, Float64), "assign"),
       ),
       dests=(si,),
       init_tensor=(base, base),
@@ -883,7 +873,7 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
       ordered=True,
       dest_size=n,
     )
-    red = SSAReduce(
+    red = ssa.Reduce(
       (n,),
       (ri,),
       (_make_add_fold(ops.prim("add", (TensorGet(a, (ri,)), TensorGet(b, (ri,))), Float64)),),
@@ -902,16 +892,16 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
   #    a = [100, 2, 3, 4, 5, 6] (sum = 120), b = [200, 2, 3, 4, 5, 6] (sum = 220) => total 340.0!
   def build_aliased_sparse(base, n):
     si = ir.Var("si", Int64)
-    a = SSAVal("a", TensorType(Float64, (n,)))
-    b = SSAVal("b", TensorType(Float64, (n,)))
+    a = ssa.Val("a", TensorType(Float64, (n,)))
+    b = ssa.Val("b", TensorType(Float64, (n,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
-    scat = SSAScatter(
+    out = ssa.Val("out", Float64)
+    scat = ssa.Scatter(
       shape=(ir.Const(1, Int64),),
       indices=(si,),
       updates=(
-        SSAScatterUpdate(ir.Const(100.0, Float64), "assign"),
-        SSAScatterUpdate(ir.Const(200.0, Float64), "assign"),
+        ssa.ScatterUpdate(ir.Const(100.0, Float64), "assign"),
+        ssa.ScatterUpdate(ir.Const(200.0, Float64), "assign"),
       ),
       dests=(ops.ZERO,),
       init_tensor=(base, base),
@@ -919,7 +909,7 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
       ordered=True,
       dest_size=n,
     )
-    red = SSAReduce(
+    red = ssa.Reduce(
       (n,),
       (ri,),
       (_make_add_fold(ops.prim("add", (TensorGet(a, (ri,)), TensorGet(b, (ri,))), Float64)),),
@@ -939,23 +929,23 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
   #    a = [10, 2, 3, 4] (sum = 19), b = [20, 4, 5, 6] (sum = 35) => total 54.0!
   def build_aliased_views(base, n):
     vlen = ir.Const(4, Int64)
-    v0 = SSAVal("v0", TensorType(Float64, (vlen,)))
-    v1 = SSAVal("v1", TensorType(Float64, (vlen,)))
+    v0 = ssa.Val("v0", TensorType(Float64, (vlen,)))
+    v1 = ssa.Val("v1", TensorType(Float64, (vlen,)))
     si = ir.Var("si", Int64)
-    a = SSAVal("a", TensorType(Float64, (vlen,)))
-    b = SSAVal("b", TensorType(Float64, (vlen,)))
+    a = ssa.Val("a", TensorType(Float64, (vlen,)))
+    b = ssa.Val("b", TensorType(Float64, (vlen,)))
     ri = ir.Var("ri", Int64)
-    out = SSAVal("out", Float64)
+    out = ssa.Val("out", Float64)
     return (
       [
         SliceView(v0, base, (ir.Const(0, Int64),), (ir.Const(4, Int64),), (ops.ONE,), view_of=base),
         SliceView(v1, base, (ir.Const(2, Int64),), (ir.Const(6, Int64),), (ops.ONE,), view_of=base),
-        SSAScatter(
+        ssa.Scatter(
           shape=(ir.Const(1, Int64),),
           indices=(si,),
           updates=(
-            SSAScatterUpdate(ir.Const(10.0, Float64), "assign"),
-            SSAScatterUpdate(ir.Const(20.0, Float64), "assign"),
+            ssa.ScatterUpdate(ir.Const(10.0, Float64), "assign"),
+            ssa.ScatterUpdate(ir.Const(20.0, Float64), "assign"),
           ),
           dests=(ops.ZERO,),
           init_tensor=(v0, v1),
@@ -963,7 +953,7 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
           ordered=True,
           dest_size=vlen,
         ),
-        SSAReduce(
+        ssa.Reduce(
           (vlen,),
           (ri,),
           (_make_add_fold(ops.prim("add", (TensorGet(a, (ri,)), TensorGet(b, (ri,))), Float64)),),
@@ -982,7 +972,7 @@ def test_bufferize_aliased_multi_output_scatter_independent_storage():
 
 def test_fancy_indexing_set_dual_pipeline():
   """Regression (Codex P1): combined integer-array and boolean-mask assignments
-  where lifted ``SSAExpand`` total feeds a legacy ``IndexMap`` shape."""
+  where lifted ``ssa.Expand`` total feeds a legacy ``IndexMap`` shape."""
 
   def f(x, idx, mask):
     x[idx] = -1

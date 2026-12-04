@@ -1714,11 +1714,11 @@ def gen_compiler_overview() -> str:
     _text(262, 263, "parakeet/ssa/ · ssa_ir=True (default False)", size=9.4, weight="600", fill=teal_bd, mono=True)
   )
   ssa_ops = [
-    ("SSAMap", "0-dep N-D grid"),
-    ("SSAReduce", "Fold + Carry"),
-    ("SSARecur", "Scan ∪ Wavefront"),
-    ("SSAExpand", "1-to-K & 0/1 filter"),
-    ("SSAScatter", "Fold or ordered ="),
+    ("Map", "0-dep N-D grid"),
+    ("Reduce", "Fold + Carry"),
+    ("Recur", "Scan ∪ Wavefront"),
+    ("Expand", "1-to-K & 0/1 filter"),
+    ("Scatter", "Fold or ordered ="),
   ]
   for idx, (op_name, desc) in enumerate(ssa_ops):
     ox = 32 + idx * 125

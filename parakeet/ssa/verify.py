@@ -5,11 +5,11 @@ Enforces:
    anywhere in a function, no use-before-def across nested blocks/regions).
 2. ``TensorGet`` coordinate rank matches ``TensorType.ndim`` and every coordinate
    is integer-typed.
-3. ``SSARecur`` causal offset cones (every offset tuple is strictly causal /
+3. ``ssa.Recur`` causal offset cones (every offset tuple is strictly causal /
    lexicographically negative, non-zero, and matches recurrence rank) and field
    count parity across ``fields``, ``init_regions``, ``predecessors``,
    ``next_vals``, ``initial``, and ``results``.
-4. ``SSAScatter`` enforces ``ordered=True`` whenever ``op == "assign"``, and a
+4. ``ssa.Scatter`` enforces ``ordered=True`` whenever ``op == "assign"``, and a
    valid ``Fold`` or scatter combiner op otherwise.
 5. ``SliceView`` / ``SetItem`` / ``SetSlice`` base & ``view_of`` lineage validity
    and coordinate/slice rank matching.
@@ -20,36 +20,19 @@ from __future__ import annotations
 from ..errors import InternalError
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
+from . import ir as ssa
 from .ir import (
   VALID_SCATTER_OPS,
   SetItem,
   SetSlice,
   SliceView,
-  SSABridgeFromBuf,
-  SSABridgeToBuf,
-  SSACallSub,
-  SSACheck,
-  SSAConst,
-  SSAExpand,
-  SSAForRange,
-  SSAFunction,
-  SSAIf,
-  SSALegacyStmt,
-  SSALiteralTensor,
-  SSAMap,
-  SSARecur,
-  SSAReduce,
-  SSAScatter,
-  SSAStmt,
-  SSAVal,
-  SSAWhile,
   TensorGet,
   TensorType,
   walk_ssa_expr,
 )
 
 
-def _fail(fn: SSAFunction, phase: str, msg: str) -> None:
+def _fail(fn: ssa.Function, phase: str, msg: str) -> None:
   where = f" ({phase})" if phase else ""
   raise InternalError(f"SSA verification failed for {fn.name}{where}: {msg}")
 
@@ -67,7 +50,7 @@ def _is_strictly_lex_negative(delta: tuple[int, ...]) -> bool:
   return False
 
 
-def verify_ssa(fn: SSAFunction, phase: str = "") -> SSAFunction:
+def verify_ssa(fn: ssa.Function, phase: str = "") -> ssa.Function:
   """Verify all structural, SSA, typing, causality, and lineage invariants of ``fn``.
 
   Returns ``fn`` on success; raises :class:`~parakeet.errors.InternalError` on
@@ -76,12 +59,12 @@ def verify_ssa(fn: SSAFunction, phase: str = "") -> SSAFunction:
   all_defined_ssa: set[int] = set()
   visible_ssa: set[int] = set()
   visible_vars: set[int] = set()
-  # Map SliceView result uid -> set of valid ancestor SSAVal uids (including itself)
+  # Map SliceView result uid -> set of valid ancestor ssa.Val uids (including itself)
   view_ancestors: dict[int, set[int]] = {}
 
-  def define_ssa(v: SSAVal, vis: set[int], context: str) -> None:
-    if not isinstance(v, SSAVal):
-      _fail(fn, phase, f"expected SSAVal in {context}, got {type(v).__name__}")
+  def define_ssa(v: ssa.Val, vis: set[int], context: str) -> None:
+    if not isinstance(v, ssa.Val):
+      _fail(fn, phase, f"expected ssa.Val in {context}, got {type(v).__name__}")
     if v.uid in all_defined_ssa:
       _fail(fn, phase, f"duplicate SSA definition of {v!r} in {context}")
     all_defined_ssa.add(v.uid)
@@ -91,7 +74,7 @@ def verify_ssa(fn: SSAFunction, phase: str = "") -> SSAFunction:
 
   # Register parameters
   for p in fn.params:
-    if isinstance(p, SSAVal):
+    if isinstance(p, ssa.Val):
       define_ssa(p, visible_ssa, "function parameter")
       if isinstance(p.ty, TensorType):
         for d in p.ty.shape:
@@ -125,12 +108,12 @@ def verify_ssa(fn: SSAFunction, phase: str = "") -> SSAFunction:
 
   def check_expr(e: ir.Expr, vis_ssa: set[int], vis_vars: set[int], context: str) -> None:
     for node in walk_ssa_expr(e):
-      if isinstance(node, SSAVal):
+      if isinstance(node, ssa.Val):
         if node.uid not in vis_ssa:
           _fail(fn, phase, f"SSA value {node!r} used before definition in {context}")
       elif isinstance(node, TensorGet):
-        if not isinstance(node.tensor, SSAVal):
-          _fail(fn, phase, f"TensorGet target in {context} is not an SSAVal")
+        if not isinstance(node.tensor, ssa.Val):
+          _fail(fn, phase, f"TensorGet target in {context} is not an ssa.Val")
         if node.tensor.uid not in vis_ssa:
           _fail(fn, phase, f"TensorGet target {node.tensor!r} used before definition in {context}")
         if not isinstance(node.tensor.ty, TensorType):
@@ -324,312 +307,312 @@ def verify_ssa(fn: SSAFunction, phase: str = "") -> SSAFunction:
       for e in ir.stmt_exprs(s):
         check_expr(e, vis_ssa, vis_vars, f"legacy {type(s).__name__}")
 
-  def check_block(block: list[SSAStmt], vis_ssa: set[int], vis_vars: set[int]) -> None:
+  def check_block(block: list[ssa.Stmt], vis_ssa: set[int], vis_vars: set[int]) -> None:
     for s in block:
-      if isinstance(s, SSAMap):
+      if isinstance(s, ssa.Map):
         if len(s.shape) != len(s.indices):
-          _fail(fn, phase, f"SSAMap rank mismatch: {len(s.shape)} shape dims vs {len(s.indices)} indices")
+          _fail(fn, phase, f"ssa.Map rank mismatch: {len(s.shape)} shape dims vs {len(s.indices)} indices")
         for d in s.shape:
           if not _is_int(d.type):
-            _fail(fn, phase, f"SSAMap shape dim has non-integer type {d.type}")
-          check_expr(d, vis_ssa, vis_vars, "SSAMap shape")
+            _fail(fn, phase, f"ssa.Map shape dim has non-integer type {d.type}")
+          check_expr(d, vis_ssa, vis_vars, "ssa.Map shape")
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
-            _fail(fn, phase, f"SSAMap index {idx_v.name} has non-integer type {idx_v.type}")
+            _fail(fn, phase, f"ssa.Map index {idx_v.name} has non-integer type {idx_v.type}")
         if s.schedule_hint is not None and len(s.schedule_hint.tile_shape) != len(s.shape):
           _fail(
             fn,
             phase,
-            f"SSAMap IndexTileHint rank {len(s.schedule_hint.tile_shape)} != map rank {len(s.shape)}",
+            f"ssa.Map IndexTileHint rank {len(s.schedule_hint.tile_shape)} != map rank {len(s.shape)}",
           )
         if len(s.yields) != len(s.results):
-          _fail(fn, phase, f"SSAMap yields count ({len(s.yields)}) != results count ({len(s.results)})")
+          _fail(fn, phase, f"ssa.Map yields count ({len(s.yields)}) != results count ({len(s.results)})")
         body_ssa = set(vis_ssa)
         body_vars = set(vis_vars) | {v.uid for v in s.indices}
         check_block(s.body, body_ssa, body_vars)
         for y, r in zip(s.yields, s.results):
-          check_expr(y, body_ssa, body_vars, f"SSAMap yield for {r!r}")
+          check_expr(y, body_ssa, body_vars, f"ssa.Map yield for {r!r}")
           if not isinstance(y.type, ScalarType):
-            _fail(fn, phase, f"SSAMap yield for {r!r} has non-scalar type {y.type}")
+            _fail(fn, phase, f"ssa.Map yield for {r!r} has non-scalar type {y.type}")
           if not isinstance(r.ty, TensorType):
-            _fail(fn, phase, f"SSAMap result {r!r} must have TensorType, got {r.ty}")
+            _fail(fn, phase, f"ssa.Map result {r!r} must have TensorType, got {r.ty}")
           if r.ty.ndim != len(s.shape):
-            _fail(fn, phase, f"SSAMap result {r!r} rank {r.ty.ndim} != map rank {len(s.shape)}")
+            _fail(fn, phase, f"ssa.Map result {r!r} rank {r.ty.ndim} != map rank {len(s.shape)}")
         for r in s.results:
-          define_ssa(r, vis_ssa, "SSAMap result")
+          define_ssa(r, vis_ssa, "ssa.Map result")
 
-      elif isinstance(s, SSAReduce):
+      elif isinstance(s, ssa.Reduce):
         if len(s.shape) != len(s.indices):
-          _fail(fn, phase, f"SSAReduce rank mismatch: {len(s.shape)} shape dims vs {len(s.indices)} indices")
+          _fail(fn, phase, f"ssa.Reduce rank mismatch: {len(s.shape)} shape dims vs {len(s.indices)} indices")
         if not s.folds:
-          _fail(fn, phase, "SSAReduce must have at least one Fold")
+          _fail(fn, phase, "ssa.Reduce must have at least one Fold")
         expected_results = sum(1 + len(f.carries) for f in s.folds)
         if len(s.results) != expected_results:
           _fail(
             fn,
             phase,
-            f"SSAReduce result count ({len(s.results)}) != fold+carry outputs ({expected_results})",
+            f"ssa.Reduce result count ({len(s.results)}) != fold+carry outputs ({expected_results})",
           )
         for d in s.shape:
           if not _is_int(d.type):
-            _fail(fn, phase, f"SSAReduce shape dim has non-integer type {d.type}")
-          check_expr(d, vis_ssa, vis_vars, "SSAReduce shape")
+            _fail(fn, phase, f"ssa.Reduce shape dim has non-integer type {d.type}")
+          check_expr(d, vis_ssa, vis_vars, "ssa.Reduce shape")
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
-            _fail(fn, phase, f"SSAReduce index {idx_v.name} has non-integer type {idx_v.type}")
+            _fail(fn, phase, f"ssa.Reduce index {idx_v.name} has non-integer type {idx_v.type}")
         for f in s.folds:
           if f.init is not None:
-            check_expr(f.init, vis_ssa, vis_vars, f"SSAReduce init for {f.result.name}")
+            check_expr(f.init, vis_ssa, vis_vars, f"ssa.Reduce init for {f.result.name}")
           for c in f.carries:
             if c.init is not None:
-              check_expr(c.init, vis_ssa, vis_vars, f"SSAReduce carry init for {c.result.name}")
+              check_expr(c.init, vis_ssa, vis_vars, f"ssa.Reduce carry init for {c.result.name}")
         body_ssa = set(vis_ssa)
         body_vars = set(vis_vars) | {v.uid for v in s.indices}
         check_block(s.pre, body_ssa, body_vars)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
-            _fail(fn, phase, f"SSAReduce where guard has non-scalar type {s.where.type}")
-          check_expr(s.where, body_ssa, body_vars, "SSAReduce where")
+            _fail(fn, phase, f"ssa.Reduce where guard has non-scalar type {s.where.type}")
+          check_expr(s.where, body_ssa, body_vars, "ssa.Reduce where")
         check_block(s.body, body_ssa, body_vars)
         for f in s.folds:
-          check_expr(f.value, body_ssa, body_vars, f"SSAReduce fold value for {f.result.name}")
+          check_expr(f.value, body_ssa, body_vars, f"ssa.Reduce fold value for {f.result.name}")
           comb_vars = set(body_vars) | {f.a.uid, f.b.uid}
           for c in f.carries:
-            check_expr(c.value, body_ssa, body_vars, f"SSAReduce carry value for {c.result.name}")
+            check_expr(c.value, body_ssa, body_vars, f"ssa.Reduce carry value for {c.result.name}")
             comb_vars.update((c.a.uid, c.b.uid))
           for sub in f.combine:
             check_legacy_stmt(sub, body_ssa, comb_vars)
-          check_expr(f.combined, body_ssa, comb_vars, f"SSAReduce combiner for {f.result.name}")
+          check_expr(f.combined, body_ssa, comb_vars, f"ssa.Reduce combiner for {f.result.name}")
           for c in f.carries:
-            check_expr(c.combined, body_ssa, comb_vars, f"SSAReduce carry combiner for {c.result.name}")
+            check_expr(c.combined, body_ssa, comb_vars, f"ssa.Reduce carry combiner for {c.result.name}")
         for r in s.results:
           if not r.is_scalar:
-            _fail(fn, phase, f"SSAReduce result {r!r} must be scalar, got {r.ty}")
-          define_ssa(r, vis_ssa, "SSAReduce result")
+            _fail(fn, phase, f"ssa.Reduce result {r!r} must be scalar, got {r.ty}")
+          define_ssa(r, vis_ssa, "ssa.Reduce result")
         for f in s.folds:
           vis_vars.add(f.result.uid)
           for c in f.carries:
             vis_vars.add(c.result.uid)
 
-      elif isinstance(s, SSARecur):
+      elif isinstance(s, ssa.Recur):
         rank = len(s.shape)
         if rank < 1:
-          _fail(fn, phase, "SSARecur must have rank >= 1")
+          _fail(fn, phase, "ssa.Recur must have rank >= 1")
         if len(s.indices) != rank:
-          _fail(fn, phase, f"SSARecur rank mismatch: {rank} dims vs {len(s.indices)} indices")
+          _fail(fn, phase, f"ssa.Recur rank mismatch: {rank} dims vs {len(s.indices)} indices")
         for d in s.shape:
           if not _is_int(d.type):
-            _fail(fn, phase, f"SSARecur shape dim has non-integer type {d.type}")
-          check_expr(d, vis_ssa, vis_vars, "SSARecur shape")
+            _fail(fn, phase, f"ssa.Recur shape dim has non-integer type {d.type}")
+          check_expr(d, vis_ssa, vis_vars, "ssa.Recur shape")
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
-            _fail(fn, phase, f"SSARecur index {idx_v.name} has non-integer type {idx_v.type}")
+            _fail(fn, phase, f"ssa.Recur index {idx_v.name} has non-integer type {idx_v.type}")
         if not s.offsets:
-          _fail(fn, phase, "SSARecur must specify at least one causal offset")
+          _fail(fn, phase, "ssa.Recur must specify at least one causal offset")
         if s.normal is not None and len(s.normal) != rank:
-          _fail(fn, phase, f"SSARecur normal rank {len(s.normal)} != recurrence rank {rank}")
+          _fail(fn, phase, f"ssa.Recur normal rank {len(s.normal)} != recurrence rank {rank}")
         for delta in s.offsets:
           if len(delta) != rank:
-            _fail(fn, phase, f"SSARecur offset {delta} has length {len(delta)}, expected {rank}")
+            _fail(fn, phase, f"ssa.Recur offset {delta} has length {len(delta)}, expected {rank}")
           if all(d == 0 for d in delta):
-            _fail(fn, phase, f"SSARecur offset {delta} is zero (non-causal)")
+            _fail(fn, phase, f"ssa.Recur offset {delta} is zero (non-causal)")
           if s.normal is not None:
             if sum(a * b for a, b in zip(s.normal, delta)) >= 0:
-              _fail(fn, phase, f"SSARecur offset {delta} is not strictly causal for normal {s.normal}")
+              _fail(fn, phase, f"ssa.Recur offset {delta} is not strictly causal for normal {s.normal}")
           elif not _is_strictly_lex_negative(delta):
-            _fail(fn, phase, f"SSARecur offset {delta} is not strictly lexicographically negative")
+            _fail(fn, phase, f"ssa.Recur offset {delta} is not strictly lexicographically negative")
         k_fields = len(s.fields)
         if k_fields < 1:
-          _fail(fn, phase, "SSARecur must have at least one state field")
+          _fail(fn, phase, "ssa.Recur must have at least one state field")
         if len(s.results) != k_fields:
-          _fail(fn, phase, f"SSARecur field count mismatch: {k_fields} fields vs {len(s.results)} results")
+          _fail(fn, phase, f"ssa.Recur field count mismatch: {k_fields} fields vs {len(s.results)} results")
         if s.init_regions:
           if len(s.init_regions) != len(s.offsets):
             _fail(
               fn,
               phase,
-              f"SSARecur init_regions count ({len(s.init_regions)}) != offsets count ({len(s.offsets)})",
+              f"ssa.Recur init_regions count ({len(s.init_regions)}) != offsets count ({len(s.offsets)})",
             )
           for reg in s.init_regions:
             if len(reg.values) != k_fields:
               _fail(
                 fn,
                 phase,
-                f"SSARecur init_region field count ({len(reg.values)}) != fields count ({k_fields})",
+                f"ssa.Recur init_region field count ({len(reg.values)}) != fields count ({k_fields})",
               )
             reg_ssa = set(vis_ssa)
             reg_vars = set(vis_vars)
             check_block(reg.body, reg_ssa, reg_vars)
             for v_expr in reg.values:
-              check_expr(v_expr, reg_ssa, reg_vars, "SSARecur init_region")
+              check_expr(v_expr, reg_ssa, reg_vars, "ssa.Recur init_region")
         if s.initial:
           if len(s.initial) != k_fields:
-            _fail(fn, phase, f"SSARecur initial count ({len(s.initial)}) != fields count ({k_fields})")
+            _fail(fn, phase, f"ssa.Recur initial count ({len(s.initial)}) != fields count ({k_fields})")
           for e in s.initial:
-            check_expr(e, vis_ssa, vis_vars, "SSARecur initial")
+            check_expr(e, vis_ssa, vis_vars, "ssa.Recur initial")
         if s.band is not None:
           if not _is_int(s.band.type):
-            _fail(fn, phase, f"SSARecur band has non-integer type {s.band.type}")
-          check_expr(s.band, vis_ssa, vis_vars, "SSARecur band")
+            _fail(fn, phase, f"ssa.Recur band has non-integer type {s.band.type}")
+          check_expr(s.band, vis_ssa, vis_vars, "ssa.Recur band")
         if s.predecessors:
           if len(s.predecessors) != len(s.offsets):
             _fail(
               fn,
               phase,
-              f"SSARecur predecessors count ({len(s.predecessors)}) != offsets count ({len(s.offsets)})",
+              f"ssa.Recur predecessors count ({len(s.predecessors)}) != offsets count ({len(s.offsets)})",
             )
           for pg in s.predecessors:
             if len(pg) != k_fields:
-              _fail(fn, phase, f"SSARecur predecessor group has {len(pg)} vars, expected {k_fields}")
+              _fail(fn, phase, f"ssa.Recur predecessor group has {len(pg)} vars, expected {k_fields}")
         if s.next_vals and len(s.next_vals) != k_fields:
-          _fail(fn, phase, f"SSARecur next_vals count ({len(s.next_vals)}) != fields count ({k_fields})")
+          _fail(fn, phase, f"ssa.Recur next_vals count ({len(s.next_vals)}) != fields count ({k_fields})")
         step_ssa = set(vis_ssa)
         step_vars = set(vis_vars) | {v.uid for v in s.indices}
         for pg in s.predecessors:
           step_vars.update(v.uid for v in pg)
         check_block(s.step_body, step_ssa, step_vars)
         for nv in s.next_vals:
-          check_expr(nv, step_ssa, step_vars, "SSARecur next_val")
+          check_expr(nv, step_ssa, step_vars, "ssa.Recur next_val")
         if s.scan_fold is not None:
           f = s.scan_fold
           if f.init is not None:
-            check_expr(f.init, vis_ssa, vis_vars, "SSARecur scan_fold init")
-          check_expr(f.value, step_ssa, step_vars, "SSARecur scan_fold value")
+            check_expr(f.init, vis_ssa, vis_vars, "ssa.Recur scan_fold init")
+          check_expr(f.value, step_ssa, step_vars, "ssa.Recur scan_fold value")
           comb_vars = set(step_vars) | {f.a.uid, f.b.uid}
           for c in f.carries:
             if c.init is not None:
-              check_expr(c.init, vis_ssa, vis_vars, "SSARecur scan carry init")
-            check_expr(c.value, step_ssa, step_vars, "SSARecur scan carry value")
+              check_expr(c.init, vis_ssa, vis_vars, "ssa.Recur scan carry init")
+            check_expr(c.value, step_ssa, step_vars, "ssa.Recur scan carry value")
             comb_vars.update((c.a.uid, c.b.uid))
           for sub in f.combine:
             check_legacy_stmt(sub, step_ssa, comb_vars)
-          check_expr(f.combined, step_ssa, comb_vars, "SSARecur scan combiner")
+          check_expr(f.combined, step_ssa, comb_vars, "ssa.Recur scan combiner")
           for c in f.carries:
-            check_expr(c.combined, step_ssa, comb_vars, "SSARecur scan carry combiner")
+            check_expr(c.combined, step_ssa, comb_vars, "ssa.Recur scan carry combiner")
           emit_vars = set(step_vars) | {f.result.uid, *(c.result.uid for c in f.carries)}
           check_block(s.scan_emit, set(step_ssa), emit_vars)
         for r in s.results:
-          define_ssa(r, vis_ssa, "SSARecur result")
+          define_ssa(r, vis_ssa, "ssa.Recur result")
         if s.max_results is not None:
           for mr in s.max_results:
-            define_ssa(mr, vis_ssa, "SSARecur max_result")
+            define_ssa(mr, vis_ssa, "ssa.Recur max_result")
 
-      elif isinstance(s, SSAExpand):
+      elif isinstance(s, ssa.Expand):
         if len(s.shape) != len(s.indices):
-          _fail(fn, phase, f"SSAExpand rank mismatch: {len(s.shape)} dims vs {len(s.indices)} indices")
+          _fail(fn, phase, f"ssa.Expand rank mismatch: {len(s.shape)} dims vs {len(s.indices)} indices")
         for d in s.shape:
           if not _is_int(d.type):
-            _fail(fn, phase, f"SSAExpand shape dim has non-integer type {d.type}")
-          check_expr(d, vis_ssa, vis_vars, "SSAExpand shape")
+            _fail(fn, phase, f"ssa.Expand shape dim has non-integer type {d.type}")
+          check_expr(d, vis_ssa, vis_vars, "ssa.Expand shape")
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
-            _fail(fn, phase, f"SSAExpand index {idx_v.name} has non-integer type {idx_v.type}")
+            _fail(fn, phase, f"ssa.Expand index {idx_v.name} has non-integer type {idx_v.type}")
         if not s.total_result.is_scalar or not _is_int(s.total_result.ty):
-          _fail(fn, phase, f"SSAExpand total_result must be integer scalar, got {s.total_result.ty}")
+          _fail(fn, phase, f"ssa.Expand total_result must be integer scalar, got {s.total_result.ty}")
         if s.offsets_result is not None:
           if not isinstance(s.offsets_result.ty, TensorType) or s.offsets_result.ty.ndim != 1:
-            _fail(fn, phase, f"SSAExpand offsets_result must be 1D TensorType, got {s.offsets_result.ty}")
+            _fail(fn, phase, f"ssa.Expand offsets_result must be 1D TensorType, got {s.offsets_result.ty}")
           if not _is_int(s.offsets_result.ty.dtype):
-            _fail(fn, phase, f"SSAExpand offsets_result must have integer dtype, got {s.offsets_result.ty.dtype}")
+            _fail(fn, phase, f"ssa.Expand offsets_result must have integer dtype, got {s.offsets_result.ty.dtype}")
         for fr in s.flat_results:
           if not isinstance(fr.ty, TensorType) or fr.ty.ndim != 1:
-            _fail(fn, phase, f"SSAExpand flat_result {fr!r} must be 1D TensorType, got {fr.ty}")
+            _fail(fn, phase, f"ssa.Expand flat_result {fr!r} must be 1D TensorType, got {fr.ty}")
         c_ssa = set(vis_ssa)
         c_vars = set(vis_vars) | {v.uid for v in s.indices}
         check_block(s.count_body, c_ssa, c_vars)
         if s.is_filter:
           if s.keep_expr is None:
-            _fail(fn, phase, "SSAExpand(is_filter=True) requires keep_expr")
+            _fail(fn, phase, "ssa.Expand(is_filter=True) requires keep_expr")
           if not isinstance(s.keep_expr.type, ScalarType):
-            _fail(fn, phase, f"SSAExpand keep_expr has non-scalar type {s.keep_expr.type}")
-          check_expr(s.keep_expr, c_ssa, c_vars, "SSAExpand keep_expr")
+            _fail(fn, phase, f"ssa.Expand keep_expr has non-scalar type {s.keep_expr.type}")
+          check_expr(s.keep_expr, c_ssa, c_vars, "ssa.Expand keep_expr")
         else:
           if s.count_expr is None:
-            _fail(fn, phase, "SSAExpand requires count_expr")
+            _fail(fn, phase, "ssa.Expand requires count_expr")
           if not _is_int(s.count_expr.type):
-            _fail(fn, phase, f"SSAExpand count_expr has non-integer type {s.count_expr.type}")
-          check_expr(s.count_expr, c_ssa, c_vars, "SSAExpand count_expr")
+            _fail(fn, phase, f"ssa.Expand count_expr has non-integer type {s.count_expr.type}")
+          check_expr(s.count_expr, c_ssa, c_vars, "ssa.Expand count_expr")
           e_ssa = set(vis_ssa)
           e_vars = set(vis_vars) | {v.uid for v in s.indices}
           if s.emit_index is not None:
             if not _is_int(s.emit_index.type):
-              _fail(fn, phase, f"SSAExpand emit_index {s.emit_index.name} has non-integer type {s.emit_index.type}")
+              _fail(fn, phase, f"ssa.Expand emit_index {s.emit_index.name} has non-integer type {s.emit_index.type}")
             e_vars.add(s.emit_index.uid)
           check_block(s.emit_body, e_ssa, e_vars)
           if len(s.emit_exprs) != len(s.flat_results):
             _fail(
               fn,
               phase,
-              f"SSAExpand emit_exprs count ({len(s.emit_exprs)}) != flat_results count ({len(s.flat_results)})",
+              f"ssa.Expand emit_exprs count ({len(s.emit_exprs)}) != flat_results count ({len(s.flat_results)})",
             )
           for ee in s.emit_exprs:
-            check_expr(ee, e_ssa, e_vars, "SSAExpand emit_expr")
+            check_expr(ee, e_ssa, e_vars, "ssa.Expand emit_expr")
         for fr in s.flat_results:
-          define_ssa(fr, vis_ssa, "SSAExpand flat_result")
+          define_ssa(fr, vis_ssa, "ssa.Expand flat_result")
         if s.offsets_result is not None:
-          define_ssa(s.offsets_result, vis_ssa, "SSAExpand offsets_result")
-        define_ssa(s.total_result, vis_ssa, "SSAExpand total_result")
+          define_ssa(s.offsets_result, vis_ssa, "ssa.Expand offsets_result")
+        define_ssa(s.total_result, vis_ssa, "ssa.Expand total_result")
 
-      elif isinstance(s, SSAScatter):
+      elif isinstance(s, ssa.Scatter):
         if len(s.shape) != len(s.indices):
-          _fail(fn, phase, f"SSAScatter rank mismatch: {len(s.shape)} dims vs {len(s.indices)} indices")
+          _fail(fn, phase, f"ssa.Scatter rank mismatch: {len(s.shape)} dims vs {len(s.indices)} indices")
         if not s.updates:
-          _fail(fn, phase, "SSAScatter must have at least one update")
+          _fail(fn, phase, "ssa.Scatter must have at least one update")
         inits = s.init_tensors
         results = s.result_tensors
         if not (len(inits) == len(s.updates) == len(results)):
           _fail(
             fn,
             phase,
-            f"SSAScatter arity mismatch: {len(inits)} init_tensors, {len(s.updates)} updates, {len(results)} results",
+            f"ssa.Scatter arity mismatch: {len(inits)} init_tensors, {len(s.updates)} updates, {len(results)} results",
           )
         for u in s.updates:
           if u.op == "assign" and not s.ordered:
             _fail(
               fn,
               phase,
-              "SSAScatter with op='assign' MUST set ordered=True (assign is never a commutative parallel fold)",
+              "ssa.Scatter with op='assign' MUST set ordered=True (assign is never a commutative parallel fold)",
             )
           if u.op == "fold":
             if u.fold is None or not isinstance(u.fold, ir.Fold):
-              _fail(fn, phase, "SSAScatter with op='fold' requires a valid ir.Fold")
+              _fail(fn, phase, "ssa.Scatter with op='fold' requires a valid ir.Fold")
           elif u.op not in VALID_SCATTER_OPS:
-            _fail(fn, phase, f"SSAScatter has invalid op {u.op!r}")
+            _fail(fn, phase, f"ssa.Scatter has invalid op {u.op!r}")
         for it in inits:
           if it.uid not in vis_ssa:
-            _fail(fn, phase, f"SSAScatter init_tensor {it!r} used before definition")
+            _fail(fn, phase, f"ssa.Scatter init_tensor {it!r} used before definition")
           if not isinstance(it.ty, TensorType):
-            _fail(fn, phase, f"SSAScatter init_tensor {it!r} must have TensorType, got {it.ty}")
+            _fail(fn, phase, f"ssa.Scatter init_tensor {it!r} must have TensorType, got {it.ty}")
         for d in s.shape:
           if not _is_int(d.type):
-            _fail(fn, phase, f"SSAScatter shape dim has non-integer type {d.type}")
-          check_expr(d, vis_ssa, vis_vars, "SSAScatter shape")
+            _fail(fn, phase, f"ssa.Scatter shape dim has non-integer type {d.type}")
+          check_expr(d, vis_ssa, vis_vars, "ssa.Scatter shape")
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
-            _fail(fn, phase, f"SSAScatter index {idx_v.name} has non-integer type {idx_v.type}")
+            _fail(fn, phase, f"ssa.Scatter index {idx_v.name} has non-integer type {idx_v.type}")
         if s.dest_size is not None:
           if not _is_int(s.dest_size.type):
-            _fail(fn, phase, f"SSAScatter dest_size has non-integer type {s.dest_size.type}")
-          check_expr(s.dest_size, vis_ssa, vis_vars, "SSAScatter dest_size")
+            _fail(fn, phase, f"ssa.Scatter dest_size has non-integer type {s.dest_size.type}")
+          check_expr(s.dest_size, vis_ssa, vis_vars, "ssa.Scatter dest_size")
         if not s.dests:
-          _fail(fn, phase, "SSAScatter must specify at least one destination coordinate")
+          _fail(fn, phase, "ssa.Scatter must specify at least one destination coordinate")
         body_ssa = set(vis_ssa)
         body_vars = set(vis_vars) | {v.uid for v in s.indices}
         check_block(s.body, body_ssa, body_vars)
         for dst_e in s.dests:
           if not _is_int(dst_e.type):
-            _fail(fn, phase, f"SSAScatter dest has non-integer type {dst_e.type}")
-          check_expr(dst_e, body_ssa, body_vars, "SSAScatter dest")
+            _fail(fn, phase, f"ssa.Scatter dest has non-integer type {dst_e.type}")
+          check_expr(dst_e, body_ssa, body_vars, "ssa.Scatter dest")
         for u in s.updates:
-          check_expr(u.value, body_ssa, body_vars, "SSAScatter update value")
+          check_expr(u.value, body_ssa, body_vars, "ssa.Scatter update value")
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
-            _fail(fn, phase, f"SSAScatter where guard has non-scalar type {s.where.type}")
-          check_expr(s.where, body_ssa, body_vars, "SSAScatter where")
+            _fail(fn, phase, f"ssa.Scatter where guard has non-scalar type {s.where.type}")
+          check_expr(s.where, body_ssa, body_vars, "ssa.Scatter where")
         for rt in results:
           if not isinstance(rt.ty, TensorType):
-            _fail(fn, phase, f"SSAScatter result {rt!r} must have TensorType, got {rt.ty}")
-          define_ssa(rt, vis_ssa, "SSAScatter result")
+            _fail(fn, phase, f"ssa.Scatter result {rt!r} must have TensorType, got {rt.ty}")
+          define_ssa(rt, vis_ssa, "ssa.Scatter result")
 
       elif isinstance(s, SliceView):
         if s.base.uid not in vis_ssa:
@@ -705,100 +688,100 @@ def verify_ssa(fn: SSAFunction, phase: str = "") -> SSAFunction:
         check_expr(s.value, vis_ssa, vis_vars, "SetSlice value")
         define_ssa(s.result, vis_ssa, "SetSlice result")
 
-      elif isinstance(s, SSALiteralTensor):
+      elif isinstance(s, ssa.LiteralTensor):
         if not isinstance(s.result.ty, TensorType):
-          _fail(fn, phase, f"SSALiteralTensor result {s.result!r} must have TensorType, got {s.result.ty}")
+          _fail(fn, phase, f"ssa.LiteralTensor result {s.result!r} must have TensorType, got {s.result.ty}")
         for d in s.result.ty.shape:
           if not _is_int(d.type):
-            _fail(fn, phase, f"SSALiteralTensor shape dim has non-integer type {d.type}")
-          check_expr(d, vis_ssa, vis_vars, "SSALiteralTensor shape")
+            _fail(fn, phase, f"ssa.LiteralTensor shape dim has non-integer type {d.type}")
+          check_expr(d, vis_ssa, vis_vars, "ssa.LiteralTensor shape")
         if s.fill_value is not None:
-          check_expr(s.fill_value, vis_ssa, vis_vars, "SSALiteralTensor fill_value")
-        define_ssa(s.result, vis_ssa, "SSALiteralTensor result")
+          check_expr(s.fill_value, vis_ssa, vis_vars, "ssa.LiteralTensor fill_value")
+        define_ssa(s.result, vis_ssa, "ssa.LiteralTensor result")
         if s.backing_buf is not None:
           vis_vars.add(s.backing_buf.uid)
 
-      elif isinstance(s, SSAConst):
-        check_expr(s.value, vis_ssa, vis_vars, f"SSAConst {s.result!r}")
-        define_ssa(s.result, vis_ssa, "SSAConst result")
+      elif isinstance(s, ssa.Const):
+        check_expr(s.value, vis_ssa, vis_vars, f"ssa.Const {s.result!r}")
+        define_ssa(s.result, vis_ssa, "ssa.Const result")
         if s.ir_var is not None:
           vis_vars.add(s.ir_var.uid)
 
-      elif isinstance(s, SSABridgeFromBuf):
+      elif isinstance(s, ssa.BridgeFromBuf):
         if s.buf.uid not in vis_vars:
-          _fail(fn, phase, f"SSABridgeFromBuf buffer {s.buf.name} is not in scope")
+          _fail(fn, phase, f"ssa.BridgeFromBuf buffer {s.buf.name} is not in scope")
         if not isinstance(s.buf.type, BufType):
-          _fail(fn, phase, f"SSABridgeFromBuf buffer {s.buf.name} has non-buffer type {s.buf.type}")
-        check_expr(s.offset, vis_ssa, vis_vars, "SSABridgeFromBuf offset")
+          _fail(fn, phase, f"ssa.BridgeFromBuf buffer {s.buf.name} has non-buffer type {s.buf.type}")
+        check_expr(s.offset, vis_ssa, vis_vars, "ssa.BridgeFromBuf offset")
         if s.strides is not None:
           for st in s.strides:
-            check_expr(st, vis_ssa, vis_vars, "SSABridgeFromBuf stride")
-        define_ssa(s.result, vis_ssa, "SSABridgeFromBuf result")
+            check_expr(st, vis_ssa, vis_vars, "ssa.BridgeFromBuf stride")
+        define_ssa(s.result, vis_ssa, "ssa.BridgeFromBuf result")
 
-      elif isinstance(s, SSABridgeToBuf):
+      elif isinstance(s, ssa.BridgeToBuf):
         if s.tensor.uid not in vis_ssa:
-          _fail(fn, phase, f"SSABridgeToBuf tensor {s.tensor!r} used before definition")
+          _fail(fn, phase, f"ssa.BridgeToBuf tensor {s.tensor!r} used before definition")
         if s.define_buf:
           vis_vars.add(s.buf.uid)
         elif s.buf.uid not in vis_vars:
-          _fail(fn, phase, f"SSABridgeToBuf buffer {s.buf.name} is not in scope")
+          _fail(fn, phase, f"ssa.BridgeToBuf buffer {s.buf.name} is not in scope")
         if s.offset is not None:
-          check_expr(s.offset, vis_ssa, vis_vars, "SSABridgeToBuf offset")
+          check_expr(s.offset, vis_ssa, vis_vars, "ssa.BridgeToBuf offset")
         if s.strides is not None:
           for st in s.strides:
-            check_expr(st, vis_ssa, vis_vars, "SSABridgeToBuf stride")
+            check_expr(st, vis_ssa, vis_vars, "ssa.BridgeToBuf stride")
 
-      elif isinstance(s, SSACheck):
+      elif isinstance(s, ssa.Check):
         if not isinstance(s.cond.type, ScalarType):
-          _fail(fn, phase, f"SSACheck condition has non-scalar type {s.cond.type}")
-        check_expr(s.cond, vis_ssa, vis_vars, "SSACheck cond")
+          _fail(fn, phase, f"ssa.Check condition has non-scalar type {s.cond.type}")
+        check_expr(s.cond, vis_ssa, vis_vars, "ssa.Check cond")
         for a in s.args:
-          check_expr(a, vis_ssa, vis_vars, "SSACheck arg")
+          check_expr(a, vis_ssa, vis_vars, "ssa.Check arg")
 
-      elif isinstance(s, SSAIf):
+      elif isinstance(s, ssa.If):
         if not isinstance(s.cond.type, ScalarType):
-          _fail(fn, phase, f"SSAIf condition has non-scalar type {s.cond.type}")
-        check_expr(s.cond, vis_ssa, vis_vars, "SSAIf cond")
+          _fail(fn, phase, f"ssa.If condition has non-scalar type {s.cond.type}")
+        check_expr(s.cond, vis_ssa, vis_vars, "ssa.If cond")
         then_ssa, then_vars = set(vis_ssa), set(vis_vars)
         else_ssa, else_vars = set(vis_ssa), set(vis_vars)
         check_block(s.then, then_ssa, then_vars)
         check_block(s.orelse, else_ssa, else_vars)
         for p in s.phis:
-          check_expr(p.then_val, then_ssa, then_vars, f"SSAIf phi then for {p.result!r}")
-          check_expr(p.else_val, else_ssa, else_vars, f"SSAIf phi else for {p.result!r}")
-          define_ssa(p.result, vis_ssa, "SSAIf phi")
+          check_expr(p.then_val, then_ssa, then_vars, f"ssa.If phi then for {p.result!r}")
+          check_expr(p.else_val, else_ssa, else_vars, f"ssa.If phi else for {p.result!r}")
+          define_ssa(p.result, vis_ssa, "ssa.If phi")
         vis_vars.update(then_vars)
         vis_vars.update(else_vars)
 
-      elif isinstance(s, SSAForRange):
+      elif isinstance(s, ssa.ForRange):
         for lbl, expr in (("start", s.start), ("stop", s.stop), ("step", s.step)):
           if not _is_int(expr.type):
-            _fail(fn, phase, f"SSAForRange {lbl} has non-integer type {expr.type}")
-          check_expr(expr, vis_ssa, vis_vars, f"SSAForRange {lbl}")
+            _fail(fn, phase, f"ssa.ForRange {lbl} has non-integer type {expr.type}")
+          check_expr(expr, vis_ssa, vis_vars, f"ssa.ForRange {lbl}")
         if not _is_int(s.var.type):
-          _fail(fn, phase, f"SSAForRange index {s.var.name} has non-integer type {s.var.type}")
+          _fail(fn, phase, f"ssa.ForRange index {s.var.name} has non-integer type {s.var.type}")
         body_ssa = set(vis_ssa)
         body_vars = set(vis_vars) | {s.var.uid}
         check_block(s.body, body_ssa, body_vars)
         vis_vars.update(body_vars - {s.var.uid})
 
-      elif isinstance(s, SSAWhile):
+      elif isinstance(s, ssa.While):
         body_ssa = set(vis_ssa)
         body_vars = set(vis_vars)
         check_block(s.body, body_ssa, body_vars)
         vis_vars.update(body_vars)
 
-      elif isinstance(s, SSACallSub):
+      elif isinstance(s, ssa.CallSub):
         if not (0 <= s.sub_idx < len(fn.subfunctions)):
-          _fail(fn, phase, f"SSACallSub references invalid subfunction index {s.sub_idx}")
+          _fail(fn, phase, f"ssa.CallSub references invalid subfunction index {s.sub_idx}")
         for a in s.args:
-          check_expr(a, vis_ssa, vis_vars, f"SSACallSub[{s.sub_idx}] arg")
+          check_expr(a, vis_ssa, vis_vars, f"ssa.CallSub[{s.sub_idx}] arg")
         for o in s.outs:
-          define_ssa(o, vis_ssa, f"SSACallSub[{s.sub_idx}] out")
+          define_ssa(o, vis_ssa, f"ssa.CallSub[{s.sub_idx}] out")
         for v in s.ir_outs:
           vis_vars.add(v.uid)
 
-      elif isinstance(s, SSALegacyStmt):
+      elif isinstance(s, ssa.LegacyStmt):
         check_legacy_stmt(s.stmt, vis_ssa, vis_vars)
 
       else:

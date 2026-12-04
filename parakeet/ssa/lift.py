@@ -1,19 +1,19 @@
 """Lift Parakeet's operator IR (``ir.Function``) into 5-op Value-Level SSA IR.
 
 Lifts:
-* ``Alloc + IndexMap`` -> :class:`~parakeet.ssa.ir.SSAMap` (with ``TensorGet`` reads)
-* ``IndexReduce`` -> :class:`~parakeet.ssa.ir.SSAReduce`
-* ``IndexScan`` (plus optional output ``Alloc``) -> 1D :class:`~parakeet.ssa.ir.SSARecur`
+* ``Alloc + IndexMap`` -> :class:`~parakeet.ssa.ir.Map` (with ``TensorGet`` reads)
+* ``IndexReduce`` -> :class:`~parakeet.ssa.ir.Reduce`
+* ``IndexScan`` (plus optional output ``Alloc``) -> 1D :class:`~parakeet.ssa.ir.Recur`
   with ``offsets = ((-1,),)``
-* ``IndexWavefront`` -> N-D :class:`~parakeet.ssa.ir.SSARecur` with negative causal offsets
-* ``IndexFilter`` -> :class:`~parakeet.ssa.ir.SSAExpand` (``is_filter=True``)
-* ``IndexExpand`` -> :class:`~parakeet.ssa.ir.SSAExpand` (``is_filter=False``)
-* ``IndexScatter`` and ordered indexed-assignment ``IndexMap`` -> :class:`~parakeet.ssa.ir.SSAScatter`
+* ``IndexWavefront`` -> N-D :class:`~parakeet.ssa.ir.Recur` with negative causal offsets
+* ``IndexFilter`` -> :class:`~parakeet.ssa.ir.Expand` (``is_filter=True``)
+* ``IndexExpand`` -> :class:`~parakeet.ssa.ir.Expand` (``is_filter=False``)
+* ``IndexScatter`` and ordered indexed-assignment ``IndexMap`` -> :class:`~parakeet.ssa.ir.Scatter`
   (setting ``ordered=True`` whenever ``op="assign"``)
 * Pointwise ``Store`` on tracked buffers -> functional :class:`~parakeet.ssa.ir.SetItem`
 * Strided/sliced reads -> :class:`~parakeet.ssa.ir.SliceView` + :class:`~parakeet.ssa.ir.TensorGet`
-* ``Check`` / ``Assign`` / ``CallSub`` -> ``SSACheck`` / ``SSAConst`` / ``SSACallSub``
-* Any unlifted exotic statement -> :class:`~parakeet.ssa.ir.SSALegacyStmt` with
+* ``Check`` / ``Assign`` / ``CallSub`` -> ``ssa.Check`` / ``ssa.Const`` / ``ssa.CallSub``
+* Any unlifted exotic statement -> :class:`~parakeet.ssa.ir.LegacyStmt` with
   automatic buffer synchronization so every Parakeet program round-trips safely.
 """
 
@@ -23,26 +23,11 @@ from dataclasses import dataclass
 
 from ..ndtypes import BufType, Int64
 from ..syntax import ir, ops
+from . import ir as ssa
 from .ir import (
   RecurInitRegion,
   SetItem,
   SliceView,
-  SSABridgeFromBuf,
-  SSABridgeToBuf,
-  SSACallSub,
-  SSACheck,
-  SSAConst,
-  SSAExpand,
-  SSAFunction,
-  SSALegacyStmt,
-  SSALiteralTensor,
-  SSAMap,
-  SSARecur,
-  SSAReduce,
-  SSAScatter,
-  SSAScatterUpdate,
-  SSAStmt,
-  SSAVal,
   TensorGet,
   TensorType,
 )
@@ -148,7 +133,7 @@ class _BufState:
   shape: tuple[ir.Expr, ...]
   offset: ir.Expr
   strides: tuple[ir.Expr, ...]
-  current_val: SSAVal
+  current_val: ssa.Val
   writable: bool = False
   is_param: bool = False
   disjoint: bool = True
@@ -161,9 +146,9 @@ class _Lifter:
     self.fn = fn
     self.def_counts, self.single_assigns = _count_var_defs(fn)
     self.buf_states: dict[int, _BufState] = {}
-    self.var_to_ssa: dict[int, SSAVal] = {}
+    self.var_to_ssa: dict[int, ssa.Val] = {}
     self.val_to_ir_var: dict[int, ir.Var] = {}
-    self.param_tensors: dict[int, SSAVal] = {}
+    self.param_tensors: dict[int, ssa.Val] = {}
     self.legacy_bufs: set[int] = set()
     self._ssa_counter = 0
 
@@ -173,8 +158,8 @@ class _Lifter:
       if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
         self.result_buf_uids.add(r.buf.uid)
 
-  def _fresh_ssa(self, base: str, ty) -> SSAVal:
-    return SSAVal(base, ty)
+  def _fresh_ssa(self, base: str, ty) -> ssa.Val:
+    return ssa.Val(base, ty)
 
   def _expand_affine_terms(self, e: ir.Expr, stop_uids: set[int], depth: int = 0) -> list[ir.Expr]:
     """Flatten nested ``add`` expressions while expanding single-def scalar aliases."""
@@ -299,7 +284,7 @@ class _Lifter:
       shape=shape,
       offset=ops.ZERO,
       strides=strides,
-      current_val=SSAVal("_tmp", TensorType(Int64, shape)),
+      current_val=ssa.Val("_tmp", TensorType(Int64, shape)),
     )
     coords = self._decompose_coords(idx_expr, dummy_st, loop_vars={v.uid for v in indices})
     if coords is None or len(coords) != len(indices):
@@ -311,13 +296,13 @@ class _Lifter:
     e: ir.Expr,
     *,
     loop_vars: set[int] | None = None,
-    hoist_block: list[SSAStmt] | None = None,
+    hoist_block: list[ssa.Stmt] | None = None,
     loop_shape: tuple[ir.Expr, ...] | None = None,
     loop_indices: tuple[ir.Var, ...] | None = None,
-    slice_cache: dict[tuple[int, str], SSAVal] | None = None,
+    slice_cache: dict[tuple[int, str], ssa.Val] | None = None,
   ) -> ir.Expr:
-    """Rewrite an ``ir.Expr`` replacing tracked ``ir.Load``s with ``TensorGet`` and lifted scalar vars with ``SSAVal``."""
-    if isinstance(e, (ir.Const, ir.Null, SSAVal)):
+    """Rewrite an ``ir.Expr`` replacing tracked ``ir.Load``s with ``TensorGet`` and lifted scalar vars with ``ssa.Val``."""
+    if isinstance(e, (ir.Const, ir.Null, ssa.Val)):
       return e
     if isinstance(e, ir.Var):
       if e.uid in self.var_to_ssa:
@@ -438,11 +423,11 @@ class _Lifter:
       )
     return e
 
-  def _sync_buf(self, buf_uid: int, out: list[SSAStmt]) -> None:
+  def _sync_buf(self, buf_uid: int, out: list[ssa.Stmt]) -> None:
     st = self.buf_states.get(buf_uid)
     if st is not None and st.dirty_ssa:
       out.append(
-        SSABridgeToBuf(
+        ssa.BridgeToBuf(
           st.current_val,
           st.buf_var,
           offset=st.offset,
@@ -453,15 +438,15 @@ class _Lifter:
       st.dirty_ssa = False
       st.has_backing_alloc = True
 
-  def _rebridge_buf(self, buf_uid: int, out: list[SSAStmt]) -> None:
+  def _rebridge_buf(self, buf_uid: int, out: list[ssa.Stmt]) -> None:
     st = self.buf_states.get(buf_uid)
     if st is not None:
       nv = self._fresh_ssa(f"{st.buf_var.name}_v", TensorType(st.buf_var.type.elt, st.shape))
-      out.append(SSABridgeFromBuf(nv, st.buf_var, offset=st.offset, strides=st.strides, writable=st.writable))
+      out.append(ssa.BridgeFromBuf(nv, st.buf_var, offset=st.offset, strides=st.strides, writable=st.writable))
       st.current_val = nv
       st.dirty_ssa = False
 
-  def _sync_for_expr(self, e: ir.Expr, out: list[SSAStmt]) -> None:
+  def _sync_for_expr(self, e: ir.Expr, out: list[ssa.Stmt]) -> None:
     """If ``e`` still contains raw ``ir.Load(buf, ...)``, ensure ``buf`` is synced."""
     for n in ir.walk_expr(e):
       if isinstance(n, ir.Load) and n.buf.uid in self.buf_states:
@@ -472,10 +457,10 @@ class _Lifter:
     f: ir.Fold,
     *,
     loop_vars: set[int],
-    hoist_block: list[SSAStmt] | None,
+    hoist_block: list[ssa.Stmt] | None,
     loop_shape: tuple[ir.Expr, ...] | None,
     loop_indices: tuple[ir.Var, ...] | None,
-    slice_cache: dict[tuple[int, str], SSAVal] | None,
+    slice_cache: dict[tuple[int, str], ssa.Val] | None,
   ) -> ir.Fold:
     def lx(expr: ir.Expr) -> ir.Expr:
       return self._lift_expr(
@@ -545,7 +530,7 @@ class _Lifter:
   def _lift_legacy_block_exprs(
     self, stmts: list[ir.Stmt], bound: frozenset[int]
   ) -> tuple[list[ir.Stmt], frozenset[int]]:
-    """Scope-aware substitution of lifted scalar ``SSAVal``s across a legacy ``ir.Stmt`` block."""
+    """Scope-aware substitution of lifted scalar ``ssa.Val``s across a legacy ``ir.Stmt`` block."""
     cur_bound = bound
     out: list[ir.Stmt] = []
     for st in stmts:
@@ -554,7 +539,7 @@ class _Lifter:
     return out, cur_bound
 
   def _lift_legacy_stmt_with_bound(self, s: ir.Stmt, bound: frozenset[int]) -> tuple[ir.Stmt, frozenset[int]]:
-    """Scope-aware substitution of lifted scalar ``SSAVal``s inside any legacy ``ir.Stmt``."""
+    """Scope-aware substitution of lifted scalar ``ssa.Val``s inside any legacy ``ir.Stmt``."""
     sx = lambda expr, b=bound: self._subst_scalar_vars(expr, b)  # noqa: E731
     if isinstance(s, ir.Assign):
       return ir.Assign(s.var, sx(s.value)), bound | {s.var.uid}
@@ -791,7 +776,7 @@ class _Lifter:
     return s, bound
 
   def _lift_legacy_stmt_exprs(self, s: ir.Stmt, *, loop_vars: set[int] | None = None) -> ir.Stmt:
-    """Substitute lifted scalar ``SSAVal``s inside a legacy ``ir.Stmt`` (keeping buffers untouched)."""
+    """Substitute lifted scalar ``ssa.Val``s inside a legacy ``ir.Stmt`` (keeping buffers untouched)."""
     if not self.var_to_ssa:
       return s
     bound = frozenset(loop_vars or ())
@@ -799,7 +784,7 @@ class _Lifter:
     return new_s
 
   def _subst_scalar_vars(self, e: ir.Expr, bound: frozenset[int] = frozenset()) -> ir.Expr:
-    if isinstance(e, (ir.Const, ir.Null, SSAVal)):
+    if isinstance(e, (ir.Const, ir.Null, ssa.Val)):
       return e
     if isinstance(e, ir.Var):
       if e.uid not in bound and e.uid in self.var_to_ssa:
@@ -900,13 +885,13 @@ class _Lifter:
     stmts: list[ir.Stmt],
     *,
     loop_vars: set[int],
-    hoist_block: list[SSAStmt] | None = None,
+    hoist_block: list[ssa.Stmt] | None = None,
     loop_shape: tuple[ir.Expr, ...] | None = None,
     loop_indices: tuple[ir.Var, ...] | None = None,
-    slice_cache: dict[tuple[int, str], SSAVal] | None = None,
-  ) -> list[SSAStmt]:
+    slice_cache: dict[tuple[int, str], ssa.Val] | None = None,
+  ) -> list[ssa.Stmt]:
     """Lift statements inside an operator body (pure scalar Assigns, Checks, nested IndexReduces)."""
-    out: list[SSAStmt] = []
+    out: list[ssa.Stmt] = []
     for s in stmts:
       if isinstance(s, ir.Assign):
         val = self._lift_expr(
@@ -921,9 +906,9 @@ class _Lifter:
           sv = self._fresh_ssa(s.var.name, s.var.type)
           self.var_to_ssa[s.var.uid] = sv
           self.val_to_ir_var[sv.uid] = s.var
-          out.append(SSAConst(sv, val, ir_var=s.var))
+          out.append(ssa.Const(sv, val, ir_var=s.var))
         else:
-          out.append(SSALegacyStmt(ir.Assign(s.var, val)))
+          out.append(ssa.LegacyStmt(ir.Assign(s.var, val)))
       elif isinstance(s, ir.Check):
         cond = self._lift_expr(
           s.cond,
@@ -944,17 +929,17 @@ class _Lifter:
           )
           for a in s.args
         )
-        out.append(SSACheck(cond, s.err, args))
+        out.append(ssa.Check(cond, s.err, args))
       elif isinstance(s, ir.IndexReduce):
         out.extend(self._lift_reduce(s, outer_loop_vars=loop_vars))
       else:
         # Check if any tracked buffer read needs syncing (unlikely in inner body, handled conservatively)
-        out.append(SSALegacyStmt(self._lift_legacy_stmt_exprs(s, loop_vars=loop_vars)))
+        out.append(ssa.LegacyStmt(self._lift_legacy_stmt_exprs(s, loop_vars=loop_vars)))
     return out
 
-  def _lift_reduce(self, s: ir.IndexReduce, outer_loop_vars: set[int] | None = None) -> list[SSAStmt]:
-    hoisted: list[SSAStmt] = []
-    slice_cache: dict[tuple[int, str], SSAVal] = {}
+  def _lift_reduce(self, s: ir.IndexReduce, outer_loop_vars: set[int] | None = None) -> list[ssa.Stmt]:
+    hoisted: list[ssa.Stmt] = []
+    slice_cache: dict[tuple[int, str], ssa.Val] = {}
     lvars = set(outer_loop_vars or ()) | {v.uid for v in s.index}
     lifted_shape = tuple(self._lift_expr(d, loop_vars=outer_loop_vars) for d in s.shape)
 
@@ -987,7 +972,7 @@ class _Lifter:
       slice_cache=slice_cache,
     )
     folds: list[ir.Fold] = []
-    results: list[SSAVal] = []
+    results: list[ssa.Val] = []
     for f in s.folds:
       lf = self._lift_fold(
         f,
@@ -1012,16 +997,16 @@ class _Lifter:
     for ex in (*lifted_shape, *(() if where is None else (where,))):
       self._sync_for_expr(ex, hoisted)
     for st in (*pre, *body):
-      if isinstance(st, SSAConst):
+      if isinstance(st, ssa.Const):
         self._sync_for_expr(st.value, hoisted)
-      elif isinstance(st, SSACheck):
+      elif isinstance(st, ssa.Check):
         self._sync_for_expr(st.cond, hoisted)
     for f in folds:
       self._sync_for_expr(f.value, hoisted)
       for c in f.carries:
         self._sync_for_expr(c.value, hoisted)
 
-    red = SSAReduce(
+    red = ssa.Reduce(
       shape=lifted_shape,
       indices=s.index,
       folds=tuple(folds),
@@ -1034,8 +1019,8 @@ class _Lifter:
     )
     return [*hoisted, red]
 
-  def _lift_block(self, block: list[ir.Stmt]) -> list[SSAStmt]:
-    out: list[SSAStmt] = []
+  def _lift_block(self, block: list[ir.Stmt]) -> list[ssa.Stmt]:
+    out: list[ssa.Stmt] = []
     i = 0
     n = len(block)
     while i < n:
@@ -1047,7 +1032,7 @@ class _Lifter:
           i += 1
           continue
 
-      # 1. Alloc + IndexMap -> SSAMap
+      # 1. Alloc + IndexMap -> ssa.Map
       if isinstance(s, ir.Alloc):
         m_map = self._try_match_alloc_map(block, i)
         if m_map is not None:
@@ -1059,9 +1044,9 @@ class _Lifter:
               sv = self._fresh_ssa(st.var.name, st.var.type)
               self.var_to_ssa[st.var.uid] = sv
               self.val_to_ir_var[sv.uid] = st.var
-              out.append(SSAConst(sv, val, ir_var=st.var))
+              out.append(ssa.Const(sv, val, ir_var=st.var))
             else:
-              out.append(SSALegacyStmt(ir.Assign(st.var, val)))
+              out.append(ssa.LegacyStmt(ir.Assign(st.var, val)))
           lvars = {v.uid for v in mp.index}
           lifted_shape = tuple(self._lift_expr(d) for d in mp.shape)
           body = self._lift_inner_block(prefix, loop_vars=lvars)
@@ -1069,15 +1054,15 @@ class _Lifter:
           # Ensure any raw Loads inside body/yield_val have their buffers synced
           self._sync_for_expr(yield_val, out)
           for b_st in body:
-            if isinstance(b_st, SSAConst):
+            if isinstance(b_st, ssa.Const):
               self._sync_for_expr(b_st.value, out)
-            elif isinstance(b_st, SSACheck):
+            elif isinstance(b_st, ssa.Check):
               self._sync_for_expr(b_st.cond, out)
           res_ty = TensorType(s.var.type.elt, lifted_shape)
           res_val = self._fresh_ssa(s.var.name, res_ty)
           self.val_to_ir_var[res_val.uid] = s.var
           out.append(
-            SSAMap(
+            ssa.Map(
               shape=lifted_shape,
               indices=mp.index,
               body=body,
@@ -1103,7 +1088,7 @@ class _Lifter:
           i = end_idx + 1
           continue
 
-        # 2. Alloc + IndexScan -> 1D SSARecur
+        # 2. Alloc + IndexScan -> 1D ssa.Recur
         m_scan = self._try_match_alloc_scan(block, i)
         if m_scan is not None:
           end_idx, setup, sc, _ = m_scan
@@ -1114,9 +1099,9 @@ class _Lifter:
               sv = self._fresh_ssa(st.var.name, st.var.type)
               self.var_to_ssa[st.var.uid] = sv
               self.val_to_ir_var[sv.uid] = st.var
-              out.append(SSAConst(sv, val, ir_var=st.var))
+              out.append(ssa.Const(sv, val, ir_var=st.var))
             else:
-              out.append(SSALegacyStmt(ir.Assign(st.var, val)))
+              out.append(ssa.LegacyStmt(ir.Assign(st.var, val)))
           lvars = {sc.index.uid}
           lifted_n = self._lift_expr(sc.n)
           body = self._lift_inner_block(sc.body, loop_vars=lvars)
@@ -1134,7 +1119,7 @@ class _Lifter:
           self.val_to_ir_var[res_val.uid] = s.var
           init_regs = (RecurInitRegion((lfold.init,)),) if lfold.init is not None else ()
           out.append(
-            SSARecur(
+            ssa.Recur(
               shape=(lifted_n,),
               indices=(sc.index,),
               offsets=((-1,),),
@@ -1163,12 +1148,12 @@ class _Lifter:
           i = end_idx + 1
           continue
 
-        # 3. General Alloc -> SSALiteralTensor
+        # 3. General Alloc -> ssa.LiteralTensor
         lifted_cnt = self._lift_expr(s.count)
         res_ty = TensorType(s.var.type.elt, (lifted_cnt,))
         res_val = self._fresh_ssa(s.var.name, res_ty)
         self.val_to_ir_var[res_val.uid] = s.var
-        out.append(SSALiteralTensor(res_val, zero=s.zero, stack=s.stack, backing_buf=s.var))
+        out.append(ssa.LiteralTensor(res_val, zero=s.zero, stack=s.stack, backing_buf=s.var))
         self.buf_states[s.var.uid] = _BufState(
           buf_var=s.var,
           shape=(lifted_cnt,),
@@ -1184,13 +1169,13 @@ class _Lifter:
         i += 1
         continue
 
-      # 4. IndexReduce -> SSAReduce
+      # 4. IndexReduce -> ssa.Reduce
       if isinstance(s, ir.IndexReduce):
         out.extend(self._lift_reduce(s))
         i += 1
         continue
 
-      # 5. IndexFilter -> SSAExpand(is_filter=True)
+      # 5. IndexFilter -> ssa.Expand(is_filter=True)
       if isinstance(s, ir.IndexFilter):
         lvars = {s.index.uid}
         lifted_n = self._lift_expr(s.n)
@@ -1203,7 +1188,7 @@ class _Lifter:
         flat_val = self._fresh_ssa(s.out.name, TensorType(s.out.type.elt, (total_val,)))
         self.val_to_ir_var[flat_val.uid] = s.out
         out.append(
-          SSAExpand(
+          ssa.Expand(
             shape=(lifted_n,),
             indices=(s.index,),
             count_body=c_body,
@@ -1234,7 +1219,7 @@ class _Lifter:
         i += 1
         continue
 
-      # 6. IndexExpand -> SSAExpand(is_filter=False)
+      # 6. IndexExpand -> ssa.Expand(is_filter=False)
       if isinstance(s, ir.IndexExpand):
         c_vars = {s.index.uid}
         e_vars = {s.index.uid, s.emit_index.uid}
@@ -1251,7 +1236,7 @@ class _Lifter:
         self.val_to_ir_var[total_val.uid] = s.total
         off_val = self._fresh_ssa(s.offsets.name, TensorType(s.offsets.type.elt, (ops.iadd(lifted_n, ops.ONE),)))
         self.val_to_ir_var[off_val.uid] = s.offsets
-        flat_vals: list[SSAVal] = []
+        flat_vals: list[ssa.Val] = []
         for buf, _ in s.values:
           fv = self._fresh_ssa(buf.name, TensorType(buf.type.elt, (total_val,)))
           self.val_to_ir_var[fv.uid] = buf
@@ -1281,7 +1266,7 @@ class _Lifter:
           has_backing_alloc=False,
         )
         out.append(
-          SSAExpand(
+          ssa.Expand(
             shape=(lifted_n,),
             indices=(s.index,),
             count_body=c_body,
@@ -1300,7 +1285,7 @@ class _Lifter:
         i += 1
         continue
 
-      # 7. IndexWavefront -> N-D SSARecur (negating offsets to strictly causal vectors!)
+      # 7. IndexWavefront -> N-D ssa.Recur (negating offsets to strictly causal vectors!)
       if isinstance(s, ir.IndexWavefront):
         lvars = {v.uid for v in s.coords} | {v.uid for pg in s.predecessors for v in pg}
         lifted_shape = tuple(self._lift_expr(d) for d in s.shape)
@@ -1312,7 +1297,7 @@ class _Lifter:
         next_vals = tuple(self._lift_expr(e, loop_vars=lvars) for e in s.next_vals)
         for nv in next_vals:
           self._sync_for_expr(nv, out)
-        res_vals: list[SSAVal] = []
+        res_vals: list[ssa.Val] = []
         for r in s.results:
           rv = self._fresh_ssa(r.name, r.type.strong)
           self.var_to_ssa[r.uid] = rv
@@ -1331,7 +1316,7 @@ class _Lifter:
           self.val_to_ir_var[bj.uid] = s.best_j
           max_res = (mv, bi, bj)
         out.append(
-          SSARecur(
+          ssa.Recur(
             shape=lifted_shape,
             indices=s.coords,
             offsets=neg_offsets,
@@ -1353,7 +1338,7 @@ class _Lifter:
         i += 1
         continue
 
-      # 8. IndexScatter -> SSAScatter
+      # 8. IndexScatter -> ssa.Scatter
       if isinstance(s, ir.IndexScatter) and all(u.buf.uid in self.buf_states for u in s.updates):
         lvars = {v.uid for v in s.index}
         lifted_shape = tuple(self._lift_expr(d) for d in s.shape)
@@ -1361,22 +1346,22 @@ class _Lifter:
         body = self._lift_inner_block(s.body, loop_vars=lvars)
         target = self._lift_expr(s.target, loop_vars=lvars)
         where = None if s.where is None else self._lift_expr(s.where, loop_vars=lvars)
-        updates: list[SSAScatterUpdate] = []
-        init_ts: list[SSAVal] = []
-        res_ts: list[SSAVal] = []
+        updates: list[ssa.ScatterUpdate] = []
+        init_ts: list[ssa.Val] = []
+        res_ts: list[ssa.Val] = []
         has_assign = any(u.op == "assign" for u in s.updates)
         ordered = has_assign or (not s.parallel and has_assign)
         for u in s.updates:
           st = self.buf_states[u.buf.uid]
           uval = self._lift_expr(u.value, loop_vars=lvars)
           self._sync_for_expr(uval, out)
-          updates.append(SSAScatterUpdate(uval, u.op))
+          updates.append(ssa.ScatterUpdate(uval, u.op))
           init_ts.append(st.current_val)
           rt = self._fresh_ssa(f"{u.buf.name}_sc", st.current_val.ty)
           self.val_to_ir_var[rt.uid] = u.buf
           res_ts.append(rt)
         out.append(
-          SSAScatter(
+          ssa.Scatter(
             shape=lifted_shape,
             indices=s.index,
             updates=tuple(updates),
@@ -1400,7 +1385,7 @@ class _Lifter:
         i += 1
         continue
 
-      # 9. Ordered IndexMap doing indexed assign -> SSAScatter(op="assign", ordered=True)
+      # 9. Ordered IndexMap doing indexed assign -> ssa.Scatter(op="assign", ordered=True)
       if isinstance(s, ir.IndexMap) and s.ordered:
         eff_body = _strip_empty_release_scope(s.body)
         if eff_body and isinstance(eff_body[-1], ir.Store):
@@ -1425,10 +1410,10 @@ class _Lifter:
             rt = self._fresh_ssa(f"{last_st.buf.name}_asgn", st.current_val.ty)
             self.val_to_ir_var[rt.uid] = last_st.buf
             out.append(
-              SSAScatter(
+              ssa.Scatter(
                 shape=lifted_shape,
                 indices=s.index,
-                updates=(SSAScatterUpdate(val, "assign"),),
+                updates=(ssa.ScatterUpdate(val, "assign"),),
                 dests=(target,),
                 init_tensor=st.current_val,
                 result=rt,
@@ -1465,35 +1450,35 @@ class _Lifter:
           i += 1
           continue
 
-      # 11. Check -> SSACheck
+      # 11. Check -> ssa.Check
       if isinstance(s, ir.Check):
         cond = self._lift_expr(s.cond)
         args = tuple(self._lift_expr(a) for a in s.args)
         self._sync_for_expr(cond, out)
         for a in args:
           self._sync_for_expr(a, out)
-        out.append(SSACheck(cond, s.err, args))
+        out.append(ssa.Check(cond, s.err, args))
         i += 1
         continue
 
-      # 12. Pure single-def scalar Assign -> SSAConst
+      # 12. Pure single-def scalar Assign -> ssa.Const
       if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType) and self.def_counts.get(s.var.uid, 0) == 1:
         val = self._lift_expr(s.value)
         self._sync_for_expr(val, out)
         sv = self._fresh_ssa(s.var.name, s.var.type)
         self.var_to_ssa[s.var.uid] = sv
         self.val_to_ir_var[sv.uid] = s.var
-        out.append(SSAConst(sv, val, ir_var=s.var))
+        out.append(ssa.Const(sv, val, ir_var=s.var))
         i += 1
         continue
 
-      # 13. CallSub -> SSACallSub (syncing any dirty buffer args & re-bridging written buffers)
+      # 13. CallSub -> ssa.CallSub (syncing any dirty buffer args & re-bridging written buffers)
       if isinstance(s, ir.CallSub):
         reads, writes = _stmt_reads_or_writes_bufs(s)
         for buid in sorted(reads | writes):
           self._sync_buf(buid, out)
         args = tuple(self._subst_scalar_vars(a) for a in s.args)
-        ssa_outs: list[SSAVal] = []
+        ssa_outs: list[ssa.Val] = []
         for ov in s.outs:
           if isinstance(ov.type, BufType):
             sv = self._fresh_ssa(ov.name, ov.type)
@@ -1504,18 +1489,18 @@ class _Lifter:
               self.var_to_ssa[ov.uid] = sv
           self.val_to_ir_var[sv.uid] = ov
           ssa_outs.append(sv)
-        out.append(SSACallSub(s.sub_idx, args, tuple(ssa_outs), s.slot_base, ir_outs=s.outs))
+        out.append(ssa.CallSub(s.sub_idx, args, tuple(ssa_outs), s.slot_base, ir_outs=s.outs))
         for buid in sorted(writes):
           self._rebridge_buf(buid, out)
         i += 1
         continue
 
-      # 14. Fallback: SSALegacyStmt with automatic buffer sync & post-write re-bridging
+      # 14. Fallback: ssa.LegacyStmt with automatic buffer sync & post-write re-bridging
       reads, writes = _stmt_reads_or_writes_bufs(s)
       for buid in sorted(reads | writes):
         self._sync_buf(buid, out)
         self.legacy_bufs.add(buid)
-      out.append(SSALegacyStmt(self._lift_legacy_stmt_exprs(s)))
+      out.append(ssa.LegacyStmt(self._lift_legacy_stmt_exprs(s)))
       for buid in sorted(writes):
         if buid in self.buf_states:
           self._rebridge_buf(buid, out)
@@ -1524,18 +1509,18 @@ class _Lifter:
       i += 1
     return out
 
-  def _sync_aliasing_params(self, written_uid: int, out: list[SSAStmt]) -> None:
+  def _sync_aliasing_params(self, written_uid: int, out: list[ssa.Stmt]) -> None:
     """When a non-disjoint ArrayParam is mutated, flush it and re-bridge any other non-disjoint ArrayParams."""
     self._sync_buf(written_uid, out)
     for uid, st in self.buf_states.items():
       if uid != written_uid and st.is_param and not st.disjoint:
         self._rebridge_buf(uid, out)
 
-  def run(self) -> SSAFunction:
-    body: list[SSAStmt] = []
-    params: list[SSAVal | ir.Var | ir.ArrayParam] = []
+  def run(self) -> ssa.Function:
+    body: list[ssa.Stmt] = []
+    params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
 
-    # Bridge every ArrayParam into a typed SSAVal tensor at function entry
+    # Bridge every ArrayParam into a typed ssa.Val tensor at function entry
     for p in self.fn.params:
       params.append(p)
       if isinstance(p, ir.ArrayParam):
@@ -1544,7 +1529,7 @@ class _Lifter:
         val = self._fresh_ssa(p.buf.name, ty)
         self.param_tensors[p.buf.uid] = val
         self.val_to_ir_var[val.uid] = p.buf
-        body.append(SSABridgeFromBuf(val, p.buf, offset=p.offset, strides=strides, writable=p.writes))
+        body.append(ssa.BridgeFromBuf(val, p.buf, offset=p.offset, strides=strides, writable=p.writes))
         self.buf_states[p.buf.uid] = _BufState(
           buf_var=p.buf,
           shape=p.shape,
@@ -1566,7 +1551,7 @@ class _Lifter:
         self._sync_buf(p.buf.uid, body)
 
     # Build SSA results
-    results: list[SSAVal | ir.Expr | ir.ArrayResult] = []
+    results: list[ssa.Val | ir.Expr | ir.ArrayResult] = []
     for r in self.fn.results:
       if isinstance(r, ir.ArrayResult):
         if isinstance(r.buf, ir.Var) and r.buf.uid in self.buf_states:
@@ -1593,7 +1578,7 @@ class _Lifter:
       else:
         results.append(self._lift_expr(r))
 
-    return SSAFunction(
+    return ssa.Function(
       name=self.fn.name,
       params=params,
       body=body,
@@ -1612,8 +1597,8 @@ class _Lifter:
     )
 
 
-def lift_ir_to_ssa(fn: ir.Function) -> SSAFunction:
-  """Lift an ``ir.Function`` into a verified 5-op :class:`~parakeet.ssa.ir.SSAFunction`."""
+def lift_ir_to_ssa(fn: ir.Function) -> ssa.Function:
+  """Lift an ``ir.Function`` into a verified 5-op :class:`~parakeet.ssa.ir.Function`."""
   return _Lifter(fn).run()
 
 
