@@ -45,12 +45,14 @@ def cache_dir() -> Path:
 def clear_cache() -> int:
   """Delete every cached compiled module; returns the number of files removed."""
   n = 0
-  for f in cache_dir().glob("parakeet_*"):
-    try:
-      f.unlink()
-      n += 1
-    except OSError:
-      pass
+  cdir = cache_dir()
+  for pattern in ("parakeet_*", "pk_*"):
+    for f in cdir.glob(pattern):
+      try:
+        f.unlink()
+        n += 1
+      except OSError:
+        pass
   return n
 
 

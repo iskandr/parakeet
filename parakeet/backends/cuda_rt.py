@@ -3352,6 +3352,19 @@ class NativeCudaRuntime:
     """Return True if native 2-stream overlap driver symbols are loaded."""
     return bool(self.lib.parakeet_cu_overlap_available())
 
+  def restore_driver(self) -> int:
+    """Re-initialize the native CUDA driver table from ``libcuda.so`` after mock overrides.
+
+    Calls ``parakeet_cu_init`` and raises :class:`RuntimeError` if missing so driver-reset
+    regressions never fail silently. Returns ``0`` on success or non-zero when no physical
+    CUDA driver library is available on the host.
+    """
+    init_fn = getattr(self.lib, "parakeet_cu_init", None)
+    if init_fn is None:
+      raise RuntimeError("NativeCudaRuntime library does not export parakeet_cu_init")
+    self.set_compute_stream(0)
+    return int(init_fn())
+
   def set_compute_stream(self, stream: int) -> None:
     """Set the thread-local active CUDA compute stream (0 = default stream)."""
     self.lib.parakeet_cu_set_compute_stream(ctypes.c_void_p(int(stream)))

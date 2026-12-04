@@ -194,6 +194,11 @@ device pointers zero-copy directly on PyTorch's active stream (see
 
 ## VRAM footprint estimation & out-of-core streaming {#vram-budget-streaming}
 
+For the full `ExecutionEngine` architecture (`direct`, `chunked_1stream`, and
+`chunked_2stream` dispatch, the live VRAM pressure degradation ladder,
+`VendorLibRegistry` workspace accounting, and the streaming I/O boundary), see
+[Execution Engine](execution-engine.md).
+
 Estimate peak live memory (inputs plus sweep-line peak intermediate buffers)
 directly on a specialization via `spec.footprint` (or via the standalone helper
 [`par.estimate_memory_footprint`](api.md#parakeet.estimate_memory_footprint)):
@@ -243,4 +248,4 @@ When estimated peak bytes exceed the active memory budget:
 
 ---
 
-**See also:** [Performance & tuning](performance.md) · [PyTorch & autograd](pytorch.md) · [Configuration reference](configuration.md) · [GPU benchmarks (NVIDIA A100)](release-benchmarks.md#gpu-workloads-nvidia-a100)
+**See also:** [Execution Engine](execution-engine.md) · [Performance & tuning](performance.md) · [PyTorch & autograd](pytorch.md) · [Configuration reference](configuration.md) · [GPU benchmarks (NVIDIA A100)](release-benchmarks.md#gpu-workloads-nvidia-a100)

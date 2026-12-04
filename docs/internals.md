@@ -162,14 +162,13 @@ Space-time decomposition and memory planning happen across three coordinated lev
   rescaled-monoid reductions (FlashAttention, Cut Cross-Entropy, RBF), scans,
   and stencils stay resident in cache or GPU shared memory without materializing
   $O(N^2)$ intermediates.
-* **Out-of-core chunking / streaming (`memory_budget.py`):** estimates peak live
-  input + intermediate bytes via sweep-line liveness (`par.estimate_memory_footprint`).
-  With `config.memory_budget = "auto"` (default on CUDA), Parakeet queries live
-  free VRAM (`cuMemGetInfo`), uses a zero-overhead fast path when inputs fit
-  comfortably in VRAM, evicts idle cached arenas when pressure rises, and
-  automatically strip-mines algebraically streamable operations into bounded
-  chunks — re-checking live `cuMemGetInfo` between chunks to adapt to external
-  VRAM pressure.
+* **Out-of-core chunking / streaming (`memory_budget.py` & `ExecutionEngine`):**
+  estimates peak live input + intermediate bytes via sweep-line liveness
+  (`par.estimate_memory_footprint`). With `config.memory_budget = "auto"`
+  (default on CUDA), the [Execution Engine](execution-engine.md) queries live
+  free VRAM (`cuMemGetInfo`), chooses between `direct`, `chunked_1stream`, and
+  `chunked_2stream`, accounts for `VendorLibRegistry` workspaces, and walks the
+  VRAM pressure degradation ladder when free memory tightens.
 * **Bufferization & storage planning:** maps tensor values to concrete scoped
   buffers (`Alloc` / `Load` / `Store` / `Release`) with liveness-based arena
   packing on CUDA and copy-on-write alias guards (`bufferize_ssa_to_ir` in the
@@ -219,4 +218,6 @@ Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb
 
 **Next:** [Five-op SSA IR & tiling](primitives.md) catalogs the opt-in 5-op
 value-level SSA core, bufferized `Index*` primitives, `IndexTile`, and
-`CallSub`.
+`CallSub`; [Execution Engine](execution-engine.md) documents runtime dispatch,
+VRAM budgeting, `VendorLibRegistry` workspace accounting, and the streaming I/O
+boundary.

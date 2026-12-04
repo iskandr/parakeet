@@ -857,6 +857,22 @@ class VendorLibRegistry:
     assert last_no is not None
     return last_no
 
+  def select(
+    self,
+    backend_name: str,
+    candidate: VendorCandidate,
+    *,
+    profile: TargetProfile | None = None,
+    enabled: bool | None = None,
+  ) -> VendorDecision:
+    """Alias for :meth:`decide`: select the best vendor library (or compiled kernel) for ``candidate``."""
+    return self.decide(backend_name, candidate, profile=profile, enabled=enabled)
+
+
+def get_vendor_registry() -> VendorLibRegistry:
+  """Return the process-wide default :class:`VendorLibRegistry`."""
+  return VendorLibRegistry.default()
+
 
 __all__ = [
   "CpuBlasMatcher",
@@ -870,6 +886,7 @@ __all__ = [
   "cpu_blas_available",
   "cpu_blas_library_name",
   "cpu_blas_supports_parallel_single_thread",
+  "get_vendor_registry",
   "mps_available",
   "normalize_vendor_backend",
 ]

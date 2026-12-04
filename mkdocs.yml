@@ -42,12 +42,23 @@ nav:
       - Language & types: language.md
       - Operators: operators.md
       - Autodiff: autodiff.md
-      - Backends & memory: backends.md
       - Performance: performance.md
-      - PyTorch: pytorch.md
-      - Library adapters: wrappers.md
       - Debugging: debugging.md
       - Porting: porting.md
+  - Compiler:
+      - Pipeline: internals.md
+      - Core IR & tiling: primitives.md
+      - Algebraic optimization: algebra.md
+      - Rewrite rules: rewrites.md
+      - Design & history: philosophy.md
+  - Execution Engine:
+      - Architecture: execution-engine.md
+      - Backends & GPUs: backends.md
+      - Configuration: configuration.md
+  - Library Adapters:
+      - Data & operation adapters: wrappers.md
+      - PyTorch: pytorch.md
+      - Supported functions: supported.md
   - Examples:
       - Gallery: gallery.md
       - nanoGPT: gallery/nanogpt.md
@@ -55,17 +66,9 @@ nav:
   - Benchmarks:
       - Current: release-benchmarks.md
       - Archive: benchmarks-archive.md
-  - Compiler:
-      - Pipeline: internals.md
-      - Core IR & tiling: primitives.md
-      - Algebraic optimization: algebra.md
-      - Rewrite rules: rewrites.md
-      - Design & history: philosophy.md
   - Reference:
       - API: api.md
       - IR reference: ir-reference.md
-      - Supported functions: supported.md
-      - Configuration: configuration.md
       - Migrating from 0.x: migrating.md
       - Changelog: changelog.md
 

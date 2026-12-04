@@ -45,24 +45,22 @@ code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
     Streams L1/SRAM tiles on CPU, Metal, and CUDA without allocating the
     `N × M` distance matrix, preserving NumPy's exact first-index tie rule.
 
-=== "Bioinformatics"
+=== "SciPy"
 
     ```python
-    import numpy as np
+    import scipy.signal as signal
+    import scipy.special as special
     import parakeet as par
 
     @par.jit
-    def protein_rbf_message(coords, features, neg_gamma):
-      d2 = np.sum((coords[:, None, :] - coords[None, :, :]) ** 2, axis=-1)
-      s = d2 * neg_gamma
-      e = np.exp(s - np.max(s, axis=-1, keepdims=True))
-      return (e / np.sum(e, axis=-1, keepdims=True)) @ features
+    def filter_and_calibrate(x, b, a):
+      y = signal.lfilter(b, a, x)
+      return special.logsumexp(special.expit(y), axis=-1)
     ```
 
-    Fuses 3D pairwise distances, rescaled-monoid softmax, and feature
-    aggregation into one SRAM-tiled pass with zero `O(N²)` buffers and
-    compiled `par.grad` (see [Bioinformatics](bioinformatics.md) for Biotite,
-    FASTQ k-mers, and ragged sequence alignment).
+    Lowers 1st-order `lfilter` to a chunkwise parallel affine scan and fuses
+    `expit` and `logsumexp` into one streaming reduction across CPU, Metal,
+    and CUDA.
 
 === "pandas"
 
@@ -106,6 +104,22 @@ code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
 
     Infers CPU or CUDA directly from the input tensor's device, borrows CUDA
     pointers on PyTorch's active stream, and integrates with `torch.autograd`.
+
+=== "xarray"
+
+    ```python
+    import xarray as xr
+    import parakeet as par
+
+    @par.jit
+    def zonal_anomaly(temp):
+      tropics = temp.sel(lat=slice(-30.0, 30.0))
+      return tropics - tropics.mean(dim="lon")
+    ```
+
+    Resolves dimension names and coordinate slices at compile time, fuses
+    labeled reductions and aligned broadcasts into native kernels, and returns
+    a standard `xarray.DataArray`.
 
 </div>
 </div>
