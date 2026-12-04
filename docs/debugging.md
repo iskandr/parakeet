@@ -89,7 +89,7 @@ Set `PARAKEET_PRINT_OPERATORS=1`, `PARAKEET_PRINT_IR=1`, or
 ### 3. Verify IR invariants & bisect passes
 
 `PARAKEET_VERIFY=1` (enabled by default via `par.config.verify = True`) runs
-`par.verify` before passes, after every middle-end pass, and after lowering.
+[`par.verify`](api.md#parakeet.verify) before passes, after every middle-end pass, and after lowering.
 
 To isolate a suspicious optimization pass, disable individual passes with
 `par.options(skip_transforms=...)` or bisect automatically with

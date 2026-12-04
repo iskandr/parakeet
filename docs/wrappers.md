@@ -4,8 +4,8 @@ Parakeet does not maintain separate per-library IRs or runtimes. Protocol-based
 adapters separate cleanly into two layers:
 
 1. **Data adapters** wrap external container layouts onto Parakeet's
-   compile-time data representations (`Table`, `RaggedArray`, `MaskedArray`,
-   `EncodedArray`, `BitPackedArray`, `CompressedMatrix`), which dissolve into
+   compile-time data representations (`Table`, [`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray),
+   [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), [`CompressedMatrix`](api.md#parakeet.CompressedMatrix)), which dissolve into
    dense leaf buffers and scalars during specialization.
 2. **Operation adapters** lower external library APIs (NumPy, pandas, SciPy,
    PyTorch) directly onto Parakeet's 5 core data-parallel operators (`Map`,
@@ -43,9 +43,9 @@ Arrow.
 
 | Supported Arrow types | Lowered representation |
 |---|---|
-| Primitives (`bool`, `int8..64`, `uint8..64`, `float16/32/64`) | Zero-copy `np.ndarray` (or `MaskedArray` when validity bitmap present) |
+| Primitives (`bool`, `int8..64`, `uint8..64`, `float16/32/64`) | Zero-copy `np.ndarray` (or [`MaskedArray`](api.md#parakeet.arrow.MaskedArray) when validity bitmap present) |
 | Naive timestamps & dates (`tsn:`, `tsu:`, `tsm:`, `tss:`, `tdD`, `tdm`) | `int64` epoch nanoseconds (`tsn:` zero-copy) |
-| `Utf8` / `LargeUtf8` / `Binary` / `LargeBinary` / `List` / `LargeList` | `RaggedArray` (`values` + CSR `offsets`) |
+| `Utf8` / `LargeUtf8` / `Binary` / `LargeBinary` / `List` / `LargeList` | [`RaggedArray`](api.md#parakeet.RaggedArray) (`values` + CSR `offsets`) |
 | Dictionary-encoded arrays (`UTF-8`, binary, fixed-width numeric) | `EncodedArray(codes, domain, valid)` |
 | `Struct` / `RecordBatch` / `ArrowArrayStream` | `par.Table` |
 
@@ -92,11 +92,11 @@ payloads and coordinates stay runtime buffers.
 
 ### SciPy sparse & `AnnData`
 
-* **`par.from_scipy`:** borrows SciPy CSR/CSC sparse matrices into
-  `CompressedMatrix` (zero-copy `data`, `indices`, `indptr`) for `matrix @ rhs`
-  and `par.normalize_rows`.
-* **`par.from_anndata`:** adapts in-memory `AnnData` matrices into
-  `AnnotatedMatrix` (wrapping `CompressedMatrix` plus observation/variable
+* **[`par.from_scipy`](api.md#parakeet.from_scipy):** borrows SciPy CSR/CSC sparse matrices into
+  [`CompressedMatrix`](api.md#parakeet.CompressedMatrix) (zero-copy `data`, `indices`, `indptr`) for `matrix @ rhs`
+  and [`par.normalize_rows`](api.md#parakeet.normalize_rows).
+* **[`par.from_anndata`](api.md#parakeet.from_anndata):** adapts in-memory `AnnData` matrices into
+  [`AnnotatedMatrix`](api.md#parakeet.AnnotatedMatrix) (wrapping `CompressedMatrix` plus observation/variable
   `Table` metadata).
 
 ### Sequence, ragged, and molecular containers
@@ -106,11 +106,11 @@ molecular structures:
 
 | Library | Adapter / type | Compile-time lowering |
 |---|---|---|
-| Awkward Array | `par.from_awkward(arr)` | Borrows sliced numeric and record buffers through up to two ragged `RaggedArray` levels |
-| RDKit | `par.from_molecules(mols)`, `par.from_fingerprint(fp)` | Packs molecular graphs (`MolGraph`) and bit fingerprints (`BitPackedArray`) for Tanimoto and message passing |
-| ASE & Biotite | `par.from_atoms(atoms)`, `par.from_biotite_sequence(seq)`, `par.from_sequence_alignment(aln)` | Coordinates and annotations (`AtomTable`), periodic neighbor lists (`Neighbors`, `periodic_neighbors`, differentiable `pair_energy`), and ordered symbol domains (`SymbolArray`, `SequenceAlignment`) |
-| PyTorch Geometric | `par.from_graph(data)` | Homogeneous `MolGraph` message passing (`message_sum`) |
-| pysam / FASTA / FASTQ / tokenizers | `par.from_pysam`, `par.from_alignment_arrow`, `par.read_sequences`, `par.TokenBatch` | Alignment snapshots, coverage/pileup, FASTA/FASTQ batches (`RaggedArray`), and ragged token IDs |
+| Awkward Array | `par.from_awkward(arr)` | Borrows sliced numeric and record buffers through up to two ragged [`RaggedArray`](api.md#parakeet.RaggedArray) levels |
+| RDKit | `par.from_molecules(mols)`, `par.from_fingerprint(fp)` | Packs molecular graphs ([`MolGraph`](api.md#parakeet.MolGraph)) and bit fingerprints ([`BitPackedArray`](api.md#parakeet.BitPackedArray)) for Tanimoto and message passing |
+| ASE & Biotite | `par.from_atoms(atoms)`, `par.from_biotite_sequence(seq)`, `par.from_sequence_alignment(aln)` | Coordinates and annotations ([`AtomTable`](api.md#parakeet.AtomTable)), periodic neighbor lists (`Neighbors`, `periodic_neighbors`, differentiable `pair_energy`), and ordered symbol domains (`SymbolArray`, `SequenceAlignment`) |
+| PyTorch Geometric | `par.from_graph(data)` | Homogeneous [`MolGraph`](api.md#parakeet.MolGraph) message passing (`message_sum`) |
+| pysam / FASTA / FASTQ / tokenizers | [`par.from_pysam`](api.md#parakeet.from_pysam), [`par.from_alignment_arrow`](api.md#parakeet.from_alignment_arrow), [`par.read_sequences`](api.md#parakeet.read_sequences), `par.TokenBatch` | Alignment snapshots, coverage/pileup, FASTA/FASTQ batches ([`RaggedArray`](api.md#parakeet.RaggedArray)), and ragged token IDs |
 
 ---
 
@@ -126,7 +126,7 @@ Standard NumPy expressions — ufuncs, `np.bitwise_count`, broadcasting, slicing
 `np.where`, reductions (`sum`, `mean`, `var`, `argmin`, `argmax`), `np.cumsum`,
 boolean masking (`x[mask]`), `np.bincount`, `np.add.at`, `np.einsum`, and `@` —
 elaborate directly into coordinate-driven `Map`, `Reduce` (with `mean`/`var`/
-`softmax` lowered as `Fold` payloads), `Recur` (1D `Scan`), `Expand` (`K ∈ {0, 1}`
+`softmax` lowered as [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads), `Recur` (1D `Scan`), `Expand` (`K ∈ {0, 1}`
 `Filter`), and `Scatter`. See [Supported functions](supported.md) for the
 complete NumPy function table.
 
@@ -162,11 +162,11 @@ def sales_pipeline(orders, rates, min_qty=2):
   `Map`.
 * **Fused `groupby`, joins, and windows:** single- and multi-key `groupby`
   (numeric or string) fuses multi-metric `.agg([...])` into a single
-  multi-channel `Scatter` (`IndexScatter`). Also supports `.transform()`,
+  multi-channel `Scatter` ([`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter)). Also supports `.transform()`,
   `.apply()`, `pivot_table` (static columns or `PivotTable.to_pandas()`),
   `pd.merge`, `pd.merge_asof`, `df.join_lookup(..., FrozenHashTable)`,
   `rolling()`, `expanding()`, `ewm()` (parallel chunkwise 1D `Recur` /
-  `IndexScan`), `.str.{len,startswith,endswith,contains,lower,upper}`, and naive
+  [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan)), `.str.{len,startswith,endswith,contains,lower,upper}`, and naive
   `.dt.*` calendar fields.
 
 ### SciPy (`parakeet.scipy`) {#2-scipy-parakeetscipy}
@@ -192,7 +192,7 @@ def search_and_smooth(q, r, x):
 ```
 
 * **`special`:** `erf`, `erfc`, `gamma`, `gammaln`, `expit`, `logit`,
-  `logsumexp`, `softmax`, `ndtr`, `xlogy` (`Map` / `Reduce` `Fold` payloads).
+  `logsumexp`, `softmax`, `ndtr`, `xlogy` (`Map` / `Reduce` [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads).
 * **`linalg`:** `cholesky(a, lower=False)`, `det`, `eigh`, `eigvalsh`, `inv`,
   `lstsq`, `norm`, `pinv`, `qr`, `solve`, `svd`.
 * **`spatial.distance`:** `cdist`, `pdist` (`euclidean`, `sqeuclidean`,

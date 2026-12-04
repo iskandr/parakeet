@@ -149,8 +149,8 @@ verifiable stages ([Compiler pipeline](internals.md)):
 <div class="pk-prim-head"><strong>Data-Parallel Surface &amp; Library Adapters</strong> <span class="pk-pill">Front-End</span></div>
 
 Specializes NumPy broadcasting, comprehensions, loops, explicit operators
-(`par.map`, `par.reduce`, `par.ireduce`, `par.fold`, `par.scan`, `par.scatter_reduce`,
-`par.wavefront`), compile-time records (`@dataclass`, `par.nn.Module`), and
+([`par.map`](api.md#parakeet.map), [`par.reduce`](api.md#parakeet.reduce), [`par.ireduce`](api.md#parakeet.ireduce), [`par.fold`](api.md#parakeet.fold), [`par.scan`](api.md#parakeet.scan), [`par.scatter_reduce`](api.md#parakeet.scatter_reduce),
+[`par.wavefront`](api.md#parakeet.wavefront)), compile-time records (`@dataclass`, `par.nn.Module`), and
 supported subsets of PyTorch, pandas, Arrow, SciPy, and xarray onto plain arrays
 and coordinate-indexed operators.
 
@@ -160,7 +160,7 @@ and coordinate-indexed operators.
 <div class="pk-prim-card" markdown>
 <div class="pk-prim-head"><strong>Algebraic Inference &amp; Fusion</strong> <span class="pk-pill">Algebra</span></div>
 
-Infers `Fold`, `Semiring`, and `Homomorphism` laws per specialization
+Infers [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold), `Semiring`, and `Homomorphism` laws per specialization
 (`spec.algebra`), runs Generalized Variable Elimination (GVE), contraction
 reassociation (MLA absorption), producer-consumer/sibling fusion, and
 forward/reverse/higher-order autodiff (`grad`, `jvp`, `hvp`) with algebraic
@@ -173,7 +173,7 @@ rematerialization.
 <div class="pk-prim-head"><strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> <span class="pk-pill">Memory</span></div>
 
 Decomposes computations across the full memory hierarchy: on-chip cache/SRAM
-tiling (`IndexTile`, rescaled-monoid FlashAttention/CCE/RBF, chunkwise scans,
+tiling ([`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile), rescaled-monoid FlashAttention/CCE/RBF, chunkwise scans,
 wavefront macro-tiles), default live-VRAM out-of-core chunking on CUDA
 (`memory_budget="auto"` via `cuMemGetInfo`), and alias-safe bufferization with
 arena packing.

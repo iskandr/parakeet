@@ -2,7 +2,7 @@
 
 Parakeet compiles a statically typed numerical subset of Python. Runtime values
 are typed scalars, N-dimensional arrays, or flat columnar structures such as
-`RaggedArray`, `MaskedArray`, and lookup indices. Python control flow,
+[`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray), and lookup indices. Python control flow,
 comprehensions, helper functions, and structural containers lower onto
 coordinate-indexed array operators during call-time specialization.
 
@@ -22,11 +22,11 @@ for backend and autodiff boundaries):
 
 | Area | Supported (compiled) | Not supported (`UnsupportedError` / `TypeError`) |
 |---|---|---|
-| **Arrays & math** | `np.ndarray`, views/slices/broadcasts, ufuncs, `np.einsum`, `np.linalg`, `np.random`, `RaggedArray`, `MaskedArray`, `EncodedArray`, `BitPackedArray`, `par.*` operators | `np.ndarray(dtype=object)`, dynamic-`ndim` ops (e.g. `np.squeeze(x)` without `axis=`), `np.fft` |
+| **Arrays & math** | `np.ndarray`, views/slices/broadcasts, ufuncs, `np.einsum`, `np.linalg`, `np.random`, [`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray), [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), `par.*` operators | `np.ndarray(dtype=object)`, dynamic-`ndim` ops (e.g. `np.squeeze(x)` without `axis=`), `np.fft` |
 | **Control flow** | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons, `for`, `while`, loop `else`, `break`, `continue`, early `return`, `:=` | `try` / `except` / `finally`, `with` context managers, `yield` / `yield from`, `async def` |
 | **Functions & scope** | Nested `def`, `lambda`, closures, live globals, `*args` / `**kwargs`, `functools.partial`, `operator.*` | Direct or mutual recursion (helpers inline statically), `global` / `nonlocal` mutation, `import` / `class` inside `@jit` |
 | **Comprehensions & builtins** | Array/ragged/dict/set comprehensions, `range`, `zip`, `enumerate`, `itertools`, `sorted(..., reverse=...)`, `assert`, `raise` (literal message), compile-time `str` / f-strings | `print()`, file/network I/O, runtime string formatting, `eval` / `exec` |
-| **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, local `[]` / `set()` / `defaultdict` (homogeneous keys), `FrozenHashTable`, `SortedIndex` | Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic `setattr` / reflection |
+| **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, local `[]` / `set()` / `defaultdict` (homogeneous keys), [`FrozenHashTable`](api.md#parakeet.FrozenHashTable), [`SortedIndex`](api.md#parakeet.SortedIndex) | Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic `setattr` / reflection |
 
 ---
 
@@ -74,7 +74,7 @@ binary serves arrays of length `1_000` and `1_000_000` without recompiling):
 | Unsigned integers | `uint8`, `uint16`, `uint32`, `uint64` | Full bitwise ops (`popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap`) |
 | Half precision | `float16`, `bfloat16` | Native 2-byte storage across CPU, CUDA, `cublasLt`, and PyTorch; contractions accumulate in `float32` and round once (`bfloat16` NumPy interop uses optional `ml_dtypes`) |
 | Standard floating point | `float32`, `float64` | Full CPU & CUDA support; Apple Metal supports `float32` (no hardware `float64`) |
-| Complex | `complex64`, `complex128` | Unboxed `(re, im)` float views across CPU, Metal (`complex64`), and CUDA; Wirtinger `par.grad` / `par.jvp` |
+| Complex | `complex64`, `complex128` | Unboxed `(re, im)` float views across CPU, Metal (`complex64`), and CUDA; Wirtinger [`par.grad`](api.md#parakeet.grad) / [`par.jvp`](api.md#parakeet.jvp) |
 
 Unsupported inputs (NumPy `object` arrays, opaque I/O handles, cyclic object
 graphs) raise a `TypeError` immediately at the call boundary.
@@ -90,7 +90,7 @@ away during elaboration rather than allocating copies.
 | Array / index type | Runtime representation | Highlights |
 |---|---|---|
 | `np.ndarray` | `ArrayType(dtype, rank, layout, unit_axes)` | N-D dense arrays; views (slices, `.T`, `newaxis`, broadcasting) compile to zero-copy index arithmetic |
-| `par.RaggedArray` | Flat `values` + 1D CSR `offsets` | Variable-length rows, strings, and sequences; supports `[i]`, `[start:stop]`, `[mask]`, `[indices]`, and `par.grad` |
+| `par.RaggedArray` | Flat `values` + 1D CSR `offsets` | Variable-length rows, strings, and sequences; supports `[i]`, `[start:stop]`, `[mask]`, `[indices]`, and [`par.grad`](api.md#parakeet.grad) |
 | `par.MaskedArray` | `(data, valid)` array pair | Null-propagating arithmetic, Arrow validity bitmaps, guarded `IndexReduce(where=)` |
 | `par.EncodedArray` | Integer `codes` + `domain` + optional `valid` | Dictionary-encoded Arrow arrays & pandas `Categorical` (`col == "label"`, `.static_strings()`) |
 | `par.BitPackedArray` / `PackedRows` | Packed 1-, 2-, or 4-bit word views | `packed_hamming`, `packed_tanimoto`, `rolling_codes`, `reverse_complement_words` |
@@ -109,9 +109,9 @@ away during elaboration rather than allocating copies.
   `[r for r, q in zip(reads, quals) if np.mean(q) >= 25.0]`) lowers to two-pass
   parallel prefix-sum expansion
   ([`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand)), returning a
-  `RaggedArray` when elements are variable-length slices.
+  [`RaggedArray`](api.md#parakeet.RaggedArray) when elements are variable-length slices.
 * **Runtime dict/set comprehensions** (`{k: v for k, v in zip(ks, vs) if v > 0}`)
-  lower to `SortedIndex` / deduplicated sorted arrays (`np.unique`).
+  lower to [`SortedIndex`](api.md#parakeet.SortedIndex) / deduplicated sorted arrays (`np.unique`).
 
 ---
 
@@ -131,7 +131,7 @@ calls inline statically.
 | Fixed string-key `dict` | Flattened to a compile-time record keyed by literal strings (`{**d, k: v}`, comprehensions, `.get()`, `.keys()`, `.values()`, `.items()`, `k in d`) |
 | `tuple` | Flattened positional compile-time bundle (unpacking, indexing, slicing, concatenation) |
 
-User-defined structs work inside `@par.jit` and `par.grad` without decorators,
+User-defined structs work inside `@par.jit` and [`par.grad`](api.md#parakeet.grad) without decorators,
 type annotations, or `__slots__`:
 
 ```python
@@ -153,10 +153,10 @@ class Portfolio:
 
 * Attribute updates (`self.x = v`) functionally rebind the local compile-time
   struct inside `@par.jit` (and differentiate cleanly under `par.grad` /
-  `par.jvp`), leaving the caller's Python object unchanged. Always return
+  [`par.jvp`](api.md#parakeet.jvp)), leaving the caller's Python object unchanged. Always return
   updated structs.
 * Walk arbitrary nested tuples, dicts, dataclasses, and `par.nn.Module` trees
-  with `par.tree_map` and `par.tree_map_arrays`.
+  with [`par.tree_map`](api.md#parakeet.tree_map) and [`par.tree_map_arrays`](api.md#parakeet.tree_map_arrays).
 
 ---
 
@@ -175,7 +175,7 @@ class Portfolio:
     than raising `NameError`.
   * `np.random` uses a counter-based parallel RNG (`par.seed(...)`) whose streams
     differ from NumPy's sequential MT19937/PCG64.
-  * Parallel ops run in unspecified element order; user `par.reduce` runs in
+  * Parallel ops run in unspecified element order; user [`par.reduce`](api.md#parakeet.reduce) runs in
     parallel only when associativity is proven.
 * **Fail-loud semantic hull:** constructs outside the CPU or GPU hull fail at
   compile time with `UnsupportedError`, `TypeInferenceError`, `StaticValueError`,

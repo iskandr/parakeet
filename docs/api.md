@@ -1,7 +1,14 @@
 # API reference
 
-Complete public API exported on the top-level `parakeet` module and its
-submodules.
+Complete public API exported on the top-level `parakeet` module, its runtime
+modules (`parakeet.runtime`, `parakeet.backends.vendor_libs`,
+`parakeet.backends.cuda_overlap`), and its library adapters.
+
+For conceptual guides and runnable examples, see [Operators](operators.md),
+[Autodiff](autodiff.md), [Execution Engine](execution-engine.md),
+[Library adapters](wrappers.md), and the [IR reference](ir-reference.md).
+
+---
 
 ## Compiling & specialization
 
@@ -10,6 +17,8 @@ submodules.
       members: [specialize, specializations, inspect]
 
 ::: parakeet.record
+
+::: parakeet.macro
 
 ::: parakeet.run
 
@@ -59,11 +68,154 @@ submodules.
 
 ---
 
-## Backends, devices & VRAM budgeting
+## Data-parallel operators
+
+See [Operators](operators.md#operator-reference) for usage patterns, tiling
+guarantees, and examples of every core operator.
+
+### Mapping & grids
+
+::: parakeet.map
+
+::: parakeet.imap
+
+::: parakeet.each
+
+::: parakeet.allpairs
+
+::: parakeet.outer_map
+
+::: parakeet.parfor
+
+### Reductions & folds
+
+::: parakeet.reduce
+
+::: parakeet.ireduce
+
+::: parakeet.fold
+
+::: parakeet.topk
+
+::: parakeet.topk_fold
+
+### Scans & wavefronts
+
+::: parakeet.scan
+
+::: parakeet.iscan
+
+::: parakeet.wavefront
+
+::: parakeet.batched_wavefront
+
+::: parakeet.soft_align
+
+### Filtering, expansion & ragged
+
+::: parakeet.filter
+
+::: parakeet.filter_reduce
+
+::: parakeet.ifilter_reduce
+
+::: parakeet.flatmap
+
+::: parakeet.filter_pairs
+
+::: parakeet.grouped_matmul
+
+::: parakeet.ragged_matmul
+
+::: parakeet.ragged_partition
+
+::: parakeet.partition_by_size
+
+::: parakeet.segment_ids
+
+::: parakeet.segmented_map
+
+::: parakeet.segmented_parfor
+
+::: parakeet.segmented_reduce
+
+::: parakeet.segmented_scan
+
+::: parakeet.segmented_softmax
+
+::: parakeet.segmented_logsumexp
+
+::: parakeet.segmented_log_softmax
+
+::: parakeet.nested_segmented_logsumexp
+
+::: parakeet.varlen_flash_attention
+
+::: parakeet.block_sparse_attention
+
+::: parakeet.ipa_attention
+
+::: parakeet.spatial_cutoff_sum
+
+::: parakeet.morton_order
+
+::: parakeet.tanimoto_topk
+
+### Scatter & histograms
+
+::: parakeet.scatter
+
+::: parakeet.iscatter
+
+::: parakeet.scatter_add
+
+::: parakeet.scatter_reduce
+
+::: parakeet.segmented_histogram2d
+
+---
+
+## Execution Engine, backends & VRAM budgeting
+
+See [Execution Engine](execution-engine.md), [Backends & GPUs](backends.md),
+and [Configuration](configuration.md) for runtime scheduling, memory budgets,
+vendor-library matching, and two-stream overlap.
+
+::: parakeet.runtime.ExecutionEngine
+
+::: parakeet.runtime.ExecutionPlan
+
+::: parakeet.runtime.ExecutionMode
+
+::: parakeet.runtime.PressureStep
+
+::: parakeet.runtime.VendorWorkspaceEstimate
+
+::: parakeet.runtime.get_execution_engine
+
+::: parakeet.backends.vendor_libs.VendorLibRegistry
+
+::: parakeet.backends.vendor_libs.VendorDecision
+
+::: parakeet.backends.vendor_libs.VendorCandidate
+
+::: parakeet.backends.vendor_libs.VendorOpKind
+
+::: parakeet.backends.vendor_libs.get_vendor_registry
+
+::: parakeet.backends.cuda_overlap.TwoStreamChunkPipeline
+
+::: parakeet.backends.cuda_overlap.OverlapStats
+
+::: parakeet.backends.cuda_overlap.PinnedHostPool
 
 ::: parakeet.available_backends
 
 ::: parakeet.target_profile
+
+::: parakeet.TargetProfile
+
+::: parakeet.MatrixUnit
 
 ::: parakeet.to_device
 
@@ -89,13 +241,15 @@ submodules.
 
 Algebraic properties and peak memory footprints are inferred per specialization
 on [`Specialization.algebra`](#parakeet.Specialization.algebra) and
-[`Specialization.footprint`](#parakeet.Specialization.footprint). The functions
-below provide thin standalone convenience wrappers (without native compilation
-for `inspect_algebraic_properties`):
+[`Specialization.footprint`](#parakeet.Specialization.footprint). See the
+[IR reference](ir-reference.md) for every `AlgebraicGraph`, `Index*`, and `SSA*`
+node class.
 
 ::: parakeet.inspect_algebraic_properties
 
 ::: parakeet.AlgebraicGraph
+
+::: parakeet.FunctionAlgebraicSummary
 
 ::: parakeet.show_rewrite
 
@@ -103,26 +257,41 @@ for `inspect_algebraic_properties`):
 
 ---
 
-## PyTorch interop
+## Bitwise, sequence & parsing helpers
 
-See [PyTorch & autograd](pytorch.md) for `par.jit(torch.nn.Module)`, zero-copy
-CUDA borrowing (`from_torch` / `to_torch` / `torch_stream`), and supported
-functional operations.
+::: parakeet.popcount
 
-::: parakeet.torch_op
+::: parakeet.clz
 
----
+::: parakeet.ctz
 
-## Data-parallel operators
+::: parakeet.rotl
 
-All top-level operators are documented with signatures and examples in
-[Data-parallel operators](operators.md#operator-reference):
+::: parakeet.rotr
 
-* **Mapping & grids:** [`par.map`](operators.md#map), [`par.imap`](operators.md#imap), [`par.allpairs`](operators.md#allpairs), [`par.outer_map`](operators.md#outer_map), [`par.parfor`](operators.md#parfor)
-* **Reductions & folds:** [`par.reduce`](operators.md#reduce), [`par.ireduce`](operators.md#ireduce), [`par.fold`](operators.md#fold), `par.topk`, `par.topk_fold`
-* **Scans & wavefronts:** [`par.scan`](operators.md#scan), [`par.wavefront`](operators.md#wavefront), [`par.batched_wavefront`](operators.md#batched_wavefront), [`par.soft_align`](operators.md#soft_align)
-* **Filtering, expansion & ragged:** [`par.filter`](operators.md#filter), [`par.filter_reduce`](operators.md#filter_reduce), [`par.flatmap`](operators.md#flatmap), [`par.filter_pairs`](operators.md#filter_pairs), `par.grouped_matmul`, `par.segmented_map`, `par.segmented_reduce`, `par.segmented_scan`, `par.segmented_softmax`, `par.segmented_logsumexp`, `par.segmented_log_softmax`, `par.nested_segmented_logsumexp`, `par.varlen_flash_attention`
-* **Scatter & histograms:** [`par.scatter_add`](operators.md#scatter_add), [`par.scatter_reduce`](operators.md#scatter_reduce), `par.segmented_histogram2d`
+::: parakeet.bswap
+
+::: parakeet.f32_to_bf16
+
+::: parakeet.bf16_to_f32
+
+::: parakeet.packed_hamming
+
+::: parakeet.packed_tanimoto
+
+::: parakeet.reverse_complement_words
+
+::: parakeet.rolling_codes
+
+::: parakeet.rolling_symbol_ids
+
+::: parakeet.split_bytes
+
+::: parakeet.parse_int64
+
+::: parakeet.parse_float32
+
+::: parakeet.parse_float64
 
 ---
 
@@ -140,6 +309,12 @@ All top-level operators are documented with signatures and examples in
 
 ::: parakeet.tree_map_arrays
 
+::: parakeet.tree_leaves
+
+::: parakeet.tree_array_leaves
+
+::: parakeet.fixed_list
+
 ::: parakeet.Alphabet
 
 ::: parakeet.Vocab
@@ -154,12 +329,42 @@ All top-level operators are documented with signatures and examples in
 
 ::: parakeet.SortedIndex
 
+::: parakeet.CompressedMatrix
+
+::: parakeet.AnnotatedMatrix
+
+::: parakeet.AlignmentBatch
+
+::: parakeet.AtomTable
+
+::: parakeet.MolGraph
+
+::: parakeet.Neighbors
+
+::: parakeet.Intervals
+
+::: parakeet.EventStream
+
+::: parakeet.BlockMask
+
+::: parakeet.PackedRows
+
+::: parakeet.SequenceReads
+
+::: parakeet.SequenceAlignment
+
+::: parakeet.SymbolArray
+
+::: parakeet.TokenBatch
+
 ---
 
-## Python library adapters (`arrow`, `pandas`, `scipy`, sparse & atomistic)
+## Library adapters (`arrow`, `pandas`, `scipy`, `torch`, `xarray`, sparse & bio/atomistic)
 
-See [Library adapters](wrappers.md) for full adapter tables and
-version compatibility details.
+See [Library adapters](wrappers.md) and [PyTorch & autograd](pytorch.md) for
+full adapter tables and version compatibility details.
+
+::: parakeet.torch_op
 
 ::: parakeet.arrow
     options:
@@ -169,12 +374,45 @@ version compatibility details.
     options:
       members: [Series, DataFrame, GroupBy, SeriesGroupBy, Rolling, Expanding, EWM, StringAccessor, DatetimeAccessor, merge, merge_asof, cut, qcut, concat, pivot_table, from_pandas, to_pandas, update_inplace]
 
-* **Sparse, genomic & atomistic adapters:** `par.from_scipy`, `par.from_anndata`,
-  `par.normalize_rows`, `par.from_pysam`, `par.from_alignment_arrow`,
-  `par.from_packed_columns`, `par.from_awkward`, `par.from_atoms`,
-  `par.from_molecules`, `par.from_graph`, `par.from_fingerprint`,
-  `par.from_biotite_sequence`, `par.from_sequence_alignment`,
-  `par.read_sequences`, `par.TokenBatch`.
+::: parakeet.scipy
+    options:
+      members: [erf, erfc, gamma, gammaln, expit, logit, ndtr, xlogy, logsumexp, softmax, cholesky, det, eigh, eigvalsh, inv, lstsq, norm, pinv, qr, solve, svd, cdist, pdist, lfilter]
+
+::: parakeet.xarray
+    options:
+      members: [DataArray, Dataset, from_xarray]
+
+### Sparse, alignment, sequence & atomistic adapters
+
+::: parakeet.from_scipy
+
+::: parakeet.from_anndata
+
+::: parakeet.normalize_rows
+
+::: parakeet.from_pysam
+
+::: parakeet.from_alignment_arrow
+
+::: parakeet.from_packed_columns
+
+::: parakeet.from_awkward
+
+::: parakeet.from_atoms
+
+::: parakeet.from_molecules
+
+::: parakeet.from_graph
+
+::: parakeet.from_fingerprint
+
+::: parakeet.from_biotite_sequence
+
+::: parakeet.from_sequence_alignment
+
+::: parakeet.from_sequence_rows
+
+::: parakeet.read_sequences
 
 ---
 

@@ -8,7 +8,7 @@ so you can compare how each idiom compiles through the same algebraic pipeline:
 | `*_numpy` | NumPy broadcasting and array expressions |
 | `*_comp` | Python comprehensions |
 | `*_loop` | Explicit Python `for` loops |
-| `*_par` | Explicit Parakeet operators (`par.map`, `par.allpairs`, `par.fold`, `par.imap`, `par.ireduce`, `par.scatter_add`, `par.scan`) |
+| `*_par` | Explicit Parakeet operators ([`par.map`](api.md#parakeet.map), [`par.allpairs`](api.md#parakeet.allpairs), [`par.fold`](api.md#parakeet.fold), [`par.imap`](api.md#parakeet.imap), [`par.ireduce`](api.md#parakeet.ireduce), [`par.scatter_add`](api.md#parakeet.scatter_add), [`par.scan`](api.md#parakeet.scan)) |
 | `*_helpers` | Wrapped `par.nn` helpers |
 
 All snippets are included verbatim from
@@ -173,7 +173,7 @@ and lower to `O(N)` fused multi-channel [`IndexScatter`](primitives.md#scatter):
 
 Tropical matrix multiplication replaces `(*, +)` with `(+, min)`:
 `C[i, j] = min_r (A[i, r] + B[r, j])`. Writing the index space with
-`par.imap` + `par.ireduce(..., combine=np.minimum)` avoids an `m × n × k`
+[`par.imap`](api.md#parakeet.imap) + `par.ireduce(..., combine=np.minimum)` avoids an `m × n × k`
 broadcast tensor and triggers cache/register tiling and GVE contraction
 planning:
 
@@ -258,7 +258,7 @@ The `_numpy` and `_helpers` forms automatically compose
 matrices), [affine tile-interval mask pruning](algebra.md#affine-tile-interval-mask-pruning)
 (upper triangle never loaded), and
 [algebraic rematerialization](algebra.md#algebraic-rematerialization) under
-`par.grad`, `par.jvp`, and `par.hvp`:
+[`par.grad`](api.md#parakeet.grad), [`par.jvp`](api.md#parakeet.jvp), and [`par.hvp`](api.md#parakeet.hvp):
 
 === "NumPy (`_numpy`)"
 
@@ -294,7 +294,7 @@ matrices), [affine tile-interval mask pruning](algebra.md#affine-tile-interval-m
 
 Tiles `h @ w` and `logsumexp` over vocabulary `V` without allocating an
 `M × V` logit matrix (forward and backward), including CPU BLAS-tiled
-`monoid_lse` and `par.map` row forms:
+`monoid_lse` and [`par.map`](api.md#parakeet.map) row forms:
 
 === "NumPy (`_numpy`)"
 
@@ -358,9 +358,9 @@ tile so all `G` query heads share one SRAM load of `k` and `v`:
 
 | Example | What it demonstrates | Source / Walkthrough |
 |---|---|---|
-| **nanoGPT (`par.nn`, functional & PyTorch)** | Char-level transformer with `CallSub` repeated-block outlining, FlashAttention, and fused Adam | [Walkthrough](gallery/nanogpt.md) · [`examples/nanogpt.py`](https://github.com/iskandr/parakeet/blob/master/examples/nanogpt.py) · [`examples/nanogpt_functional.py`](https://github.com/iskandr/parakeet/blob/master/examples/nanogpt_functional.py) |
+| **nanoGPT (`par.nn`, functional & PyTorch)** | Char-level transformer with [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) repeated-block outlining, FlashAttention, and fused Adam | [Walkthrough](gallery/nanogpt.md) · [`examples/nanogpt.py`](https://github.com/iskandr/parakeet/blob/master/examples/nanogpt.py) · [`examples/nanogpt_functional.py`](https://github.com/iskandr/parakeet/blob/master/examples/nanogpt_functional.py) |
 | **Bioinformatics & structural biology** | FASTQ k-mers, 6-channel BAM pileup, 2048-bit Tanimoto, Kabsch RMSD, Gotoh, Myers, SSHash RNA, Isovar | [Bioinformatics](bioinformatics.md) · [`examples/bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py) |
 | **Complex radix-2 FFT** | Unboxed `complex64` Cooley–Tukey FFT and Wirtinger spectral-filter AD | [`examples/fft.py`](https://github.com/iskandr/parakeet/blob/master/examples/fft.py) |
-| **FASTA & CSV byte parsing** | Zero-`PyObject` byte parsing with `par.split_bytes`, `par.Alphabet.mask`, and `par.parse_float32` | [`examples/fasta_io.py`](https://github.com/iskandr/parakeet/blob/master/examples/fasta_io.py) |
-| **Adaptive CudaTree GBDT** | Level-wise BFS histograms + histogram subtraction + thread-per-subtree DFS via `par.fixed_list` | [`examples/cudatree_gbdt.py`](https://github.com/iskandr/parakeet/blob/master/examples/cudatree_gbdt.py) |
+| **FASTA & CSV byte parsing** | Zero-`PyObject` byte parsing with [`par.split_bytes`](api.md#parakeet.split_bytes), `par.Alphabet.mask`, and [`par.parse_float32`](api.md#parakeet.parse_float32) | [`examples/fasta_io.py`](https://github.com/iskandr/parakeet/blob/master/examples/fasta_io.py) |
+| **Adaptive CudaTree GBDT** | Level-wise BFS histograms + histogram subtraction + thread-per-subtree DFS via [`par.fixed_list`](api.md#parakeet.fixed_list) | [`examples/cudatree_gbdt.py`](https://github.com/iskandr/parakeet/blob/master/examples/cudatree_gbdt.py) |
 | **Diverse algorithms** | Sparse CSR PageRank, 2D bilateral filter, Sinkhorn OT, logistic regression, DTW, HMM Viterbi, RK4 Lorenz | [Benchmarks](release-benchmarks.md#diverse-algorithms-24-core-epyc-and-nvidia-a100) · [`examples/diverse_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py) |

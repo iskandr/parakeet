@@ -53,7 +53,7 @@ opt.step()
 | Containers | `nn.Sequential`, `nn.ModuleList`, `nn.ModuleDict`, `nn.ParameterList`, `nn.ParameterDict`, custom `nn.Module` subclasses |
 | Tied weights | If the same `nn.Parameter` appears multiple times (e.g. token embedding and LM head), autograd accumulates all adjoints into the original parameter |
 | Arguments & kwargs | Positional and keyword `torch.Tensor` inputs plus static non-tensor values (`None`, `bool`, `int`, `float`, `str`, or tuples of static values) |
-| Repeated blocks | Stacked homogeneous blocks outline into shared `CallSub` sub-functions so IR size and compile time scale $O(1)$ in depth `L` |
+| Repeated blocks | Stacked homogeneous blocks outline into shared [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) sub-functions so IR size and compile time scale $O(1)$ in depth `L` |
 | Debug fallback | Pass `_backend="python"` to run eager PyTorch |
 
 ### Unsupported constructs
@@ -76,7 +76,7 @@ the host:
 * **`parakeet.torch.from_torch(tensor)`:** borrows dense CPU tensors via NumPy
   and borrows dense CUDA tensors directly via **`tensor.data_ptr()`**
   (`TorchCudaBuffer.borrow_ptr`), keeping the PyTorch tensor alive as owner.
-* **`parakeet.torch.to_torch(value)`:** exports CUDA `DeviceArray`s back to
+* **`parakeet.torch.to_torch(value)`:** exports CUDA [`DeviceArray`](api.md#parakeet.DeviceArray)s back to
   PyTorch zero-copy via DLPack (`torch.utils.dlpack.from_dlpack`, including
   `bfloat16` bit-views) and CPU arrays via `torch.from_numpy`.
 * **`parakeet.torch.torch_stream()`:** wraps `torch.cuda.current_stream()` in a

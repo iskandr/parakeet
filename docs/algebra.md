@@ -29,7 +29,7 @@ VRAM streaming (`memory_budget.py`), and algebraic rewrites (see the
 | [`RecurrenceExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.RecurrenceExpr) | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) / [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) / [`SSARecur`](ir-reference.md#parakeet.ssa.ir.SSARecur) | Causal dependence over any acyclic offset cone (unifying 1D scans, order-k IIR, and N-D wavefronts) |
 | [`ExpandExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.ExpandExpr) | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / [`SSAExpand`](ir-reference.md#parakeet.ssa.ir.SSAExpand) | `1-to-K` ragged domain expansion (`is_filter=True` is the `0/1` boolean compaction case) |
 | [`ScatterExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.ScatterExpr) | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) / [`SSAScatter`](ir-reference.md#parakeet.ssa.ir.SSAScatter) | Indexed / grouped accumulation into destination buckets with associative ops (or ordered `assign`) |
-| [`CondExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.CondExpr) / [`LoopExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.LoopExpr) / [`OpaqueOp`](ir-reference.md#parakeet.transforms.algebraic_graph.OpaqueOp) | `If` / `ForRange` / `While` / opaque calls | Structured control flow and explicit semantic boundaries |
+| [`CondExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.CondExpr) / [`LoopExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.LoopExpr) / [`OpaqueOp`](ir-reference.md#parakeet.transforms.algebraic_graph.OpaqueOp) | `If` / [`ForRange`](ir-reference.md#parakeet.syntax.ir.ForRange) / `While` / opaque calls | Structured control flow and explicit semantic boundaries |
 
 ### Cross-statement & cross-output relations ([`AlgebraicRelation`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicRelation))
 
@@ -67,7 +67,7 @@ alongside types, ranks, symbolic shapes, and memory layouts.
 
 `parakeet/transforms/algebraic_properties.py` analyzes arbitrary scalar and
 structured combiners — including user lambdas, `@dataclass` states, and
-`MaskedArray` combiners — and certifies:
+[`MaskedArray`](api.md#parakeet.arrow.MaskedArray) combiners — and certifies:
 
 * **Associativity, commutativity & identity synthesis**
   ([`CoupledGroupLaw`](ir-reference.md#parakeet.transforms.algebraic_properties.CoupledGroupLaw)),
@@ -89,9 +89,9 @@ structured combiners — including user lambdas, `@dataclass` states, and
 * **Stratified value summaries:** `PrimarySummary` (with `(pointwise_axes,
   core_axes)` partitioning), `StaticSummary`, `TupleSummary`, and
   `RecordSummary` (full container transparency for dataclasses, `MaskedArray`,
-  `RaggedArray`, and `DataFrame` records).
+  [`RaggedArray`](api.md#parakeet.RaggedArray), and `DataFrame` records).
 
-Inspect inferred laws and the `AlgebraicGraph` directly on any compiled
+Inspect inferred laws and the [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) directly on any compiled
 [`Specialization`](api.md#parakeet.Specialization) via `spec.algebra` (lazily
 computed and cached):
 
@@ -124,8 +124,8 @@ summary = par.inspect_algebraic_properties(
 )
 ```
 
-Proven laws directly unlock parallel execution for custom `par.reduce` /
-`par.fold` / `par.scan` combiners, log-space GVE, and automatic
+Proven laws directly unlock parallel execution for custom [`par.reduce`](api.md#parakeet.reduce) /
+[`par.fold`](api.md#parakeet.fold) / [`par.scan`](api.md#parakeet.scan) combiners, log-space GVE, and automatic
 `vram_budget_bytes` chunked streaming.
 
 ---
@@ -162,13 +162,13 @@ tile so all `G` query heads share one SRAM load of `K` and `V`.
 
 ## 4. Cross-statement algebraic graph rewrites
 
-Powered by `AlgebraicGraph`, `algebraic_rewrites.py` applies algebraic
+Powered by [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph), `algebraic_rewrites.py` applies algebraic
 identities across top-level statements and helper boundaries before fusion and
 tiling:
 
 | Rewrite | Transformation | Complexity / Memory Win |
 |---|---|---|
-| **General contraction & homomorphism pushdown** | Lifts single-use producer-consumer `IndexReduce` chains (arbitrary rank, arbitrary tensor count, any symbolically proven semiring or homomorphism — e.g. `(A @ B).sum(0)`, `min_plus(X, Y).min(1)`, `(-min_plus(X, Y)).max(1)`, 3-tensor mixed-rank custom `logaddexp`) into `index_network` GVE | Eliminates $O(MN)$ / $O(IJM)$ intermediates and chooses optimal multi-tensor elimination trees |
+| **General contraction & homomorphism pushdown** | Lifts single-use producer-consumer [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) chains (arbitrary rank, arbitrary tensor count, any symbolically proven semiring or homomorphism — e.g. `(A @ B).sum(0)`, `min_plus(X, Y).min(1)`, `(-min_plus(X, Y)).max(1)`, 3-tensor mixed-rank custom `logaddexp`) into `index_network` GVE | Eliminates $O(MN)$ / $O(IJM)$ intermediates and chooses optimal multi-tensor elimination trees |
 | **Contraction-scan pushdown** | `Y = A @ B; np.cumsum(Y, axis=0)` → `np.cumsum(A, 0) @ B` (and `axis=1`) | Eliminates extra $M \times N$ scan pass and buffer |
 | **Single-pass dual-marginal fusion** | `a = f(i, j).sum(0); b = f(i, j).sum(1)` | One cache-friendly row-major strip pass evaluating `f(i, j)` once |
 | **Terminal scan elimination** | `s = scan(⊕, x); s[-1]` → `reduce(⊕, x)` | Drops $O(N)$ scan buffer; 2-pass scan → 1-pass reduction |
@@ -200,7 +200,7 @@ and merge tile summaries without materializing `O(N²)` intermediates:
 | Workload | State `S` | Associative combine `⊕` | Commutative? |
 |---|---|---|---|
 | Softmax attention / RBF / CCE | `(m, l, o)` | Rescaled merge: `m = max(m₁, m₂)`, rescale `l, o` by `exp(mᵢ − m)` | Yes |
-| Exact 1-NN / `par.fold` | `(best, idx)` | Keep left on `≤` tie (or first NaN) | **No** (left-to-right chunks) |
+| Exact 1-NN / [`par.fold`](api.md#parakeet.fold) | `(best, idx)` | Keep left on `≤` tie (or first NaN) | **No** (left-to-right chunks) |
 | Affine recurrence (`s = a·s + b`) | `(a, b)` | `(a₂·a₁, a₂·b₁ + b₂)` | **No** (left-to-right chunks) |
 
 ### Rescaled-monoid tiling (FlashAttention, CCE & RBF) {#rescaled-monoid-tiling}
@@ -223,7 +223,7 @@ Triggered automatically by `monoidal tiling` on:
   zero `T × T` allocation (including `split_k` decode across threadblocks).
 * **Cut Cross-Entropy (`monoid_lse`):** tiles `H @ W` and `logsumexp` over
   vocabulary `V` with zero `M × V` logit buffer on GPU and CPU (including
-  BLAS-tiled chunked SGEMM/DGEMM on CPU and direct `par.map` row forms).
+  BLAS-tiled chunked SGEMM/DGEMM on CPU and direct [`par.map`](api.md#parakeet.map) row forms).
 * **Gaussian / RBF regression (`score_op="sqdist"`):** fuses `-γ · ‖xᵢ − yⱼ‖²`
   into the same streaming kernel.
 
@@ -234,7 +234,7 @@ Triggered automatically by `monoidal tiling` on:
 * **Exact 1-NN (`pairwise fold tiling`):** blocks `(query_strip, ref_tile)`
   score tiles in L1/SRAM and merges `(min_dist, idx)` strictly left-to-right,
   eliminating `O(Q · R)` matrices while keeping NumPy's exact first-index rule.
-* **Keyed histogram fusion (`IndexScatter`):** merges sibling scatters sharing
+* **Keyed histogram fusion ([`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter)):** merges sibling scatters sharing
   `idx` into one thread-privatized CPU pass or atomic CUDA kernel.
 
 <figure markdown="span">
@@ -252,7 +252,7 @@ Plain `for t in range(T):` affine recurrences (`s = a[t] * s + b[t]`) and
 bilinear matrix-state loops (`S = a[t] * S + k[t][:, None] * v[t][None, :]`)
 have `O(T)` serial depth. Because affine maps compose associatively,
 `chunkwise scan` splits time into `C = 64` chunks and emits division-free
-parallel intra-chunk GEMMs + a `64×` shorter inter-chunk `IndexScan` + parallel
+parallel intra-chunk GEMMs + a `64×` shorter inter-chunk [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) + parallel
 readout:
 
 <figure markdown="span">
@@ -272,10 +272,10 @@ Rather than saving `O(T²)` attention scores or `O(M · V)` logits on the
 backward tape, `algebraic_vjp.py` saves compact `O(T · D)` / `O(M · D)`
 sufficient statistics (`(Q, K, V, O, lse)` for `flash_monoid_bwd`,
 `(H, W, targets, lse)` for `cce_bwd`) and recomputes score tiles on-chip during
-backprop (composing cleanly with forward-over-reverse `par.hvp`). In the
+backprop (composing cleanly with forward-over-reverse [`par.hvp`](api.md#parakeet.hvp)). In the
 in-progress Wave 6C SSA autodiff architecture (`#133` / `#253`), this
-generalizes to a single rematerialization policy over pure `SSAMap` producers
-paired with unified forward+backward `IndexTile` scheduling:
+generalizes to a single rematerialization policy over pure [`SSAMap`](ir-reference.md#parakeet.ssa.ir.SSAMap) producers
+paired with unified forward+backward [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling:
 
 <figure markdown="span">
   ![Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip](assets/diag-rematerialization.svg)
@@ -309,11 +309,11 @@ sliding-window attention drops automatically from $O(N^2)$ to $O(N \cdot W)$.
   `config.tensor_cores = True` uses TF32 on CUDA `sm_80+`.
 * **Exact order where required:** `argmin`/`argmax` always preserve exact
   left-to-right tie and NaN order, and unproven user reducers run sequentially.
-  Note that `par.fold` with a proven associative combiner can regroup across
+  Note that [`par.fold`](api.md#parakeet.fold) with a proven associative combiner can regroup across
   threads under `backend="multicore"`; pass `backend="c"` (serial C execution)
   when strict left-to-right floating-point evaluation order is required on
   ill-conditioned sums.
-* **Pure parallel bodies:** functions passed to `par.map`/`reduce`/`fold`/`scan`
+* **Pure parallel bodies:** functions passed to [`par.map`](api.md#parakeet.map)/`reduce`/`fold`/`scan`
   must not mutate shared external arrays.
 
 ---

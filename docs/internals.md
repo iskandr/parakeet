@@ -11,9 +11,9 @@ late vendor-library matching.
 | **1** | **Call-Time Specialization** | Classifies dtypes, ranks, `LayoutKey`, scalar/struct schemas, and power-of-2 alignment buckets (`DimInfo`) |
 | **2** | **Front-End Elaboration & Autodiff** | Staged interpreter lowers Python / NumPy / `par.*` syntax directly into coordinate-driven `Index*` operators (and `grad`/`jvp`/`hvp` adjoints); dissolves Python structs |
 | **3** | **Repeated-Block Outlining** | Fingerprints homogeneous layers and outlines each equivalence class into [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) ($O(1)$ compile time in depth `L`) |
-| **4** | **Algebraic Normalization & Fusion** | Shared `AnalysisContext`, opt-in 5-op SSA bridge (`parakeet/ssa/`), `AlgebraicGraph` rewrites, GVE, contraction reassociation, and producer-consumer / sibling fusion |
-| **5** | **Tiling, Out-of-Core Chunking & Bufferization** | On-chip cache/SRAM tiling (`IndexTile`, `MonoidalTilePlan`, `SharedTilePlan`, `WavefrontBlocking`), live-VRAM out-of-core chunking (`memory_budget="auto"` via `cuMemGetInfo`), and alias-safe bufferization / arena planning |
-| **6** | **Target Scheduling & Lowering** | Attaches `OpSchedule` (CPU threads/SIMD, GPU grid/block/warp/Tensor-Core geometry), lowers to `ParLoop` / `ForRange`, verifies `verify_target_hull`, and plans CUDA Graph DAGs |
+| **4** | **Algebraic Normalization & Fusion** | Shared `AnalysisContext`, opt-in 5-op SSA bridge (`parakeet/ssa/`), [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) rewrites, GVE, contraction reassociation, and producer-consumer / sibling fusion |
+| **5** | **Tiling, Out-of-Core Chunking & Bufferization** | On-chip cache/SRAM tiling ([`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile), [`MonoidalTilePlan`](ir-reference.md#parakeet.syntax.ir.MonoidalTilePlan), [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan), `WavefrontBlocking`), live-VRAM out-of-core chunking (`memory_budget="auto"` via `cuMemGetInfo`), and alias-safe bufferization / arena planning |
+| **6** | **Target Scheduling & Lowering** | Attaches [`OpSchedule`](ir-reference.md#parakeet.syntax.ir.OpSchedule) (CPU threads/SIMD, GPU grid/block/warp/Tensor-Core geometry), lowers to [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) / [`ForRange`](ir-reference.md#parakeet.syntax.ir.ForRange), verifies `verify_target_hull`, and plans CUDA Graph DAGs |
 | **7** | **Code Generation & Late Vendor-Library Matching** | Emits C99, Apple Metal (MSL), CUDA C++ / Direct PTX (`mma.sync`, `cp.async`), and late-matches eligible dense contractions to `cblas_?gemm` / `cublasLt` when compiled fusion does not win |
 
 <figure markdown="span">
@@ -53,7 +53,7 @@ Python AST with compile-time values directly into coordinate-driven `Index*` IR:
   [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand),
   [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter),
   [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront)). In
-  particular, `par.ireduce`, `np.sum`, and lifted reduction loops all converge
+  particular, [`par.ireduce`](api.md#parakeet.ireduce), `np.sum`, and lifted reduction loops all converge
   to [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce) parameterized
   by [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) and
   [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry).
@@ -67,8 +67,8 @@ Python AST with compile-time values directly into coordinate-driven `Index*` IR:
   multi-use or aliased delayed arrays (batched to minimize restart count), and
   on-demand value specialization (`axis=`, `keepdims=`, size-1 axes).
 * **Elaboration-time autodiff (`autodiff.py`, `jvp.py`, `algebraic_vjp.py`, `wavefront_ad.py`):**
-  On `master`, forward-mode (`par.jvp`), reverse-mode (`par.grad`, `par.vjp`),
-  and higher-order (`par.hvp`, including specialized zero-$O(T^2)$ attention
+  On `master`, forward-mode ([`par.jvp`](api.md#parakeet.jvp)), reverse-mode ([`par.grad`](api.md#parakeet.grad), [`par.vjp`](api.md#parakeet.vjp)),
+  and higher-order ([`par.hvp`](api.md#parakeet.hvp), including specialized zero-$O(T^2)$ attention
   HVP) differentiate during elaboration and emit adjoints as ordinary `Index*`
   operators — applying [algebraic rematerialization](algebra.md#algebraic-rematerialization)
   before middle-end passes run.
@@ -117,7 +117,7 @@ alias-safe bufferizer (`bufferize_ssa_to_ir`).
     ```
 
     This target order removes duplicated forward/backward workload matchers by
-    differentiating on value-level SSA **before** unified `IndexTile` scheduling
+    differentiating on value-level SSA **before** unified [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling
     and deferring bufferization until after tiling.
 
 ## 5. Middle-end passes (`Index*` IR) {#3-middle-end-passes}
@@ -126,7 +126,7 @@ alias-safe bufferizer (`bufferize_ssa_to_ir`).
 `IRFeatures` scan (skipping passes whose required IR nodes are absent). Inspect
 the live pass order via `parakeet.transforms.pipeline.names()` and disable
 individual passes via `config.skip_transforms`. When `config.verify` is enabled,
-`par.verify` checks types, scoping, and buffer ownership after every pass.
+[`par.verify`](api.md#parakeet.verify) checks types, scoping, and buffer ownership after every pass.
 
 | Phase | Pass | Module | Responsibility |
 |---|---|---|---|
@@ -150,7 +150,7 @@ individual passes via `config.skip_transforms`. When `config.verify` is enabled,
 | | `reduction interchange` | `tiling.py` | Hoist strided associative inner reductions outside L1 strips on CPU |
 | | `shared-factor tiling` | `shared_factors.py` | Combine sibling reductions sharing an input factor over a virtual output axis |
 | | `tiling` | `tiling.py` | Emit [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) cache/register tiles on CPU, shared-memory / matrix-unit tiles on CUDA & Metal, and single-pass CUDA atomic reductions |
-| | `schedule` | `schedule.py` | Attach target-specific `OpSchedule` metadata cleanly decoupled from operator semantics |
+| | `schedule` | `schedule.py` | Attach target-specific [`OpSchedule`](ir-reference.md#parakeet.syntax.ir.OpSchedule) metadata cleanly decoupled from operator semantics |
 
 ## 6. Tiling, out-of-core chunking & bufferization {#tiling-chunking-bufferization}
 
@@ -162,12 +162,12 @@ Space-time decomposition and memory planning happen across three coordinated lev
   rescaled-monoid reductions (FlashAttention, Cut Cross-Entropy, RBF), scans,
   and stencils stay resident in cache or GPU shared memory without materializing
   $O(N^2)$ intermediates.
-* **Out-of-core chunking / streaming (`memory_budget.py` & `ExecutionEngine`):**
+* **Out-of-core chunking / streaming (`memory_budget.py` & [`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine)):**
   estimates peak live input + intermediate bytes via sweep-line liveness
-  (`par.estimate_memory_footprint`). With `config.memory_budget = "auto"`
+  ([`par.estimate_memory_footprint`](api.md#parakeet.estimate_memory_footprint)). With `config.memory_budget = "auto"`
   (default on CUDA), the [Execution Engine](execution-engine.md) queries live
   free VRAM (`cuMemGetInfo`), chooses between `direct`, `chunked_1stream`, and
-  `chunked_2stream`, accounts for `VendorLibRegistry` workspaces, and walks the
+  `chunked_2stream`, accounts for [`VendorLibRegistry`](api.md#parakeet.backends.vendor_libs.VendorLibRegistry) workspaces, and walks the
   VRAM pressure degradation ladder when free memory tightens.
 * **Bufferization & storage planning:** maps tensor values to concrete scoped
   buffers (`Alloc` / `Load` / `Store` / `Release`) with liveness-based arena
@@ -176,8 +176,8 @@ Space-time decomposition and memory planning happen across three coordinated lev
 
 ## 7. Lowered IR, target scheduling & target-hull verification {#lowered-ir}
 
-Lowering (`lowering.py`) turns all operator statements into scalar `ForRange`
-loops and one parallel loop construct, `ParLoop`, followed by
+Lowering (`lowering.py`) turns all operator statements into scalar [`ForRange`](ir-reference.md#parakeet.syntax.ir.ForRange)
+loops and one parallel loop construct, [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop), followed by
 `verify_target_hull` (`verify.py`) to reject GPU-incompatible loops before
 codegen. Memory management is statically scoped (buffers free on scope exit;
 refcounting applies only to escaping results).
@@ -197,7 +197,7 @@ Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb
 * **Shared C-family scalar core (`backends/cfamily.py`):** CPU, Metal, and CUDA
   share identical scalar math helpers (NumPy floor div/mod, NaN-propagating
   min/max, counter-based RNG).
-* **Host C / OpenMP (`backends/c.py`):** outlines each `ParLoop` into a
+* **Host C / OpenMP (`backends/c.py`):** outlines each [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) into a
   context-struct worker (deduplicating alpha-identical bodies) dispatched via
   function pointer (persistent thread pool, OpenMP, GCD, or sequential).
 * **Metal & CUDA / Direct PTX (`metal.py`, `cuda.py`, `ptx.py`, `cublas_lt.c`, `cuda_rt.py`):**
@@ -217,7 +217,7 @@ Trace every pass that modifies a function with `fn.trace_passes(*args, _trace=cb
 ---
 
 **Next:** [Five-op SSA IR & tiling](primitives.md) catalogs the opt-in 5-op
-value-level SSA core, bufferized `Index*` primitives, `IndexTile`, and
-`CallSub`; [Execution Engine](execution-engine.md) documents runtime dispatch,
-VRAM budgeting, `VendorLibRegistry` workspace accounting, and the streaming I/O
+value-level SSA core, bufferized `Index*` primitives, [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile), and
+[`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub); [Execution Engine](execution-engine.md) documents runtime dispatch,
+VRAM budgeting, [`VendorLibRegistry`](api.md#parakeet.backends.vendor_libs.VendorLibRegistry) workspace accounting, and the streaming I/O
 boundary.

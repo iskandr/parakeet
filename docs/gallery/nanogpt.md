@@ -15,7 +15,7 @@ of the exact same PyTorch model:
    plain dicts and tuples of NumPy arrays with every layer written inline in raw
    NumPy.
 3. **Native PyTorch module (`par.jit(torch_model)`)**:
-   pass an unmodified `torch.nn.Module` GPT directly to `par.jit` (see
+   pass an unmodified `torch.nn.Module` GPT directly to [`par.jit`](../api.md#parakeet.jit) (see
    [PyTorch & autograd](../pytorch.md) and
    [`benchmarks/nanogpt_bench.py`](https://github.com/iskandr/parakeet/blob/master/benchmarks/nanogpt_bench.py)).
 
@@ -33,7 +33,7 @@ python -m examples.nanogpt_functional
 Two architectural features keep deep nanoGPT models fast to compile and fast to
 run:
 
-* **Homogeneous repeated-block outlining (`CallSub`):** an `L`-layer
+* **Homogeneous repeated-block outlining ([`CallSub`](../ir-reference.md#parakeet.syntax.ir.CallSub)):** an `L`-layer
   Transformer elaborates to `L` structurally identical forward blocks and `L`
   identical reverse-mode VJP blocks. Parakeet's `outline_repeated_blocks` pass
   automatically outlines each equivalence class into a single shared `CallSub`
@@ -79,7 +79,7 @@ into `int64` token IDs:
 ### Fusing forward, backward, and Adam on GPU
 
 Wrap `par.value_and_grad(loss)` and `par.optim.adam_step` in one `@par.jit`
-function and keep `(model, m, v)` resident with `par.to_device`:
+function and keep `(model, m, v)` resident with [`par.to_device`](../api.md#parakeet.to_device):
 
 ```python
 m, v = par.optim.adam_init(model)
