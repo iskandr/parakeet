@@ -64,7 +64,51 @@ def _is_int(t) -> bool:
   return isinstance(t, ScalarType) and t.kind in "iu"
 
 
-def verify(fn: Function, phase: str = "") -> Function:
+class _ScopedSet:
+  """Mutable visibility set with O(|added|) scoped rollback (avoids O(N^2) set copies)."""
+
+  __slots__ = ("_items", "_trail")
+
+  def __init__(self, initial: set[int]) -> None:
+    self._items: set[int] = set(initial)
+    self._trail: list[int] = []
+
+  def __contains__(self, uid: int) -> bool:
+    return uid in self._items
+
+  def add(self, uid: int) -> None:
+    if uid not in self._items:
+      self._items.add(uid)
+      self._trail.append(uid)
+
+  def update(self, uids) -> None:
+    items = self._items
+    trail = self._trail
+    for uid in uids:
+      if uid not in items:
+        items.add(uid)
+        trail.append(uid)
+
+  def mark(self) -> int:
+    return len(self._trail)
+
+  def pop_to(self, m: int) -> None:
+    items = self._items
+    trail = self._trail
+    while len(trail) > m:
+      items.discard(trail.pop())
+
+  def pop_returning(self, m: int) -> list[int]:
+    items = self._items
+    trail = self._trail
+    popped = trail[m:]
+    del trail[m:]
+    for uid in popped:
+      items.discard(uid)
+    return popped
+
+
+def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Function:
   """Verify structural, scoping, typing, and ownership invariants of ``fn``.
 
   Returns ``fn`` so it can be used inline; raises :class:`InternalError` on any
@@ -89,21 +133,23 @@ def verify(fn: Function, phase: str = "") -> Function:
         allocated_bufs.add(p.uid)
 
   for s in ir.walk_stmts(fn.body):
-    if isinstance(s, Alloc):
-      allocated_bufs.add(s.var.uid)
-    elif isinstance(s, IndexFilter):
-      allocated_bufs.add(s.out.uid)
-    elif isinstance(s, IndexExpand):
-      allocated_bufs.add(s.offsets.uid)
-      for buf, _ in s.values:
+    st = type(s)
+    if st is Alloc:
+      allocated_bufs.add(s.var.uid)  # type: ignore[union-attr]
+    elif st is Assign:
+      if isinstance(s.var.type, BufType):  # type: ignore[union-attr]
+        allocated_bufs.add(s.var.uid)  # type: ignore[union-attr]
+    elif st is IndexFilter:
+      allocated_bufs.add(s.out.uid)  # type: ignore[union-attr]
+    elif st is IndexExpand:
+      allocated_bufs.add(s.offsets.uid)  # type: ignore[union-attr]
+      for buf, _ in s.values:  # type: ignore[union-attr]
         allocated_bufs.add(buf.uid)
-    elif isinstance(s, IndexTile):
-      for st in s.stages:
-        allocated_bufs.add(st.buf.uid)
-    elif isinstance(s, Assign) and isinstance(s.var.type, BufType):
-      allocated_bufs.add(s.var.uid)
-    elif isinstance(s, ir.CallSub):
-      for v in s.outs:
+    elif st is IndexTile:
+      for stage in s.stages:  # type: ignore[union-attr]
+        allocated_bufs.add(stage.buf.uid)
+    elif st is ir.CallSub:
+      for v in s.outs:  # type: ignore[union-attr]
         if isinstance(v.type, BufType):
           allocated_bufs.add(v.uid)
 
@@ -115,19 +161,34 @@ def verify(fn: Function, phase: str = "") -> Function:
       if v.uid not in allocated_bufs:
         _fail(fn, phase, f"scope owns buffer {v.name} that is never allocated in {fn.name}")
 
-  def check_expr(e: Expr, visible: set[int], context: str) -> None:
-    """Verify every variable read in ``e`` is visible and every ``Load`` uses a valid buffer and int index."""
-    for node in ir.walk_expr(e):
-      if isinstance(node, Var):
-        if node.uid not in visible:
-          _fail(fn, phase, f"variable {node.name} used in {context} is not in scope")
-      elif isinstance(node, Load):
-        if not isinstance(node.buf.type, BufType):
-          _fail(fn, phase, f"Load from non-buffer {node.buf.name}: {node.buf.type}")
-        if not _is_int(node.index.type):
-          _fail(fn, phase, f"Load index on {node.buf.name} has non-integer type {node.index.type}")
+  const_t = ir.Const
+  var_t = Var
+  load_t = Load
 
-  def check_block(block: list[ir.Stmt], visible: set[int]) -> None:
+  def check_expr(e: Expr, visible: _ScopedSet, context: str) -> None:
+    """Verify every variable read in ``e`` is visible and every ``Load`` uses a valid buffer and int index."""
+    et = type(e)
+    if et is const_t:
+      return
+    vis_items = visible._items
+    if et is var_t:
+      if e.uid not in vis_items:  # type: ignore[union-attr]
+        _fail(fn, phase, f"variable {e.name} used in {context} is not in scope")  # type: ignore[union-attr]
+      return
+    for node in ir.walk_expr(e):
+      nt = type(node)
+      if nt is const_t:
+        continue
+      if nt is var_t:
+        if node.uid not in vis_items:  # type: ignore[union-attr]
+          _fail(fn, phase, f"variable {node.name} used in {context} is not in scope")  # type: ignore[union-attr]
+      elif nt is load_t:
+        if not isinstance(node.buf.type, BufType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Load from non-buffer {node.buf.name}: {node.buf.type}")  # type: ignore[union-attr]
+        if not _is_int(node.index.type):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Load index on {node.buf.name} has non-integer type {node.index.type}")  # type: ignore[union-attr]
+
+  def check_block(block: list[ir.Stmt], visible: _ScopedSet) -> None:
     """Walk statements in order, enforcing typing, scoping, and operator-isolation invariants."""
     for s in block:
       if isinstance(s, Assign):
@@ -186,13 +247,12 @@ def verify(fn: Function, phase: str = "") -> Function:
         if not isinstance(s.cond.type, ScalarType):
           _fail(fn, phase, f"If condition has non-scalar type {s.cond.type}")
         check_expr(s.cond, visible, "If condition")
-        then_vis = set(visible)
-        else_vis = set(visible)
-        check_block(s.then, then_vis)
-        check_block(s.orelse, else_vis)
+        m = visible.mark()
+        check_block(s.then, visible)
+        then_added = visible.pop_returning(m)
+        check_block(s.orelse, visible)
         # Python variables assigned in an if-branch live in the enclosing function scope
-        visible.update(then_vis)
-        visible.update(else_vis)
+        visible.update(then_added)
       elif isinstance(s, ForRange):
         for label, expr in (("start", s.start), ("stop", s.stop), ("step", s.step)):
           if not _is_int(expr.type):
@@ -201,16 +261,15 @@ def verify(fn: Function, phase: str = "") -> Function:
         if not _is_int(s.var.type):
           _fail(fn, phase, f"ForRange index {s.var.name} has non-integer type {s.var.type}")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.add(s.var.uid)
-        check_block(s.body, body_vis)
+        had_idx = s.var.uid in visible
+        visible.add(s.var.uid)
+        check_block(s.body, visible)
         # Loop-assigned locals (other than the loop index) remain visible in Python function scope
-        visible.update(body_vis - {s.var.uid})
+        if not had_idx:
+          visible._items.discard(s.var.uid)
       elif isinstance(s, While):
         check_scope(s.scope)
-        body_vis = set(visible)
-        check_block(s.body, body_vis)
-        visible.update(body_vis)
+        check_block(s.body, visible)
       elif isinstance(s, ParLoop):
         for label, expr in (("total", s.total), ("nchunks", s.nchunks)):
           if not _is_int(expr.type):
@@ -220,9 +279,12 @@ def verify(fn: Function, phase: str = "") -> Function:
           check_expr(s.work, visible, "ParLoop work")
         check_scope(s.scope)
         # ParLoop is outlined into its own function: body locals never leak out
-        body_vis = set(visible)
-        body_vis.update((s.chunk.uid, s.start.uid, s.stop.uid))
-        check_block(s.body, body_vis)
+        m = visible.mark()
+        visible.add(s.chunk.uid)
+        visible.add(s.start.uid)
+        visible.add(s.stop.uid)
+        check_block(s.body, visible)
+        visible.pop_to(m)
       elif isinstance(s, IndexMap):
         if len(s.shape) != len(s.index):
           _fail(fn, phase, f"IndexMap rank mismatch: {len(s.shape)} dims vs {len(s.index)} indices")
@@ -234,9 +296,11 @@ def verify(fn: Function, phase: str = "") -> Function:
           if not _is_int(v.type):
             _fail(fn, phase, f"IndexMap index {v.name} has non-integer type {v.type}")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.update(v.uid for v in s.index)
-        check_block(s.body, body_vis)
+        m = visible.mark()
+        for v in s.index:
+          visible.add(v.uid)
+        check_block(s.body, visible)
+        visible.pop_to(m)
       elif isinstance(s, IndexTile):
         rank = len(s.shape)
         if len(s.tile_shape) != rank or len(s.origin) != rank or len(s.extent) != rank:
@@ -256,8 +320,11 @@ def verify(fn: Function, phase: str = "") -> Function:
           if not _is_int(v.type):
             _fail(fn, phase, f"IndexTile coordinate {v.name} has non-integer type {v.type}")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.update(v.uid for v in (*s.origin, *s.extent))
+        m = visible.mark()
+        for v in s.origin:
+          visible.add(v.uid)
+        for v in s.extent:
+          visible.add(v.uid)
         for st in s.stages:
           if not isinstance(st.buf.type, BufType):
             _fail(fn, phase, f"TileStage buffer {st.buf.name} has non-buffer type {st.buf.type}")
@@ -266,14 +333,17 @@ def verify(fn: Function, phase: str = "") -> Function:
           for d in st.shape:
             if not _is_int(d.type):
               _fail(fn, phase, f"TileStage shape dim has non-integer type {d.type}")
-            check_expr(d, body_vis, f"TileStage shape for {st.buf.name}")
+            check_expr(d, visible, f"TileStage shape for {st.buf.name}")
           check_scope(st.scope)
-          stage_vis = set(body_vis)
-          stage_vis.update(v.uid for v in st.index)
-          check_block(st.body, stage_vis)
-          check_expr(st.value, stage_vis, f"TileStage value for {st.buf.name}")
-          body_vis.add(st.buf.uid)
-        check_block(s.body, body_vis)
+          ms = visible.mark()
+          for v in st.index:
+            visible.add(v.uid)
+          check_block(st.body, visible)
+          check_expr(st.value, visible, f"TileStage value for {st.buf.name}")
+          visible.pop_to(ms)
+          visible.add(st.buf.uid)
+        check_block(s.body, visible)
+        visible.pop_to(m)
       elif isinstance(s, IndexReduce):
         if len(s.shape) != len(s.index):
           _fail(fn, phase, f"IndexReduce rank mismatch: {len(s.shape)} dims vs {len(s.index)} indices")
@@ -288,26 +358,32 @@ def verify(fn: Function, phase: str = "") -> Function:
           if f.init is not None:
             check_expr(f.init, visible, f"IndexReduce init for {f.result.name}")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.update(v.uid for v in s.index)
+        m = visible.mark()
+        for v in s.index:
+          visible.add(v.uid)
         if s.pre:
-          check_block(s.pre, body_vis)
+          check_block(s.pre, visible)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"IndexReduce where guard has non-scalar type {s.where.type}")
-          check_expr(s.where, body_vis, "IndexReduce where")
-        check_block(s.body, body_vis)
+          check_expr(s.where, visible, "IndexReduce where")
+        check_block(s.body, visible)
         for f in s.folds:
-          check_expr(f.value, body_vis, f"IndexReduce fold value for {f.result.name}")
-          comb_vis = set(body_vis)
-          comb_vis.update((f.a.uid, f.b.uid))
+          check_expr(f.value, visible, f"IndexReduce fold value for {f.result.name}")
           for c in f.carries:
-            check_expr(c.value, body_vis, f"IndexReduce carry value for {c.result.name}")
-            comb_vis.update((c.a.uid, c.b.uid))
-          check_block(f.combine, comb_vis)
-          check_expr(f.combined, comb_vis, f"IndexReduce combiner for {f.result.name}")
+            check_expr(c.value, visible, f"IndexReduce carry value for {c.result.name}")
+          mc = visible.mark()
+          visible.add(f.a.uid)
+          visible.add(f.b.uid)
           for c in f.carries:
-            check_expr(c.combined, comb_vis, f"IndexReduce carry combiner for {c.result.name}")
+            visible.add(c.a.uid)
+            visible.add(c.b.uid)
+          check_block(f.combine, visible)
+          check_expr(f.combined, visible, f"IndexReduce combiner for {f.result.name}")
+          for c in f.carries:
+            check_expr(c.combined, visible, f"IndexReduce carry combiner for {c.result.name}")
+          visible.pop_to(mc)
+        visible.pop_to(m)
         for f in s.folds:
           visible.add(f.result.uid)
           for c in f.carries:
@@ -323,12 +399,13 @@ def verify(fn: Function, phase: str = "") -> Function:
           _fail(fn, phase, f"IndexFilter count {s.count.name} has non-integer type {s.count.type}")
         check_expr(s.n, visible, "IndexFilter length")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.add(s.index.uid)
-        check_block(s.body, body_vis)
+        m = visible.mark()
+        visible.add(s.index.uid)
+        check_block(s.body, visible)
         if not isinstance(s.keep.type, ScalarType):
           _fail(fn, phase, f"IndexFilter predicate has non-scalar type {s.keep.type}")
-        check_expr(s.keep, body_vis, "IndexFilter predicate")
+        check_expr(s.keep, visible, "IndexFilter predicate")
+        visible.pop_to(m)
         visible.add(s.out.uid)
         visible.add(s.count.uid)
       elif isinstance(s, IndexExpand):
@@ -344,22 +421,25 @@ def verify(fn: Function, phase: str = "") -> Function:
           _fail(fn, phase, f"IndexExpand total {s.total.name} has non-integer type {s.total.type}")
         check_expr(s.n, visible, "IndexExpand length")
         check_scope(s.count_scope)
-        count_vis = set(visible)
-        count_vis.add(s.index.uid)
-        check_block(s.count_body, count_vis)
+        m = visible.mark()
+        visible.add(s.index.uid)
+        check_block(s.count_body, visible)
         if not _is_int(s.count.type):
           _fail(fn, phase, f"IndexExpand count has non-integer type {s.count.type}")
-        check_expr(s.count, count_vis, "IndexExpand count")
+        check_expr(s.count, visible, "IndexExpand count")
+        visible.pop_to(m)
         check_scope(s.emit_scope)
-        emit_vis = set(visible)
-        emit_vis.update((s.index.uid, s.emit_index.uid))
-        check_block(s.emit_body, emit_vis)
+        m = visible.mark()
+        visible.add(s.index.uid)
+        visible.add(s.emit_index.uid)
+        check_block(s.emit_body, visible)
         for buf, val in s.values:
           if not isinstance(buf.type, BufType):
             _fail(fn, phase, f"IndexExpand output {buf.name} has non-buffer type {buf.type}")
           if not isinstance(val.type, ScalarType):
             _fail(fn, phase, f"IndexExpand output value for {buf.name} has non-scalar type {val.type}")
-          check_expr(val, emit_vis, f"IndexExpand value for {buf.name}")
+          check_expr(val, visible, f"IndexExpand value for {buf.name}")
+        visible.pop_to(m)
         visible.add(s.offsets.uid)
         visible.add(s.total.uid)
         for buf, _ in s.values:
@@ -388,13 +468,18 @@ def verify(fn: Function, phase: str = "") -> Function:
         for e in (*s.initial, *(e for fields in s.boundaries for e in fields)):
           check_expr(e, visible, "IndexWavefront init")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.update(v.uid for v in s.coords)
-        body_vis.update(v.uid for fields in s.predecessors for v in fields)
-        check_block(s.body, body_vis)
+        m = visible.mark()
+        for v in s.coords:
+          visible.add(v.uid)
+        for fields in s.predecessors:
+          for v in fields:
+            visible.add(v.uid)
+        check_block(s.body, visible)
         for e in s.next_vals:
-          check_expr(e, body_vis, "IndexWavefront next_val")
-        visible.update(v.uid for v in s.results)
+          check_expr(e, visible, "IndexWavefront next_val")
+        visible.pop_to(m)
+        for v in s.results:
+          visible.add(v.uid)
         if s.track_max:
           for v in (s.max_val, s.best_i, s.best_j):
             if v is not None:
@@ -422,18 +507,20 @@ def verify(fn: Function, phase: str = "") -> Function:
           if not _is_int(v.type):
             _fail(fn, phase, f"IndexScatter index {v.name} has non-integer type {v.type}")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.update(v.uid for v in s.index)
-        check_block(s.body, body_vis)
+        m = visible.mark()
+        for v in s.index:
+          visible.add(v.uid)
+        check_block(s.body, visible)
         if not _is_int(s.target.type):
           _fail(fn, phase, f"IndexScatter target has non-integer type {s.target.type}")
-        check_expr(s.target, body_vis, "IndexScatter target")
+        check_expr(s.target, visible, "IndexScatter target")
         for u in s.updates:
-          check_expr(u.value, body_vis, "IndexScatter value")
+          check_expr(u.value, visible, "IndexScatter value")
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"IndexScatter where guard has non-scalar type {s.where.type}")
-          check_expr(s.where, body_vis, "IndexScatter where")
+          check_expr(s.where, visible, "IndexScatter where")
+        visible.pop_to(m)
       elif isinstance(s, IndexScan):
         if not _is_int(s.n.type):
           _fail(fn, phase, f"IndexScan length has non-integer type {s.n.type}")
@@ -447,28 +534,31 @@ def verify(fn: Function, phase: str = "") -> Function:
           if cy.init is not None:
             check_expr(cy.init, visible, f"IndexScan carry init for {cy.result.name}")
         check_scope(s.scope)
-        body_vis = set(visible)
-        body_vis.add(s.index.uid)
-        check_block(s.body, body_vis)
-        check_expr(f.value, body_vis, "IndexScan fold value")
+        m = visible.mark()
+        visible.add(s.index.uid)
+        check_block(s.body, visible)
+        check_expr(f.value, visible, "IndexScan fold value")
         for cy in f.carries:
-          check_expr(cy.value, body_vis, "IndexScan carry value")
-        comb_vis = set(body_vis)
-        comb_vis.update((f.a.uid, f.b.uid))
+          check_expr(cy.value, visible, "IndexScan carry value")
+        mc = visible.mark()
+        visible.add(f.a.uid)
+        visible.add(f.b.uid)
         for cy in f.carries:
-          comb_vis.update((cy.a.uid, cy.b.uid))
-        check_block(f.combine, comb_vis)
-        check_expr(f.combined, comb_vis, "IndexScan combiner")
+          visible.add(cy.a.uid)
+          visible.add(cy.b.uid)
+        check_block(f.combine, visible)
+        check_expr(f.combined, visible, "IndexScan combiner")
         for cy in f.carries:
-          check_expr(cy.combined, comb_vis, "IndexScan carry combiner")
-        emit_vis = set(body_vis)
-        emit_vis.add(f.result.uid)
+          check_expr(cy.combined, visible, "IndexScan carry combiner")
+        visible.pop_to(mc)
+        visible.add(f.result.uid)
         for cy in f.carries:
-          emit_vis.add(cy.result.uid)
-        check_block(s.emit, emit_vis)
+          visible.add(cy.result.uid)
+        check_block(s.emit, visible)
+        visible.pop_to(m)
 
   check_scope(fn.scope)
-  visible = set(param_vars)
+  visible = _ScopedSet(param_vars)
   check_block(fn.body, visible)
   for r in fn.results:
     if isinstance(r, Expr):
@@ -480,8 +570,9 @@ def verify(fn: Function, phase: str = "") -> Function:
         check_expr(d, visible, "returned array shape")
       for st in r.strides:
         check_expr(st, visible, "returned array stride")
-  for idx, sub in enumerate(fn.subfunctions):
-    verify(sub, f"{phase} [sub_{idx}]")
+  if verify_subs:
+    for idx, sub in enumerate(fn.subfunctions):
+      verify(sub, f"{phase} [sub_{idx}]")
   return fn
 
 

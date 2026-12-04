@@ -43,7 +43,7 @@ def cache_dir() -> Path:
 
 
 def clear_cache() -> int:
-  """Delete every cached compiled module; returns the number of files removed."""
+  """Delete every cached compiled module and precompiled header; returns the number of files removed."""
   n = 0
   cdir = cache_dir()
   for pattern in ("parakeet_*", "pk_*"):
@@ -174,17 +174,95 @@ def supports_simd_pragmas() -> bool:
   return "-fopenmp-simd" in get_toolchain().flags
 
 
-def _link_cmd(tc: Toolchain, src: Path, out: Path, extra: tuple[str, ...]) -> list[str]:
+def _publish_file(tmp_path: Path, dst: Path) -> None:
+  """Atomically publish ``tmp_path`` to ``dst`` without clobbering an existing immutable inode."""
+  try:
+    os.link(tmp_path, dst)
+  except FileExistsError:
+    # Another process already published this content-addressed artifact; keep its
+    # immutable inode intact (important on macOS arm64 dyld/AMFI).
+    pass
+  except OSError:
+    if not dst.exists():
+      try:
+        os.replace(tmp_path, dst)
+      except OSError:
+        if not dst.exists():
+          raise
+
+
+def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
+  """Build or reuse a content-addressed precompiled header for ``prelude_text``.
+
+  Returns the ``.h.pch`` (clang) or ``.h.gch`` (gcc) path on success, or ``None``
+  on unsupported toolchains (e.g. MSVC) or any PCH compilation failure so callers
+  fall back cleanly to emitting ``prelude_text`` inline.
+  """
+  if tc.kind not in ("clang", "gcc"):
+    return None
+  digest = hashlib.sha256(
+    "\0".join([prelude_text, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
+  ).hexdigest()[:24]
+  cdir = cache_dir()
+  hdr = cdir / f"parakeet_prelude_{digest}.h"
+  pch = cdir / (f"parakeet_prelude_{digest}.h.pch" if tc.kind == "clang" else f"parakeet_prelude_{digest}.h.gch")
+  try:
+    if pch.exists() and pch.stat().st_size > 0 and hdr.exists():
+      return pch
+  except OSError:
+    pass
+  with _lock:
+    try:
+      if pch.exists() and pch.stat().st_size > 0 and hdr.exists():
+        return pch
+    except OSError:
+      pass
+    try:
+      with tempfile.TemporaryDirectory(prefix="parakeet_pch_", dir=cdir) as d:
+        tmp_hdr = Path(d) / hdr.name
+        tmp_hdr.write_text(prelude_text)
+        _publish_file(tmp_hdr, hdr)
+        tmp_pch = Path(d) / pch.name
+        cmd = [*tc.cc, *tc.flags, "-x", "c-header", str(hdr), "-o", str(tmp_pch)]
+        proc = _run(cmd, 60)
+        if proc.returncode != 0 or not tmp_pch.exists() or tmp_pch.stat().st_size == 0:
+          return None
+        _publish_file(tmp_pch, pch)
+    except (OSError, subprocess.TimeoutExpired):
+      return None
+    try:
+      if pch.exists() and pch.stat().st_size > 0:
+        return pch
+    except OSError:
+      return None
+  return None
+
+
+def _pch_flags(tc: Toolchain, pch: Path) -> tuple[str, ...]:
+  if tc.kind == "clang":
+    return ("-include-pch", str(pch))
+  if tc.kind == "gcc":
+    return ("-include", str(pch.with_suffix("")))
+  return ()
+
+
+def _link_cmd(
+  tc: Toolchain, src: Path, out: Path, extra: tuple[str, ...], pre_flags: tuple[str, ...] = ()
+) -> list[str]:
   if tc.kind == "msvc":
     return [*tc.cc, *tc.flags, *extra, str(src), f"/Fe{out}", f"/Fo{out.with_suffix('.obj')}"]
-  cmd = [*tc.cc, *tc.flags, "-shared", str(src), "-o", str(out), *extra]
+  cmd = [*tc.cc, *tc.flags, *pre_flags, "-shared", str(src), "-o", str(out), *extra]
   if sys.platform.startswith("linux"):
     cmd.append("-lm")
   return cmd
 
 
 def compile_shared(
-  source: str, extra_flags: tuple[str, ...] = (), tag: str = "mod", opt_level: int | None = None
+  source: str,
+  extra_flags: tuple[str, ...] = (),
+  tag: str = "mod",
+  opt_level: int | None = None,
+  prelude: str | None = None,
 ) -> Path:
   """Compile ``source`` into a shared library; returns the (cached) path."""
   tc = (
@@ -200,21 +278,38 @@ def compile_shared(
   with _lock:
     if out.exists() and out.stat().st_size > 0:
       return out
+    pch: Path | None = None
+    if prelude is not None and not extra_flags and prelude in source:
+      pch = _get_prelude_pch(tc, prelude)
     with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
       src = Path(d) / f"parakeet_{tag}_{digest}.c"
-      src.write_text(source)
       tmp_out = Path(d) / out.name
-      cmd = _link_cmd(tc, src, tmp_out, extra_flags)
+      if pch is not None:
+        src.write_text(source.replace(prelude, "", 1))  # type: ignore[arg-type]
+        cmd = _link_cmd(tc, src, tmp_out, extra_flags, pre_flags=_pch_flags(tc, pch))
+      else:
+        src.write_text(source)
+        cmd = _link_cmd(tc, src, tmp_out, extra_flags)
       try:
         proc = _run(cmd, 600)
       except subprocess.TimeoutExpired:
         raise CCompilerError(f"C compiler timed out: {' '.join(cmd)}") from None
       except OSError as e:
         raise CCompilerError(f"could not run the C compiler ({e}): {' '.join(cmd)}") from None
+      if (proc.returncode != 0 or not tmp_out.exists()) and pch is not None:
+        # Clean fallback: retry once with full standalone inline prelude.
+        src.write_text(source)
+        cmd = _link_cmd(tc, src, tmp_out, extra_flags)
+        try:
+          proc = _run(cmd, 600)
+        except subprocess.TimeoutExpired:
+          raise CCompilerError(f"C compiler timed out: {' '.join(cmd)}") from None
+        except OSError as e:
+          raise CCompilerError(f"could not run the C compiler ({e}): {' '.join(cmd)}") from None
       if proc.returncode != 0 or not tmp_out.exists():
         kept = cdir / f"failed_{digest}.c"
         try:
-          shutil.copyfile(src, kept)
+          kept.write_text(source)
         except OSError:
           kept = src
         stderr = (proc.stderr or proc.stdout or "").strip()
@@ -226,19 +321,7 @@ def compile_shared(
           str(kept),
           stderr,
         )
-      try:
-        os.link(tmp_out, out)
-      except FileExistsError:
-        # Another process already published this content-addressed module; keep its
-        # immutable inode intact (important on macOS arm64 dyld/AMFI).
-        pass
-      except OSError:
-        if not out.exists():
-          try:
-            os.replace(tmp_out, out)
-          except OSError:
-            if not out.exists():
-              raise
+      _publish_file(tmp_out, out)
   return out
 
 

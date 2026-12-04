@@ -34,7 +34,6 @@ from .ir import (
   SliceView,
   TensorGet,
   TensorType,
-  ssa_stmt_defs,
   ssa_stmt_reads,
   walk_ssa_expr,
   walk_ssa_stmts,
@@ -133,7 +132,7 @@ def _cast_if_needed(e: ir.Expr, target: ScalarType) -> ir.Expr:
   return ir.Cast(e, target.strong)
 
 
-@dataclass
+@dataclass(slots=True)
 class _BufferBinding:
   buf_var: ir.Var
   offset: ir.Expr
@@ -151,18 +150,21 @@ def _build_view_ancestors(fn: ssa.Function) -> dict[int, set[int]]:
   """Map each ``SliceView`` (and tensor ``ssa.Phi``) result uid to all transitive ancestor ``ssa.Val`` uids it aliases."""
   ancestors: dict[int, set[int]] = {}
   for s in walk_ssa_stmts(fn.body):
-    if isinstance(s, SliceView):
-      anc = ancestors.setdefault(s.result.uid, set())
-      anc.add(s.base.uid)
-      if s.view_of is not None:
-        anc.add(s.view_of.uid)
-    elif isinstance(s, ssa.If):
-      for p in s.phis:
+    t = type(s)
+    if t is SliceView:
+      anc = ancestors.setdefault(s.result.uid, set())  # type: ignore[union-attr]
+      anc.add(s.base.uid)  # type: ignore[union-attr]
+      if s.view_of is not None:  # type: ignore[union-attr]
+        anc.add(s.view_of.uid)  # type: ignore[union-attr]
+    elif t is ssa.If:
+      for p in s.phis:  # type: ignore[union-attr]
         if isinstance(p.result.ty, TensorType):
           anc = ancestors.setdefault(p.result.uid, set())
           for br in (p.then_val, p.else_val):
             if isinstance(br, ssa.Val):
               anc.add(br.uid)
+  if not ancestors:
+    return ancestors
   # Transitive closure (required because walk_ssa_stmts visits ssa.If before its arms)
   changed = True
   while changed:
@@ -183,62 +185,68 @@ def _build_view_ancestors(fn: ssa.Function) -> dict[int, set[int]]:
 def _collect_ssa_reads_stmt(s: ssa.Stmt) -> set[int]:
   """Collect every ``ssa.Val.uid`` read anywhere inside ``s`` (including nested blocks)."""
   reads: set[int] = set()
+  val_t = ssa.Val
 
   def _add_expr(e: ir.Expr) -> None:
+    if type(e) is val_t:
+      reads.add(e.uid)  # type: ignore[union-attr]
+      return
     for node in walk_ssa_expr(e):
-      if isinstance(node, ssa.Val):
-        reads.add(node.uid)
+      if type(node) is val_t:
+        reads.add(node.uid)  # type: ignore[union-attr]
 
   for sub in walk_ssa_stmts([s]):
     for e in ssa_stmt_reads(sub):
       _add_expr(e)
-    if isinstance(sub, ssa.Reduce):
-      for f in sub.folds:
+    t = type(sub)
+    if t is ssa.Reduce:
+      for f in sub.folds:  # type: ignore[union-attr]
         for st in f.combine:
           for ex in ir.stmt_exprs(st):
             _add_expr(ex)
-    elif isinstance(sub, ssa.Recur) and sub.scan_fold is not None:
-      for st in sub.scan_fold.combine:
+    elif t is ssa.Recur and sub.scan_fold is not None:  # type: ignore[union-attr]
+      for st in sub.scan_fold.combine:  # type: ignore[union-attr]
         for ex in ir.stmt_exprs(st):
           _add_expr(ex)
   return reads
 
 
-def _compute_liveness(fn: ssa.Function, ancestors: dict[int, set[int]]) -> list[set[int]]:
-  """Compute ``live_after[k]`` (set of live ``ssa.Val.uid``s after top-level stmt ``k``).
+def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[int, int]:
+  """Compute ``last_use[uid]`` = highest top-level stmt index reading ``uid`` (or
+  ``len(fn.body)`` if live at function exit), propagated through ``ancestors``.
 
-  Propagates view liveness through ``ancestors`` so if a ``SliceView`` ``v0``
-  is still live after a mutation of its root tensor ``x0``, then ``x0`` is
-  marked live after that mutation (forcing copy-on-write!).
+  In strict SSA form, a value ``u`` defined at or before top-level statement ``k``
+  is live after ``k`` iff ``last_use.get(u, -1) > k`` — exact backward liveness
+  in O(N) time and O(N) space without O(N^2) per-statement set copies.
   """
+  n = len(fn.body)
+  last_use: dict[int, int] = {}
+  val_t = ssa.Val
 
-  def _expand(uids: set[int]) -> set[int]:
-    out = set(uids)
-    for u in uids:
-      out.update(ancestors.get(u, ()))
-    return out
+  def _mark(uid: int, pos: int) -> None:
+    if pos > last_use.get(uid, -1):
+      last_use[uid] = pos
+    anc_set = ancestors.get(uid)
+    if anc_set:
+      for anc in anc_set:
+        if pos > last_use.get(anc, -1):
+          last_use[anc] = pos
 
-  exit_live: set[int] = set()
   for r in fn.results:
     if isinstance(r, ir.ArrayResult):
       for ex in (r.buf, r.offset, *r.shape, *r.strides):
-        for n in walk_ssa_expr(ex):
-          if isinstance(n, ssa.Val):
-            exit_live.add(n.uid)
+        for node in walk_ssa_expr(ex):
+          if type(node) is val_t:
+            _mark(node.uid, n)  # type: ignore[union-attr]
     elif isinstance(r, ir.Expr):
-      for n in walk_ssa_expr(r):
-        if isinstance(n, ssa.Val):
-          exit_live.add(n.uid)
+      for node in walk_ssa_expr(r):
+        if type(node) is val_t:
+          _mark(node.uid, n)  # type: ignore[union-attr]
 
-  live = _expand(exit_live)
-  n = len(fn.body)
-  live_after: list[set[int]] = [set() for _ in range(n)]
   for k in range(n - 1, -1, -1):
-    live_after[k] = set(live)
-    defs = {v.uid for sub in walk_ssa_stmts([fn.body[k]]) for v in ssa_stmt_defs(sub)}
-    reads = _expand(_collect_ssa_reads_stmt(fn.body[k]))
-    live = (live - defs) | reads
-  return live_after
+    for uid in _collect_ssa_reads_stmt(fn.body[k]):
+      _mark(uid, k)
+  return last_use
 
 
 # ---------------------------------------------------------------------------
@@ -249,9 +257,15 @@ def _compute_liveness(fn: ssa.Function, ancestors: dict[int, set[int]]) -> list[
 class _Bufferizer:
   def __init__(self, ssa_fn: ssa.Function) -> None:
     self.ssa_fn = ssa_fn
-    self.ancestors = _build_view_ancestors(ssa_fn)
-    self.live_after = _compute_liveness(ssa_fn, self.ancestors)
+    has_top_mutations = any(type(s) in (SetItem, SetSlice, ssa.Scatter) for s in ssa_fn.body)
+    if has_top_mutations:
+      self.ancestors = _build_view_ancestors(ssa_fn)
+      self.last_use: dict[int, int] = _compute_last_use(ssa_fn, self.ancestors)
+    else:
+      self.ancestors = {}
+      self.last_use = {}
     self.fn_scope = ir.Scope("function")
+    self._fn_owned_uids: set[int] = set()
 
     # ssa.Val.uid -> _BufferBinding (for tensor values) or ir.Var (for scalar values)
     self.tensor_bindings: dict[int, _BufferBinding] = {}
@@ -347,27 +361,41 @@ class _Bufferizer:
     return v
 
   def _lower_expr(self, e: ir.Expr) -> ir.Expr:
-    if isinstance(e, TensorGet):
-      b = self.tensor_bindings[e.tensor.uid]
-      coords = tuple(self._lower_expr(c) for c in e.coords)
+    t = type(e)
+    if t is ir.Const or t is ir.Var or t is ir.Null:
+      return e
+    if t is TensorGet:
+      b = self.tensor_bindings[e.tensor.uid]  # type: ignore[union-attr]
+      coords = tuple(self._lower_expr(c) for c in e.coords)  # type: ignore[union-attr]
       idx = _flat_index(b.offset, coords, b.strides)
       return ir.Load(b.buf_var, idx)
-    if isinstance(e, ssa.Val):
-      if e.uid in self.scalar_vars:
-        return self.scalar_vars[e.uid]
-      if e.uid in self.tensor_bindings:
-        return self.tensor_bindings[e.uid].buf_var
-      return self._scalar_var(e)
-    if isinstance(e, (ir.Const, ir.Var, ir.Null)):
-      return e
-    if isinstance(e, ir.Prim):
-      return ir.Prim(e.op, tuple(self._lower_expr(a) for a in e.args), e.type)
-    if isinstance(e, ir.Cast):
-      return ir.Cast(self._lower_expr(e.arg), e.type)
-    if isinstance(e, ir.Load):
-      return ir.Load(e.buf, self._lower_expr(e.index))
-    if isinstance(e, ir.RtCall):
-      return ir.RtCall(e.name, tuple(self._lower_expr(a) for a in e.args), e.type, e.pure)
+    if t is ssa.Val:
+      uid = e.uid  # type: ignore[union-attr]
+      sv = self.scalar_vars.get(uid)
+      if sv is not None:
+        return sv
+      tb = self.tensor_bindings.get(uid)
+      if tb is not None:
+        return tb.buf_var
+      return self._scalar_var(e)  # type: ignore[arg-type]
+    if t is ir.Prim:
+      old_args = e.args  # type: ignore[union-attr]
+      new_args = tuple(self._lower_expr(a) for a in old_args)
+      if all(a is b for a, b in zip(new_args, old_args)):
+        return e
+      return ir.Prim(e.op, new_args, e.type)  # type: ignore[union-attr]
+    if t is ir.Cast:
+      arg = self._lower_expr(e.arg)  # type: ignore[union-attr]
+      return e if arg is e.arg else ir.Cast(arg, e.type)  # type: ignore[union-attr]
+    if t is ir.Load:
+      idx = self._lower_expr(e.index)  # type: ignore[union-attr]
+      return e if idx is e.index else ir.Load(e.buf, idx)  # type: ignore[union-attr]
+    if t is ir.RtCall:
+      old_args = e.args  # type: ignore[union-attr]
+      new_args = tuple(self._lower_expr(a) for a in old_args)
+      if all(a is b for a, b in zip(new_args, old_args)):
+        return e
+      return ir.RtCall(e.name, new_args, e.type, e.pure)  # type: ignore[union-attr]
     return e
 
   def _lower_legacy_stmt(self, s: ir.Stmt) -> ir.Stmt:
@@ -612,7 +640,7 @@ class _Bufferizer:
     self,
     base: ssa.Val,
     result: ssa.Val,
-    live_after_set: set[int] | None,
+    stmt_idx: int | None,
     scope: ir.Scope,
     out: list[ir.Stmt],
     *,
@@ -623,13 +651,13 @@ class _Bufferizer:
     Reuses ``base``'s buffer **in-place** iff:
       1. ``not force_cow`` (no overlapping self-read on ``base`` during the update),
       2. ``base`` (and every ``SliceView`` rooted in ``base``) has NO live
-         consumer after this statement (``base.uid not in live_after_set``), AND
+         consumer after this statement (``last_use.get(base.uid, -1) <= stmt_idx``), AND
       3. ``base``'s backing buffer is writable (not a read-only input param).
     Otherwise allocates a fresh buffer and copies ``base`` into it before mutation.
     """
     base_b = self.tensor_bindings[base.uid]
     can_reuse_inplace = (
-      (not force_cow) and base_b.writable and live_after_set is not None and (base.uid not in live_after_set)
+      (not force_cow) and base_b.writable and stmt_idx is not None and (self.last_use.get(base.uid, -1) <= stmt_idx)
     )
     if can_reuse_inplace:
       self.inplace_reuse_count += 1
@@ -650,11 +678,19 @@ class _Bufferizer:
     cow_buf = ir.Var(f"{result.name}_cow", BufType(result.ty.dtype))
     self.allocated_buf_uids.add(cow_buf.uid)
     out.append(ir.Alloc(cow_buf, _flat_size(shape), zero=False))
-    scope.owned.append(cow_buf)
+    self._own_buf(scope, cow_buf)
     self._emit_copy_tensor(base_b, cow_buf, ops.ZERO, strides, scope, out)
     b = _BufferBinding(buf_var=cow_buf, offset=ops.ZERO, shape=shape, strides=strides, writable=True)
     self.tensor_bindings[result.uid] = b
     return b
+
+  def _own_buf(self, scope: ir.Scope, v: ir.Var) -> None:
+    if scope is self.fn_scope:
+      if v.uid not in self._fn_owned_uids:
+        self._fn_owned_uids.add(v.uid)
+        scope.owned.append(v)
+    elif v not in scope.owned:
+      scope.owned.append(v)
 
   def _lower_block(
     self,
@@ -665,7 +701,7 @@ class _Bufferizer:
   ) -> list[ir.Stmt]:
     out: list[ir.Stmt] = []
     for idx, s in enumerate(block):
-      live_after = self.live_after[idx] if top_level else None
+      stmt_idx = idx if top_level else None
 
       if isinstance(s, ssa.BridgeFromBuf):
         assert isinstance(s.result.ty, TensorType)
@@ -690,7 +726,7 @@ class _Bufferizer:
           if s.define_buf and s.buf.uid not in self.allocated_buf_uids:
             self.allocated_buf_uids.add(s.buf.uid)
             out.append(ir.Alloc(s.buf, _flat_size(src.shape), zero=False))
-            scope.owned.append(s.buf)
+            self._own_buf(scope, s.buf)
           self._emit_copy_tensor(src, s.buf, dst_off, dst_strides, scope, out)
 
       elif isinstance(s, ssa.LiteralTensor):
@@ -704,7 +740,7 @@ class _Bufferizer:
           buf = self._alloc_buf_var(s.result)
         out.append(ir.Alloc(buf, _flat_size(shape), zero=s.zero, stack=s.stack))
         if not s.stack:
-          scope.owned.append(buf)
+          self._own_buf(scope, buf)
         if s.fill_value is not None:
           fval = _cast_if_needed(self._lower_expr(s.fill_value), s.result.ty.dtype)
           fill_idx = tuple(ir.Var(f"fill_i{k}", Int64) for k in range(len(shape)))
@@ -768,7 +804,7 @@ class _Bufferizer:
           self.slice_specs[s.result.uid] = (s.base.uid, starts, stops, steps)
 
       elif isinstance(s, SetItem):
-        dst_b = self._prepare_mutated_binding(s.base, s.result, live_after, scope, out)
+        dst_b = self._prepare_mutated_binding(s.base, s.result, stmt_idx, scope, out)
         coords = tuple(self._lower_expr(c) for c in s.coords)
         flat_idx = _flat_index(dst_b.offset, coords, dst_b.strides)
         val = _cast_if_needed(self._lower_expr(s.value), dst_b.buf_var.type.elt)
@@ -802,7 +838,7 @@ class _Bufferizer:
               if tb is not None and tb.buf_var.uid == base_b.buf_var.uid:
                 overlap_hazard = True
                 break
-        dst_b = self._prepare_mutated_binding(s.base, s.result, live_after, scope, out, force_cow=overlap_hazard)
+        dst_b = self._prepare_mutated_binding(s.base, s.result, stmt_idx, scope, out, force_cow=overlap_hazard)
         # Compute slice extent along each axis
         sl_shape: list[ir.Expr] = []
         for a, b, st in zip(starts, stops, steps):
@@ -840,7 +876,7 @@ class _Bufferizer:
         for r in s.results:
           buf = self._alloc_buf_var(r)
           out.append(ir.Alloc(buf, _flat_size(shape), zero=False))
-          scope.owned.append(buf)
+          self._own_buf(scope, buf)
           self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, shape, strides, writable=True)
           out_bufs.append(buf)
         m_scope = ir.Scope("map", parent=scope)
@@ -891,7 +927,7 @@ class _Bufferizer:
         self._lower_expand(s, scope, out)
 
       elif isinstance(s, ssa.Scatter):
-        self._lower_scatter(s, live_after, scope, out)
+        self._lower_scatter(s, stmt_idx, scope, out)
 
       elif isinstance(s, ssa.Check):
         out.append(ir.Check(self._lower_expr(s.cond), s.err, tuple(self._lower_expr(a) for a in s.args)))
@@ -922,7 +958,7 @@ class _Bufferizer:
               self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
             else:
               out.append(ir.Alloc(phi_buf, _flat_size(shape), zero=False))
-              scope.owned.append(phi_buf)
+              self._own_buf(scope, phi_buf)
               self._emit_copy_tensor(tb, phi_buf, ops.ZERO, strides, scope, then_b)
               self._emit_copy_tensor(eb, phi_buf, ops.ZERO, strides, scope, else_b)
               self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=True)
@@ -961,8 +997,8 @@ class _Bufferizer:
           if isinstance(sv.ty, BufType):
             ov = pref if pref is not None else ir.Var(sv.name, sv.ty)
             self.allocated_buf_uids.add(ov.uid)
-            if ov.uid in self.ssa_fn.orig_owned_bufs and ov not in scope.owned:
-              scope.owned.append(ov)
+            if ov.uid in self.ssa_fn.orig_owned_bufs:
+              self._own_buf(scope, ov)
           else:
             ov = self._scalar_var(sv, preferred=pref)
           outs_vars.append(ov)
@@ -970,8 +1006,8 @@ class _Bufferizer:
 
       elif isinstance(s, ssa.LegacyStmt):
         ls = self._lower_legacy_stmt(s.stmt)
-        if isinstance(ls, ir.Alloc) and not ls.stack and ls.var not in scope.owned:
-          scope.owned.append(ls.var)
+        if isinstance(ls, ir.Alloc) and not ls.stack:
+          self._own_buf(scope, ls.var)
         elif isinstance(ls, ir.If) and self.ssa_fn.orig_owned_bufs:
           # ir.If has no Scope of its own; preserve ownership of any Alloc/Filter/Expand/CallSub
           # buffers created directly inside its branches that belonged to the enclosing scope.
@@ -982,19 +1018,19 @@ class _Bufferizer:
               work.extend(st.then)
               work.extend(st.orelse)
             elif isinstance(st, ir.Alloc) and not st.stack:
-              if st.var.uid in self.ssa_fn.orig_owned_bufs and st.var not in scope.owned:
-                scope.owned.append(st.var)
+              if st.var.uid in self.ssa_fn.orig_owned_bufs:
+                self._own_buf(scope, st.var)
             elif isinstance(st, ir.IndexFilter):
-              if st.out.uid in self.ssa_fn.orig_owned_bufs and st.out not in scope.owned:
-                scope.owned.append(st.out)
+              if st.out.uid in self.ssa_fn.orig_owned_bufs:
+                self._own_buf(scope, st.out)
             elif isinstance(st, ir.IndexExpand):
               for bv in (st.offsets, *(b for b, _ in st.values)):
-                if bv.uid in self.ssa_fn.orig_owned_bufs and bv not in scope.owned:
-                  scope.owned.append(bv)
+                if bv.uid in self.ssa_fn.orig_owned_bufs:
+                  self._own_buf(scope, bv)
             elif isinstance(st, ir.CallSub):
               for ov in st.outs:
-                if isinstance(ov.type, BufType) and ov.uid in self.ssa_fn.orig_owned_bufs and ov not in scope.owned:
-                  scope.owned.append(ov)
+                if isinstance(ov.type, BufType) and ov.uid in self.ssa_fn.orig_owned_bufs:
+                  self._own_buf(scope, ov)
         out.append(ls)
 
     return out
@@ -1021,7 +1057,7 @@ class _Bufferizer:
     for f_idx, r in enumerate(s.results):
       buf = self._alloc_buf_var(r, suffix="" if r.is_tensor else f"_grid{f_idx}")
       out.append(ir.Alloc(buf, total_elems, zero=band is not None))
-      scope.owned.append(buf)
+      self._own_buf(scope, buf)
       if r.is_tensor:
         self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, shape, strides, writable=True)
       field_bufs.append(buf)
@@ -1155,7 +1191,7 @@ class _Bufferizer:
             if r.is_tensor:
               buf = self._alloc_buf_var(r)
               out.append(ir.Alloc(buf, n_expr, zero=False))
-              scope.owned.append(buf)
+              self._own_buf(scope, buf)
               self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, (n_expr,), (ops.ONE,), writable=True)
               emit.append(ir.Store(buf, idx_v, _cast_if_needed(rv, buf.type.elt)))
             else:
@@ -1213,14 +1249,14 @@ class _Bufferizer:
         if r.is_tensor:
           buf = self._alloc_buf_var(r)
           out.append(ir.Alloc(buf, n_expr, zero=False))
-          scope.owned.append(buf)
+          self._own_buf(scope, buf)
           self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, (n_expr,), (ops.ONE,), writable=True)
           emit.append(ir.Store(buf, idx_v, _cast_if_needed(rv, buf.type.elt)))
         else:
           # IndexScan only binds fold.result inside emit; stash final scalar via 1-element cell
           cell = ir.Var(f"{r.name}_last", BufType(r.dtype))
           out.append(ir.Alloc(cell, ops.ONE, zero=False))
-          scope.owned.append(cell)
+          self._own_buf(scope, cell)
           init_e = (
             self._lower_expr(s.initial[f_idx])
             if f_idx < len(s.initial)
@@ -1290,7 +1326,7 @@ class _Bufferizer:
       keep = self._lower_expr(s.keep_expr)
       out_buf = self._alloc_buf_var(s.flat_results[0])
       cnt_var = self._scalar_var(s.total_result)
-      scope.owned.append(out_buf)
+      self._own_buf(scope, out_buf)
       self.tensor_bindings[s.flat_results[0].uid] = _BufferBinding(
         out_buf, ops.ZERO, (cnt_var,), (ops.ONE,), writable=True
       )
@@ -1315,12 +1351,12 @@ class _Bufferizer:
     else:
       off_buf = ir.Var("exp_off", BufType(Int64))
       self.allocated_buf_uids.add(off_buf.uid)
-    scope.owned.append(off_buf)
+    self._own_buf(scope, off_buf)
 
     val_pairs: list[tuple[ir.Var, ir.Expr]] = []
     for fr, ee in zip(s.flat_results, e_exprs):
       vbuf = self._alloc_buf_var(fr)
-      scope.owned.append(vbuf)
+      self._own_buf(scope, vbuf)
       self.tensor_bindings[fr.uid] = _BufferBinding(vbuf, ops.ZERO, (total_var,), (ops.ONE,), writable=True)
       val_pairs.append((vbuf, _cast_if_needed(ee, vbuf.type.elt)))
 
@@ -1345,7 +1381,7 @@ class _Bufferizer:
   def _lower_scatter(
     self,
     s: ssa.Scatter,
-    live_after: set[int] | None,
+    stmt_idx: int | None,
     scope: ir.Scope,
     out: list[ir.Stmt],
   ) -> None:
@@ -1370,7 +1406,7 @@ class _Bufferizer:
       init_b = self.tensor_bindings[init_t.uid]
       buf_uid = init_b.buf_var.uid
       must_cow = (buf_uid in read_buf_uids) or (buf_uid in claimed_buf_uids)
-      db = self._prepare_mutated_binding(init_t, res_t, live_after, scope, out, force_cow=must_cow)
+      db = self._prepare_mutated_binding(init_t, res_t, stmt_idx, scope, out, force_cow=must_cow)
       if db.buf_var.uid == buf_uid:
         claimed_buf_uids.add(buf_uid)
       dst_bindings.append(db)

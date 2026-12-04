@@ -508,6 +508,7 @@ def _dce_pure_ssa(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
 
 def ssa_algebraic_simplify(fn: ssa.Function, *, fuse_filters: bool = True) -> ssa.Function:
   """Run algebraic simplifications on ``fn`` in place (including ``Reduce(Expand(0/1, p)) -> Reduce(where=p)``)."""
+  any_changed = False
   while True:
     use_counts = _count_ssa_uses(fn)
     c1 = _fuse_expand_reduce_in_block(fn.body, use_counts) if fuse_filters else False
@@ -516,6 +517,8 @@ def ssa_algebraic_simplify(fn: ssa.Function, *, fuse_filters: bool = True) -> ss
     c2 = _dce_pure_ssa(fn.body, use_counts)
     if not (c1 or c2):
       break
+    any_changed = True
+  fn._simplify_changed = any_changed
   return fn
 
 

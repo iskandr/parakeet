@@ -69,11 +69,25 @@ def _is_const(e: ir.Expr, val: int) -> bool:
 
 
 def _expr_uses_var(e: ir.Expr, uids: set[int]) -> bool:
-  return any(isinstance(n, ir.Var) and n.uid in uids for n in ir.walk_expr(e))
+  t = type(e)
+  if t is ir.Const or t is ir.Null:
+    return False
+  if t is ir.Var:
+    return e.uid in uids  # type: ignore[union-attr]
+  for n in ir.walk_expr(e):
+    if type(n) is ir.Var and n.uid in uids:  # type: ignore[union-attr]
+      return True
+  return False
 
 
 def _expr_has_impure_rtcall(e: ir.Expr) -> bool:
-  return any(isinstance(n, ir.RtCall) and not n.pure for n in ir.walk_expr(e))
+  t = type(e)
+  if t is ir.Const or t is ir.Var or t is ir.Null:
+    return False
+  for n in ir.walk_expr(e):
+    if type(n) is ir.RtCall and not n.pure:  # type: ignore[union-attr]
+      return True
+  return False
 
 
 def _stmt_reads_or_writes_bufs(s: ir.Stmt) -> tuple[set[int], set[int]]:
@@ -155,7 +169,7 @@ def _count_var_defs(fn: ir.Function) -> tuple[dict[int, int], dict[int, ir.Expr]
   return counts, single_assigns, top_only_assigns
 
 
-@dataclass
+@dataclass(slots=True)
 class _BufState:
   buf_var: ir.Var
   shape: tuple[ir.Expr, ...]
@@ -174,6 +188,7 @@ class _Lifter:
     self.fn = fn
     self.def_counts, self.single_assigns, self.top_only_assigns = _count_var_defs(fn)
     self.buf_states: dict[int, _BufState] = {}
+    self._dirty_bufs: set[int] = set()
     self.var_to_ssa: dict[int, ssa.Val] = {}
     self.val_to_ir_var: dict[int, ir.Var] = {}
     self.param_tensors: dict[int, ssa.Val] = {}
@@ -456,16 +471,16 @@ class _Lifter:
     slice_cache: dict[tuple[int, str], ssa.Val] | None = None,
   ) -> ir.Expr:
     """Rewrite an ``ir.Expr`` replacing tracked ``ir.Load``s with ``TensorGet`` and lifted scalar vars with ``ssa.Val``."""
-    if isinstance(e, (ir.Const, ir.Null, ssa.Val)):
+    t = type(e)
+    if t is ir.Const or t is ir.Null or t is ssa.Val:
       return e
-    if isinstance(e, ir.Var):
-      if e.uid in self.var_to_ssa:
-        return self.var_to_ssa[e.uid]
-      return e
-    if isinstance(e, ir.Load):
-      st = self.buf_states.get(e.buf.uid)
+    if t is ir.Var:
+      sv = self.var_to_ssa.get(e.uid)  # type: ignore[union-attr]
+      return sv if sv is not None else e
+    if t is ir.Load:
+      st = self.buf_states.get(e.buf.uid)  # type: ignore[union-attr]
       if st is not None:
-        coords = self._decompose_coords(e.index, st, loop_vars=loop_vars)
+        coords = self._decompose_coords(e.index, st, loop_vars=loop_vars)  # type: ignore[union-attr]
         if coords is not None:
           lifted_coords = tuple(
             self._lift_expr(
@@ -485,16 +500,16 @@ class _Lifter:
             and loop_indices is not None
             and loop_shape is not None
             and len(loop_indices) == 1
-            and isinstance(lifted_coords[0], ir.Prim)
-            and lifted_coords[0].op == "add"
-            and len(lifted_coords[0].args) == 2
+            and type(lifted_coords[0]) is ir.Prim
+            and lifted_coords[0].op == "add"  # type: ignore[union-attr]
+            and len(lifted_coords[0].args) == 2  # type: ignore[union-attr]
           ):
-            a0, a1 = lifted_coords[0].args
+            a0, a1 = lifted_coords[0].args  # type: ignore[union-attr]
             idx_v = loop_indices[0]
             start_e: ir.Expr | None = None
-            if isinstance(a1, ir.Var) and a1.uid == idx_v.uid and not _expr_uses_var(a0, {idx_v.uid}):
+            if type(a1) is ir.Var and a1.uid == idx_v.uid and not _expr_uses_var(a0, {idx_v.uid}):  # type: ignore[union-attr]
               start_e = a0
-            elif isinstance(a0, ir.Var) and a0.uid == idx_v.uid and not _expr_uses_var(a1, {idx_v.uid}):
+            elif type(a0) is ir.Var and a0.uid == idx_v.uid and not _expr_uses_var(a1, {idx_v.uid}):  # type: ignore[union-attr]
               start_e = a1
             if start_e is not None:
               cache_key = (st.current_val.uid, ir.fmt_expr(start_e))
@@ -519,62 +534,57 @@ class _Lifter:
               return TensorGet(sv, (idx_v,))
           return TensorGet(st.current_val, lifted_coords)
       # Fallback: keep ir.Load with lifted index
-      return ir.Load(
-        e.buf,
+      new_idx = self._lift_expr(
+        e.index,  # type: ignore[union-attr]
+        loop_vars=loop_vars,
+        hoist_block=hoist_block,
+        loop_shape=loop_shape,
+        loop_indices=loop_indices,
+        slice_cache=slice_cache,
+      )
+      return e if new_idx is e.index else ir.Load(e.buf, new_idx)  # type: ignore[union-attr]
+    if t is ir.Prim:
+      old_args = e.args  # type: ignore[union-attr]
+      new_args = tuple(
         self._lift_expr(
-          e.index,
+          a,
           loop_vars=loop_vars,
           hoist_block=hoist_block,
           loop_shape=loop_shape,
           loop_indices=loop_indices,
           slice_cache=slice_cache,
-        ),
+        )
+        for a in old_args
       )
-    if isinstance(e, ir.Prim):
-      return ir.Prim(
-        e.op,
-        tuple(
-          self._lift_expr(
-            a,
-            loop_vars=loop_vars,
-            hoist_block=hoist_block,
-            loop_shape=loop_shape,
-            loop_indices=loop_indices,
-            slice_cache=slice_cache,
-          )
-          for a in e.args
-        ),
-        e.type,
+      if all(a is b for a, b in zip(new_args, old_args)):
+        return e
+      return ir.Prim(e.op, new_args, e.type)  # type: ignore[union-attr]
+    if t is ir.Cast:
+      new_arg = self._lift_expr(
+        e.arg,  # type: ignore[union-attr]
+        loop_vars=loop_vars,
+        hoist_block=hoist_block,
+        loop_shape=loop_shape,
+        loop_indices=loop_indices,
+        slice_cache=slice_cache,
       )
-    if isinstance(e, ir.Cast):
-      return ir.Cast(
+      return e if new_arg is e.arg else ir.Cast(new_arg, e.type)  # type: ignore[union-attr]
+    if t is ir.RtCall:
+      old_args = e.args  # type: ignore[union-attr]
+      new_args = tuple(
         self._lift_expr(
-          e.arg,
+          a,
           loop_vars=loop_vars,
           hoist_block=hoist_block,
           loop_shape=loop_shape,
           loop_indices=loop_indices,
           slice_cache=slice_cache,
-        ),
-        e.type,
+        )
+        for a in old_args
       )
-    if isinstance(e, ir.RtCall):
-      return ir.RtCall(
-        e.name,
-        tuple(
-          self._lift_expr(
-            a,
-            loop_vars=loop_vars,
-            hoist_block=hoist_block,
-            loop_shape=loop_shape,
-            loop_indices=loop_indices,
-            slice_cache=slice_cache,
-          )
-          for a in e.args
-        ),
-        e.type,
-        e.pure,
-      )
+      if all(a is b for a, b in zip(new_args, old_args)):
+        return e
+      return ir.RtCall(e.name, new_args, e.type, e.pure)  # type: ignore[union-attr]
     return e
 
   def _sync_buf(self, buf_uid: int, out: list[ssa.Stmt]) -> None:
@@ -590,6 +600,7 @@ class _Lifter:
         )
       )
       st.dirty_ssa = False
+      self._dirty_bufs.discard(buf_uid)
       st.has_backing_alloc = True
 
   def _rebridge_buf(self, buf_uid: int, out: list[ssa.Stmt]) -> None:
@@ -599,35 +610,58 @@ class _Lifter:
       out.append(ssa.BridgeFromBuf(nv, st.buf_var, offset=st.offset, strides=st.strides, writable=st.writable))
       st.current_val = nv
       st.dirty_ssa = False
+      self._dirty_bufs.discard(buf_uid)
 
   def _sync_for_expr(self, e: ir.Expr, out: list[ssa.Stmt]) -> None:
     """Ensure every raw buffer reference (``ir.Load`` or ``BufType`` ``ir.Var``) in ``e`` is synced."""
+    dirty = self._dirty_bufs
+    if not dirty:
+      return
+    t = type(e)
+    if t is ir.Const or t is ir.Null or t is ssa.Val:
+      return
+    if t is ir.Var:
+      if e.uid in dirty:  # type: ignore[union-attr]
+        self._sync_buf(e.uid, out)  # type: ignore[union-attr]
+      return
     for n in walk_ssa_expr(e):
-      if isinstance(n, ir.Load) and n.buf.uid in self.buf_states:
-        self._sync_buf(n.buf.uid, out)
-      elif isinstance(n, ir.Var) and isinstance(n.type, BufType) and n.uid in self.buf_states:
-        self._sync_buf(n.uid, out)
+      nt = type(n)
+      if nt is ir.Load:
+        if n.buf.uid in dirty:  # type: ignore[union-attr]
+          self._sync_buf(n.buf.uid, out)  # type: ignore[union-attr]
+          if not dirty:
+            return
+      elif nt is ir.Var and n.uid in dirty:  # type: ignore[union-attr]
+        self._sync_buf(n.uid, out)  # type: ignore[union-attr]
+        if not dirty:
+          return
 
   def _sync_for_stmts(self, stmts: list[ssa.Stmt], out: list[ssa.Stmt]) -> None:
     """Ensure every raw buffer reference anywhere inside ``stmts`` (recursively) is synced in ``out``."""
+    if not self._dirty_bufs:
+      return
     for sub in walk_ssa_stmts(stmts):
-      if isinstance(sub, ssa.LegacyStmt):
-        reads, writes = _stmt_reads_or_writes_bufs(sub.stmt)
-        for buid in sorted(reads | writes):
+      if not self._dirty_bufs:
+        return
+      if type(sub) is ssa.LegacyStmt:
+        reads, writes = _stmt_reads_or_writes_bufs(sub.stmt)  # type: ignore[union-attr]
+        for buid in sorted((reads | writes) & self._dirty_bufs):
           self._sync_buf(buid, out)
       else:
         for ex in ssa_stmt_reads(sub):
           self._sync_for_expr(ex, out)
-        if isinstance(sub, ssa.Reduce):
-          for f in sub.folds:
+          if not self._dirty_bufs:
+            return
+        if type(sub) is ssa.Reduce:
+          for f in sub.folds:  # type: ignore[union-attr]
             for cst in f.combine:
               reads, writes = _stmt_reads_or_writes_bufs(cst)
-              for buid in sorted(reads | writes):
+              for buid in sorted((reads | writes) & self._dirty_bufs):
                 self._sync_buf(buid, out)
-        elif isinstance(sub, ssa.Recur) and sub.scan_fold is not None:
-          for cst in sub.scan_fold.combine:
+        elif type(sub) is ssa.Recur and sub.scan_fold is not None:  # type: ignore[union-attr]
+          for cst in sub.scan_fold.combine:  # type: ignore[union-attr]
             reads, writes = _stmt_reads_or_writes_bufs(cst)
-            for buid in sorted(reads | writes):
+            for buid in sorted((reads | writes) & self._dirty_bufs):
               self._sync_buf(buid, out)
 
   def _expand_mul_factors(self, e: ir.Expr, stop_uids: set[int] | None = None, depth: int = 0) -> list[ir.Expr]:
@@ -1176,7 +1210,11 @@ class _Lifter:
   ) -> tuple[list[ssa.Stmt], ssa.Map, ssa.Val, tuple[ir.Expr, ...]] | None:
     """Lift a matched ``Alloc + setup + IndexMap`` into ``(lifted_setup, ssa.Map, res_val, lifted_shape)``."""
     has_inner_alloc = any(isinstance(st, ir.Alloc) for st in prefix)
-    snap = (dict(self.buf_states), dict(self.var_to_ssa), dict(self.val_to_ir_var)) if has_inner_alloc else None
+    snap = (
+      (dict(self.buf_states), set(self._dirty_bufs), dict(self.var_to_ssa), dict(self.val_to_ir_var))
+      if has_inner_alloc
+      else None
+    )
     pre_stmts: list[ssa.Stmt] = []
     for st in setup:
       assert isinstance(st, ir.Assign)
@@ -1200,7 +1238,7 @@ class _Lifter:
         self.buf_states.pop(buid, None)
       if self._stmts_use_raw_bufs(body, (yield_val,), local_buf_uids):
         assert snap is not None
-        self.buf_states, self.var_to_ssa, self.val_to_ir_var = snap
+        self.buf_states, self._dirty_bufs, self.var_to_ssa, self.val_to_ir_var = snap
         return None
     res_ty = TensorType(alloc.var.type.elt, lifted_shape)
     res_val = self._fresh_ssa(alloc.var.name, res_ty)
@@ -1417,6 +1455,7 @@ class _Lifter:
               dirty_ssa=True,
               has_backing_alloc=False,
             )
+            self._dirty_bufs.add(s.var.uid)
             i = end_idx + 1
             continue
 
@@ -1477,6 +1516,7 @@ class _Lifter:
             dirty_ssa=True,
             has_backing_alloc=False,
           )
+          self._dirty_bufs.add(s.var.uid)
           i = end_idx + 1
           continue
 
@@ -1548,6 +1588,7 @@ class _Lifter:
           dirty_ssa=True,
           has_backing_alloc=False,
         )
+        self._dirty_bufs.add(s.out.uid)
         i += 1
         continue
 
@@ -1582,6 +1623,7 @@ class _Lifter:
             dirty_ssa=True,
             has_backing_alloc=False,
           )
+          self._dirty_bufs.add(buf.uid)
         self.buf_states[s.offsets.uid] = _BufState(
           buf_var=s.offsets,
           shape=(ops.iadd(lifted_n, ops.ONE),),
@@ -1594,6 +1636,7 @@ class _Lifter:
           dirty_ssa=True,
           has_backing_alloc=False,
         )
+        self._dirty_bufs.add(s.offsets.uid)
         exp_stmt = ssa.Expand(
           shape=(lifted_n,),
           indices=(s.index,),
@@ -1714,6 +1757,7 @@ class _Lifter:
             st = self.buf_states[u.buf.uid]
             st.current_val = rt
             st.dirty_ssa = True
+            self._dirty_bufs.add(u.buf.uid)
             if st.is_param and not st.disjoint:
               self._sync_aliasing_params(u.buf.uid, out)
           i += 1
@@ -1768,6 +1812,7 @@ class _Lifter:
             out.append(asgn_stmt)
             st.current_val = rt
             st.dirty_ssa = True
+            self._dirty_bufs.add(last_st.buf.uid)
             if st.is_param and not st.disjoint:
               self._sync_aliasing_params(last_st.buf.uid, out)
             i += 1
@@ -1788,6 +1833,7 @@ class _Lifter:
           out.append(SetItem(rt, st.current_val, lifted_coords, lifted_val))
           st.current_val = rt
           st.dirty_ssa = True
+          self._dirty_bufs.add(s.buf.uid)
           if st.is_param and not st.disjoint:
             self._sync_aliasing_params(s.buf.uid, out)
           i += 1

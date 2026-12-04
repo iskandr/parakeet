@@ -1062,14 +1062,13 @@ class HostEmitter(CFamilyEmitter):
     self.block(fn.body, body, 1)
 
     head: list[str] = []
-    # Wide parameter-unpacking dispatch wrappers with outlined subfunctions trigger
-    # expensive -O3 register allocation/GVN in the C compiler; skip optimizing
-    # parakeet_entry itself when it has no direct CPU inner loops (all heavy loops live
-    # in GPU kernels, outlined parakeet_sub_* functions, or separate parakeet_par_* workers).
+    # Wide parameter-unpacking or huge dispatch wrappers trigger expensive -O3
+    # register allocation/GVN in the C compiler; skip optimizing parakeet_entry
+    # itself when it has no direct CPU inner loops (all heavy loops live in GPU
+    # kernels, outlined parakeet_sub_* functions, or separate parakeet_body_* workers).
     entry_noopt = (
       config.opt_level > 0
-      and len(fn.subfunctions) > 0
-      and len(fn.params) > 48
+      and ((len(fn.subfunctions) > 0 and len(fn.params) > 48) or len(body) > 500)
       and (self.device is not None or not _entry_has_cpu_loops(fn.body, self.loop_info))
     )
     if entry_noopt:
@@ -1192,7 +1191,7 @@ class CModule:
       if (device is not None and config.opt_level > 0)
       else None
     )
-    self.path = toolchain.compile_shared(self.source, opt_level=gpu_opt)
+    self.path = toolchain.compile_shared(self.source, opt_level=gpu_opt, prelude=PRELUDE)
     self.lib = toolchain.load(self.path)
     self.entry = self.lib.parakeet_entry
     self.entry.restype = ctypes.c_int32
