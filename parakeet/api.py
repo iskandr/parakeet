@@ -870,6 +870,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       shape_specialization=config.shape_specialization,
       fast_math=config.fast_math,
       verify=config.verify_analysis,
+      ad_engine=config.ad_engine,
     )
 
   def _build_options(self, backend: Backend) -> Options:

@@ -388,7 +388,7 @@ def _clone_ssa_stmt(
 
   if isinstance(s, ssa.LiteralTensor):
     fv = None if s.fill_value is None else subst_ssa_expr(s.fill_value, vm, sm)
-    return ssa.LiteralTensor(_fresh_val(s.result), fill_value=fv, zero=s.zero, stack=s.stack)
+    return ssa.LiteralTensor(_fresh_val(s.result), fill_value=fv, zero=s.zero, stack=s.stack, backing_buf=s.backing_buf)
 
   if isinstance(s, ssa.Check):
     return ssa.Check(
@@ -624,7 +624,187 @@ def _clone_ssa_stmt(
     )
     return ssa.If(cond, then_b, else_b, phis)
 
+  if isinstance(s, ssa.StopGrad):
+    val = subst_ssa_expr(s.value, vm, sm)
+    return ssa.StopGrad(_fresh_val(s.result), val)
+
+  if isinstance(s, ssa.Checkpoint):
+    bvm, bsm = dict(vm), dict(sm)
+    body = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.body]
+    yields = tuple(subst_ssa_expr(y, bvm, bsm) for y in s.yields)
+    results = tuple(_fresh_val(r) for r in s.results)
+    return ssa.Checkpoint(body=body, results=results, yields=yields)
+
+  if isinstance(s, ssa.CustomAD):
+    inps = tuple(subst_ssa_expr(a, vm, sm) for a in s.inputs)
+    bvm, bsm = dict(vm), dict(sm)
+    pbody = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.primal_body]
+    pyields = tuple(subst_ssa_expr(y, bvm, bsm) for y in s.primal_yields)
+    ryields = tuple(subst_ssa_expr(y, bvm, bsm) for y in s.residual_yields)
+    # Clone scalar residuals first so tensor outputs/residuals whose shapes reference exported dim residuals
+    # receive the cloned ssa.Val dims!
+    resids_list: list[ssa.Val | None] = [None] * len(s.residuals)
+    for k, r in enumerate(s.residuals):
+      if r.is_scalar:
+        resids_list[k] = _fresh_val(r)
+    outs = tuple(_fresh_val(o) for o in s.outputs)
+    for k, r in enumerate(s.residuals):
+      if resids_list[k] is None:
+        resids_list[k] = _fresh_val(r)
+    resids = tuple(resids_list)  # type: ignore[arg-type]
+    return ssa.CustomAD(
+      name=s.name,
+      inputs=inps,
+      outputs=outs,
+      primal_body=pbody,
+      primal_yields=pyields,
+      residuals=resids,
+      residual_yields=ryields,
+      vjp_rule=s.vjp_rule,
+      jvp_rule=s.jvp_rule,
+    )
+
+  if isinstance(s, ssa.ForRange):
+    start = subst_ssa_expr(s.start, vm, sm)
+    stop = subst_ssa_expr(s.stop, vm, sm)
+    step = subst_ssa_expr(s.step, vm, sm)
+    nv = ir.Var(s.var.name, s.var.type)
+    bvm, bsm = dict(vm), dict(sm)
+    bvm[s.var.uid] = nv
+    carry_inits: list[ir.Expr] = []
+    carry_iters: list[ssa.Val] = []
+    for c in s.carries:
+      carry_inits.append(subst_ssa_expr(c.init, vm, sm))
+      ni = ssa.Val(f"{c.iter_arg.name}{suffix}", _clone_ssa_ty(c.iter_arg.ty, vm, sm))
+      bsm[c.iter_arg.uid] = ni
+      carry_iters.append(ni)
+    body = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.body]
+    new_carries: list[ssa.LoopCarry] = []
+    for c, ci, it in zip(s.carries, carry_inits, carry_iters):
+      nx = subst_ssa_expr(c.next_val, bvm, bsm)
+      nr = _fresh_val(c.result)
+      new_carries.append(ssa.LoopCarry(ci, it, nx, nr))
+    return ssa.ForRange(nv, start, stop, step, body, s.simd, s.reduction, None, tuple(new_carries))
+
+  if isinstance(s, ssa.While):
+    bvm, bsm = dict(vm), dict(sm)
+    carry_inits_w: list[ir.Expr] = []
+    carry_iters_w: list[ssa.Val] = []
+    for c in s.carries:
+      carry_inits_w.append(subst_ssa_expr(c.init, vm, sm))
+      ni = ssa.Val(f"{c.iter_arg.name}{suffix}", _clone_ssa_ty(c.iter_arg.ty, vm, sm))
+      bsm[c.iter_arg.uid] = ni
+      carry_iters_w.append(ni)
+    cbody = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.cond_body]
+    cond = None if s.cond is None else subst_ssa_expr(s.cond, bvm, bsm)
+    body = [_clone_ssa_stmt(st, bvm, bsm, suffix=suffix) for st in s.body]
+    new_carries_w: list[ssa.LoopCarry] = []
+    for c, ci, it in zip(s.carries, carry_inits_w, carry_iters_w):
+      nx = subst_ssa_expr(c.next_val, bvm, bsm)
+      nr = _fresh_val(c.result)
+      new_carries_w.append(ssa.LoopCarry(ci, it, nx, nr))
+    return ssa.While(body, None, cond, cbody, tuple(new_carries_w))
+
+  if isinstance(s, ssa.BridgeFromBuf):
+    buf_e = subst_ssa_expr(s.buf, vm, sm)
+    assert isinstance(buf_e, ir.Var)
+    off_e = subst_ssa_expr(s.offset, vm, sm)
+    str_es = None if s.strides is None else tuple(subst_ssa_expr(se, vm, sm) for se in s.strides)
+    nr = _fresh_val(s.result)
+    return ssa.BridgeFromBuf(nr, buf_e, offset=off_e, strides=str_es, writable=s.writable)
+
+  if isinstance(s, ssa.BridgeToBuf):
+    t_e = subst_ssa_expr(s.tensor, vm, sm)
+    assert isinstance(t_e, ssa.Val)
+    buf_e = subst_ssa_expr(s.buf, vm, sm)
+    if not isinstance(buf_e, ir.Var):
+      buf_e = s.buf
+    off_e = None if s.offset is None else subst_ssa_expr(s.offset, vm, sm)
+    str_es = None if s.strides is None else tuple(subst_ssa_expr(se, vm, sm) for se in s.strides)
+    return ssa.BridgeToBuf(t_e, buf_e, offset=off_e, strides=str_es, define_buf=s.define_buf)
+
+  if isinstance(s, ssa.LegacyStmt):
+    return ssa.LegacyStmt(_subst_legacy_ir_stmt(s.stmt, vm, sm))
+
   raise UnsupportedError(f"SSA autodiff does not support cloning {type(s).__name__}")
+
+
+def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
+  """Substitute outer ``vm``/``sm`` into an opaque ``ssa.LegacyStmt`` (inside ``CustomAD.primal_body``)."""
+
+  def se(e: ir.Expr) -> ir.Expr:
+    return subst_ssa_expr(e, vm, sm)
+
+  if isinstance(s, ir.Assign):
+    return ir.Assign(s.var, se(s.value))
+  if isinstance(s, ir.Alloc):
+    return ir.Alloc(s.var, se(s.count), s.zero, s.stack)
+  if isinstance(s, ir.Store):
+    buf_e = se(s.buf)
+    return ir.Store(buf_e if isinstance(buf_e, ir.Var) else s.buf, se(s.index), se(s.value), s.atomic)
+  if isinstance(s, ir.Check):
+    return ir.Check(se(s.cond), s.err, tuple(se(a) for a in s.args))
+  if isinstance(s, ir.If):
+    return ir.If(
+      se(s.cond),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.then],
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.orelse],
+    )
+  if isinstance(s, ir.ForRange):
+    return ir.ForRange(
+      s.var,
+      se(s.start),
+      se(s.stop),
+      se(s.step),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      s.scope,
+      s.simd,
+      s.reduction,
+    )
+  if isinstance(s, ir.While):
+    return ir.While([_subst_legacy_ir_stmt(st, vm, sm) for st in s.body], s.scope)
+  if isinstance(s, ir.IndexMap):
+    return ir.IndexMap(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      s.scope,
+      s.ordered,
+      s.parallel,
+      s.loc,
+      s.warp_reduce,
+      s.schedule,
+      s.column_reduce,
+    )
+  if isinstance(s, ir.IndexReduce):
+    return ir.IndexReduce(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      [
+        ir.Fold(
+          f.result,
+          se(f.value),
+          f.a,
+          f.b,
+          [_subst_legacy_ir_stmt(cs, vm, sm) for cs in f.combine],
+          se(f.combined),
+          None if f.init is None else se(f.init),
+          f.op,
+          f.empty,
+          f.carries,
+        )
+        for f in s.folds
+      ],
+      s.scope,
+      s.home,
+      s.parallel,
+      s.loc,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.pre],
+      None if s.where is None else se(s.where),
+      s.schedule,
+    )
+  return s
 
 
 def _clone_ssa_block(
@@ -678,22 +858,33 @@ def _normalize_ssa_for_ad(fn: ssa.Function) -> ssa.Function:
     else:
       new_params.append(p)
 
+  ssa_sm: dict[int, ir.Expr] = {}
   if var_to_ssa:
-    body = _clone_ssa_block(body, var_to_ssa, {})
+    body = _clone_ssa_block(body, var_to_ssa, ssa_sm)
 
   new_results: list[ssa.Val | ir.Expr | ir.ArrayResult] = []
   for r in fn.results:
     if isinstance(r, ir.ArrayResult):
       if isinstance(r.buf, ssa.Val):
-        new_results.append(r.buf)
+        new_results.append(ssa_sm.get(r.buf.uid, r.buf))
       elif isinstance(r.buf, ir.Var) and r.buf.uid in buf_to_ssa:
-        new_results.append(buf_to_ssa[r.buf.uid])
+        bval = buf_to_ssa[r.buf.uid]
+        new_results.append(ssa_sm.get(bval.uid, bval))
       else:
         raise UnsupportedError(f"cannot normalize ArrayResult {r!r} for SSA autodiff")
     elif isinstance(r, ir.Expr):
-      new_results.append(subst_ssa_expr(r, var_to_ssa, {}))
+      new_results.append(subst_ssa_expr(r, var_to_ssa, ssa_sm))
     else:
       new_results.append(r)
+
+  new_layouts: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...]]] = {}
+  for uid, (off_e, str_es) in fn.param_layouts.items():
+    mapped = ssa_sm.get(uid)
+    out_uid = mapped.uid if isinstance(mapped, ssa.Val) else uid
+    new_layouts[out_uid] = (
+      subst_ssa_expr(off_e, var_to_ssa, ssa_sm),
+      tuple(subst_ssa_expr(se, var_to_ssa, ssa_sm) for se in str_es),
+    )
 
   return ssa.Function(
     name=fn.name,
@@ -706,6 +897,809 @@ def _normalize_ssa_for_ad(fn: ssa.Function) -> ssa.Function:
     order_guards=list(fn.order_guards),
     dim_guards=set(fn.dim_guards),
     subfunctions=list(fn.subfunctions),
+    param_layouts=new_layouts,
+  )
+
+
+def _inline_local_consts_to_expr(stmts: list[ssa.Stmt], expr: ir.Expr) -> ir.Expr | None:
+  """Fold a short pure ``ssa.Const`` chain into a single expression if each def is used <= 2 times."""
+  if not stmts:
+    return expr
+  if not all(isinstance(st, ssa.Const) for st in stmts) or len(stmts) > 6:
+    return None
+  # Count uses of each local ssa.Val to avoid exponential blowup
+  uses: dict[int, int] = {}
+  for st in stmts:
+    assert isinstance(st, ssa.Const)
+    for n in walk_ssa_expr(st.value):
+      if isinstance(n, ssa.Val):
+        uses[n.uid] = uses.get(n.uid, 0) + 1
+  for n in walk_ssa_expr(expr):
+    if isinstance(n, ssa.Val):
+      uses[n.uid] = uses.get(n.uid, 0) + 1
+  sm: dict[int, ir.Expr] = {}
+  for st in stmts:
+    assert isinstance(st, ssa.Const)
+    if uses.get(st.result.uid, 0) > 2:
+      return None
+    sm[st.result.uid] = subst_ssa_expr(st.value, {}, sm)
+  return subst_ssa_expr(expr, {}, sm)
+
+
+def _subst_tensor_get_in_expr(e: ir.Expr, target_uid: int, indices: tuple[ir.Var, ...], yield_expr: ir.Expr) -> ir.Expr:
+  if isinstance(e, TensorGet):
+    new_coords = tuple(_subst_tensor_get_in_expr(c, target_uid, indices, yield_expr) for c in e.coords)
+    if e.tensor.uid == target_uid and len(new_coords) == len(indices):
+      vm = {iv.uid: c for iv, c in zip(indices, new_coords)}
+      return subst_ssa_expr(yield_expr, vm, {})
+    return TensorGet(e.tensor, new_coords)
+  if isinstance(e, ir.Prim):
+    return ir.Prim(e.op, tuple(_subst_tensor_get_in_expr(a, target_uid, indices, yield_expr) for a in e.args), e.type)
+  if isinstance(e, ir.Cast):
+    return ir.Cast(_subst_tensor_get_in_expr(e.arg, target_uid, indices, yield_expr), e.type)
+  if isinstance(e, ir.RtCall):
+    return ir.RtCall(
+      e.name, tuple(_subst_tensor_get_in_expr(a, target_uid, indices, yield_expr) for a in e.args), e.type, e.pure
+    )
+  return e
+
+
+def _subst_tensor_get_in_stmt(
+  st: ssa.Stmt, target_uid: int, indices: tuple[ir.Var, ...], yield_expr: ir.Expr
+) -> ssa.Stmt:
+  def se(e: ir.Expr) -> ir.Expr:
+    return _subst_tensor_get_in_expr(e, target_uid, indices, yield_expr)
+
+  if isinstance(st, ssa.Const):
+    return ssa.Const(st.result, se(st.value), ir_var=st.ir_var)
+  if isinstance(st, ssa.Check):
+    return ssa.Check(se(st.cond), st.err, tuple(se(a) for a in st.args))
+  if isinstance(st, ssa.Map):
+    return ssa.Map(
+      shape=st.shape,
+      indices=st.indices,
+      body=[_subst_tensor_get_in_stmt(b, target_uid, indices, yield_expr) for b in st.body],
+      results=st.results,
+      yields=tuple(se(y) for y in st.yields),
+      ordered=st.ordered,
+      parallel=st.parallel,
+      loc=st.loc,
+    )
+  if isinstance(st, ssa.Reduce):
+    new_folds = tuple(
+      ir.Fold(
+        result=f.result,
+        value=se(f.value),
+        a=f.a,
+        b=f.b,
+        combine=f.combine,
+        combined=f.combined,
+        init=None if f.init is None else se(f.init),
+        op=f.op,
+        empty=None if f.empty is None else se(f.empty),
+        carries=tuple(
+          ir.Carry(
+            result=c.result,
+            value=se(c.value),
+            a=c.a,
+            b=c.b,
+            combined=c.combined,
+            init=None if c.init is None else se(c.init),
+            empty=None if c.empty is None else se(c.empty),
+          )
+          for c in f.carries
+        ),
+      )
+      for f in st.folds
+    )
+    return ssa.Reduce(
+      shape=st.shape,
+      indices=st.indices,
+      folds=new_folds,
+      body=[_subst_tensor_get_in_stmt(b, target_uid, indices, yield_expr) for b in st.body],
+      results=st.results,
+      where=None if st.where is None else se(st.where),
+      pre=[_subst_tensor_get_in_stmt(b, target_uid, indices, yield_expr) for b in st.pre],
+      parallel=st.parallel,
+      loc=st.loc,
+    )
+  return st
+
+
+def _only_read_via_tensor_get_in_map_reduce(
+  stmts: list[ssa.Stmt], target_uid: int, max_iter_rank: int | None = None
+) -> bool:
+  """Return True if every read of ``target_uid`` in ``stmts`` is a ``TensorGet`` inside top-level ``Map``/``Reduce``
+  whose iteration rank does not exceed ``max_iter_rank`` (prevents re-evaluating ``exp``/``div`` inside a
+  higher-rank contraction like ``P @ V``!)."""
+  for st in stmts:
+    reads_target = any(
+      isinstance(n, ssa.Val) and n.uid == target_uid
+      for sub in walk_ssa_stmts([st])
+      for e in ssa_stmt_reads(sub)
+      for n in walk_ssa_expr(e)
+    )
+    if not reads_target:
+      continue
+    if not isinstance(st, (ssa.Map, ssa.Reduce)):
+      return False
+    if max_iter_rank is not None:
+      if isinstance(st, ssa.Map):
+        # Check if read occurs inside a nested ssa.Reduce (adds reduce rank!)
+        for b in st.body:
+          if isinstance(b, ssa.Reduce):
+            if any(
+              isinstance(n, ssa.Val) and n.uid == target_uid
+              for sub_r in walk_ssa_stmts([b])
+              for e in ssa_stmt_reads(sub_r)
+              for n in walk_ssa_expr(e)
+            ):
+              if len(st.shape) + len(b.shape) > max_iter_rank:
+                return False
+        if len(st.shape) > max_iter_rank:
+          return False
+      elif isinstance(st, ssa.Reduce) and len(st.shape) > max_iter_rank:
+        return False
+    for sub in walk_ssa_stmts([st]):
+      if not isinstance(sub, (ssa.Map, ssa.Reduce, ssa.Const, ssa.Check)):
+        return False
+
+      # Verify every occurrence of target_uid is strictly as TensorGet.tensor (never bare)
+      def _check_e(e: ir.Expr) -> bool:
+        if isinstance(e, ssa.Val):
+          return e.uid != target_uid
+        if isinstance(e, TensorGet):
+          return all(_check_e(c) for c in e.coords)
+        if isinstance(e, ir.Prim):
+          return all(_check_e(a) for a in e.args)
+        if isinstance(e, ir.Cast):
+          return _check_e(e.arg)
+        if isinstance(e, ir.RtCall):
+          return all(_check_e(a) for a in e.args)
+        return True
+
+      for e in ssa_stmt_reads(sub):
+        if not _check_e(e):
+          return False
+  return True
+
+
+def _extract_single_reduce_map_expr(
+  st: ssa.Stmt, expected_op: str
+) -> tuple[ssa.Map, ssa.Reduce, ir.Fold, ir.Expr] | None:
+  """Match ``Map(outer_shape, idx, [Reduce(red_shape, ridx, [Fold(op=expected_op)], ...)], (res,), (r_val,))``."""
+  if not isinstance(st, ssa.Map) or len(st.results) != 1 or len(st.yields) != 1:
+    return None
+  if len(st.body) != 1 or not isinstance(st.body[0], ssa.Reduce):
+    return None
+  red = st.body[0]
+  if len(red.folds) != 1 or len(red.results) != 1 or red.pre:
+    return None
+  f = red.folds[0]
+  if f.op != expected_op or f.carries or f.combine:
+    return None
+  if not (isinstance(st.yields[0], ssa.Val) and st.yields[0].uid == red.results[0].uid):
+    return None
+  val_e = _inline_local_consts_to_expr(red.body, f.value)
+  if val_e is None:
+    return None
+  return st, red, f, val_e
+
+
+def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
+  """Pure general SSA pre-AD simplification (zero domain-specific matchers):
+
+  1. Hoist loop-invariant nested ``ssa.Reduce`` out of higher-rank ``ssa.Map``
+     (eliminates redundant ``O(T^3)`` reductions inside broadcast maps like ``scores - max(scores)``).
+  2. Inline cheap pure elementwise rank >= 2 ``ssa.Map`` intermediates into
+     downstream ``ssa.Map`` / ``ssa.Reduce`` consumers.
+  3. Fuse 2-pass ``max`` + ``sum(exp(x - m))`` reductions over identical domains
+     into 1-pass associative ``online_lse`` (enabling zero-``O(T^2)`` saved residuals in ``ssa_vjp``).
+  """
+  fn = _normalize_ssa_for_ad(fn)
+  body = list(fn.body)
+  result_uids = {r.uid for r in fn.results if isinstance(r, ssa.Val)}
+
+  # Pass 1: Hoist loop-invariant nested ssa.Reduce out of ssa.Map
+  new_body: list[ssa.Stmt] = []
+  # Pass 0: Unnest / hoist inner ssa.Map statements out of outer ssa.Map bodies!
+  # (Stage 2a lifts inner Alloc+IndexMap inside Map into nested ssa.Map; hoisting flattens them
+  # into top-level ssa.Maps so both VJP and JVP differentiate them natively with 0 fallbacks.)
+  unnest_changed = True
+  while unnest_changed:
+    unnest_changed = False
+    next_body: list[ssa.Stmt] = []
+    for st in body:
+      if not isinstance(st, ssa.Map) or not any(isinstance(b, ssa.Map) for b in st.body):
+        next_body.append(st)
+        continue
+      idx_pos = {iv.uid: k for k, iv in enumerate(st.indices)}
+      const_defs: dict[int, ssa.Const] = {b.result.uid: b for b in st.body if isinstance(b, ssa.Const)}
+      hoisted_maps: list[ssa.Stmt] = []
+      rem_stmts: list[ssa.Stmt] = []
+      # Map hoisted inner tensor uid -> (new_tensor_val, prefix_outer_indices)
+      hoisted_tget_map: dict[int, tuple[ssa.Val, tuple[ir.Var, ...]]] = {}
+
+      def _rewrite_tget_expr(e: ir.Expr) -> ir.Expr:
+        if isinstance(e, TensorGet):
+          nc = tuple(_rewrite_tget_expr(c) for c in e.coords)
+          if e.tensor.uid in hoisted_tget_map:
+            new_t, pref_idx = hoisted_tget_map[e.tensor.uid]
+            return TensorGet(new_t, (*pref_idx, *nc))
+          return e if all(a is b for a, b in zip(nc, e.coords)) else TensorGet(e.tensor, nc)
+        if isinstance(e, ir.Prim):
+          na = tuple(_rewrite_tget_expr(a) for a in e.args)
+          return e if all(a is b for a, b in zip(na, e.args)) else ir.Prim(e.op, na, e.type)
+        if isinstance(e, ir.Cast):
+          na = _rewrite_tget_expr(e.arg)
+          return e if na is e.arg else ir.Cast(na, e.type)
+        if isinstance(e, ir.RtCall):
+          na = tuple(_rewrite_tget_expr(a) for a in e.args)
+          return e if all(a is b for a, b in zip(na, e.args)) else ir.RtCall(e.name, na, e.type, e.pure)
+        return e
+
+      def _rewrite_tget_stmt(stmt: ssa.Stmt) -> ssa.Stmt:
+        if isinstance(stmt, ssa.Const):
+          return ssa.Const(stmt.result, _rewrite_tget_expr(stmt.value), ir_var=stmt.ir_var)
+        if isinstance(stmt, ssa.Check):
+          return ssa.Check(_rewrite_tget_expr(stmt.cond), stmt.err, tuple(_rewrite_tget_expr(a) for a in stmt.args))
+        if isinstance(stmt, ssa.Map):
+          return ssa.Map(
+            tuple(_rewrite_tget_expr(d) for d in stmt.shape),
+            stmt.indices,
+            [_rewrite_tget_stmt(x) for x in stmt.body],
+            stmt.results,
+            tuple(_rewrite_tget_expr(y) for y in stmt.yields),
+            ordered=stmt.ordered,
+            parallel=stmt.parallel,
+            schedule_hint=stmt.schedule_hint,
+            loc=stmt.loc,
+          )
+        if isinstance(stmt, ssa.Reduce):
+          nfolds = tuple(
+            ir.Fold(
+              result=f.result,
+              value=_rewrite_tget_expr(f.value),
+              a=f.a,
+              b=f.b,
+              combine=f.combine,
+              combined=f.combined,
+              init=None if f.init is None else _rewrite_tget_expr(f.init),
+              op=f.op,
+              empty=None if f.empty is None else _rewrite_tget_expr(f.empty),
+              carries=tuple(
+                ir.Carry(
+                  result=c.result,
+                  value=_rewrite_tget_expr(c.value),
+                  a=c.a,
+                  b=c.b,
+                  combined=c.combined,
+                  init=None if c.init is None else _rewrite_tget_expr(c.init),
+                  empty=None if c.empty is None else _rewrite_tget_expr(c.empty),
+                )
+                for c in f.carries
+              ),
+            )
+            for f in stmt.folds
+          )
+          return ssa.Reduce(
+            tuple(_rewrite_tget_expr(d) for d in stmt.shape),
+            stmt.indices,
+            nfolds,
+            [_rewrite_tget_stmt(x) for x in stmt.body],
+            stmt.results,
+            where=None if stmt.where is None else _rewrite_tget_expr(stmt.where),
+            pre=[_rewrite_tget_stmt(x) for x in stmt.pre],
+            parallel=stmt.parallel,
+            schedule_hint=stmt.schedule_hint,
+            loc=stmt.loc,
+          )
+        if isinstance(stmt, ssa.If):
+          return ssa.If(
+            _rewrite_tget_expr(stmt.cond),
+            [_rewrite_tget_stmt(x) for x in stmt.then],
+            [_rewrite_tget_stmt(x) for x in stmt.orelse],
+            tuple(ssa.Phi(p.result, _rewrite_tget_expr(p.then_val), _rewrite_tget_expr(p.else_val)) for p in stmt.phis),
+          )
+        return stmt
+
+      hoisted_this = False
+      for b_idx, b in enumerate(st.body):
+        b_rw = _rewrite_tget_stmt(b) if hoisted_tget_map else b
+        if not isinstance(b_rw, ssa.Map):
+          rem_stmts.append(b_rw)
+          continue
+        # Check b_rw.shape does not depend on st.indices or local defs
+        local_nonconst_uids = {
+          d.uid for prev in rem_stmts if not isinstance(prev, ssa.Const) for d in ssa_stmt_defs(prev)
+        }
+        shape_ok = True
+        for d in b_rw.shape:
+          for n in walk_ssa_expr(d):
+            if (isinstance(n, ir.Var) and n.uid in idx_pos) or (
+              isinstance(n, ssa.Val) and (n.uid in const_defs or n.uid in local_nonconst_uids)
+            ):
+              shape_ok = False
+        if not shape_ok:
+          rem_stmts.append(b_rw)
+          continue
+        # Ensure all results of b_rw are only accessed via TensorGet in subsequent stmts/yields
+        res_uids_b = {r.uid for r in b_rw.results}
+        only_tget = True
+        for later_st in st.body[b_idx + 1 :]:
+          for sub in walk_ssa_stmts([later_st]):
+            for e in ssa_stmt_reads(sub):
+              if isinstance(e, ssa.Val) and e.uid in res_uids_b:
+                only_tget = False
+              else:
+                # Walk checking bare occurrences outside TensorGet.tensor
+                stack_e = [e]
+                while stack_e:
+                  cur_e = stack_e.pop()
+                  if isinstance(cur_e, ssa.Val) and cur_e.uid in res_uids_b:
+                    only_tget = False
+                    break
+                  if isinstance(cur_e, TensorGet):
+                    stack_e.extend(cur_e.coords)
+                  else:
+                    stack_e.extend(ssa.ssa_expr_children(cur_e))
+        for y in st.yields:
+          if isinstance(y, ssa.Val) and y.uid in res_uids_b:
+            only_tget = False
+        if not only_tget:
+          rem_stmts.append(b_rw)
+          continue
+
+        dep_consts_m: list[ssa.Const] = []
+        seen_dm: set[int] = set()
+        used_axes_m: set[int] = set()
+        can_h_m = True
+
+        def _scan_m(e: ir.Expr) -> None:
+          nonlocal can_h_m
+          for n in walk_ssa_expr(e):
+            if isinstance(n, ir.Var) and n.uid in idx_pos:
+              used_axes_m.add(idx_pos[n.uid])
+            elif isinstance(n, ssa.Val) and n.uid in const_defs and n.uid not in seen_dm:
+              seen_dm.add(n.uid)
+              c_st = const_defs[n.uid]
+              _scan_m(c_st.value)
+              dep_consts_m.append(c_st)
+            elif isinstance(n, ssa.Val) and n.uid in local_nonconst_uids:
+              can_h_m = False
+
+        for sub in walk_ssa_stmts([b_rw]):
+          for e in ssa_stmt_reads(sub):
+            _scan_m(e)
+        if not can_h_m:
+          rem_stmts.append(b_rw)
+          continue
+
+        kept_axes_m = sorted(used_axes_m)
+        kept_shape_m = tuple(st.shape[ax] for ax in kept_axes_m)
+        kept_orig_idx_m = tuple(st.indices[ax] for ax in kept_axes_m)
+        kept_new_idx_m = tuple(ir.Var(f"hm_{st.indices[ax].name}", st.indices[ax].type) for ax in kept_axes_m)
+        in_new_idx_m = tuple(ir.Var(f"hm_{iv.name}", iv.type) for iv in b_rw.indices)
+        hm_vm: dict[int, ir.Expr] = {
+          **{ov.uid: nv for ov, nv in zip(kept_orig_idx_m, kept_new_idx_m)},
+          **{ov.uid: nv for ov, nv in zip(b_rw.indices, in_new_idx_m)},
+        }
+        hm_sm: dict[int, ir.Expr] = {}
+        hm_body: list[ssa.Stmt] = [_clone_ssa_stmt(dc, hm_vm, hm_sm, suffix="_hm") for dc in dep_consts_m]
+        for ib in b_rw.body:
+          hm_body.append(_clone_ssa_stmt(ib, hm_vm, hm_sm, suffix="_hm"))
+        hm_yields = tuple(subst_ssa_expr(y, hm_vm, hm_sm) for y in b_rw.yields)
+        full_shape_m = (*kept_shape_m, *b_rw.shape)
+        full_idx_m = (*kept_new_idx_m, *in_new_idx_m)
+        hm_results: list[ssa.Val] = []
+        for orig_r in b_rw.results:
+          nt = ssa.Val(f"un_{orig_r.name}", TensorType(orig_r.dtype, full_shape_m))
+          hm_results.append(nt)
+          hoisted_tget_map[orig_r.uid] = (nt, kept_orig_idx_m)
+        hoisted_maps.append(
+          ssa.Map(
+            full_shape_m,
+            full_idx_m,
+            hm_body,
+            tuple(hm_results),
+            hm_yields,
+            ordered=b_rw.ordered,
+            parallel=b_rw.parallel,
+            loc=b_rw.loc,
+          )
+        )
+        hoisted_this = True
+        unnest_changed = True
+
+      if hoisted_this:
+        next_body.extend(hoisted_maps)
+        new_yields_m = tuple(_rewrite_tget_expr(y) for y in st.yields)
+        next_body.append(
+          ssa.Map(
+            st.shape,
+            st.indices,
+            rem_stmts,
+            st.results,
+            new_yields_m,
+            ordered=st.ordered,
+            parallel=st.parallel,
+            schedule_hint=st.schedule_hint,
+            loc=st.loc,
+          )
+        )
+      else:
+        next_body.append(st)
+    body = next_body
+
+  # Pass 1: Hoist loop-invariant nested ssa.Reduce out of rank >= 2 ssa.Map
+  new_body: list[ssa.Stmt] = []
+  for st in body:
+    if not isinstance(st, ssa.Map) or len(st.shape) < 2 or not any(isinstance(b, ssa.Reduce) for b in st.body):
+      new_body.append(st)
+      continue
+    idx_pos = {iv.uid: k for k, iv in enumerate(st.indices)}
+    const_defs: dict[int, ssa.Const] = {b.result.uid: b for b in st.body if isinstance(b, ssa.Const)}
+    hoisted_before: list[ssa.Stmt] = []
+    remaining_body: list[ssa.Stmt] = []
+    repl_sm: dict[int, ir.Expr] = {}
+    hoisted_any = False
+    for b in st.body:
+      if not isinstance(b, ssa.Reduce):
+        remaining_body.append(b)
+        continue
+      # Collect all local deps and map index vars read by b
+      dep_consts: list[ssa.Const] = []
+      seen_dep: set[int] = set()
+      used_map_axes: set[int] = set()
+      can_hoist = True
+
+      def _scan_expr(e: ir.Expr) -> None:
+        nonlocal can_hoist
+        for n in walk_ssa_expr(e):
+          if isinstance(n, ir.Var) and n.uid in idx_pos:
+            used_map_axes.add(idx_pos[n.uid])
+          elif isinstance(n, ssa.Val) and n.uid in const_defs and n.uid not in seen_dep:
+            seen_dep.add(n.uid)
+            c_st = const_defs[n.uid]
+            _scan_expr(c_st.value)
+            dep_consts.append(c_st)
+          elif isinstance(n, ssa.Val) and any(
+            n.uid == d.uid for prev in remaining_body if not isinstance(prev, ssa.Const) for d in ssa_stmt_defs(prev)
+          ):
+            can_hoist = False
+
+      for sub in walk_ssa_stmts([b]):
+        for e in ssa_stmt_reads(sub):
+          _scan_expr(e)
+      if not can_hoist or not (0 < len(used_map_axes) < len(st.shape)):
+        remaining_body.append(b)
+        continue
+      kept_axes = sorted(used_map_axes)
+      kept_shape = tuple(st.shape[ax] for ax in kept_axes)
+      kept_orig_idx = tuple(st.indices[ax] for ax in kept_axes)
+      kept_new_idx = tuple(ir.Var(f"h_{st.indices[ax].name}", st.indices[ax].type) for ax in kept_axes)
+      h_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(kept_orig_idx, kept_new_idx)}
+      h_sm: dict[int, ir.Expr] = dict(repl_sm)
+      h_body: list[ssa.Stmt] = []
+      for dc in dep_consts:
+        h_body.append(_clone_ssa_stmt(dc, h_vm, h_sm, suffix="_h"))
+      h_red = _clone_ssa_stmt(b, h_vm, h_sm, suffix="_h")
+      assert isinstance(h_red, ssa.Reduce)
+      h_body.append(h_red)
+      h_res_tensors: list[ssa.Val] = []
+      for orig_r, _new_r in zip(b.results, h_red.results):
+        ht = ssa.Val(f"hoist_{orig_r.name}", TensorType(orig_r.dtype, kept_shape))
+        h_res_tensors.append(ht)
+        repl_sm[orig_r.uid] = TensorGet(ht, kept_orig_idx)
+      hoisted_before.append(ssa.Map(kept_shape, kept_new_idx, h_body, tuple(h_res_tensors), h_red.results))
+      hoisted_any = True
+
+    if hoisted_any:
+      new_body.extend(hoisted_before)
+      # Drop dead local consts whose only consumer was the hoisted reduce
+      rem_sm = dict(repl_sm)
+      rem_final = [_clone_ssa_stmt(b, {}, rem_sm) for b in remaining_body]
+      new_yields = tuple(subst_ssa_expr(y, {}, rem_sm) for y in st.yields)
+      # Prune dead ssa.Const statements inside rem_final
+      live_inner: set[int] = set()
+      for y in new_yields:
+        for n in walk_ssa_expr(y):
+          if isinstance(n, ssa.Val):
+            live_inner.add(n.uid)
+      pruned_rem: list[ssa.Stmt] = []
+      for b in reversed(rem_final):
+        if isinstance(b, ssa.Const) and b.result.uid not in live_inner:
+          continue
+        pruned_rem.append(b)
+        for sub in walk_ssa_stmts([b]):
+          for e in ssa_stmt_reads(sub):
+            for n in walk_ssa_expr(e):
+              if isinstance(n, ssa.Val):
+                live_inner.add(n.uid)
+      pruned_rem.reverse()
+      new_body.append(
+        ssa.Map(
+          st.shape,
+          st.indices,
+          pruned_rem,
+          st.results,
+          new_yields,
+          ordered=st.ordered,
+          parallel=st.parallel,
+          schedule_hint=st.schedule_hint,
+          loc=st.loc,
+        )
+      )
+    else:
+      new_body.append(st)
+  body = new_body
+
+  # Pass 1b: Hoist any nested ssa.Reduce out of a top-level ssa.Reduce into an upstream ssa.Map!
+  # (Handles e.g. `for v in x.ravel(): s += np.sum(w * v)` lifted by loop_lift into Reduce-in-Reduce!)
+  hoisted_red_body: list[ssa.Stmt] = []
+  for st in body:
+    if not isinstance(st, ssa.Reduce) or not any(isinstance(b, ssa.Reduce) for b in st.body):
+      hoisted_red_body.append(st)
+      continue
+    const_defs_r: dict[int, ssa.Const] = {b.result.uid: b for b in st.body if isinstance(b, ssa.Const)}
+    pre_hoist: list[ssa.Stmt] = []
+    rem_body: list[ssa.Stmt] = []
+    repl_sm_r: dict[int, ir.Expr] = {}
+    did_hoist = False
+    for b in st.body:
+      if not isinstance(b, ssa.Reduce):
+        rem_body.append(b)
+        continue
+      dep_consts_r: list[ssa.Const] = []
+      seen_dr: set[int] = set()
+      can_h = True
+
+      def _scan_r(e: ir.Expr) -> None:
+        nonlocal can_h
+        for n in walk_ssa_expr(e):
+          if isinstance(n, ssa.Val) and n.uid in const_defs_r and n.uid not in seen_dr:
+            seen_dr.add(n.uid)
+            c_st = const_defs_r[n.uid]
+            _scan_r(c_st.value)
+            dep_consts_r.append(c_st)
+          elif isinstance(n, ssa.Val) and any(
+            n.uid == d.uid for prev in rem_body if not isinstance(prev, ssa.Const) for d in ssa_stmt_defs(prev)
+          ):
+            can_h = False
+
+      for sub in walk_ssa_stmts([b]):
+        for e in ssa_stmt_reads(sub):
+          _scan_r(e)
+      if not can_h:
+        rem_body.append(b)
+        continue
+      m_idx = tuple(ir.Var(f"hr_{iv.name}", iv.type) for iv in st.indices)
+      h_vm_r: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(st.indices, m_idx)}
+      h_sm_r: dict[int, ir.Expr] = dict(repl_sm_r)
+      h_body_r: list[ssa.Stmt] = [_clone_ssa_stmt(dc, h_vm_r, h_sm_r, suffix="_hr") for dc in dep_consts_r]
+      h_red_r = _clone_ssa_stmt(b, h_vm_r, h_sm_r, suffix="_hr")
+      assert isinstance(h_red_r, ssa.Reduce)
+      h_body_r.append(h_red_r)
+      h_res_ts: list[ssa.Val] = []
+      for orig_r, _new_r in zip(b.results, h_red_r.results):
+        ht = ssa.Val(f"hred_{orig_r.name}", TensorType(orig_r.dtype, st.shape))
+        h_res_ts.append(ht)
+        repl_sm_r[orig_r.uid] = TensorGet(ht, st.indices)
+      pre_hoist.append(ssa.Map(st.shape, m_idx, h_body_r, tuple(h_res_ts), h_red_r.results))
+      did_hoist = True
+
+    if did_hoist:
+      hoisted_red_body.extend(pre_hoist)
+      rem_sm_r = dict(repl_sm_r)
+      rem_final_r = [_clone_ssa_stmt(b, {}, rem_sm_r) for b in rem_body]
+      new_folds_r = tuple(
+        ir.Fold(
+          result=f.result,
+          value=subst_ssa_expr(f.value, {}, rem_sm_r),
+          a=f.a,
+          b=f.b,
+          combine=f.combine,
+          combined=f.combined,
+          init=None if f.init is None else subst_ssa_expr(f.init, {}, rem_sm_r),
+          op=f.op,
+          empty=None if f.empty is None else subst_ssa_expr(f.empty, {}, rem_sm_r),
+          carries=tuple(
+            ir.Carry(
+              result=c.result,
+              value=subst_ssa_expr(c.value, {}, rem_sm_r),
+              a=c.a,
+              b=c.b,
+              combined=c.combined,
+              init=None if c.init is None else subst_ssa_expr(c.init, {}, rem_sm_r),
+              empty=None if c.empty is None else subst_ssa_expr(c.empty, {}, rem_sm_r),
+            )
+            for c in f.carries
+          ),
+        )
+        for f in st.folds
+      )
+      live_r: set[int] = set()
+      for nf in new_folds_r:
+        for n in walk_ssa_expr(nf.value):
+          if isinstance(n, ssa.Val):
+            live_r.add(n.uid)
+        for c in nf.carries:
+          for n in walk_ssa_expr(c.value):
+            if isinstance(n, ssa.Val):
+              live_r.add(n.uid)
+      pruned_r: list[ssa.Stmt] = []
+      for b in reversed(rem_final_r):
+        if isinstance(b, ssa.Const) and b.result.uid not in live_r:
+          continue
+        pruned_r.append(b)
+        for sub in walk_ssa_stmts([b]):
+          for e in ssa_stmt_reads(sub):
+            for n in walk_ssa_expr(e):
+              if isinstance(n, ssa.Val):
+                live_r.add(n.uid)
+      pruned_r.reverse()
+      hoisted_red_body.append(
+        ssa.Reduce(
+          st.shape,
+          st.indices,
+          new_folds_r,
+          pruned_r,
+          st.results,
+          where=st.where,
+          pre=st.pre,
+          parallel=st.parallel,
+          schedule_hint=st.schedule_hint,
+          loc=st.loc,
+        )
+      )
+    else:
+      hoisted_red_body.append(st)
+  body = hoisted_red_body
+
+  # Pass 2: Inline cheap pure elementwise rank >= 2 ssa.Map intermediates into downstream Map/Reduce ops
+  changed = True
+  while changed:
+    changed = False
+    for idx_s, st in enumerate(body):
+      if not isinstance(st, ssa.Map) or len(st.results) != 1 or len(st.shape) < 2:
+        continue
+      tv = st.results[0]
+      if tv.uid in result_uids or not tv.is_tensor:
+        continue
+      y_expr = _inline_local_consts_to_expr(st.body, st.yields[0])
+      if y_expr is None:
+        continue
+      # Require y_expr to be small (<= 12 AST nodes) so inlining never blows up code size
+      if sum(1 for _ in walk_ssa_expr(y_expr)) > 14:
+        continue
+      rest = body[idx_s + 1 :]
+      # Pure zero-cost views/transposes (single TensorGet) can always inline; arithmetic/transcendental
+      # maps must not inline into higher-rank contractions (e.g. exp inside P @ V's D-loop).
+      max_r = None if isinstance(y_expr, TensorGet) else len(st.shape)
+      if not rest or not _only_read_via_tensor_get_in_map_reduce(rest, tv.uid, max_iter_rank=max_r):
+        continue
+      new_rest = [_subst_tensor_get_in_stmt(r, tv.uid, st.indices, y_expr) for r in rest]
+      body = [*body[:idx_s], *new_rest]
+      changed = True
+      break
+
+  # Pass 3: Fuse 2-pass `max` + `sum(exp(x - m))` over identical domains into 1-pass `online_lse`
+  fused_body: list[ssa.Stmt] = []
+  skip_indices: set[int] = set()
+  for i_s, st in enumerate(body):
+    if i_s in skip_indices:
+      continue
+    m_info = _extract_single_reduce_map_expr(st, "max")
+    if m_info is None:
+      fused_body.append(st)
+      continue
+    m_map, m_red, m_fold, x1 = m_info
+    if m_fold.init is not None:
+      fused_body.append(st)
+      continue
+    m_val = m_map.results[0]
+    if not m_val.is_tensor:
+      fused_body.append(st)
+      continue
+    # Search forward for matching l_map = sum(exp(x2 - m[idx]))
+    matched_j = -1
+    l_map_found: ssa.Map | None = None
+    intervening_defs: set[int] = set()
+    for j_s in range(i_s + 1, len(body)):
+      if j_s in skip_indices:
+        continue
+      l_info = _extract_single_reduce_map_expr(body[j_s], "add")
+      if l_info is not None:
+        l_map, l_red, l_fold, e2 = l_info
+        if (
+          len(l_map.shape) == len(m_map.shape)
+          and all(_same_dim(a, b) for a, b in zip(l_map.shape, m_map.shape))
+          and len(l_red.shape) == len(m_red.shape)
+          and all(_same_dim(a, b) for a, b in zip(l_red.shape, m_red.shape))
+          and (l_fold.init is None or (isinstance(l_fold.init, ir.Const) and float(l_fold.init.value) == 0.0))
+          and isinstance(e2, ir.Prim)
+          and e2.op == "exp"
+          and len(e2.args) == 1
+          and isinstance(e2.args[0], ir.Prim)
+          and e2.args[0].op == "sub"
+          and len(e2.args[0].args) == 2
+        ):
+          x2_cand, m_ref = e2.args[0].args
+          if (
+            isinstance(m_ref, TensorGet)
+            and m_ref.tensor.uid == m_val.uid
+            and len(m_ref.coords) == len(l_map.indices)
+            and all(isinstance(c, ir.Var) and c.uid == iv.uid for c, iv in zip(m_ref.coords, l_map.indices))
+          ):
+            # Rename l_map/l_red index vars to m_map/m_red index vars and check structural equality!
+            ren_vm: dict[int, ir.Expr] = {
+              lv.uid: mv for lv, mv in zip((*l_map.indices, *l_red.indices), (*m_map.indices, *m_red.indices))
+            }
+            x2_ren = subst_ssa_expr(x2_cand, ren_vm, {})
+            w2_ren = None if l_red.where is None else subst_ssa_expr(l_red.where, ren_vm, {})
+            same_where = (m_red.where is None and w2_ren is None) or (
+              m_red.where is not None and w2_ren is not None and _dim_key(m_red.where) == _dim_key(w2_ren)
+            )
+            reads_l = {
+              n.uid
+              for sub in walk_ssa_stmts([l_map])
+              for e in ssa_stmt_reads(sub)
+              for n in walk_ssa_expr(e)
+              if isinstance(n, ssa.Val)
+            }
+            if same_where and _dim_key(x1) == _dim_key(x2_ren) and not (reads_l & intervening_defs):
+              matched_j = j_s
+              l_map_found = l_map
+              break
+      for sub in walk_ssa_stmts([body[j_s]]):
+        for dv in ssa_stmt_defs(sub):
+          intervening_defs.add(dv.uid)
+
+    if matched_j >= 0 and l_map_found is not None:
+      l_val = l_map_found.results[0]
+      dtype = m_val.dtype
+      lse_fold = make_online_lse_fold(x1, dtype, name="lse")
+      ms = ssa.Val(f"{m_val.name}_s", dtype)
+      ls = ssa.Val(f"{l_val.name}_s", dtype)
+      lse_red = ssa.Reduce(
+        m_red.shape,
+        m_red.indices,
+        (lse_fold,),
+        [],
+        (ms, ls),
+        where=m_red.where,
+        pre=[],
+        parallel=m_red.parallel,
+        loc=m_red.loc,
+      )
+      fused_body.append(
+        ssa.Map(
+          m_map.shape,
+          m_map.indices,
+          [lse_red],
+          (m_val, l_val),
+          (ms, ls),
+          ordered=False,
+          parallel=m_map.parallel,
+          loc=m_map.loc,
+        )
+      )
+      skip_indices.add(matched_j)
+    else:
+      fused_body.append(st)
+
+  return ssa.Function(
+    name=fn.name,
+    params=fn.params,
+    body=fused_body,
+    results=fn.results,
+    loc=fn.loc,
+    dim_facts=dict(fn.dim_facts),
+    dim_samples=dict(fn.dim_samples),
+    order_guards=list(fn.order_guards),
+    dim_guards=set(fn.dim_guards),
+    subfunctions=list(fn.subfunctions),
+    param_layouts=dict(fn.param_layouts),
   )
 
 
@@ -1232,7 +2226,173 @@ class _JVPBuilder:
       self._jvp_if(s, out)
       return
 
+    if isinstance(s, ssa.StopGrad):
+      out.append(s)
+      return
+
+    if isinstance(s, ssa.Checkpoint):
+      saved_ssa = dict(self.tang_ssa)
+      jbody: list[ssa.Stmt] = []
+      self._jvp_block(s.body, jbody)
+      new_res: list[ssa.Val] = list(s.results)
+      new_y: list[ssa.Val | ir.Expr] = list(s.yields)
+      added: list[tuple[ssa.Val, ssa.Val]] = []
+      for r, y in zip(s.results, s.yields):
+        if not _is_float_val(r):
+          continue
+        if r.is_tensor:
+          assert isinstance(y, ssa.Val)
+          dt = self.tang_ssa.get(y.uid)
+          if dt is not None:
+            dr = ssa.Val(f"d_{r.name}", r.ty)
+            new_res.append(dr)
+            new_y.append(dt)
+            added.append((r, dr))
+        else:
+          dt_e = self._push_expr(y, jbody)
+          if dt_e is not None:
+            dr = ssa.Val(f"d_{r.name}", r.ty)
+            new_res.append(dr)
+            new_y.append(_cast_scalar(dt_e, r.dtype))
+            added.append((r, dr))
+      self.tang_ssa = saved_ssa
+      for r, dr in added:
+        self.tang_ssa[r.uid] = dr
+      out.append(ssa.Checkpoint(jbody, tuple(new_res), tuple(new_y)))
+      return
+
+    if isinstance(s, ssa.CustomAD):
+      self._jvp_custom_ad(s, out)
+      return
+
+    if isinstance(s, ssa.ForRange):
+      self._jvp_for_range(s, out)
+      return
+
+    if isinstance(s, ssa.While):
+      self._jvp_while(s, out)
+      return
+
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
+
+  def _jvp_custom_ad(self, s: ssa.CustomAD, out: list[ssa.Stmt]) -> None:
+    if s.jvp_rule is not None:
+      has_active = False
+      for inp in s.inputs:
+        if isinstance(inp, ssa.Val) and inp.is_tensor:
+          if inp.uid in self.tang_ssa:
+            has_active = True
+            break
+        elif isinstance(inp, ir.Expr) and is_float(inp):
+          if self._push_expr(inp, []) is not None:
+            has_active = True
+            break
+      if has_active:
+        s.jvp_rule(self, s, out)
+        return
+    # No custom JVP rule (or no active tangent): differentiate primal_body normally
+    saved_ssa = dict(self.tang_ssa)
+    jbody: list[ssa.Stmt] = []
+    self._jvp_block(s.primal_body, jbody)
+    new_outs: list[ssa.Val] = list(s.outputs)
+    new_yields: list[ssa.Val | ir.Expr] = list(s.primal_yields)
+    added: list[tuple[ssa.Val, ssa.Val]] = []
+    for o, y in zip(s.outputs, s.primal_yields):
+      if not _is_float_val(o):
+        continue
+      if o.is_tensor:
+        assert isinstance(y, ssa.Val)
+        dt = self.tang_ssa.get(y.uid)
+        if dt is not None:
+          do = ssa.Val(f"d_{o.name}", o.ty)
+          new_outs.append(do)
+          new_yields.append(dt)
+          added.append((o, do))
+      else:
+        dt_e = self._push_expr(y, jbody)
+        if dt_e is not None:
+          do = ssa.Val(f"d_{o.name}", o.ty)
+          new_outs.append(do)
+          new_yields.append(_cast_scalar(dt_e, o.dtype))
+          added.append((o, do))
+    self.tang_ssa = saved_ssa
+    for o, do in added:
+      self.tang_ssa[o.uid] = do
+    out.append(
+      ssa.Checkpoint(
+        body=jbody,
+        results=(*new_outs, *s.residuals),
+        yields=(*new_yields, *s.residual_yields),
+      )
+    )
+
+  def _jvp_loop_carries(
+    self,
+    carries: tuple[ssa.LoopCarry, ...],
+    body: list[ssa.Stmt],
+    out: list[ssa.Stmt],
+    *,
+    is_while: bool = False,
+  ) -> tuple[list[ssa.LoopCarry], list[ssa.Stmt], list[tuple[ssa.Val, ssa.Val]]]:
+    """Differentiate a loop body and build coupled ``(primal_carries + tangent_carries)``."""
+    saved_ssa = dict(self.tang_ssa)
+    # Every float carry gets a companion tangent carry (initialized to tangent of init or zero)
+    float_carries = [c for c in carries if _is_float_val(c.iter_arg)]
+    if not float_carries:
+      jbody: list[ssa.Stmt] = []
+      self._jvp_block(body, jbody)
+      self.tang_ssa = saved_ssa
+      return list(carries), jbody, []
+
+    tang_inits: list[ssa.Val | ir.Expr] = []
+    tang_iters: list[ssa.Val] = []
+    tang_results: list[ssa.Val] = []
+    for c in float_carries:
+      if c.iter_arg.is_tensor:
+        assert isinstance(c.iter_arg.ty, TensorType) and isinstance(c.init, ssa.Val)
+        ti = saved_ssa.get(c.init.uid)
+        if ti is None:
+          ti = _emit_zero_tensor(out, c.iter_arg.ty, f"dz_{c.iter_arg.name}")
+      else:
+        ti_e = self._push_expr(c.init, out)
+        ti = _cast_scalar(ti_e, c.iter_arg.dtype) if ti_e is not None else _zero_const(c.iter_arg.dtype)
+      d_iter = ssa.Val(f"d_{c.iter_arg.name}", c.iter_arg.ty)
+      d_res = ssa.Val(f"d_{c.result.name}", c.result.ty)
+      tang_inits.append(ti)
+      tang_iters.append(d_iter)
+      tang_results.append(d_res)
+      self.tang_ssa[c.iter_arg.uid] = d_iter
+
+    jbody = []
+    self._jvp_block(body, jbody)
+    new_carries: list[ssa.LoopCarry] = list(carries)
+    added: list[tuple[ssa.Val, ssa.Val]] = []
+    for c, ti, d_iter, d_res in zip(float_carries, tang_inits, tang_iters, tang_results):
+      if c.iter_arg.is_tensor:
+        assert isinstance(c.next_val, ssa.Val) and isinstance(c.iter_arg.ty, TensorType)
+        d_next: ssa.Val | ir.Expr | None = self.tang_ssa.get(c.next_val.uid)
+        if d_next is None:
+          d_next = _emit_zero_tensor(jbody, c.iter_arg.ty, f"dz_{c.result.name}")
+      else:
+        dn_e = self._push_expr(c.next_val, jbody)
+        d_next = _cast_scalar(dn_e, c.iter_arg.dtype) if dn_e is not None else _zero_const(c.iter_arg.dtype)
+      new_carries.append(ssa.LoopCarry(ti, d_iter, d_next, d_res))
+      added.append((c.result, d_res))
+
+    self.tang_ssa = saved_ssa
+    return new_carries, jbody, added
+
+  def _jvp_for_range(self, s: ssa.ForRange, out: list[ssa.Stmt]) -> None:
+    new_carries, jbody, added = self._jvp_loop_carries(s.carries, s.body, out)
+    for r, dr in added:
+      self.tang_ssa[r.uid] = dr
+    out.append(ssa.ForRange(s.var, s.start, s.stop, s.step, jbody, s.simd, s.reduction, None, tuple(new_carries)))
+
+  def _jvp_while(self, s: ssa.While, out: list[ssa.Stmt]) -> None:
+    new_carries, jbody, added = self._jvp_loop_carries(s.carries, s.body, out, is_while=True)
+    for r, dr in added:
+      self.tang_ssa[r.uid] = dr
+    out.append(ssa.While(jbody, None, s.cond, list(s.cond_body), tuple(new_carries)))
 
   def _jvp_if(self, s: ssa.If, out: list[ssa.Stmt]) -> None:
     saved_ssa = dict(self.tang_ssa)
@@ -1838,7 +2998,7 @@ class _JVPBuilder:
       op_name = u.op
       if op_name == "fold" and u.fold is not None and u.fold.op is not None:
         op_name = u.fold.op
-      if op_name not in ("add", "assign"):
+      if op_name not in ("add", "assign", "min", "max", "mul"):
         raise UnsupportedError(f"ssa_jvp does not support ssa.Scatter op {op_name!r}")
       d_init = saved_ssa.get(init_t.uid)
       u_val_c = subst_ssa_expr(u.value, vm, sm)
@@ -1846,14 +3006,130 @@ class _JVPBuilder:
       if d_init is None and d_val is None:
         continue
       assert isinstance(init_t.ty, TensorType) and isinstance(res_t.ty, TensorType)
-      if d_init is None:
-        d_init = _emit_zero_tensor(out, init_t.ty, f"dz_{init_t.name}")
-      d_val_e = _cast_scalar(d_val, res_t.dtype) if d_val is not None else _zero_const(res_t.dtype)
-      d_res = ssa.Val(f"d_{res_t.name}", res_t.ty)
-      d_inits.append(d_init)
-      d_updates.append(ssa.ScatterUpdate(d_val_e, op_name))
-      d_results.append(d_res)
-      res_pairs.append((res_t, d_res))
+      t = res_t.dtype
+      if op_name in ("add", "assign"):
+        if d_init is None:
+          d_init = _emit_zero_tensor(out, init_t.ty, f"dz_{init_t.name}")
+        d_val_e = _cast_scalar(d_val, t) if d_val is not None else _zero_const(t)
+        d_res = ssa.Val(f"d_{res_t.name}", res_t.ty)
+        d_inits.append(d_init)
+        d_updates.append(ssa.ScatterUpdate(d_val_e, op_name))
+        d_results.append(d_res)
+        res_pairs.append((res_t, d_res))
+      elif op_name in ("min", "max"):
+        # Count ties matching primal res_t[dests] (and init_t == res_t), average winning tangents
+        in_b_e: ir.Expr = ir.Const(True, Bool)
+        for dc, dim_e in zip(dests_c, res_t.ty.shape):
+          in_b_e = ops.land(in_b_e, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+        if where_c is not None:
+          in_b_e = ops.land(in_b_e, where_c)
+        safe_dc = tuple(ops.select(in_b_e, dc, ops.ZERO) for dc in dests_c)
+        # Initial count and tangent sum from init_t where init_t == res_t
+        ci = tuple(ir.Var(f"smm_i{k}", Int64) for k in range(res_t.ty.ndim))
+        eq_init = ops.cmp("eq", TensorGet(init_t, ci), TensorGet(res_t, ci))
+        cnt0 = ssa.Val(f"cnt0_{res_t.name}", res_t.ty)
+        tsum0 = ssa.Val(f"tsum0_{res_t.name}", res_t.ty)
+        d_init_e = TensorGet(d_init, ci) if d_init is not None else _zero_const(t)
+        out.append(
+          ssa.Map(
+            res_t.ty.shape,
+            ci,
+            [],
+            (cnt0, tsum0),
+            (
+              ops.select(eq_init, _one_const(t), _zero_const(t)),
+              ops.select(eq_init, d_init_e, _zero_const(t)),
+            ),
+          )
+        )
+        # Scatter-add winning update counts & tangents
+        j_sub_body = list(jbody)
+        eq_u = ops.land(in_b_e, ops.cmp("eq", _cast_scalar(u_val_c, t), TensorGet(res_t, safe_dc)))
+        d_val_e = _cast_scalar(d_val, t) if d_val is not None else _zero_const(t)
+        cnt1 = ssa.Val(f"cnt1_{res_t.name}", res_t.ty)
+        tsum1 = ssa.Val(f"tsum1_{res_t.name}", res_t.ty)
+        out.append(
+          ssa.Scatter(
+            shape=s.shape,
+            indices=idx,
+            updates=(ssa.ScatterUpdate(_one_const(t), "add"), ssa.ScatterUpdate(d_val_e, "add")),
+            dests=safe_dc,
+            init_tensor=(cnt0, tsum0),
+            result=(cnt1, tsum1),
+            where=eq_u,
+            ordered=False,
+            body=j_sub_body,
+            dest_size=s.dest_size,
+            parallel=True,
+          )
+        )
+        di = tuple(ir.Var(f"smm_d{k}", Int64) for k in range(res_t.ty.ndim))
+        c_v = TensorGet(cnt1, di)
+        d_res = ssa.Val(f"d_{res_t.name}", res_t.ty)
+        out.append(
+          ssa.Map(
+            res_t.ty.shape,
+            di,
+            [],
+            (d_res,),
+            (
+              ops.select(ops.cmp("gt", c_v, _zero_const(t)), _fop("div", t, TensorGet(tsum1, di), c_v), _zero_const(t)),
+            ),
+          )
+        )
+        saved_ssa[res_t.uid] = d_res
+      else:
+        # op_name == "mul": d(prod) = prod * (d_init/init + sum d_val/val) (guarded for non-zero factors)
+        in_b_e = ir.Const(True, Bool)
+        for dc, dim_e in zip(dests_c, res_t.ty.shape):
+          in_b_e = ops.land(in_b_e, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+        if where_c is not None:
+          in_b_e = ops.land(in_b_e, where_c)
+        safe_dc = tuple(ops.select(in_b_e, dc, ops.ZERO) for dc in dests_c)
+        ci = tuple(ir.Var(f"smul_i{k}", Int64) for k in range(res_t.ty.ndim))
+        init_e = TensorGet(init_t, ci)
+        d_init_e = TensorGet(d_init, ci) if d_init is not None else _zero_const(t)
+        logd0 = ssa.Val(f"logd0_{res_t.name}", res_t.ty)
+        out.append(
+          ssa.Map(
+            res_t.ty.shape,
+            ci,
+            [],
+            (logd0,),
+            (ops.select(ops.cmp("ne", init_e, _zero_const(t)), _fop("div", t, d_init_e, init_e), _zero_const(t)),),
+          )
+        )
+        u_c_cast = _cast_scalar(u_val_c, t)
+        d_val_e = _cast_scalar(d_val, t) if d_val is not None else _zero_const(t)
+        ratio = ops.select(ops.cmp("ne", u_c_cast, _zero_const(t)), _fop("div", t, d_val_e, u_c_cast), _zero_const(t))
+        logd1 = ssa.Val(f"logd1_{res_t.name}", res_t.ty)
+        out.append(
+          ssa.Scatter(
+            shape=s.shape,
+            indices=idx,
+            updates=(ssa.ScatterUpdate(ratio, "add"),),
+            dests=safe_dc,
+            init_tensor=logd0,
+            result=logd1,
+            where=in_b_e,
+            ordered=False,
+            body=list(jbody),
+            dest_size=s.dest_size,
+            parallel=True,
+          )
+        )
+        di = tuple(ir.Var(f"smul_d{k}", Int64) for k in range(res_t.ty.ndim))
+        d_res = ssa.Val(f"d_{res_t.name}", res_t.ty)
+        out.append(
+          ssa.Map(
+            res_t.ty.shape,
+            di,
+            [],
+            (d_res,),
+            (_fop("mul", t, TensorGet(res_t, di), TensorGet(logd1, di)),),
+          )
+        )
+        saved_ssa[res_t.uid] = d_res
 
     self.tang_ssa = saved_ssa
     if not d_updates:
@@ -1885,12 +3161,15 @@ class _JVPBuilder:
     # Clone the primal function body so original ssa.Function is never mutated
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
+    # Two-pass param clone: clone ir.Var shape/scalar params FIRST so ssa.Val TensorTypes
+    # declared before their shape params receive the cloned ir.Var dims!
+    for p in self.fn.params:
+      if isinstance(p, ir.Var):
+        vm[p.uid] = ir.Var(p.name, p.type)
     primal_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     for p in self.fn.params:
       if isinstance(p, ir.Var):
-        nv = ir.Var(p.name, p.type)
-        vm[p.uid] = nv
-        primal_params.append(nv)
+        primal_params.append(vm[p.uid])  # type: ignore[arg-type]
       elif isinstance(p, ssa.Val):
         nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
         sm[p.uid] = nv_ssa
@@ -1930,6 +3209,15 @@ class _JVPBuilder:
       else:
         raise UnsupportedError(f"unsupported result type in ssa_jvp: {type(r).__name__}")
 
+    jvp_layouts: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...]]] = {}
+    for orig_uid, (off_e, str_es) in self.fn.param_layouts.items():
+      mapped = sm.get(orig_uid)
+      if isinstance(mapped, ssa.Val):
+        jvp_layouts[mapped.uid] = (
+          subst_ssa_expr(off_e, vm, sm),
+          tuple(subst_ssa_expr(se, vm, sm) for se in str_es),
+        )
+
     jvp_fn = ssa.Function(
       name=self.name,
       params=[*primal_params, *self.tangent_params],
@@ -1941,6 +3229,7 @@ class _JVPBuilder:
       order_guards=list(self.fn.order_guards),
       dim_guards=set(self.fn.dim_guards),
       subfunctions=list(self.fn.subfunctions),
+      param_layouts=jvp_layouts,
     )
     jvp_fn._ssa_ad_meta = {
       "mode": "jvp",
@@ -1972,10 +3261,17 @@ def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
       bvm[st.var.uid] = nv
     else:
       raise UnsupportedError(f"unsupported statement in scan_fold.combine: {type(st).__name__}")
-  next_vals = (
-    subst_ssa_expr(f.combined, bvm),
-    *(subst_ssa_expr(c.combined, bvm) for c in f.carries),
-  )
+  comb_main = subst_ssa_expr(f.combined, bvm)
+  comb_carries = [subst_ssa_expr(c.combined, bvm) for c in f.carries]
+  is_first = ops.cmp("eq", s.indices[0], ops.ZERO)
+  if f.init is None:
+    comb_main = ops.select(is_first, _cast_scalar(f.value, f.a.type.strong), _cast_scalar(comb_main, f.a.type.strong))
+  final_carries: list[ir.Expr] = []
+  for c, cc in zip(f.carries, comb_carries):
+    if c.init is None:
+      cc = ops.select(is_first, _cast_scalar(c.value, c.a.type.strong), _cast_scalar(cc, c.a.type.strong))
+    final_carries.append(cc)
+  next_vals = (comb_main, *final_carries)
   return ssa.Recur(
     shape=s.shape,
     indices=s.indices,
@@ -2092,6 +3388,26 @@ class _VJPBuilder:
     self.recur_checkpoints: dict[int, _RecurCheckpointInfo] = {}
     # For scalar-returning ssa.Recur: map forward recur stmt id -> materialized tensor grid results
     self.recur_grids: dict[int, tuple[ssa.Val, ...]] = {}
+    # Primal parameters NOT in wrt_indices (skip dead/captured-buffer adjoint accumulation!)
+    self.non_wrt_param_uids: set[int] = set()
+    # Dimension equality union-find from top-level ssa.Check(eq(a, b)) (enables Rule 1 Map+Reduce over Scatter!)
+    self._dim_parent: dict[tuple, tuple] = {}
+
+  def _dim_find(self, k: tuple) -> tuple:
+    while self._dim_parent.get(k, k) != k:
+      self._dim_parent[k] = self._dim_parent.get(self._dim_parent[k], self._dim_parent[k])
+      k = self._dim_parent[k]
+    return k
+
+  def _dim_union(self, a: ir.Expr, b: ir.Expr) -> None:
+    ka, kb = self._dim_find(_dim_key(a)), self._dim_find(_dim_key(b))
+    if ka != kb:
+      self._dim_parent[kb] = ka
+
+  def _dims_equal(self, a: ir.Expr, b: ir.Expr) -> bool:
+    if _same_dim(a, b):
+      return True
+    return self._dim_find(_dim_key(a)) == self._dim_find(_dim_key(b))
 
   # ---- Rematerialization resolution ---------------------------------------
 
@@ -2144,7 +3460,7 @@ class _VJPBuilder:
   # ---- Cotangent accumulation ---------------------------------------------
 
   def _add_scalar_adj(self, target: ssa.Val, contrib: ir.Expr) -> None:
-    if not _is_float_val(target):
+    if target.uid in self.non_wrt_param_uids or not _is_float_val(target):
       return
     self.val_by_uid.setdefault(target.uid, target)
     t = target.dtype
@@ -2157,7 +3473,7 @@ class _VJPBuilder:
 
   def _add_tensor_adj(self, target: ssa.Val, contrib: ssa.Val) -> None:
     target = self.remat_to_orig.get(target.uid, target)
-    if not _is_float_val(target):
+    if target.uid in self.non_wrt_param_uids or not _is_float_val(target):
       return
     self.val_by_uid.setdefault(target.uid, target)
     assert isinstance(target.ty, TensorType)
@@ -2222,7 +3538,7 @@ class _VJPBuilder:
     group_map: dict[tuple, int] = {}
     for raw_tgt, coords, dval in pb.tensor_contribs:
       tgt = self.remat_to_orig.get(raw_tgt.uid, raw_tgt)
-      if not _is_float_val(tgt):
+      if tgt.uid in self.non_wrt_param_uids or not _is_float_val(tgt):
         continue
       key = (tgt.uid, tuple(_dim_key(c) for c in coords))
       pos = group_map.get(key)
@@ -2247,7 +3563,7 @@ class _VJPBuilder:
         for ax, c in enumerate(coords):
           if isinstance(c, ir.Var) and c.uid in idx_pos and idx_pos[c.uid] not in seen_ax:
             d_ax = idx_pos[c.uid]
-            if _same_dim(domain_shape[d_ax], tgt.ty.shape[ax]):
+            if self._dims_equal(domain_shape[d_ax], tgt.ty.shape[ax]):
               seen_ax.add(d_ax)
               used_axes.append(d_ax)
             else:
@@ -2320,7 +3636,7 @@ class _VJPBuilder:
 
     # Outer scalar contributions -> ssa.Reduce(domain_shape, add)
     for _, (sv, dvals) in pb.scalar_contribs.items():
-      if not _is_float_val(sv):
+      if sv.uid in self.non_wrt_param_uids or not _is_float_val(sv):
         continue
       t = sv.dtype
       summed = dvals[0]
@@ -2567,7 +3883,7 @@ class _VJPBuilder:
     )
     for raw_tgt, coords, dval in pb.tensor_contribs:
       tgt = self.remat_to_orig.get(raw_tgt.uid, raw_tgt)
-      if not _is_float_val(tgt):
+      if tgt.uid in self.non_wrt_param_uids or not _is_float_val(tgt):
         continue
       assert isinstance(tgt.ty, TensorType)
       init_t = self._ensure_tensor_adj(tgt)
@@ -2701,7 +4017,650 @@ class _VJPBuilder:
       self._vjp_if(s)
       return
 
+    if isinstance(s, ssa.StopGrad):
+      return
+
+    if isinstance(s, ssa.Checkpoint):
+      self._vjp_checkpoint(s)
+      return
+
+    if isinstance(s, ssa.CustomAD):
+      self._vjp_custom_ad(s)
+      return
+
+    if isinstance(s, ssa.ForRange):
+      self._vjp_for_range(s)
+      return
+
+    if isinstance(s, ssa.While):
+      self._vjp_while(s)
+      return
+
     raise UnsupportedError(f"ssa_vjp does not support {type(s).__name__}")
+
+  def _vjp_checkpoint(self, s: ssa.Checkpoint) -> None:
+    if not any(r.uid in self.adj and _is_float_val(r) for r in s.results):
+      return
+    remat_sm: dict[int, ir.Expr] = {}
+    if self.remat_set:
+      for st in s.body:
+        for ext in _collect_external_tensor_reads(st):
+          if ext.uid in self.remat_set and ext.uid not in remat_sm:
+            remat_sm[ext.uid] = self._resolve_primal_val(ext)
+    sm: dict[int, ir.Expr] = dict(remat_sm)
+    cloned_body = _clone_ssa_block(s.body, {}, sm, suffix="_ck")
+    for sub in walk_ssa_stmts(cloned_body):
+      for v in ssa_stmt_defs(sub):
+        self.val_by_uid[v.uid] = v
+    self.bwd_body.extend(cloned_body)
+    for r, y in zip(s.results, s.yields):
+      dr = self.adj.get(r.uid)
+      if dr is None or not _is_float_val(r):
+        continue
+      cy = subst_ssa_expr(y, {}, sm)
+      if r.is_tensor:
+        assert isinstance(cy, ssa.Val) and isinstance(dr, ssa.Val)
+        self._add_tensor_adj(cy, dr)
+      else:
+        self._backprop_top_level(self._resolve_expr_remat(cy), dr)
+    for st in reversed(cloned_body):
+      self._vjp_stmt(st)
+
+  def _vjp_custom_ad(self, s: ssa.CustomAD) -> None:
+    if not any(o.uid in self.adj and _is_float_val(o) for o in s.outputs):
+      return
+    if s.vjp_rule is not None:
+      s.vjp_rule(self, s)
+      return
+    # No custom VJP rule registered (e.g. @custom_jvp-only op): differentiate primal_body normally
+    self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, s.outputs, s.primal_yields))
+
+  def _collect_loop_outer_float_reads(
+    self,
+    body: list[ssa.Stmt],
+    carries: tuple[ssa.LoopCarry, ...],
+  ) -> list[ssa.Val]:
+    """Collect all outer float ``ssa.Val``s read anywhere inside a loop body or carry ``next_val``s."""
+    local_defs: set[int] = {c.iter_arg.uid for c in carries}
+    for sub in walk_ssa_stmts(body):
+      for v in ssa_stmt_defs(sub):
+        local_defs.add(v.uid)
+    outer: list[ssa.Val] = []
+    seen: set[int] = set()
+
+    def _visit_expr(e: ir.Expr) -> None:
+      for n in walk_ssa_expr(e):
+        if isinstance(n, ssa.Val) and n.uid not in local_defs and n.uid not in seen and _is_float_val(n):
+          seen.add(n.uid)
+          outer.append(n)
+
+    for sub in walk_ssa_stmts(body):
+      for ex in ssa_stmt_reads(sub):
+        _visit_expr(ex)
+    for c in carries:
+      _visit_expr(c.next_val)
+    return outer
+
+  def _emit_ckpt_store(
+    self,
+    block: list[ssa.Stmt],
+    ckpt_cur: ssa.Val,
+    slot: ir.Expr,
+    val: ssa.Val | ir.Expr,
+    ty: ScalarType | TensorType,
+    name: str,
+  ) -> ssa.Val:
+    assert isinstance(ckpt_cur.ty, TensorType)
+    ckpt_next = ssa.Val(f"{name}_n", ckpt_cur.ty)
+    if isinstance(ty, TensorType):
+      assert isinstance(val, ssa.Val)
+      rank = ty.ndim
+      m_idx = (ir.Var("ck_z", Int64), *(ir.Var(f"ck_i{k}", Int64) for k in range(rank)))
+      m_shp = (ops.ONE, *ty.shape)
+      m_val = ssa.Val(f"{name}_1", TensorType(ty.dtype, m_shp))
+      block.append(ssa.Map(m_shp, m_idx, [], (m_val,), (TensorGet(val, m_idx[1:]),)))
+      starts = (slot, *(ops.ZERO for _ in range(rank)))
+      stops = (ops.iadd(slot, ops.ONE), *ty.shape)
+      steps = (ops.ONE,) * (rank + 1)
+      block.append(SetSlice(ckpt_next, ckpt_cur, starts, stops, steps, m_val))
+    else:
+      block.append(SetItem(ckpt_next, ckpt_cur, (slot,), _cast_scalar(val, ty)))
+    return ckpt_next
+
+  def _emit_ckpt_load(
+    self,
+    block: list[ssa.Stmt],
+    ckpt: ssa.Val,
+    slot: ir.Expr,
+    ty: ScalarType | TensorType,
+    name: str,
+  ) -> ssa.Val:
+    if isinstance(ty, TensorType):
+      idx = tuple(ir.Var(f"cl_i{k}", Int64) for k in range(ty.ndim))
+      res = ssa.Val(name, ty)
+      block.append(ssa.Map(ty.shape, idx, [], (res,), (TensorGet(ckpt, (slot, *idx)),)))
+      return res
+    res = ssa.Val(name, ty)
+    block.append(ssa.Const(res, TensorGet(ckpt, (slot,))))
+    return res
+
+  def _emit_loop_reverse_segment(
+    self,
+    carries: tuple[ssa.LoopCarry, ...],
+    float_carry_idx: list[int],
+    outer_reads: list[ssa.Val],
+    remat_sm: dict[int, ir.Expr],
+    loop_var: ir.Var | None,
+    loop_start: ir.Expr | None,
+    loop_step: ir.Expr | None,
+    body: list[ssa.Stmt],
+    seg_start: ir.Expr,
+    cur_len: ir.Expr,
+    seg_cap: ir.Expr,
+    seg_init_vals: list[ssa.Val],
+    g_carry_in: list[ssa.Val],
+    g_outer_in: list[ssa.Val],
+    out_block: list[ssa.Stmt],
+    prefix: str,
+  ) -> tuple[list[ssa.Val], list[ssa.Val]]:
+    """Replay one checkpoint segment of length ``cur_len`` into local ``seg_cap`` buffers,
+    then run the local reverse ``ForRange`` accumulating carry & outer adjoints."""
+    # 1. Allocate segment replay buffers of shape (seg_cap, *carry.shape)
+    seg_bufs0: list[ssa.Val] = []
+    for k_c, c in enumerate(carries):
+      if isinstance(c.iter_arg.ty, TensorType):
+        st_ty = TensorType(c.iter_arg.ty.dtype, (seg_cap, *c.iter_arg.ty.shape))
+      else:
+        st_ty = TensorType(c.iter_arg.dtype, (seg_cap,))
+      sb = ssa.Val(f"{prefix}_sb{k_c}", st_ty)
+      out_block.append(ssa.LiteralTensor(sb, zero=False))
+      seg_bufs0.append(sb)
+
+    # 2. Local forward replay over loc_k in 0..cur_len
+    loc_k = ir.Var(f"{prefix}_lk", Int64)
+    rep_carries: list[ssa.LoopCarry] = []
+    rep_iter_vals: list[ssa.Val] = []
+    rep_buf_iters: list[ssa.Val] = []
+    for k_c, (c, _init_v, sb0) in enumerate(zip(carries, seg_init_vals, seg_bufs0)):
+      it_v = ssa.Val(f"{prefix}_rc{k_c}", c.iter_arg.ty)
+      sb_it = ssa.Val(f"{prefix}_sbi{k_c}", sb0.ty)
+      rep_iter_vals.append(it_v)
+      rep_buf_iters.append(sb_it)
+    rep_body: list[ssa.Stmt] = []
+    rep_buf_nexts: list[ssa.Val] = []
+    for k_c, (c, it_v, sb_it) in enumerate(zip(carries, rep_iter_vals, rep_buf_iters)):
+      rep_buf_nexts.append(self._emit_ckpt_store(rep_body, sb_it, loc_k, it_v, c.iter_arg.ty, f"{prefix}_sbs{k_c}"))
+    rep_vm: dict[int, ir.Expr] = {}
+    if loop_var is not None and loop_start is not None and loop_step is not None:
+      k_glob = ops.iadd(seg_start, loc_k)
+      iv_e = ops.iadd(loop_start, k_glob if _is_const_val(loop_step, 1) else ops.imul(k_glob, loop_step))
+      rep_vm[loop_var.uid] = iv_e
+    rep_sm: dict[int, ir.Expr] = dict(remat_sm)
+    for c, it_v in zip(carries, rep_iter_vals):
+      rep_sm[c.iter_arg.uid] = it_v
+    rep_cloned = _clone_ssa_block(body, rep_vm, rep_sm, suffix=f"_{prefix}r")
+    rep_body.extend(rep_cloned)
+    seg_bufs_filled: list[ssa.Val] = []
+    for k_c, (c, init_v, it_v) in enumerate(zip(carries, seg_init_vals, rep_iter_vals)):
+      nx_v = subst_ssa_expr(c.next_val, rep_vm, rep_sm)
+      res_v = ssa.Val(f"{prefix}_rcr{k_c}", c.iter_arg.ty)
+      rep_carries.append(ssa.LoopCarry(init_v, it_v, nx_v, res_v))
+    for k_c, (sb0, sb_it, sb_nx) in enumerate(zip(seg_bufs0, rep_buf_iters, rep_buf_nexts)):
+      sb_res = ssa.Val(f"{prefix}_sbf{k_c}", sb0.ty)
+      rep_carries.append(ssa.LoopCarry(sb0, sb_it, sb_nx, sb_res))
+      seg_bufs_filled.append(sb_res)
+    out_block.append(ssa.ForRange(loc_k, ops.ZERO, cur_len, ops.ONE, rep_body, carries=tuple(rep_carries)))
+
+    # 3. Local reverse sweep over rloc in 0..cur_len (loc = cur_len - 1 - rloc)
+    rloc = ir.Var(f"{prefix}_rl", Int64)
+    rev_body: list[ssa.Stmt] = []
+    loc_idx_v = _emit_const(rev_body, ops.isub(ops.isub(cur_len, ops.ONE), rloc), f"{prefix}_li")
+    rev_carries_spec: list[ssa.LoopCarry] = []
+    gc_iters: list[ssa.Val] = []
+    gc_results: list[ssa.Val] = []
+    for pos_f, f_idx in enumerate(float_carry_idx):
+      c = carries[f_idx]
+      gi = ssa.Val(f"{prefix}_gci{pos_f}", c.iter_arg.ty)
+      gr = ssa.Val(f"{prefix}_gcr{pos_f}", c.iter_arg.ty)
+      gc_iters.append(gi)
+      gc_results.append(gr)
+    go_iters: list[ssa.Val] = []
+    go_results: list[ssa.Val] = []
+    for pos_o, ov in enumerate(outer_reads):
+      gi = ssa.Val(f"{prefix}_goi{pos_o}", ov.ty)
+      gr = ssa.Val(f"{prefix}_gor{pos_o}", ov.ty)
+      go_iters.append(gi)
+      go_results.append(gr)
+
+    # Restore carries at loc_idx_v
+    restored: list[ssa.Val] = []
+    for k_c, (c, sbf) in enumerate(zip(carries, seg_bufs_filled)):
+      rv = self._emit_ckpt_load(rev_body, sbf, loc_idx_v, c.iter_arg.ty, f"{prefix}_rst{k_c}")
+      restored.append(rv)
+      self.val_by_uid[rv.uid] = rv
+
+    # Clone body at (k_glob, restored) and reverse-differentiate!
+    b_vm: dict[int, ir.Expr] = {}
+    if loop_var is not None and loop_start is not None and loop_step is not None:
+      k_glob_r = ops.iadd(seg_start, loc_idx_v)
+      iv_r = ops.iadd(loop_start, k_glob_r if _is_const_val(loop_step, 1) else ops.imul(k_glob_r, loop_step))
+      b_vm[loop_var.uid] = iv_r
+    b_sm: dict[int, ir.Expr] = dict(remat_sm)
+    for c, rv in zip(carries, restored):
+      b_sm[c.iter_arg.uid] = rv
+    b_cloned = _clone_ssa_block(body, b_vm, b_sm, suffix=f"_{prefix}b")
+    for sub in walk_ssa_stmts(b_cloned):
+      for v in ssa_stmt_defs(sub):
+        self.val_by_uid[v.uid] = v
+    rev_body.extend(b_cloned)
+
+    saved_bwd = self.bwd_body
+    saved_adj = self.adj
+    try:
+      self.bwd_body = rev_body
+      step_adj: dict[int, ir.Expr] = {}
+      for ov, goi in zip(outer_reads, go_iters):
+        step_adj[ov.uid] = goi
+      self.adj = step_adj
+      for pos_f, f_idx in enumerate(float_carry_idx):
+        c = carries[f_idx]
+        nx_c = subst_ssa_expr(c.next_val, b_vm, b_sm)
+        if c.iter_arg.is_tensor:
+          assert isinstance(nx_c, ssa.Val)
+          self._add_tensor_adj(nx_c, gc_iters[pos_f])
+        else:
+          self._backprop_top_level(self._resolve_expr_remat(nx_c), gc_iters[pos_f])
+      for st in reversed(b_cloned):
+        self._vjp_stmt(st)
+      # Read next carry adjoints & next outer adjoints
+      gc_nexts: list[ssa.Val | ir.Expr] = []
+      for f_idx in float_carry_idx:
+        rv = restored[f_idx]
+        g_rv = self.adj.get(rv.uid)
+        if g_rv is None:
+          if rv.is_tensor:
+            assert isinstance(rv.ty, TensorType)
+            g_rv = _emit_zero_tensor(rev_body, rv.ty, f"{prefix}_gzc")
+          else:
+            g_rv = _zero_const(rv.dtype)
+        gc_nexts.append(g_rv)
+      go_nexts: list[ssa.Val | ir.Expr] = []
+      for ov, goi in zip(outer_reads, go_iters):
+        go_nexts.append(self.adj.get(ov.uid, goi))
+    finally:
+      self.bwd_body = saved_bwd
+      self.adj = saved_adj
+
+    for gin, gi, gnx, gr in zip(g_carry_in, gc_iters, gc_nexts, gc_results):
+      rev_carries_spec.append(ssa.LoopCarry(gin, gi, gnx, gr))
+    for gin, gi, gnx, gr in zip(g_outer_in, go_iters, go_nexts, go_results):
+      rev_carries_spec.append(ssa.LoopCarry(gin, gi, gnx, gr))
+
+    out_block.append(ssa.ForRange(rloc, ops.ZERO, cur_len, ops.ONE, rev_body, carries=tuple(rev_carries_spec)))
+    return gc_results, go_results
+
+  def _vjp_for_range(self, s: ssa.ForRange) -> None:
+    """2-level ``O(sqrt(T))`` checkpointed reverse-mode AD for ``ssa.ForRange``."""
+    float_carry_idx = [k for k, c in enumerate(s.carries) if _is_float_val(c.iter_arg)]
+    if not any(s.carries[k].result.uid in self.adj for k in float_carry_idx):
+      return
+
+    remat_sm = self._resolve_stmt_remat(s)
+    outer_reads = self._collect_loop_outer_float_reads(s.body, s.carries)
+    for ov in outer_reads:
+      if ov.uid in self.remat_set and ov.uid not in remat_sm:
+        remat_sm[ov.uid] = self._resolve_primal_val(ov)
+
+    # Trip count T (handles both positive and negative steps)
+    pos_step = ops.cmp("gt", s.step, ops.ZERO)
+    t_pos = ops.idiv(ops.iadd(ops.isub(s.stop, s.start), ops.isub(s.step, ops.ONE)), s.step)
+    neg_s = ops.isub(ops.ZERO, s.step)
+    t_neg = ops.idiv(ops.iadd(ops.isub(s.start, s.stop), ops.isub(neg_s, ops.ONE)), neg_s)
+    trip_v = _emit_const(self.bwd_body, ops.imax(ops.ZERO, ops.select(pos_step, t_pos, t_neg)), "for_T")
+
+    # Segment length seg_len = max(1, isqrt(T)), n_segs = (T + seg_len - 1) // seg_len
+    sqrt_t = ir.Cast(ir.Prim("sqrt", (ir.Cast(trip_v, Float64),), Float64), Int64)
+    seg_len = _emit_const(self.bwd_body, ops.imax(ops.ONE, sqrt_t), "for_seglen")
+    n_segs = _emit_const(
+      self.bwd_body,
+      ops.select(
+        ops.cmp("gt", trip_v, ops.ZERO),
+        ops.idiv(ops.iadd(trip_v, ops.isub(seg_len, ops.ONE)), seg_len),
+        ops.ZERO,
+      ),
+      "for_nsegs",
+    )
+
+    # Allocate O(sqrt(T)) outer checkpoint buffers named `ckpt_*`
+    ckpts0: list[ssa.Val] = []
+    for _k_c, c in enumerate(s.carries):
+      if isinstance(c.iter_arg.ty, TensorType):
+        cty = TensorType(c.iter_arg.ty.dtype, (ops.imax(n_segs, ops.ONE), *c.iter_arg.ty.shape))
+      else:
+        cty = TensorType(c.iter_arg.dtype, (ops.imax(n_segs, ops.ONE),))
+      ck = ssa.Val(f"ckpt_{c.iter_arg.name}", cty)
+      self.bwd_body.append(ssa.LiteralTensor(ck, zero=False))
+      ckpts0.append(ck)
+
+    # Forward checkpointing sweep over k in 0..T
+    fk = ir.Var("for_fk", Int64)
+    f_body: list[ssa.Stmt] = []
+    f_state_iters = [ssa.Val(f"fc_{k_c}", c.iter_arg.ty) for k_c, c in enumerate(s.carries)]
+    f_ckpt_iters = [ssa.Val(f"fck_{k_c}", ck.ty) for k_c, ck in enumerate(ckpts0)]
+    is_seg_start = _emit_const(f_body, ops.cmp("eq", ops.imod(fk, seg_len), ops.ZERO), "is_seg")
+    seg_slot = _emit_const(f_body, ops.idiv(fk, seg_len), "seg_slot")
+    f_then: list[ssa.Stmt] = []
+    f_phis: list[ssa.Phi] = []
+    f_ckpt_nexts: list[ssa.Val] = []
+    for k_c, (c, st_it, ck_it) in enumerate(zip(s.carries, f_state_iters, f_ckpt_iters)):
+      ck_upd = self._emit_ckpt_store(f_then, ck_it, seg_slot, st_it, c.iter_arg.ty, f"ckpt_s{k_c}")
+      ck_m = ssa.Val(f"fck_m{k_c}", ck_it.ty)
+      f_phis.append(ssa.Phi(ck_m, ck_upd, ck_it))
+      f_ckpt_nexts.append(ck_m)
+    f_body.append(ssa.If(is_seg_start, f_then, [], tuple(f_phis)))
+
+    iv_f = ops.iadd(s.start, fk if _is_const_val(s.step, 1) else ops.imul(fk, s.step))
+    f_vm: dict[int, ir.Expr] = {s.var.uid: iv_f}
+    f_sm: dict[int, ir.Expr] = dict(remat_sm)
+    for c, st_it in zip(s.carries, f_state_iters):
+      f_sm[c.iter_arg.uid] = st_it
+    f_body.extend(_clone_ssa_block(s.body, f_vm, f_sm, suffix="_fck"))
+    f_carries: list[ssa.LoopCarry] = []
+    for k_c, (c, st_it) in enumerate(zip(s.carries, f_state_iters)):
+      init_c = self._resolve_expr_remat(c.init)
+      nx_c = subst_ssa_expr(c.next_val, f_vm, f_sm)
+      f_carries.append(ssa.LoopCarry(init_c, st_it, nx_c, ssa.Val(f"fcr_{k_c}", c.iter_arg.ty)))
+    ckpts_filled: list[ssa.Val] = []
+    for k_c, (ck0, ck_it, ck_nx) in enumerate(zip(ckpts0, f_ckpt_iters, f_ckpt_nexts)):
+      ck_r = ssa.Val(f"ckpt_f{k_c}", ck0.ty)
+      f_carries.append(ssa.LoopCarry(ck0, ck_it, ck_nx, ck_r))
+      ckpts_filled.append(ck_r)
+    self.bwd_body.append(ssa.ForRange(fk, ops.ZERO, trip_v, ops.ONE, f_body, carries=tuple(f_carries)))
+
+    # Initial carry & outer adjoints entering reverse segment sweep
+    g_carry0: list[ssa.Val] = []
+    for k_c in float_carry_idx:
+      c = s.carries[k_c]
+      gc = self.adj.get(c.result.uid)
+      if gc is None:
+        if c.iter_arg.is_tensor:
+          assert isinstance(c.iter_arg.ty, TensorType)
+          gc = _emit_zero_tensor(self.bwd_body, c.iter_arg.ty, f"gz_{c.result.name}")
+        else:
+          gc = _emit_const(self.bwd_body, _zero_const(c.iter_arg.dtype), f"gz_{c.result.name}")
+      elif not isinstance(gc, ssa.Val):
+        gc = _emit_const(self.bwd_body, _cast_scalar(gc, c.iter_arg.dtype), f"gc_{c.result.name}")
+      g_carry0.append(gc)
+    g_outer0: list[ssa.Val] = []
+    for ov in outer_reads:
+      if ov.is_tensor:
+        g_outer0.append(self._ensure_tensor_adj(ov))
+      else:
+        go = self.adj.get(ov.uid)
+        if go is None:
+          go = _emit_const(self.bwd_body, _zero_const(ov.dtype), f"gzo_{ov.name}")
+        elif not isinstance(go, ssa.Val):
+          go = _emit_const(self.bwd_body, _cast_scalar(go, ov.dtype), f"go_{ov.name}")
+        g_outer0.append(go)
+
+    # Outer reverse loop over rseg in 0..n_segs
+    rseg = ir.Var("for_rseg", Int64)
+    rseg_body: list[ssa.Stmt] = []
+    seg_idx = _emit_const(rseg_body, ops.isub(ops.isub(n_segs, ops.ONE), rseg), "seg_idx")
+    seg_start_v = _emit_const(rseg_body, ops.imul(seg_idx, seg_len), "seg_start")
+    cur_len_v = _emit_const(rseg_body, ops.imin(seg_len, ops.isub(trip_v, seg_start_v)), "cur_len")
+    seg_inits = [
+      self._emit_ckpt_load(rseg_body, ckf, seg_idx, c.iter_arg.ty, f"sinit_{k_c}")
+      for k_c, (c, ckf) in enumerate(zip(s.carries, ckpts_filled))
+    ]
+    gc_seg_iters = [ssa.Val(f"gsc_i{p}", g.ty) for p, g in enumerate(g_carry0)]
+    go_seg_iters = [ssa.Val(f"gso_i{p}", g.ty) for p, g in enumerate(g_outer0)]
+    gc_seg_nexts, go_seg_nexts = self._emit_loop_reverse_segment(
+      s.carries,
+      float_carry_idx,
+      outer_reads,
+      remat_sm,
+      s.var,
+      s.start,
+      s.step,
+      s.body,
+      seg_start_v,
+      cur_len_v,
+      seg_len,
+      seg_inits,
+      gc_seg_iters,
+      go_seg_iters,
+      rseg_body,
+      "fseg",
+    )
+    rseg_carries: list[ssa.LoopCarry] = []
+    gc_final: list[ssa.Val] = []
+    for p, (g0, gi, gnx) in enumerate(zip(g_carry0, gc_seg_iters, gc_seg_nexts)):
+      gf = ssa.Val(f"gsc_f{p}", g0.ty)
+      rseg_carries.append(ssa.LoopCarry(g0, gi, gnx, gf))
+      gc_final.append(gf)
+    go_final: list[ssa.Val] = []
+    for p, (g0, gi, gnx) in enumerate(zip(g_outer0, go_seg_iters, go_seg_nexts)):
+      gf = ssa.Val(f"gso_f{p}", g0.ty)
+      rseg_carries.append(ssa.LoopCarry(g0, gi, gnx, gf))
+      go_final.append(gf)
+    self.bwd_body.append(ssa.ForRange(rseg, ops.ZERO, n_segs, ops.ONE, rseg_body, carries=tuple(rseg_carries)))
+
+    # Write back updated outer adjoints and propagate final carry adjoints to carry inits!
+    for ov, gf in zip(outer_reads, go_final):
+      self.adj[ov.uid] = gf
+    for f_idx, gf in zip(float_carry_idx, gc_final):
+      c = s.carries[f_idx]
+      init_e = self._resolve_expr_remat(c.init)
+      if c.iter_arg.is_tensor:
+        assert isinstance(init_e, ssa.Val)
+        self._add_tensor_adj(init_e, gf)
+      else:
+        self._backprop_top_level(init_e, gf)
+
+  def _vjp_while(self, s: ssa.While) -> None:
+    """Stride-doubling online checkpointed reverse-mode AD for ``ssa.While`` (fixed 64 slots)."""
+    float_carry_idx = [k for k, c in enumerate(s.carries) if _is_float_val(c.iter_arg)]
+    if not any(s.carries[k].result.uid in self.adj for k in float_carry_idx):
+      return
+    if s.cond is None:
+      raise UnsupportedError("ssa_vjp requires a structured While with explicit condition")
+
+    slots_k = 64
+    half_k = slots_k // 2
+    slots_c = ir.Const(slots_k, Int64)
+    half_c = ir.Const(half_k, Int64)
+
+    remat_sm = self._resolve_stmt_remat(s)
+    outer_reads = self._collect_loop_outer_float_reads(s.body, s.carries)
+    for ov in outer_reads:
+      if ov.uid in self.remat_set and ov.uid not in remat_sm:
+        remat_sm[ov.uid] = self._resolve_primal_val(ov)
+
+    # Allocate fixed-slot `wckpt_*` buffers of shape (64, *carry.shape)
+    wckpts0: list[ssa.Val] = []
+    for c in s.carries:
+      if isinstance(c.iter_arg.ty, TensorType):
+        cty = TensorType(c.iter_arg.ty.dtype, (slots_c, *c.iter_arg.ty.shape))
+      else:
+        cty = TensorType(c.iter_arg.dtype, (slots_c,))
+      ck = ssa.Val(f"wckpt_{c.iter_arg.name}", cty)
+      self.bwd_body.append(ssa.LiteralTensor(ck, zero=False))
+      wckpts0.append(ck)
+
+    # Forward While with online stride-doubling checkpointing
+    w_state_iters = [ssa.Val(f"wc_{k}", c.iter_arg.ty) for k, c in enumerate(s.carries)]
+    w_ckpt_iters = [ssa.Val(f"wck_{k}", ck.ty) for k, ck in enumerate(wckpts0)]
+    tot_it = ssa.Val("w_tot_i", Int64)
+    str_it = ssa.Val("w_str_i", Int64)
+    nsv_it = ssa.Val("w_nsv_i", Int64)
+
+    c_sm: dict[int, ir.Expr] = dict(remat_sm)
+    for c, st_it in zip(s.carries, w_state_iters):
+      c_sm[c.iter_arg.uid] = st_it
+    w_cond_body = _clone_ssa_block(s.cond_body, {}, c_sm, suffix="_wc")
+    w_cond = subst_ssa_expr(s.cond, {}, c_sm)
+
+    w_body: list[ssa.Stmt] = []
+    # Check if tot_it % str_it == 0
+    need_save = _emit_const(w_body, ops.cmp("eq", ops.imod(tot_it, str_it), ops.ZERO), "w_save")
+    save_then: list[ssa.Stmt] = []
+    # If nsv_it == 64: thin checkpoints (wckpt[j] = wckpt[2*j] for j in 0..32), nsv=32, str*=2
+    is_full = _emit_const(save_then, ops.cmp("eq", nsv_it, slots_c), "w_full")
+    thin_then: list[ssa.Stmt] = []
+    thinned_cks: list[ssa.Val] = []
+    for k_c, (c, ck_it) in enumerate(zip(s.carries, w_ckpt_iters)):
+      assert isinstance(ck_it.ty, TensorType)
+      tj = ir.Var(f"wth_j{k_c}", Int64)
+      if isinstance(c.iter_arg.ty, TensorType):
+        t_rest = tuple(ir.Var(f"wth_r{d}", Int64) for d in range(c.iter_arg.ty.ndim))
+        t_idx = (tj, *t_rest)
+        t_shp = (half_c, *c.iter_arg.ty.shape)
+        half_v = ssa.Val(f"wth_h{k_c}", TensorType(c.iter_arg.ty.dtype, t_shp))
+        thin_then.append(
+          ssa.Map(t_shp, t_idx, [], (half_v,), (TensorGet(ck_it, (ops.imul(tj, ir.Const(2, Int64)), *t_rest)),))
+        )
+        ck_th = ssa.Val(f"wth_c{k_c}", ck_it.ty)
+        starts = (ops.ZERO,) * (c.iter_arg.ty.ndim + 1)
+        stops = (half_c, *c.iter_arg.ty.shape)
+        steps = (ops.ONE,) * (c.iter_arg.ty.ndim + 1)
+        thin_then.append(SetSlice(ck_th, ck_it, starts, stops, steps, half_v))
+      else:
+        half_v = ssa.Val(f"wth_h{k_c}", TensorType(c.iter_arg.dtype, (half_c,)))
+        thin_then.append(
+          ssa.Map((half_c,), (tj,), [], (half_v,), (TensorGet(ck_it, (ops.imul(tj, ir.Const(2, Int64)),)),))
+        )
+        ck_th = ssa.Val(f"wth_c{k_c}", ck_it.ty)
+        thin_then.append(SetSlice(ck_th, ck_it, (ops.ZERO,), (half_c,), (ops.ONE,), half_v))
+      thinned_cks.append(ck_th)
+    str_dbl = _emit_const(thin_then, ops.imul(str_it, ir.Const(2, Int64)), "w_str2")
+    nsv_half = ssa.Val("w_nsv_a", Int64)
+    str_after = ssa.Val("w_str_a", Int64)
+    thin_phis: list[ssa.Phi] = [ssa.Phi(nsv_half, half_c, nsv_it), ssa.Phi(str_after, str_dbl, str_it)]
+    cks_after_thin: list[ssa.Val] = []
+    for k_c, (ck_it, ck_th) in enumerate(zip(w_ckpt_iters, thinned_cks)):
+      ck_a = ssa.Val(f"wck_a{k_c}", ck_it.ty)
+      thin_phis.append(ssa.Phi(ck_a, ck_th, ck_it))
+      cks_after_thin.append(ck_a)
+    save_then.append(ssa.If(is_full, thin_then, [], tuple(thin_phis)))
+
+    # Store current state at slot nsv_half
+    cks_saved: list[ssa.Val] = []
+    for k_c, (c, st_it, ck_a) in enumerate(zip(s.carries, w_state_iters, cks_after_thin)):
+      cks_saved.append(self._emit_ckpt_store(save_then, ck_a, nsv_half, st_it, c.iter_arg.ty, f"wck_s{k_c}"))
+    nsv_inc = _emit_const(save_then, ops.iadd(nsv_half, ops.ONE), "w_nsv1")
+
+    nsv_next = ssa.Val("w_nsv_n", Int64)
+    str_next = ssa.Val("w_str_n", Int64)
+    save_phis: list[ssa.Phi] = [ssa.Phi(nsv_next, nsv_inc, nsv_it), ssa.Phi(str_next, str_after, str_it)]
+    w_ckpt_nexts: list[ssa.Val] = []
+    for k_c, (ck_it, ck_sv) in enumerate(zip(w_ckpt_iters, cks_saved)):
+      ck_m = ssa.Val(f"wck_m{k_c}", ck_it.ty)
+      save_phis.append(ssa.Phi(ck_m, ck_sv, ck_it))
+      w_ckpt_nexts.append(ck_m)
+    w_body.append(ssa.If(need_save, save_then, [], tuple(save_phis)))
+
+    # Execute primal loop body
+    w_body.extend(_clone_ssa_block(s.body, {}, c_sm, suffix="_wck"))
+    tot_next = _emit_const(w_body, ops.iadd(tot_it, ops.ONE), "w_tot_n")
+
+    w_carries: list[ssa.LoopCarry] = []
+    for k_c, (c, st_it) in enumerate(zip(s.carries, w_state_iters)):
+      init_c = self._resolve_expr_remat(c.init)
+      nx_c = subst_ssa_expr(c.next_val, {}, c_sm)
+      w_carries.append(ssa.LoopCarry(init_c, st_it, nx_c, ssa.Val(f"wcr_{k_c}", c.iter_arg.ty)))
+    tot_res = ssa.Val("w_tot_r", Int64)
+    str_res = ssa.Val("w_str_r", Int64)
+    nsv_res = ssa.Val("w_nsv_r", Int64)
+    w_carries.append(ssa.LoopCarry(ops.ZERO, tot_it, tot_next, tot_res))
+    w_carries.append(ssa.LoopCarry(ops.ONE, str_it, str_next, str_res))
+    w_carries.append(ssa.LoopCarry(ops.ZERO, nsv_it, nsv_next, nsv_res))
+    wckpts_filled: list[ssa.Val] = []
+    for k_c, (ck0, ck_it, ck_nx) in enumerate(zip(wckpts0, w_ckpt_iters, w_ckpt_nexts)):
+      ck_r = ssa.Val(f"wckpt_f{k_c}", ck0.ty)
+      w_carries.append(ssa.LoopCarry(ck0, ck_it, ck_nx, ck_r))
+      wckpts_filled.append(ck_r)
+    self.bwd_body.append(ssa.While(w_body, None, w_cond, w_cond_body, tuple(w_carries)))
+
+    # Initial carry & outer adjoints entering reverse segment sweep
+    g_carry0: list[ssa.Val] = []
+    for k_c in float_carry_idx:
+      c = s.carries[k_c]
+      gc = self.adj.get(c.result.uid)
+      if gc is None:
+        if c.iter_arg.is_tensor:
+          assert isinstance(c.iter_arg.ty, TensorType)
+          gc = _emit_zero_tensor(self.bwd_body, c.iter_arg.ty, f"gz_{c.result.name}")
+        else:
+          gc = _emit_const(self.bwd_body, _zero_const(c.iter_arg.dtype), f"gz_{c.result.name}")
+      elif not isinstance(gc, ssa.Val):
+        gc = _emit_const(self.bwd_body, _cast_scalar(gc, c.iter_arg.dtype), f"gc_{c.result.name}")
+      g_carry0.append(gc)
+    g_outer0: list[ssa.Val] = []
+    for ov in outer_reads:
+      if ov.is_tensor:
+        g_outer0.append(self._ensure_tensor_adj(ov))
+      else:
+        go = self.adj.get(ov.uid)
+        if go is None:
+          go = _emit_const(self.bwd_body, _zero_const(ov.dtype), f"gzo_{ov.name}")
+        elif not isinstance(go, ssa.Val):
+          go = _emit_const(self.bwd_body, _cast_scalar(go, ov.dtype), f"go_{ov.name}")
+        g_outer0.append(go)
+
+    # Reverse segment sweep over rseg in 0..nsv_res
+    rseg = ir.Var("w_rseg", Int64)
+    rseg_body: list[ssa.Stmt] = []
+    seg_idx = _emit_const(rseg_body, ops.isub(ops.isub(nsv_res, ops.ONE), rseg), "w_sidx")
+    seg_start_v = _emit_const(rseg_body, ops.imul(seg_idx, str_res), "w_sstart")
+    cur_len_v = _emit_const(rseg_body, ops.imin(str_res, ops.isub(tot_res, seg_start_v)), "w_clen")
+    seg_inits = [
+      self._emit_ckpt_load(rseg_body, ckf, seg_idx, c.iter_arg.ty, f"wsinit_{k_c}")
+      for k_c, (c, ckf) in enumerate(zip(s.carries, wckpts_filled))
+    ]
+    gc_seg_iters = [ssa.Val(f"gwsc_i{p}", g.ty) for p, g in enumerate(g_carry0)]
+    go_seg_iters = [ssa.Val(f"gwso_i{p}", g.ty) for p, g in enumerate(g_outer0)]
+    gc_seg_nexts, go_seg_nexts = self._emit_loop_reverse_segment(
+      s.carries,
+      float_carry_idx,
+      outer_reads,
+      remat_sm,
+      None,
+      None,
+      None,
+      s.body,
+      seg_start_v,
+      cur_len_v,
+      str_res,
+      seg_inits,
+      gc_seg_iters,
+      go_seg_iters,
+      rseg_body,
+      "wseg",
+    )
+    rseg_carries: list[ssa.LoopCarry] = []
+    gc_final: list[ssa.Val] = []
+    for p, (g0, gi, gnx) in enumerate(zip(g_carry0, gc_seg_iters, gc_seg_nexts)):
+      gf = ssa.Val(f"gwsc_f{p}", g0.ty)
+      rseg_carries.append(ssa.LoopCarry(g0, gi, gnx, gf))
+      gc_final.append(gf)
+    go_final: list[ssa.Val] = []
+    for p, (g0, gi, gnx) in enumerate(zip(g_outer0, go_seg_iters, go_seg_nexts)):
+      gf = ssa.Val(f"gwso_f{p}", g0.ty)
+      rseg_carries.append(ssa.LoopCarry(g0, gi, gnx, gf))
+      go_final.append(gf)
+    self.bwd_body.append(ssa.ForRange(rseg, ops.ZERO, nsv_res, ops.ONE, rseg_body, carries=tuple(rseg_carries)))
+
+    for ov, gf in zip(outer_reads, go_final):
+      self.adj[ov.uid] = gf
+    for f_idx, gf in zip(float_carry_idx, gc_final):
+      c = s.carries[f_idx]
+      init_e = self._resolve_expr_remat(c.init)
+      if c.iter_arg.is_tensor:
+        assert isinstance(init_e, ssa.Val)
+        self._add_tensor_adj(init_e, gf)
+      else:
+        self._backprop_top_level(init_e, gf)
 
   def _vjp_if(self, s: ssa.If) -> None:
     active_phis = [(p, self.adj[p.result.uid]) for p in s.phis if p.result.uid in self.adj and _is_float_val(p.result)]
@@ -2809,6 +4768,9 @@ class _VJPBuilder:
 
     # Remap any rematerializable external tensors read inside s
     remat_sm = self._resolve_stmt_remat(s)
+    for st_in in s.body:
+      if isinstance(st_in, (ssa.Map, ssa.Recur, ssa.Expand, ssa.Scatter, ssa.ForRange, ssa.While)):
+        raise UnsupportedError(f"SSA VJP does not support nested {type(st_in).__name__} inside ssa.Map")
     has_nested_reduce = any(isinstance(st, ssa.Reduce) for st in s.body)
 
     if not has_nested_reduce:
@@ -2860,10 +4822,11 @@ class _VJPBuilder:
     #   m,l = Map((M,), i -> Reduce((N,), online_lse, j -> S[i,j]))
     #   O = Map((M,D), (i,d) -> Reduce((N,), add, j -> exp(S[i,j]-m[i])/l[i] * V[j,d]))
     #
-    # Build a mapping from inner local ssa.Val -> outer tensor expr (if directly yielded)
+    # Build a mapping from inner ssa.Reduce result ssa.Val -> outer tensor expr (if directly yielded)
+    red_res_uids = {rr.uid for st in s.body if isinstance(st, ssa.Reduce) for rr in st.results}
     direct_yield_map: dict[int, ssa.Val] = {}
     for r, y in zip(s.results, s.yields):
-      if isinstance(y, ssa.Val):
+      if isinstance(y, ssa.Val) and y.uid in red_res_uids:
         direct_yield_map[y.uid] = self._resolve_primal_val(r)
 
     vm = {}
@@ -2954,7 +4917,7 @@ class _VJPBuilder:
     # Check if any marker (non-yielded reduce output) is READ in post_local_out / post_local_adj,
     # OR if any nested reduce is non-add and non-yielded.
     markers_read: set[int] = set()
-    for st in post_local_out:
+    for st in walk_ssa_stmts(post_local_out):
       for e in ssa_stmt_reads(st):
         for n in walk_ssa_expr(e):
           if isinstance(n, ssa.Val) and n.uid in red_markers:
@@ -2963,6 +4926,16 @@ class _VJPBuilder:
       for n in walk_ssa_expr(adj_e):
         if isinstance(n, ssa.Val) and n.uid in red_markers:
           markers_read.add(red_markers[n.uid].uid)
+    for _, cs, dv in post_pb.tensor_contribs:
+      for e in (*cs, dv):
+        for n in walk_ssa_expr(e):
+          if isinstance(n, ssa.Val) and n.uid in red_markers:
+            markers_read.add(red_markers[n.uid].uid)
+    for _, dvs in post_pb.scalar_contribs.values():
+      for dv in dvs:
+        for n in walk_ssa_expr(dv):
+          if isinstance(n, ssa.Val) and n.uid in red_markers:
+            markers_read.add(red_markers[n.uid].uid)
     for k in red_indices:
       red_st = s.body[k]
       assert isinstance(red_st, ssa.Reduce)
@@ -2997,22 +4970,19 @@ class _VJPBuilder:
       if orig_rr.uid in mat_red_tensors:
         mk_subst[mk_uid] = TensorGet(mat_red_tensors[orig_rr.uid], idx)
 
-    def _subst_mk_stmts(stmts_in: list[ssa.Stmt]) -> list[ssa.Stmt]:
-      if not mk_subst:
-        return stmts_in
-      return _clone_ssa_block(stmts_in, {}, dict(mk_subst))
-
     # Emit post-reduce outer contributions (if any outer tensor/scalar was used after the reduce)
     if post_pb.tensor_contribs or post_pb.scalar_contribs:
-      full_post_local = [*cloned_pre, *_subst_mk_stmts(post_local_out)]
-      # Update post_pb expressions with mk_subst if needed
+      post_sm_emit: dict[int, ir.Expr] = dict(mk_subst)
+      emitted_post = _clone_ssa_block(post_local_out, {}, post_sm_emit) if mk_subst else post_local_out
+      full_post_local = [*cloned_pre, *emitted_post]
+      # Update post_pb expressions with post_sm_emit (includes cloned local Vals!)
       if mk_subst:
         post_pb.tensor_contribs = [
-          (t, tuple(subst_ssa_expr(c, ssa_map=mk_subst) for c in cs), subst_ssa_expr(dv, ssa_map=mk_subst))
+          (t, tuple(subst_ssa_expr(c, ssa_map=post_sm_emit) for c in cs), subst_ssa_expr(dv, ssa_map=post_sm_emit))
           for t, cs, dv in post_pb.tensor_contribs
         ]
         post_pb.scalar_contribs = {
-          u: (sv, [subst_ssa_expr(dv, ssa_map=mk_subst) for dv in dvs])
+          u: (sv, [subst_ssa_expr(dv, ssa_map=post_sm_emit) for dv in dvs])
           for u, (sv, dvs) in post_pb.scalar_contribs.items()
         }
       self._emit_domain_pullback(s.shape, idx, full_post_local, post_pb)
@@ -3071,8 +5041,13 @@ class _VJPBuilder:
     pre_has_adj = any(uid in post_local_adj for uid in internal_pre_uids)
     if pre_has_adj:
       pre_pb = _DomainPullback()
-      pre_out = [*cloned_pre, *_subst_mk_stmts(post_local_out)]
-      self._backprop_local_stmts(cloned_pre, post_local_adj, pre_out, pre_pb, all_local_uids)
+      pre_sm: dict[int, ir.Expr] = dict(mk_subst)
+      cloned_post = _clone_ssa_block(post_local_out, {}, pre_sm) if mk_subst else list(post_local_out)
+      pre_adj = (
+        {u: subst_ssa_expr(v, ssa_map=pre_sm) for u, v in post_local_adj.items()} if mk_subst else dict(post_local_adj)
+      )
+      pre_out = [*cloned_pre, *cloned_post]
+      self._backprop_local_stmts(cloned_pre, pre_adj, pre_out, pre_pb, all_local_uids)
       self._emit_domain_pullback(s.shape, idx, pre_out, pre_pb)
 
   # ---- VJP of ssa.Reduce (top-level OR nested inside ssa.Map!) --------------
@@ -3599,6 +5574,11 @@ class _VJPBuilder:
       subst_ssa_expr(f.combined, cvm, sm),
       *(subst_ssa_expr(c.combined, cvm, sm) for c in f.carries),
     )
+    if f.init is None:
+      # Without an initial value, element i == 0 seeds the accumulator directly (without running combine)!
+      first_vals = (cvm[f.b.uid], *(cvm[c.b.uid] for c in f.carries))
+      is_first = ops.cmp("eq", i_var, ops.ZERO)
+      raw_next = tuple(ops.select(is_first, fv, nv) for fv, nv in zip(first_vals, raw_next))
     if s.where is not None:
       w_e = subst_ssa_expr(s.where, vm, sm)
       next_vals = tuple(ops.select(w_e, nv, pv) for nv, pv in zip(raw_next, preds))
@@ -3646,12 +5626,61 @@ class _VJPBuilder:
     if s.scan_fold is not None:
       s = _normalize_scan_recur(s)
 
+    if s.track_max and s.max_results is not None and any(mr.uid in self.adj for mr in s.max_results):
+      raise UnsupportedError("differentiating a wavefront with tracked maximum is unsupported")
+
     if not any(r.uid in self.adj and _is_float_val(r) for r in s.results):
       return
 
     rank = len(s.shape)
     k_fields = len(s.fields)
     n_offs = len(s.offsets)
+
+    # Prune statically dead fields (prevents NaNs from unused singular fields like sqrt(0.0)!)
+    seed_fields = {f for f in range(k_fields) if s.results[f].uid in self.adj and _is_float_val(s.results[f])}
+    live_fields = set(seed_fields)
+    pred_uid_to_field = {s.predecessors[p][f].uid: f for p in range(n_offs) for f in range(k_fields)}
+    stmt_deps: dict[int, set[int]] = {}
+    for sub in walk_ssa_stmts(s.step_body):
+      defs_u = [v.uid for v in ssa_stmt_defs(sub)]
+      reads_u: set[int] = set()
+      for ex in ssa_stmt_reads(sub):
+        for n in walk_ssa_expr(ex):
+          if isinstance(n, (ssa.Val, ir.Var)):
+            reads_u.add(n.uid)
+      for d_u in defs_u:
+        stmt_deps.setdefault(d_u, set()).update(reads_u)
+    changed_lf = True
+    while changed_lf:
+      changed_lf = False
+      for g_f in list(live_fields):
+        work_u = [n.uid for n in walk_ssa_expr(s.next_vals[g_f]) if isinstance(n, (ssa.Val, ir.Var))]
+        seen_u = set(work_u)
+        while work_u:
+          u = work_u.pop()
+          if u in pred_uid_to_field:
+            pf = pred_uid_to_field[u]
+            if pf not in live_fields and s.fields[pf].kind == "f":
+              live_fields.add(pf)
+              changed_lf = True
+          for dep_u in stmt_deps.get(u, ()):
+            if dep_u not in seen_u:
+              seen_u.add(dep_u)
+              work_u.append(dep_u)
+
+    # Propagate cotangents to s.initial when scalar-returning domain is empty (e.g. shape=(3, 0, 5))
+    if not all(r.is_tensor for r in s.results) and s.initial:
+      nonempty_e: ir.Expr = ops.cmp("gt", s.shape[0], ops.ZERO)
+      for d in s.shape[1:]:
+        nonempty_e = ops.land(nonempty_e, ops.cmp("gt", d, ops.ZERO))
+      is_empty_e = ops.lnot(nonempty_e)
+      for f_idx in sorted(live_fields):
+        r = s.results[f_idx]
+        dr = self.adj.get(r.uid)
+        if dr is not None and not r.is_tensor and f_idx < len(s.initial):
+          ft = s.fields[f_idx]
+          d_init_e = ops.select(is_empty_e, _cast_scalar(dr, ft), _zero_const(ft))
+          self._backprop_top_level(self._resolve_expr_remat(s.initial[f_idx]), d_init_e)
     normal = s.normal if s.normal is not None else tuple(1 for _ in range(rank))
     rev_offsets = tuple(tuple(-d for d in delta) for delta in s.offsets)
     rev_normal = tuple(-n for n in normal)
@@ -3717,6 +5746,7 @@ class _VJPBuilder:
           next_vals=g_next,
           initial=tuple(subst_ssa_expr(e, {}, remat_sm) for e in s.initial),
           normal=normal,
+          legacy_edges=s.legacy_edges,
         )
       )
       primal_grids = g_res
@@ -3747,6 +5777,19 @@ class _VJPBuilder:
     fwd_pred_ssa: list[list[ssa.Val]] = []
     fwd_in_bounds: list[ssa.Val] = []
 
+    def _bnd_val_expr(coords_v: tuple[ir.Var, ...], p_idx_off: int, f_i: int, sm_map: dict[int, ir.Expr]) -> ir.Expr:
+      if s.legacy_edges and p_idx_off == 2 and len(s.init_regions) >= 3:
+        top_e = subst_ssa_expr(s.init_regions[0].values[f_i], {}, sm_map)
+        left_e = subst_ssa_expr(s.init_regions[1].values[f_i], {}, sm_map)
+        cor_e = subst_ssa_expr(s.initial[f_i] if f_i < len(s.initial) else s.init_regions[2].values[f_i], {}, sm_map)
+        ft_i = s.fields[f_i]
+        return ops.select(
+          ops.cmp("gt", coords_v[1], ops.ZERO),
+          _cast_scalar(top_e, ft_i),
+          ops.select(ops.cmp("gt", coords_v[0], ops.ZERO), _cast_scalar(left_e, ft_i), _cast_scalar(cor_e, ft_i)),
+        )
+      return subst_ssa_expr(s.init_regions[p_idx_off].values[f_i], {}, sm_map)
+
     for p, (delta, reg) in enumerate(zip(s.offsets, s.init_regions)):
       nbr_coords: list[ir.Expr] = []
       in_b: ir.Expr = ir.Const(True, Bool)
@@ -3758,9 +5801,15 @@ class _VJPBuilder:
         elif d_off > 0:
           in_b = ops.land(in_b, ops.cmp("lt", nc, dim))
       if s.band is not None and rank == 2:
-        diff_n = ops.isub(nbr_coords[0], nbr_coords[1])
-        abs_n = ops.imax(diff_n, ops.isub(ops.ZERO, diff_n))
-        in_b = ops.land(in_b, ops.cmp("le", abs_n, s.band))
+        if s.legacy_edges:
+          if p == 0:
+            in_b = ops.land(in_b, ops.cmp("le", ops.isub(r_idx[1], ops.isub(r_idx[0], ops.ONE)), s.band))
+          elif p == 1:
+            in_b = ops.land(in_b, ops.cmp("le", ops.isub(r_idx[0], ops.isub(r_idx[1], ops.ONE)), s.band))
+        else:
+          diff_n = ops.isub(nbr_coords[0], nbr_coords[1])
+          abs_n = ops.imax(diff_n, ops.isub(ops.ZERO, diff_n))
+          in_b = ops.land(in_b, ops.cmp("le", abs_n, s.band))
       in_b_val = _emit_const(rev_step_body, in_b, f"inb_{p}")
       fwd_in_bounds.append(in_b_val)
 
@@ -3773,7 +5822,7 @@ class _VJPBuilder:
         ft = s.fields[f_idx]
         pv = ssa.Val(f"fp_{p}_{f_idx}", ft)
         tv = _emit_const(then_b, TensorGet(primal_grids[f_idx], tuple(nbr_coords)), f"fpl_{p}_{f_idx}")
-        bv = subst_ssa_expr(reg.values[f_idx], {}, remat_sm)
+        bv = _bnd_val_expr(r_idx, p, f_idx, remat_sm)
         ev = _emit_const(else_b, _cast_scalar(bv, ft), f"fpb_{p}_{f_idx}")
         phis.append(ssa.Phi(pv, tv, ev))
         p_vals.append(pv)
@@ -3781,16 +5830,15 @@ class _VJPBuilder:
       fwd_pred_ssa.append(p_vals)
 
     # (b) Compute incoming cotangent lambda_f(c) = dOut_f(c) + sum_p rev_preds[p][K + p*K + f]
-    #     (for scalar-returning forward recur, final corner is (shape[ax]-1 if normal[ax]>=0 else 0))
+    #     (for scalar-returning forward recur, final corner is always (dim - 1, ..., dim - 1)!)
     corner_cond: ir.Expr = ir.Const(True, Bool)
-    for coord, dim, w in zip(r_idx, s.shape, normal):
-      target_c = ops.ZERO if w < 0 else ops.isub(dim, ops.ONE)
-      corner_cond = ops.land(corner_cond, ops.cmp("eq", coord, target_c))
+    for coord, dim in zip(r_idx, s.shape):
+      corner_cond = ops.land(corner_cond, ops.cmp("eq", coord, ops.isub(dim, ops.ONE)))
 
     lam_vals: list[ssa.Val] = []
     for f_idx in range(k_fields):
       ft = s.fields[f_idx]
-      if ft.kind != "f":
+      if ft.kind != "f" or f_idx not in live_fields:
         lam_vals.append(_emit_const(rev_step_body, _zero_const(ft), f"lam_{f_idx}"))
         continue
       r = s.results[f_idx]
@@ -3832,7 +5880,7 @@ class _VJPBuilder:
           local_adj[v.uid] = _emit_const(rev_step_body, _fop("add", v.dtype, prev, a), f"rla_{v.name}")
 
     for f_idx in range(k_fields):
-      if s.fields[f_idx].kind != "f":
+      if s.fields[f_idx].kind != "f" or f_idx not in live_fields:
         continue
       nv_c = subst_ssa_expr(s.next_vals[f_idx], step_vm, step_sm)
       backprop_ssa(nv_c, lam_vals[f_idx], rev_step_body, _on_r_ssa, lambda v, a: None, lambda g, a: None)
@@ -3845,7 +5893,7 @@ class _VJPBuilder:
       for f_idx in range(k_fields):
         ft = s.fields[f_idx]
         pv = fwd_pred_ssa[p][f_idx]
-        msg_e = local_adj.get(pv.uid, _zero_const(ft))
+        msg_e = local_adj.get(pv.uid, _zero_const(ft)) if f_idx in live_fields else _zero_const(ft)
         rev_next_vals.append(_cast_scalar(msg_e, ft))
 
     rev_results = tuple(ssa.Val(f"rev_f{m}", TensorType(rev_fields[m], s.shape)) for m in range(n_rev_fields))
@@ -3884,9 +5932,15 @@ class _VJPBuilder:
         elif d_off > 0:
           in_b = ops.land(in_b, ops.cmp("lt", nc, dim))
       if s.band is not None and rank == 2:
-        diff_n = ops.isub(nbr_coords[0], nbr_coords[1])
-        abs_n = ops.imax(diff_n, ops.isub(ops.ZERO, diff_n))
-        in_b = ops.land(in_b, ops.cmp("le", abs_n, s.band))
+        if s.legacy_edges:
+          if p == 0:
+            in_b = ops.land(in_b, ops.cmp("le", ops.isub(p_idx[1], ops.isub(p_idx[0], ops.ONE)), s.band))
+          elif p == 1:
+            in_b = ops.land(in_b, ops.cmp("le", ops.isub(p_idx[0], ops.isub(p_idx[1], ops.ONE)), s.band))
+        else:
+          diff_n = ops.isub(nbr_coords[0], nbr_coords[1])
+          abs_n = ops.imax(diff_n, ops.isub(ops.ZERO, diff_n))
+          in_b = ops.land(in_b, ops.cmp("le", abs_n, s.band))
       in_b_val = _emit_const(p_local, in_b, f"pinb_{p}")
       p_in_bounds.append(in_b_val)
 
@@ -3898,7 +5952,7 @@ class _VJPBuilder:
         ft = s.fields[f_idx]
         pv = ssa.Val(f"pfp_{p}_{f_idx}", ft)
         tv = _emit_const(then_b, TensorGet(primal_grids[f_idx], tuple(nbr_coords)), f"pfpl_{p}_{f_idx}")
-        bv = subst_ssa_expr(reg.values[f_idx], {}, remat_sm)
+        bv = _bnd_val_expr(p_idx, p, f_idx, remat_sm)
         ev = _emit_const(else_b, _cast_scalar(bv, ft), f"pfpb_{p}_{f_idx}")
         phis.append(ssa.Phi(pv, tv, ev))
         p_vals.append(pv)
@@ -3942,7 +5996,7 @@ class _VJPBuilder:
       band_ok = ops.cmp("le", abs_c, s.band)
 
     for f_idx in range(k_fields):
-      if s.fields[f_idx].kind != "f":
+      if s.fields[f_idx].kind != "f" or f_idx not in live_fields:
         continue
       lam_e: ir.Expr = TensorGet(rev_results[f_idx], p_idx)
       if band_ok is not None:
@@ -3964,11 +6018,11 @@ class _VJPBuilder:
         p_internal.update(v.uid for sub in walk_ssa_stmts(reg_cloned) for v in ssa_stmt_defs(sub))
       for f_idx in range(k_fields):
         ft = s.fields[f_idx]
-        if ft.kind != "f":
+        if ft.kind != "f" or f_idx not in live_fields:
           continue
         msg_t = rev_results[k_fields + p * k_fields + f_idx]
         d_bnd = ops.select(not_inb, TensorGet(msg_t, p_idx), _zero_const(ft))
-        bv = subst_ssa_expr(reg.values[f_idx], {}, reg_sm)
+        bv = _bnd_val_expr(p_idx, p, f_idx, reg_sm)
         backprop_ssa(bv, d_bnd, p_local, _on_p_ssa, lambda v, a: None, _on_p_get)
       if reg_cloned:
         self._backprop_local_stmts(reg_cloned, p_local_adj, p_local, p_pb, p_internal)
@@ -4072,7 +6126,7 @@ class _VJPBuilder:
 
     remat_sm = self._resolve_stmt_remat(s)
 
-    # Check if any active update is an ordered assign (needs last-write-wins tracking)
+    # Check if any active update is an ordered assign or min/max/mul
     has_assign = False
     for u, rt in zip(s.updates, s.result_tensors):
       if rt.uid not in self.adj or not _is_float_val(rt):
@@ -4082,7 +6136,7 @@ class _VJPBuilder:
         op_name = u.fold.op
       if op_name == "assign":
         has_assign = True
-      elif op_name != "add":
+      elif op_name not in ("add", "min", "max", "mul"):
         raise UnsupportedError(f"ssa_vjp does not support ssa.Scatter op {op_name!r}")
 
     winner_tensor: ssa.Val | None = None
@@ -4117,6 +6171,60 @@ class _VJPBuilder:
         )
       )
 
+    # Precompute tie-count tensors for any min/max scatter updates
+    minmax_counts: dict[int, ssa.Val] = {}
+    for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
+      if res_t.uid not in self.adj or not _is_float_val(res_t):
+        continue
+      op_name = u.op
+      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
+        op_name = u.fold.op
+      if op_name in ("min", "max"):
+        assert isinstance(res_t.ty, TensorType)
+        t = res_t.dtype
+        mi = tuple(ir.Var(f"smc_i{k}", Int64) for k in range(res_t.ty.ndim))
+        cnt0 = ssa.Val(f"sm_cnt0_{res_t.name}", res_t.ty)
+        self.bwd_body.append(
+          ssa.Map(
+            res_t.ty.shape,
+            mi,
+            [],
+            (cnt0,),
+            (ops.select(ops.cmp("eq", TensorGet(init_t, mi), TensorGet(res_t, mi)), _one_const(t), _zero_const(t)),),
+          )
+        )
+        c_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
+        cvm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, c_idx)}
+        csm: dict[int, ir.Expr] = dict(remat_sm)
+        c_body = _clone_ssa_block(s.body, cvm, csm, suffix="_smc")
+        c_dests = tuple(subst_ssa_expr(d, cvm, csm) for d in s.dests)
+        c_where = None if s.where is None else subst_ssa_expr(s.where, cvm, csm)
+        c_inb: ir.Expr = ir.Const(True, Bool)
+        for dc, dim_e in zip(c_dests, res_t.ty.shape):
+          c_inb = ops.land(c_inb, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+        if c_where is not None:
+          c_inb = ops.land(c_inb, c_where)
+        safe_cd = tuple(ops.select(c_inb, dc, ops.ZERO) for dc in c_dests)
+        u_vc = _cast_scalar(subst_ssa_expr(u.value, cvm, csm), t)
+        eq_c = ops.land(c_inb, ops.cmp("eq", u_vc, TensorGet(res_t, safe_cd)))
+        cnt1 = ssa.Val(f"sm_cnt_{res_t.name}", res_t.ty)
+        self.bwd_body.append(
+          ssa.Scatter(
+            shape=s.shape,
+            indices=c_idx,
+            updates=(ssa.ScatterUpdate(_one_const(t), "add"),),
+            dests=safe_cd,
+            init_tensor=cnt0,
+            result=cnt1,
+            where=eq_c,
+            ordered=False,
+            body=c_body,
+            dest_size=s.dest_size,
+            parallel=True,
+          )
+        )
+        minmax_counts[res_t.uid] = cnt1
+
     # 1. Propagate dOut -> init_tensor
     for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
       d_res = self.adj.get(res_t.uid)
@@ -4127,10 +6235,8 @@ class _VJPBuilder:
       if op_name == "fold" and u.fold is not None and u.fold.op is not None:
         op_name = u.fold.op
       if op_name == "add":
-        # Additive scatter: full dOut passes through to init_tensor!
         self._add_tensor_adj(init_t, d_res)
-      else:
-        # Ordered assign: only untouched cells (winner == -1) pass through to init_tensor!
+      elif op_name == "assign":
         assert winner_tensor is not None
         mi = tuple(ir.Var(f"si_m{k}", Int64) for k in range(init_t.ty.ndim))
         t = init_t.dtype
@@ -4146,8 +6252,35 @@ class _VJPBuilder:
           )
         )
         self._add_tensor_adj(init_t, masked_init)
+      elif op_name in ("min", "max"):
+        cnt_t = minmax_counts[res_t.uid]
+        mi = tuple(ir.Var(f"smm_m{k}", Int64) for k in range(init_t.ty.ndim))
+        t = init_t.dtype
+        eq_i = ops.cmp("eq", TensorGet(init_t, mi), TensorGet(res_t, mi))
+        c_v = TensorGet(cnt_t, mi)
+        w_d = ops.select(
+          ops.land(eq_i, ops.cmp("gt", c_v, _zero_const(t))),
+          _fop("div", t, TensorGet(d_res, mi), c_v),
+          _zero_const(t),
+        )
+        masked_init = ssa.Val(f"g_{init_t.name}_mm", init_t.ty)
+        self.bwd_body.append(ssa.Map(init_t.ty.shape, mi, [], (masked_init,), (w_d,)))
+        self._add_tensor_adj(init_t, masked_init)
+      else:
+        # op_name == "mul"
+        mi = tuple(ir.Var(f"smul_m{k}", Int64) for k in range(init_t.ty.ndim))
+        t = init_t.dtype
+        iv_e = TensorGet(init_t, mi)
+        scale_e = ops.select(
+          ops.cmp("ne", iv_e, _zero_const(t)),
+          _fop("mul", t, TensorGet(d_res, mi), _fop("div", t, TensorGet(res_t, mi), iv_e)),
+          _zero_const(t),
+        )
+        masked_init = ssa.Val(f"g_{init_t.name}_mul", init_t.ty)
+        self.bwd_body.append(ssa.Map(init_t.ty.shape, mi, [], (masked_init,), (scale_e,)))
+        self._add_tensor_adj(init_t, masked_init)
 
-    # 2. Gather dOut at dests and propagate into updates & scatter body
+    # 2. Gather dOut at dests (with OOB bounds guard!) and propagate into updates & scatter body
     idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
     vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, idx)}
     sm: dict[int, ir.Expr] = dict(remat_sm)
@@ -4156,8 +6289,19 @@ class _VJPBuilder:
     where_c = None if s.where is None else subst_ssa_expr(s.where, vm, sm)
     flat_t_c = _flat_index_expr(idx, s.shape)
 
+    res0_ty_g = s.result_tensors[0].ty
+    assert isinstance(res0_ty_g, TensorType)
+    in_bounds_c: ir.Expr = ir.Const(True, Bool)
+    for dc, dim_e in zip(dests_c, res0_ty_g.shape):
+      in_bounds_c = ops.land(in_bounds_c, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+    eff_where: ir.Expr = in_bounds_c if where_c is None else ops.land(where_c, in_bounds_c)
+
     local_out: list[ssa.Stmt] = list(cloned_body)
+    eff_where_v = _emit_const(local_out, eff_where, "sc_inb")
+    safe_dests = tuple(ops.select(eff_where_v, d, ops.ZERO) for d in dests_c)
+
     internal_uids = {v.uid for sub in walk_ssa_stmts(cloned_body) for v in ssa_stmt_defs(sub)}
+    internal_uids.add(eff_where_v.uid)
     local_adj: dict[int, ir.Expr] = {}
     pb = _DomainPullback()
 
@@ -4188,29 +6332,38 @@ class _VJPBuilder:
       op_name = u.op
       if op_name == "fold" and u.fold is not None and u.fold.op is not None:
         op_name = u.fold.op
-      # Safely gather d_res[dests] guarded by where (never reads OOB when where is False)
-      if where_c is not None:
-        g_val = ssa.Val(f"g_sc_{res_t.name}", t)
-        if op_name == "assign":
-          assert winner_tensor is not None
-          won = ops.cmp("eq", TensorGet(winner_tensor, dests_c), flat_t_c)
-          t_expr = ops.select(won, TensorGet(d_res, dests_c), _zero_const(t))
-        else:
-          t_expr = TensorGet(d_res, dests_c)
-        local_out.append(ssa.If(where_c, [], [], (ssa.Phi(g_val, t_expr, _zero_const(t)),)))
-        seed_e: ir.Expr = g_val
-      else:
-        if op_name == "assign":
-          assert winner_tensor is not None
-          won = ops.cmp("eq", TensorGet(winner_tensor, dests_c), flat_t_c)
-          seed_e = ops.select(won, TensorGet(d_res, dests_c), _zero_const(t))
-        else:
-          seed_e = TensorGet(d_res, dests_c)
       u_val_c = subst_ssa_expr(u.value, vm, sm)
-      backprop_ssa(u_val_c, seed_e, local_out, _on_ssa, lambda v, a: None, _on_get)
+      g_val = ssa.Val(f"g_sc_{res_t.name}", t)
+      if op_name == "assign":
+        assert winner_tensor is not None
+        won = ops.cmp("eq", TensorGet(winner_tensor, safe_dests), flat_t_c)
+        t_expr: ir.Expr = ops.select(won, TensorGet(d_res, safe_dests), _zero_const(t))
+      elif op_name == "add":
+        t_expr = TensorGet(d_res, safe_dests)
+      elif op_name in ("min", "max"):
+        cnt_t = minmax_counts[res_t.uid]
+        eq_u = ops.cmp("eq", _cast_scalar(u_val_c, t), TensorGet(res_t, safe_dests))
+        c_v = TensorGet(cnt_t, safe_dests)
+        t_expr = ops.select(
+          ops.land(eq_u, ops.cmp("gt", c_v, _zero_const(t))),
+          _fop("div", t, TensorGet(d_res, safe_dests), c_v),
+          _zero_const(t),
+        )
+      else:
+        # op_name == "mul"
+        uv_cast = _cast_scalar(u_val_c, t)
+        t_expr = ops.select(
+          ops.cmp("ne", uv_cast, _zero_const(t)),
+          _fop("mul", t, TensorGet(d_res, safe_dests), _fop("div", t, TensorGet(res_t, safe_dests), uv_cast)),
+          _zero_const(t),
+        )
+      local_out.append(ssa.If(eff_where_v, [], [], (ssa.Phi(g_val, t_expr, _zero_const(t)),)))
+      backprop_ssa(u_val_c, g_val, local_out, _on_ssa, lambda v, a: None, _on_get)
 
     self._backprop_local_stmts(cloned_body, local_adj, local_out, pb, internal_uids)
-    self._emit_domain_pullback(s.shape, idx, local_out, pb, where=where_c)
+    # Note: g_val is already zero-masked by `ssa.If(eff_where_v, t_expr, 0.0)` inside local_out,
+    # so masked/OOB lanes contribute exact 0 without referencing local_out defs in Reduce.where!
+    self._emit_domain_pullback(s.shape, idx, local_out, pb, where=None)
 
   # ---- Build complete VJP ssa.Function -------------------------------------
 
@@ -4218,12 +6371,15 @@ class _VJPBuilder:
     # Clone the primal function cleanly so the input ssa.Function is untouched
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
+    # Two-pass param clone: clone ir.Var shape/scalar params FIRST so ssa.Val TensorTypes
+    # declared before their shape params receive the cloned ir.Var dims!
+    for p in self.fn.params:
+      if isinstance(p, ir.Var):
+        vm[p.uid] = ir.Var(p.name, p.type)
     primal_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     for p in self.fn.params:
       if isinstance(p, ir.Var):
-        nv = ir.Var(p.name, p.type)
-        vm[p.uid] = nv
-        primal_params.append(nv)
+        primal_params.append(vm[p.uid])  # type: ignore[arg-type]
       elif isinstance(p, ssa.Val):
         nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
         sm[p.uid] = nv_ssa
@@ -4233,6 +6389,11 @@ class _VJPBuilder:
 
     cloned_body = _clone_ssa_block(self.fn.body, vm, sm)
     cloned_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in self.fn.results]
+
+    wrt_set = set(self.wrt_indices)
+    self.non_wrt_param_uids = {
+      p.uid for i, p in enumerate(primal_params) if i not in wrt_set and isinstance(p, ssa.Val)
+    }
 
     for p in primal_params:
       if isinstance(p, ssa.Val):
@@ -4258,11 +6419,13 @@ class _VJPBuilder:
     else:
       self.remat_set = set()
 
-    # Index pure ssa.Map definitions for rematerialization
+    # Index pure ssa.Map definitions for rematerialization & collect proven dim equalities from Check(eq(a, b))
     for st in cloned_body:
       if isinstance(st, ssa.Map):
         for r in st.results:
           self.map_defs[r.uid] = st
+      elif isinstance(st, ssa.Check) and isinstance(st.cond, ir.Prim) and st.cond.op == "eq" and len(st.cond.args) == 2:
+        self._dim_union(st.cond.args[0], st.cond.args[1])
 
     # Forward section
     self.fwd_body = list(cloned_body)
@@ -4316,6 +6479,10 @@ class _VJPBuilder:
           for n in walk_ssa_expr(e):
             if isinstance(n, ssa.Val):
               bwd_read_uids.add(n.uid)
+    for gr in grad_results:
+      for n in walk_ssa_expr(gr):
+        if isinstance(n, ssa.Val):
+          bwd_read_uids.add(n.uid)
     saved_intermediate_uids = fwd_def_uids & bwd_read_uids
     saved_residual_uids = (fwd_def_uids | fwd_param_uids) & bwd_read_uids
 
@@ -4338,6 +6505,15 @@ class _VJPBuilder:
     final_results: list[ssa.Val | ir.Expr | ir.ArrayResult] = (
       [*cloned_results, *grad_results] if self.return_primals else list(grad_results)
     )
+    vjp_layouts: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...]]] = {}
+    for orig_uid, (off_e, str_es) in self.fn.param_layouts.items():
+      mapped = sm.get(orig_uid)
+      if isinstance(mapped, ssa.Val):
+        vjp_layouts[mapped.uid] = (
+          subst_ssa_expr(off_e, vm, sm),
+          tuple(subst_ssa_expr(se, vm, sm) for se in str_es),
+        )
+
     vjp_fn = ssa.Function(
       name=self.name,
       params=[*primal_params, *cot_params],
@@ -4349,6 +6525,7 @@ class _VJPBuilder:
       order_guards=list(self.fn.order_guards),
       dim_guards=set(self.fn.dim_guards),
       subfunctions=list(self.fn.subfunctions),
+      param_layouts=vjp_layouts,
     )
 
     # Map cloned uids back to original names for easy diagnostic/test inspection

@@ -186,6 +186,14 @@ def same(a: Expr, b: Expr) -> bool:
     return a.value == b.value  # type: ignore[attr-defined]
   if isinstance(a, Var):
     return False
+  if hasattr(a, "uid") and hasattr(b, "uid"):
+    return a.uid == b.uid  # type: ignore[attr-defined]
+  if hasattr(a, "tensor") and hasattr(a, "coords"):
+    return (
+      same(a.tensor, b.tensor)  # type: ignore[attr-defined]
+      and len(a.coords) == len(b.coords)  # type: ignore[attr-defined]
+      and all(same(x, y) for x, y in zip(a.coords, b.coords))  # type: ignore[attr-defined]
+    )
   if isinstance(a, (Prim, RtCall)):
     if (a.op if isinstance(a, Prim) else a.name) != (
       b.op if isinstance(b, Prim) else b.name  # type: ignore[attr-defined]

@@ -1104,7 +1104,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
   assert len(captured_stats) == 1 and isinstance(captured_stats[0], dict)
   assert captured_stats[0]["legacy_stmts"] == {}
 
-  # Strict allow_legacy=False rejects any function containing a LegacyStmt
+  # Structured while loops now lift natively to ssa.While with zero LegacyStmt!
   def has_while(a):
     total = 0.0
     i = 0
@@ -1115,11 +1115,28 @@ def test_lift_stats_and_strict_allow_legacy_false():
 
   pre_w = _capture_pre_pipeline_ir(has_while, x)
   ssa_w = lift_ir_to_ssa(pre_w)
-  verify_ssa(ssa_w, "permissive", allow_legacy=True)
+  verify_ssa(ssa_w, "strict while", allow_legacy=False)
   w_stats = getattr(ssa_w, "_ssa_lift_stats", None)
-  assert isinstance(w_stats, dict) and sum(w_stats["legacy_stmts"].values()) >= 1
+  assert isinstance(w_stats, dict) and w_stats["legacy_stmts"] == {}
+
+  # Strict allow_legacy=False rejects any function containing a LegacyStmt (e.g. mid-loop break)
+  def has_mid_break(a):
+    total = 0.0
+    i = 0
+    while i < len(a):
+      if a[i] > 10.0:
+        break
+      total = total + a[i]
+      i = i + 1
+    return total
+
+  pre_b = _capture_pre_pipeline_ir(has_mid_break, x)
+  ssa_b = lift_ir_to_ssa(pre_b)
+  verify_ssa(ssa_b, "permissive", allow_legacy=True)
+  b_stats = getattr(ssa_b, "_ssa_lift_stats", None)
+  assert isinstance(b_stats, dict) and sum(b_stats["legacy_stmts"].values()) >= 1
   with pytest.raises(InternalError, match="allow_legacy=False"):
-    verify_ssa(ssa_w, "strict", allow_legacy=False)
+    verify_ssa(ssa_b, "strict", allow_legacy=False)
 
 
 def test_stage1_nested_sync_rtcall_and_partial_alloc_regressions():

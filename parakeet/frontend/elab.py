@@ -133,6 +133,7 @@ class Options:
   shape_specialization: bool = True  # demand-driven shape-bucket & divisibility guards
   fast_math: bool = False  # allow FP_RESCALED algebraic rewrites such as prod(exp(x)) -> exp(sum(x))
   verify: bool = False  # verify incremental AnalysisContext against fresh rebuild after every pass
+  ad_engine: str = "ssa"  # "ssa" (5-op SSA AD) or "legacy" (tape oracle)
 
   def key(self) -> tuple:
     return (
@@ -146,6 +147,7 @@ class Options:
       self.target,
       self.shape_specialization,
       self.fast_math,
+      self.ad_engine,
     )
 
 
@@ -1384,8 +1386,11 @@ class Elaborator(ArrayMixin):
       if guard is None:
         guard = self._in_custom_ad = set()
       if id(raw_fn) not in guard:
+        ssa_ctx = getattr(self, "_ssa_ad_ctx", None)
         jvp_entry = CUSTOM_JVP_RULES.get(raw_fn)
-        if jvp_entry is not None and self.jvp is not None and not self.jvp.muted:
+        if jvp_entry is not None and (
+          (self.jvp is not None and not self.jvp.muted) or (ssa_ctx is not None and ssa_ctx.mode == "jvp")
+        ):
           from ..transforms.jvp import custom_jvp_call
 
           rule_fn, flat_args = jvp_entry
@@ -1395,7 +1400,9 @@ class Elaborator(ArrayMixin):
           finally:
             guard.discard(id(raw_fn))
         vjp_entry = CUSTOM_VJP_RULES.get(raw_fn)
-        if vjp_entry is not None and self.tape is not None and not self.tape.muted:
+        if vjp_entry is not None and (
+          (self.tape is not None and not self.tape.muted) or (ssa_ctx is not None and ssa_ctx.mode in ("vjp", "hvp"))
+        ):
           from ..transforms.ad_loops import custom_vjp_call
 
           fwd_fn, bwd_fn = vjp_entry

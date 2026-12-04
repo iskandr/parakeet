@@ -151,10 +151,13 @@ def _add_cotangent_tree(tape, el, target, g) -> None:
 
 
 def stop_gradient_val(el, v):
-  """Zero-copy gradient barrier: detach ``v`` from active reverse-mode tape and forward-mode JVP."""
+  """Zero-copy gradient barrier: detach ``v`` from active reverse-mode tape, forward-mode JVP, and SSA AD."""
+  from ..syntax.ir import RtCall
+
+  ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
   tape = el.tape
   jvp = el.jvp
-  if tape is None and (jvp is None or jvp.muted):
+  if ssa_ctx is None and tape is None and (jvp is None or jvp.muted):
     return v
   if isinstance(v, RaggedArray):
     return RaggedArray(stop_gradient_val(el, v.values), v.offsets)
@@ -166,12 +169,20 @@ def stop_gradient_val(el, v):
     if not is_float(v):
       return v
     sg = Var("sg", v.type.strong)
+    if ssa_ctx is not None:
+      el.block.append(Assign(sg, RtCall("__pk_stop_grad", (cast(v, sg.type),), sg.type, pure=True)))
+      return sg
     # Emit directly to block without note_def / observe / jvp.scalar_t so derivative is zero.
     el.block.append(Assign(sg, cast(v, sg.type)))
     return sg
   if isinstance(v, ArrayVal):
     if v.elt.kind != "f":
       return v
+    if ssa_ctx is not None:
+      c = el.as_concrete(v)
+      sg_buf = Var("sg", c.buf.type)
+      el.block.append(Assign(sg_buf, RtCall("__pk_stop_grad_buf", (c.buf,), c.buf.type, pure=True)))
+      return ArrayVal(c.elt, c.shape, buf=sg_buf, offset=c.offset, strides=c.strides, contig=c.contig)
     if tape is not None:
       tape.muted += 1
     if jvp is not None:
@@ -208,6 +219,12 @@ def custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
   """Elaborate a custom VJP call (either ``(fwd, bwd)`` pair or closure-style
   ``vjp(*args) -> (output, pullback)`` when ``bwd is None``)."""
   from .autodiff import Node
+
+  ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+  if ssa_ctx is not None and ssa_ctx.mode in ("vjp", "hvp"):
+    from ..ssa.frontend_ad import trace_custom_vjp_call
+
+    return trace_custom_vjp_call(el, fn, fwd, bwd, args, kwargs)
 
   tape = el.tape
   if tape is None or tape.muted:
@@ -270,6 +287,12 @@ def backward_custom_vjp(tape, el, node, _g) -> None:
 def checkpoint_call(el, fn, args: list, kwargs: dict):
   """Rematerialize ``fn(*args, **kwargs)`` during reverse-mode AD."""
   from .autodiff import Node
+
+  ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+  if ssa_ctx is not None:
+    from ..ssa.frontend_ad import trace_checkpoint_call
+
+    return trace_checkpoint_call(el, fn, args, kwargs)
 
   tape = el.tape
   if tape is None or tape.muted:

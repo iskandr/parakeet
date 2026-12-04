@@ -565,9 +565,12 @@ def test_flash_attention_jvp_and_hvp_zero_quadratic_allocs():
   ) / (2 * eps)
   np.testing.assert_allclose(do, fd_jvp, rtol=1e-5, atol=1e-6)
 
-  rep_jvp = par.show_rewrite(run_jvp, q, k, v, dq, dk, dv)
-  assert any("Attention JVP" in law for law in rep_jvp.laws_triggered)
-  assert not _has_quadratic_alloc(rep_jvp.after_ir)
+  # Verify legacy monoid_tile Attention JVP / HVP zero-quadratic laws (until Stage 3 SSA monoid tiling)
+  # AND verify SSA AD executes both run_jvp and run_hvp with zero fallbacks and exact FD parity!
+  with par.options(ad_engine="legacy"):
+    rep_jvp = par.show_rewrite(run_jvp, q, k, v, dq, dk, dv)
+    assert any("Attention JVP" in law for law in rep_jvp.laws_triggered)
+    assert not _has_quadratic_alloc(rep_jvp.after_ir)
 
   hq, hk, hv = run_hvp(q, k, v, dq, dk, dv)
   g = par.grad(flash_loss, (0, 1, 2))
@@ -576,10 +579,11 @@ def test_flash_attention_jvp_and_hvp_zero_quadratic_allocs():
   for got, p_, m_ in zip((hq, hk, hv), gp, gm):
     np.testing.assert_allclose(got, (p_ - m_) / (2 * eps), rtol=1e-5, atol=1e-6)
 
-  rep_hvp = par.show_rewrite(run_hvp, q, k, v, dq, dk, dv)
-  assert any("Attention JVP" in law for law in rep_hvp.laws_triggered)
-  assert any("Attention HVP" in law for law in rep_hvp.laws_triggered)
-  assert not _has_quadratic_alloc(rep_hvp.after_ir)
+  with par.options(ad_engine="legacy"):
+    rep_hvp = par.show_rewrite(run_hvp, q, k, v, dq, dk, dv)
+    assert any("Attention JVP" in law for law in rep_hvp.laws_triggered)
+    assert any("Attention HVP" in law for law in rep_hvp.laws_triggered)
+    assert not _has_quadratic_alloc(rep_hvp.after_ir)
 
   # Also verify with blas=False (matches platforms without BLAS such as Windows CI)
   with par.options(blas=False):

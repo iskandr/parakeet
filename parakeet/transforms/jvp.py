@@ -501,6 +501,12 @@ def custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_args: bo
   When False (legacy ``@par.custom_jvp``), it is called as
   ``jvp_rule(primals_tuple, tangents_tuple)``.
   """
+  ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+  if ssa_ctx is not None and ssa_ctx.mode == "jvp" and jvp_rule is not None:
+    from ..ssa.frontend_ad import trace_custom_jvp_call
+
+    return trace_custom_jvp_call(el, fn, jvp_rule, args, kwargs, flat_args=flat_args)
+
   jvp = el.jvp
   if jvp is None or jvp.muted or jvp_rule is None:
     return el.call(fn, args, kwargs)
@@ -693,6 +699,8 @@ def _jacobian_leaf_info(el, x, what: str):
 
 def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
   """Forward-mode Jacobian of ``fn`` with respect to positional argument ``argnum``."""
+  from ..ssa import frontend_ad as _fad
+
   if kwargs:
     raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
   k = el.static_int(argnum, f"argnum for {what}")
@@ -707,13 +715,13 @@ def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
   if x_is_scalar:
     tangs = list(zero_tangs)
     tangs[k] = Const(1.0, in_elt)
-    _, dout = jvp_call(el, fn, tuple(args), tuple(tangs), what)
+    _, dout = _fad.jvp_call(el, fn, tuple(args), tuple(tangs), what)
     return dout
 
   with el.trial():
     tangs0 = list(zero_tangs)
     tangs0[k] = el.materialize(_basis_vector(el, in_shape, in_elt, ZERO), "e0")
-    _, sample = jvp_call(el, fn, tuple(args), tuple(tangs0), what)
+    _, sample = _fad.jvp_call(el, fn, tuple(args), tuple(tangs0), what)
 
   if isinstance(sample, Expr) and is_float(sample):
     out_shape, out_elt, out_is_scalar = (), sample.type.strong, True
@@ -727,7 +735,7 @@ def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
   def col_body(j: Expr) -> None:
     tangs = list(zero_tangs)
     tangs[k] = el.materialize(_basis_vector(el, in_shape, in_elt, j), "ej")
-    _, col = jvp_call(el, fn, tuple(args), tuple(tangs), what)
+    _, col = _fad.jvp_call(el, fn, tuple(args), tuple(tangs), what)
     if out_is_scalar:
       el.emit(Store(jac_flat.buf, j, cast(col, out_elt)))
     else:
@@ -742,6 +750,8 @@ def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
 
 def jacrev_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacrev"):
   """Reverse-mode Jacobian of ``fn`` with respect to positional argument ``argnum``."""
+  from ..ssa import frontend_ad as _fad
+
   if kwargs:
     raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
   k = el.static_int(argnum, f"argnum for {what}")
@@ -762,14 +772,14 @@ def jacrev_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacrev"):
     raise el.error(TypeInferenceError, f"{what} expects a float scalar or array output, got {describe(sample)}")
 
   if out_is_scalar:
-    _, grads = vjp_apply(el, fn, tuple(args), Const(1.0, out_elt), what)
+    _, grads = _fad.vjp_apply(el, fn, tuple(args), Const(1.0, out_elt), what)
     return grads[k]
 
   jac_flat = el.alloc_array(in_elt, (n_out, *in_shape), zero=False, label="jacrev")
 
   def row_body(i: Expr) -> None:
     ct = el.materialize(_basis_vector(el, out_shape, out_elt, i), "ei")
-    _, grads = vjp_apply(el, fn, tuple(args), ct, what)
+    _, grads = _fad.vjp_apply(el, fn, tuple(args), ct, what)
     gk = grads[k]
     if x_is_scalar:
       el.emit(Store(jac_flat.buf, i, cast(gk, in_elt)))
@@ -784,6 +794,8 @@ def jacrev_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacrev"):
 
 def hessian_call(el, fn, argnum, args: list, kwargs: dict, what: str = "hessian"):
   """Exact Hessian matrix/tensor via forward-over-reverse ``jacfwd(grad(fn))``."""
+  from ..ssa import frontend_ad as _fad
+
   if kwargs:
     raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
   k = el.static_int(argnum, f"argnum for {what}")
@@ -797,14 +809,14 @@ def hessian_call(el, fn, argnum, args: list, kwargs: dict, what: str = "hessian"
   if x_is_scalar:
     tangs = list(zero_tangs)
     tangs[k] = Const(1.0, in_elt)
-    return hvp_call(el, fn, tuple(args), tuple(tangs), argnum=k, what=what)
+    return _fad.hvp_call(el, fn, tuple(args), tuple(tangs), argnum=k, what=what)
 
   hess_flat = el.alloc_array(in_elt, (*in_shape, n_in), zero=False, label="hess")
 
   def col_body(j: Expr) -> None:
     tangs = list(zero_tangs)
     tangs[k] = el.materialize(_basis_vector(el, in_shape, in_elt, j), "ej")
-    hv = hvp_call(el, fn, tuple(args), tuple(tangs), argnum=k, what=what)
+    hv = _fad.hvp_call(el, fn, tuple(args), tuple(tangs), argnum=k, what=what)
     dest_slice = el.getitem(hess_flat, (*(slice(None),) * len(in_shape), j))
     el.store_array(dest_slice, el.cast_array(hv, in_elt))
 

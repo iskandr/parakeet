@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .autodiff import make_online_lse_fold, select_rematerializable_maps, ssa_hvp, ssa_jvp, ssa_vjp
 from .bufferize import bufferize_ssa_to_ir
+from .frontend_ad import ADStats, ad_stats, get_ad_stats, reset_ad_stats
 from .ir import (
   CORE_SSA_OPS,
   VALID_SCATTER_OPS,
@@ -11,7 +12,9 @@ from .ir import (
   BridgeToBuf,
   CallSub,
   Check,
+  Checkpoint,
   Const,
+  CustomAD,
   Expand,
   ForRange,
   Function,
@@ -19,6 +22,7 @@ from .ir import (
   IndexTileHint,
   LegacyStmt,
   LiteralTensor,
+  LoopCarry,
   Map,
   Phi,
   Recur,
@@ -30,6 +34,7 @@ from .ir import (
   SetSlice,
   SliceView,
   Stmt,
+  StopGrad,
   TensorGet,
   TensorType,
   Val,
@@ -52,13 +57,17 @@ from .simplify import ssa_algebraic_simplify
 from .verify import verify_ssa
 
 __all__ = [
+  "ADStats",
   "CORE_SSA_OPS",
   "VALID_SCATTER_OPS",
+  "ad_stats",
   "BridgeFromBuf",
   "BridgeToBuf",
   "CallSub",
   "Check",
+  "Checkpoint",
   "Const",
+  "CustomAD",
   "Expand",
   "ForRange",
   "Function",
@@ -66,6 +75,7 @@ __all__ = [
   "IndexTileHint",
   "LegacyStmt",
   "LiteralTensor",
+  "LoopCarry",
   "Map",
   "Phi",
   "Recur",
@@ -77,6 +87,7 @@ __all__ = [
   "SetSlice",
   "SliceView",
   "Stmt",
+  "StopGrad",
   "TensorGet",
   "TensorType",
   "Val",
@@ -87,8 +98,10 @@ __all__ = [
   "fmt_ssa_block",
   "fmt_ssa_expr",
   "fmt_ssa_function",
+  "get_ad_stats",
   "lift_ir_to_ssa",
   "make_online_lse_fold",
+  "reset_ad_stats",
   "select_rematerializable_maps",
   "ssa_algebraic_simplify",
   "ssa_expr_children",

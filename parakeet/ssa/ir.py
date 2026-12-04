@@ -490,6 +490,16 @@ class If(Stmt):
 
 
 @dataclass(eq=False, slots=True)
+class LoopCarry:
+  """One SSA loop-carried state variable across a :class:`ForRange` or :class:`While` loop."""
+
+  init: Val | ir.Expr
+  iter_arg: Val
+  next_val: Val | ir.Expr
+  result: Val
+
+
+@dataclass(eq=False, slots=True)
 class ForRange(Stmt):
   var: ir.Var
   start: ir.Expr
@@ -499,12 +509,66 @@ class ForRange(Stmt):
   simd: bool = False
   reduction: tuple | None = None
   scope: ir.Scope | None = None
+  carries: tuple[LoopCarry, ...] = ()
+
+  def __post_init__(self) -> None:
+    self.carries = tuple(self.carries)
 
 
 @dataclass(eq=False, slots=True)
 class While(Stmt):
   body: list[Stmt]
   scope: ir.Scope | None = None
+  cond: ir.Expr | None = None
+  cond_body: list[Stmt] = field(default_factory=list)
+  carries: tuple[LoopCarry, ...] = ()
+
+  def __post_init__(self) -> None:
+    self.carries = tuple(self.carries)
+
+
+@dataclass(eq=False, slots=True)
+class StopGrad(Stmt):
+  """Zero-copy gradient barrier: identity in forward pass, zero derivative in JVP/VJP."""
+
+  result: Val
+  value: Val | ir.Expr
+
+
+@dataclass(eq=False, slots=True)
+class Checkpoint(Stmt):
+  """Rematerialization boundary: forward runs ``body`` and binds ``results = yields``;
+  reverse pass drops intermediates inside ``body`` and recomputes ``body`` on demand."""
+
+  body: list[Stmt]
+  results: tuple[Val, ...]
+  yields: tuple[Val | ir.Expr, ...]
+
+  def __post_init__(self) -> None:
+    self.results = tuple(self.results)
+    self.yields = tuple(self.yields)
+
+
+@dataclass(eq=False, slots=True)
+class CustomAD(Stmt):
+  """Explicit custom-derivative boundary (``@custom_vjp``, ``@custom_jvp``, ``@vjp_for``, ``@jvp_for``)."""
+
+  name: str
+  inputs: tuple[Val | ir.Expr, ...]
+  outputs: tuple[Val, ...]
+  primal_body: list[Stmt]
+  primal_yields: tuple[Val | ir.Expr, ...]
+  residuals: tuple[Val, ...] = ()
+  residual_yields: tuple[Val | ir.Expr, ...] = ()
+  vjp_rule: object = None
+  jvp_rule: object = None
+
+  def __post_init__(self) -> None:
+    self.inputs = tuple(self.inputs)
+    self.outputs = tuple(self.outputs)
+    self.primal_yields = tuple(self.primal_yields)
+    self.residuals = tuple(self.residuals)
+    self.residual_yields = tuple(self.residual_yields)
 
 
 @dataclass(eq=False, slots=True)
@@ -559,6 +623,8 @@ class Function:
   legacy_bufs: set[int] = field(default_factory=set)
   # Buffers owned by the original ir.Function.scope (for lossless CallSub/If ownership transfer)
   orig_owned_bufs: frozenset[int] = field(default_factory=frozenset)
+  # Optional strided/offset layouts for SSA tensor params: Val.uid -> (offset, strides)
+  param_layouts: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...]]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -672,13 +738,18 @@ def ssa_sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
     or t is SliceView
     or t is SetItem
     or t is SetSlice
+    or t is StopGrad
     or t is Check
     or t is CallSub
     or t is LegacyStmt
   ):
     return ()
-  if t is Map or t is Scatter or t is ForRange or t is While:
+  if t is Map or t is Scatter or t is ForRange or t is Checkpoint:
     return (s.body,)  # type: ignore[union-attr]
+  if t is While:
+    return (s.cond_body, s.body) if s.cond_body else (s.body,)  # type: ignore[union-attr]
+  if t is CustomAD:
+    return (s.primal_body,)  # type: ignore[union-attr]
   if t is Reduce:
     return (s.pre, s.body)  # type: ignore[union-attr]
   if t is If:
@@ -687,8 +758,12 @@ def ssa_sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
     return (s.count_body, s.emit_body)  # type: ignore[union-attr]
   if t is Recur:
     return (*(r.body for r in s.init_regions), s.step_body, s.scan_emit)  # type: ignore[union-attr]
-  if isinstance(s, (Map, Scatter, ForRange, While)):
+  if isinstance(s, (Map, Scatter, ForRange, Checkpoint)):
     return (s.body,)
+  if isinstance(s, While):
+    return (s.cond_body, s.body) if s.cond_body else (s.body,)
+  if isinstance(s, CustomAD):
+    return (s.primal_body,)
   if isinstance(s, Reduce):
     return (s.pre, s.body)
   if isinstance(s, Recur):
@@ -712,14 +787,23 @@ def walk_ssa_stmts(block: list[Stmt]) -> Iterator[Stmt]:
       or t is SliceView
       or t is SetItem
       or t is SetSlice
+      or t is StopGrad
       or t is Check
       or t is CallSub
       or t is LegacyStmt
     ):
       continue
-    if t is Map or t is Scatter or t is ForRange or t is While:
+    if t is Map or t is Scatter or t is ForRange or t is Checkpoint:
       if s.body:  # type: ignore[union-attr]
         yield from walk_ssa_stmts(s.body)  # type: ignore[union-attr]
+    elif t is While:
+      if s.cond_body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.cond_body)  # type: ignore[union-attr]
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.body)  # type: ignore[union-attr]
+    elif t is CustomAD:
+      if s.primal_body:  # type: ignore[union-attr]
+        yield from walk_ssa_stmts(s.primal_body)  # type: ignore[union-attr]
     elif t is Reduce:
       if s.pre:  # type: ignore[union-attr]
         yield from walk_ssa_stmts(s.pre)  # type: ignore[union-attr]
@@ -764,10 +848,20 @@ def ssa_stmt_defs(s: Stmt) -> tuple[Val, ...]:
     return tuple(out)
   if isinstance(s, Scatter):
     return s.result_tensors
-  if isinstance(s, (SliceView, SetItem, SetSlice, LiteralTensor, Const, BridgeFromBuf)):
+  if isinstance(s, (SliceView, SetItem, SetSlice, LiteralTensor, Const, BridgeFromBuf, StopGrad)):
     return (s.result,)
   if isinstance(s, If):
     return tuple(p.result for p in s.phis)
+  if isinstance(s, (ForRange, While)):
+    out_l: list[Val] = []
+    for c in s.carries:
+      out_l.append(c.iter_arg)
+      out_l.append(c.result)
+    return tuple(out_l)
+  if isinstance(s, Checkpoint):
+    return s.results
+  if isinstance(s, CustomAD):
+    return (*s.outputs, *s.residuals)
   if isinstance(s, CallSub):
     return s.outs
   return ()
@@ -857,7 +951,23 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
       out.extend((p.then_val, p.else_val))
     return tuple(out)
   if isinstance(s, ForRange):
-    return (s.start, s.stop, s.step)
+    out = [s.start, s.stop, s.step]
+    for c in s.carries:
+      out.extend((c.init, c.next_val))
+    return tuple(out)
+  if isinstance(s, While):
+    out = []
+    if s.cond is not None:
+      out.append(s.cond)
+    for c in s.carries:
+      out.extend((c.init, c.next_val))
+    return tuple(out)
+  if isinstance(s, StopGrad):
+    return (s.value,)
+  if isinstance(s, Checkpoint):
+    return s.yields
+  if isinstance(s, CustomAD):
+    return (*s.inputs, *s.primal_yields, *s.residual_yields)
   if isinstance(s, Check):
     return (s.cond, *s.args)
   if isinstance(s, CallSub):
@@ -990,13 +1100,29 @@ def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
         out.append(f"{pad}else:")
         out.extend(fmt_ssa_block(s.orelse, indent + 1))
     elif isinstance(s, ForRange):
+      carries_s = "" if not s.carries else f" carries=({', '.join(f'{c.result!r}<-{c.iter_arg!r}' for c in s.carries)})"
       out.append(
-        f"{pad}for {s.var.name} in range({fmt_ssa_expr(s.start)}, {fmt_ssa_expr(s.stop)}, {fmt_ssa_expr(s.step)}):"
+        f"{pad}for {s.var.name} in range({fmt_ssa_expr(s.start)}, {fmt_ssa_expr(s.stop)}, {fmt_ssa_expr(s.step)}):{carries_s}"
       )
       out.extend(fmt_ssa_block(s.body, indent + 1) or [f"{pad}    pass"])
     elif isinstance(s, While):
-      out.append(f"{pad}while True:")
+      cond_s = "True" if s.cond is None else fmt_ssa_expr(s.cond)
+      carries_s = "" if not s.carries else f" carries=({', '.join(f'{c.result!r}<-{c.iter_arg!r}' for c in s.carries)})"
+      out.append(f"{pad}while {cond_s}:{carries_s}")
+      if s.cond_body:
+        out.extend(fmt_ssa_block(s.cond_body, indent + 1))
       out.extend(fmt_ssa_block(s.body, indent + 1) or [f"{pad}    pass"])
+    elif isinstance(s, StopGrad):
+      out.append(f"{pad}{s.result!r}: {s.result.ty} = stop_grad({fmt_ssa_expr(s.value)})")
+    elif isinstance(s, Checkpoint):
+      lhs = ", ".join(repr(r) for r in s.results)
+      out.append(f"{pad}{lhs} = checkpoint:")
+      out.extend(fmt_ssa_block(s.body, indent + 1) or [f"{pad}    pass"])
+    elif isinstance(s, CustomAD):
+      lhs = ", ".join(repr(r) for r in s.outputs)
+      rhs = ", ".join(fmt_ssa_expr(a) for a in s.inputs)
+      out.append(f"{pad}{lhs} = custom_ad[{s.name}]({rhs})")
+      out.extend(fmt_ssa_block(s.primal_body, indent + 1))
     elif isinstance(s, CallSub):
       lhs = ", ".join(repr(o) for o in s.outs)
       rhs = ", ".join(fmt_ssa_expr(a) for a in s.args)
@@ -1036,7 +1162,9 @@ __all__ = [
   "BridgeToBuf",
   "CallSub",
   "Check",
+  "Checkpoint",
   "Const",
+  "CustomAD",
   "Expand",
   "ForRange",
   "Function",
@@ -1044,6 +1172,7 @@ __all__ = [
   "IndexTileHint",
   "LegacyStmt",
   "LiteralTensor",
+  "LoopCarry",
   "Map",
   "Phi",
   "Recur",
@@ -1055,6 +1184,7 @@ __all__ = [
   "SetSlice",
   "SliceView",
   "Stmt",
+  "StopGrad",
   "TensorGet",
   "TensorType",
   "Val",

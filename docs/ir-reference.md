@@ -224,9 +224,17 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.ssa.ir.Phi
 
+::: parakeet.ssa.ir.LoopCarry
+
 ::: parakeet.ssa.ir.ForRange
 
 ::: parakeet.ssa.ir.While
+
+::: parakeet.ssa.ir.StopGrad
+
+::: parakeet.ssa.ir.Checkpoint
+
+::: parakeet.ssa.ir.CustomAD
 
 ::: parakeet.ssa.ir.CallSub
 

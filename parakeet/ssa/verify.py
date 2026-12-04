@@ -136,12 +136,13 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
               visible_vars.add(node.uid)  # type: ignore[union-attr]
     elif isinstance(p, ir.ArrayParam):
       visible_vars.add(p.buf.uid)
-      visible_vars.add(p.offset.uid)
-      for d in p.shape:
-        visible_vars.add(d.uid)
-      if p.strides is not None:
-        for st in p.strides:
-          visible_vars.add(st.uid)
+      for e_p in (p.offset, *p.shape, *(p.strides or ())):
+        if type(e_p) is var_t:
+          visible_vars.add(e_p.uid)  # type: ignore[union-attr]
+        else:
+          for n_p in walk_ssa_expr(e_p):
+            if type(n_p) is var_t:
+              visible_vars.add(n_p.uid)  # type: ignore[union-attr]
     elif isinstance(p, var_t):
       visible_vars.add(p.uid)
     else:
@@ -150,14 +151,24 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
   for p in fn.ir_params:
     if isinstance(p, ir.ArrayParam):
       visible_vars.add(p.buf.uid)
-      visible_vars.add(p.offset.uid)
-      for d in p.shape:
-        visible_vars.add(d.uid)
-      if p.strides is not None:
-        for st in p.strides:
-          visible_vars.add(st.uid)
+      for e_p in (p.offset, *p.shape, *(p.strides or ())):
+        if type(e_p) is var_t:
+          visible_vars.add(e_p.uid)  # type: ignore[union-attr]
+        else:
+          for n_p in walk_ssa_expr(e_p):
+            if type(n_p) is var_t:
+              visible_vars.add(n_p.uid)  # type: ignore[union-attr]
     elif isinstance(p, var_t):
       visible_vars.add(p.uid)
+
+  for off_e, str_es in fn.param_layouts.values():
+    for e_l in (off_e, *str_es):
+      if type(e_l) is var_t:
+        visible_vars.add(e_l.uid)  # type: ignore[union-attr]
+      else:
+        for n_l in walk_ssa_expr(e_l):
+          if type(n_l) is var_t:
+            visible_vars.add(n_l.uid)  # type: ignore[union-attr]
 
   def check_expr(e: ir.Expr, vis_ssa: _ScopedSet, vis_vars: _ScopedSet, context: str) -> None:
     et = type(e)
@@ -426,7 +437,9 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       for e in ir.stmt_exprs(s):
         check_expr(e, vis_ssa, vis_vars, f"legacy {type(s).__name__}")
 
-  def check_block(block: list[ssa.Stmt], vis_ssa: _ScopedSet, vis_vars: _ScopedSet) -> None:
+  def check_block(
+    block: list[ssa.Stmt], vis_ssa: _ScopedSet, vis_vars: _ScopedSet, *, allow_legacy_in: bool = allow_legacy
+  ) -> None:
     for s in block:
       if isinstance(s, ssa.Map):
         if len(s.shape) != len(s.indices):
@@ -911,12 +924,12 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         check_expr(s.cond, vis_ssa, vis_vars, "ssa.If cond")
         ms = vis_ssa.mark()
         mv = vis_vars.mark()
-        check_block(s.then, vis_ssa, vis_vars)
+        check_block(s.then, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         for p in s.phis:
           check_expr(p.then_val, vis_ssa, vis_vars, f"ssa.If phi then for {p.result!r}")
         vis_ssa.pop_to(ms)
         then_added_vars = vis_vars.pop_returning(mv)
-        check_block(s.orelse, vis_ssa, vis_vars)
+        check_block(s.orelse, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         for p in s.phis:
           check_expr(p.else_val, vis_ssa, vis_vars, f"ssa.If phi else for {p.result!r}")
         vis_ssa.pop_to(ms)
@@ -931,18 +944,94 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           check_expr(expr, vis_ssa, vis_vars, f"ssa.ForRange {lbl}")
         if not _is_int(s.var.type):
           _fail(fn, phase, f"ssa.ForRange index {s.var.name} has non-integer type {s.var.type}")
+        for c in s.carries:
+          check_expr(c.init, vis_ssa, vis_vars, f"ssa.ForRange carry init for {c.result!r}")
         ms = vis_ssa.mark()
         had_idx = s.var.uid in vis_vars
         vis_vars.add(s.var.uid)
-        check_block(s.body, vis_ssa, vis_vars)
+        for c in s.carries:
+          define_ssa(c.iter_arg, vis_ssa, "ssa.ForRange carry iter_arg")
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        for c in s.carries:
+          check_expr(c.next_val, vis_ssa, vis_vars, f"ssa.ForRange carry next for {c.result!r}")
         vis_ssa.pop_to(ms)
         if not had_idx:
           vis_vars._items.discard(s.var.uid)
+        for c in s.carries:
+          define_ssa(c.result, vis_ssa, "ssa.ForRange carry result")
 
       elif isinstance(s, ssa.While):
+        for c in s.carries:
+          check_expr(c.init, vis_ssa, vis_vars, f"ssa.While carry init for {c.result!r}")
         ms = vis_ssa.mark()
-        check_block(s.body, vis_ssa, vis_vars)
+        for c in s.carries:
+          define_ssa(c.iter_arg, vis_ssa, "ssa.While carry iter_arg")
+        if s.cond_body:
+          check_block(s.cond_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        if s.cond is not None:
+          if not isinstance(s.cond.type, ScalarType):
+            _fail(fn, phase, f"ssa.While cond has non-scalar type {s.cond.type}")
+          check_expr(s.cond, vis_ssa, vis_vars, "ssa.While cond")
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        for c in s.carries:
+          check_expr(c.next_val, vis_ssa, vis_vars, f"ssa.While carry next for {c.result!r}")
         vis_ssa.pop_to(ms)
+        for c in s.carries:
+          define_ssa(c.result, vis_ssa, "ssa.While carry result")
+
+      elif isinstance(s, ssa.StopGrad):
+        check_expr(s.value, vis_ssa, vis_vars, f"ssa.StopGrad {s.result!r}")
+        define_ssa(s.result, vis_ssa, "ssa.StopGrad result")
+        if isinstance(s.value, ssa.Val):
+          anc = set(view_ancestors.get(s.value.uid, {s.value.uid}))
+          anc.add(s.result.uid)
+          view_ancestors[s.result.uid] = anc
+
+      elif isinstance(s, ssa.Checkpoint):
+        if len(s.results) != len(s.yields):
+          _fail(fn, phase, f"ssa.Checkpoint results ({len(s.results)}) != yields ({len(s.yields)})")
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        for r, y in zip(s.results, s.yields):
+          check_expr(y, vis_ssa, vis_vars, f"ssa.Checkpoint yield for {r!r}")
+        vis_ssa.pop_to(ms)
+        vis_vars.pop_to(mv)
+        for r, y in zip(s.results, s.yields):
+          define_ssa(r, vis_ssa, "ssa.Checkpoint result")
+          if isinstance(y, ssa.Val):
+            anc = set(view_ancestors.get(y.uid, {y.uid}))
+            anc.add(r.uid)
+            view_ancestors[r.uid] = anc
+
+      elif isinstance(s, ssa.CustomAD):
+        if len(s.outputs) != len(s.primal_yields):
+          _fail(fn, phase, f"ssa.CustomAD outputs ({len(s.outputs)}) != primal_yields ({len(s.primal_yields)})")
+        if len(s.residuals) != len(s.residual_yields):
+          _fail(fn, phase, f"ssa.CustomAD residuals ({len(s.residuals)}) != residual_yields ({len(s.residual_yields)})")
+        for inp in s.inputs:
+          check_expr(inp, vis_ssa, vis_vars, f"ssa.CustomAD[{s.name}] input")
+        ms = vis_ssa.mark()
+        mv = vis_vars.mark()
+        check_block(s.primal_body, vis_ssa, vis_vars, allow_legacy_in=True)
+        for res, ry in zip(s.residuals, s.residual_yields):
+          if res.is_scalar:
+            check_expr(ry, vis_ssa, vis_vars, f"ssa.CustomAD[{s.name}] residual yield for {res!r}")
+        for o, y in zip(s.outputs, s.primal_yields):
+          check_expr(y, vis_ssa, vis_vars, f"ssa.CustomAD[{s.name}] primal yield for {o!r}")
+        for res, ry in zip(s.residuals, s.residual_yields):
+          if not res.is_scalar:
+            check_expr(ry, vis_ssa, vis_vars, f"ssa.CustomAD[{s.name}] residual yield for {res!r}")
+        vis_ssa.pop_to(ms)
+        vis_vars.pop_to(mv)
+        for res in s.residuals:
+          if res.is_scalar:
+            define_ssa(res, vis_ssa, f"ssa.CustomAD[{s.name}] residual")
+        for o in s.outputs:
+          define_ssa(o, vis_ssa, f"ssa.CustomAD[{s.name}] output")
+        for res in s.residuals:
+          if not res.is_scalar:
+            define_ssa(res, vis_ssa, f"ssa.CustomAD[{s.name}] residual")
 
       elif isinstance(s, ssa.CallSub):
         if not (0 <= s.sub_idx < len(fn.subfunctions)):
@@ -955,7 +1044,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           vis_vars.add(v.uid)
 
       elif isinstance(s, ssa.LegacyStmt):
-        if not allow_legacy:
+        if not allow_legacy_in:
           _fail(fn, phase, f"disallowed ssa.LegacyStmt({type(s.stmt).__name__}) when allow_legacy=False")
         check_legacy_stmt(s.stmt, vis_ssa, vis_vars)
 
