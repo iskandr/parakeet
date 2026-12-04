@@ -871,7 +871,7 @@
   <a href="#3-ssa-core-and-ad" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Opt-in 5-op value-level SSA bridge (parakeet/ssa/)
+        4. 5-op value-level SSA bridge (parakeet/ssa/)
       
     </span>
   </a>
@@ -1828,7 +1828,7 @@
   <a href="#3-ssa-core-and-ad" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Opt-in 5-op value-level SSA bridge (parakeet/ssa/)
+        4. 5-op value-level SSA bridge (parakeet/ssa/)
       
     </span>
   </a>
@@ -2002,7 +2002,7 @@ late vendor-library matching.</p>
 <figure>
   <img alt="Parakeet compiler visual abstract: shipping pipeline from Python array syntax through direct staged elaboration, algebraic normalization and fusion, explicit tiling/out-of-core chunking/bufferization, to C/OpenMP, Metal, CUDA/PTX, and late vendor BLAS, plus the Wave 6 SSA target order" src="../assets/diag-compiler-overview.svg" />
 <br />
-<figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the opt-in 5-op SSA bridge (<code>ssa_ir=True</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
+<figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the always-on 5-op SSA bridge (skippable via <code>skip_transforms=("ssa ir",)</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
 </figure>
 <figure>
   <img alt="Worked graphical abstract: exact 1-NN from broadcasted Python through two-tier specialization, semantic operator IR, algebraic fusion and online monoid tiling to a single-pass CUDA kernel" src="../assets/parakeet-compiler-pipeline.svg" />
@@ -2062,7 +2062,7 @@ into a single sub-function invoked via
 <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a>. Each unique
 sub-function is optimized and lowered once, making compile time and IR size
 <strong>$O(1)$ in model depth <code>L</code></strong>.</p>
-<h2 id="3-ssa-core-and-ad">4. Opt-in 5-op value-level SSA bridge (<code>parakeet/ssa/</code>)<a class="headerlink" href="#3-ssa-core-and-ad" title="Permanent link">&para;</a></h2>
+<h2 id="3-ssa-core-and-ad">4. 5-op value-level SSA bridge (<code>parakeet/ssa/</code>)<a class="headerlink" href="#3-ssa-core-and-ad" title="Permanent link">&para;</a></h2>
 <p><code>parakeet/ssa/</code> ships the <strong>5-op value-level SSA core</strong>
 (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>,
 <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>,
@@ -2072,11 +2072,13 @@ sub-function is optimized and lowered once, making compile time and IR size
 (<code>verify_ssa</code>), SSA algebraic simplifier (<code>ssa_algebraic_simplify</code>), and
 alias-safe bufferizer (<code>bufferize_ssa_to_ir</code>).</p>
 <ul>
-<li><strong>Current shipping behavior (<code>config.ssa_ir</code>, default <code>False</code>):</strong> When opted
-  in via <code>par.options(ssa_ir=True)</code>, <code>pipeline.run</code> lifts the elaborated
-  <code>Index*</code> function via <code>lift_ir_to_ssa</code>, verifies and simplifies the SSA graph,
-  and <strong>bufferizes back to <code>Index*</code> IR (<code>bufferize_ssa_to_ir</code>) before</strong> running
-  the existing <code>Index*</code> middle-end passes and <code>schedule_ops</code>.</li>
+<li><strong>Current shipping behavior (always-on):</strong> <code>pipeline.run</code> unconditionally
+  lifts every elaborated <code>Index*</code> function via <code>lift_ir_to_ssa</code>, verifies and
+  simplifies the SSA graph, and <strong>bufferizes back to <code>Index*</code> IR
+  (<code>bufferize_ssa_to_ir</code>) before</strong> running the existing <code>Index*</code> middle-end
+  passes and <code>schedule_ops</code> (pass bisection via
+  <code>par.options(skip_transforms=("ssa ir",))</code> remains supported like every other
+  pipeline stage).</li>
 </ul>
 <div class="admonition note">
 <p class="admonition-title">In-progress Wave 6 target architecture (<code>#253</code> / <code>#133</code> — not yet default on <code>master</code>)</p>

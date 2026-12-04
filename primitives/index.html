@@ -2131,10 +2131,10 @@ operator IRs:</p>
 <ul>
 <li>The bufferized <code>Index*</code> IR (<code>parakeet.syntax.ir</code>), emitted by staged
   elaboration and consumed by the default middle-end passes.</li>
-<li>The 5-operator value-level SSA IR (<code>parakeet.ssa.ir</code>), shipped as an opt-in
-  bridge (<code>config.ssa_ir = True</code>, default <code>False</code>) that lifts, verifies,
-  simplifies, and bufferizes back to <code>Index*</code> IR before middle-end passes, and
-  serves as the target pre-bufferization IR (<code>#253</code> / <code>#133</code>).</li>
+<li>The 5-operator value-level SSA IR (<code>parakeet.ssa.ir</code>), shipped as an
+  always-on stage in <code>pipeline.run</code> that lifts, verifies, simplifies, and
+  bufferizes back to <code>Index*</code> IR before middle-end passes, and serves as the
+  target pre-bufferization IR (<code>#253</code> / <code>#133</code>).</li>
 </ul>
 <p>Node names link to their class definitions in the
 <a href="../ir-reference/">IR reference</a>. See <a href="../internals/">Compiler pipeline</a> for the
@@ -2197,7 +2197,7 @@ plain coordinate indexing during elaboration itself:</p>
 <li><code>x[:, None] - y[None, :]</code>, <code>x.T * 2.0</code>, <code>par.allpairs(...)</code>, and independent
   comprehensions all elaborate directly to <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>
   (lifted to <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> with pure
-  <a href="../ir-reference/#parakeet.ssa.ir.TensorGet"><code>TensorGet</code></a> reads under <code>ssa_ir=True</code>).</li>
+  <a href="../ir-reference/#parakeet.ssa.ir.TensorGet"><code>TensorGet</code></a> reads in the 5-op SSA stage).</li>
 <li><code>par.ireduce(...)</code>, <code>np.sum(...)</code>, <code>np.argmin(...)</code>, <code>par.fold(...)</code>, and
   lifted reduction loops all converge directly to <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>
   (lifted to <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>).</li>
@@ -2273,11 +2273,11 @@ combiners</strong> (<a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fol
   and mutations as versioned SSA tensors; <code>bufferize_ssa_to_ir</code> reuses storage
   in-place when no earlier SSA consumer remains live past the mutation point and
   inserts minimal copy-on-write copies otherwise.</li>
-<li><strong>Shipping status vs. Wave 6 target:</strong> On <code>master</code>, <code>config.ssa_ir</code> defaults
-  to <code>False</code>. When enabled (<code>par.options(ssa_ir=True)</code>), <code>pipeline.run</code> lifts
-  <code>Index*</code> IR to SSA, runs <code>verify_ssa</code> + <code>ssa_algebraic_simplify</code>, and
-  bufferizes back to <code>Index*</code> IR <strong>before</strong> running middle-end optimization and
-  <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling. Moving
+<li><strong>Shipping status vs. Wave 6 target:</strong> <code>pipeline.run</code> always lifts <code>Index*</code>
+  IR to 5-op SSA, runs <code>verify_ssa</code> + <code>ssa_algebraic_simplify</code>, and bufferizes
+  back to <code>Index*</code> IR <strong>before</strong> running middle-end optimization and
+  <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling
+  (skippable for pass bisection via <code>skip_transforms=("ssa ir",)</code>). Moving
   autodiff and unified <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling directly onto the SSA IR ahead of
   late bufferization is in-progress Wave 6 work (<code>#253</code> / <code>#133</code>).</li>
 </ul>
