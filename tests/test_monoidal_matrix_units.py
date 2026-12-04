@@ -137,10 +137,10 @@ def _run_matrix_unit_checks(backend: str, *, tensor_cores: bool, marker: str | N
     cce = pk.jit(cut_cross_entropy)
     spec_cce = cce.specialize(h, w, tgt)
     if marker is not None:
-      cce_marker = "pk_mma_m16n8k8_tf32(" if (backend == "cuda" and tensor_cores) else marker
-      assert any(cce_marker in src.split("pk_kernel(", 1)[-1] for src in spec_cce.kernels)
+      cce_marker = "parakeet_mma_m16n8k8_tf32(" if (backend == "cuda" and tensor_cores) else marker
+      assert any(cce_marker in src.split("parakeet_kernel(", 1)[-1] for src in spec_cce.kernels)
     if backend == "cuda" and tensor_cores:
-      assert any("pk_cp_async_16(" in src.split("pk_kernel(", 1)[-1] for src in spec_cce.kernels)
+      assert any("parakeet_cp_async_16(" in src.split("parakeet_kernel(", 1)[-1] for src in spec_cce.kernels)
     loss = cce(*pk.to_device((h, w, tgt), backend=backend))
     logits = h.astype("d") @ w.astype("d")
     z = logits - logits.max(1, keepdims=True)
@@ -202,7 +202,7 @@ def test_monoidal_bwd_mma_cuda():
       l_ref, (dq_ref, dk_ref, dv_ref) = vg_attn(q, k, v, mask)
     with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=True):
       spec = vg_attn.specialize(q, k, v, mask)
-      assert any("pk_mma_m16n8k8_tf32(" in src.split("pk_kernel(", 1)[-1] for src in spec.kernels)
+      assert any("parakeet_mma_m16n8k8_tf32(" in src.split("parakeet_kernel(", 1)[-1] for src in spec.kernels)
       l_gpu, (dq_gpu, dk_gpu, dv_gpu) = vg_attn(q, k, v, mask)
     np.testing.assert_allclose(l_gpu, l_ref, rtol=5e-3, atol=5e-3)
     np.testing.assert_allclose(dq_gpu, dq_ref, rtol=5e-3, atol=5e-3)
@@ -224,7 +224,7 @@ def test_monoidal_bwd_mma_cuda():
     ls_ref, (dqs_ref, dks_ref, dvs_ref) = vg_sym(qs, ks, vs)
   with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=True):
     spec_s = vg_sym.specialize(qs, ks, vs)
-    assert any("pk_mma_m16n8k8_tf32(" in src.split("pk_kernel(", 1)[-1] for src in spec_s.kernels)
+    assert any("parakeet_mma_m16n8k8_tf32(" in src.split("parakeet_kernel(", 1)[-1] for src in spec_s.kernels)
     ls_gpu, (dqs_gpu, dks_gpu, dvs_gpu) = vg_sym(qs, ks, vs)
     _, dqs_only = vg_q_only(qs, ks, vs)
   np.testing.assert_allclose(ls_gpu, ls_ref, rtol=5e-3, atol=5e-3)
@@ -249,7 +249,7 @@ def test_monoidal_bwd_mma_cuda():
       l_ref, (dh_ref, dw_ref) = vg_cce(h, w, tgt)
     with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=True):
       spec_c = vg_cce.specialize(h, w, tgt)
-      assert any("pk_mma_m16n8k8_tf32(" in src.split("pk_kernel(", 1)[-1] for src in spec_c.kernels)
+      assert any("parakeet_mma_m16n8k8_tf32(" in src.split("parakeet_kernel(", 1)[-1] for src in spec_c.kernels)
       l_gpu, (dh_gpu, dw_gpu) = vg_cce(h, w, tgt)
       _, dw_only = vg_cce_w(h, w, tgt)
     np.testing.assert_allclose(l_gpu, l_ref, rtol=5e-3, atol=5e-3)
@@ -261,13 +261,13 @@ def test_monoidal_bwd_mma_cuda():
 def test_monoidal_wmma_cuda():
   if not _cuda_available():
     pytest.skip("CUDA backend/simulator unavailable")
-  _run_matrix_unit_checks("cuda", tensor_cores=True, marker="pk_mma_16x16x8")
+  _run_matrix_unit_checks("cuda", tensor_cores=True, marker="parakeet_mma_16x16x8")
 
   # Confirm tensor_cores=False keeps exact FP32 SIMT path (no mma.sync)
   q = np.zeros((64, 64), dtype=np.float32)
   with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=False):
     spec = _plain_attention.specialize(q, q, q)
-    assert not any("pk_mma_16x16x8_row_row(" in src.split("pk_kernel(", 1)[-1] for src in spec.kernels)
+    assert not any("parakeet_mma_16x16x8_row_row(" in src.split("parakeet_kernel(", 1)[-1] for src in spec.kernels)
 
 
 def test_monoidal_simdgroup_metal():

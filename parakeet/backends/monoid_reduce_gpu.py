@@ -95,22 +95,22 @@ def emit_cuda_atomic_store(
 
   if op in ("min", "max", "mul") and ename in CUDA_ATOMIC_CAS_TYPES:
     bits_ty = "unsigned int" if elt.itemsize == 4 else "unsigned long long"
-    v_old = ir.Var("pk_aold", elt)
-    v_rhs = ir.Var("pk_arhs", elt)
+    v_old = ir.Var("parakeet_aold", elt)
+    v_rhs = ir.Var("parakeet_arhs", elt)
     comb_e = em.expr(ir.Prim(op, (v_old, v_rhs), elt))
     out.append(f"{pad}{{")
-    out.append(f"{pad}  {bits_ty}* pk_aptr = ({bits_ty}*)({ptr});")
+    out.append(f"{pad}  {bits_ty}* parakeet_aptr = ({bits_ty}*)({ptr});")
     out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
-    out.append(f"{pad}  {bits_ty} pk_old_b = *pk_aptr, pk_ass_b;")
+    out.append(f"{pad}  {bits_ty} parakeet_old_b = *parakeet_aptr, parakeet_ass_b;")
     out.append(f"{pad}  do {{")
-    out.append(f"{pad}    pk_ass_b = pk_old_b;")
-    out.append(f"{pad}    union {{ {ct} v; {bits_ty} b; }} pk_u_in, pk_u_out;")
-    out.append(f"{pad}    pk_u_in.b = pk_ass_b;")
-    out.append(f"{pad}    const {ct} {v_old.name} = pk_u_in.v;")
-    out.append(f"{pad}    pk_u_out.v = ({ct})({comb_e});")
-    out.append(f"{pad}    if (pk_u_out.b == pk_ass_b) break;")
-    out.append(f"{pad}    pk_old_b = atomicCAS(pk_aptr, pk_ass_b, pk_u_out.b);")
-    out.append(f"{pad}  }} while (pk_old_b != pk_ass_b);")
+    out.append(f"{pad}    parakeet_ass_b = parakeet_old_b;")
+    out.append(f"{pad}    union {{ {ct} v; {bits_ty} b; }} parakeet_u_in, parakeet_u_out;")
+    out.append(f"{pad}    parakeet_u_in.b = parakeet_ass_b;")
+    out.append(f"{pad}    const {ct} {v_old.name} = parakeet_u_in.v;")
+    out.append(f"{pad}    parakeet_u_out.v = ({ct})({comb_e});")
+    out.append(f"{pad}    if (parakeet_u_out.b == parakeet_ass_b) break;")
+    out.append(f"{pad}    parakeet_old_b = atomicCAS(parakeet_aptr, parakeet_ass_b, parakeet_u_out.b);")
+    out.append(f"{pad}  }} while (parakeet_old_b != parakeet_ass_b);")
     out.append(f"{pad}}}")
     return True
 
@@ -133,7 +133,7 @@ def emit_host_atomic_store(
     return False
   ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
   if op == "add" and ename in CUDA_ATOMIC_ADD_TYPES:
-    out.append(f"{pad}pk_atomic_add_{ename}({ptr}, {value});")
+    out.append(f"{pad}parakeet_atomic_add_{ename}({ptr}, {value});")
     return True
   valid = (op in ("min", "max", "mul") and ename in CUDA_ATOMIC_CAS_TYPES) or (
     op in ("bitand", "bitor", "bitxor") and ename in CUDA_ATOMIC_INT_TYPES
@@ -143,31 +143,31 @@ def emit_host_atomic_store(
   is_32 = elt.itemsize == 4
   bits_ty = "uint32_t" if is_32 else "uint64_t"
   nbytes = 4 if is_32 else 8
-  v_old = ir.Var("pk_haold", elt)
-  v_rhs = ir.Var("pk_harhs", elt)
+  v_old = ir.Var("parakeet_haold", elt)
+  v_rhs = ir.Var("parakeet_harhs", elt)
   comb_e = em.expr(ir.Prim(op, (v_old, v_rhs), elt))
   out.append(f"{pad}{{")
-  out.append(f"{pad}  {bits_ty}* pk_ap = ({bits_ty}*)({ptr});")
+  out.append(f"{pad}  {bits_ty}* parakeet_ap = ({bits_ty}*)({ptr});")
   out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
-  out.append(f"{pad}  {bits_ty} pk_old_b, pk_new_b;")
+  out.append(f"{pad}  {bits_ty} parakeet_old_b, parakeet_new_b;")
   out.append(f"{pad}  do {{")
-  out.append(f"{pad}    pk_old_b = *(volatile {bits_ty}*)pk_ap;")
+  out.append(f"{pad}    parakeet_old_b = *(volatile {bits_ty}*)parakeet_ap;")
   out.append(f"{pad}    {ct} {v_old.name};")
-  out.append(f"{pad}    memcpy(&{v_old.name}, &pk_old_b, {nbytes});")
-  out.append(f"{pad}    {ct} pk_anew = ({ct})({comb_e});")
-  out.append(f"{pad}    memcpy(&pk_new_b, &pk_anew, {nbytes});")
-  out.append(f"{pad}    if (pk_new_b == pk_old_b) break;")
+  out.append(f"{pad}    memcpy(&{v_old.name}, &parakeet_old_b, {nbytes});")
+  out.append(f"{pad}    {ct} parakeet_anew = ({ct})({comb_e});")
+  out.append(f"{pad}    memcpy(&parakeet_new_b, &parakeet_anew, {nbytes});")
+  out.append(f"{pad}    if (parakeet_new_b == parakeet_old_b) break;")
   out.append("#if defined(_MSC_VER) && !defined(__clang__)")
   if is_32:
     out.append(
-      f"{pad}  }} while (_InterlockedCompareExchange((volatile long*)pk_ap, (long)pk_new_b, (long)pk_old_b) != (long)pk_old_b);"
+      f"{pad}  }} while (_InterlockedCompareExchange((volatile long*)parakeet_ap, (long)parakeet_new_b, (long)parakeet_old_b) != (long)parakeet_old_b);"
     )
   else:
     out.append(
-      f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)pk_ap, (__int64)pk_new_b, (__int64)pk_old_b) != (__int64)pk_old_b);"
+      f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)parakeet_ap, (__int64)parakeet_new_b, (__int64)parakeet_old_b) != (__int64)parakeet_old_b);"
     )
   out.append("#else")
-  out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(pk_ap, pk_old_b, pk_new_b));")
+  out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(parakeet_ap, parakeet_old_b, parakeet_new_b));")
   out.append("#endif")
   out.append(f"{pad}}}")
   return True
@@ -190,22 +190,22 @@ def emit_cuda_atomic_cas_monoid(
   ct = em.ctype(elt)
   bits_ty = "unsigned int" if elt.itemsize == 4 else "unsigned long long"
   ptr = f"&{em.data(buf)}[{em.expr(index)}]"
-  v_old = ir.Var("pk_mold", elt)
-  v_rhs = ir.Var("pk_mrhs", elt)
+  v_old = ir.Var("parakeet_mold", elt)
+  v_rhs = ir.Var("parakeet_mrhs", elt)
   out.append(f"{pad}{{")
-  out.append(f"{pad}  {bits_ty}* pk_aptr = ({bits_ty}*)({ptr});")
+  out.append(f"{pad}  {bits_ty}* parakeet_aptr = ({bits_ty}*)({ptr});")
   out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({em.expr(val_expr)});")
-  out.append(f"{pad}  {bits_ty} pk_old_b = *pk_aptr, pk_ass_b;")
+  out.append(f"{pad}  {bits_ty} parakeet_old_b = *parakeet_aptr, parakeet_ass_b;")
   out.append(f"{pad}  do {{")
-  out.append(f"{pad}    pk_ass_b = pk_old_b;")
-  out.append(f"{pad}    union {{ {ct} v; {bits_ty} b; }} pk_u_in, pk_u_out;")
-  out.append(f"{pad}    pk_u_in.b = pk_ass_b;")
-  out.append(f"{pad}    {ct} {v_old.name} = pk_u_in.v;")
+  out.append(f"{pad}    parakeet_ass_b = parakeet_old_b;")
+  out.append(f"{pad}    union {{ {ct} v; {bits_ty} b; }} parakeet_u_in, parakeet_u_out;")
+  out.append(f"{pad}    parakeet_u_in.b = parakeet_ass_b;")
+  out.append(f"{pad}    {ct} {v_old.name} = parakeet_u_in.v;")
   _emit_c_fold_combine(em, fold, info, [v_old], [v_rhs], out, pad + "    ")
-  out.append(f"{pad}    pk_u_out.v = {v_old.name};")
-  out.append(f"{pad}    if (pk_u_out.b == pk_ass_b) break;")
-  out.append(f"{pad}    pk_old_b = atomicCAS(pk_aptr, pk_ass_b, pk_u_out.b);")
-  out.append(f"{pad}  }} while (pk_old_b != pk_ass_b);")
+  out.append(f"{pad}    parakeet_u_out.v = {v_old.name};")
+  out.append(f"{pad}    if (parakeet_u_out.b == parakeet_ass_b) break;")
+  out.append(f"{pad}    parakeet_old_b = atomicCAS(parakeet_aptr, parakeet_ass_b, parakeet_u_out.b);")
+  out.append(f"{pad}  }} while (parakeet_old_b != parakeet_ass_b);")
   out.append(f"{pad}}}")
   return True
 
@@ -299,7 +299,7 @@ def _emit_c_fold_combine(
     tmp_names: list[str] = []
     for si, (av, oe) in enumerate(zip(acc_vars, out_exprs, strict=True)):
       ct = em.ctype(av.type)
-      tn = f"pk_nxt_{si}"
+      tn = f"parakeet_nxt_{si}"
       lines.append(f"{inner_pad}const {ct} {tn} = ({ct})({em.expr(oe)});")
       tmp_names.append(tn)
     for av, tn in zip(acc_vars, tmp_names, strict=True):
@@ -324,12 +324,12 @@ def _emit_c_unravel_coords(
     lines.append(f"{pad}const long long {indices[0].name} = {flat_name};")
     return
   dims = [em.expr(d) for d in shape]
-  lines.append(f"{pad}long long pk_coord = {flat_name};")
+  lines.append(f"{pad}long long parakeet_coord = {flat_name};")
   for axis in reversed(range(1, len(indices))):
     stride = f"(({dims[axis]}) > 0 ? ({dims[axis]}) : 1LL)"
-    lines.append(f"{pad}const long long {indices[axis].name} = pk_coord % {stride};")
-    lines.append(f"{pad}pk_coord /= {stride};")
-  lines.append(f"{pad}const long long {indices[0].name} = pk_coord;")
+    lines.append(f"{pad}const long long {indices[axis].name} = parakeet_coord % {stride};")
+    lines.append(f"{pad}parakeet_coord /= {stride};")
+  lines.append(f"{pad}const long long {indices[0].name} = parakeet_coord;")
 
 
 # ---------------------------------------------------------------------------
@@ -365,12 +365,12 @@ def generate_column_reduce_cuda_kernel_general(
     for cy in f.carries:
       em.ctype(cy.a.type)
 
-  params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
-  params += ["int* pk_flag", "long long* pk_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
+  params = ["long long parakeet_total", "long long parakeet_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
+  params += ["int* parakeet_flag", "long long* parakeet_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
   col = plan.column_index
   lines = [
     prelude,
-    'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {",
+    'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {",
     "  const int tid = threadIdx.x;",
     f"  const long long {col.name} = ((long long)blockIdx.x / {plan.partitions}) * {cols} + tid % {cols};",
     f"  const bool live = {col.name} < {em.expr(plan.columns)};",
@@ -383,7 +383,7 @@ def generate_column_reduce_cuda_kernel_general(
     dims_chk = [em.expr(size) for size in red.shape]
     count_chk = " * ".join(f"(long long)({size})" for size in dims_chk)
     lines.append(f"  if (({count_chk}) <= 0LL) {{")
-    lines.append(f"    if (tid == 0 && live) pk_fail(pk_flag, pk_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
+    lines.append(f"    if (tid == 0 && live) parakeet_fail(parakeet_flag, parakeet_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
     lines.append("    return;")
     lines.append("  }")
 
@@ -414,8 +414,8 @@ def generate_column_reduce_cuda_kernel_general(
     sh_names.append(f_sh)
 
   if has_unseeded:
-    lines.append("  int pk_has = 0;")
-    lines.append(f"  __shared__ int pk_sh_has[{threads}];")
+    lines.append("  int parakeet_has = 0;")
+    lines.append(f"  __shared__ int parakeet_sh_has[{threads}];")
 
   lines.append("  if (live) {")
   em.block(plan.before, lines, 2)
@@ -449,20 +449,20 @@ def generate_column_reduce_cuda_kernel_general(
     rhs_vars: list[ir.Var] = []
     for si, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
       ct = em.ctype(av.type)
-      rv = ir.Var(f"pk_cv_{fi}_{si}", av.type)
+      rv = ir.Var(f"parakeet_cv_{fi}_{si}", av.type)
       lines.append(f"{pad}const {ct} {rv.name} = ({ct})({em.expr(se)});")
       rhs_vars.append(rv)
     if not has_unseeded or info.has_safe_identity:
       _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad)
     else:
-      lines.append(f"{pad}if (!pk_has) {{")
+      lines.append(f"{pad}if (!parakeet_has) {{")
       for av, rv in zip(f_accs, rhs_vars, strict=True):
         lines.append(f"{pad}  {av.name} = {rv.name};")
       lines.append(f"{pad}}} else {{")
       _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad + "  ")
       lines.append(f"{pad}}}")
   if has_unseeded:
-    lines.append(f"{pad}pk_has = 1;")
+    lines.append(f"{pad}parakeet_has = 1;")
 
   for depth in reversed(range(1, indent)):
     lines.append("  " * depth + "}")
@@ -471,7 +471,7 @@ def generate_column_reduce_cuda_kernel_general(
     for si, av in enumerate(f_accs):
       lines.append(f"  {sh_names[fi][si]}[tid] = {av.name};")
   if has_unseeded:
-    lines.append("  pk_sh_has[tid] = pk_has;")
+    lines.append("  parakeet_sh_has[tid] = parakeet_has;")
 
   lines.extend(
     (
@@ -482,20 +482,20 @@ def generate_column_reduce_cuda_kernel_general(
     )
   )
   if has_unseeded:
-    lines.append("      const int pk_ohas = pk_sh_has[tid + delta];")
-    lines.append("      if (pk_ohas) {")
+    lines.append("      const int parakeet_ohas = parakeet_sh_has[tid + delta];")
+    lines.append("      if (parakeet_ohas) {")
     for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
       f_accs = acc_vars[fi]
       o_vars: list[ir.Var] = []
       for si, av in enumerate(f_accs):
         ct = em.ctype(av.type)
-        ov = ir.Var(f"pk_co_{fi}_{si}", av.type)
+        ov = ir.Var(f"parakeet_co_{fi}_{si}", av.type)
         lines.append(f"        const {ct} {ov.name} = {sh_names[fi][si]}[tid + delta];")
         o_vars.append(ov)
       if info.has_safe_identity:
         _emit_c_fold_combine(em, f, info, f_accs, o_vars, lines, "        ")
       else:
-        lines.append("        if (!pk_has) {")
+        lines.append("        if (!parakeet_has) {")
         for av, ov in zip(f_accs, o_vars, strict=True):
           lines.append(f"          {av.name} = {ov.name};")
         lines.append("        } else {")
@@ -503,8 +503,8 @@ def generate_column_reduce_cuda_kernel_general(
         lines.append("        }")
       for si, av in enumerate(f_accs):
         lines.append(f"        {sh_names[fi][si]}[tid] = {av.name};")
-    lines.append("        pk_has = 1;")
-    lines.append("        pk_sh_has[tid] = 1;")
+    lines.append("        parakeet_has = 1;")
+    lines.append("        parakeet_sh_has[tid] = 1;")
     lines.append("      }")
   else:
     for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
@@ -512,7 +512,7 @@ def generate_column_reduce_cuda_kernel_general(
       o_vars = []
       for si, av in enumerate(f_accs):
         ct = em.ctype(av.type)
-        ov = ir.Var(f"pk_co_{fi}_{si}", av.type)
+        ov = ir.Var(f"parakeet_co_{fi}_{si}", av.type)
         lines.append(f"      const {ct} {ov.name} = {sh_names[fi][si]}[tid + delta];")
         o_vars.append(ov)
       _emit_c_fold_combine(em, f, info, f_accs, o_vars, lines, "      ")
@@ -524,16 +524,16 @@ def generate_column_reduce_cuda_kernel_general(
     f_accs = acc_vars[fi]
     if f.init is not None and not _is_trivial_init(f, info):
       init_vars: list[ir.Var] = []
-      iv0 = ir.Var(f"pk_ci_{fi}_0", f.a.type)
+      iv0 = ir.Var(f"parakeet_ci_{fi}_0", f.a.type)
       lines.append(f"    {em.ctype(f.a.type)} {iv0.name} = ({em.ctype(f.a.type)})({em.expr(f.init)});")
       init_vars.append(iv0)
       for ci, cy in enumerate(f.carries):
-        ivc = ir.Var(f"pk_ci_{fi}_{1 + ci}", cy.a.type)
+        ivc = ir.Var(f"parakeet_ci_{fi}_{1 + ci}", cy.a.type)
         ci_lit = em.expr(cy.init) if cy.init is not None else _c_zero_literal(em, cy.a.type)
         lines.append(f"    {em.ctype(cy.a.type)} {ivc.name} = ({em.ctype(cy.a.type)})({ci_lit});")
         init_vars.append(ivc)
       if has_unseeded:
-        lines.append("    if (pk_has) {")
+        lines.append("    if (parakeet_has) {")
         _emit_c_fold_combine(em, f, info, init_vars, f_accs, lines, "      ")
         lines.append("    }")
       else:
@@ -605,15 +605,15 @@ def generate_warp_reduce_cuda_kernel_general(
         em.ctype(cy.a.type)
 
   lines: list[str] = [prelude]
-  params = ["long long pk_total", "long long pk_csize"]
+  params = ["long long parakeet_total", "long long parakeet_csize"]
   params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-  params += ["int* pk_flag", "long long* pk_info"]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
   params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-  lines.append('extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {")
-  lines.append("  const long long pk_blk = (long long)blockIdx.x;")
-  lines.append("  const long long pk_tid = (long long)threadIdx.x;")
-  lines.append("  const long long pk_wid = pk_tid >> 5;")
-  lines.append("  const int pk_lane = (int)(pk_tid & 31LL);")
+  lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
+  lines.append("  const long long parakeet_blk = (long long)blockIdx.x;")
+  lines.append("  const long long parakeet_tid = (long long)threadIdx.x;")
+  lines.append("  const long long parakeet_wid = parakeet_tid >> 5;")
+  lines.append("  const int parakeet_lane = (int)(parakeet_tid & 31LL);")
 
   n_div_8 = False
   k_nonempty = False
@@ -625,38 +625,38 @@ def generate_warp_reduce_cuda_kernel_general(
     if kh.exact is not None and 32 <= kh.exact <= 256 and kh.exact % 32 == 0:
       k_unroll_iters = kh.exact // 32
 
-  lines.append(f"  const long long pk_N = (long long)({em.expr(plan.shape[-1])});")
-  lines.append("  const long long pk_nb_n = (pk_N + 7LL) / 8LL;")
-  lines.append("  const long long pk_blk_n = pk_blk % pk_nb_n;")
-  lines.append(f"  const long long {plan.index[-1].name} = pk_blk_n * 8LL + pk_wid;")
+  lines.append(f"  const long long parakeet_N = (long long)({em.expr(plan.shape[-1])});")
+  lines.append("  const long long parakeet_nb_n = (parakeet_N + 7LL) / 8LL;")
+  lines.append("  const long long parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
+  lines.append(f"  const long long {plan.index[-1].name} = parakeet_blk_n * 8LL + parakeet_wid;")
   if not n_div_8:
-    lines.append(f"  if ({plan.index[-1].name} >= pk_N) return;")
+    lines.append(f"  if ({plan.index[-1].name} >= parakeet_N) return;")
 
   if len(plan.shape) >= 2:
-    lines.append("  long long pk_rem = pk_blk / pk_nb_n;")
+    lines.append("  long long parakeet_rem = parakeet_blk / parakeet_nb_n;")
     for ax in range(len(plan.shape) - 2, 0, -1):
       d_e = em.expr(plan.shape[ax])
       iv = plan.index[ax]
-      lines.append(f"  const long long {iv.name} = pk_rem % (long long)({d_e});")
-      lines.append(f"  pk_rem = pk_rem / (long long)({d_e});")
-    lines.append(f"  const long long {plan.index[0].name} = pk_rem;")
+      lines.append(f"  const long long {iv.name} = parakeet_rem % (long long)({d_e});")
+      lines.append(f"  parakeet_rem = parakeet_rem / (long long)({d_e});")
+    lines.append(f"  const long long {plan.index[0].name} = parakeet_rem;")
 
   declared_uids: set[int] = {v.uid for v in plan.index}
   written: set[int] = set()
 
-  # CRITICAL (v1.41.1): emit stage-0 prelude BEFORE evaluating pk_K and empty-reduction check!
+  # CRITICAL (v1.41.1): emit stage-0 prelude BEFORE evaluating parakeet_K and empty-reduction check!
   if plan.stages and plan.stages[0].before:
     emit_decl_locals(em, plan.stages[0].before, declared_uids, lines, "  ")
     em.block(plan.stages[0].before, lines, 1)
     declared_uids |= set(defined_vars(plan.stages[0].before))
 
-  lines.append(f"  const long long pk_K = (long long)({em.expr(plan.k_dim)});")
+  lines.append(f"  const long long parakeet_K = (long long)({em.expr(plan.k_dim)});")
 
   empty_errs = [f.empty for st in plan.stages for f in st.reduce.folds if f.empty is not None]
   if empty_errs and not k_nonempty:
     eid = em.error_id(empty_errs[0])
-    lines.append("  if (pk_K <= 0LL) {")
-    lines.append(f"    if (pk_lane == 0) pk_fail(pk_flag, pk_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
+    lines.append("  if (parakeet_K <= 0LL) {")
+    lines.append(f"    if (parakeet_lane == 0) parakeet_fail(parakeet_flag, parakeet_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
     lines.append("    return;")
     lines.append("  }")
 
@@ -679,7 +679,7 @@ def generate_warp_reduce_cuda_kernel_general(
       f_accs: list[ir.Var] = []
       for ci, st_t in enumerate(st_types):
         ct = em.ctype(st_t)
-        av = ir.Var(f"pk_acc_{si}_{fi}_{ci}", st_t)
+        av = ir.Var(f"parakeet_acc_{si}_{fi}_{ci}", st_t)
         if info.has_safe_identity:
           init_lit = _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
         else:
@@ -688,34 +688,42 @@ def generate_warp_reduce_cuda_kernel_general(
         f_accs.append(av)
       acc_vars.append(f_accs)
 
-    has_name = f"pk_has_{si}"
+    has_name = f"parakeet_has_{si}"
     if has_unseeded:
       lines.append(f"  int {has_name} = 0;")
 
     # Inner reduction loop (coalesced stride-32 for commutative/argmin/argmax, contiguous chunks for ordered)
     if is_ordered:
-      lines.append(f"  const long long pk_ch_{si} = (pk_K + 31LL) / 32LL;")
-      lines.append(f"  const long long pk_ks_{si} = (long long)pk_lane * pk_ch_{si};")
+      lines.append(f"  const long long parakeet_ch_{si} = (parakeet_K + 31LL) / 32LL;")
+      lines.append(f"  const long long parakeet_ks_{si} = (long long)parakeet_lane * parakeet_ch_{si};")
       lines.append(
-        f"  const long long pk_ke_{si} = (pk_ks_{si} + pk_ch_{si}) < pk_K ? (pk_ks_{si} + pk_ch_{si}) : pk_K;"
+        f"  const long long parakeet_ke_{si} = (parakeet_ks_{si} + parakeet_ch_{si}) < parakeet_K ? (parakeet_ks_{si} + parakeet_ch_{si}) : parakeet_K;"
       )
       if multi_axis:
-        lines.append(f"  for (long long pk_flat = pk_ks_{si}; pk_flat < pk_ke_{si}; ++pk_flat) {{")
-        _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+        lines.append(
+          f"  for (long long parakeet_flat = parakeet_ks_{si}; parakeet_flat < parakeet_ke_{si}; ++parakeet_flat) {{"
+        )
+        _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
       else:
         k_var = red.index[0]
-        lines.append(f"  for (long long {k_var.name} = pk_ks_{si}; {k_var.name} < pk_ke_{si}; ++{k_var.name}) {{")
+        lines.append(
+          f"  for (long long {k_var.name} = parakeet_ks_{si}; {k_var.name} < parakeet_ke_{si}; ++{k_var.name}) {{"
+        )
     elif not multi_axis and k_unroll_iters > 0:
       k_var = red.index[0]
       lines.append("  #pragma unroll")
-      lines.append(f"  for (int pk_ki = 0; pk_ki < {k_unroll_iters}; ++pk_ki) {{")
-      lines.append(f"    const long long {k_var.name} = (long long)pk_ki * 32LL + (long long)pk_lane;")
+      lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {k_unroll_iters}; ++parakeet_ki) {{")
+      lines.append(f"    const long long {k_var.name} = (long long)parakeet_ki * 32LL + (long long)parakeet_lane;")
     elif multi_axis:
-      lines.append("  for (long long pk_flat = (long long)pk_lane; pk_flat < pk_K; pk_flat += 32LL) {")
-      _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+      lines.append(
+        "  for (long long parakeet_flat = (long long)parakeet_lane; parakeet_flat < parakeet_K; parakeet_flat += 32LL) {"
+      )
+      _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
     else:
       k_var = red.index[0]
-      lines.append(f"  for (long long {k_var.name} = (long long)pk_lane; {k_var.name} < pk_K; {k_var.name} += 32LL) {{")
+      lines.append(
+        f"  for (long long {k_var.name} = (long long)parakeet_lane; {k_var.name} < parakeet_K; {k_var.name} += 32LL) {{"
+      )
 
     emit_decl_locals(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
     em.block(red.body, lines, 2)
@@ -725,7 +733,7 @@ def generate_warp_reduce_cuda_kernel_general(
       rhs_vars: list[ir.Var] = []
       for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
         ct = em.ctype(av.type)
-        rv = ir.Var(f"pk_val_{si}_{fi}_{ci}", av.type)
+        rv = ir.Var(f"parakeet_val_{si}_{fi}_{ci}", av.type)
         lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
         rhs_vars.append(rv)
       if not has_unseeded or info.has_safe_identity:
@@ -744,26 +752,26 @@ def generate_warp_reduce_cuda_kernel_general(
     # 5-step warp shuffle reduction (all shfl_down execute warp-uniformly outside branches!)
     lines.append("  #pragma unroll")
     if is_ordered:
-      lines.append("  for (int pk_off = 1; pk_off < 32; pk_off <<= 1) {")
+      lines.append("  for (int parakeet_off = 1; parakeet_off < 32; parakeet_off <<= 1) {")
     else:
-      lines.append("  for (int pk_off = 16; pk_off > 0; pk_off >>= 1) {")
+      lines.append("  for (int parakeet_off = 16; parakeet_off > 0; parakeet_off >>= 1) {")
     if has_unseeded:
-      lines.append(f"    const int pk_ohas_raw = pk_shfl_down({has_name}, pk_off);")
-      lines.append("    const int pk_ohas = (pk_lane + pk_off < 32) ? pk_ohas_raw : 0;")
+      lines.append(f"    const int parakeet_ohas_raw = parakeet_shfl_down({has_name}, parakeet_off);")
+      lines.append("    const int parakeet_ohas = (parakeet_lane + parakeet_off < 32) ? parakeet_ohas_raw : 0;")
     shfl_vars: list[list[ir.Var]] = []
     for fi, f_accs in enumerate(acc_vars):
       f_ov: list[ir.Var] = []
       for ci, av in enumerate(f_accs):
         ct = em.ctype(av.type)
-        ov = ir.Var(f"pk_o_{si}_{fi}_{ci}", av.type)
+        ov = ir.Var(f"parakeet_o_{si}_{fi}_{ci}", av.type)
         if av.type.name == "bool":
-          lines.append(f"    const {ct} {ov.name} = (pk_shfl_down((int)({av.name}), pk_off) != 0);")
+          lines.append(f"    const {ct} {ov.name} = (parakeet_shfl_down((int)({av.name}), parakeet_off) != 0);")
         else:
-          lines.append(f"    const {ct} {ov.name} = pk_shfl_down({av.name}, pk_off);")
+          lines.append(f"    const {ct} {ov.name} = parakeet_shfl_down({av.name}, parakeet_off);")
         f_ov.append(ov)
       shfl_vars.append(f_ov)
     if has_unseeded:
-      lines.append("    if (pk_ohas) {")
+      lines.append("    if (parakeet_ohas) {")
       for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
         f_accs = acc_vars[fi]
         f_ov = shfl_vars[fi]
@@ -792,17 +800,17 @@ def generate_warp_reduce_cuda_kernel_general(
         declared_uids.add(bv.uid)
 
     # Lane 0 applies any non-identity init and runs stage.after
-    lines.append("  if (pk_lane == 0) {")
+    lines.append("  if (parakeet_lane == 0) {")
     fold_res_uids: set[int] = set()
     for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
       f_accs = acc_vars[fi]
       if f.init is not None and not _is_trivial_init(f, info):
         init_vars: list[ir.Var] = []
-        iv0 = ir.Var(f"pk_init_{si}_{fi}_0", f.a.type)
+        iv0 = ir.Var(f"parakeet_init_{si}_{fi}_0", f.a.type)
         lines.append(f"    {em.ctype(f.a.type)} {iv0.name} = ({em.ctype(f.a.type)})({em.expr(f.init)});")
         init_vars.append(iv0)
         for ci, cy in enumerate(f.carries):
-          ivc = ir.Var(f"pk_init_{si}_{fi}_{1 + ci}", cy.a.type)
+          ivc = ir.Var(f"parakeet_init_{si}_{fi}_{1 + ci}", cy.a.type)
           ci_lit = em.expr(cy.init) if cy.init is not None else _c_zero_literal(em, cy.a.type)
           lines.append(f"    {em.ctype(cy.a.type)} {ivc.name} = ({em.ctype(cy.a.type)})({ci_lit});")
           init_vars.append(ivc)
@@ -829,26 +837,30 @@ def generate_warp_reduce_cuda_kernel_general(
     lines.append("  }")
     for bv in stage.broadcast_vars:
       if bv.type.name == "bool":
-        lines.append(f"  {bv.name} = (pk_shfl_bcast((int)({bv.name}), 0) != 0);")
+        lines.append(f"  {bv.name} = (parakeet_shfl_bcast((int)({bv.name}), 0) != 0);")
       else:
-        lines.append(f"  {bv.name} = pk_shfl_bcast({bv.name}, 0);")
+        lines.append(f"  {bv.name} = parakeet_shfl_bcast({bv.name}, 0);")
     written |= {s.buf.uid for s in ir.walk_stmts(stage.after) if isinstance(s, ir.Store)}
 
-  # Optional trailing coalesced row epilogue over pk_K (1-D or multi-axis)
+  # Optional trailing coalesced row epilogue over parakeet_K (1-D or multi-axis)
   if plan.epilogue is not None:
     ep = plan.epilogue
     ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
     if len(ep.index) > 1:
-      lines.append("  for (long long pk_flat = (long long)pk_lane; pk_flat < pk_K; pk_flat += 32LL) {")
-      _emit_c_unravel_coords(em, "pk_flat", ep.index, ep.shape, lines, "    ")
+      lines.append(
+        "  for (long long parakeet_flat = (long long)parakeet_lane; parakeet_flat < parakeet_K; parakeet_flat += 32LL) {"
+      )
+      _emit_c_unravel_coords(em, "parakeet_flat", ep.index, ep.shape, lines, "    ")
     elif k_unroll_iters > 0:
       ep_k = ep.index[0]
       lines.append("  #pragma unroll")
-      lines.append(f"  for (int pk_ki = 0; pk_ki < {k_unroll_iters}; ++pk_ki) {{")
-      lines.append(f"    const long long {ep_k.name} = (long long)pk_ki * 32LL + (long long)pk_lane;")
+      lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {k_unroll_iters}; ++parakeet_ki) {{")
+      lines.append(f"    const long long {ep_k.name} = (long long)parakeet_ki * 32LL + (long long)parakeet_lane;")
     else:
       ep_k = ep.index[0]
-      lines.append(f"  for (long long {ep_k.name} = (long long)pk_lane; {ep_k.name} < pk_K; {ep_k.name} += 32LL) {{")
+      lines.append(
+        f"  for (long long {ep_k.name} = (long long)parakeet_lane; {ep_k.name} < parakeet_K; {ep_k.name} += 32LL) {{"
+      )
     emit_decl_locals(em, ep_body, declared_uids | {v.uid for v in ep.index}, lines, "    ")
     em.block(ep_body, lines, 2)
     lines.append("  }")
@@ -916,42 +928,42 @@ def generate_warp_reduce_metal_kernel(
         em.ctype(t)
 
   scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
-  lines: list[str] = [prelude, "struct pk_args {", "  long total;", "  long csize;"]
+  lines: list[str] = [prelude, "struct parakeet_args {", "  long total;", "  long csize;"]
   for v in scalars:
     lines.append(f"  {em.ctype(v.type)} {v.name};")
   lines.append("};")
   params = [
-    "constant pk_args& pk_a [[buffer(0)]]",
-    "device atomic_int* pk_flag [[buffer(1)]]",
-    "device long* pk_info [[buffer(2)]]",
+    "constant parakeet_args& parakeet_a [[buffer(0)]]",
+    "device atomic_int* parakeet_flag [[buffer(1)]]",
+    "device long* parakeet_info [[buffer(2)]]",
   ]
   for k, v in enumerate(bufs):
     params.append(f"device {em.ctype(v.type.elt)}* {v.name}_d [[buffer({k + 3})]]")
   params.extend(
     (
-      "uint3 pk_tgp [[threadgroup_position_in_grid]]",
-      "uint pk_lane [[thread_index_in_simdgroup]]",
-      "uint pk_wid [[simdgroup_index_in_threadgroup]]",
+      "uint3 parakeet_tgp [[threadgroup_position_in_grid]]",
+      "uint parakeet_lane [[thread_index_in_simdgroup]]",
+      "uint parakeet_wid [[simdgroup_index_in_threadgroup]]",
     )
   )
-  lines.append("kernel void pk_kernel(" + ",\n    ".join(params) + ") {")
+  lines.append("kernel void parakeet_kernel(" + ",\n    ".join(params) + ") {")
   for v in scalars:
-    lines.append(f"  const {em.ctype(v.type)} {v.name} = pk_a.{v.name};")
-  lines.append("  const long pk_blk = (long)pk_tgp.x;")
-  lines.append(f"  const long pk_N = (long)({em.expr(plan.shape[-1])});")
-  lines.append("  const long pk_nb_n = (pk_N + 7L) / 8L;")
-  lines.append("  const long pk_blk_n = pk_blk % pk_nb_n;")
-  lines.append(f"  const long {plan.index[-1].name} = pk_blk_n * 8L + (long)pk_wid;")
-  lines.append(f"  if ({plan.index[-1].name} >= pk_N) return;")
+    lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
+  lines.append("  const long parakeet_blk = (long)parakeet_tgp.x;")
+  lines.append(f"  const long parakeet_N = (long)({em.expr(plan.shape[-1])});")
+  lines.append("  const long parakeet_nb_n = (parakeet_N + 7L) / 8L;")
+  lines.append("  const long parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
+  lines.append(f"  const long {plan.index[-1].name} = parakeet_blk_n * 8L + (long)parakeet_wid;")
+  lines.append(f"  if ({plan.index[-1].name} >= parakeet_N) return;")
 
   if len(plan.shape) >= 2:
-    lines.append("  long pk_rem = pk_blk / pk_nb_n;")
+    lines.append("  long parakeet_rem = parakeet_blk / parakeet_nb_n;")
     for ax in range(len(plan.shape) - 2, 0, -1):
       d_e = em.expr(plan.shape[ax])
       iv = plan.index[ax]
-      lines.append(f"  const long {iv.name} = pk_rem % (long)({d_e});")
-      lines.append(f"  pk_rem = pk_rem / (long)({d_e});")
-    lines.append(f"  const long {plan.index[0].name} = pk_rem;")
+      lines.append(f"  const long {iv.name} = parakeet_rem % (long)({d_e});")
+      lines.append(f"  parakeet_rem = parakeet_rem / (long)({d_e});")
+    lines.append(f"  const long {plan.index[0].name} = parakeet_rem;")
 
   declared_uids: set[int] = {v.uid for v in plan.index}
   written: set[int] = set()
@@ -961,12 +973,12 @@ def generate_warp_reduce_metal_kernel(
     em.block(plan.stages[0].before, lines, 1)
     declared_uids |= set(defined_vars(plan.stages[0].before))
 
-  lines.append(f"  const long pk_K = (long)({em.expr(plan.k_dim)});")
+  lines.append(f"  const long parakeet_K = (long)({em.expr(plan.k_dim)});")
   empty_errs = [f.empty for st in plan.stages for f in st.reduce.folds if f.empty is not None]
   if empty_errs:
     eid = em.error_id(empty_errs[0])
-    lines.append("  if (pk_K <= 0L) {")
-    lines.append(f"    if (pk_lane == 0u) pk_fail(pk_flag, pk_info, {eid}, 0L, 0L, 0L, 0L);")
+    lines.append("  if (parakeet_K <= 0L) {")
+    lines.append(f"    if (parakeet_lane == 0u) parakeet_fail(parakeet_flag, parakeet_info, {eid}, 0L, 0L, 0L, 0L);")
     lines.append("    return;")
     lines.append("  }")
 
@@ -989,7 +1001,7 @@ def generate_warp_reduce_metal_kernel(
       f_accs: list[ir.Var] = []
       for ci, st_t in enumerate(st_types):
         ct = em.ctype(st_t)
-        av = ir.Var(f"pk_acc_{si}_{fi}_{ci}", st_t)
+        av = ir.Var(f"parakeet_acc_{si}_{fi}_{ci}", st_t)
         init_lit = (
           _c_identity_literal(em, info.primitive_op, st_t)  # type: ignore[arg-type]
           if info.has_safe_identity
@@ -999,27 +1011,35 @@ def generate_warp_reduce_metal_kernel(
         f_accs.append(av)
       acc_vars.append(f_accs)
 
-    has_name = f"pk_has_{si}"
+    has_name = f"parakeet_has_{si}"
     if has_unseeded:
       lines.append(f"  int {has_name} = 0;")
 
     if is_ordered:
-      lines.append(f"  const long pk_ch_{si} = (pk_K + 31L) / 32L;")
-      lines.append(f"  const long pk_ks_{si} = (long)pk_lane * pk_ch_{si};")
-      lines.append(f"  const long pk_ke_{si} = (pk_ks_{si} + pk_ch_{si}) < pk_K ? (pk_ks_{si} + pk_ch_{si}) : pk_K;")
+      lines.append(f"  const long parakeet_ch_{si} = (parakeet_K + 31L) / 32L;")
+      lines.append(f"  const long parakeet_ks_{si} = (long)parakeet_lane * parakeet_ch_{si};")
+      lines.append(
+        f"  const long parakeet_ke_{si} = (parakeet_ks_{si} + parakeet_ch_{si}) < parakeet_K ? (parakeet_ks_{si} + parakeet_ch_{si}) : parakeet_K;"
+      )
       if multi_axis:
-        lines.append(f"  for (long pk_flat = pk_ks_{si}; pk_flat < pk_ke_{si}; ++pk_flat) {{")
-        _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+        lines.append(
+          f"  for (long parakeet_flat = parakeet_ks_{si}; parakeet_flat < parakeet_ke_{si}; ++parakeet_flat) {{"
+        )
+        _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
       else:
         lines.append(
-          f"  for (long {red.index[0].name} = pk_ks_{si}; {red.index[0].name} < pk_ke_{si}; ++{red.index[0].name}) {{"
+          f"  for (long {red.index[0].name} = parakeet_ks_{si}; {red.index[0].name} < parakeet_ke_{si}; ++{red.index[0].name}) {{"
         )
     elif multi_axis:
-      lines.append("  for (long pk_flat = (long)pk_lane; pk_flat < pk_K; pk_flat += 32L) {")
-      _emit_c_unravel_coords(em, "pk_flat", red.index, red.shape, lines, "    ")
+      lines.append(
+        "  for (long parakeet_flat = (long)parakeet_lane; parakeet_flat < parakeet_K; parakeet_flat += 32L) {"
+      )
+      _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
     else:
       k_var = red.index[0]
-      lines.append(f"  for (long {k_var.name} = (long)pk_lane; {k_var.name} < pk_K; {k_var.name} += 32L) {{")
+      lines.append(
+        f"  for (long {k_var.name} = (long)parakeet_lane; {k_var.name} < parakeet_K; {k_var.name} += 32L) {{"
+      )
 
     _emit_c_decl_locals_simple(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
     em.block(red.body, lines, 2)
@@ -1029,7 +1049,7 @@ def generate_warp_reduce_metal_kernel(
       rhs_vars: list[ir.Var] = []
       for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
         ct = em.ctype(av.type)
-        rv = ir.Var(f"pk_val_{si}_{fi}_{ci}", av.type)
+        rv = ir.Var(f"parakeet_val_{si}_{fi}_{ci}", av.type)
         lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
         rhs_vars.append(rv)
       if not has_unseeded or info.has_safe_identity:
@@ -1046,26 +1066,26 @@ def generate_warp_reduce_metal_kernel(
     lines.append("  }")
 
     if is_ordered:
-      lines.append("  for (ushort pk_off = 1; pk_off < 32; pk_off <<= 1) {")
+      lines.append("  for (ushort parakeet_off = 1; parakeet_off < 32; parakeet_off <<= 1) {")
     else:
-      lines.append("  for (ushort pk_off = 16; pk_off > 0; pk_off >>= 1) {")
+      lines.append("  for (ushort parakeet_off = 16; parakeet_off > 0; parakeet_off >>= 1) {")
     if has_unseeded:
-      lines.append(f"    const int pk_ohas_raw = simd_shuffle_down({has_name}, pk_off);")
-      lines.append("    const int pk_ohas = (pk_lane + pk_off < 32u) ? pk_ohas_raw : 0;")
+      lines.append(f"    const int parakeet_ohas_raw = simd_shuffle_down({has_name}, parakeet_off);")
+      lines.append("    const int parakeet_ohas = (parakeet_lane + parakeet_off < 32u) ? parakeet_ohas_raw : 0;")
     shfl_vars: list[list[ir.Var]] = []
     for fi, f_accs in enumerate(acc_vars):
       f_ov: list[ir.Var] = []
       for ci, av in enumerate(f_accs):
         ct = em.ctype(av.type)
-        ov = ir.Var(f"pk_o_{si}_{fi}_{ci}", av.type)
+        ov = ir.Var(f"parakeet_o_{si}_{fi}_{ci}", av.type)
         if av.type.name == "bool":
-          lines.append(f"    const {ct} {ov.name} = (simd_shuffle_down((int)({av.name}), pk_off) != 0);")
+          lines.append(f"    const {ct} {ov.name} = (simd_shuffle_down((int)({av.name}), parakeet_off) != 0);")
         else:
-          lines.append(f"    const {ct} {ov.name} = simd_shuffle_down({av.name}, pk_off);")
+          lines.append(f"    const {ct} {ov.name} = simd_shuffle_down({av.name}, parakeet_off);")
         f_ov.append(ov)
       shfl_vars.append(f_ov)
     if has_unseeded:
-      lines.append("    if (pk_ohas) {")
+      lines.append("    if (parakeet_ohas) {")
       for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
         f_accs = acc_vars[fi]
         f_ov = shfl_vars[fi]
@@ -1092,17 +1112,17 @@ def generate_warp_reduce_metal_kernel(
         lines.append(f"  {ct} {bv.name} = {_c_zero_literal(em, bv.type)};")
         declared_uids.add(bv.uid)
 
-    lines.append("  if (pk_lane == 0u) {")
+    lines.append("  if (parakeet_lane == 0u) {")
     fold_res_uids: set[int] = set()
     for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
       f_accs = acc_vars[fi]
       if f.init is not None and not _is_trivial_init(f, info):
         init_vars: list[ir.Var] = []
-        iv0 = ir.Var(f"pk_init_{si}_{fi}_0", f.a.type)
+        iv0 = ir.Var(f"parakeet_init_{si}_{fi}_0", f.a.type)
         lines.append(f"    {em.ctype(f.a.type)} {iv0.name} = ({em.ctype(f.a.type)})({em.expr(f.init)});")
         init_vars.append(iv0)
         for ci, cy in enumerate(f.carries):
-          ivc = ir.Var(f"pk_init_{si}_{fi}_{1 + ci}", cy.a.type)
+          ivc = ir.Var(f"parakeet_init_{si}_{fi}_{1 + ci}", cy.a.type)
           ci_lit = em.expr(cy.init) if cy.init is not None else _c_zero_literal(em, cy.a.type)
           lines.append(f"    {em.ctype(cy.a.type)} {ivc.name} = ({em.ctype(cy.a.type)})({ci_lit});")
           init_vars.append(ivc)
@@ -1136,11 +1156,13 @@ def generate_warp_reduce_metal_kernel(
     ep = plan.epilogue
     ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
     if len(ep.index) > 1:
-      lines.append("  for (long pk_flat = (long)pk_lane; pk_flat < pk_K; pk_flat += 32L) {")
-      _emit_c_unravel_coords(em, "pk_flat", ep.index, ep.shape, lines, "    ")
+      lines.append(
+        "  for (long parakeet_flat = (long)parakeet_lane; parakeet_flat < parakeet_K; parakeet_flat += 32L) {"
+      )
+      _emit_c_unravel_coords(em, "parakeet_flat", ep.index, ep.shape, lines, "    ")
     else:
       ep_k = ep.index[0]
-      lines.append(f"  for (long {ep_k.name} = (long)pk_lane; {ep_k.name} < pk_K; {ep_k.name} += 32L) {{")
+      lines.append(f"  for (long {ep_k.name} = (long)parakeet_lane; {ep_k.name} < parakeet_K; {ep_k.name} += 32L) {{")
     _emit_c_decl_locals_simple(em, ep_body, declared_uids | {v.uid for v in ep.index}, lines, "    ")
     em.block(ep_body, lines, 2)
     lines.append("  }")

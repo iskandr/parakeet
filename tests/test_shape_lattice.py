@@ -114,13 +114,13 @@ def test_cuda_sim_shape_specialized_wmma_and_cache_reuse(monkeypatch):
     spec1 = mm.specialize(a1, b1)
     assert spec1.dim_guards  # recorded on-demand guards for M, K, N
     ksrc1 = "\n".join(spec1.kernels)
-    assert "pk_mma_m16n8k8_tf32(" in ksrc1
+    assert "parakeet_mma_m16n8k8_tf32(" in ksrc1
     assert "#include <mma.h>" not in ksrc1
     assert "store_matrix_sync" not in ksrc1
-    assert "pk_cp_async_16(pk_sp, pk_gp);" in ksrc1
+    assert "parakeet_cp_async_16(parakeet_sp, parakeet_gp);" in ksrc1
     # Interior f^k fast path elides slow/fast bounds checks and 15ULL alignment check
     assert "15ULL" not in ksrc1
-    assert "< pk_M &&" not in ksrc1
+    assert "< parakeet_M &&" not in ksrc1
     # Confirm 64x64x32 tile chosen (128 threads, BK=32)
     tiled_meta = next(k.device.extra["tiled"] for k in spec1.module.kernels if k.device and "tiled" in k.device.extra)
     assert (tiled_meta["bm"], tiled_meta["bn"], tiled_meta["bk"]) == (64, 64, 32)
@@ -153,7 +153,7 @@ def test_cuda_sim_shape_specialized_wmma_and_cache_reuse(monkeypatch):
     spec4 = mm.specialize(a4, b4)
     ksrc4 = "\n".join(spec4.kernels)
     assert "15ULL" in ksrc4
-    assert "< pk_M &&" in ksrc4
+    assert "< parakeet_M &&" in ksrc4
 
     # 5. Sliced (misaligned offset) input: layout="S" -> distinct specialization, stays sound
     a5 = rng.standard_normal((130, 130)).astype(np.float32)[1:129, 1:129]
@@ -188,7 +188,7 @@ def test_cuda_sim_simt_interior_and_warp_row_unroll(monkeypatch):
 
   rng = np.random.default_rng(1)
   with par.options(tensor_cores=False, shape_specialization=True):
-    # SIMT tiled GEMM on divisible shape -> compile-time constant BK loop, no pk_klim
+    # SIMT tiled GEMM on divisible shape -> compile-time constant BK loop, no parakeet_klim
     a = rng.standard_normal((64, 64)).astype(np.float32)
     b = rng.standard_normal((64, 64)).astype(np.float32)
     np.testing.assert_allclose(mm_simt(a, b), a @ b, rtol=1e-4, atol=1e-4)
@@ -197,14 +197,14 @@ def test_cuda_sim_simt_interior_and_warp_row_unroll(monkeypatch):
     simt_meta = next(
       k.device.extra["tiled"] for k in spec_simt.module.kernels if k.device and "tiled" in k.device.extra
     )
-    assert "pk_klim" not in k_simt
-    assert f"pk_tk < {simt_meta['bk']}; pk_tk++" in k_simt
+    assert "parakeet_klim" not in k_simt
+    assert f"parakeet_tk < {simt_meta['bk']}; parakeet_tk++" in k_simt
 
-    # Straggler SIMT shape -> keeps pk_klim and stays exact
+    # Straggler SIMT shape -> keeps parakeet_klim and stays exact
     ao = rng.standard_normal((37, 29)).astype(np.float32)
     bo = rng.standard_normal((29, 19)).astype(np.float32)
     np.testing.assert_allclose(mm_simt(ao, bo), ao @ bo, rtol=1e-4, atol=1e-4)
-    assert "pk_klim" in "\n".join(mm_simt.specialize(ao, bo).kernels)
+    assert "parakeet_klim" in "\n".join(mm_simt.specialize(ao, bo).kernels)
 
     # Warp row pipeline on (32, 64) -> N%8==0 elides row guard, K==64 unrolls 2 iters
     x = rng.standard_normal((32, 64)).astype(np.float32)
@@ -215,8 +215,8 @@ def test_cuda_sim_simt_interior_and_warp_row_unroll(monkeypatch):
     ref = (x - ref_mu) / np.sqrt(((x - ref_mu) ** 2).mean(axis=-1, keepdims=True) + 1e-5) * g + bv
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
     k_ln = "\n".join(ln_row.specialize(x, g, bv).kernels)
-    assert "for (int pk_ki = 0; pk_ki < 2; ++pk_ki)" in k_ln
-    assert ">= pk_N) return;" not in k_ln
+    assert "for (int parakeet_ki = 0; parakeet_ki < 2; ++parakeet_ki)" in k_ln
+    assert ">= parakeet_N) return;" not in k_ln
 
     # Non-aligned warp row pipeline -> keeps guards and matches
     xo = rng.standard_normal((13, 37)).astype(np.float32)
@@ -226,7 +226,7 @@ def test_cuda_sim_simt_interior_and_warp_row_unroll(monkeypatch):
     ref_mu_o = xo.mean(axis=-1, keepdims=True)
     ref_o = (xo - ref_mu_o) / np.sqrt(((xo - ref_mu_o) ** 2).mean(axis=-1, keepdims=True) + 1e-5) * go + bo2
     np.testing.assert_allclose(got_o, ref_o, rtol=1e-4, atol=1e-4)
-    assert ">= pk_N) return;" in "\n".join(ln_row.specialize(xo, go, bo2).kernels)
+    assert ">= parakeet_N) return;" in "\n".join(ln_row.specialize(xo, go, bo2).kernels)
 
     # split_gpu_reduce dead-branch elimination: (4096, 64) -> always_split=True -> single atomic kernel!
     xs = rng.standard_normal((4096, 64)).astype(np.float32)

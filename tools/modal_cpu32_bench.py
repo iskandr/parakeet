@@ -2,7 +2,7 @@
 
 Usage::
 
-    modal run tools/modal_cpu32_bench.py --out-dir /tmp/pk-bench-cpu32-modal
+    modal run tools/modal_cpu32_bench.py --out-dir /tmp/parakeet-bench-cpu32-modal
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ cpu_image = (
 @app.function(image=cpu_image, cpu=(32, 32), memory=32768, timeout=2400)
 def run_cpu32(threads: int = 32, stages: str = "release_cpu,bio,trees,scientific") -> dict[str, str]:
   repo = pathlib.Path("/opt/parakeet")
-  out = pathlib.Path("/tmp/pk_out")
+  out = pathlib.Path("/tmp/parakeet_out")
   out.mkdir(parents=True, exist_ok=True)
   py = sys.executable
   only = {s.strip() for s in stages.split(",") if s.strip()}
@@ -63,7 +63,7 @@ def run_cpu32(threads: int = 32, stages: str = "release_cpu,bio,trees,scientific
   )
 
   def _run(cmd, label):
-    stage_cache = f"/tmp/pk_cache_{label}"
+    stage_cache = f"/tmp/parakeet_cache_{label}"
     shutil.rmtree(stage_cache, ignore_errors=True)
     stage_env = dict(env, PARAKEET_CACHE_DIR=stage_cache)
     print(f"\n===== {label}: {' '.join(cmd)}", flush=True)
@@ -113,7 +113,7 @@ def run_cpu32(threads: int = 32, stages: str = "release_cpu,bio,trees,scientific
 
 @app.local_entrypoint()
 def main(
-  out_dir: str = "/tmp/pk-bench-cpu32-modal", threads: int = 32, stages: str = "release_cpu,bio,trees,scientific"
+  out_dir: str = "/tmp/parakeet-bench-cpu32-modal", threads: int = 32, stages: str = "release_cpu,bio,trees,scientific"
 ):
   files = run_cpu32.remote(threads=threads, stages=stages)
   dst = pathlib.Path(out_dir)

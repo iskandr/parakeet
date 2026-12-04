@@ -86,7 +86,7 @@ def _entry_has_cpu_loops(
   loop_info: dict[int, tuple[bool, bool]],
   defs: dict[int, ir.Expr] | None = None,
 ) -> bool:
-  """Return True if ``stmts`` contains a direct CPU loop in ``pk_entry`` (ignoring
+  """Return True if ``stmts`` contains a direct CPU loop in ``parakeet_entry`` (ignoring
   ``ParLoop`` bodies, which emit as separate static functions, 1-D chunk-combine
   loops over ``nchunks``, and small-N serial fallbacks of parallel-threshold
   dispatches)."""
@@ -152,8 +152,8 @@ class HostEmitter(CFamilyEmitter):
     args = [f"(int64_t)({a})" for a in args]
     self.label_used = True
     out.append(
-      f"{pad}if (PK_UNLIKELY(!({self.expr(s.cond)}))) "
-      f"{{ pk_fail(rt, {eid}, {', '.join(args)}); goto {self.fail_label}; }}"
+      f"{pad}if (PARAKEET_UNLIKELY(!({self.expr(s.cond)}))) "
+      f"{{ parakeet_fail(rt, {eid}, {', '.join(args)}); goto {self.fail_label}; }}"
     )
 
   def assign(self, s: ir.Assign, out: list[str], pad: str) -> None:
@@ -161,7 +161,7 @@ class HostEmitter(CFamilyEmitter):
     if isinstance(v, ir.RtCall) and v.name == "num_chunks":
       heavy, on_device = self.loop_info.get(s.var.uid, (False, False))
       out.append(
-        f"{pad}{s.var.name} = pk_num_chunks(rt, {self.expr(v.args[0])}, "
+        f"{pad}{s.var.name} = parakeet_num_chunks(rt, {self.expr(v.args[0])}, "
         f"{int(bool(v.args[1].value))}, {int(heavy)}, {int(on_device)});"
       )
       return
@@ -185,21 +185,21 @@ class HostEmitter(CFamilyEmitter):
     self.label_used = True
     slot_id = self.dev_only_bufs.get(s.var.uid)
     if slot_id is not None and not self.nesting:
-      cond = "rt->device && pk_slot_base >= 0" if self._in_subfunction else "rt->device"
-      slot_expr = f"pk_slot_base + {slot_id}" if self._in_subfunction else str(slot_id)
+      cond = "rt->device && parakeet_slot_base >= 0" if self._in_subfunction else "rt->device"
+      slot_expr = f"parakeet_slot_base + {slot_id}" if self._in_subfunction else str(slot_id)
       out.append(f"{pad}if ({cond}) {{")
       out.append(
-        f"{pad}  if (PK_UNLIKELY(!pk_alloc_dev_slot(rt, &{name}_s, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_expr}))) goto {self.fail_label};"
+        f"{pad}  if (PARAKEET_UNLIKELY(!parakeet_alloc_dev_slot(rt, &{name}_s, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_expr}))) goto {self.fail_label};"
       )
       out.append(f"{pad}  {name} = &{name}_s; {name}_d = NULL;")
       out.append(f"{pad}}} else {{")
-      out.append(f"{pad}  {name} = pk_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
-      out.append(f"{pad}  if (PK_UNLIKELY(!{name})) goto {self.fail_label};")
+      out.append(f"{pad}  {name} = parakeet_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
+      out.append(f"{pad}  if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
       out.append(f"{pad}  {name}_d = ({ct}*){name}->data;")
       out.append(f"{pad}}}")
       return
-    out.append(f"{pad}{name} = pk_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
-    out.append(f"{pad}if (PK_UNLIKELY(!{name})) goto {self.fail_label};")
+    out.append(f"{pad}{name} = parakeet_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
+    out.append(f"{pad}if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
     out.append(f"{pad}{name}_d = ({ct}*){name}->data;")
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
@@ -210,15 +210,15 @@ class HostEmitter(CFamilyEmitter):
     super().atomic_store(s, ct, value, out, pad)
 
   def incref(self, s: ir.Incref, out: list[str], pad: str) -> None:
-    out.append(f"{pad}pk_incref({self.expr(s.buf)});")
+    out.append(f"{pad}parakeet_incref({self.expr(s.buf)});")
 
   def release(self, v: ir.Var, out: list[str], pad: str) -> None:
     if self.device is not None and not self.nesting:
-      out.append(f"{pad}if (PK_UNLIKELY(rt->dev_live)) pk_dev_forget(rt, {v.name});")
-    out.append(f"{pad}pk_release(&{v.name});")
+      out.append(f"{pad}if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_forget(rt, {v.name});")
+    out.append(f"{pad}parakeet_release(&{v.name});")
 
   def _emit_host_sync(self, stmts: list[ir.Stmt], out: list[str], pad: str, local_defs: set[int]) -> bool:
-    """Emit per-buffer ``PK_DEV_SYNC_READ`` / ``PK_DEV_SYNC_WRITE`` for outer
+    """Emit per-buffer ``PARAKEET_DEV_SYNC_READ`` / ``PARAKEET_DEV_SYNC_WRITE`` for outer
     buffers touched by ``stmts``.  Returns True if handled (or no sync needed)."""
     writes: dict[int, ir.Var] = {}
     reads: dict[int, ir.Var] = {}
@@ -237,10 +237,10 @@ class HostEmitter(CFamilyEmitter):
                 writes[arg.uid] = arg
     for uid, b in reads.items():
       if uid not in writes:
-        out.append(f"{pad}PK_DEV_SYNC_READ(rt, {b.name});")
+        out.append(f"{pad}PARAKEET_DEV_SYNC_READ(rt, {b.name});")
     for b in writes.values():
-      out.append(f"{pad}PK_DEV_SYNC_WRITE(rt, {b.name});")
-      out.append(f"{pad}{b.name}->flags &= ~PK_UNTOUCHED;")
+      out.append(f"{pad}PARAKEET_DEV_SYNC_WRITE(rt, {b.name});")
+      out.append(f"{pad}{b.name}->flags &= ~PARAKEET_UNTOUCHED;")
     return True
 
   def stmt(self, s: ir.Stmt, out: list[str], indent: int) -> None:
@@ -294,8 +294,8 @@ class HostEmitter(CFamilyEmitter):
   def rtcall(self, e: ir.RtCall) -> str:
     args = ", ".join(self.expr(a) for a in e.args)
     if e.name == "rng_key":
-      return "pk_rng_key(rt)"
-    prefix = "parakeet_" if e.name in self._PARAKEET_RTCALLS else "pk_"
+      return "parakeet_rng_key(rt)"
+    prefix = "parakeet_" if e.name in self._PARAKEET_RTCALLS else "parakeet_"
     if e.pure:
       return f"{prefix}{e.name}({args})"
     return f"{prefix}{e.name}(rt{', ' if args else ''}{args})"
@@ -308,9 +308,11 @@ class HostEmitter(CFamilyEmitter):
       if v.uid in self.stack_bufs:
         out.append(f"{pad}{self.ctype(t.elt)} {v.name}_d[{self.stack_bufs[v.uid]}];")
       elif v.uid in self.dev_only_bufs and not self.nesting:
-        out.append(f"{pad}pk_buf {v.name}_s; pk_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;")
+        out.append(
+          f"{pad}parakeet_buf {v.name}_s; parakeet_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;"
+        )
       else:
-        out.append(f"{pad}pk_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;")
+        out.append(f"{pad}parakeet_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;")
     elif t.kind == "b":
       out.append(f"{pad}bool {v.name} = false;")
     else:
@@ -326,7 +328,7 @@ class HostEmitter(CFamilyEmitter):
     constants, ops, checks, and owned buffers).  ``free_vars`` lists the
     captured outer variables in their order of first appearance in ``s.body``,
     so any two ``ParLoop``s with equal ``signature_key`` share one compiled C
-    context struct and ``pk_body_k`` function without re-emitting C text."""
+    context struct and ``parakeet_body_k`` function without re-emitting C text."""
     free: list[ir.Var] = []
     free_index: dict[int, int] = {}
     local_index: dict[int, int] = {s.chunk.uid: -1, s.start.uid: -2, s.stop.uid: -3}
@@ -535,22 +537,22 @@ class HostEmitter(CFamilyEmitter):
     # canonicalization or duplicate codegen)
     shared = self.bodies.setdefault(ir_key, k)
     if shared == k:
-      lines = ["typedef struct {", "  pk_call* rt;", "  int64_t total;", "  int64_t csize;"]
+      lines = ["typedef struct {", "  parakeet_call* rt;", "  int64_t total;", "  int64_t csize;"]
       for v in free:
         if isinstance(v.type, BufType):
-          lines.append(f"  pk_buf* {v.name}; {self.ctype(v.type.elt)}* {v.name}_d;")
+          lines.append(f"  parakeet_buf* {v.name}; {self.ctype(v.type.elt)}* {v.name}_d;")
         else:
           lines.append(f"  {self.ctype(v.type)} {v.name};")
-      lines.append(f"}} pk_ctx_{k};")
+      lines.append(f"}} parakeet_ctx_{k};")
       lines.append("")
 
-      lines.append(f"static void pk_body_{k}(void* ctx_, int64_t {s.chunk.name}) {{")
-      lines.append(f"  pk_ctx_{k}* ctx = (pk_ctx_{k}*)ctx_;")
-      lines.append("  pk_call* rt = ctx->rt;")
+      lines.append(f"static void parakeet_body_{k}(void* ctx_, int64_t {s.chunk.name}) {{")
+      lines.append(f"  parakeet_ctx_{k}* ctx = (parakeet_ctx_{k}*)ctx_;")
+      lines.append("  parakeet_call* rt = ctx->rt;")
       for v in free:
         if isinstance(v.type, BufType):
           ct = self.ctype(v.type.elt)
-          lines.append(f"  pk_buf* const {v.name} = ctx->{v.name}; {ct}* const {v.name}_d = ctx->{v.name}_d;")
+          lines.append(f"  parakeet_buf* const {v.name} = ctx->{v.name}; {ct}* const {v.name}_d = ctx->{v.name}_d;")
         else:
           lines.append(f"  const {self.ctype(v.type)} {v.name} = ctx->{v.name};")
       for _uid, v in sorted(defined.items()):
@@ -558,7 +560,7 @@ class HostEmitter(CFamilyEmitter):
           self.declare(v, lines)
       saved = (self.fail_label, self.label_used)
       self.n_labels += 1
-      self.fail_label, self.label_used = f"pk_fail_{self.n_labels}", False
+      self.fail_label, self.label_used = f"parakeet_fail_{self.n_labels}", False
       lines.append("  if (rt->err_code) return;")
       lines.append(f"  {s.start.name} = {s.chunk.name} * ctx->csize;")
       lines.append(f"  {s.stop.name} = {s.start.name} + ctx->csize;")
@@ -572,7 +574,7 @@ class HostEmitter(CFamilyEmitter):
       if self.label_used:
         lines.append(f"{self.fail_label}:")
         for v in owned_vars(s.body, s.scope):
-          lines.append(f"  pk_release(&{v.name});")
+          lines.append(f"  parakeet_release(&{v.name});")
         lines.append("  return;")
       lines.append("}")
       lines.append("")
@@ -593,7 +595,7 @@ class HostEmitter(CFamilyEmitter):
     # launch site
     total, nchunks = self.expr(s.total), self.expr(s.nchunks)
     out.append(f"{pad}{{")
-    out.append(f"{pad}  pk_ctx_{shared} c;")
+    out.append(f"{pad}  parakeet_ctx_{shared} c;")
     out.append(f"{pad}  c.rt = rt; c.total = {total};")
     out.append(f"{pad}  c.csize = ({nchunks}) > 0 ? (c.total + ({nchunks}) - 1) / ({nchunks}) : 0;")
     for name, v in zip(fields, free):
@@ -601,7 +603,7 @@ class HostEmitter(CFamilyEmitter):
         out.append(f"{pad}  c.{name} = {v.name}; c.{name}_d = {v.name}_d;")
       else:
         out.append(f"{pad}  c.{name} = {v.name};")
-    launch = f"pk_parallel_for(rt, pk_body_{shared}, &c, {nchunks});"
+    launch = f"parakeet_parallel_for(rt, parakeet_body_{shared}, &c, {nchunks});"
     if s.single_thread_blas:
       launch = (
         f"int parakeet_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
@@ -620,7 +622,7 @@ class HostEmitter(CFamilyEmitter):
     elif not self.nesting:
       # Materialize any lazy-zero buffers before worker threads access them concurrently.
       lazy_prep = [
-        f"if (PK_UNLIKELY({v.name} && ({v.name}->flags & PK_LAZY_ZERO))) pk_ensure_zero({v.name});"
+        f"if (PARAKEET_UNLIKELY({v.name} && ({v.name}->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero({v.name});"
         for v in free
         if isinstance(v.type, BufType)
       ]
@@ -628,26 +630,26 @@ class HostEmitter(CFamilyEmitter):
         sync = " ".join(lazy_prep) + " "
     if on_device:
       host_prep = "".join(
-        f"pk_ensure_host(rt, {v.name}); c.{name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; "
+        f"parakeet_ensure_host(rt, {v.name}); c.{name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; "
         for name, v in zip(fields, free)
         if isinstance(v.type, BufType) and v.uid in self.dev_only_bufs
       )
       out.append(
-        f"{pad}  if (rt->device && c.total >= pk_device_min(rt, {self.expr(s.work) if s.work is not None else 1}) && "
-        f"((pk_device_fn)rt->device)({shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
+        f"{pad}  if (rt->device && c.total >= parakeet_device_min(rt, {self.expr(s.work) if s.work is not None else 1}) && "
+        f"((parakeet_device_fn)rt->device)({shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
       )
       out.append(f"{pad}  else {{ {host_prep}{sync}{launch} }}")
     else:
       out.append(f"{pad}  {sync}{launch}")
     out.append(f"{pad}}}")
     self.label_used = True
-    out.append(f"{pad}if (PK_UNLIKELY(rt->err_code)) goto {self.fail_label};")
+    out.append(f"{pad}if (PARAKEET_UNLIKELY(rt->err_code)) goto {self.fail_label};")
 
   # ---- whole module --------------------------------------------------------
 
   def _analyze_device_temps(self) -> None:
     """Identify top-level non-escaping CUDA temporaries eligible for stack-allocated
-    ``PK_DEV_ONLY`` slots (zero host ``posix_memalign``/``free``) and check whether
+    ``PARAKEET_DEV_ONLY`` slots (zero host ``posix_memalign``/``free``) and check whether
     the function's ``ParLoop`` sequence is statically graph-safe.
 
     Distinguishes truly memory-dependent control flow (``ir.Load`` / impure
@@ -955,7 +957,7 @@ class HostEmitter(CFamilyEmitter):
       args.append(self.expr(a))
     for v in s.outs:
       args.append(f"&{v.name}")
-    out.append(f"{pad}if (PK_UNLIKELY(pk_sub_{s.sub_idx}({', '.join(args)}))) goto {self.fail_label};")
+    out.append(f"{pad}if (PARAKEET_UNLIKELY(parakeet_sub_{s.sub_idx}({', '.join(args)}))) goto {self.fail_label};")
     for v in s.outs:
       if isinstance(v.type, BufType):
         ct = self.ctype(v.type.elt)
@@ -965,11 +967,11 @@ class HostEmitter(CFamilyEmitter):
     saved_fail = self.fail_label
     saved_in_sub = self._in_subfunction
     saved_dev = self.dev_only_bufs
-    self.fail_label = f"pk_fail_sub_{sub_idx}"
+    self.fail_label = f"parakeet_fail_sub_{sub_idx}"
     self._in_subfunction = True
     self.dev_only_bufs = self._sub_dev_slots[sub_idx] if sub_idx < len(self._sub_dev_slots) else {}
     try:
-      sig_params = ["pk_call* rt", "int32_t pk_slot_base"]
+      sig_params = ["parakeet_call* rt", "int32_t parakeet_slot_base"]
       param_uids: set[int] = set()
       head: list[str] = []
       for p in sub.params:
@@ -977,16 +979,16 @@ class HostEmitter(CFamilyEmitter):
         param_uids.add(p.uid)
         if isinstance(p.type, BufType):
           ct = self.ctype(p.type.elt)
-          sig_params.append(f"pk_buf* {p.name}")
+          sig_params.append(f"parakeet_buf* {p.name}")
           head.append(f"  {ct}* {p.name}_d = ({ct}*)({p.name} ? {p.name}->data : NULL);")
         else:
           sig_params.append(f"{self.ctype(p.type)} {p.name}")
       for k, r in enumerate(sub.results):
         assert isinstance(r, ir.Var)
         if isinstance(r.type, BufType):
-          sig_params.append(f"pk_buf** pk_out_{k}")
+          sig_params.append(f"parakeet_buf** parakeet_out_{k}")
         else:
-          sig_params.append(f"{self.ctype(r.type)}* pk_out_{k}")
+          sig_params.append(f"{self.ctype(r.type)}* parakeet_out_{k}")
 
       for uid, v in sorted(defined_vars(sub.body).items()):
         if uid not in param_uids:
@@ -996,10 +998,10 @@ class HostEmitter(CFamilyEmitter):
       self.block(sub.body, body, 1)
 
       tail: list[str] = []
-      tail.append(f"  if (PK_UNLIKELY(rt->err_code)) goto {self.fail_label};")
+      tail.append(f"  if (PARAKEET_UNLIKELY(rt->err_code)) goto {self.fail_label};")
       for k, r in enumerate(sub.results):
         assert isinstance(r, ir.Var)
-        tail.append(f"  *pk_out_{k} = {r.name};")
+        tail.append(f"  *parakeet_out_{k} = {r.name};")
       for v in sub.scope.owned:
         self.release(v, tail, "  ")
       tail.append("  return 0;")
@@ -1029,8 +1031,8 @@ class HostEmitter(CFamilyEmitter):
       tail.append("  return 1;")
 
       fn_src = [
-        f"static int32_t pk_sub_{sub_idx}({', '.join(sig_params)}) {{",
-        "  (void)pk_slot_base;",
+        f"static int32_t parakeet_sub_{sub_idx}({', '.join(sig_params)}) {{",
+        "  (void)parakeet_slot_base;",
         *head,
         *body,
         *tail,
@@ -1056,14 +1058,14 @@ class HostEmitter(CFamilyEmitter):
       self._emit_subfunction(sub_idx, sub)
 
     body: list[str] = []
-    self.fail_label = "pk_fail_0"
+    self.fail_label = "parakeet_fail_0"
     self.block(fn.body, body, 1)
 
     head: list[str] = []
     # Wide parameter-unpacking dispatch wrappers with outlined subfunctions trigger
     # expensive -O3 register allocation/GVN in the C compiler; skip optimizing
-    # pk_entry itself when it has no direct CPU inner loops (all heavy loops live
-    # in GPU kernels, outlined pk_sub_* functions, or separate pk_par_* workers).
+    # parakeet_entry itself when it has no direct CPU inner loops (all heavy loops live
+    # in GPU kernels, outlined parakeet_sub_* functions, or separate parakeet_par_* workers).
     entry_noopt = (
       config.opt_level > 0
       and len(fn.subfunctions) > 0
@@ -1077,10 +1079,10 @@ class HostEmitter(CFamilyEmitter):
       head.append('__attribute__((optimize("O0")))')
       head.append("#endif")
     head.append(
-      "PK_EXPORT int32_t pk_entry(const int64_t* ia, const double* fa, int64_t* io, double* fo, int64_t* eo) {"
+      "PARAKEET_EXPORT int32_t parakeet_entry(const int64_t* ia, const double* fa, int64_t* io, double* fo, int64_t* eo) {"
     )
-    head.append("  pk_call rt_; pk_call* rt = &rt_;")
-    head.append("  memset(rt, 0, sizeof(pk_call));")
+    head.append("  parakeet_call rt_; parakeet_call* rt = &rt_;")
+    head.append("  memset(rt, 0, sizeof(parakeet_call));")
     head.append("  rt->nthreads = ia[0]; rt->grain = ia[1];")
     head.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
     head.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
@@ -1095,8 +1097,10 @@ class HostEmitter(CFamilyEmitter):
         elt = p.buf.type.elt
         ct = self.ctype(elt)
         name = p.buf.name
-        head.append(f"  pk_buf {name}_ext = {{ (void*)(intptr_t)ia[{i_pos}], ia[{i_pos + 1}], 1, PK_EXTERNAL }};")
-        head.append(f"  pk_buf* {name} = &{name}_ext; {ct}* {name}_d = ({ct}*){name}_ext.data;")
+        head.append(
+          f"  parakeet_buf {name}_ext = {{ (void*)(intptr_t)ia[{i_pos}], ia[{i_pos + 1}], 1, PARAKEET_EXTERNAL }};"
+        )
+        head.append(f"  parakeet_buf* {name} = &{name}_ext; {ct}* {name}_d = ({ct}*){name}_ext.data;")
         head.append(f"  int64_t {p.offset.name} = ia[{i_pos + 2}];")
         i_pos += 3
         for v in p.shape:
@@ -1125,7 +1129,7 @@ class HostEmitter(CFamilyEmitter):
         param_uids.add(p.uid)
         self.params_plan.append(("s", t))
     self.n_ia, self.n_fa = i_pos, f_pos
-    head.append(f"  pk_buf* pk_exts[{max(len(ext), 1)}] = {{ {', '.join(ext) if ext else 'NULL'} }};")
+    head.append(f"  parakeet_buf* parakeet_exts[{max(len(ext), 1)}] = {{ {', '.join(ext) if ext else 'NULL'} }};")
     for uid, v in sorted(defined_vars(fn.body).items()):
       if uid not in param_uids:
         self.declare(v, head)
@@ -1136,7 +1140,7 @@ class HostEmitter(CFamilyEmitter):
     for r in fn.results:
       if isinstance(r, ir.ArrayResult):
         rank = len(r.shape)
-        tail.append(f"  pk_export(rt, {self.expr(r.buf)}, pk_exts, {len(ext)}, io + {o_pos});")
+        tail.append(f"  parakeet_export(rt, {self.expr(r.buf)}, parakeet_exts, {len(ext)}, io + {o_pos});")
         tail.append(f"  io[{o_pos + 3}] = {self.expr(r.offset)};")
         for j, d in enumerate(r.shape):
           tail.append(f"  io[{o_pos + 4 + j}] = {self.expr(d)};")
@@ -1155,11 +1159,11 @@ class HostEmitter(CFamilyEmitter):
           self.results_plan.append(("s", t, o_pos))
           o_pos += 1
     self.n_io, self.n_fo = o_pos, fo_pos
-    tail.append("  if (PK_UNLIKELY(rt->err_code)) goto pk_fail_0;")
+    tail.append("  if (PARAKEET_UNLIKELY(rt->err_code)) goto parakeet_fail_0;")
     for v in fn.scope.owned:  # results hold their own references by now
       self.release(v, tail, "  ")
     tail.append("  return 0;")
-    tail.append("pk_fail_0:")
+    tail.append("parakeet_fail_0:")
     for v in owned_vars(fn.body, fn.scope):
       self.release(v, tail, "  ")
     tail.append("  eo[0] = rt->err_id;")
@@ -1190,10 +1194,10 @@ class CModule:
     )
     self.path = toolchain.compile_shared(self.source, opt_level=gpu_opt)
     self.lib = toolchain.load(self.path)
-    self.entry = self.lib.pk_entry
+    self.entry = self.lib.parakeet_entry
     self.entry.restype = ctypes.c_int32
     self.entry.argtypes = [ctypes.c_void_p] * 5
-    self.decref = self.lib.pk_decref
+    self.decref = self.lib.parakeet_decref
     self.decref.restype = None
     self.decref.argtypes = [ctypes.c_void_p]
     self.errors = emitter.errors

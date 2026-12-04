@@ -362,7 +362,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   region = rng.integers(0, 8, size=n_gb, dtype=np.int64)
   salary = rng.uniform(40_000.0, 200_000.0, size=n_gb)
   active = rng.random(n_gb) > 0.25
-  pk_df = ppd.DataFrame.from_dict({"dept": dept, "salary": salary, "active": active})
+  parakeet_df = ppd.DataFrame.from_dict({"dept": dept, "salary": salary, "active": active})
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_gb_box: list[tuple] = []
@@ -386,17 +386,17 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         check=lambda out: ref_gb_box.append(out),
       ),
       "Parakeet (pandas, dense keys)": _pk_bench(
-        lambda: groupby_agg_pandas(pk_df),
+        lambda: groupby_agg_pandas(parakeet_df),
         repeats,
         check=_chk_pk_gb,
       ),
       "Parakeet (SeriesGroupBy .agg)": _pk_bench(
-        lambda: groupby_series_agg_pandas(pk_df),
+        lambda: groupby_series_agg_pandas(parakeet_df),
         repeats,
         check=_chk_pk_sgb,
       ),
       "Parakeet (pandas, dynamic keys)": _pk_bench(
-        lambda: groupby_agg_pandas_dynamic(pk_df),
+        lambda: groupby_agg_pandas_dynamic(parakeet_df),
         repeats,
         check=_chk_pk_gb,
       ),
@@ -423,7 +423,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   workloads["groupby_500k"] = {"label": "Filter + GroupBy 4-Agg (500k rows, 64 groups)", "arms": gb_arms}
 
   # 2. Multi-Key GroupBy (500,000 rows, 64 x 8 = 512 groups)
-  pk_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
+  parakeet_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_mk_box: list = []
 
@@ -440,7 +440,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     mk_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: multikey_groupby_pandas(pk_mk),
+        lambda: multikey_groupby_pandas(parakeet_mk),
         repeats,
         check=_chk_mk_ref,
       ),
@@ -473,8 +473,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   dim_dept = np.arange(1024, dtype=np.int64)
   dim_bonus = rng.uniform(5.0, 200.0, size=1024)
   dim_labels = par.RaggedArray.from_sequences([np.frombuffer(f"dept_{i:04d}".encode(), np.uint8) for i in range(1024)])
-  pk_ord = ppd.DataFrame.from_dict({"dept": ord_dept, "salary": ord_sal})
-  pk_dim = ppd.DataFrame.from_dict({"dept": dim_dept, "bonus": dim_bonus, "label": dim_labels})
+  parakeet_ord = ppd.DataFrame.from_dict({"dept": ord_dept, "salary": ord_sal})
+  parakeet_dim = ppd.DataFrame.from_dict({"dept": dim_dept, "bonus": dim_bonus, "label": dim_labels})
 
   def _decode_labels(col) -> list[str]:
     v = col.values
@@ -500,7 +500,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     join_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: join_sort_topk_pandas(pk_ord, pk_dim),
+        lambda: join_sort_topk_pandas(parakeet_ord, parakeet_dim),
         repeats,
         check=_chk_join_ref,
       ),
@@ -534,8 +534,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   t_ts = np.cumsum(rng.integers(1, 20, size=n_asof, dtype=np.int64))
   q_px = 100.0 + np.cumsum(rng.standard_normal(n_asof) * 0.05)
   t_px = 100.0 + np.cumsum(rng.standard_normal(n_asof) * 0.05)
-  pk_trades = ppd.DataFrame.from_dict({"ts": t_ts, "trade_px": t_px})
-  pk_quotes = ppd.DataFrame.from_dict({"ts": q_ts, "quote_px": q_px})
+  parakeet_trades = ppd.DataFrame.from_dict({"ts": t_ts, "trade_px": t_px})
+  parakeet_quotes = ppd.DataFrame.from_dict({"ts": q_ts, "quote_px": q_px})
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_asof_box: list = []
@@ -550,7 +550,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     asof_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: merge_asof_pandas(pk_trades, pk_quotes),
+        lambda: merge_asof_pandas(parakeet_trades, parakeet_quotes),
         repeats,
         check=_chk_asof_ref,
       ),
@@ -583,7 +583,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   px[0::1000] = 100.0
   px[1::1000] = 105.0
   px[2::1000] = 110.0
-  pk_s = ppd.Series(px, name="px")
+  parakeet_s = ppd.Series(px, name="px")
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_ts_box: list = []
@@ -600,7 +600,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     ts_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: timeseries_features_pandas(pk_s),
+        lambda: timeseries_features_pandas(parakeet_s),
         repeats,
         check=_chk_ts_ref,
       ),
@@ -643,7 +643,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     ee_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: ewm_expanding_pandas(pk_s),
+        lambda: ewm_expanding_pandas(parakeet_s),
         repeats,
         check=_chk_ee_ref,
       ),
@@ -679,7 +679,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   str_offs[0] = 0
   np.cumsum(flat_len, out=str_offs[1:])
   str_buf = np.frombuffer(b"".join(vocab_bytes[i] for i in str_idx), dtype=np.uint8).copy()
-  pk_str = ppd.Series(par.RaggedArray(str_buf, str_offs), name="code")
+  parakeet_str = ppd.Series(par.RaggedArray(str_buf, str_offs), name="code")
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_str_box: list = []
@@ -696,7 +696,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     str_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: string_ops_pandas(pk_str),
+        lambda: string_ops_pandas(parakeet_str),
         repeats,
         check=_chk_str_ref,
       ),
@@ -732,7 +732,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   cln_raw = rng.normal(0.0, 2.0, size=n_cln)
   cln_valid = rng.random(n_cln) > 0.10
   cln_valid[0] = False  # exercise leading null -> fillna(0.0)
-  pk_cln = ppd.Series(pa_pk.MaskedArray(cln_raw, cln_valid), name="sig")
+  parakeet_cln = ppd.Series(pa_pk.MaskedArray(cln_raw, cln_valid), name="sig")
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_cln_box: list = []
@@ -747,7 +747,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     cln_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: clean_rank_pandas(pk_cln),
+        lambda: clean_rank_pandas(parakeet_cln),
         repeats,
         check=_chk_cln_ref,
       ),
@@ -779,7 +779,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   # 9. Binning (cut) + GroupBy (500,000 rows, 10 bins)
   score = rng.uniform(0.0, 100.0, size=n_gb)
   edges = np.linspace(0.0, 100.0, 11)
-  pk_cut_df = ppd.DataFrame.from_dict({"score": score, "salary": salary})
+  parakeet_cut_df = ppd.DataFrame.from_dict({"score": score, "salary": salary})
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_cut_box: list = []
@@ -793,7 +793,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     cut_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: cut_groupby_pandas(pk_cut_df, edges),
+        lambda: cut_groupby_pandas(parakeet_cut_df, edges),
         repeats,
         check=_chk_cut_ref,
       ),

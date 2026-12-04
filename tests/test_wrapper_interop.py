@@ -26,11 +26,11 @@ def test_pyarrow_live_roundtrip_and_zero_leaks():
 
   # Sliced nullable float array
   pa_arr = pa.array([1.0, None, 3.0, 4.0, None, 6.0], type=pa.float64()).slice(1, 4)
-  pk_ma = par.from_arrow(pa_arr)
-  assert isinstance(pk_ma, pa_pk.MaskedArray)
-  np.testing.assert_array_equal(pk_ma.valid, [False, True, True, False])
-  np.testing.assert_allclose(pk_ma.dropna(), [3.0, 4.0])
-  assert pa.array(pk_ma).to_pylist() == [None, 3.0, 4.0, None]
+  parakeet_ma = par.from_arrow(pa_arr)
+  assert isinstance(parakeet_ma, pa_pk.MaskedArray)
+  np.testing.assert_array_equal(parakeet_ma.valid, [False, True, True, False])
+  np.testing.assert_allclose(parakeet_ma.dropna(), [3.0, 4.0])
+  assert pa.array(parakeet_ma).to_pylist() == [None, 3.0, 4.0, None]
 
   # Empty Binary / Utf8 / List
   for empty_pa in (
@@ -69,7 +69,7 @@ def test_pyarrow_live_roundtrip_and_zero_leaks():
   got_empty = par.from_arrow(empty_tbl)
   assert len(got_empty) == 0 and got_empty["a"].dtype == np.int64
 
-  del pa_arr, pk_ma, pa_struct, pa_tbl, empty_tbl, got_empty
+  del pa_arr, parakeet_ma, pa_struct, pa_tbl, empty_tbl, got_empty
   gc.collect()
   assert len(pa_pk._EXPORT_REGISTRY) == before_reg
   assert len(pa_pk._CAPSULE_STRUCTS) == before_structs

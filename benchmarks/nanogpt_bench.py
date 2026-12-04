@@ -716,9 +716,9 @@ def run_benchmark(
   compare_cuda_compilers: bool = False,
   paired_training: bool = False,
 ) -> dict:
-  pk_backend = "cuda" if device == "cuda" else "multicore"
-  prof = str(par.target_profile(pk_backend))
-  print(f"Parakeet TargetProfile ({pk_backend}): {prof}", flush=True)
+  parakeet_backend = "cuda" if device == "cuda" else "multicore"
+  prof = str(par.target_profile(parakeet_backend))
+  print(f"Parakeet TargetProfile ({parakeet_backend}): {prof}", flush=True)
   results = {"device": device, "profile": prof, "steps": steps, "configs": {}}
 
   for key in config_names:
@@ -763,7 +763,7 @@ def run_benchmark(
         (
           "parakeet_batched_fp32",
           lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-            c, ini, tk, tg, cs, variant="batched", backend=pk_backend, tensor_cores=False, steps=steps
+            c, ini, tk, tg, cs, variant="batched", backend=parakeet_backend, tensor_cores=False, steps=steps
           ),
         )
       )
@@ -771,7 +771,7 @@ def run_benchmark(
         (
           "parakeet_nn_module_fp32",
           lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-            c, ini, tk, tg, cs, variant="nn_module", backend=pk_backend, tensor_cores=False, steps=steps
+            c, ini, tk, tg, cs, variant="nn_module", backend=parakeet_backend, tensor_cores=False, steps=steps
           ),
         )
       )
@@ -797,7 +797,7 @@ def run_benchmark(
           (
             "parakeet_mapped_fp32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-              c, ini, tk, tg, cs, variant="mapped", backend=pk_backend, tensor_cores=False, steps=steps
+              c, ini, tk, tg, cs, variant="mapped", backend=parakeet_backend, tensor_cores=False, steps=steps
             ),
           )
         )
@@ -815,7 +815,7 @@ def run_benchmark(
           (
             "parakeet_host_adam_fp32",
             lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_parakeet(
-              c, ini, tk, tg, cs, variant="host_adam", backend=pk_backend, tensor_cores=False, steps=steps
+              c, ini, tk, tg, cs, variant="host_adam", backend=parakeet_backend, tensor_cores=False, steps=steps
             ),
           )
         )

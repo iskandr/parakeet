@@ -45,7 +45,7 @@ def cache_dir() -> Path:
 def clear_cache() -> int:
   """Delete every cached compiled module; returns the number of files removed."""
   n = 0
-  for f in cache_dir().glob("pk_*"):
+  for f in cache_dir().glob("parakeet_*"):
     try:
       f.unlink()
       n += 1
@@ -103,9 +103,9 @@ def _candidates() -> list[str]:
 
 
 def _accepts(cc: tuple[str, ...], kind: str, flags: list[str]) -> bool:
-  with tempfile.TemporaryDirectory(prefix="pk_probe_") as d:
+  with tempfile.TemporaryDirectory(prefix="parakeet_probe_") as d:
     src = Path(d) / "t.c"
-    src.write_text("int pk_t(void) { return 0; }\n")
+    src.write_text("int parakeet_t(void) { return 0; }\n")
     out = Path(d) / ("t.obj" if kind == "msvc" else "t.o")
     if kind == "msvc":
       cmd = [*cc, "/nologo", "/c", str(src), f"/Fo{out}", *flags]
@@ -192,14 +192,14 @@ def compile_shared(
     "\0".join([source, tc.version, " ".join(tc.cc), " ".join(tc.flags), " ".join(extra_flags)]).encode()
   ).hexdigest()[:24]
   cdir = cache_dir()
-  out = cdir / f"pk_{tag}_{digest}{tc.ext}"
+  out = cdir / f"parakeet_{tag}_{digest}{tc.ext}"
   if out.exists() and out.stat().st_size > 0:
     return out
   with _lock:
     if out.exists() and out.stat().st_size > 0:
       return out
-    with tempfile.TemporaryDirectory(prefix="pk_build_", dir=cdir) as d:
-      src = Path(d) / f"pk_{tag}_{digest}.c"
+    with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
+      src = Path(d) / f"parakeet_{tag}_{digest}.c"
       src.write_text(source)
       tmp_out = Path(d) / out.name
       cmd = _link_cmd(tc, src, tmp_out, extra_flags)
@@ -273,7 +273,7 @@ def _openmp_flags(tc: Toolchain) -> list[tuple[str, ...]]:
 class ThreadRuntime:
   name: str
   lib: ctypes.CDLL | None
-  parfor: int  # address of pk_rt_parallel_for (0: run chunks serially)
+  parfor: int  # address of parakeet_rt_parallel_for (0: run chunks serially)
 
 
 _runtimes: dict[str, ThreadRuntime | str] = {}
@@ -283,7 +283,7 @@ def _build_runtime(mode: str) -> ThreadRuntime:
   if mode == "serial":
     return ThreadRuntime("serial", None, 0)
   tc = get_toolchain()
-  define = ("/DPK_PAR=%d" if tc.kind == "msvc" else "-DPK_PAR=%d") % runtime_c.PAR_MODES[mode]
+  define = ("/DPARAKEET_PAR=%d" if tc.kind == "msvc" else "-DPARAKEET_PAR=%d") % runtime_c.PAR_MODES[mode]
   variants: list[tuple[str, ...]]
   if mode == "openmp":
     variants = _openmp_flags(tc)
@@ -304,10 +304,10 @@ def _build_runtime(mode: str) -> ThreadRuntime:
     try:
       path = compile_shared(runtime_c.RUNTIME, (define, *extra), tag=f"rt_{mode}")
       lib = load(path)
-      lib.pk_rt_probe.restype = ctypes.c_int32
-      if lib.pk_rt_probe() != 0:
+      lib.parakeet_rt_probe.restype = ctypes.c_int32
+      if lib.parakeet_rt_probe() != 0:
         raise CCompilerError(f"the {mode} threading runtime failed its self-test")
-      addr = ctypes.cast(lib.pk_rt_parallel_for, ctypes.c_void_p).value or 0
+      addr = ctypes.cast(lib.parakeet_rt_parallel_for, ctypes.c_void_p).value or 0
       return ThreadRuntime(mode, lib, addr)
     except CCompilerError as e:
       last = e

@@ -8,31 +8,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PK_EXPORT __attribute__((visibility("default")))
-#define PK_LT_SLOTS 48
-#define PK_LT_CANDIDATES 8
+#define PARAKEET_EXPORT __attribute__((visibility("default")))
+#define PARAKEET_LT_SLOTS 48
+#define PARAKEET_LT_CANDIDATES 8
 
 typedef struct {
   int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch, has_bias, _pad;
   int64_t sa, sb, sc;
-} pk_lt_shape;
+} parakeet_lt_shape;
 
 typedef struct {
-  pk_lt_shape shape;
+  parakeet_lt_shape shape;
   cublasLtMatmulDesc_t operation;
   cublasLtMatrixLayout_t a, b, c;
   cublasLtMatmulAlgo_t algorithm;
   int valid;
-} pk_lt_plan;
+} parakeet_lt_plan;
 
 typedef struct {
   cublasLtHandle_t handle;
   cublasLtMatmulPreference_t preference;
-  pk_lt_plan plans[PK_LT_SLOTS];
+  parakeet_lt_plan plans[PARAKEET_LT_SLOTS];
   unsigned used, next;
-} pk_lt_pool;
+} parakeet_lt_pool;
 
-static void clear_plan(pk_lt_plan *p) {
+static void clear_plan(parakeet_lt_plan *p) {
   if (p->operation) cublasLtMatmulDescDestroy(p->operation);
   if (p->a) cublasLtMatrixLayoutDestroy(p->a);
   if (p->b) cublasLtMatrixLayoutDestroy(p->b);
@@ -40,8 +40,8 @@ static void clear_plan(pk_lt_plan *p) {
   memset(p, 0, sizeof(*p));
 }
 
-PK_EXPORT void pk_lt_destroy(void *state) {
-  pk_lt_pool *pool = state;
+PARAKEET_EXPORT void parakeet_lt_destroy(void *state) {
+  parakeet_lt_pool *pool = state;
   if (!pool) return;
   for (unsigned i = 0; i < pool->used; ++i) clear_plan(&pool->plans[i]);
   if (pool->preference) cublasLtMatmulPreferenceDestroy(pool->preference);
@@ -49,8 +49,8 @@ PK_EXPORT void pk_lt_destroy(void *state) {
   free(pool);
 }
 
-PK_EXPORT void *pk_lt_create(size_t workspace_bytes) {
-  pk_lt_pool *pool = calloc(1, sizeof(*pool));
+PARAKEET_EXPORT void *parakeet_lt_create(size_t workspace_bytes) {
+  parakeet_lt_pool *pool = calloc(1, sizeof(*pool));
   if (!pool) return NULL;
   uint64_t limit = workspace_bytes;
   uint32_t alignment = 16;  /* validated at each dispatch, including subviews */
@@ -60,7 +60,7 @@ PK_EXPORT void *pk_lt_create(size_t workspace_bytes) {
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignment, sizeof(alignment)) ||
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment, sizeof(alignment)) ||
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment, sizeof(alignment))) {
-    pk_lt_destroy(pool);
+    parakeet_lt_destroy(pool);
     return NULL;
   }
   return pool;
@@ -68,7 +68,7 @@ PK_EXPORT void *pk_lt_create(size_t workspace_bytes) {
 
 /* Select once on the caller's stream using its real operand layouts.
    A private output keeps the trials independent of the caller's result. */
-static void choose_algorithm(pk_lt_pool *pool, pk_lt_plan *p, int count,
+static void choose_algorithm(parakeet_lt_pool *pool, parakeet_lt_plan *p, int count,
                              const cublasLtMatmulHeuristicResult_t *candidates,
                              cudaStream_t stream, void *workspace, size_t bytes,
                              const void *a, const void *b) {
@@ -120,18 +120,18 @@ static int set_batch(cublasLtMatrixLayout_t layout, int count, int64_t stride) {
          cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride));
 }
 
-static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stream,
+static parakeet_lt_plan *lookup(parakeet_lt_pool *pool, parakeet_lt_shape shape, cudaStream_t stream,
                           void *workspace, size_t bytes, const void *a, const void *b,
                           const void *bias) {
   for (unsigned i = 0; i < pool->used; ++i)
     if (!memcmp(&pool->plans[i].shape, &shape, sizeof(shape))) return &pool->plans[i];
-  unsigned slot = pool->used < PK_LT_SLOTS ? pool->used++ : pool->next++ % PK_LT_SLOTS;
-  pk_lt_plan *p = &pool->plans[slot];
+  unsigned slot = pool->used < PARAKEET_LT_SLOTS ? pool->used++ : pool->next++ % PARAKEET_LT_SLOTS;
+  parakeet_lt_plan *p = &pool->plans[slot];
   clear_plan(p);
   p->shape = shape;
   cublasOperation_t ta = shape.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
   cublasOperation_t tb = shape.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-  cublasLtMatmulHeuristicResult_t candidates[PK_LT_CANDIDATES];
+  cublasLtMatmulHeuristicResult_t candidates[PARAKEET_LT_CANDIDATES];
   int count = 0;
   /* storage: 1=float32(TF32), 2=float16, 3=bfloat16, 4=float32_exact */
   cudaDataType_t type = (shape.storage == 1 || shape.storage == 4) ? CUDA_R_32F : shape.storage == 2 ? CUDA_R_16F : CUDA_R_16BF;
@@ -153,7 +153,7 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
       set_batch(p->a, shape.batch, shape.sa) || set_batch(p->b, shape.batch, shape.sb) ||
       set_batch(p->c, shape.batch, shape.sc) ||
       cublasLtMatmulAlgoGetHeuristic(pool->handle, p->operation, p->a, p->b, p->c, p->c,
-                                    pool->preference, PK_LT_CANDIDATES, candidates, &count) ||
+                                    pool->preference, PARAKEET_LT_CANDIDATES, candidates, &count) ||
       count == 0 || candidates[0].state != CUBLAS_STATUS_SUCCESS) return p;
   p->algorithm = candidates[0].algo;
   choose_algorithm(pool, p, count, candidates, stream, workspace, bytes, a, b);
@@ -161,12 +161,12 @@ static pk_lt_plan *lookup(pk_lt_pool *pool, pk_lt_shape shape, cudaStream_t stre
   return p;
 }
 
-PK_EXPORT int pk_lt_gemm(void *state, void *stream, void *workspace, size_t bytes,
+PARAKEET_EXPORT int parakeet_lt_gemm(void *state, void *stream, void *workspace, size_t bytes,
                          int m, int n, int k, int ta, int tb, const void *a, int lda,
                          const void *b, int ldb, void *c, int ldc, int storage, int batch,
                          int64_t sa, int64_t sb, int64_t sc, const void *bias) {
-  pk_lt_pool *pool = state;
-  pk_lt_shape shape;
+  parakeet_lt_pool *pool = state;
+  parakeet_lt_shape shape;
   memset(&shape, 0, sizeof(shape));
   shape.m = m;
   shape.n = n;
@@ -182,7 +182,7 @@ PK_EXPORT int pk_lt_gemm(void *state, void *stream, void *workspace, size_t byte
   shape.sa = sa;
   shape.sb = sb;
   shape.sc = sc;
-  pk_lt_plan *p = lookup(pool, shape, (cudaStream_t)stream, workspace, bytes, a, b, bias);
+  parakeet_lt_plan *p = lookup(pool, shape, (cudaStream_t)stream, workspace, bytes, a, b, bias);
   if (!p->valid) return 0;
   if (bias != NULL &&
       cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)))

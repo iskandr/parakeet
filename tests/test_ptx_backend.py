@@ -704,7 +704,7 @@ def test_ptx_inline_math_and_bf16_bit_accuracy():
 
 def test_ptx_tidy_prunes_dead_registers_and_keeps_side_effects():
   entry = PtxEntry(
-    name="pk_test",
+    name="parakeet_test",
     params=[(".u64", "p_out")],
     reg_types={"%rd0": ".b64", "%f0": ".f32", "%f1": ".f32", "%f2": ".f32", "%f3": ".f32"},
     insts=[
@@ -800,7 +800,7 @@ def test_ptx_check_catches_invalid_ptx():
 .address_size 64
 .visible .entry k(.param .s64 p0)
 {
-  .shared .align 12 .b8 pk_smem[65536];
+  .shared .align 12 .b8 parakeet_smem[65536];
   ret;
 }
 """
@@ -839,7 +839,7 @@ def test_ptx_nanogpt_coverage_and_bundled_module(monkeypatch):
 
     bodies = []
     for idx, p in enumerate(unique_by_canon.values()):
-      body = emit_ptx_entry_body(p, entry_name=f"pk_ptx_{idx}")
+      body = emit_ptx_entry_body(p, entry_name=f"parakeet_ptx_{idx}")
       if body is not None:
         bodies.append(body)
 
@@ -855,13 +855,13 @@ def test_ptx_nanogpt_coverage_and_bundled_module(monkeypatch):
       unique_simt.setdefault(_canonicalize_cuda_kernel(p.source), p)
     simt_bodies = []
     for idx, p in enumerate(unique_simt.values()):
-      body = emit_ptx_entry_body(p, entry_name=f"pk_simt_{idx}")
+      body = emit_ptx_entry_body(p, entry_name=f"parakeet_simt_{idx}")
       if body is not None:
         simt_bodies.append(body)
     assert len(simt_bodies) >= 0.90 * len(unique_simt), (len(simt_bodies), len(unique_simt))
     bundled_simt = bundle_ptx_module(simt_bodies, arch="sm_80")
     verify_ptx(bundled_simt)
-    assert ".shared .align 16 .b8 pk_smem[" in bundled_simt
+    assert ".shared .align 16 .b8 parakeet_smem[" in bundled_simt
     assert "fma.rn.f32" in bundled_simt
   finally:
     CudaDevice._instance = None
@@ -944,11 +944,11 @@ def test_ptx_real_gpu_differential_parity_and_cu_module_load():
   # Verify native cuModuleLoadDataEx / cuModuleGetFunction / cuModuleUnload directly
   native = try_load_native_cuda_rt()
   if native is not None:
-    minimal_ptx = (".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry pk_noop() {\n  ret;\n}\n").encode(
-      "utf-8"
-    ) + b"\x00"
-    mod_h, funcs = native.load_ptx_module(minimal_ptx, ["pk_noop"])
-    assert mod_h and funcs["pk_noop"]
+    minimal_ptx = (
+      ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry parakeet_noop() {\n  ret;\n}\n"
+    ).encode("utf-8") + b"\x00"
+    mod_h, funcs = native.load_ptx_module(minimal_ptx, ["parakeet_noop"])
+    assert mod_h and funcs["parakeet_noop"]
     native.unload_module(mod_h)
 
 
@@ -1451,7 +1451,7 @@ def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
       assert ptx is not None, "expected direct PTX for SIMT SharedTilePlan"
       verify_ptx(ptx)
       _assert_ptx_param_abi(ptx, plan)
-      assert ".shared .align 16 .b8 pk_smem[" in ptx
+      assert ".shared .align 16 .b8 parakeet_smem[" in ptx
       assert "st.shared." in ptx
       assert "ld.shared." in ptx
       assert "bar.sync 0;" in ptx
@@ -1748,7 +1748,7 @@ def test_ptx_shared_tile_bfloat16_sm80_and_sm75():
     assert ptx is not None
     verify_ptx(ptx)
     _assert_ptx_param_abi(ptx, plan)
-    assert ".shared .align 16 .b8 pk_smem[" in ptx
+    assert ".shared .align 16 .b8 parakeet_smem[" in ptx
     assert "bar.sync 0;" in ptx
     assert "fma.rn.f32" in ptx
     assert "ld.global.u16" in ptx
@@ -1842,7 +1842,7 @@ def test_ptx_shared_tile_clean_fallbacks(monkeypatch):
 
 @_SKIP_NON_POSIX
 def test_warp_reduce_stage0_before_defines_k_dim(monkeypatch):
-  """Stage-0 prelude must emit before pk_K so loop-lifted k_dim vars are in scope (CUDA C++ & PTX)."""
+  """Stage-0 prelude must emit before parakeet_K so loop-lifted k_dim vars are in scope (CUDA C++ & PTX)."""
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   from benchmarks.scientific_suite import nbody_par
   from parakeet.backends.cuda import CudaDevice

@@ -3455,7 +3455,7 @@ def _register_optional_pandas() -> None:
     return
   from .lib.core import source as _source
 
-  for pd_name, pk_fn in (
+  for pd_name, parakeet_fn in (
     ("merge", merge),
     ("merge_asof", merge_asof),
     ("concat", concat),
@@ -3472,7 +3472,7 @@ def _register_optional_pandas() -> None:
   ):
     target = getattr(_pd, pd_name, None)
     if target is not None:
-      _source(target, name=f"pandas.{pd_name}")(pk_fn)
+      _source(target, name=f"pandas.{pd_name}")(parakeet_fn)
 
 
 register_expressions(DataFrame, Series, MaskedArray)

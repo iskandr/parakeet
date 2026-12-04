@@ -40,7 +40,7 @@ class CFamilyEmitter:
 
   def __init__(self) -> None:
     self.errors: list[ir.ErrorInfo] = []
-    self.fail_label = "pk_fail"
+    self.fail_label = "parakeet_fail"
 
   # ---- types & constants ---------------------------------------------------
 
@@ -50,16 +50,16 @@ class CFamilyEmitter:
   def unpack(self, value, t):
     if t.low_precision:
       name = "bf16" if t.name == "bfloat16" else "f16"
-      return f"pk_{name}_to_f32({value})"
+      return f"parakeet_{name}_to_f32({value})"
     return value
 
   def pack(self, value, t, source=None):
     if t.low_precision:
       if source is not None and source.name == "float64":
         params = "7, 127" if t.name == "bfloat16" else "10, 15"
-        return f"pk_f64_to_low({value}, {params})"
+        return f"parakeet_f64_to_low({value}, {params})"
       name = "bf16" if t.name == "bfloat16" else "f16"
-      return f"pk_f32_to_{name}({value})"
+      return f"parakeet_f32_to_{name}({value})"
     return value
 
   def const(self, c: ir.Const) -> str:
@@ -146,10 +146,10 @@ class CFamilyEmitter:
   def float_to_int(self, x: str, src: ScalarType, dst: ScalarType) -> str:
     ct = self.ctype(dst)
     if dst.name == "uint64":
-      return f"pk_f2u64((double){x})"
+      return f"parakeet_f2u64((double){x})"
     if dst.name == "int64":
-      return f"pk_f2i64((double){x})"
-    return f"(({ct})pk_f2i64((double){x}))"
+      return f"parakeet_f2i64((double){x})"
+    return f"(({ct})parakeet_f2i64((double){x}))"
 
   def prim(self, e: ir.Prim) -> str:
     op, t = e.op, e.type
@@ -171,15 +171,15 @@ class CFamilyEmitter:
     if op in ("isnan", "isinf", "isfinite", "signbit"):
       return self.predicate(op, args[0], at)
     if op in ("popcount", "clz", "ctz"):
-      return f"(({ct})pk_{op}_{at.name}({args[0]}))"
+      return f"(({ct})parakeet_{op}_{at.name}({args[0]}))"
     if op in ("rotl", "rotr"):
-      return f"pk_{op}_{t.name}({args[0]}, {args[1]})"
+      return f"parakeet_{op}_{t.name}({args[0]}, {args[1]})"
     if op == "bswap":
-      return f"pk_bswap_{t.name}({args[0]})"
+      return f"parakeet_bswap_{t.name}({args[0]})"
     if op == "bf16_to_f32":
-      return f"pk_bf16_to_f32({args[0]})"
+      return f"parakeet_bf16_to_f32({args[0]})"
     if op == "f32_to_bf16":
-      return f"pk_f32_to_bf16({args[0]})"
+      return f"parakeet_f32_to_bf16({args[0]})"
     if t.kind == "f":
       return self.float_prim(op, args, t)
     if t.kind == "b":
@@ -208,7 +208,7 @@ class CFamilyEmitter:
     if op == "abs":
       return f"{'fabsf' if n == 'float32' and self.float32_suffix else 'fabs'}({a[0]})"
     if op in ("min", "max", "floordiv", "mod"):
-      return f"pk_{op}_{n}({a[0]}, {a[1]})"
+      return f"parakeet_{op}_{n}({a[0]}, {a[1]})"
     if op == "fmod":
       return f"{'fmodf' if n == 'float32' and self.float32_suffix else 'fmod'}({a[0]}, {a[1]})"
     if op == "pow":
@@ -243,7 +243,7 @@ class CFamilyEmitter:
       return f"(({ct})(~{a[0]}))"
     if op in ("floordiv", "mod", "fmod", "pow", "lshift", "rshift"):
       fn = {"fmod": "cmod", "pow": "ipow", "lshift": "shl", "rshift": "shr"}.get(op, op)
-      return f"pk_{fn}_{n}({a[0]}, {a[1]})"
+      return f"parakeet_{fn}_{n}({a[0]}, {a[1]})"
     raise InternalError(f"unknown integer primitive {op}")
 
   def rtcall(self, e: ir.RtCall) -> str:

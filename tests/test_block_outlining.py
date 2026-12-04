@@ -188,7 +188,7 @@ def test_lazy_specialization_operators_and_wide_pk_entry_pragma():
   assert spec.elaborated.operators is ops_text
   assert spec.elaborated._operators_thunk is None
 
-  # Wide outlined forward NanoGPT has no direct CPU inner loops in pk_entry
+  # Wide outlined forward NanoGPT has no direct CPU inner loops in parakeet_entry
   rng = np.random.default_rng(13)
   tokens = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
   targets = rng.integers(0, 32, size=(2, 8), dtype=np.int64)
@@ -198,9 +198,11 @@ def test_lazy_specialization_operators_and_wide_pk_entry_pragma():
   assert len(spec6.function.subfunctions) >= 1
   assert len(spec6.function.params) > 48
   assert "#pragma clang optimize off" in spec6.source
-  # Ensure pragma wraps only pk_entry (after all pk_sub_* definitions)
-  assert spec6.source.index("pk_sub_0(") < spec6.source.index("#pragma clang optimize off")
-  assert spec6.source.index("#pragma clang optimize off") < spec6.source.index("PK_EXPORT int32_t pk_entry(")
+  # Ensure pragma wraps only parakeet_entry (after all parakeet_sub_* definitions)
+  assert spec6.source.index("parakeet_sub_0(") < spec6.source.index("#pragma clang optimize off")
+  assert spec6.source.index("#pragma clang optimize off") < spec6.source.index(
+    "PARAKEET_EXPORT int32_t parakeet_entry("
+  )
 
 
 def test_outlining_rejects_non_ssa_outer_var_reassignment():
@@ -236,7 +238,7 @@ def test_outlining_rejects_non_ssa_outer_var_reassignment():
 
 def test_outlining_reparents_all_nested_scopes_and_releases_escaping_on_error():
   """Outlining must recursively re-parent nested scopes (If, ForRange, IndexExpand, IndexReduce.home),
-  and HostEmitter must release locally allocated escaping BufType results on pk_fail_sub_*."""
+  and HostEmitter must release locally allocated escaping BufType results on parakeet_fail_sub_*."""
   from parakeet.backends.c import HostEmitter
   from parakeet.ndtypes import Bool, BufType, Float32, Int64
   from parakeet.syntax import ir, ops
@@ -382,7 +384,7 @@ def test_outlining_reparents_all_nested_scopes_and_releases_escaping_on_error():
           cur = cur.parent
   assert checked_scopes >= 5
 
-  # Verify HostEmitter releases locally allocated escaping BufType results on pk_fail_sub_0 error path
+  # Verify HostEmitter releases locally allocated escaping BufType results on parakeet_fail_sub_0 error path
   sub_escaping_bufs = [r for r in sub.results if isinstance(r, ir.Var) and isinstance(r.type, BufType)]
   assert len(sub_escaping_bufs) >= 1
   # Build a minimal lowered-IR subfunction for HostEmitter to emit C for
@@ -419,10 +421,10 @@ def test_outlining_reparents_all_nested_scopes_and_releases_escaping_on_error():
     subfunctions=[lo_sub],
   )
   c_src = HostEmitter(lo_fn).module()
-  fail_block = c_src.split("pk_fail_sub_0:")[1].split("}")[0]
-  assert f"pk_release(&{r_esc.name});" in fail_block, fail_block
-  assert f"pk_release(&{r_loc.name});" in fail_block, fail_block
-  assert f"pk_release(&{p_in.name});" not in fail_block, fail_block
+  fail_block = c_src.split("parakeet_fail_sub_0:")[1].split("}")[0]
+  assert f"parakeet_release(&{r_esc.name});" in fail_block, fail_block
+  assert f"parakeet_release(&{r_loc.name});" in fail_block, fail_block
+  assert f"parakeet_release(&{p_in.name});" not in fail_block, fail_block
 
 
 def test_index_tile_cloning_and_outlining_canonical_key():

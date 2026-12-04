@@ -14,7 +14,7 @@ from parakeet.backends.cuda import _CudaBinaryCache
 
 def test_cuda_binary_cache_roundtrip_and_isolation(tmp_path):
   c1 = _CudaBinaryCache("sm_89", "nvrtc_13_0", cache_root=tmp_path)
-  k1 = c1.key_for('extern "C" __global__ void pk_kernel() {}')
+  k1 = c1.key_for('extern "C" __global__ void parakeet_kernel() {}')
   assert c1.get(k1) is None
   assert c1.misses == 1 and c1.hits == 0
 
@@ -25,16 +25,16 @@ def test_cuda_binary_cache_roundtrip_and_isolation(tmp_path):
 
   # Second instance (simulating a new process) hits the same on-disk CUBIN immediately
   c2 = _CudaBinaryCache("sm_89", "nvrtc_13_0", cache_root=tmp_path)
-  assert c2.get(c2.key_for('extern "C" __global__ void pk_kernel() {}')) == payload
+  assert c2.get(c2.key_for('extern "C" __global__ void parakeet_kernel() {}')) == payload
   assert c2.hits == 1 and c2.misses == 0
 
   # Different SM arch or NVRTC version produces a distinct cache key
   c_arch = _CudaBinaryCache("sm_80", "nvrtc_13_0", cache_root=tmp_path)
-  assert c_arch.key_for('extern "C" __global__ void pk_kernel() {}') != k1
-  assert c_arch.get(c_arch.key_for('extern "C" __global__ void pk_kernel() {}')) is None
+  assert c_arch.key_for('extern "C" __global__ void parakeet_kernel() {}') != k1
+  assert c_arch.get(c_arch.key_for('extern "C" __global__ void parakeet_kernel() {}')) is None
 
   c_ver = _CudaBinaryCache("sm_89", "nvrtc_12_6", cache_root=tmp_path)
-  assert c_ver.key_for('extern "C" __global__ void pk_kernel() {}') != k1
+  assert c_ver.key_for('extern "C" __global__ void parakeet_kernel() {}') != k1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++")
@@ -91,7 +91,7 @@ def test_inline_ptx_mma_all_orientations_and_register_epilogue(monkeypatch):
         np.testing.assert_allclose(got, ref, rtol=1e-3, atol=2e-3)
         ksrc = "\n".join(fn.specialize(*args).kernels)
         assert "#include <mma.h>" not in ksrc
-        assert "pk_mma_m16n8k8_tf32(" in ksrc
+        assert "parakeet_mma_m16n8k8_tf32(" in ksrc
         assert "store_matrix_sync" not in ksrc
 
     # Batched 3D GEMM

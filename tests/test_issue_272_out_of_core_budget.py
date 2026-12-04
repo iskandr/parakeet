@@ -11,7 +11,7 @@ Covers:
 4. Negative soundness tests: ``np.mean(X, axis=0)``, ``grad(mean(MLP))``, batch-normalized /
    batch-coupled operations, and nonlinear post-reduction ``grad(sum(X @ W) ** 2)`` MUST decline
    cleanly (never silently return wrong ``num_chunks * result``).
-5. Native CUDA runtime allocator counters (``pk_arena_bytes``, ``pk_freelist_bytes``, etc.),
+5. Native CUDA runtime allocator counters (``parakeet_arena_bytes``, ``parakeet_freelist_bytes``, etc.),
    ``release_cached_arenas()``, CUDA Graph invalidation & re-capture, and automatic OOM retry.
 6. Local deterministic execution of the full 8-case ``tools/modal_oom_stress.py`` validation suite.
 """
@@ -498,9 +498,9 @@ def test_vram_peak_monitor_enforces_physical_cap_and_telemetry():
 
   def _alloc_stats():
     return {
-      "pk_arena_bytes": 256 * 1024**2,
-      "pk_freelist_bytes": 64 * 1024**2,
-      "pk_splitk_ws_bytes": 0,
+      "parakeet_arena_bytes": 256 * 1024**2,
+      "parakeet_freelist_bytes": 64 * 1024**2,
+      "parakeet_splitk_ws_bytes": 0,
       "cupy_used_bytes": 128 * 1024**2,
       "cupy_total_bytes": 512 * 1024**2,
     }
@@ -509,7 +509,7 @@ def test_vram_peak_monitor_enforces_physical_cap_and_telemetry():
     time.sleep(0.02)
   assert mon_over.sample_count >= 2
   assert mon_over.peak_delta_bytes == 4 * 1024**3
-  assert mon_over.allocator_peak["pk_arena_bytes"] == 256 * 1024**2
+  assert mon_over.allocator_peak["parakeet_arena_bytes"] == 256 * 1024**2
   assert mon_over.allocator_peak["cupy_total_bytes"] == 512 * 1024**2
   with pytest.raises(AssertionError, match="exceeds cap"):
     _verify_physical_vram_cap("over_case", mon_over, budget_bytes=3 * 1024**3, permitted_overhead_bytes=512 * 1024**2)
@@ -721,7 +721,7 @@ def test_vram_budget_rejects_mean_and_batch_coupled_ops_with_unequal_chunks():
 def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture():
   """Verify allocator-level counters, idle arena/freelist eviction, CUDA Graph invalidation
   & clean re-capture after eviction, and automatic OOM retry on cuMemAlloc failure."""
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -913,7 +913,7 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   def mock_fb(k, *_a):
     raise AssertionError(f"unexpected python fallback kernel={k}")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -922,7 +922,7 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -934,7 +934,7 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
     ctypes.cast(mock_g_set_m, ctypes.c_void_p),
   )
 
-  descs = (PkCuKDesc * 2)()
+  descs = (ParakeetCuKDesc * 2)()
   for i in range(2):
     descs[i].cu_fn = 0x5000 + i * 0x10
     descs[i].is_map = 1
@@ -951,12 +951,12 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   host_extra = (ctypes.c_uint8 * 16384)()
 
   def run_step(call_key: int, extra_size: int = 0):
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0xDEAD, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(call_key, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_in), 0x20000000, 4096, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_out), 0x30000000, 4096, 1, 0)
+    lib.parakeet_cu_begin_call_ex(call_key, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_in), 0x20000000, 4096, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_out), 0x30000000, 4096, 1, 0)
     b_in = Buf(ctypes.addressof(host_in), 4096, 1, 0)
     b_out = Buf(ctypes.addressof(host_out), 4096, 1, 0)
     b_dev = Buf(SYNTH_BASE | (0 << 24) | 1, 65536, 1, 16 | 32 | 2)
@@ -975,9 +975,9 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
     out_d, out_i = (ctypes.c_int32 * 2)(), (ctypes.c_int32 * 2)()
     out_s = (ctypes.c_int64 * 7)()
     out_en, out_ek = ctypes.c_int32(0), (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_d, out_i, 2, out_s, ctypes.byref(out_en), out_ek)
+    lib.parakeet_cu_end_call(out_d, out_i, 2, out_s, ctypes.byref(out_en), out_ek)
     p1 = (ctypes.c_int64 * 4)()
-    lib.pk_cu_get_phase1_stats(p1)
+    lib.parakeet_cu_get_phase1_stats(p1)
     return tuple(p1), tuple(out_s)
 
   # Steps 1-3: warm up arena + CUDA Graph capture + replay
@@ -985,8 +985,8 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   p1_1, st_1 = run_step(key_a)
   assert st_1[4] == 0
   ps_after_1 = rt.pool_stats()
-  assert ps_after_1["pk_arena_bytes"] >= 65536
-  assert ps_after_1["pk_freelist_bytes"] >= 65536  # Step 1 dev-only alloc returned to freelist
+  assert ps_after_1["parakeet_arena_bytes"] >= 65536
+  assert ps_after_1["parakeet_freelist_bytes"] >= 65536  # Step 1 dev-only alloc returned to freelist
 
   p1_2, st_2 = run_step(key_a)
   assert st_2[4] == 0 and p1_2[0] == 1 and p1_2[1] == 1  # arena hit + graph recorded & launched
@@ -997,10 +997,10 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   freed = rt.release_cached_arenas()
   assert freed >= 131072
   ps_evicted = rt.pool_stats()
-  assert ps_evicted["pk_arena_bytes"] == 0
-  assert ps_evicted["pk_freelist_bytes"] == 0
-  assert ps_evicted["pk_eviction_count"] == 1
-  assert ps_evicted["pk_evicted_bytes_total"] == freed
+  assert ps_evicted["parakeet_arena_bytes"] == 0
+  assert ps_evicted["parakeet_freelist_bytes"] == 0
+  assert ps_evicted["parakeet_eviction_count"] == 1
+  assert ps_evicted["parakeet_evicted_bytes_total"] == freed
   assert stats["g_destroy"] >= 1 and stats["g_exec_destroy"] >= 1
   assert len(live_dptrs) == 0
 
@@ -1013,18 +1013,18 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   assert p1_r3[0] == 1 and p1_r3[1] == 1
 
   # Simulate CUDA_ERROR_OUT_OF_MEMORY on a brand-new bucket size while arena+freelist are idle:
-  # pk_pool_alloc MUST automatically evict idle cached blocks and retry cleanly!
+  # parakeet_pool_alloc MUST automatically evict idle cached blocks and retry cleanly!
   fail_next_alloc[0] = True
   _, st_oom = run_step(0x27200002, extra_size=16384)
   assert st_oom[4] == 0, f"OOM retry should have succeeded without fallback, got {st_oom}"
   assert stats["alloc_fails"] == 1
-  assert rt.pool_stats()["pk_eviction_count"] >= 2
+  assert rt.pool_stats()["parakeet_eviction_count"] >= 2
 
   # Clean up mock pool allocations
   rt.release_cached_arenas()
   assert len(live_dptrs) == 0
 
-  # Verify budget-mode exact allocation (pk_cu_set_exact_alloc(1)): allocates exact byte size
+  # Verify budget-mode exact allocation (parakeet_cu_set_exact_alloc(1)): allocates exact byte size
   # (zero power-of-2 bucket rounding) and frees immediately at end_call with zero freelist retention!
   alloc_sizes: list[int] = []
   orig_alloc = mock_alloc
@@ -1034,7 +1034,7 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
     alloc_sizes.append(int(nbytes))
     return orig_alloc(out_p, nbytes)
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc_track, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -1043,11 +1043,11 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_begin_call(
+  lib.parakeet_cu_begin_call(
     0xDEAD, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
   )
-  lib.pk_cu_begin_call_ex(0x27200003, 0, 0)
-  lib.pk_cu_set_exact_alloc(1)
+  lib.parakeet_cu_begin_call_ex(0x27200003, 0, 0)
+  lib.parakeet_cu_set_exact_alloc(1)
   b_in_ex = Buf(ctypes.addressof(host_in), 4096, 1, 0)
   b_odd = Buf(ctypes.addressof(host_extra), 5000, 1, 2)  # non-bucket size (bucket would round to 6144!)
   c_ex = Ctx(ctypes.addressof(b_in_ex), ctypes.addressof(b_odd))
@@ -1055,12 +1055,12 @@ def test_native_cuda_rt_allocator_stats_eviction_oom_retry_and_graph_recapture()
   out_d, out_i = (ctypes.c_int32 * 2)(), (ctypes.c_int32 * 2)()
   out_s = (ctypes.c_int64 * 7)()
   out_en, out_ek = ctypes.c_int32(0), (ctypes.c_int32 * 16)()
-  lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+  lib.parakeet_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
   assert out_s[4] == 0
   assert 5000 in alloc_sizes, f"expected exact 5000-byte alloc, got {alloc_sizes}"
   assert len(live_dptrs) == 0, "exact_alloc buffers must be freed immediately at end_call"
-  assert rt.pool_stats()["pk_freelist_bytes"] == 0
-  assert rt.pool_stats()["pk_arena_bytes"] == 0
+  assert rt.pool_stats()["parakeet_freelist_bytes"] == 0
+  assert rt.pool_stats()["parakeet_arena_bytes"] == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++ toolchain")
@@ -1081,7 +1081,7 @@ got1 = np.asarray(add_one(x))
 np.testing.assert_allclose(got1, x + 1.0)
 
 stats = cuda_allocator_stats()
-assert isinstance(stats, dict) and "pk_arena_bytes" in stats and "cupy_total_bytes" in stats
+assert isinstance(stats, dict) and "parakeet_arena_bytes" in stats and "cupy_total_bytes" in stats
 assert release_cached_cuda_arenas() >= 0
 
 with par.options(vram_budget_bytes=8192):

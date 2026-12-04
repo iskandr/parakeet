@@ -1114,7 +1114,7 @@ def test_atomic_scatter_ops_cuda_sim_and_ptx(monkeypatch):
     from parakeet.backends.ptx import PtxEntry, bundle_ptx_module, format_ptx_entry, ptx_tidy
 
     ptx_txt = bundle_ptx_module(
-      [format_ptx_entry(ptx_tidy(PtxEntry("pk_mcas", params, em_ptx.reg_types, em_ptx.insts)))]
+      [format_ptx_entry(ptx_tidy(PtxEntry("parakeet_mcas", params, em_ptx.reg_types, em_ptx.insts)))]
     )
     assert "atom.global.cas.b32" in ptx_txt
     verify_ptx(ptx_txt)
@@ -1146,7 +1146,7 @@ def test_nanogpt_direct_ptx_coverage_preserved(monkeypatch):
     for p in plans:
       unique.setdefault(_canonicalize_cuda_kernel(p.source), p)
     ptx_count = sum(
-      1 for idx, p in enumerate(unique.values()) if emit_ptx_entry_body(p, entry_name=f"pk_n_{idx}") is not None
+      1 for idx, p in enumerate(unique.values()) if emit_ptx_entry_body(p, entry_name=f"parakeet_n_{idx}") is not None
     )
     coverage = ptx_count / len(unique)
     assert coverage >= 0.932, f"nanoGPT Direct PTX coverage regressed: {ptx_count}/{len(unique)} = {coverage:.3%}"
@@ -1244,8 +1244,8 @@ def test_mixed_seeded_and_unseeded_warp_and_column_reduce(monkeypatch):
       assert metal_kp is not None
       import re
 
-      assert re.search(r"float pk_acc_0_0_0_\d+ = (?:1(?:\.0f?)?|\(float\)1);", metal_kp.source), metal_kp.source
-      assert not re.search(r"float pk_acc_0_0_0_\d+ = \(float\)0;", metal_kp.source)
+      assert re.search(r"float parakeet_acc_0_0_0_\d+ = (?:1(?:\.0f?)?|\(float\)1);", metal_kp.source), metal_kp.source
+      assert not re.search(r"float parakeet_acc_0_0_0_\d+ = \(float\)0;", metal_kp.source)
 
     # 3. Also test mixed (mul, Welford) in column_reduce (CUDA C++ simulator + Direct PTX)
     B, T, C = 3, 7, 8  # B*T = 21 (< 64 lanes/col -> tests empty column lanes too!)

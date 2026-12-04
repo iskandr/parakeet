@@ -1,6 +1,6 @@
 """Tests for CUDA Phase 1 runtime optimizations (v1.21.0):
 - Multi-tile WMMA variant selection & lock-free Split-K reduction
-- Device-only stack-header temporaries (PK_DEV_ONLY | PK_STACK_HDR) & GPU scratch arena
+- Device-only stack-header temporaries (PARAKEET_DEV_ONLY | PARAKEET_STACK_HDR) & GPU scratch arena
 - Segment-based CUDA Graph recording, replay, and incremental parameter updates
 - Dynamic-axis parallel unbroadcast eliminating mid-step CPU syncs
 """
@@ -19,7 +19,7 @@ import pytest
 @pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_native_cuda_rt_arena_and_segmented_graphs():
   """Verify learned GPU scratch arena packing and 2-segment CUDA Graph replay across -3 host syncs."""
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -237,7 +237,7 @@ def test_native_cuda_rt_arena_and_segmented_graphs():
   def mock_fb(k, ctx, total, nchunks):
     raise AssertionError(f"unexpected python fallback for kernel={k}")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -246,7 +246,7 @@ def test_native_cuda_rt_arena_and_segmented_graphs():
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -260,7 +260,7 @@ def test_native_cuda_rt_arena_and_segmented_graphs():
 
   # 4 kernels: k0(in->t0), k1(t0->loss_host), [-3 sync loss_host], k2(t1->t1_zeroed), k3(t1->out)
   # Notice t0 (slot 0) is forgotten before t1 (slot 1) is used => interval coloring aliases both at offset 0!
-  descs = (PkCuKDesc * 4)()
+  descs = (ParakeetCuKDesc * 4)()
   for idx in range(4):
     d = descs[idx]
     d.cu_fn = 0x5000 + idx * 0x10
@@ -288,18 +288,20 @@ def test_native_cuda_rt_arena_and_segmented_graphs():
     stats["g_set_mparams"].clear()
     allocs_before = len(stats["allocs"])
 
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0xCAFE, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 4, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0xABCD123456789001, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_in), in_dptr, 4096, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_out), out_dptr, 4096, 1, 0)
+    lib.parakeet_cu_begin_call_ex(0xABCD123456789001, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_in), in_dptr, 4096, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_out), out_dptr, 4096, 1, 0)
 
     b_in = Buf(ctypes.addressof(host_in), 4096, 1, 0)
     b_out = Buf(ctypes.addressof(host_out), 4096, 1, 0)
     b_loss = Buf(ctypes.addressof(host_loss), 64, 1, 2)  # regular untouched temp
-    b_t0 = Buf(SYNTH_BASE | (0 << 24) | step_val, 8192, 1, 16 | 32 | 2)  # PK_DEV_ONLY | PK_STACK_HDR | UNTOUCHED
-    b_t1 = Buf(SYNTH_BASE | (1 << 24) | step_val, 8192, 1, 16 | 32 | 4)  # PK_DEV_ONLY | PK_STACK_HDR | ZERO
+    b_t0 = Buf(
+      SYNTH_BASE | (0 << 24) | step_val, 8192, 1, 16 | 32 | 2
+    )  # PARAKEET_DEV_ONLY | PARAKEET_STACK_HDR | UNTOUCHED
+    b_t1 = Buf(SYNTH_BASE | (1 << 24) | step_val, 8192, 1, 16 | 32 | 4)  # PARAKEET_DEV_ONLY | PARAKEET_STACK_HDR | ZERO
 
     c0 = Ctx(step_val, ctypes.addressof(b_in), ctypes.addressof(b_t0))
     assert dispatch(0, ctypes.addressof(c0), 1024, 4) == 0
@@ -325,9 +327,9 @@ def test_native_cuda_rt_arena_and_segmented_graphs():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
     p1 = (ctypes.c_int64 * 4)()
-    lib.pk_cu_get_phase1_stats(p1)
+    lib.parakeet_cu_get_phase1_stats(p1)
     return tuple(p1), len(stats["allocs"]) - allocs_before, tuple(out_stats)
 
   # Step 1: records arena plan (slots 0 & 1 have disjoint lifetimes -> packed at same offset 0!), runs eagerly
@@ -372,7 +374,7 @@ def test_native_cuda_rt_arena_and_segmented_graphs():
 @pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
   """Verify runtime multi-tile WMMA variant selection and lock-free Split-K + reduction dispatch."""
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -468,7 +470,7 @@ def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
   def mock_fb(k, ctx, total, nchunks):
     raise AssertionError(f"unexpected fallback kernel={k}")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -478,7 +480,7 @@ def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
 
-  descs = (PkCuKDesc * 1)()
+  descs = (ParakeetCuKDesc * 1)()
   d = descs[0]
   d.cu_fn = 0x7000
   d.is_map = 1
@@ -526,10 +528,10 @@ def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
   def invoke(M: int, N: int, K: int):
     launches.clear()
     memsets.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0xBEEF, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x9999 + M * 7 + N * 13 + K * 17, 0, REDUCE_FN)
+    lib.parakeet_cu_begin_call_ex(0x9999 + M * 7 + N * 13 + K * 17, 0, REDUCE_FN)
     ba = Buf(0xD000000000000001, M * K * 4, 1, 16 | 32 | 2)
     bb = Buf(0xD000000001000002, K * N * 4, 1, 16 | 32 | 2)
     bc = Buf(0xD000000002000003, M * N * 4, 1, 16 | 32 | 2)
@@ -540,9 +542,9 @@ def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 0, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 0, out_stats, ctypes.byref(out_err_n), out_err_k)
     p1 = (ctypes.c_int64 * 4)()
-    lib.pk_cu_get_phase1_stats(p1)
+    lib.parakeet_cu_get_phase1_stats(p1)
     return list(launches), list(memsets), tuple(p1)
 
   # 1. Tall-skinny N=64: must NOT pick 128x128 (0x7000) which wastes half the N tile!
@@ -551,7 +553,7 @@ def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
   assert ls1[0][1] != 0x7000  # chose an N=64 variant (128x64, 64x64x32, or 32x64x32)
   assert len(ms1) == 0
 
-  # 2. Weight-grad shape (512 x 512, K=8192): triggers lock-free Split-K + pk_splitk_reduce_f32 with ZERO memset!
+  # 2. Weight-grad shape (512 x 512, K=8192): triggers lock-free Split-K + parakeet_splitk_reduce_f32 with ZERO memset!
   ls2, ms2, p1_2 = invoke(512, 512, 8192)
   assert len(ls2) == 2
   assert ls2[0][0] == "gemm"
@@ -564,7 +566,7 @@ def test_native_cuda_rt_multi_tile_and_lockfree_splitk():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++ toolchain")
 def test_cuda_sim_lockfree_splitk_and_dev_only_parity(tmp_path):
-  """End-to-end CUDA simulator test: lock-free Split-K WMMA parity + PK_DEV_ONLY graph_safe MLP step."""
+  """End-to-end CUDA simulator test: lock-free Split-K WMMA parity + PARAKEET_DEV_ONLY graph_safe MLP step."""
   code = """
 import numpy as np
 import parakeet as par
@@ -587,7 +589,7 @@ expected = a @ b
 assert dev.splitk_lockfree_launches > before_lf, f"expected lock-free split-K launch, got {dev.splitk_lockfree_launches - before_lf}"
 np.testing.assert_allclose(got, expected, rtol=1e-2, atol=5e-2)
 
-# Verify PK_DEV_ONLY + graph_safe on a 2-layer MLP value_and_grad + update step
+# Verify PARAKEET_DEV_ONLY + graph_safe on a 2-layer MLP value_and_grad + update step
 def loss_fn(params, x, y):
   w1, b1, w2, b2 = params
   h = np.maximum(x @ w1 + b1, np.float32(0.0))
@@ -619,7 +621,7 @@ res_gpu = train_step(w1, b1, w2, b2, x, y, lr)
 res_cpu = train_step_cpu(w1, b1, w2, b2, x, y, lr)
 spec = train_step.specializations[0]
 assert spec.module.graph_safe is True, "expected straight-line MLP train_step to be graph_safe"
-assert spec.module.n_dev_slots > 0, f"expected PK_DEV_ONLY temporaries, got {spec.module.n_dev_slots}"
+assert spec.module.n_dev_slots > 0, f"expected PARAKEET_DEV_ONLY temporaries, got {spec.module.n_dev_slots}"
 for g, c in zip(res_gpu, res_cpu):
   np.testing.assert_allclose(np.asarray(g), np.asarray(c), rtol=1e-2, atol=1e-2)
 print("OK")
@@ -643,7 +645,7 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
   - A subsequent write to Y1 (WAR) depends on the join kernel.
   - An SM-saturated kernel (grid_x >= sm_count * 8) serializes against the full frontier.
   """
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -825,7 +827,7 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
   def mock_fb(*_a):
     raise AssertionError("unexpected Python fallback in DAG test")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -834,7 +836,7 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -852,7 +854,7 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
   # 2: join C reads Y1, Y2 -> writes Z (depends on BOTH 0 and 1!)
   # 3: overwrite Y1 (WAR on join C!)
   # 4: saturated kernel reads Z -> writes W (grid_x >= sm_count * 4 -> barrier!)
-  descs = (PkCuKDesc * 5)()
+  descs = (ParakeetCuKDesc * 5)()
   for idx in range(5):
     d = descs[idx]
     d.cu_fn = 0x8000 + idx * 0x10
@@ -882,15 +884,15 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
 
   def run_once():
     dag_nodes.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0xBEEF, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 5, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0xDA60000000000215, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_x), 0x10000000, 4096, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_y1), 0x20000000, 4096, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_y2), 0x30000000, 4096, 2, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_z), 0x40000000, 4096, 3, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_w), 0x50000000, 4096, 4, 0)
+    lib.parakeet_cu_begin_call_ex(0xDA60000000000215, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_x), 0x10000000, 4096, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_y1), 0x20000000, 4096, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_y2), 0x30000000, 4096, 2, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_z), 0x40000000, 4096, 3, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_w), 0x50000000, 4096, 4, 0)
 
     bx = Buf(ctypes.addressof(host_x), 4096, 1, 0)
     by1 = Buf(ctypes.addressof(host_y1), 4096, 1, 0)
@@ -916,8 +918,8 @@ def test_cuda_graph_dag_concurrent_fork_join_and_saturation():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 5, out_stats, ctypes.byref(out_err_n), out_err_k)
-    return int(lib.pk_cu_dag_parallel_nodes())
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 5, out_stats, ctypes.byref(out_err_n), out_err_k)
+    return int(lib.parakeet_cu_dag_parallel_nodes())
 
   # Step 1: warms arena; Step 2: records DAG graph; Step 3: replays DAG graph!
   run_once()
@@ -942,7 +944,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
   2. Capturing two independent branches on disjoint buffers then replaying with aliased
      buffers invalidates the stale concurrent graph and falls back to ordered eager launches.
   """
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -1131,7 +1133,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
   def mock_fb(*_a):
     raise AssertionError("unexpected Python fallback in wide-join / aliased-replay test")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -1140,7 +1142,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -1154,7 +1156,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
 
   # --- Part 1: 65-way join ---
   # desc 0: writer reading X -> writing Y_i; desc 1: 65-way join reading Y_0..Y_64 -> writing Z
-  descs = (PkCuKDesc * 2)()
+  descs = (ParakeetCuKDesc * 2)()
   descs[0].cu_fn = 0x9000
   descs[0].is_map = 1
   descs[0].block_threads = 256
@@ -1178,14 +1180,14 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
 
   def run_65_way():
     dag_nodes.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x6565, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x6500000000000065, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_x), 0x10000000, 256, 0, 0)
+    lib.parakeet_cu_begin_call_ex(0x6500000000000065, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_x), 0x10000000, 256, 0, 0)
     for i, hy in enumerate(host_ys):
-      lib.pk_cu_add_pinned(ctypes.addressof(hy), 0x20000000 + i * 0x10000, 256, i + 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_z), 0x30000000, 256, 66, 0)
+      lib.parakeet_cu_add_pinned(ctypes.addressof(hy), 0x20000000 + i * 0x10000, 256, i + 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_z), 0x30000000, 256, 66, 0)
 
     bx = Buf(ctypes.addressof(host_x), 256, 1, 0)
     bys = [Buf(ctypes.addressof(hy), 256, 1, 0) for hy in host_ys]
@@ -1202,7 +1204,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 67, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 67, out_stats, ctypes.byref(out_err_n), out_err_k)
 
   run_65_way()  # Step 1: arena warm
   run_65_way()  # Step 2: graph capture
@@ -1221,13 +1223,13 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
     dag_nodes.clear()
     eager_launches.clear()
     graph_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0xA11A, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0xA11A000000000002, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_a), 0x40000000, 256, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_b1), b1_dptr, 256, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_b2), b2_dptr, 256, 2, 0)
+    lib.parakeet_cu_begin_call_ex(0xA11A000000000002, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_a), 0x40000000, 256, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_b1), b1_dptr, 256, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_b2), b2_dptr, 256, 2, 0)
 
     ba = Buf(ctypes.addressof(host_a), 256, 1, 0)
     bb1 = Buf(ctypes.addressof(host_b1), 256, 1, 0)
@@ -1243,7 +1245,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 3, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 3, out_stats, ctypes.byref(out_err_n), out_err_k)
 
   run_two_branch(0x50000000, 0x60000000)  # Step 1: warm
   run_two_branch(0x50000000, 0x60000000)  # Step 2: capture concurrent DAG (0 deps each)
@@ -1264,7 +1266,7 @@ def test_cuda_graph_dag_65_way_join_and_aliased_replay_invalidation():
 def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
   """Verify >512-node CUDA Graph replay does not falsely set has_dag_parallel or abort,
   and verify the runtime arena live-overlap guard falls back to pool allocation instead of aliasing."""
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -1441,7 +1443,7 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
   def mock_fb(*_a):
     raise AssertionError("unexpected Python fallback")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -1450,7 +1452,7 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -1462,7 +1464,7 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
     ctypes.cast(mock_g_set_m, ctypes.c_void_p),
   )
 
-  descs = (PkCuKDesc * 1)()
+  descs = (ParakeetCuKDesc * 1)()
   descs[0].cu_fn = 0x7700
   descs[0].is_map = 1
   descs[0].block_threads = 256
@@ -1481,19 +1483,19 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
     eager_launches.clear()
     graph_launches.clear()
     key = 0x5200000000000002 if parallel_prefix else 0x5200000000000001
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x520, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(key, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_a), dptr_a, 256, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_b), dptr_b, 256, 1, 0)
+    lib.parakeet_cu_begin_call_ex(key, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_a), dptr_a, 256, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_b), dptr_b, 256, 1, 0)
     ba = Buf(ctypes.addressof(host_a), 256, 1, 0)
     bb = Buf(ctypes.addressof(host_b), 256, 1, 0)
 
     if parallel_prefix:
       # Two independent writes to distinct pinned buffers so has_dag_parallel == 1
       host_c = (ctypes.c_uint8 * 256)()
-      lib.pk_cu_add_pinned(ctypes.addressof(host_c), dptr_b + 0x10000, 256, 2, 0)
+      lib.parakeet_cu_add_pinned(ctypes.addressof(host_c), dptr_b + 0x10000, 256, 2, 0)
       bc = Buf(ctypes.addressof(host_c), 256, 1, 0)
       c0 = Ctx2(ctypes.addressof(ba), ctypes.addressof(bb))
       c1 = Ctx2(ctypes.addressof(ba), ctypes.addressof(bc))
@@ -1514,7 +1516,7 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, n_pin, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, n_pin, out_stats, ctypes.byref(out_err_n), out_err_k)
     return list(out_stats)
 
   # Pure 520 sequential kernels:
@@ -1533,25 +1535,25 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
   run_520_seq(0x52000000, 0x53000000, parallel_prefix=True)  # Step 3: replay succeeds!
   assert len(graph_launches) == 1 and len(eager_launches) == 0
 
-  # --- Part 2: Runtime live-overlap guard on arena-packed PK_DEV_ONLY slots ---
-  PK_SYNTH_BASE = 0xD000000000000000
-  PK_DEV_ONLY = 16
+  # --- Part 2: Runtime live-overlap guard on arena-packed PARAKEET_DEV_ONLY slots ---
+  PARAKEET_SYNTH_BASE = 0xD000000000000000
+  PARAKEET_DEV_ONLY = 16
   host_mid = (ctypes.c_uint8 * 256)()
 
   def run_arena_overlap(keep_slot0_live: bool):
     eager_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0xA8E, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0xA8E0000000000001, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_a), 0x60000000, 256, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_mid), 0x61000000, 256, 1, 0)
+    lib.parakeet_cu_begin_call_ex(0xA8E0000000000001, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_a), 0x60000000, 256, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_mid), 0x61000000, 256, 1, 0)
     ba = Buf(ctypes.addressof(host_a), 256, 1, 0)
     bmid = Buf(ctypes.addressof(host_mid), 256, 1, 0)
-    s0_addr = PK_SYNTH_BASE | (0 << 24) | 1
-    s1_addr = PK_SYNTH_BASE | (1 << 24) | 2
-    b0 = Buf(s0_addr, 256, 1, PK_DEV_ONLY | 2)
-    b1 = Buf(s1_addr, 256, 1, PK_DEV_ONLY | 2)
+    s0_addr = PARAKEET_SYNTH_BASE | (0 << 24) | 1
+    s1_addr = PARAKEET_SYNTH_BASE | (1 << 24) | 2
+    b0 = Buf(s0_addr, 256, 1, PARAKEET_DEV_ONLY | 2)
+    b1 = Buf(s1_addr, 256, 1, PARAKEET_DEV_ONLY | 2)
 
     c0 = Ctx2(ctypes.addressof(ba), ctypes.addressof(b0))
     assert dispatch(0, ctypes.addressof(c0), 256, 1) == 0
@@ -1571,7 +1573,7 @@ def test_cuda_graph_over_512_nodes_and_arena_live_overlap_guard():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
 
   # Step 1: dependent slot 0 -> bmid -> slot 1 with disjoint lifetimes -> packed at same arena offset 0
   run_arena_overlap(keep_slot0_live=False)
@@ -1928,12 +1930,12 @@ print("gemm-bias-plans-ok")
 
 @pytest.mark.skipif(os.name != "posix", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_native_cuda_rt_lt_bias_dispatch(tmp_path):
-  """Verify pk_dense_gemm passes the validated 16-byte-aligned bias pointer into pk_lt_gemm_cb."""
+  """Verify parakeet_dense_gemm passes the validated 16-byte-aligned bias pointer into parakeet_lt_gemm_cb."""
   script = tmp_path / "check_native_lt_bias.py"
   script.write_text(
     """
 import ctypes
-from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
 class Buf(ctypes.Structure):
   _fields_ = [("data", ctypes.c_void_p), ("nbytes", ctypes.c_int64), ("refcount", ctypes.c_int64), ("flags", ctypes.c_int64)]
@@ -2002,7 +2004,7 @@ cb_lt_create = LT_CREATE(lambda ws: 0xDEADBEEF)
 cb_lt_destroy = LT_DESTROY(lambda st: None)
 cb_lt_gemm = LT_GEMM(_lt_gemm)
 
-assert lib.pk_cu_init_custom(
+assert lib.parakeet_cu_init_custom(
   ctypes.cast(cb_launch, ctypes.c_void_p),
   ctypes.cast(cb_alloc, ctypes.c_void_p),
   ctypes.cast(cb_free, ctypes.c_void_p),
@@ -2011,19 +2013,19 @@ assert lib.pk_cu_init_custom(
   ctypes.cast(cb_d2h, ctypes.c_void_p),
   ctypes.cast(cb_sync, ctypes.c_void_p),
 ) == 0
-lib.pk_cu_set_lt.argtypes = [ctypes.c_void_p] * 3
-lib.pk_cu_set_lt.restype = None
-lib.pk_cu_set_lt(
+lib.parakeet_cu_set_lt.argtypes = [ctypes.c_void_p] * 3
+lib.parakeet_cu_set_lt.restype = None
+lib.parakeet_cu_set_lt(
   ctypes.cast(cb_lt_create, ctypes.c_void_p),
   ctypes.cast(cb_lt_destroy, ctypes.c_void_p),
   ctypes.cast(cb_lt_gemm, ctypes.c_void_p),
 )
-dispatch = lib.pk_cu_dispatch
+dispatch = lib.parakeet_cu_dispatch
 dispatch.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
 dispatch.restype = ctypes.c_int32
 
 M, N, K = 32, 48, 64
-descs = (PkCuKDesc * 1)()
+descs = (ParakeetCuKDesc * 1)()
 kd = descs[0]
 kd.cu_fn = 0x1234
 kd.is_tiled = 1
@@ -2043,7 +2045,7 @@ kd.buf_written[3] = 1
 kd.dense_gemm = 3  # bfloat16 (2 bytes)
 kd.gemm_bufs[0], kd.gemm_bufs[1], kd.gemm_bufs[2] = 0, 1, 3
 # Layouts: A[M, K] row-major (off=0, rs=K, cs=1), B[K, N] col-major (off=0, rs=1, cs=K), C[M, N] row-major (off=0, rs=N, cs=1)
-stride_slots = 9  # PK_MAX_DIMS + 1
+stride_slots = 9  # PARAKEET_MAX_DIMS + 1
 kd.gemm_layout[0 * stride_slots + 1], kd.gemm_layout[0 * stride_slots + 2] = K, 1
 kd.gemm_layout[1 * stride_slots + 1], kd.gemm_layout[1 * stride_slots + 2] = 1, K
 kd.gemm_layout[2 * stride_slots + 1], kd.gemm_layout[2 * stride_slots + 2] = N, 1
@@ -2068,11 +2070,11 @@ bc = Buf(ctypes.addressof(host_c), len(host_c), 1, 0)
 def run_once(boff, bstride):
   launches.clear()
   lt_calls.clear()
-  lib.pk_cu_begin_call(0x5000, 80, ctypes.cast(cb_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_a), 0x10000000, len(host_a), 0, 0)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_b), 0x20000000, len(host_b), 1, 0)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_bias), 0x30000000, len(host_bias), 2, 0)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_c), 0x40000000, len(host_c), 3, 0)
+  lib.parakeet_cu_begin_call(0x5000, 80, ctypes.cast(cb_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_a), 0x10000000, len(host_a), 0, 0)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_b), 0x20000000, len(host_b), 1, 0)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_bias), 0x30000000, len(host_bias), 2, 0)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_c), 0x40000000, len(host_c), 3, 0)
   ctx = Ctx(ctypes.addressof(ba), ctypes.addressof(bb), ctypes.addressof(bbias), ctypes.addressof(bc), boff, bstride)
   assert dispatch(0, ctypes.addressof(ctx), M * N, 1) == 0
   out_dirty = (ctypes.c_int32 * 4)()
@@ -2080,9 +2082,9 @@ def run_once(boff, bstride):
   out_stats = (ctypes.c_int64 * 7)()
   out_err_n = ctypes.c_int32(0)
   out_err_k = (ctypes.c_int32 * 16)()
-  lib.pk_cu_end_call(out_dirty, out_inval, 4, out_stats, ctypes.byref(out_err_n), out_err_k)
+  lib.parakeet_cu_end_call(out_dirty, out_inval, 4, out_stats, ctypes.byref(out_err_n), out_err_k)
 
-# 1. Valid 16-byte aligned bias (boff=8 elements * 2 bytes = +16 bytes) -> hits pk_lt_gemm_cb with exact bias ptr!
+# 1. Valid 16-byte aligned bias (boff=8 elements * 2 bytes = +16 bytes) -> hits parakeet_lt_gemm_cb with exact bias ptr!
 run_once(8, 1)
 assert len(lt_calls) == 1 and len(launches) == 0
 assert lt_calls[0] == (N, M, K, 1, 0, 3, 1, 0x30000000 + 16)
@@ -2095,7 +2097,7 @@ assert len(lt_calls) == 0 and len(launches) == 1
 run_once(0, 2)
 assert len(lt_calls) == 0 and len(launches) == 1
 
-# 4. float32_exact (dense_gemm = 4): itemsize MUST be 4 bytes and storage=4 passed to pk_lt_gemm_cb!
+# 4. float32_exact (dense_gemm = 4): itemsize MUST be 4 bytes and storage=4 passed to parakeet_lt_gemm_cb!
 kd.dense_gemm = 4
 host_a4 = (ctypes.c_uint8 * (M * K * 4))()
 host_b4 = (ctypes.c_uint8 * (N * K * 4))()
@@ -2109,11 +2111,11 @@ bc4 = Buf(ctypes.addressof(host_c4), len(host_c4), 1, 0)
 def run_once_f32_exact(boff, bstride):
   launches.clear()
   lt_calls.clear()
-  lib.pk_cu_begin_call(0x5000, 80, ctypes.cast(cb_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_a4), 0x10000000, len(host_a4), 0, 0)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_b4), 0x20000000, len(host_b4), 1, 0)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_bias4), 0x30000000, len(host_bias4), 2, 0)
-  lib.pk_cu_add_pinned(ctypes.addressof(host_c4), 0x40000000, len(host_c4), 3, 0)
+  lib.parakeet_cu_begin_call(0x5000, 80, ctypes.cast(cb_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_a4), 0x10000000, len(host_a4), 0, 0)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_b4), 0x20000000, len(host_b4), 1, 0)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_bias4), 0x30000000, len(host_bias4), 2, 0)
+  lib.parakeet_cu_add_pinned(ctypes.addressof(host_c4), 0x40000000, len(host_c4), 3, 0)
   ctx = Ctx(ctypes.addressof(ba4), ctypes.addressof(bb4), ctypes.addressof(bbias4), ctypes.addressof(bc4), boff, bstride)
   assert dispatch(0, ctypes.addressof(ctx), M * N, 1) == 0
   out_dirty = (ctypes.c_int32 * 4)()
@@ -2121,9 +2123,9 @@ def run_once_f32_exact(boff, bstride):
   out_stats = (ctypes.c_int64 * 7)()
   out_err_n = ctypes.c_int32(0)
   out_err_k = (ctypes.c_int32 * 16)()
-  lib.pk_cu_end_call(out_dirty, out_inval, 4, out_stats, ctypes.byref(out_err_n), out_err_k)
+  lib.parakeet_cu_end_call(out_dirty, out_inval, 4, out_stats, ctypes.byref(out_err_n), out_err_k)
 
-# boff=4 elements * 4 bytes = +16 bytes (16-byte aligned!) -> hits pk_lt_gemm_cb with storage=4!
+# boff=4 elements * 4 bytes = +16 bytes (16-byte aligned!) -> hits parakeet_lt_gemm_cb with storage=4!
 run_once_f32_exact(4, 1)
 assert len(lt_calls) == 1 and len(launches) == 0
 assert lt_calls[0] == (N, M, K, 1, 0, 4, 1, 0x30000000 + 16)
@@ -2214,7 +2216,7 @@ print("fp32-exact-vs-tf32-ok")
 @pytest.mark.skipif(os.name != "posix", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
   """Verify Issue #225 CUDA Graph DAG fixes end-to-end in NativeCudaRuntime:
-  1. 8 independent branches allocating PK_DEV_ONLY temporaries get DISJOINT arena offsets
+  1. 8 independent branches allocating PARAKEET_DEV_ONLY temporaries get DISJOINT arena offsets
      (no false aliasing on arena + 0), record dag_parallel_nodes >= 7 on Step 2, AND
      persist dag_parallel_nodes >= 7 on Step 3+ replays.
   2. A sequential chain of 4 dependent ops (t0 -> t1 -> t2 -> t3) STILL reuses arena
@@ -2223,7 +2225,7 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
      serialize, and a small independent kernel AFTER a saturated kernel is NOT falsely
      serialized by the previous node's saturation flag.
   """
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -2403,7 +2405,7 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
   def mock_fb(*_a):
     raise AssertionError("unexpected Python fallback in #225 DAG arena test")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -2412,7 +2414,7 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -2424,7 +2426,7 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     ctypes.cast(mock_g_set_m, ctypes.c_void_p),
   )
 
-  descs = (PkCuKDesc * 2)()
+  descs = (ParakeetCuKDesc * 2)()
   for idx in range(2):
     d = descs[idx]
     d.cu_fn = 0xB000 + idx * 0x10
@@ -2437,11 +2439,11 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     d.buf_written[0] = 0
     d.buf_written[1] = 1
 
-  PK_SYNTH_BASE = 0xD000000000000000
-  PK_DEV_ONLY = 16
+  PARAKEET_SYNTH_BASE = 0xD000000000000000
+  PARAKEET_DEV_ONLY = 16
   SLOT_BYTES = 8192
 
-  # --- Part 1: 8 independent branches allocating PK_DEV_ONLY temporaries ---
+  # --- Part 1: 8 independent branches allocating PARAKEET_DEV_ONLY temporaries ---
   host_in = (ctypes.c_uint8 * SLOT_BYTES)()
   host_outs = [(ctypes.c_uint8 * SLOT_BYTES)() for _ in range(8)]
 
@@ -2449,20 +2451,20 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     dag_nodes.clear()
     eager_launches.clear()
     graph_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x2251, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x2250000000000001, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_in), 0x40000000, SLOT_BYTES, 0, 0)
+    lib.parakeet_cu_begin_call_ex(0x2250000000000001, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_in), 0x40000000, SLOT_BYTES, 0, 0)
     for b in range(8):
-      lib.pk_cu_add_pinned(ctypes.addressof(host_outs[b]), out_base + b * 0x10000, SLOT_BYTES, b + 1, 0)
+      lib.parakeet_cu_add_pinned(ctypes.addressof(host_outs[b]), out_base + b * 0x10000, SLOT_BYTES, b + 1, 0)
 
     b_in = Buf(ctypes.addressof(host_in), SLOT_BYTES, 1, 0)
     b_outs = [Buf(ctypes.addressof(host_outs[b]), SLOT_BYTES, 1, 0) for b in range(8)]
 
     for b in range(8):
-      t_addr = PK_SYNTH_BASE | (b << 24) | step_val
-      b_t = Buf(t_addr, SLOT_BYTES, 1, PK_DEV_ONLY | 32 | 2)
+      t_addr = PARAKEET_SYNTH_BASE | (b << 24) | step_val
+      b_t = Buf(t_addr, SLOT_BYTES, 1, PARAKEET_DEV_ONLY | 32 | 2)
       c0 = Ctx2(ctypes.addressof(b_in), ctypes.addressof(b_t))
       assert dispatch(0, ctypes.addressof(c0), 2048, 8) == 0
       c1 = Ctx2(ctypes.addressof(b_t), ctypes.addressof(b_outs[b]))
@@ -2475,8 +2477,8 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 9, out_stats, ctypes.byref(out_err_n), out_err_k)
-    return int(lib.pk_cu_dag_parallel_nodes()), int(lib.pk_cu_arena_plan_bytes())
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 9, out_stats, ctypes.byref(out_err_n), out_err_k)
+    return int(lib.parakeet_cu_dag_parallel_nodes()), int(lib.parakeet_cu_arena_plan_bytes())
 
   # Step 1: warms & packs DAG-aware arena (8 independent slots -> disjoint offsets!)
   par_s1, arena_bytes_8 = run_8_branches(1, 0x50000000)
@@ -2513,16 +2515,18 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     dag_nodes.clear()
     eager_launches.clear()
     graph_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x2252, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x2250000000000002, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_in), 0x40000000, SLOT_BYTES, 0, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_seq_out), 0x70000000, SLOT_BYTES, 1, 0)
+    lib.parakeet_cu_begin_call_ex(0x2250000000000002, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_in), 0x40000000, SLOT_BYTES, 0, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_seq_out), 0x70000000, SLOT_BYTES, 1, 0)
 
     b_in = Buf(ctypes.addressof(host_in), SLOT_BYTES, 1, 0)
     b_out = Buf(ctypes.addressof(host_seq_out), SLOT_BYTES, 1, 0)
-    temps = [Buf(PK_SYNTH_BASE | (s << 24) | step_val, SLOT_BYTES, 1, PK_DEV_ONLY | 32 | 2) for s in range(4)]
+    temps = [
+      Buf(PARAKEET_SYNTH_BASE | (s << 24) | step_val, SLOT_BYTES, 1, PARAKEET_DEV_ONLY | 32 | 2) for s in range(4)
+    ]
 
     # in -> t0 -> t1 -> t2 -> t3 -> out (each temp forgotten right after its consumer)
     c0 = Ctx2(ctypes.addressof(b_in), ctypes.addressof(temps[0]))
@@ -2540,8 +2544,8 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
-    return int(lib.pk_cu_dag_parallel_nodes()), int(lib.pk_cu_arena_plan_bytes())
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 2, out_stats, ctypes.byref(out_err_n), out_err_k)
+    return int(lib.parakeet_cu_dag_parallel_nodes()), int(lib.parakeet_cu_arena_plan_bytes())
 
   _, arena_bytes_seq = run_4_seq(1)
   assert arena_bytes_seq < 4 * SLOT_BYTES, f"expected arena reuse (< {4 * SLOT_BYTES}), got {arena_bytes_seq}"
@@ -2561,13 +2565,13 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     dag_nodes.clear()
     eager_launches.clear()
     graph_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x2253, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x2250000000000003, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_in), 0x40000000, SLOT_BYTES, 0, 0)
+    lib.parakeet_cu_begin_call_ex(0x2250000000000003, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_in), 0x40000000, SLOT_BYTES, 0, 0)
     for b in range(4):
-      lib.pk_cu_add_pinned(ctypes.addressof(host_outs[b]), 0x80000000 + b * 0x10000, SLOT_BYTES, b + 1, 0)
+      lib.parakeet_cu_add_pinned(ctypes.addressof(host_outs[b]), 0x80000000 + b * 0x10000, SLOT_BYTES, b + 1, 0)
 
     b_in = Buf(ctypes.addressof(host_in), SLOT_BYTES, 1, 0)
     b_outs = [Buf(ctypes.addressof(host_outs[b]), SLOT_BYTES, 1, 0) for b in range(4)]
@@ -2589,8 +2593,8 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 5, out_stats, ctypes.byref(out_err_n), out_err_k)
-    return int(lib.pk_cu_dag_parallel_nodes())
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 5, out_stats, ctypes.byref(out_err_n), out_err_k)
+    return int(lib.parakeet_cu_dag_parallel_nodes())
 
   run_sat_check()  # Step 1: warm
   par_sat_s2 = run_sat_check()  # Step 2: capture
@@ -2607,13 +2611,13 @@ def test_cuda_graph_dag_arena_packing_and_persistent_telemetry():
 
 @pytest.mark.skipif(os.name != "posix", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_cuda_graph_dag_transitive_reduction():
-  """Verify Issue #239 transitive reduction in pk_cu_compute_graph_deps:
+  """Verify Issue #239 transitive reduction in parakeet_cu_compute_graph_deps:
   1. A 190-node sequential wavefront chain on the same buffer emits 189 total edges
      (1 direct dep per node) instead of 190 * 189 / 2 = 17,955 redundant edges.
   2. A parallel 8-branch + join + 5-step sequential tail emits exact minimal edges:
      0 deps for each parallel branch, 8 deps for the join, and 1 dep per tail step.
   """
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   class Buf(ctypes.Structure):
     _fields_ = [
@@ -2793,7 +2797,7 @@ def test_cuda_graph_dag_transitive_reduction():
   def mock_fb(*_a):
     raise AssertionError("unexpected Python fallback in transitive reduction test")
 
-  lib.pk_cu_init_custom(
+  lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -2802,7 +2806,7 @@ def test_cuda_graph_dag_transitive_reduction():
     ctypes.cast(mock_dtoh, ctypes.c_void_p),
     ctypes.cast(mock_sync, ctypes.c_void_p),
   )
-  lib.pk_cu_init_graph_custom(
+  lib.parakeet_cu_init_graph_custom(
     ctypes.cast(mock_g_create, ctypes.c_void_p),
     ctypes.cast(mock_g_destroy, ctypes.c_void_p),
     ctypes.cast(mock_g_add_k, ctypes.c_void_p),
@@ -2817,7 +2821,7 @@ def test_cuda_graph_dag_transitive_reduction():
   # desc 0: in-place read/write single buffer (wavefront stencil step)
   # desc 1: branch (read X -> write Y_i)
   # desc 2: 8-way join (read Y_0..Y_7 -> write Z)
-  descs = (PkCuKDesc * 3)()
+  descs = (ParakeetCuKDesc * 3)()
   descs[0].cu_fn = 0xC000
   descs[0].is_map = 1
   descs[0].block_threads = 256
@@ -2849,11 +2853,11 @@ def test_cuda_graph_dag_transitive_reduction():
     dag_nodes.clear()
     eager_launches.clear()
     graph_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x2391, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 3, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x2390000000000001, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_wf), 0x40000000, 4096, 0, 0)
+    lib.parakeet_cu_begin_call_ex(0x2390000000000001, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_wf), 0x40000000, 4096, 0, 0)
     bwf = Buf(ctypes.addressof(host_wf), 4096, 1, 0)
     c = Ctx1(ctypes.addressof(bwf))
     for _ in range(190):
@@ -2863,7 +2867,7 @@ def test_cuda_graph_dag_transitive_reduction():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 1, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 1, out_stats, ctypes.byref(out_err_n), out_err_k)
 
   run_wavefront_190()  # Step 1: warm
   run_wavefront_190()  # Step 2: capture
@@ -2887,14 +2891,14 @@ def test_cuda_graph_dag_transitive_reduction():
     dag_nodes.clear()
     eager_launches.clear()
     graph_launches.clear()
-    lib.pk_cu_begin_call(
+    lib.parakeet_cu_begin_call(
       0x2392, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 3, 0x100, 0x200, 0x300, 0x400, 16
     )
-    lib.pk_cu_begin_call_ex(0x2390000000000002, 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_x), 0x50000000, 4096, 0, 0)
+    lib.parakeet_cu_begin_call_ex(0x2390000000000002, 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_x), 0x50000000, 4096, 0, 0)
     for b in range(8):
-      lib.pk_cu_add_pinned(ctypes.addressof(host_ys[b]), 0x51000000 + b * 0x10000, 4096, b + 1, 0)
-    lib.pk_cu_add_pinned(ctypes.addressof(host_z), 0x52000000, 4096, 9, 0)
+      lib.parakeet_cu_add_pinned(ctypes.addressof(host_ys[b]), 0x51000000 + b * 0x10000, 4096, b + 1, 0)
+    lib.parakeet_cu_add_pinned(ctypes.addressof(host_z), 0x52000000, 4096, 9, 0)
 
     bx = Buf(ctypes.addressof(host_x), 4096, 1, 0)
     bys = [Buf(ctypes.addressof(hy), 4096, 1, 0) for hy in host_ys]
@@ -2914,7 +2918,7 @@ def test_cuda_graph_dag_transitive_reduction():
     out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
-    lib.pk_cu_end_call(out_dirty, out_inval, 10, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 10, out_stats, ctypes.byref(out_err_n), out_err_k)
 
   run_diamond_8()  # Step 1: warm
   run_diamond_8()  # Step 2: capture

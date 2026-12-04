@@ -180,8 +180,8 @@ def _emit_fold_step(
     if f.op == "mul" and f.a.type.kind == "f" and not f.a.type.low_precision:
       out.append(f"{pad}{acc_name} *= ({em.ctype(f.a.type)})({val_expr});")
       return
-    a_tmp = ir.Var("pk_fa", f.a.type)
-    b_tmp = ir.Var("pk_fv", f.b.type)
+    a_tmp = ir.Var("parakeet_fa", f.a.type)
+    b_tmp = ir.Var("parakeet_fv", f.b.type)
     out.append(f"{pad}{{ const {em.ctype(f.a.type)} {a_tmp.name} = {acc_name};")
     out.append(f"{pad}  const {em.ctype(f.b.type)} {b_tmp.name} = ({em.ctype(f.b.type)})({val_expr});")
     comb_expr = em.expr(ir.Prim(f.op, (a_tmp, b_tmp), f.a.type))
@@ -507,65 +507,75 @@ def _emit_cuda_wmma_stage_load(
     chunks_shift = chunks_per_row.bit_length() - 1
     total_chunks = slow_dim * chunks_per_row
     b_ptr = em.data(u_buf)
-    lines.append(f"{pad}for (long long pk_c = pk_tid; pk_c < {total_chunks}; pk_c += {threads}) {{")
-    lines.append(f"{pad}  const long long pk_ts = pk_c >> {chunks_shift};")
-    lines.append(f"{pad}  const long long pk_tf = (pk_c & {chunks_per_row - 1}) << {vec_shift};")
-    lines.append(f"{pad}  const long long {slow_var.name} = {slow_base} + pk_ts;")
-    lines.append(f"{pad}  const long long {fast_var.name} = {fast_base} + pk_tf;")
-    lines.append(f"{pad}  {elem_ct}* pk_sp = &{_sh_elem('pk_ts', 'pk_tf')};")
+    lines.append(
+      f"{pad}for (long long parakeet_c = parakeet_tid; parakeet_c < {total_chunks}; parakeet_c += {threads}) {{"
+    )
+    lines.append(f"{pad}  const long long parakeet_ts = parakeet_c >> {chunks_shift};")
+    lines.append(f"{pad}  const long long parakeet_tf = (parakeet_c & {chunks_per_row - 1}) << {vec_shift};")
+    lines.append(f"{pad}  const long long {slow_var.name} = {slow_base} + parakeet_ts;")
+    lines.append(f"{pad}  const long long {fast_var.name} = {fast_base} + parakeet_tf;")
+    lines.append(f"{pad}  {elem_ct}* parakeet_sp = &{_sh_elem('parakeet_ts', 'parakeet_tf')};")
     if slow_full and fast_full:
       _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
       em.block(u_prep, lines, len(pad) // 2 + 1)
-      lines.append(f"{pad}  const long long pk_goff = (long long)({em.expr(u_idx)});")
-      lines.append(f"{pad}  const {elem_ct}* pk_gp = &{b_ptr}[pk_goff];")
+      lines.append(f"{pad}  const long long parakeet_goff = (long long)({em.expr(u_idx)});")
+      lines.append(f"{pad}  const {elem_ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
       if eff_aligned_16:
-        lines.append(f"{pad}  pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{pad}  parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{pad}  if ((((unsigned long long)pk_gp) & 15ULL) == 0ULL) {{")
-        lines.append(f"{pad}    pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{pad}  if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}    parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{pad}  }} else {{")
         lines.append(f"{pad}    #pragma unroll")
-        lines.append(f"{pad}    for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v) pk_sp[pk_v] = pk_gp[pk_v];")
+        lines.append(
+          f"{pad}    for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
+        )
         lines.append(f"{pad}  }}")
       lines.append(f"{pad}}}")
       return
     lines.append(f"{pad}  if ({slow_var.name} < {slow_lim}) {{")
     _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "    ")
     em.block(u_prep, lines, len(pad) // 2 + 2)
-    lines.append(f"{pad}    const long long pk_goff = (long long)({em.expr(u_idx)});")
+    lines.append(f"{pad}    const long long parakeet_goff = (long long)({em.expr(u_idx)});")
     if fast_full:
-      lines.append(f"{pad}    const {elem_ct}* pk_gp = &{b_ptr}[pk_goff];")
+      lines.append(f"{pad}    const {elem_ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
       if eff_aligned_16:
-        lines.append(f"{pad}    pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{pad}    parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{pad}    if ((((unsigned long long)pk_gp) & 15ULL) == 0ULL) {{")
-        lines.append(f"{pad}      pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{pad}    if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}      parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{pad}    }} else {{")
         lines.append(f"{pad}      #pragma unroll")
-        lines.append(f"{pad}      for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v) pk_sp[pk_v] = pk_gp[pk_v];")
+        lines.append(
+          f"{pad}      for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
+        )
         lines.append(f"{pad}    }}")
     else:
       lines.append(f"{pad}    if (({fast_var.name} + {vec_elts - 1}) < {fast_lim}) {{")
-      lines.append(f"{pad}      const {elem_ct}* pk_gp = &{b_ptr}[pk_goff];")
+      lines.append(f"{pad}      const {elem_ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
       if eff_aligned_16:
-        lines.append(f"{pad}      pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{pad}      parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{pad}      if ((((unsigned long long)pk_gp) & 15ULL) == 0ULL) {{")
-        lines.append(f"{pad}        pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{pad}      if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}        parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{pad}      }} else {{")
         lines.append(f"{pad}        #pragma unroll")
-        lines.append(f"{pad}        for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v) pk_sp[pk_v] = pk_gp[pk_v];")
+        lines.append(
+          f"{pad}        for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
+        )
         lines.append(f"{pad}      }}")
       lines.append(f"{pad}    }} else {{")
       lines.append(f"{pad}      #pragma unroll")
-      lines.append(f"{pad}      for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v)")
+      lines.append(f"{pad}      for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v)")
       lines.append(
-        f"{pad}        pk_sp[pk_v] = (({fast_var.name} + pk_v) < {fast_lim}) ? {b_ptr}[pk_goff + pk_v] : {zero_lit};"
+        f"{pad}        parakeet_sp[parakeet_v] = (({fast_var.name} + parakeet_v) < {fast_lim}) ? {b_ptr}[parakeet_goff + parakeet_v] : {zero_lit};"
       )
       lines.append(f"{pad}    }}")
     lines.append(f"{pad}  }} else {{")
     lines.append(f"{pad}    #pragma unroll")
-    lines.append(f"{pad}    for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v) pk_sp[pk_v] = {zero_lit};")
+    lines.append(
+      f"{pad}    for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = {zero_lit};"
+    )
     lines.append(f"{pad}  }}")
     lines.append(f"{pad}}}")
     return
@@ -582,21 +592,21 @@ def _emit_cuda_wmma_stage_load(
     whole.extend(f"({fast} >= ({edge}) || {fast} + 3 < ({edge}))" for edge in edges)
     lines.extend(
       [
-        f"{pad}for (int pk_chunk = pk_tid; pk_chunk < {slow_dim * chunks}; pk_chunk += {threads}) {{",
-        f"{pad}  const int pk_ts = pk_chunk / {chunks}, pk_tf = 4 * (pk_chunk % {chunks});",
-        f"{pad}  const long long {slow} = {slow_base} + pk_ts, {fast} = {fast_base} + pk_tf;",
-        f"{pad}  float* pk_dst = &{_sh_elem('pk_ts', 'pk_tf')};",
+        f"{pad}for (int parakeet_chunk = parakeet_tid; parakeet_chunk < {slow_dim * chunks}; parakeet_chunk += {threads}) {{",
+        f"{pad}  const int parakeet_ts = parakeet_chunk / {chunks}, parakeet_tf = 4 * (parakeet_chunk % {chunks});",
+        f"{pad}  const long long {slow} = {slow_base} + parakeet_ts, {fast} = {fast_base} + parakeet_tf;",
+        f"{pad}  float* parakeet_dst = &{_sh_elem('parakeet_ts', 'parakeet_tf')};",
         f"{pad}  if ({' && '.join(whole)}) {{",
-        f"{pad}    const float* pk_src = {addr};",
-        f"{pad}    if (((unsigned long long)pk_src & 15ULL) == 0ULL) {{",
-        f"{pad}      pk_cp_async_16(pk_dst, pk_src);",
+        f"{pad}    const float* parakeet_src = {addr};",
+        f"{pad}    if (((unsigned long long)parakeet_src & 15ULL) == 0ULL) {{",
+        f"{pad}      parakeet_cp_async_16(parakeet_dst, parakeet_src);",
         f"{pad}      continue;",
         f"{pad}    }}",
         f"{pad}  }}",
         f"{pad}  #pragma unroll",
-        f"{pad}  for (int pk_v = 0; pk_v < 4; ++pk_v) {{",
-        f"{pad}    const long long {fast} = {fast_base} + pk_tf + pk_v;",
-        f"{pad}    pk_dst[pk_v] = {slow} < {slow_lim} && {fast} < {fast_lim} ? {em.expr(st.value)} : 0.0f;",
+        f"{pad}  for (int parakeet_v = 0; parakeet_v < 4; ++parakeet_v) {{",
+        f"{pad}    const long long {fast} = {fast_base} + parakeet_tf + parakeet_v;",
+        f"{pad}    parakeet_dst[parakeet_v] = {slow} < {slow_lim} && {fast} < {fast_lim} ? {em.expr(st.value)} : 0.0f;",
         f"{pad}  }}",
         f"{pad}}}",
       ]
@@ -612,15 +622,17 @@ def _emit_cuda_wmma_stage_load(
     val_expr_s = f"(float)({em.expr(st.value)})"
 
   fast_shift = fast_dim.bit_length() - 1
-  lines.append(f"{pad}for (long long pk_idx = pk_tid; pk_idx < {slow_dim * fast_dim}; pk_idx += {threads}) {{")
-  lines.append(f"{pad}  const long long pk_ts = pk_idx >> {fast_shift};")
-  lines.append(f"{pad}  const long long pk_tf = pk_idx & {fast_dim - 1};")
-  lines.append(f"{pad}  const long long {slow_var.name} = {slow_base} + pk_ts;")
-  lines.append(f"{pad}  const long long {fast_var.name} = {fast_base} + pk_tf;")
+  lines.append(
+    f"{pad}for (long long parakeet_idx = parakeet_tid; parakeet_idx < {slow_dim * fast_dim}; parakeet_idx += {threads}) {{"
+  )
+  lines.append(f"{pad}  const long long parakeet_ts = parakeet_idx >> {fast_shift};")
+  lines.append(f"{pad}  const long long parakeet_tf = parakeet_idx & {fast_dim - 1};")
+  lines.append(f"{pad}  const long long {slow_var.name} = {slow_base} + parakeet_ts;")
+  lines.append(f"{pad}  const long long {fast_var.name} = {fast_base} + parakeet_tf;")
   if slow_full and fast_full:
     _emit_decl_locals(em, elem_body, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
     em.block(elem_body, lines, len(pad) // 2 + 1)
-    lines.append(f"{pad}  {_sh_elem('pk_ts', 'pk_tf')} = {val_expr_s};")
+    lines.append(f"{pad}  {_sh_elem('parakeet_ts', 'parakeet_tf')} = {val_expr_s};")
   else:
     cond_parts = []
     if not slow_full:
@@ -630,9 +642,9 @@ def _emit_cuda_wmma_stage_load(
     lines.append(f"{pad}  if ({' && '.join(cond_parts)}) {{")
     _emit_decl_locals(em, elem_body, {slow_var.uid, fast_var.uid}, lines, pad + "    ")
     em.block(elem_body, lines, len(pad) // 2 + 2)
-    lines.append(f"{pad}    {_sh_elem('pk_ts', 'pk_tf')} = {val_expr_s};")
+    lines.append(f"{pad}    {_sh_elem('parakeet_ts', 'parakeet_tf')} = {val_expr_s};")
     lines.append(f"{pad}  }} else {{")
-    lines.append(f"{pad}    {_sh_elem('pk_ts', 'pk_tf')} = {zero_lit};")
+    lines.append(f"{pad}    {_sh_elem('parakeet_ts', 'parakeet_tf')} = {zero_lit};")
     lines.append(f"{pad}  }}")
   lines.append(f"{pad}}}")
 
@@ -661,7 +673,7 @@ def _select_cuda_wmma_variants(
   mma_dtype: str = "float32",
 ) -> list[tuple[int, int, int, int, int, int, int, int]]:
   """Return the compact family of CUDA WMMA tile configs to attach for runtime
-  SM wave-efficiency selection in ``pk_cu_dispatch``, with ``primary`` first."""
+  SM wave-efficiency selection in ``parakeet_cu_dispatch``, with ``primary`` first."""
   m_hi = int(plan.shape[-2].value) if isinstance(plan.shape[-2], ir.Const) else None
   n_hi = int(plan.shape[-1].value) if isinstance(plan.shape[-1], ir.Const) else None
   if plan.dim_hints is not None:
@@ -739,27 +751,29 @@ def _emit_cuda_ldmatrix_x4(
   with an exact lane-for-lane warp-exchange fallback for CPU simulation / pre-Ampere."""
   op = "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16" if trans else "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
   lines.append(f"{pad}{{")
-  lines.append(f"{pad}  const unsigned short* pk_lptr = {ptr_expr};")
+  lines.append(f"{pad}  const unsigned short* parakeet_lptr = {ptr_expr};")
   lines.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800")
-  lines.append(f"{pad}  unsigned int pk_lsa;")
+  lines.append(f"{pad}  unsigned int parakeet_lsa;")
   lines.append(
-    f'{pad}  asm("{{\\n .reg .u64 smem64;\\n cvta.to.shared.u64 smem64, %1;\\n cvt.u32.u64 %0, smem64;\\n}}\\n" : "=r"(pk_lsa) : "l"(pk_lptr));'
+    f'{pad}  asm("{{\\n .reg .u64 smem64;\\n cvta.to.shared.u64 smem64, %1;\\n cvt.u32.u64 %0, smem64;\\n}}\\n" : "=r"(parakeet_lsa) : "l"(parakeet_lptr));'
   )
   lines.append(
-    f'{pad}  asm volatile("{op} {{%0, %1, %2, %3}}, [%4];\\n" : "=r"({r0}), "=r"({r1}), "=r"({r2}), "=r"({r3}) : "r"(pk_lsa));'
+    f'{pad}  asm volatile("{op} {{%0, %1, %2, %3}}, [%4];\\n" : "=r"({r0}), "=r"({r1}), "=r"({r2}), "=r"({r3}) : "r"(parakeet_lsa));'
   )
   lines.append("#else")
-  lines.append(f"{pad}  const int pk_w = (int)(pk_sgid & 7);")
-  lines.append(f"{pad}  for (int pk_v = 0; pk_v < 8; ++pk_v) pk_ldm_sim[pk_w][pk_lane][pk_v] = pk_lptr[pk_v];")
+  lines.append(f"{pad}  const int parakeet_w = (int)(parakeet_sgid & 7);")
+  lines.append(
+    f"{pad}  for (int parakeet_v = 0; parakeet_v < 8; ++parakeet_v) parakeet_ldm_sim[parakeet_w][parakeet_lane][parakeet_v] = parakeet_lptr[parakeet_v];"
+  )
   lines.append(f"{pad}  __syncwarp();")
   for m_i, r_dst in enumerate((r0, r1, r2, r3)):
     base = m_i * 8
     if trans:
-      lo = f"pk_ldm_sim[pk_w][{base} + pk_tid4 * 2][pk_grp]"
-      hi = f"pk_ldm_sim[pk_w][{base} + pk_tid4 * 2 + 1][pk_grp]"
+      lo = f"parakeet_ldm_sim[parakeet_w][{base} + parakeet_tid4 * 2][parakeet_grp]"
+      hi = f"parakeet_ldm_sim[parakeet_w][{base} + parakeet_tid4 * 2 + 1][parakeet_grp]"
     else:
-      lo = f"pk_ldm_sim[pk_w][{base} + pk_grp][pk_tid4 * 2]"
-      hi = f"pk_ldm_sim[pk_w][{base} + pk_grp][pk_tid4 * 2 + 1]"
+      lo = f"parakeet_ldm_sim[parakeet_w][{base} + parakeet_grp][parakeet_tid4 * 2]"
+      hi = f"parakeet_ldm_sim[parakeet_w][{base} + parakeet_grp][parakeet_tid4 * 2 + 1]"
     lines.append(f"{pad}  {r_dst} = (unsigned int)({lo}) | ((unsigned int)({hi}) << 16);")
   lines.append(f"{pad}  __syncwarp();")
   lines.append("#endif")
@@ -776,10 +790,15 @@ def _emit_cuda_mma_m16n8k16(
   """Emit ``mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}.{f16,bf16}.f32`` on
   ``sm_80+`` with an exact PTX-ISA lane-for-lane fallback for CPU simulation."""
   ptx_ty = "f16" if mma_dtype == "float16" else "bf16"
-  unpack = "pk_f16_to_f32" if mma_dtype == "float16" else "pk_bf16_to_f32"
-  c0, c1, c2, c3 = f"pk_c[{rm}][{rn}][0]", f"pk_c[{rm}][{rn}][1]", f"pk_c[{rm}][{rn}][2]", f"pk_c[{rm}][{rn}][3]"
-  a0, a1, a2, a3 = f"pk_fa[{rm}][0]", f"pk_fa[{rm}][1]", f"pk_fa[{rm}][2]", f"pk_fa[{rm}][3]"
-  b0, b1 = f"pk_fb[{rn}][0]", f"pk_fb[{rn}][1]"
+  unpack = "parakeet_f16_to_f32" if mma_dtype == "float16" else "parakeet_bf16_to_f32"
+  c0, c1, c2, c3 = (
+    f"parakeet_c[{rm}][{rn}][0]",
+    f"parakeet_c[{rm}][{rn}][1]",
+    f"parakeet_c[{rm}][{rn}][2]",
+    f"parakeet_c[{rm}][{rn}][3]",
+  )
+  a0, a1, a2, a3 = f"parakeet_fa[{rm}][0]", f"parakeet_fa[{rm}][1]", f"parakeet_fa[{rm}][2]", f"parakeet_fa[{rm}][3]"
+  b0, b1 = f"parakeet_fb[{rn}][0]", f"parakeet_fb[{rn}][1]"
   lines.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800")
   lines.append(
     f'{pad}asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_ty}.{ptx_ty}.f32 '
@@ -790,25 +809,57 @@ def _emit_cuda_mma_m16n8k16(
   )
   lines.append("#else")
   lines.append(f"{pad}{{")
-  lines.append(f"{pad}  const int pk_w = (int)(pk_sgid & 7);")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp    ][pk_tid4 * 2    ] = {unpack}((unsigned short)({a0} & 0xffffu));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp    ][pk_tid4 * 2 + 1] = {unpack}((unsigned short)({a0} >> 16));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp + 8][pk_tid4 * 2    ] = {unpack}((unsigned short)({a1} & 0xffffu));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp + 8][pk_tid4 * 2 + 1] = {unpack}((unsigned short)({a1} >> 16));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp    ][pk_tid4 * 2 + 8] = {unpack}((unsigned short)({a2} & 0xffffu));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp    ][pk_tid4 * 2 + 9] = {unpack}((unsigned short)({a2} >> 16));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp + 8][pk_tid4 * 2 + 8] = {unpack}((unsigned short)({a3} & 0xffffu));")
-  lines.append(f"{pad}  pk_mma_a[pk_w][pk_grp + 8][pk_tid4 * 2 + 9] = {unpack}((unsigned short)({a3} >> 16));")
-  lines.append(f"{pad}  pk_mma_b[pk_w][pk_tid4 * 2    ][pk_grp] = {unpack}((unsigned short)({b0} & 0xffffu));")
-  lines.append(f"{pad}  pk_mma_b[pk_w][pk_tid4 * 2 + 1][pk_grp] = {unpack}((unsigned short)({b0} >> 16));")
-  lines.append(f"{pad}  pk_mma_b[pk_w][pk_tid4 * 2 + 8][pk_grp] = {unpack}((unsigned short)({b1} & 0xffffu));")
-  lines.append(f"{pad}  pk_mma_b[pk_w][pk_tid4 * 2 + 9][pk_grp] = {unpack}((unsigned short)({b1} >> 16));")
+  lines.append(f"{pad}  const int parakeet_w = (int)(parakeet_sgid & 7);")
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp    ][parakeet_tid4 * 2    ] = {unpack}((unsigned short)({a0} & 0xffffu));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp    ][parakeet_tid4 * 2 + 1] = {unpack}((unsigned short)({a0} >> 16));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp + 8][parakeet_tid4 * 2    ] = {unpack}((unsigned short)({a1} & 0xffffu));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp + 8][parakeet_tid4 * 2 + 1] = {unpack}((unsigned short)({a1} >> 16));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp    ][parakeet_tid4 * 2 + 8] = {unpack}((unsigned short)({a2} & 0xffffu));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp    ][parakeet_tid4 * 2 + 9] = {unpack}((unsigned short)({a2} >> 16));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp + 8][parakeet_tid4 * 2 + 8] = {unpack}((unsigned short)({a3} & 0xffffu));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_a[parakeet_w][parakeet_grp + 8][parakeet_tid4 * 2 + 9] = {unpack}((unsigned short)({a3} >> 16));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_b[parakeet_w][parakeet_tid4 * 2    ][parakeet_grp] = {unpack}((unsigned short)({b0} & 0xffffu));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_b[parakeet_w][parakeet_tid4 * 2 + 1][parakeet_grp] = {unpack}((unsigned short)({b0} >> 16));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_b[parakeet_w][parakeet_tid4 * 2 + 8][parakeet_grp] = {unpack}((unsigned short)({b1} & 0xffffu));"
+  )
+  lines.append(
+    f"{pad}  parakeet_mma_b[parakeet_w][parakeet_tid4 * 2 + 9][parakeet_grp] = {unpack}((unsigned short)({b1} >> 16));"
+  )
   lines.append(f"{pad}  __syncwarp();")
-  lines.append(f"{pad}  for (int pk_mk = 0; pk_mk < 16; ++pk_mk) {{")
-  lines.append(f"{pad}    {c0} += pk_mma_a[pk_w][pk_grp    ][pk_mk] * pk_mma_b[pk_w][pk_mk][pk_tid4 * 2    ];")
-  lines.append(f"{pad}    {c1} += pk_mma_a[pk_w][pk_grp    ][pk_mk] * pk_mma_b[pk_w][pk_mk][pk_tid4 * 2 + 1];")
-  lines.append(f"{pad}    {c2} += pk_mma_a[pk_w][pk_grp + 8][pk_mk] * pk_mma_b[pk_w][pk_mk][pk_tid4 * 2    ];")
-  lines.append(f"{pad}    {c3} += pk_mma_a[pk_w][pk_grp + 8][pk_mk] * pk_mma_b[pk_w][pk_mk][pk_tid4 * 2 + 1];")
+  lines.append(f"{pad}  for (int parakeet_mk = 0; parakeet_mk < 16; ++parakeet_mk) {{")
+  lines.append(
+    f"{pad}    {c0} += parakeet_mma_a[parakeet_w][parakeet_grp    ][parakeet_mk] * parakeet_mma_b[parakeet_w][parakeet_mk][parakeet_tid4 * 2    ];"
+  )
+  lines.append(
+    f"{pad}    {c1} += parakeet_mma_a[parakeet_w][parakeet_grp    ][parakeet_mk] * parakeet_mma_b[parakeet_w][parakeet_mk][parakeet_tid4 * 2 + 1];"
+  )
+  lines.append(
+    f"{pad}    {c2} += parakeet_mma_a[parakeet_w][parakeet_grp + 8][parakeet_mk] * parakeet_mma_b[parakeet_w][parakeet_mk][parakeet_tid4 * 2    ];"
+  )
+  lines.append(
+    f"{pad}    {c3} += parakeet_mma_a[parakeet_w][parakeet_grp + 8][parakeet_mk] * parakeet_mma_b[parakeet_w][parakeet_mk][parakeet_tid4 * 2 + 1];"
+  )
   lines.append(f"{pad}  }}")
   lines.append(f"{pad}  __syncwarp();")
   lines.append(f"{pad}}}")
@@ -960,44 +1011,44 @@ def _generate_matrix_unit_kernel(
 
   lines: list[str] = [hdr]
   if is_cuda:
-    params = ["long long pk_total", "long long pk_csize"]
+    params = ["long long parakeet_total", "long long parakeet_csize"]
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-    params += ["int* pk_flag", "long long* pk_info"]
+    params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-    lines.append('extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {")
+    lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
   else:
-    lines += ["struct pk_args {", "  long total;", "  long csize;"]
+    lines += ["struct parakeet_args {", "  long total;", "  long csize;"]
     for v in scalars:
       lines.append(f"  {em.ctype(v.type)} {v.name};")
     lines.append("};")
     params = [
-      "constant pk_args& pk_a [[buffer(0)]]",
-      "device atomic_int* pk_flag [[buffer(1)]]",
-      "device long* pk_info [[buffer(2)]]",
+      "constant parakeet_args& parakeet_a [[buffer(0)]]",
+      "device atomic_int* parakeet_flag [[buffer(1)]]",
+      "device long* parakeet_info [[buffer(2)]]",
     ]
     for k, v in enumerate(bufs):
       params.append(f"device {em.ctype(v.type.elt)}* {v.name}_d [[buffer({k + 3})]]")
-    params.append("uint3 pk_bid [[threadgroup_position_in_grid]]")
-    params.append("uint3 pk_ltid [[thread_position_in_threadgroup]]")
-    params.append("uint pk_sgid_u [[simdgroup_index_in_threadgroup]]")
-    params.append("uint pk_lane_u [[thread_index_in_simdgroup]]")
-    lines.append("kernel void pk_kernel(" + ",\n    ".join(params) + ") {")
+    params.append("uint3 parakeet_bid [[threadgroup_position_in_grid]]")
+    params.append("uint3 parakeet_ltid [[thread_position_in_threadgroup]]")
+    params.append("uint parakeet_sgid_u [[simdgroup_index_in_threadgroup]]")
+    params.append("uint parakeet_lane_u [[thread_index_in_simdgroup]]")
+    lines.append("kernel void parakeet_kernel(" + ",\n    ".join(params) + ") {")
     for v in scalars:
-      lines.append(f"  const {em.ctype(v.type)} {v.name} = pk_a.{v.name};")
+      lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
 
   # Block / warp / SIMD-group coordinates (wm x wn warps, wn == 2)
   if is_cuda:
-    lines.append(f"  const {idx_t} pk_blk = ({idx_t})blockIdx.x;")
-    lines.append(f"  const {idx_t} pk_tid = ({idx_t})threadIdx.x;")
-    lines.append(f"  const {idx_t} pk_sgid = pk_tid >> 5;")
-    lines.append(f"  const {idx_t} pk_lane = pk_tid & 31;")
+    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
+    lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
+    lines.append(f"  const {idx_t} parakeet_sgid = parakeet_tid >> 5;")
+    lines.append(f"  const {idx_t} parakeet_lane = parakeet_tid & 31;")
   else:
-    lines.append(f"  const {idx_t} pk_blk = ({idx_t})pk_bid.x;")
-    lines.append(f"  const {idx_t} pk_tid = ({idx_t})pk_ltid.x;")
-    lines.append(f"  const {idx_t} pk_sgid = ({idx_t})pk_sgid_u;")
-    lines.append(f"  const {idx_t} pk_lane = ({idx_t})pk_lane_u;")
-  lines.append(f"  const {idx_t} pk_sg_m = pk_sgid >> 1;")
-  lines.append(f"  const {idx_t} pk_sg_n = pk_sgid & 1;")
+    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
+    lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})parakeet_ltid.x;")
+    lines.append(f"  const {idx_t} parakeet_sgid = ({idx_t})parakeet_sgid_u;")
+    lines.append(f"  const {idx_t} parakeet_lane = ({idx_t})parakeet_lane_u;")
+  lines.append(f"  const {idx_t} parakeet_sg_m = parakeet_sgid >> 1;")
+  lines.append(f"  const {idx_t} parakeet_sg_n = parakeet_sgid & 1;")
 
   pure_ep = _match_pure_store_epilogue(plan, fold) if (is_cuda and init_val == 0.0) else None
   split_k_out_buf = -1
@@ -1010,47 +1061,49 @@ def _generate_matrix_unit_kernel(
   split_k_enabled = split_k_out_buf >= 0
 
   # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
-  lines.append(f"  const {idx_t} pk_M = ({idx_t})({em.expr(plan.shape[-2])});")
-  lines.append(f"  const {idx_t} pk_N = ({idx_t})({em.expr(plan.shape[-1])});")
-  lines.append(f"  const {idx_t} pk_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
-  lines.append(f"  const {idx_t} pk_nb_n = (pk_N + {bn - 1}) / {bn};")
-  lines.append(f"  const {idx_t} pk_nb_m = (pk_M + {bm - 1}) / {bm};")
+  lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
+  lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.shape[-1])});")
+  lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
+  lines.append(f"  const {idx_t} parakeet_nb_n = (parakeet_N + {bn - 1}) / {bn};")
+  lines.append(f"  const {idx_t} parakeet_nb_m = (parakeet_M + {bm - 1}) / {bm};")
   if split_k_enabled:
-    lines.append(f"  const {idx_t} pk_split_k = pk_csize < -1 ? -pk_csize : (pk_csize > 1 ? pk_csize : 1);")
-    lines.append("  const int pk_sk_ws_mode = (pk_csize < -1);")
-    lines.append(f"  const {idx_t} pk_sk = pk_blk % pk_split_k;")
-    lines.append(f"  const {idx_t} pk_tile_blk = pk_blk / pk_split_k;")
-    blk_expr = "pk_tile_blk"
+    lines.append(
+      f"  const {idx_t} parakeet_split_k = parakeet_csize < -1 ? -parakeet_csize : (parakeet_csize > 1 ? parakeet_csize : 1);"
+    )
+    lines.append("  const int parakeet_sk_ws_mode = (parakeet_csize < -1);")
+    lines.append(f"  const {idx_t} parakeet_sk = parakeet_blk % parakeet_split_k;")
+    lines.append(f"  const {idx_t} parakeet_tile_blk = parakeet_blk / parakeet_split_k;")
+    blk_expr = "parakeet_tile_blk"
   else:
-    blk_expr = "pk_blk"
-  lines.append(f"  const {idx_t} pk_blk_n = {blk_expr} % pk_nb_n;")
-  lines.append(f"  const {idx_t} pk_rem0 = {blk_expr} / pk_nb_n;")
-  lines.append(f"  const {idx_t} pk_blk_m = pk_rem0 % pk_nb_m;")
+    blk_expr = "parakeet_blk"
+  lines.append(f"  const {idx_t} parakeet_blk_n = {blk_expr} % parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
   if len(plan.shape) > 2:
-    lines.append(f"  {idx_t} pk_bflat = pk_rem0 / pk_nb_m;")
+    lines.append(f"  {idx_t} parakeet_bflat = parakeet_rem0 / parakeet_nb_m;")
     batch_dims = plan.shape[:-2]
     batch_vars = plan.index[:-2]
     if split_k_enabled:
       bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
-      lines.append(f"  const {idx_t} pk_batch_mn = ({' * '.join(bprod_terms)}) * pk_M * pk_N;")
+      lines.append(f"  const {idx_t} parakeet_batch_mn = ({' * '.join(bprod_terms)}) * parakeet_M * parakeet_N;")
     for b_idx in range(len(batch_dims) - 1, 0, -1):
       d_expr = em.expr(batch_dims[b_idx])
       bv = batch_vars[b_idx]
-      lines.append(f"  const {idx_t} {bv.name} = pk_bflat % ({idx_t})({d_expr});")
-      lines.append(f"  pk_bflat = pk_bflat / ({idx_t})({d_expr});")
-    lines.append(f"  const {idx_t} {batch_vars[0].name} = pk_bflat;")
+      lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
+      lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
+    lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
   elif split_k_enabled:
-    lines.append(f"  const {idx_t} pk_batch_mn = pk_M * pk_N;")
-  lines.append(f"  const {idx_t} pk_i0 = pk_blk_m * {bm};")
-  lines.append(f"  const {idx_t} pk_j0 = pk_blk_n * {bn};")
+    lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
+  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
+  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
 
   for chk in plan.pre_checks:
     eid = em.error_id(chk.err)
     cargs = [f"({idx_t})({em.expr(a)})" for a in chk.args[:4]]
     cargs += [fail_zero] * (4 - len(cargs))
     lines.append(f"  if (!({em.expr(chk.cond)})) {{")
-    lines.append("    if (pk_M > 0 && pk_N > 0 && pk_tid == 0) {")
-    lines.append(f"      pk_fail(pk_flag, pk_info, {eid}, {', '.join(cargs)});")
+    lines.append("    if (parakeet_M > 0 && parakeet_N > 0 && parakeet_tid == 0) {")
+    lines.append(f"      parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(cargs)});")
     lines.append("    }")
     lines.append("    return;")
     lines.append("  }")
@@ -1060,69 +1113,69 @@ def _generate_matrix_unit_kernel(
   if is_cuda:
     if is_half_mma:
       if use_dyn_smem:
-        lines.append("  PK_EXTERN_SMEM(pk_dyn_smem);")
-        lines.append("  unsigned short* pk_sh_a = (unsigned short*)pk_dyn_smem;")
-        lines.append(f"  unsigned short* pk_sh_b = pk_sh_a + {n_stages * a_size};")
+        lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+        lines.append("  unsigned short* parakeet_sh_a = (unsigned short*)parakeet_dyn_smem;")
+        lines.append(f"  unsigned short* parakeet_sh_b = parakeet_sh_a + {n_stages * a_size};")
       else:
-        lines.append(f"  __align__(16) __shared__ unsigned short pk_sh_a[{n_stages}][{a_size}];")
-        lines.append(f"  __align__(16) __shared__ unsigned short pk_sh_b[{n_stages}][{b_size}];")
+        lines.append(f"  __align__(16) __shared__ unsigned short parakeet_sh_a[{n_stages}][{a_size}];")
+        lines.append(f"  __align__(16) __shared__ unsigned short parakeet_sh_b[{n_stages}][{b_size}];")
       lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800")
-      lines.append("  __shared__ unsigned short pk_ldm_sim[8][32][8];")
-      lines.append("  __shared__ float pk_mma_a[8][16][16];")
-      lines.append("  __shared__ float pk_mma_b[8][16][8];")
+      lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
+      lines.append("  __shared__ float parakeet_mma_a[8][16][16];")
+      lines.append("  __shared__ float parakeet_mma_b[8][16][8];")
       lines.append("#endif")
     elif use_dyn_smem:
-      lines.append("  PK_EXTERN_SMEM(pk_dyn_smem);")
-      lines.append("  float* pk_sh_a = pk_dyn_smem;")
-      lines.append(f"  float* pk_sh_b = pk_dyn_smem + {n_stages * a_size};")
+      lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+      lines.append("  float* parakeet_sh_a = parakeet_dyn_smem;")
+      lines.append(f"  float* parakeet_sh_b = parakeet_dyn_smem + {n_stages * a_size};")
     else:
-      lines.append(f"  __align__(16) __shared__ float pk_sh_a[{n_stages}][{a_size}];")
-      lines.append(f"  __align__(16) __shared__ float pk_sh_b[{n_stages}][{b_size}];")
+      lines.append(f"  __align__(16) __shared__ float parakeet_sh_a[{n_stages}][{a_size}];")
+      lines.append(f"  __align__(16) __shared__ float parakeet_sh_b[{n_stages}][{b_size}];")
   else:
-    lines.append(f"  {sh_qual} float pk_sh_a[{a_size}];")
-    lines.append(f"  {sh_qual} float pk_sh_b[{b_size}];")
+    lines.append(f"  {sh_qual} float parakeet_sh_a[{a_size}];")
+    lines.append(f"  {sh_qual} float parakeet_sh_b[{b_size}];")
 
   init_lit = repr(float(init_val)) + ("f" if is_cuda else "")
   n_tiles_8 = r_n * 2  # each 16x16 logical tile = two 16x8 mma.sync.aligned.m16n8k8 tiles
   if is_cuda:
-    lines.append("  const int pk_grp = (int)(pk_lane >> 2);")
-    lines.append("  const int pk_tid4 = (int)(pk_lane & 3);")
-    lines.append(f"  float pk_c[{r_m}][{n_tiles_8}][4];")
+    lines.append("  const int parakeet_grp = (int)(parakeet_lane >> 2);")
+    lines.append("  const int parakeet_tid4 = (int)(parakeet_lane & 3);")
+    lines.append(f"  float parakeet_c[{r_m}][{n_tiles_8}][4];")
     lines.append("  #pragma unroll")
-    lines.append(f"  for (int pk_rm = 0; pk_rm < {r_m}; ++pk_rm) {{")
+    lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
     lines.append("    #pragma unroll")
-    lines.append(f"    for (int pk_rn = 0; pk_rn < {n_tiles_8}; ++pk_rn) {{")
-    lines.append(f"      pk_c[pk_rm][pk_rn][0] = {init_lit};")
-    lines.append(f"      pk_c[pk_rm][pk_rn][1] = {init_lit};")
-    lines.append(f"      pk_c[pk_rm][pk_rn][2] = {init_lit};")
-    lines.append(f"      pk_c[pk_rm][pk_rn][3] = {init_lit};")
+    lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
+    lines.append(f"      parakeet_c[parakeet_rm][parakeet_rn][0] = {init_lit};")
+    lines.append(f"      parakeet_c[parakeet_rm][parakeet_rn][1] = {init_lit};")
+    lines.append(f"      parakeet_c[parakeet_rm][parakeet_rn][2] = {init_lit};")
+    lines.append(f"      parakeet_c[parakeet_rm][parakeet_rn][3] = {init_lit};")
     lines.append("    }")
     lines.append("  }")
   else:
-    lines.append("  simdgroup_float8x8 pk_c[4][4];")
+    lines.append("  simdgroup_float8x8 parakeet_c[4][4];")
     lines.append("  #pragma unroll")
-    lines.append("  for (int pk_rm = 0; pk_rm < 4; ++pk_rm) {")
+    lines.append("  for (int parakeet_rm = 0; parakeet_rm < 4; ++parakeet_rm) {")
     lines.append("    #pragma unroll")
-    lines.append("    for (int pk_rn = 0; pk_rn < 4; ++pk_rn) {")
-    lines.append(f"      pk_c[pk_rm][pk_rn] = make_filled_simdgroup_matrix<float, 8, 8>({init_lit});")
+    lines.append("    for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
+    lines.append(f"      parakeet_c[parakeet_rm][parakeet_rn] = make_filled_simdgroup_matrix<float, 8, 8>({init_lit});")
     lines.append("    }")
     lines.append("  }")
 
   if is_cuda:
     if split_k_enabled:
-      lines.append(f"  const {idx_t} pk_ktiles = (pk_K + {bk - 1}) / {bk};")
-      lines.append(f"  const {idx_t} pk_kt_per = (pk_ktiles + pk_split_k - 1) / pk_split_k;")
-      lines.append(f"  const {idx_t} pk_k_start = (pk_sk * pk_kt_per) * {bk};")
-      lines.append(f"  const {idx_t} pk_k_end = min(pk_K, ((pk_sk + 1) * pk_kt_per) * {bk});")
-      lines.append("  if (!pk_sk_ws_mode && pk_split_k > 1 && pk_k_start >= pk_K) return;")
+      lines.append(f"  const {idx_t} parakeet_ktiles = (parakeet_K + {bk - 1}) / {bk};")
+      lines.append(f"  const {idx_t} parakeet_kt_per = (parakeet_ktiles + parakeet_split_k - 1) / parakeet_split_k;")
+      lines.append(f"  const {idx_t} parakeet_k_start = (parakeet_sk * parakeet_kt_per) * {bk};")
+      lines.append(f"  const {idx_t} parakeet_k_end = min(parakeet_K, ((parakeet_sk + 1) * parakeet_kt_per) * {bk});")
+      lines.append("  if (!parakeet_sk_ws_mode && parakeet_split_k > 1 && parakeet_k_start >= parakeet_K) return;")
     else:
-      lines.append(f"  const {idx_t} pk_k_start = 0;")
-      lines.append(f"  const {idx_t} pk_k_end = pk_K;")
+      lines.append(f"  const {idx_t} parakeet_k_start = 0;")
+      lines.append(f"  const {idx_t} parakeet_k_end = parakeet_K;")
 
     a_slow_v, a_fast_v = (st_row.index[1], st_row.index[0]) if a_col_major else (st_row.index[0], st_row.index[1])
     b_slow_v, b_fast_v = (st_col.index[0], st_col.index[1]) if b_col_major else (st_col.index[1], st_col.index[0])
-    a_slow_lim, a_fast_lim = ("pk_K", "pk_M") if a_col_major else ("pk_M", "pk_K")
-    b_slow_lim, b_fast_lim = ("pk_N", "pk_K") if b_col_major else ("pk_K", "pk_N")
+    a_slow_lim, a_fast_lim = ("parakeet_K", "parakeet_M") if a_col_major else ("parakeet_M", "parakeet_K")
+    b_slow_lim, b_fast_lim = ("parakeet_N", "parakeet_K") if b_col_major else ("parakeet_K", "parakeet_N")
 
     # Shape-divisibility facts for Hielscher's interior f^k fast path
     m_div_bm = isinstance(plan.shape[-2], ir.Const) and int(plan.shape[-2].value) % bm == 0
@@ -1153,15 +1206,15 @@ def _generate_matrix_unit_kernel(
       _emit_cuda_wmma_stage_load(
         em,
         st_row,
-        "pk_sh_a",
+        "parakeet_sh_a",
         stg_expr,
         a_slow,
         a_fast,
         a_stride,
         a_slow_v,
         a_fast_v,
-        k_expr if a_col_major else "pk_i0",
-        "pk_i0" if a_col_major else k_expr,
+        k_expr if a_col_major else "parakeet_i0",
+        "parakeet_i0" if a_col_major else k_expr,
         a_slow_lim,
         a_fast_lim,
         threads,
@@ -1179,15 +1232,15 @@ def _generate_matrix_unit_kernel(
       _emit_cuda_wmma_stage_load(
         em,
         st_col,
-        "pk_sh_b",
+        "parakeet_sh_b",
         stg_expr,
         b_slow,
         b_fast,
         b_stride,
         b_slow_v,
         b_fast_v,
-        "pk_j0" if b_col_major else k_expr,
-        k_expr if b_col_major else "pk_j0",
+        "parakeet_j0" if b_col_major else k_expr,
+        k_expr if b_col_major else "parakeet_j0",
         b_slow_lim,
         b_fast_lim,
         threads,
@@ -1203,86 +1256,90 @@ def _generate_matrix_unit_kernel(
         low_inner=col_low_inner,
       )
 
-    lines.append("  if (pk_k_start < pk_k_end) {")
+    lines.append("  if (parakeet_k_start < parakeet_k_end) {")
     if n_stages == 3:
       # 3-stage software pipeline (CUTLASS-style): prefetch stages 0 & 1, then wait_group 1
       lines.append("    {")
-      _emit_ab_stage("0", "pk_k_start", "      ")
-      lines.append("      pk_cp_async_commit();")
-      lines.append(f"      const {idx_t} pk_k1 = pk_k_start + {bk};")
-      lines.append("      if (pk_k1 < pk_k_end) {")
-      _emit_ab_stage("1", "pk_k1", "        ")
+      _emit_ab_stage("0", "parakeet_k_start", "      ")
+      lines.append("      parakeet_cp_async_commit();")
+      lines.append(f"      const {idx_t} parakeet_k1 = parakeet_k_start + {bk};")
+      lines.append("      if (parakeet_k1 < parakeet_k_end) {")
+      _emit_ab_stage("1", "parakeet_k1", "        ")
       lines.append("      }")
-      lines.append("      pk_cp_async_commit();")
-      lines.append("      pk_cp_async_wait_1();")
+      lines.append("      parakeet_cp_async_commit();")
+      lines.append("      parakeet_cp_async_wait_1();")
       lines.append(f"      {barrier}")
       lines.append("    }")
-      lines.append("    int pk_stage = 0;")
-      lines.append(f"    for ({idx_t} pk_k0 = pk_k_start; pk_k0 < pk_k_end; pk_k0 += {bk}) {{")
-      lines.append(f"      const {idx_t} pk_k_pref = pk_k0 + {2 * bk};")
-      lines.append("      const int pk_pref_stage = (pk_stage == 0) ? 2 : (pk_stage - 1);")
-      lines.append("      if (pk_k_pref < pk_k_end) {")
-      _emit_ab_stage("pk_pref_stage", "pk_k_pref", "        ")
+      lines.append("    int parakeet_stage = 0;")
+      lines.append(
+        f"    for ({idx_t} parakeet_k0 = parakeet_k_start; parakeet_k0 < parakeet_k_end; parakeet_k0 += {bk}) {{"
+      )
+      lines.append(f"      const {idx_t} parakeet_k_pref = parakeet_k0 + {2 * bk};")
+      lines.append("      const int parakeet_pref_stage = (parakeet_stage == 0) ? 2 : (parakeet_stage - 1);")
+      lines.append("      if (parakeet_k_pref < parakeet_k_end) {")
+      _emit_ab_stage("parakeet_pref_stage", "parakeet_k_pref", "        ")
       lines.append("      }")
-      lines.append("      pk_cp_async_commit();")
+      lines.append("      parakeet_cp_async_commit();")
     else:
       # 2-stage fallback for 48 KiB SMEM GPUs
       lines.append("    {")
-      _emit_ab_stage("0", "pk_k_start", "      ")
-      lines.append("      pk_cp_async_commit();")
-      lines.append("      pk_cp_async_wait();")
+      _emit_ab_stage("0", "parakeet_k_start", "      ")
+      lines.append("      parakeet_cp_async_commit();")
+      lines.append("      parakeet_cp_async_wait();")
       lines.append(f"      {barrier}")
       lines.append("    }")
-      lines.append("    int pk_stage = 0;")
-      lines.append(f"    for ({idx_t} pk_k0 = pk_k_start; pk_k0 < pk_k_end; pk_k0 += {bk}) {{")
-      lines.append(f"      const {idx_t} pk_k_next = pk_k0 + {bk};")
-      lines.append("      const int pk_next = pk_stage ^ 1;")
-      lines.append("      if (pk_k_next < pk_k_end) {")
-      _emit_ab_stage("pk_next", "pk_k_next", "        ")
-      lines.append("        pk_cp_async_commit();")
+      lines.append("    int parakeet_stage = 0;")
+      lines.append(
+        f"    for ({idx_t} parakeet_k0 = parakeet_k_start; parakeet_k0 < parakeet_k_end; parakeet_k0 += {bk}) {{"
+      )
+      lines.append(f"      const {idx_t} parakeet_k_next = parakeet_k0 + {bk};")
+      lines.append("      const int parakeet_next = parakeet_stage ^ 1;")
+      lines.append("      if (parakeet_k_next < parakeet_k_end) {")
+      _emit_ab_stage("parakeet_next", "parakeet_k_next", "        ")
+      lines.append("        parakeet_cp_async_commit();")
       lines.append("      }")
 
     if is_half_mma:
       lines.append("      #pragma unroll")
-      lines.append(f"      for ({idx_t} pk_tk = 0; pk_tk < {bk}; pk_tk += 16) {{")
-      lines.append(f"        unsigned int pk_fa[{r_m}][4];")
-      lines.append(f"        unsigned int pk_fb[{n_tiles_8}][2];")
+      lines.append(f"      for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 16) {{")
+      lines.append(f"        unsigned int parakeet_fa[{r_m}][4];")
+      lines.append(f"        unsigned int parakeet_fb[{n_tiles_8}][2];")
       for rm in range(r_m):
-        am = f"pk_sg_m * {warp_m} + {rm * 16}"
+        am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
         if a_col_major:
-          a_r = "pk_tk + ((pk_lane >> 4) << 3) + (pk_lane & 7)"
-          a_c = f"{am} + (((pk_lane >> 3) & 1) << 3)"
+          a_r = "parakeet_tk + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
+          a_c = f"{am} + (((parakeet_lane >> 3) & 1) << 3)"
         else:
-          a_r = f"{am} + (pk_lane & 15)"
-          a_c = "pk_tk + ((pk_lane >> 4) << 3)"
-        a_ptr = f"&{_sh_rd('pk_sh_a', 'pk_stage', a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
+          a_r = f"{am} + (parakeet_lane & 15)"
+          a_c = "parakeet_tk + ((parakeet_lane >> 4) << 3)"
+        a_ptr = f"&{_sh_rd('parakeet_sh_a', 'parakeet_stage', a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
         _emit_cuda_ldmatrix_x4(
           lines,
           a_ptr,
-          f"pk_fa[{rm}][0]",
-          f"pk_fa[{rm}][1]",
-          f"pk_fa[{rm}][2]",
-          f"pk_fa[{rm}][3]",
+          f"parakeet_fa[{rm}][0]",
+          f"parakeet_fa[{rm}][1]",
+          f"parakeet_fa[{rm}][2]",
+          f"parakeet_fa[{rm}][3]",
           trans=a_col_major,
           pad="        ",
         )
       # Each pair of adjacent 16x8 B tiles (16x16 total) loads in one ldmatrix.x4!
       for rp in range(r_n):
-        bn_off = f"pk_sg_n * {warp_n} + {rp * 16}"
+        bn_off = f"parakeet_sg_n * {warp_n} + {rp * 16}"
         if b_col_major:
-          b_r = f"{bn_off} + ((pk_lane >> 4) << 3) + (pk_lane & 7)"
-          b_c = "pk_tk + (((pk_lane >> 3) & 1) << 3)"
+          b_r = f"{bn_off} + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
+          b_c = "parakeet_tk + (((parakeet_lane >> 3) & 1) << 3)"
         else:
-          b_r = "pk_tk + (pk_lane & 15)"
-          b_c = f"{bn_off} + ((pk_lane >> 4) << 3)"
-        b_ptr = f"&{_sh_rd('pk_sh_b', 'pk_stage', b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
+          b_r = "parakeet_tk + (parakeet_lane & 15)"
+          b_c = f"{bn_off} + ((parakeet_lane >> 4) << 3)"
+        b_ptr = f"&{_sh_rd('parakeet_sh_b', 'parakeet_stage', b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
         _emit_cuda_ldmatrix_x4(
           lines,
           b_ptr,
-          f"pk_fb[{2 * rp}][0]",
-          f"pk_fb[{2 * rp}][1]",
-          f"pk_fb[{2 * rp + 1}][0]",
-          f"pk_fb[{2 * rp + 1}][1]",
+          f"parakeet_fb[{2 * rp}][0]",
+          f"parakeet_fb[{2 * rp}][1]",
+          f"parakeet_fb[{2 * rp + 1}][0]",
+          f"parakeet_fb[{2 * rp + 1}][1]",
           trans=(not b_col_major),
           pad="        ",
         )
@@ -1292,148 +1349,152 @@ def _generate_matrix_unit_kernel(
       lines.append("      }")
     else:
       lines.append("      #pragma unroll")
-      lines.append(f"      for ({idx_t} pk_tk = 0; pk_tk < {bk}; pk_tk += 8) {{")
-      lines.append(f"        unsigned int pk_fa[{r_m}][4];")
-      lines.append(f"        unsigned int pk_fb[{n_tiles_8}][2];")
+      lines.append(f"      for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
+      lines.append(f"        unsigned int parakeet_fa[{r_m}][4];")
+      lines.append(f"        unsigned int parakeet_fb[{n_tiles_8}][2];")
       for rm in range(r_m):
-        am = f"pk_sg_m * {warp_m} + {rm * 16}"
+        am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
         if a_col_major:
-          r0, r1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
-          c0, c1 = f"{am} + pk_grp", f"{am} + pk_grp + 8"
+          r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
+          c0, c1 = f"{am} + parakeet_grp", f"{am} + parakeet_grp + 8"
           lines.append(
-            f"        pk_fa[{rm}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
           )
           lines.append(
-            f"        pk_fa[{rm}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
           )
           lines.append(
-            f"        pk_fa[{rm}][2] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][2] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
           )
           lines.append(
-            f"        pk_fa[{rm}][3] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][3] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
           )
         else:
-          r0, r1 = f"{am} + pk_grp", f"{am} + pk_grp + 8"
-          c0, c1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
+          r0, r1 = f"{am} + parakeet_grp", f"{am} + parakeet_grp + 8"
+          c0, c1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
           lines.append(
-            f"        pk_fa[{rm}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
           )
           lines.append(
-            f"        pk_fa[{rm}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
           )
           lines.append(
-            f"        pk_fa[{rm}][2] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][2] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
           )
           lines.append(
-            f"        pk_fa[{rm}][3] = pk_f32_to_tf32({_sh_rd('pk_sh_a', 'pk_stage', r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+            f"        parakeet_fa[{rm}][3] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
           )
       for rn in range(n_tiles_8):
-        bn_off = f"pk_sg_n * {warp_n} + {rn * 8}"
+        bn_off = f"parakeet_sg_n * {warp_n} + {rn * 8}"
         if b_col_major:
-          r0 = f"{bn_off} + pk_grp"
-          c0, c1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
+          r0 = f"{bn_off} + parakeet_grp"
+          c0, c1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
           lines.append(
-            f"        pk_fb[{rn}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+            f"        parakeet_fb[{rn}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', 'parakeet_stage', r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
           )
           lines.append(
-            f"        pk_fb[{rn}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r0, c1, b_stride, b_swiz_mode, b_flat_sz)});"
+            f"        parakeet_fb[{rn}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', 'parakeet_stage', r0, c1, b_stride, b_swiz_mode, b_flat_sz)});"
           )
         else:
-          r0, r1 = "pk_tk + pk_tid4", "pk_tk + pk_tid4 + 4"
-          c0 = f"{bn_off} + pk_grp"
+          r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
+          c0 = f"{bn_off} + parakeet_grp"
           lines.append(
-            f"        pk_fb[{rn}][0] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+            f"        parakeet_fb[{rn}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', 'parakeet_stage', r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
           )
           lines.append(
-            f"        pk_fb[{rn}][1] = pk_f32_to_tf32({_sh_rd('pk_sh_b', 'pk_stage', r1, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+            f"        parakeet_fb[{rn}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', 'parakeet_stage', r1, c0, b_stride, b_swiz_mode, b_flat_sz)});"
           )
       for rm in range(r_m):
         for rn in range(n_tiles_8):
           lines.append(
-            f"        pk_mma_m16n8k8_tf32("
-            f"pk_c[{rm}][{rn}][0], pk_c[{rm}][{rn}][1], pk_c[{rm}][{rn}][2], pk_c[{rm}][{rn}][3], "
-            f"pk_fa[{rm}][0], pk_fa[{rm}][1], pk_fa[{rm}][2], pk_fa[{rm}][3], "
-            f"pk_fb[{rn}][0], pk_fb[{rn}][1], "
-            f"pk_c[{rm}][{rn}][0], pk_c[{rm}][{rn}][1], pk_c[{rm}][{rn}][2], pk_c[{rm}][{rn}][3]);"
+            f"        parakeet_mma_m16n8k8_tf32("
+            f"parakeet_c[{rm}][{rn}][0], parakeet_c[{rm}][{rn}][1], parakeet_c[{rm}][{rn}][2], parakeet_c[{rm}][{rn}][3], "
+            f"parakeet_fa[{rm}][0], parakeet_fa[{rm}][1], parakeet_fa[{rm}][2], parakeet_fa[{rm}][3], "
+            f"parakeet_fb[{rn}][0], parakeet_fb[{rn}][1], "
+            f"parakeet_c[{rm}][{rn}][0], parakeet_c[{rm}][{rn}][1], parakeet_c[{rm}][{rn}][2], parakeet_c[{rm}][{rn}][3]);"
           )
       lines.append("      }")
     if n_stages == 3:
-      lines.append(f"      if (pk_k0 + {bk} < pk_k_end) {{")
-      lines.append("        pk_cp_async_wait_1();")
+      lines.append(f"      if (parakeet_k0 + {bk} < parakeet_k_end) {{")
+      lines.append("        parakeet_cp_async_wait_1();")
       lines.append(f"        {barrier}")
       lines.append("      }")
-      lines.append("      pk_stage = (pk_stage == 2) ? 0 : (pk_stage + 1);")
+      lines.append("      parakeet_stage = (parakeet_stage == 2) ? 0 : (parakeet_stage + 1);")
     else:
-      lines.append("      if (pk_k_next < pk_k_end) {")
-      lines.append("        pk_cp_async_wait();")
+      lines.append("      if (parakeet_k_next < parakeet_k_end) {")
+      lines.append("        parakeet_cp_async_wait();")
       lines.append(f"        {barrier}")
       lines.append("      }")
-      lines.append("      pk_stage = pk_next;")
+      lines.append("      parakeet_stage = parakeet_next;")
     lines.append("    }")
     lines.append("  }")
   else:
     bm_shift = bm.bit_length() - 1
     bn_shift = bn.bit_length() - 1
-    lines.append(f"  for ({idx_t} pk_k0 = 0; pk_k0 < pk_K; pk_k0 += {bk}) {{")
+    lines.append(f"  for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
     # Cooperative load of row stage A[BM x BK] (coalesced along whichever of i/k is unit-stride)
-    lines.append(f"    for ({idx_t} pk_idx = pk_tid; pk_idx < {bm * bk}; pk_idx += {threads}) {{")
+    lines.append(
+      f"    for ({idx_t} parakeet_idx = parakeet_tid; parakeet_idx < {bm * bk}; parakeet_idx += {threads}) {{"
+    )
     if row_d0_fast:
-      lines.append(f"      const {idx_t} pk_tk = pk_idx >> {bm_shift};")
-      lines.append(f"      const {idx_t} pk_ti = pk_idx & {bm - 1};")
+      lines.append(f"      const {idx_t} parakeet_tk = parakeet_idx >> {bm_shift};")
+      lines.append(f"      const {idx_t} parakeet_ti = parakeet_idx & {bm - 1};")
     else:
-      lines.append(f"      const {idx_t} pk_ti = pk_idx >> {bk_shift};")
-      lines.append(f"      const {idx_t} pk_tk = pk_idx & {bk - 1};")
-    lines.append(f"      const {idx_t} {st_row.index[0].name} = pk_i0 + pk_ti;")
-    lines.append(f"      const {idx_t} {st_row.index[1].name} = pk_k0 + pk_tk;")
-    lines.append(f"      if ({st_row.index[0].name} < pk_M && {st_row.index[1].name} < pk_K) {{")
+      lines.append(f"      const {idx_t} parakeet_ti = parakeet_idx >> {bk_shift};")
+      lines.append(f"      const {idx_t} parakeet_tk = parakeet_idx & {bk - 1};")
+    lines.append(f"      const {idx_t} {st_row.index[0].name} = parakeet_i0 + parakeet_ti;")
+    lines.append(f"      const {idx_t} {st_row.index[1].name} = parakeet_k0 + parakeet_tk;")
+    lines.append(f"      if ({st_row.index[0].name} < parakeet_M && {st_row.index[1].name} < parakeet_K) {{")
     _emit_decl_locals(em, st_row.body, {st_row.index[0].uid, st_row.index[1].uid}, lines, "        ")
     em.block(st_row.body, lines, 4)
-    lines.append(f"        pk_sh_a[pk_ti * {a_stride} + pk_tk] = (float)({em.expr(st_row.value)});")
+    lines.append(f"        parakeet_sh_a[parakeet_ti * {a_stride} + parakeet_tk] = (float)({em.expr(st_row.value)});")
     lines.append("      } else {")
-    lines.append(f"        pk_sh_a[pk_ti * {a_stride} + pk_tk] = 0.0f;")
+    lines.append(f"        parakeet_sh_a[parakeet_ti * {a_stride} + parakeet_tk] = 0.0f;")
     lines.append("      }")
     lines.append("    }")
     # Cooperative load of col stage B (coalesced along whichever of j/k is unit-stride)
-    lines.append(f"    for ({idx_t} pk_idx = pk_tid; pk_idx < {bn * bk}; pk_idx += {threads}) {{")
+    lines.append(
+      f"    for ({idx_t} parakeet_idx = parakeet_tid; parakeet_idx < {bn * bk}; parakeet_idx += {threads}) {{"
+    )
     if col_d0_fast:
-      lines.append(f"      const {idx_t} pk_tk = pk_idx >> {bn_shift};")
-      lines.append(f"      const {idx_t} pk_tj = pk_idx & {bn - 1};")
+      lines.append(f"      const {idx_t} parakeet_tk = parakeet_idx >> {bn_shift};")
+      lines.append(f"      const {idx_t} parakeet_tj = parakeet_idx & {bn - 1};")
     else:
-      lines.append(f"      const {idx_t} pk_tj = pk_idx >> {bk_shift};")
-      lines.append(f"      const {idx_t} pk_tk = pk_idx & {bk - 1};")
-    lines.append(f"      const {idx_t} {st_col.index[0].name} = pk_j0 + pk_tj;")
-    lines.append(f"      const {idx_t} {st_col.index[1].name} = pk_k0 + pk_tk;")
-    lines.append(f"      if ({st_col.index[0].name} < pk_N && {st_col.index[1].name} < pk_K) {{")
+      lines.append(f"      const {idx_t} parakeet_tj = parakeet_idx >> {bk_shift};")
+      lines.append(f"      const {idx_t} parakeet_tk = parakeet_idx & {bk - 1};")
+    lines.append(f"      const {idx_t} {st_col.index[0].name} = parakeet_j0 + parakeet_tj;")
+    lines.append(f"      const {idx_t} {st_col.index[1].name} = parakeet_k0 + parakeet_tk;")
+    lines.append(f"      if ({st_col.index[0].name} < parakeet_N && {st_col.index[1].name} < parakeet_K) {{")
     _emit_decl_locals(em, st_col.body, {st_col.index[0].uid, st_col.index[1].uid}, lines, "        ")
     em.block(st_col.body, lines, 4)
-    lines.append(f"        pk_sh_b[pk_tj * {b_stride} + pk_tk] = (float)({em.expr(st_col.value)});")
+    lines.append(f"        parakeet_sh_b[parakeet_tj * {b_stride} + parakeet_tk] = (float)({em.expr(st_col.value)});")
     lines.append("      } else {")
-    lines.append(f"        pk_sh_b[pk_tj * {b_stride} + pk_tk] = 0.0f;")
+    lines.append(f"        parakeet_sh_b[parakeet_tj * {b_stride} + parakeet_tk] = 0.0f;")
     lines.append("      }")
     lines.append("    }")
     lines.append(f"    {barrier}")
     lines.append("    #pragma unroll")
-    lines.append(f"    for ({idx_t} pk_tk = 0; pk_tk < {bk}; pk_tk += 8) {{")
-    lines.append("      simdgroup_float8x8 pk_fa[4];")
-    lines.append("      simdgroup_float8x8 pk_fb[4];")
+    lines.append(f"    for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
+    lines.append("      simdgroup_float8x8 parakeet_fa[4];")
+    lines.append("      simdgroup_float8x8 parakeet_fb[4];")
     for rm in range(4):
       lines.append(
-        f"      simdgroup_load(pk_fa[{rm}], &pk_sh_a[(pk_sg_m * 32 + {rm * 8}) * {a_stride} + pk_tk], {a_stride});"
+        f"      simdgroup_load(parakeet_fa[{rm}], &parakeet_sh_a[(parakeet_sg_m * 32 + {rm * 8}) * {a_stride} + parakeet_tk], {a_stride});"
       )
     for rn in range(4):
       lines.append(
-        f"      simdgroup_load(pk_fb[{rn}], &pk_sh_b[(pk_sg_n * 32 + {rn * 8}) * {b_stride} + pk_tk], {b_stride}, ulong2(0, 0), true);"
+        f"      simdgroup_load(parakeet_fb[{rn}], &parakeet_sh_b[(parakeet_sg_n * 32 + {rn * 8}) * {b_stride} + parakeet_tk], {b_stride}, ulong2(0, 0), true);"
       )
     for rm in range(4):
       for rn in range(4):
         lines.append(
-          f"      simdgroup_multiply_accumulate(pk_c[{rm}][{rn}], pk_fa[{rm}], pk_fb[{rn}], pk_c[{rm}][{rn}]);"
+          f"      simdgroup_multiply_accumulate(parakeet_c[{rm}][{rn}], parakeet_fa[{rm}], parakeet_fb[{rn}], parakeet_c[{rm}][{rn}]);"
         )
     lines.append("    }")
     lines.append(f"    {barrier}")
     lines.append("  }")
 
-  # Epilogue: stage tiles through dead pk_sh_a[0] and run plan.after
+  # Epilogue: stage tiles through dead parakeet_sh_a[0] and run plan.after
   epilogue_before = _collect_epilogue_before(plan.before, plan.after)
   epilogue_stmts = epilogue_before + plan.after
   i_var, j_var = plan.index[-2], plan.index[-1]
@@ -1462,72 +1523,74 @@ def _generate_matrix_unit_kernel(
       st_idx = em.expr(store_ep.index)
       st_buf = em.data(store_ep.buf)
       lines.append("  #pragma unroll")
-      lines.append(f"  for (int pk_rm = 0; pk_rm < {r_m}; ++pk_rm) {{")
+      lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
       lines.append("    #pragma unroll")
-      lines.append(f"    for (int pk_rn = 0; pk_rn < {n_tiles_8}; ++pk_rn) {{")
-      lines.append(f"      const {idx_t} {j_var.name} = pk_j0 + pk_sg_n * {warp_n} + pk_rn * 8 + (pk_tid4 << 1);")
-      lines.append("      #pragma unroll")
-      lines.append("      for (int pk_er = 0; pk_er < 2; ++pk_er) {")
+      lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
       lines.append(
-        f"        const {idx_t} {i_var.name} = pk_i0 + pk_sg_m * {warp_m} + pk_rm * 16 + pk_grp + (pk_er << 3);"
+        f"      const {idx_t} {j_var.name} = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1);"
       )
-      lines.append("        const float pk_v0 = pk_c[pk_rm][pk_rn][pk_er * 2];")
-      lines.append("        const float pk_v1 = pk_c[pk_rm][pk_rn][pk_er * 2 + 1];")
-      lines.append(f"        const {idx_t} pk_ep_off = ({st_idx});")
+      lines.append("      #pragma unroll")
+      lines.append("      for (int parakeet_er = 0; parakeet_er < 2; ++parakeet_er) {")
+      lines.append(
+        f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + (parakeet_er << 3);"
+      )
+      lines.append("        const float parakeet_v0 = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2];")
+      lines.append("        const float parakeet_v1 = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2 + 1];")
+      lines.append(f"        const {idx_t} parakeet_ep_off = ({st_idx});")
       if split_k_enabled:
-        lines.append("        if (pk_sk_ws_mode) {")
-        lines.append(f"          float* pk_dp = &{st_buf}[pk_sk * pk_batch_mn + pk_ep_off];")
-        lines.append("          if ((((unsigned long long)pk_dp) & 7ULL) == 0ULL) {")
-        lines.append("            *(float2*)pk_dp = make_float2(pk_v0, pk_v1);")
+        lines.append("        if (parakeet_sk_ws_mode) {")
+        lines.append(f"          float* parakeet_dp = &{st_buf}[parakeet_sk * parakeet_batch_mn + parakeet_ep_off];")
+        lines.append("          if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+        lines.append("            *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
         lines.append("          } else {")
-        lines.append("            pk_dp[0] = pk_v0; pk_dp[1] = pk_v1;")
+        lines.append("            parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
         lines.append("          }")
-        lines.append("        } else if (pk_split_k > 1) {")
-        lines.append(f"          atomicAdd(&{st_buf}[pk_ep_off], pk_v0);")
-        lines.append(f"          atomicAdd(&{st_buf}[pk_ep_off + 1], pk_v1);")
+        lines.append("        } else if (parakeet_split_k > 1) {")
+        lines.append(f"          atomicAdd(&{st_buf}[parakeet_ep_off], parakeet_v0);")
+        lines.append(f"          atomicAdd(&{st_buf}[parakeet_ep_off + 1], parakeet_v1);")
         lines.append("        } else {")
-        lines.append(f"          float* pk_dp = &{st_buf}[pk_ep_off];")
-        lines.append("          if ((((unsigned long long)pk_dp) & 7ULL) == 0ULL) {")
-        lines.append("            *(float2*)pk_dp = make_float2(pk_v0, pk_v1);")
+        lines.append(f"          float* parakeet_dp = &{st_buf}[parakeet_ep_off];")
+        lines.append("          if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+        lines.append("            *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
         lines.append("          } else {")
-        lines.append("            pk_dp[0] = pk_v0; pk_dp[1] = pk_v1;")
+        lines.append("            parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
         lines.append("          }")
         lines.append("        }")
       else:
-        lines.append(f"        float* pk_dp = &{st_buf}[pk_ep_off];")
-        lines.append("        if ((((unsigned long long)pk_dp) & 7ULL) == 0ULL) {")
-        lines.append("          *(float2*)pk_dp = make_float2(pk_v0, pk_v1);")
+        lines.append(f"        float* parakeet_dp = &{st_buf}[parakeet_ep_off];")
+        lines.append("        if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+        lines.append("          *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
         lines.append("        } else {")
-        lines.append("          pk_dp[0] = pk_v0; pk_dp[1] = pk_v1;")
+        lines.append("          parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
         lines.append("        }")
       lines.append("      }")
       lines.append("    }")
       lines.append("  }")
     else:
       lines.append("  #pragma unroll")
-      lines.append(f"  for (int pk_rm = 0; pk_rm < {r_m}; ++pk_rm) {{")
+      lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
       lines.append("    #pragma unroll")
-      lines.append(f"    for (int pk_rn = 0; pk_rn < {n_tiles_8}; ++pk_rn) {{")
+      lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
       lines.append("      #pragma unroll")
-      lines.append("      for (int pk_e = 0; pk_e < 4; ++pk_e) {")
+      lines.append("      for (int parakeet_e = 0; parakeet_e < 4; ++parakeet_e) {")
       lines.append(
-        f"        const {idx_t} {i_var.name} = pk_i0 + pk_sg_m * {warp_m} + pk_rm * 16 + pk_grp + ((pk_e >> 1) << 3);"
+        f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + ((parakeet_e >> 1) << 3);"
       )
       lines.append(
-        f"        const {idx_t} {j_var.name} = pk_j0 + pk_sg_n * {warp_n} + pk_rn * 8 + (pk_tid4 << 1) + (pk_e & 1);"
+        f"        const {idx_t} {j_var.name} = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1) + (parakeet_e & 1);"
       )
       if not ep_full:
-        lines.append(f"        if ({i_var.name} < pk_M && {j_var.name} < pk_N) {{")
-      lines.append(f"{ep_pad}const float {fold.result.name} = pk_c[pk_rm][pk_rn][pk_e];")
+        lines.append(f"        if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
+      lines.append(f"{ep_pad}const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_e];")
       if split_k_enabled and pure_ep is not None:
         prefix_ep, store_ep = pure_ep
         _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
         em.block(prefix_ep, lines, ep_ind)
         st_idx = em.expr(store_ep.index)
         st_val = em.expr(store_ep.value)
-        lines.append(f"{ep_pad}if (pk_sk_ws_mode) {{")
-        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[pk_sk * pk_batch_mn + ({st_idx})] = {st_val};")
-        lines.append(f"{ep_pad}}} else if (pk_split_k > 1) {{")
+        lines.append(f"{ep_pad}if (parakeet_sk_ws_mode) {{")
+        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[parakeet_sk * parakeet_batch_mn + ({st_idx})] = {st_val};")
+        lines.append(f"{ep_pad}}} else if (parakeet_split_k > 1) {{")
         lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
         lines.append(f"{ep_pad}}} else {{")
         lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
@@ -1541,16 +1604,18 @@ def _generate_matrix_unit_kernel(
       lines.append("    }")
       lines.append("  }")
   else:
-    lines.append("  threadgroup float* pk_ep = &pk_sh_a[pk_sgid * 256];")
-    lines.append("  for (int pk_rm = 0; pk_rm < 4; ++pk_rm) {")
+    lines.append("  threadgroup float* parakeet_ep = &parakeet_sh_a[parakeet_sgid * 256];")
+    lines.append("  for (int parakeet_rm = 0; parakeet_rm < 4; ++parakeet_rm) {")
     for rn in range(4):
-      lines.append(f"    simdgroup_store(pk_c[pk_rm][{rn}], pk_ep + {rn * 8}, 32);")
+      lines.append(f"    simdgroup_store(parakeet_c[parakeet_rm][{rn}], parakeet_ep + {rn * 8}, 32);")
     lines.append("    simdgroup_barrier(mem_flags::mem_threadgroup);")
-    lines.append(f"    for ({idx_t} pk_e = pk_lane; pk_e < 256; pk_e += 32) {{")
-    lines.append(f"      const {idx_t} {i_var.name} = pk_i0 + pk_sg_m * 32 + pk_rm * 8 + (pk_e >> 5);")
-    lines.append(f"      const {idx_t} {j_var.name} = pk_j0 + pk_sg_n * 32 + (pk_e & 31);")
-    lines.append(f"      if ({i_var.name} < pk_M && {j_var.name} < pk_N) {{")
-    lines.append(f"        const float {fold.result.name} = pk_ep[pk_e];")
+    lines.append(f"    for ({idx_t} parakeet_e = parakeet_lane; parakeet_e < 256; parakeet_e += 32) {{")
+    lines.append(
+      f"      const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * 32 + parakeet_rm * 8 + (parakeet_e >> 5);"
+    )
+    lines.append(f"      const {idx_t} {j_var.name} = parakeet_j0 + parakeet_sg_n * 32 + (parakeet_e & 31);")
+    lines.append(f"      if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
+    lines.append(f"        const float {fold.result.name} = parakeet_ep[parakeet_e];")
     _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, "        ")
     em.block(epilogue_stmts, lines, 4)
     lines.append("      }")
@@ -1670,12 +1735,12 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
   cols, threads = column_reduce_geometry(plan)
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
-  params = ["long long pk_total", "long long pk_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
-  params += ["int* pk_flag", "long long* pk_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
+  params = ["long long parakeet_total", "long long parakeet_csize", *(f"{em.ctype(v.type)} {v.name}" for v in scalars)]
+  params += ["int* parakeet_flag", "long long* parakeet_info", *(f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs)]
   col = plan.column_index
   lines = [
     prelude,
-    'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {",
+    'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {",
     "  const int tid = threadIdx.x;",
     f"  const long long {col.name} = ((long long)blockIdx.x / {plan.partitions}) * {cols} + tid % {cols};",
     f"  const bool live = {col.name} < {em.expr(plan.columns)};",
@@ -1808,15 +1873,15 @@ def generate_warp_reduce_cuda_kernel(
       em.ctype(f.a.type)
 
   lines: list[str] = [prelude]
-  params = ["long long pk_total", "long long pk_csize"]
+  params = ["long long parakeet_total", "long long parakeet_csize"]
   params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-  params += ["int* pk_flag", "long long* pk_info"]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
   params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-  lines.append('extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {")
-  lines.append("  const long long pk_blk = (long long)blockIdx.x;")
-  lines.append("  const long long pk_tid = (long long)threadIdx.x;")
-  lines.append("  const long long pk_wid = pk_tid >> 5;")
-  lines.append("  const int pk_lane = (int)(pk_tid & 31LL);")
+  lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
+  lines.append("  const long long parakeet_blk = (long long)blockIdx.x;")
+  lines.append("  const long long parakeet_tid = (long long)threadIdx.x;")
+  lines.append("  const long long parakeet_wid = parakeet_tid >> 5;")
+  lines.append("  const int parakeet_lane = (int)(parakeet_tid & 31LL);")
 
   n_div_8 = False
   k_nonempty = False
@@ -1828,39 +1893,39 @@ def generate_warp_reduce_cuda_kernel(
     if kh.exact is not None and 32 <= kh.exact <= 256 and kh.exact % 32 == 0:
       k_unroll_iters = kh.exact // 32
 
-  lines.append(f"  const long long pk_N = (long long)({em.expr(plan.shape[-1])});")
-  lines.append("  const long long pk_nb_n = (pk_N + 7LL) / 8LL;")
-  lines.append("  const long long pk_blk_n = pk_blk % pk_nb_n;")
-  lines.append(f"  const long long {plan.index[-1].name} = pk_blk_n * 8LL + pk_wid;")
+  lines.append(f"  const long long parakeet_N = (long long)({em.expr(plan.shape[-1])});")
+  lines.append("  const long long parakeet_nb_n = (parakeet_N + 7LL) / 8LL;")
+  lines.append("  const long long parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
+  lines.append(f"  const long long {plan.index[-1].name} = parakeet_blk_n * 8LL + parakeet_wid;")
   if not n_div_8:
-    lines.append(f"  if ({plan.index[-1].name} >= pk_N) return;")
+    lines.append(f"  if ({plan.index[-1].name} >= parakeet_N) return;")
 
   if len(plan.shape) >= 2:
-    lines.append("  long long pk_rem = pk_blk / pk_nb_n;")
+    lines.append("  long long parakeet_rem = parakeet_blk / parakeet_nb_n;")
     for ax in range(len(plan.shape) - 2, 0, -1):
       d_e = em.expr(plan.shape[ax])
       iv = plan.index[ax]
-      lines.append(f"  const long long {iv.name} = pk_rem % (long long)({d_e});")
-      lines.append(f"  pk_rem = pk_rem / (long long)({d_e});")
-    lines.append(f"  const long long {plan.index[0].name} = pk_rem;")
+      lines.append(f"  const long long {iv.name} = parakeet_rem % (long long)({d_e});")
+      lines.append(f"  parakeet_rem = parakeet_rem / (long long)({d_e});")
+    lines.append(f"  const long long {plan.index[0].name} = parakeet_rem;")
 
   declared_uids: set[int] = {v.uid for v in plan.index}
   written: set[int] = set()
 
-  # Emit stage-0 prelude before evaluating pk_K: lifted reductions may define k_dim in stage[0].before.
+  # Emit stage-0 prelude before evaluating parakeet_K: lifted reductions may define k_dim in stage[0].before.
   if plan.stages and plan.stages[0].before:
     _emit_decl_locals(em, plan.stages[0].before, declared_uids, lines, "  ")
     em.block(plan.stages[0].before, lines, 1)
     declared_uids |= set(defined_vars(plan.stages[0].before))
 
-  lines.append(f"  const long long pk_K = (long long)({em.expr(plan.k_dim)});")
+  lines.append(f"  const long long parakeet_K = (long long)({em.expr(plan.k_dim)});")
 
   # Empty-reduction check for unseeded folds (e.g. np.max on 0-length axis)
   empty_errs = [f.empty for st in plan.stages for f in st.reduce.folds if f.empty is not None]
   if empty_errs and not k_nonempty:
     eid = em.error_id(empty_errs[0])
-    lines.append("  if (pk_K <= 0LL) {")
-    lines.append(f"    if (pk_lane == 0) pk_fail(pk_flag, pk_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
+    lines.append("  if (parakeet_K <= 0LL) {")
+    lines.append(f"    if (parakeet_lane == 0) parakeet_fail(parakeet_flag, parakeet_info, {eid}, 0LL, 0LL, 0LL, 0LL);")
     lines.append("    return;")
     lines.append("  }")
 
@@ -1873,7 +1938,7 @@ def generate_warp_reduce_cuda_kernel(
       declared_uids |= set(defined_vars(stage.before))
 
     has_unseeded = any(f.op in ("max", "min") for f in folds)
-    acc_vars = [ir.Var(f"pk_acc_{si}_{fi}", f.a.type) for fi, f in enumerate(folds)]
+    acc_vars = [ir.Var(f"parakeet_acc_{si}_{fi}", f.a.type) for fi, f in enumerate(folds)]
     for fi, f in enumerate(folds):
       ct = em.ctype(f.a.type)
       av = acc_vars[fi]
@@ -1881,7 +1946,7 @@ def generate_warp_reduce_cuda_kernel(
         lines.append(f"  {ct} {av.name} = ({ct})1;")
       else:
         lines.append(f"  {ct} {av.name} = ({ct})0;")
-    has_name = f"pk_has_{si}"
+    has_name = f"parakeet_has_{si}"
     if has_unseeded:
       lines.append(f"  int {has_name} = 0;")
 
@@ -1889,10 +1954,12 @@ def generate_warp_reduce_cuda_kernel(
     k_var = red.index[0]
     if k_unroll_iters > 0:
       lines.append("  #pragma unroll")
-      lines.append(f"  for (int pk_ki = 0; pk_ki < {k_unroll_iters}; ++pk_ki) {{")
-      lines.append(f"    const long long {k_var.name} = (long long)pk_ki * 32LL + (long long)pk_lane;")
+      lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {k_unroll_iters}; ++parakeet_ki) {{")
+      lines.append(f"    const long long {k_var.name} = (long long)parakeet_ki * 32LL + (long long)parakeet_lane;")
     else:
-      lines.append(f"  for (long long {k_var.name} = (long long)pk_lane; {k_var.name} < pk_K; {k_var.name} += 32LL) {{")
+      lines.append(
+        f"  for (long long {k_var.name} = (long long)parakeet_lane; {k_var.name} < parakeet_K; {k_var.name} += 32LL) {{"
+      )
     _emit_decl_locals(em, red.body, declared_uids | {k_var.uid}, lines, "    ")
     em.block(red.body, lines, 2)
     for fi, f in enumerate(folds):
@@ -1904,7 +1971,7 @@ def generate_warp_reduce_cuda_kernel(
       elif f.op == "mul":
         lines.append(f"    {av.name} *= ({ct})({ve});")
       else:
-        v_tmp = ir.Var(f"pk_val_{si}_{fi}", f.a.type)
+        v_tmp = ir.Var(f"parakeet_val_{si}_{fi}", f.a.type)
         lines.append(f"    const {ct} {v_tmp.name} = ({ct})({ve});")
         comb = em.expr(ir.Prim(f.op, (av, v_tmp), f.a.type))
         lines.append(f"    {av.name} = {has_name} ? ({comb}) : {v_tmp.name};")
@@ -1914,23 +1981,23 @@ def generate_warp_reduce_cuda_kernel(
 
     # 5-step butterfly warp shuffle reduction (zero shared memory, zero __syncthreads!)
     lines.append("  #pragma unroll")
-    lines.append("  for (int pk_off = 16; pk_off > 0; pk_off >>= 1) {")
+    lines.append("  for (int parakeet_off = 16; parakeet_off > 0; parakeet_off >>= 1) {")
     if has_unseeded:
-      lines.append(f"    const int pk_ohas = pk_shfl_down({has_name}, pk_off);")
+      lines.append(f"    const int parakeet_ohas = parakeet_shfl_down({has_name}, parakeet_off);")
     for fi, f in enumerate(folds):
       ct = em.ctype(f.a.type)
       av = acc_vars[fi]
-      o_tmp = ir.Var(f"pk_o_{si}_{fi}", f.a.type)
-      lines.append(f"    const {ct} {o_tmp.name} = pk_shfl_down({av.name}, pk_off);")
+      o_tmp = ir.Var(f"parakeet_o_{si}_{fi}", f.a.type)
+      lines.append(f"    const {ct} {o_tmp.name} = parakeet_shfl_down({av.name}, parakeet_off);")
       if f.op == "add":
         lines.append(f"    {av.name} += {o_tmp.name};")
       elif f.op == "mul":
         lines.append(f"    {av.name} *= {o_tmp.name};")
       else:
         comb = em.expr(ir.Prim(f.op, (av, o_tmp), f.a.type))
-        lines.append(f"    if (pk_ohas) {av.name} = {has_name} ? ({comb}) : {o_tmp.name};")
+        lines.append(f"    if (parakeet_ohas) {av.name} = {has_name} ? ({comb}) : {o_tmp.name};")
     if has_unseeded:
-      lines.append(f"    {has_name} |= pk_ohas;")
+      lines.append(f"    {has_name} |= parakeet_ohas;")
     lines.append("  }")
 
     # Declare broadcast row scalars at warp scope so all 32 lanes see them after lane 0 computes them
@@ -1942,7 +2009,7 @@ def generate_warp_reduce_cuda_kernel(
         declared_uids.add(bv.uid)
 
     # Lane 0 applies any non-identity init and runs stage.after (scalar row math + write-through stores)
-    lines.append("  if (pk_lane == 0) {")
+    lines.append("  if (parakeet_lane == 0) {")
     fold_res_uids: set[int] = set()
     for fi, f in enumerate(folds):
       ct = em.ctype(f.a.type)
@@ -1958,7 +2025,7 @@ def generate_warp_reduce_cuda_kernel(
           elif f.op == "mul":
             lines.append(f"    {av.name} = ({ct})({init_e}) * {av.name};")
           else:
-            i_tmp = ir.Var(f"pk_init_{si}_{fi}", f.a.type)
+            i_tmp = ir.Var(f"parakeet_init_{si}_{fi}", f.a.type)
             lines.append(f"    const {ct} {i_tmp.name} = ({ct})({init_e});")
             comb = em.expr(ir.Prim(f.op, (i_tmp, av), f.a.type))
             lines.append(f"    {av.name} = {has_name} ? ({comb}) : {i_tmp.name};")
@@ -1971,20 +2038,22 @@ def generate_warp_reduce_cuda_kernel(
     em.block(stage.after, lines, 2)
     lines.append("  }")
     for bv in stage.broadcast_vars:
-      lines.append(f"  {bv.name} = pk_shfl_bcast({bv.name}, 0);")
+      lines.append(f"  {bv.name} = parakeet_shfl_bcast({bv.name}, 0);")
     written |= {s.buf.uid for s in ir.walk_stmts(stage.after) if isinstance(s, ir.Store)}
 
-  # Optional trailing coalesced 1-D row epilogue over pk_K (all 32 warp lanes!)
+  # Optional trailing coalesced 1-D row epilogue over parakeet_K (all 32 warp lanes!)
   if plan.epilogue is not None:
     ep = plan.epilogue
     ep_k = ep.index[0]
     ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
     if k_unroll_iters > 0:
       lines.append("  #pragma unroll")
-      lines.append(f"  for (int pk_ki = 0; pk_ki < {k_unroll_iters}; ++pk_ki) {{")
-      lines.append(f"    const long long {ep_k.name} = (long long)pk_ki * 32LL + (long long)pk_lane;")
+      lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {k_unroll_iters}; ++parakeet_ki) {{")
+      lines.append(f"    const long long {ep_k.name} = (long long)parakeet_ki * 32LL + (long long)parakeet_lane;")
     else:
-      lines.append(f"  for (long long {ep_k.name} = (long long)pk_lane; {ep_k.name} < pk_K; {ep_k.name} += 32LL) {{")
+      lines.append(
+        f"  for (long long {ep_k.name} = (long long)parakeet_lane; {ep_k.name} < parakeet_K; {ep_k.name} += 32LL) {{"
+      )
     _emit_decl_locals(em, ep_body, declared_uids | {ep_k.uid}, lines, "    ")
     em.block(ep_body, lines, 2)
     lines.append("  }")
@@ -2099,7 +2168,7 @@ def _plan_simt_stage_layouts(
         }
       )
     elif side == "row":
-      # Row stage [bm][stride]: all 16 threads with same pk_ty broadcast-read the same address,
+      # Row stage [bm][stride]: all 16 threads with same parakeet_ty broadcast-read the same address,
       # and only ty = 2q vs 2q+1 differ per warp -> +16B padding keeps rows 16B-aligned with 0 bank conflicts!
       vec_elts = 16 // itemsize if itemsize > 0 and 16 % itemsize == 0 else 0
       if (
@@ -2235,23 +2304,23 @@ def _emit_cuda_simt_stage_load(
   side = lay["side"]
   ct = em.ctype(st.buf.type.elt)
   zero = _zero_literal(st.buf.type.elt)
-  sh_base = f"pk_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"pk_sh_{s_idx}"
+  sh_base = f"parakeet_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"parakeet_sh_{s_idx}"
 
   if side == "k":
     bk = lay["fast_dim"]
-    lines.append(f"{pad}if (pk_tid < {bk}) {{")
-    lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {k_expr} + pk_tid;")
+    lines.append(f"{pad}if (parakeet_tid < {bk}) {{")
+    lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {k_expr} + parakeet_tid;")
     if k_div_bk:
       _emit_decl_locals(em, st.body, {st.index[0].uid}, lines, pad + "  ")
       em.block(st.body, lines, len(pad) // 2 + 1)
-      lines.append(f"{pad}  {sh_base}[pk_tid] = ({ct})({em.expr(st.value)});")
+      lines.append(f"{pad}  {sh_base}[parakeet_tid] = ({ct})({em.expr(st.value)});")
     else:
-      lines.append(f"{pad}  if ({st.index[0].name} < pk_K) {{")
+      lines.append(f"{pad}  if ({st.index[0].name} < parakeet_K) {{")
       _emit_decl_locals(em, st.body, {st.index[0].uid}, lines, pad + "    ")
       em.block(st.body, lines, len(pad) // 2 + 2)
-      lines.append(f"{pad}    {sh_base}[pk_tid] = ({ct})({em.expr(st.value)});")
+      lines.append(f"{pad}    {sh_base}[parakeet_tid] = ({ct})({em.expr(st.value)});")
       lines.append(f"{pad}  }} else {{")
-      lines.append(f"{pad}    {sh_base}[pk_tid] = {zero};")
+      lines.append(f"{pad}    {sh_base}[parakeet_tid] = {zero};")
       lines.append(f"{pad}  }}")
     lines.append(f"{pad}}}")
     return
@@ -2264,19 +2333,19 @@ def _emit_cuda_simt_stage_load(
   itemsize = lay["itemsize"]
   cp_mode = lay["cp_mode"]
   unit_load = lay["unit_load"]
-  mn_base = "pk_i0" if side == "row" else "pk_j0"
-  mn_lim = "pk_M" if side == "row" else "pk_N"
+  mn_base = "parakeet_i0" if side == "row" else "parakeet_j0"
+  mn_lim = "parakeet_M" if side == "row" else "parakeet_N"
   mn_full = m_div_bm if side == "row" else n_div_bn
 
   if nat_t:
     slow_var, fast_var = st.index[1], st.index[0]
     slow_base, fast_base = k_expr, mn_base
-    slow_lim, fast_lim = "pk_K", mn_lim
+    slow_lim, fast_lim = "parakeet_K", mn_lim
     slow_full, fast_full = k_div_bk, mn_full
   else:
     slow_var, fast_var = st.index[0], st.index[1]
     slow_base, fast_base = mn_base, k_expr
-    slow_lim, fast_lim = mn_lim, "pk_K"
+    slow_lim, fast_lim = mn_lim, "parakeet_K"
     slow_full, fast_full = mn_full, k_div_bk
 
   if cp_mode == 16 and unit_load is not None:
@@ -2289,35 +2358,39 @@ def _emit_cuda_simt_stage_load(
     b_ptr = em.data(u_buf)
     align_idx = 0 if d0_fast else 1
     aligned_16 = itemsize >= 4 and s_idx < len(plan.stage_align4) and bool(plan.stage_align4[s_idx][align_idx])
-    lines.append(f"{pad}for ({idx_t} pk_c = pk_tid; pk_c < {total_chunks}; pk_c += {BLOCK_THREADS}) {{")
-    lines.append(f"{pad}  const {idx_t} pk_ts = pk_c >> {chunks_shift};")
-    lines.append(f"{pad}  const {idx_t} pk_tf = (pk_c & {chunks_per_row - 1}) << {vec_shift};")
-    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + pk_ts;")
-    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + pk_tf;")
-    lines.append(f"{pad}  {ct}* pk_sp = &{sh_base}[pk_ts * {stride} + pk_tf];")
+    lines.append(
+      f"{pad}for ({idx_t} parakeet_c = parakeet_tid; parakeet_c < {total_chunks}; parakeet_c += {BLOCK_THREADS}) {{"
+    )
+    lines.append(f"{pad}  const {idx_t} parakeet_ts = parakeet_c >> {chunks_shift};")
+    lines.append(f"{pad}  const {idx_t} parakeet_tf = (parakeet_c & {chunks_per_row - 1}) << {vec_shift};")
+    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + parakeet_ts;")
+    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + parakeet_tf;")
+    lines.append(f"{pad}  {ct}* parakeet_sp = &{sh_base}[parakeet_ts * {stride} + parakeet_tf];")
 
     def _emit_vec_copy(inner_pad: str) -> None:
-      lines.append(f"{inner_pad}const {ct}* pk_gp = &{b_ptr}[pk_goff];")
+      lines.append(f"{inner_pad}const {ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
       if aligned_16:
-        lines.append(f"{inner_pad}pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{inner_pad}parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{inner_pad}if ((((unsigned long long)pk_gp) & 15ULL) == 0ULL) {{")
-        lines.append(f"{inner_pad}  pk_cp_async_16(pk_sp, pk_gp);")
+        lines.append(f"{inner_pad}if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{inner_pad}  parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{inner_pad}}} else {{")
         lines.append(f"{inner_pad}  #pragma unroll")
-        lines.append(f"{inner_pad}  for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v) pk_sp[pk_v] = pk_gp[pk_v];")
+        lines.append(
+          f"{inner_pad}  for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
+        )
         lines.append(f"{inner_pad}}}")
 
     if slow_full and fast_full:
       _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
       em.block(u_prep, lines, len(pad) // 2 + 1)
-      lines.append(f"{pad}  const {idx_t} pk_goff = ({idx_t})({em.expr(u_idx)});")
+      lines.append(f"{pad}  const {idx_t} parakeet_goff = ({idx_t})({em.expr(u_idx)});")
       _emit_vec_copy(pad + "  ")
     else:
       lines.append(f"{pad}  if ({slow_var.name} < {slow_lim}) {{")
       _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "    ")
       em.block(u_prep, lines, len(pad) // 2 + 2)
-      lines.append(f"{pad}    const {idx_t} pk_goff = ({idx_t})({em.expr(u_idx)});")
+      lines.append(f"{pad}    const {idx_t} parakeet_goff = ({idx_t})({em.expr(u_idx)});")
       if fast_full:
         _emit_vec_copy(pad + "    ")
       else:
@@ -2325,14 +2398,16 @@ def _emit_cuda_simt_stage_load(
         _emit_vec_copy(pad + "      ")
         lines.append(f"{pad}    }} else {{")
         lines.append(f"{pad}      #pragma unroll")
-        lines.append(f"{pad}      for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v)")
+        lines.append(f"{pad}      for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v)")
         lines.append(
-          f"{pad}        pk_sp[pk_v] = (({fast_var.name} + pk_v) < {fast_lim}) ? {b_ptr}[pk_goff + pk_v] : ({ct})({zero});"
+          f"{pad}        parakeet_sp[parakeet_v] = (({fast_var.name} + parakeet_v) < {fast_lim}) ? {b_ptr}[parakeet_goff + parakeet_v] : ({ct})({zero});"
         )
         lines.append(f"{pad}    }}")
       lines.append(f"{pad}  }} else {{")
       lines.append(f"{pad}    #pragma unroll")
-      lines.append(f"{pad}    for (int pk_v = 0; pk_v < {vec_elts}; ++pk_v) pk_sp[pk_v] = ({ct})({zero});")
+      lines.append(
+        f"{pad}    for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = ({ct})({zero});"
+      )
       lines.append(f"{pad}  }}")
     lines.append(f"{pad}}}")
     return
@@ -2341,33 +2416,35 @@ def _emit_cuda_simt_stage_load(
     u_buf, u_prep, u_idx = unit_load
     fast_shift = fast_dim.bit_length() - 1
     b_ptr = em.data(u_buf)
-    lines.append(f"{pad}for ({idx_t} pk_idx = pk_tid; pk_idx < {slow_dim * fast_dim}; pk_idx += {BLOCK_THREADS}) {{")
-    lines.append(f"{pad}  const {idx_t} pk_ts = pk_idx >> {fast_shift};")
-    lines.append(f"{pad}  const {idx_t} pk_tf = pk_idx & {fast_dim - 1};")
-    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + pk_ts;")
-    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + pk_tf;")
-    lines.append(f"{pad}  {ct}* pk_sp = &{sh_base}[pk_ts * {stride} + pk_tf];")
+    lines.append(
+      f"{pad}for ({idx_t} parakeet_idx = parakeet_tid; parakeet_idx < {slow_dim * fast_dim}; parakeet_idx += {BLOCK_THREADS}) {{"
+    )
+    lines.append(f"{pad}  const {idx_t} parakeet_ts = parakeet_idx >> {fast_shift};")
+    lines.append(f"{pad}  const {idx_t} parakeet_tf = parakeet_idx & {fast_dim - 1};")
+    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + parakeet_ts;")
+    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + parakeet_tf;")
+    lines.append(f"{pad}  {ct}* parakeet_sp = &{sh_base}[parakeet_ts * {stride} + parakeet_tf];")
 
     def _emit_ca_copy(inner_pad: str) -> None:
-      lines.append(f"{inner_pad}const {ct}* pk_gp = &{b_ptr}[pk_goff];")
+      lines.append(f"{inner_pad}const {ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
       lines.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800")
       lines.append(f"{inner_pad}{{")
-      lines.append(f"{inner_pad}  unsigned int pk_sa;")
+      lines.append(f"{inner_pad}  unsigned int parakeet_sa;")
       lines.append(
-        f'{inner_pad}  asm("{{\\n .reg .u64 smem64;\\n cvta.to.shared.u64 smem64, %1;\\n cvt.u32.u64 %0, smem64;\\n}}\\n" : "=r"(pk_sa) : "l"(pk_sp));'
+        f'{inner_pad}  asm("{{\\n .reg .u64 smem64;\\n cvta.to.shared.u64 smem64, %1;\\n cvt.u32.u64 %0, smem64;\\n}}\\n" : "=r"(parakeet_sa) : "l"(parakeet_sp));'
       )
       lines.append(
-        f'{inner_pad}  asm volatile("cp.async.ca.shared.global [%0], [%1], {cp_mode};\\n" :: "r"(pk_sa), "l"(pk_gp) : "memory");'
+        f'{inner_pad}  asm volatile("cp.async.ca.shared.global [%0], [%1], {cp_mode};\\n" :: "r"(parakeet_sa), "l"(parakeet_gp) : "memory");'
       )
       lines.append(f"{inner_pad}}}")
       lines.append("#else")
-      lines.append(f"{inner_pad}*pk_sp = *pk_gp;")
+      lines.append(f"{inner_pad}*parakeet_sp = *parakeet_gp;")
       lines.append("#endif")
 
     if slow_full and fast_full:
       _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
       em.block(u_prep, lines, len(pad) // 2 + 1)
-      lines.append(f"{pad}  const {idx_t} pk_goff = ({idx_t})({em.expr(u_idx)});")
+      lines.append(f"{pad}  const {idx_t} parakeet_goff = ({idx_t})({em.expr(u_idx)});")
       _emit_ca_copy(pad + "  ")
     else:
       conds = []
@@ -2378,36 +2455,38 @@ def _emit_cuda_simt_stage_load(
       lines.append(f"{pad}  if ({' && '.join(conds)}) {{")
       _emit_decl_locals(em, u_prep, {slow_var.uid, fast_var.uid}, lines, pad + "    ")
       em.block(u_prep, lines, len(pad) // 2 + 2)
-      lines.append(f"{pad}    const {idx_t} pk_goff = ({idx_t})({em.expr(u_idx)});")
+      lines.append(f"{pad}    const {idx_t} parakeet_goff = ({idx_t})({em.expr(u_idx)});")
       _emit_ca_copy(pad + "    ")
       lines.append(f"{pad}  }} else {{")
-      lines.append(f"{pad}    *pk_sp = ({ct})({zero});")
+      lines.append(f"{pad}    *parakeet_sp = ({ct})({zero});")
       lines.append(f"{pad}  }}")
     lines.append(f"{pad}}}")
     return
 
   # Generic synchronous elementwise fill (fused prologues, non-unit-stride loads, or Metal)
   total_elts = slow_dim * fast_dim
-  lines.append(f"{pad}for ({idx_t} pk_idx = pk_tid; pk_idx < {total_elts}; pk_idx += {BLOCK_THREADS}) {{")
+  lines.append(
+    f"{pad}for ({idx_t} parakeet_idx = parakeet_tid; parakeet_idx < {total_elts}; parakeet_idx += {BLOCK_THREADS}) {{"
+  )
   if nat_t:
     fast_shift = fast_dim.bit_length() - 1
-    lines.append(f"{pad}  const {idx_t} pk_ts = pk_idx >> {fast_shift};")
-    lines.append(f"{pad}  const {idx_t} pk_tf = pk_idx & {fast_dim - 1};")
-    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + pk_ts;")
-    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + pk_tf;")
-    dst_cell = f"{sh_base}[pk_ts * {stride} + pk_tf]"
+    lines.append(f"{pad}  const {idx_t} parakeet_ts = parakeet_idx >> {fast_shift};")
+    lines.append(f"{pad}  const {idx_t} parakeet_tf = parakeet_idx & {fast_dim - 1};")
+    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + parakeet_ts;")
+    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + parakeet_tf;")
+    dst_cell = f"{sh_base}[parakeet_ts * {stride} + parakeet_tf]"
   else:
     if d0_fast:
       mn_shift = slow_dim.bit_length() - 1
-      lines.append(f"{pad}  const {idx_t} pk_tk = pk_idx >> {mn_shift};")
-      lines.append(f"{pad}  const {idx_t} pk_tmn = pk_idx & {slow_dim - 1};")
+      lines.append(f"{pad}  const {idx_t} parakeet_tk = parakeet_idx >> {mn_shift};")
+      lines.append(f"{pad}  const {idx_t} parakeet_tmn = parakeet_idx & {slow_dim - 1};")
     else:
       bk_shift = fast_dim.bit_length() - 1
-      lines.append(f"{pad}  const {idx_t} pk_tmn = pk_idx >> {bk_shift};")
-      lines.append(f"{pad}  const {idx_t} pk_tk = pk_idx & {fast_dim - 1};")
-    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + pk_tmn;")
-    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + pk_tk;")
-    dst_cell = f"{sh_base}[pk_tmn * {stride} + pk_tk]"
+      lines.append(f"{pad}  const {idx_t} parakeet_tmn = parakeet_idx >> {bk_shift};")
+      lines.append(f"{pad}  const {idx_t} parakeet_tk = parakeet_idx & {fast_dim - 1};")
+    lines.append(f"{pad}  const {idx_t} {slow_var.name} = {slow_base} + parakeet_tmn;")
+    lines.append(f"{pad}  const {idx_t} {fast_var.name} = {fast_base} + parakeet_tk;")
+    dst_cell = f"{sh_base}[parakeet_tmn * {stride} + parakeet_tk]"
   if slow_full and fast_full:
     _emit_decl_locals(em, st.body, {slow_var.uid, fast_var.uid}, lines, pad + "  ")
     em.block(st.body, lines, len(pad) // 2 + 1)
@@ -2494,60 +2573,60 @@ def _generate_shared_tile_kernel(
 
   lines: list[str] = [prelude]
   if is_cuda:
-    params = ["long long pk_total", "long long pk_csize"]
+    params = ["long long parakeet_total", "long long parakeet_csize"]
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-    params += ["int* pk_flag", "long long* pk_info"]
+    params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-    lines.append('extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {")
+    lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
   else:
-    lines += ["struct pk_args {", "  long total;", "  long csize;"]
+    lines += ["struct parakeet_args {", "  long total;", "  long csize;"]
     for v in scalars:
       lines.append(f"  {em.ctype(v.type)} {v.name};")
     lines.append("};")
     params = [
-      "constant pk_args& pk_a [[buffer(0)]]",
-      "device atomic_int* pk_flag [[buffer(1)]]",
-      "device long* pk_info [[buffer(2)]]",
+      "constant parakeet_args& parakeet_a [[buffer(0)]]",
+      "device atomic_int* parakeet_flag [[buffer(1)]]",
+      "device long* parakeet_info [[buffer(2)]]",
     ]
     for k, v in enumerate(bufs):
       params.append(f"device {em.ctype(v.type.elt)}* {v.name}_d [[buffer({k + 3})]]")
-    params.append("uint3 pk_bid [[threadgroup_position_in_grid]]")
-    params.append("uint3 pk_ltid [[thread_position_in_threadgroup]]")
-    lines.append("kernel void pk_kernel(" + ",\n    ".join(params) + ") {")
+    params.append("uint3 parakeet_bid [[threadgroup_position_in_grid]]")
+    params.append("uint3 parakeet_ltid [[thread_position_in_threadgroup]]")
+    lines.append("kernel void parakeet_kernel(" + ",\n    ".join(params) + ") {")
     for v in scalars:
-      lines.append(f"  const {em.ctype(v.type)} {v.name} = pk_a.{v.name};")
+      lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
 
   # Block / thread coordinates
   if is_cuda:
-    lines.append(f"  const {idx_t} pk_blk = ({idx_t})blockIdx.x;")
-    lines.append(f"  const {idx_t} pk_tid = ({idx_t})threadIdx.x;")
+    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
+    lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
   else:
-    lines.append(f"  const {idx_t} pk_blk = ({idx_t})pk_bid.x;")
-    lines.append(f"  const {idx_t} pk_tid = ({idx_t})pk_ltid.x;")
-  lines.append(f"  const {idx_t} pk_tx = pk_tid & {NTX - 1};")
-  lines.append(f"  const {idx_t} pk_ty = pk_tid >> 4;")
+    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
+    lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})parakeet_ltid.x;")
+  lines.append(f"  const {idx_t} parakeet_tx = parakeet_tid & {NTX - 1};")
+  lines.append(f"  const {idx_t} parakeet_ty = parakeet_tid >> 4;")
 
   # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0)
-  lines.append(f"  const {idx_t} pk_M = ({idx_t})({em.expr(plan.shape[-2])});")
-  lines.append(f"  const {idx_t} pk_N = ({idx_t})({em.expr(plan.shape[-1])});")
-  lines.append(f"  const {idx_t} pk_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
-  lines.append(f"  const {idx_t} pk_nb_n = (pk_N + {bn - 1}) / {bn};")
-  lines.append(f"  const {idx_t} pk_nb_m = (pk_M + {bm - 1}) / {bm};")
-  lines.append(f"  const {idx_t} pk_blk_n = pk_blk % pk_nb_n;")
-  lines.append(f"  const {idx_t} pk_rem0 = pk_blk / pk_nb_n;")
-  lines.append(f"  const {idx_t} pk_blk_m = pk_rem0 % pk_nb_m;")
+  lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
+  lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.shape[-1])});")
+  lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
+  lines.append(f"  const {idx_t} parakeet_nb_n = (parakeet_N + {bn - 1}) / {bn};")
+  lines.append(f"  const {idx_t} parakeet_nb_m = (parakeet_M + {bm - 1}) / {bm};")
+  lines.append(f"  const {idx_t} parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_rem0 = parakeet_blk / parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
   if len(plan.shape) > 2:
-    lines.append(f"  {idx_t} pk_bflat = pk_rem0 / pk_nb_m;")
+    lines.append(f"  {idx_t} parakeet_bflat = parakeet_rem0 / parakeet_nb_m;")
     batch_dims = plan.shape[:-2]
     batch_vars = plan.index[:-2]
     for b_idx in range(len(batch_dims) - 1, 0, -1):
       d_expr = em.expr(batch_dims[b_idx])
       bv = batch_vars[b_idx]
-      lines.append(f"  const {idx_t} {bv.name} = pk_bflat % ({idx_t})({d_expr});")
-      lines.append(f"  pk_bflat = pk_bflat / ({idx_t})({d_expr});")
-    lines.append(f"  const {idx_t} {batch_vars[0].name} = pk_bflat;")
-  lines.append(f"  const {idx_t} pk_i0 = pk_blk_m * {bm};")
-  lines.append(f"  const {idx_t} pk_j0 = pk_blk_n * {bn};")
+      lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
+      lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
+    lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
+  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
+  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
 
   # Uniform pre-checks from m.before (e.g. broadcast dimension checks in allpairs)
   for chk in plan.pre_checks:
@@ -2555,8 +2634,8 @@ def _generate_shared_tile_kernel(
     cargs = [f"({idx_t})({em.expr(a)})" for a in chk.args[:4]]
     cargs += [fail_zero] * (4 - len(cargs))
     lines.append(f"  if (!({em.expr(chk.cond)})) {{")
-    lines.append("    if (pk_M > 0 && pk_N > 0 && pk_tid == 0) {")
-    lines.append(f"      pk_fail(pk_flag, pk_info, {eid}, {', '.join(cargs)});")
+    lines.append("    if (parakeet_M > 0 && parakeet_N > 0 && parakeet_tid == 0) {")
+    lines.append(f"      parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(cargs)});")
     lines.append("    }")
     lines.append("    return;")
     lines.append("  }")
@@ -2565,9 +2644,11 @@ def _generate_shared_tile_kernel(
   empty_err = next((f.empty for f in plan.mixed_folds if f.init is None and f.empty is not None), None)
   if empty_err is not None:
     eid = em.error_id(empty_err)
-    lines.append("  if (pk_K <= 0) {")
-    lines.append("    if (pk_M > 0 && pk_N > 0 && pk_tid == 0) {")
-    lines.append(f"      pk_fail(pk_flag, pk_info, {eid}, {fail_zero}, {fail_zero}, {fail_zero}, {fail_zero});")
+    lines.append("  if (parakeet_K <= 0) {")
+    lines.append("    if (parakeet_M > 0 && parakeet_N > 0 && parakeet_tid == 0) {")
+    lines.append(
+      f"      parakeet_fail(parakeet_flag, parakeet_info, {eid}, {fail_zero}, {fail_zero}, {fail_zero}, {fail_zero});"
+    )
     lines.append("    }")
     lines.append("    return;")
     lines.append("  }")
@@ -2579,11 +2660,11 @@ def _generate_shared_tile_kernel(
     size = lay["size"]
     if is_cuda:
       if n_pipe >= 2:
-        lines.append(f"  __align__(16) __shared__ {ct} pk_sh_{s_idx}[{n_pipe}][{size}];")
+        lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{n_pipe}][{size}];")
       else:
-        lines.append(f"  __align__(16) __shared__ {ct} pk_sh_{s_idx}[{size}];")
+        lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{size}];")
     else:
-      lines.append(f"  {sh_qual} {ct} pk_sh_{s_idx}[{size}];")
+      lines.append(f"  {sh_qual} {ct} parakeet_sh_{s_idx}[{size}];")
 
   if row_fold is not None:
     lines.append(f"  {sh_qual} {em.ctype(row_fold.scores.type.elt)} {em.data(row_fold.scores)}[{bm * bn}];")
@@ -2594,10 +2675,10 @@ def _generate_shared_tile_kernel(
     init_expr = em.expr(f.init) if f.init is not None else _zero_literal(f.a.type)
     for mi in range(tm):
       for nj in range(tn):
-        lines.append(f"  {ct} pk_acc_{f_idx}_{mi}_{nj} = ({ct})({init_expr});")
+        lines.append(f"  {ct} parakeet_acc_{f_idx}_{mi}_{nj} = ({ct})({init_expr});")
         for c_idx, c in enumerate(f.carries):
           cct = em.ctype(c.a.type)
-          lines.append(f"  {cct} pk_pacc_{f_idx}_{c_idx}_{mi}_{nj} = {_zero_literal(c.a.type)};")
+          lines.append(f"  {cct} parakeet_pacc_{f_idx}_{c_idx}_{mi}_{nj} = {_zero_literal(c.a.type)};")
 
   # Inspect which coordinate vars mixed_body / mixed_folds reference
   mixed_used = used_vars(plan.mixed_body)
@@ -2646,26 +2727,26 @@ def _generate_shared_tile_kernel(
         lines.append(f"{pad_c}{{")
         pad_in = pad_c + "  "
         if plan.has_mixed_loads or mixed_uses_i:
-          lines.append(f"{pad_in}const {idx_t} {i_var.name} = pk_i0 + pk_ty + {mi * NTY};")
+          lines.append(f"{pad_in}const {idx_t} {i_var.name} = parakeet_i0 + parakeet_ty + {mi * NTY};")
         if plan.has_mixed_loads or mixed_uses_j:
-          lines.append(f"{pad_in}const {idx_t} {j_var.name} = pk_j0 + pk_tx + {nj * NTX};")
+          lines.append(f"{pad_in}const {idx_t} {j_var.name} = parakeet_j0 + parakeet_tx + {nj * NTX};")
         if plan.has_mixed_loads:
-          lines.append(f"{pad_in}if ({i_var.name} < pk_M && {j_var.name} < pk_N) {{")
+          lines.append(f"{pad_in}if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
           pad_in += "  "
         for s_idx, (sv, side) in enumerate(zip(plan.stage_vars, plan.stage_sides)):
           ct = em.ctype(sv.type)
           if side == "row":
-            src = f"pk_r_{s_idx}_{mi}"
+            src = f"parakeet_r_{s_idx}_{mi}"
           elif side == "col":
-            src = f"pk_c_{s_idx}_{nj}"
+            src = f"parakeet_c_{s_idx}_{nj}"
           else:
-            src = f"pk_k_{s_idx}"
+            src = f"parakeet_k_{s_idx}"
           lines.append(f"{pad_in}const {ct} {sv.name} = {src};")
         _emit_decl_locals(em, plan.mixed_body, stage_var_uids | {i_var.uid, j_var.uid, k_var.uid}, lines, pad_in)
         em.block(plan.mixed_body, lines, len(pad_in) // 2)
         for f_idx, f in enumerate(plan.mixed_folds):
-          acc_name = f"pk_acc_{f_idx}_{mi}_{nj}"
-          pacc_names = [f"pk_pacc_{f_idx}_{c_idx}_{mi}_{nj}" for c_idx in range(len(f.carries))]
+          acc_name = f"parakeet_acc_{f_idx}_{mi}_{nj}"
+          pacc_names = [f"parakeet_pacc_{f_idx}_{c_idx}_{mi}_{nj}" for c_idx in range(len(f.carries))]
           val_expr = em.expr(f.value)
           pval_exprs = [em.expr(c.value) for c in f.carries]
           if f.init is None and first_k_branch:
@@ -2681,37 +2762,47 @@ def _generate_shared_tile_kernel(
   def _emit_compute_k_tile(stg_expr: str | None, pad_k: str) -> None:
     if k_div_bk:
       lines.append(f"{pad_k}#pragma unroll")
-      lines.append(f"{pad_k}for ({idx_t} pk_tk = 0; pk_tk < {bk}; pk_tk++) {{")
+      lines.append(f"{pad_k}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk++) {{")
     else:
-      lines.append(f"{pad_k}const {idx_t} pk_klim = (pk_K - pk_k0 < {bk}) ? (pk_K - pk_k0) : {bk};")
+      lines.append(
+        f"{pad_k}const {idx_t} parakeet_klim = (parakeet_K - parakeet_k0 < {bk}) ? (parakeet_K - parakeet_k0) : {bk};"
+      )
       lines.append(f"{pad_k}#pragma unroll")
-      lines.append(f"{pad_k}for ({idx_t} pk_tk = 0; pk_tk < pk_klim; pk_tk++) {{")
+      lines.append(f"{pad_k}for ({idx_t} parakeet_tk = 0; parakeet_tk < parakeet_klim; parakeet_tk++) {{")
     pad_tk = pad_k + "  "
     if mixed_uses_k:
-      lines.append(f"{pad_tk}const {idx_t} {k_var.name} = pk_k0 + pk_tk;")
+      lines.append(f"{pad_tk}const {idx_t} {k_var.name} = parakeet_k0 + parakeet_tk;")
     for lay in stage_layouts:
       s_idx = lay["s_idx"]
       side = lay["side"]
       stride = lay["stride"]
       nat_t = lay.get("natural_transposed", False)
       ct = em.ctype(plan.stages[s_idx].buf.type.elt)
-      sh_base = f"pk_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"pk_sh_{s_idx}"
+      sh_base = f"parakeet_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"parakeet_sh_{s_idx}"
       if side == "row":
         for mi in range(tm):
           if nat_t:
-            lines.append(f"{pad_tk}const {ct} pk_r_{s_idx}_{mi} = {sh_base}[pk_tk * {stride} + (pk_ty + {mi * NTY})];")
+            lines.append(
+              f"{pad_tk}const {ct} parakeet_r_{s_idx}_{mi} = {sh_base}[parakeet_tk * {stride} + (parakeet_ty + {mi * NTY})];"
+            )
           else:
-            lines.append(f"{pad_tk}const {ct} pk_r_{s_idx}_{mi} = {sh_base}[(pk_ty + {mi * NTY}) * {stride} + pk_tk];")
+            lines.append(
+              f"{pad_tk}const {ct} parakeet_r_{s_idx}_{mi} = {sh_base}[(parakeet_ty + {mi * NTY}) * {stride} + parakeet_tk];"
+            )
       elif side == "col":
         for nj in range(tn):
           if nat_t:
-            lines.append(f"{pad_tk}const {ct} pk_c_{s_idx}_{nj} = {sh_base}[pk_tk * {stride} + (pk_tx + {nj * NTX})];")
+            lines.append(
+              f"{pad_tk}const {ct} parakeet_c_{s_idx}_{nj} = {sh_base}[parakeet_tk * {stride} + (parakeet_tx + {nj * NTX})];"
+            )
           else:
-            lines.append(f"{pad_tk}const {ct} pk_c_{s_idx}_{nj} = {sh_base}[(pk_tx + {nj * NTX}) * {stride} + pk_tk];")
+            lines.append(
+              f"{pad_tk}const {ct} parakeet_c_{s_idx}_{nj} = {sh_base}[(parakeet_tx + {nj * NTX}) * {stride} + parakeet_tk];"
+            )
       else:
-        lines.append(f"{pad_tk}const {ct} pk_k_{s_idx} = {sh_base}[pk_tk];")
+        lines.append(f"{pad_tk}const {ct} parakeet_k_{s_idx} = {sh_base}[parakeet_tk];")
     if has_unseeded_fold:
-      lines.append(f"{pad_tk}if (pk_k0 == 0 && pk_tk == 0) {{")
+      lines.append(f"{pad_tk}if (parakeet_k0 == 0 && parakeet_tk == 0) {{")
       _emit_compute_grid(True, pad_tk + "  ")
       lines.append(f"{pad_tk}}} else {{")
       _emit_compute_grid(False, pad_tk + "  ")
@@ -2722,64 +2813,64 @@ def _generate_shared_tile_kernel(
 
   # Main K-tile loop (3-stage / 2-stage cp.async pipelined on CUDA, or synchronous 1-stage)
   if n_pipe == 3:
-    lines.append("  if (pk_K > 0) {")
+    lines.append("  if (parakeet_K > 0) {")
     lines.append("    {")
     _emit_all_stages("0", "0LL", "      ")
-    lines.append("      pk_cp_async_commit();")
-    lines.append(f"      const {idx_t} pk_k1 = {bk};")
-    lines.append("      if (pk_k1 < pk_K) {")
-    _emit_all_stages("1", "pk_k1", "        ")
+    lines.append("      parakeet_cp_async_commit();")
+    lines.append(f"      const {idx_t} parakeet_k1 = {bk};")
+    lines.append("      if (parakeet_k1 < parakeet_K) {")
+    _emit_all_stages("1", "parakeet_k1", "        ")
     lines.append("      }")
-    lines.append("      pk_cp_async_commit();")
-    lines.append("      pk_cp_async_wait_1();")
+    lines.append("      parakeet_cp_async_commit();")
+    lines.append("      parakeet_cp_async_wait_1();")
     lines.append(f"      {barrier}")
     lines.append("    }")
-    lines.append("    int pk_stage = 0;")
-    lines.append(f"    for ({idx_t} pk_k0 = 0; pk_k0 < pk_K; pk_k0 += {bk}) {{")
-    lines.append(f"      const {idx_t} pk_k_pref = pk_k0 + {2 * bk};")
-    lines.append("      const int pk_pref_stage = (pk_stage == 0) ? 2 : (pk_stage - 1);")
-    lines.append("      if (pk_k_pref < pk_K) {")
-    _emit_all_stages("pk_pref_stage", "pk_k_pref", "        ")
+    lines.append("    int parakeet_stage = 0;")
+    lines.append(f"    for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
+    lines.append(f"      const {idx_t} parakeet_k_pref = parakeet_k0 + {2 * bk};")
+    lines.append("      const int parakeet_pref_stage = (parakeet_stage == 0) ? 2 : (parakeet_stage - 1);")
+    lines.append("      if (parakeet_k_pref < parakeet_K) {")
+    _emit_all_stages("parakeet_pref_stage", "parakeet_k_pref", "        ")
     lines.append("      }")
-    lines.append("      pk_cp_async_commit();")
-    _emit_compute_k_tile("pk_stage", "      ")
-    lines.append(f"      if (pk_k0 + {bk} < pk_K) {{")
-    lines.append("        pk_cp_async_wait_1();")
+    lines.append("      parakeet_cp_async_commit();")
+    _emit_compute_k_tile("parakeet_stage", "      ")
+    lines.append(f"      if (parakeet_k0 + {bk} < parakeet_K) {{")
+    lines.append("        parakeet_cp_async_wait_1();")
     lines.append(f"        {barrier}")
     lines.append("      }")
-    lines.append("      pk_stage = (pk_stage == 2) ? 0 : (pk_stage + 1);")
+    lines.append("      parakeet_stage = (parakeet_stage == 2) ? 0 : (parakeet_stage + 1);")
     lines.append("    }")
     lines.append("  }")
   elif n_pipe == 2:
-    lines.append("  if (pk_K > 0) {")
+    lines.append("  if (parakeet_K > 0) {")
     lines.append("    {")
     _emit_all_stages("0", "0LL", "      ")
-    lines.append("      pk_cp_async_commit();")
-    lines.append("      pk_cp_async_wait();")
+    lines.append("      parakeet_cp_async_commit();")
+    lines.append("      parakeet_cp_async_wait();")
     lines.append(f"      {barrier}")
     lines.append("    }")
-    lines.append("    int pk_stage = 0;")
-    lines.append(f"    for ({idx_t} pk_k0 = 0; pk_k0 < pk_K; pk_k0 += {bk}) {{")
-    lines.append(f"      const {idx_t} pk_k_next = pk_k0 + {bk};")
-    lines.append("      const int pk_next = pk_stage ^ 1;")
-    lines.append("      if (pk_k_next < pk_K) {")
-    _emit_all_stages("pk_next", "pk_k_next", "        ")
-    lines.append("        pk_cp_async_commit();")
+    lines.append("    int parakeet_stage = 0;")
+    lines.append(f"    for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
+    lines.append(f"      const {idx_t} parakeet_k_next = parakeet_k0 + {bk};")
+    lines.append("      const int parakeet_next = parakeet_stage ^ 1;")
+    lines.append("      if (parakeet_k_next < parakeet_K) {")
+    _emit_all_stages("parakeet_next", "parakeet_k_next", "        ")
+    lines.append("        parakeet_cp_async_commit();")
     lines.append("      }")
-    _emit_compute_k_tile("pk_stage", "      ")
-    lines.append("      if (pk_k_next < pk_K) {")
-    lines.append("        pk_cp_async_wait();")
+    _emit_compute_k_tile("parakeet_stage", "      ")
+    lines.append("      if (parakeet_k_next < parakeet_K) {")
+    lines.append("        parakeet_cp_async_wait();")
     lines.append(f"        {barrier}")
     lines.append("      }")
-    lines.append("      pk_stage = pk_next;")
+    lines.append("      parakeet_stage = parakeet_next;")
     lines.append("    }")
     lines.append("  }")
   else:
-    lines.append(f"  for ({idx_t} pk_k0 = 0; pk_k0 < pk_K; pk_k0 += {bk}) {{")
-    _emit_all_stages(None, "pk_k0", "    ")
+    lines.append(f"  for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
+    _emit_all_stages(None, "parakeet_k0", "    ")
     if is_cuda and has_async_stage:
-      lines.append("    pk_cp_async_commit();")
-      lines.append("    pk_cp_async_wait();")
+      lines.append("    parakeet_cp_async_commit();")
+      lines.append("    parakeet_cp_async_wait();")
     lines.append(f"    {barrier}")
     _emit_compute_k_tile(None, "    ")
     lines.append(f"    {barrier}")
@@ -2795,16 +2886,18 @@ def _generate_shared_tile_kernel(
   for mi in range(tm):
     for nj in range(tn):
       lines.append("  {")
-      lines.append(f"    const {idx_t} {i_var.name} = pk_i0 + pk_ty + {mi * NTY};")
-      lines.append(f"    const {idx_t} {j_var.name} = pk_j0 + pk_tx + {nj * NTX};")
+      lines.append(f"    const {idx_t} {i_var.name} = parakeet_i0 + parakeet_ty + {mi * NTY};")
+      lines.append(f"    const {idx_t} {j_var.name} = parakeet_j0 + parakeet_tx + {nj * NTX};")
       ep_pad = "    " if simt_ep_full else "      "
       ep_ind = 2 if simt_ep_full else 3
       if not simt_ep_full:
-        lines.append(f"    if ({i_var.name} < pk_M && {j_var.name} < pk_N) {{")
+        lines.append(f"    if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
       for f_idx, f in enumerate(plan.mixed_folds):
-        lines.append(f"{ep_pad}const {em.ctype(f.result.type)} {f.result.name} = pk_acc_{f_idx}_{mi}_{nj};")
+        lines.append(f"{ep_pad}const {em.ctype(f.result.type)} {f.result.name} = parakeet_acc_{f_idx}_{mi}_{nj};")
         for c_idx, c in enumerate(f.carries):
-          lines.append(f"{ep_pad}const {em.ctype(c.result.type)} {c.result.name} = pk_pacc_{f_idx}_{c_idx}_{mi}_{nj};")
+          lines.append(
+            f"{ep_pad}const {em.ctype(c.result.type)} {c.result.name} = parakeet_pacc_{f_idx}_{c_idx}_{mi}_{nj};"
+          )
       _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
       em.block(epilogue_stmts, lines, ep_ind)
       if not simt_ep_full:
@@ -2815,11 +2908,13 @@ def _generate_shared_tile_kernel(
     # The score producer and row reduction share SRAM. Each row folds a
     # contiguous reference interval and writes its original structured state.
     lines.append(f"  {barrier}")
-    lines.append(f"  if (pk_tid < {bm} && pk_i0 + pk_tid < pk_M) {{")
+    lines.append(f"  if (parakeet_tid < {bm} && parakeet_i0 + parakeet_tid < parakeet_M) {{")
     r, c = row_fold.origin
-    lines.append(f"    const {idx_t} {r.name} = pk_i0, {c.name} = pk_j0;")
-    lines.append(f"    const {idx_t} {row_fold.rows.index[0].name} = pk_tid;")
-    lines.append(f"    const {idx_t} {row_fold.width.name} = (pk_N - pk_j0 < {bn}) ? pk_N - pk_j0 : {bn};")
+    lines.append(f"    const {idx_t} {r.name} = parakeet_i0, {c.name} = parakeet_j0;")
+    lines.append(f"    const {idx_t} {row_fold.rows.index[0].name} = parakeet_tid;")
+    lines.append(
+      f"    const {idx_t} {row_fold.width.name} = (parakeet_N - parakeet_j0 < {bn}) ? parakeet_N - parakeet_j0 : {bn};"
+    )
     _emit_decl_locals(em, row_fold.rows.body, set(), lines, "    ")
     em.block(row_fold.rows.body, lines, 2)
     lines.append("  }")

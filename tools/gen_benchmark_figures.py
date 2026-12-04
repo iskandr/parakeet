@@ -1847,11 +1847,11 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       ),
     ]
     w_list = []
-    for lbl, wk, pk_k, nb_k, jx_k, off in specs:
+    for lbl, wk, parakeet_k, nb_k, jx_k, off in specs:
       arms = ws.get(wk, {}).get("arms", {})
       pts = []
       for eng, k, col, shp in (
-        ("Parakeet", pk_k, PAR_MAIN, "circle"),
+        ("Parakeet", parakeet_k, PAR_MAIN, "circle"),
         ("Numba", nb_k, BASE_BLUE, "square"),
         ("JAX", jx_k, BASE_PURPLE, "diamond"),
       ):
@@ -1917,15 +1917,15 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       (bio_ws, "Tanimoto", "tanimoto_256x8192", "Parakeet (tiled, multicore)", "Numba (parallel)", (10, -7, "start")),
       (bio_ws, "BAM pileup", "bam_pileup_2m", "Parakeet (scatter, multicore)", "Numba (parallel)", (-10, -6, "end")),
     ]
-    for src_ws, lbl, wk, pk_k, nb_k, off in cpu32_specs:
+    for src_ws, lbl, wk, parakeet_k, nb_k, off in cpu32_specs:
       arms = src_ws.get(wk, {}).get("arms", {})
-      pk_a, nb_a = arms.get(pk_k), arms.get(nb_k)
-      if pk_a and nb_a and pk_a.get("first_call_s") and nb_a.get("first_call_s"):
+      parakeet_a, nb_a = arms.get(parakeet_k), arms.get(nb_k)
+      if parakeet_a and nb_a and parakeet_a.get("first_call_s") and nb_a.get("first_call_s"):
         w_list.append(
           (
             lbl,
             [
-              ("Parakeet", float(pk_a["first_call_s"]), float(pk_a["median_ms"]), PAR_MAIN, "circle"),
+              ("Parakeet", float(parakeet_a["first_call_s"]), float(parakeet_a["median_ms"]), PAR_MAIN, "circle"),
               ("Numba", float(nb_a["first_call_s"]), float(nb_a["median_ms"]), BASE_BLUE, "square"),
             ],
             off,
@@ -1938,12 +1938,14 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
         ("RBF (256×1024)", "rbf", "small", (10, 4, "start")),
         ("GBDT split", "split", "default", (-10, 13, "end")),
       ):
-        pk_r = rm.get((task, sz, "pk-numpy"))
+        parakeet_r = rm.get((task, sz, "pk-numpy"))
         nb_r = rm.get((task, sz, "numba-parallel"))
         ko_r = rm.get((task, sz, "keops"))
         pts = []
-        if pk_r and pk_r.get("first_call_s"):
-          pts.append(("Parakeet", float(pk_r["first_call_s"]), float(pk_r["median_ms"]), PAR_MAIN, "circle"))
+        if parakeet_r and parakeet_r.get("first_call_s"):
+          pts.append(
+            ("Parakeet", float(parakeet_r["first_call_s"]), float(parakeet_r["median_ms"]), PAR_MAIN, "circle")
+          )
         if nb_r and nb_r.get("first_call_s"):
           pts.append(("Numba", float(nb_r["first_call_s"]), float(nb_r["median_ms"]), BASE_BLUE, "square"))
         if ko_r and ko_r.get("first_call_s"):
@@ -2015,11 +2017,11 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
         (-10, -7, "end"),
       ),
     ]
-    for lbl, wk, pk_k, tc_k, jx_k, off in dg_specs:
+    for lbl, wk, parakeet_k, tc_k, jx_k, off in dg_specs:
       arms = dg_ws.get(wk, {}).get("arms", {})
       pts = []
       for eng, k, col, shp in (
-        ("Parakeet", pk_k, PAR_MAIN, "circle"),
+        ("Parakeet", parakeet_k, PAR_MAIN, "circle"),
         ("torch.compile", tc_k, BASE_BLUE, "square"),
         ("JAX", jx_k, BASE_PURPLE, "diamond"),
       ):
@@ -2046,11 +2048,11 @@ def _make_pareto_suite_svgs(assets_dir: Path) -> list[tuple[str, str]]:
         (-10, -8, "end"),
       ),
     ]
-    for lbl, cfg, pk_k, tc_k, jx_k, off in ng_specs:
+    for lbl, cfg, parakeet_k, tc_k, jx_k, off in ng_specs:
       arms = ng_cfgs.get(cfg, {})
       pts = []
       for eng, k, col, shp in (
-        ("Parakeet", pk_k, PAR_MAIN, "circle"),
+        ("Parakeet", parakeet_k, PAR_MAIN, "circle"),
         ("torch.compile", tc_k, BASE_BLUE, "square"),
         ("JAX", jx_k, BASE_PURPLE, "diamond"),
       ):
@@ -2956,16 +2958,16 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       ("K-means (200K × 32)", "kmeans_200k", "Parakeet (NumPy)", "Numba (parallel)"),
     ]
     groups = []
-    for label, wkey, pk_arm, nb_arm in sci_map:
+    for label, wkey, parakeet_arm, nb_arm in sci_map:
       arms = ws.get(wkey, {}).get("arms", {})
-      pk_s = arms.get(pk_arm, {}).get("first_call_s")
+      parakeet_s = arms.get(parakeet_arm, {}).get("first_call_s")
       nb_s = arms.get(nb_arm, {}).get("first_call_s")
-      if pk_s is not None and nb_s is not None:
+      if parakeet_s is not None and nb_s is not None:
         groups.append(
           (
             label,
             [
-              ("Parakeet", float(pk_s), PAR_MAIN, True, ""),
+              ("Parakeet", float(parakeet_s), PAR_MAIN, True, ""),
               ("Numba", float(nb_s), BASE_BLUE, False, ""),
             ],
           )
@@ -2998,16 +3000,16 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
       ("BAM pileup (2M)", "bam_pileup_2m", "Parakeet (scatter, multicore)", "Numba (parallel)"),
     ]
     groups = []
-    for label, wkey, pk_arm, nb_arm in bio_map:
+    for label, wkey, parakeet_arm, nb_arm in bio_map:
       arms = ws.get(wkey, {}).get("arms", {})
-      pk_s = arms.get(pk_arm, {}).get("first_call_s")
+      parakeet_s = arms.get(parakeet_arm, {}).get("first_call_s")
       nb_s = arms.get(nb_arm, {}).get("first_call_s")
-      if pk_s is not None and nb_s is not None:
+      if parakeet_s is not None and nb_s is not None:
         groups.append(
           (
             label,
             [
-              ("Parakeet", float(pk_s), PAR_MAIN, True, ""),
+              ("Parakeet", float(parakeet_s), PAR_MAIN, True, ""),
               ("Numba", float(nb_s), BASE_BLUE, False, ""),
             ],
           )
@@ -3043,11 +3045,11 @@ def _make_compile_time_svgs(assets_dir: Path) -> list[tuple[str, str]]:
     groups = []
     for label, task, size, has_keops in arr_specs:
       bars = []
-      pk_r = rm.get((task, size, "pk-numpy"))
+      parakeet_r = rm.get((task, size, "pk-numpy"))
       nb_r = rm.get((task, size, "numba-parallel"))
       ko_r = rm.get((task, size, "keops")) if has_keops else None
-      if pk_r and pk_r.get("first_call_s") is not None:
-        v = float(pk_r["first_call_s"])
+      if parakeet_r and parakeet_r.get("first_call_s") is not None:
+        v = float(parakeet_r["first_call_s"])
         bars.append(("Parakeet", v, PAR_MAIN, True, "(cache hit)" if v < 0.02 else ""))
       if nb_r and nb_r.get("first_call_s") is not None:
         bars.append(("Numba", float(nb_r["first_call_s"]), BASE_BLUE, False, ""))
