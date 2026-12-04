@@ -121,23 +121,38 @@ def _stmt_reads_or_writes_bufs(s: ir.Stmt) -> tuple[set[int], set[int]]:
   return reads, writes
 
 
-def _count_var_defs(fn: ir.Function) -> tuple[dict[int, int], dict[int, ir.Expr]]:
-  """Count how many times each ``ir.Var`` is defined and record single-def Assign RHS."""
+def _count_var_defs(fn: ir.Function) -> tuple[dict[int, int], dict[int, ir.Expr], set[int]]:
+  """Count how many times each ``ir.Var`` is defined, record single-def Assign RHS,
+  and identify scalar vars whose definitions are strictly straight-line top-level Assigns."""
   counts: dict[int, int] = {}
   assigns: dict[int, ir.Expr] = {}
+  nested_defs: set[int] = set()
+  top_assign_uids: set[int] = set()
   for p in fn.params:
     if isinstance(p, ir.ArrayParam):
       for v in (p.buf, p.offset, *p.shape, *(p.strides or ())):
         counts[v.uid] = counts.get(v.uid, 0) + 1
     else:
       counts[p.uid] = counts.get(p.uid, 0) + 1
+  top_ids = {id(s) for s in fn.body}
   for s in ir.walk_stmts(fn.body):
+    is_top_pure_scalar_assign = (
+      id(s) in top_ids
+      and isinstance(s, ir.Assign)
+      and not isinstance(s.var.type, BufType)
+      and not _expr_has_impure_rtcall(s.value)
+    )
     for v in ir.stmt_defs(s):
       counts[v.uid] = counts.get(v.uid, 0) + 1
+      if is_top_pure_scalar_assign:
+        top_assign_uids.add(v.uid)
+      else:
+        nested_defs.add(v.uid)
     if isinstance(s, ir.Assign):
       assigns[s.var.uid] = s.value
   single_assigns = {uid: rhs for uid, rhs in assigns.items() if counts.get(uid, 0) == 1}
-  return counts, single_assigns
+  top_only_assigns = top_assign_uids - nested_defs
+  return counts, single_assigns, top_only_assigns
 
 
 @dataclass
@@ -157,7 +172,7 @@ class _BufState:
 class _Lifter:
   def __init__(self, fn: ir.Function) -> None:
     self.fn = fn
-    self.def_counts, self.single_assigns = _count_var_defs(fn)
+    self.def_counts, self.single_assigns, self.top_only_assigns = _count_var_defs(fn)
     self.buf_states: dict[int, _BufState] = {}
     self.var_to_ssa: dict[int, ssa.Val] = {}
     self.val_to_ir_var: dict[int, ir.Var] = {}
@@ -174,10 +189,16 @@ class _Lifter:
   def _fresh_ssa(self, base: str, ty) -> ssa.Val:
     return ssa.Val(base, ty)
 
+  def _unwrap_ssa_var(self, e: ir.Expr) -> ir.Expr:
+    if isinstance(e, ssa.Val) and e.uid in self.val_to_ir_var:
+      return self.val_to_ir_var[e.uid]
+    return e
+
   def _expand_affine_terms(self, e: ir.Expr, stop_uids: set[int], depth: int = 0) -> list[ir.Expr]:
     """Flatten nested ``add`` expressions while expanding single-def scalar aliases."""
     if depth > 12:
       return [e]
+    e = self._unwrap_ssa_var(e)
     if isinstance(e, ir.Var) and e.uid not in stop_uids and e.uid in self.single_assigns:
       rhs = self.single_assigns[e.uid]
       # Only expand pure integer affine/add/mul definitions (no Loads/RtCalls)
@@ -190,17 +211,56 @@ class _Lifter:
       )
     return [e]
 
-  def _same_expr(self, a: ir.Expr, b: ir.Expr) -> bool:
+  def _same_expr(self, a: ir.Expr, b: ir.Expr, depth: int = 0) -> bool:
+    a = self._unwrap_ssa_var(a)
+    b = self._unwrap_ssa_var(b)
     if ir.same(a, b):
       return True
-    # Compare after stripping simple casts or single-def aliases
+    if depth > 8:
+      return False
+    # Compare after stripping single-def scalar aliases recursively (no branching duplication)
     if isinstance(a, ir.Var) and a.uid in self.single_assigns:
-      if ir.same(self.single_assigns[a.uid], b):
-        return True
+      return self._same_expr(self.single_assigns[a.uid], b, depth + 1)
     if isinstance(b, ir.Var) and b.uid in self.single_assigns:
-      if ir.same(a, self.single_assigns[b.uid]):
+      return self._same_expr(a, self.single_assigns[b.uid], depth + 1)
+    if isinstance(a, ir.Prim) and isinstance(b, ir.Prim) and a.op == b.op and len(a.args) == len(b.args):
+      if all(self._same_expr(x, y, depth + 1) for x, y in zip(a.args, b.args)):
         return True
+      if a.op in ("add", "mul") and len(a.args) == 2:
+        if self._same_expr(a.args[0], b.args[1], depth + 1) and self._same_expr(a.args[1], b.args[0], depth + 1):
+          return True
     return False
+
+  def _split_mul_factors(self, e: ir.Expr, stop_uids: set[int] | None = None) -> tuple[int, list[ir.Expr]]:
+    const_prod = 1
+    sym: list[ir.Expr] = []
+    for f in self._expand_mul_factors(e, stop_uids=stop_uids):
+      if isinstance(f, ir.Const) and isinstance(f.value, int) and not isinstance(f.value, bool):
+        const_prod *= int(f.value)
+      else:
+        sym.append(f)
+    return const_prod, sym
+
+  def _same_mul_expr(self, a: ir.Expr, b: ir.Expr) -> bool:
+    if self._same_expr(a, b):
+      return True
+    ac, asym = self._split_mul_factors(a)
+    bc, bsym = self._split_mul_factors(b)
+    if ac == 0 or bc == 0:
+      return ac == 0 and bc == 0
+    if ac != bc or len(asym) != len(bsym):
+      return False
+    rem = list(bsym)
+    for af in asym:
+      matched = -1
+      for idx_r, bf in enumerate(rem):
+        if self._same_expr(af, bf):
+          matched = idx_r
+          break
+      if matched < 0:
+        return False
+      rem.pop(matched)
+    return True
 
   def _strip_offset(self, terms: list[ir.Expr], offset: ir.Expr) -> list[ir.Expr] | None:
     if _is_const(offset, 0):
@@ -218,20 +278,57 @@ class _Lifter:
       acc = ops.iadd(acc, t)
     return acc
 
-  def _extract_stride_factor(self, terms: list[ir.Expr], stride: ir.Expr) -> tuple[ir.Expr, list[ir.Expr]] | None:
+  def _extract_stride_factor(
+    self, terms: list[ir.Expr], stride: ir.Expr, stop_uids: set[int] | None = None
+  ) -> tuple[ir.Expr, list[ir.Expr]] | None:
     """Find a term matching ``c * stride`` or ``stride * c`` and return ``(c, remaining_terms)``."""
+    # Pass 1: direct binary product `a * stride` or `stride * b` (handles multi-level stride aliases)
     for i, t in enumerate(terms):
-      cand = t
-      if isinstance(cand, ir.Var) and cand.uid in self.single_assigns:
+      cand = self._unwrap_ssa_var(t)
+      if (
+        isinstance(cand, ir.Var)
+        and (stop_uids is None or cand.uid not in stop_uids)
+        and cand.uid in self.single_assigns
+      ):
         rhs = self.single_assigns[cand.uid]
         if isinstance(rhs, ir.Prim) and rhs.op == "mul":
           cand = rhs
       if isinstance(cand, ir.Prim) and cand.op == "mul" and len(cand.args) == 2:
         a, b = cand.args
-        if self._same_expr(b, stride):
+        if self._same_mul_expr(b, stride):
           return a, terms[:i] + terms[i + 1 :]
-        if self._same_expr(a, stride):
+        if self._same_mul_expr(a, stride):
           return b, terms[:i] + terms[i + 1 :]
+    # Pass 2: general associative multiplicative extraction (e.g. `(c * d1) * d2` vs `stride = d1 * d2`)
+    sc, ssym = self._split_mul_factors(stride)
+    if sc == 0 or (sc == 1 and not ssym):
+      return None
+    for i, t in enumerate(terms):
+      tc, tsym = self._split_mul_factors(t, stop_uids=stop_uids)
+      if tc == 0 or tc % sc != 0 or len(tsym) <= len(ssym):
+        continue
+      rem_sym = list(tsym)
+      ok = True
+      for sf in ssym:
+        matched = -1
+        for idx_r, tf in enumerate(rem_sym):
+          if self._same_expr(sf, tf):
+            matched = idx_r
+            break
+        if matched < 0:
+          ok = False
+          break
+        rem_sym.pop(matched)
+      if ok and rem_sym:
+        rem_const = tc // sc
+        factors: list[ir.Expr] = []
+        if rem_const != 1:
+          factors.append(ir.Const(rem_const, Int64))
+        factors.extend(rem_sym)
+        acc = factors[0]
+        for f in factors[1:]:
+          acc = ops.imul(acc, f)
+        return acc, terms[:i] + terms[i + 1 :]
     return None
 
   def _decompose_coords(
@@ -248,41 +345,61 @@ class _Lifter:
     if isinstance(st.offset, ir.Var):
       stop.add(st.offset.uid)
     for s in st.strides:
-      if isinstance(s, ir.Var):
-        stop.add(s.uid)
+      s_u = self._unwrap_ssa_var(s)
+      if isinstance(s_u, ir.Var):
+        stop.add(s_u.uid)
 
     terms = self._expand_affine_terms(idx_expr, stop)
     rem = self._strip_offset(terms, st.offset)
     if rem is None:
       # Fallback: if offset is 0 we already returned; otherwise cannot safely strip offset
       return None
+    rem = [t for t in rem if not _is_const(t, 0)]
 
     if rank == 1:
       stride0 = st.strides[0]
       if _is_const(stride0, 1):
         return (self._sum_terms(rem),)
-      found = self._extract_stride_factor(rem, stride0)
+      found = self._extract_stride_factor(rem, stride0, stop_uids=stop)
       if found is not None and not found[1]:
         return (found[0],)
+      if not rem and _is_const(st.shape[0], 1):
+        return (ops.ZERO,)
       return None
 
-    # N-D decomposition (rank >= 2): match non-unit strides first, then unit stride
+    # N-D decomposition (rank >= 2): match non-unit strides first (largest stride product first),
+    # then unit-stride axes (distinguishing singleton shape==1 axes from non-singleton axes).
     coords: list[ir.Expr | None] = [None] * rank
     unit_axes: list[int] = []
-    cur_rem = list(rem)
+    non_unit_axes: list[int] = []
     for ax in range(rank):
       if _is_const(st.strides[ax], 1):
         unit_axes.append(ax)
       else:
-        found = self._extract_stride_factor(cur_rem, st.strides[ax])
-        if found is None:
-          # Check if remaining term is 0 (e.g. index 0 along this axis)
-          return None
+        non_unit_axes.append(ax)
+    non_unit_axes.sort(key=lambda ax: len(self._expand_mul_factors(st.strides[ax])), reverse=True)
+    cur_rem = list(rem)
+    for ax in non_unit_axes:
+      found = self._extract_stride_factor(cur_rem, st.strides[ax], stop_uids=stop)
+      if found is not None:
         coords[ax], cur_rem = found
-    if len(unit_axes) == 1:
-      coords[unit_axes[0]] = self._sum_terms(cur_rem)
-    elif len(unit_axes) == 0 and not cur_rem:
-      pass
+      elif _is_const(st.shape[ax], 1):
+        coords[ax] = ops.ZERO
+      else:
+        return None
+    nonsingleton_unit = [ax for ax in unit_axes if not _is_const(st.shape[ax], 1)]
+    singleton_unit = [ax for ax in unit_axes if _is_const(st.shape[ax], 1)]
+    for ax in singleton_unit:
+      coords[ax] = ops.ZERO
+    if len(nonsingleton_unit) == 1:
+      coords[nonsingleton_unit[0]] = self._sum_terms(cur_rem)
+    elif len(nonsingleton_unit) == 0:
+      if not cur_rem:
+        pass
+      elif len(singleton_unit) == 1:
+        coords[singleton_unit[0]] = self._sum_terms(cur_rem)
+      else:
+        return None
     else:
       return None
     if any(c is None for c in coords):
@@ -291,18 +408,42 @@ class _Lifter:
 
   def _check_row_major_index(self, idx_expr: ir.Expr, indices: tuple[ir.Var, ...], shape: tuple[ir.Expr, ...]) -> bool:
     """Return True if ``idx_expr`` equals row-major flat index of ``indices`` in ``shape``."""
-    strides = _row_major_strides(shape)
-    dummy_st = _BufState(
-      buf_var=ir.Var("_tmp", BufType(Int64)),
-      shape=shape,
-      offset=ops.ZERO,
-      strides=strides,
-      current_val=ssa.Val("_tmp", TensorType(Int64, shape)),
-    )
-    coords = self._decompose_coords(idx_expr, dummy_st, loop_vars={v.uid for v in indices})
-    if coords is None or len(coords) != len(indices):
+    rank = len(shape)
+    if len(indices) != rank:
       return False
-    return all(isinstance(c, ir.Var) and c.uid == idx.uid for c, idx in zip(coords, indices))
+    strides = _row_major_strides(shape)
+    stop = {v.uid for v in indices}
+    rem = [t for t in self._expand_affine_terms(idx_expr, stop) if not _is_const(t, 0)]
+    if rank == 0:
+      return not rem
+    order = sorted(
+      range(rank),
+      key=lambda k: (not _is_const(strides[k], 1), len(self._expand_mul_factors(strides[k]))),
+      reverse=True,
+    )
+    for k in order:
+      idx_v = indices[k]
+      st_k = strides[k]
+      matched_pos = -1
+      if _is_const(st_k, 1):
+        for pos, t in enumerate(rem):
+          t_u = self._unwrap_ssa_var(t)
+          if isinstance(t_u, ir.Var) and t_u.uid == idx_v.uid:
+            matched_pos = pos
+            break
+      else:
+        for pos, t in enumerate(rem):
+          found = self._extract_stride_factor([t], st_k, stop_uids=stop)
+          if found is not None:
+            c = self._unwrap_ssa_var(found[0])
+            if isinstance(c, ir.Var) and c.uid == idx_v.uid:
+              matched_pos = pos
+              break
+      if matched_pos >= 0:
+        rem.pop(matched_pos)
+      elif not _is_const(shape[k], 1):
+        return False
+    return not rem
 
   def _lift_expr(
     self,
@@ -489,18 +630,21 @@ class _Lifter:
             for buid in sorted(reads | writes):
               self._sync_buf(buid, out)
 
-  def _expand_mul_factors(self, e: ir.Expr, depth: int = 0) -> list[ir.Expr]:
+  def _expand_mul_factors(self, e: ir.Expr, stop_uids: set[int] | None = None, depth: int = 0) -> list[ir.Expr]:
     if depth > 12:
       return [e]
-    if isinstance(e, ir.Var) and e.uid in self.single_assigns:
+    e = self._unwrap_ssa_var(e)
+    if isinstance(e, ir.Var) and (stop_uids is None or e.uid not in stop_uids) and e.uid in self.single_assigns:
       rhs = self.single_assigns[e.uid]
       if not any(isinstance(n, (ir.Load, ir.RtCall)) for n in ir.walk_expr(rhs)):
         if isinstance(rhs, ir.Prim) and rhs.op == "mul":
-          return self._expand_mul_factors(rhs, depth + 1)
-        if isinstance(rhs, ir.Const):
-          return [rhs]
+          return self._expand_mul_factors(rhs, stop_uids, depth + 1)
+        if isinstance(rhs, (ir.Const, ir.Var)):
+          return self._expand_mul_factors(rhs, stop_uids, depth + 1)
     if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
-      return self._expand_mul_factors(e.args[0], depth + 1) + self._expand_mul_factors(e.args[1], depth + 1)
+      return self._expand_mul_factors(e.args[0], stop_uids, depth + 1) + self._expand_mul_factors(
+        e.args[1], stop_uids, depth + 1
+      )
     return [e]
 
   def _alloc_count_matches_shape(self, count: ir.Expr, shape: tuple[ir.Expr, ...]) -> bool:
@@ -910,7 +1054,9 @@ class _Lifter:
     if j >= len(block) or not isinstance(block[j], ir.IndexMap):
       return None
     mp = block[j]
-    eff_body = _strip_empty_release_scope(mp.body)
+    eff_body = [
+      s for s in mp.body if not (isinstance(s, ir.ReleaseScope) and (not s.scope.owned or s.scope is mp.scope))
+    ]
     if mp.ordered or not eff_body:
       return None
     if not self._alloc_count_matches_shape(alloc.count, mp.shape):
@@ -919,18 +1065,33 @@ class _Lifter:
     if not isinstance(last, ir.Store) or last.buf.uid != buf_uid or last.atomic is not None:
       return None
     prefix = eff_body[:-1]
-    # Verify no other Store/Alloc/IndexScatter/IndexFilter/IndexExpand/IndexScan/CallSub in prefix,
-    # and prefix does not read buf_uid or run impure RtCalls.
-    for sub in ir.walk_stmts(prefix):
-      if isinstance(
-        sub, (ir.Store, ir.Alloc, ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.IndexScan, ir.CallSub)
-      ):
-        return None
-      if isinstance(sub, ir.IndexMap):
-        return None
-      for ex in ir.stmt_exprs(sub):
-        if _expr_uses_var(ex, {buf_uid}) or _expr_has_impure_rtcall(ex):
+    # Verify prefix only contains pure statements, nested IndexReduce, or strictly local
+    # pure Alloc + IndexMap pairs, and never reads buf_uid or runs impure RtCalls.
+    p_idx = 0
+    while p_idx < len(prefix):
+      st = prefix[p_idx]
+      if isinstance(st, ir.Alloc):
+        inner_m = self._try_match_alloc_map(prefix, p_idx)
+        if inner_m is None or st.var.uid == buf_uid or st.var not in mp.scope.owned:
           return None
+        inner_end, inner_setup, inner_mp, _, _ = inner_m
+        for sub_st in (*inner_setup, inner_mp):
+          for ssub in ir.walk_stmts([sub_st]):
+            for ex in ir.stmt_exprs(ssub):
+              if _expr_uses_var(ex, {buf_uid}) or _expr_has_impure_rtcall(ex):
+                return None
+        p_idx = inner_end + 1
+        continue
+      for sub in ir.walk_stmts([st]):
+        if isinstance(
+          sub,
+          (ir.Store, ir.Alloc, ir.IndexScatter, ir.IndexFilter, ir.IndexExpand, ir.IndexScan, ir.CallSub, ir.IndexMap),
+        ):
+          return None
+        for ex in ir.stmt_exprs(sub):
+          if _expr_uses_var(ex, {buf_uid}) or _expr_has_impure_rtcall(ex):
+            return None
+      p_idx += 1
     if _expr_uses_var(last.value, {buf_uid}) or _expr_has_impure_rtcall(last.value):
       return None
     if not self._check_row_major_index(last.index, mp.index, mp.shape):
@@ -976,6 +1137,88 @@ class _Lifter:
       return None
     return j, setup, sc, st
 
+  def _stmts_use_raw_bufs(self, stmts: list[ssa.Stmt], exprs: tuple[ir.Expr, ...], buf_uids: set[int]) -> bool:
+    """Return True if any raw ``ir.Load`` or ``BufType`` ``ir.Var`` in ``stmts``/``exprs`` touches ``buf_uids``."""
+    if not buf_uids:
+      return False
+
+    def _expr_hits(e: ir.Expr) -> bool:
+      for n in walk_ssa_expr(e):
+        if isinstance(n, ir.Load) and n.buf.uid in buf_uids:
+          return True
+        if isinstance(n, ir.Var) and isinstance(n.type, BufType) and n.uid in buf_uids:
+          return True
+      return False
+
+    for ex in exprs:
+      if _expr_hits(ex):
+        return True
+    for sub in walk_ssa_stmts(stmts):
+      if isinstance(sub, ssa.LegacyStmt):
+        reads, writes = _stmt_reads_or_writes_bufs(sub.stmt)
+        if (reads | writes) & buf_uids:
+          return True
+      else:
+        for ex in ssa_stmt_reads(sub):
+          if _expr_hits(ex):
+            return True
+    return False
+
+  def _lift_alloc_map(
+    self,
+    alloc: ir.Alloc,
+    setup: list[ir.Stmt],
+    mp: ir.IndexMap,
+    prefix: list[ir.Stmt],
+    last_store: ir.Store,
+    *,
+    outer_loop_vars: set[int] | None = None,
+  ) -> tuple[list[ssa.Stmt], ssa.Map, ssa.Val, tuple[ir.Expr, ...]] | None:
+    """Lift a matched ``Alloc + setup + IndexMap`` into ``(lifted_setup, ssa.Map, res_val, lifted_shape)``."""
+    has_inner_alloc = any(isinstance(st, ir.Alloc) for st in prefix)
+    snap = (dict(self.buf_states), dict(self.var_to_ssa), dict(self.val_to_ir_var)) if has_inner_alloc else None
+    pre_stmts: list[ssa.Stmt] = []
+    for st in setup:
+      assert isinstance(st, ir.Assign)
+      val = self._lift_expr(st.value, loop_vars=outer_loop_vars)
+      if outer_loop_vars is None:
+        self._sync_for_expr(val, pre_stmts)
+      if self.def_counts.get(st.var.uid, 0) == 1:
+        sv = self._fresh_ssa(st.var.name, st.var.type)
+        self.var_to_ssa[st.var.uid] = sv
+        self.val_to_ir_var[sv.uid] = st.var
+        pre_stmts.append(ssa.Const(sv, val, ir_var=st.var))
+      else:
+        pre_stmts.append(ssa.LegacyStmt(ir.Assign(st.var, val)))
+    lvars = set(outer_loop_vars or ()) | {v.uid for v in mp.index}
+    lifted_shape = tuple(self._lift_expr(d, loop_vars=outer_loop_vars) for d in mp.shape)
+    local_buf_uids: set[int] = set()
+    body = self._lift_inner_block(prefix, loop_vars=lvars, local_buf_uids=local_buf_uids)
+    yield_val = self._lift_expr(last_store.value, loop_vars=lvars)
+    if local_buf_uids:
+      for buid in local_buf_uids:
+        self.buf_states.pop(buid, None)
+      if self._stmts_use_raw_bufs(body, (yield_val,), local_buf_uids):
+        assert snap is not None
+        self.buf_states, self.var_to_ssa, self.val_to_ir_var = snap
+        return None
+    res_ty = TensorType(alloc.var.type.elt, lifted_shape)
+    res_val = self._fresh_ssa(alloc.var.name, res_ty)
+    self.val_to_ir_var[res_val.uid] = alloc.var
+    map_stmt = ssa.Map(
+      shape=lifted_shape,
+      indices=mp.index,
+      body=body,
+      results=(res_val,),
+      yields=(yield_val,),
+      ordered=False,
+      parallel=mp.parallel,
+      loc=mp.loc,
+    )
+    if outer_loop_vars is None:
+      self._sync_for_stmts([map_stmt], pre_stmts)
+    return pre_stmts, map_stmt, res_val, lifted_shape
+
   def _lift_inner_block(
     self,
     stmts: list[ir.Stmt],
@@ -985,10 +1228,38 @@ class _Lifter:
     loop_shape: tuple[ir.Expr, ...] | None = None,
     loop_indices: tuple[ir.Var, ...] | None = None,
     slice_cache: dict[tuple[int, str], ssa.Val] | None = None,
+    local_buf_uids: set[int] | None = None,
   ) -> list[ssa.Stmt]:
-    """Lift statements inside an operator body (pure scalar Assigns, Checks, nested IndexReduces)."""
+    """Lift statements inside an operator body (pure scalar Assigns, Checks, nested IndexReduces, inner pure IndexMaps)."""
     out: list[ssa.Stmt] = []
-    for s in stmts:
+    idx = 0
+    n = len(stmts)
+    while idx < n:
+      s = stmts[idx]
+      if isinstance(s, ir.Alloc) and local_buf_uids is not None:
+        inner_m = self._try_match_alloc_map(stmts, idx)
+        if inner_m is not None:
+          end_idx, setup, mp, prefix, last_store = inner_m
+          lifted = self._lift_alloc_map(s, setup, mp, prefix, last_store, outer_loop_vars=loop_vars)
+          if lifted is not None:
+            pre_stmts, map_stmt, res_val, lifted_shape = lifted
+            out.extend(pre_stmts)
+            out.append(map_stmt)
+            self.buf_states[s.var.uid] = _BufState(
+              buf_var=s.var,
+              shape=lifted_shape,
+              offset=ops.ZERO,
+              strides=_row_major_strides(lifted_shape),
+              current_val=res_val,
+              writable=True,
+              is_param=False,
+              disjoint=True,
+              dirty_ssa=False,
+              has_backing_alloc=False,
+            )
+            local_buf_uids.add(s.var.uid)
+            idx = end_idx + 1
+            continue
       if isinstance(s, ir.Assign):
         val = self._lift_expr(
           s.value,
@@ -1035,6 +1306,7 @@ class _Lifter:
       else:
         # Check if any tracked buffer read needs syncing (unlikely in inner body, handled conservatively)
         out.append(ssa.LegacyStmt(self._lift_legacy_stmt_exprs(s, loop_vars=loop_vars)))
+      idx += 1
     return out
 
   def _lift_reduce(self, s: ir.IndexReduce, outer_loop_vars: set[int] | None = None) -> list[ssa.Stmt]:
@@ -1128,50 +1400,25 @@ class _Lifter:
         m_map = self._try_match_alloc_map(block, i)
         if m_map is not None:
           end_idx, setup, mp, prefix, last_store = m_map
-          for st in setup:
-            assert isinstance(st, ir.Assign)
-            val = self._lift_expr(st.value)
-            self._sync_for_expr(val, out)
-            if self.def_counts.get(st.var.uid, 0) == 1:
-              sv = self._fresh_ssa(st.var.name, st.var.type)
-              self.var_to_ssa[st.var.uid] = sv
-              self.val_to_ir_var[sv.uid] = st.var
-              out.append(ssa.Const(sv, val, ir_var=st.var))
-            else:
-              out.append(ssa.LegacyStmt(ir.Assign(st.var, val)))
-          lvars = {v.uid for v in mp.index}
-          lifted_shape = tuple(self._lift_expr(d) for d in mp.shape)
-          body = self._lift_inner_block(prefix, loop_vars=lvars)
-          yield_val = self._lift_expr(last_store.value, loop_vars=lvars)
-          res_ty = TensorType(s.var.type.elt, lifted_shape)
-          res_val = self._fresh_ssa(s.var.name, res_ty)
-          self.val_to_ir_var[res_val.uid] = s.var
-          map_stmt = ssa.Map(
-            shape=lifted_shape,
-            indices=mp.index,
-            body=body,
-            results=(res_val,),
-            yields=(yield_val,),
-            ordered=False,
-            parallel=mp.parallel,
-            loc=mp.loc,
-          )
-          self._sync_for_stmts([map_stmt], out)
-          out.append(map_stmt)
-          self.buf_states[s.var.uid] = _BufState(
-            buf_var=s.var,
-            shape=lifted_shape,
-            offset=ops.ZERO,
-            strides=_row_major_strides(lifted_shape),
-            current_val=res_val,
-            writable=True,
-            is_param=False,
-            disjoint=True,
-            dirty_ssa=True,
-            has_backing_alloc=False,
-          )
-          i = end_idx + 1
-          continue
+          lifted = self._lift_alloc_map(s, setup, mp, prefix, last_store, outer_loop_vars=None)
+          if lifted is not None:
+            pre_stmts, map_stmt, res_val, lifted_shape = lifted
+            out.extend(pre_stmts)
+            out.append(map_stmt)
+            self.buf_states[s.var.uid] = _BufState(
+              buf_var=s.var,
+              shape=lifted_shape,
+              offset=ops.ZERO,
+              strides=_row_major_strides(lifted_shape),
+              current_val=res_val,
+              writable=True,
+              is_param=False,
+              disjoint=True,
+              dirty_ssa=True,
+              has_backing_alloc=False,
+            )
+            i = end_idx + 1
+            continue
 
         # 2. Alloc + IndexScan -> 1D ssa.Recur
         m_scan = self._try_match_alloc_scan(block, i)
@@ -1557,19 +1804,21 @@ class _Lifter:
         i += 1
         continue
 
-      # 12. Pure single-def scalar Assign -> ssa.Const
+      # 12. Pure scalar Assign (single-def or straight-line top-level SSA rename) -> ssa.Const
       if (
         isinstance(s, ir.Assign)
         and not isinstance(s.var.type, BufType)
-        and self.def_counts.get(s.var.uid, 0) == 1
+        and (self.def_counts.get(s.var.uid, 0) == 1 or s.var.uid in self.top_only_assigns)
         and not _expr_has_impure_rtcall(s.value)
       ):
         val = self._lift_expr(s.value)
         self._sync_for_expr(val, out)
+        is_single = self.def_counts.get(s.var.uid, 0) == 1
         sv = self._fresh_ssa(s.var.name, s.var.type)
         self.var_to_ssa[s.var.uid] = sv
-        self.val_to_ir_var[sv.uid] = s.var
-        out.append(ssa.Const(sv, val, ir_var=s.var))
+        if is_single:
+          self.val_to_ir_var[sv.uid] = s.var
+        out.append(ssa.Const(sv, val, ir_var=s.var if is_single else None))
         i += 1
         continue
 
