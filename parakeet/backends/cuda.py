@@ -30,7 +30,7 @@ from ..syntax import ir
 from ..target import MatrixUnit, TargetProfile
 from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
-from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, PkCuKDesc, try_load_native_cuda_rt
+from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, ParakeetCuKDesc, try_load_native_cuda_rt
 from .device import (
   SYNTHETIC_BASE,
   BoundPins,
@@ -57,7 +57,7 @@ from .tiled_gpu import (
 BLOCK = 256
 
 _SPLITK_REDUCE_CUDA = (
-  'extern "C" __global__ void pk_splitk_reduce_f32('
+  'extern "C" __global__ void parakeet_splitk_reduce_f32('
   "float* __restrict__ dst, const float* __restrict__ ws, long long numel, long long sk) {\n"
   "  long long i = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n"
   "  if (i >= numel) return;\n"
@@ -108,7 +108,7 @@ PRELUDE = (
 #undef NAN
 #define INFINITY (1e300 * 1e300)
 #define NAN (INFINITY - INFINITY)
-#define PK_INLINE __device__ __forceinline__
+#define PARAKEET_INLINE __device__ __forceinline__
 """
   + runtime_c.HELPERS_INT
   + runtime_c.HELPERS_BITOPS
@@ -120,69 +120,69 @@ PRELUDE = (
   + r"""
 /* Dynamic extents commonly fit in 32 bits. Keep signed Python floor
    semantics for negative values and the entire 64-bit domain. */
-PK_INLINE int64_t pk_cuda_floordiv(int64_t a, int64_t b) {
+PARAKEET_INLINE int64_t parakeet_cuda_floordiv(int64_t a, int64_t b) {
   if (b > 0) {
     uint64_t d = (uint64_t)b;
-    if ((d & (d - 1)) == 0) return a >> pk_ctz_u64(d);
+    if ((d & (d - 1)) == 0) return a >> parakeet_ctz_u64(d);
     if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a / (uint32_t)d;
   }
-  return pk_floordiv_int64(a, b);
+  return parakeet_floordiv_int64(a, b);
 }
-PK_INLINE int64_t pk_cuda_mod(int64_t a, int64_t b) {
+PARAKEET_INLINE int64_t parakeet_cuda_mod(int64_t a, int64_t b) {
   if (b > 0) {
     uint64_t d = (uint64_t)b;
     if ((d & (d - 1)) == 0) return (int64_t)((uint64_t)a & (d - 1));
     if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a % (uint32_t)d;
   }
-  return pk_mod_int64(a, b);
+  return parakeet_mod_int64(a, b);
 }
 
-__device__ void pk_fail(int* flag, long long* info, int id, long long a0, long long a1, long long a2, long long a3) {
+__device__ void parakeet_fail(int* flag, long long* info, int id, long long a0, long long a1, long long a2, long long a3) {
   if (atomicCAS(flag, 0, id + 1) == 0) {
     info[0] = a0; info[1] = a1; info[2] = a2; info[3] = a3;
   }
 }
-#ifndef PK_CUDA_SIMULATE
-#define PK_EXTERN_SMEM(name) extern __shared__ float name[]
-#define PK_LAUNCH_BOUNDS(t, b) __launch_bounds__(t, b)
+#ifndef PARAKEET_CUDA_SIMULATE
+#define PARAKEET_EXTERN_SMEM(name) extern __shared__ float name[]
+#define PARAKEET_LAUNCH_BOUNDS(t, b) __launch_bounds__(t, b)
 template <typename T>
-__device__ __forceinline__ T pk_shfl_down(T v, int delta) {
+__device__ __forceinline__ T parakeet_shfl_down(T v, int delta) {
   return __shfl_down_sync(0xffffffffu, v, delta);
 }
 template <typename T>
-__device__ __forceinline__ T pk_shfl_xor(T v, int lane_mask) {
+__device__ __forceinline__ T parakeet_shfl_xor(T v, int lane_mask) {
   return __shfl_xor_sync(0xffffffffu, v, lane_mask);
 }
 template <typename T>
-__device__ __forceinline__ T pk_shfl_bcast(T v, int src_lane) {
+__device__ __forceinline__ T parakeet_shfl_bcast(T v, int src_lane) {
   return __shfl_sync(0xffffffffu, v, src_lane);
 }
-__device__ __forceinline__ float pk_exp2_approx_f32(float x) {
+__device__ __forceinline__ float parakeet_exp2_approx_f32(float x) {
   float r;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
   return r;
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void pk_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+__device__ __forceinline__ void parakeet_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
   unsigned int s;
   asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr) : "memory");
 }
-__device__ __forceinline__ void pk_cp_async_commit() {
+__device__ __forceinline__ void parakeet_cp_async_commit() {
   asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
-__device__ __forceinline__ void pk_cp_async_wait() {
+__device__ __forceinline__ void parakeet_cp_async_wait() {
   asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
-__device__ __forceinline__ void pk_cp_async_wait_1() {
+__device__ __forceinline__ void parakeet_cp_async_wait_1() {
   asm volatile("cp.async.wait_group 1;\n" ::: "memory");
 }
-__device__ __forceinline__ unsigned int pk_f32_to_tf32(float v) {
+__device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
   return r;
 }
-__device__ __forceinline__ void pk_mma_m16n8k8_tf32(
+__device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
     unsigned int b0, unsigned int b1,
@@ -195,23 +195,23 @@ __device__ __forceinline__ void pk_mma_m16n8k8_tf32(
       "r"(b0), "r"(b1),
       "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
-__device__ __forceinline__ void pk_mma_16x16x8_row_row(
+__device__ __forceinline__ void parakeet_mma_16x16x8_row_row(
     float c[8], const float* a_ptr, int a_ldm, const float* b_ptr, int b_ldm) {
   const int lane = (int)(threadIdx.x & 31u);
   const int grp = lane >> 2;
   const int tid = lane & 3;
-  const unsigned int a0 = pk_f32_to_tf32(a_ptr[grp * a_ldm + tid]);
-  const unsigned int a1 = pk_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + tid]);
-  const unsigned int a2 = pk_f32_to_tf32(a_ptr[grp * a_ldm + (tid + 4)]);
-  const unsigned int a3 = pk_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + (tid + 4)]);
-  const unsigned int b00 = pk_f32_to_tf32(b_ptr[tid * b_ldm + grp]);
-  const unsigned int b01 = pk_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + grp]);
-  const unsigned int b10 = pk_f32_to_tf32(b_ptr[tid * b_ldm + (grp + 8)]);
-  const unsigned int b11 = pk_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + (grp + 8)]);
-  pk_mma_m16n8k8_tf32(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b00, b01, c[0], c[1], c[2], c[3]);
-  pk_mma_m16n8k8_tf32(c[4], c[5], c[6], c[7], a0, a1, a2, a3, b10, b11, c[4], c[5], c[6], c[7]);
+  const unsigned int a0 = parakeet_f32_to_tf32(a_ptr[grp * a_ldm + tid]);
+  const unsigned int a1 = parakeet_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + tid]);
+  const unsigned int a2 = parakeet_f32_to_tf32(a_ptr[grp * a_ldm + (tid + 4)]);
+  const unsigned int a3 = parakeet_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + (tid + 4)]);
+  const unsigned int b00 = parakeet_f32_to_tf32(b_ptr[tid * b_ldm + grp]);
+  const unsigned int b01 = parakeet_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + grp]);
+  const unsigned int b10 = parakeet_f32_to_tf32(b_ptr[tid * b_ldm + (grp + 8)]);
+  const unsigned int b11 = parakeet_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + (grp + 8)]);
+  parakeet_mma_m16n8k8_tf32(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b00, b01, c[0], c[1], c[2], c[3]);
+  parakeet_mma_m16n8k8_tf32(c[4], c[5], c[6], c[7], a0, a1, a2, a3, b10, b11, c[4], c[5], c[6], c[7]);
 }
-__device__ __forceinline__ void pk_mma_16x16x8_store(float* dst, const float c[8], int ldm) {
+__device__ __forceinline__ void parakeet_mma_16x16x8_store(float* dst, const float c[8], int ldm) {
   const int lane = (int)(threadIdx.x & 31u);
   const int grp = lane >> 2;
   const int col = (lane & 3) * 2;
@@ -225,22 +225,22 @@ __device__ __forceinline__ void pk_mma_16x16x8_store(float* dst, const float c[8
   dst[(grp + 8) * ldm + col + 9] = c[7];
 }
 #else
-__device__ __forceinline__ void pk_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+__device__ __forceinline__ void parakeet_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
   *(float4*)smem_ptr = *(const float4*)gmem_ptr;
 }
-__device__ __forceinline__ void pk_cp_async_commit() {}
-__device__ __forceinline__ void pk_cp_async_wait() {}
-__device__ __forceinline__ void pk_cp_async_wait_1() {}
-__device__ __forceinline__ unsigned int pk_f32_to_tf32(float v) { return __float_as_uint(v); }
-__device__ __forceinline__ void pk_mma_m16n8k8_tf32(
+__device__ __forceinline__ void parakeet_cp_async_commit() {}
+__device__ __forceinline__ void parakeet_cp_async_wait() {}
+__device__ __forceinline__ void parakeet_cp_async_wait_1() {}
+__device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) { return __float_as_uint(v); }
+__device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int, unsigned int, unsigned int, unsigned int,
     unsigned int, unsigned int,
     float c0, float c1, float c2, float c3) {
   d0 = c0; d1 = c1; d2 = c2; d3 = c3;
 }
-__device__ __forceinline__ void pk_mma_16x16x8_row_row(float[8], const float*, int, const float*, int) {}
-__device__ __forceinline__ void pk_mma_16x16x8_store(float*, const float[8], int) {}
+__device__ __forceinline__ void parakeet_mma_16x16x8_row_row(float[8], const float*, int, const float*, int) {}
+__device__ __forceinline__ void parakeet_mma_16x16x8_store(float*, const float[8], int) {}
 #endif
 #endif
 """
@@ -250,17 +250,17 @@ __device__ __forceinline__ void pk_mma_16x16x8_store(float*, const float[8], int
 _SIM_LOCK = threading.Lock()
 
 SIM_SHIM = r"""
-#define PK_CUDA_SIMULATE 1
+#define PARAKEET_CUDA_SIMULATE 1
 #include <cmath>
 #include <cstring>
 using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __device__ static
 #define __global__
 #define __forceinline__ inline
-struct pk_dim3 { unsigned int x, y, z; };
+struct parakeet_dim3 { unsigned int x, y, z; };
 /* not thread_local: a process may load thousands of kernels, and there are only a few
    hundred thread-local slots.  The simulator runs one launch at a time instead. */
-static pk_dim3 blockIdx, blockDim, threadIdx;
+static parakeet_dim3 blockIdx, blockDim, threadIdx;
 template <typename T>
 static inline T atomicCAS(T* p, T compare, T value) {
   T old = *p;
@@ -307,7 +307,7 @@ static inline long long min(long long a, long long b) { return a < b ? a : b; }
 """
 
 SIM_SHIM_TILED = r"""
-#define PK_CUDA_SIMULATE 1
+#define PARAKEET_CUDA_SIMULATE 1
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -321,66 +321,66 @@ using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __forceinline__ inline
 #define __shared__ static
 #define __align__(n) alignas(n)
-#define PK_EXTERN_SMEM(name) alignas(16) static float name[65536]
-#define PK_LAUNCH_BOUNDS(t, b)
+#define PARAKEET_EXTERN_SMEM(name) alignas(16) static float name[65536]
+#define PARAKEET_LAUNCH_BOUNDS(t, b)
 struct float2 { float x, y; };
 struct float4 { float x, y, z, w; };
 static inline float2 make_float2(float x, float y) { return {x, y}; }
-static inline float pk_exp2_approx_f32(float x) { return std::exp2(x); }
-struct pk_dim3 { unsigned int x, y, z; };
-static pk_dim3 blockIdx, blockDim;
-static thread_local pk_dim3 threadIdx;
-static std::mutex pk_atomic_mtx;
+static inline float parakeet_exp2_approx_f32(float x) { return std::exp2(x); }
+struct parakeet_dim3 { unsigned int x, y, z; };
+static parakeet_dim3 blockIdx, blockDim;
+static thread_local parakeet_dim3 threadIdx;
+static std::mutex parakeet_atomic_mtx;
 template <typename T>
 static inline T atomicCAS(T* p, T compare, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   if (old == compare) *p = value;
   return old;
 }
 template <typename T>
 static inline T atomicAdd(T* p, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   *p = old + value;
   return old;
 }
 template <typename T>
 static inline T atomicMin(T* p, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   if (value < old) *p = value;
   return old;
 }
 template <typename T>
 static inline T atomicMax(T* p, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   if (value > old) *p = value;
   return old;
 }
 template <typename T>
 static inline T atomicAnd(T* p, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   *p = old & value;
   return old;
 }
 template <typename T>
 static inline T atomicOr(T* p, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   *p = old | value;
   return old;
 }
 template <typename T>
 static inline T atomicXor(T* p, T value) {
-  std::lock_guard<std::mutex> lk(pk_atomic_mtx);
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
   T old = *p;
   *p = old ^ value;
   return old;
 }
-struct pk_sim_barrier_t {
+struct parakeet_sim_barrier_t {
   std::mutex m;
   std::condition_variable cv;
   long long total = 0, count = 0, gen = 0;
@@ -397,59 +397,59 @@ struct pk_sim_barrier_t {
     }
   }
 };
-static pk_sim_barrier_t pk_sim_barrier;
-static pk_sim_barrier_t pk_sim_warp_barriers[8];
-static inline void __syncthreads() { pk_sim_barrier.wait(); }
+static parakeet_sim_barrier_t parakeet_sim_barrier;
+static parakeet_sim_barrier_t parakeet_sim_warp_barriers[8];
+static inline void __syncthreads() { parakeet_sim_barrier.wait(); }
 static inline void __syncwarp(unsigned int mask = 0xffffffffu) {
   (void)mask;
-  pk_sim_warp_barriers[(threadIdx.x >> 5) & 7].wait();
+  parakeet_sim_warp_barriers[(threadIdx.x >> 5) & 7].wait();
 }
 template <typename T>
-static inline T pk_shfl_down(T v, int delta) {
-  static T pk_shfl_buf[8][32];
+static inline T parakeet_shfl_down(T v, int delta) {
+  static T parakeet_shfl_buf[8][32];
   int w = (int)((threadIdx.x >> 5) & 7u);
   int l = (int)(threadIdx.x & 31u);
-  pk_shfl_buf[w][l] = v;
+  parakeet_shfl_buf[w][l] = v;
   __syncwarp();
-  T res = (l + delta < 32) ? pk_shfl_buf[w][l + delta] : v;
+  T res = (l + delta < 32) ? parakeet_shfl_buf[w][l + delta] : v;
   __syncwarp();
   return res;
 }
 template <typename T>
-static inline T pk_shfl_xor(T v, int lane_mask) {
-  static T pk_shfl_buf[8][32];
+static inline T parakeet_shfl_xor(T v, int lane_mask) {
+  static T parakeet_shfl_buf[8][32];
   int w = (int)((threadIdx.x >> 5) & 7u), l = (int)(threadIdx.x & 31u);
   __syncwarp();
-  pk_shfl_buf[w][l] = v;
+  parakeet_shfl_buf[w][l] = v;
   __syncwarp();
-  T res = pk_shfl_buf[w][(l ^ lane_mask) & 31];
+  T res = parakeet_shfl_buf[w][(l ^ lane_mask) & 31];
   __syncwarp();
   return res;
 }
 template <typename T>
-static inline T pk_shfl_bcast(T v, int src_lane) {
-  static T pk_bcast_buf[8][32];
+static inline T parakeet_shfl_bcast(T v, int src_lane) {
+  static T parakeet_bcast_buf[8][32];
   int w = (int)((threadIdx.x >> 5) & 7u);
   int l = (int)(threadIdx.x & 31u);
-  pk_bcast_buf[w][l] = v;
+  parakeet_bcast_buf[w][l] = v;
   __syncwarp();
-  T res = pk_bcast_buf[w][src_lane & 31];
+  T res = parakeet_bcast_buf[w][src_lane & 31];
   __syncwarp();
   return res;
 }
-static inline void pk_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+static inline void parakeet_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
   std::memcpy(smem_ptr, gmem_ptr, 16);
 }
-static inline void pk_cp_async_commit() {}
-static inline void pk_cp_async_wait() {}
-static inline void pk_cp_async_wait_1() {}
+static inline void parakeet_cp_async_commit() {}
+static inline void parakeet_cp_async_wait() {}
+static inline void parakeet_cp_async_wait_1() {}
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
-static inline unsigned int pk_f32_to_tf32(float v) {
+static inline unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int u;
   std::memcpy(&u, &v, 4);
   return u;
 }
-static inline void pk_mma_m16n8k8_tf32(
+static inline void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
     unsigned int b0, unsigned int b1,
@@ -481,23 +481,23 @@ static inline void pk_mma_m16n8k8_tf32(
   __syncwarp();
   d0 = r0; d1 = r1; d2 = r2; d3 = r3;
 }
-static inline void pk_mma_16x16x8_row_row(
+static inline void parakeet_mma_16x16x8_row_row(
     float c[8], const float* a_ptr, int a_ldm, const float* b_ptr, int b_ldm) {
   const int lane = (int)(threadIdx.x & 31u);
   const int grp = lane >> 2;
   const int tid = lane & 3;
-  const unsigned int a0 = pk_f32_to_tf32(a_ptr[grp * a_ldm + tid]);
-  const unsigned int a1 = pk_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + tid]);
-  const unsigned int a2 = pk_f32_to_tf32(a_ptr[grp * a_ldm + (tid + 4)]);
-  const unsigned int a3 = pk_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + (tid + 4)]);
-  const unsigned int b00 = pk_f32_to_tf32(b_ptr[tid * b_ldm + grp]);
-  const unsigned int b01 = pk_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + grp]);
-  const unsigned int b10 = pk_f32_to_tf32(b_ptr[tid * b_ldm + (grp + 8)]);
-  const unsigned int b11 = pk_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + (grp + 8)]);
-  pk_mma_m16n8k8_tf32(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b00, b01, c[0], c[1], c[2], c[3]);
-  pk_mma_m16n8k8_tf32(c[4], c[5], c[6], c[7], a0, a1, a2, a3, b10, b11, c[4], c[5], c[6], c[7]);
+  const unsigned int a0 = parakeet_f32_to_tf32(a_ptr[grp * a_ldm + tid]);
+  const unsigned int a1 = parakeet_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + tid]);
+  const unsigned int a2 = parakeet_f32_to_tf32(a_ptr[grp * a_ldm + (tid + 4)]);
+  const unsigned int a3 = parakeet_f32_to_tf32(a_ptr[(grp + 8) * a_ldm + (tid + 4)]);
+  const unsigned int b00 = parakeet_f32_to_tf32(b_ptr[tid * b_ldm + grp]);
+  const unsigned int b01 = parakeet_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + grp]);
+  const unsigned int b10 = parakeet_f32_to_tf32(b_ptr[tid * b_ldm + (grp + 8)]);
+  const unsigned int b11 = parakeet_f32_to_tf32(b_ptr[(tid + 4) * b_ldm + (grp + 8)]);
+  parakeet_mma_m16n8k8_tf32(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b00, b01, c[0], c[1], c[2], c[3]);
+  parakeet_mma_m16n8k8_tf32(c[4], c[5], c[6], c[7], a0, a1, a2, a3, b10, b11, c[4], c[5], c[6], c[7]);
 }
-static inline void pk_mma_16x16x8_store(float* dst, const float c[8], int ldm) {
+static inline void parakeet_mma_16x16x8_store(float* dst, const float c[8], int ldm) {
   const int lane = (int)(threadIdx.x & 31u);
   const int grp = lane >> 2;
   const int col = (lane & 3) * 2;
@@ -513,7 +513,7 @@ static inline void pk_mma_16x16x8_store(float* dst, const float c[8], int ldm) {
 """
 
 
-_KERNEL_MARKER = 'extern "C" __global__ void pk_kernel('
+_KERNEL_MARKER = 'extern "C" __global__ void parakeet_kernel('
 _PRELUDE_IDENTIFIERS = frozenset(re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", PRELUDE))
 _UID_TOKEN_RE = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*_\d+(?:_d)?\b")
 
@@ -534,7 +534,7 @@ def _canonicalize_cuda_kernel(source: str) -> str:
       return tok
     out = mapping.get(tok)
     if out is None:
-      out = f"pk_u{len(mapping)}"
+      out = f"parakeet_u{len(mapping)}"
       mapping[tok] = out
     return out
 
@@ -547,7 +547,7 @@ class CudaEmitter(CFamilyEmitter):
 
   def int_prim(self, op, a, t, ct):
     if op in ("floordiv", "mod") and t.name == "int64":
-      return f"pk_cuda_{op}({a[0]}, {a[1]})"
+      return f"parakeet_cuda_{op}({a[0]}, {a[1]})"
     return super().int_prim(op, a, t, ct)
 
   def int_literal(self, v: int, t: ScalarType) -> str:
@@ -562,13 +562,15 @@ class CudaEmitter(CFamilyEmitter):
   def rtcall(self, e: ir.RtCall) -> str:
     if not e.pure:
       raise Unsupported(f"the runtime function '{e.name}' is not available on the GPU")
-    return f"pk_{e.name}({', '.join(self.expr(a) for a in e.args)})"
+    return f"parakeet_{e.name}({', '.join(self.expr(a) for a in e.args)})"
 
   def check(self, s: ir.Check, out: list[str], pad: str) -> None:
     eid = self.error_id(s.err)
     args = [f"(long long)({self.expr(a)})" for a in s.args[:4]]
     args += ["0LL"] * (4 - len(args))
-    out.append(f"{pad}if (!({self.expr(s.cond)})) {{ pk_fail(pk_flag, pk_info, {eid}, {', '.join(args)}); return; }}")
+    out.append(
+      f"{pad}if (!({self.expr(s.cond)})) {{ parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(args)}); return; }}"
+    )
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
     from .monoid_reduce_gpu import emit_cuda_atomic_store
@@ -631,15 +633,15 @@ class CudaPlanner(DevicePlanner):
     bufs = [v for v in free if isinstance(v.type, BufType)]
     body: list[str] = []
     em.block(loop.body, body, 1)
-    params = ["long long pk_total", "long long pk_csize"]
+    params = ["long long parakeet_total", "long long parakeet_csize"]
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-    params += ["int* pk_flag", "long long* pk_info"]
+    params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-    lines = [PRELUDE, 'extern "C" __global__ void pk_kernel(' + ",\n    ".join(params) + ") {"]
+    lines = [PRELUDE, 'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {"]
     lines.append(f"  const long long {loop.chunk.name} = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
-    lines.append(f"  const long long {loop.start.name} = {loop.chunk.name} * pk_csize;")
-    lines.append(f"  if ({loop.start.name} >= pk_total) return;")
-    lines.append(f"  const long long {loop.stop.name} = min({loop.start.name} + pk_csize, pk_total);")
+    lines.append(f"  const long long {loop.start.name} = {loop.chunk.name} * parakeet_csize;")
+    lines.append(f"  if ({loop.start.name} >= parakeet_total) return;")
+    lines.append(f"  const long long {loop.stop.name} = min({loop.start.name} + parakeet_csize, parakeet_total);")
     stack_bufs = {
       s.var.uid: int(s.count.value)
       for s in ir.walk_stmts(loop.body)
@@ -776,9 +778,9 @@ class CuPyDriver:
     binary = self._compile_nvrtc_binary(_SPLITK_REDUCE_CUDA)
     if binary is not None:
       mod = self._load_binary_module(binary)
-      fn = mod.get_function("pk_splitk_reduce_f32")
+      fn = mod.get_function("parakeet_splitk_reduce_f32")
     else:
-      fn = self.cp.RawKernel(_SPLITK_REDUCE_CUDA, "pk_splitk_reduce_f32")
+      fn = self.cp.RawKernel(_SPLITK_REDUCE_CUDA, "parakeet_splitk_reduce_f32")
       fn.compile()
     pair = (fn, _cu_fn_ptr(fn))
     with self._cache_lock:
@@ -824,9 +826,9 @@ class CuPyDriver:
 
       maj, minor = self.profile.compute_capability
       arch = f"sm_{maj}{minor}" if maj > 0 else "sm_70"
-      with tempfile.TemporaryDirectory(prefix="pk_nvcc_") as td:
-        src = Path(td) / "pk_kernel.cu"
-        out = Path(td) / "pk_kernel.cubin"
+      with tempfile.TemporaryDirectory(prefix="parakeet_nvcc_") as td:
+        src = Path(td) / "parakeet_kernel.cu"
+        out = Path(td) / "parakeet_kernel.cubin"
         src.write_text(code, encoding="utf-8")
         proc = subprocess.run(
           [self._nvcc_path, "--cubin", "-O3", f"-arch={arch}", "-w", str(src), "-o", str(out)],
@@ -876,7 +878,7 @@ class CuPyDriver:
       maj, minor = self.profile.compute_capability
       arch_sm = f"sm_{maj}{minor}" if maj > 0 else None
       arch_compute = f"compute_{maj}{minor}" if maj > 0 else None
-      prog = nvrtc.createProgram(code, "pk_kernel.cu", [], [])
+      prog = nvrtc.createProgram(code, "parakeet_kernel.cu", [], [])
       try:
         use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
         opts = (
@@ -890,7 +892,7 @@ class CuPyDriver:
           if use_cubin and arch_compute is not None:
             # Older NVRTC that only accepts compute_XX -> compile to PTX instead
             nvrtc.destroyProgram(prog)
-            prog = nvrtc.createProgram(code, "pk_kernel.cu", [], [])
+            prog = nvrtc.createProgram(code, "parakeet_kernel.cu", [], [])
             use_cubin = False
             nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}"])
           else:
@@ -980,9 +982,9 @@ class CuPyDriver:
     if cached is not None:
       return cached
     if mode == "ptx" and allow_ptx:
-      ptx_body = emit_ptx_entry_body(plan, entry_name="pk_kernel", arch=self._ptx_arch)
+      ptx_body = emit_ptx_entry_body(plan, entry_name="parakeet_kernel", arch=self._ptx_arch)
       if ptx_body is not None:
-        loaded = self._load_ptx_entries([ptx_body], ["pk_kernel"])
+        loaded = self._load_ptx_entries([ptx_body], ["parakeet_kernel"])
         if loaded is not None:
           kernel = loaded[0]
           with self._cache_lock:
@@ -993,7 +995,7 @@ class CuPyDriver:
       binary = self._compile_nvcc_binary(canon)
       if binary is not None:
         mod = self._load_binary_module(binary)
-        kernel = mod.get_function("pk_kernel")
+        kernel = mod.get_function("parakeet_kernel")
         with self._cache_lock:
           self._compiled_cache[cache_key] = kernel
           self.nvcc_compiled_count += 1
@@ -1001,9 +1003,9 @@ class CuPyDriver:
     binary = self._compile_nvrtc_binary(canon)
     if binary is not None:
       mod = self._load_binary_module(binary)
-      kernel = mod.get_function("pk_kernel")
+      kernel = mod.get_function("parakeet_kernel")
     else:
-      kernel = self.cp.RawKernel(canon, "pk_kernel")
+      kernel = self.cp.RawKernel(canon, "parakeet_kernel")
       kernel.compile()  # surface compilation problems here, not at first launch
     with self._cache_lock:
       self._compiled_cache[cache_key] = kernel
@@ -1071,7 +1073,7 @@ class CuPyDriver:
     if mode == "ptx":
       for idx, (p, canon, ckey) in enumerate(todo):
         if p is not None:
-          ename = f"pk_ptx_{idx}"
+          ename = f"parakeet_ptx_{idx}"
           body = emit_ptx_entry_body(p, entry_name=ename, arch=self._ptx_arch)
           if body is not None:
             ptx_todo.append((p, canon, ckey, ename, body))
@@ -1101,9 +1103,9 @@ class CuPyDriver:
         binary = self._compile_nvrtc_binary(canon)
       if binary is not None:
         mod = self._load_binary_module(binary)
-        fn = mod.get_function("pk_kernel")
+        fn = mod.get_function("parakeet_kernel")
       else:
-        fn = self.cp.RawKernel(canon, "pk_kernel")
+        fn = self.cp.RawKernel(canon, "parakeet_kernel")
         fn.compile()
       with self._cache_lock:
         self._compiled_cache[ckey] = fn
@@ -1139,7 +1141,7 @@ class CuPyDriver:
       parts: list[str] = [PRELUDE]
       for idx, (_, canon, _) in enumerate(chunk):
         pos = canon.find(marker)
-        parts.append(canon[pos:].replace(marker, f'extern "C" __global__ void pk_k{idx}(', 1))
+        parts.append(canon[pos:].replace(marker, f'extern "C" __global__ void parakeet_k{idx}(', 1))
       code = "\n".join(parts)
       used_kind = "nvrtc"
       binary = None
@@ -1154,7 +1156,7 @@ class CuPyDriver:
       else:
         mod = self.cp.RawModule(code=code)
         mod.compile()
-      return used_kind, [(ckey, mod.get_function(f"pk_k{idx}")) for idx, (_, _, ckey) in enumerate(chunk)]
+      return used_kind, [(ckey, mod.get_function(f"parakeet_k{idx}")) for idx, (_, _, ckey) in enumerate(chunk)]
 
     # Sort canonically for deterministic chunk CUBIN disk caching across runs.
     sorted_todo = sorted(c_todo, key=lambda item: hashlib.sha256(item[1].encode()).hexdigest())
@@ -1239,7 +1241,7 @@ class CuPyDriver:
           native = try_load_native_cuda_rt()
           self._native_rt = native
         if native is not None:
-          rc = int(native.lib.pk_cu_set_func_max_smem(fn_ptr, int(smem)))
+          rc = int(native.lib.parakeet_cu_set_func_max_smem(fn_ptr, int(smem)))
           if rc == 0:
             ok = True
     # 3. RawKernel property fallback
@@ -1337,22 +1339,22 @@ class SimulatorDriver:
     if plan.extra.get("tiled") is not None:
       trampoline = (
         '\nextern "C" __attribute__((visibility("default"))) '
-        "void pk_sim_launch(long long grid, long long block, void** a) {\n"
+        "void parakeet_sim_launch(long long grid, long long block, void** a) {\n"
         "  if (grid <= 0 || block <= 0) return;\n"
         "  blockDim.x = (unsigned int)block;\n"
-        "  pk_sim_barrier.init(block);\n"
-        "  for (int w = 0; w < 8; ++w) pk_sim_warp_barriers[w].init(block >= 32 ? 32 : block);\n"
+        "  parakeet_sim_barrier.init(block);\n"
+        "  for (int w = 0; w < 8; ++w) parakeet_sim_warp_barriers[w].init(block >= 32 ? 32 : block);\n"
         "  std::vector<std::thread> threads;\n"
         "  threads.reserve((size_t)block);\n"
         "  for (long long t = 0; t < block; t++) {\n"
         "    threads.emplace_back([&, t]() {\n"
         "      threadIdx.x = (unsigned int)t;\n"
         "      for (long long b = 0; b < grid; b++) {\n"
-        "        pk_sim_barrier.wait();\n"
+        "        parakeet_sim_barrier.wait();\n"
         "        if (t == 0) blockIdx.x = (unsigned int)b;\n"
-        "        pk_sim_barrier.wait();\n"
-        f"        pk_kernel({', '.join(casts)});\n"
-        "        pk_sim_barrier.wait();\n"
+        "        parakeet_sim_barrier.wait();\n"
+        f"        parakeet_kernel({', '.join(casts)});\n"
+        "        parakeet_sim_barrier.wait();\n"
         "      }\n"
         "    });\n"
         "  }\n"
@@ -1363,18 +1365,18 @@ class SimulatorDriver:
     else:
       trampoline = (
         '\nextern "C" __attribute__((visibility("default"))) '
-        "void pk_sim_launch(long long grid, long long block, void** a) {\n"
+        "void parakeet_sim_launch(long long grid, long long block, void** a) {\n"
         "  for (long long b = 0; b < grid; b++) {\n"
         "    for (long long t = 0; t < block; t++) {\n"
         "      blockIdx.x = (unsigned int)b; blockDim.x = (unsigned int)block; threadIdx.x = (unsigned int)t;\n"
-        f"      pk_kernel({', '.join(casts)});\n"
+        f"      parakeet_kernel({', '.join(casts)});\n"
         "    }\n  }\n}\n"
       )
       source_full = SIM_SHIM + src_body + trampoline
     path = self._build(source_full, threaded=plan.extra.get("tiled") is not None)
     lib = toolchain.load(path)
-    lib.pk_sim_launch.restype = None
-    lib.pk_sim_launch.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+    lib.parakeet_sim_launch.restype = None
+    lib.parakeet_sim_launch.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
     return lib
 
   def splitk_reduce(self, dst_dev: np.ndarray, ws_dev: np.ndarray, numel: int, sk: int) -> None:
@@ -1394,10 +1396,10 @@ class SimulatorDriver:
     tc = toolchain.get_toolchain()
     digest = hashlib.sha256((source + self.cxx).encode()).hexdigest()[:24]
     cdir = toolchain.cache_dir()
-    out = cdir / f"pk_cudasim_{digest}{tc.ext}"
+    out = cdir / f"parakeet_cudasim_{digest}{tc.ext}"
     if out.exists():
       return out
-    with tempfile.TemporaryDirectory(prefix="pk_build_", dir=cdir) as d:
+    with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
       src = Path(d) / "kernel.cpp"
       src.write_text(source)
       tmp = Path(d) / out.name
@@ -1462,7 +1464,7 @@ class SimulatorDriver:
         keep.append(box)
         ptrs[i] = box.ctypes.data
     with _SIM_LOCK:
-      kernel.pk_sim_launch(grid, block, ptrs)
+      kernel.parakeet_sim_launch(grid, block, ptrs)
 
   def to_host(self, dev, host: np.ndarray) -> None:
     host[...] = dev
@@ -1523,7 +1525,7 @@ def _build_fast_meta(plan: KernelPlan):
 
 
 def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
-  """Build a C ``PkCuKDesc[]`` array for every kernel of ``spec.module`` once
+  """Build a C ``ParakeetCuKDesc[]`` array for every kernel of ``spec.module`` once
   all device kernels have been compiled.  Returns ``None`` if any kernel is not
   yet compiled."""
   kernels = spec.module.kernels
@@ -1540,7 +1542,7 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         for v in tiled_meta.get("variants", ()):
           if v.get("compiled") is None:
             return None
-  arr = (PkCuKDesc * n)()
+  arr = (ParakeetCuKDesc * n)()
   for idx, k in enumerate(kernels):
     p = k.device
     d = arr[idx]
@@ -1696,7 +1698,7 @@ class CudaDevice(DeviceBase):
     super().__init__()
     self._py_callback_addr = self.callback_address
     if self._native is not None:
-      self._native.lib.pk_cu_set_fallback(self._py_callback_addr)
+      self._native.lib.parakeet_cu_set_fallback(self._py_callback_addr)
       self.callback_address = self._native.dispatch_address
 
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
@@ -1724,12 +1726,12 @@ class CudaDevice(DeviceBase):
       self._native.pool_stats()
       if self._native is not None
       else {
-        "pk_arena_bytes": 0,
-        "pk_freelist_bytes": 0,
-        "pk_splitk_ws_bytes": 0,
-        "pk_cublaslt_ws_bytes": 0,
-        "pk_evicted_bytes_total": 0,
-        "pk_eviction_count": 0,
+        "parakeet_arena_bytes": 0,
+        "parakeet_freelist_bytes": 0,
+        "parakeet_splitk_ws_bytes": 0,
+        "parakeet_cublaslt_ws_bytes": 0,
+        "parakeet_evicted_bytes_total": 0,
+        "parakeet_eviction_count": 0,
       }
     )
     cupy_used = 0
@@ -1821,7 +1823,7 @@ class CudaDevice(DeviceBase):
         descs = _build_native_descs(spec)
         if descs is not None:
           descs_arr_new, n_k_new = descs
-          set_smem = self._native.lib.pk_cu_set_func_max_smem
+          set_smem = self._native.lib.parakeet_cu_set_func_max_smem
           for ki in range(n_k_new):
             kd = descs_arr_new[ki]
             if kd.cu_fn and kd.dynamic_smem_bytes > 0:
@@ -1836,7 +1838,7 @@ class CudaDevice(DeviceBase):
         stream_ptr = int(cp.cuda.get_current_stream().ptr)
         flag_buf, info_buf, err_flags, err_infos = self._err_bufs()
         lib = self._native.lib
-        lib.pk_cu_begin_call(
+        lib.parakeet_cu_begin_call(
           stream_ptr,
           int(self.profile.num_compute_units),
           self._py_callback_addr,
@@ -1852,18 +1854,18 @@ class CudaDevice(DeviceBase):
           1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
         )
         _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
-        lib.pk_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
+        lib.parakeet_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         if budget_mode:
-          lib.pk_cu_set_exact_alloc(1)
+          lib.parakeet_cu_set_exact_alloc(1)
         pin_das = []
         if isinstance(pinned, BoundPins) and pinned:
           pin_das = pinned.arrays
-          lib.pk_cu_add_pinned_batch(pinned.native_addresses(), bytes(da._dirty for da in pin_das), len(pin_das))
+          lib.parakeet_cu_add_pinned_batch(pinned.native_addresses(), bytes(da._dirty for da in pin_das), len(pin_das))
         elif pinned:
           for pin_idx, (da, _writes) in enumerate(pinned):
             buf = da._dev_buf
             ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
-            lib.pk_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
+            lib.parakeet_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
             pin_das.append(da)
         self._state.native_token = token
         self._state.native_pinned = pin_das
@@ -1880,7 +1882,7 @@ class CudaDevice(DeviceBase):
           fields = ctypes.c_uint64(), ctypes.c_int64(), ctypes.c_int32(), ctypes.c_void_p(), ctypes.c_uint64()
           output = self._state.output_descriptor = fields, tuple(ctypes.byref(v) for v in fields)
         fields, args = output
-        if self._native.lib.pk_cu_take_output(addr, nbytes, *args):
+        if self._native.lib.parakeet_cu_take_output(addr, nbytes, *args):
           dptr, cap, dirty, ctx, generation = fields
           owner = self._native.make_owner(dptr.value, cap.value, ctx.value, generation.value)
           return DeviceArray(arr, self, owner, dirty=bool(dirty.value))
@@ -1920,11 +1922,11 @@ class CudaDevice(DeviceBase):
       _, out_dirty, out_inval, out_stats, p1_stats, out_err_count, out_err_count_ref, out_err_kernels = (
         self._end_call_bufs(n_pin)
       )
-      self._native.lib.pk_cu_end_call(out_dirty, out_inval, n_pin, out_stats, out_err_count_ref, out_err_kernels)
-      self._native.lib.pk_cu_get_phase1_stats(p1_stats)
-      self.vendor_calls += self._native.lib.pk_cu_vendor_calls()
-      self.lt_calls += self._native.lib.pk_cu_lt_calls()
-      dag_par = int(self._native.lib.pk_cu_dag_parallel_nodes())
+      self._native.lib.parakeet_cu_end_call(out_dirty, out_inval, n_pin, out_stats, out_err_count_ref, out_err_kernels)
+      self._native.lib.parakeet_cu_get_phase1_stats(p1_stats)
+      self.vendor_calls += self._native.lib.parakeet_cu_vendor_calls()
+      self.lt_calls += self._native.lib.parakeet_cu_lt_calls()
+      dag_par = int(self._native.lib.parakeet_cu_dag_parallel_nodes())
       self.dag_parallel_nodes += dag_par
       self._last_dag_parallel_nodes = dag_par
       self.arena_hits += int(p1_stats[0])
@@ -1958,7 +1960,7 @@ class CudaDevice(DeviceBase):
     pending = self._state.pending_checks
     if self._native is not None and getattr(self._state, "native_token", None) is not None and self._state.stack:
       out_err_kernels = self._end_call_bufs(1)[7]
-      n_c_err = int(self._native.lib.pk_cu_drain_pending_errs(out_err_kernels, self._err_cap))
+      n_c_err = int(self._native.lib.parakeet_cu_drain_pending_errs(out_err_kernels, self._err_cap))
       if n_c_err > 0:
         ks = self._state.stack[-1].spec.module.kernels
         for slot in range(n_c_err):
@@ -2026,8 +2028,8 @@ class CudaDevice(DeviceBase):
 
     # Fast path for disjoint buffers (avoids sorting / merge_regions on 99.9% of launches!)
     n_bufs = len(buf_offsets)
-    pk_ptrs = [_UNPACK_P(raw_ctx, off)[0] for off in buf_offsets]
-    infos = [_PKBUF_UNPACK(ctypes.string_at(ptr, 32)) for ptr in pk_ptrs]
+    parakeet_ptrs = [_UNPACK_P(raw_ctx, off)[0] for off in buf_offsets]
+    infos = [_PKBUF_UNPACK(ctypes.string_at(ptr, 32)) for ptr in parakeet_ptrs]
     disjoint = True
     for i in range(n_bufs):
       a0, s0, fl0 = infos[i]
@@ -2193,7 +2195,7 @@ class CudaDevice(DeviceBase):
         addr, nbytes, flags = infos[i]
         w = written_mask[i]
         if flags & 14:
-          ctypes.c_int64.from_address(pk_ptrs[i] + 24).value = flags & ~14
+          ctypes.c_int64.from_address(parakeet_ptrs[i] + 24).value = flags & ~14
         da = pinned.get(addr)
         if da is not None and da._nbytes == nbytes:
           dev_buf = da.ensure_device()
@@ -2209,7 +2211,7 @@ class CudaDevice(DeviceBase):
           continue
         unt = 4 if (flags & 4) else (2 if ((flags & 2) or (flags & 16)) else 0)
         if unt and hit is None:
-          # Brand-new pk_alloc or PK_DEV_ONLY buffer: guaranteed disjoint from live pinned & cached buffers
+          # Brand-new parakeet_alloc or PARAKEET_DEV_ONLY buffer: guaranteed disjoint from live pinned & cached buffers
           dev_buf = self.upload(addr, nbytes, False, unt)
           res = cache[addr] = _Resident(addr, nbytes, dev_buf)
           res.dirty = w or (unt == 4)
@@ -2219,7 +2221,7 @@ class CudaDevice(DeviceBase):
         devs = self.acquire([(addr, nbytes)], {0} if w else set(), [False], [unt])
         args.append(devs[0])
     else:
-      pks = [_PkBuf.from_address(ptr) for ptr in pk_ptrs]
+      pks = [_PkBuf.from_address(ptr) for ptr in parakeet_ptrs]
       regions, where = merge_regions([(pk.data or 0, pk.nbytes) for pk in pks])
       written = {r for w, (r, _) in zip(written_mask, where) if w}
       devs = self.acquire(regions, written, [False] * len(regions), untouched_regions(pks, where, len(regions)))
@@ -2262,12 +2264,12 @@ def cuda_allocator_stats() -> dict[str, int]:
   dev = CudaDevice._instance
   if dev is None:
     return {
-      "pk_arena_bytes": 0,
-      "pk_freelist_bytes": 0,
-      "pk_splitk_ws_bytes": 0,
-      "pk_cublaslt_ws_bytes": 0,
-      "pk_evicted_bytes_total": 0,
-      "pk_eviction_count": 0,
+      "parakeet_arena_bytes": 0,
+      "parakeet_freelist_bytes": 0,
+      "parakeet_splitk_ws_bytes": 0,
+      "parakeet_cublaslt_ws_bytes": 0,
+      "parakeet_evicted_bytes_total": 0,
+      "parakeet_eviction_count": 0,
       "cupy_used_bytes": 0,
       "cupy_total_bytes": 0,
     }

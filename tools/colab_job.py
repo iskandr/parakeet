@@ -43,7 +43,7 @@ with warnings.catch_warnings():
 f = jit(lambda x, idx: x[idx] * 2, backend="cuda")
 x = np.zeros(50_000)
 spec = f.specialize(x, np.arange(50_000))
-assert "__global__ void pk_kernel" in spec.kernels[0]
+assert "__global__ void parakeet_kernel" in spec.kernels[0]
 try:
     f(x, np.arange(50_000) * 2)
 except IndexError as e:

@@ -426,7 +426,7 @@ def _build_numba_pipeline():
   return _run
 
 
-def _build_real_isovar_bench(data: dict, pk_ref: dict):
+def _build_real_isovar_bench(data: dict, parakeet_ref: dict):
   """Prepare real ``openvax/isovar`` ``AlleleRead`` batches per locus for assembly + translation."""
   from isovar.allele_read import AlleleRead
   from isovar.variant_sequence_creator import VariantSequenceCreator
@@ -436,7 +436,7 @@ def _build_real_isovar_bench(data: dict, pk_ref: dict):
   ro = data["read_offsets"]
   lro = data["locus_read_offsets"]
   alt_b, alt_o = data["alt_bases"], data["alt_offsets"]
-  cls = pk_ref["allele_class"]
+  cls = parakeet_ref["allele_class"]
   n_loci = len(lro) - 1
 
   # Pre-extract per-locus AlleleRead objects from the exact alt-supporting reads
@@ -579,7 +579,7 @@ def _cpu_arms(data, cli):
   arms: dict[str, dict] = {}
   with par.options(backend="threads", num_threads=cli.threads):
     res_par = _time_fn(lambda: run_isovar_parakeet(data), cli.repeats)
-  pk_ref = res_par.pop("_out")
+  parakeet_ref = res_par.pop("_out")
   arms[f"Parakeet (par.parfor, {cli.threads}T)"] = res_par
   print(
     f"  Parakeet (par.parfor, {cli.threads}T):  {res_par['median_ms']:9.3f} ms  (cold {res_par['first_call_s']:.2f}s)"
@@ -588,8 +588,8 @@ def _cpu_arms(data, cli):
   with par.options(backend="threads", num_threads=1):
     res_1t = _time_fn(lambda: run_isovar_parakeet(data), min(cli.repeats, 5))
   out_1t = res_1t.pop("_out")
-  np.testing.assert_array_equal(out_1t["n_contigs"], pk_ref["n_contigs"])
-  np.testing.assert_array_equal(out_1t["contig_support"], pk_ref["contig_support"])
+  np.testing.assert_array_equal(out_1t["n_contigs"], parakeet_ref["n_contigs"])
+  np.testing.assert_array_equal(out_1t["contig_support"], parakeet_ref["contig_support"])
   arms["Parakeet (1T)"] = res_1t
   print(f"  Parakeet (1T):                 {res_1t['median_ms']:9.3f} ms  (cold {res_1t['first_call_s']:.2f}s)")
 
@@ -600,13 +600,13 @@ def _cpu_arms(data, cli):
     nb_fn = _build_numba_pipeline()
     res_nb = _time_fn(lambda: nb_fn(data), cli.repeats)
     out_nb = res_nb.pop("_out")
-    np.testing.assert_array_equal(out_nb["allele_class"], pk_ref["allele_class"])
-    np.testing.assert_array_equal(out_nb["n_contigs"], pk_ref["n_contigs"])
-    np.testing.assert_array_equal(out_nb["contig_support"], pk_ref["contig_support"])
+    np.testing.assert_array_equal(out_nb["allele_class"], parakeet_ref["allele_class"])
+    np.testing.assert_array_equal(out_nb["n_contigs"], parakeet_ref["n_contigs"])
+    np.testing.assert_array_equal(out_nb["contig_support"], parakeet_ref["contig_support"])
     for loc in range(cli.loci):
-      for c in range(int(pk_ref["n_contigs"][loc])):
+      for c in range(int(parakeet_ref["n_contigs"][loc])):
         assert decode_peptide(out_nb["peptides"][loc, c], int(out_nb["peptide_len"][loc, c])) == decode_peptide(
-          pk_ref["peptides"][loc, c], int(pk_ref["peptide_len"][loc, c])
+          parakeet_ref["peptides"][loc, c], int(parakeet_ref["peptide_len"][loc, c])
         )
     arms[f"Numba (parallel, {cli.threads}T)"] = res_nb
     print(
@@ -617,7 +617,7 @@ def _cpu_arms(data, cli):
     print(f"  Numba SKIPPED: {exc}")
 
   try:
-    iso_fn = _build_real_isovar_bench(data, pk_ref)
+    iso_fn = _build_real_isovar_bench(data, parakeet_ref)
     res_iso = _time_fn(iso_fn, min(cli.repeats, 5))
     n_iso = res_iso.pop("_out")
     res_iso["assembled_contigs"] = int(n_iso)
@@ -634,8 +634,8 @@ def _cpu_arms(data, cli):
 
   res_py = _time_fn(lambda: run_isovar_python(data), min(cli.repeats, 3))
   out_py = res_py.pop("_out")
-  np.testing.assert_array_equal(out_py["n_contigs"], pk_ref["n_contigs"])
-  _check_python_result(pk_ref, out_py)
+  np.testing.assert_array_equal(out_py["n_contigs"], parakeet_ref["n_contigs"])
+  _check_python_result(parakeet_ref, out_py)
   arms["Parakeet (joint pipeline)"] = _joint_arm(data, cli, out_py)
   arms["Python (pure reference)"] = res_py
   print(f"  Python (pure reference):       {res_py['median_ms']:9.3f} ms  (cold {res_py['first_call_s']:.2f}s)")

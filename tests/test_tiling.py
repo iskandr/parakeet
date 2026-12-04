@@ -528,14 +528,14 @@ def test_ir_body_sharing_and_diagnose_c_backend():
   @jit
   def repeated_maps(a, b, c):
     # Each call produces an identical ParLoop structure (and includes bounds checks
-    # if indexing); structural IR hashing must share one compiled pk_body_.
+    # if indexing); structural IR hashing must share one compiled parakeet_body_.
     return np.sin(a) + 1.0, np.sin(b) + 1.0, np.sin(c) + 1.0
 
   rng = np.random.default_rng(26)
   a, b, c = rng.random(500), rng.random(500), rng.random(500)
   with parakeet.options(skip_transforms=("sibling fusion",)):
     src = repeated_maps.specialize(a, b, c).source
-    assert src.count("static void pk_body_") == 1
+    assert src.count("static void parakeet_body_") == 1
     out = repeated_maps(a, b, c)
     for got, arr in zip(out, (a, b, c)):
       np.testing.assert_allclose(got, np.sin(arr) + 1.0)
@@ -1099,7 +1099,7 @@ def test_queried_target_profile_matrix_unit_and_device_array():
             fused_mlp_f32(a_tc, b_tc, bias_tc), np.tanh(np.sin(a_tc) @ np.cos(b_tc) + bias_tc), rtol=2e-3, atol=2e-3
           )
           spec_tc = matmul_f32.specialize(a_tc, b_tc)
-          assert any("pk_mma_m16n8k8_tf32(" in k.split("pk_kernel(", 1)[-1] for k in spec_tc.kernels)
+          assert any("parakeet_mma_m16n8k8_tf32(" in k.split("parakeet_kernel(", 1)[-1] for k in spec_tc.kernels)
           assert not any("#include <mma.h>" in k for k in spec_tc.kernels)
 
       # Persistent DeviceArray residency across a multi-step training loop:

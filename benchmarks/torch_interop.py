@@ -216,7 +216,7 @@ def native_transformer(device, repeats):
       if to_torch(from_torch(source.detach())).data_ptr() != source.data_ptr():
         raise AssertionError("native CUDA module input lost its borrowed device storage")
 
-    def pk_step():
+    def parakeet_step():
       before = dev.launches, dev.uploads, dev.downloads
       result = step(compiled)
       launches, uploads, downloads = (
@@ -230,14 +230,14 @@ def native_transformer(device, repeats):
       return result
   else:
 
-    def pk_step():
+    def parakeet_step():
       return step(compiled)
 
   inductor = torch.compile(model, fullgraph=True)
   arms = {
     name: time_callable(call, repeats=repeats, sync=torch.cuda.synchronize if device == "cuda" else None, check=check)
     for name, call in (
-      ("Parakeet (native module)", pk_step),
+      ("Parakeet (native module)", parakeet_step),
       ("PyTorch eager", lambda: step(model)),
       ("torch.compile", lambda: step(inductor)),
     )

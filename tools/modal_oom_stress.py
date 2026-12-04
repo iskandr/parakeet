@@ -92,9 +92,9 @@ class _VramPeakMonitor:
     self.sample_count = 0
     self.errors: list[str] = []
     self.allocator_peak: dict[str, int] = {
-      "pk_arena_bytes": 0,
-      "pk_freelist_bytes": 0,
-      "pk_splitk_ws_bytes": 0,
+      "parakeet_arena_bytes": 0,
+      "parakeet_freelist_bytes": 0,
+      "parakeet_splitk_ws_bytes": 0,
       "cupy_used_bytes": 0,
       "cupy_total_bytes": 0,
     }
@@ -874,11 +874,11 @@ def _format_records(records: list[CaseRecord]) -> str:
       f"vram_delta={r.peak_delta_bytes / gib:.2f}GiB (base={r.baseline_device_used_bytes / gib:.2f}GiB, "
       f"peak={r.vram_peak_bytes / gib:.2f}GiB, cap={(r.budget_bytes + r.permitted_overhead_bytes) / gib:.2f}GiB, "
       f"samples={r.sample_count}@{r.poll_interval_s * 1000:.0f}ms) "
-      f"hwm(arena={r.allocator_peak.get('pk_arena_bytes', 0) / mib:.1f}MiB, "
-      f"fl={r.allocator_peak.get('pk_freelist_bytes', 0) / mib:.1f}MiB, "
+      f"hwm(arena={r.allocator_peak.get('parakeet_arena_bytes', 0) / mib:.1f}MiB, "
+      f"fl={r.allocator_peak.get('parakeet_freelist_bytes', 0) / mib:.1f}MiB, "
       f"cupy={r.allocator_peak.get('cupy_total_bytes', 0) / mib:.1f}MiB) "
-      f"after(arena={r.allocator_after.get('pk_arena_bytes', 0) / mib:.1f}MiB, "
-      f"fl={r.allocator_after.get('pk_freelist_bytes', 0) / mib:.1f}MiB, "
+      f"after(arena={r.allocator_after.get('parakeet_arena_bytes', 0) / mib:.1f}MiB, "
+      f"fl={r.allocator_after.get('parakeet_freelist_bytes', 0) / mib:.1f}MiB, "
       f"cupy={r.allocator_after.get('cupy_total_bytes', 0) / mib:.1f}MiB)"
     )
   return "\n".join(lines)

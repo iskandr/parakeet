@@ -35,11 +35,11 @@ from .tiled_gpu import BLOCK_THREADS, generate_tiled_gpu_kernel, tiled_num_block
 _MATH = {
     "sqrt": "sqrt", "exp": "exp", "exp2": "exp2", "log": "log", "log10": "log10", "log2": "log2",
     "sin": "sin", "cos": "cos", "tan": "tan", "arcsin": "asin", "arccos": "acos", "arctan": "atan",
-    "sinh": "sinh", "cosh": "cosh", "tanh": "pk_tanh", "arcsinh": "asinh", "arccosh": "acosh",
+    "sinh": "sinh", "cosh": "cosh", "tanh": "parakeet_tanh", "arcsinh": "asinh", "arccosh": "acosh",
     "arctanh": "atanh", "floor": "floor", "ceil": "ceil", "trunc": "trunc", "rint": "rint",
     "arctan2": "atan2", "copysign": "copysign",
     # not in the Metal standard library: implemented in the prelude below
-    "log1p": "pk_log1p", "expm1": "pk_expm1", "erf": "pk_erf", "cbrt": "pk_cbrt", "hypot": "pk_hypot",
+    "log1p": "parakeet_log1p", "expm1": "parakeet_expm1", "erf": "parakeet_erf", "cbrt": "parakeet_cbrt", "hypot": "parakeet_hypot",
 }  # fmt: skip
 
 PRELUDE = (
@@ -47,7 +47,7 @@ PRELUDE = (
 #include <metal_stdlib>
 using namespace metal;
 
-#define PK_INLINE static inline
+#define PARAKEET_INLINE static inline
 #define INT64_C(x) (x##L)
 #define UINT64_C(x) (x##UL)
 #ifndef INT64_MIN
@@ -63,31 +63,31 @@ using namespace metal;
   + runtime_c.HELPERS_F32
   + runtime_c.HELPERS_RNG
   + r"""
-PK_INLINE float pk_tanh(float x) {
+PARAKEET_INLINE float parakeet_tanh(float x) {
   /* Apple Metal's built-in tanh(x) overflows to NaN for x > ~44 in float32. */
   if (x > 20.0f) return 1.0f;
   if (x < -20.0f) return -1.0f;
   return tanh(x);
 }
-PK_INLINE float pk_log1p(float x) {
+PARAKEET_INLINE float parakeet_log1p(float x) {
   float u = 1.0f + x;
   return (u == 1.0f) ? x : (log(u) * (x / (u - 1.0f)));
 }
-PK_INLINE float pk_expm1(float x) {
+PARAKEET_INLINE float parakeet_expm1(float x) {
   float u = exp(x);
   if (u == 1.0f) return x;
   if (u - 1.0f == -1.0f) return -1.0f;
   return isinf(u) ? u : ((u - 1.0f) * (x / log(u)));
 }
-PK_INLINE float pk_erf(float x) {
+PARAKEET_INLINE float parakeet_erf(float x) {
   /* Abramowitz & Stegun 7.1.26: absolute error below 1.5e-7 */
   float a = fabs(x);
   float t = 1.0f / (1.0f + 0.3275911f * a);
   float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a);
   return (x != x) ? x : copysign(y, x);
 }
-PK_INLINE float pk_cbrt(float x) { return (x == 0.0f || x != x) ? x : copysign(pow(fabs(x), 1.0f / 3.0f), x); }
-PK_INLINE float pk_hypot(float x, float y) {
+PARAKEET_INLINE float parakeet_cbrt(float x) { return (x == 0.0f || x != x) ? x : copysign(pow(fabs(x), 1.0f / 3.0f), x); }
+PARAKEET_INLINE float parakeet_hypot(float x, float y) {
   float a = fabs(x), b = fabs(y);
   float hi = max(a, b), lo = min(a, b);
   if (isinf(a) || isinf(b)) return INFINITY;
@@ -95,7 +95,7 @@ PK_INLINE float pk_hypot(float x, float y) {
   float r = lo / hi;
   return hi * sqrt(1.0f + r * r);
 }
-PK_INLINE void pk_fail(device atomic_int* flag, device long* info, int id, long a0, long a1, long a2, long a3) {
+PARAKEET_INLINE void parakeet_fail(device atomic_int* flag, device long* info, int id, long a0, long a1, long a2, long a3) {
   int expected = 0;
   if (atomic_compare_exchange_weak_explicit(flag, &expected, id + 1, memory_order_relaxed, memory_order_relaxed)) {
     info[0] = a0; info[1] = a1; info[2] = a2; info[3] = a3;
@@ -136,10 +136,10 @@ class MetalEmitter(CFamilyEmitter):
   def float_to_int(self, x: str, src: ScalarType, dst: ScalarType) -> str:
     self.ctype(src)
     if dst.name == "uint64":
-      return f"pk_f2u64f((float){x})"
+      return f"parakeet_f2u64f((float){x})"
     if dst.name == "int64":
-      return f"pk_f2i64f((float){x})"
-    return f"(({self.ctype(dst)})pk_f2i64f((float){x}))"
+      return f"parakeet_f2i64f((float){x})"
+    return f"(({self.ctype(dst)})parakeet_f2i64f((float){x}))"
 
   def cast(self, e: ir.Cast) -> str:
     self.ctype(e.type)
@@ -153,13 +153,15 @@ class MetalEmitter(CFamilyEmitter):
   def rtcall(self, e: ir.RtCall) -> str:
     if not e.pure or e.name == "rand_f64":
       raise Unsupported(f"the runtime function '{e.name}' is not available on the GPU")
-    return f"pk_{e.name}({', '.join(self.expr(a) for a in e.args)})"
+    return f"parakeet_{e.name}({', '.join(self.expr(a) for a in e.args)})"
 
   def check(self, s: ir.Check, out: list[str], pad: str) -> None:
     eid = self.error_id(s.err)
     args = [f"(long)({self.expr(a)})" for a in s.args[:4]]
     args += ["0L"] * (4 - len(args))
-    out.append(f"{pad}if (!({self.expr(s.cond)})) {{ pk_fail(pk_flag, pk_info, {eid}, {', '.join(args)}); return; }}")
+    out.append(
+      f"{pad}if (!({self.expr(s.cond)})) {{ parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(args)}); return; }}"
+    )
 
   def release(self, v: ir.Var, out: list[str], pad: str) -> None:
     raise Unsupported("it allocates temporary arrays inside the loop")
@@ -216,25 +218,25 @@ class MetalPlanner(DevicePlanner):
     em.block(loop.body, body, 1)
     # uniforms, largest first so the layout has no surprising padding
     scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
-    lines = [PRELUDE, "struct pk_args {", "  long total;", "  long csize;"]
+    lines = [PRELUDE, "struct parakeet_args {", "  long total;", "  long csize;"]
     for v in scalars:
       lines.append(f"  {em.ctype(v.type)} {v.name};")
     lines.append("};")
     params = [
-      "constant pk_args& pk_a [[buffer(0)]]",
-      "device atomic_int* pk_flag [[buffer(1)]]",
-      "device long* pk_info [[buffer(2)]]",
+      "constant parakeet_args& parakeet_a [[buffer(0)]]",
+      "device atomic_int* parakeet_flag [[buffer(1)]]",
+      "device long* parakeet_info [[buffer(2)]]",
     ]
     for k, v in enumerate(bufs):
       params.append(f"device {em.ctype(v.type.elt)}* {v.name}_d [[buffer({k + 3})]]")
-    params.append("uint3 pk_gid [[thread_position_in_grid]]")
-    lines.append("kernel void pk_kernel(" + ",\n    ".join(params) + ") {")
-    lines.append(f"  const long {loop.chunk.name} = (long)pk_gid.x;")
-    lines.append(f"  const long {loop.start.name} = {loop.chunk.name} * pk_a.csize;")
-    lines.append(f"  if ({loop.start.name} >= pk_a.total) return;")
-    lines.append(f"  const long {loop.stop.name} = min({loop.start.name} + pk_a.csize, pk_a.total);")
+    params.append("uint3 parakeet_gid [[thread_position_in_grid]]")
+    lines.append("kernel void parakeet_kernel(" + ",\n    ".join(params) + ") {")
+    lines.append(f"  const long {loop.chunk.name} = (long)parakeet_gid.x;")
+    lines.append(f"  const long {loop.start.name} = {loop.chunk.name} * parakeet_a.csize;")
+    lines.append(f"  if ({loop.start.name} >= parakeet_a.total) return;")
+    lines.append(f"  const long {loop.stop.name} = min({loop.start.name} + parakeet_a.csize, parakeet_a.total);")
     for v in scalars:
-      lines.append(f"  const {em.ctype(v.type)} {v.name} = pk_a.{v.name};")
+      lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
     stack_bufs = {
       s.var.uid: int(s.count.value)
       for s in ir.walk_stmts(loop.body)
@@ -356,7 +358,7 @@ class MetalDevice(DeviceBase):
     lib, err = self.dev.newLibraryWithSource_options_error_(plan.source, opts, None)
     if lib is None:
       raise InternalError(f"Metal rejected a generated kernel:\n{err}\n--- kernel source ---\n{plan.source}")
-    fn = lib.newFunctionWithName_("pk_kernel")
+    fn = lib.newFunctionWithName_("parakeet_kernel")
     pso, err = self.dev.newComputePipelineStateWithFunction_error_(fn, None)
     if pso is None:
       raise InternalError(f"Metal could not create a pipeline for a generated kernel: {err}")
@@ -382,7 +384,7 @@ class MetalDevice(DeviceBase):
       for p in todo:
         p.compiled = self.compile(p)
       return
-    marker = "struct pk_args {"
+    marker = "struct parakeet_args {"
     needs_sg = any("#include <metal_simdgroup_matrix>" in p.source for p in todo)
     hdr = (
       PRELUDE.replace("#include <metal_stdlib>", "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>", 1)
@@ -396,7 +398,11 @@ class MetalDevice(DeviceBase):
       if pos < 0:
         ok = False
         break
-      body = p.source[pos:].replace("pk_args", f"pk_args_{idx}").replace("pk_kernel", f"pk_kernel_{idx}", 1)
+      body = (
+        p.source[pos:]
+        .replace("parakeet_args", f"parakeet_args_{idx}")
+        .replace("parakeet_kernel", f"parakeet_kernel_{idx}", 1)
+      )
       parts.append(body)
     if not ok:
       for p in todo:
@@ -414,7 +420,7 @@ class MetalDevice(DeviceBase):
         p.compiled = self.compile(p)
       return
     for idx, p in enumerate(todo):
-      fn = lib.newFunctionWithName_(f"pk_kernel_{idx}")
+      fn = lib.newFunctionWithName_(f"parakeet_kernel_{idx}")
       pso, err = self.dev.newComputePipelineStateWithFunction_error_(fn, None)
       if pso is None:
         raise InternalError(f"Metal could not create a pipeline for a generated kernel: {err}")

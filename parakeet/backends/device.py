@@ -521,7 +521,7 @@ class DeviceBase:
 
   # -- arrays that stay on the device between the loops of one call (and across
   # calls when wrapped in DeviceArray).  Host code asks for a flush before it
-  # touches array memory itself (PK_DEV_SYNC), so between two flushes the device
+  # touches array memory itself (PARAKEET_DEV_SYNC), so between two flushes the device
   # copy of anything a kernel wrote is the only current one.
 
   def upload(self, addr: int, nbytes: int, external: bool, untouched: int = 0):  # pragma: no cover
@@ -558,7 +558,7 @@ class DeviceBase:
           if e.addr < SYNTHETIC_BASE and addr < SYNTHETIC_BASE and e.addr < end and addr < e.addr + e.nbytes
         ]:
           self._retire(other, True)
-        # Fresh pk_alloc buffers (untouched != 0) cannot overlap live pinned host arrays
+        # Fresh parakeet_alloc buffers (untouched != 0) cannot overlap live pinned host arrays
         if untouched[r] == 0:
           for pda in list(pinned.values()):
             paddr = pda._addr
@@ -571,7 +571,7 @@ class DeviceBase:
           self.uploads += 1
         hit = cache[addr] = _Resident(addr, nbytes, dev_buf)
         if untouched[r] == 4:
-          # Host skipped memset (PK_LAZY_ZERO): device holds the only zeroed copy
+          # Host skipped memset (PARAKEET_LAZY_ZERO): device holds the only zeroed copy
           hit.dirty = True
       hit.dirty = hit.dirty or r in written
       out.append(hit.dev)
@@ -646,7 +646,7 @@ class DeviceBase:
       self._retire(entry, False)
 
   def rekey_host(self, old_synth: int, new_host: int, nbytes: int) -> None:
-    """Materialize a ``PK_DEV_ONLY`` synthetic cache entry under real host memory ``new_host``."""
+    """Materialize a ``PARAKEET_DEV_ONLY`` synthetic cache entry under real host memory ``new_host``."""
     cache = self._state.cache
     entry = cache.pop(old_synth, None)
     if entry is not None:
@@ -661,7 +661,7 @@ class DeviceBase:
     """Returns 0 if the loop ran (or failed for good); 1 to run it on the CPU.
     Kernel -1 flushes all buffers, -2 forgets ``ctx_addr``, -3 syncs a single
     buffer for host read, -4 syncs+invalidates a single buffer for host write,
-    and -5 rekeys a ``PK_DEV_ONLY`` synthetic address to real host memory."""
+    and -5 rekeys a ``PARAKEET_DEV_ONLY`` synthetic address to real host memory."""
     stack = self._state.stack
     if kernel < 0:
       try:

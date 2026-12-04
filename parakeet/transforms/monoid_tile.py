@@ -1434,8 +1434,8 @@ def _derive_law5_guards(
   """Run Law 5 affine tile-interval analysis on symbolic ``mask_cond(i, j)``."""
   if mask_cond is None:
     return None, None, None
-  i0 = Var("pk_ti0", I)
-  j0 = Var("pk_tj0", I)
+  i0 = Var("parakeet_ti0", I)
+  j0 = Var("parakeet_tj0", I)
   iv_map = {
     i_var.uid: TileInterval(i0, iadd(i0, Const(bm - 1, I))),
     j_var.uid: TileInterval(j0, iadd(j0, Const(bn - 1, I))),
@@ -4508,19 +4508,19 @@ def _try_fuse_general_chain(
       # Vertical fusion may merge picked = S[arange(M), tgt] directly into a trailing 1D loss IndexReduce!
       if seen_any_lse and picked_buf_c is None and len(gsc.batch_shape) == 0:
         forb = {gsc.out_buf.uid} | {b.uid for b in (m_buf_c, s_buf_c, z_buf_c, lse_buf_c) if b is not None}
-        pk_src_r = None
-        pk_r = _match_cce_picked_reduce(t, gsc.out_buf, gsc.m_dim, gsc.n_dim, fl, forb)
-        if pk_r is not None:
-          pk_src_r = False
+        pick_src_r = None
+        pick_r = _match_cce_picked_reduce(t, gsc.out_buf, gsc.m_dim, gsc.n_dim, fl, forb)
+        if pick_r is not None:
+          pick_src_r = False
         elif z_buf_c is not None:
-          pk_r = _match_cce_picked_reduce(t, z_buf_c, gsc.m_dim, gsc.n_dim, fl, forb)
-          if pk_r is not None:
-            pk_src_r = True
-        if pk_r is not None and pk_src_r is not None:
-          load_pos_r, load_var_r, idx_pref_r, idx_j_r = pk_r
-          pk_buf_new = Var("gl_pk", BufType(gsc.elt))
-          picked_buf_c = pk_buf_new
-          picked_shifted_c = pk_src_r
+          pick_r = _match_cce_picked_reduce(t, z_buf_c, gsc.m_dim, gsc.n_dim, fl, forb)
+          if pick_r is not None:
+            pick_src_r = True
+        if pick_r is not None and pick_src_r is not None:
+          load_pos_r, load_var_r, idx_pref_r, idx_j_r = pick_r
+          pick_buf_new = Var("gl_pk", BufType(gsc.elt))
+          picked_buf_c = pick_buf_new
+          picked_shifted_c = pick_src_r
           picked_idx_vars = t.index
           picked_prefix_c = idx_pref_r
           picked_j_c = idx_j_r
@@ -4532,14 +4532,14 @@ def _try_fuse_general_chain(
           cur_p += 1
           dead_try = set(gsc.dead_uids) | ({z_buf_c.uid} if z_buf_c is not None else set())
           if all(binfo.readers.get(u, 0) == _buf_read_counts(cl_stmts, dead_try)[u] for u in dead_try):
-            owner.owned.append(pk_buf_new)
+            owner.owned.append(pick_buf_new)
             m_keep_c = m_buf_c
             if m_buf_c is not None and m_buf_c.uid in binfo.local_allocs and m_buf_c.uid not in binfo.escapes:
               if binfo.readers.get(m_buf_c.uid, 0) == _buf_read_counts(cl_stmts, {m_buf_c.uid})[m_buf_c.uid]:
                 dead_try.add(m_buf_c.uid)
                 m_keep_c = None
             emitted = _emit_clean_hoist(hoist_prod + hl_all, dead_try)
-            emitted.append(ir.Alloc(pk_buf_new, gsc.m_dim, zero=False))
+            emitted.append(ir.Alloc(pick_buf_new, gsc.m_dim, zero=False))
             emitted.append(
               _build_general_lse_cluster_tile(
                 gsc,
@@ -4562,7 +4562,7 @@ def _try_fuse_general_chain(
             emitted.extend(post_after_tile)
             red_orig, lp_r, lv_r = picked_red_patch
             new_rbody = list(red_orig.body)
-            new_rbody[lp_r] = Assign(lv_r, Load(pk_buf_new, red_orig.index[0]))
+            new_rbody[lp_r] = Assign(lv_r, Load(pick_buf_new, red_orig.index[0]))
             emitted.append(replace(red_orig, body=new_rbody))
             return emitted, dead_try, last_matched_p + 1, fl
       break
@@ -4668,17 +4668,17 @@ def _try_fuse_general_chain(
           matched_here = True
     # 3d. Picked target gather S[i, tgt[i]] or Z[i, tgt[i]]
     if not matched_here and mod_info_c is None and picked_buf_c is None and len(gsc.batch_shape) == 0:
-      pk_src = None
-      pk_m = _match_cce_picked_map(t, gsc.out_buf, gsc.m_dim, gsc.n_dim, fl)
-      if pk_m is not None:
-        pk_src = False
+      pick_src = None
+      pick_m = _match_cce_picked_map(t, gsc.out_buf, gsc.m_dim, gsc.n_dim, fl)
+      if pick_m is not None:
+        pick_src = False
       elif z_buf_c is not None:
-        pk_m = _match_cce_picked_map(t, z_buf_c, gsc.m_dim, gsc.n_dim, fl)
-        if pk_m is not None:
-          pk_src = True
-      if pk_m is not None and pk_src is not None:
-        picked_buf_c, picked_prefix_c, picked_j_c = pk_m
-        picked_shifted_c = pk_src
+        pick_m = _match_cce_picked_map(t, z_buf_c, gsc.m_dim, gsc.n_dim, fl)
+        if pick_m is not None:
+          pick_src = True
+      if pick_m is not None and pick_src is not None:
+        picked_buf_c, picked_prefix_c, picked_j_c = pick_m
+        picked_shifted_c = pick_src
         picked_idx_vars = t.index
         matched_here = True
     # 3e. Row sum of S (e.g. label-smoothed CCE `mean(logits, axis=1)`)
@@ -5122,18 +5122,18 @@ def _fuse_block(
                           f_post.record_stmt(block[p_after])
                           post_chks.append(block[p_after])
                           p_after += 1
-                        pk_map_cand = block[p1d]
-                        assert isinstance(pk_map_cand, IndexMap)
-                        shape_ok = f_post.same_shape(pk_map_cand.shape, (sc.m_dim,))
-                        pk_m = (
+                        pick_map_cand = block[p1d]
+                        assert isinstance(pick_map_cand, IndexMap)
+                        shape_ok = f_post.same_shape(pick_map_cand.shape, (sc.m_dim,))
+                        pick_m = (
                           _match_cce_picked_map(
-                            pk_map_cand, zb2, sc.m_dim, sc.n_dim, f_post, allow_dim_eq_check=shape_ok
+                            pick_map_cand, zb2, sc.m_dim, sc.n_dim, f_post, allow_dim_eq_check=shape_ok
                           )
                           if shape_ok
                           else None
                         )
-                        if pk_m is not None:
-                          pk_buf, idx_prefix, idx_j = pk_m
+                        if pick_m is not None:
+                          pick_buf, idx_prefix, idx_j = pick_m
                           dead_uids = {sc.out_buf.uid, zb2.uid}
                           t_stmts = [block[k], block[p1], block[p1b], block[p1c], block[p1d]]
                           in_chain = _buf_read_counts(t_stmts, dead_uids)
@@ -5146,10 +5146,10 @@ def _fuse_block(
                               out.append(chk)
                             tile = _build_monoid_lse_tile(
                               sc,
-                              pk_buf,
+                              pick_buf,
                               m_buf,
                               s_exp_buf,
-                              pk_map_cand.index,
+                              pick_map_cand.index,
                               idx_prefix,
                               idx_j,
                               "picked_minus_m",
@@ -5184,7 +5184,7 @@ def _fuse_block(
                         if p_red is not None:
                           red = block[p_red]
                           assert isinstance(red, IndexReduce)
-                          pk_r = _match_cce_picked_reduce(
+                          pick_r = _match_cce_picked_reduce(
                             red,
                             zb2,
                             sc.m_dim,
@@ -5192,26 +5192,26 @@ def _fuse_block(
                             f_red,
                             {sc.out_buf.uid, m_buf.uid, s_exp_buf.uid, zb2.uid},
                           )
-                          if pk_r is not None:
-                            load_pos, load_var, idx_prefix, idx_j = pk_r
+                          if pick_r is not None:
+                            load_pos, load_var, idx_prefix, idx_j = pick_r
                             dead_uids = {sc.out_buf.uid, zb2.uid}
                             t_stmts = [block[k], block[p1], block[p1b], block[p1c], red]
                             in_chain = _buf_read_counts(t_stmts, dead_uids)
                             if _buf_read_counts([red], {sc.out_buf.uid})[sc.out_buf.uid] == 0 and all(
                               binfo.readers.get(u, 0) == in_chain[u] for u in dead_uids
                             ):
-                              pk_buf = Var("cce_pk", BufType(sc.elt))
-                              owner.owned.append(pk_buf)
+                              pick_buf = Var("cce_pk", BufType(sc.elt))
+                              owner.owned.append(pick_buf)
                               for h_st in hoist_before + hoist_m + hoist_z + hoist_red:
                                 if isinstance(h_st, ir.Alloc) and h_st.var.uid in dead_uids:
                                   continue
                                 out.append(h_st)
                               for chk in sc.pre_checks:
                                 out.append(chk)
-                              out.append(ir.Alloc(pk_buf, sc.m_dim, zero=False))
+                              out.append(ir.Alloc(pick_buf, sc.m_dim, zero=False))
                               tile = _build_monoid_lse_tile(
                                 sc,
-                                pk_buf,
+                                pick_buf,
                                 m_buf,
                                 s_exp_buf,
                                 red.index,
@@ -5223,7 +5223,7 @@ def _fuse_block(
                               )
                               out.append(tile)
                               new_body = list(red.body)
-                              new_body[load_pos] = Assign(load_var, Load(pk_buf, red.index[0]))
+                              new_body[load_pos] = Assign(load_var, Load(pick_buf, red.index[0]))
                               out.append(replace(red, body=new_body))
                               gone.update(dead_uids)
                               walk_facts = f_red

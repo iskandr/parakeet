@@ -16,13 +16,13 @@ import numpy as np
 import pytest
 
 import parakeet as par
-from parakeet.backends import blas as pk_blas
+from parakeet.backends import blas as parakeet_blas
 from parakeet.ndtypes import Bool, BufType, Float32, Float64, Int64
 from parakeet.syntax import ir, ops
 from parakeet.transforms import index_network, verify
 from parakeet.transforms.lowering import row_major_index
 
-HAS_BLAS = pk_blas.available()
+HAS_BLAS = parakeet_blas.available()
 REQUIRES_BLAS = pytest.mark.skipif(not HAS_BLAS, reason="CPU BLAS library not available")
 
 
@@ -432,7 +432,7 @@ def test_interchanged_gemm_rejects_mutated_accumulator_addressing(monkeypatch):
 
   # Force blas.available() -> True during compile-only trace_passes so platforms without
   # BLAS (such as Windows CI) still elaborate the non-copied interchanged A.T @ B IR.
-  monkeypatch.setattr(pk_blas, "available", lambda: True)
+  monkeypatch.setattr(parakeet_blas, "available", lambda: True)
 
   rng = np.random.default_rng(79)
   at = rng.standard_normal((32, 64)).astype(np.float64)

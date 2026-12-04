@@ -82,7 +82,7 @@ def run(device, threads, repeats):
       return stats
 
     pk = time_parakeet(lambda: sweep(inp), check)
-    pk_jvp = time_parakeet(lambda: sweep_jvp(inp, dinp), check_pair)
+    parakeet_jvp = time_parakeet(lambda: sweep_jvp(inp, dinp), check_pair)
 
   @jax.jit
   def alternative(grid):
@@ -114,7 +114,7 @@ def run(device, threads, repeats):
     "workloads": {
       "jvp_3d": {
         "label": "3D causal stencil value and directional derivative (48 × 64 × 80)",
-        "arms": {"Parakeet": pk_jvp, "JAX jit (rolling hyperplane JVP)": alt_jvp},
+        "arms": {"Parakeet": parakeet_jvp, "JAX jit (rolling hyperplane JVP)": alt_jvp},
       },
       "causal_3d": {
         "label": "3D causal stencil (48 × 64 × 80)",

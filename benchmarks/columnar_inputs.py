@@ -136,14 +136,14 @@ def run(device, threads, repeats):
     def resident(x):
       return par.to_device(x, backend="cuda") if cuda else x
 
-    pk_matrix, pk_rhs = resident((par.from_scipy(mat), rhs))
-    pk_batch = resident(batch)
+    parakeet_matrix, parakeet_rhs = resident((par.from_scipy(mat), rhs))
+    parakeet_batch = resident(batch)
     # Check a separate control-flow path for base calls on the physical device.
     # A covered read contributes exactly one code at the queried position.
     query = int(np.argmax(expected_cov))
     call = par.jit(pileup_codes)
     before = CudaDevice.get().launches if cuda else 0
-    observed = np.asarray(call(pk_batch, 0, query, 20))
+    observed = np.asarray(call(parakeet_batch, 0, query, 20))
     if cuda and CudaDevice.get().launches <= before:
       raise AssertionError("pileup did not execute on CUDA")
     expected_calls = np.full(len(batch), -1)
@@ -160,11 +160,11 @@ def run(device, threads, repeats):
       expected_calls[i] = (word >> (4 if offset % 2 == 0 else 0)) & 15
     np.testing.assert_array_equal(observed, expected_calls)
     product = {
-      "Parakeet (resident CSR)": timed(lambda: normalized_product(pk_matrix, pk_rhs), expected, True),
+      "Parakeet (resident CSR)": timed(lambda: normalized_product(parakeet_matrix, parakeet_rhs), expected, True),
       ("CuPy sparse" if cuda else "SciPy sparse"): timed(lambda: sparse_reference(ref_matrix, ref_rhs, xp), expected),
     }
     cov = {
-      "Parakeet (resident columns)": timed(lambda: calc_cov(pk_batch, 0, 0, size, 20), expected_cov, True),
+      "Parakeet (resident columns)": timed(lambda: calc_cov(parakeet_batch, 0, 0, size, 20), expected_cov, True),
       ("CuPy" if cuda else "NumPy"): timed(lambda: vector_coverage(xp, columns, size), expected_cov),
       "Parakeet (Arrow batch to result)": timed(
         lambda: calc_cov(resident(par.from_packed_columns(arrow_table, header)), 0, 0, size, 20), expected_cov, True

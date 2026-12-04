@@ -129,7 +129,7 @@ def test_metal_runs_kernels_on_the_device():
 
   x = np.ones(100_000, dtype=np.float32)
   spec = f.specialize(x)
-  assert len(spec.kernels) == 1 and "kernel void pk_kernel" in spec.kernels[0]
+  assert len(spec.kernels) == 1 and "kernel void parakeet_kernel" in spec.kernels[0]
   plan = spec.module.kernels[0].device
   assert plan.compiled is None  # compiled lazily
   assert np.array_equal(f(x), x * 2 + 1)
@@ -261,7 +261,7 @@ with warnings.catch_warnings():
 f = jit(lambda x, idx: x[idx] * 2, backend='cuda')
 x = np.zeros(50_000)
 spec = f.specialize(x, np.arange(50_000))
-assert '__global__ void pk_kernel' in spec.kernels[0]
+assert '__global__ void parakeet_kernel' in spec.kernels[0]
 try:
     f(x, np.arange(50_000) * 2)
 except IndexError as e:
@@ -512,7 +512,7 @@ t = time.perf_counter(); r = f(np.arange(10.0)); print(r, time.perf_counter() - 
   v1, t1 = runs[0].stdout.split()
   v2, t2 = runs[1].stdout.split()
   assert v1 == v2 == str(float(np.sum(np.arange(10.0) * 2.5 - 1.25)))
-  assert len(list(cache.glob("pk_mod_*"))) == 1  # second process reused the compiled module
+  assert len(list(cache.glob("parakeet_mod_*"))) == 1  # second process reused the compiled module
 
 
 def test_missing_compiler_is_explained(tmp_path):
@@ -667,9 +667,9 @@ with parakeet.options(device_threshold=1, blas=True, tensor_cores=True):
     assert not any(k.device.extra.get("tiled", {}).get("dense_gemm")
                    for k in mixed.module.kernels if k.device)
     src = "\\n".join(spec.kernels)
-    assert "pk_mma_m16n8k8_tf32(" in src, src
+    assert "parakeet_mma_m16n8k8_tf32(" in src, src
     assert "#include <mma.h>" not in src, src
-    assert "pk_split_k" in src and "atomicAdd" in src, src
+    assert "parakeet_split_k" in src and "atomicAdd" in src, src
     got = dw_gemm(x, dy)
 want = x.T @ dy
 np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3)
@@ -682,7 +682,7 @@ print('split-k-ok')
 @pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_native_cuda_rt_thread_isolation():
   """Verify that two concurrent host threads with distinct streams, kernel descriptors,
-  buffer tables, and deferred error slots stay completely isolated in ``pk_cuda_rt``."""
+  buffer tables, and deferred error slots stay completely isolated in ``parakeet_cuda_rt``."""
   import ctypes
   import threading
 
@@ -694,7 +694,7 @@ def test_native_cuda_rt_thread_isolation():
       ("flags", ctypes.c_int64),
     ]
 
-  from parakeet.backends.cuda_rt import NativeCudaRuntime, PkCuKDesc
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
 
   rt = NativeCudaRuntime(init_driver=False)
   lib = rt.lib
@@ -767,7 +767,7 @@ def test_native_cuda_rt_thread_isolation():
   def mock_fallback(k, ctx, total, nchunks):
     return 99
 
-  rc = lib.pk_cu_init_custom(
+  rc = lib.parakeet_cu_init_custom(
     ctypes.cast(mock_launch, ctypes.c_void_p),
     ctypes.cast(mock_alloc, ctypes.c_void_p),
     ctypes.cast(mock_free, ctypes.c_void_p),
@@ -786,7 +786,7 @@ def test_native_cuda_rt_thread_isolation():
     try:
       stream_id = 0x1000 + tid * 0x100
       fn_id = 0x2000 + tid * 0x100
-      descs = (PkCuKDesc * 1)()
+      descs = (ParakeetCuKDesc * 1)()
       descs[0].cu_fn = fn_id
       descs[0].is_map = 1
       descs[0].has_errors = 1 if tid == 1 else 0
@@ -800,7 +800,7 @@ def test_native_cuda_rt_thread_isolation():
       flag0 = ctypes.c_int32(0)
       info0 = (ctypes.c_int64 * 4)()
 
-      lib.pk_cu_begin_call(
+      lib.parakeet_cu_begin_call(
         stream_id,
         8,
         ctypes.cast(mock_fallback, ctypes.c_void_p),
@@ -818,14 +818,14 @@ def test_native_cuda_rt_thread_isolation():
       bufs = [Buf(ctypes.addressof(a), 64, 1, 0) for a in data]
       context = (ctypes.c_void_p * 2)(*(ctypes.addressof(b) for b in bufs))
       for _ in range(3 + tid):
-        assert lib.pk_cu_dispatch(0, ctypes.c_void_p(ctypes.addressof(context)), 128, 1) == 0
+        assert lib.parakeet_cu_dispatch(0, ctypes.c_void_p(ctypes.addressof(context)), 128, 1) == 0
       barrier.wait()
 
       # One output outlives its originating thread. The other allocation goes
       # into the stream-bound pool and should be freed when the thread exits.
       ptr, cap = ctypes.c_uint64(), ctypes.c_int64()
       dirty, ctx, generation = ctypes.c_int32(), ctypes.c_void_p(), ctypes.c_uint64()
-      assert lib.pk_cu_take_output(bufs[0].data, 64, ptr, cap, dirty, ctx, generation)
+      assert lib.parakeet_cu_take_output(bufs[0].data, 64, ptr, cap, dirty, ctx, generation)
       owners.append(rt.make_owner(ptr.value, cap.value, ctx.value, generation.value))
 
       out_dirty = (ctypes.c_int32 * 1)()
@@ -833,7 +833,7 @@ def test_native_cuda_rt_thread_isolation():
       out_stats = (ctypes.c_int64 * 7)()
       out_err_n = ctypes.c_int32(0)
       out_err_k = (ctypes.c_int32 * 8)()
-      lib.pk_cu_end_call(out_dirty, out_inval, 0, out_stats, ctypes.byref(out_err_n), out_err_k)
+      lib.parakeet_cu_end_call(out_dirty, out_inval, 0, out_stats, ctypes.byref(out_err_n), out_err_k)
       results[tid] = (int(out_stats[0]), int(out_err_n.value), [int(out_err_k[i]) for i in range(out_err_n.value)])
     except BaseException as e:  # noqa: BLE001
       errors.append(e)
@@ -887,7 +887,7 @@ with parakeet.options(device_threshold=1, blas=False, tensor_cores=True, verify=
     at = rng.standard_normal((35, 130)).astype(np.float32) * 0.2
     spec_mm = mm_all.specialize(a, b, bt, at)
     src_mm = "\\n".join(spec_mm.kernels)
-    assert "pk_cp_async_16" in src_mm and "pk_mma_m16n8k8_tf32(" in src_mm, src_mm
+    assert "parakeet_cp_async_16" in src_mm and "parakeet_mma_m16n8k8_tf32(" in src_mm, src_mm
     assert "#include <mma.h>" not in src_mm, src_mm
     nn, nt, tn, tt = mm_all(a, b, bt, at)
     np.testing.assert_allclose(nn, a @ b, rtol=1e-3, atol=1e-3)
@@ -899,14 +899,14 @@ with parakeet.options(device_threshold=1, blas=False, tensor_cores=True, verify=
     w3 = rng.standard_normal((35, 67)).astype(np.float32) * 0.2
     bias3 = rng.standard_normal((67,)).astype(np.float32) * 0.1
     spec_mlp = mlp_3d.specialize(x3, w3, bias3)
-    assert len(spec_mlp.kernels) == 1 and "pk_mma_m16n8k8_tf32(" in spec_mlp.kernels[0], spec_mlp.kernels
+    assert len(spec_mlp.kernels) == 1 and "parakeet_mma_m16n8k8_tf32(" in spec_mlp.kernels[0], spec_mlp.kernels
     np.testing.assert_allclose(mlp_3d(x3, w3, bias3), np.tanh(x3 @ w3 + bias3), rtol=1e-3, atol=1e-3)
 
     x_ln = rng.standard_normal((4, 13, 65)).astype(np.float32) * 2.0 - 1.5
     g_ln = rng.standard_normal((65,)).astype(np.float32)
     b_ln = rng.standard_normal((65,)).astype(np.float32)
     spec_ln = ln_and_stats.specialize(x_ln, g_ln, b_ln)
-    assert any("pk_shfl_down" in k for k in spec_ln.kernels), spec_ln.kernels
+    assert any("parakeet_shfl_down" in k for k in spec_ln.kernels), spec_ln.kernels
     y_g, mx_g, mn_g = ln_and_stats(x_ln, g_ln, b_ln)
     mu = np.mean(x_ln, axis=2, keepdims=True)
     var = np.mean((x_ln - mu) ** np.float32(2.0), axis=2, keepdims=True)
@@ -976,12 +976,12 @@ def sdpa_vg_cuda(q, k, v, causal):
 
 rng = np.random.default_rng(77)
 with parakeet.options(device_threshold=1, blas=False, verify=True):
-    # 1. LayerNorm fwd + bwd: single fused WarpRowReducePlan kernels (pk_shfl_bcast) + single-pass atomic d_g/d_b
+    # 1. LayerNorm fwd + bwd: single fused WarpRowReducePlan kernels (parakeet_shfl_bcast) + single-pass atomic d_g/d_b
     x = rng.standard_normal((8, 16, 64)).astype(np.float32)
     g = rng.standard_normal((64,)).astype(np.float32)
     b = rng.standard_normal((64,)).astype(np.float32)
     spec_ln = ln_vg_cuda.specialize(x, g, b)
-    assert any("pk_shfl_bcast" in k for k in spec_ln.kernels), spec_ln.kernels
+    assert any("parakeet_shfl_bcast" in k for k in spec_ln.kernels), spec_ln.kernels
     assert any("atomicAdd" in k for k in spec_ln.kernels), spec_ln.kernels
     l_g, (dx_g, dg_g, db_g) = ln_vg_cuda(x, g, b)
     l_c, (dx_c, dg_c, db_c) = ln_vg_cpu(x, g, b)
@@ -1010,8 +1010,8 @@ with parakeet.options(device_threshold=1, blas=False, verify=True):
         np.testing.assert_allclose(vn, vn_r, rtol=1e-5, atol=1e-5)
 
     # 3. Alpha-canonical CUDA kernel deduplication collapses IR UID differences
-    k1 = 'extern "C" __global__ void pk_kernel(long long n_10, float* arr_11_d) { arr_11_d[0] = (float)n_10; }'
-    k2 = 'extern "C" __global__ void pk_kernel(long long n_99, float* arr_42_d) { arr_42_d[0] = (float)n_99; }'
+    k1 = 'extern "C" __global__ void parakeet_kernel(long long n_10, float* arr_11_d) { arr_11_d[0] = (float)n_10; }'
+    k2 = 'extern "C" __global__ void parakeet_kernel(long long n_99, float* arr_42_d) { arr_42_d[0] = (float)n_99; }'
     assert _canonicalize_cuda_kernel(k1) == _canonicalize_cuda_kernel(k2)
 
     # 4. Batched multi-head SDPA with broadcast (1, 1, T, T) causal mask

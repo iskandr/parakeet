@@ -372,8 +372,8 @@ def test_low_precision_mma_codegen_and_canonicalization(elt_type, ptx_ty):
     assert tm["mma_dtype"] == elt_type.name
     assert "dense_gemm" not in tm
     assert f"mma.sync.aligned.m16n8k16.row.col.f32.{ptx_ty}.{ptx_ty}.f32" in kp.source
-    assert "pk_cp_async_16(" in kp.source
-    assert "pk_cp_async_wait_1();" in kp.source
+    assert "parakeet_cp_async_16(" in kp.source
+    assert "parakeet_cp_async_wait_1();" in kp.source
     # Orientation-specific ldmatrix (.trans when transposed in SMEM)
     if a_trans:
       assert "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16" in kp.source
@@ -393,7 +393,7 @@ def test_low_precision_mma_codegen_and_canonicalization(elt_type, ptx_ty):
   )
   assert kp_pro is not None
   assert f"mma.sync.aligned.m16n8k16.row.col.f32.{ptx_ty}.{ptx_ty}.f32" in kp_pro.source
-  assert "pk_cp_async_16(" in kp_pro.source
+  assert "parakeet_cp_async_16(" in kp_pro.source
 
   # 48 KiB SMEM GPU fallback drops BK from 64 -> 32 with static SMEM (dynamic_smem_bytes == 0)
   loop_fb, free_fb = _build_low_precision_gemm_loop(elt_type)
@@ -727,8 +727,8 @@ def test_cuda_sim_generic_cp_async_8x8_simt_contractions(monkeypatch):
         assert tm["threads"] == 256
         assert tm.get("dynamic_smem_bytes", 0) == 0
         assert tm.get("cp_async_stages", 0) >= 2
-        assert "pk_cp_async_commit();" in kp.source
-        assert "pk_cp_async_16(" in kp.source or "cp.async.ca.shared.global" in kp.source
+        assert "parakeet_cp_async_commit();" in kp.source
+        assert "parakeet_cp_async_16(" in kp.source or "cp.async.ca.shared.global" in kp.source
         # Direct PTX emitter remains 100% compatible with 8x8 SIMT SharedTilePlan metadata
         ptx = emit_ptx_kernel(kp)
         assert ptx is not None
@@ -736,12 +736,12 @@ def test_cuda_sim_generic_cp_async_8x8_simt_contractions(monkeypatch):
 
       # Verify sqdist uses BOTH 16B cp.async.cg (row) and 4B cp.async.ca (col, 0 bank conflicts)
       src_sq = simt_sqdist.specialize(A128, Y128).module.kernels[0].device.source
-      assert "pk_cp_async_16(" in src_sq
+      assert "parakeet_cp_async_16(" in src_sq
       assert "cp.async.ca.shared.global" in src_sq
 
       # Verify min_plus hoists unseeded first-element check outside the 8x8 compute core
       src_mp = simt_min_plus.specialize(A128, B128).module.kernels[0].device.source
-      assert src_mp.count("if (pk_k0 == 0 && pk_tk == 0)") == 1
+      assert src_mp.count("if (parakeet_k0 == 0 && parakeet_tk == 0)") == 1
 
       # Verify small shapes (< 128) cleanly fall back to <= 64x64 tiles with exact results
       A37 = (rng.standard_normal((37, 41)) * 0.2).astype(np.float32)
@@ -1077,7 +1077,7 @@ def test_physical_sm80_cp_async_simt_and_blas_control():
         assert "dense_gemm" not in tm
         assert (tm["bm"], tm["bn"], tm["bk"], tm["tm"], tm["tn"]) == (128, 128, 16, 8, 8)
         assert tm.get("cp_async_stages", 0) >= 2
-        assert "pk_cp_async_16(" in kp.source or "cp.async.ca.shared.global" in kp.source
+        assert "parakeet_cp_async_16(" in kp.source or "cp.async.ca.shared.global" in kp.source
 
     # blas=True vs blas=False control on physical A100
     @par.jit(backend="cuda")

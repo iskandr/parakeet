@@ -69,8 +69,8 @@ def test_causal_attention_par_matches_helpers_cpu_blas_and_no_bt():
     art_hlp = par.specialize(causal_attention_helpers, (q, k, v), backend="multicore")
     assert "bt_" not in str(art_par.ir), "causal_attention_par should unwrap transposed V buffer"
     if _blas.available():
-      assert "pk_gemm(" in art_hlp.source
-      assert "pk_gemm(" in art_par.source
+      assert "parakeet_gemm(" in art_hlp.source
+      assert "parakeet_gemm(" in art_par.source
 
   # Also verify correctness when BLAS is disabled (scalar flash_monoid fallback still unwraps bt)
   with par.options(backend="multicore", verify=True, blas=False):
@@ -105,7 +105,7 @@ def test_nbody_numpy_and_comp_eliminate_temporaries_and_match_par_schedule(monke
       alloc_lines = [line.strip() for line in str(art.ir).splitlines() if "alloc(" in line]
       assert len(alloc_lines) == 1, f"{fn.__name__} allocated extra intermediates: {alloc_lines}"
 
-  # CUDA structural parity: no workspace_tile strip-mining, uses warp-parallel pk_shfl_down
+  # CUDA structural parity: no workspace_tile strip-mining, uses warp-parallel parakeet_shfl_down
   if sys.platform != "win32":
     monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
     pos_big = rng.standard_normal((512, 3)).astype(np.float32)
@@ -115,7 +115,7 @@ def test_nbody_numpy_and_comp_eliminate_temporaries_and_match_par_schedule(monke
         art = par.specialize(fn, (pos_big, mass_big, eps2), backend="cuda")
         assert "workspace_tile" not in str(art.ir), f"{fn.__name__} fell back to workspace_tile on CUDA"
         srcs = _kernel_sources(art)
-        assert any("pk_wid" in s and "pk_shfl_down" in s for s in srcs), (
+        assert any("parakeet_wid" in s and "parakeet_shfl_down" in s for s in srcs), (
           f"{fn.__name__} missed warp-parallel CUDA kernel"
         )
 
@@ -216,7 +216,7 @@ def test_sinkhorn_online_par_lifts_to_warp_parallel_cuda_and_stays_o_n_mem(monke
     with par.options(verify=True):
       art = par.specialize(sinkhorn_online_par, (x_big, y_big, 0.1, 20), backend="cuda")
       srcs = _kernel_sources(art)
-      warp_kernels = [s for s in srcs if "pk_wid" in s and "pk_shfl_down" in s]
+      warp_kernels = [s for s in srcs if "parakeet_wid" in s and "parakeet_shfl_down" in s]
       assert len(warp_kernels) >= 2, "both _update_f and _update_g should emit warp-parallel online-LSE kernels"
       # Verify O(N + M) memory contract: no N * M allocation
       ir_str = str(art.ir)
@@ -243,8 +243,8 @@ def test_pandas_groupby_dense_factorize_and_scatter_dedup(monkeypatch):
   region = rng.integers(0, 8, size=n, dtype=np.int64)
   salary = rng.uniform(40_000.0, 200_000.0, size=n)
   active = rng.random(n) > 0.25
-  pk_df = ppd.DataFrame.from_dict({"dept": dept, "salary": salary, "active": active})
-  pk_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
+  parakeet_df = ppd.DataFrame.from_dict({"dept": dept, "salary": salary, "active": active})
+  parakeet_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
 
   for backend in ("c", "multicore"):
     with par.options(backend=backend, verify=True):
@@ -254,12 +254,12 @@ def test_pandas_groupby_dense_factorize_and_scatter_dedup(monkeypatch):
         (groupby_series_agg_pandas, ("sum", "mean", "std", "count")),
         (groupby_agg_pandas_dynamic, ("total", "avg", "sd", "n")),
       ):
-        out = fn(pk_df)
+        out = fn(parakeet_df)
         np.testing.assert_allclose(out[cols[0]].values, ref[0], rtol=1e-9)
         np.testing.assert_allclose(out[cols[1]].values, ref[1], rtol=1e-9)
         np.testing.assert_allclose(out[cols[2]].values, ref[2], rtol=1e-7)
         np.testing.assert_array_equal(out[cols[3]].values, ref[3])
-      mk_out = multikey_groupby_pandas(pk_mk)
+      mk_out = multikey_groupby_pandas(parakeet_mk)
       assert len(mk_out) == 512
 
   # Edge cases for _factorize_int_array: negative keys, gaps, huge sparse keys (>65536), empty, MaskedArray
@@ -296,7 +296,7 @@ def test_pandas_groupby_dense_factorize_and_scatter_dedup(monkeypatch):
     monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
     with par.options(verify=True):
       for fn in (groupby_agg_pandas, groupby_series_agg_pandas):
-        art = par.specialize(fn, (pk_df,), backend="cuda")
+        art = par.specialize(fn, (parakeet_df,), backend="cuda")
         atomic_scatters = sum(1 for line in str(art.ir).splitlines() if "/*atomic*/" in line)
         assert atomic_scatters <= 3, f"{fn.__name__} emitted {atomic_scatters} atomic scatters (expected <= 3)"
 

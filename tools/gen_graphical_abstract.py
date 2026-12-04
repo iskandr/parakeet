@@ -414,7 +414,7 @@ def build_svg() -> str:
   cuda_lines = [
     [
       ("__global__ void ", CODE_KW, "600"),
-      ("pk_nearest_1nn", CODE_FN, "700"),
+      ("parakeet_nearest_1nn", CODE_FN, "700"),
       ("(const float* Q, const float* R, long* out, long M, long N) {", CODE_FG, "400"),
     ],
     [

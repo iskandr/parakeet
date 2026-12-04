@@ -184,7 +184,7 @@ def run_all(*, iters: int = 20) -> dict:
   h = rng.standard_normal((1024, 256)).astype(np.float32) * 0.1
   w = rng.standard_normal((256, 32768)).astype(np.float32) * 0.1
   tgt = rng.integers(0, 32768, size=(1024,), dtype=np.int64)
-  pk_cce_jit = par.jit(cut_cross_entropy)
+  parakeet_cce_jit = par.jit(cut_cross_entropy)
 
   def th_cce(h_, w_, tgt_):
     return torch.nn.functional.cross_entropy(h_ @ w_, tgt_)
@@ -196,8 +196,8 @@ def run_all(*, iters: int = 20) -> dict:
     return -jnp.mean(picked - lse)
 
   row = {}
-  row["parakeet_fp32"], ref_cce = bench_parakeet(pk_cce_jit, (h, w, tgt), tensor_cores=False, iters=iters)
-  row["parakeet_tf32"], got = bench_parakeet(pk_cce_jit, (h, w, tgt), tensor_cores=True, iters=iters)
+  row["parakeet_fp32"], ref_cce = bench_parakeet(parakeet_cce_jit, (h, w, tgt), tensor_cores=False, iters=iters)
+  row["parakeet_tf32"], got = bench_parakeet(parakeet_cce_jit, (h, w, tgt), tensor_cores=True, iters=iters)
   _check_close("cce/parakeet_tf32", got, ref_cce, tol=5e-3)
   row["torch_eager"], got = bench_torch(th_cce, (h, w, tgt), compiled=False, iters=iters)
   _check_close("cce/torch_eager", got, ref_cce)

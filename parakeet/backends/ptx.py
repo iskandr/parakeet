@@ -521,11 +521,11 @@ class PtxEmitter:
       self.emit(f"selp.{ty} {dst}, {one}, {zero}, {x};", defs=(dst,), uses=(x,))
       return dst
 
-    # float -> int (keep NVRTC fallback for exact pk_f2i64 / pk_f2u64 edge semantics)
+    # float -> int (keep NVRTC fallback for exact parakeet_f2i64 / parakeet_f2u64 edge semantics)
     if src_t.kind == "f" and dst_t.kind in "iu":
       raise PtxUnsupported(f"float-to-int cast {src_t.name} -> {dst_t.name} uses NVRTC helper")
 
-    # float64 -> float16/bfloat16 uses pk_f64_to_low in NVRTC to avoid double rounding
+    # float64 -> float16/bfloat16 uses parakeet_f64_to_low in NVRTC to avoid double rounding
     if src_t.name == "float64" and dst_t.low_precision:
       raise PtxUnsupported(f"cast {src_t.name} -> {dst_t.name} uses NVRTC single-rounding helper")
 
@@ -906,7 +906,7 @@ class PtxEmitter:
       dst = self.new_reg(t)
       self.emit(f"sqrt.rn.{ty} {dst}, {a};", defs=(dst,), uses=(a,))
     elif op in ("min", "max"):
-      # Exact NaN-propagating semantics matching pk_min_float32/pk_max_float32:
+      # Exact NaN-propagating semantics matching parakeet_min_float32/parakeet_max_float32:
       # (a != a) ? a : ((b != b) ? b : (a < b ? a : b))
       a, b = self.expr(args[0]), self.expr(args[1])
       p_an, p_bn, p_cmp = self.new_pred(), self.new_pred(), self.new_pred()
@@ -982,7 +982,7 @@ class PtxEmitter:
       return dst
     if op in ("lshift", "rshift"):
       a, b = self.expr(args[0]), self.expr(args[1])
-      # Match pk_shl / pk_shr: out-of-range shift returns 0 (or -1 for signed negative rshift)
+      # Match parakeet_shl / parakeet_shr: out-of-range shift returns 0 (or -1 for signed negative rshift)
       p_oob = self.new_pred()
       if signed:
         p_neg, p_hi = self.new_pred(), self.new_pred()
@@ -1390,14 +1390,14 @@ class PtxEmitter:
   # ---- parameter setup & warp shuffle helpers ------------------------------
 
   def load_params(self, scalars: list[ir.Var], bufs: list[ir.Var]) -> tuple[list[tuple[str, str]], str, str]:
-    params: list[tuple[str, str]] = [(".s64", "pk_total"), (".s64", "pk_csize")]
+    params: list[tuple[str, str]] = [(".s64", "parakeet_total"), (".s64", "parakeet_csize")]
     for v in scalars:
       pty = _PTX_PARAM_TYPE.get(v.type.name)
       if pty is None:
         raise PtxUnsupported(f"unsupported scalar param type {v.type.name}")
       params.append((pty, f"p_s_{v.uid}"))
-    params.append((".u64", "pk_flag"))
-    params.append((".u64", "pk_info"))
+    params.append((".u64", "parakeet_flag"))
+    params.append((".u64", "parakeet_info"))
     for v in bufs:
       if v.type.elt.name not in _SCALAR_REG_CLASS:
         raise PtxUnsupported(f"unsupported buffer element type {v.type.elt.name}")
@@ -1405,8 +1405,8 @@ class PtxEmitter:
 
     total_r = self.new_b64()
     csize_r = self.new_b64()
-    self.emit(f"ld.param.s64 {total_r}, [pk_total];", defs=(total_r,))
-    self.emit(f"ld.param.s64 {csize_r}, [pk_csize];", defs=(csize_r,))
+    self.emit(f"ld.param.s64 {total_r}, [parakeet_total];", defs=(total_r,))
+    self.emit(f"ld.param.s64 {csize_r}, [parakeet_csize];", defs=(csize_r,))
 
     for v in scalars:
       pname = f"p_s_{v.uid}"
@@ -1426,8 +1426,8 @@ class PtxEmitter:
 
     self.flag_reg = self.new_b64()
     self.info_reg = self.new_b64()
-    self.emit(f"ld.param.u64 {self.flag_reg}, [pk_flag];", defs=(self.flag_reg,))
-    self.emit(f"ld.param.u64 {self.info_reg}, [pk_info];", defs=(self.info_reg,))
+    self.emit(f"ld.param.u64 {self.flag_reg}, [parakeet_flag];", defs=(self.flag_reg,))
+    self.emit(f"ld.param.u64 {self.info_reg}, [parakeet_info];", defs=(self.info_reg,))
 
     for v in bufs:
       reg = self.new_b64()
@@ -2201,7 +2201,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
 
   n_r = em._to_i64(em.expr(wplan.shape[-1]), wplan.shape[-1].type)
 
-  # pk_nb_n = (pk_N + 7) / 8; pk_blk_n = pk_blk % pk_nb_n; idx[-1] = pk_blk_n * 8 + pk_wid
+  # parakeet_nb_n = (parakeet_N + 7) / 8; parakeet_blk_n = parakeet_blk % parakeet_nb_n; idx[-1] = parakeet_blk_n * 8 + parakeet_wid
   n_p7, nb_n = em.new_b64(), em.new_b64()
   blk_n, blk_n8 = em.new_b64(), em.new_b64()
   em.emit(f"add.s64 {n_p7}, {n_r}, 7;", defs=(n_p7,), uses=(n_r,))
@@ -2751,7 +2751,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   if any(isinstance(s, ir.Check) for s in ir.walk_stmts(pre_barrier_stmts)):
     raise PtxUnsupported("a failing check before bar.sync could deadlock")
 
-  # Compute 16-byte-aligned static shared-memory layout for pk_smem
+  # Compute 16-byte-aligned static shared-memory layout for parakeet_smem
   pad_k = bk + 1
   stage_layout: list[tuple[int, int, int, ScalarType]] = []  # (byte_offset, itemsize, shift, elt)
   smem_offset = 0
@@ -2857,7 +2857,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   sh_col_bases: dict[int, list[str]] = {}
   if smem_offset > 0:
     smem_base = em.new_b64()
-    em.emit(f"mov.u64 {smem_base}, pk_smem;", defs=(smem_base,))
+    em.emit(f"mov.u64 {smem_base}, parakeet_smem;", defs=(smem_base,))
     for s_idx, ((s_off, itemsize, _shift, _elt), side) in enumerate(zip(stage_layout, stplan.stage_sides, strict=True)):
       if s_off == 0:
         base_r = smem_base
@@ -2974,7 +2974,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       em.emit(f"add.s64 {jr_reg}, {j0_r}, {t};", defs=(jr_reg,), uses=(j0_r, t))
     j_tile_regs.append(jr_reg)
 
-  # Main K-tile loop: for (pk_k0 = 0; pk_k0 < pk_K; pk_k0 += bk)
+  # Main K-tile loop: for (parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += bk)
   k0_r = em.new_b64()
   em.emit(f"mov.s64 {k0_r}, 0;", defs=(k0_r,))
   l_k0_head = em.new_label("L_k0_head")
@@ -2984,7 +2984,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   em.emit(f"setp.ge.s64 {p_k0_done}, {k0_r}, {k_r};", defs=(p_k0_done,), uses=(k0_r, k_r))
   em.emit(f"@{p_k0_done} bra {l_k0_end};", uses=(p_k0_done,), side_effect=True)
 
-  # Phase 1: cooperative load of all staged operands / prologues into pk_smem
+  # Phase 1: cooperative load of all staged operands / prologues into parakeet_smem
   for s_idx, (st, side) in enumerate(zip(stplan.stages, stplan.stage_sides, strict=True)):
     _s_off, itemsize, item_shift, elt = stage_layout[s_idx]
     sh_base = sh_bases[s_idx]
@@ -3363,7 +3363,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   em.emit("ret;", side_effect=True)
   if em.errors != plan.errors:
     raise PtxUnsupported("error ID mismatch with CUDA plan")
-  decls = [f".shared .align 16 .b8 pk_smem[{smem_offset}];"] if smem_offset > 0 else []
+  decls = [f".shared .align 16 .b8 parakeet_smem[{smem_offset}];"] if smem_offset > 0 else []
   return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts, declarations=decls)
 
 
@@ -3432,7 +3432,7 @@ def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str
   return header + "\n\n".join(entry_bodies) + "\n"
 
 
-def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel", arch: str = "sm_80") -> str | None:
+def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
   try:
     if plan.loop.column_reduce is not None:
@@ -3450,7 +3450,7 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "pk_kernel", arch: s
   return format_ptx_entry(ptx_tidy(entry))
 
 
-def emit_ptx_kernel(plan: KernelPlan, entry_name: str = "pk_kernel", arch: str = "sm_80") -> str | None:
+def emit_ptx_kernel(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
   """Emit a complete standalone PTX 7.8 module for ``plan``, or ``None`` if unsupported."""
   body = emit_ptx_entry_body(plan, entry_name=entry_name, arch=arch)
   if body is None:

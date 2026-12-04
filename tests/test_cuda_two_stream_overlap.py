@@ -4,8 +4,8 @@ and reusable double-buffered chunk pipeline.
 Exercises the real compiled C library in ``parakeet/backends/cuda_rt.py`` via
 ``parakeet_cu_init_overlap_custom`` with memory-backed mock C callbacks that record an
 exact global operation trace ``[(op, stream_id, arg), ...]``, verifying:
-1. Thread-local ``compute_stream`` routing for ``pk_cu_dispatch``, ``cuGraphLaunch``,
-   ``cuMemsetD8Async``, and ``cuMemcpyHtoDAsync``, plus safe reset on ``pk_cu_end_call``.
+1. Thread-local ``compute_stream`` routing for ``parakeet_cu_dispatch``, ``cuGraphLaunch``,
+   ``cuMemsetD8Async``, and ``cuMemcpyHtoDAsync``, plus safe reset on ``parakeet_cu_end_call``.
 2. ``PinnedHostPool`` bounded capacity, best-fit reuse, eviction, and leak-free cleanup.
 3. True 2-stream overlap proved mathematically from the recorded trace:
    - ``H2D(i+1)`` on ``copy_stream`` is enqueued BEFORE ``Compute(i)`` synchronizes/completes.
@@ -40,7 +40,7 @@ from parakeet.backends.cuda_rt import (
   CU_MEMHOSTALLOC_PORTABLE,
   CU_STREAM_NON_BLOCKING,
   NativeCudaRuntime,
-  PkCuKDesc,
+  ParakeetCuKDesc,
 )
 from parakeet.backends.device import DeviceArray, NativeDeviceBuffer
 
@@ -53,7 +53,7 @@ def _restore_native_cuda_driver_after_mocks():
   yield
   if sys.platform != "win32":
     try:
-      NativeCudaRuntime(init_driver=False).lib.pk_cu_init()
+      NativeCudaRuntime(init_driver=False).lib.parakeet_cu_init()
     except Exception:  # noqa: BLE001
       pass
   from parakeet.backends.cuda import CudaDevice
@@ -365,7 +365,7 @@ class _MockCudaOverlapDriver:
       cb_g_set_m,
     )
 
-    self.lib.pk_cu_init_custom(
+    self.lib.parakeet_cu_init_custom(
       ctypes.cast(cb_launch, ctypes.c_void_p),
       ctypes.cast(cb_mem_alloc, ctypes.c_void_p),
       ctypes.cast(cb_mem_free, ctypes.c_void_p),
@@ -374,7 +374,7 @@ class _MockCudaOverlapDriver:
       ctypes.cast(cb_dtoh_sync, ctypes.c_void_p),
       ctypes.cast(cb_stream_sync, ctypes.c_void_p),
     )
-    self.lib.pk_cu_init_graph_custom(
+    self.lib.parakeet_cu_init_graph_custom(
       ctypes.cast(cb_g_create, ctypes.c_void_p),
       ctypes.cast(cb_g_destroy, ctypes.c_void_p),
       ctypes.cast(cb_g_add_k, ctypes.c_void_p),
@@ -415,7 +415,7 @@ class _MockCudaOverlapDriver:
 @pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_compute_stream_routing_in_native_cuda_rt():
   """Verify parakeet_cu_set_compute_stream routes kernel launch, memset, H2D, and graph launch
-  to the active thread-local compute stream and resets safely on pk_cu_end_call."""
+  to the active thread-local compute stream and resets safely on parakeet_cu_end_call."""
   rt = NativeCudaRuntime(init_driver=False)
   drv = _MockCudaOverlapDriver(rt)
   assert rt.overlap_available() is True
@@ -441,7 +441,7 @@ def test_compute_stream_routing_in_native_cuda_rt():
     rt.dispatch_address
   )
 
-  descs = (PkCuKDesc * 1)()
+  descs = (ParakeetCuKDesc * 1)()
   descs[0].cu_fn = 0x5000
   descs[0].is_map = 1
   descs[0].block_threads = 256
@@ -464,28 +464,28 @@ def test_compute_stream_routing_in_native_cuda_rt():
     rt.set_compute_stream(custom_stream)
     assert rt.get_compute_stream() == custom_stream
 
-    rt.lib.pk_cu_begin_call(
+    rt.lib.parakeet_cu_begin_call(
       0, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
     b0 = Buf(ctypes.addressof(host_a), 256, 1, 0)  # triggers H2D
     b1 = Buf(ctypes.addressof(host_b), 256, 1, 4)  # triggers memset
     ctx = Ctx(ctypes.addressof(b0), ctypes.addressof(b1))
     assert dispatch(0, ctypes.addressof(ctx), 64, 1) == 0
-    rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+    rt.lib.parakeet_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
 
     # Caller-scoped compute_stream MUST persist across consecutive calls until explicitly reset
     assert rt.get_compute_stream() == custom_stream
     assert out_s[4] == 0
 
     # Second consecutive call in the same compute_stream scope must ALSO route to custom_stream
-    rt.lib.pk_cu_begin_call(
+    rt.lib.parakeet_cu_begin_call(
       0, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
     b0_2 = Buf(ctypes.addressof(host_a), 256, 1, 0)
     b1_2 = Buf(ctypes.addressof(host_b), 256, 1, 4)
     ctx_2 = Ctx(ctypes.addressof(b0_2), ctypes.addressof(b1_2))
     assert dispatch(0, ctypes.addressof(ctx_2), 64, 1) == 0
-    rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+    rt.lib.parakeet_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
     assert rt.get_compute_stream() == custom_stream
     assert out_s[4] == 0
 
@@ -511,18 +511,18 @@ def test_compute_stream_routing_in_native_cuda_rt():
       for step in range(2):
         drv.trace.clear()
         rt.set_compute_stream(custom_stream)
-        rt.lib.pk_cu_begin_call(
+        rt.lib.parakeet_cu_begin_call(
           0, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
         )
-        rt.lib.pk_cu_begin_call_ex(call_key, 1, 0)
-        rt.lib.pk_cu_add_pinned(ctypes.addressof(host_a), pin_in, 256, 0, 0)
-        rt.lib.pk_cu_add_pinned(ctypes.addressof(host_b), pin_out, 256, 1, 0)
+        rt.lib.parakeet_cu_begin_call_ex(call_key, 1, 0)
+        rt.lib.parakeet_cu_add_pinned(ctypes.addressof(host_a), pin_in, 256, 0, 0)
+        rt.lib.parakeet_cu_add_pinned(ctypes.addressof(host_b), pin_out, 256, 1, 0)
         b_in = Buf(ctypes.addressof(host_a), 256, 1, 0)
         b_dev = Buf(SYNTH_BASE | (0 << 24) | 1, 256, 1, 16 | 2)
         c_g = Ctx(ctypes.addressof(b_in), ctypes.addressof(b_dev))
         assert dispatch(0, ctypes.addressof(c_g), 64, 1) == 0
         assert dispatch(-2, b_dev.data, 0, 0) == 0
-        rt.lib.pk_cu_end_call(out_d, out_i, 2, out_s, ctypes.byref(out_en), out_ek)
+        rt.lib.parakeet_cu_end_call(out_d, out_i, 2, out_s, ctypes.byref(out_en), out_ek)
         assert rt.get_compute_stream() == custom_stream
         if step == 1:
           g_streams = [s for op, s, _ in drv.trace if op == "graph_launch"]
@@ -535,27 +535,27 @@ def test_compute_stream_routing_in_native_cuda_rt():
 
     # 3. Default call (after explicit reset) runs on default stream 0
     drv.trace.clear()
-    rt.lib.pk_cu_begin_call(
+    rt.lib.parakeet_cu_begin_call(
       0, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
     b0 = Buf(ctypes.addressof(host_a), 256, 1, 0)
     b1 = Buf(ctypes.addressof(host_b), 256, 1, 4)
     ctx = Ctx(ctypes.addressof(b0), ctypes.addressof(b1))
     assert dispatch(0, ctypes.addressof(ctx), 64, 1) == 0
-    rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+    rt.lib.parakeet_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
     assert [s for op, s, _ in drv.trace if op == "launch"] == [0]
 
     # 4. Binding pool to custom_stream and destroying custom_stream must unbind pool->stream cleanly
     # so subsequent release_cached_arenas() NEVER calls stream_sync on the destroyed handle!
     temp_stream = rt.stream_create(CU_STREAM_NON_BLOCKING)
-    rt.lib.pk_cu_begin_call(
+    rt.lib.parakeet_cu_begin_call(
       temp_stream, 40, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
     )
     b0_t = Buf(ctypes.addressof(host_a), 256, 1, 0)
     b1_t = Buf(ctypes.addressof(host_b), 256, 1, 4)
     ctx_t = Ctx(ctypes.addressof(b0_t), ctypes.addressof(b1_t))
     assert dispatch(0, ctypes.addressof(ctx_t), 64, 1) == 0
-    rt.lib.pk_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
+    rt.lib.parakeet_cu_end_call(out_d, out_i, 0, out_s, ctypes.byref(out_en), out_ek)
     rt.stream_destroy(temp_stream)
     drv.trace.clear()
     rt.release_cached_arenas()

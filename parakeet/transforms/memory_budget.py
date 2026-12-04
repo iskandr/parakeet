@@ -260,7 +260,7 @@ def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: 
 
 
 def _num_chunks_upper_bound(total: int, max_device_chunks: int | None) -> int:
-  """Conservative upper bound matching ``pk_num_chunks`` in ``runtime_c.py``."""
+  """Conservative upper bound matching ``parakeet_num_chunks`` in ``runtime_c.py``."""
   if total <= 0:
     return 0
   cpu_cap = max(1, int(config.num_threads) * 4)

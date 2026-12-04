@@ -533,7 +533,7 @@ def _bwd_flash_attn(tape, el, node, g: ArrayVal) -> None:
   tile_true_g = None
   tile_ov = None
   if mask_cond is not None:
-    i0_v, j0_v = Var("pk_ti0", I), Var("pk_tj0", I)
+    i0_v, j0_v = Var("parakeet_ti0", I), Var("parakeet_tj0", I)
     iv_map = {
       i_m.uid: TileInterval(i0_v, iadd(i0_v, Const(31, I))),
       j_m.uid: TileInterval(j0_v, iadd(j0_v, Const(31, I))),
@@ -2277,8 +2277,8 @@ def _bwd_ephemeral_row_summary_member(tape, el, node, g: ArrayVal) -> None:
         t_i = Var(f"{pfx}_t", I)
         inner_blk.append(Assign(t_i, ops.select(cmp("lt", t_raw, ZERO), iadd(t_raw, n_dim), t_raw)))
         gp_i = Load(g_picked.buf, iadd(g_picked.offset, row_i))
-        pk_term = ops.select(cmp("eq", j_lp, t_i), gp_i, zero_c)
-        ds_tot = pk_term if ds_tot is None else ops.prim("add", (ds_tot, pk_term), elt)
+        picked_term = ops.select(cmp("eq", j_lp, t_i), gp_i, zero_c)
+        ds_tot = picked_term if ds_tot is None else ops.prim("add", (ds_tot, picked_term), elt)
       if g_row_sum is not None:
         gr_i = Load(g_row_sum.buf, iadd(g_row_sum.offset, row_i))
         ds_tot = gr_i if ds_tot is None else ops.prim("add", (ds_tot, gr_i), elt)
@@ -3325,13 +3325,13 @@ def optimize_tape(tape, el, out) -> None:
           cand_target = _match_identity_row_gather(el, cnd, s_final_val.shape[0])
           if cand_target is not None:
             # Follow optional single trailing alias on gather output
-            pk_out = ci
+            picked_out = ci
             if len(consumers[ci]) == 1:
               al_i = next(iter(consumers[ci]))
               if nodes[al_i].kind == "alias" and al_i not in replaced and ci not in out_idxs:
                 cluster_internal.add(ci)
-                pk_out = al_i
-            boundaries.append((pk_out, "picked"))
+                picked_out = al_i
+            boundaries.append((picked_out, "picked"))
             target_arr = cand_target
             used_cons.add(ci)
             continue

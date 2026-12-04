@@ -117,9 +117,9 @@ def main():
   bases = rng.integers(0, 4, size=(500_000,), dtype=np.uint8)
   phred = rng.integers(20, 42, size=(500_000,), dtype=np.uint8)
   rev = rng.integers(0, 2, size=(500_000,), dtype=np.uint8)
-  pk_p = single_pass_pileup(pos, bases, phred, rev, 8192)
+  parakeet_p = single_pass_pileup(pos, bases, phred, rev, 8192)
   np_p = _np_pileup(pos, bases, phred, rev, 8192)
-  for a, b in zip(pk_p, np_p):
+  for a, b in zip(parakeet_p, np_p):
     np.testing.assert_array_equal(a, b)
   t_pk, t_bl = _median_ms(
     lambda: single_pass_pileup(pos, bases, phred, rev, 8192),

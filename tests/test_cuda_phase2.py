@@ -15,7 +15,7 @@ _KEEP_CALLBACKS: list = []
 
 
 def test_native_cuda_rt_dynamic_smem_forwarding():
-  """Verify pk_cu_dispatch forwards variant dynamic_smem_bytes to cuLaunchKernel."""
+  """Verify parakeet_cu_dispatch forwards variant dynamic_smem_bytes to cuLaunchKernel."""
   import ctypes
 
   try:
@@ -69,9 +69,9 @@ def test_native_cuda_rt_dynamic_smem_forwarding():
     SYNC_CB(lambda s: 0),
   )
   _KEEP_CALLBACKS.append(cbs)
-  assert rt.lib.pk_cu_init_custom(*[ctypes.cast(cb, ctypes.c_void_p).value for cb in cbs]) == 0
+  assert rt.lib.parakeet_cu_init_custom(*[ctypes.cast(cb, ctypes.c_void_p).value for cb in cbs]) == 0
 
-  class PkBuf(ctypes.Structure):
+  class ParakeetBuf(ctypes.Structure):
     _fields_ = [
       ("data", ctypes.c_void_p),
       ("nbytes", ctypes.c_int64),
@@ -80,13 +80,13 @@ def test_native_cuda_rt_dynamic_smem_forwarding():
     ]
 
   class Ctx(ctypes.Structure):
-    _fields_ = [("m", ctypes.c_int64), ("n", ctypes.c_int64), ("out", ctypes.POINTER(PkBuf))]
+    _fields_ = [("m", ctypes.c_int64), ("n", ctypes.c_int64), ("out", ctypes.POINTER(ParakeetBuf))]
 
   out_mem = (ctypes.c_float * (128 * 128))()
-  pk_out = PkBuf(ctypes.addressof(out_mem), ctypes.sizeof(out_mem), 1, 2)
-  ctx = Ctx(128, 128, ctypes.pointer(pk_out))
+  parakeet_out = ParakeetBuf(ctypes.addressof(out_mem), ctypes.sizeof(out_mem), 1, 2)
+  ctx = Ctx(128, 128, ctypes.pointer(parakeet_out))
 
-  descs = (cuda_rt.PkCuKDesc * 1)()
+  descs = (cuda_rt.ParakeetCuKDesc * 1)()
   d = descs[0]
   d.cu_fn = 0x1001
   d.is_tiled = 1
@@ -116,9 +116,9 @@ def test_native_cuda_rt_dynamic_smem_forwarding():
   d.var_threads[1] = 128
   d.var_smem[1] = 49152
 
-  rt.lib.pk_cu_begin_call(1, 108, 0, ctypes.addressof(descs), 1, 0x9000, 0x9100, 0x9200, 0x9300, 16)
-  rt.lib.pk_cu_begin_call_ex(0xBEEF, 0, 0)
-  assert rt.lib.pk_cu_dispatch(0, ctypes.byref(ctx), 1, 1) == 0
+  rt.lib.parakeet_cu_begin_call(1, 108, 0, ctypes.addressof(descs), 1, 0x9000, 0x9100, 0x9200, 0x9300, 16)
+  rt.lib.parakeet_cu_begin_call_ex(0xBEEF, 0, 0)
+  assert rt.lib.parakeet_cu_dispatch(0, ctypes.byref(ctx), 1, 1) == 0
   # 128x128 on 108 SMs should pick 64x64 variant (4 blocks vs 1 block) with 49152B dynamic SMEM
   assert recorded_fn == [0x1002]
   assert recorded_smem == [49152]
@@ -127,7 +127,7 @@ def test_native_cuda_rt_dynamic_smem_forwarding():
   n_err = ctypes.c_int32(0)
   err_k = (ctypes.c_int32 * 4)()
   stats = (ctypes.c_int64 * 7)()
-  rt.lib.pk_cu_end_call(None, None, 0, stats, ctypes.byref(n_err), err_k)
+  rt.lib.parakeet_cu_end_call(None, None, 0, stats, ctypes.byref(n_err), err_k)
 
 
 def test_cuda_sim_3stage_bk32_xor_swizzle_and_vec2_epilogue(tmp_path):
@@ -181,8 +181,8 @@ with par.options(backend="cuda", tensor_cores=True, device_threshold=1, device_f
   B64 = rng.standard_normal((64, 64)).astype(np.float32)
   spec = mm_nn.specialize(A64, B64)
   src = spec.module.kernels[0].device.source
-  assert "PK_EXTERN_SMEM(pk_dyn_smem);" in src
-  assert "pk_cp_async_wait_1();" in src
+  assert "PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);" in src
+  assert "parakeet_cp_async_wait_1();" in src
   assert "make_float2(" in src
   assert spec.module.kernels[0].device.extra["tiled"]["dynamic_smem_bytes"] >= 36864
 print("OK")
@@ -280,7 +280,7 @@ with par.options(backend="cuda", tensor_cores=True, device_threshold=1, device_f
     np.testing.assert_allclose(np.asarray(dk_g), np.asarray(dk_c), atol=1e-2, rtol=1e-2)
     np.testing.assert_allclose(np.asarray(dv_g), np.asarray(dv_c), atol=1e-2, rtol=1e-2)
 
-  # 1b. Explicit boolean mask buffer (exercises 64-bit unsigned long long pk_sh_mask for BN=64)
+  # 1b. Explicit boolean mask buffer (exercises 64-bit unsigned long long parakeet_sh_mask for BN=64)
   qm = (rng.standard_normal((1, 96, 64)) * 0.25).astype(np.float32)
   km = (rng.standard_normal((1, 96, 64)) * 0.25).astype(np.float32)
   vm = (rng.standard_normal((1, 96, 64)) * 0.25).astype(np.float32)
@@ -295,7 +295,7 @@ with par.options(backend="cuda", tensor_cores=True, device_threshold=1, device_f
   # Verify Phase 2 fast ex2.approx.ftz + BN=64 dynamic SMEM + float4 coalesced loads FlashAttention codegen
   spec_fa = causal_attn_fwd.specialize(qm, km, vm)
   fa_srcs = [k_.device.source for k_ in spec_fa.module.kernels if k_.device is not None]
-  assert any("pk_exp2_approx_f32" in s and "PK_EXTERN_SMEM(pk_dyn_smem);" in s and "*(const float4*)pk_gp" in s for s in fa_srcs)
+  assert any("parakeet_exp2_approx_f32" in s and "PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);" in s and "*(const float4*)parakeet_gp" in s for s in fa_srcs)
 
   # 2. Cut Cross-Entropy forward + backward (BK=32 XOR-swizzled dynamic SMEM + ex2.approx.ftz)
   launches_ce = dev.launches
@@ -320,7 +320,7 @@ with par.options(backend="cuda", tensor_cores=True, device_threshold=1, device_f
 
   spec_ce = linear_ce_fwd.specialize(h, w, tgt)
   ce_srcs = [k_.device.source for k_ in spec_ce.module.kernels if k_.device is not None]
-  assert any("pk_exp2_approx_f32" in s and "PK_EXTERN_SMEM(pk_dyn_smem);" in s for s in ce_srcs)
+  assert any("parakeet_exp2_approx_f32" in s and "PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);" in s for s in ce_srcs)
 
 print("OK_MONOIDAL")
 """)
