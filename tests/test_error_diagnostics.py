@@ -690,3 +690,28 @@ def test_runtime_error_in_inlined_helper_points_to_helper_line():
   with pytest.raises(IndexError) as info:
     jitted(x, 9)
   _assert_runtime_note(info.value, fn=_rt_oob_helper, snippet="return arr[idx] * 3.0")
+
+
+def _non_ascii_print(x):
+  café = x
+  return café + print(café)
+
+
+def test_non_ascii_identifier_caret_alignment():
+  """UTF-8 multi-byte identifiers before the failing expression must not shift
+  the caret right in ``SourceLocation.frame()``."""
+  jitted = par.jit(_non_ascii_print, backend="c")
+  with pytest.raises(UnsupportedError) as info:
+    jitted(np.ones(4, dtype=np.float64))
+  exc = info.value
+  assert exc.location is not None
+  assert exc.location.function == "_non_ascii_print"
+  rendered = str(exc)
+  lines = rendered.splitlines()
+  src_idx = next(i for i, ln in enumerate(lines) if "return café + print(café)" in ln)
+  src_line = lines[src_idx]
+  caret_line = lines[src_idx + 1]
+  start = caret_line.index("^")
+  end = caret_line.rindex("^") + 1
+  highlighted = src_line[start:end]
+  assert highlighted == "print(café)", f"Expected caret on 'print(café)', got {highlighted!r}\n{rendered}"

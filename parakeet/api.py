@@ -1099,11 +1099,16 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             if not auto_cuda:
               return hit[0]._run(hit[1])
             from .backends.cuda import query_cuda_mem_info_fast
-            from .transforms.memory_budget import auto_footprint_cache_key, is_streaming_active
+            from .transforms.memory_budget import (
+              _record_cached_direct_plan,
+              auto_footprint_cache_key,
+              is_streaming_active,
+            )
 
             if is_streaming_active():
               return hit[0]._run(hit[1])
             peak_cache = getattr(hit[0], "_auto_peak_cache", None)
+            cache_key = None
             cached_peak = None
             if peak_cache is not None:
               cache_key = auto_footprint_cache_key(tuple(hit[1]))
@@ -1112,7 +1117,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             mem_info = query_cuda_mem_info_fast(cached_peak)
             if mem_info is None:
               return hit[0]._run(hit[1])
-            if cached_peak is not None and cached_peak <= int(mem_info[0] * 0.80):
+            budget = max(1, int(mem_info[0] * 0.80))
+            if cached_peak is not None and cached_peak <= budget:
+              _record_cached_direct_plan(
+                hit[0], cache_key, backend_name, cached_peak, budget, int(mem_info[0]), int(mem_info[1])
+              )
               return hit[0]._run(hit[1])
       if backend_name == "python" or normalize_backend(backend_name) == "python":
         return self.fn(*args)
