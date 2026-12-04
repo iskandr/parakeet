@@ -27,8 +27,11 @@ CI tests interop against both pandas 2.2 / NumPy 2.0 and pandas 3.x / NumPy 2.x.
 
 Data adapters adapt zero-copy or packed external containers at the `@par.jit`
 boundary so kernels operate directly on flat numeric buffers and compile-time
-schemas (see the
-[ExecutionEngine streaming boundary](execution-engine.md#streaming-boundary-and-selective-column-pruning)).
+schemas. Today, data adapters accept in-memory buffers (eagerly materializing
+`ArrowArrayStream` batches and requiring `AnnData.isbacked == False`); planned
+lazy/on-disk descriptors (`LazyTable`, `BackedAnnData`) live at the
+[Library Adapter ↔ Execution Engine boundary](execution-engine.md#where-lazy-and-disk-resident-objects-live)
+rather than inside the 5-op compiler IR.
 
 ### Apache Arrow (`parakeet.arrow`)
 

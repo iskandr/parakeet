@@ -212,24 +212,67 @@ def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0,
    chunks oversized arrays automatically across `chunked_1stream` and
    `chunked_2stream` under `memory_budget`.
 
-### Planned streaming I/O boundary (`#283`, `#284`, `#291`)
+### Planned streaming I/O boundary (`#283`, `#284`, `#286`, `#291`, `#294`)
 
-Upcoming runtime and lowering work closes the remaining manual host steps
-without adding file I/O or schema logic to the 5-op kernel IR:
+Today, `from_arrow` drains an `ArrowArrayStream` into an in-memory `Table`
+before execution, and `from_anndata` requires an in-memory expression matrix
+(`isbacked=False`). Scaling to datasets larger than host RAM (Parquet datasets,
+Arrow `RecordBatchReader` streams, backed `.h5ad` / Zarr sparse matrices)
+requires explicit lazy runtime container types so on-disk data is never
+accidentally materialized at the `@par.jit` boundary.
 
-1. **Automatic column pruning (`#284` + `#283`):** dead-parameter elimination on
-   `Function.params` strips the 24 untouched columns of a 28-column `Table` from
-   `spec.function.params`, allowing a `StreamTable` reader to skip them before
-   Parquet decompression.
-2. **Conservative predicate pushdown (`#283`):** row-group statistics on
-   `mw <= 500.0` and `logp <= 5.0` discard non-matching Parquet row groups
-   before host staging.
-3. **GPU Top-K lowering and out-of-core Top-K chunk merge (`#291`):** lowering
-   `np.argsort(-sim, axis=1)[:, :k]` onto a tiled Top-K `Reduce` `Fold` payload
-   enables `screen_compounds` itself to execute on CUDA and stream across
-   `chunked_2stream` (`H2D(i+1) || Compute(i) || D2H(i)`), merging `(Q, k)`
-   chunk winners associatively while honoring the VRAM pressure degradation
-   ladder.
+#### Where lazy and disk-resident objects live
+
+Lazy / disk-resident containers live strictly at the **Library Adapter ↔
+Execution Engine boundary**, never inside the 5-op compiler IR:
+
+```text
+  Parquet / ArrowArrayStream / backed .h5ad / Zarr
+           │  (metadata + pull handle only — 0 bytes read)
+           ▼
+  Library Adapter: LazyTable / BackedAnnData           [runtime descriptor]
+           │
+           ├──► Compiler (schema only) ──► compiled 5-op kernel + live_columns + streamability proof
+           │
+           └──► ExecutionEngine (RAM / VRAM budget)
+                  ├─ streamable   ──► read_chunk(live_cols, s, e) ──► kernel ──► merge/write ──► drop chunk
+                  └─ unstreamable ──► fail loudly (require explicit .materialize())
+```
+
+1. **Library Adapter layer (`parakeet/arrow.py`, `parakeet/sparse.py`) —
+   Runtime source descriptors:**
+   - `LazyTable` (Parquet / `ArrowArrayStream`) and `BackedMatrix` /
+     `BackedAnnData` (backed `.h5ad` / Zarr CSR) hold only schema metadata
+     (column names and Arrow types, row-group statistics, sparse
+     `(shape, dtype, format, chunk_axis)`, `.obs`/`.var` schemas) and a pull
+     handle — **zero bytes read** on construction or at `@par.jit` entry.
+   - They implement a small chunk-pull protocol
+     `read_chunk(live_columns, start, stop)` returning an ordinary in-memory
+     chunk (`Table`, `CompressedMatrix`, or `np.ndarray`).
+2. **Compiler (`frontend/elab.py` + 5-op IR) — Unchanged, compiles one chunk:**
+   - The compiler never introduces Parquet, HDF5, or file-I/O IR nodes.
+   - During specialization, `LazyTable` / `BackedAnnData` exposes only its
+     schema and dtypes (dissolving into the same compile-time `Table` /
+     `CompressedMatrix` records used for in-memory inputs), compiling one
+     in-memory chunk across the 5 core operators (`Map`, `Reduce`, `Recur`,
+     `Expand`, `Scatter`).
+   - Dead-parameter analysis (`#284`) on `spec.function.params` identifies the
+     exact subset of columns or `AnnData` fields actually touched by the kernel
+     before any disk I/O starts, enabling automatic column pruning and
+     conservative row-group predicate pushdown (`#283`).
+3. **Execution Engine (`parakeet/runtime/engine.py` +
+   `parakeet/transforms/memory_budget.py`) — Lazy pull loop & safety rail:**
+   - For algebraically streamable workloads (`Map`, `Reduce`, `Recur`,
+     `Expand`, `Scatter`, plus planned GPU Top-K `Reduce` merges in `#291`),
+     `ExecutionEngine` sizes chunks against both host RAM and GPU VRAM budgets
+     and replaces in-memory array slicing with
+     `source.read_chunk(live_columns, start, stop)`, dropping each input chunk
+     before reading the next (and overlapping disk read + H2D + compute + D2H
+     where beneficial).
+   - For un-streamable operations (e.g. arbitrary global random gather or
+     un-chunkable full sort), `ExecutionEngine` **fails loudly before reading
+     the file** and directs the caller to either rewrite in streamable form or
+     call `.materialize()` explicitly, preventing silent host-RAM OOMs.
 
 See [`examples/bio_gallery.py`](https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py)
 and [Bioinformatics & structural biology](bioinformatics.md#3-2048-bit-morgan-fingerprint-tanimoto-screening)
