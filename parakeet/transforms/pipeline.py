@@ -211,6 +211,26 @@ def run(fn: ir.Function, options, trace=None) -> None:
           ctx.stats["law_cache_hits"] += sub_stats.get("law_cache_hits", 0)
           ctx.stats["law_cache_misses"] += sub_stats.get("law_cache_misses", 0)
           ctx.stats["verifications"] += sub_stats.get("verifications", 0)
+    feats = IRFeatures.scan(fn)
+    post_ssa_passes = PASSES
+    if PASSES and PASSES[0][0] == "loop lift":
+      name, apply = PASSES[0]
+      post_ssa_passes = PASSES[1:]
+      if name not in off:
+        if _pass_needed(name, feats, options):
+          if _accepts_ctx(apply):
+            apply(fn, options, ctx=ctx)  # type: ignore[operator]
+          else:
+            apply(fn, options)  # type: ignore[operator]
+            ctx.invalidate_all()
+          if name in _REFRESH_AFTER:
+            feats = IRFeatures.scan(fn)
+          if verify_analysis:
+            ctx.verify_against_fresh(fn, after_pass=name)
+          if check:
+            verify(fn, f"after {name}")
+        if trace is not None:
+          trace(name, fn)
     if "ssa ir" not in off:
       from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
 
@@ -228,14 +248,14 @@ def run(fn: ir.Function, options, trace=None) -> None:
       fn._ssa_lift_stats = getattr(ssa_fn, "_ssa_lift_stats", None)
       fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
       ctx.invalidate_all()
+      feats = IRFeatures.scan(fn)
       if verify_analysis:
         ctx.verify_against_fresh(fn, after_pass="ssa ir")
       if check:
         verify(fn, "after ssa bufferize")
       if trace is not None:
         trace("ssa ir", fn)
-    feats = IRFeatures.scan(fn)
-    for name, apply in PASSES:
+    for name, apply in post_ssa_passes:
       if name not in off:
         if _pass_needed(name, feats, options):
           if _accepts_ctx(apply):

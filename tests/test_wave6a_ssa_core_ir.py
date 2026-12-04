@@ -1220,3 +1220,171 @@ def test_stage1_wavefront_filter_second_deriv_and_fixed_list_regressions():
     return total
 
   assert int(par.jit(fixed_list_sum, backend="c")(4)) == 10
+
+
+# ---------------------------------------------------------------------------
+# 7. Stage 2a: Loop-Lift Before SSA + Zero-Legacy Core Workloads (#301)
+# ---------------------------------------------------------------------------
+
+
+def _capture_post_loop_lift_ir(fn, *args, backend: str = "c") -> ir.Function:
+  """Elaborate ``fn`` and capture its IR right after ``loop lift`` (immediately before ``ssa ir``)."""
+  captured: list[ir.Function] = []
+
+  class _StopTrace(Exception):
+    pass
+
+  def _on_trace(name: str, f: ir.Function) -> None:
+    if name == "loop lift" and not captured:
+      captured.append(f)
+      raise _StopTrace()
+
+  j = par.jit(fn, backend=backend)
+  try:
+    j.trace_passes(*args, _backend=backend, _trace=_on_trace)
+  except _StopTrace:
+    pass
+  assert captured, "failed to capture post-loop-lift IR"
+  return captured[0]
+
+
+def test_stage2a_loop_lift_precedes_ssa_ir():
+  def dp_2d_padded(x):
+    m, n = x.shape
+    dp = np.zeros((m + 1, n + 1), dtype=np.float64)
+    for i in range(1, m + 1):
+      for j in range(1, n + 1):
+        dp[i, j] = x[i - 1, j - 1] + 0.25 * dp[i - 1, j] + 0.2 * dp[i, j - 1] + 0.15 * dp[i - 1, j - 1]
+    return dp[m, n]
+
+  def loop_reduce(x):
+    acc = 0.0
+    for i in range(len(x)):
+      acc += x[i] * x[i]
+    return acc
+
+  rng = np.random.default_rng(301)
+  grid = rng.standard_normal((8, 9))
+  vec = rng.standard_normal(32)
+
+  seen_order: list[str] = []
+  captured_stats: dict[str, dict | None] = {}
+
+  def _trace(name: str, fn_ir: ir.Function) -> None:
+    seen_order.append(name)
+    if name == "ssa ir":
+      captured_stats[fn_ir.name] = getattr(fn_ir, "_ssa_lift_stats", None)
+
+  par.jit(dp_2d_padded, backend="c").trace_passes(grid, _backend="c", _trace=_trace)
+  assert "loop lift" in seen_order and "ssa ir" in seen_order
+  assert seen_order.index("loop lift") < seen_order.index("ssa ir")
+
+  wf_stats = captured_stats["dp_2d_padded"]
+  assert isinstance(wf_stats, dict)
+  assert wf_stats["lifted_ops"]["Recur"] >= 1
+  assert wf_stats["legacy_stmts"] == {}
+
+  # Strict allow_legacy=False verification on both loop-lifted wavefront DP and loop-lifted reduction
+  pre_wf = _capture_post_loop_lift_ir(dp_2d_padded, grid)
+  ssa_wf = lift_ir_to_ssa(pre_wf)
+  verify_ssa(ssa_wf, "lifted wavefront DP", allow_legacy=False)
+  assert ssa_wf._ssa_lift_stats["lifted_ops"]["Recur"] >= 1
+
+  pre_red = _capture_post_loop_lift_ir(loop_reduce, vec)
+  ssa_red = lift_ir_to_ssa(pre_red)
+  verify_ssa(ssa_red, "lifted reduction loop", allow_legacy=False)
+  assert ssa_red._ssa_lift_stats["lifted_ops"]["Reduce"] >= 1
+
+  _assert_dual_parity(dp_2d_padded, grid)
+  _assert_dual_parity(loop_reduce, vec)
+
+
+def test_stage2a_zero_legacy_core_workloads():
+  """Strict allow_legacy=False verification across all core operator workloads."""
+  rng = np.random.default_rng(2026)
+
+  def matmul_2d(a, b):
+    return a @ b
+
+  def causal_attn(q, k, v):
+    scores = (q @ k.swapaxes(-2, -1)) * np.float32(0.125)
+    t = scores.shape[-1]
+    mask = np.arange(t)[:, None] >= np.arange(t)[None, :]
+    scores = np.where(mask, scores, np.float32(-1e30))
+    m = np.max(scores, axis=-1, keepdims=True)
+    p = np.exp(scores - m)
+    return (p / np.sum(p, axis=-1, keepdims=True)) @ v
+
+  def cut_cross_entropy(h, w, targets):
+    logits = h @ w
+    m = np.max(logits, axis=1, keepdims=True)
+    lse = np.log(np.sum(np.exp(logits - m), axis=1)) + m[:, 0]
+    row_idx = np.arange(h.shape[0])
+    return np.mean(lse - logits[row_idx, targets])
+
+  def pairwise_1nn(queries, refs):
+    d = queries[:, None, :] - refs[None, :, :]
+    return np.argmin(np.sum(d * d, axis=2), axis=1)
+
+  def gbdt_split(ids, g, h):
+    gs = par.scatter_reduce(32, ids, g, op="add")
+    hs = par.scatter_reduce(32, ids, h, op="add")
+    gl = np.cumsum(gs)
+    hl = np.cumsum(hs)
+    gt = gl[-1]
+    ht = hl[-1]
+    gain = (gl * gl) / (hl + np.float32(1.0)) + ((gt - gl) * (gt - gl)) / (ht - hl + np.float32(1.0))
+    return np.argmax(gain)
+
+  def explicit_wavefront(a, b):
+    def step(p, coord):
+      i, j = coord
+      match = np.int32(2) if a[i] == b[j] else np.int32(-1)
+      return max(p[0] + match, max(p[1] - np.int32(2), p[2] - np.int32(2)))
+
+    return par.wavefront(step, (a.shape[0], b.shape[0]), np.int32(0), offsets=((1, 1), (1, 0), (0, 1)))
+
+  def nested_inner_map(x, y):
+    def center(row):
+      values = np.array([np.sum((row + other) ** 2) for other in y])
+      return np.sum(values - np.max(values))
+
+    return par.map(center, x)
+
+  a2 = rng.standard_normal((16, 12)).astype(np.float32)
+  b2 = rng.standard_normal((12, 10)).astype(np.float32)
+  q = (rng.standard_normal((1, 2, 16, 8)) * 0.2).astype(np.float32)
+  k = (rng.standard_normal((1, 2, 16, 8)) * 0.2).astype(np.float32)
+  v = (rng.standard_normal((1, 2, 16, 8)) * 0.2).astype(np.float32)
+  h_cce = (rng.standard_normal((16, 12)) * 0.05).astype(np.float32)
+  w_cce = (rng.standard_normal((12, 24)) * 0.05).astype(np.float32)
+  t_cce = rng.integers(24, size=16, dtype=np.int64)
+  q_nn = rng.standard_normal((16, 8)).astype(np.float32)
+  r_nn = rng.standard_normal((32, 8)).astype(np.float32)
+  bins = rng.integers(32, size=512, dtype=np.int64)
+  grad = rng.standard_normal(512).astype(np.float32)
+  hess = rng.uniform(0.1, 1.0, 512).astype(np.float32)
+  seq_a = rng.integers(4, size=16, dtype=np.int32)
+  seq_b = rng.integers(4, size=16, dtype=np.int32)
+  nx = rng.standard_normal((6, 4)).astype(np.float32)
+  ny = rng.standard_normal((8, 4)).astype(np.float32)
+
+  cases = [
+    ("matmul_2d", matmul_2d, (a2, b2), {"Map": 1, "Reduce": 1}),
+    ("causal_attn", causal_attn, (q, k, v), {"Map": 4, "Reduce": 4}),
+    ("cut_cross_entropy", cut_cross_entropy, (h_cce, w_cce, t_cce), {"Map": 3, "Reduce": 4}),
+    ("pairwise_1nn", pairwise_1nn, (q_nn, r_nn), {"Map": 1, "Reduce": 2}),
+    ("gbdt_split", gbdt_split, (bins, grad, hess), {"Scatter": 2, "Recur": 2, "Reduce": 1}),
+    ("explicit_wavefront", explicit_wavefront, (seq_a, seq_b), {"Recur": 1}),
+    ("nested_inner_map", nested_inner_map, (nx, ny), {"Map": 2, "Reduce": 3}),
+  ]
+
+  for label, fn, args, min_ops in cases:
+    pre = _capture_post_loop_lift_ir(fn, *args)
+    ssa_fn = lift_ir_to_ssa(pre)
+    verify_ssa(ssa_fn, f"strict zero-legacy ({label})", allow_legacy=False)
+    stats = ssa_fn._ssa_lift_stats
+    assert stats["legacy_stmts"] == {}, f"{label} had unexpected legacy_stmts: {stats['legacy_stmts']}"
+    for op_name, min_cnt in min_ops.items():
+      assert stats["lifted_ops"][op_name] >= min_cnt, f"{label}: expected {op_name} >= {min_cnt}, got {stats}"
+    _assert_dual_parity(fn, *args, backends=("c",), rtol=1e-5, atol=1e-5)

@@ -849,6 +849,8 @@ class _Bufferizer:
         for buf, y in zip(out_bufs, s.yields):
           val = _cast_if_needed(self._lower_expr(y), buf.type.elt)
           body.append(ir.Store(buf, flat_idx, val))
+        if m_scope.owned:
+          body.append(ir.ReleaseScope(m_scope))
         out.append(ir.IndexMap(shape, s.indices, body, m_scope, ordered=s.ordered, parallel=s.parallel, loc=s.loc))
 
       elif isinstance(s, ssa.Reduce):
@@ -857,6 +859,8 @@ class _Bufferizer:
         pre = self._lower_block(s.pre, r_scope, top_level=False)
         where = None if s.where is None else self._lower_expr(s.where)
         body = self._lower_block(s.body, r_scope, top_level=False)
+        if r_scope.owned:
+          body.append(ir.ReleaseScope(r_scope))
         folds = [self._lower_fold(f) for f in s.folds]
         res_pos = 0
         for f in folds:

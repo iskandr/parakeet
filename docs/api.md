@@ -219,6 +219,10 @@ vendor-library matching, and two-stream overlap.
 
 ::: parakeet.available_backends
 
+### `parakeet.openmp_available` {#parakeet.openmp_available}
+
+Lazy module-level boolean attribute (`bool`) that probes the local C toolchain on first access and returns `True` when the `"openmp"` backend is available (`parakeet.available_backends().get("openmp") == "ok"`), or `False` otherwise.
+
 ::: parakeet.target_profile
 
 ::: parakeet.TargetProfile
