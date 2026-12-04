@@ -922,33 +922,6 @@ def fmt_ssa_function(fn: Function) -> str:
   return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# Backward-compatibility aliases (deprecated; prefer the unprefixed names)
-# ---------------------------------------------------------------------------
-
-SSABridgeFromBuf = BridgeFromBuf
-SSABridgeToBuf = BridgeToBuf
-SSACallSub = CallSub
-SSACheck = Check
-SSAConst = Const
-SSAExpand = Expand
-SSAForRange = ForRange
-SSAFunction = Function
-SSAIf = If
-SSALegacyStmt = LegacyStmt
-SSALiteralTensor = LiteralTensor
-SSAMap = Map
-SSAPhi = Phi
-SSARecur = Recur
-SSAReduce = Reduce
-SSAScatter = Scatter
-SSAScatterUpdate = ScatterUpdate
-SSAStmt = Stmt
-SSAType = ValueType
-SSAVal = Val
-SSAWhile = While
-
-
 __all__ = [
   "CORE_SSA_OPS",
   "VALID_SCATTER_OPS",
@@ -969,27 +942,6 @@ __all__ = [
   "Recur",
   "RecurInitRegion",
   "Reduce",
-  "SSABridgeFromBuf",
-  "SSABridgeToBuf",
-  "SSACallSub",
-  "SSACheck",
-  "SSAConst",
-  "SSAExpand",
-  "SSAForRange",
-  "SSAFunction",
-  "SSAIf",
-  "SSALegacyStmt",
-  "SSALiteralTensor",
-  "SSAMap",
-  "SSAPhi",
-  "SSARecur",
-  "SSAReduce",
-  "SSAScatter",
-  "SSAScatterUpdate",
-  "SSAStmt",
-  "SSAType",
-  "SSAVal",
-  "SSAWhile",
   "Scatter",
   "ScatterUpdate",
   "SetItem",
